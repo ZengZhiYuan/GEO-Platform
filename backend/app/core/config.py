@@ -8,7 +8,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -469,13 +468,24 @@ class Settings(BaseSettings):
             raise ValueError("value must be greater than 0")
         return value
 
-    @field_validator("APP_TIMEZONE", "SCHEDULER_TIMEZONE")
+    @field_validator("APP_TIMEZONE")
     @classmethod
-    def validate_timezone(cls, value: str) -> str:
-        try:
-            ZoneInfo(value)
-        except ZoneInfoNotFoundError as exc:
-            raise ValueError(f"timezone is invalid: {value}") from exc
+    def validate_app_timezone(cls, value: str) -> str:
+        from app.core.timezone import STORE_TIMEZONE, validate_timezone_name
+
+        validate_timezone_name(value)
+        if value != STORE_TIMEZONE:
+            raise ValueError(
+                f"APP_TIMEZONE must be {STORE_TIMEZONE!r} for database storage consistency"
+            )
+        return value
+
+    @field_validator("SCHEDULER_TIMEZONE")
+    @classmethod
+    def validate_scheduler_timezone(cls, value: str) -> str:
+        from app.core.timezone import validate_timezone_name
+
+        validate_timezone_name(value)
         return value
 
     @field_validator("MOLIZHISHU_DEFAULT_SCREENSHOT")

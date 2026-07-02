@@ -24,6 +24,12 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import BaseModel
 
+
+def _answer_collected_at_default() -> datetime:
+    from app.core.timezone import now_store
+
+    return now_store()
+
 JSON_VALUE = JSONB().with_variant(JSON(), "sqlite")
 
 
@@ -620,7 +626,7 @@ class Answer(BaseModel):
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     collected_at: Mapped[datetime] = mapped_column(
         DateTime(),
-        server_default=func.now(),
+        default=_answer_collected_at_default,
         nullable=False,
     )
     raw_response_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)

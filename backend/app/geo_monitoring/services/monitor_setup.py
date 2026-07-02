@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from hashlib import sha256
 from uuid import uuid4
 
@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
 from app.geo_monitoring.models import (
     Brand,
     BrandAlias,
@@ -58,7 +59,7 @@ def _sync_aliases(db: Session, brand_id: int, words: list[str]) -> None:
     for alias in existing:
         if alias.alias_name not in desired and not alias.is_deleted:
             alias.is_deleted = True
-            alias.deleted_at = datetime.now(timezone.utc)
+            alias.deleted_at = now_store()
     for word in desired:
         alias = existing_by_name.get(word)
         if alias is None:
@@ -253,7 +254,7 @@ def _replace_competitors(db: Session, project_id: int, payload) -> list[Brand]:
     for brand in existing:
         if brand.brand_name not in desired_names:
             brand.is_deleted = True
-            brand.deleted_at = datetime.now(timezone.utc)
+            brand.deleted_at = now_store()
     existing_by_name = {brand.brand_name: brand for brand in existing}
     saved: list[Brand] = []
     for item in payload.competitors:
@@ -286,7 +287,7 @@ def _replace_core_keywords(db: Session, project_id: int, payload) -> list[CoreKe
     for keyword in existing:
         if keyword.keyword not in desired:
             keyword.is_deleted = True
-            keyword.deleted_at = datetime.now(timezone.utc)
+            keyword.deleted_at = now_store()
     existing_by_name = {keyword.keyword: keyword for keyword in existing}
     saved: list[CoreKeyword] = []
     for item in payload.core_keywords:
@@ -341,7 +342,7 @@ def _replace_ai_questions(
     )
     for prompt in existing:
         prompt.is_deleted = True
-        prompt.deleted_at = datetime.now(timezone.utc)
+        prompt.deleted_at = now_store()
     prompt_set.prompt_count = 0
 
     for index, item in enumerate(payload.ai_questions, start=1):

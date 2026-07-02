@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
+from app.core.timezone import as_utc, now_store, to_store
 from app.geo_monitoring.models import MonitorRun, MonitorSchedule
 from app.geo_monitoring.repositories import runs as run_repo
 from app.geo_monitoring.schemas import ScheduleCreate, ScheduleUpdate
@@ -45,20 +46,6 @@ def build_idempotency_key(schedule_id: int, planned_fire_time: datetime) -> str:
     return f"schedule:{schedule_id}:{utc_time.isoformat()}"
 
 
-# 将 naive 或带时区时间统一转为 UTC
-def _ensure_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
-
-
-# 可选 datetime 转 UTC，None 原样返回
-def as_utc(value: datetime | None) -> datetime | None:
-    if value is None:
-        return None
-    return _ensure_utc(value)
-
-
 # 计算 cron 在指定时区下的下一次触发时间（UTC）
 def compute_next_fire_time(
     cron_expr: str,
@@ -68,14 +55,14 @@ def compute_next_fire_time(
 ) -> datetime:
     validate_cron_expr(cron_expr)
     tz = get_zoneinfo(tz_name)
-    reference = _ensure_utc(after or datetime.now(timezone.utc)).astimezone(tz)
+    reference = as_utc(after or now_store()).astimezone(tz)
     trigger = CronTrigger.from_crontab(cron_expr, timezone=tz)
     next_fire = trigger.get_next_fire_time(None, reference)
     if next_fire is None:
         raise BusinessException(message="无法计算下次运行时间", code=40052)
     if next_fire.tzinfo is None:
         next_fire = next_fire.replace(tzinfo=tz)
-    return _ensure_utc(next_fire)
+    return as_utc(next_fire)
 
 
 # 枚举时间窗口内所有 cron 触发时刻（UTC）
@@ -101,7 +88,7 @@ def _iter_cron_fire_times(
         if next_fire is None or next_fire > local_end:
             break
         if next_fire >= local_start:
-            fire_times.append(_ensure_utc(next_fire))
+            fire_times.append(as_utc(next_fire))
         previous = next_fire
     return fire_times
 
@@ -126,8 +113,8 @@ def align_planned_fire_time(
         aligned = next_fire
         previous = next_fire
     if aligned is None:
-        return _ensure_utc(moment)
-    return _ensure_utc(aligned)
+        return as_utc(moment)
+    return as_utc(aligned)
 
 
 # 按 misfire 策略解析应补跑的最近一次计划触发时间
@@ -142,10 +129,10 @@ def resolve_missed_fire_time(
         schedule, now - timedelta(seconds=1)
     )
     # 上次运行已覆盖该窗口则无需补跑
-    if last_run_at is not None and last_run_at.astimezone(timezone.utc) >= upper_bound:
+    if last_run_at is not None and as_utc(last_run_at) >= upper_bound:
         return None
     start = (
-        last_run_at.astimezone(timezone.utc) + timedelta(seconds=1)
+        as_utc(last_run_at) + timedelta(seconds=1)
         if last_run_at is not None
         else upper_bound - timedelta(days=1)
     )
@@ -245,8 +232,10 @@ def create_schedule(
         timezone=payload.timezone,
         enabled=payload.enabled,
         misfire_policy=payload.misfire_policy.value,
-        next_run_at=compute_next_fire_time(
-            payload.cron_expr, payload.timezone
+        next_run_at=to_store(
+            compute_next_fire_time(
+                payload.cron_expr, payload.timezone
+            )
         ),
     )
     db.add(schedule)
@@ -276,8 +265,10 @@ def update_schedule(
     if {"cron_expr", "timezone"} & data.keys():
         validate_cron_expr(schedule.cron_expr)
         get_zoneinfo(schedule.timezone)
-        schedule.next_run_at = compute_next_fire_time(
-            schedule.cron_expr, schedule.timezone
+        schedule.next_run_at = to_store(
+            compute_next_fire_time(
+                schedule.cron_expr, schedule.timezone
+            )
         )
     try:
         db.commit()
@@ -295,7 +286,7 @@ def update_schedule(
 # 软删除调度并禁用
 def delete_schedule(db: Session, schedule_id: int) -> None:
     schedule = get_schedule(db, schedule_id)
-    now = datetime.now(timezone.utc)
+    now = now_store()
     schedule.is_deleted = True
     schedule.deleted_at = now
     schedule.enabled = False
@@ -309,8 +300,10 @@ def set_schedule_enabled(
     schedule = get_schedule(db, schedule_id)
     schedule.enabled = enabled
     if enabled:
-        schedule.next_run_at = compute_next_fire_time(
-            schedule.cron_expr, schedule.timezone
+        schedule.next_run_at = to_store(
+            compute_next_fire_time(
+                schedule.cron_expr, schedule.timezone
+            )
         )
     db.commit()
     db.refresh(schedule)
@@ -323,7 +316,7 @@ def _create_scheduled_run(
     schedule: MonitorSchedule,
     *,
     idempotency_key: str,
-    planned_fire_time: datetime,
+    planned_fire_time_utc: datetime,
 ) -> MonitorRun:
     from app.geo_monitoring.services import collection as collection_service
     from app.geo_monitoring.schemas import RunCreate, RunCreateCollectionSource
@@ -354,8 +347,11 @@ def _create_scheduled_run(
     project, prompt_set, prompts, platforms, resolved_platform_codes = prepare_run_create(
         db, payload
     )
+    from app.geo_monitoring.services.platforms import load_molizhishu_platform_mappings
+
+    molizhishu_mappings = load_molizhishu_platform_mappings(db)
     provider_mode_by_platform = _resolve_run_provider_modes(
-        project, payload, resolved_platform_codes
+        project, payload, resolved_platform_codes, molizhishu_mappings
     )
     task_count = len(prompts) * len(platforms)
     run = MonitorRun(
@@ -380,7 +376,10 @@ def _create_scheduled_run(
         total_tasks=task_count,
         result_json={
             "schedule_idempotency_key": idempotency_key,
-            "planned_fire_time": planned_fire_time.astimezone(timezone.utc).isoformat(),
+            # 计划触发时刻保留 UTC instant，便于跨时区幂等与审计。
+            "planned_fire_time": planned_fire_time_utc.astimezone(
+                timezone.utc
+            ).isoformat(),
         },
     )
     stamp_tenant_fields(run)
@@ -402,11 +401,15 @@ def _create_scheduled_run(
             run,
             runtime_settings=collection_service.get_runtime().settings,
         )
-    now = datetime.now(timezone.utc)
-    # 更新调度上次/下次运行时间
-    schedule.last_run_at = now
-    schedule.next_run_at = compute_next_fire_time(
-        schedule.cron_expr, schedule.timezone, after=now
+    now_store_at = now_store()
+    # 更新调度上次/下次运行时间（next_run_at 为上海 naive 墙钟）
+    schedule.last_run_at = now_store_at
+    schedule.next_run_at = to_store(
+        compute_next_fire_time(
+            schedule.cron_expr,
+            schedule.timezone,
+            after=as_utc(now_store_at),
+        )
     )
     db.commit()
     db.refresh(run)
@@ -421,6 +424,10 @@ def fire_schedule(
     schedule_id: int,
     planned_fire_time: datetime,
 ) -> MonitorRun:
+    """触发调度运行。
+
+    ``planned_fire_time`` 为 UTC aware instant；``next_run_at`` 等字段为上海 naive 墙钟。
+    """
     schedule = get_schedule(db, schedule_id)
     if not schedule.enabled:
         raise BusinessException(message="监测调度未启用", code=40053)
@@ -444,7 +451,7 @@ def fire_schedule(
         db,
         schedule,
         idempotency_key=idempotency_key,
-        planned_fire_time=normalized,
+        planned_fire_time_utc=normalized,
     )
 
 
@@ -453,11 +460,11 @@ def trigger_schedule_now(db: Session, schedule_id: int) -> MonitorRun:
     schedule = get_schedule(db, schedule_id)
     project = require_active_project(db, schedule.project_id)
     require_monitoring_not_paused(project)
-    now = datetime.now(timezone.utc)
-    manual_key = f"schedule:{schedule.id}:manual:{now.isoformat()}"
+    now = now_store()
+    manual_key = f"schedule:{schedule.id}:manual:{as_utc(now).isoformat()}"
     return _create_scheduled_run(
         db,
         schedule,
         idempotency_key=manual_key,
-        planned_fire_time=now,
+        planned_fire_time_utc=as_utc(now),
     )

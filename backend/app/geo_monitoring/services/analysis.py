@@ -20,7 +20,6 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
-    func,
     select,
     text,
 )
@@ -49,7 +48,7 @@ from app.geo_monitoring.services.runs import RUN_TERMINAL_STATUSES
 
 if False:  # type checking only
     from app.geo_monitoring.agents.graph import AnalysisState
-from app.models.base import BaseModel
+from app.models.base import BaseModel, _now_store_default
 
 JSON_VALUE = JSONB().with_variant(
     __import__("sqlalchemy", fromlist=["JSON"]).JSON(), "sqlite"
@@ -240,7 +239,7 @@ class MetricSnapshot(BaseModel):
     metric_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     snapshot_at: Mapped[datetime] = mapped_column(
         DateTime(),
-        server_default=func.now(),
+        default=_now_store_default,
         nullable=False,
     )
     prompt_set_version: Mapped[str] = mapped_column(String(50), nullable=False)
