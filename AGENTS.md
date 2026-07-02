@@ -228,9 +228,21 @@ backend\.venv\Scripts\python.exe -m pytest -v backend\tests\geo_monitoring --bas
 
 ## 分支规范
 
+- **任务入口分支守卫：** Agent 接到任何开发任务（代码、测试、迁移、接口文档、部署脚本、前端页面）后，第一步必须执行 `git branch --show-current` 确认当前分支，并按“需求关键词 > 主要修改路径 > 当前 worktree 边界文档”的顺序判断目标分支。若当前分支不是目标分支，必须立即停止本轮任务，不读取大型任务书、不修改文件、不运行实现命令，只回复正确执行分支和 worktree 路径。
+- 判断映射：
+  - 生产、安全、鉴权、配置、Docker、ready、smoke、部署：`feat/geo-prod-readiness`（`.worktrees/geo-prod-readiness`）。
+  - 模力指数、Aidso、采集、provider、callback、polling、regionCode、screenshot、ProviderBatch：`feat/geo-third-party-collector`（`.worktrees/geo-third-party-collector`）。
+  - Agent、LLM、AI 生成、分析洞察、LangGraph、prompt、降级：`feat/geo-agent-analysis`（`.worktrees/geo-agent-analysis`）。
+  - 数据大盘、竞品分析、信源分析、对话记录、评价标签、趋势、页面聚合：`feat/geo-page-analytics`（`.worktrees/geo-page-analytics`）。
+  - 项目、品牌、Prompt、核心词、监测设置、创建向导、草稿、平台元数据：`feat/geo-project-config`（`.worktrees/geo-project-config`）。
+  - 报告、PDF、HTML、Markdown、下载、导出、报告存储：`feat/geo-report-export`（`.worktrees/geo-report-export`）。
+  - 调度、定时任务、Run 生命周期、取消、重试、队列入队、worker 编排：`feat/geo-scheduler-runflow`（`.worktrees/geo-scheduler-runflow`）。
+  - 前端页面、React、Ant Design、路由、前端 API client：`feat/geo-frontend-admin`（`.worktrees/geo-frontend-admin`）。
+- 跨模块需求按“主改动”决定执行分支；其他模块只作为协调项记录。高冲突共享文件（`schemas.py`、`models.py`、`docs/API接口文档.md`、`.env.example`、`README.md`）不能单独作为判断依据，必须看修改原因归属。`main` 只用于基线、分支管理和合并，不承接功能开发任务。
+- 分支不匹配时回复格式建议：`当前分支 <current> 不匹配该需求；请切换到 <target_branch>（<target_worktree>）后执行。判断依据：<关键词或主要修改路径>。`
 - 当前工作区可能存在用户或其他 Agent 的未提交改动；不要还原、覆盖、格式化或清理与本任务无关的改动。
 - 不主动创建、切换、合并、推送分支，除非用户明确要求。
-- 用户要求创建 Codex 工作分支时，默认使用 `codex/<short-topic>` 前缀；若用户指定分支名或项目已有明确分支策略，则按用户指令执行。
+- 用户要求创建工作分支时，默认使用 `feat/<short-topic>` 前缀；若用户指定分支名或项目已有明确分支策略，则按用户指令执行。
 - 常规开发基线默认以 `main` 为主干；审查分支差异时按需使用 `git diff main...HEAD`。
 - 不自动提交、不自动合并、不自动推送、不自动创建 PR，除非用户明确要求。
 - 禁止使用 `git reset --hard`、`git checkout --`、`git restore` 等会丢弃改动的命令，除非用户明确指定目标且已确认不会影响他人改动。
