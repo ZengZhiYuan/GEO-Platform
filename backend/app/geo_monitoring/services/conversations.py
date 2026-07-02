@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -351,6 +351,18 @@ def _sentiment_summary_from_rates(
     }
 
 
+def _conversation_at(answers: list[Answer]) -> str | None:
+    """返回当前问题下各平台答案中最新的采集时间。"""
+    if not answers:
+        return None
+    latest = max(answer.collected_at for answer in answers)
+    if latest.tzinfo is None:
+        latest = latest.replace(tzinfo=timezone.utc)
+    else:
+        latest = latest.astimezone(timezone.utc)
+    return latest.isoformat()
+
+
 def _compute_metrics(
     answers: list[Answer],
     *,
@@ -447,6 +459,7 @@ def _build_question_row(
         "prompt_text": prompt.prompt_text,
         "prompt_type": prompt.prompt_type,
         "run_id": run_id,
+        "conversation_at": _conversation_at(answers),
         **summary,
         "platform_metrics": _build_platform_metrics(
             answers,
@@ -680,6 +693,7 @@ _CONVERSATION_EXPORT_HEADERS = [
     "问题文本",
     "问题类型",
     "运行ID",
+    "对话时间",
     "有效答案数",
     "可见度",
     "提及次数",
@@ -759,6 +773,7 @@ def export_conversation_questions_rows(
                 item["prompt_text"],
                 item["prompt_type"],
                 item["run_id"],
+                item.get("conversation_at"),
                 item["valid_answer_count"],
                 item.get("visibility_rate"),
                 item["mention_count"],

@@ -3143,6 +3143,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
 | --- | --- |
 | `prompt_id` / `prompt_text` / `prompt_type` | 问题标识与文本 |
 | `run_id` | 运行 ID |
+| `conversation_at` | 对话时间：当前问题下各平台答案中最新的 `collected_at`（ISO8601；无答案为 `null`） |
 | `valid_answer_count` | 有效答案数（任务成功且文本非空） |
 | `visibility_rate` | 目标品牌可见度（decimal 字符串；无分母为 `null`） |
 | `mention_count` | 目标品牌提及次数合计 |
@@ -3279,7 +3280,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 
 **响应：** 文件流，`Content-Type: text/csv; charset=utf-8`，UTF-8 BOM，文件名 `conversation-questions-{project_id}.csv`。
 
-**CSV 列：** 问题ID、问题文本、问题类型、运行ID、有效答案数、可见度、提及次数、平均排名、Top1率、Top3率、Top10率、SOV、正面率、中性率、负面率。
+**CSV 列：** 问题ID、问题文本、问题类型、运行ID、对话时间、有效答案数、可见度、提及次数、平均排名、Top1率、Top3率、Top10率、SOV、正面率、中性率、负面率。
 
 **调用示例：**
 

@@ -202,6 +202,114 @@ def test_conversation_questions_aggregate_by_prompt(client, conversation_run):
     assert row["share_of_voice"] is not None
     assert row["brand_mention_total_count"] == row["mention_count"]
     assert len(row["platform_metrics"]) == 2
+    assert "conversation_at" in row
+    assert row["conversation_at"] is not None
+
+
+def test_conversation_questions_conversation_at_is_latest_collected_at(
+    client, session_factory, monkeypatch
+):
+    patch_fake_llm_for_analyze(monkeypatch)
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="对话时间测试", status="active")
+        db.add(project)
+        db.flush()
+        db.add(
+            Brand(
+                project_id=project.id,
+                brand_name="目标品牌",
+                brand_type="target",
+                status="active",
+            )
+        )
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="时间集",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="time",
+            prompt_text="对话时间问题",
+            prompt_type="generic",
+        )
+        db.add(prompt)
+        db.flush()
+        for code in ("qwen", "deepseek"):
+            db.add(
+                AIPlatform(
+                    platform_code=code,
+                    platform_name=code,
+                    model_name=f"{code}-model",
+                    enabled=True,
+                )
+            )
+        run = MonitorRun(
+            run_no="RUN-TIME",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen", "deepseek"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="pending",
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
+        )
+        db.add(run)
+        db.flush()
+
+        earlier = datetime(2026, 6, 1, 8, 0, 0, tzinfo=timezone.utc)
+        latest = datetime(2026, 6, 1, 12, 30, 0, tzinfo=timezone.utc)
+        for platform_code, collected_at in (
+            ("qwen", earlier),
+            ("deepseek", latest),
+        ):
+            task = QueryTask(
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code=platform_code,
+                idempotency_key=f"time-{run.id}-{platform_code}",
+                status="success",
+                completed_at=collected_at,
+                finished_at=collected_at,
+            )
+            db.add(task)
+            db.flush()
+            db.add(
+                Answer(
+                    task_id=task.id,
+                    platform_code=platform_code,
+                    prompt_id=prompt.id,
+                    raw_text="推荐目标品牌",
+                    normalized_text="推荐目标品牌",
+                    model_name=f"{platform_code}-model",
+                    collected_at=collected_at,
+                )
+            )
+        db.commit()
+        project_id = project.id
+        run_id = run.id
+        prompt_id = prompt.id
+
+    response = client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+    assert response.json()["code"] == 0
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions",
+        params={"run_id": run_id},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    row = body["data"]["items"][0]
+    assert row["prompt_id"] == prompt_id
+    assert row["conversation_at"] == latest.isoformat()
 
 
 def test_conversation_questions_keyword_filter(client, conversation_run):
