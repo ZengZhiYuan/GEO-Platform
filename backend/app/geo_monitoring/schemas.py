@@ -1225,6 +1225,7 @@ class ConversationQuestionRead(BaseModel):
     prompt_text: str
     prompt_type: str
     run_id: int
+    conversation_at: str | None = None
     valid_answer_count: int
     visibility_rate: str | None = None
     mention_count: int
@@ -1239,6 +1240,14 @@ class ConversationQuestionRead(BaseModel):
     negative_rate: str | None = None
     sentiment: ConversationSentimentSummary
     platform_metrics: list[ConversationPlatformMetricsRead] = Field(default_factory=list)
+
+
+class ConversationQuestionsOut(BaseModel):
+    run_id: int | None = None
+    items: list[ConversationQuestionRead] = Field(default_factory=list)
+    total: int
+    page: int
+    page_size: int
 
 
 class ConversationAnswerBrandResultRead(BaseModel):

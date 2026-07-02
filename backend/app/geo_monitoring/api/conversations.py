@@ -9,7 +9,11 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.response import ResponseModel, success
-from app.geo_monitoring.schemas import EvaluationTagClusterMethod, EvaluationTagsOut
+from app.geo_monitoring.schemas import (
+    ConversationQuestionsOut,
+    EvaluationTagClusterMethod,
+    EvaluationTagsOut,
+)
 from app.geo_monitoring.services import conversations as conversations_service
 from app.geo_monitoring.services import evaluation_tags as evaluation_tags_service
 from app.geo_monitoring.services.exports import csv_file_response
@@ -20,6 +24,7 @@ router = APIRouter()
 @router.get(
     "/projects/{project_id}/conversation-questions",
     summary="按 AI 问题聚合对话记录主表",
+    response_model=ResponseModel[ConversationQuestionsOut],
 )
 def list_conversation_questions(
     project_id: int = Path(..., ge=1),

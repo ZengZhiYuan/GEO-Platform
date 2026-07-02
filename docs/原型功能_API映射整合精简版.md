@@ -444,7 +444,9 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 ### 8.3 展开问题行
 
-主表 `items[].platform_metrics` 已包含该问题在各平台端的指标：
+主表 `items[]` 每行除问题信息与汇总指标外，包含 `conversation_at`（对话时间：该问题下各平台答案中最新的采集时间）。
+
+`items[].platform_metrics` 已包含该问题在各平台端的指标：
 
 - 有效回答数。
 - 可见度。
