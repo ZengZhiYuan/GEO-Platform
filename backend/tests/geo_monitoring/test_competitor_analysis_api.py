@@ -21,9 +21,11 @@ from app.geo_monitoring.models import (
     PromptSet,
     QueryTask,
 )
-from app.geo_monitoring.services.analysis import PlatformAnalysis
+from app.geo_monitoring.agents.llm import UnconfiguredAgentLLMClient
+from app.geo_monitoring.services.analysis import PlatformAnalysis, run_analysis
 from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
 from tests.geo_monitoring.agents.test_graph import FakeLLMClient, _seed_run
+from tests.geo_monitoring.agents.test_analysis_llm_degradation import ThrowingLLMClient
 
 
 def _seed_run_without_analysis(db) -> dict[str, Any]:
@@ -123,6 +125,46 @@ def analyzed_competitor_run(client, session_factory, monkeypatch):
     response = client.post(f"/api/geo-monitoring/runs/{seeded['run_id']}/analyze")
     assert response.json()["code"] == 0
     return seeded
+
+
+def test_competitor_analysis_has_boards_when_llm_degraded(session_factory, client):
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+
+    with session_factory() as db:
+        run_analysis(db, seeded["run_id"], llm_client=ThrowingLLMClient())
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["has_analysis_data"] is True
+    assert data["boards"]["mention_rate"]
+    assert data["kpis"]["mention_rate"] is not None
+
+
+def test_competitor_analysis_has_boards_when_agent_llm_unconfigured(
+    session_factory, client
+):
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+
+    llm = UnconfiguredAgentLLMClient(
+        missing_fields=("AGENT_LLM_BASE_URL", "AGENT_LLM_API_KEY", "AGENT_LLM_MODEL")
+    )
+    with session_factory() as db:
+        run_analysis(db, seeded["run_id"], llm_client=llm)
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["has_analysis_data"] is True
+    assert data["boards"]["mention_rate"]
 
 
 def test_competitor_analysis_empty_when_no_analysis_data(client, session_factory):

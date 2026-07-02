@@ -11,7 +11,8 @@ def patch_fake_llm_for_analyze(monkeypatch) -> FakeLLMClient:
     llm = FakeLLMClient()
     for target in (
         "app.geo_monitoring.services.analysis.create_agent_llm_client",
-        "app.worker.actors.analysis.create_agent_llm_client",
+        "app.geo_monitoring.services.analysis.resolve_agent_llm_client",
+        "app.worker.actors.analysis.resolve_agent_llm_client",
         "app.geo_monitoring.api.analysis.create_agent_llm_client",
     ):
         monkeypatch.setattr(target, lambda *_args, **_kwargs: llm)

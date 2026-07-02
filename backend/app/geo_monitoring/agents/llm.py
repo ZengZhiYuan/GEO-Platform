@@ -108,6 +108,31 @@ class AgentLLMFailure:
     repair_attempted: bool
 
 
+class UnconfiguredAgentLLMClient:
+    """Agent LLM 未配置时的本地占位客户端，不访问外部网络。"""
+
+    def __init__(self, *, missing_fields: tuple[str, ...]) -> None:
+        self._missing_fields = missing_fields
+
+    async def generate_structured(
+        self, request: AgentLLMRequest
+    ) -> AgentLLMFailure:
+        missing = ", ".join(self._missing_fields)
+        return AgentLLMFailure(
+            error_code="agent_llm_not_configured",
+            error_message=f"Agent LLM 配置不完整，请设置: {missing}",
+            prompt_version="0.0.0",
+            input_metadata={
+                "agent_code": request.agent_code,
+                "template_key": request.template_key,
+                "request_id": request.request_id,
+                "missing_fields": list(self._missing_fields),
+            },
+            raw_text=None,
+            repair_attempted=False,
+        )
+
+
 @runtime_checkable
 class ChatCompletionsTransport(Protocol):
     async def create_chat_completion(self, **kwargs: Any) -> dict[str, Any]:

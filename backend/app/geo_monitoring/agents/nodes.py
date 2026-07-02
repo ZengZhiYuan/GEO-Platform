@@ -14,6 +14,7 @@ AnalysisState = dict[str, Any]
 
 from app.geo_monitoring.agents.llm import (
     AgentLLMClient,
+    AgentLLMError,
     AgentLLMFailure,
     AgentLLMRequest,
     AgentLLMResult,
@@ -47,6 +48,7 @@ from app.geo_monitoring.services.analysis import (
     SourceStat,
     load_run_context,
     serialize_state,
+    summarize_analysis_llm_failures,
 )
 
 
@@ -66,6 +68,53 @@ def _utcnow() -> datetime:
 # 将 None 的 Decimal 转为零值
 def _decimal(value: Decimal | None) -> Decimal:
     return value if value is not None else Decimal("0")
+
+
+_FAST_FAIL_ERROR_CODES = frozenset(
+    {
+        "timeout",
+        "rate_limited",
+        "network",
+        "provider",
+        "provider_error",
+        "agent_llm_not_configured",
+    }
+)
+
+
+def _is_fast_fail_failure(result: AgentLLMFailure) -> bool:
+    return result.error_code in _FAST_FAIL_ERROR_CODES
+
+
+def _append_platform_failure(
+    platform_failures: dict[str, list[str]],
+    platform_code: str,
+    agent_code: str,
+) -> None:
+    codes = platform_failures.setdefault(platform_code, [])
+    if agent_code not in codes:
+        codes.append(agent_code)
+
+
+async def _safe_generate_structured(
+    llm_client: LLMClientProtocol,
+    request: AgentLLMRequest,
+) -> AgentLLMResult | AgentLLMFailure:
+    try:
+        return await llm_client.generate_structured(request)
+    except AgentLLMError as exc:
+        return AgentLLMFailure(
+            error_code=exc.category.value,
+            error_message=str(exc),
+            prompt_version="0.0.0",
+            input_metadata={
+                "agent_code": request.agent_code,
+                "template_key": request.template_key,
+                "request_id": request.request_id,
+            },
+            raw_text=None,
+            repair_attempted=False,
+        )
 
 
 # 将 ORM 回答行转换为分析用 AnswerInput DTO
@@ -214,11 +263,16 @@ def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> 
         classifications: dict[str, dict[str, Any]] = {}
         platform_failures: dict[str, list[str]] = {}
         execution_records: list[dict[str, Any]] = []
+        platform_skip_llm: set[str] = set()
 
         for answer in valid_answers:
             platform_code = answer.platform_code
             answer_key = str(answer.answer_id)
             platform_failures.setdefault(platform_code, [])
+            if platform_code in platform_skip_llm:
+                classifications[answer_key] = {}
+                continue
+
             answer_labels: dict[str, Any] = {}
             current = answer_updates[answer.answer_id]
 
@@ -236,6 +290,9 @@ def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> 
                     {"answer_text": answer.normalized_text, "platform_code": platform_code},
                 ),
             ):
+                if platform_code in platform_skip_llm:
+                    break
+
                 request = AgentLLMRequest(
                     template_key=template_key,
                     variables=variables,
@@ -243,7 +300,7 @@ def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> 
                     agent_code=agent_code,
                     request_id=f"run-{state['run_id']}-{platform_code}-{answer.answer_id}-{agent_code}",
                 )
-                result = await llm_client.generate_structured(request)
+                result = await _safe_generate_structured(llm_client, request)
                 record = _execution_record_from_result(
                     run_id=state["run_id"],
                     platform_code=platform_code,
@@ -253,7 +310,10 @@ def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> 
                 )
                 execution_records.append(record)
                 if isinstance(result, AgentLLMFailure):
-                    platform_failures[platform_code].append(agent_code)
+                    _append_platform_failure(platform_failures, platform_code, agent_code)
+                    if _is_fast_fail_failure(result):
+                        platform_skip_llm.add(platform_code)
+                        break
                     continue
                 if agent_code == "classify_sentiment":
                     answer_labels["sentiment"] = result.parsed.model_dump()
@@ -327,7 +387,7 @@ def generate_insights(state: AnalysisState, *, llm_client: LLMClientProtocol) ->
                     agent_code=agent_code,
                     request_id=f"run-{state['run_id']}-{platform_code}-{agent_code}",
                 )
-                result = await llm_client.generate_structured(request)
+                result = await _safe_generate_structured(llm_client, request)
                 execution_records.append(
                     _execution_record_from_result(
                         run_id=state["run_id"],
@@ -338,7 +398,9 @@ def generate_insights(state: AnalysisState, *, llm_client: LLMClientProtocol) ->
                     )
                 )
                 if isinstance(result, AgentLLMFailure):
-                    platform_failures[platform_code].append(agent_code)
+                    _append_platform_failure(platform_failures, platform_code, agent_code)
+                    if _is_fast_fail_failure(result):
+                        break
                     continue
                 if agent_code == "assess_risk":
                     platform_insights.setdefault(platform_code, {})["risk"] = (
@@ -428,6 +490,31 @@ def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
         analysis_status = "partial_success"
     else:
         analysis_status = "completed"
+
+    has_llm_failures = any(platform_failures.values())
+    if has_llm_failures:
+        analysis_error = summarize_analysis_llm_failures(
+            platform_failures,
+            state.get("execution_records"),
+        )
+        result_json = dict(run.result_json or {})
+        result_json["analysis_error"] = analysis_error
+        run.result_json = result_json
+        orchestrator_message = analysis_error.get("message") or "Agent LLM 部分或全部失败"
+        _upsert_execution(
+            db,
+            run_id=run_id,
+            platform_code=None,
+            agent_code="analysis_orchestrator",
+            status="failed",
+            error_message=orchestrator_message,
+            started_at=now,
+            finished_at=now,
+            input_snapshot={
+                "platform_failures": platform_failures,
+                "analysis_error": analysis_error,
+            },
+        )
 
     run.analysis_status = analysis_status
     db.commit()
