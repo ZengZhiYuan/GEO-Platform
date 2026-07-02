@@ -101,6 +101,13 @@ def _register_geo_monitoring_probes(app: FastAPI) -> None:
         payload = check_readiness()
         with SessionLocal() as db:
             payload["platform_runtime"] = check_platform_runtime_diagnostics(db)
+        platform_runtime = payload.get("platform_runtime") or {}
+        if settings.APP_ENV == "prod":
+            if not platform_runtime.get("collection_ready", False):
+                payload["status"] = "not_ready"
+            key_pool = platform_runtime.get("key_pool") or {}
+            if key_pool.get("redis_expected") and not key_pool.get("redis_available"):
+                payload["status"] = "not_ready"
         # Nacos 启用时追加配置中心连通性探测
         if settings.NACOS_ENABLED:
             try:

@@ -575,9 +575,22 @@ def test_molizhishu_failure_sets_provider_error_message(session_factory, tmp_pat
             "molizhishu subtask failed: provider timeout",
             category=ErrorCategory.INVALID_REQUEST,
             provider_error_message="provider timeout",
+            pending_metadata={
+                "molizhishu_task_id": "task-mlz-1",
+                "molizhishu_subtask_id": "sub-1",
+                "molizhishu_platform": "doubao",
+                "molizhishu_mode": "search",
+                "molizhishu_status": "failed",
+            },
         )
         collection_service._handle_adapter_failure(runtime, task.id, error)
     with session_factory() as db:
         task = db.get(QueryTask, seeded["task_id"])
         assert task.status == "failed"
         assert task.provider_error_message == "provider timeout"
+        assert task.provider_name == "molizhishu"
+        assert task.provider_task_id == "task-mlz-1"
+        assert task.provider_subtask_id == "sub-1"
+        assert task.provider_platform_code == "doubao"
+        assert task.provider_mode == "search"
+        assert task.provider_status == "failed"

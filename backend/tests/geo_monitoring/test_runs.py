@@ -306,6 +306,120 @@ def test_ready_includes_platform_runtime_diagnostics(
     assert molizhishu["runtime_configured"] is False
 
 
+def test_ready_exposes_molizhishu_key_pool_diagnostics(
+    client, session_factory, project_id, monkeypatch
+):
+    _seed_platforms(session_factory)
+    monkeypatch.setattr(
+        "app.main.check_readiness",
+        lambda: {
+            "status": "ready",
+            "database": {"ok": True, "target": "sqlite:///:memory:"},
+            "redis": {"ok": True, "target": "redis://redis.test:6379/0"},
+        },
+    )
+
+    def _platform_runtime(_db):
+        from app.geo_monitoring.services.collection import platform_runtime_diagnostics
+
+        with session_factory() as db:
+            return platform_runtime_diagnostics(db)
+
+    monkeypatch.setattr("app.main.check_platform_runtime_diagnostics", _platform_runtime)
+    response = client.get("/api/geo-monitoring/ready")
+    body = response.json()
+
+    assert response.status_code == 200
+    platform_runtime = body["data"]["platform_runtime"]
+    assert "molizhishu" in platform_runtime
+    assert "provider_batch_enabled" in platform_runtime["molizhishu"]
+    assert "registered_adapter_count" in platform_runtime["molizhishu"]
+    assert "key_pool" in platform_runtime
+    assert "redis_expected" in platform_runtime["key_pool"]
+    assert "redis_error_code" in platform_runtime["key_pool"]
+    assert "redis_error" not in platform_runtime["key_pool"]
+
+
+def test_ready_key_pool_redis_error_is_sanitized(client, session_factory, monkeypatch):
+    _seed_platforms(session_factory)
+    monkeypatch.setattr(
+        "app.main.check_readiness",
+        lambda: {
+            "status": "ready",
+            "database": {"ok": True, "target": "sqlite:///:memory:"},
+            "redis": {"ok": True, "target": "redis://redis.test:6379/0"},
+        },
+    )
+
+    class _BrokenRedis:
+        def ping(self):
+            raise ConnectionError(
+                "Error 111 connecting to secret-redis.internal:6379. Connection refused."
+            )
+
+    runtime = collection_service.get_runtime()
+    runtime.settings.DRAMATIQ_BROKER = "redis"
+    runtime.key_pool._redis = _BrokenRedis()
+
+    def _platform_runtime(_db):
+        from app.geo_monitoring.services.collection import platform_runtime_diagnostics
+
+        with session_factory() as db:
+            return platform_runtime_diagnostics(db)
+
+    monkeypatch.setattr("app.main.check_platform_runtime_diagnostics", _platform_runtime)
+    response = client.get("/api/geo-monitoring/ready")
+    body = response.json()
+
+    key_pool = body["data"]["platform_runtime"]["key_pool"]
+    assert key_pool["redis_available"] is False
+    assert key_pool["redis_error_code"] == "connection_failed"
+    assert "secret-redis.internal" not in str(body)
+    assert "Authentication required" not in str(body)
+
+
+def test_query_task_out_exposes_provider_fields(
+    molizhishu_client, session_factory, project_id
+):
+    _active_prompt_setup(molizhishu_client, project_id, prompt_count=1)
+    _seed_platforms(session_factory)
+
+    run = molizhishu_client.post(
+        "/api/geo-monitoring/runs",
+        json={
+            "project_id": project_id,
+            "collection_source": "molizhishu",
+            "platform_codes": ["molizhishu_doubao_web"],
+        },
+    ).json()["data"]
+
+    with session_factory() as db:
+        task = db.execute(
+            select(QueryTask).where(QueryTask.run_id == run["id"])
+        ).scalar_one()
+        task.provider_name = "molizhishu"
+        task.provider_task_id = "task-legacy-1"
+        task.provider_subtask_id = "sub-legacy-1"
+        task.provider_platform_code = "doubao"
+        task.provider_mode = "search"
+        task.provider_status = "failed"
+        task.provider_error_message = "provider timeout"
+        db.commit()
+
+    item = molizhishu_client.get(
+        f"/api/geo-monitoring/runs/{run['id']}/query-tasks"
+    ).json()["data"]["items"][0]
+
+    assert item["provider_name"] == "molizhishu"
+    assert item["provider_task_id"] == "task-legacy-1"
+    assert item["provider_subtask_id"] == "sub-legacy-1"
+    assert item["provider_platform_code"] == "doubao"
+    assert item["provider_mode"] == "search"
+    assert item["provider_status"] == "failed"
+    assert item["provider_error_message"] == "provider timeout"
+    assert item["provider_batch_id"] is not None
+
+
 def test_molizhishu_run_rejects_official_platform(client, session_factory, project_id):
     _active_prompt_setup(client, project_id, prompt_count=1)
     _seed_platforms(session_factory)

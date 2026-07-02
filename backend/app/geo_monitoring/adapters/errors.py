@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from enum import StrEnum
-from typing import Iterable
+from typing import Any, Iterable
 
 
 class ErrorCategory(StrEnum):
@@ -106,11 +106,13 @@ class AdapterError(Exception):
         retry_after_seconds: float | None = None,
         secrets: Iterable[str] = (),
         provider_error_message: str | None = None,
+        pending_metadata: dict[str, Any] | None = None,
     ) -> None:
         self.category = category
         self.status_code = status_code
         self.retry_after_seconds = retry_after_seconds
         self.provider_error_message = provider_error_message
+        self.pending_metadata = pending_metadata
         self._secrets = tuple(secrets)
         super().__init__(sanitize_message(message, self._secrets))
 

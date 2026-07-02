@@ -359,7 +359,15 @@
 | `error_message` | string/null | 错误信息 |
 | `last_error_code` | string/null | 最近一次错误码 |
 | `last_error_message` | string/null | 最近一次错误信息 |
-| `provider_request_id` | string/null | 上游请求 ID |
+| `provider_request_id` | string/null | 上游请求 ID（模力指数通常为 subTaskId） |
+| `provider_name` | string/null | 第三方采集 provider 名称（模力指数为 `molizhishu`） |
+| `provider_task_id` | string/null | 模力指数主任务 `taskId` |
+| `provider_subtask_id` | string/null | 模力指数子任务 `subTaskId` |
+| `provider_platform_code` | string/null | 模力指数 provider 平台标识（如 `doubao`、`qianwen`） |
+| `provider_mode` | string/null | 模力指数采集模式 |
+| `provider_status` | string/null | 模力指数子任务最近状态 |
+| `provider_error_message` | string/null | 模力指数 provider 错误信息 |
+| `provider_batch_id` | integer/null | 关联 ProviderBatch ID（批量路径） |
 | `latency_ms` | integer/null | 延迟毫秒 |
 | `queued_at` | string/null | 入队时间 |
 | `started_at` | string/null | 开始时间 |
@@ -578,8 +586,10 @@ curl -X GET "http://127.0.0.1:8000/api/geo-monitoring/health"
 | `database` | object | 数据库探测结果 |
 | `redis` | object | Redis 探测结果 |
 | `platform_runtime` | object | 各 AI 平台运行时脱敏诊断 |
-| `platform_runtime.collection_ready` | boolean | DB 中已启用平台是否均满足运行时 adapter / 凭证 |
+| `platform_runtime.collection_ready` | boolean | DB 中已启用平台是否均满足运行时 adapter / 凭证；`APP_ENV=prod` 时若 molizhishu 已启用但无 adapter 注册或 key-pool Redis 不可用也会置为 `false` |
 | `platform_runtime.platforms[]` | array | 每项含 `platform_code`、`db_enabled`、`runtime_configured`、`credential_count`、`adapter_registered`、`ready_for_collection` |
+| `platform_runtime.molizhishu` | object | 模力指数脱敏摘要：`enabled`、`has_token`、`provider_batch_enabled`、`registered_adapter_count` |
+| `platform_runtime.key_pool` | object | 凭证池诊断：`redis_expected`（`DRAMATIQ_BROKER=redis` 时为 true）、`redis_available`、`redis_error_code`（脱敏错误分类，如 `not_configured` / `connection_failed` / `auth_failed`）、`using_in_memory_fallback` |
 | `nacos` | object | 仅 `NACOS_ENABLED=true` 时返回 |
 
 `database` / `redis` / `nacos` 对象字段：
@@ -2717,6 +2727,14 @@ curl -X GET "http://127.0.0.1:8000/api/geo-monitoring/answers/1"
 
 分析链路使用 LangGraph 编排：先计算确定性指标，再通过 Agent LLM 做语义分类、洞察和改进建议。数值指标仍由 SQL/Python 确定性计算，LLM 不得生成或覆盖统计口径。
 
+**LLM 降级与确定性指标：**
+
+- 采集完成且存在有效答案时，即使 Agent LLM 未配置、网络失败、限流、超时、provider 报错或结构化输出失败，分析链路仍会写入 `geo_platform_analysis`、`geo_metric_snapshot`、`geo_source_stat`、`geo_prompt_competitiveness` 等确定性快照。
+- 对可降级的 LLM 故障（未配置、超时、网络、限流、provider），`classify_answers` 会在单平台首次失败后熔断，跳过后续答案的重复 LLM 分类，尽快进入 `persist_results` 落库确定性指标。
+- 此时运行级 `analysis_status` 通常为 `partial_success`；各平台 `geo_platform_analysis.status` 可为 `partial_success`（LLM 步骤失败）或 `completed`（LLM 全成功）。
+- LLM 失败原因会脱敏写入 `geo_agent_execution`（含 `agent_code=analysis_orchestrator` 或具体 agent 的 `failed` 记录），并可在 `run.result_json.analysis_error` 中查看摘要；不得包含 API Key、Bearer Token 或完整连接串。
+- 手工触发接口 `POST /runs/{run_id}/analyze` 仍会在入队前校验 Agent LLM 配置（缺失时 HTTP `503`、`code=50301`）；采集完成后 worker 自动入队的分析在配置缺失时会降级执行并落库确定性指标。
+
 **Agent LLM 运行配置：**
 
 | 环境变量 | 类型 | 默认值 | 说明 |
@@ -2774,7 +2792,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/1/analyze"
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `run_id` | integer | 运行 ID |
-| `analysis_status` | string | 分析状态 |
+| `analysis_status` | string | 分析状态；LLM 全成功为 `completed`，LLM 部分/全部失败但确定性指标已落库为 `partial_success`，无有效答案为 `skipped`，未预期异常为 `failed` |
 | `platforms` | array | 各平台分析结果 |
 
 **`platforms[]` 元素字段：**

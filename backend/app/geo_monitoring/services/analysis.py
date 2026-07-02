@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -28,7 +29,13 @@ from sqlalchemy.orm import Mapped, Session, mapped_column, selectinload
 
 from app.core.config import Settings, settings as default_settings
 from app.core.exceptions import BusinessException
-from app.geo_monitoring.agents.llm import AgentLLMClient, AgentLLMConfig, create_agent_llm_client
+from app.geo_monitoring.adapters.errors import REDACTED, sanitize_message
+from app.geo_monitoring.agents.llm import (
+    AgentLLMClient,
+    AgentLLMConfig,
+    UnconfiguredAgentLLMClient,
+    create_agent_llm_client,
+)
 from app.geo_monitoring.models import (
     Answer,
     Brand,
@@ -47,6 +54,25 @@ from app.models.base import BaseModel
 JSON_VALUE = JSONB().with_variant(
     __import__("sqlalchemy", fromlist=["JSON"]).JSON(), "sqlite"
 )
+
+_ANALYSIS_ERROR_SECRET_PATTERNS = (
+    re.compile(r"sk-[A-Za-z0-9_-]+"),
+    re.compile(r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*\S+"),
+)
+
+
+def _sanitize_analysis_error_message(message: str) -> str:
+    from app.core.config import get_settings
+
+    cfg = get_settings()
+    secrets = (
+        cfg.AGENT_LLM_API_KEY,
+        cfg.DATABASE_URL,
+    )
+    sanitized = sanitize_message(message, secrets)
+    for pattern in _ANALYSIS_ERROR_SECRET_PATTERNS:
+        sanitized = pattern.sub(REDACTED, sanitized)
+    return sanitized
 
 
 class AgentExecution(BaseModel):
@@ -358,6 +384,84 @@ def build_agent_llm_config(settings: Settings | None = None) -> AgentLLMConfig:
         timeout_seconds=float(cfg.AGENT_LLM_TIMEOUT_SECONDS),
         max_attempts=cfg.AGENT_LLM_MAX_ATTEMPTS,
     )
+
+
+def resolve_agent_llm_client(
+    settings: Settings | None = None,
+) -> AgentLLMClient | UnconfiguredAgentLLMClient:
+    """解析 Agent LLM 客户端；配置缺失时返回本地失败占位客户端。"""
+    if settings is None:
+        from app.core.config import get_settings
+
+        cfg = get_settings()
+    else:
+        cfg = settings
+    missing: list[str] = []
+    if not cfg.AGENT_LLM_BASE_URL.strip():
+        missing.append("AGENT_LLM_BASE_URL")
+    if not cfg.AGENT_LLM_API_KEY.strip():
+        missing.append("AGENT_LLM_API_KEY")
+    if not cfg.AGENT_LLM_MODEL.strip():
+        missing.append("AGENT_LLM_MODEL")
+    if missing:
+        return UnconfiguredAgentLLMClient(missing_fields=tuple(missing))
+    return create_agent_llm_client(build_agent_llm_config(settings))
+
+
+def summarize_analysis_llm_failures(
+    platform_failures: dict[str, list[str]] | None,
+    execution_records: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """汇总 LLM 降级/失败信息，供 run.result_json.analysis_error 写入。"""
+    failures = platform_failures or {}
+    deduped_failures = {
+        platform: sorted(set(agent_codes))
+        for platform, agent_codes in failures.items()
+    }
+    failed_agents = sorted(
+        {
+            agent_code
+            for agent_codes in deduped_failures.values()
+            for agent_code in agent_codes
+        }
+    )
+    messages: list[str] = []
+    for record in execution_records or []:
+        if record.get("status") != "failed":
+            continue
+        message = (record.get("error_message") or "").strip()
+        if message and message not in messages:
+            messages.append(message)
+    summary = {
+        "kind": "llm_degraded",
+        "failed_agents": failed_agents,
+        "platform_failures": deduped_failures,
+    }
+    if messages:
+        summary["message"] = "; ".join(messages[:3])
+    return summary
+
+
+def record_run_analysis_error(
+    db: Session,
+    run: MonitorRun,
+    message: str,
+    *,
+    status: str = "failed",
+    commit: bool = True,
+) -> None:
+    """将脱敏后的分析失败摘要写回 run。"""
+    sanitized = _sanitize_analysis_error_message(message)
+    run.analysis_status = status
+    run.error_message = sanitized
+    result_json = dict(run.result_json or {})
+    result_json["analysis_error"] = {
+        "kind": "analysis_failed",
+        "message": sanitized,
+    }
+    run.result_json = result_json
+    if commit:
+        db.commit()
 
 
 # 根据运行 ID 加载分析所需的运行、品牌与成功答案上下文

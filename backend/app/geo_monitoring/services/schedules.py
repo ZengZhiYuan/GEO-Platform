@@ -325,6 +325,7 @@ def _create_scheduled_run(
     idempotency_key: str,
     planned_fire_time: datetime,
 ) -> MonitorRun:
+    from app.geo_monitoring.services import collection as collection_service
     from app.geo_monitoring.schemas import RunCreate, RunCreateCollectionSource
     from app.geo_monitoring.services.provider_batches import (
         create_provider_batches_for_run,
@@ -392,8 +393,15 @@ def _create_scheduled_run(
         platforms,
         max_attempts=_collection_max_attempts(),
     )
-    if provider_batch_enabled(run.collection_source):
-        create_provider_batches_for_run(db, run)
+    if provider_batch_enabled(
+        run.collection_source,
+        runtime_settings=collection_service.get_runtime().settings,
+    ):
+        create_provider_batches_for_run(
+            db,
+            run,
+            runtime_settings=collection_service.get_runtime().settings,
+        )
     now = datetime.now(timezone.utc)
     # 更新调度上次/下次运行时间
     schedule.last_run_at = now

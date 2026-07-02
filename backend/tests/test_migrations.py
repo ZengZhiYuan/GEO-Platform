@@ -565,3 +565,37 @@ def test_provider_batch_upgrade_sql_renders_table_and_fk():
     assert "geo_provider_batch" in sql
     assert "provider_batch_id" in sql
     assert "version_num='geo_monitoring_0012'" in sql
+
+
+def _molizhishu_provider_backfill_migration_text() -> str:
+    matches = sorted(VERSIONS_DIR.glob("*0016*molizhishu_provider*"))
+    assert len(matches) == 1, f"expected one 0016 migration, found {matches}"
+    return matches[0].read_text(encoding="utf-8")
+
+
+def test_molizhishu_provider_backfill_migration_updates_query_task_columns():
+    migration = _molizhishu_provider_backfill_migration_text()
+
+    assert 'revision = "geo_monitoring_0016"' in migration
+    assert 'down_revision = "geo_monitoring_0015"' in migration
+    for fragment in (
+        "provider_name",
+        "provider_task_id",
+        "provider_subtask_id",
+        "provider_request_id",
+        "provider_platform_code",
+        "provider_mode",
+        "provider_status",
+        "molizhishu_task_id",
+        "molizhishu_subtask_id",
+    ):
+        assert fragment in migration
+    assert "geo_provider_batch" not in migration or "INSERT INTO geo_provider_batch" not in migration
+
+
+def test_molizhishu_provider_backfill_upgrade_sql_renders_updates():
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0015:geo_monitoring_0016")
+
+    assert "provider_task_id" in sql
+    assert "molizhishu_task_id" in sql
+    assert "version_num='geo_monitoring_0016'" in sql

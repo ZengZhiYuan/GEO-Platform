@@ -121,11 +121,15 @@ def collection_env(session_factory, stub_broker, tmp_path, monkeypatch):
 
     llm = FakeLLMClient()
     monkeypatch.setattr(
-        "app.worker.actors.analysis.create_agent_llm_client",
+        "app.worker.actors.analysis.resolve_agent_llm_client",
         lambda *_args, **_kwargs: llm,
     )
     monkeypatch.setattr(
         "app.geo_monitoring.services.analysis.create_agent_llm_client",
+        lambda *_args, **_kwargs: llm,
+    )
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.analysis.resolve_agent_llm_client",
         lambda *_args, **_kwargs: llm,
     )
     try:
@@ -237,7 +241,7 @@ def test_analyze_run_persists_platform_analysis(collection_env, session_factory)
         assert rows[0].platform_code == "qwen"
 
 
-def test_analyze_run_marks_failed_when_agent_llm_not_configured(
+def test_analyze_run_persists_metrics_when_agent_llm_not_configured(
     session_factory, stub_broker, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("AGENT_LLM_BASE_URL", "")
@@ -257,7 +261,61 @@ def test_analyze_run_marks_failed_when_agent_llm_not_configured(
 
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == "partial_success"
+        assert (run.result_json or {}).get("analysis_error")
+
+        rows = db.execute(
+            select(PlatformAnalysis).where(PlatformAnalysis.run_id == seeded["run_id"])
+        ).scalars().all()
+        assert len(rows) == 1
+        assert rows[0].valid_answer_count == 1
+
+        from app.geo_monitoring.services.analysis import AgentExecution
+
+        orchestrator = db.execute(
+            select(AgentExecution).where(
+                AgentExecution.run_id == seeded["run_id"],
+                AgentExecution.agent_code == "analysis_orchestrator",
+            )
+        ).scalar_one_or_none()
+        assert orchestrator is not None
+        assert orchestrator.status == "failed"
+        assert orchestrator.error_message
+
+
+def test_analyze_run_records_sanitized_error_on_unexpected_failure(
+    session_factory, stub_broker, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("AGENT_LLM_BASE_URL", "https://agent.example.test/v1")
+    monkeypatch.setenv("AGENT_LLM_API_KEY", "test-agent-key")
+    monkeypatch.setenv("AGENT_LLM_MODEL", "agent-model")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "completed"
+        run.analysis_status = "skipped"
+        db.commit()
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("secret-key=sk-test-should-not-persist")
+
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis",
+        _boom,
+    )
+
+    with pytest.raises(RuntimeError):
+        analyze_run.fn(seeded["run_id"])
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
         assert run.analysis_status == "failed"
+        assert run.error_message
+        assert "sk-test-should-not-persist" not in (run.error_message or "")
+        assert (run.result_json or {}).get("analysis_error")
 
 
 def test_trigger_run_analysis_enqueues_worker(client, session_factory, monkeypatch):

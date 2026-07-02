@@ -195,6 +195,42 @@ def _resolve_molizhishu_platform(
     return str(mapping["molizhishu_platform"])
 
 
+def task_has_molizhishu_provider_submission(task: QueryTask) -> bool:
+    """任务是否已向模力指数提交过（含 request_json 或结构化 provider 字段）。"""
+    if task.provider_task_id or task.provider_subtask_id or task.provider_batch_id:
+        return True
+    request_json = task.request_json or {}
+    task_id = request_json.get("molizhishu_task_id")
+    subtask_id = request_json.get("molizhishu_subtask_id")
+    if isinstance(task_id, str) and task_id.strip():
+        return True
+    if isinstance(subtask_id, str) and subtask_id.strip():
+        return True
+    return False
+
+
+def run_eligible_for_provider_batch_creation(db: Session, run_id: int) -> bool:
+    """仅首次入队、全体 pending 且尚未提交 provider 的 Run 可自动补建 batch。"""
+    tasks = list(
+        db.execute(
+            select(QueryTask).where(
+                QueryTask.run_id == run_id,
+                QueryTask.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not tasks:
+        return False
+    for task in tasks:
+        if task.status != "pending":
+            return False
+        if task_has_molizhishu_provider_submission(task):
+            return False
+    return True
+
+
 def build_batch_items_for_run(db: Session, run: MonitorRun) -> list[ProviderBatchItem]:
     mappings = load_molizhishu_platform_mappings(db)
     tasks = list(

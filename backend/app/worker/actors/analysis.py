@@ -12,11 +12,11 @@ import dramatiq
 
 from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
-from app.geo_monitoring.agents.llm import create_agent_llm_client
 from app.geo_monitoring.models import MonitorRun, QueryTask
 from app.geo_monitoring.services.analysis import (
     begin_run_analysis,
-    build_agent_llm_config,
+    record_run_analysis_error,
+    resolve_agent_llm_client,
     run_analysis,
 )
 from app.geo_monitoring.services.runs import RUN_TERMINAL_STATUSES
@@ -116,21 +116,7 @@ def analyze_run(run_id: int) -> None:
                 return
             raise
 
-        try:
-            llm_client = create_agent_llm_client(build_agent_llm_config())
-        except BusinessException as exc:
-            if exc.code == 50301:
-                run = db.get(MonitorRun, run_id)
-                if run is not None:
-                    run.analysis_status = "failed"
-                    db.commit()
-                logger.warning(
-                    "analysis skipped run_id=%s: agent llm not configured",
-                    run_id,
-                )
-                return
-            raise
-
+        llm_client = resolve_agent_llm_client()
         result = run_analysis(db, run_id, llm_client=llm_client)
         logger.info(
             "analysis finished run_id=%s status=%s skip_reason=%s",
@@ -138,12 +124,11 @@ def analyze_run(run_id: int) -> None:
             result.get("analysis_status"),
             result.get("skip_reason"),
         )
-    except Exception:
+    except Exception as exc:
         db.rollback()
         run = db.get(MonitorRun, run_id)
         if run is not None:
-            run.analysis_status = "failed"
-            db.commit()
+            record_run_analysis_error(db, run, str(exc), status="failed")
         logger.exception("analysis failed run_id=%s", run_id)
         raise
     finally:

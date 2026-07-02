@@ -25,10 +25,10 @@ class AidsoPendingError(AdapterError):
     """Aidso 结果仍在生成，携带后续轮询所需状态。"""
 
     def __init__(self, *, pending_metadata: dict[str, Any]) -> None:
-        self.pending_metadata = pending_metadata
         super().__init__(
             "aidso result is still pending",
             category=ErrorCategory.PENDING,
+            pending_metadata=pending_metadata,
         )
 
 
