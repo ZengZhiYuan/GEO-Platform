@@ -38,6 +38,7 @@
 2. `GET /api/geo-monitoring/platform-endpoints?enabled=true`
    - 用于平台端多选控件、平台 Logo、Web/App 端展示（创建向导等场景仍需要）。
    - 官方平台码：`doubao`、`qwen` 等；第三方模力指数平台码：`molizhishu_*`（与 `collection_source=molizhishu` 配套）。
+   - 运维/管理端如需从模力指数官方拉取最新模型列表并回写本地 `geo_ai_platform`，可调用 `GET /platforms?refresh_molizhishu_models=true`；刷新后 `platform-endpoints` 分组口径与本地 `extra_config.base_platform/endpoint_type` 一致。
 3. 按页面需要加载字典：
    - `GET /api/geo-monitoring/prompt-types`
    - `GET /api/geo-monitoring/source-types`

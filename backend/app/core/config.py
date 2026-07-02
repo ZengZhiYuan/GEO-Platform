@@ -268,6 +268,9 @@ class Settings(BaseSettings):
         "https://business-api.molizhishu.com/api/business/eip-edge/ports/city-info"
     )
     MOLIZHISHU_REGIONS_CACHE_SECONDS: int = 300
+    MOLIZHISHU_MODELS_URL: str = (
+        "https://business-api.molizhishu.com/api/business/system/models"
+    )
 
     # Agent LLM
     AGENT_LLM_BASE_URL: str = ""

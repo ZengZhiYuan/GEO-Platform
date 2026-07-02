@@ -17,8 +17,11 @@ def list_platforms(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
     enabled: bool | None = Query(None),
+    refresh_molizhishu_models: bool = Query(False),
     db: Session = Depends(get_db),
 ) -> dict:
+    if refresh_molizhishu_models:
+        platform_service.refresh_molizhishu_platform_catalog(db)
     items, total = platform_service.list_platforms(
         db, page=page, page_size=page_size, enabled=enabled
     )

@@ -25,6 +25,7 @@ _PENDING_STATUSES = frozenset({"pending", "assigned", "processing"})
 _TERMINAL_FAILURE_STATUSES = frozenset({"failed", "error"})
 MOLIZHISHU_CALLBACK_PATH = "/api/geo-monitoring/provider-callbacks/molizhishu"
 CALLBACK_TOKEN_HEADER = "X-Callback-Token"
+MOLIZHISHU_MODELS_UNAVAILABLE_MESSAGE = "模力指数模型列表暂不可用，请稍后重试"
 
 
 class MolizhishuPendingError(AdapterError):
@@ -711,3 +712,78 @@ def platform_answer_from_molizhishu_result(
 def molizhishu_callback_result_status(result_data: dict[str, Any]) -> str | None:
     status = result_data.get("status")
     return status.strip() if isinstance(status, str) and status.strip() else None
+
+
+def get_available_models(
+    *,
+    url: str | None = None,
+    timeout_seconds: float | None = None,
+) -> list[dict[str, Any]]:
+    """查询模力指数支持的模型列表（无需认证）。"""
+    from app.core.exceptions import BusinessException
+
+    resolved_url = (url or settings.MOLIZHISHU_MODELS_URL).strip()
+    if not resolved_url:
+        raise BusinessException(
+            code=50210,
+            message=MOLIZHISHU_MODELS_UNAVAILABLE_MESSAGE,
+        )
+    timeout = max(
+        float(
+            timeout_seconds
+            if timeout_seconds is not None
+            else settings.MOLIZHISHU_REQUEST_TIMEOUT_SECONDS
+        ),
+        1.0,
+    )
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            response = client.get(resolved_url)
+    except httpx.TimeoutException as exc:
+        raise BusinessException(
+            code=50210,
+            message="模力指数模型列表请求超时，请稍后重试",
+        ) from exc
+    except httpx.RequestError as exc:
+        raise BusinessException(
+            code=50210,
+            message=MOLIZHISHU_MODELS_UNAVAILABLE_MESSAGE,
+        ) from exc
+
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise BusinessException(
+            code=50210,
+            message="模力指数模型列表返回无效响应",
+        ) from exc
+    if not isinstance(data, dict):
+        raise BusinessException(
+            code=50210,
+            message="模力指数模型列表返回无效响应",
+        )
+    if response.status_code >= 400 or data.get("success") is not True or data.get("code") != 200:
+        message = str(
+            data.get("message") or data.get("msg") or MOLIZHISHU_MODELS_UNAVAILABLE_MESSAGE
+        )
+        raise BusinessException(code=50210, message=message)
+
+    raw_items = data.get("data")
+    if not isinstance(raw_items, list):
+        raise BusinessException(
+            code=50210,
+            message="模力指数模型列表返回无效数据",
+        )
+
+    models: list[dict[str, Any]] = []
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        model_code = entry.get("modelCode")
+        model_name = entry.get("modelName")
+        if not isinstance(model_code, str) or not model_code.strip():
+            continue
+        if not isinstance(model_name, str) or not model_name.strip():
+            continue
+        models.append(entry)
+    return models
