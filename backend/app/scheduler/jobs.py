@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import TYPE_CHECKING, Callable
 
 from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy import select
 
+from app.core.timezone import from_store, now_store
 from app.geo_monitoring.models import MonitorSchedule
 from app.geo_monitoring.services import schedules as schedule_service
 
@@ -48,7 +49,7 @@ def execute_schedule_fire(
     session_factory: sessionmaker,
     planned_fire_time: datetime | None = None,
 ):
-    moment = planned_fire_time or datetime.now(timezone.utc)
+    moment = planned_fire_time or from_store(now_store())
     with session_factory() as db:
         schedule = schedule_service.get_schedule(db, schedule_id)
         if not schedule.enabled:

@@ -1,12 +1,13 @@
 """品牌与品牌别名服务。"""
 
-from datetime import datetime, timezone
+from datetime import datetime
 from enum import StrEnum
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
 from app.geo_monitoring.models import Brand, BrandAlias
 from app.geo_monitoring.repositories import brands as brand_repo
 from app.geo_monitoring.schemas import (
@@ -122,7 +123,7 @@ def delete_brand(db: Session, brand_id: int) -> None:
             status_code=409,
         )
     brand.is_deleted = True
-    brand.deleted_at = datetime.now(timezone.utc)
+    brand.deleted_at = now_store()
     db.commit()
 
 
@@ -187,5 +188,5 @@ def update_alias(
 def delete_alias(db: Session, alias_id: int) -> None:
     alias = get_alias(db, alias_id)
     alias.is_deleted = True
-    alias.deleted_at = datetime.now(timezone.utc)
+    alias.deleted_at = now_store()
     db.commit()

@@ -2,10 +2,16 @@
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, false, func
+from sqlalchemy import BigInteger, Boolean, DateTime, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
+
+
+def _now_store_default() -> datetime:
+    from app.core.timezone import now_store
+
+    return now_store()
 
 
 class BaseModel(Base):
@@ -19,12 +25,12 @@ class BaseModel(Base):
     )
     # 创建与更新时间
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, server_default=func.now(), nullable=False
+        DateTime, default=_now_store_default, nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
-        server_default=func.now(),
-        onupdate=func.now(),
+        default=_now_store_default,
+        onupdate=_now_store_default,
         nullable=False,
     )
     # 软删除标记与时间

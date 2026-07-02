@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import (
@@ -23,6 +23,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
 from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.reports.renderer import (
     build_report_context,
@@ -251,7 +252,7 @@ def generate_report_content(
         report.status = "completed"
         report.file_size = file_size
         report.checksum = checksum
-        report.completed_at = datetime.now(timezone.utc)
+        report.completed_at = now_store()
         report.error_message = None
 
         run = db.get(MonitorRun, report.run_id)
@@ -302,7 +303,7 @@ def delete_report(
             pass
 
     report.is_deleted = True
-    report.deleted_at = datetime.now(timezone.utc)
+    report.deleted_at = now_store()
     db.commit()
     db.refresh(report)
     return report
@@ -316,7 +317,7 @@ def purge_expired_reports(
     retention_days: int,
     now: datetime | None = None,
 ) -> int:
-    moment = now or datetime.now(timezone.utc)
+    moment = now or now_store()
     cutoff = moment - timedelta(days=retention_days)
     rows = list(
         db.execute(

@@ -12,11 +12,12 @@
 
 from collections.abc import Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.core.config import settings
+from app.core.timezone import STORE_TIMEZONE
 
 
 # 根据数据库类型构建 SQLAlchemy 引擎连接池参数
@@ -37,6 +38,19 @@ def _engine_options() -> dict:
 
 
 engine = create_engine(settings.DATABASE_URL, **_engine_options())
+
+
+@event.listens_for(engine, "connect")
+def _configure_connection_timezone(dbapi_connection, connection_record) -> None:
+    """PostgreSQL 会话使用应用存储时区，保证 func.now() 与业务写入一致。"""
+    if make_url(settings.DATABASE_URL).get_backend_name() != "postgresql":
+        return
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("SET TIME ZONE %s", (STORE_TIMEZONE,))
+    finally:
+        cursor.close()
+
 
 SessionLocal = sessionmaker(
     bind=engine,
