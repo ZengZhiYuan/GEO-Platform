@@ -2000,6 +2000,7 @@ Aidso 第三方数据源端侧平台编码（**历史只读**：数据库中可�
 | `MOLIZHISHU_CALLBACK_TOKEN` | string | 空 | 回调鉴权令牌（不得写入日志明文） |
 | `MOLIZHISHU_REGIONS_URL` | string | 见 `.env.example` | 模力指数区域列表上游地址（免鉴权 city-info） |
 | `MOLIZHISHU_REGIONS_CACHE_SECONDS` | int | `300` | 区域列表本地缓存 TTL（秒） |
+| `MOLIZHISHU_MODELS_URL` | string | `https://business-api.molizhishu.com/api/business/system/models` | 模力指数可用模型列表上游地址（免鉴权；供 `refresh_molizhishu_models` 使用） |
 
 > 启动校验：`MOLIZHISHU_ENABLED=true` 且 `MOLIZHISHU_API_TOKEN` 为空时，应用启动失败并抛出明确错误。`Settings.runtime_summary()` 中 `platforms.molizhishu` 仅输出 `enabled` / `base_url` / `has_token`，不得输出 token 明文。历史 `AIDSO_*` 配置暂保留兼容，仅用于续跑历史 pending 任务；新建 Run 使用 `official` 或 `molizhishu`。
 >
@@ -2022,7 +2023,18 @@ Aidso 第三方数据源端侧平台编码（**历史只读**：数据库中可�
 | **请求方式** | `GET` |
 | **接口路径** | `/api/geo-monitoring/platforms` |
 
-**Query 入参：** `page`、`page_size`（默认 10）、`enabled`（boolean，可选）
+**Query 入参：** `page`、`page_size`（默认 10）、`enabled`（boolean，可选）、`refresh_molizhishu_models`（boolean，默认 `false`）
+
+当 `refresh_molizhishu_models=true` 时，后端先调用模力指数 `GET /api/business/system/models`（配置项 `MOLIZHISHU_MODELS_URL`，**无需 token**）拉取可用模型列表，将 `adapter_type=molizhishu` 的平台同步写入/更新本地 `geo_ai_platform` 表，再按原有分页逻辑返回。远程调用失败时返回 `code=50210` 且不修改本地数据；仅显式刷新时才会触发远程同步，默认 `false` 行为与改造前一致。
+
+**同步口径（摘要）：**
+
+- 仅影响 `adapter_type=molizhishu` 平台，不改动官方平台与历史 Aidso 平台。
+- `clientType=mobile` 或 `modelCode` 以 `_mobile` 结尾：`platform_code=molizhishu_{modelCode}`、`endpoint_type=app`；否则 `platform_code=molizhishu_{modelCode}_web`、`endpoint_type=web`。
+- 已存在同 `platform_code` 时更新展示名与远程元数据，保留 `enabled`、`max_concurrency`、`timeout_seconds`、`search_enabled`、`citation_supported` 等运维/能力字段。
+- 远程新发现的平台默认 `enabled=false`，需管理端显式启用后再参与 Run 创建。
+- 生成的 `platform_code` 须满足 1–32 字符且仅含 ASCII 字母、数字、下划线（`^[A-Za-z0-9_]+$`）；超长或非法项跳过，不影响其余模型同步。
+- 本地 `provider_synced=true` 但本次远程未返回的模力指数平台：标记 `extra_config.remote_available=false`，不删除、不自动改 `enabled`。
 
 **出参：** 分页 [AIPlatformOut](#28-aiplatformoutai-平台) 列表
 
