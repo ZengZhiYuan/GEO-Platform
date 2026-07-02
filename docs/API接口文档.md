@@ -359,7 +359,15 @@
 | `error_message` | string/null | 错误信息 |
 | `last_error_code` | string/null | 最近一次错误码 |
 | `last_error_message` | string/null | 最近一次错误信息 |
-| `provider_request_id` | string/null | 上游请求 ID |
+| `provider_request_id` | string/null | 上游请求 ID（模力指数通常为 subTaskId） |
+| `provider_name` | string/null | 第三方采集 provider 名称（模力指数为 `molizhishu`） |
+| `provider_task_id` | string/null | 模力指数主任务 `taskId` |
+| `provider_subtask_id` | string/null | 模力指数子任务 `subTaskId` |
+| `provider_platform_code` | string/null | 模力指数 provider 平台标识（如 `doubao`、`qianwen`） |
+| `provider_mode` | string/null | 模力指数采集模式 |
+| `provider_status` | string/null | 模力指数子任务最近状态 |
+| `provider_error_message` | string/null | 模力指数 provider 错误信息 |
+| `provider_batch_id` | integer/null | 关联 ProviderBatch ID（批量路径） |
 | `latency_ms` | integer/null | 延迟毫秒 |
 | `queued_at` | string/null | 入队时间 |
 | `started_at` | string/null | 开始时间 |
@@ -578,8 +586,10 @@ curl -X GET "http://127.0.0.1:8000/api/geo-monitoring/health"
 | `database` | object | 数据库探测结果 |
 | `redis` | object | Redis 探测结果 |
 | `platform_runtime` | object | 各 AI 平台运行时脱敏诊断 |
-| `platform_runtime.collection_ready` | boolean | DB 中已启用平台是否均满足运行时 adapter / 凭证 |
+| `platform_runtime.collection_ready` | boolean | DB 中已启用平台是否均满足运行时 adapter / 凭证；`APP_ENV=prod` 时若 molizhishu 已启用但无 adapter 注册或 key-pool Redis 不可用也会置为 `false` |
 | `platform_runtime.platforms[]` | array | 每项含 `platform_code`、`db_enabled`、`runtime_configured`、`credential_count`、`adapter_registered`、`ready_for_collection` |
+| `platform_runtime.molizhishu` | object | 模力指数脱敏摘要：`enabled`、`has_token`、`provider_batch_enabled`、`registered_adapter_count` |
+| `platform_runtime.key_pool` | object | 凭证池诊断：`redis_expected`（`DRAMATIQ_BROKER=redis` 时为 true）、`redis_available`、`redis_error_code`（脱敏错误分类，如 `not_configured` / `connection_failed` / `auth_failed`）、`using_in_memory_fallback` |
 | `nacos` | object | 仅 `NACOS_ENABLED=true` 时返回 |
 
 `database` / `redis` / `nacos` 对象字段：

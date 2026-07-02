@@ -485,3 +485,81 @@ def test_smoke_script_exits_without_token_from_repo_root_command():
     )
     assert result.returncode != 0
     assert "MOLIZHISHU_API_TOKEN" in (result.stdout + result.stderr)
+
+
+@respx.mock
+def test_max_poll_limit_syncs_provider_fields_from_request_json(
+    session_factory, stub_broker, tmp_path
+):
+    _make_runtime(session_factory, tmp_path, max_polls=1)
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(
+            200,
+            json=_submit_payload(task_id="task-mlz-1", subtask_id="sub-1"),
+        )
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db)
+
+    _dispatch_task(seeded["task_ids"][0])
+
+    with session_factory() as db:
+        task = db.get(QueryTask, seeded["task_ids"][0])
+        assert task.status == "failed"
+        assert task.provider_name == "molizhishu"
+        assert task.provider_task_id == "task-mlz-1"
+        assert task.provider_subtask_id == "sub-1"
+        assert task.provider_request_id == "sub-1"
+        assert task.provider_platform_code == MOLIZHISHU_PLATFORM
+        assert task.provider_mode == "search"
+        assert task.provider_status == "processing"
+
+
+@respx.mock
+def test_immediate_failed_result_syncs_provider_fields(
+    molizhishu_collection_env, session_factory
+):
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(
+            200,
+            json=_submit_payload(task_id="task-fail-1", subtask_id="sub-fail-1"),
+        )
+    )
+    respx.get(f"{BASE_URL}/task/result/task-fail-1/sub-fail-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "status": "failed",
+                    "errorMessage": "provider timeout",
+                },
+            },
+        )
+    )
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db)
+
+    _dispatch_task(seeded["task_ids"][0])
+
+    with session_factory() as db:
+        task = db.get(QueryTask, seeded["task_ids"][0])
+        assert task.status == "failed"
+        assert task.provider_name == "molizhishu"
+        assert task.provider_task_id == "task-fail-1"
+        assert task.provider_subtask_id == "sub-fail-1"
+        assert task.provider_status == "failed"
+        assert task.provider_error_message == "provider timeout"

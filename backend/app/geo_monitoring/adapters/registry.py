@@ -54,6 +54,12 @@ class AdapterRegistry:
         return tuple(sorted(self._adapters))
 
 
+def count_registered_molizhishu_adapters(adapter_registry: AdapterRegistry) -> int:
+    return sum(
+        1 for code in adapter_registry.registered_codes() if code.startswith("molizhishu_")
+    )
+
+
 def build_adapter_registry(
     runtime_settings: Any | None = None,
     *,

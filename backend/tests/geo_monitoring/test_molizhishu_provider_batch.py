@@ -670,6 +670,290 @@ def test_provider_batch_disabled_for_official_runs():
     assert provider_batch_enabled("molizhishu") is True
 
 
+def _seed_molizhishu_run_without_batches(
+    db: Session,
+    *,
+    prompt_count: int,
+    platform_codes: list[str],
+) -> MonitorRun:
+    project = MonitorProject(project_name="ProviderBatchMissing", status="active")
+    db.add(project)
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompts: list[Prompt] = []
+    for index in range(prompt_count):
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code=f"p{index + 1}",
+            prompt_text=f"问题 {index + 1}",
+        )
+        db.add(prompt)
+        prompts.append(prompt)
+    db.flush()
+    for platform_code in platform_codes:
+        mapping = MOLIZHISHU_PLATFORM_MAPPINGS[platform_code]
+        db.add(
+            AIPlatform(
+                platform_code=platform_code,
+                platform_name=platform_code,
+                model_name=f"molizhishu:{mapping['molizhishu_platform']}",
+                adapter_type="molizhishu",
+                enabled=True,
+                extra_config={"molizhishu_platform": mapping["molizhishu_platform"]},
+            )
+        )
+    task_count = prompt_count * len(platform_codes)
+    run = MonitorRun(
+        run_no="RUN-PB-MISSING",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version=prompt_set.version_no,
+        collection_source="molizhishu",
+        provider_mode_by_platform={code: "search" for code in platform_codes},
+        provider_screenshot=0,
+        platform_codes=platform_codes,
+        status="collecting",
+        collection_status="running",
+        total_tasks=task_count,
+        expected_query_count=task_count,
+    )
+    db.add(run)
+    db.flush()
+    for prompt in prompts:
+        for platform_code in platform_codes:
+            key_source = f"{run.run_no}:{prompt.id}:{platform_code}"
+            db.add(
+                QueryTask(
+                    run_id=run.id,
+                    prompt_id=prompt.id,
+                    platform_code=platform_code,
+                    idempotency_key=sha256(key_source.encode("utf-8")).hexdigest(),
+                    status="pending",
+                    request_json={
+                        "prompt_text": prompt.prompt_text,
+                        "prompt_code": prompt.prompt_code,
+                    },
+                )
+            )
+    db.commit()
+    return run
+
+
+def test_enqueue_missing_batch_creates_batches_instead_of_single_task(
+    provider_batch_env, session_factory
+):
+    from app.worker.actors.collection import collect_provider_batch, collect_query_task
+
+    sent_single: list[int] = []
+    sent_batch: list[int] = []
+
+    original_single = collect_query_task.send
+    original_batch = collect_provider_batch.send
+
+    def capture_single(task_id: int) -> None:
+        sent_single.append(task_id)
+
+    def capture_batch(batch_id: int) -> None:
+        sent_batch.append(batch_id)
+
+    collect_query_task.send = capture_single
+    collect_provider_batch.send = capture_batch
+    try:
+        with session_factory() as db:
+            run = _seed_molizhishu_run_without_batches(
+                db,
+                prompt_count=1,
+                platform_codes=PLATFORM_CODES[:2],
+            )
+            collection_service.enqueue_run_query_tasks(run.id, db=db)
+            batches = batch_repo.list_by_run_id(db, run.id)
+            tasks = db.query(QueryTask).filter(QueryTask.run_id == run.id).all()
+    finally:
+        collect_query_task.send = original_single
+        collect_provider_batch.send = original_batch
+
+    assert len(batches) == 1
+    assert all(task.provider_batch_id is not None for task in tasks)
+    assert sent_batch == [batches[0].id]
+    assert sent_single == []
+
+
+def test_enqueue_missing_batch_fails_without_single_task_fallback(
+    provider_batch_env, session_factory, monkeypatch
+):
+    from app.worker.actors.collection import collect_query_task
+
+    sent_single: list[int] = []
+    original_single = collect_query_task.send
+    collect_query_task.send = lambda task_id: sent_single.append(task_id)
+
+    def reject_batch_creation(db, run, *, runtime_settings=None):
+        raise ValueError("molizhishu provider batch missing")
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.provider_batches.create_provider_batches_for_run",
+        reject_batch_creation,
+    )
+    try:
+        with session_factory() as db:
+            run = _seed_molizhishu_run_without_batches(
+                db,
+                prompt_count=1,
+                platform_codes=PLATFORM_CODES[:1],
+            )
+            enqueued = collection_service.enqueue_run_query_tasks(run.id, db=db)
+            tasks = db.query(QueryTask).filter(QueryTask.run_id == run.id).all()
+            refreshed_run = db.get(MonitorRun, run.id)
+    finally:
+        collect_query_task.send = original_single
+
+    assert enqueued == 0
+    assert sent_single == []
+    assert all(task.status == "failed" for task in tasks)
+    assert all("molizhishu provider batch missing" in (task.error_message or "") for task in tasks)
+    assert refreshed_run.status == "failed"
+
+
+def _seed_historical_molizhishu_run_without_batches(
+    db: Session,
+    *,
+    platform_codes: list[str],
+) -> tuple[MonitorRun, QueryTask, QueryTask]:
+    """模拟历史单任务 Run：无 batch，一条 success + 一条 failed。"""
+    project = MonitorProject(project_name="HistoricalSingleTask", status="active")
+    db.add(project)
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompts = [
+        Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="p1",
+            prompt_text="问题 1",
+        ),
+        Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="p2",
+            prompt_text="问题 2",
+        ),
+    ]
+    db.add_all(prompts)
+    db.flush()
+    for platform_code in platform_codes:
+        mapping = MOLIZHISHU_PLATFORM_MAPPINGS[platform_code]
+        db.add(
+            AIPlatform(
+                platform_code=platform_code,
+                platform_name=platform_code,
+                model_name=f"molizhishu:{mapping['molizhishu_platform']}",
+                adapter_type="molizhishu",
+                enabled=True,
+                extra_config={"molizhishu_platform": mapping["molizhishu_platform"]},
+            )
+        )
+    run = MonitorRun(
+        run_no="RUN-HIST-18",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version=prompt_set.version_no,
+        collection_source="molizhishu",
+        provider_mode_by_platform={platform_codes[0]: "search"},
+        provider_screenshot=0,
+        platform_codes=platform_codes,
+        status="partial_success",
+        collection_status="partial_success",
+        total_tasks=2,
+        expected_query_count=2,
+        succeeded_tasks=1,
+        failed_tasks=1,
+    )
+    db.add(run)
+    db.flush()
+    success_task = QueryTask(
+        run_id=run.id,
+        prompt_id=prompts[0].id,
+        platform_code=platform_codes[0],
+        idempotency_key=sha256(b"hist-success").hexdigest(),
+        status="success",
+        provider_name="molizhishu",
+        provider_task_id="task-hist-success",
+        provider_subtask_id="sub-hist-success",
+        request_json={
+            "prompt_text": prompts[0].prompt_text,
+            "molizhishu_task_id": "task-hist-success",
+            "molizhishu_subtask_id": "sub-hist-success",
+        },
+    )
+    failed_task = QueryTask(
+        run_id=run.id,
+        prompt_id=prompts[1].id,
+        platform_code=platform_codes[0],
+        idempotency_key=sha256(b"hist-failed").hexdigest(),
+        status="failed",
+        error_code="invalid_request",
+        error_message="provider timeout",
+        request_json={
+            "prompt_text": prompts[1].prompt_text,
+            "molizhishu_task_id": "task-hist-failed",
+            "molizhishu_subtask_id": "sub-hist-failed",
+        },
+        provider_name="molizhishu",
+        provider_task_id="task-hist-failed",
+        provider_subtask_id="sub-hist-failed",
+    )
+    db.add_all([success_task, failed_task])
+    db.commit()
+    return run, success_task, failed_task
+
+
+def test_retry_failed_on_historical_run_without_batch_uses_single_task_path(
+    provider_batch_env, session_factory
+):
+    from app.geo_monitoring.services.runs import retry_failed_tasks
+    from app.worker.actors.collection import collect_provider_batch, collect_query_task
+
+    sent_single: list[int] = []
+    sent_batch: list[int] = []
+    original_single = collect_query_task.send
+    original_batch = collect_provider_batch.send
+    collect_query_task.send = lambda task_id: sent_single.append(task_id)
+    collect_provider_batch.send = lambda batch_id: sent_batch.append(batch_id)
+    try:
+        with session_factory() as db:
+            run, success_task, failed_task = _seed_historical_molizhishu_run_without_batches(
+                db,
+                platform_codes=PLATFORM_CODES[:1],
+            )
+            retry_failed_tasks(db, run.id)
+            batches = batch_repo.list_by_run_id(db, run.id)
+            success_task = db.get(QueryTask, success_task.id)
+            failed_task = db.get(QueryTask, failed_task.id)
+    finally:
+        collect_query_task.send = original_single
+        collect_provider_batch.send = original_batch
+
+    assert batches == []
+    assert success_task.status == "success"
+    assert success_task.provider_batch_id is None
+    assert failed_task.status == "queued"
+    assert failed_task.provider_batch_id is None
+    assert sent_batch == []
+    assert sent_single == [failed_task.id]
+
+
 def test_create_provider_batches_rejected_when_molizhishu_not_configured(db):
     from app.core.config import Settings
     from app.core.exceptions import BusinessException

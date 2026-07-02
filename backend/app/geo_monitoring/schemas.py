@@ -888,6 +888,14 @@ class QueryTaskOut(BaseModel):
     last_error_code: str | None = None
     last_error_message: str | None = None
     provider_request_id: str | None = None
+    provider_name: str | None = None
+    provider_task_id: str | None = None
+    provider_subtask_id: str | None = None
+    provider_platform_code: str | None = None
+    provider_mode: str | None = None
+    provider_status: str | None = None
+    provider_error_message: str | None = None
+    provider_batch_id: int | None = None
     latency_ms: int | None
     queued_at: datetime | None = None
     started_at: datetime | None

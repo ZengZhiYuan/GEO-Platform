@@ -31,10 +31,10 @@ class MolizhishuPendingError(AdapterError):
     """模力指数子任务仍在执行，携带后续轮询所需状态。"""
 
     def __init__(self, *, pending_metadata: dict[str, Any]) -> None:
-        self.pending_metadata = pending_metadata
         super().__init__(
             "molizhishu result is still pending",
             category=ErrorCategory.PENDING,
+            pending_metadata=pending_metadata,
         )
 
 
@@ -118,6 +118,7 @@ class MolizhishuAdapter:
                 f"molizhishu subtask stopped: {error_message}",
                 category=ErrorCategory.CANCELLED,
                 secrets=(api_key,),
+                pending_metadata=pending_metadata,
             )
         elif status in _TERMINAL_FAILURE_STATUSES:
             error_message = _result_error_message(result_data)
@@ -126,6 +127,7 @@ class MolizhishuAdapter:
                 category=ErrorCategory.INVALID_REQUEST,
                 secrets=(api_key,),
                 provider_error_message=error_message,
+                pending_metadata=pending_metadata,
             )
         elif status != "completed":
             raise AdapterError(
