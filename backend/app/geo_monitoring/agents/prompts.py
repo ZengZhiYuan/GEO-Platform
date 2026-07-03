@@ -98,22 +98,27 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
     ),
     "generate_questions": PromptTemplate(
         key="generate_questions",
-        version="1.0.0",
+        version="1.1.0",
         system=(
-            "你是 AI 应用监测配置助手。生成用于 AI 平台监测的用户提问候选。"
+            "你是 AI 应用监测配置助手。根据品牌、行业、区域、竞品与问题词库模板参考，"
+            "生成用于 AI 平台监测的用户提问候选。"
             "只输出符合 JSON Schema 的 JSON，不要输出其它内容。"
         ),
         user=(
             "品牌名称：{brand_name}\n"
-            "行业/品类：{category}\n"
+            "适用行业：{industry}\n"
             "区域：{region}\n"
-            "核心关键词：{core_keywords}\n"
             "竞品：{competitors}\n"
+            "是否使用模板参考：{is_use_model}\n"
+            "模板参考（来自 geo_prompt_library，按核心词分组各选 1 条）：\n"
+            "{reference_templates}\n"
             "数量上限：{limit}\n\n"
             "输出字段：questions（数组，每项含 prompt_text、prompt_type、"
             "core_keyword 可为 null）。prompt_type 只能是 "
             "brand_sentiment|brand_info|category_sentiment|"
-            "competitor_comparison|category_recommendation 之一。"
+            "competitor_comparison|category_recommendation 之一。\n"
+            "若提供了模板参考，请结合品牌名、区域与竞品改写问题，"
+            "不要照搬模板中的其他品牌名。"
         ),
     ),
     "cluster_evaluation_tags": PromptTemplate(

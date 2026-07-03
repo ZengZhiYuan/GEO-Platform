@@ -37,8 +37,11 @@ def generate_competitors_global(payload: AiCompetitorsGenerateIn) -> dict:
     "/ai/questions:generate",
     summary="AI 生成监测问题候选（无 project_id，创建向导推荐）",
 )
-def generate_questions_global(payload: AiQuestionsGenerateIn) -> dict:
-    data = ai_generation_service.generate_questions(payload)
+def generate_questions_global(
+    payload: AiQuestionsGenerateIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    data = ai_generation_service.generate_questions(db, payload)
     return success(data)
 
 

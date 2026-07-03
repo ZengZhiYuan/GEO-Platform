@@ -664,11 +664,11 @@ class AiCompetitorsGenerateOut(BaseModel):
 
 class AiQuestionsGenerateIn(BaseModel):
     brand_name: str = Field(min_length=1, max_length=255)
-    category: str | None = Field(default=None, max_length=100)
     region: str | None = Field(default=None, max_length=100)
-    core_keywords: list[str] = Field(default_factory=list, max_length=20)
+    industry: str = Field(default="文旅演艺", max_length=100)
     competitors: list[str] = Field(default_factory=list, max_length=20)
-    limit: int = Field(default=10, ge=1, le=50)
+    is_use_model: bool = Field(default=True, description="是否使用 geo_prompt_library 模板参考")
+    limit: int = Field(default=5, ge=1, le=50)
 
     @field_validator("brand_name", mode="before")
     @classmethod
@@ -677,14 +677,20 @@ class AiQuestionsGenerateIn(BaseModel):
             return value.strip()
         return value
 
-    @field_validator("category", "region")
+    @field_validator("region")
     @classmethod
-    def strip_optional_fields(cls, value: str | None) -> str | None:
+    def strip_region(cls, value: str | None) -> str | None:
         return _strip_optional(value)
 
-    @field_validator("core_keywords", "competitors")
+    @field_validator("industry")
     @classmethod
-    def normalize_keyword_lists(cls, value: list[str]) -> list[str]:
+    def strip_industry(cls, value: str) -> str:
+        cleaned = value.strip()
+        return cleaned or "文旅演艺"
+
+    @field_validator("competitors")
+    @classmethod
+    def normalize_competitors(cls, value: list[str]) -> list[str]:
         normalized: list[str] = []
         for item in value:
             cleaned = item.strip()
