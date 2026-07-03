@@ -669,3 +669,55 @@ def test_molizhishu_submit_includes_callback_headers_when_enabled(monkeypatch):
     )
     assert payload["callbackHeaders"] == {"X-Callback-Token": "cb-secret"}
     assert "token=" not in payload["callbackUrl"]
+
+
+MODELS_URL = "https://molizhishu.test/api/business/system/models"
+
+
+def _models_payload() -> dict:
+    return {
+        "success": True,
+        "code": 200,
+        "message": "操作成功",
+        "data": [
+            {
+                "modelCode": "doubao",
+                "modelName": "豆包",
+                "description": "字节跳动的豆包大模型",
+                "clientType": "web",
+            }
+        ],
+    }
+
+
+@respx.mock
+def test_get_available_models_parses_successful_response():
+    from app.geo_monitoring.adapters.molizhishu import get_available_models
+
+    respx.get(MODELS_URL).mock(return_value=httpx.Response(200, json=_models_payload()))
+
+    models = get_available_models(
+        url=MODELS_URL,
+        timeout_seconds=0.2,
+    )
+
+    assert len(models) == 1
+    assert models[0]["modelCode"] == "doubao"
+
+
+@respx.mock
+def test_get_available_models_raises_on_upstream_failure():
+    from app.core.exceptions import BusinessException
+    from app.geo_monitoring.adapters.molizhishu import get_available_models
+
+    respx.get(MODELS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={"success": False, "code": 500, "message": "fail", "data": []},
+        )
+    )
+
+    with pytest.raises(BusinessException) as exc_info:
+        get_available_models(url=MODELS_URL, timeout_seconds=0.2)
+
+    assert exc_info.value.code == 50210

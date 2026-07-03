@@ -1,12 +1,13 @@
 """核心词服务。"""
 
-from datetime import datetime, timezone
+from datetime import datetime
 from enum import StrEnum
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
 from app.geo_monitoring.models import CoreKeyword
 from app.geo_monitoring.repositories import core_keywords as core_keyword_repo
 from app.geo_monitoring.schemas import CoreKeywordCreate, CoreKeywordUpdate
@@ -96,5 +97,5 @@ def update_core_keyword(
 def delete_core_keyword(db: Session, keyword_id: int) -> None:
     keyword = get_core_keyword(db, keyword_id)
     keyword.is_deleted = True
-    keyword.deleted_at = datetime.now(timezone.utc)
+    keyword.deleted_at = now_store()
     db.commit()

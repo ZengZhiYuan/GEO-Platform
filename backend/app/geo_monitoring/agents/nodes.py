@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
+
+from app.core.timezone import now_store
 from decimal import Decimal
 from typing import Any, Protocol
 from sqlalchemy import select
@@ -60,9 +62,9 @@ class LLMClientProtocol(Protocol):
         ...
 
 
-# 返回当前 UTC 时间
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+# 返回当前数据表存储时间
+def _store_now() -> datetime:
+    return now_store()
 
 
 # 将 None 的 Decimal 转为零值
@@ -424,7 +426,7 @@ def generate_insights(state: AnalysisState, *, llm_client: LLMClientProtocol) ->
 # 将分析结果持久化到数据库并更新运行状态
 def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
     run_id = state["run_id"]
-    now = _utcnow()
+    now = _store_now()
     run = db.execute(
         select(MonitorRun).where(MonitorRun.id == run_id)
     ).scalar_one()
@@ -682,7 +684,7 @@ def _execution_record_from_result(
     request: AgentLLMRequest,
     result: AgentLLMResult | AgentLLMFailure,
 ) -> dict[str, Any]:
-    now = _utcnow()
+    now = _store_now()
     if isinstance(result, AgentLLMFailure):
         return {
             "run_id": run_id,

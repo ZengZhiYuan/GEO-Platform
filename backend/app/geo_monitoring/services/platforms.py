@@ -1,5 +1,6 @@
 """AI 平台配置服务。"""
 
+import re
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -181,6 +182,8 @@ MOLIZHISHU_PLATFORMS = tuple(
 
 DEFAULT_PLATFORMS = (*OFFICIAL_PLATFORMS, *MOLIZHISHU_PLATFORMS)
 
+PLATFORM_CODE_MAX_LENGTH = 32
+_PLATFORM_CODE_PATTERN = re.compile(r"^[A-Za-z0-9_]+$")
 
 MolizhishuPlatformMapping = dict[str, str | tuple[str, ...]]
 
@@ -240,6 +243,147 @@ def load_molizhishu_platform_mappings(
         for platform in platforms
         if platform.adapter_type == "molizhishu"
     }
+
+
+def fetch_molizhishu_available_models() -> list[dict[str, Any]]:
+    """调用模力指数远程接口获取可用模型列表。"""
+    from app.geo_monitoring.adapters.molizhishu import get_available_models
+
+    return get_available_models()
+
+
+def _remote_model_identity(model: dict[str, Any]) -> tuple[str, str, str, str]:
+    model_code = str(model["modelCode"]).strip()
+    client_type = str(model.get("clientType") or "").strip().lower()
+    is_mobile = client_type == "mobile" or model_code.endswith("_mobile")
+    if is_mobile:
+        platform_code = f"molizhishu_{model_code}"
+        endpoint_type = "app"
+        base_platform = (
+            model_code[: -len("_mobile")]
+            if model_code.endswith("_mobile")
+            else model_code
+        )
+    else:
+        platform_code = f"molizhishu_{model_code}_web"
+        endpoint_type = "web"
+        base_platform = model_code
+    return platform_code, base_platform, endpoint_type, model_code
+
+
+def _is_valid_platform_code(platform_code: str) -> bool:
+    if not platform_code or len(platform_code) > PLATFORM_CODE_MAX_LENGTH:
+        return False
+    return _PLATFORM_CODE_PATTERN.fullmatch(platform_code) is not None
+
+
+def _build_remote_sync_extra_config(
+    *,
+    model: dict[str, Any],
+    platform_code: str,
+    base_platform: str,
+    endpoint_type: str,
+    model_code: str,
+    existing_extra: dict[str, Any] | None = None,
+    is_new_platform: bool = False,
+) -> dict[str, Any]:
+    extra = dict(existing_extra or {})
+    extra.update(
+        {
+            "molizhishu_platform": model_code,
+            "base_platform": base_platform,
+            "endpoint_type": endpoint_type,
+            "provider_description": str(model.get("description") or ""),
+            "provider_client_type": str(model.get("clientType") or "").strip() or None,
+            "remote_available": True,
+            "provider_synced": True,
+        }
+    )
+    mapping = MOLIZHISHU_PLATFORM_MAPPINGS.get(platform_code)
+    if is_new_platform:
+        extra.setdefault("default_mode", "reasoning_search")
+        extra.setdefault("supported_modes", list(_MOLIZHISHU_REASONING_SEARCH_MODES))
+    elif mapping:
+        extra.setdefault("default_mode", mapping["default_mode"])
+        extra.setdefault("supported_modes", list(mapping["supported_modes"]))
+    else:
+        extra.setdefault("default_mode", "reasoning_search")
+        extra.setdefault("supported_modes", list(_MOLIZHISHU_REASONING_SEARCH_MODES))
+    return extra
+
+
+def sync_molizhishu_platforms(
+    db: Session, remote_models: list[dict[str, Any]]
+) -> set[str]:
+    """将模力指数远程模型列表同步到本地 AIPlatform 表，返回本次新写入的平台编码。"""
+    synced_codes: set[str] = set()
+    newly_created: set[str] = set()
+    for model in remote_models:
+        platform_code, base_platform, endpoint_type, model_code = _remote_model_identity(
+            model
+        )
+        if not _is_valid_platform_code(platform_code):
+            continue
+        synced_codes.add(platform_code)
+        platform_name = str(model["modelName"]).strip()
+        model_name = f"molizhishu:{model_code}"
+        existing = platform_repo.get_by_code(db, platform_code)
+        if existing is None:
+            extra_config = _build_remote_sync_extra_config(
+                model=model,
+                platform_code=platform_code,
+                base_platform=base_platform,
+                endpoint_type=endpoint_type,
+                model_code=model_code,
+                is_new_platform=True,
+            )
+            db.add(
+                AIPlatform(
+                    platform_code=platform_code,
+                    platform_name=platform_name,
+                    adapter_type="molizhishu",
+                    model_name=model_name,
+                    search_enabled=True,
+                    citation_supported=True,
+                    enabled=True,
+                    extra_config=extra_config,
+                )
+            )
+            newly_created.add(platform_code)
+            continue
+
+        if existing.adapter_type != "molizhishu":
+            continue
+
+        existing.platform_name = platform_name
+        existing.model_name = model_name
+        existing.extra_config = _build_remote_sync_extra_config(
+            model=model,
+            platform_code=platform_code,
+            base_platform=base_platform,
+            endpoint_type=endpoint_type,
+            model_code=model_code,
+            existing_extra=_coerce_extra_config(existing.extra_config),
+        )
+
+    for platform in platform_repo.list_molizhishu_platforms(db):
+        extra = dict(_coerce_extra_config(platform.extra_config))
+        if not extra.get("provider_synced"):
+            continue
+        if platform.platform_code in synced_codes:
+            continue
+        extra["remote_available"] = False
+        extra["provider_synced"] = True
+        platform.extra_config = extra
+
+    db.commit()
+    return newly_created
+
+
+def refresh_molizhishu_platform_catalog(db: Session) -> set[str]:
+    """先拉取远程模型列表，再写入本地 AIPlatform，返回本次新写入的平台编码。"""
+    remote_models = fetch_molizhishu_available_models()
+    return sync_molizhishu_platforms(db, remote_models)
 
 
 # 按平台编码查询 AI 平台，不存在则抛业务异常

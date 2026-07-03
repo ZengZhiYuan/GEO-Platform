@@ -8,6 +8,7 @@
 
 - 新库建表：ORM 和 Alembic 建表迁移使用 `DateTime()`，PostgreSQL 下会生成 `timestamp without time zone`。
 - 现有库转换：新增 Alembic 迁移 `geo_monitoring_0015`，并提供手工脚本 `backend/scripts/migrate_timestamptz_to_timestamp.sql`。
+- 应用写入：业务代码通过 `app.core.timezone.now_store()` 写入 naive 上海墙钟时间；PostgreSQL 连接会执行 `SET TIME ZONE` 与固定存储时区 `Asia/Shanghai`（`STORE_TIMEZONE`）对齐，保证数据库会话内 `now()` 与 Python 写入口径一致。
 
 默认转换口径为上海时间：`timestamptz_col AT TIME ZONE 'Asia/Shanghai'`。转换后会把同一个绝对时间保存为北京时间墙钟值，例如 `2026-07-02 00:00:00+00` 会落成无时区的 `2026-07-02 08:00:00`。只有明确希望保存 UTC 墙钟值时，才把 `app_timezone` 覆盖为 `UTC`。
 

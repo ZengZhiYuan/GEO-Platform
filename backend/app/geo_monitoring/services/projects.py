@@ -1,11 +1,12 @@
 """监测项目服务。"""
 
-from datetime import datetime, timezone
+from datetime import datetime
 from enum import StrEnum
 
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
 from app.geo_monitoring.models import MonitorProject
 from app.geo_monitoring.repositories import projects as project_repo
 from app.geo_monitoring.services.tenant_access import (
@@ -166,7 +167,7 @@ def delete_project(db: Session, project_id: int) -> None:
             status_code=409,
         )
     project.is_deleted = True
-    project.deleted_at = datetime.now(timezone.utc)
+    project.deleted_at = now_store()
     db.commit()
 
 

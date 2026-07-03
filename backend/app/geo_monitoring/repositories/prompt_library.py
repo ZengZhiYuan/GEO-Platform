@@ -68,6 +68,74 @@ def list_entries(
     return items, total
 
 
+def _library_filter_conditions(*, industry: str) -> list:
+    return [
+        PromptLibrary.is_deleted.is_(False),
+        PromptLibrary.enabled.is_(True),
+        PromptLibrary.industry == industry.strip(),
+    ]
+
+
+def _normalize_group_key(keyword: str | None) -> str:
+    return (keyword or "").strip() or "__none__"
+
+
+def _empty_core_keyword_condition():
+    return or_(
+        PromptLibrary.default_core_keyword.is_(None),
+        func.trim(PromptLibrary.default_core_keyword) == "",
+    )
+
+
+def select_random_template_samples(
+    db: Session,
+    *,
+    industry: str,
+    sample_count: int = 5,
+    rng: random.Random | None = None,
+) -> list[PromptLibrary]:
+    """按 default_core_keyword 分组，随机选组并在每组随机取 1 条。"""
+    conditions = _library_filter_conditions(industry=industry)
+    raw_keywords = list(
+        db.execute(
+            select(PromptLibrary.default_core_keyword)
+            .where(*conditions)
+            .distinct()
+        ).scalars()
+    )
+    if not raw_keywords:
+        return []
+
+    groups: dict[str, list[str | None]] = defaultdict(list)
+    for keyword in raw_keywords:
+        groups[_normalize_group_key(keyword)].append(keyword)
+
+    randomizer = rng or random.Random()
+    selected_keys = randomizer.sample(
+        list(groups.keys()),
+        k=min(sample_count, len(groups)),
+    )
+
+    result: list[PromptLibrary] = []
+    for norm_key in selected_keys:
+        group_conditions = list(conditions)
+        if norm_key == "__none__":
+            group_conditions.append(_empty_core_keyword_condition())
+        else:
+            group_conditions.append(
+                PromptLibrary.default_core_keyword.in_(groups[norm_key])
+            )
+        entry = db.execute(
+            select(PromptLibrary)
+            .where(*group_conditions)
+            .order_by(func.random())
+            .limit(1)
+        ).scalar_one_or_none()
+        if entry is not None:
+            result.append(entry)
+    return result
+
+
 def get_by_code(db: Session, prompt_code: str) -> PromptLibrary | None:
     return db.execute(
         select(PromptLibrary).where(

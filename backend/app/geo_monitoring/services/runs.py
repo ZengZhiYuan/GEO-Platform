@@ -1,7 +1,7 @@
 """监测运行与查询任务扇出服务。"""
 
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal
 from uuid import uuid4
 
@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
 from app.geo_monitoring.models import Answer, MonitorProject, MonitorRun, QueryTask
 from app.geo_monitoring.repositories import platforms as platform_repo
 from app.geo_monitoring.repositories import prompts as prompt_repo
@@ -37,7 +38,7 @@ def _collection_max_attempts() -> int:
 
 # 生成带时间戳与随机后缀的运行编号
 def _new_run_no() -> str:
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    timestamp = now_store().strftime("%Y%m%dT%H%M%S")
     return f"RUN-{timestamp}-{uuid4().hex[:8].upper()}"
 
 
@@ -310,7 +311,7 @@ def refresh_run_aggregation(db: Session, run: MonitorRun) -> MonitorRun:
                 run.status = "collecting"
             run.collection_status = "running"
         elif total_tasks > 0 and in_progress == 0:
-            now = datetime.now(timezone.utc)
+            now = now_store()
             terminal_status = _resolve_natural_terminal_status(counts)
             run.status = terminal_status
             run.collection_status = _map_collection_status(terminal_status)
@@ -341,7 +342,7 @@ def _start_collection(db: Session, run_id: int) -> None:
     from app.geo_monitoring.services import collection as collection_service
 
     run = get_run(db, run_id)
-    now = datetime.now(timezone.utc)
+    now = now_store()
     run.status = "collecting"
     run.collection_status = "running"
     run.started_at = now
@@ -542,7 +543,7 @@ def cancel_run(db: Session, run_id: int) -> MonitorRun:
             db, run_id
         )
 
-    now = datetime.now(timezone.utc)
+    now = now_store()
     # 锁定并取消所有 pending/queued/running 任务
     tasks = list(
         db.execute(

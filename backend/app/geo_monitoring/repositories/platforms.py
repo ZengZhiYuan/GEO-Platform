@@ -70,3 +70,17 @@ def list_candidates(
     if platform_codes is not None:
         conditions.append(AIPlatform.platform_code.in_(platform_codes))
     return list(db.execute(select(AIPlatform).where(*conditions)).scalars().all())
+
+
+# 查询全部未删除的模力指数 AI 平台
+def list_molizhishu_platforms(db: Session) -> list[AIPlatform]:
+    return list(
+        db.execute(
+            select(AIPlatform).where(
+                AIPlatform.is_deleted.is_(False),
+                AIPlatform.adapter_type == "molizhishu",
+            )
+        )
+        .scalars()
+        .all()
+    )

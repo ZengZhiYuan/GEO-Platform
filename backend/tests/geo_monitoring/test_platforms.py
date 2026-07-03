@@ -1,3 +1,6 @@
+from sqlalchemy import select
+
+from app.core.exceptions import BusinessException
 from app.geo_monitoring.models import AIPlatform
 from app.geo_monitoring.services import platforms as platform_service
 from app.geo_monitoring.services.platforms import (
@@ -6,6 +9,23 @@ from app.geo_monitoring.services.platforms import (
     MOLIZHISHU_PLATFORMS,
     OFFICIAL_PLATFORMS,
 )
+
+
+def _sample_molizhishu_models_upstream() -> list[dict]:
+    return [
+        {
+            "modelCode": "doubao",
+            "modelName": "豆包",
+            "description": "字节跳动的豆包大模型",
+            "clientType": "web",
+        },
+        {
+            "modelCode": "doubao_mobile",
+            "modelName": "豆包移动端",
+            "description": "豆包移动端 App",
+            "clientType": "mobile",
+        },
+    ]
 
 
 def _seed_platforms(session_factory) -> None:
@@ -178,3 +198,394 @@ def test_platform_update_validates_limits(client, session_factory):
 
     assert invalid["code"] == 422
     assert missing["code"] == 40400
+
+
+def test_platform_list_without_refresh_does_not_call_remote(client, session_factory, monkeypatch):
+    _seed_platforms(session_factory)
+    calls = {"count": 0}
+
+    def _fetch() -> list[dict]:
+        calls["count"] += 1
+        return _sample_molizhishu_models_upstream()
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.platforms.fetch_molizhishu_available_models",
+        _fetch,
+    )
+
+    payload = client.get(
+        "/api/geo-monitoring/platforms", params={"page_size": 50}
+    ).json()
+
+    assert payload["code"] == 0
+    assert payload["data"]["total"] == len(DEFAULT_PLATFORMS)
+    assert calls["count"] == 0
+
+
+def test_platform_list_refresh_molizhishu_models_syncs_remote_catalog(
+    client, session_factory, monkeypatch
+):
+    _seed_platforms(session_factory)
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.platforms.fetch_molizhishu_available_models",
+        lambda: _sample_molizhishu_models_upstream(),
+    )
+
+    payload = client.get(
+        "/api/geo-monitoring/platforms",
+        params={"page_size": 50, "refresh_molizhishu_models": True},
+    ).json()
+
+    assert payload["code"] == 0
+    by_code = {item["platform_code"]: item for item in payload["data"]["items"]}
+
+    web = by_code["molizhishu_doubao_web"]
+    mobile = by_code["molizhishu_doubao_mobile"]
+    assert web["platform_name"] == "豆包"
+    assert mobile["platform_name"] == "豆包移动端"
+    assert web["model_name"] == "molizhishu:doubao"
+    assert mobile["model_name"] == "molizhishu:doubao_mobile"
+    assert web["extra_config"]["molizhishu_platform"] == "doubao"
+    assert web["extra_config"]["base_platform"] == "doubao"
+    assert web["extra_config"]["endpoint_type"] == "web"
+    assert web["extra_config"]["provider_description"] == "字节跳动的豆包大模型"
+    assert web["extra_config"]["provider_client_type"] == "web"
+    assert web["extra_config"]["remote_available"] is True
+    assert web["extra_config"]["provider_synced"] is True
+    assert mobile["extra_config"]["base_platform"] == "doubao"
+    assert mobile["extra_config"]["endpoint_type"] == "app"
+    assert mobile["extra_config"]["provider_client_type"] == "mobile"
+
+
+def test_platform_list_refresh_molizhishu_models_returns_upstream_error(
+    client, session_factory, monkeypatch
+):
+    _seed_platforms(session_factory)
+
+    def _raise() -> list[dict]:
+        raise BusinessException(
+            code=50210,
+            message="模力指数模型列表暂不可用，请稍后重试",
+        )
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.platforms.fetch_molizhishu_available_models",
+        _raise,
+    )
+
+    with session_factory() as db:
+        before = {
+            platform.platform_code: platform.platform_name
+            for platform in db.execute(select(AIPlatform)).scalars().all()
+        }
+
+    payload = client.get(
+        "/api/geo-monitoring/platforms",
+        params={"refresh_molizhishu_models": True},
+    ).json()
+
+    assert payload["code"] == 50210
+    assert "模型列表" in payload["message"]
+
+    with session_factory() as db:
+        after = {
+            platform.platform_code: platform.platform_name
+            for platform in db.execute(select(AIPlatform)).scalars().all()
+        }
+    assert after == before
+
+
+def test_platform_list_refresh_preserves_local_operational_fields(
+    client, session_factory, monkeypatch
+):
+    _seed_platforms(session_factory)
+    client.put(
+        "/api/geo-monitoring/platforms/molizhishu_doubao_web",
+        json={"enabled": False, "max_concurrency": 7, "timeout_seconds": 180},
+    )
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.platforms.fetch_molizhishu_available_models",
+        lambda: _sample_molizhishu_models_upstream(),
+    )
+
+    payload = client.get(
+        "/api/geo-monitoring/platforms",
+        params={"page_size": 50, "refresh_molizhishu_models": True},
+    ).json()
+    platform = next(
+        item
+        for item in payload["data"]["items"]
+        if item["platform_code"] == "molizhishu_doubao_web"
+    )
+
+    assert platform["enabled"] is False
+    assert platform["max_concurrency"] == 7
+    assert platform["timeout_seconds"] == 180
+    assert platform["extra_config"]["default_mode"] == "search"
+    assert "search" in platform["extra_config"]["supported_modes"]
+
+
+def test_platform_list_refresh_marks_missing_remote_models_unavailable(
+    client, session_factory, monkeypatch
+):
+    _seed_platforms(session_factory)
+    with session_factory() as db:
+        kimi = db.execute(
+            select(AIPlatform).where(AIPlatform.platform_code == "molizhishu_kimi_web")
+        ).scalar_one()
+        extra = dict(kimi.extra_config or {})
+        extra["provider_synced"] = True
+        extra["remote_available"] = True
+        kimi.extra_config = extra
+        db.commit()
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.platforms.fetch_molizhishu_available_models",
+        lambda: _sample_molizhishu_models_upstream(),
+    )
+
+    client.get(
+        "/api/geo-monitoring/platforms",
+        params={"refresh_molizhishu_models": True},
+    )
+
+    payload = client.get(
+        "/api/geo-monitoring/platforms",
+        params={"page_size": 50},
+    ).json()
+    kimi = next(
+        item
+        for item in payload["data"]["items"]
+        if item["platform_code"] == "molizhishu_kimi_web"
+    )
+
+    assert kimi["enabled"] is True
+    assert kimi["extra_config"]["remote_available"] is False
+    assert kimi["extra_config"]["provider_synced"] is True
+
+
+def test_platform_list_refresh_skips_remote_model_with_overlong_platform_code(
+    client, session_factory, monkeypatch
+):
+    _seed_platforms(session_factory)
+    long_model_code = "a" * 22
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.platforms.fetch_molizhishu_available_models",
+        lambda: [
+            {
+                "modelCode": long_model_code,
+                "modelName": "超长模型",
+                "description": "应被跳过",
+                "clientType": "web",
+            },
+            *_sample_molizhishu_models_upstream(),
+        ],
+    )
+
+    payload = client.get(
+        "/api/geo-monitoring/platforms",
+        params={"page_size": 50, "refresh_molizhishu_models": True},
+    ).json()
+
+    assert payload["code"] == 0
+    codes = {item["platform_code"] for item in payload["data"]["items"]}
+    assert f"molizhishu_{long_model_code}_web" not in codes
+    assert "molizhishu_doubao_web" in codes
+
+
+def test_platform_list_refresh_skips_remote_model_with_invalid_platform_code(
+    client, session_factory, monkeypatch
+):
+    _seed_platforms(session_factory)
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.platforms.fetch_molizhishu_available_models",
+        lambda: [
+            {
+                "modelCode": "bad-model",
+                "modelName": "非法字符模型",
+                "description": "应被跳过",
+                "clientType": "web",
+            },
+            *_sample_molizhishu_models_upstream(),
+        ],
+    )
+
+    payload = client.get(
+        "/api/geo-monitoring/platforms",
+        params={"page_size": 50, "refresh_molizhishu_models": True},
+    ).json()
+
+    assert payload["code"] == 0
+    codes = {item["platform_code"] for item in payload["data"]["items"]}
+    assert "molizhishu_bad-model_web" not in codes
+    assert "molizhishu_doubao_web" in codes
+
+
+def test_platform_list_refresh_skips_remote_model_with_non_ascii_platform_code(
+    client, session_factory, monkeypatch
+):
+    _seed_platforms(session_factory)
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.platforms.fetch_molizhishu_available_models",
+        lambda: [
+            {
+                "modelCode": "豆包",
+                "modelName": "Unicode 模型码",
+                "description": "应被跳过",
+                "clientType": "web",
+            },
+            *_sample_molizhishu_models_upstream(),
+        ],
+    )
+
+    payload = client.get(
+        "/api/geo-monitoring/platforms",
+        params={"page_size": 50, "refresh_molizhishu_models": True},
+    ).json()
+
+    assert payload["code"] == 0
+    codes = {item["platform_code"] for item in payload["data"]["items"]}
+    assert "molizhishu_豆包_web" not in codes
+    assert "molizhishu_doubao_web" in codes
+
+
+def test_platform_list_refresh_enabled_true_includes_newly_synced_platforms(
+    client, session_factory, monkeypatch
+):
+    _seed_platforms(session_factory)
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.platforms.fetch_molizhishu_available_models",
+        lambda: [
+            {
+                "modelCode": "qianwen_mobile",
+                "modelName": "通义千问手机端",
+                "description": "千问移动端",
+                "clientType": "mobile",
+            },
+            *_sample_molizhishu_models_upstream(),
+        ],
+    )
+
+    payload = client.get(
+        "/api/geo-monitoring/platforms",
+        params={
+            "page": 1,
+            "page_size": 16,
+            "enabled": True,
+            "refresh_molizhishu_models": True,
+        },
+    ).json()
+
+    assert payload["code"] == 0
+    codes = {item["platform_code"] for item in payload["data"]["items"]}
+    assert "molizhishu_qianwen_mobile" in codes
+    mobile = next(
+        item
+        for item in payload["data"]["items"]
+        if item["platform_code"] == "molizhishu_qianwen_mobile"
+    )
+    assert mobile["enabled"] is True
+    assert mobile["extra_config"]["default_mode"] == "reasoning_search"
+    assert mobile["extra_config"]["supported_modes"] == [
+        "standard",
+        "reasoning",
+        "search",
+        "reasoning_search",
+    ]
+
+
+def test_platform_list_refresh_new_remote_model_defaults_enabled(
+    client, session_factory, monkeypatch
+):
+    _seed_platforms(session_factory)
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.platforms.fetch_molizhishu_available_models",
+        lambda: [
+            {
+                "modelCode": "new_provider",
+                "modelName": "新发现模型",
+                "description": "远程新增",
+                "clientType": "web",
+            },
+            *_sample_molizhishu_models_upstream(),
+        ],
+    )
+
+    payload = client.get(
+        "/api/geo-monitoring/platforms",
+        params={"page_size": 50, "refresh_molizhishu_models": True},
+    ).json()
+    platform = next(
+        item
+        for item in payload["data"]["items"]
+        if item["platform_code"] == "molizhishu_new_provider_web"
+    )
+
+    assert platform["enabled"] is True
+    assert platform["extra_config"]["remote_available"] is True
+    assert platform["extra_config"]["default_mode"] == "reasoning_search"
+    assert platform["extra_config"]["supported_modes"] == [
+        "standard",
+        "reasoning",
+        "search",
+        "reasoning_search",
+    ]
+
+
+def test_platform_list_refresh_preserves_capability_fields(
+    client, session_factory, monkeypatch
+):
+    _seed_platforms(session_factory)
+    client.put(
+        "/api/geo-monitoring/platforms/molizhishu_doubao_web",
+        json={"search_enabled": False, "citation_supported": False},
+    )
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.platforms.fetch_molizhishu_available_models",
+        lambda: _sample_molizhishu_models_upstream(),
+    )
+
+    payload = client.get(
+        "/api/geo-monitoring/platforms",
+        params={"page_size": 50, "refresh_molizhishu_models": True},
+    ).json()
+    platform = next(
+        item
+        for item in payload["data"]["items"]
+        if item["platform_code"] == "molizhishu_doubao_web"
+    )
+
+    assert platform["search_enabled"] is False
+    assert platform["citation_supported"] is False
+
+
+def test_platform_endpoints_groups_refreshed_molizhishu_models(
+    client, session_factory, monkeypatch
+):
+    _seed_platforms(session_factory)
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.platforms.fetch_molizhishu_available_models",
+        lambda: _sample_molizhishu_models_upstream(),
+    )
+
+    client.get(
+        "/api/geo-monitoring/platforms",
+        params={"refresh_molizhishu_models": True},
+    )
+    payload = client.get("/api/geo-monitoring/platform-endpoints").json()["data"]
+    groups = {group["base_platform"]: group for group in payload["groups"]}
+
+    doubao_codes = {item["platform_code"] for item in groups["doubao"]["endpoints"]}
+    assert {"molizhishu_doubao_web", "molizhishu_doubao_mobile"}.issubset(doubao_codes)
+    web = next(
+        item
+        for item in groups["doubao"]["endpoints"]
+        if item["platform_code"] == "molizhishu_doubao_web"
+    )
+    app = next(
+        item
+        for item in groups["doubao"]["endpoints"]
+        if item["platform_code"] == "molizhishu_doubao_mobile"
+    )
+    assert web["endpoint_type"] == "web"
+    assert app["endpoint_type"] == "app"

@@ -1,12 +1,13 @@
 """提示词集与提示词服务。"""
 
-from datetime import datetime, timezone
+from datetime import datetime
 from hashlib import sha256
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
 from app.geo_monitoring.models import Prompt, PromptSet
 from app.geo_monitoring.repositories import prompts as prompt_repo
 from app.geo_monitoring.schemas import (
@@ -108,7 +109,7 @@ def delete_prompt_set(db: Session, prompt_set_id: int) -> None:
         )
     _require_draft(prompt_set)
     prompt_set.is_deleted = True
-    prompt_set.deleted_at = datetime.now(timezone.utc)
+    prompt_set.deleted_at = now_store()
     db.commit()
 
 
@@ -190,7 +191,7 @@ def delete_prompt(db: Session, prompt_id: int) -> None:
             status_code=409,
         )
     prompt.is_deleted = True
-    prompt.deleted_at = datetime.now(timezone.utc)
+    prompt.deleted_at = now_store()
     prompt_set.prompt_count = max(0, prompt_set.prompt_count - 1)
     db.commit()
 
@@ -219,7 +220,7 @@ def activate_prompt_set(
     )
     prompt_set.checksum = sha256(checksum_source.encode("utf-8")).hexdigest()
     prompt_set.status = "active"
-    prompt_set.activated_at = datetime.now(timezone.utc)
+    prompt_set.activated_at = now_store()
     if commit:
         db.commit()
         db.refresh(prompt_set)

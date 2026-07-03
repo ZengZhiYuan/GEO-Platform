@@ -22,6 +22,36 @@ def _create_schedule(db, project_id: int, **overrides) -> MonitorSchedule:
     return schedule_service.create_schedule(db, project_id, payload)
 
 
+def test_create_schedule_stores_next_run_at_as_shanghai_wall_clock(
+    db, project_id, monkeypatch
+):
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.schedules.now_store",
+        lambda: datetime(2026, 6, 17, 8, 0, 0),
+    )
+
+    schedule = _create_schedule(
+        db,
+        project_id,
+        cron_expr="0 9 * * *",
+        timezone="Asia/Shanghai",
+    )
+
+    assert schedule.next_run_at == datetime(2026, 6, 17, 9, 0, 0)
+    assert schedule.next_run_at.tzinfo is None
+
+
+def test_shanghai_cron_nine_am_idempotency_key_uses_one_utc():
+    planned_fire_time_utc = datetime(2026, 6, 17, 1, 0, tzinfo=timezone.utc)
+
+    key = schedule_service.build_idempotency_key(1, planned_fire_time_utc)
+
+    assert key == "schedule:1:2026-06-17T01:00:00+00:00"
+    assert planned_fire_time_utc.astimezone(timezone.utc).isoformat() == (
+        "2026-06-17T01:00:00+00:00"
+    )
+
+
 @freeze_time("2026-06-17 01:00:00")
 def test_compute_next_fire_time_uses_schedule_timezone(db, project_id):
     schedule = _create_schedule(

@@ -94,6 +94,24 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "REPORT_STORAGE_DIR",
         "REPORT_PUBLIC_BASE_URL",
         "REPORT_RETENTION_DAYS",
+        "COLLECTION_WORKER_PROCESSES",
+        "COLLECTION_WORKER_THREADS",
+        "ANALYSIS_WORKER_PROCESSES",
+        "ANALYSIS_WORKER_THREADS",
+        "REPORT_WORKER_PROCESSES",
+        "REPORT_WORKER_THREADS",
+    }
+)
+
+# docker-compose 专用变量，写入 .env.example 供部署参考，但不进入 Settings。
+_DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS = frozenset(
+    {
+        "COLLECTION_WORKER_PROCESSES",
+        "COLLECTION_WORKER_THREADS",
+        "ANALYSIS_WORKER_PROCESSES",
+        "ANALYSIS_WORKER_THREADS",
+        "REPORT_WORKER_PROCESSES",
+        "REPORT_WORKER_THREADS",
     }
 )
 
@@ -159,6 +177,14 @@ def _prod_required_overrides() -> dict[str, object]:
     }
 
 
+def _apply_prod_baseline_env(monkeypatch) -> None:
+    """prod 最小配置测试所需的显式环境变量（隔离其他测试对 os.environ 的污染）。"""
+    _apply_prod_auth_env(monkeypatch)
+    monkeypatch.setenv("MOLIZHISHU_ENABLED", "false")
+    monkeypatch.setenv("MOLIZHISHU_API_TOKEN", "")
+    monkeypatch.setenv("MOLIZHISHU_PROVIDER_BATCH_ENABLED", "false")
+
+
 def _apply_prod_auth_env(monkeypatch) -> None:
     monkeypatch.setenv("API_AUTH_ENABLED", "true")
     monkeypatch.setenv(
@@ -186,7 +212,7 @@ def test_prod_requires_agent_llm_configuration(tmp_path, field_name):
 
 
 def test_prod_accepts_valid_minimal_configuration(tmp_path, monkeypatch):
-    _apply_prod_auth_env(monkeypatch)
+    _apply_prod_baseline_env(monkeypatch)
     settings = make_settings(
         REPORT_STORAGE_DIR=str(tmp_path),
         **_prod_required_overrides(),
@@ -199,7 +225,7 @@ def test_prod_accepts_valid_minimal_configuration(tmp_path, monkeypatch):
 
 
 def test_prod_accepts_bearer_tokens_without_token_map_json(tmp_path, monkeypatch):
-    monkeypatch.setenv("API_AUTH_ENABLED", "true")
+    _apply_prod_baseline_env(monkeypatch)
     monkeypatch.setenv("API_AUTH_BEARER_TOKENS", "prod-bearer-token")
     monkeypatch.delenv("API_AUTH_TOKEN_MAP_JSON", raising=False)
 
@@ -613,6 +639,11 @@ def test_app_timezone_rejects_invalid_value(tmp_path):
         make_settings(REPORT_STORAGE_DIR=str(tmp_path), APP_TIMEZONE="Invalid/Zone")
 
 
+def test_app_timezone_rejects_non_shanghai_value(tmp_path):
+    with pytest.raises(ValidationError, match="APP_TIMEZONE must be 'Asia/Shanghai'"):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), APP_TIMEZONE="UTC")
+
+
 def test_configure_process_timezone_sets_env_and_returns_zoneinfo():
     from app.core.timezone import configure_process_timezone
 
@@ -667,5 +698,5 @@ def test_env_example_keys_map_to_settings_fields():
     parsed_keys = _parse_env_example_keys(text)
     settings_keys = _settings_env_var_names()
 
-    unknown_keys = parsed_keys - settings_keys
+    unknown_keys = parsed_keys - settings_keys - _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS
     assert not unknown_keys, f"unknown .env.example keys: {sorted(unknown_keys)!r}"

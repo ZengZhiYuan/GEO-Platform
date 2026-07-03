@@ -1676,12 +1676,12 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/competitors:generate" 
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
-| `brand_name` | string | 是 | — | 目标品牌 |
-| `category` | string | 否 | — | 监测品类 |
+| `brand_name` | string | 是 | — | 目标品牌名 |
 | `region` | string | 否 | — | 区域 |
-| `core_keywords` | string[] | 否 | `[]` | 核心词/品类关键字 |
+| `industry` | string | 否 | `文旅演艺` | 适用行业 |
 | `competitors` | string[] | 否 | `[]` | 竞品名称，用于对比类问题 |
-| `limit` | integer | 否 | `10` | 返回问题数，1–50 |
+| `is_use_model` | boolean | 否 | `true` | 是否使用 `geo_prompt_library` 模板参考 |
+| `limit` | integer | 否 | `5` | 返回问题数，1–50 |
 
 **出参 `data` 字段：**
 
@@ -1698,7 +1698,11 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/competitors:generate" 
 | `prompt_type` | string | 意图编码，对应 [10.5 Prompt 意图类型字典](#105-获取-prompt-意图类型字典) 五类 |
 | `core_keyword` | string/null | 关联核心词 |
 
-**生成规则：** 按五类意图模板轮询生成：`brand_sentiment`、`brand_info`、`category_sentiment`、`competitor_comparison`、`category_recommendation`；结果按 `limit` 截断。
+**生成规则：**
+
+1. 当 `is_use_model=true` 时，从 `geo_prompt_library` 按 `industry` 筛选启用模板，再按 `default_core_keyword` 分组，随机选 5 组、每组随机 1 条，共最多 5 条模板参考。
+2. 将入参 payload 与模板参考组装为 LLM Prompt，优先生成 `limit` 条监测问题；LLM 不可用或未配置时，按五类意图规则模板兜底（**不透出词库原文**）。
+3. 当 `is_use_model=false` 时，跳过词库抽样，仅基于入参生成。
 
 **调用示例：**
 
@@ -1707,9 +1711,10 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/questions:generate" \
   -H "Content-Type: application/json" \
   -d '{
     "brand_name": "杭州宋城",
-    "category": "文旅演艺",
-    "core_keywords": ["杭州旅游"],
+    "region": "杭州",
+    "industry": "文旅演艺",
     "competitors": ["印象西湖", "只有河南·戏剧幻城"],
+    "is_use_model": true,
     "limit": 5
   }'
 ```
@@ -1816,12 +1821,12 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/competitors
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
-| `brand_name` | string | 是 | — | 目标品牌 |
-| `category` | string | 否 | — | 监测品类 |
+| `brand_name` | string | 是 | — | 目标品牌名 |
 | `region` | string | 否 | — | 区域 |
-| `core_keywords` | string[] | 否 | `[]` | 核心词/品类关键字 |
+| `industry` | string | 否 | `文旅演艺` | 适用行业 |
 | `competitors` | string[] | 否 | `[]` | 竞品名称，用于对比类问题 |
-| `limit` | integer | 否 | `10` | 返回问题数，1–50 |
+| `is_use_model` | boolean | 否 | `true` | 是否使用 `geo_prompt_library` 模板参考 |
+| `limit` | integer | 否 | `5` | 返回问题数，1–50 |
 
 **出参 `data` 字段：**
 
@@ -1838,7 +1843,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/competitors
 | `prompt_type` | string | 意图编码，对应 [10.5 Prompt 意图类型字典](#105-获取-prompt-意图类型字典) 五类 |
 | `core_keyword` | string/null | 关联核心词 |
 
-**生成规则：** 按五类意图模板轮询生成：`brand_sentiment`、`brand_info`、`category_sentiment`、`competitor_comparison`、`category_recommendation`；结果按 `limit` 截断。
+**生成规则：** 与 [8.3.3 AI 生成监测问题（全局）](#833-ai-生成监测问题全局创建向导推荐) 一致。
 
 **调用示例：**
 
@@ -1847,9 +1852,10 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/questions:g
   -H "Content-Type: application/json" \
   -d '{
     "brand_name": "杭州宋城",
-    "category": "文旅演艺",
-    "core_keywords": ["杭州旅游"],
+    "region": "杭州",
+    "industry": "文旅演艺",
     "competitors": ["印象西湖", "只有河南·戏剧幻城"],
+    "is_use_model": true,
     "limit": 5
   }'
 ```
@@ -2076,6 +2082,7 @@ Aidso 第三方数据源端侧平台编码（**历史只读**：数据库中可�
 | `MOLIZHISHU_CALLBACK_TOKEN` | string | 空 | 回调鉴权令牌（不得写入日志明文） |
 | `MOLIZHISHU_REGIONS_URL` | string | 见 `.env.example` | 模力指数区域列表上游地址（免鉴权 city-info） |
 | `MOLIZHISHU_REGIONS_CACHE_SECONDS` | int | `300` | 区域列表本地缓存 TTL（秒） |
+| `MOLIZHISHU_MODELS_URL` | string | `https://business-api.molizhishu.com/api/business/system/models` | 模力指数可用模型列表上游地址（免鉴权；供 `refresh_molizhishu_models` 使用） |
 
 > 启动校验：`MOLIZHISHU_ENABLED=true` 且 `MOLIZHISHU_API_TOKEN` 为空时，应用启动失败并抛出明确错误。`Settings.runtime_summary()` 中 `platforms.molizhishu` 仅输出 `enabled` / `base_url` / `has_token`，不得输出 token 明文。历史 `AIDSO_*` 配置暂保留兼容，仅用于续跑历史 pending 任务；新建 Run 使用 `official` 或 `molizhishu`。
 >
@@ -2098,7 +2105,19 @@ Aidso 第三方数据源端侧平台编码（**历史只读**：数据库中可�
 | **请求方式** | `GET` |
 | **接口路径** | `/api/geo-monitoring/platforms` |
 
-**Query 入参：** `page`、`page_size`（默认 10）、`enabled`（boolean，可选）
+**Query 入参：** `page`、`page_size`（默认 10）、`enabled`（boolean，可选）、`refresh_molizhishu_models`（boolean，默认 `false`）
+
+当 `refresh_molizhishu_models=true` 时，后端先调用模力指数 `GET /api/business/system/models`（配置项 `MOLIZHISHU_MODELS_URL`，**无需 token**）拉取可用模型列表，将 `adapter_type=molizhishu` 的平台同步写入/更新本地 `geo_ai_platform` 表，再按原有分页逻辑返回。远程调用失败时返回 `code=50210` 且不修改本地数据；仅显式刷新时才会触发远程同步，默认 `false` 行为与改造前一致。
+
+**同步口径（摘要）：**
+
+- 仅影响 `adapter_type=molizhishu` 平台，不改动官方平台与历史 Aidso 平台。
+- `clientType=mobile` 或 `modelCode` 以 `_mobile` 结尾：`platform_code=molizhishu_{modelCode}`、`endpoint_type=app`；否则 `platform_code=molizhishu_{modelCode}_web`、`endpoint_type=web`。
+- 已存在同 `platform_code` 时更新展示名与远程元数据，保留 `enabled`、`max_concurrency`、`timeout_seconds`、`search_enabled`、`citation_supported` 等运维/能力字段。
+- 远程新发现的平台默认 `enabled=true`；`extra_config.default_mode=reasoning_search`，`supported_modes=["standard","reasoning","search","reasoning_search"]`；管理端仍可按需禁用后再排除出 Run 创建。
+- 当 `refresh_molizhishu_models=true` 时，本次远程新写入的平台若因分页未落入当前页，会**追加**进当次响应 `items`，`total` 会相应增加；其余分页与筛选口径不变。
+- 生成的 `platform_code` 须满足 1–32 字符且仅含 ASCII 字母、数字、下划线（`^[A-Za-z0-9_]+$`）；超长或非法项跳过，不影响其余模型同步。
+- 本地 `provider_synced=true` 但本次远程未返回的模力指数平台：标记 `extra_config.remote_available=false`，不删除、不自动改 `enabled`。
 
 **出参：** 分页 [AIPlatformOut](#28-aiplatformoutai-平台) 列表
 
@@ -3219,6 +3238,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
 | --- | --- |
 | `prompt_id` / `prompt_text` / `prompt_type` | 问题标识与文本 |
 | `run_id` | 运行 ID |
+| `conversation_at` | 对话时间：当前问题下各平台答案中最新的 `collected_at`（ISO8601；无答案为 `null`） |
 | `valid_answer_count` | 有效答案数（任务成功且文本非空） |
 | `visibility_rate` | 目标品牌可见度（decimal 字符串；无分母为 `null`） |
 | `mention_count` | 目标品牌提及次数合计 |
@@ -3355,7 +3375,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 
 **响应：** 文件流，`Content-Type: text/csv; charset=utf-8`，UTF-8 BOM，文件名 `conversation-questions-{project_id}.csv`。
 
-**CSV 列：** 问题ID、问题文本、问题类型、运行ID、有效答案数、可见度、提及次数、平均排名、Top1率、Top3率、Top10率、SOV、正面率、中性率、负面率。
+**CSV 列：** 问题ID、问题文本、问题类型、运行ID、对话时间、有效答案数、可见度、提及次数、平均排名、Top1率、Top3率、Top10率、SOV、正面率、中性率、负面率。
 
 **调用示例：**
 

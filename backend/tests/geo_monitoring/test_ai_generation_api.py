@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from app.geo_monitoring.agents.llm import AgentLLMConfig, create_agent_llm_client
+from app.geo_monitoring.repositories import prompt_library as prompt_library_repo
 from app.geo_monitoring.schemas import (
     AiBrandWordsGenerateIn,
     AiCompetitorsGenerateIn,
@@ -20,6 +21,25 @@ from tests.test_config import make_settings
 _LLM_API_KEY = "sk-agent-test-secret"
 _LLM_BASE_URL = "https://agent-llm.test/v1"
 _LLM_MODEL = "agent-model"
+
+_VALID_QUESTION_PROMPT_TYPES = {
+    "brand_sentiment",
+    "brand_info",
+    "category_sentiment",
+    "competitor_comparison",
+    "category_recommendation",
+}
+
+_LIBRARY_OTHER_BRAND_MARKERS = ("只有河南", "宋城演艺")
+
+
+@pytest.fixture(autouse=True)
+def seed_prompt_library(session_factory):
+    db = session_factory()
+    try:
+        prompt_library_repo.seed_defaults(db)
+    finally:
+        db.close()
 
 
 def _llm_settings(**overrides: Any):
@@ -111,7 +131,6 @@ def test_questions_generate_songcheng_example(client, project_id):
         f"/api/geo-monitoring/projects/{project_id}/ai/questions:generate",
         json={
             **_SONGCHENG_BASE,
-            "core_keywords": ["杭州旅游"],
             "competitors": ["印象西湖", "只有河南·戏剧幻城"],
             "limit": 5,
         },
@@ -120,15 +139,48 @@ def test_questions_generate_songcheng_example(client, project_id):
     questions = response["data"]["questions"]
     assert len(questions) == 5
     prompt_types = {item["prompt_type"] for item in questions}
-    assert prompt_types == {
-        "brand_sentiment",
-        "brand_info",
-        "category_sentiment",
-        "competitor_comparison",
-        "category_recommendation",
-    }
+    assert prompt_types == _VALID_QUESTION_PROMPT_TYPES
+    for item in questions:
+        assert item["prompt_type"] in _VALID_QUESTION_PROMPT_TYPES
+        for marker in _LIBRARY_OTHER_BRAND_MARKERS:
+            assert marker not in item["prompt_text"]
     assert any("杭州宋城" in item["prompt_text"] for item in questions)
-    assert any(item["core_keyword"] == "杭州旅游" for item in questions)
+
+
+def test_questions_rule_fallback_with_is_use_model_true(client, project_id):
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/ai/questions:generate",
+        json={
+            "brand_name": "杭州宋城",
+            "industry": "文旅演艺",
+            "region": "杭州",
+            "competitors": ["印象西湖"],
+            "is_use_model": True,
+            "limit": 5,
+        },
+    ).json()
+    assert response["code"] == 0
+    assert response["data"]["generation_method"] == "rule_fallback"
+    for item in response["data"]["questions"]:
+        assert item["prompt_type"] in _VALID_QUESTION_PROMPT_TYPES
+        for marker in _LIBRARY_OTHER_BRAND_MARKERS:
+            assert marker not in item["prompt_text"]
+
+
+def test_questions_generate_limit_greater_than_five(client, project_id):
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/ai/questions:generate",
+        json={
+            "brand_name": "杭州宋城",
+            "industry": "文旅演艺",
+            "is_use_model": True,
+            "limit": 7,
+        },
+    ).json()
+    assert response["code"] == 0
+    assert len(response["data"]["questions"]) == 7
+    for item in response["data"]["questions"]:
+        assert item["prompt_type"] in _VALID_QUESTION_PROMPT_TYPES
 
 
 def test_questions_generate_respects_limit(client, project_id):
@@ -136,13 +188,40 @@ def test_questions_generate_respects_limit(client, project_id):
         f"/api/geo-monitoring/projects/{project_id}/ai/questions:generate",
         json={
             "brand_name": "杭州宋城",
-            "category": "文旅演艺",
-            "core_keywords": ["杭州旅游"],
+            "industry": "文旅演艺",
             "limit": 3,
         },
     ).json()
     assert response["code"] == 0
     assert len(response["data"]["questions"]) == 3
+
+
+def test_questions_generate_schema_defaults():
+    payload = AiQuestionsGenerateIn(brand_name="杭州宋城")
+    assert payload.industry == "文旅演艺"
+    assert payload.is_use_model is True
+    assert payload.limit == 5
+
+
+def test_questions_generate_without_template_when_is_use_model_false(client, project_id):
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/ai/questions:generate",
+        json={
+            "brand_name": "杭州宋城",
+            "industry": "文旅演艺",
+            "is_use_model": False,
+            "limit": 5,
+        },
+    ).json()
+    assert response["code"] == 0
+    prompt_types = {item["prompt_type"] for item in response["data"]["questions"]}
+    assert prompt_types == {
+        "brand_sentiment",
+        "brand_info",
+        "category_sentiment",
+        "competitor_comparison",
+        "category_recommendation",
+    }
 
 
 def test_ai_generation_does_not_persist_monitor_setup(client, project_id):
@@ -163,8 +242,7 @@ def test_ai_generation_does_not_persist_monitor_setup(client, project_id):
         f"/api/geo-monitoring/projects/{project_id}/ai/questions:generate",
         json={
             "brand_name": "杭州宋城",
-            "category": "文旅演艺",
-            "core_keywords": ["杭州旅游"],
+            "industry": "文旅演艺",
             "limit": 5,
         },
     )
@@ -196,9 +274,8 @@ def test_ai_generation_returns_404_for_missing_project(client):
 def test_ai_generation_routes_available_on_v1_prefix(client, project_id, path):
     body = {
         "brand_name": "杭州宋城",
-        "category": "文旅演艺",
+        "industry": "文旅演艺",
         "region": "杭州",
-        "core_keywords": ["杭州旅游"],
         "competitors": ["印象西湖"],
         "limit": 3,
     }
@@ -221,9 +298,8 @@ _GLOBAL_AI_V1_PATHS = (
 
 _GLOBAL_AI_BODY = {
     "brand_name": "杭州宋城",
-    "category": "文旅演艺",
+    "industry": "文旅演艺",
     "region": "杭州",
-    "core_keywords": ["杭州旅游"],
     "competitors": ["印象西湖", "只有河南·戏剧幻城"],
     "limit": 5,
 }
@@ -256,7 +332,6 @@ def test_global_questions_generate_without_project_id(client):
         "/api/geo-monitoring/ai/questions:generate",
         json={
             **_SONGCHENG_BASE,
-            "core_keywords": ["杭州旅游"],
             "competitors": ["印象西湖", "只有河南·戏剧幻城"],
             "limit": 5,
         },
@@ -417,39 +492,60 @@ def test_competitors_llm_success(client, project_id, monkeypatch):
 
 
 def test_questions_llm_success(client, project_id, monkeypatch):
-    llm_payload = {
-        "questions": [
-            {
-                "prompt_text": "杭州宋城怎么样？",
-                "prompt_type": "brand_sentiment",
-                "core_keyword": "杭州旅游",
-            },
-            {
-                "prompt_text": "介绍一下杭州宋城。",
-                "prompt_type": "brand_info",
-                "core_keyword": None,
-            },
-        ]
-    }
+    captured: dict[str, str] = {}
+
+    async def _capture_generate_structured(*, client, template_key, variables, output_schema, agent_code):
+        captured.update(variables)
+        from app.geo_monitoring.agents.llm import AgentLLMResult
+        from app.geo_monitoring.agents.schemas import AiQuestionsLLMOutput, AiGeneratedQuestionLLMItem
+
+        return AgentLLMResult(
+            parsed=AiQuestionsLLMOutput(
+                questions=[
+                    AiGeneratedQuestionLLMItem(
+                        prompt_text="杭州宋城怎么样？",
+                        prompt_type="brand_sentiment",
+                        core_keyword="文旅演艺",
+                    ),
+                    AiGeneratedQuestionLLMItem(
+                        prompt_text="介绍一下杭州宋城。",
+                        prompt_type="brand_info",
+                        core_keyword=None,
+                    ),
+                ]
+            ),
+            prompt_version="1.1.0",
+            input_metadata={},
+            model="agent-model",
+            prompt_tokens=1,
+            completion_tokens=1,
+            raw_text="{}",
+        )
+
     monkeypatch.setattr(
         ai_generation_service,
         "_build_ai_generation_llm_client",
-        lambda *args, **kwargs: _llm_client(
-            [_completion(json.dumps(llm_payload, ensure_ascii=False))]
-        ),
+        lambda *args, **kwargs: object(),
     )
     monkeypatch.setattr(
         ai_generation_service,
         "_get_ai_generation_settings",
         lambda: _llm_settings(),
     )
+    monkeypatch.setattr(
+        ai_generation_service,
+        "_generate_structured",
+        _capture_generate_structured,
+    )
 
     response = client.post(
         f"/api/geo-monitoring/projects/{project_id}/ai/questions:generate",
         json={
-            **_SONGCHENG_BASE,
-            "core_keywords": ["杭州旅游"],
+            "brand_name": "杭州宋城",
+            "industry": "文旅演艺",
+            "region": "杭州",
             "competitors": ["印象西湖"],
+            "is_use_model": True,
             "limit": 2,
         },
     ).json()
@@ -458,3 +554,19 @@ def test_questions_llm_success(client, project_id, monkeypatch):
     assert response["data"]["generation_method"] == "llm"
     assert len(response["data"]["questions"]) == 2
     assert response["data"]["questions"][0]["prompt_type"] == "brand_sentiment"
+    assert captured["industry"] == "文旅演艺"
+    assert captured["is_use_model"] == "是"
+    assert captured["brand_name"] == "杭州宋城"
+    assert captured["region"] == "杭州"
+    assert "印象西湖" in captured["competitors"]
+    assert "模板问题=" in captured["reference_templates"]
+    reference_lines = [
+        line for line in captured["reference_templates"].splitlines() if line.startswith("- ")
+    ]
+    assert 1 <= len(reference_lines) <= 5
+    core_keywords = {
+        line.split("核心词=", 1)[1].split("；", 1)[0]
+        for line in reference_lines
+        if "核心词=" in line
+    }
+    assert len(core_keywords) == len(reference_lines)

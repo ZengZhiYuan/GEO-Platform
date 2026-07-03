@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Callable
 from urllib.parse import urlparse, urlunparse
 
@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, object_session
 
 from app.core.config import Settings, settings as default_settings
 from app.core.database import SessionLocal
+from app.core.timezone import as_utc, now_store
 from app.geo_monitoring.adapters.base import PlatformAnswer, PlatformQuery
 from app.geo_monitoring.adapters.errors import (
     AdapterError,
@@ -506,7 +507,7 @@ def enqueue_run_query_tasks(run_id: int, *, db: Session | None = None) -> int:
 
 def _fail_run_missing_provider_batch(db: Session, run_id: int, reason: str) -> None:
     """ProviderBatch 开启但无法创建 batch 时，明确失败 Run 与 pending 任务。"""
-    now = datetime.now(timezone.utc)
+    now = now_store()
     run = db.get(MonitorRun, run_id)
     tasks = list(
         db.execute(
@@ -540,7 +541,7 @@ def _fail_run_missing_provider_batch(db: Session, run_id: int, reason: str) -> N
 
 def _enqueue_individual_query_tasks(run_id: int, *, db: Session | None = None) -> int:
     runtime = get_runtime()
-    now = datetime.now(timezone.utc)
+    now = now_store()
     task_ids: list[int] = []
     owns_session = db is None
     if owns_session:
@@ -576,7 +577,7 @@ def _enqueue_individual_query_tasks(run_id: int, *, db: Session | None = None) -
 
 def _enqueue_run_provider_batches(run_id: int, *, db: Session | None = None) -> int:
     runtime = get_runtime()
-    now = datetime.now(timezone.utc)
+    now = now_store()
     batch_ids: list[int] = []
     owns_session = db is None
     if owns_session:
@@ -669,7 +670,7 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
         tasks = batch_repo.list_tasks_for_batch(db, batch.id)
         if not tasks:
             batch.status = "completed"
-            batch.completed_at = datetime.now(timezone.utc)
+            batch.completed_at = now_store()
             db.commit()
             return ProviderBatchExecutionResult()
 
@@ -725,7 +726,7 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
                         str(exc),
                         category=ErrorCategory.INVALID_REQUEST,
                     ) from exc
-                now = datetime.now(timezone.utc)
+                now = now_store()
                 for task in tasks:
                     if task.status == "success":
                         continue
@@ -771,7 +772,7 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
                     status_response
                 )
                 if provider_main_status == "failed":
-                    now = datetime.now(timezone.utc)
+                    now = now_store()
                     for task in tasks:
                         if task.status == "success":
                             continue
@@ -793,7 +794,7 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
                     _after_task_terminal(db, run.id)
                     return ProviderBatchExecutionResult()
                 if provider_main_status == "stopped":
-                    now = datetime.now(timezone.utc)
+                    now = now_store()
                     for task in tasks:
                         if task.status in TERMINAL_TASK_STATUSES:
                             continue
@@ -878,7 +879,7 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
                     _mark_task_failed(
                         db,
                         task,
-                        datetime.now(timezone.utc),
+                        now_store(),
                         error_code=exc.category.value,
                         error_message=exc.sanitized_message(),
                         provider_error_message=getattr(
@@ -906,7 +907,7 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
 
             refresh_batch_counters(db, batch)
             if batch.status in TERMINAL_BATCH_STATUSES:
-                batch.completed_at = datetime.now(timezone.utc)
+                batch.completed_at = now_store()
             db.commit()
             _after_task_terminal(db, run.id)
 
@@ -914,7 +915,7 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
                 if poll_count >= settings.COLLECTION_MOLIZHISHU_MAX_POLLS:
                     _fail_pending_provider_batch_tasks(db, batch, tasks)
                     refresh_batch_counters(db, batch)
-                    batch.completed_at = datetime.now(timezone.utc)
+                    batch.completed_at = now_store()
                     db.commit()
                     _after_task_terminal(db, run.id)
                     return ProviderBatchExecutionResult()
@@ -935,7 +936,7 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
                 platform_code=credential_platform,
                 request_id=f"provider-batch-{batch.id}",
             )
-            now = datetime.now(timezone.utc)
+            now = now_store()
             for task in tasks:
                 if task.status == "success":
                     continue
@@ -960,7 +961,7 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
                 platform_code=credential_platform,
                 request_id=f"provider-batch-{batch.id}",
             )
-            now = datetime.now(timezone.utc)
+            now = now_store()
             pending_metadata = getattr(exc, "pending_metadata", None)
             for task in tasks:
                 if task.status == "success":
@@ -1139,7 +1140,7 @@ def _fail_pending_provider_batch_tasks(
     batch: ProviderBatch,
     tasks: list[QueryTask],
 ) -> None:
-    now = datetime.now(timezone.utc)
+    now = now_store()
     for task in tasks:
         if task.status in TERMINAL_TASK_STATUSES:
             continue
@@ -1155,7 +1156,7 @@ def _fail_pending_provider_batch_tasks(
 
 
 def _mark_provider_batch_cancelled(db: Session, batch: ProviderBatch) -> None:
-    now = datetime.now(timezone.utc)
+    now = now_store()
     batch.status = "cancelled"
     batch.completed_at = now
     for task in batch_repo.list_tasks_for_batch(db, batch.id):
@@ -1173,7 +1174,7 @@ def _refresh_provider_batch_after_task(db: Session, task: QueryTask) -> None:
         return
     refresh_batch_counters(db, batch)
     if batch.status in TERMINAL_BATCH_STATUSES and batch.completed_at is None:
-        batch.completed_at = datetime.now(timezone.utc)
+        batch.completed_at = now_store()
     db.flush()
 
 
@@ -1182,7 +1183,7 @@ def _claim_task_for_execution(
     runtime: CollectionRuntime,
     task_id: int,
 ) -> TaskSnapshot | None:
-    now = datetime.now(timezone.utc)
+    now = now_store()
     db = runtime.session_factory()
     try:
         task = db.execute(
@@ -1219,7 +1220,7 @@ def _claim_task_for_execution(
         if task.status == "running":
             started_at = _as_utc(task.started_at or task.updated_at or now)
             # running 未超时则跳过，避免重复执行
-            if now - started_at < runtime.running_stale_after:
+            if _as_utc(now) - started_at < runtime.running_stale_after:
                 return None
             reclaim = True
         elif task.status in {"pending", "queued"}:
@@ -1414,7 +1415,7 @@ def _mark_task_success_if_needed(
 ) -> None:
     if task.status == "success":
         return
-    now = now or datetime.now(timezone.utc)
+    now = now or now_store()
     task.status = "success"
     task.completed_at = now
     task.finished_at = now
@@ -1442,7 +1443,7 @@ def _write_platform_answer_to_session(
     require_running: bool,
 ) -> bool:
     """在同一 session 内写入答案；返回 True 表示新写入，False 表示重复或跳过。"""
-    now = datetime.now(timezone.utc)
+    now = now_store()
     normalized_text = normalize_answer_text(platform_answer.text)
     task = db.get(QueryTask, snapshot.task_id)
     if task is None:
@@ -1479,6 +1480,7 @@ def _write_platform_answer_to_session(
         total_tokens=int(platform_answer.usage.get("total_tokens") or 0),
         latency_ms=platform_answer.latency_ms,
         raw_response_json=platform_answer.raw_response,
+        collected_at=now,
     )
     answer_repo.add(db, answer)
     db.flush()
@@ -1534,7 +1536,7 @@ def _handle_adapter_failure(
     error: AdapterError,
 ) -> QueryTaskExecutionResult:
     """记录失败并在可重试时返回重试决策，由调用方在 asyncio.run 结束后入队。"""
-    now = datetime.now(timezone.utc)
+    now = now_store()
     db = runtime.session_factory()
     try:
         task = db.get(QueryTask, task_id)
@@ -1978,7 +1980,7 @@ def _dispatch_molizhishu_batch_callback(
     if batch is not None:
         refresh_batch_counters(db, batch)
         if batch.status in TERMINAL_BATCH_STATUSES and batch.completed_at is None:
-            batch.completed_at = datetime.now(timezone.utc)
+            batch.completed_at = now_store()
         db.commit()
 
     return _aggregate_molizhishu_callback_outcomes(outcomes)
@@ -2071,7 +2073,7 @@ def _handle_molizhishu_single_subtask_callback(
         )
 
     if status in _TERMINAL_FAILURE_STATUSES or status == "stopped":
-        now = datetime.now(timezone.utc)
+        now = now_store()
         error_message = str(result_data.get("errorMessage") or f"status={status}")
         callback_metadata = {
             "molizhishu_task_id": provider_task_id,
@@ -2444,8 +2446,6 @@ def extract_domain(url: str | None) -> str | None:
     return host.lower() if host else None
 
 
-# 将 datetime 统一转为 UTC  aware
+# 将 datetime 统一转为 UTC aware（读取存储时间时使用）
 def _as_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
+    return as_utc(value)
