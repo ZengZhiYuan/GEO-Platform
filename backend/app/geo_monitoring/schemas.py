@@ -1104,6 +1104,46 @@ class PromptLibraryOut(BaseModel):
     updated_at: datetime
 
 
+class PromptLibraryCreate(BaseModel):
+    prompt_code: str = Field(max_length=64)
+    prompt_text: str
+    prompt_type: str = Field(default="generic", max_length=50)
+    industry: str | None = Field(default=None, max_length=100)
+    scene_tag: str | None = Field(default=None, max_length=100)
+    default_core_keyword: str | None = Field(default=None, max_length=100)
+    enabled: bool = True
+
+    @field_validator("prompt_code", "prompt_text", "prompt_type")
+    @classmethod
+    def strip_required(cls, value: str) -> str:
+        return _strip_required(value)
+
+    @field_validator("industry", "scene_tag", "default_core_keyword")
+    @classmethod
+    def strip_optional(cls, value: str | None) -> str | None:
+        return _strip_optional(value)
+
+
+class PromptLibraryUpdate(BaseModel):
+    prompt_code: str | None = Field(default=None, max_length=64)
+    prompt_text: str | None = None
+    prompt_type: str | None = Field(default=None, max_length=50)
+    industry: str | None = Field(default=None, max_length=100)
+    scene_tag: str | None = Field(default=None, max_length=100)
+    default_core_keyword: str | None = Field(default=None, max_length=100)
+    enabled: bool | None = None
+
+    @field_validator("prompt_code", "prompt_text", "prompt_type")
+    @classmethod
+    def strip_required(cls, value: str | None) -> str | None:
+        return _strip_required(value) if value is not None else None
+
+    @field_validator("industry", "scene_tag", "default_core_keyword")
+    @classmethod
+    def strip_optional(cls, value: str | None) -> str | None:
+        return _strip_optional(value)
+
+
 class MonitorSetupBrandInput(BaseModel):
     brand_name: str = Field(max_length=255)
     official_domain: str | None = Field(default=None, max_length=255)

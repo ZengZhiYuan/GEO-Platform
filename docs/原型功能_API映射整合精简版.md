@@ -175,7 +175,7 @@
 | 原型动作 | 接口顺序 |
 | --- | --- |
 | 回填问题列表和意图分类 | `GET /projects/{project_id}/monitor-setup` + `GET /prompt-types` |
-| 从模板添加问题 | `GET /prompt-library` 获取模板，前端加入草稿 |
+| 从模板添加问题 | `GET /prompt-library` 获取模板，前端加入草稿；模板中的 `{brand_name}` 在保存 `library_prompt_code` 时由后端渲染为目标品牌名 |
 | AI 重新生成问题 | `POST /projects/{project_id}/ai/questions:generate`，返回候选后加入草稿 |
 | 手动新增/编辑/删除问题 | 前端先改本地草稿 |
 | 保存并启用新问题集 | `PUT /projects/{project_id}/monitor-setup`，传 `activate_prompt_set=true` |
@@ -216,7 +216,7 @@
    - 用户确认的候选写入草稿：`PUT /project-drafts/current`。
 3. 第 3 步配置监测问题：
    - AI 生成问题调用 `/ai/questions:generate`。
-   - 模板问题来自 `GET /prompt-library`。
+   - 模板问题来自 `GET /prompt-library`；引用词库编码保存时，后端将 `{brand_name}` 渲染为目标品牌名。
 4. 点击完成（推荐一步创建）：
    - `POST /projects:setup`，一次性创建项目并保存完整监测配置。
 5. 如完成后立即开始监测：

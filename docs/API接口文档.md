@@ -213,11 +213,11 @@
 | --- | --- | --- |
 | `id` | integer | 模板 ID |
 | `prompt_code` | string | 模板编码，如 `LIB_RECOMMEND_001` |
-| `prompt_text` | string | 模板问题文本 |
-| `prompt_type` | string | 问题类型 |
+| `prompt_text` | string | 模板问题文本；可包含 `{brand_name}` 占位符 |
+| `prompt_type` | string | 问题类型；宋城意图清单模板使用 `brand_sentiment`、`category_recommendation` |
 | `industry` | string/null | 适用行业 |
 | `scene_tag` | string/null | 场景标签 |
-| `default_core_keyword` | string/null | 默认核心词 |
+| `default_core_keyword` | string/null | 默认核心词；宋城意图清单模板取自原始清单“核心词”列 |
 | `enabled` | boolean | 是否启用 |
 | `created_at` | string | 创建时间 |
 | `updated_at` | string | 更新时间 |
@@ -1342,8 +1342,12 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/brands/1/aliases" \
 | `page` | integer | `1` | 页码 |
 | `page_size` | integer | `100` | 1–500 |
 | `industry` | string | — | 按行业筛选 |
+| `enabled` | boolean | — | 按启用状态筛选；不传则返回全部 |
+| `keyword` | string | — | 模糊匹配 `prompt_code` / `prompt_text` / `scene_tag` / `default_core_keyword` |
 
 **出参：** 分页 [PromptLibraryOut](#25-promptlibraryoutprompt-词库模板) 列表
+
+**模板占位符：** 词库问题可包含 `{brand_name}`。前端可原样展示模板；通过 [8.2 保存监测设置](#82-保存监测设置) 引用 `library_prompt_code` 落库时，后端会按项目目标品牌名渲染为实际问题文本，例如 `{brand_name}好看吗？` 保存为 `西安千古情好看吗？`。
 
 **调用示例：**
 
@@ -1351,6 +1355,78 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/brands/1/aliases" \
 curl -G "http://127.0.0.1:8000/api/geo-monitoring/prompt-library" \
   --data-urlencode "industry=文旅演艺"
 ```
+
+---
+
+### 7.2 获取 Prompt 词库条目
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 获取 Prompt 词库条目 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/prompt-library/{entry_id}` |
+
+**路径入参：** `entry_id`（integer，词库条目 ID）
+
+**出参 `data`：** [PromptLibraryOut](#25-promptlibraryoutprompt-词库模板)
+
+**常见错误：** `40400` 条目不存在
+
+---
+
+### 7.3 创建 Prompt 词库条目
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 创建 Prompt 词库条目 |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-monitoring/prompt-library` |
+
+**Body 入参：**
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `prompt_code` | string | 是 | — | 模板编码，全局唯一，最大 64 |
+| `prompt_text` | string | 是 | — | 模板问题文本，可含 `{brand_name}` |
+| `prompt_type` | string | 否 | `generic` | 问题类型 |
+| `industry` | string/null | 否 | — | 适用行业 |
+| `scene_tag` | string/null | 否 | — | 场景标签 |
+| `default_core_keyword` | string/null | 否 | — | 默认核心词 |
+| `enabled` | boolean | 否 | `true` | 是否启用 |
+
+**出参 `data`：** [PromptLibraryOut](#25-promptlibraryoutprompt-词库模板)
+
+**常见错误：** `40057` 模板编码重复
+
+---
+
+### 7.4 更新 Prompt 词库条目
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 更新 Prompt 词库条目 |
+| **请求方式** | `PUT` |
+| **接口路径** | `/api/geo-monitoring/prompt-library/{entry_id}` |
+
+**Body 入参（均可选）：** `prompt_code`、`prompt_text`、`prompt_type`、`industry`、`scene_tag`、`default_core_keyword`、`enabled`
+
+**出参 `data`：** [PromptLibraryOut](#25-promptlibraryoutprompt-词库模板)
+
+**常见错误：** `40400` 条目不存在；`40057` 模板编码重复
+
+---
+
+### 7.5 删除 Prompt 词库条目
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 删除 Prompt 词库条目 |
+| **请求方式** | `DELETE` |
+| **接口路径** | `/api/geo-monitoring/prompt-library/{entry_id}` |
+
+**出参 `data`：** `{ "id": <entry_id> }`（软删除）
+
+**常见错误：** `40400` 条目不存在
 
 ---
 
@@ -1446,7 +1522,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/prompt-library" \
 | `brand` | object | 否 | 目标品牌：`brand_name`、`official_domain`、`description`、`brand_words[]` |
 | `competitors` | array | 否 | 竞品：`brand_name`、`competitor_words[]` |
 | `core_keywords` | array | 否 | 核心词：`keyword`、`description`、`sort_order`、`enabled` |
-| `ai_questions` | array | 否 | 问题：可填 `prompt_text` 或引用 `library_prompt_code` |
+| `ai_questions` | array | 否 | 问题：可填 `prompt_text` 或引用 `library_prompt_code`；引用词库模板时后端会渲染 `{brand_name}` 为目标品牌名 |
 | `selected_platform_codes` | string[] | 否 | 监测平台编码 |
 | `deep_thinking_enabled_by_platform` | object | 否 | 各平台深度思考开关；键须属于 `selected_platform_codes`；模力指数平台会校验与 `search_enabled_by_platform` 组合是否受支持 |
 | `search_enabled_by_platform` | object | 否 | 各平台联网搜索开关；键须属于 `selected_platform_codes` |
@@ -3662,6 +3738,7 @@ curl -O -J "http://127.0.0.1:8000/api/geo-monitoring/reports/1/download"
 | `40026` | 200 | AI 问题文本为空 |
 | `40027` | 200 | 核心词不存在 |
 | `40028` | 200 | 监测设置缺少品牌 |
+| `40057` | 200 | Prompt 词库模板编码重复 |
 | `40030` | 200 | 无激活提示词集 |
 | `40031` | 200 | AI 平台不可用 |
 | `40040` | 200 | 已取消运行不可重试 |
