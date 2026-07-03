@@ -2032,7 +2032,8 @@ Aidso 第三方数据源端侧平台编码（**历史只读**：数据库中可�
 - 仅影响 `adapter_type=molizhishu` 平台，不改动官方平台与历史 Aidso 平台。
 - `clientType=mobile` 或 `modelCode` 以 `_mobile` 结尾：`platform_code=molizhishu_{modelCode}`、`endpoint_type=app`；否则 `platform_code=molizhishu_{modelCode}_web`、`endpoint_type=web`。
 - 已存在同 `platform_code` 时更新展示名与远程元数据，保留 `enabled`、`max_concurrency`、`timeout_seconds`、`search_enabled`、`citation_supported` 等运维/能力字段。
-- 远程新发现的平台默认 `enabled=false`，需管理端显式启用后再参与 Run 创建。
+- 远程新发现的平台默认 `enabled=true`；`extra_config.default_mode=reasoning_search`，`supported_modes=["standard","reasoning","search","reasoning_search"]`；管理端仍可按需禁用后再排除出 Run 创建。
+- 当 `refresh_molizhishu_models=true` 时，本次远程新写入的平台若因分页未落入当前页，会**追加**进当次响应 `items`，`total` 会相应增加；其余分页与筛选口径不变。
 - 生成的 `platform_code` 须满足 1–32 字符且仅含 ASCII 字母、数字、下划线（`^[A-Za-z0-9_]+$`）；超长或非法项跳过，不影响其余模型同步。
 - 本地 `provider_synced=true` 但本次远程未返回的模力指数平台：标记 `extra_config.remote_available=false`，不删除、不自动改 `enabled`。
 
