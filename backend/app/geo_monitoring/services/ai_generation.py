@@ -24,6 +24,8 @@ from app.geo_monitoring.agents.schemas import (
     AiCompetitorsLLMOutput,
     AiQuestionsLLMOutput,
 )
+from app.geo_monitoring.models import PromptLibrary
+from app.geo_monitoring.repositories import prompt_library as prompt_library_repo
 from app.geo_monitoring.schemas import (
     AiBrandWordsGenerateIn,
     AiCompetitorsGenerateIn,
@@ -414,22 +416,38 @@ def generate_competitors(
     )
 
 
+def _format_prompt_library_references(entries: list[PromptLibrary]) -> str:
+    if not entries:
+        return "无"
+    lines: list[str] = []
+    for entry in entries:
+        keyword = entry.default_core_keyword or "未分类"
+        lines.append(
+            f"- 核心词={keyword}；类型={entry.prompt_type}；"
+            f"场景={entry.scene_tag or '无'}；模板问题={entry.prompt_text}"
+        )
+    return "\n".join(lines)
+
+
+def _load_prompt_library_templates(
+    db: Session,
+    payload: AiQuestionsGenerateIn,
+) -> list[PromptLibrary]:
+    return prompt_library_repo.select_random_template_samples(
+        db,
+        industry=payload.industry,
+        sample_count=5,
+    )
+
+
 def _resolve_topic(payload: AiQuestionsGenerateIn) -> str:
-    if payload.core_keywords:
-        return payload.core_keywords[0].strip()
     if payload.region:
         return payload.region.strip()
-    if payload.category:
-        return payload.category.strip()
-    return "该品类"
+    return payload.industry.strip()
 
 
-def _resolve_category(payload: AiQuestionsGenerateIn) -> str:
-    if payload.category:
-        return payload.category.strip()
-    if payload.core_keywords:
-        return payload.core_keywords[0].strip()
-    return "相关品类"
+def _resolve_industry(payload: AiQuestionsGenerateIn) -> str:
+    return payload.industry.strip()
 
 
 def _resolve_competitor(payload: AiQuestionsGenerateIn) -> str:
@@ -438,18 +456,19 @@ def _resolve_competitor(payload: AiQuestionsGenerateIn) -> str:
     return "主要竞品"
 
 
-def _resolve_core_keyword(payload: AiQuestionsGenerateIn, prompt_type: str) -> str | None:
-    if payload.core_keywords:
-        return payload.core_keywords[0].strip()
-    if prompt_type in {"category_sentiment", "category_recommendation"} and payload.category:
-        return payload.category.strip()
+def _resolve_core_keyword(
+    payload: AiQuestionsGenerateIn,
+    prompt_type: str,
+) -> str | None:
+    if prompt_type in {"category_sentiment", "category_recommendation"}:
+        return payload.industry.strip()
     return None
 
 
 def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, Any]:
     brand_name = payload.brand_name.strip()
     topic = _resolve_topic(payload)
-    category = _resolve_category(payload)
+    industry = _resolve_industry(payload)
     competitor = _resolve_competitor(payload)
 
     questions: list[dict[str, Any]] = []
@@ -458,7 +477,7 @@ def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, An
         prompt_text = template.format(
             brand=brand_name,
             topic=topic,
-            category=category,
+            category=industry,
             competitor=competitor,
         )
         questions.append(
@@ -489,11 +508,16 @@ def _normalize_llm_questions(
 
 
 def generate_questions(
+    db: Session,
     payload: AiQuestionsGenerateIn,
     *,
     settings: Settings | None = None,
     llm_client: AgentLLMClient | None = None,
 ) -> dict[str, Any]:
+    templates: list[PromptLibrary] = []
+    if payload.is_use_model:
+        templates = _load_prompt_library_templates(db, payload)
+
     client = _build_ai_generation_llm_client(settings, llm_client=llm_client)
     if client is not None:
         try:
@@ -503,10 +527,13 @@ def generate_questions(
                     template_key="generate_questions",
                     variables={
                         "brand_name": payload.brand_name.strip(),
-                        "category": payload.category or "未知",
+                        "industry": payload.industry,
                         "region": payload.region or "未知",
-                        "core_keywords": _format_keyword_list(payload.core_keywords),
                         "competitors": _format_keyword_list(payload.competitors),
+                        "is_use_model": "是" if payload.is_use_model else "否",
+                        "reference_templates": _format_prompt_library_references(
+                            templates
+                        ),
                         "limit": str(payload.limit),
                     },
                     output_schema=AiQuestionsLLMOutput,
@@ -567,4 +594,4 @@ def generate_questions_for_project(
     llm_client: AgentLLMClient | None = None,
 ) -> dict[str, Any]:
     project_service.get_project(db, project_id)
-    return generate_questions(payload, settings=settings, llm_client=llm_client)
+    return generate_questions(db, payload, settings=settings, llm_client=llm_client)

@@ -1600,12 +1600,12 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/competitors:generate" 
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
-| `brand_name` | string | 是 | — | 目标品牌 |
-| `category` | string | 否 | — | 监测品类 |
+| `brand_name` | string | 是 | — | 目标品牌名 |
 | `region` | string | 否 | — | 区域 |
-| `core_keywords` | string[] | 否 | `[]` | 核心词/品类关键字 |
+| `industry` | string | 否 | `文旅演艺` | 适用行业 |
 | `competitors` | string[] | 否 | `[]` | 竞品名称，用于对比类问题 |
-| `limit` | integer | 否 | `10` | 返回问题数，1–50 |
+| `is_use_model` | boolean | 否 | `true` | 是否使用 `geo_prompt_library` 模板参考 |
+| `limit` | integer | 否 | `5` | 返回问题数，1–50 |
 
 **出参 `data` 字段：**
 
@@ -1622,7 +1622,11 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/competitors:generate" 
 | `prompt_type` | string | 意图编码，对应 [10.5 Prompt 意图类型字典](#105-获取-prompt-意图类型字典) 五类 |
 | `core_keyword` | string/null | 关联核心词 |
 
-**生成规则：** 按五类意图模板轮询生成：`brand_sentiment`、`brand_info`、`category_sentiment`、`competitor_comparison`、`category_recommendation`；结果按 `limit` 截断。
+**生成规则：**
+
+1. 当 `is_use_model=true` 时，从 `geo_prompt_library` 按 `industry` 筛选启用模板，再按 `default_core_keyword` 分组，随机选 5 组、每组随机 1 条，共最多 5 条模板参考。
+2. 将入参 payload 与模板参考组装为 LLM Prompt，优先生成 `limit` 条监测问题；LLM 不可用或未配置时，按五类意图规则模板兜底（**不透出词库原文**）。
+3. 当 `is_use_model=false` 时，跳过词库抽样，仅基于入参生成。
 
 **调用示例：**
 
@@ -1631,9 +1635,10 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/questions:generate" \
   -H "Content-Type: application/json" \
   -d '{
     "brand_name": "杭州宋城",
-    "category": "文旅演艺",
-    "core_keywords": ["杭州旅游"],
+    "region": "杭州",
+    "industry": "文旅演艺",
     "competitors": ["印象西湖", "只有河南·戏剧幻城"],
+    "is_use_model": true,
     "limit": 5
   }'
 ```
@@ -1740,12 +1745,12 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/competitors
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
-| `brand_name` | string | 是 | — | 目标品牌 |
-| `category` | string | 否 | — | 监测品类 |
+| `brand_name` | string | 是 | — | 目标品牌名 |
 | `region` | string | 否 | — | 区域 |
-| `core_keywords` | string[] | 否 | `[]` | 核心词/品类关键字 |
+| `industry` | string | 否 | `文旅演艺` | 适用行业 |
 | `competitors` | string[] | 否 | `[]` | 竞品名称，用于对比类问题 |
-| `limit` | integer | 否 | `10` | 返回问题数，1–50 |
+| `is_use_model` | boolean | 否 | `true` | 是否使用 `geo_prompt_library` 模板参考 |
+| `limit` | integer | 否 | `5` | 返回问题数，1–50 |
 
 **出参 `data` 字段：**
 
@@ -1762,7 +1767,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/competitors
 | `prompt_type` | string | 意图编码，对应 [10.5 Prompt 意图类型字典](#105-获取-prompt-意图类型字典) 五类 |
 | `core_keyword` | string/null | 关联核心词 |
 
-**生成规则：** 按五类意图模板轮询生成：`brand_sentiment`、`brand_info`、`category_sentiment`、`competitor_comparison`、`category_recommendation`；结果按 `limit` 截断。
+**生成规则：** 与 [8.3.3 AI 生成监测问题（全局）](#833-ai-生成监测问题全局创建向导推荐) 一致。
 
 **调用示例：**
 
@@ -1771,9 +1776,10 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/questions:g
   -H "Content-Type: application/json" \
   -d '{
     "brand_name": "杭州宋城",
-    "category": "文旅演艺",
-    "core_keywords": ["杭州旅游"],
+    "region": "杭州",
+    "industry": "文旅演艺",
     "competitors": ["印象西湖", "只有河南·戏剧幻城"],
+    "is_use_model": true,
     "limit": 5
   }'
 ```
