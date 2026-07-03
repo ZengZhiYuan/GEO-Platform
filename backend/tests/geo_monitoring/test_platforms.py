@@ -449,7 +449,52 @@ def test_platform_list_refresh_skips_remote_model_with_non_ascii_platform_code(
     assert "molizhishu_doubao_web" in codes
 
 
-def test_platform_list_refresh_new_remote_model_defaults_disabled(
+def test_platform_list_refresh_enabled_true_includes_newly_synced_platforms(
+    client, session_factory, monkeypatch
+):
+    _seed_platforms(session_factory)
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.platforms.fetch_molizhishu_available_models",
+        lambda: [
+            {
+                "modelCode": "qianwen_mobile",
+                "modelName": "通义千问手机端",
+                "description": "千问移动端",
+                "clientType": "mobile",
+            },
+            *_sample_molizhishu_models_upstream(),
+        ],
+    )
+
+    payload = client.get(
+        "/api/geo-monitoring/platforms",
+        params={
+            "page": 1,
+            "page_size": 16,
+            "enabled": True,
+            "refresh_molizhishu_models": True,
+        },
+    ).json()
+
+    assert payload["code"] == 0
+    codes = {item["platform_code"] for item in payload["data"]["items"]}
+    assert "molizhishu_qianwen_mobile" in codes
+    mobile = next(
+        item
+        for item in payload["data"]["items"]
+        if item["platform_code"] == "molizhishu_qianwen_mobile"
+    )
+    assert mobile["enabled"] is True
+    assert mobile["extra_config"]["default_mode"] == "reasoning_search"
+    assert mobile["extra_config"]["supported_modes"] == [
+        "standard",
+        "reasoning",
+        "search",
+        "reasoning_search",
+    ]
+
+
+def test_platform_list_refresh_new_remote_model_defaults_enabled(
     client, session_factory, monkeypatch
 ):
     _seed_platforms(session_factory)
@@ -476,8 +521,15 @@ def test_platform_list_refresh_new_remote_model_defaults_disabled(
         if item["platform_code"] == "molizhishu_new_provider_web"
     )
 
-    assert platform["enabled"] is False
+    assert platform["enabled"] is True
     assert platform["extra_config"]["remote_available"] is True
+    assert platform["extra_config"]["default_mode"] == "reasoning_search"
+    assert platform["extra_config"]["supported_modes"] == [
+        "standard",
+        "reasoning",
+        "search",
+        "reasoning_search",
+    ]
 
 
 def test_platform_list_refresh_preserves_capability_fields(
