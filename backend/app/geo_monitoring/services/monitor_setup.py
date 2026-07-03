@@ -355,10 +355,17 @@ def _replace_ai_questions(
             )
             if library_entry is None:
                 raise BusinessException(message="Prompt 词库条目不存在", code=40400)
-            prompt_text = library_entry.prompt_text
+            prompt_text = prompt_library_service.render_template_value(
+                library_entry.prompt_text,
+                brand_name=target_brand.brand_name,
+            )
             prompt_type = library_entry.prompt_type
             core_keyword_name = (
-                core_keyword_name or library_entry.default_core_keyword
+                core_keyword_name
+                or prompt_library_service.render_template_value(
+                    library_entry.default_core_keyword,
+                    brand_name=target_brand.brand_name,
+                )
             )
         if not prompt_text:
             raise BusinessException(message="AI 问题文本不能为空", code=40026)

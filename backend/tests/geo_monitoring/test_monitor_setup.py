@@ -174,6 +174,49 @@ def test_save_and_get_monitor_setup(client, project_id, session_factory):
     assert len(loaded["ai_questions"]) == 2
 
 
+def test_monitor_setup_renders_prompt_library_brand_placeholder(
+    client, project_id, session_factory
+):
+    from app.geo_monitoring.models import AIPlatform
+    from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
+
+    with session_factory() as db:
+        db.add_all(AIPlatform(**platform) for platform in DEFAULT_PLATFORMS)
+        db.commit()
+
+    payload = {
+        "brand": {
+            "brand_name": "西安千古情",
+            "official_domain": "https://example.com",
+            "brand_words": ["西安千古情"],
+        },
+        "core_keywords": [
+            {"keyword": "宋城千古情", "sort_order": 1},
+            {"keyword": "杭州旅游景点推荐", "sort_order": 2},
+        ],
+        "ai_questions": [
+            {"library_prompt_code": "LIB_WL_BRAND_SENTIMENT_001"},
+            {"library_prompt_code": "LIB_WL_CATEGORY_RECOMMENDATION_001"},
+        ],
+        "selected_platform_codes": ["qwen"],
+        "activate_prompt_set": True,
+    }
+
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json=payload,
+    ).json()
+
+    assert saved["code"] == 0
+    questions = saved["data"]["ai_questions"]
+    assert questions[0]["prompt_text"] == "西安千古情好看吗？"
+    assert questions[0]["prompt_type"] == "brand_sentiment"
+    assert questions[0]["core_keyword"] == "宋城千古情"
+    assert questions[1]["prompt_text"] == "西安千古情旅游去哪里？"
+    assert questions[1]["prompt_type"] == "category_recommendation"
+    assert questions[1]["core_keyword"] == "杭州旅游景点推荐"
+
+
 def test_monitor_setup_without_competitors(client, project_id, session_factory):
     from app.geo_monitoring.models import AIPlatform
     from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
