@@ -1,5 +1,8 @@
 """Prompt 词库仓储。"""
 
+import random
+from collections import defaultdict
+
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
