@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.geo_monitoring.models import MonitorProject, MonitorRun, Prompt, QueryTask
+from app.geo_monitoring.reports.html_renderer import render_html_from_context
 from app.geo_monitoring.services.analysis import (
     AgentExecution,
     PlatformAnalysis,
@@ -563,7 +564,7 @@ def render_markdown(context: dict[str, Any]) -> str:
     return template.render(**context)
 
 
-# 使用 Jinja2 模板将上下文渲染为 HTML 报告。
+# 使用结构化模板将上下文渲染为 HTML 报告。
+# 与 HTML 预览、PDF 下载共用 build_structured_report(context) 的 ReportDocument。
 def render_html(context: dict[str, Any]) -> str:
-    template = _jinja_env.get_template("report.html.j2")
-    return template.render(**context, html_escape=html_escape)
+    return render_html_from_context(context)

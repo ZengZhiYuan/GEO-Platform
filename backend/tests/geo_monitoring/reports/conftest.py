@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 
 import app.geo_monitoring.reports.storage  # noqa: F401 — register GeoReport ORM
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
-from app.geo_monitoring.models import Answer, MonitorProject, MonitorRun, QueryTask
+from app.geo_monitoring.models import Answer, QueryTask
 from app.geo_monitoring.reports.storage import GeoReport, ReportStorage, RETAIN_MARKER
-from app.geo_monitoring.services.analysis import PlatformAnalysis, run_analysis
+from app.geo_monitoring.services.analysis import run_analysis
 from tests.geo_monitoring.agents.test_graph import FakeLLMClient, _seed_run
 
 

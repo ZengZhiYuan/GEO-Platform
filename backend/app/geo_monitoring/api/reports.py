@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Path, Query
-from fastapi.responses import Response
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.exceptions import BusinessException
 from app.core.response import paginate, success
+from app.geo_monitoring.reports.html_renderer import render_structured_html
+from app.geo_monitoring.reports.renderer import build_report_context
 from app.geo_monitoring.reports.storage import (
     GeoReport,
     ReportStorage,
@@ -20,6 +23,8 @@ from app.geo_monitoring.reports.storage import (
     list_run_reports,
     read_report_bytes,
 )
+from app.geo_monitoring.reports.template_builder import build_structured_report
+from app.geo_monitoring.services.runs import get_run
 router = APIRouter()
 
 _CONTENT_TYPES = {
@@ -72,6 +77,35 @@ def create_run_report(
         row = generate_report_content(db, report.id, storage=storage)
         completed.append(row)
     return success({"run_id": run_id, "reports": [_report_payload(item) for item in completed]})
+
+
+@router.get("/runs/{run_id}/reports/preview", summary="预览结构化 HTML 报告")
+# 预览运行的结构化 HTML 报告，复用 run 权限与分析完成校验
+def preview_run_report(
+    run_id: int = Path(..., ge=1),
+    template: str = Query("structured", description="预览模板，第一阶段仅支持 structured"),
+    db: Session = Depends(get_db),
+) -> HTMLResponse:
+    settings = get_settings()
+    if not settings.REPORT_PREVIEW_ENABLED:
+        raise BusinessException(message="报告预览已关闭", code=40320, status_code=403)
+    if template != "structured":
+        raise BusinessException(
+            message=f"不支持的预览模板: {template}", code=40060, status_code=400
+        )
+    # 复用 run 查询：包含存在性校验与租户权限校验
+    run = get_run(db, run_id)
+    if run.analysis_status not in {"completed", "partial_success"}:
+        raise BusinessException(
+            message="分析尚未完成，暂不可预览报告",
+            code=40920,
+            status_code=409,
+        )
+    # 预览、HTML 导出、PDF 下载共用同一份 ReportDocument
+    context = build_report_context(db, run_id)
+    document = build_structured_report(context)
+    html = render_structured_html(document)
+    return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/runs/{run_id}/reports", summary="分页查询运行报告")

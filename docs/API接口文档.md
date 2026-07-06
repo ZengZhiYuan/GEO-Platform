@@ -3633,6 +3633,10 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 | --- | --- | --- | --- | --- |
 | `formats` | string[] | 否 | `["md","html"]` | 支持 `md`、`html`、`pdf`，自动去重 |
 
+> **报告模板说明（2026-07-06 起）：** `md` / `html` / `pdf` 三种格式共用同一份结构化 `ReportDocument`。`html` 与 `pdf` 均按“报告简介 → 整体表现 KPI → 整体表现诊断 → 平台品牌得分 → 品牌/竞品排名 → 问题场景热力图 → 信源分析 → 来源追踪 → 优化建议”的模块顺序渲染，主色紫色、卡片化排版、表格内嵌进度条与热力图。**缺失数据的模块会自动省略**（如无 `brand_metrics` 不输出品牌排名、无正/中/负情感率不输出舆情模块、无来源数据不输出引用源模块），不输出空壳、不调用 LLM 编造指标。`html` 导出与 `GET /runs/{run_id}/reports/preview` 预览输出同一份结构化 HTML；`pdf` 默认经 Chromium/Playwright 将该 HTML 打印为 PDF，Chromium 不可用时按配置回退 ReportLab 结构化 PDF（接口入参/出参与下载方式不变）。
+>
+> **PDF 引擎配置：** 由 `REPORT_PDF_ENGINE`（`chromium` 默认 / `reportlab`）、`REPORT_PDF_ENABLE_FALLBACK`（Chromium 失败是否回退）、`REPORT_CHROMIUM_EXECUTABLE_PATH`（Chromium 可执行文件路径，容器内默认 `/usr/bin/chromium`）、`REPORT_PDF_RENDER_TIMEOUT_MS` 控制；预览接口由 `REPORT_PREVIEW_ENABLED` 开关。生产视觉严格模式建议 `REPORT_PDF_ENGINE=chromium` 且 `REPORT_PDF_ENABLE_FALLBACK=false`，可用性优先建议保留 fallback。
+
 **出参 `data` 字段：**
 
 | 字段 | 类型 | 说明 |
@@ -3719,6 +3723,46 @@ curl -O -J "http://127.0.0.1:8000/api/geo-monitoring/reports/1/download"
 
 ---
 
+### 19.6 预览结构化 HTML 报告
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 预览结构化 HTML 报告 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/runs/{run_id}/reports/preview` |
+
+**Query 入参：**
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `template` | string | `structured` | 预留字段，第一阶段仅支持 `structured` |
+
+**出参：** **非 JSON**，返回 `text/html; charset=utf-8` 结构化 HTML（与 `formats=["html"]` 导出、`formats=["pdf"]` 的 HTML 主路径共用同一份 `ReportDocument`）
+
+| 响应头 | 说明 |
+| --- | --- |
+| `Content-Type` | `text/html; charset=utf-8` |
+| `Cache-Control` | `no-store` |
+
+**权限与校验：** 复用 `get_run` 的存在性校验与租户权限校验；分析未完成时不允许预览。HTML 模板不引用外部 CDN / 远程字体 / 远程 JS，所有动态文本均 HTML 转义。
+
+**常见错误：**
+
+| 场景 | HTTP | code | 说明 |
+| --- | --- | --- | --- |
+| Run 不存在 | 200 | `40400` | 复用 `get_run` |
+| 分析未完成 | 409 | `40920` | 与生成报告一致 |
+| 预览被关闭 | 403 | `40320` | `REPORT_PREVIEW_ENABLED=false` |
+| 不支持的模板 | 400 | `40060` | `template` 非 `structured` |
+
+**调用示例：**
+
+```bash
+curl "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports/preview"
+```
+
+---
+
 ## 附录 A：错误码
 
 | code | HTTP | 说明 |
@@ -3745,6 +3789,7 @@ curl -O -J "http://127.0.0.1:8000/api/geo-monitoring/reports/1/download"
 | `40050` | 200 | Cron 表达式无效 |
 | `40051` | 200 | 时区无效 |
 | `40060` | 200 | 报告格式不支持 |
+| `40320` | 403 | 报告预览已关闭（`REPORT_PREVIEW_ENABLED=false`） |
 | `40400` | 200 | 资源不存在（项目/品牌/运行等） |
 | `40420` | 404 | 报告不存在 |
 | `40901` | 409 | 无可用提示词 |
