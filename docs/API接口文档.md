@@ -2464,20 +2464,22 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/benchmarks" \
 
 ---
 
-### 11.2 创建监测运行
+### 11.2 手动运行监测（创建监测运行）
 
 | 项目 | 说明 |
 | --- | --- |
-| **接口名称** | 创建监测运行 |
+| **接口名称** | 手动运行监测（创建监测运行） |
 | **请求方式** | `POST` |
 | **接口路径** | `/api/geo-monitoring/runs` |
+
+**功能说明：** 用于在已有项目详情页或项目列表页的「手动运行监测」「立即运行」按钮触发一次监测，不需要先创建或启用定时调度。服务端会基于本次解析出的 Prompt × Platform 组合生成查询任务并立即启动采集；返回的 [MonitorRunOut](#29-monitorrunout监测运行) 中 `trigger_type=manual`。前端拿到 `data.id` 后，可轮询 [11.3 获取监测运行详情](#113-获取监测运行详情) 或 [11.6 分页查询运行任务](#116-分页查询运行任务) 展示进度。
 
 **Body 入参：**
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `project_id` | integer | 是 | 项目 ID，≥ 1 |
-| `prompt_set_id` | integer/null | 否 | 指定提示词集；不传则用激活集 |
+| `project_id` | integer | 是 | 已有项目 ID，≥ 1 |
+| `prompt_set_id` | integer/null | 否 | 指定提示词集；不传则用项目激活提示词集 |
 | `collection_source` | string | 否 | 采集来源，默认 `molizhishu`；新建运行可选 `molizhishu` / `official`（`aidso` 已废弃，返回 `422`） |
 | `provider_mode_by_platform` | object | 否 | 模力指数各平台采集模式；键须在 `MOLIZHISHU_PLATFORM_MAPPINGS` 且属于本次 `platform_codes`；值须为平台支持的 `standard` / `reasoning` / `search` / `reasoning_search` |
 | `provider_screenshot` | integer | 否 | 模力指数截图策略，默认 `0`；仅允许 `0` / `1` / `2` |
@@ -2493,9 +2495,9 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/benchmarks" \
 
 **出参 `data`：** [MonitorRunOut](#29-monitorrunout监测运行)
 
-**常见错误：** `40030` 无激活提示词集；`40901` 无可用提示词；`40031`/`40902` 无可用平台；HTTP `409` + `40908` 表示平台在 DB 已启用但运行时 adapter / 凭证未配置（如 `MOLIZHISHU_ENABLED=false` 仍创建 `collection_source=molizhishu` 运行，或官方平台缺 `*_ENABLED`/模型/密钥）
+**常见错误：** `40030` 无激活提示词集；`40054` 项目监测已暂停，无法启动新的监测运行；`40901` 无可用提示词；`40031`/`40902` 无可用平台；HTTP `409` + `40908` 表示平台在 DB 已启用但运行时 adapter / 凭证未配置（如 `MOLIZHISHU_ENABLED=false` 仍创建 `collection_source=molizhishu` 运行，或官方平台缺 `*_ENABLED`/模型/密钥）
 
-**调用示例：**
+**已有项目手动运行官方数据源示例：**
 
 ```bash
 curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs" \
