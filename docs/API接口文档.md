@@ -137,7 +137,7 @@
 | 业务鉴权 | `API_AUTH_ENABLED` 默认 false；启用后 Bearer token + 租户隔离 | 生产 `APP_ENV=prod` 必须开启鉴权并配置 token（O7 已实现） |
 | 模力指数真实采集 | Adapter、ProviderBatch、回调、轮询兜底与 Run 创建前 adapter/credential 校验已实现；是否可真实调用取决于 `.env` 的 `MOLIZHISHU_ENABLED`、token 和平台启用状态 | O4：保留 mock 回归，新增需人工确认费用风险的真实 smoke |
 | Agent LLM | 分析链路使用 `AGENT_LLM_*` 创建真实 LLM client；`APP_ENV=prod` 缺少 base_url / api_key / model 时配置加载 fail-fast | 生产不得回退测试 URL/key/model；非生产仍建议显式配置以避免分析失败 |
-| AI 生成辅助 | 优先调用 Agent LLM 结构化生成，失败或未配置时规则兜底；返回 `generation_method=llm|rule_fallback`，不直接落库 | 保留规则 fallback，但前端应展示生成来源并要求用户确认后保存 |
+| AI 生成辅助 | 品牌词/问题优先调用 Agent LLM，失败时可规则兜底；竞品仅调用 Agent LLM，不再规则兜底；返回候选且不直接落库 | 竞品 LLM 不可用时返回错误，前端提示用户稍后重试；品牌词/问题仍展示生成来源并要求用户确认后保存 |
 | 高频评价标签 | 支持 `cluster_method=rule` / `llm` / `auto`，使用 Agent LLM 或规则聚类，并带 run 级缓存 | LLM 不可用时 `auto` 回退规则；接口仍返回确定结构 |
 | 测试与 mock | pytest 使用 SQLite、Stub broker、respx mock、Fake Agent LLM，不访问真实平台 | O4/O10：保留 mock 回归，新增需人工确认费用风险的真实 smoke |
 | 镜像与手工脚本 | Dockerfile 复制 `backend` 时遵循 `.dockerignore`，已排除 `backend/tests`、`backend/scripts`、`backend/app/test`、`docs`、`data` 与 `.env` | 继续保持生产镜像不包含测试、manual 脚本和任何硬编码凭证 |
@@ -1479,14 +1479,14 @@ curl -X PUT "http://127.0.0.1:8000/api/geo-monitoring/projects/1/monitor-setup" 
 
 ### 8.3 AI 生成辅助（候选，不落库）
 
-创建项目与编辑配置向导中的「AI 生成品牌词 / 竞品 / 监测问题」辅助接口。**优先调用 Agent LLM 结构化生成**；当 Agent LLM 未配置、超时或输出非法时，自动降级为确定性规则候选。**不写数据库**；用户确认后仍通过 [8.2 保存监测设置](#82-保存监测设置) 或 [8.4 一步创建完整项目](#84-一步创建完整项目) 落库。
+创建项目与编辑配置向导中的「AI 生成品牌词 / 竞品 / 监测问题」辅助接口。**品牌词与监测问题**优先调用 Agent LLM 结构化生成，失败时可降级为确定性规则候选；**竞品生成仅使用 Agent LLM**，不再提供规则兜底。**不写数据库**；用户确认后仍通过 [8.2 保存监测设置](#82-保存监测设置) 或 [8.4 一步创建完整项目](#84-一步创建完整项目) 落库。
 
 **生成策略：**
 
-| `generation_method` | 含义 |
-| --- | --- |
-| `llm` | Agent LLM 成功返回结构化候选 |
-| `rule_fallback` | LLM 不可用/失败时的规则兜底 |
+| `generation_method` | 含义 | 适用接口 |
+| --- | --- | --- |
+| `llm` | Agent LLM 成功返回结构化候选 | 品牌词 / 竞品 / 问题 |
+| `rule_fallback` | LLM 不可用/失败时的规则兜底 | 仅品牌词 / 问题 |
 
 **配置（`.env`）：** `AI_GENERATION_LLM_ENABLED`（默认 `true`）、`AI_GENERATION_TIMEOUT_SECONDS`（默认 `30`）、`AI_GENERATION_MAX_INPUT_CHARS`（默认 `4000`）；复用 `AGENT_LLM_*` 凭证。LLM 失败不会向客户端暴露 API Key。
 
@@ -1561,7 +1561,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/brand-words:generate" 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `competitors` | array | 竞品候选列表 |
-| `generation_method` | string | `llm` 或 `rule_fallback` |
+| `generation_method` | string | 固定为 `llm` |
 
 `competitors[]` 元素：
 
@@ -1571,7 +1571,9 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/brand-words:generate" 
 | `competitor_words` | string[] | 竞品别名候选，必含 `brand_name` |
 | `official_domain` | string/null | 官网（如有） |
 
-**生成规则：** 优先匹配 `category + region` 固定规则；未命中时回退到品类通用候选。
+**生成规则：** 调用 Agent LLM 模板 `generate_competitors`，根据品牌、品类与区域生成竞品候选，并自动排除目标品牌自身。
+
+**常见错误：** `50301` Agent LLM 配置不完整；`50302` 竞品生成失败或未启用（`AI_GENERATION_LLM_ENABLED=false`）
 
 **调用示例：**
 
@@ -1706,7 +1708,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/brand-words
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `competitors` | array | 竞品候选列表 |
-| `generation_method` | string | `llm` 或 `rule_fallback` |
+| `generation_method` | string | 固定为 `llm` |
 
 `competitors[]` 元素：
 
@@ -1716,7 +1718,9 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/brand-words
 | `competitor_words` | string[] | 竞品别名候选，必含 `brand_name` |
 | `official_domain` | string/null | 官网（如有） |
 
-**生成规则：** 优先匹配 `category + region` 固定规则；未命中时回退到品类通用候选。
+**生成规则：** 调用 Agent LLM 模板 `generate_competitors`，根据品牌、品类与区域生成竞品候选，并自动排除目标品牌自身。
+
+**常见错误：** `50301` Agent LLM 配置不完整；`50302` 竞品生成失败或未启用（`AI_GENERATION_LLM_ENABLED=false`）
 
 **调用示例：**
 
@@ -3685,6 +3689,7 @@ curl -O -J "http://127.0.0.1:8000/api/geo-monitoring/reports/1/download"
 | `42201` | 200 | Provider 回调 payload 非法 |
 | `50210` | 200 | 模力指数区域列表上游不可用 |
 | `50301` | 503 | Agent LLM 配置不完整 |
+| `50302` | 503 | AI 竞品生成失败或未启用 |
 | `500` | 500 | 服务器内部错误 |
 
 ---
