@@ -37,12 +37,271 @@ _TREND_METRIC_ALIASES: dict[str, str] = {
     "brand_mention_rate": "brand_visibility",
 }
 
+# 趋势查询的平台聚合范围。
+PLATFORM_SCOPE_PER_PLATFORM = "per_platform"
+PLATFORM_SCOPE_OVERALL = "overall"
+_PLATFORM_SCOPE_VALUES = frozenset(
+    {PLATFORM_SCOPE_PER_PLATFORM, PLATFORM_SCOPE_OVERALL}
+)
+# overall 聚合下需要确定性求和的计数类指标（numerator 即计数值）。
+_OVERALL_SUM_COUNT_METRICS = frozenset({"brand_mention_total_count"})
+# 标量指标：仅 metric_value 有值，缺少 numerator/denominator，跨平台无可靠聚合口径。
+_OVERALL_UNSUPPORTED_METRICS = frozenset({"average_mention_rank", "share_of_voice"})
 
-def resolve_trend_metric_code(metric_code: str, *, brand_id: int | None) -> str:
-    """解析趋势查询指标编码；平台级 brand_mention_rate 兼容映射为 brand_visibility。"""
-    if brand_id is not None:
+
+def resolve_trend_metric_code(metric_code: str, *, has_brand_dimension: bool) -> str:
+    """解析趋势查询指标编码；平台级 brand_mention_rate 兼容映射为 brand_visibility。
+
+    传品牌维度（brand_id 或 brand_ids）时保持 brand_mention_rate 品牌提及率语义，不做别名转换。
+    """
+    if has_brand_dimension:
         return metric_code
     return _TREND_METRIC_ALIASES.get(metric_code, metric_code)
+
+
+def _dec(value: Decimal | int | float | None) -> Decimal:
+    """聚合时把可能为空的数值统一转为 Decimal，避免 None/float 干扰求和。"""
+    if value is None:
+        return Decimal(0)
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value))
+
+
+def _validate_trend_brand_scope(
+    db: Session,
+    project_id: int,
+    brand_id: int | None,
+    brand_ids: list[int] | None,
+) -> None:
+    """校验品牌维度参数：brand_id 与 brand_ids 互斥，且 brand_ids 必须属于当前项目。"""
+    if brand_id is not None and brand_ids:
+        raise BusinessException(
+            code=40062,
+            message="brand_id 与 brand_ids 不能同时传入",
+        )
+    if not brand_ids:
+        return
+    owned = set(
+        db.execute(
+            select(Brand.id).where(
+                Brand.project_id == project_id,
+                Brand.id.in_(brand_ids),
+                Brand.is_deleted.is_(False),
+            )
+        ).scalars().all()
+    )
+    missing = set(brand_ids) - owned
+    if missing:
+        raise BusinessException(
+            code=40063,
+            message="品牌不存在或不属于当前项目",
+        )
+
+
+def _snapshot_trend_payload(
+    row: MetricSnapshot,
+    *,
+    platform_scope: str | None,
+) -> dict[str, Any]:
+    """单条快照序列化；per_platform 模式不引入新字段以保持旧客户端兼容。"""
+    payload: dict[str, Any] = {
+        "run_id": row.run_id,
+        "platform_code": row.platform_code,
+        "brand_id": row.brand_id,
+        "metric_code": row.metric_code,
+        "numerator": str(row.numerator) if row.numerator is not None else None,
+        "denominator": str(row.denominator) if row.denominator is not None else None,
+        "metric_value": str(row.metric_value) if row.metric_value is not None else None,
+        "prompt_set_version": row.prompt_set_version,
+        "snapshot_at": row.snapshot_at.isoformat(),
+        "completeness_rate": str(row.completeness_rate),
+    }
+    if platform_scope is not None:
+        payload["platform_code"] = None
+        payload["platform_scope"] = platform_scope
+    return payload
+
+
+def _build_overall_trend_page(
+    db: Session,
+    *,
+    conditions: list[Any],
+    metric_code: str,
+    page: int,
+    page_size: int,
+) -> dict[str, Any]:
+    """platform_scope=overall：用 SQL GROUP BY 聚合所有平台为整体趋势序列并分页。
+
+    聚合维度 run_id + brand_id + prompt_set_version（metric_code 在查询层已固定）：
+    - 比率类指标：metric_value = sum(numerator) / sum(denominator)，按分子/分母加权。
+    - 计数类指标（_OVERALL_SUM_COUNT_METRICS）：metric_value = sum(numerator)，确定性求和。
+    - 完整率：按 denominator 加权平均，无 denominator 时退化为简单平均。
+    聚合与分页下推到数据库，避免一次性拉全量快照再在内存分页。
+    """
+    if metric_code in _OVERALL_UNSUPPORTED_METRICS:
+        raise BusinessException(
+            code=40064,
+            message=f"指标 {metric_code} 暂不支持跨平台整体聚合",
+        )
+    is_count_metric = metric_code in _OVERALL_SUM_COUNT_METRICS
+
+    max_snapshot_at = func.max(MetricSnapshot.snapshot_at).label("snapshot_at")
+    grouped_query = (
+        select(
+            MetricSnapshot.run_id,
+            MetricSnapshot.brand_id,
+            MetricSnapshot.prompt_set_version,
+            func.sum(MetricSnapshot.numerator).label("numerator"),
+            func.sum(MetricSnapshot.denominator).label("denominator"),
+            max_snapshot_at,
+            func.sum(MetricSnapshot.completeness_rate * MetricSnapshot.denominator).label(
+                "completeness_weighted"
+            ),
+            func.sum(MetricSnapshot.completeness_rate).label("completeness_sum"),
+            func.count().label("row_count"),
+        )
+        .where(*conditions)
+        .group_by(
+            MetricSnapshot.run_id,
+            MetricSnapshot.brand_id,
+            MetricSnapshot.prompt_set_version,
+        )
+    )
+
+    total = db.scalar(select(func.count()).select_from(grouped_query.subquery())) or 0
+
+    rows = list(
+        db.execute(
+            grouped_query.order_by(
+                max_snapshot_at.desc(),
+                MetricSnapshot.run_id.desc(),
+                MetricSnapshot.brand_id.desc(),
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+    )
+
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        numerator = _dec(row.numerator)
+        denominator = _dec(row.denominator)
+        if is_count_metric:
+            metric_value: Decimal | None = numerator
+        elif denominator > 0:
+            metric_value = compute_rate(int(numerator), int(denominator))
+        else:
+            metric_value = None
+
+        if denominator > 0:
+            completeness = _dec(row.completeness_weighted) / denominator
+        elif row.row_count:
+            completeness = _dec(row.completeness_sum) / Decimal(int(row.row_count))
+        else:
+            completeness = Decimal(0)
+
+        snapshot_at = row.snapshot_at
+        items.append(
+            {
+                "run_id": row.run_id,
+                "platform_code": None,
+                "brand_id": row.brand_id,
+                "metric_code": metric_code,
+                "numerator": str(numerator),
+                "denominator": str(denominator),
+                "metric_value": str(metric_value) if metric_value is not None else None,
+                "prompt_set_version": row.prompt_set_version,
+                "snapshot_at": snapshot_at.isoformat() if snapshot_at is not None else None,
+                "completeness_rate": str(completeness.quantize(Decimal("0.0001"))),
+                "platform_scope": PLATFORM_SCOPE_OVERALL,
+            }
+        )
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+def build_project_trends(
+    db: Session,
+    project_id: int,
+    *,
+    metric_code: str,
+    platform_code: str | None,
+    brand_id: int | None,
+    brand_ids: list[int] | None,
+    platform_scope: str,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    page: int,
+    page_size: int,
+) -> dict[str, Any]:
+    """按指标、平台范围、品牌维度和时间范围查询趋势。
+
+    - platform_scope=per_platform（默认）：沿用历史按平台维度返回的逻辑，出参不变。
+    - platform_scope=overall：聚合所有平台为一条整体趋势序列，platform_code 出参为 null。
+    - brand_id / brand_ids 二选一；brand_ids 一次返回多个品牌的品牌维度趋势。
+    """
+    require_active_project(db, project_id)
+
+    if platform_scope not in _PLATFORM_SCOPE_VALUES:
+        raise BusinessException(code=422, message="platform_scope 取值非法")
+    if platform_scope == PLATFORM_SCOPE_OVERALL and platform_code:
+        raise BusinessException(
+            code=40061,
+            message="platform_scope=overall 时不能同时指定 platform_code",
+        )
+    _validate_trend_brand_scope(db, project_id, brand_id, brand_ids)
+
+    has_brand_dimension = brand_id is not None or bool(brand_ids)
+    resolved_metric_code = resolve_trend_metric_code(
+        metric_code,
+        has_brand_dimension=has_brand_dimension,
+    )
+
+    conditions: list[Any] = [
+        MetricSnapshot.project_id == project_id,
+        MetricSnapshot.metric_code == resolved_metric_code,
+        MetricSnapshot.is_deleted.is_(False),
+    ]
+    if brand_id is not None:
+        conditions.append(MetricSnapshot.brand_id == brand_id)
+    elif brand_ids:
+        conditions.append(MetricSnapshot.brand_id.in_(brand_ids))
+    else:
+        conditions.append(MetricSnapshot.brand_id.is_(None))
+    # overall 聚合所有平台，platform_code 不再作为过滤字段。
+    if platform_scope != PLATFORM_SCOPE_OVERALL and platform_code:
+        conditions.append(MetricSnapshot.platform_code == platform_code)
+    if start_at is not None:
+        conditions.append(MetricSnapshot.snapshot_at >= start_at)
+    if end_at is not None:
+        conditions.append(MetricSnapshot.snapshot_at <= end_at)
+
+    if platform_scope == PLATFORM_SCOPE_OVERALL:
+        return _build_overall_trend_page(
+            db,
+            conditions=conditions,
+            metric_code=resolved_metric_code,
+            page=page,
+            page_size=page_size,
+        )
+
+    total = db.scalar(
+        select(func.count()).select_from(MetricSnapshot).where(*conditions)
+    ) or 0
+    rows = list(
+        db.execute(
+            select(MetricSnapshot)
+            .where(*conditions)
+            .order_by(MetricSnapshot.snapshot_at.desc(), MetricSnapshot.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).scalars().all()
+    )
+    items = [
+        _snapshot_trend_payload(row, platform_scope=None) for row in rows
+    ]
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
+
 
 _RUN_TERMINAL = frozenset({"completed", "partial_success", "failed", "cancelled"})
 _ANALYZED = frozenset({"completed", "partial_success"})

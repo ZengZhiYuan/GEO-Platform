@@ -3161,44 +3161,69 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard/overview"
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `metric_code` | string | **是** | 指标编码。平台级目标品牌可见度**推荐**使用 `brand_visibility`（分析写入的 canonical 编码）。**兼容别名：** 未传 `brand_id` 时，`brand_mention_rate` 自动映射为 `brand_visibility` 查询平台级快照；传 `brand_id` 时 `brand_mention_rate` 表示品牌维度提及率，不做别名转换。其它平台级编码含 `brand_top1_mention_rate`、`brand_top3_mention_rate`、`brand_top10_mention_rate`、`average_mention_rank`、`share_of_voice`、`brand_mention_total_count`、`positive_rate`、`neutral_rate`、`negative_rate` 等 |
-| `platform_code` | string | 否 | 平台编码 |
-| `brand_id` | integer | 否 | 品牌 ID；不传则仅返回平台级快照（`brand_id=null`）；传入则查询该品牌的品牌维度快照 |
+| `metric_code` | string | **是** | 指标编码。平台级目标品牌可见度**推荐**使用 `brand_visibility`（分析写入的 canonical 编码）。**兼容别名：** 未传品牌维度（`brand_id`/`brand_ids`）时，`brand_mention_rate` 自动映射为 `brand_visibility` 查询平台级快照；传品牌维度时 `brand_mention_rate` 表示品牌维度提及率，不做别名转换。其它平台级编码含 `brand_top1_mention_rate`、`brand_top3_mention_rate`、`brand_top10_mention_rate`、`average_mention_rank`、`share_of_voice`、`brand_mention_total_count`、`positive_rate`、`neutral_rate`、`negative_rate` 等 |
+| `platform_scope` | string | 否 | 平台聚合范围，默认 `per_platform`。`per_platform`：按平台维度返回各自快照，`platform_code` 仍可作为单平台过滤字段（沿用历史行为）。`overall`：聚合**所有平台**为一条整体趋势序列，按 `run_id + metric_code + brand_id + prompt_set_version` 分组（SQL `GROUP BY` 下推），此时 `platform_code` 出参为 `null`，且**不能再传 `platform_code` 过滤**（同传返回 `40061`） |
+| `platform_code` | string | 否 | 平台编码；仅 `platform_scope=per_platform` 时生效，作为单平台过滤字段 |
+| `brand_id` | integer | 否 | 单品牌 ID；不传则仅返回平台级快照（`brand_id=null`）；传入则查询该品牌的品牌维度快照。**与 `brand_ids` 互斥**，同传返回 `40062` |
+| `brand_ids` | integer[] | 否 | 品牌维度多品牌趋势对比，repeated query 传入，例如 `brand_ids=1&brand_ids=2`；一次返回多个品牌的扁平 `items[]`，前端按 `brand_id` 分组绘制多条线。**与 `brand_id` 互斥**；传入品牌必须属于当前项目且未删除，否则返回 `40063` |
 | `start_at` | datetime | 否 | 起始时间 |
 | `end_at` | datetime | 否 | 结束时间 |
 | `page` | integer | 否 | 默认 1 |
 | `page_size` | integer | 否 | 默认 50，1–200 |
+
+**`platform_scope=overall` 聚合口径：**
+
+- 比率类指标（如 `brand_visibility`、`brand_top1/3/10_mention_rate`、`positive/neutral/negative_rate`）：`metric_value = sum(numerator) / sum(denominator)`，按分子/分母加权重新计算，**不是各平台 `metric_value` 的简单平均**；分母求和为 0 时 `metric_value` 返回 `null`。
+- 计数类指标（`brand_mention_total_count`）：`metric_value = sum(numerator)`，确定性求和。
+- 标量指标（`average_mention_rank`、`share_of_voice`）：缺少 `numerator/denominator` 且无明确聚合口径，整体聚合暂不支持，返回 `40064`。
+- 完整率 `completeness_rate` 按 `denominator` 加权平均（无 `denominator` 时退化为简单平均）；`snapshot_at` 取同一分组内的最大快照时间。聚合与分页在数据库完成。
 
 **出参 `items[]` 字段：**
 
 | 字段 | 说明 |
 | --- | --- |
 | `run_id` | 运行 ID |
-| `platform_code` | 平台编码 |
+| `platform_code` | 平台编码；`platform_scope=overall` 时为 `null` |
 | `brand_id` | 品牌 ID；平台级指标为 `null`，品牌维度快照为具体品牌 |
 | `metric_code` | 指标编码（**始终返回快照中实际写入的 canonical 编码**，如平台级可见度为 `brand_visibility`；即使用兼容别名 `brand_mention_rate` 查询，响应仍为 `brand_visibility`） |
-| `numerator` / `denominator` | 分子/分母 |
-| `metric_value` | 指标值 |
+| `numerator` / `denominator` | 分子/分母；`overall` 下为各平台求和值 |
+| `metric_value` | 指标值；`overall` 下比率指标为加权计算结果，计数指标为求和结果 |
 | `prompt_set_version` | 提示词集版本 |
-| `snapshot_at` | 快照时间 |
-| `completeness_rate` | 完整率 |
+| `snapshot_at` | 快照时间；`overall` 下取同一分组内的最大快照时间 |
+| `completeness_rate` | 完整率；`overall` 下为加权平均值 |
+| `platform_scope` | **仅 `overall` 模式返回**，固定为 `"overall"`，帮助前端区分整体聚合序列；`per_platform` 模式不输出该字段以保持旧客户端兼容 |
+
+> 兼容性：不传 `platform_scope` / `brand_ids` 时，响应结构、字段与分页与历史完全一致；扁平 `items[]` 始终保留，多品牌返回时每条 item 均带正确 `brand_id`，旧客户端依赖的 `items/total/page/page_size` 不受影响。
 
 **调用示例：**
 
 ```bash
-# 推荐：平台级目标品牌可见度趋势
+# 推荐：平台级目标品牌可见度趋势（按平台维度）
 curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
   --data-urlencode "metric_code=brand_visibility"
+
+# 所有平台整体趋势（聚合所有平台为一条序列，按分子/分母加权）
+curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
+  --data-urlencode "metric_code=brand_visibility" \
+  --data-urlencode "platform_scope=overall"
+
+# 多品牌趋势对比（一次返回多个品牌的品牌维度提及率）
+curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
+  --data-urlencode "metric_code=brand_mention_rate" \
+  --data-urlencode "brand_ids=2" \
+  --data-urlencode "brand_ids=3"
 
 # 兼容：旧前端/文档使用 brand_mention_rate 查询平台级可见度（映射为 brand_visibility）
 curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
   --data-urlencode "metric_code=brand_mention_rate"
 
-# 品牌维度提及率趋势（需 brand_id）
+# 品牌维度提及率趋势（单品牌，需 brand_id）
 curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
   --data-urlencode "metric_code=brand_mention_rate" \
   --data-urlencode "brand_id=2"
 ```
+
+**错误码：** 项目不存在/未启用 `40400`/`40001`；`platform_scope=overall` 与 `platform_code` 同传 `40061`；`brand_id` 与 `brand_ids` 同传 `40062`；`brand_ids` 存在不属于当前项目的品牌 `40063`；`overall` 不支持标量指标聚合 `40064`；`platform_scope` 取值非法 `422`。
 
 ---
 
@@ -3548,7 +3573,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/source-analysis/exp
 - 榜单优先聚合 `PlatformAnalysis.summary_json.metrics.brand_metrics[]`；单行缺失时对该平台退化使用 `top_competitors` 与目标品牌平台指标（按平台逐行处理，避免混合快照漏算）。
 - 传入 `start_at`/`end_at` 时仅在已存在 `PlatformAnalysis` 的前提下按答案重算；未分析 run 即使带时间过滤也返回空榜；`top1_rate` 与其它 KPI 同步按过滤后答案计算，且 Top1 口径与 `compute_brand_rank_rate(max_rank=1)` 一致（按品牌出现位置排序后的相对排名，而非字符 `first_position <= 1`）。
 - `mention_count` 来自 `BrandResult.mention_count` 或分析快照；`average_rank`/`share_of_voice` 无可靠值时返回 `null`。
-- `geo_metric_snapshot` 已支持可选 `brand_id` 维度；分析完成后写入平台级与品牌级快照。`GET /trends` 可按 `metric_code` + `brand_id` 查询品牌历史序列；平台级未传 `brand_id` 时 `brand_mention_rate` 作为 `brand_visibility` 的兼容别名。`competitor-analysis.trends` 当前为空数组占位，竞品历史趋势请直接调用 `GET /trends` 并传入 `brand_id`。
+- `geo_metric_snapshot` 已支持可选 `brand_id` 维度；分析完成后写入平台级与品牌级快照。`GET /trends` 可按 `metric_code` + `brand_id`（或 `brand_ids` 多品牌对比）查询品牌历史序列；平台级未传品牌维度时 `brand_mention_rate` 作为 `brand_visibility` 的兼容别名；`platform_scope=overall` 可聚合所有平台为一条整体趋势（比率指标按分子/分母加权）。`competitor-analysis.trends` 当前为空数组占位，竞品历史趋势请直接调用 `GET /trends` 并传入 `brand_id`（多竞品对比可用 `brand_ids`）。
 
 **出参 `data` 字段：**
 
@@ -3791,6 +3816,10 @@ curl "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports/preview"
 | `40050` | 200 | Cron 表达式无效 |
 | `40051` | 200 | 时区无效 |
 | `40060` | 200 | 报告格式不支持 |
+| `40061` | 200 | trends：platform_scope=overall 与 platform_code 互斥 |
+| `40062` | 200 | trends：brand_id 与 brand_ids 不能同时传入 |
+| `40063` | 200 | trends：brand_ids 中存在不属于当前项目的品牌 |
+| `40064` | 200 | trends：overall 不支持该标量指标的跨平台聚合 |
 | `40320` | 403 | 报告预览已关闭（`REPORT_PREVIEW_ENABLED=false`） |
 | `40400` | 200 | 资源不存在（项目/品牌/运行等） |
 | `40420` | 404 | 报告不存在 |
