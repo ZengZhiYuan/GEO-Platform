@@ -8,7 +8,6 @@ from typing import Any
 import pytest
 
 from app.geo_monitoring.agents.llm import AgentLLMConfig, create_agent_llm_client
-from app.geo_monitoring.repositories import prompt_library as prompt_library_repo
 from app.geo_monitoring.schemas import (
     AiBrandWordsGenerateIn,
     AiCompetitorsGenerateIn,
@@ -31,15 +30,6 @@ _VALID_QUESTION_PROMPT_TYPES = {
 }
 
 _LIBRARY_OTHER_BRAND_MARKERS = ("只有河南", "宋城演艺")
-
-
-@pytest.fixture(autouse=True)
-def seed_prompt_library(session_factory):
-    db = session_factory()
-    try:
-        prompt_library_repo.seed_defaults(db)
-    finally:
-        db.close()
 
 
 def _llm_settings(**overrides: Any):
