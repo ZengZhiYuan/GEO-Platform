@@ -2464,20 +2464,22 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/benchmarks" \
 
 ---
 
-### 11.2 创建监测运行
+### 11.2 手动运行监测（创建监测运行）
 
 | 项目 | 说明 |
 | --- | --- |
-| **接口名称** | 创建监测运行 |
+| **接口名称** | 手动运行监测（创建监测运行） |
 | **请求方式** | `POST` |
 | **接口路径** | `/api/geo-monitoring/runs` |
+
+**功能说明：** 用于在已有项目详情页或项目列表页的「手动运行监测」「立即运行」按钮触发一次监测，不需要先创建或启用定时调度。服务端会基于本次解析出的 Prompt × Platform 组合生成查询任务并立即启动采集；返回的 [MonitorRunOut](#29-monitorrunout监测运行) 中 `trigger_type=manual`。前端拿到 `data.id` 后，可轮询 [11.3 获取监测运行详情](#113-获取监测运行详情) 或 [11.6 分页查询运行任务](#116-分页查询运行任务) 展示进度。
 
 **Body 入参：**
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `project_id` | integer | 是 | 项目 ID，≥ 1 |
-| `prompt_set_id` | integer/null | 否 | 指定提示词集；不传则用激活集 |
+| `project_id` | integer | 是 | 已有项目 ID，≥ 1 |
+| `prompt_set_id` | integer/null | 否 | 指定提示词集；不传则用项目激活提示词集 |
 | `collection_source` | string | 否 | 采集来源，默认 `molizhishu`；新建运行可选 `molizhishu` / `official`（`aidso` 已废弃，返回 `422`） |
 | `provider_mode_by_platform` | object | 否 | 模力指数各平台采集模式；键须在 `MOLIZHISHU_PLATFORM_MAPPINGS` 且属于本次 `platform_codes`；值须为平台支持的 `standard` / `reasoning` / `search` / `reasoning_search` |
 | `provider_screenshot` | integer | 否 | 模力指数截图策略，默认 `0`；仅允许 `0` / `1` / `2` |
@@ -2493,9 +2495,9 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/benchmarks" \
 
 **出参 `data`：** [MonitorRunOut](#29-monitorrunout监测运行)
 
-**常见错误：** `40030` 无激活提示词集；`40901` 无可用提示词；`40031`/`40902` 无可用平台；HTTP `409` + `40908` 表示平台在 DB 已启用但运行时 adapter / 凭证未配置（如 `MOLIZHISHU_ENABLED=false` 仍创建 `collection_source=molizhishu` 运行，或官方平台缺 `*_ENABLED`/模型/密钥）
+**常见错误：** `40030` 无激活提示词集；`40054` 项目监测已暂停，无法启动新的监测运行；`40901` 无可用提示词；`40031`/`40902` 无可用平台；HTTP `409` + `40908` 表示平台在 DB 已启用但运行时 adapter / 凭证未配置（如 `MOLIZHISHU_ENABLED=false` 仍创建 `collection_source=molizhishu` 运行，或官方平台缺 `*_ENABLED`/模型/密钥）
 
-**调用示例：**
+**已有项目手动运行官方数据源示例：**
 
 ```bash
 curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs" \
@@ -3658,6 +3660,10 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 | --- | --- | --- | --- | --- |
 | `formats` | string[] | 否 | `["md","html"]` | 支持 `md`、`html`、`pdf`，自动去重 |
 
+> **报告模板说明（2026-07-06 起）：** `md` / `html` / `pdf` 三种格式共用同一份结构化 `ReportDocument`。`html` 与 `pdf` 均按“报告简介 → 整体表现 KPI → 整体表现诊断 → 平台品牌得分 → 品牌/竞品排名 → 问题场景热力图 → 信源分析 → 来源追踪 → 优化建议”的模块顺序渲染，主色紫色、卡片化排版、表格内嵌进度条与热力图。**缺失数据的模块会自动省略**（如无 `brand_metrics` 不输出品牌排名、无正/中/负情感率不输出舆情模块、无来源数据不输出引用源模块），不输出空壳、不调用 LLM 编造指标。`html` 导出与 `GET /runs/{run_id}/reports/preview` 预览输出同一份结构化 HTML；`pdf` 默认经 Chromium/Playwright 将该 HTML 打印为 PDF，Chromium 不可用时按配置回退 ReportLab 结构化 PDF（接口入参/出参与下载方式不变）。
+>
+> **PDF 引擎配置：** 由 `REPORT_PDF_ENGINE`（`chromium` 默认 / `reportlab`）、`REPORT_PDF_ENABLE_FALLBACK`（Chromium 失败是否回退）、`REPORT_CHROMIUM_EXECUTABLE_PATH`（Chromium 可执行文件路径，容器内默认 `/usr/bin/chromium`）、`REPORT_PDF_RENDER_TIMEOUT_MS` 控制；预览接口由 `REPORT_PREVIEW_ENABLED` 开关。生产视觉严格模式建议 `REPORT_PDF_ENGINE=chromium` 且 `REPORT_PDF_ENABLE_FALLBACK=false`，可用性优先建议保留 fallback。
+
 **出参 `data` 字段：**
 
 | 字段 | 类型 | 说明 |
@@ -3744,6 +3750,46 @@ curl -O -J "http://127.0.0.1:8000/api/geo-monitoring/reports/1/download"
 
 ---
 
+### 19.6 预览结构化 HTML 报告
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 预览结构化 HTML 报告 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/runs/{run_id}/reports/preview` |
+
+**Query 入参：**
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `template` | string | `structured` | 预留字段，第一阶段仅支持 `structured` |
+
+**出参：** **非 JSON**，返回 `text/html; charset=utf-8` 结构化 HTML（与 `formats=["html"]` 导出、`formats=["pdf"]` 的 HTML 主路径共用同一份 `ReportDocument`）
+
+| 响应头 | 说明 |
+| --- | --- |
+| `Content-Type` | `text/html; charset=utf-8` |
+| `Cache-Control` | `no-store` |
+
+**权限与校验：** 复用 `get_run` 的存在性校验与租户权限校验；分析未完成时不允许预览。HTML 模板不引用外部 CDN / 远程字体 / 远程 JS，所有动态文本均 HTML 转义。
+
+**常见错误：**
+
+| 场景 | HTTP | code | 说明 |
+| --- | --- | --- | --- |
+| Run 不存在 | 200 | `40400` | 复用 `get_run` |
+| 分析未完成 | 409 | `40920` | 与生成报告一致 |
+| 预览被关闭 | 403 | `40320` | `REPORT_PREVIEW_ENABLED=false` |
+| 不支持的模板 | 400 | `40060` | `template` 非 `structured` |
+
+**调用示例：**
+
+```bash
+curl "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports/preview"
+```
+
+---
+
 ## 附录 A：错误码
 
 | code | HTTP | 说明 |
@@ -3774,6 +3820,7 @@ curl -O -J "http://127.0.0.1:8000/api/geo-monitoring/reports/1/download"
 | `40062` | 200 | trends：brand_id 与 brand_ids 不能同时传入 |
 | `40063` | 200 | trends：brand_ids 中存在不属于当前项目的品牌 |
 | `40064` | 200 | trends：overall 不支持该标量指标的跨平台聚合 |
+| `40320` | 403 | 报告预览已关闭（`REPORT_PREVIEW_ENABLED=false`） |
 | `40400` | 200 | 资源不存在（项目/品牌/运行等） |
 | `40420` | 404 | 报告不存在 |
 | `40901` | 409 | 无可用提示词 |
