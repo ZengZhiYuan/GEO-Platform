@@ -45,12 +45,13 @@ def test_render_html_escapes_raw_answer_xss(session_factory, xss_analyzed_run):
         context = build_report_context(db, xss_analyzed_run["run_id"])
         html = render_html(context)
 
+    # 原始回答中的脚本必须被转义，禁止 XSS
     assert "<script>" not in html
     assert "&lt;script&gt;" in html
-    assert "Top1(首位)提及率" in html
-    assert "Top3(首屏)提及率" in html
+    assert "alert" in html
+    # 结构化模板核心模块仍存在
+    assert "报告简介" in html
     assert "整体表现诊断" in html
     assert "核心问题点" in html
     assert "平台品牌得分" in html
-    assert "高权重来源内容追踪" in html
-    assert "alert" in html
+    assert "优化建议" in html

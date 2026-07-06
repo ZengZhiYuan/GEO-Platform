@@ -300,6 +300,12 @@ class Settings(BaseSettings):
     REPORT_STORAGE_DIR: str = "./data/reports"
     REPORT_PUBLIC_BASE_URL: str = ""
     REPORT_RETENTION_DAYS: int = 90
+    # 报告 PDF 渲染引擎与 HTML 预览开关
+    REPORT_PDF_ENGINE: str = "chromium"
+    REPORT_PDF_ENABLE_FALLBACK: bool = True
+    REPORT_CHROMIUM_EXECUTABLE_PATH: str = ""
+    REPORT_PDF_RENDER_TIMEOUT_MS: int = 30000
+    REPORT_PREVIEW_ENABLED: bool = True
 
     # 业务 API 鉴权（O7）
     API_AUTH_ENABLED: bool = False
@@ -461,12 +467,21 @@ class Settings(BaseSettings):
         "AGENT_LLM_MAX_ATTEMPTS",
         "SCHEDULER_POLL_SECONDS",
         "REPORT_RETENTION_DAYS",
+        "REPORT_PDF_RENDER_TIMEOUT_MS",
     )
     @classmethod
     def validate_positive_int(cls, value: int) -> int:
         if value <= 0:
             raise ValueError("value must be greater than 0")
         return value
+
+    @field_validator("REPORT_PDF_ENGINE")
+    @classmethod
+    def validate_report_pdf_engine(cls, value: str) -> str:
+        normalized = (value or "").strip().lower()
+        if normalized not in {"chromium", "reportlab"}:
+            raise ValueError("REPORT_PDF_ENGINE must be 'chromium' or 'reportlab'")
+        return normalized
 
     @field_validator("APP_TIMEZONE")
     @classmethod
@@ -673,6 +688,9 @@ class Settings(BaseSettings):
                 "storage_dir": self.REPORT_STORAGE_DIR,
                 "public_base_url": self.REPORT_PUBLIC_BASE_URL or None,
                 "retention_days": self.REPORT_RETENTION_DAYS,
+                "pdf_engine": self.REPORT_PDF_ENGINE,
+                "pdf_enable_fallback": self.REPORT_PDF_ENABLE_FALLBACK,
+                "preview_enabled": self.REPORT_PREVIEW_ENABLED,
             },
             "api_auth": {
                 "enabled": self.API_AUTH_ENABLED,

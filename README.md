@@ -33,7 +33,7 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 | 调度 | APScheduler 独立进程 |
 | 采集 | httpx、tenacity、平台 Adapter、API key 池 |
 | Agent | LangGraph、OpenAI SDK、DashScope 可选传输 |
-| 报告 | Jinja2、Markdown、ReportLab、文件存储 |
+| 报告 | Jinja2、Markdown、结构化 HTML、Chromium/Playwright（HTML->PDF 主路径）、ReportLab（fallback）、文件存储 |
 | 配置 | pydantic-settings、`.env`、可选 Nacos |
 | 前端壳层 | React 18、TypeScript、Vite、Ant Design、React Router、Axios |
 
@@ -54,8 +54,8 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 │   │   │   ├── analysis/                 # 指标、品牌、竞品、信源分析
 │   │   │   ├── adapters/                 # 官方 / 模力指数 / 历史 Aidso 采集适配器
 │   │   │   ├── agents/                   # LangGraph Agent 分析链路
-│   │   │   ├── reports/                  # 报告渲染、PDF、文件存储
-│   │   │   ├── templates/report/         # md/html 报告模板
+│   │   │   ├── reports/                  # 报告渲染（结构化 HTML/PDF）、文件存储
+│   │   │   ├── templates/report/         # md / 结构化 html 报告模板
 │   │   │   ├── models.py                 # 监测域 ORM 模型
 │   │   │   └── schemas.py                # Pydantic 入参与出参
 │   │   ├── worker/actors/                # Dramatiq collection/analysis/report actor
@@ -304,6 +304,14 @@ GET /api/geo-monitoring/reports/{report_id}/download
 
 `pdf` 响应类型为 `application/pdf`，`md` 和 `html` 使用 UTF-8 文本响应。报告文件写入 `REPORT_STORAGE_DIR`；容器部署时写入持久卷 `geo_platform_reports_data`。
 
+预览结构化 HTML 报告（无需落盘，复用同一份 `ReportDocument`，返回 `text/html; charset=utf-8`，可用浏览器直接打开）：
+
+```http
+GET /api/geo-monitoring/runs/{run_id}/reports/preview
+```
+
+> **报告渲染说明：** `md` / `html` / `pdf` 三种格式共用同一份结构化 `ReportDocument`。`html` 导出与 `preview` 接口输出同一份结构化 HTML；`pdf` 默认经 Chromium/Playwright 将该 HTML 打印为 PDF，Chromium 不可用时按 `REPORT_PDF_ENABLE_FALLBACK` 回退 ReportLab 结构化 PDF。PDF 引擎由 `REPORT_PDF_ENGINE`（`chromium` 默认 / `reportlab`）、`REPORT_CHROMIUM_EXECUTABLE_PATH`、`REPORT_PDF_RENDER_TIMEOUT_MS` 控制，预览接口由 `REPORT_PREVIEW_ENABLED` 开关。HTML 模板不引用外部 CDN / 远程字体 / 远程 JS，动态文本全部 HTML 转义。Chromium 使用 Playwright 同步 API，**报告 worker 线程数建议保持 1**（`REPORT_WORKER_THREADS=1`），需要更高吞吐请增加进程数而非线程数。
+
 ## 后端部署、发布与回滚
 
 `docker-compose.yml` 只编排后端 API、Dramatiq worker 和 APScheduler scheduler，不启动 PostgreSQL、Redis、Nacos。生产建议将 Dramatiq worker 拆分为 `worker-collection`、`worker-analysis`、`worker-report` 三个服务；如部署文件尚未拆分，可继续使用 all-in-one `worker` 服务临时过渡。三者连接信息从根目录 `.env` 读取。
@@ -374,6 +382,11 @@ docker compose down
 | `CORS_ALLOWED_ORIGINS` | 逗号分隔的允许跨域来源；为空时不开放跨域凭据 |
 | `REPORT_STORAGE_DIR` | 报告文件目录 |
 | `REPORT_PUBLIC_BASE_URL` | 可选报告公开访问基地址 |
+| `REPORT_PDF_ENGINE` | PDF 渲染引擎：`chromium`（默认，HTML->PDF）或 `reportlab` |
+| `REPORT_PDF_ENABLE_FALLBACK` | Chromium 失败时是否回退 ReportLab（默认 `true`） |
+| `REPORT_CHROMIUM_EXECUTABLE_PATH` | Chromium 可执行文件路径；容器内默认 `/usr/bin/chromium`，留空用 Playwright 自带 |
+| `REPORT_PDF_RENDER_TIMEOUT_MS` | HTML 转 PDF 超时（默认 `30000`） |
+| `REPORT_PREVIEW_ENABLED` | run 级 HTML 预览接口开关（默认 `true`） |
 | `SCHEDULER_ENABLED` | scheduler 进程开关 |
 | `SCHEDULER_POLL_SECONDS` | 调度计划同步周期 |
 | `NACOS_ENABLED` / `NACOS_*` | 可选配置中心连接 |

@@ -350,11 +350,14 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 推荐调用顺序：
 
 1. 从 `dashboard/overview.run_id` 取得当前运行；如果为空，提示暂无可生成报告的数据。
-2. `POST /runs/{run_id}/reports`，推荐 body 使用 `formats=["pdf"]`。
-3. `GET /reports/{report_id}` 查询状态。
-4. `GET /reports/{report_id}/download` 下载文件。
+2. （可选）`GET /runs/{run_id}/reports/preview` 先预览结构化 HTML 报告，确认效果。
+3. `POST /runs/{run_id}/reports`，推荐 body 使用 `formats=["pdf"]`（或 `["html","pdf"]`）。
+4. `GET /reports/{report_id}` 查询状态。
+5. `GET /reports/{report_id}/download` 下载文件。
 
-报告下载是文件流，不是统一 JSON。
+报告下载是文件流，不是统一 JSON；预览接口返回 `text/html; charset=utf-8`，可直接用浏览器或 iframe 嵌入展示，复用同一份结构化报告样式。
+
+> **报告模板（2026-07-06 起）：** `md` / `html` / `pdf` 共用同一份结构化 `ReportDocument`，覆盖报告简介、整体表现 KPI、整体表现诊断、平台品牌得分、品牌/竞品排名、问题场景 × 平台热力图、信源分析、来源追踪、优化建议等模块；视觉风格对齐示例 PDF（浅灰/白底、紫色主色、卡片化、表格进度条）。**缺失数据的模块会自动省略**（无品牌指标、无情感率、无来源数据时分别跳过对应模块），不输出空壳、不用 LLM 编造指标。`html` 导出与预览接口输出同一份结构化 HTML；`pdf` 默认经 Chromium 将该 HTML 打印为 PDF，Chromium 不可用时按 `REPORT_PDF_ENABLE_FALLBACK` 回退 ReportLab 结构化 PDF（由 `REPORT_PDF_ENGINE` / `REPORT_CHROMIUM_EXECUTABLE_PATH` / `REPORT_PDF_RENDER_TIMEOUT_MS` 控制；预览接口由 `REPORT_PREVIEW_ENABLED` 开关）。HTML 模板不引用外部 CDN/远程字体/远程 JS，动态文本全部转义。
 
 ### 6.9 立即监测 / 重新运行按钮
 
@@ -586,6 +589,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 | 原型动作 | 接口顺序 |
 | --- | --- |
 | 生成报告 | `POST /runs/{run_id}/reports` |
+| 预览结构化 HTML 报告 | `GET /runs/{run_id}/reports/preview` |
 | 查询报告列表 | `GET /runs/{run_id}/reports` |
 | 查询报告状态 | `GET /reports/{report_id}` |
 | 下载报告 | `GET /reports/{report_id}/download` |

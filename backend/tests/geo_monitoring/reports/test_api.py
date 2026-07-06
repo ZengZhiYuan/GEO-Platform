@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
 import pytest
 
 import app.geo_monitoring.reports.storage  # noqa: F401
@@ -71,6 +69,63 @@ def test_create_and_download_pdf_report(client, analyzed_run, tmp_path, monkeypa
     download_resp = client.get(
         f"/api/geo-monitoring/reports/{report['id']}/download"
     )
+    assert download_resp.status_code == 200
+    assert download_resp.headers["content-type"] == "application/pdf"
+    assert download_resp.content.startswith(b"%PDF")
+
+
+def test_create_and_download_html_report_uses_structured_template(
+    client, analyzed_run, tmp_path, monkeypatch
+):
+    """formats=["html"] 输出结构化 HTML，与预览/PDF 共用同一套样式。"""
+    monkeypatch.setenv("REPORT_STORAGE_DIR", str(tmp_path))
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+
+    create_resp = client.post(
+        f"/api/geo-monitoring/runs/{analyzed_run['run_id']}/reports",
+        json={"formats": ["html"]},
+    )
+    body = create_resp.json()
+    assert body["code"] == 0
+    [report] = body["data"]["reports"]
+    assert report["status"] == "completed"
+    assert report["format"] == "html"
+
+    download_resp = client.get(f"/api/geo-monitoring/reports/{report['id']}/download")
+    assert download_resp.status_code == 200
+    assert "text/html" in download_resp.headers["content-type"]
+    html = download_resp.content.decode("utf-8")
+    # 结构化模板标志
+    assert "report-page" in html
+    assert "kpi-grid" in html
+    assert "报告简介" in html
+    assert "优化建议" in html
+
+
+def test_create_and_download_pdf_report_keeps_contract_with_html_engine(
+    client, analyzed_run, tmp_path, monkeypatch
+):
+    """REPORT_PDF_ENGINE=chromium 下，无 Chromium 时通过 fallback 仍返回合法 PDF。"""
+    monkeypatch.setenv("REPORT_STORAGE_DIR", str(tmp_path))
+    monkeypatch.setenv("REPORT_PDF_ENGINE", "chromium")
+    monkeypatch.setenv("REPORT_PDF_ENABLE_FALLBACK", "true")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+
+    create_resp = client.post(
+        f"/api/geo-monitoring/runs/{analyzed_run['run_id']}/reports",
+        json={"formats": ["pdf"]},
+    )
+    body = create_resp.json()
+    assert body["code"] == 0
+    [report] = body["data"]["reports"]
+    assert report["status"] == "completed"
+    assert report["format"] == "pdf"
+
+    download_resp = client.get(f"/api/geo-monitoring/reports/{report['id']}/download")
     assert download_resp.status_code == 200
     assert download_resp.headers["content-type"] == "application/pdf"
     assert download_resp.content.startswith(b"%PDF")
