@@ -44,12 +44,15 @@ GEO-Platform 是后端优先的 AI 应用监测平台：配置监测项目、品
 - `backend/scripts/`：API 全量/专项联调脚本。
 - `frontend/`：管理端壳层与前端页面。
 - `docs/`：任务书、API 文档、测试文档、原型映射、数据库说明、审核要求。
-- `.cursor/rules/`：Cursor / Codex 执行规则；本文件与其中规则共同约束开发。
+- `.cursor/rules/`：Cursor / Codex 执行规则；Claude Code 通过根目录 `CLAUDE.md` 显式导入当前仍有效的规则文件。
+- `CLAUDE.md`：Claude Code 项目入口；通过 `@AGENTS.md` 和 `@.cursor/rules/...` 加载共享规则，不维护重复正文。
 - `.codegraph/`：CodeGraph 本地索引；不要手工编辑索引数据库。
 
 ## 开发规范
 
 ### 任务读取
+
+Claude Code 不会自动读取 `.cursor/rules/*.mdc`。本仓库用根目录 `CLAUDE.md` 作为 Claude Code 入口，导入 `AGENTS.md` 与当前仍有效的 `.cursor/rules`；后续规则正文优先维护在 `AGENTS.md` 和对应规则文件中，不要在 `CLAUDE.md` 复制一份长正文。
 
 1. 接口缺口 P 系列任务：先读 `docs/Cursor接口缺口开发任务书_Task索引.md`（执行规则摘要 + Task 行号目录 + 原型文档章节映射），再按索引行号局部读取任务书对应 Task 章节；禁止通读全文。
 2. 模力指数 M 系列任务：先读 `docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md`（执行规则摘要 + Task 行号目录 + 必读章节映射），再按索引行号局部读取 `docs/Cursor模力指数API替换Aidso开发任务书.md` 对应 Task；禁止通读全文。
