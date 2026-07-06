@@ -1,384 +1,510 @@
-"""PDF report rendering based on the shared report context."""
+"""结构化 PDF 报告渲染入口。
+
+``render_pdf(context)`` 仍是唯一对外入口：先经 ``template_builder`` 把
+``build_report_context()`` 返回的 dict 转成 ``ReportDocument``，再按配置选择渲染引擎：
+
+- ``REPORT_PDF_ENGINE=chromium``（默认）：先 ``render_structured_html`` 得到与预览一致的
+  HTML，再用 Chromium/Playwright 打印为 PDF；失败且 ``REPORT_PDF_ENABLE_FALLBACK=true``
+  时回退到 ReportLab。
+- ``REPORT_PDF_ENGINE=reportlab``：直接走 ReportLab。
+
+无论走哪条路径，PDF 与 HTML 预览、HTML 导出都共用同一份 ``ReportDocument``。
+``render_structured_pdf(document)`` 作为 ReportLab fallback 保留，不破坏旧调用契约。
+"""
 
 from __future__ import annotations
 
+import logging
 from io import BytesIO
-from pathlib import Path
 from typing import Any
 
-from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER, TA_LEFT
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.lib.units import mm
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.cidfonts import UnicodeCIDFont
-from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import (
-    KeepTogether,
-    Paragraph,
-    SimpleDocTemplate,
-    Spacer,
-    Table,
-    TableStyle,
+from reportlab.platypus import PageBreak, SimpleDocTemplate, Spacer, Table, TableStyle
+
+from app.core.config import get_settings
+from app.geo_monitoring.reports.html_renderer import render_structured_html
+from app.geo_monitoring.reports.html_to_pdf import render_pdf_from_html
+from app.geo_monitoring.reports.pdf_charts import (
+    heatmap_table,
+    sentiment_stack_bar,
+    source_type_chart,
 )
-
-_FALLBACK_FONT_NAME = "STSong-Light"
-_TTF_FONT_NAME = "GEOReportFont"
-_ACTIVE_FONT_NAME: str | None = None
-
-_FONT_CANDIDATES = (
-    r"C:\Windows\Fonts\msyh.ttc",
-    r"C:\Windows\Fonts\simsun.ttc",
-    r"C:\Windows\Fonts\simhei.ttf",
-    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+from app.geo_monitoring.reports.pdf_components import (
+    data_table,
+    info_card,
+    kpi_strip,
+    labeled_progress,
+    paragraph,
+    recommendation_card_view,
+    section_header,
+    source_card_view,
 )
+from app.geo_monitoring.reports.pdf_style import (
+    CONTENT_WIDTH,
+    MARGIN_BOTTOM,
+    MARGIN_LEFT,
+    MARGIN_RIGHT,
+    MARGIN_TOP,
+    PAGE_HEIGHT,
+    PAGE_SIZE,
+    PAGE_WIDTH,
+    Palette,
+    active_font_name,
+    build_styles,
+)
+from app.geo_monitoring.reports.report_model import ReportDocument, ReportSection
+from app.geo_monitoring.reports.template_builder import build_structured_report
+
+logger = logging.getLogger(__name__)
+
+# 这些 section 从新页开始，保证每页内容不过密。
+_NEW_PAGE_CODES = {
+    "overall_diagnosis",
+    "platform_source_top10",
+    "recommendations",
+    "appendix_answers",
+}
 
 
-def _register_fonts() -> None:
-    global _ACTIVE_FONT_NAME
-    if _ACTIVE_FONT_NAME:
-        return
-
-    for candidate in _FONT_CANDIDATES:
-        path = Path(candidate)
-        if not path.exists():
-            continue
-        if _TTF_FONT_NAME not in pdfmetrics.getRegisteredFontNames():
-            pdfmetrics.registerFont(TTFont(_TTF_FONT_NAME, str(path), subfontIndex=0))
-        _ACTIVE_FONT_NAME = _TTF_FONT_NAME
-        return
-
-    if _FALLBACK_FONT_NAME not in pdfmetrics.getRegisteredFontNames():
-        pdfmetrics.registerFont(UnicodeCIDFont(_FALLBACK_FONT_NAME))
-    _ACTIVE_FONT_NAME = _FALLBACK_FONT_NAME
+# ---- 对外入口 --------------------------------------------------------------
 
 
-def _styles() -> dict[str, ParagraphStyle]:
-    _register_fonts()
-    font_name = _ACTIVE_FONT_NAME or _FALLBACK_FONT_NAME
-    base = getSampleStyleSheet()
-    return {
-        "title": ParagraphStyle(
-            "ReportTitle",
-            parent=base["Title"],
-            fontName=font_name,
-            fontSize=22,
-            leading=28,
-            textColor=colors.HexColor("#1e2636"),
-            alignment=TA_LEFT,
-            spaceAfter=8,
-        ),
-        "subtitle": ParagraphStyle(
-            "ReportSubtitle",
-            parent=base["BodyText"],
-            fontName=font_name,
-            fontSize=10,
-            leading=15,
-            textColor=colors.HexColor("#718096"),
-            spaceAfter=8,
-        ),
-        "h2": ParagraphStyle(
-            "ReportHeading2",
-            parent=base["Heading2"],
-            fontName=font_name,
-            fontSize=14,
-            leading=20,
-            textColor=colors.HexColor("#1f2937"),
-            spaceBefore=14,
-            spaceAfter=8,
-        ),
-        "h3": ParagraphStyle(
-            "ReportHeading3",
-            parent=base["Heading3"],
-            fontName=font_name,
-            fontSize=11,
-            leading=16,
-            textColor=colors.HexColor("#2f3a4d"),
-            spaceBefore=8,
-            spaceAfter=5,
-        ),
-        "body": ParagraphStyle(
-            "ReportBody",
-            parent=base["BodyText"],
-            fontName=font_name,
-            fontSize=9,
-            leading=14,
-            textColor=colors.HexColor("#263247"),
-        ),
-        "muted": ParagraphStyle(
-            "ReportMuted",
-            parent=base["BodyText"],
-            fontName=font_name,
-            fontSize=8,
-            leading=12,
-            textColor=colors.HexColor("#78869d"),
-        ),
-        "center": ParagraphStyle(
-            "ReportCenter",
-            parent=base["BodyText"],
-            fontName=font_name,
-            fontSize=9,
-            leading=13,
-            alignment=TA_CENTER,
-            textColor=colors.HexColor("#263247"),
-        ),
-    }
-
-
-def _p(text: Any, style: ParagraphStyle) -> Paragraph:
-    return Paragraph(str(text or "").replace("\n", "<br/>"), style)
-
-
-def _section(title: str, styles: dict[str, ParagraphStyle]) -> list:
-    return [Spacer(1, 3 * mm), _p(title, styles["h2"])]
-
-
-def _metric_card(label: str, value: Any, styles: dict[str, ParagraphStyle]) -> Table:
-    table = Table(
-        [
-            [_p(label, styles["muted"])],
-            [_p(value, styles["h3"])],
-        ],
-        colWidths=[38 * mm],
-    )
-    table.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, -1), colors.white),
-                ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#e7ebf2")),
-                ("LEFTPADDING", (0, 0), (-1, -1), 8),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-                ("TOPPADDING", (0, 0), (-1, -1), 6),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-            ]
-        )
-    )
-    return table
-
-
-def _simple_table(
-    rows: list[list[Any]],
-    widths: list[float],
-    styles: dict[str, ParagraphStyle],
-) -> Table:
-    normalized = [
-        [_p(cell, styles["body"] if row_index else styles["muted"]) for cell in row]
-        for row_index, row in enumerate(rows)
-    ]
-    table = Table(normalized, colWidths=widths, repeatRows=1)
-    table.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f8f9fc")),
-                ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#edf0f6")),
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 6),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-            ]
-        )
-    )
-    return table
-
-
-def _bullet_panel(
-    title: str,
-    items: list[str],
-    *,
-    tone: str,
-    styles: dict[str, ParagraphStyle],
-) -> Table:
-    color = colors.HexColor("#149451" if tone == "good" else "#e5483f")
-    fill = colors.HexColor("#f3fbf6" if tone == "good" else "#fff4f2")
-    body = "<br/>".join(f"• {item}" for item in items) or "暂无数据。"
-    table = Table(
-        [[_p(title, styles["h3"])], [_p(body, styles["body"])]],
-        colWidths=[78 * mm],
-    )
-    table.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), fill),
-                ("TEXTCOLOR", (0, 0), (-1, 0), color),
-                ("BOX", (0, 0), (-1, -1), 0.5, color),
-                ("LEFTPADDING", (0, 0), (-1, -1), 8),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-                ("TOPPADDING", (0, 0), (-1, -1), 6),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-            ]
-        )
-    )
-    return table
-
-
-def _page_header_footer(canvas, doc, context: dict[str, Any]) -> None:
-    canvas.saveState()
-    canvas.setFont(_ACTIVE_FONT_NAME or _FALLBACK_FONT_NAME, 8)
-    canvas.setFillColor(colors.HexColor("#73819a"))
-    header = f"{context['project']['name']} GEO 品牌诊断报告"
-    canvas.drawString(16 * mm, 287 * mm, header)
-    canvas.line(16 * mm, 283 * mm, 194 * mm, 283 * mm)
-    canvas.drawRightString(194 * mm, 10 * mm, f"第 {doc.page} 页")
-    canvas.restoreState()
-
-
+# 渲染 PDF：接受 build_report_context() 的 dict，按配置选择引擎并输出 PDF 二进制。
 def render_pdf(context: dict[str, Any]) -> bytes:
-    """Render a printable PDF report from the shared report context."""
+    document = build_structured_report(context)
+    return render_pdf_for_document(document)
 
-    styles = _styles()
+
+# 按 REPORT_PDF_ENGINE 选择 Chromium 或 ReportLab，并在允许时执行 fallback。
+def render_pdf_for_document(document: ReportDocument) -> bytes:
+    settings = get_settings()
+    if (settings.REPORT_PDF_ENGINE or "chromium").lower() != "chromium":
+        return render_structured_pdf(document)
+
+    # HTML 渲染错误属于模板回归，应当直接暴露，不被 fallback 掩盖；
+    # 只有真正属于 Chromium 不可用/超时的转换异常才触发 ReportLab fallback。
+    html = render_structured_html(document)
+    try:
+        return render_pdf_from_html(
+            html,
+            timeout_ms=settings.REPORT_PDF_RENDER_TIMEOUT_MS,
+            executable_path=(settings.REPORT_CHROMIUM_EXECUTABLE_PATH or None),
+        )
+    except Exception as exc:  # noqa: BLE001 - fallback 决策需捕获所有引擎异常
+        if not settings.REPORT_PDF_ENABLE_FALLBACK:
+            raise
+        # 日志只记录降级原因，不打印报告全文，避免泄漏/噪音
+        logger.warning(
+            "Chromium PDF 渲染失败，回退 ReportLab；run_no=%s reason=%s",
+            (document.run or {}).get("run_no"),
+            exc,
+        )
+        return render_structured_pdf(document)
+
+
+# 按 ReportDocument 绘制结构化 PDF。
+def render_structured_pdf(document: ReportDocument) -> bytes:
+    styles = build_styles()
     buffer = BytesIO()
     doc = SimpleDocTemplate(
         buffer,
-        pagesize=A4,
-        rightMargin=16 * mm,
-        leftMargin=16 * mm,
-        topMargin=22 * mm,
-        bottomMargin=16 * mm,
-        title="GEO Monitoring Report",
+        pagesize=PAGE_SIZE,
+        leftMargin=MARGIN_LEFT,
+        rightMargin=MARGIN_RIGHT,
+        topMargin=MARGIN_TOP,
+        bottomMargin=MARGIN_BOTTOM,
+        title="GEO 品牌诊断报告",
+        author="GEO-Platform",
     )
+    story = _build_story(document, styles)
+    decorator = _make_page_decorator(document)
+    doc.build(story, onFirstPage=decorator, onLaterPages=decorator)
+    return buffer.getvalue()
+
+
+# ---- 页眉页脚 --------------------------------------------------------------
+
+
+def _make_page_decorator(document: ReportDocument):
+    project_name = (document.project.get("name") or "GEO").strip()
+    intro = document.get_section("intro")
+    generated_at = (intro.data.get("report_generated_at") if intro else "") or ""
+    header_text = f"{project_name}_GEO品牌诊断报告_{generated_at}".strip("_")
+
+    def decorate(canvas, doc) -> None:
+        canvas.saveState()
+        canvas.setFont(active_font_name(), 8)
+        canvas.setFillColor(Palette.MUTED)
+        canvas.drawString(MARGIN_LEFT, PAGE_HEIGHT - 12, header_text)
+        canvas.setStrokeColor(Palette.BORDER)
+        canvas.setLineWidth(0.5)
+        canvas.line(
+            MARGIN_LEFT,
+            PAGE_HEIGHT - 14,
+            PAGE_WIDTH - MARGIN_RIGHT,
+            PAGE_HEIGHT - 14,
+        )
+        canvas.drawRightString(PAGE_WIDTH - MARGIN_RIGHT, 9, f"第 {doc.page} 页")
+        canvas.line(MARGIN_LEFT, 16, PAGE_WIDTH - MARGIN_RIGHT, 16)
+        canvas.restoreState()
+
+    return decorate
+
+
+# ---- 故事拼装 --------------------------------------------------------------
+
+
+def _build_story(document: ReportDocument, styles) -> list:
     story: list = []
 
-    project = context["project"]
-    run = context["run"]
-    diagnosis = context["diagnosis"]
+    intro = document.get_section("intro")
+    if intro:
+        story.extend(_intro_block(intro, styles))
 
-    story.append(_p(project["report_title"], styles["title"]))
-    if project.get("report_subtitle"):
-        story.append(_p(project["report_subtitle"], styles["subtitle"]))
-    story.append(
-        _p(
-            f"运行编号: {run['run_no']} | Prompt 集版本: {run['prompt_set_version']} | 目标品牌: {context['target_brand_name']}",
+    kpis = document.get_section("overall_kpis")
+    if kpis:
+        story.append(Spacer(1, 4))
+        story.append(section_header("整体表现", "核心 GEO 指标一览", styles))
+        story.append(kpi_strip(kpis.data["items"], styles))
+
+    for section in document.sections:
+        if section.code in ("intro", "overall_kpis"):
+            continue
+        if section.code in _NEW_PAGE_CODES:
+            story.append(PageBreak())
+        story.extend(_render_section(section, styles))
+
+    return story
+
+
+def _intro_block(intro_section: ReportSection, styles) -> list:
+    data = intro_section.data
+    subtitle_bits = []
+    if data.get("official_domain"):
+        subtitle_bits.append(data["official_domain"])
+    if data.get("industry"):
+        subtitle_bits.append(data["industry"])
+    subtitle = " · ".join(subtitle_bits) if subtitle_bits else None
+
+    flow: list = [section_header("报告简介", subtitle, styles)]
+    flow.append(paragraph(data.get("report_title") or "GEO 品牌诊断报告", styles["report_title"]))
+    if data.get("report_subtitle"):
+        flow.append(paragraph(data["report_subtitle"], styles["report_subtitle"]))
+    flow.append(
+        paragraph(
+            f"运行编号 {data.get('run_no', '—')}　|　Prompt 集版本 {data.get('prompt_set_version', '—')}"
+            f"　|　目标品牌 {data.get('target_brand_name', '—')}",
             styles["muted"],
         )
     )
-
-    metrics = Table(
-        [
-            [
-                _metric_card("综合得分", f"{diagnosis['overall_score']}/100", styles),
-                _metric_card("诊断等级", diagnosis["level"], styles),
-                _metric_card("有效回答", run["valid_answer_count"], styles),
-                _metric_card("优化建议", diagnosis["recommendation_count"], styles),
-            ]
-        ],
-        colWidths=[40 * mm, 40 * mm, 40 * mm, 40 * mm],
-    )
-    story.extend([Spacer(1, 5 * mm), metrics, Spacer(1, 5 * mm)])
-    story.append(_p(diagnosis["summary"], styles["body"]))
-
-    story.extend(_section("整体表现诊断", styles))
-    story.append(
-        Table(
-            [
-                [
-                    _bullet_panel(
-                        "核心优势点",
-                        diagnosis["strengths"],
-                        tone="good",
-                        styles=styles,
-                    ),
-                    _bullet_panel(
-                        "核心问题点",
-                        diagnosis["risks"],
-                        tone="warn",
-                        styles=styles,
-                    ),
-                ]
-            ],
-            colWidths=[82 * mm, 82 * mm],
+    flow.append(
+        paragraph(
+            f"覆盖 {data.get('platform_count', 0)} 个 AI 平台 · "
+            f"{data.get('prompt_count', 0)} 个问题场景 · "
+            f"{data.get('conversation_count', 0)} 条有效对话",
+            styles["muted"],
         )
     )
+    return flow
 
-    story.extend(_section("平台品牌得分", styles))
-    platform_rows = [
-        ["AI 平台", "综合得分", "品牌提及率", "Top1(首位)", "Top3(首屏)", "平均排名", "倾向"]
-    ]
-    for item in context["platform_scoreboard"]:
-        platform_rows.append(
+
+def _col_widths(weights: list[float]) -> list[float]:
+    total = sum(weights) or 1.0
+    return [CONTENT_WIDTH * weight / total for weight in weights]
+
+
+def _side_by_side(left, right, *, gap: float = 6.0) -> Table:
+    half = (CONTENT_WIDTH - gap) / 2.0
+    table = Table([[left, right]], colWidths=[half, half])
+    table.setStyle(
+        TableStyle(
+            [
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (0, 0), gap),
+                ("RIGHTPADDING", (1, 0), (1, 0), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ]
+        )
+    )
+    return table
+
+
+# ---- 各 section 渲染 -------------------------------------------------------
+
+
+def _render_section(section: ReportSection, styles) -> list:
+    handler = _SECTION_HANDLERS.get(section.code)
+    if handler is None:
+        return []
+    return handler(section, styles)
+
+
+def _render_overall_diagnosis(section: ReportSection, styles) -> list:
+    data = section.data
+    flow = [section_header(section.title, data.get("level"), styles)]
+    if data.get("summary"):
+        flow.append(paragraph(data["summary"], styles["body"]))
+        flow.append(Spacer(1, 4))
+
+    strengths = info_card(
+        "核心优势点",
+        data.get("strengths") or ["暂无明显优势。"],
+        tone="good",
+        styles=styles,
+    )
+    risks = info_card(
+        "核心问题点",
+        data.get("risks") or ["暂无明确风险。"],
+        tone="warn",
+        styles=styles,
+    )
+    flow.append(_side_by_side(strengths, risks))
+    return flow
+
+
+def _render_platform_scoreboard(section: ReportSection, styles) -> list:
+    data = section.data
+    widths = _col_widths([1.2, 1.0, 2.4, 1.05, 1.05, 1.3, 1.5])
+    mention_width = widths[2]
+    headers = ["AI 平台", "综合得分", "品牌提及率", "Top1", "Top3", "平均排名", "倾向"]
+    rows = []
+    for item in data["rows"]:
+        rows.append(
             [
                 item["platform_code"],
                 f"{item['score']}/100",
-                item["brand_mention_percent"],
+                labeled_progress(
+                    item["brand_mention_percent"],
+                    item["brand_mention_width"],
+                    "accent",
+                    styles,
+                    total_width=mention_width,
+                ),
                 item["brand_top1_percent"],
                 item["brand_top3_percent"],
                 item["avg_rank_label"],
                 item["sentiment_label"],
             ]
         )
-    story.append(
-        _simple_table(
-            platform_rows,
-            [26 * mm, 23 * mm, 24 * mm, 22 * mm, 22 * mm, 23 * mm, 26 * mm],
-            styles,
-        )
-    )
+    return [
+        section_header(section.title, "综合得分 = 提及率·45 + Top1·30 + Top3·15 + 完整率·10", styles),
+        data_table(headers, rows, widths, styles),
+    ]
 
-    story.extend(_section("问题场景表现", styles))
-    scene_rows = [["平台", "问题场景", "竞争力", "梯队"]]
-    for item in context["prompt_scene_cards"][:12]:
-        scene_rows.append(
+
+def _render_brand_ranking(section: ReportSection, styles) -> list:
+    data = section.data
+    widths = _col_widths([2.6, 2.6, 1.4, 1.8, 1.4])
+    mention_width = widths[1]
+    headers = ["品牌", "品牌提及率", "平均排名", "声量份额", "品牌得分"]
+    rows = []
+    for item in data["rows"]:
+        name = item["brand_name"] + ("（目标品牌）" if item["is_target"] else "")
+        tone = "good" if item["is_target"] else "accent"
+        score = item.get("brand_score")
+        rows.append(
             [
-                item["platform_code"],
-                item["prompt_text"] or f"Prompt {item['prompt_id']}",
-                f"{item['score']}/100",
-                item["rank_label"],
+                name,
+                labeled_progress(
+                    item["mention_percent"],
+                    item["mention_width"],
+                    tone,
+                    styles,
+                    total_width=mention_width,
+                ),
+                item["avg_rank_label"],
+                item["share_of_voice_percent"],
+                str(score) if score is not None else "—",
             ]
         )
-    story.append(_simple_table(scene_rows, [24 * mm, 92 * mm, 25 * mm, 25 * mm], styles))
+    return [
+        section_header(section.title, "基于各平台 brand_metrics 聚合，目标品牌高亮显示", styles),
+        data_table(headers, rows, widths, styles),
+    ]
 
-    story.extend(_section("引用来源分析", styles))
-    source_type_rows = [["信源类型", "占比", "引用次数"]]
-    for item in context["source_type_distribution"]:
-        source_type_rows.append([item["label"], item["share_percent"], item["citation_count"]])
-    story.append(_simple_table(source_type_rows, [80 * mm, 40 * mm, 40 * mm], styles))
 
-    story.extend(_section("高权重来源内容追踪", styles))
-    for source in context["top_source_cards"][:6]:
-        prompts = "；".join(source["prompts"]) or "—"
-        platforms = "、".join(source["platforms"]) or "—"
-        story.append(
-            KeepTogether(
-                [
-                    _p(
-                        f"{source['source_name']} | {source['domain']} | 引用 {source['citation_count']} 次",
-                        styles["h3"],
-                    ),
-                    _p(
-                        f"信源类型: {source['source_type']} | 引用占比: {source['share_percent']} | 关联平台: {platforms}",
-                        styles["muted"],
-                    ),
-                    _p(f"关联问题: {prompts}", styles["body"]),
-                    Spacer(1, 3 * mm),
-                ]
+def _render_prompt_heatmap(section: ReportSection, styles) -> list:
+    data = section.data
+    return [
+        section_header(section.title, "深紫=高竞争力，浅灰=无数据，单元格标注梯队或分数", styles),
+        heatmap_table(data["heatmap"], styles),
+    ]
+
+
+def _render_prompt_extremes(section: ReportSection, styles) -> list:
+    data = section.data
+    flow = [section_header(section.title, None, styles)]
+    high_items = [
+        f"{item['platform_code']}｜{item['prompt_text']}（{item['rank_label']}，得分 {item['score']}）"
+        for item in data.get("high") or []
+    ]
+    low_items = [
+        f"{item['platform_code']}｜{item['prompt_text']}（{item['rank_label']}，得分 {item['score']}）"
+        for item in data.get("low") or []
+    ]
+    high_card = info_card(
+        "高表现问题场景", high_items or ["暂无高竞争力场景。"], tone="good", styles=styles
+    )
+    low_card = info_card(
+        "低表现问题场景", low_items or ["暂无低表现场景。"], tone="warn", styles=styles
+    )
+    flow.append(_side_by_side(high_card, low_card))
+    return flow
+
+
+def _render_platform_gap_cards(section: ReportSection, styles) -> list:
+    data = section.data
+    flow = [section_header(section.title, "来自各平台 Agent 洞察与改进建议", styles)]
+    for card in data["cards"]:
+        lines = []
+        if card.get("summary"):
+            lines.append(card["summary"])
+        for gap in card.get("key_gaps") or []:
+            lines.append(f"差距：{gap}")
+        for suggestion in card.get("suggestions") or []:
+            lines.append(f"建议：{suggestion.get('title')} — {suggestion.get('detail')}")
+        flow.append(
+            info_card(
+                f"{card['platform_code']} 平台洞察",
+                lines or ["暂无平台专属洞察。"],
+                tone="accent",
+                styles=styles,
             )
         )
+        flow.append(Spacer(1, 4))
+    return flow
 
-    story.extend(_section("优化建议", styles))
-    recommendation_rows = [["建议", "依据", "动作"]]
-    for item in context["action_recommendations"]:
-        recommendation_rows.append([item["title"], item["basis"], item["action"]])
-    story.append(
-        _simple_table(
-            recommendation_rows,
-            [38 * mm, 48 * mm, 80 * mm],
-            styles,
+
+def _render_sentiment(section: ReportSection, styles) -> list:
+    data = section.data
+    flow = [section_header(section.title, "基于各平台正/中/负情感率聚合", styles)]
+    flow.extend(sentiment_stack_bar(data["rates"], styles))
+    return flow
+
+
+def _render_source_overview(section: ReportSection, styles) -> list:
+    data = section.data
+    flow = [section_header(section.title, None, styles)]
+    chart = source_type_chart(data.get("type_distribution") or [], styles)
+    if chart is not None:
+        flow.append(chart)
+        flow.append(Spacer(1, 4))
+    flow.append(
+        paragraph(
+            f"本轮共采集 {data.get('total_citation_count', 0)} 次引用，"
+            f"覆盖 {data.get('unique_domain_count', 0)} 个独立域名。",
+            styles["body_muted"],
         )
     )
+    return flow
 
-    story.extend(_section("原始回答摘录", styles))
-    for answer in context["answers"][:8]:
-        story.append(_p(f"{answer['platform_code']} / Prompt {answer['prompt_id']}", styles["h3"]))
-        story.append(_p(answer.get("prompt_text") or "", styles["muted"]))
-        story.append(_p((answer.get("raw_text") or "")[:800], styles["body"]))
-        story.append(Spacer(1, 3 * mm))
 
-    doc.build(
-        story,
-        onFirstPage=lambda canvas, doc: _page_header_footer(canvas, doc, context),
-        onLaterPages=lambda canvas, doc: _page_header_footer(canvas, doc, context),
-    )
-    return buffer.getvalue()
+def _render_platform_source_top10(section: ReportSection, styles) -> list:
+    data = section.data
+    tables = data.get("tables") or []
+    per_page = data.get("per_page", 2) or 2
+    widths = _col_widths([2.6, 2.2, 1.2, 1.2, 1.4])
+
+    flow = [section_header(section.title, "每页最多展示 2 个平台", styles)]
+    for index, platform_table in enumerate(tables):
+        rows = []
+        for row in platform_table["rows"]:
+            rows.append(
+                [
+                    row["domain"],
+                    row["source_name"],
+                    str(row["citation_count"]),
+                    str(row["brand_related_count"]),
+                    row["share_percent"],
+                ]
+            )
+        flow.append(paragraph(f"{platform_table['platform_code']} 平台引用 Top10", styles["h3"]))
+        if rows:
+            flow.append(
+                data_table(
+                    ["域名", "来源", "引用次数", "品牌相关", "引用占比"],
+                    rows,
+                    widths,
+                    styles,
+                    right_cols={2, 3},
+                )
+            )
+        flow.append(Spacer(1, 6))
+        if (index + 1) % per_page == 0 and index != len(tables) - 1:
+            flow.append(PageBreak())
+    return flow
+
+
+def _render_source_tracking(section: ReportSection, styles) -> list:
+    data = section.data
+    flow = [section_header(section.title, "高权重基石内容及其关联问题与平台", styles)]
+    for card in data["cards"][:5]:
+        flow.append(source_card_view(card, styles))
+    return flow
+
+
+def _render_source_opportunities(section: ReportSection, styles) -> list:
+    data = section.data
+    widths = _col_widths([2.4, 2.0, 1.1, 1.1, 1.1, 2.0])
+    rows = []
+    for row in data["rows"]:
+        rows.append(
+            [
+                row["domain"],
+                row["source_name"],
+                str(row["citation_count"]),
+                str(row["brand_related_count"]),
+                str(row["gap"]),
+                "、".join(row["platforms"]) or "—",
+            ]
+        )
+    return [
+        section_header(section.title, "引用量高但品牌信号覆盖不足的可争夺来源", styles),
+        data_table(
+            ["域名", "来源", "引用次数", "品牌相关", "机会缺口", "覆盖平台"],
+            rows,
+            widths,
+            styles,
+            right_cols={2, 3, 4},
+        ),
+    ]
+
+
+def _render_recommendations(section: ReportSection, styles) -> list:
+    data = section.data
+    flow = [section_header(section.title, "左列建议依据，右列建议动作", styles)]
+    for card in data["cards"][:6]:
+        flow.append(recommendation_card_view(card, styles))
+    return flow
+
+
+def _render_appendix_answers(section: ReportSection, styles) -> list:
+    data = section.data
+    flow = [section_header(section.title, "最多摘录 6 条原始回答", styles)]
+    for row in data["rows"]:
+        flow.append(
+            paragraph(f"{row['platform_code']} / Prompt {row['prompt_id']}", styles["h3"])
+        )
+        if row.get("prompt_text"):
+            flow.append(paragraph(row["prompt_text"], styles["muted"]))
+        flow.append(paragraph(row.get("raw_text") or "", styles["body"]))
+        flow.append(Spacer(1, 4))
+    return flow
+
+
+_SECTION_HANDLERS = {
+    "overall_diagnosis": _render_overall_diagnosis,
+    "platform_scoreboard": _render_platform_scoreboard,
+    "brand_ranking": _render_brand_ranking,
+    "prompt_platform_heatmap": _render_prompt_heatmap,
+    "prompt_scene_extremes": _render_prompt_extremes,
+    "platform_gap_cards": _render_platform_gap_cards,
+    "sentiment_analysis": _render_sentiment,
+    "source_overview": _render_source_overview,
+    "platform_source_top10": _render_platform_source_top10,
+    "source_tracking": _render_source_tracking,
+    "source_opportunities": _render_source_opportunities,
+    "recommendations": _render_recommendations,
+    "appendix_answers": _render_appendix_answers,
+}

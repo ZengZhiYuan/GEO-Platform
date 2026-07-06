@@ -71,6 +71,11 @@ def session_factory():
         poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
+    from prompt_library_seed import seed_prompt_library
+
+    with sessionmaker(bind=engine)() as seed_session:
+        seed_prompt_library(seed_session)
+        seed_session.commit()
     factory = sessionmaker(
         bind=engine,
         autoflush=False,

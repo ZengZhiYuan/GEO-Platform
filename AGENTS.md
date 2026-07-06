@@ -44,12 +44,15 @@ GEO-Platform 是后端优先的 AI 应用监测平台：配置监测项目、品
 - `backend/scripts/`：API 全量/专项联调脚本。
 - `frontend/`：管理端壳层与前端页面。
 - `docs/`：任务书、API 文档、测试文档、原型映射、数据库说明、审核要求。
-- `.cursor/rules/`：Cursor / Codex 执行规则；本文件与其中规则共同约束开发。
+- `.cursor/rules/`：Cursor / Codex 执行规则；Claude Code 通过根目录 `CLAUDE.md` 显式导入当前仍有效的规则文件。
+- `CLAUDE.md`：Claude Code 项目入口；通过 `@AGENTS.md` 和 `@.cursor/rules/...` 加载共享规则，不维护重复正文。
 - `.codegraph/`：CodeGraph 本地索引；不要手工编辑索引数据库。
 
 ## 开发规范
 
 ### 任务读取
+
+Claude Code 不会自动读取 `.cursor/rules/*.mdc`。本仓库用根目录 `CLAUDE.md` 作为 Claude Code 入口，导入 `AGENTS.md` 与当前仍有效的 `.cursor/rules`；后续规则正文优先维护在 `AGENTS.md` 和对应规则文件中，不要在 `CLAUDE.md` 复制一份长正文。
 
 1. 接口缺口 P 系列任务：先读 `docs/Cursor接口缺口开发任务书_Task索引.md`（执行规则摘要 + Task 行号目录 + 原型文档章节映射），再按索引行号局部读取任务书对应 Task 章节；禁止通读全文。
 2. 模力指数 M 系列任务：先读 `docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md`（执行规则摘要 + Task 行号目录 + 必读章节映射），再按索引行号局部读取 `docs/Cursor模力指数API替换Aidso开发任务书.md` 对应 Task；禁止通读全文。
@@ -80,6 +83,17 @@ GEO-Platform 是后端优先的 AI 应用监测平台：配置监测项目、品
 | 并行独立子任务 | `dispatching-parallel-agents` |
 | 大步骤完成 / 合并前 | `requesting-code-review` |
 | 分支收尾 | `finishing-a-development-branch` |
+
+### 文档集成与冲突规避
+
+为降低多分支并行开发时的文档合并冲突，`docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 作为总文档管理。
+
+- 功能分支默认不得直接修改 `docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md`；除非用户明确要求执行文档集成、当前任务本身就是总文档维护，或当前分支是 `main` / 指定文档集成分支。
+- 涉及接口、原型映射、错误码、字段口径或页面覆盖关系的功能分支，必须提交对应 Task 的文档变更片段，建议放在 `docs/change-notes/`，文件名使用 `<Task编号>-<short-topic>.md`，例如 `docs/change-notes/M5-molizhishu-client.md`。
+- 文档变更片段至少说明：新增 / 修改 / 废弃接口，请求与响应字段变化，错误码变化，原型页面或功能点覆盖项，是否影响 `docs/API测试文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README 或部署文档。
+- `docs/API测试文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README、Docker / 部署说明等非总文档，仍按任务影响范围在功能分支内同步更新。
+- `docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 只在 `main` 集成阶段或指定文档集成分支中，根据已合入代码和各 Task 文档变更片段统一更新；发布前必须完成一次总文档同步提交。
+- 当任务书要求“同步 API 文档 / 原型映射文档”时，功能分支阶段解释为提交文档变更片段；总文档同步由集成阶段完成。
 
 ### 后端工程规则
 
@@ -152,9 +166,9 @@ $env:PYTHONUTF8 = "1"
 - 新增 API 文件须在 `backend/app/geo_monitoring/api/__init__.py` 注册 router。
 - 接口入参/出参以 Pydantic schema 表达，错误响应和错误码同步写入 API 文档。
 - 新增或改造接口前局部读取 `docs/API接口文档.md` 相关章节；写测试前读取 `docs/API测试文档.md` 约定。
-- 每个接口缺口 Task 完成后，必须更新 `docs/API接口文档.md`、`docs/API测试文档.md`，并在 `docs/原型功能_API映射整合精简版.md` 标注已覆盖缺口。
-- 每个模力指数 M 系列 Task 完成后，按影响范围同步 `docs/API接口文档.md`、`docs/API测试文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README 或 `docs/原型功能_API映射整合精简版.md`。
-- 每个线上整改 O 系列 Task 完成后，按影响范围同步 `docs/API接口文档.md`、`docs/API测试文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README、Docker/部署说明或 `.cursor/rules/*`；如果整改改变了 MVP/Mock 口径，必须在对应文档中标明“当前实现”和“线上目标”的差异。
+- 每个接口缺口 Task 完成后，功能分支必须按“文档集成与冲突规避”规则提交 API / 原型映射变更片段，并按影响范围同步 `docs/API测试文档.md`；`docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 由集成阶段统一更新。
+- 每个模力指数 M 系列 Task 完成后，功能分支必须按影响范围提交 API / 原型映射变更片段，并同步 `docs/API测试文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README 等非总文档；`docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 由集成阶段统一更新。
+- 每个线上整改 O 系列 Task 完成后，功能分支必须按影响范围提交 API / 原型映射变更片段，并同步 `docs/API测试文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README、Docker/部署说明或 `.cursor/rules/*` 等非总文档；如果整改改变了 MVP/Mock 口径，必须在对应文档或变更片段中标明“当前实现”和“线上目标”的差异。`docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 由集成阶段统一更新。
 
 ## 数据库规范
 
@@ -241,6 +255,7 @@ backend\.venv\Scripts\python.exe -m pytest -v backend\tests\geo_monitoring --bas
 - 跨模块需求按“主改动”决定执行分支；其他模块只作为协调项记录。高冲突共享文件（`schemas.py`、`models.py`、`docs/API接口文档.md`、`.env.example`、`README.md`）不能单独作为判断依据，必须看修改原因归属。`main` 只用于基线、分支管理和合并，不承接功能开发任务。
 - 分支不匹配时回复格式建议：`当前分支 <current> 不匹配该需求；请切换到 <target_branch>（<target_worktree>）后执行。判断依据：<关键词或主要修改路径>。`
 - 当前工作区可能存在用户或其他 Agent 的未提交改动；不要还原、覆盖、格式化或清理与本任务无关的改动。
+- 功能分支不得为了满足任务书文档同步要求而直接修改 `docs/API接口文档.md` 或 `docs/原型功能_API映射整合精简版.md`；应提交 `docs/change-notes/` 变更片段，待 `main` 或文档集成分支统一汇总。
 - 不主动创建、切换、合并、推送分支，除非用户明确要求。
 - 用户要求创建工作分支时，默认使用 `feat/<short-topic>` 前缀；若用户指定分支名或项目已有明确分支策略，则按用户指令执行。
 - 常规开发基线默认以 `main` 为主干；审查分支差异时按需使用 `git diff main...HEAD`。
@@ -275,7 +290,7 @@ backend\.venv\Scripts\python.exe -m pytest -v backend\tests\geo_monitoring --bas
 3. 已先写失败测试，并确认失败原因对应本次需求；纯文档任务可跳过。
 4. 实现范围与任务书一致，不引入无关重构或额外行为。
 5. 已运行任务书指定验收命令和必要的回归测试，并在汇报中说明命令与结果。
-6. 新增/改造接口已同步 `docs/API接口文档.md`、`docs/API测试文档.md`，并在 `docs/原型功能_API映射整合精简版.md` 标注已覆盖缺口。
+6. 新增/改造接口的功能分支已提交 `docs/change-notes/` 文档变更片段，并按影响范围同步 `docs/API测试文档.md` 等非总文档；`docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 仅在 `main` 集成阶段或指定文档集成分支统一更新。
 7. 数据库结构变化已补 Alembic migration，并通过 `alembic heads`、`alembic upgrade head --sql` 等验证。
 8. 线上整改 O 系列任务还必须逐项核对 `docs/superpowers/plans/2026-06-30-production-readiness-remediation.md` 当前 Task 的安全、配置、真实 smoke、文档同步和生产门禁要求；纯文档任务可跳过代码测试，但必须验证文件存在、结构和变更范围。
 9. 改动了 `backend/` 等源码且验收通过后，在仓库根目录执行：

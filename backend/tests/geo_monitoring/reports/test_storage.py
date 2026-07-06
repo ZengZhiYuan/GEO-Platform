@@ -9,7 +9,6 @@ import pytest
 from app.geo_monitoring.reports.storage import (
     GeoReport,
     PathTraversalError,
-    ReportStorage,
     purge_expired_reports,
     write_report_file,
 )

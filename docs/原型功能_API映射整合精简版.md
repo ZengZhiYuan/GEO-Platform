@@ -21,8 +21,8 @@
 - 业务接口在 `API_AUTH_ENABLED=true` 时必须带 `Authorization: Bearer <token>`；生产环境必须开启鉴权。Provider 回调使用独立 `X-Callback-Token`，不要复用普通 Bearer。
 - 第三方采集：新建 Run 使用 `collection_source=molizhishu` 与 `molizhishu_*` 平台码（见 `GET /platform-endpoints`）；**不得**再传 `collection_source=aidso` 或 `aidso_thinking_enabled_by_platform`（返回 422）。历史 Aidso Run 详情仍可只读展示。
 - `POST /runs` 已前置校验平台 DB 启用状态、adapter 注册与凭证；若返回 HTTP `409` + `40908`，前端应提示运维检查 `/api/geo-monitoring/ready` 的 `platform_runtime` 或关闭不可采集平台。
-- `/projects/{project_id}/competitor-analysis` 的 `trends` 字段仍是空数组占位；竞品趋势图应直接调用 `/projects/{project_id}/trends`，并传 `brand_id`。
-- `GET /projects/{project_id}/trends` 只支持单个 `platform_code`；多平台趋势图需要前端按平台分别请求，或不传平台取平台级汇总快照。
+- `/projects/{project_id}/competitor-analysis` 的 `trends` 字段仍是空数组占位；竞品趋势图应直接调用 `/projects/{project_id}/trends`，并传 `brand_id`（多竞品对比可用 `brand_ids=1&brand_ids=2`）。
+- `GET /projects/{project_id}/trends` 支持两种平台范围：默认 `platform_scope=per_platform`（可按单个 `platform_code` 过滤，或分平台分别请求画多条线）；`platform_scope=overall` 由后端按分子/分母加权聚合所有平台为一条整体趋势序列，前端无需再分平台请求（overall 与 `platform_code` 互斥）。多品牌趋势对比用 `brand_ids` 一次返回多条品牌线；`brand_id` 与 `brand_ids` 互斥。
 - AI 生成提供无 `project_id` 的全局路径 `/ai/*:generate`，**创建向导中途 AI 生成应优先使用该路径**，无需先 `POST /projects`；项目域路径 `/projects/{project_id}/ai/*:generate` 保留供已创建项目的编辑配置场景。
 
 ## 2. 全局页面初始化
@@ -50,7 +50,7 @@
 | 原型动作 | 推荐调用 |
 | --- | --- |
 | 进入系统首页 | `GET /projects/overview`，直接展示所有项目 |
-| 平台端多选 | 当前页主接口追加 `platform_codes`；趋势接口如需多平台，按 `platform_code` 分多次请求 |
+| 平台端多选 | 当前页主接口追加 `platform_codes`；趋势接口如需整体多平台序列用 `platform_scope=overall`（后端加权聚合），需分平台线条时再按 `platform_code` 分别请求 |
 | 时间范围筛选 | 当前页主接口追加 `start_at`、`end_at` |
 | 刷新按钮 | 保留当前筛选条件，重新请求当前页主接口及其趋势/预览接口 |
 | 搜索框 | 项目页使用 `project_name`；对话记录使用 `keyword`；信源页使用 `keyword` |
@@ -175,7 +175,7 @@
 | 原型动作 | 接口顺序 |
 | --- | --- |
 | 回填问题列表和意图分类 | `GET /projects/{project_id}/monitor-setup` + `GET /prompt-types` |
-| 从模板添加问题 | `GET /prompt-library` 获取模板，前端加入草稿 |
+| 从模板添加问题 | `GET /prompt-library` 获取模板，前端加入草稿；模板中的 `{brand_name}` 在保存 `library_prompt_code` 时由后端渲染为目标品牌名 |
 | AI 重新生成问题 | `POST /projects/{project_id}/ai/questions:generate`，返回候选后加入草稿 |
 | 手动新增/编辑/删除问题 | 前端先改本地草稿 |
 | 保存并启用新问题集 | `PUT /projects/{project_id}/monitor-setup`，传 `activate_prompt_set=true` |
@@ -216,7 +216,7 @@
    - 用户确认的候选写入草稿：`PUT /project-drafts/current`。
 3. 第 3 步配置监测问题：
    - AI 生成问题调用 `/ai/questions:generate`。
-   - 模板问题来自 `GET /prompt-library`。
+   - 模板问题来自 `GET /prompt-library`；引用词库编码保存时，后端将 `{brand_name}` 渲染为目标品牌名。
 4. 点击完成（推荐一步创建）：
    - `POST /projects:setup`，一次性创建项目并保存完整监测配置。
 5. 如完成后立即开始监测：
@@ -350,11 +350,14 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 推荐调用顺序：
 
 1. 从 `dashboard/overview.run_id` 取得当前运行；如果为空，提示暂无可生成报告的数据。
-2. `POST /runs/{run_id}/reports`，推荐 body 使用 `formats=["pdf"]`。
-3. `GET /reports/{report_id}` 查询状态。
-4. `GET /reports/{report_id}/download` 下载文件。
+2. （可选）`GET /runs/{run_id}/reports/preview` 先预览结构化 HTML 报告，确认效果。
+3. `POST /runs/{run_id}/reports`，推荐 body 使用 `formats=["pdf"]`（或 `["html","pdf"]`）。
+4. `GET /reports/{report_id}` 查询状态。
+5. `GET /reports/{report_id}/download` 下载文件。
 
-报告下载是文件流，不是统一 JSON。
+报告下载是文件流，不是统一 JSON；预览接口返回 `text/html; charset=utf-8`，可直接用浏览器或 iframe 嵌入展示，复用同一份结构化报告样式。
+
+> **报告模板（2026-07-06 起）：** `md` / `html` / `pdf` 共用同一份结构化 `ReportDocument`，覆盖报告简介、整体表现 KPI、整体表现诊断、平台品牌得分、品牌/竞品排名、问题场景 × 平台热力图、信源分析、来源追踪、优化建议等模块；视觉风格对齐示例 PDF（浅灰/白底、紫色主色、卡片化、表格进度条）。**缺失数据的模块会自动省略**（无品牌指标、无情感率、无来源数据时分别跳过对应模块），不输出空壳、不用 LLM 编造指标。`html` 导出与预览接口输出同一份结构化 HTML；`pdf` 默认经 Chromium 将该 HTML 打印为 PDF，Chromium 不可用时按 `REPORT_PDF_ENABLE_FALLBACK` 回退 ReportLab 结构化 PDF（由 `REPORT_PDF_ENGINE` / `REPORT_CHROMIUM_EXECUTABLE_PATH` / `REPORT_PDF_RENDER_TIMEOUT_MS` 控制；预览接口由 `REPORT_PREVIEW_ENABLED` 开关）。HTML 模板不引用外部 CDN/远程字体/远程 JS，动态文本全部转义。
 
 ### 6.9 立即监测 / 重新运行按钮
 
@@ -586,6 +589,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 | 原型动作 | 接口顺序 |
 | --- | --- |
 | 生成报告 | `POST /runs/{run_id}/reports` |
+| 预览结构化 HTML 报告 | `GET /runs/{run_id}/reports/preview` |
 | 查询报告列表 | `GET /runs/{run_id}/reports` |
 | 查询报告状态 | `GET /reports/{report_id}` |
 | 下载报告 | `GET /reports/{report_id}/download` |
@@ -612,7 +616,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 - 配置编辑优先使用 `GET/PUT /monitor-setup` 整体回填和保存。
 - AI 生成结果只作为候选，必须经用户确认后再保存。
 - 数据页统一使用 `run_id`、`platform_codes`、`start_at`、`end_at` 作为筛选状态。
-- 趋势图统一使用 `/trends`，平台级品牌可见度使用 `brand_visibility`；传 `brand_id` 时使用品牌维度指标编码。
+- 趋势图统一使用 `/trends`，平台级品牌可见度使用 `brand_visibility`；传 `brand_id` 时使用品牌维度指标编码。整体趋势用 `platform_scope=overall`（比率指标按分子/分母加权），多品牌对比用 `brand_ids`；两者均不传时行为与历史一致。
 - 文件下载接口不是统一 JSON；前端按 Blob / 文件流处理。
 - 比率和平均排名都是 decimal 字符串或 `null`；无分母时显示 `--`。
 

@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>{{ document.get_section("intro").data.report_title if document.get_section("intro") else "GEO 品牌诊断报告" }}</title>
+  <style>
+    @page { size: A4; margin: 16mm 14mm 14mm; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      background: #eef1f7;
+      color: #1f2937;
+      font-family: "Microsoft YaHei", "Noto Sans CJK SC", "PingFang SC", "Hiragino Sans GB", Arial, sans-serif;
+      font-size: 13px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+    .report-page {
+      width: 210mm;
+      min-height: 297mm;
+      margin: 0 auto 18px;
+      padding: 16mm 14mm 14mm;
+      background: #ffffff;
+      box-shadow: 0 6px 24px rgba(31, 41, 55, 0.08);
+    }
+    .doc-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      padding-bottom: 10px;
+      border-bottom: 2px solid #6d4cff;
+      color: #6b7280;
+      font-size: 12px;
+    }
+    .doc-header .brand { color: #6d4cff; font-weight: 700; font-size: 13px; }
+    .doc-footer {
+      margin-top: 22px;
+      padding-top: 8px;
+      border-top: 1px solid #e5e7eb;
+      color: #9ca3af;
+      font-size: 11px;
+      text-align: center;
+    }
+    h1, h2, h3, p { margin: 0; }
+    h1 {
+      margin: 14px 0 6px;
+      color: #111827;
+      font-size: 26px;
+      line-height: 1.2;
+    }
+    .subtitle { color: #6b7280; font-size: 14px; margin-bottom: 6px; }
+    .eyebrow { margin-top: 14px; color: #6d4cff; font-size: 12px; font-weight: 700; letter-spacing: 1px; }
+    .muted { color: #6b7280; font-size: 12px; }
+    section.block { margin-top: 20px; break-inside: avoid; }
+    section.block.page-break { break-before: page; }
+    h2 {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+      padding-bottom: 6px;
+      color: #111827;
+      font-size: 17px;
+      border-bottom: 1px solid #eef0f4;
+    }
+    h2::before {
+      content: "";
+      width: 4px;
+      height: 16px;
+      background: #6d4cff;
+      border-radius: 2px;
+    }
+    h2 .h2-sub { margin-left: auto; color: #9ca3af; font-size: 12px; font-weight: 400; }
+    h3 { margin: 10px 0 6px; color: #374151; font-size: 14px; }
+    p { margin: 4px 0; }
+    /* KPI 网格 */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+    }
+    .kpi {
+      padding: 12px 14px;
+      border: 1px solid #eceef3;
+      border-radius: 10px;
+      background: #fafbff;
+    }
+    .kpi .kpi-label { color: #6b7280; font-size: 12px; font-weight: 700; }
+    .kpi .kpi-value { margin-top: 4px; color: #111827; font-size: 22px; font-weight: 700; }
+    .kpi .kpi-hint { margin-top: 2px; color: #9ca3af; font-size: 11px; }
+    .kpi.tone-good .kpi-value { color: #15803d; }
+    .kpi.tone-warn .kpi-value { color: #b45309; }
+    .kpi.tone-weak .kpi-value { color: #b91c1c; }
+    .kpi.tone-accent .kpi-value { color: #6d4cff; }
+    /* 信息卡片（优势/风险） */
+    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .panel {
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid #eceef3;
+      background: #fbfcff;
+    }
+    .panel.good { background: #f0fdf4; border-color: #bbf7d0; }
+    .panel.warn { background: #fff7ed; border-color: #fed7aa; }
+    .panel.accent { background: #f6f3ff; border-color: #ddd6fe; }
+    .panel h3 { color: #374151; }
+    .panel.good h3 { color: #15803d; }
+    .panel.warn h3 { color: #b45309; }
+    .panel ul { margin: 6px 0 0; padding-left: 18px; }
+    .panel li { margin: 3px 0; color: #374151; }
+    /* 表格 */
+    .table-wrap { overflow: hidden; border-radius: 8px; border: 1px solid #eef0f4; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 8px 10px; text-align: left; vertical-align: middle; border-bottom: 1px solid #f1f3f7; }
+    thead th { background: #f8f9fc; color: #6b7280; font-size: 12px; font-weight: 700; }
+    tbody tr:last-child td, tbody tr:last-child th { border-bottom: none; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    tr.row-target td { background: #f6f3ff; font-weight: 700; }
+    /* 进度条 */
+    .bar { position: relative; width: 100%; min-width: 60px; height: 8px; background: #eef0f4; border-radius: 4px; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 4px; background: #6d4cff; }
+    .bar-fill.tone-good { background: #22c55e; }
+    .bar-fill.tone-warn { background: #f59e0b; }
+    .bar-fill.tone-weak { background: #ef4444; }
+    .bar-fill.tone-neutral { background: #9ca3af; }
+    .bar-cell { display: flex; align-items: center; gap: 8px; }
+    .bar-cell .pct { color: #6b7280; font-size: 12px; min-width: 42px; text-align: right; font-variant-numeric: tabular-nums; }
+    /* 热力图 */
+    table.heatmap th, table.heatmap td { text-align: center; font-size: 12px; }
+    table.heatmap .heatmap-corner, table.heatmap .heatmap-rowhead { background: #f8f9fc; color: #6b7280; font-weight: 700; }
+    table.heatmap .heatmap-rowhead { text-align: left; max-width: 180px; }
+    table.heatmap td.cell { color: #ffffff; font-weight: 700; border-radius: 4px; }
+    table.heatmap td.tone-good { background: #4c1d95; }
+    table.heatmap td.tone-warn { background: #a78bfa; }
+    table.heatmap td.tone-weak { background: #ddd6fe; color: #6d28d9; }
+    table.heatmap td.tone-none { background: #f3f4f6; color: #9ca3af; }
+    /* 得分徽标 */
+    .score-badge { display: inline-block; min-width: 44px; padding: 2px 8px; border-radius: 999px; color: #fff; font-weight: 700; font-size: 12px; text-align: center; }
+    .score-badge.tone-good { background: #22c55e; }
+    .score-badge.tone-warn { background: #f59e0b; }
+    .score-badge.tone-weak { background: #ef4444; }
+    /* 来源卡片 */
+    .source-card {
+      padding: 12px 14px; margin-top: 10px; border: 1px solid #eceef3; border-radius: 10px; background: #fbfcff;
+    }
+    .source-card .sc-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .source-card .sc-title { color: #111827; font-weight: 700; }
+    .source-card .sc-domain { color: #6b7280; font-size: 12px; }
+    .tags { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+    .tag { padding: 2px 8px; border-radius: 999px; background: #eef2ff; color: #4338ca; font-size: 11px; }
+    .tag.tone-muted { background: #f3f4f6; color: #6b7280; }
+    /* 建议卡片 */
+    .rec-card { padding: 12px 14px; margin-top: 10px; border: 1px solid #eceef3; border-radius: 10px; background: #fff; }
+    .rec-card .rec-title { color: #6d4cff; font-weight: 700; margin-bottom: 6px; }
+    .rec-grid { display: grid; grid-template-columns: 1fr 1.4fr; gap: 12px; }
+    .rec-grid .rec-col h4 { margin: 0 0 4px; color: #6b7280; font-size: 11px; font-weight: 700; text-transform: none; }
+    .rec-grid .rec-col p { color: #374151; }
+    /* 原始回答 */
+    .answer { margin-top: 10px; padding: 10px 12px; border-left: 3px solid #6d4cff; background: #fafbff; border-radius: 0 8px 8px 0; }
+    .answer .q { color: #6b7280; font-size: 12px; }
+    .answer .a { margin-top: 4px; color: #374151; white-space: pre-wrap; word-break: break-word; }
+    .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; background: #f3f4f6; color: #6b7280; font-size: 11px; }
+    @media print {
+      body { background: #ffffff; }
+      .report-page { margin: 0; box-shadow: none; min-height: auto; }
+      section.block { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <div class="report-page">
+    {%- set intro = document.get_section("intro") -%}
+    <div class="doc-header">
+      <span class="brand">{{ document.project.name or "GEO-Platform" }} · GEO 品牌诊断报告</span>
+      <span>{{ intro.data.report_generated_at if intro else "" }}</span>
+    </div>
+
+    {%- if intro -%}
+      <div class="eyebrow">{{ intro.title }}</div>
+      <h1>{{ intro.data.report_title }}</h1>
+      {%- if intro.data.report_subtitle %}<div class="subtitle">{{ intro.data.report_subtitle }}</div>{% endif -%}
+      <div class="muted">
+        运行编号 {{ intro.data.run_no or "—" }}　|　Prompt 集版本 {{ intro.data.prompt_set_version or "—" }}　|　目标品牌 {{ intro.data.target_brand_name or "—" }}
+      </div>
+      <div class="muted">
+        覆盖 {{ intro.data.platform_count }} 个 AI 平台 · {{ intro.data.prompt_count }} 个问题场景 · {{ intro.data.conversation_count }} 条有效对话
+      </div>
+    {%- endif -%}
+
+    {%- for section in document.sections -%}
+      {%- if section.code == "overall_kpis" -%}
+        <section class="block" data-code="{{ section.code }}">
+          <h2>{{ section.title }}<span class="h2-sub">核心 GEO 指标一览</span></h2>
+          <div class="kpi-grid">
+            {%- for item in section.data["items"] -%}
+              <div class="kpi tone-{{ item.tone or "none" }}">
+                <div class="kpi-label">{{ item.label }}</div>
+                <div class="kpi-value">{{ item.value }}</div>
+                {%- if item.hint %}<div class="kpi-hint">{{ item.hint }}</div>{% endif -%}
+              </div>
+            {%- endfor -%}
+          </div>
+        </section>
+      {%- elif section.code == "overall_diagnosis" -%}
+        <section class="block" data-code="{{ section.code }}">
+          <h2>{{ section.title }}{% if section.data.level %}<span class="h2-sub">{{ section.data.level }} · {{ section.data.score }}/100</span>{% endif %}</h2>
+          {%- if section.data.summary %}<p>{{ section.data.summary }}</p>{% endif -%}
+          <div class="two-col" style="margin-top:10px;">
+            <div class="panel good">
+              <h3>核心优势点</h3>
+              <ul>{% for s in section.data.strengths %}<li>{{ s }}</li>{% endfor %}</ul>
+            </div>
+            <div class="panel warn">
+              <h3>核心问题点</h3>
+              <ul>{% for r in section.data.risks %}<li>{{ r }}</li>{% endfor %}</ul>
+            </div>
+          </div>
+        </section>
+      {%- elif section.code == "platform_scoreboard" -%}
+        <section class="block" data-code="{{ section.code }}">
+          <h2>{{ section.title }}<span class="h2-sub">综合得分 = 提及率·45 + Top1·30 + Top3·15 + 完整率·10</span></h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>AI 平台</th><th>综合得分</th><th>品牌提及率</th><th class="num">Top1</th><th class="num">Top3</th><th>平均排名</th><th>倾向</th>
+                </tr>
+              </thead>
+              <tbody>
+                {%- for row in section.data.rows -%}
+                  <tr>
+                    <td>{{ row.platform_code }}</td>
+                    <td><span class="score-badge tone-{% if row.score >= 80 %}good{% elif row.score >= 40 %}warn{% else %}weak{% endif %}">{{ row.score }}/100</span></td>
+                    <td><div class="bar-cell"><div class="bar"><div class="bar-fill" style="width: {{ row.brand_mention_width }}%"></div></div><span class="pct">{{ row.brand_mention_percent }}</span></div></td>
+                    <td class="num">{{ row.brand_top1_percent }}</td>
+                    <td class="num">{{ row.brand_top3_percent }}</td>
+                    <td>{{ row.avg_rank_label }}</td>
+                    <td>{{ row.sentiment_label }}</td>
+                  </tr>
+                {%- endfor -%}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      {%- elif section.code == "brand_ranking" -%}
+        <section class="block" data-code="{{ section.code }}">
+          <h2>{{ section.title }}<span class="h2-sub">目标品牌高亮显示</span></h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>品牌</th><th>品牌提及率</th><th>平均排名</th><th>声量份额</th><th class="num">品牌得分</th></tr>
+              </thead>
+              <tbody>
+                {%- for row in section.data.rows -%}
+                  <tr class="{% if row.is_target %}row-target{% endif %}">
+                    <td>{{ row.brand_name }}{% if row.is_target %}（目标品牌）{% endif %}</td>
+                    <td><div class="bar-cell"><div class="bar"><div class="bar-fill tone-{% if row.is_target %}accent{% else %}good{% endif %}" style="width: {{ row.mention_width }}%"></div></div><span class="pct">{{ row.mention_percent }}</span></div></td>
+                    <td>{{ row.avg_rank_label }}</td>
+                    <td>{{ row.share_of_voice_percent }}</td>
+                    <td class="num">{{ row.brand_score if row.brand_score is not none else "—" }}</td>
+                  </tr>
+                {%- endfor -%}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      {%- elif section.code == "prompt_platform_heatmap" -%}
+        {%- set hm = section.data.heatmap -%}
+        <section class="block" data-code="{{ section.code }}">
+          <h2>{{ section.title }}<span class="h2-sub">深紫=高竞争力，浅灰=无数据</span></h2>
+          <div class="table-wrap">
+            <table class="heatmap">
+              <thead>
+                <tr>
+                  <th class="heatmap-corner">问题场景</th>
+                  {%- for col in hm.col_labels %}<th>{{ col }}</th>{% endfor -%}
+                </tr>
+              </thead>
+              <tbody>
+                {%- for row in hm.row_labels -%}
+                  <tr>
+                    <th class="heatmap-rowhead">{{ row }}</th>
+                    {%- for col in hm.col_labels -%}
+                      {%- set cell = heatmap_cell(hm, row, col) -%}
+                      {%- if cell %}<td class="cell tone-{{ cell.tone }}">{{ cell.label }}</td>{% else %}<td class="cell tone-none">—</td>{% endif -%}
+                    {%- endfor -%}
+                  </tr>
+                {%- endfor -%}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      {%- elif section.code == "prompt_scene_extremes" -%}
+        <section class="block" data-code="{{ section.code }}">
+          <h2>{{ section.title }}</h2>
+          <div class="two-col">
+            <div class="panel good">
+              <h3>高表现问题场景</h3>
+              <ul>{% for item in section.data.high %}<li>{{ item.platform_code }}｜{{ item.prompt_text }}（{{ item.rank_label }}，得分 {{ item.score }}）</li>{% else %}<li>暂无高竞争力场景。</li>{% endfor %}</ul>
+            </div>
+            <div class="panel warn">
+              <h3>低表现问题场景</h3>
+              <ul>{% for item in section.data.low %}<li>{{ item.platform_code }}｜{{ item.prompt_text }}（{{ item.rank_label }}，得分 {{ item.score }}）</li>{% else %}<li>暂无低表现场景。</li>{% endfor %}</ul>
+            </div>
+          </div>
+        </section>
+      {%- elif section.code == "platform_gap_cards" -%}
+        <section class="block" data-code="{{ section.code }}">
+          <h2>{{ section.title }}<span class="h2-sub">来自各平台 Agent 洞察与改进建议</span></h2>
+          {%- for card in section.data.cards -%}
+            <div class="panel accent" style="margin-top:10px;">
+              <h3>{{ card.platform_code }} 平台洞察</h3>
+              {%- if card.summary %}<p>{{ card.summary }}</p>{% endif -%}
+              {%- for gap in card.key_gaps %}<p><span class="pill">差距</span> {{ gap }}</p>{% endfor -%}
+              {%- for sug in card.suggestions %}<p><span class="pill">建议</span> {{ sug.title }} — {{ sug.detail }}</p>{% endfor -%}
+            </div>
+          {%- endfor -%}
+        </section>
+      {%- elif section.code == "sentiment_analysis" -%}
+        <section class="block" data-code="{{ section.code }}">
+          <h2>{{ section.title }}<span class="h2-sub">基于各平台正/中/负情感率聚合</span></h2>
+          {%- for rate in section.data.rates -%}
+            <div style="margin:8px 0;">
+              <div style="display:flex;justify-content:space-between;color:#374151;font-size:12px;"><span>{{ rate.label }}</span><span>{{ rate.percent }}</span></div>
+              <div class="bar" style="margin-top:4px;"><div class="bar-fill tone-{{ rate.tone }}" style="width: {{ rate.width }}%"></div></div>
+            </div>
+          {%- endfor -%}
+        </section>
+      {%- elif section.code == "source_overview" -%}
+        <section class="block" data-code="{{ section.code }}">
+          <h2>{{ section.title }}</h2>
+          {%- for row in section.data.type_distribution -%}
+            <div style="margin:8px 0;">
+              <div style="display:flex;justify-content:space-between;color:#374151;font-size:12px;"><span>{{ row.label }}</span><span>{{ row.share_percent }}（{{ row.citation_count }}）</span></div>
+              <div class="bar" style="margin-top:4px;"><div class="bar-fill tone-accent" style="width: {{ row.share_width }}%"></div></div>
+            </div>
+          {%- endfor -%}
+          <p class="muted" style="margin-top:8px;">本轮共采集 {{ section.data.total_citation_count }} 次引用，覆盖 {{ section.data.unique_domain_count }} 个独立域名。</p>
+        </section>
+      {%- elif section.code == "platform_source_top10" -%}
+        <section class="block" data-code="{{ section.code }}">
+          <h2>{{ section.title }}<span class="h2-sub">每页最多展示 {{ section.data.per_page }} 个平台</span></h2>
+          {%- for pt in section.data.tables -%}
+            <h3>{{ pt.platform_code }} 平台引用 Top10</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>域名</th><th>来源</th><th class="num">引用次数</th><th class="num">品牌相关</th><th>引用占比</th></tr></thead>
+                <tbody>
+                  {%- for row in pt.rows -%}
+                    <tr>
+                      <td>{{ row.domain }}</td><td>{{ row.source_name }}</td><td class="num">{{ row.citation_count }}</td><td class="num">{{ row.brand_related_count }}</td><td>{{ row.share_percent }}</td>
+                    </tr>
+                  {%- endfor -%}
+                </tbody>
+              </table>
+            </div>
+          {%- endfor -%}
+        </section>
+      {%- elif section.code == "source_tracking" -%}
+        <section class="block" data-code="{{ section.code }}">
+          <h2>{{ section.title }}<span class="h2-sub">高权重基石内容及其关联问题与平台</span></h2>
+          {%- for card in section.data.cards -%}
+            <div class="source-card">
+              <div class="sc-head">
+                <span class="sc-title">{{ card.source_name }}</span>
+                <span class="sc-domain">{{ card.domain }}</span>
+              </div>
+              <div class="muted">{{ card.source_type }} · 引用 {{ card.citation_count }} 次 · 占比 {{ card.share_percent }}</div>
+              {%- if card.platforms %}<div class="tags">{% for p in card.platforms %}<span class="tag">{{ p }}</span>{% endfor %}</div>{% endif -%}
+              {%- if card.prompts %}<div class="tags">{% for pr in card.prompts %}<span class="tag tone-muted">{{ pr }}</span>{% endfor %}</div>{% endif -%}
+            </div>
+          {%- endfor -%}
+        </section>
+      {%- elif section.code == "source_opportunities" -%}
+        <section class="block" data-code="{{ section.code }}">
+          <h2>{{ section.title }}<span class="h2-sub">引用量高但品牌信号覆盖不足的可争夺来源</span></h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>域名</th><th>来源</th><th class="num">引用次数</th><th class="num">品牌相关</th><th class="num">机会缺口</th><th>覆盖平台</th></tr></thead>
+              <tbody>
+                {%- for row in section.data.rows -%}
+                  <tr>
+                    <td>{{ row.domain }}</td><td>{{ row.source_name }}</td><td class="num">{{ row.citation_count }}</td><td class="num">{{ row.brand_related_count }}</td><td class="num">{{ row.gap }}</td><td>{{ row.platforms | join("、") or "—" }}</td>
+                  </tr>
+                {%- endfor -%}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      {%- elif section.code == "recommendations" -%}
+        <section class="block" data-code="{{ section.code }}">
+          <h2>{{ section.title }}<span class="h2-sub">左列建议依据，右列建议动作</span></h2>
+          {%- for card in section.data.cards -%}
+            <div class="rec-card">
+              <div class="rec-title">{{ card.title }}</div>
+              <div class="rec-grid">
+                <div class="rec-col"><h4>建议依据</h4><p>{{ card.basis }}</p></div>
+                <div class="rec-col"><h4>建议动作</h4><p>{{ card.action }}</p></div>
+              </div>
+            </div>
+          {%- endfor -%}
+        </section>
+      {%- elif section.code == "appendix_answers" -%}
+        <section class="block" data-code="{{ section.code }}">
+          <h2>{{ section.title }}<span class="h2-sub">最多摘录 {{ section.data.rows | length }} 条原始回答</span></h2>
+          {%- for row in section.data.rows -%}
+            <div class="answer">
+              <div class="q">{{ row.platform_code }} / Prompt {{ row.prompt_id }}{% if row.prompt_text %} · {{ row.prompt_text }}{% endif %}</div>
+              <div class="a">{{ row.raw_text }}</div>
+            </div>
+          {%- endfor -%}
+        </section>
+      {%- endif -%}
+    {%- endfor -%}
+
+    <div class="doc-footer">
+      {{ document.project.name or "GEO-Platform" }}_GEO品牌诊断报告{% if intro %}_{{ intro.data.report_generated_at }}{% endif %} · 由 GEO-Platform 自动生成
+    </div>
+  </div>
+</body>
+</html>
