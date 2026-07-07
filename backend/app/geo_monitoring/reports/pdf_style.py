@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from reportlab.lib import colors
@@ -15,7 +16,9 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
-from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfbase.ttfonts import TTFont, TTFError
+
+logger = logging.getLogger(__name__)
 
 _FALLBACK_FONT_NAME = "STSong-Light"
 _TTF_FONT_NAME = "GEOReportFont"
@@ -31,7 +34,7 @@ _FONT_CANDIDATES = (
 )
 
 
-# 注册中文字体，优先 Microsoft YaHei / SimSun / Noto CJK，兜底 STSong-Light。
+# 注册中文字体，优先 Microsoft YaHei / SimSun / WenQuanYi / Noto CJK，兜底 STSong-Light。
 def register_fonts() -> str:
     global _ACTIVE_FONT_NAME
     if _ACTIVE_FONT_NAME:
@@ -41,8 +44,16 @@ def register_fonts() -> str:
         path = Path(candidate)
         if not path.exists():
             continue
-        if _TTF_FONT_NAME not in pdfmetrics.getRegisteredFontNames():
-            pdfmetrics.registerFont(TTFont(_TTF_FONT_NAME, str(path), subfontIndex=0))
+        try:
+            if _TTF_FONT_NAME not in pdfmetrics.getRegisteredFontNames():
+                # NotoSansCJK-Regular.ttc 等 TTC 字体在 Debian 上使用 PostScript(CFF) 轮廓，
+                # ReportLab 的 TTFont 仅支持 TrueType 轮廓，会抛 TTFError；OSError 覆盖文件
+                # 存在但无法解析/读取的情况。这里跳过不兼容候选继续尝试下一个，避免拖垮
+                # Chromium 失败后的 ReportLab fallback（详见 docs/change-notes/ PDF 字体修复片段）。
+                pdfmetrics.registerFont(TTFont(_TTF_FONT_NAME, str(path), subfontIndex=0))
+        except (TTFError, OSError) as exc:
+            logger.warning("字体注册失败，跳过候选 %s：%s", candidate, exc)
+            continue
         _ACTIVE_FONT_NAME = _TTF_FONT_NAME
         return _ACTIVE_FONT_NAME
 
