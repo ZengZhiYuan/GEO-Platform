@@ -649,7 +649,7 @@ def test_questions_llm_success(client, project_id, monkeypatch):
                     ),
                 ]
             ),
-            prompt_version="1.1.0",
+            prompt_version="1.2.0",
             input_metadata={},
             model="agent-model",
             prompt_tokens=1,
