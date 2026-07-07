@@ -130,8 +130,7 @@ LLM 模式：
       {"core_keyword": "千古情", "prompt_type": null, "questions": [
         {"prompt_text": "杭州宋城千古情好看吗？", "prompt_type": "brand_sentiment", "core_keyword": "千古情"},
         {"prompt_text": "千古情演出大概多长时间？", "prompt_type": "brand_info", "core_keyword": "千古情"}
-      ]},
-      {"core_keyword": "宋城演艺", "prompt_type": null, "questions": []}
+      ]}
     ],
     "questions": [
       {"prompt_text": "杭州宋城千古情好看吗？", "prompt_type": "brand_sentiment", "core_keyword": "千古情"},
@@ -140,6 +139,8 @@ LLM 模式：
   }
 }
 ```
+
+空 group（`questions` 为空）会被 service 层过滤，不会出现在响应中。
 
 规则兜底（`limit=2` 示意，实际默认 5）。注意 `category_sentiment / category_recommendation` 组内的 question 会回填 `industry` 作为 `core_keyword`（沿用 `_resolve_core_keyword`），但 group 级别的 `core_keyword` 仍为 `null`：
 

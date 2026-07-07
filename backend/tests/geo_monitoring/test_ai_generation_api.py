@@ -663,6 +663,10 @@ def test_questions_llm_success(client, project_id, monkeypatch):
                                 prompt_text="千古情演出多长时间？",
                                 prompt_type="brand_info",
                             ),
+                            AiGeneratedQuestionLLMItem(
+                                prompt_text="千古情门票价格是多少？",
+                                prompt_type="brand_info",
+                            ),
                         ],
                     ),
                     AiQuestionsGroupLLMItem(
@@ -673,6 +677,10 @@ def test_questions_llm_success(client, project_id, monkeypatch):
                                 prompt_type="category_recommendation",
                             ),
                         ],
+                    ),
+                    AiQuestionsGroupLLMItem(
+                        core_keyword="空组",
+                        questions=[],
                     ),
                 ]
             ),
@@ -716,9 +724,14 @@ def test_questions_llm_success(client, project_id, monkeypatch):
     assert response["data"]["generation_method"] == "llm"
     groups = response["data"]["groups"]
     assert len(groups) == 2
+    assert all(g["core_keyword"] != "空组" for g in groups)
     assert groups[0]["core_keyword"] == "千古情"
     assert groups[0]["prompt_type"] is None
     assert len(groups[0]["questions"]) == 2
+    assert [q["prompt_text"] for q in groups[0]["questions"]] == [
+        "杭州宋城千古情好看吗？",
+        "千古情演出多长时间？",
+    ]
     assert all(q["core_keyword"] == "千古情" for q in groups[0]["questions"])
     flat = response["data"]["questions"]
     assert len(flat) == 3

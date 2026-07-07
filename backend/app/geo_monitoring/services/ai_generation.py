@@ -458,12 +458,13 @@ def _normalize_llm_question_groups(
     groups_out: list[dict[str, Any]] = []
     flat_questions: list[dict[str, Any]] = []
     for group in parsed.groups:
+        core_keyword = group.core_keyword.strip()
         group_questions: list[dict[str, Any]] = []
         for item in group.questions[: payload.limit]:
             dumped = AiGeneratedQuestionOut(
                 prompt_text=item.prompt_text.strip(),
                 prompt_type=item.prompt_type,
-                core_keyword=group.core_keyword,
+                core_keyword=core_keyword,
             ).model_dump(mode="json")
             group_questions.append(dumped)
             flat_questions.append(dumped)
@@ -471,7 +472,7 @@ def _normalize_llm_question_groups(
             continue
         groups_out.append(
             AiQuestionGroupOut(
-                core_keyword=group.core_keyword,
+                core_keyword=core_keyword,
                 prompt_type=None,
                 questions=group_questions,
             ).model_dump(mode="json")
