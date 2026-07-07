@@ -366,6 +366,8 @@ docker compose down
 
 生产镜像通过 `.dockerignore` 排除 `backend/tests`、`backend/scripts`、`backend/app/test` 与本地 `data/`，仅保留 API / worker / scheduler 运行所需代码。正式 Dramatiq 入口为 `app.worker.actors.*`，生产推荐拆分消费 `collection`、`analysis`、`report` 三个队列；历史 `app.workers` 空包已移除。
 
+**报告存储卷权限初始化：** 镜像内置 `backend/docker/entrypoint.sh` 作为 `ENTRYPOINT`，容器以 root 启动时会先 `chown/chmod` `REPORT_STORAGE_DIR`（named volume `geo_platform_reports_data` 或 bind mount 会覆盖构建期 `chown`），再用 `gosu` 降权到 `appuser` 运行 API / worker / scheduler，避免 `write_report_file()` 写临时文件时 `PermissionError: [Errno 13]`。entrypoint 只授权报告目录、绝不删除已有报告。若部署强制非 root（`user:` 指定 appuser 或只读 root）运行，entrypoint 无法 `chown` 挂载卷，必须在宿主机预先 `chown/chmod` 该目录归属容器用户；否则容器会在启动期报告 `REPORT_STORAGE_DIR is not writable` 并退出。详见 [docs/change-notes/report-storage-volume-permissions.md](./docs/change-notes/report-storage-volume-permissions.md)。
+
 ## Docker Compose 部署
 
 本节与上一节「后端部署、发布与回滚」内容一致，保留命令速查。
