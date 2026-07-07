@@ -1042,6 +1042,27 @@ class ScheduleOut(BaseModel):
     updated_at: datetime
 
 
+class ScheduleExecutionLogOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    schedule_id: int
+    project_id: int
+    planned_fire_time: datetime
+    actual_fire_time: datetime
+    finished_at: datetime | None
+    status: str
+    skip_reason: str | None
+    run_id: int | None
+    blocking_run_id: int | None
+    idempotency_key: str
+    error_code: str | None
+    error_message: str | None
+    details_json: dict
+    created_at: datetime
+    updated_at: datetime
+
+
 class PaginatedResponse(BaseModel, Generic[T]):
     items: list[T]
     total: int

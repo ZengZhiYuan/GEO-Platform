@@ -29,7 +29,9 @@ def test_schedule_crud_and_list(client, schedule_setup):
     assert created["data"]["enabled"] is True
     assert created["data"]["misfire_policy"] == "fire_once"
     assert created["data"]["next_run_at"] is not None
-    assert listed["data"]["total"] == 1
+    # 项目创建后自动生成 2 个默认调度（周一/周四零点），加上本测试创建的 1 个，共 3 条
+    assert listed["data"]["total"] == 3
+    assert any(item["id"] == schedule_id for item in listed["data"]["items"])
     assert detail["data"]["name"] == "morning"
     assert updated["data"]["name"] == "morning-updated"
     assert updated["data"]["enabled"] is False
@@ -104,3 +106,35 @@ def test_paused_project_blocks_schedule_trigger(client, schedule_setup):
 
     assert triggered["code"] == 40054
     assert "暂停" in triggered["message"]
+
+
+def test_list_schedule_execution_logs(client, schedule_setup):
+    project_id = schedule_setup["project_id"]
+    schedule = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/schedules",
+        json={"name": "日志计划", "cron_expr": "0 0 * * wed"},
+    ).json()["data"]
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/schedule-execution-logs"
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["code"] == 0
+    assert body["data"]["items"] == []
+
+
+def test_list_schedule_execution_logs_rejects_invalid_status(
+    client, schedule_setup
+):
+    project_id = schedule_setup["project_id"]
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/schedule-execution-logs",
+        params={"status": "invalid"},
+    )
+
+    # 本项目统一将参数校验失败包成 HTTP 200 + body code=422。
+    body = response.json()
+    assert body["code"] == 422

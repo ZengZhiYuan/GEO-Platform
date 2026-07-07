@@ -1,11 +1,19 @@
 """调度 API。"""
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Path, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.response import paginate, success
-from app.geo_monitoring.schemas import MonitorRunOut, ScheduleCreate, ScheduleOut, ScheduleUpdate
+from app.geo_monitoring.schemas import (
+    MonitorRunOut,
+    ScheduleCreate,
+    ScheduleExecutionLogOut,
+    ScheduleOut,
+    ScheduleUpdate,
+)
 from app.geo_monitoring.services import schedules as schedule_service
 
 router = APIRouter()
@@ -91,3 +99,31 @@ def trigger_schedule(
 ) -> dict:
     run = schedule_service.trigger_schedule_now(db, schedule_id)
     return success(MonitorRunOut.model_validate(run).model_dump(mode="json"))
+
+
+@router.get(
+    "/projects/{project_id}/schedule-execution-logs",
+    summary="分页查询项目调度执行日志",
+)
+# 分页查询项目下调度触发日志，可按 schedule_id / status 过滤
+def list_schedule_execution_logs(
+    project_id: int = Path(..., ge=1),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    schedule_id: int | None = Query(None, ge=1),
+    status: Literal["started", "success", "skipped", "failed"] | None = Query(None),
+    db: Session = Depends(get_db),
+) -> dict:
+    items, total = schedule_service.list_schedule_execution_logs(
+        db,
+        project_id=project_id,
+        page=page,
+        page_size=page_size,
+        schedule_id=schedule_id,
+        status=status,
+    )
+    data = [
+        ScheduleExecutionLogOut.model_validate(item).model_dump(mode="json")
+        for item in items
+    ]
+    return paginate(data, total=total, page=page, page_size=page_size)

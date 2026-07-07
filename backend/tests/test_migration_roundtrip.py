@@ -442,3 +442,28 @@ def test_molizhishu_downgrade_preserves_extra_platform_on_postgresql(
         recreate_migration_test_database(database_url)
         restore_result = run_alembic(database_url, "upgrade", "head")
         assert restore_result.returncode == 0, restore_result.stderr or restore_result.stdout
+
+
+def test_schedule_execution_log_migration_roundtrip_on_postgresql(
+    migration_test_database_url,
+):
+    database_url = migration_test_database_url
+
+    upgrade_result = run_alembic(database_url, "upgrade", "head")
+    assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
+    assert current_revision(database_url) == "geo_monitoring_0018"
+    assert table_exists(database_url, "geo_monitor_schedule_execution_log")
+
+    downgrade_result = run_alembic(database_url, "downgrade", "geo_monitoring_0017")
+    assert downgrade_result.returncode == 0, (
+        downgrade_result.stderr or downgrade_result.stdout
+    )
+    assert current_revision(database_url) == "geo_monitoring_0017"
+    assert not table_exists(database_url, "geo_monitor_schedule_execution_log")
+
+    reupgrade_result = run_alembic(database_url, "upgrade", "head")
+    assert reupgrade_result.returncode == 0, (
+        reupgrade_result.stderr or reupgrade_result.stdout
+    )
+    assert current_revision(database_url) == "geo_monitoring_0018"
+    assert table_exists(database_url, "geo_monitor_schedule_execution_log")

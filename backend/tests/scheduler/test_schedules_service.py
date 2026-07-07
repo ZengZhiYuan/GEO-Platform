@@ -6,7 +6,11 @@ import pytest
 from freezegun import freeze_time
 
 from app.core.exceptions import BusinessException
-from app.geo_monitoring.models import MonitorRun, MonitorSchedule
+from app.geo_monitoring.models import (
+    MonitorRun,
+    MonitorSchedule,
+    MonitorScheduleExecutionLog,
+)
 from app.geo_monitoring.schemas import ScheduleCreate, ScheduleUpdate
 from app.geo_monitoring.services import schedules as schedule_service
 
@@ -219,3 +223,220 @@ def test_set_schedule_enabled(db, project_id):
 
     enabled = schedule_service.set_schedule_enabled(db, schedule.id, True)
     assert enabled.enabled is True
+
+
+def test_fire_schedule_skips_when_project_has_running_run(db, schedule_setup):
+    schedule = _create_schedule(db, schedule_setup["project_id"])
+    running_run = MonitorRun(
+        run_no="RUNNING-SCHEDULE-BLOCKER",
+        project_id=schedule_setup["project_id"],
+        prompt_set_id=schedule_setup["prompt_set"]["id"],
+        prompt_set_version="v1",
+        trigger_type="manual",
+        status="collecting",
+        collection_status="running",
+        analysis_status="skipped",
+        report_status="skipped",
+        collection_source="molizhishu",
+        platform_codes=["deepseek"],
+        expected_query_count=1,
+        total_tasks=1,
+    )
+    db.add(running_run)
+    db.commit()
+
+    planned = schedule_service.as_utc(schedule.next_run_at)
+    result = schedule_service.fire_schedule(db, schedule.id, planned)
+
+    assert result is None
+    from sqlalchemy import select
+
+    logs = list(
+        db.execute(
+            select(MonitorScheduleExecutionLog).where(
+                MonitorScheduleExecutionLog.schedule_id == schedule.id
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(logs) == 1
+    assert logs[0].status == "skipped"
+    assert logs[0].skip_reason == "running_run_exists"
+    assert logs[0].blocking_run_id == running_run.id
+    assert logs[0].run_id is None
+    db.refresh(schedule)
+    assert schedule.next_run_at is not None
+    assert schedule.next_run_at > schedule.last_run_at if schedule.last_run_at else True
+
+
+def test_fire_schedule_writes_success_execution_log(db, schedule_setup):
+    schedule = _create_schedule(db, schedule_setup["project_id"])
+    planned = schedule_service.as_utc(schedule.next_run_at)
+
+    run = schedule_service.fire_schedule(db, schedule.id, planned)
+
+    from sqlalchemy import select
+
+    log = db.execute(
+        select(MonitorScheduleExecutionLog).where(
+            MonitorScheduleExecutionLog.schedule_id == schedule.id
+        )
+    ).scalar_one()
+    assert log.status == "success"
+    assert log.run_id == run.id
+    assert log.idempotency_key == run.result_json["schedule_idempotency_key"]
+    assert log.finished_at is not None
+
+
+def test_fire_schedule_reuses_execution_log_for_same_planned_time(db, schedule_setup):
+    schedule = _create_schedule(db, schedule_setup["project_id"])
+    planned = schedule_service.as_utc(schedule.next_run_at)
+
+    first = schedule_service.fire_schedule(db, schedule.id, planned)
+    second = schedule_service.fire_schedule(db, schedule.id, planned)
+
+    assert second.id == first.id
+    from sqlalchemy import select
+
+    logs = list(
+        db.execute(
+            select(MonitorScheduleExecutionLog).where(
+                MonitorScheduleExecutionLog.schedule_id == schedule.id
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(logs) == 1
+    assert logs[0].status == "success"
+
+
+def test_fire_schedule_pre_commit_failure_leaves_no_orphan_run(
+    db, schedule_setup, monkeypatch
+):
+    """Pre-commit failure inside _create_scheduled_run must not persist an orphan
+    pending Run; otherwise _find_running_project_run would permanently skip every
+    subsequent scheduled fire for the project."""
+    schedule = _create_schedule(db, schedule_setup["project_id"])
+    planned = schedule_service.as_utc(schedule.next_run_at)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated run-creation failure")
+
+    monkeypatch.setattr(schedule_service, "compute_next_fire_time", boom)
+
+    with pytest.raises(RuntimeError):
+        schedule_service.fire_schedule(db, schedule.id, planned)
+
+    from sqlalchemy import select
+
+    # No orphaned Run survives the failure path.
+    runs = list(
+        db.execute(
+            select(MonitorRun).where(MonitorRun.triggered_by == schedule.id)
+        )
+        .scalars()
+        .all()
+    )
+    assert runs == []
+    # A failed execution log is recorded instead.
+    log = db.execute(
+        select(MonitorScheduleExecutionLog).where(
+            MonitorScheduleExecutionLog.schedule_id == schedule.id
+        )
+    ).scalar_one()
+    assert log.status == "failed"
+    assert log.error_code == "RuntimeError"
+    assert log.run_id is None
+    # Next fire for the same planned time is NOT blocked by an orphan pending run.
+    monkeypatch.undo()
+    run2 = schedule_service.fire_schedule(db, schedule.id, planned)
+    assert run2 is not None
+    assert run2.status in ("pending", "collecting")
+
+
+def test_fire_schedule_post_commit_enqueue_failure_keeps_run_collecting(
+    db, schedule_setup, monkeypatch
+):
+    """Post-commit enqueue failure must NOT mark the Run 'failed'. By the time
+    _start_collection raises, it has already committed the Run as 'collecting'
+    and some query tasks may already be in the broker; the worker may still
+    consume them and write results. Marking the Run 'failed' would create the
+    inconsistent "failed Run keeps producing collection results" state. Keep the
+    Run 'collecting' (its true state) and record the enqueue failure on the
+    execution log for audit."""
+    schedule = _create_schedule(db, schedule_setup["project_id"])
+    planned = schedule_service.as_utc(schedule.next_run_at)
+
+    def simulated_partial_enqueue_failure(db_arg, run_id):
+        # 模拟真实 _start_collection：先把 Run 提交为 collecting，再在入队阶段失败
+        # （部分消息可能已进入 broker）。
+        from app.geo_monitoring.services.runs import get_run
+
+        run = get_run(db_arg, run_id)
+        run.status = "collecting"
+        run.collection_status = "running"
+        db_arg.commit()
+        raise RuntimeError("simulated broker failure mid-enqueue")
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.runs._start_collection",
+        simulated_partial_enqueue_failure,
+    )
+
+    with pytest.raises(RuntimeError):
+        schedule_service.fire_schedule(db, schedule.id, planned)
+
+    db.rollback()  # 清掉异常路径上残留的 session 状态
+    from sqlalchemy import select
+
+    run = db.execute(
+        select(MonitorRun).where(MonitorRun.triggered_by == schedule.id)
+    ).scalar_one()
+    # Codex P1 修复：Run 保持 collecting，不得改成 failed。
+    assert run.status == "collecting"
+    log = db.execute(
+        select(MonitorScheduleExecutionLog).where(
+            MonitorScheduleExecutionLog.schedule_id == schedule.id
+        )
+    ).scalar_one()
+    # 入队失败仍如实记入执行日志，供运维审计。
+    assert log.status == "failed"
+    assert log.run_id == run.id
+    assert log.error_code == "RuntimeError"
+
+
+def test_fire_schedule_repeated_pre_commit_failure_reuses_failed_log(
+    db, schedule_setup, monkeypatch
+):
+    """A second pre-commit failure at the same planned slot must not raise
+    IntegrityError from re-inserting a failed log with the same idempotency_key;
+    the existing failed log is updated in place."""
+    schedule = _create_schedule(db, schedule_setup["project_id"])
+    planned = schedule_service.as_utc(schedule.next_run_at)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated persistent failure")
+
+    monkeypatch.setattr(schedule_service, "compute_next_fire_time", boom)
+
+    with pytest.raises(RuntimeError):
+        schedule_service.fire_schedule(db, schedule.id, planned)
+    with pytest.raises(RuntimeError):
+        schedule_service.fire_schedule(db, schedule.id, planned)
+
+    from sqlalchemy import select
+
+    logs = list(
+        db.execute(
+            select(MonitorScheduleExecutionLog).where(
+                MonitorScheduleExecutionLog.schedule_id == schedule.id
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(logs) == 1  # 复用，不是重复插入
+    assert logs[0].status == "failed"
+    assert logs[0].error_code == "RuntimeError"

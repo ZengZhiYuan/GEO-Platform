@@ -599,3 +599,33 @@ def test_molizhishu_provider_backfill_upgrade_sql_renders_updates():
     assert "provider_task_id" in sql
     assert "molizhishu_task_id" in sql
     assert "version_num='geo_monitoring_0016'" in sql
+
+
+SCHEDULE_EXECUTION_LOG_NAME = (
+    "20260706_0018-geo_monitoring_0018_schedule_execution_log.py"
+)
+
+
+def _schedule_execution_log_migration_text() -> str:
+    return (VERSIONS_DIR / SCHEDULE_EXECUTION_LOG_NAME).read_text(encoding="utf-8")
+
+
+def test_schedule_execution_log_revision_extends_latest_revision():
+    migration = _schedule_execution_log_migration_text()
+
+    assert 'revision = "geo_monitoring_0018"' in migration
+    assert 'down_revision = "geo_monitoring_0017"' in migration
+
+
+def test_schedule_execution_log_revision_creates_log_table():
+    migration = _schedule_execution_log_migration_text()
+
+    assert '"geo_monitor_schedule_execution_log"' in migration
+    for name in {
+        "ck_geo_schedule_execution_log_status",
+        "uq_geo_schedule_execution_log_idempotency_key",
+        "ix_geo_schedule_execution_log_project_planned",
+        "ix_geo_schedule_execution_log_schedule_planned",
+        "ix_geo_schedule_execution_log_status",
+    }:
+        assert name in migration
