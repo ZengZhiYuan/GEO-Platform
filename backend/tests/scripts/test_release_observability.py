@@ -159,7 +159,7 @@ def test_aggregate_agent_llm_metrics_counts_tokens_and_failures(session_factory)
             [
                 AgentExecution(
                     run_id=run.id,
-                    agent_code="classify_sentiment",
+                    agent_code="classify_recommendation",
                     status="success",
                     prompt_tokens=100,
                     completion_tokens=20,

@@ -238,12 +238,15 @@ def _completed_payload(*, answer: str = "推荐目标品牌和竞品B。") -> di
         "data": {
             "status": "completed",
             "answerContent": answer,
+            "pageScreenshot": "https://cdn.example.com/shot.png",
+            "sentiment": "positive",
             "citationList": [
                 {
                     "url": "https://example.com/a",
                     "title": "引用标题",
                     "snippet": "摘要",
                     "siteName": "Example",
+                    "icon": "https://cdn.example.com/icon.png",
                 }
             ],
         },
@@ -437,6 +440,92 @@ def test_cancelled_task_does_not_call_provider(molizhishu_collection_env, sessio
         task = db.get(QueryTask, seeded["task_ids"][0])
         assert task.status == "cancelled"
         assert answer_repo.get_by_task_id(db, task.id) is None
+
+
+@respx.mock
+def test_completed_answer_persists_screenshot_sentiment_and_citation_fields(
+    molizhishu_collection_env, session_factory
+):
+    _mock_submit_and_result(first_status="completed")
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db)
+
+    _dispatch_task(seeded["task_ids"][0])
+
+    with session_factory() as db:
+        task = db.get(QueryTask, seeded["task_ids"][0])
+        answer = answer_repo.get_by_task_id(db, task.id)
+        assert answer is not None
+        # geo_answer 新增结构字段
+        assert answer.page_screenshot_url == "https://cdn.example.com/shot.png"
+        assert answer.provider_sentiment == "positive"
+        # geo_answer_citation 新增结构字段
+        citations = (
+            db.query(AnswerCitation)
+            .filter(AnswerCitation.answer_id == answer.id)
+            .order_by(AnswerCitation.citation_no)
+            .all()
+        )
+        assert len(citations) == 1
+        assert citations[0].site_name == "Example"
+        assert citations[0].icon_url == "https://cdn.example.com/icon.png"
+        # 目标品牌 brand_result 写入 provider sentiment；竞品不被错误写入
+        brand_results = (
+            db.query(AnswerBrandResult)
+            .filter(AnswerBrandResult.answer_id == answer.id)
+            .all()
+        )
+        sentiment_by_brand = {result.brand_id: result.sentiment for result in brand_results}
+        assert sentiment_by_brand[seeded["target_brand_id"]] == "positive"
+        assert sentiment_by_brand[seeded["competitor_brand_id"]] is None
+        # 仍保留 context_json.provider_sentiment 行为
+        for result in brand_results:
+            assert result.context_json.get("provider_sentiment") == "positive"
+
+
+@respx.mock
+def test_completed_answer_skips_brand_result_sentiment_when_provider_invalid(
+    molizhishu_collection_env, session_factory
+):
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(
+            200, json=_submit_payload(task_id="task-mlz-1", subtask_id="sub-1")
+        )
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "status": "completed",
+                    "answerContent": "推荐目标品牌和竞品B。",
+                    "sentiment": "unknown",
+                },
+            },
+        )
+    )
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db)
+
+    _dispatch_task(seeded["task_ids"][0])
+
+    with session_factory() as db:
+        answer = answer_repo.get_by_task_id(db, seeded["task_ids"][0])
+        assert answer is not None
+        # 非法 provider sentiment 不落入 geo_answer.provider_sentiment
+        assert answer.provider_sentiment is None
+        brand_results = (
+            db.query(AnswerBrandResult)
+            .filter(AnswerBrandResult.answer_id == answer.id)
+            .all()
+        )
+        sentiment_by_brand = {result.brand_id: result.sentiment for result in brand_results}
+        # 目标品牌 brand_result.sentiment 也不写入
+        assert sentiment_by_brand[seeded["target_brand_id"]] is None
+        assert sentiment_by_brand[seeded["competitor_brand_id"]] is None
 
 
 @respx.mock

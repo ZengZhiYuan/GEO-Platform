@@ -32,6 +32,10 @@ class PlatformAnswer:
     latency_ms: int
     provider_request_id: str | None
     raw_response: dict[str, Any] | None = None
+    # 对话原文截图 URL（模力指数 data.pageScreenshot）
+    page_screenshot_url: str | None = None
+    # provider 返回的整体情感（仅 positive/negative/neutral）
+    provider_sentiment: str | None = None
 
 
 @dataclass(frozen=True)

@@ -67,7 +67,7 @@ def test_get_agent_executions(client, analyzed_run):
     assert body["code"] == 0
     assert body["data"]["total"] >= 1
     assert any(
-        item["agent_code"] == "classify_sentiment"
+        item["agent_code"] == "classify_recommendation"
         for item in body["data"]["items"]
     )
 
