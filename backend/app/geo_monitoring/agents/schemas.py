@@ -95,7 +95,6 @@ VALID_AI_QUESTION_PROMPT_TYPES = frozenset(
 class AiGeneratedQuestionLLMItem(BaseModel):
     prompt_text: str = Field(min_length=1, max_length=500)
     prompt_type: str = Field(min_length=1, max_length=64)
-    core_keyword: str | None = Field(default=None, max_length=100)
 
     @field_validator("prompt_type")
     @classmethod
@@ -106,8 +105,13 @@ class AiGeneratedQuestionLLMItem(BaseModel):
         return normalized
 
 
+class AiQuestionsGroupLLMItem(BaseModel):
+    core_keyword: str = Field(min_length=1, max_length=100)
+    questions: list[AiGeneratedQuestionLLMItem] = Field(default_factory=list, max_length=20)
+
+
 class AiQuestionsLLMOutput(BaseModel):
-    questions: list[AiGeneratedQuestionLLMItem] = Field(default_factory=list, max_length=50)
+    groups: list[AiQuestionsGroupLLMItem] = Field(default_factory=list, max_length=10)
 
 
 class EvaluationTagLLMItem(BaseModel):

@@ -98,7 +98,7 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
     ),
     "generate_questions": PromptTemplate(
         key="generate_questions",
-        version="1.2.0",
+        version="1.3.0",
         system=(
             "你是 AI 应用监测配置助手。根据品牌、行业、区域、竞品与问题词库模板参考，"
             "生成用于 AI 平台监测的真实用户自然提问候选。"
@@ -113,21 +113,23 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "是否使用模板参考：{is_use_model}\n"
             "模板参考（来自 geo_prompt_library，按核心词分组各选 1 条）：\n"
             "{reference_templates}\n"
-            "数量上限：{limit}\n\n"
-            "输出字段：questions（数组，每项含 prompt_text、prompt_type、"
-            "core_keyword 可为 null）。prompt_type 只能是 "
+            "每个核心词的问题数量上限：{limit}\n\n"
+            "输出字段：groups（数组，每项含 core_keyword、questions（数组，"
+            "每项含 prompt_text、prompt_type））。prompt_type 只能是 "
             "brand_sentiment|brand_info|category_sentiment|"
             "competitor_comparison|category_recommendation 之一。\n"
             "生成规则：\n"
-            "1. 若提供了模板参考，请参考模板问题的提问意图、句式和关注点，"
-            "围绕相同核心词生成语义相似但不照搬原文的问题。\n"
-            "2. 核心词是问题归类标签；基于某条模板参考生成时，"
-            "core_keyword 字段尽量沿用该参考行的核心词。"
+            "1. 若提供了模板参考，每个 group 对应参考中的一个核心词，"
+            "围绕该核心词生成 {limit} 条语义相似但不照搬原文的问题；"
+            "groups 数量与参考的核心词数量一致，不得编造参考中不存在的核心词。\n"
+            "2. 若未提供模板参考，按你归纳的核心词分组，每个 group 生成 {limit} 条问题。\n"
+            "3. 核心词是问题归类标签；基于某条模板参考生成时，"
+            "core_keyword 字段沿用该参考行的核心词。"
             "不要为了覆盖核心词而把核心词原样、生硬地塞进 prompt_text。\n"
-            "3. prompt_text 要像真实用户在 AI 应用中的简短自然提问，"
+            "4. prompt_text 要像真实用户在 AI 应用中的简短自然提问，"
             "只表达一个清晰意图，语句必须通顺；prompt_text 中不要出现 "
             "core_keyword、prompt_type、核心词等字段名或标签说明。\n"
-            "4. 请结合当前品牌、区域与竞品替换模板中的对象，"
+            "5. 请结合当前品牌、区域与竞品替换模板中的对象，"
             "不要照搬模板中的其他品牌名；仅在自然需要时写入品牌名、区域或竞品。"
         ),
     ),
