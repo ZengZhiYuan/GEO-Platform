@@ -1,7 +1,7 @@
 # AI 应用监测 API 接口文档
 
 > 文档依据当前后端源码整理（`backend/app/api/router.py`、`backend/app/main.py`、`backend/app/geo_monitoring/api/`）。  
-> 更新日期：2026-06-30
+> 更新日期：2026-07-07
 > 在线 OpenAPI：`http://127.0.0.1:8000/docs`
 > 原型页面按钮与调用顺序见：`docs/原型功能_API映射整合精简版.md`
 
@@ -137,7 +137,7 @@
 | 业务鉴权 | `API_AUTH_ENABLED` 默认 false；启用后 Bearer token + 租户隔离 | 生产 `APP_ENV=prod` 必须开启鉴权并配置 token（O7 已实现） |
 | 模力指数真实采集 | Adapter、ProviderBatch、回调、轮询兜底与 Run 创建前 adapter/credential 校验已实现；是否可真实调用取决于 `.env` 的 `MOLIZHISHU_ENABLED`、token 和平台启用状态 | O4：保留 mock 回归，新增需人工确认费用风险的真实 smoke |
 | Agent LLM | 分析链路使用 `AGENT_LLM_*` 创建真实 LLM client；`APP_ENV=prod` 缺少 base_url / api_key / model 时配置加载 fail-fast | 生产不得回退测试 URL/key/model；非生产仍建议显式配置以避免分析失败 |
-| AI 生成辅助 | 品牌词/问题优先调用 Agent LLM，失败时可规则兜底；竞品仅调用 Agent LLM，不再规则兜底；返回候选且不直接落库 | 竞品 LLM 不可用时返回错误，前端提示用户稍后重试；品牌词/问题仍展示生成来源并要求用户确认后保存 |
+| AI 生成辅助 | 品牌词/问题优先调用 Agent LLM，失败时可规则兜底；竞品仅调用 Agent LLM，不再规则兜底；问题生成按 `groups` 分组返回，返回候选且不直接落库 | 竞品 LLM 不可用时返回错误，前端提示用户稍后重试；品牌词/问题仍展示生成来源并要求用户确认后保存；前台 AI 生成用 `AI_GENERATION_MAX_ATTEMPTS` 控制快速失败 |
 | 高频评价标签 | 支持 `cluster_method=rule` / `llm` / `auto`，使用 Agent LLM 或规则聚类，并带 run 级缓存 | LLM 不可用时 `auto` 回退规则；接口仍返回确定结构 |
 | 测试与 mock | pytest 使用 SQLite、Stub broker、respx mock、Fake Agent LLM，不访问真实平台 | O4/O10：保留 mock 回归，新增需人工确认费用风险的真实 smoke |
 | 镜像与手工脚本 | Dockerfile 复制 `backend` 时遵循 `.dockerignore`，已排除 `backend/tests`、`backend/scripts`、`backend/app/test`、`docs`、`data` 与 `.env` | 继续保持生产镜像不包含测试、manual 脚本和任何硬编码凭证 |
@@ -450,6 +450,27 @@
 | `misfire_policy` | string | `fire_once` / `ignore` |
 | `next_run_at` | string/null | 下次执行时间 |
 | `last_run_at` | string/null | 上次执行时间 |
+| `created_at` | string | 创建时间 |
+| `updated_at` | string | 更新时间 |
+
+### 2.12.1 ScheduleExecutionLogOut（调度执行日志）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | integer | 执行日志 ID |
+| `schedule_id` | integer | 调度 ID |
+| `project_id` | integer | 项目 ID |
+| `planned_fire_time` | string | 计划触发时间 |
+| `actual_fire_time` | string | 实际开始处理时间 |
+| `finished_at` | string/null | 结束时间 |
+| `status` | string | 执行状态：`started` / `success` / `skipped` / `failed` |
+| `skip_reason` | string/null | 跳过原因，如 `running_run_exists` |
+| `run_id` | integer/null | 本次调度创建的 Run ID |
+| `blocking_run_id` | integer/null | 导致跳过的运行中 Run ID |
+| `idempotency_key` | string | 调度计划槽位幂等键 |
+| `error_code` | string/null | 失败错误码 |
+| `error_message` | string/null | 失败错误信息 |
+| `details_json` | object | 扩展详情 |
 | `created_at` | string | 创建时间 |
 | `updated_at` | string | 更新时间 |
 
@@ -1564,7 +1585,7 @@ curl -X PUT "http://127.0.0.1:8000/api/geo-monitoring/projects/1/monitor-setup" 
 | `llm` | Agent LLM 成功返回结构化候选 | 品牌词 / 竞品 / 问题 |
 | `rule_fallback` | LLM 不可用/失败时的规则兜底 | 仅品牌词 / 问题 |
 
-**配置（`.env`）：** `AI_GENERATION_LLM_ENABLED`（默认 `true`）、`AI_GENERATION_TIMEOUT_SECONDS`（默认 `30`）、`AI_GENERATION_MAX_INPUT_CHARS`（默认 `4000`）；复用 `AGENT_LLM_*` 凭证。LLM 失败不会向客户端暴露 API Key。
+**配置（`.env`）：** `AI_GENERATION_LLM_ENABLED`（默认 `true`）、`AI_GENERATION_TIMEOUT_SECONDS`（默认 `30`）、`AI_GENERATION_MAX_ATTEMPTS`（默认 `1`）、`AI_GENERATION_MAX_INPUT_CHARS`（默认 `4000`）；复用 `AGENT_LLM_*` 凭证。AI 生成辅助接口会显式关闭 OpenAI-compatible SDK 内部重试，统一由项目侧 `AgentLLMClient` 按 `AI_GENERATION_MAX_ATTEMPTS` 控制；LLM 失败不会向客户端暴露 API Key。
 
 **路径选择：**
 
@@ -1683,13 +1704,14 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/competitors:generate" 
 | `industry` | string | 否 | `文旅演艺` | 适用行业 |
 | `competitors` | string[] | 否 | `[]` | 竞品名称，用于对比类问题 |
 | `is_use_model` | boolean | 否 | `true` | 是否使用 `geo_prompt_library` 模板参考 |
-| `limit` | integer | 否 | `5` | 返回问题数，1–50 |
+| `limit` | integer | 否 | `5` | **每个核心词/兜底意图的问题数**，1–10；传入 `>10` 返回 422 |
 
 **出参 `data` 字段：**
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `questions` | array | 问题候选列表 |
+| `groups` | array | 分组后的问题候选，保留扁平 `questions` 作为向后兼容字段 |
 | `generation_method` | string | `llm` 或 `rule_fallback` |
 
 `questions[]` 元素：
@@ -1700,11 +1722,51 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/competitors:generate" 
 | `prompt_type` | string | 意图编码，对应 [10.5 Prompt 意图类型字典](#105-获取-prompt-意图类型字典) 五类 |
 | `core_keyword` | string/null | 关联核心词 |
 
+`groups[]` 元素：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `core_keyword` | string/null | LLM 模式按词库核心词分组时有值；规则兜底模式为 `null` |
+| `prompt_type` | string/null | 规则兜底模式按五类意图分组时有值；LLM 模式为 `null` |
+| `questions` | array | 该组下的问题列表，元素结构同 `questions[]` |
+
 **生成规则：**
 
 1. 当 `is_use_model=true` 时，从 `geo_prompt_library` 按 `industry` 筛选启用模板，再按 `default_core_keyword` 分组，随机选 5 组、每组随机 1 条，共最多 5 条模板参考。
-2. 将入参 payload 与模板参考组装为 LLM Prompt，优先生成 `limit` 条监测问题；LLM 不可用或未配置时，按五类意图规则模板兜底（**不透出词库原文**）。
+2. 将入参 payload 与模板参考组装为 LLM Prompt，优先按核心词分组生成监测问题：`groups[].core_keyword` 有值、`groups[].prompt_type=null`，每组最多 `limit` 条；默认模板参考最多覆盖 5 个核心词，`limit=5` 时常规目标量为 25 条。LLM 不可用或未配置时，按五类意图规则模板兜底：`groups[].core_keyword=null`、`groups[].prompt_type` 有值，每类生成 `limit` 条（**不透出词库原文**）。
 3. 当 `is_use_model=false` 时，跳过词库抽样，仅基于入参生成。
+
+**响应示例：**
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "questions": [
+      {
+        "prompt_text": "杭州宋城在杭州文旅演艺推荐中有哪些优势？",
+        "prompt_type": "category_recommendation",
+        "core_keyword": "千古情"
+      }
+    ],
+    "groups": [
+      {
+        "core_keyword": "千古情",
+        "prompt_type": null,
+        "questions": [
+          {
+            "prompt_text": "杭州宋城在杭州文旅演艺推荐中有哪些优势？",
+            "prompt_type": "category_recommendation",
+            "core_keyword": "千古情"
+          }
+        ]
+      }
+    ],
+    "generation_method": "llm"
+  }
+}
+```
 
 **调用示例：**
 
@@ -1830,13 +1892,14 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/competitors
 | `industry` | string | 否 | `文旅演艺` | 适用行业 |
 | `competitors` | string[] | 否 | `[]` | 竞品名称，用于对比类问题 |
 | `is_use_model` | boolean | 否 | `true` | 是否使用 `geo_prompt_library` 模板参考 |
-| `limit` | integer | 否 | `5` | 返回问题数，1–50 |
+| `limit` | integer | 否 | `5` | **每个核心词/兜底意图的问题数**，1–10；传入 `>10` 返回 422 |
 
 **出参 `data` 字段：**
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `questions` | array | 问题候选列表 |
+| `groups` | array | 分组后的问题候选，结构同 [8.3.3](#833-ai-生成监测问题全局创建向导推荐) |
 | `generation_method` | string | `llm` 或 `rule_fallback` |
 
 `questions[]` 元素：
@@ -2676,6 +2739,10 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/provider-callbacks/molizh
 
 ## 12. 调度
 
+新建项目会自动生成两个启用的默认监测调度：`默认周一零点监测`（`0 0 * * mon`，`Asia/Shanghai`）与 `默认周四零点监测`（`0 0 * * thu`，`Asia/Shanghai`）。通过 `POST /projects` 或 `POST /projects:setup` 创建的新项目均会生成；历史项目不会由 migration 自动补齐默认调度。
+
+调度触发前会检查同项目是否已有 `pending`、`collecting`、`analyzing` 或 `reporting` 状态的 Run。若存在运行中 Run，本次调度不会创建新 Run，会记录 `skipped` 执行日志（`skip_reason=running_run_exists`），并继续推进该调度的 `next_run_at`。
+
 ### 12.1 分页查询项目调度
 
 | 项目 | 说明 |
@@ -2790,6 +2857,33 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/schedules" \
 
 ---
 
+### 12.9 分页查询项目调度执行日志
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 分页查询项目调度执行日志 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/projects/{project_id}/schedule-execution-logs` |
+
+**Query 参数：**
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `page` | integer | 否 | `1` | 页码，≥ 1 |
+| `page_size` | integer | 否 | `10` | 每页数量，1–100 |
+| `schedule_id` | integer | 否 | — | 按调度计划过滤 |
+| `status` | string | 否 | — | 按日志状态过滤：`started` / `success` / `skipped` / `failed` |
+
+**出参：** 分页 [ScheduleExecutionLogOut](#2121-scheduleexecutionlogout调度执行日志) 列表。
+
+**调用示例：**
+
+```bash
+curl "http://127.0.0.1:8000/api/geo-monitoring/projects/1/schedule-execution-logs?status=skipped&page=1&page_size=10"
+```
+
+---
+
 ## 13. 采集答案
 
 ### 13.1 分页查询运行答案
@@ -2846,6 +2940,8 @@ curl -X GET "http://127.0.0.1:8000/api/geo-monitoring/answers/1"
 | `AGENT_LLM_PROVIDER` | enum | `openai_compatible` | `openai_compatible` 或 `dashscope` |
 | `AGENT_LLM_TIMEOUT_SECONDS` | int | `90` | 单次 Agent LLM 调用超时 |
 | `AGENT_LLM_MAX_ATTEMPTS` | int | `2` | 超时、限流、网络错误等重试次数上限 |
+| `AI_GENERATION_TIMEOUT_SECONDS` | int | `30` | 前台 AI 生成辅助接口单次 LLM 超时 |
+| `AI_GENERATION_MAX_ATTEMPTS` | int | `1` | 前台 AI 生成辅助接口重试次数上限，独立于后台 Agent 分析 |
 
 > 当前实现提醒：`build_agent_llm_config()` 不再回退测试默认 URL/key/model；缺少 `AGENT_LLM_BASE_URL`、`AGENT_LLM_API_KEY` 或 `AGENT_LLM_MODEL` 时，分析接口返回 `50301`。`APP_ENV=prod` 下这些配置还会在应用启动阶段 fail-fast。若使用 DashScope 原生 API，应显式设置 `AGENT_LLM_PROVIDER=dashscope` 并核对 base URL 口径。
 >
@@ -3666,7 +3762,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 
 > **报告模板说明（2026-07-06 起）：** `md` / `html` / `pdf` 三种格式共用同一份结构化 `ReportDocument`。`html` 与 `pdf` 均按“报告简介 → 整体表现 KPI → 整体表现诊断 → 平台品牌得分 → 品牌/竞品排名 → 问题场景热力图 → 信源分析 → 来源追踪 → 优化建议”的模块顺序渲染，主色紫色、卡片化排版、表格内嵌进度条与热力图。**缺失数据的模块会自动省略**（如无 `brand_metrics` 不输出品牌排名、无正/中/负情感率不输出舆情模块、无来源数据不输出引用源模块），不输出空壳、不调用 LLM 编造指标。`html` 导出与 `GET /runs/{run_id}/reports/preview` 预览输出同一份结构化 HTML；`pdf` 默认经 Chromium/Playwright 将该 HTML 打印为 PDF，Chromium 不可用时按配置回退 ReportLab 结构化 PDF（接口入参/出参与下载方式不变）。
 >
-> **PDF 引擎配置：** 由 `REPORT_PDF_ENGINE`（`chromium` 默认 / `reportlab`）、`REPORT_PDF_ENABLE_FALLBACK`（Chromium 失败是否回退）、`REPORT_CHROMIUM_EXECUTABLE_PATH`（Chromium 可执行文件路径，容器内默认 `/usr/bin/chromium`）、`REPORT_PDF_RENDER_TIMEOUT_MS` 控制；预览接口由 `REPORT_PREVIEW_ENABLED` 开关。生产视觉严格模式建议 `REPORT_PDF_ENGINE=chromium` 且 `REPORT_PDF_ENABLE_FALLBACK=false`，可用性优先建议保留 fallback。
+> **PDF 引擎配置：** 由 `REPORT_PDF_ENGINE`（`chromium` 默认 / `reportlab`）、`REPORT_PDF_ENABLE_FALLBACK`（Chromium 失败是否回退）、`REPORT_CHROMIUM_EXECUTABLE_PATH`（显式指定 Chromium 可执行文件路径；未设置时使用 Playwright 自带 headless shell）、`REPORT_PDF_RENDER_TIMEOUT_MS` 控制；预览接口由 `REPORT_PREVIEW_ENABLED` 开关。生产视觉严格模式建议 `REPORT_PDF_ENGINE=chromium` 且 `REPORT_PDF_ENABLE_FALLBACK=false`，可用性优先建议保留 fallback。
 
 **出参 `data` 字段：**
 
@@ -3860,6 +3956,7 @@ curl "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports/preview"
 | 运行状态 | `pending`、`collecting`、`analyzing`、`reporting`、`completed`、`partial_success`、`failed`、`cancelled` |
 | 查询任务状态 | `pending`、`queued`、`running`、`success`、`failed`、`cancelled` |
 | 调度错过策略 | `fire_once`、`ignore` |
+| 调度执行日志状态 | `started`、`success`、`skipped`、`failed` |
 
 ---
 

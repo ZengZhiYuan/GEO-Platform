@@ -1,6 +1,6 @@
 # 原型功能 API 映射调用手册
 
-> 更新日期：2026-06-30
+> 更新日期：2026-07-07
 > 本文定位：说明原型 6 个页面中每个入口、按钮、筛选和弹窗应该调用哪些后端接口，以及推荐调用顺序。
 > 互补文档：接口字段、入参、出参、错误码以 `docs/API接口文档.md` 为准；采集生命周期以 `docs/采集任务生命周期说明.md` 为准；自动化联调入口见 `backend/scripts/run_api_full_test.py` 与 `backend/scripts/run_e2e_pipeline_test.py`。
 
@@ -9,7 +9,7 @@
 原型图中展示的核心功能已经基本具备后端接口支撑：
 
 - 项目管理：首页直接展示所有项目；`GET /projects/overview` 已聚合品牌词/竞品/平台端图标/状态标签/更新时间，并支撑进入监测详情、编辑配置、暂停/恢复、删除前检查等动作。
-- 创建监测项目：向导草稿、平台端字典、Prompt 类型字典、AI 生成品牌词/竞品/问题、一步创建与完整配置保存均已覆盖。
+- 创建监测项目：向导草稿、平台端字典、Prompt 类型字典、AI 生成品牌词/竞品/问题、一步创建与完整配置保存均已覆盖；AI 生成监测问题返回扁平 `questions` 与分组 `groups`，前端可按核心词/意图分组展示候选。
 - 数据大盘：页面级总览、平台/时间筛选、趋势、竞品/信源/问题预览、报告生成下载均已覆盖。
 - 竞品分析：页面级聚合、行业基准、品牌维度趋势快照查询均已覆盖。
 - AI 对话记录：按问题聚合、问题下多平台回答详情、高频评价标签、CSV 导出均已覆盖。
@@ -24,6 +24,7 @@
 - `/projects/{project_id}/competitor-analysis` 的 `trends` 字段仍是空数组占位；竞品趋势图应直接调用 `/projects/{project_id}/trends`，并传 `brand_id`（多竞品对比可用 `brand_ids=1&brand_ids=2`）。
 - `GET /projects/{project_id}/trends` 支持两种平台范围：默认 `platform_scope=per_platform`（可按单个 `platform_code` 过滤，或分平台分别请求画多条线）；`platform_scope=overall` 由后端按分子/分母加权聚合所有平台为一条整体趋势序列，前端无需再分平台请求（overall 与 `platform_code` 互斥）。多品牌趋势对比用 `brand_ids` 一次返回多条品牌线；`brand_id` 与 `brand_ids` 互斥。
 - AI 生成提供无 `project_id` 的全局路径 `/ai/*:generate`，**创建向导中途 AI 生成应优先使用该路径**，无需先 `POST /projects`；项目域路径 `/projects/{project_id}/ai/*:generate` 保留供已创建项目的编辑配置场景。
+- 新建项目默认生成周一/周四 00:00 两个启用调度；若调度触发时同项目已有运行中 Run，后端会跳过本次触发并写入调度执行日志，前端可在后续设置页展示。
 
 ## 2. 全局页面初始化
 
@@ -176,7 +177,7 @@
 | --- | --- |
 | 回填问题列表和意图分类 | `GET /projects/{project_id}/monitor-setup` + `GET /prompt-types` |
 | 从模板添加问题 | `GET /prompt-library` 获取模板，前端加入草稿；模板中的 `{brand_name}` 在保存 `library_prompt_code` 时由后端渲染为目标品牌名 |
-| AI 重新生成问题 | `POST /projects/{project_id}/ai/questions:generate`，返回候选后加入草稿 |
+| AI 重新生成问题 | `POST /projects/{project_id}/ai/questions:generate`，返回 `groups` 与扁平 `questions`；前端优先按 `groups` 展示，用户选择后加入草稿 |
 | 手动新增/编辑/删除问题 | 前端先改本地草稿 |
 | 保存并启用新问题集 | `PUT /projects/{project_id}/monitor-setup`，传 `activate_prompt_set=true` |
 
@@ -242,9 +243,9 @@
 | --- | --- |
 | AI 生成品牌词 | `POST /ai/brand-words:generate`（推荐）或 `POST /projects/{project_id}/ai/brand-words:generate`（已创建项目） → 用户选择候选 → 写入草稿 `brand.brand_words` |
 | AI 生成竞品 | `POST /ai/competitors:generate`（推荐）或 `POST /projects/{project_id}/ai/competitors:generate` → 用户选择候选 → 写入草稿 `competitors[]` |
-| AI 生成监测问题 | `POST /ai/questions:generate`（推荐）或 `POST /projects/{project_id}/ai/questions:generate` → 用户选择候选 → 写入草稿 `ai_questions[]` |
+| AI 生成监测问题 | `POST /ai/questions:generate`（推荐）或 `POST /projects/{project_id}/ai/questions:generate` → 按 `groups` 展示核心词/意图分组候选，用户选择后写入草稿 `ai_questions[]` |
 
-生成接口只返回候选，不落库。真正保存发生在 `PUT /monitor-setup` 或 `POST /projects:setup`。
+生成接口只返回候选，不落库。真正保存发生在 `PUT /monitor-setup` 或 `POST /projects:setup`。监测问题生成的 `limit` 表示每个核心词/兜底意图的问题数，范围 1–10；扁平 `questions` 字段保留用于兼容旧前端。
 
 ### 5.4 完成创建按钮
 
@@ -357,7 +358,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 报告下载是文件流，不是统一 JSON；预览接口返回 `text/html; charset=utf-8`，可直接用浏览器或 iframe 嵌入展示，复用同一份结构化报告样式。
 
-> **报告模板（2026-07-06 起）：** `md` / `html` / `pdf` 共用同一份结构化 `ReportDocument`，覆盖报告简介、整体表现 KPI、整体表现诊断、平台品牌得分、品牌/竞品排名、问题场景 × 平台热力图、信源分析、来源追踪、优化建议等模块；视觉风格对齐示例 PDF（浅灰/白底、紫色主色、卡片化、表格进度条）。**缺失数据的模块会自动省略**（无品牌指标、无情感率、无来源数据时分别跳过对应模块），不输出空壳、不用 LLM 编造指标。`html` 导出与预览接口输出同一份结构化 HTML；`pdf` 默认经 Chromium 将该 HTML 打印为 PDF，Chromium 不可用时按 `REPORT_PDF_ENABLE_FALLBACK` 回退 ReportLab 结构化 PDF（由 `REPORT_PDF_ENGINE` / `REPORT_CHROMIUM_EXECUTABLE_PATH` / `REPORT_PDF_RENDER_TIMEOUT_MS` 控制；预览接口由 `REPORT_PREVIEW_ENABLED` 开关）。HTML 模板不引用外部 CDN/远程字体/远程 JS，动态文本全部转义。
+> **报告模板（2026-07-06 起）：** `md` / `html` / `pdf` 共用同一份结构化 `ReportDocument`，覆盖报告简介、整体表现 KPI、整体表现诊断、平台品牌得分、品牌/竞品排名、问题场景 × 平台热力图、信源分析、来源追踪、优化建议等模块；视觉风格对齐示例 PDF（浅灰/白底、紫色主色、卡片化、表格进度条）。**缺失数据的模块会自动省略**（无品牌指标、无情感率、无来源数据时分别跳过对应模块），不输出空壳、不用 LLM 编造指标。`html` 导出与预览接口输出同一份结构化 HTML；`pdf` 默认经 Chromium/Playwright 将该 HTML 打印为 PDF，未显式配置 `REPORT_CHROMIUM_EXECUTABLE_PATH` 时使用 Playwright 自带 headless shell，Chromium 不可用时按 `REPORT_PDF_ENABLE_FALLBACK` 回退 ReportLab 结构化 PDF（由 `REPORT_PDF_ENGINE` / `REPORT_CHROMIUM_EXECUTABLE_PATH` / `REPORT_PDF_RENDER_TIMEOUT_MS` 控制；预览接口由 `REPORT_PREVIEW_ENABLED` 开关）。HTML 模板不引用外部 CDN/远程字体/远程 JS，动态文本全部转义。
 
 ### 6.9 立即监测 / 重新运行按钮
 
@@ -599,6 +600,8 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 原型 6 页没有单独调度配置页，但后端已具备调度接口，可用于后续设置页。
 
+新建项目会自动生成两个启用的默认调度：`默认周一零点监测`（`0 0 * * mon`）和 `默认周四零点监测`（`0 0 * * thu`），时区均为 `Asia/Shanghai`。历史项目不会自动补齐默认调度。
+
 | 功能 | 接口 |
 | --- | --- |
 | 查询项目调度 | `GET /projects/{project_id}/schedules` |
@@ -609,6 +612,9 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 | 启用调度 | `POST /schedules/{schedule_id}/enable` |
 | 停用调度 | `POST /schedules/{schedule_id}/disable` |
 | 立即触发调度 | `POST /schedules/{schedule_id}/trigger` |
+| 查询调度执行日志 | `GET /projects/{project_id}/schedule-execution-logs`，支持 `schedule_id`、`status` 过滤 |
+
+调度触发前后端会检查同项目是否已有 `pending`、`collecting`、`analyzing` 或 `reporting` 状态的 Run。若存在运行中 Run，本次调度不创建新 Run，而是写入 `skipped` 执行日志（`skip_reason=running_run_exists`）并推进 `next_run_at`。
 
 ## 12. 推荐前端调用原则
 
