@@ -155,11 +155,16 @@ def test_questions_generate_songcheng_example(client, project_id):
     ).json()
     assert response["code"] == 0
     questions = response["data"]["questions"]
-    assert len(questions) == 5
+    groups = response["data"]["groups"]
+    assert response["data"]["generation_method"] == "rule_fallback"
+    assert len(questions) == 25
+    assert len(groups) == 5
+    assert {g["prompt_type"] for g in groups} == _VALID_QUESTION_PROMPT_TYPES
+    assert all(g["core_keyword"] is None for g in groups)
+    assert [len(g["questions"]) for g in groups] == [5, 5, 5, 5, 5]
     prompt_types = {item["prompt_type"] for item in questions}
     assert prompt_types == _VALID_QUESTION_PROMPT_TYPES
     for item in questions:
-        assert item["prompt_type"] in _VALID_QUESTION_PROMPT_TYPES
         for marker in _LIBRARY_OTHER_BRAND_MARKERS:
             assert marker not in item["prompt_text"]
     assert any("杭州宋城" in item["prompt_text"] for item in questions)
@@ -179,6 +184,8 @@ def test_questions_rule_fallback_with_is_use_model_true(client, project_id):
     ).json()
     assert response["code"] == 0
     assert response["data"]["generation_method"] == "rule_fallback"
+    assert len(response["data"]["questions"]) == 25
+    assert len(response["data"]["groups"]) == 5
     for item in response["data"]["questions"]:
         assert item["prompt_type"] in _VALID_QUESTION_PROMPT_TYPES
         for marker in _LIBRARY_OTHER_BRAND_MARKERS:
@@ -196,7 +203,8 @@ def test_questions_generate_limit_greater_than_five(client, project_id):
         },
     ).json()
     assert response["code"] == 0
-    assert len(response["data"]["questions"]) == 7
+    assert len(response["data"]["questions"]) == 35
+    assert len(response["data"]["groups"]) == 5
     for item in response["data"]["questions"]:
         assert item["prompt_type"] in _VALID_QUESTION_PROMPT_TYPES
 
@@ -211,7 +219,8 @@ def test_questions_generate_respects_limit(client, project_id):
         },
     ).json()
     assert response["code"] == 0
-    assert len(response["data"]["questions"]) == 3
+    assert len(response["data"]["questions"]) == 15
+    assert [len(g["questions"]) for g in response["data"]["groups"]] == [3, 3, 3, 3, 3]
 
 
 def test_questions_generate_schema_defaults():
@@ -232,8 +241,9 @@ def test_questions_generate_without_template_when_is_use_model_false(client, pro
         },
     ).json()
     assert response["code"] == 0
-    prompt_types = {item["prompt_type"] for item in response["data"]["questions"]}
-    assert prompt_types == {
+    groups = response["data"]["groups"]
+    assert len(groups) == 5
+    assert {g["prompt_type"] for g in groups} == {
         "brand_sentiment",
         "brand_info",
         "category_sentiment",
@@ -389,7 +399,8 @@ def test_global_questions_generate_without_project_id(client):
         },
     ).json()
     assert response["code"] == 0
-    assert len(response["data"]["questions"]) == 5
+    assert len(response["data"]["questions"]) == 25
+    assert len(response["data"]["groups"]) == 5
 
 
 @pytest.mark.parametrize("path", _GLOBAL_AI_V1_PATHS)

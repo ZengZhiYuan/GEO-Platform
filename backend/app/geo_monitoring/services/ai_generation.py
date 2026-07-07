@@ -423,23 +423,33 @@ def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, An
     industry = _resolve_industry(payload)
     competitor = _resolve_competitor(payload)
 
-    questions: list[dict[str, Any]] = []
-    for index in range(payload.limit):
-        prompt_type, template = _QUESTION_TEMPLATES[index % len(_QUESTION_TEMPLATES)]
-        prompt_text = template.format(
-            brand=brand_name,
-            topic=topic,
-            category=industry,
-            competitor=competitor,
-        )
-        questions.append(
-            AiGeneratedQuestionOut(
+    groups: list[dict[str, Any]] = []
+    flat_questions: list[dict[str, Any]] = []
+    for prompt_type, template in _QUESTION_TEMPLATES:
+        group_questions: list[dict[str, Any]] = []
+        core_keyword = _resolve_core_keyword(payload, prompt_type)
+        for _ in range(payload.limit):
+            prompt_text = template.format(
+                brand=brand_name,
+                topic=topic,
+                category=industry,
+                competitor=competitor,
+            )
+            dumped = AiGeneratedQuestionOut(
                 prompt_text=prompt_text,
                 prompt_type=prompt_type,
-                core_keyword=_resolve_core_keyword(payload, prompt_type),
+                core_keyword=core_keyword,
+            ).model_dump(mode="json")
+            group_questions.append(dumped)
+            flat_questions.append(dumped)
+        groups.append(
+            AiQuestionGroupOut(
+                core_keyword=None,
+                prompt_type=prompt_type,
+                questions=group_questions,
             ).model_dump(mode="json")
         )
-    return {"questions": questions}
+    return {"questions": flat_questions, "groups": groups}
 
 
 def _normalize_llm_question_groups(
