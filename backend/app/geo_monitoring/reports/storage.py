@@ -144,7 +144,16 @@ def write_report_file(
     # 先写临时文件再原子替换，避免生成不完整报告
     temp_path = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
     try:
-        temp_path.write_bytes(content)
+        try:
+            temp_path.write_bytes(content)
+        except PermissionError as exc:
+            # 报告存储目录（多为容器内挂载卷）无写权限时给出可读错误信息，
+            # 仍以 PermissionError 抛出（不吞异常），由上层 generate_report_content
+            # 将报告标记为 failed；这里不改写目录权限，权限修复交给容器 entrypoint。
+            raise PermissionError(
+                f"无法写入报告存储目录 REPORT_STORAGE_DIR={storage.root}："
+                f"当前进程对该目录无写权限，请检查容器挂载卷属主/权限或 entrypoint 权限初始化。"
+            ) from exc
         os.replace(temp_path, target)
     finally:
         if temp_path.exists():

@@ -58,6 +58,12 @@ TTC file "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc": postscript ou
 - `ENV` 新增 `HOME=/home/appuser`、`XDG_CACHE_HOME=/tmp/.cache`、`XDG_CONFIG_HOME=/tmp/.config`；
 - appuser `--home-dir` 改为 `/home/appuser`，并预建 + `chown`
   `/home/appuser`、`/tmp/.cache`、`/tmp/.config`；`/app/backend/data/reports` 维持既有创建与授权。
+- **Chromium 主路径切换为 Playwright 自带 headless shell**（容器 smoke 实证驱动）：
+  移除 `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` 与 `REPORT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium` 覆盖，
+  新增 `RUN playwright install chromium-headless-shell && chown -R appuser:appuser /tmp/.cache`。
+  原因见下方「上线门禁」——系统 chromium 150 在部分 Docker 内核启动即 SIGTRAP，而 Playwright headless shell
+  在同环境可正常启动；`render_pdf_from_html` 在 `executable_path=None` 时自动使用该自带浏览器。
+  保留系统 `chromium` apt 包仅为提供共享库（libnss3 等），镜像增量约 +116MB（仅 headless shell + ffmpeg）。
 
 ### `backend/tests/geo_monitoring/reports/test_html_to_pdf_smoke.py`（容器 smoke 有效性修复）
 
@@ -113,41 +119,75 @@ backend\.venv\Scripts\python.exe -m pytest -v backend\tests\geo_monitoring\repor
 
 ## 上线门禁（容器 Chromium smoke，必须通过）
 
-> 本次原始故障为容器运行时崩溃，单元测试无法等价覆盖。上线/合并前**必须**在目标 Linux 镜像内执行真实
+> 本次原始故障为容器运行时崩溃，单元测试无法等价覆盖。上线/合并前**必须**在目标镜像内执行真实
 > Chromium PDF smoke，至少覆盖一次 `formats=["pdf"]` 的报告生成与下载。未通过不得发布。
 
-前置：宿主机 Docker daemon 可用、目标 apt 源可安装 `fonts-wqy-microhei`。
+### 已执行的容器 smoke 实证（Docker Desktop / WSL2，x86_64）
+
+镜像 `geo-platform:pdf-smoke` 由当前 Dockerfile 构建成功（`fonts-wqy-microhei` 可安装、chromium 150、
+gosu/runuser 降权链路正常）。实证结论：
+
+1. **系统 `/usr/bin/chromium`（Debian trixie 150）在 Docker Desktop/WSL2 内启动即崩**：
+   `BrowserType.launch: Target page, context or browser has been closed` → `signal=SIGTRAP`（退出码 133），
+   与原始故障完全一致。**直接执行 chromium（不经 Playwright）同样 SIGTRAP**，证明与 PDF 代码无关。
+   已逐一排除并**均无效**：本次新增的 `--disable-gpu`/`--disable-crash-reporter`/`HOME`/`XDG_*`、
+   `--security-opt seccomp=unconfined`、`--cap-add=SYS_PTRACE`、`--ipc=host`、`--single-process --no-zygote`、
+   `--security-opt systempaths=unconfined`。根因是系统 chromium 150 二进制与该 Docker 内核不兼容，
+   非任何 launch 参数可修。
+2. **Playwright 自带 headless shell（149）在同一容器内可正常启动**（`PW_BUNDLED_LAUNCH_OK`），
+   即不设 `REPORT_CHROMIUM_EXECUTABLE_PATH`、由 Playwright 使用自带浏览器时 chromium 路径可用。
+3. **ReportLab fallback 在容器内产出合法中文 PDF**（原始双重失败的真正修复点）：强制 `REPORT_PDF_ENGINE=reportlab`
+   后 `register_fonts()` 成功注册 `wqy-microhei.ttc` 为 `GEOReportFont`（非 CID 兜底、未因 `NotoSansCJK` TTC 崩溃），
+   输出 `%PDF-1.4`、46KB、`报告简介`/`整体表现`/`平台品牌得分`/`优化建议` 中文均命中。
+   即原故障链「Chromium 失败 → fallback → 字体 TTFError」已变为「Chromium 失败 → fallback → 合法中文 PDF」。
+
+> 结论：**原始双重失败已消除**（fallback 保证 PDF 产出）。Chromium 主路径在 Docker Desktop/WSL2 不可用是
+> 环境级问题；生产若为真实 Linux 服务器，系统 chromium 可能正常——需在目标生产主机上再次验证。
+> 若需让 Chromium 主路径在所有 Docker 环境可用，可改为 Playwright 自带 headless shell（见下方"后续可选项"）。
+
+### 复现命令（已在本工作区验证可跑）
 
 ```bash
-# 1. 构建当前 Dockerfile（同时验证 fonts-wqy-microhei 可安装）
+# 1. 构建镜像（验证 fonts-wqy-microhei 可安装）
 docker build -t geo-platform:pdf-smoke .
 
-# 2. 容器内跑真实 Chromium smoke
-#    关键点：
-#    - backend/tests 被 .dockerignore 排除（生产镜像不含测试），运行时只读挂载进来；
-#    - 镜像 ENV 已设 REPORT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium、HOME、XDG_CACHE_HOME、XDG_CONFIG_HOME，
-#      smoke 的 _chromium_executable_path() 会据此使用系统 Chromium（本次修复目标路径）；
-#    - /app 非 appuser 可写，故把 pytest cache/basetemp 指向已授权可写的 /tmp/.cache。
-docker run --rm \
-  -v "$PWD/backend/tests:/app/backend/tests:ro" \
-  geo-platform:pdf-smoke \
-  python -m pytest -v backend/tests/geo_monitoring/reports/test_html_to_pdf_smoke.py \
-    -o cache_dir=/tmp/.cache/pytest --basetemp /tmp/.cache/pytest-tmp
+# 2. 容器内跑真实 Chromium smoke（pytest 挂载方式）
+#    - 生产镜像不含 pytest/pypdf（仅 backend/requirements.txt），运行时安装；
+#    - backend/tests 被 .dockerignore 排除，运行时只读挂载；
+#    - Windows/Git Bash 下必须 MSYS_NO_PATHCONV=1 + Windows 风格路径，否则挂载失效；
+#    - 经镜像 ENTRYPOINT 旁路(--entrypoint sh)，先装测试依赖，再 gosu appuser 以生产用户身份运行。
+MSYS_NO_PATHCONV=1 docker run --rm \
+  -v "<绝对路径>/backend/tests:/app/backend/tests:ro" \
+  --entrypoint sh geo-platform:pdf-smoke \
+  -c 'pip install --no-cache-dir -q -i https://pypi.tuna.tsinghua.edu.cn/simple pytest pypdf && \
+      gosu appuser python -m pytest -v backend/tests/geo_monitoring/reports/test_html_to_pdf_smoke.py \
+      --basetemp /tmp/.cache/pytest-tmp'
 ```
 
-通过判据：smoke 用例非 skip 且 PASSED，PDF 含中文模块标题（`报告简介`/`整体表现`/`平台品牌得分`/`优化建议`）。
+通过判据：smoke 用例 **PASSED（非 SKIPPED）**，PDF 含中文模块标题。
+⚠️ `skipif(not _chromium_available())` 会把 chromium 启动失败静默转为 SKIPPED——必须确认是 PASSED；
+SKIPPED 即代表 chromium 仍无法启动（如上所述，Docker Desktop/WSL2 下系统 chromium 即此情况）。
 
-等价替代：起一个 API 容器后直接打真实接口（验证整条主路径，含报告落库与下载）：
+### Chromium 主路径策略：已切换为 Playwright 自带 headless shell（已实施 + 已验证）
 
-```bash
-docker run -d --name geo-pdf-smoke -p 8000:8000 geo-platform:pdf-smoke
-# 创建项目/品牌/Prompt/Run 并分析完成后：
-curl -sS -X POST http://127.0.0.1:8000/api/geo-monitoring/runs/<run_id>/reports -d '{"formats":["pdf"]}' \
-  -H 'Content-Type: application/json'
-# 下载返回的 report_id，确认 content-type=application/pdf 且以 %PDF 开头
-curl -sS -o report.pdf http://127.0.0.1:8000/api/geo-monitoring/reports/<report_id>/download
-docker rm -f geo-pdf-smoke
-```
+经容器 smoke 实证（见上），系统 chromium 150 在 Docker Desktop/WSL2 启动即 SIGTRAP，且任何 launch 参数 /
+运行时选项（seccomp、SYS_PTRACE、ipc=host、single-process、systempaths）都修不了；Playwright 自带
+headless shell 在同环境可正常启动。已据此切换 Dockerfile：
 
-> 本变更工作区 Docker daemon 未运行，无法在此产出容器 smoke 实证；上述命令为上线前必须由具备 Docker
-> 环境的 CI 或人工执行，证据归档后方可合并/发布。
+- 移除 `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` 与 `REPORT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium`；
+- 构建期 `playwright install chromium-headless-shell`（仅 headless shell + ffmpeg，约 +116MB；未装完整 chromium 以省约 177MB）；
+- `render_pdf_from_html` 在 `executable_path=None` 时自动使用自带浏览器。
+
+**最终容器 smoke 结果**（镜像 `geo-platform:pdf-smoke`，Docker Desktop/WSL2，appuser 身份）：
+
+- `test_html_to_pdf_smoke.py::test_render_pdf_from_html_real_chromium_produces_valid_chinese_pdf` **PASSED**
+  （非 SKIPPED）——Playwright headless shell 成功把结构化 HTML 打成多页 PDF，`报告简介`/`整体表现`/
+  `平台品牌得分`/`优化建议` 中文模块标题均可从 PDF 文本提取；
+- ReportLab fallback 路径亦在容器内验证通过（`wqy-microhei` 注册为 `GEOReportFont`，产出合法中文 PDF）。
+
+权衡与注意：
+
+- 镜像增量约 +116MB；构建期需可访问 `cdn.playwright.dev`（Playwright 浏览器 CDN，非 apt/pypi 镜像）；
+- 浏览器版本随 Playwright 绑定（当前 chromium-headless-shell v1228 / 149.0.7827.55）；
+- 系统 `chromium` apt 包保留（仅用其共享库）；若后续要进一步瘦身，可改用 `playwright install-deps chromium-headless-shell` 替代系统 chromium 包，但需另行验证依赖完整性；
+- 若目标生产为真实 Linux 服务器且系统 chromium 可正常启动，可经环境变量 `REPORT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium` 回退到系统 chromium（`render_pdf_from_html` 会优先使用该值）。

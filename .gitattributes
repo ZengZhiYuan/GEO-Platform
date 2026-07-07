@@ -1,0 +1,3 @@
+# 容器入口脚本是 POSIX sh，必须在容器内以 LF 行尾执行；Windows checkout 下强制 LF，
+# 避免 /bin/sh 解析到 \r 报错。Dockerfile 另有 sed 兜底剥离 CRLF。
+backend/docker/entrypoint.sh eol=lf
