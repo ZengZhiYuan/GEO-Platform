@@ -658,7 +658,7 @@ class AiCompetitorCandidateOut(BaseModel):
 class AiCompetitorsGenerateOut(BaseModel):
     competitors: list[AiCompetitorCandidateOut]
     generation_method: str = Field(
-        description="llm 表示 Agent LLM 生成；rule_fallback 表示规则兜底"
+        description="固定为 llm，竞品生成不再提供规则兜底"
     )
 
 
