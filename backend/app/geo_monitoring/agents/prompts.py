@@ -14,18 +14,6 @@ class PromptTemplate:
 
 
 PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
-    "classify_sentiment": PromptTemplate(
-        key="classify_sentiment",
-        version="1.0.0",
-        system=(
-            "你是 AI 应用监测分析助手。根据给定回答文本判断对目标品牌的情感倾向。"
-            "只输出符合 JSON Schema 的 JSON，不要输出其它内容。"
-        ),
-        user=(
-            "回答文本：\n{answer_text}\n\n"
-            "输出字段：label(positive|neutral|negative|mixed)、confidence(0-1)、rationale。"
-        ),
-    ),
     "classify_recommendation": PromptTemplate(
         key="classify_recommendation",
         version="1.0.0",

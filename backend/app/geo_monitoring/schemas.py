@@ -929,6 +929,8 @@ class CitationRead(BaseModel):
     domain: str | None
     source_type: str | None
     quoted_text: str | None
+    site_name: str | None = None
+    icon_url: str | None = None
 
 
 class BrandResultRead(BaseModel):
@@ -959,6 +961,8 @@ class AnswerRead(BaseModel):
     total_tokens: int
     latency_ms: int | None
     collected_at: datetime
+    page_screenshot_url: str | None = None
+    provider_sentiment: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -1342,6 +1346,8 @@ class ConversationAnswerRead(BaseModel):
     raw_text: str
     normalized_text: str | None = None
     collected_at: datetime
+    page_screenshot_url: str | None = None
+    provider_sentiment: str | None = None
     reasoning_text: str | None = None
     search_keywords: list[str] = Field(default_factory=list)
     citations: list[CitationRead] = Field(default_factory=list)

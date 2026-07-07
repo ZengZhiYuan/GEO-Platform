@@ -21,8 +21,6 @@ from app.geo_monitoring.agents.schemas import (
     RecommendationIntent,
     RecommendationIntentOutput,
     RiskAssessmentOutput,
-    SentimentLabel,
-    SentimentOutput,
 )
 from app.geo_monitoring.models import (
     AIPlatform,
@@ -95,13 +93,7 @@ class FakeLLMClient:
                 repair_attempted=False,
             )
 
-        if request.template_key == "classify_sentiment":
-            parsed = SentimentOutput(
-                label=SentimentLabel.POSITIVE,
-                confidence=0.9,
-                rationale="语气积极。",
-            )
-        elif request.template_key == "classify_recommendation":
+        if request.template_key == "classify_recommendation":
             parsed = RecommendationIntentOutput(
                 intent=RecommendationIntent.RECOMMEND,
                 confidence=0.85,
@@ -415,7 +407,7 @@ def test_rerun_is_idempotent_and_preserves_execution_history(session_factory):
         execution = db.execute(
             select(AgentExecution).where(
                 AgentExecution.run_id == seeded["run_id"],
-                AgentExecution.agent_code == "classify_sentiment",
+                AgentExecution.agent_code == "classify_recommendation",
                 AgentExecution.platform_code == "qwen",
             )
         ).scalar_one()
@@ -464,7 +456,8 @@ def test_calculate_metrics_uses_deterministic_functions_not_llm(session_factory)
         assert row.summary_json is not None
 
     insight_calls = [c for c in llm.calls if c.template_key == "generate_insights"]
-    classify_calls = [c for c in llm.calls if c.template_key == "classify_sentiment"]
-    assert classify_calls
+    # 情感由 provider sentiment 决定，不再调用 classify_sentiment LLM
+    sentiment_calls = [c for c in llm.calls if c.template_key == "classify_sentiment"]
+    assert sentiment_calls == []
     assert insight_calls
     assert result["analysis_status"] == "completed"

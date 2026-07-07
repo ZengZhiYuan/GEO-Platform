@@ -23,6 +23,10 @@ from app.geo_monitoring.adapters.errors import (
 
 _PENDING_STATUSES = frozenset({"pending", "assigned", "processing"})
 _TERMINAL_FAILURE_STATUSES = frozenset({"failed", "error"})
+# 仅接受 provider 返回的有效情感值，非法值不落入结构字段（仍保留在 raw_response）
+_VALID_PROVIDER_SENTIMENTS = frozenset({"positive", "negative", "neutral"})
+# icon 对象形式下可识别的 URL 字段，按优先级取第一个非空字符串
+_ICON_OBJECT_URL_KEYS = ("url", "src", "href", "raw")
 MOLIZHISHU_CALLBACK_PATH = "/api/geo-monitoring/provider-callbacks/molizhishu"
 CALLBACK_TOKEN_HEADER = "X-Callback-Token"
 MOLIZHISHU_MODELS_UNAVAILABLE_MESSAGE = "模力指数模型列表暂不可用，请稍后重试"
@@ -156,6 +160,8 @@ class MolizhishuAdapter:
             latency_ms=latency_ms,
             provider_request_id=subtask_id,
             raw_response=raw_response,
+            page_screenshot_url=_extract_page_screenshot(result_data),
+            provider_sentiment=_extract_provider_sentiment(result_data),
         )
 
     async def _submit_task(
@@ -502,6 +508,33 @@ def _extract_answer_content(data: dict[str, Any]) -> str:
     return content if isinstance(content, str) else ""
 
 
+def _extract_page_screenshot(data: dict[str, Any]) -> str | None:
+    screenshot = _result_payload(data).get("pageScreenshot")
+    return screenshot if isinstance(screenshot, str) and screenshot.strip() else None
+
+
+def _extract_provider_sentiment(data: dict[str, Any]) -> str | None:
+    sentiment = _result_payload(data).get("sentiment")
+    if isinstance(sentiment, str):
+        normalized = sentiment.strip()
+        if normalized in _VALID_PROVIDER_SENTIMENTS:
+            return normalized
+    return None
+
+
+def _extract_icon_url(item: dict[str, Any]) -> str | None:
+    """从 citation/reference 项提取 icon URL，兼容字符串与对象形式。"""
+    icon = item.get("icon")
+    if isinstance(icon, str) and icon.strip():
+        return icon.strip()
+    if isinstance(icon, dict):
+        for key in _ICON_OBJECT_URL_KEYS:
+            value = icon.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
 def _extract_citations(data: dict[str, Any]) -> list[dict[str, Any]]:
     payload = _result_payload(data)
     citations = _map_citation_list(payload.get("citationList"))
@@ -526,6 +559,7 @@ def _map_citation_list(raw: Any) -> list[dict[str, Any]]:
                 "quoted_text": _text_or_none(snippet),
                 "source_type": "web",
                 "site_name": _text_or_none(item.get("siteName") or item.get("site")),
+                "icon_url": _extract_icon_url(item),
             }
         )
     return citations
@@ -547,6 +581,7 @@ def _map_reference_list(raw: Any) -> list[dict[str, Any]]:
                 "quoted_text": _text_or_none(summary),
                 "source_type": "web",
                 "site_name": _text_or_none(item.get("site") or item.get("siteName")),
+                "icon_url": _extract_icon_url(item),
             }
         )
     return citations
@@ -706,6 +741,8 @@ def platform_answer_from_molizhishu_result(
         latency_ms=0,
         provider_request_id=subtask_id,
         raw_response=raw_response or {"result": envelope},
+        page_screenshot_url=_extract_page_screenshot(envelope),
+        provider_sentiment=_extract_provider_sentiment(envelope),
     )
 
 

@@ -27,7 +27,6 @@ from app.geo_monitoring.agents.schemas import (
     RecommendationIntent,
     RecommendationIntentOutput,
     RiskAssessmentOutput,
-    SentimentOutput,
 )
 from app.geo_monitoring.analysis.brands import BrandProfile
 from app.geo_monitoring.analysis.dto import (
@@ -278,13 +277,9 @@ def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> 
             answer_labels: dict[str, Any] = {}
             current = answer_updates[answer.answer_id]
 
+            # 情感由采集期 provider sentiment 决定（写入目标品牌
+            # AnswerBrandResult.sentiment），此处仅做推荐意图分类。
             for template_key, agent_code, schema, variables in (
-                (
-                    "classify_sentiment",
-                    "classify_sentiment",
-                    SentimentOutput,
-                    {"answer_text": answer.normalized_text, "platform_code": platform_code},
-                ),
                 (
                     "classify_recommendation",
                     "classify_recommendation",
@@ -317,15 +312,12 @@ def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> 
                         platform_skip_llm.add(platform_code)
                         break
                     continue
-                if agent_code == "classify_sentiment":
-                    answer_labels["sentiment"] = result.parsed.model_dump()
-                else:
-                    answer_labels["recommendation"] = result.parsed.model_dump()
-                    current = replace(
-                        current,
-                        agent_recommendation=_recommendation_bool(result.parsed),
-                    )
-                    answer_updates[answer.answer_id] = current
+                answer_labels["recommendation"] = result.parsed.model_dump()
+                current = replace(
+                    current,
+                    agent_recommendation=_recommendation_bool(result.parsed),
+                )
+                answer_updates[answer.answer_id] = current
 
             classifications[answer_key] = answer_labels
 

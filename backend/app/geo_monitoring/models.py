@@ -630,6 +630,10 @@ class Answer(BaseModel):
         nullable=False,
     )
     raw_response_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
+    # 对话原文截图 URL（模力指数 data.pageScreenshot）
+    page_screenshot_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # provider 返回的整体情感（positive/negative/neutral）
+    provider_sentiment: Mapped[str | None] = mapped_column(String(30), nullable=True)
     task: Mapped[QueryTask] = relationship("QueryTask", back_populates="answer")
     citations: Mapped[list["AnswerCitation"]] = relationship(
         "AnswerCitation",
@@ -663,6 +667,10 @@ class AnswerCitation(BaseModel):
     domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
     source_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
     quoted_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 引用站点名称（site/siteName）
+    site_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # 引用站点图标 URL（icon，字符串或对象形式归一化后）
+    icon_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     answer: Mapped[Answer] = relationship("Answer", back_populates="citations")
 
 
