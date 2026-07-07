@@ -92,3 +92,36 @@ def test_misfire_kwargs_for_fire_once_policy():
     kwargs = scheduler_jobs.build_misfire_kwargs("fire_once")
     assert kwargs["coalesce"] is True
     assert kwargs["max_instances"] == 1
+
+
+def test_execute_schedule_fire_skips_when_project_has_running_run(
+    db,
+    session_factory,
+    schedule_setup,
+):
+    schedule = _create_schedule(db, schedule_setup["project_id"])
+    running_run = MonitorRun(
+        run_no="RUNNING-SCHEDULER-JOB-BLOCKER",
+        project_id=schedule_setup["project_id"],
+        prompt_set_id=schedule_setup["prompt_set"]["id"],
+        prompt_set_version="v1",
+        trigger_type="manual",
+        status="collecting",
+        collection_status="running",
+        analysis_status="skipped",
+        report_status="skipped",
+        collection_source="molizhishu",
+        platform_codes=["deepseek"],
+        expected_query_count=1,
+        total_tasks=1,
+    )
+    db.add(running_run)
+    db.commit()
+
+    result = scheduler_jobs.execute_schedule_fire(
+        schedule.id,
+        session_factory=session_factory,
+        planned_fire_time=schedule_service.as_utc(schedule.next_run_at),
+    )
+
+    assert result is None

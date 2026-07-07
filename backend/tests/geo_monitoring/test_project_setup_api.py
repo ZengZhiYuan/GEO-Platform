@@ -201,3 +201,39 @@ def test_project_setup_available_on_v1_prefix(client, session_factory):
     ).json()
     assert response["code"] == 0, response
     assert response["data"]["project"]["project_name"] == "v1前缀创建"
+
+
+from sqlalchemy import select
+
+from app.geo_monitoring.models import MonitorSchedule
+
+
+def test_setup_project_creates_default_weekly_schedules(client, session_factory):
+    _seed_platforms(session_factory, enabled_codes=["qwen"])
+    payload = _setup_payload(project_name="一步创建默认调度项目")
+
+    response = client.post("/api/geo-monitoring/projects:setup", json=payload)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["code"] == 0
+    project_id = body["data"]["project"]["id"]
+
+    with session_factory() as db:
+        schedules = list(
+            db.execute(
+                select(MonitorSchedule)
+                .where(
+                    MonitorSchedule.project_id == project_id,
+                    MonitorSchedule.is_deleted.is_(False),
+                )
+                .order_by(MonitorSchedule.name)
+            )
+            .scalars()
+            .all()
+        )
+
+    assert [(item.name, item.cron_expr) for item in schedules] == [
+        ("默认周一零点监测", "0 0 * * mon"),
+        ("默认周四零点监测", "0 0 * * thu"),
+    ]

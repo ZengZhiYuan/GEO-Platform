@@ -485,7 +485,8 @@ def test_delete_check_schedule_only_project_can_still_delete(client, session_fac
     ).json()["data"]
 
     assert data["run_count"] == 0
-    assert data["schedule_count"] == 1
+    # 项目经 API 创建后自动获得 2 个默认调度，加上本测试手工新增的 1 个，共 3 个
+    assert data["schedule_count"] == 3
     assert data["can_delete"] is True
     assert data["blocking_reasons"] == []
 
@@ -539,6 +540,7 @@ def test_delete_check_allows_clean_project(client, session_factory):
 
     assert data["run_count"] == 0
     assert data["report_count"] == 0
-    assert data["schedule_count"] == 0
+    # 项目经 API 创建后自动获得 2 个默认调度；调度不阻断删除，can_delete 仍为 True
+    assert data["schedule_count"] == 2
     assert data["can_delete"] is True
     assert data["blocking_reasons"] == []

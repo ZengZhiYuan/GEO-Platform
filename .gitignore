@@ -38,5 +38,6 @@ Thumbs.db
 .claude/settings.local.json
 .worktrees/
 .codegraph/
+.superpowers/
 
 data/

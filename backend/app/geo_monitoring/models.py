@@ -744,6 +744,68 @@ class MonitorSchedule(BaseModel):
     )
 
 
+# 调度执行日志：记录每次调度触发的开始/成功/跳过/失败状态，用于排查与幂等。
+class MonitorScheduleExecutionLog(BaseModel):
+    __tablename__ = "geo_monitor_schedule_execution_log"
+    __table_args__ = (
+        UniqueConstraint(
+            "idempotency_key",
+            name="uq_geo_schedule_execution_log_idempotency_key",
+        ),
+        CheckConstraint(
+            "status IN ('started', 'success', 'skipped', 'failed')",
+            name="ck_geo_schedule_execution_log_status",
+        ),
+        Index(
+            "ix_geo_schedule_execution_log_project_planned",
+            "project_id",
+            "planned_fire_time",
+        ),
+        Index(
+            "ix_geo_schedule_execution_log_schedule_planned",
+            "schedule_id",
+            "planned_fire_time",
+        ),
+        Index("ix_geo_schedule_execution_log_status", "status", "created_at"),
+    )
+
+    schedule_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_monitor_schedule.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    project_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_monitor_project.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    planned_fire_time: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+    actual_fire_time: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(20),
+        default="started",
+        server_default="started",
+        nullable=False,
+    )
+    skip_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    run_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_monitor_run.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    blocking_run_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    details_json: Mapped[dict] = mapped_column(
+        JSON_VALUE,
+        default=dict,
+        server_default=text("'{}'"),
+        nullable=False,
+    )
+
+
 # 创建向导草稿：保存未完成的向导步骤数据，支持离开后恢复。
 class ProjectDraft(BaseModel):
     __tablename__ = "geo_project_draft"
