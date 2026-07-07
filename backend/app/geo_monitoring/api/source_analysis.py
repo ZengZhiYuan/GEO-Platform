@@ -79,3 +79,36 @@ def export_source_analysis(
         headers=headers,
         rows=rows,
     )
+
+
+@router.get(
+    "/projects/{project_id}/source-analysis/type-trends",
+    summary="信源类型分布趋势（按天占比）",
+)
+def get_source_type_trends(
+    project_id: int = Path(..., ge=1),
+    run_id: int | None = Query(
+        None, ge=1, description="指定运行 ID，默认取最近已分析或已终态 run"
+    ),
+    platform_codes: list[str] | None = Query(None),
+    start_at: datetime | None = Query(None),
+    end_at: datetime | None = Query(None),
+    source_type: str | None = Query(
+        None, description="信源展示类型 code，见 GET /source-types；只返回指定类型的趋势序列"
+    ),
+    date_granularity: str = Query(
+        "day", pattern="^(day)$", description="日期粒度，当前仅支持 day"
+    ),
+    db: Session = Depends(get_db),
+) -> dict:
+    # date_granularity 仅 day 一种合法值，服务层固定回显 day；入参保留作前向兼容占位。
+    data = source_analysis_service.get_source_type_trends(
+        db,
+        project_id,
+        run_id=run_id,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+        source_type=source_type,
+    )
+    return success(data)
