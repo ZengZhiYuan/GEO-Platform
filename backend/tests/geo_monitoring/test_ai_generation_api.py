@@ -508,6 +508,31 @@ def test_ai_generation_llm_error_does_not_leak_api_key(caplog):
     assert "sk-" not in joined
 
 
+def test_competitors_llm_client_uses_ai_generation_max_attempts(monkeypatch):
+    captured: dict[str, AgentLLMConfig] = {}
+    sentinel = object()
+
+    def fake_create_agent_llm_client(config: AgentLLMConfig):
+        captured["config"] = config
+        return sentinel
+
+    monkeypatch.setattr(
+        ai_generation_service,
+        "create_agent_llm_client",
+        fake_create_agent_llm_client,
+    )
+
+    client = ai_generation_service._require_competitors_llm_client(
+        _llm_settings(
+            AGENT_LLM_MAX_ATTEMPTS=4,
+            AI_GENERATION_MAX_ATTEMPTS=1,
+        )
+    )
+
+    assert client is sentinel
+    assert captured["config"].max_attempts == 1
+
+
 def test_competitors_llm_success(client, project_id, monkeypatch):
     _mock_competitors_llm(monkeypatch)
 

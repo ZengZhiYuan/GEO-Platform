@@ -282,6 +282,7 @@ class Settings(BaseSettings):
     # AI 生成辅助（O5）
     AI_GENERATION_LLM_ENABLED: bool = True
     AI_GENERATION_TIMEOUT_SECONDS: int = 30
+    AI_GENERATION_MAX_ATTEMPTS: int = 1
     AI_GENERATION_MAX_INPUT_CHARS: int = 4000
 
     # 评价标签聚类（O6）
@@ -465,6 +466,7 @@ class Settings(BaseSettings):
         "COLLECTION_MAX_CONCURRENCY",
         "AGENT_LLM_TIMEOUT_SECONDS",
         "AGENT_LLM_MAX_ATTEMPTS",
+        "AI_GENERATION_MAX_ATTEMPTS",
         "SCHEDULER_POLL_SECONDS",
         "REPORT_RETENTION_DAYS",
         "REPORT_PDF_RENDER_TIMEOUT_MS",

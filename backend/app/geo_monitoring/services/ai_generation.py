@@ -85,7 +85,7 @@ def _build_ai_generation_llm_client(
         model=base_config.model,
         provider=base_config.provider,
         timeout_seconds=float(cfg.AI_GENERATION_TIMEOUT_SECONDS),
-        max_attempts=base_config.max_attempts,
+        max_attempts=cfg.AI_GENERATION_MAX_ATTEMPTS,
         max_input_chars=cfg.AI_GENERATION_MAX_INPUT_CHARS,
         temperature=base_config.temperature,
     )
@@ -164,7 +164,7 @@ def _require_competitors_llm_client(
         model=base_config.model,
         provider=base_config.provider,
         timeout_seconds=float(cfg.AI_GENERATION_TIMEOUT_SECONDS),
-        max_attempts=base_config.max_attempts,
+        max_attempts=cfg.AI_GENERATION_MAX_ATTEMPTS,
         max_input_chars=cfg.AI_GENERATION_MAX_INPUT_CHARS,
         temperature=base_config.temperature,
     )

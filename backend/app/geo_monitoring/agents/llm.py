@@ -148,6 +148,7 @@ class OpenAIChatTransport:
             base_url=base_url.rstrip("/"),
             api_key=api_key,
             timeout=timeout_seconds,
+            max_retries=0,
         )
 
     # 调用 Chat Completions 并返回字典形式响应
