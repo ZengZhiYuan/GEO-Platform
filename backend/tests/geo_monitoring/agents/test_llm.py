@@ -431,3 +431,52 @@ def test_run_analysis_accepts_explicit_fake_llm_client(session_factory, monkeypa
         result = run_analysis(db, seeded["run_id"], llm_client=llm)
 
     assert result["analysis_status"] in {"completed", "partial_success", "failed", "skipped"}
+
+
+def test_extra_body_passed_on_main_call():
+    transport = FakeTransport(
+        [_completion(json.dumps(_sentiment_payload(), ensure_ascii=False))]
+    )
+    client = _client(transport)
+
+    result = asyncio.run(
+        client.generate_structured(
+            _request(extra_body={"enable_thinking": True})
+        )
+    )
+
+    assert isinstance(result, AgentLLMResult)
+    assert transport.calls[0]["extra_body"] == {"enable_thinking": True}
+
+
+def test_extra_body_absent_when_not_provided():
+    transport = FakeTransport(
+        [_completion(json.dumps(_sentiment_payload(), ensure_ascii=False))]
+    )
+    client = _client(transport)
+
+    asyncio.run(client.generate_structured(_request()))
+
+    assert "extra_body" not in transport.calls[0]
+
+
+def test_extra_body_not_passed_on_repair_call():
+    # 首次返回非法 JSON 触发 repair；repair 调用不应携带主请求的 extra_body
+    transport = FakeTransport(
+        [
+            _completion("not-json"),
+            _completion(json.dumps(_sentiment_payload(), ensure_ascii=False)),
+        ]
+    )
+    client = _client(transport)
+
+    result = asyncio.run(
+        client.generate_structured(
+            _request(extra_body={"enable_thinking": True})
+        )
+    )
+
+    assert isinstance(result, AgentLLMResult)
+    assert len(transport.calls) == 2
+    assert transport.calls[0]["extra_body"] == {"enable_thinking": True}
+    assert "extra_body" not in transport.calls[1]

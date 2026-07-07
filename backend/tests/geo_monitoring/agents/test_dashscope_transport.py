@@ -241,3 +241,50 @@ def test_build_agent_llm_config_reads_provider_from_settings():
 
     assert config.provider == "dashscope"
     assert config.base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+
+def test_dashscope_transport_translates_enable_thinking_to_top_level():
+    transport = DashScopeGenerationTransport(
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=5.0,
+    )
+    payload = '{"label":"positive","confidence":0.9,"rationale":"ok"}'
+
+    with patch(
+        "app.geo_monitoring.agents.llm.Generation.call",
+        return_value=_dashscope_success_response(payload),
+    ) as mocked_call:
+        asyncio.run(
+            transport.create_chat_completion(
+                model=MODEL,
+                messages=[{"role": "user", "content": "hi"}],
+                extra_body={"enable_thinking": True},
+            )
+        )
+
+    call_kwargs = mocked_call.call_args.kwargs
+    assert call_kwargs["enable_thinking"] is True
+
+
+def test_dashscope_transport_omits_enable_thinking_when_absent():
+    transport = DashScopeGenerationTransport(
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=5.0,
+    )
+    payload = '{"label":"positive","confidence":0.9,"rationale":"ok"}'
+
+    with patch(
+        "app.geo_monitoring.agents.llm.Generation.call",
+        return_value=_dashscope_success_response(payload),
+    ) as mocked_call:
+        asyncio.run(
+            transport.create_chat_completion(
+                model=MODEL,
+                messages=[{"role": "user", "content": "hi"}],
+            )
+        )
+
+    call_kwargs = mocked_call.call_args.kwargs
+    assert "enable_thinking" not in call_kwargs

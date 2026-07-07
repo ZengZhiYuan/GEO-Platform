@@ -640,7 +640,7 @@ def test_competitors_llm_invalid_output_raises_error():
 def test_questions_llm_success(client, project_id, monkeypatch):
     captured: dict[str, str] = {}
 
-    async def _capture_generate_structured(*, client, template_key, variables, output_schema, agent_code):
+    async def _capture_generate_structured(*, client, template_key, variables, output_schema, agent_code, extra_body=None):
         captured.update(variables)
         from app.geo_monitoring.agents.llm import AgentLLMResult
         from app.geo_monitoring.agents.schemas import (
@@ -789,3 +789,95 @@ def test_questions_group_out_supports_dual_group_key():
     assert llm_group.model_dump(mode="json")["prompt_type"] is None
     assert fallback_group.model_dump(mode="json")["core_keyword"] is None
     assert fallback_group.model_dump(mode="json")["prompt_type"] == "brand_sentiment"
+
+
+def test_ai_generate_in_defaults_enable_thinking_false():
+    assert AiBrandWordsGenerateIn(brand_name="杭州宋城").enable_thinking is False
+    assert (
+        AiCompetitorsGenerateIn(brand_name="杭州宋城").enable_thinking is False
+    )
+    assert (
+        AiQuestionsGenerateIn(brand_name="杭州宋城").enable_thinking is False
+    )
+
+
+def test_ai_generate_in_accepts_enable_thinking_true():
+    assert (
+        AiCompetitorsGenerateIn(
+            brand_name="杭州宋城", enable_thinking=True
+        ).enable_thinking
+        is True
+    )
+
+
+def _capture_transport_client():
+    transport = FakeTransport(
+        [_completion(json.dumps(_COMPETITORS_LLM_PAYLOAD, ensure_ascii=False))]
+    )
+    config = AgentLLMConfig(
+        base_url=_LLM_BASE_URL,
+        api_key=_LLM_API_KEY,
+        model=_LLM_MODEL,
+        timeout_seconds=5.0,
+        max_attempts=1,
+        max_input_chars=500,
+    )
+    return create_agent_llm_client(config, transport=transport), transport
+
+
+def test_generate_competitors_propagates_enable_thinking(monkeypatch):
+    client, transport = _capture_transport_client()
+    monkeypatch.setattr(
+        ai_generation_service,
+        "_require_competitors_llm_client",
+        lambda *args, **kwargs: client,
+    )
+    payload = AiCompetitorsGenerateIn(
+        brand_name="杭州宋城",
+        category="文旅演艺",
+        region="杭州",
+        limit=5,
+        enable_thinking=True,
+    )
+
+    ai_generation_service.generate_competitors(payload)
+
+    assert transport.calls[0]["extra_body"] == {"enable_thinking": True}
+
+
+def test_generate_competitors_omits_extra_body_by_default(monkeypatch):
+    client, transport = _capture_transport_client()
+    monkeypatch.setattr(
+        ai_generation_service,
+        "_require_competitors_llm_client",
+        lambda *args, **kwargs: client,
+    )
+    payload = AiCompetitorsGenerateIn(
+        brand_name="杭州宋城", category="文旅演艺", region="杭州", limit=5
+    )
+
+    ai_generation_service.generate_competitors(payload)
+
+    assert "extra_body" not in transport.calls[0]
+
+
+def test_global_competitors_generate_propagates_enable_thinking(client, monkeypatch):
+    captured_client, transport = _capture_transport_client()
+    monkeypatch.setattr(
+        ai_generation_service,
+        "_require_competitors_llm_client",
+        lambda *args, **kwargs: captured_client,
+    )
+    response = client.post(
+        "/api/geo-monitoring/ai/competitors:generate",
+        json={
+            "brand_name": "杭州宋城",
+            "category": "文旅演艺",
+            "region": "杭州",
+            "limit": 5,
+            "enable_thinking": True,
+        },
+    ).json()
+
+    assert response["code"] == 0
+    assert transport.calls[0]["extra_body"] == {"enable_thinking": True}
