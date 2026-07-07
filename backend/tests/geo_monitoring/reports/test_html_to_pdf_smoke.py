@@ -25,6 +25,21 @@ from app.geo_monitoring.reports.template_builder import build_structured_report
 from tests.geo_monitoring.reports.test_template_builder import _minimal_context
 
 
+def _chromium_executable_path() -> str | None:
+    """选择 Chromium 可执行文件路径。
+
+    生产镜像 ``PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1``，未下载 Playwright 自带浏览器，
+    只有系统安装的 ``/usr/bin/chromium``（由 ``REPORT_CHROMIUM_EXECUTABLE_PATH`` 指定）。
+    本地开发未配置该变量时返回 None，交由 Playwright 使用自带浏览器，保持既有行为。
+
+    smoke 必须透传此路径，否则容器内 smoke 验证的不是本次修复目标的系统 Chromium，
+    P1 要求的“容器内真实 Chromium smoke”证据会失效。
+    """
+    from app.core.config import get_settings
+
+    return get_settings().REPORT_CHROMIUM_EXECUTABLE_PATH or None
+
+
 @functools.lru_cache(maxsize=1)
 def _chromium_available() -> bool:
     """探测 Playwright + Chromium 是否可用，结果在会话内缓存。"""
@@ -35,7 +50,9 @@ def _chromium_available() -> bool:
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(
-                headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
+                headless=True,
+                executable_path=_chromium_executable_path(),
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
             )
             browser.close()
     except Exception:
@@ -49,7 +66,9 @@ def test_render_pdf_from_html_real_chromium_produces_valid_chinese_pdf():
     context = _minimal_context(with_sources=True, with_prompts=True)
     html = render_structured_html(build_structured_report(context))
 
-    pdf = render_pdf_from_html(html, timeout_ms=30000)
+    pdf = render_pdf_from_html(
+        html, timeout_ms=30000, executable_path=_chromium_executable_path()
+    )
 
     assert pdf.startswith(b"%PDF")
     # 真实矢量 PDF 显著大于 monkeypatch 占位；多模块结构化报告至少数万字节
