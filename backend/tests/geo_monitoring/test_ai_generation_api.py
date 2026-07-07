@@ -680,3 +680,44 @@ def test_questions_llm_success(client, project_id, monkeypatch):
         if "核心词=" in line
     }
     assert len(core_keywords) == len(reference_lines)
+
+
+def test_questions_generate_limit_upper_bound_is_ten():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        AiQuestionsGenerateIn(brand_name="杭州宋城", limit=11)
+    assert AiQuestionsGenerateIn(brand_name="杭州宋城", limit=10).limit == 10
+
+
+def test_questions_group_out_supports_dual_group_key():
+    from app.geo_monitoring.schemas import (
+        AiGeneratedQuestionOut,
+        AiQuestionGroupOut,
+    )
+
+    llm_group = AiQuestionGroupOut(
+        core_keyword="千古情",
+        questions=[
+            AiGeneratedQuestionOut(
+                prompt_text="杭州宋城千古情好看吗？",
+                prompt_type="brand_sentiment",
+                core_keyword="千古情",
+            )
+        ],
+    )
+    fallback_group = AiQuestionGroupOut(
+        prompt_type="brand_sentiment",
+        questions=[
+            AiGeneratedQuestionOut(
+                prompt_text="杭州宋城怎么样？",
+                prompt_type="brand_sentiment",
+                core_keyword=None,
+            )
+        ],
+    )
+
+    assert llm_group.model_dump(mode="json")["core_keyword"] == "千古情"
+    assert llm_group.model_dump(mode="json")["prompt_type"] is None
+    assert fallback_group.model_dump(mode="json")["core_keyword"] is None
+    assert fallback_group.model_dump(mode="json")["prompt_type"] == "brand_sentiment"
