@@ -44,6 +44,7 @@ GEO-Platform 是后端优先的 AI 应用监测平台：配置监测项目、品
 - `backend/scripts/`：API 全量/专项联调脚本。
 - `frontend/`：管理端壳层与前端页面。
 - `docs/`：任务书、API 文档、测试文档、原型映射、数据库说明、审核要求。
+- `docs/change-notes/`：功能分支提交 API / 原型映射文档变更片段；`_integration-log.md` 记录哪些 Task 已统一同步到总文档。
 - `.cursor/rules/`：Cursor / Codex 执行规则；Claude Code 通过根目录 `CLAUDE.md` 显式导入当前仍有效的规则文件。
 - `CLAUDE.md`：Claude Code 项目入口；通过 `@AGENTS.md` 和 `@.cursor/rules/...` 加载共享规则，不维护重复正文。
 - `.codegraph/`：CodeGraph 本地索引；不要手工编辑索引数据库。
@@ -89,10 +90,11 @@ Claude Code 不会自动读取 `.cursor/rules/*.mdc`。本仓库用根目录 `CL
 为降低多分支并行开发时的文档合并冲突，`docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 作为总文档管理。
 
 - 功能分支默认不得直接修改 `docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md`；除非用户明确要求执行文档集成、当前任务本身就是总文档维护，或当前分支是 `main` / 指定文档集成分支。
-- 涉及接口、原型映射、错误码、字段口径或页面覆盖关系的功能分支，必须提交对应 Task 的文档变更片段，建议放在 `docs/change-notes/`，文件名使用 `<Task编号>-<short-topic>.md`，例如 `docs/change-notes/M5-molizhishu-client.md`。
+- 涉及接口、原型映射、错误码、字段口径或页面覆盖关系的功能分支，必须提交对应 Task 的文档变更片段，统一放在 `docs/change-notes/`，文件名使用 `<Task编号>-<short-topic>.md`，例如 `docs/change-notes/M5-molizhishu-client.md`。
 - 文档变更片段至少说明：新增 / 修改 / 废弃接口，请求与响应字段变化，错误码变化，原型页面或功能点覆盖项，是否影响 `docs/API测试文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README 或部署文档。
 - `docs/API测试文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README、Docker / 部署说明等非总文档，仍按任务影响范围在功能分支内同步更新。
 - `docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 只在 `main` 集成阶段或指定文档集成分支中，根据已合入代码和各 Task 文档变更片段统一更新；发布前必须完成一次总文档同步提交。
+- 总文档同步采用方式 B：集成后只更新 `docs/change-notes/_integration-log.md` 记录已同步 Task、来源片段、同步日期和覆盖的总文档，不反复回写每个 Task 片段。
 - 当任务书要求“同步 API 文档 / 原型映射文档”时，功能分支阶段解释为提交文档变更片段；总文档同步由集成阶段完成。
 
 ### 后端工程规则
