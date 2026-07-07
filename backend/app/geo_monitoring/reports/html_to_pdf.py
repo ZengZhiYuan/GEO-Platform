@@ -42,6 +42,11 @@ def render_pdf_from_html(
         "args": [
             "--no-sandbox",
             "--disable-dev-shm-usage",
+            # 容器内无 GPU，禁用 GPU 加速避免启动期崩溃
+            "--disable-gpu",
+            # 关闭 crash reporter，避免 chrome_crashpad_handler 因缺少 --database/可写目录
+            # 触发 SIGTRAP 拖垮 Chromium 启动
+            "--disable-crash-reporter",
             "--font-render-hinting=medium",
         ],
     }

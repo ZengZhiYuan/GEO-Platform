@@ -63,6 +63,32 @@ _SONGCHENG_BASE = {
     "official_domain": "https://www.hzsongcheng.com",
 }
 
+_COMPETITORS_LLM_PAYLOAD = {
+    "competitors": [
+        {
+            "brand_name": "印象西湖",
+            "competitor_words": ["印象西湖", "印象西湖演出"],
+            "official_domain": None,
+        },
+        {
+            "brand_name": "只有河南·戏剧幻城",
+            "competitor_words": ["只有河南", "戏剧幻城"],
+            "official_domain": "https://www.onlyhenan.com",
+        },
+    ]
+}
+
+
+def _mock_competitors_llm(monkeypatch, payload: dict | None = None) -> None:
+    llm_payload = payload or _COMPETITORS_LLM_PAYLOAD
+    monkeypatch.setattr(
+        ai_generation_service,
+        "_require_competitors_llm_client",
+        lambda *args, **kwargs: _llm_client(
+            [_completion(json.dumps(llm_payload, ensure_ascii=False))]
+        ),
+    )
+
 
 def test_brand_words_generate_rejects_empty_brand_name(client, project_id):
     response = client.post(
@@ -98,12 +124,14 @@ def test_brand_words_generate_respects_limit_one(client, project_id):
     assert words == ["杭州宋城"]
 
 
-def test_competitors_generate_songcheng_example(client, project_id):
+def test_competitors_generate_songcheng_example(client, project_id, monkeypatch):
+    _mock_competitors_llm(monkeypatch)
     response = client.post(
         f"/api/geo-monitoring/projects/{project_id}/ai/competitors:generate",
         json={**_SONGCHENG_BASE, "limit": 5},
     ).json()
     assert response["code"] == 0
+    assert response["data"]["generation_method"] == "llm"
     competitors = response["data"]["competitors"]
     names = {item["brand_name"] for item in competitors}
     assert "印象西湖" in names
@@ -214,7 +242,8 @@ def test_questions_generate_without_template_when_is_use_model_false(client, pro
     }
 
 
-def test_ai_generation_does_not_persist_monitor_setup(client, project_id):
+def test_ai_generation_does_not_persist_monitor_setup(client, project_id, monkeypatch):
+    _mock_competitors_llm(monkeypatch)
     before = client.get(
         f"/api/geo-monitoring/projects/{project_id}/monitor-setup"
     ).json()["data"]
@@ -261,7 +290,9 @@ def test_ai_generation_returns_404_for_missing_project(client):
         "/api/v1/geo-monitoring/projects/{project_id}/ai/questions:generate",
     ],
 )
-def test_ai_generation_routes_available_on_v1_prefix(client, project_id, path):
+def test_ai_generation_routes_available_on_v1_prefix(client, project_id, path, monkeypatch):
+    if "competitors" in path:
+        _mock_competitors_llm(monkeypatch)
     body = {
         "brand_name": "杭州宋城",
         "industry": "文旅演艺",
@@ -306,15 +337,46 @@ def test_global_brand_words_generate_without_project_id(client):
     assert "宋城千古情" in words
 
 
-def test_global_competitors_generate_without_project_id(client):
+def test_global_competitors_generate_without_project_id(client, monkeypatch):
+    _mock_competitors_llm(monkeypatch)
     response = client.post(
         "/api/geo-monitoring/ai/competitors:generate",
         json={**_SONGCHENG_BASE, "limit": 5},
     ).json()
     assert response["code"] == 0
+    assert response["data"]["generation_method"] == "llm"
     names = {item["brand_name"] for item in response["data"]["competitors"]}
     assert "印象西湖" in names
     assert "杭州宋城" not in names
+
+
+def test_global_competitors_generate_returns_error_when_llm_unavailable(
+    client, monkeypatch
+):
+    from app.core.exceptions import BusinessException
+
+    def _raise_unavailable(*args, **kwargs):
+        raise BusinessException(
+            message="竞品生成失败，请稍后重试",
+            code=50302,
+            status_code=503,
+        )
+
+    monkeypatch.setattr(
+        ai_generation_service,
+        "_require_competitors_llm_client",
+        _raise_unavailable,
+    )
+
+    response = client.post(
+        "/api/geo-monitoring/ai/competitors:generate",
+        json={**_SONGCHENG_BASE, "limit": 5},
+    )
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body["code"] == 50302
+    assert body["data"] is None
 
 
 def test_global_questions_generate_without_project_id(client):
@@ -331,16 +393,20 @@ def test_global_questions_generate_without_project_id(client):
 
 
 @pytest.mark.parametrize("path", _GLOBAL_AI_V1_PATHS)
-def test_global_ai_generation_routes_available_on_v1_prefix(client, path):
+def test_global_ai_generation_routes_available_on_v1_prefix(client, path, monkeypatch):
+    if "competitors" in path:
+        _mock_competitors_llm(monkeypatch)
     response = client.post(path, json=_GLOBAL_AI_BODY).json()
     assert response["code"] == 0
     assert response["data"]
 
 
-def test_global_ai_generation_does_not_create_or_modify_projects(client):
+def test_global_ai_generation_does_not_create_or_modify_projects(client, monkeypatch):
     before_total = client.get("/api/geo-monitoring/projects").json()["data"]["total"]
 
     for path in _GLOBAL_AI_PATHS:
+        if "competitors" in path:
+            _mock_competitors_llm(monkeypatch)
         response = client.post(path, json=_GLOBAL_AI_BODY).json()
         assert response["code"] == 0
 
@@ -443,32 +509,7 @@ def test_ai_generation_llm_error_does_not_leak_api_key(caplog):
 
 
 def test_competitors_llm_success(client, project_id, monkeypatch):
-    llm_payload = {
-        "competitors": [
-            {
-                "brand_name": "印象西湖",
-                "competitor_words": ["印象西湖", "印象西湖演出"],
-                "official_domain": None,
-            },
-            {
-                "brand_name": "只有河南·戏剧幻城",
-                "competitor_words": ["只有河南", "戏剧幻城"],
-                "official_domain": "https://www.onlyhenan.com",
-            },
-        ]
-    }
-    monkeypatch.setattr(
-        ai_generation_service,
-        "_build_ai_generation_llm_client",
-        lambda *args, **kwargs: _llm_client(
-            [_completion(json.dumps(llm_payload, ensure_ascii=False))]
-        ),
-    )
-    monkeypatch.setattr(
-        ai_generation_service,
-        "_get_ai_generation_settings",
-        lambda: _llm_settings(),
-    )
+    _mock_competitors_llm(monkeypatch)
 
     response = client.post(
         f"/api/geo-monitoring/projects/{project_id}/ai/competitors:generate",
@@ -479,6 +520,85 @@ def test_competitors_llm_success(client, project_id, monkeypatch):
     assert response["data"]["generation_method"] == "llm"
     names = {item["brand_name"] for item in response["data"]["competitors"]}
     assert names == {"印象西湖", "只有河南·戏剧幻城"}
+
+
+def test_competitors_llm_failure_raises_error():
+    payload = AiCompetitorsGenerateIn(
+        brand_name="杭州宋城",
+        category="文旅演艺",
+        region="杭州",
+        limit=5,
+    )
+    from openai import APITimeoutError
+    import httpx
+
+    request = httpx.Request("POST", f"{_LLM_BASE_URL}/chat/completions")
+    client = _llm_client([APITimeoutError(request)])
+
+    from app.core.exceptions import BusinessException
+
+    with pytest.raises(BusinessException) as exc_info:
+        ai_generation_service.generate_competitors(
+            payload,
+            settings=_llm_settings(),
+            llm_client=client,
+        )
+
+    assert exc_info.value.code == 50302
+
+
+def test_competitors_llm_disabled_raises_error():
+    payload = AiCompetitorsGenerateIn(
+        brand_name="杭州宋城",
+        category="文旅演艺",
+        region="杭州",
+        limit=5,
+    )
+
+    from app.core.exceptions import BusinessException
+
+    settings = make_settings(
+        AGENT_LLM_BASE_URL=_LLM_BASE_URL,
+        AGENT_LLM_API_KEY=_LLM_API_KEY,
+        AGENT_LLM_MODEL=_LLM_MODEL,
+        AI_GENERATION_LLM_ENABLED=False,
+        AI_GENERATION_TIMEOUT_SECONDS=5,
+        AI_GENERATION_MAX_INPUT_CHARS=500,
+    )
+
+    with pytest.raises(BusinessException) as exc_info:
+        ai_generation_service.generate_competitors(
+            payload,
+            settings=settings,
+        )
+
+    assert exc_info.value.code == 50302
+
+
+def test_competitors_llm_invalid_output_raises_error():
+    payload = AiCompetitorsGenerateIn(
+        brand_name="杭州宋城",
+        category="文旅演艺",
+        region="杭州",
+        limit=5,
+    )
+    client = _llm_client(
+        [
+            _completion('{"competitors": "not-a-list"}'),
+            _completion('{"competitors": "still-not-a-list"}'),
+        ]
+    )
+
+    from app.core.exceptions import BusinessException
+
+    with pytest.raises(BusinessException) as exc_info:
+        ai_generation_service.generate_competitors(
+            payload,
+            settings=_llm_settings(),
+            llm_client=client,
+        )
+
+    assert exc_info.value.code == 50302
 
 
 def test_questions_llm_success(client, project_id, monkeypatch):

@@ -1,4 +1,4 @@
-"""AI 生成辅助服务：优先 Agent LLM，失败或未配置时规则兜底。"""
+"""AI 生成辅助服务：竞品生成依赖 Agent LLM；品牌词/问题仍可在 LLM 失败时规则兜底。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any, Literal
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.core.exceptions import BusinessException
 from app.core.sync_async import run_coroutine_sync
 from app.geo_monitoring.agents.llm import (
     AgentLLMClient,
@@ -46,64 +47,6 @@ _BRAND_WORD_PRESETS: dict[str, list[str]] = {
 _CATEGORY_BRAND_EXTRAS: dict[str, list[str]] = {
     "文旅演艺": ["千古情", "实景演艺"],
 }
-
-_REGION_CATEGORY_COMPETITORS: dict[tuple[str, str], list[dict[str, Any]]] = {
-    ("文旅演艺", "杭州"): [
-        {
-            "brand_name": "印象西湖",
-            "competitor_words": ["印象西湖", "印象西湖演出", "印象西湖秀"],
-            "official_domain": None,
-        },
-        {
-            "brand_name": "只有河南·戏剧幻城",
-            "competitor_words": ["只有河南", "戏剧幻城", "只有河南·戏剧幻城"],
-            "official_domain": "https://www.onlyhenan.com",
-        },
-    ],
-}
-
-_CATEGORY_COMPETITORS: dict[str, list[dict[str, Any]]] = {
-    "文旅演艺": [
-        {
-            "brand_name": "只有河南·戏剧幻城",
-            "competitor_words": ["只有河南", "戏剧幻城", "只有河南·戏剧幻城"],
-            "official_domain": "https://www.onlyhenan.com",
-        },
-        {
-            "brand_name": "长隆国际大马戏",
-            "competitor_words": ["长隆", "长隆大马戏", "长隆国际大马戏"],
-            "official_domain": "https://www.chimelong.com",
-        },
-        {
-            "brand_name": "印象刘三姐",
-            "competitor_words": ["印象刘三姐", "刘三姐"],
-            "official_domain": None,
-        },
-        {
-            "brand_name": "又见平遥",
-            "competitor_words": ["又见平遥", "平遥"],
-            "official_domain": None,
-        },
-    ],
-}
-
-_GENERIC_COMPETITORS: list[dict[str, Any]] = [
-    {
-        "brand_name": "行业竞品A",
-        "competitor_words": ["行业竞品A"],
-        "official_domain": None,
-    },
-    {
-        "brand_name": "行业竞品B",
-        "competitor_words": ["行业竞品B"],
-        "official_domain": None,
-    },
-    {
-        "brand_name": "行业竞品C",
-        "competitor_words": ["行业竞品C"],
-        "official_domain": None,
-    },
-]
 
 _QUESTION_TEMPLATES: tuple[tuple[str, str], ...] = (
     ("brand_sentiment", "{brand}怎么样？"),
@@ -190,6 +133,42 @@ def _log_llm_failure(template_key: str, failure: AgentLLMFailure) -> None:
         failure.error_code,
         failure.error_message,
     )
+
+
+def _raise_competitors_generation_failed() -> None:
+    raise BusinessException(
+        message="竞品生成失败，请稍后重试",
+        code=50302,
+        status_code=503,
+    )
+
+
+def _require_competitors_llm_client(
+    settings: Settings | None = None,
+    *,
+    llm_client: AgentLLMClient | None = None,
+) -> AgentLLMClient:
+    if llm_client is not None:
+        return llm_client
+    cfg = _get_ai_generation_settings(settings)
+    if not cfg.AI_GENERATION_LLM_ENABLED:
+        raise BusinessException(
+            message="AI 竞品生成未启用，请设置 AI_GENERATION_LLM_ENABLED=true",
+            code=50302,
+            status_code=503,
+        )
+    base_config = build_agent_llm_config(cfg)
+    generation_config = AgentLLMConfig(
+        base_url=base_config.base_url,
+        api_key=base_config.api_key,
+        model=base_config.model,
+        provider=base_config.provider,
+        timeout_seconds=float(cfg.AI_GENERATION_TIMEOUT_SECONDS),
+        max_attempts=base_config.max_attempts,
+        max_input_chars=cfg.AI_GENERATION_MAX_INPUT_CHARS,
+        temperature=base_config.temperature,
+    )
+    return create_agent_llm_client(generation_config)
 
 
 def _normalize_key(value: str | None) -> str | None:
@@ -325,33 +304,6 @@ def _normalize_competitor(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _generate_competitors_by_rules(payload: AiCompetitorsGenerateIn) -> dict[str, Any]:
-    brand_name = payload.brand_name.strip()
-    category = _normalize_key(payload.category)
-    region = _normalize_key(payload.region)
-
-    pool: list[dict[str, Any]] = []
-    if category and region:
-        pool.extend(_REGION_CATEGORY_COMPETITORS.get((category, region), []))
-    if category:
-        pool.extend(_CATEGORY_COMPETITORS.get(category, []))
-    if not pool:
-        pool = list(_GENERIC_COMPETITORS)
-
-    competitors: list[dict[str, Any]] = []
-    seen_names: set[str] = set()
-    for item in pool:
-        normalized = _normalize_competitor(item)
-        name = normalized["brand_name"]
-        if name in seen_names or _is_same_brand(name, brand_name):
-            continue
-        seen_names.add(name)
-        competitors.append(normalized)
-        if len(competitors) >= payload.limit:
-            break
-    return {"competitors": competitors}
-
-
 def _normalize_llm_competitors(
     payload: AiCompetitorsGenerateIn, parsed: AiCompetitorsLLMOutput
 ) -> dict[str, Any] | None:
@@ -378,42 +330,41 @@ def generate_competitors(
     settings: Settings | None = None,
     llm_client: AgentLLMClient | None = None,
 ) -> dict[str, Any]:
-    client = _build_ai_generation_llm_client(settings, llm_client=llm_client)
-    if client is not None:
-        try:
-            result = _run_async(
-                _generate_structured(
-                    client=client,
-                    template_key="generate_competitors",
-                    variables={
-                        "brand_name": payload.brand_name.strip(),
-                        "category": payload.category or "未知",
-                        "region": payload.region or "未知",
-                        "limit": str(payload.limit),
-                    },
-                    output_schema=AiCompetitorsLLMOutput,
-                    agent_code="generate_competitors",
-                )
+    client = _require_competitors_llm_client(settings, llm_client=llm_client)
+    try:
+        result = _run_async(
+            _generate_structured(
+                client=client,
+                template_key="generate_competitors",
+                variables={
+                    "brand_name": payload.brand_name.strip(),
+                    "category": payload.category or "未知",
+                    "region": payload.region or "未知",
+                    "limit": str(payload.limit),
+                },
+                output_schema=AiCompetitorsLLMOutput,
+                agent_code="generate_competitors",
             )
-        except Exception as exc:
-            logger.warning(
-                "ai generation llm transport failed template=generate_competitors: %s",
-                exc,
-            )
-        else:
-            if isinstance(result, AgentLLMResult):
-                normalized = _normalize_llm_competitors(
-                    payload, result.parsed  # type: ignore[arg-type]
-                )
-                if normalized is not None:
-                    return _with_generation_method(normalized, "llm")
-            elif isinstance(result, AgentLLMFailure):
-                _log_llm_failure("generate_competitors", result)
+        )
+    except BusinessException:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "ai generation llm transport failed template=generate_competitors: %s",
+            exc,
+        )
+        _raise_competitors_generation_failed()
 
-    return _with_generation_method(
-        _generate_competitors_by_rules(payload),
-        "rule_fallback",
-    )
+    if isinstance(result, AgentLLMResult):
+        normalized = _normalize_llm_competitors(
+            payload, result.parsed  # type: ignore[arg-type]
+        )
+        if normalized is not None:
+            return _with_generation_method(normalized, "llm")
+    elif isinstance(result, AgentLLMFailure):
+        _log_llm_failure("generate_competitors", result)
+
+    _raise_competitors_generation_failed()
 
 
 def _format_prompt_library_references(entries: list[PromptLibrary]) -> str:
