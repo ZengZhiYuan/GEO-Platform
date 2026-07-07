@@ -668,7 +668,7 @@ class AiQuestionsGenerateIn(BaseModel):
     industry: str = Field(default="文旅演艺", max_length=100)
     competitors: list[str] = Field(default_factory=list, max_length=20)
     is_use_model: bool = Field(default=True, description="是否使用 geo_prompt_library 模板参考")
-    limit: int = Field(default=5, ge=1, le=50)
+    limit: int = Field(default=5, ge=1, le=10)
 
     @field_validator("brand_name", mode="before")
     @classmethod
@@ -708,8 +708,15 @@ class AiGeneratedQuestionOut(BaseModel):
     core_keyword: str | None = None
 
 
+class AiQuestionGroupOut(BaseModel):
+    core_keyword: str | None = None
+    prompt_type: str | None = None
+    questions: list[AiGeneratedQuestionOut]
+
+
 class AiQuestionsGenerateOut(BaseModel):
     questions: list[AiGeneratedQuestionOut]
+    groups: list[AiQuestionGroupOut] = Field(default_factory=list)
     generation_method: str = Field(
         description="llm 表示 Agent LLM 生成；rule_fallback 表示规则兜底"
     )

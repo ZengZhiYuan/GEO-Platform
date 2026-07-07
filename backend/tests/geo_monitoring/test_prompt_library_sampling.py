@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import random
 
+from sqlalchemy import delete
+
 from app.geo_monitoring.models import PromptLibrary
 from app.geo_monitoring.repositories import prompt_library as prompt_library_repo
 
@@ -67,6 +69,19 @@ def _seed_grouped_entries(session_factory) -> None:
         db.commit()
     finally:
         db.close()
+
+
+def _clear_prompt_library(db) -> None:
+    """清空 geo_prompt_library，让依赖精确分组的采样用例在受控数据下断言。
+
+    session_factory fixture 会注入大量 LIB_WL_* / LIB_* 种子（industry=文旅演艺，
+    enabled=True），这些种子会参与 select_random_template_samples 的按核心词分组，
+    导致 sample_count 较小、rng 固定时随机选到的可能是种子组而非测试条目。
+    受影响的采样用例需先清表再插入测试数据，以隔离全局种子干扰（生产采样逻辑不变）。
+    """
+
+    db.execute(delete(PromptLibrary))
+    db.commit()
 
 
 def test_select_random_template_samples_one_per_group(session_factory):
@@ -152,6 +167,7 @@ def test_select_random_template_samples_treats_whitespace_as_empty_group(
 ):
     db = session_factory()
     try:
+        _clear_prompt_library(db)
         for prompt_code, keyword in (
             ("NULL_ONLY", None),
             ("EMPTY_ONLY", ""),
@@ -185,6 +201,7 @@ def test_select_random_template_samples_can_select_whitespace_only_entry(
 ):
     db = session_factory()
     try:
+        _clear_prompt_library(db)
         db.add(
             PromptLibrary(
                 prompt_code="WS_ONLY",

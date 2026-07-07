@@ -79,6 +79,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "AGENT_LLM_MAX_ATTEMPTS",
         "AI_GENERATION_LLM_ENABLED",
         "AI_GENERATION_TIMEOUT_SECONDS",
+        "AI_GENERATION_MAX_ATTEMPTS",
         "AI_GENERATION_MAX_INPUT_CHARS",
         "EVALUATION_TAGS_LLM_ENABLED",
         "EVALUATION_TAGS_LLM_MIN_ANSWERS",
@@ -339,6 +340,11 @@ def test_database_and_redis_urls_are_required_without_env_file(monkeypatch, tmp_
 def test_invalid_connection_urls_are_rejected(tmp_path, field_name, value):
     with pytest.raises(ValidationError):
         make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: value})
+
+
+def test_ai_generation_max_attempts_must_be_positive(tmp_path):
+    with pytest.raises(ValidationError, match="AI_GENERATION_MAX_ATTEMPTS"):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), AI_GENERATION_MAX_ATTEMPTS=0)
 
 
 def test_nacos_can_be_disabled_without_server_addresses(tmp_path):

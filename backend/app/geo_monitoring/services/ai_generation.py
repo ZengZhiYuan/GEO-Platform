@@ -31,6 +31,7 @@ from app.geo_monitoring.schemas import (
     AiBrandWordsGenerateIn,
     AiCompetitorsGenerateIn,
     AiGeneratedQuestionOut,
+    AiQuestionGroupOut,
     AiQuestionsGenerateIn,
 )
 from app.geo_monitoring.services import projects as project_service
@@ -85,7 +86,7 @@ def _build_ai_generation_llm_client(
         model=base_config.model,
         provider=base_config.provider,
         timeout_seconds=float(cfg.AI_GENERATION_TIMEOUT_SECONDS),
-        max_attempts=base_config.max_attempts,
+        max_attempts=cfg.AI_GENERATION_MAX_ATTEMPTS,
         max_input_chars=cfg.AI_GENERATION_MAX_INPUT_CHARS,
         temperature=base_config.temperature,
     )
@@ -164,7 +165,7 @@ def _require_competitors_llm_client(
         model=base_config.model,
         provider=base_config.provider,
         timeout_seconds=float(cfg.AI_GENERATION_TIMEOUT_SECONDS),
-        max_attempts=base_config.max_attempts,
+        max_attempts=cfg.AI_GENERATION_MAX_ATTEMPTS,
         max_input_chars=cfg.AI_GENERATION_MAX_INPUT_CHARS,
         temperature=base_config.temperature,
     )
@@ -422,40 +423,63 @@ def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, An
     industry = _resolve_industry(payload)
     competitor = _resolve_competitor(payload)
 
-    questions: list[dict[str, Any]] = []
-    for index in range(payload.limit):
-        prompt_type, template = _QUESTION_TEMPLATES[index % len(_QUESTION_TEMPLATES)]
-        prompt_text = template.format(
-            brand=brand_name,
-            topic=topic,
-            category=industry,
-            competitor=competitor,
-        )
-        questions.append(
-            AiGeneratedQuestionOut(
+    groups: list[dict[str, Any]] = []
+    flat_questions: list[dict[str, Any]] = []
+    for prompt_type, template in _QUESTION_TEMPLATES:
+        group_questions: list[dict[str, Any]] = []
+        core_keyword = _resolve_core_keyword(payload, prompt_type)
+        for _ in range(payload.limit):
+            prompt_text = template.format(
+                brand=brand_name,
+                topic=topic,
+                category=industry,
+                competitor=competitor,
+            )
+            dumped = AiGeneratedQuestionOut(
                 prompt_text=prompt_text,
                 prompt_type=prompt_type,
-                core_keyword=_resolve_core_keyword(payload, prompt_type),
+                core_keyword=core_keyword,
+            ).model_dump(mode="json")
+            group_questions.append(dumped)
+            flat_questions.append(dumped)
+        groups.append(
+            AiQuestionGroupOut(
+                core_keyword=None,
+                prompt_type=prompt_type,
+                questions=group_questions,
             ).model_dump(mode="json")
         )
-    return {"questions": questions}
+    return {"questions": flat_questions, "groups": groups}
 
 
-def _normalize_llm_questions(
+def _normalize_llm_question_groups(
     payload: AiQuestionsGenerateIn, parsed: AiQuestionsLLMOutput
 ) -> dict[str, Any] | None:
-    questions: list[dict[str, Any]] = []
-    for item in parsed.questions[: payload.limit]:
-        questions.append(
-            AiGeneratedQuestionOut(
+    groups_out: list[dict[str, Any]] = []
+    flat_questions: list[dict[str, Any]] = []
+    for group in parsed.groups:
+        core_keyword = group.core_keyword.strip()
+        group_questions: list[dict[str, Any]] = []
+        for item in group.questions[: payload.limit]:
+            dumped = AiGeneratedQuestionOut(
                 prompt_text=item.prompt_text.strip(),
                 prompt_type=item.prompt_type,
-                core_keyword=item.core_keyword,
+                core_keyword=core_keyword,
+            ).model_dump(mode="json")
+            group_questions.append(dumped)
+            flat_questions.append(dumped)
+        if not group_questions:
+            continue
+        groups_out.append(
+            AiQuestionGroupOut(
+                core_keyword=core_keyword,
+                prompt_type=None,
+                questions=group_questions,
             ).model_dump(mode="json")
         )
-    if not questions:
+    if not groups_out:
         return None
-    return {"questions": questions}
+    return {"questions": flat_questions, "groups": groups_out}
 
 
 def generate_questions(
@@ -498,7 +522,7 @@ def generate_questions(
             )
         else:
             if isinstance(result, AgentLLMResult):
-                normalized = _normalize_llm_questions(
+                normalized = _normalize_llm_question_groups(
                     payload, result.parsed  # type: ignore[arg-type]
                 )
                 if normalized is not None:

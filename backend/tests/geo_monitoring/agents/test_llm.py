@@ -21,6 +21,7 @@ from app.geo_monitoring.agents.llm import (
     AgentLLMResult,
     create_agent_llm_client,
 )
+from app.geo_monitoring.agents import llm as llm_module
 from app.geo_monitoring.agents.schemas import (
     InsightSummaryOutput,
     RecommendationIntentOutput,
@@ -109,6 +110,24 @@ def _request(**overrides: Any) -> AgentLLMRequest:
 
 def _client(transport: FakeTransport, **config_overrides: Any) -> AgentLLMClient:
     return create_agent_llm_client(_config(**config_overrides), transport=transport)
+
+
+def test_openai_chat_transport_disables_sdk_retries(monkeypatch):
+    captured: dict[str, Any] = {}
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(llm_module, "AsyncOpenAI", FakeAsyncOpenAI)
+
+    llm_module.OpenAIChatTransport(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        timeout_seconds=5.0,
+    )
+
+    assert captured["max_retries"] == 0
 
 
 def test_success_structured_output():
