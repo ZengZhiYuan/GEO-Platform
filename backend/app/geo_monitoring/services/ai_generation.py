@@ -109,6 +109,10 @@ def _format_keyword_list(values: list[str]) -> str:
     return "、".join(values)
 
 
+def _enable_thinking_extra_body(enable_thinking: bool) -> dict[str, Any] | None:
+    return {"enable_thinking": True} if enable_thinking else None
+
+
 async def _generate_structured(
     *,
     client: AgentLLMClient,
@@ -116,6 +120,7 @@ async def _generate_structured(
     variables: dict[str, Any],
     output_schema: type,
     agent_code: str,
+    extra_body: dict[str, Any] | None = None,
 ) -> AgentLLMResult | AgentLLMFailure:
     request = AgentLLMRequest(
         template_key=template_key,
@@ -123,6 +128,7 @@ async def _generate_structured(
         output_schema=output_schema,
         agent_code=agent_code,
         request_id=f"ai-gen-{uuid.uuid4().hex[:12]}",
+        extra_body=extra_body,
     )
     return await client.generate_structured(request)
 
@@ -253,6 +259,7 @@ def generate_brand_words(
                     },
                     output_schema=AiBrandWordsLLMOutput,
                     agent_code="generate_brand_words",
+                    extra_body=_enable_thinking_extra_body(payload.enable_thinking),
                 )
             )
         except Exception as exc:
@@ -345,6 +352,7 @@ def generate_competitors(
                 },
                 output_schema=AiCompetitorsLLMOutput,
                 agent_code="generate_competitors",
+                extra_body=_enable_thinking_extra_body(payload.enable_thinking),
             )
         )
     except BusinessException:
@@ -513,6 +521,7 @@ def generate_questions(
                     },
                     output_schema=AiQuestionsLLMOutput,
                     agent_code="generate_questions",
+                    extra_body=_enable_thinking_extra_body(payload.enable_thinking),
                 )
             )
         except Exception as exc:

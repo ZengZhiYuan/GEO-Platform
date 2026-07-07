@@ -609,6 +609,10 @@ class AiBrandWordsGenerateIn(BaseModel):
     category: str | None = Field(default=None, max_length=100)
     official_domain: str | None = Field(default=None, max_length=255)
     limit: int = Field(default=10, ge=1, le=50)
+    enable_thinking: bool = Field(
+        default=False,
+        description="是否开启模型深度思考，默认不开启；开启后响应时间会显著增加",
+    )
 
     @field_validator("brand_name", mode="before")
     @classmethod
@@ -635,6 +639,10 @@ class AiCompetitorsGenerateIn(BaseModel):
     category: str | None = Field(default=None, max_length=100)
     region: str | None = Field(default=None, max_length=100)
     limit: int = Field(default=5, ge=1, le=20)
+    enable_thinking: bool = Field(
+        default=False,
+        description="是否开启模型深度思考，默认不开启；开启后响应时间会显著增加",
+    )
 
     @field_validator("brand_name", mode="before")
     @classmethod
@@ -669,6 +677,10 @@ class AiQuestionsGenerateIn(BaseModel):
     competitors: list[str] = Field(default_factory=list, max_length=20)
     is_use_model: bool = Field(default=True, description="是否使用 geo_prompt_library 模板参考")
     limit: int = Field(default=5, ge=1, le=10)
+    enable_thinking: bool = Field(
+        default=False,
+        description="是否开启模型深度思考，默认不开启；开启后响应时间会显著增加",
+    )
 
     @field_validator("brand_name", mode="before")
     @classmethod
