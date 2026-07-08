@@ -110,8 +110,7 @@ def _format_keyword_list(values: list[str]) -> str:
 
 
 def _enable_thinking_extra_body(enable_thinking: bool) -> dict[str, Any] | None:
-    return {"enable_thinking": True} if enable_thinking else None
-
+    return {"enable_thinking": enable_thinking}
 
 async def _generate_structured(
     *,
