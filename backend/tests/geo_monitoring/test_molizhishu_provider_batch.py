@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from hashlib import sha256
 
 import httpx
@@ -12,6 +11,7 @@ import respx
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.geo_monitoring.adapters.errors import ErrorCategory
 from app.geo_monitoring.adapters.key_pool import ApiKeyCredential, CredentialKeyPool
 from app.geo_monitoring.adapters.molizhishu import MolizhishuAdapter
 from app.geo_monitoring.adapters.registry import AdapterRegistry
@@ -42,6 +42,7 @@ from app.geo_monitoring.services.provider_batches import (
 )
 from app.geo_monitoring.services.platforms import MOLIZHISHU_PLATFORM_MAPPINGS
 from app.geo_monitoring.services.runs import refresh_run_aggregation
+from app.core.timezone import now_store
 
 BASE_URL = "https://molizhishu.test"
 PLATFORM_CODES = [
@@ -1275,3 +1276,366 @@ def test_batch_callback_processes_subtask_list(db, provider_batch_env):
     assert batch.raw_result_json.get("callback") is not None
     assert task.status == "success"
     assert answer_repo.get_by_task_id(db, task.id) is not None
+
+
+# ---------------------------------------------------------------------------
+# ProviderBatch poll-limit final sweep（采集侧可靠性 A）
+# 达到 COLLECTION_MOLIZHISHU_MAX_POLLS 时，先对仍未终态的 subtask 做最后一次
+# result 查询：已完成的回填为 success，仍 pending 的才标 failed(pending)。
+# ---------------------------------------------------------------------------
+
+
+def _patch_analysis_enqueue(monkeypatch):
+    """记录 maybe_enqueue_run_analysis 调用（兼容 force 形参与旧签名）。"""
+    import app.worker.actors.analysis as analysis_module
+
+    calls: list[dict] = []
+
+    def fake_maybe_enqueue(run_id, *, db=None, **kwargs):
+        calls.append(
+            {
+                "run_id": run_id,
+                "force": kwargs.get("force"),
+                "has_db": db is not None,
+            }
+        )
+        return True
+
+    monkeypatch.setattr(analysis_module, "maybe_enqueue_run_analysis", fake_maybe_enqueue)
+    return calls
+
+
+def _seed_submitted_batch_at_poll_limit(
+    db: Session,
+    batch: ProviderBatch,
+    tasks: list[QueryTask],
+    *,
+    provider_task_id: str,
+    poll_count: int,
+) -> None:
+    """把 batch 预置为「已提交 + 轮询计数到 MAX_POLLS-1」，tasks 处于 running。
+
+    这样一次 execute_provider_batch 会：主循环把 subtask 查为 pending（pending_any=True），
+    _record_provider_batch_poll 把 poll_count 推到 MAX_POLLS，随即触发 final sweep。
+    """
+    batch.provider_task_id = provider_task_id
+    batch.status = "processing"
+    batch.submitted_at = now_store()
+    batch.raw_status_json = {"poll_count": poll_count}
+    for index, task in enumerate(tasks):
+        subtask_id = f"{provider_task_id}-sub-{index}"
+        task.status = "running"
+        task.provider_name = "molizhishu"
+        task.provider_task_id = provider_task_id
+        task.provider_subtask_id = subtask_id
+        request_json = dict(task.request_json or {})
+        request_json["molizhishu_task_id"] = provider_task_id
+        request_json["molizhishu_subtask_id"] = subtask_id
+        task.request_json = request_json
+    db.commit()
+
+
+def _pending_result_response() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "success": True,
+            "code": 200,
+            "message": "ok",
+            "data": {"status": "processing"},
+        },
+    )
+
+
+def _completed_result_response(subtask_id: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "success": True,
+            "code": 200,
+            "message": "ok",
+            "data": {
+                "status": "completed",
+                "answerContent": f"最终答案 {subtask_id}",
+            },
+        },
+    )
+
+
+@respx.mock
+def test_final_sweep_recovers_pending_subtasks_when_poll_limit_reached(
+    db, provider_batch_env, monkeypatch
+):
+    analysis_calls = _patch_analysis_enqueue(monkeypatch)
+
+    run = _seed_large_molizhishu_run(db, prompt_count=2, platform_codes=PLATFORM_CODES[:1])
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    assert len(tasks) == 2
+
+    max_polls = provider_batch_env.settings.COLLECTION_MOLIZHISHU_MAX_POLLS
+    _seed_submitted_batch_at_poll_limit(
+        db, batch, tasks, provider_task_id="task-sweep-ok", poll_count=max_polls - 1
+    )
+
+    call_counts: dict[str, int] = {}
+
+    def _result_handler(request: httpx.Request) -> httpx.Response:
+        subtask_id = request.url.path.rsplit("/", 1)[-1]
+        count = call_counts.get(subtask_id, 0) + 1
+        call_counts[subtask_id] = count
+        # 主循环（第 1 次）返回 pending；final sweep（第 2 次）返回 completed
+        if count == 1:
+            return _pending_result_response()
+        return _completed_result_response(subtask_id)
+
+    respx.get(f"{BASE_URL}/task/status/task-sweep-ok").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+    respx.get(url__regex=rf"{BASE_URL}/task/result/task-sweep-ok/.+").mock(
+        side_effect=_result_handler
+    )
+
+    result = asyncio.run(collection_service.execute_provider_batch(batch.id))
+    assert result.should_retry is False
+
+    db.expire_all()
+    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    assert all(task.status == "success" for task in tasks)
+    for task in tasks:
+        answer = answer_repo.get_by_task_id(db, task.id)
+        assert answer is not None
+        assert answer.raw_text.startswith("最终答案")
+
+    batch = db.get(ProviderBatch, batch.id)
+    run = db.get(MonitorRun, run.id)
+    assert batch.status == "completed"
+    assert batch.completed_items == len(tasks)
+    assert run.status == "completed"
+    assert analysis_calls and analysis_calls[0]["run_id"] == run.id
+
+
+@respx.mock
+def test_final_sweep_marks_still_pending_subtask_failed_at_poll_limit(
+    db, provider_batch_env, monkeypatch
+):
+    analysis_calls = _patch_analysis_enqueue(monkeypatch)
+
+    run = _seed_large_molizhishu_run(db, prompt_count=2, platform_codes=PLATFORM_CODES[:1])
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    assert len(tasks) == 2
+    recovered_task, stranded_task = tasks[0], tasks[1]
+
+    max_polls = provider_batch_env.settings.COLLECTION_MOLIZHISHU_MAX_POLLS
+    _seed_submitted_batch_at_poll_limit(
+        db, batch, tasks, provider_task_id="task-sweep-partial", poll_count=max_polls - 1
+    )
+    stranded_subtask_id = stranded_task.provider_subtask_id
+
+    call_counts: dict[str, int] = {}
+
+    def _result_handler(request: httpx.Request) -> httpx.Response:
+        subtask_id = request.url.path.rsplit("/", 1)[-1]
+        count = call_counts.get(subtask_id, 0) + 1
+        call_counts[subtask_id] = count
+        if subtask_id == stranded_subtask_id:
+            # 始终 pending → final sweep 仍 pending → 标 failed(pending)
+            return _pending_result_response()
+        # 其余 subtask：主循环 pending，final sweep completed
+        if count == 1:
+            return _pending_result_response()
+        return _completed_result_response(subtask_id)
+
+    respx.get(f"{BASE_URL}/task/status/task-sweep-partial").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+    respx.get(url__regex=rf"{BASE_URL}/task/result/task-sweep-partial/.+").mock(
+        side_effect=_result_handler
+    )
+
+    result = asyncio.run(collection_service.execute_provider_batch(batch.id))
+    assert result.should_retry is False
+
+    db.expire_all()
+    recovered_task = db.get(QueryTask, recovered_task.id)
+    stranded_task = db.get(QueryTask, stranded_task.id)
+    assert recovered_task.status == "success"
+    assert answer_repo.get_by_task_id(db, recovered_task.id) is not None
+    assert stranded_task.status == "failed"
+    assert stranded_task.error_code == "pending"
+    assert "batch poll limit exceeded" in (stranded_task.error_message or "")
+
+    batch = db.get(ProviderBatch, batch.id)
+    run = db.get(MonitorRun, run.id)
+    assert batch.status == "partial_completed"
+    assert run.status == "partial_success"
+    assert analysis_calls and analysis_calls[0]["run_id"] == run.id
+
+
+@respx.mock
+def test_final_sweep_is_idempotent_no_duplicate_answers(
+    db, provider_batch_env, monkeypatch
+):
+    analysis_calls = _patch_analysis_enqueue(monkeypatch)
+
+    run = _seed_large_molizhishu_run(db, prompt_count=1, platform_codes=PLATFORM_CODES[:1])
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    assert len(tasks) == 1
+
+    max_polls = provider_batch_env.settings.COLLECTION_MOLIZHISHU_MAX_POLLS
+    _seed_submitted_batch_at_poll_limit(
+        db, batch, tasks, provider_task_id="task-sweep-idem", poll_count=max_polls - 1
+    )
+
+    call_counts: dict[str, int] = {}
+
+    def _result_handler(request: httpx.Request) -> httpx.Response:
+        subtask_id = request.url.path.rsplit("/", 1)[-1]
+        count = call_counts.get(subtask_id, 0) + 1
+        call_counts[subtask_id] = count
+        if count == 1:
+            return _pending_result_response()
+        return _completed_result_response(subtask_id)
+
+    respx.get(f"{BASE_URL}/task/status/task-sweep-idem").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+    respx.get(url__regex=rf"{BASE_URL}/task/result/task-sweep-idem/.+").mock(
+        side_effect=_result_handler
+    )
+
+    asyncio.run(collection_service.execute_provider_batch(batch.id))
+
+    # 再次执行：batch 已终态，应直接返回，不重复写答案、不重复计数
+    second = asyncio.run(collection_service.execute_provider_batch(batch.id))
+    assert second.should_retry is False
+
+    db.expire_all()
+    task = batch_repo.list_tasks_for_batch(db, batch.id)[0]
+    assert task.status == "success"
+    answers = (
+        db.query(Answer).filter(Answer.task_id == task.id).all()
+    )
+    assert len(answers) == 1
+    batch = db.get(ProviderBatch, batch.id)
+    assert batch.completed_items == 1
+    # analysis 仅在首次终态过渡时入队一次
+    assert len(analysis_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "result_status, expected_error_code",
+    [
+        ("failed", ErrorCategory.INVALID_REQUEST.value),
+        ("error", ErrorCategory.INVALID_REQUEST.value),
+        ("stopped", ErrorCategory.CANCELLED.value),
+    ],
+)
+@respx.mock
+def test_final_sweep_marks_subtask_with_explicit_failure_status(
+    db, provider_batch_env, monkeypatch, result_status, expected_error_code
+):
+    """sweep 阶段 result 返回显式失败(failed/error/stopped)：按该错误标 failed，
+    error_code 为对应 category（非 pending/poll-limit），且不影响同 batch 其他 subtask 恢复。"""
+    analysis_calls = _patch_analysis_enqueue(monkeypatch)
+
+    run = _seed_large_molizhishu_run(db, prompt_count=2, platform_codes=PLATFORM_CODES[:1])
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    assert len(tasks) == 2
+    recovered_task, explicit_failed_task = tasks[0], tasks[1]
+
+    max_polls = provider_batch_env.settings.COLLECTION_MOLIZHISHU_MAX_POLLS
+    _seed_submitted_batch_at_poll_limit(
+        db, batch, tasks, provider_task_id="task-sweep-explicit", poll_count=max_polls - 1
+    )
+    explicit_failed_subtask_id = explicit_failed_task.provider_subtask_id
+
+    call_counts: dict[str, int] = {}
+
+    def _result_handler(request: httpx.Request) -> httpx.Response:
+        subtask_id = request.url.path.rsplit("/", 1)[-1]
+        count = call_counts.get(subtask_id, 0) + 1
+        call_counts[subtask_id] = count
+        if subtask_id == explicit_failed_subtask_id:
+            # 主循环（第 1 次）pending；final sweep（第 2 次）返回显式失败
+            if count == 1:
+                return _pending_result_response()
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": 200,
+                    "message": "ok",
+                    "data": {
+                        "status": result_status,
+                        "errorMessage": "provider exploded",
+                    },
+                },
+            )
+        # 另一个 subtask：主循环 pending，final sweep completed → 恢复 success
+        if count == 1:
+            return _pending_result_response()
+        return _completed_result_response(subtask_id)
+
+    respx.get(f"{BASE_URL}/task/status/task-sweep-explicit").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+    respx.get(url__regex=rf"{BASE_URL}/task/result/task-sweep-explicit/.+").mock(
+        side_effect=_result_handler
+    )
+
+    result = asyncio.run(collection_service.execute_provider_batch(batch.id))
+    assert result.should_retry is False
+
+    db.expire_all()
+    recovered_task = db.get(QueryTask, recovered_task.id)
+    explicit_failed_task = db.get(QueryTask, explicit_failed_task.id)
+    # 另一个 subtask 正常恢复，不受显式失败 subtask 影响
+    assert recovered_task.status == "success"
+    assert answer_repo.get_by_task_id(db, recovered_task.id) is not None
+    # 显式失败分支：标 failed，error_code 为对应 category，非 poll-limit 语义
+    assert explicit_failed_task.status == "failed"
+    assert explicit_failed_task.error_code == expected_error_code
+    assert "batch poll limit exceeded" not in (explicit_failed_task.error_message or "")
+    assert "provider exploded" in (explicit_failed_task.error_message or "")
+
+    batch = db.get(ProviderBatch, batch.id)
+    run = db.get(MonitorRun, run.id)
+    assert batch.status == "partial_completed"
+    assert run.status == "partial_success"
+    assert analysis_calls and analysis_calls[0]["run_id"] == run.id

@@ -918,7 +918,11 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
 
             if pending_any:
                 if poll_count >= settings.COLLECTION_MOLIZHISHU_MAX_POLLS:
-                    _fail_pending_provider_batch_tasks(db, batch, tasks)
+                    # 轮询上限触发 final sweep：先对每个仍未终态的 subtask 做最后一次
+                    # result 查询，已完成的回填为 success，仍 pending 的才标 failed(pending)。
+                    await _final_sweep_pending_subtasks(
+                        db, runtime, batch, tasks, items, api_key=api_key
+                    )
                     refresh_batch_counters(db, batch)
                     batch.completed_at = now_store()
                     db.commit()
@@ -1140,24 +1144,102 @@ def _increment_provider_batch_poll_count(batch: ProviderBatch) -> int:
     return _record_provider_batch_poll(batch)
 
 
-def _fail_pending_provider_batch_tasks(
+def _mark_task_poll_limit_exceeded(db: Session, task: QueryTask, now: datetime) -> None:
+    """单个 subtask 轮询上限仍 pending：标 failed(pending)。
+
+    保留 error_code=pending 与 'batch poll limit exceeded' 语义，便于第三方结果晚到
+    时（callback/repair）按该特征恢复为 success（见 _is_poll_limit_failed_task）。
+    """
+    _sync_molizhishu_provider_fields_from_request_json(task)
+    _mark_task_failed(
+        db,
+        task,
+        now,
+        error_code=ErrorCategory.PENDING.value,
+        error_message="molizhishu batch poll limit exceeded",
+    )
+
+
+async def _final_sweep_pending_subtasks(
     db: Session,
+    runtime: CollectionRuntime,
     batch: ProviderBatch,
     tasks: list[QueryTask],
+    items: list,
+    *,
+    api_key: str,
 ) -> None:
+    """达到 COLLECTION_MOLIZHISHU_MAX_POLLS 时，对仍未终态的 subtask 做最后一次 result 查询。
+
+    - result 已有 answerContent → 复用主轮询的归一化与幂等写入回填 Answer/引用/品牌匹配，
+      QueryTask 标 success；
+    - 仍 pending/assigned/processing → 标 failed(pending)，error_message 保持
+      'molizhishu batch poll limit exceeded'，供晚到结果恢复识别；
+    - result 显式失败（failed/error/stopped）→ 按该错误标 failed。
+
+    复用 _write_platform_answer_to_session 的幂等保护：重复 sweep 不重复写 Answer。
+    """
     now = now_store()
+    swept_any = False
     for task in tasks:
         if task.status in TERMINAL_TASK_STATUSES:
             continue
-        _sync_molizhishu_provider_fields_from_request_json(task)
-        _mark_task_failed(
-            db,
-            task,
-            now,
-            error_code=ErrorCategory.PENDING.value,
-            error_message="molizhishu batch poll limit exceeded",
+        swept_any = True
+        snapshot = _build_snapshot_for_task(db, runtime, task)
+        item = next(
+            (entry for entry in items if entry.query_task_id == task.id),
+            None,
         )
-    batch.error_message = "molizhishu batch poll limit exceeded"
+        if snapshot is None or item is None:
+            _mark_task_poll_limit_exceeded(db, task, now)
+            continue
+        try:
+            platform_answer = await _fetch_molizhishu_subtask_answer(
+                runtime,
+                snapshot=snapshot,
+                item=item,
+                provider_task_id=batch.provider_task_id or "",
+                api_key=api_key,
+            )
+            _write_platform_answer_to_session(
+                db,
+                snapshot,
+                platform_answer,
+                require_running=False,
+            )
+        except MolizhishuPendingError as exc:
+            request_json = dict(task.request_json or {})
+            request_json.update(exc.pending_metadata)
+            task.request_json = request_json
+            _sync_molizhishu_provider_fields_from_request_json(
+                task, metadata=exc.pending_metadata
+            )
+            _mark_task_poll_limit_exceeded(db, task, now)
+        except AdapterError as exc:
+            pending_metadata = getattr(exc, "pending_metadata", None)
+            if isinstance(pending_metadata, dict):
+                request_json = dict(task.request_json or {})
+                request_json.update(pending_metadata)
+                task.request_json = request_json
+            _sync_molizhishu_provider_fields_from_request_json(
+                task,
+                metadata=(
+                    pending_metadata
+                    if isinstance(pending_metadata, dict)
+                    else None
+                ),
+            )
+            _mark_task_failed(
+                db,
+                task,
+                now,
+                error_code=exc.category.value,
+                error_message=exc.sanitized_message(),
+                provider_error_message=getattr(exc, "provider_error_message", None),
+            )
+    # 仅当确实扫到了未终态 subtask 时才落 poll-limit 批级错误（保留原语义用于恢复识别）
+    if swept_any:
+        batch.error_message = "molizhishu batch poll limit exceeded"
 
 
 def _mark_provider_batch_cancelled(db: Session, batch: ProviderBatch) -> None:
@@ -2016,6 +2098,52 @@ def _dispatch_molizhishu_batch_callback(
     return _aggregate_molizhishu_callback_outcomes(outcomes)
 
 
+def _task_provider_subtask_id(task: QueryTask) -> str | None:
+    """读取任务的 provider subtask id（优先结构化字段，回退 request_json）。"""
+    sub = task.provider_subtask_id
+    if isinstance(sub, str) and sub.strip():
+        return sub.strip()
+    request_json = task.request_json or {}
+    fallback = request_json.get("molizhishu_subtask_id")
+    if isinstance(fallback, str) and fallback.strip():
+        return fallback.strip()
+    return None
+
+
+def _is_poll_limit_failed_task(task: QueryTask, provider_subtask_id: str) -> bool:
+    """任务是否为「轮询上限误判 failed、可由晚到结果恢复」的目标。
+
+    判据：status==failed、error_code==pending、error_message 含 'batch poll limit
+    exceeded'、且 provider_subtask_id 与命中的子任务一致。满足时晚到结果（callback/
+    repair）可将其恢复为 success 并回填 Answer。
+    """
+    if task.status != "failed":
+        return False
+    if task.error_code != ErrorCategory.PENDING.value:
+        return False
+    if "batch poll limit exceeded" not in (task.error_message or ""):
+        return False
+    return _task_provider_subtask_id(task) == provider_subtask_id
+
+
+def _reset_task_for_late_result_recovery(task: QueryTask) -> None:
+    """把因轮询上限误判 failed 的任务重置为可重新写入答案的状态。
+
+    清理 pending/failed 错误字段并回到 running，使幂等写入 ``_write_platform_answer_to_session``
+    能正常落 Answer 并标 success；调用方负责后续 refresh_run_aggregation 与按需重算触发。
+    """
+    now = now_store()
+    task.status = "running"
+    task.error_code = None
+    task.error_message = None
+    task.last_error_code = None
+    task.last_error_message = None
+    task.completed_at = None
+    task.finished_at = None
+    if task.started_at is None:
+        task.started_at = now
+
+
 def _handle_molizhishu_single_subtask_callback(
     db: Session,
     payload: dict[str, Any],
@@ -2176,6 +2304,16 @@ def _handle_molizhishu_single_subtask_callback(
     locked_task.provider_task_id = provider_task_id
     locked_task.provider_subtask_id = provider_subtask_id
 
+    # 晚到结果恢复：若任务因轮询上限被误判 failed（且 subtask 匹配），先记录恢复前的
+    # run 状态，再把任务重置为可写入状态，交由下方幂等写入回填 Answer 并标 success。
+    pre_recovery_run = db.get(MonitorRun, snapshot.run_id)
+    pre_recovery_status = pre_recovery_run.status if pre_recovery_run else None
+    recovered_from_poll_limit = _is_poll_limit_failed_task(
+        locked_task, provider_subtask_id
+    )
+    if recovered_from_poll_limit:
+        _reset_task_for_late_result_recovery(locked_task)
+
     try:
         created = _write_platform_answer_to_session(
             db,
@@ -2202,6 +2340,16 @@ def _handle_molizhishu_single_subtask_callback(
 
     _refresh_provider_batch_after_task(db, locked_task)
     _after_task_terminal(db, snapshot.run_id)
+    # 仅当恢复前 run 早已终态（首次过渡不会再触发分析）时，才 force 重算刷新洞察；
+    # run 仍在采集中时由上方 _after_task_terminal 的自然终态过渡负责入队分析。
+    if recovered_from_poll_limit:
+        from app.geo_monitoring.services.runs import (
+            RUN_TERMINAL_STATUSES,
+            retrigger_run_analysis_after_recovery,
+        )
+
+        if pre_recovery_status in RUN_TERMINAL_STATUSES:
+            retrigger_run_analysis_after_recovery(db, snapshot.run_id)
     outcome = "processed" if created else "duplicate"
     logger.info(
         "molizhishu callback %s task_id=%s subtask_id=%s query_task_id=%s",

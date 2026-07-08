@@ -337,6 +337,38 @@ def on_query_task_terminal(db: Session, run_id: int) -> None:
         maybe_enqueue_run_analysis(run_id, db=db)
 
 
+def retrigger_run_analysis_after_recovery(db: Session, run_id: int) -> bool:
+    """晚到结果回填后，对「已终态且已有有效答案」的 run 重新触发分析（force 重算）。
+
+    与 ``on_query_task_terminal`` 的首次终态过渡入队互补：当第三方结果晚到（callback/
+    repair）把因轮询上限误判 failed 的 QueryTask 恢复为 success 时，run 通常早已终态、
+    分析已落 skipped/completed/partial_success，首次过渡不会再触发分析，因此需要 force
+    重算刷新洞察。
+
+    force 重算能力依赖 feat/geo-agent-analysis 的 ``maybe_enqueue_run_analysis(force=True)``
+    改造（见 docs/change-notes/analysis-reliability-dashboard-non-null.md），尚未合入本分支；
+    此处做版本兼容——签名支持 force 时带 ``force=True`` 调用，否则回退当前签名（对已分析
+    过的 run 为 no-op）。不在本分支重复实现分析触发逻辑。
+    """
+    run = run_repo.get_by_id(db, run_id)
+    if run is None or run.is_deleted:
+        return False
+    if run.status not in RUN_TERMINAL_STATUSES:
+        return False
+    if (run.valid_answer_count or 0) <= 0:
+        return False
+    from app.worker.actors.analysis import maybe_enqueue_run_analysis
+
+    try:
+        return maybe_enqueue_run_analysis(run_id, force=True, db=db)
+    except TypeError as exc:
+        # 仅吞掉 force 形参缺失的 TypeError；其他 TypeError 仍抛出。
+        if "force" in str(exc):
+            # TODO(analysis-reliability): geo-agent-analysis 合入 force 重算后移除兼容分支
+            return maybe_enqueue_run_analysis(run_id, db=db)
+        raise
+
+
 # 将运行标记为采集中并入队全部 QueryTask
 def _start_collection(db: Session, run_id: int) -> None:
     from app.geo_monitoring.services import collection as collection_service
