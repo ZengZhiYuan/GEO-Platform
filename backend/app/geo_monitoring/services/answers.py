@@ -9,7 +9,10 @@ from app.geo_monitoring.models import Answer, Prompt
 from app.geo_monitoring.repositories import answers as answer_repo
 from app.geo_monitoring.repositories import runs as run_repo
 from app.geo_monitoring.schemas import AnswerCreate, AnswerDetailRead, AnswerRead
-from app.geo_monitoring.services.answer_metadata import build_answer_metadata_fields
+from app.geo_monitoring.services.answer_metadata import (
+    build_answer_metadata_fields,
+    truncate_text,
+)
 
 
 # 按 ID 查询答案，不存在则抛业务异常
@@ -36,11 +39,25 @@ def build_answer_detail_read(db: Session, answer: Answer) -> AnswerDetailRead:
     prompt = _load_prompt_for_answer(db, answer)
     base = AnswerRead.model_validate(answer).model_dump()
     metadata = build_answer_metadata_fields(answer.raw_response_json)
+    reasoning = answer.reasoning
+    reasoning_content = reasoning.reasoning_content if reasoning else None
+    reasoning_summary = reasoning.reasoning_summary if reasoning else None
+    # 有独立推理记录时，reasoning_text 优先取完整推理内容（截断展示）；
+    # 否则回退 raw_response metadata（受 COLLECTION_RAW_RESPONSE_ENABLED 影响）。
+    reasoning_text = (
+        truncate_text(reasoning_content)
+        if reasoning_content is not None
+        else metadata["reasoning_text"]
+    )
     return AnswerDetailRead(
         **base,
         prompt_text=prompt.prompt_text,
         prompt_type=prompt.prompt_type,
-        **metadata,
+        reasoning_text=reasoning_text,
+        reasoning_summary=reasoning_summary,
+        reasoning_content=reasoning_content,
+        search_keywords=metadata["search_keywords"],
+        raw_response_safe=metadata["raw_response_safe"],
         citations=answer.citations,
         brand_results=answer.brand_results,
     )

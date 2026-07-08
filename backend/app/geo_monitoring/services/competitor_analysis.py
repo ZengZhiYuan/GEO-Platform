@@ -482,7 +482,7 @@ def _empty_payload(
         "has_analysis_data": False,
         "kpis": {
             "mention_rate": None,
-            "mention_count": 0,
+            "mention_count": None,
             "average_rank": None,
             "top1_rate": None,
             "share_of_voice": None,

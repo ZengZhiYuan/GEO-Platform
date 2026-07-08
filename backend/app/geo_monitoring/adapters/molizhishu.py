@@ -162,6 +162,8 @@ class MolizhishuAdapter:
             raw_response=raw_response,
             page_screenshot_url=_extract_page_screenshot(result_data),
             provider_sentiment=_extract_provider_sentiment(result_data),
+            reasoning_summary=_extract_reasoning_summary(result_data),
+            reasoning_content=_extract_reasoning_content(result_data),
         )
 
     async def _submit_task(
@@ -522,6 +524,26 @@ def _extract_provider_sentiment(data: dict[str, Any]) -> str | None:
     return None
 
 
+def _reasoning_process(data: dict[str, Any]) -> dict[str, Any]:
+    process = _result_payload(data).get("reasoningProcess")
+    return process if isinstance(process, dict) else {}
+
+
+def _extract_reasoning_summary(data: dict[str, Any]) -> str | None:
+    summary = _reasoning_process(data).get("summary")
+    if isinstance(summary, str) and summary.strip():
+        return summary.strip()
+    return None
+
+
+def _extract_reasoning_content(data: dict[str, Any]) -> str | None:
+    # 完整保留推理内容，不做截断（截断仅用于 raw_response_safe 展示）
+    content = _reasoning_process(data).get("content")
+    if isinstance(content, str) and content.strip():
+        return content
+    return None
+
+
 def _extract_icon_url(item: dict[str, Any]) -> str | None:
     """从 citation/reference 项提取 icon URL，兼容字符串与对象形式。"""
     icon = item.get("icon")
@@ -743,6 +765,8 @@ def platform_answer_from_molizhishu_result(
         raw_response=raw_response or {"result": envelope},
         page_screenshot_url=_extract_page_screenshot(envelope),
         provider_sentiment=_extract_provider_sentiment(envelope),
+        reasoning_summary=_extract_reasoning_summary(envelope),
+        reasoning_content=_extract_reasoning_content(envelope),
     )
 
 

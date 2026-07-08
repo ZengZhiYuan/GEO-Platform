@@ -121,6 +121,35 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "不要照搬模板中的其他品牌名；仅在自然需要时写入品牌名、区域或竞品。"
         ),
     ),
+    "generate_core_keyword_questions": PromptTemplate(
+        key="generate_core_keyword_questions",
+        version="1.0.0",
+        system=(
+            "你是 AI 应用监测配置助手。根据给定核心词，"
+            "生成用于 AI 平台监测的真实用户自然提问候选。"
+            "只输出符合 JSON Schema 的 JSON，不要输出其它内容。"
+        ),
+        user=(
+            "核心词：{core_keyword}\n"
+            "适用行业：{industry}\n"
+            "问题数量上限：{limit}\n\n"
+            "输出字段：groups（数组，含 1 个 group，"
+            "其 core_keyword 为传入的核心词，"
+            "questions 含 {limit} 条；每项含 prompt_text、prompt_type）。"
+            "prompt_type 只能是 "
+            "brand_sentiment|brand_info|category_sentiment|"
+            "competitor_comparison|category_recommendation 之一，"
+            "由你根据核心词语义判断归类。\n"
+            "生成规则：\n"
+            "1. 围绕核心词从不同角度（介绍、评价、推荐、对比等）"
+            "生成 {limit} 条语义多样的自然提问。\n"
+            "2. prompt_text 要像真实用户在 AI 应用中的简短自然提问，"
+            "只表达一个清晰意图，语句必须通顺；"
+            "不要出现 core_keyword、prompt_type 等字段名或标签说明。\n"
+            "3. 核心词是问题归类标签；"
+            "不要为了覆盖核心词而把它原样、生硬地塞进 prompt_text。"
+        ),
+    ),
     "cluster_evaluation_tags": PromptTemplate(
         key="cluster_evaluation_tags",
         version="1.0.0",

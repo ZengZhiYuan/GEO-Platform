@@ -644,6 +644,12 @@ class Answer(BaseModel):
         "AnswerBrandResult",
         back_populates="answer",
     )
+    reasoning: Mapped["AnswerReasoning | None"] = relationship(
+        "AnswerReasoning",
+        back_populates="answer",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
 
 
 # 回答引用：AI 回答中引用的外部来源链接与摘要。
@@ -712,6 +718,24 @@ class AnswerBrandResult(BaseModel):
         JSON_VALUE, default=dict, server_default=text("'{}'"), nullable=False
     )
     answer: Mapped[Answer] = relationship("Answer", back_populates="brand_results")
+
+
+# 回答推理过程：存储 provider 返回的完整推理内容，独立于 geo_answer 主表。
+class AnswerReasoning(BaseModel):
+    __tablename__ = "geo_answer_reasoning"
+    __table_args__ = (
+        UniqueConstraint("answer_id", name="uq_geo_answer_reasoning_answer"),
+    )
+
+    answer_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_answer.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    provider_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reasoning_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reasoning_content: Mapped[str] = mapped_column(Text, nullable=False)
+    answer: Mapped[Answer] = relationship("Answer", back_populates="reasoning")
 
 
 # 监测计划：按 cron 表达式定时触发项目监测运行。

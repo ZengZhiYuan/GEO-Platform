@@ -434,7 +434,7 @@ def test_run_analysis_accepts_explicit_fake_llm_client(session_factory, monkeypa
 
 def test_extra_body_passed_on_main_call():
     transport = FakeTransport(
-        [_completion(json.dumps(_sentiment_payload(), ensure_ascii=False))]
+        [_completion(json.dumps(_recommendation_payload(), ensure_ascii=False))]
     )
     client = _client(transport)
 
@@ -450,7 +450,7 @@ def test_extra_body_passed_on_main_call():
 
 def test_extra_body_absent_when_not_provided():
     transport = FakeTransport(
-        [_completion(json.dumps(_sentiment_payload(), ensure_ascii=False))]
+        [_completion(json.dumps(_recommendation_payload(), ensure_ascii=False))]
     )
     client = _client(transport)
 
@@ -464,7 +464,7 @@ def test_extra_body_not_passed_on_repair_call():
     transport = FakeTransport(
         [
             _completion("not-json"),
-            _completion(json.dumps(_sentiment_payload(), ensure_ascii=False)),
+            _completion(json.dumps(_recommendation_payload(), ensure_ascii=False)),
         ]
     )
     client = _client(transport)

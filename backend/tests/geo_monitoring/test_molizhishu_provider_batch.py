@@ -82,6 +82,236 @@ def test_plan_50_prompts_5_platforms_splits_into_three_batches():
     assert sum(len(chunk) for chunk in chunks) == 250
 
 
+def _make_rect_items(prompt_count: int, platform_count: int) -> list[ProviderBatchItem]:
+    """生成 prompt×platform 完整矩阵 items，platform 维度使用互异 provider platform。"""
+    items: list[ProviderBatchItem] = []
+    task_id = 1
+    for prompt_index in range(prompt_count):
+        for platform_index in range(platform_count):
+            items.append(
+                ProviderBatchItem(
+                    query_task_id=task_id,
+                    prompt_id=prompt_index + 1,
+                    platform_code=f"molizhishu_plat{platform_index}_web",
+                    prompt_text=f"问题 {prompt_index + 1}",
+                    molizhishu_platform=f"plat{platform_index}",
+                    mode="search",
+                    screenshot=0,
+                )
+            )
+            task_id += 1
+    return items
+
+
+def _assert_chunk_rectangular(chunk: list[ProviderBatchItem]) -> None:
+    prompts, platforms, _ = build_submit_indexes(chunk)
+    assert len(prompts) * len(platforms) == len(chunk)
+
+
+def test_plan_20_prompts_6_platforms_splits_into_rectangular_batches():
+    items = _make_rect_items(20, 6)
+    chunks = plan_provider_batch_chunks(items, max_subtasks=100)
+    assert [len(chunk) for chunk in chunks] == [96, 24]
+    assert sum(len(chunk) for chunk in chunks) == 120
+    for chunk in chunks:
+        _assert_chunk_rectangular(chunk)
+
+
+def test_plan_17_prompts_6_platforms_splits_into_rectangular_batches():
+    items = _make_rect_items(17, 6)
+    chunks = plan_provider_batch_chunks(items, max_subtasks=100)
+    assert [len(chunk) for chunk in chunks] == [96, 6]
+    assert sum(len(chunk) for chunk in chunks) == 102
+    for chunk in chunks:
+        _assert_chunk_rectangular(chunk)
+
+
+def test_plan_100_prompts_1_platform_keeps_single_batch():
+    items = _make_rect_items(100, 1)
+    chunks = plan_provider_batch_chunks(items, max_subtasks=100)
+    assert [len(chunk) for chunk in chunks] == [100]
+    for chunk in chunks:
+        _assert_chunk_rectangular(chunk)
+
+
+@pytest.mark.parametrize(
+    "prompt_count, platform_count, max_subtasks",
+    [
+        (20, 6, 100),
+        (17, 6, 100),
+        (100, 1, 100),
+        (50, 5, 100),
+        (7, 3, 15),
+        (4, 3, 10),
+        (1, 1, 100),
+        (13, 7, 40),
+        (2, 6, 4),
+    ],
+)
+def test_plan_every_chunk_is_complete_cartesian_and_within_limit(
+    prompt_count, platform_count, max_subtasks
+):
+    items = _make_rect_items(prompt_count, platform_count)
+    chunks = plan_provider_batch_chunks(items, max_subtasks=max_subtasks)
+    assert sum(len(chunk) for chunk in chunks) == len(items)
+    # 所有 query_task_id 都被覆盖且无丢失/重复
+    flat_ids = [c.query_task_id for chunk in chunks for c in chunk]
+    assert sorted(flat_ids) == sorted(item.query_task_id for item in items)
+    for chunk in chunks:
+        prompts, platforms, _ = build_submit_indexes(chunk)
+        assert len(prompts) * len(platforms) == len(chunk)
+        assert len(chunk) <= max_subtasks
+
+
+def test_plan_keeps_distinct_prompt_ids_when_prompt_text_duplicates():
+    # 两个不同 prompt_id 但相同 prompt_text，必须各自成行，不被合并
+    items = [
+        ProviderBatchItem(
+            query_task_id=1,
+            prompt_id=10,
+            platform_code="molizhishu_plat0_web",
+            prompt_text="相同问题",
+            molizhishu_platform="plat0",
+            mode="search",
+            screenshot=0,
+        ),
+        ProviderBatchItem(
+            query_task_id=2,
+            prompt_id=11,
+            platform_code="molizhishu_plat0_web",
+            prompt_text="相同问题",
+            molizhishu_platform="plat0",
+            mode="search",
+            screenshot=0,
+        ),
+    ]
+    chunks = plan_provider_batch_chunks(items, max_subtasks=100)
+    assert len(chunks) == 1
+    prompts, platforms, _ = build_submit_indexes(chunks[0])
+    assert len(prompts) == 2
+    assert len(platforms) == 1
+    assert len(chunks[0]) == 2
+
+
+def test_plan_splits_by_platform_columns_when_platform_count_exceeds_max():
+    # 2 prompts × 6 platforms, max=4：平台维度本身超过上限，必须按平台列拆分
+    items = _make_rect_items(2, 6)
+    chunks = plan_provider_batch_chunks(items, max_subtasks=4)
+    assert sum(len(chunk) for chunk in chunks) == 12
+    for chunk in chunks:
+        _assert_chunk_rectangular(chunk)
+        assert len(chunk) <= 4
+
+
+def test_plan_rejects_duplicate_provider_platform_key_within_same_prompt():
+    # 两个不同 platform_code 但映射到相同 (molizhishu_platform, mode, screenshot)，
+    # 同一 prompt 下 provider 无法区分，必须 fail-fast 而非静默覆盖丢任务。
+    items = [
+        ProviderBatchItem(
+            query_task_id=1,
+            prompt_id=1,
+            platform_code="molizhishu_dup_a_web",
+            prompt_text="问题 1",
+            molizhishu_platform="dup",
+            mode="search",
+            screenshot=0,
+        ),
+        ProviderBatchItem(
+            query_task_id=2,
+            prompt_id=1,
+            platform_code="molizhishu_dup_b_web",
+            prompt_text="问题 1",
+            molizhishu_platform="dup",
+            mode="search",
+            screenshot=0,
+        ),
+    ]
+    with pytest.raises(ValueError, match="duplicate provider batch cell"):
+        plan_provider_batch_chunks(items, max_subtasks=100)
+
+
+def test_plan_preserves_prompt_then_platform_order():
+    items = _make_rect_items(5, 3)
+    chunks = plan_provider_batch_chunks(items, max_subtasks=12)
+    # 5 prompts × 3 platforms, max=12 → rows_per_block=4 → [12, 3]
+    assert [len(chunk) for chunk in chunks] == [12, 3]
+    first = chunks[0]
+    # 第一批保持 prompt1 × plat0..2 的顺序
+    assert [item.prompt_id for item in first[:3]] == [1, 1, 1]
+    assert {item.molizhishu_platform for item in first[:3]} == {"plat0", "plat1", "plat2"}
+
+
+def test_ensure_provider_batch_rectangular_rejects_incomplete_matrix():
+    from app.geo_monitoring.services.provider_batches import (
+        ensure_provider_batch_rectangular,
+    )
+
+    # 2 prompts × 2 platforms 完整矩阵应 4 条，这里只给 3 条（缺 prompt2×plat1）
+    items = [
+        ProviderBatchItem(
+            query_task_id=1,
+            prompt_id=1,
+            platform_code="molizhishu_plat0_web",
+            prompt_text="问题 1",
+            molizhishu_platform="plat0",
+            mode="search",
+            screenshot=0,
+        ),
+        ProviderBatchItem(
+            query_task_id=2,
+            prompt_id=1,
+            platform_code="molizhishu_plat1_web",
+            prompt_text="问题 1",
+            molizhishu_platform="plat1",
+            mode="search",
+            screenshot=0,
+        ),
+        ProviderBatchItem(
+            query_task_id=3,
+            prompt_id=2,
+            platform_code="molizhishu_plat0_web",
+            prompt_text="问题 2",
+            molizhishu_platform="plat0",
+            mode="search",
+            screenshot=0,
+        ),
+    ]
+    with pytest.raises(ValueError) as exc_info:
+        ensure_provider_batch_rectangular(items)
+    message = str(exc_info.value)
+    assert "provider batch is not rectangular" in message
+    assert "items=3" in message
+    assert "prompts=2" in message
+    assert "platforms=2" in message
+    assert "cartesian=4" in message
+
+
+def test_ensure_provider_batch_rectangular_accepts_complete_matrix():
+    from app.geo_monitoring.services.provider_batches import (
+        ensure_provider_batch_rectangular,
+    )
+
+    items = _make_rect_items(4, 3)
+    ensure_provider_batch_rectangular(items)  # 完整矩形不应抛出
+
+
+def test_map_subtasks_no_mismatch_for_split_rectangular_batches():
+    # 回归：旧实现 4×3 max=10 会拆成 [10,2] 非矩形，导致 provider 返回 subTaskList
+    # 数量与本地 items 不一致而 mismatch；新实现拆成 [9,3]，provider 返回
+    # len(items)=cartesian 个 subTask 时不再 mismatch。
+    items = _make_rect_items(4, 3)
+    chunks = plan_provider_batch_chunks(items, max_subtasks=10)
+    assert [len(chunk) for chunk in chunks] == [9, 3]
+    for chunk in chunks:
+        prompts, platforms, item_indexes = build_submit_indexes(chunk)
+        subtask_list = [
+            {"subTaskId": f"sub-{pidx}-{plidx}"} for pidx, plidx in item_indexes
+        ]
+        mapping = map_subtasks_to_items(subtask_list, chunk, item_indexes)
+        assert len(mapping) == len(chunk)
+        assert set(mapping) == {item.query_task_id for item in chunk}
+
+
 def test_each_query_task_maps_to_batch_and_subtask_id():
     items = _make_items(2, 2)
     prompts, platforms, item_indexes = build_submit_indexes(items)

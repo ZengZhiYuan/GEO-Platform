@@ -456,3 +456,12 @@ def _truncate_text(value: str) -> str:
     if len(value) <= _MAX_TEXT_LENGTH:
         return value
     return value[:_MAX_TEXT_LENGTH]
+
+
+def truncate_text(value: str) -> str:
+    """按展示安全策略截断文本。
+
+    仅用于 API 展示（如 reasoning_text / raw_response_safe）；geo_answer_reasoning
+    .reasoning_content 始终完整存储，不受此截断影响。
+    """
+    return _truncate_text(value)
