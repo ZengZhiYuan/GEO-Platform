@@ -727,7 +727,6 @@ class AiQuestionGroupOut(BaseModel):
 
 
 class AiQuestionsGenerateOut(BaseModel):
-    questions: list[AiGeneratedQuestionOut]
     groups: list[AiQuestionGroupOut] = Field(default_factory=list)
     generation_method: str = Field(
         description="llm 表示 Agent LLM 生成；rule_fallback 表示规则兜底"
