@@ -36,6 +36,10 @@ class PlatformAnswer:
     page_screenshot_url: str | None = None
     # provider 返回的整体情感（仅 positive/negative/neutral）
     provider_sentiment: str | None = None
+    # 推理摘要（模力指数 data.reasoningProcess.summary）
+    reasoning_summary: str | None = None
+    # 完整推理内容（模力指数 data.reasoningProcess.content），不截断
+    reasoning_content: str | None = None
 
 
 @dataclass(frozen=True)

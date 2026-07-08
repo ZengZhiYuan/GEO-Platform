@@ -32,7 +32,10 @@ from app.geo_monitoring.models import (
     Prompt,
     QueryTask,
 )
-from app.geo_monitoring.services.answer_metadata import extract_answer_metadata
+from app.geo_monitoring.services.answer_metadata import (
+    extract_answer_metadata,
+    truncate_text,
+)
 from app.geo_monitoring.services.dashboard import _select_latest_run
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.runs import get_run
@@ -204,6 +207,7 @@ def _load_prompt_answers_page(
             .options(
                 selectinload(Answer.citations),
                 selectinload(Answer.brand_results),
+                selectinload(Answer.reasoning),
             )
             .order_by(Answer.platform_code, Answer.id)
             .offset((page - 1) * page_size)
@@ -562,6 +566,16 @@ def _serialize_answer_detail(
     brand_names: dict[int, str],
 ) -> dict[str, Any]:
     metadata = extract_answer_metadata(answer.raw_response_json)
+    reasoning = answer.reasoning
+    reasoning_content = reasoning.reasoning_content if reasoning else None
+    reasoning_summary = reasoning.reasoning_summary if reasoning else None
+    # 有独立推理记录时，reasoning_text 优先取完整推理内容（截断展示）；
+    # 否则回退 raw_response metadata。会话列表不返回完整 reasoning_content。
+    reasoning_text = (
+        truncate_text(reasoning_content)
+        if reasoning_content is not None
+        else metadata.reasoning_text
+    )
     return {
         "answer_id": answer.id,
         "platform_code": answer.platform_code,
@@ -573,7 +587,8 @@ def _serialize_answer_detail(
         "collected_at": answer.collected_at.isoformat(),
         "page_screenshot_url": answer.page_screenshot_url,
         "provider_sentiment": answer.provider_sentiment,
-        "reasoning_text": metadata.reasoning_text,
+        "reasoning_text": reasoning_text,
+        "reasoning_summary": reasoning_summary,
         "search_keywords": metadata.search_keywords,
         "citations": [
             {
