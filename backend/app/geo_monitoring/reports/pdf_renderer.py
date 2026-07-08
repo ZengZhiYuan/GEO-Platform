@@ -267,7 +267,7 @@ def _render_platform_scoreboard(section: ReportSection, styles) -> list:
     data = section.data
     widths = _col_widths([1.2, 1.0, 2.4, 1.05, 1.05, 1.3, 1.5])
     mention_width = widths[2]
-    headers = ["AI 平台", "综合得分", "品牌提及率", "Top1", "Top3", "平均排名", "倾向"]
+    headers = ["AI 平台", "综合得分", "品牌提及率", "Top1", "Top3", "平均排名", "提及情况"]
     rows = []
     for item in data["rows"]:
         rows.append(
@@ -284,7 +284,7 @@ def _render_platform_scoreboard(section: ReportSection, styles) -> list:
                 item["brand_top1_percent"],
                 item["brand_top3_percent"],
                 item["avg_rank_label"],
-                item["sentiment_label"],
+                item.get("mention_status_label") or item.get("sentiment_label") or "",
             ]
         )
     return [

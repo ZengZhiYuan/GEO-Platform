@@ -37,7 +37,7 @@
 ## 平台品牌得分
 
 {% for item in platform_scoreboard %}
-- {{ item.platform_code }}: 综合得分 {{ item.score }}/100，品牌提及率 {{ item.brand_mention_percent }}，Top1(首位)提及率 {{ item.brand_top1_percent }}，Top3(首屏)提及率 {{ item.brand_top3_percent }}，平均排名 {{ item.avg_rank_label }}，{{ item.sentiment_label }}
+- {{ item.platform_code }}: 综合得分 {{ item.score }}/100，品牌提及率 {{ item.brand_mention_percent }}，Top1(首位)提及率 {{ item.brand_top1_percent }}，Top3(首屏)提及率 {{ item.brand_top3_percent }}，平均排名 {{ item.avg_rank_label }}，提及情况 {{ item.mention_status_label or item.sentiment_label }}
 {% else %}
 - 暂无平台分析数据。
 {% endfor %}

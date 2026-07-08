@@ -88,7 +88,7 @@ def _minimal_context(*, with_sources: bool = False, with_prompts: bool = False) 
                 "brand_top1_percent": "0%",
                 "brand_top3_percent": "0%",
                 "avg_rank_label": "暂无排名",
-                "sentiment_label": "弱曝光",
+                "mention_status_label": "很少提到",
                 "summary": "",
             }
         ],

@@ -126,7 +126,7 @@ def _build_platform_scoreboard(platforms: list[dict[str, Any]]) -> list[dict[str
                 "brand_top1_percent": _rate_percent(platform["brand_top1_mention_rate"]),
                 "brand_top3_percent": _rate_percent(platform["brand_top3_mention_rate"]),
                 "avg_rank_label": _avg_rank_label(platform),
-                "sentiment_label": _sentiment_label(platform),
+                "mention_status_label": _mention_status_label(platform),
                 "summary": (platform["summary_json"] or {}).get("platform_summary", ""),
             }
         )
@@ -147,13 +147,13 @@ def _avg_rank_label(platform: dict[str, Any]) -> str:
     return f"#{avg.quantize(Decimal('0.1'))}"
 
 
-def _sentiment_label(platform: dict[str, Any]) -> str:
+def _mention_status_label(platform: dict[str, Any]) -> str:
     rate = _to_decimal(platform["brand_mention_rate"])
     if rate >= Decimal("0.7"):
-        return "正向/高可见"
+        return "经常提到"
     if rate >= Decimal("0.35"):
-        return "中性/待强化"
-    return "弱曝光"
+        return "偶尔提到"
+    return "很少提到"
 
 
 def _build_prompt_scene_cards(

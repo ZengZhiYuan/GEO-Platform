@@ -34,6 +34,8 @@ def test_structured_html_contains_songcheng_style_sections(session_factory, anal
     assert ".report-page" in html or 'class="report-page"' in html
     assert "kpi-grid" in html
     assert "heatmap" in html
+    assert "提及情况" in html
+    assert "经常提到" in html
 
 
 def test_render_html_from_context_matches_document_path(session_factory, analyzed_run):

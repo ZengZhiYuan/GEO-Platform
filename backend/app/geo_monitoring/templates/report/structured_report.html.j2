@@ -223,7 +223,7 @@
             <table>
               <thead>
                 <tr>
-                  <th>AI 平台</th><th>综合得分</th><th>品牌提及率</th><th class="num">Top1</th><th class="num">Top3</th><th>平均排名</th><th>倾向</th>
+                  <th>AI 平台</th><th>综合得分</th><th>品牌提及率</th><th class="num">Top1</th><th class="num">Top3</th><th>平均排名</th><th>提及情况</th>
                 </tr>
               </thead>
               <tbody>
@@ -235,7 +235,7 @@
                     <td class="num">{{ row.brand_top1_percent }}</td>
                     <td class="num">{{ row.brand_top3_percent }}</td>
                     <td>{{ row.avg_rank_label }}</td>
-                    <td>{{ row.sentiment_label }}</td>
+                    <td>{{ row.mention_status_label or row.sentiment_label }}</td>
                   </tr>
                 {%- endfor -%}
               </tbody>

@@ -2,7 +2,56 @@
 
 from __future__ import annotations
 
-from app.geo_monitoring.reports.renderer import build_report_context, render_html, render_markdown
+from app.geo_monitoring.reports.renderer import (
+    _build_platform_scoreboard,
+    build_report_context,
+    render_html,
+    render_markdown,
+)
+
+
+def test_platform_scoreboard_uses_plain_mention_status_labels():
+    platforms = [
+        {
+            "platform_code": "high",
+            "valid_answer_count": 10,
+            "data_completeness_rate": "1",
+            "brand_mention_rate": "0.70",
+            "brand_top1_mention_rate": "0",
+            "brand_top3_mention_rate": "0",
+            "prompt_competitiveness_summary": [],
+            "summary_json": {},
+        },
+        {
+            "platform_code": "middle",
+            "valid_answer_count": 10,
+            "data_completeness_rate": "1",
+            "brand_mention_rate": "0.35",
+            "brand_top1_mention_rate": "0",
+            "brand_top3_mention_rate": "0",
+            "prompt_competitiveness_summary": [],
+            "summary_json": {},
+        },
+        {
+            "platform_code": "low",
+            "valid_answer_count": 10,
+            "data_completeness_rate": "1",
+            "brand_mention_rate": "0.34",
+            "brand_top1_mention_rate": "0",
+            "brand_top3_mention_rate": "0",
+            "prompt_competitiveness_summary": [],
+            "summary_json": {},
+        },
+    ]
+
+    rows = {
+        row["platform_code"]: row
+        for row in _build_platform_scoreboard(platforms)
+    }
+
+    assert rows["high"]["mention_status_label"] == "经常提到"
+    assert rows["middle"]["mention_status_label"] == "偶尔提到"
+    assert rows["low"]["mention_status_label"] == "很少提到"
 
 
 def test_build_report_context_derives_diagnostic_sections(session_factory, analyzed_run):
@@ -15,6 +64,7 @@ def test_build_report_context_derives_diagnostic_sections(session_factory, analy
     assert context["diagnosis"]["risks"]
     assert context["platform_scoreboard"][0]["platform_code"] == "qwen"
     assert context["platform_scoreboard"][0]["brand_mention_percent"] == "100%"
+    assert context["platform_scoreboard"][0]["mention_status_label"] == "经常提到"
     assert context["prompt_scene_cards"][0]["prompt_text"] == "哪个品牌更好？"
     assert context["source_type_distribution"][0]["label"] == "网页来源"
     assert context["top_source_cards"][0]["domain"] == "example.com"
