@@ -28,6 +28,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column, selectinload
 
 from app.core.config import Settings, settings as default_settings
 from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
 from app.geo_monitoring.adapters.errors import REDACTED, sanitize_message
 from app.geo_monitoring.agents.llm import (
     AgentLLMClient,
@@ -35,6 +36,7 @@ from app.geo_monitoring.agents.llm import (
     UnconfiguredAgentLLMClient,
     create_agent_llm_client,
 )
+from app.geo_monitoring.agents.schemas import SCHEMA_VERSION
 from app.geo_monitoring.models import (
     Answer,
     Brand,
@@ -459,6 +461,14 @@ def record_run_analysis_error(
         "message": sanitized,
     }
     run.result_json = result_json
+    # 同步收尾 orchestrator 执行记录，避免 failed 的 run 仍挂着 running 的执行
+    _upsert_orchestrator_execution(
+        db,
+        run_id=run.id,
+        status=status,
+        finished_at=now_store(),
+        error_message=sanitized,
+    )
     if commit:
         db.commit()
 
@@ -558,6 +568,68 @@ def load_run_context(db: Session, run_id: int) -> dict[str, Any]:
     }
 
 
+def _upsert_orchestrator_execution(
+    db: Session,
+    *,
+    run_id: int,
+    status: str,
+    started_at: datetime | None = None,
+    finished_at: datetime | None = None,
+    error_message: str | None = None,
+    input_snapshot: dict[str, Any] | None = None,
+) -> None:
+    """插入或更新 analysis_orchestrator 执行记录，作为分析生命周期的锚点。
+
+    让 analysis_status=running 时一定能查到一条 orchestrator 执行，避免
+    “run 显示 running 但 geo_agent_execution 为 0” 的不可观测状态。
+    """
+    existing = db.execute(
+        select(AgentExecution).where(
+            AgentExecution.run_id == run_id,
+            AgentExecution.agent_code == "analysis_orchestrator",
+            AgentExecution.schema_version == SCHEMA_VERSION,
+            AgentExecution.platform_code.is_(None),
+            AgentExecution.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+
+    if existing is None:
+        db.add(
+            AgentExecution(
+                run_id=run_id,
+                platform_code=None,
+                agent_code="analysis_orchestrator",
+                status=status,
+                schema_version=SCHEMA_VERSION,
+                input_snapshot=input_snapshot,
+                started_at=started_at,
+                finished_at=finished_at,
+                error_message=error_message,
+            )
+        )
+    else:
+        existing.status = status
+        if started_at is not None:
+            existing.started_at = started_at
+        existing.finished_at = finished_at
+        existing.error_message = error_message
+        if input_snapshot is not None:
+            existing.input_snapshot = input_snapshot
+    db.flush()
+
+
+# 读取 result_json 中的分析运行时信息（缺失则返回空 dict）
+def _analysis_runtime(run: MonitorRun) -> dict[str, Any]:
+    result_json = dict(run.result_json or {})
+    return dict(result_json.get("analysis_runtime") or {})
+
+
+def _write_analysis_runtime(run: MonitorRun, runtime: dict[str, Any]) -> None:
+    result_json = dict(run.result_json or {})
+    result_json["analysis_runtime"] = runtime
+    run.result_json = result_json
+
+
 def begin_run_analysis(db: Session, run_id: int) -> MonitorRun:
     """加锁认领运行分析，防止并发重复触发。"""
     run = db.execute(
@@ -585,7 +657,21 @@ def begin_run_analysis(db: Session, run_id: int) -> MonitorRun:
             status_code=409,
         )
 
+    now = now_store()
     run.analysis_status = "running"
+    # 立即落一条 orchestrator 执行记录，保证 running 状态可观测、可做 stale 判断
+    _upsert_orchestrator_execution(
+        db,
+        run_id=run_id,
+        status="running",
+        started_at=now,
+        finished_at=None,
+    )
+    runtime = _analysis_runtime(run)
+    runtime["started_at"] = now.isoformat()
+    runtime["attempt"] = int(runtime.get("attempt") or 0) + 1
+    runtime.setdefault("auto_retry_count", int(runtime.get("auto_retry_count") or 0))
+    _write_analysis_runtime(run, runtime)
     db.commit()
     return run
 

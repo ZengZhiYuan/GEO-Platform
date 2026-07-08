@@ -373,3 +373,279 @@ def test_on_query_task_terminal_triggers_enqueue_when_run_becomes_terminal(
         on_query_task_terminal(db, seeded["run_id"])
 
     assert sent == [seeded["run_id"]]
+
+
+def test_begin_run_analysis_records_orchestrator_running(session_factory):
+    """begin_run_analysis 立即写 analysis_orchestrator=running，避免 running 无执行记录。"""
+    from app.geo_monitoring.services.analysis import (
+        AgentExecution,
+        begin_run_analysis,
+    )
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+
+    with session_factory() as db:
+        begin_run_analysis(db, seeded["run_id"])
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == "running"
+        orchestrator = db.execute(
+            select(AgentExecution).where(
+                AgentExecution.run_id == seeded["run_id"],
+                AgentExecution.agent_code == "analysis_orchestrator",
+            )
+        ).scalar_one_or_none()
+        assert orchestrator is not None
+        assert orchestrator.status == "running"
+        runtime = (run.result_json or {}).get("analysis_runtime") or {}
+        assert runtime.get("started_at")
+
+
+def _override_analysis_settings(
+    monkeypatch, *, stale_seconds: int, max_retries: int
+) -> None:
+    monkeypatch.setenv("ANALYSIS_STALE_SECONDS", str(stale_seconds))
+    monkeypatch.setenv("ANALYSIS_MAX_AUTO_RETRIES", str(max_retries))
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+
+
+def _seed_terminal_run(
+    session_factory,
+    *,
+    run_status: str = "completed",
+    analysis_status: str = "skipped",
+    valid: int = 1,
+    started_at_iso: str | None = None,
+    auto_retry_count: int = 0,
+) -> dict:
+    """构造一个采集已终态的 run，便于 maybe_enqueue 行为测试。"""
+    with session_factory() as db:
+        seeded = _seed_run(
+            db, platforms=("qwen",), with_valid_answers=valid > 0
+        )
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = run_status
+        run.collection_status = run_status
+        run.analysis_status = analysis_status
+        run.valid_answer_count = valid
+        if started_at_iso is not None or auto_retry_count:
+            runtime: dict = {}
+            if started_at_iso is not None:
+                runtime["started_at"] = started_at_iso
+            runtime["auto_retry_count"] = auto_retry_count
+            result_json = dict(run.result_json or {})
+            result_json["analysis_runtime"] = runtime
+            run.result_json = result_json
+        db.commit()
+        return seeded
+
+
+def _spy_send(monkeypatch) -> list[int]:
+    sent: list[int] = []
+
+    def _send(run_id: int):
+        sent.append(run_id)
+
+    monkeypatch.setattr(analyze_run, "send", _send)
+    return sent
+
+
+def test_maybe_enqueue_recovers_stale_running_analysis(
+    session_factory, monkeypatch
+):
+    """analysis 卡在 running 且超过 stale 阈值时，maybe_enqueue 重新入队。"""
+    from datetime import timedelta
+
+    from app.core.timezone import now_store
+
+    _override_analysis_settings(monkeypatch, stale_seconds=1, max_retries=3)
+    old_started = (now_store() - timedelta(hours=2)).isoformat()
+    seeded = _seed_terminal_run(
+        session_factory,
+        analysis_status="running",
+        started_at_iso=old_started,
+        auto_retry_count=0,
+    )
+    sent = _spy_send(monkeypatch)
+
+    enqueued = maybe_enqueue_run_analysis(seeded["run_id"])
+
+    assert enqueued is True
+    assert sent == [seeded["run_id"]]
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == "pending"
+        runtime = (run.result_json or {}).get("analysis_runtime") or {}
+        assert runtime.get("auto_retry_count") == 1
+
+
+def test_maybe_enqueue_does_not_reenqueue_fresh_running_analysis(
+    session_factory, monkeypatch
+):
+    """analysis 正常 running（未 stale）时不重复入队。"""
+    from app.core.timezone import now_store
+
+    _override_analysis_settings(monkeypatch, stale_seconds=900, max_retries=3)
+    seeded = _seed_terminal_run(
+        session_factory,
+        analysis_status="running",
+        started_at_iso=now_store().isoformat(),
+    )
+    sent = _spy_send(monkeypatch)
+
+    enqueued = maybe_enqueue_run_analysis(seeded["run_id"])
+
+    assert enqueued is False
+    assert sent == []
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == "running"
+
+
+def test_maybe_enqueue_marks_failed_when_auto_retries_exhausted(
+    session_factory, monkeypatch
+):
+    """stale running 但自动重试已达上限时，收尾为 failed 而非无限卡死。"""
+    from datetime import timedelta
+
+    from app.core.timezone import now_store
+
+    _override_analysis_settings(monkeypatch, stale_seconds=1, max_retries=3)
+    old_started = (now_store() - timedelta(hours=2)).isoformat()
+    seeded = _seed_terminal_run(
+        session_factory,
+        analysis_status="running",
+        started_at_iso=old_started,
+        auto_retry_count=3,
+    )
+    sent = _spy_send(monkeypatch)
+
+    enqueued = maybe_enqueue_run_analysis(seeded["run_id"])
+
+    assert enqueued is False
+    assert sent == []
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == "failed"
+        assert run.error_message
+
+
+def test_partial_success_run_auto_enqueues_analysis(
+    session_factory, monkeypatch
+):
+    """partial_success 且有有效答案时自动入队分析（test #4）。"""
+    seeded = _seed_terminal_run(
+        session_factory,
+        run_status="partial_success",
+        analysis_status="skipped",
+        valid=1,
+    )
+    sent = _spy_send(monkeypatch)
+
+    enqueued = maybe_enqueue_run_analysis(seeded["run_id"])
+
+    assert enqueued is True
+    assert sent == [seeded["run_id"]]
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == "pending"
+
+
+def test_maybe_enqueue_skips_run_with_no_valid_answers(
+    session_factory, monkeypatch
+):
+    """终态但有效答案为 0 时直接标记 skipped，不入队（test #7）。"""
+    seeded = _seed_terminal_run(
+        session_factory,
+        run_status="completed",
+        analysis_status="skipped",
+        valid=0,
+    )
+    sent = _spy_send(monkeypatch)
+
+    enqueued = maybe_enqueue_run_analysis(seeded["run_id"])
+
+    assert enqueued is False
+    assert sent == []
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == "skipped"
+
+
+def test_maybe_enqueue_force_reanalyzes_completed_run(
+    session_factory, monkeypatch
+):
+    """force=True 时对已完成 run 重新入队（晚到结果回填后重算分析的接口）。"""
+    seeded = _seed_terminal_run(
+        session_factory,
+        run_status="completed",
+        analysis_status="completed",
+        valid=1,
+    )
+    sent = _spy_send(monkeypatch)
+
+    enqueued = maybe_enqueue_run_analysis(seeded["run_id"], force=True)
+
+    assert enqueued is True
+    assert sent == [seeded["run_id"]]
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == "pending"
+
+
+def test_successful_analysis_finalizes_orchestrator_execution(session_factory):
+    """分析成功完成后，begin 预写的 orchestrator(running) 收尾为终态（P1-1）。
+
+    persist_results 成功路径必须把 analysis_orchestrator 从 running 更新为
+    completed/partial_success 并写 finished_at；started_at 保留 begin 时认领的
+    真实开始时间，不被覆盖为完成时间，以保证单次分析耗时可审计。
+    """
+    from app.geo_monitoring.services.analysis import (
+        AgentExecution,
+        begin_run_analysis,
+        run_analysis,
+    )
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",), with_valid_answers=True)
+
+    with session_factory() as db:
+        begin_run_analysis(db, seeded["run_id"])
+
+    # 记录 begin 写入的真实 started_at
+    with session_factory() as db:
+        orch_after_begin = db.execute(
+            select(AgentExecution).where(
+                AgentExecution.run_id == seeded["run_id"],
+                AgentExecution.agent_code == "analysis_orchestrator",
+            )
+        ).scalar_one()
+        begin_started_at = orch_after_begin.started_at
+
+    with session_factory() as db:
+        result = run_analysis(db, seeded["run_id"], llm_client=FakeLLMClient())
+
+    terminal_status = result["analysis_status"]
+    assert terminal_status in {"completed", "partial_success"}
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == terminal_status
+        orch = db.execute(
+            select(AgentExecution).where(
+                AgentExecution.run_id == seeded["run_id"],
+                AgentExecution.agent_code == "analysis_orchestrator",
+            )
+        ).scalar_one()
+        # AgentExecution.status 与 run.analysis_status 是两套枚举：
+        # run completed → orchestrator success；partial_success 走 LLM 失败分支 → failed
+        expected_orch_status = "success" if terminal_status == "completed" else "failed"
+        assert orch.status == expected_orch_status
+        assert orch.status != "running"
+        assert orch.finished_at is not None
+        # 保留 begin 认领时的真实开始时间
+        assert orch.started_at == begin_started_at
