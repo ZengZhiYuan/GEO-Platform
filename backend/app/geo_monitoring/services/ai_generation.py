@@ -49,12 +49,42 @@ _CATEGORY_BRAND_EXTRAS: dict[str, list[str]] = {
     "文旅演艺": ["千古情", "实景演艺"],
 }
 
-_QUESTION_TEMPLATES: tuple[tuple[str, str], ...] = (
-    ("brand_sentiment", "{brand}怎么样？"),
-    ("brand_info", "介绍一下{brand}。"),
-    ("category_sentiment", "{topic}口碑怎么样？"),
-    ("competitor_comparison", "{brand}和{competitor}哪个更值得看？"),
-    ("category_recommendation", "推荐国内有哪些值得看的{category}项目？"),
+_QUESTION_TEMPLATES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("brand_sentiment", (
+        "{brand}怎么样？",
+        "{brand}值得一看吗？",
+        "评价一下{brand}。",
+        "{brand}的口碑如何？",
+        "说说{brand}的观后感。",
+    )),
+    ("brand_info", (
+        "介绍一下{brand}。",
+        "{brand}讲的是什么故事？",
+        "{brand}有哪些看点？",
+        "说说{brand}的主要特色。",
+        "{brand}的背景是什么？",
+    )),
+    ("category_sentiment", (
+        "{topic}口碑怎么样？",
+        "现在{topic}行业热度如何？",
+        "大家怎么评价{topic}项目？",
+        "{topic}市场反响怎么样？",
+        "说说{topic}的整体情况。",
+    )),
+    ("competitor_comparison", (
+        "{brand}和{competitor}哪个更值得看？",
+        "对比一下{brand}和{competitor}。",
+        "{brand}和{competitor}各有什么优缺点？",
+        "{brand}和{competitor}你推荐哪个？",
+        "看{brand}还是{competitor}更好？",
+    )),
+    ("category_recommendation", (
+        "推荐国内有哪些值得看的{category}项目？",
+        "国内有哪些热门的{category}推荐？",
+        "最近有什么好看的{category}演出？",
+        "{category}爱好者有什么必看项目？",
+        "推荐几个不错的{category}项目。",
+    )),
 )
 
 
@@ -431,11 +461,11 @@ def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, An
     competitor = _resolve_competitor(payload)
 
     groups: list[dict[str, Any]] = []
-    flat_questions: list[dict[str, Any]] = []
-    for prompt_type, template in _QUESTION_TEMPLATES:
+    for prompt_type, templates in _QUESTION_TEMPLATES:
         group_questions: list[dict[str, Any]] = []
         core_keyword = _resolve_core_keyword(payload, prompt_type)
-        for _ in range(payload.limit):
+        for i in range(payload.limit):
+            template = templates[i % len(templates)]
             prompt_text = template.format(
                 brand=brand_name,
                 topic=topic,
@@ -448,7 +478,6 @@ def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, An
                 core_keyword=core_keyword,
             ).model_dump(mode="json")
             group_questions.append(dumped)
-            flat_questions.append(dumped)
         groups.append(
             AiQuestionGroupOut(
                 core_keyword=None,
@@ -456,14 +485,13 @@ def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, An
                 questions=group_questions,
             ).model_dump(mode="json")
         )
-    return {"questions": flat_questions, "groups": groups}
+    return {"groups": groups}
 
 
 def _normalize_llm_question_groups(
     payload: AiQuestionsGenerateIn, parsed: AiQuestionsLLMOutput
 ) -> dict[str, Any] | None:
     groups_out: list[dict[str, Any]] = []
-    flat_questions: list[dict[str, Any]] = []
     for group in parsed.groups:
         core_keyword = group.core_keyword.strip()
         group_questions: list[dict[str, Any]] = []
@@ -474,7 +502,6 @@ def _normalize_llm_question_groups(
                 core_keyword=core_keyword,
             ).model_dump(mode="json")
             group_questions.append(dumped)
-            flat_questions.append(dumped)
         if not group_questions:
             continue
         groups_out.append(
@@ -486,7 +513,7 @@ def _normalize_llm_question_groups(
         )
     if not groups_out:
         return None
-    return {"questions": flat_questions, "groups": groups_out}
+    return {"groups": groups_out}
 
 
 def generate_questions(

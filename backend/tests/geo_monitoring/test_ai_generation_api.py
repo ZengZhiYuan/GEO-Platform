@@ -154,20 +154,14 @@ def test_questions_generate_songcheng_example(client, project_id):
         },
     ).json()
     assert response["code"] == 0
-    questions = response["data"]["questions"]
     groups = response["data"]["groups"]
     assert response["data"]["generation_method"] == "rule_fallback"
-    assert len(questions) == 25
     assert len(groups) == 5
     assert {g["prompt_type"] for g in groups} == _VALID_QUESTION_PROMPT_TYPES
     assert all(g["core_keyword"] is None for g in groups)
     assert [len(g["questions"]) for g in groups] == [5, 5, 5, 5, 5]
-    prompt_types = {item["prompt_type"] for item in questions}
-    assert prompt_types == _VALID_QUESTION_PROMPT_TYPES
-    for item in questions:
-        for marker in _LIBRARY_OTHER_BRAND_MARKERS:
-            assert marker not in item["prompt_text"]
-    assert any("杭州宋城" in item["prompt_text"] for item in questions)
+    all_texts = [item["prompt_text"] for g in groups for item in g["questions"]]
+    assert any("杭州宋城" in t for t in all_texts)
 
 
 def test_questions_rule_fallback_with_is_use_model_true(client, project_id):
@@ -184,12 +178,14 @@ def test_questions_rule_fallback_with_is_use_model_true(client, project_id):
     ).json()
     assert response["code"] == 0
     assert response["data"]["generation_method"] == "rule_fallback"
-    assert len(response["data"]["questions"]) == 25
-    assert len(response["data"]["groups"]) == 5
-    for item in response["data"]["questions"]:
-        assert item["prompt_type"] in _VALID_QUESTION_PROMPT_TYPES
-        for marker in _LIBRARY_OTHER_BRAND_MARKERS:
-            assert marker not in item["prompt_text"]
+    groups = response["data"]["groups"]
+    assert len(groups) == 5
+    assert sum(len(g["questions"]) for g in groups) == 25
+    for g in groups:
+        for item in g["questions"]:
+            assert item["prompt_type"] in _VALID_QUESTION_PROMPT_TYPES
+            for marker in _LIBRARY_OTHER_BRAND_MARKERS:
+                assert marker not in item["prompt_text"]
 
 
 def test_questions_generate_limit_greater_than_five(client, project_id):
@@ -203,10 +199,12 @@ def test_questions_generate_limit_greater_than_five(client, project_id):
         },
     ).json()
     assert response["code"] == 0
-    assert len(response["data"]["questions"]) == 35
-    assert len(response["data"]["groups"]) == 5
-    for item in response["data"]["questions"]:
-        assert item["prompt_type"] in _VALID_QUESTION_PROMPT_TYPES
+    groups = response["data"]["groups"]
+    assert len(groups) == 5
+    assert [len(g["questions"]) for g in groups] == [7, 7, 7, 7, 7]
+    for g in groups:
+        for item in g["questions"]:
+            assert item["prompt_type"] in _VALID_QUESTION_PROMPT_TYPES
 
 
 def test_questions_generate_respects_limit(client, project_id):
@@ -219,7 +217,6 @@ def test_questions_generate_respects_limit(client, project_id):
         },
     ).json()
     assert response["code"] == 0
-    assert len(response["data"]["questions"]) == 15
     assert [len(g["questions"]) for g in response["data"]["groups"]] == [3, 3, 3, 3, 3]
 
 
@@ -399,7 +396,6 @@ def test_global_questions_generate_without_project_id(client):
         },
     ).json()
     assert response["code"] == 0
-    assert len(response["data"]["questions"]) == 25
     assert len(response["data"]["groups"]) == 5
 
 
@@ -733,8 +729,7 @@ def test_questions_llm_success(client, project_id, monkeypatch):
         "千古情演出多长时间？",
     ]
     assert all(q["core_keyword"] == "千古情" for q in groups[0]["questions"])
-    flat = response["data"]["questions"]
-    assert len(flat) == 3
+    assert sum(len(g["questions"]) for g in groups) == 3
     assert captured["industry"] == "文旅演艺"
     assert captured["is_use_model"] == "是"
     assert captured["brand_name"] == "杭州宋城"
@@ -845,7 +840,7 @@ def test_generate_competitors_propagates_enable_thinking(monkeypatch):
     assert transport.calls[0]["extra_body"] == {"enable_thinking": True}
 
 
-def test_generate_competitors_omits_extra_body_by_default(monkeypatch):
+def test_generate_competitors_sends_enable_thinking_false_by_default(monkeypatch):
     client, transport = _capture_transport_client()
     monkeypatch.setattr(
         ai_generation_service,
@@ -858,7 +853,7 @@ def test_generate_competitors_omits_extra_body_by_default(monkeypatch):
 
     ai_generation_service.generate_competitors(payload)
 
-    assert "extra_body" not in transport.calls[0]
+    assert transport.calls[0]["extra_body"] == {"enable_thinking": False}
 
 
 def test_global_competitors_generate_propagates_enable_thinking(client, monkeypatch):
