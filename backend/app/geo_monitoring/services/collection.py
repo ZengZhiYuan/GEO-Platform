@@ -41,6 +41,7 @@ from app.geo_monitoring.models import (
     Answer,
     AnswerBrandResult,
     AnswerCitation,
+    AnswerReasoning,
     Brand,
     BrandAlias,
     MonitorRun,
@@ -1530,6 +1531,18 @@ def _write_platform_answer_to_session(
                     match.context_json,
                     provider_brand_context,
                 ),
+            ),
+        )
+
+    # 完整推理内容落库到独立表（仅新答案分支，受 answer_id 唯一约束保护避免重复）
+    if platform_answer.reasoning_content:
+        answer_repo.add_reasoning(
+            db,
+            AnswerReasoning(
+                answer_id=answer.id,
+                provider_name=snapshot.collection_source,
+                reasoning_summary=platform_answer.reasoning_summary,
+                reasoning_content=platform_answer.reasoning_content,
             ),
         )
 

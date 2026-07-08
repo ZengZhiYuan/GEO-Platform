@@ -25,6 +25,7 @@ from app.geo_monitoring.models import (
     Answer,
     AnswerBrandResult,
     AnswerCitation,
+    AnswerReasoning,
     Brand,
     MonitorProject,
     MonitorRun,
@@ -481,6 +482,63 @@ def test_completed_answer_persists_screenshot_sentiment_and_citation_fields(
         # 仍保留 context_json.provider_sentiment 行为
         for result in brand_results:
             assert result.context_json.get("provider_sentiment") == "positive"
+
+
+@respx.mock
+def test_completed_answer_persists_full_reasoning_to_dedicated_table(
+    molizhishu_collection_env, session_factory
+):
+    reasoning_content = "逐步推理内容。" * 5000  # 远超 raw_response_safe 20000 截断阈值
+    payload = _completed_payload()
+    payload["data"]["reasoningProcess"] = {
+        "summary": "先比较各品牌口碑，再给出推荐。",
+        "content": reasoning_content,
+    }
+    _mock_submit_and_result(first_status="completed", terminal_payload=payload)
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db)
+
+    _dispatch_task(seeded["task_ids"][0])
+
+    with session_factory() as db:
+        task = db.get(QueryTask, seeded["task_ids"][0])
+        answer = answer_repo.get_by_task_id(db, task.id)
+        assert answer is not None
+        reasoning = (
+            db.query(AnswerReasoning)
+            .filter(AnswerReasoning.answer_id == answer.id)
+            .one_or_none()
+        )
+        assert reasoning is not None
+        assert reasoning.answer_id == answer.id
+        assert reasoning.provider_name == "molizhishu"
+        assert reasoning.reasoning_summary == "先比较各品牌口碑，再给出推荐。"
+        # reasoning_content 必须完整保存，不截断
+        assert reasoning.reasoning_content == reasoning_content
+        assert len(reasoning.reasoning_content) > 20_000
+
+
+@respx.mock
+def test_completed_answer_without_reasoning_creates_no_reasoning_record(
+    molizhishu_collection_env, session_factory
+):
+    # _completed_payload 不含 reasoningProcess.content
+    _mock_submit_and_result(first_status="completed")
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db)
+
+    _dispatch_task(seeded["task_ids"][0])
+
+    with session_factory() as db:
+        task = db.get(QueryTask, seeded["task_ids"][0])
+        answer = answer_repo.get_by_task_id(db, task.id)
+        assert answer is not None
+        reasoning = (
+            db.query(AnswerReasoning)
+            .filter(AnswerReasoning.answer_id == answer.id)
+            .one_or_none()
+        )
+        assert reasoning is None
 
 
 @respx.mock

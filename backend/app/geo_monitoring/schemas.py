@@ -982,6 +982,8 @@ class AnswerDetailRead(AnswerRead):
     prompt_text: str
     prompt_type: str
     reasoning_text: str | None = None
+    reasoning_summary: str | None = None
+    reasoning_content: str | None = None
     search_keywords: list[str] = Field(default_factory=list)
     raw_response_safe: dict[str, Any] | None = None
     citations: list[CitationRead] = Field(default_factory=list)
@@ -1360,6 +1362,7 @@ class ConversationAnswerRead(BaseModel):
     page_screenshot_url: str | None = None
     provider_sentiment: str | None = None
     reasoning_text: str | None = None
+    reasoning_summary: str | None = None
     search_keywords: list[str] = Field(default_factory=list)
     citations: list[CitationRead] = Field(default_factory=list)
     brand_results: list[ConversationAnswerBrandResultRead] = Field(default_factory=list)

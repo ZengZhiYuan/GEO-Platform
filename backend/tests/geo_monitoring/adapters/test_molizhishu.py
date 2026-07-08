@@ -290,6 +290,113 @@ def test_molizhishu_maps_page_screenshot_sentiment_and_citation_icon():
     assert answer.raw_response["result"]["data"]["sentiment"] == "positive"
 
 
+def _completed_result_with_reasoning_payload(
+    *,
+    reasoning_summary: Any = "先比较各品牌口碑，再给出推荐。",
+    reasoning_content: Any = "逐步推理内容。" * 5000,  # 远超 20000 字符截断阈值
+) -> dict:
+    return {
+        "success": True,
+        "code": 200,
+        "message": "ok",
+        "data": {
+            "status": "completed",
+            "answerContent": "推荐目标品牌。",
+            "reasoningProcess": {
+                "summary": reasoning_summary,
+                "content": reasoning_content,
+            },
+        },
+    }
+
+
+@respx.mock
+def test_molizhishu_maps_reasoning_summary_and_full_content():
+    content = "逐步推理内容。" * 5000
+    payload = _completed_result_with_reasoning_payload(
+        reasoning_summary="先比较各品牌口碑，再给出推荐。",
+        reasoning_content=content,
+    )
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.reasoning_summary == "先比较各品牌口碑，再给出推荐。"
+    # reasoning_content 必须完整保留，不截断
+    assert answer.reasoning_content == content
+    assert len(answer.reasoning_content) > 20_000
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("content", ""),
+        ("content", "   "),
+        ("content", None),
+        ("content", 12345),
+        ("content", ["not", "a", "string"]),
+    ],
+)
+@respx.mock
+def test_molizhishu_invalid_reasoning_content_maps_to_none(field: str, value: Any):
+    payload = _completed_result_with_reasoning_payload(reasoning_content=value)
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.reasoning_content is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "   ", None, 12345, ["not", "a", "string"]],
+)
+@respx.mock
+def test_molizhishu_invalid_reasoning_summary_maps_to_none(value: Any):
+    content = "有效推理内容。"
+    payload = _completed_result_with_reasoning_payload(
+        reasoning_summary=value,
+        reasoning_content=content,
+    )
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    # summary 无效时为 None，但 content 仍正常提取
+    assert answer.reasoning_summary is None
+    assert answer.reasoning_content == content
+
+
+@respx.mock
+def test_molizhishu_missing_reasoning_process_maps_to_none():
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=_completed_result_payload())
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.reasoning_summary is None
+    assert answer.reasoning_content is None
+
+
 @pytest.mark.parametrize("sentiment", ["positive", "negative", "neutral"])
 @respx.mock
 def test_molizhishu_maps_valid_provider_sentiment(sentiment: str):

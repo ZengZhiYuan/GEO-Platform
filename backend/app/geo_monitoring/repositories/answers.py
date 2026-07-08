@@ -3,16 +3,17 @@
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.geo_monitoring.models import Answer, AnswerBrandResult, AnswerCitation
+from app.geo_monitoring.models import Answer, AnswerBrandResult, AnswerCitation, AnswerReasoning
 
 
-# 按 ID 查询答案，并预加载引用与品牌识别结果
+# 按 ID 查询答案，并预加载引用、品牌识别结果与推理过程
 def get_by_id(db: Session, answer_id: int) -> Answer | None:
     return db.execute(
         select(Answer)
         .options(
             selectinload(Answer.citations),
             selectinload(Answer.brand_results),
+            selectinload(Answer.reasoning),
         )
         .where(Answer.id == answer_id, Answer.is_deleted.is_(False))
     ).scalar_one_or_none()
@@ -78,6 +79,11 @@ def add_citation(db: Session, citation: AnswerCitation) -> None:
 # 将答案品牌识别结果实体加入当前会话
 def add_brand_result(db: Session, brand_result: AnswerBrandResult) -> None:
     db.add(brand_result)
+
+
+# 将回答推理过程实体加入当前会话
+def add_reasoning(db: Session, reasoning: AnswerReasoning) -> None:
+    db.add(reasoning)
 
 
 # 统计指定查询任务下的答案数量
