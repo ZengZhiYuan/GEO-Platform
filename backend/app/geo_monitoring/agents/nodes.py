@@ -249,6 +249,48 @@ def calculate_metrics(state: AnalysisState) -> AnalysisState:
     return {"platform_metrics": platform_metrics}
 
 
+# 在 LLM 节点之前尽早落库确定性指标，保证 worker/LLM 中断时 dashboard 仍有数据
+def persist_deterministic_metrics(state: AnalysisState, *, db: Session) -> AnalysisState:
+    """calculate_metrics 后、LLM 调用前先 upsert 确定性分析结果。
+
+    只写由 SQL/Python 确定性计算得到的 PlatformAnalysis / SourceStat /
+    PromptCompetitiveness / MetricSnapshot，洞察字段（improvement_json/
+    summary_json 的 risk/insights）留空，待 LLM 节点完成后再由 persist_results
+    补充并覆盖 status。这样即使 classify/generate_insights 抛异常或 worker
+    中断，geo_platform_analysis 也已非空，dashboard 不会返回 analysis: null。
+    """
+    if state.get("analysis_status") == "skipped":
+        return {}
+
+    run_id = state["run_id"]
+    project_id = state["project_id"]
+    prompt_set_version = state["prompt_set_version"]
+    for platform_code in state["platform_codes"]:
+        metrics_dict = (state.get("platform_metrics") or {}).get(platform_code)
+        if not metrics_dict:
+            continue
+        metrics = _deserialize_platform_metrics(metrics_dict)
+        _upsert_platform_analysis(
+            db,
+            run_id=run_id,
+            platform_code=platform_code,
+            metrics=metrics,
+            insights={},
+            status="running",
+        )
+        _upsert_source_stats(db, run_id=run_id, metrics=metrics)
+        _upsert_prompt_competitiveness(db, run_id=run_id, metrics=metrics)
+        _upsert_metric_snapshots(
+            db,
+            run_id=run_id,
+            project_id=project_id,
+            prompt_set_version=prompt_set_version,
+            metrics=metrics,
+        )
+    db.commit()
+    return {}
+
+
 # 调用 LLM 对每条有效回答进行情感与推荐意图分类
 def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> AnalysisState:
     if state.get("analysis_status") == "skipped":
@@ -416,12 +458,26 @@ def generate_insights(state: AnalysisState, *, llm_client: LLMClientProtocol) ->
 
 
 # 将分析结果持久化到数据库并更新运行状态
+def _orchestrator_started_at(run: MonitorRun) -> datetime | None:
+    """读取 begin_run_analysis 写入的真实开始时间（store naive），缺失返回 None。"""
+    runtime = (run.result_json or {}).get("analysis_runtime") or {}
+    raw = runtime.get("started_at")
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return None
+
+
 def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
     run_id = state["run_id"]
     now = _store_now()
     run = db.execute(
         select(MonitorRun).where(MonitorRun.id == run_id)
     ).scalar_one()
+    # 沿用 begin_run_analysis 认领时记录的真实开始时间，保证单次分析耗时可审计
+    started = _orchestrator_started_at(run) or now
 
     if state.get("analysis_status") == "skipped":
         _upsert_execution(
@@ -431,7 +487,7 @@ def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
             agent_code="analysis_orchestrator",
             status="skipped",
             error_message=state.get("skip_reason") or "skipped",
-            started_at=now,
+            started_at=started,
             finished_at=now,
             input_snapshot={"reason": state.get("skip_reason")},
         )
@@ -502,12 +558,26 @@ def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
             agent_code="analysis_orchestrator",
             status="failed",
             error_message=orchestrator_message,
-            started_at=now,
+            started_at=started,
             finished_at=now,
             input_snapshot={
                 "platform_failures": platform_failures,
                 "analysis_error": analysis_error,
             },
+        )
+    else:
+        # 成功路径：把 begin_run_analysis 预写的 orchestrator(running) 收尾为终态。
+        # AgentExecution.status 枚举为 pending/running/success/failed/skipped
+        # （ck_geo_agent_execution_status），run 的 completed 对应 orchestrator 的 success；
+        # partial_success 必伴随 LLM 失败，已由上方 has_llm_failures 分支收尾为 failed。
+        _upsert_execution(
+            db,
+            run_id=run_id,
+            platform_code=None,
+            agent_code="analysis_orchestrator",
+            status="success",
+            started_at=started,
+            finished_at=now,
         )
 
     run.analysis_status = analysis_status
