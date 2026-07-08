@@ -121,48 +121,49 @@ def info_card(
 # ---- KPI ------------------------------------------------------------------
 
 
-# KPI 卡片条：n 个卡片一行，每个卡片顶部带语气色条。
-def kpi_strip(items: list[KpiItem], styles) -> Table:
+# KPI 卡片：单个卡片，顶部带语气色条。
+def _kpi_card(item: KpiItem, styles, card_width: float) -> Table:
+    value_style_map = {"good": "kpi_value_good", "warn": "kpi_value_warn"}
+    value_style_name = value_style_map.get(item.tone, "kpi_value")
+    accent = _progress_foreground(item.tone)
+    rows = [
+        [paragraph(item.label, styles["kpi_label"])],
+        [paragraph(item.value, styles[value_style_name])],
+    ]
+    if item.hint:
+        rows.append([paragraph(item.hint, styles["muted"])])
+    card = Table(rows, colWidths=[card_width])
+    card.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), Palette.CARD_BG),
+                ("LINEABOVE", (0, 0), (-1, 0), 2, accent),
+                ("BOX", (0, 0), (-1, -1), 0.4, Palette.BORDER),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                ("TOPPADDING", (0, 0), (0, 0), 5),
+                ("BOTTOMPADDING", (0, 0), (0, 0), 1),
+                ("TOPPADDING", (0, 1), (0, 1), 0),
+                ("BOTTOMPADDING", (0, 1), (0, -1), 6),
+            ]
+        )
+    )
+    return card
+
+
+# KPI 卡片条：每行 per_row 个，自动换行成多行（9 个 KPI → 3 行 3 列）。
+def kpi_strip(items: list[KpiItem], styles, *, per_row: int = 3) -> Table:
     items = list(items)
     if not items:
         items = [KpiItem("—", "—")]
-    count = len(items)
     gap = 4
-    card_width = max(40.0, (CONTENT_WIDTH - gap * (count - 1)) / count)
-
-    value_style_map = {
-        "good": "kpi_value_good",
-        "warn": "kpi_value_warn",
-    }
-    cards = []
-    for item in items:
-        value_style_name = value_style_map.get(item.tone, "kpi_value")
-        accent = _progress_foreground(item.tone)
-        card = Table(
-            [
-                [paragraph(item.label, styles["kpi_label"])],
-                [paragraph(item.value, styles[value_style_name])],
-            ],
-            colWidths=[card_width],
-        )
-        card.setStyle(
-            TableStyle(
-                [
-                    ("BACKGROUND", (0, 0), (-1, -1), Palette.CARD_BG),
-                    ("LINEABOVE", (0, 0), (-1, 0), 2, accent),
-                    ("BOX", (0, 0), (-1, -1), 0.4, Palette.BORDER),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                    ("TOPPADDING", (0, 0), (0, 0), 5),
-                    ("BOTTOMPADDING", (0, 0), (0, 0), 1),
-                    ("TOPPADDING", (0, 1), (0, 1), 0),
-                    ("BOTTOMPADDING", (0, 1), (0, 1), 6),
-                ]
-            )
-        )
-        cards.append(card)
-
-    strip = Table([cards], colWidths=[card_width] * count)
+    card_width = max(40.0, (CONTENT_WIDTH - gap * (per_row - 1)) / per_row)
+    cards = [_kpi_card(item, styles, card_width) for item in items]
+    # 末行不足 per_row 时用空占位，保证列宽一致
+    while len(cards) % per_row != 0:
+        cards.append("")
+    rows = [cards[i : i + per_row] for i in range(0, len(cards), per_row)]
+    strip = Table(rows, colWidths=[card_width] * per_row)
     strip.setStyle(
         TableStyle(
             [
@@ -170,7 +171,7 @@ def kpi_strip(items: list[KpiItem], styles) -> Table:
                 ("RIGHTPADDING", (0, 0), (-2, -1), gap),
                 ("RIGHTPADDING", (-1, -1), (-1, -1), 0),
                 ("TOPPADDING", (0, 0), (-1, -1), 0),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), gap),
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ]
         )
@@ -326,10 +327,13 @@ def tag_row(tags: list[str], tone: str, styles) -> Table:
 # ---- 来源 / 建议卡片 ------------------------------------------------------
 
 
-# 高权重来源内容追踪卡片：标题/URL、右侧引用次数、关联问题与平台标签。
+# 高权重来源内容追踪卡片：标题（域名（站点名称））、右侧引用次数、关联问题与平台标签。
 def source_card_view(card: SourceCard, styles) -> KeepTogether:
+    domain_part = card.domain
+    if card.site_name:
+        domain_part = f"{card.domain}（{card.site_name}）"
     title = paragraph(
-        f"{card.source_name or card.domain}　·　{card.domain}", styles["h3"]
+        f"{card.source_name or card.domain}　·　{domain_part}", styles["h3"]
     )
     meta = paragraph(
         f"信源类型 {card.source_type or '未分类'} | 引用占比 {card.share_percent} | 引用 {card.citation_count} 次",
@@ -370,14 +374,30 @@ def source_card_view(card: SourceCard, styles) -> KeepTogether:
     return KeepTogether([body, Spacer(1, 4)])
 
 
-# 优化建议卡片：左列依据，右列动作。
+# 优化建议卡片：标题、依据/动作、可执行结构字段（目标平台/信源/内容形态/渠道/预期）。
 def recommendation_card_view(card: RecommendationCard, styles) -> KeepTogether:
+    rows = [
+        [paragraph(card.title, styles["h3"]), ""],
+        [paragraph(card.basis, styles["body_muted"]), paragraph(card.action, styles["body"])],
+    ]
+    extras = [
+        ("目标平台", card.target_platforms),
+        ("目标信源", card.target_sources),
+        ("内容形态", card.content_form),
+        ("执行渠道", card.channel),
+        ("预期改善", card.expected_metric),
+    ]
+    for label, value in extras:
+        if value:
+            rows.append(
+                [
+                    paragraph(label, styles["muted"]),
+                    paragraph(value, styles["body"]),
+                ]
+            )
     table = Table(
-        [
-            [paragraph(card.title, styles["h3"]), ""],
-            [paragraph(card.basis, styles["body_muted"]), paragraph(card.action, styles["body"])],
-        ],
-        colWidths=[CONTENT_WIDTH * 0.34, CONTENT_WIDTH * 0.66],
+        rows,
+        colWidths=[CONTENT_WIDTH * 0.18, CONTENT_WIDTH * 0.82],
     )
     table.setStyle(
         TableStyle(
@@ -389,8 +409,8 @@ def recommendation_card_view(card: RecommendationCard, styles) -> KeepTogether:
                 ("BACKGROUND", (0, 0), (-1, 0), Palette.PRIMARY_LIGHTER),
                 ("LEFTPADDING", (0, 0), (-1, -1), 8),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ]
         )

@@ -23,11 +23,20 @@ class KpiItem:
 
 @dataclass(frozen=True)
 class RecommendationCard:
-    """优化建议卡片：左列依据，右列动作。"""
+    """优化建议卡片：左列依据，右列动作。
+
+    扩展字段（可选，默认空串）让建议更可执行：目标平台/信源、内容形态、
+    发布或执行渠道、预期改善指标。空串时模板回退为只展示 title/basis/action。
+    """
 
     title: str
     basis: str
     action: str
+    target_platforms: str = ""
+    target_sources: str = ""
+    content_form: str = ""
+    channel: str = ""
+    expected_metric: str = ""
 
 
 @dataclass(frozen=True)
@@ -39,6 +48,7 @@ class SourceCard:
     source_type: str
     citation_count: int
     share_percent: str
+    site_name: str = ""
     prompts: tuple[str, ...] = ()
     platforms: tuple[str, ...] = ()
     examples: tuple[dict[str, str], ...] = ()

@@ -1,0 +1,122 @@
+"""HTML/PDF 报告渲染层测试：表格完整、platform_name、梯队、site_name、详细建议、Markdown 净化。"""
+
+from __future__ import annotations
+
+from app.geo_monitoring.reports.html_renderer import (
+    render_html_from_context,
+    render_markdown,
+)
+from app.geo_monitoring.reports.renderer import build_report_context
+
+
+def test_html_renders_platform_name_and_modules(session_factory, rich_analyzed_run):
+    with session_factory() as db:
+        html = render_html_from_context(
+            build_report_context(db, rich_analyzed_run["run_id"])
+        )
+    # platform_name 替换：通义千问出现
+    assert "通义千问" in html
+    # 新增 KPI
+    assert "情感正中占比" in html
+    assert "品牌提及率" in html
+    # 站点名称表头
+    assert "站点名称" in html
+    # 梯队说明
+    assert "梯队说明" in html
+
+
+def test_html_recommendation_rich_fields_present():
+    from app.geo_monitoring.reports.html_renderer import render_structured_html
+    from app.geo_monitoring.reports.template_builder import build_structured_report
+    from tests.geo_monitoring.reports.test_template_builder import _minimal_context
+
+    ctx = _minimal_context(with_sources=True, with_prompts=True)
+    ctx["action_recommendations"] = [{
+        "title": "补齐 GEO 问答内容",
+        "basis": "可见度低",
+        "action": "建设 FAQ",
+        "target_platforms": "通义千问",
+        "target_sources": "example.com",
+        "content_form": "结构化问答页",
+        "channel": "官网栏目",
+        "expected_metric": "品牌提及率 +10%",
+    }]
+    html = render_structured_html(build_structured_report(ctx))
+    for kw in ("目标平台", "目标信源", "内容形态", "执行渠道", "预期改善"):
+        assert kw in html, f"建议缺少字段 {kw}"
+
+
+def test_html_table_css_prevents_clipping():
+    # 直接读取模板源码，断言关键 CSS 规则存在，保证表格不裁切
+    from pathlib import Path
+
+    tpl_path = (
+        Path(__file__).resolve().parents[3]
+        / "app"
+        / "geo_monitoring"
+        / "templates"
+        / "report"
+        / "structured_report.html.j2"
+    )
+    css = tpl_path.read_text(encoding="utf-8")
+    assert "table-layout: fixed" in css
+    assert "word-break: break-word" in css
+    assert "overflow-wrap: anywhere" in css
+    # table-wrap 不再 overflow:hidden 裁切
+    assert ".table-wrap { overflow-x: auto;" in css
+
+
+def test_render_markdown_sanitizes_script_and_links():
+    text = "# 标题\n\n<script>alert(1)</script>\n\n**加粗** [x](javascript:alert(1)) [ok](https://e.com)"
+    out = str(render_markdown(text))
+    assert "<script" not in out.lower()
+    assert "<b>加粗</b>" in out or "<strong>加粗</strong>" in out
+    # javascript: 链接被剥离 href，安全 https 链接保留
+    assert "javascript:alert" not in out
+    assert 'href="https://e.com"' in out
+
+
+def test_render_markdown_empty_safe():
+    assert str(render_markdown("")) == ""
+    assert str(render_markdown(None)) == ""
+
+
+def _extract_pdf_text(pdf_bytes: bytes) -> str:
+    import io
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    return "\n".join(page.extract_text() or "" for page in reader.pages)
+
+
+def test_structured_pdf_renders_and_carries_key_text(session_factory, rich_analyzed_run):
+    from app.geo_monitoring.reports.pdf_renderer import render_structured_pdf
+    from app.geo_monitoring.reports.template_builder import build_structured_report
+
+    with session_factory() as db:
+        ctx = build_report_context(db, rich_analyzed_run["run_id"])
+    pdf = render_structured_pdf(build_structured_report(ctx))
+    assert pdf[:4] == b"%PDF"
+    text = _extract_pdf_text(pdf)
+    # platform_name 出现在 PDF（ReportLab 路径）
+    assert "通义千问" in text
+    # 站点名称表头
+    assert "站点名称" in text
+    # 梯队说明
+    assert "梯队说明" in text
+
+
+def test_kpi_strip_wraps_three_per_row_for_nine_items():
+    from reportlab.platypus import Table
+
+    from app.geo_monitoring.reports.pdf_components import kpi_strip
+    from app.geo_monitoring.reports.pdf_style import build_styles
+    from app.geo_monitoring.reports.report_model import KpiItem
+
+    items = [KpiItem(f"K{i}", str(i)) for i in range(9)]
+    strip = kpi_strip(items, build_styles())
+    assert isinstance(strip, Table)
+    # ReportLab Table 记录行数；9 个 KPI + 1 个末行占位补齐 = 3 行 × 3 列
+    assert strip._nrows == 3
+    assert strip._ncols == 3
+

@@ -265,14 +265,14 @@ def _render_overall_diagnosis(section: ReportSection, styles) -> list:
 
 def _render_platform_scoreboard(section: ReportSection, styles) -> list:
     data = section.data
-    widths = _col_widths([1.2, 1.0, 2.4, 1.05, 1.05, 1.3, 1.5])
+    widths = _col_widths([1.4, 1.0, 2.4, 1.05, 1.05, 1.3, 1.5])
     mention_width = widths[2]
-    headers = ["AI 平台", "综合得分", "品牌提及率", "Top1", "Top3", "平均排名", "倾向"]
+    headers = ["AI 平台", "综合得分", "品牌提及率", "Top1", "Top3", "平均排名", "提及情况"]
     rows = []
     for item in data["rows"]:
         rows.append(
             [
-                item["platform_code"],
+                item.get("platform_name") or item["platform_code"],
                 f"{item['score']}/100",
                 labeled_progress(
                     item["brand_mention_percent"],
@@ -284,7 +284,7 @@ def _render_platform_scoreboard(section: ReportSection, styles) -> list:
                 item["brand_top1_percent"],
                 item["brand_top3_percent"],
                 item["avg_rank_label"],
-                item["sentiment_label"],
+                item.get("mention_status_label") or item.get("sentiment_label") or "",
             ]
         )
     return [
@@ -336,11 +336,11 @@ def _render_prompt_extremes(section: ReportSection, styles) -> list:
     data = section.data
     flow = [section_header(section.title, None, styles)]
     high_items = [
-        f"{item['platform_code']}｜{item['prompt_text']}（{item['rank_label']}，得分 {item['score']}）"
+        f"{item.get('platform_name') or item.get('platform_code')}｜{item['prompt_text']}（{item['rank_label']}，得分 {item['score']}）"
         for item in data.get("high") or []
     ]
     low_items = [
-        f"{item['platform_code']}｜{item['prompt_text']}（{item['rank_label']}，得分 {item['score']}）"
+        f"{item.get('platform_name') or item.get('platform_code')}｜{item['prompt_text']}（{item['rank_label']}，得分 {item['score']}）"
         for item in data.get("low") or []
     ]
     high_card = info_card(
@@ -350,6 +350,15 @@ def _render_prompt_extremes(section: ReportSection, styles) -> list:
         "低表现问题场景", low_items or ["暂无低表现场景。"], tone="warn", styles=styles
     )
     flow.append(_side_by_side(high_card, low_card))
+    tier_note = data.get("tier_note")
+    if tier_note:
+        lines = [
+            f"含义：{tier_note.get('meaning', '')}",
+            f"枚举值：{tier_note.get('enum', '')}",
+            f"计算方法：{tier_note.get('calc', '')}",
+        ]
+        flow.append(Spacer(1, 4))
+        flow.append(info_card("梯队说明", lines, tone="accent", styles=styles))
     return flow
 
 
@@ -366,7 +375,7 @@ def _render_platform_gap_cards(section: ReportSection, styles) -> list:
             lines.append(f"建议：{suggestion.get('title')} — {suggestion.get('detail')}")
         flow.append(
             info_card(
-                f"{card['platform_code']} 平台洞察",
+                f"{card.get('platform_name') or card['platform_code']} 平台洞察",
                 lines or ["暂无平台专属洞察。"],
                 tone="accent",
                 styles=styles,
@@ -404,7 +413,7 @@ def _render_platform_source_top10(section: ReportSection, styles) -> list:
     data = section.data
     tables = data.get("tables") or []
     per_page = data.get("per_page", 2) or 2
-    widths = _col_widths([2.6, 2.2, 1.2, 1.2, 1.4])
+    widths = _col_widths([2.4, 2.4, 1.1, 1.1, 1.3])
 
     flow = [section_header(section.title, "每页最多展示 2 个平台", styles)]
     for index, platform_table in enumerate(tables):
@@ -413,17 +422,20 @@ def _render_platform_source_top10(section: ReportSection, styles) -> list:
             rows.append(
                 [
                     row["domain"],
-                    row["source_name"],
+                    row.get("site_name") or row.get("source_name") or row["domain"],
                     str(row["citation_count"]),
                     str(row["brand_related_count"]),
                     row["share_percent"],
                 ]
             )
-        flow.append(paragraph(f"{platform_table['platform_code']} 平台引用 Top10", styles["h3"]))
+        platform_label = platform_table.get("platform_name") or platform_table.get(
+            "platform_code"
+        )
+        flow.append(paragraph(f"{platform_label} 平台引用 Top10", styles["h3"]))
         if rows:
             flow.append(
                 data_table(
-                    ["域名", "来源", "引用次数", "品牌相关", "引用占比"],
+                    ["域名", "站点名称", "引用次数", "品牌相关", "引用占比"],
                     rows,
                     widths,
                     styles,
@@ -446,13 +458,13 @@ def _render_source_tracking(section: ReportSection, styles) -> list:
 
 def _render_source_opportunities(section: ReportSection, styles) -> list:
     data = section.data
-    widths = _col_widths([2.4, 2.0, 1.1, 1.1, 1.1, 2.0])
+    widths = _col_widths([2.3, 2.1, 1.0, 1.0, 1.0, 1.9])
     rows = []
     for row in data["rows"]:
         rows.append(
             [
                 row["domain"],
-                row["source_name"],
+                row.get("site_name") or row.get("source_name") or row["domain"],
                 str(row["citation_count"]),
                 str(row["brand_related_count"]),
                 str(row["gap"]),
@@ -462,7 +474,7 @@ def _render_source_opportunities(section: ReportSection, styles) -> list:
     return [
         section_header(section.title, "引用量高但品牌信号覆盖不足的可争夺来源", styles),
         data_table(
-            ["域名", "来源", "引用次数", "品牌相关", "机会缺口", "覆盖平台"],
+            ["域名", "站点名称", "引用次数", "品牌相关", "机会缺口", "覆盖平台"],
             rows,
             widths,
             styles,
@@ -481,15 +493,24 @@ def _render_recommendations(section: ReportSection, styles) -> list:
 
 def _render_appendix_answers(section: ReportSection, styles) -> list:
     data = section.data
-    flow = [section_header(section.title, "最多摘录 6 条原始回答", styles)]
-    for row in data["rows"]:
+    rows = data.get("rows") or []
+    flow = [section_header(section.title, f"按问题场景摘录 {len(rows)} 条原始回答", styles)]
+    for row in rows:
+        platform_label = row.get("platform_name") or row.get("platform_code")
+        keyword_prefix = f"核心词：{row['core_keyword']} · " if row.get("core_keyword") else ""
         flow.append(
-            paragraph(f"{row['platform_code']} / Prompt {row['prompt_id']}", styles["h3"])
+            paragraph(
+                f"{keyword_prefix}{platform_label} / Prompt {row['prompt_id']}",
+                styles["h3"],
+            )
         )
-        if row.get("prompt_text"):
-            flow.append(paragraph(row["prompt_text"], styles["muted"]))
+        flow.append(paragraph("问题", styles["muted"]))
+        flow.append(paragraph(row.get("prompt_text") or "—", styles["body"]))
+        flow.append(Spacer(1, 2))
+        flow.append(paragraph("回答内容", styles["muted"]))
+        # 不截断：完整保留 raw_text，由 ReportLab 自然分页
         flow.append(paragraph(row.get("raw_text") or "", styles["body"]))
-        flow.append(Spacer(1, 4))
+        flow.append(Spacer(1, 6))
     return flow
 
 
