@@ -1404,7 +1404,7 @@ class CompetitorAnalysisTargetBrandRead(BaseModel):
 
 class CompetitorAnalysisKpiRead(BaseModel):
     mention_rate: str | None = None
-    mention_count: int
+    mention_count: int | None = None
     average_rank: str | None = None
     top1_rate: str | None = None
     share_of_voice: str | None = None
@@ -1414,7 +1414,7 @@ class CompetitorAnalysisBoardRowRead(BaseModel):
     brand_id: int
     brand_name: str
     mention_rate: str | None = None
-    mention_count: int
+    mention_count: int | None = None
     average_rank: str | None = None
     share_of_voice: str | None = None
     is_target: bool
