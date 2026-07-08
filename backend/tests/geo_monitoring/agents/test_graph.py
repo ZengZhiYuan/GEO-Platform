@@ -461,3 +461,50 @@ def test_calculate_metrics_uses_deterministic_functions_not_llm(session_factory)
     assert sentiment_calls == []
     assert insight_calls
     assert result["analysis_status"] == "completed"
+
+
+class _CrashingLLMClient:
+    """LLM 抛出非 AgentLLMError 的异常，模拟 worker 中途崩溃。"""
+
+    async def generate_structured(self, request: AgentLLMRequest):  # type: ignore[no-untyped-def]
+        raise RuntimeError("LLM exploded mid-analysis")
+
+
+def test_deterministic_metrics_persisted_before_llm_survive_crash(session_factory):
+    """LLM 阶段崩溃时，确定性指标已在 LLM 之前落库（test #6）。
+
+    calculate_metrics 后、LLM 节点之前先 upsert PlatformAnalysis/SourceStat/
+    PromptCompetitiveness/MetricSnapshot，保证逃逸异常或 worker 中断时
+    geo_platform_analysis 非空，dashboard 不再返回 analysis: null。
+    """
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+
+    with session_factory() as db:
+        with pytest.raises(RuntimeError):
+            run_analysis(db, seeded["run_id"], llm_client=_CrashingLLMClient())
+
+    with session_factory() as db:
+        rows = db.execute(
+            select(PlatformAnalysis).where(
+                PlatformAnalysis.run_id == seeded["run_id"]
+            )
+        ).scalars().all()
+        assert len(rows) == 1
+        assert rows[0].platform_code == "qwen"
+        assert rows[0].valid_answer_count == 1
+        # 确定性指标已落库（LLM 未参与）
+        assert rows[0].brand_mention_count == 1
+        # 早落库阶段状态为 running，LLM 崩溃后未被 persist_results 覆盖
+        assert rows[0].status == "running"
+        # 洞察字段尚未填充（LLM 崩溃）
+        assert rows[0].improvement_json is None
+
+        # 指标快照也在 LLM 前落库
+        snapshots = db.execute(
+            select(MetricSnapshot).where(
+                MetricSnapshot.run_id == seeded["run_id"],
+                MetricSnapshot.metric_code == "brand_visibility",
+            )
+        ).scalars().all()
+        assert len(snapshots) == 1
