@@ -183,7 +183,7 @@ def _bump_auto_retry(run: MonitorRun) -> None:
 
 
 # 消费分析队列消息，执行 LangGraph 语义分析并更新状态。
-@dramatiq.actor(queue_name="analysis", max_retries=0)
+@dramatiq.actor(queue_name="analysis", max_retries=0, time_limit=1800000)
 def analyze_run(run_id: int) -> None:
     """消费 run_id 消息，执行 LangGraph 分析。"""
     db = _open_session()
