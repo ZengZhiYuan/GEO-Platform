@@ -24,6 +24,8 @@ openai>=1.40,<2
 dashscope>=1.20,<2
 jinja2>=3.1,<4
 markdown>=3.5,<4
+# 报告原始回答 Markdown -> HTML 渲染后的白名单净化（剥离 script/javascript: 等）
+nh3>=0.2,<1
 reportlab>=4.2,<5
 # HTML->PDF 主路径：Chromium/Playwright；浏览器二进制由 Dockerfile 安装，不在运行期联网下载
 playwright>=1.45,<2

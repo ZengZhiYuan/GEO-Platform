@@ -109,13 +109,22 @@
     .panel ul { margin: 6px 0 0; padding-left: 18px; }
     .panel li { margin: 3px 0; color: #374151; }
     /* 表格 */
-    .table-wrap { overflow: hidden; border-radius: 8px; border: 1px solid #eef0f4; }
-    table { width: 100%; border-collapse: collapse; }
-    th, td { padding: 8px 10px; text-align: left; vertical-align: middle; border-bottom: 1px solid #f1f3f7; }
-    thead th { background: #f8f9fc; color: #6b7280; font-size: 12px; font-weight: 700; }
+    .table-wrap { overflow-x: auto; border-radius: 8px; border: 1px solid #eef0f4; }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    th, td { padding: 6px 8px; text-align: left; vertical-align: middle; border-bottom: 1px solid #f1f3f7; font-size: 11px; word-break: break-word; overflow-wrap: anywhere; }
+    thead th { background: #f8f9fc; color: #6b7280; font-size: 11px; font-weight: 700; }
     tbody tr:last-child td, tbody tr:last-child th { border-bottom: none; }
     td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
     tr.row-target td { background: #f6f3ff; font-weight: 700; }
+    .answer .a { line-height: 1.7; }
+    .answer .a h1,.answer .a h2,.answer .a h3 { margin: 8px 0 4px; }
+    .answer .a table { table-layout: auto; font-size: 11px; }
+    .rec-field { display: grid; grid-template-columns: 84px 1fr; gap: 4px 10px; margin-top: 4px; }
+    .rec-field .rec-key { color: #6b7280; font-size: 11px; font-weight: 700; }
+    .rec-field .rec-val { color: #374151; font-size: 12px; }
+    .tier-note { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #f6f3ff; border: 1px solid #ddd6fe; color: #4c1d95; font-size: 12px; }
+    .tier-note h4 { margin: 0 0 4px; font-size: 12px; }
+    .answer-label { display: inline-block; padding: 1px 8px; border-radius: 999px; background: #eef2ff; color: #4338ca; font-size: 11px; margin-bottom: 4px; }
     /* 进度条 */
     .bar { position: relative; width: 100%; min-width: 60px; height: 8px; background: #eef0f4; border-radius: 4px; overflow: hidden; }
     .bar-fill { height: 100%; border-radius: 4px; background: #6d4cff; }
@@ -229,7 +238,7 @@
               <tbody>
                 {%- for row in section.data.rows -%}
                   <tr>
-                    <td>{{ row.platform_code }}</td>
+                    <td>{{ row.platform_name or row.platform_code }}</td>
                     <td><span class="score-badge tone-{% if row.score >= 80 %}good{% elif row.score >= 40 %}warn{% else %}weak{% endif %}">{{ row.score }}/100</span></td>
                     <td><div class="bar-cell"><div class="bar"><div class="bar-fill" style="width: {{ row.brand_mention_width }}%"></div></div><span class="pct">{{ row.brand_mention_percent }}</span></div></td>
                     <td class="num">{{ row.brand_top1_percent }}</td>
@@ -296,20 +305,28 @@
           <div class="two-col">
             <div class="panel good">
               <h3>高表现问题场景</h3>
-              <ul>{% for item in section.data.high %}<li>{{ item.platform_code }}｜{{ item.prompt_text }}（{{ item.rank_label }}，得分 {{ item.score }}）</li>{% else %}<li>暂无高竞争力场景。</li>{% endfor %}</ul>
+              <ul>{% for item in section.data.high %}<li>{{ item.platform_name or item.platform_code }}｜{{ item.prompt_text }}（{{ item.rank_label }}，得分 {{ item.score }}）</li>{% else %}<li>暂无高竞争力场景。</li>{% endfor %}</ul>
             </div>
             <div class="panel warn">
               <h3>低表现问题场景</h3>
-              <ul>{% for item in section.data.low %}<li>{{ item.platform_code }}｜{{ item.prompt_text }}（{{ item.rank_label }}，得分 {{ item.score }}）</li>{% else %}<li>暂无低表现场景。</li>{% endfor %}</ul>
+              <ul>{% for item in section.data.low %}<li>{{ item.platform_name or item.platform_code }}｜{{ item.prompt_text }}（{{ item.rank_label }}，得分 {{ item.score }}）</li>{% else %}<li>暂无低表现场景。</li>{% endfor %}</ul>
             </div>
           </div>
+          {%- if section.data.tier_note -%}
+            <div class="tier-note">
+              <h4>梯队说明</h4>
+              <p><strong>含义：</strong>{{ section.data.tier_note.meaning }}</p>
+              <p><strong>枚举值：</strong>{{ section.data.tier_note.enum }}</p>
+              <p><strong>计算方法：</strong>{{ section.data.tier_note.calc }}</p>
+            </div>
+          {%- endif -%}
         </section>
       {%- elif section.code == "platform_gap_cards" -%}
         <section class="block" data-code="{{ section.code }}">
           <h2>{{ section.title }}<span class="h2-sub">来自各平台 Agent 洞察与改进建议</span></h2>
           {%- for card in section.data.cards -%}
             <div class="panel accent" style="margin-top:10px;">
-              <h3>{{ card.platform_code }} 平台洞察</h3>
+              <h3>{{ card.platform_name or card.platform_code }} 平台洞察</h3>
               {%- if card.summary %}<p>{{ card.summary }}</p>{% endif -%}
               {%- for gap in card.key_gaps %}<p><span class="pill">差距</span> {{ gap }}</p>{% endfor -%}
               {%- for sug in card.suggestions %}<p><span class="pill">建议</span> {{ sug.title }} — {{ sug.detail }}</p>{% endfor -%}
@@ -341,14 +358,14 @@
         <section class="block" data-code="{{ section.code }}">
           <h2>{{ section.title }}<span class="h2-sub">每页最多展示 {{ section.data.per_page }} 个平台</span></h2>
           {%- for pt in section.data.tables -%}
-            <h3>{{ pt.platform_code }} 平台引用 Top10</h3>
+            <h3>{{ pt.platform_name or pt.platform_code }} 平台引用 Top10</h3>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>域名</th><th>来源</th><th class="num">引用次数</th><th class="num">品牌相关</th><th>引用占比</th></tr></thead>
+                <thead><tr><th>域名</th><th>站点名称</th><th class="num">引用次数</th><th class="num">品牌相关</th><th>引用占比</th></tr></thead>
                 <tbody>
                   {%- for row in pt.rows -%}
                     <tr>
-                      <td>{{ row.domain }}</td><td>{{ row.source_name }}</td><td class="num">{{ row.citation_count }}</td><td class="num">{{ row.brand_related_count }}</td><td>{{ row.share_percent }}</td>
+                      <td>{{ row.domain }}</td><td>{{ row.site_name }}</td><td class="num">{{ row.citation_count }}</td><td class="num">{{ row.brand_related_count }}</td><td>{{ row.share_percent }}</td>
                     </tr>
                   {%- endfor -%}
                 </tbody>
@@ -363,7 +380,7 @@
             <div class="source-card">
               <div class="sc-head">
                 <span class="sc-title">{{ card.source_name }}</span>
-                <span class="sc-domain">{{ card.domain }}</span>
+                <span class="sc-domain">{{ card.domain }}{% if card.site_name %}（{{ card.site_name }}）{% endif %}</span>
               </div>
               <div class="muted">{{ card.source_type }} · 引用 {{ card.citation_count }} 次 · 占比 {{ card.share_percent }}</div>
               {%- if card.platforms %}<div class="tags">{% for p in card.platforms %}<span class="tag">{{ p }}</span>{% endfor %}</div>{% endif -%}
@@ -376,11 +393,11 @@
           <h2>{{ section.title }}<span class="h2-sub">引用量高但品牌信号覆盖不足的可争夺来源</span></h2>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>域名</th><th>来源</th><th class="num">引用次数</th><th class="num">品牌相关</th><th class="num">机会缺口</th><th>覆盖平台</th></tr></thead>
+              <thead><tr><th>域名</th><th>站点名称</th><th class="num">引用次数</th><th class="num">品牌相关</th><th class="num">机会缺口</th><th>覆盖平台</th></tr></thead>
               <tbody>
                 {%- for row in section.data.rows -%}
                   <tr>
-                    <td>{{ row.domain }}</td><td>{{ row.source_name }}</td><td class="num">{{ row.citation_count }}</td><td class="num">{{ row.brand_related_count }}</td><td class="num">{{ row.gap }}</td><td>{{ row.platforms | join("、") or "—" }}</td>
+                    <td>{{ row.domain }}</td><td>{{ row.site_name }}</td><td class="num">{{ row.citation_count }}</td><td class="num">{{ row.brand_related_count }}</td><td class="num">{{ row.gap }}</td><td>{{ row.platforms | join("、") or "—" }}</td>
                   </tr>
                 {%- endfor -%}
               </tbody>
@@ -397,6 +414,15 @@
                 <div class="rec-col"><h4>建议依据</h4><p>{{ card.basis }}</p></div>
                 <div class="rec-col"><h4>建议动作</h4><p>{{ card.action }}</p></div>
               </div>
+              {%- if card.target_platforms or card.target_sources or card.content_form or card.channel or card.expected_metric -%}
+                <div class="rec-field">
+                  {%- if card.target_platforms -%}<div class="rec-key">目标平台</div><div class="rec-val">{{ card.target_platforms }}</div>{%- endif -%}
+                  {%- if card.target_sources -%}<div class="rec-key">目标信源</div><div class="rec-val">{{ card.target_sources }}</div>{%- endif -%}
+                  {%- if card.content_form -%}<div class="rec-key">内容形态</div><div class="rec-val">{{ card.content_form }}</div>{%- endif -%}
+                  {%- if card.channel -%}<div class="rec-key">执行渠道</div><div class="rec-val">{{ card.channel }}</div>{%- endif -%}
+                  {%- if card.expected_metric -%}<div class="rec-key">预期改善</div><div class="rec-val">{{ card.expected_metric }}</div>{%- endif -%}
+                </div>
+              {%- endif -%}
             </div>
           {%- endfor -%}
         </section>
@@ -405,8 +431,11 @@
           <h2>{{ section.title }}<span class="h2-sub">最多摘录 {{ section.data.rows | length }} 条原始回答</span></h2>
           {%- for row in section.data.rows -%}
             <div class="answer">
-              <div class="q">{{ row.platform_code }} / Prompt {{ row.prompt_id }}{% if row.prompt_text %} · {{ row.prompt_text }}{% endif %}</div>
-              <div class="a">{{ row.raw_text }}</div>
+              <div class="q">{% if row.core_keyword %}核心词：{{ row.core_keyword }} · {% endif %}{{ row.platform_name or row.platform_code }} / Prompt {{ row.prompt_id }}</div>
+              <div><span class="answer-label">问题</span></div>
+              <div class="a">{{ row.prompt_text or "—" }}</div>
+              <div style="margin-top:6px;"><span class="answer-label">回答内容</span></div>
+              <div class="a">{{ row.raw_text|render_markdown }}</div>
             </div>
           {%- endfor -%}
         </section>

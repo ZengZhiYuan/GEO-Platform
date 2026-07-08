@@ -61,15 +61,17 @@ def test_structured_html_omits_empty_sections():
     assert "高权重来源内容追踪" not in html
 
 
-def test_structured_html_escapes_raw_answer(session_factory, xss_analyzed_run):
+def test_structured_html_sanitizes_raw_answer(session_factory, xss_analyzed_run):
     with session_factory() as db:
         context = build_report_context(db, xss_analyzed_run["run_id"])
 
     html = render_html_from_context(context)
 
-    # 注入的脚本必须被转义，禁止出现裸 <script>
-    assert "<script>" not in html
-    assert "&lt;script&gt;" in html
+    # 原始回答 Markdown 经 nh3 白名单净化：script 标签被剥离，禁止出现裸 <script>
+    lowered = html.lower()
+    assert "<script" not in lowered
+    # 安全文本仍保留
+    assert "推荐目标品牌" in html
 
 
 def test_structured_html_has_no_external_resources(session_factory, analyzed_run):

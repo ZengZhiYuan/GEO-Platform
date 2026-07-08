@@ -29,6 +29,30 @@ _PLATFORM_TOP_TABLES_PER_PAGE = 2
 _PROMPT_HEATMAP_MAX_ROWS = 12
 _SOURCE_OPPORTUNITY_MAX = 8
 
+# 梯队（target_rank）竞争力得分映射，须与 analysis/competitors.py 的 _RANK_SCORES 保持一致。
+# target_rank = 目标品牌在该问题回答中按「首次出现位置」排序的 1-based 名次（未提及=None）。
+# rank>=4 统一记 30 分；未提及不参与高竞争力判定。
+TIER_SCORES: dict[int, int] = {1: 100, 2: 70, 3: 50}
+_UNKNOWN_PLATFORM_LABEL = "未知平台"
+
+
+# 梯队含义/枚举/计算说明，供「高/低表现问题场景」模块向用户解释「第 N 梯队」。
+def tier_explanation() -> dict[str, str]:
+    return {
+        "meaning": (
+            "梯队表示目标品牌在某个问题场景下、相对竞品的可见位置：把该问题回答中所有被提及"
+            "品牌按「首次出现位置」从早到晚排序，目标品牌排在第几位就是第几梯队。"
+        ),
+        "enum": "第 1 梯队 / 第 2 梯队 / 第 3 梯队 / … / 未提及（回答中未出现目标品牌）",
+        "calc": (
+            "计算方法：取每个 Prompt×平台 组合的首条有效回答，统计其中被提及品牌的首次出现"
+            "位置（字符偏移），目标品牌的 1-based 排名即 target_rank。竞争力得分按 "
+            f"{TIER_SCORES} 映射，第 4 梯队及以后记 30 分；规则位于 "
+            "analysis/competitors.py:compute_prompt_competitiveness_rows。"
+        ),
+    }
+
+
 
 # ---- 数值/百分比小工具（确定性计算，禁止 LLM 介入） ---------------------------
 
@@ -101,6 +125,30 @@ def _conversation_count(context: dict[str, Any]) -> int:
 
 def _platform_metrics(platform: dict[str, Any]) -> dict[str, Any]:
     return ((platform.get("summary_json") or {}).get("metrics") or {})
+
+
+def _pooled_brand_mention_rate(platforms: list[dict[str, Any]]) -> Decimal | None:
+    """跨平台池化目标品牌提及率：被提及回答数总和 / 有效回答数总和。
+
+    口径与品牌/竞品排名一致（基于 summary_json.metrics.brand_visibility 的
+    numerator/denominator 汇总），确定性计算。
+    """
+    total_num = 0
+    total_den = 0
+    for platform in platforms:
+        visibility = _platform_metrics(platform).get("brand_visibility")
+        if not isinstance(visibility, dict):
+            continue
+        numerator = visibility.get("numerator")
+        denominator = visibility.get("denominator")
+        if numerator is None or denominator is None:
+            continue
+        total_num += int(numerator or 0)
+        total_den += int(denominator or 0)
+    if total_den <= 0:
+        return None
+    return Decimal(total_num) / Decimal(total_den)
+
 
 
 # ---- 扩展指标提取 -----------------------------------------------------------
@@ -217,13 +265,21 @@ def _build_platform_source_top_tables(
     tables: list[dict[str, Any]] = []
     for platform_code, rows in by_platform.items():
         ordered = sorted(rows, key=lambda r: -(int(r.get("citation_count") or 0)))
+        platform_name = next(
+            (r.get("platform_name") for r in ordered if r.get("platform_name")),
+            platform_code or _UNKNOWN_PLATFORM_LABEL,
+        )
         tables.append(
             {
                 "platform_code": platform_code,
+                "platform_name": platform_name,
                 "rows": [
                     {
                         "domain": row.get("domain"),
                         "source_name": row.get("source_name") or row.get("domain"),
+                        "site_name": row.get("site_name")
+                        or row.get("source_name")
+                        or row.get("domain"),
                         "citation_count": int(row.get("citation_count") or 0),
                         "brand_related_count": int(row.get("brand_related_count") or 0),
                         "share_percent": _rate_percent(row.get("share_rate"), digits=1),
@@ -232,7 +288,7 @@ def _build_platform_source_top_tables(
                 ],
             }
         )
-    tables.sort(key=lambda table: table["platform_code"])
+    tables.sort(key=lambda table: table["platform_code"] or _UNKNOWN_PLATFORM_LABEL)
     return tables
 
 
@@ -249,6 +305,7 @@ def _collect_source_opportunities(sources: list[dict[str, Any]]) -> list[dict[st
             {
                 "domain": domain,
                 "source_name": source.get("source_name") or domain,
+                "site_name": source.get("site_name") or "",
                 "citation_count": 0,
                 "brand_related_count": 0,
                 "platforms": set(),
@@ -256,8 +313,12 @@ def _collect_source_opportunities(sources: list[dict[str, Any]]) -> list[dict[st
         )
         bucket["citation_count"] += int(source.get("citation_count") or 0)
         bucket["brand_related_count"] += int(source.get("brand_related_count") or 0)
-        if source.get("platform_code"):
-            bucket["platforms"].add(source["platform_code"])
+        # 站点名称取任意非空值（同 domain 的 site_name 应一致）
+        if not bucket["site_name"] and source.get("site_name"):
+            bucket["site_name"] = source["site_name"]
+        platform_label = source.get("platform_name") or source.get("platform_code")
+        if platform_label:
+            bucket["platforms"].add(platform_label)
 
     opportunities: list[dict[str, Any]] = []
     for bucket in aggregated.values():
@@ -266,10 +327,12 @@ def _collect_source_opportunities(sources: list[dict[str, Any]]) -> list[dict[st
         gap = citations - brand_related
         # 高价值机会：至少 2 次引用，且尚未充分覆盖品牌信号
         if citations >= 2 and brand_related < citations:
+            site_name = bucket["site_name"] or bucket["source_name"] or bucket["domain"]
             opportunities.append(
                 {
                     "domain": bucket["domain"],
                     "source_name": bucket["source_name"],
+                    "site_name": site_name,
                     "citation_count": citations,
                     "brand_related_count": brand_related,
                     "gap": gap,
@@ -278,6 +341,10 @@ def _collect_source_opportunities(sources: list[dict[str, Any]]) -> list[dict[st
             )
     opportunities.sort(key=lambda r: (-r["gap"], -r["citation_count"], r["domain"]))
     return opportunities[:_SOURCE_OPPORTUNITY_MAX]
+
+
+def _platform_display(card: dict[str, Any]) -> str:
+    return card.get("platform_name") or card.get("platform_code") or _UNKNOWN_PLATFORM_LABEL
 
 
 def _build_prompt_heatmap(prompt_scene_cards: list[dict[str, Any]]) -> Heatmap:
@@ -290,21 +357,21 @@ def _build_prompt_heatmap(prompt_scene_cards: list[dict[str, Any]]) -> Heatmap:
         if prompt_text not in seen_prompts:
             seen_prompts.add(prompt_text)
             prompt_labels.append(prompt_text)
-        platform_code = card.get("platform_code")
-        if platform_code and platform_code not in seen_platforms:
-            seen_platforms.add(platform_code)
-            platform_labels.append(platform_code)
+        platform_label = _platform_display(card)
+        if platform_label and platform_label not in seen_platforms:
+            seen_platforms.add(platform_label)
+            platform_labels.append(platform_label)
 
     prompt_labels = prompt_labels[:_PROMPT_HEATMAP_MAX_ROWS]
     values: dict[tuple[str, str], dict[str, Any]] = {}
     for card in prompt_scene_cards:
         prompt_text = card.get("prompt_text") or f"Prompt {card.get('prompt_id')}"
-        platform_code = card.get("platform_code")
-        if prompt_text not in prompt_labels or not platform_code:
+        platform_label = _platform_display(card)
+        if prompt_text not in prompt_labels or not platform_label:
             continue
         score = int(card.get("score") or 0)
         rank = card.get("target_rank")
-        values[(prompt_text, platform_code)] = {
+        values[(prompt_text, platform_label)] = {
             "score": score,
             "rank": rank,
             "label": f"{score}" if rank is None else f"#{rank}",
@@ -341,6 +408,7 @@ def _extreme_row(card: dict[str, Any]) -> dict[str, Any]:
     rank = card.get("target_rank")
     return {
         "platform_code": card.get("platform_code"),
+        "platform_name": _platform_display(card),
         "prompt_text": card.get("prompt_text") or f"Prompt {card.get('prompt_id')}",
         "score": score,
         "rank_label": f"第 {rank} 梯队" if rank else "未提及",
@@ -360,6 +428,9 @@ def _collect_platform_gap_cards(platforms: list[dict[str, Any]]) -> list[dict[st
         cards.append(
             {
                 "platform_code": platform.get("platform_code"),
+                "platform_name": platform.get("platform_name")
+                or platform.get("platform_code")
+                or _UNKNOWN_PLATFORM_LABEL,
                 "summary": summary,
                 "key_gaps": [gap for gap in key_gaps if gap][:4],
                 "suggestions": [
@@ -399,21 +470,62 @@ def _build_intro(context: dict[str, Any], *, prompt_count: int, platform_count: 
     )
 
 
-def _build_overall_kpis(context: dict[str, Any], *, prompt_count: int,
-                        platform_count: int, conversation_count: int) -> ReportSection:
+def compute_overall_kpis(context: dict[str, Any]) -> list[KpiItem]:
+    """计算 9 个整体表现 KPI（确定性，不依赖 LLM）。
+
+    供结构化 ReportDocument 与 Markdown 路径共用：renderer.build_report_context
+    把结果写入 context["overall_kpi_items"]，Markdown 模板直接渲染，避免重复实现口径。
+    """
+    platforms = list(context.get("platforms") or [])
+    prompt_count = _prompt_count(context)
+    platform_count = _platform_count(context)
+    conversation_count = _conversation_count(context)
+    sentiment = _extract_sentiment(platforms)
+    brand_mention_rate = _pooled_brand_mention_rate(platforms)
+
     diagnosis = context.get("diagnosis") or {}
     run = context.get("run") or {}
     score = int(diagnosis.get("overall_score") or 0)
     level = diagnosis.get("level") or ""
     tone = "good" if score >= 80 else ("warn" if score >= 40 else "weak")
-    items = [
+
+    # 情感正中占比 = positive + neutral；负向占比 = negative（共享分母，可相加）
+    if sentiment:
+        positive_neutral = sentiment["positive_rate"] + sentiment["neutral_rate"]
+        sentiment_value = _rate_percent(positive_neutral)
+        negative_value = _rate_percent(sentiment["negative_rate"])
+        sentiment_hint = ""
+        negative_hint = ""
+        negative_tone = "warn" if sentiment["negative_rate"] > 0 else "good"
+    else:
+        sentiment_value = "—"
+        negative_value = "—"
+        sentiment_hint = "暂无情感数据"
+        negative_hint = "暂无情感数据"
+        negative_tone = ""
+
+    if brand_mention_rate is not None:
+        mention_value = _rate_percent(brand_mention_rate)
+        mention_tone = "good" if brand_mention_rate >= Decimal("0.5") else "warn"
+    else:
+        mention_value = "—"
+        mention_tone = ""
+
+    return [
         KpiItem("GEO 综合得分", f"{score}/100", level, tone),
         KpiItem("有效对话", str(conversation_count)),
         KpiItem("覆盖平台", str(platform_count)),
         KpiItem("问题场景", str(prompt_count)),
         KpiItem("数据完整率", _rate_percent(run.get("data_completeness_rate"), digits=1)),
         KpiItem("优化建议", str(diagnosis.get("recommendation_count") or 0)),
+        KpiItem("情感正中占比", sentiment_value, sentiment_hint, "good"),
+        KpiItem("负向占比", negative_value, negative_hint, negative_tone),
+        KpiItem("品牌提及率", mention_value, "目标品牌在有效回答中的提及占比", mention_tone),
     ]
+
+
+def _build_overall_kpis(context: dict[str, Any]) -> ReportSection:
+    items = context.get("overall_kpi_items") or compute_overall_kpis(context)
     return ReportSection(code="overall_kpis", title="整体表现 KPI", data={"items": items})
 
 
@@ -479,6 +591,7 @@ def _build_prompt_scene_extremes(
     extremes = _build_prompt_extremes(prompt_scene_cards)
     if not extremes["high"] and not extremes["low"]:
         return None
+    extremes["tier_note"] = tier_explanation()
     return ReportSection(
         code="prompt_scene_extremes",
         title="高/低表现问题场景",
@@ -552,10 +665,15 @@ def _build_source_tracking(context: dict[str, Any]) -> ReportSection | None:
     cards = context.get("top_source_cards") or []
     if not cards:
         return None
+    # 高权重来源内容追踪仅展示引用占比 Top5（覆盖目标品牌与竞品品牌的引用来源）
     source_cards = [
         SourceCard(
             domain=card.get("domain") or "",
             source_name=card.get("source_name") or card.get("domain") or "",
+            site_name=card.get("site_name")
+            or card.get("source_name")
+            or card.get("domain")
+            or "",
             source_type=card.get("source_type") or "",
             citation_count=int(card.get("citation_count") or 0),
             share_percent=card.get("share_percent") or "0%",
@@ -563,7 +681,7 @@ def _build_source_tracking(context: dict[str, Any]) -> ReportSection | None:
             platforms=tuple(card.get("platforms") or ()),
             examples=tuple(card.get("examples") or ()),
         )
-        for card in cards
+        for card in cards[:5]
     ]
     return ReportSection(
         code="source_tracking",
@@ -592,6 +710,11 @@ def _build_recommendations(context: dict[str, Any]) -> ReportSection | None:
             title=item.get("title") or "",
             basis=item.get("basis") or "",
             action=item.get("action") or "",
+            target_platforms=item.get("target_platforms") or "",
+            target_sources=item.get("target_sources") or "",
+            content_form=item.get("content_form") or "",
+            channel=item.get("channel") or "",
+            expected_metric=item.get("expected_metric") or "",
         )
         for item in items
     ]
@@ -602,19 +725,57 @@ def _build_recommendations(context: dict[str, Any]) -> ReportSection | None:
     )
 
 
-def _build_appendix_answers(context: dict[str, Any]) -> ReportSection | None:
-    answers = (context.get("answers") or [])[:6]
-    if not answers:
-        return None
-    rows = [
-        {
-            "platform_code": answer.get("platform_code"),
-            "prompt_id": answer.get("prompt_id"),
-            "prompt_text": answer.get("prompt_text") or "",
-            "raw_text": (answer.get("raw_text") or "")[:800],
-        }
-        for answer in answers
+def build_appendix_rows(answers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """每个核心词（core_keyword_id）只摘录一条原始回答。
+
+    优先按核心词分组；回答未绑定核心词时回退到 prompt 粒度（每 Prompt 一条）。
+    稳定选择规则：优先非空 raw_text，再按 collected_at 升序、最后按序号兜底。
+    raw_text 完整保留不截断。供结构化 ReportDocument 与 Markdown 路径共用。
+    """
+    by_group: dict[Any, dict[str, Any]] = {}
+    for index, answer in enumerate(answers or []):
+        prompt_id = answer.get("prompt_id")
+        core_keyword_id = answer.get("core_keyword_id")
+        if core_keyword_id is not None:
+            group_key = ("ck", core_keyword_id)
+        elif prompt_id is not None:
+            group_key = ("p", prompt_id)
+        else:
+            continue
+        candidate_key = (
+            0 if (answer.get("raw_text") or "").strip() else 1,
+            answer.get("collected_at") or "",
+            index,
+        )
+        existing = by_group.get(group_key)
+        if existing is None or candidate_key < existing["_key"]:
+            by_group[group_key] = {
+                "platform_code": answer.get("platform_code"),
+                "platform_name": answer.get("platform_name")
+                or answer.get("platform_code")
+                or _UNKNOWN_PLATFORM_LABEL,
+                "prompt_id": prompt_id,
+                "prompt_text": answer.get("prompt_text") or "",
+                "core_keyword_id": core_keyword_id,
+                "core_keyword": answer.get("core_keyword") or "",
+                "raw_text": answer.get("raw_text") or "",
+                "_key": candidate_key,
+            }
+    return [
+        {key: value for key, value in row.items() if key != "_key"}
+        for row in sorted(
+            by_group.values(),
+            key=lambda r: (r["core_keyword_id"] is None, r["core_keyword_id"] or 0, r["_key"]),
+        )
     ]
+
+
+def _build_appendix_answers(context: dict[str, Any]) -> ReportSection | None:
+    rows = context.get("appendix_rows")
+    if rows is None:
+        rows = build_appendix_rows(list(context.get("answers") or []))
+    if not rows:
+        return None
     return ReportSection(
         code="appendix_answers",
         title="原始回答摘录",
@@ -636,7 +797,6 @@ def build_structured_report(context: dict[str, Any]) -> ReportDocument:
     platform_count = _platform_count(context)
     conversation_count = _conversation_count(context)
     generated_at = _format_generated_at((context.get("run") or {}).get("completed_at"))
-    sentiment = _extract_sentiment(platforms)
 
     candidate_sections: list[ReportSection | None] = [
         _build_intro(
@@ -646,19 +806,14 @@ def build_structured_report(context: dict[str, Any]) -> ReportDocument:
             conversation_count=conversation_count,
             generated_at=generated_at,
         ),
-        _build_overall_kpis(
-            context,
-            prompt_count=prompt_count,
-            platform_count=platform_count,
-            conversation_count=conversation_count,
-        ),
+        _build_overall_kpis(context),
         _build_overall_diagnosis(context),
         _build_platform_scoreboard(context),
         _build_brand_ranking(platforms, target_brand_name),
         _build_prompt_platform_heatmap(prompt_scene_cards),
         _build_prompt_scene_extremes(prompt_scene_cards),
         _build_platform_gap_cards(platforms),
-        _build_sentiment_analysis(sentiment),
+        _build_sentiment_analysis(_extract_sentiment(platforms)),
         _build_source_overview(context, sources),
         _build_platform_source_top10(sources),
         _build_source_tracking(context),

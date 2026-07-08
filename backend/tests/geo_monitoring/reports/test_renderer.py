@@ -87,18 +87,43 @@ def test_render_markdown_includes_core_sections(session_factory, analyzed_run):
     assert "整体表现诊断" in content
     assert "核心优势点" in content
     assert "优化建议" in content
+
+
+def test_render_markdown_includes_new_module_fields(session_factory, rich_analyzed_run):
+    """Markdown 与 HTML/PDF 对齐：platform_name、9 KPI、站点名称、梯队、详细建议、每核心词摘录。"""
+    with session_factory() as db:
+        context = build_report_context(db, rich_analyzed_run["run_id"])
+        content = render_markdown(context)
+
+    # 9 个 KPI（含新增三项）
+    assert "整体表现 KPI" in content
+    assert "情感正中占比" in content
+    assert "负向占比" in content
+    assert "品牌提及率" in content
+    # platform_name 替换
+    assert "通义千问" in content
+    # 站点名称（domain（站点名称））
+    assert "示例站点" in content
+    # 梯队说明
+    assert "梯队说明" in content
+    # 详细建议六要素
+    assert "预期改善指标" in content
+    # 每核心词摘录标签
+    assert "回答内容" in content
     assert "高权重来源内容追踪" in content
 
 
-def test_render_html_escapes_raw_answer_xss(session_factory, xss_analyzed_run):
+def test_render_html_sanitizes_raw_answer_xss(session_factory, xss_analyzed_run):
     with session_factory() as db:
         context = build_report_context(db, xss_analyzed_run["run_id"])
         html = render_html(context)
 
-    # 原始回答中的脚本必须被转义，禁止 XSS
-    assert "<script>" not in html
-    assert "&lt;script&gt;" in html
-    assert "alert" in html
+    # 原始回答 Markdown 经 nh3 白名单净化：script 被剥离，禁止 XSS
+    lowered = html.lower()
+    assert "<script" not in lowered
+    assert "javascript:" not in lowered
+    # 安全文本仍保留
+    assert "推荐目标品牌" in html
     # 结构化模板核心模块仍存在
     assert "报告简介" in html
     assert "整体表现诊断" in html

@@ -40,13 +40,18 @@ def _purge_registered() -> None:
 
 @pytest.fixture(autouse=True)
 def _isolate_font_state():
-    """每个用例重置 register_fonts 的全局缓存与已注册字体。"""
-    saved_active = pdf_style._ACTIVE_FONT_NAME
+    """每个用例重置 register_fonts 的全局缓存与已注册字体。
+
+    清理时把 ``_ACTIVE_FONT_NAME`` 置 None（而不是恢复旧值）：旧值对应的字体已被
+    ``_purge_registered`` 从 reportlab 注册表中移除，若恢复旧名会让后续
+    ``register_fonts`` 命中缓存短路、不再重新注册，导致其它用例构建 PDF 时
+    ``KeyError``。置 None 可保证下一次调用真正重新注册字体。
+    """
     _purge_registered()
     pdf_style._ACTIVE_FONT_NAME = None
     yield
     _purge_registered()
-    pdf_style._ACTIVE_FONT_NAME = saved_active
+    pdf_style._ACTIVE_FONT_NAME = None
 
 
 def test_register_fonts_falls_back_to_cid_when_ttf_registration_raises(

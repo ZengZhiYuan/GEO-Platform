@@ -13,13 +13,32 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.geo_monitoring.models import MonitorProject, MonitorRun, Prompt, QueryTask
+from app.geo_monitoring.models import (
+    AIPlatform,
+    Answer,
+    AnswerCitation,
+    CoreKeyword,
+    MonitorProject,
+    MonitorRun,
+    Prompt,
+    QueryTask,
+)
 from app.geo_monitoring.reports.html_renderer import render_html_from_context
+from app.geo_monitoring.reports.template_builder import (
+    build_appendix_rows,
+    compute_overall_kpis,
+    tier_explanation,
+)
 from app.geo_monitoring.services.analysis import (
     AgentExecution,
     PlatformAnalysis,
     SourceStat,
     load_run_context,
+)
+from app.geo_monitoring.services.platforms import (
+    AIDSO_PLATFORM_MAPPINGS,
+    MOLIZHISHU_PLATFORM_MAPPINGS,
+    OFFICIAL_PLATFORMS,
 )
 
 _TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "templates" / "report"
@@ -97,6 +116,66 @@ def _summary_metric_rate(row: PlatformAnalysis, metric_code: str) -> str:
     return str(Decimal(str(value)).quantize(Decimal("0.0001")))
 
 
+# ---- 平台展示名 / 站点名称 -------------------------------------------------
+#
+# 报告所有面向用户的平台标识都用 platform_name（如「通义千问」），而不是裸
+# platform_code（如「qwen」）。优先取 AIPlatform.platform_name；缺省时回退到
+# services/platforms.py 维护的官方/模力指数/历史 Aidso 字典，再回退 platform_code。
+
+_PLATFORM_DISPLAY_NAMES: dict[str, str] = {}
+for _item in OFFICIAL_PLATFORMS:
+    _PLATFORM_DISPLAY_NAMES[_item["platform_code"]] = _item["platform_name"]
+for _code, _mapping in MOLIZHISHU_PLATFORM_MAPPINGS.items():
+    _PLATFORM_DISPLAY_NAMES[_code] = _mapping.get("platform_name") or _code
+for _code, _mapping in AIDSO_PLATFORM_MAPPINGS.items():
+    _PLATFORM_DISPLAY_NAMES.setdefault(_code, _mapping.get("platform_name") or _code)
+
+
+def _display_platform_name(code: str | None, name: str | None) -> str:
+    """返回对用户展示的平台名：DB 名 → 字典兜底 → code。"""
+    if name:
+        return name
+    if code and code in _PLATFORM_DISPLAY_NAMES:
+        return _PLATFORM_DISPLAY_NAMES[code]
+    return code or ""
+
+
+def _load_platform_name_map(db: Session) -> dict[str, str]:
+    rows = db.execute(
+        select(AIPlatform.platform_code, AIPlatform.platform_name)
+    ).all()
+    return {code: _display_platform_name(code, name) for code, name in rows}
+
+
+def _load_domain_site_name_map(db: Session, run_id: int) -> dict[str, str]:
+    """从 AnswerCitation 按 domain 聚合最常见的非空 site_name。
+
+    SourceStat 只有 source_name、没有 site_name；站点名称以采集期写入
+    ``geo_answer_citation.site_name`` 为准，按 domain 取众数回退到任意非空值。
+    """
+    rows = db.execute(
+        select(AnswerCitation.domain, AnswerCitation.site_name)
+        .join(Answer, Answer.id == AnswerCitation.answer_id)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .where(
+            QueryTask.run_id == run_id,
+            AnswerCitation.site_name.is_not(None),
+            AnswerCitation.site_name != "",
+        )
+    ).all()
+    counts: dict[str, dict[str, int]] = {}
+    for domain, site_name in rows:
+        if not domain:
+            continue
+        counts.setdefault(domain, {})
+        counts[domain][site_name] = counts[domain].get(site_name, 0) + 1
+    result: dict[str, str] = {}
+    for domain, bucket in counts.items():
+        result[domain] = max(bucket.items(), key=lambda item: item[1])[0]
+    return result
+
+
+
 def _platform_score(platform: dict[str, Any]) -> int:
     mention = _to_decimal(platform["brand_mention_rate"])
     top1 = _to_decimal(platform["brand_top1_mention_rate"])
@@ -118,6 +197,8 @@ def _build_platform_scoreboard(platforms: list[dict[str, Any]]) -> list[dict[str
         rows.append(
             {
                 "platform_code": platform["platform_code"],
+                "platform_name": platform.get("platform_name")
+                or _display_platform_name(platform["platform_code"], None),
                 "score": score,
                 "score_width": score,
                 "valid_answer_count": platform["valid_answer_count"],
@@ -168,6 +249,8 @@ def _build_prompt_scene_cards(
             cards.append(
                 {
                     "platform_code": platform["platform_code"],
+                    "platform_name": platform.get("platform_name")
+                    or _display_platform_name(platform["platform_code"], None),
                     "prompt_id": item.get("prompt_id"),
                     "prompt_text": prompt_map.get(item.get("prompt_id"), ""),
                     "score": score,
@@ -211,6 +294,9 @@ def _build_top_source_cards(
         source["domain"]: {
             "domain": source["domain"],
             "source_name": source.get("source_name") or source["domain"],
+            "site_name": source.get("site_name")
+            or source.get("source_name")
+            or source["domain"],
             "source_type": _source_type_label(source.get("source_type")),
             "citation_count": int(source.get("citation_count") or 0),
             "share_percent": _rate_percent(source.get("share_rate")),
@@ -228,7 +314,9 @@ def _build_top_source_cards(
             card = domains[domain]
             if answer.get("prompt_text"):
                 card["prompts"].add(answer["prompt_text"])
-            card["platforms"].add(answer["platform_code"])
+            card["platforms"].add(
+                answer.get("platform_name") or answer["platform_code"]
+            )
             if len(card["examples"]) < 2:
                 card["examples"].append(
                     {
@@ -246,7 +334,8 @@ def _build_top_source_cards(
             }
         )
     cards.sort(key=lambda item: (-item["citation_count"], item["domain"]))
-    return cards[:10]
+    # 高权重来源内容追踪仅展示引用占比 Top5
+    return cards[:5]
 
 
 def _build_recommendations(
@@ -254,9 +343,20 @@ def _build_recommendations(
     prompt_cards: list[dict[str, Any]],
     source_cards: list[dict[str, Any]],
 ) -> list[dict[str, str]]:
-    recommendations = []
+    recommendations: list[dict[str, str]] = []
+
+    def _display(platform: dict[str, Any]) -> str:
+        return platform.get("platform_name") or platform["platform_code"]
+
+    # 1) 透传各平台 Agent 洞察建议，并补齐可执行结构字段
     for platform in platforms:
+        display = _display(platform)
         suggestions = (platform.get("improvement_json") or {}).get("suggestions") or []
+        top_sources = platform.get("top_sources") or []
+        target_sources = (
+            "、".join(str(s.get("domain")) for s in top_sources[:3] if s.get("domain"))
+            or "官网栏目与权威信源"
+        )
         for item in suggestions:
             title = item.get("title")
             detail = item.get("detail")
@@ -264,51 +364,85 @@ def _build_recommendations(
                 recommendations.append(
                     {
                         "title": title,
-                        "basis": f"{platform['platform_code']} 平台 Agent 洞察",
+                        "basis": f"{display} 平台 Agent 洞察",
                         "action": detail,
+                        "target_platforms": display,
+                        "target_sources": target_sources,
+                        "content_form": "平台专属优化内容",
+                        "channel": "官网栏目与 AI 问答覆盖",
+                        "expected_metric": "提升该平台品牌可见度与提及率",
                     }
                 )
 
     weak_platforms = [
-        item["platform_code"]
+        _display(item)
         for item in platforms
         if _to_decimal(item["brand_mention_rate"]) < Decimal("0.5")
     ]
-    if weak_platforms:
-        recommendations.append(
-            {
-                "title": "补齐低可见平台内容覆盖",
-                "basis": "部分平台品牌提及率低于 50%",
-                "action": f"优先为 {', '.join(weak_platforms[:4])} 补充品牌介绍、场景问答与权威引用素材。",
-            }
-        )
-
     weak_prompts = [item for item in prompt_cards if item["score"] < 70]
+
+    # 2) GEO 内容生成方向：围绕低表现问题场景补齐可被引用的问答/专题内容
     if weak_prompts:
+        weak_prompt_platforms = sorted(
+            {item.get("platform_name") or item.get("platform_code") for item in weak_prompts}
+        )
         recommendations.append(
             {
-                "title": "优先攻克低表现问题场景",
-                "basis": f"{len(weak_prompts)} 个平台-问题组合未进入高竞争力区间",
-                "action": "围绕低分问题补充可被引用的专题页面、FAQ 和案例内容，提升 AI 回答中的推荐优先级。",
+                "title": "补齐 GEO 问答与场景内容生成",
+                "basis": f"{len(weak_prompts)} 个平台-问题组合未进入高竞争力区间（第 1-2 梯队）",
+                "action": "围绕低分问题补充可被 AI 引用的结构化问答、专题页与案例，明确目标品牌差异化卖点。",
+                "target_platforms": "、".join(weak_prompt_platforms[:4]) or "全平台",
+                "target_sources": "官网 FAQ、结构化问答页、专题落地页",
+                "content_form": "GEO 结构化问答与专题内容",
+                "channel": "官网栏目 + AI 问答覆盖",
+                "expected_metric": "目标品牌进入第 1-2 梯队、提及率 +10%",
             }
         )
 
-    if not source_cards:
+    # 3) 文章发布方向：在高权重信源投放深度内容，或建设权威信源
+    if source_cards:
+        top = source_cards[0]
         recommendations.append(
             {
-                "title": "建立可被 AI 引用的权威信源",
-                "basis": "本轮未形成稳定引用来源",
-                "action": "建设官网栏目、媒体稿与结构化问答页，为模型提供可追溯的品牌证据。",
+                "title": "在高权重信源发布深度文章",
+                "basis": f"TOP 来源 {top['domain']} 已被引用 {top.get('citation_count', 0)} 次",
+                "action": "针对高频来源域名投放深度文章、媒体稿与案例，补充品牌卖点与核心场景表述，放大既有信源权重。",
+                "target_platforms": "全平台",
+                "target_sources": f"{top['domain']}（{top.get('site_name') or top['domain']}）等高权重域名",
+                "content_form": "深度文章 / 媒体稿 / 行业案例",
+                "channel": "媒体专栏、自媒体、行业站点发布",
+                "expected_metric": "引用占比 +15%、信源覆盖扩大",
             }
         )
     else:
         recommendations.append(
             {
-                "title": "放大高权重来源的品牌信号",
-                "basis": f"TOP 来源 {source_cards[0]['domain']} 已被多次引用",
-                "action": "对高频来源页面补充品牌卖点、核心场景和差异化表述，放大既有信源权重。",
+                "title": "建立可被 AI 引用的权威信源",
+                "basis": "本轮未形成稳定引用来源",
+                "action": "建设官网栏目、媒体稿与结构化问答页，为模型提供可追溯的品牌证据。",
+                "target_platforms": "全平台",
+                "target_sources": "官网、行业媒体、问答社区",
+                "content_form": "权威信源文章与问答",
+                "channel": "官网栏目 + 媒体发布",
+                "expected_metric": "形成稳定引用来源、引用率提升",
             }
         )
+
+    # 4) 市场营销方向：在低可见平台扩大声量与口碑
+    if weak_platforms:
+        recommendations.append(
+            {
+                "title": "扩大品牌声量与口碑营销",
+                "basis": f"{', '.join(weak_platforms[:4])} 品牌提及率低于 50%",
+                "action": "在低可见平台开展口碑内容、KOL 合作与活动投放，引导用户主动检索与讨论目标品牌。",
+                "target_platforms": "、".join(weak_platforms[:4]),
+                "target_sources": "社群、论坛、PR 渠道",
+                "content_form": "口碑内容 / 活动素材 / 投放创意",
+                "channel": "社群运营、PR、广告投放",
+                "expected_metric": "品牌提及率 +10%、声量份额提升",
+            }
+        )
+
     return recommendations[:8]
 
 
@@ -335,8 +469,16 @@ def _build_diagnosis(
     else:
         level = "亟需优化"
 
-    best = scoreboard[0]["platform_code"] if scoreboard else "暂无平台"
-    worst = scoreboard[-1]["platform_code"] if scoreboard else "暂无平台"
+    best = (
+        scoreboard[0].get("platform_name") or scoreboard[0]["platform_code"]
+        if scoreboard
+        else "暂无平台"
+    )
+    worst = (
+        scoreboard[-1].get("platform_name") or scoreboard[-1]["platform_code"]
+        if scoreboard
+        else "暂无平台"
+    )
     strengths = []
     risks = []
     if scoreboard:
@@ -374,6 +516,10 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
     base = load_run_context(db, run_id)
     run: MonitorRun = base["run"]
     project: MonitorProject = base["project"]
+
+    # 平台展示名 / 站点名称映射，供所有模块对外展示时使用
+    platform_name_map = _load_platform_name_map(db)
+    site_name_map = _load_domain_site_name_map(db, run_id)
 
     # 加载各平台分析结果
     platform_rows = list(
@@ -424,26 +570,48 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
         .all()
     )
     prompt_map: dict[int, str] = {}
+    prompt_core_keyword_map: dict[int, int | None] = {}
     for prompt, _task in prompt_rows:
         prompt_map[prompt.id] = prompt.prompt_text
+        prompt_core_keyword_map[prompt.id] = prompt.core_keyword_id
+    # 核心词文本：原始回答摘录按核心词分组并展示
+    core_keyword_text_map: dict[int, str] = {
+        row.id: row.keyword
+        for row in db.execute(
+            select(CoreKeyword).where(CoreKeyword.project_id == project.id)
+        ).scalars().all()
+    }
 
     answers = []
     # 组装每条回答及其引用列表
     for answer in base["answers"]:
+        core_keyword_id = prompt_core_keyword_map.get(answer.prompt_id)
         answers.append(
             {
                 "platform_code": answer.platform_code,
+                "platform_name": platform_name_map.get(
+                    answer.platform_code,
+                    _display_platform_name(answer.platform_code, None),
+                ),
                 "prompt_id": answer.prompt_id,
                 "prompt_text": prompt_map.get(answer.prompt_id, ""),
+                "core_keyword_id": core_keyword_id,
+                "core_keyword": core_keyword_text_map.get(core_keyword_id, "")
+                if core_keyword_id is not None
+                else "",
                 "raw_text": answer.raw_text,
                 "raw_text_html": html_escape(answer.raw_text),
                 "model_name": answer.model_name,
                 "latency_ms": answer.latency_ms,
+                "collected_at": answer.collected_at.isoformat()
+                if answer.collected_at
+                else None,
                 "citations": [
                     {
                         "title": citation.title,
                         "url": citation.url,
                         "domain": citation.domain,
+                        "site_name": citation.site_name or "",
                         "source_type": citation.source_type,
                     }
                     for citation in answer.citations
@@ -456,6 +624,10 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
         platforms.append(
             {
                 "platform_code": row.platform_code,
+                "platform_name": platform_name_map.get(
+                    row.platform_code,
+                    _display_platform_name(row.platform_code, None),
+                ),
                 "status": row.status,
                 "valid_answer_count": row.valid_answer_count,
                 "data_completeness_rate": _decimal(row.data_completeness_rate),
@@ -486,8 +658,16 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
     sources = [
         {
             "platform_code": row.platform_code,
+            "platform_name": platform_name_map.get(
+                row.platform_code,
+                _display_platform_name(row.platform_code, None),
+            ),
             "domain": row.domain,
             "source_name": row.source_name,
+            "site_name": site_name_map.get(row.domain)
+            or row.source_name
+            or row.domain
+            or "",
             "source_type": row.source_type,
             "citation_count": row.citation_count,
             "brand_related_count": row.brand_related_count,
@@ -500,6 +680,10 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
     agent_insights = [
         {
             "platform_code": row.platform_code,
+            "platform_name": platform_name_map.get(
+                row.platform_code,
+                _display_platform_name(row.platform_code, None),
+            ),
             "agent_code": row.agent_code,
             "output_json": row.output_json or {},
             "model_name": row.model_name,
@@ -525,7 +709,7 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
         recommendations=action_recommendations,
     )
 
-    return {
+    context = {
         "project": {
             "id": project.id,
             "name": project.project_name,
@@ -556,6 +740,11 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
         "top_source_cards": top_source_cards,
         "action_recommendations": action_recommendations,
     }
+    # 9 个整体 KPI、梯队说明、每核心词摘录，供 Markdown 与结构化 ReportDocument 共用
+    context["overall_kpi_items"] = compute_overall_kpis(context)
+    context["tier_note"] = tier_explanation()
+    context["appendix_rows"] = build_appendix_rows(answers)
+    return context
 
 
 # 使用 Jinja2 模板将上下文渲染为 Markdown 报告。
