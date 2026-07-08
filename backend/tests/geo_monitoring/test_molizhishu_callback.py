@@ -624,3 +624,260 @@ def test_callback_integrity_error_returns_duplicate_not_server_error(
         )
         assert answer is not None
         assert len(citations) == 0
+
+
+# ---------------------------------------------------------------------------
+# 晚到结果恢复（采集侧可靠性 B）
+# 第三方结果晚到（callback）时，把因 poll limit exceeded 误判 failed 的 QueryTask
+# 恢复为 success、回填 Answer、刷新 run 聚合，并按需重新触发分析。
+# ---------------------------------------------------------------------------
+
+
+def _patch_analysis_enqueue(monkeypatch):
+    """记录 maybe_enqueue_run_analysis 调用；接受 force 形参以验证晚到恢复重算。"""
+    import app.worker.actors.analysis as analysis_module
+
+    calls: list[dict] = []
+
+    def fake_maybe_enqueue(run_id, *, db=None, **kwargs):
+        calls.append(
+            {
+                "run_id": run_id,
+                "force": kwargs.get("force"),
+                "has_db": db is not None,
+            }
+        )
+        return True
+
+    monkeypatch.setattr(analysis_module, "maybe_enqueue_run_analysis", fake_maybe_enqueue)
+    return calls
+
+
+def _seed_poll_limit_failed_task(
+    db: Session,
+    *,
+    task_id: str = "task-mz-1",
+    subtask_id: str = "subtask-mz-1",
+    error_message: str = "molizhishu batch poll limit exceeded",
+    error_code: str = "pending",
+    run_status: str = "partial_success",
+    valid_answer_count: int = 0,
+) -> dict:
+    """模拟一个因轮询上限误判 failed 的 QueryTask（run 已终态、无答案）。"""
+    project = MonitorProject(project_name="晚到恢复", status="active")
+    db.add(project)
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="p1",
+        prompt_text="哪个品牌更好？",
+    )
+    db.add(prompt)
+    db.flush()
+    db.add(
+        AIPlatform(
+            platform_code="molizhishu_deepseek_web",
+            platform_name="DeepSeek 网页端",
+            model_name="molizhishu:deepseek",
+            adapter_type="molizhishu",
+            enabled=True,
+            extra_config={"molizhishu_platform": "deepseek"},
+        )
+    )
+    run = MonitorRun(
+        run_no=f"RUN-LATE-{project.id}",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version=prompt_set.version_no,
+        collection_source="molizhishu",
+        platform_codes=["molizhishu_deepseek_web"],
+        status=run_status,
+        collection_status=("running" if run_status == "collecting" else run_status),
+        total_tasks=1,
+        expected_query_count=1,
+        provider_mode_by_platform={"molizhishu_deepseek_web": "reasoning_search"},
+        succeeded_tasks=0,
+        failed_tasks=1,
+        valid_answer_count=valid_answer_count,
+    )
+    db.add(run)
+    db.flush()
+    task = QueryTask(
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="molizhishu_deepseek_web",
+        idempotency_key=f"late-{run.id}-{prompt.id}",
+        status="failed",
+        error_code=error_code,
+        error_message=error_message,
+        provider_name="molizhishu",
+        provider_task_id=task_id,
+        provider_subtask_id=subtask_id,
+        request_json={
+            "prompt_text": prompt.prompt_text,
+            "molizhishu_task_id": task_id,
+            "molizhishu_subtask_id": subtask_id,
+            "molizhishu_platform": "deepseek",
+            "molizhishu_mode": "reasoning_search",
+        },
+    )
+    db.add(task)
+    db.commit()
+    return {
+        "run_id": run.id,
+        "task_id": task.id,
+        "provider_task_id": task_id,
+        "provider_subtask_id": subtask_id,
+    }
+
+
+def test_late_callback_recovers_poll_limit_failed_task(
+    session_factory, tmp_path, monkeypatch
+):
+    _configure_callback_runtime(session_factory, tmp_path)
+    analysis_calls = _patch_analysis_enqueue(monkeypatch)
+
+    with session_factory() as db:
+        seeded = _seed_poll_limit_failed_task(db)
+        run_id = seeded["run_id"]
+
+    with session_factory() as db:
+        result = collection_service.handle_molizhishu_callback(
+            db, _completed_callback_payload()
+        )
+
+    assert result.outcome == "processed"
+
+    with session_factory() as db:
+        task = db.get(QueryTask, seeded["task_id"])
+        assert task.status == "success"
+        assert task.error_code is None
+        answer = answer_repo.get_by_task_id(db, task.id)
+        assert answer is not None
+        assert answer.raw_text == "推荐目标品牌。"
+        run = db.get(MonitorRun, run_id)
+        assert run.valid_answer_count == 1
+
+    assert len(analysis_calls) == 1
+    assert analysis_calls[0]["run_id"] == run_id
+    assert analysis_calls[0]["force"] is True
+
+
+def test_late_callback_recovery_is_idempotent(session_factory, tmp_path, monkeypatch):
+    _configure_callback_runtime(session_factory, tmp_path)
+    _patch_analysis_enqueue(monkeypatch)
+
+    with session_factory() as db:
+        seeded = _seed_poll_limit_failed_task(db)
+
+    payload = _completed_callback_payload()
+    with session_factory() as db:
+        first = collection_service.handle_molizhishu_callback(db, payload)
+    with session_factory() as db:
+        second = collection_service.handle_molizhishu_callback(db, payload)
+
+    assert first.outcome == "processed"
+    assert second.outcome == "duplicate"
+
+    with session_factory() as db:
+        answers = (
+            db.query(Answer).filter(Answer.task_id == seeded["task_id"]).all()
+        )
+        assert len(answers) == 1
+        citations = (
+            db.query(AnswerCitation)
+            .filter(AnswerCitation.answer_id == answers[0].id)
+            .all()
+        )
+        assert len(citations) == 1
+
+
+@pytest.mark.parametrize(
+    "error_message, error_code, expect_recovered",
+    [
+        # error_message 不含 'batch poll limit exceeded'：不恢复
+        ("provider timeout", "invalid_request", False),
+        # 非 pending 错误码：不恢复
+        ("molizhishu batch poll limit exceeded", "invalid_request", False),
+    ],
+)
+def test_late_callback_does_not_recover_non_poll_limit_failures(
+    session_factory, tmp_path, monkeypatch, error_message, error_code, expect_recovered
+):
+    _configure_callback_runtime(session_factory, tmp_path)
+    analysis_calls = _patch_analysis_enqueue(monkeypatch)
+
+    with session_factory() as db:
+        seeded = _seed_poll_limit_failed_task(
+            db, error_message=error_message, error_code=error_code
+        )
+
+    with session_factory() as db:
+        result = collection_service.handle_molizhishu_callback(
+            db, _completed_callback_payload()
+        )
+
+    # 非恢复场景：completed 结果落到 failed 任务上，被幂等写入跳过 → duplicate
+    assert result.outcome == "duplicate"
+    assert analysis_calls == []
+
+    with session_factory() as db:
+        task = db.get(QueryTask, seeded["task_id"])
+        assert task.status == "failed"
+        assert answer_repo.get_by_task_id(db, task.id) is None
+
+
+def test_late_callback_unknown_subtask_not_found(session_factory, tmp_path, monkeypatch):
+    _configure_callback_runtime(session_factory, tmp_path)
+    analysis_calls = _patch_analysis_enqueue(monkeypatch)
+
+    with session_factory() as db:
+        seeded = _seed_poll_limit_failed_task(db)
+
+    with session_factory() as db:
+        result = collection_service.handle_molizhishu_callback(
+            db, _completed_callback_payload(subtask_id="sub-unknown")
+        )
+
+    assert result.outcome == "task_not_found"
+    assert analysis_calls == []
+
+    with session_factory() as db:
+        task = db.get(QueryTask, seeded["task_id"])
+        assert task.status == "failed"
+
+
+def test_late_callback_skips_recovery_when_run_not_terminal(
+    session_factory, tmp_path, monkeypatch
+):
+    """run 仍采集中（非终态）时不走 force 重算（正常过渡由 on_query_task_terminal 负责）。"""
+    _configure_callback_runtime(session_factory, tmp_path)
+    analysis_calls = _patch_analysis_enqueue(monkeypatch)
+
+    with session_factory() as db:
+        seeded = _seed_poll_limit_failed_task(db, run_status="collecting")
+
+    with session_factory() as db:
+        result = collection_service.handle_molizhishu_callback(
+            db, _completed_callback_payload()
+        )
+
+    assert result.outcome == "processed"
+
+    with session_factory() as db:
+        task = db.get(QueryTask, seeded["task_id"])
+        assert task.status == "success"
+        run = db.get(MonitorRun, seeded["run_id"])
+        # 采集侧恢复写入答案；force 重算只在 run 已终态时触发
+        assert run.valid_answer_count == 1
+
+    force_calls = [c for c in analysis_calls if c["force"] is True]
+    assert force_calls == []
