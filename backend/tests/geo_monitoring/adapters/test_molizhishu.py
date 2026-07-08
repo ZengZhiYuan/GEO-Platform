@@ -178,6 +178,7 @@ def test_molizhishu_reuses_existing_task_and_subtask_without_resubmitting():
             "quoted_text": "摘要",
             "source_type": "web",
             "site_name": "Example",
+            "icon_url": None,
         }
     ]
 
@@ -239,8 +240,182 @@ def test_molizhishu_uses_reference_list_when_citation_list_empty():
             "quoted_text": "参考摘要",
             "source_type": "web",
             "site_name": "RefSite",
+            "icon_url": None,
         }
     ]
+
+
+def _completed_result_with_extras_payload() -> dict:
+    return {
+        "success": True,
+        "code": 200,
+        "message": "ok",
+        "data": {
+            "status": "completed",
+            "answerContent": "推荐目标品牌。",
+            "pageScreenshot": "https://cdn.example.com/shot.png",
+            "sentiment": "positive",
+            "citationList": [
+                {
+                    "url": "https://example.com/a",
+                    "title": "引用标题",
+                    "snippet": "摘要",
+                    "siteName": "Example",
+                    "icon": "https://cdn.example.com/icon.png",
+                }
+            ],
+        },
+    }
+
+
+@respx.mock
+def test_molizhishu_maps_page_screenshot_sentiment_and_citation_icon():
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=_completed_result_with_extras_payload())
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.page_screenshot_url == "https://cdn.example.com/shot.png"
+    assert answer.provider_sentiment == "positive"
+    assert answer.citations[0]["site_name"] == "Example"
+    assert answer.citations[0]["icon_url"] == "https://cdn.example.com/icon.png"
+    # 完整 provider 结果仍保留在 raw_response，不作为结构字段唯一来源
+    assert answer.raw_response["result"]["data"]["pageScreenshot"] == (
+        "https://cdn.example.com/shot.png"
+    )
+    assert answer.raw_response["result"]["data"]["sentiment"] == "positive"
+
+
+@pytest.mark.parametrize("sentiment", ["positive", "negative", "neutral"])
+@respx.mock
+def test_molizhishu_maps_valid_provider_sentiment(sentiment: str):
+    payload = _completed_result_with_extras_payload()
+    payload["data"]["sentiment"] = sentiment
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.provider_sentiment == sentiment
+
+
+@respx.mock
+def test_molizhishu_invalid_sentiment_not_mapped_but_raw_retained():
+    payload = _completed_result_with_extras_payload()
+    payload["data"]["sentiment"] = "unknown"
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    # 非法 sentiment 不落入结构字段
+    assert answer.provider_sentiment is None
+    # 但完整 provider 结果仍保留
+    assert answer.raw_response["result"]["data"]["sentiment"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    "icon_field,icon_value,expected_url",
+    [
+        ("url", "https://cdn.example.com/ref-icon.png", "https://cdn.example.com/ref-icon.png"),
+        ("src", "https://cdn.example.com/ref-icon-src.png", "https://cdn.example.com/ref-icon-src.png"),
+        ("href", "https://cdn.example.com/ref-icon-href.png", "https://cdn.example.com/ref-icon-href.png"),
+        ("raw", "https://cdn.example.com/ref-icon-raw.png", "https://cdn.example.com/ref-icon-raw.png"),
+    ],
+)
+@respx.mock
+def test_molizhishu_reference_list_icon_object_maps_to_icon_url(
+    icon_field: str, icon_value: str, expected_url: str
+):
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "status": "completed",
+                    "answerContent": "有引用",
+                    "citationList": [],
+                    "referenceList": [
+                        {
+                            "url": "https://example.com/ref",
+                            "title": "参考标题",
+                            "summary": "参考摘要",
+                            "site": "RefSite",
+                            "icon": {icon_field: icon_value, "debug": "leak"},
+                        }
+                    ],
+                },
+            },
+        )
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.citations == [
+        {
+            "url": "https://example.com/ref",
+            "title": "参考标题",
+            "snippet": "参考摘要",
+            "quoted_text": "参考摘要",
+            "source_type": "web",
+            "site_name": "RefSite",
+            "icon_url": expected_url,
+        }
+    ]
+
+
+@respx.mock
+def test_molizhishu_reference_list_unrecognized_icon_ignored():
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "status": "completed",
+                    "answerContent": "有引用",
+                    "citationList": [],
+                    "referenceList": [
+                        {
+                            "url": "https://example.com/ref",
+                            "title": "参考标题",
+                            "summary": "参考摘要",
+                            "site": "RefSite",
+                            "icon": 12345,
+                        }
+                    ],
+                },
+            },
+        )
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.citations[0]["site_name"] == "RefSite"
+    assert answer.citations[0]["icon_url"] is None
 
 
 @respx.mock

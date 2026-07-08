@@ -31,10 +31,10 @@ _SAFE_CHOICE_KEYS = frozenset({"finish_reason", "index"})
 _SAFE_SEARCH_RESULT_KEYS = frozenset({"title", "url", "index"})
 _SAFE_AIDSO_DATA_KEYS = frozenset({"status", "prompt"})
 _SAFE_AIDSO_RESULT_ITEM_KEYS = frozenset(_REASONING_KEYS + _SEARCH_WORD_KEYS)
-_SAFE_MOLIZHISHU_CITATION_KEYS = frozenset({"title", "url", "site", "siteName"})
-_SAFE_MOLIZHISHU_REFERENCE_KEYS = frozenset({"title", "url", "site", "summary"})
+_SAFE_MOLIZHISHU_CITATION_KEYS = frozenset({"title", "url", "site", "siteName", "icon"})
+_SAFE_MOLIZHISHU_REFERENCE_KEYS = frozenset({"title", "url", "site", "summary", "icon"})
 _SAFE_MOLIZHISHU_SCALAR_KEYS = frozenset(
-    {"status", "answerContent", "pageScreenshot", "amount", "errorMessage"}
+    {"status", "answerContent", "pageScreenshot", "amount", "errorMessage", "sentiment"}
 )
 
 

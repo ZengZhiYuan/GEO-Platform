@@ -10,19 +10,6 @@ from pydantic import BaseModel, Field, field_validator
 SCHEMA_VERSION = "1.0"
 
 
-class SentimentLabel(StrEnum):
-    POSITIVE = "positive"
-    NEUTRAL = "neutral"
-    NEGATIVE = "negative"
-    MIXED = "mixed"
-
-
-class SentimentOutput(BaseModel):
-    label: SentimentLabel
-    confidence: float = Field(ge=0.0, le=1.0)
-    rationale: str = Field(min_length=1)
-
-
 class RecommendationIntent(StrEnum):
     STRONG_RECOMMEND = "strong_recommend"
     RECOMMEND = "recommend"
@@ -124,7 +111,6 @@ class EvaluationTagsLLMOutput(BaseModel):
 
 
 OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
-    "classify_sentiment": SentimentOutput,
     "classify_recommendation": RecommendationIntentOutput,
     "assess_risk": RiskAssessmentOutput,
     "generate_insights": InsightSummaryOutput,

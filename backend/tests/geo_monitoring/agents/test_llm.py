@@ -26,7 +26,6 @@ from app.geo_monitoring.agents.schemas import (
     InsightSummaryOutput,
     RecommendationIntentOutput,
     RiskAssessmentOutput,
-    SentimentOutput,
 )
 from app.core.exceptions import BusinessException
 from app.geo_monitoring.services.analysis import build_agent_llm_config, run_analysis
@@ -51,11 +50,11 @@ def _config(**overrides: Any) -> AgentLLMConfig:
     return AgentLLMConfig(**defaults)
 
 
-def _sentiment_payload(**overrides: Any) -> dict[str, Any]:
+def _recommendation_payload(**overrides: Any) -> dict[str, Any]:
     payload = {
-        "label": "positive",
+        "intent": "recommend",
         "confidence": 0.92,
-        "rationale": "回答整体语气积极。",
+        "evidence": "回答明确推荐目标品牌。",
     }
     payload.update(overrides)
     return payload
@@ -98,10 +97,10 @@ class FakeTransport:
 
 def _request(**overrides: Any) -> AgentLLMRequest:
     defaults = {
-        "template_key": "classify_sentiment",
+        "template_key": "classify_recommendation",
         "variables": {"answer_text": "品牌表现不错，值得推荐。"},
-        "output_schema": SentimentOutput,
-        "agent_code": "classify_sentiment",
+        "output_schema": RecommendationIntentOutput,
+        "agent_code": "classify_recommendation",
         "request_id": "req-agent-1",
     }
     defaults.update(overrides)
@@ -132,20 +131,20 @@ def test_openai_chat_transport_disables_sdk_retries(monkeypatch):
 
 def test_success_structured_output():
     transport = FakeTransport(
-        [_completion(json.dumps(_sentiment_payload(), ensure_ascii=False))]
+        [_completion(json.dumps(_recommendation_payload(), ensure_ascii=False))]
     )
     client = _client(transport)
 
     result = asyncio.run(client.generate_structured(_request()))
 
     assert isinstance(result, AgentLLMResult)
-    assert isinstance(result.parsed, SentimentOutput)
-    assert result.parsed.label.value == "positive"
+    assert isinstance(result.parsed, RecommendationIntentOutput)
+    assert result.parsed.intent.value == "recommend"
     assert result.parsed.confidence == pytest.approx(0.92)
     assert result.prompt_version == "1.0.0"
     assert result.input_metadata["prompt_version"] == "1.0.0"
-    assert result.input_metadata["agent_code"] == "classify_sentiment"
-    assert result.input_metadata["template_key"] == "classify_sentiment"
+    assert result.input_metadata["agent_code"] == "classify_recommendation"
+    assert result.input_metadata["template_key"] == "classify_recommendation"
     assert result.model == MODEL
     assert result.prompt_tokens == 10
     assert result.completion_tokens == 5
@@ -169,7 +168,7 @@ def test_rate_limit_retry_then_success():
     transport = FakeTransport(
         [
             _rate_limit_error(),
-            _completion(json.dumps(_sentiment_payload(), ensure_ascii=False)),
+            _completion(json.dumps(_recommendation_payload(), ensure_ascii=False)),
         ]
     )
     client = _client(transport)
@@ -184,7 +183,7 @@ def test_invalid_json_repair_once_success():
     transport = FakeTransport(
         [
             _completion("not-json"),
-            _completion(json.dumps(_sentiment_payload(), ensure_ascii=False)),
+            _completion(json.dumps(_recommendation_payload(), ensure_ascii=False)),
         ]
     )
     client = _client(transport)
@@ -219,8 +218,8 @@ def test_invalid_json_repair_still_fails():
 def test_missing_fields_repair_once_success():
     transport = FakeTransport(
         [
-            _completion(json.dumps({"label": "positive"}, ensure_ascii=False)),
-            _completion(json.dumps(_sentiment_payload(), ensure_ascii=False)),
+            _completion(json.dumps({"intent": "recommend"}, ensure_ascii=False)),
+            _completion(json.dumps(_recommendation_payload(), ensure_ascii=False)),
         ]
     )
     client = _client(transport)
@@ -234,8 +233,8 @@ def test_missing_fields_repair_once_success():
 def test_missing_fields_repair_still_fails():
     transport = FakeTransport(
         [
-            _completion(json.dumps({"label": "positive"}, ensure_ascii=False)),
-            _completion(json.dumps({"label": "positive"}, ensure_ascii=False)),
+            _completion(json.dumps({"intent": "recommend"}, ensure_ascii=False)),
+            _completion(json.dumps({"intent": "recommend"}, ensure_ascii=False)),
         ]
     )
     client = _client(transport)
@@ -250,7 +249,7 @@ def test_missing_fields_repair_still_fails():
 def test_logs_redact_api_key_and_truncates_input(caplog: pytest.LogCaptureFixture):
     long_answer = "A" * 500
     transport = FakeTransport(
-        [_completion(json.dumps(_sentiment_payload(), ensure_ascii=False))]
+        [_completion(json.dumps(_recommendation_payload(), ensure_ascii=False))]
     )
     client = _client(transport, max_input_chars=50)
 
@@ -270,7 +269,7 @@ def test_logs_redact_api_key_and_truncates_input(caplog: pytest.LogCaptureFixtur
 def test_input_metadata_records_truncation():
     long_answer = "B" * 300
     transport = FakeTransport(
-        [_completion(json.dumps(_sentiment_payload(), ensure_ascii=False))]
+        [_completion(json.dumps(_recommendation_payload(), ensure_ascii=False))]
     )
     client = _client(transport, max_input_chars=80)
 
@@ -431,3 +430,52 @@ def test_run_analysis_accepts_explicit_fake_llm_client(session_factory, monkeypa
         result = run_analysis(db, seeded["run_id"], llm_client=llm)
 
     assert result["analysis_status"] in {"completed", "partial_success", "failed", "skipped"}
+
+
+def test_extra_body_passed_on_main_call():
+    transport = FakeTransport(
+        [_completion(json.dumps(_sentiment_payload(), ensure_ascii=False))]
+    )
+    client = _client(transport)
+
+    result = asyncio.run(
+        client.generate_structured(
+            _request(extra_body={"enable_thinking": True})
+        )
+    )
+
+    assert isinstance(result, AgentLLMResult)
+    assert transport.calls[0]["extra_body"] == {"enable_thinking": True}
+
+
+def test_extra_body_absent_when_not_provided():
+    transport = FakeTransport(
+        [_completion(json.dumps(_sentiment_payload(), ensure_ascii=False))]
+    )
+    client = _client(transport)
+
+    asyncio.run(client.generate_structured(_request()))
+
+    assert "extra_body" not in transport.calls[0]
+
+
+def test_extra_body_not_passed_on_repair_call():
+    # 首次返回非法 JSON 触发 repair；repair 调用不应携带主请求的 extra_body
+    transport = FakeTransport(
+        [
+            _completion("not-json"),
+            _completion(json.dumps(_sentiment_payload(), ensure_ascii=False)),
+        ]
+    )
+    client = _client(transport)
+
+    result = asyncio.run(
+        client.generate_structured(
+            _request(extra_body={"enable_thinking": True})
+        )
+    )
+
+    assert isinstance(result, AgentLLMResult)
+    assert len(transport.calls) == 2
+    assert transport.calls[0]["extra_body"] == {"enable_thinking": True}
+    assert "extra_body" not in transport.calls[1]

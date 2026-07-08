@@ -1480,6 +1480,8 @@ def _write_platform_answer_to_session(
         total_tokens=int(platform_answer.usage.get("total_tokens") or 0),
         latency_ms=platform_answer.latency_ms,
         raw_response_json=platform_answer.raw_response,
+        page_screenshot_url=platform_answer.page_screenshot_url,
+        provider_sentiment=platform_answer.provider_sentiment,
         collected_at=now,
     )
     answer_repo.add(db, answer)
@@ -1497,6 +1499,8 @@ def _write_platform_answer_to_session(
                 domain=extract_domain(normalized_url),
                 source_type=citation.get("source_type"),
                 quoted_text=citation.get("quoted_text") or citation.get("snippet"),
+                site_name=citation.get("site_name"),
+                icon_url=citation.get("icon_url"),
             ),
         )
 
@@ -1504,7 +1508,15 @@ def _write_platform_answer_to_session(
     provider_brand_context = build_provider_brand_context(
         _extract_molizhishu_result_payload(platform_answer)
     )
+    brand_type_by_id = {brand.id: brand.brand_type for brand in brands}
+    provider_sentiment = platform_answer.provider_sentiment
     for match in match_brands_in_text(normalized_text, brands, aliases_by_brand):
+        # provider sentiment 仅写入目标品牌，避免把目标品牌 sentiment 复制给竞品
+        brand_sentiment = (
+            provider_sentiment
+            if provider_sentiment and brand_type_by_id.get(match.brand_id) == "target"
+            else None
+        )
         answer_repo.add_brand_result(
             db,
             AnswerBrandResult(
@@ -1513,6 +1525,7 @@ def _write_platform_answer_to_session(
                 is_mentioned=match.is_mentioned,
                 mention_count=match.mention_count,
                 first_position=match.first_position,
+                sentiment=brand_sentiment,
                 context_json=merge_brand_context_with_provider(
                     match.context_json,
                     provider_brand_context,

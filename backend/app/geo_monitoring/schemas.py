@@ -609,6 +609,10 @@ class AiBrandWordsGenerateIn(BaseModel):
     category: str | None = Field(default=None, max_length=100)
     official_domain: str | None = Field(default=None, max_length=255)
     limit: int = Field(default=10, ge=1, le=50)
+    enable_thinking: bool = Field(
+        default=False,
+        description="是否开启模型深度思考，默认不开启；开启后响应时间会显著增加",
+    )
 
     @field_validator("brand_name", mode="before")
     @classmethod
@@ -635,6 +639,10 @@ class AiCompetitorsGenerateIn(BaseModel):
     category: str | None = Field(default=None, max_length=100)
     region: str | None = Field(default=None, max_length=100)
     limit: int = Field(default=5, ge=1, le=20)
+    enable_thinking: bool = Field(
+        default=False,
+        description="是否开启模型深度思考，默认不开启；开启后响应时间会显著增加",
+    )
 
     @field_validator("brand_name", mode="before")
     @classmethod
@@ -669,6 +677,10 @@ class AiQuestionsGenerateIn(BaseModel):
     competitors: list[str] = Field(default_factory=list, max_length=20)
     is_use_model: bool = Field(default=True, description="是否使用 geo_prompt_library 模板参考")
     limit: int = Field(default=5, ge=1, le=10)
+    enable_thinking: bool = Field(
+        default=False,
+        description="是否开启模型深度思考，默认不开启；开启后响应时间会显著增加",
+    )
 
     @field_validator("brand_name", mode="before")
     @classmethod
@@ -715,7 +727,6 @@ class AiQuestionGroupOut(BaseModel):
 
 
 class AiQuestionsGenerateOut(BaseModel):
-    questions: list[AiGeneratedQuestionOut]
     groups: list[AiQuestionGroupOut] = Field(default_factory=list)
     generation_method: str = Field(
         description="llm 表示 Agent LLM 生成；rule_fallback 表示规则兜底"
@@ -929,6 +940,8 @@ class CitationRead(BaseModel):
     domain: str | None
     source_type: str | None
     quoted_text: str | None
+    site_name: str | None = None
+    icon_url: str | None = None
 
 
 class BrandResultRead(BaseModel):
@@ -959,6 +972,8 @@ class AnswerRead(BaseModel):
     total_tokens: int
     latency_ms: int | None
     collected_at: datetime
+    page_screenshot_url: str | None = None
+    provider_sentiment: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -1342,6 +1357,8 @@ class ConversationAnswerRead(BaseModel):
     raw_text: str
     normalized_text: str | None = None
     collected_at: datetime
+    page_screenshot_url: str | None = None
+    provider_sentiment: str | None = None
     reasoning_text: str | None = None
     search_keywords: list[str] = Field(default_factory=list)
     citations: list[CitationRead] = Field(default_factory=list)

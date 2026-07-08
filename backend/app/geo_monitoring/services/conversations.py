@@ -571,6 +571,8 @@ def _serialize_answer_detail(
         "raw_text": answer.raw_text,
         "normalized_text": answer.normalized_text,
         "collected_at": answer.collected_at.isoformat(),
+        "page_screenshot_url": answer.page_screenshot_url,
+        "provider_sentiment": answer.provider_sentiment,
         "reasoning_text": metadata.reasoning_text,
         "search_keywords": metadata.search_keywords,
         "citations": [
@@ -583,6 +585,8 @@ def _serialize_answer_detail(
                 "domain": citation.domain,
                 "source_type": citation.source_type,
                 "quoted_text": citation.quoted_text,
+                "site_name": citation.site_name,
+                "icon_url": citation.icon_url,
             }
             for citation in answer.citations
         ],
