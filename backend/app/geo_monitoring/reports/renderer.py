@@ -26,7 +26,9 @@ from app.geo_monitoring.models import (
 from app.geo_monitoring.reports.html_renderer import render_html_from_context
 from app.geo_monitoring.reports.template_builder import (
     build_appendix_rows,
+    build_platform_source_top_tables,
     compute_overall_kpis,
+    target_brand_score,
     tier_explanation,
 )
 from app.geo_monitoring.services.analysis import (
@@ -225,7 +227,7 @@ def _avg_rank_label(platform: dict[str, Any]) -> str:
     if not ranks:
         return "暂无排名"
     avg = sum(ranks, Decimal("0")) / Decimal(len(ranks))
-    return f"#{avg.quantize(Decimal('0.1'))}"
+    return f"{avg.quantize(Decimal('0.1'))}"
 
 
 def _mention_status_label(platform: dict[str, Any]) -> str:
@@ -455,11 +457,15 @@ def _build_diagnosis(
     source_cards: list[dict[str, Any]],
     recommendations: list[dict[str, str]],
 ) -> dict[str, Any]:
-    overall_score = (
+    # 报告级 GEO 综合得分统一口径：优先取目标品牌 brand_score（与品牌/竞品综合排名、
+    # KPI 同源），无 brand_metrics 时回退到平台得分均值，避免同一份报告出现两套分数。
+    platform_avg = (
         round(sum(item["score"] for item in scoreboard) / len(scoreboard))
         if scoreboard
         else 0
     )
+    target_score = target_brand_score(platforms, target_brand_name)
+    overall_score = target_score if target_score is not None else platform_avg
     if overall_score >= 80:
         level = "整体表现领先"
     elif overall_score >= 60:
@@ -740,10 +746,11 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
         "top_source_cards": top_source_cards,
         "action_recommendations": action_recommendations,
     }
-    # 9 个整体 KPI、梯队说明、每核心词摘录，供 Markdown 与结构化 ReportDocument 共用
+    # 9 个整体 KPI、梯队说明、每核心词摘录、各平台引用 Top5 表，供 Markdown 与结构化 ReportDocument 共用
     context["overall_kpi_items"] = compute_overall_kpis(context)
     context["tier_note"] = tier_explanation()
     context["appendix_rows"] = build_appendix_rows(answers)
+    context["platform_source_top5_tables"] = build_platform_source_top_tables(sources)
     return context
 
 

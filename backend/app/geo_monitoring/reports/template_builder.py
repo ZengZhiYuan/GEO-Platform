@@ -3,7 +3,7 @@
 把 ``build_report_context()`` 返回的 dict 转换为 ``ReportDocument``：
 1. 补充报告简介所需的 prompt_count / platform_count / conversation_count / report_generated_at；
 2. 从各平台 ``summary_json.metrics`` 提取 brand_metrics、情感率等扩展指标；
-3. 从 sources / prompt_scene_cards 派生平台 Top10、热力图、来源机会等；
+3. 从 sources / prompt_scene_cards 派生平台 Top5、热力图、来源机会等；
 4. 仅保留有数据的 section，缺数据的模块直接删除，不输出空壳、不调用 LLM。
 """
 
@@ -24,8 +24,10 @@ from app.geo_monitoring.reports.report_model import (
     SourceCard,
 )
 
-# 每个平台引用 Top10 表每页最多展示的平台表数量（分页策略由渲染层落实）。
+# 每个平台引用 Top5 表每页最多展示的平台表数量（分页策略由渲染层落实）。
 _PLATFORM_TOP_TABLES_PER_PAGE = 2
+# 每个平台引用 Top5 表中每个平台展示的来源条数上限。
+_PLATFORM_SOURCE_TOP_N = 5
 _PROMPT_HEATMAP_MAX_ROWS = 12
 _SOURCE_OPPORTUNITY_MAX = 8
 
@@ -46,9 +48,9 @@ def tier_explanation() -> dict[str, str]:
         "enum": "第 1 梯队 / 第 2 梯队 / 第 3 梯队 / … / 未提及（回答中未出现目标品牌）",
         "calc": (
             "计算方法：取每个 Prompt×平台 组合的首条有效回答，统计其中被提及品牌的首次出现"
-            "位置（字符偏移），目标品牌的 1-based 排名即 target_rank。竞争力得分按 "
-            f"{TIER_SCORES} 映射，第 4 梯队及以后记 30 分；规则位于 "
-            "analysis/competitors.py:compute_prompt_competitiveness_rows。"
+            "位置（从早到晚），目标品牌从 1 开始的排名即其梯队（第 1 梯队、第 2 梯队……）。"
+            "第 1/2/3 梯队分别对应 100/70/50 分的竞争力得分，第 4 梯队及以后统一记 30 分；"
+            "未被提及的目标品牌不参与高竞争力判定。"
         ),
     }
 
@@ -212,7 +214,7 @@ def _extract_brand_metrics(
                 "mention_width": _rate_width(mention_rate),
                 "avg_rank": avg_rank,
                 "avg_rank_label": (
-                    f"#{avg_rank.quantize(Decimal('0.1'))}" if avg_rank is not None else "—"
+                    f"{avg_rank.quantize(Decimal('0.1'))}" if avg_rank is not None else "—"
                 ),
                 "share_of_voice": share_of_voice,
                 "share_of_voice_percent": (
@@ -223,6 +225,24 @@ def _extract_brand_metrics(
         )
     rows.sort(key=lambda r: (-r["mention_rate"], not r["is_target"], r["brand_name"]))
     return rows
+
+
+def target_brand_score(
+    platforms: list[dict[str, Any]], target_brand_name: str
+) -> int | None:
+    """目标品牌在品牌/竞品综合排名中的品牌得分。
+
+    复用 ``_extract_brand_metrics`` 口径，作为「报告级 GEO 综合得分」的统一来源：
+    ``compute_overall_kpis``（KPI）与 ``renderer._build_diagnosis``（诊断标题/摘要/Markdown）
+    都基于它派生，保证同一份报告里所有「GEO 综合得分」展示同源同值。无 brand_metrics
+    或目标品牌不在排名中时返回 None，由调用方回退到平台得分均值。
+    """
+    if not target_brand_name:
+        return None
+    for row in _extract_brand_metrics(platforms, target_brand_name):
+        if row.get("is_target"):
+            return row.get("brand_score")
+    return None
 
 
 def _extract_sentiment(platforms: list[dict[str, Any]]) -> dict[str, Decimal] | None:
@@ -255,7 +275,7 @@ def _extract_sentiment(platforms: list[dict[str, Any]]) -> dict[str, Decimal] | 
     }
 
 
-def _build_platform_source_top_tables(
+def build_platform_source_top_tables(
     sources: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     by_platform: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -284,7 +304,7 @@ def _build_platform_source_top_tables(
                         "brand_related_count": int(row.get("brand_related_count") or 0),
                         "share_percent": _rate_percent(row.get("share_rate"), digits=1),
                     }
-                    for row in ordered[:10]
+                    for row in ordered[:_PLATFORM_SOURCE_TOP_N]
                 ],
             }
         )
@@ -374,7 +394,7 @@ def _build_prompt_heatmap(prompt_scene_cards: list[dict[str, Any]]) -> Heatmap:
         values[(prompt_text, platform_label)] = {
             "score": score,
             "rank": rank,
-            "label": f"{score}" if rank is None else f"#{rank}",
+            "label": f"{score}" if rank is None else f"{rank}",
             "tone": "good" if score >= 70 else ("warn" if score >= 40 else "weak"),
         }
     return Heatmap(
@@ -485,7 +505,12 @@ def compute_overall_kpis(context: dict[str, Any]) -> list[KpiItem]:
 
     diagnosis = context.get("diagnosis") or {}
     run = context.get("run") or {}
-    score = int(diagnosis.get("overall_score") or 0)
+    # 口径统一：GEO 综合得分优先取目标品牌在品牌/竞品综合排名中的 brand_score，
+    # 与「品牌/竞品综合排名」目标品牌行同源；无 brand_metrics 时回退 diagnosis.overall_score。
+    target_brand_name = context.get("target_brand_name") or ""
+    target_score = target_brand_score(platforms, target_brand_name)
+    diagnosis_score = int(diagnosis.get("overall_score") or 0)
+    score = target_score if target_score is not None else diagnosis_score
     level = diagnosis.get("level") or ""
     tone = "good" if score >= 80 else ("warn" if score >= 40 else "weak")
 
@@ -651,12 +676,12 @@ def _build_source_overview(context: dict[str, Any], sources: list[dict[str, Any]
 
 
 def _build_platform_source_top10(sources: list[dict[str, Any]]) -> ReportSection | None:
-    tables = _build_platform_source_top_tables(sources)
+    tables = build_platform_source_top_tables(sources)
     if not tables:
         return None
     return ReportSection(
         code="platform_source_top10",
-        title="各平台引用 Top10",
+        title="各平台引用 Top5",
         data={"tables": tables, "per_page": _PLATFORM_TOP_TABLES_PER_PAGE},
     )
 
