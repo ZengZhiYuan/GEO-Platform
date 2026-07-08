@@ -523,6 +523,11 @@ def generate_questions(
     settings: Settings | None = None,
     llm_client: AgentLLMClient | None = None,
 ) -> dict[str, Any]:
+    if payload.question_mode == "core_keyword":
+        return _generate_core_keyword_questions(
+            db, payload, settings=settings, llm_client=llm_client
+        )
+
     templates: list[PromptLibrary] = []
     if payload.is_use_model:
         templates = _load_prompt_library_templates(db, payload)
@@ -569,6 +574,92 @@ def generate_questions(
         _generate_questions_by_rules(payload),
         "rule_fallback",
     )
+
+
+def _generate_core_keyword_questions(
+    db: Session,
+    payload: AiQuestionsGenerateIn,
+    *,
+    settings: Settings | None = None,
+    llm_client: AgentLLMClient | None = None,
+) -> dict[str, Any]:
+    client = _build_ai_generation_llm_client(settings, llm_client=llm_client)
+    if client is not None:
+        try:
+            result = _run_async(
+                _generate_structured(
+                    client=client,
+                    template_key="generate_core_keyword_questions",
+                    variables={
+                        "core_keyword": _kw(payload),
+                        "industry": payload.industry,
+                        "limit": str(payload.limit),
+                    },
+                    output_schema=AiQuestionsLLMOutput,
+                    agent_code="generate_core_keyword_questions",
+                    extra_body=_enable_thinking_extra_body(payload.enable_thinking),
+                )
+            )
+        except Exception as exc:
+            logger.warning(
+                "ai generation llm transport failed "
+                "template=generate_core_keyword_questions: %s",
+                exc,
+            )
+        else:
+            if isinstance(result, AgentLLMResult):
+                normalized = _normalize_llm_question_groups(
+                    payload, result.parsed  # type: ignore[arg-type]
+                )
+                if normalized is not None:
+                    return _with_generation_method(normalized, "llm")
+            elif isinstance(result, AgentLLMFailure):
+                _log_llm_failure("generate_core_keyword_questions", result)
+
+    return _with_generation_method(
+        _generate_core_keyword_questions_by_rules(payload),
+        "rule_fallback",
+    )
+
+
+def _kw(payload: AiQuestionsGenerateIn) -> str:
+    return (payload.core_keyword or "").strip()
+
+
+def _generate_core_keyword_questions_by_rules(
+    payload: AiQuestionsGenerateIn,
+) -> dict[str, Any]:
+    keyword = _kw(payload)
+    topic = payload.region.strip() if payload.region else payload.industry.strip()
+    industry = payload.industry.strip()
+    competitor = "主要竞品"
+
+    group_questions: list[dict[str, Any]] = []
+    for i in range(payload.limit):
+        prompt_type, templates = _QUESTION_TEMPLATES[i % len(_QUESTION_TEMPLATES)]
+        template = templates[i % len(templates)]
+        prompt_text = template.format(
+            brand=keyword,
+            topic=topic,
+            category=industry,
+            competitor=competitor,
+        )
+        dumped = AiGeneratedQuestionOut(
+            prompt_text=prompt_text,
+            prompt_type=prompt_type,
+            core_keyword=keyword,
+        ).model_dump(mode="json")
+        group_questions.append(dumped)
+
+    return {
+        "groups": [
+            AiQuestionGroupOut(
+                core_keyword=keyword,
+                prompt_type=None,
+                questions=group_questions,
+            ).model_dump(mode="json")
+        ],
+    }
 
 
 def generate_brand_words_for_project(

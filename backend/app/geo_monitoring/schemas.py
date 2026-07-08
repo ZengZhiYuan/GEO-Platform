@@ -3,7 +3,7 @@
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 from pydantic_core import PydanticCustomError
@@ -671,7 +671,7 @@ class AiCompetitorsGenerateOut(BaseModel):
 
 
 class AiQuestionsGenerateIn(BaseModel):
-    brand_name: str = Field(min_length=1, max_length=255)
+    brand_name: str = Field(default="", max_length=255)
     region: str | None = Field(default=None, max_length=100)
     industry: str = Field(default="文旅演艺", max_length=100)
     competitors: list[str] = Field(default_factory=list, max_length=20)
@@ -680,6 +680,15 @@ class AiQuestionsGenerateIn(BaseModel):
     enable_thinking: bool = Field(
         default=False,
         description="是否开启模型深度思考，默认不开启；开启后响应时间会显著增加",
+    )
+    question_mode: Literal["brand", "core_keyword"] = Field(
+        default="brand",
+        description="生成模式：brand 围绕品牌名生成；core_keyword 围绕核心词生成",
+    )
+    core_keyword: str | None = Field(
+        default=None,
+        max_length=100,
+        description="核心词，question_mode=core_keyword 时必填",
     )
 
     @field_validator("brand_name", mode="before")
@@ -712,6 +721,27 @@ class AiQuestionsGenerateIn(BaseModel):
                 raise ValueError("单项长度不能超过 100")
             normalized.append(cleaned)
         return list(dict.fromkeys(normalized))
+
+    @field_validator("core_keyword")
+    @classmethod
+    def strip_core_keyword(cls, value: str | None) -> str | None:
+        return _strip_optional(value)
+
+    @model_validator(mode="after")
+    def validate_question_mode(self) -> "AiQuestionsGenerateIn":
+        if self.question_mode == "brand":
+            if not self.brand_name.strip():
+                raise PydanticCustomError(
+                    "brand_name_required",
+                    "question_mode=brand 时 brand_name 不能为空",
+                )
+        elif self.question_mode == "core_keyword":
+            if not self.core_keyword or not self.core_keyword.strip():
+                raise PydanticCustomError(
+                    "core_keyword_required",
+                    "question_mode=core_keyword 时 core_keyword 不能为空",
+                )
+        return self
 
 
 class AiGeneratedQuestionOut(BaseModel):
