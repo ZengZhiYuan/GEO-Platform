@@ -83,6 +83,10 @@ _FAST_FAIL_ERROR_CODES = frozenset(
 )
 
 
+def _disable_thinking_extra_body() -> dict[str, bool]:
+    return {"enable_thinking": False}
+
+
 def _is_fast_fail_failure(result: AgentLLMFailure) -> bool:
     return result.error_code in _FAST_FAIL_ERROR_CODES
 
@@ -338,6 +342,7 @@ def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> 
                     output_schema=schema,
                     agent_code=agent_code,
                     request_id=f"run-{state['run_id']}-{platform_code}-{answer.answer_id}-{agent_code}",
+                    extra_body=_disable_thinking_extra_body(),
                 )
                 result = await _safe_generate_structured(llm_client, request)
                 record = _execution_record_from_result(
@@ -422,6 +427,7 @@ def generate_insights(state: AnalysisState, *, llm_client: LLMClientProtocol) ->
                     output_schema=schema,
                     agent_code=agent_code,
                     request_id=f"run-{state['run_id']}-{platform_code}-{agent_code}",
+                    extra_body=_disable_thinking_extra_body(),
                 )
                 result = await _safe_generate_structured(llm_client, request)
                 execution_records.append(
