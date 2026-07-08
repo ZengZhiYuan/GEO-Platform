@@ -678,6 +678,7 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
         from app.geo_monitoring.services.provider_batches import (
             ProviderBatchItem,
             build_submit_indexes,
+            ensure_provider_batch_rectangular,
             map_subtasks_to_items,
             refresh_batch_counters,
         )
@@ -694,6 +695,9 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
         try:
             if not batch.provider_task_id:
                 prompts, platforms, item_indexes = build_submit_indexes(items)
+                # 提交前防御：items 必须构成完整 prompt×platform 矩形，
+                # 否则 provider 按 prompts×platforms 展开的 subTaskList 会与本地数量不一致
+                ensure_provider_batch_rectangular(items)
                 from app.geo_monitoring.adapters.molizhishu import (
                     extract_molizhishu_subtask_list,
                     submit_molizhishu_shared_batch,

@@ -52,17 +52,96 @@ def provider_batch_enabled(
     return runtime_settings.MOLIZHISHU_PROVIDER_BATCH_ENABLED
 
 
+def _provider_platform_key(item: ProviderBatchItem) -> tuple[str, str, int]:
+    """与 build_submit_indexes 一致的 provider platform 去重键。"""
+    return (item.molizhishu_platform, item.mode, item.screenshot)
+
+
 def plan_provider_batch_chunks(
     items: list[ProviderBatchItem],
     *,
     max_subtasks: int | None = None,
     runtime_settings: Settings | None = None,
 ) -> list[list[ProviderBatchItem]]:
-    """按 prompts×platforms 顺序拆批，每批不超过 max_subtasks。"""
+    """按完整 prompt×platform 矩形拆批，每批不超过 max_subtasks。
+
+    模力指数 /task/batch/shared 会按 prompts × platforms 展开生成 subTaskList，
+    因此每个提交批必须是完整笛卡尔积：len(prompts) * len(platforms) == len(items)。
+    若按平铺数量切批，跨 prompt 边界的批次会是非矩形，导致 provider 返回的
+    subTaskList 数量与本地 items 不一致（subTaskList size mismatch）。
+
+    本实现以 prompt 为行、platform 为列构造完整矩阵，先按行切（每行块容纳尽可能多
+    的 prompt），平台维度本身超过上限时再按列切；prompt 与 platform 的相对顺序
+    遵循 items 首次出现顺序。
+    """
     if not items:
         return []
     limit = max_subtasks or max_subtasks_per_batch(runtime_settings)
-    return [items[index : index + limit] for index in range(0, len(items), limit)]
+    if limit < 1:
+        raise ValueError("max_subtasks must be a positive integer")
+
+    prompt_order: list[int] = []
+    seen_prompts: set[int] = set()
+    platform_order: list[tuple[str, str, int]] = []
+    seen_platforms: set[tuple[str, str, int]] = set()
+    grid: dict[tuple[int, tuple[str, str, int]], ProviderBatchItem] = {}
+    for item in items:
+        if item.prompt_id not in seen_prompts:
+            seen_prompts.add(item.prompt_id)
+            prompt_order.append(item.prompt_id)
+        platform_key = _provider_platform_key(item)
+        if platform_key not in seen_platforms:
+            seen_platforms.add(platform_key)
+            platform_order.append(platform_key)
+        cell_key = (item.prompt_id, platform_key)
+        existing = grid.get(cell_key)
+        if existing is not None and existing.query_task_id != item.query_task_id:
+            # 同一 prompt 下两个不同 QueryTask 映射到相同 provider platform/mode/screenshot：
+            # provider 无法区分，静默覆盖会让被覆盖任务丢批并卡在 pending，必须 fail-fast。
+            raise ValueError(
+                "duplicate provider batch cell: "
+                f"prompt_id={item.prompt_id}, platform_key={platform_key}, "
+                f"query_task_id existing={existing.query_task_id} new={item.query_task_id}"
+            )
+        grid[cell_key] = item
+
+    num_prompts = len(prompt_order)
+    num_platforms = len(platform_order)
+
+    # 平台列数；平台维度本身超过上限时，单行也放不下全部平台，必须按平台列拆分
+    cols_per_block = num_platforms if num_platforms <= limit else limit
+    rows_per_block = max(1, limit // cols_per_block)
+
+    chunks: list[list[ProviderBatchItem]] = []
+    for row_start in range(0, num_prompts, rows_per_block):
+        row_end = min(row_start + rows_per_block, num_prompts)
+        for col_start in range(0, num_platforms, cols_per_block):
+            col_end = min(col_start + cols_per_block, num_platforms)
+            chunk: list[ProviderBatchItem] = []
+            for prompt_id in prompt_order[row_start:row_end]:
+                for platform_key in platform_order[col_start:col_end]:
+                    cell = grid.get((prompt_id, platform_key))
+                    if cell is not None:
+                        chunk.append(cell)
+            if chunk:
+                chunks.append(chunk)
+    return chunks
+
+
+def ensure_provider_batch_rectangular(items: list[ProviderBatchItem]) -> None:
+    """提交前防御：校验 items 构成完整 prompt×platform 矩形。
+
+    避免向真实 provider 提交非矩形 payload 后才暴露 subTaskList size mismatch。
+    不吞掉不一致：不满足时抛出 ValueError，由 execute_provider_batch 失败处理收敛。
+    """
+    prompts, platforms, _ = build_submit_indexes(items)
+    cartesian = len(prompts) * len(platforms)
+    if cartesian != len(items):
+        raise ValueError(
+            "provider batch is not rectangular: "
+            f"items={len(items)}, prompts={len(prompts)}, "
+            f"platforms={len(platforms)}, cartesian={cartesian}"
+        )
 
 
 def build_submit_indexes(
