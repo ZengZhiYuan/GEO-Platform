@@ -46,6 +46,39 @@ def test_html_recommendation_rich_fields_present():
         assert kw in html, f"建议缺少字段 {kw}"
 
 
+def test_html_platform_source_uses_top5_and_all_platforms():
+    """问题 3：HTML 渲染各平台引用 Top5（标题与子标题），并展示所有平台。"""
+    from app.geo_monitoring.reports.html_renderer import render_structured_html
+    from app.geo_monitoring.reports.template_builder import build_structured_report
+    from tests.geo_monitoring.reports.test_template_builder import _minimal_context
+
+    ctx = _minimal_context(with_sources=False)
+    sources = []
+    for code, name in (("qwen", "通义千问"), ("deepseek", "DeepSeek")):
+        for index in range(7):
+            sources.append(
+                {
+                    "platform_code": code,
+                    "platform_name": name,
+                    "domain": f"{code}{index}.com",
+                    "source_name": f"{code}{index}",
+                    "site_name": f"站点{index}",
+                    "citation_count": 10 - index,
+                    "brand_related_count": 1,
+                    "share_rate": "0.5",
+                }
+            )
+    ctx["sources"] = sources
+
+    html = render_structured_html(build_structured_report(ctx))
+    # 用户可见标题与子标题改为 Top5
+    assert "各平台引用 Top5" in html
+    assert "通义千问 平台引用 Top5" in html
+    assert "DeepSeek 平台引用 Top5" in html
+    # 不再出现 Top10 文案
+    assert "Top10" not in html
+
+
 def test_html_table_css_prevents_clipping():
     # 直接读取模板源码，断言关键 CSS 规则存在，保证表格不裁切
     from pathlib import Path
@@ -79,6 +112,57 @@ def test_render_markdown_sanitizes_script_and_links():
 def test_render_markdown_empty_safe():
     assert str(render_markdown("")) == ""
     assert str(render_markdown(None)) == ""
+
+
+def test_markdown_renders_platform_source_top5():
+    """问题 2：Markdown 导出包含「各平台引用 Top5」模块，按平台分组，每平台最多 5 条。"""
+    from app.geo_monitoring.reports.renderer import render_markdown
+    from app.geo_monitoring.reports.template_builder import (
+        build_appendix_rows,
+        build_platform_source_top_tables,
+        compute_overall_kpis,
+        tier_explanation,
+    )
+    from tests.geo_monitoring.reports.test_template_builder import _minimal_context
+
+    ctx = _minimal_context(with_sources=False)
+    sources = []
+    for code, name in (("qwen", "通义千问"), ("deepseek", "DeepSeek")):
+        for index in range(7):  # 每个平台 >5 条来源
+            sources.append(
+                {
+                    "platform_code": code,
+                    "platform_name": name,
+                    "domain": f"{code}{index}.com",
+                    "source_name": f"{code}{index}",
+                    "site_name": f"站点{index}",
+                    "citation_count": 10 - index,
+                    "brand_related_count": 1,
+                    "share_rate": "0.5",
+                }
+            )
+    ctx["sources"] = sources
+    ctx["overall_kpi_items"] = compute_overall_kpis(ctx)
+    ctx["tier_note"] = tier_explanation()
+    ctx["appendix_rows"] = build_appendix_rows(ctx.get("answers") or [])
+    ctx["platform_source_top5_tables"] = build_platform_source_top_tables(ctx["sources"])
+
+    markdown = render_markdown(ctx)
+
+    # 模块标题 + 每个平台的子标题
+    assert "各平台引用 Top5" in markdown
+    assert "通义千问 平台引用 Top5" in markdown
+    assert "DeepSeek 平台引用 Top5" in markdown
+    assert "Top10" not in markdown
+
+    # 每个平台只展示 Top5（citation 10..6，即 qwen0..qwen4），不展示 qwen5/qwen6
+    qwen_block = markdown.split("通义千问 平台引用 Top5", 1)[1].split(
+        "DeepSeek 平台引用 Top5", 1
+    )[0]
+    for index in range(5):
+        assert f"qwen{index}.com" in qwen_block
+    assert "qwen5.com" not in qwen_block
+    assert "qwen6.com" not in qwen_block
 
 
 def _extract_pdf_text(pdf_bytes: bytes) -> str:

@@ -431,7 +431,7 @@ def _render_platform_source_top10(section: ReportSection, styles) -> list:
         platform_label = platform_table.get("platform_name") or platform_table.get(
             "platform_code"
         )
-        flow.append(paragraph(f"{platform_label} 平台引用 Top10", styles["h3"]))
+        flow.append(paragraph(f"{platform_label} 平台引用 Top5", styles["h3"]))
         if rows:
             flow.append(
                 data_table(

@@ -1,4 +1,4 @@
-"""引用 Top10 / 高权重来源 / 信源机会 / 原始回答摘录 测试。"""
+"""引用 Top5 / 高权重来源 / 信源机会 / 原始回答摘录 测试。"""
 
 from __future__ import annotations
 
@@ -6,10 +6,10 @@ from app.geo_monitoring.reports.template_builder import build_structured_report
 from tests.geo_monitoring.reports.test_template_builder import _minimal_context
 
 
-# ---- 各平台引用 Top10（需求 5）---------------------------------------------
+# ---- 各平台引用 Top5（问题 3）---------------------------------------------
 
 
-def test_platform_top10_one_table_per_platform_with_site_name():
+def test_platform_top5_one_table_per_platform_with_site_name():
     ctx = _minimal_context(with_sources=False)
     ctx["sources"] = [
         {"platform_code": "qwen", "platform_name": "通义千问",
@@ -31,7 +31,7 @@ def test_platform_top10_one_table_per_platform_with_site_name():
             assert row["site_name"]
 
 
-def test_platform_top10_handles_null_platform_group():
+def test_platform_top5_handles_null_platform_group():
     ctx = _minimal_context(with_sources=False)
     ctx["sources"] = [
         {"platform_code": None, "domain": "c.com", "source_name": "C站",
@@ -42,6 +42,46 @@ def test_platform_top10_handles_null_platform_group():
     sec = doc.get_section("platform_source_top10")
     assert sec is not None
     assert len(sec.data["tables"]) == 1
+
+
+# ---- 各平台引用 Top5（问题 3：Top10→Top5 + 展示所有平台）----------------------
+
+
+def test_platform_source_top5_limits_rows_and_keeps_all_platforms():
+    """问题 3：每个平台只取引用 Top5，且所有有来源数据的平台都生成一张表。"""
+    ctx = _minimal_context(with_sources=False)
+    sources = []
+    for code, name in (("qwen", "通义千问"), ("deepseek", "DeepSeek")):
+        # 每个平台 >5 条来源，验证只截取 Top5
+        for index in range(7):
+            sources.append(
+                {
+                    "platform_code": code,
+                    "platform_name": name,
+                    "domain": f"{code}{index}.com",
+                    "source_name": f"{code}{index}",
+                    "site_name": f"站点{code}{index}",
+                    "citation_count": 10 - index,
+                    "brand_related_count": 1,
+                    "share_rate": "0.5",
+                }
+            )
+    ctx["sources"] = sources
+
+    doc = build_structured_report(ctx)
+    sec = doc.get_section("platform_source_top10")
+    assert sec is not None
+    # 用户可见标题改为「各平台引用 Top5」
+    assert sec.title == "各平台引用 Top5"
+    # 所有有来源数据的平台都生成一张表（不只第一张）
+    assert len(sec.data["tables"]) == 2
+    assert {t["platform_code"] for t in sec.data["tables"]} == {"qwen", "deepseek"}
+    # 每张表只取 Top5
+    for table in sec.data["tables"]:
+        assert len(table["rows"]) == 5
+        # 按 citation_count 降序，Top5 即 10,9,8,7,6
+        counts = [row["citation_count"] for row in table["rows"]]
+        assert counts == [10, 9, 8, 7, 6]
 
 
 # ---- 高权重来源内容追踪 Top5（需求 6）--------------------------------------

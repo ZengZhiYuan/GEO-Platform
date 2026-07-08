@@ -358,7 +358,7 @@
         <section class="block" data-code="{{ section.code }}">
           <h2>{{ section.title }}<span class="h2-sub">每页最多展示 {{ section.data.per_page }} 个平台</span></h2>
           {%- for pt in section.data.tables -%}
-            <h3>{{ pt.platform_name or pt.platform_code }} 平台引用 Top10</h3>
+            <h3>{{ pt.platform_name or pt.platform_code }} 平台引用 Top5</h3>
             <div class="table-wrap">
               <table>
                 <thead><tr><th>域名</th><th>站点名称</th><th class="num">引用次数</th><th class="num">品牌相关</th><th>引用占比</th></tr></thead>

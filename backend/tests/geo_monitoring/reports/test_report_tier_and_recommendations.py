@@ -36,6 +36,22 @@ def test_tier_explanation_has_three_parts():
     assert "首次出现位置" in exp["calc"]
 
 
+def test_tier_calc_excludes_code_artifacts():
+    """问题 2：梯队计算说明面向用户，不得暴露代码文件路径、函数名或 dict 字面量。"""
+    calc = tier_explanation()["calc"]
+    # 不得出现代码路径 / 函数名 / 文件后缀 / dict 字面量花括号
+    assert "analysis/competitors.py" not in calc
+    assert "competitors.py" not in calc
+    assert "compute_prompt_competitiveness_rows" not in calc
+    assert ".py" not in calc
+    assert "{" not in calc
+    assert "}" not in calc
+    # 仍保留面向用户的业务解释
+    assert "首次出现位置" in calc
+    assert "梯队" in calc
+    assert "1-based" in calc or "1 起" in calc or "从 1 开始" in calc
+
+
 def test_extremes_section_carries_tier_note():
     ctx = _minimal_context(with_sources=False, with_prompts=True)
     doc = build_structured_report(ctx)
