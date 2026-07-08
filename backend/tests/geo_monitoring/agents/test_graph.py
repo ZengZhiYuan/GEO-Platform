@@ -319,6 +319,28 @@ def test_single_platform_llm_failure_yields_partial_success(session_factory):
         assert statuses["deepseek"] == "partial_success"
 
 
+def test_analysis_llm_requests_disable_thinking(session_factory):
+    llm = FakeLLMClient()
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+
+    with session_factory() as db:
+        result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+    assert result["analysis_status"] == "completed"
+    request_extra_bodies = {
+        call.template_key: call.extra_body
+        for call in llm.calls
+        if call.template_key
+        in {"classify_recommendation", "assess_risk", "generate_insights"}
+    }
+    assert request_extra_bodies == {
+        "classify_recommendation": {"enable_thinking": False},
+        "assess_risk": {"enable_thinking": False},
+        "generate_insights": {"enable_thinking": False},
+    }
+
+
 def test_metric_snapshots_include_single_recommendation_combined_rate_per_platform(
     session_factory,
 ):
