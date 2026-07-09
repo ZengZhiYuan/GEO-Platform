@@ -806,6 +806,29 @@ def test_molizhishu_stop_task_calls_put_endpoint():
 
 
 @respx.mock
+def test_molizhishu_stop_task_sanitizes_error_without_leaking_token():
+    # 第三方「任务已结束，不能停止」等失败包络必须抛 AdapterError 且不泄露 token
+    respx.put(f"{BASE_URL}/task/task-mlz-1/stop").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": False,
+                "code": 500,
+                "message": "任务已结束，不能停止",
+            },
+        )
+    )
+
+    with pytest.raises(AdapterError) as exc_info:
+        asyncio.run(_adapter().stop_task("task-mlz-1", credential=_credential()))
+
+    sanitized = exc_info.value.sanitized_message()
+    assert "任务已结束，不能停止" in sanitized
+    assert "molizhishu-token" not in sanitized
+    assert "molizhishu-token" not in str(exc_info.value)
+
+
+@respx.mock
 def test_molizhishu_submit_includes_region_code_when_provided():
     submit_route = respx.post(f"{BASE_URL}/task/batch/shared").mock(
         return_value=httpx.Response(200, json=_submit_payload())

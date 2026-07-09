@@ -86,6 +86,13 @@ def cancel_run(run_id: int = Path(..., ge=1), db: Session = Depends(get_db)) -> 
     return success(MonitorRunOut.model_validate(run).model_dump(mode="json"))
 
 
+@router.post("/runs/{run_id}/stop-monitoring", summary="停止监测运行")
+# 停止采集中的模力指数运行：阻断分析/报告、软删除 run 及关联数据、后台停止第三方任务
+def stop_monitoring(run_id: int = Path(..., ge=1), db: Session = Depends(get_db)) -> dict:
+    data = run_service.stop_monitoring(db, run_id)
+    return success(data)
+
+
 @router.post("/runs/{run_id}/retry-failed", summary="重试失败任务")
 # 重试运行中失败的查询子任务
 def retry_failed(run_id: int = Path(..., ge=1), db: Session = Depends(get_db)) -> dict:
