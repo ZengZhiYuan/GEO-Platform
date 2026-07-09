@@ -1,6 +1,6 @@
 # 原型功能 API 映射调用手册
 
-> 更新日期：2026-07-07
+> 更新日期：2026-07-09
 > 本文定位：说明原型 6 个页面中每个入口、按钮、筛选和弹窗应该调用哪些后端接口，以及推荐调用顺序。
 > 互补文档：接口字段、入参、出参、错误码以 `docs/API接口文档.md` 为准；采集生命周期以 `docs/采集任务生命周期说明.md` 为准；自动化联调入口见 `backend/scripts/run_api_full_test.py` 与 `backend/scripts/run_e2e_pipeline_test.py`。
 
@@ -13,7 +13,7 @@
 - 数据大盘：页面级总览、平台/时间筛选、趋势、竞品/信源/问题预览、报告生成下载均已覆盖。
 - 竞品分析：页面级聚合、行业基准、品牌维度趋势快照查询均已覆盖。
 - AI 对话记录：按问题聚合、问题下多平台回答详情、高频评价标签、CSV 导出均已覆盖。
-- 信源引用分析：页面级聚合、信源类型字典、站点矩阵、指标切换、CSV 导出均已覆盖。
+- 信源引用分析：页面级聚合、信源类型字典、站点矩阵、指标切换、信源类型分布趋势、CSV 导出均已覆盖。
 
 需要前端注意的现实差异：
 
@@ -65,7 +65,7 @@
 | 数据大盘 | `GET /projects/{project_id}/dashboard/overview` | `/trends`、`/reports`、`/runs` |
 | 竞品分析 | `GET /projects/{project_id}/competitor-analysis` | `/benchmarks`、`/trends` |
 | AI 对话记录 | `GET /projects/{project_id}/conversation-questions` | `/conversation-questions/{prompt_id}/answers`、`/evaluation-tags`、`/export` |
-| 信源引用分析 | `GET /projects/{project_id}/source-analysis` | `/source-types`、`/source-analysis/export`、`/trends?metric_code=citation_rate` |
+| 信源引用分析 | `GET /projects/{project_id}/source-analysis` | `/source-types`、`/source-analysis/export`、`/source-analysis/type-trends`、`/trends?metric_code=citation_rate` |
 
 ## 4. 原型页 1：项目管理
 
@@ -246,6 +246,9 @@
 | AI 生成监测问题 | `POST /ai/questions:generate`（推荐）或 `POST /projects/{project_id}/ai/questions:generate` → 按 `groups` 展示核心词/意图分组候选，用户选择后写入草稿 `ai_questions[]` |
 
 生成接口只返回候选，不落库。真正保存发生在 `PUT /monitor-setup` 或 `POST /projects:setup`。监测问题生成的 `limit` 表示每个核心词/兜底意图的问题数，范围 1–10；扁平 `questions` 字段保留用于兼容旧前端。
+
+- **深度思考 `enable_thinking`：** 三个 AI 生成接口（品牌词 / 竞品 / 监测问题）均支持可选 `enable_thinking`（默认 `false`）。创建向导默认不开启；如需更高质量候选可显式传 `true`，但响应时间会显著增加（可能到分钟级），建议同时确认后端超时配置。
+- **核心词模式 `question_mode`：** 监测问题生成支持 `question_mode=core_keyword` + `core_keyword`，围绕单个核心词生成 1 组问题（与默认 `brand` 品牌名模式二选一）；两种模式响应结构一致（`groups` + 扁平 `questions`）。
 
 ### 5.4 完成创建按钮
 
@@ -475,19 +478,22 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 - 回答正文。
 - 平台端编码。
 - Prompt 文本和类型。
-- 引用来源。
+- 对话原文截图 `page_screenshot_url` 与对话整体情感 `provider_sentiment`（模力指数采集，可空）。
+- 引用来源（含站点名称 `site_name` 与站点图标 `icon_url`，可空）。
 - 品牌识别结果。
-- 安全提取的 `reasoning_text`。
+- 深度思考：完整推理内容 `reasoning_content` 与摘要 `reasoning_summary`（详情接口返回完整内容；展示文本 `reasoning_text` 优先取完整推理记录）。
 - 安全提取的 `search_keywords`。
+
+> 会话答案列表接口返回 `reasoning_summary` 但**不返回**完整 `reasoning_content`，避免响应膨胀；如需查看完整推理，进入回答详情。
 
 ### 8.5 弹窗内按钮和 Tab
 
 | 原型动作 | 接口顺序 |
 | --- | --- |
 | 切换平台回答 | 优先使用已返回的 `answers.items[]`；如分页未取全，带 `page/page_size` 再请求详情接口 |
-| 查看引用来源 | 使用详情接口返回的 `citations[]` |
+| 查看引用来源 | 使用详情接口返回的 `citations[]`（含 `site_name` / `icon_url`） |
 | 查看提及品牌 | 使用详情接口返回的 `brand_results[]` |
-| 查看深度思考 / 搜索关键词 | 使用详情接口返回的 `reasoning_text`、`search_keywords` |
+| 查看深度思考 / 搜索关键词 | 使用详情接口返回的完整 `reasoning_content` / `reasoning_summary` / `reasoning_text`、`search_keywords` |
 | 查看高频评价标签 | `GET /conversation-questions/{prompt_id}/evaluation-tags` |
 | 打开引用原文 | 前端打开 `citations[].url`，后端不代理外链 |
 
@@ -557,6 +563,17 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 1. `GET /projects/{project_id}/trends?metric_code=citation_rate`
 2. 如需分平台线条，按 `platform_code` 分别请求。
+
+### 9.7 信源类型分布趋势
+
+如原型展示「信源类型占比随日期变化」的折线图（横轴日期、纵轴每个信源类型在当天引用总量中的占比百分比）：
+
+1. `GET /projects/{project_id}/source-analysis/type-trends`
+   - 复用 `run_id`、`platform_codes`、`start_at` / `end_at` 筛选；可选 `source_type` 只看某一类型序列（**不改变分母**）、`date_granularity`（当前仅 `day`）。
+   - 占比口径：`display_value` 恒等于 `citation_rate`；当天某类型引用数为 0 时不返回该点（稀疏），前端折线自行处理缺日。
+2. 如需分平台线条，按 `platform_code` 分别请求。
+
+> 该接口走 `AnswerCitation` 实时聚合（按 `Answer.collected_at` 日期分桶），与 §9.1 页面级聚合的 run 口径一致；字段契约见 API 文档 §17.2。
 
 ## 10. 运行、采集、分析、报告闭环
 

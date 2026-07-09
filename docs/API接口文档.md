@@ -406,6 +406,8 @@
 | `total_tokens` | integer | 总 Token 数 |
 | `latency_ms` | integer/null | 延迟毫秒 |
 | `collected_at` | string | 采集时间 |
+| `page_screenshot_url` | string/null | 对话原文截图 URL（模力指数 `data.pageScreenshot`），无则 `null` |
+| `provider_sentiment` | string/null | 对话整体情感（模力指数 `data.sentiment`，仅 `positive`/`negative`/`neutral`），无则 `null` |
 | `created_at` | string | 创建时间 |
 | `updated_at` | string | 更新时间 |
 
@@ -415,10 +417,12 @@
 | --- | --- | --- |
 | `prompt_text` | string | 关联问题文本 |
 | `prompt_type` | string | 问题类型 |
-| `reasoning_text` | string/null | 深度思考过程；从 `raw_response_json` 安全提取，无则为 `null`；模力指数采集读取 `result.data.reasoningProcess.content` |
+| `reasoning_text` | string/null | 深度思考过程展示文本；存在 `geo_answer_reasoning` 记录时优先取 `reasoning_content`（按展示策略截断），否则回退从 `raw_response_json` 安全提取；无则为 `null` |
+| `reasoning_summary` | string/null | 推理摘要（模力指数 `data.reasoningProcess.summary`），仅 `AnswerDetailRead` 返回；可空 |
+| `reasoning_content` | string/null | 完整推理内容（模力指数 `data.reasoningProcess.content`，**不截断**），仅 `AnswerDetailRead` 返回；可空 |
 | `search_keywords` | string[] | 搜索关键词列表；从 `raw_response_json` 安全提取，无则为 `[]`；模力指数采集读取 `result.data.recommendedQuestions`（仅字符串或对象的 `question`/`title` 字段） |
-| `raw_response_safe` | object/null | 白名单原始响应安全子集。官方/Aidso：含 `model`/`usage`/`choices.finish_reason`/`output.search_info`/Aidso 思考与搜索词等。模力指数额外含 `status`、`answerContent`（截断）、`citationList[]`（title/url/site）、`referenceList[]`（title/url/site/summary）、`reasoningProcess.content`（截断）、`recommendedQuestions`（仅安全字符串）、`pageScreenshot`、`amount`。不含 token/proxy/debug 等内部字段 |
-| `citations[]` | array | 引用列表（`citation_no`、`title`、`url`、`domain`、`source_type`、`quoted_text`）；模力指数优先 `citationList`，为空时回退 `referenceList.summary` → `quoted_text` |
+| `raw_response_safe` | object/null | 白名单原始响应安全子集。官方/Aidso：含 `model`/`usage`/`choices.finish_reason`/`output.search_info`/Aidso 思考与搜索词等。模力指数额外含 `status`、`answerContent`（截断）、`citationList[]`（title/url/site/icon 仅字符串）、`referenceList[]`（title/url/site/summary）、`reasoningProcess.content`（截断）、`recommendedQuestions`（仅安全字符串）、`sentiment`（标量）、`pageScreenshot`、`amount`。不含 token/proxy/debug 等内部字段 |
+| `citations[]` | array | 引用列表（`citation_no`、`title`、`url`、`domain`、`source_type`、`quoted_text`、`site_name`、`icon_url`）；模力指数优先 `citationList`，为空时回退 `referenceList.summary` → `quoted_text` |
 | `brand_results[]` | array | 品牌识别（`brand_id`、`is_mentioned`、`mention_count`、`first_position`、`sentiment`、`context_json`）；本地规则匹配为准。模力指数 provider 品牌字段仅写入 `context_json.provider_*`（字符串截断、rankings 限条数与白名单字段），不覆盖本地指标 |
 
 `raw_response_safe` 对象字段（按白名单从上游原始响应提取；无可展示字段时为 `null`）：
@@ -1587,6 +1591,8 @@ curl -X PUT "http://127.0.0.1:8000/api/geo-monitoring/projects/1/monitor-setup" 
 
 **配置（`.env`）：** `AI_GENERATION_LLM_ENABLED`（默认 `true`）、`AI_GENERATION_TIMEOUT_SECONDS`（默认 `30`）、`AI_GENERATION_MAX_ATTEMPTS`（默认 `1`）、`AI_GENERATION_MAX_INPUT_CHARS`（默认 `4000`）；复用 `AGENT_LLM_*` 凭证。AI 生成辅助接口会显式关闭 OpenAI-compatible SDK 内部重试，统一由项目侧 `AgentLLMClient` 按 `AI_GENERATION_MAX_ATTEMPTS` 控制；LLM 失败不会向客户端暴露 API Key。
 
+**深度思考 `enable_thinking`：** 品牌词 / 竞品 / 监测问题三个生成接口入参均含可选 `enable_thinking`（boolean，默认 `false`）。未传或 `false` 时请求体与改造前完全一致（不发送 `extra_body`，向后兼容）；`true` 时经 OpenAI-compatible `extra_body={"enable_thinking": true}` 或 DashScope 顶层 `enable_thinking=True` 透传给模型。开启深度思考会显著拉长响应时间（可能从 ~40s 涨到分钟级），建议同时上调 `AI_GENERATION_TIMEOUT_SECONDS`（默认 60s 在开思考时可能不够）。响应仍只消费 `message.content`，不返回思考过程 `reasoning_content`。
+
 **路径选择：**
 
 | 场景 | 推荐路径 | 说明 |
@@ -1612,6 +1618,7 @@ v1 兼容前缀：`/api/v1/geo-monitoring/ai/*:generate` 与 `/api/v1/geo-monito
 | `category` | string | 否 | — | 监测品类，如 `文旅演艺` |
 | `official_domain` | string | 否 | — | 官网地址（预留，当前不影响生成） |
 | `limit` | integer | 否 | `10` | 返回候选上限，1–50 |
+| `enable_thinking` | boolean | 否 | `false` | 是否开启模型深度思考，详见 8.3 节说明 |
 
 **出参 `data` 字段：**
 
@@ -1652,6 +1659,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/brand-words:generate" 
 | `category` | string | 否 | — | 监测品类 |
 | `region` | string | 否 | — | 区域，如 `杭州` |
 | `limit` | integer | 否 | `5` | 返回竞品上限，1–20 |
+| `enable_thinking` | boolean | 否 | `false` | 是否开启模型深度思考，详见 8.3 节说明 |
 
 **出参 `data` 字段：**
 
@@ -1699,12 +1707,21 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/competitors:generate" 
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
-| `brand_name` | string | 是 | — | 目标品牌名 |
+| `brand_name` | string | 条件必填 | `""` | 目标品牌名（`max_length=255`）；`question_mode=brand` 时必填非空 |
 | `region` | string | 否 | — | 区域 |
 | `industry` | string | 否 | `文旅演艺` | 适用行业 |
 | `competitors` | string[] | 否 | `[]` | 竞品名称，用于对比类问题 |
 | `is_use_model` | boolean | 否 | `true` | 是否使用 `geo_prompt_library` 模板参考 |
 | `limit` | integer | 否 | `5` | **每个核心词/兜底意图的问题数**，1–10；传入 `>10` 返回 422 |
+| `question_mode` | string | 否 | `brand` | 生成模式：`brand`（围绕品牌名）或 `core_keyword`（围绕核心词） |
+| `core_keyword` | string/null | 条件必填 | `null` | 核心词（`max_length=100`）；`question_mode=core_keyword` 时必填且 strip 后非空 |
+| `enable_thinking` | boolean | 否 | `false` | 是否开启模型深度思考，详见 8.3 节说明 |
+
+**生成模式说明：**
+
+- `question_mode=brand`（默认）：沿用原品牌名生成逻辑，`groups` 产出多个分组（LLM 按核心词或规则回退按 `prompt_type` 分组）。
+- `question_mode=core_keyword`：围绕传入的 `core_keyword` 生成，`groups` 固定返回 1 个分组（`core_keyword`=传入核心词，含 `limit` 条 questions）；LLM 失败时按核心词填充品牌/品类/竞品占位符的规则模板兜底。两种模式均复用 `AiQuestionsGenerateOut`（`groups` + `generation_method`）。
+- 条件校验失败返回 `422`，`message` 含类型 `brand_name_required`（brand 模式缺 `brand_name`）或 `core_keyword_required`（core_keyword 模式缺 `core_keyword`）。
 
 **出参 `data` 字段：**
 
@@ -1801,6 +1818,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/questions:generate" \
 | `category` | string | 否 | — | 监测品类，如 `文旅演艺` |
 | `official_domain` | string | 否 | — | 官网地址（预留，当前不影响生成） |
 | `limit` | integer | 否 | `10` | 返回候选上限，1–50 |
+| `enable_thinking` | boolean | 否 | `false` | 是否开启模型深度思考，详见 8.3 节说明 |
 
 **出参 `data` 字段：**
 
@@ -1840,6 +1858,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/brand-words
 | `category` | string | 否 | — | 监测品类 |
 | `region` | string | 否 | — | 区域，如 `杭州` |
 | `limit` | integer | 否 | `5` | 返回竞品上限，1–20 |
+| `enable_thinking` | boolean | 否 | `false` | 是否开启模型深度思考，详见 8.3 节说明 |
 
 **出参 `data` 字段：**
 
@@ -1887,12 +1906,15 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/competitors
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
-| `brand_name` | string | 是 | — | 目标品牌名 |
+| `brand_name` | string | 条件必填 | `""` | 目标品牌名（`max_length=255`）；`question_mode=brand` 时必填非空 |
 | `region` | string | 否 | — | 区域 |
 | `industry` | string | 否 | `文旅演艺` | 适用行业 |
 | `competitors` | string[] | 否 | `[]` | 竞品名称，用于对比类问题 |
 | `is_use_model` | boolean | 否 | `true` | 是否使用 `geo_prompt_library` 模板参考 |
 | `limit` | integer | 否 | `5` | **每个核心词/兜底意图的问题数**，1–10；传入 `>10` 返回 422 |
+| `question_mode` | string | 否 | `brand` | 生成模式：`brand`（围绕品牌名）或 `core_keyword`（围绕核心词），语义同 [8.3.3](#833-ai-生成监测问题全局创建向导推荐) |
+| `core_keyword` | string/null | 条件必填 | `null` | 核心词（`max_length=100`）；`question_mode=core_keyword` 时必填且 strip 后非空 |
+| `enable_thinking` | boolean | 否 | `false` | 是否开启模型深度思考，详见 8.3 节说明 |
 
 **出参 `data` 字段：**
 
@@ -2613,6 +2635,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs" \
 - 将 `pending` / `queued` / `running` 的 QueryTask 标记为 `cancelled`；已成功（`success`）子任务保留结果与答案。
 - 当运行 `collection_source=molizhishu` 时，取消请求**先完成本地落库**，再在后台并发调用模力指数 `PUT /task/{taskId}/stop`（按唯一 `taskId` 去重，单次 stop 超时上限 10 秒）；日志记录 `run_id`、`task_id`、`subtask_id`。
 - 模力指数 stop 仅能停止尚未分配的 pending 子任务；已 `assigned` / `processing` 的子任务可能继续计费直至 provider 侧终态，本地仍标记为 `cancelled` 且不再轮询。
+- 如需停止**采集阶段**的模力指数 run 并软删除 run 及关联数据（阻断分析 / 报告并归档），改用 [11.9 停止监测运行](#119-停止监测运行停止采集模力指数)；`cancel` 保留数据可见，`stop-monitoring` 一并软删除。
 
 ---
 
@@ -2733,6 +2756,70 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/provider-callbacks/molizh
   -H "Content-Type: application/json" \
   -H "X-Callback-Token: <your-callback-token>" \
   -d '{"taskId":"task-mlz-1","subTaskId":"sub-1","status":"completed","answerContent":"推荐目标品牌。","citationList":[{"url":"https://example.com","title":"示例","snippet":"摘要"}]}'
+```
+
+---
+
+### 11.9 停止监测运行（停止采集，模力指数）
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 停止监测运行 |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-monitoring/runs/{run_id}/stop-monitoring` |
+
+**入参：** 无 Body（路径参数 `run_id`）。鉴权沿用 `require_api_auth`。
+
+**前置条件：** 仅允许 `status=collecting` 且 `collection_status=running` 的模力指数（`collection_source=molizhishu`）run 调用，否则返回 `40903` / `40904`。
+
+**出参 `data` 字段：**
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `run_id` | integer | 被停止的 run |
+| `stopped` | boolean | 固定 `true` |
+| `soft_deleted` | boolean | 固定 `true` |
+| `provider_stop_scheduled` | boolean | 是否已调度后台 molizhishu stop（无目标 taskId 时为 `false`） |
+| `provider_task_ids` | string[] | 收集到的唯一第三方 taskId（ProviderBatch + QueryTask 合并去重） |
+| `affected_query_task_count` | integer | 本次软删除的 QueryTask 数 |
+| `affected_provider_batch_count` | integer | 本次软删除的 ProviderBatch 数 |
+| `message` | string | 停止语义说明与 assigned 子任务计费风险提示 |
+
+**行为说明：**
+
+- run：`status=cancelled`、`collection_status=cancelled`、`analysis_status=skipped`、`report_status=skipped`、`completed_at` / `finished_at=now`，随后 `is_deleted=true`。
+- 未终态 QueryTask（`pending` / `queued` / `running`）→ `cancelled`；全部 QueryTask、ProviderBatch、Answer、AnswerCitation、AnswerBrandResult、AnswerReasoning 软删除（`is_deleted=true`，已 `success` 任务保留 `success` 状态）。
+- 分析/报告阶段按 `run_id` 关联的 AgentExecution、PlatformAnalysis、MetricSnapshot、PromptCompetitiveness、SourceStat、GeoReport 元数据行一并软删除；**不删除物理报告文件**；不处理 `MonitorScheduleExecutionLog`（保留审计）。
+- 停止后**不再进入数据分析与报告阶段**：由 `is_deleted` 过滤 + 写入点二次校验（`run_repo.get_by_id`、worker 认领、`execute_provider_batch` 外部请求返回后回查、`_write_platform_answer_to_session` 入口校验、`on_query_task_terminal` / `maybe_enqueue_run_analysis`）共同阻断；late callback 命中已软删除 run 返回 `ignored`，不回写答案、不复活 run。
+- 模力指数 stop：本地事务提交后在**后台线程**调度 `PUT /task/{taskId}/stop`（按唯一 taskId 去重、同一 taskId 只 stop 一次，Bearer 鉴权、错误脱敏），**不阻塞 API**、外部 HTTP 不在 DB 事务内；后台 stop 失败仅记日志，本地仍保持已停止 / 软删除。
+- 第三方限制：只适用于尚未结束的主任务（`processing` 可停止）；`pending` / `failed` 子任务会被拦截，`assigned` 子任务**无法立即中断，后续仍可能完成并计费**；已结束任务不可停止。
+- submit 窄窗口补偿：若 stop 发生在 provider batch 首次 submit 已发出但 `provider_task_id` 尚未落库之间，`execute_provider_batch` 在 submit 落库后会用内存中的 `provider_task_id` 兜底调度一次 stop。
+
+**与 [11.4 取消监测运行](#114-取消监测运行) 的区别：**
+
+| 维度 | `cancel`（[11.4](#114-取消监测运行)） | `stop-monitoring` |
+| --- | --- | --- |
+| 阶段限制 | 任意非终态 run | 仅 `collecting + running` |
+| 采集源限制 | 无（含官方 / 历史） | 仅 `molizhishu` |
+| 软删除 | 否（保留数据可见） | 是（run 及关联数据 `is_deleted`） |
+| 成功结果 | 保留可见 | 一并软删除，不再参与统计 |
+| 适用场景 | 普通取消 | 停止采集并归档，阻断后续阶段 |
+
+**错误码：**
+
+| 场景 | `code` | HTTP | message |
+| --- | --- | --- | --- |
+| run 不存在 | `40400` | 200 | 监测运行不存在 |
+| 不在采集阶段 | `40903` | 409 | 当前运行不在采集阶段，无法停止监测 |
+| 非 molizhishu 采集源 | `40904` | 409 | 当前停止监测接口仅支持模力指数采集任务 |
+
+> 注：`40903` / `40904` 为多场景复用错误码（详见附录 A），此处语义见上表。
+
+**调用示例：**
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/123/stop-monitoring" \
+  -H "Authorization: Bearer <your-token>"
 ```
 
 ---
@@ -3421,9 +3508,12 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 | `prompt_text` / `prompt_type` | 问题文本与类型 |
 | `raw_text` / `normalized_text` | 回答正文 |
 | `collected_at` | 采集时间 ISO8601 |
-| `reasoning_text` | 从 `raw_response_json` 安全提取；无则为 `null` |
+| `page_screenshot_url` | 对话原文截图 URL；无则为 `null` |
+| `provider_sentiment` | 对话整体情感（`positive`/`negative`/`neutral`）；无则为 `null` |
+| `reasoning_text` | 展示文本；存在 `geo_answer_reasoning` 记录时优先取（截断），否则从 `raw_response_json` 安全提取；无则为 `null` |
+| `reasoning_summary` | 推理摘要；无则为 `null`。列表接口**不返回**完整 `reasoning_content` |
 | `search_keywords` | 从 `raw_response_json` 安全提取；无则为 `[]` |
-| `citations` | 引用列表（结构同 `CitationRead`） |
+| `citations` | 引用列表（结构同 `CitationRead`，含 `site_name`、`icon_url`） |
 | `brand_results` | 已提及品牌结果，含 `brand_name` |
 
 **错误码：** 项目/运行/问题不存在 `40400`；项目未启用 `40001`。
@@ -3624,7 +3714,74 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/source-analysis" \
 
 ---
 
-### 17.2 导出信源引用分析 CSV
+### 17.2 信源类型分布趋势
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 信源类型分布趋势 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/projects/{project_id}/source-analysis/type-trends` |
+
+**用途：** 前端折线图，横坐标为日期（按天），纵坐标为每个信源展示类型在当天引用总量中的占比百分比。
+
+**Query 入参：**
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `run_id` | integer | 否 | 指定运行 ID；不传时与 `source-analysis` 一致取最近已分析或终态 run |
+| `platform_codes` | string[] | 否 | 可重复 query；过滤 `Answer.platform_code` |
+| `start_at` | datetime | 否 | 按 `Answer.collected_at >= start_at` 过滤 |
+| `end_at` | datetime | 否 | 按 `Answer.collected_at <= end_at` 过滤 |
+| `source_type` | string | 否 | 信源展示类型 code（见 `GET /source-types`）；只返回指定类型的趋势序列，**不改变分母** |
+| `date_granularity` | string | 否 | 默认 `day`；当前仅支持 `day` |
+
+> 本接口为占比口径，不提供 `metric` 参数；`display_value` 恒等于 `citation_rate`。
+
+**出参 `data` 字段：**
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `run_id` | integer/null | 实际使用的运行 ID；无 run 时为 `null` |
+| `has_citation_data` | boolean | 是否存在可展示的引用数据 |
+| `date_granularity` | string | 当前固定 `day` |
+| `items` | array | 趋势数据点 |
+
+`items[]` 元素：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `date` | string | 日期（`YYYY-MM-DD`，取 `Answer.collected_at` 的日期部分） |
+| `source_type` | string | 信源展示类型 code |
+| `source_type_label` | string | 信源展示类型中文名 |
+| `link_count` | integer | 当天该类型引用数 |
+| `total_link_count` | integer | 当天全部有效引用数（受 `platform_codes` / 时间范围约束，**不受 `source_type` 影响**） |
+| `citation_rate` | string/null | 当天该类型占比（decimal 字符串，4 位小数；无分母为 `null`） |
+| `display_value` | string | 恒等于 `citation_rate` |
+
+**计算口径：**
+
+- 始终走 `AnswerCitation → Answer → QueryTask` 实时聚合（`SourceStat` 无日期维度，不适用）；过滤 `QueryTask`/`Answer`/`AnswerCitation` 的 `is_deleted=false`。
+- `run_id` 属于其他项目时沿用 `40400` 口径。
+- `AnswerCitation.source_type` 经展示字典映射为 code/label；`null`/未知值归入 `other`。
+- 分母为当天所有未删除引用数；`source_type` 过滤只收窄序列、不改变分母；`platform_codes` 同步收窄分子与分母。
+- **缺失点策略**：当天某类型引用数为 0 时不返回该点（稀疏），前端折线图自行处理缺日。
+- 排序：`date` 升序；同日 `source_type` 升序。
+
+**空数据：** 无 run → `run_id=null`、`has_citation_data=false`、`items=[]`；有 run 无引用 → `has_citation_data=false`、`items=[]`；有引用但 `source_type` 无匹配 → `has_citation_data=true`、`items=[]`。
+
+**错误码：** `40400` `run_id` 不属于当前项目（沿用 `source-analysis` 口径）；`422` `date_granularity` 非 `day` 等校验失败。
+
+**调用示例：**
+
+```bash
+curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/source-analysis/type-trends" \
+  --data-urlencode "platform_codes=qwen" \
+  --data-urlencode "source_type=official_site"
+```
+
+---
+
+### 17.3 导出信源引用分析 CSV
 
 | 项目 | 说明 |
 | --- | --- |
@@ -3925,8 +4082,8 @@ curl "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports/preview"
 | `40420` | 404 | 报告不存在 |
 | `40901` | 409 | 无可用提示词 |
 | `40902` | 409 | 无可用平台 |
-| `40903` | 409 | 项目已被运行引用 |
-| `40904` | 409 | 调度名称重复 |
+| `40903` | 409 | 项目已被运行引用（删除项目）；停止监测：运行不在采集阶段 |
+| `40904` | 409 | 调度名称重复；答案写入冲突；停止监测：非模力指数采集源 |
 | `40905` | 409 | 品牌已被答案引用 |
 | `40906` | 409 | 提示词集已被运行引用 |
 | `40907` | 409 | 提示词已被任务引用 |
