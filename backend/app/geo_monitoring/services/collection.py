@@ -760,6 +760,12 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
                 batch.raw_submit_json = submit_data
                 db.flush()
 
+            # 补偿：submit 已在第三方创建任务。若期间 run 被停止监测软删除，stop-monitoring
+            # 收集不到刚拿到（尚未提交）的 taskId，这里用 batch.provider_task_id 调度 stop 兜底，
+            # 避免第三方任务无人停止 / 继续计费；run 已软删除则立即退出，不再回写本地数据。
+            if _refresh_run_or_compensate_provider_stop(db, batch) is None:
+                return ProviderBatchExecutionResult()
+
             from app.geo_monitoring.adapters.molizhishu import (
                 extract_molizhishu_task_status_payload,
                 get_molizhishu_task_status,
@@ -813,6 +819,11 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
                     db.commit()
                     _after_task_terminal(db, run.id)
                     return ProviderBatchExecutionResult()
+
+            # 并发软删除防御（停止监测）：外部状态查询返回后再次校验 run；若已软删除，
+            # 用 batch.provider_task_id 补偿调度 stop 并退出，避免回写本地数据 / 第三方无人停止。
+            if _refresh_run_or_compensate_provider_stop(db, batch) is None:
+                return ProviderBatchExecutionResult()
 
             pending_any = False
             subtask_snapshots: list[dict[str, Any]] = []
@@ -1532,8 +1543,23 @@ def _write_platform_answer_to_session(
     """在同一 session 内写入答案；返回 True 表示新写入，False 表示重复或跳过。"""
     now = now_store()
     normalized_text = normalize_answer_text(platform_answer.text)
-    task = db.get(QueryTask, snapshot.task_id)
+    # 并发软删除防御（如停止监测）：用带 is_deleted 过滤的查询而不是 db.get 的身份映射
+    # 缓存对象，确保看到其它会话已提交的软删除，避免在已软删除 run / task 下回写新答案。
+    task = db.execute(
+        select(QueryTask).where(
+            QueryTask.id == snapshot.task_id,
+            QueryTask.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
     if task is None:
+        return False
+    run_active = db.execute(
+        select(MonitorRun.id).where(
+            MonitorRun.id == task.run_id,
+            MonitorRun.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+    if run_active is None:
         return False
     if require_running and task.status != "running":
         return False
@@ -2187,6 +2213,22 @@ def _handle_molizhishu_single_subtask_callback(
     if locked_task is None:
         return MolizhishuCallbackResult(outcome="task_not_found")
 
+    # run 已软删除（如停止监测后）：late callback 仅记录，不恢复任务、不写答案、
+    # 不触发 run 聚合与分析入队。assigned 子任务可能仍在第三方完成并计费，但本地流程不再推进。
+    callback_run = db.get(MonitorRun, locked_task.run_id)
+    if callback_run is None or callback_run.is_deleted:
+        logger.info(
+            "molizhishu callback ignored run soft-deleted run_id=%s task_id=%s subtask_id=%s",
+            locked_task.run_id,
+            provider_task_id,
+            provider_subtask_id,
+        )
+        return MolizhishuCallbackResult(
+            outcome="ignored",
+            task_id=locked_task.id,
+            message="run soft deleted",
+        )
+
     if answer_repo.get_by_task_id(db, locked_task.id) is not None:
         was_success = locked_task.status == "success"
         _mark_task_success_if_needed(db, locked_task)
@@ -2501,6 +2543,76 @@ def collect_molizhishu_provider_stop_targets(
         normalized_task_id = task_id.strip()
         task_subtasks.setdefault(normalized_task_id, []).append(subtask_id)
     return task_subtasks
+
+
+def collect_molizhishu_run_stop_targets(
+    db: Session, run_id: int
+) -> dict[str, list[str | None]]:
+    """收集停止监测需要 provider stop 的唯一 taskId。
+
+    优先覆盖 ``ProviderBatch.provider_task_id``（生产批量提交的主任务），同时兼容
+    ``QueryTask.provider_task_id``；按 taskId 去重，同一 taskId 后续只 stop 一次
+    （由 ``_stop_molizhishu_provider_tasks_async`` 的 dict 天然保证）。
+    仅读 DB，不在事务内做外部 HTTP。
+    """
+    from app.geo_monitoring.repositories import runs as run_repo
+
+    run = run_repo.get_by_id(db, run_id)
+    if run is None or run.collection_source != "molizhishu":
+        return {}
+
+    task_subtasks: dict[str, list[str | None]] = {}
+
+    # 1) ProviderBatch.provider_task_id（非终态批，批量提交的主任务）
+    batch_rows = db.execute(
+        select(ProviderBatch.provider_task_id).where(
+            ProviderBatch.run_id == run_id,
+            ProviderBatch.provider_name == "molizhishu",
+            ProviderBatch.provider_task_id.isnot(None),
+            ProviderBatch.status.notin_(TERMINAL_BATCH_STATUSES),
+            ProviderBatch.is_deleted.is_(False),
+        )
+    ).all()
+    for (task_id,) in batch_rows:
+        if isinstance(task_id, str) and task_id.strip():
+            task_subtasks.setdefault(task_id.strip(), [])
+
+    # 2) QueryTask.provider_task_id（非终态任务，与 cancel 同口径）
+    task_rows = db.execute(
+        select(QueryTask.provider_task_id, QueryTask.provider_subtask_id).where(
+            QueryTask.run_id == run_id,
+            QueryTask.status.in_(CLAIMABLE_TASK_STATUSES),
+            QueryTask.provider_task_id.isnot(None),
+            QueryTask.is_deleted.is_(False),
+        )
+    ).all()
+    for task_id, subtask_id in task_rows:
+        if isinstance(task_id, str) and task_id.strip():
+            task_subtasks.setdefault(task_id.strip(), []).append(subtask_id)
+
+    return task_subtasks
+
+
+def _refresh_run_or_compensate_provider_stop(
+    db: Session, batch: ProviderBatch
+) -> MonitorRun | None:
+    """重新查询 run 是否仍未软删除；若已被停止监测软删除，用 ``batch.provider_task_id``
+    补偿调度一次 provider stop，避免第三方任务无人停止 / 继续计费。
+
+    覆盖 ``execute_provider_batch`` 的窄窗口：submit 已在第三方创建任务、但
+    ``provider_task_id`` 尚未提交，``stop_monitoring`` 收集不到该 taskId（READ COMMITTED
+    下看不到未提交数据）。此处用内存中的 taskId 直接调度 stop 兜底。返回活跃 run；
+    返回 None 表示 run 已软删除（调用方应立即退出，不再回写本地数据）。
+    """
+    run = db.execute(
+        select(MonitorRun).where(
+            MonitorRun.id == batch.run_id,
+            MonitorRun.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+    if run is None and batch.provider_task_id:
+        schedule_molizhishu_provider_stop(batch.run_id, {batch.provider_task_id: []})
+    return run
 
 
 def stop_molizhishu_provider_tasks(

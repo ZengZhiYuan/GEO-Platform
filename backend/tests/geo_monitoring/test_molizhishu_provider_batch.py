@@ -599,6 +599,84 @@ def _build_subtask_list(items: list[ProviderBatchItem]) -> list[dict]:
 
 
 @respx.mock
+def test_execute_provider_batch_compensates_stop_when_run_soft_deleted_after_submit(
+    db, provider_batch_env, session_factory, monkeypatch
+):
+    """submit 返回后、provider_task_id 提交前 run 被停止监测软删除：
+    execute_provider_batch 应用刚拿到的 taskId 补偿调度 provider stop，不再回写本地数据。"""
+    from sqlalchemy import select, update
+
+    from app.geo_monitoring.services.collection import (
+        _provider_batch_items_from_tasks,
+    )
+
+    scheduled: list[tuple[int, dict]] = []
+    monkeypatch.setattr(
+        collection_service,
+        "schedule_molizhishu_provider_stop",
+        lambda run_id, targets: scheduled.append((run_id, dict(targets))) or True,
+    )
+
+    run = _seed_large_molizhishu_run(db, prompt_count=1, platform_codes=PLATFORM_CODES[:1])
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    items = _provider_batch_items_from_tasks(tasks, run)
+    run_id = run.id
+    batch_id = batch.id
+
+    def _submit_side_effect(request: httpx.Request) -> httpx.Response:
+        # 模拟 submit 返回后、本地 provider_task_id 提交前，stop-monitoring 软删除 run
+        with session_factory() as stop_db:
+            stop_db.execute(
+                update(MonitorRun)
+                .where(MonitorRun.id == run_id)
+                .values(is_deleted=True, deleted_at=now_store())
+            )
+            stop_db.commit()
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "taskId": "task-comp-int",
+                    "subTaskList": _build_subtask_list(items),
+                },
+            },
+        )
+
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(side_effect=_submit_side_effect)
+    # 万一未在 submit 后退出，status/result 也会被软删除守卫拦截
+    respx.get(f"{BASE_URL}/task/status/task-comp-int").mock(
+        return_value=httpx.Response(
+            200,
+            json={"success": True, "code": 200, "message": "ok", "data": {"status": "processing"}},
+        )
+    )
+
+    result = asyncio.run(collection_service.execute_provider_batch(batch_id))
+    assert result.should_retry is False
+
+    # 补偿调度了 provider stop（用刚拿到的 taskId）
+    assert scheduled and scheduled[0][0] == run_id
+    assert set(scheduled[0][1]) == {"task-comp-int"}
+
+    # 未回写活跃 Answer，任务未因回写变为 success
+    db.expire_all()
+    active_answers = (
+        db.execute(
+            select(Answer)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .where(QueryTask.run_id == run_id, Answer.is_deleted.is_(False))
+        )
+        .scalars()
+        .all()
+    )
+    assert active_answers == []
+
+
+@respx.mock
 def test_partial_batch_failure_run_enters_partial_success(
     db,
     provider_batch_env,
