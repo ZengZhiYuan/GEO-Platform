@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
-from app.core.timezone import as_utc, now_store, to_store
+from app.core.timezone import as_utc, get_store_timezone, now_store, to_store
 from app.geo_monitoring.models import (
     MonitorRun,
     MonitorSchedule,
@@ -57,8 +57,10 @@ def validate_cron_expr(cron_expr: str) -> str:
 
 # 根据调度 ID 与计划触发时间生成幂等键
 def build_idempotency_key(schedule_id: int, planned_fire_time: datetime) -> str:
-    utc_time = planned_fire_time.astimezone(timezone.utc)
-    return f"schedule:{schedule_id}:{utc_time.isoformat()}"
+    # 内嵌数据表固定存储时区（Asia/Shanghai）墙钟时间，与 to_store/now_store 口径一致，
+    # 便于运维直接从 idempotency_key 读取上海本地触发时刻。
+    shanghai_time = planned_fire_time.astimezone(get_store_timezone())
+    return f"schedule:{schedule_id}:{shanghai_time.isoformat()}"
 
 
 # 计算 cron 在指定时区下的下一次触发时间（UTC）
