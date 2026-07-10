@@ -4,23 +4,21 @@
 
 GEO-Platform 是后端优先的 AI 应用监测平台：配置监测项目、品牌、Prompt 和 AI 平台后，系统按 `Prompt × Platform` 发起采集，沉淀回答、引用源、品牌识别、指标快照和 Agent 洞察，并导出 Markdown / HTML / PDF 诊断报告。
 
-当前阶段后端开发有三条主线：接口缺口补齐、第三方采集接口替换，以及线上版本代码优化整改。涉及原型页面聚合、字典、AI 生成、导出和指标口径时，以接口缺口任务书为准；涉及 Aidso 替换、模力指数 API、第三方采集链路、provider task/subTask、callback、轮询兜底、regionCode、screenshot 或 ProviderBatch 时，以模力指数替换任务书为准；涉及生产安全、真实 provider/Agent 配置、鉴权、镜像瘦身、线上 smoke、MVP/Mock 清理或生产 readiness 时，以线上整改任务书为准。
+项目已进入生产发布准备与稳定性收口阶段。当前工作重点是生产安全与配置门禁、真实采集和 Agent 闭环、运行生命周期、报告可靠性、接口文档同步及上线验收；已完成的早期接口缺口、MVP 和迁移过程文档不再作为开发入口。
 
-- **主任务书：** `docs/Cursor接口缺口开发任务书.md`
-- **第三方接口替换主任务书：** `docs/Cursor模力指数API替换Aidso开发任务书.md`
-- **线上整改任务书：** `docs/superpowers/plans/2026-06-30-production-readiness-remediation.md`
-- **事实来源：** `docs/原型功能_API映射整合精简版.md`
-- **接口缺口默认入口：** 凡涉及原型页面对接、接口缺口、页面级聚合、字典、AI 生成、导出、指标口径等需求，默认以 `docs/Cursor接口缺口开发任务书.md` 为准；不要切回 MVP V2 任务书作为开发依据。
-- **模力指数默认入口：** 凡涉及第三方采集接口替换、Aidso 下线、模力指数 API 接入、`collection_source=molizhishu`、`molizhishu_*` 平台、provider 状态/错误/回调/轮询/拆批等需求，默认以 `docs/Cursor模力指数API替换Aidso开发任务书.md` 为准；用户输入 `执行 Task M5：Molizhishu Client / Adapter` 这类简短 prompt 时，自动按该任务书定位执行。
-- **线上整改默认入口：** 凡涉及线上版本、生产可用性、MVP/Mock 清理、真实第三方采集开关、真实 Agent LLM、鉴权/租户、镜像安全、生产 smoke、O 系列任务等需求，默认以 `docs/superpowers/plans/2026-06-30-production-readiness-remediation.md` 为准；用户输入 `执行 Task O0：生产安全清理` 这类简短 prompt 时，自动按该任务书定位执行。
-- **默认授权：** 用户下达 Task 开发指令时，默认授权按任务书执行，无需每次重复「先读任务文档」。
-- **冲突处理：** 用户当次指令 > 本文件 / `.cursor/rules/*` / `CLAUDE.md` > 当前命中的主任务书（线上整改任务书、模力指数替换任务书或接口缺口任务书） > `docs/原型功能_API映射整合精简版.md` / 现有 API 文档与代码实现 > Superpowers skills。
-- **历史归档：** `docs/AI应用监测_MVP_Cursor实施任务V2.md` 中的任务已完成。当前开发任务中忽略该任务书，不再按 `V2 Task N` 开展新开发；仅当用户明确要求追溯历史实现、核对旧任务背景或审计已完成工作时，才局部查阅历史资料。
+- **当前实现事实：** 以代码、自动化测试、`docs/API接口文档.md`、`docs/采集任务生命周期说明.md` 和 README 为准。
+- **生产整改入口：** 涉及生产安全、鉴权/租户、配置 fail-fast、镜像、部署、ready、smoke 或生产 readiness 时，读取 `docs/superpowers/plans/2026-06-30-production-readiness-remediation.md` 的相关任务章节，并以当前代码和测试校验计划是否已落地。
+- **模力指数入口：** 涉及 `collection_source=molizhishu`、provider task/subTask、callback、轮询、ProviderBatch、regionCode、screenshot 或停止监测时，先读 `docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md`，再局部读取主任务书和最新 `docs/change-notes/`。Aidso 仅保留历史数据与未完成任务兼容，不作为新功能路线。
+- **产品与接口映射：** `docs/原型功能_API映射整合精简版.md` 用于核对页面和接口覆盖关系；具体契约以 `docs/API接口文档.md` 与当前实现为准。
+- **变更记录：** 已合入任务的增量口径优先查阅 `docs/change-notes/` 及 `_integration-log.md`；仍保留的 `docs/superpowers/specs/`、`docs/superpowers/plans/` 只服务于对应未过时主题。
+- **默认授权：** 用户下达明确开发指令时，默认授权读取上述必要资料并按现有规范实施，无需重复声明「先读任务文档」。
+- **冲突处理：** 用户当次指令 > 本文件 / `.cursor/rules/*` / `CLAUDE.md` > 当前代码与测试 > API 文档 / 采集生命周期 / README > 当前命中的任务书、计划或变更片段 > 原型映射 > Superpowers skills。
+- **历史资料边界：** 已删除的历史任务书、旧版映射、阶段性设计和开发说明不得恢复为当前入口；仅在用户明确要求审计历史时通过 Git 历史局部追溯。
 
 ## 技术栈
 
 - **后端：** Python、FastAPI、Pydantic / Pydantic Settings、SQLAlchemy 2.0、Alembic、PostgreSQL、Redis、Dramatiq、APScheduler、LangGraph、OpenAI-compatible LLM、httpx、tenacity、Jinja2、Markdown、ReportLab、可选 Nacos。
-- **前端：** React 18、TypeScript、Vite、Ant Design、React Router、Axios。当前接口缺口阶段默认只做 `backend`，除非用户明确要求前端改动。
+- **前端：** React 18、TypeScript、Vite、Ant Design、React Router、Axios。默认按需求主改动决定是否涉及 `frontend`，后端任务不顺带改前端。
 - **部署：** 同一个 `Dockerfile` 镜像启动 API、worker、scheduler；`docker-compose.yml` 只编排后端进程，PostgreSQL、Redis、Nacos 默认由 `.env` 指向外部服务。
 - **报告与数据目录：** 报告默认写入 `REPORT_STORAGE_DIR`，本地通常为 `data/reports`，容器内为 `/app/backend/data/reports`。
 
@@ -40,10 +38,10 @@ GEO-Platform 是后端优先的 AI 应用监测平台：配置监测项目、品
 - `backend/app/worker/`：Dramatiq worker 入口与平台适配（正式部署使用 `app.worker.actors.*`）。
 - `backend/app/scheduler/`：APScheduler 调度进程。
 - `backend/alembic/`：数据库迁移脚本；当前后端 Alembic head 以 README 和迁移目录为准。
-- `backend/tests/`：后端测试；接口缺口任务默认优先补 `backend/tests/geo_monitoring/`。
+- `backend/tests/`：后端测试；监测域功能默认优先补 `backend/tests/geo_monitoring/`。
 - `backend/scripts/`：API 全量/专项联调脚本。
 - `frontend/`：管理端壳层与前端页面。
-- `docs/`：任务书、API 文档、测试文档、原型映射、数据库说明、审核要求。
+- `docs/`：当前 API 文档、采集生命周期、操作手册、原型映射、任务书、变更片段、数据库说明和审核要求。
 - `docs/change-notes/`：功能分支提交 API / 原型映射文档变更片段；`_integration-log.md` 记录哪些 Task 已统一同步到总文档。
 - `.cursor/rules/`：Cursor / Codex 执行规则；Claude Code 通过根目录 `CLAUDE.md` 显式导入当前仍有效的规则文件。
 - `CLAUDE.md`：Claude Code 项目入口；通过 `@AGENTS.md` 和 `@.cursor/rules/...` 加载共享规则，不维护重复正文。
@@ -55,44 +53,54 @@ GEO-Platform 是后端优先的 AI 应用监测平台：配置监测项目、品
 
 Claude Code 不会自动读取 `.cursor/rules/*.mdc`。本仓库用根目录 `CLAUDE.md` 作为 Claude Code 入口，导入 `AGENTS.md` 与当前仍有效的 `.cursor/rules`；后续规则正文优先维护在 `AGENTS.md` 和对应规则文件中，不要在 `CLAUDE.md` 复制一份长正文。
 
-1. 接口缺口 P 系列任务：先读 `docs/Cursor接口缺口开发任务书_Task索引.md`（执行规则摘要 + Task 行号目录 + 原型文档章节映射），再按索引行号局部读取任务书对应 Task 章节；禁止通读全文。
-2. 模力指数 M 系列任务：先读 `docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md`（执行规则摘要 + Task 行号目录 + 必读章节映射），再按索引行号局部读取 `docs/Cursor模力指数API替换Aidso开发任务书.md` 对应 Task；禁止通读全文。
-3. 线上整改 O 系列任务：先读 `docs/superpowers/plans/2026-06-30-production-readiness-remediation.md` 的「审计结论摘要」「当前发现分类」「建议执行顺序」和当前 Task（O0–O10）对应章节；若 Task 涉及接口或配置，再局部读取 `docs/API接口文档.md`、`docs/API测试文档.md`、README、`.env.example` 或部署文档对应章节。
-4. 按 Task 局部读取相关事实文档：接口缺口任务读 `docs/原型功能_API映射整合精简版.md` 对应章节；模力指数任务按索引读取 API 文档、测试文档、采集生命周期说明、平台端/信源相关原型章节；线上整改任务按 O 系列任务书读取涉及模块的现有代码和文档。
-5. 新增/改造接口前读 `docs/API接口文档.md`；写测试前读 `docs/API测试文档.md`。
-6. 细则见 `.cursor/rules/cursor-api-gap-tasks.mdc`、`.cursor/rules/cursor-molizhishu-tasks.mdc` 与 `.cursor/rules/cursor-production-readiness-tasks.mdc`。
+1. 生产整改任务：局部读取 `docs/superpowers/plans/2026-06-30-production-readiness-remediation.md` 的审计摘要、当前任务和验收要求，再读取涉及模块的代码、测试、README、`.env.example`、Docker 或部署配置。
+2. 模力指数 M 系列任务：先读 `docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md`，再按索引局部读取主任务书；同时检查相关 `docs/change-notes/`，避免旧任务章节覆盖后续已合入行为。
+3. 普通接口、页面聚合、AI 生成、分析、调度和报告任务：直接从当前代码与测试定位实现，按需读取 `docs/API接口文档.md`、原型映射、采集生命周期、操作手册和对应变更片段；不再依赖已删除的接口缺口任务书。
+4. 新增或改造接口前局部读取 `docs/API接口文档.md`；写测试前先阅读同模块现有测试和 fixture，不依赖已删除的独立测试说明文档。
+5. 任务涉及仍保留的 spec / plan 时只读取对应主题，不一次性通读大型任务书。
+6. 生产整改与模力指数细则分别见 `.cursor/rules/cursor-production-readiness-tasks.mdc` 和 `.cursor/rules/cursor-molizhishu-tasks.mdc`；其中若仍引用已删除文档，以本文件和当前仓库事实为准。
 
-用户推荐指令格式：`执行 Task P0-1：<简述>`（接口缺口）、`执行 Task M5：Molizhishu Client / Adapter`（模力指数替换）或 `执行 Task O0：生产安全清理与密钥止血`（线上整改）。
+用户推荐指令格式：`执行 Task M5：Molizhishu Client / Adapter`、`执行 Task O0：生产安全清理与密钥止血`，或直接描述需要实现、修复或核对的当前功能。
 
 ### Superpowers 开发技能
 
-凡涉及**代码开发**（新功能、行为变更、重构、修 bug、补测试、迁移），Agent 必须启用 Superpowers 插件 skills，细则见 `.cursor/rules/superpowers-dev-workflow.mdc`。
+Superpowers skills 按任务性质和风险选择使用，不因会话开始、文件修改或「代码任务」标签而自动执行完整工作流。纯问答、文档阅读、代码解释、只读审查、状态确认，以及用户明确要求无文件修改的任务，默认不调用 Superpowers skills。命中某项 skill 时，必须先完整读取对应 `SKILL.md`，再按其适用范围执行；细则见 `.cursor/rules/superpowers-dev-workflow.mdc`。
 
-最低要求：
+强制要求：
 
-1. `using-superpowers`：会话开始或接到开发任务后，先 Read 该 skill，再决定后续 skills。
-2. `test-driven-development`：写/改实现前，先写失败测试（与任务书「测试先行」一致）。
-3. `verification-before-completion`：声称完成前，必须运行验收命令并用输出证明通过。
+1. 可自动测试的业务行为变更、新功能和 bug 修复，默认使用 `test-driven-development`：先确认测试因目标行为缺失或 bug 存在而失败，再做最小实现。
+2. bug、测试失败或异常行为在修改前使用 `systematic-debugging` 定位根因；用户只要求诊断时，不得自动进入修复流程。
+3. 声称代码、配置、迁移或文档改动完成前，使用 `verification-before-completion` 的原则，运行与改动类型和风险匹配的验证命令，并根据实际输出汇报结果。
 
-常见扩展：
+按需使用：
 
 | 场景 | Skill |
 |------|-------|
-| 新功能 / 行为变更 | `brainstorming` |
-| 多步骤实施 | `writing-plans` → `executing-plans` |
-| bug / 测试失败 | `systematic-debugging` |
-| 并行独立子任务 | `dispatching-parallel-agents` |
-| 大步骤完成 / 合并前 | `requesting-code-review` |
-| 分支收尾 | `finishing-a-development-branch` |
+| 需求存在歧义、需要方案选择、新模块、跨域或高风险设计 | `brainstorming` |
+| 多步骤、跨文件、跨模块或用户明确要求实施计划 | `writing-plans` → `executing-plans` |
+| 用户明确要求 subagent / 并行代理，且任务可安全拆分 | `dispatching-parallel-agents` / `subagent-driven-development` |
+| 重大功能、安全整改或合并前审查 | `requesting-code-review` |
+| 用户要求处理分支集成或收尾 | `finishing-a-development-branch` |
+
+以下改动不强制制造失败测试，但必须执行适当验证：
+
+- 纯文档、注释、格式化和机械同步。
+- 配置、Docker、CI、依赖锁文件和生成代码。
+- Alembic 迁移及运维脚本。
+- 为已有正确行为补充测试；这类测试允许首次运行即通过。
+- 纯重构；应先确认已有测试或补充 characterization tests，再在测试持续通过的前提下重构。
+- 仅诊断、不实施修复，或无法合理通过自动测试先行验证的改动。
+
+如果代码改动影响外部可观察行为但未采用 TDD，Agent 必须在汇报中简要说明原因。
 
 ### 文档集成与冲突规避
 
 为降低多分支并行开发时的文档合并冲突，`docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 作为总文档管理。
 
 - 功能分支默认不得直接修改 `docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md`；除非用户明确要求执行文档集成、当前任务本身就是总文档维护，或当前分支是 `main` / 指定文档集成分支。
-- 涉及接口、原型映射、错误码、字段口径或页面覆盖关系的功能分支，必须提交对应 Task 的文档变更片段，统一放在 `docs/change-notes/`，文件名使用 `<Task编号>-<short-topic>.md`，例如 `docs/change-notes/M5-molizhishu-client.md`。
-- 文档变更片段至少说明：新增 / 修改 / 废弃接口，请求与响应字段变化，错误码变化，原型页面或功能点覆盖项，是否影响 `docs/API测试文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README 或部署文档。
-- `docs/API测试文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README、Docker / 部署说明等非总文档，仍按任务影响范围在功能分支内同步更新。
+- 涉及接口、原型映射、错误码、字段口径或页面覆盖关系的功能分支，必须提交对应 Task 的文档变更片段，统一放在 `docs/change-notes/`，文件名使用 `<Task编号>-<short-topic>.md`，例如 `docs/change-notes/M8-answer-reasoning.md`。
+- 文档变更片段至少说明：新增 / 修改 / 废弃接口，请求与响应字段变化，错误码变化，原型页面或功能点覆盖项，相关自动化测试，以及是否影响采集生命周期、`.env.example`、README 或部署文档。
+- `docs/采集任务生命周期说明.md`、操作手册、`.env.example`、README、Docker / 部署说明等非总文档，仍按任务影响范围在功能分支内同步更新。
 - `docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 只在 `main` 集成阶段或指定文档集成分支中，根据已合入代码和各 Task 文档变更片段统一更新；发布前必须完成一次总文档同步提交。
 - 总文档同步采用方式 B：集成后只更新 `docs/change-notes/_integration-log.md` 记录已同步 Task、来源片段、同步日期和覆盖的总文档，不反复回写每个 Task 片段。
 - 当任务书要求“同步 API 文档 / 原型映射文档”时，功能分支阶段解释为提交文档变更片段；总文档同步由集成阶段完成。
@@ -150,13 +158,13 @@ $env:PYTHONUTF8 = "1"
 
 ### CodeGraph
 
-本项目已配置 CodeGraph MCP（`codegraph_*` 工具），适合结构查询。
+仅当仓库根目录存在 `.codegraph/` 时使用 CodeGraph；没有该目录时直接使用 `rg` 和文件读取，是否初始化索引由用户决定。
 
 - 架构或「X 如何工作」：先 `codegraph_context`，至多一次 `codegraph_explore`。
 - 特定调用链：用 `codegraph_trace`，不要用 grep 拼路径。
 - 按符号名查找：用 `codegraph_search`，不要先 grep。
 - 不要对多个符号循环 `codegraph_node`；用 `codegraph_explore`。
-- 查询前若刚改过代码，应先 `codegraph sync`，再调用 MCP 工具（或 CLI：`codegraph query`、`codegraph explore`）。
+- 查询前若刚改过代码且索引已存在，应先 `codegraph sync`，再调用 MCP 工具（或 CLI：`codegraph query`、`codegraph explore`）。
 
 ## 接口规范
 
@@ -167,10 +175,10 @@ $env:PYTHONUTF8 = "1"
 - 比率与平均排名用 decimal 字符串；无分母返回 `null`。
 - 新增 API 文件须在 `backend/app/geo_monitoring/api/__init__.py` 注册 router。
 - 接口入参/出参以 Pydantic schema 表达，错误响应和错误码同步写入 API 文档。
-- 新增或改造接口前局部读取 `docs/API接口文档.md` 相关章节；写测试前读取 `docs/API测试文档.md` 约定。
-- 每个接口缺口 Task 完成后，功能分支必须按“文档集成与冲突规避”规则提交 API / 原型映射变更片段，并按影响范围同步 `docs/API测试文档.md`；`docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 由集成阶段统一更新。
-- 每个模力指数 M 系列 Task 完成后，功能分支必须按影响范围提交 API / 原型映射变更片段，并同步 `docs/API测试文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README 等非总文档；`docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 由集成阶段统一更新。
-- 每个线上整改 O 系列 Task 完成后，功能分支必须按影响范围提交 API / 原型映射变更片段，并同步 `docs/API测试文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README、Docker/部署说明或 `.cursor/rules/*` 等非总文档；如果整改改变了 MVP/Mock 口径，必须在对应文档或变更片段中标明“当前实现”和“线上目标”的差异。`docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 由集成阶段统一更新。
+- 新增或改造接口前局部读取 `docs/API接口文档.md` 相关章节；写测试前读取同模块现有测试约定。
+- 接口变更完成后，功能分支必须按“文档集成与冲突规避”规则提交 API / 原型映射变更片段，并补齐相关自动化测试；`docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 由集成阶段统一更新。
+- 模力指数 M 系列任务按影响范围同步采集生命周期、`.env.example`、README 等非总文档，并在变更片段中记录 provider、callback、轮询和错误码口径。
+- 线上整改 O 系列任务按影响范围同步采集生命周期、`.env.example`、README、Docker/部署说明或 `.cursor/rules/*`；如果整改改变了测试/Mock 与生产行为，必须明确区分“测试口径”和“生产口径”。
 
 ## 数据库规范
 
@@ -192,7 +200,7 @@ $env:PYTHONUTF8 = "1"
 # 后端完整测试
 backend\.venv\Scripts\python.exe -m pytest -v backend/tests
 
-# 当前接口缺口任务常用范围
+# 当前监测域常用回归
 backend\.venv\Scripts\python.exe -m pytest -v backend/tests/geo_monitoring
 
 # 静默快速回归
@@ -266,7 +274,7 @@ backend\.venv\Scripts\python.exe -m pytest -v backend\tests\geo_monitoring --bas
 
 ## 禁止事项
 
-- 禁止把 MVP V2 任务书作为当前接口缺口或模力指数替换开发依据；旧版原型映射文档与 MVP V2 任务书仅作历史参考。
+- 禁止恢复已删除的历史任务书、旧版映射、阶段性开发说明或设计草稿作为当前开发依据；历史审计只通过 Git 局部追溯。
 - 禁止一次性通读大型任务书；必须按索引和行号局部读取。
 - 禁止使用未指定编码的 `type`、`cat`、`Get-Content` 读取中文文档或日志。
 - 禁止将乱码文本写回仓库。
@@ -287,12 +295,12 @@ backend\.venv\Scripts\python.exe -m pytest -v backend\tests\geo_monitoring --bas
 
 每个开发 Task 完成前必须满足：
 
-1. 已按任务索引局部读取当前 Task、对应事实章节、API 文档和测试文档。
-2. 代码任务已按 Superpowers 工作流执行：`using-superpowers`、`test-driven-development`、`verification-before-completion`。
-3. 已先写失败测试，并确认失败原因对应本次需求；纯文档任务可跳过。
+1. 已按任务范围局部读取当前代码、测试、API 文档及仍有效的任务书、计划或变更片段。
+2. 已按任务性质选择适用的 Superpowers skills；未命中的 skill 不为满足形式而加载或执行。
+3. 可自动测试的业务行为变更、新功能和 bug 修复已执行 Red-Green TDD，并确认失败原因对应本次需求；属于明确豁免场景的，已执行与风险匹配的替代验证。影响外部可观察行为但未采用 TDD 时，汇报中已说明原因。
 4. 实现范围与任务书一致，不引入无关重构或额外行为。
 5. 已运行任务书指定验收命令和必要的回归测试，并在汇报中说明命令与结果。
-6. 新增/改造接口的功能分支已提交 `docs/change-notes/` 文档变更片段，并按影响范围同步 `docs/API测试文档.md` 等非总文档；`docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md` 仅在 `main` 集成阶段或指定文档集成分支统一更新。
+6. 新增/改造接口的功能分支已提交 `docs/change-notes/` 文档变更片段、补齐自动化测试，并按影响范围同步采集生命周期、README、配置或部署文档；两份总文档仅在 `main` 集成阶段或指定文档集成分支统一更新。
 7. 数据库结构变化已补 Alembic migration，并通过 `alembic heads`、`alembic upgrade head --sql` 等验证。
 8. 线上整改 O 系列任务还必须逐项核对 `docs/superpowers/plans/2026-06-30-production-readiness-remediation.md` 当前 Task 的安全、配置、真实 smoke、文档同步和生产门禁要求；纯文档任务可跳过代码测试，但必须验证文件存在、结构和变更范围。
 9. 改动了 `backend/` 等源码且验收通过后，在仓库根目录执行：
@@ -303,7 +311,7 @@ codegraph sync
 codegraph status
 ```
 
-如无 `.codegraph/` 或 `status` 提示未初始化，先 `codegraph init`，再 `codegraph sync`。索引失败不推翻已通过测试，但须在 Task 汇报中说明。文档-only 或无代码改动可跳过。
+仅当根目录已有 `.codegraph/` 时执行上述命令；未初始化时跳过并在汇报中说明，不主动创建索引。索引失败不推翻已通过测试。文档-only 或无代码改动可跳过。
 
 上线前最小验收还应覆盖：
 

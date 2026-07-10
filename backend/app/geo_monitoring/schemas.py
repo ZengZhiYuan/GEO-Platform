@@ -1018,6 +1018,7 @@ class AnswerRead(BaseModel):
     collected_at: datetime
     page_screenshot_url: str | None = None
     provider_sentiment: str | None = None
+    citations: list[CitationRead] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
@@ -1030,7 +1031,6 @@ class AnswerDetailRead(AnswerRead):
     reasoning_content: str | None = None
     search_keywords: list[str] = Field(default_factory=list)
     raw_response_safe: dict[str, Any] | None = None
-    citations: list[CitationRead] = Field(default_factory=list)
     brand_results: list[BrandResultRead] = Field(default_factory=list)
 
 

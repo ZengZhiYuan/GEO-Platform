@@ -4,37 +4,73 @@ from pathlib import Path
 ROOT = Path(__file__).parents[2]
 
 APPROVED_DOCS = {
-    "docs/AI应用监测_MVP_Cursor实施任务.md",
-    "docs/AI应用监测_MVP_Cursor实施任务V2.md",
-    "docs/AI应用监测_MVP_V2_Task索引.md",
+    # 根级核心文档
     "docs/AI应用监测平台操作手册.md",
-    "docs/API全量接口测试报告.md",
     "docs/API接口文档.md",
-    "docs/API测试文档.md",
-    "docs/Cursor接口缺口开发任务书.md",
-    "docs/Cursor接口缺口开发任务书_Task索引.md",
     "docs/Cursor模力指数API替换Aidso开发任务书.md",
     "docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md",
     "docs/ER图.md",
-    "docs/PostgreSQL建表操作文档.md",
     "docs/PostgreSQL远程建表操作文档_无需部署代码.md",
     "docs/geo-platform_schema.sql",
-    "docs/molizhishu-collection-source-design.md",
+    "docs/timestamp_without_time_zone_migration.md",
+    "docs/代码审核要求.md",
+    "docs/原型功能_API映射整合精简版.md",
+    "docs/采集任务生命周期说明.md",
+    # change-notes：功能分支提交的 API / 原型映射文档变更片段
+    "docs/change-notes/M-provider-batch-final-sweep.md",
+    "docs/change-notes/M-provider-batch-rectangular-chunking.md",
+    "docs/change-notes/M8-answer-provider-extras.md",
+    "docs/change-notes/M8-answer-reasoning.md",
+    "docs/change-notes/P-core-keyword-questions.md",
+    "docs/change-notes/P0-2-questions-grouped.md",
+    "docs/change-notes/P0-4-source-type-trends.md",
+    "docs/change-notes/_integration-log.md",
+    "docs/change-notes/agent-llm-retry-control.md",
+    "docs/change-notes/ai-generation-enable-thinking.md",
+    "docs/change-notes/analysis-reliability-dashboard-non-null.md",
+    "docs/change-notes/pdf-dual-failure-font-chromium-fix.md",
+    "docs/change-notes/prompt-library-sampling-test-isolation.md",
+    "docs/change-notes/report-export-fixes.md",
+    "docs/change-notes/report-modules-enhancement.md",
+    "docs/change-notes/report-storage-volume-permissions.md",
+    "docs/change-notes/run-collection-progress-endpoint.md",
+    "docs/change-notes/scheduler-default-project-schedules.md",
+    "docs/change-notes/stop-monitoring-molizhishu.md",
+    # superpowers plans / specs
+    "docs/superpowers/plans/2026-06-30-production-readiness-remediation.md",
+    "docs/superpowers/plans/2026-07-07-ai-generation-enable-thinking.md",
+    "docs/superpowers/plans/2026-07-08-report-modules-enhancement.md",
+    "docs/superpowers/specs/2026-07-07-ai-generation-enable-thinking-design.md",
+    "docs/superpowers/specs/2026-07-08-report-modules-enhancement-design.md",
+    "docs/superpowers/specs/2026-07-09-stop-monitoring-molizhishu-design.md",
+    # worktree 边界文档
+    "docs/worktree-boundaries/geo-agent-analysis.md",
+    "docs/worktree-boundaries/geo-frontend-admin.md",
+    "docs/worktree-boundaries/geo-page-analytics.md",
+    "docs/worktree-boundaries/geo-prod-readiness.md",
+    "docs/worktree-boundaries/geo-project-config.md",
+    "docs/worktree-boundaries/geo-report-export.md",
+    "docs/worktree-boundaries/geo-scheduler-runflow.md",
+    "docs/worktree-boundaries/geo-third-party-collector.md",
+}
+
+REMOVED_LEGACY_DOCS = {
+    "AI应用监测_技术开发文档.md",
+    "docs/ClaudeCode结构化HTML预览转PDF报告开发文档.md",
+    "docs/ClaudeCode结构化PDF报告模板开发文档.md",
+    "docs/ClaudeCode项目默认调度计划与执行日志开发文档.md",
     "docs/superpowers/plans/2026-06-15-ai-monitoring-domain-replacement-plan.md",
     "docs/superpowers/plans/2026-06-24-aidso-collection-source.md",
-    "docs/superpowers/plans/2026-06-30-production-readiness-remediation.md",
+    "docs/superpowers/plans/2026-07-07-ai-questions-grouped.md",
     "docs/superpowers/specs/2026-06-15-ai-monitoring-domain-replacement-design.md",
     "docs/superpowers/specs/2026-06-24-aidso-collection-source-design.md",
-    "docs/代码审核要求.md",
+    "docs/superpowers/specs/2026-07-07-ai-questions-grouped-design.md",
     "docs/原型功能-API映射_v1.md",
     "docs/原型功能_API映射与缺口清单.md",
-    "docs/原型功能_API映射整合精简版.md",
-    "docs/端到端流水线测试报告.md",
-    "docs/采集任务生命周期说明.md",
 }
 
 
-def test_docs_contains_only_approved_documents():
+def test_docs_contains_only_current_production_documents():
     files = {
         path.relative_to(ROOT).as_posix()
         for path in (ROOT / "docs").rglob("*")
@@ -44,31 +80,28 @@ def test_docs_contains_only_approved_documents():
     assert files == APPROVED_DOCS
 
 
-def test_monitoring_documents_match_current_delivery_scope():
-    technical_document = (ROOT / "AI应用监测_技术开发文档.md").read_text(
+def test_legacy_implementation_documents_are_removed():
+    for legacy_doc in REMOVED_LEGACY_DOCS:
+        assert not (ROOT / legacy_doc).exists()
+
+
+def test_current_entrypoints_describe_production_scope():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    lifecycle = (ROOT / "docs" / "采集任务生命周期说明.md").read_text(
         encoding="utf-8"
     )
-    implementation_plan = (
-        ROOT / "docs" / "AI应用监测_MVP_Cursor实施任务.md"
-    ).read_text(encoding="utf-8")
+    agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
 
-    assert "V2.1" in technical_document
-    assert "geo_monitoring_0005" in technical_document
-    assert "官方 API" in technical_document
-    assert "REPORT_STORAGE_DIR" in technical_document
-
-    assert "Cursor" in implementation_plan
-    assert "[S]" in implementation_plan
-    assert "[P]" in implementation_plan
-    assert "worktree" in implementation_plan
-    assert "Task 1：创建采集域库表" in implementation_plan
-    assert "Task 3：依赖与环境变量契约" in implementation_plan
-
-
-def test_claude_instructions_describe_monitoring_only():
-    text = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
-
-    assert "AI 应用监测" in text
-    assert "/api/geo-monitoring" in text
-    assert "关键词" + "库 → 标题" + "灵感" not in text
-    assert "写作" + "任务" not in text
+    assert "生产发布准备与稳定性收口阶段" in readme
+    assert "geo_monitoring_0020" in readme
+    assert "/runs/{run_id}/progress" in readme
+    assert "/runs/{run_id}/stop-monitoring" in readme
+    assert "已删除的 MVP、接口缺口清单" in readme
+    assert "/api/geo-monitoring" in readme
+    assert "collection_source=molizhishu" in lifecycle
+    assert "2026-07 生产上线版" in lifecycle
+    assert "docs/superpowers/plans/2026-06-30-production-readiness-remediation.md" in agents
+    assert "Cursor接口缺口开发任务书" not in agents
+    assert "API测试文档" not in agents
+    assert "关键词" + "库 → 标题" + "灵感" not in agents
+    assert "写作" + "任务" not in agents
