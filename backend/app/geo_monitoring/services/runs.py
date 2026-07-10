@@ -10,11 +10,17 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
-from app.geo_monitoring.models import Answer, MonitorProject, MonitorRun, QueryTask
+from app.geo_monitoring.models import (
+    Answer,
+    MonitorProject,
+    MonitorRun,
+    ProviderBatch,
+    QueryTask,
+)
 from app.geo_monitoring.repositories import platforms as platform_repo
 from app.geo_monitoring.repositories import prompts as prompt_repo
 from app.geo_monitoring.repositories import runs as run_repo
-from app.geo_monitoring.schemas import RunCreate, RunDetailRead
+from app.geo_monitoring.schemas import RunCreate, RunDetailRead, RunProgressOut
 from app.geo_monitoring.services.projects import require_active_project, require_monitoring_not_paused
 from app.geo_monitoring.services.platforms import MolizhishuPlatformMapping
 from app.geo_monitoring.services.tenant_access import (
@@ -337,6 +343,38 @@ def on_query_task_terminal(db: Session, run_id: int) -> None:
         maybe_enqueue_run_analysis(run_id, db=db)
 
 
+def retrigger_run_analysis_after_recovery(db: Session, run_id: int) -> bool:
+    """晚到结果回填后，对「已终态且已有有效答案」的 run 重新触发分析（force 重算）。
+
+    与 ``on_query_task_terminal`` 的首次终态过渡入队互补：当第三方结果晚到（callback/
+    repair）把因轮询上限误判 failed 的 QueryTask 恢复为 success 时，run 通常早已终态、
+    分析已落 skipped/completed/partial_success，首次过渡不会再触发分析，因此需要 force
+    重算刷新洞察。
+
+    force 重算能力依赖 feat/geo-agent-analysis 的 ``maybe_enqueue_run_analysis(force=True)``
+    改造（见 docs/change-notes/analysis-reliability-dashboard-non-null.md），尚未合入本分支；
+    此处做版本兼容——签名支持 force 时带 ``force=True`` 调用，否则回退当前签名（对已分析
+    过的 run 为 no-op）。不在本分支重复实现分析触发逻辑。
+    """
+    run = run_repo.get_by_id(db, run_id)
+    if run is None or run.is_deleted:
+        return False
+    if run.status not in RUN_TERMINAL_STATUSES:
+        return False
+    if (run.valid_answer_count or 0) <= 0:
+        return False
+    from app.worker.actors.analysis import maybe_enqueue_run_analysis
+
+    try:
+        return maybe_enqueue_run_analysis(run_id, force=True, db=db)
+    except TypeError as exc:
+        # 仅吞掉 force 形参缺失的 TypeError；其他 TypeError 仍抛出。
+        if "force" in str(exc):
+            # TODO(analysis-reliability): geo-agent-analysis 合入 force 重算后移除兼容分支
+            return maybe_enqueue_run_analysis(run_id, db=db)
+        raise
+
+
 # 将运行标记为采集中并入队全部 QueryTask
 def _start_collection(db: Session, run_id: int) -> None:
     from app.geo_monitoring.services import collection as collection_service
@@ -459,6 +497,21 @@ def get_run_detail(db: Session, run_id: int) -> RunDetailRead:
     return _to_run_detail(run)
 
 
+# 轻量查询运行采集进度：只读当前记录，不触发采集/分析/报告刷新
+def get_run_progress(db: Session, run_id: int) -> RunProgressOut:
+    run = get_run(db, run_id)
+    total_tasks = run.total_tasks or run.expected_query_count
+    finished = run.succeeded_tasks + run.failed_tasks + run.cancelled_tasks
+    progress = (
+        Decimal(finished) / Decimal(total_tasks)
+        if total_tasks > 0
+        else Decimal("0")
+    )
+    return RunProgressOut.model_validate(run).model_copy(
+        update={"progress_rate": progress.quantize(Decimal("0.0001"))}
+    )
+
+
 # 分页列出监测运行，支持项目与状态筛选
 def list_runs(
     db: Session,
@@ -578,6 +631,190 @@ def cancel_run(db: Session, run_id: int) -> MonitorRun:
         collection_service.schedule_molizhishu_provider_stop(run_id, stop_targets)
 
     return run
+
+
+# 停止监测：阻断采集/分析/报告，软删除 run 及关联数据，后台停止第三方任务
+def stop_monitoring(db: Session, run_id: int) -> dict:
+    """停止采集中的模力指数 run：取消未完成任务、软删除 run 及关联数据、后台 stop 第三方。
+
+    与 ``cancel_run`` 的区别：
+    - 仅允许 ``status=collecting`` 且 ``collection_status=running`` 的 run；
+    - 仅允许 ``collection_source=molizhishu``；
+    - 取消后对 run 及其全部关联数据软删除（``is_deleted=True``），不再进入分析与报告；
+    - taskId 收集覆盖 ``ProviderBatch.provider_task_id`` 与 ``QueryTask.provider_task_id``。
+    """
+    run = get_run(db, run_id)
+    if not (run.status == "collecting" and run.collection_status == "running"):
+        raise BusinessException(
+            message="当前运行不在采集阶段，无法停止监测",
+            code=40903,
+            status_code=409,
+        )
+    if run.collection_source != "molizhishu":
+        raise BusinessException(
+            message="当前停止监测接口仅支持模力指数采集任务",
+            code=40904,
+            status_code=409,
+        )
+
+    from app.geo_monitoring.services import collection as collection_service
+
+    # 先收集 provider stop 目标（仅读 DB，不做外部 HTTP），再在事务内停止/软删除
+    targets = collection_service.collect_molizhishu_run_stop_targets(db, run_id)
+
+    now = now_store()
+    terminal_batch_statuses = collection_service.TERMINAL_BATCH_STATUSES
+
+    # 取消未终态 QueryTask
+    cancellable_tasks = list(
+        db.execute(
+            select(QueryTask)
+            .where(
+                QueryTask.run_id == run_id,
+                QueryTask.status.in_(CANCELLABLE_TASK_STATUSES),
+                QueryTask.is_deleted.is_(False),
+            )
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+    for task in cancellable_tasks:
+        task.status = "cancelled"
+        task.completed_at = now
+        task.finished_at = now
+
+    # 取消未终态 ProviderBatch
+    active_batches = list(
+        db.execute(
+            select(ProviderBatch)
+            .where(
+                ProviderBatch.run_id == run_id,
+                ProviderBatch.status.notin_(terminal_batch_statuses),
+                ProviderBatch.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for batch in active_batches:
+        batch.status = "cancelled"
+        batch.completed_at = now
+
+    # run 进入 cancelled，分析与报告阶段标记 skipped，不再推进
+    run.status = "cancelled"
+    run.collection_status = "cancelled"
+    run.analysis_status = "skipped"
+    run.report_status = "skipped"
+    run.completed_at = now
+    run.finished_at = now
+    db.flush()
+
+    # 软删除 run 关联数据（run 本身随后软删除）
+    counts = _soft_delete_run_cascade(db, run_id, now)
+    run.is_deleted = True
+    run.deleted_at = now
+    db.commit()
+    db.refresh(run)
+
+    # 事务提交后再后台调度模力指数 stop，不阻塞 API；失败仅记日志，本地状态不变
+    provider_stop_scheduled = False
+    if targets:
+        provider_stop_scheduled = collection_service.schedule_molizhishu_provider_stop(
+            run_id, targets
+        )
+
+    return {
+        "run_id": run_id,
+        "stopped": True,
+        "soft_deleted": True,
+        "provider_stop_scheduled": provider_stop_scheduled,
+        "provider_task_ids": sorted(targets.keys()),
+        "affected_query_task_count": counts.get("query_task", 0),
+        "affected_provider_batch_count": counts.get("provider_batch", 0),
+        "message": (
+            "已停止采集，该 run 不会进入数据分析与报告阶段；模力指数 assigned 子任务"
+            "可能仍会完成并计费，但本地不再推进流程。"
+        ),
+    }
+
+
+# 软删除 run 全部关联数据（仅 is_deleted/deleted_at，不物理删除）
+def _soft_delete_run_cascade(db: Session, run_id: int, now: datetime) -> dict[str, int]:
+    """软删除 run 关联数据，返回各表受影响行数。
+
+    MonitorRun 本身由 ``stop_monitoring`` 软删除；此处覆盖 QueryTask、ProviderBatch、
+    Answer 及其下属 AnswerCitation/AnswerBrandResult/AnswerReasoning，以及分析与报告
+    阶段按 run_id 关联的 AgentExecution/PlatformAnalysis/MetricSnapshot/
+    PromptCompetitiveness/SourceStat/GeoReport。后两类模型在 services.analysis 与
+    reports.storage 中定义，二者在模块顶层 import 本模块，故惰性 import 避免循环依赖。
+    """
+    from sqlalchemy import update
+
+    from app.geo_monitoring.models import (
+        Answer,
+        AnswerBrandResult,
+        AnswerCitation,
+        AnswerReasoning,
+        ProviderBatch,
+        QueryTask,
+    )
+
+    counts: dict[str, int] = {}
+
+    def _mark(model, *filters, label: str) -> None:
+        result = db.execute(
+            update(model)
+            .where(model.is_deleted.is_(False), *filters)
+            .execution_options(synchronize_session=False)
+            .values(is_deleted=True, deleted_at=now)
+        )
+        counts[label] = int(result.rowcount or 0)
+
+    _mark(QueryTask, QueryTask.run_id == run_id, label="query_task")
+    _mark(ProviderBatch, ProviderBatch.run_id == run_id, label="provider_batch")
+
+    # Answer 经 QueryTask(run_id) 关联；引用/品牌/推理经 Answer(answer_id) 关联
+    run_task_ids = select(QueryTask.id).where(QueryTask.run_id == run_id)
+    _mark(Answer, Answer.task_id.in_(run_task_ids), label="answer")
+    run_answer_ids = select(Answer.id).where(Answer.task_id.in_(run_task_ids))
+    _mark(
+        AnswerCitation,
+        AnswerCitation.answer_id.in_(run_answer_ids),
+        label="answer_citation",
+    )
+    _mark(
+        AnswerBrandResult,
+        AnswerBrandResult.answer_id.in_(run_answer_ids),
+        label="answer_brand_result",
+    )
+    _mark(
+        AnswerReasoning,
+        AnswerReasoning.answer_id.in_(run_answer_ids),
+        label="answer_reasoning",
+    )
+
+    # 分析/报告阶段实体（run_id 关联）
+    from app.geo_monitoring.reports.storage import GeoReport
+    from app.geo_monitoring.services.analysis import (
+        AgentExecution,
+        MetricSnapshot,
+        PlatformAnalysis,
+        PromptCompetitiveness,
+        SourceStat,
+    )
+
+    for model, label in (
+        (AgentExecution, "agent_execution"),
+        (PlatformAnalysis, "platform_analysis"),
+        (MetricSnapshot, "metric_snapshot"),
+        (PromptCompetitiveness, "prompt_competitiveness"),
+        (SourceStat, "source_stat"),
+        (GeoReport, "report"),
+    ):
+        _mark(model, model.run_id == run_id, label=label)
+
+    return counts
 
 
 # 重置失败任务为 pending 并重新入队采集

@@ -21,8 +21,6 @@ from app.geo_monitoring.agents.schemas import (
     RecommendationIntent,
     RecommendationIntentOutput,
     RiskAssessmentOutput,
-    SentimentLabel,
-    SentimentOutput,
 )
 from app.geo_monitoring.models import (
     AIPlatform,
@@ -95,13 +93,7 @@ class FakeLLMClient:
                 repair_attempted=False,
             )
 
-        if request.template_key == "classify_sentiment":
-            parsed = SentimentOutput(
-                label=SentimentLabel.POSITIVE,
-                confidence=0.9,
-                rationale="语气积极。",
-            )
-        elif request.template_key == "classify_recommendation":
+        if request.template_key == "classify_recommendation":
             parsed = RecommendationIntentOutput(
                 intent=RecommendationIntent.RECOMMEND,
                 confidence=0.85,
@@ -327,6 +319,28 @@ def test_single_platform_llm_failure_yields_partial_success(session_factory):
         assert statuses["deepseek"] == "partial_success"
 
 
+def test_analysis_llm_requests_disable_thinking(session_factory):
+    llm = FakeLLMClient()
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+
+    with session_factory() as db:
+        result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+    assert result["analysis_status"] == "completed"
+    request_extra_bodies = {
+        call.template_key: call.extra_body
+        for call in llm.calls
+        if call.template_key
+        in {"classify_recommendation", "assess_risk", "generate_insights"}
+    }
+    assert request_extra_bodies == {
+        "classify_recommendation": {"enable_thinking": False},
+        "assess_risk": {"enable_thinking": False},
+        "generate_insights": {"enable_thinking": False},
+    }
+
+
 def test_metric_snapshots_include_single_recommendation_combined_rate_per_platform(
     session_factory,
 ):
@@ -415,7 +429,7 @@ def test_rerun_is_idempotent_and_preserves_execution_history(session_factory):
         execution = db.execute(
             select(AgentExecution).where(
                 AgentExecution.run_id == seeded["run_id"],
-                AgentExecution.agent_code == "classify_sentiment",
+                AgentExecution.agent_code == "classify_recommendation",
                 AgentExecution.platform_code == "qwen",
             )
         ).scalar_one()
@@ -464,7 +478,55 @@ def test_calculate_metrics_uses_deterministic_functions_not_llm(session_factory)
         assert row.summary_json is not None
 
     insight_calls = [c for c in llm.calls if c.template_key == "generate_insights"]
-    classify_calls = [c for c in llm.calls if c.template_key == "classify_sentiment"]
-    assert classify_calls
+    # 情感由 provider sentiment 决定，不再调用 classify_sentiment LLM
+    sentiment_calls = [c for c in llm.calls if c.template_key == "classify_sentiment"]
+    assert sentiment_calls == []
     assert insight_calls
     assert result["analysis_status"] == "completed"
+
+
+class _CrashingLLMClient:
+    """LLM 抛出非 AgentLLMError 的异常，模拟 worker 中途崩溃。"""
+
+    async def generate_structured(self, request: AgentLLMRequest):  # type: ignore[no-untyped-def]
+        raise RuntimeError("LLM exploded mid-analysis")
+
+
+def test_deterministic_metrics_persisted_before_llm_survive_crash(session_factory):
+    """LLM 阶段崩溃时，确定性指标已在 LLM 之前落库（test #6）。
+
+    calculate_metrics 后、LLM 节点之前先 upsert PlatformAnalysis/SourceStat/
+    PromptCompetitiveness/MetricSnapshot，保证逃逸异常或 worker 中断时
+    geo_platform_analysis 非空，dashboard 不再返回 analysis: null。
+    """
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+
+    with session_factory() as db:
+        with pytest.raises(RuntimeError):
+            run_analysis(db, seeded["run_id"], llm_client=_CrashingLLMClient())
+
+    with session_factory() as db:
+        rows = db.execute(
+            select(PlatformAnalysis).where(
+                PlatformAnalysis.run_id == seeded["run_id"]
+            )
+        ).scalars().all()
+        assert len(rows) == 1
+        assert rows[0].platform_code == "qwen"
+        assert rows[0].valid_answer_count == 1
+        # 确定性指标已落库（LLM 未参与）
+        assert rows[0].brand_mention_count == 1
+        # 早落库阶段状态为 running，LLM 崩溃后未被 persist_results 覆盖
+        assert rows[0].status == "running"
+        # 洞察字段尚未填充（LLM 崩溃）
+        assert rows[0].improvement_json is None
+
+        # 指标快照也在 LLM 前落库
+        snapshots = db.execute(
+            select(MetricSnapshot).where(
+                MetricSnapshot.run_id == seeded["run_id"],
+                MetricSnapshot.metric_code == "brand_visibility",
+            )
+        ).scalars().all()
+        assert len(snapshots) == 1

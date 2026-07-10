@@ -85,6 +85,7 @@ class AgentLLMRequest:
     output_schema: type[BaseModel]
     agent_code: str
     request_id: str
+    extra_body: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -177,18 +178,23 @@ class DashScopeGenerationTransport:
         model = str(kwargs.get("model") or self._model)
         messages = kwargs.get("messages") or []
         temperature = kwargs.get("temperature", 0.0)
+        extra_body = kwargs.get("extra_body") or {}
+        enable_thinking = extra_body.get("enable_thinking")
 
         def _call() -> Any:
             import dashscope
 
             dashscope.base_http_api_url = self._base_url
-            return Generation.call(
-                api_key=self._api_key,
-                model=model,
-                messages=messages,
-                result_format="message",
-                temperature=temperature,
-            )
+            call_kwargs: dict[str, Any] = {
+                "api_key": self._api_key,
+                "model": model,
+                "messages": messages,
+                "result_format": "message",
+                "temperature": temperature,
+            }
+            if enable_thinking is not None:
+                call_kwargs["enable_thinking"] = enable_thinking
+            return Generation.call(**call_kwargs)
 
         try:
             response = await asyncio.wait_for(
@@ -271,6 +277,7 @@ class AgentLLMClient:
                 {"role": "user", "content": user_prompt},
             ],
             request_id=request.request_id,
+            extra_body=request.extra_body,
         )
         raw_text = _extract_content(completion)
         parsed, failure = await self._parse_or_repair(
@@ -359,16 +366,20 @@ class AgentLLMClient:
         *,
         messages: list[dict[str, str]],
         request_id: str,
+        extra_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         last_error: Exception | None = None
         category = AgentLLMErrorCategory.PROVIDER
         for attempt in range(1, self._config.max_attempts + 1):
             try:
-                return await self._transport.create_chat_completion(
-                    model=self._config.model,
-                    messages=messages,
-                    temperature=self._config.temperature,
-                )
+                call_kwargs: dict[str, Any] = {
+                    "model": self._config.model,
+                    "messages": messages,
+                    "temperature": self._config.temperature,
+                }
+                if extra_body:
+                    call_kwargs["extra_body"] = extra_body
+                return await self._transport.create_chat_completion(**call_kwargs)
             except APITimeoutError as exc:
                 last_error = exc
                 category = AgentLLMErrorCategory.TIMEOUT

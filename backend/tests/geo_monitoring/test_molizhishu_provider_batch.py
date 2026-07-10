@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from hashlib import sha256
 
 import httpx
@@ -12,6 +11,7 @@ import respx
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.geo_monitoring.adapters.errors import ErrorCategory
 from app.geo_monitoring.adapters.key_pool import ApiKeyCredential, CredentialKeyPool
 from app.geo_monitoring.adapters.molizhishu import MolizhishuAdapter
 from app.geo_monitoring.adapters.registry import AdapterRegistry
@@ -42,6 +42,7 @@ from app.geo_monitoring.services.provider_batches import (
 )
 from app.geo_monitoring.services.platforms import MOLIZHISHU_PLATFORM_MAPPINGS
 from app.geo_monitoring.services.runs import refresh_run_aggregation
+from app.core.timezone import now_store
 
 BASE_URL = "https://molizhishu.test"
 PLATFORM_CODES = [
@@ -80,6 +81,236 @@ def test_plan_50_prompts_5_platforms_splits_into_three_batches():
     chunks = plan_provider_batch_chunks(items, max_subtasks=100)
     assert [len(chunk) for chunk in chunks] == [100, 100, 50]
     assert sum(len(chunk) for chunk in chunks) == 250
+
+
+def _make_rect_items(prompt_count: int, platform_count: int) -> list[ProviderBatchItem]:
+    """生成 prompt×platform 完整矩阵 items，platform 维度使用互异 provider platform。"""
+    items: list[ProviderBatchItem] = []
+    task_id = 1
+    for prompt_index in range(prompt_count):
+        for platform_index in range(platform_count):
+            items.append(
+                ProviderBatchItem(
+                    query_task_id=task_id,
+                    prompt_id=prompt_index + 1,
+                    platform_code=f"molizhishu_plat{platform_index}_web",
+                    prompt_text=f"问题 {prompt_index + 1}",
+                    molizhishu_platform=f"plat{platform_index}",
+                    mode="search",
+                    screenshot=0,
+                )
+            )
+            task_id += 1
+    return items
+
+
+def _assert_chunk_rectangular(chunk: list[ProviderBatchItem]) -> None:
+    prompts, platforms, _ = build_submit_indexes(chunk)
+    assert len(prompts) * len(platforms) == len(chunk)
+
+
+def test_plan_20_prompts_6_platforms_splits_into_rectangular_batches():
+    items = _make_rect_items(20, 6)
+    chunks = plan_provider_batch_chunks(items, max_subtasks=100)
+    assert [len(chunk) for chunk in chunks] == [96, 24]
+    assert sum(len(chunk) for chunk in chunks) == 120
+    for chunk in chunks:
+        _assert_chunk_rectangular(chunk)
+
+
+def test_plan_17_prompts_6_platforms_splits_into_rectangular_batches():
+    items = _make_rect_items(17, 6)
+    chunks = plan_provider_batch_chunks(items, max_subtasks=100)
+    assert [len(chunk) for chunk in chunks] == [96, 6]
+    assert sum(len(chunk) for chunk in chunks) == 102
+    for chunk in chunks:
+        _assert_chunk_rectangular(chunk)
+
+
+def test_plan_100_prompts_1_platform_keeps_single_batch():
+    items = _make_rect_items(100, 1)
+    chunks = plan_provider_batch_chunks(items, max_subtasks=100)
+    assert [len(chunk) for chunk in chunks] == [100]
+    for chunk in chunks:
+        _assert_chunk_rectangular(chunk)
+
+
+@pytest.mark.parametrize(
+    "prompt_count, platform_count, max_subtasks",
+    [
+        (20, 6, 100),
+        (17, 6, 100),
+        (100, 1, 100),
+        (50, 5, 100),
+        (7, 3, 15),
+        (4, 3, 10),
+        (1, 1, 100),
+        (13, 7, 40),
+        (2, 6, 4),
+    ],
+)
+def test_plan_every_chunk_is_complete_cartesian_and_within_limit(
+    prompt_count, platform_count, max_subtasks
+):
+    items = _make_rect_items(prompt_count, platform_count)
+    chunks = plan_provider_batch_chunks(items, max_subtasks=max_subtasks)
+    assert sum(len(chunk) for chunk in chunks) == len(items)
+    # 所有 query_task_id 都被覆盖且无丢失/重复
+    flat_ids = [c.query_task_id for chunk in chunks for c in chunk]
+    assert sorted(flat_ids) == sorted(item.query_task_id for item in items)
+    for chunk in chunks:
+        prompts, platforms, _ = build_submit_indexes(chunk)
+        assert len(prompts) * len(platforms) == len(chunk)
+        assert len(chunk) <= max_subtasks
+
+
+def test_plan_keeps_distinct_prompt_ids_when_prompt_text_duplicates():
+    # 两个不同 prompt_id 但相同 prompt_text，必须各自成行，不被合并
+    items = [
+        ProviderBatchItem(
+            query_task_id=1,
+            prompt_id=10,
+            platform_code="molizhishu_plat0_web",
+            prompt_text="相同问题",
+            molizhishu_platform="plat0",
+            mode="search",
+            screenshot=0,
+        ),
+        ProviderBatchItem(
+            query_task_id=2,
+            prompt_id=11,
+            platform_code="molizhishu_plat0_web",
+            prompt_text="相同问题",
+            molizhishu_platform="plat0",
+            mode="search",
+            screenshot=0,
+        ),
+    ]
+    chunks = plan_provider_batch_chunks(items, max_subtasks=100)
+    assert len(chunks) == 1
+    prompts, platforms, _ = build_submit_indexes(chunks[0])
+    assert len(prompts) == 2
+    assert len(platforms) == 1
+    assert len(chunks[0]) == 2
+
+
+def test_plan_splits_by_platform_columns_when_platform_count_exceeds_max():
+    # 2 prompts × 6 platforms, max=4：平台维度本身超过上限，必须按平台列拆分
+    items = _make_rect_items(2, 6)
+    chunks = plan_provider_batch_chunks(items, max_subtasks=4)
+    assert sum(len(chunk) for chunk in chunks) == 12
+    for chunk in chunks:
+        _assert_chunk_rectangular(chunk)
+        assert len(chunk) <= 4
+
+
+def test_plan_rejects_duplicate_provider_platform_key_within_same_prompt():
+    # 两个不同 platform_code 但映射到相同 (molizhishu_platform, mode, screenshot)，
+    # 同一 prompt 下 provider 无法区分，必须 fail-fast 而非静默覆盖丢任务。
+    items = [
+        ProviderBatchItem(
+            query_task_id=1,
+            prompt_id=1,
+            platform_code="molizhishu_dup_a_web",
+            prompt_text="问题 1",
+            molizhishu_platform="dup",
+            mode="search",
+            screenshot=0,
+        ),
+        ProviderBatchItem(
+            query_task_id=2,
+            prompt_id=1,
+            platform_code="molizhishu_dup_b_web",
+            prompt_text="问题 1",
+            molizhishu_platform="dup",
+            mode="search",
+            screenshot=0,
+        ),
+    ]
+    with pytest.raises(ValueError, match="duplicate provider batch cell"):
+        plan_provider_batch_chunks(items, max_subtasks=100)
+
+
+def test_plan_preserves_prompt_then_platform_order():
+    items = _make_rect_items(5, 3)
+    chunks = plan_provider_batch_chunks(items, max_subtasks=12)
+    # 5 prompts × 3 platforms, max=12 → rows_per_block=4 → [12, 3]
+    assert [len(chunk) for chunk in chunks] == [12, 3]
+    first = chunks[0]
+    # 第一批保持 prompt1 × plat0..2 的顺序
+    assert [item.prompt_id for item in first[:3]] == [1, 1, 1]
+    assert {item.molizhishu_platform for item in first[:3]} == {"plat0", "plat1", "plat2"}
+
+
+def test_ensure_provider_batch_rectangular_rejects_incomplete_matrix():
+    from app.geo_monitoring.services.provider_batches import (
+        ensure_provider_batch_rectangular,
+    )
+
+    # 2 prompts × 2 platforms 完整矩阵应 4 条，这里只给 3 条（缺 prompt2×plat1）
+    items = [
+        ProviderBatchItem(
+            query_task_id=1,
+            prompt_id=1,
+            platform_code="molizhishu_plat0_web",
+            prompt_text="问题 1",
+            molizhishu_platform="plat0",
+            mode="search",
+            screenshot=0,
+        ),
+        ProviderBatchItem(
+            query_task_id=2,
+            prompt_id=1,
+            platform_code="molizhishu_plat1_web",
+            prompt_text="问题 1",
+            molizhishu_platform="plat1",
+            mode="search",
+            screenshot=0,
+        ),
+        ProviderBatchItem(
+            query_task_id=3,
+            prompt_id=2,
+            platform_code="molizhishu_plat0_web",
+            prompt_text="问题 2",
+            molizhishu_platform="plat0",
+            mode="search",
+            screenshot=0,
+        ),
+    ]
+    with pytest.raises(ValueError) as exc_info:
+        ensure_provider_batch_rectangular(items)
+    message = str(exc_info.value)
+    assert "provider batch is not rectangular" in message
+    assert "items=3" in message
+    assert "prompts=2" in message
+    assert "platforms=2" in message
+    assert "cartesian=4" in message
+
+
+def test_ensure_provider_batch_rectangular_accepts_complete_matrix():
+    from app.geo_monitoring.services.provider_batches import (
+        ensure_provider_batch_rectangular,
+    )
+
+    items = _make_rect_items(4, 3)
+    ensure_provider_batch_rectangular(items)  # 完整矩形不应抛出
+
+
+def test_map_subtasks_no_mismatch_for_split_rectangular_batches():
+    # 回归：旧实现 4×3 max=10 会拆成 [10,2] 非矩形，导致 provider 返回 subTaskList
+    # 数量与本地 items 不一致而 mismatch；新实现拆成 [9,3]，provider 返回
+    # len(items)=cartesian 个 subTask 时不再 mismatch。
+    items = _make_rect_items(4, 3)
+    chunks = plan_provider_batch_chunks(items, max_subtasks=10)
+    assert [len(chunk) for chunk in chunks] == [9, 3]
+    for chunk in chunks:
+        prompts, platforms, item_indexes = build_submit_indexes(chunk)
+        subtask_list = [
+            {"subTaskId": f"sub-{pidx}-{plidx}"} for pidx, plidx in item_indexes
+        ]
+        mapping = map_subtasks_to_items(subtask_list, chunk, item_indexes)
+        assert len(mapping) == len(chunk)
+        assert set(mapping) == {item.query_task_id for item in chunk}
 
 
 def test_each_query_task_maps_to_batch_and_subtask_id():
@@ -365,6 +596,84 @@ def _build_subtask_list(items: list[ProviderBatchItem]) -> list[dict]:
             }
         )
     return subtasks
+
+
+@respx.mock
+def test_execute_provider_batch_compensates_stop_when_run_soft_deleted_after_submit(
+    db, provider_batch_env, session_factory, monkeypatch
+):
+    """submit 返回后、provider_task_id 提交前 run 被停止监测软删除：
+    execute_provider_batch 应用刚拿到的 taskId 补偿调度 provider stop，不再回写本地数据。"""
+    from sqlalchemy import select, update
+
+    from app.geo_monitoring.services.collection import (
+        _provider_batch_items_from_tasks,
+    )
+
+    scheduled: list[tuple[int, dict]] = []
+    monkeypatch.setattr(
+        collection_service,
+        "schedule_molizhishu_provider_stop",
+        lambda run_id, targets: scheduled.append((run_id, dict(targets))) or True,
+    )
+
+    run = _seed_large_molizhishu_run(db, prompt_count=1, platform_codes=PLATFORM_CODES[:1])
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    items = _provider_batch_items_from_tasks(tasks, run)
+    run_id = run.id
+    batch_id = batch.id
+
+    def _submit_side_effect(request: httpx.Request) -> httpx.Response:
+        # 模拟 submit 返回后、本地 provider_task_id 提交前，stop-monitoring 软删除 run
+        with session_factory() as stop_db:
+            stop_db.execute(
+                update(MonitorRun)
+                .where(MonitorRun.id == run_id)
+                .values(is_deleted=True, deleted_at=now_store())
+            )
+            stop_db.commit()
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "taskId": "task-comp-int",
+                    "subTaskList": _build_subtask_list(items),
+                },
+            },
+        )
+
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(side_effect=_submit_side_effect)
+    # 万一未在 submit 后退出，status/result 也会被软删除守卫拦截
+    respx.get(f"{BASE_URL}/task/status/task-comp-int").mock(
+        return_value=httpx.Response(
+            200,
+            json={"success": True, "code": 200, "message": "ok", "data": {"status": "processing"}},
+        )
+    )
+
+    result = asyncio.run(collection_service.execute_provider_batch(batch_id))
+    assert result.should_retry is False
+
+    # 补偿调度了 provider stop（用刚拿到的 taskId）
+    assert scheduled and scheduled[0][0] == run_id
+    assert set(scheduled[0][1]) == {"task-comp-int"}
+
+    # 未回写活跃 Answer，任务未因回写变为 success
+    db.expire_all()
+    active_answers = (
+        db.execute(
+            select(Answer)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .where(QueryTask.run_id == run_id, Answer.is_deleted.is_(False))
+        )
+        .scalars()
+        .all()
+    )
+    assert active_answers == []
 
 
 @respx.mock
@@ -1045,3 +1354,366 @@ def test_batch_callback_processes_subtask_list(db, provider_batch_env):
     assert batch.raw_result_json.get("callback") is not None
     assert task.status == "success"
     assert answer_repo.get_by_task_id(db, task.id) is not None
+
+
+# ---------------------------------------------------------------------------
+# ProviderBatch poll-limit final sweep（采集侧可靠性 A）
+# 达到 COLLECTION_MOLIZHISHU_MAX_POLLS 时，先对仍未终态的 subtask 做最后一次
+# result 查询：已完成的回填为 success，仍 pending 的才标 failed(pending)。
+# ---------------------------------------------------------------------------
+
+
+def _patch_analysis_enqueue(monkeypatch):
+    """记录 maybe_enqueue_run_analysis 调用（兼容 force 形参与旧签名）。"""
+    import app.worker.actors.analysis as analysis_module
+
+    calls: list[dict] = []
+
+    def fake_maybe_enqueue(run_id, *, db=None, **kwargs):
+        calls.append(
+            {
+                "run_id": run_id,
+                "force": kwargs.get("force"),
+                "has_db": db is not None,
+            }
+        )
+        return True
+
+    monkeypatch.setattr(analysis_module, "maybe_enqueue_run_analysis", fake_maybe_enqueue)
+    return calls
+
+
+def _seed_submitted_batch_at_poll_limit(
+    db: Session,
+    batch: ProviderBatch,
+    tasks: list[QueryTask],
+    *,
+    provider_task_id: str,
+    poll_count: int,
+) -> None:
+    """把 batch 预置为「已提交 + 轮询计数到 MAX_POLLS-1」，tasks 处于 running。
+
+    这样一次 execute_provider_batch 会：主循环把 subtask 查为 pending（pending_any=True），
+    _record_provider_batch_poll 把 poll_count 推到 MAX_POLLS，随即触发 final sweep。
+    """
+    batch.provider_task_id = provider_task_id
+    batch.status = "processing"
+    batch.submitted_at = now_store()
+    batch.raw_status_json = {"poll_count": poll_count}
+    for index, task in enumerate(tasks):
+        subtask_id = f"{provider_task_id}-sub-{index}"
+        task.status = "running"
+        task.provider_name = "molizhishu"
+        task.provider_task_id = provider_task_id
+        task.provider_subtask_id = subtask_id
+        request_json = dict(task.request_json or {})
+        request_json["molizhishu_task_id"] = provider_task_id
+        request_json["molizhishu_subtask_id"] = subtask_id
+        task.request_json = request_json
+    db.commit()
+
+
+def _pending_result_response() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "success": True,
+            "code": 200,
+            "message": "ok",
+            "data": {"status": "processing"},
+        },
+    )
+
+
+def _completed_result_response(subtask_id: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "success": True,
+            "code": 200,
+            "message": "ok",
+            "data": {
+                "status": "completed",
+                "answerContent": f"最终答案 {subtask_id}",
+            },
+        },
+    )
+
+
+@respx.mock
+def test_final_sweep_recovers_pending_subtasks_when_poll_limit_reached(
+    db, provider_batch_env, monkeypatch
+):
+    analysis_calls = _patch_analysis_enqueue(monkeypatch)
+
+    run = _seed_large_molizhishu_run(db, prompt_count=2, platform_codes=PLATFORM_CODES[:1])
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    assert len(tasks) == 2
+
+    max_polls = provider_batch_env.settings.COLLECTION_MOLIZHISHU_MAX_POLLS
+    _seed_submitted_batch_at_poll_limit(
+        db, batch, tasks, provider_task_id="task-sweep-ok", poll_count=max_polls - 1
+    )
+
+    call_counts: dict[str, int] = {}
+
+    def _result_handler(request: httpx.Request) -> httpx.Response:
+        subtask_id = request.url.path.rsplit("/", 1)[-1]
+        count = call_counts.get(subtask_id, 0) + 1
+        call_counts[subtask_id] = count
+        # 主循环（第 1 次）返回 pending；final sweep（第 2 次）返回 completed
+        if count == 1:
+            return _pending_result_response()
+        return _completed_result_response(subtask_id)
+
+    respx.get(f"{BASE_URL}/task/status/task-sweep-ok").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+    respx.get(url__regex=rf"{BASE_URL}/task/result/task-sweep-ok/.+").mock(
+        side_effect=_result_handler
+    )
+
+    result = asyncio.run(collection_service.execute_provider_batch(batch.id))
+    assert result.should_retry is False
+
+    db.expire_all()
+    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    assert all(task.status == "success" for task in tasks)
+    for task in tasks:
+        answer = answer_repo.get_by_task_id(db, task.id)
+        assert answer is not None
+        assert answer.raw_text.startswith("最终答案")
+
+    batch = db.get(ProviderBatch, batch.id)
+    run = db.get(MonitorRun, run.id)
+    assert batch.status == "completed"
+    assert batch.completed_items == len(tasks)
+    assert run.status == "completed"
+    assert analysis_calls and analysis_calls[0]["run_id"] == run.id
+
+
+@respx.mock
+def test_final_sweep_marks_still_pending_subtask_failed_at_poll_limit(
+    db, provider_batch_env, monkeypatch
+):
+    analysis_calls = _patch_analysis_enqueue(monkeypatch)
+
+    run = _seed_large_molizhishu_run(db, prompt_count=2, platform_codes=PLATFORM_CODES[:1])
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    assert len(tasks) == 2
+    recovered_task, stranded_task = tasks[0], tasks[1]
+
+    max_polls = provider_batch_env.settings.COLLECTION_MOLIZHISHU_MAX_POLLS
+    _seed_submitted_batch_at_poll_limit(
+        db, batch, tasks, provider_task_id="task-sweep-partial", poll_count=max_polls - 1
+    )
+    stranded_subtask_id = stranded_task.provider_subtask_id
+
+    call_counts: dict[str, int] = {}
+
+    def _result_handler(request: httpx.Request) -> httpx.Response:
+        subtask_id = request.url.path.rsplit("/", 1)[-1]
+        count = call_counts.get(subtask_id, 0) + 1
+        call_counts[subtask_id] = count
+        if subtask_id == stranded_subtask_id:
+            # 始终 pending → final sweep 仍 pending → 标 failed(pending)
+            return _pending_result_response()
+        # 其余 subtask：主循环 pending，final sweep completed
+        if count == 1:
+            return _pending_result_response()
+        return _completed_result_response(subtask_id)
+
+    respx.get(f"{BASE_URL}/task/status/task-sweep-partial").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+    respx.get(url__regex=rf"{BASE_URL}/task/result/task-sweep-partial/.+").mock(
+        side_effect=_result_handler
+    )
+
+    result = asyncio.run(collection_service.execute_provider_batch(batch.id))
+    assert result.should_retry is False
+
+    db.expire_all()
+    recovered_task = db.get(QueryTask, recovered_task.id)
+    stranded_task = db.get(QueryTask, stranded_task.id)
+    assert recovered_task.status == "success"
+    assert answer_repo.get_by_task_id(db, recovered_task.id) is not None
+    assert stranded_task.status == "failed"
+    assert stranded_task.error_code == "pending"
+    assert "batch poll limit exceeded" in (stranded_task.error_message or "")
+
+    batch = db.get(ProviderBatch, batch.id)
+    run = db.get(MonitorRun, run.id)
+    assert batch.status == "partial_completed"
+    assert run.status == "partial_success"
+    assert analysis_calls and analysis_calls[0]["run_id"] == run.id
+
+
+@respx.mock
+def test_final_sweep_is_idempotent_no_duplicate_answers(
+    db, provider_batch_env, monkeypatch
+):
+    analysis_calls = _patch_analysis_enqueue(monkeypatch)
+
+    run = _seed_large_molizhishu_run(db, prompt_count=1, platform_codes=PLATFORM_CODES[:1])
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    assert len(tasks) == 1
+
+    max_polls = provider_batch_env.settings.COLLECTION_MOLIZHISHU_MAX_POLLS
+    _seed_submitted_batch_at_poll_limit(
+        db, batch, tasks, provider_task_id="task-sweep-idem", poll_count=max_polls - 1
+    )
+
+    call_counts: dict[str, int] = {}
+
+    def _result_handler(request: httpx.Request) -> httpx.Response:
+        subtask_id = request.url.path.rsplit("/", 1)[-1]
+        count = call_counts.get(subtask_id, 0) + 1
+        call_counts[subtask_id] = count
+        if count == 1:
+            return _pending_result_response()
+        return _completed_result_response(subtask_id)
+
+    respx.get(f"{BASE_URL}/task/status/task-sweep-idem").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+    respx.get(url__regex=rf"{BASE_URL}/task/result/task-sweep-idem/.+").mock(
+        side_effect=_result_handler
+    )
+
+    asyncio.run(collection_service.execute_provider_batch(batch.id))
+
+    # 再次执行：batch 已终态，应直接返回，不重复写答案、不重复计数
+    second = asyncio.run(collection_service.execute_provider_batch(batch.id))
+    assert second.should_retry is False
+
+    db.expire_all()
+    task = batch_repo.list_tasks_for_batch(db, batch.id)[0]
+    assert task.status == "success"
+    answers = (
+        db.query(Answer).filter(Answer.task_id == task.id).all()
+    )
+    assert len(answers) == 1
+    batch = db.get(ProviderBatch, batch.id)
+    assert batch.completed_items == 1
+    # analysis 仅在首次终态过渡时入队一次
+    assert len(analysis_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "result_status, expected_error_code",
+    [
+        ("failed", ErrorCategory.INVALID_REQUEST.value),
+        ("error", ErrorCategory.INVALID_REQUEST.value),
+        ("stopped", ErrorCategory.CANCELLED.value),
+    ],
+)
+@respx.mock
+def test_final_sweep_marks_subtask_with_explicit_failure_status(
+    db, provider_batch_env, monkeypatch, result_status, expected_error_code
+):
+    """sweep 阶段 result 返回显式失败(failed/error/stopped)：按该错误标 failed，
+    error_code 为对应 category（非 pending/poll-limit），且不影响同 batch 其他 subtask 恢复。"""
+    analysis_calls = _patch_analysis_enqueue(monkeypatch)
+
+    run = _seed_large_molizhishu_run(db, prompt_count=2, platform_codes=PLATFORM_CODES[:1])
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    assert len(tasks) == 2
+    recovered_task, explicit_failed_task = tasks[0], tasks[1]
+
+    max_polls = provider_batch_env.settings.COLLECTION_MOLIZHISHU_MAX_POLLS
+    _seed_submitted_batch_at_poll_limit(
+        db, batch, tasks, provider_task_id="task-sweep-explicit", poll_count=max_polls - 1
+    )
+    explicit_failed_subtask_id = explicit_failed_task.provider_subtask_id
+
+    call_counts: dict[str, int] = {}
+
+    def _result_handler(request: httpx.Request) -> httpx.Response:
+        subtask_id = request.url.path.rsplit("/", 1)[-1]
+        count = call_counts.get(subtask_id, 0) + 1
+        call_counts[subtask_id] = count
+        if subtask_id == explicit_failed_subtask_id:
+            # 主循环（第 1 次）pending；final sweep（第 2 次）返回显式失败
+            if count == 1:
+                return _pending_result_response()
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": 200,
+                    "message": "ok",
+                    "data": {
+                        "status": result_status,
+                        "errorMessage": "provider exploded",
+                    },
+                },
+            )
+        # 另一个 subtask：主循环 pending，final sweep completed → 恢复 success
+        if count == 1:
+            return _pending_result_response()
+        return _completed_result_response(subtask_id)
+
+    respx.get(f"{BASE_URL}/task/status/task-sweep-explicit").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+    respx.get(url__regex=rf"{BASE_URL}/task/result/task-sweep-explicit/.+").mock(
+        side_effect=_result_handler
+    )
+
+    result = asyncio.run(collection_service.execute_provider_batch(batch.id))
+    assert result.should_retry is False
+
+    db.expire_all()
+    recovered_task = db.get(QueryTask, recovered_task.id)
+    explicit_failed_task = db.get(QueryTask, explicit_failed_task.id)
+    # 另一个 subtask 正常恢复，不受显式失败 subtask 影响
+    assert recovered_task.status == "success"
+    assert answer_repo.get_by_task_id(db, recovered_task.id) is not None
+    # 显式失败分支：标 failed，error_code 为对应 category，非 poll-limit 语义
+    assert explicit_failed_task.status == "failed"
+    assert explicit_failed_task.error_code == expected_error_code
+    assert "batch poll limit exceeded" not in (explicit_failed_task.error_message or "")
+    assert "provider exploded" in (explicit_failed_task.error_message or "")
+
+    batch = db.get(ProviderBatch, batch.id)
+    run = db.get(MonitorRun, run.id)
+    assert batch.status == "partial_completed"
+    assert run.status == "partial_success"
+    assert analysis_calls and analysis_calls[0]["run_id"] == run.id

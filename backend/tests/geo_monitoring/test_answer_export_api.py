@@ -14,6 +14,7 @@ from app.geo_monitoring.models import (
     Answer,
     AnswerBrandResult,
     AnswerCitation,
+    AnswerReasoning,
     Brand,
     MonitorProject,
     MonitorRun,
@@ -123,6 +124,89 @@ def test_answer_detail_includes_prompt_and_metadata(client, session_factory):
     assert data["search_keywords"] == ["杭州文旅", "宋城"]
     assert data["raw_response_safe"] is not None
     assert len(data["citations"]) == 1
+
+
+def test_answer_detail_exposes_full_reasoning_from_dedicated_table(
+    client, session_factory
+):
+    reasoning_content = "逐步推理内容。" * 5000  # 远超展示截断阈值
+    with session_factory() as db:
+        project = MonitorProject(project_name="推理详情", status="active")
+        db.add(project)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="q1",
+            prompt_text="哪个品牌更好？",
+            prompt_type="brand_recommendation",
+        )
+        db.add(prompt)
+        db.flush()
+        db.add(
+            AIPlatform(
+                platform_code="qwen",
+                platform_name="qwen",
+                model_name="qwen-model",
+                enabled=True,
+            )
+        )
+        run = MonitorRun(
+            run_no="RUN-REASONING",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+        )
+        db.add(run)
+        db.flush()
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="qwen",
+            idempotency_key="reasoning-task",
+            status="success",
+        )
+        db.add(task)
+        db.flush()
+        answer = Answer(
+            task_id=task.id,
+            platform_code="qwen",
+            prompt_id=prompt.id,
+            raw_text="推荐目标品牌。",
+            normalized_text="推荐目标品牌。",
+            raw_response_json=None,
+        )
+        db.add(answer)
+        db.flush()
+        db.add(
+            AnswerReasoning(
+                answer_id=answer.id,
+                provider_name="molizhishu",
+                reasoning_summary="先比较各品牌口碑。",
+                reasoning_content=reasoning_content,
+            )
+        )
+        answer_id = answer.id
+        db.commit()
+
+    response = client.get(f"/api/geo-monitoring/answers/{answer_id}")
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    # reasoning_content 完整返回，不截断
+    assert data["reasoning_content"] == reasoning_content
+    assert len(data["reasoning_content"]) > 20_000
+    assert data["reasoning_summary"] == "先比较各品牌口碑。"
+    # reasoning_text 优先取记录内容并按展示策略截断
+    assert data["reasoning_text"] == reasoning_content[:20_000]
 
 
 @pytest.fixture

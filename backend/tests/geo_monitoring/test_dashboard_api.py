@@ -67,7 +67,7 @@ def test_get_agent_executions(client, analyzed_run):
     assert body["code"] == 0
     assert body["data"]["total"] >= 1
     assert any(
-        item["agent_code"] == "classify_sentiment"
+        item["agent_code"] == "classify_recommendation"
         for item in body["data"]["items"]
     )
 
@@ -115,6 +115,47 @@ def test_project_dashboard_latest_summary(client, session_factory, analyzed_run)
         and item["platform_code"] == "qwen"
         for item in platform["metrics"]
     )
+
+
+def test_dashboard_overview_analysis_not_null_after_analysis_failure(
+    session_factory,
+):
+    """分析在 LLM 前已落确定性指标；即使随后失败，dashboard overview 的
+    platforms[].analysis 不为 null（test #6 用户侧契约）。"""
+    from app.geo_monitoring.agents.llm import AgentLLMRequest
+    from app.geo_monitoring.services.analysis import run_analysis
+    from app.geo_monitoring.services.dashboard import build_dashboard_overview
+
+    class _CrashingLLMClient:
+        async def generate_structured(self, request: AgentLLMRequest):  # type: ignore[no-untyped-def]
+            raise RuntimeError("LLM exploded mid-analysis")
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+
+    with session_factory() as db:
+        with pytest.raises(RuntimeError):
+            run_analysis(db, seeded["run_id"], llm_client=_CrashingLLMClient())
+
+    # 模拟 actor 在异常后把 run 收尾为 failed（确定性指标已落库）
+    with session_factory() as db:
+        from app.geo_monitoring.models import MonitorRun
+
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.analysis_status = "failed"
+        db.commit()
+
+    with session_factory() as db:
+        overview = build_dashboard_overview(
+            db, seeded["project_id"], run_id=seeded["run_id"]
+        )
+
+    assert overview["run_id"] == seeded["run_id"]
+    assert len(overview["platforms"]) == 1
+    analysis = overview["platforms"][0]["analysis"]
+    assert analysis is not None
+    assert analysis["platform_code"] == "qwen"
+    assert analysis["valid_answer_count"] == 1
 
 
 def test_analyze_persists_extended_metric_snapshots(client, session_factory, analyzed_run):

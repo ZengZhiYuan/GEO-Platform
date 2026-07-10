@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any
 from urllib.parse import urlparse
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
@@ -733,3 +733,141 @@ def export_source_analysis_rows(
             row.append(bucket.get("display_value"))
         rows.append(row)
     return headers, rows
+
+
+def _date_key_from_value(value: Any) -> str:
+    """将 func.date() 结果统一成 YYYY-MM-DD 字符串。
+
+    SQLite 的 date() 返回 str；PostgreSQL 的 DATE(...) 返回 date 对象。两者都按 ISO 格式归一。
+    """
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    return value.isoformat()
+
+
+def _load_citation_date_type_counts(
+    db: Session,
+    *,
+    run_id: int,
+    platform_codes: list[str] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+) -> list[tuple[Any, str | None, int]]:
+    """数据库侧按 (date(collected_at), source_type) 聚合计数。
+
+    在 SQL 层完成按天 × 存储类型分组与计数，只返回每个组合一行，避免把全部引用明细
+    拉进内存。趋势接口需要 Answer.collected_at 的日期维度，SourceStat 无日期拆分，不适用。
+    返回每行：(日期键, 存储层 source_type, 引用数)；展示类型映射交给调用方。
+    """
+    conditions = [
+        QueryTask.run_id == run_id,
+        QueryTask.is_deleted.is_(False),
+        Answer.is_deleted.is_(False),
+        AnswerCitation.is_deleted.is_(False),
+    ]
+    if platform_codes:
+        conditions.append(Answer.platform_code.in_(platform_codes))
+    if start_at is not None:
+        conditions.append(Answer.collected_at >= start_at)
+    if end_at is not None:
+        conditions.append(Answer.collected_at <= end_at)
+
+    date_expr = func.date(Answer.collected_at)
+    return list(
+        db.execute(
+            select(date_expr, AnswerCitation.source_type, func.count(AnswerCitation.id))
+            .join(Answer, Answer.id == AnswerCitation.answer_id)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .where(*conditions)
+            .group_by(date_expr, AnswerCitation.source_type)
+        ).all()
+    )
+
+
+def get_source_type_trends(
+    db: Session,
+    project_id: int,
+    *,
+    run_id: int | None = None,
+    platform_codes: list[str] | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    source_type: str | None = None,
+) -> dict[str, Any]:
+    """按天聚合各信源展示类型在当天引用总量中的占比趋势。
+
+    口径：
+    - 始终走 AnswerCitation → Answer → QueryTask 实时聚合（日期维度来自 Answer.collected_at）。
+    - 三层 is_deleted=false；platform_codes 过滤 Answer.platform_code；start_at/end_at 过滤 Answer.collected_at。
+    - 分母 total_link_count 为当天全部有效引用数（受 platform_codes / 时间范围约束，不受 source_type 影响）。
+    - source_type 仅收窄输出的类型序列，分母保持当天全量。
+    - 缺失点稀疏返回：当天某类型引用数为 0 时不返回该点。
+
+    日期粒度当前固定为 day；API 层的 date_granularity 入参仅作前向兼容占位，不传入本函数。
+    """
+    require_active_project(db, project_id)
+    granularity = "day"
+    platform_codes = _normalize_platform_codes(platform_codes)
+
+    run = _resolve_run(db, project_id, run_id=run_id)
+    if run is None:
+        return {
+            "run_id": None,
+            "has_citation_data": False,
+            "date_granularity": granularity,
+            "items": [],
+        }
+
+    counts = _load_citation_date_type_counts(
+        db,
+        run_id=run.id,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+    )
+
+    if not counts:
+        return {
+            "run_id": run.id,
+            "has_citation_data": False,
+            "date_granularity": granularity,
+            "items": [],
+        }
+
+    type_count: dict[tuple[str, str, str], int] = defaultdict(int)
+    day_total: dict[str, int] = defaultdict(int)
+    for date_value, storage_source_type, count in counts:
+        date_key = _date_key_from_value(date_value)
+        display_code, display_label = resolve_display_source_type(storage_source_type)
+        day_total[date_key] += count
+        type_count[(date_key, display_code, display_label)] += count
+
+    wanted_source_type = source_type.strip() if source_type else None
+    items: list[dict[str, Any]] = []
+    for (date_key, display_code, display_label), link_count in type_count.items():
+        if wanted_source_type and display_code != wanted_source_type:
+            continue
+        total = day_total[date_key]
+        rate = _decimal_str(compute_rate(link_count, total))
+        items.append(
+            {
+                "date": date_key,
+                "source_type": display_code,
+                "source_type_label": display_label,
+                "link_count": link_count,
+                "total_link_count": total,
+                "citation_rate": rate,
+                "display_value": rate,
+            }
+        )
+
+    items.sort(key=lambda item: (item["date"], item["source_type"]))
+
+    return {
+        "run_id": run.id,
+        "has_citation_data": True,
+        "date_granularity": granularity,
+        "items": items,
+    }

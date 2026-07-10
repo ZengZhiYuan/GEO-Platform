@@ -13,6 +13,7 @@ from app.geo_monitoring.models import (
     Answer,
     AnswerBrandResult,
     AnswerCitation,
+    AnswerReasoning,
     Brand,
     MonitorProject,
     MonitorRun,
@@ -365,6 +366,50 @@ def test_conversation_question_answers_detail(client, conversation_run):
     assert qwen_item["brand_results"][0]["brand_name"] == "目标品牌"
     assert qwen_item["reasoning_text"] is None
     assert qwen_item["search_keywords"] == []
+
+
+def test_conversation_answer_exposes_reasoning_summary_from_record(
+    client, conversation_run, session_factory
+):
+    project_id = conversation_run["project_id"]
+    prompt_id = conversation_run["prompt_a_id"]
+    reasoning_content = "逐步推理内容。" * 5000  # 远超展示截断阈值
+    with session_factory() as db:
+        answer = (
+            db.query(Answer)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .filter(
+                QueryTask.run_id == conversation_run["run_id"],
+                Answer.prompt_id == prompt_id,
+                Answer.platform_code == "qwen",
+            )
+            .one()
+        )
+        db.add(
+            AnswerReasoning(
+                answer_id=answer.id,
+                provider_name="molizhishu",
+                reasoning_summary="先比较各品牌口碑。",
+                reasoning_content=reasoning_content,
+            )
+        )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/{prompt_id}/answers"
+    )
+    body = response.json()
+    assert body["code"] == 0
+    qwen_item = next(
+        item
+        for item in body["data"]["items"]
+        if item["platform_code"] == "qwen"
+    )
+    # reasoning_summary 暴露；reasoning_text 优先取记录（截断展示）
+    assert qwen_item["reasoning_summary"] == "先比较各品牌口碑。"
+    assert qwen_item["reasoning_text"] == reasoning_content[:20_000]
+    # 会话列表不返回完整 reasoning_content
+    assert "reasoning_content" not in qwen_item
 
 
 def test_conversation_question_answers_empty_citations_and_brands(

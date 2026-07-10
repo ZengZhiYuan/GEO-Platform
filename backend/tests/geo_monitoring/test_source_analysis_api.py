@@ -430,3 +430,379 @@ def test_source_analysis_pagination(client, source_analysis_run):
     assert data["sites"]["page"] == 2
     assert data["sites"]["page_size"] == 2
     assert len(data["sites"]["items"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Task P：信源类型分布趋势 GET /source-analysis/type-trends
+# ---------------------------------------------------------------------------
+
+def _seed_source_type_trends_run(
+    db,
+    *,
+    day_specs: list[dict[str, Any]],
+    platforms: tuple[str, ...] = ("qwen", "deepseek"),
+    with_citations: bool = True,
+) -> dict[str, Any]:
+    """构造跨天引用数据。
+
+    day_specs 每项形如：
+        {"platform": "qwen",
+         "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+         "citations": [("official", 2), ("media", 2)]}
+    每个 (platform, date) 建一个 QueryTask + Answer，并按 storage source_type 写多条引用。
+
+    注意：geo_query_task 上有 UNIQUE(run_id, prompt_id, platform_code) 约束，同一 platform
+    在一个 run 内只能出现一次；跨天需用不同 platform（同一 run 内不同 platform 的 Answer.collected_at
+    可能落在不同日期）。
+    """
+    project = MonitorProject(
+        project_name="信源类型趋势测试",
+        status="active",
+        official_domain="example.com",
+    )
+    db.add(project)
+    db.flush()
+
+    db.add(
+        Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+    )
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="信源集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="q1",
+        prompt_text="哪个文旅品牌更值得推荐？",
+        prompt_type="brand_recommendation",
+    )
+    db.add(prompt)
+    db.flush()
+
+    for code in platforms:
+        db.add(
+            AIPlatform(
+                platform_code=code,
+                platform_name=code,
+                model_name=f"{code}-model",
+                enabled=True,
+            )
+        )
+
+    run = MonitorRun(
+        run_no="RUN-TRENDS-1",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=list(platforms),
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        total_tasks=len(platforms),
+        expected_query_count=len(platforms),
+        succeeded_tasks=len(platforms),
+        valid_answer_count=len(platforms),
+    )
+    db.add(run)
+    db.flush()
+
+    if with_citations:
+        for spec in day_specs:
+            platform_code = spec["platform"]
+            collected_at = spec["date"]
+            task = QueryTask(
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code=platform_code,
+                idempotency_key=f"tr-{run.id}-{platform_code}-{collected_at.date().isoformat()}",
+                status="success",
+                completed_at=collected_at,
+                finished_at=collected_at,
+            )
+            db.add(task)
+            db.flush()
+
+            text = f"{platform_code} 推荐目标品牌。"
+            answer = Answer(
+                task_id=task.id,
+                platform_code=platform_code,
+                prompt_id=prompt.id,
+                raw_text=text,
+                normalized_text=text,
+                model_name=f"{platform_code}-model",
+                collected_at=collected_at,
+            )
+            db.add(answer)
+            db.flush()
+
+            citation_no = 1
+            for storage_source_type, count in spec.get("citations", []):
+                for _ in range(count):
+                    db.add(
+                        AnswerCitation(
+                            answer_id=answer.id,
+                            citation_no=citation_no,
+                            title=f"{storage_source_type} 引用",
+                            url=f"https://{storage_source_type}.example.com/{citation_no}",
+                            domain=f"{storage_source_type}.example.com",
+                            source_type=storage_source_type,
+                        )
+                    )
+                    citation_no += 1
+
+    db.commit()
+    return {"project_id": project.id, "run_id": run.id, "platforms": platforms}
+
+
+def _type_trend_items(data: dict[str, Any]) -> list[tuple[str, str, int, int, str]]:
+    return [
+        (
+            item["date"],
+            item["source_type"],
+            item["link_count"],
+            item["total_link_count"],
+            item["citation_rate"],
+        )
+        for item in data["items"]
+    ]
+
+
+def test_source_type_trends_multi_day_multi_type_rates(client, session_factory):
+    with session_factory() as db:
+        seeded = _seed_source_type_trends_run(
+            db,
+            day_specs=[
+                {
+                    "platform": "qwen",
+                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+                    "citations": [("official", 2), ("media", 2)],
+                },
+                {
+                    "platform": "deepseek",
+                    "date": datetime(2026, 6, 23, 12, 0, tzinfo=timezone.utc),
+                    "citations": [("official", 1), ("social", 3)],
+                },
+            ],
+        )
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/type-trends"
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["run_id"] == seeded["run_id"]
+    assert data["has_citation_data"] is True
+    assert data["date_granularity"] == "day"
+
+    # 按 date 升序、同日 source_type 升序；分母为当天全部引用数。
+    assert _type_trend_items(data) == [
+        ("2026-06-22", "authority_media", 2, 4, "0.5000"),
+        ("2026-06-22", "official_site", 2, 4, "0.5000"),
+        ("2026-06-23", "official_site", 1, 4, "0.2500"),
+        ("2026-06-23", "social_forum", 3, 4, "0.7500"),
+    ]
+    # 每个点回显占比展示值。
+    for item in data["items"]:
+        assert item["display_value"] == item["citation_rate"]
+        assert item["source_type_label"]
+
+
+def test_source_type_trends_platform_codes_filter(client, session_factory):
+    with session_factory() as db:
+        seeded = _seed_source_type_trends_run(
+            db,
+            day_specs=[
+                {
+                    "platform": "qwen",
+                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+                    "citations": [("official", 2), ("media", 2)],
+                },
+                {
+                    "platform": "deepseek",
+                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+                    "citations": [("official", 1), ("social", 1)],
+                },
+            ],
+        )
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/type-trends",
+        params={"platform_codes": ["qwen"]},
+    )
+    data = response.json()["data"]
+    # platform_codes 同时收窄分子与分母：仅 qwen 当天 4 条引用。
+    assert _type_trend_items(data) == [
+        ("2026-06-22", "authority_media", 2, 4, "0.5000"),
+        ("2026-06-22", "official_site", 2, 4, "0.5000"),
+    ]
+
+
+def test_source_type_trends_source_type_filter_keeps_full_denominator(
+    client, session_factory
+):
+    with session_factory() as db:
+        seeded = _seed_source_type_trends_run(
+            db,
+            day_specs=[
+                {
+                    "platform": "qwen",
+                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+                    "citations": [("official", 2), ("media", 2)],
+                },
+                {
+                    "platform": "deepseek",
+                    "date": datetime(2026, 6, 23, 12, 0, tzinfo=timezone.utc),
+                    "citations": [("official", 1), ("social", 3)],
+                },
+            ],
+        )
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/type-trends",
+        params={"source_type": "official_site"},
+    )
+    data = response.json()["data"]
+    # source_type 仅收窄输出序列；分母仍是当天全部引用数（4）。
+    assert _type_trend_items(data) == [
+        ("2026-06-22", "official_site", 2, 4, "0.5000"),
+        ("2026-06-23", "official_site", 1, 4, "0.2500"),
+    ]
+
+
+def test_source_type_trends_source_type_filter_no_match_keeps_has_data(
+    client, session_factory
+):
+    """有引用但 source_type 过滤无匹配：数据存在，仅类型序列为空。"""
+    with session_factory() as db:
+        seeded = _seed_source_type_trends_run(
+            db,
+            day_specs=[
+                {
+                    "platform": "qwen",
+                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+                    "citations": [("official", 2), ("media", 2)],
+                },
+            ],
+        )
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/type-trends",
+        params={"source_type": "social_forum"},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["has_citation_data"] is True
+    assert data["items"] == []
+
+
+def test_source_type_trends_time_range_filter(client, session_factory):
+    with session_factory() as db:
+        seeded = _seed_source_type_trends_run(
+            db,
+            day_specs=[
+                {
+                    "platform": "qwen",
+                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+                    "citations": [("official", 2), ("media", 2)],
+                },
+                {
+                    "platform": "deepseek",
+                    "date": datetime(2026, 6, 23, 12, 0, tzinfo=timezone.utc),
+                    "citations": [("official", 1), ("social", 3)],
+                },
+            ],
+        )
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/type-trends",
+        params={
+            "start_at": datetime(2026, 6, 23, 0, 0, tzinfo=timezone.utc).isoformat(),
+            "end_at": datetime(2026, 6, 23, 23, 59, tzinfo=timezone.utc).isoformat(),
+        },
+    )
+    data = response.json()["data"]
+    assert _type_trend_items(data) == [
+        ("2026-06-23", "official_site", 1, 4, "0.2500"),
+        ("2026-06-23", "social_forum", 3, 4, "0.7500"),
+    ]
+
+
+def test_source_type_trends_empty_when_no_citation_data(client, session_factory):
+    with session_factory() as db:
+        seeded = _seed_source_type_trends_run(db, day_specs=[], with_citations=False)
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/type-trends"
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["run_id"] == seeded["run_id"]
+    assert data["has_citation_data"] is False
+    assert data["date_granularity"] == "day"
+    assert data["items"] == []
+
+
+def test_source_type_trends_empty_when_no_run(client, session_factory):
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="无运行项目",
+            status="active",
+            official_domain="empty.com",
+        )
+        db.add(project)
+        db.commit()
+        project_id = project.id
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/source-analysis/type-trends"
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["run_id"] is None
+    assert data["has_citation_data"] is False
+    assert data["items"] == []
+
+
+def test_source_type_trends_run_id_belongs_to_other_project(client, session_factory):
+    with session_factory() as db:
+        seeded_a = _seed_source_type_trends_run(
+            db,
+            day_specs=[
+                {
+                    "platform": "qwen",
+                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+                    "citations": [("official", 1)],
+                }
+            ],
+            platforms=("qwen",),
+        )
+        project_b = MonitorProject(
+            project_name="其他项目",
+            status="active",
+            official_domain="other.com",
+        )
+        db.add(project_b)
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_b.id}/source-analysis/type-trends",
+        params={"run_id": seeded_a["run_id"]},
+    )
+    body = response.json()
+    assert body["code"] == 40400

@@ -31,10 +31,10 @@ _SAFE_CHOICE_KEYS = frozenset({"finish_reason", "index"})
 _SAFE_SEARCH_RESULT_KEYS = frozenset({"title", "url", "index"})
 _SAFE_AIDSO_DATA_KEYS = frozenset({"status", "prompt"})
 _SAFE_AIDSO_RESULT_ITEM_KEYS = frozenset(_REASONING_KEYS + _SEARCH_WORD_KEYS)
-_SAFE_MOLIZHISHU_CITATION_KEYS = frozenset({"title", "url", "site", "siteName"})
-_SAFE_MOLIZHISHU_REFERENCE_KEYS = frozenset({"title", "url", "site", "summary"})
+_SAFE_MOLIZHISHU_CITATION_KEYS = frozenset({"title", "url", "site", "siteName", "icon"})
+_SAFE_MOLIZHISHU_REFERENCE_KEYS = frozenset({"title", "url", "site", "summary", "icon"})
 _SAFE_MOLIZHISHU_SCALAR_KEYS = frozenset(
-    {"status", "answerContent", "pageScreenshot", "amount", "errorMessage"}
+    {"status", "answerContent", "pageScreenshot", "amount", "errorMessage", "sentiment"}
 )
 
 
@@ -456,3 +456,12 @@ def _truncate_text(value: str) -> str:
     if len(value) <= _MAX_TEXT_LENGTH:
         return value
     return value[:_MAX_TEXT_LENGTH]
+
+
+def truncate_text(value: str) -> str:
+    """按展示安全策略截断文本。
+
+    仅用于 API 展示（如 reasoning_text / raw_response_safe）；geo_answer_reasoning
+    .reasoning_content 始终完整存储，不受此截断影响。
+    """
+    return _truncate_text(value)

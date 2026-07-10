@@ -3,7 +3,7 @@
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 from pydantic_core import PydanticCustomError
@@ -609,6 +609,10 @@ class AiBrandWordsGenerateIn(BaseModel):
     category: str | None = Field(default=None, max_length=100)
     official_domain: str | None = Field(default=None, max_length=255)
     limit: int = Field(default=10, ge=1, le=50)
+    enable_thinking: bool = Field(
+        default=False,
+        description="是否开启模型深度思考，默认不开启；开启后响应时间会显著增加",
+    )
 
     @field_validator("brand_name", mode="before")
     @classmethod
@@ -635,6 +639,10 @@ class AiCompetitorsGenerateIn(BaseModel):
     category: str | None = Field(default=None, max_length=100)
     region: str | None = Field(default=None, max_length=100)
     limit: int = Field(default=5, ge=1, le=20)
+    enable_thinking: bool = Field(
+        default=False,
+        description="是否开启模型深度思考，默认不开启；开启后响应时间会显著增加",
+    )
 
     @field_validator("brand_name", mode="before")
     @classmethod
@@ -663,12 +671,25 @@ class AiCompetitorsGenerateOut(BaseModel):
 
 
 class AiQuestionsGenerateIn(BaseModel):
-    brand_name: str = Field(min_length=1, max_length=255)
+    brand_name: str = Field(default="", max_length=255)
     region: str | None = Field(default=None, max_length=100)
     industry: str = Field(default="文旅演艺", max_length=100)
     competitors: list[str] = Field(default_factory=list, max_length=20)
     is_use_model: bool = Field(default=True, description="是否使用 geo_prompt_library 模板参考")
     limit: int = Field(default=5, ge=1, le=10)
+    enable_thinking: bool = Field(
+        default=False,
+        description="是否开启模型深度思考，默认不开启；开启后响应时间会显著增加",
+    )
+    question_mode: Literal["brand", "core_keyword"] = Field(
+        default="brand",
+        description="生成模式：brand 围绕品牌名生成；core_keyword 围绕核心词生成",
+    )
+    core_keyword: str | None = Field(
+        default=None,
+        max_length=100,
+        description="核心词，question_mode=core_keyword 时必填",
+    )
 
     @field_validator("brand_name", mode="before")
     @classmethod
@@ -701,6 +722,27 @@ class AiQuestionsGenerateIn(BaseModel):
             normalized.append(cleaned)
         return list(dict.fromkeys(normalized))
 
+    @field_validator("core_keyword")
+    @classmethod
+    def strip_core_keyword(cls, value: str | None) -> str | None:
+        return _strip_optional(value)
+
+    @model_validator(mode="after")
+    def validate_question_mode(self) -> "AiQuestionsGenerateIn":
+        if self.question_mode == "brand":
+            if not self.brand_name.strip():
+                raise PydanticCustomError(
+                    "brand_name_required",
+                    "question_mode=brand 时 brand_name 不能为空",
+                )
+        elif self.question_mode == "core_keyword":
+            if not self.core_keyword or not self.core_keyword.strip():
+                raise PydanticCustomError(
+                    "core_keyword_required",
+                    "question_mode=core_keyword 时 core_keyword 不能为空",
+                )
+        return self
+
 
 class AiGeneratedQuestionOut(BaseModel):
     prompt_text: str
@@ -715,7 +757,6 @@ class AiQuestionGroupOut(BaseModel):
 
 
 class AiQuestionsGenerateOut(BaseModel):
-    questions: list[AiGeneratedQuestionOut]
     groups: list[AiQuestionGroupOut] = Field(default_factory=list)
     generation_method: str = Field(
         description="llm 表示 Agent LLM 生成；rule_fallback 表示规则兜底"
@@ -881,6 +922,20 @@ class RunDetailRead(MonitorRunOut):
     progress_rate: Decimal = Decimal("0")
 
 
+class RunProgressOut(BaseModel):
+    """采集进度轻量出参：仅暴露状态与采集完成率，供前端轮询。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    status: str
+    collection_status: str
+    analysis_status: str
+    # 采集完成率 = 终态任务/总任务，与 GET /runs/{run_id} 详情 progress_rate 同口径；
+    # 由 service 计算后通过 model_copy(update=...) 写入，非直接映射 data_completeness_rate。
+    progress_rate: Decimal = Decimal("0")
+
+
 class QueryTaskOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -929,6 +984,8 @@ class CitationRead(BaseModel):
     domain: str | None
     source_type: str | None
     quoted_text: str | None
+    site_name: str | None = None
+    icon_url: str | None = None
 
 
 class BrandResultRead(BaseModel):
@@ -959,6 +1016,8 @@ class AnswerRead(BaseModel):
     total_tokens: int
     latency_ms: int | None
     collected_at: datetime
+    page_screenshot_url: str | None = None
+    provider_sentiment: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -967,6 +1026,8 @@ class AnswerDetailRead(AnswerRead):
     prompt_text: str
     prompt_type: str
     reasoning_text: str | None = None
+    reasoning_summary: str | None = None
+    reasoning_content: str | None = None
     search_keywords: list[str] = Field(default_factory=list)
     raw_response_safe: dict[str, Any] | None = None
     citations: list[CitationRead] = Field(default_factory=list)
@@ -1342,7 +1403,10 @@ class ConversationAnswerRead(BaseModel):
     raw_text: str
     normalized_text: str | None = None
     collected_at: datetime
+    page_screenshot_url: str | None = None
+    provider_sentiment: str | None = None
     reasoning_text: str | None = None
+    reasoning_summary: str | None = None
     search_keywords: list[str] = Field(default_factory=list)
     citations: list[CitationRead] = Field(default_factory=list)
     brand_results: list[ConversationAnswerBrandResultRead] = Field(default_factory=list)
@@ -1404,7 +1468,7 @@ class CompetitorAnalysisTargetBrandRead(BaseModel):
 
 class CompetitorAnalysisKpiRead(BaseModel):
     mention_rate: str | None = None
-    mention_count: int
+    mention_count: int | None = None
     average_rank: str | None = None
     top1_rate: str | None = None
     share_of_voice: str | None = None
@@ -1414,7 +1478,7 @@ class CompetitorAnalysisBoardRowRead(BaseModel):
     brand_id: int
     brand_name: str
     mention_rate: str | None = None
-    mention_count: int
+    mention_count: int | None = None
     average_rank: str | None = None
     share_of_voice: str | None = None
     is_target: bool

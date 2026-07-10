@@ -49,12 +49,42 @@ _CATEGORY_BRAND_EXTRAS: dict[str, list[str]] = {
     "文旅演艺": ["千古情", "实景演艺"],
 }
 
-_QUESTION_TEMPLATES: tuple[tuple[str, str], ...] = (
-    ("brand_sentiment", "{brand}怎么样？"),
-    ("brand_info", "介绍一下{brand}。"),
-    ("category_sentiment", "{topic}口碑怎么样？"),
-    ("competitor_comparison", "{brand}和{competitor}哪个更值得看？"),
-    ("category_recommendation", "推荐国内有哪些值得看的{category}项目？"),
+_QUESTION_TEMPLATES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("brand_sentiment", (
+        "{brand}怎么样？",
+        "{brand}值得一看吗？",
+        "评价一下{brand}。",
+        "{brand}的口碑如何？",
+        "说说{brand}的观后感。",
+    )),
+    ("brand_info", (
+        "介绍一下{brand}。",
+        "{brand}讲的是什么故事？",
+        "{brand}有哪些看点？",
+        "说说{brand}的主要特色。",
+        "{brand}的背景是什么？",
+    )),
+    ("category_sentiment", (
+        "{topic}口碑怎么样？",
+        "现在{topic}行业热度如何？",
+        "大家怎么评价{topic}项目？",
+        "{topic}市场反响怎么样？",
+        "说说{topic}的整体情况。",
+    )),
+    ("competitor_comparison", (
+        "{brand}和{competitor}哪个更值得看？",
+        "对比一下{brand}和{competitor}。",
+        "{brand}和{competitor}各有什么优缺点？",
+        "{brand}和{competitor}你推荐哪个？",
+        "看{brand}还是{competitor}更好？",
+    )),
+    ("category_recommendation", (
+        "推荐国内有哪些值得看的{category}项目？",
+        "国内有哪些热门的{category}推荐？",
+        "最近有什么好看的{category}演出？",
+        "{category}爱好者有什么必看项目？",
+        "推荐几个不错的{category}项目。",
+    )),
 )
 
 
@@ -109,6 +139,9 @@ def _format_keyword_list(values: list[str]) -> str:
     return "、".join(values)
 
 
+def _enable_thinking_extra_body(enable_thinking: bool) -> dict[str, Any] | None:
+    return {"enable_thinking": enable_thinking}
+
 async def _generate_structured(
     *,
     client: AgentLLMClient,
@@ -116,6 +149,7 @@ async def _generate_structured(
     variables: dict[str, Any],
     output_schema: type,
     agent_code: str,
+    extra_body: dict[str, Any] | None = None,
 ) -> AgentLLMResult | AgentLLMFailure:
     request = AgentLLMRequest(
         template_key=template_key,
@@ -123,6 +157,7 @@ async def _generate_structured(
         output_schema=output_schema,
         agent_code=agent_code,
         request_id=f"ai-gen-{uuid.uuid4().hex[:12]}",
+        extra_body=extra_body,
     )
     return await client.generate_structured(request)
 
@@ -253,6 +288,7 @@ def generate_brand_words(
                     },
                     output_schema=AiBrandWordsLLMOutput,
                     agent_code="generate_brand_words",
+                    extra_body=_enable_thinking_extra_body(payload.enable_thinking),
                 )
             )
         except Exception as exc:
@@ -345,6 +381,7 @@ def generate_competitors(
                 },
                 output_schema=AiCompetitorsLLMOutput,
                 agent_code="generate_competitors",
+                extra_body=_enable_thinking_extra_body(payload.enable_thinking),
             )
         )
     except BusinessException:
@@ -424,11 +461,11 @@ def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, An
     competitor = _resolve_competitor(payload)
 
     groups: list[dict[str, Any]] = []
-    flat_questions: list[dict[str, Any]] = []
-    for prompt_type, template in _QUESTION_TEMPLATES:
+    for prompt_type, templates in _QUESTION_TEMPLATES:
         group_questions: list[dict[str, Any]] = []
         core_keyword = _resolve_core_keyword(payload, prompt_type)
-        for _ in range(payload.limit):
+        for i in range(payload.limit):
+            template = templates[i % len(templates)]
             prompt_text = template.format(
                 brand=brand_name,
                 topic=topic,
@@ -441,7 +478,6 @@ def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, An
                 core_keyword=core_keyword,
             ).model_dump(mode="json")
             group_questions.append(dumped)
-            flat_questions.append(dumped)
         groups.append(
             AiQuestionGroupOut(
                 core_keyword=None,
@@ -449,14 +485,13 @@ def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, An
                 questions=group_questions,
             ).model_dump(mode="json")
         )
-    return {"questions": flat_questions, "groups": groups}
+    return {"groups": groups}
 
 
 def _normalize_llm_question_groups(
     payload: AiQuestionsGenerateIn, parsed: AiQuestionsLLMOutput
 ) -> dict[str, Any] | None:
     groups_out: list[dict[str, Any]] = []
-    flat_questions: list[dict[str, Any]] = []
     for group in parsed.groups:
         core_keyword = group.core_keyword.strip()
         group_questions: list[dict[str, Any]] = []
@@ -467,7 +502,6 @@ def _normalize_llm_question_groups(
                 core_keyword=core_keyword,
             ).model_dump(mode="json")
             group_questions.append(dumped)
-            flat_questions.append(dumped)
         if not group_questions:
             continue
         groups_out.append(
@@ -479,7 +513,7 @@ def _normalize_llm_question_groups(
         )
     if not groups_out:
         return None
-    return {"questions": flat_questions, "groups": groups_out}
+    return {"groups": groups_out}
 
 
 def generate_questions(
@@ -489,6 +523,11 @@ def generate_questions(
     settings: Settings | None = None,
     llm_client: AgentLLMClient | None = None,
 ) -> dict[str, Any]:
+    if payload.question_mode == "core_keyword":
+        return _generate_core_keyword_questions(
+            db, payload, settings=settings, llm_client=llm_client
+        )
+
     templates: list[PromptLibrary] = []
     if payload.is_use_model:
         templates = _load_prompt_library_templates(db, payload)
@@ -513,6 +552,7 @@ def generate_questions(
                     },
                     output_schema=AiQuestionsLLMOutput,
                     agent_code="generate_questions",
+                    extra_body=_enable_thinking_extra_body(payload.enable_thinking),
                 )
             )
         except Exception as exc:
@@ -534,6 +574,92 @@ def generate_questions(
         _generate_questions_by_rules(payload),
         "rule_fallback",
     )
+
+
+def _generate_core_keyword_questions(
+    db: Session,
+    payload: AiQuestionsGenerateIn,
+    *,
+    settings: Settings | None = None,
+    llm_client: AgentLLMClient | None = None,
+) -> dict[str, Any]:
+    client = _build_ai_generation_llm_client(settings, llm_client=llm_client)
+    if client is not None:
+        try:
+            result = _run_async(
+                _generate_structured(
+                    client=client,
+                    template_key="generate_core_keyword_questions",
+                    variables={
+                        "core_keyword": _kw(payload),
+                        "industry": payload.industry,
+                        "limit": str(payload.limit),
+                    },
+                    output_schema=AiQuestionsLLMOutput,
+                    agent_code="generate_core_keyword_questions",
+                    extra_body=_enable_thinking_extra_body(payload.enable_thinking),
+                )
+            )
+        except Exception as exc:
+            logger.warning(
+                "ai generation llm transport failed "
+                "template=generate_core_keyword_questions: %s",
+                exc,
+            )
+        else:
+            if isinstance(result, AgentLLMResult):
+                normalized = _normalize_llm_question_groups(
+                    payload, result.parsed  # type: ignore[arg-type]
+                )
+                if normalized is not None:
+                    return _with_generation_method(normalized, "llm")
+            elif isinstance(result, AgentLLMFailure):
+                _log_llm_failure("generate_core_keyword_questions", result)
+
+    return _with_generation_method(
+        _generate_core_keyword_questions_by_rules(payload),
+        "rule_fallback",
+    )
+
+
+def _kw(payload: AiQuestionsGenerateIn) -> str:
+    return (payload.core_keyword or "").strip()
+
+
+def _generate_core_keyword_questions_by_rules(
+    payload: AiQuestionsGenerateIn,
+) -> dict[str, Any]:
+    keyword = _kw(payload)
+    topic = payload.region.strip() if payload.region else payload.industry.strip()
+    industry = payload.industry.strip()
+    competitor = "主要竞品"
+
+    group_questions: list[dict[str, Any]] = []
+    for i in range(payload.limit):
+        prompt_type, templates = _QUESTION_TEMPLATES[i % len(_QUESTION_TEMPLATES)]
+        template = templates[i % len(templates)]
+        prompt_text = template.format(
+            brand=keyword,
+            topic=topic,
+            category=industry,
+            competitor=competitor,
+        )
+        dumped = AiGeneratedQuestionOut(
+            prompt_text=prompt_text,
+            prompt_type=prompt_type,
+            core_keyword=keyword,
+        ).model_dump(mode="json")
+        group_questions.append(dumped)
+
+    return {
+        "groups": [
+            AiQuestionGroupOut(
+                core_keyword=keyword,
+                prompt_type=None,
+                questions=group_questions,
+            ).model_dump(mode="json")
+        ],
+    }
 
 
 def generate_brand_words_for_project(

@@ -154,20 +154,14 @@ def test_questions_generate_songcheng_example(client, project_id):
         },
     ).json()
     assert response["code"] == 0
-    questions = response["data"]["questions"]
     groups = response["data"]["groups"]
     assert response["data"]["generation_method"] == "rule_fallback"
-    assert len(questions) == 25
     assert len(groups) == 5
     assert {g["prompt_type"] for g in groups} == _VALID_QUESTION_PROMPT_TYPES
     assert all(g["core_keyword"] is None for g in groups)
     assert [len(g["questions"]) for g in groups] == [5, 5, 5, 5, 5]
-    prompt_types = {item["prompt_type"] for item in questions}
-    assert prompt_types == _VALID_QUESTION_PROMPT_TYPES
-    for item in questions:
-        for marker in _LIBRARY_OTHER_BRAND_MARKERS:
-            assert marker not in item["prompt_text"]
-    assert any("杭州宋城" in item["prompt_text"] for item in questions)
+    all_texts = [item["prompt_text"] for g in groups for item in g["questions"]]
+    assert any("杭州宋城" in t for t in all_texts)
 
 
 def test_questions_rule_fallback_with_is_use_model_true(client, project_id):
@@ -184,12 +178,14 @@ def test_questions_rule_fallback_with_is_use_model_true(client, project_id):
     ).json()
     assert response["code"] == 0
     assert response["data"]["generation_method"] == "rule_fallback"
-    assert len(response["data"]["questions"]) == 25
-    assert len(response["data"]["groups"]) == 5
-    for item in response["data"]["questions"]:
-        assert item["prompt_type"] in _VALID_QUESTION_PROMPT_TYPES
-        for marker in _LIBRARY_OTHER_BRAND_MARKERS:
-            assert marker not in item["prompt_text"]
+    groups = response["data"]["groups"]
+    assert len(groups) == 5
+    assert sum(len(g["questions"]) for g in groups) == 25
+    for g in groups:
+        for item in g["questions"]:
+            assert item["prompt_type"] in _VALID_QUESTION_PROMPT_TYPES
+            for marker in _LIBRARY_OTHER_BRAND_MARKERS:
+                assert marker not in item["prompt_text"]
 
 
 def test_questions_generate_limit_greater_than_five(client, project_id):
@@ -203,10 +199,12 @@ def test_questions_generate_limit_greater_than_five(client, project_id):
         },
     ).json()
     assert response["code"] == 0
-    assert len(response["data"]["questions"]) == 35
-    assert len(response["data"]["groups"]) == 5
-    for item in response["data"]["questions"]:
-        assert item["prompt_type"] in _VALID_QUESTION_PROMPT_TYPES
+    groups = response["data"]["groups"]
+    assert len(groups) == 5
+    assert [len(g["questions"]) for g in groups] == [7, 7, 7, 7, 7]
+    for g in groups:
+        for item in g["questions"]:
+            assert item["prompt_type"] in _VALID_QUESTION_PROMPT_TYPES
 
 
 def test_questions_generate_respects_limit(client, project_id):
@@ -219,7 +217,6 @@ def test_questions_generate_respects_limit(client, project_id):
         },
     ).json()
     assert response["code"] == 0
-    assert len(response["data"]["questions"]) == 15
     assert [len(g["questions"]) for g in response["data"]["groups"]] == [3, 3, 3, 3, 3]
 
 
@@ -399,7 +396,6 @@ def test_global_questions_generate_without_project_id(client):
         },
     ).json()
     assert response["code"] == 0
-    assert len(response["data"]["questions"]) == 25
     assert len(response["data"]["groups"]) == 5
 
 
@@ -640,7 +636,7 @@ def test_competitors_llm_invalid_output_raises_error():
 def test_questions_llm_success(client, project_id, monkeypatch):
     captured: dict[str, str] = {}
 
-    async def _capture_generate_structured(*, client, template_key, variables, output_schema, agent_code):
+    async def _capture_generate_structured(*, client, template_key, variables, output_schema, agent_code, extra_body=None):
         captured.update(variables)
         from app.geo_monitoring.agents.llm import AgentLLMResult
         from app.geo_monitoring.agents.schemas import (
@@ -733,8 +729,7 @@ def test_questions_llm_success(client, project_id, monkeypatch):
         "千古情演出多长时间？",
     ]
     assert all(q["core_keyword"] == "千古情" for q in groups[0]["questions"])
-    flat = response["data"]["questions"]
-    assert len(flat) == 3
+    assert sum(len(g["questions"]) for g in groups) == 3
     assert captured["industry"] == "文旅演艺"
     assert captured["is_use_model"] == "是"
     assert captured["brand_name"] == "杭州宋城"
@@ -789,3 +784,293 @@ def test_questions_group_out_supports_dual_group_key():
     assert llm_group.model_dump(mode="json")["prompt_type"] is None
     assert fallback_group.model_dump(mode="json")["core_keyword"] is None
     assert fallback_group.model_dump(mode="json")["prompt_type"] == "brand_sentiment"
+
+
+def test_ai_generate_in_defaults_enable_thinking_false():
+    assert AiBrandWordsGenerateIn(brand_name="杭州宋城").enable_thinking is False
+    assert (
+        AiCompetitorsGenerateIn(brand_name="杭州宋城").enable_thinking is False
+    )
+    assert (
+        AiQuestionsGenerateIn(brand_name="杭州宋城").enable_thinking is False
+    )
+
+
+def test_ai_generate_in_accepts_enable_thinking_true():
+    assert (
+        AiCompetitorsGenerateIn(
+            brand_name="杭州宋城", enable_thinking=True
+        ).enable_thinking
+        is True
+    )
+
+
+def _capture_transport_client():
+    transport = FakeTransport(
+        [_completion(json.dumps(_COMPETITORS_LLM_PAYLOAD, ensure_ascii=False))]
+    )
+    config = AgentLLMConfig(
+        base_url=_LLM_BASE_URL,
+        api_key=_LLM_API_KEY,
+        model=_LLM_MODEL,
+        timeout_seconds=5.0,
+        max_attempts=1,
+        max_input_chars=500,
+    )
+    return create_agent_llm_client(config, transport=transport), transport
+
+
+def test_generate_competitors_propagates_enable_thinking(monkeypatch):
+    client, transport = _capture_transport_client()
+    monkeypatch.setattr(
+        ai_generation_service,
+        "_require_competitors_llm_client",
+        lambda *args, **kwargs: client,
+    )
+    payload = AiCompetitorsGenerateIn(
+        brand_name="杭州宋城",
+        category="文旅演艺",
+        region="杭州",
+        limit=5,
+        enable_thinking=True,
+    )
+
+    ai_generation_service.generate_competitors(payload)
+
+    assert transport.calls[0]["extra_body"] == {"enable_thinking": True}
+
+
+def test_generate_competitors_sends_enable_thinking_false_by_default(monkeypatch):
+    client, transport = _capture_transport_client()
+    monkeypatch.setattr(
+        ai_generation_service,
+        "_require_competitors_llm_client",
+        lambda *args, **kwargs: client,
+    )
+    payload = AiCompetitorsGenerateIn(
+        brand_name="杭州宋城", category="文旅演艺", region="杭州", limit=5
+    )
+
+    ai_generation_service.generate_competitors(payload)
+
+    assert transport.calls[0]["extra_body"] == {"enable_thinking": False}
+
+
+def test_global_competitors_generate_propagates_enable_thinking(client, monkeypatch):
+    captured_client, transport = _capture_transport_client()
+    monkeypatch.setattr(
+        ai_generation_service,
+        "_require_competitors_llm_client",
+        lambda *args, **kwargs: captured_client,
+    )
+    response = client.post(
+        "/api/geo-monitoring/ai/competitors:generate",
+        json={
+            "brand_name": "杭州宋城",
+            "category": "文旅演艺",
+            "region": "杭州",
+            "limit": 5,
+            "enable_thinking": True,
+        },
+    ).json()
+
+    assert response["code"] == 0
+    assert transport.calls[0]["extra_body"] == {"enable_thinking": True}
+
+
+# ── core_keyword 模式 ──
+
+
+# ── Schema 校验 ──
+
+
+def test_questions_generate_in_defaults_question_mode_brand():
+    from app.geo_monitoring.schemas import AiQuestionsGenerateIn
+
+    obj = AiQuestionsGenerateIn(brand_name="杭州宋城")
+    assert obj.question_mode == "brand"
+    assert obj.core_keyword is None
+
+
+def test_questions_generate_in_core_keyword_mode_requires_core_keyword():
+    from pydantic import ValidationError
+    from app.geo_monitoring.schemas import AiQuestionsGenerateIn
+
+    with pytest.raises(ValidationError):
+        AiQuestionsGenerateIn(
+            question_mode="core_keyword",
+            core_keyword=None,
+            brand_name="",
+        )
+
+    with pytest.raises(ValidationError):
+        AiQuestionsGenerateIn(
+            question_mode="core_keyword",
+            core_keyword="   ",
+            brand_name="",
+        )
+
+
+def test_questions_generate_in_core_keyword_mode_accepts_core_keyword():
+    from app.geo_monitoring.schemas import AiQuestionsGenerateIn
+
+    obj = AiQuestionsGenerateIn(
+        question_mode="core_keyword",
+        core_keyword="千古情",
+        brand_name="",
+    )
+    assert obj.question_mode == "core_keyword"
+    assert obj.core_keyword == "千古情"
+
+
+def test_questions_generate_in_brand_mode_core_keyword_optional():
+    from app.geo_monitoring.schemas import AiQuestionsGenerateIn
+
+    obj = AiQuestionsGenerateIn(brand_name="杭州宋城")
+    assert obj.question_mode == "brand"
+    assert obj.core_keyword is None
+
+    obj2 = AiQuestionsGenerateIn(
+        question_mode="brand",
+        brand_name="杭州宋城",
+        core_keyword="无所谓",  # brand 模式下忽略此字段
+    )
+    assert obj2.question_mode == "brand"
+
+
+# ── 规则回退（LLM 未启用） ──
+
+
+def test_core_keyword_mode_rule_fallback(client):
+    response = client.post(
+        "/api/geo-monitoring/ai/questions:generate",
+        json={
+            "question_mode": "core_keyword",
+            "core_keyword": "千古情",
+            "industry": "文旅演艺",
+            "limit": 3,
+            "brand_name": "",
+        },
+    ).json()
+
+    assert response["code"] == 0
+    assert response["data"]["generation_method"] == "rule_fallback"
+    groups = response["data"]["groups"]
+    assert len(groups) == 1
+    assert groups[0]["core_keyword"] == "千古情"
+    assert groups[0]["prompt_type"] is None
+    assert len(groups[0]["questions"]) == 3
+
+    prompt_types = {q["prompt_type"] for q in groups[0]["questions"]}
+    assert prompt_types.issubset(_VALID_QUESTION_PROMPT_TYPES)
+    assert len(prompt_types) == 3  # limit=3 → 3 种不同 type
+
+
+def test_core_keyword_mode_rule_fallback_limit_covers_types(client):
+    response = client.post(
+        "/api/geo-monitoring/ai/questions:generate",
+        json={
+            "question_mode": "core_keyword",
+            "core_keyword": "千古情",
+            "industry": "文旅演艺",
+            "limit": 5,
+            "brand_name": "",
+        },
+    ).json()
+
+    assert response["code"] == 0
+    assert response["data"]["generation_method"] == "rule_fallback"
+    groups = response["data"]["groups"]
+    assert len(groups[0]["questions"]) == 5
+    prompt_types = {q["prompt_type"] for q in groups[0]["questions"]}
+    assert prompt_types == _VALID_QUESTION_PROMPT_TYPES  # 5 种全覆盖
+
+
+# ── LLM 成功 ──
+
+
+def test_core_keyword_mode_llm_success(client, project_id, monkeypatch):
+    captured: dict[str, str] = {}
+    captured_template_key: list[str] = []
+
+    async def _capture_generate_structured(
+        *, client, template_key, variables, output_schema, agent_code, extra_body=None
+    ):
+        captured.update(variables)
+        captured_template_key.append(template_key)
+        from app.geo_monitoring.agents.llm import AgentLLMResult
+        from app.geo_monitoring.agents.schemas import (
+            AiGeneratedQuestionLLMItem,
+            AiQuestionsGroupLLMItem,
+            AiQuestionsLLMOutput,
+        )
+
+        return AgentLLMResult(
+            parsed=AiQuestionsLLMOutput(
+                groups=[
+                    AiQuestionsGroupLLMItem(
+                        core_keyword="千古情",
+                        questions=[
+                            AiGeneratedQuestionLLMItem(
+                                prompt_text="千古情好看吗？",
+                                prompt_type="brand_sentiment",
+                            ),
+                            AiGeneratedQuestionLLMItem(
+                                prompt_text="千古情演出多长时间？",
+                                prompt_type="brand_info",
+                            ),
+                            AiGeneratedQuestionLLMItem(
+                                prompt_text="千古情门票贵不贵？",
+                                prompt_type="brand_sentiment",
+                            ),
+                        ],
+                    ),
+                ]
+            ),
+            prompt_version="1.0.0",
+            input_metadata={},
+            model="agent-model",
+            prompt_tokens=1,
+            completion_tokens=1,
+            raw_text="{}",
+        )
+
+    monkeypatch.setattr(
+        ai_generation_service,
+        "_build_ai_generation_llm_client",
+        lambda *args, **kwargs: object(),
+    )
+    monkeypatch.setattr(
+        ai_generation_service,
+        "_get_ai_generation_settings",
+        lambda: _llm_settings(),
+    )
+    monkeypatch.setattr(
+        ai_generation_service,
+        "_generate_structured",
+        _capture_generate_structured,
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/ai/questions:generate",
+        json={
+            "question_mode": "core_keyword",
+            "core_keyword": "千古情",
+            "industry": "文旅演艺",
+            "limit": 3,
+            "brand_name": "",
+        },
+    ).json()
+
+    assert response["code"] == 0
+    assert response["data"]["generation_method"] == "llm"
+    groups = response["data"]["groups"]
+    assert len(groups) == 1
+    assert groups[0]["core_keyword"] == "千古情"
+    assert groups[0]["prompt_type"] is None
+    assert len(groups[0]["questions"]) == 3
+
+    assert captured["core_keyword"] == "千古情"
+    assert captured["limit"] == "3"
+    assert captured["industry"] == "文旅演艺"
+    assert captured_template_key == ["generate_core_keyword_questions"]

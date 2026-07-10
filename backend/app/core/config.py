@@ -279,6 +279,10 @@ class Settings(BaseSettings):
     AGENT_LLM_TIMEOUT_SECONDS: int = 90
     AGENT_LLM_MAX_ATTEMPTS: int = 2
 
+    # 分析可靠性：running 卡死的 stale 判定与自动重试上限
+    ANALYSIS_STALE_SECONDS: int = 900
+    ANALYSIS_MAX_AUTO_RETRIES: int = 3
+
     # AI 生成辅助（O5）
     AI_GENERATION_LLM_ENABLED: bool = True
     AI_GENERATION_TIMEOUT_SECONDS: int = 30
@@ -466,6 +470,8 @@ class Settings(BaseSettings):
         "COLLECTION_MAX_CONCURRENCY",
         "AGENT_LLM_TIMEOUT_SECONDS",
         "AGENT_LLM_MAX_ATTEMPTS",
+        "ANALYSIS_STALE_SECONDS",
+        "ANALYSIS_MAX_AUTO_RETRIES",
         "AI_GENERATION_MAX_ATTEMPTS",
         "SCHEDULER_POLL_SECONDS",
         "REPORT_RETENTION_DAYS",

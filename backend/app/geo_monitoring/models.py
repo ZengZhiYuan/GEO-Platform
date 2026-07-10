@@ -630,6 +630,10 @@ class Answer(BaseModel):
         nullable=False,
     )
     raw_response_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
+    # 对话原文截图 URL（模力指数 data.pageScreenshot）
+    page_screenshot_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # provider 返回的整体情感（positive/negative/neutral）
+    provider_sentiment: Mapped[str | None] = mapped_column(String(30), nullable=True)
     task: Mapped[QueryTask] = relationship("QueryTask", back_populates="answer")
     citations: Mapped[list["AnswerCitation"]] = relationship(
         "AnswerCitation",
@@ -639,6 +643,12 @@ class Answer(BaseModel):
     brand_results: Mapped[list["AnswerBrandResult"]] = relationship(
         "AnswerBrandResult",
         back_populates="answer",
+    )
+    reasoning: Mapped["AnswerReasoning | None"] = relationship(
+        "AnswerReasoning",
+        back_populates="answer",
+        uselist=False,
+        cascade="all, delete-orphan",
     )
 
 
@@ -663,6 +673,10 @@ class AnswerCitation(BaseModel):
     domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
     source_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
     quoted_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 引用站点名称（site/siteName）
+    site_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # 引用站点图标 URL（icon，字符串或对象形式归一化后）
+    icon_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     answer: Mapped[Answer] = relationship("Answer", back_populates="citations")
 
 
@@ -704,6 +718,24 @@ class AnswerBrandResult(BaseModel):
         JSON_VALUE, default=dict, server_default=text("'{}'"), nullable=False
     )
     answer: Mapped[Answer] = relationship("Answer", back_populates="brand_results")
+
+
+# 回答推理过程：存储 provider 返回的完整推理内容，独立于 geo_answer 主表。
+class AnswerReasoning(BaseModel):
+    __tablename__ = "geo_answer_reasoning"
+    __table_args__ = (
+        UniqueConstraint("answer_id", name="uq_geo_answer_reasoning_answer"),
+    )
+
+    answer_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_answer.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    provider_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reasoning_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reasoning_content: Mapped[str] = mapped_column(Text, nullable=False)
+    answer: Mapped[Answer] = relationship("Answer", back_populates="reasoning")
 
 
 # 监测计划：按 cron 表达式定时触发项目监测运行。

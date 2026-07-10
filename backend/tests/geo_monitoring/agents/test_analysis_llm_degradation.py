@@ -178,13 +178,13 @@ def _seed_run_with_many_answers(
 
 def test_unconfigured_agent_llm_client_returns_failure_without_network():
     client = UnconfiguredAgentLLMClient(missing_fields=("AGENT_LLM_API_KEY",))
-    from app.geo_monitoring.agents.schemas import SentimentOutput
+    from app.geo_monitoring.agents.schemas import RecommendationIntentOutput
 
     request = AgentLLMRequest(
-        template_key="classify_sentiment",
+        template_key="classify_recommendation",
         variables={"answer_text": "test", "platform_code": "qwen"},
-        output_schema=SentimentOutput,
-        agent_code="classify_sentiment",
+        output_schema=RecommendationIntentOutput,
+        agent_code="classify_recommendation",
         request_id="req-unconfigured",
     )
     import asyncio
@@ -332,9 +332,9 @@ def test_summarize_analysis_llm_failures_dedupes_platform_agent_codes():
     summary = summarize_analysis_llm_failures(
         {
             "qwen": [
-                "classify_sentiment",
-                "classify_sentiment",
                 "classify_recommendation",
+                "classify_recommendation",
+                "generate_insights",
             ]
         },
         [
@@ -345,7 +345,7 @@ def test_summarize_analysis_llm_failures_dedupes_platform_agent_codes():
         ],
     )
     assert summary["platform_failures"]["qwen"] == sorted(
-        {"classify_sentiment", "classify_recommendation"}
+        {"classify_recommendation", "generate_insights"}
     )
 
 

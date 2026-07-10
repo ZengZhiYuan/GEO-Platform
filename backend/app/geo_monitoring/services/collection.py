@@ -41,6 +41,7 @@ from app.geo_monitoring.models import (
     Answer,
     AnswerBrandResult,
     AnswerCitation,
+    AnswerReasoning,
     Brand,
     BrandAlias,
     MonitorRun,
@@ -677,6 +678,7 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
         from app.geo_monitoring.services.provider_batches import (
             ProviderBatchItem,
             build_submit_indexes,
+            ensure_provider_batch_rectangular,
             map_subtasks_to_items,
             refresh_batch_counters,
         )
@@ -693,6 +695,9 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
         try:
             if not batch.provider_task_id:
                 prompts, platforms, item_indexes = build_submit_indexes(items)
+                # 提交前防御：items 必须构成完整 prompt×platform 矩形，
+                # 否则 provider 按 prompts×platforms 展开的 subTaskList 会与本地数量不一致
+                ensure_provider_batch_rectangular(items)
                 from app.geo_monitoring.adapters.molizhishu import (
                     extract_molizhishu_subtask_list,
                     submit_molizhishu_shared_batch,
@@ -755,6 +760,12 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
                 batch.raw_submit_json = submit_data
                 db.flush()
 
+            # 补偿：submit 已在第三方创建任务。若期间 run 被停止监测软删除，stop-monitoring
+            # 收集不到刚拿到（尚未提交）的 taskId，这里用 batch.provider_task_id 调度 stop 兜底，
+            # 避免第三方任务无人停止 / 继续计费；run 已软删除则立即退出，不再回写本地数据。
+            if _refresh_run_or_compensate_provider_stop(db, batch) is None:
+                return ProviderBatchExecutionResult()
+
             from app.geo_monitoring.adapters.molizhishu import (
                 extract_molizhishu_task_status_payload,
                 get_molizhishu_task_status,
@@ -808,6 +819,11 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
                     db.commit()
                     _after_task_terminal(db, run.id)
                     return ProviderBatchExecutionResult()
+
+            # 并发软删除防御（停止监测）：外部状态查询返回后再次校验 run；若已软删除，
+            # 用 batch.provider_task_id 补偿调度 stop 并退出，避免回写本地数据 / 第三方无人停止。
+            if _refresh_run_or_compensate_provider_stop(db, batch) is None:
+                return ProviderBatchExecutionResult()
 
             pending_any = False
             subtask_snapshots: list[dict[str, Any]] = []
@@ -913,7 +929,11 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
 
             if pending_any:
                 if poll_count >= settings.COLLECTION_MOLIZHISHU_MAX_POLLS:
-                    _fail_pending_provider_batch_tasks(db, batch, tasks)
+                    # 轮询上限触发 final sweep：先对每个仍未终态的 subtask 做最后一次
+                    # result 查询，已完成的回填为 success，仍 pending 的才标 failed(pending)。
+                    await _final_sweep_pending_subtasks(
+                        db, runtime, batch, tasks, items, api_key=api_key
+                    )
                     refresh_batch_counters(db, batch)
                     batch.completed_at = now_store()
                     db.commit()
@@ -1135,24 +1155,102 @@ def _increment_provider_batch_poll_count(batch: ProviderBatch) -> int:
     return _record_provider_batch_poll(batch)
 
 
-def _fail_pending_provider_batch_tasks(
+def _mark_task_poll_limit_exceeded(db: Session, task: QueryTask, now: datetime) -> None:
+    """单个 subtask 轮询上限仍 pending：标 failed(pending)。
+
+    保留 error_code=pending 与 'batch poll limit exceeded' 语义，便于第三方结果晚到
+    时（callback/repair）按该特征恢复为 success（见 _is_poll_limit_failed_task）。
+    """
+    _sync_molizhishu_provider_fields_from_request_json(task)
+    _mark_task_failed(
+        db,
+        task,
+        now,
+        error_code=ErrorCategory.PENDING.value,
+        error_message="molizhishu batch poll limit exceeded",
+    )
+
+
+async def _final_sweep_pending_subtasks(
     db: Session,
+    runtime: CollectionRuntime,
     batch: ProviderBatch,
     tasks: list[QueryTask],
+    items: list,
+    *,
+    api_key: str,
 ) -> None:
+    """达到 COLLECTION_MOLIZHISHU_MAX_POLLS 时，对仍未终态的 subtask 做最后一次 result 查询。
+
+    - result 已有 answerContent → 复用主轮询的归一化与幂等写入回填 Answer/引用/品牌匹配，
+      QueryTask 标 success；
+    - 仍 pending/assigned/processing → 标 failed(pending)，error_message 保持
+      'molizhishu batch poll limit exceeded'，供晚到结果恢复识别；
+    - result 显式失败（failed/error/stopped）→ 按该错误标 failed。
+
+    复用 _write_platform_answer_to_session 的幂等保护：重复 sweep 不重复写 Answer。
+    """
     now = now_store()
+    swept_any = False
     for task in tasks:
         if task.status in TERMINAL_TASK_STATUSES:
             continue
-        _sync_molizhishu_provider_fields_from_request_json(task)
-        _mark_task_failed(
-            db,
-            task,
-            now,
-            error_code=ErrorCategory.PENDING.value,
-            error_message="molizhishu batch poll limit exceeded",
+        swept_any = True
+        snapshot = _build_snapshot_for_task(db, runtime, task)
+        item = next(
+            (entry for entry in items if entry.query_task_id == task.id),
+            None,
         )
-    batch.error_message = "molizhishu batch poll limit exceeded"
+        if snapshot is None or item is None:
+            _mark_task_poll_limit_exceeded(db, task, now)
+            continue
+        try:
+            platform_answer = await _fetch_molizhishu_subtask_answer(
+                runtime,
+                snapshot=snapshot,
+                item=item,
+                provider_task_id=batch.provider_task_id or "",
+                api_key=api_key,
+            )
+            _write_platform_answer_to_session(
+                db,
+                snapshot,
+                platform_answer,
+                require_running=False,
+            )
+        except MolizhishuPendingError as exc:
+            request_json = dict(task.request_json or {})
+            request_json.update(exc.pending_metadata)
+            task.request_json = request_json
+            _sync_molizhishu_provider_fields_from_request_json(
+                task, metadata=exc.pending_metadata
+            )
+            _mark_task_poll_limit_exceeded(db, task, now)
+        except AdapterError as exc:
+            pending_metadata = getattr(exc, "pending_metadata", None)
+            if isinstance(pending_metadata, dict):
+                request_json = dict(task.request_json or {})
+                request_json.update(pending_metadata)
+                task.request_json = request_json
+            _sync_molizhishu_provider_fields_from_request_json(
+                task,
+                metadata=(
+                    pending_metadata
+                    if isinstance(pending_metadata, dict)
+                    else None
+                ),
+            )
+            _mark_task_failed(
+                db,
+                task,
+                now,
+                error_code=exc.category.value,
+                error_message=exc.sanitized_message(),
+                provider_error_message=getattr(exc, "provider_error_message", None),
+            )
+    # 仅当确实扫到了未终态 subtask 时才落 poll-limit 批级错误（保留原语义用于恢复识别）
+    if swept_any:
+        batch.error_message = "molizhishu batch poll limit exceeded"
 
 
 def _mark_provider_batch_cancelled(db: Session, batch: ProviderBatch) -> None:
@@ -1445,8 +1543,23 @@ def _write_platform_answer_to_session(
     """在同一 session 内写入答案；返回 True 表示新写入，False 表示重复或跳过。"""
     now = now_store()
     normalized_text = normalize_answer_text(platform_answer.text)
-    task = db.get(QueryTask, snapshot.task_id)
+    # 并发软删除防御（如停止监测）：用带 is_deleted 过滤的查询而不是 db.get 的身份映射
+    # 缓存对象，确保看到其它会话已提交的软删除，避免在已软删除 run / task 下回写新答案。
+    task = db.execute(
+        select(QueryTask).where(
+            QueryTask.id == snapshot.task_id,
+            QueryTask.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
     if task is None:
+        return False
+    run_active = db.execute(
+        select(MonitorRun.id).where(
+            MonitorRun.id == task.run_id,
+            MonitorRun.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+    if run_active is None:
         return False
     if require_running and task.status != "running":
         return False
@@ -1480,6 +1593,8 @@ def _write_platform_answer_to_session(
         total_tokens=int(platform_answer.usage.get("total_tokens") or 0),
         latency_ms=platform_answer.latency_ms,
         raw_response_json=platform_answer.raw_response,
+        page_screenshot_url=platform_answer.page_screenshot_url,
+        provider_sentiment=platform_answer.provider_sentiment,
         collected_at=now,
     )
     answer_repo.add(db, answer)
@@ -1497,6 +1612,8 @@ def _write_platform_answer_to_session(
                 domain=extract_domain(normalized_url),
                 source_type=citation.get("source_type"),
                 quoted_text=citation.get("quoted_text") or citation.get("snippet"),
+                site_name=citation.get("site_name"),
+                icon_url=citation.get("icon_url"),
             ),
         )
 
@@ -1504,7 +1621,15 @@ def _write_platform_answer_to_session(
     provider_brand_context = build_provider_brand_context(
         _extract_molizhishu_result_payload(platform_answer)
     )
+    brand_type_by_id = {brand.id: brand.brand_type for brand in brands}
+    provider_sentiment = platform_answer.provider_sentiment
     for match in match_brands_in_text(normalized_text, brands, aliases_by_brand):
+        # provider sentiment 仅写入目标品牌，避免把目标品牌 sentiment 复制给竞品
+        brand_sentiment = (
+            provider_sentiment
+            if provider_sentiment and brand_type_by_id.get(match.brand_id) == "target"
+            else None
+        )
         answer_repo.add_brand_result(
             db,
             AnswerBrandResult(
@@ -1513,10 +1638,23 @@ def _write_platform_answer_to_session(
                 is_mentioned=match.is_mentioned,
                 mention_count=match.mention_count,
                 first_position=match.first_position,
+                sentiment=brand_sentiment,
                 context_json=merge_brand_context_with_provider(
                     match.context_json,
                     provider_brand_context,
                 ),
+            ),
+        )
+
+    # 完整推理内容落库到独立表（仅新答案分支，受 answer_id 唯一约束保护避免重复）
+    if platform_answer.reasoning_content:
+        answer_repo.add_reasoning(
+            db,
+            AnswerReasoning(
+                answer_id=answer.id,
+                provider_name=snapshot.collection_source,
+                reasoning_summary=platform_answer.reasoning_summary,
+                reasoning_content=platform_answer.reasoning_content,
             ),
         )
 
@@ -1986,6 +2124,52 @@ def _dispatch_molizhishu_batch_callback(
     return _aggregate_molizhishu_callback_outcomes(outcomes)
 
 
+def _task_provider_subtask_id(task: QueryTask) -> str | None:
+    """读取任务的 provider subtask id（优先结构化字段，回退 request_json）。"""
+    sub = task.provider_subtask_id
+    if isinstance(sub, str) and sub.strip():
+        return sub.strip()
+    request_json = task.request_json or {}
+    fallback = request_json.get("molizhishu_subtask_id")
+    if isinstance(fallback, str) and fallback.strip():
+        return fallback.strip()
+    return None
+
+
+def _is_poll_limit_failed_task(task: QueryTask, provider_subtask_id: str) -> bool:
+    """任务是否为「轮询上限误判 failed、可由晚到结果恢复」的目标。
+
+    判据：status==failed、error_code==pending、error_message 含 'batch poll limit
+    exceeded'、且 provider_subtask_id 与命中的子任务一致。满足时晚到结果（callback/
+    repair）可将其恢复为 success 并回填 Answer。
+    """
+    if task.status != "failed":
+        return False
+    if task.error_code != ErrorCategory.PENDING.value:
+        return False
+    if "batch poll limit exceeded" not in (task.error_message or ""):
+        return False
+    return _task_provider_subtask_id(task) == provider_subtask_id
+
+
+def _reset_task_for_late_result_recovery(task: QueryTask) -> None:
+    """把因轮询上限误判 failed 的任务重置为可重新写入答案的状态。
+
+    清理 pending/failed 错误字段并回到 running，使幂等写入 ``_write_platform_answer_to_session``
+    能正常落 Answer 并标 success；调用方负责后续 refresh_run_aggregation 与按需重算触发。
+    """
+    now = now_store()
+    task.status = "running"
+    task.error_code = None
+    task.error_message = None
+    task.last_error_code = None
+    task.last_error_message = None
+    task.completed_at = None
+    task.finished_at = None
+    if task.started_at is None:
+        task.started_at = now
+
+
 def _handle_molizhishu_single_subtask_callback(
     db: Session,
     payload: dict[str, Any],
@@ -2028,6 +2212,22 @@ def _handle_molizhishu_single_subtask_callback(
     ).scalar_one_or_none()
     if locked_task is None:
         return MolizhishuCallbackResult(outcome="task_not_found")
+
+    # run 已软删除（如停止监测后）：late callback 仅记录，不恢复任务、不写答案、
+    # 不触发 run 聚合与分析入队。assigned 子任务可能仍在第三方完成并计费，但本地流程不再推进。
+    callback_run = db.get(MonitorRun, locked_task.run_id)
+    if callback_run is None or callback_run.is_deleted:
+        logger.info(
+            "molizhishu callback ignored run soft-deleted run_id=%s task_id=%s subtask_id=%s",
+            locked_task.run_id,
+            provider_task_id,
+            provider_subtask_id,
+        )
+        return MolizhishuCallbackResult(
+            outcome="ignored",
+            task_id=locked_task.id,
+            message="run soft deleted",
+        )
 
     if answer_repo.get_by_task_id(db, locked_task.id) is not None:
         was_success = locked_task.status == "success"
@@ -2146,6 +2346,16 @@ def _handle_molizhishu_single_subtask_callback(
     locked_task.provider_task_id = provider_task_id
     locked_task.provider_subtask_id = provider_subtask_id
 
+    # 晚到结果恢复：若任务因轮询上限被误判 failed（且 subtask 匹配），先记录恢复前的
+    # run 状态，再把任务重置为可写入状态，交由下方幂等写入回填 Answer 并标 success。
+    pre_recovery_run = db.get(MonitorRun, snapshot.run_id)
+    pre_recovery_status = pre_recovery_run.status if pre_recovery_run else None
+    recovered_from_poll_limit = _is_poll_limit_failed_task(
+        locked_task, provider_subtask_id
+    )
+    if recovered_from_poll_limit:
+        _reset_task_for_late_result_recovery(locked_task)
+
     try:
         created = _write_platform_answer_to_session(
             db,
@@ -2172,6 +2382,16 @@ def _handle_molizhishu_single_subtask_callback(
 
     _refresh_provider_batch_after_task(db, locked_task)
     _after_task_terminal(db, snapshot.run_id)
+    # 仅当恢复前 run 早已终态（首次过渡不会再触发分析）时，才 force 重算刷新洞察；
+    # run 仍在采集中时由上方 _after_task_terminal 的自然终态过渡负责入队分析。
+    if recovered_from_poll_limit:
+        from app.geo_monitoring.services.runs import (
+            RUN_TERMINAL_STATUSES,
+            retrigger_run_analysis_after_recovery,
+        )
+
+        if pre_recovery_status in RUN_TERMINAL_STATUSES:
+            retrigger_run_analysis_after_recovery(db, snapshot.run_id)
     outcome = "processed" if created else "duplicate"
     logger.info(
         "molizhishu callback %s task_id=%s subtask_id=%s query_task_id=%s",
@@ -2323,6 +2543,76 @@ def collect_molizhishu_provider_stop_targets(
         normalized_task_id = task_id.strip()
         task_subtasks.setdefault(normalized_task_id, []).append(subtask_id)
     return task_subtasks
+
+
+def collect_molizhishu_run_stop_targets(
+    db: Session, run_id: int
+) -> dict[str, list[str | None]]:
+    """收集停止监测需要 provider stop 的唯一 taskId。
+
+    优先覆盖 ``ProviderBatch.provider_task_id``（生产批量提交的主任务），同时兼容
+    ``QueryTask.provider_task_id``；按 taskId 去重，同一 taskId 后续只 stop 一次
+    （由 ``_stop_molizhishu_provider_tasks_async`` 的 dict 天然保证）。
+    仅读 DB，不在事务内做外部 HTTP。
+    """
+    from app.geo_monitoring.repositories import runs as run_repo
+
+    run = run_repo.get_by_id(db, run_id)
+    if run is None or run.collection_source != "molizhishu":
+        return {}
+
+    task_subtasks: dict[str, list[str | None]] = {}
+
+    # 1) ProviderBatch.provider_task_id（非终态批，批量提交的主任务）
+    batch_rows = db.execute(
+        select(ProviderBatch.provider_task_id).where(
+            ProviderBatch.run_id == run_id,
+            ProviderBatch.provider_name == "molizhishu",
+            ProviderBatch.provider_task_id.isnot(None),
+            ProviderBatch.status.notin_(TERMINAL_BATCH_STATUSES),
+            ProviderBatch.is_deleted.is_(False),
+        )
+    ).all()
+    for (task_id,) in batch_rows:
+        if isinstance(task_id, str) and task_id.strip():
+            task_subtasks.setdefault(task_id.strip(), [])
+
+    # 2) QueryTask.provider_task_id（非终态任务，与 cancel 同口径）
+    task_rows = db.execute(
+        select(QueryTask.provider_task_id, QueryTask.provider_subtask_id).where(
+            QueryTask.run_id == run_id,
+            QueryTask.status.in_(CLAIMABLE_TASK_STATUSES),
+            QueryTask.provider_task_id.isnot(None),
+            QueryTask.is_deleted.is_(False),
+        )
+    ).all()
+    for task_id, subtask_id in task_rows:
+        if isinstance(task_id, str) and task_id.strip():
+            task_subtasks.setdefault(task_id.strip(), []).append(subtask_id)
+
+    return task_subtasks
+
+
+def _refresh_run_or_compensate_provider_stop(
+    db: Session, batch: ProviderBatch
+) -> MonitorRun | None:
+    """重新查询 run 是否仍未软删除；若已被停止监测软删除，用 ``batch.provider_task_id``
+    补偿调度一次 provider stop，避免第三方任务无人停止 / 继续计费。
+
+    覆盖 ``execute_provider_batch`` 的窄窗口：submit 已在第三方创建任务、但
+    ``provider_task_id`` 尚未提交，``stop_monitoring`` 收集不到该 taskId（READ COMMITTED
+    下看不到未提交数据）。此处用内存中的 taskId 直接调度 stop 兜底。返回活跃 run；
+    返回 None 表示 run 已软删除（调用方应立即退出，不再回写本地数据）。
+    """
+    run = db.execute(
+        select(MonitorRun).where(
+            MonitorRun.id == batch.run_id,
+            MonitorRun.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+    if run is None and batch.provider_task_id:
+        schedule_molizhishu_provider_stop(batch.run_id, {batch.provider_task_id: []})
+    return run
 
 
 def stop_molizhishu_provider_tasks(

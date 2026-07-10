@@ -17,7 +17,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import markdown as _markdown
+import nh3
 from jinja2 import Environment, FileSystemLoader, select_autoescape
+from markupsafe import Markup
 
 from app.geo_monitoring.reports.report_model import Heatmap, ReportDocument
 from app.geo_monitoring.reports.template_builder import build_structured_report
@@ -38,7 +41,40 @@ def heatmap_cell(heatmap: Heatmap, row: str, col: str) -> dict[str, Any] | None:
     return heatmap.values.get((row, col))
 
 
+# 原始回答 Markdown -> HTML 的白名单净化配置：剥离 script / 内联事件 / javascript: 等。
+_MD_EXTENSIONS = ["fenced_code", "tables", "nl2br", "sane_lists"]
+_MD_ALLOWED_TAGS = {
+    "h1", "h2", "h3", "h4", "h5", "h6",
+    "p", "br", "hr",
+    "strong", "em", "b", "i", "del", "sup", "sub", "span",
+    "ul", "ol", "li",
+    "a", "code", "pre",
+    "blockquote",
+    "table", "thead", "tbody", "tr", "th", "td",
+}
+_MD_ALLOWED_ATTRS = {"a": {"href", "title"}}
+
+
+def render_markdown(text: Any) -> Markup:
+    """把原始回答的 Markdown 渲染成 HTML 并经 nh3 白名单净化，返回安全 Markup。
+
+    Jinja 自动转义开启时，普通字符串会被二次转义；这里返回 Markup 表示已安全，
+    模板直接 ``{{ raw_text|render_markdown }}`` 即可，无需再 ``|safe``。
+    """
+    if not text:
+        return Markup("")
+    html = _markdown.markdown(str(text), extensions=_MD_EXTENSIONS)
+    cleaned = nh3.clean(
+        html,
+        tags=_MD_ALLOWED_TAGS,
+        attributes=_MD_ALLOWED_ATTRS,
+        url_schemes={"https", "http", "mailto"},
+    )
+    return Markup(cleaned)
+
+
 _structured_jinja_env.globals["heatmap_cell"] = heatmap_cell
+_structured_jinja_env.filters["render_markdown"] = render_markdown
 
 
 # 渲染结构化 ReportDocument 为 HTML 字符串。

@@ -178,6 +178,7 @@ def test_molizhishu_reuses_existing_task_and_subtask_without_resubmitting():
             "quoted_text": "摘要",
             "source_type": "web",
             "site_name": "Example",
+            "icon_url": None,
         }
     ]
 
@@ -239,8 +240,289 @@ def test_molizhishu_uses_reference_list_when_citation_list_empty():
             "quoted_text": "参考摘要",
             "source_type": "web",
             "site_name": "RefSite",
+            "icon_url": None,
         }
     ]
+
+
+def _completed_result_with_extras_payload() -> dict:
+    return {
+        "success": True,
+        "code": 200,
+        "message": "ok",
+        "data": {
+            "status": "completed",
+            "answerContent": "推荐目标品牌。",
+            "pageScreenshot": "https://cdn.example.com/shot.png",
+            "sentiment": "positive",
+            "citationList": [
+                {
+                    "url": "https://example.com/a",
+                    "title": "引用标题",
+                    "snippet": "摘要",
+                    "siteName": "Example",
+                    "icon": "https://cdn.example.com/icon.png",
+                }
+            ],
+        },
+    }
+
+
+@respx.mock
+def test_molizhishu_maps_page_screenshot_sentiment_and_citation_icon():
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=_completed_result_with_extras_payload())
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.page_screenshot_url == "https://cdn.example.com/shot.png"
+    assert answer.provider_sentiment == "positive"
+    assert answer.citations[0]["site_name"] == "Example"
+    assert answer.citations[0]["icon_url"] == "https://cdn.example.com/icon.png"
+    # 完整 provider 结果仍保留在 raw_response，不作为结构字段唯一来源
+    assert answer.raw_response["result"]["data"]["pageScreenshot"] == (
+        "https://cdn.example.com/shot.png"
+    )
+    assert answer.raw_response["result"]["data"]["sentiment"] == "positive"
+
+
+def _completed_result_with_reasoning_payload(
+    *,
+    reasoning_summary: Any = "先比较各品牌口碑，再给出推荐。",
+    reasoning_content: Any = "逐步推理内容。" * 5000,  # 远超 20000 字符截断阈值
+) -> dict:
+    return {
+        "success": True,
+        "code": 200,
+        "message": "ok",
+        "data": {
+            "status": "completed",
+            "answerContent": "推荐目标品牌。",
+            "reasoningProcess": {
+                "summary": reasoning_summary,
+                "content": reasoning_content,
+            },
+        },
+    }
+
+
+@respx.mock
+def test_molizhishu_maps_reasoning_summary_and_full_content():
+    content = "逐步推理内容。" * 5000
+    payload = _completed_result_with_reasoning_payload(
+        reasoning_summary="先比较各品牌口碑，再给出推荐。",
+        reasoning_content=content,
+    )
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.reasoning_summary == "先比较各品牌口碑，再给出推荐。"
+    # reasoning_content 必须完整保留，不截断
+    assert answer.reasoning_content == content
+    assert len(answer.reasoning_content) > 20_000
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("content", ""),
+        ("content", "   "),
+        ("content", None),
+        ("content", 12345),
+        ("content", ["not", "a", "string"]),
+    ],
+)
+@respx.mock
+def test_molizhishu_invalid_reasoning_content_maps_to_none(field: str, value: Any):
+    payload = _completed_result_with_reasoning_payload(reasoning_content=value)
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.reasoning_content is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "   ", None, 12345, ["not", "a", "string"]],
+)
+@respx.mock
+def test_molizhishu_invalid_reasoning_summary_maps_to_none(value: Any):
+    content = "有效推理内容。"
+    payload = _completed_result_with_reasoning_payload(
+        reasoning_summary=value,
+        reasoning_content=content,
+    )
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    # summary 无效时为 None，但 content 仍正常提取
+    assert answer.reasoning_summary is None
+    assert answer.reasoning_content == content
+
+
+@respx.mock
+def test_molizhishu_missing_reasoning_process_maps_to_none():
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=_completed_result_payload())
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.reasoning_summary is None
+    assert answer.reasoning_content is None
+
+
+@pytest.mark.parametrize("sentiment", ["positive", "negative", "neutral"])
+@respx.mock
+def test_molizhishu_maps_valid_provider_sentiment(sentiment: str):
+    payload = _completed_result_with_extras_payload()
+    payload["data"]["sentiment"] = sentiment
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.provider_sentiment == sentiment
+
+
+@respx.mock
+def test_molizhishu_invalid_sentiment_not_mapped_but_raw_retained():
+    payload = _completed_result_with_extras_payload()
+    payload["data"]["sentiment"] = "unknown"
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    # 非法 sentiment 不落入结构字段
+    assert answer.provider_sentiment is None
+    # 但完整 provider 结果仍保留
+    assert answer.raw_response["result"]["data"]["sentiment"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    "icon_field,icon_value,expected_url",
+    [
+        ("url", "https://cdn.example.com/ref-icon.png", "https://cdn.example.com/ref-icon.png"),
+        ("src", "https://cdn.example.com/ref-icon-src.png", "https://cdn.example.com/ref-icon-src.png"),
+        ("href", "https://cdn.example.com/ref-icon-href.png", "https://cdn.example.com/ref-icon-href.png"),
+        ("raw", "https://cdn.example.com/ref-icon-raw.png", "https://cdn.example.com/ref-icon-raw.png"),
+    ],
+)
+@respx.mock
+def test_molizhishu_reference_list_icon_object_maps_to_icon_url(
+    icon_field: str, icon_value: str, expected_url: str
+):
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "status": "completed",
+                    "answerContent": "有引用",
+                    "citationList": [],
+                    "referenceList": [
+                        {
+                            "url": "https://example.com/ref",
+                            "title": "参考标题",
+                            "summary": "参考摘要",
+                            "site": "RefSite",
+                            "icon": {icon_field: icon_value, "debug": "leak"},
+                        }
+                    ],
+                },
+            },
+        )
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.citations == [
+        {
+            "url": "https://example.com/ref",
+            "title": "参考标题",
+            "snippet": "参考摘要",
+            "quoted_text": "参考摘要",
+            "source_type": "web",
+            "site_name": "RefSite",
+            "icon_url": expected_url,
+        }
+    ]
+
+
+@respx.mock
+def test_molizhishu_reference_list_unrecognized_icon_ignored():
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "status": "completed",
+                    "answerContent": "有引用",
+                    "citationList": [],
+                    "referenceList": [
+                        {
+                            "url": "https://example.com/ref",
+                            "title": "参考标题",
+                            "summary": "参考摘要",
+                            "site": "RefSite",
+                            "icon": 12345,
+                        }
+                    ],
+                },
+            },
+        )
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.citations[0]["site_name"] == "RefSite"
+    assert answer.citations[0]["icon_url"] is None
 
 
 @respx.mock
@@ -521,6 +803,29 @@ def test_molizhishu_stop_task_calls_put_endpoint():
     assert stop_route.called
     request = stop_route.calls[0].request
     assert request.headers["Authorization"] == "Bearer molizhishu-token"
+
+
+@respx.mock
+def test_molizhishu_stop_task_sanitizes_error_without_leaking_token():
+    # 第三方「任务已结束，不能停止」等失败包络必须抛 AdapterError 且不泄露 token
+    respx.put(f"{BASE_URL}/task/task-mlz-1/stop").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": False,
+                "code": 500,
+                "message": "任务已结束，不能停止",
+            },
+        )
+    )
+
+    with pytest.raises(AdapterError) as exc_info:
+        asyncio.run(_adapter().stop_task("task-mlz-1", credential=_credential()))
+
+    sanitized = exc_info.value.sanitized_message()
+    assert "任务已结束，不能停止" in sanitized
+    assert "molizhishu-token" not in sanitized
+    assert "molizhishu-token" not in str(exc_info.value)
 
 
 @respx.mock

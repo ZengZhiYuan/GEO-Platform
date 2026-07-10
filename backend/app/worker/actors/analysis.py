@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -12,6 +13,7 @@ import dramatiq
 
 from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
+from app.core.timezone import now_store, to_store
 from app.geo_monitoring.models import MonitorRun, QueryTask
 from app.geo_monitoring.services.analysis import (
     begin_run_analysis,
@@ -49,8 +51,22 @@ def _open_session() -> Session:
 
 
 # 采集全部结束后幂等地将运行分析任务入队。
-def maybe_enqueue_run_analysis(run_id: int, *, db: Session | None = None) -> bool:
-    """采集进入终态后自动入队一次分析（幂等）。"""
+def maybe_enqueue_run_analysis(
+    run_id: int, *, db: Session | None = None, force: bool = False
+) -> bool:
+    """采集进入终态后自动入队一次分析（幂等；stale 可自动重试）。
+
+    - 终态且仍有 pending/queued/running QueryTask：不入队（采集未真正结束）。
+    - 终态且有效答案为 0：直接标记 analysis_status=skipped，不入队。
+    - analysis_status=skipped：首次入队。
+    - analysis_status=running 且超过 stale 阈值：重置为 pending 重新入队（受最大
+      自动重试次数限制；超限则收尾为 failed，避免永久卡死）。
+    - analysis_status=running 且未 stale：不重复入队。
+    - analysis_status=pending/failed/completed/partial_success：默认不重复入队；
+      force=True（如晚到结果回填后重算、或手工强制重跑）时重新入队。
+    """
+    from app.core.config import get_settings
+
     owns_session = db is None
     if owns_session:
         db = _open_session()
@@ -80,8 +96,41 @@ def maybe_enqueue_run_analysis(run_id: int, *, db: Session | None = None) -> boo
         if in_progress > 0:
             return False
 
-        if run.analysis_status != "skipped":
+        # 无有效答案：直接 skipped，不浪费一次 LLM 分析
+        if int(run.valid_answer_count or 0) == 0:
+            if run.analysis_status != "skipped":
+                run.analysis_status = "skipped"
+                result_json = dict(run.result_json or {})
+                result_json["skip_reason"] = "no_valid_answers"
+                run.result_json = result_json
+                db.commit()
             return False
+
+        settings = get_settings()
+        analysis_status = run.analysis_status
+
+        if analysis_status == "running":
+            if _is_analysis_stale(run, settings.ANALYSIS_STALE_SECONDS):
+                retries = _analysis_auto_retries(run)
+                if retries >= settings.ANALYSIS_MAX_AUTO_RETRIES:
+                    record_run_analysis_error(
+                        db,
+                        run,
+                        "analysis timed out (stale running), "
+                        "max auto retries exceeded",
+                        status="failed",
+                    )
+                    return False
+                _bump_auto_retry(run)
+            elif not force:
+                return False  # 正常 running，不重复入队
+            # force 命中 running（罕见）：落入下面的统一入队
+        elif analysis_status == "skipped":
+            pass  # 首次入队
+        else:
+            # pending（已排队）/ failed / completed / partial_success：默认不重复入队
+            if not force:
+                return False
 
         run.analysis_status = "pending"
         db.commit()
@@ -93,8 +142,48 @@ def maybe_enqueue_run_analysis(run_id: int, *, db: Session | None = None) -> boo
             db.close()
 
 
+# 读取 result_json.analysis_runtime.started_at；缺失视为 stale（异常可恢复状态）
+def _analysis_started_at(run: MonitorRun) -> datetime | None:
+    runtime = (run.result_json or {}).get("analysis_runtime") or {}
+    started_raw = runtime.get("started_at")
+    if not started_raw:
+        return None
+    try:
+        # to_store 把可能的 aware 时间归一化为 store naive，与 now_store() 同体系，
+        # 避免 naive - aware 触发 TypeError
+        return to_store(datetime.fromisoformat(str(started_raw)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _analysis_auto_retries(run: MonitorRun) -> int:
+    runtime = (run.result_json or {}).get("analysis_runtime") or {}
+    return int(runtime.get("auto_retry_count") or 0)
+
+
+def _is_analysis_stale(run: MonitorRun, stale_seconds: int) -> bool:
+    # 注意：stale 判断仅在 maybe_enqueue_run_analysis 被调用时执行，触发方为
+    # on_query_task_terminal、手工重跑或调度分支的周期扫描。采集已全部终态且
+    # 无后续 QueryTask 事件时不会自动触发，需调度分支（feat/geo-scheduler-runflow）
+    # 周期扫描 analysis_status=running 的终态 run 作为最终兜底。
+    started = _analysis_started_at(run)
+    if started is None:
+        return True
+    return now_store() - started >= timedelta(seconds=stale_seconds)
+
+
+# 自动重试计数 +1 并写回 result_json.analysis_runtime
+def _bump_auto_retry(run: MonitorRun) -> None:
+    result_json = dict(run.result_json or {})
+    runtime = dict(result_json.get("analysis_runtime") or {})
+    runtime["auto_retry_count"] = int(runtime.get("auto_retry_count") or 0) + 1
+    runtime["last_auto_retry_at"] = now_store().isoformat()
+    result_json["analysis_runtime"] = runtime
+    run.result_json = result_json
+
+
 # 消费分析队列消息，执行 LangGraph 语义分析并更新状态。
-@dramatiq.actor(queue_name="analysis", max_retries=0)
+@dramatiq.actor(queue_name="analysis", max_retries=0, time_limit=3600000)
 def analyze_run(run_id: int) -> None:
     """消费 run_id 消息，执行 LangGraph 分析。"""
     db = _open_session()

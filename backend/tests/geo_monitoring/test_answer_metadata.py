@@ -136,6 +136,7 @@ def test_build_raw_response_safe_molizhishu_whitelists_safe_fields():
                         "url": "https://example.com/a",
                         "siteName": "Example",
                         "snippet": "不应暴露",
+                        "icon": "https://cdn.example.com/cite-icon.png",
                     }
                 ],
                 "referenceList": [
@@ -144,6 +145,7 @@ def test_build_raw_response_safe_molizhishu_whitelists_safe_fields():
                         "url": "https://example.com/ref",
                         "site": "RefSite",
                         "summary": "参考摘要",
+                        "icon": "https://cdn.example.com/ref-icon.png",
                     }
                 ],
                 "reasoningProcess": {"content": "逐步分析用户需求。"},
@@ -166,6 +168,7 @@ def test_build_raw_response_safe_molizhishu_whitelists_safe_fields():
             "title": "引用标题",
             "url": "https://example.com/a",
             "site": "Example",
+            "icon": "https://cdn.example.com/cite-icon.png",
         }
     ]
     assert safe["referenceList"] == [
@@ -174,17 +177,44 @@ def test_build_raw_response_safe_molizhishu_whitelists_safe_fields():
             "url": "https://example.com/ref",
             "site": "RefSite",
             "summary": "参考摘要",
+            "icon": "https://cdn.example.com/ref-icon.png",
         }
     ]
     assert safe["reasoningProcess"] == {"content": "逐步分析用户需求。"}
     assert safe["recommendedQuestions"] == ["问题 A", "问题 B"]
     assert safe["pageScreenshot"] == "https://cdn.example.com/shot.png"
     assert safe["amount"] == 1.25
+    assert safe["sentiment"] == "positive"
     assert "Authorization" not in safe
     assert "proxyIp" not in safe
     assert "secret-token" not in str(safe)
     assert "mentionPosition" not in safe
-    assert "sentiment" not in safe
+
+
+def test_build_raw_response_safe_molizhishu_skips_non_string_icon():
+    """白名单仅接受字符串 icon，对象型 icon 不整体透出，避免泄漏任意字段。"""
+    raw = {
+        "submit": {"data": {"taskId": "task-1"}},
+        "result": {
+            "data": {
+                "status": "completed",
+                "answerContent": "回答",
+                "citationList": [
+                    {
+                        "title": "引用标题",
+                        "url": "https://example.com/a",
+                        "icon": {"url": "https://cdn.example.com/icon.png", "debug": "leak"},
+                    }
+                ],
+            }
+        },
+    }
+    safe = build_raw_response_safe(raw)
+    assert safe is not None
+    assert safe["citationList"] == [
+        {"title": "引用标题", "url": "https://example.com/a"}
+    ]
+    assert "leak" not in str(safe)
 
 
 def test_extract_molizhishu_reasoning_process_and_recommended_questions():
