@@ -134,7 +134,7 @@ codegraph status
 涉及文件：
 
 - `docs/Cursor模力指数API替换Aidso开发任务书.md`
-- 可新增 `docs/molizhishu-collection-source-design.md`
+- 决策记录收敛在本任务书 §3.3；生产分支不再保留单独设计草稿
 
 实现要点：
 
@@ -160,7 +160,7 @@ backend\.venv\Scripts\alembic.exe -c backend\alembic.ini heads
 
 | 项 | 结果 |
 | --- | --- |
-| D1–D8 决策 | 已写入任务书 §3.3 与 `docs/molizhishu-collection-source-design.md` |
+| D1–D8 决策 | 已写入任务书 §3.3 |
 | Git 工作树 | 干净；分支 `feat/third-party-collector-api-adapter` |
 | 基线 pytest | `391 passed`，0 failed（2 warnings，非阻塞） |
 | Alembic head | `geo_monitoring_0010` |
