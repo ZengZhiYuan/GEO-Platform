@@ -141,8 +141,8 @@ def test_success_structured_output():
     assert isinstance(result.parsed, RecommendationIntentOutput)
     assert result.parsed.intent.value == "recommend"
     assert result.parsed.confidence == pytest.approx(0.92)
-    assert result.prompt_version == "1.0.0"
-    assert result.input_metadata["prompt_version"] == "1.0.0"
+    assert result.prompt_version == "1.1.0"
+    assert result.input_metadata["prompt_version"] == "1.1.0"
     assert result.input_metadata["agent_code"] == "classify_recommendation"
     assert result.input_metadata["template_key"] == "classify_recommendation"
     assert result.model == MODEL
@@ -211,7 +211,7 @@ def test_invalid_json_repair_still_fails():
     assert result.repair_attempted is True
     assert result.error_code == "parse_failed"
     assert result.raw_text is not None
-    assert result.prompt_version == "1.0.0"
+    assert result.prompt_version == "1.1.0"
     assert "parse" in result.error_message.lower() or "json" in result.error_message.lower()
 
 
