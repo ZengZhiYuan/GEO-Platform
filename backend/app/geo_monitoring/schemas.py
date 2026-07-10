@@ -922,6 +922,20 @@ class RunDetailRead(MonitorRunOut):
     progress_rate: Decimal = Decimal("0")
 
 
+class RunProgressOut(BaseModel):
+    """采集进度轻量出参：仅暴露状态与采集完成率，供前端轮询。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    status: str
+    collection_status: str
+    analysis_status: str
+    # 采集完成率 = 终态任务/总任务，与 GET /runs/{run_id} 详情 progress_rate 同口径；
+    # 由 service 计算后通过 model_copy(update=...) 写入，非直接映射 data_completeness_rate。
+    progress_rate: Decimal = Decimal("0")
+
+
 class QueryTaskOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

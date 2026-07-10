@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 from sqlalchemy import func, select
 
@@ -825,3 +827,63 @@ def test_run_creation_rolls_back_when_task_insert_fails(db, monkeypatch):
 
     after_runs = db.scalar(select(func.count()).select_from(MonitorRun))
     assert after_runs == before_runs
+
+
+def test_get_run_progress_reports_finished_over_total(
+    client, session_factory, project_id
+):
+    _active_prompt_setup(client, project_id, prompt_count=1)
+    _seed_platforms(session_factory)
+
+    run_id = client.post(
+        "/api/geo-monitoring/runs",
+        json={
+            "project_id": project_id,
+            "collection_source": "official",
+            "platform_codes": ["qwen"],
+        },
+    ).json()["data"]["id"]
+
+    # 写入确定性的任务终态计数，验证 progress_rate = 终态任务/总任务
+    # （与 GET /runs/{run_id} 详情 progress_rate 口径一致）：即使存在失败/取消任务，
+    # 采集一旦全部终态，进度即 1.0000，区别于 data_completeness_rate（有效答案完整率）。
+    with session_factory() as db:
+        run = db.get(MonitorRun, run_id)
+        run.status = "failed"
+        run.collection_status = "failed"
+        run.analysis_status = "skipped"
+        run.total_tasks = 6
+        run.succeeded_tasks = 3
+        run.failed_tasks = 2
+        run.cancelled_tasks = 1
+        run.data_completeness_rate = Decimal("0.5000")
+        db.commit()
+
+    response = client.get(f"/api/geo-monitoring/runs/{run_id}/progress")
+    body = response.json()
+
+    assert response.status_code == 200
+    assert body["code"] == 0
+    # 仅返回需求指定的 5 个字段
+    assert set(body["data"]) == {
+        "id",
+        "status",
+        "collection_status",
+        "analysis_status",
+        "progress_rate",
+    }
+    assert body["data"]["id"] == run_id
+    assert body["data"]["status"] == "failed"
+    assert body["data"]["collection_status"] == "failed"
+    assert body["data"]["analysis_status"] == "skipped"
+    # 终态 6/6 → 1.0000；与 data_completeness_rate 的 0.5000 明确区分
+    assert body["data"]["progress_rate"] == "1.0000"
+
+
+def test_get_run_progress_returns_404_when_run_missing(client):
+    response = client.get("/api/geo-monitoring/runs/999999/progress")
+    body = response.json()
+
+    assert response.status_code == 200
+    assert body["code"] == 40400
+    assert "不存在" in body["message"]
