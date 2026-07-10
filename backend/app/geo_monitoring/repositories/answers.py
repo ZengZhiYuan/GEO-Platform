@@ -54,6 +54,7 @@ def list_by_run_id(
     items = list(
         db.execute(
             select(Answer)
+            .options(selectinload(Answer.citations))
             .join(QueryTask, QueryTask.id == Answer.task_id)
             .where(*conditions)
             .order_by(Answer.id.desc())

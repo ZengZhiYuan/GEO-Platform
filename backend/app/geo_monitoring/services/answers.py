@@ -58,7 +58,6 @@ def build_answer_detail_read(db: Session, answer: Answer) -> AnswerDetailRead:
         reasoning_content=reasoning_content,
         search_keywords=metadata["search_keywords"],
         raw_response_safe=metadata["raw_response_safe"],
-        citations=answer.citations,
         brand_results=answer.brand_results,
     )
 

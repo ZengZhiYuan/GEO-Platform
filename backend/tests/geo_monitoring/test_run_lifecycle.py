@@ -8,6 +8,7 @@ from sqlalchemy import select
 from app.geo_monitoring.models import (
     AIPlatform,
     Answer,
+    AnswerCitation,
     MonitorProject,
     MonitorRun,
     Prompt,
@@ -633,13 +634,24 @@ def test_run_answers_and_answer_detail(client, session_factory, project_id, db):
 
     with session_factory() as session:
         task = session.get(QueryTask, task_ids[0])
+        answer = Answer(
+            task_id=task.id,
+            platform_code=task.platform_code,
+            prompt_id=task.prompt_id,
+            raw_text="  有效回答  ",
+            normalized_text="有效回答",
+        )
+        session.add(answer)
+        session.flush()
         session.add(
-            Answer(
-                task_id=task.id,
-                platform_code=task.platform_code,
-                prompt_id=task.prompt_id,
-                raw_text="  有效回答  ",
-                normalized_text="有效回答",
+            AnswerCitation(
+                answer_id=answer.id,
+                citation_no=1,
+                title="引用来源",
+                url="https://example.com/source",
+                domain="example.com",
+                source_type="web",
+                quoted_text="片段",
             )
         )
         session.commit()
@@ -652,6 +664,10 @@ def test_run_answers_and_answer_detail(client, session_factory, project_id, db):
     ).json()["data"]
 
     assert listed["total"] == 1
+    listed_citations = listed["items"][0]["citations"]
+    assert len(listed_citations) == 1
+    assert listed_citations[0]["url"] == "https://example.com/source"
+    assert listed_citations[0]["domain"] == "example.com"
     assert detail["normalized_text"] == "有效回答"
-    assert detail["citations"] == []
+    assert [c["url"] for c in detail["citations"]] == ["https://example.com/source"]
     assert detail["brand_results"] == []
