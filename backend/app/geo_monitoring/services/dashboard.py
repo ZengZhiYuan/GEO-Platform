@@ -29,7 +29,6 @@ from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.runs import get_run
 
 _OVERVIEW_RECENT_QUESTIONS_LIMIT = 5
-_OVERVIEW_COMPETITOR_PREVIEW_LIMIT = 5
 _OVERVIEW_SOURCE_PREVIEW_LIMIT = 5
 
 # 平台级目标品牌可见度在快照中写入 brand_visibility；brand_mention_rate 为历史/展示别名。
@@ -977,15 +976,13 @@ def _empty_competitor_preview() -> dict[str, Any]:
 
 def _competitor_preview_payload(
     competitor_data: dict[str, Any],
-    *,
-    limit: int,
 ) -> dict[str, Any]:
     boards = competitor_data.get("boards") or {}
     return {
         "boards": {
-            "mention_rate": list(boards.get("mention_rate") or [])[:limit],
-            "average_rank": list(boards.get("average_rank") or [])[:limit],
-            "mention_count": list(boards.get("mention_count") or [])[:limit],
+            "mention_rate": list(boards.get("mention_rate") or []),
+            "average_rank": list(boards.get("average_rank") or []),
+            "mention_count": list(boards.get("mention_count") or []),
         }
     }
 
@@ -1137,7 +1134,6 @@ def build_dashboard_overview(
         "platforms": platforms,
         "competitor_preview": _competitor_preview_payload(
             competitor_data,
-            limit=_OVERVIEW_COMPETITOR_PREVIEW_LIMIT,
         ),
         "source_preview": _source_preview_payload(source_data),
         "recent_questions": _recent_questions_preview_payload(conversation_data),
