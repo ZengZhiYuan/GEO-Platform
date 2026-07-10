@@ -747,4 +747,4 @@ geo_prompt_library ← 监测设置保存时可作为问题模板来源
 geo_project_draft ← 创建向导草稿，按 draft_key 读取/更新，不直接外键关联项目
 ```
 
-更完整的领域规则见仓库根目录 `AI应用监测_技术开发文档.md` 与 `backend/app/geo_monitoring/models.py`。
+更完整的领域规则见 `docs/API接口文档.md`、`docs/采集任务生命周期说明.md` 与 `backend/app/geo_monitoring/models.py`。
