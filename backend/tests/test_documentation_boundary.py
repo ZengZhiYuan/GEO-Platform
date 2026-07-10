@@ -92,11 +92,16 @@ def test_current_entrypoints_describe_production_scope():
     )
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
 
-    assert "生产 readiness 整改" in readme
-    assert "MVP V2 相关任务属于已完成历史归档" in readme
+    assert "生产发布准备与稳定性收口阶段" in readme
+    assert "geo_monitoring_0020" in readme
+    assert "/runs/{run_id}/progress" in readme
+    assert "/runs/{run_id}/stop-monitoring" in readme
+    assert "已删除的 MVP、接口缺口清单" in readme
     assert "/api/geo-monitoring" in readme
     assert "collection_source=molizhishu" in lifecycle
     assert "2026-07 生产上线版" in lifecycle
     assert "docs/superpowers/plans/2026-06-30-production-readiness-remediation.md" in agents
+    assert "Cursor接口缺口开发任务书" not in agents
+    assert "API测试文档" not in agents
     assert "关键词" + "库 → 标题" + "灵感" not in agents
     assert "写作" + "任务" not in agents

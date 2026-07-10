@@ -2,11 +2,11 @@
 
 GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测项目、品牌、竞品、Prompt 集和 AI 平台配置工作，按 `Prompt x Platform` 发起采集，沉淀 AI 回答、引用源、品牌识别、指标快照、Agent 洞察，并输出 Markdown / HTML / PDF 诊断报告。
 
-当前仓库后端开发主线包括接口缺口补齐、第三方采集接口替换（Aidso → 模力指数）和生产 readiness 整改。开发重心在 `backend/`；`frontend/` 保留 React + Vite + Ant Design 管理端壳层，除非明确要求，一般不作为当前后端任务的改动范围。
+当前项目已进入生产发布准备与稳定性收口阶段。开发重点包括生产配置与安全门禁、真实采集和 Agent 闭环、运行生命周期、报告可靠性、接口文档同步及上线 smoke；早期 MVP、接口缺口清单和阶段性开发文档已退出当前文档入口。开发重心仍在 `backend/`，`frontend/` 保留 React + Vite + Ant Design 管理端壳层，按具体需求决定是否改动。
 
 - 当前业务 API 前缀：`/api/geo-monitoring`
 - 兼容业务 API 前缀：`/api/v1/geo-monitoring`
-- 当前 Alembic head：`geo_monitoring_0014`
+- 当前 Alembic head：`geo_monitoring_0020`
 - 默认配置文件：仓库根目录 `.env`
 - 报告默认目录：本地 `./data/reports`，容器内 `/app/backend/data/reports`
 
@@ -14,13 +14,13 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 
 - 项目管理：项目列表、项目卡片概览、项目切换器、一步创建项目、创建向导草稿、暂停/恢复监测、删除前关联检查。
 - 监测配置：目标品牌、竞品、品牌别名、核心词、Prompt 词库、Prompt 集版本、监测设置、平台端元数据与展示字典。
-- AI 生成辅助：优先 Agent LLM 结构化生成品牌词、竞品和监测问题候选，失败或未配置时规则兜底；候选结果不自动落库。
+- AI 生成辅助：优先 Agent LLM 结构化生成品牌词、竞品和监测问题候选，支持按请求开启 `enable_thinking`；失败或未配置时规则兜底，候选结果不自动落库。
 - 平台采集：支持豆包、通义千问、腾讯元宝、DeepSeek、Kimi 官方 Adapter，以及 `collection_source=molizhishu` 的模力指数第三方采集（11 个 `molizhishu_*` 平台端、ProviderBatch、回调与轮询兜底）。历史 Aidso 数据只读兼容，新建 Run 不再接受 `collection_source=aidso`。
-- 异步运行：创建监测运行后生成 QueryTask，由 Dramatiq worker 消费 `collection`、`analysis`、`report` 队列；手工触发分析会入队并返回 `queued=true`。
+- 异步运行：创建监测运行后生成 QueryTask，由 Dramatiq worker 消费 `collection`、`analysis`、`report` 队列；支持轻量进度轮询、普通取消和模力指数采集阶段停止监测，手工触发分析会入队并返回 `queued=true`。
 - 分析指标：品牌可见度、提及率、首位率、平均排名、平台表现、Prompt 竞争力、引用来源、竞品表现、趋势快照等确定性指标。
 - Agent 洞察：采集/分析完成后可通过 LangGraph + OpenAI-compatible LLM 生成诊断和建议，并保留 Agent 执行审计。
 - 页面级聚合：数据大盘、AI 对话记录、竞品分析、信源引用分析等原型页面所需聚合接口。
-- 导出与报告：AI 对话记录 CSV、信源引用分析 CSV，以及 Markdown / HTML / PDF 监测报告生成、下载和删除。
+- 导出与报告：AI 对话记录 CSV、信源引用分析 CSV，以及 Markdown / 结构化 HTML / PDF 监测报告生成、HTML 预览、下载和删除；PDF 默认使用 Chromium，失败时可配置 ReportLab fallback。
 - 定时任务：APScheduler 独立进程轮询启用的 cron 计划并触发监测运行。
 
 ## 技术栈
@@ -64,7 +64,7 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 │   ├── scripts/                          # API 联调、E2E、平台 smoke 脚本
 │   └── tests/                            # 后端测试
 ├── frontend/                             # 管理端壳层
-├── docs/                                 # API 文档、测试文档、任务书、原型映射、部署资料
+├── docs/                                 # API、生命周期、操作手册、任务书、变更片段、数据库资料
 ├── scripts/                              # 初始化和迁移辅助脚本
 ├── Dockerfile                            # 后端运行镜像
 ├── docker-compose.yml                    # API / worker / scheduler 编排
@@ -84,7 +84,7 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 | Prompt | `/prompt-library`、`/projects/{project_id}/prompt-sets`、`/prompt-sets/{id}/prompts`、`/prompt-sets/{id}/activate` |
 | 平台与字典 | `/platforms`、`/platform-endpoints`、`/prompt-types`、`/source-types`、`/benchmarks` |
 | AI 生成 | `/ai/brand-words:generate`、`/ai/competitors:generate`、`/ai/questions:generate`、`/projects/{project_id}/ai/*:generate` |
-| 运行与任务 | `/runs`、`/runs/{run_id}`、`/runs/{run_id}/cancel`、`/runs/{run_id}/retry-failed`、`/runs/{run_id}/query-tasks` |
+| 运行与任务 | `/runs`、`/runs/{run_id}`、`/runs/{run_id}/progress`、`/runs/{run_id}/cancel`、`/runs/{run_id}/stop-monitoring`、`/runs/{run_id}/retry-failed`、`/runs/{run_id}/query-tasks` |
 | 分析与看板 | `/runs/{run_id}/analyze`、`/runs/{run_id}/analysis`、`/projects/{project_id}/dashboard`、`/projects/{project_id}/dashboard/overview`、`/projects/{project_id}/trends` |
 | 页面级聚合 | `/projects/{project_id}/conversation-questions`、`/competitor-analysis`、`/source-analysis` |
 | 导出 | `/conversation-questions/export`、`/source-analysis/export` |
@@ -156,9 +156,15 @@ geo_monitoring_0001
   -> geo_monitoring_0012
   -> geo_monitoring_0013
   -> geo_monitoring_0014
+  -> geo_monitoring_0015
+  -> geo_monitoring_0016
+  -> geo_monitoring_0017
+  -> geo_monitoring_0018
+  -> geo_monitoring_0019
+  -> geo_monitoring_0020
 ```
 
-空库可以通过 Alembic 初始化到最新版本。`docs/geo-platform_schema.sql` 已按 `geo_monitoring_0014` 生成，仅用于空库人工建表参考；已有数据的库不要重复执行全量建表 SQL。
+空库优先通过 Alembic 初始化到最新版本。`docs/geo-platform_schema.sql` 是 `geo_monitoring_0014` 时点生成的人工建表快照；如使用该 SQL 初始化空库，仍须执行 `alembic upgrade head` 应用 `0015` 至 `0020`。已有数据的库不要重复执行全量建表 SQL。
 
 ### 3. 启动 API
 
@@ -260,12 +266,21 @@ Content-Type: application/json
 
 区域编码可选，列表见 `GET /api/geo-monitoring/providers/molizhishu/regions`。`collection_source=aidso` 与 `aidso_thinking_enabled_by_platform` 在新建请求中返回 `422`（历史 Run 详情仍可读取）。
 
-取消运行、重试失败任务：
+查询轻量采集进度、取消运行、重试失败任务：
 
 ```http
+GET /api/geo-monitoring/runs/{run_id}/progress
 POST /api/geo-monitoring/runs/{run_id}/cancel
 POST /api/geo-monitoring/runs/{run_id}/retry-failed
 ```
+
+采集阶段的模力指数运行可停止监测：
+
+```http
+POST /api/geo-monitoring/runs/{run_id}/stop-monitoring
+```
+
+`stop-monitoring` 仅适用于 `collection_source=molizhishu` 且仍在采集中的运行。调用后会取消并软删除该运行及关联业务数据、阻断分析和报告，并在本地事务提交后异步请求第三方停止任务；已分配的第三方子任务仍可能完成并计费。普通 `cancel` 不执行上述软删除语义。
 
 触发 Agent 分析：
 
@@ -392,7 +407,7 @@ docker compose down
 | `SCHEDULER_ENABLED` | scheduler 进程开关 |
 | `SCHEDULER_POLL_SECONDS` | 调度计划同步周期 |
 | `NACOS_ENABLED` / `NACOS_*` | 可选配置中心连接 |
-| `COLLECTION_*` | 采集超时、重试、并发、模力指数/Aidso 轮询上限、原始响应保存开关 |
+| `COLLECTION_*` | 采集超时、重试、并发、模力指数轮询上限、原始响应保存开关 |
 | `COLLECTION_WORKER_*` / `ANALYSIS_WORKER_*` / `REPORT_WORKER_*` | 生产拆分 worker 的进程数和线程数；本地 all-in-one worker 可继续使用 `WORKER_PROCESSES` / `WORKER_THREADS` |
 | `DOUBAO_*` / `QWEN_*` / `YUANBAO_*` / `DEEPSEEK_*` / `KIMI_*` | 官方平台 Adapter 开关、模型、密钥或凭证 |
 | `MOLIZHISHU_*` / `COLLECTION_MOLIZHISHU_*` | 模力指数 API 开关、Token、超时、轮询、截图默认、回调与区域列表 |
@@ -501,23 +516,24 @@ npm test
 npm run build
 ```
 
-## 开发依据与文档入口
+## 当前文档入口
 
-当前后端开发以接口缺口任务书、模力指数替换任务书和线上整改任务书为准；当前工作区可直接查阅的主要入口如下。若历史任务书文件不在本工作区，以当前代码、API 文档、操作手册和 AGENTS.md 的任务口径为准。
+当前行为以代码、自动化测试和 API 契约为准。生产发布、运行链路与产品使用优先从以下文档进入：
 
-- 模力指数替换 Task 索引：[docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md](./docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md)
-- 模力指数替换主任务书：[docs/Cursor模力指数API替换Aidso开发任务书.md](./docs/Cursor模力指数API替换Aidso开发任务书.md)
-- 线上整改计划：[docs/superpowers/plans/2026-06-30-production-readiness-remediation.md](./docs/superpowers/plans/2026-06-30-production-readiness-remediation.md)
-- 采集生命周期：[docs/采集任务生命周期说明.md](./docs/采集任务生命周期说明.md)
-- 原型/API 映射：[docs/原型功能_API映射整合精简版.md](./docs/原型功能_API映射整合精简版.md)
 - API 接口文档：[docs/API接口文档.md](./docs/API接口文档.md)
+- 采集生命周期：[docs/采集任务生命周期说明.md](./docs/采集任务生命周期说明.md)
 - 操作手册：[docs/AI应用监测平台操作手册.md](./docs/AI应用监测平台操作手册.md)
+- 线上整改计划：[docs/superpowers/plans/2026-06-30-production-readiness-remediation.md](./docs/superpowers/plans/2026-06-30-production-readiness-remediation.md)
+- 模力指数任务索引：[docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md](./docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md)
+- 模力指数主任务书：[docs/Cursor模力指数API替换Aidso开发任务书.md](./docs/Cursor模力指数API替换Aidso开发任务书.md)
+- 原型/API 映射：[docs/原型功能_API映射整合精简版.md](./docs/原型功能_API映射整合精简版.md)
+- 增量变更记录：[docs/change-notes/_integration-log.md](./docs/change-notes/_integration-log.md)
 - 远程空库建表指南：[docs/PostgreSQL远程建表操作文档_无需部署代码.md](./docs/PostgreSQL远程建表操作文档_无需部署代码.md)
-- 数据库 SQL 参考：[docs/geo-platform_schema.sql](./docs/geo-platform_schema.sql)
+- 数据库 SQL 快照：[docs/geo-platform_schema.sql](./docs/geo-platform_schema.sql)
 - ER 图：[docs/ER图.md](./docs/ER图.md)
 - 代码审核要求：[docs/代码审核要求.md](./docs/代码审核要求.md)
 
-MVP V2 相关任务属于已完成历史归档，不作为当前接口缺口、模力指数替换或生产整改开发依据。
+已删除的 MVP、接口缺口清单、旧版原型映射、阶段性开发说明与过期 spec / plan 不再作为当前开发依据；确需审计时通过 Git 历史局部追溯。
 
 ## 开发注意事项
 
@@ -526,6 +542,6 @@ MVP V2 相关任务属于已完成历史归档，不作为当前接口缺口、�
 - 平台采集失败要相互隔离，运行允许进入 `partial_success`。
 - 趋势比较必须限定同一 Prompt 集版本。
 - 新增 API 文件必须在 `backend/app/geo_monitoring/api/__init__.py` 注册 router。
-- 新增或改造接口需同步更新 API 文档、原型映射文档、操作手册和必要的测试/联调脚本说明。
+- 新增或改造接口需补齐自动化测试和 `docs/change-notes/` 变更片段，并按影响范围同步采集生命周期、操作手册、README、配置或部署说明；API 文档与原型映射总文档在集成阶段统一更新。
 - 新增表、字段、索引、约束必须补 Alembic migration。
 - 中文文档、源码、配置和命令输出统一按 UTF-8 处理，避免在 Windows 下写入乱码。
