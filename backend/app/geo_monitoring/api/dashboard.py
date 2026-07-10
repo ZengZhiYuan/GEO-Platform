@@ -57,6 +57,10 @@ def list_project_trends(
     project_id: int = Path(..., ge=1),
     metric_code: str = Query(..., min_length=1, max_length=100),
     platform_code: str | None = Query(None, max_length=32),
+    platform_codes: list[str] | None = Query(
+        None,
+        description="平台编码列表；仅 platform_scope=overall 时生效，用于限定参与聚合的平台",
+    ),
     brand_id: int | None = Query(None, ge=1, description="品牌 ID；不传则仅返回平台级快照"),
     brand_ids: list[int] | None = Query(
         None,
@@ -80,6 +84,7 @@ def list_project_trends(
         project_id,
         metric_code=metric_code,
         platform_code=platform_code,
+        platform_codes=platform_codes,
         brand_id=brand_id,
         brand_ids=brand_ids,
         platform_scope=platform_scope,
