@@ -4,6 +4,7 @@ from pathlib import Path
 ROOT = Path(__file__).parents[2]
 
 APPROVED_DOCS = {
+    # 根级核心文档
     "docs/AI应用监测平台操作手册.md",
     "docs/API接口文档.md",
     "docs/Cursor模力指数API替换Aidso开发任务书.md",
@@ -11,15 +12,38 @@ APPROVED_DOCS = {
     "docs/ER图.md",
     "docs/PostgreSQL远程建表操作文档_无需部署代码.md",
     "docs/geo-platform_schema.sql",
+    "docs/timestamp_without_time_zone_migration.md",
+    "docs/代码审核要求.md",
+    "docs/原型功能_API映射整合精简版.md",
+    "docs/采集任务生命周期说明.md",
+    # change-notes：功能分支提交的 API / 原型映射文档变更片段
+    "docs/change-notes/M-provider-batch-final-sweep.md",
+    "docs/change-notes/M-provider-batch-rectangular-chunking.md",
+    "docs/change-notes/M8-answer-provider-extras.md",
+    "docs/change-notes/M8-answer-reasoning.md",
+    "docs/change-notes/P-core-keyword-questions.md",
     "docs/change-notes/P0-2-questions-grouped.md",
+    "docs/change-notes/P0-4-source-type-trends.md",
     "docs/change-notes/_integration-log.md",
     "docs/change-notes/agent-llm-retry-control.md",
+    "docs/change-notes/ai-generation-enable-thinking.md",
+    "docs/change-notes/analysis-reliability-dashboard-non-null.md",
     "docs/change-notes/pdf-dual-failure-font-chromium-fix.md",
     "docs/change-notes/prompt-library-sampling-test-isolation.md",
+    "docs/change-notes/report-export-fixes.md",
+    "docs/change-notes/report-modules-enhancement.md",
     "docs/change-notes/report-storage-volume-permissions.md",
+    "docs/change-notes/run-collection-progress-endpoint.md",
     "docs/change-notes/scheduler-default-project-schedules.md",
+    "docs/change-notes/stop-monitoring-molizhishu.md",
+    # superpowers plans / specs
     "docs/superpowers/plans/2026-06-30-production-readiness-remediation.md",
-    "docs/timestamp_without_time_zone_migration.md",
+    "docs/superpowers/plans/2026-07-07-ai-generation-enable-thinking.md",
+    "docs/superpowers/plans/2026-07-08-report-modules-enhancement.md",
+    "docs/superpowers/specs/2026-07-07-ai-generation-enable-thinking-design.md",
+    "docs/superpowers/specs/2026-07-08-report-modules-enhancement-design.md",
+    "docs/superpowers/specs/2026-07-09-stop-monitoring-molizhishu-design.md",
+    # worktree 边界文档
     "docs/worktree-boundaries/geo-agent-analysis.md",
     "docs/worktree-boundaries/geo-frontend-admin.md",
     "docs/worktree-boundaries/geo-page-analytics.md",
@@ -28,9 +52,6 @@ APPROVED_DOCS = {
     "docs/worktree-boundaries/geo-report-export.md",
     "docs/worktree-boundaries/geo-scheduler-runflow.md",
     "docs/worktree-boundaries/geo-third-party-collector.md",
-    "docs/代码审核要求.md",
-    "docs/原型功能_API映射整合精简版.md",
-    "docs/采集任务生命周期说明.md",
 }
 
 REMOVED_LEGACY_DOCS = {
