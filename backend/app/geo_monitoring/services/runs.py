@@ -20,7 +20,7 @@ from app.geo_monitoring.models import (
 from app.geo_monitoring.repositories import platforms as platform_repo
 from app.geo_monitoring.repositories import prompts as prompt_repo
 from app.geo_monitoring.repositories import runs as run_repo
-from app.geo_monitoring.schemas import RunCreate, RunDetailRead
+from app.geo_monitoring.schemas import RunCreate, RunDetailRead, RunProgressOut
 from app.geo_monitoring.services.projects import require_active_project, require_monitoring_not_paused
 from app.geo_monitoring.services.platforms import MolizhishuPlatformMapping
 from app.geo_monitoring.services.tenant_access import (
@@ -495,6 +495,21 @@ def get_run_detail(db: Session, run_id: int) -> RunDetailRead:
     db.commit()
     db.refresh(run)
     return _to_run_detail(run)
+
+
+# 轻量查询运行采集进度：只读当前记录，不触发采集/分析/报告刷新
+def get_run_progress(db: Session, run_id: int) -> RunProgressOut:
+    run = get_run(db, run_id)
+    total_tasks = run.total_tasks or run.expected_query_count
+    finished = run.succeeded_tasks + run.failed_tasks + run.cancelled_tasks
+    progress = (
+        Decimal(finished) / Decimal(total_tasks)
+        if total_tasks > 0
+        else Decimal("0")
+    )
+    return RunProgressOut.model_validate(run).model_copy(
+        update={"progress_rate": progress.quantize(Decimal("0.0001"))}
+    )
 
 
 # 分页列出监测运行，支持项目与状态筛选
