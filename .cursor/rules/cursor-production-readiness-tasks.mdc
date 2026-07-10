@@ -30,9 +30,9 @@ alwaysApply: true
 
 1. 从用户消息识别 O 系列 Task 编号和目标。
 2. 读取线上整改任务书当前 Task 的目标、Files、步骤和验收命令。
-3. **Superpowers：** 读取 `using-superpowers`；代码任务读取 `test-driven-development`；收尾前读取 `verification-before-completion`。
+3. **Superpowers：** 按 `.cursor/rules/superpowers-dev-workflow.mdc` 根据任务性质和风险选择适用 skill；可自动测试的行为变更或 bug 修复使用 `test-driven-development`，收尾前按 `verification-before-completion` 的原则运行风险匹配的验证。不得仅因属于 O 系列任务而固定加载完整工作流。
 4. 检查工作树，保护用户或其他 Agent 的未提交改动。
-5. 代码任务测试先行；文档任务先定位现有口径，再最小范围更新。
+5. 可自动测试的行为变更和 bug 修复采用 Red-Green TDD；配置、部署和文档等豁免场景执行与风险匹配的替代验证，再做最小范围更新。
 6. 实现时严禁把测试默认值、Fake LLM、StubBroker、mock URL 或硬编码凭证作为生产兜底。
 7. 按任务书执行验收命令；真实第三方接口 smoke 只能手动显式开启，并说明费用风险。
 8. 同步相关文档和规则：`docs/API接口文档.md`、`docs/API测试文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README、Docker/部署说明或 `.cursor/rules/*`。
@@ -54,4 +54,4 @@ alwaysApply: true
 执行 Task O0：生产安全清理与密钥止血
 ```
 
-Agent 应自动完成任务书定位、必要文档局部读取、测试先行或文档自检、实现/更新、验收和汇报。
+Agent 应自动完成任务书定位、必要文档局部读取、适用的测试或替代验证、实现/更新、验收和汇报。

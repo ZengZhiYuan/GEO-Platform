@@ -1,9 +1,11 @@
 ---
-description: Cursor 接口缺口开发任务执行流程（当前阶段后端开发主任务书）
-alwaysApply: true
+description: 已归档的 Cursor 接口缺口开发任务执行流程，仅供用户明确要求历史审计时局部查阅
+alwaysApply: false
 ---
 
 # Cursor 接口缺口开发任务执行
+
+> **归档说明：** 接口缺口任务书及其索引已不再作为当前开发入口。本规则不得自动加载，也不得覆盖 `AGENTS.md`、当前代码与测试、`docs/API接口文档.md` 或当前命中的专项任务规则；仅在用户明确要求历史审计时局部查阅。
 
 当前阶段后端开发以 **`docs/Cursor接口缺口开发任务书.md`** 为**主任务书**；事实来源为 **`docs/原型功能_API映射整合精简版.md`**。用户下达接口缺口相关开发任务时，**默认已授权按任务书执行**，无需重复声明「先读任务文档」。
 
@@ -29,10 +31,10 @@ alwaysApply: true
 ## 执行顺序
 
 1. 从用户消息或索引定位 Task 编号（如 `P0-1`）与章节行号。
-2. **Superpowers：** Read `using-superpowers` skill；代码任务加载 `test-driven-development`，收尾前加载 `verification-before-completion`（详见 `.cursor/rules/superpowers-dev-workflow.mdc`）。
+2. **Superpowers：** 历史审计属于只读任务，默认不调用 Superpowers skills；若用户另行要求基于审计结果实施当前代码变更，再按 `.cursor/rules/superpowers-dev-workflow.mdc` 根据任务性质和风险选择适用 skill。
 3. 读取该 Task 的：目标、新增/修改接口、关键逻辑、涉及文件、验收命令、验收点。
 4. 检查现有 `backend/app/geo_monitoring/` 路由、服务、schema 与测试，严守 Task 允许修改范围。
-5. 测试先行 → 最小实现 → 运行 Task 验收命令 → **同步 API 文档**（§8）→ **更新 CodeGraph 索引**（有源码改动时）→ 汇报改动、结果、剩余限制与用户待办。
+5. 历史执行流程依次包含测试、最小实现、Task 验收、API 文档同步和 CodeGraph 更新；该流程仅供审计，不作为当前任务的执行要求。
 
 ## 统一开发约束（摘要，细节见任务书 §4）
 

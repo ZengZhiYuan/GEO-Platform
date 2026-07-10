@@ -64,24 +64,34 @@ Claude Code 不会自动读取 `.cursor/rules/*.mdc`。本仓库用根目录 `CL
 
 ### Superpowers 开发技能
 
-凡涉及**代码开发**（新功能、行为变更、重构、修 bug、补测试、迁移），Agent 必须启用 Superpowers 插件 skills，细则见 `.cursor/rules/superpowers-dev-workflow.mdc`。
+Superpowers skills 按任务性质和风险选择使用，不因会话开始、文件修改或「代码任务」标签而自动执行完整工作流。纯问答、文档阅读、代码解释、只读审查、状态确认，以及用户明确要求无文件修改的任务，默认不调用 Superpowers skills。命中某项 skill 时，必须先完整读取对应 `SKILL.md`，再按其适用范围执行；细则见 `.cursor/rules/superpowers-dev-workflow.mdc`。
 
-最低要求：
+强制要求：
 
-1. `using-superpowers`：会话开始或接到开发任务后，先 Read 该 skill，再决定后续 skills。
-2. `test-driven-development`：写/改实现前，先写失败测试（与任务书「测试先行」一致）。
-3. `verification-before-completion`：声称完成前，必须运行验收命令并用输出证明通过。
+1. 可自动测试的业务行为变更、新功能和 bug 修复，默认使用 `test-driven-development`：先确认测试因目标行为缺失或 bug 存在而失败，再做最小实现。
+2. bug、测试失败或异常行为在修改前使用 `systematic-debugging` 定位根因；用户只要求诊断时，不得自动进入修复流程。
+3. 声称代码、配置、迁移或文档改动完成前，使用 `verification-before-completion` 的原则，运行与改动类型和风险匹配的验证命令，并根据实际输出汇报结果。
 
-常见扩展：
+按需使用：
 
 | 场景 | Skill |
 |------|-------|
-| 新功能 / 行为变更 | `brainstorming` |
-| 多步骤实施 | `writing-plans` → `executing-plans` |
-| bug / 测试失败 | `systematic-debugging` |
-| 并行独立子任务 | `dispatching-parallel-agents` |
-| 大步骤完成 / 合并前 | `requesting-code-review` |
-| 分支收尾 | `finishing-a-development-branch` |
+| 需求存在歧义、需要方案选择、新模块、跨域或高风险设计 | `brainstorming` |
+| 多步骤、跨文件、跨模块或用户明确要求实施计划 | `writing-plans` → `executing-plans` |
+| 用户明确要求 subagent / 并行代理，且任务可安全拆分 | `dispatching-parallel-agents` / `subagent-driven-development` |
+| 重大功能、安全整改或合并前审查 | `requesting-code-review` |
+| 用户要求处理分支集成或收尾 | `finishing-a-development-branch` |
+
+以下改动不强制制造失败测试，但必须执行适当验证：
+
+- 纯文档、注释、格式化和机械同步。
+- 配置、Docker、CI、依赖锁文件和生成代码。
+- Alembic 迁移及运维脚本。
+- 为已有正确行为补充测试；这类测试允许首次运行即通过。
+- 纯重构；应先确认已有测试或补充 characterization tests，再在测试持续通过的前提下重构。
+- 仅诊断、不实施修复，或无法合理通过自动测试先行验证的改动。
+
+如果代码改动影响外部可观察行为但未采用 TDD，Agent 必须在汇报中简要说明原因。
 
 ### 文档集成与冲突规避
 
@@ -286,8 +296,8 @@ backend\.venv\Scripts\python.exe -m pytest -v backend\tests\geo_monitoring --bas
 每个开发 Task 完成前必须满足：
 
 1. 已按任务范围局部读取当前代码、测试、API 文档及仍有效的任务书、计划或变更片段。
-2. 代码任务已按 Superpowers 工作流执行：`using-superpowers`、`test-driven-development`、`verification-before-completion`。
-3. 已先写失败测试，并确认失败原因对应本次需求；纯文档任务可跳过。
+2. 已按任务性质选择适用的 Superpowers skills；未命中的 skill 不为满足形式而加载或执行。
+3. 可自动测试的业务行为变更、新功能和 bug 修复已执行 Red-Green TDD，并确认失败原因对应本次需求；属于明确豁免场景的，已执行与风险匹配的替代验证。影响外部可观察行为但未采用 TDD 时，汇报中已说明原因。
 4. 实现范围与任务书一致，不引入无关重构或额外行为。
 5. 已运行任务书指定验收命令和必要的回归测试，并在汇报中说明命令与结果。
 6. 新增/改造接口的功能分支已提交 `docs/change-notes/` 文档变更片段、补齐自动化测试，并按影响范围同步采集生命周期、README、配置或部署文档；两份总文档仅在 `main` 集成阶段或指定文档集成分支统一更新。

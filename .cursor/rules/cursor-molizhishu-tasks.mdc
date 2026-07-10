@@ -30,9 +30,9 @@ alwaysApply: true
 
 1. 从用户消息识别 M 系列 Task 编号和标题。
 2. 读取本索引，确认任务范围、优先级、必读章节和验收命令。
-3. **Superpowers：** 读取 `using-superpowers`；代码任务读取 `test-driven-development`；收尾前读取 `verification-before-completion`。多步骤或跨文件任务按 `.cursor/rules/superpowers-dev-workflow.mdc` 选择 `writing-plans` / `systematic-debugging` 等技能。
+3. **Superpowers：** 按 `.cursor/rules/superpowers-dev-workflow.mdc` 根据任务性质和风险选择适用 skill；可自动测试的行为变更或 bug 修复使用 `test-driven-development`，收尾前按 `verification-before-completion` 的原则运行风险匹配的验证。不得仅因属于 M 系列任务而固定加载完整工作流。
 4. 检查当前工作树，保护用户或其他 Agent 的未提交改动。
-5. 测试先行：先新增或修改能失败的测试，并确认失败原因对应本 Task。
+5. 对可自动测试的行为变更或 bug 修复采用 Red-Green TDD，并确认失败原因对应本 Task；属于明确豁免场景的，执行与风险匹配的替代验证。
 6. 最小实现：严格围绕当前 M Task，不做无关重构，不提前实现后续 Task。
 7. 运行当前 Task 指定测试与必要回归；涉及迁移时运行 Alembic 检查。
 8. 同步相关文档：API 文档、测试文档、采集生命周期、`.env.example`、README、原型映射等按 Task 要求更新。
@@ -78,4 +78,4 @@ codegraph status
 执行 Task M5：Molizhishu Client / Adapter
 ```
 
-Agent 应自动完成索引定位、局部读取、测试先行、实现、验收、文档同步和汇报，无需用户重复粘贴任务书内容。
+Agent 应自动完成索引定位、局部读取、适用的测试或替代验证、实现、验收、文档同步和汇报，无需用户重复粘贴任务书内容。
