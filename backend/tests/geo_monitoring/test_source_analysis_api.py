@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -365,6 +365,77 @@ def test_source_analysis_time_range_excludes_all_citations(client, source_analys
     assert data["type_distribution"] == []
     assert data["sites"]["items"] == []
     assert data["sites"]["total"] == 0
+
+
+def test_source_analysis_time_range_uses_site_name_not_title(client, session_factory):
+    now = datetime.now(timezone.utc)
+    with session_factory() as db:
+        seeded = _seed_source_analysis_run(
+            db, with_source_stats=False, with_answer_citations=True
+        )
+        citations = (
+            db.query(AnswerCitation)
+            .join(Answer, Answer.id == AnswerCitation.answer_id)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .filter(QueryTask.run_id == seeded["run_id"])
+            .all()
+        )
+        by_domain = {c.domain: c for c in citations}
+        by_domain["example.com"].site_name = "示例官网"
+        by_domain["example.com"].title = "不应作为站点名的标题"
+        by_domain["news.example.com"].site_name = None
+        by_domain["news.example.com"].title = "行业报道标题"
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis",
+        params={
+            "start_at": (now - timedelta(days=1)).isoformat(),
+            "end_at": (now + timedelta(days=1)).isoformat(),
+            "page_size": 100,
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0
+    items = body["data"]["sites"]["items"]
+    by_domain_out = {item["domain"]: item["source_name"] for item in items}
+    assert by_domain_out["example.com"] == "示例官网"
+    assert by_domain_out["news.example.com"] == "news.example.com"
+
+
+def test_analyze_writes_source_stat_source_name_from_site_name(
+    client, session_factory, monkeypatch
+):
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_source_analysis_run(
+            db, with_source_stats=False, with_answer_citations=True
+        )
+        citations = (
+            db.query(AnswerCitation)
+            .join(Answer, Answer.id == AnswerCitation.answer_id)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .filter(QueryTask.run_id == seeded["run_id"])
+            .all()
+        )
+        by_domain = {c.domain: c for c in citations}
+        by_domain["example.com"].site_name = "示例官网"
+        by_domain["news.example.com"].site_name = None
+        db.commit()
+        run_id = seeded["run_id"]
+
+    response = client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+    assert response.json()["code"] == 0
+
+    with session_factory() as db:
+        stats = {
+            row.domain: row.source_name
+            for row in db.query(SourceStat)
+            .filter(SourceStat.run_id == run_id, SourceStat.is_deleted.is_(False))
+            .all()
+        }
+    assert stats["example.com"] == "示例官网"
+    assert stats["news.example.com"] == "news.example.com"
 
 
 def test_source_analysis_same_domain_different_source_name(client, session_factory):

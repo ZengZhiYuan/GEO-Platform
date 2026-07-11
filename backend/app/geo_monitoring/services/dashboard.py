@@ -142,33 +142,49 @@ def _build_per_platform_brand_trend_page(
     page: int,
     page_size: int,
 ) -> dict[str, Any]:
-    """单平台 + 品牌维度：同一品牌同一日历日只保留最新 snapshot，避免多次 run 冲突值。"""
+    """单平台 + 品牌维度：同一品牌同一日历日只保留最新 snapshot，避免多次 run 冲突值。
+
+    先取同日最大 ``snapshot_at``，再在该时刻集合内取最大 ``id``，避免
+    ``max(snapshot_at)`` 与 ``max(id)`` 分属不同行时 join 不到任何记录。
+    """
     snap_date = _snapshot_calendar_date(MetricSnapshot.snapshot_at).label("snap_date")
-    latest_per_day = (
+    max_at_per_day = (
         select(
             MetricSnapshot.brand_id.label("brand_id"),
             snap_date,
             func.max(MetricSnapshot.snapshot_at).label("max_snapshot_at"),
-            func.max(MetricSnapshot.id).label("max_id"),
         )
         .where(*conditions)
         .group_by(MetricSnapshot.brand_id, snap_date)
         .subquery()
     )
-    join_conditions = and_(
-        MetricSnapshot.brand_id == latest_per_day.c.brand_id,
-        _snapshot_calendar_date(MetricSnapshot.snapshot_at) == latest_per_day.c.snap_date,
-        MetricSnapshot.snapshot_at == latest_per_day.c.max_snapshot_at,
-        MetricSnapshot.id == latest_per_day.c.max_id,
+    latest_id_per_day = (
+        select(
+            MetricSnapshot.brand_id.label("brand_id"),
+            snap_date,
+            func.max(MetricSnapshot.id).label("max_id"),
+        )
+        .join(
+            max_at_per_day,
+            and_(
+                MetricSnapshot.brand_id == max_at_per_day.c.brand_id,
+                _snapshot_calendar_date(MetricSnapshot.snapshot_at)
+                == max_at_per_day.c.snap_date,
+                MetricSnapshot.snapshot_at == max_at_per_day.c.max_snapshot_at,
+            ),
+        )
+        .where(*conditions)
+        .group_by(MetricSnapshot.brand_id, snap_date)
+        .subquery()
     )
-    total = db.scalar(
-        select(func.count())
-        .select_from(latest_per_day)
-    ) or 0
+    total = db.scalar(select(func.count()).select_from(latest_id_per_day)) or 0
     rows = list(
         db.execute(
             select(MetricSnapshot)
-            .join(latest_per_day, join_conditions)
+            .join(
+                latest_id_per_day,
+                MetricSnapshot.id == latest_id_per_day.c.max_id,
+            )
             .order_by(MetricSnapshot.snapshot_at.desc(), MetricSnapshot.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
