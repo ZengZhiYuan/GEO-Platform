@@ -577,7 +577,8 @@ def test_persist_platform_answer_recovers_unique_violation(
             db.query(AnswerCitation).filter(AnswerCitation.answer_id == answer.id).all()
         )
         assert answer is not None
-        assert len(citations) == 0
+        # 并发写入的 Answer 无引用时，duplicate 恢复路径应补写 completed 结果中的引用。
+        assert len(citations) == 1
 
 
 def test_callback_integrity_error_returns_duplicate_not_server_error(
