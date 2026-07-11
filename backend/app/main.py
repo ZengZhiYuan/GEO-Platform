@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from typing import Callable
@@ -19,9 +20,13 @@ from app.api.router import api_router
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging, new_request_id, request_id_var
+from app.core.nacos_config import NacosReadinessProbe
 from app.core.readiness import check_nacos_ready, check_platform_runtime_diagnostics, check_readiness
 from app.core.response import success
 from app.core.security import bind_request, reset_request_binding
+
+
+logger = logging.getLogger(__name__)
 
 
 # 从环境变量解析 CORS 允许的源列表（逗号分隔）
@@ -114,24 +119,22 @@ def _register_geo_monitoring_probes(app: FastAPI) -> None:
                 payload["nacos"] = check_nacos_ready(
                     enabled=True,
                     server_addresses=settings.NACOS_SERVER_ADDRESSES,
-                    client_factory=lambda: _NacosReadyProbe(),
+                    client_factory=lambda: NacosReadinessProbe(),
                 )
             except Exception as exc:  # noqa: BLE001
+                # 仅写受控日志（warning 只记异常类型，debug 记详情），响应只回固定文案，
+                # 避免把 SDK/代理/鉴权异常原文（可能含内部地址等敏感上下文）暴露给调用方。
+                logger.warning("Nacos readiness probe failed: %s", type(exc).__name__)
+                logger.debug("Nacos readiness probe failure detail", exc_info=True)
                 payload["nacos"] = {
                     "ok": False,
                     "enabled": True,
                     "target": settings.NACOS_SERVER_ADDRESSES,
-                    "error": str(exc),
+                    "error": "nacos probe failed",
                 }
                 payload["status"] = "not_ready"
         status_code = 200 if payload.get("status") == "ready" else 503
         return JSONResponse(status_code=status_code, content=success(payload))
-
-
-# Nacos 就绪探针占位实现（实际部署可替换为真实客户端）
-class _NacosReadyProbe:
-    def is_ready(self) -> bool:
-        return True
 
 
 app = create_app()

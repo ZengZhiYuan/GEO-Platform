@@ -6,6 +6,8 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime
 
+from urllib.parse import urlparse
+
 from app.core.timezone import now_store
 from decimal import Decimal
 from typing import Any, Protocol
@@ -44,7 +46,8 @@ from app.geo_monitoring.analysis.provider_rankings import (
     build_brand_mentions,
     rank_source_for,
 )
-from app.geo_monitoring.models import MonitorRun
+from app.geo_monitoring.analysis.sources import normalize_domain
+from app.geo_monitoring.models import Answer, AnswerCitation, MonitorRun, QueryTask
 from app.geo_monitoring.services.analysis import (
     AgentExecution,
     MetricSnapshot,
@@ -894,10 +897,47 @@ def _upsert_platform_analysis(
             setattr(existing, key, value)
 
 
+# 按平台从 citation 聚合 domain -> 众数 site_name（无非空则不入表，调用方回退 domain）
+def _site_name_by_domain_for_platform(
+    db: Session, *, run_id: int, platform_code: str
+) -> dict[str, str]:
+    rows = db.execute(
+        select(AnswerCitation.domain, AnswerCitation.url, AnswerCitation.site_name)
+        .join(Answer, Answer.id == AnswerCitation.answer_id)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .where(
+            QueryTask.run_id == run_id,
+            Answer.platform_code == platform_code,
+            AnswerCitation.is_deleted.is_(False),
+            Answer.is_deleted.is_(False),
+            QueryTask.is_deleted.is_(False),
+        )
+    ).all()
+    counts: dict[str, dict[str, int]] = {}
+    for domain, url, site_name in rows:
+        resolved = normalize_domain(domain)
+        if not resolved and url:
+            resolved = normalize_domain(urlparse(url.strip()).hostname)
+        if not resolved:
+            continue
+        name = (site_name or "").strip()
+        if not name:
+            continue
+        counts.setdefault(resolved, {})
+        counts[resolved][name] = counts[resolved].get(name, 0) + 1
+    return {
+        domain: max(bucket.items(), key=lambda item: item[1])[0]
+        for domain, bucket in counts.items()
+    }
+
+
 # 插入或更新各引用域名的来源统计记录
 def _upsert_source_stats(
     db: Session, *, run_id: int, metrics: PlatformMetricsOutput
 ) -> None:
+    name_by_domain = _site_name_by_domain_for_platform(
+        db, run_id=run_id, platform_code=metrics.platform_code
+    )
     for row in metrics.source_stats:
         existing = db.execute(
             select(SourceStat).where(
@@ -911,6 +951,7 @@ def _upsert_source_stats(
             "run_id": run_id,
             "platform_code": metrics.platform_code,
             "domain": row.domain,
+            "source_name": name_by_domain.get(row.domain, row.domain),
             "source_type": "web",
             "citation_count": row.citation_count,
             "brand_related_count": row.answer_coverage_count,

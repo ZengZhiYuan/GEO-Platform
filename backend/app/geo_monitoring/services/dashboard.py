@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.exceptions import BusinessException
@@ -126,6 +126,80 @@ def _snapshot_trend_payload(
     return payload
 
 
+def _normalize_trend_platform_codes(
+    platform_codes: list[str] | None,
+) -> list[str] | None:
+    if not platform_codes:
+        return None
+    return list(dict.fromkeys(code.strip() for code in platform_codes if code.strip()))
+
+
+def _snapshot_calendar_date(snapshot_at: datetime):
+    """按 UTC 日历日分组趋势点，避免跨时区同日多次 run 被前端误聚合。"""
+    return func.date(MetricSnapshot.snapshot_at)
+
+
+def _build_per_platform_brand_trend_page(
+    db: Session,
+    *,
+    conditions: list[Any],
+    page: int,
+    page_size: int,
+) -> dict[str, Any]:
+    """单平台 + 品牌维度：同一品牌同一日历日只保留最新 snapshot，避免多次 run 冲突值。
+
+    先取同日最大 ``snapshot_at``，再在该时刻集合内取最大 ``id``，避免
+    ``max(snapshot_at)`` 与 ``max(id)`` 分属不同行时 join 不到任何记录。
+    """
+    snap_date = _snapshot_calendar_date(MetricSnapshot.snapshot_at).label("snap_date")
+    max_at_per_day = (
+        select(
+            MetricSnapshot.brand_id.label("brand_id"),
+            snap_date,
+            func.max(MetricSnapshot.snapshot_at).label("max_snapshot_at"),
+        )
+        .where(*conditions)
+        .group_by(MetricSnapshot.brand_id, snap_date)
+        .subquery()
+    )
+    latest_id_per_day = (
+        select(
+            MetricSnapshot.brand_id.label("brand_id"),
+            snap_date,
+            func.max(MetricSnapshot.id).label("max_id"),
+        )
+        .join(
+            max_at_per_day,
+            and_(
+                MetricSnapshot.brand_id == max_at_per_day.c.brand_id,
+                _snapshot_calendar_date(MetricSnapshot.snapshot_at)
+                == max_at_per_day.c.snap_date,
+                MetricSnapshot.snapshot_at == max_at_per_day.c.max_snapshot_at,
+            ),
+        )
+        .where(*conditions)
+        .group_by(MetricSnapshot.brand_id, snap_date)
+        .subquery()
+    )
+    total = db.scalar(select(func.count()).select_from(latest_id_per_day)) or 0
+    rows = list(
+        db.execute(
+            select(MetricSnapshot)
+            .join(
+                latest_id_per_day,
+                MetricSnapshot.id == latest_id_per_day.c.max_id,
+            )
+            .order_by(MetricSnapshot.snapshot_at.desc(), MetricSnapshot.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        .scalars()
+        .all()
+    )
+    items = [_snapshot_trend_payload(row, platform_scope=None) for row in rows]
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
 def _build_overall_trend_page(
     db: Session,
     *,
@@ -229,6 +303,7 @@ def build_project_trends(
     *,
     metric_code: str,
     platform_code: str | None,
+    platform_codes: list[str] | None,
     brand_id: int | None,
     brand_ids: list[int] | None,
     platform_scope: str,
@@ -241,9 +316,13 @@ def build_project_trends(
 
     - platform_scope=per_platform（默认）：沿用历史按平台维度返回的逻辑，出参不变。
     - platform_scope=overall：聚合所有平台为一条整体趋势序列，platform_code 出参为 null。
+    - platform_scope=overall 时可传 platform_codes 限定参与聚合的平台集合。
+    - per_platform + platform_code + 品牌维度：同一品牌同一日历日仅保留最新 snapshot。
     - brand_id / brand_ids 二选一；brand_ids 一次返回多个品牌的品牌维度趋势。
     """
     require_active_project(db, project_id)
+
+    normalized_platform_codes = _normalize_trend_platform_codes(platform_codes)
 
     if platform_scope not in _PLATFORM_SCOPE_VALUES:
         raise BusinessException(code=422, message="platform_scope 取值非法")
@@ -251,6 +330,11 @@ def build_project_trends(
         raise BusinessException(
             code=40061,
             message="platform_scope=overall 时不能同时指定 platform_code",
+        )
+    if platform_code and normalized_platform_codes:
+        raise BusinessException(
+            code=40065,
+            message="platform_code 与 platform_codes 不能同时传入",
         )
     _validate_trend_brand_scope(db, project_id, brand_id, brand_ids)
 
@@ -264,6 +348,7 @@ def build_project_trends(
         MetricSnapshot.project_id == project_id,
         MetricSnapshot.metric_code == resolved_metric_code,
         MetricSnapshot.is_deleted.is_(False),
+        MetricSnapshot.prompt_id.is_(None),
     ]
     if brand_id is not None:
         conditions.append(MetricSnapshot.brand_id == brand_id)
@@ -271,8 +356,10 @@ def build_project_trends(
         conditions.append(MetricSnapshot.brand_id.in_(brand_ids))
     else:
         conditions.append(MetricSnapshot.brand_id.is_(None))
-    # overall 聚合所有平台，platform_code 不再作为过滤字段。
-    if platform_scope != PLATFORM_SCOPE_OVERALL and platform_code:
+    if platform_scope == PLATFORM_SCOPE_OVERALL:
+        if normalized_platform_codes:
+            conditions.append(MetricSnapshot.platform_code.in_(normalized_platform_codes))
+    elif platform_code:
         conditions.append(MetricSnapshot.platform_code == platform_code)
     if start_at is not None:
         conditions.append(MetricSnapshot.snapshot_at >= start_at)
@@ -284,6 +371,14 @@ def build_project_trends(
             db,
             conditions=conditions,
             metric_code=resolved_metric_code,
+            page=page,
+            page_size=page_size,
+        )
+
+    if platform_code and has_brand_dimension:
+        return _build_per_platform_brand_trend_page(
+            db,
+            conditions=conditions,
             page=page,
             page_size=page_size,
         )

@@ -783,6 +783,211 @@ def test_project_trends_overall_returns_null_metric_value_when_denominator_zero(
     assert Decimal(items[0]["denominator"]) == Decimal(0)
 
 
+def test_project_trends_per_platform_brand_dedupes_by_latest_snapshot_at_not_max_id(
+    client, session_factory
+):
+    """同日去重：较大 id 对应较早 snapshot_at 时，仍选时间最新的一条，且 total 与 items 一致。"""
+    from app.geo_monitoring.models import MonitorRun
+    from app.geo_monitoring.services.analysis import MetricSnapshot
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        run1_id = seeded["run_id"]
+        brand_id = db.execute(
+            select(Brand.id)
+            .where(Brand.project_id == project_id, Brand.is_deleted.is_(False))
+            .order_by(Brand.id)
+        ).scalars().first()
+        assert brand_id is not None
+
+        run1 = db.execute(
+            select(MonitorRun).where(MonitorRun.id == run1_id)
+        ).scalar_one()
+        run2 = MonitorRun(
+            run_no="RUN-TREND-DEDUP-2",
+            project_id=project_id,
+            prompt_set_id=run1.prompt_set_id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run2)
+        db.flush()
+        run2_id = run2.id
+
+        later_at = datetime(2026, 6, 10, 12, 0, tzinfo=timezone.utc)
+        earlier_at = datetime(2026, 6, 10, 11, 0, tzinfo=timezone.utc)
+        # 先插入较晚时间（较小 id），再插入较早时间（较大 id），制造 max(id) 与 max(snapshot_at) 脱钩。
+        db.add(
+            MetricSnapshot(
+                project_id=project_id,
+                run_id=run1_id,
+                platform_code="qwen",
+                prompt_id=None,
+                brand_id=brand_id,
+                metric_code="brand_mention_rate",
+                numerator=Decimal(3),
+                denominator=Decimal(4),
+                metric_value=compute_rate(3, 4),
+                prompt_set_version="v1",
+                completeness_rate=Decimal("1.0"),
+                snapshot_at=later_at,
+            )
+        )
+        db.flush()
+        db.add(
+            MetricSnapshot(
+                project_id=project_id,
+                run_id=run2_id,
+                platform_code="qwen",
+                prompt_id=None,
+                brand_id=brand_id,
+                metric_code="brand_mention_rate",
+                numerator=Decimal(1),
+                denominator=Decimal(4),
+                metric_value=compute_rate(1, 4),
+                prompt_set_version="v1",
+                completeness_rate=Decimal("1.0"),
+                snapshot_at=earlier_at,
+            )
+        )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_mention_rate",
+            "brand_id": brand_id,
+            "platform_code": "qwen",
+            "page_size": 100,
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["total"] == 1
+    assert len(data["items"]) == 1
+    assert data["items"][0]["run_id"] == run1_id
+    assert Decimal(data["items"][0]["metric_value"]) == Decimal("0.750000")
+
+
+def test_project_trends_per_platform_brand_tie_breaks_same_snapshot_at_by_max_id(
+    client, session_factory
+):
+    """同日且 snapshot_at 完全相同时，取 id 最大的一条。"""
+    from app.geo_monitoring.models import MonitorRun
+    from app.geo_monitoring.services.analysis import MetricSnapshot
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        run1_id = seeded["run_id"]
+        brand_id = db.execute(
+            select(Brand.id)
+            .where(Brand.project_id == project_id, Brand.is_deleted.is_(False))
+            .order_by(Brand.id)
+        ).scalars().first()
+        assert brand_id is not None
+
+        run1 = db.execute(
+            select(MonitorRun).where(MonitorRun.id == run1_id)
+        ).scalar_one()
+        run2 = MonitorRun(
+            run_no="RUN-TREND-TIE-2",
+            project_id=project_id,
+            prompt_set_id=run1.prompt_set_id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run2)
+        db.flush()
+        run2_id = run2.id
+
+        same_at = datetime(2026, 6, 10, 12, 0, tzinfo=timezone.utc)
+        db.add(
+            MetricSnapshot(
+                project_id=project_id,
+                run_id=run1_id,
+                platform_code="qwen",
+                prompt_id=None,
+                brand_id=brand_id,
+                metric_code="brand_mention_rate",
+                numerator=Decimal(1),
+                denominator=Decimal(4),
+                metric_value=compute_rate(1, 4),
+                prompt_set_version="v1",
+                completeness_rate=Decimal("1.0"),
+                snapshot_at=same_at,
+            )
+        )
+        db.flush()
+        db.add(
+            MetricSnapshot(
+                project_id=project_id,
+                run_id=run2_id,
+                platform_code="qwen",
+                prompt_id=None,
+                brand_id=brand_id,
+                metric_code="brand_mention_rate",
+                numerator=Decimal(3),
+                denominator=Decimal(4),
+                metric_value=compute_rate(3, 4),
+                prompt_set_version="v1",
+                completeness_rate=Decimal("1.0"),
+                snapshot_at=same_at,
+            )
+        )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_mention_rate",
+            "brand_id": brand_id,
+            "platform_code": "qwen",
+            "page_size": 100,
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["total"] == 1
+    assert len(data["items"]) == 1
+    assert data["items"][0]["run_id"] == run2_id
+    assert Decimal(data["items"][0]["metric_value"]) == Decimal("0.750000")
+
+
+def test_project_trends_per_platform_ignores_platform_codes_when_platform_code_absent(
+    client, analyzed_run
+):
+    """per_platform 仅传 platform_codes（无 platform_code）时忽略该参数，不报错。"""
+    response = client.get(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/trends",
+        params={
+            "metric_code": "brand_visibility",
+            "platform_scope": "per_platform",
+            "platform_codes": ["qwen"],
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0
+    assert body["data"]["total"] >= 1
+
+
 def test_analyze_rejects_missing_run(client):
     response = client.post("/api/geo-monitoring/runs/999999/analyze")
     assert response.json()["code"] == 40400

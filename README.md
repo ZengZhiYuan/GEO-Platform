@@ -131,6 +131,16 @@ REPORT_STORAGE_DIR=./data/reports
 
 本地开发默认连接外部 PostgreSQL / Redis / Nacos，不要求在 compose 中启动这些中间件。
 
+#### Nacos 配置中心（可选）
+
+`NACOS_ENABLED=true` 时，应用启动会从 `NACOS_CONFIG_DATA_ID`（KEY=VALUE / properties 格式）拉取业务配置作为主源：
+
+- **bootstrap 连接参数**：`NACOS_SERVER_ADDRESSES`（`host:port`，`/nacos` 由 SDK 补齐）、`NACOS_NAMESPACE`、`NACOS_GROUP`、`NACOS_CONFIG_DATA_ID`、`NACOS_USERNAME`、`NACOS_PASSWORD` 只能来自 `.env` / 进程环境变量，**不会从 Nacos 获取**，也**不会被 Nacos 下发的同名键覆盖**。
+- **优先级**：Nacos > 进程环境变量 > `.env`。
+- **故障行为**：启用后若 Nacos 连不上 / 鉴权失败 / 配置为空，应用启动 **fail-fast**；运行期 `/ready` 同样会把空配置或探测失败判为 `not_ready`。
+- **安全**：真实凭据与业务密钥只写本地 `.env`；拉取使用 `no_snapshot=True`，不在本地落盘含密钥的配置快照。
+- 禁用：保持 `NACOS_ENABLED=false`，行为与未接入时完全一致。
+
 ### 2. 执行迁移
 
 ```powershell

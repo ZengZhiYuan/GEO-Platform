@@ -12,6 +12,8 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.nacos_config import _NACOS_BOOTSTRAP_KEYS, fetch_nacos_config
+
 
 class YuanbaoCredential(BaseModel):
     secret_id: str
@@ -725,9 +727,24 @@ class Settings(BaseSettings):
         return len(self.parsed_api_keys(raw_keys))
 
 
+# 可注入的 Nacos 配置提供者；默认指向真实实现，测试可替换为 stub。
+_nacos_config_provider = fetch_nacos_config
+
+
 # 单例获取应用配置（带 LRU 缓存）
 @lru_cache
 def get_settings() -> Settings:
+    # 启用 Nacos 时拉取配置并以「Nacos > 进程环境变量」覆盖写入 os.environ，
+    # 再由 Settings() 的 env_settings（> dotenv）解析，得到「Nacos > 进程环境变量 > .env」。
+    # 失败时 fetch_nacos_config 抛错 → 应用拒绝启动（fail-fast）。
+    nacos_values = _nacos_config_provider()
+    if nacos_values:
+        for key, value in nacos_values.items():
+            # 拒绝 Nacos 下发覆盖 bootstrap 连接参数（NACOS_*），避免污染后续 /ready
+            # 探测目标与 settings.NACOS_*；bootstrap 只能由 .env / 进程环境变量提供。
+            if key in _NACOS_BOOTSTRAP_KEYS:
+                continue
+            os.environ[key] = value
     return Settings()
 
 
