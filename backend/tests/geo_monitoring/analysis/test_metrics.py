@@ -348,6 +348,55 @@ def test_compute_target_extended_metrics_covers_empty_multi_brand_and_mentions()
     assert extended["negative_rate"].rate == Decimal("0")
 
 
+def test_brand_rank_rate_uses_effective_rank_for_molizhishu():
+    # molizhishu：TopN 基于 effective_rank（provider 绝对排名）；null 进入分母不进入分子
+    answers = [
+        make_answer(
+            answer_id=1,
+            rank_source="molizhishu",
+            brand_mentions=(mention(TARGET_BRAND_ID, mentioned=False, effective_rank=1),),
+        ),
+        make_answer(
+            answer_id=2,
+            rank_source="molizhishu",
+            brand_mentions=(mention(TARGET_BRAND_ID, mentioned=False, effective_rank=3),),
+        ),
+        make_answer(
+            answer_id=3,
+            rank_source="molizhishu",
+            brand_mentions=(mention(TARGET_BRAND_ID, mentioned=False, effective_rank=None),),
+        ),
+    ]
+    top1 = compute_brand_rank_rate(
+        answers, target_brand_id=TARGET_BRAND_ID, max_rank=1
+    )
+    top3 = compute_brand_rank_rate(
+        answers, target_brand_id=TARGET_BRAND_ID, max_rank=3
+    )
+    assert top1.numerator == 1
+    assert top1.denominator == 3
+    assert top3.numerator == 2
+    assert top3.denominator == 3
+
+
+def test_brand_rank_rate_local_still_uses_relative_first_position():
+    # 非 molizhishu：保持本地相对排名口径
+    answers = [
+        make_answer(
+            answer_id=1,
+            brand_mentions=(
+                mention(COMPETITOR_A_ID, first_position=0),
+                mention(TARGET_BRAND_ID, first_position=5),
+            ),
+        ),
+    ]
+    top1 = compute_brand_rank_rate(
+        answers, target_brand_id=TARGET_BRAND_ID, max_rank=1
+    )
+    assert top1.numerator == 0  # 目标品牌本地相对排名为 2
+    assert top1.denominator == 1
+
+
 def test_compute_platform_metrics_is_idempotent():
     answers = [
         make_answer(

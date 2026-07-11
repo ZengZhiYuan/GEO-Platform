@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 
 from app.geo_monitoring.analysis.dto import AnswerInput, BrandMetricsRow, BrandMentionInput, RateMetric
-from app.geo_monitoring.analysis.metrics import compute_rate, filter_valid_answers
+from app.geo_monitoring.analysis.metrics import compute_rate, filter_valid_answers, resolve_brand_rank
 
 _SCORE_QUANT = Decimal("0.000001")
 _DEFAULT_AVG_RANK_DISPLAY_LIMIT = 20
@@ -41,20 +41,9 @@ def _brand_mentioned_in_answer(answer: AnswerInput, brand_id: int) -> bool:
     return mention is not None and mention.is_mentioned
 
 
-# 计算指定品牌在该回答中的相对提及排名
+# 计算指定品牌在该回答中的排名（按 rank_source 选择 effective_rank 或本地相对排名）
 def _rank_in_answer(answer: AnswerInput, brand_id: int) -> int | None:
-    mentioned = [
-        mention
-        for mention in answer.brand_mentions
-        if mention.is_mentioned and mention.first_position is not None
-    ]
-    if not mentioned:
-        return None
-    mentioned.sort(key=lambda item: (item.first_position or 0, item.brand_id))
-    rank_by_brand = {
-        mention.brand_id: index + 1 for index, mention in enumerate(mentioned)
-    }
-    return rank_by_brand.get(brand_id)
+    return resolve_brand_rank(answer, brand_id)
 
 
 # 统计指定品牌在有效回答中的总提及次数

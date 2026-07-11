@@ -629,3 +629,62 @@ def test_schedule_execution_log_revision_creates_log_table():
         "ix_geo_schedule_execution_log_status",
     }:
         assert name in migration
+
+
+PROVIDER_BRAND_RANKING_NAME = (
+    "20260710_0021-geo_monitoring_0021_answer_provider_brand_ranking.py"
+)
+
+
+def _provider_brand_ranking_migration_text() -> str:
+    return (VERSIONS_DIR / PROVIDER_BRAND_RANKING_NAME).read_text(encoding="utf-8")
+
+
+def test_provider_brand_ranking_revision_extends_answer_reasoning():
+    migration = _provider_brand_ranking_migration_text()
+
+    assert 'revision = "geo_monitoring_0021"' in migration
+    assert 'down_revision = "geo_monitoring_0020"' in migration
+
+
+def test_provider_brand_ranking_creates_table_with_required_columns():
+    migration = _provider_brand_ranking_migration_text()
+
+    assert '"geo_answer_provider_brand_ranking"' in migration
+    for column in {
+        "answer_id",
+        "provider_name",
+        "brand_id",
+        "provider_brand_name",
+        "normalized_brand_name",
+        "is_target",
+        "in_competitor_rankings",
+        "in_all_rankings",
+        "mention_position",
+        "competitor_rank",
+        "all_rank",
+        "effective_rank",
+        "effective_rank_source",
+        "rank_conflict",
+        "normalization_version",
+    }:
+        assert f'"{column}"' in migration
+
+
+def test_provider_brand_ranking_enforces_rank_and_target_constraints():
+    migration = _provider_brand_ranking_migration_text()
+
+    # 每非空 rank > 0、normalization_version > 0、来源枚举
+    for constraint in {
+        "ck_geo_answer_provider_brand_ranking_mention_position",
+        "ck_geo_answer_provider_brand_ranking_competitor_rank",
+        "ck_geo_answer_provider_brand_ranking_all_rank",
+        "ck_geo_answer_provider_brand_ranking_effective_rank",
+        "ck_geo_answer_provider_brand_ranking_normalization_version",
+        "ck_geo_answer_provider_brand_ranking_effective_rank_source",
+    }:
+        assert constraint in migration
+    # 每个 Answer 至多一条 is_target=true，且 (answer_id, normalized_brand_name) 唯一
+    assert "uq_geo_answer_provider_brand_ranking_one_target" in migration
+    assert "is_target = true AND is_deleted = false" in migration
+    assert "uq_geo_answer_provider_brand_ranking_answer_name" in migration

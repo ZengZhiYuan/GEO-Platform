@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from app.geo_monitoring.analysis.provider_rankings import ProviderRankingPayload
 
 
 # 根据平台代码与密钥材料生成短指纹，用于密钥池标识
@@ -40,6 +43,9 @@ class PlatformAnswer:
     reasoning_summary: str | None = None
     # 完整推理内容（模力指数 data.reasoningProcess.content），不截断
     reasoning_content: str | None = None
+    # 第三方品牌排名载荷（mentionPosition/competitorRankings/allRankings 归一化结果）；
+    # 采集服务据此写入 geo_answer_provider_brand_ranking，不依赖 raw_response_json。
+    provider_ranking: ProviderRankingPayload | None = None
 
 
 @dataclass(frozen=True)

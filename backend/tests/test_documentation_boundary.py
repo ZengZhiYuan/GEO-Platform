@@ -19,6 +19,7 @@ APPROVED_DOCS = {
     # change-notes：功能分支提交的 API / 原型映射文档变更片段
     "docs/change-notes/M-provider-batch-final-sweep.md",
     "docs/change-notes/M-provider-batch-rectangular-chunking.md",
+    "docs/change-notes/M-provider-brand-rankings.md",
     "docs/change-notes/M8-answer-provider-extras.md",
     "docs/change-notes/M8-answer-reasoning.md",
     "docs/change-notes/P-core-keyword-questions.md",
@@ -40,9 +41,11 @@ APPROVED_DOCS = {
     "docs/superpowers/plans/2026-06-30-production-readiness-remediation.md",
     "docs/superpowers/plans/2026-07-07-ai-generation-enable-thinking.md",
     "docs/superpowers/plans/2026-07-08-report-modules-enhancement.md",
+    "docs/superpowers/plans/2026-07-10-agent-prompt-polish.md",
     "docs/superpowers/specs/2026-07-07-ai-generation-enable-thinking-design.md",
     "docs/superpowers/specs/2026-07-08-report-modules-enhancement-design.md",
     "docs/superpowers/specs/2026-07-09-stop-monitoring-molizhishu-design.md",
+    "docs/superpowers/specs/2026-07-10-agent-prompt-polish-design.md",
     # worktree 边界文档
     "docs/worktree-boundaries/geo-agent-analysis.md",
     "docs/worktree-boundaries/geo-frontend-admin.md",
@@ -93,7 +96,7 @@ def test_current_entrypoints_describe_production_scope():
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
 
     assert "生产发布准备与稳定性收口阶段" in readme
-    assert "geo_monitoring_0020" in readme
+    assert "geo_monitoring_0021" in readme
     assert "/runs/{run_id}/progress" in readme
     assert "/runs/{run_id}/stop-monitoring" in readme
     assert "已删除的 MVP、接口缺口清单" in readme

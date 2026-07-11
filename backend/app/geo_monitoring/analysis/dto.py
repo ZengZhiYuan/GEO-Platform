@@ -5,6 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
+# 排名口径来源（与 AnswerInput.rank_source 对齐）
+RANK_SOURCE_LOCAL = "local"
+RANK_SOURCE_MOLIZHISHU = "molizhishu"
+
 
 @dataclass(frozen=True)
 class BrandMentionInput:
@@ -13,6 +17,8 @@ class BrandMentionInput:
     mention_count: int = 0
     first_position: int | None = None
     sentiment: str | None = None
+    # 第三方（模力指数）有效排名；仅 collection_source=molizhishu 由 provider 排名表填充
+    effective_rank: int | None = None
 
 
 @dataclass(frozen=True)
@@ -34,6 +40,8 @@ class AnswerInput:
     brand_mentions: tuple[BrandMentionInput, ...] = ()
     citations: tuple[CitationInput, ...] = ()
     agent_recommendation: bool | None = None
+    # 排名口径来源：local（本地 first_position 相对排名）/ molizhishu（provider effective_rank）
+    rank_source: str = "local"
 
 
 @dataclass(frozen=True)

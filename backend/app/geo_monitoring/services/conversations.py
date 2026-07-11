@@ -17,13 +17,17 @@ from app.geo_monitoring.analysis.brands import (
     compute_sentiment_rates,
     compute_share_of_voice,
 )
-from app.geo_monitoring.analysis.dto import AnswerInput, BrandMentionInput
+from app.geo_monitoring.analysis.dto import AnswerInput
 from app.geo_monitoring.analysis.metrics import (
     _collect_brand_ids,
     compute_brand_rank_rate,
     compute_brand_visibility,
     compute_rate,
     is_valid_answer,
+)
+from app.geo_monitoring.analysis.provider_rankings import (
+    build_brand_mentions,
+    rank_source_for,
 )
 from app.geo_monitoring.models import (
     Answer,
@@ -147,6 +151,7 @@ def _load_summary_answers(
             _answers_base_query(conditions=conditions)
             .options(
                 selectinload(Answer.brand_results),
+                selectinload(Answer.provider_brand_rankings),
                 selectinload(Answer.task),
             )
             .order_by(Answer.prompt_id, Answer.platform_code, Answer.id)
@@ -320,7 +325,9 @@ def _is_answer_valid(answer: Answer) -> bool:
     )
 
 
-def _answer_inputs_from_answers(answers: list[Answer]) -> list[AnswerInput]:
+def _answer_inputs_from_answers(
+    answers: list[Answer], *, collection_source: str = "official"
+) -> list[AnswerInput]:
     rows: list[AnswerInput] = []
     for answer in answers:
         task_status = answer.task.status if answer.task is not None else "failed"
@@ -331,16 +338,8 @@ def _answer_inputs_from_answers(answers: list[Answer]) -> list[AnswerInput]:
                 platform_code=answer.platform_code,
                 task_status=task_status,
                 normalized_text=answer.normalized_text or answer.raw_text or "",
-                brand_mentions=tuple(
-                    BrandMentionInput(
-                        brand_id=result.brand_id,
-                        is_mentioned=result.is_mentioned,
-                        mention_count=result.mention_count,
-                        first_position=result.first_position,
-                        sentiment=result.sentiment,
-                    )
-                    for result in answer.brand_results
-                ),
+                brand_mentions=build_brand_mentions(answer, collection_source=collection_source),
+                rank_source=rank_source_for(collection_source),
             )
         )
     return rows
@@ -371,8 +370,11 @@ def _compute_metrics(
     answers: list[Answer],
     *,
     target_brand_id: int,
+    collection_source: str = "official",
 ) -> dict[str, Any]:
-    answer_inputs = _answer_inputs_from_answers(answers)
+    answer_inputs = _answer_inputs_from_answers(
+        answers, collection_source=collection_source
+    )
     visibility = compute_brand_visibility(
         answer_inputs,
         target_brand_id=target_brand_id,
@@ -433,6 +435,7 @@ def _build_platform_metrics(
     *,
     target_brand_id: int,
     platform_codes: list[str] | None,
+    collection_source: str = "official",
 ) -> list[dict[str, Any]]:
     grouped: dict[str, list[Answer]] = defaultdict(list)
     for answer in answers:
@@ -444,7 +447,11 @@ def _build_platform_metrics(
         platform_answers = grouped.get(code, [])
         if not platform_answers:
             continue
-        payload = _compute_metrics(platform_answers, target_brand_id=target_brand_id)
+        payload = _compute_metrics(
+            platform_answers,
+            target_brand_id=target_brand_id,
+            collection_source=collection_source,
+        )
         metrics.append({"platform_code": code, **payload})
     return metrics
 
@@ -456,8 +463,13 @@ def _build_question_row(
     answers: list[Answer],
     target_brand_id: int,
     platform_codes: list[str] | None,
+    collection_source: str = "official",
 ) -> dict[str, Any]:
-    summary = _compute_metrics(answers, target_brand_id=target_brand_id)
+    summary = _compute_metrics(
+        answers,
+        target_brand_id=target_brand_id,
+        collection_source=collection_source,
+    )
     return {
         "prompt_id": prompt.id,
         "prompt_text": prompt.prompt_text,
@@ -469,6 +481,7 @@ def _build_question_row(
             answers,
             target_brand_id=target_brand_id,
             platform_codes=platform_codes,
+            collection_source=collection_source,
         ),
     }
 
@@ -547,6 +560,7 @@ def list_conversation_questions(
             answers=grouped.get(prompt.id, []),
             target_brand_id=target.id,
             platform_codes=platform_codes,
+            collection_source=run.collection_source,
         )
         for prompt in prompts
     ]

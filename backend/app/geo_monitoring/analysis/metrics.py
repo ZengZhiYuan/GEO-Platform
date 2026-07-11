@@ -8,6 +8,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
 from app.geo_monitoring.analysis.dto import (
+    RANK_SOURCE_MOLIZHISHU,
     AnswerInput,
     BrandMentionInput,
     CitationInput,
@@ -25,6 +26,31 @@ _RECOMMENDATION_PATTERNS = (
     r"recommend(?:ed|s|ing)?\s+{term}",
     r"{term}\s+is\s+(?:highly\s+)?recommended",
 )
+
+
+# 统一排名读取：molizhishu 用 provider effective_rank，本地用 first_position 相对排名。
+# 各 service / 指标函数应调用本函数，避免重复实现 source 判断。
+def resolve_brand_rank(answer: AnswerInput, brand_id: int) -> int | None:
+    if answer.rank_source == RANK_SOURCE_MOLIZHISHU:
+        for mention in answer.brand_mentions:
+            if mention.brand_id == brand_id:
+                return mention.effective_rank
+        return None
+    return _local_relative_rank(answer, brand_id)
+
+
+# 本地口径：按首次出现位置排序得到目标品牌的相对提及排名
+def _local_relative_rank(answer: AnswerInput, brand_id: int) -> int | None:
+    mentioned = [
+        mention
+        for mention in answer.brand_mentions
+        if mention.is_mentioned and mention.first_position is not None
+    ]
+    mentioned.sort(key=lambda item: (item.first_position or 0, item.brand_id))
+    for index, mention in enumerate(mentioned, start=1):
+        if mention.brand_id == brand_id:
+            return index
+    return None
 
 
 def normalize_metric_text(text: str) -> str:
@@ -79,18 +105,9 @@ def compute_brand_visibility(
     )
 
 
-# 计算目标品牌在有效回答中的相对提及排名
+# 计算目标品牌在有效回答中的排名（按 rank_source 选择 effective_rank 或本地相对排名）
 def _brand_rank(answer: AnswerInput, brand_id: int) -> int | None:
-    mentioned = [
-        mention
-        for mention in answer.brand_mentions
-        if mention.is_mentioned and mention.first_position is not None
-    ]
-    mentioned.sort(key=lambda item: (item.first_position or 0, item.brand_id))
-    for index, mention in enumerate(mentioned, start=1):
-        if mention.brand_id == brand_id:
-            return index
-    return None
+    return resolve_brand_rank(answer, brand_id)
 
 
 # 计算目标品牌出现在指定 Top N 排名内的有效回答占比

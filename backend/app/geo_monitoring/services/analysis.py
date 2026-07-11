@@ -533,6 +533,7 @@ def load_run_context(db: Session, run_id: int) -> dict[str, Any]:
             .options(
                 selectinload(Answer.citations),
                 selectinload(Answer.brand_results),
+                selectinload(Answer.provider_brand_rankings),
             )
             .where(
                 QueryTask.run_id == run_id,

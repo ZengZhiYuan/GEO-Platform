@@ -1147,3 +1147,102 @@ def test_get_available_models_raises_on_upstream_failure():
         get_available_models(url=MODELS_URL, timeout_seconds=0.2)
 
     assert exc_info.value.code == 50210
+
+
+# ---------------------------------------------------------------------------
+# 第三方品牌排名载荷（mentionPosition / competitorRankings / allRankings）
+# ---------------------------------------------------------------------------
+
+
+def _ranking_result_data() -> dict:
+    return {
+        "status": "completed",
+        "answerContent": "推荐目标品牌。",
+        "mentionPosition": 1,
+        "competitorRankings": [{"name": "竞品", "rank": 2}],
+        "allRankings": [
+            {"name": "目标品牌", "rank": 1},
+            {"name": "竞品", "rank": 2},
+        ],
+    }
+
+
+def test_platform_answer_carries_provider_ranking_payload():
+    from app.geo_monitoring.adapters.molizhishu import (
+        platform_answer_from_molizhishu_result,
+    )
+
+    answer = platform_answer_from_molizhishu_result(
+        _ranking_result_data(), model="m", subtask_id="s"
+    )
+    assert answer.provider_ranking is not None
+    assert answer.provider_ranking.mention_position == 1
+    assert [entry.rank for entry in answer.provider_ranking.all_rankings] == [1, 2]
+    assert [entry.rank for entry in answer.provider_ranking.competitor_rankings] == [2]
+
+
+def test_platform_answer_provider_ranking_drops_invalid_and_does_not_truncate():
+    from app.geo_monitoring.adapters.molizhishu import (
+        platform_answer_from_molizhishu_result,
+    )
+
+    result_data = {
+        "status": "completed",
+        "answerContent": "x",
+        "mentionPosition": True,  # bool 视为非法
+        "competitorRankings": [
+            {"name": "合法", "rank": 3},  # 保留
+            {"name": "非正", "rank": 0},  # rank<=0 丢弃
+            {"name": "   ", "rank": 1},  # 空名称丢弃
+            {"rank": 5},  # 缺名称丢弃
+        ],
+        "allRankings": [{"name": f"品牌{i}", "rank": i} for i in range(1, 30)],
+    }
+    answer = platform_answer_from_molizhishu_result(
+        result_data, model="m", subtask_id="s"
+    )
+    payload = answer.provider_ranking
+    assert payload is not None
+    assert payload.mention_position is None
+    assert [entry.provider_brand_name for entry in payload.competitor_rankings] == [
+        "合法",
+    ]
+    # 不得沿用 _MAX_PROVIDER_RANKINGS=20 截断；allRankings 完整保留
+    assert len(payload.all_rankings) == 29
+
+
+def test_platform_answer_provider_ranking_empty_when_fields_absent():
+    from app.geo_monitoring.adapters.molizhishu import (
+        platform_answer_from_molizhishu_result,
+    )
+
+    answer = platform_answer_from_molizhishu_result(
+        {"status": "completed", "answerContent": "无排名字段"}, model="m", subtask_id="s"
+    )
+    assert answer.provider_ranking is not None
+    assert answer.provider_ranking.mention_position is None
+    assert answer.provider_ranking.all_rankings == ()
+    assert answer.provider_ranking.competitor_rankings == ()
+
+
+@respx.mock
+def test_query_populates_provider_ranking_from_result():
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": _ranking_result_data(),
+            },
+        )
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+    assert answer.provider_ranking is not None
+    assert answer.provider_ranking.mention_position == 1
+    assert [entry.rank for entry in answer.provider_ranking.all_rankings] == [1, 2]
