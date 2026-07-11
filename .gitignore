@@ -28,6 +28,8 @@ frontend/vite.config.d.ts
 uploads/
 .tmp/
 *.log
+# nacos-sdk 本地 snapshot（含拉取到的配置，可能含密钥）；运行期默认 no_snapshot=True 不落盘
+nacos-data/
 
 # ---- OS / IDE ----
 .DS_Store
