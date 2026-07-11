@@ -317,6 +317,119 @@ def test_one_prompt_one_platform_collects_answer_with_citations(
 
 
 @respx.mock
+def test_completed_answer_persists_provider_citation_index_and_summary(
+    molizhishu_collection_env, session_factory
+):
+    _mock_submit_and_result(
+        first_status="completed",
+        terminal_payload={
+            "success": True,
+            "code": 200,
+            "message": "ok",
+            "data": {
+                "status": "completed",
+                "answerContent": "正文[citation:16]",
+                "citationList": [
+                    {
+                        "index": 16,
+                        "url": "https://example.com/citation",
+                        "title": "正文引用",
+                        "summary": "正文引用摘要",
+                        "site": "CitationSite",
+                    }
+                ],
+                "referenceList": [
+                    {
+                        "index": 1,
+                        "url": "https://example.com/reference",
+                        "title": "不应入库的参考来源",
+                        "summary": "参考来源摘要",
+                        "site": "ReferenceSite",
+                    }
+                ],
+            },
+        },
+    )
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db)
+
+    _dispatch_task(seeded["task_ids"][0])
+
+    with session_factory() as db:
+        answer = answer_repo.get_by_task_id(db, seeded["task_ids"][0])
+        citations = (
+            db.query(AnswerCitation)
+            .filter(AnswerCitation.answer_id == answer.id)
+            .order_by(AnswerCitation.citation_no)
+            .all()
+        )
+        assert len(citations) == 1
+        assert citations[0].citation_no == 16
+        assert citations[0].quoted_text == "正文引用摘要"
+        assert citations[0].url == "https://example.com/citation"
+
+
+@respx.mock
+def test_completed_answer_persists_citations_despite_colliding_indices(
+    molizhishu_collection_env, session_factory
+):
+    """provider index 与位置回退编号碰撞时不能让整条 Answer 落库失败。"""
+    _mock_submit_and_result(
+        first_status="completed",
+        terminal_payload={
+            "success": True,
+            "code": 200,
+            "message": "ok",
+            "data": {
+                "status": "completed",
+                "answerContent": "正文[citation:3]",
+                "citationList": [
+                    {
+                        "index": 3,
+                        "url": "https://example.com/a",
+                        "title": "带 provider 编号的来源",
+                        "summary": "摘要A",
+                        "site": "SiteA",
+                    },
+                    {
+                        "url": "https://example.com/b",
+                        "title": "无编号来源B",
+                        "summary": "摘要B",
+                        "site": "SiteB",
+                    },
+                    {
+                        "url": "https://example.com/c",
+                        "title": "无编号来源C",
+                        "summary": "摘要C",
+                        "site": "SiteC",
+                    },
+                ],
+            },
+        },
+    )
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db)
+
+    _dispatch_task(seeded["task_ids"][0])
+
+    with session_factory() as db:
+        answer = answer_repo.get_by_task_id(db, seeded["task_ids"][0])
+        citations = (
+            db.query(AnswerCitation)
+            .filter(AnswerCitation.answer_id == answer.id)
+            .order_by(AnswerCitation.citation_no)
+            .all()
+        )
+        assert len(citations) == 3
+        assert {c.citation_no for c in citations} == {2, 3, 4}
+        # provider 编号的来源保留 3，使正文 [citation:3] 仍可对齐结构化引用
+        provider_indexed = next(
+            c for c in citations if c.title == "带 provider 编号的来源"
+        )
+        assert provider_indexed.citation_no == 3
+
+
+@respx.mock
 def test_pending_poll_resume_reuses_submitted_task(molizhishu_collection_env, session_factory):
     submit_route = _mock_submit_and_result(first_status="processing")
     with session_factory() as db:
