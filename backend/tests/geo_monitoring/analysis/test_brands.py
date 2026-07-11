@@ -20,7 +20,53 @@ from tests.geo_monitoring.analysis.conftest import (
     COMPETITOR_B_ID,
     TARGET_BRAND_ID,
     make_answer,
+    mention,
 )
+
+
+def test_average_mention_rank_uses_effective_rank_for_molizhishu():
+    # molizhishu：平均排名取 effective_rank；null 不进分子也不进分母
+    answers = [
+        make_answer(
+            answer_id=1,
+            rank_source="molizhishu",
+            brand_mentions=(mention(TARGET_BRAND_ID, mentioned=False, effective_rank=2),),
+        ),
+        make_answer(
+            answer_id=2,
+            rank_source="molizhishu",
+            brand_mentions=(mention(TARGET_BRAND_ID, mentioned=False, effective_rank=4),),
+        ),
+        make_answer(
+            answer_id=3,
+            rank_source="molizhishu",
+            brand_mentions=(mention(TARGET_BRAND_ID, mentioned=False, effective_rank=None),),
+        ),
+    ]
+    average = compute_average_mention_rank(answers, TARGET_BRAND_ID)
+    assert average == Decimal("3")  # (2 + 4) / 2
+
+
+def test_average_mention_rank_local_still_uses_relative_first_position():
+    answers = [
+        make_answer(
+            answer_id=1,
+            brand_mentions=(
+                mention(COMPETITOR_A_ID, first_position=0),
+                mention(TARGET_BRAND_ID, first_position=10),
+            ),
+        ),
+        make_answer(
+            answer_id=2,
+            brand_mentions=(
+                mention(COMPETITOR_A_ID, first_position=10),
+                mention(TARGET_BRAND_ID, first_position=0),
+            ),
+        ),
+    ]
+    average = compute_average_mention_rank(answers, TARGET_BRAND_ID)
+    # 本地相对排名：answer1=2, answer2=1 → 平均 1.5
+    assert average == Decimal("1.5")
 
 
 def _mention(

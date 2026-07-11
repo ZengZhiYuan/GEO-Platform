@@ -40,6 +40,10 @@ from app.geo_monitoring.analysis.metrics import (
     compute_rate,
     filter_valid_answers,
 )
+from app.geo_monitoring.analysis.provider_rankings import (
+    build_brand_mentions,
+    rank_source_for,
+)
 from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.services.analysis import (
     AgentExecution,
@@ -123,23 +127,19 @@ async def _safe_generate_structured(
 
 
 # 将 ORM 回答行转换为分析用 AnswerInput DTO
-def _answer_input_from_row(answer: Any, task_status: str = "success") -> AnswerInput:
+def _answer_input_from_row(
+    answer: Any,
+    task_status: str = "success",
+    *,
+    collection_source: str = "official",
+) -> AnswerInput:
     return AnswerInput(
         answer_id=answer.id,
         prompt_id=answer.prompt_id,
         platform_code=answer.platform_code,
         task_status=task_status,
         normalized_text=answer.normalized_text or "",
-        brand_mentions=tuple(
-            BrandMentionInput(
-                brand_id=result.brand_id,
-                is_mentioned=result.is_mentioned,
-                mention_count=result.mention_count,
-                first_position=result.first_position,
-                sentiment=result.sentiment,
-            )
-            for result in answer.brand_results
-        ),
+        brand_mentions=build_brand_mentions(answer, collection_source=collection_source),
         citations=tuple(
             CitationInput(
                 citation_no=citation.citation_no,
@@ -151,6 +151,7 @@ def _answer_input_from_row(answer: Any, task_status: str = "success") -> AnswerI
             for citation in answer.citations
         ),
         agent_recommendation=None,
+        rank_source=rank_source_for(collection_source),
     )
 
 
@@ -186,8 +187,9 @@ def _recommendation_bool(output: RecommendationIntentOutput) -> bool | None:
 def load_run_data(state: AnalysisState, *, db: Session) -> AnalysisState:
     run_id = state["run_id"]
     context = load_run_context(db, run_id)
+    collection_source = context["run"].collection_source
     answers = [
-        _answer_input_from_row(answer)
+        _answer_input_from_row(answer, collection_source=collection_source)
         for answer in context["answers"]
     ]
     valid_answers = filter_valid_answers(answers)
@@ -203,6 +205,7 @@ def load_run_data(state: AnalysisState, *, db: Session) -> AnalysisState:
         "competitor_brand_ids": list(context["competitor_brand_ids"]),
         "brand_names": context["brand_names"],
         "official_domain": context["official_domain"],
+        "rank_source": rank_source_for(collection_source),
         "answers": [serialize_state({"answer": answer})["answer"] for answer in answers],
         "valid_answer_count": len(valid_answers),
         "classifications": {},
@@ -606,6 +609,7 @@ def _deserialize_answer(payload: dict[str, Any]) -> AnswerInput:
             CitationInput(**citation) for citation in payload.get("citations", [])
         ),
         agent_recommendation=payload.get("agent_recommendation"),
+        rank_source=payload.get("rank_source", "local"),
     )
 
 

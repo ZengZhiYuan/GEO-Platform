@@ -564,6 +564,417 @@ def test_molizhishu_success_syncs_provider_task_fields(session_factory, tmp_path
         assert task.provider_result_json["answerContent"] == "普通回答，不含任何品牌提及。"
 
 
+def _ranking_platform_answer(
+    *,
+    answer_text: str = "推荐目标品牌、竞品A 与未知品牌。",
+    mention_position: int | None = 1,
+    all_rankings: list[dict] | None = None,
+    competitor_rankings: list[dict] | None = None,
+) -> PlatformAnswer:
+    from app.geo_monitoring.adapters.molizhishu import (
+        platform_answer_from_molizhishu_result,
+    )
+
+    data: dict = {
+        "status": "completed",
+        "answerContent": answer_text,
+    }
+    if mention_position is not None:
+        data["mentionPosition"] = mention_position
+    if all_rankings is not None:
+        data["allRankings"] = all_rankings
+    if competitor_rankings is not None:
+        data["competitorRankings"] = competitor_rankings
+    return platform_answer_from_molizhishu_result(
+        data, model="molizhishu:doubao", subtask_id="sub-1"
+    )
+
+
+def _ranking_rows(db, task_id: int) -> list:
+    from sqlalchemy import select
+
+    from app.geo_monitoring.models import AnswerProviderBrandRanking
+
+    answer = answer_repo.get_by_task_id(db, task_id)
+    assert answer is not None, "answer not persisted"
+    return list(
+        db.execute(
+            select(AnswerProviderBrandRanking).where(
+                AnswerProviderBrandRanking.answer_id == answer.id,
+                AnswerProviderBrandRanking.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
+def test_molizhishu_persists_provider_brand_rankings_for_target_competitor_unknown(
+    session_factory, tmp_path
+):
+    with session_factory() as db:
+        seeded = _seed_molizhishu_persist_graph(db)
+        competitor = Brand(
+            project_id=seeded["project_id"],
+            brand_name="竞品A",
+            brand_type="competitor",
+            status="active",
+        )
+        db.add(competitor)
+        db.commit()
+        competitor_id = competitor.id
+
+    _persist_molizhishu_answer(
+        session_factory,
+        tmp_path,
+        seeded,
+        _ranking_platform_answer(
+            mention_position=1,
+            all_rankings=[
+                {"name": "目标品牌", "rank": 1},
+                {"name": "竞品A", "rank": 2},
+                {"name": "未知品牌", "rank": 3},
+            ],
+            competitor_rankings=[{"name": "竞品A", "rank": 2}],
+        ),
+    )
+    with session_factory() as db:
+        rows = _ranking_rows(db, seeded["task_id"])
+        by_name = {row.provider_brand_name: row for row in rows}
+
+        # 目标品牌：在 allRankings 命中，effective_rank 取 all_rank
+        target = by_name["目标品牌"]
+        assert target.is_target is True
+        assert target.brand_id == seeded["target_brand_id"]
+        assert target.effective_rank == 1
+        assert target.effective_rank_source == "all_rankings"
+        assert target.provider_name == "molizhishu"
+
+        # 已配置竞品：brand_id 解析到竞品
+        competitor = by_name["竞品A"]
+        assert competitor.is_target is False
+        assert competitor.brand_id == competitor_id
+        assert competitor.effective_rank == 2
+
+        # 未知品牌：brand_id 为空但仍落库
+        unknown = by_name["未知品牌"]
+        assert unknown.is_target is False
+        assert unknown.brand_id is None
+        assert unknown.effective_rank == 3
+
+        # 每个 Answer 至多一条 is_target=true
+        assert sum(1 for row in rows if row.is_target) == 1
+
+
+def test_molizhishu_always_persists_target_ranking_row_when_not_mentioned(
+    session_factory, tmp_path
+):
+    with session_factory() as db:
+        seeded = _seed_molizhishu_persist_graph(db)
+
+    _persist_molizhishu_answer(
+        session_factory,
+        tmp_path,
+        seeded,
+        _ranking_platform_answer(
+            mention_position=None,
+            all_rankings=[{"name": "其它品牌", "rank": 1}],
+            competitor_rankings=None,
+        ),
+    )
+    with session_factory() as db:
+        rows = _ranking_rows(db, seeded["task_id"])
+        target_rows = [row for row in rows if row.is_target]
+        assert len(target_rows) == 1
+        target = target_rows[0]
+        assert target.brand_id == seeded["target_brand_id"]
+        assert target.effective_rank is None
+        assert target.effective_rank_source is None
+        assert target.mention_position is None
+
+
+def test_molizhishu_provider_ranking_persist_is_idempotent(session_factory, tmp_path):
+    with session_factory() as db:
+        seeded = _seed_molizhishu_persist_graph(db)
+
+    answer = _ranking_platform_answer(
+        all_rankings=[{"name": "目标品牌", "rank": 1}],
+    )
+    _persist_molizhishu_answer(session_factory, tmp_path, seeded, answer)
+    # 再次写入（模拟重复 callback / 轮询）：不应产生重复排名行
+    _persist_molizhishu_answer(session_factory, tmp_path, seeded, answer)
+    with session_factory() as db:
+        rows = _ranking_rows(db, seeded["task_id"])
+        assert len(rows) == 1
+        assert rows[0].provider_brand_name == "目标品牌"
+
+
+def test_molizhishu_answer_deletion_cascades_to_provider_rankings(
+    session_factory, tmp_path
+):
+    from sqlalchemy import select, text
+
+    from app.geo_monitoring.models import AnswerProviderBrandRanking
+
+    with session_factory() as db:
+        seeded = _seed_molizhishu_persist_graph(db)
+
+    _persist_molizhishu_answer(
+        session_factory,
+        tmp_path,
+        seeded,
+        _ranking_platform_answer(all_rankings=[{"name": "目标品牌", "rank": 1}]),
+    )
+    with session_factory() as db:
+        answer = answer_repo.get_by_task_id(db, seeded["task_id"])
+        answer_id = answer.id
+        # SQLite 默认不开启外键；显式开启以验证 FK ON DELETE CASCADE（生产 PostgreSQL 行为）
+        db.execute(text("PRAGMA foreign_keys=ON"))
+        db.execute(text("DELETE FROM geo_answer WHERE id = :aid"), {"aid": answer_id})
+        db.commit()
+    with session_factory() as db:
+        remaining = (
+            db.execute(
+                select(AnswerProviderBrandRanking).where(
+                    AnswerProviderBrandRanking.answer_id == answer_id
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert remaining == []
+
+
+def test_molizhishu_brand_hard_delete_keeps_provider_brand_name(
+    session_factory, tmp_path
+):
+    from sqlalchemy import select, text
+
+    from app.geo_monitoring.models import AnswerProviderBrandRanking
+
+    with session_factory() as db:
+        seeded = _seed_molizhishu_persist_graph(db)
+        target_brand_id = seeded["target_brand_id"]
+
+    _persist_molizhishu_answer(
+        session_factory,
+        tmp_path,
+        seeded,
+        _ranking_platform_answer(all_rankings=[{"name": "目标品牌", "rank": 1}]),
+    )
+    with session_factory() as db:
+        answer = answer_repo.get_by_task_id(db, seeded["task_id"])
+        ranking_id = (
+            db.execute(
+                select(AnswerProviderBrandRanking.id).where(
+                    AnswerProviderBrandRanking.answer_id == answer.id
+                )
+            )
+            .scalars()
+            .one()
+        )
+
+        # 硬删除品牌：FK ondelete=SET NULL 置空 brand_id（AnswerBrandResult 为 CASCADE
+        # 随之删除），但 provider 品牌名始终保留，排名行不丢失。
+        db.execute(text("PRAGMA foreign_keys=ON"))
+        db.execute(text("DELETE FROM geo_brand WHERE id = :bid"), {"bid": target_brand_id})
+        db.commit()
+        db.expire_all()
+
+        ranking_after = db.get(AnswerProviderBrandRanking, ranking_id)
+        assert ranking_after is not None
+        assert ranking_after.brand_id is None
+        assert ranking_after.provider_brand_name == "目标品牌"
+
+
+def test_molizhishu_persists_full_all_rankings_without_truncation(
+    session_factory, tmp_path
+):
+    with session_factory() as db:
+        seeded = _seed_molizhishu_persist_graph(db)
+
+    _persist_molizhishu_answer(
+        session_factory,
+        tmp_path,
+        seeded,
+        _ranking_platform_answer(
+            mention_position=None,
+            all_rankings=[{"name": f"品牌{i}", "rank": i} for i in range(1, 26)],
+        ),
+    )
+    with session_factory() as db:
+        rows = _ranking_rows(db, seeded["task_id"])
+        # 25 条 allRankings 全部落库 + 1 条目标行（目标不在 rankings）
+        assert len(rows) == 26
+
+
+def test_molizhishu_metrics_use_provider_effective_rank_without_local_fallback(
+    session_factory, tmp_path
+):
+    from app.geo_monitoring.analysis.dto import AnswerInput
+    from app.geo_monitoring.analysis.metrics import compute_brand_rank_rate
+    from app.geo_monitoring.analysis.provider_rankings import (
+        build_brand_mentions,
+        rank_source_for,
+    )
+
+    with session_factory() as db:
+        seeded = _seed_molizhishu_persist_graph(db)
+        target_brand_id = seeded["target_brand_id"]
+        prompt_id = seeded["prompt_id"]
+
+    # 回答正文不含目标品牌（本地匹配 first_position=None），但 provider 给出目标排名 2。
+    _persist_molizhishu_answer(
+        session_factory,
+        tmp_path,
+        seeded,
+        _ranking_platform_answer(
+            answer_text="普通回答，正文不包含任何品牌名称。",
+            mention_position=2,
+            all_rankings=[{"name": "目标品牌", "rank": 2}],
+        ),
+    )
+    with session_factory() as db:
+        answer = answer_repo.get_by_task_id(db, seeded["task_id"])
+        # molizhishu 口径：effective_rank=2 命中 Top3，不命中 Top1；不回退本地 first_position
+        mentions = build_brand_mentions(answer, collection_source="molizhishu")
+        target_mention = next(m for m in mentions if m.brand_id == target_brand_id)
+        assert target_mention.first_position is None  # 本地未匹配
+        assert target_mention.effective_rank == 2  # provider 排名注入
+
+        molizhishu_input = AnswerInput(
+            answer_id=answer.id,
+            prompt_id=prompt_id,
+            platform_code=answer.platform_code,
+            task_status="success",
+            normalized_text=answer.normalized_text or "x",
+            brand_mentions=mentions,
+            rank_source=rank_source_for("molizhishu"),
+        )
+        top1 = compute_brand_rank_rate(
+            [molizhishu_input], target_brand_id=target_brand_id, max_rank=1
+        )
+        top3 = compute_brand_rank_rate(
+            [molizhishu_input], target_brand_id=target_brand_id, max_rank=3
+        )
+        assert top1.numerator == 0
+        assert top1.denominator == 1
+        assert top3.numerator == 1
+        assert top3.denominator == 1
+
+        # 本地口径：first_position=None → 目标无排名，不回退 provider
+        local_mentions = build_brand_mentions(answer, collection_source="official")
+        local_input = AnswerInput(
+            answer_id=answer.id,
+            prompt_id=prompt_id,
+            platform_code=answer.platform_code,
+            task_status="success",
+            normalized_text=answer.normalized_text or "x",
+            brand_mentions=local_mentions,
+            rank_source=rank_source_for("official"),
+        )
+        local_top3 = compute_brand_rank_rate(
+            [local_input], target_brand_id=target_brand_id, max_rank=3
+        )
+        assert local_top3.numerator == 0
+
+
+def test_official_run_does_not_persist_provider_rankings(session_factory, tmp_path):
+    # 非 molizhishu 运行不应写入第三方排名表
+    runtime = _make_collection_runtime(session_factory, tmp_path)
+    with session_factory() as db:
+        project = MonitorProject(project_name="官方采集", status="active")
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id, brand_name="目标", brand_type="target", status="active"
+        )
+        db.add(target)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(prompt_set_id=prompt_set.id, prompt_code="p", prompt_text="问")
+        db.add(prompt)
+        db.flush()
+        db.add(
+            AIPlatform(
+                platform_code="qwen",
+                platform_name="通义",
+                model_name="qwen",
+                adapter_type="openai_compatible",
+                enabled=True,
+            )
+        )
+        run = MonitorRun(
+            run_no="RUN-OFF",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="official",
+            platform_codes=["qwen"],
+            total_tasks=1,
+            expected_query_count=1,
+        )
+        db.add(run)
+        db.flush()
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="qwen",
+            idempotency_key="off-1",
+            status="running",
+        )
+        db.add(task)
+        db.commit()
+        task_id = task.id
+        project_id = project.id
+
+    from app.geo_monitoring.adapters.base import PlatformAnswer as _PA
+
+    official_answer = _PA(
+        text="官方回答",
+        citations=[],
+        model="qwen",
+        usage={},
+        latency_ms=10,
+        provider_request_id="req-1",
+    )
+    with session_factory() as db:
+        task = db.get(QueryTask, task_id)
+        snapshot = collection_service.TaskSnapshot(
+            task_id=task.id,
+            run_id=task.run_id,
+            prompt_id=task.prompt_id,
+            platform_code=task.platform_code,
+            idempotency_key=task.idempotency_key,
+            prompt_text="问",
+            model_name="qwen",
+            project_id=project_id,
+            collection_source="official",
+            provider_mode="standard",
+            provider_screenshot=0,
+            region_code=None,
+            aidso_thinking_enabled=False,
+            request_json=task.request_json,
+            reclaim=False,
+        )
+    collection_service._persist_success(runtime, snapshot, official_answer)
+    with session_factory() as db:
+        from sqlalchemy import select
+
+        from app.geo_monitoring.models import AnswerProviderBrandRanking
+
+        rows = (
+            db.execute(select(AnswerProviderBrandRanking))
+            .scalars()
+            .all()
+        )
+        assert rows == []
+
+
 def test_molizhishu_failure_sets_provider_error_message(session_factory, tmp_path):
     runtime = _make_collection_runtime(session_factory, tmp_path)
     with session_factory() as db:

@@ -17,6 +17,9 @@ from app.geo_monitoring.api.metadata import router as metadata_router
 from app.geo_monitoring.api.monitor_setup import router as monitor_setup_router
 from app.geo_monitoring.api.platforms import router as platforms_router
 from app.geo_monitoring.api.project_drafts import router as project_drafts_router
+from app.geo_monitoring.api.provider_brand_analysis import (
+    router as provider_brand_analysis_router,
+)
 from app.geo_monitoring.api.project_overview import router as project_overview_router
 from app.geo_monitoring.api.projects import router as projects_router
 from app.geo_monitoring.api.prompt_library import router as prompt_library_router
@@ -49,6 +52,7 @@ _SUB_ROUTERS = (
     analysis_router,
     dashboard_router,
     reports_router,
+    provider_brand_analysis_router,
 )
 
 _PUBLIC_SUB_ROUTERS = (provider_callbacks_router,)

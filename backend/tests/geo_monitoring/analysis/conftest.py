@@ -35,6 +35,7 @@ def make_answer(
     brand_mentions: tuple[BrandMentionInput, ...] = (),
     citations: tuple[CitationInput, ...] = (),
     agent_recommendation: bool | None = None,
+    rank_source: str = "local",
 ) -> AnswerInput:
     return AnswerInput(
         answer_id=answer_id,
@@ -45,6 +46,7 @@ def make_answer(
         brand_mentions=brand_mentions,
         citations=citations,
         agent_recommendation=agent_recommendation,
+        rank_source=rank_source,
     )
 
 
@@ -55,6 +57,7 @@ def mention(
     mention_count: int = 1,
     first_position: int | None = 0,
     sentiment: str | None = None,
+    effective_rank: int | None = None,
 ) -> BrandMentionInput:
     return BrandMentionInput(
         brand_id=brand_id,
@@ -62,6 +65,7 @@ def mention(
         mention_count=mention_count if mentioned else 0,
         first_position=first_position if mentioned else None,
         sentiment=sentiment,
+        effective_rank=effective_rank,
     )
 
 

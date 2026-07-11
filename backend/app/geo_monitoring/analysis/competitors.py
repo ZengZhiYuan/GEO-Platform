@@ -10,7 +10,11 @@ from app.geo_monitoring.analysis.dto import (
     PromptCompetitivenessRow,
     RateMetric,
 )
-from app.geo_monitoring.analysis.metrics import compute_rate, filter_valid_answers
+from app.geo_monitoring.analysis.metrics import (
+    compute_rate,
+    filter_valid_answers,
+    resolve_brand_rank,
+)
 
 _RANK_SCORES = {
     1: Decimal("100"),
@@ -114,21 +118,13 @@ def compute_prompt_competitiveness_rows(
     rows: list[PromptCompetitivenessRow] = []
     for (prompt_id, platform_code), prompt_answers in sorted(grouped.items()):
         answer = prompt_answers[0]
-        # 按首次出现位置排序并计算各品牌排名
-        mentioned = [
-            mention
-            for mention in answer.brand_mentions
-            if mention.is_mentioned and mention.first_position is not None
-        ]
-        mentioned.sort(key=lambda item: (item.first_position or 0, item.brand_id))
-        rank_by_brand = {
-            mention.brand_id: index + 1 for index, mention in enumerate(mentioned)
-        }
-        target_rank = rank_by_brand.get(target_brand_id)
+        # 目标与竞品排名统一按 rank_source 读取（molizhishu 取 effective_rank，
+        # 本地取 first_position 相对排名）
+        target_rank = resolve_brand_rank(answer, target_brand_id)
         competitors_json = tuple(
             {
                 "brand_id": brand_id,
-                "rank": rank_by_brand.get(brand_id),
+                "rank": resolve_brand_rank(answer, brand_id),
             }
             for brand_id in competitor_brand_ids
         )

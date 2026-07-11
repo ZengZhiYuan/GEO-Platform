@@ -12,8 +12,12 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.exceptions import BusinessException
 from app.geo_monitoring.analysis.brands import BrandProfile, compute_brand_metrics_rows
-from app.geo_monitoring.analysis.dto import AnswerInput, BrandMentionInput
+from app.geo_monitoring.analysis.dto import AnswerInput
 from app.geo_monitoring.analysis.metrics import compute_brand_rank_rate, compute_rate
+from app.geo_monitoring.analysis.provider_rankings import (
+    build_brand_mentions,
+    rank_source_for,
+)
 from app.geo_monitoring.models import Answer, Brand, MonitorRun, QueryTask
 from app.geo_monitoring.services.analysis import PlatformAnalysis
 from app.geo_monitoring.services.dashboard import _select_latest_run
@@ -293,7 +297,7 @@ def _answer_filter_conditions(
     return conditions
 
 
-def _answer_input_from_row(answer: Answer) -> AnswerInput:
+def _answer_input_from_row(answer: Answer, *, collection_source: str = "official") -> AnswerInput:
     task_status = answer.task.status if answer.task is not None else "failed"
     return AnswerInput(
         answer_id=answer.id,
@@ -301,16 +305,8 @@ def _answer_input_from_row(answer: Answer) -> AnswerInput:
         platform_code=answer.platform_code,
         task_status=task_status,
         normalized_text=answer.normalized_text or answer.raw_text or "",
-        brand_mentions=tuple(
-            BrandMentionInput(
-                brand_id=result.brand_id,
-                is_mentioned=result.is_mentioned,
-                mention_count=result.mention_count,
-                first_position=result.first_position,
-                sentiment=result.sentiment,
-            )
-            for result in answer.brand_results
-        ),
+        brand_mentions=build_brand_mentions(answer, collection_source=collection_source),
+        rank_source=rank_source_for(collection_source),
     )
 
 
@@ -335,6 +331,7 @@ def _load_answers(
             .where(*conditions)
             .options(
                 selectinload(Answer.brand_results),
+                selectinload(Answer.provider_brand_rankings),
                 selectinload(Answer.task),
             )
             .order_by(Answer.id)
@@ -348,6 +345,7 @@ def _aggregate_from_answers(
     answers: list[Answer],
     *,
     brands: list[Brand],
+    collection_source: str = "official",
 ) -> dict[int, _AggBrandRow]:
     profiles = tuple(
         BrandProfile(
@@ -357,7 +355,10 @@ def _aggregate_from_answers(
         )
         for brand in brands
     )
-    answer_inputs = [_answer_input_from_row(answer) for answer in answers]
+    answer_inputs = [
+        _answer_input_from_row(answer, collection_source=collection_source)
+        for answer in answers
+    ]
     rows = compute_brand_metrics_rows(answer_inputs, brands=profiles)
     buckets: dict[int, _AggBrandRow] = {}
     for row in rows:
@@ -391,8 +392,12 @@ def _compute_top1_rate_from_answers(
     answers: list[Answer],
     *,
     target_brand_id: int,
+    collection_source: str = "official",
 ) -> str | None:
-    answer_inputs = [_answer_input_from_row(answer) for answer in answers]
+    answer_inputs = [
+        _answer_input_from_row(answer, collection_source=collection_source)
+        for answer in answers
+    ]
     metric = compute_brand_rank_rate(
         answer_inputs,
         target_brand_id=target_brand_id,
@@ -466,15 +471,68 @@ def _empty_trends() -> dict[str, list[Any]]:
     }
 
 
+def _augment_average_rank_board_with_unknown_brands(
+    db: Session,
+    *,
+    run: MonitorRun,
+    platform_codes: list[str] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    boards: dict[str, list[dict[str, Any]]],
+) -> None:
+    """模力指数运行：将 allRankings 中未配置品牌的平均排名补入榜单。"""
+    from app.geo_monitoring.services.provider_brand_analysis import (
+        aggregate_provider_brand_rankings,
+    )
+
+    # 用不分页聚合，确保 >200 个未知品牌也能完整补入榜单
+    ranking_items = aggregate_provider_brand_rankings(
+        db,
+        run_id=run.id,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    existing_keys = {item.get("brand_key") for item in boards["average_rank"]}
+    for item in ranking_items:
+        if item["is_configured"] or item["average_rank"] is None:
+            continue
+        if item["brand_key"] in existing_keys:
+            continue
+        boards["average_rank"].append(
+            {
+                "brand_id": None,
+                "brand_name": item["provider_brand_name"],
+                "provider_brand_name": item["provider_brand_name"],
+                "brand_key": item["brand_key"],
+                "is_configured": False,
+                "mention_rate": None,
+                "mention_count": item["observation_count"],
+                "average_rank": item["average_rank"],
+                "share_of_voice": None,
+                "is_target": False,
+            }
+        )
+    boards["average_rank"].sort(
+        key=lambda row: (
+            Decimal(row.get("average_rank") or "0"),
+            -(Decimal(row.get("mention_rate") or "0")),
+            row.get("brand_key") or row.get("brand_name") or "",
+        )
+    )
+
+
 def _empty_payload(
     *,
     run_id: int | None,
     brand_scope: str,
     target_brand: Brand,
+    rank_source: str = "local",
 ) -> dict[str, Any]:
     return {
         "run_id": run_id,
         "brand_scope": brand_scope,
+        "rank_source": rank_source,
         "target_brand": {
             "brand_id": target_brand.id,
             "brand_name": target_brand.brand_name,
@@ -522,9 +580,11 @@ def get_competitor_analysis(
             run_id=None,
             brand_scope=normalized_scope,
             target_brand=target_brand,
+            rank_source="local",
         )
         return payload
 
+    rank_source = rank_source_for(run.collection_source)
     analysis_rows = _load_platform_analyses(
         db,
         run_id=run.id,
@@ -535,6 +595,7 @@ def get_competitor_analysis(
             run_id=run.id,
             brand_scope=normalized_scope,
             target_brand=target_brand,
+            rank_source=rank_source,
         )
 
     use_answer_recompute = start_at is not None or end_at is not None
@@ -550,7 +611,11 @@ def get_competitor_analysis(
             end_at=end_at,
         )
         if filtered_answers:
-            buckets = _aggregate_from_answers(filtered_answers, brands=scoped_brands)
+            buckets = _aggregate_from_answers(
+                filtered_answers,
+                brands=scoped_brands,
+                collection_source=run.collection_source,
+            )
     else:
         buckets = _aggregate_platform_analyses(
             analysis_rows,
@@ -563,6 +628,7 @@ def get_competitor_analysis(
             run_id=run.id,
             brand_scope=normalized_scope,
             target_brand=target_brand,
+            rank_source=rank_source,
         )
 
     if target_brand.id not in buckets:
@@ -575,11 +641,22 @@ def get_competitor_analysis(
     target_bucket = buckets[target_brand.id]
     target_row = _board_payload(target_bucket, target_brand_id=target_brand.id)
     boards = _build_boards(buckets, target_brand_id=target_brand.id)
+    # 模力指数运行：将 allRankings 中的未知品牌补入平均排名榜
+    if rank_source == "molizhishu":
+        _augment_average_rank_board_with_unknown_brands(
+            db,
+            run=run,
+            platform_codes=platform_codes,
+            start_at=start_at,
+            end_at=end_at,
+            boards=boards,
+        )
     if use_answer_recompute:
         top1_rate = (
             _compute_top1_rate_from_answers(
                 filtered_answers or [],
                 target_brand_id=target_brand.id,
+                collection_source=run.collection_source,
             )
             if filtered_answers
             else None
@@ -590,6 +667,7 @@ def get_competitor_analysis(
     return {
         "run_id": run.id,
         "brand_scope": normalized_scope,
+        "rank_source": rank_source,
         "target_brand": {
             "brand_id": target_brand.id,
             "brand_name": target_brand.brand_name,

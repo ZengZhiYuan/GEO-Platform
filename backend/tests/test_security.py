@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from app.core.logging import StructuredJsonFormatter, redact_sensitive_text
 from app.core.exceptions import register_exception_handlers
@@ -382,6 +383,152 @@ def test_api_auth_tenant_isolation_hides_sub_resources_by_id(auth_enabled_client
             json=json_body,
         )
         assert response.json()["code"] == 40400, url
+
+
+def test_provider_brand_rankings_isolated_by_tenant(
+    auth_enabled_client, session_factory
+):
+    """新排名接口必须按 project_id 做租户归属校验，禁止跨租户读取。"""
+    from datetime import datetime, timezone
+
+    from app.geo_monitoring.models import (
+        AIPlatform,
+        Answer,
+        AnswerProviderBrandRanking,
+        Brand,
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+        QueryTask,
+    )
+
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="租户A排名项目", status="active", tenant_id=100
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+            tenant_id=100,
+        )
+        db.add(target)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(prompt_set_id=prompt_set.id, prompt_code="q1", prompt_text="q")
+        db.add(prompt)
+        db.flush()
+        existing = db.execute(
+            select(AIPlatform).where(AIPlatform.platform_code == "molizhishu_doubao_web")
+        ).scalar_one_or_none()
+        if existing is None:
+            db.add(
+                AIPlatform(
+                    platform_code="molizhishu_doubao_web",
+                    platform_name="豆包",
+                    model_name="molizhishu:doubao",
+                    adapter_type="molizhishu",
+                    extra_config={"molizhishu_platform": "doubao"},
+                    enabled=True,
+                )
+            )
+        run = MonitorRun(
+            run_no="RUN-TENANT-A",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="molizhishu",
+            platform_codes=["molizhishu_doubao_web"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+            tenant_id=100,
+        )
+        db.add(run)
+        db.flush()
+        now = datetime.now(timezone.utc)
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="molizhishu_doubao_web",
+            idempotency_key="RUN-TENANT-A",
+            status="success",
+            tenant_id=100,
+        )
+        db.add(task)
+        db.flush()
+        answer = Answer(
+            task_id=task.id,
+            platform_code="molizhishu_doubao_web",
+            prompt_id=prompt.id,
+            raw_text="回答",
+            normalized_text="回答",
+            collected_at=now,
+            tenant_id=100,
+        )
+        db.add(answer)
+        db.flush()
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer.id,
+                provider_name="molizhishu",
+                brand_id=target.id,
+                provider_brand_name="目标品牌",
+                normalized_brand_name="目标品牌",
+                is_target=True,
+                in_all_rankings=True,
+                in_competitor_rankings=False,
+                all_rank=1,
+                effective_rank=1,
+                effective_rank_source="all_rankings",
+                tenant_id=100,
+            )
+        )
+        db.commit()
+        project_id = project.id
+        run_id = run.id
+
+    headers_b = {"Authorization": "Bearer tenant-b-token"}
+    # 租户 B 访问租户 A 的排名榜 / 趋势 → 拒绝
+    forbidden_list = auth_enabled_client.get(
+        f"/api/geo-monitoring/projects/{project_id}/provider-brand-rankings",
+        params={"run_id": run_id},
+        headers=headers_b,
+    )
+    assert forbidden_list.json()["code"] == 40400
+    forbidden_trends = auth_enabled_client.get(
+        f"/api/geo-monitoring/projects/{project_id}/provider-brand-rankings/trends",
+        params={"brand_key": "目标品牌"},
+        headers=headers_b,
+    )
+    assert forbidden_trends.json()["code"] == 40400
+    # 缺省 run_id（_select_latest_run）同样受租户校验保护
+    forbidden_default = auth_enabled_client.get(
+        f"/api/geo-monitoring/projects/{project_id}/provider-brand-rankings",
+        headers=headers_b,
+    )
+    assert forbidden_default.json()["code"] == 40400
+
+    # 租户 A 访问自己的排名榜 → 放行
+    headers_a = {"Authorization": "Bearer tenant-a-token"}
+    allowed = auth_enabled_client.get(
+        f"/api/geo-monitoring/projects/{project_id}/provider-brand-rankings",
+        params={"run_id": run_id},
+        headers=headers_a,
+    )
+    assert allowed.json()["code"] == 0
 
 
 def test_provider_callback_does_not_require_bearer_auth(

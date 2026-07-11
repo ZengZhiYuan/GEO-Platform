@@ -20,6 +20,10 @@ from app.geo_monitoring.adapters.errors import (
     classify_http_status,
     classify_molizhishu_error,
 )
+from app.geo_monitoring.analysis.provider_rankings import (
+    ProviderRankingPayload,
+    parse_provider_ranking_payload,
+)
 
 _PENDING_STATUSES = frozenset({"pending", "assigned", "processing"})
 _TERMINAL_FAILURE_STATUSES = frozenset({"failed", "error"})
@@ -163,6 +167,7 @@ class MolizhishuAdapter:
             provider_sentiment=_extract_provider_sentiment(result_data),
             reasoning_summary=_extract_reasoning_summary(result_data),
             reasoning_content=_extract_reasoning_content(result_data),
+            provider_ranking=_extract_provider_ranking(result_data),
         )
 
     async def _submit_task(
@@ -543,6 +548,11 @@ def _extract_reasoning_content(data: dict[str, Any]) -> str | None:
     return None
 
 
+def _extract_provider_ranking(data: dict[str, Any]) -> ProviderRankingPayload:
+    # data 可能是完整信封（含 data 键），也可能直接是结果子树；统一取 data 子树解析。
+    return parse_provider_ranking_payload(_result_payload(data))
+
+
 def _extract_icon_url(item: dict[str, Any]) -> str | None:
     """从 citation/reference 项提取 icon URL，兼容字符串与对象形式。"""
     icon = item.get("icon")
@@ -778,6 +788,7 @@ def platform_answer_from_molizhishu_result(
         provider_sentiment=_extract_provider_sentiment(envelope),
         reasoning_summary=_extract_reasoning_summary(envelope),
         reasoning_content=_extract_reasoning_content(envelope),
+        provider_ranking=_extract_provider_ranking(envelope),
     )
 
 

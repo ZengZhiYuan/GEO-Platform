@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.exceptions import BusinessException
-from app.geo_monitoring.analysis.dto import AnswerInput, BrandMentionInput
+from app.geo_monitoring.analysis.dto import AnswerInput
 from app.geo_monitoring.analysis.brands import (
     compute_average_mention_rank,
     compute_brand_mention_count,
@@ -22,6 +22,10 @@ from app.geo_monitoring.analysis.metrics import (
     compute_brand_rank_rate,
     compute_brand_visibility,
     compute_rate,
+)
+from app.geo_monitoring.analysis.provider_rankings import (
+    build_brand_mentions,
+    rank_source_for,
 )
 from app.geo_monitoring.models import AIPlatform, Answer, Brand, MonitorRun, QueryTask
 from app.geo_monitoring.services.analysis import MetricSnapshot, PlatformAnalysis
@@ -828,6 +832,7 @@ def _load_overview_answers(
             .where(*conditions)
             .options(
                 selectinload(Answer.brand_results),
+                selectinload(Answer.provider_brand_rankings),
                 selectinload(Answer.task),
             )
             .order_by(Answer.id)
@@ -837,7 +842,9 @@ def _load_overview_answers(
     )
 
 
-def _answer_input_from_row(answer: Answer) -> AnswerInput:
+def _answer_input_from_row(
+    answer: Answer, *, collection_source: str = "official"
+) -> AnswerInput:
     task_status = answer.task.status if answer.task is not None else "failed"
     return AnswerInput(
         answer_id=answer.id,
@@ -845,16 +852,8 @@ def _answer_input_from_row(answer: Answer) -> AnswerInput:
         platform_code=answer.platform_code,
         task_status=task_status,
         normalized_text=answer.normalized_text or answer.raw_text or "",
-        brand_mentions=tuple(
-            BrandMentionInput(
-                brand_id=result.brand_id,
-                is_mentioned=result.is_mentioned,
-                mention_count=result.mention_count,
-                first_position=result.first_position,
-                sentiment=result.sentiment,
-            )
-            for result in answer.brand_results
-        ),
+        brand_mentions=build_brand_mentions(answer, collection_source=collection_source),
+        rank_source=rank_source_for(collection_source),
     )
 
 
@@ -863,8 +862,12 @@ def _summary_from_filtered_answers(
     *,
     target_brand_id: int,
     brand_ids: tuple[int, ...] | None = None,
+    collection_source: str = "official",
 ) -> dict[str, Any] | None:
-    answer_inputs = [_answer_input_from_row(answer) for answer in answers]
+    answer_inputs = [
+        _answer_input_from_row(answer, collection_source=collection_source)
+        for answer in answers
+    ]
     visibility = compute_brand_visibility(
         answer_inputs,
         target_brand_id=target_brand_id,
@@ -1083,6 +1086,7 @@ def build_dashboard_overview(
         summary = _summary_from_filtered_answers(
             filtered_answers,
             target_brand_id=target_brand.id,
+            collection_source=run.collection_source,
         )
     else:
         summary = _aggregate_analysis_summary(analysis_rows)

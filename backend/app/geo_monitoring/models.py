@@ -650,6 +650,11 @@ class Answer(BaseModel):
         uselist=False,
         cascade="all, delete-orphan",
     )
+    provider_brand_rankings: Mapped[list["AnswerProviderBrandRanking"]] = relationship(
+        "AnswerProviderBrandRanking",
+        back_populates="answer",
+        cascade="all, delete-orphan",
+    )
 
 
 # 回答引用：AI 回答中引用的外部来源链接与摘要。
@@ -736,6 +741,109 @@ class AnswerReasoning(BaseModel):
     reasoning_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     reasoning_content: Mapped[str] = mapped_column(Text, nullable=False)
     answer: Mapped[Answer] = relationship("Answer", back_populates="reasoning")
+
+
+# 回答第三方品牌排名：模力指数子任务结果中一个品牌在一次回答里的排名观测。
+# 每行来自 allRankings / competitorRankings / mentionPosition 的合并结果，是
+# collection_source=molizhishu 运行的对外排名口径（average_rank/TopN 等）。
+class AnswerProviderBrandRanking(BaseModel):
+    __tablename__ = "geo_answer_provider_brand_ranking"
+    __table_args__ = (
+        UniqueConstraint(
+            "answer_id",
+            "normalized_brand_name",
+            name="uq_geo_answer_provider_brand_ranking_answer_name",
+        ),
+        CheckConstraint(
+            "mention_position IS NULL OR mention_position > 0",
+            name="ck_geo_answer_provider_brand_ranking_mention_position",
+        ),
+        CheckConstraint(
+            "competitor_rank IS NULL OR competitor_rank > 0",
+            name="ck_geo_answer_provider_brand_ranking_competitor_rank",
+        ),
+        CheckConstraint(
+            "all_rank IS NULL OR all_rank > 0",
+            name="ck_geo_answer_provider_brand_ranking_all_rank",
+        ),
+        CheckConstraint(
+            "effective_rank IS NULL OR effective_rank > 0",
+            name="ck_geo_answer_provider_brand_ranking_effective_rank",
+        ),
+        CheckConstraint(
+            "normalization_version > 0",
+            name="ck_geo_answer_provider_brand_ranking_normalization_version",
+        ),
+        CheckConstraint(
+            "effective_rank_source IS NULL OR effective_rank_source IN "
+            "('all_rankings', 'mention_position', 'competitor_rankings')",
+            name="ck_geo_answer_provider_brand_ranking_effective_rank_source",
+        ),
+        Index(
+            "ix_geo_answer_provider_brand_ranking_answer_effective",
+            "answer_id",
+            "effective_rank",
+        ),
+        Index(
+            "ix_geo_answer_provider_brand_ranking_brand_answer",
+            "brand_id",
+            "answer_id",
+        ),
+        Index(
+            "ix_geo_answer_provider_brand_ranking_name_answer",
+            "normalized_brand_name",
+            "answer_id",
+        ),
+        Index(
+            "ix_geo_answer_provider_brand_ranking_answer_target",
+            "answer_id",
+            "is_target",
+        ),
+        Index(
+            "uq_geo_answer_provider_brand_ranking_one_target",
+            "answer_id",
+            unique=True,
+            postgresql_where=text("is_target = true AND is_deleted = false"),
+            sqlite_where=text("is_target = 1 AND is_deleted = 0"),
+        ),
+    )
+
+    answer_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_answer.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    provider_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    brand_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_brand.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    provider_brand_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    normalized_brand_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    is_target: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    in_competitor_rankings: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    in_all_rankings: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    mention_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    competitor_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    all_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    effective_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    effective_rank_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    rank_conflict: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    normalization_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
+    answer: Mapped[Answer] = relationship(
+        "Answer", back_populates="provider_brand_rankings"
+    )
 
 
 # 监测计划：按 cron 表达式定时触发项目监测运行。

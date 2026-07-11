@@ -41,6 +41,7 @@ from app.geo_monitoring.models import (
     Answer,
     AnswerBrandResult,
     AnswerCitation,
+    AnswerProviderBrandRanking,
     AnswerReasoning,
     Brand,
     BrandAlias,
@@ -51,6 +52,12 @@ from app.geo_monitoring.models import (
 )
 from app.geo_monitoring.repositories import answers as answer_repo
 from app.geo_monitoring.repositories import provider_batches as batch_repo
+from app.geo_monitoring.analysis.provider_rankings import (
+    NORMALIZATION_VERSION,
+    ProviderRankingPayload,
+    merge_provider_rankings,
+    normalize_provider_brand_name,
+)
 from app.geo_monitoring.services.brand_matcher import (
     build_provider_brand_context,
     match_brands_in_text,
@@ -1653,6 +1660,19 @@ def _write_platform_answer_to_session(
             ),
         )
 
+    # 第三方品牌排名结构化落库（仅 molizhishu）：与答案/引用/品牌结果同事务写入。
+    # 入口唯一（_write_platform_answer_to_session）受 uq_geo_answer_task 保护，重复
+    # callback/轮询在 existing 分支提前返回，不会产生重复排名行。
+    if snapshot.collection_source == "molizhishu":
+        _persist_provider_brand_rankings(
+            db,
+            answer=answer,
+            platform_answer=platform_answer,
+            brands=brands,
+            aliases_by_brand=aliases_by_brand,
+            provider_name=snapshot.collection_source,
+        )
+
     # 完整推理内容落库到独立表（仅新答案分支，受 answer_id 唯一约束保护避免重复）
     if platform_answer.reasoning_content:
         answer_repo.add_reasoning(
@@ -1857,6 +1877,82 @@ def _extract_molizhishu_result_payload(
         return None
     data = result.get("data")
     return data if isinstance(data, dict) else None
+
+
+# 构建标准化品牌名/启用别名 → brand_id 的精确匹配索引（禁止 contains 模糊身份映射）
+def _build_brand_identity_index(
+    brands: list[Brand],
+    aliases_by_brand: dict[int, list[BrandAlias]],
+) -> dict[str, int]:
+    index: dict[str, int] = {}
+    for brand in brands:
+        norm = normalize_provider_brand_name(brand.brand_name)
+        if norm and norm not in index:
+            index[norm] = brand.id
+        for alias in aliases_by_brand.get(brand.id, ()):
+            alias_norm = normalize_provider_brand_name(alias.alias_name)
+            if alias_norm and alias_norm not in index:
+                index[alias_norm] = brand.id
+    return index
+
+
+# 将模力指数第三方品牌排名合并后写入 geo_answer_provider_brand_ranking（同事务）
+def _persist_provider_brand_rankings(
+    db: Session,
+    *,
+    answer: Answer,
+    platform_answer: PlatformAnswer,
+    brands: list[Brand],
+    aliases_by_brand: dict[int, list[BrandAlias]],
+    provider_name: str,
+) -> None:
+    """每个成功落库的 molizhishu Answer 都创建目标品牌排名行（即使未被提及）。
+
+    数据来源为 PlatformAnswer.provider_ranking 结构化载荷，不依赖 raw_response_json。
+    重复 callback/轮询在调用方（_write_platform_answer_to_session）的 existing 分支
+    提前返回，本函数仅在新答案首次写入时执行一次。
+    """
+    target = next((brand for brand in brands if brand.brand_type == "target"), None)
+    if target is None:
+        # 项目无目标品牌：无法建立目标行，跳过以避免无效数据。
+        return
+
+    payload = platform_answer.provider_ranking
+    if payload is None:
+        # 缺结构化载荷（molizhishu adapter 正常总会设置）：用空载荷保证目标行存在。
+        payload = ProviderRankingPayload(
+            mention_position=None,
+            competitor_rankings=(),
+            all_rankings=(),
+        )
+
+    brand_id_by_name = _build_brand_identity_index(brands, aliases_by_brand)
+    items = merge_provider_rankings(
+        payload,
+        brand_id_by_name=brand_id_by_name,
+        target_brand_id=target.id,
+        target_brand_name=target.brand_name,
+    )
+    for item in items:
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer.id,
+                provider_name=provider_name,
+                brand_id=item.brand_id,
+                provider_brand_name=item.provider_brand_name,
+                normalized_brand_name=item.normalized_brand_name,
+                is_target=item.is_target,
+                in_competitor_rankings=item.in_competitor_rankings,
+                in_all_rankings=item.in_all_rankings,
+                mention_position=item.mention_position,
+                competitor_rank=item.competitor_rank,
+                all_rank=item.all_rank,
+                effective_rank=item.effective_rank,
+                effective_rank_source=item.effective_rank_source,
+                rank_conflict=item.rank_conflict,
+                normalization_version=NORMALIZATION_VERSION,
+            )
+        )
 
 
 def _merge_molizhishu_request_json_from_platform_answer(
