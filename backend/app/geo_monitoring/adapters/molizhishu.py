@@ -112,11 +112,10 @@ class MolizhishuAdapter:
             "molizhishu_status": status or "unknown",
         }
         text = _extract_answer_content(result_data)
-        # 真实接口常在 status 仍为 pending/processing 时先返回 answerContent；
-        # 有内容即视为可落库，无内容才续轮询（见任务书 §3.2 / §7.1）。
+        # processing 阶段的 answerContent 可能尚未附带完整引用列表，不能提前落库。
+        # 统一等待 completed，确保正文与结构化引用来自同一最终结果。
         if status in _PENDING_STATUSES:
-            if not text.strip():
-                raise MolizhishuPendingError(pending_metadata=pending_metadata)
+            raise MolizhishuPendingError(pending_metadata=pending_metadata)
         elif status == "stopped":
             error_message = _result_error_message(result_data)
             raise AdapterError(
@@ -572,18 +571,20 @@ def _map_citation_list(raw: Any) -> list[dict[str, Any]]:
     for item in raw:
         if not isinstance(item, dict):
             continue
-        snippet = item.get("snippet")
-        citations.append(
-            {
-                "url": _text_or_none(item.get("url")),
-                "title": _text_or_none(item.get("title")),
-                "snippet": _text_or_none(snippet),
-                "quoted_text": _text_or_none(snippet),
-                "source_type": "web",
-                "site_name": _text_or_none(item.get("siteName") or item.get("site")),
-                "icon_url": _extract_icon_url(item),
-            }
-        )
+        snippet = item.get("snippet") or item.get("summary")
+        citation = {
+            "url": _text_or_none(item.get("url")),
+            "title": _text_or_none(item.get("title")),
+            "snippet": _text_or_none(snippet),
+            "quoted_text": _text_or_none(snippet),
+            "source_type": "web",
+            "site_name": _text_or_none(item.get("siteName") or item.get("site")),
+            "icon_url": _extract_icon_url(item),
+        }
+        citation_no = _provider_citation_no(item)
+        if citation_no is not None:
+            citation["citation_no"] = citation_no
+        citations.append(citation)
     return citations
 
 
@@ -595,18 +596,28 @@ def _map_reference_list(raw: Any) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         summary = item.get("summary")
-        citations.append(
-            {
-                "url": _text_or_none(item.get("url")),
-                "title": _text_or_none(item.get("title")),
-                "snippet": _text_or_none(summary),
-                "quoted_text": _text_or_none(summary),
-                "source_type": "web",
-                "site_name": _text_or_none(item.get("site") or item.get("siteName")),
-                "icon_url": _extract_icon_url(item),
-            }
-        )
+        citation = {
+            "url": _text_or_none(item.get("url")),
+            "title": _text_or_none(item.get("title")),
+            "snippet": _text_or_none(summary),
+            "quoted_text": _text_or_none(summary),
+            "source_type": "web",
+            "site_name": _text_or_none(item.get("site") or item.get("siteName")),
+            "icon_url": _extract_icon_url(item),
+        }
+        citation_no = _provider_citation_no(item)
+        if citation_no is not None:
+            citation["citation_no"] = citation_no
+        citations.append(citation)
     return citations
+
+
+def _provider_citation_no(item: dict[str, Any]) -> int | None:
+    """保留模力指数来源的原始编号，供正文引用标记精确关联。"""
+    value = item.get("index")
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
 
 
 def _resolve_mode(metadata: dict[str, Any], default_mode: str) -> str:

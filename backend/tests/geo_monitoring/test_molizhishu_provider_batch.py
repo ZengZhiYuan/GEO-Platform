@@ -847,7 +847,12 @@ def test_provider_batch_poll_records_status_and_result_json(db, provider_batch_e
                 "success": True,
                 "code": 200,
                 "message": "ok",
-                "data": {"status": "processing"},
+                "data": {
+                    "status": "processing",
+                    "answerContent": "尚未带最终引用的中间正文[citation:16]",
+                    "citationList": [],
+                    "referenceList": [],
+                },
             },
         )
     )
@@ -857,9 +862,12 @@ def test_provider_batch_poll_records_status_and_result_json(db, provider_batch_e
 
     db.expire_all()
     batch = db.get(ProviderBatch, batch.id)
+    task = db.get(QueryTask, tasks[0].id)
     assert batch.raw_status_json["poll_count"] == 1
     assert batch.raw_status_json["last_provider_status"]["data"]["status"] == "processing"
     assert batch.raw_result_json["subtasks"]
+    assert task.status != "success"
+    assert answer_repo.get_by_task_id(db, task.id) is None
 
 
 def test_collect_provider_batch_actor_schedules_retry_on_pending(
