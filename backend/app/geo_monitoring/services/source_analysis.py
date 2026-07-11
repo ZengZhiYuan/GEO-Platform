@@ -140,7 +140,7 @@ def _load_agg_rows_from_citations(
         select(
             Answer.platform_code,
             AnswerCitation.domain,
-            AnswerCitation.title,
+            AnswerCitation.site_name,
             AnswerCitation.source_type,
             AnswerCitation.url,
         )
@@ -150,14 +150,14 @@ def _load_agg_rows_from_citations(
     ).all()
 
     grouped: dict[tuple[str, str, str, str | None], int] = defaultdict(int)
-    for platform_code, domain, title, source_type, url in rows:
+    for platform_code, domain, site_name, source_type, url in rows:
         resolved_domain = _domain_from_citation_row(domain, url)
         if not resolved_domain and not (url and url.strip()):
             continue
         if not resolved_domain:
             continue
-        source_name = (title or "").strip() or None
-        key = (platform_code, resolved_domain, source_name or "", source_type)
+        source_name = (site_name or "").strip() or resolved_domain
+        key = (platform_code, resolved_domain, source_name, source_type)
         grouped[key] += 1
 
     return [
