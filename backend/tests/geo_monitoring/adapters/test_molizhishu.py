@@ -15,7 +15,10 @@ from app.geo_monitoring.adapters.base import (
     PlatformQuery,
 )
 from app.geo_monitoring.adapters.errors import AdapterError, ErrorCategory
-from app.geo_monitoring.adapters.molizhishu import MolizhishuPendingError
+from app.geo_monitoring.adapters.molizhishu import (
+    MolizhishuPendingError,
+    _provider_citation_no,
+)
 
 BASE_URL = "https://molizhishu.test"
 
@@ -628,8 +631,8 @@ def test_molizhishu_result_non_json_during_poll_raises_pending_then_completes():
 
 
 @respx.mock
-def test_molizhishu_processing_with_answer_content_returns_completed():
-    """生产口径：provider status 滞后时，answerContent 非空即视为成功。"""
+def test_molizhishu_processing_with_answer_content_remains_pending():
+    """正文未完成时不得提前创建可落库答案。"""
     respx.post(f"{BASE_URL}/task/batch/shared").mock(
         return_value=httpx.Response(200, json=_submit_payload())
     )
@@ -649,9 +652,127 @@ def test_molizhishu_processing_with_answer_content_returns_completed():
         )
     )
 
+    with pytest.raises(MolizhishuPendingError) as exc_info:
+        asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert exc_info.value.pending_metadata["molizhishu_status"] == "processing"
+
+
+@respx.mock
+def test_molizhishu_prefers_citation_list_and_preserves_provider_index_and_summary():
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "status": "completed",
+                    "answerContent": "正文[citation:16]",
+                    "citationList": [
+                        {
+                            "index": 16,
+                            "url": "https://example.com/citation",
+                            "title": "正文引用",
+                            "summary": "正文引用摘要",
+                            "site": "CitationSite",
+                        }
+                    ],
+                    "referenceList": [
+                        {
+                            "index": 1,
+                            "url": "https://example.com/reference",
+                            "title": "不应入库的参考来源",
+                            "summary": "参考来源摘要",
+                            "site": "ReferenceSite",
+                        }
+                    ],
+                },
+            },
+        )
+    )
+
     answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
 
-    assert answer.text == "推荐目标品牌。"
+    assert answer.citations == [
+        {
+            "citation_no": 16,
+            "url": "https://example.com/citation",
+            "title": "正文引用",
+            "snippet": "正文引用摘要",
+            "quoted_text": "正文引用摘要",
+            "source_type": "web",
+            "site_name": "CitationSite",
+            "icon_url": None,
+        }
+    ]
+
+
+@respx.mock
+def test_molizhishu_reference_list_preserves_provider_index_and_summary():
+    """citationList 为空时回退 referenceList，仍保留上游 index 与 summary。"""
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "status": "completed",
+                    "answerContent": "正文[citation:7]",
+                    "citationList": [],
+                    "referenceList": [
+                        {
+                            "index": 7,
+                            "url": "https://example.com/reference",
+                            "title": "参考来源",
+                            "summary": "参考来源摘要",
+                            "site": "ReferenceSite",
+                        }
+                    ],
+                },
+            },
+        )
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.citations == [
+        {
+            "citation_no": 7,
+            "url": "https://example.com/reference",
+            "title": "参考来源",
+            "snippet": "参考来源摘要",
+            "quoted_text": "参考来源摘要",
+            "source_type": "web",
+            "site_name": "ReferenceSite",
+            "icon_url": None,
+        }
+    ]
+
+
+@pytest.mark.parametrize("index_value", [True, False, 0, -1, -16, "16", 16.0, None])
+def test_provider_citation_no_rejects_non_positive_int(index_value):
+    """非正整数 index 一律回退位置编号，避免污染 citation_no。"""
+    assert _provider_citation_no({"index": index_value}) is None
+
+
+@pytest.mark.parametrize("index_value", [1, 16, 999])
+def test_provider_citation_no_accepts_positive_int(index_value):
+    assert _provider_citation_no({"index": index_value}) == index_value
+
+
+def test_provider_citation_no_defaults_to_none_when_index_missing():
+    assert _provider_citation_no({}) is None
+    assert _provider_citation_no({"other": 1}) is None
 
 
 @respx.mock

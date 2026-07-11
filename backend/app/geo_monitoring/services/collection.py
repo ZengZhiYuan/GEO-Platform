@@ -1092,8 +1092,7 @@ async def _fetch_molizhishu_subtask_answer(
         payload = result_data
     status = payload.get("status")
     status_text = status.strip() if isinstance(status, str) else ""
-    text = str(payload.get("answerContent") or "")
-    if status_text in {"pending", "assigned", "processing"} and not text.strip():
+    if status_text in {"pending", "assigned", "processing"}:
         raise MolizhishuPendingError(
             pending_metadata={
                 "molizhishu_task_id": provider_task_id,
@@ -1600,13 +1599,21 @@ def _write_platform_answer_to_session(
     answer_repo.add(db, answer)
     db.flush()
 
+    used_citation_nos: set[int] = set()
     for index, citation in enumerate(platform_answer.citations, start=1):
         normalized_url = normalize_citation_url(citation.get("url"))
+        citation_no = citation.get("citation_no") or index
+        if citation_no in used_citation_nos:
+            # provider index 与位置回退编号可能碰撞，让冲突项落到空闲编号，
+            # 避免 (answer_id, citation_no) 唯一约束导致整条 Answer 落库失败。
+            while citation_no in used_citation_nos:
+                citation_no += 1
+        used_citation_nos.add(citation_no)
         answer_repo.add_citation(
             db,
             AnswerCitation(
                 answer_id=answer.id,
-                citation_no=index,
+                citation_no=citation_no,
                 title=citation.get("title"),
                 url=normalized_url,
                 domain=extract_domain(normalized_url),
