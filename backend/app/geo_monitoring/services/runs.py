@@ -579,6 +579,82 @@ def list_query_tasks(
     )
 
 
+def cancel_active_runs_for_project(
+    db: Session,
+    project_id: int,
+    *,
+    now,
+) -> list[tuple[int, dict[str, list[str | None]]]]:
+    """取消项目下未终态运行（不提交），返回需在事务外调度的模力指数 stop 任务。"""
+    from app.geo_monitoring.services import collection as collection_service
+
+    runs = list(
+        db.execute(
+            select(MonitorRun)
+            .where(
+                MonitorRun.project_id == project_id,
+                MonitorRun.is_deleted.is_(False),
+                MonitorRun.status.notin_(RUN_TERMINAL_STATUSES),
+            )
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+    stop_jobs: list[tuple[int, dict[str, list[str | None]]]] = []
+    for run in runs:
+        stop_targets: dict[str, list[str | None]] = {}
+        if run.collection_source == "molizhishu":
+            stop_targets = collection_service.collect_molizhishu_run_stop_targets(
+                db, run.id
+            )
+        tasks = list(
+            db.execute(
+                select(QueryTask)
+                .where(
+                    QueryTask.run_id == run.id,
+                    QueryTask.status.in_(CANCELLABLE_TASK_STATUSES),
+                    QueryTask.is_deleted.is_(False),
+                )
+                .with_for_update()
+            )
+            .scalars()
+            .all()
+        )
+        for task in tasks:
+            task.status = "cancelled"
+            task.completed_at = now
+            task.finished_at = now
+
+        terminal_batch_statuses = collection_service.TERMINAL_BATCH_STATUSES
+        active_batches = list(
+            db.execute(
+                select(ProviderBatch)
+                .where(
+                    ProviderBatch.run_id == run.id,
+                    ProviderBatch.status.notin_(terminal_batch_statuses),
+                    ProviderBatch.is_deleted.is_(False),
+                )
+                .with_for_update()
+            )
+            .scalars()
+            .all()
+        )
+        for batch in active_batches:
+            batch.status = "cancelled"
+            batch.completed_at = now
+
+        run.status = "cancelled"
+        run.collection_status = "cancelled"
+        run.completed_at = now
+        run.finished_at = now
+        db.flush()
+        refresh_run_aggregation(db, run)
+        if stop_targets:
+            stop_jobs.append((run.id, stop_targets))
+    return stop_jobs
+
+
 # 取消运行并将可取消任务标记为 cancelled
 def cancel_run(db: Session, run_id: int) -> MonitorRun:
     run = get_run(db, run_id)

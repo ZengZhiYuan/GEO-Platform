@@ -890,7 +890,7 @@ curl -X PUT "http://127.0.0.1:8000/api/geo-monitoring/projects/1" \
 
 **出参 `data`：** `{ "id": <project_id> }`
 
-**常见错误：** 项目已被运行引用时 HTTP `409`，`code=40903`
+**常见错误：** `40400` 项目不存在。有关联运行时允许删除：同事务取消未终态运行/QueryTask/ProviderBatch，并级联软删除运行与调度（含默认调度）；模力指数已提交任务在提交后异步 stop。
 
 **调用示例：**
 
@@ -1092,8 +1092,8 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/resume"
 | `run_count` | integer | 关联监测运行数 |
 | `report_count` | integer | 关联报告数 |
 | `schedule_count` | integer | 关联调度数 |
-| `can_delete` | boolean | 是否可删除（与 DELETE 接口一致：有运行则不可删） |
-| `blocking_reasons` | string[] | 阻止删除的原因（仅在有监测运行时返回） |
+| `can_delete` | boolean | 是否可删除（当前恒为 `true`；`run_count` 等计数仍返回供前端二次确认） |
+| `blocking_reasons` | string[] | 阻止删除的原因（当前实现为空数组；运行记录不再阻塞删除） |
 
 **常见错误：** `40400` 项目不存在
 
@@ -4082,7 +4082,7 @@ curl "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports/preview"
 | `40420` | 404 | 报告不存在 |
 | `40901` | 409 | 无可用提示词 |
 | `40902` | 409 | 无可用平台 |
-| `40903` | 409 | 项目已被运行引用（删除项目）；停止监测：运行不在采集阶段 |
+| `40903` | 409 | 停止监测：运行不在采集阶段（删除项目场景已不再使用本码） |
 | `40904` | 409 | 调度名称重复；答案写入冲突；停止监测：非模力指数采集源 |
 | `40905` | 409 | 品牌已被答案引用 |
 | `40906` | 409 | 提示词集已被运行引用 |

@@ -1,6 +1,5 @@
 """监测项目服务。"""
 
-from datetime import datetime
 from enum import StrEnum
 
 from sqlalchemy.orm import Session
@@ -175,18 +174,31 @@ def update_project(
     return project
 
 
-# 软删除项目，已被运行引用则拒绝
+# 软删除项目：先取消未终态运行，再同事务级联软删除运行与调度
 def delete_project(db: Session, project_id: int) -> None:
+    from app.geo_monitoring.services import collection as collection_service
+    from app.geo_monitoring.services import runs as run_service
+
     project = get_project(db, project_id)
-    if project_repo.has_runs(db, project_id):
-        raise BusinessException(
-            message="项目已被监测运行引用，无法删除",
-            code=40903,
-            status_code=409,
+    now = now_store()
+    stop_jobs: list[tuple[int, dict[str, list[str | None]]]] = []
+    try:
+        stop_jobs = run_service.cancel_active_runs_for_project(
+            db, project_id, now=now
         )
-    project.is_deleted = True
-    project.deleted_at = now_store()
-    db.commit()
+        project_repo.soft_delete_runs_by_project(db, project_id, deleted_at=now)
+        project_repo.soft_delete_schedules_by_project(
+            db, project_id, deleted_at=now
+        )
+        project.is_deleted = True
+        project.deleted_at = now
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    for run_id, stop_targets in stop_jobs:
+        collection_service.schedule_molizhishu_provider_stop(run_id, stop_targets)
 
 
 # 暂停项目监测：不影响历史数据，仅阻止调度与新运行

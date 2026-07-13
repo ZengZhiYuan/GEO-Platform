@@ -531,6 +531,74 @@ def test_provider_brand_rankings_isolated_by_tenant(
     assert allowed.json()["code"] == 0
 
 
+def test_delete_project_respects_tenant_isolation(auth_enabled_client, session_factory):
+    from app.geo_monitoring.models import MonitorProject, MonitorRun, PromptSet
+
+    create_a = auth_enabled_client.post(
+        "/api/geo-monitoring/projects",
+        headers={"Authorization": "Bearer tenant-a-token"},
+        json={"project_name": "租户A待删", "industry": "文旅"},
+    )
+    assert create_a.json()["code"] == 0
+    project_id = create_a.json()["data"]["id"]
+
+    with session_factory() as db:
+        prompt_set = PromptSet(
+            project_id=project_id,
+            set_name="租户A集",
+            version_no="v1",
+            status="active",
+            prompt_count=0,
+        )
+        db.add(prompt_set)
+        db.flush()
+        db.add(
+            MonitorRun(
+                run_no=f"RUN-TENANT-DEL-{project_id}",
+                project_id=project_id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                platform_codes=["doubao"],
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                total_tasks=1,
+                expected_query_count=1,
+                succeeded_tasks=1,
+            )
+        )
+        db.commit()
+
+    forbidden = auth_enabled_client.delete(
+        f"/api/geo-monitoring/projects/{project_id}",
+        headers={"Authorization": "Bearer tenant-b-token"},
+    )
+    assert forbidden.json()["code"] == 40400
+
+    with session_factory() as db:
+        project = db.get(MonitorProject, project_id)
+        assert project is not None
+        assert project.is_deleted is False
+        run = (
+            db.query(MonitorRun)
+            .filter(MonitorRun.project_id == project_id)
+            .one()
+        )
+        assert run.is_deleted is False
+
+    allowed = auth_enabled_client.delete(
+        f"/api/geo-monitoring/projects/{project_id}",
+        headers={"Authorization": "Bearer tenant-a-token"},
+    )
+    assert allowed.json()["code"] == 0
+
+    missing = auth_enabled_client.get(
+        f"/api/geo-monitoring/projects/{project_id}",
+        headers={"Authorization": "Bearer tenant-a-token"},
+    )
+    assert missing.json()["code"] == 40400
+
+
 def test_provider_callback_does_not_require_bearer_auth(
     auth_enabled_client,
     monkeypatch,
