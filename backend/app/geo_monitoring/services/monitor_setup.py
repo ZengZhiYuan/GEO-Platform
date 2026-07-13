@@ -29,7 +29,10 @@ from app.geo_monitoring.services.platform_collection_options import (
     normalize_platform_toggle_maps,
     serialize_platform_toggles,
 )
-from app.geo_monitoring.services.brands import _ensure_target_available
+from app.geo_monitoring.services.brands import (
+    _ensure_target_available,
+    _resurrect_or_create_brand,
+)
 from app.geo_monitoring.services.prompt_type_inference import infer_prompt_type
 from app.geo_monitoring.services.prompts import activate_prompt_set
 from app.geo_monitoring.services.projects import require_active_project
@@ -231,16 +234,26 @@ def _upsert_target_brand(db: Session, project_id: int, payload) -> Brand:
     target = _get_target_brand(db, project_id)
     if target is None:
         _ensure_target_available(db, project_id)
-        target = Brand(
+        if (
+            brand_repo.find_duplicate_name(db, project_id, brand_payload.brand_name)
+            is not None
+        ):
+            raise BusinessException(message="项目内品牌名称不能重复", code=40012)
+        target = _resurrect_or_create_brand(
+            db,
             project_id=project_id,
             brand_name=brand_payload.brand_name,
             brand_type="target",
             official_domain=brand_payload.official_domain,
             description=brand_payload.description,
         )
-        brand_repo.add(db, target)
         db.flush()
     else:
+        if brand_payload.brand_name != target.brand_name and (
+            brand_repo.find_duplicate_name(db, project_id, brand_payload.brand_name)
+            is not None
+        ):
+            raise BusinessException(message="项目内品牌名称不能重复", code=40012)
         target.brand_name = brand_payload.brand_name
         target.official_domain = brand_payload.official_domain
         target.description = brand_payload.description
@@ -265,12 +278,12 @@ def _replace_competitors(db: Session, project_id: int, payload) -> list[Brand]:
                 is not None
             ):
                 raise BusinessException(message="项目内品牌名称不能重复", code=40012)
-            brand = Brand(
+            brand = _resurrect_or_create_brand(
+                db,
                 project_id=project_id,
                 brand_name=item.brand_name,
                 brand_type="competitor",
             )
-            brand_repo.add(db, brand)
             db.flush()
         else:
             brand.is_deleted = False
