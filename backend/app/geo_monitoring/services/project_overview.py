@@ -426,14 +426,12 @@ def get_delete_check(db: Session, project_id: int) -> ProjectDeleteCheckRead:
     ) or 0
 
     blocking_reasons: list[str] = []
-    if run_count > 0:
-        blocking_reasons.append(f"项目已有 {run_count} 次监测运行")
 
     return ProjectDeleteCheckRead(
         project_id=project_id,
         run_count=run_count,
         report_count=report_count,
         schedule_count=schedule_count,
-        can_delete=run_count == 0,
+        can_delete=True,
         blocking_reasons=blocking_reasons,
     )
