@@ -74,6 +74,42 @@ def list_brands(
     )
 
 
+# 复活同名的软删品牌（复用原 id）；不存在则新建。
+# 调用方需先自行完成 active 同名校验（find_duplicate_name → 40012）。
+def _resurrect_or_create_brand(
+    db: Session,
+    *,
+    project_id: int,
+    brand_name: str,
+    brand_type: str,
+    official_domain: str | None = None,
+    description: str | None = None,
+    status: str | None = None,
+) -> Brand:
+    soft = brand_repo.find_soft_deleted_by_name(db, project_id, brand_name)
+    if soft is not None:
+        soft.is_deleted = False
+        soft.deleted_at = None
+        soft.brand_type = brand_type
+        soft.official_domain = official_domain
+        soft.description = description
+        if status is not None:
+            soft.status = status
+        return soft
+    fields: dict[str, object] = {
+        "project_id": project_id,
+        "brand_name": brand_name,
+        "brand_type": brand_type,
+        "official_domain": official_domain,
+        "description": description,
+    }
+    if status is not None:
+        fields["status"] = status
+    brand = Brand(**fields)  # type: ignore[arg-type]
+    brand_repo.add(db, brand)
+    return brand
+
+
 # 创建品牌并校验名称与目标品牌唯一性
 def create_brand(db: Session, project_id: int, payload: BrandCreate) -> Brand:
     require_active_project(db, project_id)
@@ -85,14 +121,15 @@ def create_brand(db: Session, project_id: int, payload: BrandCreate) -> Brand:
     ):
         raise BusinessException(message="项目内品牌名称不能重复", code=40012)
 
-    brand = Brand(
+    brand = _resurrect_or_create_brand(
+        db,
         project_id=project_id,
-        **{
-            key: value.value if isinstance(value, StrEnum) else value
-            for key, value in payload.model_dump().items()
-        },
+        brand_name=payload.brand_name,
+        brand_type=payload.brand_type.value,
+        official_domain=payload.official_domain,
+        description=payload.description,
+        status=payload.status.value,
     )
-    brand_repo.add(db, brand)
     _commit_unique(db, code=40012, message="项目内品牌名称不能重复")
     db.refresh(brand)
     return brand
