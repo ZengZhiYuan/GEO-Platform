@@ -17,7 +17,11 @@ from app.geo_monitoring.analysis.brands import (
     compute_sentiment_rates,
     compute_share_of_voice,
 )
-from app.geo_monitoring.analysis.dto import AnswerInput
+from app.geo_monitoring.analysis.dto import (
+    RANK_SOURCE_LOCAL,
+    RANK_SOURCE_MOLIZHISHU,
+    AnswerInput,
+)
 from app.geo_monitoring.analysis.metrics import (
     _collect_brand_ids,
     compute_brand_rank_rate,
@@ -31,6 +35,7 @@ from app.geo_monitoring.analysis.provider_rankings import (
 )
 from app.geo_monitoring.models import (
     Answer,
+    AnswerBrandResult,
     Brand,
     MonitorRun,
     Prompt,
@@ -212,6 +217,7 @@ def _load_prompt_answers_page(
             .options(
                 selectinload(Answer.citations),
                 selectinload(Answer.brand_results),
+                selectinload(Answer.provider_brand_rankings),
                 selectinload(Answer.reasoning),
             )
             .order_by(Answer.platform_code, Answer.id)
@@ -573,11 +579,104 @@ def list_conversation_questions(
     }
 
 
+def _local_rank_by_brand_id(
+    mentioned: list[AnswerBrandResult],
+) -> dict[int, int]:
+    """对 is_mentioned 且 first_position 非空的品牌，按 first_position 升序编号（从 1 起）。"""
+    ranked = [
+        result
+        for result in mentioned
+        if result.first_position is not None
+    ]
+    ranked.sort(key=lambda item: (item.first_position or 0, item.brand_id))
+    return {result.brand_id: index for index, result in enumerate(ranked, start=1)}
+
+
+def _brand_result_rank_fields(
+    result: AnswerBrandResult,
+    *,
+    collection_source: str | None,
+    local_ranks: dict[int, int],
+    provider_by_brand: dict[int, Any],
+) -> dict[str, Any]:
+    """按采集来源为单条 brand_result 填充 rank / rank_source / rank_source_detail / rank_conflict。"""
+    empty = {
+        "rank": None,
+        "rank_source": None,
+        "rank_source_detail": None,
+        "rank_conflict": None,
+    }
+    source = rank_source_for(collection_source)
+    if source == RANK_SOURCE_MOLIZHISHU:
+        provider = provider_by_brand.get(result.brand_id)
+        if provider is None or provider.effective_rank is None:
+            return empty
+        return {
+            "rank": provider.effective_rank,
+            "rank_source": RANK_SOURCE_MOLIZHISHU,
+            "rank_source_detail": provider.effective_rank_source,
+            "rank_conflict": provider.rank_conflict,
+        }
+
+    rank = local_ranks.get(result.brand_id)
+    if rank is None:
+        return empty
+    return {
+        "rank": rank,
+        "rank_source": RANK_SOURCE_LOCAL,
+        "rank_source_detail": "first_position",
+        "rank_conflict": None,
+    }
+
+
+def _serialize_mentioned_brand_results(
+    answer: Answer,
+    *,
+    brand_names: dict[int, str],
+    collection_source: str | None,
+) -> list[dict[str, Any]]:
+    mentioned = [result for result in answer.brand_results if result.is_mentioned]
+    if not mentioned:
+        return []
+
+    source = rank_source_for(collection_source)
+    local_ranks: dict[int, int] = {}
+    provider_by_brand: dict[int, Any] = {}
+    if source == RANK_SOURCE_LOCAL:
+        local_ranks = _local_rank_by_brand_id(mentioned)
+    else:
+        for row in getattr(answer, "provider_brand_rankings", None) or []:
+            if row.brand_id is None:
+                continue
+            provider_by_brand.setdefault(row.brand_id, row)
+
+    rows: list[dict[str, Any]] = []
+    for result in mentioned:
+        rows.append(
+            {
+                "brand_id": result.brand_id,
+                "brand_name": brand_names.get(result.brand_id, ""),
+                "is_mentioned": result.is_mentioned,
+                "mention_count": result.mention_count,
+                "first_position": result.first_position,
+                "sentiment": result.sentiment,
+                **_brand_result_rank_fields(
+                    result,
+                    collection_source=collection_source,
+                    local_ranks=local_ranks,
+                    provider_by_brand=provider_by_brand,
+                ),
+            }
+        )
+    return rows
+
+
 def _serialize_answer_detail(
     answer: Answer,
     *,
     prompt: Prompt,
     brand_names: dict[int, str],
+    collection_source: str | None,
 ) -> dict[str, Any]:
     metadata = extract_answer_metadata(answer.raw_response_json)
     reasoning = answer.reasoning
@@ -619,18 +718,11 @@ def _serialize_answer_detail(
             }
             for citation in answer.citations
         ],
-        "brand_results": [
-            {
-                "brand_id": result.brand_id,
-                "brand_name": brand_names.get(result.brand_id, ""),
-                "is_mentioned": result.is_mentioned,
-                "mention_count": result.mention_count,
-                "first_position": result.first_position,
-                "sentiment": result.sentiment,
-            }
-            for result in answer.brand_results
-            if result.is_mentioned
-        ],
+        "brand_results": _serialize_mentioned_brand_results(
+            answer,
+            brand_names=brand_names,
+            collection_source=collection_source,
+        ),
     }
 
 
@@ -707,7 +799,12 @@ def list_conversation_question_answers(
         brand_names = {brand.id: brand.brand_name for brand in brands}
 
     items = [
-        _serialize_answer_detail(answer, prompt=prompt, brand_names=brand_names)
+        _serialize_answer_detail(
+            answer,
+            prompt=prompt,
+            brand_names=brand_names,
+            collection_source=run.collection_source,
+        )
         for answer in answers
     ]
     return {

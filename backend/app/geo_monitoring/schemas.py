@@ -1392,6 +1392,14 @@ class ConversationAnswerBrandResultRead(BaseModel):
     mention_count: int
     first_position: int | None = None
     sentiment: str | None = None
+    # 该品牌在该回答中的排名：molizhishu 用 provider effective_rank；其它来源用 first_position 本地相对排名
+    rank: int | None = None
+    # 排名口径：molizhishu / local；无法计算时为 null
+    rank_source: str | None = None
+    # molizhishu 对应 effective_rank_source；local 固定为 first_position
+    rank_source_detail: str | None = None
+    # 仅 molizhishu provider 排名冲突信息；local 为 null
+    rank_conflict: bool | None = None
 
 
 class ConversationAnswerRead(BaseModel):
