@@ -71,9 +71,6 @@ pipeline {
         stage('Checkout') {
             steps {
                 script {
-                    // 先拉取所有远程 tag，确保后续查询基于最新远端状态
-                    sh 'git fetch --tags --force'
-
                     // TAG 为空时（pollSCM 自动触发）：取全仓库语义版本最新的 tag
                     def tag = params.TAG ?: sh(
                         script: 'git tag --sort=-version:refname | head -1',
