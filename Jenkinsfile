@@ -19,7 +19,7 @@
 // 触发时机：
 //   - pollSCM 每 5 分钟检测远程仓库更新（含新 tag 对应的分支提交）
 //   - 用户在 Jenkins 任务页面点「Build with Parameters」手动选择 Tag 后构建
-//   - pollSCM 自动触发时 TAG 为空，将自动使用仓库最新 tag
+//   - pollSCM 自动触发时 TAG 为空，将自动使用全仓库最新 tag
 // =============================================================================
 
 pipeline {
@@ -54,7 +54,7 @@ pipeline {
             name: 'TAG',
             type: 'PT_TAG',
             defaultValue: '',
-            description: '选择要构建的 Git Tag。留空则自动使用仓库最新 tag。',
+            description: '选择要构建的 Git Tag。留空则自动使用全仓库最新 tag。',
             sortMode: 'DESCENDING_SMART',
             quickFilterEnabled: true,
             tagFilter: '*',
@@ -71,14 +71,17 @@ pipeline {
         stage('Checkout') {
             steps {
                 script {
-                    // TAG 为空时（pollSCM 自动触发）：自动取仓库最新 tag
+                    // 先拉取所有远程 tag，确保后续查询基于最新远端状态
+                    sh 'git fetch --tags --force'
+
+                    // TAG 为空时（pollSCM 自动触发）：取全仓库语义版本最新的 tag
                     def tag = params.TAG ?: sh(
-                        script: 'git describe --tags --abbrev=0 2>/dev/null || true',
+                        script: 'git tag --sort=-version:refname | head -1',
                         returnStdout: true
                     ).trim()
 
                     if (!tag) {
-                        error '''未指定 Tag 且仓库中未找到任何 Git Tag。
+                        error '''仓库中未找到任何 Git Tag。
 请先打 Tag（如 git tag v1.0.0）并推送 git push --tags，
 或者在构建参数中选择一个 Tag 后重试。'''
                     }
@@ -93,7 +96,6 @@ pipeline {
                         userRemoteConfigs: scm.userRemoteConfigs,
                         extensions: [[$class: 'CleanCheckout']]
                     ])
-                    sh 'git fetch --tags --force'
                 }
             }
         }
@@ -139,7 +141,8 @@ CMD ["python", "-m", "pytest", "-q", "tests/geo_monitoring"]
         // ──────────────────────────────────────────────────────────────
         stage('Deploy') {
             steps {
-                sh '''cd "$DEPLOY_PATH"
+                sh '''set -e
+cd "$DEPLOY_PATH"
 export APP_IMAGE_TAG="$SELECTED_TAG"
 docker compose config --quiet
 docker compose stop worker-collection worker-analysis worker-report scheduler
