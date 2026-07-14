@@ -1610,29 +1610,6 @@ def _write_platform_answer_to_session(
 
     existing = answer_repo.get_by_task_id(db, task.id)
     if existing is not None:
-        if not existing.citations and platform_answer.citations:
-            used_citation_nos: set[int] = set()
-            for index, citation in enumerate(platform_answer.citations, start=1):
-                normalized_url = normalize_citation_url(citation.get("url"))
-                citation_no = citation.get("citation_no") or index
-                if citation_no in used_citation_nos:
-                    while citation_no in used_citation_nos:
-                        citation_no += 1
-                used_citation_nos.add(citation_no)
-                answer_repo.add_citation(
-                    db,
-                    AnswerCitation(
-                        answer_id=existing.id,
-                        citation_no=citation_no,
-                        title=citation.get("title"),
-                        url=normalized_url,
-                        domain=extract_domain(normalized_url),
-                        source_type=citation.get("source_type"),
-                        quoted_text=citation.get("quoted_text") or citation.get("snippet"),
-                        site_name=citation.get("site_name"),
-                        icon_url=citation.get("icon_url"),
-                    ),
-                )
         _mark_task_success_if_needed(
             db,
             task,

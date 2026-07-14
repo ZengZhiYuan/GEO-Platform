@@ -579,14 +579,6 @@ def _extract_citations(data: dict[str, Any]) -> list[dict[str, Any]]:
     return _map_reference_list(payload.get("referenceList"))
 
 
-def _provider_citation_no(item: dict[str, Any]) -> int | None:
-    """保留模力指数来源的原始编号，供正文引用标记精确关联。"""
-    value = item.get("index")
-    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-        return value
-    return None
-
-
 def _map_citation_list(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
@@ -633,6 +625,14 @@ def _map_reference_list(raw: Any) -> list[dict[str, Any]]:
             citation["citation_no"] = citation_no
         citations.append(citation)
     return citations
+
+
+def _provider_citation_no(item: dict[str, Any]) -> int | None:
+    """保留模力指数来源的原始编号，供正文引用标记精确关联。"""
+    value = item.get("index")
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
 
 
 def _resolve_mode(metadata: dict[str, Any], default_mode: str) -> str:
