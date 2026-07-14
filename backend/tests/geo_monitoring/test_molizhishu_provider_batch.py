@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from hashlib import sha256
 
 import httpx
@@ -19,6 +20,8 @@ from app.geo_monitoring.models import (
     AIPlatform,
     Answer,
     Brand,
+    BrandAlias,
+    CoreKeyword,
     MonitorProject,
     MonitorRun,
     Prompt,
@@ -1725,3 +1728,285 @@ def test_final_sweep_marks_subtask_with_explicit_failure_status(
     assert batch.status == "partial_completed"
     assert run.status == "partial_success"
     assert analysis_calls and analysis_calls[0]["run_id"] == run.id
+
+
+# ---------------------------------------------------------------------------
+# 提交任务附带项目业务上下文（competitors / monitorKeywords /
+# monitorKeywordAliases）：batch 提交 payload 与非 batch 单任务保持一致。
+# ---------------------------------------------------------------------------
+
+
+def _add_project_context(db: Session, project_id: int) -> None:
+    """为项目补充 active 竞品、品牌别名、核心词（含停用项以验证过滤）。"""
+    target = (
+        db.query(Brand)
+        .filter(Brand.project_id == project_id, Brand.brand_type == "target")
+        .first()
+    )
+    competitor_a = Brand(
+        project_id=project_id,
+        brand_name="竞品A",
+        brand_type="competitor",
+        status="active",
+    )
+    competitor_b = Brand(
+        project_id=project_id,
+        brand_name="竞品B",
+        brand_type="competitor",
+        status="active",
+    )
+    disabled_competitor = Brand(
+        project_id=project_id,
+        brand_name="停用竞品",
+        brand_type="competitor",
+        status="disabled",
+    )
+    db.add_all([competitor_a, competitor_b, disabled_competitor])
+    db.flush()
+    db.add_all(
+        [
+            BrandAlias(brand_id=target.id, alias_name="目标别名", enabled=True),
+            BrandAlias(brand_id=competitor_a.id, alias_name="竞品A别名", enabled=True),
+            BrandAlias(brand_id=competitor_b.id, alias_name="停用别名", enabled=False),
+            CoreKeyword(
+                project_id=project_id, keyword="核心词1", enabled=True, sort_order=1
+            ),
+            CoreKeyword(
+                project_id=project_id, keyword="核心词2", enabled=True, sort_order=2
+            ),
+            CoreKeyword(
+                project_id=project_id, keyword="停用核心词", enabled=False, sort_order=3
+            ),
+        ]
+    )
+    db.commit()
+
+
+def test_load_molizhishu_submit_context_from_project(db):
+    from app.geo_monitoring.services.molizhishu_submit_context import (
+        load_molizhishu_submit_context,
+    )
+
+    project = MonitorProject(project_name="ContextProject", status="active")
+    db.add(project)
+    db.flush()
+    db.add(
+        Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+    )
+    db.commit()
+    _add_project_context(db, project.id)
+
+    context = load_molizhishu_submit_context(db, project.id)
+
+    assert context.monitor_keywords == "目标品牌"
+    assert context.monitor_keyword_aliases == ("目标别名",)
+    assert [(c.name, c.aliases) for c in context.competitors] == [
+        ("竞品A", ("竞品A别名",)),
+        ("竞品B", ()),
+    ]
+    assert context.as_payload_fields() == {
+        "monitorKeywords": "目标品牌",
+        "monitorKeywordAliases": ["目标别名"],
+        "competitors": [
+            {"name": "竞品A", "aliases": ["竞品A别名"]},
+            {"name": "竞品B"},
+        ],
+    }
+
+
+def test_load_molizhishu_submit_context_only_target_when_no_competitors(db):
+    from app.geo_monitoring.services.molizhishu_submit_context import (
+        load_molizhishu_submit_context,
+    )
+
+    project = MonitorProject(project_name="TargetOnlyProject", status="active")
+    db.add(project)
+    db.flush()
+    db.add(
+        Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+    )
+    db.commit()
+
+    context = load_molizhishu_submit_context(db, project.id)
+
+    # 仅目标品牌：monitorKeywords 有值，无别名与竞品
+    assert not context.is_empty()
+    assert context.as_payload_fields() == {"monitorKeywords": "目标品牌"}
+
+
+def test_load_molizhishu_submit_context_empty_when_no_target_brand(db):
+    from app.geo_monitoring.services.molizhishu_submit_context import (
+        load_molizhishu_submit_context,
+    )
+
+    project = MonitorProject(project_name="EmptyContextProject", status="active")
+    db.add(project)
+    db.flush()
+    # 无目标品牌：即便有竞品，也不下发（provider 规则 competitors 依赖 monitorKeywords）
+    db.add(
+        Brand(
+            project_id=project.id,
+            brand_name="竞品X",
+            brand_type="competitor",
+            status="active",
+        )
+    )
+    db.commit()
+
+    context = load_molizhishu_submit_context(db, project.id)
+
+    assert context.is_empty()
+    assert context.as_payload_fields() == {}
+
+
+def test_submit_context_payload_omits_aliases_only_without_monitor_keywords():
+    # 无 monitorKeywords 但仅有别名：service 层必须整体省略，与 adapter
+    # _submit_context_fields() 的「无监控词整体丢弃」规则一致，避免下游踩坑。
+    from app.geo_monitoring.services.molizhishu_submit_context import (
+        CompetitorBrand,
+        MolizhishuSubmitContext,
+    )
+
+    aliases_only = MolizhishuSubmitContext(
+        monitor_keywords=None,
+        monitor_keyword_aliases=("别名A", "别名B"),
+    )
+    assert aliases_only.as_payload_fields() == {}
+    assert aliases_only.is_empty()
+
+    # 无 monitorKeywords 但有竞品：同样整体省略
+    competitors_only = MolizhishuSubmitContext(
+        monitor_keywords="",
+        competitors=(CompetitorBrand(name="竞品A", aliases=("竞品A别名",)),),
+    )
+    assert competitors_only.as_payload_fields() == {}
+    assert competitors_only.is_empty()
+
+
+@respx.mock
+def test_execute_provider_batch_submit_includes_project_context(db, provider_batch_env):
+    from app.geo_monitoring.services.collection import _provider_batch_items_from_tasks
+
+    run = _seed_large_molizhishu_run(db, prompt_count=1, platform_codes=PLATFORM_CODES[:1])
+    _add_project_context(db, run.project_id)
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    items = _provider_batch_items_from_tasks(tasks, run)
+
+    submit_route = respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "taskId": "task-ctx",
+                    "subTaskList": _build_subtask_list(items),
+                },
+            },
+        )
+    )
+    respx.get(f"{BASE_URL}/task/status/task-ctx").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+    respx.get(url__regex=rf"{BASE_URL}/task/result/task-ctx/.+").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "completed", "answerContent": "答案"},
+            },
+        )
+    )
+
+    asyncio.run(collection_service.execute_provider_batch(batch.id))
+
+    assert submit_route.called
+    payload = json.loads(submit_route.calls.last.request.content.decode("utf-8"))
+    assert payload["monitorKeywords"] == "目标品牌"
+    assert payload["monitorKeywordAliases"] == ["目标别名"]
+    assert payload["competitors"] == [
+        {"name": "竞品A", "aliases": ["竞品A别名"]},
+        {"name": "竞品B"},
+    ]
+    # 新增业务字段不得破坏矩形约束：prompts × platforms == subTask 数
+    assert len(payload["prompts"]) * len(payload["platforms"]) == len(tasks)
+
+
+@respx.mock
+def test_execute_provider_batch_submit_only_monitor_keyword_when_no_competitors(
+    db, provider_batch_env
+):
+    from app.geo_monitoring.services.collection import _provider_batch_items_from_tasks
+
+    run = _seed_large_molizhishu_run(db, prompt_count=1, platform_codes=PLATFORM_CODES[:1])
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    items = _provider_batch_items_from_tasks(tasks, run)
+
+    submit_route = respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "taskId": "task-empty-ctx",
+                    "subTaskList": _build_subtask_list(items),
+                },
+            },
+        )
+    )
+    respx.get(f"{BASE_URL}/task/status/task-empty-ctx").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+    respx.get(url__regex=rf"{BASE_URL}/task/result/task-empty-ctx/.+").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "completed", "answerContent": "答案"},
+            },
+        )
+    )
+
+    asyncio.run(collection_service.execute_provider_batch(batch.id))
+
+    assert submit_route.called
+    payload = json.loads(submit_route.calls.last.request.content.decode("utf-8"))
+    # 运行的项目仅有目标品牌：只下发 monitorKeywords，无竞品与别名
+    assert payload["monitorKeywords"] == "目标品牌"
+    assert "competitors" not in payload
+    assert "monitorKeywordAliases" not in payload
