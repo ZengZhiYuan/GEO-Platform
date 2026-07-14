@@ -1246,3 +1246,104 @@ def test_query_populates_provider_ranking_from_result():
     assert answer.provider_ranking is not None
     assert answer.provider_ranking.mention_position == 1
     assert [entry.rank for entry in answer.provider_ranking.all_rankings] == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# 提交任务附带项目业务上下文（competitors / monitorKeywords /
+# monitorKeywordAliases），非 batch 单任务提交与 batch 提交保持一致。
+# ---------------------------------------------------------------------------
+
+
+def _submit_context_metadata() -> dict:
+    from app.geo_monitoring.adapters.molizhishu import (
+        MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY,
+    )
+
+    return {
+        "provider_mode": "search",
+        "provider_screenshot": 0,
+        MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY: {
+            "monitorKeywords": "目标品牌",
+            "monitorKeywordAliases": ["目标别名"],
+            "competitors": [
+                {"name": "竞品A", "aliases": ["竞品A别名"]},
+                {"name": "竞品B"},
+            ],
+        },
+    }
+
+
+@respx.mock
+def test_molizhishu_submit_payload_includes_project_context():
+    submit_route = respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+
+    with pytest.raises(MolizhishuPendingError):
+        asyncio.run(
+            _adapter().query(_query(_submit_context_metadata()), credential=_credential())
+        )
+
+    payload = json.loads(submit_route.calls.last.request.content.decode("utf-8"))
+    assert payload["prompts"] == ["100w汽车推荐"]
+    assert payload["platforms"] == [
+        {"platform": "doubao", "mode": "search", "screenshot": 0}
+    ]
+    assert payload["monitorKeywords"] == "目标品牌"
+    assert payload["monitorKeywordAliases"] == ["目标别名"]
+    assert payload["competitors"] == [
+        {"name": "竞品A", "aliases": ["竞品A别名"]},
+        {"name": "竞品B"},
+    ]
+
+
+@respx.mock
+def test_molizhishu_submit_payload_omits_context_fields_when_empty():
+    from app.geo_monitoring.adapters.molizhishu import (
+        MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY,
+    )
+
+    submit_route = respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+
+    metadata = {
+        "provider_mode": "search",
+        "provider_screenshot": 0,
+        # 无监控词：即便带竞品也不下发任何业务字段（competitors 依赖 monitorKeywords）
+        MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY: {
+            "monitorKeywords": "",
+            "monitorKeywordAliases": ["别名"],
+            "competitors": [{"name": "竞品A"}],
+        },
+    }
+    with pytest.raises(MolizhishuPendingError):
+        asyncio.run(_adapter().query(_query(metadata), credential=_credential()))
+
+    payload = json.loads(submit_route.calls.last.request.content.decode("utf-8"))
+    assert payload == {
+        "prompts": ["100w汽车推荐"],
+        "platforms": [{"platform": "doubao", "mode": "search", "screenshot": 0}],
+    }

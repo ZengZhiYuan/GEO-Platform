@@ -458,8 +458,8 @@ def test_delete_check_reports_related_counts(client, session_factory):
     assert data["run_count"] == 1
     assert data["report_count"] == 1
     assert data["schedule_count"] == 1
-    assert data["can_delete"] is False
-    assert data["blocking_reasons"] == ["项目已有 1 次监测运行"]
+    assert data["can_delete"] is True
+    assert data["blocking_reasons"] == []
 
 
 def test_delete_check_schedule_only_project_can_still_delete(client, session_factory):

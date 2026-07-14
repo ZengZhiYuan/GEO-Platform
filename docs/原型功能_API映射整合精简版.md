@@ -196,9 +196,9 @@
 
 推荐调用顺序：
 
-1. `GET /projects/{project_id}/delete-check`
-2. 若 `can_delete=false`，展示 `blocking_reasons`，不调用删除。
-3. 若 `can_delete=true`，用户二次确认后调用 `DELETE /projects/{project_id}`。
+1. `GET /projects/{project_id}/delete-check`，读取 `run_count` / `report_count` / `schedule_count` 供确认文案。
+2. 当前实现 `can_delete` 恒为 `true`（有关联运行也不再阻断）；仍建议向用户展示将一并停止未完成运行并软删除运行/调度。
+3. 用户二次确认后调用 `DELETE /projects/{project_id}`。
 4. 删除成功后刷新 `GET /projects/overview`。
 
 ## 5. 原型页 2：创建监测项目向导

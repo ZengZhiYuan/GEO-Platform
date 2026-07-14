@@ -37,7 +37,7 @@ _BASE_PLATFORM_LABELS = {
     "wenxin": "文心一言",
     "qianwen": "通义千问",
     "quark": "夸克 AI",
-    "baiduai": "百度 AI+",
+    "baiduai": "百度文心",
     "weibo_zhisou": "微博智搜",
     "wenxinyiyan": "文心一言",
 }
@@ -200,7 +200,7 @@ def serialize_platform_endpoint_summary(platform: AIPlatform) -> dict[str, Any]:
     payload = _serialize_endpoint(platform)
     return {
         "platform_code": payload["platform_code"],
-        "platform_name": payload["platform_name"],
+        "platform_name": payload["base_platform_label"],
         "base_platform": payload["base_platform"],
         "endpoint_type": payload["endpoint_type"],
         "endpoint_label": payload["endpoint_label"],

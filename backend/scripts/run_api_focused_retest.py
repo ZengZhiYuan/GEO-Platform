@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import sys
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -15,6 +18,7 @@ BASE = "http://127.0.0.1:8000"
 GEO = f"{BASE}/api/geo-monitoring"
 REPORT_PATH = r"d:\workspace\GEO-Platform\.worktrees\mvp-integration\docs\API全量接口测试报告.md"
 TIMEOUT = 120.0
+DESTRUCTIVE_ENV = "GEO_FOCUSED_RETEST_ALLOW_DESTRUCTIVE"
 
 
 @dataclass
@@ -193,24 +197,195 @@ def retest_run_pipeline(client: httpx.Client, ctx: FocusContext, run_id: int) ->
     )
 
 
-def retest_delete_scenarios(client: httpx.Client, ctx: FocusContext, project_id: int | None) -> None:
+def _destructive_retest_allowed(*, allow_destructive: bool) -> tuple[bool, str]:
+    """仅允许删除脚本自己创建的 fixture；非本机还需显式开关。"""
+    host = (urlparse(BASE).hostname or "").lower()
+    local = host in {"127.0.0.1", "localhost", "::1"}
+    env_on = os.environ.get(DESTRUCTIVE_ENV, "").strip() == "1"
+    if allow_destructive or env_on:
+        if local or env_on:
+            return True, "destructive enabled"
+        return False, f"non-local host {host!r} requires {DESTRUCTIVE_ENV}=1"
+    if local:
+        # 本机默认允许：只删除脚本自建 fixture，不触碰现有项目
+        return True, "local fixture-only delete"
+    return False, f"set --allow-destructive or {DESTRUCTIVE_ENV}=1 for host {host!r}"
+
+
+def _create_isolated_project_with_run(client: httpx.Client) -> tuple[int | None, str]:
+    """创建带唯一标记的隔离项目与运行。
+
+    返回 ``(project_id, error)``：成功时 error 为空字符串；任一步失败时 project_id 为 None。
+    """
+    suffix = uuid.uuid4().hex[:8]
+    marker = f"FOCUS-DEL-{suffix}"
+    status, proj_body, _ = req(
+        client,
+        "POST",
+        f"{GEO}/projects",
+        json_body={"project_name": marker, "industry": "focused-retest"},
+    )
+    if status != 200 or jcode(proj_body) != 0:
+        return None, f"create project failed: status={status} code={jcode(proj_body)}"
+    pid = (jdata(proj_body) or {}).get("id")
+    if not isinstance(pid, int):
+        return None, "create project missing id"
+
+    status, brand_body, _ = req(
+        client,
+        "POST",
+        f"{GEO}/projects/{pid}/brands",
+        json_body={"brand_name": f"B-{suffix}", "brand_type": "target"},
+    )
+    if status != 200 or jcode(brand_body) != 0:
+        req(client, "DELETE", f"{GEO}/projects/{pid}")
+        return None, f"create brand failed: status={status} code={jcode(brand_body)}"
+
+    status, ps_body, _ = req(
+        client,
+        "POST",
+        f"{GEO}/projects/{pid}/prompt-sets",
+        json_body={"set_name": f"集-{suffix}", "version_no": f"v{suffix}"},
+    )
+    if status != 200 or jcode(ps_body) != 0:
+        req(client, "DELETE", f"{GEO}/projects/{pid}")
+        return None, f"create prompt-set failed: status={status} code={jcode(ps_body)}"
+    ps_id = (jdata(ps_body) or {}).get("id")
+    if not isinstance(ps_id, int):
+        req(client, "DELETE", f"{GEO}/projects/{pid}")
+        return None, "create prompt-set missing id"
+
+    status, prompt_body, _ = req(
+        client,
+        "POST",
+        f"{GEO}/prompt-sets/{ps_id}/prompts",
+        json_body={"prompt_code": f"P{suffix}", "prompt_text": "focused retest q"},
+    )
+    if status != 200 or jcode(prompt_body) != 0:
+        req(client, "DELETE", f"{GEO}/projects/{pid}")
+        return None, f"create prompt failed: status={status} code={jcode(prompt_body)}"
+
+    status, activate_body, _ = req(client, "POST", f"{GEO}/prompt-sets/{ps_id}/activate")
+    if status != 200 or jcode(activate_body) != 0:
+        req(client, "DELETE", f"{GEO}/projects/{pid}")
+        return None, f"activate prompt-set failed: status={status} code={jcode(activate_body)}"
+
+    platforms = (
+        jdata(req(client, "GET", f"{GEO}/platforms", params={"page": 1, "page_size": 20})[1]) or {}
+    ).get("items", [])
+    enabled_codes = [p["platform_code"] for p in platforms if p.get("enabled")]
+    if not enabled_codes:
+        req(client, "DELETE", f"{GEO}/projects/{pid}")
+        return None, "no enabled platforms for fixture run"
+
+    run_payload: dict[str, Any] = {
+        "project_id": pid,
+        "platform_codes": enabled_codes[:1],
+    }
+    status, run_body, _ = req(client, "POST", f"{GEO}/runs", json_body=run_payload)
+    if status != 200 or jcode(run_body) != 0:
+        req(client, "DELETE", f"{GEO}/projects/{pid}")
+        return None, f"create run failed: status={status} code={jcode(run_body)}"
+    run_id = (jdata(run_body) or {}).get("id")
+    if not isinstance(run_id, int):
+        req(client, "DELETE", f"{GEO}/projects/{pid}")
+        return None, "create run missing id"
+    return pid, ""
+
+
+def retest_delete_scenarios(
+    client: httpx.Client,
+    ctx: FocusContext,
+    *,
+    allow_destructive: bool = False,
+) -> None:
     cat = "DELETE 补充场景"
-    if project_id:
-        status, body, elapsed = req(client, "DELETE", f"{GEO}/projects/{project_id}")
+    allowed, reason = _destructive_retest_allowed(allow_destructive=allow_destructive)
+    if not allowed:
         record(
             ctx,
             category=cat,
-            name="删除有运行引用的项目 (40903)",
+            name="删除有运行引用的项目（级联软删除）",
             method="DELETE",
-            url=f"{GEO}/projects/{project_id}",
-            expected="HTTP 409 code=40903",
-            passed=status == 409 and jcode(body) == 40903,
-            verdict="pass" if status == 409 and jcode(body) == 40903 else "fail",
-            http_status=status,
-            response_code=jcode(body),
-            message=jmsg(body),
-            duration_ms=elapsed,
+            url=f"{GEO}/projects/{{fixture}}",
+            expected="跳过：未开启破坏性复测开关",
+            passed=True,
+            verdict="env_limit",
+            http_status=None,
+            response_code=None,
+            message=reason,
+            detail=reason,
+            duration_ms=0,
         )
+    else:
+        fixture_project_id, fixture_error = _create_isolated_project_with_run(client)
+        if fixture_project_id is None:
+            record(
+                ctx,
+                category=cat,
+                name="删除有运行引用的项目（级联软删除）",
+                method="DELETE",
+                url=f"{GEO}/projects/{{fixture}}",
+                expected="创建隔离 fixture（含成功 Run）后 DELETE 200/0",
+                passed=False,
+                verdict="fail",
+                http_status=None,
+                response_code=None,
+                message=fixture_error or "failed to create isolated fixture project",
+                duration_ms=0,
+            )
+        else:
+            check_status, check_body, check_elapsed = req(
+                client, "GET", f"{GEO}/projects/{fixture_project_id}/delete-check"
+            )
+            check_data = jdata(check_body) or {}
+            run_count = int(check_data.get("run_count") or 0)
+            check_ok = (
+                check_status == 200
+                and jcode(check_body) == 0
+                and check_data.get("can_delete") is True
+                and run_count >= 1
+            )
+            record(
+                ctx,
+                category=cat,
+                name=f"删除检查隔离项目 (project_id={fixture_project_id})",
+                method="GET",
+                url=f"{GEO}/projects/{fixture_project_id}/delete-check",
+                expected="HTTP 200 code=0 can_delete=true run_count>=1",
+                passed=check_ok,
+                verdict="pass" if check_ok else "fail",
+                http_status=check_status,
+                response_code=jcode(check_body),
+                message=jmsg(check_body),
+                detail=json.dumps(check_body, ensure_ascii=False)[:500]
+                if isinstance(check_body, dict)
+                else str(check_body)[:500],
+                duration_ms=check_elapsed,
+            )
+
+            if not check_ok:
+                # 不满足“有运行引用”前置时不执行删除，避免假通过
+                req(client, "DELETE", f"{GEO}/projects/{fixture_project_id}")
+            else:
+                status, body, elapsed = req(
+                    client, "DELETE", f"{GEO}/projects/{fixture_project_id}"
+                )
+                record(
+                    ctx,
+                    category=cat,
+                    name=f"删除隔离 fixture 项目（级联软删除, project_id={fixture_project_id})",
+                    method="DELETE",
+                    url=f"{GEO}/projects/{fixture_project_id}",
+                    expected="HTTP 200 code=0（仅删除脚本自建 fixture）",
+                    passed=status == 200 and jcode(body) == 0,
+                    verdict="pass" if status == 200 and jcode(body) == 0 else "fail",
+                    http_status=status,
+                    response_code=jcode(body),
+                    message=jmsg(body),
+                    detail=reason,
+                    duration_ms=elapsed,
+                )
 
     status, body, elapsed = req(client, "DELETE", f"{GEO}/prompts/999999")
     record(
@@ -294,7 +469,7 @@ def generate_focus_table(ctx: FocusContext, started: datetime, finished: datetim
         "## 重点复测（未通过 / 未完整覆盖接口）",
         "",
         f"- **复测时间**：{started.astimezone().strftime('%Y-%m-%d %H:%M:%S')} ~ {finished.astimezone().strftime('%H:%M:%S')} (本地时区)",
-        f"- **复测脚本**：`backend/scripts/run_api_focused_retest.py`",
+        "- **复测脚本**：`backend/scripts/run_api_focused_retest.py`",
         f"- **复测用例**：{total} 项，通过 {passed}，未通过 {total - passed}",
         "",
         "| 分类 | 用例 | 方法 | URL | HTTP | code | 结果 | 判定 | 说明 |",
@@ -344,6 +519,17 @@ def patch_report(ctx: FocusContext, started: datetime, finished: datetime) -> No
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Focused API retest")
+    parser.add_argument(
+        "--allow-destructive",
+        action="store_true",
+        help=(
+            "允许执行项目删除复测（仅删除脚本自建 fixture）。"
+            f"非本机还需设置 {DESTRUCTIVE_ENV}=1。"
+        ),
+    )
+    args = parser.parse_args()
+
     started = datetime.now(timezone.utc)
     ctx = FocusContext()
     try:
@@ -355,10 +541,9 @@ def main() -> int:
                 return 1
             ctx.run_id = run_id
             retest_run_pipeline(client, ctx, run_id)
-            # project_id from run detail
-            _, body, _ = req(client, "GET", f"{GEO}/runs/{run_id}")
-            project_id = (jdata(body) or {}).get("project_id")
-            retest_delete_scenarios(client, ctx, project_id)
+            retest_delete_scenarios(
+                client, ctx, allow_destructive=args.allow_destructive
+            )
     except httpx.ConnectError:
         print("ERROR: API not reachable", file=sys.stderr)
         return 1

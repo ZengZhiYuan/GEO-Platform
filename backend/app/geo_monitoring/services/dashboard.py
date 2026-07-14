@@ -544,7 +544,17 @@ def _load_platform_catalog(db: Session, platform_codes: list[str]) -> dict[str, 
         .scalars()
         .all()
     )
-    return {row.platform_code: row.platform_name for row in rows}
+    from app.geo_monitoring.services.metadata import (
+        _BASE_PLATFORM_LABELS,
+        _resolve_base_platform,
+    )
+
+    return {
+        row.platform_code: _BASE_PLATFORM_LABELS.get(
+            _resolve_base_platform(row), row.platform_name
+        )
+        for row in rows
+    }
 
 
 def _load_collection_stats(db: Session, run_id: int) -> dict[str, dict[str, int]]:

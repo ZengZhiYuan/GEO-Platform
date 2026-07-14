@@ -5,7 +5,7 @@ from __future__ import annotations
 from app.core.config import Settings
 from app.geo_monitoring.adapters.base import PlatformAnswer
 from app.geo_monitoring.adapters.errors import AdapterError, ErrorCategory
-from app.geo_monitoring.adapters.key_pool import ApiKeyCredential, CredentialKeyPool
+from app.geo_monitoring.adapters.key_pool import CredentialKeyPool
 from app.geo_monitoring.adapters.registry import AdapterRegistry
 from app.geo_monitoring.models import (
     AIPlatform,
@@ -116,7 +116,7 @@ def test_duplicate_answer_creation_is_idempotent(db):
     assert answer_repo.count_by_task_id(db, task.id) == 1
 
 
-def test_delete_project_referenced_by_run_returns_409(
+def test_delete_project_referenced_by_run_succeeds_and_soft_deletes_run(
     client, session_factory, project_id
 ):
     setup = _active_prompt_setup(client, project_id)
@@ -127,7 +127,28 @@ def test_delete_project_referenced_by_run_returns_409(
     ).json()["data"]
     assert run["prompt_set_id"] == setup["prompt_set"]["id"]
     response = client.delete(f"/api/geo-monitoring/projects/{project_id}").json()
-    assert response["code"] == 40903
+    assert response["code"] == 0
+    assert response["data"]["id"] == project_id
+
+    assert (
+        client.get(f"/api/geo-monitoring/projects/{project_id}").json()["code"]
+        == 40400
+    )
+    runs_by_project = client.get(
+        "/api/geo-monitoring/runs", params={"project_id": project_id}
+    ).json()
+    assert runs_by_project["code"] == 40400
+
+    all_runs = client.get("/api/geo-monitoring/runs").json()["data"]
+    assert all(item["id"] != run["id"] for item in all_runs["items"])
+
+    with session_factory() as db:
+        from app.geo_monitoring.models import MonitorRun
+
+        run_row = db.get(MonitorRun, run["id"])
+        assert run_row is not None
+        assert run_row.is_deleted is True
+        assert run_row.deleted_at is not None
 
 
 def test_invalid_pagination_returns_422(client, project_id):
