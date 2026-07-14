@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -823,3 +824,35 @@ def test_immediate_failed_result_syncs_provider_fields(
         assert task.provider_subtask_id == "sub-fail-1"
         assert task.provider_status == "failed"
         assert task.provider_error_message == "provider timeout"
+
+
+def test_context_load_failure_before_commit_keeps_task_reclaimable(
+    molizhishu_collection_env, session_factory, monkeypatch
+):
+    """P1 回归：单任务认领阶段加载提交上下文失败时，不得把任务卡在 running。
+
+    上下文加载在标记 running 并 commit 之前进行；认领阶段异常不会被 execute_query_task
+    的 try 捕获，若在 commit 之后加载失败会把任务留在 running 只能等 stale reclaim。
+    放在 commit 之前失败则丢弃未提交的 running 状态，任务保持 queued 可被正常重新认领。
+    """
+    import app.geo_monitoring.services.molizhishu_submit_context as ctx_module
+
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db)
+    task_id = seeded["task_ids"][0]
+
+    def _raise_context_load(db: Session, project_id: int):
+        raise RuntimeError("context load failed")
+
+    monkeypatch.setattr(
+        ctx_module, "load_molizhishu_submit_context", _raise_context_load
+    )
+
+    with pytest.raises(RuntimeError, match="context load failed"):
+        asyncio.run(collection_service.execute_query_task(task_id))
+
+    with session_factory() as db:
+        task = db.get(QueryTask, task_id)
+        # 未提交的 running 状态被丢弃，任务保持可重新认领
+        assert task.status == "queued"
+        assert task.started_at is None
