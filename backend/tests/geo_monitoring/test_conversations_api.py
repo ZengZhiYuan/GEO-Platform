@@ -172,6 +172,24 @@ def conversation_run(client, session_factory, monkeypatch):
     return seeded
 
 
+_FOUR_PLATFORMS = (
+    "molizhishu_doubao_web",
+    "molizhishu_doubao_mobile",
+    "molizhishu_deepseek_web",
+    "molizhishu_deepseek_mobile",
+)
+
+
+@pytest.fixture
+def conversation_run_four_platforms(client, session_factory, monkeypatch):
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_multi_prompt_run(db, platforms=_FOUR_PLATFORMS)
+    response = client.post(f"/api/geo-monitoring/runs/{seeded['run_id']}/analyze")
+    assert response.json()["code"] == 0
+    return seeded
+
+
 def test_conversation_questions_aggregate_by_prompt(client, conversation_run):
     project_id = conversation_run["project_id"]
     response = client.get(
@@ -342,6 +360,103 @@ def test_conversation_questions_platform_codes_filter(client, conversation_run):
     assert row["valid_answer_count"] == 1
     assert len(row["platform_metrics"]) == 1
     assert row["platform_metrics"][0]["platform_code"] == "qwen"
+
+
+def test_conversation_questions_platformCodes_camelCase_alias(client, conversation_run):
+    project_id = conversation_run["project_id"]
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions",
+        params={"platformCodes": ["qwen"]},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    row = next(
+        item
+        for item in body["data"]["items"]
+        if item["prompt_id"] == conversation_run["prompt_a_id"]
+    )
+    assert row["valid_answer_count"] == 1
+    assert len(row["platform_metrics"]) == 1
+    assert row["platform_metrics"][0]["platform_code"] == "qwen"
+
+
+def test_conversation_questions_platformCodes_all_four_platforms(
+    client, conversation_run_four_platforms
+):
+    project_id = conversation_run_four_platforms["project_id"]
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions",
+        params={"platformCodes": list(_FOUR_PLATFORMS)},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    row = next(
+        item
+        for item in body["data"]["items"]
+        if item["prompt_id"] == conversation_run_four_platforms["prompt_a_id"]
+    )
+    assert row["valid_answer_count"] == 4
+    assert {m["platform_code"] for m in row["platform_metrics"]} == set(_FOUR_PLATFORMS)
+
+
+def test_conversation_questions_platformCodes_all_vs_single(
+    client, conversation_run_four_platforms
+):
+    project_id = conversation_run_four_platforms["project_id"]
+    prompt_id = conversation_run_four_platforms["prompt_a_id"]
+    path = f"/api/geo-monitoring/projects/{project_id}/conversation-questions"
+
+    all_body = client.get(path, params={"platformCodes": list(_FOUR_PLATFORMS)}).json()
+    one_body = client.get(
+        path, params={"platformCodes": ["molizhishu_doubao_mobile"]}
+    ).json()
+    assert all_body["code"] == 0 and one_body["code"] == 0
+    assert all_body["data"]["total"] == one_body["data"]["total"]
+
+    all_row = next(i for i in all_body["data"]["items"] if i["prompt_id"] == prompt_id)
+    one_row = next(i for i in one_body["data"]["items"] if i["prompt_id"] == prompt_id)
+    assert all_row["valid_answer_count"] == 4
+    assert one_row["valid_answer_count"] == 1
+    assert all_row["mention_count"] > one_row["mention_count"]
+    assert len(all_row["platform_metrics"]) == 4
+    assert len(one_row["platform_metrics"]) == 1
+    assert one_row["platform_metrics"][0]["platform_code"] == "molizhishu_doubao_mobile"
+
+
+def test_conversation_questions_platformCodes_matches_snake_all_four(
+    client, conversation_run_four_platforms
+):
+    project_id = conversation_run_four_platforms["project_id"]
+    prompt_id = conversation_run_four_platforms["prompt_a_id"]
+    path = f"/api/geo-monitoring/projects/{project_id}/conversation-questions"
+    codes = list(_FOUR_PLATFORMS)
+
+    camel = client.get(path, params={"platformCodes": codes}).json()["data"]
+    snake = client.get(path, params={"platform_codes": codes}).json()["data"]
+    camel_row = next(i for i in camel["items"] if i["prompt_id"] == prompt_id)
+    snake_row = next(i for i in snake["items"] if i["prompt_id"] == prompt_id)
+    assert camel_row["valid_answer_count"] == snake_row["valid_answer_count"] == 4
+    assert camel_row["mention_count"] == snake_row["mention_count"]
+    assert {m["platform_code"] for m in camel_row["platform_metrics"]} == set(codes)
+    assert {m["platform_code"] for m in snake_row["platform_metrics"]} == set(codes)
+
+
+def test_conversation_question_answers_platformCodes_all_four(
+    client, conversation_run_four_platforms
+):
+    project_id = conversation_run_four_platforms["project_id"]
+    prompt_id = conversation_run_four_platforms["prompt_a_id"]
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/"
+        f"{prompt_id}/answers",
+        params={"platformCodes": list(_FOUR_PLATFORMS)},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    assert body["data"]["total"] == 4
+    assert {item["platform_code"] for item in body["data"]["items"]} == set(
+        _FOUR_PLATFORMS
+    )
 
 
 def test_conversation_question_answers_detail(client, conversation_run):
