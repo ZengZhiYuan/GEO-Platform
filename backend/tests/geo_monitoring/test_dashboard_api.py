@@ -87,7 +87,7 @@ def test_project_dashboard_latest_summary(client, session_factory, analyzed_run)
 
     platform = data["platforms"][0]
     assert platform["platform_code"] == "qwen"
-    assert platform["platform_name"] == "qwen"
+    assert platform["platform_name"] == "通义千问"
     assert platform["collection"]["succeeded_tasks"] == 1
     assert platform["analysis"]["valid_answer_count"] == 1
 

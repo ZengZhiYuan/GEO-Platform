@@ -17,6 +17,8 @@ from app.geo_monitoring.agents.llm import (
     AgentLLMResult,
 )
 from app.geo_monitoring.agents.schemas import (
+    DomainSourceTypeLLMItem,
+    DomainSourceTypeLLMOutput,
     InsightSummaryOutput,
     RecommendationIntent,
     RecommendationIntentOutput,
@@ -103,6 +105,20 @@ class FakeLLMClient:
             parsed = RiskAssessmentOutput.model_validate(_risk_payload())
         elif request.template_key == "generate_insights":
             parsed = InsightSummaryOutput.model_validate(_insight_payload())
+        elif request.template_key == "classify_domain_source_types":
+            parsed = DomainSourceTypeLLMOutput(
+                items=[
+                    DomainSourceTypeLLMItem(
+                        domain=item["domain"],
+                        source_type=(
+                            "official_site"
+                            if item["domain"] == "example.com"
+                            else "industry_vertical"
+                        ),
+                    )
+                    for item in json.loads(request.variables.get("items_json") or "[]")
+                ]
+            )
         else:
             raise AssertionError(f"unexpected template: {request.template_key}")
 

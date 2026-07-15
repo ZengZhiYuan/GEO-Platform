@@ -2876,7 +2876,9 @@ def extract_domain(url: str | None) -> str | None:
     if not url:
         return None
     host = urlparse(url).hostname
-    return host.lower() if host else None
+    from app.geo_monitoring.analysis.sources import normalize_domain
+
+    return normalize_domain(host)
 
 
 # 将 datetime 统一转为 UTC aware（读取存储时间时使用）

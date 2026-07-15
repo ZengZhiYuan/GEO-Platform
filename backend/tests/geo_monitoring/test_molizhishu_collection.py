@@ -312,6 +312,7 @@ def test_one_prompt_one_platform_collects_answer_with_citations(
         assert answer.raw_text == "推荐目标品牌和竞品B。"
         assert len(citations) == 1
         assert citations[0].title == "引用标题"
+        assert citations[0].source_type is None
         assert len(brand_results) == 2
         assert run.status == "completed"
         assert run.succeeded_tasks == 1
