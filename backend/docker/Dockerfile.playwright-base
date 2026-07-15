@@ -1,0 +1,84 @@
+# syntax=docker/dockerfile:1.7
+
+ARG PYTHON_BASE_IMAGE=python:3.11-slim-bookworm
+FROM ${PYTHON_BASE_IMAGE}
+
+ARG APT_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/debian
+ARG APT_SECURITY_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/debian-security
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn
+ARG PLAYWRIGHT_VERSION=1.61.0
+ARG PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.playwright.dev
+ARG PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=120000
+
+LABEL org.opencontainers.image.title="GEO Platform Playwright Runtime"
+LABEL org.opencontainers.image.description="Python, Chromium dependencies, fonts and Playwright headless shell"
+LABEL io.geo-platform.playwright.version="${PLAYWRIGHT_VERSION}"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    TZ=Asia/Shanghai \
+    PIP_INDEX_URL=${PIP_INDEX_URL} \
+    PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST} \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_DEFAULT_TIMEOUT=100 \
+    PIP_RETRIES=5 \
+    HOME=/home/appuser \
+    XDG_CACHE_HOME=/tmp/.cache \
+    XDG_CONFIG_HOME=/tmp/.config \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+WORKDIR /app
+
+RUN set -eux; \
+    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+        sed -i \
+            -e "s|http://deb.debian.org/debian-security|${APT_SECURITY_MIRROR}|g" \
+            -e "s|http://deb.debian.org/debian|${APT_MIRROR}|g" \
+            /etc/apt/sources.list.d/debian.sources; \
+    elif [ -f /etc/apt/sources.list ]; then \
+        sed -i \
+            -e "s|http://deb.debian.org/debian-security|${APT_SECURITY_MIRROR}|g" \
+            -e "s|http://deb.debian.org/debian|${APT_MIRROR}|g" \
+            /etc/apt/sources.list; \
+    fi
+
+# 保留系统 Chromium 包以提供当前报告链路已验证的共享库；PDF 主路径仍使用
+# Playwright 自带的 chromium-headless-shell，避免 WSL2/Docker 下系统 Chromium SIGTRAP。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       tzdata \
+       chromium \
+       fonts-noto-cjk \
+       fonts-noto-color-emoji \
+       fonts-wqy-microhei \
+       gosu \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime \
+    && echo $TZ > /etc/timezone
+
+RUN groupadd --system appuser \
+    && useradd --system --gid appuser --home-dir /home/appuser appuser \
+    && mkdir -p \
+       /home/appuser \
+       /tmp/.cache \
+       /tmp/.config \
+       /ms-playwright \
+    && chown -R appuser:appuser \
+       /home/appuser \
+       /tmp/.cache \
+       /tmp/.config \
+       /ms-playwright
+
+RUN python -m pip install --upgrade pip setuptools wheel \
+    && python -m pip install \
+       --prefer-binary \
+       "playwright==${PLAYWRIGHT_VERSION}"
+
+RUN PLAYWRIGHT_DOWNLOAD_HOST="${PLAYWRIGHT_DOWNLOAD_HOST}" \
+    PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT="${PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT}" \
+    python -m playwright install chromium-headless-shell \
+    && chown -R appuser:appuser /ms-playwright
+
+RUN python -m playwright install --list

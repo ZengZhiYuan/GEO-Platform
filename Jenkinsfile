@@ -43,6 +43,8 @@ pipeline {
     environment {
         // 与 docker-compose.yml 的镜像名保持一致
         IMAGE_NAME = 'geo-platform-backend'
+        // 无 Registry 环境下固定保存在当前 Jenkins 构建节点的 Playwright 运行时镜像
+        GEO_PLAYWRIGHT_BASE_IMAGE = 'geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1'
         // CI 测试镜像临时名
         CI_IMAGE   = 'geo-platform-ci-test'
         // 本机持久部署目录（含 docker-compose.yml 与 .env）
@@ -211,7 +213,16 @@ pytest-tmp
                 expression { return !params.REFRESH_ONLY }
             }
             steps {
-                sh 'docker build -t "$IMAGE_NAME:$SELECTED_TAG" .'
+                sh '''set -eu
+if ! docker image inspect "$GEO_PLAYWRIGHT_BASE_IMAGE" >/dev/null 2>&1; then
+    echo "ERROR: missing local Playwright base image: $GEO_PLAYWRIGHT_BASE_IMAGE"
+    exit 1
+fi
+docker build \
+    --build-arg GEO_PLAYWRIGHT_BASE_IMAGE="$GEO_PLAYWRIGHT_BASE_IMAGE" \
+    -t "$IMAGE_NAME:$SELECTED_TAG" \
+    .
+'''
             }
         }
 

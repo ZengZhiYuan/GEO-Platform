@@ -12,10 +12,13 @@ def read_root_file(name: str) -> str:
 def test_backend_dockerfile_builds_single_reusable_runtime_image():
     dockerfile = read_root_file("Dockerfile")
 
-    assert "FROM python:3.11-slim" in dockerfile
+    assert "FROM ${GEO_PLAYWRIGHT_BASE_IMAGE}" in dockerfile
     assert "backend/requirements.txt" in dockerfile
     assert "COPY backend" in dockerfile
-    assert "USER appuser" in dockerfile
+    user_instructions = [
+        line.strip() for line in dockerfile.splitlines() if line.strip().startswith("USER ")
+    ]
+    assert user_instructions == []
     assert "REPORT_STORAGE_DIR=/app/backend/data/reports" in dockerfile
     assert "uvicorn" in dockerfile
 
@@ -217,6 +220,21 @@ def test_jenkins_refresh_only_skips_checkout_build_and_deploy():
     assert "expression { return !params.REFRESH_ONLY }" in build_stage
     assert "expression { return !params.REFRESH_ONLY }" in deploy_stage
     assert "if (params.REFRESH_ONLY)" in post_actions
+
+
+def test_jenkins_builds_fail_fast_when_local_playwright_base_is_missing():
+    expected_image = "geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1"
+
+    for filename in ("Jenkinsfile", "Jenkinsfile.prod"):
+        jenkinsfile = read_root_file(filename)
+
+        assert f"GEO_PLAYWRIGHT_BASE_IMAGE = '{expected_image}'" in jenkinsfile
+        assert 'docker image inspect "$GEO_PLAYWRIGHT_BASE_IMAGE" >/dev/null 2>&1' in jenkinsfile
+        assert (
+            '--build-arg '
+            'GEO_PLAYWRIGHT_BASE_IMAGE="$GEO_PLAYWRIGHT_BASE_IMAGE"'
+        ) in jenkinsfile
+        assert "missing local Playwright base image" in jenkinsfile
 
 
 def test_prod_jenkins_is_manual_and_uses_bound_ssh_credentials():

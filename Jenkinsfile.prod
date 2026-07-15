@@ -30,6 +30,8 @@ pipeline {
 
     environment {
         IMAGE_NAME = 'geo-platform-backend'
+        // 基础镜像只需存在于 Jenkins 构建节点；生产机只接收最终业务镜像
+        GEO_PLAYWRIGHT_BASE_IMAGE = 'geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1'
         CI_IMAGE   = 'geo-platform-ci-prod'
     }
 
@@ -172,9 +174,17 @@ ARTIFACT_DIR="$WORKSPACE/.jenkins-artifacts"
 PACKAGE_NAME="${IMAGE_NAME}-${BUILD_NUMBER}.tar.gz"
 CHECKSUM_NAME="${PACKAGE_NAME}.sha256"
 
+if ! docker image inspect "$GEO_PLAYWRIGHT_BASE_IMAGE" >/dev/null 2>&1; then
+    echo "ERROR: missing local Playwright base image: $GEO_PLAYWRIGHT_BASE_IMAGE"
+    exit 1
+fi
+
 rm -rf "$ARTIFACT_DIR"
 mkdir -p "$ARTIFACT_DIR"
-docker build -t "$IMAGE_NAME:$SELECTED_TAG" .
+docker build \
+    --build-arg GEO_PLAYWRIGHT_BASE_IMAGE="$GEO_PLAYWRIGHT_BASE_IMAGE" \
+    -t "$IMAGE_NAME:$SELECTED_TAG" \
+    .
 
 cd "$ARTIFACT_DIR"
 PACKAGE_PATH="$PACKAGE_NAME"
