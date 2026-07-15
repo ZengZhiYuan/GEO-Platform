@@ -17,6 +17,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[4]
 ENTRYPOINT = REPO_ROOT / "backend" / "docker" / "entrypoint.sh"
 DOCKERFILE = REPO_ROOT / "Dockerfile"
+PLAYWRIGHT_BASE_DOCKERFILE = (
+    REPO_ROOT / "backend" / "docker" / "Dockerfile.playwright-base"
+)
 GITATTRIBUTES = REPO_ROOT / ".gitattributes"
 
 
@@ -97,7 +100,7 @@ def test_entrypoint_only_chowns_report_storage_dir():
 
 
 def test_dockerfile_installs_privilege_drop_tool():
-    text = _read(DOCKERFILE)
+    text = _read(PLAYWRIGHT_BASE_DOCKERFILE)
     # Debian slim 安装 gosu 作为降权工具（su-exec 仅 Alpine）
     assert "gosu" in text
 
@@ -122,13 +125,13 @@ def test_dockerfile_keeps_root_as_default_image_user():
 
 
 def test_dockerfile_still_creates_appuser_for_privilege_drop():
-    text = _read(DOCKERFILE)
+    text = _read(PLAYWRIGHT_BASE_DOCKERFILE)
     # appuser 仍需创建，entrypoint 才能降权到它
     assert "useradd" in text and "appuser" in text
 
 
 def test_dockerfile_preserves_prior_chromium_font_fixes():
-    text = _read(DOCKERFILE)
+    text = _read(PLAYWRIGHT_BASE_DOCKERFILE) + "\n" + _read(DOCKERFILE)
     for expected in (
         "fonts-wqy-microhei",
         "REPORT_STORAGE_DIR=/app/backend/data/reports",
