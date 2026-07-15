@@ -37,6 +37,7 @@ from app.geo_monitoring.services.analysis import (
     SourceStat,
     load_run_context,
 )
+from app.geo_monitoring.services.metadata import resolve_display_source_type
 from app.geo_monitoring.services.platforms import (
     AIDSO_PLATFORM_MAPPINGS,
     MOLIZHISHU_PLATFORM_MAPPINGS,
@@ -91,15 +92,8 @@ def _score_width(value: Any) -> int:
 
 
 def _source_type_label(source_type: str | None) -> str:
-    labels = {
-        "web": "网页来源",
-        "official": "官网/官方来源",
-        "media": "媒体报道",
-        "social": "社交/论坛",
-        "video": "视频平台",
-        "ecommerce": "电商/OTA",
-    }
-    return labels.get((source_type or "").lower(), "未分类来源")
+    _, label = resolve_display_source_type(source_type)
+    return label
 
 
 def _domain_from_url(url: str | None) -> str:

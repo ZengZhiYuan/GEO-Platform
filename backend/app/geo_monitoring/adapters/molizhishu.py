@@ -592,7 +592,7 @@ def _map_citation_list(raw: Any) -> list[dict[str, Any]]:
             "title": _text_or_none(item.get("title")),
             "snippet": _text_or_none(snippet),
             "quoted_text": _text_or_none(snippet),
-            "source_type": "web",
+            "source_type": None,
             "site_name": _text_or_none(item.get("siteName") or item.get("site")),
             "icon_url": _extract_icon_url(item),
         }
@@ -616,7 +616,7 @@ def _map_reference_list(raw: Any) -> list[dict[str, Any]]:
             "title": _text_or_none(item.get("title")),
             "snippet": _text_or_none(summary),
             "quoted_text": _text_or_none(summary),
-            "source_type": "web",
+            "source_type": None,
             "site_name": _text_or_none(item.get("site") or item.get("siteName")),
             "icon_url": _extract_icon_url(item),
         }

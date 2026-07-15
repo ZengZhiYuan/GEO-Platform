@@ -27,6 +27,7 @@ APPROVED_DOCS = {
     "docs/change-notes/P-core-keyword-questions.md",
     "docs/change-notes/P0-2-questions-grouped.md",
     "docs/change-notes/P0-4-source-type-trends.md",
+    "docs/change-notes/PA-domain-source-type-classification.md",
     "docs/change-notes/PA-source-name-from-site-name.md",
     "docs/change-notes/_integration-log.md",
     "docs/change-notes/agent-llm-retry-control.md",
@@ -110,7 +111,7 @@ def test_current_entrypoints_describe_production_scope():
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
 
     assert "生产发布准备与稳定性收口阶段" in readme
-    assert "geo_monitoring_0021" in readme
+    assert "geo_monitoring_0022" in readme
     assert "/runs/{run_id}/progress" in readme
     assert "/runs/{run_id}/stop-monitoring" in readme
     assert "已删除的 MVP、接口缺口清单" in readme
