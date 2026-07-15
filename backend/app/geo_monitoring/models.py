@@ -685,6 +685,31 @@ class AnswerCitation(BaseModel):
     answer: Mapped[Answer] = relationship("Answer", back_populates="citations")
 
 
+class DomainSourceType(BaseModel):
+    __tablename__ = "geo_domain_source_type"
+    __table_args__ = (
+        UniqueConstraint("domain", name="uq_geo_domain_source_type_domain"),
+        CheckConstraint(
+            "source_type IN ('official_site', 'industry_vertical', "
+            "'authority_media', 'social_forum', 'video_platform', "
+            "'ecommerce_ota', 'encyclopedia', 'other')",
+            name="ck_geo_domain_source_type_source_type",
+        ),
+        CheckConstraint(
+            "classification_source IN ('rule', 'llm', 'manual', 'provider')",
+            name="ck_geo_domain_source_type_classification_source",
+        ),
+        Index("ix_geo_domain_source_type_source_type", "source_type"),
+    )
+
+    domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    classification_source: Mapped[str] = mapped_column(String(20), nullable=False)
+    classifier_version: Mapped[str] = mapped_column(String(50), nullable=False)
+    model_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    classified_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+
+
 # 回答品牌识别结果：单条回答中各品牌的提及与位置信息。
 class AnswerBrandResult(BaseModel):
     __tablename__ = "geo_answer_brand_result"

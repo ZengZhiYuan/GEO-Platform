@@ -17,6 +17,7 @@ APPROVED_DOCS = {
     "docs/原型功能_API映射整合精简版.md",
     "docs/采集任务生命周期说明.md",
     # change-notes：功能分支提交的 API / 原型映射文档变更片段
+    "docs/change-notes/M-molizhishu-submit-context.md",
     "docs/change-notes/M-provider-batch-final-sweep.md",
     "docs/change-notes/M-provider-batch-rectangular-chunking.md",
     "docs/change-notes/M-provider-brand-rankings.md",
@@ -26,14 +27,17 @@ APPROVED_DOCS = {
     "docs/change-notes/P-core-keyword-questions.md",
     "docs/change-notes/P0-2-questions-grouped.md",
     "docs/change-notes/P0-4-source-type-trends.md",
+    "docs/change-notes/PA-domain-source-type-classification.md",
     "docs/change-notes/PA-source-name-from-site-name.md",
     "docs/change-notes/_integration-log.md",
     "docs/change-notes/agent-llm-retry-control.md",
     "docs/change-notes/ai-generation-enable-thinking.md",
     "docs/change-notes/analysis-reliability-dashboard-non-null.md",
+    "docs/change-notes/conversation-answer-brand-rank.md",
     "docs/change-notes/nacos-config-center.md",
     "docs/change-notes/page-analytics-trends-per-platform-dedupe.md",
     "docs/change-notes/pdf-dual-failure-font-chromium-fix.md",
+    "docs/change-notes/platform-name-baiduwenxin.md",
     "docs/change-notes/project-config-cascade-soft-delete-project.md",
     "docs/change-notes/prompt-library-sampling-test-isolation.md",
     "docs/change-notes/report-export-fixes.md",
@@ -107,7 +111,7 @@ def test_current_entrypoints_describe_production_scope():
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
 
     assert "生产发布准备与稳定性收口阶段" in readme
-    assert "geo_monitoring_0021" in readme
+    assert "geo_monitoring_0022" in readme
     assert "/runs/{run_id}/progress" in readme
     assert "/runs/{run_id}/stop-monitoring" in readme
     assert "已删除的 MVP、接口缺口清单" in readme
