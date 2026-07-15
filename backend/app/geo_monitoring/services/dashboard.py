@@ -233,6 +233,28 @@ def _build_overall_trend_page(
         .group_by(MetricSnapshot.run_id, MetricSnapshot.prompt_set_version)
         .subquery()
     )
+    # 同一日历日多次 run 只保留最新一次快照，过滤更早的 run（与 per_platform 品牌去重口径一致）。
+    run_snapshot_date = func.date(run_snapshot.c.snapshot_at)
+    latest_at_per_day = (
+        select(
+            run_snapshot_date.label("snap_date"),
+            func.max(run_snapshot.c.snapshot_at).label("max_snapshot_at"),
+        )
+        .group_by(run_snapshot_date)
+        .subquery()
+    )
+    latest_run_per_day = (
+        select(func.max(run_snapshot.c.run_id).label("run_id"))
+        .join(
+            latest_at_per_day,
+            and_(
+                func.date(run_snapshot.c.snapshot_at) == latest_at_per_day.c.snap_date,
+                run_snapshot.c.snapshot_at == latest_at_per_day.c.max_snapshot_at,
+            ),
+        )
+        .group_by(func.date(run_snapshot.c.snapshot_at))
+        .subquery()
+    )
     run_snapshot_at = run_snapshot.c.snapshot_at
     grouped_query = (
         select(
@@ -254,6 +276,10 @@ def _build_overall_trend_page(
                 MetricSnapshot.run_id == run_snapshot.c.run_id,
                 MetricSnapshot.prompt_set_version == run_snapshot.c.prompt_set_version,
             ),
+        )
+        .join(
+            latest_run_per_day,
+            MetricSnapshot.run_id == latest_run_per_day.c.run_id,
         )
         .where(*conditions)
         .group_by(
