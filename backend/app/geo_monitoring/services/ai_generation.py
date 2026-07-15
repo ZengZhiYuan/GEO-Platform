@@ -445,13 +445,9 @@ def _resolve_competitor(payload: AiQuestionsGenerateIn) -> str:
     return "主要竞品"
 
 
-def _resolve_core_keyword(
-    payload: AiQuestionsGenerateIn,
-    prompt_type: str,
-) -> str | None:
-    if prompt_type in {"category_sentiment", "category_recommendation"}:
-        return payload.industry.strip()
-    return None
+def _resolve_core_keyword(payload: AiQuestionsGenerateIn) -> str:
+    # brand 模式规则回退下，core_keyword 作为问题归类标签统一用行业兜底，保证非空。
+    return payload.industry.strip()
 
 
 def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, Any]:
@@ -463,7 +459,7 @@ def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, An
     groups: list[dict[str, Any]] = []
     for prompt_type, templates in _QUESTION_TEMPLATES:
         group_questions: list[dict[str, Any]] = []
-        core_keyword = _resolve_core_keyword(payload, prompt_type)
+        core_keyword = _resolve_core_keyword(payload)
         for i in range(payload.limit):
             template = templates[i % len(templates)]
             prompt_text = template.format(
@@ -480,7 +476,7 @@ def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, An
             group_questions.append(dumped)
         groups.append(
             AiQuestionGroupOut(
-                core_keyword=None,
+                core_keyword=core_keyword,
                 prompt_type=prompt_type,
                 questions=group_questions,
             ).model_dump(mode="json")
