@@ -1469,6 +1469,37 @@ class SourceAnalysisOut(BaseModel):
     sites: PaginatedResponse[SourceAnalysisSiteRead]
 
 
+class SourceUrlPlatformColumnRead(BaseModel):
+    platform_code: str
+
+
+class SourceUrlPlatformValueRead(BaseModel):
+    platform_code: str
+    citation_count: int
+
+
+class SourceUrlItemRead(BaseModel):
+    url: str
+    title: str | None = None
+    citation_count: int
+    platform_values: list[SourceUrlPlatformValueRead] = Field(default_factory=list)
+
+
+class SourceUrlPageRead(BaseModel):
+    items: list[SourceUrlItemRead] = Field(default_factory=list)
+    total: int
+    page: int
+    page_size: int
+
+
+class SourceUrlAnalysisRead(BaseModel):
+    run_id: int
+    domain: str
+    has_citation_data: bool
+    platform_columns: list[SourceUrlPlatformColumnRead] = Field(default_factory=list)
+    urls: SourceUrlPageRead
+
+
 class CompetitorAnalysisTargetBrandRead(BaseModel):
     brand_id: int
     brand_name: str

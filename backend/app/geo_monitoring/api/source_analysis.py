@@ -112,3 +112,24 @@ def get_source_type_trends(
         source_type=source_type,
     )
     return success(data)
+
+
+@router.get(
+    "/runs/{run_id}/source-urls",
+    summary="查询运行内指定信源域名的 URL 明细",
+)
+def get_run_source_urls(
+    run_id: int = Path(..., ge=1),
+    domain: str = Query(..., min_length=1, max_length=255, description="信源域名，规范化后精确匹配"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+) -> dict:
+    data = source_analysis_service.get_source_urls(
+        db,
+        run_id,
+        domain=domain,
+        page=page,
+        page_size=page_size,
+    )
+    return success(data)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -401,6 +402,37 @@ def test_source_analysis_time_range_uses_site_name_not_title(client, session_fac
     by_domain_out = {item["domain"]: item["source_name"] for item in items}
     assert by_domain_out["example.com"] == "示例官网"
     assert by_domain_out["news.example.com"] == "news.example.com"
+
+
+def test_source_analysis_time_range_skips_malformed_url(client, session_factory):
+    """带时间范围实时聚合时，单条畸形 URL（如残缺 IPv6）按行隔离，不使整个接口 500。"""
+    now = datetime.now(timezone.utc)
+    with session_factory() as db:
+        seeded = _seed_source_analysis_run(
+            db, with_source_stats=False, with_answer_citations=True
+        )
+        citations = (
+            db.query(AnswerCitation)
+            .join(Answer, Answer.id == AnswerCitation.answer_id)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .filter(QueryTask.run_id == seeded["run_id"])
+            .all()
+        )
+        # domain 置空 + 残缺 IPv6 URL，触发 _domain_from_citation_row 回退 urlparse().hostname
+        citations[0].domain = None
+        citations[0].url = "http://[::1"
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis",
+        params={
+            "start_at": (now - timedelta(days=1)).isoformat(),
+            "end_at": (now + timedelta(days=1)).isoformat(),
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0
+    assert body["data"]["has_citation_data"] is True
 
 
 def test_analyze_writes_source_stat_source_name_from_site_name(
@@ -877,3 +909,473 @@ def test_source_type_trends_run_id_belongs_to_other_project(client, session_fact
     )
     body = response.json()
     assert body["code"] == 40400
+
+
+# ---------------------------------------------------------------------------
+# PA：运行级信源域名 URL 明细 GET /runs/{run_id}/source-urls
+# ---------------------------------------------------------------------------
+
+def _seed_source_url_run(
+    db,
+    *,
+    platforms: tuple[str, ...] = ("qwen", "deepseek"),
+    citations: list[dict[str, Any]] | None = None,
+    run_status: str = "completed",
+) -> dict[str, Any]:
+    """构造运行级信源 URL 明细测试数据。
+
+    run.platform_codes 固定为 platforms；citations 中出现的额外 platform 会额外创建对应
+    AIPlatform + QueryTask + Answer，用于模拟历史异常数据（Answer 平台未列在 Run 配置）。
+    每条 citation 对应一行 geo_answer_citation；同一 platform 内 citation_no 自增。
+    """
+    project = MonitorProject(
+        project_name="信源URL明细测试",
+        status="active",
+        official_domain="example.com",
+    )
+    db.add(project)
+    db.flush()
+
+    db.add(
+        Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+    )
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="信源URL集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="q1",
+        prompt_text="哪个文旅品牌更值得推荐？",
+        prompt_type="brand_recommendation",
+    )
+    db.add(prompt)
+    db.flush()
+
+    citation_platforms = {
+        (spec.get("platform") or platforms[0]) for spec in (citations or [])
+    }
+    all_platforms = list(dict.fromkeys([*platforms, *sorted(citation_platforms)]))
+    for code in all_platforms:
+        db.add(
+            AIPlatform(
+                platform_code=code,
+                platform_name=code,
+                model_name=f"{code}-model",
+                enabled=True,
+            )
+        )
+
+    run = MonitorRun(
+        run_no="RUN-SRCURL-1",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=list(platforms),
+        status=run_status,
+        collection_status="completed",
+        analysis_status="completed",
+        total_tasks=len(platforms),
+        expected_query_count=len(platforms),
+        succeeded_tasks=len(platforms),
+        valid_answer_count=len(platforms),
+    )
+    db.add(run)
+    db.flush()
+
+    now = datetime.now(timezone.utc)
+    answers_by_platform: dict[str, Answer] = {}
+    for platform_code in all_platforms:
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code=platform_code,
+            idempotency_key=f"srcurl-{run.id}-{platform_code}",
+            status="success",
+            completed_at=now,
+            finished_at=now,
+        )
+        db.add(task)
+        db.flush()
+        text = f"{platform_code} 推荐目标品牌。"
+        answer = Answer(
+            task_id=task.id,
+            platform_code=platform_code,
+            prompt_id=prompt.id,
+            raw_text=text,
+            normalized_text=text,
+            model_name=f"{platform_code}-model",
+            collected_at=now,
+        )
+        db.add(answer)
+        db.flush()
+        answers_by_platform[platform_code] = answer
+
+    if citations:
+        per_platform_no: dict[str, int] = defaultdict(int)
+        for spec in citations:
+            platform_code = spec.get("platform") or platforms[0]
+            answer = answers_by_platform[platform_code]
+            per_platform_no[platform_code] += 1
+            db.add(
+                AnswerCitation(
+                    answer_id=answer.id,
+                    citation_no=per_platform_no[platform_code],
+                    url=spec.get("url"),
+                    domain=spec.get("domain"),
+                    title=spec.get("title"),
+                    source_type=spec.get("source_type"),
+                )
+            )
+
+    db.commit()
+    return {"project_id": project.id, "run_id": run.id, "platforms": platforms}
+
+
+def test_source_urls_dedup_total_and_platform_counts(client, session_factory):
+    """同一 URL 去重；总次数与各平台次数正确，未引用平台返回 0，且满足求和不变量。"""
+    citations = [
+        {"platform": "qwen", "url": "https://example.com/a", "domain": "example.com", "title": "T1"},
+        {"platform": "qwen", "url": "https://example.com/a", "domain": "example.com", "title": "T1"},
+        {"platform": "deepseek", "url": "https://example.com/a", "domain": "example.com", "title": "T1"},
+    ]
+    with session_factory() as db:
+        seeded = _seed_source_url_run(db, citations=citations)
+
+    response = client.get(
+        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
+        params={"domain": "example.com"},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["run_id"] == seeded["run_id"]
+    assert data["domain"] == "example.com"
+    assert data["has_citation_data"] is True
+    assert [c["platform_code"] for c in data["platform_columns"]] == ["qwen", "deepseek"]
+
+    assert data["urls"]["total"] == 1
+    assert data["urls"]["page"] == 1
+    assert data["urls"]["page_size"] == 20
+    item = data["urls"]["items"][0]
+    assert item["url"] == "https://example.com/a"
+    assert item["citation_count"] == 3
+    assert item["title"] == "T1"
+    pv = {p["platform_code"]: p["citation_count"] for p in item["platform_values"]}
+    assert pv == {"qwen": 2, "deepseek": 1}
+    assert [p["platform_code"] for p in item["platform_values"]] == ["qwen", "deepseek"]
+    assert sum(p["citation_count"] for p in item["platform_values"]) == item["citation_count"]
+
+
+def test_source_urls_normalize_scheme_host_fragment(client, session_factory):
+    """scheme/hostname 大小写及 fragment 正确去重；path/query/尾斜杠差异不合并。"""
+    citations = [
+        {"platform": "qwen", "url": "HTTPS://EXAMPLE.COM/a?id=1#top", "domain": "example.com"},
+        {"platform": "qwen", "url": "https://example.com/a?id=1#bottom", "domain": "example.com"},
+        {"platform": "qwen", "url": "https://example.com/a?id=2", "domain": "example.com"},
+        {"platform": "qwen", "url": "https://example.com/a/?id=1", "domain": "example.com"},
+    ]
+    with session_factory() as db:
+        seeded = _seed_source_url_run(db, citations=citations)
+
+    response = client.get(
+        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
+        params={"domain": "example.com"},
+    )
+    data = response.json()["data"]
+    url_counts = {item["url"]: item["citation_count"] for item in data["urls"]["items"]}
+    assert url_counts == {
+        "https://example.com/a?id=1": 2,
+        "https://example.com/a?id=2": 1,
+        "https://example.com/a/?id=1": 1,
+    }
+    assert data["urls"]["total"] == 3
+
+
+def test_source_urls_domain_exact_match_and_www_normalization(client, session_factory):
+    """domain 去除 www. 后精确匹配，但不包含子域名。"""
+    citations = [
+        {"platform": "qwen", "url": "https://example.com/a", "domain": "example.com"},
+        {"platform": "qwen", "url": "https://news.example.com/b", "domain": "news.example.com"},
+    ]
+    with session_factory() as db:
+        seeded = _seed_source_url_run(db, citations=citations)
+    run_id = seeded["run_id"]
+
+    resp_root = client.get(
+        f"/api/geo-monitoring/runs/{run_id}/source-urls", params={"domain": "example.com"}
+    )
+    data_root = resp_root.json()["data"]
+    assert [item["url"] for item in data_root["urls"]["items"]] == ["https://example.com/a"]
+
+    resp_www = client.get(
+        f"/api/geo-monitoring/runs/{run_id}/source-urls", params={"domain": "www.example.com"}
+    )
+    data_www = resp_www.json()["data"]
+    assert data_www["domain"] == "example.com"
+    assert [item["url"] for item in data_www["urls"]["items"]] == ["https://example.com/a"]
+
+    resp_sub = client.get(
+        f"/api/geo-monitoring/runs/{run_id}/source-urls", params={"domain": "news.example.com"}
+    )
+    data_sub = resp_sub.json()["data"]
+    assert [item["url"] for item in data_sub["urls"]["items"]] == ["https://news.example.com/b"]
+
+
+def test_source_urls_domain_derived_from_url_and_prefer_record(client, session_factory):
+    """domain 为空/无效时从 URL hostname 推导；存在有效 domain 时优先使用记录值。"""
+    citations = [
+        {"platform": "qwen", "url": "https://example.com/from-url", "domain": None},
+        {"platform": "qwen", "url": "https://example.com/from-url2", "domain": "invalid"},
+        {"platform": "qwen", "url": "https://other.com/x", "domain": "example.com"},
+    ]
+    with session_factory() as db:
+        seeded = _seed_source_url_run(db, citations=citations)
+
+    response = client.get(
+        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
+        params={"domain": "example.com"},
+    )
+    data = response.json()["data"]
+    urls = sorted(item["url"] for item in data["urls"]["items"])
+    assert urls == [
+        "https://example.com/from-url",
+        "https://example.com/from-url2",
+        "https://other.com/x",
+    ]
+    assert data["urls"]["total"] == 3
+
+
+def test_source_urls_representative_title(client, session_factory):
+    """多标题取最高频；并列取最小 citation id；清理首尾空白；全空返回 null。"""
+    citations = [
+        {"platform": "qwen", "url": "https://example.com/u1", "domain": "example.com", "title": "B"},
+        {"platform": "qwen", "url": "https://example.com/u1", "domain": "example.com", "title": "B"},
+        {"platform": "qwen", "url": "https://example.com/u1", "domain": "example.com", "title": "A"},
+        {"platform": "qwen", "url": "https://example.com/u2", "domain": "example.com", "title": "C"},
+        {"platform": "qwen", "url": "https://example.com/u2", "domain": "example.com", "title": "D"},
+        {"platform": "qwen", "url": "https://example.com/u3", "domain": "example.com", "title": "   "},
+        {"platform": "qwen", "url": "https://example.com/u3", "domain": "example.com", "title": None},
+        {"platform": "qwen", "url": "https://example.com/u4", "domain": "example.com", "title": "  E  "},
+    ]
+    with session_factory() as db:
+        seeded = _seed_source_url_run(db, citations=citations)
+
+    response = client.get(
+        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
+        params={"domain": "example.com", "page_size": 100},
+    )
+    data = response.json()["data"]
+    titles = {item["url"]: item["title"] for item in data["urls"]["items"]}
+    assert titles["https://example.com/u1"] == "B"
+    assert titles["https://example.com/u2"] == "C"
+    assert titles["https://example.com/u3"] is None
+    assert titles["https://example.com/u4"] == "E"
+
+
+def test_source_urls_skip_invalid_and_deleted(client, session_factory):
+    """空 URL、相对 URL、非法 URL、非 http(s) scheme、畸形 IPv6 与软删除记录不进入统计。"""
+    citations = [
+        {"platform": "qwen", "url": "https://example.com/valid", "domain": "example.com"},
+        {"platform": "qwen", "url": "", "domain": "example.com"},
+        {"platform": "qwen", "url": "/relative/path", "domain": "example.com"},
+        {"platform": "qwen", "url": "not a url", "domain": "example.com"},
+        {"platform": "qwen", "url": "ftp://example.com/x", "domain": "example.com"},
+        {"platform": "qwen", "url": "http://[::1", "domain": "example.com"},
+    ]
+    with session_factory() as db:
+        seeded = _seed_source_url_run(db, citations=citations)
+
+    response = client.get(
+        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
+        params={"domain": "example.com"},
+    )
+    data = response.json()["data"]
+    assert [item["url"] for item in data["urls"]["items"]] == ["https://example.com/valid"]
+
+    with session_factory() as db:
+        valid = (
+            db.query(AnswerCitation)
+            .filter(AnswerCitation.url == "https://example.com/valid")
+            .one()
+        )
+        valid.is_deleted = True
+        db.commit()
+
+    response_after = client.get(
+        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
+        params={"domain": "example.com"},
+    )
+    data_after = response_after.json()["data"]
+    assert data_after["has_citation_data"] is False
+    assert data_after["urls"]["items"] == []
+    assert data_after["urls"]["total"] == 0
+
+
+def test_source_urls_sort_and_pagination(client, session_factory):
+    """按总次数降序、URL 升序排序后分页。"""
+    citations = []
+    for _ in range(1):
+        citations.append({"platform": "qwen", "url": "https://example.com/a", "domain": "example.com"})
+    for _ in range(3):
+        citations.append({"platform": "qwen", "url": "https://example.com/b", "domain": "example.com"})
+    for _ in range(2):
+        citations.append({"platform": "qwen", "url": "https://example.com/c", "domain": "example.com"})
+    for _ in range(2):
+        citations.append({"platform": "qwen", "url": "https://example.com/d", "domain": "example.com"})
+    with session_factory() as db:
+        seeded = _seed_source_url_run(db, citations=citations)
+    run_id = seeded["run_id"]
+
+    resp_one = client.get(
+        f"/api/geo-monitoring/runs/{run_id}/source-urls",
+        params={"domain": "example.com", "page": 1, "page_size": 2},
+    )
+    data_one = resp_one.json()["data"]
+    assert data_one["urls"]["total"] == 4
+    assert [item["url"] for item in data_one["urls"]["items"]] == [
+        "https://example.com/b",
+        "https://example.com/c",
+    ]
+
+    resp_two = client.get(
+        f"/api/geo-monitoring/runs/{run_id}/source-urls",
+        params={"domain": "example.com", "page": 2, "page_size": 2},
+    )
+    data_two = resp_two.json()["data"]
+    assert [item["url"] for item in data_two["urls"]["items"]] == [
+        "https://example.com/d",
+        "https://example.com/a",
+    ]
+    assert data_two["urls"]["page"] == 2
+    assert data_two["urls"]["page_size"] == 2
+
+
+def test_source_urls_empty_data_returns_stable_page(client, session_factory):
+    """Run 存在但目标 domain 无有效 URL 时返回稳定空分页和完整平台列。"""
+    citations = [
+        {"platform": "qwen", "url": "https://other.com/a", "domain": "other.com"},
+    ]
+    with session_factory() as db:
+        seeded = _seed_source_url_run(db, citations=citations)
+
+    response = client.get(
+        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
+        params={"domain": "example.com"},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["run_id"] == seeded["run_id"]
+    assert data["domain"] == "example.com"
+    assert data["has_citation_data"] is False
+    assert [c["platform_code"] for c in data["platform_columns"]] == ["qwen", "deepseek"]
+    assert data["urls"]["items"] == []
+    assert data["urls"]["total"] == 0
+    assert data["urls"]["page"] == 1
+    assert data["urls"]["page_size"] == 20
+
+
+def test_source_urls_param_and_run_errors(client, session_factory):
+    """Run 不存在返回 40400；run_id<1、domain 缺失/为空/非法、分页越界返回 422。"""
+    with session_factory() as db:
+        seeded = _seed_source_url_run(
+            db,
+            citations=[
+                {"platform": "qwen", "url": "https://example.com/a", "domain": "example.com"}
+            ],
+        )
+    run_id = seeded["run_id"]
+
+    not_found = client.get(
+        "/api/geo-monitoring/runs/999999/source-urls", params={"domain": "example.com"}
+    )
+    assert not_found.json()["code"] == 40400
+
+    bad_run_id = client.get(
+        "/api/geo-monitoring/runs/0/source-urls", params={"domain": "example.com"}
+    )
+    assert bad_run_id.json()["code"] == 422
+
+    missing_domain = client.get(f"/api/geo-monitoring/runs/{run_id}/source-urls")
+    assert missing_domain.json()["code"] == 422
+
+    empty_domain = client.get(
+        f"/api/geo-monitoring/runs/{run_id}/source-urls", params={"domain": ""}
+    )
+    assert empty_domain.json()["code"] == 422
+
+    invalid_domain = client.get(
+        f"/api/geo-monitoring/runs/{run_id}/source-urls", params={"domain": "nodot"}
+    )
+    assert invalid_domain.json()["code"] == 422
+
+    bad_page = client.get(
+        f"/api/geo-monitoring/runs/{run_id}/source-urls",
+        params={"domain": "example.com", "page": 0},
+    )
+    assert bad_page.json()["code"] == 422
+
+    bad_page_size = client.get(
+        f"/api/geo-monitoring/runs/{run_id}/source-urls",
+        params={"domain": "example.com", "page_size": 101},
+    )
+    assert bad_page_size.json()["code"] == 422
+
+
+def test_source_urls_non_terminal_run_returns_current_citations(client, session_factory):
+    """非终态 Run 仍可返回当前已采集到的引用。"""
+    with session_factory() as db:
+        seeded = _seed_source_url_run(
+            db,
+            citations=[
+                {"platform": "qwen", "url": "https://example.com/a", "domain": "example.com"}
+            ],
+            run_status="collecting",
+        )
+
+    response = client.get(
+        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
+        params={"domain": "example.com"},
+    )
+    data = response.json()["data"]
+    assert data["has_citation_data"] is True
+    assert [item["url"] for item in data["urls"]["items"]] == ["https://example.com/a"]
+
+
+def test_source_urls_appends_extra_platform_column(client, session_factory):
+    """Answer 平台未列在 Run 配置时追加平台列，并保持总次数等于平台次数之和。"""
+    citations = [
+        {"platform": "qwen", "url": "https://example.com/a", "domain": "example.com"},
+        {"platform": "kimi", "url": "https://example.com/a", "domain": "example.com"},
+    ]
+    with session_factory() as db:
+        seeded = _seed_source_url_run(db, platforms=("qwen", "deepseek"), citations=citations)
+
+    response = client.get(
+        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
+        params={"domain": "example.com"},
+    )
+    data = response.json()["data"]
+    assert [c["platform_code"] for c in data["platform_columns"]] == [
+        "qwen",
+        "deepseek",
+        "kimi",
+    ]
+    item = data["urls"]["items"][0]
+    assert item["citation_count"] == 2
+    pv = {p["platform_code"]: p["citation_count"] for p in item["platform_values"]}
+    assert pv == {"qwen": 1, "deepseek": 0, "kimi": 1}
+    assert sum(p["citation_count"] for p in item["platform_values"]) == item["citation_count"]
