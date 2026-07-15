@@ -111,9 +111,9 @@ class FakeLLMClient:
                     DomainSourceTypeLLMItem(
                         domain=item["domain"],
                         source_type=(
-                            "official_site"
+                            "enterprise_official"
                             if item["domain"] == "example.com"
-                            else "industry_vertical"
+                            else "news_media"
                         ),
                     )
                     for item in json.loads(request.variables.get("items_json") or "[]")
