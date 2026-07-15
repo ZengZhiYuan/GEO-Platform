@@ -273,7 +273,7 @@ def test_source_analysis_source_type_filter(client, source_analysis_run):
     project_id = source_analysis_run["project_id"]
     response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/source-analysis",
-        params={"source_type": "official_site"},
+        params={"source_type": "enterprise_official"},
     )
     body = response.json()
     assert body["code"] == 0
@@ -282,7 +282,7 @@ def test_source_analysis_source_type_filter(client, source_analysis_run):
     assert data["kpi"]["site_count"] == 1
     assert data["sites"]["total"] == 1
     assert data["sites"]["items"][0]["domain"] == "example.com"
-    assert data["type_distribution"][0]["source_type"] == "official_site"
+    assert data["type_distribution"][0]["source_type"] == "enterprise_official"
 
 
 def test_source_analysis_keyword_filter(client, source_analysis_run):
@@ -712,10 +712,10 @@ def test_source_type_trends_multi_day_multi_type_rates(client, session_factory):
 
     # 按 date 升序、同日 source_type 升序；分母为当天全部引用数。
     assert _type_trend_items(data) == [
-        ("2026-06-22", "authority_media", 2, 4, "0.5000"),
-        ("2026-06-22", "official_site", 2, 4, "0.5000"),
-        ("2026-06-23", "official_site", 1, 4, "0.2500"),
-        ("2026-06-23", "social_forum", 3, 4, "0.7500"),
+        ("2026-06-22", "enterprise_official", 2, 4, "0.5000"),
+        ("2026-06-22", "news_media", 2, 4, "0.5000"),
+        ("2026-06-23", "content_social", 3, 4, "0.7500"),
+        ("2026-06-23", "enterprise_official", 1, 4, "0.2500"),
     ]
     # 每个点回显占比展示值。
     for item in data["items"]:
@@ -748,8 +748,8 @@ def test_source_type_trends_platform_codes_filter(client, session_factory):
     data = response.json()["data"]
     # platform_codes 同时收窄分子与分母：仅 qwen 当天 4 条引用。
     assert _type_trend_items(data) == [
-        ("2026-06-22", "authority_media", 2, 4, "0.5000"),
-        ("2026-06-22", "official_site", 2, 4, "0.5000"),
+        ("2026-06-22", "enterprise_official", 2, 4, "0.5000"),
+        ("2026-06-22", "news_media", 2, 4, "0.5000"),
     ]
 
 
@@ -775,13 +775,13 @@ def test_source_type_trends_source_type_filter_keeps_full_denominator(
 
     response = client.get(
         f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/type-trends",
-        params={"source_type": "official_site"},
+        params={"source_type": "enterprise_official"},
     )
     data = response.json()["data"]
     # source_type 仅收窄输出序列；分母仍是当天全部引用数（4）。
     assert _type_trend_items(data) == [
-        ("2026-06-22", "official_site", 2, 4, "0.5000"),
-        ("2026-06-23", "official_site", 1, 4, "0.2500"),
+        ("2026-06-22", "enterprise_official", 2, 4, "0.5000"),
+        ("2026-06-23", "enterprise_official", 1, 4, "0.2500"),
     ]
 
 
@@ -803,7 +803,7 @@ def test_source_type_trends_source_type_filter_no_match_keeps_has_data(
 
     response = client.get(
         f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/type-trends",
-        params={"source_type": "social_forum"},
+        params={"source_type": "content_social"},
     )
     body = response.json()
     assert body["code"] == 0
@@ -839,8 +839,8 @@ def test_source_type_trends_time_range_filter(client, session_factory):
     )
     data = response.json()["data"]
     assert _type_trend_items(data) == [
-        ("2026-06-23", "official_site", 1, 4, "0.2500"),
-        ("2026-06-23", "social_forum", 3, 4, "0.7500"),
+        ("2026-06-23", "content_social", 3, 4, "0.7500"),
+        ("2026-06-23", "enterprise_official", 1, 4, "0.2500"),
     ]
 
 

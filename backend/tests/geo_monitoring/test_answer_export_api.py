@@ -275,7 +275,7 @@ def test_source_analysis_export_csv(client, source_analysis_run):
     project_id = source_analysis_run["project_id"]
     response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/source-analysis/export",
-        params={"source_type": "official_site"},
+        params={"source_type": "enterprise_official"},
     )
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/csv")
@@ -387,7 +387,7 @@ def test_export_source_analysis_fetches_all_pages(monkeypatch):
                         {
                             "domain": "a.example.com",
                             "source_name": "A",
-                            "source_type": "official_site",
+                            "source_type": "enterprise_official",
                             "source_type_label": "官网",
                             "link_count": 2,
                             "citation_rate": "0.5000",
@@ -405,7 +405,7 @@ def test_export_source_analysis_fetches_all_pages(monkeypatch):
                         {
                             "domain": "b.example.com",
                             "source_name": "B",
-                            "source_type": "official_site",
+                            "source_type": "enterprise_official",
                             "source_type_label": "官网",
                             "link_count": 1,
                             "citation_rate": "0.2500",
@@ -431,7 +431,7 @@ def test_export_source_analysis_fetches_all_pages(monkeypatch):
                     {
                         "domain": "c.example.com",
                         "source_name": "C",
-                        "source_type": "official_site",
+                        "source_type": "enterprise_official",
                         "source_type_label": "官网",
                         "link_count": 1,
                         "citation_rate": "0.2500",

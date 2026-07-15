@@ -37,16 +37,16 @@ from app.geo_monitoring.services.analysis import AgentExecution
 from app.geo_monitoring.services.metadata import resolve_display_source_type
 
 SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE = "source_domain_classifier"
-CLASSIFIER_VERSION = "domain-source-type-v1.0.0"
+CLASSIFIER_VERSION = "domain-source-type-v1.1.0"
 VALID_SOURCE_TYPES = frozenset(
     {
-        "official_site",
-        "industry_vertical",
-        "authority_media",
-        "social_forum",
-        "video_platform",
-        "ecommerce_ota",
-        "encyclopedia",
+        "ota_travel",
+        "government_official",
+        "enterprise_official",
+        "news_media",
+        "content_social",
+        "local_life",
+        "encyclopedia_qa",
         "other",
     }
 )
@@ -251,11 +251,12 @@ def _matches_known_domain(domain: str, known: set[str]) -> bool:
 
 
 _RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("encyclopedia", ("baike.baidu.com", "wikipedia.org", "zh.wikipedia.org", "wikiwand.com", "quora.com", "zhihu.com")),
-    ("ecommerce_ota", ("taobao.com", "tmall.com", "jd.com", "meituan.com", "dianping.com", "ctrip.com", "trip.com", "fliggy.com", "booking.com", "airbnb.com", "klook.com")),
-    ("video_platform", ("bilibili.com", "youtube.com", "douyin.com", "kuaishou.com", "ixigua.com", "youku.com", "iqiyi.com", "v.qq.com")),
-    ("social_forum", ("tieba.baidu.com", "weibo.com", "xiaohongshu.com", "xhslink.com", "douban.com", "reddit.com", "facebook.com", "instagram.com", "twitter.com", "x.com", "linkedin.com")),
-    ("authority_media", ("people.com.cn", "xinhuanet.com", "cctv.com", "cntv.cn", "china.com.cn", "chinanews.com.cn", "thepaper.cn", "yicai.com", "caixin.com", "sina.com.cn", "163.com", "sohu.com", "qq.com")),
+    ("encyclopedia_qa", ("baike.baidu.com", "wikipedia.org", "zh.wikipedia.org", "wikiwand.com", "quora.com", "zhihu.com")),
+    ("ota_travel", ("ctrip.com", "trip.com", "fliggy.com", "booking.com", "airbnb.com", "klook.com")),
+    ("local_life", ("taobao.com", "tmall.com", "jd.com", "meituan.com", "dianping.com")),
+    ("content_social", ("bilibili.com", "youtube.com", "douyin.com", "kuaishou.com", "ixigua.com", "youku.com", "iqiyi.com", "v.qq.com", "tieba.baidu.com", "weibo.com", "xiaohongshu.com", "xhslink.com", "douban.com", "reddit.com", "facebook.com", "instagram.com", "twitter.com", "x.com", "linkedin.com")),
+    ("news_media", ("people.com.cn", "xinhuanet.com", "cctv.com", "cntv.cn", "china.com.cn", "chinanews.com.cn", "thepaper.cn", "yicai.com", "caixin.com", "sina.com.cn", "163.com", "sohu.com", "qq.com")),
+    ("government_official", ("gov.cn",)),
 )
 
 
@@ -268,7 +269,7 @@ def classify_domain_by_rule(domain: str, official_domains: set[str]) -> str | No
         if any(_domain_matches(domain, suffix) for suffix in suffixes):
             return source_type
     if _matches_known_domain(domain, official_domains):
-        return "official_site"
+        return "enterprise_official"
     return None
 
 
@@ -553,8 +554,8 @@ def classify_run_source_types(
 
     for domain in samples:
         if _matches_known_domain(domain, official_domains):
-            classifications[domain] = "official_site"
-            cache_rows[domain] = ("official_site", "rule", None)
+            classifications[domain] = "enterprise_official"
+            cache_rows[domain] = ("enterprise_official", "rule", None)
             rule_hits += 1
 
     for domain, source_type in cache.items():

@@ -321,7 +321,12 @@ def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> 
             answer.answer_id: answer for answer in answers
         }
         classifications: dict[str, dict[str, Any]] = {}
-        platform_failures: dict[str, list[str]] = {}
+        # 合并上游已记录的失败（如 load_run_data 写入的 source_domain_classifier 降级），
+        # 避免本节点用空字典覆盖 state，导致仅信源分类失败时最终 Run 误判 completed。
+        platform_failures: dict[str, list[str]] = {
+            platform_code: list(codes)
+            for platform_code, codes in (state.get("platform_failures") or {}).items()
+        }
         execution_records: list[dict[str, Any]] = []
         platform_skip_llm: set[str] = set()
 
