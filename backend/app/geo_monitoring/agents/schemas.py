@@ -110,6 +110,15 @@ class EvaluationTagsLLMOutput(BaseModel):
     items: list[EvaluationTagLLMItem] = Field(default_factory=list, max_length=50)
 
 
+class DomainSourceTypeLLMItem(BaseModel):
+    domain: str = Field(min_length=1, max_length=255)
+    source_type: str = Field(min_length=1, max_length=50)
+
+
+class DomainSourceTypeLLMOutput(BaseModel):
+    items: list[DomainSourceTypeLLMItem] = Field(default_factory=list, max_length=200)
+
+
 OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
     "classify_recommendation": RecommendationIntentOutput,
     "assess_risk": RiskAssessmentOutput,
@@ -119,4 +128,5 @@ OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
     "generate_questions": AiQuestionsLLMOutput,
     "generate_core_keyword_questions": AiQuestionsLLMOutput,
     "cluster_evaluation_tags": EvaluationTagsLLMOutput,
+    "classify_domain_source_types": DomainSourceTypeLLMOutput,
 }

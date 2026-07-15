@@ -25,7 +25,7 @@
 
 ### 正式文档同步口径
 
-本任务已同步：
+功能分支阶段以本 change-note 为准，**不直接修改**两份总文档；由 `main` / 文档集成分支统一同步：
 
 - `docs/API接口文档.md`：DELETE 项目允许有 Run；delete-check `can_delete` 恒 true；错误码表删除项目场景不再使用 `40903`
 - `docs/原型功能_API映射整合精简版.md`：删除按钮流程按确认计数后删除，不再因 `can_delete=false` 阻断

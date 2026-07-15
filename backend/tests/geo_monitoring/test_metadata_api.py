@@ -88,7 +88,7 @@ def test_platform_endpoints_labels_new_molizhishu_base_platforms(client, session
 
     assert groups["qianwen"]["base_platform_label"] == "通义千问"
     assert groups["quark"]["base_platform_label"] == "夸克 AI"
-    assert groups["baiduai"]["base_platform_label"] == "百度 AI+"
+    assert groups["baiduai"]["base_platform_label"] == "百度文心"
     assert groups["weibo_zhisou"]["base_platform_label"] == "微博智搜"
     assert groups["wenxinyiyan"]["base_platform_label"] == "文心一言"
 

@@ -179,7 +179,7 @@ def test_molizhishu_reuses_existing_task_and_subtask_without_resubmitting():
             "title": "引用标题",
             "snippet": "摘要",
             "quoted_text": "摘要",
-            "source_type": "web",
+            "source_type": None,
             "site_name": "Example",
             "icon_url": None,
         }
@@ -241,7 +241,7 @@ def test_molizhishu_uses_reference_list_when_citation_list_empty():
             "title": "参考标题",
             "snippet": "参考摘要",
             "quoted_text": "参考摘要",
-            "source_type": "web",
+            "source_type": None,
             "site_name": "RefSite",
             "icon_url": None,
         }
@@ -485,7 +485,7 @@ def test_molizhishu_reference_list_icon_object_maps_to_icon_url(
             "title": "参考标题",
             "snippet": "参考摘要",
             "quoted_text": "参考摘要",
-            "source_type": "web",
+            "source_type": None,
             "site_name": "RefSite",
             "icon_url": expected_url,
         }
@@ -705,7 +705,7 @@ def test_molizhishu_prefers_citation_list_and_preserves_provider_index_and_summa
             "title": "正文引用",
             "snippet": "正文引用摘要",
             "quoted_text": "正文引用摘要",
-            "source_type": "web",
+            "source_type": None,
             "site_name": "CitationSite",
             "icon_url": None,
         }
@@ -752,7 +752,7 @@ def test_molizhishu_reference_list_preserves_provider_index_and_summary():
             "title": "参考来源",
             "snippet": "参考来源摘要",
             "quoted_text": "参考来源摘要",
-            "source_type": "web",
+            "source_type": None,
             "site_name": "ReferenceSite",
             "icon_url": None,
         }

@@ -33,6 +33,11 @@ def test_is_valid_citation(domain, url, expected):
         ("Example.COM", "example.com"),
         ("WWW.Example.COM", "example.com"),
         ("  Example.COM  ", "example.com"),
+        ("News.Example.COM.", "news.example.com"),
+        ("https://example.com/path", None),
+        ("bad host.example.com", None),
+        ("baike.baidu.com", "baike.baidu.com"),
+        ("tieba.baidu.com", "tieba.baidu.com"),
         (None, None),
     ],
 )

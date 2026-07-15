@@ -247,21 +247,30 @@ def test_monitor_setup_without_competitors(client, project_id, session_factory):
     assert response["data"]["competitors"] == []
 
 
-def _seed_soft_deleted_brand(session_factory, *, project_id, brand_name, brand_type):
-    """直接写入一条软删品牌残留，模拟历史删除未物理清理的场景。"""
+def _seed_soft_deleted_brand(
+    session_factory, *, project_id, brand_name, brand_type, status=None
+):
+    """直接写入一条软删品牌残留，模拟历史删除未物理清理的场景。
+
+    ``status`` 默认不指定（落库为 model 默认 active）；传入时可模拟历史
+    disabled 品牌被软删后残留的场景。
+    """
     from sqlalchemy import select
 
     from app.core.timezone import now_store
     from app.geo_monitoring.models import Brand
 
+    fields: dict = {
+        "project_id": project_id,
+        "brand_name": brand_name,
+        "brand_type": brand_type,
+        "is_deleted": True,
+        "deleted_at": now_store(),
+    }
+    if status is not None:
+        fields["status"] = status
     with session_factory() as db:
-        brand = Brand(
-            project_id=project_id,
-            brand_name=brand_name,
-            brand_type=brand_type,
-            is_deleted=True,
-            deleted_at=now_store(),
-        )
+        brand = Brand(**fields)
         db.add(brand)
         db.commit()
         db.refresh(brand)
@@ -335,6 +344,66 @@ def test_monitor_setup_resurrects_soft_deleted_target_brand(
     assert row.id == soft_id
     assert row.is_deleted is False
     assert row.brand_type == "target"
+
+
+def test_monitor_setup_resurrects_disabled_target_as_active(
+    client, project_id, session_factory
+):
+    """历史 disabled 软删目标品牌复活后必须为 active，否则不进入模力指数提交上下文。
+
+    load_molizhishu_submit_context 仅读取 active 品牌；若复活后残留 disabled，
+    monitorKeywords 缺失会导致整批业务字段（含竞品）都不下发。
+    """
+    soft_id = _seed_soft_deleted_brand(
+        session_factory,
+        project_id=project_id,
+        brand_name="宋城演艺",
+        brand_type="target",
+        status="disabled",
+    )
+
+    payload = {
+        "brand": {"brand_name": "宋城演艺", "brand_words": ["宋城"]},
+        "competitors": [],
+    }
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json=payload,
+    ).json()
+    assert saved["code"] == 0, saved
+
+    row = _load_brand(session_factory, project_id=project_id, brand_name="宋城演艺")
+    assert row.id == soft_id
+    assert row.is_deleted is False
+    assert row.status == "active"
+
+
+def test_monitor_setup_resurrects_disabled_competitor_as_active(
+    client, project_id, session_factory
+):
+    """历史 disabled 软删竞品复活后必须为 active，才能进入模力指数 competitors 字段。"""
+    soft_id = _seed_soft_deleted_brand(
+        session_factory,
+        project_id=project_id,
+        brand_name="龙之梦",
+        brand_type="competitor",
+        status="disabled",
+    )
+
+    payload = {
+        "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+        "competitors": [{"brand_name": "龙之梦", "competitor_words": ["龙之梦"]}],
+    }
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json=payload,
+    ).json()
+    assert saved["code"] == 0, saved
+
+    row = _load_brand(session_factory, project_id=project_id, brand_name="龙之梦")
+    assert row.id == soft_id
+    assert row.is_deleted is False
+    assert row.status == "active"
 
 
 def test_monitor_setup_still_rejects_competitor_sharing_active_target_name(

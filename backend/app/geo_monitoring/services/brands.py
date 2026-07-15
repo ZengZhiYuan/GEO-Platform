@@ -93,8 +93,10 @@ def _resurrect_or_create_brand(
         soft.brand_type = brand_type
         soft.official_domain = official_domain
         soft.description = description
-        if status is not None:
-            soft.status = status
+        # 复活语义为“重新启用”：调用方未显式指定 status 时重置为 active，
+        # 避免历史 disabled 残留导致品牌被 load_molizhishu_submit_context 的
+        # active 过滤排除（目标品牌缺失会让整批提交业务字段都不下发）。
+        soft.status = status if status is not None else "active"
         return soft
     fields: dict[str, object] = {
         "project_id": project_id,
