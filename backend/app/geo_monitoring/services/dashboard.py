@@ -214,6 +214,7 @@ def _build_overall_trend_page(
     - 比率类指标：metric_value = sum(numerator) / sum(denominator)，按分子/分母加权。
     - 计数类指标（_OVERALL_SUM_COUNT_METRICS）：metric_value = sum(numerator)，确定性求和。
     - 完整率：按 denominator 加权平均，无 denominator 时退化为简单平均。
+    - 同一日历日多次 run：仅保留 snapshot_at 最新的那次 run（同刻取 max(run_id)）。
     聚合与分页下推到数据库，避免一次性拉全量快照再在内存分页。
     """
     if metric_code in _OVERALL_UNSUPPORTED_METRICS:
@@ -233,7 +234,7 @@ def _build_overall_trend_page(
         .group_by(MetricSnapshot.run_id, MetricSnapshot.prompt_set_version)
         .subquery()
     )
-    # 同一日历日多次 run 只保留最新一次快照，过滤更早的 run（与 per_platform 品牌去重口径一致）。
+    # 同一日历日多次 run 只保留最新一次：先 max(snapshot_at)，同刻再 max(run_id)。
     run_snapshot_date = func.date(run_snapshot.c.snapshot_at)
     latest_at_per_day = (
         select(
@@ -361,6 +362,7 @@ def build_project_trends(
     - platform_scope=per_platform（默认）：沿用历史按平台维度返回的逻辑，出参不变。
     - platform_scope=overall：聚合所有平台为一条整体趋势序列，platform_code 出参为 null。
     - platform_scope=overall 时可传 platform_codes 限定参与聚合的平台集合。
+    - platform_scope=overall：同一日历日多次 run 仅保留最新一次。
     - per_platform + platform_code + 品牌维度：同一品牌同一日历日仅保留最新 snapshot。
     - brand_id / brand_ids 二选一；brand_ids 一次返回多个品牌的品牌维度趋势。
     """

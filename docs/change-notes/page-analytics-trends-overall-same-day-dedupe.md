@@ -8,7 +8,7 @@
 
 overall 聚合序列在同一日历日存在多次 run 时，仅保留 `snapshot_at` 最新的那次 run，更早的同日 run 全部过滤；不同日历日的 run 仍各自保留。
 
-- 口径与 `per_platform` 品牌趋势的同日去重一致（先取同日 `max(snapshot_at)`，同刻再取 `max(run_id)`）。
+- 选取规则：先取同日 `max(snapshot_at)`，同刻再取 `max(run_id)`（按 run 过滤，不同于 per_platform 按品牌 snapshot `id` 去重）。
 - 修复竞品分析「提及率趋势」在一天多次采集时同日出现多点、图表贴地/抖动的问题。
 
 ## 测试
