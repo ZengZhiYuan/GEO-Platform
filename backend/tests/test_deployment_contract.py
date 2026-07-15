@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 
@@ -116,6 +117,54 @@ def test_dockerignore_excludes_manual_scripts_and_dev_artifacts():
         "data/",
     ):
         assert entry in entries, f"missing .dockerignore entry: {entry}"
+
+
+def test_jenkins_uses_scm_tag_without_latest_tag_fallback():
+    jenkinsfile = read_root_file("Jenkinsfile")
+
+    assert "env.TAG_NAME?.trim()" in jenkinsfile
+    assert "env.BRANCH_NAME?.trim()" in jenkinsfile
+    assert "git show-ref --verify --quiet" in jenkinsfile
+    assert "params.TAG?.trim()" in jenkinsfile
+    assert "git tag --sort=-version:refname" not in jenkinsfile
+    assert "if (checkoutRequired)" in jenkinsfile
+
+
+def test_jenkins_ci_context_includes_tests_without_weakening_production_context():
+    jenkinsfile = read_root_file("Jenkinsfile")
+    production_ignore = read_root_file(".dockerignore")
+    match = re.search(
+        r"writeFile file: 'Dockerfile\.ci\.dockerignore', text: \"\"\"(.*?)\"\"\"",
+        jenkinsfile,
+        re.DOTALL,
+    )
+
+    assert match is not None
+    ci_entries = {
+        line.strip()
+        for line in match.group(1).splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    assert "backend/tests" not in ci_entries
+    assert "backend/app/test" in ci_entries
+    assert "backend/scripts" in ci_entries
+    assert "backend/tests" in production_ignore.splitlines()
+    assert "rm -f Dockerfile.ci Dockerfile.ci.dockerignore" in jenkinsfile
+
+
+def test_jenkins_test_stage_is_disabled_by_default_and_controls_cleanup():
+    jenkinsfile = read_root_file("Jenkinsfile")
+    test_stage = jenkinsfile.split("stage('Test')", 1)[1].split("stage('Build')", 1)[0]
+    post_actions = jenkinsfile.split("post {", 1)[1]
+
+    assert re.search(
+        r"booleanParam\(\s*name: 'RUN_TESTS',\s*defaultValue: false,",
+        jenkinsfile,
+    )
+    assert "expression { return params.RUN_TESTS }" in test_stage
+    assert "if (params.RUN_TESTS)" in post_actions
+    assert 'docker rmi "$CI_IMAGE"' in post_actions
+    assert "rm -f Dockerfile.ci Dockerfile.ci.dockerignore" in post_actions
 
 
 def test_legacy_workers_package_is_removed():

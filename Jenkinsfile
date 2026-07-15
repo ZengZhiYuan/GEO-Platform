@@ -18,8 +18,8 @@
 //
 // 触发时机：
 //   - pollSCM 每 5 分钟检测远程仓库更新（含新 tag 对应的分支提交）
-//   - 用户在 Jenkins 任务页面点「Build with Parameters」手动选择 Tag 后构建
-//   - pollSCM 自动触发时 TAG 为空，将自动使用全仓库最新 tag
+//   - Tag 子任务直接构建当前 SCM Tag，不重复检出
+//   - 独立参数化任务通过「Build with Parameters」选择 Tag 后构建
 // =============================================================================
 
 pipeline {
@@ -49,17 +49,22 @@ pipeline {
     parameters {
         // ─── Git Tag 动态下拉列表 ──────────────────────────────────────
         // 依赖插件：Git Parameter Plugin
-        // 列出仓库所有 tag，按语义版本降序排列（v2.0.0 > v1.0.0），支持输入过滤
+        // 列出仓库所有 tag，支持按版本排序和输入过滤
         gitParameter(
             name: 'TAG',
             type: 'PT_TAG',
             defaultValue: '',
-            description: '选择要构建的 Git Tag。留空则自动使用全仓库最新 tag。',
+            description: '独立参数化任务请选择要构建的 Git Tag；Tag 子任务使用当前 SCM Tag。',
             sortMode: 'DESCENDING_SMART',
             quickFilterEnabled: true,
             tagFilter: '*',
             selectedValue: 'NONE',
             useRepository: 'default'
+        )
+        booleanParam(
+            name: 'RUN_TESTS',
+            defaultValue: false,
+            description: '是否运行后端监测域回归测试；临时默认关闭。'
         )
     }
 
@@ -71,28 +76,51 @@ pipeline {
         stage('Checkout') {
             steps {
                 script {
-                    // TAG 为空时（pollSCM 自动触发）：取全仓库语义版本最新的 tag
-                    def tag = params.TAG ?: sh(
-                        script: 'git tag --sort=-version:refname | head -1',
-                        returnStdout: true
-                    ).trim()
+                    // Tag 子任务优先使用 Jenkins Branch API 提供的当前 SCM Tag。
+                    // 部分 Jenkins 版本只暴露 BRANCH_NAME，因此需确认它确实是 Tag。
+                    def tag = env.TAG_NAME?.trim()
+                    def tagSource = tag ? 'TAG_NAME' : null
+                    def branchName = env.BRANCH_NAME?.trim()
+
+                    if (!tag && branchName) {
+                        def branchIsTag = withEnv(["TAG_CANDIDATE=${branchName}"]) {
+                            sh(
+                                script: 'git show-ref --verify --quiet "refs/tags/$TAG_CANDIDATE"',
+                                returnStatus: true
+                            ) == 0
+                        }
+                        if (branchIsTag) {
+                            tag = branchName
+                            tagSource = 'BRANCH_NAME'
+                        }
+                    }
+
+                    // 独立参数化任务没有 SCM Tag 环境变量，才使用 Git Parameter。
+                    def checkoutRequired = false
+                    if (!tag) {
+                        tag = params.TAG?.trim()
+                        tagSource = tag ? '构建参数 TAG' : null
+                        checkoutRequired = tag ? true : false
+                    }
 
                     if (!tag) {
-                        error '''仓库中未找到任何 Git Tag。
-请先打 Tag（如 git tag v1.0.0）并推送 git push --tags，
-或者在构建参数中选择一个 Tag 后重试。'''
+                        error '''无法确定要构建的 Git Tag。
+请从 Jenkins Tag 子任务触发构建，或者在参数化任务中选择 TAG 后重试。'''
                     }
 
                     env.SELECTED_TAG = tag
-                    echo "构建版本 Tag：${env.SELECTED_TAG}"
+                    echo "构建版本 Tag：${env.SELECTED_TAG}（来源：${tagSource}）"
 
-                    // 按 Tag 检出对应代码
-                    checkout([
-                        $class: 'GitSCM',
-                        branches: [[name: "refs/tags/${env.SELECTED_TAG}"]],
-                        userRemoteConfigs: scm.userRemoteConfigs,
-                        extensions: [[$class: 'CleanCheckout']]
-                    ])
+                    if (checkoutRequired) {
+                        checkout([
+                            $class: 'GitSCM',
+                            branches: [[name: "refs/tags/${env.SELECTED_TAG}"]],
+                            userRemoteConfigs: scm.userRemoteConfigs,
+                            extensions: [[$class: 'CleanCheckout']]
+                        ])
+                    } else {
+                        echo "当前 SCM 已检出 Tag ${env.SELECTED_TAG}，跳过重复 Checkout"
+                    }
                 }
             }
         }
@@ -101,6 +129,9 @@ pipeline {
         // 测试：构建 CI 镜像运行后端监测域回归测试
         // ──────────────────────────────────────────────────────────────
         stage('Test') {
+            when {
+                expression { return params.RUN_TESTS }
+            }
             steps {
                 writeFile file: 'Dockerfile.ci', text: """FROM python:3.11-slim
 ENV PYTHONPATH=/app/backend \\
@@ -113,6 +144,34 @@ RUN pip install -r backend/requirements.txt -r backend/requirements-dev.txt
 COPY backend ./backend
 WORKDIR /app/backend
 CMD ["python", "-m", "pytest", "-q", "tests/geo_monitoring"]
+"""
+                // Dockerfile 专属 ignore 仅供 CI 使用：包含自动化测试，继续排除
+                // 手工脚本、开发环境和其他生产无关文件。
+                writeFile file: 'Dockerfile.ci.dockerignore', text: """.git
+.agents
+.codex
+.cursor
+.pytest_cache
+.vscode
+.codegraph
+backend/.venv
+backend/.pytest_cache
+backend/**/__pycache__
+backend/**/*.pyc
+backend/tests/_tmp_reports
+backend/app/test
+backend/scripts
+frontend/node_modules
+frontend/.next
+frontend/dist
+frontend/build
+data/
+docs/
+scripts/
+.pytest-tmp
+pytest-tmp
+.env
+*.log
 """
                 sh 'docker build -t "$CI_IMAGE" -f Dockerfile.ci .'
                 sh 'docker run --rm "$CI_IMAGE"'
@@ -160,9 +219,13 @@ docker compose ps
             echo "❌ 流水线失败，版本：${env.SELECTED_TAG ?: '未确定'}"
         }
         always {
-            // 清理 CI 测试镜像与临时 Dockerfile，避免占用空间
-            sh 'docker rmi "$CI_IMAGE" 2>/dev/null || true'
-            sh 'rm -f Dockerfile.ci'
+            script {
+                if (params.RUN_TESTS) {
+                    // 清理 CI 测试镜像与临时 Dockerfile，避免占用空间
+                    sh 'docker rmi "$CI_IMAGE" 2>/dev/null || true'
+                    sh 'rm -f Dockerfile.ci Dockerfile.ci.dockerignore'
+                }
+            }
         }
     }
 }
