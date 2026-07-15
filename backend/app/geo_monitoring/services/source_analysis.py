@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -111,7 +111,11 @@ def _domain_from_citation_row(
         return normalized
     if not url:
         return None
-    host = urlparse(url.strip()).hostname
+    try:
+        host = urlparse(url.strip()).hostname
+    except ValueError:
+        # 残缺/非法 IPv6 等坏 URL 会让 urlparse 抛 ValueError；按行隔离，跳过该记录。
+        return None
     return normalize_domain(host)
 
 
@@ -870,4 +874,182 @@ def get_source_type_trends(
         "has_citation_data": True,
         "date_granularity": granularity,
         "items": items,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 运行级信源 URL 明细：GET /runs/{run_id}/source-urls
+# ---------------------------------------------------------------------------
+
+
+def _normalize_url(raw: str | None) -> str | None:
+    """规范化 URL：去首尾空白、scheme/hostname 小写、删除 fragment，保留端口/路径/query 原始语义。
+
+    非 http/https 绝对 URL（无 scheme 或无 hostname）返回 None，调用方据此跳过该行。
+    跨 PostgreSQL / SQLite 一致：纯 Python 解析，不依赖数据库函数。
+    """
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        parsed = urlparse(text)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            return None
+        if not parsed.hostname:
+            return None
+    except ValueError:
+        # 残缺/非法 IPv6 等坏 URL 在解析阶段即抛 ValueError；跳过该记录。
+        return None
+    lowered_netloc = _lower_netloc_host(parsed.netloc)
+    return parsed._replace(
+        scheme=scheme, netloc=lowered_netloc, fragment=""
+    ).geturl()
+
+
+def _lower_netloc_host(netloc: str) -> str:
+    """小写 netloc 的 host 部分，保留 userinfo 与端口原样。"""
+    if not netloc:
+        return netloc
+    sep = netloc.rfind("@")
+    if sep != -1:
+        return netloc[: sep + 1] + netloc[sep + 1 :].lower()
+    return netloc.lower()
+
+
+@dataclass
+class _SourceUrlAgg:
+    citation_count: int = 0
+    platform_counts: dict[str, int] = field(default_factory=dict)
+    title_counts: dict[str, int] = field(default_factory=dict)
+    title_min_id: dict[str, int] = field(default_factory=dict)
+
+
+def _select_representative_title(agg: _SourceUrlAgg) -> str | None:
+    """选择代表标题：出现次数最多；次数并列取最小 citation id；全空返回 None。"""
+    if not agg.title_counts:
+        return None
+    best_title, _ = min(
+        agg.title_counts.items(),
+        key=lambda kv: (-kv[1], agg.title_min_id[kv[0]]),
+    )
+    return best_title
+
+
+def _load_source_url_rows(
+    db: Session,
+    *,
+    run_id: int,
+) -> list[tuple[Any, Any, Any, Any, Any]]:
+    """单次联表查询 Run 内有效 citation 的聚合所需标量列，避免 N+1。"""
+    return list(
+        db.execute(
+            select(
+                AnswerCitation.id,
+                AnswerCitation.domain,
+                AnswerCitation.url,
+                AnswerCitation.title,
+                Answer.platform_code,
+            )
+            .join(Answer, Answer.id == AnswerCitation.answer_id)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .where(
+                QueryTask.run_id == run_id,
+                QueryTask.is_deleted.is_(False),
+                Answer.is_deleted.is_(False),
+                AnswerCitation.is_deleted.is_(False),
+                # 无效 URL 在 Python 侧必被跳过，先在数据库侧排除空 URL 以减少回表行数。
+                AnswerCitation.url.is_not(None),
+                func.trim(AnswerCitation.url) != "",
+            )
+        ).all()
+    )
+
+
+def get_source_urls(
+    db: Session,
+    run_id: int,
+    *,
+    domain: str,
+    page: int = 1,
+    page_size: int = 20,
+) -> dict[str, Any]:
+    """查询运行内指定信源域名的 URL 明细。
+
+    口径见 docs/superpowers/specs/2026-07-15-source-url-details-design.md：
+    - 复用 get_run 的 Run 存在性与租户权限校验。
+    - domain 经 normalize_domain 规范化后精确匹配，不含子域名。
+    - URL 按 _normalize_url 规则去重，无效 URL 跳过。
+    - citation_count 与各平台次数满足求和不变量；未引用平台返回 0。
+    - title 选择确定性代表值。
+    - 按 citation_count 降序、url 升序排序后分页。
+    """
+    run = get_run(db, run_id)
+    requested_domain = normalize_domain(domain)
+    if not requested_domain:
+        raise BusinessException(code=422, message="domain 参数非法")
+
+    base_columns = list(dict.fromkeys(run.platform_codes or []))
+
+    rows = _load_source_url_rows(db, run_id=run.id)
+
+    aggregated: dict[str, _SourceUrlAgg] = {}
+    seen_platforms: set[str] = set()
+    for citation_id, domain_value, url_value, title_value, platform_code in rows:
+        normalized_url = _normalize_url(url_value)
+        if normalized_url is None:
+            continue
+        resolved_domain = _domain_from_citation_row(domain_value, url_value)
+        if resolved_domain != requested_domain:
+            continue
+        platform_key = platform_code or ""
+        seen_platforms.add(platform_key)
+        agg = aggregated.setdefault(normalized_url, _SourceUrlAgg())
+        agg.citation_count += 1
+        agg.platform_counts[platform_key] = agg.platform_counts.get(platform_key, 0) + 1
+        cleaned_title = (title_value or "").strip()
+        if cleaned_title:
+            agg.title_counts[cleaned_title] = agg.title_counts.get(cleaned_title, 0) + 1
+            previous_min = agg.title_min_id.get(cleaned_title)
+            if previous_min is None or citation_id < previous_min:
+                agg.title_min_id[cleaned_title] = citation_id
+
+    platform_columns = list(base_columns)
+    extras = sorted(code for code in seen_platforms if code not in set(base_columns))
+    platform_columns.extend(extras)
+
+    items: list[dict[str, Any]] = []
+    for url, agg in aggregated.items():
+        platform_values = [
+            {"platform_code": code, "citation_count": agg.platform_counts.get(code, 0)}
+            for code in platform_columns
+        ]
+        items.append(
+            {
+                "url": url,
+                "title": _select_representative_title(agg),
+                "citation_count": agg.citation_count,
+                "platform_values": platform_values,
+            }
+        )
+    items.sort(key=lambda item: (-item["citation_count"], item["url"]))
+
+    total = len(items)
+    start_index = max(page - 1, 0) * page_size
+    end_index = start_index + page_size
+    page_items = items[start_index:end_index]
+
+    return {
+        "run_id": run.id,
+        "domain": requested_domain,
+        "has_citation_data": total > 0,
+        "platform_columns": [{"platform_code": code} for code in platform_columns],
+        "urls": {
+            "items": page_items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        },
     }

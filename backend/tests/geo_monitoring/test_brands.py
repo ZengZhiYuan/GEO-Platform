@@ -74,3 +74,52 @@ def test_brand_recreate_after_delete_reuses_name(client, project_id):
         json={"brand_name": "竞品 X", "brand_type": "competitor"},
     ).json()
     assert recreated["code"] == 0, recreated
+
+
+def test_resurrected_brand_retains_enabled_aliases_for_submit_context(
+    client, project_id, db
+):
+    """软删品牌同名复活（create_brand 路径）保留其 enabled 别名，且仍进入模力指数提交上下文。
+
+    锁定当前 by-design 语义：``delete_brand`` 不物理清理别名，``_resurrect_or_create_brand``
+    复用原 id 时不重置别名，enabled 别名继续生效并被 ``load_molizhishu_submit_context``
+    下发给 provider（与 a0d202c「复活=重新启用完整可提交品牌」一致）。若产品改为
+    「复活=全新实体」语义，本测试需同步更新。
+    """
+    from app.geo_monitoring.services.molizhishu_submit_context import (
+        load_molizhishu_submit_context,
+    )
+
+    created = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/brands",
+        json={"brand_name": "宋城演艺", "brand_type": "competitor"},
+    ).json()["data"]
+    brand_id = created["id"]
+    client.post(
+        f"/api/geo-monitoring/brands/{brand_id}/aliases",
+        json={"alias_name": "宋城"},
+    )
+
+    # 软删品牌（未被答案引用，允许删除）；别名行不被物理清理
+    assert client.delete(f"/api/geo-monitoring/brands/{brand_id}").json()["code"] == 0
+
+    # 同名重建 -> 复活原行并复用 id
+    recreated = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/brands",
+        json={"brand_name": "宋城演艺", "brand_type": "competitor"},
+    ).json()["data"]
+    assert recreated["id"] == brand_id
+
+    # 复活后启用别名仍在
+    aliases = client.get(
+        f"/api/geo-monitoring/brands/{brand_id}/aliases"
+    ).json()["data"]
+    assert aliases["total"] == 1
+
+    # 别名进入模力指数提交上下文（被 provider 下发）
+    context = load_molizhishu_submit_context(db, project_id)
+    competitor = next(
+        (item for item in context.competitors if item.name == "宋城演艺"), None
+    )
+    assert competitor is not None
+    assert "宋城" in competitor.aliases

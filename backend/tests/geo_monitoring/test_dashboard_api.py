@@ -422,25 +422,27 @@ def _add_trend_snapshot(
     denominator: Decimal | None,
     metric_value: Decimal | None,
     prompt_set_version: str = "v1",
+    snapshot_at: datetime | None = None,
 ) -> None:
     """直接写入受控 MetricSnapshot，便于精确断言聚合口径。"""
     from app.geo_monitoring.services.analysis import MetricSnapshot
 
-    db.add(
-        MetricSnapshot(
-            project_id=project_id,
-            run_id=run_id,
-            platform_code=platform_code,
-            prompt_id=None,
-            brand_id=brand_id,
-            metric_code=metric_code,
-            numerator=numerator,
-            denominator=denominator,
-            metric_value=metric_value,
-            prompt_set_version=prompt_set_version,
-            completeness_rate=Decimal("1.0"),
-        )
+    row = MetricSnapshot(
+        project_id=project_id,
+        run_id=run_id,
+        platform_code=platform_code,
+        prompt_id=None,
+        brand_id=brand_id,
+        metric_code=metric_code,
+        numerator=numerator,
+        denominator=denominator,
+        metric_value=metric_value,
+        prompt_set_version=prompt_set_version,
+        completeness_rate=Decimal("1.0"),
     )
+    if snapshot_at is not None:
+        row.snapshot_at = snapshot_at
+    db.add(row)
 
 
 def test_project_trends_default_per_platform_unchanged_and_omits_platform_scope(
@@ -697,6 +699,159 @@ def test_project_trends_overall_paginates_across_runs_desc(client, session_facto
     ).json()
     assert second["data"]["items"][0]["run_id"] == run1_id
     assert Decimal(second["data"]["items"][0]["metric_value"]) == Decimal("0.500000")
+
+
+def test_project_trends_overall_aligns_snapshot_at_across_brands_in_same_run(
+    client, session_factory
+):
+    """overall 多品牌：同一 run 内各品牌 snapshot_at 对齐为该 run 最大值。"""
+    earlier = datetime(2026, 7, 14, 15, 1, 22, 100000, tzinfo=timezone.utc)
+    later = datetime(2026, 7, 14, 15, 1, 22, 900000, tzinfo=timezone.utc)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        run_id = seeded["run_id"]
+        brand_ids = list(
+            db.execute(
+                select(Brand.id)
+                .where(Brand.project_id == project_id, Brand.is_deleted.is_(False))
+                .order_by(Brand.id)
+            )
+            .scalars()
+            .all()
+        )
+        assert len(brand_ids) >= 2
+        brand_a, brand_b = brand_ids[0], brand_ids[1]
+        _add_trend_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            metric_code="brand_mention_rate",
+            platform_code="qwen",
+            brand_id=brand_a,
+            numerator=Decimal(2),
+            denominator=Decimal(4),
+            metric_value=compute_rate(2, 4),
+            snapshot_at=earlier,
+        )
+        _add_trend_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            metric_code="brand_mention_rate",
+            platform_code="qwen",
+            brand_id=brand_b,
+            numerator=Decimal(0),
+            denominator=Decimal(4),
+            metric_value=compute_rate(0, 4),
+            snapshot_at=later,
+        )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_mention_rate",
+            "brand_ids": [brand_a, brand_b],
+            "platform_scope": "overall",
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0
+    items = body["data"]["items"]
+    assert len(items) == 2
+    ats = {item["snapshot_at"] for item in items}
+    assert len(ats) == 1
+    aligned = next(iter(ats))
+    assert aligned.startswith("2026-07-14T15:01:22.900000")
+    by_brand = {item["brand_id"]: item for item in items}
+    assert Decimal(by_brand[brand_a]["metric_value"]) == Decimal("0.500000")
+    assert Decimal(by_brand[brand_b]["metric_value"]) == Decimal("0.000000")
+
+
+def test_project_trends_overall_same_day_multi_run_keeps_only_latest(
+    client, session_factory
+):
+    """overall 同一日历日多次 run 只保留最新一次，旧 run 全部过滤（不同日仍保留）。"""
+    from app.geo_monitoring.models import MonitorRun
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        run1_id = seeded["run_id"]
+        run1 = db.execute(
+            select(MonitorRun).where(MonitorRun.id == run1_id)
+        ).scalar_one()
+
+        def _make_run(run_no: str) -> int:
+            run = MonitorRun(
+                run_no=run_no,
+                project_id=project_id,
+                prompt_set_id=run1.prompt_set_id,
+                prompt_set_version="v1",
+                platform_codes=["qwen"],
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                total_tasks=1,
+                expected_query_count=1,
+                succeeded_tasks=1,
+                valid_answer_count=1,
+            )
+            db.add(run)
+            db.flush()
+            return run.id
+
+        run2_id = _make_run("RUN-SAMEDAY-2")
+        run3_id = _make_run("RUN-PREVDAY-3")
+
+        brand_id = db.execute(
+            select(Brand.id)
+            .where(Brand.project_id == project_id, Brand.is_deleted.is_(False))
+            .order_by(Brand.id)
+        ).scalars().first()
+
+        # 同一天 07-14 两次 run：run1 较早、run2 较晚；另有 07-13 的 run3。
+        same_day_early = datetime(2026, 7, 14, 10, 18, 44, tzinfo=timezone.utc)
+        same_day_late = datetime(2026, 7, 14, 11, 31, 0, tzinfo=timezone.utc)
+        prev_day = datetime(2026, 7, 13, 9, 0, 0, tzinfo=timezone.utc)
+        for run_id, num, at in (
+            (run1_id, 1, same_day_early),
+            (run2_id, 3, same_day_late),
+            (run3_id, 2, prev_day),
+        ):
+            _add_trend_snapshot(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                metric_code="brand_mention_rate",
+                platform_code="qwen",
+                brand_id=brand_id,
+                numerator=Decimal(num),
+                denominator=Decimal(4),
+                metric_value=compute_rate(num, 4),
+                snapshot_at=at,
+            )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_mention_rate",
+            "brand_ids": [brand_id],
+            "platform_scope": "overall",
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0
+    items = body["data"]["items"]
+    # 07-14 只保留最新的 run2，07-13 的 run3 保留：共 2 个点，且不含旧的 run1。
+    assert body["data"]["total"] == 2
+    returned_run_ids = {item["run_id"] for item in items}
+    assert returned_run_ids == {run2_id, run3_id}
+    by_run = {item["run_id"]: item for item in items}
+    assert Decimal(by_run[run2_id]["metric_value"]) == Decimal("0.750000")
+    assert Decimal(by_run[run3_id]["metric_value"]) == Decimal("0.500000")
 
 
 def test_project_trends_overall_with_brand_ids_groups_by_brand(client, session_factory):

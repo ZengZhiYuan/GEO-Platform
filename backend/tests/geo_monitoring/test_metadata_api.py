@@ -201,8 +201,8 @@ def test_source_types_returns_display_dictionary_and_storage_mappings(client):
 
     assert len(payload["items"]) >= 8
     display_codes = {item["code"] for item in payload["items"]}
-    assert "official_site" in display_codes
-    assert "ecommerce_ota" in display_codes
+    assert "enterprise_official" in display_codes
+    assert "local_life" in display_codes
 
     storage_values = {item["storage_value"] for item in payload["storage_mappings"]}
     assert storage_values == {"web", "official", "media", "social", "video", "ecommerce"}
@@ -210,7 +210,7 @@ def test_source_types_returns_display_dictionary_and_storage_mappings(client):
     official_mapping = next(
         item for item in payload["storage_mappings"] if item["storage_value"] == "official"
     )
-    assert official_mapping["display_code"] == "official_site"
+    assert official_mapping["display_code"] == "enterprise_official"
     assert official_mapping["display_label"]
 
 

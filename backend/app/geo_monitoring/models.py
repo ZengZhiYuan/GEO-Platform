@@ -690,9 +690,9 @@ class DomainSourceType(BaseModel):
     __table_args__ = (
         UniqueConstraint("domain", name="uq_geo_domain_source_type_domain"),
         CheckConstraint(
-            "source_type IN ('official_site', 'industry_vertical', "
-            "'authority_media', 'social_forum', 'video_platform', "
-            "'ecommerce_ota', 'encyclopedia', 'other')",
+            "source_type IN ('ota_travel', 'government_official', "
+            "'enterprise_official', 'news_media', 'content_social', "
+            "'local_life', 'encyclopedia_qa', 'other')",
             name="ck_geo_domain_source_type_source_type",
         ),
         CheckConstraint(

@@ -66,8 +66,8 @@ def test_build_report_context_derives_diagnostic_sections(session_factory, analy
     assert context["platform_scoreboard"][0]["brand_mention_percent"] == "100%"
     assert context["platform_scoreboard"][0]["mention_status_label"] == "经常提到"
     assert context["prompt_scene_cards"][0]["prompt_text"] == "哪个品牌更好？"
-    assert context["sources"][0]["source_type"] == "official_site"
-    assert context["source_type_distribution"][0]["label"] == "官网/官方"
+    assert context["sources"][0]["source_type"] == "enterprise_official"
+    assert context["source_type_distribution"][0]["label"] == "企业/景区官网"
     assert context["top_source_cards"][0]["domain"] == "example.com"
     assert context["action_recommendations"]
 
