@@ -8,7 +8,3 @@
 
 - 仅在 `_write_platform_answer_to_session`：按本次 `citations` 的 `citation_no`（缺省用序号）过滤正文标记后写入 `raw_text` / `normalized_text`。
 - 仅影响新采集；历史答案需重新采集。
-
-## 测试
-
-- `backend/tests/geo_monitoring/test_orphan_citation_markers.py`
