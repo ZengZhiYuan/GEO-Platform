@@ -223,7 +223,17 @@ def _build_overall_trend_page(
         )
     is_count_metric = metric_code in _OVERALL_SUM_COUNT_METRICS
 
-    max_snapshot_at = func.max(MetricSnapshot.snapshot_at).label("snapshot_at")
+    run_snapshot = (
+        select(
+            MetricSnapshot.run_id.label("run_id"),
+            MetricSnapshot.prompt_set_version.label("prompt_set_version"),
+            func.max(MetricSnapshot.snapshot_at).label("snapshot_at"),
+        )
+        .where(*conditions)
+        .group_by(MetricSnapshot.run_id, MetricSnapshot.prompt_set_version)
+        .subquery()
+    )
+    run_snapshot_at = run_snapshot.c.snapshot_at
     grouped_query = (
         select(
             MetricSnapshot.run_id,
@@ -231,18 +241,26 @@ def _build_overall_trend_page(
             MetricSnapshot.prompt_set_version,
             func.sum(MetricSnapshot.numerator).label("numerator"),
             func.sum(MetricSnapshot.denominator).label("denominator"),
-            max_snapshot_at,
+            run_snapshot_at.label("snapshot_at"),
             func.sum(MetricSnapshot.completeness_rate * MetricSnapshot.denominator).label(
                 "completeness_weighted"
             ),
             func.sum(MetricSnapshot.completeness_rate).label("completeness_sum"),
             func.count().label("row_count"),
         )
+        .join(
+            run_snapshot,
+            and_(
+                MetricSnapshot.run_id == run_snapshot.c.run_id,
+                MetricSnapshot.prompt_set_version == run_snapshot.c.prompt_set_version,
+            ),
+        )
         .where(*conditions)
         .group_by(
             MetricSnapshot.run_id,
             MetricSnapshot.brand_id,
             MetricSnapshot.prompt_set_version,
+            run_snapshot_at,
         )
     )
 
@@ -251,7 +269,7 @@ def _build_overall_trend_page(
     rows = list(
         db.execute(
             grouped_query.order_by(
-                max_snapshot_at.desc(),
+                run_snapshot_at.desc(),
                 MetricSnapshot.run_id.desc(),
                 MetricSnapshot.brand_id.desc(),
             )
