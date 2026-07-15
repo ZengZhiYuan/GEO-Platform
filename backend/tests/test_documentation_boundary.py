@@ -11,6 +11,7 @@ APPROVED_DOCS = {
     "docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md",
     "docs/ER图.md",
     "docs/PostgreSQL远程建表操作文档_无需部署代码.md",
+    "docs/Playwright本地基础镜像运维手册.md",
     "docs/geo-platform_schema.sql",
     "docs/timestamp_without_time_zone_migration.md",
     "docs/代码审核要求.md",
@@ -18,6 +19,7 @@ APPROVED_DOCS = {
     "docs/采集任务生命周期说明.md",
     # change-notes：功能分支提交的 API / 原型映射文档变更片段
     "docs/change-notes/M-molizhishu-submit-context.md",
+    "docs/change-notes/M-orphan-citation-markers.md",
     "docs/change-notes/M-provider-batch-final-sweep.md",
     "docs/change-notes/M-provider-batch-rectangular-chunking.md",
     "docs/change-notes/M-provider-brand-rankings.md",
@@ -57,6 +59,8 @@ APPROVED_DOCS = {
     "docs/superpowers/plans/2026-07-10-molizhishu-citation-integrity.md",
     "docs/superpowers/plans/2026-07-11-nacos-config-center.md",
     "docs/superpowers/plans/2026-07-11-source-name-from-site-name.md",
+    "docs/superpowers/plans/2026-07-15-jenkins-tag-ci-context-fix.md",
+    "docs/superpowers/plans/2026-07-15-playwright-local-base-image.md",
     "docs/superpowers/specs/2026-07-07-ai-generation-enable-thinking-design.md",
     "docs/superpowers/specs/2026-07-08-report-modules-enhancement-design.md",
     "docs/superpowers/specs/2026-07-09-stop-monitoring-molizhishu-design.md",
@@ -65,6 +69,8 @@ APPROVED_DOCS = {
     "docs/superpowers/specs/2026-07-10-nacos-config-center-design.md",
     "docs/superpowers/specs/2026-07-11-source-name-from-site-name-design.md",
     "docs/superpowers/specs/2026-07-15-source-url-details-design.md",
+    "docs/superpowers/specs/2026-07-15-jenkins-tag-ci-context-design.md",
+    "docs/superpowers/specs/2026-07-15-playwright-local-base-image-design.md",
     # worktree 边界文档
     "docs/worktree-boundaries/geo-agent-analysis.md",
     "docs/worktree-boundaries/geo-frontend-admin.md",

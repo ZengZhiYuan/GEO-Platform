@@ -158,7 +158,7 @@ def test_questions_generate_songcheng_example(client, project_id):
     assert response["data"]["generation_method"] == "rule_fallback"
     assert len(groups) == 5
     assert {g["prompt_type"] for g in groups} == _VALID_QUESTION_PROMPT_TYPES
-    assert all(g["core_keyword"] is None for g in groups)
+    assert all(g["core_keyword"] == "文旅演艺" for g in groups)
     assert [len(g["questions"]) for g in groups] == [5, 5, 5, 5, 5]
     all_texts = [item["prompt_text"] for g in groups for item in g["questions"]]
     assert any("杭州宋城" in t for t in all_texts)
@@ -936,6 +936,29 @@ def test_questions_generate_in_brand_mode_core_keyword_optional():
         core_keyword="无所谓",  # brand 模式下忽略此字段
     )
     assert obj2.question_mode == "brand"
+
+
+def test_questions_rule_fallback_brand_mode_fills_core_keyword_with_industry(client):
+    """brand 模式规则回退时，每个 group 与 question 的 core_keyword 必须用 industry 兜底，不再为 None。"""
+    response = client.post(
+        "/api/geo-monitoring/ai/questions:generate",
+        json={
+            "brand_name": "杭州宋城",
+            "industry": "文旅演艺",
+            "region": "杭州",
+            "competitors": ["印象西湖"],
+            "limit": 3,
+        },
+    ).json()
+
+    assert response["code"] == 0
+    assert response["data"]["generation_method"] == "rule_fallback"
+    groups = response["data"]["groups"]
+    assert groups
+    for group in groups:
+        assert group["core_keyword"] == "文旅演艺"
+        for item in group["questions"]:
+            assert item["core_keyword"] == "文旅演艺"
 
 
 # ── 规则回退（LLM 未启用） ──
