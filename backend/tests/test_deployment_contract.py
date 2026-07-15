@@ -167,6 +167,17 @@ def test_jenkins_test_stage_is_disabled_by_default_and_controls_cleanup():
     assert "rm -f Dockerfile.ci Dockerfile.ci.dockerignore" in post_actions
 
 
+def test_jenkins_tag_parameter_uses_single_scm_repo_and_prefers_latest_v_tag():
+    jenkinsfile = read_root_file("Jenkinsfile")
+    tag_parameter = jenkinsfile.split("gitParameter(", 1)[1].split(
+        "booleanParam(", 1
+    )[0]
+
+    assert "tagFilter: 'v*'" in tag_parameter
+    assert "selectedValue: 'TOP'" in tag_parameter
+    assert "useRepository:" not in tag_parameter
+
+
 def test_legacy_workers_package_is_removed():
     workers_dir = ROOT / "backend" / "app" / "workers"
     assert not workers_dir.exists(), "app.workers 历史空入口应已移除，正式部署使用 app.worker.actors.*"

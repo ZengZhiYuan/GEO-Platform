@@ -57,9 +57,8 @@ pipeline {
             description: '独立参数化任务请选择要构建的 Git Tag；Tag 子任务使用当前 SCM Tag。',
             sortMode: 'DESCENDING_SMART',
             quickFilterEnabled: true,
-            tagFilter: '*',
-            selectedValue: 'NONE',
-            useRepository: 'default'
+            tagFilter: 'v*',
+            selectedValue: 'TOP'
         )
         booleanParam(
             name: 'RUN_TESTS',
