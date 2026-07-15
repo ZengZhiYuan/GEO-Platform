@@ -178,6 +178,16 @@ def test_jenkins_tag_parameter_uses_single_scm_repo_and_prefers_latest_v_tag():
     assert "useRepository:" not in tag_parameter
 
 
+def test_jenkins_tag_parameter_renders_as_standard_dropdown():
+    jenkinsfile = read_root_file("Jenkinsfile")
+    tag_parameter = jenkinsfile.split("gitParameter(", 1)[1].split(
+        "booleanParam(", 1
+    )[0]
+
+    assert "quickFilterEnabled: false" in tag_parameter
+    assert "listSize: '0'" in tag_parameter
+
+
 def test_legacy_workers_package_is_removed():
     workers_dir = ROOT / "backend" / "app" / "workers"
     assert not workers_dir.exists(), "app.workers 历史空入口应已移除，正式部署使用 app.worker.actors.*"
