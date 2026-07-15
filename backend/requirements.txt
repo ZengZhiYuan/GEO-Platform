@@ -28,5 +28,5 @@ markdown>=3.5,<4
 nh3>=0.2,<1
 reportlab>=4.2,<5
 # HTML->PDF 主路径：Chromium/Playwright；浏览器二进制由 Dockerfile 安装，不在运行期联网下载
-playwright>=1.45,<2
+playwright==1.61.0
 nacos-sdk-python>=0.1.12,<1

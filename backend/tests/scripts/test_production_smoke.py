@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-PYTHON = REPO_ROOT / "backend" / ".venv" / "Scripts" / "python.exe"
+PYTHON = Path(sys.executable)
 MOLIZHISHU_SCRIPT = REPO_ROOT / "backend" / "scripts" / "molizhishu_smoke_test.py"
 PRODUCTION_SMOKE_SCRIPT = REPO_ROOT / "backend" / "scripts" / "run_production_smoke_test.py"
 

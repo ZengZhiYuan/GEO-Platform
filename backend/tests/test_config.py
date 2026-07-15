@@ -117,6 +117,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
 # docker-compose 专用变量，写入 .env.example 供部署参考，但不进入 Settings。
 _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS = frozenset(
     {
+        "GEO_PLAYWRIGHT_BASE_IMAGE",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
         "ANALYSIS_WORKER_PROCESSES",
@@ -139,10 +140,11 @@ def _settings_env_var_names() -> frozenset[str]:
 
 
 def _expected_env_example_keys() -> frozenset[str]:
-    return frozenset(
+    settings_keys = frozenset(
         _env_var_name_for_settings_field(name)
         for name in _SETTINGS_FIELDS_IN_ENV_EXAMPLE
     )
+    return settings_keys | _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS
 
 
 def _parse_env_example_keys(text: str) -> frozenset[str]:
