@@ -1,0 +1,315 @@
+// =============================================================================
+// GEO-Platform 生产环境 Jenkinsfile（Git Tag + Docker 离线镜像包 + SSH 部署）
+// -----------------------------------------------------------------------------
+// 场景：Jenkins 与生产 Docker 主机分离，生产主机不访问镜像仓库。
+// 流程：手动选择 Tag → 检出 → 可选测试 → 构建镜像 → docker save/gzip
+//       → SHA-256 → 人工确认 → SFTP → 远端校验/docker load → Compose 发布。
+//
+// Jenkins 前置配置：
+//   1. Git Parameter Plugin，用于动态列出 v* Tag。
+//   2. Credentials Binding Plugin。
+//   3. SSH Username with private key：geo-platform-prod-ssh。
+//   4. Secret file：geo-platform-prod-known-hosts，内容为生产主机公钥指纹。
+//   5. Jenkins Agent 已安装 docker、ssh、sftp、gzip、sha256sum。
+//
+// 生产主机前置配置：
+//   1. 已安装 Docker CLI 与 Docker Compose 插件。
+//   2. 部署目录包含 docker-compose.yml 与生产 .env。
+//   3. SSH 凭证中的用户有部署目录读写权限与 Docker 执行权限。
+// =============================================================================
+
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        timeout(time: 60, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    environment {
+        IMAGE_NAME = 'geo-platform-backend'
+        CI_IMAGE   = 'geo-platform-ci-prod'
+    }
+
+    parameters {
+        gitParameter(
+            name: 'TAG',
+            type: 'PT_TAG',
+            defaultValue: '',
+            description: '请选择要部署到生产环境的 Git Tag。',
+            sortMode: 'DESCENDING_SMART',
+            quickFilterEnabled: false,
+            listSize: '0',
+            tagFilter: 'v*',
+            selectedValue: 'TOP'
+        )
+        booleanParam(
+            name: 'RUN_TESTS',
+            defaultValue: false,
+            description: '是否在构建生产镜像前运行后端监测域回归测试。'
+        )
+        string(
+            name: 'PROD_HOST',
+            defaultValue: '',
+            trim: true,
+            description: '生产服务器 IPv4 地址或域名。'
+        )
+        string(
+            name: 'PROD_SSH_PORT',
+            defaultValue: '22',
+            trim: true,
+            description: '生产服务器 SSH 端口。'
+        )
+        string(
+            name: 'PROD_DEPLOY_PATH',
+            defaultValue: '/home/admin/project/GEO-Platform',
+            trim: true,
+            description: '生产服务器部署目录，必须包含 docker-compose.yml 与 .env。'
+        )
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                script {
+                    def tag = params.TAG?.trim()
+                    if (!tag) {
+                        error '请选择要部署到生产环境的 Git Tag。'
+                    }
+
+                    env.SELECTED_TAG = tag
+                    echo "生产部署版本 Tag：${env.SELECTED_TAG}"
+
+                    checkout([
+                        $class: 'GitSCM',
+                        branches: [[name: "refs/tags/${env.SELECTED_TAG}"]],
+                        userRemoteConfigs: scm.userRemoteConfigs,
+                        extensions: [[$class: 'CleanCheckout']]
+                    ])
+                }
+            }
+        }
+
+        stage('Validate Production Target') {
+            steps {
+                script {
+                    def host = params.PROD_HOST?.trim()
+                    def port = params.PROD_SSH_PORT?.trim()
+                    def deployPath = params.PROD_DEPLOY_PATH?.trim()
+
+                    if (!host || !(host ==~ /[A-Za-z0-9.-]+/)) {
+                        error 'PROD_HOST 必须是非空 IPv4 地址或域名。'
+                    }
+                    if (!port || !(port ==~ /[0-9]+/) || port.toInteger() < 1 || port.toInteger() > 65535) {
+                        error 'PROD_SSH_PORT 必须是 1-65535 之间的整数。'
+                    }
+                    if (!deployPath || !(deployPath ==~ /\/[A-Za-z0-9._\/-]+/)) {
+                        error 'PROD_DEPLOY_PATH 必须是仅包含字母、数字、点、下划线、横线和斜线的绝对路径。'
+                    }
+
+                    env.PROD_HOST = host
+                    env.PROD_SSH_PORT = port
+                    env.PROD_DEPLOY_PATH = deployPath.replaceAll('/+$', '')
+                    echo "生产部署目标：${env.PROD_HOST}:${env.PROD_SSH_PORT}${env.PROD_DEPLOY_PATH}"
+                }
+            }
+        }
+
+        stage('Test') {
+            when {
+                expression { return params.RUN_TESTS }
+            }
+            steps {
+                writeFile file: 'Dockerfile.ci', text: """FROM python:3.11-slim
+ENV PYTHONPATH=/app/backend \\
+    PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \\
+    PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn \\
+    PIP_NO_CACHE_DIR=1
+WORKDIR /app
+COPY backend/requirements.txt backend/requirements-dev.txt ./backend/
+RUN pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+COPY backend ./backend
+WORKDIR /app/backend
+CMD ["python", "-m", "pytest", "-q", "tests/geo_monitoring"]
+"""
+                writeFile file: 'Dockerfile.ci.dockerignore', text: """.git
+.agents
+.codex
+.cursor
+.pytest_cache
+.vscode
+.codegraph
+backend/.venv
+backend/.pytest_cache
+backend/**/__pycache__
+backend/**/*.pyc
+backend/tests/_tmp_reports
+backend/app/test
+backend/scripts
+frontend/node_modules
+frontend/.next
+frontend/dist
+frontend/build
+data/
+docs/
+scripts/
+.pytest-tmp
+pytest-tmp
+.env
+*.log
+"""
+                sh 'docker build -t "$CI_IMAGE" -f Dockerfile.ci .'
+                sh 'docker run --rm "$CI_IMAGE"'
+            }
+        }
+
+        stage('Build and Package') {
+            steps {
+                sh '''set -eu
+ARTIFACT_DIR="$WORKSPACE/.jenkins-artifacts"
+PACKAGE_NAME="${IMAGE_NAME}-${BUILD_NUMBER}.tar.gz"
+CHECKSUM_NAME="${PACKAGE_NAME}.sha256"
+
+rm -rf "$ARTIFACT_DIR"
+mkdir -p "$ARTIFACT_DIR"
+docker build -t "$IMAGE_NAME:$SELECTED_TAG" .
+
+cd "$ARTIFACT_DIR"
+PACKAGE_PATH="$PACKAGE_NAME"
+CHECKSUM_PATH="$CHECKSUM_NAME"
+docker save "$IMAGE_NAME:$SELECTED_TAG" | gzip > "$PACKAGE_PATH"
+sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
+'''
+            }
+        }
+
+        stage('Approve Production Deployment') {
+            steps {
+                input message: "确认将 ${env.SELECTED_TAG} 部署到生产服务器 ${env.PROD_HOST}？",
+                      ok: '确认部署'
+            }
+        }
+
+        stage('Transfer and Deploy') {
+            steps {
+                withCredentials([
+                    sshUserPrivateKey(
+                        credentialsId: 'geo-platform-prod-ssh',
+                        keyFileVariable: 'SSH_KEY',
+                        usernameVariable: 'SSH_USER'
+                    ),
+                    file(
+                        credentialsId: 'geo-platform-prod-known-hosts',
+                        variable: 'KNOWN_HOSTS'
+                    )
+                ]) {
+                    sh '''set -eu
+ARTIFACT_DIR="$WORKSPACE/.jenkins-artifacts"
+PACKAGE_NAME="${IMAGE_NAME}-${BUILD_NUMBER}.tar.gz"
+CHECKSUM_NAME="${PACKAGE_NAME}.sha256"
+PACKAGE_PATH="$ARTIFACT_DIR/$PACKAGE_NAME"
+CHECKSUM_PATH="$ARTIFACT_DIR/$CHECKSUM_NAME"
+REMOTE_RELEASE_DIR="$PROD_DEPLOY_PATH/releases"
+REMOTE_PACKAGE="$REMOTE_RELEASE_DIR/$PACKAGE_NAME"
+REMOTE_CHECKSUM="$REMOTE_RELEASE_DIR/$CHECKSUM_NAME"
+
+ssh -i "$SSH_KEY" \
+    -p "$PROD_SSH_PORT" \
+    -o BatchMode=yes \
+    -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$KNOWN_HOSTS" \
+    "$SSH_USER@$PROD_HOST" \
+    bash -s -- "$REMOTE_RELEASE_DIR" <<'REMOTE_PREPARE'
+set -eu
+mkdir -p "$1"
+REMOTE_PREPARE
+
+cleanup_remote_artifacts() {
+    ssh -i "$SSH_KEY" \
+        -p "$PROD_SSH_PORT" \
+        -o BatchMode=yes \
+        -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile="$KNOWN_HOSTS" \
+        "$SSH_USER@$PROD_HOST" \
+        bash -s -- \
+            "$REMOTE_PACKAGE" \
+            "$REMOTE_CHECKSUM" <<'REMOTE_CLEANUP' || true
+set -u
+rm -f "$1" "$2" "$1.part" "$2.part"
+REMOTE_CLEANUP
+}
+trap cleanup_remote_artifacts EXIT
+
+sftp -b - \
+    -i "$SSH_KEY" \
+    -P "$PROD_SSH_PORT" \
+    -o BatchMode=yes \
+    -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$KNOWN_HOSTS" \
+    "$SSH_USER@$PROD_HOST" <<SFTP_BATCH
+put "$PACKAGE_PATH" "$REMOTE_PACKAGE.part"
+put "$CHECKSUM_PATH" "$REMOTE_CHECKSUM.part"
+rename "$REMOTE_PACKAGE.part" "$REMOTE_PACKAGE"
+rename "$REMOTE_CHECKSUM.part" "$REMOTE_CHECKSUM"
+SFTP_BATCH
+
+ssh -i "$SSH_KEY" \
+    -p "$PROD_SSH_PORT" \
+    -o BatchMode=yes \
+    -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$KNOWN_HOSTS" \
+    "$SSH_USER@$PROD_HOST" \
+    bash -s -- \
+        "$REMOTE_PACKAGE" \
+        "$REMOTE_CHECKSUM" \
+        "$SELECTED_TAG" \
+        "$PROD_DEPLOY_PATH" \
+        "$IMAGE_NAME" <<'REMOTE_DEPLOY'
+set -eu
+REMOTE_PACKAGE="$1"
+REMOTE_CHECKSUM="$2"
+SELECTED_TAG="$3"
+PROD_DEPLOY_PATH="$4"
+IMAGE_NAME="$5"
+
+trap 'rm -f "$REMOTE_PACKAGE" "$REMOTE_CHECKSUM"' EXIT
+cd "$(dirname "$REMOTE_PACKAGE")"
+sha256sum --check "$REMOTE_CHECKSUM"
+gzip -dc "$REMOTE_PACKAGE" | docker load
+docker image inspect "$IMAGE_NAME:$SELECTED_TAG" >/dev/null
+
+cd "$PROD_DEPLOY_PATH"
+export APP_IMAGE_TAG="$SELECTED_TAG"
+docker compose config --quiet
+docker compose stop worker-collection worker-analysis worker-report scheduler
+docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head
+docker compose up -d --no-build --pull never worker-collection worker-analysis worker-report scheduler
+docker compose up -d --no-build --pull never api
+docker compose ps
+REMOTE_DEPLOY
+'''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "✅ 生产部署完成：${env.IMAGE_NAME}:${env.SELECTED_TAG} → ${env.PROD_HOST}"
+        }
+        failure {
+            echo "❌ 生产流水线失败，版本：${env.SELECTED_TAG ?: '未确定'}"
+        }
+        always {
+            script {
+                sh 'rm -rf "$WORKSPACE/.jenkins-artifacts"'
+                if (params.RUN_TESTS) {
+                    sh 'docker rmi "$CI_IMAGE" 2>/dev/null || true'
+                    sh 'rm -f Dockerfile.ci Dockerfile.ci.dockerignore'
+                }
+            }
+        }
+    }
+}

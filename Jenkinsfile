@@ -5,7 +5,8 @@
 //       拉取对应版本代码、构建 Docker 镜像，并在本机用 docker compose 部署。
 //
 // 构建流程：
-//   pollSCM（每5分钟检测） → 用户选择 Tag → 检出代码 → 测试 → 构建 → 本机部署
+//   刷新模式：仅刷新 Jenkins 参数配置
+//   正常模式：pollSCM（每5分钟检测） → 用户选择 Tag → 检出代码 → 测试 → 构建 → 本机部署
 //
 // 前置依赖（需在 Jenkins 系统侧满足，Jenkinsfile 无法替代）：
 //   1. Jenkins 系统已安装 Docker CLI 与 compose 插件（docker compose 可用），
@@ -35,6 +36,8 @@ pipeline {
         timeout(time: 45, unit: 'MINUTES')
         disableConcurrentBuilds()
         buildDiscarder(logRotator(numToKeepStr: '20'))
+        // 刷新参数时禁止 Declarative Pipeline 自动检出工作区。
+        skipDefaultCheckout(true)
     }
 
     environment {
@@ -49,7 +52,7 @@ pipeline {
     parameters {
         // ─── Git Tag 动态下拉列表 ──────────────────────────────────────
         // 依赖插件：Git Parameter Plugin
-        // 列出仓库所有 tag，支持按版本排序和输入过滤
+        // 列出仓库所有 v 开头的 tag，并按版本排序显示为标准下拉框
         gitParameter(
             name: 'TAG',
             type: 'PT_TAG',
@@ -62,6 +65,11 @@ pipeline {
             selectedValue: 'TOP'
         )
         booleanParam(
+            name: 'REFRESH_ONLY',
+            defaultValue: false,
+            description: '仅刷新 Jenkins 参数配置；跳过检出、测试、构建和部署。'
+        )
+        booleanParam(
             name: 'RUN_TESTS',
             defaultValue: false,
             description: '是否运行后端监测域回归测试；临时默认关闭。'
@@ -70,11 +78,25 @@ pipeline {
 
     stages {
 
+        stage('Refresh Parameters') {
+            when {
+                expression { return params.REFRESH_ONLY }
+            }
+            steps {
+                echo 'Jenkins 参数配置已刷新；本次未执行检出、测试、构建和部署。'
+            }
+        }
+
         // ──────────────────────────────────────────────────────────────
         // 检出：根据选择的 Tag 拉取对应版本代码
         // ──────────────────────────────────────────────────────────────
         stage('Checkout') {
+            when {
+                expression { return !params.REFRESH_ONLY }
+            }
             steps {
+                // skipDefaultCheckout(true) 后，正常构建需显式检出触发本次任务的 SCM。
+                checkout scm
                 script {
                     // Tag 子任务优先使用 Jenkins Branch API 提供的当前 SCM Tag。
                     // 部分 Jenkins 版本只暴露 BRANCH_NAME，因此需确认它确实是 Tag。
@@ -130,7 +152,10 @@ pipeline {
         // ──────────────────────────────────────────────────────────────
         stage('Test') {
             when {
-                expression { return params.RUN_TESTS }
+                allOf {
+                    expression { return !params.REFRESH_ONLY }
+                    expression { return params.RUN_TESTS }
+                }
             }
             steps {
                 writeFile file: 'Dockerfile.ci', text: """FROM python:3.11-slim
@@ -182,6 +207,9 @@ pytest-tmp
         // 构建：生成生产 Docker 镜像
         // ──────────────────────────────────────────────────────────────
         stage('Build') {
+            when {
+                expression { return !params.REFRESH_ONLY }
+            }
             steps {
                 sh 'docker build -t "$IMAGE_NAME:$SELECTED_TAG" .'
             }
@@ -196,6 +224,9 @@ pytest-tmp
         // --no-build：镜像缺失即明确失败，禁止 compose 自行重新构建覆盖。
         // ──────────────────────────────────────────────────────────────
         stage('Deploy') {
+            when {
+                expression { return !params.REFRESH_ONLY }
+            }
             steps {
                 sh '''set -e
 cd "$DEPLOY_PATH"
@@ -213,14 +244,20 @@ docker compose ps
 
     post {
         success {
-            echo "✅ 部署完成：${env.IMAGE_NAME}:${env.SELECTED_TAG}（本机 ${env.DEPLOY_PATH}）"
+            script {
+                if (params.REFRESH_ONLY) {
+                    echo '✅ Jenkins 参数配置刷新完成'
+                } else {
+                    echo "✅ 部署完成：${env.IMAGE_NAME}:${env.SELECTED_TAG}（本机 ${env.DEPLOY_PATH}）"
+                }
+            }
         }
         failure {
             echo "❌ 流水线失败，版本：${env.SELECTED_TAG ?: '未确定'}"
         }
         always {
             script {
-                if (params.RUN_TESTS) {
+                if (!params.REFRESH_ONLY && params.RUN_TESTS) {
                     // 清理 CI 测试镜像与临时 Dockerfile，避免占用空间
                     sh 'docker rmi "$CI_IMAGE" 2>/dev/null || true'
                     sh 'rm -f Dockerfile.ci Dockerfile.ci.dockerignore'
