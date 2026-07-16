@@ -319,7 +319,8 @@ cd "$PROD_DEPLOY_PATH"
 export APP_IMAGE_TAG="$SELECTED_TAG"
 docker compose config --quiet
 docker compose stop worker-collection worker-analysis worker-report scheduler
-docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head
+# 禁止迁移容器继承 SSH heredoc 的 stdin，避免吞掉后续 Compose 发布命令。
+docker compose run --rm -T api python -m alembic -c backend/alembic.ini upgrade head </dev/null
 docker compose up -d --no-build --pull never worker-collection worker-analysis worker-report scheduler
 docker compose up -d --no-build --pull never api
 docker compose ps
