@@ -33,6 +33,15 @@ def _decode_csv(content: bytes) -> list[list[str]]:
     return list(csv.reader(io.StringIO(text)))
 
 
+def test_format_export_rate_percent():
+    from app.geo_monitoring.services.exports import format_export_rate_percent
+
+    assert format_export_rate_percent("0.1667") == "16.7%"
+    assert format_export_rate_percent("1.0000") == "100.0%"
+    assert format_export_rate_percent(None) == ""
+    assert format_export_rate_percent("") == ""
+
+
 def test_answer_detail_includes_prompt_and_metadata(client, session_factory):
     with session_factory() as db:
         project = MonitorProject(project_name="答案扩展", status="active")
@@ -260,9 +269,69 @@ def test_conversation_questions_export_csv(client, conversation_run):
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/csv")
     rows = _decode_csv(response.content)
-    assert rows[0][0] == "问题ID"
+    assert rows[0] == [
+        "问题文本",
+        "问题类型",
+        "对话时间",
+        "有效答案数",
+        "可见度",
+        "提及次数",
+        "品牌提及总次数",
+        "平均排名",
+        "Top1率",
+        "Top3率",
+        "Top10率",
+        "SOV",
+        "正面率",
+        "中性率",
+        "负面率",
+        "正向提及答案数",
+        "中性提及答案数",
+        "负向提及答案数",
+    ]
     assert len(rows) == 2
-    assert "杭州" in rows[1][1]
+    assert "杭州" in rows[1][0]
+    assert rows[1][1] == "品类探索"
+    assert rows[1][4] == "100.0%"
+    assert rows[1][5] == "2"
+    assert rows[1][6] == "2"
+    assert rows[1][15] == "2"
+    assert rows[1][16] == "0"
+    assert rows[1][17] == "0"
+
+
+def test_conversation_questions_export_xlsx(client, conversation_run):
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    project_id = conversation_run["project_id"]
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/export",
+        params={"keyword": "杭州", "format": "xlsx"},
+    )
+    assert response.status_code == 200
+    assert (
+        "spreadsheetml" in response.headers["content-type"]
+        or response.headers["content-type"].startswith(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+    )
+    assert "conversation-questions-" in response.headers["content-disposition"]
+    assert ".xlsx" in response.headers["content-disposition"]
+
+    wb = load_workbook(BytesIO(response.content))
+    ws = wb.active
+    assert ws["A1"].value == "问题文本"
+    assert ws["G1"].value == "品牌提及总次数"
+    assert ws["A1"].fill.fgColor.rgb in {"00D9D9D9", "D9D9D9"}
+    assert ws["A1"].font.bold is True
+    assert ws.freeze_panes == "A2"
+    assert "杭州" in str(ws["A2"].value)
+    assert ws["B2"].value == "品类探索"
+    assert ws["E2"].value == "100.0%"
+    assert ws["A2"].alignment.horizontal == "left"
+    assert ws["E2"].alignment.horizontal == "right"
 
 
 @pytest.fixture
@@ -305,6 +374,7 @@ def test_export_conversation_questions_fetches_all_pages(monkeypatch):
                         "valid_answer_count": 1,
                         "visibility_rate": "1.0000",
                         "mention_count": 1,
+                        "brand_mention_total_count": 1,
                         "average_rank": None,
                         "top1_rate": None,
                         "top3_rate": None,
@@ -313,6 +383,7 @@ def test_export_conversation_questions_fetches_all_pages(monkeypatch):
                         "positive_rate": None,
                         "neutral_rate": None,
                         "negative_rate": None,
+                        "sentiment": {"positive": 1, "neutral": 0, "negative": 0},
                     },
                     {
                         "prompt_id": 2,
@@ -322,6 +393,7 @@ def test_export_conversation_questions_fetches_all_pages(monkeypatch):
                         "valid_answer_count": 1,
                         "visibility_rate": "1.0000",
                         "mention_count": 1,
+                        "brand_mention_total_count": 1,
                         "average_rank": None,
                         "top1_rate": None,
                         "top3_rate": None,
@@ -330,6 +402,7 @@ def test_export_conversation_questions_fetches_all_pages(monkeypatch):
                         "positive_rate": None,
                         "neutral_rate": None,
                         "negative_rate": None,
+                        "sentiment": {"positive": 0, "neutral": 1, "negative": 0},
                     },
                 ],
             }
@@ -344,6 +417,7 @@ def test_export_conversation_questions_fetches_all_pages(monkeypatch):
                     "valid_answer_count": 1,
                     "visibility_rate": "1.0000",
                     "mention_count": 1,
+                    "brand_mention_total_count": 1,
                     "average_rank": None,
                     "top1_rate": None,
                     "top3_rate": None,
@@ -352,6 +426,7 @@ def test_export_conversation_questions_fetches_all_pages(monkeypatch):
                     "positive_rate": None,
                     "neutral_rate": None,
                     "negative_rate": None,
+                    "sentiment": {"positive": 0, "neutral": 0, "negative": 1},
                 }
             ],
         }
@@ -365,8 +440,8 @@ def test_export_conversation_questions_fetches_all_pages(monkeypatch):
         db=None,
         project_id=1,
     )
-    assert headers[0] == "问题ID"
-    assert [row[0] for row in rows] == [1, 2, 3]
+    assert headers[0] == "问题文本"
+    assert [row[0] for row in rows] == ["问题1", "问题2", "问题3"]
     assert calls == [1, 2]
 
 
