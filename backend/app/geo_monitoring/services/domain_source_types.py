@@ -57,6 +57,42 @@ _MAX_TITLES_PER_DOMAIN = 2
 _DEFAULT_MAX_BATCH_DOMAINS = 100
 _DEFAULT_MAX_BATCH_CHARS = 12_000
 
+# 父域名 reconcile 的安全约束：已知多段公共后缀（registrable domain 之上）不得作为分类锚点。
+# 这是一份防御性子集，并非完整 PSL；组合下方的 generic-SLD-under-ccTLD 启发式共同收紧边界。
+_PUBLIC_SUFFIX_PARENTS = frozenset(
+    {
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "mil.cn",
+        "com.hk", "net.hk", "org.hk", "edu.hk", "gov.hk",
+        "com.tw", "org.tw", "net.tw",
+        "com.au", "net.au", "org.au", "edu.au",
+        "co.uk", "org.uk", "ac.uk", "gov.uk",
+        "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp",
+        "com.br", "net.br", "org.br", "co.kr", "com.kr", "com.ru",
+    }
+)
+_GENERIC_SECOND_LEVEL_LABELS = frozenset({"com", "net", "org", "gov", "edu", "ac", "mil", "co"})
+
+
+def _is_one_hop_parent(domain: str, parent: str) -> bool:
+    """``domain`` 是否为 ``parent`` 的直接子域（仅一跳），如 m.toutiao.com 对 toutiao.com。"""
+    prefix, dot, rest = domain.partition(".")
+    return bool(dot) and rest == parent
+
+
+def _is_public_suffix_parent(domain: str) -> bool:
+    """``domain`` 是否像公共后缀（registrable domain 之上），不得作为 reconcile 锚点。
+
+    启发式：命中显式公共后缀集合，或形如 generic-SLD + 2 字母 ccTLD（com.cn / co.uk 等）。
+    """
+    if domain in _PUBLIC_SUFFIX_PARENTS:
+        return True
+    labels = domain.split(".")
+    return (
+        len(labels) == 2
+        and labels[0] in _GENERIC_SECOND_LEVEL_LABELS
+        and len(labels[1]) == 2
+    )
+
 
 @dataclass(frozen=True)
 class DomainSourceTypeSummary:
@@ -73,6 +109,10 @@ class DomainSourceTypeSummary:
     model_name: str | None
     degraded_domains: tuple[str, ...] = ()
     affected_platform_codes: tuple[str, ...] = ()
+    # 批次级诊断：仅记录 domain 文本与计数，不含敏感内容；向后兼容新增字段。
+    invalid_items_count: int = 0
+    repaired_or_reconciled_count: int = 0
+    llm_batch_diagnostics: tuple[dict[str, Any], ...] = ()
 
     @property
     def has_degradation(self) -> bool:
@@ -298,32 +338,168 @@ def _split_batches(
     return batches
 
 
-def _validate_llm_items(
+@dataclass(frozen=True)
+class _ReconcileResult:
+    """LLM 输出与输入域名的 reconcile 结果。
+
+    - ``classified``：成功映射到 source_type 的输入域名（含精确匹配与父域名 reconcile）。
+    - ``failed``：降级为 other 的输入域名（missing + conflict）。
+    - ``missing_domains``：LLM 完全未覆盖的输入域名。
+    - ``extra_domains``：LLM 返回但无法安全映射到任何输入的域名（hallucinated）。
+    - ``conflict_domains``：同一输入域名得到多个互斥 source_type。
+    - ``invalid_items_count``：因 schema/枚举校验失败被丢弃的 LLM 条目数。
+    - ``repaired_or_reconciled_count``：通过父域名 reconcile 挽救的输入域名数。
+    - ``reconciled_mappings``：input_domain -> 父域名 的 reconcile 审计映射；宽父域
+      （如 ``example.com``）可能把异构子域名统一标注，保留该映射便于事后审计。
+    """
+
+    classified: dict[str, str]
+    failed: frozenset[str]
+    missing_domains: frozenset[str]
+    extra_domains: frozenset[str]
+    conflict_domains: frozenset[str]
+    invalid_items_count: int
+    repaired_or_reconciled_count: int
+    reconciled_mappings: dict[str, str]
+
+
+def _reconcile_llm_items(
     output: DomainSourceTypeLLMOutput,
     input_domains: set[str],
-) -> tuple[dict[str, str], set[str]]:
-    valid: dict[str, str] = {}
-    invalid_domains: set[str] = set()
-    seen: set[str] = set()
+) -> _ReconcileResult:
+    """稳健 reconcile：单个 extra / 父域名 / 重复 / 非法枚举不得连累整批。
+
+    策略：
+    1. 校验失败的条目（schema 或 source_type 枚举）只计入 ``invalid_items_count``，不拖垮整批。
+    2. 精确匹配输入域名的条目直接采纳；同一域名重复返回相同 source_type 去重采纳。
+    3. LLM 把子域名改写为父域名时（如 ``m.toutiao.com`` -> ``toutiao.com``），把该 source_type
+       应用到所有以该父域名为后缀的输入子域名；这是“明确的一组子域名”的确定性映射。
+    4. 无法映射到任何输入的返回域名（hallucinated）只记录到 ``extra_domains``，绝不被采纳。
+    5. 同一输入域名出现互斥 source_type（精确或 reconcile 来源）时该域名降级并记录 conflict。
+    6. 仍缺失的输入域名降级为 other，但不影响其他有效项。
+    """
+    # 1. 校验 + 规范化返回条目，按返回域名折叠 source_type 集合。
+    returned: dict[str, set[str]] = {}
+    invalid_items_count = 0
     for raw_item in output.items:
         try:
-            item = _ValidatedDomainSourceTypeLLMItem.model_validate(
-                raw_item.model_dump()
-            )
+            item = _ValidatedDomainSourceTypeLLMItem.model_validate(raw_item.model_dump())
         except ValidationError:
+            invalid_items_count += 1
             continue
-        domain = normalize_domain(item.domain)
-        if domain is None or domain not in input_domains:
-            return {}, set(input_domains)
-        if domain in seen:
-            invalid_domains.add(domain)
-            valid.pop(domain, None)
+        normalized = normalize_domain(item.domain)
+        if normalized is None:
+            invalid_items_count += 1
             continue
-        seen.add(domain)
-        valid[domain] = item.source_type
-    missing = input_domains - set(valid) - invalid_domains
-    invalid_domains.update(missing)
-    return valid, invalid_domains
+        returned.setdefault(normalized, set()).add(item.source_type)
+
+    exact_types: dict[str, set[str]] = {}
+    parent_types: dict[str, set[str]] = {}
+    parent_origins: dict[str, set[str]] = {}
+    extra_domains: set[str] = set()
+
+    # 2. 将每个返回域名归类为精确匹配 / 父域名 reconcile / hallucinated extra。
+    for returned_domain, source_types in returned.items():
+        matched = False
+        if returned_domain in input_domains:
+            exact_types.setdefault(returned_domain, set()).update(source_types)
+            matched = True
+        # 父域名 reconcile 收紧为：仅一跳直接子域，且父域名不得是公共后缀（com.cn / co.uk 等）。
+        if not _is_public_suffix_parent(returned_domain):
+            subdomains = [
+                domain
+                for domain in input_domains
+                if domain != returned_domain and _is_one_hop_parent(domain, returned_domain)
+            ]
+            for subdomain in subdomains:
+                parent_types.setdefault(subdomain, set()).update(source_types)
+                parent_origins.setdefault(subdomain, set()).add(returned_domain)
+                matched = True
+        if not matched:
+            extra_domains.add(returned_domain)
+
+    classified: dict[str, str] = {}
+    conflict_domains: set[str] = set()
+    reconciled_inputs: set[str] = set()
+
+    # 3. 精确匹配优先于父域名 reconcile；同域名多 source_type 视为冲突并降级。
+    for input_domain in input_domains:
+        exact = exact_types.get(input_domain)
+        if exact:
+            if len(exact) == 1:
+                classified[input_domain] = next(iter(exact))
+            else:
+                conflict_domains.add(input_domain)
+            continue
+        parent = parent_types.get(input_domain)
+        if parent:
+            reconciled_inputs.add(input_domain)
+            if len(parent) == 1:
+                classified[input_domain] = next(iter(parent))
+            else:
+                conflict_domains.add(input_domain)
+
+    for conflict in conflict_domains:
+        classified.pop(conflict, None)
+
+    covered = set(classified)
+    missing_domains = input_domains - covered - conflict_domains
+    failed = frozenset(conflict_domains | missing_domains)
+    reconciled_via_parent = [
+        domain for domain in reconciled_inputs if domain in classified
+    ]
+    # 审计映射：记录每个被父域名 reconcile 挽救的输入域名及其来源父域名（多个则按字典序合并）。
+    reconciled_mappings = {
+        domain: ",".join(sorted(parent_origins.get(domain, set())))
+        for domain in reconciled_via_parent
+    }
+
+    return _ReconcileResult(
+        classified=classified,
+        failed=failed,
+        missing_domains=frozenset(missing_domains),
+        extra_domains=frozenset(extra_domains),
+        conflict_domains=frozenset(conflict_domains),
+        invalid_items_count=invalid_items_count,
+        repaired_or_reconciled_count=len(reconciled_via_parent),
+        reconciled_mappings=reconciled_mappings,
+    )
+
+
+def _batch_diagnostics(
+    *,
+    batch_index: int,
+    input_domains: set[str],
+    classified: dict[str, str],
+    result: _ReconcileResult | None,
+) -> dict[str, Any]:
+    """构造单批诊断 dict；技术失败批次传入 result=None。"""
+    if result is None:
+        missing = tuple(sorted(input_domains))
+        return {
+            "batch_index": batch_index,
+            "input_count": len(input_domains),
+            "accepted_count": 0,
+            "repaired_or_reconciled_count": 0,
+            "invalid_items_count": 0,
+            "missing_domains": missing,
+            "extra_domains": (),
+            "conflict_domains": (),
+            "reconciled_mappings": {},
+            "technical_failure": True,
+        }
+    return {
+        "batch_index": batch_index,
+        "input_count": len(input_domains),
+        "accepted_count": len(classified),
+        "repaired_or_reconciled_count": result.repaired_or_reconciled_count,
+        "invalid_items_count": result.invalid_items_count,
+        "missing_domains": tuple(sorted(result.missing_domains)),
+        "extra_domains": tuple(sorted(result.extra_domains)),
+        "conflict_domains": tuple(sorted(result.conflict_domains)),
+        "reconciled_mappings": dict(result.reconciled_mappings),
+        "technical_failure": False,
+    }
 
 
 async def _classify_unknown_domains_with_llm(
@@ -333,10 +509,11 @@ async def _classify_unknown_domains_with_llm(
     run_id: int,
     max_batch_domains: int,
     max_batch_chars: int,
-) -> tuple[dict[str, str], set[str], int, str | None]:
+) -> tuple[dict[str, str], set[str], int, str | None, list[dict[str, Any]]]:
     classified: dict[str, str] = {}
     failed: set[str] = set()
     model_name: str | None = None
+    batch_diagnostics: list[dict[str, Any]] = []
     batches = _split_batches(
         samples,
         max_batch_domains=max_batch_domains,
@@ -357,20 +534,45 @@ async def _classify_unknown_domains_with_llm(
             request_id=f"run-{run_id}-source-domain-classifier-{batch_index}",
             extra_body={"enable_thinking": False},
         )
+        recon: _ReconcileResult | None = None
         try:
             result = await llm_client.generate_structured(request)
         except Exception:
             failed.update(input_domains)
+            batch_diagnostics.append(
+                _batch_diagnostics(
+                    batch_index=batch_index,
+                    input_domains=input_domains,
+                    classified={},
+                    result=None,
+                )
+            )
             continue
         if isinstance(result, AgentLLMFailure):
             failed.update(input_domains)
+            batch_diagnostics.append(
+                _batch_diagnostics(
+                    batch_index=batch_index,
+                    input_domains=input_domains,
+                    classified={},
+                    result=None,
+                )
+            )
             continue
         if isinstance(result, AgentLLMResult):
             model_name = result.model
-            valid, invalid = _validate_llm_items(result.parsed, input_domains)
-            classified.update(valid)
-            failed.update(invalid)
-    return classified, failed, len(batches), model_name
+            recon = _reconcile_llm_items(result.parsed, input_domains)
+            classified.update(recon.classified)
+            failed.update(recon.failed)
+            batch_diagnostics.append(
+                _batch_diagnostics(
+                    batch_index=batch_index,
+                    input_domains=input_domains,
+                    classified=recon.classified,
+                    result=recon,
+                )
+            )
+    return classified, failed, len(batches), model_name, batch_diagnostics
 
 
 def _upsert_cache(
@@ -485,6 +687,35 @@ def _backfill_current_run(
         )
 
 
+def _build_classifier_error_message(summary: DomainSourceTypeSummary) -> str | None:
+    """构造可判断价值的降级摘要，而非仅一句 degraded 计数。"""
+    if not summary.has_degradation:
+        return None
+    parts: list[str] = [f"degraded={summary.degraded_count}"]
+    if summary.llm_classified_count:
+        parts.append(f"accepted={summary.llm_classified_count}")
+    missing_total = sum(
+        len(batch.get("missing_domains", ())) for batch in summary.llm_batch_diagnostics
+    )
+    extra_total = sum(
+        len(batch.get("extra_domains", ())) for batch in summary.llm_batch_diagnostics
+    )
+    conflict_total = sum(
+        len(batch.get("conflict_domains", ())) for batch in summary.llm_batch_diagnostics
+    )
+    if missing_total:
+        parts.append(f"missing={missing_total}")
+    if summary.invalid_items_count:
+        parts.append(f"invalid_items={summary.invalid_items_count}")
+    if extra_total:
+        parts.append(f"extra={extra_total}")
+    if conflict_total:
+        parts.append(f"conflict={conflict_total}")
+    if summary.repaired_or_reconciled_count:
+        parts.append(f"repaired={summary.repaired_or_reconciled_count}")
+    return f"source_domain_classifier " + ", ".join(parts)
+
+
 def _upsert_classifier_execution(
     db: Session,
     summary: DomainSourceTypeSummary,
@@ -502,11 +733,7 @@ def _upsert_classifier_execution(
         )
     ).scalar_one_or_none()
     status = "failed" if summary.has_degradation else "success"
-    error_message = (
-        f"{summary.degraded_count} domains degraded to other"
-        if summary.has_degradation
-        else None
-    )
+    error_message = _build_classifier_error_message(summary)
     payload = {
         "run_id": summary.run_id,
         "platform_code": None,
@@ -582,7 +809,7 @@ def classify_run_source_types(
         sample for domain, sample in samples.items() if domain not in classifications
     ]
     if unknown_samples:
-        llm_classified, failed_domains, llm_calls, model_name = asyncio.run(
+        llm_classified, failed_domains, llm_calls, model_name, batch_diagnostics = asyncio.run(
             _classify_unknown_domains_with_llm(
                 llm_client,
                 unknown_samples,
@@ -596,6 +823,7 @@ def classify_run_source_types(
         failed_domains = set()
         llm_calls = 0
         model_name = None
+        batch_diagnostics = []
 
     for domain, source_type in llm_classified.items():
         classifications[domain] = source_type
@@ -611,6 +839,12 @@ def classify_run_source_types(
             for platform in samples.get(domain, _DomainSample(domain, set(), Counter(), [])).platform_codes
         }
     )
+    invalid_items_count = sum(
+        batch.get("invalid_items_count", 0) for batch in batch_diagnostics
+    )
+    repaired_or_reconciled_count = sum(
+        batch.get("repaired_or_reconciled_count", 0) for batch in batch_diagnostics
+    )
     summary = DomainSourceTypeSummary(
         run_id=run_id,
         unique_domain_count=len(domains),
@@ -625,6 +859,9 @@ def classify_run_source_types(
         model_name=model_name,
         degraded_domains=tuple(sorted(failed_domains)),
         affected_platform_codes=tuple(affected_platforms),
+        invalid_items_count=invalid_items_count,
+        repaired_or_reconciled_count=repaired_or_reconciled_count,
+        llm_batch_diagnostics=tuple(batch_diagnostics),
     )
     _upsert_cache(db, cache_rows, now=finished_at)
     _backfill_current_run(db, run_id, classifications)
