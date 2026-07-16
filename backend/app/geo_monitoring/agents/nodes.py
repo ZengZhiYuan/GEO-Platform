@@ -216,6 +216,13 @@ def load_run_data(state: AnalysisState, *, db: Session) -> AnalysisState:
         "platform_failures": {},
         "execution_records": [],
     }
+    if state.get("source_classifier_summary"):
+        next_state["source_classifier_summary"] = state["source_classifier_summary"]
+    failed_platforms = set(state.get("source_classifier_failed_platforms") or [])
+    for platform_code in failed_platforms:
+        next_state["platform_failures"].setdefault(platform_code, []).append(
+            "source_domain_classifier"
+        )
 
     if not valid_answers:
         next_state["analysis_status"] = "skipped"
@@ -314,7 +321,12 @@ def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> 
             answer.answer_id: answer for answer in answers
         }
         classifications: dict[str, dict[str, Any]] = {}
-        platform_failures: dict[str, list[str]] = {}
+        # 合并上游已记录的失败（如 load_run_data 写入的 source_domain_classifier 降级），
+        # 避免本节点用空字典覆盖 state，导致仅信源分类失败时最终 Run 误判 completed。
+        platform_failures: dict[str, list[str]] = {
+            platform_code: list(codes)
+            for platform_code, codes in (state.get("platform_failures") or {}).items()
+        }
         execution_records: list[dict[str, Any]] = []
         platform_skip_llm: set[str] = set()
 
@@ -917,7 +929,10 @@ def _site_name_by_domain_for_platform(
     for domain, url, site_name in rows:
         resolved = normalize_domain(domain)
         if not resolved and url:
-            resolved = normalize_domain(urlparse(url.strip()).hostname)
+            try:
+                resolved = normalize_domain(urlparse(url.strip()).hostname)
+            except ValueError:
+                resolved = None
         if not resolved:
             continue
         name = (site_name or "").strip()
@@ -931,11 +946,47 @@ def _site_name_by_domain_for_platform(
     }
 
 
+def _source_type_by_domain_for_platform(
+    db: Session, *, run_id: int, platform_code: str
+) -> dict[str, str | None]:
+    rows = db.execute(
+        select(AnswerCitation.domain, AnswerCitation.url, AnswerCitation.source_type)
+        .join(Answer, Answer.id == AnswerCitation.answer_id)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .where(
+            QueryTask.run_id == run_id,
+            Answer.platform_code == platform_code,
+            AnswerCitation.is_deleted.is_(False),
+            Answer.is_deleted.is_(False),
+            QueryTask.is_deleted.is_(False),
+        )
+    ).all()
+    counts: dict[str, dict[str | None, int]] = {}
+    for domain, url, source_type in rows:
+        resolved = normalize_domain(domain)
+        if not resolved and url:
+            try:
+                resolved = normalize_domain(urlparse(url.strip()).hostname)
+            except ValueError:
+                resolved = None
+        if not resolved:
+            continue
+        counts.setdefault(resolved, {})
+        counts[resolved][source_type] = counts[resolved].get(source_type, 0) + 1
+    return {
+        domain: max(bucket.items(), key=lambda item: item[1])[0]
+        for domain, bucket in counts.items()
+    }
+
+
 # 插入或更新各引用域名的来源统计记录
 def _upsert_source_stats(
     db: Session, *, run_id: int, metrics: PlatformMetricsOutput
 ) -> None:
     name_by_domain = _site_name_by_domain_for_platform(
+        db, run_id=run_id, platform_code=metrics.platform_code
+    )
+    source_type_by_domain = _source_type_by_domain_for_platform(
         db, run_id=run_id, platform_code=metrics.platform_code
     )
     for row in metrics.source_stats:
@@ -952,7 +1003,7 @@ def _upsert_source_stats(
             "platform_code": metrics.platform_code,
             "domain": row.domain,
             "source_name": name_by_domain.get(row.domain, row.domain),
-            "source_type": "web",
+            "source_type": source_type_by_domain.get(row.domain),
             "citation_count": row.citation_count,
             "brand_related_count": row.answer_coverage_count,
             "share_rate": _decimal(row.share_rate),

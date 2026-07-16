@@ -35,29 +35,38 @@ def match_brands_in_text(
     brands: list[Brand],
     aliases_by_brand: dict[int, list[BrandAlias]],
 ) -> list[BrandMatchResult]:
-    """对项目品牌及启用别名执行 exact / contains / context 规则匹配。"""
+    """对项目品牌及启用别名执行 exact / contains / context 规则匹配。
+
+    同一品牌内若不同匹配模式的命中区间相互重叠，``mention_count`` 只计一次：
+    优先保留更长的命中区间，长度相同时按更早出现稳定去重。不同品牌之间互不去重。
+
+    ``first_position`` 取该品牌所有原始命中区间的最早起始位置（不受去重影响），
+    以免短词早于长词的部分重叠场景把首次出现位置推迟、进而扭曲本地排名。
+    """
     normalized = normalize_answer_text(text)
     lowered = normalized.lower()
     results: list[BrandMatchResult] = []
 
     for brand in brands:
         patterns = _brand_patterns(brand, aliases_by_brand.get(brand.id, ()))
-        positions: list[int] = []
         matched_terms: list[str] = []
-        # 汇总各匹配模式命中的位置与术语
+        spans: list[tuple[int, int]] = []
+        # 汇总各匹配模式命中的区间与术语
         for pattern in patterns:
             found = _find_matches(normalized, lowered, pattern)
             if found:
                 matched_terms.append(pattern.term)
-                positions.extend(found)
-        positions.sort()
-        mention_count = len(positions)
+                spans.extend(found)
+        deduped_spans = _dedup_overlapping_spans(spans)
+        mention_count = len(deduped_spans)
+        # first_position 用原始命中最早起始位置，去重只影响 mention_count
+        first_position = min((start for start, _ in spans), default=None)
         results.append(
             BrandMatchResult(
                 brand_id=brand.id,
                 is_mentioned=mention_count > 0,
                 mention_count=mention_count,
-                first_position=positions[0] if positions else None,
+                first_position=first_position,
                 context_json={"matched_terms": matched_terms},
             )
         )
@@ -158,12 +167,12 @@ def _brand_patterns(brand: Brand, aliases: list[BrandAlias]) -> list[_MatchPatte
     return patterns
 
 
-# 按 match_mode 在文本中查找匹配位置
+# 按 match_mode 在文本中查找匹配区间 [start, end)
 def _find_matches(
     normalized: str,
     lowered: str,
     pattern: _MatchPattern,
-) -> list[int]:
+) -> list[tuple[int, int]]:
     term = pattern.term.strip()
     if not term:
         return []
@@ -171,7 +180,7 @@ def _find_matches(
     if pattern.match_mode == "exact":
         # 整词边界精确匹配
         regex = re.compile(rf"(?<!\w){re.escape(term_lower)}(?!\w)", re.IGNORECASE)
-        return [match.start() for match in regex.finditer(normalized)]
+        return [(match.start(), match.end()) for match in regex.finditer(normalized)]
     if pattern.match_mode == "context":
         # 需同时出现上下文关键词
         if term_lower not in lowered:
@@ -180,9 +189,22 @@ def _find_matches(
             keyword.lower() in lowered for keyword in pattern.context_keywords
         ):
             return []
-        return _find_substring_positions(lowered, term_lower)
-    # contains 模式：子串出现即算匹配
-    return _find_substring_positions(lowered, term_lower)
+    # contains / context 命中后均按子串出现位置枚举区间
+    length = len(term_lower)
+    return [(start, start + length) for start in _find_substring_positions(lowered, term_lower)]
+
+
+# 同一品牌内对重叠命中区间去重：优先保留更长区间，长度相同时按更早出现保留
+def _dedup_overlapping_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    # 按长度降序、起始升序排序后贪心选择互不重叠的区间，最后按起始位置升序返回
+    ordered = sorted(spans, key=lambda span: (-(span[1] - span[0]), span[0]))
+    selected: list[tuple[int, int]] = []
+    for start, end in ordered:
+        if any(not (end <= sel_start or start >= sel_end) for sel_start, sel_end in selected):
+            continue
+        selected.append((start, end))
+    selected.sort(key=lambda span: span[0])
+    return selected
 
 
 # 枚举小写文本中 needle 的所有起始位置

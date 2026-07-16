@@ -1,9 +1,11 @@
 """监测项目仓储。"""
 
-from sqlalchemy import func, select
+from datetime import datetime
+
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from app.geo_monitoring.models import MonitorProject, MonitorRun
+from app.geo_monitoring.models import MonitorProject, MonitorRun, MonitorSchedule
 
 
 # 按 ID 查询未删除的监测项目
@@ -75,14 +77,31 @@ def add(db: Session, project: MonitorProject) -> None:
     db.add(project)
 
 
-# 判断项目是否已有监测运行记录
-def has_runs(db: Session, project_id: int) -> bool:
-    return (
-        db.execute(
-            select(MonitorRun.id).where(
-                MonitorRun.project_id == project_id,
-                MonitorRun.is_deleted.is_(False),
-            )
-        ).first()
-        is not None
+# 软删除项目下全部未删除运行（不提交事务）
+def soft_delete_runs_by_project(
+    db: Session, project_id: int, *, deleted_at: datetime
+) -> int:
+    result = db.execute(
+        update(MonitorRun)
+        .where(
+            MonitorRun.project_id == project_id,
+            MonitorRun.is_deleted.is_(False),
+        )
+        .values(is_deleted=True, deleted_at=deleted_at)
     )
+    return int(result.rowcount or 0)
+
+
+# 软删除项目下全部未删除调度并禁用（不提交事务）
+def soft_delete_schedules_by_project(
+    db: Session, project_id: int, *, deleted_at: datetime
+) -> int:
+    result = db.execute(
+        update(MonitorSchedule)
+        .where(
+            MonitorSchedule.project_id == project_id,
+            MonitorSchedule.is_deleted.is_(False),
+        )
+        .values(is_deleted=True, deleted_at=deleted_at, enabled=False)
+    )
+    return int(result.rowcount or 0)

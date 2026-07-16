@@ -6,7 +6,7 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 
 - 当前业务 API 前缀：`/api/geo-monitoring`
 - 兼容业务 API 前缀：`/api/v1/geo-monitoring`
-- 当前 Alembic head：`geo_monitoring_0021`
+- 当前 Alembic head：`geo_monitoring_0023`
 - 默认配置文件：仓库根目录 `.env`
 - 报告默认目录：本地 `./data/reports`，容器内 `/app/backend/data/reports`
 
@@ -173,9 +173,11 @@ geo_monitoring_0001
   -> geo_monitoring_0019
   -> geo_monitoring_0020
   -> geo_monitoring_0021
+  -> geo_monitoring_0022
+  -> geo_monitoring_0023
 ```
 
-空库优先通过 Alembic 初始化到最新版本。`docs/geo-platform_schema.sql` 是 `geo_monitoring_0014` 时点生成的人工建表快照；如使用该 SQL 初始化空库，仍须执行 `alembic upgrade head` 应用 `0015` 至 `0021`。已有数据的库不要重复执行全量建表 SQL。
+空库优先通过 Alembic 初始化到最新版本。`docs/geo-platform_schema.sql` 是 `geo_monitoring_0014` 时点生成的人工建表快照；如使用该 SQL 初始化空库，仍须执行 `alembic upgrade head` 应用 `0015` 至 `0023`。已有数据的库不要重复执行全量建表 SQL。
 
 ### 3. 启动 API
 
@@ -342,6 +344,8 @@ GET /api/geo-monitoring/runs/{run_id}/reports/preview
 
 `docker-compose.yml` 只编排后端 API、Dramatiq worker 和 APScheduler scheduler，不启动 PostgreSQL、Redis、Nacos。生产建议将 Dramatiq worker 拆分为 `worker-collection`、`worker-analysis`、`worker-report` 三个服务；如部署文件尚未拆分，可继续使用 all-in-one `worker` 服务临时过渡。三者连接信息从根目录 `.env` 读取。
 
+**Playwright 本地基础镜像：** 无 Registry 环境必须先在实际 Docker 构建节点准备 `geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1`。该低频基础镜像固化 Playwright、Chromium Headless Shell、系统 Chromium 依赖、中文字体、`gosu` 和 `appuser`；日常业务构建不再访问 Playwright CDN。Jenkins 构建前会检查该镜像，缺失时明确失败，不自动下载或回退。首次构建、仓库外备份、恢复和升级步骤见 [Playwright 本地基础镜像运维手册](./docs/Playwright本地基础镜像运维手册.md)。
+
 **发布前：** 备份数据库和报告目录；确认 `.env` 中 `APP_ENV=prod`、`DRAMATIQ_BROKER=redis`、Agent LLM 与需启用的平台开关已显式配置（未启用的官方平台保持 `*_ENABLED=false`；Nacos 不可用时设 `NACOS_ENABLED=false` 使用本地 `.env` 兜底）。
 
 **发布顺序（固定）：** 构建镜像 → 暂停 worker/scheduler → 执行迁移 → 启动拆分 worker/scheduler，最后切换 API。
@@ -351,7 +355,8 @@ cd /opt/geo-platform
 git pull origin main
 
 docker compose config --quiet
-docker compose build
+docker image inspect "${GEO_PLAYWRIGHT_BASE_IMAGE:-geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1}" >/dev/null
+docker compose build api
 
 docker compose stop worker-collection worker-analysis worker-report scheduler
 docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head
@@ -535,8 +540,6 @@ npm run build
 - 采集生命周期：[docs/采集任务生命周期说明.md](./docs/采集任务生命周期说明.md)
 - 操作手册：[docs/AI应用监测平台操作手册.md](./docs/AI应用监测平台操作手册.md)
 - 线上整改计划：[docs/superpowers/plans/2026-06-30-production-readiness-remediation.md](./docs/superpowers/plans/2026-06-30-production-readiness-remediation.md)
-- 模力指数任务索引：[docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md](./docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md)
-- 模力指数主任务书：[docs/Cursor模力指数API替换Aidso开发任务书.md](./docs/Cursor模力指数API替换Aidso开发任务书.md)
 - 原型/API 映射：[docs/原型功能_API映射整合精简版.md](./docs/原型功能_API映射整合精简版.md)
 - 增量变更记录：[docs/change-notes/_integration-log.md](./docs/change-notes/_integration-log.md)
 - 远程空库建表指南：[docs/PostgreSQL远程建表操作文档_无需部署代码.md](./docs/PostgreSQL远程建表操作文档_无需部署代码.md)

@@ -210,7 +210,7 @@ def test_project_overview_platform_endpoints_match_metadata(client, session_fact
 
     for endpoint in card["platform_endpoints"]:
         expected = metadata_by_code[endpoint["platform_code"]]
-        assert endpoint["platform_name"] == expected["platform_name"]
+        assert endpoint["platform_name"] == expected["base_platform_label"]
         assert endpoint["base_platform"] == expected["base_platform"]
         assert endpoint["endpoint_type"] == expected["endpoint_type"]
         assert endpoint["endpoint_label"] == expected["endpoint_label"]
@@ -458,8 +458,8 @@ def test_delete_check_reports_related_counts(client, session_factory):
     assert data["run_count"] == 1
     assert data["report_count"] == 1
     assert data["schedule_count"] == 1
-    assert data["can_delete"] is False
-    assert data["blocking_reasons"] == ["项目已有 1 次监测运行"]
+    assert data["can_delete"] is True
+    assert data["blocking_reasons"] == []
 
 
 def test_delete_check_schedule_only_project_can_still_delete(client, session_factory):

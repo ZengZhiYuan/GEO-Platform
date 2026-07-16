@@ -179,7 +179,7 @@ def test_molizhishu_reuses_existing_task_and_subtask_without_resubmitting():
             "title": "引用标题",
             "snippet": "摘要",
             "quoted_text": "摘要",
-            "source_type": "web",
+            "source_type": None,
             "site_name": "Example",
             "icon_url": None,
         }
@@ -205,7 +205,7 @@ def test_molizhishu_completed_returns_answer_and_citations():
 
 
 @respx.mock
-def test_molizhishu_uses_reference_list_when_citation_list_empty():
+def test_molizhishu_does_not_use_reference_list_when_citation_list_empty():
     respx.post(f"{BASE_URL}/task/batch/shared").mock(
         return_value=httpx.Response(200, json=_submit_payload())
     )
@@ -235,15 +235,13 @@ def test_molizhishu_uses_reference_list_when_citation_list_empty():
 
     answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
 
-    assert answer.citations == [
+    assert answer.citations == []
+    assert answer.raw_response["result"]["data"]["referenceList"] == [
         {
             "url": "https://example.com/ref",
             "title": "参考标题",
-            "snippet": "参考摘要",
-            "quoted_text": "参考摘要",
-            "source_type": "web",
-            "site_name": "RefSite",
-            "icon_url": None,
+            "summary": "参考摘要",
+            "site": "RefSite",
         }
     ]
 
@@ -436,98 +434,6 @@ def test_molizhishu_invalid_sentiment_not_mapped_but_raw_retained():
     assert answer.raw_response["result"]["data"]["sentiment"] == "unknown"
 
 
-@pytest.mark.parametrize(
-    "icon_field,icon_value,expected_url",
-    [
-        ("url", "https://cdn.example.com/ref-icon.png", "https://cdn.example.com/ref-icon.png"),
-        ("src", "https://cdn.example.com/ref-icon-src.png", "https://cdn.example.com/ref-icon-src.png"),
-        ("href", "https://cdn.example.com/ref-icon-href.png", "https://cdn.example.com/ref-icon-href.png"),
-        ("raw", "https://cdn.example.com/ref-icon-raw.png", "https://cdn.example.com/ref-icon-raw.png"),
-    ],
-)
-@respx.mock
-def test_molizhishu_reference_list_icon_object_maps_to_icon_url(
-    icon_field: str, icon_value: str, expected_url: str
-):
-    respx.post(f"{BASE_URL}/task/batch/shared").mock(
-        return_value=httpx.Response(200, json=_submit_payload())
-    )
-    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "success": True,
-                "code": 200,
-                "message": "ok",
-                "data": {
-                    "status": "completed",
-                    "answerContent": "有引用",
-                    "citationList": [],
-                    "referenceList": [
-                        {
-                            "url": "https://example.com/ref",
-                            "title": "参考标题",
-                            "summary": "参考摘要",
-                            "site": "RefSite",
-                            "icon": {icon_field: icon_value, "debug": "leak"},
-                        }
-                    ],
-                },
-            },
-        )
-    )
-
-    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
-
-    assert answer.citations == [
-        {
-            "url": "https://example.com/ref",
-            "title": "参考标题",
-            "snippet": "参考摘要",
-            "quoted_text": "参考摘要",
-            "source_type": "web",
-            "site_name": "RefSite",
-            "icon_url": expected_url,
-        }
-    ]
-
-
-@respx.mock
-def test_molizhishu_reference_list_unrecognized_icon_ignored():
-    respx.post(f"{BASE_URL}/task/batch/shared").mock(
-        return_value=httpx.Response(200, json=_submit_payload())
-    )
-    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "success": True,
-                "code": 200,
-                "message": "ok",
-                "data": {
-                    "status": "completed",
-                    "answerContent": "有引用",
-                    "citationList": [],
-                    "referenceList": [
-                        {
-                            "url": "https://example.com/ref",
-                            "title": "参考标题",
-                            "summary": "参考摘要",
-                            "site": "RefSite",
-                            "icon": 12345,
-                        }
-                    ],
-                },
-            },
-        )
-    )
-
-    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
-
-    assert answer.citations[0]["site_name"] == "RefSite"
-    assert answer.citations[0]["icon_url"] is None
-
-
 @respx.mock
 def test_molizhishu_http_200_business_failure_is_rejected():
     respx.post(f"{BASE_URL}/task/batch/shared").mock(
@@ -705,55 +611,8 @@ def test_molizhishu_prefers_citation_list_and_preserves_provider_index_and_summa
             "title": "正文引用",
             "snippet": "正文引用摘要",
             "quoted_text": "正文引用摘要",
-            "source_type": "web",
+            "source_type": None,
             "site_name": "CitationSite",
-            "icon_url": None,
-        }
-    ]
-
-
-@respx.mock
-def test_molizhishu_reference_list_preserves_provider_index_and_summary():
-    """citationList 为空时回退 referenceList，仍保留上游 index 与 summary。"""
-    respx.post(f"{BASE_URL}/task/batch/shared").mock(
-        return_value=httpx.Response(200, json=_submit_payload())
-    )
-    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "success": True,
-                "code": 200,
-                "message": "ok",
-                "data": {
-                    "status": "completed",
-                    "answerContent": "正文[citation:7]",
-                    "citationList": [],
-                    "referenceList": [
-                        {
-                            "index": 7,
-                            "url": "https://example.com/reference",
-                            "title": "参考来源",
-                            "summary": "参考来源摘要",
-                            "site": "ReferenceSite",
-                        }
-                    ],
-                },
-            },
-        )
-    )
-
-    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
-
-    assert answer.citations == [
-        {
-            "citation_no": 7,
-            "url": "https://example.com/reference",
-            "title": "参考来源",
-            "snippet": "参考来源摘要",
-            "quoted_text": "参考来源摘要",
-            "source_type": "web",
-            "site_name": "ReferenceSite",
             "icon_url": None,
         }
     ]
@@ -1246,3 +1105,104 @@ def test_query_populates_provider_ranking_from_result():
     assert answer.provider_ranking is not None
     assert answer.provider_ranking.mention_position == 1
     assert [entry.rank for entry in answer.provider_ranking.all_rankings] == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# 提交任务附带项目业务上下文（competitors / monitorKeywords /
+# monitorKeywordAliases），非 batch 单任务提交与 batch 提交保持一致。
+# ---------------------------------------------------------------------------
+
+
+def _submit_context_metadata() -> dict:
+    from app.geo_monitoring.adapters.molizhishu import (
+        MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY,
+    )
+
+    return {
+        "provider_mode": "search",
+        "provider_screenshot": 0,
+        MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY: {
+            "monitorKeywords": "目标品牌",
+            "monitorKeywordAliases": ["目标别名"],
+            "competitors": [
+                {"name": "竞品A", "aliases": ["竞品A别名"]},
+                {"name": "竞品B"},
+            ],
+        },
+    }
+
+
+@respx.mock
+def test_molizhishu_submit_payload_includes_project_context():
+    submit_route = respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+
+    with pytest.raises(MolizhishuPendingError):
+        asyncio.run(
+            _adapter().query(_query(_submit_context_metadata()), credential=_credential())
+        )
+
+    payload = json.loads(submit_route.calls.last.request.content.decode("utf-8"))
+    assert payload["prompts"] == ["100w汽车推荐"]
+    assert payload["platforms"] == [
+        {"platform": "doubao", "mode": "search", "screenshot": 0}
+    ]
+    assert payload["monitorKeywords"] == "目标品牌"
+    assert payload["monitorKeywordAliases"] == ["目标别名"]
+    assert payload["competitors"] == [
+        {"name": "竞品A", "aliases": ["竞品A别名"]},
+        {"name": "竞品B"},
+    ]
+
+
+@respx.mock
+def test_molizhishu_submit_payload_omits_context_fields_when_empty():
+    from app.geo_monitoring.adapters.molizhishu import (
+        MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY,
+    )
+
+    submit_route = respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "processing"},
+            },
+        )
+    )
+
+    metadata = {
+        "provider_mode": "search",
+        "provider_screenshot": 0,
+        # 无监控词：即便带竞品也不下发任何业务字段（competitors 依赖 monitorKeywords）
+        MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY: {
+            "monitorKeywords": "",
+            "monitorKeywordAliases": ["别名"],
+            "competitors": [{"name": "竞品A"}],
+        },
+    }
+    with pytest.raises(MolizhishuPendingError):
+        asyncio.run(_adapter().query(_query(metadata), credential=_credential()))
+
+    payload = json.loads(submit_route.calls.last.request.content.decode("utf-8"))
+    assert payload == {
+        "prompts": ["100w汽车推荐"],
+        "platforms": [{"platform": "doubao", "mode": "search", "screenshot": 0}],
+    }

@@ -26,8 +26,7 @@ x-backend-build: &backend-build
   context: .
   dockerfile: Dockerfile
   args:
-    APT_MIRROR: "${APT_MIRROR:-https://mirrors.aliyun.com/debian}"
-    APT_SECURITY_MIRROR: "${APT_SECURITY_MIRROR:-https://mirrors.aliyun.com/debian-security}"
+    GEO_PLAYWRIGHT_BASE_IMAGE: "${GEO_PLAYWRIGHT_BASE_IMAGE:-geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1}"
     PIP_INDEX_URL: "${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple}"
     PIP_TRUSTED_HOST: "${PIP_TRUSTED_HOST:-mirrors.aliyun.com}"
 

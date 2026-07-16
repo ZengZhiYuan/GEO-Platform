@@ -28,6 +28,8 @@ class AnalysisState(TypedDict, total=False):
     classifications: dict[str, dict[str, Any]]
     platform_insights: dict[str, dict[str, Any]]
     platform_failures: dict[str, list[str]]
+    source_classifier_summary: dict[str, Any]
+    source_classifier_failed_platforms: list[str]
     execution_records: list[dict[str, Any]]
     analysis_status: str
     skip_reason: str | None

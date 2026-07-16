@@ -687,10 +687,22 @@ def run_analysis(
 ) -> dict[str, Any]:
     """执行 LangGraph 分析流程并返回运行分析状态。"""
     from app.geo_monitoring.agents.graph import build_analysis_graph
+    from app.geo_monitoring.services.domain_source_types import classify_run_source_types
 
     client = llm_client or create_agent_llm_client(build_agent_llm_config(settings))
+    source_classifier_summary = classify_run_source_types(
+        db,
+        run_id,
+        llm_client=client,
+    )
     graph = build_analysis_graph(db=db, llm_client=client)
-    initial_state = {"run_id": run_id}
+    initial_state = {
+        "run_id": run_id,
+        "source_classifier_summary": source_classifier_summary.to_dict(),
+        "source_classifier_failed_platforms": list(
+            source_classifier_summary.affected_platform_codes
+        ),
+    }
     # 调用 LangGraph 图完成指标计算与 Agent 编排
     final_state = graph.invoke(initial_state)
 

@@ -75,6 +75,19 @@ def find_duplicate_name(
     ).scalar_one_or_none()
 
 
+# 查找项目内同名的软删品牌，用于复活复用，避免唯一约束冲突
+def find_soft_deleted_by_name(
+    db: Session, project_id: int, brand_name: str
+) -> Brand | None:
+    return db.execute(
+        select(Brand).where(
+            Brand.project_id == project_id,
+            Brand.brand_name == brand_name,
+            Brand.is_deleted.is_(True),
+        )
+    ).scalar_one_or_none()
+
+
 # 将品牌实体加入当前会话
 def add(db: Session, brand: Brand) -> None:
     db.add(brand)

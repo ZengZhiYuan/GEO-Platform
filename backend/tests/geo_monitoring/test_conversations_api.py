@@ -13,6 +13,7 @@ from app.geo_monitoring.models import (
     Answer,
     AnswerBrandResult,
     AnswerCitation,
+    AnswerProviderBrandRanking,
     AnswerReasoning,
     Brand,
     MonitorProject,
@@ -810,3 +811,420 @@ def test_conversation_question_answers_db_pagination(client, conversation_run):
     assert body["code"] == 0
     assert body["data"]["total"] == 2
     assert len(body["data"]["items"]) == 1
+
+
+def test_conversation_answer_brand_results_molizhishu_rank(client, session_factory):
+    """molizhishu run：brand_results 暴露 provider effective_rank 与冲突信息。"""
+    with session_factory() as db:
+        project = MonitorProject(project_name="会话排名-模力", status="active")
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        competitor = Brand(
+            project_id=project.id,
+            brand_name="竞品A",
+            brand_type="competitor",
+            status="active",
+        )
+        db.add_all([target, competitor])
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="rank-m",
+            prompt_text="哪个品牌更好？",
+            prompt_type="generic",
+        )
+        db.add(prompt)
+        db.flush()
+        platform_code = "molizhishu_doubao_web"
+        existing = (
+            db.query(AIPlatform).filter(AIPlatform.platform_code == platform_code).one_or_none()
+        )
+        if existing is None:
+            db.add(
+                AIPlatform(
+                    platform_code=platform_code,
+                    platform_name="豆包",
+                    model_name="molizhishu:doubao",
+                    adapter_type="molizhishu",
+                    enabled=True,
+                )
+            )
+        run = MonitorRun(
+            run_no="RUN-CONV-RANK-M",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="molizhishu",
+            platform_codes=[platform_code],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run)
+        db.flush()
+        now = datetime.now(timezone.utc)
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code=platform_code,
+            idempotency_key=f"conv-rank-m-{run.id}",
+            status="success",
+            completed_at=now,
+            finished_at=now,
+        )
+        db.add(task)
+        db.flush()
+        answer = Answer(
+            task_id=task.id,
+            platform_code=platform_code,
+            prompt_id=prompt.id,
+            raw_text="推荐目标品牌，其次竞品A。",
+            normalized_text="推荐目标品牌，其次竞品A。",
+            model_name="molizhishu:doubao",
+            collected_at=now,
+        )
+        db.add(answer)
+        db.flush()
+        db.add_all(
+            [
+                AnswerBrandResult(
+                    answer_id=answer.id,
+                    brand_id=target.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=0,
+                    sentiment="positive",
+                ),
+                AnswerBrandResult(
+                    answer_id=answer.id,
+                    brand_id=competitor.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=10,
+                    sentiment="neutral",
+                ),
+                AnswerProviderBrandRanking(
+                    answer_id=answer.id,
+                    provider_name="molizhishu",
+                    brand_id=target.id,
+                    provider_brand_name="目标品牌",
+                    normalized_brand_name="目标品牌",
+                    is_target=True,
+                    in_all_rankings=True,
+                    all_rank=2,
+                    effective_rank=2,
+                    effective_rank_source="all_rankings",
+                    rank_conflict=True,
+                ),
+                AnswerProviderBrandRanking(
+                    answer_id=answer.id,
+                    provider_name="molizhishu",
+                    brand_id=competitor.id,
+                    provider_brand_name="竞品A",
+                    normalized_brand_name="竞品a",
+                    is_target=False,
+                    in_all_rankings=True,
+                    all_rank=5,
+                    effective_rank=5,
+                    effective_rank_source="competitor_rankings",
+                    rank_conflict=False,
+                ),
+            ]
+        )
+        db.commit()
+        project_id = project.id
+        prompt_id = prompt.id
+        run_id = run.id
+        target_brand_id = target.id
+        competitor_brand_id = competitor.id
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/{prompt_id}/answers",
+        params={"run_id": run_id},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    item = body["data"]["items"][0]
+    by_brand = {row["brand_id"]: row for row in item["brand_results"]}
+
+    target_row = by_brand[target_brand_id]
+    assert target_row["rank"] == 2
+    assert target_row["rank_source"] == "molizhishu"
+    assert target_row["rank_source_detail"] == "all_rankings"
+    assert target_row["rank_conflict"] is True
+    assert target_row["brand_name"] == "目标品牌"
+    assert target_row["is_mentioned"] is True
+
+    competitor_row = by_brand[competitor_brand_id]
+    assert competitor_row["rank"] == 5
+    assert competitor_row["rank_source"] == "molizhishu"
+    assert competitor_row["rank_source_detail"] == "competitor_rankings"
+    assert competitor_row["rank_conflict"] is False
+
+
+def test_conversation_answer_brand_results_local_rank_by_first_position(
+    client, session_factory
+):
+    """非 molizhishu：按 first_position 升序返回 local 相对排名。"""
+    with session_factory() as db:
+        project = MonitorProject(project_name="会话排名-本地", status="active")
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        competitor = Brand(
+            project_id=project.id,
+            brand_name="竞品B",
+            brand_type="competitor",
+            status="active",
+        )
+        db.add_all([target, competitor])
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="rank-l",
+            prompt_text="本地排名问题",
+            prompt_type="generic",
+        )
+        db.add(prompt)
+        db.flush()
+        db.add(
+            AIPlatform(
+                platform_code="qwen",
+                platform_name="qwen",
+                model_name="qwen-model",
+                enabled=True,
+            )
+        )
+        run = MonitorRun(
+            run_no="RUN-CONV-RANK-L",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="official",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run)
+        db.flush()
+        now = datetime.now(timezone.utc)
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="qwen",
+            idempotency_key=f"conv-rank-l-{run.id}",
+            status="success",
+            completed_at=now,
+            finished_at=now,
+        )
+        db.add(task)
+        db.flush()
+        answer = Answer(
+            task_id=task.id,
+            platform_code="qwen",
+            prompt_id=prompt.id,
+            raw_text="先提竞品B，再提目标品牌。",
+            normalized_text="先提竞品B，再提目标品牌。",
+            model_name="qwen-model",
+            collected_at=now,
+        )
+        db.add(answer)
+        db.flush()
+        db.add_all(
+            [
+                AnswerBrandResult(
+                    answer_id=answer.id,
+                    brand_id=competitor.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=2,
+                    sentiment="neutral",
+                ),
+                AnswerBrandResult(
+                    answer_id=answer.id,
+                    brand_id=target.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=12,
+                    sentiment="positive",
+                ),
+            ]
+        )
+        db.commit()
+        project_id = project.id
+        prompt_id = prompt.id
+        run_id = run.id
+        target_brand_id = target.id
+        competitor_brand_id = competitor.id
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/{prompt_id}/answers",
+        params={"run_id": run_id},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    by_brand = {
+        row["brand_id"]: row for row in body["data"]["items"][0]["brand_results"]
+    }
+
+    competitor_row = by_brand[competitor_brand_id]
+    assert competitor_row["rank"] == 1
+    assert competitor_row["rank_source"] == "local"
+    assert competitor_row["rank_source_detail"] == "first_position"
+    assert competitor_row["rank_conflict"] is None
+
+    target_row = by_brand[target_brand_id]
+    assert target_row["rank"] == 2
+    assert target_row["rank_source"] == "local"
+    assert target_row["rank_source_detail"] == "first_position"
+    assert target_row["rank_conflict"] is None
+
+
+def test_conversation_answer_brand_results_rank_null_when_unavailable(
+    client, session_factory
+):
+    """未命中 provider 排名或 first_position 为空时，rank 为 null，不影响既有字段。"""
+    with session_factory() as db:
+        project = MonitorProject(project_name="会话排名-空", status="active")
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        competitor = Brand(
+            project_id=project.id,
+            brand_name="竞品C",
+            brand_type="competitor",
+            status="active",
+        )
+        db.add_all([target, competitor])
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="rank-n",
+            prompt_text="无排名问题",
+            prompt_type="generic",
+        )
+        db.add(prompt)
+        db.flush()
+        db.add(
+            AIPlatform(
+                platform_code="deepseek",
+                platform_name="deepseek",
+                model_name="deepseek-model",
+                enabled=True,
+            )
+        )
+        run = MonitorRun(
+            run_no="RUN-CONV-RANK-N",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="official",
+            platform_codes=["deepseek"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run)
+        db.flush()
+        now = datetime.now(timezone.utc)
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="deepseek",
+            idempotency_key=f"conv-rank-n-{run.id}",
+            status="success",
+            completed_at=now,
+            finished_at=now,
+        )
+        db.add(task)
+        db.flush()
+        answer = Answer(
+            task_id=task.id,
+            platform_code="deepseek",
+            prompt_id=prompt.id,
+            raw_text="提到目标品牌但无位置。",
+            normalized_text="提到目标品牌但无位置。",
+            model_name="deepseek-model",
+            collected_at=now,
+        )
+        db.add(answer)
+        db.flush()
+        db.add(
+            AnswerBrandResult(
+                answer_id=answer.id,
+                brand_id=target.id,
+                is_mentioned=True,
+                mention_count=1,
+                first_position=None,
+                sentiment="neutral",
+            )
+        )
+        db.commit()
+        project_id = project.id
+        prompt_id = prompt.id
+        run_id = run.id
+        target_brand_id = target.id
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/{prompt_id}/answers",
+        params={"run_id": run_id},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    rows = body["data"]["items"][0]["brand_results"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["brand_id"] == target_brand_id
+    assert row["brand_name"] == "目标品牌"
+    assert row["is_mentioned"] is True
+    assert row["mention_count"] == 1
+    assert row["first_position"] is None
+    assert row["sentiment"] == "neutral"
+    assert row["rank"] is None
+    assert row["rank_source"] is None
+    assert row["rank_source_detail"] is None
+    assert row["rank_conflict"] is None

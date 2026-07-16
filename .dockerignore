@@ -21,6 +21,7 @@ frontend/dist
 frontend/build
 
 data/
+image-backups/
 docs/
 scripts/
 .pytest-tmp
@@ -28,3 +29,5 @@ pytest-tmp
 
 .env
 *.log
+*.tar
+*.tar.gz

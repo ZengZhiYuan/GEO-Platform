@@ -37,7 +37,7 @@ _BASE_PLATFORM_LABELS = {
     "wenxin": "文心一言",
     "qianwen": "通义千问",
     "quark": "夸克 AI",
-    "baiduai": "百度 AI+",
+    "baiduai": "百度文心",
     "weibo_zhisou": "微博智搜",
     "wenxinyiyan": "文心一言",
 }
@@ -81,46 +81,46 @@ _PROMPT_TYPES = (
 )
 
 _SOURCE_TYPE_ITEMS = (
-    {"code": "official_site", "label": "官网/官方"},
-    {"code": "industry_vertical", "label": "独立站/行业垂直"},
-    {"code": "authority_media", "label": "官媒/权威媒体"},
-    {"code": "social_forum", "label": "社交/论坛"},
-    {"code": "video_platform", "label": "视频平台"},
-    {"code": "ecommerce_ota", "label": "电商平台/OTA"},
-    {"code": "encyclopedia", "label": "百科/知识库"},
+    {"code": "ota_travel", "label": "OTA/旅行平台"},
+    {"code": "government_official", "label": "政府/权威机构官网"},
+    {"code": "enterprise_official", "label": "企业/景区官网"},
+    {"code": "news_media", "label": "新闻/行业媒体"},
+    {"code": "content_social", "label": "内容社区/社交媒体"},
+    {"code": "local_life", "label": "本地生活/消费决策"},
+    {"code": "encyclopedia_qa", "label": "百科/知识问答"},
     {"code": "other", "label": "其他/未分类"},
 )
 
 _SOURCE_STORAGE_MAPPINGS = (
     {
         "storage_value": "web",
-        "display_code": "industry_vertical",
-        "display_label": "独立站/行业垂直",
+        "display_code": "news_media",
+        "display_label": "新闻/行业媒体",
     },
     {
         "storage_value": "official",
-        "display_code": "official_site",
-        "display_label": "官网/官方",
+        "display_code": "enterprise_official",
+        "display_label": "企业/景区官网",
     },
     {
         "storage_value": "media",
-        "display_code": "authority_media",
-        "display_label": "官媒/权威媒体",
+        "display_code": "news_media",
+        "display_label": "新闻/行业媒体",
     },
     {
         "storage_value": "social",
-        "display_code": "social_forum",
-        "display_label": "社交/论坛",
+        "display_code": "content_social",
+        "display_label": "内容社区/社交媒体",
     },
     {
         "storage_value": "video",
-        "display_code": "video_platform",
-        "display_label": "视频平台",
+        "display_code": "content_social",
+        "display_label": "内容社区/社交媒体",
     },
     {
         "storage_value": "ecommerce",
-        "display_code": "ecommerce_ota",
-        "display_label": "电商平台/OTA",
+        "display_code": "local_life",
+        "display_label": "本地生活/消费决策",
     },
 )
 
@@ -200,7 +200,7 @@ def serialize_platform_endpoint_summary(platform: AIPlatform) -> dict[str, Any]:
     payload = _serialize_endpoint(platform)
     return {
         "platform_code": payload["platform_code"],
-        "platform_name": payload["platform_name"],
+        "platform_name": payload["base_platform_label"],
         "base_platform": payload["base_platform"],
         "endpoint_type": payload["endpoint_type"],
         "endpoint_label": payload["endpoint_label"],

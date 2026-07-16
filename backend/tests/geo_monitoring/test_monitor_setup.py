@@ -245,3 +245,225 @@ def test_monitor_setup_without_competitors(client, project_id, session_factory):
     ).json()
     assert response["code"] == 0
     assert response["data"]["competitors"] == []
+
+
+def _seed_soft_deleted_brand(
+    session_factory, *, project_id, brand_name, brand_type, status=None
+):
+    """直接写入一条软删品牌残留，模拟历史删除未物理清理的场景。
+
+    ``status`` 默认不指定（落库为 model 默认 active）；传入时可模拟历史
+    disabled 品牌被软删后残留的场景。
+    """
+    from sqlalchemy import select
+
+    from app.core.timezone import now_store
+    from app.geo_monitoring.models import Brand
+
+    fields: dict = {
+        "project_id": project_id,
+        "brand_name": brand_name,
+        "brand_type": brand_type,
+        "is_deleted": True,
+        "deleted_at": now_store(),
+    }
+    if status is not None:
+        fields["status"] = status
+    with session_factory() as db:
+        brand = Brand(**fields)
+        db.add(brand)
+        db.commit()
+        db.refresh(brand)
+        brand_id = brand.id
+    return brand_id
+
+
+def _load_brand(session_factory, *, project_id, brand_name):
+    from sqlalchemy import select
+
+    from app.geo_monitoring.models import Brand
+
+    with session_factory() as db:
+        return db.execute(
+            select(Brand).where(
+                Brand.project_id == project_id,
+                Brand.brand_name == brand_name,
+            )
+        ).scalar_one()
+
+
+def test_monitor_setup_resurrects_soft_deleted_competitor(
+    client, project_id, session_factory
+):
+    """软删竞品残留时，同名重建应复活原行并复用 id（回归 500 UniqueViolation）。"""
+    soft_id = _seed_soft_deleted_brand(
+        session_factory,
+        project_id=project_id,
+        brand_name="龙之梦",
+        brand_type="competitor",
+    )
+
+    payload = {
+        "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+        "competitors": [{"brand_name": "龙之梦", "competitor_words": ["龙之梦"]}],
+    }
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json=payload,
+    ).json()
+    assert saved["code"] == 0, saved
+
+    row = _load_brand(session_factory, project_id=project_id, brand_name="龙之梦")
+    assert row.id == soft_id
+    assert row.is_deleted is False
+    assert row.brand_type == "competitor"
+
+
+def test_monitor_setup_resurrects_soft_deleted_target_brand(
+    client, project_id, session_factory
+):
+    """软删目标品牌残留时，重建同名目标应复活原行，不破坏唯一目标约束。"""
+    soft_id = _seed_soft_deleted_brand(
+        session_factory,
+        project_id=project_id,
+        brand_name="宋城演艺",
+        brand_type="target",
+    )
+
+    payload = {
+        "brand": {"brand_name": "宋城演艺", "brand_words": ["宋城"]},
+        "competitors": [],
+    }
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json=payload,
+    ).json()
+    assert saved["code"] == 0, saved
+
+    row = _load_brand(session_factory, project_id=project_id, brand_name="宋城演艺")
+    assert row.id == soft_id
+    assert row.is_deleted is False
+    assert row.brand_type == "target"
+
+
+def test_monitor_setup_resurrects_disabled_target_as_active(
+    client, project_id, session_factory
+):
+    """历史 disabled 软删目标品牌复活后必须为 active，否则不进入模力指数提交上下文。
+
+    load_molizhishu_submit_context 仅读取 active 品牌；若复活后残留 disabled，
+    monitorKeywords 缺失会导致整批业务字段（含竞品）都不下发。
+    """
+    soft_id = _seed_soft_deleted_brand(
+        session_factory,
+        project_id=project_id,
+        brand_name="宋城演艺",
+        brand_type="target",
+        status="disabled",
+    )
+
+    payload = {
+        "brand": {"brand_name": "宋城演艺", "brand_words": ["宋城"]},
+        "competitors": [],
+    }
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json=payload,
+    ).json()
+    assert saved["code"] == 0, saved
+
+    row = _load_brand(session_factory, project_id=project_id, brand_name="宋城演艺")
+    assert row.id == soft_id
+    assert row.is_deleted is False
+    assert row.status == "active"
+
+
+def test_monitor_setup_resurrects_disabled_competitor_as_active(
+    client, project_id, session_factory
+):
+    """历史 disabled 软删竞品复活后必须为 active，才能进入模力指数 competitors 字段。"""
+    soft_id = _seed_soft_deleted_brand(
+        session_factory,
+        project_id=project_id,
+        brand_name="龙之梦",
+        brand_type="competitor",
+        status="disabled",
+    )
+
+    payload = {
+        "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+        "competitors": [{"brand_name": "龙之梦", "competitor_words": ["龙之梦"]}],
+    }
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json=payload,
+    ).json()
+    assert saved["code"] == 0, saved
+
+    row = _load_brand(session_factory, project_id=project_id, brand_name="龙之梦")
+    assert row.id == soft_id
+    assert row.is_deleted is False
+    assert row.status == "active"
+
+
+def test_monitor_setup_still_rejects_competitor_sharing_active_target_name(
+    client, project_id
+):
+    """复活逻辑不得绕过重名护栏：active 目标品牌与新增竞品同名时仍返回 40012。"""
+    setup = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={"brand": {"brand_name": "西湖", "brand_words": ["西湖"]}, "competitors": []},
+    ).json()
+    assert setup["code"] == 0, setup
+
+    resp = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={
+            "brand": {"brand_name": "西湖", "brand_words": ["西湖"]},
+            "competitors": [{"brand_name": "西湖", "competitor_words": ["西湖"]}],
+        },
+    ).json()
+    assert resp["code"] == 40012, resp
+
+
+def test_monitor_setup_rejects_new_target_sharing_active_competitor_name(
+    client, project_id, session_factory
+):
+    """无 active 目标时，新建目标与 active 竞品同名应返回 40012（非 500）。"""
+    from app.geo_monitoring.models import Brand
+
+    with session_factory() as db:
+        db.add(Brand(project_id=project_id, brand_name="耐克", brand_type="competitor"))
+        db.commit()
+
+    resp = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={
+            "brand": {"brand_name": "耐克", "brand_words": ["耐克"]},
+            "competitors": [],
+        },
+    ).json()
+    assert resp["code"] == 40012, resp
+
+
+def test_monitor_setup_rejects_renaming_target_to_active_competitor_name(
+    client, project_id
+):
+    """已有 active 目标时，把目标改名成 active 竞品名应返回 40012（非 500）。"""
+    first = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={
+            "brand": {"brand_name": "某目标", "brand_words": ["某目标"]},
+            "competitors": [{"brand_name": "耐克", "competitor_words": ["耐克"]}],
+        },
+    ).json()
+    assert first["code"] == 0, first
+
+    resp = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={
+            "brand": {"brand_name": "耐克", "brand_words": ["耐克"]},
+            "competitors": [],
+        },
+    ).json()
+    assert resp["code"] == 40012, resp
