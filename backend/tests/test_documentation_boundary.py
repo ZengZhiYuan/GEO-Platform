@@ -7,13 +7,10 @@ APPROVED_DOCS = {
     # 根级核心文档
     "docs/AI应用监测平台操作手册.md",
     "docs/API接口文档.md",
-    "docs/Cursor模力指数API替换Aidso开发任务书.md",
-    "docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md",
     "docs/ER图.md",
     "docs/PostgreSQL远程建表操作文档_无需部署代码.md",
     "docs/Playwright本地基础镜像运维手册.md",
     "docs/geo-platform_schema.sql",
-    "docs/timestamp_without_time_zone_migration.md",
     "docs/代码审核要求.md",
     "docs/原型功能_API映射整合精简版.md",
     "docs/采集任务生命周期说明.md",
@@ -26,6 +23,7 @@ APPROVED_DOCS = {
     "docs/change-notes/M8-answer-provider-extras.md",
     "docs/change-notes/M8-answer-reasoning.md",
     "docs/change-notes/M8-citation-persistence.md",
+    "docs/change-notes/M8-citation-list-only.md",
     "docs/change-notes/P-core-keyword-questions.md",
     "docs/change-notes/P0-2-questions-grouped.md",
     "docs/change-notes/P0-4-source-type-trends.md",
@@ -69,17 +67,9 @@ APPROVED_DOCS = {
     "docs/superpowers/specs/2026-07-10-nacos-config-center-design.md",
     "docs/superpowers/specs/2026-07-11-source-name-from-site-name-design.md",
     "docs/superpowers/specs/2026-07-15-source-url-details-design.md",
+    "docs/superpowers/specs/2026-07-15-website-type-enum-adjustment-design.md",
     "docs/superpowers/specs/2026-07-15-jenkins-tag-ci-context-design.md",
     "docs/superpowers/specs/2026-07-15-playwright-local-base-image-design.md",
-    # worktree 边界文档
-    "docs/worktree-boundaries/geo-agent-analysis.md",
-    "docs/worktree-boundaries/geo-frontend-admin.md",
-    "docs/worktree-boundaries/geo-page-analytics.md",
-    "docs/worktree-boundaries/geo-prod-readiness.md",
-    "docs/worktree-boundaries/geo-project-config.md",
-    "docs/worktree-boundaries/geo-report-export.md",
-    "docs/worktree-boundaries/geo-scheduler-runflow.md",
-    "docs/worktree-boundaries/geo-third-party-collector.md",
 }
 
 REMOVED_LEGACY_DOCS = {
@@ -87,6 +77,8 @@ REMOVED_LEGACY_DOCS = {
     "docs/ClaudeCode结构化HTML预览转PDF报告开发文档.md",
     "docs/ClaudeCode结构化PDF报告模板开发文档.md",
     "docs/ClaudeCode项目默认调度计划与执行日志开发文档.md",
+    "docs/Cursor模力指数API替换Aidso开发任务书.md",
+    "docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md",
     "docs/superpowers/plans/2026-06-15-ai-monitoring-domain-replacement-plan.md",
     "docs/superpowers/plans/2026-06-24-aidso-collection-source.md",
     "docs/superpowers/plans/2026-07-07-ai-questions-grouped.md",
@@ -95,6 +87,15 @@ REMOVED_LEGACY_DOCS = {
     "docs/superpowers/specs/2026-07-07-ai-questions-grouped-design.md",
     "docs/原型功能-API映射_v1.md",
     "docs/原型功能_API映射与缺口清单.md",
+    "docs/timestamp_without_time_zone_migration.md",
+    "docs/worktree-boundaries/geo-agent-analysis.md",
+    "docs/worktree-boundaries/geo-frontend-admin.md",
+    "docs/worktree-boundaries/geo-page-analytics.md",
+    "docs/worktree-boundaries/geo-prod-readiness.md",
+    "docs/worktree-boundaries/geo-project-config.md",
+    "docs/worktree-boundaries/geo-report-export.md",
+    "docs/worktree-boundaries/geo-scheduler-runflow.md",
+    "docs/worktree-boundaries/geo-third-party-collector.md",
 }
 
 

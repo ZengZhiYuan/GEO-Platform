@@ -1,40 +1,35 @@
 ---
-description: Cursor 模力指数 API 替换 Aidso 开发任务执行流程（第三方采集接口替换主任务书）
+description: Cursor 模力指数采集维护与后续迭代流程
 alwaysApply: true
 ---
 
-# Cursor 模力指数 API 替换 Aidso 开发任务执行
+# Cursor 模力指数采集维护与后续迭代
 
-第三方采集接口替换开发以 **`docs/Cursor模力指数API替换Aidso开发任务书.md`** 为**主任务书**，以 **`docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md`** 为定位入口。用户下达 M 系列 Task 开发任务时，默认已授权按任务书执行，无需重复声明“先读任务文档”。
+V1 的模力指数替换任务已经完成，原 M 系列任务书及索引不再作为开发入口。后续维护以当前代码、自动化测试、`docs/API接口文档.md`、`docs/采集任务生命周期说明.md` 和最新 `docs/change-notes/` 为准。
 
 ## 默认入口与优先级
 
 1. 只要用户提出 Aidso 替换、模力指数 API、molizhishu、第三方采集接口、provider task/subTask、callback、轮询兜底、regionCode、screenshot、ProviderBatch、第三方平台映射等后端开发需求，默认进入本规则。
-2. 用户只写 `执行 Task M5`、`执行 M7`、`执行 Task M10：Callback 接口与幂等处理` 等简短 prompt 时，自动按 `docs/Cursor模力指数API替换Aidso开发任务书.md` 定位任务。
-3. M 系列任务优先级高于接口缺口 P0/P1/P2 任务；若同一请求同时涉及原型接口缺口和模力指数替换，以用户当次指令为准，并说明采用哪个任务书为主。
-4. 发生口径冲突时，按以下顺序处理：用户当次指令 > `AGENTS.md` / `.cursor/rules/*` > `docs/Cursor模力指数API替换Aidso开发任务书.md` > `docs/API接口文档.md` / 当前代码实现 > `docs/Cursor接口缺口开发任务书.md` > 历史 MVP V2 任务书。
+2. 用户使用旧 M 系列 Task 编号时，先从当前代码、测试和变更片段确认该能力的现状；只有用户明确要求历史审计时，才通过 Git 历史局部追溯已删除任务书。
+3. 同一请求同时涉及接口、采集、分析或报告时，以用户当次目标和主要修改路径控制范围。
+4. 发生口径冲突时，按以下顺序处理：用户当次指令 > `AGENTS.md` / `.cursor/rules/*` > 当前代码与自动化测试 > `docs/API接口文档.md` / `docs/采集任务生命周期说明.md` / README > 已合入变更片段与仍有效计划 > 历史资料。
 
 ## 读取策略（节约 token）
 
-1. **禁止**一次性读取或加载模力指数任务书全文。
-2. **先读** `docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md`，定位 Task 行号、必读章节和相关文档。
-3. **再读**任务书局部片段：
-   - 首次执行 M 系列任务或涉及架构口径时读 §1–§4。
-   - 每次执行时读当前 Task 章节。
-   - 涉及状态、错误、验收时按索引读取 §7–§12 对应片段。
-4. **新增或改造 API 前** 局部读取 `docs/API接口文档.md` 相关章节；**写测试前** 局部读取 `docs/API测试文档.md`。
-5. 涉及采集生命周期、worker、pending 轮询、callback 或 report 时，按需读取 `docs/采集任务生命周期说明.md` 和相关 service/test 文件。
-6. 不要读取或依赖 MVP V2 任务书作为当前开发依据；除非用户明确要求追溯历史背景。
+1. 根目录存在 `.codegraph/` 时，先用 CodeGraph 定位相关 adapter、service、worker、API 与调用链，再读取必要源码和测试。
+2. **新增或改造 API 前**局部读取 `docs/API接口文档.md` 相关章节；**写测试前**读取同模块现有测试和 fixture。
+3. 涉及采集生命周期、worker、pending 轮询、callback 或 report 时，按需读取 `docs/采集任务生命周期说明.md`、相关 `docs/change-notes/` 和 service/test 文件。
+4. 已删除的任务书、MVP 文档和接口缺口文档不作为当前开发依据；仅在用户明确要求追溯历史时通过 Git 历史局部读取。
 
 ## 执行顺序
 
-1. 从用户消息识别 M 系列 Task 编号和标题。
-2. 读取本索引，确认任务范围、优先级、必读章节和验收命令。
+1. 从用户消息识别目标行为、主要修改路径和外部契约影响。
+2. 从当前代码、测试和有效文档确认现状、范围与验收命令。
 3. **Superpowers：** 按 `.cursor/rules/superpowers-dev-workflow.mdc` 根据任务性质和风险选择适用 skill；可自动测试的行为变更或 bug 修复使用 `test-driven-development`，收尾前按 `verification-before-completion` 的原则运行风险匹配的验证。不得仅因属于 M 系列任务而固定加载完整工作流。
 4. 检查当前工作树，保护用户或其他 Agent 的未提交改动。
 5. 对可自动测试的行为变更或 bug 修复采用 Red-Green TDD，并确认失败原因对应本 Task；属于明确豁免场景的，执行与风险匹配的替代验证。
-6. 最小实现：严格围绕当前 M Task，不做无关重构，不提前实现后续 Task。
-7. 运行当前 Task 指定测试与必要回归；涉及迁移时运行 Alembic 检查。
+6. 最小实现：严格围绕当前需求，不做无关重构，不提前实现未要求能力。
+7. 运行当前需求对应测试与必要回归；涉及迁移时运行 Alembic 检查。
 8. 同步相关文档：API 文档、测试文档、采集生命周期、`.env.example`、README、原型映射等按 Task 要求更新。
 9. 改动了 `backend/` 源码且验收通过后执行 CodeGraph 更新。
 10. 汇报改动、验证命令、结果、未覆盖风险和下一步建议。
@@ -57,7 +52,7 @@ alwaysApply: true
 | 影响范围 | 应更新文档 |
 | --- | --- |
 | Run 创建、callback、region、平台 API | `docs/API接口文档.md` |
-| 测试用例、mock 策略、smoke 脚本 | `docs/API测试文档.md` |
+| 测试用例、mock 策略、smoke 脚本 | 同模块自动化测试、README 或专项运维说明 |
 | 采集、pending、callback、worker 生命周期 | `docs/采集任务生命周期说明.md` |
 | 配置、部署、环境变量 | `.env.example`、README、部署说明 |
 | 平台端、信源、页面口径 | `docs/原型功能_API映射整合精简版.md` |
@@ -74,8 +69,4 @@ codegraph status
 
 ## 用户下任务时的推荐格式
 
-```text
-执行 Task M5：Molizhishu Client / Adapter
-```
-
-Agent 应自动完成索引定位、局部读取、适用的测试或替代验证、实现、验收、文档同步和汇报，无需用户重复粘贴任务书内容。
+直接描述需要实现、修复或核对的模力指数采集行为。Agent 应自动完成当前实现定位、适用的测试或替代验证、实现、验收、文档同步和汇报，无需用户提供已删除的旧任务书。

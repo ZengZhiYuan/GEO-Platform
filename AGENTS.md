@@ -4,15 +4,15 @@
 
 GEO-Platform 是后端优先的 AI 应用监测平台：配置监测项目、品牌、Prompt 和 AI 平台后，系统按 `Prompt × Platform` 发起采集，沉淀回答、引用源、品牌识别、指标快照和 Agent 洞察，并导出 Markdown / HTML / PDF 诊断报告。
 
-项目已进入生产发布准备与稳定性收口阶段。当前工作重点是生产安全与配置门禁、真实采集和 Agent 闭环、运行生命周期、报告可靠性、接口文档同步及上线验收；已完成的早期接口缺口、MVP 和迁移过程文档不再作为开发入口。
+项目 V1 功能开发已基本完成，当前进入生产发布验收、稳定性维护与后续迭代阶段。工作重点是生产安全与配置门禁、真实采集和 Agent 闭环、运行生命周期、报告可靠性、接口文档同步及上线验收；已完成的早期接口缺口、MVP 和迁移过程文档不再作为开发入口。
 
 - **当前实现事实：** 以代码、自动化测试、`docs/API接口文档.md`、`docs/采集任务生命周期说明.md` 和 README 为准。
 - **生产整改入口：** 涉及生产安全、鉴权/租户、配置 fail-fast、镜像、部署、ready、smoke 或生产 readiness 时，读取 `docs/superpowers/plans/2026-06-30-production-readiness-remediation.md` 的相关任务章节，并以当前代码和测试校验计划是否已落地。
-- **模力指数入口：** 涉及 `collection_source=molizhishu`、provider task/subTask、callback、轮询、ProviderBatch、regionCode、screenshot 或停止监测时，先读 `docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md`，再局部读取主任务书和最新 `docs/change-notes/`。Aidso 仅保留历史数据与未完成任务兼容，不作为新功能路线。
+- **模力指数入口：** 涉及 `collection_source=molizhishu`、provider task/subTask、callback、轮询、ProviderBatch、regionCode、screenshot 或停止监测时，以当前代码、自动化测试、`docs/API接口文档.md`、`docs/采集任务生命周期说明.md` 和最新 `docs/change-notes/` 为准。Aidso 仅保留历史数据兼容，不作为新功能路线。
 - **产品与接口映射：** `docs/原型功能_API映射整合精简版.md` 用于核对页面和接口覆盖关系；具体契约以 `docs/API接口文档.md` 与当前实现为准。
 - **变更记录：** 已合入任务的增量口径优先查阅 `docs/change-notes/` 及 `_integration-log.md`；仍保留的 `docs/superpowers/specs/`、`docs/superpowers/plans/` 只服务于对应未过时主题。
 - **默认授权：** 用户下达明确开发指令时，默认授权读取上述必要资料并按现有规范实施，无需重复声明「先读任务文档」。
-- **冲突处理：** 用户当次指令 > 本文件 / `.cursor/rules/*` / `CLAUDE.md` > 当前代码与测试 > API 文档 / 采集生命周期 / README > 当前命中的任务书、计划或变更片段 > 原型映射 > Superpowers skills。
+- **冲突处理：** 用户当次指令 > 本文件 / `.cursor/rules/*` / `CLAUDE.md` > 当前代码与测试 > API 文档 / 采集生命周期 / README > 当前命中的计划或变更片段 > 原型映射 > Superpowers skills。
 - **历史资料边界：** 已删除的历史任务书、旧版映射、阶段性设计和开发说明不得恢复为当前入口；仅在用户明确要求审计历史时通过 Git 历史局部追溯。
 
 ## 技术栈
@@ -41,7 +41,7 @@ GEO-Platform 是后端优先的 AI 应用监测平台：配置监测项目、品
 - `backend/tests/`：后端测试；监测域功能默认优先补 `backend/tests/geo_monitoring/`。
 - `backend/scripts/`：API 全量/专项联调脚本。
 - `frontend/`：管理端壳层与前端页面。
-- `docs/`：当前 API 文档、采集生命周期、操作手册、原型映射、任务书、变更片段、数据库说明和审核要求。
+- `docs/`：当前 API 文档、采集生命周期、操作手册、原型映射、有效计划、变更片段、数据库说明和审核要求。
 - `docs/change-notes/`：功能分支提交 API / 原型映射文档变更片段；`_integration-log.md` 记录哪些 Task 已统一同步到总文档。
 - `.cursor/rules/`：Cursor / Codex 执行规则；Claude Code 通过根目录 `CLAUDE.md` 显式导入当前仍有效的规则文件。
 - `CLAUDE.md`：Claude Code 项目入口；通过 `@AGENTS.md` 和 `@.cursor/rules/...` 加载共享规则，不维护重复正文。
@@ -54,13 +54,13 @@ GEO-Platform 是后端优先的 AI 应用监测平台：配置监测项目、品
 Claude Code 不会自动读取 `.cursor/rules/*.mdc`。本仓库用根目录 `CLAUDE.md` 作为 Claude Code 入口，导入 `AGENTS.md` 与当前仍有效的 `.cursor/rules`；后续规则正文优先维护在 `AGENTS.md` 和对应规则文件中，不要在 `CLAUDE.md` 复制一份长正文。
 
 1. 生产整改任务：局部读取 `docs/superpowers/plans/2026-06-30-production-readiness-remediation.md` 的审计摘要、当前任务和验收要求，再读取涉及模块的代码、测试、README、`.env.example`、Docker 或部署配置。
-2. 模力指数 M 系列任务：先读 `docs/Cursor模力指数API替换Aidso开发任务书_Task索引.md`，再按索引局部读取主任务书；同时检查相关 `docs/change-notes/`，避免旧任务章节覆盖后续已合入行为。
+2. 模力指数采集任务：从当前代码与测试定位实现，并按需读取 `docs/API接口文档.md`、采集生命周期和相关 `docs/change-notes/`；已删除的 M 系列任务书只在用户明确要求历史审计时通过 Git 历史局部追溯。
 3. 普通接口、页面聚合、AI 生成、分析、调度和报告任务：直接从当前代码与测试定位实现，按需读取 `docs/API接口文档.md`、原型映射、采集生命周期、操作手册和对应变更片段；不再依赖已删除的接口缺口任务书。
 4. 新增或改造接口前局部读取 `docs/API接口文档.md`；写测试前先阅读同模块现有测试和 fixture，不依赖已删除的独立测试说明文档。
 5. 任务涉及仍保留的 spec / plan 时只读取对应主题，不一次性通读大型任务书。
-6. 生产整改与模力指数细则分别见 `.cursor/rules/cursor-production-readiness-tasks.mdc` 和 `.cursor/rules/cursor-molizhishu-tasks.mdc`；其中若仍引用已删除文档，以本文件和当前仓库事实为准。
+6. 生产整改与模力指数维护细则分别见 `.cursor/rules/cursor-production-readiness-tasks.mdc` 和 `.cursor/rules/cursor-molizhishu-tasks.mdc`；其中若仍引用已删除文档，以本文件和当前仓库事实为准。
 
-用户推荐指令格式：`执行 Task M5：Molizhishu Client / Adapter`、`执行 Task O0：生产安全清理与密钥止血`，或直接描述需要实现、修复或核对的当前功能。
+用户推荐直接描述需要实现、修复或核对的当前功能；生产整改也可继续使用 `执行 Task O0：生产安全清理与密钥止血` 等仍有效计划中的任务编号。
 
 ### Superpowers 开发技能
 
@@ -252,18 +252,10 @@ backend\.venv\Scripts\python.exe -m pytest -v backend\tests\geo_monitoring --bas
 
 ## 分支规范
 
-- **任务入口分支守卫：** Agent 接到任何开发任务（代码、测试、迁移、接口文档、部署脚本、前端页面）后，第一步必须执行 `git branch --show-current` 确认当前分支，并按“需求关键词 > 主要修改路径 > 当前 worktree 边界文档”的顺序判断目标分支。若当前分支不是目标分支，必须立即停止本轮任务，不读取大型任务书、不修改文件、不运行实现命令，只回复正确执行分支和 worktree 路径。
-- 判断映射：
-  - 生产、安全、鉴权、配置、Docker、ready、smoke、部署：`feat/geo-prod-readiness`（`.worktrees/geo-prod-readiness`）。
-  - 模力指数、Aidso、采集、provider、callback、polling、regionCode、screenshot、ProviderBatch：`feat/geo-third-party-collector`（`.worktrees/geo-third-party-collector`）。
-  - Agent、LLM、AI 生成、分析洞察、LangGraph、prompt、降级：`feat/geo-agent-analysis`（`.worktrees/geo-agent-analysis`）。
-  - 数据大盘、竞品分析、信源分析、对话记录、评价标签、趋势、页面聚合：`feat/geo-page-analytics`（`.worktrees/geo-page-analytics`）。
-  - 项目、品牌、Prompt、核心词、监测设置、创建向导、草稿、平台元数据：`feat/geo-project-config`（`.worktrees/geo-project-config`）。
-  - 报告、PDF、HTML、Markdown、下载、导出、报告存储：`feat/geo-report-export`（`.worktrees/geo-report-export`）。
-  - 调度、定时任务、Run 生命周期、取消、重试、队列入队、worker 编排：`feat/geo-scheduler-runflow`（`.worktrees/geo-scheduler-runflow`）。
-  - 前端页面、React、Ant Design、路由、前端 API client：`feat/geo-frontend-admin`（`.worktrees/geo-frontend-admin`）。
-- 跨模块需求按“主改动”决定执行分支；其他模块只作为协调项记录。高冲突共享文件（`schemas.py`、`models.py`、`docs/API接口文档.md`、`.env.example`、`README.md`）不能单独作为判断依据，必须看修改原因归属。`main` 只用于基线、分支管理和合并，不承接功能开发任务。
-- 分支不匹配时回复格式建议：`当前分支 <current> 不匹配该需求；请切换到 <target_branch>（<target_worktree>）后执行。判断依据：<关键词或主要修改路径>。`
+- V1 阶段使用的 8 个固定领域分支及对应 worktree 已退役，不再按需求关键词强制映射到固定分支，也不再维护 `docs/worktree-boundaries/`。
+- Agent 接到开发任务后先执行 `git branch --show-current` 和 `git status --short` 确认当前分支与工作树状态；用户明确指定分支或 worktree 时必须遵守，未指定时在当前分支内工作并保护已有改动。
+- `main` 作为稳定发布基线，`test` 作为集成与验收分支；分支管理、同步与发布操作按用户当次指令执行。
+- 跨模块需求按“主改动”控制实现范围；其他模块只作为协调项记录。高冲突共享文件（`schemas.py`、`models.py`、`docs/API接口文档.md`、`.env.example`、`README.md`）不能单独作为范围判断依据，必须看修改原因归属。
 - 当前工作区可能存在用户或其他 Agent 的未提交改动；不要还原、覆盖、格式化或清理与本任务无关的改动。
 - 功能分支不得为了满足任务书文档同步要求而直接修改 `docs/API接口文档.md` 或 `docs/原型功能_API映射整合精简版.md`；应提交 `docs/change-notes/` 变更片段，待 `main` 或文档集成分支统一汇总。
 - 不主动创建、切换、合并、推送分支，除非用户明确要求。
@@ -325,4 +317,3 @@ codegraph status
 8. Agent 分析使用真实 `AGENT_LLM_*`，不回退测试默认值。
 9. `POST /api/geo-monitoring/runs/{run_id}/reports` 生成 `pdf`。
 10. `GET /api/geo-monitoring/reports/{report_id}/download` 能下载 PDF。
-
