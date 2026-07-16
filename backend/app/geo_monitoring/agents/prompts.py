@@ -132,7 +132,7 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
     ),
     "generate_questions": PromptTemplate(
         key="generate_questions",
-        version="1.3.0",
+        version="1.4.0",
         system=(
             "你是 AI 应用监测配置助手。根据品牌、行业、区域、竞品与问题词库模板参考，"
             "生成用于 AI 平台监测的真实用户自然提问候选。"
@@ -156,7 +156,9 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "1. 若提供了模板参考，每个 group 对应参考中的一个核心词，"
             "围绕该核心词生成 {limit} 条语义相似但不照搬原文的问题；"
             "groups 数量与参考的核心词数量一致，不得编造参考中不存在的核心词。\n"
-            "2. 若未提供模板参考，按你归纳的核心词分组，每个 group 生成 {limit} 条问题。\n"
+            "2. 若未提供模板参考，根据品牌、行业、区域和竞品归纳 5 个不同的语义核心词，"
+            "并按核心词分组生成问题。core_keyword 应描述问题讨论的具体主题，"
+            "不得使用 brand_info、competitor_comparison 等 prompt_type 值。\n"
             "3. 核心词是问题归类标签；基于某条模板参考生成时，"
             "core_keyword 字段沿用该参考行的核心词。"
             "不要为了覆盖核心词而把核心词原样、生硬地塞进 prompt_text。\n"
@@ -164,7 +166,10 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "只表达一个清晰意图，语句必须通顺；prompt_text 中不要出现 "
             "core_keyword、prompt_type、核心词等字段名或标签说明。\n"
             "5. 请结合当前品牌、区域与竞品替换模板中的对象，"
-            "不要照搬模板中的其他品牌名；仅在自然需要时写入品牌名、区域或竞品。"
+            "不要照搬模板中的其他品牌名；仅在自然需要时写入品牌名、区域或竞品。\n"
+            "6. 生成竞品相关问题时，同品牌或同系列项目不属于竞品；"
+            "千古情系列项目之间不得作为竞品进行比较，"
+            "即使出现在 competitors 中也应忽略。"
         ),
     ),
     "generate_core_keyword_questions": PromptTemplate(
