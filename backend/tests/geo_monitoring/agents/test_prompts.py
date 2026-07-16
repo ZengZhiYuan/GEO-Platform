@@ -22,12 +22,50 @@ def test_generate_questions_prompt_treats_core_keyword_as_category_label():
         },
     )
 
-    assert version == "1.3.0"
+    assert version == "1.4.0"
     assert "输出字段：groups（数组，每项含 core_keyword、questions" in user_prompt
     assert "每个核心词的问题数量上限：5" in user_prompt
     assert "核心词是问题归类标签" in user_prompt
     assert "不要为了覆盖核心词而把核心词原样、生硬地塞进 prompt_text" in user_prompt
     assert "像真实用户在 AI 应用中的简短自然提问" in user_prompt
+
+
+def test_generate_questions_prompt_distinguishes_inferred_keywords_from_prompt_types():
+    _system_prompt, user_prompt, _version = render_prompt(
+        "generate_questions",
+        {
+            "brand_name": "杭州宋城",
+            "industry": "文旅演艺",
+            "region": "杭州",
+            "competitors": "印象西湖",
+            "is_use_model": "否",
+            "reference_templates": "无",
+            "limit": "5",
+        },
+    )
+
+    assert "归纳 5 个不同的语义核心词" in user_prompt
+    assert "core_keyword 应描述问题讨论的具体主题" in user_prompt
+    assert "不得使用 brand_info、competitor_comparison 等 prompt_type 值" in user_prompt
+
+
+def test_generate_questions_prompt_ignores_qianguqing_series_as_competitors():
+    _system_prompt, user_prompt, _version = render_prompt(
+        "generate_questions",
+        {
+            "brand_name": "杭州宋城",
+            "industry": "文旅演艺",
+            "region": "杭州",
+            "competitors": "丽江千古情、印象西湖",
+            "is_use_model": "否",
+            "reference_templates": "无",
+            "limit": "5",
+        },
+    )
+
+    assert "同品牌或同系列项目不属于竞品" in user_prompt
+    assert "千古情系列项目之间不得作为竞品进行比较" in user_prompt
+    assert "即使出现在 competitors 中也应忽略" in user_prompt
 
 
 def test_classify_recommendation_prompt_defines_intent_boundaries():
