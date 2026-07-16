@@ -1,12 +1,12 @@
 // =============================================================================
-// GEO-Platform Jenkinsfile（Poll SCM + Git Tag 选择 · 构建并本地部署）
+// GEO-Platform Jenkinsfile（手动选择 Git Tag · 构建并本地部署）
 // -----------------------------------------------------------------------------
 // 场景：Jenkins 安装在 Ubuntu 系统上，用户通过 UI 选择 Git Tag 后，
 //       拉取对应版本代码、构建 Docker 镜像，并在本机用 docker compose 部署。
 //
 // 构建流程：
 //   刷新模式：仅刷新 Jenkins 参数配置
-//   正常模式：pollSCM（每5分钟检测） → 用户选择 Tag → 检出代码 → 测试 → 构建 → 本机部署
+//   正常模式：用户选择 Tag → 检出代码 → 测试 → 构建 → 本机部署
 //
 // 前置依赖（需在 Jenkins 系统侧满足，Jenkinsfile 无法替代）：
 //   1. Jenkins 系统已安装 Docker CLI 与 compose 插件（docker compose 可用），
@@ -17,19 +17,12 @@
 //      .env；.env 不进 git，需在服务器单独维护
 //   4. Jenkins 系统可正常访问 Git 远程仓库
 //
-// 触发时机：
-//   - pollSCM 每 5 分钟检测远程仓库更新（含新 tag 对应的分支提交）
-//   - Tag 子任务直接构建当前 SCM Tag，不重复检出
-//   - 独立参数化任务通过「Build with Parameters」选择 Tag 后构建
+// 触发方式：
+//   - 仅支持通过「Build with Parameters」手动选择 Tag 后构建
 // =============================================================================
 
 pipeline {
     agent any
-
-    triggers {
-        // 每 5 分钟轮询 SCM；Jenkins 任务需勾选 Poll SCM 才生效
-        pollSCM('H/5 * * * *')
-    }
 
     options {
         timestamps()
@@ -59,7 +52,7 @@ pipeline {
             name: 'TAG',
             type: 'PT_TAG',
             defaultValue: '',
-            description: '独立参数化任务请选择要构建的 Git Tag；Tag 子任务使用当前 SCM Tag。',
+            description: '请选择要构建的 Git Tag。',
             sortMode: 'DESCENDING_SMART',
             quickFilterEnabled: false,
             listSize: '0',
@@ -97,54 +90,22 @@ pipeline {
                 expression { return !params.REFRESH_ONLY }
             }
             steps {
-                // skipDefaultCheckout(true) 后，正常构建需显式检出触发本次任务的 SCM。
-                checkout scm
                 script {
-                    // Tag 子任务优先使用 Jenkins Branch API 提供的当前 SCM Tag。
-                    // 部分 Jenkins 版本只暴露 BRANCH_NAME，因此需确认它确实是 Tag。
-                    def tag = env.TAG_NAME?.trim()
-                    def tagSource = tag ? 'TAG_NAME' : null
-                    def branchName = env.BRANCH_NAME?.trim()
-
-                    if (!tag && branchName) {
-                        def branchIsTag = withEnv(["TAG_CANDIDATE=${branchName}"]) {
-                            sh(
-                                script: 'git show-ref --verify --quiet "refs/tags/$TAG_CANDIDATE"',
-                                returnStatus: true
-                            ) == 0
-                        }
-                        if (branchIsTag) {
-                            tag = branchName
-                            tagSource = 'BRANCH_NAME'
-                        }
-                    }
-
-                    // 独立参数化任务没有 SCM Tag 环境变量，才使用 Git Parameter。
-                    def checkoutRequired = false
-                    if (!tag) {
-                        tag = params.TAG?.trim()
-                        tagSource = tag ? '构建参数 TAG' : null
-                        checkoutRequired = tag ? true : false
-                    }
+                    def tag = params.TAG?.trim()
 
                     if (!tag) {
-                        error '''无法确定要构建的 Git Tag。
-请从 Jenkins Tag 子任务触发构建，或者在参数化任务中选择 TAG 后重试。'''
+                        error '请选择要构建的 Git Tag。'
                     }
 
                     env.SELECTED_TAG = tag
-                    echo "构建版本 Tag：${env.SELECTED_TAG}（来源：${tagSource}）"
+                    echo "构建版本 Tag：${env.SELECTED_TAG}"
 
-                    if (checkoutRequired) {
-                        checkout([
-                            $class: 'GitSCM',
-                            branches: [[name: "refs/tags/${env.SELECTED_TAG}"]],
-                            userRemoteConfigs: scm.userRemoteConfigs,
-                            extensions: [[$class: 'CleanCheckout']]
-                        ])
-                    } else {
-                        echo "当前 SCM 已检出 Tag ${env.SELECTED_TAG}，跳过重复 Checkout"
-                    }
+                    checkout([
+                        $class: 'GitSCM',
+                        branches: [[name: "refs/tags/${env.SELECTED_TAG}"]],
+                        userRemoteConfigs: scm.userRemoteConfigs,
+                        extensions: [[$class: 'CleanCheckout']]
+                    ])
                 }
             }
         }
