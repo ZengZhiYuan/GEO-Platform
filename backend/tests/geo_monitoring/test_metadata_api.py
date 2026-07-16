@@ -196,6 +196,16 @@ def test_prompt_types_returns_five_prototype_intents(client):
     assert "品类推荐" in recommendation["compatible_values"]
 
 
+def test_resolve_prompt_type_label_maps_code_and_aliases():
+    from app.geo_monitoring.services.metadata import resolve_prompt_type_label
+
+    assert resolve_prompt_type_label("category_recommendation") == "品类推荐"
+    assert resolve_prompt_type_label("recommendation") == "品类推荐"
+    assert resolve_prompt_type_label("generic") == "品类情绪"
+    assert resolve_prompt_type_label("brand_recommendation") == "品牌推荐"
+    assert resolve_prompt_type_label("category_explore") == "品类探索"
+
+
 def test_source_types_returns_display_dictionary_and_storage_mappings(client):
     payload = client.get("/api/geo-monitoring/source-types").json()["data"]
 

@@ -247,6 +247,34 @@ def list_prompt_types() -> dict[str, Any]:
     )
 
 
+_PROMPT_TYPE_LABEL_BY_VALUE: dict[str, str] = {}
+for _item in _PROMPT_TYPES:
+    _label = str(_item["label"])
+    _PROMPT_TYPE_LABEL_BY_VALUE[str(_item["code"])] = _label
+    for _alias in _item["compatible_values"]:
+        _PROMPT_TYPE_LABEL_BY_VALUE[str(_alias).strip().lower()] = _label
+
+_LEGACY_PROMPT_TYPE_LABELS = {
+    "brand_recommendation": "品牌推荐",
+    "category_explore": "品类探索",
+}
+
+
+def resolve_prompt_type_label(prompt_type: str | None) -> str:
+    """将存储层 prompt_type 转为导出/展示用中文标签。"""
+    if not prompt_type:
+        return ""
+    normalized = prompt_type.strip()
+    if not normalized:
+        return ""
+    if normalized in _LEGACY_PROMPT_TYPE_LABELS:
+        return _LEGACY_PROMPT_TYPE_LABELS[normalized]
+    mapped = _PROMPT_TYPE_LABEL_BY_VALUE.get(normalized.lower())
+    if mapped:
+        return mapped
+    return normalized
+
+
 def list_source_types() -> dict[str, Any]:
     return SourceTypesOut(
         items=[dict(item) for item in _SOURCE_TYPE_ITEMS],

@@ -404,15 +404,11 @@ def test_llm_batches_when_domain_limit_exceeded(session_factory):
     "outputs",
     [
         [{"domain": "unknown.example.com", "source_type": "bad_type"}],
-        [
-            {"domain": "unknown.example.com", "source_type": "news_media"},
-            {"domain": "unknown.example.com", "source_type": "news_media"},
-        ],
         [{"domain": "extra.example.com", "source_type": "news_media"}],
         [],
     ],
 )
-def test_invalid_duplicate_extra_or_missing_llm_items_degrade_without_cache(
+def test_invalid_extra_or_missing_llm_items_degrade_without_cache(
     session_factory, outputs
 ):
     with session_factory() as db:
@@ -538,7 +534,8 @@ def test_technical_failure_other_is_retried_not_cached_as_provider(session_facto
         assert row.classification_source == "llm"
 
 
-def test_extra_llm_domain_invalidates_batch_even_when_inputs_are_returned(session_factory):
+def test_extra_llm_domain_does_not_invalidate_batch(session_factory):
+    """单个 extra domain 只记录诊断，不应让同批精确匹配项全部降级为 other。"""
     with session_factory() as db:
         seeded = _seed_classifier_run(
             db,
@@ -554,10 +551,392 @@ def test_extra_llm_domain_invalidates_batch_even_when_inputs_are_returned(sessio
     with session_factory() as db:
         summary = classify_run_source_types(db, seeded["run_id"], llm_client=llm)
 
+    assert summary.degraded_count == 0
+    assert summary.llm_classified_count == 1
+    with session_factory() as db:
+        assert _source_types_by_domain(db, seeded["run_id"])["wanted.example.com"] == "news_media"
+        cached = {
+            row.domain: row.source_type
+            for row in db.execute(select(DomainSourceType)).scalars()
+        }
+        assert cached == {"wanted.example.com": "news_media"}
+        assert "extra.example.com" not in cached
+    assert any(
+        "extra.example.com" in batch.get("extra_domains", ())
+        for batch in summary.llm_batch_diagnostics
+    )
+
+
+def test_llm_parent_domain_is_reconciled_to_subdomain(session_factory):
+    """LLM 把子域名改写为父域名（m.toutiao.com -> toutiao.com）时应安全映射回输入子域名。"""
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[_CitationSpec("m.toutiao.com", "https://m.toutiao.com/a")],
+        )
+    llm = FakeDomainClassifierLLM(
+        [{"domain": "toutiao.com", "source_type": "news_media"}]
+    )
+
+    with session_factory() as db:
+        summary = classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    assert summary.degraded_count == 0
+    assert summary.llm_classified_count == 1
+    assert summary.repaired_or_reconciled_count == 1
+    with session_factory() as db:
+        assert _source_types_by_domain(db, seeded["run_id"])["m.toutiao.com"] == "news_media"
+        cached = {
+            row.domain: row.source_type
+            for row in db.execute(select(DomainSourceType)).scalars()
+        }
+        # 输入子域名被分类并缓存；父域名 toutiao.com 不是输入，不应单独缓存
+        assert cached == {"m.toutiao.com": "news_media"}
+
+
+def test_llm_parent_domain_reconcile_does_not_break_exact_matches_in_same_batch(
+    session_factory,
+):
+    """父域名映射不得连累同批其他精确匹配项，避免整批被误判失败。"""
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec("m.toutiao.com", "https://m.toutiao.com/a"),
+                _CitationSpec("acme.example.com", "https://acme.example.com/a"),
+            ],
+        )
+    llm = FakeDomainClassifierLLM(
+        [
+            {"domain": "toutiao.com", "source_type": "news_media"},
+            {"domain": "acme.example.com", "source_type": "enterprise_official"},
+        ]
+    )
+
+    with session_factory() as db:
+        summary = classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    assert summary.degraded_count == 0
+    assert summary.llm_classified_count == 2
+    with session_factory() as db:
+        values = _source_types_by_domain(db, seeded["run_id"])
+        assert values["m.toutiao.com"] == "news_media"
+        assert values["acme.example.com"] == "enterprise_official"
+
+
+def test_llm_parent_domain_reconcile_records_audit_mapping(session_factory):
+    """父域名 reconcile 应在批次诊断记录 input->parent 映射，便于审计宽父域误标风险。
+
+    覆盖单子域名（m.toutiao.com<-toutiao.com）与多子域名（a/b.example.com<-example.com），
+    后者正是父域映射可能把异构子域名统一标注的残余风险点，必须可观测。
+    """
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec("m.toutiao.com", "https://m.toutiao.com/a"),
+                _CitationSpec("a.example.com", "https://a.example.com/a"),
+                _CitationSpec("b.example.com", "https://b.example.com/a"),
+            ],
+        )
+    llm = FakeDomainClassifierLLM(
+        [
+            {"domain": "toutiao.com", "source_type": "news_media"},
+            {"domain": "example.com", "source_type": "enterprise_official"},
+        ]
+    )
+
+    with session_factory() as db:
+        summary = classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    assert summary.degraded_count == 0
+    assert summary.repaired_or_reconciled_count == 3
+    mappings = summary.llm_batch_diagnostics[0]["reconciled_mappings"]
+    assert mappings["m.toutiao.com"] == "toutiao.com"
+    assert mappings["a.example.com"] == "example.com"
+    assert mappings["b.example.com"] == "example.com"
+
+
+def test_public_suffix_parent_is_not_adopted(session_factory):
+    """公共后缀（com.cn 等）不得作为 reconcile 锚点把不相关主体批量分类并写全局缓存。"""
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec("brand1.com.cn", "https://brand1.com.cn/a"),
+                _CitationSpec("brand2.com.cn", "https://brand2.com.cn/a"),
+            ],
+        )
+    llm = FakeDomainClassifierLLM(
+        [{"domain": "com.cn", "source_type": "news_media"}]
+    )
+
+    with session_factory() as db:
+        summary = classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    assert summary.degraded_count == 2
+    assert summary.llm_classified_count == 0
+    assert summary.repaired_or_reconciled_count == 0
+    with session_factory() as db:
+        values = _source_types_by_domain(db, seeded["run_id"])
+        assert values["brand1.com.cn"] == "other"
+        assert values["brand2.com.cn"] == "other"
+        assert db.execute(select(DomainSourceType)).scalars().all() == []
+    assert any(
+        "com.cn" in batch.get("extra_domains", ())
+        for batch in summary.llm_batch_diagnostics
+    )
+
+
+def test_multi_hop_parent_is_not_mapped(session_factory):
+    """仅允许一跳父域映射；多跳（deep.sub.example.com <- example.com）不得映射或缓存。"""
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec("deep.sub.example.com", "https://deep.sub.example.com/a"),
+            ],
+        )
+    llm = FakeDomainClassifierLLM(
+        [{"domain": "example.com", "source_type": "news_media"}]
+    )
+
+    with session_factory() as db:
+        summary = classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    assert summary.degraded_count == 1
+    assert summary.repaired_or_reconciled_count == 0
+    with session_factory() as db:
+        assert (
+            _source_types_by_domain(db, seeded["run_id"])["deep.sub.example.com"]
+            == "other"
+        )
+        assert db.execute(select(DomainSourceType)).scalars().all() == []
+
+
+def test_technical_failure_batch_diagnostics_has_consistent_shape(session_factory):
+    """技术失败批次诊断 dict 应与成功批次字段形状一致（含 reconciled_mappings）。"""
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[_CitationSpec("fail.example.com", "https://fail.example.com/a")],
+        )
+    llm = FakeDomainClassifierLLM(failure=True)
+
+    with session_factory() as db:
+        summary = classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    assert summary.degraded_count == 1
+    assert summary.llm_batch_diagnostics
+    batch = summary.llm_batch_diagnostics[0]
+    expected_keys = {
+        "batch_index",
+        "input_count",
+        "accepted_count",
+        "repaired_or_reconciled_count",
+        "invalid_items_count",
+        "missing_domains",
+        "extra_domains",
+        "conflict_domains",
+        "reconciled_mappings",
+        "technical_failure",
+    }
+    assert set(batch.keys()) == expected_keys
+    assert batch["technical_failure"] is True
+    assert batch["reconciled_mappings"] == {}
+    assert batch["accepted_count"] == 0
+    assert "fail.example.com" in batch["missing_domains"]
+
+
+def test_llm_duplicate_same_source_type_is_deduped(session_factory):
+    """同一 domain 重复返回相同 source_type 时应去重采纳，不应降级。"""
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[_CitationSpec("dup.example.com", "https://dup.example.com/a")],
+        )
+    llm = FakeDomainClassifierLLM(
+        [
+            {"domain": "dup.example.com", "source_type": "news_media"},
+            {"domain": "dup.example.com", "source_type": "news_media"},
+        ]
+    )
+
+    with session_factory() as db:
+        summary = classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    assert summary.degraded_count == 0
+    assert summary.llm_classified_count == 1
+    with session_factory() as db:
+        assert _source_types_by_domain(db, seeded["run_id"])["dup.example.com"] == "news_media"
+
+
+def test_llm_duplicate_conflicting_source_type_degrades_and_records_conflict(session_factory):
+    """同一 domain 重复返回不同 source_type 时只让该 domain 降级并记录冲突，不影响其他项。"""
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec("conflict.example.com", "https://conflict.example.com/a"),
+                _CitationSpec("clean.example.com", "https://clean.example.com/a"),
+            ],
+        )
+    llm = FakeDomainClassifierLLM(
+        [
+            {"domain": "conflict.example.com", "source_type": "news_media"},
+            {"domain": "conflict.example.com", "source_type": "encyclopedia_qa"},
+            {"domain": "clean.example.com", "source_type": "news_media"},
+        ]
+    )
+
+    with session_factory() as db:
+        summary = classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    assert summary.degraded_count == 1
+    assert summary.llm_classified_count == 1
+    with session_factory() as db:
+        values = _source_types_by_domain(db, seeded["run_id"])
+        assert values["conflict.example.com"] == "other"
+        assert values["clean.example.com"] == "news_media"
+    assert any(
+        "conflict.example.com" in batch.get("conflict_domains", ())
+        for batch in summary.llm_batch_diagnostics
+    )
+
+
+def test_llm_missing_domains_degrade_without_affecting_returned_items(session_factory):
+    """LLM 漏掉部分 domain 时，已返回项采纳，漏掉项降级为 other，互不影响。"""
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec("a.example.com", "https://a.example.com/a"),
+                _CitationSpec("b.example.com", "https://b.example.com/a"),
+                _CitationSpec("c.example.com", "https://c.example.com/a"),
+            ],
+        )
+    llm = FakeDomainClassifierLLM(
+        [
+            {"domain": "a.example.com", "source_type": "news_media"},
+            {"domain": "b.example.com", "source_type": "content_social"},
+        ]
+    )
+
+    with session_factory() as db:
+        summary = classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    assert summary.llm_classified_count == 2
     assert summary.degraded_count == 1
     with session_factory() as db:
-        assert _source_types_by_domain(db, seeded["run_id"])["wanted.example.com"] == "other"
-        assert db.execute(select(DomainSourceType)).scalars().all() == []
+        values = _source_types_by_domain(db, seeded["run_id"])
+        assert values["a.example.com"] == "news_media"
+        assert values["b.example.com"] == "content_social"
+        assert values["c.example.com"] == "other"
+    assert any(
+        "c.example.com" in batch.get("missing_domains", ())
+        for batch in summary.llm_batch_diagnostics
+    )
+
+
+def test_llm_invalid_source_type_only_invalidates_that_item(session_factory):
+    """source_type 不在允许枚举中时只让该项无效，不拖垮整批。"""
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec("good.example.com", "https://good.example.com/a"),
+                _CitationSpec("badtype.example.com", "https://badtype.example.com/a"),
+            ],
+        )
+    llm = FakeDomainClassifierLLM(
+        [
+            {"domain": "good.example.com", "source_type": "news_media"},
+            {"domain": "badtype.example.com", "source_type": "not_a_real_type"},
+        ]
+    )
+
+    with session_factory() as db:
+        summary = classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    assert summary.llm_classified_count == 1
+    assert summary.degraded_count == 1
+    assert summary.invalid_items_count == 1
+    with session_factory() as db:
+        values = _source_types_by_domain(db, seeded["run_id"])
+        assert values["good.example.com"] == "news_media"
+        assert values["badtype.example.com"] == "other"
+
+
+def test_classifier_summary_records_batch_diagnostics_and_informative_error(session_factory):
+    """output_json 含批次级诊断字段，error_message 含可判断价值的摘要而非仅 degraded。"""
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec("ok.example.com", "https://ok.example.com/a"),
+                _CitationSpec("gone.example.com", "https://gone.example.com/a"),
+            ],
+        )
+    llm = FakeDomainClassifierLLM(
+        [
+            {"domain": "ok.example.com", "source_type": "news_media"},
+            {"domain": "hallucinated.example.com", "source_type": "news_media"},
+        ]
+    )
+
+    with session_factory() as db:
+        summary = classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    assert summary.degraded_count == 1
+    assert summary.llm_classified_count == 1
+    assert summary.llm_batch_diagnostics
+    batch = summary.llm_batch_diagnostics[0]
+    assert batch["input_count"] == 2
+    assert batch["accepted_count"] == 1
+    assert "gone.example.com" in batch["missing_domains"]
+    assert "hallucinated.example.com" in batch["extra_domains"]
+    assert batch["invalid_items_count"] == 0
+
+    with session_factory() as db:
+        execution = db.execute(
+            select(AgentExecution).where(
+                AgentExecution.run_id == seeded["run_id"],
+                AgentExecution.agent_code == "source_domain_classifier",
+            )
+        ).scalar_one()
+        assert execution.status == "failed"
+        msg = execution.error_message or ""
+        assert "degraded" in msg
+        # 摘要应包含可判断价值的计数，而不只是一句 "150 domains degraded to other"
+        assert any(token in msg for token in ("accepted", "missing", "extra", "conflict"))
+
+
+def test_run_analysis_partial_degradation_does_not_fail_whole_batch(session_factory):
+    """集成：批次含 extra/missing 导致部分降级时，Run 为 partial_success，
+    但有效域名不被连累为 other，避免"整批全失败"误判。"""
+    llm = FakeDomainClassifierLLM(
+        [
+            {"domain": "valid.example.com", "source_type": "news_media"},
+            {"domain": "extra.example.com", "source_type": "news_media"},
+        ]
+    )
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec("valid.example.com", "https://valid.example.com/a"),
+                _CitationSpec("missing.example.com", "https://missing.example.com/a"),
+            ],
+        )
+
+    with session_factory() as db:
+        result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+    assert result["analysis_status"] == "partial_success"
+    with session_factory() as db:
+        by_domain = _source_types_by_domain(db, seeded["run_id"])
+        assert by_domain["valid.example.com"] == "news_media"
+        assert by_domain["missing.example.com"] == "other"
 
 
 def test_official_domain_rule_overrides_cache_and_matches_subdomains(session_factory):
