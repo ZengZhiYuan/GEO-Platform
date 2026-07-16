@@ -444,8 +444,10 @@ def _build_boards(
         ),
     )
     average_rank_board = sorted(
-        [item for item in rows if item["average_rank"] is not None],
+        rows,
         key=lambda item: (
+            # 有效平均排名在前，空值居后；同值再按提及率降序、brand_id 升序稳定排序
+            item["average_rank"] is None,
             Decimal(item["average_rank"] or "0"),
             -(Decimal(item["mention_rate"] or "0")),
             item["brand_id"],
@@ -460,66 +462,6 @@ def _build_boards(
         "average_rank": average_rank_board,
         "mention_count": mention_count_board,
     }
-
-
-def _empty_trends() -> dict[str, list[Any]]:
-    return {
-        "days": [],
-        "mention_rate": [],
-        "average_rank": [],
-        "mention_count": [],
-    }
-
-
-def _augment_average_rank_board_with_unknown_brands(
-    db: Session,
-    *,
-    run: MonitorRun,
-    platform_codes: list[str] | None,
-    start_at: datetime | None,
-    end_at: datetime | None,
-    boards: dict[str, list[dict[str, Any]]],
-) -> None:
-    """模力指数运行：将 allRankings 中未配置品牌的平均排名补入榜单。"""
-    from app.geo_monitoring.services.provider_brand_analysis import (
-        aggregate_provider_brand_rankings,
-    )
-
-    # 用不分页聚合，确保 >200 个未知品牌也能完整补入榜单
-    ranking_items = aggregate_provider_brand_rankings(
-        db,
-        run_id=run.id,
-        platform_codes=platform_codes,
-        start_at=start_at,
-        end_at=end_at,
-    )
-    existing_keys = {item.get("brand_key") for item in boards["average_rank"]}
-    for item in ranking_items:
-        if item["is_configured"] or item["average_rank"] is None:
-            continue
-        if item["brand_key"] in existing_keys:
-            continue
-        boards["average_rank"].append(
-            {
-                "brand_id": None,
-                "brand_name": item["provider_brand_name"],
-                "provider_brand_name": item["provider_brand_name"],
-                "brand_key": item["brand_key"],
-                "is_configured": False,
-                "mention_rate": None,
-                "mention_count": item["observation_count"],
-                "average_rank": item["average_rank"],
-                "share_of_voice": None,
-                "is_target": False,
-            }
-        )
-    boards["average_rank"].sort(
-        key=lambda row: (
-            Decimal(row.get("average_rank") or "0"),
-            -(Decimal(row.get("mention_rate") or "0")),
-            row.get("brand_key") or row.get("brand_name") or "",
-        )
-    )
 
 
 def _empty_payload(
@@ -550,7 +492,6 @@ def _empty_payload(
             "average_rank": [],
             "mention_count": [],
         },
-        "trends": _empty_trends(),
     }
 
 
@@ -564,7 +505,7 @@ def get_competitor_analysis(
     end_at: datetime | None = None,
     brand_scope: str = "top5",
 ) -> dict[str, Any]:
-    """聚合竞品分析页 KPI、榜单与趋势契约。"""
+    """聚合竞品分析页 KPI 与榜单；average_rank 仅含目标品牌与当前项目竞品。"""
     require_active_project(db, project_id)
     _validate_time_range(start_at, end_at)
     normalized_scope = brand_scope
@@ -641,16 +582,6 @@ def get_competitor_analysis(
     target_bucket = buckets[target_brand.id]
     target_row = _board_payload(target_bucket, target_brand_id=target_brand.id)
     boards = _build_boards(buckets, target_brand_id=target_brand.id)
-    # 模力指数运行：将 allRankings 中的未知品牌补入平均排名榜
-    if rank_source == "molizhishu":
-        _augment_average_rank_board_with_unknown_brands(
-            db,
-            run=run,
-            platform_codes=platform_codes,
-            start_at=start_at,
-            end_at=end_at,
-            boards=boards,
-        )
     if use_answer_recompute:
         top1_rate = (
             _compute_top1_rate_from_answers(
@@ -681,5 +612,4 @@ def get_competitor_analysis(
             "share_of_voice": target_row["share_of_voice"],
         },
         "boards": boards,
-        "trends": _empty_trends(),
     }

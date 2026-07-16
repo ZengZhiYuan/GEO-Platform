@@ -27,7 +27,7 @@ def get_competitor_analysis(
     brand_scope: str = Query(
         "top5",
         pattern="^(top5|all)$",
-        description="趋势品牌范围；P0 趋势返回空数组，P1 起按此参数裁剪",
+        description="品牌范围参数（top5 或 all）；当前仅校验并在响应中回显，未对榜单裁剪",
     ),
     db: Session = Depends(get_db),
 ) -> dict:
