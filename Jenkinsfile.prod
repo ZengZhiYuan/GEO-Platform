@@ -4,7 +4,7 @@
 // 场景：Jenkins 与生产 Docker 主机分离，生产主机不访问镜像仓库。
 // 刷新模式：仅刷新 Jenkins 参数配置。
 // 正常模式：手动选择 Tag → 检出 → 可选测试 → 构建镜像 → docker save/gzip
-//           → SHA-256 → 人工确认 → SFTP → 远端校验/docker load → Compose 发布。
+//           → SHA-256 → SFTP → 远端校验/docker load → Compose 发布。
 //
 // Jenkins 前置配置：
 //   1. Git Parameter Plugin，用于动态列出 v* Tag。
@@ -221,16 +221,6 @@ CHECKSUM_PATH="$CHECKSUM_NAME"
 docker save "$IMAGE_NAME:$SELECTED_TAG" | gzip > "$PACKAGE_PATH"
 sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
 '''
-            }
-        }
-
-        stage('Approve Production Deployment') {
-            when {
-                expression { return !params.REFRESH_ONLY }
-            }
-            steps {
-                input message: "确认将 ${env.SELECTED_TAG} 部署到生产服务器 ${env.PROD_HOST}？",
-                      ok: '确认部署'
             }
         }
 
