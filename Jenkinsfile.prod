@@ -2,8 +2,9 @@
 // GEO-Platform 生产环境 Jenkinsfile（Git Tag + Docker 离线镜像包 + SSH 部署）
 // -----------------------------------------------------------------------------
 // 场景：Jenkins 与生产 Docker 主机分离，生产主机不访问镜像仓库。
-// 流程：手动选择 Tag → 检出 → 可选测试 → 构建镜像 → docker save/gzip
-//       → SHA-256 → 人工确认 → SFTP → 远端校验/docker load → Compose 发布。
+// 刷新模式：仅刷新 Jenkins 参数配置。
+// 正常模式：手动选择 Tag → 检出 → 可选测试 → 构建镜像 → docker save/gzip
+//           → SHA-256 → SFTP → 远端校验/docker load → Compose 发布。
 //
 // Jenkins 前置配置：
 //   1. Git Parameter Plugin，用于动态列出 v* Tag。
@@ -26,6 +27,8 @@ pipeline {
         timeout(time: 60, unit: 'MINUTES')
         disableConcurrentBuilds()
         buildDiscarder(logRotator(numToKeepStr: '20'))
+        // 参数刷新时禁止 Declarative Pipeline 自动检出工作区。
+        skipDefaultCheckout(true)
     }
 
     environment {
@@ -46,6 +49,11 @@ pipeline {
             listSize: '0',
             tagFilter: 'v*',
             selectedValue: 'TOP'
+        )
+        booleanParam(
+            name: 'REFRESH_ONLY',
+            defaultValue: false,
+            description: '仅刷新 Jenkins 参数配置；跳过检出、测试、构建和部署。'
         )
         booleanParam(
             name: 'RUN_TESTS',
@@ -73,7 +81,19 @@ pipeline {
     }
 
     stages {
+        stage('Refresh Parameters') {
+            when {
+                expression { return params.REFRESH_ONLY }
+            }
+            steps {
+                echo 'Jenkins 生产参数配置已刷新；本次未执行检出、测试、构建和部署。'
+            }
+        }
+
         stage('Checkout') {
+            when {
+                expression { return !params.REFRESH_ONLY }
+            }
             steps {
                 script {
                     def tag = params.TAG?.trim()
@@ -95,6 +115,9 @@ pipeline {
         }
 
         stage('Validate Production Target') {
+            when {
+                expression { return !params.REFRESH_ONLY }
+            }
             steps {
                 script {
                     def host = params.PROD_HOST?.trim()
@@ -121,7 +144,10 @@ pipeline {
 
         stage('Test') {
             when {
-                expression { return params.RUN_TESTS }
+                allOf {
+                    expression { return !params.REFRESH_ONLY }
+                    expression { return params.RUN_TESTS }
+                }
             }
             steps {
                 writeFile file: 'Dockerfile.ci', text: """FROM python:3.11-slim
@@ -168,6 +194,9 @@ pytest-tmp
         }
 
         stage('Build and Package') {
+            when {
+                expression { return !params.REFRESH_ONLY }
+            }
             steps {
                 sh '''set -eu
 ARTIFACT_DIR="$WORKSPACE/.jenkins-artifacts"
@@ -195,14 +224,10 @@ sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
             }
         }
 
-        stage('Approve Production Deployment') {
-            steps {
-                input message: "确认将 ${env.SELECTED_TAG} 部署到生产服务器 ${env.PROD_HOST}？",
-                      ok: '确认部署'
-            }
-        }
-
         stage('Transfer and Deploy') {
+            when {
+                expression { return !params.REFRESH_ONLY }
+            }
             steps {
                 withCredentials([
                     sshUserPrivateKey(
@@ -294,7 +319,8 @@ cd "$PROD_DEPLOY_PATH"
 export APP_IMAGE_TAG="$SELECTED_TAG"
 docker compose config --quiet
 docker compose stop worker-collection worker-analysis worker-report scheduler
-docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head
+# 禁止迁移容器继承 SSH heredoc 的 stdin，避免吞掉后续 Compose 发布命令。
+docker compose run --rm -T api python -m alembic -c backend/alembic.ini upgrade head </dev/null
 docker compose up -d --no-build --pull never worker-collection worker-analysis worker-report scheduler
 docker compose up -d --no-build --pull never api
 docker compose ps
@@ -307,17 +333,25 @@ REMOTE_DEPLOY
 
     post {
         success {
-            echo "✅ 生产部署完成：${env.IMAGE_NAME}:${env.SELECTED_TAG} → ${env.PROD_HOST}"
+            script {
+                if (params.REFRESH_ONLY) {
+                    echo '✅ Jenkins 生产参数配置刷新完成'
+                } else {
+                    echo "✅ 生产部署完成：${env.IMAGE_NAME}:${env.SELECTED_TAG} → ${env.PROD_HOST}"
+                }
+            }
         }
         failure {
             echo "❌ 生产流水线失败，版本：${env.SELECTED_TAG ?: '未确定'}"
         }
         always {
             script {
-                sh 'rm -rf "$WORKSPACE/.jenkins-artifacts"'
-                if (params.RUN_TESTS) {
-                    sh 'docker rmi "$CI_IMAGE" 2>/dev/null || true'
-                    sh 'rm -f Dockerfile.ci Dockerfile.ci.dockerignore'
+                if (!params.REFRESH_ONLY) {
+                    sh 'rm -rf "$WORKSPACE/.jenkins-artifacts"'
+                    if (params.RUN_TESTS) {
+                        sh 'docker rmi "$CI_IMAGE" 2>/dev/null || true'
+                        sh 'rm -f Dockerfile.ci Dockerfile.ci.dockerignore'
+                    }
                 }
             }
         }
