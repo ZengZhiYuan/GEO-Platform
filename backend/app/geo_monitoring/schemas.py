@@ -1529,13 +1529,6 @@ class CompetitorAnalysisBoardsRead(BaseModel):
     mention_count: list[CompetitorAnalysisBoardRowRead] = Field(default_factory=list)
 
 
-class CompetitorAnalysisTrendsRead(BaseModel):
-    days: list[str] = Field(default_factory=list)
-    mention_rate: list[Any] = Field(default_factory=list)
-    average_rank: list[Any] = Field(default_factory=list)
-    mention_count: list[Any] = Field(default_factory=list)
-
-
 class CompetitorAnalysisOut(BaseModel):
     run_id: int | None = None
     brand_scope: str
@@ -1543,7 +1536,6 @@ class CompetitorAnalysisOut(BaseModel):
     has_analysis_data: bool
     kpis: CompetitorAnalysisKpiRead
     boards: CompetitorAnalysisBoardsRead
-    trends: CompetitorAnalysisTrendsRead
 
 
 class DashboardOverviewKpiRead(BaseModel):

@@ -35,6 +35,7 @@ APPROVED_DOCS = {
     "docs/change-notes/agent-llm-retry-control.md",
     "docs/change-notes/ai-generation-enable-thinking.md",
     "docs/change-notes/analysis-reliability-dashboard-non-null.md",
+    "docs/change-notes/competitor-analysis-average-rank-scope-and-trend-removal.md",
     "docs/change-notes/conversation-answer-brand-rank.md",
     "docs/change-notes/conversation-questions-export-format.md",
     "docs/change-notes/nacos-config-center.md",
