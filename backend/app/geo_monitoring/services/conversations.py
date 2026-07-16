@@ -46,6 +46,8 @@ from app.geo_monitoring.services.answer_metadata import (
     truncate_text,
 )
 from app.geo_monitoring.services.dashboard import _select_latest_run
+from app.geo_monitoring.services.exports import format_export_rate_percent
+from app.geo_monitoring.services.metadata import resolve_prompt_type_label
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.runs import get_run
 
@@ -819,14 +821,13 @@ def list_conversation_question_answers(
 
 _EXPORT_BATCH_SIZE = 1000
 _CONVERSATION_EXPORT_HEADERS = [
-    "问题ID",
     "问题文本",
     "问题类型",
-    "运行ID",
     "对话时间",
     "有效答案数",
     "可见度",
     "提及次数",
+    "品牌提及总次数",
     "平均排名",
     "Top1率",
     "Top3率",
@@ -835,6 +836,9 @@ _CONVERSATION_EXPORT_HEADERS = [
     "正面率",
     "中性率",
     "负面率",
+    "正向提及答案数",
+    "中性提及答案数",
+    "负向提及答案数",
 ]
 
 
@@ -886,7 +890,7 @@ def export_conversation_questions_rows(
     end_at: datetime | None = None,
     keyword: str | None = None,
 ) -> tuple[list[str], list[list[Any]]]:
-    """导出对话记录主表 CSV 行（Query 与列表接口一致）。"""
+    """导出对话记录主表 CSV 行（筛选条件与列表接口一致，列做展示格式化）。"""
     rows: list[list[Any]] = []
     for item in _collect_all_conversation_question_items(
         db,
@@ -897,24 +901,36 @@ def export_conversation_questions_rows(
         end_at=end_at,
         keyword=keyword,
     ):
+        sentiment = item.get("sentiment") or {}
+        if not isinstance(sentiment, dict):
+            sentiment = {
+                "positive": getattr(sentiment, "positive", 0),
+                "neutral": getattr(sentiment, "neutral", 0),
+                "negative": getattr(sentiment, "negative", 0),
+            }
+        brand_mention_total = item.get("brand_mention_total_count")
+        if brand_mention_total is None:
+            brand_mention_total = item["mention_count"]
         rows.append(
             [
-                item["prompt_id"],
                 item["prompt_text"],
-                item["prompt_type"],
-                item["run_id"],
+                resolve_prompt_type_label(item["prompt_type"]),
                 item.get("conversation_at"),
                 item["valid_answer_count"],
-                item.get("visibility_rate"),
+                format_export_rate_percent(item.get("visibility_rate")),
                 item["mention_count"],
+                brand_mention_total,
                 item.get("average_rank"),
-                item.get("top1_rate"),
-                item.get("top3_rate"),
-                item.get("top10_rate"),
-                item.get("share_of_voice"),
-                item.get("positive_rate"),
-                item.get("neutral_rate"),
-                item.get("negative_rate"),
+                format_export_rate_percent(item.get("top1_rate")),
+                format_export_rate_percent(item.get("top3_rate")),
+                format_export_rate_percent(item.get("top10_rate")),
+                format_export_rate_percent(item.get("share_of_voice")),
+                format_export_rate_percent(item.get("positive_rate")),
+                format_export_rate_percent(item.get("neutral_rate")),
+                format_export_rate_percent(item.get("negative_rate")),
+                int(sentiment.get("positive") or 0),
+                int(sentiment.get("neutral") or 0),
+                int(sentiment.get("negative") or 0),
             ]
         )
     return _CONVERSATION_EXPORT_HEADERS, rows

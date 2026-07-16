@@ -37,6 +37,7 @@ APPROVED_DOCS = {
     "docs/change-notes/analysis-reliability-dashboard-non-null.md",
     "docs/change-notes/competitor-analysis-average-rank-scope-and-trend-removal.md",
     "docs/change-notes/conversation-answer-brand-rank.md",
+    "docs/change-notes/conversation-questions-export-format.md",
     "docs/change-notes/nacos-config-center.md",
     "docs/change-notes/page-analytics-trends-overall-snapshot-align.md",
     "docs/change-notes/page-analytics-trends-per-platform-dedupe.md",

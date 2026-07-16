@@ -29,4 +29,6 @@ nh3>=0.2,<1
 reportlab>=4.2,<5
 # HTML->PDF 主路径：Chromium/Playwright；浏览器二进制由 Dockerfile 安装，不在运行期联网下载
 playwright==1.61.0
+# 对话记录等业务导出 xlsx（带表头样式）
+openpyxl>=3.1,<4
 nacos-sdk-python>=0.1.12,<1
