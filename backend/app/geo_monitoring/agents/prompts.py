@@ -213,6 +213,29 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "answer_indexes 为命中该标签的回答索引，必须来自上方列表。"
         ),
     ),
+    "classify_domain_source_types": PromptTemplate(
+        key="classify_domain_source_types",
+        version="1.0.0",
+        system=(
+            "你是网站域名类型分类器。只根据输入 domain、站点名和标题样本进行互斥分类，"
+            "不访问外部网站，不输出解释。只输出符合 JSON Schema 的 JSON。"
+        ),
+        user=(
+            "待分类域名 JSON：\n{items_json}\n\n"
+            "source_type 只能使用以下 8 种 code：\n"
+            "ota_travel=OTA/在线旅游/旅行预订平台；\n"
+            "government_official=政府/权威机构官方网站（如 .gov.cn）；\n"
+            "enterprise_official=企业/品牌/景区自有官网或官方独立域名；\n"
+            "news_media=新闻门户/行业媒体/资讯站；\n"
+            "content_social=内容社区/社交媒体/论坛/视频/博客平台；\n"
+            "local_life=本地生活/消费决策/电商购物/点评交易平台；\n"
+            "encyclopedia_qa=百科/知识库/问答知识站；\n"
+            "other=无法可靠判断或不属于以上类型。\n"
+            "互斥优先级：encyclopedia_qa > ota_travel > local_life > content_social > "
+            "news_media > government_official > enterprise_official > other。\n"
+            "必须只返回输入中存在的 domain，每个 domain 最多一项，不要遗漏。"
+        ),
+    ),
 }
 
 REPAIR_PROMPT_VERSION = "1.0.0"

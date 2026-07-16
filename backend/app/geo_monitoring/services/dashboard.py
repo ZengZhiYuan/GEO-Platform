@@ -146,7 +146,7 @@ def _build_per_platform_brand_trend_page(
     page: int,
     page_size: int,
 ) -> dict[str, Any]:
-    """单平台 + 品牌维度：同一品牌同一日历日只保留最新 snapshot，避免多次 run 冲突值。
+    """品牌维度 per_platform：同一品牌同一平台同一日历日只保留最新 snapshot。
 
     先取同日最大 ``snapshot_at``，再在该时刻集合内取最大 ``id``，避免
     ``max(snapshot_at)`` 与 ``max(id)`` 分属不同行时 join 不到任何记录。
@@ -155,16 +155,18 @@ def _build_per_platform_brand_trend_page(
     max_at_per_day = (
         select(
             MetricSnapshot.brand_id.label("brand_id"),
+            MetricSnapshot.platform_code.label("platform_code"),
             snap_date,
             func.max(MetricSnapshot.snapshot_at).label("max_snapshot_at"),
         )
         .where(*conditions)
-        .group_by(MetricSnapshot.brand_id, snap_date)
+        .group_by(MetricSnapshot.brand_id, MetricSnapshot.platform_code, snap_date)
         .subquery()
     )
     latest_id_per_day = (
         select(
             MetricSnapshot.brand_id.label("brand_id"),
+            MetricSnapshot.platform_code.label("platform_code"),
             snap_date,
             func.max(MetricSnapshot.id).label("max_id"),
         )
@@ -172,13 +174,14 @@ def _build_per_platform_brand_trend_page(
             max_at_per_day,
             and_(
                 MetricSnapshot.brand_id == max_at_per_day.c.brand_id,
+                MetricSnapshot.platform_code == max_at_per_day.c.platform_code,
                 _snapshot_calendar_date(MetricSnapshot.snapshot_at)
                 == max_at_per_day.c.snap_date,
                 MetricSnapshot.snapshot_at == max_at_per_day.c.max_snapshot_at,
             ),
         )
         .where(*conditions)
-        .group_by(MetricSnapshot.brand_id, snap_date)
+        .group_by(MetricSnapshot.brand_id, MetricSnapshot.platform_code, snap_date)
         .subquery()
     )
     total = db.scalar(select(func.count()).select_from(latest_id_per_day)) or 0
@@ -214,6 +217,7 @@ def _build_overall_trend_page(
     - 比率类指标：metric_value = sum(numerator) / sum(denominator)，按分子/分母加权。
     - 计数类指标（_OVERALL_SUM_COUNT_METRICS）：metric_value = sum(numerator)，确定性求和。
     - 完整率：按 denominator 加权平均，无 denominator 时退化为简单平均。
+    - 同一日历日多次 run：仅保留 snapshot_at 最新的那次 run（同刻取 max(run_id)）。
     聚合与分页下推到数据库，避免一次性拉全量快照再在内存分页。
     """
     if metric_code in _OVERALL_UNSUPPORTED_METRICS:
@@ -223,7 +227,39 @@ def _build_overall_trend_page(
         )
     is_count_metric = metric_code in _OVERALL_SUM_COUNT_METRICS
 
-    max_snapshot_at = func.max(MetricSnapshot.snapshot_at).label("snapshot_at")
+    run_snapshot = (
+        select(
+            MetricSnapshot.run_id.label("run_id"),
+            MetricSnapshot.prompt_set_version.label("prompt_set_version"),
+            func.max(MetricSnapshot.snapshot_at).label("snapshot_at"),
+        )
+        .where(*conditions)
+        .group_by(MetricSnapshot.run_id, MetricSnapshot.prompt_set_version)
+        .subquery()
+    )
+    # 同一日历日多次 run 只保留最新一次：先 max(snapshot_at)，同刻再 max(run_id)。
+    run_snapshot_date = func.date(run_snapshot.c.snapshot_at)
+    latest_at_per_day = (
+        select(
+            run_snapshot_date.label("snap_date"),
+            func.max(run_snapshot.c.snapshot_at).label("max_snapshot_at"),
+        )
+        .group_by(run_snapshot_date)
+        .subquery()
+    )
+    latest_run_per_day = (
+        select(func.max(run_snapshot.c.run_id).label("run_id"))
+        .join(
+            latest_at_per_day,
+            and_(
+                func.date(run_snapshot.c.snapshot_at) == latest_at_per_day.c.snap_date,
+                run_snapshot.c.snapshot_at == latest_at_per_day.c.max_snapshot_at,
+            ),
+        )
+        .group_by(func.date(run_snapshot.c.snapshot_at))
+        .subquery()
+    )
+    run_snapshot_at = run_snapshot.c.snapshot_at
     grouped_query = (
         select(
             MetricSnapshot.run_id,
@@ -231,18 +267,30 @@ def _build_overall_trend_page(
             MetricSnapshot.prompt_set_version,
             func.sum(MetricSnapshot.numerator).label("numerator"),
             func.sum(MetricSnapshot.denominator).label("denominator"),
-            max_snapshot_at,
+            run_snapshot_at.label("snapshot_at"),
             func.sum(MetricSnapshot.completeness_rate * MetricSnapshot.denominator).label(
                 "completeness_weighted"
             ),
             func.sum(MetricSnapshot.completeness_rate).label("completeness_sum"),
             func.count().label("row_count"),
         )
+        .join(
+            run_snapshot,
+            and_(
+                MetricSnapshot.run_id == run_snapshot.c.run_id,
+                MetricSnapshot.prompt_set_version == run_snapshot.c.prompt_set_version,
+            ),
+        )
+        .join(
+            latest_run_per_day,
+            MetricSnapshot.run_id == latest_run_per_day.c.run_id,
+        )
         .where(*conditions)
         .group_by(
             MetricSnapshot.run_id,
             MetricSnapshot.brand_id,
             MetricSnapshot.prompt_set_version,
+            run_snapshot_at,
         )
     )
 
@@ -251,7 +299,7 @@ def _build_overall_trend_page(
     rows = list(
         db.execute(
             grouped_query.order_by(
-                max_snapshot_at.desc(),
+                run_snapshot_at.desc(),
                 MetricSnapshot.run_id.desc(),
                 MetricSnapshot.brand_id.desc(),
             )
@@ -316,8 +364,9 @@ def build_project_trends(
 
     - platform_scope=per_platform（默认）：沿用历史按平台维度返回的逻辑，出参不变。
     - platform_scope=overall：聚合所有平台为一条整体趋势序列，platform_code 出参为 null。
-    - platform_scope=overall 时可传 platform_codes 限定参与聚合的平台集合。
-    - per_platform + platform_code + 品牌维度：同一品牌同一日历日仅保留最新 snapshot。
+    - platform_scope=overall / per_platform 均可传 platform_codes 限定平台集合。
+    - platform_scope=overall：同一日历日多次 run 仅保留最新一次。
+    - per_platform + 品牌维度 + 平台过滤：同一品牌同一平台同一日历日仅保留最新 snapshot。
     - brand_id / brand_ids 二选一；brand_ids 一次返回多个品牌的品牌维度趋势。
     """
     require_active_project(db, project_id)
@@ -356,15 +405,16 @@ def build_project_trends(
         conditions.append(MetricSnapshot.brand_id.in_(brand_ids))
     else:
         conditions.append(MetricSnapshot.brand_id.is_(None))
-    if platform_scope == PLATFORM_SCOPE_OVERALL:
-        if normalized_platform_codes:
-            conditions.append(MetricSnapshot.platform_code.in_(normalized_platform_codes))
-    elif platform_code:
+    if platform_code:
         conditions.append(MetricSnapshot.platform_code == platform_code)
+    elif normalized_platform_codes:
+        conditions.append(MetricSnapshot.platform_code.in_(normalized_platform_codes))
     if start_at is not None:
         conditions.append(MetricSnapshot.snapshot_at >= start_at)
     if end_at is not None:
         conditions.append(MetricSnapshot.snapshot_at <= end_at)
+
+    has_platform_filter = bool(platform_code or normalized_platform_codes)
 
     if platform_scope == PLATFORM_SCOPE_OVERALL:
         return _build_overall_trend_page(
@@ -375,7 +425,7 @@ def build_project_trends(
             page_size=page_size,
         )
 
-    if platform_code and has_brand_dimension:
+    if has_brand_dimension and has_platform_filter:
         return _build_per_platform_brand_trend_page(
             db,
             conditions=conditions,
@@ -544,7 +594,17 @@ def _load_platform_catalog(db: Session, platform_codes: list[str]) -> dict[str, 
         .scalars()
         .all()
     )
-    return {row.platform_code: row.platform_name for row in rows}
+    from app.geo_monitoring.services.metadata import (
+        _BASE_PLATFORM_LABELS,
+        _resolve_base_platform,
+    )
+
+    return {
+        row.platform_code: _BASE_PLATFORM_LABELS.get(
+            _resolve_base_platform(row), row.platform_name
+        )
+        for row in rows
+    }
 
 
 def _load_collection_stats(db: Session, run_id: int) -> dict[str, dict[str, int]]:

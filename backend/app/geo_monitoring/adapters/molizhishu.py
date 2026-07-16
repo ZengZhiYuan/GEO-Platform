@@ -34,6 +34,9 @@ _ICON_OBJECT_URL_KEYS = ("url", "src", "href", "raw")
 MOLIZHISHU_CALLBACK_PATH = "/api/geo-monitoring/provider-callbacks/molizhishu"
 CALLBACK_TOKEN_HEADER = "X-Callback-Token"
 MOLIZHISHU_MODELS_UNAVAILABLE_MESSAGE = "模力指数模型列表暂不可用，请稍后重试"
+# collection 层把预构造的提交上下文（监控词/别名/竞品）放入 PlatformQuery.metadata，
+# 供非 batch 单任务提交与 batch 提交复用同一构造结果，保证两条路径行为一致。
+MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY = "molizhishu_submit_context"
 
 
 class MolizhishuPendingError(AdapterError):
@@ -192,6 +195,7 @@ class MolizhishuAdapter:
         }
         if region_code:
             payload["regionCode"] = [region_code]
+        payload.update(_submit_context_fields(metadata))
         callback = resolve_molizhishu_submit_callback(metadata or {})
         if callback is not None:
             callback_url, callback_headers = callback
@@ -282,6 +286,7 @@ async def submit_molizhishu_shared_batch(
     }
     if region_code:
         payload["regionCode"] = [region_code]
+    payload.update(_submit_context_fields(metadata))
     callback = resolve_molizhishu_submit_callback(metadata or {})
     if callback is not None:
         callback_url, callback_headers = callback
@@ -568,10 +573,7 @@ def _extract_icon_url(item: dict[str, Any]) -> str | None:
 
 def _extract_citations(data: dict[str, Any]) -> list[dict[str, Any]]:
     payload = _result_payload(data)
-    citations = _map_citation_list(payload.get("citationList"))
-    if citations:
-        return citations
-    return _map_reference_list(payload.get("referenceList"))
+    return _map_citation_list(payload.get("citationList"))
 
 
 def _map_citation_list(raw: Any) -> list[dict[str, Any]]:
@@ -587,32 +589,8 @@ def _map_citation_list(raw: Any) -> list[dict[str, Any]]:
             "title": _text_or_none(item.get("title")),
             "snippet": _text_or_none(snippet),
             "quoted_text": _text_or_none(snippet),
-            "source_type": "web",
+            "source_type": None,
             "site_name": _text_or_none(item.get("siteName") or item.get("site")),
-            "icon_url": _extract_icon_url(item),
-        }
-        citation_no = _provider_citation_no(item)
-        if citation_no is not None:
-            citation["citation_no"] = citation_no
-        citations.append(citation)
-    return citations
-
-
-def _map_reference_list(raw: Any) -> list[dict[str, Any]]:
-    if not isinstance(raw, list):
-        return []
-    citations: list[dict[str, Any]] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        summary = item.get("summary")
-        citation = {
-            "url": _text_or_none(item.get("url")),
-            "title": _text_or_none(item.get("title")),
-            "snippet": _text_or_none(summary),
-            "quoted_text": _text_or_none(summary),
-            "source_type": "web",
-            "site_name": _text_or_none(item.get("site") or item.get("siteName")),
             "icon_url": _extract_icon_url(item),
         }
         citation_no = _provider_citation_no(item)
@@ -689,6 +667,65 @@ def _strip_callback_token_query(url: str) -> str:
             "",
         )
     )
+
+
+def _submit_context_fields(metadata: dict[str, Any] | None) -> dict[str, Any]:
+    """从 metadata 提取提交上下文业务字段（监控词/别名/竞品）。
+
+    字段口径以官方 submit-task 文档为准：
+    - ``monitorKeywords``：单个非空字符串（目标品牌监控词）。
+    - ``monitorKeywordAliases``：非空字符串数组（监控词别名）。
+    - ``competitors``：``{name, aliases?}`` 对象数组（竞品词，name 非空）。
+
+    上下文由 collection 层预构造并放在 ``MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY``。
+    空值省略（不发空数组/空串），忽略非法结构。官方规则：``competitors`` 依赖
+    ``monitorKeywords``，无监控词时丢弃竞品与别名，避免 provider 因缺 ``monitorKeywords`` 拒绝。
+    """
+    if not isinstance(metadata, dict):
+        return {}
+    context = metadata.get(MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY)
+    if not isinstance(context, dict):
+        return {}
+
+    keyword = context.get("monitorKeywords")
+    if not isinstance(keyword, str) or not keyword.strip():
+        # 无监控词时不下发任何品牌分析字段（竞品依赖 monitorKeywords）。
+        return {}
+
+    fields: dict[str, Any] = {"monitorKeywords": keyword.strip()}
+
+    aliases = context.get("monitorKeywordAliases")
+    if isinstance(aliases, list):
+        cleaned_aliases = [
+            item.strip() for item in aliases if isinstance(item, str) and item.strip()
+        ]
+        if cleaned_aliases:
+            fields["monitorKeywordAliases"] = cleaned_aliases
+
+    competitors = context.get("competitors")
+    if isinstance(competitors, list):
+        cleaned_competitors: list[dict[str, Any]] = []
+        for competitor in competitors:
+            if not isinstance(competitor, dict):
+                continue
+            name = competitor.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            entry: dict[str, Any] = {"name": name.strip()}
+            competitor_aliases = competitor.get("aliases")
+            if isinstance(competitor_aliases, list):
+                cleaned = [
+                    item.strip()
+                    for item in competitor_aliases
+                    if isinstance(item, str) and item.strip()
+                ]
+                if cleaned:
+                    entry["aliases"] = cleaned
+            cleaned_competitors.append(entry)
+        if cleaned_competitors:
+            fields["competitors"] = cleaned_competitors
+
+    return fields
 
 
 def resolve_molizhishu_submit_callback(

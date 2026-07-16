@@ -12,7 +12,7 @@ alwaysApply: true
 1. 只要用户提出线上版本、生产发布、production readiness、MVP 模块整改、Mock/Fake/Stub 清理、真实第三方采集、真实 Agent LLM、鉴权/租户、镜像安全、Docker 瘦身、线上 smoke、O0–O10 等需求，默认进入本规则。
 2. 用户只写 `执行 Task O0`、`执行 O3`、`执行 Task O7：鉴权、租户与权限边界` 等简短 prompt 时，自动按 `docs/superpowers/plans/2026-06-30-production-readiness-remediation.md` 定位任务。
 3. O 系列任务优先处理生产安全、配置 fail-fast、真实 provider/Agent 闭环和鉴权；若同一请求同时涉及 P 系列接口缺口或 M 系列模力指数替换，以用户当次指令为准，并说明采用哪个任务书为主。
-4. 发生口径冲突时，按以下顺序处理：用户当次指令 > `AGENTS.md` / `.cursor/rules/*` > 线上整改任务书 > `docs/Cursor模力指数API替换Aidso开发任务书.md` > `docs/Cursor接口缺口开发任务书.md` > `docs/API接口文档.md` / 当前代码实现 > 历史 MVP V2 任务书。
+4. 发生口径冲突时，按以下顺序处理：用户当次指令 > `AGENTS.md` / `.cursor/rules/*` > 当前代码与自动化测试 > `docs/API接口文档.md` / `docs/采集任务生命周期说明.md` / README > 线上整改任务书与已合入变更片段 > 历史资料。
 
 ## 读取策略
 
@@ -20,7 +20,7 @@ alwaysApply: true
 2. 按 Task 局部读取相关文档：
    - 安全/镜像：`Dockerfile`、`.dockerignore`、`backend/tests/test_security.py`、`backend/tests/test_deployment_contract.py`
    - 配置：`backend/app/core/config.py`、`.env.example`、README、`docs/API接口文档.md`
-   - 模力指数真实采集：M 系列任务书索引、`docs/API测试文档.md`、`docs/采集任务生命周期说明.md`
+   - 模力指数真实采集：当前 adapter/service/worker 代码、同模块自动化测试、`docs/API接口文档.md`、`docs/采集任务生命周期说明.md` 和相关 `docs/change-notes/`
    - Agent LLM：`backend/app/geo_monitoring/agents/`、`backend/app/geo_monitoring/services/analysis.py`
    - 鉴权/租户：`backend/app/core/`、`backend/app/geo_monitoring/api/`、API 文档
 3. 不要读取、打印或提交 `.env` 真实值；如需判断配置状态，只输出“已配置/为空/true/false/缺失”等脱敏状态。
@@ -35,7 +35,7 @@ alwaysApply: true
 5. 可自动测试的行为变更和 bug 修复采用 Red-Green TDD；配置、部署和文档等豁免场景执行与风险匹配的替代验证，再做最小范围更新。
 6. 实现时严禁把测试默认值、Fake LLM、StubBroker、mock URL 或硬编码凭证作为生产兜底。
 7. 按任务书执行验收命令；真实第三方接口 smoke 只能手动显式开启，并说明费用风险。
-8. 同步相关文档和规则：`docs/API接口文档.md`、`docs/API测试文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README、Docker/部署说明或 `.cursor/rules/*`。
+8. 同步相关文档和规则：`docs/API接口文档.md`、`docs/采集任务生命周期说明.md`、`.env.example`、README、Docker/部署说明或 `.cursor/rules/*`。
 9. 改动 `backend/` 源码且验收通过后执行 CodeGraph 更新。
 10. 汇报变更、验证证据、未覆盖风险和下一步建议。
 

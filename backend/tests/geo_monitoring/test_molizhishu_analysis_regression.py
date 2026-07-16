@@ -368,7 +368,7 @@ def test_molizhishu_dashboard_uses_platform_catalog_name(
 
     platform = data["platforms"][0]
     assert platform["platform_code"] == _MOLIZHISHU_PLATFORM_CODE
-    assert platform["platform_name"] == _MOLIZHISHU_PLATFORM_META["platform_name"]
+    assert platform["platform_name"] == "DeepSeek"
     assert platform["analysis"]["valid_answer_count"] == 1
     assert platform["analysis"]["brand_mention_rate"] is not None
 

@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 
@@ -11,10 +12,13 @@ def read_root_file(name: str) -> str:
 def test_backend_dockerfile_builds_single_reusable_runtime_image():
     dockerfile = read_root_file("Dockerfile")
 
-    assert "FROM python:3.11-slim" in dockerfile
+    assert "FROM ${GEO_PLAYWRIGHT_BASE_IMAGE}" in dockerfile
     assert "backend/requirements.txt" in dockerfile
     assert "COPY backend" in dockerfile
-    assert "USER appuser" in dockerfile
+    user_instructions = [
+        line.strip() for line in dockerfile.splitlines() if line.strip().startswith("USER ")
+    ]
+    assert user_instructions == []
     assert "REPORT_STORAGE_DIR=/app/backend/data/reports" in dockerfile
     assert "uvicorn" in dockerfile
 
@@ -116,6 +120,172 @@ def test_dockerignore_excludes_manual_scripts_and_dev_artifacts():
         "data/",
     ):
         assert entry in entries, f"missing .dockerignore entry: {entry}"
+
+
+def test_jenkins_uses_scm_tag_without_latest_tag_fallback():
+    jenkinsfile = read_root_file("Jenkinsfile")
+
+    assert "env.TAG_NAME?.trim()" in jenkinsfile
+    assert "env.BRANCH_NAME?.trim()" in jenkinsfile
+    assert "git show-ref --verify --quiet" in jenkinsfile
+    assert "params.TAG?.trim()" in jenkinsfile
+    assert "git tag --sort=-version:refname" not in jenkinsfile
+    assert "if (checkoutRequired)" in jenkinsfile
+
+
+def test_jenkins_ci_context_includes_tests_without_weakening_production_context():
+    jenkinsfile = read_root_file("Jenkinsfile")
+    production_ignore = read_root_file(".dockerignore")
+    match = re.search(
+        r"writeFile file: 'Dockerfile\.ci\.dockerignore', text: \"\"\"(.*?)\"\"\"",
+        jenkinsfile,
+        re.DOTALL,
+    )
+
+    assert match is not None
+    ci_entries = {
+        line.strip()
+        for line in match.group(1).splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    assert "backend/tests" not in ci_entries
+    assert "backend/app/test" in ci_entries
+    assert "backend/scripts" in ci_entries
+    assert "backend/tests" in production_ignore.splitlines()
+    assert "rm -f Dockerfile.ci Dockerfile.ci.dockerignore" in jenkinsfile
+
+
+def test_jenkins_test_stage_is_disabled_by_default_and_controls_cleanup():
+    jenkinsfile = read_root_file("Jenkinsfile")
+    test_stage = jenkinsfile.split("stage('Test')", 1)[1].split("stage('Build')", 1)[0]
+    post_actions = jenkinsfile.split("post {", 1)[1]
+
+    assert re.search(
+        r"booleanParam\(\s*name: 'RUN_TESTS',\s*defaultValue: false,",
+        jenkinsfile,
+    )
+    assert "expression { return !params.REFRESH_ONLY }" in test_stage
+    assert "expression { return params.RUN_TESTS }" in test_stage
+    assert "if (!params.REFRESH_ONLY && params.RUN_TESTS)" in post_actions
+    assert 'docker rmi "$CI_IMAGE"' in post_actions
+    assert "rm -f Dockerfile.ci Dockerfile.ci.dockerignore" in post_actions
+
+
+def test_jenkins_tag_parameter_uses_single_scm_repo_and_prefers_latest_v_tag():
+    jenkinsfile = read_root_file("Jenkinsfile")
+    tag_parameter = jenkinsfile.split("gitParameter(", 1)[1].split(
+        "booleanParam(", 1
+    )[0]
+
+    assert "tagFilter: 'v*'" in tag_parameter
+    assert "selectedValue: 'TOP'" in tag_parameter
+    assert "useRepository:" not in tag_parameter
+
+
+def test_jenkins_tag_parameter_renders_as_standard_dropdown():
+    jenkinsfile = read_root_file("Jenkinsfile")
+    tag_parameter = jenkinsfile.split("gitParameter(", 1)[1].split(
+        "booleanParam(", 1
+    )[0]
+
+    assert "quickFilterEnabled: false" in tag_parameter
+    assert "listSize: '0'" in tag_parameter
+
+
+def test_jenkins_refresh_only_skips_checkout_build_and_deploy():
+    jenkinsfile = read_root_file("Jenkinsfile")
+    assert "stage('Refresh Parameters')" in jenkinsfile
+
+    refresh_stage = jenkinsfile.split("stage('Refresh Parameters')", 1)[1].split(
+        "stage('Checkout')", 1
+    )[0]
+    checkout_stage = jenkinsfile.split("stage('Checkout')", 1)[1].split(
+        "stage('Test')", 1
+    )[0]
+    build_stage = jenkinsfile.split("stage('Build')", 1)[1].split(
+        "stage('Deploy')", 1
+    )[0]
+    deploy_stage = jenkinsfile.split("stage('Deploy')", 1)[1].split("post {", 1)[0]
+    post_actions = jenkinsfile.split("post {", 1)[1]
+
+    assert re.search(
+        r"booleanParam\(\s*name: 'REFRESH_ONLY',\s*defaultValue: false,",
+        jenkinsfile,
+    )
+    assert "skipDefaultCheckout(true)" in jenkinsfile
+    assert "expression { return params.REFRESH_ONLY }" in refresh_stage
+    assert "Jenkins 参数配置已刷新" in refresh_stage
+    assert "expression { return !params.REFRESH_ONLY }" in checkout_stage
+    assert "checkout scm" in checkout_stage
+    assert "expression { return !params.REFRESH_ONLY }" in build_stage
+    assert "expression { return !params.REFRESH_ONLY }" in deploy_stage
+    assert "if (params.REFRESH_ONLY)" in post_actions
+
+
+def test_jenkins_builds_fail_fast_when_local_playwright_base_is_missing():
+    expected_image = "geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1"
+
+    for filename in ("Jenkinsfile", "Jenkinsfile.prod"):
+        jenkinsfile = read_root_file(filename)
+
+        assert f"GEO_PLAYWRIGHT_BASE_IMAGE = '{expected_image}'" in jenkinsfile
+        assert 'docker image inspect "$GEO_PLAYWRIGHT_BASE_IMAGE" >/dev/null 2>&1' in jenkinsfile
+        assert (
+            '--build-arg '
+            'GEO_PLAYWRIGHT_BASE_IMAGE="$GEO_PLAYWRIGHT_BASE_IMAGE"'
+        ) in jenkinsfile
+        assert "missing local Playwright base image" in jenkinsfile
+
+
+def test_prod_jenkins_is_manual_and_uses_bound_ssh_credentials():
+    jenkinsfile = read_root_file("Jenkinsfile.prod")
+
+    assert "pollSCM(" not in jenkinsfile
+    assert "name: 'PROD_HOST'" in jenkinsfile
+    assert "name: 'PROD_SSH_PORT'" in jenkinsfile
+    assert "name: 'PROD_DEPLOY_PATH'" in jenkinsfile
+    assert "credentialsId: 'geo-platform-prod-ssh'" in jenkinsfile
+    assert "credentialsId: 'geo-platform-prod-known-hosts'" in jenkinsfile
+    assert "StrictHostKeyChecking=yes" in jenkinsfile
+    assert "stage('Approve Production Deployment')" in jenkinsfile
+    assert "input message:" in jenkinsfile
+
+
+def test_prod_jenkins_transfers_verified_image_archive_without_registry():
+    jenkinsfile = read_root_file("Jenkinsfile.prod")
+
+    assert 'docker save "$IMAGE_NAME:$SELECTED_TAG" | gzip' in jenkinsfile
+    assert 'sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"' in jenkinsfile
+    assert "sftp" in jenkinsfile
+    assert 'put "$PACKAGE_PATH" "$REMOTE_PACKAGE.part"' in jenkinsfile
+    assert 'rename "$REMOTE_PACKAGE.part" "$REMOTE_PACKAGE"' in jenkinsfile
+    assert 'sha256sum --check "$REMOTE_CHECKSUM"' in jenkinsfile
+    assert 'gzip -dc "$REMOTE_PACKAGE" | docker load' in jenkinsfile
+    assert "trap cleanup_remote_artifacts EXIT" in jenkinsfile
+    assert 'rm -f "$1" "$2" "$1.part" "$2.part"' in jenkinsfile
+    assert "docker push" not in jenkinsfile
+    assert "docker compose pull" not in jenkinsfile
+
+
+def test_prod_jenkins_preserves_release_order_after_docker_load():
+    jenkinsfile = read_root_file("Jenkinsfile.prod")
+
+    load_image = jenkinsfile.index('gzip -dc "$REMOTE_PACKAGE" | docker load')
+    stop_workers = jenkinsfile.index(
+        "docker compose stop worker-collection worker-analysis worker-report scheduler"
+    )
+    migrate = jenkinsfile.index(
+        "docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head"
+    )
+    start_workers = jenkinsfile.index(
+        "docker compose up -d --no-build --pull never "
+        "worker-collection worker-analysis worker-report scheduler"
+    )
+    start_api = jenkinsfile.index(
+        "docker compose up -d --no-build --pull never api"
+    )
+
+    assert load_image < stop_workers < migrate < start_workers < start_api
 
 
 def test_legacy_workers_package_is_removed():

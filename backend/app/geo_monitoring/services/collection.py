@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -101,6 +102,9 @@ class TaskSnapshot:
     request_json: dict[str, Any] | None
     reclaim: bool
     provider_callback_url: str | None = None
+    # 预构造的模力指数提交上下文字段（monitorKeywords/monitorKeywordAliases/competitors）；
+    # 非模力指数或无上下文时为 None。
+    molizhishu_submit_context: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -706,10 +710,17 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
                 # 否则 provider 按 prompts×platforms 展开的 subTaskList 会与本地数量不一致
                 ensure_provider_batch_rectangular(items)
                 from app.geo_monitoring.adapters.molizhishu import (
+                    MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY,
                     extract_molizhishu_subtask_list,
                     submit_molizhishu_shared_batch,
                 )
+                from app.geo_monitoring.services.molizhishu_submit_context import (
+                    load_molizhishu_submit_context,
+                )
 
+                # 提交前一次性加载项目上下文（竞品/核心词/别名）并构造提交字段，
+                # 不放进外部 API 调用的长事务；空上下文自动省略业务字段。
+                submit_context = load_molizhishu_submit_context(db, run.project_id)
                 submit_data = await submit_molizhishu_shared_batch(
                     prompts=prompts,
                     platforms=platforms,
@@ -717,7 +728,12 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
                     base_url=settings.MOLIZHISHU_BASE_URL,
                     timeout_seconds=settings.MOLIZHISHU_REQUEST_TIMEOUT_SECONDS,
                     region_code=run.region_code,
-                    metadata={"provider_callback_url": run.provider_callback_url},
+                    metadata={
+                        "provider_callback_url": run.provider_callback_url,
+                        MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY: (
+                            submit_context.as_payload_fields()
+                        ),
+                    },
                 )
                 payload = submit_data.get("data")
                 provider_task_id = (
@@ -1368,6 +1384,22 @@ def _claim_task_for_execution(
             _after_task_terminal(db, run_id)
             return None
 
+        # 模力指数单任务提交需附带项目上下文（监控词/别名/竞品）。
+        # 必须在标记 running 并 commit 之前加载：认领阶段异常不会被 execute_query_task
+        # 的 try 捕获（其 try 从 _collect_platform_answer 才开始）。若放在 commit 之后
+        # 加载失败，任务会卡在 running 只能等 stale reclaim；放在 commit 之前失败则会
+        # 丢弃尚未提交的 running 状态，任务保持 pending/queued 可被正常重新认领。
+        molizhishu_submit_context: dict[str, Any] | None = None
+        if run.collection_source == "molizhishu":
+            from app.geo_monitoring.services.molizhishu_submit_context import (
+                load_molizhishu_submit_context,
+            )
+
+            context_fields = load_molizhishu_submit_context(
+                db, run.project_id
+            ).as_payload_fields()
+            molizhishu_submit_context = context_fields or None
+
         if not reclaim and not _is_provider_pending_poll(task):
             task.attempt_count += 1
         # 更新为 running 并返回执行快照
@@ -1396,6 +1428,7 @@ def _claim_task_for_execution(
             request_json=task.request_json,
             reclaim=reclaim,
             provider_callback_url=run.provider_callback_url,
+            molizhishu_submit_context=molizhishu_submit_context,
         )
     finally:
         db.close()
@@ -1548,7 +1581,20 @@ def _write_platform_answer_to_session(
 ) -> bool:
     """在同一 session 内写入答案；返回 True 表示新写入，False 表示重复或跳过。"""
     now = now_store()
-    normalized_text = normalize_answer_text(platform_answer.text)
+    allowed_citation_nos = {
+        citation.get("citation_no") or index
+        for index, citation in enumerate(platform_answer.citations, start=1)
+    }
+    answer_text = re.sub(
+        r"\[(?:citation|reference):(\d+)\]",
+        lambda match: (
+            match.group(0)
+            if int(match.group(1)) in allowed_citation_nos
+            else ""
+        ),
+        platform_answer.text,
+    )
+    normalized_text = normalize_answer_text(answer_text)
     # 并发软删除防御（如停止监测）：用带 is_deleted 过滤的查询而不是 db.get 的身份映射
     # 缓存对象，确保看到其它会话已提交的软删除，避免在已软删除 run / task 下回写新答案。
     task = db.execute(
@@ -1591,7 +1637,7 @@ def _write_platform_answer_to_session(
         task_id=task.id,
         platform_code=snapshot.platform_code,
         prompt_id=snapshot.prompt_id,
-        raw_text=platform_answer.text,
+        raw_text=answer_text,
         normalized_text=normalized_text,
         model_name=platform_answer.model,
         prompt_tokens=int(platform_answer.usage.get("prompt_tokens") or 0),
@@ -1772,6 +1818,14 @@ def _build_platform_query_metadata(
         metadata["region_code"] = snapshot.region_code
     if snapshot.provider_callback_url:
         metadata["provider_callback_url"] = snapshot.provider_callback_url
+    if snapshot.molizhishu_submit_context:
+        from app.geo_monitoring.adapters.molizhishu import (
+            MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY,
+        )
+
+        metadata[MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY] = (
+            snapshot.molizhishu_submit_context
+        )
     if (
         snapshot.collection_source == "aidso"
         and snapshot.platform_code in AIDSO_PLATFORM_MAPPINGS
@@ -2836,7 +2890,9 @@ def extract_domain(url: str | None) -> str | None:
     if not url:
         return None
     host = urlparse(url).hostname
-    return host.lower() if host else None
+    from app.geo_monitoring.analysis.sources import normalize_domain
+
+    return normalize_domain(host)
 
 
 # 将 datetime 统一转为 UTC aware（读取存储时间时使用）

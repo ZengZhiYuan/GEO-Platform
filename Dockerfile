@@ -1,12 +1,11 @@
-FROM python:3.11-slim
+# syntax=docker/dockerfile:1.7
 
-ARG APT_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/debian
-ARG APT_SECURITY_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/debian-security
+ARG GEO_PLAYWRIGHT_BASE_IMAGE=geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1
+FROM ${GEO_PLAYWRIGHT_BASE_IMAGE}
+
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 ARG PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn
 
-# Chromium/crashpad 在容器内需要可写的 HOME 与 XDG 缓存/配置目录，否则启动期报
-# chrome_crashpad_handler: --database is required / signal=SIGTRAP
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app/backend \
@@ -20,60 +19,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_RETRIES=5 \
     HOME=/home/appuser \
     XDG_CACHE_HOME=/tmp/.cache \
-    XDG_CONFIG_HOME=/tmp/.config
+    XDG_CONFIG_HOME=/tmp/.config \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 WORKDIR /app
 
-RUN set -eux; \
-    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
-        sed -i \
-            -e "s|http://deb.debian.org/debian-security|${APT_SECURITY_MIRROR}|g" \
-            -e "s|http://deb.debian.org/debian|${APT_MIRROR}|g" \
-            /etc/apt/sources.list.d/debian.sources; \
-    elif [ -f /etc/apt/sources.list ]; then \
-        sed -i \
-            -e "s|http://deb.debian.org/debian-security|${APT_SECURITY_MIRROR}|g" \
-            -e "s|http://deb.debian.org/debian|${APT_MIRROR}|g" \
-            /etc/apt/sources.list; \
-    fi; \
-    apt-get update \
-    && apt-get install -y --no-install-recommends tzdata \
-    && rm -rf /var/lib/apt/lists/* \
-    && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime \
-    && echo $TZ > /etc/timezone
-
-# 报告 HTML->PDF 主路径：安装 Chromium 与中文字体；运行期不联网下载浏览器
-# 若目标镜像源无 chromium 包，可改用 chromium-browser 或通过 REPORT_CHROMIUM_EXECUTABLE_PATH 指定宿主浏览器
-# fonts-wqy-microhei 提供 TrueType 轮廓的 /usr/share/fonts/truetype/wqy/wqy-microhei.ttc，
-# ReportLab 的 TTFont 能正确注册；避免只装 fonts-noto-cjk（PostScript 轮廓 TTC）时 fallback 无可用 TTF 字体。
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-       chromium \
-       fonts-noto-cjk \
-       fonts-noto-color-emoji \
-       fonts-wqy-microhei \
-       gosu \
-    && rm -rf /var/lib/apt/lists/*
-
-# appuser 主目录设为 /home/appuser；同时预建 Chromium 可写运行目录（HOME、XDG 缓存/配置），
-# 避免 chrome_crashpad_handler 缺少 --database / 可写目录导致启动崩溃。
-RUN groupadd --system appuser \
-    && useradd --system --gid appuser --home-dir /home/appuser appuser \
-    && mkdir -p /home/appuser /tmp/.cache /tmp/.config \
-    && chown -R appuser:appuser /home/appuser /tmp/.cache /tmp/.config
-
 COPY backend/requirements.txt backend/requirements.txt
-RUN python -m pip install --upgrade pip setuptools wheel \
-    && python -m pip install --prefer-binary -r backend/requirements.txt
-
-# 报告 HTML->PDF 主路径浏览器：安装 Playwright 自带 chromium-headless-shell。
-# 系统 chromium 150 在部分 Docker 内核（如 Docker Desktop/WSL2）启动即 SIGTRAP，任何 launch 参数都修不了；
-# Playwright 自带 headless shell 在同环境可正常启动，且 report PDF 走 headless 渲染只需 headless shell（约 114MB），
-# 无需完整 chromium（再省约 177MB）。保留系统 chromium 包仅为提供其依赖的共享库（libnss3 等）。
-# 不设 REPORT_CHROMIUM_EXECUTABLE_PATH：render_pdf_from_html 在 executable_path=None 时自动使用自带浏览器。
-# 安装位置随 XDG_CACHE_HOME 落在 /tmp/.cache/ms-playwright，授权 appuser 以便 gosu 降权后读取执行。
-RUN playwright install chromium-headless-shell \
-    && chown -R appuser:appuser /tmp/.cache
+RUN python -m pip install --prefer-binary -r backend/requirements.txt
 
 # Respect .dockerignore: excludes backend/tests, backend/scripts, backend/app/test, data/, etc.
 COPY backend backend

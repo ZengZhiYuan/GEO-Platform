@@ -185,7 +185,7 @@ UPDATE geo_ai_platform SET platform_name = '腾讯元宝'            WHERE platf
 UPDATE geo_ai_platform SET platform_name = 'Kimi'                WHERE platform_code = 'molizhishu_kimi_web';
 UPDATE geo_ai_platform SET platform_name = '通义千问'            WHERE platform_code = 'molizhishu_qianwen_web';
 UPDATE geo_ai_platform SET platform_name = '夸克 AI'             WHERE platform_code = 'molizhishu_quark_web';
-UPDATE geo_ai_platform SET platform_name = '百度 AI+'            WHERE platform_code = 'molizhishu_baiduai_web';
+UPDATE geo_ai_platform SET platform_name = '百度文心'            WHERE platform_code = 'molizhishu_baiduai_web';
 UPDATE geo_ai_platform SET platform_name = '微博智搜'            WHERE platform_code = 'molizhishu_weibo_zhisou_web';
 UPDATE geo_ai_platform SET platform_name = '文心一言'            WHERE platform_code = 'molizhishu_wenxinyiyan_web';
 ```

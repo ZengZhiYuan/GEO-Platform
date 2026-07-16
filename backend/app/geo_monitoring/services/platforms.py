@@ -137,7 +137,7 @@ MOLIZHISHU_PLATFORM_MAPPINGS = {
     },
     "molizhishu_baiduai_web": {
         "molizhishu_platform": "baiduai",
-        "platform_name": "百度 AI+",
+        "platform_name": "百度文心",
         "base_platform": "baiduai",
         "endpoint_type": "web",
         "default_mode": "search",
