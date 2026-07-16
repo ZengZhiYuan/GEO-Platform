@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Path, Query
 from sqlalchemy.orm import Session
@@ -16,7 +17,7 @@ from app.geo_monitoring.schemas import (
 )
 from app.geo_monitoring.services import conversations as conversations_service
 from app.geo_monitoring.services import evaluation_tags as evaluation_tags_service
-from app.geo_monitoring.services.exports import csv_file_response
+from app.geo_monitoring.services.exports import csv_file_response, xlsx_file_response
 
 router = APIRouter()
 
@@ -118,7 +119,7 @@ def list_evaluation_tags(
 
 @router.get(
     "/projects/{project_id}/conversation-questions/export",
-    summary="导出 AI 对话记录主表 CSV",
+    summary="导出 AI 对话记录主表 CSV / Excel",
 )
 def export_conversation_questions(
     project_id: int = Path(..., ge=1),
@@ -128,6 +129,10 @@ def export_conversation_questions(
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
     keyword: str | None = Query(None, max_length=200),
+    format: Literal["csv", "xlsx"] = Query(
+        "csv",
+        description="导出格式：csv（默认）或 xlsx（带表头样式）",
+    ),
     db: Session = Depends(get_db),
 ):
     headers, rows = conversations_service.export_conversation_questions_rows(
@@ -139,6 +144,13 @@ def export_conversation_questions(
         end_at=end_at,
         keyword=keyword,
     )
+    if format == "xlsx":
+        return xlsx_file_response(
+            filename=f"conversation-questions-{project_id}.xlsx",
+            headers=headers,
+            rows=rows,
+            sheet_title="AI对话记录",
+        )
     return csv_file_response(
         filename=f"conversation-questions-{project_id}.csv",
         headers=headers,
