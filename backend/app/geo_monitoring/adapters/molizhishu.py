@@ -573,10 +573,7 @@ def _extract_icon_url(item: dict[str, Any]) -> str | None:
 
 def _extract_citations(data: dict[str, Any]) -> list[dict[str, Any]]:
     payload = _result_payload(data)
-    citations = _map_citation_list(payload.get("citationList"))
-    if citations:
-        return citations
-    return _map_reference_list(payload.get("referenceList"))
+    return _map_citation_list(payload.get("citationList"))
 
 
 def _map_citation_list(raw: Any) -> list[dict[str, Any]]:
@@ -594,30 +591,6 @@ def _map_citation_list(raw: Any) -> list[dict[str, Any]]:
             "quoted_text": _text_or_none(snippet),
             "source_type": None,
             "site_name": _text_or_none(item.get("siteName") or item.get("site")),
-            "icon_url": _extract_icon_url(item),
-        }
-        citation_no = _provider_citation_no(item)
-        if citation_no is not None:
-            citation["citation_no"] = citation_no
-        citations.append(citation)
-    return citations
-
-
-def _map_reference_list(raw: Any) -> list[dict[str, Any]]:
-    if not isinstance(raw, list):
-        return []
-    citations: list[dict[str, Any]] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        summary = item.get("summary")
-        citation = {
-            "url": _text_or_none(item.get("url")),
-            "title": _text_or_none(item.get("title")),
-            "snippet": _text_or_none(summary),
-            "quoted_text": _text_or_none(summary),
-            "source_type": None,
-            "site_name": _text_or_none(item.get("site") or item.get("siteName")),
             "icon_url": _extract_icon_url(item),
         }
         citation_no = _provider_citation_no(item)

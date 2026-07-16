@@ -417,6 +417,46 @@ def test_completed_callback_writes_answer_and_citations(
         assert citations[0].title == "引用标题"
 
 
+def test_completed_callback_does_not_persist_reference_list_as_citations(
+    client, session_factory, tmp_path
+):
+    _configure_callback_runtime(session_factory, tmp_path)
+    with session_factory() as db:
+        seeded = _seed_molizhishu_task(db)
+
+    payload = _completed_callback_payload()
+    payload["answerContent"] = "仅参考来源"
+    payload["citationList"] = []
+    payload["referenceList"] = [
+        {
+            "index": 7,
+            "url": "https://example.com/reference",
+            "title": "参考来源",
+            "summary": "参考来源摘要",
+            "site": "ReferenceSite",
+        }
+    ]
+    response = client.post(
+        CALLBACK_PATH,
+        json=payload,
+        headers={"X-Callback-Token": CALLBACK_TOKEN},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["outcome"] == "processed"
+    with session_factory() as db:
+        answer = answer_repo.get_by_task_id(db, seeded["task_id"])
+        assert answer is not None
+        assert answer.raw_text == "仅参考来源"
+        assert answer.raw_response_json["callback"]["referenceList"] == payload[
+            "referenceList"
+        ]
+        citations = (
+            db.query(AnswerCitation).filter(AnswerCitation.answer_id == answer.id).all()
+        )
+        assert citations == []
+
+
 def test_duplicate_callback_does_not_duplicate_answer(
     client, session_factory, tmp_path
 ):

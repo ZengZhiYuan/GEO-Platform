@@ -435,32 +435,6 @@ def test_molizhishu_success_persists_citation_list(session_factory, tmp_path):
         assert rows[0]["quoted_text"] == "摘要"
 
 
-def test_molizhishu_success_persists_reference_list_as_citations(session_factory, tmp_path):
-    citations = [
-        {
-            "url": "https://example.com/ref",
-            "title": "参考标题",
-            "quoted_text": "参考摘要",
-            "source_type": "web",
-        }
-    ]
-    with session_factory() as db:
-        seeded = _seed_molizhishu_persist_graph(db)
-    _persist_molizhishu_answer(
-        session_factory,
-        tmp_path,
-        seeded,
-        _molizhishu_platform_answer(citations=citations),
-    )
-    with session_factory() as db:
-        answer = answer_repo.get_by_task_id(db, seeded["task_id"])
-        row = db.execute(
-            AnswerCitation.__table__.select().where(AnswerCitation.answer_id == answer.id)
-        ).mappings().one()
-        assert row["title"] == "参考标题"
-        assert row["quoted_text"] == "参考摘要"
-
-
 def test_molizhishu_success_without_citations_still_persists_answer(session_factory, tmp_path):
     with session_factory() as db:
         seeded = _seed_molizhishu_persist_graph(db)
