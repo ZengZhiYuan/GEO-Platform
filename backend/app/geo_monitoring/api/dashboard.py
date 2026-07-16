@@ -59,7 +59,11 @@ def list_project_trends(
     platform_code: str | None = Query(None, max_length=32),
     platform_codes: list[str] | None = Query(
         None,
-        description="平台编码列表；仅 platform_scope=overall 时生效，用于限定参与聚合的平台",
+        description=(
+            "平台编码列表，用于限定平台集合；"
+            "platform_scope=overall 时参与跨平台聚合，"
+            "per_platform 时只返回所列平台各自序列（与 platform_code 互斥）"
+        ),
     ),
     brand_id: int | None = Query(None, ge=1, description="品牌 ID；不传则仅返回平台级快照"),
     brand_ids: list[int] | None = Query(
