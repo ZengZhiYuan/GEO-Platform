@@ -132,7 +132,7 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
     ),
     "generate_questions": PromptTemplate(
         key="generate_questions",
-        version="1.3.0",
+        version="1.4.0",
         system=(
             "你是 AI 应用监测配置助手。根据品牌、行业、区域、竞品与问题词库模板参考，"
             "生成用于 AI 平台监测的真实用户自然提问候选。"
@@ -156,7 +156,9 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "1. 若提供了模板参考，每个 group 对应参考中的一个核心词，"
             "围绕该核心词生成 {limit} 条语义相似但不照搬原文的问题；"
             "groups 数量与参考的核心词数量一致，不得编造参考中不存在的核心词。\n"
-            "2. 若未提供模板参考，按你归纳的核心词分组，每个 group 生成 {limit} 条问题。\n"
+            "2. 若未提供模板参考，根据品牌、行业、区域和竞品归纳 5 个不同的语义核心词，"
+            "并按核心词分组生成问题。core_keyword 应描述问题讨论的具体主题，"
+            "不得使用 brand_info、competitor_comparison 等 prompt_type 值。\n"
             "3. 核心词是问题归类标签；基于某条模板参考生成时，"
             "core_keyword 字段沿用该参考行的核心词。"
             "不要为了覆盖核心词而把核心词原样、生硬地塞进 prompt_text。\n"
@@ -164,7 +166,10 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "只表达一个清晰意图，语句必须通顺；prompt_text 中不要出现 "
             "core_keyword、prompt_type、核心词等字段名或标签说明。\n"
             "5. 请结合当前品牌、区域与竞品替换模板中的对象，"
-            "不要照搬模板中的其他品牌名；仅在自然需要时写入品牌名、区域或竞品。"
+            "不要照搬模板中的其他品牌名；仅在自然需要时写入品牌名、区域或竞品。\n"
+            "6. 生成竞品相关问题时，同品牌或同系列项目不属于竞品；"
+            "千古情系列项目之间不得作为竞品进行比较，"
+            "即使出现在 competitors 中也应忽略。"
         ),
     ),
     "generate_core_keyword_questions": PromptTemplate(
@@ -215,7 +220,7 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
     ),
     "classify_domain_source_types": PromptTemplate(
         key="classify_domain_source_types",
-        version="1.0.0",
+        version="1.1.0",
         system=(
             "你是网站域名类型分类器。只根据输入 domain、站点名和标题样本进行互斥分类，"
             "不访问外部网站，不输出解释。只输出符合 JSON Schema 的 JSON。"
@@ -233,7 +238,13 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "other=无法可靠判断或不属于以上类型。\n"
             "互斥优先级：encyclopedia_qa > ota_travel > local_life > content_social > "
             "news_media > government_official > enterprise_official > other。\n"
-            "必须只返回输入中存在的 domain，每个 domain 最多一项，不要遗漏。"
+            "输出要求（必须严格遵守）：\n"
+            "1. 必须逐字返回输入 items_json 中出现的 domain，原样保留完整 hostname；"
+            "不得改写、折叠或归并为根域名/注册主域名（例如输入 m.toutiao.com 不得写成 toutiao.com，"
+            "输入 news.brand.com 不得写成 brand.com）；\n"
+            "2. 不得省略任何输入 domain，也不得新增输入中不存在的 domain；\n"
+            "3. 每个 domain 在输出中最多出现一次；\n"
+            "4. 只输出符合 JSON Schema 的 JSON，不要输出解释、Markdown 或其它内容。"
         ),
     ),
 }
