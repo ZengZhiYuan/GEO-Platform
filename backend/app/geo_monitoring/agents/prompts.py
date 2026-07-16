@@ -220,7 +220,7 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
     ),
     "classify_domain_source_types": PromptTemplate(
         key="classify_domain_source_types",
-        version="1.0.0",
+        version="1.1.0",
         system=(
             "你是网站域名类型分类器。只根据输入 domain、站点名和标题样本进行互斥分类，"
             "不访问外部网站，不输出解释。只输出符合 JSON Schema 的 JSON。"
@@ -238,7 +238,13 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "other=无法可靠判断或不属于以上类型。\n"
             "互斥优先级：encyclopedia_qa > ota_travel > local_life > content_social > "
             "news_media > government_official > enterprise_official > other。\n"
-            "必须只返回输入中存在的 domain，每个 domain 最多一项，不要遗漏。"
+            "输出要求（必须严格遵守）：\n"
+            "1. 必须逐字返回输入 items_json 中出现的 domain，原样保留完整 hostname；"
+            "不得改写、折叠或归并为根域名/注册主域名（例如输入 m.toutiao.com 不得写成 toutiao.com，"
+            "输入 news.brand.com 不得写成 brand.com）；\n"
+            "2. 不得省略任何输入 domain，也不得新增输入中不存在的 domain；\n"
+            "3. 每个 domain 在输出中最多出现一次；\n"
+            "4. 只输出符合 JSON Schema 的 JSON，不要输出解释、Markdown 或其它内容。"
         ),
     ),
 }

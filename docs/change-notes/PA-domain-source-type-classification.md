@@ -99,3 +99,45 @@
 
 - 同步 `docs/采集任务生命周期说明.md` 分析前分类规则措辞（新分类口径）。
 - 不直接修改 `docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md`，由集成阶段统一同步。
+
+---
+
+## LLM 输出稳健 reconcile 与诊断增强（2026-07-16）
+
+修复 `source_domain_classifier` 在 LLM 返回 HTTP 200 但输出存在轻微规范化偏差时，把整批未知域名全部降级为 `other` 的问题（如监测 run 27：237 个去重域名，150 个全部 degraded、`llm_classified_count=0`）。
+
+### 根因
+
+`_validate_llm_items` 在遇到任意一个非精确匹配的返回域名时执行 `return {}, set(input_domains)`，单个额外/父域名/重复项即可让整批 `input_domains` 全部判失败。
+
+### 新 reconcile 规则（确定性，不依赖 prompt）
+
+- 精确匹配输入域名的条目直接采纳；同一域名重复返回相同 `source_type` 去重采纳。
+- LLM 把子域名改写为父域名（`m.toutiao.com` -> `toutiao.com`）时，把该 `source_type` 应用到该父域名的**一跳直接子域**（`repaired_or_reconciled_count`）；收紧边界：仅直接子域、多跳不映射，且父域名不得是公共后缀（`com.cn` / `co.uk` 等），避免把不相关主体批量分类并写全局缓存。
+- 无法映射到任何输入的返回域名（hallucinated）只记入 `extra_domains`，绝不被采纳，也不连累整批。
+- 同一输入域名得到互斥 `source_type` 时只让该域名降级并记入 `conflict_domains`。
+- `source_type` 不在允许枚举中时只丢弃该条目（`invalid_items_count`），不拖垮整批。
+- 仍缺失的输入域名降级为 `other`，但不影响其他有效项；技术失败批次仍整批降级且不写入缓存。
+
+### 可观测性
+
+- `DomainSourceTypeSummary`（即 `AgentExecution.output_json`）新增向后兼容字段：`invalid_items_count`、`repaired_or_reconciled_count`、`llm_batch_diagnostics`（每批 `input_count` / `accepted_count` / `missing_domains` / `extra_domains` / `invalid_items_count` / `conflict_domains` / `reconciled_mappings`（input->父域名 审计映射） / `repaired_or_reconciled_count` / `technical_failure`）。仅记录域名文本与计数，不含敏感内容。
+- `AgentExecution.error_message` 由「N domains degraded to other」改为含判断价值的摘要，例如 `source_domain_classifier degraded=150, accepted=0, missing=140, invalid_items=2, extra=8`。
+- 保留字段：`degraded_domains`、`affected_platform_codes`、`llm_classified_count`、`success_count` 等不变。
+
+### Prompt
+
+- `classify_domain_source_types` 模板版本 `1.0.0` -> `1.1.0`，显式要求逐字返回输入 `domain`、不得改写为根域名、不得省略、不得新增。代码侧 reconcile 仍是兜底，不单纯依赖 prompt。
+
+### 接口与数据影响
+
+- 无新增/修改公开接口、请求或响应字段；无数据库结构变化，无需 migration（诊断字段以 JSON 写入既有 `geo_agent_execution.output_json`）。
+- `CLASSIFIER_VERSION` 保持 `domain-source-type-v1.1.0` 不变，不触发全局缓存失效；既有缓存语义不变。
+- 分析阶段降级口径不变：存在降级时 Run 仍为 `partial_success`，但不再出现「整批全失败」的误判。
+
+### 自动化测试
+
+- `backend/tests/geo_monitoring/test_domain_source_type_classifier.py` 新增：父域名 reconcile、父域名不连累同批精确匹配、父域名 reconcile 审计映射（input->父域名）、公共后缀（`com.cn`）不被采纳、多跳父域不映射、extra 不拖垮整批、重复相同 source_type 去重、重复冲突 source_type 降级并记录、缺失项不影响已返回项、非法 source_type 仅该条目无效、批次诊断与 error_message 摘要、技术失败批次诊断字段形状一致、`run_analysis` 部分降级不整批失败的集成回归。
+- 更新既有断言旧「extra/重复 -> 整批降级」契约的用例为新稳健契约。
+- 定向回归 `backend/tests/geo_monitoring/test_domain_source_type_classifier.py`：31 passed。
+- 全量回归 `backend/tests/geo_monitoring`：988 passed, 0 failed, 0 skipped（已补装声明但缺失的 `nh3`、`playwright` 依赖；`playwright` 仅需 Python 包，PDF 启动参数测试 mock 了浏览器，无需下载 Chromium 二进制）。
