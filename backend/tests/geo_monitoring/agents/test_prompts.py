@@ -22,7 +22,7 @@ def test_generate_questions_prompt_treats_core_keyword_as_category_label():
         },
     )
 
-    assert version == "1.4.0"
+    assert version == "1.5.0"
     assert "输出字段：groups（数组，每项含 core_keyword、questions" in user_prompt
     assert "每个核心词的问题数量上限：5" in user_prompt
     assert "核心词是问题归类标签" in user_prompt
@@ -66,6 +66,29 @@ def test_generate_questions_prompt_ignores_qianguqing_series_as_competitors():
     assert "同品牌或同系列项目不属于竞品" in user_prompt
     assert "千古情系列项目之间不得作为竞品进行比较" in user_prompt
     assert "即使出现在 competitors 中也应忽略" in user_prompt
+
+
+def test_generate_questions_prompt_adapts_template_keyword_to_current_region():
+    _system_prompt, user_prompt, _version = render_prompt(
+        "generate_questions",
+        {
+            "brand_name": "广州千古情",
+            "industry": "文旅演艺",
+            "region": "未知",
+            "competitors": "长隆集团、华侨城",
+            "is_use_model": "是",
+            "reference_templates": (
+                "- 核心词=杭州亲子游；类型=category_recommendation；"
+                "场景=亲子游；模板问题=带娃去哪玩？"
+            ),
+            "limit": "10",
+        },
+    )
+
+    assert "模板仅用于参考问题主题" in user_prompt
+    assert "不得沿用模板中不匹配的地域或品牌" in user_prompt
+    assert "region 为空或为“未知”但 brand_name 含明确地域时使用该地域" in user_prompt
+    assert "两者都无法确定时去掉地域限定" in user_prompt
 
 
 def test_classify_recommendation_prompt_defines_intent_boundaries():
