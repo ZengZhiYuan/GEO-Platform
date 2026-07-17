@@ -46,7 +46,10 @@ from app.geo_monitoring.services.answer_metadata import (
     truncate_text,
 )
 from app.geo_monitoring.services.dashboard import _select_latest_run
-from app.geo_monitoring.services.exports import format_export_rate_percent
+from app.geo_monitoring.services.exports import (
+    format_export_datetime,
+    format_export_rate_percent,
+)
 from app.geo_monitoring.services.metadata import resolve_prompt_type_label
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.runs import get_run
@@ -915,7 +918,7 @@ def export_conversation_questions_rows(
             [
                 item["prompt_text"],
                 resolve_prompt_type_label(item["prompt_type"]),
-                item.get("conversation_at"),
+                format_export_datetime(item.get("conversation_at")),
                 item["valid_answer_count"],
                 format_export_rate_percent(item.get("visibility_rate")),
                 item["mention_count"],
