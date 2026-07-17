@@ -21,6 +21,45 @@
 //   - 仅支持通过「Build with Parameters」手动选择 Tag 后构建
 // =============================================================================
 
+import groovy.json.JsonOutput
+
+def notifyDingTalk(String status, String title) {
+    def tag = params.TAG ?: '未选择'
+    def payload = JsonOutput.toJson([
+        msgtype: 'markdown',
+        markdown: [
+            title: "${env.JOB_NAME} ${status}",
+            text: """### ${title}
+
+- 项目：${env.JOB_NAME}
+- 构建号：#${env.BUILD_NUMBER}
+- Tag：${tag}
+- 镜像：geo-platform-backend:${tag}
+- 结果：${status}
+- 地址：[查看 Jenkins 构建](${env.BUILD_URL})
+"""
+        ]
+    ])
+
+    withCredentials([string(credentialsId: 'dingtalk-geo-backend-webhook', variable: 'DINGTALK_WEBHOOK')]) {
+        withEnv(["DINGTALK_PAYLOAD=${payload}"]) {
+            def rc = sh(
+                label: 'Notify DingTalk',
+                returnStatus: true,
+                script: '''
+                    curl -sS -m 10 \
+                      -H 'Content-Type: application/json' \
+                      --data "$DINGTALK_PAYLOAD" \
+                      "$DINGTALK_WEBHOOK" >/dev/null
+                '''
+            )
+            if (rc != 0) {
+                echo "钉钉通知发送失败，curl exit code: ${rc}"
+            }
+        }
+    }
+}
+
 pipeline {
     agent any
 
@@ -184,6 +223,18 @@ docker build \
     -t "$IMAGE_NAME:$SELECTED_TAG" \
     .
 '''
+            }
+            post {
+                success {
+                    script {
+                        notifyDingTalk('SUCCESS', 'GEO 后端测试环境打包成功')
+                    }
+                }
+                failure {
+                    script {
+                        notifyDingTalk('FAILURE', 'GEO 后端测试环境打包失败')
+                    }
+                }
             }
         }
 
