@@ -224,20 +224,6 @@ docker build \
     .
 '''
             }
-            post {
-                success {
-                    script {
-                        notifyDingTalk('SUCCESS', 'GEO 后端测试环境打包成功')
-                    }
-                }
-                failure {
-                    script {
-                        notifyDingTalk('FAILURE', 'GEO 后端测试环境打包失败')
-                    }
-                }
-            }
-        }
-
         // ──────────────────────────────────────────────────────────────
         // 部署：本机 docker compose 滚动更新
         // -----------------------------------------------------------------
@@ -272,11 +258,15 @@ docker compose ps
                     echo '✅ Jenkins 参数配置刷新完成'
                 } else {
                     echo "✅ 部署完成：${env.IMAGE_NAME}:${env.SELECTED_TAG}（本机 ${env.DEPLOY_PATH}）"
+                    notifyDingTalk('SUCCESS', 'GEO 后端测试环境打包成功')
                 }
             }
         }
         failure {
             echo "❌ 流水线失败，版本：${env.SELECTED_TAG ?: '未确定'}"
+            script {
+                notifyDingTalk('FAILURE', 'GEO 后端测试环境打包失败')
+            }
         }
         always {
             script {
