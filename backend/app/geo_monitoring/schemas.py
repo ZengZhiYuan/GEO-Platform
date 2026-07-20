@@ -986,6 +986,7 @@ class CitationRead(BaseModel):
     quoted_text: str | None
     site_name: str | None = None
     icon_url: str | None = None
+    is_citation: bool = True
 
 
 class BrandResultRead(BaseModel):

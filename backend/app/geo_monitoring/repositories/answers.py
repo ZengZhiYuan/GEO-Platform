@@ -1,5 +1,7 @@
 """答案、引用与品牌识别结果仓储。"""
 
+from collections.abc import Iterable
+
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -97,3 +99,40 @@ def count_by_task_id(db: Session, task_id: int) -> int:
         )
         or 0
     )
+
+
+# 按 answer_id 批量加载正文引用（is_citation=True），返回 {answer_id: [AnswerCitation, ...]}
+def list_citations_by_answer_ids(
+    db: Session, answer_ids: Iterable[int]
+) -> dict[int, list[AnswerCitation]]:
+    return _list_citation_rows_by_answer_ids(db, answer_ids, is_citation=True)
+
+
+# 按 answer_id 批量加载参考资料（is_citation=False），返回 {answer_id: [AnswerCitation, ...]}
+def list_references_by_answer_ids(
+    db: Session, answer_ids: Iterable[int]
+) -> dict[int, list[AnswerCitation]]:
+    return _list_citation_rows_by_answer_ids(db, answer_ids, is_citation=False)
+
+
+def _list_citation_rows_by_answer_ids(
+    db: Session, answer_ids: Iterable[int], *, is_citation: bool
+) -> dict[int, list[AnswerCitation]]:
+    ids = list(answer_ids)
+    if not ids:
+        return {}
+    rows = (
+        db.execute(
+            select(AnswerCitation).where(
+                AnswerCitation.answer_id.in_(ids),
+                AnswerCitation.is_deleted.is_(False),
+                AnswerCitation.is_citation.is_(is_citation),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    grouped: dict[int, list[AnswerCitation]] = {}
+    for row in rows:
+        grouped.setdefault(row.answer_id, []).append(row)
+    return grouped

@@ -1674,6 +1674,7 @@ def _write_platform_answer_to_session(
                 quoted_text=citation.get("quoted_text") or citation.get("snippet"),
                 site_name=citation.get("site_name"),
                 icon_url=citation.get("icon_url"),
+                is_citation=citation.get("is_citation", True),
             ),
         )
 

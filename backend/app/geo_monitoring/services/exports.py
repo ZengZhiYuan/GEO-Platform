@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 
@@ -30,6 +31,23 @@ def format_export_rate_percent(value: Any) -> str:
     except (InvalidOperation, ValueError):
         return str(value)
     return f"{percent}%"
+
+
+def format_export_datetime(value: Any) -> str:
+    """将 ISO8601 / datetime 格式化为导出用 YYYY-MM-DD HH:MM:SS。"""
+    if value is None or value == "":
+        return ""
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return ""
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return text
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def rows_to_csv_text(headers: list[str], rows: Iterable[list[Any]]) -> str:

@@ -109,6 +109,14 @@ def _completed_callback_payload(
                 "siteName": "Example",
             }
         ],
+        "referenceList": [
+            {
+                "url": "https://example.com/a",
+                "title": "引用标题",
+                "summary": "摘要",
+                "siteName": "Example",
+            }
+        ],
     }
 
 
@@ -417,9 +425,10 @@ def test_completed_callback_writes_answer_and_citations(
         assert citations[0].title == "引用标题"
 
 
-def test_completed_callback_does_not_persist_reference_list_as_citations(
+def test_completed_callback_persists_reference_list_with_is_citation_false(
     client, session_factory, tmp_path
 ):
+    """citationList 为空时 referenceList 入库为参考资料（is_citation=False）。"""
     _configure_callback_runtime(session_factory, tmp_path)
     with session_factory() as db:
         seeded = _seed_molizhishu_task(db)
@@ -454,7 +463,9 @@ def test_completed_callback_does_not_persist_reference_list_as_citations(
         citations = (
             db.query(AnswerCitation).filter(AnswerCitation.answer_id == answer.id).all()
         )
-        assert citations == []
+        assert len(citations) == 1
+        assert citations[0].is_citation is False
+        assert citations[0].title == "参考来源"
 
 
 def test_duplicate_callback_does_not_duplicate_answer(

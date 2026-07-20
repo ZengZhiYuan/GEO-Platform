@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -37,6 +38,8 @@ MOLIZHISHU_MODELS_UNAVAILABLE_MESSAGE = "模力指数模型列表暂不可用，
 # collection 层把预构造的提交上下文（监控词/别名/竞品）放入 PlatformQuery.metadata，
 # 供非 batch 单任务提交与 batch 提交复用同一构造结果，保证两条路径行为一致。
 MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY = "molizhishu_submit_context"
+
+logger = logging.getLogger(__name__)
 
 
 class MolizhishuPendingError(AdapterError):
@@ -572,32 +575,74 @@ def _extract_icon_url(item: dict[str, Any]) -> str | None:
 
 
 def _extract_citations(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """以 referenceList 为基底提取来源列表，citationList 仅用于按 index 标记正文引用。
+
+    - referenceList 全部入库（is_citation=False），代表"参考资料"。
+    - citationList 是 referenceList 的子集（业务常态）：以 citationList 各项的 index
+      作为匹配键，把 referenceList 中相同 index 的项置 is_citation=True（正文引用）。
+      同 index 允许一对多匹配，所有命中的 reference 行均标 True。
+    - referenceList 中 index 缺失或非正整数的项仍入库为 reference，因 citationList 不
+      可能有同值 index 命中，天然保持 is_citation=False。
+    - citationList 中 index 不在 referenceList 的项视为 provider 异常，丢弃并记录
+      warning 日志，便于监控。
+    """
     payload = _result_payload(data)
-    return _map_citation_list(payload.get("citationList"))
+    reference_list = payload.get("referenceList")
+    citation_list = payload.get("citationList")
+    references = reference_list if isinstance(reference_list, list) else []
+    citations = citation_list if isinstance(citation_list, list) else []
 
+    # citationList 的合法 index 集合（正整数），作为 reference 标记的匹配键。
+    citation_index_set = {
+        _provider_citation_no(item)
+        for item in citations
+        if isinstance(item, dict) and _provider_citation_no(item) is not None
+    }
+    # referenceList 的合法 index 集合，用于判断 citationList 是否有孤儿 index。
+    reference_index_set = {
+        _provider_citation_no(item)
+        for item in references
+        if isinstance(item, dict) and _provider_citation_no(item) is not None
+    }
 
-def _map_citation_list(raw: Any) -> list[dict[str, Any]]:
-    if not isinstance(raw, list):
-        return []
-    citations: list[dict[str, Any]] = []
-    for item in raw:
+    result: list[dict[str, Any]] = []
+    for item in references:
         if not isinstance(item, dict):
             continue
-        snippet = item.get("snippet") or item.get("summary")
-        citation = {
-            "url": _text_or_none(item.get("url")),
-            "title": _text_or_none(item.get("title")),
-            "snippet": _text_or_none(snippet),
-            "quoted_text": _text_or_none(snippet),
-            "source_type": None,
-            "site_name": _text_or_none(item.get("siteName") or item.get("site")),
-            "icon_url": _extract_icon_url(item),
-        }
-        citation_no = _provider_citation_no(item)
-        if citation_no is not None:
-            citation["citation_no"] = citation_no
-        citations.append(citation)
-    return citations
+        ref_index = _provider_citation_no(item)
+        is_citation = ref_index is not None and ref_index in citation_index_set
+        result.append(_map_single_citation(item, is_citation=is_citation))
+
+    # citationList 中 index 未在 referenceList 命中的项视为 provider 异常，丢弃并记录日志。
+    for item in citations:
+        if not isinstance(item, dict):
+            continue
+        cite_index = _provider_citation_no(item)
+        if cite_index is None or cite_index in reference_index_set:
+            continue
+        logger.warning(
+            "molizhishu citation dropped: index=%s not found in referenceList",
+            cite_index,
+        )
+    return result
+
+
+def _map_single_citation(item: dict[str, Any], *, is_citation: bool) -> dict[str, Any]:
+    snippet = item.get("snippet") or item.get("summary")
+    citation = {
+        "url": _text_or_none(item.get("url")),
+        "title": _text_or_none(item.get("title")),
+        "snippet": _text_or_none(snippet),
+        "quoted_text": _text_or_none(snippet),
+        "source_type": None,
+        "site_name": _text_or_none(item.get("siteName") or item.get("site")),
+        "icon_url": _extract_icon_url(item),
+        "is_citation": is_citation,
+    }
+    citation_no = _provider_citation_no(item)
+    if citation_no is not None:
+        citation["citation_no"] = citation_no
+    return citation
 
 
 def _provider_citation_no(item: dict[str, Any]) -> int | None:

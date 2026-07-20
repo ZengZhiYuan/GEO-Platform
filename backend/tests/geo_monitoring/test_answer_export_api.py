@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from datetime import datetime, timezone
 
 import pytest
@@ -40,6 +41,22 @@ def test_format_export_rate_percent():
     assert format_export_rate_percent("1.0000") == "100.0%"
     assert format_export_rate_percent(None) == ""
     assert format_export_rate_percent("") == ""
+
+
+def test_format_export_datetime():
+    from app.geo_monitoring.services.exports import format_export_datetime
+
+    assert (
+        format_export_datetime("2026-07-16T14:49:07.801996+00:00")
+        == "2026-07-16 14:49:07"
+    )
+    assert format_export_datetime("2026-07-01T17:16:02Z") == "2026-07-01 17:16:02"
+    assert (
+        format_export_datetime(datetime(2026, 7, 1, 17, 16, 2, tzinfo=timezone.utc))
+        == "2026-07-01 17:16:02"
+    )
+    assert format_export_datetime(None) == ""
+    assert format_export_datetime("") == ""
 
 
 def test_answer_detail_includes_prompt_and_metadata(client, session_factory):
@@ -292,6 +309,7 @@ def test_conversation_questions_export_csv(client, conversation_run):
     assert len(rows) == 2
     assert "杭州" in rows[1][0]
     assert rows[1][1] == "品类探索"
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", rows[1][2])
     assert rows[1][4] == "100.0%"
     assert rows[1][5] == "2"
     assert rows[1][6] == "2"
@@ -329,6 +347,7 @@ def test_conversation_questions_export_xlsx(client, conversation_run):
     assert ws.freeze_panes == "A2"
     assert "杭州" in str(ws["A2"].value)
     assert ws["B2"].value == "品类探索"
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", str(ws["C2"].value))
     assert ws["E2"].value == "100.0%"
     assert ws["A2"].alignment.horizontal == "left"
     assert ws["E2"].alignment.horizontal == "right"

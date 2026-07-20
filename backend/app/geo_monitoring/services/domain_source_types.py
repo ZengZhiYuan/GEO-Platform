@@ -223,6 +223,7 @@ def _load_domain_samples(db: Session, run_id: int) -> dict[str, _DomainSample]:
             QueryTask.is_deleted.is_(False),
             Answer.is_deleted.is_(False),
             AnswerCitation.is_deleted.is_(False),
+            AnswerCitation.is_citation.is_(True),
         )
     ).all()
     samples: dict[str, _DomainSample] = {}
@@ -672,6 +673,7 @@ def _backfill_current_run(
             QueryTask.is_deleted.is_(False),
             Answer.is_deleted.is_(False),
             AnswerCitation.is_deleted.is_(False),
+            AnswerCitation.is_citation.is_(True),
         )
     ).all()
     ids_by_source_type: dict[str, list[int]] = defaultdict(list)
