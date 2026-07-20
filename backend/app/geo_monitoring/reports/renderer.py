@@ -155,6 +155,10 @@ def _load_domain_site_name_map(db: Session, run_id: int) -> dict[str, str]:
         .join(QueryTask, QueryTask.id == Answer.task_id)
         .where(
             QueryTask.run_id == run_id,
+            QueryTask.is_deleted.is_(False),
+            Answer.is_deleted.is_(False),
+            AnswerCitation.is_deleted.is_(False),
+            AnswerCitation.is_citation.is_(True),
             AnswerCitation.site_name.is_not(None),
             AnswerCitation.site_name != "",
         )
@@ -615,6 +619,7 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
                         "source_type": citation.source_type,
                     }
                     for citation in answer.citations
+                    if citation.is_citation
                 ],
             }
         )

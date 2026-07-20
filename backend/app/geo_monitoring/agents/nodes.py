@@ -152,6 +152,7 @@ def _answer_input_from_row(
                 source_type=citation.source_type,
             )
             for citation in answer.citations
+            if citation.is_citation
         ),
         agent_recommendation=None,
         rank_source=rank_source_for(collection_source),
@@ -921,6 +922,7 @@ def _site_name_by_domain_for_platform(
             QueryTask.run_id == run_id,
             Answer.platform_code == platform_code,
             AnswerCitation.is_deleted.is_(False),
+            AnswerCitation.is_citation.is_(True),
             Answer.is_deleted.is_(False),
             QueryTask.is_deleted.is_(False),
         )
@@ -957,6 +959,7 @@ def _source_type_by_domain_for_platform(
             QueryTask.run_id == run_id,
             Answer.platform_code == platform_code,
             AnswerCitation.is_deleted.is_(False),
+            AnswerCitation.is_citation.is_(True),
             Answer.is_deleted.is_(False),
             QueryTask.is_deleted.is_(False),
         )

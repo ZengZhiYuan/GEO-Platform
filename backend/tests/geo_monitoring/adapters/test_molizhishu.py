@@ -83,9 +83,19 @@ def _completed_result_payload() -> dict:
             "answerContent": "推荐目标品牌。",
             "citationList": [
                 {
+                    "index": 1,
                     "url": "https://example.com/a",
                     "title": "引用标题",
                     "snippet": "摘要",
+                    "siteName": "Example",
+                }
+            ],
+            "referenceList": [
+                {
+                    "index": 1,
+                    "url": "https://example.com/a",
+                    "title": "引用标题",
+                    "summary": "摘要",
                     "siteName": "Example",
                 }
             ],
@@ -175,6 +185,7 @@ def test_molizhishu_reuses_existing_task_and_subtask_without_resubmitting():
     assert answer.provider_request_id == "sub-existing"
     assert answer.citations == [
         {
+            "citation_no": 1,
             "url": "https://example.com/a",
             "title": "引用标题",
             "snippet": "摘要",
@@ -182,6 +193,7 @@ def test_molizhishu_reuses_existing_task_and_subtask_without_resubmitting():
             "source_type": None,
             "site_name": "Example",
             "icon_url": None,
+            "is_citation": True,
         }
     ]
 
@@ -205,7 +217,8 @@ def test_molizhishu_completed_returns_answer_and_citations():
 
 
 @respx.mock
-def test_molizhishu_does_not_use_reference_list_when_citation_list_empty():
+def test_molizhishu_persists_reference_list_when_citation_list_empty():
+    """citationList 为空时 referenceList 仍入库为参考资料（is_citation=False）。"""
     respx.post(f"{BASE_URL}/task/batch/shared").mock(
         return_value=httpx.Response(200, json=_submit_payload())
     )
@@ -235,7 +248,18 @@ def test_molizhishu_does_not_use_reference_list_when_citation_list_empty():
 
     answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
 
-    assert answer.citations == []
+    assert answer.citations == [
+        {
+            "url": "https://example.com/ref",
+            "title": "参考标题",
+            "snippet": "参考摘要",
+            "quoted_text": "参考摘要",
+            "source_type": None,
+            "site_name": "RefSite",
+            "icon_url": None,
+            "is_citation": False,
+        }
+    ]
     assert answer.raw_response["result"]["data"]["referenceList"] == [
         {
             "url": "https://example.com/ref",
@@ -262,6 +286,15 @@ def _completed_result_with_extras_payload() -> dict:
                     "title": "引用标题",
                     "snippet": "摘要",
                     "siteName": "Example",
+                    "icon": "https://cdn.example.com/icon.png",
+                }
+            ],
+            "referenceList": [
+                {
+                    "url": "https://example.com/a",
+                    "title": "引用标题",
+                    "summary": "摘要",
+                    "site": "Example",
                     "icon": "https://cdn.example.com/icon.png",
                 }
             ],
@@ -565,7 +598,8 @@ def test_molizhishu_processing_with_answer_content_remains_pending():
 
 
 @respx.mock
-def test_molizhishu_prefers_citation_list_and_preserves_provider_index_and_summary():
+def test_molizhishu_marks_is_citation_by_index_match_and_preserves_provider_index():
+    """referenceList 为基底入库；citationList 与 referenceList 按 index 匹配，命中的标 is_citation=True。"""
     respx.post(f"{BASE_URL}/task/batch/shared").mock(
         return_value=httpx.Response(200, json=_submit_payload())
     )
@@ -590,12 +624,19 @@ def test_molizhishu_prefers_citation_list_and_preserves_provider_index_and_summa
                     ],
                     "referenceList": [
                         {
+                            "index": 16,
+                            "url": "https://example.com/citation",
+                            "title": "正文引用",
+                            "summary": "正文引用摘要",
+                            "site": "CitationSite",
+                        },
+                        {
                             "index": 1,
                             "url": "https://example.com/reference",
-                            "title": "不应入库的参考来源",
+                            "title": "参考来源",
                             "summary": "参考来源摘要",
                             "site": "ReferenceSite",
-                        }
+                        },
                     ],
                 },
             },
@@ -604,6 +645,7 @@ def test_molizhishu_prefers_citation_list_and_preserves_provider_index_and_summa
 
     answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
 
+    # referenceList 全部入库；同 index 命中 citationList 的标 is_citation=True，其余为 False。
     assert answer.citations == [
         {
             "citation_no": 16,
@@ -614,8 +656,107 @@ def test_molizhishu_prefers_citation_list_and_preserves_provider_index_and_summa
             "source_type": None,
             "site_name": "CitationSite",
             "icon_url": None,
-        }
+            "is_citation": True,
+        },
+        {
+            "citation_no": 1,
+            "url": "https://example.com/reference",
+            "title": "参考来源",
+            "snippet": "参考来源摘要",
+            "quoted_text": "参考来源摘要",
+            "source_type": None,
+            "site_name": "ReferenceSite",
+            "icon_url": None,
+            "is_citation": False,
+        },
     ]
+
+
+@respx.mock
+def test_molizhishu_matches_by_index_even_when_url_differs():
+    """index 相同即视为同一来源，url 大小写/尾斜杠/默认端口差异不影响匹配。"""
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "status": "completed",
+                    "answerContent": "正文[citation:7]",
+                    "citationList": [
+                        {
+                            "index": 7,
+                            "url": "https://example.com:443/a#section",
+                            "title": "正文引用",
+                            "summary": "正文引用摘要",
+                        }
+                    ],
+                    "referenceList": [
+                        {
+                            "index": 7,
+                            "url": "http://example.com/a/",
+                            "title": "基底来源",
+                            "summary": "基底摘要",
+                        }
+                    ],
+                },
+            },
+        )
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    # url 完全不同但 index 相同 → 标 is_citation=True（落库保留 referenceList 的 url）
+    assert len(answer.citations) == 1
+    assert answer.citations[0]["is_citation"] is True
+    assert answer.citations[0]["url"] == "http://example.com/a/"
+
+
+@respx.mock
+def test_molizhishu_drops_citations_when_index_not_in_reference_list(caplog):
+    """citationList 的 index 不在 referenceList（含 referenceList 为空的异常场景）应丢弃并记录日志。"""
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "status": "completed",
+                    "answerContent": "正文[citation:16]",
+                    "citationList": [
+                        {
+                            "index": 16,
+                            "url": "https://example.com/orphan",
+                            "title": "无匹配引用",
+                            "summary": "无匹配摘要",
+                            "site": "OrphanSite",
+                        }
+                    ],
+                    "referenceList": [],
+                },
+            },
+        )
+    )
+
+    with caplog.at_level("WARNING", logger="app.geo_monitoring.adapters.molizhishu"):
+        answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.citations == []
+    assert any(
+        "molizhishu citation dropped" in record.message
+        and "index=16" in record.message
+        for record in caplog.records
+    )
 
 
 @pytest.mark.parametrize("index_value", [True, False, 0, -1, -16, "16", 16.0, None])
