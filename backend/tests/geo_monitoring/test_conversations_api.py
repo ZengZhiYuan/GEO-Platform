@@ -363,10 +363,47 @@ def test_conversation_question_answers_detail(client, conversation_run):
     )
     assert qwen_item["citations"]
     assert qwen_item["citations"][0]["title"] == "官方介绍"
+    # is_citation 默认为 True（历史 fixture 不显式指定时回填值）
+    assert qwen_item["citations"][0]["is_citation"] is True
     assert qwen_item["brand_results"]
     assert qwen_item["brand_results"][0]["brand_name"] == "目标品牌"
     assert qwen_item["reasoning_text"] is None
     assert qwen_item["search_keywords"] == []
+
+
+def test_conversation_question_answers_returns_both_citation_and_reference(
+    client, conversation_run, session_factory
+):
+    """对话详情 citations 字段返回全部行，包括 reference（is_citation=False）。"""
+    prompt_a_id = conversation_run["prompt_a_id"]
+    qwen_answer_id = conversation_run["answer_ids"][f"{prompt_a_id}-qwen"]
+    with session_factory() as db:
+        db.add(
+            AnswerCitation(
+                answer_id=qwen_answer_id,
+                citation_no=2,
+                title="参考资料",
+                url="https://example.com/ref",
+                domain="example.com",
+                source_type="web",
+                is_citation=False,
+            )
+        )
+        db.commit()
+
+    project_id = conversation_run["project_id"]
+    prompt_id = conversation_run["prompt_a_id"]
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/{prompt_id}/answers"
+    )
+    body = response.json()
+    qwen_item = next(
+        item for item in body["data"]["items"] if item["platform_code"] == "qwen"
+    )
+    # 同时返回 citation（True）与 reference（False），未做 is_citation 过滤
+    by_no = {c["citation_no"]: c for c in qwen_item["citations"]}
+    assert by_no[1]["is_citation"] is True
+    assert by_no[2]["is_citation"] is False
 
 
 def test_conversation_answer_exposes_reasoning_summary_from_record(

@@ -269,6 +269,48 @@ def test_source_analysis_returns_platform_matrix_columns(client, source_analysis
     assert blog_deepseek["has_citation_data"] is True
 
 
+def test_source_analysis_excludes_reference_rows(client, session_factory):
+    """is_citation=False 的 reference 行不计入 source-analysis 统计。"""
+    with session_factory() as db:
+        seeded = _seed_source_analysis_run(db, with_source_stats=False)
+        # 在已有 citation 之外追加一条 reference 行（is_citation=False）
+        run = db.get(MonitorRun, seeded["run_id"])
+        qwen_task = (
+            db.query(QueryTask)
+            .filter(
+                QueryTask.run_id == run.id,
+                QueryTask.platform_code == "qwen",
+            )
+            .first()
+        )
+        answer = (
+            db.query(Answer).filter(Answer.task_id == qwen_task.id).first()
+        )
+        db.add(
+            AnswerCitation(
+                answer_id=answer.id,
+                citation_no=999,
+                title="不应统计的参考资料",
+                url="https://reference-only.example.com/ref",
+                domain="reference-only.example.com",
+                source_type="other",
+                is_citation=False,
+            )
+        )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis"
+    )
+    body = response.json()
+    assert body["code"] == 0
+    sites = body["data"]["sites"]["items"]
+    # reference-only 域不应出现在站点矩阵
+    assert all(
+        item["domain"] != "reference-only.example.com" for item in sites
+    )
+
+
 def test_source_analysis_source_type_filter(client, source_analysis_run):
     project_id = source_analysis_run["project_id"]
     response = client.get(
