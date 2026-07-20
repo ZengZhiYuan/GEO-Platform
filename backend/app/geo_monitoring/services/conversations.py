@@ -720,6 +720,7 @@ def _serialize_answer_detail(
                 "quoted_text": citation.quoted_text,
                 "site_name": citation.site_name,
                 "icon_url": citation.icon_url,
+                "is_citation": citation.is_citation,
             }
             for citation in answer.citations
         ],
