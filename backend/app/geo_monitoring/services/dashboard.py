@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
 from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.core.config import settings
 from app.core.exceptions import BusinessException
 from app.geo_monitoring.analysis.dto import AnswerInput
 from app.geo_monitoring.analysis.brands import (
     compute_average_mention_rank,
     compute_brand_mention_count,
+    compute_rank_competitiveness,
     compute_sentiment_rates,
     compute_share_of_voice,
 )
@@ -50,6 +52,8 @@ _PLATFORM_SCOPE_VALUES = frozenset(
 _OVERALL_SUM_COUNT_METRICS = frozenset({"brand_mention_total_count"})
 # 标量指标：仅 metric_value 有值，缺少 numerator/denominator，跨平台无可靠聚合口径。
 _OVERALL_UNSUPPORTED_METRICS = frozenset({"average_mention_rank", "share_of_voice"})
+# 比率类指标中 numerator 为小数（指数排名价值分子 p**(r-1)），overall 聚合必须用 Decimal 除法，禁止 int() 截断。
+_OVERALL_DECIMAL_RATIO_METRICS = frozenset({"brand_rank_score"})
 
 
 def resolve_trend_metric_code(metric_code: str, *, has_brand_dimension: bool) -> str:
@@ -120,6 +124,10 @@ def _snapshot_trend_payload(
         "snapshot_at": row.snapshot_at.isoformat(),
         "completeness_rate": str(row.completeness_rate),
     }
+    # brand_rank_score 携带 decay_factor，供趋势跨运行可比性判断（不同 p 不可比）
+    metric_json = row.metric_json or {}
+    if isinstance(metric_json, dict) and metric_json.get("decay_factor") is not None:
+        payload["decay_factor"] = str(metric_json["decay_factor"])
     if platform_scope is not None:
         payload["platform_code"] = None
         payload["platform_scope"] = platform_scope
@@ -314,6 +322,11 @@ def _build_overall_trend_page(
         denominator = _dec(row.denominator)
         if is_count_metric:
             metric_value: Decimal | None = numerator
+        elif denominator > 0 and metric_code in _OVERALL_DECIMAL_RATIO_METRICS:
+            metric_value = (numerator / denominator).quantize(
+                Decimal("0.000001"),
+                rounding=ROUND_HALF_UP,
+            )
         elif denominator > 0:
             metric_value = compute_rate(int(numerator), int(denominator))
         else:
@@ -342,7 +355,78 @@ def _build_overall_trend_page(
                 "platform_scope": PLATFORM_SCOPE_OVERALL,
             }
         )
+    # brand_rank_score 暴露 decay_factor 供跨运行可比性判断；同一 (run, brand) 下各平台
+    # decay_factor 必须一致，否则抛 40064，禁止 overall 趋势静默混合不同 p 的分子。
+    if metric_code in _OVERALL_DECIMAL_RATIO_METRICS and items:
+        decay_by_key = _resolve_overall_rank_score_decay_factors(
+            db,
+            conditions=conditions,
+            keys={(item["run_id"], item["brand_id"]) for item in items},
+        )
+        for item in items:
+            key = (item["run_id"], item["brand_id"])
+            if key in decay_by_key:
+                item["decay_factor"] = decay_by_key[key]
     return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+def _resolve_overall_rank_score_decay_factors(
+    db: Session,
+    *,
+    conditions: list[Any],
+    keys: set[tuple[int, int | None]],
+) -> dict[tuple[int, int | None], str]:
+    """按 (run_id, brand_id) 解析 brand_rank_score 的 decay_factor。
+
+    同一 (run, brand) 下各平台快照必须具备唯一且一致的 decay_factor；缺失或不一致时
+    抛 BusinessException(40064)，避免 overall 趋势把不同 p 的分子静默相加。
+    """
+    if not keys:
+        return {}
+    run_ids = {run_id for run_id, _ in keys}
+    rows = db.execute(
+        select(
+            MetricSnapshot.run_id,
+            MetricSnapshot.brand_id,
+            MetricSnapshot.metric_json,
+        ).where(
+            *conditions,
+            MetricSnapshot.run_id.in_(run_ids),
+        )
+    ).all()
+    factors_by_key: dict[tuple[int, int | None], set[Decimal]] = {}
+    missing: set[tuple[int, int | None]] = set()
+    for run_id, brand_id, metric_json in rows:
+        key = (run_id, brand_id)
+        raw = (
+            metric_json.get("decay_factor") if isinstance(metric_json, dict) else None
+        )
+        if raw in (None, ""):
+            missing.add(key)
+            continue
+        try:
+            factors_by_key.setdefault(key, set()).add(Decimal(str(raw)))
+        except (ArithmeticError, ValueError):
+            missing.add(key)
+    result: dict[tuple[int, int | None], str] = {}
+    for key in keys:
+        factors = factors_by_key.get(key)
+        # 任一快照缺失/非法 decay_factor（含"全部缺失"）即视为不可聚合，抛 40064；
+        # 必须先于 `not factors` 判断，否则全部缺失会静默跳过并产出无 decay_factor 的趋势点。
+        if key in missing:
+            raise BusinessException(
+                code=40064,
+                message="指标 brand_rank_score 的平台快照 decay_factor 缺失或不一致，无法聚合",
+            )
+        if not factors:
+            continue
+        if len(factors) > 1:
+            raise BusinessException(
+                code=40064,
+                message="指标 brand_rank_score 的平台快照 decay_factor 缺失或不一致，无法聚合",
+            )
+        result[key] = str(next(iter(factors)))
+    return result
 
 
 def build_project_trends(
@@ -484,16 +568,35 @@ def _summary_metric_rate(row: PlatformAnalysis, metric_code: str) -> str:
 def _rate_metric_payload(
     *,
     metric_code: str,
-    numerator: int,
-    denominator: int,
+    numerator: int | Decimal,
+    denominator: int | Decimal,
     platform_code: str | None = None,
 ) -> dict[str, Any]:
-    rate = compute_rate(numerator, denominator)
+    numerator_dec = _dec(numerator)
+    denominator_dec = _dec(denominator)
+    if metric_code in _OVERALL_DECIMAL_RATIO_METRICS:
+        # 指数排名价值分子为小数，必须用 Decimal 除法，禁止 int() 截断
+        rate: Decimal | None = (
+            (numerator_dec / denominator_dec).quantize(
+                Decimal("0.000001"),
+                rounding=ROUND_HALF_UP,
+            )
+            if denominator_dec > 0
+            else None
+        )
+        num_out: int | Decimal = numerator_dec
+        den_out: int | Decimal = denominator_dec
+    else:
+        num_int = int(numerator_dec)
+        den_int = int(denominator_dec)
+        rate = compute_rate(num_int, den_int)
+        num_out = num_int
+        den_out = den_int
     return {
         "metric_code": metric_code,
         "platform_code": platform_code,
-        "numerator": str(numerator),
-        "denominator": str(denominator),
+        "numerator": str(num_out),
+        "denominator": str(den_out),
         "metric_value": _decimal_str(rate),
     }
 
@@ -674,16 +777,39 @@ def _summary_metric_total_count(row: PlatformAnalysis, metric_code: str) -> int:
 def _aggregate_metric_snapshots(
     snapshots: list[MetricSnapshot],
 ) -> list[dict[str, Any]]:
-    grouped: dict[str, dict[str, int]] = {}
+    grouped: dict[str, dict[str, Decimal]] = {}
+    # brand_rank_score 的 decay_factor 必须跨平台一致才能池化；不一致则明确暴露，禁止静默相加。
+    decay_factors: dict[str, set[Decimal]] = {}
+    decay_missing: dict[str, int] = {}
     for row in snapshots:
         if row.prompt_id is not None or row.brand_id is not None:
             continue
         bucket = grouped.setdefault(
             row.metric_code,
-            {"numerator": 0, "denominator": 0},
+            {"numerator": Decimal("0"), "denominator": Decimal("0")},
         )
-        bucket["numerator"] += int(row.numerator or 0)
-        bucket["denominator"] += int(row.denominator or 0)
+        bucket["numerator"] += _dec(row.numerator)
+        bucket["denominator"] += _dec(row.denominator)
+        if row.metric_code in _OVERALL_DECIMAL_RATIO_METRICS:
+            metric_json = row.metric_json or {}
+            raw = metric_json.get("decay_factor") if isinstance(metric_json, dict) else None
+            if raw in (None, ""):
+                decay_missing[row.metric_code] = decay_missing.get(row.metric_code, 0) + 1
+            else:
+                try:
+                    decay_factors.setdefault(row.metric_code, set()).add(Decimal(str(raw)))
+                except (ArithmeticError, ValueError):
+                    decay_missing[row.metric_code] = decay_missing.get(row.metric_code, 0) + 1
+    for metric_code in grouped:
+        if metric_code not in _OVERALL_DECIMAL_RATIO_METRICS:
+            continue
+        factors = decay_factors.get(metric_code, set())
+        missing = decay_missing.get(metric_code, 0)
+        if missing > 0 or len(factors) > 1:
+            raise BusinessException(
+                code=40064,
+                message=f"指标 {metric_code} 的平台快照 decay_factor 不一致，无法聚合",
+            )
     return [
         _rate_metric_payload(
             metric_code=metric_code,
@@ -951,6 +1077,9 @@ def _extract_extended_kpis_from_competitor_data(
             "average_rank": None,
             "share_of_voice": None,
             "brand_mention_total_count": None,
+            "rank_score": None,
+            "rank_observation_count": 0,
+            "rank_coverage_rate": None,
         }
     kpis = competitor_data.get("kpis") or {}
     mention_count = kpis.get("mention_count")
@@ -958,6 +1087,9 @@ def _extract_extended_kpis_from_competitor_data(
         "average_rank": kpis.get("average_rank"),
         "share_of_voice": kpis.get("share_of_voice"),
         "brand_mention_total_count": mention_count,
+        "rank_score": kpis.get("rank_score"),
+        "rank_observation_count": kpis.get("rank_observation_count") or 0,
+        "rank_coverage_rate": kpis.get("rank_coverage_rate"),
     }
 
 
@@ -1054,6 +1186,11 @@ def _summary_from_filtered_answers(
     )
     sentiment_rates = compute_sentiment_rates(answer_inputs, target_brand_id)
     average_rank = compute_average_mention_rank(answer_inputs, target_brand_id)
+    rank_metric = compute_rank_competitiveness(
+        answer_inputs,
+        target_brand_id,
+        decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
+    )
 
     return {
         "scope": "all",
@@ -1077,6 +1214,12 @@ def _summary_from_filtered_answers(
         "positive_rate": _decimal_str(sentiment_rates["positive_rate"].rate),
         "neutral_rate": _decimal_str(sentiment_rates["neutral_rate"].rate),
         "negative_rate": _decimal_str(sentiment_rates["negative_rate"].rate),
+        "rank_score": _decimal_str(rank_metric.score, quant=Decimal("0.000001")),
+        "rank_observation_count": rank_metric.observation_count,
+        "rank_coverage_rate": _decimal_str(
+            rank_metric.coverage_rate,
+            quant=Decimal("0.0001"),
+        ),
     }
 
 
@@ -1089,6 +1232,9 @@ def _empty_kpis_payload() -> dict[str, Any]:
         "valid_answer_count": None,
         "brand_mention_count": None,
         "average_rank": None,
+        "rank_score": None,
+        "rank_observation_count": 0,
+        "rank_coverage_rate": None,
         "share_of_voice": None,
         "brand_mention_total_count": None,
         "positive_rate": None,
@@ -1119,6 +1265,16 @@ def _summary_to_kpis_payload(
         "positive_rate": summary.get("positive_rate") or extended.get("positive_rate"),
         "neutral_rate": summary.get("neutral_rate") or extended.get("neutral_rate"),
         "negative_rate": summary.get("negative_rate") or extended.get("negative_rate"),
+        # rank_score 显式用 is not None 选择，避免合法值 "0.000000" 被回退覆盖
+        "rank_score": summary["rank_score"]
+        if summary.get("rank_score") is not None
+        else extended.get("rank_score"),
+        "rank_observation_count": summary.get("rank_observation_count")
+        if summary.get("rank_observation_count") is not None
+        else extended.get("rank_observation_count", 0),
+        "rank_coverage_rate": summary.get("rank_coverage_rate")
+        if summary.get("rank_coverage_rate") is not None
+        else extended.get("rank_coverage_rate"),
     }
 
 
@@ -1127,6 +1283,7 @@ def _empty_competitor_preview() -> dict[str, Any]:
         "boards": {
             "mention_rate": [],
             "average_rank": [],
+            "rank_competitiveness": [],
             "mention_count": [],
         }
     }
@@ -1140,6 +1297,7 @@ def _competitor_preview_payload(
         "boards": {
             "mention_rate": list(boards.get("mention_rate") or []),
             "average_rank": list(boards.get("average_rank") or []),
+            "rank_competitiveness": list(boards.get("rank_competitiveness") or [])[:5],
             "mention_count": list(boards.get("mention_count") or []),
         }
     }

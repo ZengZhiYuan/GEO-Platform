@@ -238,10 +238,12 @@ def compute_target_extended_metrics(
     *,
     target_brand_id: int,
     brand_ids: tuple[int, ...],
+    decay_factor: Decimal,
 ) -> dict[str, Any]:
     from app.geo_monitoring.analysis.brands import (
         compute_average_mention_rank,
         compute_brand_mention_count,
+        compute_rank_competitiveness,
         compute_sentiment_rates,
         compute_share_of_voice,
     )
@@ -250,6 +252,9 @@ def compute_target_extended_metrics(
     sov_by_brand = compute_share_of_voice(answers, brand_ids=brand_ids)
     return {
         "average_mention_rank": compute_average_mention_rank(answers, target_brand_id),
+        "rank_competitiveness": compute_rank_competitiveness(
+            answers, target_brand_id, decay_factor=decay_factor
+        ),
         "share_of_voice": sov_by_brand.get(target_brand_id),
         "brand_mention_total_count": compute_brand_mention_count(
             answers,
@@ -290,6 +295,7 @@ def compute_platform_metrics(
     brand_names: dict[int, str] | None = None,
     official_domain: str | None = None,
     brands: tuple["BrandProfile", ...] | None = None,
+    decay_factor: Decimal,
 ) -> PlatformMetricsOutput:
     from app.geo_monitoring.analysis.brands import BrandProfile, compute_brand_metrics_rows
     from app.geo_monitoring.analysis.competitors import (
@@ -363,7 +369,9 @@ def compute_platform_metrics(
     )
     brand_metrics: tuple = ()
     if brands:
-        brand_metrics = tuple(compute_brand_metrics_rows(scoped, brands=brands))
+        brand_metrics = tuple(
+            compute_brand_metrics_rows(scoped, brands=brands, decay_factor=decay_factor)
+        )
     brand_ids = _collect_brand_ids(
         scoped,
         seed_ids=(target_brand_id, *competitor_brand_ids),
@@ -372,6 +380,7 @@ def compute_platform_metrics(
         scoped,
         target_brand_id=target_brand_id,
         brand_ids=brand_ids,
+        decay_factor=decay_factor,
     )
     return PlatformMetricsOutput(
         platform_code=platform_code,
@@ -388,6 +397,7 @@ def compute_platform_metrics(
         source_stats=source_stats,
         prompt_competitiveness_rows=prompt_rows,
         average_mention_rank=extended["average_mention_rank"],
+        rank_competitiveness=extended["rank_competitiveness"],
         share_of_voice=extended["share_of_voice"],
         brand_mention_total_count=extended["brand_mention_total_count"],
         positive_rate=extended["positive_rate"],

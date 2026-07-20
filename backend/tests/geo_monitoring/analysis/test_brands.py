@@ -11,6 +11,7 @@ from app.geo_monitoring.analysis.brands import (
     compute_brand_metrics_rows,
     compute_brand_score,
     compute_positive_neutral_sentiment,
+    compute_rank_competitiveness,
     compute_sentiment_rates,
     compute_share_of_voice,
 )
@@ -118,6 +119,7 @@ def test_brand_mention_rate_is_percentage_of_valid_conversations():
             BrandProfile(TARGET_BRAND_ID, "Target", "target"),
             BrandProfile(COMPETITOR_A_ID, "CompA", "competitor"),
         ),
+        decay_factor=Decimal("0.65"),
     )
     target = next(row for row in rows if row.brand_id == TARGET_BRAND_ID)
     assert target.mention_conversation_count == 1
@@ -218,6 +220,7 @@ def test_brand_metrics_rows_limits_avg_rank_display_to_top_brands():
     rows = compute_brand_metrics_rows(
         answers,
         brands=brands,
+        decay_factor=Decimal("0.65"),
         avg_rank_display_limit=20,
     )
     included = [row for row in rows if row.include_in_avg_rank_display]
@@ -307,6 +310,218 @@ def test_brand_metrics_rows_are_idempotent():
             brand_mentions=(_mention(COMPETITOR_B_ID, first_position=0, sentiment="neutral"),),
         ),
     ]
-    first = compute_brand_metrics_rows(answers, brands=brands)
-    second = compute_brand_metrics_rows(answers, brands=brands)
+    first = compute_brand_metrics_rows(answers, brands=brands, decay_factor=Decimal("0.65"))
+    second = compute_brand_metrics_rows(answers, brands=brands, decay_factor=Decimal("0.65"))
     assert first == second
+
+
+def test_rank_competitiveness_penalizes_missing_ranks():
+    sparse = [
+        make_answer(
+            answer_id=1,
+            brand_mentions=(mention(TARGET_BRAND_ID, first_position=0),),
+        ),
+        *(make_answer(answer_id=index, brand_mentions=()) for index in range(2, 11)),
+    ]
+    broad = [
+        *(
+            make_answer(
+                answer_id=index,
+                brand_mentions=(
+                    mention(COMPETITOR_A_ID, first_position=0),
+                    mention(TARGET_BRAND_ID, first_position=10),
+                ),
+            )
+            for index in range(11, 20)
+        ),
+        make_answer(answer_id=20, brand_mentions=()),
+    ]
+
+    # p=0.65：稀疏第 1（价值 0.65^0=1）/10 = 0.1；广覆盖 9 个第 2（0.65^1=0.65 → 9×0.65=5.85）/10 = 0.585
+    sparse_metric = compute_rank_competitiveness(
+        sparse, TARGET_BRAND_ID, decay_factor=Decimal("0.65")
+    )
+    broad_metric = compute_rank_competitiveness(
+        broad, TARGET_BRAND_ID, decay_factor=Decimal("0.65")
+    )
+
+    assert sparse_metric.rank_value_sum == Decimal("1.000000")
+    assert sparse_metric.observation_count == 1
+    assert sparse_metric.denominator == 10
+    assert sparse_metric.coverage_rate == Decimal("0.1000")
+    assert sparse_metric.score == Decimal("0.100000")
+    assert sparse_metric.decay_factor == Decimal("0.65")
+    assert broad_metric.rank_value_sum == Decimal("5.850000")
+    assert broad_metric.observation_count == 9
+    assert broad_metric.denominator == 10
+    assert broad_metric.coverage_rate == Decimal("0.9000")
+    assert broad_metric.score == Decimal("0.585000")
+    assert broad_metric.decay_factor == Decimal("0.65")
+
+
+def test_rank_competitiveness_two_second_places_beat_one_first_place():
+    two_seconds = [
+        *(
+            make_answer(
+                answer_id=index,
+                brand_mentions=(
+                    mention(COMPETITOR_A_ID, first_position=0),
+                    mention(TARGET_BRAND_ID, first_position=10),
+                ),
+            )
+            for index in range(1, 3)
+        ),
+        *(make_answer(answer_id=index, brand_mentions=()) for index in range(3, 11)),
+    ]
+    one_first = [
+        make_answer(
+            answer_id=1,
+            brand_mentions=(mention(TARGET_BRAND_ID, first_position=0),),
+        ),
+        *(make_answer(answer_id=index, brand_mentions=()) for index in range(2, 11)),
+    ]
+
+    seconds_metric = compute_rank_competitiveness(
+        two_seconds, TARGET_BRAND_ID, decay_factor=Decimal("0.65")
+    )
+    first_metric = compute_rank_competitiveness(
+        one_first, TARGET_BRAND_ID, decay_factor=Decimal("0.65")
+    )
+
+    # 2 个第 2：rank_value_sum = 2×0.65 = 1.30，score = 0.130000 > 1 个第 1 的 0.100000
+    assert seconds_metric.rank_value_sum == Decimal("1.300000")
+    assert seconds_metric.score == Decimal("0.130000")
+    assert first_metric.score == Decimal("0.100000")
+    assert seconds_metric.score > first_metric.score
+
+
+@pytest.mark.parametrize(
+    ("rank", "expected_value"),
+    [
+        (3, Decimal("0.422500")),  # 0.65^2
+        (5, Decimal("0.178506")),  # 0.65^4 = 0.17850625 → ROUND_HALF_UP 6 位
+    ],
+)
+def test_rank_competitiveness_single_rank_value_follows_exponential_decay(rank, expected_value):
+    # 用 molizhishu effective_rank 精确指定排名，避免本地相对排名被品牌数量限制
+    answers = [
+        make_answer(
+            answer_id=1,
+            rank_source="molizhishu",
+            brand_mentions=(
+                mention(TARGET_BRAND_ID, mentioned=True, effective_rank=rank),
+            ),
+        ),
+    ]
+
+    metric = compute_rank_competitiveness(
+        answers, TARGET_BRAND_ID, decay_factor=Decimal("0.65")
+    )
+
+    assert metric.rank_value_sum == expected_value
+    assert metric.observation_count == 1
+    assert metric.score == expected_value  # denominator=1
+
+
+def test_rank_competitiveness_distinguishes_zero_from_no_denominator():
+    no_ranks = [make_answer(answer_id=1, brand_mentions=())]
+    no_valid_answers = [
+        make_answer(answer_id=2, task_status="failed", brand_mentions=())
+    ]
+
+    zero = compute_rank_competitiveness(
+        no_ranks, TARGET_BRAND_ID, decay_factor=Decimal("0.65")
+    )
+    missing = compute_rank_competitiveness(
+        no_valid_answers, TARGET_BRAND_ID, decay_factor=Decimal("0.65")
+    )
+
+    assert zero.score == Decimal("0.000000")
+    assert zero.coverage_rate == Decimal("0.0000")
+    assert zero.denominator == 1
+    assert zero.decay_factor == Decimal("0.65")
+    assert missing.score is None
+    assert missing.coverage_rate is None
+    assert missing.denominator == 0
+    assert missing.decay_factor == Decimal("0.65")
+
+
+def test_rank_competitiveness_uses_molizhishu_effective_rank_without_local_fallback():
+    answers = [
+        make_answer(
+            answer_id=1,
+            rank_source="molizhishu",
+            brand_mentions=(
+                mention(TARGET_BRAND_ID, mentioned=False, effective_rank=2),
+            ),
+        ),
+        make_answer(
+            answer_id=2,
+            rank_source="molizhishu",
+            brand_mentions=(
+                mention(
+                    TARGET_BRAND_ID,
+                    mentioned=True,
+                    first_position=0,
+                    effective_rank=None,
+                ),
+            ),
+        ),
+    ]
+
+    # p=0.65：effective_rank=2 → 0.65^1 = 0.65，缺失贡献 0；score = 0.65/2 = 0.325
+    metric = compute_rank_competitiveness(
+        answers, TARGET_BRAND_ID, decay_factor=Decimal("0.65")
+    )
+
+    assert metric.rank_value_sum == Decimal("0.650000")
+    assert metric.observation_count == 1
+    assert metric.denominator == 2
+    assert metric.coverage_rate == Decimal("0.5000")
+    assert metric.score == Decimal("0.325000")
+
+
+def test_rank_competitiveness_decay_factor_override_uses_supplied_p():
+    answers = [
+        make_answer(
+            answer_id=1,
+            brand_mentions=(
+                mention(COMPETITOR_A_ID, first_position=0),
+                mention(TARGET_BRAND_ID, first_position=10),
+            ),
+        ),
+    ]
+
+    # p=0.70：第 2 名价值 = 0.70^1 = 0.70，score = 0.70/1 = 0.700000
+    metric = compute_rank_competitiveness(
+        answers, TARGET_BRAND_ID, decay_factor=Decimal("0.70")
+    )
+
+    assert metric.rank_value_sum == Decimal("0.700000")
+    assert metric.score == Decimal("0.700000")
+    assert metric.decay_factor == Decimal("0.70")
+    # observation_count / coverage_rate 不受 p 影响
+    assert metric.observation_count == 1
+    assert metric.coverage_rate == Decimal("1.0000")
+
+
+def test_rank_competitiveness_uses_decimal_without_float_pollution():
+    answers = [
+        make_answer(
+            answer_id=1,
+            brand_mentions=(
+                mention(COMPETITOR_A_ID, first_position=0),
+                mention(TARGET_BRAND_ID, first_position=10),
+            ),
+        ),
+    ]
+
+    metric = compute_rank_competitiveness(
+        answers, TARGET_BRAND_ID, decay_factor=Decimal("0.65")
+    )
+
+    # 所有数值字段必须为 Decimal，计算链路不得混入 float
+    assert isinstance(metric.rank_value_sum, Decimal)
+    assert isinstance(metric.coverage_rate, Decimal)
+    assert isinstance(metric.score, Decimal)
+    assert isinstance(metric.decay_factor, Decimal)

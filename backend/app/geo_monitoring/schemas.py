@@ -1510,6 +1510,9 @@ class CompetitorAnalysisKpiRead(BaseModel):
     mention_rate: str | None = None
     mention_count: int | None = None
     average_rank: str | None = None
+    rank_score: str | None = None
+    rank_observation_count: int = 0
+    rank_coverage_rate: str | None = None
     top1_rate: str | None = None
     share_of_voice: str | None = None
 
@@ -1520,6 +1523,9 @@ class CompetitorAnalysisBoardRowRead(BaseModel):
     mention_rate: str | None = None
     mention_count: int | None = None
     average_rank: str | None = None
+    rank_score: str | None = None
+    rank_observation_count: int = 0
+    rank_coverage_rate: str | None = None
     share_of_voice: str | None = None
     is_target: bool
 
@@ -1527,6 +1533,9 @@ class CompetitorAnalysisBoardRowRead(BaseModel):
 class CompetitorAnalysisBoardsRead(BaseModel):
     mention_rate: list[CompetitorAnalysisBoardRowRead] = Field(default_factory=list)
     average_rank: list[CompetitorAnalysisBoardRowRead] = Field(default_factory=list)
+    rank_competitiveness: list[CompetitorAnalysisBoardRowRead] = Field(
+        default_factory=list
+    )
     mention_count: list[CompetitorAnalysisBoardRowRead] = Field(default_factory=list)
 
 
@@ -1547,6 +1556,9 @@ class DashboardOverviewKpiRead(BaseModel):
     valid_answer_count: int | None = None
     brand_mention_count: int | None = None
     average_rank: str | None = None
+    rank_score: str | None = None
+    rank_observation_count: int = 0
+    rank_coverage_rate: str | None = None
     share_of_voice: str | None = None
     brand_mention_total_count: int | None = None
     positive_rate: str | None = None

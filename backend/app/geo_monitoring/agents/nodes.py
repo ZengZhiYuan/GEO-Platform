@@ -8,6 +8,7 @@ from datetime import datetime
 
 from urllib.parse import urlparse
 
+from app.core.config import settings
 from app.core.timezone import now_store
 from decimal import Decimal
 from typing import Any, Protocol
@@ -36,6 +37,7 @@ from app.geo_monitoring.analysis.dto import (
     BrandMentionInput,
     CitationInput,
     PlatformMetricsOutput,
+    RankCompetitivenessMetric,
 )
 from app.geo_monitoring.analysis.metrics import (
     compute_platform_metrics,
@@ -261,6 +263,7 @@ def calculate_metrics(state: AnalysisState) -> AnalysisState:
             brand_names=state["brand_names"],
             official_domain=state["official_domain"],
             brands=brands,
+            decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
         )
         platform_metrics[platform_code] = _metrics_to_dict(metrics)
 
@@ -635,6 +638,7 @@ def _deserialize_platform_metrics(payload: dict[str, Any]) -> PlatformMetricsOut
         BrandMetricsRow,
         CompetitorRow,
         PromptCompetitivenessRow,
+        RankCompetitivenessMetric,
         RateMetric,
         RecommendationMetric,
         SourceStatRow,
@@ -646,6 +650,32 @@ def _deserialize_platform_metrics(payload: dict[str, Any]) -> PlatformMetricsOut
             numerator=int(data["numerator"]),
             denominator=int(data["denominator"]),
             rate=Decimal(data["rate"]) if data.get("rate") is not None else None,
+        )
+
+    # 辅助：反序列化 RankCompetitivenessMetric 子结构
+    def _rank_metric(data: dict[str, Any] | None) -> RankCompetitivenessMetric:
+        if not isinstance(data, dict):
+            return RankCompetitivenessMetric(
+                rank_value_sum=Decimal("0"),
+                observation_count=0,
+                denominator=0,
+                coverage_rate=None,
+                score=None,
+                decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
+            )
+        return RankCompetitivenessMetric(
+            rank_value_sum=Decimal(str(data.get("rank_value_sum") or "0")),
+            observation_count=int(data.get("observation_count") or 0),
+            denominator=int(data.get("denominator") or 0),
+            coverage_rate=Decimal(str(data["coverage_rate"]))
+            if data.get("coverage_rate") is not None
+            else None,
+            score=Decimal(str(data["score"]))
+            if data.get("score") is not None
+            else None,
+            decay_factor=Decimal(str(data.get("decay_factor")))
+            if data.get("decay_factor") is not None
+            else settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
         )
 
     recommendation = payload["recommendation"]
@@ -735,6 +765,7 @@ def _deserialize_platform_metrics(payload: dict[str, Any]) -> PlatformMetricsOut
                 average_mention_rank=Decimal(row["average_mention_rank"])
                 if row.get("average_mention_rank") is not None
                 else None,
+                rank_competitiveness=_rank_metric(row.get("rank_competitiveness")),
                 share_of_voice=Decimal(row["share_of_voice"])
                 if row.get("share_of_voice") is not None
                 else None,
@@ -753,6 +784,7 @@ def _deserialize_platform_metrics(payload: dict[str, Any]) -> PlatformMetricsOut
         average_mention_rank=Decimal(payload["average_mention_rank"])
         if payload.get("average_mention_rank") is not None
         else None,
+        rank_competitiveness=_rank_metric(payload.get("rank_competitiveness")),
         share_of_voice=Decimal(payload["share_of_voice"])
         if payload.get("share_of_voice") is not None
         else None,
@@ -1286,6 +1318,42 @@ def _upsert_metric_snapshots(
                 payload=payload,
                 brand_id=row.brand_id,
             )
+
+    # 排名竞争力得分：平台级 + 品牌维度，复用 geo_metric_snapshot 通用结构
+    def save_rank_score(
+        metric: RankCompetitivenessMetric,
+        *,
+        brand_id: int | None,
+    ) -> None:
+        payload = {
+            "project_id": project_id,
+            "run_id": run_id,
+            "platform_code": metrics.platform_code,
+            "prompt_id": None,
+            "brand_id": brand_id,
+            "metric_code": "brand_rank_score",
+            "numerator": metric.rank_value_sum,
+            "denominator": Decimal(metric.denominator),
+            "metric_value": metric.score,
+            "metric_json": serialize_state({"metric": metric})["metric"],
+            "prompt_set_version": prompt_set_version,
+            "is_comparable": True,
+            "completeness_rate": _decimal(metrics.brand_visibility.rate),
+        }
+        _save_metric_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            platform_code=metrics.platform_code,
+            prompt_id=None,
+            metric_code="brand_rank_score",
+            payload=payload,
+            brand_id=brand_id,
+        )
+
+    save_rank_score(metrics.rank_competitiveness, brand_id=None)
+    for row in metrics.brand_metrics:
+        save_rank_score(row.rank_competitiveness, brand_id=row.brand_id)
 
     recommendation = metrics.recommendation
     payload = {

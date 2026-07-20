@@ -204,3 +204,80 @@ def test_kpi_strip_wraps_three_per_row_for_nine_items():
     assert strip._nrows == 3
     assert strip._ncols == 3
 
+
+def test_markdown_report_contains_rank_competitiveness_and_pooled_values():
+    """Markdown 报告与 HTML/PDF 同源：展示排名竞争力，并按分子/分母池化。"""
+    from app.geo_monitoring.reports.renderer import render_markdown
+    from app.geo_monitoring.reports.template_builder import (
+        _extract_brand_metrics,
+        build_appendix_rows,
+        compute_overall_kpis,
+        tier_explanation,
+    )
+    from tests.geo_monitoring.reports.test_template_builder import _minimal_context
+
+    ctx = _minimal_context(with_sources=True, with_prompts=True)
+    ctx["platforms"] = [
+        {
+            "platform_code": "qwen",
+            "summary_json": {
+                "metrics": {
+                    "brand_metrics": [
+                        {
+                            "brand_name": "目标品牌",
+                            "mention_count": 1,
+                            "mention_conversation_count": 1,
+                            "mention_rate": {"numerator": 1, "denominator": 10},
+                            "average_mention_rank": "1.0",
+                            "rank_competitiveness": {
+                                "rank_value_sum": "1.000000",
+                                "observation_count": 1,
+                                "denominator": 10,
+                                "coverage_rate": "0.1000",
+                                "score": "0.100000",
+                                "decay_factor": "0.65",
+                            },
+                        }
+                    ]
+                }
+            },
+        },
+        {
+            "platform_code": "deepseek",
+            "summary_json": {
+                "metrics": {
+                    "brand_metrics": [
+                        {
+                            "brand_name": "目标品牌",
+                            "mention_count": 9,
+                            "mention_conversation_count": 9,
+                            "mention_rate": {"numerator": 9, "denominator": 10},
+                            "average_mention_rank": "2.0",
+                            "rank_competitiveness": {
+                                "rank_value_sum": "5.850000",
+                                "observation_count": 9,
+                                "denominator": 10,
+                                "coverage_rate": "0.9000",
+                                "score": "0.585000",
+                                "decay_factor": "0.65",
+                            },
+                        }
+                    ]
+                }
+            },
+        },
+    ]
+    ctx["overall_kpi_items"] = compute_overall_kpis(ctx)
+    ctx["tier_note"] = tier_explanation()
+    ctx["appendix_rows"] = build_appendix_rows(ctx.get("answers") or [])
+    ctx["brand_ranking_rows"] = _extract_brand_metrics(
+        ctx["platforms"], ctx["target_brand_name"]
+    )
+
+    markdown = render_markdown(ctx)
+    assert "排名竞争力" in markdown
+    assert "被提及时平均排名" in markdown
+    # 池化结果：(1.0 + 5.85) / 20 = 0.3425 -> 报告 label ROUND_HALF_EVEN 取 34.2；平均排名加权 1.9
+    assert "34.2" in markdown
+    assert "1.9" in markdown
+
