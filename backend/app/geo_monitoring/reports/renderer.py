@@ -31,6 +31,7 @@ from app.geo_monitoring.reports.template_builder import (
     target_brand_score,
     tier_explanation,
 )
+from app.geo_monitoring.reports.template_builder import _extract_brand_metrics
 from app.geo_monitoring.services.analysis import (
     AgentExecution,
     PlatformAnalysis,
@@ -745,6 +746,10 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
     context["tier_note"] = tier_explanation()
     context["appendix_rows"] = build_appendix_rows(answers)
     context["platform_source_top5_tables"] = build_platform_source_top_tables(sources)
+    # 品牌/竞品综合排名行（与结构化 HTML/PDF 同源），供 Markdown 报告展示排名竞争力
+    context["brand_ranking_rows"] = _extract_brand_metrics(
+        platforms, base["target_brand_name"]
+    )
     return context
 
 

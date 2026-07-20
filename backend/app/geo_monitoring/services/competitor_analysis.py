@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from app.core.config import settings
 from app.core.exceptions import BusinessException
 from app.geo_monitoring.analysis.brands import BrandProfile, compute_brand_metrics_rows
 from app.geo_monitoring.analysis.dto import AnswerInput
@@ -38,6 +39,11 @@ class _AggBrandRow:
     rank_weighted_sum: Decimal = Decimal("0")
     rank_weight: int = 0
     share_of_voice: Decimal | None = None
+    rank_value_sum: Decimal = Decimal("0")
+    rank_observation_count: int = 0
+    rank_denominator: int = 0
+    rank_metric_available: bool = False
+    rank_decay_factor: Decimal | None = None
 
 
 def _decimal_str(value: Decimal | None, *, quant: Decimal = _RATE_QUANT) -> str | None:
@@ -119,6 +125,42 @@ def _load_platform_analyses(
     )
 
 
+def _rank_metric_decay_factor(metric: dict[str, Any] | None) -> Decimal | None:
+    """读取 rank_competitiveness.decay_factor；缺失或非法返回 None。"""
+    if not isinstance(metric, dict):
+        return None
+    raw = metric.get("decay_factor")
+    if raw in (None, ""):
+        return None
+    try:
+        return Decimal(str(raw))
+    except (ArithmeticError, ValueError):
+        return None
+
+
+def _merge_rank_competitiveness(
+    bucket: _AggBrandRow,
+    metric: dict[str, Any] | None,
+) -> None:
+    if not isinstance(metric, dict):
+        return
+    denominator = int(metric.get("denominator") or 0)
+    rank_value_sum = metric.get("rank_value_sum")
+    decay_factor = _rank_metric_decay_factor(metric)
+    # 缺少分子或衰减因子的旧快照不得进入池化（由上层触发整组答案重算）；
+    # decay_factor 与已聚合数据不一致时跳过该行，禁止静默混算不同 p 的分子。
+    if denominator < 0 or rank_value_sum in (None, "") or decay_factor is None:
+        return
+    if bucket.rank_metric_available and bucket.rank_decay_factor is not None:
+        if decay_factor != bucket.rank_decay_factor:
+            return
+    bucket.rank_value_sum += Decimal(str(rank_value_sum))
+    bucket.rank_observation_count += int(metric.get("observation_count") or 0)
+    bucket.rank_denominator += denominator
+    bucket.rank_decay_factor = decay_factor
+    bucket.rank_metric_available = True
+
+
 def _merge_brand_metric_row(bucket: _AggBrandRow, row: dict[str, Any]) -> None:
     bucket.brand_name = row.get("brand_name") or bucket.brand_name
     bucket.mention_count += int(row.get("mention_count") or 0)
@@ -131,6 +173,7 @@ def _merge_brand_metric_row(bucket: _AggBrandRow, row: dict[str, Any]) -> None:
         rank_value = Decimal(str(average_rank))
         bucket.rank_weighted_sum += rank_value * conversation_count
         bucket.rank_weight += conversation_count
+    _merge_rank_competitiveness(bucket, row.get("rank_competitiveness"))
 
 
 def _merge_agg_rows(target: _AggBrandRow, source: _AggBrandRow) -> None:
@@ -141,6 +184,24 @@ def _merge_agg_rows(target: _AggBrandRow, source: _AggBrandRow) -> None:
     if source.rank_weight > 0:
         target.rank_weighted_sum += source.rank_weighted_sum
         target.rank_weight += source.rank_weight
+    if source.rank_metric_available:
+        # 不同 decay_factor 的桶不得合并；通过 _merge_rank_competitiveness 已保证单平台一致，
+        # 这里再防御：仅当衰减因子一致（或目标尚未确立）时合并。
+        if (
+            not target.rank_metric_available
+            or target.rank_decay_factor is None
+            or source.rank_decay_factor is None
+            or target.rank_decay_factor == source.rank_decay_factor
+        ):
+            target.rank_value_sum += source.rank_value_sum
+            target.rank_observation_count += source.rank_observation_count
+            target.rank_denominator += source.rank_denominator
+            target.rank_decay_factor = (
+                source.rank_decay_factor
+                if target.rank_decay_factor is None
+                else target.rank_decay_factor
+            )
+            target.rank_metric_available = True
 
 
 def _copy_agg_row(row: _AggBrandRow) -> _AggBrandRow:
@@ -152,6 +213,11 @@ def _copy_agg_row(row: _AggBrandRow) -> _AggBrandRow:
         mention_denominator=row.mention_denominator,
         rank_weighted_sum=row.rank_weighted_sum,
         rank_weight=row.rank_weight,
+        rank_value_sum=row.rank_value_sum,
+        rank_observation_count=row.rank_observation_count,
+        rank_denominator=row.rank_denominator,
+        rank_metric_available=row.rank_metric_available,
+        rank_decay_factor=row.rank_decay_factor,
     )
 
 
@@ -359,7 +425,11 @@ def _aggregate_from_answers(
         _answer_input_from_row(answer, collection_source=collection_source)
         for answer in answers
     ]
-    rows = compute_brand_metrics_rows(answer_inputs, brands=profiles)
+    rows = compute_brand_metrics_rows(
+        answer_inputs,
+        brands=profiles,
+        decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
+    )
     buckets: dict[int, _AggBrandRow] = {}
     for row in rows:
         bucket = _AggBrandRow(
@@ -373,6 +443,12 @@ def _aggregate_from_answers(
         if row.average_mention_rank is not None and row.mention_conversation_count > 0:
             bucket.rank_weighted_sum = row.average_mention_rank * row.mention_conversation_count
             bucket.rank_weight = row.mention_conversation_count
+        rank_metric = row.rank_competitiveness
+        bucket.rank_value_sum = rank_metric.rank_value_sum
+        bucket.rank_observation_count = rank_metric.observation_count
+        bucket.rank_denominator = rank_metric.denominator
+        bucket.rank_decay_factor = rank_metric.decay_factor
+        bucket.rank_metric_available = True
         buckets[row.brand_id] = bucket
     return buckets
 
@@ -417,6 +493,17 @@ def _board_payload(
             bucket.rank_weighted_sum / Decimal(bucket.rank_weight),
             quant=_RANK_QUANT,
         )
+    rank_score = None
+    rank_coverage_rate = None
+    if bucket.rank_metric_available and bucket.rank_denominator > 0:
+        rank_score = _decimal_str(
+            bucket.rank_value_sum / Decimal(bucket.rank_denominator),
+            quant=Decimal("0.000001"),
+        )
+        rank_coverage_rate = _decimal_str(
+            Decimal(bucket.rank_observation_count) / Decimal(bucket.rank_denominator),
+            quant=_RATE_QUANT,
+        )
     return {
         "brand_id": bucket.brand_id,
         "brand_name": bucket.brand_name,
@@ -425,6 +512,9 @@ def _board_payload(
         "average_rank": average_rank,
         "share_of_voice": _decimal_str(bucket.share_of_voice),
         "is_target": bucket.brand_id == target_brand_id,
+        "rank_score": rank_score,
+        "rank_observation_count": bucket.rank_observation_count,
+        "rank_coverage_rate": rank_coverage_rate,
     }
 
 
@@ -457,9 +547,24 @@ def _build_boards(
         rows,
         key=lambda item: (-item["mention_count"], item["brand_id"]),
     )
+    rank_competitiveness_board = sorted(
+        rows,
+        key=lambda item: (
+            item["rank_score"] is None,
+            -(Decimal(item["rank_score"] or "0")),
+            -(Decimal(item["rank_coverage_rate"] or "0")),
+            -(Decimal(item["mention_rate"] or "0")),
+            -item["rank_observation_count"],
+            -item["mention_count"],
+            item["average_rank"] is None,
+            Decimal(item["average_rank"] or "0"),
+            item["brand_id"],
+        ),
+    )
     return {
         "mention_rate": mention_rate_board,
         "average_rank": average_rank_board,
+        "rank_competitiveness": rank_competitiveness_board,
         "mention_count": mention_count_board,
     }
 
@@ -484,15 +589,52 @@ def _empty_payload(
             "mention_rate": None,
             "mention_count": None,
             "average_rank": None,
+            "rank_score": None,
+            "rank_observation_count": 0,
+            "rank_coverage_rate": None,
             "top1_rate": None,
             "share_of_voice": None,
         },
         "boards": {
             "mention_rate": [],
             "average_rank": [],
+            "rank_competitiveness": [],
             "mention_count": [],
         },
     }
+
+
+def _analysis_rows_have_rank_competitiveness(
+    analysis_rows: list[PlatformAnalysis],
+    *,
+    allowed_brand_ids: frozenset[int],
+) -> bool:
+    # 任一选中平台缺少目标品牌+竞品的 rank_competitiveness、缺少 rank_value_sum/decay_factor，
+    # 或各平台 decay_factor 不一致时，判定为不可直接池化，需整组按答案重算，
+    # 避免新旧口径或不同 p 混合产生近似值。
+    if not analysis_rows:
+        return False
+    observed_decay_factors: set[Decimal] = set()
+    for analysis_row in analysis_rows:
+        metrics = ((analysis_row.summary_json or {}).get("metrics") or {})
+        brand_rows = [
+            row
+            for row in metrics.get("brand_metrics") or []
+            if int(row.get("brand_id") or 0) in allowed_brand_ids
+        ]
+        if not brand_rows:
+            return False
+        for row in brand_rows:
+            metric = row.get("rank_competitiveness")
+            if not isinstance(metric, dict):
+                return False
+            if metric.get("rank_value_sum") in (None, ""):
+                return False
+            decay_factor = _rank_metric_decay_factor(metric)
+            if decay_factor is None:
+                return False
+            observed_decay_factors.add(decay_factor)
+    return len(observed_decay_factors) <= 1
 
 
 def get_competitor_analysis(
@@ -539,11 +681,16 @@ def get_competitor_analysis(
             rank_source=rank_source,
         )
 
-    use_answer_recompute = start_at is not None or end_at is not None
+    use_time_filter = start_at is not None or end_at is not None
+    has_new_snapshot_metric = _analysis_rows_have_rank_competitiveness(
+        analysis_rows,
+        allowed_brand_ids=allowed_brand_ids,
+    )
+    must_recompute_answers = use_time_filter or not has_new_snapshot_metric
     buckets: dict[int, _AggBrandRow] = {}
     filtered_answers: list[Answer] | None = None
 
-    if use_answer_recompute:
+    if must_recompute_answers:
         filtered_answers = _load_answers(
             db,
             run_id=run.id,
@@ -556,6 +703,12 @@ def get_competitor_analysis(
                 filtered_answers,
                 brands=scoped_brands,
                 collection_source=run.collection_source,
+            )
+        elif not use_time_filter:
+            buckets = _aggregate_platform_analyses(
+                analysis_rows,
+                target_brand=target_brand,
+                allowed_brand_ids=allowed_brand_ids,
             )
     else:
         buckets = _aggregate_platform_analyses(
@@ -582,18 +735,17 @@ def get_competitor_analysis(
     target_bucket = buckets[target_brand.id]
     target_row = _board_payload(target_bucket, target_brand_id=target_brand.id)
     boards = _build_boards(buckets, target_brand_id=target_brand.id)
-    if use_answer_recompute:
-        top1_rate = (
-            _compute_top1_rate_from_answers(
-                filtered_answers or [],
-                target_brand_id=target_brand.id,
-                collection_source=run.collection_source,
-            )
-            if filtered_answers
-            else None
+    # top1_rate 与品牌桶同源：回退答案重算时用答案口径，快照聚合时用快照口径
+    if filtered_answers:
+        top1_rate = _compute_top1_rate_from_answers(
+            filtered_answers,
+            target_brand_id=target_brand.id,
+            collection_source=run.collection_source,
         )
+    elif analysis_rows:
+        top1_rate = _aggregate_top1_kpi(analysis_rows)
     else:
-        top1_rate = _aggregate_top1_kpi(analysis_rows) if analysis_rows else None
+        top1_rate = None
 
     return {
         "run_id": run.id,
@@ -608,6 +760,9 @@ def get_competitor_analysis(
             "mention_rate": target_row["mention_rate"],
             "mention_count": target_row["mention_count"],
             "average_rank": target_row["average_rank"],
+            "rank_score": target_row["rank_score"],
+            "rank_observation_count": target_row["rank_observation_count"],
+            "rank_coverage_rate": target_row["rank_coverage_rate"],
             "top1_rate": top1_rate,
             "share_of_voice": target_row["share_of_voice"],
         },

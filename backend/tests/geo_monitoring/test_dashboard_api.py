@@ -187,6 +187,56 @@ def test_analyze_persists_extended_metric_snapshots(client, session_factory, ana
         row.metric_code == "share_of_voice" and row.brand_id is not None
         for row in brand_snapshots
     )
+    rank_rows = [
+        row
+        for row in snapshots
+        if row.metric_code == "brand_rank_score"
+    ]
+    assert rank_rows
+    platform_row = next(row for row in rank_rows if row.brand_id is None)
+    assert platform_row.denominator is not None
+    assert platform_row.denominator > 0
+    assert platform_row.metric_value is not None
+    assert platform_row.metric_json["observation_count"] >= 0
+    assert platform_row.metric_json["score"] == str(platform_row.metric_value)
+    assert any(
+        row.brand_id == analyzed_run["target_brand_id"]
+        for row in rank_rows
+    )
+
+
+def test_project_dashboard_summary_pools_brand_rank_score_decimal_numerator(
+    client, session_factory, analyzed_run
+):
+    """summary.metrics 对 brand_rank_score 的小数排名价值分子做 Decimal 聚合，
+    int() 截断会让小于 1 的分子归零，导致 dashboard 汇总展示错误。"""
+    from app.geo_monitoring.services.analysis import MetricSnapshot
+
+    run_id = analyzed_run["run_id"]
+    project_id = analyzed_run["project_id"]
+    with session_factory() as db:
+        row = db.execute(
+            select(MetricSnapshot).where(
+                MetricSnapshot.run_id == run_id,
+                MetricSnapshot.metric_code == "brand_rank_score",
+                MetricSnapshot.brand_id.is_(None),
+            )
+        ).scalar_one()
+        # 模拟指数排名价值小数分子 0.65（第 2 名，p=0.65）/ 有效回答 2
+        row.numerator = Decimal("0.6500")
+        row.denominator = Decimal("2")
+        db.commit()
+
+    metrics = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard"
+    ).json()["data"]["summary"]["metrics"]
+    rank_metric = next(
+        metric for metric in metrics if metric["metric_code"] == "brand_rank_score"
+    )
+    # 未截断：0.65 / 2 = 0.325，而非 int(0.65)=0 -> 0.000000
+    assert Decimal(rank_metric["numerator"]) == Decimal("0.65")
+    assert Decimal(rank_metric["denominator"]) == Decimal("2")
+    assert rank_metric["metric_value"] == "0.325000"
 
 
 def test_project_dashboard_platform_metrics_exclude_brand_snapshots(
@@ -423,6 +473,7 @@ def _add_trend_snapshot(
     metric_value: Decimal | None,
     prompt_set_version: str = "v1",
     snapshot_at: datetime | None = None,
+    metric_json: dict | None = None,
 ) -> None:
     """直接写入受控 MetricSnapshot，便于精确断言聚合口径。"""
     from app.geo_monitoring.services.analysis import MetricSnapshot
@@ -439,6 +490,7 @@ def _add_trend_snapshot(
         metric_value=metric_value,
         prompt_set_version=prompt_set_version,
         completeness_rate=Decimal("1.0"),
+        metric_json=metric_json,
     )
     if snapshot_at is not None:
         row.snapshot_at = snapshot_at
@@ -535,6 +587,228 @@ def test_project_trends_overall_sums_count_metric(client, session_factory):
     assert len(items) == 1
     assert Decimal(items[0]["metric_value"]) == Decimal(10)
     assert Decimal(items[0]["numerator"]) == Decimal(10)
+
+
+def test_project_trends_overall_aggregates_decimal_rank_score(client, session_factory):
+    """brand_rank_score 的排名价值分子为小数，overall 必须用 Decimal 除法，禁止 int() 截断。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        project_id = seeded["project_id"]
+        run_id = seeded["run_id"]
+        brand_id = seeded["target_brand_id"]
+        # qwen 第 1 名价值 1.0；deepseek 9 个第 2 名价值 9×0.65=5.85（p=0.65）
+        for platform_code, numerator, metric_value in (
+            ("qwen", Decimal("1.0000"), Decimal("0.100000")),
+            ("deepseek", Decimal("5.8500"), Decimal("0.585000")),
+        ):
+            _add_trend_snapshot(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                metric_code="brand_rank_score",
+                platform_code=platform_code,
+                brand_id=brand_id,
+                numerator=numerator,
+                denominator=Decimal("10"),
+                metric_value=metric_value,
+                metric_json={"decay_factor": "0.65"},
+            )
+        db.commit()
+
+    item = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_rank_score",
+            "brand_id": brand_id,
+            "platform_scope": "overall",
+        },
+    ).json()["data"]["items"][0]
+
+    assert item["numerator"] == "6.8500"
+    assert item["denominator"] == "20.0000"
+    assert item["metric_value"] == "0.342500"
+
+
+def test_project_dashboard_summary_rejects_inconsistent_rank_score_decay_factor(
+    client, session_factory, monkeypatch
+):
+    """不同 decay_factor 的 brand_rank_score 平台快照不得静默相加，dashboard 明确暴露不一致。"""
+    from app.geo_monitoring.services.analysis import MetricSnapshot
+
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        run_id = seeded["run_id"]
+        project_id = seeded["project_id"]
+        db.commit()
+
+    client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+
+    with session_factory() as db:
+        deepseek_row = db.execute(
+            select(MetricSnapshot).where(
+                MetricSnapshot.run_id == run_id,
+                MetricSnapshot.metric_code == "brand_rank_score",
+                MetricSnapshot.platform_code == "deepseek",
+                MetricSnapshot.brand_id.is_(None),
+            )
+        ).scalar_one()
+        metric_json = dict(deepseek_row.metric_json or {})
+        metric_json["decay_factor"] = "0.70"  # 与 qwen 的 0.65 不一致
+        deepseek_row.metric_json = metric_json
+        db.commit()
+
+    response = client.get(f"/api/geo-monitoring/projects/{project_id}/dashboard")
+    assert response.json()["code"] == 40064
+
+
+def test_project_trends_overall_exposes_decay_factor_per_run(client, session_factory):
+    """不同运行的 brand_rank_score 趋势点携带各自 decay_factor，避免被标记为可比较。"""
+    from app.geo_monitoring.models import MonitorRun
+    from app.geo_monitoring.services.analysis import MetricSnapshot
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        run_id_1 = seeded["run_id"]
+        brand_id = seeded["target_brand_id"]
+        # 同项目第二个 run（不同 run_no / 不同日期），模拟 p 变更后的运行
+        run_2 = MonitorRun(
+            run_no="RUN-TRENDS-2",
+            project_id=project_id,
+            prompt_set_id=db.get(MonitorRun, run_id_1).prompt_set_id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run_2)
+        db.flush()
+        run_id_2 = run_2.id
+        _add_trend_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run_id_1,
+            metric_code="brand_rank_score",
+            platform_code="qwen",
+            brand_id=brand_id,
+            numerator=Decimal("1.0000"),
+            denominator=Decimal("1"),
+            metric_value=Decimal("1.000000"),
+            snapshot_at=datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc),
+            metric_json={"decay_factor": "0.65"},
+        )
+        _add_trend_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run_id_2,
+            metric_code="brand_rank_score",
+            platform_code="qwen",
+            brand_id=brand_id,
+            numerator=Decimal("1.0000"),
+            denominator=Decimal("1"),
+            metric_value=Decimal("1.000000"),
+            snapshot_at=datetime(2026, 6, 2, 10, 0, tzinfo=timezone.utc),
+            metric_json={"decay_factor": "0.70"},
+        )
+        db.commit()
+
+    items = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_rank_score",
+            "brand_id": brand_id,
+            "platform_scope": "overall",
+        },
+    ).json()["data"]["items"]
+
+    assert len(items) == 2  # 两个 run 各自一条，未合并
+    decay_factors = {item["decay_factor"] for item in items}
+    assert decay_factors == {"0.65", "0.70"}
+
+
+def test_project_trends_overall_rejects_inconsistent_decay_factor_within_run(
+    client, session_factory
+):
+    """同一 run 不同平台 brand_rank_score 的 decay_factor 不一致时，overall 不得静默相加。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        project_id = seeded["project_id"]
+        run_id = seeded["run_id"]
+        brand_id = seeded["target_brand_id"]
+        _add_trend_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            metric_code="brand_rank_score",
+            platform_code="qwen",
+            brand_id=brand_id,
+            numerator=Decimal("1.0000"),
+            denominator=Decimal("1"),
+            metric_value=Decimal("1.000000"),
+            metric_json={"decay_factor": "0.65"},
+        )
+        _add_trend_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            metric_code="brand_rank_score",
+            platform_code="deepseek",
+            brand_id=brand_id,
+            numerator=Decimal("1.0000"),
+            denominator=Decimal("1"),
+            metric_value=Decimal("1.000000"),
+            metric_json={"decay_factor": "0.70"},
+        )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_rank_score",
+            "brand_id": brand_id,
+            "platform_scope": "overall",
+        },
+    )
+    assert response.json()["code"] == 40064
+
+
+def test_project_trends_overall_rejects_missing_decay_factor(client, session_factory):
+    """brand_rank_score 快照全部缺失 decay_factor 时，overall 不得静默聚合，返回 40064。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        project_id = seeded["project_id"]
+        run_id = seeded["run_id"]
+        brand_id = seeded["target_brand_id"]
+        for platform_code in ("qwen", "deepseek"):
+            _add_trend_snapshot(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                metric_code="brand_rank_score",
+                platform_code=platform_code,
+                brand_id=brand_id,
+                numerator=Decimal("1.0000"),
+                denominator=Decimal("1"),
+                metric_value=Decimal("1.000000"),
+                metric_json={},  # 缺失 decay_factor（模拟旧开发快照）
+            )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_rank_score",
+            "brand_id": brand_id,
+            "platform_scope": "overall",
+        },
+    )
+    assert response.json()["code"] == 40064
 
 
 def test_project_trends_overall_with_platform_code_rejected(client, analyzed_run):
@@ -1329,6 +1603,16 @@ def test_dashboard_overview_extended_kpis_match_competitor_analysis_multi_platfo
     assert overview_kpis["share_of_voice"] == competitor_kpis["share_of_voice"]
     assert overview_kpis["average_rank"] == competitor_kpis["average_rank"]
     assert overview_kpis["brand_mention_total_count"] == competitor_kpis["mention_count"]
+    assert overview_kpis["rank_score"] == competitor_kpis["rank_score"]
+    assert overview_kpis["rank_observation_count"] == competitor_kpis[
+        "rank_observation_count"
+    ]
+    assert overview_kpis["rank_coverage_rate"] == competitor_kpis["rank_coverage_rate"]
+    overview_preview = overview_body["data"]["competitor_preview"]["boards"]
+    assert (
+        overview_preview["rank_competitiveness"]
+        == competitor_body["data"]["boards"]["rank_competitiveness"]
+    )
 
 
 def test_dashboard_overview_kpis_follow_time_filter(client, session_factory, monkeypatch):

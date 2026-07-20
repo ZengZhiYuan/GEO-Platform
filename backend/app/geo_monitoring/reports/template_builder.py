@@ -177,7 +177,15 @@ def _extract_brand_metrics(
                     "mention_num": 0,
                     "mention_den": 0,
                     "mention_count": 0,
+                    "rank_weighted_sum": Decimal("0"),
+                    "rank_weight": 0,
                     "ranks": [],
+                    "rank_value_sum": Decimal("0"),
+                    "rank_observation_count": 0,
+                    "rank_denominator": 0,
+                    "rank_metric_available": False,
+                    "rank_decay_factors": set(),
+                    "rank_decay_consistent": True,
                     "sovs": [],
                     "scores": [],
                 },
@@ -186,8 +194,38 @@ def _extract_brand_metrics(
             bucket["mention_num"] += int(mention_rate.get("numerator") or 0)
             bucket["mention_den"] += int(mention_rate.get("denominator") or 0)
             bucket["mention_count"] += int(row.get("mention_count") or 0)
-            if row.get("average_mention_rank") not in (None, ""):
-                bucket["ranks"].append(_to_decimal(row["average_mention_rank"]))
+            rank_metric = row.get("rank_competitiveness")
+            if isinstance(rank_metric, dict):
+                bucket["rank_value_sum"] += _to_decimal(
+                    rank_metric.get("rank_value_sum") or 0
+                )
+                bucket["rank_observation_count"] += int(
+                    rank_metric.get("observation_count") or 0
+                )
+                bucket["rank_denominator"] += int(rank_metric.get("denominator") or 0)
+                bucket["rank_metric_available"] = True
+                # 收集 decay_factor，池化得分前校验一致，避免不同 p 的分子混算
+                raw_decay = rank_metric.get("decay_factor")
+                if raw_decay in (None, ""):
+                    bucket["rank_decay_consistent"] = False
+                else:
+                    try:
+                        bucket["rank_decay_factors"].add(Decimal(str(raw_decay)))
+                    except (ArithmeticError, ValueError):
+                        bucket["rank_decay_consistent"] = False
+            average_rank = row.get("average_mention_rank")
+            # 平均排名按排名观测数加权（缺失时回退提及对话数），避免简单跨平台平均；
+            # 旧数据缺少权重时回退到条件平均，保持兼容。
+            rank_weight = int(
+                (rank_metric or {}).get("observation_count")
+                or row.get("mention_conversation_count")
+                or 0
+            )
+            if average_rank not in (None, ""):
+                bucket["ranks"].append(_to_decimal(average_rank))
+                if rank_weight > 0:
+                    bucket["rank_weighted_sum"] += _to_decimal(average_rank) * rank_weight
+                    bucket["rank_weight"] += rank_weight
             if row.get("share_of_voice") not in (None, ""):
                 bucket["sovs"].append(_to_decimal(row["share_of_voice"]))
             if row.get("brand_score") not in (None, ""):
@@ -202,7 +240,30 @@ def _extract_brand_metrics(
         mention_rate = (
             Decimal(bucket["mention_num"]) / Decimal(denominator) if denominator else Decimal("0")
         )
-        avg_rank = _avg_decimal(bucket["ranks"])
+        avg_rank = (
+            bucket["rank_weighted_sum"] / Decimal(bucket["rank_weight"])
+            if bucket["rank_weight"]
+            else _avg_decimal(bucket["ranks"])
+        )
+        # decay_factor 跨平台不一致或缺缺时，rank_score 降级为空（不输出混算值）；
+        # 覆盖率/观测数与 p 无关，仍正常池化展示。
+        decay_consistent = (
+            bucket["rank_decay_consistent"]
+            and len(bucket["rank_decay_factors"]) <= 1
+        )
+        rank_score = (
+            bucket["rank_value_sum"] / Decimal(bucket["rank_denominator"])
+            if bucket["rank_metric_available"]
+            and bucket["rank_denominator"] > 0
+            and decay_consistent
+            else None
+        )
+        rank_coverage = (
+            Decimal(bucket["rank_observation_count"])
+            / Decimal(bucket["rank_denominator"])
+            if bucket["rank_metric_available"] and bucket["rank_denominator"] > 0
+            else None
+        )
         share_of_voice = _avg_decimal(bucket["sovs"])
         score = _avg_decimal(bucket["scores"])
         rows.append(
@@ -216,6 +277,19 @@ def _extract_brand_metrics(
                 "avg_rank_label": (
                     f"{avg_rank.quantize(Decimal('0.1'))}" if avg_rank is not None else "—"
                 ),
+                "rank_score": rank_score,
+                "rank_score_label": (
+                    f"{(rank_score * Decimal('100')).quantize(Decimal('0.1'))}"
+                    if rank_score is not None
+                    else "—"
+                ),
+                "rank_coverage_rate": rank_coverage,
+                "rank_coverage_label": (
+                    _rate_percent(rank_coverage, digits=1)
+                    if rank_coverage is not None
+                    else "—"
+                ),
+                "rank_observation_count": bucket["rank_observation_count"],
                 "share_of_voice": share_of_voice,
                 "share_of_voice_percent": (
                     _rate_percent(share_of_voice, digits=1) if share_of_voice is not None else "—"
@@ -223,7 +297,15 @@ def _extract_brand_metrics(
                 "brand_score": int(score.to_integral_value()) if score is not None else None,
             }
         )
-    rows.sort(key=lambda r: (-r["mention_rate"], not r["is_target"], r["brand_name"]))
+    rows.sort(
+        key=lambda r: (
+            -(r["rank_score"] is not None),
+            -(r["rank_score"] or Decimal("0")),
+            -(r["mention_rate"]),
+            not r["is_target"],
+            r["brand_name"],
+        )
+    )
     return rows
 
 

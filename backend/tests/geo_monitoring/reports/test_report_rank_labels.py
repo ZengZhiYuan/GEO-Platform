@@ -134,3 +134,159 @@ def _extract_pdf_text(pdf_bytes: bytes) -> str:
 
     reader = PdfReader(io.BytesIO(pdf_bytes))
     return "\n".join(page.extract_text() or "" for page in reader.pages)
+
+
+# ---- 排名竞争力得分：跨平台按指数排名价值分子/有效回答分母池化，避免简单平均 ----
+
+
+def _rank_competitiveness_context() -> dict:
+    """两个平台的目标品牌：稀疏第 1（1/10）+ 广覆盖第 2（9/10），用于断言池化口径。"""
+    ctx = _minimal_context()
+    ctx["platforms"] = [
+        {
+            "platform_code": "qwen",
+            "summary_json": {
+                "metrics": {
+                    "brand_metrics": [
+                        {
+                            "brand_name": "目标品牌",
+                            "mention_count": 1,
+                            "mention_conversation_count": 1,
+                            "mention_rate": {"numerator": 1, "denominator": 10},
+                            "average_mention_rank": "1.0",
+                            "rank_competitiveness": {
+                                "rank_value_sum": "1.000000",
+                                "observation_count": 1,
+                                "denominator": 10,
+                                "coverage_rate": "0.1000",
+                                "score": "0.100000",
+                                "decay_factor": "0.65",
+                            },
+                        }
+                    ]
+                }
+            },
+        },
+        {
+            "platform_code": "deepseek",
+            "summary_json": {
+                "metrics": {
+                    "brand_metrics": [
+                        {
+                            "brand_name": "目标品牌",
+                            "mention_count": 9,
+                            "mention_conversation_count": 9,
+                            "mention_rate": {"numerator": 9, "denominator": 10},
+                            "average_mention_rank": "2.0",
+                            "rank_competitiveness": {
+                                "rank_value_sum": "5.850000",
+                                "observation_count": 9,
+                                "denominator": 10,
+                                "coverage_rate": "0.9000",
+                                "score": "0.585000",
+                                "decay_factor": "0.65",
+                            },
+                        }
+                    ]
+                }
+            },
+        },
+    ]
+    return ctx
+
+
+def test_brand_ranking_pools_rank_competitiveness_by_numerator_denominator():
+    doc = build_structured_report(_rank_competitiveness_context())
+    section = doc.get_section("brand_ranking")
+    assert section is not None
+    row = section.data["rows"][0]
+    # 池化：(1.0 + 5.85) / 20 = 0.3425 -> 报告 label 用 ROUND_HALF_EVEN 取 34.2；覆盖率 10/20 = 50.0%
+    assert row["rank_score_label"] == "34.2"
+    assert row["rank_coverage_label"] == "50.0%"
+    assert row["rank_observation_count"] == 10
+    # 平均排名按观测数加权：(1*1 + 2*9) / 10 = 1.9，非简单平均 1.5
+    assert row["avg_rank_label"] == "1.9"
+
+
+def test_structured_html_and_pdf_contain_rank_competitiveness_labels():
+    from app.geo_monitoring.reports.html_renderer import render_structured_html
+    from app.geo_monitoring.reports.pdf_renderer import render_structured_pdf
+
+    doc = build_structured_report(_rank_competitiveness_context())
+
+    html = render_structured_html(doc)
+    assert "排名竞争力" in html
+    assert "被提及时平均排名" in html
+
+    pdf_text = _extract_pdf_text(render_structured_pdf(doc))
+    assert "排名竞争力" in pdf_text
+    assert "被提及时平均排名" in pdf_text
+
+
+def _mismatched_decay_context() -> dict:
+    """两平台目标品牌 decay_factor 不一致（0.65 / 0.70），用于断言报告不输出混合得分。"""
+    ctx = _minimal_context()
+    ctx["platforms"] = [
+        {
+            "platform_code": "qwen",
+            "summary_json": {
+                "metrics": {
+                    "brand_metrics": [
+                        {
+                            "brand_name": "目标品牌",
+                            "mention_count": 1,
+                            "mention_conversation_count": 1,
+                            "mention_rate": {"numerator": 1, "denominator": 10},
+                            "average_mention_rank": "1.0",
+                            "rank_competitiveness": {
+                                "rank_value_sum": "1.000000",
+                                "observation_count": 1,
+                                "denominator": 10,
+                                "coverage_rate": "0.1000",
+                                "score": "0.100000",
+                                "decay_factor": "0.65",
+                            },
+                        }
+                    ]
+                }
+            },
+        },
+        {
+            "platform_code": "deepseek",
+            "summary_json": {
+                "metrics": {
+                    "brand_metrics": [
+                        {
+                            "brand_name": "目标品牌",
+                            "mention_count": 9,
+                            "mention_conversation_count": 9,
+                            "mention_rate": {"numerator": 9, "denominator": 10},
+                            "average_mention_rank": "2.0",
+                            "rank_competitiveness": {
+                                "rank_value_sum": "5.850000",
+                                "observation_count": 9,
+                                "denominator": 10,
+                                "coverage_rate": "0.9000",
+                                "score": "0.585000",
+                                "decay_factor": "0.70",
+                            },
+                        }
+                    ]
+                }
+            },
+        },
+    ]
+    return ctx
+
+
+def test_brand_ranking_degrades_rank_score_when_decay_factor_mismatched():
+    """不同 decay_factor 的平台快照不得在报告中混算 rank_score；降级为空，覆盖率仍可展示。"""
+    doc = build_structured_report(_mismatched_decay_context())
+    section = doc.get_section("brand_ranking")
+    assert section is not None
+    row = section.data["rows"][0]
+    # rank_score 因 p 不一致降级为空；覆盖率/观测数与 p 无关，仍正常池化展示
+    assert row["rank_score"] is None
+    assert row["rank_score_label"] == "—"
+    assert row["rank_observation_count"] == 10
+    assert row["rank_coverage_label"] == "50.0%"

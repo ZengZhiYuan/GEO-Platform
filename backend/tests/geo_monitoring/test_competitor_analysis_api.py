@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -465,6 +466,11 @@ def test_competitor_analysis_top1_rate_follows_time_filter(
         },
     )
     assert both_response.json()["data"]["kpis"]["top1_rate"] == "0.5000"
+    # 跨平台 recompute 池化：qwen 目标第 1（价值 1）+ deepseek 目标第 2（价值 0.65）= 1.65/2
+    both_kpis = both_response.json()["data"]["kpis"]
+    assert both_kpis["rank_score"] == "0.825000"
+    assert both_kpis["rank_observation_count"] == 2
+    assert both_kpis["rank_coverage_rate"] == "1.0000"
 
 
 def test_competitor_analysis_top1_rate_uses_relative_rank_not_char_position(
@@ -518,6 +524,11 @@ def test_competitor_analysis_top1_rate_uses_relative_rank_not_char_position(
         },
     )
     assert response.json()["data"]["kpis"]["top1_rate"] == "1.0000"
+    # 单条筛选答案目标第 1：rank_score = 1/1，覆盖率 1.0
+    filtered_kpis = response.json()["data"]["kpis"]
+    assert filtered_kpis["rank_score"] == "1.000000"
+    assert filtered_kpis["rank_observation_count"] == 1
+    assert filtered_kpis["rank_coverage_rate"] == "1.0000"
 
 
 def test_competitor_analysis_rejects_start_after_end(client, analyzed_competitor_run):
@@ -621,15 +632,50 @@ def _brand_metric(
     rank: str | None,
     mention_count: int = 1,
     conversation_count: int = 1,
+    mention_denominator: int = 1,
+    rank_sum: str | None = None,
+    rank_observation_count: int = 0,
+    rank_denominator: int = 1,
 ) -> dict[str, Any]:
+    rank_score = None
+    rank_coverage_rate = None
+    if rank_sum is not None and rank_denominator > 0:
+        rank_score = str(
+            (Decimal(rank_sum) / Decimal(rank_denominator)).quantize(
+                Decimal("0.000001")
+            )
+        )
+        rank_coverage_rate = str(
+            (
+                Decimal(rank_observation_count) / Decimal(rank_denominator)
+            ).quantize(Decimal("0.0001"))
+        )
     return {
         "brand_id": brand_id,
         "brand_name": name,
         "brand_category": category,
         "mention_count": mention_count,
         "mention_conversation_count": conversation_count,
-        "mention_rate": {"numerator": 1, "denominator": 1, "rate": "1.0000"},
+        "mention_rate": {
+            "numerator": conversation_count,
+            "denominator": mention_denominator,
+            "rate": str(
+                (Decimal(conversation_count) / Decimal(mention_denominator)).quantize(
+                    Decimal("0.0001")
+                )
+            ),
+        },
         "average_mention_rank": rank,
+        "rank_competitiveness": {
+            "rank_value_sum": rank_sum,
+            "observation_count": rank_observation_count,
+            "denominator": rank_denominator,
+            "coverage_rate": rank_coverage_rate,
+            "score": rank_score,
+            "decay_factor": "0.65",
+        }
+        if rank_sum is not None
+        else None,
     }
 
 
@@ -704,20 +750,43 @@ def _seed_board_run(
         db.add(run)
         db.flush()
 
+        valid_answer_count = max(
+            (
+                int(
+                    spec.get(
+                        "mention_denominator",
+                        spec.get("rank_denominator", 1),
+                    )
+                    or 1
+                )
+                for spec in brands
+            ),
+            default=1,
+        )
         brand_metrics = [
             _brand_metric(
                 brand_ids[spec["name"]],
                 spec["name"],
                 category=spec["type"],
                 rank=spec.get("rank"),
+                mention_count=int(spec.get("mention_count", 1)),
+                conversation_count=int(spec.get("conversation_count", 1)),
+                mention_denominator=int(
+                    spec.get("mention_denominator", valid_answer_count)
+                ),
+                rank_sum=spec.get("rank_sum"),
+                rank_observation_count=int(spec.get("rank_observation_count", 0)),
+                rank_denominator=int(spec.get("rank_denominator", valid_answer_count)),
             )
             for spec in brands
         ]
+
+        run.valid_answer_count = valid_answer_count
         db.add(
             PlatformAnalysis(
                 run_id=run.id,
                 platform_code=platform_code,
-                valid_answer_count=1,
+                valid_answer_count=valid_answer_count,
                 summary_json={"metrics": {"brand_metrics": brand_metrics}},
             )
         )
@@ -838,6 +907,25 @@ def _seed_molizhishu_competitor_run(session_factory) -> dict[str, Any]:
                 ),
             ]
         )
+        # 本地品牌提及记录：模力指数 recompute 路径通过 brand_results 注入 effective_rank
+        db.add_all(
+            [
+                AnswerBrandResult(
+                    answer_id=answer.id,
+                    brand_id=target.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=0,
+                ),
+                AnswerBrandResult(
+                    answer_id=answer.id,
+                    brand_id=competitor.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=10,
+                ),
+            ]
+        )
         # 快照口径品牌指标：目标 + 竞品均命中，确保进入榜单聚合
         db.add(
             PlatformAnalysis(
@@ -923,6 +1011,10 @@ def test_competitor_analysis_average_rank_excludes_unknown_brands_molizhishu(
     assert names == {"目标品牌", "竞品A"}
     ranks = [row["average_rank"] for row in board]
     assert ranks == ["1.0", "2.0"]
+    assert board[0]["rank_score"] == "1.000000"
+    assert board[1]["rank_score"] == "0.650000"
+    assert board[0]["rank_coverage_rate"] == "1.0000"
+    assert "未知品牌" not in {row["brand_name"] for row in board}
 
 
 def test_competitor_analysis_average_rank_has_no_duplicate_brands(
@@ -943,6 +1035,261 @@ def test_competitor_analysis_average_rank_has_no_duplicate_brands(
     board = response.json()["data"]["boards"]["average_rank"]
     brand_ids = [row["brand_id"] for row in board]
     assert len(brand_ids) == len(set(brand_ids))
+
+
+# ---------------------------------------------------------------------------
+# rank_competitiveness 综合榜单：覆盖率校正的指数排名价值（p**(r-1)），按分子/分母跨平台池化，
+# rank_score=0 排在 null 之前，与 average_rank 条件排名并存。
+# ---------------------------------------------------------------------------
+
+
+def test_competitor_analysis_rank_competitiveness_prefers_broad_second_place(
+    client,
+    session_factory,
+):
+    seeded = _seed_board_run(
+        session_factory,
+        brands=[
+            {
+                "name": "目标品牌",
+                "type": "target",
+                "rank": "1.0",
+                "mention_count": 1,
+                "conversation_count": 1,
+                "rank_sum": "1.000000",
+                "rank_observation_count": 1,
+                "rank_denominator": 10,
+                "mention_denominator": 10,
+            },
+            {
+                "name": "竞品A",
+                "type": "competitor",
+                "rank": "2.0",
+                "mention_count": 9,
+                "conversation_count": 9,
+                "rank_sum": "5.850000",
+                "rank_observation_count": 9,
+                "rank_denominator": 10,
+                "mention_denominator": 10,
+            },
+        ],
+    )
+
+    data = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
+    ).json()["data"]
+
+    board = data["boards"]["rank_competitiveness"]
+    assert [(row["brand_name"], row["rank_score"]) for row in board] == [
+        ("竞品A", "0.585000"),
+        ("目标品牌", "0.100000"),
+    ]
+    assert board[0]["rank_observation_count"] == 9
+    assert board[0]["rank_coverage_rate"] == "0.9000"
+    assert data["kpis"]["average_rank"] == "1.0"
+    assert data["kpis"]["rank_score"] == "0.100000"
+
+
+def test_competitor_analysis_rank_score_zero_sorts_before_unavailable(
+    client,
+    session_factory,
+):
+    seeded = _seed_board_run(
+        session_factory,
+        brands=[
+            {
+                "name": "目标品牌",
+                "type": "target",
+                "rank": None,
+                "mention_count": 0,
+                "conversation_count": 0,
+                "rank_sum": "0.000000",
+                "rank_observation_count": 0,
+                "rank_denominator": 10,
+                "mention_denominator": 10,
+            },
+            {
+                "name": "竞品A",
+                "type": "competitor",
+                "rank": None,
+                "mention_count": 1,
+                "conversation_count": 1,
+                "rank_sum": None,
+                "rank_observation_count": 0,
+                "rank_denominator": 0,
+                "mention_denominator": 10,
+            },
+        ],
+    )
+
+    board = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
+    ).json()["data"]["boards"]["rank_competitiveness"]
+
+    assert [(row["brand_name"], row["rank_score"]) for row in board] == [
+        ("目标品牌", "0.000000"),
+        ("竞品A", None),
+    ]
+
+
+def test_competitor_analysis_rank_score_pools_platform_numerators(
+    client,
+    session_factory,
+):
+    seeded = _seed_board_run(
+        session_factory,
+        brands=[
+            {
+                "name": "目标品牌",
+                "type": "target",
+                "rank": "1.0",
+                "mention_count": 1,
+                "conversation_count": 1,
+                "rank_sum": "1.000000",
+                "rank_observation_count": 1,
+                "rank_denominator": 10,
+                "mention_denominator": 10,
+            }
+        ],
+        platform_code="qwen",
+    )
+    target_id = seeded["brand_ids"]["目标品牌"]
+    with session_factory() as db:
+        db.add(
+            PlatformAnalysis(
+                run_id=seeded["run_id"],
+                platform_code="deepseek",
+                valid_answer_count=10,
+                summary_json={
+                    "metrics": {
+                        "brand_metrics": [
+                            _brand_metric(
+                                target_id,
+                                "目标品牌",
+                                category="target",
+                                rank="2.0",
+                                mention_count=9,
+                                conversation_count=9,
+                                mention_denominator=10,
+                                rank_sum="5.850000",
+                                rank_observation_count=9,
+                                rank_denominator=10,
+                            )
+                        ]
+                    }
+                },
+            )
+        )
+        db.commit()
+
+    data = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
+    ).json()["data"]
+
+    target = next(
+        row
+        for row in data["boards"]["rank_competitiveness"]
+        if row["is_target"]
+    )
+    assert target["rank_score"] == "0.342500"
+    assert target["rank_observation_count"] == 10
+    assert target["rank_coverage_rate"] == "0.5000"
+
+
+def test_competitor_analysis_mismatched_decay_factor_recomputes_from_answers(
+    client, session_factory, monkeypatch
+):
+    """不同 decay_factor 的快照不得静默合并：触发整组答案重算，统一使用当前 p。"""
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        run_id = seeded["run_id"]
+        project_id = seeded["project_id"]
+        competitor_id = db.execute(
+            select(Brand.id).where(
+                Brand.project_id == project_id,
+                Brand.brand_type == "competitor",
+            )
+        ).scalar_one()
+        db.commit()
+
+    client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+
+    with session_factory() as db:
+        deepseek_row = db.execute(
+            select(PlatformAnalysis).where(
+                PlatformAnalysis.run_id == run_id,
+                PlatformAnalysis.platform_code == "deepseek",
+            )
+        ).scalar_one()
+        summary = copy.deepcopy(deepseek_row.summary_json or {})
+        metrics = summary.setdefault("metrics", {})
+        # 把 deepseek 竞品的衰减因子改成 0.70，制造跨平台 decay_factor 不一致
+        for bm in metrics.get("brand_metrics") or []:
+            if int(bm.get("brand_id") or 0) == competitor_id:
+                rc = dict(bm.get("rank_competitiveness") or {})
+                rc["decay_factor"] = "0.70"
+                rc["rank_value_sum"] = "0.700000"
+                rc["score"] = "0.700000"
+                bm["rank_competitiveness"] = rc
+        deepseek_row.summary_json = summary
+        db.commit()
+
+    data = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
+    ).json()["data"]
+    competitor = next(
+        row
+        for row in data["boards"]["rank_competitiveness"]
+        if row["brand_id"] == competitor_id
+    )
+    # 重算后两平台均用当前 p=0.65：(0.65 + 0.65) / 2 = 0.650000，而非静默混合 0.675000
+    assert competitor["rank_score"] == "0.650000"
+
+
+def test_competitor_analysis_top1_rate_recomputed_when_legacy_snapshot_lacks_rank_metric(
+    client, session_factory, monkeypatch
+):
+    """非时间筛选但快照缺 rank_competitiveness 时整组回退答案重算，
+    top1_rate 也必须来自答案口径，而不是过时的快照 brand_top1_mention_rate。"""
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run_id = seeded["run_id"]
+        project_id = seeded["project_id"]
+        db.commit()
+
+    client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+
+    with session_factory() as db:
+        row = db.execute(
+            select(PlatformAnalysis).where(
+                PlatformAnalysis.run_id == run_id,
+                PlatformAnalysis.platform_code == "qwen",
+            )
+        ).scalar_one()
+        summary = copy.deepcopy(row.summary_json or {})
+        metrics = summary.setdefault("metrics", {})
+        # 移除 rank_competitiveness 触发整组答案回退（非时间筛选）
+        for bm in metrics.get("brand_metrics") or []:
+            bm.pop("rank_competitiveness", None)
+        # 注入过时的 top1 快照：答案中目标实为第 1，快照却写 0（含列与 JSON 双路径）
+        metrics["brand_top1_mention_rate"] = {
+            "numerator": 0,
+            "denominator": 1,
+            "rate": "0.0000",
+        }
+        row.summary_json = summary
+        row.brand_first_count = 0
+        row.brand_first_rate = Decimal("0")
+        db.commit()
+
+    data = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
+    ).json()["data"]
+    # 答案口径：目标 first_position=0 -> 本地相对排名 1 -> top1 1.0；而非过时快照 0.0
+    assert data["kpis"]["top1_rate"] == "1.0000"
+    assert data["kpis"]["rank_score"] == "1.000000"
 
 
 def test_competitor_analysis_omits_trends_field(client, session_factory):
@@ -997,3 +1344,7 @@ def test_competitor_analysis_v1_prefix_matches_v0(client, session_factory):
     assert "trends" not in v0
     assert "trends" not in v1
     assert v0["boards"]["average_rank"] == v1["boards"]["average_rank"]
+    assert v0["boards"]["rank_competitiveness"] == v1["boards"][
+        "rank_competitiveness"
+    ]
+    assert v0["kpis"]["rank_score"] == v1["kpis"]["rank_score"]
