@@ -262,6 +262,8 @@ def test_answer_detail_endpoint_returns_citations_and_brand_results(db, client):
     assert listed["total"] == 1
     assert detail["raw_text"] == "回答"
     assert len(detail["citations"]) == 1
+    assert detail["citations"][0]["source_type"] is None
+    assert detail["citations"][0]["source_type_name"] is None
     assert len(detail["brand_results"]) == 1
 
 

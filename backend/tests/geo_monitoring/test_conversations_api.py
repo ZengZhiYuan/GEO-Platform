@@ -24,6 +24,7 @@ from app.geo_monitoring.models import (
 )
 from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
 from tests.geo_monitoring.agents.test_graph import FakeLLMClient
+from app.geo_monitoring.services.metadata import resolve_display_source_type
 
 
 def _seed_multi_prompt_run(
@@ -365,6 +366,13 @@ def test_conversation_question_answers_detail(client, conversation_run):
     assert qwen_item["citations"][0]["title"] == "官方介绍"
     # is_citation 默认为 True（历史 fixture 不显式指定时回填值）
     assert qwen_item["citations"][0]["is_citation"] is True
+    citation0 = qwen_item["citations"][0]
+    assert "source_type_name" in citation0
+    if citation0["source_type"]:
+        _, expected_name = resolve_display_source_type(citation0["source_type"])
+        assert citation0["source_type_name"] == expected_name
+    else:
+        assert citation0["source_type_name"] is None
     assert qwen_item["brand_results"]
     assert qwen_item["brand_results"][0]["brand_name"] == "目标品牌"
     assert qwen_item["reasoning_text"] is None
