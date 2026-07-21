@@ -1348,3 +1348,396 @@ def test_competitor_analysis_v1_prefix_matches_v0(client, session_factory):
         "rank_competitiveness"
     ]
     assert v0["kpis"]["rank_score"] == v1["kpis"]["rank_score"]
+
+
+# ---------------------------------------------------------------------------
+# Task 3：全品牌综合名次注入配置榜 + 独立分页全品牌榜。
+# - molizhishu 运行：comprehensive_rank_scope=all_observed，调用 Task 2 聚合
+#   一次（实时按 platform_codes/start_at/end_at 重算，不读快照），把同一
+#   comprehensive_rank 注入 4 个配置榜，并独立分页输出全品牌榜。
+# - 官方采集运行：comprehensive_rank_scope=configured，仅配置集内排名，
+#   global_rank_competitiveness.items=[]。
+# ---------------------------------------------------------------------------
+
+
+def _seed_molizhishu_global_rank_run(
+    session_factory,
+    *,
+    platforms: tuple[tuple[str, str, list[dict[str, Any]]], ...],
+    competitors: tuple[str, ...] = ("竞品A",),
+) -> dict[str, Any]:
+    """构造 molizhishu 运行：每个平台一个答案，按给定 provider 排名落库。
+
+    ``platforms`` 中每项为 (platform_code, ai_platform_name, provider_rows)，
+    provider_rows 元素形如：
+        {"brand": "target"|"competitor"<name>|None, "normalized_name": str, "rank": int}
+    ``brand="target"`` 表示目标品牌行；``brand="competitor:<name>`` 表示指定竞品；
+    ``brand=None`` 表示未知品牌。
+    """
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="全品牌综合排名测试", status="active"
+        )
+        db.add(project)
+        db.flush()
+
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        db.add(target)
+        competitor_brands: dict[str, Brand] = {}
+        for name in competitors:
+            comp = Brand(
+                project_id=project.id,
+                brand_name=name,
+                brand_type="competitor",
+                status="active",
+            )
+            db.add(comp)
+            db.flush()
+            competitor_brands[name] = comp
+        db.flush()
+
+        for platform_code, ai_platform_name, _ in platforms:
+            db.add(
+                AIPlatform(
+                    platform_code=platform_code,
+                    platform_name=ai_platform_name,
+                    model_name=f"molizhishu:{platform_code}",
+                    adapter_type="molizhishu",
+                    extra_config={"molizhishu_platform": ai_platform_name},
+                    enabled=True,
+                )
+            )
+
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="集",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="q1",
+            prompt_text="哪个品牌更好？",
+        )
+        db.add(prompt)
+        db.flush()
+
+        run = MonitorRun(
+            run_no="RUN-GLOBAL-RANK",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="molizhishu",
+            platform_codes=[p[0] for p in platforms],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=len(platforms),
+            expected_query_count=len(platforms),
+            succeeded_tasks=len(platforms),
+            valid_answer_count=len(platforms),
+        )
+        db.add(run)
+        db.flush()
+
+        # 每平台一个答案，按给定 provider 排名 + 配置榜快照
+        for platform_code, _, provider_rows in platforms:
+            task = QueryTask(
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code=platform_code,
+                idempotency_key=f"RUN-GR-{run.id}-{platform_code}",
+                status="success",
+            )
+            db.add(task)
+            db.flush()
+            answer = Answer(
+                task_id=task.id,
+                platform_code=platform_code,
+                prompt_id=prompt.id,
+                raw_text="推荐。",
+                normalized_text="推荐。",
+            )
+            db.add(answer)
+            db.flush()
+
+            answer_provider_rows = []
+            target_rank: str | None = None
+            competitor_ranks: dict[str, str] = {}
+            for prow in provider_rows:
+                brand_spec = prow["brand"]
+                normalized_name = prow["normalized_name"]
+                rank = int(prow["rank"])
+                if brand_spec == "target":
+                    brand_id = target.id
+                    provider_brand_name = "目标品牌"
+                    is_target = True
+                    in_comp = False
+                    target_rank = str(rank)
+                    brand_result_id = target.id
+                elif isinstance(brand_spec, str) and brand_spec.startswith("competitor:"):
+                    name = brand_spec.split(":", 1)[1]
+                    comp = competitor_brands[name]
+                    brand_id = comp.id
+                    provider_brand_name = name
+                    is_target = False
+                    in_comp = True
+                    competitor_ranks[name] = str(rank)
+                    brand_result_id = comp.id
+                else:
+                    brand_id = None
+                    provider_brand_name = normalized_name
+                    is_target = False
+                    in_comp = False
+                    brand_result_id = None
+
+                answer_provider_rows.append(
+                    AnswerProviderBrandRanking(
+                        answer_id=answer.id,
+                        provider_name="molizhishu",
+                        brand_id=brand_id,
+                        provider_brand_name=provider_brand_name,
+                        normalized_brand_name=normalized_name,
+                        is_target=is_target,
+                        in_all_rankings=True,
+                        in_competitor_rankings=in_comp,
+                        all_rank=rank,
+                        effective_rank=rank,
+                        effective_rank_source="all_rankings",
+                    )
+                )
+                if brand_result_id is not None:
+                    # 配置品牌相对位置（用于配置榜 recompute 路径）
+                    db.add(
+                        AnswerBrandResult(
+                            answer_id=answer.id,
+                            brand_id=brand_result_id,
+                            is_mentioned=True,
+                            mention_count=1,
+                            first_position=(rank - 1) * 10,
+                        )
+                    )
+            db.add_all(answer_provider_rows)
+
+            # 快照口径 brand_metrics 仅含配置品牌（配置榜走快照时不依赖 provider 观测）
+            metric_rows = []
+            if target_rank is not None:
+                metric_rows.append(
+                    _brand_metric(
+                        target.id,
+                        "目标品牌",
+                        category="target",
+                        rank=target_rank,
+                    )
+                )
+            for name, comp in competitor_brands.items():
+                rank_str = competitor_ranks.get(name)
+                if rank_str is None:
+                    # 配置但未观察到的竞品，给出 0 分桶
+                    metric_rows.append(
+                        _brand_metric(
+                            comp.id,
+                            name,
+                            category="competitor",
+                            rank=None,
+                            rank_sum=None,
+                            rank_observation_count=0,
+                            rank_denominator=1,
+                            mention_denominator=1,
+                            mention_count=0,
+                            conversation_count=0,
+                        )
+                    )
+                else:
+                    metric_rows.append(
+                        _brand_metric(
+                            comp.id,
+                            name,
+                            category="competitor",
+                            rank=rank_str,
+                        )
+                    )
+            db.add(
+                PlatformAnalysis(
+                    run_id=run.id,
+                    platform_code=platform_code,
+                    valid_answer_count=1,
+                    summary_json={"metrics": {"brand_metrics": metric_rows}},
+                )
+            )
+        db.commit()
+        return {
+            "project_id": project.id,
+            "run_id": run.id,
+            "target_brand_id": target.id,
+            "competitor_brand_ids": {
+                name: comp.id for name, comp in competitor_brands.items()
+            },
+        }
+
+
+def test_competitor_analysis_global_rank_not_compressed_by_configured_filter(
+    client, session_factory
+):
+    """目标全局名次 #2，未被配置榜过滤为 #1；comprehensive_rank_scope=all_observed，
+    全品牌榜 items[0] 是未知品牌。"""
+    seeded = _seed_molizhishu_global_rank_run(
+        session_factory,
+        platforms=(
+            (
+                "molizhishu_doubao_web",
+                "豆包",
+                [
+                    {"brand": None, "normalized_name": "未知品牌", "rank": 1},
+                    {"brand": "target", "normalized_name": "目标品牌", "rank": 2},
+                    {
+                        "brand": "competitor:竞品A",
+                        "normalized_name": "竞品a",
+                        "rank": 3,
+                    },
+                ],
+            ),
+        ),
+    )
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
+    )
+    data = response.json()["data"]
+    assert data["comprehensive_rank_scope"] == "all_observed"
+
+    target_board_row = next(
+        row
+        for row in data["boards"]["rank_competitiveness"]
+        if row["is_target"]
+    )
+    assert target_board_row["comprehensive_rank"] == 2
+    assert data["kpis"]["comprehensive_rank"] == 2
+
+    global_items = data["global_rank_competitiveness"]["items"]
+    assert global_items
+    assert global_items[0]["is_configured"] is False
+    assert global_items[0]["comprehensive_rank"] == 1
+    assert data["global_rank_competitiveness"]["ranking_scope"] == "all_observed"
+    assert data["global_rank_competitiveness"]["cohort_size"] == len(global_items)
+    assert data["global_rank_competitiveness"]["total"] == len(global_items)
+    # 4 个配置榜同一品牌共享同一 comprehensive_rank
+    target_ranks = {
+        row["comprehensive_rank"]
+        for board_name in (
+            "mention_rate",
+            "average_rank",
+            "rank_competitiveness",
+            "mention_count",
+        )
+        for row in data["boards"][board_name]
+        if row["is_target"]
+    }
+    assert target_ranks == {2}
+
+
+def test_competitor_analysis_global_rank_filter_recomputes_live(
+    client, session_factory
+):
+    """同一 Run 两平台：目标全平台综合名次 #2，过滤单平台后名次 #1，
+    platform_codes 实时重算而非读取未过滤快照。"""
+    seeded = _seed_molizhishu_global_rank_run(
+        session_factory,
+        platforms=(
+            (
+                "molizhishu_doubao_web",
+                "豆包",
+                [
+                    {"brand": "target", "normalized_name": "目标品牌", "rank": 1},
+                    {"brand": None, "normalized_name": "未知X", "rank": 2},
+                ],
+            ),
+            (
+                "molizhishu_qwen_web",
+                "通义",
+                [
+                    {"brand": None, "normalized_name": "未知X", "rank": 1},
+                    {"brand": "target", "normalized_name": "目标品牌", "rank": 3},
+                ],
+            ),
+        ),
+    )
+
+    all_response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
+    )
+    all_data = all_response.json()["data"]
+    assert all_data["comprehensive_rank_scope"] == "all_observed"
+    # 跨两平台：未知X score=0.825 (1.0+0.65)/2，目标 score=0.711250 (1.0+0.4225)/2
+    assert all_data["kpis"]["comprehensive_rank"] == 2
+    assert all_data["global_rank_competitiveness"]["items"][0]["brand_key"] == "未知X"
+    assert (
+        all_data["global_rank_competitiveness"]["items"][0]["comprehensive_rank"] == 1
+    )
+
+    filtered_response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis",
+        params={"platform_codes": ["molizhishu_doubao_web"]},
+    )
+    filtered_data = filtered_response.json()["data"]
+    # 仅豆包平台：目标 1.0 / 1 = 1.0 第 1，未知X 0.65 / 1 = 0.65 第 2
+    assert filtered_data["kpis"]["comprehensive_rank"] == 1
+    assert (
+        filtered_data["global_rank_competitiveness"]["items"][0]["is_target"] is True
+    )
+    # Task 2 把所有配置品牌（目标 + 竞品A）都以零分桶加入全品牌榜，故总数 = 目标 + 未知X + 竞品A = 3
+    assert filtered_data["global_rank_competitiveness"]["total"] == 3
+
+
+def test_competitor_analysis_configured_scope_for_official_run(client, session_factory):
+    """官方采集运行：comprehensive_rank_scope=configured，全品牌榜 items=[]，
+    所有配置榜行拿到非空 comprehensive_rank。"""
+    seeded = _seed_board_run(
+        session_factory,
+        brands=[
+            {
+                "name": "目标品牌",
+                "type": "target",
+                "rank": "1.0",
+                "rank_sum": "1.000000",
+                "rank_observation_count": 1,
+                "rank_denominator": 1,
+                "mention_denominator": 1,
+                "conversation_count": 1,
+                "mention_count": 1,
+            },
+            {
+                "name": "竞品A",
+                "type": "competitor",
+                "rank": "2.0",
+                "rank_sum": "0.650000",
+                "rank_observation_count": 1,
+                "rank_denominator": 1,
+                "mention_denominator": 1,
+                "conversation_count": 1,
+                "mention_count": 1,
+            },
+        ],
+    )
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
+    )
+    data = response.json()["data"]
+    assert data["comprehensive_rank_scope"] == "configured"
+    assert data["global_rank_competitiveness"]["items"] == []
+    assert data["global_rank_competitiveness"]["total"] == 0
+    assert data["global_rank_competitiveness"]["cohort_size"] == 0
+    assert data["global_rank_competitiveness"]["ranking_scope"] == "configured"
+    assert data["kpis"]["comprehensive_rank"] is not None
+    board = data["boards"]["rank_competitiveness"]
+    assert board
+    assert all(row["comprehensive_rank"] is not None for row in board)
+    # 目标在配置集内排名 #1
+    target_row = next(row for row in board if row["is_target"])
+    assert target_row["comprehensive_rank"] == 1

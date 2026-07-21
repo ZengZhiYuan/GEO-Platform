@@ -1515,6 +1515,7 @@ class CompetitorAnalysisKpiRead(BaseModel):
     rank_coverage_rate: str | None = None
     top1_rate: str | None = None
     share_of_voice: str | None = None
+    comprehensive_rank: int | None = None
 
 
 class CompetitorAnalysisBoardRowRead(BaseModel):
@@ -1528,6 +1529,7 @@ class CompetitorAnalysisBoardRowRead(BaseModel):
     rank_coverage_rate: str | None = None
     share_of_voice: str | None = None
     is_target: bool
+    comprehensive_rank: int | None = None
 
 
 class CompetitorAnalysisBoardsRead(BaseModel):
@@ -1539,13 +1541,40 @@ class CompetitorAnalysisBoardsRead(BaseModel):
     mention_count: list[CompetitorAnalysisBoardRowRead] = Field(default_factory=list)
 
 
+class GlobalBrandRankingItemRead(BaseModel):
+    brand_id: int | None = None
+    brand_name: str
+    provider_brand_name: str | None = None
+    brand_key: str
+    is_configured: bool
+    is_target: bool
+    average_rank: str | None = None
+    rank_score: str | None = None
+    rank_observation_count: int = 0
+    rank_coverage_rate: str | None = None
+    comprehensive_rank: int | None = None
+
+
+class GlobalBrandRankingPageRead(BaseModel):
+    items: list[GlobalBrandRankingItemRead] = Field(default_factory=list)
+    total: int = 0
+    page: int = 1
+    page_size: int = 20
+    cohort_size: int = 0
+    ranking_scope: Literal["all_observed", "configured"] = "configured"
+
+
 class CompetitorAnalysisOut(BaseModel):
     run_id: int | None = None
     brand_scope: str
+    comprehensive_rank_scope: Literal["all_observed", "configured"] = "configured"
     target_brand: CompetitorAnalysisTargetBrandRead
     has_analysis_data: bool
     kpis: CompetitorAnalysisKpiRead
     boards: CompetitorAnalysisBoardsRead
+    global_rank_competitiveness: GlobalBrandRankingPageRead = Field(
+        default_factory=GlobalBrandRankingPageRead
+    )
 
 
 class DashboardOverviewKpiRead(BaseModel):
@@ -1564,6 +1593,7 @@ class DashboardOverviewKpiRead(BaseModel):
     positive_rate: str | None = None
     neutral_rate: str | None = None
     negative_rate: str | None = None
+    comprehensive_rank: int | None = None
 
 
 class DashboardOverviewPlatformRead(BaseModel):

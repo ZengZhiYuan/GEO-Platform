@@ -6,21 +6,32 @@ collection_source=molizhishu 的运行存在结构化排名；其它来源返回
 与空列表。
 
 两个服务入口均先调用 ``require_active_project`` 做租户归属校验，避免跨租户读取。
-聚合在数据库侧用 GROUP BY / 聚合函数完成，避免一次性把全部排名行读入内存；趋势按
-Run 一次 GROUP BY 查询，避免 N+1。趋势按同一 ``prompt_set_version`` 锚定，避免跨
+榜单聚合采用两层去重直方图：先按 (answer_id, brand_id 或 normalized_brand_name) 取
+``MIN(effective_rank)`` 去重，再按 (brand_id 或 normalized_brand_name, effective_rank)
+统计频次；查询仅 SELECT 标量列，不加载 ORM 对象、不调用 DB 指数函数。综合排名与指数
+排名价值复用 Task 1 的 ``compute_comprehensive_brand_ranks`` 纯 Python Decimal 计算。
+趋势按 Run 一次 GROUP BY 查询避免 N+1，并按同一 ``prompt_set_version`` 锚定，避免跨
 版本混合比较。
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
-from sqlalchemy import Integer, case, cast, func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.exceptions import BusinessException
+from app.geo_monitoring.analysis.brands import BrandProfile
+from app.geo_monitoring.analysis.comprehensive_rankings import (
+    ComprehensiveBrandRank,
+    ProviderRankHistogram,
+    compute_comprehensive_brand_ranks,
+)
 from app.geo_monitoring.analysis.provider_rankings import (
     RANK_SOURCE_LOCAL,
     RANK_SOURCE_MOLIZHISHU,
@@ -29,6 +40,7 @@ from app.geo_monitoring.analysis.provider_rankings import (
 from app.geo_monitoring.models import (
     Answer,
     AnswerProviderBrandRanking,
+    Brand,
     MonitorRun,
     QueryTask,
 )
@@ -38,6 +50,7 @@ from app.geo_monitoring.services.runs import get_run
 
 _RATE_QUANT = Decimal("0.0001")
 _RANK_QUANT = Decimal("0.1")
+_SCORE_QUANT = Decimal("0.000001")
 
 
 def _decimal_str(value: Decimal | None, *, quant: Decimal = _RATE_QUANT) -> str | None:
@@ -99,19 +112,36 @@ def _select_latest_molizhishu_run(db: Session, project_id: int) -> MonitorRun | 
     ).scalar_one_or_none()
 
 
-def _base_conditions(
+def _valid_answer_scope_conditions(
     *,
     run_id: int,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
 ) -> list[Any]:
-    """运行 / 平台 / 时间基础过滤（不含品牌过滤，用于有效回答分母统计）。"""
+    """有效回答作用域条件（仅 Answer + QueryTask，不含排名表）。
+
+    与 ``analysis.metrics.is_valid_answer`` 同口径：
+    - ``QueryTask.run_id == run_id``
+    - ``QueryTask.is_deleted is False``
+    - ``QueryTask.status == "success"``
+    - ``Answer.is_deleted is False``
+    - 文本非空（``normalized_text`` 非空 OR ``raw_text`` 非空），等价于
+      ``bool(normalize_metric_text(answer.normalized_text))`` 在 SQL 侧的可表达近似。
+    - 平台 / 时间过滤同 ``_base_conditions``。
+
+    用于 ``_count_valid_answers`` 分母统计，并被 ``_base_conditions`` 复用到直方图查询，
+    保证 observation_count 也只在有效回答上统计。
+    """
     conditions: list[Any] = [
         QueryTask.run_id == run_id,
         QueryTask.is_deleted.is_(False),
+        QueryTask.status == "success",
         Answer.is_deleted.is_(False),
-        AnswerProviderBrandRanking.is_deleted.is_(False),
+        or_(
+            Answer.normalized_text.is_not(None) & (Answer.normalized_text != ""),
+            Answer.raw_text != "",
+        ),
     ]
     if platform_codes:
         conditions.append(Answer.platform_code.in_(platform_codes))
@@ -120,6 +150,30 @@ def _base_conditions(
     if end_at is not None:
         conditions.append(Answer.collected_at <= end_at)
     return conditions
+
+
+def _base_conditions(
+    *,
+    run_id: int,
+    platform_codes: list[str] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+) -> list[Any]:
+    """运行 / 平台 / 时间基础过滤（不含品牌过滤，用于直方图聚合）。
+
+    在 ``_valid_answer_scope_conditions``（task success + 文本非空 + 平台/时间）
+    之上追加排名表 ``is_deleted`` 过滤；直方图查询本身通过 ``_ranking_joins`` 关联
+    Answer+QueryTask，故 validity 条件被同步应用到 observation_count。
+    """
+    return [
+        *_valid_answer_scope_conditions(
+            run_id=run_id,
+            platform_codes=platform_codes,
+            start_at=start_at,
+            end_at=end_at,
+        ),
+        AnswerProviderBrandRanking.is_deleted.is_(False),
+    ]
 
 
 def _ranking_joins(stmt):
@@ -136,6 +190,330 @@ def _quantized_average(rank_sum: int, ranked_count: int) -> Decimal | None:
     )
 
 
+def _count_valid_answers(
+    db: Session,
+    *,
+    run_id: int,
+    platform_codes: list[str] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+) -> int:
+    """有效回答分母 N：与 ``is_valid_answer`` 同口径，在 Answer+QueryTask 上独立统计。
+
+    不关联 ``AnswerProviderBrandRanking``，避免分母退化为「有排名行的回答数」。
+    task_status==success + 文本非空 + 平台/时间过滤由 ``_valid_answer_scope_conditions``
+    提供。
+    """
+    return (
+        db.scalar(
+            select(func.count(func.distinct(Answer.id)))
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .where(
+                *_valid_answer_scope_conditions(
+                    run_id=run_id,
+                    platform_codes=platform_codes,
+                    start_at=start_at,
+                    end_at=end_at,
+                )
+            )
+        )
+        or 0
+    )
+
+
+def _load_configured_brand_profiles(
+    db: Session, *, project_id: int
+) -> tuple[BrandProfile, ...]:
+    """加载项目下 active 配置品牌（target + competitor），转换为 BrandProfile。
+
+    与 competitor_analysis 服务保持同一来源（project brand config），用于
+    compute_comprehensive_brand_ranks 的零分桶补齐与 target 标记。
+    """
+    rows = list(
+        db.execute(
+            select(Brand).where(
+                Brand.project_id == project_id,
+                Brand.brand_type.in_(("target", "competitor")),
+                Brand.is_deleted.is_(False),
+                Brand.status == "active",
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return tuple(
+        BrandProfile(
+            brand_id=brand.id,
+            brand_name=brand.brand_name,
+            category=brand.brand_type,
+        )
+        for brand in rows
+    )
+
+
+def _query_configured_brand_histogram(
+    db: Session, *, base_conditions: list[Any]
+) -> tuple[list[ProviderRankHistogram], dict[int, str]]:
+    """配置品牌去重直方图：先按 (answer_id, brand_id) 取 min(effective_rank)，
+    再按 (brand_id, effective_rank) 统计频次。
+
+    Returns:
+        histograms: 每个 (brand_id, effective_rank) 频次的 ProviderRankHistogram 行。
+        observed_keys: brand_id -> 观察到的 normalized_brand_name（用于 brand_key 与
+            provider_brand_name 富化，保留历史 API 输出口径）。来自独立按 brand_id 的
+            标量聚合（``MAX(normalized_brand_name)`` over 全部 dedup 行），与直方图分组
+            解耦，保证同一 brand_id 即使存在多个不同 effective_rank 分组也得到唯一确定值。
+    """
+    dedup = (
+        _ranking_joins(
+            select(
+                AnswerProviderBrandRanking.answer_id.label("answer_id"),
+                AnswerProviderBrandRanking.brand_id.label("brand_id"),
+                func.min(AnswerProviderBrandRanking.effective_rank).label("effective_rank"),
+                func.min(AnswerProviderBrandRanking.normalized_brand_name).label(
+                    "normalized_brand_name"
+                ),
+            )
+        )
+        .where(
+            AnswerProviderBrandRanking.brand_id.is_not(None),
+            AnswerProviderBrandRanking.effective_rank.is_not(None),
+            *base_conditions,
+        )
+        .group_by(
+            AnswerProviderBrandRanking.answer_id,
+            AnswerProviderBrandRanking.brand_id,
+        )
+    ).subquery()
+
+    rows = db.execute(
+        select(
+            dedup.c.brand_id.label("brand_id"),
+            dedup.c.effective_rank.label("effective_rank"),
+            func.count().label("observation_count"),
+            func.max(dedup.c.normalized_brand_name).label("normalized_brand_name"),
+        )
+        .select_from(dedup)
+        .group_by(
+            dedup.c.brand_id,
+            dedup.c.effective_rank,
+        )
+    ).all()
+
+    histograms: list[ProviderRankHistogram] = []
+    for row in rows:
+        normalized_name = row.normalized_brand_name or ""
+        histograms.append(
+            ProviderRankHistogram(
+                brand_id=row.brand_id,
+                brand_key=normalized_name,
+                brand_name=normalized_name,
+                effective_rank=int(row.effective_rank),
+                observation_count=int(row.observation_count or 0),
+                is_target=False,
+            )
+        )
+
+    # observed_keys 单独按 brand_id 聚合 MAX(normalized_brand_name)，与直方图分组行无关，
+    # 保证 DB 行序无关的确定性（一个 brand_id 对应唯一值）。
+    observed_name_rows = db.execute(
+        select(
+            dedup.c.brand_id.label("brand_id"),
+            func.max(dedup.c.normalized_brand_name).label("normalized_brand_name"),
+        )
+        .select_from(dedup)
+        .group_by(dedup.c.brand_id)
+    ).all()
+    observed_keys: dict[int, str] = {
+        row.brand_id: (row.normalized_brand_name or "") for row in observed_name_rows
+    }
+    return histograms, observed_keys
+
+
+def _query_unknown_brand_histogram(
+    db: Session, *, base_conditions: list[Any]
+) -> list[ProviderRankHistogram]:
+    """未知品牌去重直方图：先按 (answer_id, normalized_brand_name) 取 min(effective_rank)，
+    再按 (normalized_brand_name, effective_rank) 统计频次。
+
+    brand_id 为 None；brand_key/brand_name 均使用归一化名称（Task 1 据此填充
+    ComprehensiveBrandRank.provider_brand_name）。
+    """
+    dedup = (
+        _ranking_joins(
+            select(
+                AnswerProviderBrandRanking.answer_id.label("answer_id"),
+                AnswerProviderBrandRanking.normalized_brand_name.label(
+                    "normalized_brand_name"
+                ),
+                func.min(AnswerProviderBrandRanking.effective_rank).label("effective_rank"),
+            )
+        )
+        .where(
+            AnswerProviderBrandRanking.brand_id.is_(None),
+            AnswerProviderBrandRanking.effective_rank.is_not(None),
+            *base_conditions,
+        )
+        .group_by(
+            AnswerProviderBrandRanking.answer_id,
+            AnswerProviderBrandRanking.normalized_brand_name,
+        )
+    ).subquery()
+
+    rows = db.execute(
+        select(
+            dedup.c.normalized_brand_name.label("normalized_brand_name"),
+            dedup.c.effective_rank.label("effective_rank"),
+            func.count().label("observation_count"),
+        )
+        .select_from(dedup)
+        .group_by(
+            dedup.c.normalized_brand_name,
+            dedup.c.effective_rank,
+        )
+    ).all()
+
+    histograms: list[ProviderRankHistogram] = []
+    for row in rows:
+        normalized_name = row.normalized_brand_name or ""
+        histograms.append(
+            ProviderRankHistogram(
+                brand_id=None,
+                brand_key=normalized_name,
+                brand_name=normalized_name,
+                effective_rank=int(row.effective_rank),
+                observation_count=int(row.observation_count or 0),
+                is_target=False,
+            )
+        )
+    return histograms
+
+
+def aggregate_all_observed_brand_rankings(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int,
+    platform_codes: list[str] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+) -> list[ComprehensiveBrandRank]:
+    """两类去重直方图聚合全部 Provider 品牌，返回排序后的 ComprehensiveBrandRank 列表。
+
+    - 有效回答分母 N 与 ``is_valid_answer`` 同口径：在 Answer+QueryTask 上独立统计
+      （task success + 文本非空 + 平台/时间），不依赖 ``AnswerProviderBrandRanking``，
+      避免漏算「有效回答但未被排到」的样本。
+    - 直方图查询复用同一 ``_base_conditions``，observation_count 同样只在有效回答上统计。
+    - 配置品牌种子来自 project brand config，确保未观察的 target/competitor 也有零分桶。
+    - 指数排名价值由 Task 1 的 Python Decimal 函数计算，SQL 仅产出直方图。
+    """
+    base = _base_conditions(
+        run_id=run_id,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    valid_answer_count = _count_valid_answers(
+        db,
+        run_id=run_id,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    configured_brands = _load_configured_brand_profiles(db, project_id=project_id)
+    configured_hists, observed_keys = _query_configured_brand_histogram(
+        db, base_conditions=base
+    )
+    unknown_hists = _query_unknown_brand_histogram(db, base_conditions=base)
+
+    ranked = compute_comprehensive_brand_ranks(
+        tuple(configured_hists) + tuple(unknown_hists),
+        valid_answer_count=valid_answer_count,
+        configured_brands=configured_brands,
+        decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
+    )
+
+    # brand_key / provider_brand_name 富化：Task 1 对配置品牌强制使用 profile.brand_name
+    # 作为 brand_key，并把 provider_brand_name 置 None；但历史 API 输出以排名表
+    # normalized_brand_name 作为 brand_key（与 brand_key 过滤参数一致），且 provider-brand
+    # 榜单的语义就是展示 provider 侧名称。仅对“有观察”的配置品牌覆盖回观察到的归一化名称，
+    # 未观察者保留 Task 1 的 brand_key / provider_brand_name=None。不修改任何数值指标。
+    enriched: list[ComprehensiveBrandRank] = []
+    for row in ranked:
+        if (
+            row.brand_id is not None
+            and row.rank_observation_count > 0
+            and row.brand_id in observed_keys
+            and observed_keys[row.brand_id]
+        ):
+            observed_name = observed_keys[row.brand_id]
+            enriched.append(
+                replace(
+                    row,
+                    brand_key=observed_name,
+                    provider_brand_name=observed_name,
+                )
+            )
+        else:
+            enriched.append(row)
+    return enriched
+
+
+def _serialize_ranking_row(row: ComprehensiveBrandRank) -> dict[str, Any]:
+    """ComprehensiveBrandRank -> API item dict（字段映射见 plan §Task 2 Step 5）。"""
+    return {
+        "brand_id": row.brand_id,
+        "provider_brand_name": row.provider_brand_name,
+        "brand_name": row.brand_name,
+        "brand_key": row.brand_key,
+        "is_configured": row.is_configured,
+        "is_target": row.is_target,
+        "average_rank": _decimal_str(row.average_rank, quant=_RANK_QUANT),
+        "rank_score": _decimal_str(row.rank_score, quant=_SCORE_QUANT),
+        "rank_observation_count": row.rank_observation_count,
+        "rank_coverage_rate": _decimal_str(row.rank_coverage_rate, quant=_RATE_QUANT),
+        "comprehensive_rank": row.comprehensive_rank,
+        # 历史字段（additive）：保留 top1/top3/top10 比率与 observation_count，避免破坏调用方
+        "observation_count": row.rank_observation_count,
+        "top1_rate": _rate_str(row.top1_count, row.rank_denominator),
+        "top3_rate": _rate_str(row.top3_count, row.rank_denominator),
+        "top10_rate": _rate_str(row.top10_count, row.rank_denominator),
+    }
+
+
+def _configured_brand_alias_index(
+    db: Session, *, base_conditions: list[Any]
+) -> dict[int, set[str]]:
+    """配置品牌（brand_id 非空）的「观察别名索引」：``{brand_id: {normalized_brand_name}}``。
+
+    用于 ``aggregate_provider_brand_rankings`` 的 ``brand_key`` 过滤——配置品牌可能
+    在不同回答下被观察到多个不同别名（``normalized_brand_name``），响应输出的
+    ``brand_key`` 仍由 ``observed_keys`` 单值确定（输出稳定性），但 FILTER 应当匹配
+    任一观察别名，避免遗漏（``observed_keys`` 仅保留 MAX 单值，无法表达全部别名）。
+
+    覆盖 base_conditions（已包含 ``task success + 文本非空 + 排名表 is_deleted``），
+    与直方图统计同口径，避免无效回答的排名行污染别名集合。
+    """
+    rows = db.execute(
+        _ranking_joins(
+            select(
+                AnswerProviderBrandRanking.brand_id.label("brand_id"),
+                AnswerProviderBrandRanking.normalized_brand_name.label(
+                    "normalized_brand_name"
+                ),
+            ).distinct()
+        ).where(
+            AnswerProviderBrandRanking.brand_id.is_not(None),
+            AnswerProviderBrandRanking.normalized_brand_name.is_not(None),
+            *base_conditions,
+        )
+    ).all()
+    index: dict[int, set[str]] = {}
+    for row in rows:
+        index.setdefault(int(row.brand_id), set()).add(row.normalized_brand_name or "")
+    return index
+
+
 def aggregate_provider_brand_rankings(
     db: Session,
     *,
@@ -146,104 +524,60 @@ def aggregate_provider_brand_rankings(
     brand_key: str | None = None,
     keyword: str | None = None,
 ) -> list[dict[str, Any]]:
-    """数据库侧 GROUP BY 聚合全部品牌排名项（不分页），返回已排序的 item 列表。
+    """数据库侧聚合全部品牌排名项（不分页），返回按综合排名排序后的 item 列表。
 
-    TopN 分母为该（过滤后）运行的有效回答数（排名表去重 answer_id），与品牌过滤无关。
+    复用 aggregate_all_observed_brand_rankings 的全局结果，按 brand_key/keyword 过滤后
+    按 plan §Task 2 Step 5 字段映射序列化。TopN 比率以 rank_denominator 为分母。
     """
-    base = _base_conditions(
+    run = db.get(MonitorRun, run_id)
+    if run is None:
+        return []
+
+    ranked_rows = aggregate_all_observed_brand_rankings(
+        db,
+        project_id=run.project_id,
         run_id=run_id,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
     )
-    # 有效回答分母：不受 brand_key / keyword 影响
-    valid_answer_count = (
-        db.scalar(
-            _ranking_joins(
-                select(func.count(func.distinct(AnswerProviderBrandRanking.answer_id)))
-            ).where(*base)
-        )
-        or 0
-    )
 
-    item_conditions = list(base)
     normalized_key = normalize_provider_brand_name(brand_key) if brand_key else None
+    # 仅在指定 brand_key 时构建配置品牌的别名索引（一次 distinct 查询）；
+    # 无 brand_key 时不付额外查询成本。alias_index 让 brand_key 可命中配置品牌的
+    # 任一观察别名或 canonical brand_name，而不只是 observed_keys 的 MAX 单值。
+    alias_index: dict[int, set[str]] | None = None
     if normalized_key:
-        item_conditions.append(
-            AnswerProviderBrandRanking.normalized_brand_name == normalized_key
+        alias_base = _base_conditions(
+            run_id=run_id,
+            platform_codes=platform_codes,
+            start_at=start_at,
+            end_at=end_at,
         )
-    keyword_text = (keyword or "").strip()
-    if keyword_text:
-        item_conditions.append(
-            AnswerProviderBrandRanking.provider_brand_name.ilike(f"%{keyword_text}%")
-        )
+        alias_index = _configured_brand_alias_index(db, base_conditions=alias_base)
 
-    rows = db.execute(
-        _ranking_joins(
-            select(
-                AnswerProviderBrandRanking.normalized_brand_name.label("brand_key"),
-                func.min(AnswerProviderBrandRanking.provider_brand_name).label(
-                    "provider_brand_name"
-                ),
-                func.max(AnswerProviderBrandRanking.brand_id).label("brand_id"),
-                func.max(cast(AnswerProviderBrandRanking.is_target, Integer)).label(
-                    "is_target"
-                ),
-                func.count(AnswerProviderBrandRanking.id).label("observation_count"),
-                func.count(AnswerProviderBrandRanking.effective_rank).label("ranked_count"),
-                func.sum(AnswerProviderBrandRanking.effective_rank).label("rank_sum"),
-                func.sum(
-                    case(
-                        (AnswerProviderBrandRanking.effective_rank <= 1, 1),
-                        else_=0,
-                    )
-                ).label("top1"),
-                func.sum(
-                    case(
-                        (AnswerProviderBrandRanking.effective_rank <= 3, 1),
-                        else_=0,
-                    )
-                ).label("top3"),
-                func.sum(
-                    case(
-                        (AnswerProviderBrandRanking.effective_rank <= 10, 1),
-                        else_=0,
-                    )
-                ).label("top10"),
-            )
-        )
-        .where(*item_conditions)
-        .group_by(AnswerProviderBrandRanking.normalized_brand_name)
-    ).all()
+    keyword_text = (keyword or "").strip().lower()
 
     items: list[dict[str, Any]] = []
-    for row in rows:
-        ranked_count = row.ranked_count or 0
-        rank_sum = row.rank_sum or 0
-        average_rank = _quantized_average(rank_sum, ranked_count)
-        items.append(
-            {
-                "brand_id": row.brand_id,
-                "provider_brand_name": row.provider_brand_name,
-                "brand_key": row.brand_key,
-                "is_configured": row.brand_id is not None,
-                "is_target": bool(row.is_target),
-                "average_rank": _decimal_str(average_rank, quant=_RANK_QUANT),
-                "top1_rate": _rate_str(row.top1 or 0, valid_answer_count),
-                "top3_rate": _rate_str(row.top3 or 0, valid_answer_count),
-                "top10_rate": _rate_str(row.top10 or 0, valid_answer_count),
-                "observation_count": row.observation_count or 0,
-            }
-        )
-    # 默认按 average_rank 升序（无排名的排后），再按品牌键稳定排序
-    items.sort(
-        key=lambda item: (
-            Decimal(item["average_rank"])
-            if item["average_rank"] is not None
-            else Decimal("Infinity"),
-            item["brand_key"],
-        )
-    )
+    for row in ranked_rows:
+        if normalized_key:
+            if row.brand_id is not None:
+                # 配置品牌：匹配 canonical brand_name 或任一观察别名
+                canonical = normalize_provider_brand_name(row.brand_name)
+                aliases = alias_index.get(row.brand_id, set()) if alias_index else set()
+                if normalized_key != canonical and normalized_key not in aliases:
+                    continue
+            elif row.brand_key != normalized_key:
+                # 未知品牌：保留旧精确匹配（brand_key = normalized_brand_name）
+                continue
+        if keyword_text:
+            haystack_parts = [row.brand_name or ""]
+            if row.provider_brand_name:
+                haystack_parts.append(row.provider_brand_name)
+            haystack = " ".join(haystack_parts).lower()
+            if keyword_text not in haystack:
+                continue
+        items.append(_serialize_ranking_row(row))
     return items
 
 
@@ -301,6 +635,38 @@ def get_provider_brand_rankings(
     }
 
 
+def _resolve_configured_brand_ids_for_key(
+    db: Session, *, project_id: int, normalized_key: str
+) -> set[int]:
+    """解析 ``brand_key`` 对应的项目级配置 brand_id 集合（target + competitor）。
+
+    匹配口径：canonical ``Brand.brand_name`` 归一化后等于 ``normalized_key``，或该
+    brand_id 在 ``AnswerProviderBrandRanking`` 中曾被以 ``normalized_key`` 观察到。
+    返回空集合表示该 brand_key 不解析到任何配置品牌（走未知品牌分支）。
+    """
+    configured = _load_configured_brand_profiles(db, project_id=project_id)
+    configured_ids = {profile.brand_id for profile in configured}
+    if not configured_ids:
+        return set()
+
+    resolved: set[int] = set()
+    for profile in configured:
+        if normalize_provider_brand_name(profile.brand_name) == normalized_key:
+            resolved.add(profile.brand_id)
+
+    alias_ids = db.execute(
+        select(AnswerProviderBrandRanking.brand_id)
+        .where(
+            AnswerProviderBrandRanking.normalized_brand_name == normalized_key,
+            AnswerProviderBrandRanking.brand_id.in_(configured_ids),
+            AnswerProviderBrandRanking.is_deleted.is_(False),
+        )
+        .distinct()
+    ).scalars().all()
+    resolved.update(alias_ids)
+    return resolved
+
+
 def get_provider_brand_ranking_trends(
     db: Session,
     project_id: int,
@@ -315,6 +681,15 @@ def get_provider_brand_ranking_trends(
 
     趋势限定同一 ``prompt_set_version``（以 ``run_id`` 锚定，缺省取最新模力指数运行），
     避免跨版本混合比较；average_rank 取自原始 effective_rank，单次 GROUP BY 查询。
+
+    配置品牌别名合并：``brand_key`` 经
+    ``_resolve_configured_brand_ids_for_key`` 解析到 1+ 配置 brand_id 时，按
+    ``(run_id, answer_id, brand_id)`` 取 ``MIN(effective_rank)`` 去重后再按 run 聚合
+    —— 与榜单直方图同一去重口径；这样同一配置品牌即便在不同 Run 下以不同 alias
+    出现，按任一 alias 查询都能得到完整序列，且同一 Answer 内多 alias 行不会重复计数
+    （``geo_answer_provider_brand_ranking`` 唯一约束建在 ``(answer_id,
+    normalized_brand_name)`` 上、而非 ``(answer_id, brand_id)``，故仅按 brand_id 过滤
+    会双计）。未配置品牌（brand_id 为 NULL）走原始精确名匹配，唯一约束天然防重。
     """
     require_active_project(db, project_id)
     _validate_time_range(start_at, end_at)
@@ -340,7 +715,6 @@ def get_provider_brand_ranking_trends(
         QueryTask.is_deleted.is_(False),
         Answer.is_deleted.is_(False),
         AnswerProviderBrandRanking.is_deleted.is_(False),
-        AnswerProviderBrandRanking.normalized_brand_name == normalized_key,
     ]
     if platform_codes:
         conditions.append(Answer.platform_code.in_(platform_codes))
@@ -349,25 +723,76 @@ def get_provider_brand_ranking_trends(
     if end_at is not None:
         conditions.append(Answer.collected_at <= end_at)
 
-    rows = db.execute(
-        select(
-            MonitorRun.id.label("run_id"),
-            MonitorRun.run_no.label("run_no"),
-            func.count(AnswerProviderBrandRanking.id).label("observation_count"),
-            func.count(AnswerProviderBrandRanking.effective_rank).label("ranked_count"),
-            func.sum(AnswerProviderBrandRanking.effective_rank).label("rank_sum"),
-        )
-        .select_from(MonitorRun)
-        .join(QueryTask, QueryTask.run_id == MonitorRun.id)
-        .join(Answer, Answer.task_id == QueryTask.id)
-        .join(
-            AnswerProviderBrandRanking,
-            AnswerProviderBrandRanking.answer_id == Answer.id,
-        )
-        .where(*conditions)
-        .group_by(MonitorRun.id, MonitorRun.run_no)
-        .order_by(MonitorRun.id)
-    ).all()
+    configured_brand_ids = _resolve_configured_brand_ids_for_key(
+        db, project_id=project_id, normalized_key=normalized_key
+    )
+    if configured_brand_ids:
+        # 配置品牌（可能多 alias）：按 (run_id, answer_id, brand_id) 取 min(effective_rank)
+        # 去重后再按 run 聚合，覆盖该 brand_id 的全部 alias 行，且避免同 Answer 多 alias 双计。
+        dedup = (
+            select(
+                MonitorRun.id.label("run_id"),
+                MonitorRun.run_no.label("run_no"),
+                Answer.id.label("answer_id"),
+                AnswerProviderBrandRanking.brand_id.label("brand_id"),
+                func.min(AnswerProviderBrandRanking.effective_rank).label(
+                    "effective_rank"
+                ),
+            )
+            .select_from(AnswerProviderBrandRanking)
+            .join(Answer, Answer.id == AnswerProviderBrandRanking.answer_id)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .join(MonitorRun, MonitorRun.id == QueryTask.run_id)
+            .where(
+                *conditions,
+                AnswerProviderBrandRanking.brand_id.in_(configured_brand_ids),
+            )
+            .group_by(
+                MonitorRun.id,
+                MonitorRun.run_no,
+                Answer.id,
+                AnswerProviderBrandRanking.brand_id,
+            )
+        ).subquery()
+        rows = db.execute(
+            select(
+                dedup.c.run_id.label("run_id"),
+                dedup.c.run_no.label("run_no"),
+                func.count().label("observation_count"),
+                func.count(dedup.c.effective_rank).label("ranked_count"),
+                func.sum(dedup.c.effective_rank).label("rank_sum"),
+            )
+            .select_from(dedup)
+            .group_by(dedup.c.run_id, dedup.c.run_no)
+            .order_by(dedup.c.run_id)
+        ).all()
+    else:
+        # 未知品牌（brand_id NULL）：按归一化名精确匹配，唯一约束 (answer_id,
+        # normalized_brand_name) 天然防重，无需额外去重。
+        rows = db.execute(
+            select(
+                MonitorRun.id.label("run_id"),
+                MonitorRun.run_no.label("run_no"),
+                func.count(AnswerProviderBrandRanking.id).label("observation_count"),
+                func.count(AnswerProviderBrandRanking.effective_rank).label(
+                    "ranked_count"
+                ),
+                func.sum(AnswerProviderBrandRanking.effective_rank).label("rank_sum"),
+            )
+            .select_from(MonitorRun)
+            .join(QueryTask, QueryTask.run_id == MonitorRun.id)
+            .join(Answer, Answer.task_id == QueryTask.id)
+            .join(
+                AnswerProviderBrandRanking,
+                AnswerProviderBrandRanking.answer_id == Answer.id,
+            )
+            .where(
+                *conditions,
+                AnswerProviderBrandRanking.normalized_brand_name == normalized_key,
+            )
+            .group_by(MonitorRun.id, MonitorRun.run_no)
+            .order_by(MonitorRun.id)
+        ).all()
 
     series: list[dict[str, Any]] = []
     for row in rows:

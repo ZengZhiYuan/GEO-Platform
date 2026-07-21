@@ -1615,6 +1615,96 @@ def test_dashboard_overview_extended_kpis_match_competitor_analysis_multi_platfo
     )
 
 
+def test_dashboard_overview_comprehensive_rank_matches_competitor_analysis_molizhishu(
+    client, session_factory
+):
+    """molizhishu 运行：Overview 的 kpis.comprehensive_rank 与竞品分析一致，
+    4 个配置预览榜每行 comprehensive_rank 与竞品分析对应行一致（仅切片，不重排）。"""
+    from tests.geo_monitoring.test_competitor_analysis_api import (
+        _seed_molizhishu_global_rank_run,
+    )
+
+    seeded = _seed_molizhishu_global_rank_run(
+        session_factory,
+        platforms=(
+            (
+                "molizhishu_doubao_web",
+                "豆包",
+                [
+                    {"brand": None, "normalized_name": "未知品牌", "rank": 1},
+                    {"brand": "target", "normalized_name": "目标品牌", "rank": 2},
+                    {
+                        "brand": "competitor:竞品A",
+                        "normalized_name": "竞品a",
+                        "rank": 3,
+                    },
+                ],
+            ),
+        ),
+    )
+
+    competitor_response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
+    )
+    competitor = competitor_response.json()["data"]
+    assert competitor["kpis"]["comprehensive_rank"] == 2
+
+    overview_response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/dashboard/overview"
+    )
+    overview = overview_response.json()["data"]
+
+    assert overview["kpis"]["comprehensive_rank"] == competitor["kpis"][
+        "comprehensive_rank"
+    ]
+    for board_name in (
+        "mention_rate",
+        "average_rank",
+        "rank_competitiveness",
+        "mention_count",
+    ):
+        expected = {
+            row["brand_id"]: row["comprehensive_rank"]
+            for row in competitor["boards"][board_name][:5]
+        }
+        actual = {
+            row["brand_id"]: row["comprehensive_rank"]
+            for row in overview["competitor_preview"]["boards"][board_name]
+        }
+        assert actual == expected
+
+
+def test_dashboard_overview_comprehensive_rank_none_when_no_runs(
+    client, session_factory
+):
+    """空载 Overview kpis.comprehensive_rank 必须为 None，预览 4 榜为空。"""
+    from app.geo_monitoring.models import MonitorProject
+
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="空大盘综合排名项目",
+            status="active",
+            official_domain="example.com",
+        )
+        db.add(project)
+        db.commit()
+        project_id = project.id
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview"
+    )
+    data = response.json()["data"]
+    assert data["run_id"] is None
+    assert data["kpis"]["comprehensive_rank"] is None
+    for board_name in (
+        "mention_rate",
+        "average_rank",
+        "rank_competitiveness",
+        "mention_count",
+    ):
+        assert data["competitor_preview"]["boards"][board_name] == []
+
+
 def test_dashboard_overview_kpis_follow_time_filter(client, session_factory, monkeypatch):
     patch_fake_llm_for_analyze(monkeypatch)
     with session_factory() as db:
@@ -1742,3 +1832,312 @@ def test_dashboard_overview_time_filter_brand_mention_count_is_conversation_coun
     kpis = response.json()["data"]["kpis"]
     assert kpis["brand_mention_count"] == 1
     assert kpis["brand_mention_total_count"] == 5
+
+
+def _add_comprehensive_rank_snapshot(
+    db,
+    *,
+    project_id: int,
+    run_id: int,
+    brand_id: int,
+    comprehensive_rank: int,
+    rank_score: str = "0.327500",
+    cohort_size: int = 238,
+    ranking_scope: str = "all_observed",
+    decay_factor: str = "0.65",
+    calculation_version: int = 1,
+    prompt_set_version: str = "v1",
+    snapshot_at: datetime | None = None,
+    rank_value_sum: str = "13.100000",
+    rank_observation_count: int = 18,
+    rank_denominator: int = 40,
+) -> None:
+    """写入 brand_comprehensive_rank 快照，对齐 Task 4 molizhishu 收尾写入结构。
+
+    ``rank_value_sum`` / ``rank_observation_count`` / ``rank_denominator`` 用语义
+    合理的独立默认值（而非历史回填的 ``rank_score`` / ``cohort_size``），避免误导读者
+    把分母当成 cohort_size 或把分子当成 rank_score。``rank_score`` 字段保持独立。
+    """
+    from app.geo_monitoring.services.analysis import MetricSnapshot
+
+    metric_json = {
+        "brand_name": "目标品牌",
+        "brand_type": "target",
+        "ranking_scope": ranking_scope,
+        "rank_score": rank_score,
+        "rank_value_sum": rank_value_sum,
+        "rank_observation_count": rank_observation_count,
+        "rank_denominator": rank_denominator,
+        "rank_coverage_rate": "1.0000",
+        "average_rank": "1.5",
+        "cohort_size": cohort_size,
+        "decay_factor": decay_factor,
+        "calculation_version": calculation_version,
+        "collection_source": "molizhishu",
+    }
+    row = MetricSnapshot(
+        project_id=project_id,
+        run_id=run_id,
+        platform_code=None,
+        prompt_id=None,
+        brand_id=brand_id,
+        metric_code="brand_comprehensive_rank",
+        numerator=None,
+        denominator=None,
+        metric_value=Decimal(comprehensive_rank),
+        prompt_set_version=prompt_set_version,
+        completeness_rate=Decimal("1.0"),
+        metric_json=metric_json,
+        is_comparable=True,
+    )
+    if snapshot_at is not None:
+        row.snapshot_at = snapshot_at
+    db.add(row)
+
+
+def test_project_trends_brand_comprehensive_rank_default_scope_rejected(
+    client, session_factory
+):
+    """brand_comprehensive_rank 默认 per_platform 作用域非法，返回 40066。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        target_id = seeded["target_brand_id"]
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_comprehensive_rank",
+            "brand_id": target_id,
+        },
+    )
+    assert response.json()["code"] == 40066
+
+
+def test_project_trends_brand_comprehensive_rank_per_platform_rejected(
+    client, session_factory
+):
+    """显式 platform_scope=per_platform 同样返回 40066。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        target_id = seeded["target_brand_id"]
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_comprehensive_rank",
+            "brand_id": target_id,
+            "platform_scope": "per_platform",
+        },
+    )
+    assert response.json()["code"] == 40066
+
+
+def test_project_trends_brand_comprehensive_rank_requires_brand(
+    client, session_factory
+):
+    """brand_comprehensive_rank 缺少 brand_id/brand_ids 时返回 40067。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_comprehensive_rank",
+            "platform_scope": "overall",
+        },
+    )
+    assert response.json()["code"] == 40067
+
+
+def test_project_trends_brand_comprehensive_rank_rejects_platform_code(
+    client, session_factory
+):
+    """brand_comprehensive_rank 不支持 platform_code，返回 40068。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        target_id = seeded["target_brand_id"]
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_comprehensive_rank",
+            "brand_id": target_id,
+            "platform_scope": "overall",
+            "platform_code": "qwen",
+        },
+    )
+    assert response.json()["code"] == 40068
+
+
+def test_project_trends_brand_comprehensive_rank_rejects_platform_codes(
+    client, session_factory
+):
+    """brand_comprehensive_rank 不支持 platform_codes 列表，返回 40068。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        target_id = seeded["target_brand_id"]
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_comprehensive_rank",
+            "brand_id": target_id,
+            "platform_scope": "overall",
+            "platform_codes": ["qwen"],
+        },
+    )
+    assert response.json()["code"] == 40068
+
+
+def test_project_trends_brand_comprehensive_rank_reads_ordinal_directly(
+    client, session_factory
+):
+    """brand_comprehensive_rank 趋势直接读取预计算整体序数，不执行比率聚合。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        run_id = seeded["run_id"]
+        target_id = seeded["target_brand_id"]
+        _add_comprehensive_rank_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            brand_id=target_id,
+            comprehensive_rank=2,
+            rank_score="0.327500",
+            cohort_size=238,
+        )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_comprehensive_rank",
+            "brand_id": target_id,
+            "platform_scope": "overall",
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0
+    item = body["data"]["items"][0]
+    # 整数排名 2 序列化为 6 位小数，对齐 metric_value 列精度。
+    assert item["metric_value"] == "2.000000"
+    assert item["rank_score"] == "0.327500"
+    assert item["cohort_size"] == 238
+    assert item["ranking_scope"] == "all_observed"
+    assert item["platform_code"] is None
+    assert item["platform_scope"] == "overall"
+    assert item["brand_id"] == target_id
+    assert item["metric_code"] == "brand_comprehensive_rank"
+    assert item["numerator"] is None
+    assert item["denominator"] is None
+    # 携带排名解释字段。
+    assert item["decay_factor"] == "0.65"
+    assert item["calculation_version"] == 1
+    assert item["is_comparable"] is True
+
+
+def test_project_trends_brand_comprehensive_rank_cross_run_comparability(
+    client, session_factory
+):
+    """相同元数据跨运行可比；较早运行的元数据偏离基线后该点 is_comparable=false 但保留原值。"""
+    from app.geo_monitoring.models import MonitorRun
+    from app.geo_monitoring.services.analysis import MetricSnapshot
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        run1_id = seeded["run_id"]
+        target_id = seeded["target_brand_id"]
+        run1 = db.execute(
+            select(MonitorRun).where(MonitorRun.id == run1_id)
+        ).scalar_one()
+        run2 = MonitorRun(
+            run_no="RUN-COMPR-CMP-2",
+            project_id=project_id,
+            prompt_set_id=run1.prompt_set_id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run2)
+        db.flush()
+        run2_id = run2.id
+        # 两个 run 元数据完全一致：跨运行可比。
+        _add_comprehensive_rank_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run1_id,
+            brand_id=target_id,
+            comprehensive_rank=2,
+            rank_score="0.327500",
+            snapshot_at=datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc),
+        )
+        _add_comprehensive_rank_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run2_id,
+            brand_id=target_id,
+            comprehensive_rank=1,
+            rank_score="0.512500",
+            snapshot_at=datetime(2026, 6, 2, 10, 0, tzinfo=timezone.utc),
+        )
+        db.commit()
+
+    # 场景 1：两个 run 元数据一致 → 全部 is_comparable=true。
+    items = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_comprehensive_rank",
+            "brand_id": target_id,
+            "platform_scope": "overall",
+        },
+    ).json()["data"]["items"]
+    assert len(items) == 2
+    assert all(item["is_comparable"] is True for item in items)
+
+    # 场景 2：把较早 run 的 decay_factor 改成与基线不一致 → 该点 is_comparable=false。
+    with session_factory() as db:
+        row = db.execute(
+            select(MetricSnapshot).where(
+                MetricSnapshot.run_id == run1_id,
+                MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                MetricSnapshot.brand_id == target_id,
+            )
+        ).scalar_one()
+        metric_json = dict(row.metric_json or {})
+        metric_json["decay_factor"] = "0.70"
+        row.metric_json = metric_json
+        db.commit()
+
+    items = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_comprehensive_rank",
+            "brand_id": target_id,
+            "platform_scope": "overall",
+        },
+    ).json()["data"]["items"]
+    by_run = {item["run_id"]: item for item in items}
+    # 基线为最新 run（run2），其 is_comparable=true；较早 run1 元数据偏离 → false。
+    assert by_run[run2_id]["is_comparable"] is True
+    assert by_run[run1_id]["is_comparable"] is False
+    # 仍保留原始 metric_value / rank_score，未被清空。
+    assert by_run[run1_id]["metric_value"] == "2.000000"
+    assert by_run[run1_id]["rank_score"] == "0.327500"

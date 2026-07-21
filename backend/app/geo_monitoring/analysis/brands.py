@@ -24,6 +24,13 @@ class BrandProfile:
     category: str
 
 
+# 指数排名价值：第 1 名贡献 p**0=1，第 r 名贡献 p**(r-1)
+def rank_value_for_position(rank: int, *, decay_factor: Decimal) -> Decimal:
+    if rank <= 0:
+        raise ValueError("rank must be a positive integer")
+    return decay_factor ** (rank - 1)
+
+
 # 从单条回答中查找指定品牌的提及记录
 def _mention_for_brand(
     answer: AnswerInput,
@@ -109,7 +116,7 @@ def compute_rank_competitiveness(
         if rank is None or rank <= 0:
             continue
         # 指数排名价值：第 1 名贡献 p**0=1，第 r 名贡献 p**(r-1)
-        rank_value_sum += decay_factor ** (rank - 1)
+        rank_value_sum += rank_value_for_position(rank, decay_factor=decay_factor)
         observation_count += 1
 
     denominator = len(valid_answers)

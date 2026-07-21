@@ -13,6 +13,11 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.config import settings
 from app.core.exceptions import BusinessException
 from app.geo_monitoring.analysis.brands import BrandProfile, compute_brand_metrics_rows
+from app.geo_monitoring.analysis.comprehensive_rankings import (
+    ComprehensiveBrandRank,
+    assign_competition_ranks,
+    metric_sort_key,
+)
 from app.geo_monitoring.analysis.dto import AnswerInput
 from app.geo_monitoring.analysis.metrics import compute_brand_rank_rate, compute_rate
 from app.geo_monitoring.analysis.provider_rankings import (
@@ -23,10 +28,20 @@ from app.geo_monitoring.models import Answer, Brand, MonitorRun, QueryTask
 from app.geo_monitoring.services.analysis import PlatformAnalysis
 from app.geo_monitoring.services.dashboard import _select_latest_run
 from app.geo_monitoring.services.projects import require_active_project
+from app.geo_monitoring.services.provider_brand_analysis import (
+    aggregate_all_observed_brand_rankings,
+)
 from app.geo_monitoring.services.runs import get_run
 
 _RATE_QUANT = Decimal("0.0001")
 _RANK_QUANT = Decimal("0.1")
+_SCORE_QUANT = Decimal("0.000001")
+
+_RANK_SCOPE_ALL_OBSERVED = "all_observed"
+_RANK_SCOPE_CONFIGURED = "configured"
+_COLLECTION_SOURCE_MOLIZHISHU = "molizhishu"
+# 配置榜按 comprehensive_rank 排序时，空名次居后；该常量仅作排序哨兵，不进入响应。
+_RANK_SENTINEL_HIGH = 10**9
 
 
 @dataclass
@@ -486,6 +501,7 @@ def _board_payload(
     bucket: _AggBrandRow,
     *,
     target_brand_id: int,
+    comprehensive_rank: int | None = None,
 ) -> dict[str, Any]:
     average_rank = None
     if bucket.rank_weight > 0:
@@ -498,7 +514,7 @@ def _board_payload(
     if bucket.rank_metric_available and bucket.rank_denominator > 0:
         rank_score = _decimal_str(
             bucket.rank_value_sum / Decimal(bucket.rank_denominator),
-            quant=Decimal("0.000001"),
+            quant=_SCORE_QUANT,
         )
         rank_coverage_rate = _decimal_str(
             Decimal(bucket.rank_observation_count) / Decimal(bucket.rank_denominator),
@@ -515,6 +531,107 @@ def _board_payload(
         "rank_score": rank_score,
         "rank_observation_count": bucket.rank_observation_count,
         "rank_coverage_rate": rank_coverage_rate,
+        "comprehensive_rank": comprehensive_rank,
+    }
+
+
+def _bucket_metric_tuple(bucket: _AggBrandRow) -> tuple:
+    """从配置品牌桶构造 metric_sort_key 同口径的 6 元组。
+
+    复用 Task 1 的排序键：rank_score / coverage / observation_count / average_rank。
+    官方采集分支没有 provider 全品牌观测，仍可在配置集内按同一口径分配 competition ranking。
+    """
+    if bucket.rank_metric_available and bucket.rank_denominator > 0:
+        rank_score = bucket.rank_value_sum / Decimal(bucket.rank_denominator)
+        coverage = Decimal(bucket.rank_observation_count) / Decimal(
+            bucket.rank_denominator
+        )
+    else:
+        rank_score = None
+        coverage = None
+    average_rank = (
+        bucket.rank_weighted_sum / Decimal(bucket.rank_weight)
+        if bucket.rank_weight > 0
+        else None
+    )
+    return metric_sort_key(
+        rank_score=rank_score,
+        rank_coverage_rate=coverage,
+        rank_observation_count=bucket.rank_observation_count,
+        average_rank=average_rank,
+    )
+
+
+def _compute_configured_comprehensive_ranks(
+    buckets: dict[int, _AggBrandRow],
+) -> dict[int, int]:
+    """配置集内综合排名：按 metric_sort_key 排序后分配 competition ranking。
+
+    与 Task 1 全品牌排名共享 metric_sort_key + assign_competition_ranks，保证配置集
+    内名次与全品牌名次同口径；区别仅在分母（配置集不引入 provider 未知品牌）。
+    """
+    if not buckets:
+        return {}
+    entries = sorted(
+        ((_bucket_metric_tuple(bucket), bucket.brand_id) for bucket in buckets.values()),
+        key=lambda entry: (entry[0], entry[1]),
+    )
+    sorted_keys = [entry[0] for entry in entries]
+    ranks = assign_competition_ranks(sorted_keys)
+    return {
+        brand_id: rank for (_key, brand_id), rank in zip(entries, ranks, strict=True)
+    }
+
+
+def _serialize_global_ranking_item(row: ComprehensiveBrandRank) -> dict[str, Any]:
+    """ComprehensiveBrandRank -> 全品牌榜单 item dict（plan §1.5 11 字段）。"""
+    return {
+        "brand_id": row.brand_id,
+        "brand_name": row.brand_name,
+        "provider_brand_name": row.provider_brand_name,
+        "brand_key": row.brand_key,
+        "is_configured": row.is_configured,
+        "is_target": row.is_target,
+        "average_rank": _decimal_str(row.average_rank, quant=_RANK_QUANT),
+        "rank_score": _decimal_str(row.rank_score, quant=_SCORE_QUANT),
+        "rank_observation_count": row.rank_observation_count,
+        "rank_coverage_rate": _decimal_str(row.rank_coverage_rate, quant=_RATE_QUANT),
+        "comprehensive_rank": row.comprehensive_rank,
+    }
+
+
+def _build_global_ranking_envelope(
+    rows: list[ComprehensiveBrandRank],
+    *,
+    page: int,
+    page_size: int,
+    ranking_scope: str,
+) -> dict[str, Any]:
+    """全品牌榜单分页封套：先按 Task 2 已排序的 rows 切片，再序列化。"""
+    total = len(rows)
+    start_index = (page - 1) * page_size
+    paged_rows = rows[start_index : start_index + page_size]
+    items = [_serialize_global_ranking_item(row) for row in paged_rows]
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "cohort_size": total,
+        "ranking_scope": ranking_scope,
+    }
+
+
+def _empty_global_ranking_envelope(
+    *, page: int, page_size: int, ranking_scope: str
+) -> dict[str, Any]:
+    return {
+        "items": [],
+        "total": 0,
+        "page": page,
+        "page_size": page_size,
+        "cohort_size": 0,
+        "ranking_scope": ranking_scope,
     }
 
 
@@ -522,8 +639,17 @@ def _build_boards(
     buckets: dict[int, _AggBrandRow],
     *,
     target_brand_id: int,
+    rank_by_brand_id: dict[int, int | None] | None = None,
+    sort_by_comprehensive_rank: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
-    rows = [_board_payload(bucket, target_brand_id=target_brand_id) for bucket in buckets.values()]
+    rows = [
+        _board_payload(
+            bucket,
+            target_brand_id=target_brand_id,
+            comprehensive_rank=(rank_by_brand_id or {}).get(bucket.brand_id),
+        )
+        for bucket in buckets.values()
+    ]
 
     mention_rate_board = sorted(
         rows,
@@ -549,16 +675,8 @@ def _build_boards(
     )
     rank_competitiveness_board = sorted(
         rows,
-        key=lambda item: (
-            item["rank_score"] is None,
-            -(Decimal(item["rank_score"] or "0")),
-            -(Decimal(item["rank_coverage_rate"] or "0")),
-            -(Decimal(item["mention_rate"] or "0")),
-            -item["rank_observation_count"],
-            -item["mention_count"],
-            item["average_rank"] is None,
-            Decimal(item["average_rank"] or "0"),
-            item["brand_id"],
+        key=lambda item: _rank_competitiveness_sort_key(
+            item, sort_by_comprehensive_rank=sort_by_comprehensive_rank
         ),
     )
     return {
@@ -569,16 +687,52 @@ def _build_boards(
     }
 
 
+def _rank_competitiveness_sort_key(
+    item: dict[str, Any],
+    *,
+    sort_by_comprehensive_rank: bool,
+) -> tuple:
+    """rank_competitiveness 榜单排序键。
+
+    默认按 rank_score / coverage / 观测数 / 平均排名/ 提及率/ 提及数 回退；
+    molizhishu 分支额外前置 comprehensive_rank（空名次居后），保证配置榜次序与
+    全品牌榜一致，并保留原有 9 元组作为同分时的稳定回退。
+    """
+    if sort_by_comprehensive_rank:
+        comp_rank = item["comprehensive_rank"]
+        comp_prefix = (
+            comp_rank is None,
+            comp_rank if comp_rank is not None else _RANK_SENTINEL_HIGH,
+        )
+    else:
+        comp_prefix = ()
+    return comp_prefix + (
+        item["rank_score"] is None,
+        -(Decimal(item["rank_score"] or "0")),
+        -(Decimal(item["rank_coverage_rate"] or "0")),
+        -(Decimal(item["mention_rate"] or "0")),
+        -item["rank_observation_count"],
+        -item["mention_count"],
+        item["average_rank"] is None,
+        Decimal(item["average_rank"] or "0"),
+        item["brand_id"],
+    )
+
+
 def _empty_payload(
     *,
     run_id: int | None,
     brand_scope: str,
     target_brand: Brand,
     rank_source: str = "local",
+    comprehensive_rank_scope: str = _RANK_SCOPE_CONFIGURED,
+    global_rank_page: int = 1,
+    global_rank_page_size: int = 20,
 ) -> dict[str, Any]:
     return {
         "run_id": run_id,
         "brand_scope": brand_scope,
+        "comprehensive_rank_scope": comprehensive_rank_scope,
         "rank_source": rank_source,
         "target_brand": {
             "brand_id": target_brand.id,
@@ -594,6 +748,7 @@ def _empty_payload(
             "rank_coverage_rate": None,
             "top1_rate": None,
             "share_of_voice": None,
+            "comprehensive_rank": None,
         },
         "boards": {
             "mention_rate": [],
@@ -601,6 +756,11 @@ def _empty_payload(
             "rank_competitiveness": [],
             "mention_count": [],
         },
+        "global_rank_competitiveness": _empty_global_ranking_envelope(
+            page=global_rank_page,
+            page_size=global_rank_page_size,
+            ranking_scope=comprehensive_rank_scope,
+        ),
     }
 
 
@@ -646,6 +806,8 @@ def get_competitor_analysis(
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     brand_scope: str = "top5",
+    global_rank_page: int = 1,
+    global_rank_page_size: int = 20,
 ) -> dict[str, Any]:
     """聚合竞品分析页 KPI 与榜单；average_rank 仅含目标品牌与当前项目竞品。"""
     require_active_project(db, project_id)
@@ -664,10 +826,16 @@ def get_competitor_analysis(
             brand_scope=normalized_scope,
             target_brand=target_brand,
             rank_source="local",
+            global_rank_page=global_rank_page,
+            global_rank_page_size=global_rank_page_size,
         )
         return payload
 
     rank_source = rank_source_for(run.collection_source)
+    is_molizhishu = run.collection_source == _COLLECTION_SOURCE_MOLIZHISHU
+    comprehensive_rank_scope = (
+        _RANK_SCOPE_ALL_OBSERVED if is_molizhishu else _RANK_SCOPE_CONFIGURED
+    )
     analysis_rows = _load_platform_analyses(
         db,
         run_id=run.id,
@@ -679,6 +847,9 @@ def get_competitor_analysis(
             brand_scope=normalized_scope,
             target_brand=target_brand,
             rank_source=rank_source,
+            comprehensive_rank_scope=comprehensive_rank_scope,
+            global_rank_page=global_rank_page,
+            global_rank_page_size=global_rank_page_size,
         )
 
     use_time_filter = start_at is not None or end_at is not None
@@ -723,6 +894,9 @@ def get_competitor_analysis(
             brand_scope=normalized_scope,
             target_brand=target_brand,
             rank_source=rank_source,
+            comprehensive_rank_scope=comprehensive_rank_scope,
+            global_rank_page=global_rank_page,
+            global_rank_page_size=global_rank_page_size,
         )
 
     if target_brand.id not in buckets:
@@ -732,9 +906,52 @@ def get_competitor_analysis(
         )
         _recompute_share_of_voice(buckets)
 
+    # 全品牌综合名次：molizhishu 调 Task 2 聚合一次（按当前 platform/time 过滤实时重算）；
+    # 官方采集仅在配置集内按同口径分配 competition ranking。两条路径共享 Task 1 的
+    # metric_sort_key + assign_competition_ranks，未知品牌只出现在 molizhishu 全品牌榜。
+    if is_molizhishu:
+        global_rows = aggregate_all_observed_brand_rankings(
+            db,
+            project_id=project_id,
+            run_id=run.id,
+            platform_codes=platform_codes,
+            start_at=start_at,
+            end_at=end_at,
+        )
+        rank_by_brand_id = {
+            row.brand_id: row.comprehensive_rank
+            for row in global_rows
+            if row.brand_id is not None
+        }
+        global_envelope = _build_global_ranking_envelope(
+            global_rows,
+            page=global_rank_page,
+            page_size=global_rank_page_size,
+            ranking_scope=_RANK_SCOPE_ALL_OBSERVED,
+        )
+        sort_boards_by_comprehensive = True
+    else:
+        rank_by_brand_id = _compute_configured_comprehensive_ranks(buckets)
+        global_envelope = _empty_global_ranking_envelope(
+            page=global_rank_page,
+            page_size=global_rank_page_size,
+            ranking_scope=_RANK_SCOPE_CONFIGURED,
+        )
+        sort_boards_by_comprehensive = False
+
     target_bucket = buckets[target_brand.id]
-    target_row = _board_payload(target_bucket, target_brand_id=target_brand.id)
-    boards = _build_boards(buckets, target_brand_id=target_brand.id)
+    target_comprehensive_rank = rank_by_brand_id.get(target_brand.id)
+    target_row = _board_payload(
+        target_bucket,
+        target_brand_id=target_brand.id,
+        comprehensive_rank=target_comprehensive_rank,
+    )
+    boards = _build_boards(
+        buckets,
+        target_brand_id=target_brand.id,
+        rank_by_brand_id=rank_by_brand_id,
+        sort_by_comprehensive_rank=sort_boards_by_comprehensive,
+    )
     # top1_rate 与品牌桶同源：回退答案重算时用答案口径，快照聚合时用快照口径
     if filtered_answers:
         top1_rate = _compute_top1_rate_from_answers(
@@ -750,6 +967,7 @@ def get_competitor_analysis(
     return {
         "run_id": run.id,
         "brand_scope": normalized_scope,
+        "comprehensive_rank_scope": comprehensive_rank_scope,
         "rank_source": rank_source,
         "target_brand": {
             "brand_id": target_brand.id,
@@ -765,6 +983,8 @@ def get_competitor_analysis(
             "rank_coverage_rate": target_row["rank_coverage_rate"],
             "top1_rate": top1_rate,
             "share_of_voice": target_row["share_of_voice"],
+            "comprehensive_rank": target_comprehensive_rank,
         },
         "boards": boards,
+        "global_rank_competitiveness": global_envelope,
     }

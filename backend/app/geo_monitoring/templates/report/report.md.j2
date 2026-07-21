@@ -52,11 +52,11 @@
 
 ## 品牌/竞品综合排名
 
-> 排名综合考虑品牌是否进入排名及进入后的名次，未获得排名的有效回答按 0 分计入；越高越好。被提及时平均排名只衡量出现后的位置，越低越好。
+> 综合排名基于全局品牌池的位置；品牌得分源自跨平台加权
 
-| 品牌 | 排名竞争力 | 排名覆盖率 | 排名观测数 | 被提及时平均排名 | 品牌提及率 | 声量份额 |
-|---|---:|---:|---:|---:|---:|---:|
-{% for row in brand_ranking_rows %}| {{ row.brand_name }}{% if row.is_target %}（目标品牌）{% endif %} | {{ row.rank_score_label }} | {{ row.rank_coverage_label }} | {{ row.rank_observation_count }} | {{ row.avg_rank_label }} | {{ row.mention_percent }} | {{ row.share_of_voice_percent }} |
+| 品牌 | 品牌提及率 | 综合排名 | 声量份额 | 品牌得分 |
+|---|---:|---:|---:|---:|
+{% for row in brand_ranking_rows %}| {{ row.brand_name }}{% if row.is_target %}（目标品牌）{% endif %} | {{ row.mention_percent }} | {{ row.comprehensive_rank_label }} | {{ row.share_of_voice_percent }} | {{ row.brand_score if row.brand_score is not none else "—" }} |
 {% else %}
 暂无品牌/竞品综合排名数据。
 {% endfor %}

@@ -206,7 +206,14 @@ def test_kpi_strip_wraps_three_per_row_for_nine_items():
 
 
 def test_markdown_report_contains_rank_competitiveness_and_pooled_values():
-    """Markdown 报告与 HTML/PDF 同源：展示排名竞争力，并按分子/分母池化。"""
+    """Markdown 报告与 HTML/PDF 同源：品牌排名表用固定 5 列契约。
+
+    Fix 5：Markdown 不再展示旧的 ``排名竞争力`` ``排名覆盖率`` ``排名观测数``
+    ``被提及时平均排名`` 表头；改为与 HTML/PDF 一致的 ``品牌 / 品牌提及率 /
+    综合排名 / 声量份额 / 品牌得分`` 5 列。池化口径仍由 ``_extract_brand_metrics``
+    在行级字段上计算（由 ``test_brand_ranking_pools_rank_competitiveness_by_numerator_denominator``
+    在结构化报告路径独立断言），此处只验证 Markdown 表头契约。
+    """
     from app.geo_monitoring.reports.renderer import render_markdown
     from app.geo_monitoring.reports.template_builder import (
         _extract_brand_metrics,
@@ -270,14 +277,22 @@ def test_markdown_report_contains_rank_competitiveness_and_pooled_values():
     ctx["overall_kpi_items"] = compute_overall_kpis(ctx)
     ctx["tier_note"] = tier_explanation()
     ctx["appendix_rows"] = build_appendix_rows(ctx.get("answers") or [])
+    # Fix 5：注入 brand_id/comprehensive_rank 与 HTML/PDF 同源，Markdown 表格走 5 列契约
+    ctx["brand_id_by_brand_name"] = {"目标品牌": 1}
+    ctx["comprehensive_rank_by_brand_id"] = {1: 2}
     ctx["brand_ranking_rows"] = _extract_brand_metrics(
-        ctx["platforms"], ctx["target_brand_name"]
+        ctx["platforms"],
+        ctx["target_brand_name"],
+        comprehensive_rank_by_brand_id=ctx["comprehensive_rank_by_brand_id"],
+        brand_id_by_brand_name=ctx["brand_id_by_brand_name"],
     )
 
     markdown = render_markdown(ctx)
-    assert "排名竞争力" in markdown
-    assert "被提及时平均排名" in markdown
-    # 池化结果：(1.0 + 5.85) / 20 = 0.3425 -> 报告 label ROUND_HALF_EVEN 取 34.2；平均排名加权 1.9
-    assert "34.2" in markdown
-    assert "1.9" in markdown
+    # 新 5 列表头全部出现
+    for header in ("品牌", "品牌提及率", "综合排名", "声量份额", "品牌得分"):
+        assert header in markdown, f"Markdown 缺少表头 {header}"
+    # 旧 7 列专属表头不再渲染到 Markdown 的 brand_ranking 表（``被提及时平均排名``
+    # 仍由 platform_scoreboard 行保留，与 HTML/PDF 一致，不在断言范围内）。
+    for stale in ("排名竞争力", "排名覆盖率", "排名观测数"):
+        assert stale not in markdown, f"Markdown 仍含旧表头 {stale}"
 

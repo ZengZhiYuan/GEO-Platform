@@ -157,12 +157,25 @@ def _pooled_brand_mention_rate(platforms: list[dict[str, Any]]) -> Decimal | Non
 
 
 def _extract_brand_metrics(
-    platforms: list[dict[str, Any]], target_brand_name: str
+    platforms: list[dict[str, Any]],
+    target_brand_name: str,
+    *,
+    comprehensive_rank_by_brand_id: dict[int, int] | None = None,
+    brand_id_by_brand_name: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """聚合各平台 ``summary_json.metrics.brand_metrics`` 为跨平台品牌排名行。
 
     无 brand_metrics 时返回空列表，builder 据此删除 brand_ranking 模块。
+
+    Task 7: 当 ``brand_id_by_brand_name`` 注入时，仅保留配置品牌（target + competitors），
+    未知品牌被过滤；同时按 ``comprehensive_rank_by_brand_id`` 写入 ``brand_id`` /
+    ``comprehensive_rank`` / ``comprehensive_rank_label``。两个参数为 None 时（Markdown
+    与 KPI 同源计算路径）保持旧行为，不过滤、不注入名次，向后兼容。
     """
+
+    # 注入开关：只有显式传入 brand_id_by_brand_name 才进入配置品牌过滤+名次注入分支。
+    inject_global_rank = brand_id_by_brand_name is not None
+    rank_map = comprehensive_rank_by_brand_id or {}
 
     aggregated: dict[str, dict[str, Any]] = {}
     for platform in platforms:
@@ -170,10 +183,15 @@ def _extract_brand_metrics(
             name = str(row.get("brand_name") or "").strip()
             if not name:
                 continue
+            # Task 7: 注入模式下，brand_name 无法映射到 brand_id 的「未知品牌」直接跳过，
+            # 保证 brand_ranking 只展示配置品牌（target + competitors）。
+            if inject_global_rank and name not in brand_id_by_brand_name:
+                continue
             bucket = aggregated.setdefault(
                 name,
                 {
                     "brand_name": name,
+                    "brand_id": brand_id_by_brand_name.get(name) if inject_global_rank else None,
                     "mention_num": 0,
                     "mention_den": 0,
                     "mention_count": 0,
@@ -266,10 +284,19 @@ def _extract_brand_metrics(
         )
         share_of_voice = _avg_decimal(bucket["sovs"])
         score = _avg_decimal(bucket["scores"])
+        brand_id = bucket.get("brand_id")
+        # Task 7: 综合排名优先取注入的全局名次（来自 Task 4 快照或 Task 2 动态聚合）；
+        # 未注入时为 None（HTML/PDF 表格展示 ``—``）。template_builder 不在此处重新排名。
+        comprehensive_rank = rank_map.get(brand_id) if inject_global_rank else None
         rows.append(
             {
+                "brand_id": brand_id,
                 "brand_name": bucket["brand_name"],
                 "is_target": bucket["brand_name"] == target_brand_name,
+                "comprehensive_rank": comprehensive_rank,
+                "comprehensive_rank_label": (
+                    str(comprehensive_rank) if comprehensive_rank is not None else "—"
+                ),
                 "mention_rate": mention_rate,
                 "mention_percent": _rate_percent(mention_rate, digits=1),
                 "mention_width": _rate_width(mention_rate),
@@ -297,12 +324,14 @@ def _extract_brand_metrics(
                 "brand_score": int(score.to_integral_value()) if score is not None else None,
             }
         )
+    # P2：表名为「品牌/竞品综合排名」，按 comprehensive_rank 升序（None/缺失排末尾），
+    # 与竞品分析的 rank_competitiveness 榜同序；名次相同再用 brand_score / 品牌名稳定排序。
+    # is_target 不再前置（target 与 competitor 在各自名次梯队内公平排序）。
     rows.sort(
         key=lambda r: (
-            -(r["rank_score"] is not None),
-            -(r["rank_score"] or Decimal("0")),
-            -(r["mention_rate"]),
-            not r["is_target"],
+            r["comprehensive_rank"] is None,
+            r["comprehensive_rank"] if r["comprehensive_rank"] is not None else 0,
+            -(r["brand_score"] or 0),
             r["brand_name"],
         )
     )
@@ -663,9 +692,18 @@ def _build_platform_scoreboard(context: dict[str, Any]) -> ReportSection | None:
 
 
 def _build_brand_ranking(
-    platforms: list[dict[str, Any]], target_brand_name: str
+    platforms: list[dict[str, Any]],
+    target_brand_name: str,
+    *,
+    comprehensive_rank_by_brand_id: dict[int, int] | None = None,
+    brand_id_by_brand_name: dict[str, int] | None = None,
 ) -> ReportSection | None:
-    rows = _extract_brand_metrics(platforms, target_brand_name)
+    rows = _extract_brand_metrics(
+        platforms,
+        target_brand_name,
+        comprehensive_rank_by_brand_id=comprehensive_rank_by_brand_id,
+        brand_id_by_brand_name=brand_id_by_brand_name,
+    )
     if not rows:
         return None
     return ReportSection(
@@ -916,7 +954,12 @@ def build_structured_report(context: dict[str, Any]) -> ReportDocument:
         _build_overall_kpis(context),
         _build_overall_diagnosis(context),
         _build_platform_scoreboard(context),
-        _build_brand_ranking(platforms, target_brand_name),
+        _build_brand_ranking(
+            platforms,
+            target_brand_name,
+            comprehensive_rank_by_brand_id=context.get("comprehensive_rank_by_brand_id"),
+            brand_id_by_brand_name=context.get("brand_id_by_brand_name"),
+        ),
         _build_prompt_platform_heatmap(prompt_scene_cards),
         _build_prompt_scene_extremes(prompt_scene_cards),
         _build_platform_gap_cards(platforms),

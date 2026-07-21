@@ -253,22 +253,20 @@
         </section>
       {%- elif section.code == "brand_ranking" -%}
         <section class="block" data-code="{{ section.code }}">
-          <h2>{{ section.title }}<span class="h2-sub">排名竞争力越高越好；被提及时平均排名越低越好</span></h2>
+          <h2>{{ section.title }}<span class="h2-sub">综合排名基于全局品牌池的位置；品牌得分源自跨平台加权</span></h2>
           <div class="table-wrap">
             <table>
               <thead>
-                <tr><th>品牌</th><th class="num">排名竞争力</th><th class="num">排名覆盖率</th><th class="num">排名观测数</th><th class="num">被提及时平均排名</th><th>品牌提及率</th><th>声量份额</th></tr>
+                <tr><th>品牌</th><th>品牌提及率</th><th class="num">综合排名</th><th>声量份额</th><th class="num">品牌得分</th></tr>
               </thead>
               <tbody>
                 {%- for row in section.data.rows -%}
                   <tr class="{% if row.is_target %}row-target{% endif %}">
                     <td>{{ row.brand_name }}{% if row.is_target %}（目标品牌）{% endif %}</td>
-                    <td class="num">{{ row.rank_score_label }}</td>
-                    <td class="num">{{ row.rank_coverage_label }}</td>
-                    <td class="num">{{ row.rank_observation_count }}</td>
-                    <td class="num">{{ row.avg_rank_label }}</td>
                     <td><div class="bar-cell"><div class="bar"><div class="bar-fill tone-{% if row.is_target %}accent{% else %}good{% endif %}" style="width: {{ row.mention_width }}%"></div></div><span class="pct">{{ row.mention_percent }}</span></div></td>
+                    <td class="num">{{ row.comprehensive_rank_label }}</td>
                     <td>{{ row.share_of_voice_percent }}</td>
+                    <td class="num">{{ row.brand_score if row.brand_score is not none else "—" }}</td>
                   </tr>
                 {%- endfor -%}
               </tbody>
