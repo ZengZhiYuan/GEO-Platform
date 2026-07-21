@@ -51,6 +51,7 @@ class _CitationSpec:
     title: str = "引用标题"
     site_name: str | None = "示例站点"
     source_type: str | None = None
+    is_citation: bool = True
     deleted: bool = False
 
 
@@ -226,6 +227,7 @@ def _seed_classifier_run(
                 domain=spec.domain,
                 source_type=spec.source_type,
                 site_name=spec.site_name,
+                is_citation=spec.is_citation,
                 is_deleted=spec.deleted,
             )
         )
@@ -271,6 +273,41 @@ def test_run_dedupes_domains_and_uses_single_llm_batch(session_factory):
         cache = db.execute(select(DomainSourceType)).scalar_one()
         assert cache.domain == "example.com"
         assert cache.source_type == "news_media"
+
+
+def test_backfills_source_type_for_is_citation_false_references(session_factory):
+    """仅 is_citation=false 的域名也应被采样并回填 source_type。"""
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec(
+                    "www.fliggy.com",
+                    "https://www.fliggy.com/hotel/b",
+                    title="仅参考资料",
+                    is_citation=False,
+                ),
+            ],
+        )
+    llm = FakeDomainClassifierLLM()
+
+    with session_factory() as db:
+        summary = classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    assert summary.unique_domain_count == 1
+    assert summary.rule_hit_count == 1
+    assert summary.llm_call_count == 0
+    with session_factory() as db:
+        rows = (
+            db.query(AnswerCitation)
+            .join(Answer, Answer.id == AnswerCitation.answer_id)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .filter(QueryTask.run_id == seeded["run_id"])
+            .all()
+        )
+        assert len(rows) == 1
+        assert rows[0].is_citation is False
+        assert rows[0].source_type == "ota_travel"
 
 
 def test_cache_hit_skips_llm_and_backfills_current_run(session_factory):
