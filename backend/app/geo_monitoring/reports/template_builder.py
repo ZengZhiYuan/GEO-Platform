@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal
@@ -875,7 +876,7 @@ def build_appendix_rows(answers: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     优先按核心词分组；回答未绑定核心词时回退到 prompt 粒度（每 Prompt 一条）。
     稳定选择规则：优先非空 raw_text，再按 collected_at 升序、最后按序号兜底。
-    raw_text 完整保留不截断。供结构化 ReportDocument 与 Markdown 路径共用。
+    raw_text 完整保留不截断，并剥离 [citation:N]/[reference:N]。供结构化 ReportDocument 与 Markdown 路径共用。
     """
     by_group: dict[Any, dict[str, Any]] = {}
     for index, answer in enumerate(answers or []):
@@ -887,8 +888,13 @@ def build_appendix_rows(answers: list[dict[str, Any]]) -> list[dict[str, Any]]:
             group_key = ("p", prompt_id)
         else:
             continue
+        raw_text = re.sub(
+            r"\[(?:citation|reference):\d+\]",
+            "",
+            answer.get("raw_text") or "",
+        )
         candidate_key = (
-            0 if (answer.get("raw_text") or "").strip() else 1,
+            0 if raw_text.strip() else 1,
             answer.get("collected_at") or "",
             index,
         )
@@ -903,7 +909,7 @@ def build_appendix_rows(answers: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "prompt_text": answer.get("prompt_text") or "",
                 "core_keyword_id": core_keyword_id,
                 "core_keyword": answer.get("core_keyword") or "",
-                "raw_text": answer.get("raw_text") or "",
+                "raw_text": raw_text,
                 "_key": candidate_key,
             }
     return [
