@@ -1398,9 +1398,9 @@ def _upsert_metric_snapshots(
     )
 
 
-# Run 级全品牌综合排名快照：molizhishu 采集的 overall 规范结果，落入 geo_metric_snapshot。
-# 只在 persist_results 平台循环结束后调用一次；platform_code/prompt_id 均为 NULL，
-# brand_id 维度区分目标/竞品；soft-delete 同 Run 下不再属于目标/竞品的过期行。
+# Run 级全品牌综合排名快照：molizhishu 采集的 overall + 各单平台 规范结果，落入 geo_metric_snapshot。
+# 只在 persist_results 平台循环结束后调用一次；prompt_id 为 NULL，platform_code 维度区分整体(NULL)与各单平台，
+# brand_id 维度区分目标/竞品；soft-delete 同 Run 下不再属于目标/竞品、或不再属于当前平台集合的过期行。
 def _upsert_run_comprehensive_rank_snapshots(
     db: Session,
     *,
@@ -1426,7 +1426,62 @@ def _upsert_run_comprehensive_rank_snapshots(
     now = snapshot_at or _store_now()
     metric_code = "brand_comprehensive_rank"
 
-    # 软删除同 Run 下不再属于 target/competitor 的活动快照（如竞品被降级为 candidate）
+    # 解析 Run 平台集合：优先 run.platform_codes 归一化去重；空时回退 Answer 平台集合。
+    platform_codes = _resolve_run_platform_codes(db, run)
+
+    # 先写入整体 + 各单平台快照，记录本次实际落库的 (platform_code, brand_id) 集合。
+    # comprehensive_rank 为 None（该 scope 无有效 Anser）时该 scope 不写任何行；下面据此统一软删陈旧行。
+    written_keys: set[tuple[str | None, int]] = set()
+
+    overall_rows = aggregate_all_observed_brand_rankings(
+        db,
+        project_id=run.project_id,
+        run_id=run.id,
+        platform_codes=None,
+        start_at=None,
+        end_at=None,
+    )
+    written_keys |= {
+        (None, brand_id)
+        for brand_id in _write_comprehensive_rank_scope_snapshots(
+            db,
+            run=run,
+            rows=overall_rows,
+            platform_code=None,
+            active_brand_ids=active_brand_ids,
+            brand_type_by_id=brand_type_by_id,
+            metric_code=metric_code,
+            now=now,
+        )
+    }
+    # 单平台快照：每个平台 platform_codes=[p] 重新聚合，口径独立于整体与其它平台。
+    for code in platform_codes:
+        platform_rows = aggregate_all_observed_brand_rankings(
+            db,
+            project_id=run.project_id,
+            run_id=run.id,
+            platform_codes=[code],
+            start_at=None,
+            end_at=None,
+        )
+        written_keys |= {
+            (code, brand_id)
+            for brand_id in _write_comprehensive_rank_scope_snapshots(
+                db,
+                run=run,
+                rows=platform_rows,
+                platform_code=code,
+                active_brand_ids=active_brand_ids,
+                brand_type_by_id=brand_type_by_id,
+                metric_code=metric_code,
+                now=now,
+            )
+        }
+
+    # 统一软删：本次未刷新（未落库）的活动快照一律失效，覆盖三类陈旧——
+    # 品 brand 不再属于 target/competitor（写时已 skip）；平台已不在当前平台集合（该 scope 未迭代）；
+    #   以及某仍选 scope 本次无有效 Anser（comprehensive_rank=None 未写新行）。
+    # 整体(NULL) scope 本次有 rank 时已刷新入 written_keys，故不会被误删。
     stale_active = db.execute(
         select(MetricSnapshot).where(
             MetricSnapshot.project_id == run.project_id,
@@ -1436,23 +1491,52 @@ def _upsert_run_comprehensive_rank_snapshots(
         )
     ).scalars().all()
     for row in stale_active:
-        if row.brand_id not in active_brand_ids:
+        if (row.platform_code, row.brand_id) not in written_keys:
             row.is_deleted = True
             row.deleted_at = now
 
-    # 规范口径：调用 Task 2 未过滤的全品牌聚合，再筛选至活动配置品牌
-    global_rows = aggregate_all_observed_brand_rankings(
-        db,
-        project_id=run.project_id,
-        run_id=run.id,
-        platform_codes=None,
-        start_at=None,
-        end_at=None,
-    )
-    cohort_size = len(global_rows)
-    decay_factor_str = str(settings.RANK_COMPETITIVENESS_DECAY_FACTOR)
 
-    for row in global_rows:
+def _resolve_run_platform_codes(db: Session, run: MonitorRun) -> list[str]:
+    """解析 Run 平台集合：优先 ``run.platform_codes`` 归一化去重；为空时回退该 Run 的 ``Answer.platform_code`` 去重集合。
+
+    单平台综合排名快照维度由该集合决定；历史 Run 缺失该字段时按设计从 Anser 平台集合回退，保证回填与新代码口径一致。
+    """
+    codes = [code.strip() for code in (run.platform_codes or []) if code and code.strip()]
+    if codes:
+        return list(dict.fromkeys(codes))
+    rows = db.execute(
+        select(Answer.platform_code)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .where(
+            QueryTask.run_id == run.id,
+            Answer.is_deleted.is_(False),
+            Answer.platform_code.is_not(None),
+        )
+        .distinct()
+    ).scalars().all()
+    return [code for code in rows if code]
+
+
+def _write_comprehensive_rank_scope_snapshots(
+    db: Session,
+    *,
+    run: MonitorRun,
+    rows: list,
+    platform_code: str | None,
+    active_brand_ids: set[int],
+    brand_type_by_id: dict[int, str],
+    metric_code: str,
+    now: datetime,
+) -> set[int]:
+    """按指定平台范围（None=整体，单平台编码=该平台）写入目标/竞品综合排名快照。
+
+    ``cohort_size`` 取该范围全品牌聚合行数；``decay_factor`` 固定使用当前 settings（分析写入时点），多平台历史趋势重算时由 dashboard 从 Run 整体快照读取并显式传入。
+    返回本次实际落库的 ``brand_id`` 集合，供调用方据此软删该 scope 下未刷新的陈旧快照。
+    """
+    cohort_size = len(rows)
+    decay_factor_str = str(settings.RANK_COMPETITIVENESS_DECAY_FACTOR)
+    written_brand_ids: set[int] = set()
+    for row in rows:
         if row.brand_id is None or row.brand_id not in active_brand_ids:
             continue
         # comprehensive_rank 为 None（无有效回答）时跳过；metric_value 需为整数排名
@@ -1477,7 +1561,7 @@ def _upsert_run_comprehensive_rank_snapshots(
         payload = {
             "project_id": run.project_id,
             "run_id": run.id,
-            "platform_code": None,
+            "platform_code": platform_code,
             "prompt_id": None,
             "brand_id": row.brand_id,
             "metric_code": metric_code,
@@ -1494,9 +1578,11 @@ def _upsert_run_comprehensive_rank_snapshots(
             db,
             project_id=run.project_id,
             run_id=run.id,
-            platform_code=None,
+            platform_code=platform_code,
             prompt_id=None,
             metric_code=metric_code,
             payload=payload,
             brand_id=row.brand_id,
         )
+        written_brand_ids.add(row.brand_id)
+    return written_brand_ids

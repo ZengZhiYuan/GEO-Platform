@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401 — register ORM
 from app.geo_monitoring.agents.llm import (
@@ -697,10 +697,10 @@ def _seed_molizhishu_run(
 
 
 def test_molizhishu_run_persists_brand_comprehensive_rank_snapshots(session_factory):
-    """molizhishu Run 分析收尾后，target + 全部竞品都写入 brand_comprehensive_rank 快照。"""
+    """molizhishu Run 分析收尾后，每个配置品牌写入整体 + 各平台单平台 brand_comprehensive_rank 快照。"""
     llm = FakeLLMClient()
     with session_factory() as db:
-        seeded = _seed_molizhishu_run(db, competitor_count=1)
+        seeded = _seed_molizhishu_run(db, competitor_count=1, platforms=("qwen", "deepseek"))
 
     with session_factory() as db:
         result = run_analysis(db, seeded["run_id"], llm_client=llm)
@@ -720,9 +720,57 @@ def test_molizhishu_run_persists_brand_comprehensive_rank_snapshots(session_fact
             seeded["competitor_brand_ids"]
         )
         assert {row.brand_id for row in rows} == expected_brand_ids
-        assert all(row.platform_code is None for row in rows)
         assert all(row.prompt_id is None for row in rows)
         assert all(row.metric_value is not None for row in rows)
+        scope_by_brand = {}
+        for row in rows:
+            scope_by_brand.setdefault(row.brand_id, set()).add(row.platform_code)
+        for brand_id in expected_brand_ids:
+            # 整体(NULL) + qwen + deepseek 三条快照
+            assert scope_by_brand[brand_id] == {None, "qwen", "deepseek"}
+
+        # 整体与单平台独立聚合：整体 rank_observation_count=2（两平台各一），
+        # 单平台 rank_observation_count=1，明单平台并非从整体过滤得到。
+        def _metric_json(brand_id, scope):
+            return next(
+                r.metric_json
+                for r in rows
+                if r.brand_id == brand_id and r.platform_code == scope
+            )
+        target_id = seeded["target_brand_id"]
+        assert _metric_json(target_id, None)["rank_observation_count"] == 2
+        assert _metric_json(target_id, "qwen")["rank_observation_count"] == 1
+        assert _metric_json(target_id, "deepseek")["rank_observation_count"] == 1
+
+
+def test_molizhishu_reanalysis_comprehensive_rank_is_idempotent(session_factory):
+    """同一 Run 强制重分析后不产生重复行，活动快照数量稳定。"""
+    llm = FakeLLMClient()
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db, competitor_count=1, platforms=("qwen", "deepseek"))
+
+    with session_factory() as db:
+        first = run_analysis(db, seeded["run_id"], llm_client=llm)
+        assert first["analysis_status"] == "completed"
+
+    def _active_count():
+        with session_factory() as s:
+            return int(
+                s.execute(
+                    select(func.count()).select_from(MetricSnapshot).where(
+                        MetricSnapshot.run_id == seeded["run_id"],
+                        MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                        MetricSnapshot.is_deleted.is_(False),
+                    )
+                ).scalar()
+            )
+
+    first_active = _active_count()
+    with session_factory() as db:
+        second = run_analysis(db, seeded["run_id"], llm_client=llm)
+        assert second["analysis_status"] == "completed"
+    # 重分析幂等，活动快照数量不变
+    assert _active_count() == first_active
 
 
 def test_molizhishu_force_reanalyze_soft_deletes_stale_competitor_snapshot(
@@ -772,7 +820,7 @@ def test_molizhishu_force_reanalyze_soft_deletes_stale_competitor_snapshot(
         ).scalars().all()
         assert {row.brand_id for row in active} == {target_id, remaining_id}
 
-        # 旧竞品快照仍存在但被软删（无重复行、无唯一索引冲突）
+        # 旧竞品的整体 + 单平台快照仍存在但被软删（无重复行、无唯一索引冲突）
         demoted_rows = db.execute(
             select(MetricSnapshot).where(
                 MetricSnapshot.run_id == seeded["run_id"],
@@ -780,5 +828,129 @@ def test_molizhishu_force_reanalyze_soft_deletes_stale_competitor_snapshot(
                 MetricSnapshot.brand_id == demoted_id,
             )
         ).scalars().all()
-        assert len(demoted_rows) == 1
-        assert demoted_rows[0].is_deleted is True
+        # 单平台 Run：整体(NULL) + qwen 两条均被软删
+        assert len(demoted_rows) == 2
+        assert {row.platform_code for row in demoted_rows} == {None, "qwen"}
+        assert all(row.is_deleted is True for row in demoted_rows)
+
+
+def test_molizhishu_comprehensive_rank_reanalysis_soft_deletes_stale_per_platform_snapshot(
+    session_factory,
+):
+    """Run 平台集合减少后，已不属于当前平台的单平台综合排名快照被软删，整体快照保留。"""
+    llm = FakeLLMClient()
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db, competitor_count=1, platforms=("qwen", "deepseek"))
+        run_id = seeded["run_id"]
+        target_id = seeded["target_brand_id"]
+
+    with session_factory() as db:
+        first = run_analysis(db, run_id, llm_client=llm)
+        assert first["analysis_status"] == "completed"
+
+    # 第一次：整体 + qwen + deepseek 全部写入
+    with session_factory() as db:
+        active = db.execute(
+            select(MetricSnapshot.platform_code).where(
+                MetricSnapshot.run_id == run_id,
+                MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                MetricSnapshot.brand_id == target_id,
+                MetricSnapshot.is_deleted.is_(False),
+            )
+        ).scalars().all()
+        assert set(active) == {None, "qwen", "deepseek"}
+
+    # Run 平台集合从 [qwen, deepseek] 缩减为 [qwen]
+    with session_factory() as db:
+        run = db.get(MonitorRun, run_id)
+        run.platform_codes = ["qwen"]
+        db.commit()
+
+    with session_factory() as db:
+        second = run_analysis(db, run_id, llm_client=llm)
+        assert second["analysis_status"] == "completed"
+
+    with session_factory() as db:
+        active = db.execute(
+            select(MetricSnapshot.platform_code).where(
+                MetricSnapshot.run_id == run_id,
+                MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                MetricSnapshot.brand_id == target_id,
+                MetricSnapshot.is_deleted.is_(False),
+            )
+        ).scalars().all()
+        # 整体(NULL) 不因平台集合变化被误删，仅 deepseek 单平台被清理
+        assert set(active) == {None, "qwen"}
+
+        deepseek_rows = db.execute(
+            select(MetricSnapshot).where(
+                MetricSnapshot.run_id == run_id,
+                MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                MetricSnapshot.brand_id == target_id,
+                MetricSnapshot.platform_code == "deepseek",
+            )
+        ).scalars().all()
+        assert len(deepseek_rows) == 1
+        assert deepseek_rows[0].is_deleted is True
+
+
+def test_molizhishu_comprehensive_rank_reanalysis_soft_deletes_stale_scope_without_valid_answer(
+    session_factory,
+):
+    """重分析后某仍选平台本次无有效 Anser 时，旧单平台快照被软删，单平台趋势不再返回陈旧排名。
+
+    run.platform_codes 仍含 deepseek，但本次 deepseek 无有效 Anser -> 该 scope 全品牌 comprehensive_rank=None，
+    不写新行；旧 deepseek 快照必须被软删，否则单平台趋势返回陈旧名次。
+    """
+    llm = FakeLLMClient()
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db, competitor_count=1, platforms=("qwen", "deepseek"))
+        run_id = seeded["run_id"]
+        target_id = seeded["target_brand_id"]
+
+    with session_factory() as db:
+        first = run_analysis(db, run_id, llm_client=llm)
+        assert first["analysis_status"] == "completed"
+
+    def _active_scopes(brand_id):
+        with session_factory() as s:
+            rows = s.execute(
+                select(MetricSnapshot.platform_code).where(
+                    MetricSnapshot.run_id == run_id,
+                    MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                    MetricSnapshot.brand_id == brand_id,
+                    MetricSnapshot.is_deleted.is_(False),
+                )
+            ).scalars().all()
+            return set(rows)
+
+    # 首次：整体 + qwen + deepseek 均写入
+    assert _active_scopes(target_id) == {None, "qwen", "deepseek"}
+
+    # 把 deepseek 的 Anser 正文置空 -> deepseek 无有效 Anser，但 run.platform_codes 仍含 deepseek
+    with session_factory() as db:
+        ans = db.execute(
+            select(Answer)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .where(QueryTask.run_id == run_id, QueryTask.platform_code == "deepseek")
+        ).scalar_one()
+        ans.normalized_text = ""
+        ans.raw_text = ""
+        db.commit()
+
+    with session_factory() as db:
+        run_analysis(db, run_id, llm_client=llm)
+
+    # deepseek 本次无有效 Anser：旧 deepseek 单平台快照被软删；整体与 qwen 仍 active
+    assert _active_scopes(target_id) == {None, "qwen"}
+    with session_factory() as db:
+        deepseek_rows = db.execute(
+            select(MetricSnapshot).where(
+                MetricSnapshot.run_id == run_id,
+                MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                MetricSnapshot.brand_id == target_id,
+                MetricSnapshot.platform_code == "deepseek",
+            )
+        ).scalars().all()
+        assert len(deepseek_rows) == 1
+        assert deepseek_rows[0].is_deleted is True

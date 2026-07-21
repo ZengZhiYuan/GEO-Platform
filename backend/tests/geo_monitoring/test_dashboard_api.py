@@ -1851,12 +1851,14 @@ def _add_comprehensive_rank_snapshot(
     rank_value_sum: str = "13.100000",
     rank_observation_count: int = 18,
     rank_denominator: int = 40,
+    platform_code: str | None = None,
 ) -> None:
     """写入 brand_comprehensive_rank 快照，对齐 Task 4 molizhishu 收尾写入结构。
 
     ``rank_value_sum`` / ``rank_observation_count`` / ``rank_denominator`` 用语义
     合理的独立默认值（而非历史回填的 ``rank_score`` / ``cohort_size``），避免误导读者
     把分母当成 cohort_size 或把分子当成 rank_score。``rank_score`` 字段保持独立。
+    ``platform_code`` 默认 None=整体快照；单平台快照传具体平台编码。
     """
     from app.geo_monitoring.services.analysis import MetricSnapshot
 
@@ -1878,7 +1880,7 @@ def _add_comprehensive_rank_snapshot(
     row = MetricSnapshot(
         project_id=project_id,
         run_id=run_id,
-        platform_code=None,
+        platform_code=platform_code,
         prompt_id=None,
         brand_id=brand_id,
         metric_code="brand_comprehensive_rank",
@@ -1893,6 +1895,187 @@ def _add_comprehensive_rank_snapshot(
     if snapshot_at is not None:
         row.snapshot_at = snapshot_at
     db.add(row)
+
+
+def _add_ranked_answer(
+    db,
+    *,
+    run_id: int,
+    prompt_id: int,
+    platform_code: str,
+    rankings: list[tuple[int, int]],
+    valid: bool = True,
+    now: datetime | None = None,
+) -> None:
+    """在一个平台下创建一条 QueryTask + Answer + 若干 provider 排名行。
+
+    ``valid=False`` 时 task 置 failed、正文置空，用于构造该平台无有效 Anser 的场景。
+    """
+    from app.geo_monitoring.models import (
+        AIPlatform,
+        Answer,
+        AnswerProviderBrandRanking,
+        QueryTask,
+    )
+
+    existing = db.execute(
+        select(AIPlatform).where(AIPlatform.platform_code == platform_code)
+    ).scalar_one_or_none()
+    if existing is None:
+        db.add(
+            AIPlatform(
+                platform_code=platform_code,
+                platform_name=platform_code,
+                model_name=f"{platform_code}-model",
+                enabled=True,
+            )
+        )
+    now = now or datetime.now(timezone.utc)
+    task = QueryTask(
+        run_id=run_id,
+        prompt_id=prompt_id,
+        platform_code=platform_code,
+        idempotency_key=f"trend-{run_id}-{platform_code}",
+        status="success" if valid else "failed",
+        completed_at=now,
+        finished_at=now,
+    )
+    db.add(task)
+    db.flush()
+    text = f"{platform_code} 推荐目标品牌" if valid else ""
+    answer = Answer(
+        task_id=task.id,
+        platform_code=platform_code,
+        prompt_id=prompt_id,
+        raw_text=text,
+        normalized_text=text,
+        model_name=f"{platform_code}-model",
+    )
+    db.add(answer)
+    db.flush()
+    for brand_id, effective_rank in rankings:
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer.id,
+                provider_name="molizhishu",
+                brand_id=brand_id,
+                provider_brand_name=f"brand-{brand_id}",
+                normalized_brand_name=f"brand-{brand_id}",
+                is_target=False,
+                in_all_rankings=True,
+                in_competitor_rankings=True,
+                all_rank=effective_rank,
+                effective_rank=effective_rank,
+                effective_rank_source="all_rankings",
+            )
+        )
+
+
+def _seed_comprehensive_rank_multi_platform_run(
+    db,
+    *,
+    run_no: str = "RUN-COMPR-MULTI",
+    snapshot_at: datetime | None = None,
+    valid_platforms: tuple[str, ...] = ("qwen", "deepseek"),
+    deepseek_valid: bool = True,
+) -> dict[str, Any]:
+    """构造 a/b 双平台 molizhishu Run：qwen 上 target@1/compA@2，deepseek 上 compB@1/target@2。
+
+    单平台 qwen target 名次=1，单平台 deepseek target 名次=2，平均=1.5；
+    [qwen, deepseek] 全集聚合后 target 综合名次=1（不等于平均 1.5）。
+    同时写入 target 的整体(NULL)、qwen、deepseek 三条快照，名次分别 1/1/2。
+    ``deepseek_valid=False`` 时 deepseek 的 Anser 失效（task failed/正文空），用于测试部分平台缺有效 Anser 的可比性口径。
+    """
+    from app.geo_monitoring.models import (
+        AIPlatform,
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+    )
+
+    project = MonitorProject(
+        project_name="综合排名趋势测试",
+        status="active",
+        official_domain="example.com",
+    )
+    db.add(project)
+    db.flush()
+    target = Brand(
+        project_id=project.id, brand_name="目标品牌", brand_type="target", status="active"
+    )
+    comp_a = Brand(
+        project_id=project.id, brand_name="竞品A", brand_type="competitor", status="active"
+    )
+    comp_b = Brand(
+        project_id=project.id, brand_name="竞品B", brand_type="competitor", status="active"
+    )
+    db.add_all([target, comp_a, comp_b])
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id, set_name="趋势集", version_no="v1", status="active"
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id, prompt_code="a1", prompt_text="哪个品牌更好？"
+    )
+    db.add(prompt)
+    db.flush()
+
+    run = MonitorRun(
+        run_no=run_no,
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=list(valid_platforms),
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        total_tasks=len(valid_platforms),
+        expected_query_count=len(valid_platforms),
+        succeeded_tasks=len(valid_platforms),
+        valid_answer_count=len(valid_platforms),
+        collection_source="molizhishu",
+    )
+    db.add(run)
+    db.flush()
+
+    _add_ranked_answer(
+        db,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="qwen",
+        rankings=[(target.id, 1), (comp_a.id, 2)],
+    )
+    _add_ranked_answer(
+        db,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="deepseek",
+        rankings=[(comp_b.id, 1), (target.id, 2)],
+        valid=deepseek_valid,
+    )
+
+    snap_at = snapshot_at or datetime(2026, 7, 1, 10, 0, tzinfo=timezone.utc)
+    for scope, rank in ((None, 1), ("qwen", 1), ("deepseek", 2)):
+        _add_comprehensive_rank_snapshot(
+            db,
+            project_id=project.id,
+            run_id=run.id,
+            brand_id=target.id,
+            comprehensive_rank=rank,
+            platform_code=scope,
+            snapshot_at=snap_at,
+        )
+    db.commit()
+    return {
+        "project_id": project.id,
+        "run_id": run.id,
+        "target_brand_id": target.id,
+        "competitor_a_id": comp_a.id,
+        "competitor_b_id": comp_b.id,
+    }
 
 
 def test_project_trends_brand_comprehensive_rank_default_scope_rejected(
@@ -1955,10 +2138,10 @@ def test_project_trends_brand_comprehensive_rank_requires_brand(
     assert response.json()["code"] == 40067
 
 
-def test_project_trends_brand_comprehensive_rank_rejects_platform_code(
+def test_project_trends_brand_comprehensive_rank_rejects_both_platform_filters(
     client, session_factory
 ):
-    """brand_comprehensive_rank 不支持 platform_code，返回 40068。"""
+    """brand_comprehensive_rank 同时传 platform_code 与 platform_codes 返回 40065。"""
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",))
         project_id = seeded["project_id"]
@@ -1972,22 +2155,78 @@ def test_project_trends_brand_comprehensive_rank_rejects_platform_code(
             "brand_id": target_id,
             "platform_scope": "overall",
             "platform_code": "qwen",
+            "platform_codes": ["qwen"],
         },
     )
-    assert response.json()["code"] == 40068
+    assert response.json()["code"] == 40065
 
 
-def test_project_trends_brand_comprehensive_rank_rejects_platform_codes(
+def test_project_trends_brand_comprehensive_rank_single_platform_isolated(
     client, session_factory
 ):
-    """brand_comprehensive_rank 不支持 platform_codes 列表，返回 40068。"""
+    """platform_code=a 只读取 a 的单平台快照，不混入整体或 b 的快照，且不再返回 40068。"""
     with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen",))
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
         project_id = seeded["project_id"]
+        run_id = seeded["run_id"]
         target_id = seeded["target_brand_id"]
+        _add_comprehensive_rank_snapshot(
+            db, project_id=project_id, run_id=run_id, brand_id=target_id,
+            comprehensive_rank=3, platform_code=None,
+        )
+        _add_comprehensive_rank_snapshot(
+            db, project_id=project_id, run_id=run_id, brand_id=target_id,
+            comprehensive_rank=1, platform_code="qwen",
+        )
+        _add_comprehensive_rank_snapshot(
+            db, project_id=project_id, run_id=run_id, brand_id=target_id,
+            comprehensive_rank=2, platform_code="deepseek",
+        )
         db.commit()
 
-    response = client.get(
+    body = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_comprehensive_rank",
+            "brand_id": target_id,
+            "platform_scope": "overall",
+            "platform_code": "qwen",
+        },
+    ).json()
+    assert body["code"] == 0
+    items = body["data"]["items"]
+    assert len(items) == 1
+    item = items[0]
+    assert item["platform_code"] == "qwen"
+    assert item["metric_value"] == "1.000000"
+    assert item["platform_scope"] == "overall"
+
+
+def test_project_trends_brand_comprehensive_rank_platform_codes_single_equivalent(
+    client, session_factory
+):
+    """platform_codes=[a] 归一化后等价于 platform_code=a，复用单平台快照而非实时聚合。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        project_id = seeded["project_id"]
+        run_id = seeded["run_id"]
+        target_id = seeded["target_brand_id"]
+        _add_comprehensive_rank_snapshot(
+            db, project_id=project_id, run_id=run_id, brand_id=target_id,
+            comprehensive_rank=1, platform_code="qwen",
+        )
+        db.commit()
+
+    single = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_comprehensive_rank",
+            "brand_id": target_id,
+            "platform_scope": "overall",
+            "platform_code": "qwen",
+        },
+    ).json()["data"]["items"]
+    codes = client.get(
         f"/api/geo-monitoring/projects/{project_id}/trends",
         params={
             "metric_code": "brand_comprehensive_rank",
@@ -1995,8 +2234,9 @@ def test_project_trends_brand_comprehensive_rank_rejects_platform_codes(
             "platform_scope": "overall",
             "platform_codes": ["qwen"],
         },
-    )
-    assert response.json()["code"] == 40068
+    ).json()["data"]["items"]
+    assert single == codes
+    assert codes[0]["platform_code"] == "qwen"
 
 
 def test_project_trends_brand_comprehensive_rank_reads_ordinal_directly(
@@ -2141,3 +2381,265 @@ def test_project_trends_brand_comprehensive_rank_cross_run_comparability(
     # 仍保留原始 metric_value / rank_score，未被清空。
     assert by_run[run1_id]["metric_value"] == "2.000000"
     assert by_run[run1_id]["rank_score"] == "0.327500"
+
+
+def _trends(client, project_id, target_id, **extra):
+    params = {
+        "metric_code": "brand_comprehensive_rank",
+        "brand_id": target_id,
+        "platform_scope": "overall",
+    }
+    params.update(extra)
+    return client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends", params=params
+    ).json()["data"]["items"]
+
+
+def test_project_trends_brand_comprehensive_rank_multi_platform_not_average(
+    client, session_factory
+):
+    """[a,b] 在所选平台 Anser 全集上实时重排，结果不等于 a、b 单平台名次的算术平均。"""
+    with session_factory() as db:
+        seeded = _seed_comprehensive_rank_multi_platform_run(db)
+        project_id = seeded["project_id"]
+        target_id = seeded["target_brand_id"]
+
+    single_qwen = _trends(client, project_id, target_id, platform_code="qwen")
+    single_deepseek = _trends(client, project_id, target_id, platform_code="deepseek")
+    combo = _trends(
+        client, project_id, target_id, platform_codes=["qwen", "deepseek"]
+    )
+
+    assert len(single_qwen) == 1 and len(single_deepseek) == 1 and len(combo) == 1
+    qwen_rank = float(single_qwen[0]["metric_value"])
+    deepseek_rank = float(single_deepseek[0]["metric_value"])
+    combo_rank = float(combo[0]["metric_value"])
+    # 单平台名次 1 与 2，平均 1.5；组合重排为整数 1，二者不等。
+    assert qwen_rank == 1.0
+    assert deepseek_rank == 2.0
+    assert combo_rank != (qwen_rank + deepseek_rank) / 2
+    assert combo_rank == 1.0
+    # 组合结果不属于任一单平台，platform_code 为 null
+    assert combo[0]["platform_code"] is None
+    assert combo[0]["platform_scope"] == "overall"
+
+
+def test_project_trends_brand_comprehensive_rank_multi_platform_order_invariant(
+    client, session_factory
+):
+    """[a,b] 与 [b,a,a] 去重归一化后返回相同结果。"""
+    with session_factory() as db:
+        seeded = _seed_comprehensive_rank_multi_platform_run(db)
+        project_id = seeded["project_id"]
+        target_id = seeded["target_brand_id"]
+
+    ab = _trends(client, project_id, target_id, platform_codes=["qwen", "deepseek"])
+    baa = _trends(client, project_id, target_id, platform_codes=["deepseek", "qwen", "qwen"])
+    assert ab == baa
+
+
+def test_project_trends_brand_comprehensive_rank_multi_platform_readonly(
+    client, session_factory
+):
+    """多平台组合实时查询只读：请求前后快照表行数与内容不变。"""
+    from app.geo_monitoring.services.analysis import MetricSnapshot
+    from sqlalchemy import func
+
+    with session_factory() as db:
+        seeded = _seed_comprehensive_rank_multi_platform_run(db)
+        project_id = seeded["project_id"]
+        target_id = seeded["target_brand_id"]
+
+    def _snapshot_fingerprint(s):
+        rows = s.execute(
+            select(
+                MetricSnapshot.id,
+                MetricSnapshot.platform_code,
+                MetricSnapshot.brand_id,
+                MetricSnapshot.metric_value,
+                MetricSnapshot.is_deleted,
+                MetricSnapshot.metric_json,
+            ).where(
+                MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                MetricSnapshot.run_id == seeded["run_id"],
+            ).order_by(MetricSnapshot.id)
+        ).all()
+        return tuple(
+            (r.id, r.platform_code, r.brand_id, str(r.metric_value), r.is_deleted)
+            for r in rows
+        )
+
+    with session_factory() as db:
+        before = _snapshot_fingerprint(db)
+
+    # 触发多次实时组合查询
+    _trends(client, project_id, target_id, platform_codes=["qwen", "deepseek"])
+    _trends(
+        client, project_id, target_id, platform_codes=["qwen", "deepseek", "qwen"]
+    )
+
+    with session_factory() as db:
+        after = _snapshot_fingerprint(db)
+    assert before == after
+
+
+def test_project_trends_brand_comprehensive_rank_multi_platform_uses_historical_decay_factor(
+    client, session_factory, monkeypatch
+):
+    """历史组合重算使用 Run 整体快照的 decay_factor；修改当前 settings 不改变历史组合结果。"""
+    with session_factory() as db:
+        seeded = _seed_comprehensive_rank_multi_platform_run(db)
+        project_id = seeded["project_id"]
+        target_id = seeded["target_brand_id"]
+
+    base = _trends(client, project_id, target_id, platform_codes=["qwen", "deepseek"])
+    assert len(base) == 1
+    base_rank_score = base[0]["rank_score"]
+
+    # 把当前 settings 衰减因子改成与快照(0.65)不同的 0.9；正确实现应仍读快照 decay，rank_score 不变。
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "RANK_COMPETITIVENESS_DECAY_FACTOR", Decimal("0.9"))
+    after = _trends(client, project_id, target_id, platform_codes=["qwen", "deepseek"])
+    assert after[0]["rank_score"] == base_rank_score
+    # rank_value_sum=1+decay；若误用 settings 0.9，rank_score 会从 0.825000 变 0.950000。
+    assert after[0]["rank_score"] != "0.950000"
+
+
+def test_project_trends_brand_comprehensive_rank_multi_platform_null_when_no_valid_answer(
+    client, session_factory
+):
+    """所选组合无有效 Anser 时返回 null 指标点，不回退整体名次。"""
+    from app.geo_monitoring.models import (
+        AIPlatform,
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+    )
+
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="组合空值测试", status="active", official_domain="example.com"
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id, brand_name="目标品牌", brand_type="target", status="active"
+        )
+        db.add(target)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="空值集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id, prompt_code="a1", prompt_text="哪个品牌更好？"
+        )
+        db.add(prompt)
+        db.flush()
+        run = MonitorRun(
+            run_no="RUN-COMPR-NULL",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen", "deepseek"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=0,
+            valid_answer_count=0,
+            collection_source="molizhishu",
+        )
+        db.add(run)
+        db.flush()
+        # 两个平台都没有有效 Anser（task failed）
+        _add_ranked_answer(
+            db, run_id=run.id, prompt_id=prompt.id, platform_code="qwen", rankings=[], valid=False
+        )
+        _add_ranked_answer(
+            db, run_id=run.id, prompt_id=prompt.id, platform_code="deepseek", rankings=[], valid=False
+        )
+        # 整体快照存在（候选点），但组合内无有效 Anser
+        _add_comprehensive_rank_snapshot(
+            db,
+            project_id=project.id,
+            run_id=run.id,
+            brand_id=target.id,
+            comprehensive_rank=1,
+            platform_code=None,
+        )
+        db.commit()
+        project_id = project.id
+        target_id = target.id
+
+    items = _trends(client, project_id, target_id, platform_codes=["qwen", "deepseek"])
+    assert len(items) == 1
+    item = items[0]
+    assert item["metric_value"] is None
+    assert item["rank_score"] is None
+    assert item["cohort_size"] == 0
+    assert item["is_comparable"] is False
+
+
+def test_project_trends_brand_comprehensive_rank_multi_platform_partial_coverage_not_comparable(
+    client, session_factory
+):
+    """只有部分所选平台有有效 Anser 时按实际数据计算，但该点 is_comparable=false。"""
+    with session_factory() as db:
+        seeded = _seed_comprehensive_rank_multi_platform_run(db, deepseek_valid=False)
+        project_id = seeded["project_id"]
+        target_id = seeded["target_brand_id"]
+
+    # qwen 有效、deepseek 无效：组合仍按 qwen 实际数据重算出 rank，但未覆盖全部请求平台
+    items = _trends(client, project_id, target_id, platform_codes=["qwen", "deepseek"])
+    assert len(items) == 1
+    item = items[0]
+    assert item["metric_value"] is not None  # 按 qwen 实际数据计算
+    assert item["rank_score"] is not None
+    assert item["is_comparable"] is False  # 仅覆盖 qwen，未覆盖 deepseek
+
+    # 对照：仅 qwen 单平台快照查询不受影响（走快照路径，不在本测试的可比性口径内）
+    qwen_only = _trends(client, project_id, target_id, platform_code="qwen")
+    assert len(qwen_only) == 1
+
+
+def test_project_trends_brand_comprehensive_rank_multi_platform_invalid_decay_factor_returns_null(client, session_factory):
+    """历史整体快照 decay_factor 为 NaN/Infinity 等非法值时，组合点返回 null 且 is_comparable=false，不 500。"""
+    from app.geo_monitoring.services.analysis import MetricSnapshot
+
+    with session_factory() as db:
+        seeded = _seed_comprehensive_rank_multi_platform_run(db)
+        project_id = seeded["project_id"]
+        target_id = seeded["target_brand_id"]
+        # 把整体快照的 decay_factor 改成非法的 "NaN"
+        row = db.execute(
+            select(MetricSnapshot).where(
+                MetricSnapshot.run_id == seeded["run_id"],
+                MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                MetricSnapshot.brand_id == target_id,
+                MetricSnapshot.platform_code.is_(None),
+            )
+        ).scalar_one()
+        metric_json = dict(row.metric_json or {})
+        metric_json["decay_factor"] = "NaN"
+        row.metric_json = metric_json
+        db.commit()
+
+    body = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_comprehensive_rank",
+            "brand_id": target_id,
+            "platform_scope": "overall",
+            "platform_codes": ["qwen", "deepseek"],
+        },
+    )
+    assert body.status_code == 200
+    data = body.json()["data"]
+    item = data["items"][0]
+    assert item["metric_value"] is None
+    assert item["is_comparable"] is False

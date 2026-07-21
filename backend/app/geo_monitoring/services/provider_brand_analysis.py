@@ -397,6 +397,7 @@ def aggregate_all_observed_brand_rankings(
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
+    decay_factor: Decimal | None = None,
 ) -> list[ComprehensiveBrandRank]:
     """两类去重直方图聚合全部 Provider 品牌，返回排序后的 ComprehensiveBrandRank 列表。
 
@@ -406,7 +407,15 @@ def aggregate_all_observed_brand_rankings(
     - 直方图查询复用同一 ``_base_conditions``，observation_count 同样只在有效回答上统计。
     - 配置品牌种子来自 project brand config，确保未观察的 target/competitor 也有零分桶。
     - 指数排名价值由 Task 1 的 Python Decimal 函数计算，SQL 仅产出直方图。
+    - ``decay_factor`` 不显式传入时继续使用当前 ``settings.RANK_COMPETITIVENESS_DECAY_FACTOR``，
+      保持实时分析与历史回填口径不变；多平台历史趋势重算历史 Run 时由调用方从该 Run
+      整体快照 ``metric_json.decay_factor`` 显式传入，避免历史结果随当前配置漂移。
     """
+    resolved_decay_factor = (
+        decay_factor
+        if decay_factor is not None
+        else settings.RANK_COMPETITIVENESS_DECAY_FACTOR
+    )
     base = _base_conditions(
         run_id=run_id,
         platform_codes=platform_codes,
@@ -430,7 +439,7 @@ def aggregate_all_observed_brand_rankings(
         tuple(configured_hists) + tuple(unknown_hists),
         valid_answer_count=valid_answer_count,
         configured_brands=configured_brands,
-        decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
+        decay_factor=resolved_decay_factor,
     )
 
     # brand_key / provider_brand_name 富化：Task 1 对配置品牌强制使用 profile.brand_name
