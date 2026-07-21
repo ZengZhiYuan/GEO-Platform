@@ -143,7 +143,7 @@ comprehensive_rank       integer/null
 配置品牌（target + competitor）在不同 Run / Answer 中可能被观测到多个不同的 provider 别名（`normalized_brand_name`），但都映射到同一个 `brand_id`。本变更统一了 `brand_key` 的解析口径，使其与「品牌」语义一致而非「字符串」语义：
 
 - `GET /projects/{project_id}/provider-brand-rankings` 的 `brand_key` 过滤：配置品牌命中条件为「canonical `Brand.brand_name` 归一化后等于 `brand_key`」**或**「任一 observed alias 等于 `brand_key`」；未知品牌仍按精确 `normalized_brand_name` 匹配。响应中的 `brand_key` 仍为单值（确定性主别名，输出稳定性不变），仅 **过滤逻辑** 放宽。
-- `GET /projects/{project_id}/provider-brand-rankings/trends`：`brand_key` 先解析到配置品牌 `brand_id`，再按 `brand_id` 过滤趋势序列，因此任一别名查询都返回该品牌的**完整 Run 序列**（不再漏掉用其它别名观测到的 Run）。由于该表唯一键是 `(answer_id, normalized_brand_name)` 而非 `(answer_id, brand_id)`，配置品牌在同一 Answer 下可能出现多条别名行，趋势按 `(answer_id, brand_id)` 去重取 `MIN(effective_rank)`（与 Task 2 直方图同口径），避免重复计数。未知品牌仍按精确名匹配（单一身份，唯一键已保证不重复）。
+- `GET /projects/{project_id}/provider-brand-rankings/trends`：作为 Provider 原始排名诊断接口，`brand_key` 先解析到配置品牌 `brand_id`，再按 `brand_id` 过滤 Run 级诊断序列，因此任一别名查询都返回该品牌的**完整 Run 序列**（不再漏掉用其它别名观测到的 Run）。由于该表唯一键是 `(answer_id, normalized_brand_name)` 而非 `(answer_id, brand_id)`，配置品牌在同一 Answer 下可能出现多条别名行，诊断序列按 `(answer_id, brand_id)` 去重取 `MIN(effective_rank)`（与 Task 2 直方图同口径），避免重复计数。未知品牌仍按精确名匹配（单一身份，唯一键已保证不重复）。
 
 > 这一修正是审核阶段发现的口径问题，不新增字段、不改响应结构，仅让 `brand_key` 的行为对配置品牌「按品牌」而非「按字符串」生效。
 
@@ -188,7 +188,7 @@ is_comparable          boolean（与同品牌基线的元数据四元组比对�
 
 `is_comparable` 基线为「该品牌在过滤条件下的全局最新快照」的 `(prompt_set_version, decay_factor, ranking_scope, calculation_version)`；任一字段偏离基线时该点 `is_comparable=false`，但 `metric_value` / `rank_score` 等保留原值（不清空、不静默补零）。趋势直接读取预计算 `metric_value`（序数，量化到 6 位对齐 `Numeric(18,6)` 列精度），**不执行分子分母聚合**。
 
-历史无快照的日期不返回趋势点；上线后由回填脚本补齐历史快照。
+历史无快照的日期不返回趋势点；上线后由回填脚本补齐历史快照。回填快照的 `snapshot_at` 使用 Run 的历史完成时间（优先 `completed_at`，其次 `finished_at`），避免按回填执行日期聚集；趋势接口仍沿用既有同品牌同日去重口径。
 
 ### 不增加 `comprehensive_rank` 的现有 `average_rank` 场景
 
@@ -196,7 +196,7 @@ is_comparable          boolean（与同品牌基线的元数据四元组比对�
 
 - 行业 Benchmark 的平均排名参考值；
 - `conversation-questions` 的目标品牌单问题/单平台平均排名；
-- `/provider-brand-rankings/trends` 的单品牌 Run 序列。
+- `/provider-brand-rankings/trends` 的单品牌 Provider 原始排名诊断序列。
 
 配置品牌综合排名趋势统一走上述 `GET /trends?metric_code=brand_comprehensive_rank`。
 

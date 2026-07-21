@@ -19,6 +19,7 @@ import argparse
 import json
 import sys
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ from sqlalchemy import select  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
 from app.core.database import SessionLocal  # noqa: E402
+from app.core.timezone import to_store  # noqa: E402
 from app.geo_monitoring.agents.nodes import (  # noqa: E402
     _upsert_run_comprehensive_rank_snapshots,
 )
@@ -131,6 +133,12 @@ def _load_target_and_competitors(
     return target, competitors
 
 
+def _snapshot_at_for_backfill(run: MonitorRun) -> datetime:
+    """历史回填按 Run 的真实完成时间写快照，避免按回填当天折叠趋势点。"""
+    raw = run.completed_at or run.finished_at or run.updated_at or run.created_at
+    return to_store(raw)
+
+
 def backfill_brand_comprehensive_ranks(
     db: Session,
     *,
@@ -207,6 +215,7 @@ def backfill_brand_comprehensive_ranks(
                 run=run,
                 target_brand_id=target.id,
                 competitor_brand_ids=[c.id for c in competitors],
+                snapshot_at=_snapshot_at_for_backfill(run),
             )
         except Exception:
             db.rollback()

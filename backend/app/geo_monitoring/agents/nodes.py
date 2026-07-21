@@ -1407,6 +1407,7 @@ def _upsert_run_comprehensive_rank_snapshots(
     run: MonitorRun,
     target_brand_id: int,
     competitor_brand_ids: list[int],
+    snapshot_at: datetime | None = None,
 ) -> None:
     # 仅 molizhishu 采集写 all_observed 快照；official / aidso 不写。
     if run.collection_source != "molizhishu":
@@ -1422,7 +1423,7 @@ def _upsert_run_comprehensive_rank_snapshots(
         brand_type_by_id[competitor_id] = "competitor"
     active_brand_ids = set(brand_type_by_id)
 
-    now = _store_now()
+    now = snapshot_at or _store_now()
     metric_code = "brand_comprehensive_rank"
 
     # 软删除同 Run 下不再属于 target/competitor 的活动快照（如竞品被降级为 candidate）

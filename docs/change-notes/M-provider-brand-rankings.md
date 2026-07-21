@@ -96,7 +96,7 @@ effective_rank =
   - 项字段：`brand_id`（可空）、`provider_brand_name`、`brand_key`（标准化名）、`is_configured`、`is_target`、`average_rank`、`top1_rate` / `top3_rate` / `top10_rate`、`observation_count`。
   - 过滤：`run_id`（默认取最近模力指数运行）、`platform_codes`、`start_at` / `end_at`、`brand_key`（标准化键精确）、`keyword`（provider 品牌名模糊）；`page` / `page_size` 分页，禁止无限制返回。
   - 响应含 `rank_source`（`molizhishu` / `local`）；非 molizhishu 运行返回空列表 + `rank_source=local`。
-- `GET /api/geo-monitoring/projects/{project_id}/provider-brand-rankings/trends`：按 Run 聚合指定 `brand_key` 的平均排名；每个 Run 的 `average_rank` 直接取原始 `effective_rank`，支持 `platform_codes` / 时间范围过滤。
+- `GET /api/geo-monitoring/projects/{project_id}/provider-brand-rankings/trends`：Provider 原始排名诊断接口，按 Run 聚合指定 `brand_key` 的平均排名；每个 Run 的 `average_rank` 直接取原始 `effective_rank`，支持 `platform_codes` / 时间范围过滤。业务指标趋势（含综合排名）统一使用 `/projects/{project_id}/trends`。
   - 入参：`brand_key`（必填）、`run_id`（可选，按该 run 的 `prompt_set_version` 锚定趋势；缺省取最新模力指数运行）、`platform_codes`、`start_at` / `end_at`。
   - 响应：`brand_key`、`rank_source`、`prompt_set_version`（采用的版本）、`series[]`（`run_id` / `run_no` / `average_rank` / `observation_count`，仅含该版本且该品牌有观测的模力指数 run）。
   - 缺省 run 与榜单一致，均限定 `collection_source=molizhishu`：项目最新 Run 为官方采集时不会误判 `rank_source=local` 与空序列。

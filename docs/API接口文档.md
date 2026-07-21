@@ -1,7 +1,7 @@
 # AI 应用监测 API 接口文档
 
 > 文档依据当前后端源码整理（`backend/app/api/router.py`、`backend/app/main.py`、`backend/app/geo_monitoring/api/`）。  
-> 更新日期：2026-07-17
+> 更新日期：2026-07-21
 > 在线 OpenAPI：`http://127.0.0.1:8000/docs`
 > 原型页面按钮与调用顺序见：`docs/原型功能_API映射整合精简版.md`
 
@@ -422,7 +422,7 @@
 | `reasoning_content` | string/null | 完整推理内容（模力指数 `data.reasoningProcess.content`，**不截断**），仅 `AnswerDetailRead` 返回；可空 |
 | `search_keywords` | string[] | 搜索关键词列表；从 `raw_response_json` 安全提取，无则为 `[]`；模力指数采集读取 `result.data.recommendedQuestions`（仅字符串或对象的 `question`/`title` 字段） |
 | `raw_response_safe` | object/null | 白名单原始响应安全子集。官方/Aidso：含 `model`/`usage`/`choices.finish_reason`/`output.search_info`/Aidso 思考与搜索词等。模力指数额外含 `status`、`answerContent`（截断）、`citationList[]`（title/url/site/icon 仅字符串）、`referenceList[]`（title/url/site/summary）、`reasoningProcess.content`（截断）、`recommendedQuestions`（仅安全字符串）、`sentiment`（标量）、`pageScreenshot`、`amount`。不含 token/proxy/debug 等内部字段 |
-| `citations[]` | array | 引用列表（`citation_no`、`title`、`url`、`domain`、`source_type`、`quoted_text`、`site_name`、`icon_url`）；模力指数仅将 `citationList` 写入结构化引用，`referenceList` 仅保留在原始响应安全子集/原始响应中，不再回退生成引用行；模力指数 `citation_no` 优先使用上游正整数 `index`，不保证连续 |
+| `citations[]` | array | 引用/参考资料列表（`citation_no`、`title`、`url`、`domain`、`source_type`、`source_type_name`、`quoted_text`、`site_name`、`icon_url`、`is_citation`）；模力指数以 `referenceList` 为基底落库，`citationList.index` 命中的行标记 `is_citation=true`，其余参考资料为 `false`；非模力指数 adapter 默认为 `true`；模力指数 `citation_no` 优先使用上游正整数 `index`，不保证连续 |
 | `brand_results[]` | array | 品牌识别（`brand_id`、`is_mentioned`、`mention_count`、`first_position`、`sentiment`、`context_json`）；同一品牌内重叠命中按最长区间去重后计数，`matched_terms` 仍保留命中过的词；模力指数 provider 品牌排名结构化存储在 `geo_answer_provider_brand_ranking`，不再把本地字符位置当第三方排名 |
 
 `raw_response_safe` 对象字段（按白名单从上游原始响应提取；无可展示字段时为 `null`）：
@@ -2740,8 +2740,8 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs" \
 | `subTaskId` | string | 是 | 模力指数子任务 ID |
 | `status` | string | 是 | 子任务状态；`completed` 时写入答案 |
 | `answerContent` | string | 条件 | `status=completed` 时必填 |
-| `citationList` | array | 否 | 引用列表，归一化规则与轮询一致 |
-| `referenceList` | array | 否 | 原始响应证据列表；不再回退生成结构化引用 |
+| `citationList` | array | 否 | 正文引用索引列表，归一化规则与轮询一致；用于把 `referenceList` 中同 `index` 的行标记为 `is_citation=true` |
+| `referenceList` | array | 否 | 原始响应证据列表；模力指数结构化引用以该列表为基底入库，未被 `citationList.index` 命中的行为 `is_citation=false` |
 | `errorMessage` | string | 否 | 失败/停止时错误说明 |
 
 也支持外层信封 `{ success, code, data: { ... } }`，系统从 `data` 提取上述字段。
@@ -2787,7 +2787,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs" \
 curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/provider-callbacks/molizhishu" \
   -H "Content-Type: application/json" \
   -H "X-Callback-Token: <your-callback-token>" \
-  -d '{"taskId":"task-mlz-1","subTaskId":"sub-1","status":"completed","answerContent":"推荐目标品牌。","citationList":[{"url":"https://example.com","title":"示例","snippet":"摘要"}]}'
+  -d '{"taskId":"task-mlz-1","subTaskId":"sub-1","status":"completed","answerContent":"推荐目标品牌。","referenceList":[{"index":1,"url":"https://example.com","title":"示例","siteName":"示例站点"}],"citationList":[{"index":1}]}'
 ```
 
 ---
@@ -3322,6 +3322,10 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard" \
 | `valid_answer_count` | 有效回答数 |
 | `brand_mention_count` | 提及对话数 |
 | `average_rank` | 平均提及排名；优先从竞品分析聚合，时间筛选时按答案重算 |
+| `rank_score` | 排名竞争力得分；指数排名价值 `p ** (rank - 1)` 按有效回答数归一，decimal 字符串；无有效回答为 `null` |
+| `rank_observation_count` | 获得有效排名的回答数 |
+| `rank_coverage_rate` | 排名覆盖率，`rank_observation_count / valid_answer_count`；无有效回答为 `null` |
+| `comprehensive_rank` | 目标品牌综合排名；模力指数 Run 使用全局品牌池名次，非模力指数/历史数据按配置品牌集合口径，可空 |
 | `share_of_voice` | SOV；优先从竞品分析聚合，时间筛选时按答案重算 |
 | `brand_mention_total_count` | 品牌提及次数汇总（`mention_count` 求和） |
 | `positive_rate` / `neutral_rate` / `negative_rate` | 目标品牌提及对话的情感率；无对应情感对话时为 `null` |
@@ -3338,7 +3342,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard" \
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `boards` | object | 竞品榜单预览，含 `mention_rate`、`average_rank`、`mention_count` 三个数组；各数组元素字段同 [18.1](#181-竞品分析页面级聚合) 的 `boards.*[]` |
+| `boards` | object | 竞品榜单预览，含 `mention_rate`、`average_rank`、`rank_competitiveness`、`mention_count` 四个数组；各数组元素字段同 [18.1](#181-竞品分析页面级聚合) 的 `boards.*[]` |
 
 `source_preview` 对象字段：
 
@@ -3380,7 +3384,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard/overview"
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `metric_code` | string | **是** | 指标编码。平台级目标品牌可见度**推荐**使用 `brand_visibility`（分析写入的 canonical 编码）。**兼容别名：** 未传品牌维度（`brand_id`/`brand_ids`）时，`brand_mention_rate` 自动映射为 `brand_visibility` 查询平台级快照；传品牌维度时 `brand_mention_rate` 表示品牌维度提及率，不做别名转换。其它平台级编码含 `brand_top1_mention_rate`、`brand_top3_mention_rate`、`brand_top10_mention_rate`、`average_mention_rank`、`share_of_voice`、`brand_mention_total_count`、`positive_rate`、`neutral_rate`、`negative_rate` 等 |
+| `metric_code` | string | **是** | 指标编码。平台级目标品牌可见度**推荐**使用 `brand_visibility`（分析写入的 canonical 编码）。**兼容别名：** 未传品牌维度（`brand_id`/`brand_ids`）时，`brand_mention_rate` 自动映射为 `brand_visibility` 查询平台级快照；传品牌维度时 `brand_mention_rate` 表示品牌维度提及率，不做别名转换。其它平台级编码含 `brand_top1_mention_rate`、`brand_top3_mention_rate`、`brand_top10_mention_rate`、`average_mention_rank`、`share_of_voice`、`brand_mention_total_count`、`brand_rank_score`、`brand_comprehensive_rank`、`positive_rate`、`neutral_rate`、`negative_rate` 等 |
 | `platform_scope` | string | 否 | 平台聚合范围，默认 `per_platform`。`per_platform`：按平台维度返回各自快照，`platform_code` 仍可作为单平台过滤字段（沿用历史行为）。`overall`：聚合平台为一条整体趋势序列，按 `run_id + metric_code + brand_id + prompt_set_version` 分组（SQL `GROUP BY` 下推），此时 `platform_code` 出参为 `null`，且**不能再传 `platform_code` 过滤**（同传返回 `40061`） |
 | `platform_code` | string | 否 | 平台编码；仅 `platform_scope=per_platform` 时生效，作为单平台过滤字段 |
 | `platform_codes` | string[] | 否 | 平台编码多选；仅 `platform_scope=overall` 时生效，用于部分平台跨平台加权聚合；与 `platform_code` 互斥，同传返回 `40065`。`per_platform` 下单独传入时忽略 |
@@ -3394,8 +3398,10 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard/overview"
 **`platform_scope=overall` 聚合口径：**
 
 - 比率类指标（如 `brand_visibility`、`brand_top1/3/10_mention_rate`、`positive/neutral/negative_rate`）：`metric_value = sum(numerator) / sum(denominator)`，按分子/分母加权重新计算，**不是各平台 `metric_value` 的简单平均**；分母求和为 0 时 `metric_value` 返回 `null`。
+- `brand_rank_score` 为排名竞争力得分，`overall` 下按 `sum(rank_value_sum) / sum(denominator)` 池化；不同快照 `decay_factor` 不一致时按错误处理返回 `40064`，避免混算。
 - 计数类指标（`brand_mention_total_count`）：`metric_value = sum(numerator)`，确定性求和。
 - 标量指标（`average_mention_rank`、`share_of_voice`）：缺少 `numerator/denominator` 且无明确聚合口径，整体聚合暂不支持，返回 `40064`。
+- `brand_comprehensive_rank` 是 Run 级预计算序数排名，只支持 `platform_scope=overall`，必须传 `brand_id` 或 `brand_ids`，且禁止 `platform_code` / `platform_codes`；趋势直接读取 `metric_value`，不做跨平台求和、平均或池化。
 - 完整率 `completeness_rate` 按 `denominator` 加权平均（无 `denominator` 时退化为简单平均）；`snapshot_at` 取同一 `run_id + prompt_set_version` 内的最大快照时间，同 run 多品牌 overall 序列时间戳一致。聚合与分页在数据库完成。
 - 趋势查询统一排除 `prompt_id` 非空的问题级快照，仅返回 run 级指标序列。
 - `platform_scope=per_platform` + `platform_code` + 品牌维度（`brand_id` / `brand_ids`）时，同一品牌、同一日历日若存在多次 run 快照，仅保留 `snapshot_at` 最新的一条；若时间相同则保留 `id` 最大的一条，避免前端日粒度图表重复点。
@@ -3414,6 +3420,12 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard/overview"
 | `snapshot_at` | 快照时间；`overall` 下取同一分组内的最大快照时间 |
 | `completeness_rate` | 完整率；`overall` 下为加权平均值 |
 | `platform_scope` | **仅 `overall` 模式返回**，固定为 `"overall"`，帮助前端区分整体聚合序列；`per_platform` 模式不输出该字段以保持旧客户端兼容 |
+| `rank_score` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，产生该综合排名时的排名竞争力得分 |
+| `cohort_size` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，参与该次排名的品牌身份总数 |
+| `ranking_scope` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，当前为 `all_observed` |
+| `decay_factor` | **仅排名相关指标可能返回**，计算排名竞争力时使用的指数衰减因子 |
+| `calculation_version` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，当前为 `1` |
+| `is_comparable` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，与同品牌最新快照的 `prompt_set_version`、`decay_factor`、`ranking_scope`、`calculation_version` 是否一致 |
 
 > 兼容性：不传 `platform_scope` / `brand_ids` 时，响应结构、字段与分页与历史完全一致；扁平 `items[]` 始终保留，多品牌返回时每条 item 均带正确 `brand_id`，旧客户端依赖的 `items/total/page/page_size` 不受影响。
 
@@ -3450,9 +3462,15 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
 curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
   --data-urlencode "metric_code=brand_mention_rate" \
   --data-urlencode "brand_id=2"
+
+# 品牌综合排名趋势（Run 级序数，只支持 overall，需品牌维度，禁止平台过滤）
+curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
+  --data-urlencode "metric_code=brand_comprehensive_rank" \
+  --data-urlencode "platform_scope=overall" \
+  --data-urlencode "brand_id=2"
 ```
 
-**错误码：** 项目不存在/未启用 `40400`/`40001`；`platform_scope=overall` 与 `platform_code` 同传 `40061`；`brand_id` 与 `brand_ids` 同传 `40062`；`brand_ids` 存在不属于当前项目的品牌 `40063`；`overall` 不支持标量指标聚合 `40064`；`platform_code` 与 `platform_codes` 同传 `40065`；`platform_scope` 取值非法 `422`。
+**错误码：** 项目不存在/未启用 `40400`/`40001`；`platform_scope=overall` 与 `platform_code` 同传 `40061`；`brand_id` 与 `brand_ids` 同传 `40062`；`brand_ids` 存在不属于当前项目的品牌 `40063`；`overall` 不支持标量指标聚合或排名快照 `decay_factor` 不一致 `40064`；`platform_code` 与 `platform_codes` 同传 `40065`；`brand_comprehensive_rank` 未使用 `platform_scope=overall` 返回 `40066`；`brand_comprehensive_rank` 未指定 `brand_id`/`brand_ids` 返回 `40067`；`brand_comprehensive_rank` 传入 `platform_code`/`platform_codes` 返回 `40068`；`platform_scope` 取值非法 `422`。
 
 ---
 
@@ -3555,7 +3573,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 | `reasoning_text` | 展示文本；存在 `geo_answer_reasoning` 记录时优先取（截断），否则从 `raw_response_json` 安全提取；无则为 `null` |
 | `reasoning_summary` | 推理摘要；无则为 `null`。列表接口**不返回**完整 `reasoning_content` |
 | `search_keywords` | 从 `raw_response_json` 安全提取；无则为 `[]` |
-| `citations` | 引用列表（结构同 `CitationRead`，含 `site_name`、`icon_url`） |
+| `citations` | 引用/参考资料列表（结构同 `CitationRead`，含 `site_name`、`icon_url`、`source_type_name`、`is_citation`）；`is_citation=true` 表示正文引用，`false` 表示仅参考资料 |
 | `brand_results` | 已提及品牌结果，含 `brand_name` 及回答内排名字段 |
 
 `brand_results[]` 额外字段：
@@ -3693,7 +3711,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 - `kpi.citation_rate` 为有效回答中含有效引用的占比（与趋势 `citation_rate` 一致）。
 - 类型分布将引用 `source_type` 映射为 `GET /source-types` 的 8 类展示字典后聚合；新 Run 会先完成域名智能分类，历史旧值按兼容映射展示。
 - 平台端矩阵按 `domain`/`source_name` 聚合；`source_name` 优先来自采集引用的 `site_name`；某平台无信源数据时 `platform_columns[].has_citation_data=false`。
-- 模力指数仅 `citationList` 进入结构化引用。仅有 `referenceList` 的回答不计入引用率、信源次数、站点数、文章数、类型分布、URL 明细和域名分类；若某 Run 没有任何 `citationList` 引用，则 `has_citation_data=false`，引用类 KPI 为零或 `null`。
+- 信源统计、类型趋势、URL 明细、报告引用列表和域名分类仅统计 `AnswerCitation.is_citation=true` 的正文引用；模力指数 `referenceList` 中未被 `citationList.index` 命中的参考资料仍在答案详情返回，但不参与引用率、信源次数、站点数、文章数、类型分布和 URL 明细；若某 Run 没有任何正文引用，则 `has_citation_data=false`，引用类 KPI 为零或 `null`。
 
 **出参 `data` 字段：**
 
@@ -3938,6 +3956,8 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/runs/101/source-urls" \
 | `platform_codes` | string[] | 否 | 平台端编码，可重复 query；仅聚合选中平台分析快照 |
 | `start_at` / `end_at` | datetime | 否 | 过滤答案采集时间（ISO8601）；传入后改按 `Answer`/`BrandResult` 重算榜单 |
 | `brand_scope` | string | 否 | `top5`（默认）或 `all`；当前仅校验并在响应中回显，未裁剪榜单 |
+| `global_rank_page` | integer | 否 | 全品牌综合排名榜页码，默认 1，≥1 |
+| `global_rank_page_size` | integer | 否 | 全品牌综合排名榜每页条数，默认 20，1–200 |
 
 **口径说明：**
 
@@ -3945,9 +3965,11 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/runs/101/source-urls" \
 - 榜单优先聚合 `PlatformAnalysis.summary_json.metrics.brand_metrics[]`；单行缺失时对该平台退化使用 `top_competitors` 与目标品牌平台指标（按平台逐行处理，避免混合快照漏算）。
 - 传入 `start_at`/`end_at` 时仅在已存在 `PlatformAnalysis` 的前提下按答案重算；未分析 run 即使带时间过滤也返回空榜；`top1_rate` 与其它 KPI 同步按过滤后答案计算，且 Top1 口径与 `compute_brand_rank_rate(max_rank=1)` 一致（按品牌出现位置排序后的相对排名，而非字符 `first_position <= 1`）。
 - `mention_count` 来自 `BrandResult.mention_count` 或分析快照；同一品牌内重叠命中已去重；`average_rank`/`share_of_voice` 无可靠值时返回 `null`。
-- 模力指数 Run 的平均排名使用 provider 结构化 `effective_rank`，缺失时不回退本地字符位置；非模力指数 Run 保持本地 `first_position` 相对排名口径。
-- `boards.average_rank` 包含目标品牌与当前项目竞品，按平均排名数值升序，空排名居后；同值再按提及率降序、`brand_id` 升序稳定排序。
-- `geo_metric_snapshot` 已支持可选 `brand_id` 维度；分析完成后写入平台级与品牌级快照。竞品历史趋势请直接调用 `GET /trends` 并传入 `brand_id`（多竞品对比可用 `brand_ids`）；本接口不再返回 `trends` 字段。
+- `average_rank` 保留“被提及时平均排名”语义；模力指数 Run 使用 provider 结构化 `effective_rank`，缺失时不回退本地字符位置；非模力指数 Run 保持本地 `first_position` 相对排名口径。
+- `rank_score` 为覆盖率校正的排名竞争力得分：每条有效回答按 `p ** (rank - 1)` 累计排名价值并除以有效回答数；默认 `p=0.65`，来自 `RANK_COMPETITIVENESS_DECAY_FACTOR`（合法范围 `0.5 < p < 1`）。
+- `boards.average_rank` 包含目标品牌与当前项目竞品，按平均排名数值升序，空排名居后；`boards.rank_competitiveness` 按 `rank_score` 降序稳定排序，`rank_score=0` 排在 `null` 之前。
+- 模力指数 Run 的综合排名使用全局品牌池（所有有效 provider 排名品牌 + 目标品牌 + 配置竞品）分配 competition ranking（1, 2, 2, 4）；配置榜只过滤展示，不重新编号。非模力指数/历史无 provider 全品牌数据时使用配置品牌集合口径。
+- `geo_metric_snapshot` 已支持可选 `brand_id` 维度；分析完成后写入平台级与品牌级快照，并为模力指数 Run 写入 `metric_code=brand_comprehensive_rank` 的整体快照。竞品历史趋势请直接调用 `GET /trends` 并传入 `brand_id`（多竞品对比可用 `brand_ids`）；本接口不再返回 `trends` 字段。
 
 **出参 `data` 字段：**
 
@@ -3958,8 +3980,10 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/runs/101/source-urls" \
 | `target_brand` | object | `{ brand_id, brand_name }` |
 | `has_analysis_data` | boolean | 是否存在可展示的分析聚合 |
 | `rank_source` | string | 排名口径：`molizhishu` 或 `local` |
-| `kpis` | object | 目标品牌 KPI：`mention_rate`、`mention_count`、`average_rank`、`top1_rate`、`share_of_voice` |
-| `boards` | object | 三个榜单：`mention_rate`、`average_rank`、`mention_count` |
+| `comprehensive_rank_scope` | string | 综合排名范围：`all_observed`（模力指数全局品牌池）或 `configured`（配置品牌集合） |
+| `kpis` | object | 目标品牌 KPI：`mention_rate`、`mention_count`、`average_rank`、`top1_rate`、`share_of_voice`、`rank_score`、`rank_observation_count`、`rank_coverage_rate`、`comprehensive_rank` |
+| `boards` | object | 四个榜单：`mention_rate`、`average_rank`、`rank_competitiveness`、`mention_count` |
+| `global_rank_competitiveness` | object | 全品牌综合排名分页榜；模力指数 Run 返回全局品牌池，非模力指数 Run 为 `items=[]` |
 
 `target_brand` 对象字段：
 
@@ -3977,6 +4001,10 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/runs/101/source-urls" \
 | `average_rank` | string/null | 目标品牌平均提及排名 |
 | `top1_rate` | string/null | 目标品牌 Top1 提及率 |
 | `share_of_voice` | string/null | 目标品牌声量份额 |
+| `rank_score` | string/null | 目标品牌排名竞争力得分，6 位小数；无有效回答为 `null` |
+| `rank_observation_count` | integer | 目标品牌有效排名观测数 |
+| `rank_coverage_rate` | string/null | 目标品牌排名覆盖率，4 位小数；无有效回答为 `null` |
+| `comprehensive_rank` | integer/null | 目标品牌综合排名；无有效回答时为 `null` |
 
 `boards` 对象字段：
 
@@ -3984,6 +4012,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/runs/101/source-urls" \
 | --- | --- | --- |
 | `mention_rate` | array | 按提及率排序的品牌榜单 |
 | `average_rank` | array | 按平均排名排序的品牌榜单 |
+| `rank_competitiveness` | array | 按排名竞争力排序的品牌榜单 |
 | `mention_count` | array | 按提及次数排序的品牌榜单 |
 
 **`boards.*[]` 字段：**
@@ -3995,7 +4024,36 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/runs/101/source-urls" \
 | `mention_count` | 提及次数 |
 | `average_rank` | 平均提及排名（decimal 字符串；未提及时 `null`） |
 | `share_of_voice` | 声量份额（decimal 字符串；无分母为 `null`） |
+| `rank_score` | 排名竞争力得分（decimal 字符串，6 位；无有效回答为 `null`） |
+| `rank_observation_count` | 有效排名观测数 |
+| `rank_coverage_rate` | 排名覆盖率（decimal 字符串，4 位；无有效回答为 `null`） |
+| `comprehensive_rank` | 综合排名；模力指数 Run 中为全局品牌池名次，非模力指数/历史数据为配置品牌集合名次 |
 | `is_target` | 是否目标品牌 |
+
+`global_rank_competitiveness` 对象字段：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `items` | array | 全品牌综合排名项，先完成全量聚合、排序和名次分配后再分页 |
+| `total` / `page` / `page_size` | integer | 分页信息 |
+| `cohort_size` | integer | 参与排名的品牌身份总数，等于 `total` |
+| `ranking_scope` | string | 固定为 `all_observed` |
+
+`global_rank_competitiveness.items[]` 字段：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `brand_id` | integer/null | 配置品牌 ID；未知 provider 品牌为 `null` |
+| `brand_name` | string | 展示品牌名 |
+| `provider_brand_name` | string/null | provider 原始品牌名；配置品牌可为空或为命中的 provider 名 |
+| `brand_key` | string | 归一化品牌键 |
+| `is_configured` | boolean | 是否已配置为目标品牌或竞品 |
+| `is_target` | boolean | 是否目标品牌 |
+| `average_rank` | string/null | 被提及时平均排名 |
+| `rank_score` | string/null | 排名竞争力得分 |
+| `rank_observation_count` | integer | 有效排名观测数 |
+| `rank_coverage_rate` | string/null | 排名覆盖率 |
+| `comprehensive_rank` | integer/null | 全局综合排名，分页后名次不重编号 |
 
 **调用示例：**
 
@@ -4050,20 +4108,26 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 | `is_configured` | boolean | 是否匹配项目品牌或启用别名 |
 | `is_target` | boolean | 是否目标品牌 |
 | `average_rank` | string/null | 原始 `effective_rank` 的平均值 |
+| `rank_score` | string/null | 排名竞争力得分，6 位小数；无有效回答为 `null` |
+| `rank_observation_count` | integer | 有效排名观测数 |
+| `rank_coverage_rate` | string/null | 排名覆盖率，4 位小数；无有效回答为 `null` |
+| `comprehensive_rank` | integer/null | 与竞品分析全品牌聚合相同口径的综合排名 |
 | `top1_rate` / `top3_rate` / `top10_rate` | string/null | TopN 占比；分母为有效回答数 |
 | `observation_count` | integer | 有效排名观测数 |
 
-**口径说明：** 品牌身份映射仅对项目品牌名与启用别名做标准化后精确匹配，不做 contains/context 模糊映射；同一回答同一标准化品牌名合并为一行；`allRankings` 完整保存，对外通过分页控制。
+**口径说明：** 榜单使用与竞品分析相同的全品牌聚合函数，并在全量排名完成后分页，第二页名次延续全量结果；TopN 比率分母为有效回答数。配置品牌身份按 `brand_id` 合并，同一回答同一配置品牌的多个 provider 别名取最小 `effective_rank`，避免重复计分；未知品牌按精确 `normalized_brand_name` 独立展示。`brand_key` 过滤对配置品牌同时匹配 canonical 品牌名和任一 observed alias，未知品牌仍按精确品牌键匹配。
 
 ---
 
-### 18.3 查询模力指数品牌排名趋势
+### 18.3 Provider 原始排名诊断接口
 
 | 项目 | 说明 |
 | --- | --- |
-| **接口名称** | 查询模力指数品牌排名趋势 |
+| **接口名称** | Provider 原始排名诊断接口 |
 | **请求方式** | `GET` |
 | **接口路径** | `/api/geo-monitoring/projects/{project_id}/provider-brand-rankings/trends` |
+
+**用途：** 诊断某个 provider `brand_key` 在模力指数原始排名数据中的 Run 级平均排名变化，特别适合从 Provider 品牌榜点击未知品牌或 provider 别名后追溯原始观测。业务指标趋势（提及率、排名竞争力、综合排名等）统一使用 [`GET /projects/{project_id}/trends`](#153-按指标查询趋势)。
 
 **Query 入参：**
 
@@ -4081,11 +4145,11 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 | `brand_key` | string | 查询品牌键 |
 | `rank_source` | string | `molizhishu` 或 `local` |
 | `prompt_set_version` | integer/null | 锚定的 Prompt 集版本；趋势仅包含同版本 Run |
-| `series` | array | 按 Run 聚合的平均排名序列 |
+| `series` | array | 按 Run 聚合的原始平均排名诊断序列 |
 
 `series[]` 字段：`run_id`、`run_no`、`average_rank`、`observation_count`。
 
-**口径说明：** 每个 Run 的 `average_rank` 直接从原始 `effective_rank` 观测聚合；缺省 Run 与榜单一致，均限定 `collection_source=molizhishu`，项目最新 Run 为官方采集时不会误判为空。
+**口径说明：** 本接口不是业务指标趋势接口，不读取 `geo_metric_snapshot`，也不返回 `brand_comprehensive_rank` / `brand_rank_score` 等标准趋势指标。每个 Run 的 `average_rank` 直接从 provider 原始 `effective_rank` 观测聚合；配置品牌的 `brand_key` 先解析到 `brand_id`，再按 `(answer_id, brand_id)` 去重取最小 `effective_rank`，因此任一别名查询都会返回该品牌完整 Run 序列；未知品牌仍按精确名匹配。缺省 Run 与榜单一致，均限定 `collection_source=molizhishu`，项目最新 Run 为官方采集时不会误判为空。
 
 ---
 
@@ -4105,7 +4169,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 | --- | --- | --- | --- | --- |
 | `formats` | string[] | 否 | `["md","html"]` | 支持 `md`、`html`、`pdf`，自动去重 |
 
-> **报告模板说明（2026-07-06 起）：** `md` / `html` / `pdf` 三种格式共用同一份结构化 `ReportDocument`。`html` 与 `pdf` 均按“报告简介 → 整体表现 KPI → 整体表现诊断 → 平台品牌得分 → 品牌/竞品排名 → 问题场景热力图 → 信源分析 → 来源追踪 → 优化建议”的模块顺序渲染，主色紫色、卡片化排版、表格内嵌进度条与热力图。**缺失数据的模块会自动省略**（如无 `brand_metrics` 不输出品牌排名、无正/中/负情感率不输出舆情模块、无来源数据不输出引用源模块），不输出空壳、不调用 LLM 编造指标。`html` 导出与 `GET /runs/{run_id}/reports/preview` 预览输出同一份结构化 HTML；`pdf` 默认经 Chromium/Playwright 将该 HTML 打印为 PDF，Chromium 不可用时按配置回退 ReportLab 结构化 PDF（接口入参/出参与下载方式不变）。
+> **报告模板说明（2026-07-21 起）：** `md` / `html` / `pdf` 三种格式共用同一份结构化 `ReportDocument`。`html` 与 `pdf` 均按“报告简介 → 整体表现 KPI → 整体表现诊断 → 平台品牌得分 → 品牌/竞品排名 → 问题场景热力图 → 信源分析 → 来源追踪 → 优化建议”的模块顺序渲染，主色紫色、卡片化排版、表格内嵌进度条与热力图。品牌/竞品综合排名表三种格式固定 5 列：`品牌`、`品牌提及率`、`综合排名`、`声量份额`、`品牌得分`；模力指数 Run 的综合排名优先读取 `brand_comprehensive_rank` 整体快照，历史缺快照或非模力指数 Run 回退到竞品分析同源口径。**缺失数据的模块会自动省略**（如无 `brand_metrics` 不输出品牌排名、无正/中/负情感率不输出舆情模块、无来源数据不输出引用源模块），不输出空壳、不调用 LLM 编造指标。`html` 导出与 `GET /runs/{run_id}/reports/preview` 预览输出同一份结构化 HTML；`pdf` 默认经 Chromium/Playwright 将该 HTML 打印为 PDF，Chromium 不可用时按配置回退 ReportLab 结构化 PDF（接口入参/出参与下载方式不变）。
 >
 > **PDF 引擎配置：** 由 `REPORT_PDF_ENGINE`（`chromium` 默认 / `reportlab`）、`REPORT_PDF_ENABLE_FALLBACK`（Chromium 失败是否回退）、`REPORT_CHROMIUM_EXECUTABLE_PATH`（显式指定 Chromium 可执行文件路径；未设置时使用 Playwright 自带 headless shell）、`REPORT_PDF_RENDER_TIMEOUT_MS` 控制；预览接口由 `REPORT_PREVIEW_ENABLED` 开关。生产视觉严格模式建议 `REPORT_PDF_ENGINE=chromium` 且 `REPORT_PDF_ENABLE_FALLBACK=false`，可用性优先建议保留 fallback。
 
@@ -4266,6 +4330,9 @@ curl "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports/preview"
 | `40063` | 200 | trends：brand_ids 中存在不属于当前项目的品牌 |
 | `40064` | 200 | trends：overall 不支持该标量指标的跨平台聚合 |
 | `40065` | 200 | trends：platform_code 与 platform_codes 不能同时传入 |
+| `40066` | 200 | trends：`brand_comprehensive_rank` 必须使用 `platform_scope=overall` |
+| `40067` | 200 | trends：`brand_comprehensive_rank` 必须指定 `brand_id` 或 `brand_ids` |
+| `40068` | 200 | trends：`brand_comprehensive_rank` 不支持 `platform_code` 或 `platform_codes` 过滤 |
 | `40320` | 403 | 报告预览已关闭（`REPORT_PREVIEW_ENABLED=false`） |
 | `40400` | 200 | 资源不存在（项目/品牌/运行等） |
 | `40420` | 404 | 报告不存在 |
