@@ -41,6 +41,7 @@ from app.geo_monitoring.models import (
     Prompt,
     QueryTask,
 )
+from app.geo_monitoring.schemas import CitationRead
 from app.geo_monitoring.services.answer_metadata import (
     extract_answer_metadata,
     truncate_text,
@@ -709,19 +710,7 @@ def _serialize_answer_detail(
         "reasoning_summary": reasoning_summary,
         "search_keywords": metadata.search_keywords,
         "citations": [
-            {
-                "id": citation.id,
-                "answer_id": citation.answer_id,
-                "citation_no": citation.citation_no,
-                "title": citation.title,
-                "url": citation.url,
-                "domain": citation.domain,
-                "source_type": citation.source_type,
-                "quoted_text": citation.quoted_text,
-                "site_name": citation.site_name,
-                "icon_url": citation.icon_url,
-                "is_citation": citation.is_citation,
-            }
+            CitationRead.model_validate(citation).model_dump(mode="json")
             for citation in answer.citations
         ],
         "brand_results": _serialize_mentioned_brand_results(
