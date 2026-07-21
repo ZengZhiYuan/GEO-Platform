@@ -295,31 +295,27 @@ def _render_platform_scoreboard(section: ReportSection, styles) -> list:
 
 def _render_brand_ranking(section: ReportSection, styles) -> list:
     data = section.data
-    widths = _col_widths([2.6, 2.6, 1.4, 1.8, 1.4])
-    mention_width = widths[1]
-    headers = ["品牌", "品牌提及率", "平均排名", "声量份额", "品牌得分"]
+    # Task 7: 固定 5 列表头，宽度权重确保中文表头不换行。
+    widths = _col_widths([2.6, 2.4, 1.3, 1.7, 1.4])
+    headers = ["品牌", "品牌提及率", "综合排名", "声量份额", "品牌得分"]
     rows = []
     for item in data["rows"]:
         name = item["brand_name"] + ("（目标品牌）" if item["is_target"] else "")
-        tone = "good" if item["is_target"] else "accent"
-        score = item.get("brand_score")
         rows.append(
             [
                 name,
-                labeled_progress(
-                    item["mention_percent"],
-                    item["mention_width"],
-                    tone,
-                    styles,
-                    total_width=mention_width,
-                ),
-                item["avg_rank_label"],
+                item["mention_percent"],
+                item["comprehensive_rank_label"],
                 item["share_of_voice_percent"],
-                str(score) if score is not None else "—",
+                str(item["brand_score"]) if item["brand_score"] is not None else "—",
             ]
         )
     return [
-        section_header(section.title, "基于各平台 brand_metrics 聚合，目标品牌高亮显示", styles),
+        section_header(
+            section.title,
+            "综合排名基于全局品牌池的位置；品牌得分源自跨平台加权",
+            styles,
+        ),
         data_table(headers, rows, widths, styles),
     ]
 

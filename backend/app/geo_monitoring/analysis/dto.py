@@ -94,6 +94,16 @@ class PromptCompetitivenessRow:
 
 
 @dataclass(frozen=True)
+class RankCompetitivenessMetric:
+    rank_value_sum: Decimal
+    observation_count: int
+    denominator: int
+    coverage_rate: Decimal | None
+    score: Decimal | None
+    decay_factor: Decimal
+
+
+@dataclass(frozen=True)
 class BrandMetricsRow:
     brand_id: int
     brand_name: str
@@ -103,6 +113,7 @@ class BrandMetricsRow:
     mention_rate: RateMetric
     mention_rate_percent: Decimal | None
     average_mention_rank: Decimal | None
+    rank_competitiveness: RankCompetitivenessMetric
     share_of_voice: Decimal | None
     positive_neutral_sentiment_percent: Decimal | None
     brand_score: Decimal | None
@@ -125,6 +136,7 @@ class PlatformMetricsOutput:
     source_stats: tuple[SourceStatRow, ...]
     prompt_competitiveness_rows: tuple[PromptCompetitivenessRow, ...]
     average_mention_rank: Decimal | None
+    rank_competitiveness: RankCompetitivenessMetric
     share_of_voice: Decimal | None
     brand_mention_total_count: int
     positive_rate: RateMetric

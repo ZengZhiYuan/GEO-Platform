@@ -4,6 +4,7 @@ from decimal import Decimal
 
 import pytest
 
+from app.geo_monitoring.analysis.brands import BrandProfile
 from app.geo_monitoring.analysis.metrics import (
     compute_brand_rank_rate,
     compute_brand_visibility,
@@ -306,6 +307,7 @@ def test_compute_target_extended_metrics_covers_empty_multi_brand_and_mentions()
         [],
         target_brand_id=TARGET_BRAND_ID,
         brand_ids=(TARGET_BRAND_ID, COMPETITOR_A_ID),
+        decay_factor=Decimal("0.65"),
     )
     assert empty["average_mention_rank"] is None
     assert empty["share_of_voice"] is None
@@ -337,6 +339,7 @@ def test_compute_target_extended_metrics_covers_empty_multi_brand_and_mentions()
         answers,
         target_brand_id=TARGET_BRAND_ID,
         brand_ids=(TARGET_BRAND_ID, COMPETITOR_A_ID),
+        decay_factor=Decimal("0.65"),
     )
     assert extended["average_mention_rank"] == Decimal("1.5")
     assert extended["share_of_voice"] == Decimal("0.400000")
@@ -419,6 +422,7 @@ def test_compute_platform_metrics_is_idempotent():
         target_aliases=("Scenic",),
         competitor_brand_ids=(COMPETITOR_A_ID,),
         official_domain="official.example",
+        decay_factor=Decimal("0.65"),
     )
     second = compute_platform_metrics(
         answers,
@@ -428,6 +432,7 @@ def test_compute_platform_metrics_is_idempotent():
         target_aliases=("Scenic",),
         competitor_brand_ids=(COMPETITOR_A_ID,),
         official_domain="official.example",
+        decay_factor=Decimal("0.65"),
     )
     assert first == second
     assert first.valid_answer_count == 2
@@ -441,3 +446,43 @@ def test_compute_platform_metrics_is_idempotent():
     assert first.brand_mention_total_count == 1
     assert first.brand_top10_mention_rate.numerator == 1
     assert first.positive_rate.denominator == 1
+
+
+def test_compute_platform_metrics_exposes_target_brand_rank_competitiveness():
+    answers = [
+        make_answer(
+            answer_id=1,
+            platform_code="qwen",
+            brand_mentions=(
+                mention(COMPETITOR_A_ID, first_position=0),
+                mention(TARGET_BRAND_ID, first_position=5),
+            ),
+        ),
+        make_answer(
+            answer_id=2,
+            platform_code="qwen",
+            brand_mentions=(),
+        ),
+    ]
+    metrics = compute_platform_metrics(
+        answers,
+        platform_code="qwen",
+        target_brand_id=TARGET_BRAND_ID,
+        target_brand_name="Target",
+        brands=(
+            BrandProfile(TARGET_BRAND_ID, "Target", "target"),
+            BrandProfile(COMPETITOR_A_ID, "CompA", "competitor"),
+        ),
+        decay_factor=Decimal("0.65"),
+    )
+
+    # p=0.65：目标本地相对排名 2 → 0.65^1 = 0.65；score = 0.65 / 2 = 0.325
+    assert metrics.rank_competitiveness.score == Decimal("0.325000")
+    assert metrics.rank_competitiveness.rank_value_sum == Decimal("0.650000")
+    assert metrics.rank_competitiveness.decay_factor == Decimal("0.65")
+    assert metrics.rank_competitiveness.observation_count == 1
+    assert metrics.rank_competitiveness.denominator == 2
+    target_row = next(
+        row for row in metrics.brand_metrics if row.brand_id == TARGET_BRAND_ID
+    )
+    assert target_row.rank_competitiveness == metrics.rank_competitiveness

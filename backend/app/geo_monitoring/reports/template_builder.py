@@ -157,12 +157,25 @@ def _pooled_brand_mention_rate(platforms: list[dict[str, Any]]) -> Decimal | Non
 
 
 def _extract_brand_metrics(
-    platforms: list[dict[str, Any]], target_brand_name: str
+    platforms: list[dict[str, Any]],
+    target_brand_name: str,
+    *,
+    comprehensive_rank_by_brand_id: dict[int, int] | None = None,
+    brand_id_by_brand_name: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """聚合各平台 ``summary_json.metrics.brand_metrics`` 为跨平台品牌排名行。
 
     无 brand_metrics 时返回空列表，builder 据此删除 brand_ranking 模块。
+
+    Task 7: 当 ``brand_id_by_brand_name`` 注入时，仅保留配置品牌（target + competitors），
+    未知品牌被过滤；同时按 ``comprehensive_rank_by_brand_id`` 写入 ``brand_id`` /
+    ``comprehensive_rank`` / ``comprehensive_rank_label``。两个参数为 None 时（Markdown
+    与 KPI 同源计算路径）保持旧行为，不过滤、不注入名次，向后兼容。
     """
+
+    # 注入开关：只有显式传入 brand_id_by_brand_name 才进入配置品牌过滤+名次注入分支。
+    inject_global_rank = brand_id_by_brand_name is not None
+    rank_map = comprehensive_rank_by_brand_id or {}
 
     aggregated: dict[str, dict[str, Any]] = {}
     for platform in platforms:
@@ -170,14 +183,27 @@ def _extract_brand_metrics(
             name = str(row.get("brand_name") or "").strip()
             if not name:
                 continue
+            # Task 7: 注入模式下，brand_name 无法映射到 brand_id 的「未知品牌」直接跳过，
+            # 保证 brand_ranking 只展示配置品牌（target + competitors）。
+            if inject_global_rank and name not in brand_id_by_brand_name:
+                continue
             bucket = aggregated.setdefault(
                 name,
                 {
                     "brand_name": name,
+                    "brand_id": brand_id_by_brand_name.get(name) if inject_global_rank else None,
                     "mention_num": 0,
                     "mention_den": 0,
                     "mention_count": 0,
+                    "rank_weighted_sum": Decimal("0"),
+                    "rank_weight": 0,
                     "ranks": [],
+                    "rank_value_sum": Decimal("0"),
+                    "rank_observation_count": 0,
+                    "rank_denominator": 0,
+                    "rank_metric_available": False,
+                    "rank_decay_factors": set(),
+                    "rank_decay_consistent": True,
                     "sovs": [],
                     "scores": [],
                 },
@@ -186,8 +212,38 @@ def _extract_brand_metrics(
             bucket["mention_num"] += int(mention_rate.get("numerator") or 0)
             bucket["mention_den"] += int(mention_rate.get("denominator") or 0)
             bucket["mention_count"] += int(row.get("mention_count") or 0)
-            if row.get("average_mention_rank") not in (None, ""):
-                bucket["ranks"].append(_to_decimal(row["average_mention_rank"]))
+            rank_metric = row.get("rank_competitiveness")
+            if isinstance(rank_metric, dict):
+                bucket["rank_value_sum"] += _to_decimal(
+                    rank_metric.get("rank_value_sum") or 0
+                )
+                bucket["rank_observation_count"] += int(
+                    rank_metric.get("observation_count") or 0
+                )
+                bucket["rank_denominator"] += int(rank_metric.get("denominator") or 0)
+                bucket["rank_metric_available"] = True
+                # 收集 decay_factor，池化得分前校验一致，避免不同 p 的分子混算
+                raw_decay = rank_metric.get("decay_factor")
+                if raw_decay in (None, ""):
+                    bucket["rank_decay_consistent"] = False
+                else:
+                    try:
+                        bucket["rank_decay_factors"].add(Decimal(str(raw_decay)))
+                    except (ArithmeticError, ValueError):
+                        bucket["rank_decay_consistent"] = False
+            average_rank = row.get("average_mention_rank")
+            # 平均排名按排名观测数加权（缺失时回退提及对话数），避免简单跨平台平均；
+            # 旧数据缺少权重时回退到条件平均，保持兼容。
+            rank_weight = int(
+                (rank_metric or {}).get("observation_count")
+                or row.get("mention_conversation_count")
+                or 0
+            )
+            if average_rank not in (None, ""):
+                bucket["ranks"].append(_to_decimal(average_rank))
+                if rank_weight > 0:
+                    bucket["rank_weighted_sum"] += _to_decimal(average_rank) * rank_weight
+                    bucket["rank_weight"] += rank_weight
             if row.get("share_of_voice") not in (None, ""):
                 bucket["sovs"].append(_to_decimal(row["share_of_voice"]))
             if row.get("brand_score") not in (None, ""):
@@ -202,13 +258,45 @@ def _extract_brand_metrics(
         mention_rate = (
             Decimal(bucket["mention_num"]) / Decimal(denominator) if denominator else Decimal("0")
         )
-        avg_rank = _avg_decimal(bucket["ranks"])
+        avg_rank = (
+            bucket["rank_weighted_sum"] / Decimal(bucket["rank_weight"])
+            if bucket["rank_weight"]
+            else _avg_decimal(bucket["ranks"])
+        )
+        # decay_factor 跨平台不一致或缺缺时，rank_score 降级为空（不输出混算值）；
+        # 覆盖率/观测数与 p 无关，仍正常池化展示。
+        decay_consistent = (
+            bucket["rank_decay_consistent"]
+            and len(bucket["rank_decay_factors"]) <= 1
+        )
+        rank_score = (
+            bucket["rank_value_sum"] / Decimal(bucket["rank_denominator"])
+            if bucket["rank_metric_available"]
+            and bucket["rank_denominator"] > 0
+            and decay_consistent
+            else None
+        )
+        rank_coverage = (
+            Decimal(bucket["rank_observation_count"])
+            / Decimal(bucket["rank_denominator"])
+            if bucket["rank_metric_available"] and bucket["rank_denominator"] > 0
+            else None
+        )
         share_of_voice = _avg_decimal(bucket["sovs"])
         score = _avg_decimal(bucket["scores"])
+        brand_id = bucket.get("brand_id")
+        # Task 7: 综合排名优先取注入的全局名次（来自 Task 4 快照或 Task 2 动态聚合）；
+        # 未注入时为 None（HTML/PDF 表格展示 ``—``）。template_builder 不在此处重新排名。
+        comprehensive_rank = rank_map.get(brand_id) if inject_global_rank else None
         rows.append(
             {
+                "brand_id": brand_id,
                 "brand_name": bucket["brand_name"],
                 "is_target": bucket["brand_name"] == target_brand_name,
+                "comprehensive_rank": comprehensive_rank,
+                "comprehensive_rank_label": (
+                    str(comprehensive_rank) if comprehensive_rank is not None else "—"
+                ),
                 "mention_rate": mention_rate,
                 "mention_percent": _rate_percent(mention_rate, digits=1),
                 "mention_width": _rate_width(mention_rate),
@@ -216,6 +304,19 @@ def _extract_brand_metrics(
                 "avg_rank_label": (
                     f"{avg_rank.quantize(Decimal('0.1'))}" if avg_rank is not None else "—"
                 ),
+                "rank_score": rank_score,
+                "rank_score_label": (
+                    f"{(rank_score * Decimal('100')).quantize(Decimal('0.1'))}"
+                    if rank_score is not None
+                    else "—"
+                ),
+                "rank_coverage_rate": rank_coverage,
+                "rank_coverage_label": (
+                    _rate_percent(rank_coverage, digits=1)
+                    if rank_coverage is not None
+                    else "—"
+                ),
+                "rank_observation_count": bucket["rank_observation_count"],
                 "share_of_voice": share_of_voice,
                 "share_of_voice_percent": (
                     _rate_percent(share_of_voice, digits=1) if share_of_voice is not None else "—"
@@ -223,7 +324,17 @@ def _extract_brand_metrics(
                 "brand_score": int(score.to_integral_value()) if score is not None else None,
             }
         )
-    rows.sort(key=lambda r: (-r["mention_rate"], not r["is_target"], r["brand_name"]))
+    # P2：表名为「品牌/竞品综合排名」，按 comprehensive_rank 升序（None/缺失排末尾），
+    # 与竞品分析的 rank_competitiveness 榜同序；名次相同再用 brand_score / 品牌名稳定排序。
+    # is_target 不再前置（target 与 competitor 在各自名次梯队内公平排序）。
+    rows.sort(
+        key=lambda r: (
+            r["comprehensive_rank"] is None,
+            r["comprehensive_rank"] if r["comprehensive_rank"] is not None else 0,
+            -(r["brand_score"] or 0),
+            r["brand_name"],
+        )
+    )
     return rows
 
 
@@ -581,9 +692,18 @@ def _build_platform_scoreboard(context: dict[str, Any]) -> ReportSection | None:
 
 
 def _build_brand_ranking(
-    platforms: list[dict[str, Any]], target_brand_name: str
+    platforms: list[dict[str, Any]],
+    target_brand_name: str,
+    *,
+    comprehensive_rank_by_brand_id: dict[int, int] | None = None,
+    brand_id_by_brand_name: dict[str, int] | None = None,
 ) -> ReportSection | None:
-    rows = _extract_brand_metrics(platforms, target_brand_name)
+    rows = _extract_brand_metrics(
+        platforms,
+        target_brand_name,
+        comprehensive_rank_by_brand_id=comprehensive_rank_by_brand_id,
+        brand_id_by_brand_name=brand_id_by_brand_name,
+    )
     if not rows:
         return None
     return ReportSection(
@@ -834,7 +954,12 @@ def build_structured_report(context: dict[str, Any]) -> ReportDocument:
         _build_overall_kpis(context),
         _build_overall_diagnosis(context),
         _build_platform_scoreboard(context),
-        _build_brand_ranking(platforms, target_brand_name),
+        _build_brand_ranking(
+            platforms,
+            target_brand_name,
+            comprehensive_rank_by_brand_id=context.get("comprehensive_rank_by_brand_id"),
+            brand_id_by_brand_name=context.get("brand_id_by_brand_name"),
+        ),
         _build_prompt_platform_heatmap(prompt_scene_cards),
         _build_prompt_scene_extremes(prompt_scene_cards),
         _build_platform_gap_cards(platforms),

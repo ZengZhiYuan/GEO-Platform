@@ -29,6 +29,8 @@ def get_competitor_analysis(
         pattern="^(top5|all)$",
         description="品牌范围参数（top5 或 all）；当前仅校验并在响应中回显，未对榜单裁剪",
     ),
+    global_rank_page: int = Query(1, ge=1),
+    global_rank_page_size: int = Query(20, ge=1, le=200),
     db: Session = Depends(get_db),
 ) -> dict:
     data = competitor_analysis_service.get_competitor_analysis(
@@ -39,5 +41,7 @@ def get_competitor_analysis(
         start_at=start_at,
         end_at=end_at,
         brand_scope=brand_scope,
+        global_rank_page=global_rank_page,
+        global_rank_page_size=global_rank_page_size,
     )
     return success(data)

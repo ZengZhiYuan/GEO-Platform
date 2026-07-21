@@ -475,6 +475,97 @@ def test_provider_brand_ranking_trends_isolate_by_prompt_set_version(
     assert seeded["run_id"] not in latest_run_ids
 
 
+def test_provider_brand_rankings_dedup_per_answer_for_configured_brand(
+    session_factory, client
+):
+    """同 Answer 下同 brand_id、不同 normalized_brand_name 仅计一次，取 min(effective_rank)。"""
+    seeded = _seed_molizhishu_rankings_run(session_factory)
+    # 在同一 answer 下追加一条同 brand_id 不同 normalized_brand_name 的排名（rank 4）
+    with session_factory() as db:
+        answer = db.get(Answer, seeded["answer_id"])
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer.id,
+                provider_name="molizhishu",
+                brand_id=seeded["competitor_brand_id"],
+                provider_brand_name="竞品A别名",
+                normalized_brand_name="竞品a别名",
+                is_target=False,
+                in_all_rankings=True,
+                in_competitor_rankings=False,
+                all_rank=4,
+                effective_rank=4,
+                effective_rank_source="all_rankings",
+            )
+        )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/provider-brand-rankings",
+        params={"run_id": seeded["run_id"]},
+    ).json()["data"]
+
+    configured = next(
+        item
+        for item in response["items"]
+        if item["brand_id"] == seeded["competitor_brand_id"]
+    )
+    assert configured["rank_observation_count"] == 1
+    assert configured["average_rank"] == "2.0"
+    assert configured["rank_coverage_rate"] == "1.0000"
+
+
+def test_provider_brand_rankings_preserve_comprehensive_rank_after_pagination(
+    session_factory, client
+):
+    """分页后 comprehensive_rank 保持全局名次，不因分页重新编号；total 反映完整集合。"""
+    seeded = _seed_molizhishu_rankings_run(session_factory)
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/provider-brand-rankings",
+        params={"run_id": seeded["run_id"], "page": 2, "page_size": 1},
+    ).json()["data"]
+    assert response["total"] == 3
+    assert len(response["items"]) == 1
+    item = response["items"][0]
+    assert item["comprehensive_rank"] == 2
+
+
+def test_provider_brand_rankings_keyword_filter_matches_configured_and_unknown(
+    session_factory, client
+):
+    """keyword 过滤 haystack = brand_name + provider_brand_name（大小写不敏感子串）。
+
+    覆盖两类品牌：配置竞品（Task 1 把 provider_brand_name 置 None，Task 2 富化回观察到的
+    归一化名 "竞品a"），以及未知品牌（Task 1 直接以 normalized_brand_name 填 provider_brand_name）。
+    """
+    seeded = _seed_molizhishu_rankings_run(session_factory)
+
+    # 1) keyword 命中配置竞品：Brand.brand_name="竞品A"，provider_brand_name="竞品a"。
+    configured_resp = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/provider-brand-rankings",
+        params={"run_id": seeded["run_id"], "keyword": "竞品"},
+    ).json()["data"]
+    configured_keys = {item["brand_key"] for item in configured_resp["items"]}
+    assert "竞品a" in configured_keys
+
+    # 2) 大小写不敏感：传入大写形式 "竞品A"（与 brand_name 完全一致、与 provider_brand_name
+    #    仅大小写差异），仍应命中。
+    case_resp = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/provider-brand-rankings",
+        params={"run_id": seeded["run_id"], "keyword": "竞品A"},
+    ).json()["data"]
+    case_keys = {item["brand_key"] for item in case_resp["items"]}
+    assert "竞品a" in case_keys
+
+    # 3) keyword 命中未知品牌：brand_name=provider_brand_name="未知品牌"。
+    unknown_resp = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/provider-brand-rankings",
+        params={"run_id": seeded["run_id"], "keyword": "未知"},
+    ).json()["data"]
+    unknown_keys = {item["brand_key"] for item in unknown_resp["items"]}
+    assert "未知品牌" in unknown_keys
+
+
 def test_provider_brand_rankings_aggregation_not_truncated_for_many_unknown_brands(
     session_factory, client
 ):
@@ -528,4 +619,640 @@ def test_provider_brand_rankings_aggregation_not_truncated_for_many_unknown_bran
     ).json()["data"]
     assert paged["total"] == unknown_count + 3
     assert len(paged["items"]) == 50
+
+
+def test_provider_brand_rankings_denominator_uses_is_valid_answer_scope(
+    session_factory, client
+):
+    """P1.1：rank_coverage_rate 分母必须是 ``is_valid_answer`` 口径下的有效回答数
+    （task success + 非空文本），在 Answer+QueryTask 范围内独立统计，不能只算
+    ``有排名行 (AnswerProviderBrandRanking)`` 的回答。
+
+    场景：项目下 2 个 valid answer，但只有 1 个写入了排名行；另一个 valid answer 没有
+    排名表（视为「该品牌在该回答未被排到」）。对目标品牌：
+    - observation_count = 1（被排到 1 次）
+    - 分母 N = 2（按 valid answer 计）
+    - rank_coverage_rate = 1/2 = "0.5000"
+
+    旧实现把分母等同于「有排名行的 answer 数（=1）」，所以会错误返回 "1.0000"。
+    """
+    from datetime import datetime, timezone
+
+    from app.geo_monitoring.models import AIPlatform
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="分母口径", status="active")
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id, brand_name="目标品牌", brand_type="target", status="active"
+        )
+        db.add(target)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id, prompt_code="q1", prompt_text="哪个品牌更好？"
+        )
+        prompt2 = Prompt(
+            prompt_set_id=prompt_set.id, prompt_code="q2", prompt_text="另一个问题？"
+        )
+        db.add_all([prompt, prompt2])
+        db.flush()
+        if (
+            db.execute(
+                select(AIPlatform).where(AIPlatform.platform_code == "molizhishu_doubao_web")
+            ).scalar_one_or_none()
+            is None
+        ):
+            db.add(
+                AIPlatform(
+                    platform_code="molizhishu_doubao_web",
+                    platform_name="豆包",
+                    model_name="molizhishu:doubao",
+                    adapter_type="molizhishu",
+                    extra_config={"molizhishu_platform": "doubao"},
+                    enabled=True,
+                )
+            )
+        run = MonitorRun(
+            run_no="RUN-PBR-DEN",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="molizhishu",
+            platform_codes=["molizhishu_doubao_web"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
+        )
+        db.add(run)
+        db.flush()
+        now = datetime.now(timezone.utc)
+        # answer A：有排名行（目标 rank 1）
+        task_a = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="molizhishu_doubao_web",
+            idempotency_key="RUN-PBR-DEN-A",
+            status="success",
+        )
+        db.add(task_a)
+        db.flush()
+        answer_a = Answer(
+            task_id=task_a.id,
+            platform_code="molizhishu_doubao_web",
+            prompt_id=prompt.id,
+            raw_text="推荐目标品牌。",
+            normalized_text="推荐目标品牌。",
+            collected_at=now,
+        )
+        db.add(answer_a)
+        db.flush()
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer_a.id,
+                provider_name="molizhishu",
+                brand_id=target.id,
+                provider_brand_name="目标品牌",
+                normalized_brand_name="目标品牌",
+                is_target=True,
+                in_all_rankings=True,
+                in_competitor_rankings=False,
+                all_rank=1,
+                effective_rank=1,
+                effective_rank_source="all_rankings",
+            )
+        )
+        # answer B：valid answer（task success + 非空文本），但没有写入排名行
+        task_b = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt2.id,
+            platform_code="molizhishu_doubao_web",
+            idempotency_key="RUN-PBR-DEN-B",
+            status="success",
+        )
+        db.add(task_b)
+        db.flush()
+        db.add(
+            Answer(
+                task_id=task_b.id,
+                platform_code="molizhishu_doubao_web",
+                prompt_id=prompt.id,
+                raw_text="另一个 valid 回答，未生成排名。",
+                normalized_text="另一个 valid 回答，未生成排名。",
+                collected_at=now,
+            )
+        )
+        db.commit()
+        run_id = run.id
+        project_id = project.id
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/provider-brand-rankings",
+        params={"run_id": run_id, "brand_key": "目标品牌"},
+    ).json()["data"]
+    assert response["rank_source"] == "molizhishu"
+    items = response["items"]
+    assert len(items) == 1
+    target_item = items[0]
+    # observation_count：目标品牌只在 answer_a 被排到一次
+    assert target_item["rank_observation_count"] == 1
+    # 分母按 valid answer 数（answer_a + answer_b = 2），覆盖率 = 1/2
+    assert target_item["rank_coverage_rate"] == "0.5000"
+    # comprehensive_rank 仍稳定输出（不因分母变化丢字段）
+    assert target_item["comprehensive_rank"] == 1
+
+
+def test_provider_brand_rankings_excludes_invalid_answers_from_denominator(
+    session_factory, client
+):
+    """P1.1 补充：失败任务 / 空文本回答即便有排名行，也不应进入分母 N 与 observation_count。
+
+    场景：1 个 valid answer（有目标品牌 rank 1 排名行）+ 1 个 failed-task answer（也写入了
+    排名行，但 task_status != success）。失败回答的排名行同样不应被计入 observation_count
+    （histogram 查询现在也带 task success + 文本非空条件）。
+    分母 = 1，observation_count = 1，覆盖率 = "1.0000"。
+    """
+    from datetime import datetime, timezone
+
+    from app.geo_monitoring.models import AIPlatform
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="无效回答排除", status="active")
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id, brand_name="目标品牌", brand_type="target", status="active"
+        )
+        db.add(target)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id, prompt_code="q1", prompt_text="哪个品牌更好？"
+        )
+        prompt2 = Prompt(
+            prompt_set_id=prompt_set.id, prompt_code="q2", prompt_text="另一个问题？"
+        )
+        db.add_all([prompt, prompt2])
+        db.flush()
+        if (
+            db.execute(
+                select(AIPlatform).where(AIPlatform.platform_code == "molizhishu_doubao_web")
+            ).scalar_one_or_none()
+            is None
+        ):
+            db.add(
+                AIPlatform(
+                    platform_code="molizhishu_doubao_web",
+                    platform_name="豆包",
+                    model_name="molizhishu:doubao",
+                    adapter_type="molizhishu",
+                    extra_config={"molizhishu_platform": "doubao"},
+                    enabled=True,
+                )
+            )
+        run = MonitorRun(
+            run_no="RUN-PBR-INVALID",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="molizhishu",
+            platform_codes=["molizhishu_doubao_web"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run)
+        db.flush()
+        now = datetime.now(timezone.utc)
+        # answer A：valid，有排名行（rank 1）
+        task_a = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="molizhishu_doubao_web",
+            idempotency_key="RUN-PBR-INVALID-A",
+            status="success",
+        )
+        db.add(task_a)
+        db.flush()
+        answer_a = Answer(
+            task_id=task_a.id,
+            platform_code="molizhishu_doubao_web",
+            prompt_id=prompt.id,
+            raw_text="推荐目标品牌。",
+            normalized_text="推荐目标品牌。",
+            collected_at=now,
+        )
+        db.add(answer_a)
+        db.flush()
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer_a.id,
+                provider_name="molizhishu",
+                brand_id=target.id,
+                provider_brand_name="目标品牌",
+                normalized_brand_name="目标品牌",
+                is_target=True,
+                in_all_rankings=True,
+                in_competitor_rankings=False,
+                all_rank=1,
+                effective_rank=1,
+                effective_rank_source="all_rankings",
+            )
+        )
+        # answer F：失败任务（task_status=failed），即便有排名行也不应被计入
+        task_f = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt2.id,
+            platform_code="molizhishu_doubao_web",
+            idempotency_key="RUN-PBR-INVALID-F",
+            status="failed",
+        )
+        db.add(task_f)
+        db.flush()
+        answer_f = Answer(
+            task_id=task_f.id,
+            platform_code="molizhishu_doubao_web",
+            prompt_id=prompt.id,
+            raw_text="失败回答",
+            normalized_text="失败回答",
+            collected_at=now,
+        )
+        db.add(answer_f)
+        db.flush()
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer_f.id,
+                provider_name="molizhishu",
+                brand_id=target.id,
+                provider_brand_name="目标品牌",
+                normalized_brand_name="目标品牌",
+                is_target=True,
+                in_all_rankings=True,
+                in_competitor_rankings=False,
+                all_rank=2,
+                effective_rank=2,
+                effective_rank_source="all_rankings",
+            )
+        )
+        db.commit()
+        run_id = run.id
+        project_id = project.id
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/provider-brand-rankings",
+        params={"run_id": run_id, "brand_key": "目标品牌"},
+    ).json()["data"]
+    items = response["items"]
+    assert len(items) == 1
+    target_item = items[0]
+    # 失败任务的排名行不应计入 observation_count（仍为 1）
+    assert target_item["rank_observation_count"] == 1
+    # 分母同样不含失败任务（=1），覆盖率 = "1.0000"
+    assert target_item["rank_coverage_rate"] == "1.0000"
+
+
+def test_provider_brand_rankings_brand_key_matches_any_observed_alias(
+    session_factory, client
+):
+    """P1.2：``brand_key`` 过滤命中「配置品牌」时，应匹配该 brand_id 的任意观察别名
+    或其 canonical ``brand_name``，而不只是 ``observed_keys`` 中那条 MAX 别名。
+
+    场景：项目下目标品牌 brand_id=T，canonical brand_name="目标品牌"。两条不同回答
+    各自观察到该品牌的一个别名——answer_a 观察到 "目标品牌"（与 canonical 一致），
+    answer_b 观察到 "目标品牌别名"。两条排名行 brand_id 都为 T。
+
+    断言：用任一别名作为 ``brand_key`` 查询都应返回该品牌行（不丢结果、不丢字段）。
+    旧实现只比对 MAX(normalized_brand_name) 单值，因此非 MAX 别名查询会落空。
+    """
+    from datetime import datetime, timezone
+
+    from app.geo_monitoring.models import AIPlatform
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="别名匹配", status="active")
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id, brand_name="目标品牌", brand_type="target", status="active"
+        )
+        db.add(target)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt_a = Prompt(
+            prompt_set_id=prompt_set.id, prompt_code="qa", prompt_text="Q A?"
+        )
+        prompt_b = Prompt(
+            prompt_set_id=prompt_set.id, prompt_code="qb", prompt_text="Q B?"
+        )
+        db.add_all([prompt_a, prompt_b])
+        db.flush()
+        if (
+            db.execute(
+                select(AIPlatform).where(AIPlatform.platform_code == "molizhishu_doubao_web")
+            ).scalar_one_or_none()
+            is None
+        ):
+            db.add(
+                AIPlatform(
+                    platform_code="molizhishu_doubao_web",
+                    platform_name="豆包",
+                    model_name="molizhishu:doubao",
+                    adapter_type="molizhishu",
+                    extra_config={"molizhishu_platform": "doubao"},
+                    enabled=True,
+                )
+            )
+        run = MonitorRun(
+            run_no="RUN-PBR-ALIAS",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="molizhishu",
+            platform_codes=["molizhishu_doubao_web"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
+        )
+        db.add(run)
+        db.flush()
+        now = datetime.now(timezone.utc)
+
+        task_a = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt_a.id,
+            platform_code="molizhishu_doubao_web",
+            idempotency_key="RUN-PBR-ALIAS-A",
+            status="success",
+        )
+        db.add(task_a)
+        db.flush()
+        answer_a = Answer(
+            task_id=task_a.id,
+            platform_code="molizhishu_doubao_web",
+            prompt_id=prompt_a.id,
+            raw_text="推荐目标品牌。",
+            normalized_text="推荐目标品牌。",
+            collected_at=now,
+        )
+        db.add(answer_a)
+        db.flush()
+        # answer_a：观察到的 normalized_brand_name 与 canonical brand_name 一致
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer_a.id,
+                provider_name="molizhishu",
+                brand_id=target.id,
+                provider_brand_name="目标品牌",
+                normalized_brand_name="目标品牌",
+                is_target=True,
+                in_all_rankings=True,
+                in_competitor_rankings=False,
+                all_rank=1,
+                effective_rank=1,
+                effective_rank_source="all_rankings",
+            )
+        )
+
+        task_b = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt_b.id,
+            platform_code="molizhishu_doubao_web",
+            idempotency_key="RUN-PBR-ALIAS-B",
+            status="success",
+        )
+        db.add(task_b)
+        db.flush()
+        answer_b = Answer(
+            task_id=task_b.id,
+            platform_code="molizhishu_doubao_web",
+            prompt_id=prompt_b.id,
+            raw_text="另一个回答。",
+            normalized_text="另一个回答。",
+            collected_at=now,
+        )
+        db.add(answer_b)
+        db.flush()
+        # answer_b：观察到的别名与 canonical 不同（"目标品牌别名"），但 brand_id 仍为 T
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer_b.id,
+                provider_name="molizhishu",
+                brand_id=target.id,
+                provider_brand_name="目标品牌别名",
+                normalized_brand_name="目标品牌别名",
+                is_target=True,
+                in_all_rankings=True,
+                in_competitor_rankings=False,
+                all_rank=2,
+                effective_rank=2,
+                effective_rank_source="all_rankings",
+            )
+        )
+        db.commit()
+        run_id = run.id
+        project_id = project.id
+        target_brand_id = target.id
+
+    # 用 canonical brand_name 查询：必须返回该品牌行
+    resp_canonical = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/provider-brand-rankings",
+        params={"run_id": run_id, "brand_key": "目标品牌"},
+    ).json()["data"]
+    assert len(resp_canonical["items"]) == 1
+    assert resp_canonical["items"][0]["brand_id"] == target_brand_id
+
+    # 用非 MAX 别名查询：同样必须返回该品牌行（P1.2 修复点）
+    resp_alias = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/provider-brand-rankings",
+        params={"run_id": run_id, "brand_key": "目标品牌别名"},
+    ).json()["data"]
+    assert len(resp_alias["items"]) == 1, (
+        "brand_key=非-MAX 别名应同样命中配置品牌；got items="
+        + str(resp_alias["items"])
+    )
+    assert resp_alias["items"][0]["brand_id"] == target_brand_id
+
+
+def test_provider_brand_ranking_trends_merge_aliases_for_configured_brand(
+    session_factory, client
+):
+    """配置品牌在多 Run 下以不同 alias 出现时，按任一 alias 查询趋势都应返回完整序列，
+    且同一 Answer 下同一 brand_id 的多 alias 行需按 (answer_id, brand_id) 去重，
+    取 min(effective_rank)。
+
+    场景：项目下目标品牌 brand_id=T，canonical brand_name="目标品牌"。
+    - Run1：在 answer 中以 normalized_brand_name="目标品牌" 观察到，effective_rank=2。
+    - Run2：在 answer 中以 normalized_brand_name="目标品牌别名" 观察到，effective_rank=4。
+    - Run3：同一 answer 下该 brand_id 有两行（"目标品牌" rank 2 + "目标品牌别名" rank 5），
+      去重口径下应仅计一次，average_rank = min(2,5) = 2.0。
+
+    旧实现按 ``AnswerProviderBrandRanking.normalized_brand_name == normalized_key`` 精确过滤，
+    用 "目标品牌" 查询会漏掉 Run2（Run2 全部使用别名 "目标品牌别名"），且 Run3 会按 alias
+    行计 observation_count=2 而非去重后的 1。
+    """
+    from datetime import datetime, timezone
+
+    from app.geo_monitoring.models import AIPlatform
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="趋势别名合并", status="active")
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id, brand_name="目标品牌", brand_type="target", status="active"
+        )
+        db.add(target)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id, prompt_code="q1", prompt_text="哪个品牌更好？"
+        )
+        db.add(prompt)
+        db.flush()
+        if (
+            db.execute(
+                select(AIPlatform).where(AIPlatform.platform_code == "molizhishu_doubao_web")
+            ).scalar_one_or_none()
+            is None
+        ):
+            db.add(
+                AIPlatform(
+                    platform_code="molizhishu_doubao_web",
+                    platform_name="豆包",
+                    model_name="molizhishu:doubao",
+                    adapter_type="molizhishu",
+                    extra_config={"molizhishu_platform": "doubao"},
+                    enabled=True,
+                )
+            )
+        now = datetime.now(timezone.utc)
+
+        def _add_run(run_no: str, rows: list[tuple[str, int, bool]]) -> int:
+            run = MonitorRun(
+                run_no=run_no,
+                project_id=project.id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                collection_source="molizhishu",
+                platform_codes=["molizhishu_doubao_web"],
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                total_tasks=1,
+                expected_query_count=1,
+                succeeded_tasks=1,
+                valid_answer_count=1,
+            )
+            db.add(run)
+            db.flush()
+            task = QueryTask(
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code="molizhishu_doubao_web",
+                idempotency_key=run_no,
+                status="success",
+            )
+            db.add(task)
+            db.flush()
+            answer = Answer(
+                task_id=task.id,
+                platform_code="molizhishu_doubao_web",
+                prompt_id=prompt.id,
+                raw_text=f"回答 {run_no}",
+                normalized_text=f"回答 {run_no}",
+                collected_at=now,
+            )
+            db.add(answer)
+            db.flush()
+            for normalized_name, rank, is_target in rows:
+                db.add(
+                    AnswerProviderBrandRanking(
+                        answer_id=answer.id,
+                        provider_name="molizhishu",
+                        brand_id=target.id,
+                        provider_brand_name=normalized_name,
+                        normalized_brand_name=normalized_name,
+                        is_target=is_target,
+                        in_all_rankings=True,
+                        in_competitor_rankings=False,
+                        all_rank=rank,
+                        effective_rank=rank,
+                        effective_rank_source="all_rankings",
+                    )
+                )
+            db.flush()
+            return run.id
+
+        run1_id = _add_run("RUN-PBR-TREND-A1", [("目标品牌", 2, True)])
+        run2_id = _add_run("RUN-PBR-TREND-A2", [("目标品牌别名", 4, True)])
+        # Run3：同一 answer 下 brand_id=T 的两 alias 行；模型约束每个 answer 仅一行
+        # is_target=True，故第二行 is_target=False。趋势去重按 (answer_id, brand_id)，
+        # 与 is_target 无关 —— 两行仍需合并为一次观测、取 min(2,5)=2。
+        run3_id = _add_run(
+            "RUN-PBR-TREND-A3",
+            [("目标品牌", 2, True), ("目标品牌别名", 5, False)],
+        )
+        db.commit()
+        project_id = project.id
+
+    # 用 canonical / alias A "目标品牌" 查询：应返回 3 个 run 的完整序列
+    resp_canonical = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/provider-brand-rankings/trends",
+        params={"brand_key": "目标品牌"},
+    ).json()["data"]
+    assert resp_canonical["rank_source"] == "molizhishu"
+    by_run = {point["run_id"]: point for point in resp_canonical["series"]}
+    assert set(by_run.keys()) == {run1_id, run2_id, run3_id}, (
+        "brand_key=目标品牌 应覆盖该 brand_id 全部 alias 的所有 run；got="
+        + str(resp_canonical["series"])
+    )
+    assert by_run[run1_id]["average_rank"] == "2.0"
+    assert by_run[run1_id]["observation_count"] == 1
+    # 旧实现用 normalized_brand_name==normalized_key 精确匹配会漏掉 Run2
+    assert by_run[run2_id]["average_rank"] == "4.0"
+    assert by_run[run2_id]["observation_count"] == 1
+    # Run3：同一 answer 下两 alias 行去重后仅计一次，rank 取 min(2,5)=2
+    assert by_run[run3_id]["average_rank"] == "2.0"
+    assert by_run[run3_id]["observation_count"] == 1
+
+    # 用 alias B "目标品牌别名" 查询：同样应返回完整 3-run 序列（同一 brand_id 的所有别名都解析）
+    resp_alias = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/provider-brand-rankings/trends",
+        params={"brand_key": "目标品牌别名"},
+    ).json()["data"]
+    by_run_b = {point["run_id"]: point for point in resp_alias["series"]}
+    assert set(by_run_b.keys()) == {run1_id, run2_id, run3_id}
+    assert by_run_b[run1_id]["average_rank"] == "2.0"
+    assert by_run_b[run2_id]["average_rank"] == "4.0"
+    assert by_run_b[run3_id]["average_rank"] == "2.0"
+    assert by_run_b[run3_id]["observation_count"] == 1
 

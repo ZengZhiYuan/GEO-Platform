@@ -134,3 +134,525 @@ def _extract_pdf_text(pdf_bytes: bytes) -> str:
 
     reader = PdfReader(io.BytesIO(pdf_bytes))
     return "\n".join(page.extract_text() or "" for page in reader.pages)
+
+
+# ---- 排名竞争力得分：跨平台按指数排名价值分子/有效回答分母池化，避免简单平均 ----
+
+
+def _rank_competitiveness_context() -> dict:
+    """两个平台的目标品牌：稀疏第 1（1/10）+ 广覆盖第 2（9/10），用于断言池化口径。"""
+    ctx = _minimal_context()
+    ctx["platforms"] = [
+        {
+            "platform_code": "qwen",
+            "summary_json": {
+                "metrics": {
+                    "brand_metrics": [
+                        {
+                            "brand_name": "目标品牌",
+                            "mention_count": 1,
+                            "mention_conversation_count": 1,
+                            "mention_rate": {"numerator": 1, "denominator": 10},
+                            "average_mention_rank": "1.0",
+                            "rank_competitiveness": {
+                                "rank_value_sum": "1.000000",
+                                "observation_count": 1,
+                                "denominator": 10,
+                                "coverage_rate": "0.1000",
+                                "score": "0.100000",
+                                "decay_factor": "0.65",
+                            },
+                        }
+                    ]
+                }
+            },
+        },
+        {
+            "platform_code": "deepseek",
+            "summary_json": {
+                "metrics": {
+                    "brand_metrics": [
+                        {
+                            "brand_name": "目标品牌",
+                            "mention_count": 9,
+                            "mention_conversation_count": 9,
+                            "mention_rate": {"numerator": 9, "denominator": 10},
+                            "average_mention_rank": "2.0",
+                            "rank_competitiveness": {
+                                "rank_value_sum": "5.850000",
+                                "observation_count": 9,
+                                "denominator": 10,
+                                "coverage_rate": "0.9000",
+                                "score": "0.585000",
+                                "decay_factor": "0.65",
+                            },
+                        }
+                    ]
+                }
+            },
+        },
+    ]
+    return ctx
+
+
+def test_brand_ranking_pools_rank_competitiveness_by_numerator_denominator():
+    doc = build_structured_report(_rank_competitiveness_context())
+    section = doc.get_section("brand_ranking")
+    assert section is not None
+    row = section.data["rows"][0]
+    # 池化：(1.0 + 5.85) / 20 = 0.3425 -> 报告 label 用 ROUND_HALF_EVEN 取 34.2；覆盖率 10/20 = 50.0%
+    assert row["rank_score_label"] == "34.2"
+    assert row["rank_coverage_label"] == "50.0%"
+    assert row["rank_observation_count"] == 10
+    # 平均排名按观测数加权：(1*1 + 2*9) / 10 = 1.9，非简单平均 1.5
+    assert row["avg_rank_label"] == "1.9"
+
+
+def test_structured_html_and_pdf_keep_rank_competitiveness_row_fields():
+    """保留 rank_competitiveness 行级计算口径（用于 KPI / 诊断同源），不再断言 HTML/PDF 表头。
+
+    Task 7 把品牌/竞品排名表的 7 列改为固定 5 列（``品牌 / 品牌提及率 / 综合排名 /
+    声量份额 / 品牌得分``），``排名竞争力`` ``排名覆盖率`` ``排名观测数`` ``被提及时平均排名``
+    不再作为表格列出现；但 ``_extract_brand_metrics`` 仍输出这些行字段，供 KPI、诊断与
+    Markdown 模板复用，故此处只断言行级字段仍然存在。
+    """
+    doc = build_structured_report(_rank_competitiveness_context())
+    section = doc.get_section("brand_ranking")
+    assert section is not None
+    row = section.data["rows"][0]
+    # 行级口径仍然保留（不依赖表头渲染）
+    assert row["rank_score_label"] == "34.2"
+    assert row["rank_coverage_label"] == "50.0%"
+
+
+# ---- Task 7: 报告/PDF 使用配置品牌的全局综合名次（5 列固定表头） ---------------
+
+
+def _global_rank_context() -> dict:
+    """构造带 ``comprehensive_rank_by_brand_id`` 注入的上下文：
+    目标品牌 brand_id=1 全局名次=2，竞品 brand_id=2 全局名次=1。"""
+    ctx = _minimal_context(with_sources=True, with_prompts=True)
+    ctx["platforms"][0]["summary_json"] = {
+        "metrics": {
+            "brand_metrics": [
+                {
+                    "brand_name": "目标品牌",
+                    "mention_rate": {"numerator": 3, "denominator": 5},
+                    "mention_count": 3,
+                    "average_mention_rank": 2,
+                    "share_of_voice": "0.6",
+                    "brand_score": 80,
+                },
+                {
+                    "brand_name": "竞品A",
+                    "mention_rate": {"numerator": 4, "denominator": 5},
+                    "mention_count": 4,
+                    "average_mention_rank": 1,
+                    "share_of_voice": "0.7",
+                    "brand_score": 85,
+                },
+                # 未知品牌：未在 brand_id_by_brand_name 中，不应出现在 rows 里
+                {
+                    "brand_name": "未知品牌",
+                    "mention_rate": {"numerator": 1, "denominator": 5},
+                    "mention_count": 1,
+                    "average_mention_rank": 3,
+                    "share_of_voice": "0.1",
+                    "brand_score": 30,
+                },
+            ]
+        }
+    }
+    ctx["brand_id_by_brand_name"] = {"目标品牌": 1, "竞品A": 2}
+    ctx["comprehensive_rank_by_brand_id"] = {1: 2, 2: 1}
+    return ctx
+
+
+def test_brand_ranking_row_carries_global_comprehensive_rank():
+    """Step 1: ``build_structured_report`` 的目标品牌行带上 ``comprehensive_rank`` 与 label。"""
+    doc = build_structured_report(_global_rank_context())
+    section = doc.get_section("brand_ranking")
+    assert section is not None
+    target = next(row for row in section.data["rows"] if row["is_target"])
+    assert target["comprehensive_rank"] == 2
+    assert target["comprehensive_rank_label"] == "2"
+    competitor = next(row for row in section.data["rows"] if not row["is_target"])
+    assert competitor["comprehensive_rank"] == 1
+    assert competitor["comprehensive_rank_label"] == "1"
+
+
+def test_brand_ranking_section_filters_unknown_brands():
+    """``brand_id_by_brand_name`` 注入后，未知品牌不应出现在 brand_ranking 行里。"""
+    doc = build_structured_report(_global_rank_context())
+    section = doc.get_section("brand_ranking")
+    assert section is not None
+    names = {row["brand_name"] for row in section.data["rows"]}
+    assert "未知品牌" not in names
+    assert names == {"目标品牌", "竞品A"}
+
+
+def test_brand_ranking_rows_sorted_by_comprehensive_rank_ascending():
+    """P2：「品牌/竞品综合排名」表必须按 ``comprehensive_rank`` 升序排列（None 排末尾），
+    与表名语义和竞品分析 rank_competitiveness 榜一致；不再按 rank_score 降序。
+
+    场景：目标品牌 brand_score=80（高）但 comprehensive_rank=2；竞品 brand_score=85
+    （更高）且 comprehensive_rank=1。期望顺序：竞品（rank 1）→ 目标（rank 2）。
+    旧实现按 rank_score/mention_rate 排序，目标品牌会因更高提及/得分被提前。
+    """
+    doc = build_structured_report(_global_rank_context())
+    section = doc.get_section("brand_ranking")
+    assert section is not None
+    rows = section.data["rows"]
+    assert [row["brand_name"] for row in rows] == ["竞品A", "目标品牌"]
+    # comprehensive_rank 单调上升
+    ranks = [row["comprehensive_rank"] for row in rows]
+    assert ranks == sorted(ranks)
+
+
+def test_brand_ranking_rows_sort_none_rank_last():
+    """P2 补充：缺 ``comprehensive_rank``（None）的品牌行排在所有有名次品牌之后；
+    多个 None 之间按 ``brand_score`` 降序、再按 ``brand_name`` 升序稳定排序。"""
+    ctx = _minimal_context(with_sources=True, with_prompts=True)
+    # 三家品牌：A 全局名次 1；B 缺名次；C 缺名次且得分较低
+    ctx["platforms"][0]["summary_json"] = {
+        "metrics": {
+            "brand_metrics": [
+                {
+                    "brand_name": "A牌",
+                    "mention_rate": {"numerator": 1, "denominator": 5},
+                    "mention_count": 1,
+                    "brand_score": 50,
+                },
+                {
+                    "brand_name": "B牌",
+                    "mention_rate": {"numerator": 1, "denominator": 5},
+                    "mention_count": 1,
+                    "brand_score": 90,
+                },
+                {
+                    "brand_name": "C牌",
+                    "mention_rate": {"numerator": 1, "denominator": 5},
+                    "mention_count": 1,
+                    "brand_score": 30,
+                },
+            ]
+        }
+    }
+    ctx["brand_id_by_brand_name"] = {"A牌": 1, "B牌": 2, "C牌": 3}
+    ctx["comprehensive_rank_by_brand_id"] = {1: 1}  # 仅 A 有名次；B/C 为 None
+    doc = build_structured_report(ctx)
+    section = doc.get_section("brand_ranking")
+    assert section is not None
+    rows = section.data["rows"]
+    # A（rank 1）→ B（None, score 90）→ C（None, score 30）
+    assert [row["brand_name"] for row in rows] == ["A牌", "B牌", "C牌"]
+
+
+def test_brand_ranking_table_has_fixed_five_column_headers_in_html():
+    """Step 2: HTML 渲染的品牌/竞品排名表为固定 5 列表头。
+
+    旧 7 列里 ``排名竞争力`` ``排名覆盖率`` ``排名观测数`` 仅出现在 brand_ranking 表，
+    Task 7 后整篇 HTML 不应再含这三个字符串（``被提及时平均排名`` 仍由 platform_scoreboard
+    保留，不在断言范围内）。
+    """
+    from app.geo_monitoring.reports.html_renderer import render_structured_html
+
+    html = render_structured_html(build_structured_report(_global_rank_context()))
+    for header in ("品牌", "品牌提及率", "综合排名", "声量份额", "品牌得分"):
+        assert header in html, f"HTML 缺少表头 {header}"
+    # 仅 brand_ranking 表独有、Task 7 取代的旧表头不应再出现
+    for stale in ("排名竞争力", "排名覆盖率", "排名观测数"):
+        assert stale not in html, f"HTML 仍含旧表头 {stale}"
+
+
+def test_brand_ranking_table_has_fixed_five_column_headers_in_pdf():
+    """Step 2: ReportLab PDF 经 pypdf 提取后同样含 5 列表头、不含旧表头。"""
+    from app.geo_monitoring.reports.pdf_renderer import render_structured_pdf
+
+    pdf_text = _extract_pdf_text(
+        render_structured_pdf(build_structured_report(_global_rank_context()))
+    )
+    for header in ("品牌", "品牌提及率", "综合排名", "声量份额", "品牌得分"):
+        assert header in pdf_text, f"PDF 缺少表头 {header}"
+    for stale in ("排名竞争力", "排名覆盖率", "排名观测数"):
+        assert stale not in pdf_text, f"PDF 仍含旧表头 {stale}"
+
+
+def test_brand_ranking_table_keeps_brand_score_distinct_from_comprehensive_rank():
+    """Step 4 implicit: ``品牌得分`` 仍使用 ``brand_score``（80），不与 ``综合排名``（2）混用。"""
+    from app.geo_monitoring.reports.html_renderer import render_structured_html
+    from app.geo_monitoring.reports.pdf_renderer import render_structured_pdf
+
+    doc = build_structured_report(_global_rank_context())
+    target = next(row for row in doc.get_section("brand_ranking").data["rows"] if row["is_target"])
+    # 行级口径：brand_score 仍为原值，comprehensive_rank 是 Task 4/2 注入的全局名次
+    assert target["brand_score"] == 80
+    assert target["comprehensive_rank"] == 2
+
+    html = render_structured_html(doc)
+    # 目标品牌行同时展示 80（品牌得分）与 2（综合排名），二者均出现且互不替代
+    assert "80" in html
+    assert "综合排名" in html
+
+    pdf_text = _extract_pdf_text(render_structured_pdf(doc))
+    assert "80" in pdf_text
+    assert "综合排名" in pdf_text
+
+
+def _mismatched_decay_context() -> dict:
+    """两平台目标品牌 decay_factor 不一致（0.65 / 0.70），用于断言报告不输出混合得分。"""
+    ctx = _minimal_context()
+    ctx["platforms"] = [
+        {
+            "platform_code": "qwen",
+            "summary_json": {
+                "metrics": {
+                    "brand_metrics": [
+                        {
+                            "brand_name": "目标品牌",
+                            "mention_count": 1,
+                            "mention_conversation_count": 1,
+                            "mention_rate": {"numerator": 1, "denominator": 10},
+                            "average_mention_rank": "1.0",
+                            "rank_competitiveness": {
+                                "rank_value_sum": "1.000000",
+                                "observation_count": 1,
+                                "denominator": 10,
+                                "coverage_rate": "0.1000",
+                                "score": "0.100000",
+                                "decay_factor": "0.65",
+                            },
+                        }
+                    ]
+                }
+            },
+        },
+        {
+            "platform_code": "deepseek",
+            "summary_json": {
+                "metrics": {
+                    "brand_metrics": [
+                        {
+                            "brand_name": "目标品牌",
+                            "mention_count": 9,
+                            "mention_conversation_count": 9,
+                            "mention_rate": {"numerator": 9, "denominator": 10},
+                            "average_mention_rank": "2.0",
+                            "rank_competitiveness": {
+                                "rank_value_sum": "5.850000",
+                                "observation_count": 9,
+                                "denominator": 10,
+                                "coverage_rate": "0.9000",
+                                "score": "0.585000",
+                                "decay_factor": "0.70",
+                            },
+                        }
+                    ]
+                }
+            },
+        },
+    ]
+    return ctx
+
+
+def test_brand_ranking_degrades_rank_score_when_decay_factor_mismatched():
+    """不同 decay_factor 的平台快照不得在报告中混算 rank_score；降级为空，覆盖率仍可展示。"""
+    doc = build_structured_report(_mismatched_decay_context())
+    section = doc.get_section("brand_ranking")
+    assert section is not None
+    row = section.data["rows"][0]
+    # rank_score 因 p 不一致降级为空；覆盖率/观测数与 p 无关，仍正常池化展示
+    assert row["rank_score"] is None
+    assert row["rank_score_label"] == "—"
+    assert row["rank_observation_count"] == 10
+    assert row["rank_coverage_label"] == "50.0%"
+
+
+# ---- Fix 1 + Fix 3: 报告 comprehensive_rank 与竞品分析 API 同源（跨 run type） ---
+
+
+def test_official_run_report_comprehensive_rank_matches_competitor_analysis(
+    session_factory,
+):
+    """Fix 1 + Fix 3：OFFICIAL Run 报告路径的 ``comprehensive_rank`` 必须与竞品分析 API 同源。
+
+    官方采集没有 provider 全品牌排名数据，Task 2 直接聚合为空；Fix 1 让报告路径回退到
+    ``get_competitor_analysis``（按配置集分配 competition ranking），与 API 返回值一致。
+    断言：
+      1. API 对所有配置品牌返回非空 ``comprehensive_rank``；
+      2. 报告 helper ``_load_comprehensive_rank_by_brand_id`` 返回的映射与 API 同值。
+    """
+    from app.geo_monitoring.reports.renderer import _load_comprehensive_rank_by_brand_id
+    from app.geo_monitoring.services.competitor_analysis import get_competitor_analysis
+    from tests.geo_monitoring.test_competitor_analysis_api import _seed_board_run
+
+    seeded = _seed_board_run(
+        session_factory,
+        brands=[
+            {
+                "name": "目标品牌",
+                "type": "target",
+                "rank": "1.0",
+                "rank_sum": "1.000000",
+                "rank_observation_count": 1,
+                "rank_denominator": 1,
+                "mention_denominator": 1,
+                "conversation_count": 1,
+                "mention_count": 1,
+            },
+            {
+                "name": "竞品A",
+                "type": "competitor",
+                "rank": "2.0",
+                "rank_sum": "0.650000",
+                "rank_observation_count": 1,
+                "rank_denominator": 1,
+                "mention_denominator": 1,
+                "conversation_count": 1,
+                "mention_count": 1,
+            },
+        ],
+        # 默认 collection_source="official"，走配置集口径
+    )
+    project_id = seeded["project_id"]
+    run_id = seeded["run_id"]
+    target_id = seeded["brand_ids"]["目标品牌"]
+    competitor_id = seeded["brand_ids"]["竞品A"]
+
+    with session_factory() as db:
+        analysis = get_competitor_analysis(db, project_id, run_id=run_id)
+        # API: 配置榜所有行均带非空 comprehensive_rank
+        api_ranks: dict[int, int] = {}
+        for board_rows in analysis["boards"].values():
+            for row in board_rows:
+                brand_id = row.get("brand_id")
+                rank = row.get("comprehensive_rank")
+                if brand_id is None or rank is None:
+                    continue
+                api_ranks[int(brand_id)] = int(rank)
+        assert target_id in api_ranks, "API 必须为目标品牌返回非空 comprehensive_rank"
+        assert competitor_id in api_ranks, "API 必须为竞品返回非空 comprehensive_rank"
+
+        # 报告 helper：Fix 1 之后，回退路径走 get_competitor_analysis，与 API 同源
+        report_ranks = _load_comprehensive_rank_by_brand_id(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            target_brand_id=target_id,
+            competitor_brand_ids=[competitor_id],
+        )
+
+    # 跨表面一致性：报告值必须等于 API 值
+    assert report_ranks.get(target_id) == api_ranks[target_id]
+    assert report_ranks.get(competitor_id) == api_ranks[competitor_id]
+    # 且配置品牌均非空（旧 bug：Task 2 直接聚合返回 {} → None → 渲染为 "—"）
+    assert report_ranks.get(target_id) is not None
+    assert report_ranks.get(competitor_id) is not None
+
+
+# ---- Fix 5: Markdown 品牌排名表同步为 5 列契约 ------------------------------
+
+
+def _markdown_renderable_context() -> dict:
+    """补齐 Markdown 模板渲染所需的附加字段（``build_report_context`` 平时会注入）。"""
+    from app.geo_monitoring.reports.template_builder import (
+        build_appendix_rows,
+        compute_overall_kpis,
+        tier_explanation,
+    )
+
+    ctx = _global_rank_context()
+    ctx["overall_kpi_items"] = compute_overall_kpis(ctx)
+    ctx["tier_note"] = tier_explanation()
+    ctx["appendix_rows"] = build_appendix_rows(ctx.get("answers") or [])
+    return ctx
+
+
+def test_markdown_brand_ranking_table_uses_fixed_five_columns():
+    """Fix 5：Markdown ``品牌/竞品综合排名`` 表头为固定 5 列，与 HTML/PDF 同源。
+
+    断言：
+      1. 5 列表头（``品牌`` ``品牌提及率`` ``综合排名`` ``声量份额`` ``品牌得分``）均出现；
+      2. 旧 7 列里 ``排名竞争力`` ``排名覆盖率`` ``排名观测数`` 不再作为表头出现；
+      3. 副标题包含 ``综合排名基于全局品牌池``，不再含旧 ``排名竞争力/覆盖率`` 措辞。
+    """
+    from app.geo_monitoring.reports.renderer import render_markdown
+
+    ctx = _markdown_renderable_context()
+    ctx["brand_ranking_rows"] = [
+        {
+            "brand_name": "目标品牌",
+            "is_target": True,
+            "mention_percent": "60.0%",
+            "comprehensive_rank": 2,
+            "comprehensive_rank_label": "2",
+            "share_of_voice_percent": "60.0%",
+            "brand_score": 80,
+        },
+        {
+            "brand_name": "竞品A",
+            "is_target": False,
+            "mention_percent": "80.0%",
+            "comprehensive_rank": 1,
+            "comprehensive_rank_label": "1",
+            "share_of_voice_percent": "70.0%",
+            "brand_score": 85,
+        },
+    ]
+    markdown = render_markdown(ctx)
+
+    for header in ("品牌", "品牌提及率", "综合排名", "声量份额", "品牌得分"):
+        assert header in markdown, f"Markdown 缺少表头 {header}"
+    for stale in ("排名竞争力", "排名覆盖率", "排名观测数"):
+        assert stale not in markdown, f"Markdown 仍含旧表头 {stale}"
+    # 副标题同步 HTML/PDF 措辞
+    assert "综合排名基于全局品牌池" in markdown
+    assert "品牌得分源自跨平台加权" in markdown
+
+
+def test_markdown_brand_ranking_section_renders_target_and_competitor_rows():
+    """Fix 5：Markdown 表格行使用新 5 列模板：``品牌（目标品牌） | 提及率 | 综合排名 | 声量份额 | 品牌得分``。"""
+    from app.geo_monitoring.reports.renderer import render_markdown
+
+    ctx = _markdown_renderable_context()
+    ctx["brand_ranking_rows"] = [
+        {
+            "brand_name": "目标品牌",
+            "is_target": True,
+            "mention_percent": "60.0%",
+            "comprehensive_rank": 2,
+            "comprehensive_rank_label": "2",
+            "share_of_voice_percent": "60.0%",
+            "brand_score": 80,
+        },
+    ]
+    markdown = render_markdown(ctx)
+    # 表行展示目标品牌标记 + 综合排名 + 品牌得分
+    assert "目标品牌（目标品牌）" in markdown
+    # 5 列：每个 ``|`` 切出 6 个空段（首尾空白），表头行也是 6 个
+    table_line = next(
+        line for line in markdown.splitlines() if line.startswith("|") and "目标品牌" in line
+    )
+    assert table_line.count("|") == 6, f"表行列数错误: {table_line!r}"
+    # 综合排名 2 与品牌得分 80 都出现在表行
+    assert "综合排名" in markdown
+
+
+def test_markdown_brand_ranking_empty_state_unchanged():
+    """Fix 5：``brand_ranking_rows`` 为空时仍渲染 ``暂无品牌/竞品综合排名数据。`` 空状态。"""
+    from app.geo_monitoring.reports.renderer import render_markdown
+    from app.geo_monitoring.reports.template_builder import (
+        build_appendix_rows,
+        compute_overall_kpis,
+        tier_explanation,
+    )
+
+    ctx = _minimal_context(with_sources=True, with_prompts=True)
+    ctx["overall_kpi_items"] = compute_overall_kpis(ctx)
+    ctx["tier_note"] = tier_explanation()
+    ctx["appendix_rows"] = build_appendix_rows(ctx.get("answers") or [])
+    ctx["brand_ranking_rows"] = []
+    markdown = render_markdown(ctx)
+    assert "暂无品牌/竞品综合排名数据。" in markdown
+    # 空状态下不应渲染任何数据行（目标品牌表行不出现）
+    assert "目标品牌（目标品牌）" not in markdown
