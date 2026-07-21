@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
@@ -509,7 +509,7 @@ def _precomputed_overall_trend_payload(
 
     return {
         "run_id": row.run_id,
-        "platform_code": None,
+        "platform_code": row.platform_code,
         "brand_id": row.brand_id,
         "metric_code": metric_code,
         "numerator": None,
@@ -528,41 +528,18 @@ def _precomputed_overall_trend_payload(
     }
 
 
-def _build_precomputed_overall_trend_page(
+def _select_precomputed_trend_candidates(
     db: Session,
     *,
-    project_id: int,
-    metric_code: str,
-    brand_id: int | None,
-    brand_ids: list[int] | None,
-    start_at: datetime | None,
-    end_at: datetime | None,
+    conditions: list[Any],
     page: int,
     page_size: int,
-) -> dict[str, Any]:
-    """预计算整体标量指标（如 brand_comprehensive_rank）的整体趋势序列。
+) -> tuple[list[MetricSnapshot], int]:
+    """按品牌维度同一日历日保留最新快照，返回分页候选行 + 总数。
 
-    与 ``_build_overall_trend_page`` 的核心差异：
-    - 只读取 ``platform_code IS NULL`` 快照（Task 4 写入的 canonical 整体行）；
-    - 直接返回 ``metric_value``，不进入分子分母比率聚合（序数排名不可求和/平均/池化）；
-    - 沿用既有“同一日历日只保留最新 run”的去重规则（按 brand + 日历日分组），同刻以 max(id) 兜底。
+    复用于整体(NULL)/单平台快照读取与多平台组合实时计算：同一品牌同一日历日多次 run
+    只保留 ``snapshot_at`` 最新一条（同刻以 ``max(id)`` 兜底），保证三种模式同日去重与分页口径一致。
     """
-    conditions: list[Any] = [
-        MetricSnapshot.project_id == project_id,
-        MetricSnapshot.metric_code == metric_code,
-        MetricSnapshot.is_deleted.is_(False),
-        MetricSnapshot.prompt_id.is_(None),
-        MetricSnapshot.platform_code.is_(None),
-    ]
-    if brand_id is not None:
-        conditions.append(MetricSnapshot.brand_id == brand_id)
-    elif brand_ids:
-        conditions.append(MetricSnapshot.brand_id.in_(brand_ids))
-    if start_at is not None:
-        conditions.append(MetricSnapshot.snapshot_at >= start_at)
-    if end_at is not None:
-        conditions.append(MetricSnapshot.snapshot_at <= end_at)
-
     snap_date = _snapshot_calendar_date(MetricSnapshot.snapshot_at).label("snap_date")
     max_at_per_day = (
         select(
@@ -609,6 +586,74 @@ def _build_precomputed_overall_trend_page(
         .scalars()
         .all()
     )
+    return rows, total
+
+
+def _precomputed_trend_conditions(
+    *,
+    project_id: int,
+    metric_code: str,
+    brand_id: int | None,
+    brand_ids: list[int] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    platform_code: str | None,
+) -> list[Any]:
+    """预计算标量指标趋势基础条件；``platform_code=None`` 限定整体(IS NULL)，单平台限等值。"""
+    conditions: list[Any] = [
+        MetricSnapshot.project_id == project_id,
+        MetricSnapshot.metric_code == metric_code,
+        MetricSnapshot.is_deleted.is_(False),
+        MetricSnapshot.prompt_id.is_(None),
+    ]
+    if platform_code is None:
+        conditions.append(MetricSnapshot.platform_code.is_(None))
+    else:
+        conditions.append(MetricSnapshot.platform_code == platform_code)
+    if brand_id is not None:
+        conditions.append(MetricSnapshot.brand_id == brand_id)
+    elif brand_ids:
+        conditions.append(MetricSnapshot.brand_id.in_(brand_ids))
+    if start_at is not None:
+        conditions.append(MetricSnapshot.snapshot_at >= start_at)
+    if end_at is not None:
+        conditions.append(MetricSnapshot.snapshot_at <= end_at)
+    return conditions
+
+
+def _build_precomputed_overall_trend_page(
+    db: Session,
+    *,
+    project_id: int,
+    metric_code: str,
+    brand_id: int | None,
+    brand_ids: list[int] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    page: int,
+    page_size: int,
+    platform_code: str | None = None,
+) -> dict[str, Any]:
+    """预计算标量指标（如 brand_comprehensive_rank）的快照趋势序列。
+
+    与 ``_build_overall_trend_page`` 的核心差异：
+    - 读取整体或单平台快照（``platform_code=None``=整体 IS NULL，单平台=该平台等值）；
+    - 直接返回 ``metric_value``，不进入分子分母比率聚合（序数排名不可求和/平均/池化）；
+    - 沿用既有“同一日历日只保留最新 run”的去重规则（按 brand + 日历日分组），同刻以 max(id) 兜底；
+    - 基线比较条件同样包含 ``platform_code`` 条件，保证单平台基线不与整体或其它平台混合。
+    """
+    conditions = _precomputed_trend_conditions(
+        project_id=project_id,
+        metric_code=metric_code,
+        brand_id=brand_id,
+        brand_ids=brand_ids,
+        start_at=start_at,
+        end_at=end_at,
+        platform_code=platform_code,
+    )
+    rows, total = _select_precomputed_trend_candidates(
+        db, conditions=conditions, page=page, page_size=page_size
+    )
 
     brand_ids_in_page = {row.brand_id for row in rows if row.brand_id is not None}
     baseline_metadata_by_brand = _resolve_precomputed_baseline_metadata(
@@ -625,6 +670,186 @@ def _build_precomputed_overall_trend_page(
         )
         for row in rows
     ]
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+def _build_multi_platform_combo_trend_page(
+    db: Session,
+    *,
+    project_id: int,
+    metric_code: str,
+    brand_id: int | None,
+    brand_ids: list[int] | None,
+    platform_codes: list[str],
+    start_at: datetime | None,
+    end_at: datetime | None,
+    page: int,
+    page_size: int,
+) -> dict[str, Any]:
+    """多平台组合实时趋势：候选点来自整体快照(platform_code IS NULL)，按归一化平台组合在所选平台 Anser 全集上重算。
+
+    - 候选点 / 总数 / 同日去重 / 分页与整体快照路径同口径（整体快照决定候选）；
+    - 每个不同 ``run_id`` 调一次 ``aggregate_all_observed_brand_rankings``，``decay_factor`` / ``calculation_version``
+      取自该 Run 整体快照 ``metric_json``，显式传入聚合，避免历史结果随当前配置漂移；
+    - 缺失合法 ``decay_factor``、不支持的计算版本或组合内无有效 Anser 时返回 null 指标点且
+      ``is_comparable=false``，不回退整体名次；只读，不写、不更新、不删除任何快照。
+    """
+    # 候选点始终来自整体快照（platform_code IS NULL），保证 total 不随实时过滤漂移。
+    conditions = _precomputed_trend_conditions(
+        project_id=project_id,
+        metric_code=metric_code,
+        brand_id=brand_id,
+        brand_ids=brand_ids,
+        start_at=start_at,
+        end_at=end_at,
+        platform_code=None,
+    )
+    rows, total = _select_precomputed_trend_candidates(
+        db, conditions=conditions, page=page, page_size=page_size
+    )
+
+    brand_ids_in_page = {row.brand_id for row in rows if row.brand_id is not None}
+    baseline_metadata_by_brand = _resolve_precomputed_baseline_metadata(
+        db,
+        conditions=conditions,
+        brand_ids=brand_ids_in_page,
+    )
+
+    # 每个不同 run_id 聚合一次（懒导入避免与 provider_brand_analysis 形成模块级循环依赖）。
+    from app.geo_monitoring.services.provider_brand_analysis import (
+        aggregate_all_observed_brand_rankings,
+    )
+
+    candidate_metric_json_by_run: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        candidate_metric_json_by_run.setdefault(row.run_id, row.metric_json or {})
+
+    # 所选平台在每个候选 Run 的有效 Anser 覆盖集合（与聚合 valid_answer 同口径：task success + 正文非空）。
+    # 只有覆盖全部请求平台时才允许 is_comparable 生效；部分平台缺有效 Anser 时强制 is_comparable=false（仍返回实际计算的 rank）。
+    requested_platform_codes = list(platform_codes)
+    covered_platforms_by_run: dict[int, set[str]] = {
+        run_id: set() for run_id in candidate_metric_json_by_run
+    }
+    if candidate_metric_json_by_run:
+        coverage_rows = db.execute(
+            select(QueryTask.run_id, Answer.platform_code)
+            .select_from(Answer)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .where(
+                QueryTask.run_id.in_(candidate_metric_json_by_run.keys()),
+                QueryTask.is_deleted.is_(False),
+                QueryTask.status == "success",
+                Answer.is_deleted.is_(False),
+                Answer.platform_code.in_(requested_platform_codes),
+                or_(
+                    Answer.normalized_text.is_not(None) & (Answer.normalized_text != ""),
+                    Answer.raw_text != "",
+                ),
+            )
+            .distinct()
+        ).all()
+        for run_id, platform_code in coverage_rows:
+            if platform_code:
+                covered_platforms_by_run.setdefault(run_id, set()).add(platform_code)
+
+    aggregate_by_run: dict[int, list | None] = {}
+    for run_id, run_metric_json in candidate_metric_json_by_run.items():
+        decay_raw = run_metric_json.get("decay_factor")
+        calculation_version = run_metric_json.get("calculation_version")
+        if calculation_version != 1 or decay_raw is None:
+            aggregate_by_run[run_id] = None
+            continue
+        try:
+            decay_factor = Decimal(str(decay_raw))
+        except (ArithmeticError, ValueError):
+            aggregate_by_run[run_id] = None
+            continue
+        # NaN/Infinity 解析不抛错但会污染排名计算甚至触发 InvalidOperation；视为非法 decay，该点返回 null。
+        if not decay_factor.is_finite():
+            aggregate_by_run[run_id] = None
+            continue
+        aggregate_by_run[run_id] = aggregate_all_observed_brand_rankings(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            platform_codes=list(platform_codes),
+            start_at=None,
+            end_at=None,
+            decay_factor=decay_factor,
+        )
+
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        metric_json = row.metric_json or {}
+        decay_raw = metric_json.get("decay_factor")
+        calculation_version = metric_json.get("calculation_version")
+        ranking_scope = metric_json.get("ranking_scope")
+
+        baseline = baseline_metadata_by_brand.get(row.brand_id) or {}
+        baseline_metric_json = baseline.get("metric_json") or {}
+        metadata_comparable = (
+            row.prompt_set_version == baseline.get("prompt_set_version")
+            and decay_raw == baseline_metric_json.get("decay_factor")
+            and ranking_scope == baseline_metric_json.get("ranking_scope")
+            and calculation_version == baseline_metric_json.get("calculation_version")
+        )
+
+        aggregated_rows = aggregate_by_run.get(row.run_id)
+        brand_result = None
+        cohort_size = 0
+        if aggregated_rows is not None:
+            cohort_size = len(aggregated_rows)
+            brand_result = next(
+                (r for r in aggregated_rows if r.brand_id == row.brand_id),
+                None,
+            )
+
+        valid_version = calculation_version == 1
+        valid_decay = decay_raw is not None
+        has_rank = (
+            brand_result is not None and brand_result.comprehensive_rank is not None
+        )
+        # 只有覆盖全部请求平台时元数据可比性才生效；部分平台缺有效 Anser 强制不可比。
+        all_platforms_covered = set(requested_platform_codes).issubset(
+            covered_platforms_by_run.get(row.run_id, set())
+        )
+        if has_rank and valid_version and valid_decay:
+            metric_value_str = str(
+                Decimal(brand_result.comprehensive_rank).quantize(_PRECOMPUTED_VALUE_QUANT)
+            )
+            rank_score = (
+                str(brand_result.rank_score)
+                if brand_result.rank_score is not None
+                else None
+            )
+            is_comparable = bool(metadata_comparable and all_platforms_covered)
+        else:
+            metric_value_str = None
+            rank_score = None
+            is_comparable = False
+            cohort_size = 0
+
+        items.append(
+            {
+                "run_id": row.run_id,
+                "platform_code": None,
+                "brand_id": row.brand_id,
+                "metric_code": metric_code,
+                "numerator": None,
+                "denominator": None,
+                "metric_value": metric_value_str,
+                "prompt_set_version": row.prompt_set_version,
+                "snapshot_at": row.snapshot_at.isoformat(),
+                "completeness_rate": str(row.completeness_rate),
+                "platform_scope": PLATFORM_SCOPE_OVERALL,
+                "rank_score": rank_score,
+                "cohort_size": cohort_size,
+                "ranking_scope": ranking_scope,
+                "decay_factor": str(decay_raw) if decay_raw is not None else None,
+                "calculation_version": calculation_version,
+                "is_comparable": is_comparable,
+            }
+        )
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
@@ -665,9 +890,11 @@ def build_project_trends(
         has_brand_dimension=has_brand_dimension,
     )
 
-    # 预计算整体标量指标（如 brand_comprehensive_rank）：序数不可作为比率聚合，
-    # 必须固定 platform_scope=overall、指定品牌维度、且不允许平台过滤；命中后直接走
-    # 专用读取路径，跳过下文针对比率/计数指标的 overall / per_platform 聚合。
+    # 预计算标量指标（如 brand_comprehensive_rank）：序数不可作为比率聚合，必须固定 platform_scope=overall、指定品牌维度。
+    # 平台范围归一化后分派三条只读路径：
+    #   - 无平台过滤            -> 整体快照(platform_code IS NULL)
+    #   - 单平台(code/去重后 1 个) -> 单平台快照(platform_code == code)
+    #   - 多平台(去重后 >=2 个) -> 所选平台 Anser 全集实时重算，不写快照
     if resolved_metric_code in _OVERALL_PRECOMPUTED_SCALAR_METRICS:
         if platform_scope != PLATFORM_SCOPE_OVERALL:
             raise BusinessException(
@@ -679,12 +906,37 @@ def build_project_trends(
                 code=40067,
                 message="brand_comprehensive_rank 必须指定 brand_id 或 brand_ids",
             )
-        if platform_code or normalized_platform_codes:
+        if platform_code and normalized_platform_codes:
             raise BusinessException(
-                code=40068,
-                message="brand_comprehensive_rank 不支持 platform_code/platform_codes",
+                code=40065,
+                message="brand_comprehensive_rank 的 platform_code 与 platform_codes 不能同时传入",
             )
         _validate_trend_brand_scope(db, project_id, brand_id, brand_ids)
+        # 归一化平台范围：platform_code 优先；否则看 platform_codes 去重后个数决定单平台/多平台；均缺省走整体。
+        if platform_code is not None:
+            single_platform_code: str | None = platform_code
+            combo_platform_codes: list[str] | None = None
+        elif normalized_platform_codes and len(normalized_platform_codes) >= 2:
+            single_platform_code = None
+            combo_platform_codes = list(normalized_platform_codes)
+        else:
+            single_platform_code = (
+                normalized_platform_codes[0] if normalized_platform_codes else None
+            )
+            combo_platform_codes = None
+        if combo_platform_codes is not None:
+            return _build_multi_platform_combo_trend_page(
+                db,
+                project_id=project_id,
+                metric_code=resolved_metric_code,
+                brand_id=brand_id,
+                brand_ids=brand_ids,
+                platform_codes=combo_platform_codes,
+                start_at=start_at,
+                end_at=end_at,
+                page=page,
+                page_size=page_size,
+            )
         return _build_precomputed_overall_trend_page(
             db,
             project_id=project_id,
@@ -695,6 +947,7 @@ def build_project_trends(
             end_at=end_at,
             page=page,
             page_size=page_size,
+            platform_code=single_platform_code,
         )
 
     if platform_scope == PLATFORM_SCOPE_OVERALL and platform_code:

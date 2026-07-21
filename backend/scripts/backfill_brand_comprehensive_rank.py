@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session  # noqa: E402
 from app.core.database import SessionLocal  # noqa: E402
 from app.core.timezone import to_store  # noqa: E402
 from app.geo_monitoring.agents.nodes import (  # noqa: E402
+    _resolve_run_platform_codes,
     _upsert_run_comprehensive_rank_snapshots,
 )
 from app.geo_monitoring.models import (  # noqa: E402
@@ -184,25 +185,30 @@ def backfill_brand_comprehensive_ranks(
 
         scanned_runs += 1
 
-        # 与 Task 4 _upsert_run_comprehensive_rank_snapshots 完全一致的筛选：
-        # brand_id 在 {target, *competitors} 中且 comprehensive_rank 非 None。
+        # 与 _upsert_run_comprehensive_rank_snapshots 同口径：整体(NULL) + 各单平台范围内，
+        # brand_id 属于 {target, *competitors} 且 comprehensive_rank 非 None 才落快照。
+        # dry-run 必须把整体和单平台计划写入数都计入，避免只统计整体导致回填规模被低估。
         active_brand_ids: set[int] = {target.id}
         active_brand_ids.update(competitor.id for competitor in competitors)
-        global_rows = aggregate_all_observed_brand_rankings(
-            db,
-            project_id=run.project_id,
-            run_id=run.id,
-            platform_codes=None,
-            start_at=None,
-            end_at=None,
-        )
-        planned_for_run = sum(
-            1
-            for row in global_rows
-            if row.brand_id is not None
-            and row.brand_id in active_brand_ids
-            and row.comprehensive_rank is not None
-        )
+        run_platform_codes = _resolve_run_platform_codes(db, run)
+        scopes = [None, *run_platform_codes]
+        planned_for_run = 0
+        for scope in scopes:
+            scope_rows = aggregate_all_observed_brand_rankings(
+                db,
+                project_id=run.project_id,
+                run_id=run.id,
+                platform_codes=[scope] if scope is not None else None,
+                start_at=None,
+                end_at=None,
+            )
+            planned_for_run += sum(
+                1
+                for row in scope_rows
+                if row.brand_id is not None
+                and row.brand_id in active_brand_ids
+                and row.comprehensive_rank is not None
+            )
         planned_snapshots += planned_for_run
 
         if dry_run:
