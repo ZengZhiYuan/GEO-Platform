@@ -29,6 +29,7 @@ from app.geo_monitoring.models import (
     Answer,
     AnswerBrandResult,
     AnswerCitation,
+    AnswerProviderBrandRanking,
     Brand,
     MonitorProject,
     MonitorRun,
@@ -546,3 +547,238 @@ def test_deterministic_metrics_persisted_before_llm_survive_crash(session_factor
             )
         ).scalars().all()
         assert len(snapshots) == 1
+
+
+def _seed_molizhishu_run(
+    db,
+    *,
+    competitor_count: int = 1,
+    platforms: tuple[str, ...] = ("qwen",),
+) -> dict[str, Any]:
+    """构造 molizhishu 采集 Run：target + N 个竞品，每答案落地 provider 品牌排名。"""
+    project = MonitorProject(
+        project_name="综合排名快照测试",
+        status="active",
+        official_domain="example.com",
+    )
+    db.add(project)
+    db.flush()
+
+    target = Brand(
+        project_id=project.id,
+        brand_name="目标品牌",
+        brand_type="target",
+        status="active",
+    )
+    competitors = [
+        Brand(
+            project_id=project.id,
+            brand_name=f"竞品{chr(ord('A') + i)}",
+            brand_type="competitor",
+            status="active",
+        )
+        for i in range(competitor_count)
+    ]
+    db.add_all([target, *competitors])
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="分析集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="a1",
+        prompt_text="哪个品牌更好？",
+    )
+    db.add(prompt)
+    db.flush()
+
+    for code in platforms:
+        db.add(
+            AIPlatform(
+                platform_code=code,
+                platform_name=code,
+                model_name=f"{code}-model",
+                enabled=True,
+            )
+        )
+
+    run = MonitorRun(
+        run_no=f"RUN-SNAPSHOT-{competitor_count}",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=list(platforms),
+        status="completed",
+        collection_status="completed",
+        analysis_status="pending",
+        total_tasks=len(platforms),
+        expected_query_count=len(platforms),
+        succeeded_tasks=len(platforms),
+        valid_answer_count=len(platforms),
+        collection_source="molizhishu",
+    )
+    db.add(run)
+    db.flush()
+
+    now = datetime.now(timezone.utc)
+    for platform_code in platforms:
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code=platform_code,
+            idempotency_key=f"snapshot-{run.id}-{platform_code}",
+            status="success",
+            completed_at=now,
+            finished_at=now,
+        )
+        db.add(task)
+        db.flush()
+
+        answer = Answer(
+            task_id=task.id,
+            platform_code=platform_code,
+            prompt_id=prompt.id,
+            raw_text=f"{platform_code} 推荐目标品牌",
+            normalized_text=f"{platform_code} 推荐目标品牌",
+            model_name=f"{platform_code}-model",
+        )
+        db.add(answer)
+        db.flush()
+
+        # molizhishu provider 品牌排名：目标 rank=1，竞品 rank=2..N
+        rankings = [
+            AnswerProviderBrandRanking(
+                answer_id=answer.id,
+                provider_name="molizhishu",
+                brand_id=target.id,
+                provider_brand_name=target.brand_name,
+                normalized_brand_name=target.brand_name,
+                is_target=True,
+                in_all_rankings=True,
+                in_competitor_rankings=False,
+                all_rank=1,
+                effective_rank=1,
+                effective_rank_source="all_rankings",
+            )
+        ]
+        for offset, comp in enumerate(competitors):
+            rank = offset + 2
+            rankings.append(
+                AnswerProviderBrandRanking(
+                    answer_id=answer.id,
+                    provider_name="molizhishu",
+                    brand_id=comp.id,
+                    provider_brand_name=comp.brand_name,
+                    normalized_brand_name=comp.brand_name,
+                    is_target=False,
+                    in_all_rankings=True,
+                    in_competitor_rankings=True,
+                    all_rank=rank,
+                    effective_rank=rank,
+                    effective_rank_source="all_rankings",
+                )
+            )
+        db.add_all(rankings)
+
+    db.commit()
+    return {
+        "run_id": run.id,
+        "project_id": project.id,
+        "target_brand_id": target.id,
+        "competitor_brand_ids": [c.id for c in competitors],
+        "platforms": platforms,
+    }
+
+
+def test_molizhishu_run_persists_brand_comprehensive_rank_snapshots(session_factory):
+    """molizhishu Run 分析收尾后，target + 全部竞品都写入 brand_comprehensive_rank 快照。"""
+    llm = FakeLLMClient()
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db, competitor_count=1)
+
+    with session_factory() as db:
+        result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+    assert result["analysis_status"] == "completed"
+
+    with session_factory() as db:
+        rows = db.execute(
+            select(MetricSnapshot).where(
+                MetricSnapshot.run_id == seeded["run_id"],
+                MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                MetricSnapshot.is_deleted.is_(False),
+            )
+        ).scalars().all()
+
+        expected_brand_ids = {seeded["target_brand_id"]} | set(
+            seeded["competitor_brand_ids"]
+        )
+        assert {row.brand_id for row in rows} == expected_brand_ids
+        assert all(row.platform_code is None for row in rows)
+        assert all(row.prompt_id is None for row in rows)
+        assert all(row.metric_value is not None for row in rows)
+
+
+def test_molizhishu_force_reanalyze_soft_deletes_stale_competitor_snapshot(
+    session_factory,
+):
+    """强制重分析对 brand_comprehensive_rank 快照幂等：被降级为 candidate 的旧竞品快照软删。"""
+    llm = FakeLLMClient()
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db, competitor_count=2)
+        demoted_id = seeded["competitor_brand_ids"][0]
+        remaining_id = seeded["competitor_brand_ids"][1]
+        target_id = seeded["target_brand_id"]
+
+    with session_factory() as db:
+        first = run_analysis(db, seeded["run_id"], llm_client=llm)
+        assert first["analysis_status"] == "completed"
+
+    # 第一次分析后：目标 + 两个竞品都落快照
+    with session_factory() as db:
+        rows = db.execute(
+            select(MetricSnapshot).where(
+                MetricSnapshot.run_id == seeded["run_id"],
+                MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                MetricSnapshot.is_deleted.is_(False),
+            )
+        ).scalars().all()
+        assert {row.brand_id for row in rows} == {target_id, demoted_id, remaining_id}
+
+    # 将其中一个竞品降级为 candidate
+    with session_factory() as db:
+        demoted = db.get(Brand, demoted_id)
+        demoted.brand_type = "candidate"
+        db.commit()
+
+    # 强制重分析：不应触发唯一索引冲突
+    with session_factory() as db:
+        second = run_analysis(db, seeded["run_id"], llm_client=llm)
+        assert second["analysis_status"] == "completed"
+
+    with session_factory() as db:
+        active = db.execute(
+            select(MetricSnapshot).where(
+                MetricSnapshot.run_id == seeded["run_id"],
+                MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                MetricSnapshot.is_deleted.is_(False),
+            )
+        ).scalars().all()
+        assert {row.brand_id for row in active} == {target_id, remaining_id}
+
+        # 旧竞品快照仍存在但被软删（无重复行、无唯一索引冲突）
+        demoted_rows = db.execute(
+            select(MetricSnapshot).where(
+                MetricSnapshot.run_id == seeded["run_id"],
+                MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                MetricSnapshot.brand_id == demoted_id,
+            )
+        ).scalars().all()
+        assert len(demoted_rows) == 1
+        assert demoted_rows[0].is_deleted is True

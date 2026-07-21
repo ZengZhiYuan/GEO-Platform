@@ -137,9 +137,12 @@ REPORT_STORAGE_DIR=./data/reports
 
 - **bootstrap 连接参数**：`NACOS_SERVER_ADDRESSES`（`host:port`，`/nacos` 由 SDK 补齐）、`NACOS_NAMESPACE`、`NACOS_GROUP`、`NACOS_CONFIG_DATA_ID`、`NACOS_USERNAME`、`NACOS_PASSWORD` 只能来自 `.env` / 进程环境变量，**不会从 Nacos 获取**，也**不会被 Nacos 下发的同名键覆盖**。
 - **优先级**：Nacos > 进程环境变量 > `.env`。
+- **加载时机**：业务配置只在应用启动时拉取一次并由 Settings 缓存；修改 Nacos 后需要**重启 API、worker 和 scheduler**，不实现热更新或 listener。
 - **故障行为**：启用后若 Nacos 连不上 / 鉴权失败 / 配置为空，应用启动 **fail-fast**；运行期 `/ready` 同样会把空配置或探测失败判为 `not_ready`。
 - **安全**：真实凭据与业务密钥只写本地 `.env`；拉取使用 `no_snapshot=True`，不在本地落盘含密钥的配置快照。
 - 禁用：保持 `NACOS_ENABLED=false`，行为与未接入时完全一致。
+
+业务分析配置示例：排名竞争力得分的衰减因子 `RANK_COMPETITIVENESS_DECAY_FACTOR`（指数排名价值 `u(r)=p**(r-1)`，默认 `0.65`，合法范围 `0.5 < p < 1`）即可通过 Nacos properties 下发；`p` 变更后历史运行趋势不再可比，旧开发快照需重新分析。
 
 ### 2. 执行迁移
 

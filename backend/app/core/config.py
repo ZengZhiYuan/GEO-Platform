@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -284,6 +285,15 @@ class Settings(BaseSettings):
     # 分析可靠性：running 卡死的 stale 判定与自动重试上限
     ANALYSIS_STALE_SECONDS: int = 900
     ANALYSIS_MAX_AUTO_RETRIES: int = 3
+
+    # 排名竞争力得分衰减因子 p：指数排名价值 u(r) = p ** (r - 1)。
+    # 合法范围 0.5 < p < 1；默认 0.65。配置来源优先级与其它业务键一致：
+    # Nacos > 进程环境变量 > .env > 默认值。修改后需重启 API/worker/scheduler（无热更新）。
+    RANK_COMPETITIVENESS_DECAY_FACTOR: Decimal = Field(
+        default=Decimal("0.65"),
+        gt=Decimal("0.5"),
+        lt=Decimal("1"),
+    )
 
     # AI 生成辅助（O5）
     AI_GENERATION_LLM_ENABLED: bool = True
@@ -615,6 +625,12 @@ class Settings(BaseSettings):
             "debug": self.DEBUG,
             "timezone": self.APP_TIMEZONE,
             **self.connection_targets_summary(),
+            "analysis": {
+                # Decimal 以字符串输出，避免序列化为 float 丢失精度或泄露内部表示
+                "rank_competitiveness_decay_factor": str(
+                    self.RANK_COMPETITIVENESS_DECAY_FACTOR
+                ),
+            },
             "collection": {
                 "request_timeout_seconds": self.COLLECTION_REQUEST_TIMEOUT_SECONDS,
                 "max_attempts": self.COLLECTION_MAX_ATTEMPTS,

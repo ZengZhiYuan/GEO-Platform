@@ -232,7 +232,7 @@
             <table>
               <thead>
                 <tr>
-                  <th>AI 平台</th><th>综合得分</th><th>品牌提及率</th><th class="num">Top1</th><th class="num">Top3</th><th>平均排名</th><th>提及情况</th>
+                  <th>AI 平台</th><th>综合得分</th><th>品牌提及率</th><th class="num">Top1</th><th class="num">Top3</th><th>被提及时平均排名</th><th>提及情况</th>
                 </tr>
               </thead>
               <tbody>
@@ -253,18 +253,18 @@
         </section>
       {%- elif section.code == "brand_ranking" -%}
         <section class="block" data-code="{{ section.code }}">
-          <h2>{{ section.title }}<span class="h2-sub">目标品牌高亮显示</span></h2>
+          <h2>{{ section.title }}<span class="h2-sub">综合排名基于全局品牌池的位置；品牌得分源自跨平台加权</span></h2>
           <div class="table-wrap">
             <table>
               <thead>
-                <tr><th>品牌</th><th>品牌提及率</th><th>平均排名</th><th>声量份额</th><th class="num">品牌得分</th></tr>
+                <tr><th>品牌</th><th>品牌提及率</th><th class="num">综合排名</th><th>声量份额</th><th class="num">品牌得分</th></tr>
               </thead>
               <tbody>
                 {%- for row in section.data.rows -%}
                   <tr class="{% if row.is_target %}row-target{% endif %}">
                     <td>{{ row.brand_name }}{% if row.is_target %}（目标品牌）{% endif %}</td>
                     <td><div class="bar-cell"><div class="bar"><div class="bar-fill tone-{% if row.is_target %}accent{% else %}good{% endif %}" style="width: {{ row.mention_width }}%"></div></div><span class="pct">{{ row.mention_percent }}</span></div></td>
-                    <td>{{ row.avg_rank_label }}</td>
+                    <td class="num">{{ row.comprehensive_rank_label }}</td>
                     <td>{{ row.share_of_voice_percent }}</td>
                     <td class="num">{{ row.brand_score if row.brand_score is not none else "—" }}</td>
                   </tr>

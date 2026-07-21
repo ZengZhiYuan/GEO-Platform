@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 
-from app.geo_monitoring.analysis.dto import AnswerInput, BrandMetricsRow, BrandMentionInput, RateMetric
+from app.geo_monitoring.analysis.dto import AnswerInput, BrandMetricsRow, BrandMentionInput, RankCompetitivenessMetric, RateMetric
 from app.geo_monitoring.analysis.metrics import compute_rate, filter_valid_answers, resolve_brand_rank
 
 _SCORE_QUANT = Decimal("0.000001")
@@ -22,6 +22,13 @@ class BrandProfile:
     brand_id: int
     brand_name: str
     category: str
+
+
+# 指数排名价值：第 1 名贡献 p**0=1，第 r 名贡献 p**(r-1)
+def rank_value_for_position(rank: int, *, decay_factor: Decimal) -> Decimal:
+    if rank <= 0:
+        raise ValueError("rank must be a positive integer")
+    return decay_factor ** (rank - 1)
 
 
 # 从单条回答中查找指定品牌的提及记录
@@ -91,6 +98,48 @@ def compute_average_mention_rank(
         return None
     value = Decimal(sum(ranks)) / Decimal(len(ranks))
     return value.quantize(_SCORE_QUANT, rounding=ROUND_HALF_UP)
+
+
+# 计算指定品牌的排名竞争力得分（覆盖率校正的指数排名价值 u(r)=p**(r-1)）
+def compute_rank_competitiveness(
+    answers: list[AnswerInput],
+    brand_id: int,
+    *,
+    decay_factor: Decimal,
+) -> RankCompetitivenessMetric:
+    valid_answers = filter_valid_answers(answers)
+    rank_value_sum = Decimal("0")
+    observation_count = 0
+
+    for answer in valid_answers:
+        rank = _rank_in_answer(answer, brand_id)
+        if rank is None or rank <= 0:
+            continue
+        # 指数排名价值：第 1 名贡献 p**0=1，第 r 名贡献 p**(r-1)
+        rank_value_sum += rank_value_for_position(rank, decay_factor=decay_factor)
+        observation_count += 1
+
+    denominator = len(valid_answers)
+    quantized_sum = rank_value_sum.quantize(
+        _SCORE_QUANT,
+        rounding=ROUND_HALF_UP,
+    )
+    coverage_rate = compute_rate(observation_count, denominator)
+    score = None
+    if denominator > 0:
+        score = (rank_value_sum / Decimal(denominator)).quantize(
+            _SCORE_QUANT,
+            rounding=ROUND_HALF_UP,
+        )
+
+    return RankCompetitivenessMetric(
+        rank_value_sum=quantized_sum,
+        observation_count=observation_count,
+        denominator=denominator,
+        coverage_rate=coverage_rate,
+        score=score,
+        decay_factor=decay_factor,
+    )
 
 
 # 计算各品牌在对话中的声量份额（SOV）
@@ -216,6 +265,7 @@ def compute_brand_metrics_rows(
     answers: list[AnswerInput],
     *,
     brands: tuple[BrandProfile, ...],
+    decay_factor: Decimal,
     avg_rank_display_limit: int = _DEFAULT_AVG_RANK_DISPLAY_LIMIT,
 ) -> list[BrandMetricsRow]:
     brand_ids = tuple(brand.brand_id for brand in brands)
@@ -249,6 +299,9 @@ def compute_brand_metrics_rows(
         mention_rate = compute_brand_mention_rate(answers, brand.brand_id)
         mention_rate_percent = _to_percent(mention_rate.rate)
         average_rank = compute_average_mention_rank(answers, brand.brand_id)
+        rank_competitiveness = compute_rank_competitiveness(
+            answers, brand.brand_id, decay_factor=decay_factor
+        )
         sentiment = compute_positive_neutral_sentiment(answers, brand.brand_id)
         sentiment_percent = _to_percent(sentiment.rate)
         mention_count = mention_counts[brand.brand_id]
@@ -262,6 +315,7 @@ def compute_brand_metrics_rows(
                 mention_rate=mention_rate,
                 mention_rate_percent=mention_rate_percent,
                 average_mention_rank=average_rank,
+                rank_competitiveness=rank_competitiveness,
                 share_of_voice=sov_by_brand.get(brand.brand_id),
                 positive_neutral_sentiment_percent=sentiment_percent,
                 brand_score=compute_brand_score(
