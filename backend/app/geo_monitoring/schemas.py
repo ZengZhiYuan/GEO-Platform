@@ -983,10 +983,23 @@ class CitationRead(BaseModel):
     url: str | None
     domain: str | None
     source_type: str | None
+    # 枚举中文描述；仅 source_type 有值时由展示字典填充
+    source_type_name: str | None = None
     quoted_text: str | None
     site_name: str | None = None
     icon_url: str | None = None
     is_citation: bool = True
+
+    @model_validator(mode="after")
+    def fill_source_type_name(self) -> "CitationRead":
+        if self.source_type_name is not None:
+            return self
+        if not (self.source_type and self.source_type.strip()):
+            return self
+        from app.geo_monitoring.services.metadata import resolve_display_source_type
+
+        _, self.source_type_name = resolve_display_source_type(self.source_type)
+        return self
 
 
 class BrandResultRead(BaseModel):

@@ -1,5 +1,5 @@
 from app.geo_monitoring.models import AIPlatform
-from app.geo_monitoring.schemas import PlatformEndpointOut, PlatformEndpointType
+from app.geo_monitoring.schemas import CitationRead, PlatformEndpointOut, PlatformEndpointType
 from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
 
 import pytest
@@ -222,6 +222,59 @@ def test_source_types_returns_display_dictionary_and_storage_mappings(client):
     )
     assert official_mapping["display_code"] == "enterprise_official"
     assert official_mapping["display_label"]
+
+
+def test_citation_read_fills_source_type_name_from_display_dictionary():
+    citation = CitationRead(
+        id=1,
+        answer_id=10,
+        citation_no=1,
+        title="杭州必打卡景点榜",
+        url="https://m.ctrip.com/example",
+        domain="m.ctrip.com",
+        source_type="ota_travel",
+        quoted_text=None,
+    )
+    assert citation.source_type == "ota_travel"
+    assert citation.source_type_name == "OTA/旅行平台"
+
+    legacy = CitationRead(
+        id=2,
+        answer_id=10,
+        citation_no=2,
+        title=None,
+        url=None,
+        domain=None,
+        source_type="web",
+        quoted_text=None,
+    )
+    assert legacy.source_type == "web"
+    assert legacy.source_type_name == "新闻/行业媒体"
+
+    missing = CitationRead(
+        id=3,
+        answer_id=10,
+        citation_no=3,
+        title=None,
+        url=None,
+        domain=None,
+        source_type=None,
+        quoted_text=None,
+    )
+    assert missing.source_type is None
+    assert missing.source_type_name is None
+
+    blank = CitationRead(
+        id=4,
+        answer_id=10,
+        citation_no=4,
+        title=None,
+        url=None,
+        domain=None,
+        source_type="  ",
+        quoted_text=None,
+    )
+    assert blank.source_type_name is None
 
 
 def test_platform_endpoints_returns_all_platforms_without_truncation(client, session_factory):
