@@ -140,6 +140,11 @@ def _snapshot_at_for_backfill(run: MonitorRun) -> datetime:
     return to_store(raw)
 
 
+def _ranking_scopes_for_run(db: Session, run: MonitorRun) -> tuple[str | None, ...]:
+    """返回综合排名回填范围：整体(NULL) + Run 中每个单平台。"""
+    return (None, *_resolve_run_platform_codes(db, run))
+
+
 def backfill_brand_comprehensive_ranks(
     db: Session,
     *,
@@ -190,10 +195,8 @@ def backfill_brand_comprehensive_ranks(
         # dry-run 必须把整体和单平台计划写入数都计入，避免只统计整体导致回填规模被低估。
         active_brand_ids: set[int] = {target.id}
         active_brand_ids.update(competitor.id for competitor in competitors)
-        run_platform_codes = _resolve_run_platform_codes(db, run)
-        scopes = [None, *run_platform_codes]
         planned_for_run = 0
-        for scope in scopes:
+        for scope in _ranking_scopes_for_run(db, run):
             scope_rows = aggregate_all_observed_brand_rankings(
                 db,
                 project_id=run.project_id,

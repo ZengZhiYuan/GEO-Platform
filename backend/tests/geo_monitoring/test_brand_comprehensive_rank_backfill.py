@@ -502,6 +502,20 @@ def _active_brand_scopes(db, run_id: int) -> dict[int, set[str | None]]:
     return by_brand
 
 
+def _active_rank_value(
+    db, *, run_id: int, brand_id: int, platform_code: str | None
+) -> Decimal:
+    return db.execute(
+        select(MetricSnapshot.metric_value).where(
+            MetricSnapshot.run_id == run_id,
+            MetricSnapshot.metric_code == "brand_comprehensive_rank",
+            MetricSnapshot.brand_id == brand_id,
+            MetricSnapshot.platform_code == platform_code,
+            MetricSnapshot.is_deleted.is_(False),
+        )
+    ).scalar_one()
+
+
 def test_backfill_writes_overall_and_per_platform_without_combo(db):
     """回填同时写入整体和各单平台快照，不生成任何多平台组合快照。"""
     seeded = _seed_molizhishu_run(
@@ -527,6 +541,65 @@ def test_backfill_writes_overall_and_per_platform_without_combo(db):
     # platform_code 只能是 NULL/单平台编码，不存在任何组合键 -> 无组合快照
     assert scopes[target_id] == {None, "qwen", "deepseek"}
     assert scopes[comp_id] == {None, "qwen", "deepseek"}
+
+
+def test_backfill_calculates_each_platform_independently(db):
+    """单平台快照必须按该平台独立聚合，不能复用整体综合排名。"""
+    seeded = _seed_molizhishu_run(
+        db,
+        run_no="RUN-BF-MULTI-VALUES",
+        competitor_count=1,
+        platforms=("qwen", "deepseek"),
+    )
+    run_id = seeded["run_id"]
+    target_id = seeded["target_brand_id"]
+    comp_id = seeded["competitor_brand_ids"][0]
+
+    deepseek_rows = db.execute(
+        select(AnswerProviderBrandRanking)
+        .join(Answer, Answer.id == AnswerProviderBrandRanking.answer_id)
+        .where(
+            Answer.platform_code == "deepseek",
+            AnswerProviderBrandRanking.brand_id.in_([target_id, comp_id]),
+        )
+    ).scalars()
+    for row in deepseek_rows:
+        if row.brand_id == target_id:
+            row.all_rank = 3
+            row.effective_rank = 3
+        else:
+            row.all_rank = 1
+            row.effective_rank = 1
+    db.commit()
+
+    result = backfill_brand_comprehensive_ranks(
+        db,
+        project_id=seeded["project_id"],
+        run_id=run_id,
+        batch_size=100,
+        dry_run=False,
+    )
+
+    assert result.planned_snapshots == 6
+    assert result.written_snapshots == 6
+    assert _active_rank_value(
+        db, run_id=run_id, brand_id=target_id, platform_code="qwen"
+    ) == Decimal("1")
+    assert _active_rank_value(
+        db, run_id=run_id, brand_id=comp_id, platform_code="qwen"
+    ) == Decimal("2")
+    assert _active_rank_value(
+        db, run_id=run_id, brand_id=target_id, platform_code="deepseek"
+    ) == Decimal("2")
+    assert _active_rank_value(
+        db, run_id=run_id, brand_id=comp_id, platform_code="deepseek"
+    ) == Decimal("1")
+    assert _active_rank_value(
+        db, run_id=run_id, brand_id=target_id, platform_code=None
+    ) == Decimal("2")
+    assert _active_rank_value(
+        db, run_id=run_id, brand_id=comp_id, platform_code=None
+    ) == Decimal("1")
 
 
 def test_backfill_falls_back_to_answer_platform_set(db):
