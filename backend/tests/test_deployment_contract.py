@@ -125,12 +125,14 @@ def test_dockerignore_excludes_manual_scripts_and_dev_artifacts():
 def test_jenkins_uses_scm_tag_without_latest_tag_fallback():
     jenkinsfile = read_root_file("Jenkinsfile")
 
-    assert "env.TAG_NAME?.trim()" in jenkinsfile
-    assert "env.BRANCH_NAME?.trim()" in jenkinsfile
-    assert "git show-ref --verify --quiet" in jenkinsfile
     assert "params.TAG?.trim()" in jenkinsfile
+    assert 'branches: [[name: "refs/tags/${env.SELECTED_TAG}"]]' in jenkinsfile
+    assert "userRemoteConfigs: scm.userRemoteConfigs" in jenkinsfile
+    assert "extensions: [[$class: 'CleanCheckout']]" in jenkinsfile
     assert "git tag --sort=-version:refname" not in jenkinsfile
-    assert "if (checkoutRequired)" in jenkinsfile
+    assert "env.TAG_NAME?.trim()" not in jenkinsfile
+    assert "env.BRANCH_NAME?.trim()" not in jenkinsfile
+    assert "git show-ref --verify --quiet" not in jenkinsfile
 
 
 def test_jenkins_ci_context_includes_tests_without_weakening_production_context():
@@ -216,10 +218,87 @@ def test_jenkins_refresh_only_skips_checkout_build_and_deploy():
     assert "expression { return params.REFRESH_ONLY }" in refresh_stage
     assert "Jenkins 参数配置已刷新" in refresh_stage
     assert "expression { return !params.REFRESH_ONLY }" in checkout_stage
-    assert "checkout scm" in checkout_stage
+    assert "$class: 'GitSCM'" in checkout_stage
+    assert 'branches: [[name: "refs/tags/${env.SELECTED_TAG}"]]' in checkout_stage
     assert "expression { return !params.REFRESH_ONLY }" in build_stage
     assert "expression { return !params.REFRESH_ONLY }" in deploy_stage
     assert "if (params.REFRESH_ONLY)" in post_actions
+
+
+def test_jenkins_worker_and_scheduler_restarts_are_opt_in_per_service():
+    jenkinsfile = read_root_file("Jenkinsfile")
+    deploy_stage = jenkinsfile.split("stage('Deploy')", 1)[1].split("post {", 1)[0]
+
+    expected_params = {
+        "RESTART_WORKER_COLLECTION": "worker-collection",
+        "RESTART_WORKER_ANALYSIS": "worker-analysis",
+        "RESTART_WORKER_REPORT": "worker-report",
+        "RESTART_SCHEDULER": "scheduler",
+    }
+
+    for param_name, service_name in expected_params.items():
+        assert re.search(
+            rf"booleanParam\(\s*name: '{param_name}',\s*defaultValue: false,",
+            jenkinsfile,
+        )
+        assert f"if (params.{param_name})" in deploy_stage
+        assert f"restartServices << '{service_name}'" in deploy_stage
+
+    assert "env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')" in deploy_stage
+    assert 'if [ -n "$RESTART_BACKGROUND_SERVICES" ]; then' in deploy_stage
+    assert "docker compose stop $RESTART_BACKGROUND_SERVICES" in deploy_stage
+    assert "docker compose up -d --no-build $RESTART_BACKGROUND_SERVICES" in deploy_stage
+    assert (
+        "docker compose stop worker-collection worker-analysis worker-report scheduler"
+        not in jenkinsfile
+    )
+    assert (
+        "docker compose up -d --no-build worker-collection worker-analysis worker-report scheduler"
+        not in jenkinsfile
+    )
+    assert "docker compose up -d --no-build api" in deploy_stage
+
+
+def test_prod_jenkins_worker_and_scheduler_restarts_are_opt_in_per_service():
+    jenkinsfile = read_root_file("Jenkinsfile.prod")
+    deploy_stage = jenkinsfile.split("stage('Transfer and Deploy')", 1)[1].split(
+        "post {", 1
+    )[0]
+
+    expected_params = {
+        "RESTART_WORKER_COLLECTION": "worker-collection",
+        "RESTART_WORKER_ANALYSIS": "worker-analysis",
+        "RESTART_WORKER_REPORT": "worker-report",
+        "RESTART_SCHEDULER": "scheduler",
+    }
+
+    for param_name, service_name in expected_params.items():
+        assert re.search(
+            rf"booleanParam\(\s*name: '{param_name}',\s*defaultValue: false,",
+            jenkinsfile,
+        )
+        assert f"if (params.{param_name})" in deploy_stage
+        assert f"restartServices << '{service_name}'" in deploy_stage
+
+    assert "env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')" in deploy_stage
+    assert '"$RESTART_BACKGROUND_SERVICES" <<' in deploy_stage
+    assert 'RESTART_BACKGROUND_SERVICES="$6"' in deploy_stage
+    assert 'if [ -n "$RESTART_BACKGROUND_SERVICES" ]; then' in deploy_stage
+    assert "docker compose stop $RESTART_BACKGROUND_SERVICES" in deploy_stage
+    assert (
+        "docker compose up -d --no-build --pull never $RESTART_BACKGROUND_SERVICES"
+        in deploy_stage
+    )
+    assert (
+        "docker compose stop worker-collection worker-analysis worker-report scheduler"
+        not in jenkinsfile
+    )
+    assert (
+        "docker compose up -d --no-build --pull never worker-collection "
+        "worker-analysis worker-report scheduler"
+        not in jenkinsfile
+    )
+    assert "docker compose up -d --no-build --pull never api" in deploy_stage
 
 
 def test_jenkins_builds_fail_fast_when_local_playwright_base_is_missing():
@@ -247,8 +326,8 @@ def test_prod_jenkins_is_manual_and_uses_bound_ssh_credentials():
     assert "credentialsId: 'geo-platform-prod-ssh'" in jenkinsfile
     assert "credentialsId: 'geo-platform-prod-known-hosts'" in jenkinsfile
     assert "StrictHostKeyChecking=yes" in jenkinsfile
-    assert "stage('Approve Production Deployment')" in jenkinsfile
-    assert "input message:" in jenkinsfile
+    assert "stage('Validate Production Target')" in jenkinsfile
+    assert "input message:" not in jenkinsfile
 
 
 def test_prod_jenkins_transfers_verified_image_archive_without_registry():
@@ -271,21 +350,19 @@ def test_prod_jenkins_preserves_release_order_after_docker_load():
     jenkinsfile = read_root_file("Jenkinsfile.prod")
 
     load_image = jenkinsfile.index('gzip -dc "$REMOTE_PACKAGE" | docker load')
-    stop_workers = jenkinsfile.index(
-        "docker compose stop worker-collection worker-analysis worker-report scheduler"
-    )
+    stop_workers_guard = jenkinsfile.index('if [ -n "$RESTART_BACKGROUND_SERVICES" ]; then')
+    stop_workers = jenkinsfile.index("docker compose stop $RESTART_BACKGROUND_SERVICES")
     migrate = jenkinsfile.index(
-        "docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head"
+        "docker compose run --rm -T api python -m alembic -c backend/alembic.ini upgrade head"
     )
     start_workers = jenkinsfile.index(
-        "docker compose up -d --no-build --pull never "
-        "worker-collection worker-analysis worker-report scheduler"
+        "docker compose up -d --no-build --pull never $RESTART_BACKGROUND_SERVICES"
     )
     start_api = jenkinsfile.index(
         "docker compose up -d --no-build --pull never api"
     )
 
-    assert load_image < stop_workers < migrate < start_workers < start_api
+    assert load_image < stop_workers_guard < stop_workers < migrate < start_workers < start_api
 
 
 def test_legacy_workers_package_is_removed():

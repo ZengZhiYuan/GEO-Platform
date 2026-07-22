@@ -108,6 +108,26 @@ pipeline {
             defaultValue: false,
             description: '是否运行后端监测域回归测试；临时默认关闭。'
         )
+        booleanParam(
+            name: 'RESTART_WORKER_COLLECTION',
+            defaultValue: false,
+            description: '部署时是否重启采集 Worker（worker-collection）；默认不重启。'
+        )
+        booleanParam(
+            name: 'RESTART_WORKER_ANALYSIS',
+            defaultValue: false,
+            description: '部署时是否重启分析 Worker（worker-analysis）；默认不重启。'
+        )
+        booleanParam(
+            name: 'RESTART_WORKER_REPORT',
+            defaultValue: false,
+            description: '部署时是否重启报告 Worker（worker-report）；默认不重启。'
+        )
+        booleanParam(
+            name: 'RESTART_SCHEDULER',
+            defaultValue: false,
+            description: '部署时是否重启 Scheduler（scheduler）；默认不重启。'
+        )
     }
 
     stages {
@@ -238,13 +258,38 @@ docker build \
                 expression { return !params.REFRESH_ONLY }
             }
             steps {
+                script {
+                    def restartServices = []
+                    if (params.RESTART_WORKER_COLLECTION) {
+                        restartServices << 'worker-collection'
+                    }
+                    if (params.RESTART_WORKER_ANALYSIS) {
+                        restartServices << 'worker-analysis'
+                    }
+                    if (params.RESTART_WORKER_REPORT) {
+                        restartServices << 'worker-report'
+                    }
+                    if (params.RESTART_SCHEDULER) {
+                        restartServices << 'scheduler'
+                    }
+                    env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')
+                    if (env.RESTART_BACKGROUND_SERVICES) {
+                        echo "本次将重启后台服务：${env.RESTART_BACKGROUND_SERVICES}"
+                    } else {
+                        echo '本次未选择重启 worker/scheduler 后台服务。'
+                    }
+                }
                 sh '''set -e
 cd "$DEPLOY_PATH"
 export APP_IMAGE_TAG="$SELECTED_TAG"
 docker compose config --quiet
-docker compose stop worker-collection worker-analysis worker-report scheduler
+if [ -n "$RESTART_BACKGROUND_SERVICES" ]; then
+    docker compose stop $RESTART_BACKGROUND_SERVICES
+fi
 docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head
-docker compose up -d --no-build worker-collection worker-analysis worker-report scheduler
+if [ -n "$RESTART_BACKGROUND_SERVICES" ]; then
+    docker compose up -d --no-build $RESTART_BACKGROUND_SERVICES
+fi
 docker compose up -d --no-build api
 docker compose ps
 '''
