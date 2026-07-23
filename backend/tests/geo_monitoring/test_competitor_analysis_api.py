@@ -24,7 +24,10 @@ from app.geo_monitoring.models import (
     QueryTask,
 )
 from app.geo_monitoring.agents.llm import UnconfiguredAgentLLMClient
-from app.geo_monitoring.schemas import CompetitorAnalysisOut
+from app.geo_monitoring.schemas import (
+    CompetitorAnalysisOut,
+    GlobalBrandRankingPageRead,
+)
 from app.geo_monitoring.services.analysis import PlatformAnalysis, run_analysis
 from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
 from tests.geo_monitoring.agents.test_graph import FakeLLMClient, _seed_run
@@ -1351,12 +1354,15 @@ def test_competitor_analysis_v1_prefix_matches_v0(client, session_factory):
 
 
 # ---------------------------------------------------------------------------
-# Task 3：全品牌综合名次注入配置榜 + 独立分页全品牌榜。
-# - molizhishu 运行：comprehensive_rank_scope=all_observed，调用 Task 2 聚合
+# Task 3：全品牌综合名次注入配置榜 + 独立分页全品牌榜接口。
+# - 概览接口不再返回 global_rank_competitiveness，也不再接受 global_rank_page /
+#   global_rank_page_size；全品牌分页榜由独立接口
+#   GET /competitor-analysis/global-rank-competitiveness 提供。
+# - molizhishu 运行：概览 comprehensive_rank_scope=all_observed，仍调用 Task 2 聚合
 #   一次（实时按 platform_codes/start_at/end_at 重算，不读快照），把同一
-#   comprehensive_rank 注入 4 个配置榜，并独立分页输出全品牌榜。
-# - 官方采集运行：comprehensive_rank_scope=configured，仅配置集内排名，
-#   global_rank_competitiveness.items=[]。
+#   comprehensive_rank 注入 4 个配置榜与 kpis.comprehensive_rank；独立接口同样实时重算。
+# - 官方采集运行：概览 comprehensive_rank_scope=configured，仅配置集内排名；
+#   独立接口全品牌榜 items=[]、ranking_scope="configured"。
 # ---------------------------------------------------------------------------
 
 
@@ -1586,8 +1592,8 @@ def _seed_molizhishu_global_rank_run(
 def test_competitor_analysis_global_rank_not_compressed_by_configured_filter(
     client, session_factory
 ):
-    """目标全局名次 #2，未被配置榜过滤为 #1；comprehensive_rank_scope=all_observed，
-    全品牌榜 items[0] 是未知品牌。"""
+    """目标全局名次 #2，未被配置榜过滤为 #1；comprehensive_rank_scope=all_observed。
+    概览不再返回全品牌分页榜，全品牌榜 items[0] 是未知品牌由独立接口提供。"""
     seeded = _seed_molizhishu_global_rank_run(
         session_factory,
         platforms=(
@@ -1606,27 +1612,36 @@ def test_competitor_analysis_global_rank_not_compressed_by_configured_filter(
             ),
         ),
     )
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    )
-    data = response.json()["data"]
-    assert data["comprehensive_rank_scope"] == "all_observed"
+    project_id = seeded["project_id"]
+    overview = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
+    ).json()["data"]
+    # 概览不再返回全品牌分页榜
+    assert "global_rank_competitiveness" not in overview
+    assert overview["comprehensive_rank_scope"] == "all_observed"
 
     target_board_row = next(
         row
-        for row in data["boards"]["rank_competitiveness"]
+        for row in overview["boards"]["rank_competitiveness"]
         if row["is_target"]
     )
     assert target_board_row["comprehensive_rank"] == 2
-    assert data["kpis"]["comprehensive_rank"] == 2
+    assert overview["kpis"]["comprehensive_rank"] == 2
 
-    global_items = data["global_rank_competitiveness"]["items"]
+    # 全品牌榜走独立接口，复用同一聚合口径
+    global_data = client.get(
+        f"/api/geo-monitoring/projects/{project_id}"
+        "/competitor-analysis/global-rank-competitiveness"
+    ).json()["data"]
+    GlobalBrandRankingPageRead.model_validate(global_data)
+    global_items = global_data["items"]
     assert global_items
     assert global_items[0]["is_configured"] is False
     assert global_items[0]["comprehensive_rank"] == 1
-    assert data["global_rank_competitiveness"]["ranking_scope"] == "all_observed"
-    assert data["global_rank_competitiveness"]["cohort_size"] == len(global_items)
-    assert data["global_rank_competitiveness"]["total"] == len(global_items)
+    assert global_data["ranking_scope"] == "all_observed"
+    assert global_data["cohort_size"] == len(global_items)
+    assert global_data["total"] == len(global_items)
+
     # 4 个配置榜同一品牌共享同一 comprehensive_rank
     target_ranks = {
         row["comprehensive_rank"]
@@ -1636,7 +1651,7 @@ def test_competitor_analysis_global_rank_not_compressed_by_configured_filter(
             "rank_competitiveness",
             "mention_count",
         )
-        for row in data["boards"][board_name]
+        for row in overview["boards"][board_name]
         if row["is_target"]
     }
     assert target_ranks == {2}
@@ -1646,7 +1661,7 @@ def test_competitor_analysis_global_rank_filter_recomputes_live(
     client, session_factory
 ):
     """同一 Run 两平台：目标全平台综合名次 #2，过滤单平台后名次 #1，
-    platform_codes 实时重算而非读取未过滤快照。"""
+    platform_codes 实时重算而非读取未过滤快照。概览与独立接口均按筛选重算。"""
     seeded = _seed_molizhishu_global_rank_run(
         session_factory,
         platforms=(
@@ -1668,36 +1683,44 @@ def test_competitor_analysis_global_rank_filter_recomputes_live(
             ),
         ),
     )
+    project_id = seeded["project_id"]
 
-    all_response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    )
-    all_data = all_response.json()["data"]
-    assert all_data["comprehensive_rank_scope"] == "all_observed"
+    all_overview = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
+    ).json()["data"]
+    assert "global_rank_competitiveness" not in all_overview
+    assert all_overview["comprehensive_rank_scope"] == "all_observed"
     # 跨两平台：未知X score=0.825 (1.0+0.65)/2，目标 score=0.711250 (1.0+0.4225)/2
-    assert all_data["kpis"]["comprehensive_rank"] == 2
-    assert all_data["global_rank_competitiveness"]["items"][0]["brand_key"] == "未知X"
-    assert (
-        all_data["global_rank_competitiveness"]["items"][0]["comprehensive_rank"] == 1
-    )
+    assert all_overview["kpis"]["comprehensive_rank"] == 2
 
-    filtered_response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis",
+    all_global = client.get(
+        f"/api/geo-monitoring/projects/{project_id}"
+        "/competitor-analysis/global-rank-competitiveness"
+    ).json()["data"]
+    assert all_global["items"][0]["brand_key"] == "未知X"
+    assert all_global["items"][0]["comprehensive_rank"] == 1
+
+    filtered_overview = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
         params={"platform_codes": ["molizhishu_doubao_web"]},
-    )
-    filtered_data = filtered_response.json()["data"]
+    ).json()["data"]
     # 仅豆包平台：目标 1.0 / 1 = 1.0 第 1，未知X 0.65 / 1 = 0.65 第 2
-    assert filtered_data["kpis"]["comprehensive_rank"] == 1
-    assert (
-        filtered_data["global_rank_competitiveness"]["items"][0]["is_target"] is True
-    )
+    assert filtered_overview["kpis"]["comprehensive_rank"] == 1
+
+    filtered_global = client.get(
+        f"/api/geo-monitoring/projects/{project_id}"
+        "/competitor-analysis/global-rank-competitiveness",
+        params={"platform_codes": ["molizhishu_doubao_web"]},
+    ).json()["data"]
+    assert filtered_global["items"][0]["is_target"] is True
     # Task 2 把所有配置品牌（目标 + 竞品A）都以零分桶加入全品牌榜，故总数 = 目标 + 未知X + 竞品A = 3
-    assert filtered_data["global_rank_competitiveness"]["total"] == 3
+    assert filtered_global["total"] == 3
 
 
 def test_competitor_analysis_configured_scope_for_official_run(client, session_factory):
-    """官方采集运行：comprehensive_rank_scope=configured，全品牌榜 items=[]，
-    所有配置榜行拿到非空 comprehensive_rank。"""
+    """官方采集运行：概览 comprehensive_rank_scope=configured 且不再含全品牌榜，
+    所有配置榜行拿到非空 comprehensive_rank；独立接口全品牌榜 items=[]、
+    ranking_scope="configured"。"""
     seeded = _seed_board_run(
         session_factory,
         brands=[
@@ -1725,15 +1748,12 @@ def test_competitor_analysis_configured_scope_for_official_run(client, session_f
             },
         ],
     )
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    )
-    data = response.json()["data"]
+    project_id = seeded["project_id"]
+    data = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
+    ).json()["data"]
+    assert "global_rank_competitiveness" not in data
     assert data["comprehensive_rank_scope"] == "configured"
-    assert data["global_rank_competitiveness"]["items"] == []
-    assert data["global_rank_competitiveness"]["total"] == 0
-    assert data["global_rank_competitiveness"]["cohort_size"] == 0
-    assert data["global_rank_competitiveness"]["ranking_scope"] == "configured"
     assert data["kpis"]["comprehensive_rank"] is not None
     board = data["boards"]["rank_competitiveness"]
     assert board
@@ -1741,3 +1761,138 @@ def test_competitor_analysis_configured_scope_for_official_run(client, session_f
     # 目标在配置集内排名 #1
     target_row = next(row for row in board if row["is_target"])
     assert target_row["comprehensive_rank"] == 1
+
+    global_data = client.get(
+        f"/api/geo-monitoring/projects/{project_id}"
+        "/competitor-analysis/global-rank-competitiveness"
+    ).json()["data"]
+    GlobalBrandRankingPageRead.model_validate(global_data)
+    assert global_data["items"] == []
+    assert global_data["total"] == 0
+    assert global_data["cohort_size"] == 0
+    assert global_data["ranking_scope"] == "configured"
+
+
+def test_competitor_analysis_overview_omits_global_rank_field_and_params(
+    client, session_factory
+):
+    """概览接口移除 global_rank_competitiveness 出参与 global_rank_page/
+    global_rank_page_size 入参：传入旧分页参数不再影响概览，也不返回全品牌榜。"""
+    seeded = _seed_molizhishu_global_rank_run(
+        session_factory,
+        platforms=(
+            (
+                "molizhishu_doubao_web",
+                "豆包",
+                [
+                    {"brand": None, "normalized_name": "未知品牌", "rank": 1},
+                    {"brand": "target", "normalized_name": "目标品牌", "rank": 2},
+                ],
+            ),
+        ),
+        competitors=(),
+    )
+    project_id = seeded["project_id"]
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
+        params={"global_rank_page": 2, "global_rank_page_size": 5},
+    )
+    assert response.json()["code"] == 0
+    data = response.json()["data"]
+    assert "global_rank_competitiveness" not in data
+    # 旧分页参数已被忽略：概览目标综合名次与默认请求一致（#2）
+    assert data["kpis"]["comprehensive_rank"] == 2
+
+
+def test_competitor_analysis_schema_has_no_global_rank_field():
+    assert "global_rank_competitiveness" not in CompetitorAnalysisOut.model_fields
+
+
+def test_global_rank_competitiveness_pagination(client, session_factory):
+    """独立接口在全量排名完成后按 page/page_size 切片，名次延续全量结果不重编号。"""
+    seeded = _seed_molizhishu_global_rank_run(
+        session_factory,
+        platforms=(
+            (
+                "molizhishu_doubao_web",
+                "豆包",
+                [
+                    {"brand": "target", "normalized_name": "目标品牌", "rank": 1},
+                    {"brand": None, "normalized_name": "未知A", "rank": 2},
+                    {"brand": None, "normalized_name": "未知B", "rank": 3},
+                    {"brand": None, "normalized_name": "未知C", "rank": 4},
+                    {"brand": None, "normalized_name": "未知D", "rank": 5},
+                ],
+            ),
+        ),
+        competitors=(),
+    )
+    project_id = seeded["project_id"]
+    base = (
+        f"/api/geo-monitoring/projects/{project_id}"
+        "/competitor-analysis/global-rank-competitiveness"
+    )
+
+    page1 = client.get(base, params={"page": 1, "page_size": 2}).json()["data"]
+    page2 = client.get(base, params={"page": 2, "page_size": 2}).json()["data"]
+
+    assert page1["total"] == 5
+    assert page1["cohort_size"] == 5
+    assert page1["page"] == 1
+    assert page1["page_size"] == 2
+    assert [item["comprehensive_rank"] for item in page1["items"]] == [1, 2]
+    # 第二页名次延续全量结果，不从 1 重编号
+    assert [item["comprehensive_rank"] for item in page2["items"]] == [3, 4]
+    assert page2["page"] == 2
+
+
+def test_global_rank_competitiveness_v1_prefix_matches_v0(client, session_factory):
+    """新接口在 /api/geo-monitoring 与 /api/v1/geo-monitoring 前缀下行为一致。"""
+    seeded = _seed_molizhishu_global_rank_run(
+        session_factory,
+        platforms=(
+            (
+                "molizhishu_doubao_web",
+                "豆包",
+                [
+                    {"brand": None, "normalized_name": "未知品牌", "rank": 1},
+                    {"brand": "target", "normalized_name": "目标品牌", "rank": 2},
+                ],
+            ),
+        ),
+        competitors=(),
+    )
+    project_id = seeded["project_id"]
+    v0 = client.get(
+        f"/api/geo-monitoring/projects/{project_id}"
+        "/competitor-analysis/global-rank-competitiveness"
+    ).json()["data"]
+    v1 = client.get(
+        f"/api/v1/geo-monitoring/projects/{project_id}"
+        "/competitor-analysis/global-rank-competitiveness"
+    ).json()["data"]
+    assert v0["ranking_scope"] == "all_observed"
+    assert v0 == v1
+
+
+def test_global_rank_competitiveness_run_id_belongs_to_other_project(
+    client, session_factory
+):
+    """新接口的 run_id 跨项目隔离：run_id 不属于 path 中的 project 时返回 40400，
+    与概览接口同口径（复用 _resolve_run），租户边界不因新接口绕过。"""
+    with session_factory() as db:
+        seeded_a = _seed_run_without_analysis(db)
+        project_b = MonitorProject(
+            project_name="其他项目",
+            status="active",
+            official_domain="other.com",
+        )
+        db.add(project_b)
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_b.id}"
+        "/competitor-analysis/global-rank-competitiveness",
+        params={"run_id": seeded_a["run_id"]},
+    )
+    assert response.json()["code"] == 40400
