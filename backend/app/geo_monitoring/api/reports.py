@@ -18,13 +18,15 @@ from app.geo_monitoring.reports.storage import (
     ReportStorage,
     create_run_reports,
     delete_report,
-    generate_report_content,
     get_report,
     list_run_reports,
     read_report_bytes,
 )
 from app.geo_monitoring.reports.template_builder import build_structured_report
+from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.services.runs import get_run
+from app.worker.actors.report import generate_report_task
+
 router = APIRouter()
 
 _CONTENT_TYPES = {
@@ -62,21 +64,47 @@ def _storage() -> ReportStorage:
     return ReportStorage(get_settings().REPORT_STORAGE_DIR)
 
 
-@router.post("/runs/{run_id}/reports", summary="创建并生成监测报告")
-# 为运行创建报告记录并同步生成文件内容
+def _mark_report_enqueue_failed(
+    db: Session,
+    reports: list[GeoReport],
+    *,
+    failed_from_index: int,
+    exc: Exception,
+) -> None:
+    message = f"报告生成任务入队失败：{exc}"
+    failed_reports = reports[failed_from_index:]
+    for report in failed_reports:
+        report.status = "failed"
+        report.error_message = message
+    if failed_reports:
+        run = db.get(MonitorRun, failed_reports[0].run_id)
+        if run is not None:
+            run.report_status = "failed"
+    db.commit()
+
+
+@router.post("/runs/{run_id}/reports", summary="创建监测报告生成任务")
+# 为运行创建报告记录并交由报告 worker 异步生成文件内容
 def create_run_report(
     payload: ReportCreateRequest,
     run_id: int = Path(..., ge=1),
     db: Session = Depends(get_db),
 ) -> dict:
     reports = create_run_reports(db, run_id, formats=payload.formats)
-    storage = _storage()
-    completed: list[GeoReport] = []
-    # 逐份生成并写入存储
-    for report in reports:
-        row = generate_report_content(db, report.id, storage=storage)
-        completed.append(row)
-    return success({"run_id": run_id, "reports": [_report_payload(item) for item in completed]})
+    for index, report in enumerate(reports):
+        try:
+            generate_report_task.send(report.id)
+        except Exception as exc:
+            _mark_report_enqueue_failed(
+                db,
+                reports,
+                failed_from_index=index,
+                exc=exc,
+            )
+            raise
+    return success(
+        {"run_id": run_id, "reports": [_report_payload(item) for item in reports]}
+    )
 
 
 @router.get("/runs/{run_id}/reports/preview", summary="预览结构化 HTML 报告")

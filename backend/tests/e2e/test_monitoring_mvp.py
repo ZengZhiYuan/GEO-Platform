@@ -16,6 +16,7 @@ from app.geo_monitoring.schemas import ScheduleCreate
 from app.geo_monitoring.services import schedules as schedule_service
 from app.scheduler import jobs as scheduler_jobs
 from app.worker.actors.analysis import analyze_run
+from app.worker.actors.report import generate_report_task
 from tests.e2e.conftest import (
     MOCK_QWEN_KEY,
     configure_mock_collection_runtime,
@@ -89,8 +90,21 @@ def test_monitoring_mvp_mock_end_to_end(
         json={"formats": ["md", "html"]},
     ).json()
     assert report_resp["code"] == 0
-    report_id = report_resp["data"]["reports"][0]["id"]
+    reports = report_resp["data"]["reports"]
+    for report in reports:
+        pending_meta = client.get(
+            f"/api/geo-monitoring/reports/{report['id']}"
+        ).json()["data"]
+        assert pending_meta["status"] == "pending"
+        generate_report_task(report["id"])
+        completed_meta = client.get(
+            f"/api/geo-monitoring/reports/{report['id']}"
+        ).json()["data"]
+        assert completed_meta["status"] == "completed"
+
+    report_id = reports[0]["id"]
     meta = client.get(f"/api/geo-monitoring/reports/{report_id}").json()["data"]
+    assert meta["status"] == "completed"
     download = client.get(f"/api/geo-monitoring/reports/{report_id}/download")
     assert download.status_code == 200
     expected_checksum = hashlib.sha256(download.content).hexdigest()

@@ -6,7 +6,7 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 
 - 当前业务 API 前缀：`/api/geo-monitoring`
 - 兼容业务 API 前缀：`/api/v1/geo-monitoring`
-- 当前 Alembic head：`geo_monitoring_0023`
+- 当前 Alembic head：`geo_monitoring_0024`
 - 默认配置文件：仓库根目录 `.env`
 - 报告默认目录：本地 `./data/reports`，容器内 `/app/backend/data/reports`
 
@@ -178,9 +178,10 @@ geo_monitoring_0001
   -> geo_monitoring_0021
   -> geo_monitoring_0022
   -> geo_monitoring_0023
+  -> geo_monitoring_0024
 ```
 
-空库优先通过 Alembic 初始化到最新版本。`docs/geo-platform_schema.sql` 是 `geo_monitoring_0014` 时点生成的人工建表快照；如使用该 SQL 初始化空库，仍须执行 `alembic upgrade head` 应用 `0015` 至 `0023`。已有数据的库不要重复执行全量建表 SQL。
+空库优先通过 Alembic 初始化到最新版本。`docs/geo-platform_schema.sql` 是当前 Alembic head 的人工建表快照，可用于空库一次性建表；已有数据的库不要重复执行全量建表 SQL。
 
 ### 3. 启动 API
 
@@ -333,7 +334,7 @@ Content-Type: application/json
 GET /api/geo-monitoring/reports/{report_id}/download
 ```
 
-`pdf` 响应类型为 `application/pdf`，`md` 和 `html` 使用 UTF-8 文本响应。报告文件写入 `REPORT_STORAGE_DIR`；容器部署时写入持久卷 `geo_platform_reports_data`。
+`POST /runs/{run_id}/reports` 只创建报告记录并投递到 `report` 队列，返回的报告通常为 `pending`；调用方应轮询 `GET /api/geo-monitoring/reports/{report_id}` 或 `GET /api/geo-monitoring/runs/{run_id}/reports`，等待 `status=completed` 后再下载。`pdf` 响应类型为 `application/pdf`，`md` 和 `html` 使用 UTF-8 文本响应。报告文件写入 `REPORT_STORAGE_DIR`；容器部署时写入持久卷 `geo_platform_reports_data`。
 
 预览结构化 HTML 报告（无需落盘，复用同一份 `ReportDocument`，返回 `text/html; charset=utf-8`，可用浏览器直接打开）：
 
@@ -341,11 +342,11 @@ GET /api/geo-monitoring/reports/{report_id}/download
 GET /api/geo-monitoring/runs/{run_id}/reports/preview
 ```
 
-> **报告渲染说明：** `md` / `html` / `pdf` 三种格式共用同一份结构化 `ReportDocument`。`html` 导出与 `preview` 接口输出同一份结构化 HTML；`pdf` 默认经 Chromium/Playwright 将该 HTML 打印为 PDF，Chromium 不可用时按 `REPORT_PDF_ENABLE_FALLBACK` 回退 ReportLab 结构化 PDF。PDF 引擎由 `REPORT_PDF_ENGINE`（`chromium` 默认 / `reportlab`）、`REPORT_CHROMIUM_EXECUTABLE_PATH`、`REPORT_PDF_RENDER_TIMEOUT_MS` 控制，预览接口由 `REPORT_PREVIEW_ENABLED` 开关。HTML 模板不引用外部 CDN / 远程字体 / 远程 JS，动态文本全部 HTML 转义。Chromium 使用 Playwright 同步 API，**报告 worker 线程数建议保持 1**（`REPORT_WORKER_THREADS=1`），需要更高吞吐请增加进程数而非线程数。
+> **报告渲染说明：** `md` / `html` / `pdf` 三种格式共用同一份结构化 `ReportDocument`。`html` 导出与 `preview` 接口输出同一份结构化 HTML；`pdf` 默认经 Chromium/Playwright 将该 HTML 打印为 PDF，Chromium 不可用时按 `REPORT_PDF_ENABLE_FALLBACK` 回退 ReportLab 结构化 PDF。PDF 引擎由 `REPORT_PDF_ENGINE`（`chromium` 默认 / `reportlab`）、`REPORT_CHROMIUM_EXECUTABLE_PATH`、`REPORT_PDF_RENDER_TIMEOUT_MS` 控制，预览接口由 `REPORT_PREVIEW_ENABLED` 开关。HTML 模板不引用外部 CDN / 远程字体 / 远程 JS，动态文本全部 HTML 转义。Chromium 使用 Playwright 同步 API，必须由 `worker-report` 消费 `report` 队列执行；**报告 worker 线程数建议保持 1**（`REPORT_WORKER_THREADS=1`），需要更高吞吐请增加进程数而非线程数。
 
 ## 后端部署、发布与回滚
 
-`docker-compose.yml` 只编排后端 API、Dramatiq worker 和 APScheduler scheduler，不启动 PostgreSQL、Redis、Nacos。生产建议将 Dramatiq worker 拆分为 `worker-collection`、`worker-analysis`、`worker-report` 三个服务；如部署文件尚未拆分，可继续使用 all-in-one `worker` 服务临时过渡。三者连接信息从根目录 `.env` 读取。
+`docker-compose.yml` 只编排后端 API、Dramatiq worker 和 APScheduler scheduler，不启动 PostgreSQL、Redis、Nacos。生产建议将 Dramatiq worker 拆分为 `worker-collection`、`worker-analysis`、`worker-report` 三个服务；如部署文件尚未拆分，可继续使用 all-in-one `worker` 服务临时过渡。所有后端服务启用 Docker `init: true`，由容器 init 进程回收 Playwright/Chromium 等短生命周期子进程，避免业务进程承担 PID 1 reaper 职责。三者连接信息从根目录 `.env` 读取。
 
 **Playwright 本地基础镜像：** 无 Registry 环境必须先在实际 Docker 构建节点准备 `geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1`。该低频基础镜像固化 Playwright、Chromium Headless Shell、系统 Chromium 依赖、中文字体、`gosu` 和 `appuser`；日常业务构建不再访问 Playwright CDN。Jenkins 构建前会检查该镜像，缺失时明确失败，不自动下载或回退。首次构建、仓库外备份、恢复和升级步骤见 [Playwright 本地基础镜像运维手册](./docs/Playwright本地基础镜像运维手册.md)。
 
@@ -525,7 +526,8 @@ backend\.venv\Scripts\python.exe backend\scripts\run_api_full_test.py --release-
 4. `POST /api/geo-monitoring/runs` 创建运行。
 5. Worker 日志能看到 `collection`、`analysis`、`report` 队列消费。
 6. `POST /api/geo-monitoring/runs/{run_id}/reports` 生成 `pdf`。
-7. `GET /api/geo-monitoring/reports/{report_id}/download` 能下载 PDF。
+7. 轮询 `GET /api/geo-monitoring/reports/{report_id}` 至 `status=completed`。
+8. `GET /api/geo-monitoring/reports/{report_id}/download` 能下载 PDF。
 
 前端仅在明确改动 `frontend/` 时验证：
 

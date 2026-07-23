@@ -30,6 +30,8 @@ GEO = f"{API}/geo-monitoring"
 TIMEOUT = 60.0
 RUN_POLL_INTERVAL = 5
 RUN_POLL_MAX = 120  # seconds for collection to finish
+REPORT_POLL_INTERVAL = 5
+REPORT_POLL_MAX = 180
 
 
 def configure_runtime(*, base_url: str) -> None:
@@ -153,6 +155,28 @@ def json_msg(body: Any) -> str:
     if isinstance(body, dict):
         return str(body.get("message", ""))
     return ""
+
+
+def wait_report_completed(
+    client: httpx.Client,
+    report_id: int,
+) -> tuple[bool, dict[str, Any], float]:
+    deadline = time.monotonic() + REPORT_POLL_MAX
+    last_meta: dict[str, Any] = {}
+    total_elapsed = 0.0
+    while time.monotonic() <= deadline:
+        status, body, elapsed, _ = req(client, "GET", f"{GEO}/reports/{report_id}")
+        total_elapsed += elapsed
+        meta = json_data(body) if status == 200 and json_code(body) == 0 else None
+        if isinstance(meta, dict):
+            last_meta = meta
+            report_status = meta.get("status")
+            if report_status == "completed":
+                return True, meta, total_elapsed
+            if report_status == "failed":
+                return False, meta, total_elapsed
+        time.sleep(REPORT_POLL_INTERVAL)
+    return False, last_meta, total_elapsed
 
 
 def ensure_enabled_platform_codes(client: httpx.Client, ctx: TestContext) -> list[str]:
@@ -974,11 +998,25 @@ def test_reports(client: httpx.Client, ctx: TestContext) -> None:
     assert_json_ok(ctx, section=section, name="13.2 分页查询运行报告", method="GET", url=f"{GEO}/runs/{{id}}/reports", params="", status=status, body=body, elapsed=elapsed)
 
     if ctx.report_id:
-        status, body, elapsed, _ = req(client, "GET", f"{GEO}/reports/{ctx.report_id}")
-        assert_json_ok(ctx, section=section, name="13.2 获取报告元数据", method="GET", url=f"{GEO}/reports/{{id}}", params="", status=status, body=body, elapsed=elapsed)
+        completed, meta, elapsed = wait_report_completed(client, ctx.report_id)
+        record(
+            ctx,
+            section=section,
+            name="13.2 等待报告生成完成",
+            method="GET",
+            url=f"{GEO}/reports/{{id}}",
+            params=f"id={ctx.report_id}",
+            expected="status=completed",
+            passed=completed,
+            http_status=200 if meta else None,
+            response_code=0 if meta else None,
+            message=str(meta.get("status", "")) if meta else "",
+            detail=json.dumps(meta, ensure_ascii=False)[:300] if meta else "timeout",
+            duration_ms=elapsed,
+        )
 
         status, body, elapsed, hdrs = req(client, "GET", f"{GEO}/reports/{ctx.report_id}/download")
-        passed = status == 200 and len(str(body)) > 0
+        passed = completed and status == 200 and len(str(body)) > 0
         record(
             ctx,
             section=section,
@@ -1023,10 +1061,19 @@ def test_reports(client: httpx.Client, ctx: TestContext) -> None:
         )
     else:
         reports = json_data(body).get("reports", []) if isinstance(json_data(body), dict) else []
-        passed = status == 200 and pdf_code == 0 and any(
-            item.get("format") == "pdf" and item.get("status") == "completed"
-            for item in reports
+        pdf_report_id = next(
+            (
+                item.get("id")
+                for item in reports
+                if item.get("format") == "pdf" and item.get("id")
+            ),
+            None,
         )
+        completed = False
+        meta: dict[str, Any] = {}
+        if pdf_report_id:
+            completed, meta, _ = wait_report_completed(client, int(pdf_report_id))
+        passed = status == 200 and pdf_code == 0 and pdf_report_id is not None and completed
         record(
             ctx,
             section=section,
@@ -1034,12 +1081,12 @@ def test_reports(client: httpx.Client, ctx: TestContext) -> None:
             method="POST",
             url=f"{GEO}/runs/{{id}}/reports",
             params="formats=pdf",
-            expected="code=0, pdf report completed",
+            expected="code=0, pdf report queued and completed",
             passed=passed,
             http_status=status,
             response_code=pdf_code,
             message=json_msg(body),
-            detail=str(reports[:1]),
+            detail=json.dumps(meta or reports[:1], ensure_ascii=False)[:500],
             duration_ms=elapsed,
         )
 
