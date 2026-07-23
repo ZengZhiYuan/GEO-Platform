@@ -60,6 +60,20 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "reports_data:/app/backend/data/reports" in compose
 
 
+def test_compose_enables_init_reaper_for_backend_services():
+    compose = read_root_file("docker-compose.yml")
+
+    for service_name in (
+        "api",
+        "worker-collection",
+        "worker-analysis",
+        "worker-report",
+        "scheduler",
+    ):
+        pattern = rf"(?ms)^  {service_name}:\n(?:(?!^  [a-zA-Z0-9_-]+:).)*?^    init: true$"
+        assert re.search(pattern, compose), f"{service_name} must enable init: true"
+
+
 def test_compose_uses_app_debug_instead_of_global_debug_variable():
     compose = read_root_file("docker-compose.yml")
 

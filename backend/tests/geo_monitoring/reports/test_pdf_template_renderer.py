@@ -86,8 +86,9 @@ def test_pdf_renderer_omits_empty_sentiment_module():
 def test_create_and_download_pdf_report_keeps_api_contract(
     client, analyzed_run, tmp_path, monkeypatch
 ):
-    """接口契约：formats=["pdf"] 不变，下载仍为 application/pdf，且使用结构化模板。"""
+    """接口契约：formats=["pdf"] 不变，worker 完成后下载仍为 application/pdf。"""
     monkeypatch.setenv("REPORT_STORAGE_DIR", str(tmp_path))
+    monkeypatch.setenv("REPORT_PDF_ENGINE", "reportlab")
     from app.core.config import get_settings
 
     get_settings.cache_clear()
@@ -99,10 +100,11 @@ def test_create_and_download_pdf_report_keeps_api_contract(
     body = create_resp.json()
     assert body["code"] == 0
     [report] = body["data"]["reports"]
-    assert report["status"] == "completed"
+    assert report["status"] == "pending"
     assert report["format"] == "pdf"
     assert report["file_name"].endswith(".pdf")
-    assert report["file_size"] > 100
+
+    report_actor.generate_report_task(report["id"])
 
     download_resp = client.get(f"/api/geo-monitoring/reports/{report['id']}/download")
     assert download_resp.status_code == 200
