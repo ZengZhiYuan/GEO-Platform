@@ -41,3 +41,30 @@ def get_competitor_analysis(
         brand_scope=brand_scope,
     )
     return success(data)
+
+
+@router.get(
+    "/projects/{project_id}/competitor-analysis/global-rank-competitiveness",
+    summary="全品牌综合排名分页榜",
+)
+def get_global_rank_competitiveness(
+    project_id: int = Path(..., ge=1),
+    run_id: int | None = Query(None, ge=1, description="指定运行 ID，默认取最近已分析或已终态 run"),
+    platform_codes: list[str] | None = Query(None),
+    start_at: datetime | None = Query(None),
+    end_at: datetime | None = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> dict:
+    data = competitor_analysis_service.get_global_rank_competitiveness(
+        db,
+        project_id,
+        run_id=run_id,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+        page=page,
+        page_size=page_size,
+    )
+    return success(data)

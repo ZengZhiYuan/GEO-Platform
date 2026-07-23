@@ -251,6 +251,15 @@ def _completed_payload(*, answer: str = "推荐目标品牌和竞品B。") -> di
                     "icon": "https://cdn.example.com/icon.png",
                 }
             ],
+            "referenceList": [
+                {
+                    "url": "https://example.com/a",
+                    "title": "引用标题",
+                    "summary": "摘要",
+                    "site": "Example",
+                    "icon": "https://cdn.example.com/icon.png",
+                }
+            ],
         },
     }
 
@@ -342,12 +351,19 @@ def test_completed_answer_persists_provider_citation_index_and_summary(
                 ],
                 "referenceList": [
                     {
+                        "index": 16,
+                        "url": "https://example.com/citation",
+                        "title": "正文引用",
+                        "summary": "正文引用摘要",
+                        "site": "CitationSite",
+                    },
+                    {
                         "index": 1,
                         "url": "https://example.com/reference",
-                        "title": "不应入库的参考来源",
+                        "title": "参考来源",
                         "summary": "参考来源摘要",
                         "site": "ReferenceSite",
-                    }
+                    },
                 ],
             },
         },
@@ -365,10 +381,14 @@ def test_completed_answer_persists_provider_citation_index_and_summary(
             .order_by(AnswerCitation.citation_no)
             .all()
         )
-        assert len(citations) == 1
-        assert citations[0].citation_no == 16
-        assert citations[0].quoted_text == "正文引用摘要"
-        assert citations[0].url == "https://example.com/citation"
+        # referenceList 全部入库；命中 citationList url 的标 is_citation=True 并保留 index。
+        assert len(citations) == 2
+        assert citations[0].citation_no == 1
+        assert citations[0].is_citation is False
+        assert citations[1].citation_no == 16
+        assert citations[1].is_citation is True
+        assert citations[1].quoted_text == "正文引用摘要"
+        assert citations[1].url == "https://example.com/citation"
 
 
 @respx.mock
@@ -386,6 +406,27 @@ def test_completed_answer_persists_citations_despite_colliding_indices(
                 "status": "completed",
                 "answerContent": "正文[citation:3]",
                 "citationList": [
+                    {
+                        "index": 3,
+                        "url": "https://example.com/a",
+                        "title": "带 provider 编号的来源",
+                        "summary": "摘要A",
+                        "site": "SiteA",
+                    },
+                    {
+                        "url": "https://example.com/b",
+                        "title": "无编号来源B",
+                        "summary": "摘要B",
+                        "site": "SiteB",
+                    },
+                    {
+                        "url": "https://example.com/c",
+                        "title": "无编号来源C",
+                        "summary": "摘要C",
+                        "site": "SiteC",
+                    },
+                ],
+                "referenceList": [
                     {
                         "index": 3,
                         "url": "https://example.com/a",

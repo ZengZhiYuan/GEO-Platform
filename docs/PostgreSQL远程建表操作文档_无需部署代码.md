@@ -1,6 +1,6 @@
 # PostgreSQL 远程建表操作文档（无需部署代码）
 
-适用范围：GEO-Platform 后端当前 Alembic 迁移链，目标版本 `geo_monitoring_0014`。
+适用范围：GEO-Platform 后端当前 Alembic 迁移链，目标版本 `geo_monitoring_0024`。
 
 本文档面向**尚未将项目代码部署到服务器、但已通过 Navicat 等工具连上远程 PostgreSQL** 的场景。你只需：
 
@@ -56,7 +56,7 @@
 ──────────                              ────────────────────────────
 （可选）重新生成 geo-platform_schema.sql
   ↓
-Navicat 打开该 SQL 并执行        ──→    空库 geo-platform 创建 23 张表
+Navicat 打开该 SQL 并执行        ──→    空库 geo-platform 创建 27 张表
   ↓                                     写入 alembic_version
 （可选）修正中文种子数据
   ↓
@@ -128,6 +128,8 @@ backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 ```powershell
 chcp 65001 > $null
 $env:PYTHONIOENCODING = 'utf-8'
+$env:PYTHONUTF8 = '1'
+$env:NACOS_ENABLED = 'false'
 $env:DATABASE_URL = 'postgresql+psycopg2://geo_app:<URL编码后的密码>@<pgsql-host>:5432/geo-platform'
 $env:REDIS_URL = 'redis://127.0.0.1:6379/0'
 
@@ -138,9 +140,9 @@ backend\.venv\Scripts\python.exe -m alembic -c backend\alembic.ini upgrade head 
 
 预期：
 
-- `heads` 输出 `geo_monitoring_0014 (head)`；
-- SQL 文件约 840 行，以 `BEGIN;` 开头、`COMMIT;` 结尾；
-- 含 `INSERT INTO geo_ai_platform` 与 `geo_monitoring_0014` 版本更新。
+- `heads` 输出 `geo_monitoring_0024 (head)`；
+- SQL 文件以 `BEGIN;` 开头、`COMMIT;` 结尾；
+- 含 `INSERT INTO geo_ai_platform` 与 `geo_monitoring_0024` 版本更新。
 
 ---
 
@@ -208,7 +210,7 @@ UPDATE geo_ai_platform SET platform_name = '文心一言'            WHERE platf
 SELECT version_num FROM alembic_version;
 ```
 
-预期：`geo_monitoring_0014`
+预期：`geo_monitoring_0024`
 
 ### 6.2 表数量
 
@@ -218,7 +220,7 @@ FROM information_schema.tables
 WHERE table_schema = 'public' AND table_type = 'BASE TABLE';
 ```
 
-预期：`23`（22 张业务表 + `alembic_version`）
+预期：`27`（26 张业务表 + `alembic_version`）
 
 ### 6.3 业务表清单
 
@@ -238,13 +240,17 @@ geo_ai_platform
 geo_answer
 geo_answer_brand_result
 geo_answer_citation
+geo_answer_provider_brand_ranking
+geo_answer_reasoning
 geo_brand
 geo_brand_alias
 geo_core_keyword
+geo_domain_source_type
 geo_metric_snapshot
 geo_monitor_project
 geo_monitor_run
 geo_monitor_schedule
+geo_monitor_schedule_execution_log
 geo_platform_analysis
 geo_prompt
 geo_prompt_competitiveness
@@ -332,7 +338,7 @@ REDIS_URL=redis://:<redis-password>@<redis-host>:6379/0
 
 ## 11. 后续代码部署到服务器
 
-正式部署后，服务器上也可使用 `alembic upgrade head` 做增量迁移。若远程库已通过本文档建好且 `alembic_version = geo_monitoring_0014`，首次部署不会重复建表；后续新增迁移只会从当前版本向后执行。
+正式部署后，服务器上也可使用 `alembic upgrade head` 做增量迁移。若远程库已通过本文档建好且 `alembic_version = geo_monitoring_0024`，首次部署不会重复建表；后续新增迁移只会从当前版本向后执行。
 
 ---
 
@@ -345,9 +351,9 @@ REDIS_URL=redis://:<redis-password>@<redis-host>:6379/0
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | id | BIGINT | 主键，自增 |
-| created_at | TIMESTAMPTZ | 创建时间 |
-| updated_at | TIMESTAMPTZ | 更新时间 |
-| deleted_at | TIMESTAMPTZ | 软删除时间，未删除时为 NULL |
+| created_at | TIMESTAMP WITHOUT TIME ZONE | 创建时间 |
+| updated_at | TIMESTAMP WITHOUT TIME ZONE | 更新时间 |
+| deleted_at | TIMESTAMP WITHOUT TIME ZONE | 软删除时间，未删除时为 NULL |
 | is_deleted | BOOLEAN | 是否已软删除，默认 false |
 | tenant_id | BIGINT | 租户 ID，预留 |
 | created_by | BIGINT | 创建人 ID，预留 |
@@ -361,7 +367,7 @@ REDIS_URL=redis://:<redis-password>@<redis-host>:6379/0
 
 | 字段 | 说明 |
 |------|------|
-| version_num | 当前 Alembic 迁移版本号，预期 `geo_monitoring_0014` |
+| version_num | 当前 Alembic 迁移版本号，预期 `geo_monitoring_0024` |
 
 #### geo_monitor_project — 监测项目
 
@@ -519,6 +525,8 @@ REDIS_URL=redis://:<redis-password>@<redis-host>:6379/0
 | latency_ms | 采集耗时 |
 | collected_at | 采集时间 |
 | raw_response_json | 原始响应（JSONB，可选） |
+| page_screenshot_url | 模力指数对话原文截图 URL |
+| provider_sentiment | provider 返回的整体情感，仅结构化保存合法值 |
 
 #### geo_answer_citation — 回答引用来源
 
@@ -531,6 +539,9 @@ REDIS_URL=redis://:<redis-password>@<redis-host>:6379/0
 | domain | 来源域名 |
 | source_type | 来源类型 |
 | quoted_text | 引用片段 |
+| site_name | 引用站点名称 |
+| icon_url | 引用站点图标 URL |
+| is_citation | 是否为正文引用；`false` 表示参考资料来源 |
 
 #### geo_answer_brand_result — 回答品牌识别结果
 
@@ -723,7 +734,76 @@ REDIS_URL=redis://:<redis-password>@<redis-host>:6379/0
 
 ---
 
-### A.10 表关系概览
+### A.10 调度执行日志（迁移 geo_monitoring_0018）
+
+#### geo_monitor_schedule_execution_log — 调度执行日志
+
+| 字段 | 说明 |
+|------|------|
+| schedule_id | 调度 ID |
+| project_id | 项目 ID |
+| planned_fire_time / actual_fire_time | 计划触发与实际触发时间 |
+| finished_at | 执行结束时间 |
+| status | `started` / `success` / `skipped` / `failed` |
+| skip_reason | 跳过原因 |
+| run_id | 调度实际创建的运行，可为空 |
+| blocking_run_id | 阻塞本次调度的运行 ID |
+| idempotency_key | 调度执行幂等键，全局唯一 |
+| error_code / error_message | 失败信息 |
+| details_json | 扩展诊断信息（JSONB） |
+
+---
+
+### A.11 回答推理与第三方排名（迁移 geo_monitoring_0020 / 0021）
+
+#### geo_answer_reasoning — 回答推理过程
+
+| 字段 | 说明 |
+|------|------|
+| answer_id | 回答 ID，一对一唯一 |
+| provider_name | provider 名称 |
+| reasoning_summary | 推理摘要 |
+| reasoning_content | provider 返回的完整推理内容 |
+
+#### geo_answer_provider_brand_ranking — 第三方品牌排名
+
+| 字段 | 说明 |
+|------|------|
+| answer_id | 回答 ID |
+| provider_name | provider 名称 |
+| brand_id | 匹配到的品牌 ID，可为空 |
+| provider_brand_name / normalized_brand_name | provider 原始品牌名与规范化品牌名 |
+| is_target | 是否目标品牌 |
+| in_competitor_rankings / in_all_rankings | 来源列表标记 |
+| mention_position / competitor_rank / all_rank | provider 各来源排名 |
+| effective_rank / effective_rank_source | 对外使用的有效排名及来源 |
+| rank_conflict | 多来源排名是否冲突 |
+| normalization_version | 排名归一化版本 |
+
+---
+
+### A.12 全局域名来源类型缓存（迁移 geo_monitoring_0022 / 0023）
+
+#### geo_domain_source_type — 域名来源类型缓存
+
+| 字段 | 说明 |
+|------|------|
+| domain | 规范化域名，全局唯一 |
+| source_type | 来源类型：`ota_travel` / `government_official` / `enterprise_official` / `news_media` / `content_social` / `local_life` / `encyclopedia_qa` / `other` |
+| classification_source | 分类来源：`rule` / `llm` / `manual` / `provider` |
+| classifier_version | 分类器版本 |
+| model_name | LLM 模型名，可为空 |
+| classified_at | 分类时间 |
+
+---
+
+### A.13 正文引用标记（迁移 geo_monitoring_0024）
+
+`geo_answer_citation.is_citation` 标记来源是否为正文引用：`true` 表示正文引用，`false` 表示参考资料来源。历史行通过默认值 `true` 对齐既有口径。
+
+---
+
+### A.14 表关系概览
 
 ```text
 geo_monitor_project
@@ -734,16 +814,20 @@ geo_monitor_project
   └── geo_monitor_run
         ├── geo_provider_batch
         ├── geo_query_task → geo_answer → geo_answer_citation
-        │                              └── geo_answer_brand_result
+        │                              ├── geo_answer_brand_result
+        │                              ├── geo_answer_reasoning
+        │                              └── geo_answer_provider_brand_ranking
         ├── geo_agent_execution
         ├── geo_platform_analysis
         ├── geo_metric_snapshot
         ├── geo_prompt_competitiveness
         ├── geo_source_stat
         └── geo_report
+  └── geo_monitor_schedule → geo_monitor_schedule_execution_log
 
 geo_ai_platform ← 被 geo_query_task / geo_answer / geo_platform_analysis 等引用
 geo_prompt_library ← 监测设置保存时可作为问题模板来源
+geo_domain_source_type ← 全局域名来源类型缓存，分析阶段复用
 geo_project_draft ← 创建向导草稿，按 draft_key 读取/更新，不直接外键关联项目
 ```
 

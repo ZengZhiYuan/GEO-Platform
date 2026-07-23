@@ -17,6 +17,7 @@ from app.geo_monitoring.analysis.dto import AnswerInput, CitationInput
 from app.geo_monitoring.analysis.metrics import compute_citation_rate, compute_rate
 from app.geo_monitoring.analysis.sources import normalize_domain
 from app.geo_monitoring.models import Answer, AnswerCitation, MonitorRun, QueryTask
+from app.geo_monitoring.repositories import answers as answer_repo
 from app.geo_monitoring.services.analysis import SourceStat
 from app.geo_monitoring.services.dashboard import _select_latest_run
 from app.geo_monitoring.services.metadata import resolve_display_source_type
@@ -132,6 +133,7 @@ def _load_agg_rows_from_citations(
         QueryTask.is_deleted.is_(False),
         Answer.is_deleted.is_(False),
         AnswerCitation.is_deleted.is_(False),
+        AnswerCitation.is_citation.is_(True),
     ]
     if platform_codes:
         conditions.append(Answer.platform_code.in_(platform_codes))
@@ -246,6 +248,7 @@ def _count_distinct_article_urls(
         QueryTask.is_deleted.is_(False),
         Answer.is_deleted.is_(False),
         AnswerCitation.is_deleted.is_(False),
+        AnswerCitation.is_citation.is_(True),
         AnswerCitation.url.is_not(None),
         AnswerCitation.url != "",
     ]
@@ -310,22 +313,19 @@ def _compute_kpi_citation_rate(
     answer_ids = [answer.id for answer, _ in answers]
     citations_by_answer: dict[int, list[CitationInput]] = defaultdict(list)
     if answer_ids:
-        citation_rows = db.execute(
-            select(AnswerCitation).where(
-                AnswerCitation.answer_id.in_(answer_ids),
-                AnswerCitation.is_deleted.is_(False),
-            )
-        ).scalars()
-        for citation in citation_rows:
-            citations_by_answer[citation.answer_id].append(
-                CitationInput(
-                    citation_no=citation.citation_no,
-                    url=citation.url,
-                    domain=citation.domain,
-                    title=citation.title,
-                    source_type=citation.source_type,
+        # 仅正文引用（is_citation=True）参与引用率统计，参考资料不计入。
+        citation_rows_by_answer = answer_repo.list_citations_by_answer_ids(db, answer_ids)
+        for answer_id, citation_rows in citation_rows_by_answer.items():
+            for citation in citation_rows:
+                citations_by_answer[answer_id].append(
+                    CitationInput(
+                        citation_no=citation.citation_no,
+                        url=citation.url,
+                        domain=citation.domain,
+                        title=citation.title,
+                        source_type=citation.source_type,
+                    )
                 )
-            )
 
     answer_inputs = [
         AnswerInput(
@@ -770,6 +770,7 @@ def _load_citation_date_type_counts(
         QueryTask.is_deleted.is_(False),
         Answer.is_deleted.is_(False),
         AnswerCitation.is_deleted.is_(False),
+        AnswerCitation.is_citation.is_(True),
     ]
     if platform_codes:
         conditions.append(Answer.platform_code.in_(platform_codes))
@@ -960,6 +961,7 @@ def _load_source_url_rows(
                 QueryTask.is_deleted.is_(False),
                 Answer.is_deleted.is_(False),
                 AnswerCitation.is_deleted.is_(False),
+                AnswerCitation.is_citation.is_(True),
                 # 无效 URL 在 Python 侧必被跳过，先在数据库侧排除空 URL 以减少回表行数。
                 AnswerCitation.url.is_not(None),
                 func.trim(AnswerCitation.url) != "",

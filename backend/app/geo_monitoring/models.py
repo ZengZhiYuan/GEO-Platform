@@ -682,6 +682,11 @@ class AnswerCitation(BaseModel):
     site_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # 引用站点图标 URL（icon，字符串或对象形式归一化后）
     icon_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 是否为正文引用（citationList 标记的来源为 true；referenceList 未匹配项为 false）。
+    # 模力指数采集链路以 referenceList 为基底落库，citationList 仅用于打标。
+    is_citation: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
     answer: Mapped[Answer] = relationship("Answer", back_populates="citations")
 
 

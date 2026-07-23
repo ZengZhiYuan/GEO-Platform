@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.core.config import settings
 from app.core.exceptions import BusinessException
 from app.geo_monitoring.analysis.dto import AnswerInput
 from app.geo_monitoring.analysis.brands import (
     compute_average_mention_rank,
     compute_brand_mention_count,
+    compute_rank_competitiveness,
     compute_sentiment_rates,
     compute_share_of_voice,
 )
@@ -50,6 +52,13 @@ _PLATFORM_SCOPE_VALUES = frozenset(
 _OVERALL_SUM_COUNT_METRICS = frozenset({"brand_mention_total_count"})
 # 标量指标：仅 metric_value 有值，缺少 numerator/denominator，跨平台无可靠聚合口径。
 _OVERALL_UNSUPPORTED_METRICS = frozenset({"average_mention_rank", "share_of_voice"})
+# 比率类指标中 numerator 为小数（指数排名价值分子 p**(r-1)），overall 聚合必须用 Decimal 除法，禁止 int() 截断。
+_OVERALL_DECIMAL_RATIO_METRICS = frozenset({"brand_rank_score"})
+# 预计算整体标量指标（如综合排名）：由分析链路提前算好整体序数，整体趋势直接读取
+# platform_code IS NULL 快照，禁止进入比率聚合（序数不能跨平台求和/平均/池化）。
+_OVERALL_PRECOMPUTED_SCALAR_METRICS = frozenset({"brand_comprehensive_rank"})
+# 整数序数序列化为 6 位小数，对齐 metric_value 列精度（Numeric(18, 6)）。
+_PRECOMPUTED_VALUE_QUANT = Decimal("0.000001")
 
 
 def resolve_trend_metric_code(metric_code: str, *, has_brand_dimension: bool) -> str:
@@ -120,6 +129,10 @@ def _snapshot_trend_payload(
         "snapshot_at": row.snapshot_at.isoformat(),
         "completeness_rate": str(row.completeness_rate),
     }
+    # brand_rank_score 携带 decay_factor，供趋势跨运行可比性判断（不同 p 不可比）
+    metric_json = row.metric_json or {}
+    if isinstance(metric_json, dict) and metric_json.get("decay_factor") is not None:
+        payload["decay_factor"] = str(metric_json["decay_factor"])
     if platform_scope is not None:
         payload["platform_code"] = None
         payload["platform_scope"] = platform_scope
@@ -314,6 +327,11 @@ def _build_overall_trend_page(
         denominator = _dec(row.denominator)
         if is_count_metric:
             metric_value: Decimal | None = numerator
+        elif denominator > 0 and metric_code in _OVERALL_DECIMAL_RATIO_METRICS:
+            metric_value = (numerator / denominator).quantize(
+                Decimal("0.000001"),
+                rounding=ROUND_HALF_UP,
+            )
         elif denominator > 0:
             metric_value = compute_rate(int(numerator), int(denominator))
         else:
@@ -340,6 +358,496 @@ def _build_overall_trend_page(
                 "snapshot_at": snapshot_at.isoformat() if snapshot_at is not None else None,
                 "completeness_rate": str(completeness.quantize(Decimal("0.0001"))),
                 "platform_scope": PLATFORM_SCOPE_OVERALL,
+            }
+        )
+    # brand_rank_score 暴露 decay_factor 供跨运行可比性判断；同一 (run, brand) 下各平台
+    # decay_factor 必须一致，否则抛 40064，禁止 overall 趋势静默混合不同 p 的分子。
+    if metric_code in _OVERALL_DECIMAL_RATIO_METRICS and items:
+        decay_by_key = _resolve_overall_rank_score_decay_factors(
+            db,
+            conditions=conditions,
+            keys={(item["run_id"], item["brand_id"]) for item in items},
+        )
+        for item in items:
+            key = (item["run_id"], item["brand_id"])
+            if key in decay_by_key:
+                item["decay_factor"] = decay_by_key[key]
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+def _resolve_overall_rank_score_decay_factors(
+    db: Session,
+    *,
+    conditions: list[Any],
+    keys: set[tuple[int, int | None]],
+) -> dict[tuple[int, int | None], str]:
+    """按 (run_id, brand_id) 解析 brand_rank_score 的 decay_factor。
+
+    同一 (run, brand) 下各平台快照必须具备唯一且一致的 decay_factor；缺失或不一致时
+    抛 BusinessException(40064)，避免 overall 趋势把不同 p 的分子静默相加。
+    """
+    if not keys:
+        return {}
+    run_ids = {run_id for run_id, _ in keys}
+    rows = db.execute(
+        select(
+            MetricSnapshot.run_id,
+            MetricSnapshot.brand_id,
+            MetricSnapshot.metric_json,
+        ).where(
+            *conditions,
+            MetricSnapshot.run_id.in_(run_ids),
+        )
+    ).all()
+    factors_by_key: dict[tuple[int, int | None], set[Decimal]] = {}
+    missing: set[tuple[int, int | None]] = set()
+    for run_id, brand_id, metric_json in rows:
+        key = (run_id, brand_id)
+        raw = (
+            metric_json.get("decay_factor") if isinstance(metric_json, dict) else None
+        )
+        if raw in (None, ""):
+            missing.add(key)
+            continue
+        try:
+            factors_by_key.setdefault(key, set()).add(Decimal(str(raw)))
+        except (ArithmeticError, ValueError):
+            missing.add(key)
+    result: dict[tuple[int, int | None], str] = {}
+    for key in keys:
+        factors = factors_by_key.get(key)
+        # 任一快照缺失/非法 decay_factor（含"全部缺失"）即视为不可聚合，抛 40064；
+        # 必须先于 `not factors` 判断，否则全部缺失会静默跳过并产出无 decay_factor 的趋势点。
+        if key in missing:
+            raise BusinessException(
+                code=40064,
+                message="指标 brand_rank_score 的平台快照 decay_factor 缺失或不一致，无法聚合",
+            )
+        if not factors:
+            continue
+        if len(factors) > 1:
+            raise BusinessException(
+                code=40064,
+                message="指标 brand_rank_score 的平台快照 decay_factor 缺失或不一致，无法聚合",
+            )
+        result[key] = str(next(iter(factors)))
+    return result
+
+
+def _resolve_precomputed_baseline_metadata(
+    db: Session,
+    *,
+    conditions: list[Any],
+    brand_ids: set[int],
+) -> dict[int, dict[str, Any]]:
+    """每个 brand 在过滤条件下的最新 (snapshot_at, id) 快照元数据，作为跨运行可比性基线。
+
+    基线全局选取（不受分页影响），保证跨页 ``is_comparable`` 一致；序数排名可比性
+    依赖 prompt_set_version + decay_factor + ranking_scope + calculation_version 四元组。
+    """
+    if not brand_ids:
+        return {}
+    rows = db.execute(
+        select(
+            MetricSnapshot.brand_id,
+            MetricSnapshot.prompt_set_version,
+            MetricSnapshot.metric_json,
+            MetricSnapshot.snapshot_at,
+            MetricSnapshot.id,
+        ).where(*conditions, MetricSnapshot.brand_id.in_(brand_ids))
+    ).all()
+    latest_by_brand: dict[int, tuple[Any, ...]] = {}
+    for brand_id, prompt_set_version, metric_json, snapshot_at, snapshot_id in rows:
+        current = latest_by_brand.get(brand_id)
+        if current is None or (snapshot_at, snapshot_id) > (current[1], current[2]):
+            latest_by_brand[brand_id] = (
+                prompt_set_version,
+                snapshot_at,
+                snapshot_id,
+                metric_json or {},
+            )
+    return {
+        brand_id: {"prompt_set_version": psv, "metric_json": mj}
+        for brand_id, (psv, _at, _sid, mj) in latest_by_brand.items()
+    }
+
+
+def _precomputed_overall_trend_payload(
+    row: MetricSnapshot,
+    *,
+    metric_code: str,
+    baseline: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """序列化预计算整体标量趋势行，并按基线计算跨运行可比性。
+
+    出参附加 ``rank_score`` / ``cohort_size`` / ``ranking_scope`` / ``decay_factor`` /
+    ``calculation_version`` / ``is_comparable`` 六个解释字段；``metric_value`` 直接取
+    预计算序数（quantize 到 6 位小数对齐列精度），不进入比率聚合。
+    """
+    metric_json = row.metric_json or {}
+    rank_score = metric_json.get("rank_score")
+    cohort_size = metric_json.get("cohort_size")
+    ranking_scope = metric_json.get("ranking_scope")
+    decay_factor = metric_json.get("decay_factor")
+    calculation_version = metric_json.get("calculation_version")
+
+    baseline = baseline or {}
+    baseline_metric_json = baseline.get("metric_json") or {}
+    is_comparable = (
+        row.prompt_set_version == baseline.get("prompt_set_version")
+        and decay_factor == baseline_metric_json.get("decay_factor")
+        and ranking_scope == baseline_metric_json.get("ranking_scope")
+        and calculation_version == baseline_metric_json.get("calculation_version")
+    )
+
+    metric_value = row.metric_value
+    metric_value_str = (
+        str(metric_value.quantize(_PRECOMPUTED_VALUE_QUANT))
+        if metric_value is not None
+        else None
+    )
+
+    return {
+        "run_id": row.run_id,
+        "platform_code": row.platform_code,
+        "brand_id": row.brand_id,
+        "metric_code": metric_code,
+        "numerator": None,
+        "denominator": None,
+        "metric_value": metric_value_str,
+        "prompt_set_version": row.prompt_set_version,
+        "snapshot_at": row.snapshot_at.isoformat(),
+        "completeness_rate": str(row.completeness_rate),
+        "platform_scope": PLATFORM_SCOPE_OVERALL,
+        "rank_score": rank_score,
+        "cohort_size": cohort_size,
+        "ranking_scope": ranking_scope,
+        "decay_factor": str(decay_factor) if decay_factor is not None else None,
+        "calculation_version": calculation_version,
+        "is_comparable": is_comparable,
+    }
+
+
+def _select_precomputed_trend_candidates(
+    db: Session,
+    *,
+    conditions: list[Any],
+    page: int,
+    page_size: int,
+) -> tuple[list[MetricSnapshot], int]:
+    """按品牌维度同一日历日保留最新快照，返回分页候选行 + 总数。
+
+    复用于整体(NULL)/单平台快照读取与多平台组合实时计算：同一品牌同一日历日多次 run
+    只保留 ``snapshot_at`` 最新一条（同刻以 ``max(id)`` 兜底），保证三种模式同日去重与分页口径一致。
+    """
+    snap_date = _snapshot_calendar_date(MetricSnapshot.snapshot_at).label("snap_date")
+    max_at_per_day = (
+        select(
+            MetricSnapshot.brand_id.label("brand_id"),
+            snap_date,
+            func.max(MetricSnapshot.snapshot_at).label("max_snapshot_at"),
+        )
+        .where(*conditions)
+        .group_by(MetricSnapshot.brand_id, snap_date)
+        .subquery()
+    )
+    latest_id_per_day = (
+        select(
+            MetricSnapshot.brand_id.label("brand_id"),
+            snap_date,
+            func.max(MetricSnapshot.id).label("max_id"),
+        )
+        .join(
+            max_at_per_day,
+            and_(
+                MetricSnapshot.brand_id == max_at_per_day.c.brand_id,
+                _snapshot_calendar_date(MetricSnapshot.snapshot_at)
+                == max_at_per_day.c.snap_date,
+                MetricSnapshot.snapshot_at == max_at_per_day.c.max_snapshot_at,
+            ),
+        )
+        .where(*conditions)
+        .group_by(MetricSnapshot.brand_id, snap_date)
+        .subquery()
+    )
+
+    total = db.scalar(select(func.count()).select_from(latest_id_per_day)) or 0
+    rows = list(
+        db.execute(
+            select(MetricSnapshot)
+            .join(
+                latest_id_per_day,
+                MetricSnapshot.id == latest_id_per_day.c.max_id,
+            )
+            .order_by(MetricSnapshot.snapshot_at.desc(), MetricSnapshot.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        .scalars()
+        .all()
+    )
+    return rows, total
+
+
+def _precomputed_trend_conditions(
+    *,
+    project_id: int,
+    metric_code: str,
+    brand_id: int | None,
+    brand_ids: list[int] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    platform_code: str | None,
+) -> list[Any]:
+    """预计算标量指标趋势基础条件；``platform_code=None`` 限定整体(IS NULL)，单平台限等值。"""
+    conditions: list[Any] = [
+        MetricSnapshot.project_id == project_id,
+        MetricSnapshot.metric_code == metric_code,
+        MetricSnapshot.is_deleted.is_(False),
+        MetricSnapshot.prompt_id.is_(None),
+    ]
+    if platform_code is None:
+        conditions.append(MetricSnapshot.platform_code.is_(None))
+    else:
+        conditions.append(MetricSnapshot.platform_code == platform_code)
+    if brand_id is not None:
+        conditions.append(MetricSnapshot.brand_id == brand_id)
+    elif brand_ids:
+        conditions.append(MetricSnapshot.brand_id.in_(brand_ids))
+    if start_at is not None:
+        conditions.append(MetricSnapshot.snapshot_at >= start_at)
+    if end_at is not None:
+        conditions.append(MetricSnapshot.snapshot_at <= end_at)
+    return conditions
+
+
+def _build_precomputed_overall_trend_page(
+    db: Session,
+    *,
+    project_id: int,
+    metric_code: str,
+    brand_id: int | None,
+    brand_ids: list[int] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    page: int,
+    page_size: int,
+    platform_code: str | None = None,
+) -> dict[str, Any]:
+    """预计算标量指标（如 brand_comprehensive_rank）的快照趋势序列。
+
+    与 ``_build_overall_trend_page`` 的核心差异：
+    - 读取整体或单平台快照（``platform_code=None``=整体 IS NULL，单平台=该平台等值）；
+    - 直接返回 ``metric_value``，不进入分子分母比率聚合（序数排名不可求和/平均/池化）；
+    - 沿用既有“同一日历日只保留最新 run”的去重规则（按 brand + 日历日分组），同刻以 max(id) 兜底；
+    - 基线比较条件同样包含 ``platform_code`` 条件，保证单平台基线不与整体或其它平台混合。
+    """
+    conditions = _precomputed_trend_conditions(
+        project_id=project_id,
+        metric_code=metric_code,
+        brand_id=brand_id,
+        brand_ids=brand_ids,
+        start_at=start_at,
+        end_at=end_at,
+        platform_code=platform_code,
+    )
+    rows, total = _select_precomputed_trend_candidates(
+        db, conditions=conditions, page=page, page_size=page_size
+    )
+
+    brand_ids_in_page = {row.brand_id for row in rows if row.brand_id is not None}
+    baseline_metadata_by_brand = _resolve_precomputed_baseline_metadata(
+        db,
+        conditions=conditions,
+        brand_ids=brand_ids_in_page,
+    )
+
+    items = [
+        _precomputed_overall_trend_payload(
+            row,
+            metric_code=metric_code,
+            baseline=baseline_metadata_by_brand.get(row.brand_id),
+        )
+        for row in rows
+    ]
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+def _build_multi_platform_combo_trend_page(
+    db: Session,
+    *,
+    project_id: int,
+    metric_code: str,
+    brand_id: int | None,
+    brand_ids: list[int] | None,
+    platform_codes: list[str],
+    start_at: datetime | None,
+    end_at: datetime | None,
+    page: int,
+    page_size: int,
+) -> dict[str, Any]:
+    """多平台组合实时趋势：候选点来自整体快照(platform_code IS NULL)，按归一化平台组合在所选平台 Anser 全集上重算。
+
+    - 候选点 / 总数 / 同日去重 / 分页与整体快照路径同口径（整体快照决定候选）；
+    - 每个不同 ``run_id`` 调一次 ``aggregate_all_observed_brand_rankings``，``decay_factor`` / ``calculation_version``
+      取自该 Run 整体快照 ``metric_json``，显式传入聚合，避免历史结果随当前配置漂移；
+    - 缺失合法 ``decay_factor``、不支持的计算版本或组合内无有效 Anser 时返回 null 指标点且
+      ``is_comparable=false``，不回退整体名次；只读，不写、不更新、不删除任何快照。
+    """
+    # 候选点始终来自整体快照（platform_code IS NULL），保证 total 不随实时过滤漂移。
+    conditions = _precomputed_trend_conditions(
+        project_id=project_id,
+        metric_code=metric_code,
+        brand_id=brand_id,
+        brand_ids=brand_ids,
+        start_at=start_at,
+        end_at=end_at,
+        platform_code=None,
+    )
+    rows, total = _select_precomputed_trend_candidates(
+        db, conditions=conditions, page=page, page_size=page_size
+    )
+
+    brand_ids_in_page = {row.brand_id for row in rows if row.brand_id is not None}
+    baseline_metadata_by_brand = _resolve_precomputed_baseline_metadata(
+        db,
+        conditions=conditions,
+        brand_ids=brand_ids_in_page,
+    )
+
+    # 每个不同 run_id 聚合一次（懒导入避免与 provider_brand_analysis 形成模块级循环依赖）。
+    from app.geo_monitoring.services.provider_brand_analysis import (
+        aggregate_all_observed_brand_rankings,
+    )
+
+    candidate_metric_json_by_run: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        candidate_metric_json_by_run.setdefault(row.run_id, row.metric_json or {})
+
+    # 所选平台在每个候选 Run 的有效 Anser 覆盖集合（与聚合 valid_answer 同口径：task success + 正文非空）。
+    # 只有覆盖全部请求平台时才允许 is_comparable 生效；部分平台缺有效 Anser 时强制 is_comparable=false（仍返回实际计算的 rank）。
+    requested_platform_codes = list(platform_codes)
+    covered_platforms_by_run: dict[int, set[str]] = {
+        run_id: set() for run_id in candidate_metric_json_by_run
+    }
+    if candidate_metric_json_by_run:
+        coverage_rows = db.execute(
+            select(QueryTask.run_id, Answer.platform_code)
+            .select_from(Answer)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .where(
+                QueryTask.run_id.in_(candidate_metric_json_by_run.keys()),
+                QueryTask.is_deleted.is_(False),
+                QueryTask.status == "success",
+                Answer.is_deleted.is_(False),
+                Answer.platform_code.in_(requested_platform_codes),
+                or_(
+                    Answer.normalized_text.is_not(None) & (Answer.normalized_text != ""),
+                    Answer.raw_text != "",
+                ),
+            )
+            .distinct()
+        ).all()
+        for run_id, platform_code in coverage_rows:
+            if platform_code:
+                covered_platforms_by_run.setdefault(run_id, set()).add(platform_code)
+
+    aggregate_by_run: dict[int, list | None] = {}
+    for run_id, run_metric_json in candidate_metric_json_by_run.items():
+        decay_raw = run_metric_json.get("decay_factor")
+        calculation_version = run_metric_json.get("calculation_version")
+        if calculation_version != 1 or decay_raw is None:
+            aggregate_by_run[run_id] = None
+            continue
+        try:
+            decay_factor = Decimal(str(decay_raw))
+        except (ArithmeticError, ValueError):
+            aggregate_by_run[run_id] = None
+            continue
+        # NaN/Infinity 解析不抛错但会污染排名计算甚至触发 InvalidOperation；视为非法 decay，该点返回 null。
+        if not decay_factor.is_finite():
+            aggregate_by_run[run_id] = None
+            continue
+        aggregate_by_run[run_id] = aggregate_all_observed_brand_rankings(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            platform_codes=list(platform_codes),
+            start_at=None,
+            end_at=None,
+            decay_factor=decay_factor,
+        )
+
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        metric_json = row.metric_json or {}
+        decay_raw = metric_json.get("decay_factor")
+        calculation_version = metric_json.get("calculation_version")
+        ranking_scope = metric_json.get("ranking_scope")
+
+        baseline = baseline_metadata_by_brand.get(row.brand_id) or {}
+        baseline_metric_json = baseline.get("metric_json") or {}
+        metadata_comparable = (
+            row.prompt_set_version == baseline.get("prompt_set_version")
+            and decay_raw == baseline_metric_json.get("decay_factor")
+            and ranking_scope == baseline_metric_json.get("ranking_scope")
+            and calculation_version == baseline_metric_json.get("calculation_version")
+        )
+
+        aggregated_rows = aggregate_by_run.get(row.run_id)
+        brand_result = None
+        cohort_size = 0
+        if aggregated_rows is not None:
+            cohort_size = len(aggregated_rows)
+            brand_result = next(
+                (r for r in aggregated_rows if r.brand_id == row.brand_id),
+                None,
+            )
+
+        valid_version = calculation_version == 1
+        valid_decay = decay_raw is not None
+        has_rank = (
+            brand_result is not None and brand_result.comprehensive_rank is not None
+        )
+        # 只有覆盖全部请求平台时元数据可比性才生效；部分平台缺有效 Anser 强制不可比。
+        all_platforms_covered = set(requested_platform_codes).issubset(
+            covered_platforms_by_run.get(row.run_id, set())
+        )
+        if has_rank and valid_version and valid_decay:
+            metric_value_str = str(
+                Decimal(brand_result.comprehensive_rank).quantize(_PRECOMPUTED_VALUE_QUANT)
+            )
+            rank_score = (
+                str(brand_result.rank_score)
+                if brand_result.rank_score is not None
+                else None
+            )
+            is_comparable = bool(metadata_comparable and all_platforms_covered)
+        else:
+            metric_value_str = None
+            rank_score = None
+            is_comparable = False
+            cohort_size = 0
+
+        items.append(
+            {
+                "run_id": row.run_id,
+                "platform_code": None,
+                "brand_id": row.brand_id,
+                "metric_code": metric_code,
+                "numerator": None,
+                "denominator": None,
+                "metric_value": metric_value_str,
+                "prompt_set_version": row.prompt_set_version,
+                "snapshot_at": row.snapshot_at.isoformat(),
+                "completeness_rate": str(row.completeness_rate),
+                "platform_scope": PLATFORM_SCOPE_OVERALL,
+                "rank_score": rank_score,
+                "cohort_size": cohort_size,
+                "ranking_scope": ranking_scope,
+                "decay_factor": str(decay_raw) if decay_raw is not None else None,
+                "calculation_version": calculation_version,
+                "is_comparable": is_comparable,
             }
         )
     return {"items": items, "total": total, "page": page, "page_size": page_size}
@@ -375,6 +883,73 @@ def build_project_trends(
 
     if platform_scope not in _PLATFORM_SCOPE_VALUES:
         raise BusinessException(code=422, message="platform_scope 取值非法")
+
+    has_brand_dimension = brand_id is not None or bool(brand_ids)
+    resolved_metric_code = resolve_trend_metric_code(
+        metric_code,
+        has_brand_dimension=has_brand_dimension,
+    )
+
+    # 预计算标量指标（如 brand_comprehensive_rank）：序数不可作为比率聚合，必须固定 platform_scope=overall、指定品牌维度。
+    # 平台范围归一化后分派三条只读路径：
+    #   - 无平台过滤            -> 整体快照(platform_code IS NULL)
+    #   - 单平台(code/去重后 1 个) -> 单平台快照(platform_code == code)
+    #   - 多平台(去重后 >=2 个) -> 所选平台 Anser 全集实时重算，不写快照
+    if resolved_metric_code in _OVERALL_PRECOMPUTED_SCALAR_METRICS:
+        if platform_scope != PLATFORM_SCOPE_OVERALL:
+            raise BusinessException(
+                code=40066,
+                message="brand_comprehensive_rank 仅支持 platform_scope=overall",
+            )
+        if brand_id is None and not brand_ids:
+            raise BusinessException(
+                code=40067,
+                message="brand_comprehensive_rank 必须指定 brand_id 或 brand_ids",
+            )
+        if platform_code and normalized_platform_codes:
+            raise BusinessException(
+                code=40065,
+                message="brand_comprehensive_rank 的 platform_code 与 platform_codes 不能同时传入",
+            )
+        _validate_trend_brand_scope(db, project_id, brand_id, brand_ids)
+        # 归一化平台范围：platform_code 优先；否则看 platform_codes 去重后个数决定单平台/多平台；均缺省走整体。
+        if platform_code is not None:
+            single_platform_code: str | None = platform_code
+            combo_platform_codes: list[str] | None = None
+        elif normalized_platform_codes and len(normalized_platform_codes) >= 2:
+            single_platform_code = None
+            combo_platform_codes = list(normalized_platform_codes)
+        else:
+            single_platform_code = (
+                normalized_platform_codes[0] if normalized_platform_codes else None
+            )
+            combo_platform_codes = None
+        if combo_platform_codes is not None:
+            return _build_multi_platform_combo_trend_page(
+                db,
+                project_id=project_id,
+                metric_code=resolved_metric_code,
+                brand_id=brand_id,
+                brand_ids=brand_ids,
+                platform_codes=combo_platform_codes,
+                start_at=start_at,
+                end_at=end_at,
+                page=page,
+                page_size=page_size,
+            )
+        return _build_precomputed_overall_trend_page(
+            db,
+            project_id=project_id,
+            metric_code=resolved_metric_code,
+            brand_id=brand_id,
+            brand_ids=brand_ids,
+            start_at=start_at,
+            end_at=end_at,
+            page=page,
+            page_size=page_size,
+            platform_code=single_platform_code,
+        )
+
     if platform_scope == PLATFORM_SCOPE_OVERALL and platform_code:
         raise BusinessException(
             code=40061,
@@ -386,12 +961,6 @@ def build_project_trends(
             message="platform_code 与 platform_codes 不能同时传入",
         )
     _validate_trend_brand_scope(db, project_id, brand_id, brand_ids)
-
-    has_brand_dimension = brand_id is not None or bool(brand_ids)
-    resolved_metric_code = resolve_trend_metric_code(
-        metric_code,
-        has_brand_dimension=has_brand_dimension,
-    )
 
     conditions: list[Any] = [
         MetricSnapshot.project_id == project_id,
@@ -484,21 +1053,44 @@ def _summary_metric_rate(row: PlatformAnalysis, metric_code: str) -> str:
 def _rate_metric_payload(
     *,
     metric_code: str,
-    numerator: int,
-    denominator: int,
+    numerator: int | Decimal,
+    denominator: int | Decimal,
     platform_code: str | None = None,
 ) -> dict[str, Any]:
-    rate = compute_rate(numerator, denominator)
+    numerator_dec = _dec(numerator)
+    denominator_dec = _dec(denominator)
+    if metric_code in _OVERALL_DECIMAL_RATIO_METRICS:
+        # 指数排名价值分子为小数，必须用 Decimal 除法，禁止 int() 截断
+        rate: Decimal | None = (
+            (numerator_dec / denominator_dec).quantize(
+                Decimal("0.000001"),
+                rounding=ROUND_HALF_UP,
+            )
+            if denominator_dec > 0
+            else None
+        )
+        num_out: int | Decimal = numerator_dec
+        den_out: int | Decimal = denominator_dec
+    else:
+        num_int = int(numerator_dec)
+        den_int = int(denominator_dec)
+        rate = compute_rate(num_int, den_int)
+        num_out = num_int
+        den_out = den_int
     return {
         "metric_code": metric_code,
         "platform_code": platform_code,
-        "numerator": str(numerator),
-        "denominator": str(denominator),
+        "numerator": str(num_out),
+        "denominator": str(den_out),
         "metric_value": _decimal_str(rate),
     }
 
 
-def _platform_analysis_payload(row: PlatformAnalysis) -> dict[str, Any]:
+def _platform_analysis_payload(
+    row: PlatformAnalysis,
+    *,
+    comprehensive_rank: int | None = None,
+) -> dict[str, Any]:
     return {
         "platform_code": row.platform_code,
         "status": row.status,
@@ -546,6 +1138,7 @@ def _platform_analysis_payload(row: PlatformAnalysis) -> dict[str, Any]:
         "prompt_competitiveness_summary": row.prompt_competitiveness_summary,
         "improvement_json": row.improvement_json,
         "summary_json": row.summary_json,
+        "comprehensive_rank": comprehensive_rank,
     }
 
 
@@ -674,16 +1267,39 @@ def _summary_metric_total_count(row: PlatformAnalysis, metric_code: str) -> int:
 def _aggregate_metric_snapshots(
     snapshots: list[MetricSnapshot],
 ) -> list[dict[str, Any]]:
-    grouped: dict[str, dict[str, int]] = {}
+    grouped: dict[str, dict[str, Decimal]] = {}
+    # brand_rank_score 的 decay_factor 必须跨平台一致才能池化；不一致则明确暴露，禁止静默相加。
+    decay_factors: dict[str, set[Decimal]] = {}
+    decay_missing: dict[str, int] = {}
     for row in snapshots:
         if row.prompt_id is not None or row.brand_id is not None:
             continue
         bucket = grouped.setdefault(
             row.metric_code,
-            {"numerator": 0, "denominator": 0},
+            {"numerator": Decimal("0"), "denominator": Decimal("0")},
         )
-        bucket["numerator"] += int(row.numerator or 0)
-        bucket["denominator"] += int(row.denominator or 0)
+        bucket["numerator"] += _dec(row.numerator)
+        bucket["denominator"] += _dec(row.denominator)
+        if row.metric_code in _OVERALL_DECIMAL_RATIO_METRICS:
+            metric_json = row.metric_json or {}
+            raw = metric_json.get("decay_factor") if isinstance(metric_json, dict) else None
+            if raw in (None, ""):
+                decay_missing[row.metric_code] = decay_missing.get(row.metric_code, 0) + 1
+            else:
+                try:
+                    decay_factors.setdefault(row.metric_code, set()).add(Decimal(str(raw)))
+                except (ArithmeticError, ValueError):
+                    decay_missing[row.metric_code] = decay_missing.get(row.metric_code, 0) + 1
+    for metric_code in grouped:
+        if metric_code not in _OVERALL_DECIMAL_RATIO_METRICS:
+            continue
+        factors = decay_factors.get(metric_code, set())
+        missing = decay_missing.get(metric_code, 0)
+        if missing > 0 or len(factors) > 1:
+            raise BusinessException(
+                code=40064,
+                message=f"指标 {metric_code} 的平台快照 decay_factor 不一致，无法聚合",
+            )
     return [
         _rate_metric_payload(
             metric_code=metric_code,
@@ -942,6 +1558,49 @@ def _load_target_brand(db: Session, project_id: int) -> Brand | None:
     ).scalar_one_or_none()
 
 
+def _load_platform_comprehensive_ranks(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int,
+    brand_id: int | None,
+    platform_codes: list[str],
+) -> dict[str, int]:
+    """读取目标品牌在各平台的单平台综合名次快照：platform_code -> comprehensive_rank。
+
+    复用 Task 4 写入的 ``brand_comprehensive_rank`` 单平台快照
+    （``metric_value`` 为整数名次），不在 overview 内重新实现排名算法。
+    仅消费 ``prompt_id`` 为 NULL 的 run/平台级规范快照（与报告渲染同口径，避免 prompt 级
+    或脏数据行覆盖平台名次）；无 target brand、无快照或快照非正整数名次时返回空映射，
+    由调用方缺失键即视为 null。
+    """
+    if brand_id is None or not platform_codes:
+        return {}
+    rows = (
+        db.execute(
+            select(MetricSnapshot.platform_code, MetricSnapshot.metric_value).where(
+                MetricSnapshot.project_id == project_id,
+                MetricSnapshot.run_id == run_id,
+                MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                MetricSnapshot.platform_code.in_(platform_codes),
+                MetricSnapshot.brand_id == brand_id,
+                MetricSnapshot.prompt_id.is_(None),
+                MetricSnapshot.is_deleted.is_(False),
+            )
+        )
+        .all()
+    )
+    result: dict[str, int] = {}
+    for platform_code, metric_value in rows:
+        if platform_code is None or metric_value is None:
+            continue
+        # 综合名次为正整数序数：拒绝小数（如 3.9）、0、负数等损坏值，缺值即视为 null。
+        if metric_value != metric_value.to_integral_value() or int(metric_value) < 1:
+            continue
+        result[platform_code] = int(metric_value)
+    return result
+
+
 def _extract_extended_kpis_from_competitor_data(
     competitor_data: dict[str, Any],
 ) -> dict[str, Any]:
@@ -951,6 +1610,10 @@ def _extract_extended_kpis_from_competitor_data(
             "average_rank": None,
             "share_of_voice": None,
             "brand_mention_total_count": None,
+            "rank_score": None,
+            "rank_observation_count": 0,
+            "rank_coverage_rate": None,
+            "comprehensive_rank": None,
         }
     kpis = competitor_data.get("kpis") or {}
     mention_count = kpis.get("mention_count")
@@ -958,6 +1621,11 @@ def _extract_extended_kpis_from_competitor_data(
         "average_rank": kpis.get("average_rank"),
         "share_of_voice": kpis.get("share_of_voice"),
         "brand_mention_total_count": mention_count,
+        "rank_score": kpis.get("rank_score"),
+        "rank_observation_count": kpis.get("rank_observation_count") or 0,
+        "rank_coverage_rate": kpis.get("rank_coverage_rate"),
+        # 目标品牌综合名次：直接读取竞品分析结果，避免在此重新排名。
+        "comprehensive_rank": kpis.get("comprehensive_rank"),
     }
 
 
@@ -1054,6 +1722,11 @@ def _summary_from_filtered_answers(
     )
     sentiment_rates = compute_sentiment_rates(answer_inputs, target_brand_id)
     average_rank = compute_average_mention_rank(answer_inputs, target_brand_id)
+    rank_metric = compute_rank_competitiveness(
+        answer_inputs,
+        target_brand_id,
+        decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
+    )
 
     return {
         "scope": "all",
@@ -1077,6 +1750,12 @@ def _summary_from_filtered_answers(
         "positive_rate": _decimal_str(sentiment_rates["positive_rate"].rate),
         "neutral_rate": _decimal_str(sentiment_rates["neutral_rate"].rate),
         "negative_rate": _decimal_str(sentiment_rates["negative_rate"].rate),
+        "rank_score": _decimal_str(rank_metric.score, quant=Decimal("0.000001")),
+        "rank_observation_count": rank_metric.observation_count,
+        "rank_coverage_rate": _decimal_str(
+            rank_metric.coverage_rate,
+            quant=Decimal("0.0001"),
+        ),
     }
 
 
@@ -1089,11 +1768,15 @@ def _empty_kpis_payload() -> dict[str, Any]:
         "valid_answer_count": None,
         "brand_mention_count": None,
         "average_rank": None,
+        "rank_score": None,
+        "rank_observation_count": 0,
+        "rank_coverage_rate": None,
         "share_of_voice": None,
         "brand_mention_total_count": None,
         "positive_rate": None,
         "neutral_rate": None,
         "negative_rate": None,
+        "comprehensive_rank": None,
     }
 
 
@@ -1119,6 +1802,18 @@ def _summary_to_kpis_payload(
         "positive_rate": summary.get("positive_rate") or extended.get("positive_rate"),
         "neutral_rate": summary.get("neutral_rate") or extended.get("neutral_rate"),
         "negative_rate": summary.get("negative_rate") or extended.get("negative_rate"),
+        # rank_score 显式用 is not None 选择，避免合法值 "0.000000" 被回退覆盖
+        "rank_score": summary["rank_score"]
+        if summary.get("rank_score") is not None
+        else extended.get("rank_score"),
+        "rank_observation_count": summary.get("rank_observation_count")
+        if summary.get("rank_observation_count") is not None
+        else extended.get("rank_observation_count", 0),
+        "rank_coverage_rate": summary.get("rank_coverage_rate")
+        if summary.get("rank_coverage_rate") is not None
+        else extended.get("rank_coverage_rate"),
+        # comprehensive_rank 仅来源于竞品分析目标品牌 KPI，不在此重新排名。
+        "comprehensive_rank": extended.get("comprehensive_rank"),
     }
 
 
@@ -1127,6 +1822,7 @@ def _empty_competitor_preview() -> dict[str, Any]:
         "boards": {
             "mention_rate": [],
             "average_rank": [],
+            "rank_competitiveness": [],
             "mention_count": [],
         }
     }
@@ -1140,6 +1836,7 @@ def _competitor_preview_payload(
         "boards": {
             "mention_rate": list(boards.get("mention_rate") or []),
             "average_rank": list(boards.get("average_rank") or []),
+            "rank_competitiveness": list(boards.get("rank_competitiveness") or [])[:5],
             "mention_count": list(boards.get("mention_count") or []),
         }
     }
@@ -1249,17 +1946,27 @@ def build_dashboard_overview(
     extended = _extract_extended_kpis_from_competitor_data(competitor_data)
     kpis = _summary_to_kpis_payload(summary, extended=extended)
 
-    platforms: list[dict[str, Any]] = []
     ordered_codes = selected_codes or sorted(
         set(collection_stats) | set(analysis_by_code)
     )
+    comprehensive_rank_by_code = _load_platform_comprehensive_ranks(
+        db,
+        project_id=project_id,
+        run_id=run.id,
+        brand_id=target_brand.id if target_brand is not None else None,
+        platform_codes=list(ordered_codes),
+    )
+    platforms: list[dict[str, Any]] = []
     for code in ordered_codes:
         analysis_row = analysis_by_code.get(code)
         platforms.append(
             {
                 "platform_code": code,
                 "platform_name": catalog.get(code, code),
-                "analysis": _platform_analysis_payload(analysis_row)
+                "analysis": _platform_analysis_payload(
+                    analysis_row,
+                    comprehensive_rank=comprehensive_rank_by_code.get(code),
+                )
                 if analysis_row is not None
                 else None,
             }

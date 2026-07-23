@@ -669,15 +669,15 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/{run_id}/reports" \
   "data": {
     "run_id": 16,
     "reports": [
-      {"id": 9, "format": "md", "status": "completed", "file_name": "report_16.md", "checksum": "..."},
-      {"id": 10, "format": "html", "status": "completed", "file_name": "report_16.html", "checksum": "..."},
-      {"id": 11, "format": "pdf", "status": "completed", "file_name": "report_16.pdf", "checksum": "..."}
+      {"id": 9, "format": "md", "status": "pending", "file_name": "report_16.md", "checksum": null},
+      {"id": 10, "format": "html", "status": "pending", "file_name": "report_16.html", "checksum": null},
+      {"id": 11, "format": "pdf", "status": "pending", "file_name": "report_16.pdf", "checksum": null}
     ]
   }
 }
 ```
 
-记录各报告的 `id` 为 `{report_id}`。
+创建接口只投递 `report` 队列，不等待文件生成完成。记录各报告的 `id` 为 `{report_id}`，随后轮询报告状态。
 
 #### 5.8.2 查询报告状态
 
@@ -685,7 +685,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/{run_id}/reports" \
 curl "http://127.0.0.1:8000/api/geo-monitoring/reports/{report_id}"
 ```
 
-`status` 为 `completed` 且 `file_size > 0` 时可下载。
+建议每 3–5 秒轮询一次；`status` 为 `completed` 且 `file_size > 0` 时可下载。若 `status=failed`，查看 `error_message` 与 `worker-report` 日志。
 
 #### 5.8.3 下载报告文件
 
@@ -810,7 +810,9 @@ pending → collecting → analyzing → reporting → completed
 
 - 确认分析已完成（`40920`）；
 - 检查 `REPORT_STORAGE_DIR` 目录可写；
-- 若报告已改为异步生成，检查报告 Worker 队列 `report` 是否由 `worker-report` 消费；当前同步报告生成路径优先检查 API 日志与 `REPORT_STORAGE_DIR`。
+- `POST /runs/{run_id}/reports` 仅创建报告记录并投递 `report` 队列，调用方需轮询报告状态，等待 `status=completed` 后下载；
+- 检查报告 Worker 队列 `report` 是否由 `worker-report` 消费，PDF/Chromium 渲染错误优先查看 `worker-report` 日志；
+- 若进程列表出现 `chrome-headless <defunct>`，确认部署使用的 compose 已对 API、worker、scheduler 服务启用 `init: true`，并重启对应容器以清理既有僵尸进程。
 
 ### 8.5 取消运行
 

@@ -983,9 +983,23 @@ class CitationRead(BaseModel):
     url: str | None
     domain: str | None
     source_type: str | None
+    # 枚举中文描述；仅 source_type 有值时由展示字典填充
+    source_type_name: str | None = None
     quoted_text: str | None
     site_name: str | None = None
     icon_url: str | None = None
+    is_citation: bool = True
+
+    @model_validator(mode="after")
+    def fill_source_type_name(self) -> "CitationRead":
+        if self.source_type_name is not None:
+            return self
+        if not (self.source_type and self.source_type.strip()):
+            return self
+        from app.geo_monitoring.services.metadata import resolve_display_source_type
+
+        _, self.source_type_name = resolve_display_source_type(self.source_type)
+        return self
 
 
 class BrandResultRead(BaseModel):
@@ -1509,8 +1523,12 @@ class CompetitorAnalysisKpiRead(BaseModel):
     mention_rate: str | None = None
     mention_count: int | None = None
     average_rank: str | None = None
+    rank_score: str | None = None
+    rank_observation_count: int = 0
+    rank_coverage_rate: str | None = None
     top1_rate: str | None = None
     share_of_voice: str | None = None
+    comprehensive_rank: int | None = None
 
 
 class CompetitorAnalysisBoardRowRead(BaseModel):
@@ -1519,19 +1537,50 @@ class CompetitorAnalysisBoardRowRead(BaseModel):
     mention_rate: str | None = None
     mention_count: int | None = None
     average_rank: str | None = None
+    rank_score: str | None = None
+    rank_observation_count: int = 0
+    rank_coverage_rate: str | None = None
     share_of_voice: str | None = None
     is_target: bool
+    comprehensive_rank: int | None = None
 
 
 class CompetitorAnalysisBoardsRead(BaseModel):
     mention_rate: list[CompetitorAnalysisBoardRowRead] = Field(default_factory=list)
     average_rank: list[CompetitorAnalysisBoardRowRead] = Field(default_factory=list)
+    rank_competitiveness: list[CompetitorAnalysisBoardRowRead] = Field(
+        default_factory=list
+    )
     mention_count: list[CompetitorAnalysisBoardRowRead] = Field(default_factory=list)
+
+
+class GlobalBrandRankingItemRead(BaseModel):
+    brand_id: int | None = None
+    brand_name: str
+    provider_brand_name: str | None = None
+    brand_key: str
+    is_configured: bool
+    is_target: bool
+    average_rank: str | None = None
+    rank_score: str | None = None
+    rank_observation_count: int = 0
+    rank_coverage_rate: str | None = None
+    comprehensive_rank: int | None = None
+
+
+class GlobalBrandRankingPageRead(BaseModel):
+    items: list[GlobalBrandRankingItemRead] = Field(default_factory=list)
+    total: int = 0
+    page: int = 1
+    page_size: int = 20
+    cohort_size: int = 0
+    ranking_scope: Literal["all_observed", "configured"] = "configured"
 
 
 class CompetitorAnalysisOut(BaseModel):
     run_id: int | None = None
     brand_scope: str
+    comprehensive_rank_scope: Literal["all_observed", "configured"] = "configured"
     target_brand: CompetitorAnalysisTargetBrandRead
     has_analysis_data: bool
     kpis: CompetitorAnalysisKpiRead
@@ -1546,11 +1595,15 @@ class DashboardOverviewKpiRead(BaseModel):
     valid_answer_count: int | None = None
     brand_mention_count: int | None = None
     average_rank: str | None = None
+    rank_score: str | None = None
+    rank_observation_count: int = 0
+    rank_coverage_rate: str | None = None
     share_of_voice: str | None = None
     brand_mention_total_count: int | None = None
     positive_rate: str | None = None
     neutral_rate: str | None = None
     negative_rate: str | None = None
+    comprehensive_rank: int | None = None
 
 
 class DashboardOverviewPlatformRead(BaseModel):

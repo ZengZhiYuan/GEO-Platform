@@ -204,3 +204,95 @@ def test_kpi_strip_wraps_three_per_row_for_nine_items():
     assert strip._nrows == 3
     assert strip._ncols == 3
 
+
+def test_markdown_report_contains_rank_competitiveness_and_pooled_values():
+    """Markdown 报告与 HTML/PDF 同源：品牌排名表用固定 5 列契约。
+
+    Fix 5：Markdown 不再展示旧的 ``排名竞争力`` ``排名覆盖率`` ``排名观测数``
+    ``被提及时平均排名`` 表头；改为与 HTML/PDF 一致的 ``品牌 / 品牌提及率 /
+    综合排名 / 声量份额 / 品牌得分`` 5 列。池化口径仍由 ``_extract_brand_metrics``
+    在行级字段上计算（由 ``test_brand_ranking_pools_rank_competitiveness_by_numerator_denominator``
+    在结构化报告路径独立断言），此处只验证 Markdown 表头契约。
+    """
+    from app.geo_monitoring.reports.renderer import render_markdown
+    from app.geo_monitoring.reports.template_builder import (
+        _extract_brand_metrics,
+        build_appendix_rows,
+        compute_overall_kpis,
+        tier_explanation,
+    )
+    from tests.geo_monitoring.reports.test_template_builder import _minimal_context
+
+    ctx = _minimal_context(with_sources=True, with_prompts=True)
+    ctx["platforms"] = [
+        {
+            "platform_code": "qwen",
+            "summary_json": {
+                "metrics": {
+                    "brand_metrics": [
+                        {
+                            "brand_name": "目标品牌",
+                            "mention_count": 1,
+                            "mention_conversation_count": 1,
+                            "mention_rate": {"numerator": 1, "denominator": 10},
+                            "average_mention_rank": "1.0",
+                            "rank_competitiveness": {
+                                "rank_value_sum": "1.000000",
+                                "observation_count": 1,
+                                "denominator": 10,
+                                "coverage_rate": "0.1000",
+                                "score": "0.100000",
+                                "decay_factor": "0.65",
+                            },
+                        }
+                    ]
+                }
+            },
+        },
+        {
+            "platform_code": "deepseek",
+            "summary_json": {
+                "metrics": {
+                    "brand_metrics": [
+                        {
+                            "brand_name": "目标品牌",
+                            "mention_count": 9,
+                            "mention_conversation_count": 9,
+                            "mention_rate": {"numerator": 9, "denominator": 10},
+                            "average_mention_rank": "2.0",
+                            "rank_competitiveness": {
+                                "rank_value_sum": "5.850000",
+                                "observation_count": 9,
+                                "denominator": 10,
+                                "coverage_rate": "0.9000",
+                                "score": "0.585000",
+                                "decay_factor": "0.65",
+                            },
+                        }
+                    ]
+                }
+            },
+        },
+    ]
+    ctx["overall_kpi_items"] = compute_overall_kpis(ctx)
+    ctx["tier_note"] = tier_explanation()
+    ctx["appendix_rows"] = build_appendix_rows(ctx.get("answers") or [])
+    # Fix 5：注入 brand_id/comprehensive_rank 与 HTML/PDF 同源，Markdown 表格走 5 列契约
+    ctx["brand_id_by_brand_name"] = {"目标品牌": 1}
+    ctx["comprehensive_rank_by_brand_id"] = {1: 2}
+    ctx["brand_ranking_rows"] = _extract_brand_metrics(
+        ctx["platforms"],
+        ctx["target_brand_name"],
+        comprehensive_rank_by_brand_id=ctx["comprehensive_rank_by_brand_id"],
+        brand_id_by_brand_name=ctx["brand_id_by_brand_name"],
+    )
+
+    markdown = render_markdown(ctx)
+    # 新 5 列表头全部出现
+    for header in ("品牌", "品牌提及率", "综合排名", "声量份额", "品牌得分"):
+        assert header in markdown, f"Markdown 缺少表头 {header}"
+    # 旧 7 列专属表头不再渲染到 Markdown 的 brand_ranking 表（``被提及时平均排名``
+    # 仍由 platform_scoreboard 行保留，与 HTML/PDF 一致，不在断言范围内）。
+    for stale in ("排名竞争力", "排名覆盖率", "排名观测数"):
+        assert stale not in markdown, f"Markdown 仍含旧表头 {stale}"
+

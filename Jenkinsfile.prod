@@ -60,6 +60,26 @@ pipeline {
             defaultValue: false,
             description: '是否在构建生产镜像前运行后端监测域回归测试。'
         )
+        booleanParam(
+            name: 'RESTART_WORKER_COLLECTION',
+            defaultValue: false,
+            description: '部署时是否重启采集 Worker（worker-collection）；默认不重启。'
+        )
+        booleanParam(
+            name: 'RESTART_WORKER_ANALYSIS',
+            defaultValue: false,
+            description: '部署时是否重启分析 Worker（worker-analysis）；默认不重启。'
+        )
+        booleanParam(
+            name: 'RESTART_WORKER_REPORT',
+            defaultValue: false,
+            description: '部署时是否重启报告 Worker（worker-report）；默认不重启。'
+        )
+        booleanParam(
+            name: 'RESTART_SCHEDULER',
+            defaultValue: false,
+            description: '部署时是否重启 Scheduler（scheduler）；默认不重启。'
+        )
         string(
             name: 'PROD_HOST',
             defaultValue: '',
@@ -229,6 +249,27 @@ sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
                 expression { return !params.REFRESH_ONLY }
             }
             steps {
+                script {
+                    def restartServices = []
+                    if (params.RESTART_WORKER_COLLECTION) {
+                        restartServices << 'worker-collection'
+                    }
+                    if (params.RESTART_WORKER_ANALYSIS) {
+                        restartServices << 'worker-analysis'
+                    }
+                    if (params.RESTART_WORKER_REPORT) {
+                        restartServices << 'worker-report'
+                    }
+                    if (params.RESTART_SCHEDULER) {
+                        restartServices << 'scheduler'
+                    }
+                    env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')
+                    if (env.RESTART_BACKGROUND_SERVICES) {
+                        echo "本次生产部署将重启后台服务：${env.RESTART_BACKGROUND_SERVICES}"
+                    } else {
+                        echo '本次生产部署未选择重启 worker/scheduler 后台服务。'
+                    }
+                }
                 withCredentials([
                     sshUserPrivateKey(
                         credentialsId: 'geo-platform-prod-ssh',
@@ -301,13 +342,15 @@ ssh -i "$SSH_KEY" \
         "$REMOTE_CHECKSUM" \
         "$SELECTED_TAG" \
         "$PROD_DEPLOY_PATH" \
-        "$IMAGE_NAME" <<'REMOTE_DEPLOY'
+        "$IMAGE_NAME" \
+        "$RESTART_BACKGROUND_SERVICES" <<'REMOTE_DEPLOY'
 set -eu
 REMOTE_PACKAGE="$1"
 REMOTE_CHECKSUM="$2"
 SELECTED_TAG="$3"
 PROD_DEPLOY_PATH="$4"
 IMAGE_NAME="$5"
+RESTART_BACKGROUND_SERVICES="$6"
 
 trap 'rm -f "$REMOTE_PACKAGE" "$REMOTE_CHECKSUM"' EXIT
 cd "$(dirname "$REMOTE_PACKAGE")"
@@ -318,10 +361,14 @@ docker image inspect "$IMAGE_NAME:$SELECTED_TAG" >/dev/null
 cd "$PROD_DEPLOY_PATH"
 export APP_IMAGE_TAG="$SELECTED_TAG"
 docker compose config --quiet
-docker compose stop worker-collection worker-analysis worker-report scheduler
+if [ -n "$RESTART_BACKGROUND_SERVICES" ]; then
+    docker compose stop $RESTART_BACKGROUND_SERVICES
+fi
 # 禁止迁移容器继承 SSH heredoc 的 stdin，避免吞掉后续 Compose 发布命令。
 docker compose run --rm -T api python -m alembic -c backend/alembic.ini upgrade head </dev/null
-docker compose up -d --no-build --pull never worker-collection worker-analysis worker-report scheduler
+if [ -n "$RESTART_BACKGROUND_SERVICES" ]; then
+    docker compose up -d --no-build --pull never $RESTART_BACKGROUND_SERVICES
+fi
 docker compose up -d --no-build --pull never api
 docker compose ps
 REMOTE_DEPLOY
