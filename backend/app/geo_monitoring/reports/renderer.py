@@ -31,13 +31,16 @@ from app.geo_monitoring.reports.template_builder import (
     target_brand_score,
     tier_explanation,
 )
+from app.geo_monitoring.reports.template_builder import _extract_brand_metrics
 from app.geo_monitoring.services.analysis import (
     AgentExecution,
+    MetricSnapshot,
     PlatformAnalysis,
     SourceStat,
     load_run_context,
 )
 from app.geo_monitoring.services.metadata import resolve_display_source_type
+from app.geo_monitoring.services.competitor_analysis import get_competitor_analysis
 from app.geo_monitoring.services.platforms import (
     AIDSO_PLATFORM_MAPPINGS,
     MOLIZHISHU_PLATFORM_MAPPINGS,
@@ -155,6 +158,10 @@ def _load_domain_site_name_map(db: Session, run_id: int) -> dict[str, str]:
         .join(QueryTask, QueryTask.id == Answer.task_id)
         .where(
             QueryTask.run_id == run_id,
+            QueryTask.is_deleted.is_(False),
+            Answer.is_deleted.is_(False),
+            AnswerCitation.is_deleted.is_(False),
+            AnswerCitation.is_citation.is_(True),
             AnswerCitation.site_name.is_not(None),
             AnswerCitation.site_name != "",
         )
@@ -511,6 +518,71 @@ def _build_diagnosis(
     }
 
 
+def _load_comprehensive_rank_by_brand_id(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int,
+    target_brand_id: int,
+    competitor_brand_ids: list[int],
+) -> dict[int, int]:
+    """读取配置品牌的全局综合名次映射：brand_id -> comprehensive_rank。
+
+    优先读 Task 4 写入的 ``geo_metric_snapshot`` 规范快照（``metric_code=
+    'brand_comprehensive_rank'``、``platform_code=NULL``、``prompt_id=NULL``、
+    ``brand_id`` 限定 target+competitor）；缺快照时（历史 Run / 非 molizhishu 采集）
+    回退到 ``get_competitor_analysis``：molizhishu Run 取其 Task 2 全品牌聚合口径
+    （all_observed），OFFICIAL Run 取其配置集 competition ranking（configured），
+    与竞品分析 API 同源同值。
+
+    返回的 dict 只包含配置品牌（target+competitor），且 ``comprehensive_rank`` 不为
+    None。缺值品牌直接缺省（由 template_builder 把 ``comprehensive_rank_label`` 渲染
+    为 ``—``）。
+    """
+    configured_ids = {target_brand_id, *competitor_brand_ids}
+    if not configured_ids:
+        return {}
+
+    # 优先：Task 4 快照（规范口径，仅 molizhishu 完整 Run 才有）
+    snapshot_rows = (
+        db.execute(
+            select(MetricSnapshot).where(
+                MetricSnapshot.project_id == project_id,
+                MetricSnapshot.run_id == run_id,
+                MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                MetricSnapshot.platform_code.is_(None),
+                MetricSnapshot.prompt_id.is_(None),
+                MetricSnapshot.brand_id.in_(configured_ids),
+                MetricSnapshot.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if snapshot_rows:
+        result: dict[int, int] = {}
+        for row in snapshot_rows:
+            if row.brand_id is None or row.metric_value is None:
+                continue
+            result[int(row.brand_id)] = int(row.metric_value)
+        return result
+
+    # 回退：委托竞品分析 API 同源计算（molizhishu→all_observed；official→configured）。
+    # 4 个 boards 对同一 brand_id 的 comprehensive_rank 一致，按 board 并集是安全的。
+    analysis = get_competitor_analysis(db, project_id, run_id=run_id)
+    result: dict[int, int] = {}
+    for board_rows in (analysis.get("boards") or {}).values():
+        for row in board_rows:
+            brand_id = row.get("brand_id")
+            rank = row.get("comprehensive_rank")
+            if brand_id is None or rank is None:
+                continue
+            if int(brand_id) not in configured_ids:
+                continue
+            result[int(brand_id)] = int(rank)
+    return result
+
+
 # 聚合运行、平台分析、来源统计与回答数据，构建报告渲染上下文。
 def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
     base = load_run_context(db, run_id)
@@ -615,6 +687,7 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
                         "source_type": citation.source_type,
                     }
                     for citation in answer.citations
+                    if citation.is_citation
                 ],
             }
         )
@@ -745,6 +818,34 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
     context["tier_note"] = tier_explanation()
     context["appendix_rows"] = build_appendix_rows(answers)
     context["platform_source_top5_tables"] = build_platform_source_top_tables(sources)
+    # Task 7 + Fix 5: 先解析配置品牌的全局综合名次 + brand_name 反查 brand_id 的映射，
+    # 再交给 _extract_brand_metrics 让 Markdown 表格与 HTML/PDF 同源（5 列契约）。
+    # 综合名次优先取 Task 4 写入的 ``brand_comprehensive_rank`` 快照（规范口径），
+    # 历史 Run / 非 molizhishu 采集缺快照时回退到竞品分析 API 同源口径（all_observed /
+    # configured）；renderer 一次性解析，template_builder 只消费 dict。
+    target_brand_id = base["target_brand_id"]
+    competitor_brand_ids = list(base.get("competitor_brand_ids") or [])
+    brand_id_by_brand_name = {
+        name: bid
+        for bid, name in (base.get("brand_names") or {}).items()
+        if bid in {target_brand_id, *competitor_brand_ids}
+    }
+    comprehensive_rank_by_brand_id = _load_comprehensive_rank_by_brand_id(
+        db,
+        project_id=project.id,
+        run_id=run.id,
+        target_brand_id=target_brand_id,
+        competitor_brand_ids=competitor_brand_ids,
+    )
+    context["brand_id_by_brand_name"] = brand_id_by_brand_name
+    context["comprehensive_rank_by_brand_id"] = comprehensive_rank_by_brand_id
+    # 品牌/竞品综合排名行：注入 brand_id/comprehensive_rank 过滤未知品牌，与 HTML/PDF 同源
+    context["brand_ranking_rows"] = _extract_brand_metrics(
+        platforms,
+        base["target_brand_name"],
+        comprehensive_rank_by_brand_id=comprehensive_rank_by_brand_id,
+        brand_id_by_brand_name=brand_id_by_brand_name,
+    )
     return context
 
 

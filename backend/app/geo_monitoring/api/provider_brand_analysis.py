@@ -49,7 +49,7 @@ def get_provider_brand_rankings(
 
 @router.get(
     "/projects/{project_id}/provider-brand-rankings/trends",
-    summary="模力指数第三方品牌排名趋势（按 Run 聚合）",
+    summary="Provider 原始排名诊断接口（按 Run 聚合）",
 )
 def get_provider_brand_ranking_trends(
     project_id: int = Path(..., ge=1),

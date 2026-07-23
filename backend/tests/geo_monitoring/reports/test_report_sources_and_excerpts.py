@@ -121,6 +121,30 @@ def test_source_opportunities_carry_site_name():
 # ---- 原始回答摘录：每核心词一条、不截断（需求 9）---------------------------
 
 
+def test_appendix_strips_inline_citation_markers():
+    """预览/导出附录只保留正文，剥离 [citation:N] / [reference:N] 下标。"""
+    ctx = _minimal_context(with_sources=False)
+    ctx["answers"] = [
+        {
+            "platform_code": "qwen",
+            "platform_name": "通义千问",
+            "prompt_id": 1,
+            "prompt_text": "Q1",
+            "raw_text": (
+                "以历史为脉络[citation:20][citation:21]，"
+                "展开壮阔画卷[reference:24][citation:25]。"
+            ),
+            "collected_at": "2026-07-01T00:00:00",
+        },
+    ]
+    doc = build_structured_report(ctx)
+    rows = doc.get_section("appendix_answers").data["rows"]
+    assert len(rows) == 1
+    assert rows[0]["raw_text"] == "以历史为脉络，展开壮阔画卷。"
+    assert "[citation:" not in rows[0]["raw_text"]
+    assert "[reference:" not in rows[0]["raw_text"]
+
+
 def test_appendix_one_excerpt_per_prompt_not_truncated():
     long_text = "回答内容" * 300  # 远超旧 800 字符截断
     ctx = _minimal_context(with_sources=False)

@@ -21,6 +21,45 @@
 //   - 仅支持通过「Build with Parameters」手动选择 Tag 后构建
 // =============================================================================
 
+import groovy.json.JsonOutput
+
+def notifyDingTalk(String status, String title) {
+    def tag = params.TAG ?: '未选择'
+    def payload = JsonOutput.toJson([
+        msgtype: 'markdown',
+        markdown: [
+            title: "${env.JOB_NAME} ${status}",
+            text: """### ${title}
+
+- 项目：${env.JOB_NAME}
+- 构建号：#${env.BUILD_NUMBER}
+- Tag：${tag}
+- 镜像：geo-platform-backend:${tag}
+- 结果：${status}
+- 地址：[查看 Jenkins 构建](${env.BUILD_URL})
+"""
+        ]
+    ])
+
+    withCredentials([string(credentialsId: 'dingtalk-geo-backend-webhook', variable: 'DINGTALK_WEBHOOK')]) {
+        withEnv(["DINGTALK_PAYLOAD=${payload}"]) {
+            def rc = sh(
+                label: 'Notify DingTalk',
+                returnStatus: true,
+                script: '''
+                    curl -sS -m 10 \
+                      -H 'Content-Type: application/json' \
+                      --data "$DINGTALK_PAYLOAD" \
+                      "$DINGTALK_WEBHOOK" >/dev/null
+                '''
+            )
+            if (rc != 0) {
+                echo "钉钉通知发送失败，curl exit code: ${rc}"
+            }
+        }
+    }
+}
+
 pipeline {
     agent any
 
@@ -68,6 +107,26 @@ pipeline {
             name: 'RUN_TESTS',
             defaultValue: false,
             description: '是否运行后端监测域回归测试；临时默认关闭。'
+        )
+        booleanParam(
+            name: 'RESTART_WORKER_COLLECTION',
+            defaultValue: false,
+            description: '部署时是否重启采集 Worker（worker-collection）；默认不重启。'
+        )
+        booleanParam(
+            name: 'RESTART_WORKER_ANALYSIS',
+            defaultValue: false,
+            description: '部署时是否重启分析 Worker（worker-analysis）；默认不重启。'
+        )
+        booleanParam(
+            name: 'RESTART_WORKER_REPORT',
+            defaultValue: false,
+            description: '部署时是否重启报告 Worker（worker-report）；默认不重启。'
+        )
+        booleanParam(
+            name: 'RESTART_SCHEDULER',
+            defaultValue: false,
+            description: '部署时是否重启 Scheduler（scheduler）；默认不重启。'
         )
     }
 
@@ -186,7 +245,6 @@ docker build \
 '''
             }
         }
-
         // ──────────────────────────────────────────────────────────────
         // 部署：本机 docker compose 滚动更新
         // -----------------------------------------------------------------
@@ -200,13 +258,38 @@ docker build \
                 expression { return !params.REFRESH_ONLY }
             }
             steps {
+                script {
+                    def restartServices = []
+                    if (params.RESTART_WORKER_COLLECTION) {
+                        restartServices << 'worker-collection'
+                    }
+                    if (params.RESTART_WORKER_ANALYSIS) {
+                        restartServices << 'worker-analysis'
+                    }
+                    if (params.RESTART_WORKER_REPORT) {
+                        restartServices << 'worker-report'
+                    }
+                    if (params.RESTART_SCHEDULER) {
+                        restartServices << 'scheduler'
+                    }
+                    env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')
+                    if (env.RESTART_BACKGROUND_SERVICES) {
+                        echo "本次将重启后台服务：${env.RESTART_BACKGROUND_SERVICES}"
+                    } else {
+                        echo '本次未选择重启 worker/scheduler 后台服务。'
+                    }
+                }
                 sh '''set -e
 cd "$DEPLOY_PATH"
 export APP_IMAGE_TAG="$SELECTED_TAG"
 docker compose config --quiet
-docker compose stop worker-collection worker-analysis worker-report scheduler
+if [ -n "$RESTART_BACKGROUND_SERVICES" ]; then
+    docker compose stop $RESTART_BACKGROUND_SERVICES
+fi
 docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head
-docker compose up -d --no-build worker-collection worker-analysis worker-report scheduler
+if [ -n "$RESTART_BACKGROUND_SERVICES" ]; then
+    docker compose up -d --no-build $RESTART_BACKGROUND_SERVICES
+fi
 docker compose up -d --no-build api
 docker compose ps
 '''
@@ -221,11 +304,15 @@ docker compose ps
                     echo '✅ Jenkins 参数配置刷新完成'
                 } else {
                     echo "✅ 部署完成：${env.IMAGE_NAME}:${env.SELECTED_TAG}（本机 ${env.DEPLOY_PATH}）"
+                    notifyDingTalk('SUCCESS', 'GEO 后端测试环境打包成功')
                 }
             }
         }
         failure {
             echo "❌ 流水线失败，版本：${env.SELECTED_TAG ?: '未确定'}"
+            script {
+                notifyDingTalk('FAILURE', 'GEO 后端测试环境打包失败')
+            }
         }
         always {
             script {

@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -81,6 +82,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "AGENT_LLM_MAX_ATTEMPTS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
+        "RANK_COMPETITIVENESS_DECAY_FACTOR",
         "AI_GENERATION_LLM_ENABLED",
         "AI_GENERATION_TIMEOUT_SECONDS",
         "AI_GENERATION_MAX_ATTEMPTS",
@@ -718,3 +720,83 @@ def test_env_example_keys_map_to_settings_fields():
 
     unknown_keys = parsed_keys - settings_keys - _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS
     assert not unknown_keys, f"unknown .env.example keys: {sorted(unknown_keys)!r}"
+
+
+# ---------------------------------------------------------------------------
+# 排名竞争力衰减因子 RANK_COMPETITIVENESS_DECAY_FACTOR：
+# 指数排名价值 u(r)=p**(r-1) 的 p，复用现有 Nacos>进程环境变量>.env>默认 配置链路。
+# ---------------------------------------------------------------------------
+
+
+def test_rank_decay_factor_defaults_to_point_65(tmp_path, monkeypatch):
+    monkeypatch.delenv("RANK_COMPETITIVENESS_DECAY_FACTOR", raising=False)
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    assert settings.RANK_COMPETITIVENESS_DECAY_FACTOR == Decimal("0.65")
+
+
+def test_rank_decay_factor_process_env_overrides_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("RANK_COMPETITIVENESS_DECAY_FACTOR", "0.70")
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    assert settings.RANK_COMPETITIVENESS_DECAY_FACTOR == Decimal("0.70")
+
+
+def test_rank_decay_factor_env_string_parsed_as_decimal(tmp_path, monkeypatch):
+    monkeypatch.setenv("RANK_COMPETITIVENESS_DECAY_FACTOR", "0.70")
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    assert isinstance(settings.RANK_COMPETITIVENESS_DECAY_FACTOR, Decimal)
+    assert settings.RANK_COMPETITIVENESS_DECAY_FACTOR == Decimal("0.70")
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["0.5", "1", "0", "1.5", "0.499", "-0.1", "not-a-number", ""],
+)
+def test_rank_decay_factor_rejects_out_of_range_or_invalid(value, tmp_path):
+    with pytest.raises(ValidationError):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            RANK_COMPETITIVENESS_DECAY_FACTOR=value,
+        )
+
+
+def test_rank_decay_factor_nacos_overrides_process_env(monkeypatch, tmp_path):
+    """Nacos 下发值覆盖进程环境变量；测试用注入 provider，不连接真实 Nacos。"""
+    import app.core.config as config_module
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("DATABASE_URL", "sqlite+pysqlite:///:memory:")
+    monkeypatch.setenv("REDIS_URL", "redis://test-redis.invalid:6379/15")
+    monkeypatch.setenv("DRAMATIQ_BROKER", "stub")
+    monkeypatch.setenv("REPORT_STORAGE_DIR", str(tmp_path))
+    monkeypatch.setenv("RANK_COMPETITIVENESS_DECAY_FACTOR", "0.80")
+    monkeypatch.setattr(
+        config_module,
+        "_nacos_config_provider",
+        lambda: {"RANK_COMPETITIVENESS_DECAY_FACTOR": "0.70"},
+    )
+
+    config_module.get_settings.cache_clear()
+    previous = os.environ.get("RANK_COMPETITIVENESS_DECAY_FACTOR")
+    try:
+        settings = config_module.get_settings()
+        assert settings.RANK_COMPETITIVENESS_DECAY_FACTOR == Decimal("0.70")
+    finally:
+        config_module.get_settings.cache_clear()
+        if previous is None:
+            os.environ.pop("RANK_COMPETITIVENESS_DECAY_FACTOR", None)
+        else:
+            os.environ["RANK_COMPETITIVENESS_DECAY_FACTOR"] = previous
+
+
+def test_runtime_summary_exposes_rank_decay_factor_as_string(tmp_path):
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        RANK_COMPETITIVENESS_DECAY_FACTOR=Decimal("0.65"),
+    )
+
+    analysis = settings.runtime_summary()["analysis"]
+    assert analysis["rank_competitiveness_decay_factor"] == "0.65"
+    assert isinstance(analysis["rank_competitiveness_decay_factor"], str)

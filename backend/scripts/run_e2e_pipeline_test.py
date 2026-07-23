@@ -19,6 +19,8 @@ GEO = f"{BASE}/api/geo-monitoring"
 COLLECT_POLL_INTERVAL = 5
 COLLECT_POLL_MAX = 600
 ANALYSIS_POLL_MAX = 180
+REPORT_POLL_INTERVAL = 5
+REPORT_POLL_MAX = 180
 OUTPUT_DIR = Path(__file__).resolve().parents[2] / "data" / "e2e_test_output"
 
 
@@ -82,6 +84,26 @@ def jmsg(body: Any) -> str:
 
 def record_step(ctx: PipelineContext, phase: str, name: str, passed: bool, detail: str = "", **data: Any) -> None:
     ctx.steps.append(StepResult(phase=phase, name=name, passed=passed, detail=detail, data=dict(data)))
+
+
+def wait_report_completed(
+    client: httpx.Client,
+    report_id: int,
+) -> tuple[bool, dict[str, Any]]:
+    deadline = time.monotonic() + REPORT_POLL_MAX
+    last_meta: dict[str, Any] = {}
+    while time.monotonic() <= deadline:
+        status, body, _ = req(client, "GET", f"{GEO}/reports/{report_id}", timeout=30.0)
+        meta = jdata(body) if status == 200 and jcode(body) == 0 else None
+        if isinstance(meta, dict):
+            last_meta = meta
+            report_status = meta.get("status")
+            if report_status == "completed":
+                return True, meta
+            if report_status == "failed":
+                return False, meta
+        time.sleep(REPORT_POLL_INTERVAL)
+    return False, last_meta
 
 
 def ensure_project(client: httpx.Client, ctx: PipelineContext) -> bool:
@@ -323,10 +345,19 @@ def export_reports(client: httpx.Client, ctx: PipelineContext) -> bool:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     all_downloaded = True
     for rid in ctx.report_ids:
-        status, body, _ = req(client, "GET", f"{GEO}/reports/{rid}")
-        meta = jdata(body) or {}
+        completed, meta = wait_report_completed(client, rid)
         fmt = meta.get("format", "unknown")
         expected_checksum = meta.get("checksum")
+        if not completed:
+            all_downloaded = False
+            record_step(
+                ctx,
+                phase,
+                f"等待 {fmt.upper()} 报告完成",
+                False,
+                f"status={meta.get('status')}, error={meta.get('error_message') or ''}",
+            )
+            continue
 
         status, content, _ = req(client, "GET", f"{GEO}/reports/{rid}/download", timeout=60.0)
         if isinstance(content, bytes):

@@ -8,6 +8,7 @@ from datetime import datetime
 
 from urllib.parse import urlparse
 
+from app.core.config import settings
 from app.core.timezone import now_store
 from decimal import Decimal
 from typing import Any, Protocol
@@ -36,6 +37,7 @@ from app.geo_monitoring.analysis.dto import (
     BrandMentionInput,
     CitationInput,
     PlatformMetricsOutput,
+    RankCompetitivenessMetric,
 )
 from app.geo_monitoring.analysis.metrics import (
     compute_platform_metrics,
@@ -57,6 +59,9 @@ from app.geo_monitoring.services.analysis import (
     load_run_context,
     serialize_state,
     summarize_analysis_llm_failures,
+)
+from app.geo_monitoring.services.provider_brand_analysis import (
+    aggregate_all_observed_brand_rankings,
 )
 
 
@@ -152,6 +157,7 @@ def _answer_input_from_row(
                 source_type=citation.source_type,
             )
             for citation in answer.citations
+            if citation.is_citation
         ),
         agent_recommendation=None,
         rank_source=rank_source_for(collection_source),
@@ -260,6 +266,7 @@ def calculate_metrics(state: AnalysisState) -> AnalysisState:
             brand_names=state["brand_names"],
             official_domain=state["official_domain"],
             brands=brands,
+            decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
         )
         platform_metrics[platform_code] = _metrics_to_dict(metrics)
 
@@ -558,6 +565,15 @@ def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
     for record in state.get("execution_records") or []:
         _upsert_execution(db, **record)
 
+    # Run 级全品牌综合排名快照：平台循环结束后、最终 commit 前调用一次。
+    # Provider 排名计算不依赖 LLM，partial_success 但存在有效 Answer 时仍需保存。
+    _upsert_run_comprehensive_rank_snapshots(
+        db,
+        run=run,
+        target_brand_id=state.get("target_brand_id"),
+        competitor_brand_ids=list(state.get("competitor_brand_ids") or []),
+    )
+
     if partial_platforms and completed_platforms:
         analysis_status = "partial_success"
     elif partial_platforms and not completed_platforms:
@@ -634,6 +650,7 @@ def _deserialize_platform_metrics(payload: dict[str, Any]) -> PlatformMetricsOut
         BrandMetricsRow,
         CompetitorRow,
         PromptCompetitivenessRow,
+        RankCompetitivenessMetric,
         RateMetric,
         RecommendationMetric,
         SourceStatRow,
@@ -645,6 +662,32 @@ def _deserialize_platform_metrics(payload: dict[str, Any]) -> PlatformMetricsOut
             numerator=int(data["numerator"]),
             denominator=int(data["denominator"]),
             rate=Decimal(data["rate"]) if data.get("rate") is not None else None,
+        )
+
+    # 辅助：反序列化 RankCompetitivenessMetric 子结构
+    def _rank_metric(data: dict[str, Any] | None) -> RankCompetitivenessMetric:
+        if not isinstance(data, dict):
+            return RankCompetitivenessMetric(
+                rank_value_sum=Decimal("0"),
+                observation_count=0,
+                denominator=0,
+                coverage_rate=None,
+                score=None,
+                decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
+            )
+        return RankCompetitivenessMetric(
+            rank_value_sum=Decimal(str(data.get("rank_value_sum") or "0")),
+            observation_count=int(data.get("observation_count") or 0),
+            denominator=int(data.get("denominator") or 0),
+            coverage_rate=Decimal(str(data["coverage_rate"]))
+            if data.get("coverage_rate") is not None
+            else None,
+            score=Decimal(str(data["score"]))
+            if data.get("score") is not None
+            else None,
+            decay_factor=Decimal(str(data.get("decay_factor")))
+            if data.get("decay_factor") is not None
+            else settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
         )
 
     recommendation = payload["recommendation"]
@@ -734,6 +777,7 @@ def _deserialize_platform_metrics(payload: dict[str, Any]) -> PlatformMetricsOut
                 average_mention_rank=Decimal(row["average_mention_rank"])
                 if row.get("average_mention_rank") is not None
                 else None,
+                rank_competitiveness=_rank_metric(row.get("rank_competitiveness")),
                 share_of_voice=Decimal(row["share_of_voice"])
                 if row.get("share_of_voice") is not None
                 else None,
@@ -752,6 +796,7 @@ def _deserialize_platform_metrics(payload: dict[str, Any]) -> PlatformMetricsOut
         average_mention_rank=Decimal(payload["average_mention_rank"])
         if payload.get("average_mention_rank") is not None
         else None,
+        rank_competitiveness=_rank_metric(payload.get("rank_competitiveness")),
         share_of_voice=Decimal(payload["share_of_voice"])
         if payload.get("share_of_voice") is not None
         else None,
@@ -921,6 +966,7 @@ def _site_name_by_domain_for_platform(
             QueryTask.run_id == run_id,
             Answer.platform_code == platform_code,
             AnswerCitation.is_deleted.is_(False),
+            AnswerCitation.is_citation.is_(True),
             Answer.is_deleted.is_(False),
             QueryTask.is_deleted.is_(False),
         )
@@ -957,6 +1003,7 @@ def _source_type_by_domain_for_platform(
             QueryTask.run_id == run_id,
             Answer.platform_code == platform_code,
             AnswerCitation.is_deleted.is_(False),
+            AnswerCitation.is_citation.is_(True),
             Answer.is_deleted.is_(False),
             QueryTask.is_deleted.is_(False),
         )
@@ -1055,7 +1102,7 @@ def _find_metric_snapshot_for_upsert(
     project_id: int,
     run_id: int,
     metric_code: str,
-    platform_code: str,
+    platform_code: str | None,
     prompt_id: int | None,
     brand_id: int | None = None,
 ) -> MetricSnapshot | None:
@@ -1063,8 +1110,12 @@ def _find_metric_snapshot_for_upsert(
         MetricSnapshot.project_id == project_id,
         MetricSnapshot.run_id == run_id,
         MetricSnapshot.metric_code == metric_code,
-        MetricSnapshot.platform_code == platform_code,
     ]
+    # platform_code 为 None 时必须显式 IS NULL；== None 在 SQL 端不可靠
+    if platform_code is None:
+        conditions.append(MetricSnapshot.platform_code.is_(None))
+    else:
+        conditions.append(MetricSnapshot.platform_code == platform_code)
     if prompt_id is None:
         conditions.append(MetricSnapshot.prompt_id.is_(None))
     else:
@@ -1091,7 +1142,7 @@ def _save_metric_snapshot(
     *,
     project_id: int,
     run_id: int,
-    platform_code: str,
+    platform_code: str | None,
     prompt_id: int | None,
     metric_code: str,
     payload: dict[str, Any],
@@ -1284,6 +1335,42 @@ def _upsert_metric_snapshots(
                 brand_id=row.brand_id,
             )
 
+    # 排名竞争力得分：平台级 + 品牌维度，复用 geo_metric_snapshot 通用结构
+    def save_rank_score(
+        metric: RankCompetitivenessMetric,
+        *,
+        brand_id: int | None,
+    ) -> None:
+        payload = {
+            "project_id": project_id,
+            "run_id": run_id,
+            "platform_code": metrics.platform_code,
+            "prompt_id": None,
+            "brand_id": brand_id,
+            "metric_code": "brand_rank_score",
+            "numerator": metric.rank_value_sum,
+            "denominator": Decimal(metric.denominator),
+            "metric_value": metric.score,
+            "metric_json": serialize_state({"metric": metric})["metric"],
+            "prompt_set_version": prompt_set_version,
+            "is_comparable": True,
+            "completeness_rate": _decimal(metrics.brand_visibility.rate),
+        }
+        _save_metric_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            platform_code=metrics.platform_code,
+            prompt_id=None,
+            metric_code="brand_rank_score",
+            payload=payload,
+            brand_id=brand_id,
+        )
+
+    save_rank_score(metrics.rank_competitiveness, brand_id=None)
+    for row in metrics.brand_metrics:
+        save_rank_score(row.rank_competitiveness, brand_id=row.brand_id)
+
     recommendation = metrics.recommendation
     payload = {
         "project_id": project_id,
@@ -1309,3 +1396,193 @@ def _upsert_metric_snapshots(
         metric_code="recommendation_combined_rate",
         payload=payload,
     )
+
+
+# Run 级全品牌综合排名快照：molizhishu 采集的 overall + 各单平台 规范结果，落入 geo_metric_snapshot。
+# 只在 persist_results 平台循环结束后调用一次；prompt_id 为 NULL，platform_code 维度区分整体(NULL)与各单平台，
+# brand_id 维度区分目标/竞品；soft-delete 同 Run 下不再属于目标/竞品、或不再属于当前平台集合的过期行。
+def _upsert_run_comprehensive_rank_snapshots(
+    db: Session,
+    *,
+    run: MonitorRun,
+    target_brand_id: int,
+    competitor_brand_ids: list[int],
+    snapshot_at: datetime | None = None,
+) -> None:
+    # 仅 molizhishu 采集写 all_observed 快照；official / aidso 不写。
+    if run.collection_source != "molizhishu":
+        return
+    # 防御：target 缺失时不写快照，避免误把现有 target/竞品快照当作 stale 软删。
+    # load_run_context 已保证 target 必存在；此处仅做边界保护。
+    if target_brand_id is None:
+        return
+
+    # 活动配置品牌集合 + brand_type 映射（target/competitor）
+    brand_type_by_id: dict[int, str] = {target_brand_id: "target"}
+    for competitor_id in competitor_brand_ids:
+        brand_type_by_id[competitor_id] = "competitor"
+    active_brand_ids = set(brand_type_by_id)
+
+    now = snapshot_at or _store_now()
+    metric_code = "brand_comprehensive_rank"
+
+    # 解析 Run 平台集合：优先 run.platform_codes 归一化去重；空时回退 Answer 平台集合。
+    platform_codes = _resolve_run_platform_codes(db, run)
+
+    # 先写入整体 + 各单平台快照，记录本次实际落库的 (platform_code, brand_id) 集合。
+    # comprehensive_rank 为 None（该 scope 无有效 Anser）时该 scope 不写任何行；下面据此统一软删陈旧行。
+    written_keys: set[tuple[str | None, int]] = set()
+
+    overall_rows = aggregate_all_observed_brand_rankings(
+        db,
+        project_id=run.project_id,
+        run_id=run.id,
+        platform_codes=None,
+        start_at=None,
+        end_at=None,
+    )
+    written_keys |= {
+        (None, brand_id)
+        for brand_id in _write_comprehensive_rank_scope_snapshots(
+            db,
+            run=run,
+            rows=overall_rows,
+            platform_code=None,
+            active_brand_ids=active_brand_ids,
+            brand_type_by_id=brand_type_by_id,
+            metric_code=metric_code,
+            now=now,
+        )
+    }
+    # 单平台快照：每个平台 platform_codes=[p] 重新聚合，口径独立于整体与其它平台。
+    for code in platform_codes:
+        platform_rows = aggregate_all_observed_brand_rankings(
+            db,
+            project_id=run.project_id,
+            run_id=run.id,
+            platform_codes=[code],
+            start_at=None,
+            end_at=None,
+        )
+        written_keys |= {
+            (code, brand_id)
+            for brand_id in _write_comprehensive_rank_scope_snapshots(
+                db,
+                run=run,
+                rows=platform_rows,
+                platform_code=code,
+                active_brand_ids=active_brand_ids,
+                brand_type_by_id=brand_type_by_id,
+                metric_code=metric_code,
+                now=now,
+            )
+        }
+
+    # 统一软删：本次未刷新（未落库）的活动快照一律失效，覆盖三类陈旧——
+    # 品 brand 不再属于 target/competitor（写时已 skip）；平台已不在当前平台集合（该 scope 未迭代）；
+    #   以及某仍选 scope 本次无有效 Anser（comprehensive_rank=None 未写新行）。
+    # 整体(NULL) scope 本次有 rank 时已刷新入 written_keys，故不会被误删。
+    stale_active = db.execute(
+        select(MetricSnapshot).where(
+            MetricSnapshot.project_id == run.project_id,
+            MetricSnapshot.run_id == run.id,
+            MetricSnapshot.metric_code == metric_code,
+            MetricSnapshot.is_deleted.is_(False),
+        )
+    ).scalars().all()
+    for row in stale_active:
+        if (row.platform_code, row.brand_id) not in written_keys:
+            row.is_deleted = True
+            row.deleted_at = now
+
+
+def _resolve_run_platform_codes(db: Session, run: MonitorRun) -> list[str]:
+    """解析 Run 平台集合：优先 ``run.platform_codes`` 归一化去重；为空时回退该 Run 的 ``Answer.platform_code`` 去重集合。
+
+    单平台综合排名快照维度由该集合决定；历史 Run 缺失该字段时按设计从 Anser 平台集合回退，保证回填与新代码口径一致。
+    """
+    codes = [code.strip() for code in (run.platform_codes or []) if code and code.strip()]
+    if codes:
+        return list(dict.fromkeys(codes))
+    rows = db.execute(
+        select(Answer.platform_code)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .where(
+            QueryTask.run_id == run.id,
+            Answer.is_deleted.is_(False),
+            Answer.platform_code.is_not(None),
+        )
+        .distinct()
+    ).scalars().all()
+    return [code for code in rows if code]
+
+
+def _write_comprehensive_rank_scope_snapshots(
+    db: Session,
+    *,
+    run: MonitorRun,
+    rows: list,
+    platform_code: str | None,
+    active_brand_ids: set[int],
+    brand_type_by_id: dict[int, str],
+    metric_code: str,
+    now: datetime,
+) -> set[int]:
+    """按指定平台范围（None=整体，单平台编码=该平台）写入目标/竞品综合排名快照。
+
+    ``cohort_size`` 取该范围全品牌聚合行数；``decay_factor`` 固定使用当前 settings（分析写入时点），多平台历史趋势重算时由 dashboard 从 Run 整体快照读取并显式传入。
+    返回本次实际落库的 ``brand_id`` 集合，供调用方据此软删该 scope 下未刷新的陈旧快照。
+    """
+    cohort_size = len(rows)
+    decay_factor_str = str(settings.RANK_COMPETITIVENESS_DECAY_FACTOR)
+    written_brand_ids: set[int] = set()
+    for row in rows:
+        if row.brand_id is None or row.brand_id not in active_brand_ids:
+            continue
+        # comprehensive_rank 为 None（无有效回答）时跳过；metric_value 需为整数排名
+        if row.comprehensive_rank is None:
+            continue
+        configured_brand_type = brand_type_by_id[row.brand_id]
+        metric_json = {
+            "brand_name": row.brand_name,
+            "brand_type": configured_brand_type,
+            "ranking_scope": "all_observed",
+            "rank_score": str(row.rank_score) if row.rank_score is not None else None,
+            "rank_value_sum": str(row.rank_value_sum),
+            "rank_observation_count": row.rank_observation_count,
+            "rank_denominator": row.rank_denominator,
+            "rank_coverage_rate": str(row.rank_coverage_rate),
+            "average_rank": str(row.average_rank) if row.average_rank is not None else None,
+            "cohort_size": cohort_size,
+            "decay_factor": decay_factor_str,
+            "calculation_version": 1,
+            "collection_source": run.collection_source,
+        }
+        payload = {
+            "project_id": run.project_id,
+            "run_id": run.id,
+            "platform_code": platform_code,
+            "prompt_id": None,
+            "brand_id": row.brand_id,
+            "metric_code": metric_code,
+            "numerator": None,
+            "denominator": None,
+            "metric_value": Decimal(row.comprehensive_rank),
+            "metric_json": metric_json,
+            "prompt_set_version": run.prompt_set_version,
+            "is_comparable": True,
+            "completeness_rate": _decimal(row.rank_coverage_rate),
+            "snapshot_at": now,
+        }
+        _save_metric_snapshot(
+            db,
+            project_id=run.project_id,
+            run_id=run.id,
+            platform_code=platform_code,
+            prompt_id=None,
+            metric_code=metric_code,
+            payload=payload,
+            brand_id=row.brand_id,
+        )
+        written_brand_ids.add(row.brand_id)
+    return written_brand_ids

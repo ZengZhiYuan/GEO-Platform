@@ -262,6 +262,8 @@ def test_answer_detail_endpoint_returns_citations_and_brand_results(db, client):
     assert listed["total"] == 1
     assert detail["raw_text"] == "回答"
     assert len(detail["citations"]) == 1
+    assert detail["citations"][0]["source_type"] is None
+    assert detail["citations"][0]["source_type_name"] is None
     assert len(detail["brand_results"]) == 1
 
 
@@ -433,6 +435,45 @@ def test_molizhishu_success_persists_citation_list(session_factory, tmp_path):
         assert len(rows) == 1
         assert rows[0]["title"] == "引用标题"
         assert rows[0]["quoted_text"] == "摘要"
+        # adapter 未显式标注 is_citation 时，落库层默认置 True（兼容非 molizhishu 路径）。
+        assert rows[0]["is_citation"] is True
+
+
+def test_molizhishu_success_persists_reference_with_is_citation_flag(
+    session_factory, tmp_path
+):
+    """referenceList 入库行 is_citation=False，citationList 匹配项 is_citation=True。"""
+    citations = [
+        # 正文引用：在 referenceList 中能匹配到
+        {
+            "url": "https://example.com/cite",
+            "title": "正文引用",
+            "is_citation": True,
+        },
+        # 参考资料：仅 referenceList 基底
+        {
+            "url": "https://example.com/ref",
+            "title": "参考资料",
+            "is_citation": False,
+        },
+    ]
+    with session_factory() as db:
+        seeded = _seed_molizhishu_persist_graph(db)
+    _persist_molizhishu_answer(
+        session_factory,
+        tmp_path,
+        seeded,
+        _molizhishu_platform_answer(citations=citations),
+    )
+    with session_factory() as db:
+        answer = answer_repo.get_by_task_id(db, seeded["task_id"])
+        rows = db.execute(
+            AnswerCitation.__table__.select().where(AnswerCitation.answer_id == answer.id)
+        ).mappings().all()
+        assert len(rows) == 2
+        by_url = {row["url"]: row for row in rows}
+        assert by_url["https://example.com/cite"]["is_citation"] is True
+        assert by_url["https://example.com/ref"]["is_citation"] is False
 
 
 def test_molizhishu_success_without_citations_still_persists_answer(session_factory, tmp_path):

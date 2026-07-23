@@ -41,12 +41,16 @@ from app.geo_monitoring.models import (
     Prompt,
     QueryTask,
 )
+from app.geo_monitoring.schemas import CitationRead
 from app.geo_monitoring.services.answer_metadata import (
     extract_answer_metadata,
     truncate_text,
 )
 from app.geo_monitoring.services.dashboard import _select_latest_run
-from app.geo_monitoring.services.exports import format_export_rate_percent
+from app.geo_monitoring.services.exports import (
+    format_export_datetime,
+    format_export_rate_percent,
+)
 from app.geo_monitoring.services.metadata import resolve_prompt_type_label
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.runs import get_run
@@ -706,18 +710,7 @@ def _serialize_answer_detail(
         "reasoning_summary": reasoning_summary,
         "search_keywords": metadata.search_keywords,
         "citations": [
-            {
-                "id": citation.id,
-                "answer_id": citation.answer_id,
-                "citation_no": citation.citation_no,
-                "title": citation.title,
-                "url": citation.url,
-                "domain": citation.domain,
-                "source_type": citation.source_type,
-                "quoted_text": citation.quoted_text,
-                "site_name": citation.site_name,
-                "icon_url": citation.icon_url,
-            }
+            CitationRead.model_validate(citation).model_dump(mode="json")
             for citation in answer.citations
         ],
         "brand_results": _serialize_mentioned_brand_results(
@@ -915,7 +908,7 @@ def export_conversation_questions_rows(
             [
                 item["prompt_text"],
                 resolve_prompt_type_label(item["prompt_type"]),
-                item.get("conversation_at"),
+                format_export_datetime(item.get("conversation_at")),
                 item["valid_answer_count"],
                 format_export_rate_percent(item.get("visibility_rate")),
                 item["mention_count"],
