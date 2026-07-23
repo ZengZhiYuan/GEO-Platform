@@ -90,6 +90,8 @@ def test_project_dashboard_latest_summary(client, session_factory, analyzed_run)
     assert platform["platform_name"] == "通义千问"
     assert platform["collection"]["succeeded_tasks"] == 1
     assert platform["analysis"]["valid_answer_count"] == 1
+    # project dashboard 复用 _platform_analysis_payload 但不注入平台名次，固定为 null。
+    assert platform["analysis"]["comprehensive_rank"] is None
 
     summary = data["summary"]
     assert summary["scope"] == "all"
@@ -1472,6 +1474,123 @@ def test_dashboard_overview_returns_kpis_and_previews(client, analyzed_run):
     assert len(data["recent_questions"]["items"]) >= 1
 
 
+def test_dashboard_overview_platform_comprehensive_rank(client, analyzed_run, session_factory):
+    """平台级 analysis.comprehensive_rank 复用目标品牌的单平台 brand_comprehensive_rank 快照。"""
+    with session_factory() as db:
+        target_id = db.execute(
+            select(Brand.id).where(
+                Brand.project_id == analyzed_run["project_id"],
+                Brand.brand_type == "target",
+            )
+        ).scalar_one()
+        _add_comprehensive_rank_snapshot(
+            db,
+            project_id=analyzed_run["project_id"],
+            run_id=analyzed_run["run_id"],
+            brand_id=target_id,
+            comprehensive_rank=3,
+            platform_code="qwen",
+        )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/dashboard/overview"
+    )
+    data = response.json()["data"]
+    assert data["platforms"][0]["platform_code"] == "qwen"
+    assert data["platforms"][0]["analysis"]["comprehensive_rank"] == 3
+
+
+def test_dashboard_overview_platform_comprehensive_rank_null_without_snapshot(
+    client, analyzed_run
+):
+    """无单平台 brand_comprehensive_rank 快照时 analysis.comprehensive_rank 为 null。"""
+    response = client.get(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/dashboard/overview"
+    )
+    data = response.json()["data"]
+    assert data["platforms"][0]["analysis"]["comprehensive_rank"] is None
+
+
+def test_dashboard_overview_platform_comprehensive_rank_ignores_prompt_level_snapshot(
+    client, analyzed_run, session_factory
+):
+    """平台级名次仅取 prompt_id=NULL 的 run/平台级快照；同平台 prompt 级行不覆盖。"""
+    from app.geo_monitoring.models import Prompt, PromptSet
+
+    with session_factory() as db:
+        target_id = db.execute(
+            select(Brand.id).where(
+                Brand.project_id == analyzed_run["project_id"],
+                Brand.brand_type == "target",
+            )
+        ).scalar_one()
+        # run/平台级规范快照（prompt_id=None）：名次 3
+        _add_comprehensive_rank_snapshot(
+            db,
+            project_id=analyzed_run["project_id"],
+            run_id=analyzed_run["run_id"],
+            brand_id=target_id,
+            comprehensive_rank=3,
+            platform_code="qwen",
+        )
+        # 同平台同品牌的 prompt 级行（prompt_id=<prompt>）：名次 9，必须被忽略
+        prompt_id = db.execute(
+            select(Prompt.id)
+            .join(PromptSet, PromptSet.id == Prompt.prompt_set_id)
+            .where(PromptSet.project_id == analyzed_run["project_id"])
+        ).scalar()
+        _add_comprehensive_rank_snapshot(
+            db,
+            project_id=analyzed_run["project_id"],
+            run_id=analyzed_run["run_id"],
+            brand_id=target_id,
+            comprehensive_rank=9,
+            platform_code="qwen",
+            prompt_id=prompt_id,
+        )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/dashboard/overview"
+    )
+    data = response.json()["data"]
+    assert data["platforms"][0]["analysis"]["comprehensive_rank"] == 3
+
+
+@pytest.mark.parametrize(
+    "invalid_rank",
+    [Decimal("3.9"), Decimal("0"), Decimal("-2")],
+    ids=["fractional", "zero", "negative"],
+)
+def test_dashboard_overview_platform_comprehensive_rank_rejects_invalid_value(
+    client, analyzed_run, session_factory, invalid_rank
+):
+    """综合名次为正整数序数：小数 / 0 / 负数等损坏快照值返回 null。"""
+    with session_factory() as db:
+        target_id = db.execute(
+            select(Brand.id).where(
+                Brand.project_id == analyzed_run["project_id"],
+                Brand.brand_type == "target",
+            )
+        ).scalar_one()
+        _add_comprehensive_rank_snapshot(
+            db,
+            project_id=analyzed_run["project_id"],
+            run_id=analyzed_run["run_id"],
+            brand_id=target_id,
+            comprehensive_rank=invalid_rank,
+            platform_code="qwen",
+        )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/dashboard/overview"
+    )
+    data = response.json()["data"]
+    assert data["platforms"][0]["analysis"]["comprehensive_rank"] is None
+
+
 def test_dashboard_overview_platform_codes_filter(
     client, multi_platform_analyzed_run
 ):
@@ -1840,7 +1959,7 @@ def _add_comprehensive_rank_snapshot(
     project_id: int,
     run_id: int,
     brand_id: int,
-    comprehensive_rank: int,
+    comprehensive_rank: int | Decimal,
     rank_score: str = "0.327500",
     cohort_size: int = 238,
     ranking_scope: str = "all_observed",
@@ -1852,6 +1971,7 @@ def _add_comprehensive_rank_snapshot(
     rank_observation_count: int = 18,
     rank_denominator: int = 40,
     platform_code: str | None = None,
+    prompt_id: int | None = None,
 ) -> None:
     """写入 brand_comprehensive_rank 快照，对齐 Task 4 molizhishu 收尾写入结构。
 
@@ -1859,6 +1979,8 @@ def _add_comprehensive_rank_snapshot(
     合理的独立默认值（而非历史回填的 ``rank_score`` / ``cohort_size``），避免误导读者
     把分母当成 cohort_size 或把分子当成 rank_score。``rank_score`` 字段保持独立。
     ``platform_code`` 默认 None=整体快照；单平台快照传具体平台编码。
+    ``prompt_id`` 默认 None=run/平台级规范快照；传具体 prompt id 写 prompt 级行（唯一维度区分）。
+    ``comprehensive_rank`` 支持 int 或 Decimal，便于构造非法名次（如 ``Decimal("3.9")``）。
     """
     from app.geo_monitoring.services.analysis import MetricSnapshot
 
@@ -1881,7 +2003,7 @@ def _add_comprehensive_rank_snapshot(
         project_id=project_id,
         run_id=run_id,
         platform_code=platform_code,
-        prompt_id=None,
+        prompt_id=prompt_id,
         brand_id=brand_id,
         metric_code="brand_comprehensive_rank",
         numerator=None,

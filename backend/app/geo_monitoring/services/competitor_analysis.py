@@ -726,8 +726,6 @@ def _empty_payload(
     target_brand: Brand,
     rank_source: str = "local",
     comprehensive_rank_scope: str = _RANK_SCOPE_CONFIGURED,
-    global_rank_page: int = 1,
-    global_rank_page_size: int = 20,
 ) -> dict[str, Any]:
     return {
         "run_id": run_id,
@@ -756,11 +754,6 @@ def _empty_payload(
             "rank_competitiveness": [],
             "mention_count": [],
         },
-        "global_rank_competitiveness": _empty_global_ranking_envelope(
-            page=global_rank_page,
-            page_size=global_rank_page_size,
-            ranking_scope=comprehensive_rank_scope,
-        ),
     }
 
 
@@ -806,10 +799,13 @@ def get_competitor_analysis(
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     brand_scope: str = "top5",
-    global_rank_page: int = 1,
-    global_rank_page_size: int = 20,
 ) -> dict[str, Any]:
-    """聚合竞品分析页 KPI 与榜单；average_rank 仅含目标品牌与当前项目竞品。"""
+    """聚合竞品分析页 KPI 与榜单；average_rank 仅含目标品牌与当前项目竞品。
+
+    全品牌分页榜已拆分到 ``get_global_rank_competitiveness``；本函数仅为
+    ``kpis.comprehensive_rank`` 与 4 个配置榜注入配置品牌在全局池中的综合名次，
+    不再构建/返回全品牌分页 envelope。
+    """
     require_active_project(db, project_id)
     _validate_time_range(start_at, end_at)
     normalized_scope = brand_scope
@@ -826,8 +822,6 @@ def get_competitor_analysis(
             brand_scope=normalized_scope,
             target_brand=target_brand,
             rank_source="local",
-            global_rank_page=global_rank_page,
-            global_rank_page_size=global_rank_page_size,
         )
         return payload
 
@@ -848,8 +842,6 @@ def get_competitor_analysis(
             target_brand=target_brand,
             rank_source=rank_source,
             comprehensive_rank_scope=comprehensive_rank_scope,
-            global_rank_page=global_rank_page,
-            global_rank_page_size=global_rank_page_size,
         )
 
     use_time_filter = start_at is not None or end_at is not None
@@ -895,8 +887,6 @@ def get_competitor_analysis(
             target_brand=target_brand,
             rank_source=rank_source,
             comprehensive_rank_scope=comprehensive_rank_scope,
-            global_rank_page=global_rank_page,
-            global_rank_page_size=global_rank_page_size,
         )
 
     if target_brand.id not in buckets:
@@ -906,9 +896,11 @@ def get_competitor_analysis(
         )
         _recompute_share_of_voice(buckets)
 
-    # 全品牌综合名次：molizhishu 调 Task 2 聚合一次（按当前 platform/time 过滤实时重算）；
+    # 全品牌综合名次：molizhishu 调 Task 2 聚合一次（按当前 platform/time 过滤实时重算），
+    # 仅取配置品牌在全局池中的名次注入配置榜与 KPI，不再构建全品牌分页 envelope
+    # （全品牌分页榜由 get_global_rank_competitiveness 独立提供）；
     # 官方采集仅在配置集内按同口径分配 competition ranking。两条路径共享 Task 1 的
-    # metric_sort_key + assign_competition_ranks，未知品牌只出现在 molizhishu 全品牌榜。
+    # metric_sort_key + assign_competition_ranks。
     if is_molizhishu:
         global_rows = aggregate_all_observed_brand_rankings(
             db,
@@ -923,20 +915,9 @@ def get_competitor_analysis(
             for row in global_rows
             if row.brand_id is not None
         }
-        global_envelope = _build_global_ranking_envelope(
-            global_rows,
-            page=global_rank_page,
-            page_size=global_rank_page_size,
-            ranking_scope=_RANK_SCOPE_ALL_OBSERVED,
-        )
         sort_boards_by_comprehensive = True
     else:
         rank_by_brand_id = _compute_configured_comprehensive_ranks(buckets)
-        global_envelope = _empty_global_ranking_envelope(
-            page=global_rank_page,
-            page_size=global_rank_page_size,
-            ranking_scope=_RANK_SCOPE_CONFIGURED,
-        )
         sort_boards_by_comprehensive = False
 
     target_bucket = buckets[target_brand.id]
@@ -986,5 +967,61 @@ def get_competitor_analysis(
             "comprehensive_rank": target_comprehensive_rank,
         },
         "boards": boards,
-        "global_rank_competitiveness": global_envelope,
     }
+
+
+def get_global_rank_competitiveness(
+    db: Session,
+    project_id: int,
+    *,
+    run_id: int | None = None,
+    platform_codes: list[str] | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> dict[str, Any]:
+    """全品牌综合排名分页榜（从竞品分析概览拆出的独立接口）。
+
+    复用概览同口径的 run 解析、平台/时间过滤与 ``aggregate_all_observed_brand_rankings``
+    聚合 + ``_build_global_ranking_envelope`` 分页/序列化，不引入平行实现：
+    - molizhishu Run：按当前 platform/time 实时重算全品牌池，``ranking_scope="all_observed"``；
+    - 官方采集 Run：无 provider 全品牌观测，``items=[]`` 且 ``ranking_scope="configured"``。
+    """
+    require_active_project(db, project_id)
+    _validate_time_range(start_at, end_at)
+    platform_codes = _normalize_platform_codes(platform_codes)
+
+    run = _resolve_run(db, project_id, run_id=run_id)
+    if run is None:
+        return _empty_global_ranking_envelope(
+            page=page,
+            page_size=page_size,
+            ranking_scope=_RANK_SCOPE_CONFIGURED,
+        )
+
+    is_molizhishu = run.collection_source == _COLLECTION_SOURCE_MOLIZHISHU
+    ranking_scope = (
+        _RANK_SCOPE_ALL_OBSERVED if is_molizhishu else _RANK_SCOPE_CONFIGURED
+    )
+    if not is_molizhishu:
+        return _empty_global_ranking_envelope(
+            page=page,
+            page_size=page_size,
+            ranking_scope=ranking_scope,
+        )
+
+    global_rows = aggregate_all_observed_brand_rankings(
+        db,
+        project_id=project_id,
+        run_id=run.id,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    return _build_global_ranking_envelope(
+        global_rows,
+        page=page,
+        page_size=page_size,
+        ranking_scope=ranking_scope,
+    )

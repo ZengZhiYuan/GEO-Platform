@@ -1086,7 +1086,11 @@ def _rate_metric_payload(
     }
 
 
-def _platform_analysis_payload(row: PlatformAnalysis) -> dict[str, Any]:
+def _platform_analysis_payload(
+    row: PlatformAnalysis,
+    *,
+    comprehensive_rank: int | None = None,
+) -> dict[str, Any]:
     return {
         "platform_code": row.platform_code,
         "status": row.status,
@@ -1134,6 +1138,7 @@ def _platform_analysis_payload(row: PlatformAnalysis) -> dict[str, Any]:
         "prompt_competitiveness_summary": row.prompt_competitiveness_summary,
         "improvement_json": row.improvement_json,
         "summary_json": row.summary_json,
+        "comprehensive_rank": comprehensive_rank,
     }
 
 
@@ -1553,6 +1558,49 @@ def _load_target_brand(db: Session, project_id: int) -> Brand | None:
     ).scalar_one_or_none()
 
 
+def _load_platform_comprehensive_ranks(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int,
+    brand_id: int | None,
+    platform_codes: list[str],
+) -> dict[str, int]:
+    """读取目标品牌在各平台的单平台综合名次快照：platform_code -> comprehensive_rank。
+
+    复用 Task 4 写入的 ``brand_comprehensive_rank`` 单平台快照
+    （``metric_value`` 为整数名次），不在 overview 内重新实现排名算法。
+    仅消费 ``prompt_id`` 为 NULL 的 run/平台级规范快照（与报告渲染同口径，避免 prompt 级
+    或脏数据行覆盖平台名次）；无 target brand、无快照或快照非正整数名次时返回空映射，
+    由调用方缺失键即视为 null。
+    """
+    if brand_id is None or not platform_codes:
+        return {}
+    rows = (
+        db.execute(
+            select(MetricSnapshot.platform_code, MetricSnapshot.metric_value).where(
+                MetricSnapshot.project_id == project_id,
+                MetricSnapshot.run_id == run_id,
+                MetricSnapshot.metric_code == "brand_comprehensive_rank",
+                MetricSnapshot.platform_code.in_(platform_codes),
+                MetricSnapshot.brand_id == brand_id,
+                MetricSnapshot.prompt_id.is_(None),
+                MetricSnapshot.is_deleted.is_(False),
+            )
+        )
+        .all()
+    )
+    result: dict[str, int] = {}
+    for platform_code, metric_value in rows:
+        if platform_code is None or metric_value is None:
+            continue
+        # 综合名次为正整数序数：拒绝小数（如 3.9）、0、负数等损坏值，缺值即视为 null。
+        if metric_value != metric_value.to_integral_value() or int(metric_value) < 1:
+            continue
+        result[platform_code] = int(metric_value)
+    return result
+
+
 def _extract_extended_kpis_from_competitor_data(
     competitor_data: dict[str, Any],
 ) -> dict[str, Any]:
@@ -1898,17 +1946,27 @@ def build_dashboard_overview(
     extended = _extract_extended_kpis_from_competitor_data(competitor_data)
     kpis = _summary_to_kpis_payload(summary, extended=extended)
 
-    platforms: list[dict[str, Any]] = []
     ordered_codes = selected_codes or sorted(
         set(collection_stats) | set(analysis_by_code)
     )
+    comprehensive_rank_by_code = _load_platform_comprehensive_ranks(
+        db,
+        project_id=project_id,
+        run_id=run.id,
+        brand_id=target_brand.id if target_brand is not None else None,
+        platform_codes=list(ordered_codes),
+    )
+    platforms: list[dict[str, Any]] = []
     for code in ordered_codes:
         analysis_row = analysis_by_code.get(code)
         platforms.append(
             {
                 "platform_code": code,
                 "platform_name": catalog.get(code, code),
-                "analysis": _platform_analysis_payload(analysis_row)
+                "analysis": _platform_analysis_payload(
+                    analysis_row,
+                    comprehensive_rank=comprehensive_rank_by_code.get(code),
+                )
                 if analysis_row is not None
                 else None,
             }
