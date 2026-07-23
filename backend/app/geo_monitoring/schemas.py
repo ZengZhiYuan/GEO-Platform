@@ -1585,9 +1585,6 @@ class CompetitorAnalysisOut(BaseModel):
     has_analysis_data: bool
     kpis: CompetitorAnalysisKpiRead
     boards: CompetitorAnalysisBoardsRead
-    global_rank_competitiveness: GlobalBrandRankingPageRead = Field(
-        default_factory=GlobalBrandRankingPageRead
-    )
 
 
 class DashboardOverviewKpiRead(BaseModel):
