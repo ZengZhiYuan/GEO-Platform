@@ -14,7 +14,10 @@ from app.models import Base
 config = context.config
 
 # 用应用配置中的 DATABASE_URL 覆盖 alembic.ini 中的占位
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+config.set_main_option(
+    "sqlalchemy.url",
+    settings.DATABASE_URL.replace("%", "%%"),
+)
 
 # 日志配置
 if config.config_file_name is not None:
