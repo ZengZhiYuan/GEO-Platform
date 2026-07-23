@@ -49,6 +49,8 @@ DEFAULT_PLATFORM = "molizhishu_qianwen_web"
 COLLECT_POLL_INTERVAL = 8
 COLLECT_POLL_MAX = 900
 ANALYSIS_TIMEOUT = 300.0
+REPORT_POLL_INTERVAL = 5
+REPORT_POLL_MAX = 180
 
 
 @dataclass
@@ -125,6 +127,33 @@ def _jdata(body: Any) -> Any:
 
 def _jmsg(body: Any) -> str:
     return str(body.get("message", "")) if isinstance(body, dict) else ""
+
+
+def _wait_report_completed(
+    client: httpx.Client,
+    ctx: SmokeContext,
+    report_id: int,
+) -> tuple[bool, dict[str, Any]]:
+    deadline = time.monotonic() + REPORT_POLL_MAX
+    last_data: dict[str, Any] = {}
+    while time.monotonic() <= deadline:
+        status, body, _ = _req(
+            client,
+            "GET",
+            f"{_geo(ctx.base_url)}/reports/{report_id}",
+            timeout=30.0,
+            auth_headers=ctx.auth_headers,
+        )
+        data = _jdata(body) if status == 200 and _jcode(body) == 0 else None
+        if isinstance(data, dict):
+            last_data = data
+            report_status = data.get("status")
+            if report_status == "completed":
+                return True, data
+            if report_status == "failed":
+                return False, data
+        time.sleep(REPORT_POLL_INTERVAL)
+    return False, last_data
 
 
 def _sanitize_detail(detail: str) -> str:
@@ -366,6 +395,17 @@ def _run_analysis_and_report(client: httpx.Client, ctx: SmokeContext) -> bool:
         return False
 
     report_id = ctx.report_ids[0]
+    completed, meta = _wait_report_completed(client, ctx, report_id)
+    _record(
+        ctx,
+        phase,
+        "等待 PDF 报告完成",
+        completed,
+        f"status={meta.get('status')}, error={meta.get('error_message') or ''}",
+    )
+    if not completed:
+        return False
+
     status, content, _ = _req(
         client,
         "GET",

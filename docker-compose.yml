@@ -40,6 +40,7 @@ x-release-commands:
 services:
   api:
     <<: *backend-common
+    init: true
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     command: >
@@ -59,6 +60,7 @@ services:
 
   worker-collection:
     <<: *backend-common
+    init: true
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     command: >
@@ -69,6 +71,7 @@ services:
 
   worker-analysis:
     <<: *backend-common
+    init: true
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     command: >
@@ -79,6 +82,7 @@ services:
 
   worker-report:
     <<: *backend-common
+    init: true
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     command: >
@@ -89,6 +93,7 @@ services:
 
   scheduler:
     <<: *backend-common
+    init: true
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     environment:

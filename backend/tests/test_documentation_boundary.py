@@ -36,6 +36,7 @@ APPROVED_DOCS = {
     "docs/change-notes/agent-llm-retry-control.md",
     "docs/change-notes/ai-generation-enable-thinking.md",
     "docs/change-notes/analysis-reliability-dashboard-non-null.md",
+    "docs/change-notes/async-report-worker-zombie-reaper.md",
     "docs/change-notes/brand-comprehensive-rank-platform-scope.md",
     "docs/change-notes/citation-source-type-backfill-references.md",
     "docs/change-notes/citation-source-type-name.md",

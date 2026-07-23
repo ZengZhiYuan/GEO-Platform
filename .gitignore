@@ -36,6 +36,7 @@ nacos-data/
 Thumbs.db
 .idea/
 .vscode/
+.cursor/
 
 .claude/settings.local.json
 .worktrees/
