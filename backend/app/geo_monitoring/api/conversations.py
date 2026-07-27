@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.response import ResponseModel, success
 from app.geo_monitoring.schemas import (
+    ConversationAnswersOut,
     ConversationQuestionsOut,
     EvaluationTagClusterMethod,
     EvaluationTagsOut,
@@ -29,7 +30,11 @@ router = APIRouter()
 )
 def list_conversation_questions(
     project_id: int = Path(..., ge=1),
-    run_id: int | None = Query(None, ge=1, description="指定运行 ID，默认取最近已分析或已终态 run"),
+    run_id: int | None = Query(
+        None,
+        ge=1,
+        description="指定运行 ID；不传则返回项目全部历史对话（按 run×问题），可再用时间/平台/关键词筛选",
+    ),
     platform_codes: list[str] | None = Query(None),
     platformCodes: list[str] | None = Query(None),
     start_at: datetime | None = Query(None),
@@ -56,11 +61,16 @@ def list_conversation_questions(
 @router.get(
     "/projects/{project_id}/conversation-questions/{prompt_id}/answers",
     summary="获取指定问题下各平台回答详情",
+    response_model=ResponseModel[ConversationAnswersOut],
 )
 def list_conversation_question_answers(
     project_id: int = Path(..., ge=1),
     prompt_id: int = Path(..., ge=1),
-    run_id: int | None = Query(None, ge=1),
+    run_id: int | None = Query(
+        None,
+        ge=1,
+        description="指定运行 ID；不传则返回该问题在项目全部历史运行中的回答",
+    ),
     platform_codes: list[str] | None = Query(None),
     platformCodes: list[str] | None = Query(None),
     start_at: datetime | None = Query(None),

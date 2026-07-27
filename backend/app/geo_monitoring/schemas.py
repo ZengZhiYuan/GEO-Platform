@@ -1418,6 +1418,7 @@ class ConversationAnswerBrandResultRead(BaseModel):
 
 class ConversationAnswerRead(BaseModel):
     answer_id: int
+    run_id: int
     platform_code: str
     prompt_id: int
     prompt_text: str
@@ -1432,6 +1433,15 @@ class ConversationAnswerRead(BaseModel):
     search_keywords: list[str] = Field(default_factory=list)
     citations: list[CitationRead] = Field(default_factory=list)
     brand_results: list[ConversationAnswerBrandResultRead] = Field(default_factory=list)
+
+
+class ConversationAnswersOut(BaseModel):
+    run_id: int | None = None
+    prompt_id: int
+    items: list[ConversationAnswerRead] = Field(default_factory=list)
+    total: int
+    page: int
+    page_size: int
 
 
 class SourceAnalysisKpiRead(BaseModel):

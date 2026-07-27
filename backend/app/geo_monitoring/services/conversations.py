@@ -39,6 +39,7 @@ from app.geo_monitoring.models import (
     Brand,
     MonitorRun,
     Prompt,
+    PromptSet,
     QueryTask,
 )
 from app.geo_monitoring.schemas import CitationRead
@@ -82,6 +83,7 @@ def _resolve_run(
     *,
     run_id: int | None,
 ) -> MonitorRun | None:
+    """解析运行范围。evaluation-tags 等仍依赖「不传则取最近 run」语义。"""
     if run_id is not None:
         run = get_run(db, run_id)
         if run.project_id != project_id:
@@ -106,18 +108,38 @@ def _load_target_brand(db: Session, project_id: int) -> Brand:
 
 def _answer_filter_conditions(
     *,
-    run_id: int,
+    run_id: int | None = None,
+    project_id: int | None = None,
+    run_ids: list[int] | None = None,
     prompt_id: int | None = None,
     prompt_ids: list[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
 ) -> list[Any]:
+    """构建答案过滤条件。
+
+    - 指定 `run_id` / `run_ids`：限定运行范围
+    - 仅指定 `project_id`：跨该项目全部历史 run（调用方需 join MonitorRun）
+    """
+    if run_id is None and not run_ids and project_id is None:
+        raise ValueError("run_id、run_ids 或 project_id 至少提供一个")
+
     conditions: list[Any] = [
-        QueryTask.run_id == run_id,
         QueryTask.is_deleted.is_(False),
         Answer.is_deleted.is_(False),
     ]
+    if run_id is not None:
+        conditions.append(QueryTask.run_id == run_id)
+    elif run_ids:
+        conditions.append(QueryTask.run_id.in_(run_ids))
+    else:
+        conditions.extend(
+            [
+                MonitorRun.project_id == project_id,
+                MonitorRun.is_deleted.is_(False),
+            ]
+        )
     if prompt_id is not None:
         conditions.append(Answer.prompt_id == prompt_id)
     elif prompt_ids:
@@ -131,33 +153,128 @@ def _answer_filter_conditions(
     return conditions
 
 
-def _answers_base_query(*, conditions: list[Any]):
-    return (
-        select(Answer)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .where(*conditions)
+def _answers_base_query(
+    *,
+    conditions: list[Any],
+    join_monitor_run: bool = False,
+):
+    stmt = select(Answer).join(QueryTask, QueryTask.id == Answer.task_id)
+    if join_monitor_run:
+        stmt = stmt.join(MonitorRun, MonitorRun.id == QueryTask.run_id)
+    return stmt.where(*conditions)
+
+
+def _question_pair_agg_query(
+    *,
+    project_id: int,
+    run_id: int | None,
+    platform_codes: list[str] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    keyword: str | None,
+):
+    """按 (run_id, prompt_id) 聚合，附带 conversation_at = max(collected_at)。"""
+    conditions = _answer_filter_conditions(
+        run_id=run_id,
+        project_id=None if run_id is not None else project_id,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
     )
+    conversation_at = func.max(Answer.collected_at).label("conversation_at")
+    stmt = (
+        select(
+            QueryTask.run_id.label("run_id"),
+            Prompt.id.label("prompt_id"),
+            conversation_at,
+        )
+        .select_from(Answer)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .join(Prompt, Prompt.id == Answer.prompt_id)
+    )
+    if run_id is None:
+        stmt = stmt.join(MonitorRun, MonitorRun.id == QueryTask.run_id)
+    stmt = stmt.where(Prompt.is_deleted.is_(False), *conditions)
+    if keyword and keyword.strip():
+        stmt = stmt.where(Prompt.prompt_text.ilike(f"%{keyword.strip()}%"))
+    return stmt.group_by(QueryTask.run_id, Prompt.id), conversation_at
 
 
-def _load_summary_answers(
+def _count_matching_question_pairs(
     db: Session,
     *,
-    run_id: int,
-    prompt_ids: list[int],
+    project_id: int,
+    run_id: int | None,
+    platform_codes: list[str] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    keyword: str | None,
+) -> int:
+    stmt, _ = _question_pair_agg_query(
+        project_id=project_id,
+        run_id=run_id,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+        keyword=keyword,
+    )
+    return db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+
+
+def _load_matching_question_pairs_page(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int | None,
+    platform_codes: list[str] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    keyword: str | None,
+    page: int,
+    page_size: int,
+) -> list[tuple[int, int]]:
+    """返回分页后的 (run_id, prompt_id)，按对话时间倒序。"""
+    stmt, conversation_at = _question_pair_agg_query(
+        project_id=project_id,
+        run_id=run_id,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+        keyword=keyword,
+    )
+    rows = db.execute(
+        stmt.order_by(
+            conversation_at.desc(),
+            QueryTask.run_id.desc(),
+            Prompt.id.asc(),
+        )
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    return [(int(row.run_id), int(row.prompt_id)) for row in rows]
+
+
+def _load_summary_answers_for_pairs(
+    db: Session,
+    *,
+    pairs: list[tuple[int, int]],
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
 ) -> list[Answer]:
-    if not prompt_ids:
+    if not pairs:
         return []
+    run_ids = list({run_id for run_id, _ in pairs})
+    prompt_ids = list({prompt_id for _, prompt_id in pairs})
+    pair_set = set(pairs)
     conditions = _answer_filter_conditions(
-        run_id=run_id,
+        run_ids=run_ids,
         prompt_ids=prompt_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
     )
-    return list(
+    answers = list(
         db.execute(
             _answers_base_query(conditions=conditions)
             .options(
@@ -170,12 +287,19 @@ def _load_summary_answers(
         .scalars()
         .all()
     )
+    return [
+        answer
+        for answer in answers
+        if answer.task is not None
+        and (answer.task.run_id, answer.prompt_id) in pair_set
+    ]
 
 
 def _count_prompt_answers(
     db: Session,
     *,
-    run_id: int,
+    project_id: int,
+    run_id: int | None,
     prompt_id: int,
     platform_codes: list[str] | None,
     start_at: datetime | None,
@@ -183,26 +307,27 @@ def _count_prompt_answers(
 ) -> int:
     conditions = _answer_filter_conditions(
         run_id=run_id,
+        project_id=None if run_id is not None else project_id,
         prompt_id=prompt_id,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
     )
-    return (
-        db.scalar(
-            select(func.count())
-            .select_from(Answer)
-            .join(QueryTask, QueryTask.id == Answer.task_id)
-            .where(*conditions)
-        )
-        or 0
+    stmt = (
+        select(func.count())
+        .select_from(Answer)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
     )
+    if run_id is None:
+        stmt = stmt.join(MonitorRun, MonitorRun.id == QueryTask.run_id)
+    return db.scalar(stmt.where(*conditions)) or 0
 
 
 def _load_prompt_answers_page(
     db: Session,
     *,
-    run_id: int,
+    project_id: int,
+    run_id: int | None,
     prompt_id: int,
     platform_codes: list[str] | None,
     start_at: datetime | None,
@@ -212,6 +337,7 @@ def _load_prompt_answers_page(
 ) -> list[Answer]:
     conditions = _answer_filter_conditions(
         run_id=run_id,
+        project_id=None if run_id is not None else project_id,
         prompt_id=prompt_id,
         platform_codes=platform_codes,
         start_at=start_at,
@@ -219,14 +345,18 @@ def _load_prompt_answers_page(
     )
     return list(
         db.execute(
-            _answers_base_query(conditions=conditions)
+            _answers_base_query(
+                conditions=conditions,
+                join_monitor_run=run_id is None,
+            )
             .options(
                 selectinload(Answer.citations),
                 selectinload(Answer.brand_results),
                 selectinload(Answer.provider_brand_rankings),
                 selectinload(Answer.reasoning),
+                selectinload(Answer.task),
             )
-            .order_by(Answer.platform_code, Answer.id)
+            .order_by(Answer.collected_at.desc(), Answer.platform_code, Answer.id)
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -235,85 +365,61 @@ def _load_prompt_answers_page(
     )
 
 
-def _prompts_with_answers_query(
+def _load_prompt_for_project(
+    db: Session,
     *,
-    prompt_set_id: int,
-    run_id: int,
-    platform_codes: list[str] | None,
-    start_at: datetime | None,
-    end_at: datetime | None,
-    keyword: str | None,
-):
-    conditions = _answer_filter_conditions(
-        run_id=run_id,
-        platform_codes=platform_codes,
-        start_at=start_at,
-        end_at=end_at,
-    )
-    stmt = (
+    project_id: int,
+    prompt_id: int,
+    prompt_set_id: int | None = None,
+) -> Prompt:
+    conditions = [
+        Prompt.id == prompt_id,
+        Prompt.is_deleted.is_(False),
+        PromptSet.project_id == project_id,
+        PromptSet.is_deleted.is_(False),
+    ]
+    if prompt_set_id is not None:
+        conditions.append(Prompt.prompt_set_id == prompt_set_id)
+    prompt = db.execute(
         select(Prompt)
-        .join(Answer, Answer.prompt_id == Prompt.id)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .where(
-            Prompt.prompt_set_id == prompt_set_id,
-            Prompt.is_deleted.is_(False),
-            *conditions,
-        )
-        .distinct()
-    )
-    if keyword and keyword.strip():
-        stmt = stmt.where(Prompt.prompt_text.ilike(f"%{keyword.strip()}%"))
-    return stmt
+        .join(PromptSet, PromptSet.id == Prompt.prompt_set_id)
+        .where(*conditions)
+    ).scalar_one_or_none()
+    if prompt is None:
+        raise BusinessException(code=40400, message="监测问题不存在")
+    return prompt
 
 
-def _count_matching_prompts(
-    db: Session,
-    *,
-    prompt_set_id: int,
-    run_id: int,
-    platform_codes: list[str] | None,
-    start_at: datetime | None,
-    end_at: datetime | None,
-    keyword: str | None,
-) -> int:
-    stmt = _prompts_with_answers_query(
-        prompt_set_id=prompt_set_id,
-        run_id=run_id,
-        platform_codes=platform_codes,
-        start_at=start_at,
-        end_at=end_at,
-        keyword=keyword,
-    )
-    return db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-
-
-def _load_matching_prompts_page(
-    db: Session,
-    *,
-    prompt_set_id: int,
-    run_id: int,
-    platform_codes: list[str] | None,
-    start_at: datetime | None,
-    end_at: datetime | None,
-    keyword: str | None,
-    page: int,
-    page_size: int,
-) -> list[Prompt]:
-    stmt = _prompts_with_answers_query(
-        prompt_set_id=prompt_set_id,
-        run_id=run_id,
-        platform_codes=platform_codes,
-        start_at=start_at,
-        end_at=end_at,
-        keyword=keyword,
-    )
-    return list(
+def _load_runs_by_ids(db: Session, run_ids: list[int]) -> dict[int, MonitorRun]:
+    if not run_ids:
+        return {}
+    runs = list(
         db.execute(
-            stmt.order_by(Prompt.id).offset((page - 1) * page_size).limit(page_size)
+            select(MonitorRun).where(
+                MonitorRun.id.in_(run_ids),
+                MonitorRun.is_deleted.is_(False),
+            )
         )
         .scalars()
         .all()
     )
+    return {run.id: run for run in runs}
+
+
+def _load_prompts_by_ids(db: Session, prompt_ids: list[int]) -> dict[int, Prompt]:
+    if not prompt_ids:
+        return {}
+    prompts = list(
+        db.execute(
+            select(Prompt).where(
+                Prompt.id.in_(prompt_ids),
+                Prompt.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {prompt.id: prompt for prompt in prompts}
 
 
 def _target_brand_result(answer: Answer, target_brand_id: int):
@@ -510,33 +616,33 @@ def list_conversation_questions(
     page: int = 1,
     page_size: int = 10,
 ) -> dict[str, Any]:
-    """按 prompt 聚合对话记录主表。"""
+    """按 (run × prompt) 聚合对话记录主表。
+
+    不传 `run_id` 时返回项目全部历史运行中的问题行，支持平台/时间/关键词筛选；
+    传入 `run_id` 时仅返回该运行内的问题行。
+    """
     require_active_project(db, project_id)
     platform_codes = _normalize_platform_codes(platform_codes)
-    run = _resolve_run(db, project_id, run_id=run_id)
-    if run is None:
-        return {
-            "run_id": None,
-            "items": [],
-            "total": 0,
-            "page": page,
-            "page_size": page_size,
-        }
+    scoped_run_id: int | None = None
+    if run_id is not None:
+        run = get_run(db, run_id)
+        if run.project_id != project_id:
+            raise BusinessException(code=40400, message="监测运行不存在")
+        scoped_run_id = run.id
 
-    target = _load_target_brand(db, project_id)
-    total = _count_matching_prompts(
+    total = _count_matching_question_pairs(
         db,
-        prompt_set_id=run.prompt_set_id,
-        run_id=run.id,
+        project_id=project_id,
+        run_id=scoped_run_id,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
         keyword=keyword,
     )
-    prompts = _load_matching_prompts_page(
+    pairs = _load_matching_question_pairs_page(
         db,
-        prompt_set_id=run.prompt_set_id,
-        run_id=run.id,
+        project_id=project_id,
+        run_id=scoped_run_id,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
@@ -544,40 +650,55 @@ def list_conversation_questions(
         page=page,
         page_size=page_size,
     )
-    if not prompts:
+    if not pairs:
         return {
-            "run_id": run.id,
+            "run_id": scoped_run_id,
             "items": [],
             "total": total,
             "page": page,
             "page_size": page_size,
         }
 
-    answers = _load_summary_answers(
+    target = _load_target_brand(db, project_id)
+    prompts_by_id = _load_prompts_by_ids(
+        db, [prompt_id for _, prompt_id in pairs]
+    )
+    runs_by_id = _load_runs_by_ids(db, [pair_run_id for pair_run_id, _ in pairs])
+    answers = _load_summary_answers_for_pairs(
         db,
-        run_id=run.id,
-        prompt_ids=[prompt.id for prompt in prompts],
+        pairs=pairs,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
     )
-    grouped: dict[int, list[Answer]] = defaultdict(list)
+    grouped: dict[tuple[int, int], list[Answer]] = defaultdict(list)
     for answer in answers:
-        grouped[answer.prompt_id].append(answer)
+        if answer.task is None:
+            continue
+        grouped[(answer.task.run_id, answer.prompt_id)].append(answer)
 
-    rows = [
-        _build_question_row(
-            prompt=prompt,
-            run_id=run.id,
-            answers=grouped.get(prompt.id, []),
-            target_brand_id=target.id,
-            platform_codes=platform_codes,
-            collection_source=run.collection_source,
+    rows: list[dict[str, Any]] = []
+    for pair_run_id, prompt_id in pairs:
+        prompt = prompts_by_id.get(prompt_id)
+        if prompt is None:
+            # 聚合命中但问题已被软删：跳过该行，避免 total/items 口径外再塞空壳
+            continue
+        run = runs_by_id.get(pair_run_id)
+        rows.append(
+            _build_question_row(
+                prompt=prompt,
+                run_id=pair_run_id,
+                answers=grouped.get((pair_run_id, prompt_id), []),
+                target_brand_id=target.id,
+                platform_codes=platform_codes,
+                # run 偶发不可见时回退 official，避免整页静默少行导致分页空洞
+                collection_source=(
+                    run.collection_source if run is not None else "official"
+                ),
+            )
         )
-        for prompt in prompts
-    ]
     return {
-        "run_id": run.id,
+        "run_id": scoped_run_id,
         "items": rows,
         "total": total,
         "page": page,
@@ -683,6 +804,7 @@ def _serialize_answer_detail(
     prompt: Prompt,
     brand_names: dict[int, str],
     collection_source: str | None,
+    run_id: int,
 ) -> dict[str, Any]:
     metadata = extract_answer_metadata(answer.raw_response_json)
     reasoning = answer.reasoning
@@ -697,6 +819,7 @@ def _serialize_answer_detail(
     )
     return {
         "answer_id": answer.id,
+        "run_id": run_id,
         "platform_code": answer.platform_code,
         "prompt_id": answer.prompt_id,
         "prompt_text": prompt.prompt_text,
@@ -733,33 +856,32 @@ def list_conversation_question_answers(
     page: int = 1,
     page_size: int = 50,
 ) -> dict[str, Any]:
-    """返回指定问题下的各平台回答详情。"""
+    """返回指定问题下的各平台回答详情。
+
+    不传 `run_id` 时返回该问题在项目全部历史运行中的回答（可再按平台/时间筛选）。
+    """
     require_active_project(db, project_id)
     platform_codes = _normalize_platform_codes(platform_codes)
-    run = _resolve_run(db, project_id, run_id=run_id)
-    if run is None:
-        return {
-            "run_id": None,
-            "prompt_id": prompt_id,
-            "items": [],
-            "total": 0,
-            "page": page,
-            "page_size": page_size,
-        }
+    scoped_run_id: int | None = None
+    prompt_set_id: int | None = None
+    if run_id is not None:
+        run = get_run(db, run_id)
+        if run.project_id != project_id:
+            raise BusinessException(code=40400, message="监测运行不存在")
+        scoped_run_id = run.id
+        prompt_set_id = run.prompt_set_id
 
-    prompt = db.execute(
-        select(Prompt).where(
-            Prompt.id == prompt_id,
-            Prompt.prompt_set_id == run.prompt_set_id,
-            Prompt.is_deleted.is_(False),
-        )
-    ).scalar_one_or_none()
-    if prompt is None:
-        raise BusinessException(code=40400, message="监测问题不存在")
+    prompt = _load_prompt_for_project(
+        db,
+        project_id=project_id,
+        prompt_id=prompt_id,
+        prompt_set_id=prompt_set_id,
+    )
 
     total = _count_prompt_answers(
         db,
-        run_id=run.id,
+        project_id=project_id,
+        run_id=scoped_run_id,
         prompt_id=prompt_id,
         platform_codes=platform_codes,
         start_at=start_at,
@@ -767,7 +889,8 @@ def list_conversation_question_answers(
     )
     answers = _load_prompt_answers_page(
         db,
-        run_id=run.id,
+        project_id=project_id,
+        run_id=scoped_run_id,
         prompt_id=prompt_id,
         platform_codes=platform_codes,
         start_at=start_at,
@@ -793,17 +916,37 @@ def list_conversation_question_answers(
         )
         brand_names = {brand.id: brand.brand_name for brand in brands}
 
+    run_ids = list(
+        {
+            answer.task.run_id
+            for answer in answers
+            if answer.task is not None
+        }
+    )
+    runs_by_id = _load_runs_by_ids(db, run_ids)
+    default_source = (
+        runs_by_id[scoped_run_id].collection_source
+        if scoped_run_id is not None and scoped_run_id in runs_by_id
+        else "official"
+    )
+
     items = [
         _serialize_answer_detail(
             answer,
             prompt=prompt,
             brand_names=brand_names,
-            collection_source=run.collection_source,
+            collection_source=(
+                runs_by_id[answer.task.run_id].collection_source
+                if answer.task is not None and answer.task.run_id in runs_by_id
+                else default_source
+            ),
+            run_id=answer.task.run_id,
         )
         for answer in answers
+        if answer.task is not None
     ]
     return {
-        "run_id": run.id,
+        "run_id": scoped_run_id,
         "prompt_id": prompt_id,
         "items": items,
         "total": total,
