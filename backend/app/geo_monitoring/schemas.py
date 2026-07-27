@@ -1450,6 +1450,16 @@ class ConversationAnswerRead(BaseModel):
     brand_results: list[ConversationAnswerBrandResultRead] = Field(default_factory=list)
 
 
+class ConversationAnswersOut(BaseModel):
+    run_id: int | None = None
+    prompt_id: int
+    items: list[ConversationAnswerRead] = Field(default_factory=list)
+    total: int
+    page: int
+    page_size: int
+    data_scope: AnalysisDataScopeRead | None = None
+
+
 class SourceAnalysisKpiRead(BaseModel):
     citation_count: int
     site_count: int

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.response import ResponseModel, success
 from app.geo_monitoring.schemas import (
+    ConversationAnswersOut,
     ConversationQuestionsOut,
     EvaluationTagClusterMethod,
     EvaluationTagsOut,
@@ -53,7 +54,11 @@ def _scope_query_kwargs(
 )
 def list_conversation_questions(
     project_id: int = Path(..., ge=1),
-    run_id: int | None = Query(None, ge=1, description="指定运行 ID，默认取最近已分析或已终态 run"),
+    run_id: int | None = Query(
+        None,
+        ge=1,
+        description="指定运行 ID；不传且无时间范围时返回项目全部历史对话（按 run×问题）",
+    ),
     platform_codes: list[str] | None = Query(None),
     platformCodes: list[str] | None = Query(None),
     start_at: datetime | None = Query(None),
@@ -63,6 +68,25 @@ def list_conversation_questions(
     page_size: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> dict:
+    resolved_platforms = (
+        platform_codes if platform_codes is not None else platformCodes
+    )
+    # 无 run_id、无时间：全历史（不走 latest_run scope）
+    if run_id is None and start_at is None and end_at is None:
+        data = conversations_service.list_conversation_questions(
+            db,
+            project_id,
+            run_id=None,
+            run_ids=None,
+            platform_codes=resolved_platforms,
+            start_at=None,
+            end_at=None,
+            keyword=keyword,
+            page=page,
+            page_size=page_size,
+        )
+        return success(data)
+
     project = require_active_project(db, project_id)
     scope = resolve_metric_scope(
         db,
@@ -70,9 +94,6 @@ def list_conversation_questions(
         run_id=run_id,
         start_at=start_at,
         end_at=end_at,
-    )
-    resolved_platforms = (
-        platform_codes if platform_codes is not None else platformCodes
     )
     params: dict = {"page": page, "page_size": page_size}
     if keyword or resolved_platforms:
@@ -106,11 +127,16 @@ def list_conversation_questions(
 @router.get(
     "/projects/{project_id}/conversation-questions/{prompt_id}/answers",
     summary="获取指定问题下各平台回答详情",
+    response_model=ResponseModel[ConversationAnswersOut],
 )
 def list_conversation_question_answers(
     project_id: int = Path(..., ge=1),
     prompt_id: int = Path(..., ge=1),
-    run_id: int | None = Query(None, ge=1),
+    run_id: int | None = Query(
+        None,
+        ge=1,
+        description="指定运行 ID；不传且无时间范围时返回该问题全部历史回答",
+    ),
     platform_codes: list[str] | None = Query(None),
     platformCodes: list[str] | None = Query(None),
     start_at: datetime | None = Query(None),
@@ -119,6 +145,24 @@ def list_conversation_question_answers(
     page_size: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db),
 ) -> dict:
+    resolved_platforms = (
+        platform_codes if platform_codes is not None else platformCodes
+    )
+    if run_id is None and start_at is None and end_at is None:
+        data = conversations_service.list_conversation_question_answers(
+            db,
+            project_id,
+            prompt_id,
+            run_id=None,
+            run_ids=None,
+            platform_codes=resolved_platforms,
+            start_at=None,
+            end_at=None,
+            page=page,
+            page_size=page_size,
+        )
+        return success(data)
+
     scope = resolve_metric_scope(
         db,
         project_id,
@@ -133,7 +177,7 @@ def list_conversation_question_answers(
         prompt_id,
         run_id=scope_kwargs["run_id"],
         run_ids=scope_kwargs["run_ids"],
-        platform_codes=platform_codes if platform_codes is not None else platformCodes,
+        platform_codes=resolved_platforms,
         start_at=scope_kwargs["start_at"],
         end_at=scope_kwargs["end_at"],
         page=page,
@@ -210,24 +254,39 @@ def export_conversation_questions(
     ),
     db: Session = Depends(get_db),
 ):
-    scope = resolve_metric_scope(
-        db,
-        project_id,
-        run_id=run_id,
-        start_at=start_at,
-        end_at=end_at,
+    resolved_platforms = (
+        platform_codes if platform_codes is not None else platformCodes
     )
-    scope_kwargs = _scope_query_kwargs(scope, start_at=start_at, end_at=end_at)
-    headers, rows = conversations_service.export_conversation_questions_rows(
-        db,
-        project_id,
-        run_id=scope_kwargs["run_id"],
-        run_ids=scope_kwargs["run_ids"],
-        platform_codes=platform_codes if platform_codes is not None else platformCodes,
-        start_at=scope_kwargs["start_at"],
-        end_at=scope_kwargs["end_at"],
-        keyword=keyword,
-    )
+    if run_id is None and start_at is None and end_at is None:
+        headers, rows = conversations_service.export_conversation_questions_rows(
+            db,
+            project_id,
+            run_id=None,
+            run_ids=None,
+            platform_codes=resolved_platforms,
+            start_at=None,
+            end_at=None,
+            keyword=keyword,
+        )
+    else:
+        scope = resolve_metric_scope(
+            db,
+            project_id,
+            run_id=run_id,
+            start_at=start_at,
+            end_at=end_at,
+        )
+        scope_kwargs = _scope_query_kwargs(scope, start_at=start_at, end_at=end_at)
+        headers, rows = conversations_service.export_conversation_questions_rows(
+            db,
+            project_id,
+            run_id=scope_kwargs["run_id"],
+            run_ids=scope_kwargs["run_ids"],
+            platform_codes=resolved_platforms,
+            start_at=scope_kwargs["start_at"],
+            end_at=scope_kwargs["end_at"],
+            keyword=keyword,
+        )
     # 文件流不加 JSON data_scope envelope；口径与列表相同 scope。
     if format == "xlsx":
         return xlsx_file_response(
