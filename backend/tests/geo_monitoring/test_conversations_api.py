@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 from datetime import datetime, timezone
 from typing import Any
 
@@ -1273,3 +1275,285 @@ def test_conversation_answer_brand_results_rank_null_when_unavailable(
     assert row["rank_source"] is None
     assert row["rank_source_detail"] is None
     assert row["rank_conflict"] is None
+
+
+# ---------------------------------------------------------------------------
+# Task 5: 跨 Run 主表 / 详情 / 导出 / data_scope
+# ---------------------------------------------------------------------------
+
+
+def _seed_period_conversation_runs(db) -> dict[str, Any]:
+    """两日各一条同 Prompt 回答；另有同日旧 Run 应被 daily-latest 排除。"""
+    project = MonitorProject(
+        project_name="对话期间测试",
+        status="active",
+        official_domain="example.com",
+        timezone="Asia/Shanghai",
+    )
+    db.add(project)
+    db.flush()
+
+    target = Brand(
+        project_id=project.id,
+        brand_name="目标品牌",
+        brand_type="target",
+        status="active",
+    )
+    db.add(target)
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="期间对话集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="period-q1",
+        prompt_text="期间哪家文旅品牌更值得推荐？",
+        prompt_type="brand_recommendation",
+    )
+    db.add(prompt)
+    db.flush()
+
+    db.add(
+        AIPlatform(
+            platform_code="qwen",
+            platform_name="qwen",
+            model_name="qwen-model",
+            enabled=True,
+        )
+    )
+
+    run_specs = (
+        ("RUN-CONV-PERIOD-OLD", datetime(2026, 7, 1, 8, 0, 0), "旧回答"),
+        ("RUN-CONV-PERIOD-1", datetime(2026, 7, 1, 18, 0, 0), "第一天回答"),
+        ("RUN-CONV-PERIOD-2", datetime(2026, 7, 2, 15, 0, 0), "第二天回答"),
+    )
+    run_ids: dict[str, int] = {}
+    run_nos: dict[str, str] = {}
+    for run_no, completed_at, text in run_specs:
+        run = MonitorRun(
+            run_no=run_no,
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+            completed_at=completed_at,
+            finished_at=completed_at,
+        )
+        db.add(run)
+        db.flush()
+        run_ids[run_no] = run.id
+        run_nos[run_no] = run_no
+
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="qwen",
+            idempotency_key=f"conv-period-{run.id}-{prompt.id}",
+            status="success",
+            completed_at=completed_at,
+            finished_at=completed_at,
+        )
+        db.add(task)
+        db.flush()
+        answer = Answer(
+            task_id=task.id,
+            platform_code="qwen",
+            prompt_id=prompt.id,
+            raw_text=f"{text} 推荐目标品牌。",
+            normalized_text=f"{text} 推荐目标品牌。",
+            model_name="qwen-model",
+            # collected_at 故意落在窗口外，daily-latest 不得再按 Answer 时间裁剪
+            collected_at=datetime(2025, 1, 1, 0, 0, 0),
+        )
+        db.add(answer)
+        db.flush()
+        db.add(
+            AnswerBrandResult(
+                answer_id=answer.id,
+                brand_id=target.id,
+                is_mentioned=True,
+                mention_count=1,
+                first_position=0,
+                sentiment="positive",
+            )
+        )
+
+    db.commit()
+    return {
+        "project_id": project.id,
+        "prompt_id": prompt.id,
+        "run1_id": run_ids["RUN-CONV-PERIOD-1"],
+        "run2_id": run_ids["RUN-CONV-PERIOD-2"],
+        "old_run_id": run_ids["RUN-CONV-PERIOD-OLD"],
+        "run1_no": run_nos["RUN-CONV-PERIOD-1"],
+        "run2_no": run_nos["RUN-CONV-PERIOD-2"],
+    }
+
+
+def test_conversation_questions_period_one_row_sums_answers_and_exposes_data_scope(
+    client, session_factory
+):
+    with session_factory() as db:
+        seeded = _seed_period_conversation_runs(db)
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/conversation-questions",
+        params={
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-02T23:59:59",
+        },
+    ).json()
+    assert response["code"] == 0, response
+    data = response["data"]
+    assert data["data_scope"]["mode"] == "daily_latest"
+    assert set(data["data_scope"]["run_ids"]) == {seeded["run1_id"], seeded["run2_id"]}
+    assert seeded["old_run_id"] not in data["data_scope"]["run_ids"]
+    assert data["run_id"] == seeded["run2_id"]
+    assert data["total"] == 1
+    assert len(data["items"]) == 1
+    row = data["items"][0]
+    assert row["prompt_id"] == seeded["prompt_id"]
+    assert row["valid_answer_count"] == 2
+
+
+def test_conversation_question_answers_period_includes_run_id_run_no(
+    client, session_factory
+):
+    with session_factory() as db:
+        seeded = _seed_period_conversation_runs(db)
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/"
+        f"conversation-questions/{seeded['prompt_id']}/answers",
+        params={
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-02T23:59:59",
+        },
+    ).json()
+    assert response["code"] == 0, response
+    data = response["data"]
+    assert data["data_scope"]["mode"] == "daily_latest"
+    assert set(data["data_scope"]["run_ids"]) == {seeded["run1_id"], seeded["run2_id"]}
+    assert data["total"] == 2
+    assert len(data["items"]) == 2
+    by_run = {item["run_id"]: item for item in data["items"]}
+    assert by_run[seeded["run1_id"]]["run_no"] == seeded["run1_no"]
+    assert by_run[seeded["run2_id"]]["run_no"] == seeded["run2_no"]
+
+
+def test_conversation_questions_export_matches_period_scope_without_json_envelope(
+    client, session_factory
+):
+    with session_factory() as db:
+        seeded = _seed_period_conversation_runs(db)
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/conversation-questions/export",
+        params={
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-02T23:59:59",
+            "format": "csv",
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/csv")
+    text = response.content.decode("utf-8-sig")
+    assert "data_scope" not in text
+    rows = list(csv.reader(io.StringIO(text)))
+    assert len(rows) == 2  # header + one prompt row
+    assert rows[1][3] == "2"
+
+
+def test_conversation_apis_empty_when_period_has_no_eligible_runs(
+    client, session_factory
+):
+    """期间窗内无合格 Run、窗外有旧 Run 时：空结果，不得回退最新 Run。"""
+    with session_factory() as db:
+        seeded = _seed_period_conversation_runs(db)
+
+    empty_params = {
+        "start_at": "2026-08-01T00:00:00",
+        "end_at": "2026-08-31T23:59:59",
+    }
+    project_id = seeded["project_id"]
+    prompt_id = seeded["prompt_id"]
+
+    list_body = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions",
+        params=empty_params,
+    ).json()
+    assert list_body["code"] == 0, list_body
+    list_data = list_body["data"]
+    assert list_data["data_scope"]["mode"] == "daily_latest"
+    assert list_data["data_scope"]["run_ids"] == []
+    assert list_data["items"] == []
+    assert list_data["total"] == 0
+
+    answers_body = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/"
+        f"conversation-questions/{prompt_id}/answers",
+        params=empty_params,
+    ).json()
+    assert answers_body["code"] == 0, answers_body
+    answers_data = answers_body["data"]
+    assert answers_data["data_scope"]["run_ids"] == []
+    assert answers_data["items"] == []
+    assert answers_data["total"] == 0
+
+    export_response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/export",
+        params={**empty_params, "format": "csv"},
+    )
+    assert export_response.status_code == 200
+    export_text = export_response.content.decode("utf-8-sig")
+    export_rows = list(csv.reader(io.StringIO(export_text)))
+    assert len(export_rows) == 1  # header only
+
+    tags_body = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/"
+        f"conversation-questions/{prompt_id}/evaluation-tags",
+        params=empty_params,
+    ).json()
+    assert tags_body["code"] == 0, tags_body
+    tags_data = tags_body["data"]
+    assert tags_data["data_scope"]["run_ids"] == []
+    assert tags_data["items"] == []
+    assert tags_data["answer_count"] == 0
+
+
+def test_conversation_questions_single_run_applies_answer_collected_at_filter(
+    client, session_factory
+):
+    """single_run + start_at/end_at 按 Answer.collected_at 裁剪（P2）。"""
+    with session_factory() as db:
+        seeded = _seed_period_conversation_runs(db)
+
+    # seed 中 Answer.collected_at=2025-01-01，落在请求窗外
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/conversation-questions",
+        params={
+            "run_id": seeded["run1_id"],
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-02T23:59:59",
+        },
+    ).json()
+    assert response["code"] == 0, response
+    data = response["data"]
+    assert data["data_scope"]["mode"] == "single_run"
+    assert data["data_scope"]["run_ids"] == [seeded["run1_id"]]
+    assert data["items"] == []
+    assert data["total"] == 0
