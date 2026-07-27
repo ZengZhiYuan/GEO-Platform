@@ -258,6 +258,11 @@ docker build \
                 }
                 sh '''set -e
 cd "$DEPLOY_PATH"
+echo "同步部署目录代码：origin/test -> $DEPLOY_PATH"
+git rev-parse --is-inside-work-tree >/dev/null
+git fetch --prune origin test
+git checkout -B test origin/test
+git reset --hard origin/test
 export APP_IMAGE_TAG="$SELECTED_TAG"
 docker compose config --quiet
 check_no_running_geo_tasks() {

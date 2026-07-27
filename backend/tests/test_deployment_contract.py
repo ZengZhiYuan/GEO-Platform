@@ -299,6 +299,22 @@ def test_jenkins_worker_and_scheduler_restarts_are_guarded_and_required():
     )
 
 
+def test_jenkins_syncs_deploy_path_to_remote_test_before_compose_config():
+    jenkinsfile = read_root_file("Jenkinsfile")
+    deploy_stage = jenkinsfile.split("stage('Deploy')", 1)[1].split("post {", 1)[0]
+
+    assert 'cd "$DEPLOY_PATH"' in deploy_stage
+    assert "git fetch --prune origin test" in deploy_stage
+    assert "git checkout -B test origin/test" in deploy_stage
+    assert "git reset --hard origin/test" in deploy_stage
+    assert deploy_stage.index('cd "$DEPLOY_PATH"') < deploy_stage.index(
+        "git fetch --prune origin test"
+    )
+    assert deploy_stage.index("git reset --hard origin/test") < deploy_stage.index(
+        "docker compose config --quiet"
+    )
+
+
 def test_jenkins_builds_fail_fast_when_local_playwright_base_is_missing():
     expected_image = "geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1"
 
