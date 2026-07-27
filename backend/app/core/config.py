@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.nacos_config import _NACOS_BOOTSTRAP_KEYS, fetch_nacos_config
@@ -148,6 +148,30 @@ def _is_production_env(app_env: str) -> bool:
     return app_env.strip().lower() in {"prod", "production"}
 
 
+_FORBIDDEN_ANALYTICS_CACHE_HOSTS = frozenset(
+    {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+)
+_FORBIDDEN_ANALYTICS_CACHE_HOST_SUFFIXES = (
+    ".test",
+    ".invalid",
+    ".localhost",
+    ".local",
+)
+
+
+def _is_forbidden_analytics_cache_host(host: str) -> bool:
+    normalized = host.strip().lower().rstrip(".")
+    if not normalized:
+        return True
+    if normalized in _FORBIDDEN_ANALYTICS_CACHE_HOSTS:
+        return True
+    if normalized.startswith("test-"):
+        return True
+    return any(
+        normalized.endswith(suffix) for suffix in _FORBIDDEN_ANALYTICS_CACHE_HOST_SUFFIXES
+    )
+
+
 # 生产环境要求关键开关必须显式写入进程环境变量，避免误用代码默认值
 def _require_explicit_env_var(name: str) -> None:
     if name not in os.environ:
@@ -204,6 +228,21 @@ class Settings(BaseSettings):
     # Redis / 异步任务基础设施
     REDIS_URL: str = Field(...)
     DRAMATIQ_BROKER: str = "redis"
+
+    # 独立 analytics 页面缓存 Redis（禁止回退/复用 REDIS_URL 或 Dramatiq 连接池）
+    ANALYTICS_CACHE_ENABLED: bool = False
+    ANALYTICS_CACHE_REDIS_HOST: str | None = None
+    ANALYTICS_CACHE_REDIS_PORT: int = Field(default=6379, ge=1, le=65535)
+    ANALYTICS_CACHE_REDIS_DATABASE: int = Field(default=0, ge=0)
+    ANALYTICS_CACHE_REDIS_USERNAME: str | None = None
+    ANALYTICS_CACHE_REDIS_PASSWORD: SecretStr | None = None
+    ANALYTICS_CACHE_REDIS_TIMEOUT_MS: int = Field(default=10000, gt=0)
+    ANALYTICS_CACHE_REDIS_SSL_ENABLED: bool = False
+    # 固定 7 天 TTL；用 int + validator，避免 Literal 无法解析 env 字符串 "604800"。
+    ANALYTICS_CACHE_TTL_SECONDS: int = Field(default=604800)
+    ANALYTICS_CACHE_LOCK_SECONDS: int = Field(default=300, gt=0)
+    ANALYTICS_CACHE_MAX_VALUE_BYTES: int = Field(default=8 * 1024 * 1024, gt=0)
+    ANALYTICS_CACHE_KEY_VERSION: str = "v1"
 
     # Nacos：默认禁用；本地联调从 .env 显式开启并提供服务地址。
     NACOS_ENABLED: bool = False
@@ -541,6 +580,13 @@ class Settings(BaseSettings):
             )
         return normalized
 
+    @field_validator("ANALYTICS_CACHE_TTL_SECONDS")
+    @classmethod
+    def validate_analytics_cache_ttl_seconds(cls, value: int) -> int:
+        if value != 604800:
+            raise ValueError("ANALYTICS_CACHE_TTL_SECONDS must be 604800")
+        return value
+
     # 模型级联校验：Nacos 与已启用平台的必填项
     @model_validator(mode="after")
     def validate_runtime_contract(self) -> Settings:
@@ -581,6 +627,30 @@ class Settings(BaseSettings):
                 "MOLIZHISHU_API_TOKEN is required when MOLIZHISHU_ENABLED=true"
             )
 
+        if self.ANALYTICS_CACHE_ENABLED:
+            host = (self.ANALYTICS_CACHE_REDIS_HOST or "").strip()
+            username = (self.ANALYTICS_CACHE_REDIS_USERNAME or "").strip()
+            password = (
+                self.ANALYTICS_CACHE_REDIS_PASSWORD.get_secret_value()
+                if self.ANALYTICS_CACHE_REDIS_PASSWORD is not None
+                else ""
+            )
+            if not host:
+                raise ValueError(
+                    "ANALYTICS_CACHE_REDIS_HOST is required when "
+                    "ANALYTICS_CACHE_ENABLED=true"
+                )
+            if not username:
+                raise ValueError(
+                    "ANALYTICS_CACHE_REDIS_USERNAME is required when "
+                    "ANALYTICS_CACHE_ENABLED=true"
+                )
+            if not password:
+                raise ValueError(
+                    "ANALYTICS_CACHE_REDIS_PASSWORD is required when "
+                    "ANALYTICS_CACHE_ENABLED=true"
+                )
+
         if _is_production_env(self.APP_ENV):
             if self.DRAMATIQ_BROKER.strip().lower() != "redis":
                 raise ValueError("DRAMATIQ_BROKER must be redis when APP_ENV=prod")
@@ -601,6 +671,23 @@ class Settings(BaseSettings):
             if self.MOLIZHISHU_ENABLED:
                 for env_name in _PRODUCTION_MOLIZHISHU_EXPLICIT_ENV_VARS:
                     _require_explicit_env_var(env_name)
+            if self.ANALYTICS_CACHE_ENABLED:
+                host = (self.ANALYTICS_CACHE_REDIS_HOST or "").strip()
+                password = (
+                    self.ANALYTICS_CACHE_REDIS_PASSWORD.get_secret_value()
+                    if self.ANALYTICS_CACHE_REDIS_PASSWORD is not None
+                    else ""
+                )
+                if not password:
+                    raise ValueError(
+                        "ANALYTICS_CACHE_REDIS_PASSWORD must be non-empty "
+                        "when APP_ENV=prod and ANALYTICS_CACHE_ENABLED=true"
+                    )
+                if _is_forbidden_analytics_cache_host(host):
+                    raise ValueError(
+                        "ANALYTICS_CACHE_REDIS_HOST must not use localhost "
+                        "or test hosts when APP_ENV=prod"
+                    )
 
         return self
 

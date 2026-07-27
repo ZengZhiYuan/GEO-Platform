@@ -1,4 +1,10 @@
-from app.core.readiness import check_database_ready, check_nacos_ready, check_redis_ready
+from app.core.readiness import (
+    check_analytics_cache_ready,
+    check_database_ready,
+    check_nacos_ready,
+    check_readiness,
+    check_redis_ready,
+)
 
 
 class FakeConnection:
@@ -81,3 +87,82 @@ def test_nacos_readiness_is_independent_and_non_blocking_when_disabled():
     )
 
     assert result == {"ok": True, "enabled": False, "target": None}
+
+
+def test_analytics_cache_readiness_disabled_is_optional_ok():
+    result = check_analytics_cache_ready(enabled=False)
+
+    assert result == {
+        "ok": True,
+        "enabled": False,
+        "optional": True,
+        "target": None,
+    }
+
+
+def test_analytics_cache_readiness_failure_is_optional_and_redacted(monkeypatch):
+    class FailingClient:
+        def ping(self):
+            raise ConnectionError("boom")
+
+        def close(self):
+            return None
+
+    result = check_analytics_cache_ready(
+        enabled=True,
+        target={
+            "host": "cache.example.test",
+            "port": 6379,
+            "database": 0,
+            "ssl": False,
+        },
+        client_factory=lambda: FailingClient(),
+    )
+
+    assert result == {
+        "ok": False,
+        "enabled": True,
+        "optional": True,
+        "target": {
+            "host": "cache.example.test",
+            "port": 6379,
+            "database": 0,
+            "ssl": False,
+        },
+    }
+    assert "password" not in repr(result).lower()
+    assert "secret" not in repr(result).lower()
+
+
+def test_check_readiness_includes_optional_analytics_cache_without_changing_status(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        "app.core.readiness.check_database_ready",
+        lambda **kwargs: {"ok": True, "target": "postgresql://db.example.test:5432/app"},
+    )
+    monkeypatch.setattr(
+        "app.core.readiness.check_redis_ready",
+        lambda **kwargs: {"ok": True, "target": "redis://redis.example.test:6379/0"},
+    )
+    monkeypatch.setattr(
+        "app.core.readiness.check_analytics_cache_ready",
+        lambda **kwargs: {
+            "ok": False,
+            "enabled": True,
+            "optional": True,
+            "target": {
+                "host": "cache.example.test",
+                "port": 6379,
+                "database": 0,
+                "ssl": False,
+            },
+        },
+    )
+
+    payload = check_readiness()
+
+    assert payload["status"] == "ready"
+    assert payload["analytics_cache"]["ok"] is False
+    assert payload["analytics_cache"]["optional"] is True
+    assert payload["analytics_cache"]["enabled"] is True

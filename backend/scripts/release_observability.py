@@ -1,7 +1,8 @@
 """Release acceptance observability helpers (Task O10).
 
 供 ``run_api_full_test.py`` 与手动上线验收复用：配置 preflight、/ready、
-Dramatiq 三队列深度、模力指数 ProviderBatch 指标与 Agent LLM 调用统计。
+Dramatiq 队列深度（含 analytics_cache）、模力指数 ProviderBatch 指标与
+Agent LLM 调用统计，以及 analytics cache 脱敏连接状态。
 """
 
 from __future__ import annotations
@@ -12,15 +13,17 @@ from typing import Any
 import httpx
 
 from app.core.config import Settings
+from app.core.readiness import check_analytics_cache_ready
 from app.geo_monitoring.adapters.registry import build_adapter_registry
 from app.geo_monitoring.models import ProviderBatch
 from app.geo_monitoring.services.analysis import AgentExecution
+from app.geo_monitoring.services.analytics_cache import redacted_analytics_cache_target
 from app.geo_monitoring.services.collection import build_credential_key_pool
 from app.geo_monitoring.services.platforms import MOLIZHISHU_PLATFORM_MAPPINGS
 from smoke_preflight import build_preflight_report
 
 DRAMATIQ_NAMESPACE = "dramatiq"
-DRAMATIQ_QUEUE_NAMES = ("collection", "analysis", "report")
+DRAMATIQ_QUEUE_NAMES = ("collection", "analysis", "report", "analytics_cache")
 
 
 def _redis_client_from_url(redis_url: str):
@@ -103,7 +106,7 @@ def fetch_api_ready(base_url: str, *, timeout: float = 10.0) -> dict[str, Any]:
 
 
 def inspect_worker_queues(redis_url: str, *, dramatiq_broker: str) -> dict[str, Any]:
-    """检查 Dramatiq collection / analysis / report 队列深度（Redis LLEN）。"""
+    """检查 Dramatiq 队列深度（Redis LLEN），含 analytics_cache。"""
     if dramatiq_broker.strip().lower() == "stub":
         return {
             "skipped": True,
@@ -122,6 +125,54 @@ def inspect_worker_queues(redis_url: str, *, dramatiq_broker: str) -> dict[str, 
         client.close()
 
     return {"skipped": False, "queues": queues}
+
+
+def inspect_analytics_cache(
+    settings: Settings,
+    *,
+    worker_queues: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """报告 analytics cache 脱敏 target、连接状态与队列 pending/delayed（无凭证）。"""
+    target = redacted_analytics_cache_target(settings)
+    ready = check_analytics_cache_ready(enabled=settings.ANALYTICS_CACHE_ENABLED, target=target)
+    queues_report = worker_queues
+    if queues_report is None:
+        try:
+            queues_report = inspect_worker_queues(
+                settings.REDIS_URL,
+                dramatiq_broker=settings.DRAMATIQ_BROKER,
+            )
+        except Exception as exc:  # noqa: BLE001
+            queues_report = {
+                "skipped": True,
+                "reason": f"redis queue inspect failed: {exc}",
+                "queues": {name: None for name in DRAMATIQ_QUEUE_NAMES},
+            }
+
+    queue_depth = (queues_report.get("queues") or {}).get("analytics_cache")
+    pending: int | None = None
+    delayed: int | None = None
+    if isinstance(queue_depth, dict):
+        pending = queue_depth.get("pending")
+        delayed = queue_depth.get("delayed")
+
+    connected: bool | None
+    if not settings.ANALYTICS_CACHE_ENABLED:
+        connected = None
+    else:
+        connected = bool(ready.get("ok"))
+
+    return {
+        "enabled": bool(settings.ANALYTICS_CACHE_ENABLED),
+        "connected": connected,
+        "ok": bool(ready.get("ok")),
+        "optional": True,
+        "target": target,
+        "pending": pending,
+        "delayed": delayed,
+        "queue_skipped": bool(queues_report.get("skipped")),
+        "queue_skip_reason": queues_report.get("reason"),
+    }
 
 
 def aggregate_provider_batch_metrics(db) -> dict[str, Any]:
@@ -245,6 +296,8 @@ def build_release_checklist(
             "queues": {name: None for name in DRAMATIQ_QUEUE_NAMES},
         }
 
+    analytics_cache = inspect_analytics_cache(settings, worker_queues=worker_queues)
+
     warnings: list[str] = list(local["preflight"].get("blockers") or [])
     cred_error = (local.get("adapter_registry") or {}).get("credential_error")
     if cred_error:
@@ -290,6 +343,7 @@ def build_release_checklist(
         "api_ready": api_ready,
         "api_ready_error": api_error,
         "worker_queues": worker_queues,
+        "analytics_cache": analytics_cache,
         "provider_batch_metrics": provider_batch,
         "agent_llm_metrics": agent_llm,
         "db_metrics_error": db_error,
@@ -345,6 +399,18 @@ def print_release_checklist(report: dict[str, Any]) -> None:
     else:
         for name, depth in queues["queues"].items():
             print(f"  {name}: pending={depth['pending']}, delayed={depth['delayed']}")
+    print("")
+
+    analytics = report.get("analytics_cache") or {}
+    print("[Analytics Cache]")
+    print(f"  enabled: {analytics.get('enabled')}")
+    print(f"  connected: {analytics.get('connected')}")
+    print(f"  target: {analytics.get('target')}")
+    print(
+        f"  queue: pending={analytics.get('pending')}, delayed={analytics.get('delayed')}"
+    )
+    if analytics.get("queue_skipped"):
+        print(f"  queue_skipped: {analytics.get('queue_skip_reason')}")
     print("")
 
     batch = report["provider_batch_metrics"]
