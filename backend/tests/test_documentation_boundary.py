@@ -44,6 +44,8 @@ APPROVED_DOCS = {
     "docs/change-notes/competitor-analysis-global-rank-endpoint-split.md",
     "docs/change-notes/conversation-answer-brand-rank.md",
     "docs/change-notes/conversation-questions-export-format.md",
+    "docs/change-notes/daily-latest-period-analytics-cache.md",
+    "docs/change-notes/dashboard-overview-platform-comprehensive-rank.md",
     "docs/change-notes/global-brand-comprehensive-ranking-trends.md",
     "docs/change-notes/nacos-config-center.md",
     "docs/change-notes/page-analytics-trends-overall-snapshot-align.md",
@@ -73,6 +75,8 @@ APPROVED_DOCS = {
     "docs/superpowers/plans/2026-07-17-question-template-region-adaptation.md",
     "docs/superpowers/plans/2026-07-17-rank-competitiveness-score.md",
     "docs/superpowers/plans/2026-07-20-global-brand-comprehensive-ranking-trends.md",
+    "docs/superpowers/plans/2026-07-23-daily-latest-period-analytics-cache.md",
+    "docs/superpowers/plans/2026-07-23-rabbitmq-broker-redis-cache.md",
     "docs/superpowers/specs/2026-07-07-ai-generation-enable-thinking-design.md",
     "docs/superpowers/specs/2026-07-08-report-modules-enhancement-design.md",
     "docs/superpowers/specs/2026-07-09-stop-monitoring-molizhishu-design.md",
@@ -138,7 +142,7 @@ def test_current_entrypoints_describe_production_scope():
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
 
     assert "生产发布准备与稳定性收口阶段" in readme
-    assert "geo_monitoring_0022" in readme
+    assert "geo_monitoring_0025" in readme
     assert "/runs/{run_id}/progress" in readme
     assert "/runs/{run_id}/stop-monitoring" in readme
     assert "已删除的 MVP、接口缺口清单" in readme

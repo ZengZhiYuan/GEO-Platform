@@ -377,6 +377,13 @@ def test_backfill_preserves_historical_run_dates_for_trends(db):
     # 2 Run × 2 品牌 × (整体 + 单平台) = 8 条
     assert result.written_snapshots == 8
 
+    # history scope 仅纳入 analysis_status 终态 Run；回填脚本本身不改分析状态。
+    for run_id in (seeded["run_id"], second_run_id):
+        run = db.get(MonitorRun, run_id)
+        assert run is not None
+        run.analysis_status = "completed"
+    db.flush()
+
     trend = build_project_trends(
         db,
         seeded["project_id"],

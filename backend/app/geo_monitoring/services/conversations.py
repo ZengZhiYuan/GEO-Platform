@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Collection
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -104,17 +105,31 @@ def _load_target_brand(db: Session, project_id: int) -> Brand:
     return target
 
 
+def _normalize_run_ids(
+    *,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
+) -> tuple[int, ...]:
+    if run_ids is not None:
+        return tuple(dict.fromkeys(int(value) for value in run_ids))
+    if run_id is not None:
+        return (int(run_id),)
+    return ()
+
+
 def _answer_filter_conditions(
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     prompt_id: int | None = None,
     prompt_ids: list[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
 ) -> list[Any]:
+    resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
     conditions: list[Any] = [
-        QueryTask.run_id == run_id,
+        QueryTask.run_id.in_(resolved),
         QueryTask.is_deleted.is_(False),
         Answer.is_deleted.is_(False),
     ]
@@ -142,7 +157,8 @@ def _answers_base_query(*, conditions: list[Any]):
 def _load_summary_answers(
     db: Session,
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     prompt_ids: list[int],
     platform_codes: list[str] | None,
     start_at: datetime | None,
@@ -152,6 +168,7 @@ def _load_summary_answers(
         return []
     conditions = _answer_filter_conditions(
         run_id=run_id,
+        run_ids=run_ids,
         prompt_ids=prompt_ids,
         platform_codes=platform_codes,
         start_at=start_at,
@@ -175,7 +192,8 @@ def _load_summary_answers(
 def _count_prompt_answers(
     db: Session,
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     prompt_id: int,
     platform_codes: list[str] | None,
     start_at: datetime | None,
@@ -183,6 +201,7 @@ def _count_prompt_answers(
 ) -> int:
     conditions = _answer_filter_conditions(
         run_id=run_id,
+        run_ids=run_ids,
         prompt_id=prompt_id,
         platform_codes=platform_codes,
         start_at=start_at,
@@ -202,7 +221,8 @@ def _count_prompt_answers(
 def _load_prompt_answers_page(
     db: Session,
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     prompt_id: int,
     platform_codes: list[str] | None,
     start_at: datetime | None,
@@ -212,6 +232,7 @@ def _load_prompt_answers_page(
 ) -> list[Answer]:
     conditions = _answer_filter_conditions(
         run_id=run_id,
+        run_ids=run_ids,
         prompt_id=prompt_id,
         platform_codes=platform_codes,
         start_at=start_at,
@@ -225,6 +246,7 @@ def _load_prompt_answers_page(
                 selectinload(Answer.brand_results),
                 selectinload(Answer.provider_brand_rankings),
                 selectinload(Answer.reasoning),
+                selectinload(Answer.task),
             )
             .order_by(Answer.platform_code, Answer.id)
             .offset((page - 1) * page_size)
@@ -238,7 +260,8 @@ def _load_prompt_answers_page(
 def _prompts_with_answers_query(
     *,
     prompt_set_id: int,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
@@ -246,6 +269,7 @@ def _prompts_with_answers_query(
 ):
     conditions = _answer_filter_conditions(
         run_id=run_id,
+        run_ids=run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
@@ -270,7 +294,8 @@ def _count_matching_prompts(
     db: Session,
     *,
     prompt_set_id: int,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
@@ -279,6 +304,7 @@ def _count_matching_prompts(
     stmt = _prompts_with_answers_query(
         prompt_set_id=prompt_set_id,
         run_id=run_id,
+        run_ids=run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
@@ -291,7 +317,8 @@ def _load_matching_prompts_page(
     db: Session,
     *,
     prompt_set_id: int,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
@@ -302,6 +329,7 @@ def _load_matching_prompts_page(
     stmt = _prompts_with_answers_query(
         prompt_set_id=prompt_set_id,
         run_id=run_id,
+        run_ids=run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
@@ -498,11 +526,49 @@ def _build_question_row(
     }
 
 
+def _build_conversation_questions_from_scope(
+    db: Session,
+    project_id: int,
+    scope,
+    *,
+    platform_codes: list[str] | None = None,
+    keyword: str | None = None,
+    page: int = 1,
+    page_size: int = 10,
+    request_start_at: datetime | None = None,
+    request_end_at: datetime | None = None,
+) -> dict[str, Any]:
+    """对话记录主表唯一 DB builder（API / 预热 Actor 共用）。"""
+    from app.geo_monitoring.services.analysis_scope import scope_payload
+
+    use_answer_time_filter = scope.mode == "single_run" and (
+        scope.answer_start_at is not None or scope.answer_end_at is not None
+    )
+    period_run_ids = None if scope.mode == "single_run" else tuple(scope.run_ids)
+    data = list_conversation_questions(
+        db,
+        project_id,
+        run_id=scope.anchor_run_id,
+        run_ids=period_run_ids,
+        platform_codes=platform_codes,
+        start_at=request_start_at if use_answer_time_filter else None,
+        end_at=request_end_at if use_answer_time_filter else None,
+        keyword=keyword,
+        page=page,
+        page_size=page_size,
+    )
+    data["data_scope"] = scope_payload(scope)
+    if scope.anchor_run_id is not None:
+        data["run_id"] = scope.anchor_run_id
+    return data
+
+
 def list_conversation_questions(
     db: Session,
     project_id: int,
     *,
     run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
@@ -510,10 +576,30 @@ def list_conversation_questions(
     page: int = 1,
     page_size: int = 10,
 ) -> dict[str, Any]:
-    """按 prompt 聚合对话记录主表。"""
+    """按 prompt 聚合对话记录主表。
+
+    ``run_ids`` 用于期间 recent questions（Dashboard overview）；未传时保持单 Run。
+    """
     require_active_project(db, project_id)
     platform_codes = _normalize_platform_codes(platform_codes)
-    run = _resolve_run(db, project_id, run_id=run_id)
+
+    if run_ids is not None:
+        # 期间调用方传入的 selected run_ids（可为空）；勿回退到最新单 Run。
+        selected_run_ids = _normalize_run_ids(run_ids=run_ids)
+        if not selected_run_ids:
+            return {
+                "run_id": None,
+                "items": [],
+                "total": 0,
+                "page": page,
+                "page_size": page_size,
+            }
+        anchor_id = run_id if run_id is not None else max(selected_run_ids)
+        run = _resolve_run(db, project_id, run_id=anchor_id)
+    else:
+        run = _resolve_run(db, project_id, run_id=run_id)
+        selected_run_ids = (run.id,) if run is not None else ()
+
     if run is None:
         return {
             "run_id": None,
@@ -527,7 +613,7 @@ def list_conversation_questions(
     total = _count_matching_prompts(
         db,
         prompt_set_id=run.prompt_set_id,
-        run_id=run.id,
+        run_ids=selected_run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
@@ -536,7 +622,7 @@ def list_conversation_questions(
     prompts = _load_matching_prompts_page(
         db,
         prompt_set_id=run.prompt_set_id,
-        run_id=run.id,
+        run_ids=selected_run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
@@ -555,7 +641,7 @@ def list_conversation_questions(
 
     answers = _load_summary_answers(
         db,
-        run_id=run.id,
+        run_ids=selected_run_ids,
         prompt_ids=[prompt.id for prompt in prompts],
         platform_codes=platform_codes,
         start_at=start_at,
@@ -683,6 +769,7 @@ def _serialize_answer_detail(
     prompt: Prompt,
     brand_names: dict[int, str],
     collection_source: str | None,
+    run_no_by_id: dict[int, str],
 ) -> dict[str, Any]:
     metadata = extract_answer_metadata(answer.raw_response_json)
     reasoning = answer.reasoning
@@ -695,8 +782,11 @@ def _serialize_answer_detail(
         if reasoning_content is not None
         else metadata.reasoning_text
     )
+    answer_run_id = answer.task.run_id if answer.task is not None else None
     return {
         "answer_id": answer.id,
+        "run_id": answer_run_id,
+        "run_no": run_no_by_id.get(answer_run_id) if answer_run_id is not None else None,
         "platform_code": answer.platform_code,
         "prompt_id": answer.prompt_id,
         "prompt_text": prompt.prompt_text,
@@ -727,6 +817,7 @@ def list_conversation_question_answers(
     prompt_id: int,
     *,
     run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
@@ -736,7 +827,25 @@ def list_conversation_question_answers(
     """返回指定问题下的各平台回答详情。"""
     require_active_project(db, project_id)
     platform_codes = _normalize_platform_codes(platform_codes)
-    run = _resolve_run(db, project_id, run_id=run_id)
+
+    if run_ids is not None:
+        # 期间调用方传入的 selected run_ids（可为空）；勿回退到最新单 Run。
+        selected_run_ids = _normalize_run_ids(run_ids=run_ids)
+        if not selected_run_ids:
+            return {
+                "run_id": None,
+                "prompt_id": prompt_id,
+                "items": [],
+                "total": 0,
+                "page": page,
+                "page_size": page_size,
+            }
+        anchor_id = run_id if run_id is not None else max(selected_run_ids)
+        run = _resolve_run(db, project_id, run_id=anchor_id)
+    else:
+        run = _resolve_run(db, project_id, run_id=run_id)
+        selected_run_ids = (run.id,) if run is not None else ()
+
     if run is None:
         return {
             "run_id": None,
@@ -759,7 +868,7 @@ def list_conversation_question_answers(
 
     total = _count_prompt_answers(
         db,
-        run_id=run.id,
+        run_ids=selected_run_ids,
         prompt_id=prompt_id,
         platform_codes=platform_codes,
         start_at=start_at,
@@ -767,7 +876,7 @@ def list_conversation_question_answers(
     )
     answers = _load_prompt_answers_page(
         db,
-        run_id=run.id,
+        run_ids=selected_run_ids,
         prompt_id=prompt_id,
         platform_codes=platform_codes,
         start_at=start_at,
@@ -793,12 +902,38 @@ def list_conversation_question_answers(
         )
         brand_names = {brand.id: brand.brand_name for brand in brands}
 
+    answer_run_ids = {
+        answer.task.run_id
+        for answer in answers
+        if answer.task is not None
+    }
+    run_no_by_id: dict[int, str] = {run.id: run.run_no}
+    collection_source_by_run: dict[int, str] = {run.id: run.collection_source}
+    if answer_run_ids:
+        run_rows = list(
+            db.execute(
+                select(
+                    MonitorRun.id,
+                    MonitorRun.run_no,
+                    MonitorRun.collection_source,
+                ).where(MonitorRun.id.in_(tuple(answer_run_ids)))
+            ).all()
+        )
+        run_no_by_id = {row.id: row.run_no for row in run_rows}
+        collection_source_by_run = {
+            row.id: row.collection_source for row in run_rows
+        }
+
     items = [
         _serialize_answer_detail(
             answer,
             prompt=prompt,
             brand_names=brand_names,
-            collection_source=run.collection_source,
+            collection_source=collection_source_by_run.get(
+                answer.task.run_id if answer.task is not None else run.id,
+                run.collection_source,
+            ),
+            run_no_by_id=run_no_by_id,
         )
         for answer in answers
     ]
@@ -840,6 +975,7 @@ def _collect_all_conversation_question_items(
     project_id: int,
     *,
     run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
@@ -854,6 +990,7 @@ def _collect_all_conversation_question_items(
             db,
             project_id,
             run_id=run_id,
+            run_ids=run_ids,
             platform_codes=platform_codes,
             start_at=start_at,
             end_at=end_at,
@@ -878,6 +1015,7 @@ def export_conversation_questions_rows(
     project_id: int,
     *,
     run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
@@ -889,6 +1027,7 @@ def export_conversation_questions_rows(
         db,
         project_id,
         run_id=run_id,
+        run_ids=run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,

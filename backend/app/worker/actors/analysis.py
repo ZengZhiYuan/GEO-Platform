@@ -182,6 +182,33 @@ def _bump_auto_retry(run: MonitorRun) -> None:
     run.result_json = result_json
 
 
+def _maybe_enqueue_analytics_cache_warm(
+    *,
+    project_id: int,
+    trigger_run_id: int,
+    analysis_status: str,
+) -> None:
+    """分析成功后投递 7/30 天预热；投递失败只记 warning，不影响 Run。"""
+    if analysis_status not in {"completed", "partial_success"}:
+        return
+    try:
+        from app.core.config import get_settings
+
+        if not get_settings().ANALYTICS_CACHE_ENABLED:
+            return
+        # 懒导入避免 analysis ↔ analytics_cache Actor 循环依赖
+        from app.worker.actors.analytics_cache import warm_project_analytics
+
+        warm_project_analytics.send(project_id, trigger_run_id)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "analytics cache warm enqueue failed project_id=%s trigger_run_id=%s",
+            project_id,
+            trigger_run_id,
+            exc_info=True,
+        )
+
+
 # 消费分析队列消息，执行 LangGraph 语义分析并更新状态。
 @dramatiq.actor(queue_name="analysis", max_retries=0, time_limit=3600000)
 def analyze_run(run_id: int) -> None:
@@ -212,6 +239,11 @@ def analyze_run(run_id: int) -> None:
             run_id,
             result.get("analysis_status"),
             result.get("skip_reason"),
+        )
+        _maybe_enqueue_analytics_cache_warm(
+            project_id=run.project_id,
+            trigger_run_id=run_id,
+            analysis_status=str(result.get("analysis_status") or ""),
         )
     except Exception as exc:
         db.rollback()

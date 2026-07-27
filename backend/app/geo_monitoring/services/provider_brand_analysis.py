@@ -16,6 +16,7 @@ collection_source=molizhishu 的运行存在结构化排名；其它来源返回
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
@@ -112,9 +113,22 @@ def _select_latest_molizhishu_run(db: Session, project_id: int) -> MonitorRun | 
     ).scalar_one_or_none()
 
 
+def _normalize_run_ids(
+    *,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
+) -> tuple[int, ...]:
+    if run_ids is not None:
+        return tuple(dict.fromkeys(int(value) for value in run_ids))
+    if run_id is not None:
+        return (int(run_id),)
+    return ()
+
+
 def _valid_answer_scope_conditions(
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
@@ -122,7 +136,7 @@ def _valid_answer_scope_conditions(
     """有效回答作用域条件（仅 Answer + QueryTask，不含排名表）。
 
     与 ``analysis.metrics.is_valid_answer`` 同口径：
-    - ``QueryTask.run_id == run_id``
+    - ``QueryTask.run_id`` 限定为单 Run 或 ``run_ids``
     - ``QueryTask.is_deleted is False``
     - ``QueryTask.status == "success"``
     - ``Answer.is_deleted is False``
@@ -133,8 +147,9 @@ def _valid_answer_scope_conditions(
     用于 ``_count_valid_answers`` 分母统计，并被 ``_base_conditions`` 复用到直方图查询，
     保证 observation_count 也只在有效回答上统计。
     """
+    resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
     conditions: list[Any] = [
-        QueryTask.run_id == run_id,
+        QueryTask.run_id.in_(resolved),
         QueryTask.is_deleted.is_(False),
         QueryTask.status == "success",
         Answer.is_deleted.is_(False),
@@ -154,7 +169,8 @@ def _valid_answer_scope_conditions(
 
 def _base_conditions(
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
@@ -168,6 +184,7 @@ def _base_conditions(
     return [
         *_valid_answer_scope_conditions(
             run_id=run_id,
+            run_ids=run_ids,
             platform_codes=platform_codes,
             start_at=start_at,
             end_at=end_at,
@@ -193,7 +210,8 @@ def _quantized_average(rank_sum: int, ranked_count: int) -> Decimal | None:
 def _count_valid_answers(
     db: Session,
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
@@ -211,6 +229,7 @@ def _count_valid_answers(
             .where(
                 *_valid_answer_scope_conditions(
                     run_id=run_id,
+                    run_ids=run_ids,
                     platform_codes=platform_codes,
                     start_at=start_at,
                     end_at=end_at,
@@ -393,10 +412,11 @@ def aggregate_all_observed_brand_rankings(
     db: Session,
     *,
     project_id: int,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
-    start_at: datetime | None,
-    end_at: datetime | None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
     decay_factor: Decimal | None = None,
 ) -> list[ComprehensiveBrandRank]:
     """两类去重直方图聚合全部 Provider 品牌，返回排序后的 ComprehensiveBrandRank 列表。
@@ -410,21 +430,25 @@ def aggregate_all_observed_brand_rankings(
     - ``decay_factor`` 不显式传入时继续使用当前 ``settings.RANK_COMPETITIVENESS_DECAY_FACTOR``，
       保持实时分析与历史回填口径不变；多平台历史趋势重算历史 Run 时由调用方从该 Run
       整体快照 ``metric_json.decay_factor`` 显式传入，避免历史结果随当前配置漂移。
+    - ``run_ids`` 期间路径与单 ``run_id`` wrapper 并存；多 Run 时仍可附带 Answer 时间过滤。
     """
+    resolved_run_ids = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
+    if not resolved_run_ids:
+        return []
     resolved_decay_factor = (
         decay_factor
         if decay_factor is not None
         else settings.RANK_COMPETITIVENESS_DECAY_FACTOR
     )
     base = _base_conditions(
-        run_id=run_id,
+        run_ids=resolved_run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
     )
     valid_answer_count = _count_valid_answers(
         db,
-        run_id=run_id,
+        run_ids=resolved_run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
@@ -441,12 +465,20 @@ def aggregate_all_observed_brand_rankings(
         configured_brands=configured_brands,
         decay_factor=resolved_decay_factor,
     )
+    return _enrich_observed_provider_names(ranked, observed_keys)
 
-    # brand_key / provider_brand_name 富化：Task 1 对配置品牌强制使用 profile.brand_name
-    # 作为 brand_key，并把 provider_brand_name 置 None；但历史 API 输出以排名表
-    # normalized_brand_name 作为 brand_key（与 brand_key 过滤参数一致），且 provider-brand
-    # 榜单的语义就是展示 provider 侧名称。仅对“有观察”的配置品牌覆盖回观察到的归一化名称，
-    # 未观察者保留 Task 1 的 brand_key / provider_brand_name=None。不修改任何数值指标。
+
+def _enrich_observed_provider_names(
+    ranked: list[ComprehensiveBrandRank],
+    observed_keys: dict[int, str],
+) -> list[ComprehensiveBrandRank]:
+    """用排名表观察到的 normalized_brand_name 富化配置品牌的 brand_key / provider_brand_name。
+
+    Task 1 对配置品牌强制使用 profile.brand_name 作为 brand_key，并把 provider_brand_name
+    置 None；历史 API 输出以排名表 normalized_brand_name 作为 brand_key（与 brand_key
+    过滤参数一致），且 provider-brand 榜单语义是展示 provider 侧名称。仅对“有观察”的
+    配置品牌覆盖回观察到的归一化名称；未观察者保留 Task 1 口径。不修改任何数值指标。
+    """
     enriched: list[ComprehensiveBrandRank] = []
     for row in ranked:
         if (
@@ -526,7 +558,9 @@ def _configured_brand_alias_index(
 def aggregate_provider_brand_rankings(
     db: Session,
     *,
-    run_id: int,
+    project_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
@@ -537,15 +571,16 @@ def aggregate_provider_brand_rankings(
 
     复用 aggregate_all_observed_brand_rankings 的全局结果，按 brand_key/keyword 过滤后
     按 plan §Task 2 Step 5 字段映射序列化。TopN 比率以 rank_denominator 为分母。
+    ``run_ids`` 期间路径与单 ``run_id`` wrapper 并存。
     """
-    run = db.get(MonitorRun, run_id)
-    if run is None:
+    resolved_run_ids = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
+    if not resolved_run_ids:
         return []
 
     ranked_rows = aggregate_all_observed_brand_rankings(
         db,
-        project_id=run.project_id,
-        run_id=run_id,
+        project_id=project_id,
+        run_ids=resolved_run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
@@ -558,7 +593,7 @@ def aggregate_provider_brand_rankings(
     alias_index: dict[int, set[str]] | None = None
     if normalized_key:
         alias_base = _base_conditions(
-            run_id=run_id,
+            run_ids=resolved_run_ids,
             platform_codes=platform_codes,
             start_at=start_at,
             end_at=end_at,
@@ -590,11 +625,51 @@ def aggregate_provider_brand_rankings(
     return items
 
 
+def _build_provider_brand_rankings_from_scope(
+    db: Session,
+    project_id: int,
+    scope,
+    *,
+    platform_codes: list[str] | None = None,
+    brand_key: str | None = None,
+    keyword: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+    request_start_at: datetime | None = None,
+    request_end_at: datetime | None = None,
+) -> dict[str, Any]:
+    """模力指数第三方品牌排名页唯一 DB builder（API / 预热 Actor 共用）。"""
+    from app.geo_monitoring.services.analysis_scope import scope_payload
+
+    use_answer_time_filter = scope.mode == "single_run" and (
+        scope.answer_start_at is not None or scope.answer_end_at is not None
+    )
+    period_run_ids = None if scope.mode == "single_run" else tuple(scope.run_ids)
+    data = get_provider_brand_rankings(
+        db,
+        project_id,
+        run_id=scope.anchor_run_id,
+        run_ids=period_run_ids,
+        platform_codes=platform_codes,
+        start_at=request_start_at if use_answer_time_filter else None,
+        end_at=request_end_at if use_answer_time_filter else None,
+        brand_key=brand_key,
+        keyword=keyword,
+        page=page,
+        page_size=page_size,
+    )
+    data["data_scope"] = scope_payload(scope)
+    if scope.anchor_run_id is not None:
+        data["run_id"] = scope.anchor_run_id
+    return data
+
+
 def get_provider_brand_rankings(
     db: Session,
     project_id: int,
     *,
     run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
@@ -605,7 +680,18 @@ def get_provider_brand_rankings(
 ) -> dict[str, Any]:
     require_active_project(db, project_id)
     _validate_time_range(start_at, end_at)
-    run = _resolve_run(db, project_id, run_id=run_id)
+
+    if run_ids is not None:
+        selected_run_ids = _normalize_run_ids(run_ids=run_ids)
+        if selected_run_ids:
+            anchor_id = run_id if run_id is not None else max(selected_run_ids)
+            run = _resolve_run(db, project_id, run_id=anchor_id)
+        else:
+            run = None
+    else:
+        run = _resolve_run(db, project_id, run_id=run_id)
+        selected_run_ids = (run.id,) if run is not None else ()
+
     rank_source = (
         RANK_SOURCE_MOLIZHISHU
         if run is not None and run.collection_source == "molizhishu"
@@ -619,12 +705,13 @@ def get_provider_brand_rankings(
         "page": page,
         "page_size": page_size,
     }
-    if run is None or run.collection_source != "molizhishu":
+    if run is None or run.collection_source != "molizhishu" or not selected_run_ids:
         return empty
 
     items = aggregate_provider_brand_rankings(
         db,
-        run_id=run.id,
+        project_id=project_id,
+        run_ids=selected_run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
@@ -682,6 +769,7 @@ def get_provider_brand_ranking_trends(
     *,
     brand_key: str,
     run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
@@ -690,6 +778,8 @@ def get_provider_brand_ranking_trends(
 
     趋势限定同一 ``prompt_set_version``（以 ``run_id`` 锚定，缺省取最新模力指数运行），
     避免跨版本混合比较；average_rank 取自原始 effective_rank，单次 GROUP BY 查询。
+    调用方可通过 ``run_ids`` 传入 history scope 的 daily-latest 集合；同日旧 Run、
+    不同版本不得进入。
 
     配置品牌别名合并：``brand_key`` 经
     ``_resolve_configured_brand_ids_for_key`` 解析到 1+ 配置 brand_id 时，按
@@ -703,6 +793,27 @@ def get_provider_brand_ranking_trends(
     require_active_project(db, project_id)
     _validate_time_range(start_at, end_at)
     normalized_key = normalize_provider_brand_name(brand_key)
+
+    # 显式空 selection（period run_ids=()）→ 空序列；不得丢掉 IN 过滤扫全版本。
+    if run_ids is not None:
+        scoped_run_ids = _normalize_run_ids(run_ids=run_ids)
+        if not scoped_run_ids:
+            prompt_set_version = None
+            rank_source = RANK_SOURCE_LOCAL
+            if run_id is not None:
+                anchor_run = _resolve_run(db, project_id, run_id=run_id)
+                if anchor_run is not None:
+                    prompt_set_version = anchor_run.prompt_set_version
+                    if anchor_run.collection_source == "molizhishu":
+                        rank_source = RANK_SOURCE_MOLIZHISHU
+            return {
+                "brand_key": normalized_key,
+                "rank_source": rank_source,
+                "prompt_set_version": prompt_set_version,
+                "series": [],
+            }
+    else:
+        scoped_run_ids = _normalize_run_ids(run_id=run_id)
 
     anchor_run = _resolve_run(db, project_id, run_id=run_id)
     if anchor_run is None or anchor_run.collection_source != "molizhishu":
@@ -725,6 +836,8 @@ def get_provider_brand_ranking_trends(
         Answer.is_deleted.is_(False),
         AnswerProviderBrandRanking.is_deleted.is_(False),
     ]
+    if scoped_run_ids:
+        conditions.append(MonitorRun.id.in_(scoped_run_ids))
     if platform_codes:
         conditions.append(Answer.platform_code.in_(platform_codes))
     if start_at is not None:

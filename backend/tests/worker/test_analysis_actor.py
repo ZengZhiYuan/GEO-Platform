@@ -649,3 +649,191 @@ def test_successful_analysis_finalizes_orchestrator_execution(session_factory):
         assert orch.finished_at is not None
         # 保留 begin 认领时的真实开始时间
         assert orch.started_at == begin_started_at
+
+def _enable_analytics_cache_settings(monkeypatch, tmp_path, **overrides):
+    from app.core.config import get_settings
+    from tests.test_config import make_settings
+
+    values = {
+        "REPORT_STORAGE_DIR": str(tmp_path),
+        "ANALYTICS_CACHE_ENABLED": True,
+        "ANALYTICS_CACHE_REDIS_HOST": "cache.example.test",
+        "ANALYTICS_CACHE_REDIS_USERNAME": "cache-user",
+        "ANALYTICS_CACHE_REDIS_PASSWORD": "cache-secret",
+        "AGENT_LLM_BASE_URL": "https://agent.example.test/v1",
+        "AGENT_LLM_API_KEY": "test-agent-key",
+        "AGENT_LLM_MODEL": "agent-model",
+    }
+    values.update(overrides)
+    settings = make_settings(**values)
+    get_settings.cache_clear()
+    monkeypatch.setattr("app.core.config.get_settings", lambda: settings)
+    return settings
+
+
+def test_analyze_run_sends_warm_when_completed_and_cache_enabled(
+    collection_env, session_factory, monkeypatch, tmp_path
+):
+    """completed + ANALYTICS_CACHE_ENABLED → warm_project_analytics.send."""
+    sent: list[tuple[int, int]] = []
+    _enable_analytics_cache_settings(monkeypatch, tmp_path)
+
+    import app.worker.actors.analytics_cache as warm_mod
+
+    monkeypatch.setattr(
+        warm_mod.warm_project_analytics,
+        "send",
+        lambda project_id, trigger_run_id: sent.append((project_id, trigger_run_id)),
+    )
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+
+    analyze_run.fn(seeded["run_id"])
+
+    assert sent == [(seeded["project_id"], seeded["run_id"])]
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == "completed"
+
+
+def test_analyze_run_sends_warm_on_partial_success_when_cache_enabled(
+    session_factory, stub_broker, tmp_path, monkeypatch
+):
+    """partial_success + cache enabled → still enqueue warm."""
+    monkeypatch.setenv("AGENT_LLM_BASE_URL", "")
+    monkeypatch.setenv("AGENT_LLM_API_KEY", "")
+    monkeypatch.setenv("AGENT_LLM_MODEL", "")
+    sent: list[tuple[int, int]] = []
+    _enable_analytics_cache_settings(
+        monkeypatch,
+        tmp_path,
+        AGENT_LLM_BASE_URL="",
+        AGENT_LLM_API_KEY="",
+        AGENT_LLM_MODEL="",
+    )
+
+    import app.worker.actors.analytics_cache as warm_mod
+
+    monkeypatch.setattr(
+        warm_mod.warm_project_analytics,
+        "send",
+        lambda project_id, trigger_run_id: sent.append((project_id, trigger_run_id)),
+    )
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "completed"
+        run.analysis_status = "skipped"
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+
+    assert sent == [(seeded["project_id"], seeded["run_id"])]
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == "partial_success"
+
+
+def test_analyze_run_does_not_send_warm_when_cache_disabled(
+    collection_env, session_factory, monkeypatch, tmp_path
+):
+    sent: list[tuple[int, int]] = []
+    _enable_analytics_cache_settings(
+        monkeypatch, tmp_path, ANALYTICS_CACHE_ENABLED=False
+    )
+    import app.worker.actors.analytics_cache as warm_mod
+
+    monkeypatch.setattr(
+        warm_mod.warm_project_analytics,
+        "send",
+        lambda project_id, trigger_run_id: sent.append((project_id, trigger_run_id)),
+    )
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+
+    analyze_run.fn(seeded["run_id"])
+
+    assert sent == []
+
+
+def test_analyze_run_does_not_send_warm_on_failed_status(
+    session_factory, stub_broker, tmp_path, monkeypatch
+):
+    sent: list[tuple[int, int]] = []
+    _enable_analytics_cache_settings(monkeypatch, tmp_path)
+    import app.worker.actors.analytics_cache as warm_mod
+
+    monkeypatch.setattr(
+        warm_mod.warm_project_analytics,
+        "send",
+        lambda project_id, trigger_run_id: sent.append((project_id, trigger_run_id)),
+    )
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "completed"
+        run.analysis_status = "skipped"
+        db.commit()
+
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis",
+        lambda *_a, **_k: {"analysis_status": "failed"},
+    )
+    analyze_run.fn(seeded["run_id"])
+    assert sent == []
+
+
+def test_analyze_run_does_not_send_warm_on_skipped_status(
+    session_factory, stub_broker, tmp_path, monkeypatch
+):
+    sent: list[tuple[int, int]] = []
+    _enable_analytics_cache_settings(monkeypatch, tmp_path)
+    import app.worker.actors.analytics_cache as warm_mod
+
+    monkeypatch.setattr(
+        warm_mod.warm_project_analytics,
+        "send",
+        lambda project_id, trigger_run_id: sent.append((project_id, trigger_run_id)),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis",
+        lambda *_a, **_k: {
+            "analysis_status": "skipped",
+            "skip_reason": "no_valid_answers",
+        },
+    )
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",), with_valid_answers=False)
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "completed"
+        run.analysis_status = "skipped"
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+    assert sent == []
+
+
+def test_analyze_run_warm_send_failure_does_not_fail_completed_run(
+    collection_env, session_factory, monkeypatch, tmp_path
+):
+    _enable_analytics_cache_settings(monkeypatch, tmp_path)
+    import app.worker.actors.analytics_cache as warm_mod
+
+    def boom_send(project_id: int, trigger_run_id: int):
+        raise RuntimeError("broker unavailable")
+
+    monkeypatch.setattr(warm_mod.warm_project_analytics, "send", boom_send)
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+
+    analyze_run.fn(seeded["run_id"])
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == "completed"

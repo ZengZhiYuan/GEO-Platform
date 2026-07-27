@@ -9,22 +9,33 @@ def read_root_file(name: str) -> str:
     return (ROOT / name).read_text(encoding="utf-8")
 
 
-BACKGROUND_SERVICES = "worker-collection worker-analysis worker-report scheduler"
+CORE_BACKGROUND_SERVICES = (
+    "worker-collection",
+    "worker-analysis",
+    "worker-report",
+    "scheduler",
+)
+BACKGROUND_SERVICES = " ".join(CORE_BACKGROUND_SERVICES)
 
 
 def assert_background_restarts_are_required(jenkinsfile: str, deploy_stage: str) -> None:
+    # 核心 worker/scheduler 必须始终重启，不允许可选跳过。
     for param_name in (
         "RESTART_WORKER_COLLECTION",
         "RESTART_WORKER_ANALYSIS",
         "RESTART_WORKER_REPORT",
         "RESTART_SCHEDULER",
-        "RESTART_BACKGROUND_SERVICES",
     ):
         assert param_name not in jenkinsfile
 
-    assert "restartServices" not in deploy_stage
+    assert "RESTART_WORKER_ANALYTICS_CACHE" in jenkinsfile
+    assert "restartServices" in deploy_stage
+    assert "worker-analytics-cache" in deploy_stage
+    assert "RESTART_BACKGROUND_SERVICES" in deploy_stage
     assert "check_no_running_geo_tasks" in deploy_stage
-    assert f"docker compose stop {BACKGROUND_SERVICES}" in deploy_stage
+    assert "docker compose stop $RESTART_BACKGROUND_SERVICES" in deploy_stage
+    for service in CORE_BACKGROUND_SERVICES:
+        assert service in deploy_stage
 
 
 def assert_running_task_guard_queries_active_work(deploy_stage: str) -> None:
@@ -61,12 +72,13 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
         "worker-collection:",
         "worker-analysis:",
         "worker-report:",
+        "worker-analytics-cache:",
         "scheduler:",
     ):
         assert service_name in compose
 
     assert "  worker:" not in compose
-    assert compose.count("image: geo-platform-backend") == 5
+    assert compose.count("image: geo-platform-backend") == 6
     assert "postgres:" not in compose
     assert "redis:" not in compose
     assert "env_file:" in compose
@@ -76,15 +88,19 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "dramatiq app.worker.actors.collection" in compose
     assert "dramatiq app.worker.actors.analysis" in compose
     assert "dramatiq app.worker.actors.report" in compose
+    assert "dramatiq app.worker.actors.analytics_cache" in compose
     assert "-Q collection" in compose
     assert "-Q analysis" in compose
     assert "-Q report" in compose
+    assert "-Q analytics_cache" in compose
     assert "${COLLECTION_WORKER_PROCESSES:-4}" in compose
     assert "${COLLECTION_WORKER_THREADS:-2}" in compose
     assert "${ANALYSIS_WORKER_PROCESSES:-1}" in compose
     assert "${ANALYSIS_WORKER_THREADS:-1}" in compose
     assert "${REPORT_WORKER_PROCESSES:-1}" in compose
     assert "${REPORT_WORKER_THREADS:-1}" in compose
+    assert "${ANALYTICS_CACHE_WORKER_PROCESSES:-1}" in compose
+    assert "${ANALYTICS_CACHE_WORKER_THREADS:-1}" in compose
     assert "python -m app.scheduler.main" in compose
     assert "REPORT_STORAGE_DIR=/app/backend/data/reports" in compose
     assert "reports_data:/app/backend/data/reports" in compose
@@ -98,6 +114,7 @@ def test_compose_enables_init_reaper_for_backend_services():
         "worker-collection",
         "worker-analysis",
         "worker-report",
+        "worker-analytics-cache",
         "scheduler",
     ):
         pattern = rf"(?ms)^  {service_name}:\n(?:(?!^  [a-zA-Z0-9_-]+:).)*?^    init: true$"
@@ -275,10 +292,10 @@ def test_jenkins_worker_and_scheduler_restarts_are_guarded_and_required():
 
     assert_background_restarts_are_required(jenkinsfile, deploy_stage)
     assert_running_task_guard_queries_active_work(deploy_stage)
-    assert f"docker compose up -d --no-build {BACKGROUND_SERVICES}" in deploy_stage
+    assert "docker compose up -d --no-build $RESTART_BACKGROUND_SERVICES" in deploy_stage
     assert "docker compose up -d --no-build api" in deploy_stage
     assert deploy_stage.index("check_no_running_geo_tasks") < deploy_stage.index(
-        f"docker compose stop {BACKGROUND_SERVICES}"
+        "docker compose stop $RESTART_BACKGROUND_SERVICES"
     )
 
 
@@ -336,8 +353,7 @@ def test_prod_jenkins_worker_and_scheduler_restarts_are_guarded_and_required():
     assert_background_restarts_are_required(jenkinsfile, deploy_stage)
     assert_running_task_guard_queries_active_work(deploy_stage)
     assert (
-        "docker compose up -d --no-build --pull never worker-collection "
-        "worker-analysis worker-report scheduler"
+        "docker compose up -d --no-build --pull never $RESTART_BACKGROUND_SERVICES"
         in deploy_stage
     )
     assert "docker compose up -d --no-build --pull never api" in deploy_stage
@@ -348,12 +364,14 @@ def test_prod_jenkins_preserves_release_order_after_docker_load():
 
     load_image = jenkinsfile.index('gzip -dc "$REMOTE_PACKAGE" | docker load')
     check_running = jenkinsfile.index("check_no_running_geo_tasks")
-    stop_workers = jenkinsfile.index(f"docker compose stop {BACKGROUND_SERVICES}")
+    stop_workers = jenkinsfile.index(
+        "docker compose stop $RESTART_BACKGROUND_SERVICES"
+    )
     migrate = jenkinsfile.index(
         "docker compose run --rm -T api python -m alembic -c backend/alembic.ini upgrade head"
     )
     start_workers = jenkinsfile.index(
-        f"docker compose up -d --no-build --pull never {BACKGROUND_SERVICES}"
+        "docker compose up -d --no-build --pull never $RESTART_BACKGROUND_SERVICES"
     )
     start_api = jenkinsfile.index(
         "docker compose up -d --no-build --pull never api"
