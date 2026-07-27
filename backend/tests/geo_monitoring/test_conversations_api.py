@@ -459,6 +459,7 @@ def test_conversation_questions_lists_all_runs_and_supports_filters(
     assert all_body["code"] == 0
     all_data = all_body["data"]
     assert all_data["run_id"] is None
+    assert all_data.get("data_scope") is None
     assert all_data["total"] == 2
     assert [item["run_id"] for item in all_data["items"]] == [
         newer_run_id,
@@ -512,6 +513,7 @@ def test_conversation_questions_lists_all_runs_and_supports_filters(
         f"{prompt_id}/answers"
     ).json()["data"]
     assert answers_all["run_id"] is None
+    assert answers_all.get("data_scope") is None
     assert answers_all["total"] == 2
     assert {item["run_id"] for item in answers_all["items"]} == {
         newer_run_id,
