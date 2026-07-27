@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Path, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.response import paginate, success
+from app.core.response import success
 from app.geo_monitoring.services.dashboard import (
     build_dashboard_overview,
     build_project_dashboard,
@@ -97,9 +97,5 @@ def list_project_trends(
         page=page,
         page_size=page_size,
     )
-    return paginate(
-        data["items"],
-        total=data["total"],
-        page=data["page"],
-        page_size=data["page_size"],
-    )
+    # 保留 items/total/page/page_size，并附带 data_scope；不改全局 paginate helper。
+    return success(data)

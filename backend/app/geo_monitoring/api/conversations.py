@@ -17,9 +17,33 @@ from app.geo_monitoring.schemas import (
 )
 from app.geo_monitoring.services import conversations as conversations_service
 from app.geo_monitoring.services import evaluation_tags as evaluation_tags_service
+from app.geo_monitoring.services.analysis_scope import resolve_metric_scope, scope_payload
+from app.geo_monitoring.services.analytics_cache import cache_aside_get_or_build
 from app.geo_monitoring.services.exports import csv_file_response, xlsx_file_response
+from app.geo_monitoring.services.projects import require_active_project
 
 router = APIRouter()
+
+
+def _scope_query_kwargs(
+    scope,
+    *,
+    start_at: datetime | None,
+    end_at: datetime | None,
+) -> dict:
+    """daily_latest / latest_run 按 run_ids；single_run 才应用 Answer 时间窗。"""
+    use_answer_time_filter = scope.mode == "single_run" and (
+        scope.answer_start_at is not None or scope.answer_end_at is not None
+    )
+    period_run_ids = None if scope.mode == "single_run" else tuple(scope.run_ids)
+    return {
+        "run_id": scope.anchor_run_id,
+        "run_ids": period_run_ids,
+        # 与竞品 API 一致：透传请求原始时间，避免归一化后与 Answer.collected_at 错位
+        "start_at": start_at if use_answer_time_filter else None,
+        "end_at": end_at if use_answer_time_filter else None,
+        "selection_fingerprint": scope.selection_fingerprint,
+    }
 
 
 @router.get(
@@ -39,16 +63,42 @@ def list_conversation_questions(
     page_size: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> dict:
-    data = conversations_service.list_conversation_questions(
+    project = require_active_project(db, project_id)
+    scope = resolve_metric_scope(
         db,
         project_id,
         run_id=run_id,
-        platform_codes=platform_codes if platform_codes is not None else platformCodes,
         start_at=start_at,
         end_at=end_at,
-        keyword=keyword,
-        page=page,
-        page_size=page_size,
+    )
+    resolved_platforms = (
+        platform_codes if platform_codes is not None else platformCodes
+    )
+    params: dict = {"page": page, "page_size": page_size}
+    if keyword or resolved_platforms:
+        params = {
+            "page": page,
+            "page_size": page_size,
+            "keyword": keyword or "",
+            "platform_codes": sorted(resolved_platforms or []),
+        }
+    data = cache_aside_get_or_build(
+        db,
+        project=project,
+        scope=scope,
+        endpoint="conversation_questions",
+        params=params,
+        builder=lambda: conversations_service._build_conversation_questions_from_scope(
+            db,
+            project_id,
+            scope,
+            platform_codes=resolved_platforms,
+            keyword=keyword,
+            page=page,
+            page_size=page_size,
+            request_start_at=start_at,
+            request_end_at=end_at,
+        ),
     )
     return success(data)
 
@@ -69,17 +119,29 @@ def list_conversation_question_answers(
     page_size: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db),
 ) -> dict:
+    scope = resolve_metric_scope(
+        db,
+        project_id,
+        run_id=run_id,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    scope_kwargs = _scope_query_kwargs(scope, start_at=start_at, end_at=end_at)
     data = conversations_service.list_conversation_question_answers(
         db,
         project_id,
         prompt_id,
-        run_id=run_id,
+        run_id=scope_kwargs["run_id"],
+        run_ids=scope_kwargs["run_ids"],
         platform_codes=platform_codes if platform_codes is not None else platformCodes,
-        start_at=start_at,
-        end_at=end_at,
+        start_at=scope_kwargs["start_at"],
+        end_at=scope_kwargs["end_at"],
         page=page,
         page_size=page_size,
     )
+    data["data_scope"] = scope_payload(scope)
+    if scope.anchor_run_id is not None:
+        data["run_id"] = scope.anchor_run_id
     return success(data)
 
 
@@ -103,17 +165,30 @@ def list_evaluation_tags(
     ),
     db: Session = Depends(get_db),
 ) -> dict:
+    scope = resolve_metric_scope(
+        db,
+        project_id,
+        run_id=run_id,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    scope_kwargs = _scope_query_kwargs(scope, start_at=start_at, end_at=end_at)
     data = evaluation_tags_service.cluster_evaluation_tags(
         db,
         project_id,
         prompt_id,
-        run_id=run_id,
+        run_id=scope_kwargs["run_id"],
+        run_ids=scope_kwargs["run_ids"],
         platform_codes=platform_codes if platform_codes is not None else platformCodes,
-        start_at=start_at,
-        end_at=end_at,
+        start_at=scope_kwargs["start_at"],
+        end_at=scope_kwargs["end_at"],
+        selection_fingerprint=scope_kwargs["selection_fingerprint"],
         limit=limit,
         cluster_method=cluster_method,
     )
+    data["data_scope"] = scope_payload(scope)
+    if scope.anchor_run_id is not None:
+        data["run_id"] = scope.anchor_run_id
     return success(data)
 
 
@@ -135,15 +210,25 @@ def export_conversation_questions(
     ),
     db: Session = Depends(get_db),
 ):
-    headers, rows = conversations_service.export_conversation_questions_rows(
+    scope = resolve_metric_scope(
         db,
         project_id,
         run_id=run_id,
-        platform_codes=platform_codes if platform_codes is not None else platformCodes,
         start_at=start_at,
         end_at=end_at,
+    )
+    scope_kwargs = _scope_query_kwargs(scope, start_at=start_at, end_at=end_at)
+    headers, rows = conversations_service.export_conversation_questions_rows(
+        db,
+        project_id,
+        run_id=scope_kwargs["run_id"],
+        run_ids=scope_kwargs["run_ids"],
+        platform_codes=platform_codes if platform_codes is not None else platformCodes,
+        start_at=scope_kwargs["start_at"],
+        end_at=scope_kwargs["end_at"],
         keyword=keyword,
     )
+    # 文件流不加 JSON data_scope envelope；口径与列表相同 scope。
     if format == "xlsx":
         return xlsx_file_response(
             filename=f"conversation-questions-{project_id}.xlsx",

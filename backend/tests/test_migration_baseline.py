@@ -60,6 +60,9 @@ SOURCE_TYPE_ENUM_ADJUSTMENT_NAME = (
 ANSWER_CITATION_IS_CITATION_NAME = (
     "20260720_0024-geo_monitoring_0024_answer_citation_is_citation.py"
 )
+PERIOD_RUN_LOOKUP_INDEX_NAME = (
+    "20260723_0025-geo_monitoring_0025_period_run_lookup_index.py"
+)
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -85,6 +88,7 @@ EXPECTED_MIGRATIONS = [
     DOMAIN_SOURCE_TYPE_CACHE_NAME,
     SOURCE_TYPE_ENUM_ADJUSTMENT_NAME,
     ANSWER_CITATION_IS_CITATION_NAME,
+    PERIOD_RUN_LOOKUP_INDEX_NAME,
 ]
 
 
@@ -176,3 +180,30 @@ def test_timestamp_without_tz_migration_converts_existing_columns():
     assert 'down_revision = "geo_monitoring_0014"' in migration
     assert "alter_timestamptz_to_timestamp_sql" in migration
     assert "list_timestamptz_columns" in migration
+
+
+def test_period_run_lookup_index_migration_creates_partial_desc_index():
+    migration = (VERSIONS_DIR / PERIOD_RUN_LOOKUP_INDEX_NAME).read_text(encoding="utf-8")
+
+    assert 'revision = "geo_monitoring_0025"' in migration
+    assert 'down_revision = "geo_monitoring_0024"' in migration
+    assert '"ix_geo_monitor_run_period_selection"' in migration
+    assert '"geo_monitor_run"' in migration
+    assert '"project_id"' in migration
+    assert '"completed_at"' in migration
+    assert '"id"' in migration
+    assert "postgresql_ops" in migration
+    assert '"completed_at": "DESC"' in migration
+    assert '"id": "DESC"' in migration
+    assert "postgresql_where" in migration
+    assert "is_deleted = false" in migration
+    assert "completed_at IS NOT NULL" in migration
+    assert "analysis_status IN ('completed', 'partial_success')" in migration
+    assert "sqlite_where" in migration
+    assert "is_deleted = 0" in migration
+    assert 'op.create_index(' in migration
+    assert (
+        'op.drop_index(\n        "ix_geo_monitor_run_period_selection",'
+        in migration
+        or 'op.drop_index("ix_geo_monitor_run_period_selection"' in migration
+    )

@@ -602,6 +602,7 @@ class EvaluationTagsOut(BaseModel):
     answer_count: int
     items: list[EvaluationTagItemOut] = Field(default_factory=list)
     total: int
+    data_scope: Any | None = None
 
 
 class AiBrandWordsGenerateIn(BaseModel):
@@ -1391,12 +1392,25 @@ class ConversationQuestionRead(BaseModel):
     platform_metrics: list[ConversationPlatformMetricsRead] = Field(default_factory=list)
 
 
+class AnalysisDataScopeRead(BaseModel):
+    mode: Literal["single_run", "latest_run", "daily_latest"]
+    anchor_run_id: int | None = None
+    run_ids: list[int] = Field(default_factory=list)
+    run_count: int = 0
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+    timezone: str
+    prompt_set_version: str | None = None
+    collection_source: str | None = None
+
+
 class ConversationQuestionsOut(BaseModel):
     run_id: int | None = None
     items: list[ConversationQuestionRead] = Field(default_factory=list)
     total: int
     page: int
     page_size: int
+    data_scope: AnalysisDataScopeRead | None = None
 
 
 class ConversationAnswerBrandResultRead(BaseModel):
@@ -1418,6 +1432,8 @@ class ConversationAnswerBrandResultRead(BaseModel):
 
 class ConversationAnswerRead(BaseModel):
     answer_id: int
+    run_id: int | None = None
+    run_no: str | None = None
     platform_code: str
     prompt_id: int
     prompt_text: str
@@ -1481,6 +1497,7 @@ class SourceAnalysisOut(BaseModel):
     type_distribution: list[SourceAnalysisTypeDistributionRead] = Field(default_factory=list)
     platform_columns: list[SourceAnalysisPlatformColumnRead] = Field(default_factory=list)
     sites: PaginatedResponse[SourceAnalysisSiteRead]
+    data_scope: AnalysisDataScopeRead | None = None
 
 
 class SourceUrlPlatformColumnRead(BaseModel):
@@ -1507,11 +1524,12 @@ class SourceUrlPageRead(BaseModel):
 
 
 class SourceUrlAnalysisRead(BaseModel):
-    run_id: int
+    run_id: int | None = None
     domain: str
     has_citation_data: bool
     platform_columns: list[SourceUrlPlatformColumnRead] = Field(default_factory=list)
     urls: SourceUrlPageRead
+    data_scope: AnalysisDataScopeRead | None = None
 
 
 class CompetitorAnalysisTargetBrandRead(BaseModel):
@@ -1575,6 +1593,7 @@ class GlobalBrandRankingPageRead(BaseModel):
     page_size: int = 20
     cohort_size: int = 0
     ranking_scope: Literal["all_observed", "configured"] = "configured"
+    data_scope: AnalysisDataScopeRead | None = None
 
 
 class CompetitorAnalysisOut(BaseModel):
@@ -1585,6 +1604,7 @@ class CompetitorAnalysisOut(BaseModel):
     has_analysis_data: bool
     kpis: CompetitorAnalysisKpiRead
     boards: CompetitorAnalysisBoardsRead
+    data_scope: AnalysisDataScopeRead | None = None
 
 
 class DashboardOverviewKpiRead(BaseModel):
@@ -1634,6 +1654,7 @@ class DashboardOverviewOut(BaseModel):
     competitor_preview: DashboardOverviewCompetitorPreviewRead
     source_preview: DashboardOverviewSourcePreviewRead
     recent_questions: DashboardOverviewRecentQuestionsRead
+    data_scope: AnalysisDataScopeRead | None = None
 
 
 class ProjectDraftCreate(BaseModel):
