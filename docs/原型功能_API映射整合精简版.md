@@ -461,7 +461,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 1. `GET /projects/{project_id}/conversation-questions`
 2. `GET /platform-endpoints?enabled=true`，用于表格平台列展示。
 
-主表以 AI 问题为一行，不再使用答案粒度的 `/runs/{run_id}/answers` 拼装。
+主表以 AI 问题为一行，不再使用答案粒度的 `/runs/{run_id}/answers` 拼装。默认（不传 `run_id` 与时间范围）展示全部历史问题行（一行 = `run_id × prompt_id`，跨项目全部历史 Run，顶层 `run_id=null`，不附 `data_scope`）。
 
 ### 8.2 搜索、筛选、分页、导出
 
@@ -469,12 +469,14 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 | --- | --- |
 | 按问题搜索 | `GET /conversation-questions?keyword={keyword}&page=1` |
 | 平台端筛选 | `GET /conversation-questions?platform_codes=...` |
-| 时间范围筛选 | `GET /conversation-questions?start_at=...&end_at=...`（传入后按项目本地自然日选每日最新可用 Run，`data_scope` 描述命中集合） |
+| 时间范围筛选 | `GET /conversation-questions?start_at=...&end_at=...`（切换为期间 `daily_latest` 汇总，与 Dashboard / 其他分析页一致；不是「全历史上按 Answer 时间再筛一遍」，`data_scope` 描述命中集合） |
 | 分页 | `GET /conversation-questions?page={page}&page_size={page_size}` |
 | 导出当前结果 | `GET /conversation-questions/export?format=csv|xlsx`，带上当前筛选条件（与主表同 scope，导出同范围数据） |
 | 刷新 | 重新请求 `GET /conversation-questions` |
 
 导出默认 CSV；如原型按钮写 Excel，可传 `format=xlsx`，后端返回带表头样式、冻结首行和自动筛选的 XLSX。
+
+> 默认（无 `run_id`、无时间）为全历史：`platform_codes` / `keyword` 在全项目历史回答上筛选；选择时间范围后切换为期间 `daily_latest`，筛选改在 scope 选定 Run 集合上进行。查看回答用主表 / 回答行的 `items[].run_id`；高频评价标签接口默认不走全历史，请显式带 `run_id`。
 
 ### 8.3 展开问题行
 
@@ -509,6 +511,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 - 品牌识别结果；`brand_results[]` 额外包含回答内排名 `rank`、排名来源 `rank_source`、来源细节 `rank_source_detail` 和模力指数冲突标记 `rank_conflict`。
 - 深度思考：会话答案列表返回展示文本 `reasoning_text` 与摘要 `reasoning_summary`；完整 `reasoning_content` 不在列表接口返回。
 - 安全提取的 `search_keywords`。
+- 全历史口径下回答详情顶层 `run_id=null`，明细 `items[]` 通过 `run_id` / `run_no` 标识所属运行；同一问题跨 Run 的回答会出现多个 `run_id`。
 
 > 会话答案列表接口返回 `reasoning_summary` 但**不返回**完整 `reasoning_content`，避免响应膨胀；如需查看完整推理，进入回答详情。
 
@@ -520,7 +523,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 | 查看引用来源 | 使用详情接口返回的 `citations[]`（含 `site_name` / `icon_url` / `source_type_name` / `is_citation`）；`is_citation=true` 展示为正文引用，`false` 可展示为参考资料 |
 | 查看提及品牌 | 使用详情接口返回的 `brand_results[]` |
 | 查看深度思考 / 搜索关键词 | 使用详情接口返回的 `reasoning_summary` / `reasoning_text`、`search_keywords`；完整推理内容需调用答案详情 `GET /answers/{answer_id}` |
-| 查看高频评价标签 | `GET /conversation-questions/{prompt_id}/evaluation-tags` |
+| 查看高频评价标签 | `GET /conversation-questions/{prompt_id}/evaluation-tags`，请显式带 `run_id`（取主表 / 回答行的 `items[].run_id`；该接口默认不走全历史） |
 | 打开引用原文 | 前端打开 `citations[].url`，后端不代理外链 |
 
 ## 9. 原型页 6：信源引用分析

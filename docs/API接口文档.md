@@ -3544,7 +3544,17 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
 
 ## 16. AI 对话记录
 
-本页接口按 metric scope 选 Run（见 §2.14）：显式 `run_id` 固定单 Run；不传时间筛选取最新单 Run；传入任意时间边界则按项目本地自然日选每日最新可用 Run（daily-latest）。主表、详情、评价标签与导出共用同一 scope，`data_scope` 描述实际命中 Run 集合；持久化与原始事实皆不可恢复时返回 `40930` 并记录缺失 `run_id`。
+本页主表、回答详情与导出（`conversation-questions`、`.../answers`、`.../export`）按以下分流选 Run，三接口共用同一 scope：
+
+| 条件 | 口径 | 顶层 `run_id` | `data_scope` |
+| --- | --- | --- | --- |
+| 无 `run_id` 且无 `start_at`/`end_at` | **全历史**：一行 = `(run_id × prompt_id)`，跨项目全部历史 Run | `null` | 不附（`null`） |
+| 无 `run_id` 但有时间范围 | **`daily_latest` 期间**：按 prompt 跨所选 Run 汇总（见 §2.14） | anchor Run | 附 |
+| 传 `run_id` | **单 Run**；有时间则按 `Answer.collected_at` 裁剪 | 该 Run | 附，`mode=single_run` |
+
+全历史路径在**全项目历史回答**上做平台 / 关键词筛选；期间 / 单 Run 路径在 scope 选定的 Run 集合上筛选。持久化与原始事实皆不可恢复时返回 `40930` 并记录缺失 `run_id`。
+
+> 高频评价标签 `.../evaluation-tags` **不**走全历史默认：无 `run_id` 无时间取最新单 Run（`latest_run`），有时间取 `daily_latest`；展开历史行调用时请带上主表 / 回答行的 `items[].run_id`。
 
 ### 16.1 按 AI 问题聚合对话记录主表
 
@@ -3558,9 +3568,9 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `run_id` | integer | 否 | 指定运行 ID；不传时按时间筛选选择 Run（同 `dashboard/overview`，见 §2.14） |
-| `platform_codes` | string[] | 否 | 平台端编码，可重复 query；仅过滤展示与指标分母 |
-| `start_at` / `end_at` | datetime | 否 | 时间筛选（ISO8601）；不传取最新单 Run，传入任意边界则按项目本地自然日选每日最新可用 Run（daily-latest） |
+| `run_id` | integer | 否 | 指定运行 ID；不传且无时间筛选时为**全历史**（见本章开头分流表），有时间则按 §2.14 选 Run |
+| `platform_codes` | string[] | 否 | 平台端编码，可重复 query；仅过滤展示与指标分母；全历史路径在全项目历史回答上过滤，期间 / 单 Run 路径在 scope 选定 Run 集合上过滤 |
+| `start_at` / `end_at` | datetime | 否 | 时间筛选（ISO8601）；与 `run_id` 均不传时为全历史，传入任意边界则按项目本地自然日选每日最新可用 Run（daily-latest，见 §2.14） |
 | `keyword` | string | 否 | 问题文本关键词（子串匹配，忽略大小写） |
 | `page` | integer | 否 | 默认 1 |
 | `page_size` | integer | 否 | 默认 10，1–100 |
@@ -3569,18 +3579,18 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `run_id` | integer/null | 实际使用的运行 ID |
+| `run_id` | integer/null | 实际使用的运行 ID；全历史为 `null`，期间为 anchor Run，单 Run 为该 Run |
 | `items` | array | 按 `prompt_id` 聚合的问题行 |
 | `total` | integer | 问题总数 |
 | `page` / `page_size` | integer | 分页 |
-| `data_scope` | object | 数据范围与 Run 选择，见 §2.14 |
+| `data_scope` | object/null | 数据范围与 Run 选择，见 §2.14；全历史不附（`null`） |
 
 **`items[]` 字段：**
 
 | 字段 | 说明 |
 | --- | --- |
 | `prompt_id` / `prompt_text` / `prompt_type` | 问题标识与文本 |
-| `run_id` | 运行 ID |
+| `run_id` | 行所属运行 ID（全历史为真实 Run；期间汇总行为 anchor Run） |
 | `contains_brand` | boolean。是否为品牌导向问题（来自 Run 的 `QueryTask.request_json.contains_brand` 快照聚合并校验跨平台一致性；同一 Prompt 多平台快照不一致时返回 `422`，`code=42200`）。`true` 表示该问题在采集时显式包含目标品牌名/启用别名，其下方自然指标统一为 `null` |
 | `conversation_at` | 对话时间：当前问题下各平台答案中最新的 `collected_at`（ISO8601；无答案为 `null`） |
 | `valid_answer_count` | 有效答案数（任务成功且文本非空） |
@@ -3601,6 +3611,8 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
 
 `platform_metrics[]` 元素字段：`platform_code`、`valid_answer_count`、`visibility_rate`、`mention_count`、`brand_mention_total_count`、`average_rank`、`top1_rate`、`top3_rate`、`top10_rate`、`share_of_voice`、`positive_rate`、`neutral_rate`、`negative_rate`、`sentiment`；其中 `sentiment` 字段结构同上。
 
+**排序：** 全历史按 `conversation_at` 倒序，再 `run_id` 倒序、`prompt_id` 升序；期间 / 单 Run 沿用各 scope 内排序。
+
 **调用示例：**
 
 ```bash
@@ -3619,23 +3631,25 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 | **请求方式** | `GET` |
 | **接口路径** | `/api/geo-monitoring/projects/{project_id}/conversation-questions/{prompt_id}/answers` |
 
-**Query 入参：** 同 16.1 的 `run_id`、`platform_codes`、`start_at`、`end_at`，以及 `page`（默认 1）、`page_size`（默认 50，1–200）。
+**Query 入参：** `run_id`、`platform_codes`、`start_at`、`end_at` 同 16.1 分流口径（无 `run_id` 无时间为全历史），以及 `page`（默认 1）、`page_size`（默认 50，1–200）。
 
-**出参 `data` 字段：**
+**出参 `data` 字段（`ConversationAnswersOut`，含可选 `data_scope`）：**
 
 | 字段 | 说明 |
 | --- | --- |
-| `run_id` | 运行 ID |
+| `run_id` | 运行 ID；全历史为 `null`，期间为 anchor Run，单 Run 为该 Run |
 | `prompt_id` | 问题 ID |
 | `contains_brand` | boolean。是否为品牌导向问题（来自 Run 的 `QueryTask.request_json.contains_brand` 快照聚合并校验跨平台一致性；同一 Prompt 多平台快照不一致时返回 `422`，`code=42200`）。`true` 时该问题下的自然品牌指标应按 null 语义展示 |
 | `items` | 各平台答案详情 |
 | `total` / `page` / `page_size` | 分页 |
+| `data_scope` | object/null；数据范围与 Run 选择，见 §2.14；全历史不附（`null`） |
 
 **`items[]` 字段：**
 
 | 字段 | 说明 |
 | --- | --- |
 | `answer_id` / `platform_code` | 答案与平台 |
+| `run_id` / `run_no` | 答案所属运行 ID 与编号 |
 | `prompt_text` / `prompt_type` | 问题文本与类型 |
 | `raw_text` / `normalized_text` | 回答正文 |
 | `collected_at` | 采集时间 ISO8601 |
@@ -3672,9 +3686,9 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `run_id` | integer | 否 | 指定运行 ID；不传则与 16.1 一致 |
+| `run_id` | integer | 否 | 指定运行 ID；不传且无时间取最新单 Run（`latest_run`），有时间取 `daily_latest`；**不走全历史默认**（见本章开头） |
 | `platform_codes` | string[] | 否 | 平台端编码 |
-| `start_at` / `end_at` | datetime | 否 | 过滤答案采集时间 |
+| `start_at` / `end_at` | datetime | 否 | 时间筛选；传入后按 §2.14 选 Run（`daily_latest`） |
 | `limit` | integer | 否 | 返回标签数上限，默认 10，1–50 |
 | `cluster_method` | string | 否 | 聚类策略，默认 `auto`：`rule` / `llm` / `auto` |
 
@@ -3728,7 +3742,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 | **请求方式** | `GET` |
 | **接口路径** | `/api/geo-monitoring/projects/{project_id}/conversation-questions/export` |
 
-**Query 入参：** 与 16.1 一致（`run_id`、`platform_codes`、`start_at`、`end_at`、`keyword`），不含分页；另支持 `format=csv|xlsx`，默认 `csv`。
+**Query 入参：** 与 16.1 同一分流口径（`run_id`、`platform_codes`、`start_at`、`end_at`、`keyword`；无 `run_id` 无时间为全历史），不含分页；另支持 `format=csv|xlsx`，默认 `csv`。文件流响应不带 JSON `data_scope` envelope，Run 范围与主表一致。
 
 **响应：**
 
