@@ -73,14 +73,11 @@ def list_conversation_questions(
     )
     # 无 run_id、无时间：全历史（不走 latest_run scope）
     if run_id is None and start_at is None and end_at is None:
-        data = conversations_service.list_conversation_questions(
+        data = conversations_service._build_conversation_questions_from_scope(
             db,
             project_id,
-            run_id=None,
-            run_ids=None,
+            None,
             platform_codes=resolved_platforms,
-            start_at=None,
-            end_at=None,
             keyword=keyword,
             page=page,
             page_size=page_size,

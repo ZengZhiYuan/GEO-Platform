@@ -526,6 +526,7 @@ def load_run_context(db: Session, run_id: int) -> dict[str, Any]:
     brand_names = {brand.id: brand.brand_name for brand in brands}
 
     # 加载本次运行下成功任务的答案及关联数据
+    # Task 5：必须 selectinload(Answer.task) 以读取 request_json.contains_brand 快照
     answers = list(
         db.execute(
             select(Answer)
@@ -534,6 +535,7 @@ def load_run_context(db: Session, run_id: int) -> dict[str, Any]:
                 selectinload(Answer.citations),
                 selectinload(Answer.brand_results),
                 selectinload(Answer.provider_brand_rankings),
+                selectinload(Answer.task),
             )
             .where(
                 QueryTask.run_id == run_id,

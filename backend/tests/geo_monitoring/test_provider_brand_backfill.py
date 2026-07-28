@@ -88,6 +88,7 @@ def _seed_molizhishu_answer(
         idempotency_key=run_no,
         status="success",
         provider_result_json=provider_result_json,
+        request_json={"contains_brand": False},  # Task 5：严格快照
     )
     db.add(task)
     db.flush()

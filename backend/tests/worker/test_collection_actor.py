@@ -344,6 +344,7 @@ def _seed_collection_graph(db: Session) -> dict:
         idempotency_key="collect-task-1",
         status="pending",
         max_attempts=3,
+        request_json={"contains_brand": False},  # Task 5：严格快照
     )
     db.add(task)
     db.commit()

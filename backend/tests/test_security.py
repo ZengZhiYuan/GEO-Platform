@@ -466,6 +466,7 @@ def test_provider_brand_rankings_isolated_by_tenant(
             idempotency_key="RUN-TENANT-A",
             status="success",
             tenant_id=100,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()

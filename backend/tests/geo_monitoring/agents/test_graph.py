@@ -144,6 +144,7 @@ def _seed_run(
     platforms: tuple[str, ...] = ("qwen", "deepseek"),
     with_valid_answers: bool = True,
     empty_answer_text: bool = False,
+    contains_brand: bool = False,
 ) -> dict[str, Any]:
     project = MonitorProject(
         project_name="分析测试",
@@ -220,6 +221,8 @@ def _seed_run(
             platform_code=platform_code,
             idempotency_key=f"analysis-{run.id}-{platform_code}",
             status=task_status,
+            # 强制写合法 contains_brand 快照（Task 5：分析侧严格读取）
+            request_json={"contains_brand": contains_brand},
             completed_at=now if with_valid_answers else None,
             finished_at=now if with_valid_answers else None,
         )
@@ -634,6 +637,8 @@ def _seed_molizhishu_run(
             platform_code=platform_code,
             idempotency_key=f"snapshot-{run.id}-{platform_code}",
             status="success",
+            # 强制写合法 contains_brand 快照（Task 5：分析侧严格读取）
+            request_json={"contains_brand": False},
             completed_at=now,
             finished_at=now,
         )

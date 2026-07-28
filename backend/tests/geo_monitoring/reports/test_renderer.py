@@ -131,3 +131,130 @@ def test_render_html_sanitizes_raw_answer_xss(session_factory, xss_analyzed_run)
     assert "核心问题点" in html
     assert "平台品牌得分" in html
     assert "优化建议" in html
+
+
+# ---- Task 10：报告简介样本池说明 + 空模块语义 -------------------------------
+
+
+def test_build_report_context_exposes_organic_and_excluded_counts(
+    session_factory, analyzed_run
+):
+    """context.run 应暴露三个计数：全部有效 + 自然样本 + 排除品牌导向。
+
+    计数从 summary_json["metrics"] 池化得到，不依赖 Run.valid_answer_count。
+    """
+    with session_factory() as db:
+        context = build_report_context(db, analyzed_run["run_id"])
+
+    run = context["run"]
+    # analyzed_run 默认 contains_brand=False，1 条自然回答
+    assert run["valid_answer_count"] == 1
+    assert run["brand_metric_answer_count"] == 1
+    assert run["excluded_brand_answer_count"] == 0
+
+
+def test_build_report_context_pools_counts_across_platforms(
+    session_factory, mixed_pool_run
+):
+    """混合池（自然 + 品牌导向）：计数按平台求和，total=2 / organic=1 / excluded=1。"""
+    with session_factory() as db:
+        context = build_report_context(db, mixed_pool_run["run_id"])
+
+    run = context["run"]
+    assert run["valid_answer_count"] == 2
+    assert run["brand_metric_answer_count"] == 1
+    assert run["excluded_brand_answer_count"] == 1
+
+
+def test_prompt_heatmap_excludes_brand_directed_prompts(session_factory, mixed_pool_run):
+    """热力图 / 表现场景卡只读取自然 prompt（分析侧已过滤品牌导向 prompt）。
+
+    混合池中只有 1 个自然 prompt，所以热力图恰好 1 行，且不包含品牌导向 prompt 文本。
+    """
+    from app.geo_monitoring.reports.template_builder import build_structured_report
+
+    with session_factory() as db:
+        context = build_report_context(db, mixed_pool_run["run_id"])
+
+    # 自然 prompt 文本出现在卡片里
+    natural_texts = {card["prompt_text"] for card in context["prompt_scene_cards"]}
+    assert any("推荐一款" in t for t in natural_texts)
+    # 品牌导向 prompt 文本不应出现在卡片里
+    assert not any("目标品牌怎么样" in t for t in natural_texts)
+    # 只有 1 张卡（自然池只有 1 个 prompt×platform 组合）
+    assert len(context["prompt_scene_cards"]) == 1
+
+    document = build_structured_report(context)
+    heatmap = document.get_section("prompt_platform_heatmap")
+    assert heatmap is not None
+    assert len(heatmap.data["heatmap"].row_labels) == 1
+
+
+def test_all_brand_directed_run_omits_brand_modules_in_html(
+    session_factory, brand_directed_only_run
+):
+    """全部品牌导向 → 自然池为空 → 品牌 KPI 中品牌提及率为空，
+    品牌榜 / 热力图 / 表现场景 section 缺失（HTML 路径）。
+    """
+    from app.geo_monitoring.reports.template_builder import build_structured_report
+
+    with session_factory() as db:
+        context = build_report_context(db, brand_directed_only_run["run_id"])
+
+    document = build_structured_report(context)
+    codes = set(document.section_codes())
+
+    # 品牌类模块缺失
+    assert "brand_ranking" not in codes
+    assert "prompt_platform_heatmap" not in codes
+    assert "prompt_scene_extremes" not in codes
+    # 引用 / 来源 / 情感（如有）模块仍渲染
+    assert "source_overview" in codes
+    assert "recommendations" in codes
+
+
+def test_all_brand_directed_run_omits_brand_modules_in_markdown(
+    session_factory, brand_directed_only_run
+):
+    """全部品牌导向 → Markdown 不输出空壳品牌榜 / 空热力图（无 placeholder）。"""
+    with session_factory() as db:
+        context = build_report_context(db, brand_directed_only_run["run_id"])
+        content = render_markdown(context)
+
+    # 品牌/竞品综合排名章节整体不输出（不输出空表头 + 占位「暂无品牌/竞品综合排名数据」）
+    assert "## 品牌/竞品综合排名" not in content
+    assert "暂无品牌/竞品综合排名数据" not in content
+    # 问题场景表现章节整体不输出（不输出空列表 + 占位「暂无 Prompt 竞争力数据」）
+    assert "## 问题场景表现" not in content
+    assert "暂无 Prompt 竞争力数据" not in content
+    # 但引用来源 / 优化建议模块仍存在
+    assert "## 引用来源分析" in content
+    assert "## 优化建议" in content
+
+
+def test_markdown_intro_includes_three_sample_counts(
+    session_factory, mixed_pool_run
+):
+    """Markdown 简介展示三个计数：全部有效 + 自然样本 + 排除。"""
+    with session_factory() as db:
+        context = build_report_context(db, mixed_pool_run["run_id"])
+        content = render_markdown(context)
+
+    # 三个计数字段名都应出现在简介头部
+    assert "**有效回答数:** 2" in content
+    assert "**自然品牌样本数:** 1" in content
+    assert "**排除品牌导向回答数:** 1" in content
+
+
+def test_html_intro_includes_three_sample_counts(
+    session_factory, mixed_pool_run
+):
+    """HTML 简介展示三个计数。"""
+    with session_factory() as db:
+        context = build_report_context(db, mixed_pool_run["run_id"])
+        html = render_html(context)
+
+    # 关键短语 + 数字都应出现
+    assert "2 条有效对话" in html
+    assert "自然品牌样本 1 条" in html
+    assert "排除品牌导向回答 1 条" in html

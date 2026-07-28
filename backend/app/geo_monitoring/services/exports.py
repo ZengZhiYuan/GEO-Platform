@@ -19,7 +19,9 @@ XLSX_MEDIA_TYPE = (
 )
 
 # 文本列左对齐；其余数值/比率列右对齐
-_LEFT_ALIGN_HEADERS = frozenset({"问题文本", "问题类型", "对话时间", "域名", "站点名", "信源类型"})
+_LEFT_ALIGN_HEADERS = frozenset(
+    {"问题文本", "问题类型", "对话时间", "是否包含品牌", "域名", "站点名", "信源类型"}
+)
 
 
 def format_export_rate_percent(value: Any) -> str:

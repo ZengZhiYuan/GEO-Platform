@@ -124,6 +124,7 @@ def _seed_prompt_with_tagged_answers(db) -> dict[str, Any]:
             status="success",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -208,6 +209,7 @@ def _seed_prompt_with_neutral_answers(db, *, answer_count: int = 3) -> dict[str,
             status="success",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -318,6 +320,7 @@ def test_evaluation_tags_run_id_filter(client, session_factory):
             status="success",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()

@@ -148,6 +148,7 @@ def _seed_run_with_many_answers(
             status="success",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()

@@ -8,6 +8,8 @@
 **目标品牌:** {{ target_brand_name }}
 **分析状态:** {{ run.analysis_status }}
 **有效回答数:** {{ run.valid_answer_count }}
+**自然品牌样本数:** {{ run.brand_metric_answer_count | default(0) }}
+**排除品牌导向回答数:** {{ run.excluded_brand_answer_count | default(0) }}
 **数据完整率:** {{ run.data_completeness_rate }}
 
 ## 整体表现 KPI
@@ -50,16 +52,15 @@
 - 暂无平台分析数据。
 {% endfor %}
 
-## 品牌/竞品综合排名
+{% if brand_ranking_rows %}## 品牌/竞品综合排名
 
 > 综合排名基于全局品牌池的位置；品牌得分源自跨平台加权
 
 | 品牌 | 品牌提及率 | 综合排名 | 声量份额 | 品牌得分 |
 |---|---:|---:|---:|---:|
 {% for row in brand_ranking_rows %}| {{ row.brand_name }}{% if row.is_target %}（目标品牌）{% endif %} | {{ row.mention_percent }} | {{ row.comprehensive_rank_label }} | {{ row.share_of_voice_percent }} | {{ row.brand_score if row.brand_score is not none else "—" }} |
-{% else %}
-暂无品牌/竞品综合排名数据。
 {% endfor %}
+{% endif %}
 
 ## 平台指标明细
 
@@ -79,7 +80,7 @@
 
 {% endfor %}
 
-## 问题场景表现
+{% if prompt_scene_cards %}## 问题场景表现
 
 > 梯队说明 - 含义：{{ tier_note.meaning }}
 > 枚举值：{{ tier_note.enum }}
@@ -87,9 +88,8 @@
 
 {% for item in prompt_scene_cards %}
 - [{{ item.platform_name or item.platform_code }}] {{ item.prompt_text or ("Prompt " ~ item.prompt_id) }}: 竞争力 {{ item.score }}/100，{{ item.rank_label }}
-{% else %}
-- 暂无 Prompt 竞争力数据。
 {% endfor %}
+{% endif %}
 
 ## 竞品差距
 

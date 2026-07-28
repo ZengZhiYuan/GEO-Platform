@@ -135,6 +135,7 @@ def _seed_molizhishu_run(
             status="success",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -234,6 +235,7 @@ def _seed_additional_molizhishu_run(
         status="success",
         completed_at=completed_at,
         finished_at=completed_at,
+        request_json={"contains_brand": False},  # Task 5：严格快照
     )
     db.add(task)
     db.flush()
@@ -460,6 +462,7 @@ def test_aggregate_all_observed_brand_rankings_accepts_explicit_decay_factor(db)
     竞品被种在 effective_rank=2（rank_value=decay^1，对衰减因子敏感），所以传 0.9 时
     rank_score 严格高于默认 0.65；多平台历史趋势据此固定 Run 当时的衰减因子。
     """
+    from app.geo_monitoring.analysis.scopes import ProviderAnswerScope
     from app.geo_monitoring.services.provider_brand_analysis import (
         aggregate_all_observed_brand_rankings,
     )
@@ -476,6 +479,7 @@ def test_aggregate_all_observed_brand_rankings_accepts_explicit_decay_factor(db)
         platform_codes=None,
         start_at=None,
         end_at=None,
+        answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
     )
     explicit_rows = aggregate_all_observed_brand_rankings(
         db,
@@ -485,6 +489,7 @@ def test_aggregate_all_observed_brand_rankings_accepts_explicit_decay_factor(db)
         start_at=None,
         end_at=None,
         decay_factor=Decimal("0.9"),
+        answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
     )
 
     default_comp = next(r for r in default_rows if r.brand_id == competitor_id)

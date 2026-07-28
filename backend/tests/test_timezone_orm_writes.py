@@ -94,6 +94,7 @@ def _seed_running_task(db) -> QueryTask:
         idempotency_key="tz-test-task-1",
         status="running",
         max_attempts=3,
+        request_json={"contains_brand": False},  # Task 5：严格快照
     )
     db.add(task)
     db.commit()
