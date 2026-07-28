@@ -987,6 +987,7 @@ def _build_conversation_questions_from_scope(
             start_at=None,
             end_at=None,
             keyword=keyword,
+            prompt_ids=prompt_ids,
             page=page,
             page_size=page_size,
         )
