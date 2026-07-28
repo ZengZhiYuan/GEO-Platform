@@ -159,8 +159,9 @@ def _answer_filter_conditions(
         )
     if prompt_id is not None:
         conditions.append(Answer.prompt_id == prompt_id)
-    elif prompt_ids:
-        conditions.append(Answer.prompt_id.in_(prompt_ids))
+    elif prompt_ids is not None:
+        # ``[]`` 必须保持空范围，禁止因 falsy 回退为不过滤。
+        conditions.append(Answer.prompt_id.in_(tuple(prompt_ids)))
     if platform_codes:
         conditions.append(Answer.platform_code.in_(platform_codes))
     if start_at is not None:
@@ -189,8 +190,13 @@ def _question_pair_agg_query(
     start_at: datetime | None,
     end_at: datetime | None,
     keyword: str | None,
+    prompt_ids: Collection[int] | None = None,
 ):
     """按 (run_id, prompt_id) 聚合，附带 conversation_at = max(collected_at)。"""
+    from app.geo_monitoring.services.prompt_taxonomy_filter import (
+        prompt_ids_condition,
+    )
+
     conditions = _answer_filter_conditions(
         run_id=run_id,
         project_id=None if run_id is not None else project_id,
@@ -211,7 +217,13 @@ def _question_pair_agg_query(
     )
     if run_id is None:
         stmt = stmt.join(MonitorRun, MonitorRun.id == QueryTask.run_id)
-    stmt = stmt.where(Prompt.is_deleted.is_(False), *conditions)
+    stmt = stmt.where(
+        Prompt.is_deleted.is_(False),
+        *conditions,
+        *prompt_ids_condition(
+            prompt_ids=prompt_ids,
+        ),
+    )
     if keyword and keyword.strip():
         stmt = stmt.where(Prompt.prompt_text.ilike(f"%{keyword.strip()}%"))
     return stmt.group_by(QueryTask.run_id, Prompt.id), conversation_at
@@ -226,6 +238,7 @@ def _count_matching_question_pairs(
     start_at: datetime | None,
     end_at: datetime | None,
     keyword: str | None,
+    prompt_ids: Collection[int] | None = None,
 ) -> int:
     stmt, _ = _question_pair_agg_query(
         project_id=project_id,
@@ -234,6 +247,7 @@ def _count_matching_question_pairs(
         start_at=start_at,
         end_at=end_at,
         keyword=keyword,
+        prompt_ids=prompt_ids,
     )
     return db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
 
@@ -247,6 +261,7 @@ def _load_matching_question_pairs_page(
     start_at: datetime | None,
     end_at: datetime | None,
     keyword: str | None,
+    prompt_ids: Collection[int] | None = None,
     page: int,
     page_size: int,
 ) -> list[tuple[int, int]]:
@@ -258,6 +273,7 @@ def _load_matching_question_pairs_page(
         start_at=start_at,
         end_at=end_at,
         keyword=keyword,
+        prompt_ids=prompt_ids,
     )
     rows = db.execute(
         stmt.order_by(
@@ -728,7 +744,12 @@ def _prompts_with_answers_query(
     start_at: datetime | None,
     end_at: datetime | None,
     keyword: str | None,
+    prompt_ids: Collection[int] | None = None,
 ):
+    from app.geo_monitoring.services.prompt_taxonomy_filter import (
+        prompt_ids_condition,
+    )
+
     conditions = _answer_filter_conditions(
         run_ids=run_ids,
         platform_codes=platform_codes,
@@ -743,6 +764,9 @@ def _prompts_with_answers_query(
             Prompt.prompt_set_id == prompt_set_id,
             Prompt.is_deleted.is_(False),
             *conditions,
+            *prompt_ids_condition(
+                prompt_ids=prompt_ids,
+            ),
         )
         .distinct()
     )
@@ -760,6 +784,7 @@ def _count_matching_prompts(
     start_at: datetime | None,
     end_at: datetime | None,
     keyword: str | None,
+    prompt_ids: Collection[int] | None = None,
 ) -> int:
     stmt = _prompts_with_answers_query(
         prompt_set_id=prompt_set_id,
@@ -768,6 +793,7 @@ def _count_matching_prompts(
         start_at=start_at,
         end_at=end_at,
         keyword=keyword,
+        prompt_ids=prompt_ids,
     )
     return db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
 
@@ -781,6 +807,7 @@ def _load_matching_prompts_page(
     start_at: datetime | None,
     end_at: datetime | None,
     keyword: str | None,
+    prompt_ids: Collection[int] | None = None,
     page: int,
     page_size: int,
 ) -> list[Prompt]:
@@ -791,6 +818,7 @@ def _load_matching_prompts_page(
         start_at=start_at,
         end_at=end_at,
         keyword=keyword,
+        prompt_ids=prompt_ids,
     )
     return list(
         db.execute(
@@ -844,6 +872,7 @@ def _list_conversation_questions_for_runs(
     start_at: datetime | None,
     end_at: datetime | None,
     keyword: str | None,
+    prompt_ids: Collection[int] | None = None,
     page: int,
     page_size: int,
 ) -> dict[str, Any]:
@@ -877,6 +906,7 @@ def _list_conversation_questions_for_runs(
         start_at=start_at,
         end_at=end_at,
         keyword=keyword,
+        prompt_ids=prompt_ids,
     )
     prompts = _load_matching_prompts_page(
         db,
@@ -886,6 +916,7 @@ def _list_conversation_questions_for_runs(
         start_at=start_at,
         end_at=end_at,
         keyword=keyword,
+        prompt_ids=prompt_ids,
         page=page,
         page_size=page_size,
     )
@@ -937,6 +968,7 @@ def _build_conversation_questions_from_scope(
     *,
     platform_codes: list[str] | None = None,
     keyword: str | None = None,
+    prompt_ids: Collection[int] | None = None,
     page: int = 1,
     page_size: int = 10,
     request_start_at: datetime | None = None,
@@ -972,6 +1004,7 @@ def _build_conversation_questions_from_scope(
         start_at=request_start_at if use_answer_time_filter else None,
         end_at=request_end_at if use_answer_time_filter else None,
         keyword=keyword,
+        prompt_ids=prompt_ids,
         page=page,
         page_size=page_size,
     )
@@ -991,6 +1024,7 @@ def list_conversation_questions(
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     keyword: str | None = None,
+    prompt_ids: Collection[int] | None = None,
     page: int = 1,
     page_size: int = 10,
 ) -> dict[str, Any]:
@@ -1002,6 +1036,13 @@ def list_conversation_questions(
     """
     require_active_project(db, project_id)
     platform_codes = _normalize_platform_codes(platform_codes)
+    from app.geo_monitoring.services.prompt_taxonomy_filter import (
+        resolve_filtered_prompt_ids,
+    )
+
+    prompt_ids = resolve_filtered_prompt_ids(
+        db, project_id, prompt_ids=prompt_ids
+    )
 
     if run_ids is not None:
         return _list_conversation_questions_for_runs(
@@ -1013,6 +1054,7 @@ def list_conversation_questions(
             start_at=start_at,
             end_at=end_at,
             keyword=keyword,
+            prompt_ids=prompt_ids,
             page=page,
             page_size=page_size,
         )
@@ -1032,6 +1074,7 @@ def list_conversation_questions(
         start_at=start_at,
         end_at=end_at,
         keyword=keyword,
+        prompt_ids=prompt_ids,
     )
     pairs = _load_matching_question_pairs_page(
         db,
@@ -1041,6 +1084,7 @@ def list_conversation_questions(
         start_at=start_at,
         end_at=end_at,
         keyword=keyword,
+        prompt_ids=prompt_ids,
         page=page,
         page_size=page_size,
     )
@@ -1435,6 +1479,7 @@ def _collect_all_conversation_question_items(
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     keyword: str | None = None,
+    prompt_ids: Collection[int] | None = None,
 ) -> list[dict[str, Any]]:
     """分批拉取全部匹配问题行，避免导出静默截断。"""
     page = 1
@@ -1450,6 +1495,7 @@ def _collect_all_conversation_question_items(
             start_at=start_at,
             end_at=end_at,
             keyword=keyword,
+            prompt_ids=prompt_ids,
             page=page,
             page_size=_EXPORT_BATCH_SIZE,
         )
@@ -1475,6 +1521,7 @@ def export_conversation_questions_rows(
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     keyword: str | None = None,
+    prompt_ids: Collection[int] | None = None,
 ) -> tuple[list[str], list[list[Any]]]:
     """导出对话记录主表 CSV 行（筛选条件与列表接口一致，列做展示格式化）。"""
     rows: list[list[Any]] = []
@@ -1487,6 +1534,7 @@ def export_conversation_questions_rows(
         start_at=start_at,
         end_at=end_at,
         keyword=keyword,
+        prompt_ids=prompt_ids,
     ):
         sentiment = item.get("sentiment") or {}
         if not isinstance(sentiment, dict):

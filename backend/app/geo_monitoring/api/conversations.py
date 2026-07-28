@@ -22,6 +22,10 @@ from app.geo_monitoring.services.analysis_scope import resolve_metric_scope, sco
 from app.geo_monitoring.services.analytics_cache import cache_aside_get_or_build
 from app.geo_monitoring.services.exports import csv_file_response, xlsx_file_response
 from app.geo_monitoring.services.projects import require_active_project
+from app.geo_monitoring.services.prompt_taxonomy_filter import (
+    normalize_id_list,
+    taxonomy_cache_params,
+)
 
 router = APIRouter()
 
@@ -64,6 +68,9 @@ def list_conversation_questions(
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
     keyword: str | None = Query(None, max_length=200),
+    prompt_ids: list[int] | None = Query(
+        None, description="监测问题 Prompt ID，可重复 query"
+    ),
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -71,6 +78,7 @@ def list_conversation_questions(
     resolved_platforms = (
         platform_codes if platform_codes is not None else platformCodes
     )
+    prompt_ids = normalize_id_list(prompt_ids)
     # 无 run_id、无时间：全历史（不走 latest_run scope）
     if run_id is None and start_at is None and end_at is None:
         data = conversations_service._build_conversation_questions_from_scope(
@@ -79,6 +87,7 @@ def list_conversation_questions(
             None,
             platform_codes=resolved_platforms,
             keyword=keyword,
+            prompt_ids=prompt_ids,
             page=page,
             page_size=page_size,
         )
@@ -93,12 +102,13 @@ def list_conversation_questions(
         end_at=end_at,
     )
     params: dict = {"page": page, "page_size": page_size}
-    if keyword or resolved_platforms:
+    if keyword or resolved_platforms or prompt_ids is not None:
         params = {
             "page": page,
             "page_size": page_size,
             "keyword": keyword or "",
             "platform_codes": sorted(resolved_platforms or []),
+            **taxonomy_cache_params(prompt_ids=prompt_ids),
         }
     data = cache_aside_get_or_build(
         db,
@@ -112,6 +122,7 @@ def list_conversation_questions(
             scope,
             platform_codes=resolved_platforms,
             keyword=keyword,
+            prompt_ids=prompt_ids,
             page=page,
             page_size=page_size,
             request_start_at=start_at,
@@ -245,6 +256,9 @@ def export_conversation_questions(
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
     keyword: str | None = Query(None, max_length=200),
+    prompt_ids: list[int] | None = Query(
+        None, description="监测问题 Prompt ID，可重复 query"
+    ),
     format: Literal["csv", "xlsx"] = Query(
         "csv",
         description="导出格式：csv（默认）或 xlsx（带表头样式）",
@@ -254,6 +268,7 @@ def export_conversation_questions(
     resolved_platforms = (
         platform_codes if platform_codes is not None else platformCodes
     )
+    prompt_ids = normalize_id_list(prompt_ids)
     if run_id is None and start_at is None and end_at is None:
         headers, rows = conversations_service.export_conversation_questions_rows(
             db,
@@ -264,6 +279,7 @@ def export_conversation_questions(
             start_at=None,
             end_at=None,
             keyword=keyword,
+            prompt_ids=prompt_ids,
         )
     else:
         scope = resolve_metric_scope(
@@ -283,6 +299,7 @@ def export_conversation_questions(
             start_at=scope_kwargs["start_at"],
             end_at=scope_kwargs["end_at"],
             keyword=keyword,
+            prompt_ids=prompt_ids,
         )
     # 文件流不加 JSON data_scope envelope；口径与列表相同 scope。
     if format == "xlsx":
