@@ -1386,6 +1386,8 @@ class ConversationPlatformMetricsRead(BaseModel):
 
 
 class ConversationQuestionRead(BaseModel):
+    """问题聚合行（Dashboard recent_questions 等内部复用）。"""
+
     prompt_id: int
     prompt_text: str
     prompt_type: str
@@ -1409,6 +1411,30 @@ class ConversationQuestionRead(BaseModel):
     platform_metrics: list[ConversationPlatformMetricsRead] = Field(default_factory=list)
 
 
+class ConversationRecordRead(BaseModel):
+    """AI 对话记录主表行：一行 = 一条平台回答（对齐原型列）。"""
+
+    answer_id: int
+    run_id: int
+    run_no: str | None = None
+    platform_code: str
+    platform_name: str
+    endpoint_type: PlatformEndpointType
+    endpoint_type_label: str
+    logo_url: str | None = None
+    prompt_id: int
+    prompt_text: str
+    prompt_type: str
+    prompt_type_label: str
+    core_keyword_id: int | None = None
+    core_keyword: str | None = None
+    collected_at: datetime
+    is_brand_mentioned: bool
+    # 目标品牌被提及时的情绪；未提及为 null。取值 positive/neutral/negative/mixed
+    # 前端建议：positive→正面，neutral→中性，negative→负面，mixed→褒贬不一，null→—
+    sentiment: str | None = None
+
+
 class AnalysisDataScopeRead(BaseModel):
     mode: Literal["single_run", "latest_run", "daily_latest"]
     anchor_run_id: int | None = None
@@ -1423,7 +1449,7 @@ class AnalysisDataScopeRead(BaseModel):
 
 class ConversationQuestionsOut(BaseModel):
     run_id: int | None = None
-    items: list[ConversationQuestionRead] = Field(default_factory=list)
+    items: list[ConversationRecordRead] = Field(default_factory=list)
     total: int
     page: int
     page_size: int
