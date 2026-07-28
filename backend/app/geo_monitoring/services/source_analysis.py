@@ -282,8 +282,11 @@ def _load_agg_rows_from_citations(
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
+    filtered_prompt_ids: Collection[int] | None = None,
 ) -> list[_SourceAggRow]:
     resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
+    if filtered_prompt_ids is not None and not filtered_prompt_ids:
+        return []
     conditions = [
         QueryTask.run_id.in_(resolved),
         QueryTask.is_deleted.is_(False),
@@ -297,6 +300,8 @@ def _load_agg_rows_from_citations(
         conditions.append(Answer.collected_at >= start_at)
     if end_at is not None:
         conditions.append(Answer.collected_at <= end_at)
+    if filtered_prompt_ids is not None:
+        conditions.append(Answer.prompt_id.in_(tuple(filtered_prompt_ids)))
 
     rows = db.execute(
         select(
@@ -342,14 +347,20 @@ def _load_agg_rows(
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
+    filtered_prompt_ids: Collection[int] | None = None,
 ) -> list[_SourceAggRow]:
     """加载聚合行。
 
     - single_run + Answer 时间窗：始终走 Citation 实时聚合。
+    - 分析范围（Prompt 维）筛选：SourceStat 无 prompt 粒度，强制 Citation 回退。
     - 期间 / 无时间窗：SourceStat 族全部完整则 SQL group；任一不完整则整段 Citation 回退。
     """
     resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
-    if start_at is not None or end_at is not None:
+    if (
+        start_at is not None
+        or end_at is not None
+        or filtered_prompt_ids is not None
+    ):
         return _load_agg_rows_from_citations(
             db,
             run_id=run_id,
@@ -357,6 +368,7 @@ def _load_agg_rows(
             platform_codes=platform_codes,
             start_at=start_at,
             end_at=end_at,
+            filtered_prompt_ids=filtered_prompt_ids,
         )
     if not resolved:
         return []
@@ -373,6 +385,7 @@ def _load_agg_rows(
         platform_codes=platform_codes,
         start_at=None,
         end_at=None,
+        filtered_prompt_ids=None,
     )
 
 
@@ -416,8 +429,11 @@ def _count_distinct_article_urls(
     end_at: datetime | None,
     keyword: str | None,
     source_type: str | None,
+    filtered_prompt_ids: Collection[int] | None = None,
 ) -> int:
     resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
+    if filtered_prompt_ids is not None and not filtered_prompt_ids:
+        return 0
     conditions = [
         QueryTask.run_id.in_(resolved),
         QueryTask.is_deleted.is_(False),
@@ -433,6 +449,8 @@ def _count_distinct_article_urls(
         conditions.append(Answer.collected_at >= start_at)
     if end_at is not None:
         conditions.append(Answer.collected_at <= end_at)
+    if filtered_prompt_ids is not None:
+        conditions.append(Answer.prompt_id.in_(tuple(filtered_prompt_ids)))
 
     rows = db.execute(
         select(
@@ -465,8 +483,11 @@ def _compute_kpi_citation_rate(
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
+    filtered_prompt_ids: Collection[int] | None = None,
 ) -> str | None:
     resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
+    if filtered_prompt_ids is not None and not filtered_prompt_ids:
+        return None
     conditions = [
         QueryTask.run_id.in_(resolved),
         QueryTask.is_deleted.is_(False),
@@ -478,6 +499,8 @@ def _compute_kpi_citation_rate(
         conditions.append(Answer.collected_at >= start_at)
     if end_at is not None:
         conditions.append(Answer.collected_at <= end_at)
+    if filtered_prompt_ids is not None:
+        conditions.append(Answer.prompt_id.in_(tuple(filtered_prompt_ids)))
 
     answers = db.execute(
         select(Answer, QueryTask.status)
@@ -673,6 +696,7 @@ def _build_source_analysis_from_scope(
     platform_codes: list[str] | None = None,
     source_type: str | None = None,
     keyword: str | None = None,
+    prompt_ids: Collection[int] | None = None,
     metric: str = "links",
     page: int = 1,
     page_size: int = 10,
@@ -696,6 +720,7 @@ def _build_source_analysis_from_scope(
         end_at=request_end_at if use_answer_time_filter else None,
         source_type=source_type,
         keyword=keyword,
+        prompt_ids=prompt_ids,
         metric=metric,
         page=page,
         page_size=page_size,
@@ -717,6 +742,7 @@ def get_source_analysis(
     end_at: datetime | None = None,
     source_type: str | None = None,
     keyword: str | None = None,
+    prompt_ids: Collection[int] | None = None,
     metric: str = "links",
     page: int = 1,
     page_size: int = 10,
@@ -725,9 +751,18 @@ def get_source_analysis(
 
     ``run_ids`` 用于期间 SourceStat 池化（Dashboard overview）；未传时保持单 Run。
     """
+    from app.geo_monitoring.services.prompt_taxonomy_filter import (
+        resolve_filtered_prompt_ids,
+    )
+
     require_active_project(db, project_id)
     normalized_metric = metric if metric in {"links", "rate"} else "links"
     platform_codes = _normalize_platform_codes(platform_codes)
+    filtered_prompt_ids = resolve_filtered_prompt_ids(
+        db,
+        project_id,
+        prompt_ids=prompt_ids,
+    )
 
     if run_ids is not None:
         # 期间调用方传入的 selected run_ids（可为空）；勿回退到最新单 Run。
@@ -765,6 +800,7 @@ def get_source_analysis(
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
+        filtered_prompt_ids=filtered_prompt_ids,
     )
     filtered_rows = _filter_agg_rows(
         agg_rows,
@@ -798,6 +834,7 @@ def get_source_analysis(
                 end_at=end_at,
                 keyword=keyword,
                 source_type=source_type,
+                filtered_prompt_ids=filtered_prompt_ids,
             )
             payload["kpi"]["citation_rate"] = _compute_kpi_citation_rate(
                 db,
@@ -805,6 +842,7 @@ def get_source_analysis(
                 platform_codes=platform_codes,
                 start_at=start_at,
                 end_at=end_at,
+                filtered_prompt_ids=filtered_prompt_ids,
             )
         return payload
 
@@ -835,6 +873,7 @@ def get_source_analysis(
                 end_at=end_at,
                 keyword=keyword,
                 source_type=source_type,
+                filtered_prompt_ids=filtered_prompt_ids,
             ),
             "citation_rate": _compute_kpi_citation_rate(
                 db,
@@ -842,6 +881,7 @@ def get_source_analysis(
                 platform_codes=platform_codes,
                 start_at=start_at,
                 end_at=end_at,
+                filtered_prompt_ids=filtered_prompt_ids,
             ),
         },
         "type_distribution": _build_type_distribution(
@@ -882,6 +922,7 @@ def _collect_all_source_analysis_sites(
     end_at: datetime | None = None,
     source_type: str | None = None,
     keyword: str | None = None,
+    prompt_ids: Collection[int] | None = None,
     metric: str = "links",
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """分批拉取全部站点行，避免导出静默截断。"""
@@ -900,6 +941,7 @@ def _collect_all_source_analysis_sites(
             end_at=end_at,
             source_type=source_type,
             keyword=keyword,
+            prompt_ids=prompt_ids,
             metric=metric,
             page=page,
             page_size=_EXPORT_BATCH_SIZE,
@@ -928,6 +970,7 @@ def export_source_analysis_rows(
     end_at: datetime | None = None,
     source_type: str | None = None,
     keyword: str | None = None,
+    prompt_ids: Collection[int] | None = None,
     metric: str = "links",
 ) -> tuple[list[str], list[list[Any]]]:
     """导出信源分析站点矩阵 CSV 行（Query 与列表接口一致）。"""
@@ -941,6 +984,7 @@ def export_source_analysis_rows(
         end_at=end_at,
         source_type=source_type,
         keyword=keyword,
+        prompt_ids=prompt_ids,
         metric=metric,
     )
     platform_columns = [

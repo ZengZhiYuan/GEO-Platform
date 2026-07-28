@@ -29,6 +29,9 @@ from app.geo_monitoring.api.reports import router as reports_router
 from app.geo_monitoring.api.runs import router as runs_router
 from app.geo_monitoring.api.schedules import router as schedules_router
 from app.geo_monitoring.api.source_analysis import router as source_analysis_router
+from app.geo_monitoring.api.analysis_filter_options import (
+    router as analysis_filter_options_router,
+)
 
 _SUB_ROUTERS = (
     ai_generation_router,
@@ -49,6 +52,7 @@ _SUB_ROUTERS = (
     conversations_router,
     competitor_analysis_router,
     source_analysis_router,
+    analysis_filter_options_router,
     analysis_router,
     dashboard_router,
     reports_router,

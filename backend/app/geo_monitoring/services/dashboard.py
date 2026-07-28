@@ -1960,13 +1960,19 @@ def _load_overview_answers(
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
+    prompt_ids: Collection[int] | None = None,
 ) -> list[Answer]:
+    from app.geo_monitoring.services.prompt_taxonomy_filter import (
+        answer_prompt_ids_condition,
+    )
+
     if not run_ids:
         return []
     conditions: list[Any] = [
         QueryTask.run_id.in_(tuple(run_ids)),
         QueryTask.is_deleted.is_(False),
         Answer.is_deleted.is_(False),
+        *answer_prompt_ids_condition(prompt_ids),
     ]
     if platform_codes:
         conditions.append(Answer.platform_code.in_(platform_codes))
@@ -2205,6 +2211,7 @@ def build_dashboard_overview(
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    prompt_ids: Collection[int] | None = None,
 ) -> dict[str, Any]:
     """构建数据大盘首屏：KPI、平台表现与竞品/信源/问题预览。
 
@@ -2216,6 +2223,11 @@ def build_dashboard_overview(
     """
     from app.geo_monitoring.services.analytics_cache import cache_aside_get_or_build
 
+    from app.geo_monitoring.services.prompt_taxonomy_filter import (
+        normalize_id_list,
+        taxonomy_cache_params,
+    )
+
     platform_codes = _normalize_platform_codes(platform_codes)
     project = require_active_project(db, project_id)
     scope = resolve_metric_scope(
@@ -2226,8 +2238,11 @@ def build_dashboard_overview(
         end_at=end_at,
     )
     params: dict[str, Any] = {}
-    if platform_codes:
-        params = {"platform_codes": sorted(platform_codes)}
+    if platform_codes or normalize_id_list(prompt_ids) is not None:
+        params = {
+            **({"platform_codes": sorted(platform_codes)} if platform_codes else {}),
+            **taxonomy_cache_params(prompt_ids=prompt_ids),
+        }
     return cache_aside_get_or_build(
         db,
         project=project,
@@ -2239,6 +2254,7 @@ def build_dashboard_overview(
             project_id,
             scope,
             platform_codes=platform_codes,
+            prompt_ids=prompt_ids,
             request_start_at=start_at,
             request_end_at=end_at,
         ),
@@ -2251,6 +2267,7 @@ def _build_dashboard_overview_from_scope(
     scope: AnalysisScope,
     *,
     platform_codes: list[str] | None = None,
+    prompt_ids: Collection[int] | None = None,
     request_start_at: datetime | None = None,
     request_end_at: datetime | None = None,
 ) -> dict[str, Any]:
@@ -2283,6 +2300,13 @@ def _build_dashboard_overview_from_scope(
     for row in analysis_rows:
         rows_by_code[row.platform_code].append(row)
 
+    from app.geo_monitoring.services.prompt_taxonomy_filter import (
+        resolve_filtered_prompt_ids,
+    )
+
+    resolved_prompt_ids = resolve_filtered_prompt_ids(
+        db, project_id, prompt_ids=prompt_ids
+    )
     use_answer_time_filter = scope.mode == "single_run" and (
         scope.answer_start_at is not None or scope.answer_end_at is not None
     )
@@ -2332,41 +2356,59 @@ def _build_dashboard_overview_from_scope(
             platform_codes=list(ordered_codes),
         )
 
-    if use_answer_time_filter and target_brand is not None:
+    if resolved_prompt_ids is not None or use_answer_time_filter:
         # Answer 过滤沿用请求原始边界（与改造前一致），不用 store 规范化后的 bound。
+        # prompt_ids / 时间窗：PlatformAnalysis 无对应粒度，KPI 与平台卡数值同源重算；
+        # 洞察字段仍取锚点 PlatformAnalysis。无目标品牌时也不回退未过滤快照。
         filtered_answers = _load_overview_answers(
             db,
             run_ids=scope.run_ids,
             platform_codes=platform_codes,
-            start_at=request_start_at,
-            end_at=request_end_at,
+            start_at=request_start_at if use_answer_time_filter else None,
+            end_at=request_end_at if use_answer_time_filter else None,
+            prompt_ids=resolved_prompt_ids,
         )
-        summary = _summary_from_filtered_answers(
-            filtered_answers,
-            target_brand_id=target_brand.id,
-            collection_source=anchor.collection_source,
-        )
-        analysis_by_code = {
-            code: next(
-                (row for row in group if row.run_id == anchor.id),
-                group[0],
+        summary = None
+        answers_by_code: dict[str, list[Answer]] = defaultdict(list)
+        for answer in filtered_answers:
+            answers_by_code[answer.platform_code].append(answer)
+        if target_brand is not None:
+            summary = _summary_from_filtered_answers(
+                filtered_answers,
+                target_brand_id=target_brand.id,
+                collection_source=anchor.collection_source,
             )
-            for code, group in rows_by_code.items()
-            if group
-        }
         for code in ordered_codes:
-            analysis_row = analysis_by_code.get(code)
+            anchor_row = next(
+                (
+                    row
+                    for row in rows_by_code.get(code, [])
+                    if row.run_id == anchor.id
+                ),
+                None,
+            )
+            platform_summary = None
+            if target_brand is not None and answers_by_code.get(code):
+                platform_summary = _summary_from_filtered_answers(
+                    answers_by_code[code],
+                    target_brand_id=target_brand.id,
+                    collection_source=anchor.collection_source,
+                )
             platforms.append(
                 {
                     "platform_code": code,
                     "platform_name": catalog.get(code, code),
-                    "analysis": _platform_analysis_payload(
-                        analysis_row,
-                        comprehensive_rank=comprehensive_rank_by_code.get(code),
-                        insight_run_id=anchor.id,
-                    )
-                    if analysis_row is not None
-                    else None,
+                    "analysis": (
+                        _platform_payload_from_answer_summary(
+                            platform_code=code,
+                            summary=platform_summary,
+                            anchor_row=anchor_row,
+                            comprehensive_rank=comprehensive_rank_by_code.get(code),
+                            insight_run_id=anchor.id,
+                        )
+                        if platform_summary is not None
+                        else None
+                    ),
                 }
             )
     else:
@@ -2456,7 +2498,15 @@ def _build_dashboard_overview_from_scope(
                     )
 
     extended = _extract_extended_kpis_from_competitor_data(competitor_data)
-    kpis = _summary_to_kpis_payload(summary, extended=extended)
+    if resolved_prompt_ids is not None or use_answer_time_filter:
+        # Answer 重算路径：不得被竞品 extended 回填 Answer 口径字段；
+        # comprehensive_rank 仍取竞品（本轮不改竞品服务）。
+        kpis = _summary_to_kpis_payload(
+            summary,
+            extended={"comprehensive_rank": extended.get("comprehensive_rank")},
+        )
+    else:
+        kpis = _summary_to_kpis_payload(summary, extended=extended)
 
     source_data = source_analysis_service.get_source_analysis(
         db,
@@ -2466,6 +2516,7 @@ def _build_dashboard_overview_from_scope(
         platform_codes=platform_codes,
         start_at=preview_start_at,
         end_at=preview_end_at,
+        prompt_ids=resolved_prompt_ids,
         page=1,
         page_size=_OVERVIEW_SOURCE_PREVIEW_LIMIT,
     )
@@ -2477,6 +2528,7 @@ def _build_dashboard_overview_from_scope(
         platform_codes=platform_codes,
         start_at=preview_start_at,
         end_at=preview_end_at,
+        prompt_ids=resolved_prompt_ids,
         page=1,
         page_size=_OVERVIEW_RECENT_QUESTIONS_LIMIT,
     )

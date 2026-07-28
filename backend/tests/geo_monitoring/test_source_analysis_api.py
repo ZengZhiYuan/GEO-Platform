@@ -14,6 +14,7 @@ from app.geo_monitoring.models import (
     Answer,
     AnswerCitation,
     Brand,
+    CoreKeyword,
     MonitorProject,
     MonitorRun,
     Prompt,
@@ -378,6 +379,171 @@ def test_source_analysis_platform_codes_filter(client, source_analysis_run):
     assert all(
         len(item["platform_values"]) == 1 for item in data["sites"]["items"]
     )
+
+
+def _seed_taxonomy_source_analysis_run(db) -> dict[str, Any]:
+    project = MonitorProject(
+        project_name="信源分析范围筛选",
+        status="active",
+        official_domain="example.com",
+    )
+    db.add(project)
+    db.flush()
+    db.add(
+        Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+    )
+    kw_a = CoreKeyword(project_id=project.id, keyword="景点", sort_order=1)
+    kw_b = CoreKeyword(project_id=project.id, keyword="口碑", sort_order=2)
+    db.add_all([kw_a, kw_b])
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="信源范围集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt_a = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="a",
+        prompt_text="景点推荐问题",
+        prompt_type="recommendation",
+        core_keyword_id=kw_a.id,
+    )
+    prompt_b = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="b",
+        prompt_text="口碑问题",
+        prompt_type="brand_sentiment",
+        core_keyword_id=kw_b.id,
+    )
+    db.add_all([prompt_a, prompt_b])
+    db.flush()
+    db.add(
+        AIPlatform(
+            platform_code="qwen",
+            platform_name="qwen",
+            model_name="qwen-model",
+            enabled=True,
+        )
+    )
+    run = MonitorRun(
+        run_no="RUN-SRC-TAX-1",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=["qwen"],
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        total_tasks=2,
+        expected_query_count=2,
+        succeeded_tasks=2,
+        valid_answer_count=2,
+    )
+    db.add(run)
+    db.flush()
+    now = datetime.now(timezone.utc)
+    for prompt, domain, source_type in (
+        (prompt_a, "spots.example.com", "official"),
+        (prompt_b, "review.example.com", "media"),
+    ):
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="qwen",
+            idempotency_key=f"src-tax-{run.id}-{prompt.id}",
+            status="success",
+            completed_at=now,
+            finished_at=now,
+        )
+        db.add(task)
+        db.flush()
+        answer = Answer(
+            task_id=task.id,
+            platform_code="qwen",
+            prompt_id=prompt.id,
+            raw_text=f"{prompt.prompt_text} 回答",
+            normalized_text=f"{prompt.prompt_text} 回答",
+            model_name="qwen-model",
+            collected_at=now,
+        )
+        db.add(answer)
+        db.flush()
+        db.add(
+            AnswerCitation(
+                answer_id=answer.id,
+                citation_no=1,
+                title=domain,
+                url=f"https://{domain}/page",
+                domain=domain,
+                source_type=source_type,
+                is_citation=True,
+            )
+        )
+    db.commit()
+    return {
+        "project_id": project.id,
+        "run_id": run.id,
+        "kw_a_id": kw_a.id,
+        "kw_b_id": kw_b.id,
+        "prompt_a_id": prompt_a.id,
+        "prompt_b_id": prompt_b.id,
+    }
+
+
+def test_source_analysis_prompt_ids_filter(client, session_factory):
+    with session_factory() as db:
+        seeded = _seed_taxonomy_source_analysis_run(db)
+
+    base = f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis"
+    by_prompt = client.get(
+        base,
+        params={
+            "run_id": seeded["run_id"],
+            "prompt_ids": [seeded["prompt_a_id"]],
+        },
+    ).json()
+    assert by_prompt["code"] == 0
+    assert by_prompt["data"]["kpi"]["citation_count"] == 1
+    domains = {site["domain"] for site in by_prompt["data"]["sites"]["items"]}
+    assert domains == {"spots.example.com"}
+
+    foreign = client.get(
+        base,
+        params={
+            "run_id": seeded["run_id"],
+            "prompt_ids": [9_999_999],
+        },
+    ).json()
+    assert foreign["code"] == 0
+    assert foreign["data"]["kpi"]["citation_count"] == 0
+    assert foreign["data"]["sites"]["items"] == []
+
+
+def test_source_analysis_export_respects_prompt_ids_filter(
+    client, session_factory
+):
+    with session_factory() as db:
+        seeded = _seed_taxonomy_source_analysis_run(db)
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/export",
+        params={
+            "run_id": seeded["run_id"],
+            "prompt_ids": [seeded["prompt_b_id"]],
+        },
+    )
+    assert response.status_code == 200
+    text = response.content.decode("utf-8-sig")
+    assert "review.example.com" in text
+    assert "spots.example.com" not in text
 
 
 def test_source_analysis_populates_from_analyze(client, analyzed_source_run):
