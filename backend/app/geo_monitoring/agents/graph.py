@@ -66,6 +66,10 @@ def build_analysis_graph(*, db: Session, llm_client: AgentLLMClient):
     def generate_insights(state: AnalysisState) -> AnalysisState:
         return nodes.generate_insights(state, llm_client=llm_client)
 
+    # 品牌情绪短语提取节点（失败不影响主 run 状态）
+    def extract_brand_sentiment(state: AnalysisState) -> AnalysisState:
+        return nodes.extract_brand_sentiment(state, db=db, llm_client=llm_client)
+
     # 分析结果持久化节点
     def persist_results(state: AnalysisState) -> AnalysisState:
         return nodes.persist_results(state, db=db)
@@ -75,6 +79,7 @@ def build_analysis_graph(*, db: Session, llm_client: AgentLLMClient):
     graph.add_node("persist_deterministic_metrics", persist_deterministic_metrics)
     graph.add_node("classify_answers", classify_answers)
     graph.add_node("generate_insights", generate_insights)
+    graph.add_node("extract_brand_sentiment", extract_brand_sentiment)
     graph.add_node("persist_results", persist_results)
 
     graph.add_edge(START, "load_run_data")
@@ -89,7 +94,8 @@ def build_analysis_graph(*, db: Session, llm_client: AgentLLMClient):
     graph.add_edge("calculate_metrics", "persist_deterministic_metrics")
     graph.add_edge("persist_deterministic_metrics", "classify_answers")
     graph.add_edge("classify_answers", "generate_insights")
-    graph.add_edge("generate_insights", "persist_results")
+    graph.add_edge("generate_insights", "extract_brand_sentiment")
+    graph.add_edge("extract_brand_sentiment", "persist_results")
     graph.add_edge("persist_results", END)
 
     return graph.compile()

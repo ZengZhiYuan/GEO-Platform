@@ -16,7 +16,6 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
-    func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -1014,4 +1013,137 @@ class ProjectDraft(BaseModel):
     )
     monitor_setup_data: Mapped[dict] = mapped_column(
         JSON_VALUE, default=dict, server_default=text("'{}'"), nullable=False
+    )
+
+
+# 品牌情绪回答级提取状态：区分 success / failed / skipped。
+class BrandSentimentExtraction(BaseModel):
+    __tablename__ = "geo_brand_sentiment_extraction"
+    __table_args__ = (
+        UniqueConstraint(
+            "answer_id",
+            "brand_id",
+            name="uq_geo_brand_sentiment_extraction_answer_brand",
+        ),
+        CheckConstraint(
+            "status IN ('success', 'failed', 'skipped')",
+            name="ck_geo_brand_sentiment_extraction_status",
+        ),
+        Index(
+            "ix_geo_brand_sentiment_extraction_run_platform",
+            "run_id",
+            "platform_code",
+            "status",
+        ),
+        Index(
+            "ix_geo_brand_sentiment_extraction_project_run",
+            "project_id",
+            "run_id",
+        ),
+    )
+
+    project_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_monitor_project.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_monitor_run.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    answer_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_answer.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    prompt_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_prompt.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    platform_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    brand_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_brand.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    matched_alias: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    positive_phrase_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    negative_phrase_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+
+
+# 品牌情绪评价词明细：按 answer + brand + sentiment + normalized_phrase 去重。
+class BrandSentimentPhrase(BaseModel):
+    __tablename__ = "geo_brand_sentiment_phrase"
+    __table_args__ = (
+        UniqueConstraint(
+            "answer_id",
+            "brand_id",
+            "sentiment",
+            "normalized_phrase",
+            name="uq_geo_brand_sentiment_phrase_answer_brand_sent_norm",
+        ),
+        CheckConstraint(
+            "sentiment IN ('positive', 'negative')",
+            name="ck_geo_brand_sentiment_phrase_sentiment",
+        ),
+        Index(
+            "ix_geo_brand_sentiment_phrase_project_norm",
+            "project_id",
+            "normalized_phrase",
+            "sentiment",
+        ),
+        Index(
+            "ix_geo_brand_sentiment_phrase_run_platform",
+            "run_id",
+            "platform_code",
+            "sentiment",
+        ),
+    )
+
+    project_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_monitor_project.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_monitor_run.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    answer_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_answer.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    prompt_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_prompt.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    platform_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    brand_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_brand.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    sentiment: Mapped[str] = mapped_column(String(20), nullable=False)
+    raw_phrase: Mapped[str] = mapped_column(String(100), nullable=False)
+    normalized_phrase: Mapped[str] = mapped_column(String(100), nullable=False)
+    evidence_text: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
+    extraction_model_provider: Mapped[str | None] = mapped_column(
+        String(100), nullable=True
+    )
+    extraction_model_name: Mapped[str | None] = mapped_column(
+        String(255), nullable=True
     )
