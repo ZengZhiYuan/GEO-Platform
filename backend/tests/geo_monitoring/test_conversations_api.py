@@ -18,6 +18,7 @@ from app.geo_monitoring.models import (
     AnswerProviderBrandRanking,
     AnswerReasoning,
     Brand,
+    CoreKeyword,
     MonitorProject,
     MonitorRun,
     Prompt,
@@ -334,6 +335,175 @@ def test_conversation_questions_keyword_filter(client, conversation_run):
     data = body["data"]
     assert data["total"] == 1
     assert data["items"][0]["prompt_id"] == conversation_run["prompt_b_id"]
+
+
+def _seed_taxonomy_conversation_run(db) -> dict[str, Any]:
+    """多种子：意图 / 核心词 / 监测问题三筛选。"""
+    project = MonitorProject(
+        project_name="分析范围筛选测试",
+        status="active",
+        official_domain="example.com",
+    )
+    db.add(project)
+    db.flush()
+    db.add(
+        Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+    )
+    kw_a = CoreKeyword(project_id=project.id, keyword="杭州景点", sort_order=1)
+    kw_b = CoreKeyword(project_id=project.id, keyword="亲子游", sort_order=2)
+    db.add_all([kw_a, kw_b])
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="范围集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+
+    # 存储别名 recommendation，应由字典 code category_recommendation 命中
+    prompt_rec = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="rec-1",
+        prompt_text="杭州最值得去的景点有哪些？",
+        prompt_type="recommendation",
+        core_keyword_id=kw_a.id,
+    )
+    prompt_sent = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="sent-1",
+        prompt_text="宋城演艺口碑怎么样？",
+        prompt_type="brand_sentiment",
+        core_keyword_id=kw_b.id,
+    )
+    prompt_rec_b = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="rec-2",
+        prompt_text="杭州亲子游怎么安排？",
+        prompt_type="category_recommendation",
+        core_keyword_id=kw_b.id,
+    )
+    db.add_all([prompt_rec, prompt_sent, prompt_rec_b])
+    db.flush()
+
+    db.add(
+        AIPlatform(
+            platform_code="qwen",
+            platform_name="qwen",
+            model_name="qwen-model",
+            enabled=True,
+        )
+    )
+    run = MonitorRun(
+        run_no="RUN-TAX-1",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=["qwen"],
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        total_tasks=3,
+        expected_query_count=3,
+        succeeded_tasks=3,
+        valid_answer_count=3,
+    )
+    db.add(run)
+    db.flush()
+    now = datetime.now(timezone.utc)
+    for prompt in (prompt_rec, prompt_sent, prompt_rec_b):
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="qwen",
+            idempotency_key=f"tax-{run.id}-{prompt.id}",
+            status="success",
+            completed_at=now,
+            finished_at=now,
+        )
+        db.add(task)
+        db.flush()
+        text = f"回答：{prompt.prompt_text}"
+        db.add(
+            Answer(
+                task_id=task.id,
+                platform_code="qwen",
+                prompt_id=prompt.id,
+                raw_text=text,
+                normalized_text=text,
+                model_name="qwen-model",
+                collected_at=now,
+            )
+        )
+    db.commit()
+    return {
+        "project_id": project.id,
+        "run_id": run.id,
+        "kw_a_id": kw_a.id,
+        "kw_b_id": kw_b.id,
+        "prompt_rec_id": prompt_rec.id,
+        "prompt_sent_id": prompt_sent.id,
+        "prompt_rec_b_id": prompt_rec_b.id,
+    }
+
+
+def test_conversation_questions_prompt_ids_filter(client, session_factory):
+    with session_factory() as db:
+        seeded = _seed_taxonomy_conversation_run(db)
+
+    project_id = seeded["project_id"]
+    base = f"/api/geo-monitoring/projects/{project_id}/conversation-questions"
+
+    by_prompt = client.get(
+        base, params={"prompt_ids": [seeded["prompt_sent_id"]]}
+    ).json()
+    assert by_prompt["code"] == 0
+    assert by_prompt["data"]["total"] == 1
+    assert by_prompt["data"]["items"][0]["prompt_id"] == seeded["prompt_sent_id"]
+
+    multi = client.get(
+        base,
+        params={
+            "prompt_ids": [seeded["prompt_rec_id"], seeded["prompt_rec_b_id"]],
+        },
+    ).json()
+    assert multi["code"] == 0
+    assert multi["data"]["total"] == 2
+    assert {item["prompt_id"] for item in multi["data"]["items"]} == {
+        seeded["prompt_rec_id"],
+        seeded["prompt_rec_b_id"],
+    }
+
+    foreign = client.get(base, params={"prompt_ids": [9_999_999]}).json()
+    assert foreign["code"] == 0
+    assert foreign["data"]["total"] == 0
+    assert foreign["data"]["items"] == []
+
+
+def test_conversation_questions_export_respects_prompt_ids_filter(
+    client, session_factory
+):
+    with session_factory() as db:
+        seeded = _seed_taxonomy_conversation_run(db)
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/conversation-questions/export",
+        params={
+            "prompt_ids": [seeded["prompt_rec_id"]],
+            "format": "csv",
+        },
+    )
+    assert response.status_code == 200
+    rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+    assert len(rows) == 2  # header + one prompt
+    assert "杭州最值得去的景点有哪些？" in rows[1][0]
 
 
 def test_conversation_questions_platform_codes_filter(client, conversation_run):

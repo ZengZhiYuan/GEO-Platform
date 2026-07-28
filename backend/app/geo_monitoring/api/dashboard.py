@@ -15,6 +15,7 @@ from app.geo_monitoring.services.dashboard import (
     build_project_dashboard,
     build_project_trends,
 )
+from app.geo_monitoring.services.prompt_taxonomy_filter import normalize_id_list
 
 router = APIRouter()
 
@@ -39,6 +40,9 @@ def get_project_dashboard_overview(
     platform_codes: list[str] | None = Query(None),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
+    prompt_ids: list[int] | None = Query(
+        None, description="监测问题 Prompt ID，可重复 query"
+    ),
     db: Session = Depends(get_db),
 ) -> dict:
     payload = build_dashboard_overview(
@@ -48,6 +52,7 @@ def get_project_dashboard_overview(
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
+        prompt_ids=normalize_id_list(prompt_ids),
     )
     return success(payload)
 
