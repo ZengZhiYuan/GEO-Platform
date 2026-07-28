@@ -1,0 +1,1175 @@
+"""品牌情绪短语提取、指标落库与查询 API 服务。"""
+
+from __future__ import annotations
+
+import logging
+from collections import defaultdict
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Protocol
+from urllib.parse import unquote
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.timezone import now_store
+from app.geo_monitoring.agents.llm import (
+    AgentLLMFailure,
+    AgentLLMRequest,
+    AgentLLMResult,
+)
+from app.geo_monitoring.agents.schemas import BrandSentimentPhrasesLLMOutput
+from app.geo_monitoring.analysis.metrics import compute_rate
+from app.geo_monitoring.models import (
+    AIPlatform,
+    Answer,
+    BrandSentimentExtraction,
+    BrandSentimentPhrase,
+    MonitorRun,
+    Prompt,
+)
+from app.geo_monitoring.services.analysis import MetricSnapshot
+from app.geo_monitoring.services.analysis_scope import (
+    resolve_history_scope,
+    scope_payload,
+)
+from app.geo_monitoring.services.projects import require_active_project
+
+logger = logging.getLogger(__name__)
+
+METRIC_POSITIVE = "brand_sentiment_positive_rate"
+METRIC_NEGATIVE = "brand_sentiment_negative_rate"
+AGENT_CODE = "extract_brand_sentiment_phrases"
+TEMPLATE_KEY = "extract_brand_sentiment_phrases"
+
+
+class LLMClientProtocol(Protocol):
+    async def generate_structured(
+        self, request: AgentLLMRequest
+    ) -> AgentLLMResult | AgentLLMFailure:
+        ...
+
+
+def match_prompt_brand(
+    prompt_text: str,
+    brand_name: str,
+    aliases: tuple[str, ...] = (),
+) -> str | None:
+    """Prompt 文案命中目标品牌名或启用别名时返回命中词，否则 None。"""
+    text = (prompt_text or "").casefold()
+    candidates: list[str] = []
+    name = (brand_name or "").strip()
+    if name:
+        candidates.append(name)
+    for alias in aliases:
+        value = (alias or "").strip()
+        if value and value not in candidates:
+            candidates.append(value)
+    # 较长候选优先，避免短别名抢先误匹配更具体词
+    candidates.sort(key=len, reverse=True)
+    for candidate in candidates:
+        if candidate.casefold() in text:
+            return candidate
+    return None
+
+
+def _normalize_phrase(value: str) -> str:
+    return " ".join((value or "").strip().split())
+
+
+def _evidence_in_answer(evidence_text: str, answer_text: str) -> bool:
+    """校验 evidence_text 是否来自回答原文（子串匹配）。"""
+    evidence = (evidence_text or "").strip()
+    if not evidence:
+        return False
+    return evidence in (answer_text or "")
+
+
+def _disable_thinking_extra_body() -> dict[str, bool]:
+    return {"enable_thinking": False}
+
+
+def _find_extraction(
+    db: Session, *, answer_id: int, brand_id: int
+) -> BrandSentimentExtraction | None:
+    return db.execute(
+        select(BrandSentimentExtraction).where(
+            BrandSentimentExtraction.answer_id == answer_id,
+            BrandSentimentExtraction.brand_id == brand_id,
+            BrandSentimentExtraction.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+
+
+def _upsert_extraction(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int,
+    answer_id: int,
+    prompt_id: int,
+    platform_code: str,
+    brand_id: int,
+    status: str,
+    matched_alias: str | None,
+    positive_phrase_count: int,
+    negative_phrase_count: int,
+    error_message: str | None,
+    started_at: datetime | None,
+    finished_at: datetime | None,
+) -> BrandSentimentExtraction:
+    existing = _find_extraction(db, answer_id=answer_id, brand_id=brand_id)
+    if existing is None:
+        row = BrandSentimentExtraction(
+            project_id=project_id,
+            run_id=run_id,
+            answer_id=answer_id,
+            prompt_id=prompt_id,
+            platform_code=platform_code,
+            brand_id=brand_id,
+            status=status,
+            matched_alias=matched_alias,
+            positive_phrase_count=positive_phrase_count,
+            negative_phrase_count=negative_phrase_count,
+            error_message=error_message,
+            started_at=started_at,
+            finished_at=finished_at,
+        )
+        db.add(row)
+        return row
+    existing.project_id = project_id
+    existing.run_id = run_id
+    existing.prompt_id = prompt_id
+    existing.platform_code = platform_code
+    existing.status = status
+    existing.matched_alias = matched_alias
+    existing.positive_phrase_count = positive_phrase_count
+    existing.negative_phrase_count = negative_phrase_count
+    existing.error_message = error_message
+    existing.started_at = started_at
+    existing.finished_at = finished_at
+    existing.is_deleted = False
+    existing.deleted_at = None
+    return existing
+
+
+def _replace_phrases_for_answer(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int,
+    answer_id: int,
+    prompt_id: int,
+    platform_code: str,
+    brand_id: int,
+    items: list[dict[str, Any]],
+    model_provider: str | None,
+    model_name: str | None,
+) -> tuple[int, int]:
+    existing_rows = list(
+        db.execute(
+            select(BrandSentimentPhrase).where(
+                BrandSentimentPhrase.answer_id == answer_id,
+                BrandSentimentPhrase.brand_id == brand_id,
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for row in existing_rows:
+        db.delete(row)
+    db.flush()
+
+    seen: set[tuple[str, str]] = set()
+    positive = 0
+    negative = 0
+    for item in items:
+        sentiment = str(item["sentiment"])
+        normalized = _normalize_phrase(str(item["normalized_phrase"]))
+        raw_phrase = _normalize_phrase(str(item["raw_phrase"]))
+        if not normalized or not raw_phrase:
+            continue
+        key = (sentiment, normalized)
+        if key in seen:
+            continue
+        seen.add(key)
+        db.add(
+            BrandSentimentPhrase(
+                project_id=project_id,
+                run_id=run_id,
+                answer_id=answer_id,
+                prompt_id=prompt_id,
+                platform_code=platform_code,
+                brand_id=brand_id,
+                sentiment=sentiment,
+                raw_phrase=raw_phrase[:100],
+                normalized_phrase=normalized[:100],
+                evidence_text=str(item["evidence_text"]),
+                confidence=Decimal(str(item["confidence"])),
+                extraction_model_provider=model_provider,
+                extraction_model_name=model_name,
+            )
+        )
+        if sentiment == "positive":
+            positive += 1
+        elif sentiment == "negative":
+            negative += 1
+    return positive, negative
+
+
+def _find_metric_snapshot(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int,
+    metric_code: str,
+    platform_code: str,
+    brand_id: int,
+) -> MetricSnapshot | None:
+    return db.execute(
+        select(MetricSnapshot).where(
+            MetricSnapshot.project_id == project_id,
+            MetricSnapshot.run_id == run_id,
+            MetricSnapshot.metric_code == metric_code,
+            MetricSnapshot.platform_code == platform_code,
+            MetricSnapshot.brand_id == brand_id,
+            MetricSnapshot.prompt_id.is_(None),
+        )
+    ).scalar_one_or_none()
+
+
+def _save_metric_snapshot(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int,
+    platform_code: str,
+    brand_id: int,
+    metric_code: str,
+    numerator: int,
+    denominator: int,
+    metric_json: dict[str, Any],
+    prompt_set_version: str,
+) -> None:
+    rate = compute_rate(numerator, denominator)
+    payload = {
+        "project_id": project_id,
+        "run_id": run_id,
+        "platform_code": platform_code,
+        "brand_id": brand_id,
+        "prompt_id": None,
+        "metric_code": metric_code,
+        "numerator": Decimal(numerator),
+        "denominator": Decimal(denominator),
+        "metric_value": rate,
+        "metric_json": metric_json,
+        "prompt_set_version": prompt_set_version,
+        "is_comparable": True,
+        "completeness_rate": Decimal("1") if denominator > 0 else Decimal("0"),
+        "snapshot_at": now_store(),
+    }
+    existing = _find_metric_snapshot(
+        db,
+        project_id=project_id,
+        run_id=run_id,
+        metric_code=metric_code,
+        platform_code=platform_code,
+        brand_id=brand_id,
+    )
+    if existing is None:
+        db.add(MetricSnapshot(**payload))
+        return
+    for key, value in payload.items():
+        setattr(existing, key, value)
+    existing.is_deleted = False
+    existing.deleted_at = None
+
+
+def _write_platform_metrics(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int,
+    brand_id: int,
+    prompt_set_version: str,
+    platform_codes: list[str],
+) -> None:
+    extractions = list(
+        db.execute(
+            select(BrandSentimentExtraction).where(
+                BrandSentimentExtraction.run_id == run_id,
+                BrandSentimentExtraction.brand_id == brand_id,
+                BrandSentimentExtraction.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    phrases = list(
+        db.execute(
+            select(BrandSentimentPhrase).where(
+                BrandSentimentPhrase.run_id == run_id,
+                BrandSentimentPhrase.brand_id == brand_id,
+                BrandSentimentPhrase.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    phrase_answers = {
+        (row.platform_code, row.sentiment, row.answer_id) for row in phrases
+    }
+
+    for platform_code in platform_codes:
+        platform_extractions = [
+            row for row in extractions if row.platform_code == platform_code
+        ]
+        success_rows = [row for row in platform_extractions if row.status == "success"]
+        failed_count = sum(1 for row in platform_extractions if row.status == "failed")
+        evaluable = len(success_rows)
+        positive_answers = {
+            answer_id
+            for code, sentiment, answer_id in phrase_answers
+            if code == platform_code and sentiment == "positive"
+        }
+        negative_answers = {
+            answer_id
+            for code, sentiment, answer_id in phrase_answers
+            if code == platform_code and sentiment == "negative"
+        }
+        prompt_ids = sorted({row.prompt_id for row in success_rows})
+        metric_json = {
+            "evaluable_answer_count": evaluable,
+            "positive_answer_count": len(positive_answers),
+            "negative_answer_count": len(negative_answers),
+            "extraction_failed_count": failed_count,
+            "prompt_ids": prompt_ids,
+            "prompt_type_filter": None,
+            "daily_latest_run": True,
+        }
+        _save_metric_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            platform_code=platform_code,
+            brand_id=brand_id,
+            metric_code=METRIC_POSITIVE,
+            numerator=len(positive_answers),
+            denominator=evaluable,
+            metric_json=metric_json,
+            prompt_set_version=prompt_set_version,
+        )
+        _save_metric_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            platform_code=platform_code,
+            brand_id=brand_id,
+            metric_code=METRIC_NEGATIVE,
+            numerator=len(negative_answers),
+            denominator=evaluable,
+            metric_json=metric_json,
+            prompt_set_version=prompt_set_version,
+        )
+
+
+async def extract_brand_sentiment_for_run(
+    db: Session,
+    *,
+    run_id: int,
+    project_id: int,
+    brand_id: int,
+    brand_name: str,
+    aliases: tuple[str, ...],
+    platform_codes: list[str],
+    prompt_set_version: str,
+    answers: list[dict[str, Any]],
+    llm_client: LLMClientProtocol,
+) -> dict[str, Any]:
+    """对 Prompt 文案命中目标品牌/别名的回答提取情绪短语并落库。
+
+    失败只写 extraction=failed，不抛出、不改主 run 状态。
+    """
+    prompt_ids = sorted({int(item["prompt_id"]) for item in answers})
+    prompts = {
+        row.id: row
+        for row in db.execute(select(Prompt).where(Prompt.id.in_(prompt_ids or [-1])))
+        .scalars()
+        .all()
+    }
+
+    extracted_count = 0
+    failed_count = 0
+    skipped_count = 0
+
+    for item in answers:
+        answer_id = int(item["answer_id"])
+        prompt_id = int(item["prompt_id"])
+        platform_code = str(item["platform_code"])
+        answer_text = str(item.get("normalized_text") or "")
+        prompt = prompts.get(prompt_id)
+        if prompt is None:
+            started = now_store()
+            _upsert_extraction(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                answer_id=answer_id,
+                prompt_id=prompt_id,
+                platform_code=platform_code,
+                brand_id=brand_id,
+                status="skipped",
+                matched_alias=None,
+                positive_phrase_count=0,
+                negative_phrase_count=0,
+                error_message="prompt_missing",
+                started_at=started,
+                finished_at=now_store(),
+            )
+            _replace_phrases_for_answer(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                answer_id=answer_id,
+                prompt_id=prompt_id,
+                platform_code=platform_code,
+                brand_id=brand_id,
+                items=[],
+                model_provider=None,
+                model_name=None,
+            )
+            skipped_count += 1
+            continue
+        matched = match_prompt_brand(prompt.prompt_text, brand_name, aliases)
+        if matched is None:
+            started = now_store()
+            _upsert_extraction(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                answer_id=answer_id,
+                prompt_id=prompt_id,
+                platform_code=platform_code,
+                brand_id=brand_id,
+                status="skipped",
+                matched_alias=None,
+                positive_phrase_count=0,
+                negative_phrase_count=0,
+                error_message="prompt_not_matched",
+                started_at=started,
+                finished_at=now_store(),
+            )
+            _replace_phrases_for_answer(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                answer_id=answer_id,
+                prompt_id=prompt_id,
+                platform_code=platform_code,
+                brand_id=brand_id,
+                items=[],
+                model_provider=None,
+                model_name=None,
+            )
+            skipped_count += 1
+            continue
+
+        started = now_store()
+        request = AgentLLMRequest(
+            template_key=TEMPLATE_KEY,
+            variables={
+                "brand_name": brand_name,
+                "aliases": "、".join(aliases) if aliases else "无",
+                "matched_alias": matched,
+                "prompt_type": prompt.prompt_type,
+                "platform_code": platform_code,
+                "prompt_text": prompt.prompt_text,
+                "answer_text": answer_text,
+                "answer_id": str(answer_id),
+            },
+            output_schema=BrandSentimentPhrasesLLMOutput,
+            agent_code=AGENT_CODE,
+            request_id=f"run-{run_id}-answer-{answer_id}-{AGENT_CODE}",
+            extra_body=_disable_thinking_extra_body(),
+        )
+        try:
+            result = await llm_client.generate_structured(request)
+        except Exception as exc:  # noqa: BLE001 - 隔离增强分析失败
+            logger.warning(
+                "brand sentiment extract raised run_id=%s answer_id=%s err=%s",
+                run_id,
+                answer_id,
+                type(exc).__name__,
+            )
+            _upsert_extraction(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                answer_id=answer_id,
+                prompt_id=prompt_id,
+                platform_code=platform_code,
+                brand_id=brand_id,
+                status="failed",
+                matched_alias=matched,
+                positive_phrase_count=0,
+                negative_phrase_count=0,
+                error_message=str(exc)[:500],
+                started_at=started,
+                finished_at=now_store(),
+            )
+            _replace_phrases_for_answer(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                answer_id=answer_id,
+                prompt_id=prompt_id,
+                platform_code=platform_code,
+                brand_id=brand_id,
+                items=[],
+                model_provider=None,
+                model_name=None,
+            )
+            failed_count += 1
+            continue
+
+        finished = now_store()
+        if isinstance(result, AgentLLMFailure):
+            _upsert_extraction(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                answer_id=answer_id,
+                prompt_id=prompt_id,
+                platform_code=platform_code,
+                brand_id=brand_id,
+                status="failed",
+                matched_alias=matched,
+                positive_phrase_count=0,
+                negative_phrase_count=0,
+                error_message=(result.error_message or result.error_code)[:500],
+                started_at=started,
+                finished_at=finished,
+            )
+            _replace_phrases_for_answer(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                answer_id=answer_id,
+                prompt_id=prompt_id,
+                platform_code=platform_code,
+                brand_id=brand_id,
+                items=[],
+                model_provider=None,
+                model_name=None,
+            )
+            failed_count += 1
+            continue
+
+        parsed = result.parsed
+        assert isinstance(parsed, BrandSentimentPhrasesLLMOutput)
+        item_payloads: list[dict[str, Any]] = []
+        invalid_evidence_count = 0
+        for phrase in parsed.items:
+            if phrase.sentiment.value not in {"positive", "negative"}:
+                continue
+            evidence = str(phrase.evidence_text or "")
+            if not _evidence_in_answer(evidence, answer_text):
+                invalid_evidence_count += 1
+                continue
+            item_payloads.append(
+                {
+                    "sentiment": phrase.sentiment.value,
+                    "raw_phrase": phrase.raw_phrase,
+                    "normalized_phrase": phrase.normalized_phrase,
+                    "evidence_text": evidence,
+                    "confidence": phrase.confidence,
+                }
+            )
+
+        # LLM 返回了条目但全部证据非法：视为无效输出，记 failed 并清空旧短语
+        if parsed.items and not item_payloads and invalid_evidence_count > 0:
+            _upsert_extraction(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                answer_id=answer_id,
+                prompt_id=prompt_id,
+                platform_code=platform_code,
+                brand_id=brand_id,
+                status="failed",
+                matched_alias=matched,
+                positive_phrase_count=0,
+                negative_phrase_count=0,
+                error_message=(
+                    f"invalid evidence_text: {invalid_evidence_count} item(s) "
+                    "not found in answer"
+                )[:500],
+                started_at=started,
+                finished_at=finished,
+            )
+            _replace_phrases_for_answer(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                answer_id=answer_id,
+                prompt_id=prompt_id,
+                platform_code=platform_code,
+                brand_id=brand_id,
+                items=[],
+                model_provider=None,
+                model_name=None,
+            )
+            failed_count += 1
+            continue
+
+        positive_count, negative_count = _replace_phrases_for_answer(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            answer_id=answer_id,
+            prompt_id=prompt_id,
+            platform_code=platform_code,
+            brand_id=brand_id,
+            items=item_payloads,
+            model_provider=None,
+            model_name=result.model,
+        )
+        _upsert_extraction(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            answer_id=answer_id,
+            prompt_id=prompt_id,
+            platform_code=platform_code,
+            brand_id=brand_id,
+            status="success",
+            matched_alias=matched,
+            positive_phrase_count=positive_count,
+            negative_phrase_count=negative_count,
+            error_message=None,
+            started_at=started,
+            finished_at=finished,
+        )
+        extracted_count += 1
+
+    db.flush()
+    _write_platform_metrics(
+        db,
+        project_id=project_id,
+        run_id=run_id,
+        brand_id=brand_id,
+        prompt_set_version=prompt_set_version,
+        platform_codes=platform_codes,
+    )
+    db.commit()
+    return {
+        "extracted_count": extracted_count,
+        "failed_count": failed_count,
+        "skipped_count": skipped_count,
+    }
+
+
+def _parse_platform_codes(platform_codes: list[str] | None) -> list[str] | None:
+    if not platform_codes:
+        return None
+    values = [code.strip() for code in platform_codes if code and code.strip()]
+    return values or None
+
+
+def _parse_prompt_ids(prompt_ids: list[int] | None) -> list[int] | None:
+    if not prompt_ids:
+        return None
+    values = [int(value) for value in prompt_ids if int(value) > 0]
+    return values or None
+
+
+def _rate_str(numerator: int, denominator: int) -> str | None:
+    rate = compute_rate(numerator, denominator)
+    return str(rate) if rate is not None else None
+
+
+def get_brand_sentiment_filters(db: Session, project_id: int) -> dict[str, Any]:
+    require_active_project(db, project_id)
+    return {
+        "sentiments": [
+            {"value": "positive", "label": "正向"},
+            {"value": "negative", "label": "负向"},
+        ],
+        "note": (
+            "项目、平台、Prompt、Prompt 类型请复用现有 projects / platforms / "
+            "prompt-sets 接口。"
+        ),
+    }
+
+
+def get_brand_sentiment_trend(
+    db: Session,
+    *,
+    project_id: int,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    platform_codes: list[str] | None = None,
+    prompt_ids: list[int] | None = None,
+    prompt_type: str | None = None,
+) -> dict[str, Any]:
+    project = require_active_project(db, project_id)
+    scope = resolve_history_scope(
+        db,
+        project_id,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    platforms_filter = _parse_platform_codes(platform_codes)
+    prompt_id_filter = _parse_prompt_ids(prompt_ids)
+    prompt_type_value = (prompt_type or "").strip() or None
+
+    run_date_map = {run_id: day.isoformat() for run_id, day in scope.run_dates}
+    run_ids = list(scope.run_ids)
+    if not run_ids:
+        return {"items": [], "data_scope": scope_payload(scope)}
+
+    runs = {
+        row.id: row
+        for row in db.execute(select(MonitorRun).where(MonitorRun.id.in_(run_ids)))
+        .scalars()
+        .all()
+    }
+    platform_names = {
+        row.platform_code: row.platform_name
+        for row in db.execute(select(AIPlatform)).scalars().all()
+    }
+
+    extraction_query = select(BrandSentimentExtraction).where(
+        BrandSentimentExtraction.project_id == project_id,
+        BrandSentimentExtraction.run_id.in_(run_ids),
+        BrandSentimentExtraction.is_deleted.is_(False),
+    )
+    if platforms_filter:
+        extraction_query = extraction_query.where(
+            BrandSentimentExtraction.platform_code.in_(platforms_filter)
+        )
+    if prompt_id_filter:
+        extraction_query = extraction_query.where(
+            BrandSentimentExtraction.prompt_id.in_(prompt_id_filter)
+        )
+    extractions = list(db.execute(extraction_query).scalars().all())
+
+    if prompt_type_value:
+        prompt_rows = {
+            row.id: row.prompt_type
+            for row in db.execute(
+                select(Prompt).where(
+                    Prompt.id.in_({row.prompt_id for row in extractions} or {-1})
+                )
+            )
+            .scalars()
+            .all()
+        }
+        extractions = [
+            row
+            for row in extractions
+            if prompt_rows.get(row.prompt_id) == prompt_type_value
+        ]
+
+    phrase_query = select(BrandSentimentPhrase).where(
+        BrandSentimentPhrase.project_id == project_id,
+        BrandSentimentPhrase.run_id.in_(run_ids),
+        BrandSentimentPhrase.is_deleted.is_(False),
+    )
+    if platforms_filter:
+        phrase_query = phrase_query.where(
+            BrandSentimentPhrase.platform_code.in_(platforms_filter)
+        )
+    if prompt_id_filter:
+        phrase_query = phrase_query.where(
+            BrandSentimentPhrase.prompt_id.in_(prompt_id_filter)
+        )
+    phrases = list(db.execute(phrase_query).scalars().all())
+    if prompt_type_value:
+        allowed_prompt_ids = {row.prompt_id for row in extractions}
+        phrases = [row for row in phrases if row.prompt_id in allowed_prompt_ids]
+
+    grouped: dict[tuple[str, str, int], dict[str, Any]] = {}
+    for extraction in extractions:
+        date_key = run_date_map.get(extraction.run_id)
+        if date_key is None:
+            continue
+        # skipped 仅用于审计完整性，不进入趋势分母/分子，也不单独造空点
+        if extraction.status == "skipped":
+            continue
+        key = (date_key, extraction.platform_code, extraction.run_id)
+        bucket = grouped.setdefault(
+            key,
+            {
+                "date": date_key,
+                "run_id": extraction.run_id,
+                "run_no": (runs.get(extraction.run_id).run_no if runs.get(extraction.run_id) else None),
+                "platform_code": extraction.platform_code,
+                "platform_name": platform_names.get(
+                    extraction.platform_code, extraction.platform_code
+                ),
+                "success_answer_ids": set(),
+                "failed_count": 0,
+                "positive_answer_ids": set(),
+                "negative_answer_ids": set(),
+            },
+        )
+        if extraction.status == "success":
+            bucket["success_answer_ids"].add(extraction.answer_id)
+        elif extraction.status == "failed":
+            bucket["failed_count"] += 1
+
+    for phrase in phrases:
+        date_key = run_date_map.get(phrase.run_id)
+        if date_key is None:
+            continue
+        key = (date_key, phrase.platform_code, phrase.run_id)
+        bucket = grouped.get(key)
+        if bucket is None:
+            continue
+        if phrase.sentiment == "positive":
+            bucket["positive_answer_ids"].add(phrase.answer_id)
+        elif phrase.sentiment == "negative":
+            bucket["negative_answer_ids"].add(phrase.answer_id)
+
+    items: list[dict[str, Any]] = []
+    for key in sorted(grouped.keys()):
+        bucket = grouped[key]
+        evaluable = len(bucket["success_answer_ids"])
+        positive_count = len(bucket["positive_answer_ids"])
+        negative_count = len(bucket["negative_answer_ids"])
+        items.append(
+            {
+                "date": bucket["date"],
+                "run_id": bucket["run_id"],
+                "run_no": bucket["run_no"],
+                "platform_code": bucket["platform_code"],
+                "platform_name": bucket["platform_name"],
+                "evaluable_answer_count": evaluable,
+                "positive_answer_count": positive_count,
+                "negative_answer_count": negative_count,
+                "extraction_failed_count": bucket["failed_count"],
+                "positive_rate": _rate_str(positive_count, evaluable),
+                "negative_rate": _rate_str(negative_count, evaluable),
+                "timezone": project.timezone,
+            }
+        )
+
+    # 确保筛选平台在无提取时也按 daily-latest run 露出空点（仅当请求了平台）
+    if platforms_filter:
+        existing = {(item["date"], item["platform_code"]) for item in items}
+        for run_id, day in scope.run_dates:
+            run = runs.get(run_id)
+            if run is None:
+                continue
+            date_key = day.isoformat()
+            for platform_code in platforms_filter:
+                if (date_key, platform_code) in existing:
+                    continue
+                if platform_code not in (run.platform_codes or []):
+                    continue
+                items.append(
+                    {
+                        "date": date_key,
+                        "run_id": run_id,
+                        "run_no": run.run_no,
+                        "platform_code": platform_code,
+                        "platform_name": platform_names.get(platform_code, platform_code),
+                        "evaluable_answer_count": 0,
+                        "positive_answer_count": 0,
+                        "negative_answer_count": 0,
+                        "extraction_failed_count": 0,
+                        "positive_rate": None,
+                        "negative_rate": None,
+                        "timezone": project.timezone,
+                    }
+                )
+        items.sort(key=lambda row: (row["date"], row["platform_code"]))
+
+    return {"items": items, "data_scope": scope_payload(scope)}
+
+
+def list_brand_sentiment_phrases(
+    db: Session,
+    *,
+    project_id: int,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    platform_codes: list[str] | None = None,
+    prompt_ids: list[int] | None = None,
+    prompt_type: str | None = None,
+    sentiment: str | None = None,
+    keyword: str | None = None,
+) -> dict[str, Any]:
+    require_active_project(db, project_id)
+    scope = resolve_history_scope(
+        db,
+        project_id,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    run_ids = list(scope.run_ids)
+    if not run_ids:
+        return {"items": [], "data_scope": scope_payload(scope)}
+
+    platforms_filter = _parse_platform_codes(platform_codes)
+    prompt_id_filter = _parse_prompt_ids(prompt_ids)
+    prompt_type_value = (prompt_type or "").strip() or None
+    sentiment_value = (sentiment or "").strip() or None
+    if sentiment_value and sentiment_value not in {"positive", "negative"}:
+        from app.core.exceptions import BusinessException
+
+        raise BusinessException(
+            message="sentiment 仅支持 positive 或 negative",
+            code=40001,
+            status_code=400,
+        )
+    keyword_value = (keyword or "").strip() or None
+
+    query = select(BrandSentimentPhrase).where(
+        BrandSentimentPhrase.project_id == project_id,
+        BrandSentimentPhrase.run_id.in_(run_ids),
+        BrandSentimentPhrase.is_deleted.is_(False),
+    )
+    if platforms_filter:
+        query = query.where(BrandSentimentPhrase.platform_code.in_(platforms_filter))
+    if prompt_id_filter:
+        query = query.where(BrandSentimentPhrase.prompt_id.in_(prompt_id_filter))
+    if sentiment_value:
+        query = query.where(BrandSentimentPhrase.sentiment == sentiment_value)
+    if keyword_value:
+        like = f"%{keyword_value}%"
+        query = query.where(
+            BrandSentimentPhrase.normalized_phrase.like(like)
+            | BrandSentimentPhrase.raw_phrase.like(like)
+        )
+    phrases = list(db.execute(query).scalars().all())
+
+    if prompt_type_value:
+        prompt_types = {
+            row.id: row.prompt_type
+            for row in db.execute(
+                select(Prompt).where(
+                    Prompt.id.in_({row.prompt_id for row in phrases} or {-1})
+                )
+            )
+            .scalars()
+            .all()
+        }
+        phrases = [
+            row
+            for row in phrases
+            if prompt_types.get(row.prompt_id) == prompt_type_value
+        ]
+
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for phrase in phrases:
+        key = (phrase.sentiment, phrase.normalized_phrase)
+        bucket = groups.setdefault(
+            key,
+            {
+                "sentiment": phrase.sentiment,
+                "normalized_phrase": phrase.normalized_phrase,
+                "answer_ids": set(),
+                "raw_phrases": set(),
+                "platforms": defaultdict(set),
+                "latest_seen_at": phrase.created_at,
+            },
+        )
+        bucket["answer_ids"].add(phrase.answer_id)
+        bucket["raw_phrases"].add(phrase.raw_phrase)
+        bucket["platforms"][phrase.platform_code].add(phrase.answer_id)
+        if phrase.created_at and (
+            bucket["latest_seen_at"] is None
+            or phrase.created_at > bucket["latest_seen_at"]
+        ):
+            bucket["latest_seen_at"] = phrase.created_at
+
+    items = []
+    for bucket in groups.values():
+        items.append(
+            {
+                "sentiment": bucket["sentiment"],
+                "normalized_phrase": bucket["normalized_phrase"],
+                "answer_count": len(bucket["answer_ids"]),
+                "raw_phrase_count": len(bucket["raw_phrases"]),
+                "platform_breakdown": [
+                    {
+                        "platform_code": code,
+                        "answer_count": len(answer_ids),
+                    }
+                    for code, answer_ids in sorted(bucket["platforms"].items())
+                ],
+                "latest_seen_at": bucket["latest_seen_at"],
+            }
+        )
+    items.sort(
+        key=lambda row: (-row["answer_count"], row["sentiment"], row["normalized_phrase"])
+    )
+    return {"items": items, "data_scope": scope_payload(scope)}
+
+
+def list_brand_sentiment_phrase_answers(
+    db: Session,
+    *,
+    project_id: int,
+    normalized_phrase: str,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    platform_codes: list[str] | None = None,
+    prompt_ids: list[int] | None = None,
+    prompt_type: str | None = None,
+    sentiment: str | None = None,
+    keyword: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> dict[str, Any]:
+    require_active_project(db, project_id)
+    scope = resolve_history_scope(
+        db,
+        project_id,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    run_ids = list(scope.run_ids)
+    phrase_value = unquote(normalized_phrase or "").strip()
+    if not phrase_value or not run_ids:
+        return {
+            "items": [],
+            "total": 0,
+            "page": page,
+            "page_size": page_size,
+            "data_scope": scope_payload(scope),
+        }
+
+    platforms_filter = _parse_platform_codes(platform_codes)
+    prompt_id_filter = _parse_prompt_ids(prompt_ids)
+    prompt_type_value = (prompt_type or "").strip() or None
+    sentiment_value = (sentiment or "").strip() or None
+    if sentiment_value and sentiment_value not in {"positive", "negative"}:
+        from app.core.exceptions import BusinessException
+
+        raise BusinessException(
+            message="sentiment 仅支持 positive 或 negative",
+            code=40001,
+            status_code=400,
+        )
+
+    query = (
+        select(BrandSentimentPhrase)
+        .where(
+            BrandSentimentPhrase.project_id == project_id,
+            BrandSentimentPhrase.run_id.in_(run_ids),
+            BrandSentimentPhrase.normalized_phrase == phrase_value,
+            BrandSentimentPhrase.is_deleted.is_(False),
+        )
+        .order_by(BrandSentimentPhrase.id.desc())
+    )
+    if platforms_filter:
+        query = query.where(BrandSentimentPhrase.platform_code.in_(platforms_filter))
+    if prompt_id_filter:
+        query = query.where(BrandSentimentPhrase.prompt_id.in_(prompt_id_filter))
+    if sentiment_value:
+        query = query.where(BrandSentimentPhrase.sentiment == sentiment_value)
+    keyword_value = (keyword or "").strip() or None
+    if keyword_value:
+        # 下钻继承 phrases 的 keyword：仅当归一/原始短语仍匹配时返回
+        like = f"%{keyword_value}%"
+        query = query.where(
+            BrandSentimentPhrase.normalized_phrase.like(like)
+            | BrandSentimentPhrase.raw_phrase.like(like)
+        )
+    phrases = list(db.execute(query).scalars().all())
+
+    if prompt_type_value:
+        prompt_types = {
+            row.id: row.prompt_type
+            for row in db.execute(
+                select(Prompt).where(
+                    Prompt.id.in_({row.prompt_id for row in phrases} or {-1})
+                )
+            )
+            .scalars()
+            .all()
+        }
+        phrases = [
+            row
+            for row in phrases
+            if prompt_types.get(row.prompt_id) == prompt_type_value
+        ]
+
+    total = len(phrases)
+    start = max(page - 1, 0) * page_size
+    page_rows = phrases[start : start + page_size]
+    if not page_rows:
+        return {
+            "items": [],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "data_scope": scope_payload(scope),
+        }
+
+    answer_ids = [row.answer_id for row in page_rows]
+    prompt_ids_needed = {row.prompt_id for row in page_rows}
+    run_ids_needed = {row.run_id for row in page_rows}
+
+    answers = {
+        row.id: row
+        for row in db.execute(select(Answer).where(Answer.id.in_(answer_ids)))
+        .scalars()
+        .all()
+    }
+    prompts = {
+        row.id: row
+        for row in db.execute(select(Prompt).where(Prompt.id.in_(prompt_ids_needed)))
+        .scalars()
+        .all()
+    }
+    runs = {
+        row.id: row
+        for row in db.execute(select(MonitorRun).where(MonitorRun.id.in_(run_ids_needed)))
+        .scalars()
+        .all()
+    }
+    platform_names = {
+        row.platform_code: row.platform_name
+        for row in db.execute(select(AIPlatform)).scalars().all()
+    }
+
+    items = []
+    for phrase in page_rows:
+        answer = answers.get(phrase.answer_id)
+        prompt = prompts.get(phrase.prompt_id)
+        run = runs.get(phrase.run_id)
+        items.append(
+            {
+                "run_id": phrase.run_id,
+                "run_no": run.run_no if run else None,
+                "run_completed_at": run.completed_at if run else None,
+                "platform_code": phrase.platform_code,
+                "platform_name": platform_names.get(
+                    phrase.platform_code, phrase.platform_code
+                ),
+                "prompt_id": phrase.prompt_id,
+                "prompt_text": prompt.prompt_text if prompt else None,
+                "prompt_type": prompt.prompt_type if prompt else None,
+                "answer_id": phrase.answer_id,
+                "answer_text": (
+                    (answer.normalized_text or answer.raw_text) if answer else None
+                ),
+                "raw_phrase": phrase.raw_phrase,
+                "normalized_phrase": phrase.normalized_phrase,
+                "evidence_text": phrase.evidence_text,
+                "sentiment": phrase.sentiment,
+                "confidence": str(phrase.confidence),
+            }
+        )
+
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "data_scope": scope_payload(scope),
+    }

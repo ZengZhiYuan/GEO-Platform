@@ -6,6 +6,7 @@ from app.geo_monitoring.analysis.brands import BrandProfile, rank_value_for_posi
 from app.geo_monitoring.analysis.comprehensive_rankings import (
     ProviderRankHistogram,
     compute_comprehensive_brand_ranks,
+    order_by_mention_count,
 )
 
 
@@ -54,4 +55,44 @@ def test_same_metric_tuple_gets_competition_rank():
         ("a", 1),
         ("b", 2),
         ("c", 2),
+    ]
+
+
+def test_comprehensive_rank_can_exclude_unobserved_configured_brands():
+    rows = compute_comprehensive_brand_ranks(
+        (
+            ProviderRankHistogram(1, "target", "目标品牌", 1, 2, True),
+            ProviderRankHistogram(None, "unknown", "未知品牌", 2, 1, False),
+        ),
+        valid_answer_count=2,
+        configured_brands=(
+            BrandProfile(1, "目标品牌", "target"),
+            BrandProfile(2, "未出现竞品", "competitor"),
+        ),
+        decay_factor=Decimal("0.65"),
+        include_unobserved_configured=False,
+    )
+
+    assert [row.identity_key for row in rows] == ["brand:1", "provider:unknown"]
+
+
+def test_order_by_mention_count_assigns_competition_ranks_and_stable_order():
+    rows = compute_comprehensive_brand_ranks(
+        (
+            ProviderRankHistogram(None, "b", "B", 2, 3, False),
+            ProviderRankHistogram(None, "a", "A", 1, 3, False),
+            ProviderRankHistogram(None, "c", "C", 1, 1, False),
+        ),
+        valid_answer_count=3,
+        configured_brands=(),
+        decay_factor=Decimal("0.65"),
+        include_unobserved_configured=False,
+    )
+
+    ranked = order_by_mention_count(rows)
+
+    assert [(row.brand_name, rank) for row, rank in ranked] == [
+        ("A", 1),
+        ("B", 1),
+        ("C", 3),
     ]

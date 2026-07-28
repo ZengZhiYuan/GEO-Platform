@@ -2472,7 +2472,8 @@ def test_dashboard_overview_kpis_follow_time_filter(client, session_factory, mon
         row["valid_answer_count"] <= 2
         for row in filtered_data["recent_questions"]["items"]
     )
-    # 时间窗重算时平台卡指标与 KPI 同源（仅 early/qwen 计入；含自然+品牌导向共 2 条）。
+    # 时间窗重算时平台卡 valid_answer_count 与 KPI 同源（仅 early/qwen 计入；
+    # qwen 在窗口内有 1 自然 + 1 品牌导向 = 2 条有效回答，与 KPI valid_answer_count 一致）。
     filtered_platforms = [
         row["analysis"]
         for row in filtered_data["platforms"]
@@ -3769,11 +3770,13 @@ def test_dashboard_overview_time_filter_fails_clearly_when_contains_brand_snapsh
     assert "contains_brand" in str(exc.value)
 
 
-def test_project_trends_brand_metric_excludes_v1_snapshots(client, session_factory):
-    """Task 6 Step 5：同一 prompt_set_version 下混入 v1 + v2 品牌快照时，
-    /trends 必须只返回 v2 序列，不把两种样本池口径聚合到同一时间点。
+def test_project_trends_brand_metric_returns_all_snapshots_without_version_filter(
+    client, session_factory
+):
+    """逐条路径（per_platform）不按 calculation_version 过滤，v2 / v1 / legacy 快照全部返回。
 
-    通过两个 run（同 prompt_set_version）分别写入 v2 与 v1 快照模拟历史升级。
+    calculation_version 字段仅服务于综合排名跨 run 可比性，不作为品牌自然池指标的
+    趋势准入门槛。混入的 v1 / 缺字段 legacy 快照样常返回，出参不含 is_comparable 字段。
     """
     from app.geo_monitoring.models import MonitorRun
 
@@ -3820,7 +3823,7 @@ def test_project_trends_brand_metric_excludes_v1_snapshots(client, session_facto
                 "metric_scope": "organic_brand",
             },
         )
-        # v1 历史快照：旧全量池口径 3/4=0.75，应被过滤掉
+        # v1 历史快照：旧全量池口径 3/4=0.75，不再被过滤
         _add_trend_snapshot(
             db,
             project_id=project_id,
@@ -3837,7 +3840,7 @@ def test_project_trends_brand_metric_excludes_v1_snapshots(client, session_facto
                 "metric_scope": "all_valid",
             },
         )
-        # 缺字段的历史快照（更早期的 legacy v1）：也应被过滤掉
+        # 缺字段的历史快照（更早期的 legacy v1）：不再被过滤
         run3 = MonitorRun(
             run_no="RUN-V1-LEGACY-MISSING",
             project_id=project_id,
@@ -3865,7 +3868,7 @@ def test_project_trends_brand_metric_excludes_v1_snapshots(client, session_facto
             denominator=Decimal(6),
             metric_value=compute_rate(5, 6),
             snapshot_at=datetime(2026, 5, 30, 12, 0, tzinfo=timezone.utc),
-            # 显式 legacy dict 不含 calculation_version，触发 v2 过滤排除
+            # 显式 legacy dict 不含 calculation_version，不再被过滤
             metric_json={"legacy": True},
         )
         db.commit()
@@ -3877,21 +3880,24 @@ def test_project_trends_brand_metric_excludes_v1_snapshots(client, session_facto
     body = response.json()
     assert body["code"] == 0
     items = body["data"]["items"]
-    # 只保留 v2 那一条；v1（含 calc_ver=1 与缺字段）被排除
-    assert len(items) == 1
+    # 不挑口径：v2 + v1 + legacy 三条全部返回
+    assert len(items) == 3
+    # 出参不含 is_comparable 字段（该字段仅综合排名路径输出）
+    for item in items:
+        assert "is_comparable" not in item
+    # 按时间倒序：v2(6/2) -> v1(6/1) -> legacy(5/30)，数值各自正确
     assert Decimal(items[0]["metric_value"]) == Decimal("0.500000")
-    assert Decimal(items[0]["numerator"]) == Decimal(1)
-    assert Decimal(items[0]["denominator"]) == Decimal(2)
+    assert Decimal(items[1]["metric_value"]) == Decimal("0.750000")
+    assert Decimal(items[2]["metric_value"]) == Decimal("0.833333")
 
 
-def test_project_trends_overall_brand_metric_filters_v1_before_aggregation(
+def test_project_trends_overall_brand_metric_aggregates_all_versions(
     client, session_factory
 ):
-    """Task 6 Step 5：overall 聚合前必须先用 v2 过滤，避免 v1+v2 在同一时间点加和。
+    """overall 聚合不再按 calculation_version 过滤，v1 / v2 快照各自按 run 聚合返回。
 
     场景：run1（v2）两平台 1/2 各一条；run2（v1）两平台 3/4 各一条。
-    若过滤在聚合后做：会得到 (1+1+3+3)/(2+2+4+4)=0.6667（v1+v2 混合）；
-    正确：先过滤掉 v1，得到 (1+1)/(2+2)=0.5（仅 v2）。
+    两 run 分别聚合为两条趋势点，互不混合：run1 得 (1+1)/(2+2)=0.5，run2 得 (3+3)/(4+4)=0.75。
     """
     from app.geo_monitoring.models import MonitorRun
 
@@ -3962,12 +3968,17 @@ def test_project_trends_overall_brand_metric_filters_v1_before_aggregation(
     body = response.json()
     assert body["code"] == 0
     items = body["data"]["items"]
-    assert len(items) == 1
-    item = items[0]
-    # 仅 v2 加权：(1+1)/(2+2) = 0.5；若混入 v1 会得到 0.6667。
-    assert Decimal(item["numerator"]) == Decimal(2)
-    assert Decimal(item["denominator"]) == Decimal(4)
-    assert Decimal(item["metric_value"]) == Decimal("0.500000")
+    # 两 run 各自聚合为独立趋势点，不再按口径过滤
+    assert len(items) == 2
+    by_run = {item["run_id"]: item for item in items}
+    # run1（v2）：(1+1)/(2+2) = 0.5
+    assert Decimal(by_run[run1_id]["numerator"]) == Decimal(2)
+    assert Decimal(by_run[run1_id]["denominator"]) == Decimal(4)
+    assert Decimal(by_run[run1_id]["metric_value"]) == Decimal("0.500000")
+    # run2（v1）：(3+3)/(4+4) = 0.75，不再被过滤
+    assert Decimal(by_run[run2_id]["numerator"]) == Decimal(6)
+    assert Decimal(by_run[run2_id]["denominator"]) == Decimal(8)
+    assert Decimal(by_run[run2_id]["metric_value"]) == Decimal("0.750000")
 
 
 def test_project_trends_citation_metric_unaffected_by_v2_filter(

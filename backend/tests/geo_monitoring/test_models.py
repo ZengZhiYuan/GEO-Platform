@@ -344,3 +344,11 @@ def test_persist_monitor_run_with_aidso_collection_source_still_allowed(db):
 def test_persist_monitor_run_rejects_unknown_collection_source(db):
     with pytest.raises(IntegrityError):
         _seed_run(db, collection_source="unknown")
+
+
+def test_monitor_project_provider_screenshot_is_nullable():
+    from app.geo_monitoring.models import MonitorProject
+
+    table = MonitorProject.__table__
+    assert "provider_screenshot" in table.c
+    assert table.c.provider_screenshot.nullable is True

@@ -595,6 +595,7 @@ def _seed_taxonomy_conversation_run(db) -> dict[str, Any]:
             platform_code="qwen",
             idempotency_key=f"tax-{run.id}-{prompt.id}",
             status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
             completed_at=now,
             finished_at=now,
         )
