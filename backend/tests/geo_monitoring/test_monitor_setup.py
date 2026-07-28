@@ -565,3 +565,96 @@ def test_monitor_setup_rejects_renaming_target_to_active_competitor_name(
         },
     ).json()
     assert resp["code"] == 40012, resp
+
+
+def test_monitor_setup_save_accepts_none_and_valid_provider_screenshot():
+    from app.geo_monitoring.schemas import MonitorSetupSave
+
+    assert MonitorSetupSave().provider_screenshot is None
+    assert MonitorSetupSave(provider_screenshot=0).provider_screenshot == 0
+    assert MonitorSetupSave(provider_screenshot=2).provider_screenshot == 2
+
+
+def test_monitor_setup_save_rejects_invalid_provider_screenshot():
+    import pytest
+    from pydantic import ValidationError
+
+    from app.geo_monitoring.schemas import MonitorSetupSave
+
+    with pytest.raises(ValidationError):
+        MonitorSetupSave(provider_screenshot=3)
+
+
+def test_monitor_setup_save_rejects_bool_provider_screenshot():
+    import pytest
+    from pydantic import ValidationError
+
+    from app.geo_monitoring.schemas import MonitorSetupSave
+
+    with pytest.raises(ValidationError):
+        MonitorSetupSave(provider_screenshot=True)
+
+
+def test_get_monitor_setup_provider_screenshot_default_null(client, project_id):
+    data = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup"
+    ).json()["data"]
+    assert data["provider_screenshot"] is None
+
+
+def test_monitor_setup_persists_and_returns_provider_screenshot(
+    client, project_id, session_factory
+):
+    from app.geo_monitoring.models import AIPlatform
+    from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
+
+    with session_factory() as db:
+        db.add_all(AIPlatform(**platform) for platform in DEFAULT_PLATFORMS)
+        db.commit()
+
+    payload = {
+        "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+        "selected_platform_codes": ["molizhishu_doubao_web"],
+        "provider_screenshot": 1,
+        "activate_prompt_set": False,
+    }
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json=payload,
+    ).json()
+    assert saved["code"] == 0
+    assert saved["data"]["provider_screenshot"] == 1
+
+    loaded = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup"
+    ).json()["data"]
+    assert loaded["provider_screenshot"] == 1
+
+
+def test_monitor_setup_provider_screenshot_zero_round_trip(
+    client, project_id, session_factory
+):
+    """显式 0（关闭截图）必须与未自定义的 null 区分往返。"""
+    from app.geo_monitoring.models import AIPlatform
+    from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
+
+    with session_factory() as db:
+        db.add_all(AIPlatform(**platform) for platform in DEFAULT_PLATFORMS)
+        db.commit()
+
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={
+            "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+            "selected_platform_codes": ["molizhishu_doubao_web"],
+            "provider_screenshot": 0,
+            "activate_prompt_set": False,
+        },
+    ).json()
+    assert saved["code"] == 0
+    assert saved["data"]["provider_screenshot"] == 0
+
+    loaded = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup"
+    ).json()["data"]
+    assert loaded["provider_screenshot"] == 0

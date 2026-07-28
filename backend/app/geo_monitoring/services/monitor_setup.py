@@ -229,6 +229,7 @@ def get_monitor_setup(db: Session, project_id: int) -> dict:
         "selected_platform_codes": selected_platform_codes,
         "deep_thinking_enabled_by_platform": resolved_deep,
         "search_enabled_by_platform": resolved_search,
+        "provider_screenshot": project.provider_screenshot,
         "draft_prompt_set_id": draft_prompt_set.id if draft_prompt_set else None,
         "active_prompt_set_id": active_prompt_set.id if active_prompt_set else None,
     }
@@ -474,6 +475,7 @@ def persist_monitor_setup(
     project.default_platform_codes = selected_platform_codes
     project.deep_thinking_enabled_by_platform = stored_deep
     project.search_enabled_by_platform = stored_search
+    project.provider_screenshot = payload.provider_screenshot
     if payload.brand.official_domain:
         project.official_domain = payload.brand.official_domain
     return prompt_set
