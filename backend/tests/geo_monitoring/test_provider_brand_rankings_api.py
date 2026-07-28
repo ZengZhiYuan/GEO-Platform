@@ -18,6 +18,9 @@ from app.geo_monitoring.models import (
     PromptSet,
     QueryTask,
 )
+from app.geo_monitoring.services import (
+    provider_brand_analysis as provider_brand_service,
+)
 
 
 def _seed_molizhishu_rankings_run(
@@ -156,6 +159,61 @@ def _seed_molizhishu_rankings_run(
             "prompt_set_id": prompt_set.id,
             "answer_id": answer.id,
         }
+
+
+def _add_second_prompt_answer(session_factory, seeded: dict[str, Any]) -> int:
+    """Task 2 Step 1：在已 seed 的项目与 Run 下追加第二个 Prompt / QueryTask / Answer，
+    并写入一条仅在 allRankings 中出现、未被第一个 Prompt 观察到的「仅第二题品牌」排名。
+
+    helper 只追加数据，不返回任何断言；返回新 Prompt 的 id，供调用方按 prompt_ids 过滤。
+    """
+    with session_factory() as db:
+        prompt = Prompt(
+            prompt_set_id=seeded["prompt_set_id"],
+            prompt_code="q2",
+            prompt_text="第二个自然问题",
+            contains_brand=False,
+        )
+        db.add(prompt)
+        db.flush()
+        task = QueryTask(
+            run_id=seeded["run_id"],
+            prompt_id=prompt.id,
+            platform_code="molizhishu_doubao_web",
+            idempotency_key=f"RUN-PBR-Q2-{prompt.id}",
+            status="success",
+            request_json={"contains_brand": False},
+        )
+        db.add(task)
+        db.flush()
+        now = datetime.now(timezone.utc)
+        answer = Answer(
+            task_id=task.id,
+            platform_code="molizhishu_doubao_web",
+            prompt_id=prompt.id,
+            raw_text="第二个回答。",
+            normalized_text="第二个回答。",
+            collected_at=now,
+        )
+        db.add(answer)
+        db.flush()
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer.id,
+                provider_name="molizhishu",
+                brand_id=None,
+                provider_brand_name="仅第二题品牌",
+                normalized_brand_name="仅第二题品牌",
+                is_target=False,
+                in_all_rankings=True,
+                in_competitor_rankings=False,
+                all_rank=1,
+                effective_rank=1,
+                effective_rank_source="all_rankings",
+            )
+        )
+        db.commit()
+        return prompt.id
 
 
 def _add_run_with_target_rank(
@@ -1804,6 +1862,187 @@ def test_aggregate_all_observed_brand_rankings_all_valid_tolerates_missing_snaps
     assert len(target_rows) == 1
     assert target_rows[0].rank_observation_count == 3
 
+
+# ---------------------------------------------------------------------------
+# Task 2: prompt_ids 作用域 + 严格 allRankings 聚合
+# ---------------------------------------------------------------------------
+
+
+def test_all_rankings_mentions_filter_prompt_ids_and_keep_independent_denominator(
+    session_factory,
+):
+    """Task 2：``aggregate_all_rankings_mentioned_brands`` 按 ``prompt_ids`` 过滤品牌事实，
+    且分母（valid_answer_count）在 Answer+QueryTask 上独立统计——不依赖排名行。
+
+    场景：基础 Run 含 prompt q1（目标/竞品A/未知品牌三条排名），追加 prompt q2（仅第二题品牌）。
+    按 ``prompt_ids=(q2,)`` 调用：
+    - 分母 = 1（仅 q2 的 1 条 valid answer；q1 的 valid answer 因 prompt 过滤被排除）；
+    - 品牌事实只含 q2 的「仅第二题品牌」1 次观测，Q1 的目标/竞品A/未知品牌都不应出现。
+    """
+    seeded = _seed_molizhishu_rankings_run(session_factory)
+    prompt2_id = _add_second_prompt_answer(session_factory, seeded)
+
+    with session_factory() as db:
+        rows, valid_answer_count = (
+            provider_brand_service.aggregate_all_rankings_mentioned_brands(
+                db,
+                project_id=seeded["project_id"],
+                run_ids=(seeded["run_id"],),
+                prompt_ids=(prompt2_id,),
+                platform_codes=None,
+                start_at=None,
+                end_at=None,
+            )
+        )
+
+    assert valid_answer_count == 1
+    assert [(row.brand_name, row.rank_observation_count) for row in rows] == [
+        ("仅第二题品牌", 1)
+    ]
+
+
+def test_all_rankings_mentions_excludes_non_all_rankings_facts_and_unobserved_configured(
+    session_factory,
+):
+    """Task 2 Step 8：严格 allRankings 提及聚合必须排除非 allRankings 来源的品牌事实，
+    且 ``include_unobserved_configured=False`` 使未观察的配置竞品不强制出现。
+
+    场景（基于 ``_seed_molizhishu_rankings_run`` 的 q1 自然 Prompt）：
+    - 基础三条均为 in_all_rankings=True（目标/竞品A/未知品牌）；
+    - 追加一条仅在 competitorRankings 中的「仅竞品榜品牌」（in_all_rankings=False,
+      competitor_rank=1, all_rank=None, effective_rank=1）；
+    - 追加一条仅 mentionPosition 的「仅目标位置品牌」（in_all_rankings=False,
+      mention_position=1, all_rank=None, effective_rank=1）；
+    - 项目下新增一个未观察的配置 competitor「未观察配置竞品」。
+
+    断言：仅竞品榜品牌 / 仅目标位置品牌 / 未观察配置竞品 都不出现在结果中；
+    既有的 in_all_rankings 品牌仍正常计入。
+    """
+    seeded = _seed_molizhishu_rankings_run(session_factory)
+    with session_factory() as db:
+        answer = db.get(Answer, seeded["answer_id"])
+        # 仅在 competitorRankings 的未知品牌：effective_rank 有值但 all_rank 为 None
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer.id,
+                provider_name="molizhishu",
+                brand_id=None,
+                provider_brand_name="仅竞品榜品牌",
+                normalized_brand_name="仅竞品榜品牌",
+                is_target=False,
+                in_all_rankings=False,
+                in_competitor_rankings=True,
+                competitor_rank=1,
+                all_rank=None,
+                effective_rank=1,
+                effective_rank_source="competitor_rankings",
+            )
+        )
+        # 仅在 mentionPosition 的目标品牌行：brand_id 指向已配置 target，all_rank=None。
+        # is_target=False 规避「每个 answer 仅一行 is_target=True」的部分唯一索引。
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer.id,
+                provider_name="molizhishu",
+                brand_id=seeded["target_brand_id"],
+                provider_brand_name="仅目标位置品牌",
+                normalized_brand_name="仅目标位置品牌",
+                is_target=False,
+                in_all_rankings=False,
+                in_competitor_rankings=False,
+                mention_position=1,
+                all_rank=None,
+                effective_rank=1,
+                effective_rank_source="mention_position",
+            )
+        )
+        # 项目下新增一个未观察的配置 competitor
+        db.add(
+            Brand(
+                project_id=seeded["project_id"],
+                brand_name="未观察配置竞品",
+                brand_type="competitor",
+                status="active",
+            )
+        )
+        db.commit()
+
+    with session_factory() as db:
+        rows, valid_answer_count = (
+            provider_brand_service.aggregate_all_rankings_mentioned_brands(
+                db,
+                project_id=seeded["project_id"],
+                run_ids=(seeded["run_id"],),
+                prompt_ids=None,
+                platform_codes=None,
+                start_at=None,
+                end_at=None,
+            )
+        )
+
+    brand_names = {row.brand_name for row in rows}
+    # 仅竞品榜 / 仅目标位置 / 未观察配置竞品 都不应出现
+    assert "仅竞品榜品牌" not in brand_names
+    assert "仅目标位置品牌" not in brand_names
+    assert "未观察配置竞品" not in brand_names
+    # 既有的 in_all_rankings 品牌仍正常计入
+    assert "目标品牌" in brand_names
+    assert "未知品牌" in brand_names
+    # 分母为该 Run 内 q1 的 1 条自然有效回答
+    assert valid_answer_count == 1
+
+
+def test_all_rankings_mentions_excludes_brand_directed_prompt_but_keeps_organic_empty_denominator(
+    session_factory,
+):
+    """Task 2 Step 9：自然样本池口径——品牌导向 Prompt 既不计入分子也不计入分母，
+    而无排名的自然有效回答仍进入分母。
+
+    场景（基于 ``_seed_molizhishu_mixed_scope_run``：1 自然 + 1 品牌导向，均排到目标 rank 1）：
+    - 品牌导向回答（contains_brand=True）：有 allRankings 行，但 ORGANIC_BRAND 作用域
+      应将其排除——既不出现在结果中（分子），也不计入分母；
+    - 自然回答（contains_brand=False）：进入分母，即便它没有任何 allRankings 行也应被算。
+    为验证「无排名仍进分母」，先把自然回答的排名行删除，制造「有效回答但无 allRankings」
+    的样本：分母仍为 1，但结果为空。
+    """
+    seeded = _seed_molizhishu_mixed_scope_run(session_factory)
+    # 删除自然回答的排名行，模拟「有效回答但未被排进 allRankings」
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        # 找到自然回答（contains_brand=False 的 task 对应的 answer）
+        organic_answer_id = db.execute(
+            select(Answer.id)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .where(
+                Answer.task_id == QueryTask.id,
+                QueryTask.run_id == run.id,
+                QueryTask.request_json["contains_brand"].as_boolean() == False,  # noqa: E712
+            )
+        ).scalar_one()
+        db.execute(
+            AnswerProviderBrandRanking.__table__.delete().where(
+                AnswerProviderBrandRanking.answer_id == organic_answer_id
+            )
+        )
+        db.commit()
+
+    with session_factory() as db:
+        rows, valid_answer_count = (
+            provider_brand_service.aggregate_all_rankings_mentioned_brands(
+                db,
+                project_id=seeded["project_id"],
+                run_ids=(seeded["run_id"],),
+                prompt_ids=None,
+                platform_codes=None,
+                start_at=None,
+                end_at=None,
+            )
+        )
+
+    # 分母 = 1（仅自然回答；品牌导向回答被 ORGANIC_BRAND 排除）
+    assert valid_answer_count == 1
+    # 自然回答无 allRankings 行 → 分子为空；品牌导向回答的 allRankings 行不会泄漏进来
+    assert rows == []
 
 
 # ---------------------------------------------------------------------------
