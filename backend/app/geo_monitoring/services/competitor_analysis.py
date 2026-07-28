@@ -24,6 +24,13 @@ from app.geo_monitoring.analysis.provider_rankings import (
     build_brand_mentions,
     rank_source_for,
 )
+from app.geo_monitoring.analysis.scopes import (
+    BRAND_METRIC_SCOPE,
+    CALCULATION_VERSION,
+    ProviderAnswerScope,
+    filter_organic_brand_answers,
+    read_contains_brand_snapshot,
+)
 from app.geo_monitoring.models import Answer, Brand, MonitorRun, QueryTask
 from app.geo_monitoring.services.analysis import PlatformAnalysis
 from app.geo_monitoring.services.dashboard import _select_latest_run
@@ -267,9 +274,16 @@ def _aggregate_from_brand_metrics(
     *,
     allowed_brand_ids: frozenset[int],
 ) -> dict[int, _AggBrandRow]:
+    # Task 8：快照聚合只接受 v2 + organic_brand 同口径数据。上层门禁
+    # `_analysis_rows_have_rank_competitiveness` 已保证整组快照同口径才进入本路径，
+    # 这里再做一次防御性校验：跳过任何 scope/version 不符的行，禁止混池。
     buckets: dict[int, _AggBrandRow] = {}
     for analysis_row in analysis_rows:
         metrics = ((analysis_row.summary_json or {}).get("metrics") or {})
+        if metrics.get("metric_scope") != BRAND_METRIC_SCOPE:
+            continue
+        if metrics.get("calculation_version") != CALCULATION_VERSION:
+            continue
         for row in metrics.get("brand_metrics") or []:
             brand_id = int(row["brand_id"])
             if brand_id not in allowed_brand_ids:
@@ -282,63 +296,40 @@ def _aggregate_from_brand_metrics(
     return buckets
 
 
-def _aggregate_from_top_competitors(
-    analysis_rows: list[PlatformAnalysis],
-    *,
-    target_brand: Brand,
-    allowed_brand_ids: frozenset[int],
-) -> dict[int, _AggBrandRow]:
-    buckets: dict[int, _AggBrandRow] = {}
-    for analysis_row in analysis_rows:
-        valid = int(analysis_row.valid_answer_count or 0)
-        target_bucket = buckets.setdefault(
-            target_brand.id,
-            _AggBrandRow(
-                brand_id=target_brand.id,
-                brand_name=target_brand.brand_name,
-            ),
-        )
-        target_bucket.mention_numerator += int(analysis_row.brand_mention_count or 0)
-        target_bucket.mention_denominator += valid
-        target_bucket.mention_count += int(analysis_row.brand_mention_count or 0)
-
-        for row in analysis_row.top_competitors or []:
-            brand_id = int(row["brand_id"])
-            if brand_id not in allowed_brand_ids:
-                continue
-            bucket = buckets.setdefault(
-                brand_id,
-                _AggBrandRow(brand_id=brand_id, brand_name=str(row.get("brand_name") or "")),
-            )
-            mention_answers = int(row.get("mention_answer_count") or 0)
-            bucket.mention_numerator += mention_answers
-            bucket.mention_denominator += valid
-            bucket.mention_count += mention_answers
-    return buckets
-
-
 def _aggregate_platform_analyses(
     analysis_rows: list[PlatformAnalysis],
     *,
-    target_brand: Brand,
     allowed_brand_ids: frozenset[int],
 ) -> dict[int, _AggBrandRow]:
+    # Task 8：删除 `_aggregate_from_top_competitors` 旧路径。任一平台缺少 v2
+    # brand_metrics 时，上层门禁已判定 must_recompute_answers=True；若答案也缺失，
+    # 则本路径不应再用 valid_answer_count 兜底凑数。这里在所有行均缺 v2 数据时
+    # 显式抛错（"明确失败"），其余情况按 v2 brand_metrics 池化。
     buckets: dict[int, _AggBrandRow] = {}
+    consumed_any_v2 = False
     for analysis_row in analysis_rows:
         metrics = ((analysis_row.summary_json or {}).get("metrics") or {})
+        is_v2 = (
+            metrics.get("metric_scope") == BRAND_METRIC_SCOPE
+            and metrics.get("calculation_version") == CALCULATION_VERSION
+        )
         brand_metrics = metrics.get("brand_metrics") or []
-        if brand_metrics:
-            row_buckets = _aggregate_from_brand_metrics(
-                [analysis_row],
-                allowed_brand_ids=allowed_brand_ids,
-            )
-        else:
-            row_buckets = _aggregate_from_top_competitors(
-                [analysis_row],
-                target_brand=target_brand,
-                allowed_brand_ids=allowed_brand_ids,
-            )
+        if not is_v2 or not brand_metrics:
+            # 缺 v2 brand_metrics：跳过本行；若全组都缺，下面统一抛错
+            continue
+        consumed_any_v2 = True
+        row_buckets = _aggregate_from_brand_metrics(
+            [analysis_row],
+            allowed_brand_ids=allowed_brand_ids,
+        )
         _merge_into_buckets(buckets, row_buckets)
+    if not consumed_any_v2:
+        # Task 8：所有平台均缺 v2 brand_metrics 且答案也缺失 -> 明确失败，
+        # 禁止退回旧 valid_answer_count 兜底凑数
+        raise BusinessException(
+            code=422,
+            message="缺少版本 2 brand_metrics 快照且无答案可重算，请重新触发分析",
+        )
     if buckets:
         _recompute_share_of_voice(buckets)
     return buckets
@@ -380,12 +371,16 @@ def _answer_filter_conditions(
 
 def _answer_input_from_row(answer: Answer, *, collection_source: str = "official") -> AnswerInput:
     task_status = answer.task.status if answer.task is not None else "failed"
+    # Task 5：严格读取 QueryTask.request_json.contains_brand 快照
+    request_json = answer.task.request_json if answer.task is not None else None
+    contains_brand = read_contains_brand_snapshot(request_json)
     return AnswerInput(
         answer_id=answer.id,
         prompt_id=answer.prompt_id,
         platform_code=answer.platform_code,
         task_status=task_status,
         normalized_text=answer.normalized_text or answer.raw_text or "",
+        contains_brand=contains_brand,
         brand_mentions=build_brand_mentions(answer, collection_source=collection_source),
         rank_source=rank_source_for(collection_source),
     )
@@ -440,8 +435,12 @@ def _aggregate_from_answers(
         _answer_input_from_row(answer, collection_source=collection_source)
         for answer in answers
     ]
+    # Task 8：服务层显式建立自然样本池（contains_brand is False），
+    # 与 compute_platform_metrics 同口径；compute_brand_metrics_rows 内部仅做
+    # filter_valid_answers，不会自动剔除品牌导向回答，故须在此前置过滤。
+    organic_inputs = filter_organic_brand_answers(answer_inputs)
     rows = compute_brand_metrics_rows(
-        answer_inputs,
+        organic_inputs,
         brands=profiles,
         decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
     )
@@ -469,13 +468,17 @@ def _aggregate_from_answers(
 
 
 def _aggregate_top1_kpi(analysis_rows: list[PlatformAnalysis]) -> str | None:
+    # Task 8：仅信任 v2 快照的 brand_top1_mention_rate 计数，不再回退到
+    # PlatformAnalysis.valid_answer_count 当分母。门禁已保证此处只会收到 v2
+    # 完整快照；缺分母应在上游触发整组答案重算，而不是用全量池分母稀释 Top1。
     numerator = 0
     denominator = 0
     for row in analysis_rows:
         metrics = ((row.summary_json or {}).get("metrics") or {})
         top1 = metrics.get("brand_top1_mention_rate") or {}
+        # v2 快照总会带 numerator；brand_first_count 仅为绕过门禁的历史调用方保留兼容，v2 路径下不会触发。
         numerator += int(top1.get("numerator") or row.brand_first_count or 0)
-        denominator += int(top1.get("denominator") or row.valid_answer_count or 0)
+        denominator += int(top1.get("denominator") or 0)
     return _rate_str(numerator, denominator)
 
 
@@ -489,8 +492,11 @@ def _compute_top1_rate_from_answers(
         _answer_input_from_row(answer, collection_source=collection_source)
         for answer in answers
     ]
+    # Task 8：Top1 属于品牌可见度类指标，必须用自然样本池（contains_brand is False）
+    # 与 _aggregate_from_answers / compute_platform_metrics 同口径。
+    organic_inputs = filter_organic_brand_answers(answer_inputs)
     metric = compute_brand_rank_rate(
-        answer_inputs,
+        organic_inputs,
         target_brand_id=target_brand_id,
         max_rank=1,
     )
@@ -765,11 +771,18 @@ def _analysis_rows_have_rank_competitiveness(
     # 任一选中平台缺少目标品牌+竞品的 rank_competitiveness、缺少 rank_value_sum/decay_factor，
     # 或各平台 decay_factor 不一致时，判定为不可直接池化，需整组按答案重算，
     # 避免新旧口径或不同 p 混合产生近似值。
+    # Task 8：额外强制 metric_scope=organic_brand + calculation_version=2，禁止旧 v1/
+    # all_valid 快照与新快照混池；任一平台不满足即触发整组答案重算。
     if not analysis_rows:
         return False
     observed_decay_factors: set[Decimal] = set()
     for analysis_row in analysis_rows:
         metrics = ((analysis_row.summary_json or {}).get("metrics") or {})
+        # Task 8：快照必须是 v2 + organic_brand 同口径，否则视为不可池化
+        if metrics.get("metric_scope") != BRAND_METRIC_SCOPE:
+            return False
+        if metrics.get("calculation_version") != CALCULATION_VERSION:
+            return False
         brand_rows = [
             row
             for row in metrics.get("brand_metrics") or []
@@ -868,15 +881,16 @@ def get_competitor_analysis(
                 collection_source=run.collection_source,
             )
         elif not use_time_filter:
+            # 分支不对称性：时间筛选查询无匹配答案属合法空结果，落到下方 _empty_payload；
+            # 422 仅在无筛选默认路径 + 全组 v2 快照缺失 + 无答案可重算时（见
+            # _aggregate_platform_analyses）触发，不在此处对时间筛选抛错。
             buckets = _aggregate_platform_analyses(
                 analysis_rows,
-                target_brand=target_brand,
                 allowed_brand_ids=allowed_brand_ids,
             )
     else:
         buckets = _aggregate_platform_analyses(
             analysis_rows,
-            target_brand=target_brand,
             allowed_brand_ids=allowed_brand_ids,
         )
 
@@ -909,6 +923,7 @@ def get_competitor_analysis(
             platform_codes=platform_codes,
             start_at=start_at,
             end_at=end_at,
+            answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
         )
         rank_by_brand_id = {
             row.brand_id: row.comprehensive_rank
@@ -1018,6 +1033,7 @@ def get_global_rank_competitiveness(
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
+        answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
     )
     return _build_global_ranking_envelope(
         global_rows,

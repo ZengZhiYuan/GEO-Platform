@@ -220,3 +220,46 @@ def test_geo_score_consistent_across_kpi_diagnosis_and_markdown():
     assert "综合得分: 80/100" in markdown
     assert "本轮 GEO 综合得分 80" in markdown
     assert "本轮 GEO 综合得分 30" not in markdown
+
+
+# ---- Task 10：整体提及率池化口径回归 ----------------------------------------
+
+
+def test_brand_mention_rate_pools_organic_numerator_and_denominator():
+    """品牌提及率 KPI 通过各平台自然 numerator/denominator 池化。
+
+    多平台场景：分子分母分别累加，再相除得到整体提及率（不是各平台均值）。
+
+    刻意使用不对称分母（3 / 7 而非 5 / 5），使池化口径与均值口径分离：
+      池化 = (2 + 1) / (3 + 7) = 3 / 10 = 0.3
+      均值 = ((2/3) + (1/7)) / 2 ≈ 0.4048
+    因此断言 0.3 即可同时验证「池化」并捕获「误用均值」的回归。
+    """
+    from app.geo_monitoring.reports.template_builder import _pooled_brand_mention_rate
+
+    platforms = [
+        {
+            "summary_json": {"metrics": {
+                "brand_visibility": {"numerator": 2, "denominator": 3, "rate": "0.6667"},
+            }},
+        },
+        {
+            "summary_json": {"metrics": {
+                "brand_visibility": {"numerator": 1, "denominator": 7, "rate": "0.1429"},
+            }},
+        },
+    ]
+    rate = _pooled_brand_mention_rate(platforms)
+    # 池化口径：(2 + 1) / (3 + 7) = 3 / 10 = 0.3
+    # 若误用均值则 ≈ 0.4048，断言 0.3 可捕获该回归。
+    from decimal import Decimal
+    assert rate == Decimal("3") / Decimal("10")
+
+
+def test_brand_mention_rate_pools_organic_returns_none_when_all_null():
+    """所有平台自然池为空（无 brand_visibility 数据）→ 提及率返回 None。"""
+    from app.geo_monitoring.reports.template_builder import _pooled_brand_mention_rate
+
+    platforms = [{"summary_json": {"metrics": {}}}]
+    rate = _pooled_brand_mention_rate(platforms)
+    assert rate is None

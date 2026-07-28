@@ -160,6 +160,7 @@ def _seed_molizhishu_run(
         provider_subtask_id="subtask-mz-regression",
         completed_at=now if with_valid_answers else None,
         finished_at=now if with_valid_answers else None,
+        request_json={"contains_brand": False},  # Task 5：严格快照
     )
     db.add(task)
     db.flush()

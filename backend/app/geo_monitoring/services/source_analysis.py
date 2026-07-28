@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.core.exceptions import BusinessException
 from app.geo_monitoring.analysis.dto import AnswerInput, CitationInput
 from app.geo_monitoring.analysis.metrics import compute_citation_rate, compute_rate
+from app.geo_monitoring.analysis.scopes import read_contains_brand_snapshot
 from app.geo_monitoring.analysis.sources import normalize_domain
 from app.geo_monitoring.models import Answer, AnswerCitation, MonitorRun, QueryTask
 from app.geo_monitoring.repositories import answers as answer_repo
@@ -302,15 +303,16 @@ def _compute_kpi_citation_rate(
     if end_at is not None:
         conditions.append(Answer.collected_at <= end_at)
 
+    # Task 5：必须取出 QueryTask.request_json 以读取 contains_brand 快照
     answers = db.execute(
-        select(Answer, QueryTask.status)
+        select(Answer, QueryTask.status, QueryTask.request_json)
         .join(QueryTask, QueryTask.id == Answer.task_id)
         .where(*conditions)
     ).all()
     if not answers:
         return None
 
-    answer_ids = [answer.id for answer, _ in answers]
+    answer_ids = [row[0].id for row in answers]
     citations_by_answer: dict[int, list[CitationInput]] = defaultdict(list)
     if answer_ids:
         # 仅正文引用（is_citation=True）参与引用率统计，参考资料不计入。
@@ -334,9 +336,11 @@ def _compute_kpi_citation_rate(
             platform_code=answer.platform_code,
             task_status=status,
             normalized_text=answer.normalized_text or answer.raw_text or "",
+            # Task 5：严格读取 QueryTask.request_json.contains_brand 快照
+            contains_brand=read_contains_brand_snapshot(request_json),
             citations=tuple(citations_by_answer.get(answer.id, [])),
         )
-        for answer, status in answers
+        for answer, status, request_json in answers
     ]
     metric = compute_citation_rate(answer_inputs)
     return _decimal_str(metric.rate)

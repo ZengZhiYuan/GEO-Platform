@@ -247,7 +247,7 @@
 | `prompt_text` | string | 问题正文 |
 | `prompt_type` | string | 如 `generic`、`recommendation`、`comparison`、`brand_visibility` |
 | `scene_tag` | string/null | 场景标签 |
-| `contains_brand` | boolean | 是否包含品牌 |
+| `contains_brand` | boolean | **只读**。是否包含品牌（后端按 `prompt_text` 与目标品牌标准名 + 启用别名经共享 `match_brand_text` 内核计算，创建/更新入参不接受该字段）。Run 扇出时该值冻结进 `QueryTask.request_json.contains_brand` 作为分析期快照 |
 | `core_keyword_id` | integer/null | 关联核心词 ID |
 | `enabled` | boolean | 是否启用 |
 | `sort_order` | integer | 排序 |
@@ -1522,6 +1522,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/prompt-library" \
 | `prompt_type` | string | 问题类型 |
 | `core_keyword` | string/null | 关联核心词文本 |
 | `core_keyword_id` | integer/null | 关联核心词 ID |
+| `contains_brand` | boolean | **只读**。是否包含品牌（来源于已落库 `Prompt.contains_brand`，由后端按最终 `prompt_text` 与目标品牌标准名 + 启用别名计算；保存监测设置入参不接受该字段） |
 | `from_library` | boolean | 是否来自 Prompt 词库 |
 
 `available_platforms[]` 元素字段：
@@ -2082,10 +2083,11 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/prompt-sets/1/activate"
 | `prompt_text` | string | 是 | — | 问题正文 |
 | `prompt_type` | string | 否 | `generic` | 问题类型 |
 | `scene_tag` | string/null | 否 | — | 场景标签 |
-| `contains_brand` | boolean | 否 | `false` | 是否含品牌 |
 | `core_keyword_id` | integer/null | 否 | — | 关联核心词 |
 | `enabled` | boolean | 否 | `true` | 是否启用 |
 | `sort_order` | integer | 否 | `0` | 排序 |
+
+> **`contains_brand` 已收口为后端只读分类**：入参不再接受该字段（传入会被忽略），后端按最终 `prompt_text` 与目标品牌标准名 + 启用别名经共享 `match_brand_text` 内核自动计算并落库；出参 `PromptOut.contains_brand` 仍透出该只读值。详见 `docs/change-notes/brand-directed-prompt-metric-filter.md`。
 
 **常见错误：** `40020` 非草稿集；`40021` 编码重复
 
@@ -3118,6 +3120,8 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/1/analyze"
 | `platform_code` | 平台编码 |
 | `status` | 分析状态 |
 | `valid_answer_count` | 有效答案数 |
+| `brand_metric_answer_count` | 自然样本池有效回答数（`contains_brand is False` 的有效回答，作为可见度/TopN/排名/SOV/品牌得分/综合排名等自然指标的分母）；未完成分析时为 `null` |
+| `excluded_brand_answer_count` | 被排除的品牌导向（`contains_brand is True`）有效回答数；与 `brand_metric_answer_count` 共同满足 `valid_answer_count = brand_metric_answer_count + excluded_brand_answer_count`；未完成分析时为 `null` |
 | `data_completeness_rate` | 数据完整率 |
 | `brand_mention_count` / `brand_mention_rate` | 品牌提及次数/率 |
 | `brand_first_count` / `brand_first_rate` | 品牌首推次数/率 |
@@ -3251,6 +3255,8 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/1/analyze"
 | --- | --- | --- |
 | `scope` | string | 汇总范围，当前为 `all` |
 | `valid_answer_count` | integer | 有效答案数 |
+| `brand_metric_answer_count` | integer/null | 自然样本池有效回答数（`contains_brand is False`），作为自然品牌指标分母；无分析数据时为 `null` |
+| `excluded_brand_answer_count` | integer/null | 被排除的品牌导向有效回答数；满足 `valid_answer_count = brand_metric_answer_count + excluded_brand_answer_count`；无分析数据时为 `null` |
 | `brand_mention_count` / `brand_mention_rate` | integer / string | 目标品牌提及对话数/率 |
 | `brand_first_count` / `brand_first_rate` | integer / string | 目标品牌首位次数/率 |
 | `brand_top1_mention_count` / `brand_top1_mention_rate` | integer / string | Top1 提及次数/率 |
@@ -3320,6 +3326,8 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard" \
 | `brand_top3_mention_rate` | Top3 提及率 |
 | `brand_top10_mention_rate` | Top10 提及率（目标品牌相对排名 ≤10 的有效回答占比） |
 | `valid_answer_count` | 有效回答数 |
+| `brand_metric_answer_count` | 自然样本池有效回答数（`contains_brand is False`），作为自然品牌指标分母；无分析数据时为 `null` |
+| `excluded_brand_answer_count` | 被排除的品牌导向有效回答数；满足 `valid_answer_count = brand_metric_answer_count + excluded_brand_answer_count`；无分析数据时为 `null` |
 | `brand_mention_count` | 提及对话数 |
 | `average_rank` | 平均提及排名；优先从竞品分析聚合，时间筛选时按答案重算 |
 | `rank_score` | 排名竞争力得分；指数排名价值 `p ** (rank - 1)` 按有效回答数归一，decimal 字符串；无有效回答为 `null` |
@@ -3358,7 +3366,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard" \
 | `items` | array | 最近问题预览，元素字段同 [16.1](#161-按-ai-问题聚合对话记录主表) 的 `items[]` |
 | `total` | integer | 满足当前筛选的问题总数 |
 
-无运行、或仅有采集未分析 run 时，KPI 字段为 `null`（`brand_mention_count` 等计数型在无分析时亦为 `null`），接口仍返回 `code=0`。
+无运行、或仅有采集未分析 run 时，KPI 字段为 `null`（`brand_mention_count`、`brand_metric_answer_count`、`excluded_brand_answer_count` 等计数型在无分析时亦为 `null`），接口仍返回 `code=0`。有分析数据时满足恒等式 `valid_answer_count = brand_metric_answer_count + excluded_brand_answer_count`。
 
 **时间筛选口径：** 传入 `start_at`/`end_at` 时，`kpis` 与扩展 KPI（`average_rank`/`share_of_voice`/`brand_mention_total_count`/情感率/Top10）按该 run 内答案采集时间重算，与竞品/信源/问题预览一致；`platforms[].analysis` 仍为 run 级 `PlatformAnalysis` 快照，不受时间筛选影响。
 
@@ -3405,6 +3413,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard/overview"
 - 完整率 `completeness_rate` 按 `denominator` 加权平均（无 `denominator` 时退化为简单平均）；`snapshot_at` 取同一 `run_id + prompt_set_version` 内的最大快照时间，同 run 多品牌 overall 序列时间戳一致。聚合与分页在数据库完成。
 - 趋势查询统一排除 `prompt_id` 非空的问题级快照，仅返回 run 级指标序列。
 - `platform_scope=per_platform` + `platform_code` + 品牌维度（`brand_id` / `brand_ids`）时，同一品牌、同一日历日若存在多次 run 快照，仅保留 `snapshot_at` 最新的一条；若时间相同则保留 `id` 最大的一条，避免前端日粒度图表重复点。
+- **计算口径版本与样本池作用域（2026-07-27 起）：** 自然品牌指标（`brand_visibility`、`brand_top1/3/10_mention_rate`、`average_mention_rank`、`share_of_voice`、`brand_mention_total_count`、`brand_rank_score`、`brand_comprehensive_rank`、`positive/neutral/negative_rate`）的快照 `metric_json` 注入 `calculation_version` 与 `metric_scope`。**只比较相同 PromptSet、相同 `calculation_version` 与相同 `metric_scope` 的快照**：`calculation_version=1`（历史，分母为全量有效回答）与 `calculation_version=2`（本变更后，分母为 `metric_scope=organic_brand` 自然样本池）**不混合比较**，前端应据此提示「计算口径变更，不可比」。`brand_comprehensive_rank` 在 `items[]` 显式返回 `calculation_version` / `metric_scope` / `is_comparable`；其余指标的版本与作用域保存在快照元数据中，供诊断使用。
 
 **出参 `items[]` 字段：**
 
@@ -3424,8 +3433,9 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard/overview"
 | `cohort_size` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，参与该次排名的品牌身份总数 |
 | `ranking_scope` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，当前为 `all_observed` |
 | `decay_factor` | **仅排名相关指标可能返回**，计算排名竞争力时使用的指数衰减因子 |
-| `calculation_version` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，当前为 `1` |
-| `is_comparable` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，与同品牌最新快照的 `prompt_set_version`、`decay_factor`、`ranking_scope`、`calculation_version` 是否一致 |
+| `calculation_version` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，当前为 `2`（2026-07-27 起从 `1` 升到 `2`，引入 `contains_brand` 快照分池） |
+| `metric_scope` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，固定为 `organic_brand`（自然样本池，仅含 `contains_brand is False` 的有效回答）；历史 `calculation_version=1` 快照无该字段 |
+| `is_comparable` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，与同品牌最新快照的 `prompt_set_version`、`decay_factor`、`ranking_scope`、`calculation_version`、`metric_scope` 是否一致 |
 
 > 兼容性：不传 `platform_scope` / `brand_ids` 时，响应结构、字段与分页与历史完全一致；扁平 `items[]` 始终保留，多品牌返回时每条 item 均带正确 `brand_id`，旧客户端依赖的 `items/total/page/page_size` 不受影响。
 
@@ -3512,12 +3522,13 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
 | --- | --- |
 | `prompt_id` / `prompt_text` / `prompt_type` | 问题标识与文本 |
 | `run_id` | 运行 ID |
+| `contains_brand` | boolean。是否为品牌导向问题（来自 Run 的 `QueryTask.request_json.contains_brand` 快照聚合并校验跨平台一致性；同一 Prompt 多平台快照不一致时返回 `422`，`code=42200`）。`true` 表示该问题在采集时显式包含目标品牌名/启用别名，其下方自然指标统一为 `null` |
 | `conversation_at` | 对话时间：当前问题下各平台答案中最新的 `collected_at`（ISO8601；无答案为 `null`） |
 | `valid_answer_count` | 有效答案数（任务成功且文本非空） |
-| `visibility_rate` | 目标品牌可见度（decimal 字符串；无分母为 `null`） |
+| `visibility_rate` | 目标品牌可见度（decimal 字符串；无分母或 `contains_brand=true` 时为 `null`） |
 | `mention_count` | 目标品牌提及次数合计 |
-| `average_rank` | 目标品牌平均排名（decimal 字符串；未提及时为 `null`）。模力指数 Run 使用 provider 结构化 `effective_rank`，非模力指数 Run 使用本地 `first_position` 相对排名 |
-| `top1_rate` / `top3_rate` | 单答案 `first_position <= 1/3` 的占比 |
+| `average_rank` | 目标品牌平均排名（decimal 字符串；未提及或 `contains_brand=true` 时为 `null`）。模力指数 Run 使用 provider 结构化 `effective_rank`，非模力指数 Run 使用本地 `first_position` 相对排名 |
+| `top1_rate` / `top3_rate` | 单答案 `first_position <= 1/3` 的占比（`contains_brand=true` 时为 `null`） |
 | `sentiment` | `{ positive, neutral, negative }` 计数 |
 | `platform_metrics` | 分平台同上指标 |
 
@@ -3557,6 +3568,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 | --- | --- |
 | `run_id` | 运行 ID |
 | `prompt_id` | 问题 ID |
+| `contains_brand` | boolean。是否为品牌导向问题（来自 Run 的 `QueryTask.request_json.contains_brand` 快照聚合并校验跨平台一致性；同一 Prompt 多平台快照不一致时返回 `422`，`code=42200`）。`true` 时该问题下的自然品牌指标应按 null 语义展示 |
 | `items` | 各平台答案详情 |
 | `total` / `page` / `page_size` | 分页 |
 
@@ -3585,7 +3597,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 | `rank_source_detail` | string/null | `molizhishu` 时为 provider `effective_rank_source`，`local` 时为 `first_position` |
 | `rank_conflict` | boolean/null | 模力指数 provider 多来源排名冲突标记；local / 无排名时为 `null` |
 
-**错误码：** 项目/运行/问题不存在 `40400`；项目未启用 `40001`。
+**错误码：** 项目/运行/问题不存在 `40400`；项目未启用 `40001`；`contains_brand` 快照跨平台不一致 `422`（`code=42200`）。
 
 ---
 
@@ -3666,7 +3678,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 | `csv` | `text/csv; charset=utf-8` | `conversation-questions-{project_id}.csv` | 默认；UTF-8 BOM |
 | `xlsx` | `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` | `conversation-questions-{project_id}.xlsx` | 灰色表头、细边框、冻结首行、自动筛选 |
 
-**导出列（csv / xlsx 共用）：** 问题文本、问题类型（中文标签）、对话时间、有效答案数、可见度、提及次数、品牌提及总次数、平均排名、Top1率、Top3率、Top10率、SOV、正面率、中性率、负面率、正向提及答案数、中性提及答案数、负向提及答案数。比率列按百分比格式化，保留 1 位小数。
+**导出列（csv / xlsx 共用）：** 问题文本、问题类型（中文标签）、对话时间、**是否包含品牌**（取值「是」/「否」，来源于 Run 的 `QueryTask.request_json.contains_brand` 快照聚合）、有效答案数、可见度、提及次数、品牌提及总次数、平均排名、Top1率、Top3率、Top10率、SOV、正面率、中性率、负面率、正向提及答案数、中性提及答案数、负向提及答案数。比率列按百分比格式化，保留 1 位小数；`contains_brand=true`（品牌导向）的问题行其自然指标单元格（可见度、TopN、SOV、平均排名等）为空。
 
 **调用示例：**
 
@@ -3969,7 +3981,8 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/runs/101/source-urls" \
 - `rank_score` 为覆盖率校正的排名竞争力得分：每条有效回答按 `p ** (rank - 1)` 累计排名价值并除以有效回答数；默认 `p=0.65`，来自 `RANK_COMPETITIVENESS_DECAY_FACTOR`（合法范围 `0.5 < p < 1`）。
 - `boards.average_rank` 包含目标品牌与当前项目竞品，按平均排名数值升序，空排名居后；`boards.rank_competitiveness` 按 `rank_score` 降序稳定排序，`rank_score=0` 排在 `null` 之前。
 - 模力指数 Run 的综合排名使用全局品牌池（所有有效 provider 排名品牌 + 目标品牌 + 配置竞品）分配 competition ranking（1, 2, 2, 4）；配置榜只过滤展示，不重新编号。非模力指数/历史无 provider 全品牌数据时使用配置品牌集合口径。
-- `geo_metric_snapshot` 已支持可选 `brand_id` 维度；分析完成后写入平台级与品牌级快照，并为模力指数 Run 写入 `metric_code=brand_comprehensive_rank` 的整体快照。竞品历史趋势请直接调用 `GET /trends` 并传入 `brand_id`（多竞品对比可用 `brand_ids`）；本接口不再返回 `trends` 字段。
+- **自然样本池口径（2026-07-27 起）：** 业务榜单（`boards.*[]`、`global_rank_competitiveness`）与综合排名的分母均为自然样本池（`metric_scope=organic_brand`，仅含 `contains_brand is False` 的有效回答，即 `brand_metric_answer_count`），不再是全量有效回答；引用率/信源/情感等指标仍按全量有效回答。详见 `docs/change-notes/brand-directed-prompt-metric-filter.md`。
+- `geo_metric_snapshot` 已支持可选 `brand_id` 维度；分析完成后写入平台级与品牌级快照，并为模力指数 Run 写入 `metric_code=brand_comprehensive_rank` 的整体快照（`metric_json.calculation_version=2`、`metric_json.metric_scope=organic_brand`）。竞品历史趋势请直接调用 `GET /trends` 并传入 `brand_id`（多竞品对比可用 `brand_ids`）；本接口不再返回 `trends` 字段。
 
 **出参 `data` 字段：**
 
@@ -4117,6 +4130,8 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 
 **口径说明：** 榜单使用与竞品分析相同的全品牌聚合函数，并在全量排名完成后分页，第二页名次延续全量结果；TopN 比率分母为有效回答数。配置品牌身份按 `brand_id` 合并，同一回答同一配置品牌的多个 provider 别名取最小 `effective_rank`，避免重复计分；未知品牌按精确 `normalized_brand_name` 独立展示。`brand_key` 过滤对配置品牌同时匹配 canonical 品牌名和任一 observed alias，未知品牌仍按精确品牌键匹配。
 
+> **本接口为 Provider 原始排名诊断口径（2026-07-27 起明确）：** 聚合时显式使用 `ProviderAnswerScope.ALL_VALID`，`contains_brand` 快照**不影响是否计入**，仍展示 provider 侧全部有效观测。因此本榜单**不代表自然品牌指标**——业务综合排名、自然可见度等请以竞品分析（§18.1，自然样本池）与 `GET /trends` 为准；本接口仅供 provider 原始排名诊断与未知品牌/别名追溯。
+
 ---
 
 ### 18.3 Provider 原始排名诊断接口
@@ -4149,7 +4164,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 
 `series[]` 字段：`run_id`、`run_no`、`average_rank`、`observation_count`。
 
-**口径说明：** 本接口不是业务指标趋势接口，不读取 `geo_metric_snapshot`，也不返回 `brand_comprehensive_rank` / `brand_rank_score` 等标准趋势指标。每个 Run 的 `average_rank` 直接从 provider 原始 `effective_rank` 观测聚合；配置品牌的 `brand_key` 先解析到 `brand_id`，再按 `(answer_id, brand_id)` 去重取最小 `effective_rank`，因此任一别名查询都会返回该品牌完整 Run 序列；未知品牌仍按精确名匹配。缺省 Run 与榜单一致，均限定 `collection_source=molizhishu`，项目最新 Run 为官方采集时不会误判为空。
+**口径说明：** 本接口不是业务指标趋势接口，不读取 `geo_metric_snapshot`，也不返回 `brand_comprehensive_rank` / `brand_rank_score` 等标准趋势指标。每个 Run 的 `average_rank` 直接从 provider 原始 `effective_rank` 观测聚合（显式使用 `ProviderAnswerScope.ALL_VALID`，`contains_brand` 快照不影响是否计入，**不代表自然品牌指标**）；配置品牌的 `brand_key` 先解析到 `brand_id`，再按 `(answer_id, brand_id)` 去重取最小 `effective_rank`，因此任一别名查询都会返回该品牌完整 Run 序列；未知品牌仍按精确名匹配。缺省 Run 与榜单一致，均限定 `collection_source=molizhishu`，项目最新 Run 为官方采集时不会误判为空。
 
 ---
 
@@ -4169,7 +4184,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 | --- | --- | --- | --- | --- |
 | `formats` | string[] | 否 | `["md","html"]` | 支持 `md`、`html`、`pdf`，自动去重 |
 
-> **报告模板说明（2026-07-21 起）：** `md` / `html` / `pdf` 三种格式共用同一份结构化 `ReportDocument`。`html` 与 `pdf` 均按“报告简介 → 整体表现 KPI → 整体表现诊断 → 平台品牌得分 → 品牌/竞品排名 → 问题场景热力图 → 信源分析 → 来源追踪 → 优化建议”的模块顺序渲染，主色紫色、卡片化排版、表格内嵌进度条与热力图。品牌/竞品综合排名表三种格式固定 5 列：`品牌`、`品牌提及率`、`综合排名`、`声量份额`、`品牌得分`；模力指数 Run 的综合排名优先读取 `brand_comprehensive_rank` 整体快照，历史缺快照或非模力指数 Run 回退到竞品分析同源口径。**缺失数据的模块会自动省略**（如无 `brand_metrics` 不输出品牌排名、无正/中/负情感率不输出舆情模块、无来源数据不输出引用源模块），不输出空壳、不调用 LLM 编造指标。`html` 导出与 `GET /runs/{run_id}/reports/preview` 预览输出同一份结构化 HTML；`pdf` 默认经 Chromium/Playwright 将该 HTML 打印为 PDF，Chromium 不可用时按配置回退 ReportLab 结构化 PDF（接口入参/出参与下载方式不变）。
+> **报告模板说明（2026-07-21 起，2026-07-27 更新）：** `md` / `html` / `pdf` 三种格式共用同一份结构化 `ReportDocument`。`html` 与 `pdf` 均按“报告简介 → 整体表现 KPI → 整体表现诊断 → 平台品牌得分 → 品牌/竞品排名 → 问题场景热力图 → 信源分析 → 来源追踪 → 优化建议”的模块顺序渲染，主色紫色、卡片化排版、表格内嵌进度条与热力图。品牌/竞品综合排名表三种格式固定 5 列：`品牌`、`品牌提及率`、`综合排名`、`声量份额`、`品牌得分`；模力指数 Run 的综合排名优先读取 `brand_comprehensive_rank` 整体快照（自然样本池口径 `metric_scope=organic_brand`），历史缺快照或非模力指数 Run 回退到竞品分析同源口径。**缺失数据的模块会自动省略**（如无 `brand_metrics` 不输出品牌排名、无正/中/负情感率不输出舆情模块、无来源数据不输出引用源模块），不输出空壳、不调用 LLM 编造指标。**自然样本池省略规则（2026-07-27 起）：** 报告简介标注「自然品牌样本 N 条 · 排除品牌导向回答 M 条」（`brand_metric_answer_count` / `excluded_brand_answer_count`）；当 `brand_metric_answer_count=0`（全部问题均为品牌导向）时，品牌排名/得分模块省略，但基于全量有效回答的引用源/情感等模块仍正常渲染。`html` 导出与 `GET /runs/{run_id}/reports/preview` 预览输出同一份结构化 HTML；`pdf` 默认经 Chromium/Playwright 将该 HTML 打印为 PDF，Chromium 不可用时按配置回退 ReportLab 结构化 PDF（接口入参/出参与下载方式不变）。
 >
 > **PDF 引擎配置：** 由 `REPORT_PDF_ENGINE`（`chromium` 默认 / `reportlab`）、`REPORT_PDF_ENABLE_FALLBACK`（Chromium 失败是否回退）、`REPORT_CHROMIUM_EXECUTABLE_PATH`（显式指定 Chromium 可执行文件路径；未设置时使用 Playwright 自带 headless shell）、`REPORT_PDF_RENDER_TIMEOUT_MS` 控制；预览接口由 `REPORT_PREVIEW_ENABLED` 开关。生产视觉严格模式建议 `REPORT_PDF_ENGINE=chromium` 且 `REPORT_PDF_ENABLE_FALLBACK=false`，可用性优先建议保留 fallback。
 
@@ -4349,6 +4364,7 @@ curl "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports/preview"
 | `40920` | 409 | 分析未完成，不可生成报告 |
 | `40921` | 409 | 报告未生成完成，不可下载 |
 | `40401` | 200 | Provider 回调找不到对应 QueryTask |
+| `42200` | 422 | 对话记录：`contains_brand` 快照跨平台不一致，无法判定该问题是否为品牌导向（需历史修复） |
 | `42201` | 200 | Provider 回调 payload 非法 |
 | `50210` | 200 | 模力指数区域列表上游不可用 |
 | `50301` | 503 | Agent LLM 配置不完整 |

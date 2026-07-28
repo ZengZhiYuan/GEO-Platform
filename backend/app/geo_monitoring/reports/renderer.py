@@ -32,6 +32,7 @@ from app.geo_monitoring.reports.template_builder import (
     tier_explanation,
 )
 from app.geo_monitoring.reports.template_builder import _extract_brand_metrics
+from app.geo_monitoring.reports.template_builder import _pooled_brand_metric_counts
 from app.geo_monitoring.services.analysis import (
     AgentExecution,
     MetricSnapshot,
@@ -782,6 +783,13 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
         recommendations=action_recommendations,
     )
 
+    # Task 10：从各平台 summary_json.metrics 池化样本池计数。
+    # 项目级自然样本数和排除数通过平台求和，禁止使用 Run 总任务数推导；
+    # 此处先按 platforms 池化，再写入 context["run"] 供 Markdown 模板使用
+    # （HTML/PDF 路径在 template_builder.build_structured_report 中再独立池化一次，
+    # 二者读取相同 summary_json 来源，结果一致）。
+    pooled_sample_counts = _pooled_brand_metric_counts(platforms)
+
     context = {
         "project": {
             "id": project.id,
@@ -798,6 +806,10 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
             "analysis_status": run.analysis_status,
             "prompt_set_version": run.prompt_set_version,
             "valid_answer_count": run.valid_answer_count,
+            # Task 10：自然品牌指标样本池计数 + 排除品牌导向回答数。
+            # 与 valid_answer_count（Run 总有效回答数）并列展示，便于读者核对口径。
+            "brand_metric_answer_count": pooled_sample_counts["brand_metric_answer_count"],
+            "excluded_brand_answer_count": pooled_sample_counts["excluded_brand_answer_count"],
             "data_completeness_rate": _decimal(run.data_completeness_rate),
             "completed_at": run.completed_at.isoformat() if run.completed_at else None,
         },

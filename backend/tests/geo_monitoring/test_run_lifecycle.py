@@ -518,6 +518,7 @@ def _seed_molizhishu_run_graph(db, *, task_specs: list[tuple[str, str | None, st
                 provider_task_id=provider_task_id,
                 provider_subtask_id=provider_subtask_id,
                 provider_name="molizhishu" if provider_task_id else None,
+                request_json={"contains_brand": False},  # Task 5：严格快照
             )
         )
     db.commit()

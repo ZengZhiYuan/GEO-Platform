@@ -105,6 +105,7 @@ def _seed_source_analysis_run(
             status="success",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -675,6 +676,7 @@ def _seed_source_type_trends_run(
                 status="success",
                 completed_at=collected_at,
                 finished_at=collected_at,
+                request_json={"contains_brand": False},  # Task 5：严格快照
             )
             db.add(task)
             db.flush()
@@ -1048,6 +1050,7 @@ def _seed_source_url_run(
             status="success",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()

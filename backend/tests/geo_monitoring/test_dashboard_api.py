@@ -57,6 +57,175 @@ def test_get_run_analysis(client, analyzed_run):
     assert platform["brand_mention_rate"] is not None
     assert platform["brand_top1_mention_rate"] == "1.0000"
     assert platform["brand_top3_mention_rate"] == "1.0000"
+    # Task 5：API 暴露品牌指标样本池计数与版本元数据
+    assert platform["brand_metric_answer_count"] == 1
+    assert platform["excluded_brand_answer_count"] == 0
+    metrics_blob = (platform.get("summary_json") or {}).get("metrics") or {}
+    assert metrics_blob.get("calculation_version") == 2
+    assert metrics_blob.get("metric_scope") == "organic_brand"
+    assert metrics_blob.get("valid_answer_count") == 1
+    assert metrics_blob.get("brand_metric_answer_count") == 1
+    assert metrics_blob.get("excluded_brand_answer_count") == 0
+
+
+def test_analyze_fails_when_contains_brand_snapshot_missing(session_factory):
+    """Task 5：QueryTask 缺少 contains_brand 快照时分析必须明确失败。
+
+    错误信息需要提示历史修复（不允许偷偷归零）。"""
+    import pytest
+    from app.geo_monitoring.services.analysis import run_analysis
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        # 强制把所有任务的 request_json 重置为 None 模拟历史脏数据
+        from app.geo_monitoring.models import QueryTask
+
+        rows = (
+            db.execute(
+                select(QueryTask).where(QueryTask.run_id == seeded["run_id"])
+            )
+            .scalars()
+            .all()
+        )
+        for row in rows:
+            row.request_json = None
+        db.commit()
+
+    with session_factory() as db:
+        with pytest.raises(ValueError) as exc:
+            run_analysis(db, seeded["run_id"], llm_client=None)
+        message = str(exc.value)
+        assert "contains_brand" in message
+        assert "修复" in message or "历史" in message
+
+
+def test_get_run_analysis_reports_mixed_natural_and_brand_directed_counts(
+    client, session_factory, monkeypatch
+):
+    """Task 5：混合自然 + 品牌导向样本池的 Run 暴露两个计数。"""
+    from datetime import datetime, timezone
+
+    from app.geo_monitoring.models import (
+        AIPlatform,
+        Answer,
+        Brand,
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+        QueryTask,
+    )
+
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="混合池测试",
+            status="active",
+            official_domain="example.com",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        competitor = Brand(
+            project_id=project.id,
+            brand_name="竞品B",
+            brand_type="competitor",
+            status="active",
+        )
+        db.add_all([target, competitor])
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="分析集",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        # 同一 run 同平台必须不同 prompt（run_id+prompt_id+platform_code 唯一）
+        natural_prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="n1",
+            prompt_text="哪个品牌更好？",
+        )
+        brand_prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="b1",
+            prompt_text="目标品牌怎么样？",
+        )
+        db.add_all([natural_prompt, brand_prompt])
+        db.flush()
+        db.add(
+            AIPlatform(
+                platform_code="qwen",
+                platform_name="qwen",
+                model_name="qwen-model",
+                enabled=True,
+            )
+        )
+        run = MonitorRun(
+            run_no="RUN-MIXED-1",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="pending",
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
+        )
+        db.add(run)
+        db.flush()
+        now = datetime.now(timezone.utc)
+        # 自然池（contains_brand=False）+ 品牌导向池（contains_brand=True）
+        for index, (prompt_obj, contains_brand) in enumerate(
+            ((natural_prompt, False), (brand_prompt, True))
+        ):
+            task = QueryTask(
+                run_id=run.id,
+                prompt_id=prompt_obj.id,
+                platform_code="qwen",
+                idempotency_key=f"mixed-{run.id}-{index}",
+                status="success",
+                request_json={"contains_brand": contains_brand},
+                completed_at=now,
+                finished_at=now,
+            )
+            db.add(task)
+            db.flush()
+            text = "推荐目标品牌"
+            db.add(
+                Answer(
+                    task_id=task.id,
+                    platform_code="qwen",
+                    prompt_id=prompt_obj.id,
+                    raw_text=text,
+                    normalized_text=text,
+                    model_name="qwen-model",
+                )
+            )
+        db.commit()
+        run_id = run.id
+
+    response = client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+    assert response.json()["code"] == 0
+
+    response = client.get(f"/api/geo-monitoring/runs/{run_id}/analysis")
+    body = response.json()
+    assert body["code"] == 0
+    platform = body["data"]["platforms"][0]
+    # 全量有效回答 2 条；自然池 1 条；品牌导向被排除 1 条
+    assert platform["valid_answer_count"] == 2
+    assert platform["brand_metric_answer_count"] == 1
+    assert platform["excluded_brand_answer_count"] == 1
 
 
 def test_get_agent_executions(client, analyzed_run):
@@ -205,6 +374,45 @@ def test_analyze_persists_extended_metric_snapshots(client, session_factory, ana
         row.brand_id == analyzed_run["target_brand_id"]
         for row in rank_rows
     )
+
+    # Task 5：每条快照的 metric_json 必须包含版本 + 作用域 + 三个计数。
+    for row in snapshots:
+        payload = row.metric_json or {}
+        assert payload.get("calculation_version") == 2, row.metric_code
+        assert payload.get("metric_scope") in {"organic_brand", "all_valid"}, row.metric_code
+        assert "valid_answer_count" in payload, row.metric_code
+        assert "brand_metric_answer_count" in payload, row.metric_code
+        assert "excluded_brand_answer_count" in payload, row.metric_code
+
+    # 品牌指标分类校验：自然品牌指标 metric_scope=organic_brand，全量指标 all_valid
+    brand_codes = {
+        "brand_visibility",
+        "brand_top1_mention_rate",
+        "brand_top3_mention_rate",
+        "brand_top10_mention_rate",
+        "brand_mention_total_count",
+        "brand_rank_score",
+        "share_of_voice",
+        "average_mention_rank",
+        "brand_mention_rate",
+    }
+    all_valid_codes = {
+        "citation_rate",
+        "source_coverage",
+        "positive_rate",
+        "neutral_rate",
+        "negative_rate",
+        "recommendation_combined_rate",
+    }
+    for row in snapshots:
+        if row.metric_code in brand_codes:
+            assert (row.metric_json or {}).get("metric_scope") == "organic_brand", (
+                row.metric_code
+            )
+        if row.metric_code in all_valid_codes:
+            assert (row.metric_json or {}).get("metric_scope") == "all_valid", (
+                row.metric_code
+            )
 
 
 def test_project_dashboard_summary_pools_brand_rank_score_decimal_numerator(
@@ -477,8 +685,21 @@ def _add_trend_snapshot(
     snapshot_at: datetime | None = None,
     metric_json: dict | None = None,
 ) -> None:
-    """直接写入受控 MetricSnapshot，便于精确断言聚合口径。"""
+    """直接写入受控 MetricSnapshot，便于精确断言聚合口径。
+
+    Task 6：未传入 metric_json 时默认注入 v2 + organic_brand 元数据，与生产链路
+    写入口径一致，便于趋势 v2 过滤自动放行。调用方一旦显式传入 metric_json
+    （包括仅含 decay_factor 等部分键的 dict），调用方需自行保证包含 v2 元数据
+    才能通过品牌指标趋势过滤；测试 v1 / 缺字段 legacy 行为时显式传不含
+    ``calculation_version`` 的 dict 即可被过滤排除。
+    """
     from app.geo_monitoring.services.analysis import MetricSnapshot
+
+    if metric_json is None:
+        metric_json = {
+            "calculation_version": 2,
+            "metric_scope": "organic_brand",
+        }
 
     row = MetricSnapshot(
         project_id=project_id,
@@ -613,7 +834,11 @@ def test_project_trends_overall_aggregates_decimal_rank_score(client, session_fa
                 numerator=numerator,
                 denominator=Decimal("10"),
                 metric_value=metric_value,
-                metric_json={"decay_factor": "0.65"},
+                metric_json={
+                    "decay_factor": "0.65",
+                    "calculation_version": 2,
+                    "metric_scope": "organic_brand",
+                },
             )
         db.commit()
 
@@ -703,7 +928,11 @@ def test_project_trends_overall_exposes_decay_factor_per_run(client, session_fac
             denominator=Decimal("1"),
             metric_value=Decimal("1.000000"),
             snapshot_at=datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc),
-            metric_json={"decay_factor": "0.65"},
+            metric_json={
+                "decay_factor": "0.65",
+                "calculation_version": 2,
+                "metric_scope": "organic_brand",
+            },
         )
         _add_trend_snapshot(
             db,
@@ -716,7 +945,11 @@ def test_project_trends_overall_exposes_decay_factor_per_run(client, session_fac
             denominator=Decimal("1"),
             metric_value=Decimal("1.000000"),
             snapshot_at=datetime(2026, 6, 2, 10, 0, tzinfo=timezone.utc),
-            metric_json={"decay_factor": "0.70"},
+            metric_json={
+                "decay_factor": "0.70",
+                "calculation_version": 2,
+                "metric_scope": "organic_brand",
+            },
         )
         db.commit()
 
@@ -753,7 +986,11 @@ def test_project_trends_overall_rejects_inconsistent_decay_factor_within_run(
             numerator=Decimal("1.0000"),
             denominator=Decimal("1"),
             metric_value=Decimal("1.000000"),
-            metric_json={"decay_factor": "0.65"},
+            metric_json={
+                "decay_factor": "0.65",
+                "calculation_version": 2,
+                "metric_scope": "organic_brand",
+            },
         )
         _add_trend_snapshot(
             db,
@@ -765,7 +1002,11 @@ def test_project_trends_overall_rejects_inconsistent_decay_factor_within_run(
             numerator=Decimal("1.0000"),
             denominator=Decimal("1"),
             metric_value=Decimal("1.000000"),
-            metric_json={"decay_factor": "0.70"},
+            metric_json={
+                "decay_factor": "0.70",
+                "calculation_version": 2,
+                "metric_scope": "organic_brand",
+            },
         )
         db.commit()
 
@@ -798,7 +1039,11 @@ def test_project_trends_overall_rejects_missing_decay_factor(client, session_fac
                 numerator=Decimal("1.0000"),
                 denominator=Decimal("1"),
                 metric_value=Decimal("1.000000"),
-                metric_json={},  # 缺失 decay_factor（模拟旧开发快照）
+                # Task 6：补齐 v2 元数据通过趋势过滤；故意缺 decay_factor 触发 40064
+                metric_json={
+                    "calculation_version": 2,
+                    "metric_scope": "organic_brand",
+                },
             )
         db.commit()
 
@@ -944,6 +1189,11 @@ def test_project_trends_overall_paginates_across_runs_desc(client, session_facto
                     metric_value=compute_rate(num, den),
                     prompt_set_version="v1",
                     completeness_rate=Decimal("1.0"),
+                    # Task 6：直接构造的快照补齐 v2 元数据，与生产写入一致
+                    metric_json={
+                        "calculation_version": 2,
+                        "metric_scope": "organic_brand",
+                    },
                     snapshot_at=at,
                 )
             )
@@ -1269,6 +1519,11 @@ def test_project_trends_per_platform_brand_dedupes_by_latest_snapshot_at_not_max
                 metric_value=compute_rate(3, 4),
                 prompt_set_version="v1",
                 completeness_rate=Decimal("1.0"),
+                # Task 6：直接构造的快照补齐 v2 元数据，与生产写入一致
+                metric_json={
+                    "calculation_version": 2,
+                    "metric_scope": "organic_brand",
+                },
                 snapshot_at=later_at,
             )
         )
@@ -1286,6 +1541,10 @@ def test_project_trends_per_platform_brand_dedupes_by_latest_snapshot_at_not_max
                 metric_value=compute_rate(1, 4),
                 prompt_set_version="v1",
                 completeness_rate=Decimal("1.0"),
+                metric_json={
+                    "calculation_version": 2,
+                    "metric_scope": "organic_brand",
+                },
                 snapshot_at=earlier_at,
             )
         )
@@ -1362,6 +1621,11 @@ def test_project_trends_per_platform_brand_tie_breaks_same_snapshot_at_by_max_id
                 metric_value=compute_rate(1, 4),
                 prompt_set_version="v1",
                 completeness_rate=Decimal("1.0"),
+                # Task 6：直接构造的快照补齐 v2 元数据，与生产写入一致
+                metric_json={
+                    "calculation_version": 2,
+                    "metric_scope": "organic_brand",
+                },
                 snapshot_at=same_at,
             )
         )
@@ -1379,6 +1643,10 @@ def test_project_trends_per_platform_brand_tie_breaks_same_snapshot_at_by_max_id
                 metric_value=compute_rate(3, 4),
                 prompt_set_version="v1",
                 completeness_rate=Decimal("1.0"),
+                metric_json={
+                    "calculation_version": 2,
+                    "metric_scope": "organic_brand",
+                },
                 snapshot_at=same_at,
             )
         )
@@ -1825,11 +2093,138 @@ def test_dashboard_overview_comprehensive_rank_none_when_no_runs(
 
 
 def test_dashboard_overview_kpis_follow_time_filter(client, session_factory, monkeypatch):
+    """Task 6 Step 3：时间筛选重算路径与无筛选快照路径在样本池计数上口径一致。
+
+    种子：qwen + deepseek 两平台，每平台 1 自然 + 1 品牌导向回答。
+    - 全量（无筛选）：valid=4, brand_metric=2, excluded=2
+    - 时间筛选只命中 qwen（自然+品牌各 1）：valid=2, brand_metric=1, excluded=1
+    - 3 计数不变式在两条路径均成立。
+    """
     patch_fake_llm_for_analyze(monkeypatch)
     with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
-        run_id = seeded["run_id"]
-        project_id = seeded["project_id"]
+        from datetime import datetime, timezone
+
+        from app.geo_monitoring.models import (
+            AIPlatform,
+            Answer,
+            AnswerBrandResult,
+            Brand,
+            MonitorProject,
+            MonitorRun,
+            Prompt,
+            PromptSet,
+            QueryTask,
+        )
+
+        project = MonitorProject(
+            project_name="时间筛选混合池",
+            status="active",
+            official_domain="example.com",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        competitor = Brand(
+            project_id=project.id,
+            brand_name="竞品B",
+            brand_type="competitor",
+            status="active",
+        )
+        db.add_all([target, competitor])
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="分析集",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        natural_prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="n1",
+            prompt_text="哪个品牌更好？",
+        )
+        brand_prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="b1",
+            prompt_text="目标品牌怎么样？",
+        )
+        db.add_all([natural_prompt, brand_prompt])
+        db.flush()
+        for code in ("qwen", "deepseek"):
+            db.add(
+                AIPlatform(
+                    platform_code=code,
+                    platform_name=code,
+                    model_name=f"{code}-model",
+                    enabled=True,
+                )
+            )
+        run = MonitorRun(
+            run_no="RUN-TF-MIXED-1",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen", "deepseek"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="pending",
+            total_tasks=4,
+            expected_query_count=4,
+            succeeded_tasks=4,
+            valid_answer_count=4,
+        )
+        db.add(run)
+        db.flush()
+        now = datetime.now(timezone.utc)
+        task_index = 0
+        for platform_code in ("qwen", "deepseek"):
+            for prompt_obj, contains_brand in (
+                (natural_prompt, False),
+                (brand_prompt, True),
+            ):
+                task = QueryTask(
+                    run_id=run.id,
+                    prompt_id=prompt_obj.id,
+                    platform_code=platform_code,
+                    idempotency_key=f"tf-mixed-{run.id}-{task_index}",
+                    status="success",
+                    request_json={"contains_brand": contains_brand},
+                    completed_at=now,
+                    finished_at=now,
+                )
+                db.add(task)
+                db.flush()
+                text = "推荐目标品牌"
+                answer = Answer(
+                    task_id=task.id,
+                    platform_code=platform_code,
+                    prompt_id=prompt_obj.id,
+                    raw_text=text,
+                    normalized_text=text,
+                    model_name=f"{platform_code}-model",
+                )
+                db.add(answer)
+                db.flush()
+                db.add(
+                    AnswerBrandResult(
+                        answer_id=answer.id,
+                        brand_id=target.id,
+                        is_mentioned=True,
+                        mention_count=1,
+                        first_position=0,
+                    )
+                )
+                task_index += 1
+        db.commit()
+        run_id = run.id
+        project_id = project.id
 
     client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
 
@@ -1837,8 +2232,6 @@ def test_dashboard_overview_kpis_follow_time_filter(client, session_factory, mon
     late = datetime(2026, 6, 2, 10, 0, tzinfo=timezone.utc)
 
     with session_factory() as db:
-        from app.geo_monitoring.models import Answer
-
         answers = list(db.execute(select(Answer)).scalars().all())
         for answer in answers:
             answer.collected_at = early if answer.platform_code == "qwen" else late
@@ -1847,7 +2240,16 @@ def test_dashboard_overview_kpis_follow_time_filter(client, session_factory, mon
     full_response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/dashboard/overview"
     )
-    assert full_response.json()["data"]["kpis"]["valid_answer_count"] == 2
+    full_kpis = full_response.json()["data"]["kpis"]
+    # 无时间筛选走快照读取路径：池化各平台 PlatformAnalysis
+    assert full_kpis["valid_answer_count"] == 4
+    assert full_kpis["brand_metric_answer_count"] == 2
+    assert full_kpis["excluded_brand_answer_count"] == 2
+    assert (
+        full_kpis["valid_answer_count"]
+        == full_kpis["brand_metric_answer_count"]
+        + full_kpis["excluded_brand_answer_count"]
+    )
 
     filtered_response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
@@ -1857,12 +2259,72 @@ def test_dashboard_overview_kpis_follow_time_filter(client, session_factory, mon
         },
     )
     filtered_data = filtered_response.json()["data"]
-    assert filtered_data["kpis"]["valid_answer_count"] == 1
+    filtered_kpis = filtered_data["kpis"]
+    # 时间筛选只命中 qwen 平台（自然+品牌各 1 条）
+    assert filtered_kpis["valid_answer_count"] == 2
+    assert filtered_kpis["brand_metric_answer_count"] == 1
+    assert filtered_kpis["excluded_brand_answer_count"] == 1
+    # 3 计数不变式在重算路径同样成立
+    assert (
+        filtered_kpis["valid_answer_count"]
+        == filtered_kpis["brand_metric_answer_count"]
+        + filtered_kpis["excluded_brand_answer_count"]
+    )
     assert filtered_data["recent_questions"]["items"]
     assert all(
-        row["valid_answer_count"] <= 1
+        row["valid_answer_count"] <= 2
         for row in filtered_data["recent_questions"]["items"]
     )
+
+
+def test_dashboard_overview_time_filter_recompute_matches_snapshot_value(
+    client, session_factory, monkeypatch
+):
+    """Task 6 Step 3：时间筛选重算路径与持久化快照读取路径对同一回答集合
+    必须产出相同的品牌可见度率数值（recompute == snapshot）。
+
+    用覆盖全部回答的时间窗口触发重算路径，验证 kpis.brand_mention_rate
+    （= brand_visibility rate）等于该平台持久化
+    PlatformAnalysis.summary_json["metrics"]["brand_visibility"]["rate"]。
+    """
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_mixed_pool_run(db)
+        run_id = seeded["run_id"]
+        project_id = seeded["project_id"]
+
+    client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+
+    # 时间窗口覆盖全部回答（_seed_mixed_pool_run 用 datetime.now(UTC) 写入），
+    # 因此重算路径与无筛选快照路径面对完全相同的回答集合。
+    window_start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    window_end = datetime(2099, 12, 31, tzinfo=timezone.utc)
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
+        params={
+            "start_at": window_start.isoformat(),
+            "end_at": window_end.isoformat(),
+        },
+    )
+    assert response.json()["code"] == 0
+    recomputed_rate = response.json()["data"]["kpis"]["brand_mention_rate"]
+    assert recomputed_rate is not None
+
+    with session_factory() as db:
+        snapshot_row = db.execute(
+            select(PlatformAnalysis).where(
+                PlatformAnalysis.run_id == run_id,
+                PlatformAnalysis.platform_code == "qwen",
+            )
+        ).scalar_one()
+    metrics_blob = (snapshot_row.summary_json or {}).get("metrics") or {}
+    brand_visibility = metrics_blob.get("brand_visibility") or {}
+    snapshot_rate = brand_visibility.get("rate")
+    assert snapshot_rate is not None
+
+    # 两条路径对同一回答集合应产出完全相同的数值字符串。
+    assert Decimal(str(recomputed_rate)) == Decimal(str(snapshot_rate))
 
 
 def test_dashboard_overview_time_filter_top_rank_uses_relative_rank(
@@ -2061,6 +2523,7 @@ def _add_ranked_answer(
         status="success" if valid else "failed",
         completed_at=now,
         finished_at=now,
+        request_json={"contains_brand": False},  # Task 5：严格快照
     )
     db.add(task)
     db.flush()
@@ -2765,3 +3228,556 @@ def test_project_trends_brand_comprehensive_rank_multi_platform_invalid_decay_fa
     item = data["items"][0]
     assert item["metric_value"] is None
     assert item["is_comparable"] is False
+
+
+# ---------------------------------------------------------------------------
+# Task 6：统一 Dashboard / Overview / 趋势可比性
+# ---------------------------------------------------------------------------
+
+
+def _seed_mixed_pool_run(db):
+    """种子：单平台 qwen 下含 1 自然 prompt + 1 品牌导向 prompt 的混合池 run。
+
+    - 自然池（contains_brand=False）：2 条有效回答，目标品牌均被提及。
+    - 品牌导向池（contains_brand=True）：1 条有效回答，应被排除出品牌可见度分母。
+
+    平台级最终：valid=3, brand_metric_answer_count=2, excluded_brand_answer_count=1。
+    """
+    from datetime import datetime, timezone
+
+    from app.geo_monitoring.models import (
+        AIPlatform,
+        Answer,
+        AnswerBrandResult,
+        Brand,
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+        QueryTask,
+    )
+
+    project = MonitorProject(
+        project_name="混合池 Dashboard 测试",
+        status="active",
+        official_domain="example.com",
+    )
+    db.add(project)
+    db.flush()
+    target = Brand(
+        project_id=project.id,
+        brand_name="目标品牌",
+        brand_type="target",
+        status="active",
+    )
+    competitor = Brand(
+        project_id=project.id,
+        brand_name="竞品B",
+        brand_type="competitor",
+        status="active",
+    )
+    db.add_all([target, competitor])
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="分析集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    natural_prompt_a = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="na1",
+        prompt_text="哪个品牌更好？",
+    )
+    natural_prompt_b = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="nb1",
+        prompt_text="推荐一个品牌？",
+    )
+    brand_prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="b1",
+        prompt_text="目标品牌怎么样？",
+    )
+    db.add_all([natural_prompt_a, natural_prompt_b, brand_prompt])
+    db.flush()
+    db.add(
+        AIPlatform(
+            platform_code="qwen",
+            platform_name="qwen",
+            model_name="qwen-model",
+            enabled=True,
+        )
+    )
+    run = MonitorRun(
+        run_no="RUN-MIXED-DASH-1",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=["qwen"],
+        status="completed",
+        collection_status="completed",
+        analysis_status="pending",
+        total_tasks=3,
+        expected_query_count=3,
+        succeeded_tasks=3,
+        valid_answer_count=3,
+    )
+    db.add(run)
+    db.flush()
+    now = datetime.now(timezone.utc)
+    # 每条 (prompt, contains_brand, mentioned_target)
+    for index, (prompt_obj, contains_brand, mentioned) in enumerate(
+        (
+            (natural_prompt_a, False, True),
+            (natural_prompt_b, False, True),
+            (brand_prompt, True, True),
+        )
+    ):
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt_obj.id,
+            platform_code="qwen",
+            idempotency_key=f"mixed-dash-{run.id}-{index}",
+            status="success",
+            request_json={"contains_brand": contains_brand},
+            completed_at=now,
+            finished_at=now,
+        )
+        db.add(task)
+        db.flush()
+        text = "推荐目标品牌" if mentioned else "不知道"
+        answer = Answer(
+            task_id=task.id,
+            platform_code="qwen",
+            prompt_id=prompt_obj.id,
+            raw_text=text,
+            normalized_text=text,
+            model_name="qwen-model",
+        )
+        db.add(answer)
+        db.flush()
+        db.add(
+            AnswerBrandResult(
+                answer_id=answer.id,
+                brand_id=target.id,
+                is_mentioned=mentioned,
+                mention_count=1 if mentioned else 0,
+                first_position=0 if mentioned else None,
+            )
+        )
+    db.commit()
+    return {
+        "run_id": run.id,
+        "project_id": project.id,
+        "target_brand_id": target.id,
+    }
+
+
+def test_dashboard_overview_kpi_read_schema_includes_brand_pool_counts():
+    """Task 6 Step 1：DashboardOverviewKpiRead 必须暴露两个可空整数样本池计数字段。"""
+    from app.geo_monitoring.schemas import DashboardOverviewKpiRead
+
+    fields = set(DashboardOverviewKpiRead.model_fields.keys())
+    assert "brand_metric_answer_count" in fields
+    assert "excluded_brand_answer_count" in fields
+    # 默认可空
+    instance = DashboardOverviewKpiRead()
+    assert instance.brand_metric_answer_count is None
+    assert instance.excluded_brand_answer_count is None
+
+
+def test_dashboard_overview_no_filter_pools_brand_pool_counts(
+    client, session_factory, monkeypatch
+):
+    """Task 6 Step 1：无时间筛选时 kpis / 平台级 / 持久化快照三个样本池计数正确池化。
+
+    overview 端点不直接返回 summary（summary 在 dashboard 端点），故这里校验：
+    - kpis 暴露两个计数并满足 3 计数不变式 valid = brand_metric + excluded；
+    - 平台级 analysis.summary_json["metrics"] 暴露同样两个计数，且提及率分母
+      = 自然样本池大小（不能用 valid 顶替）；
+    - 直接读取持久化 PlatformAnalysis.summary_json["metrics"] 并按平台求和，
+      验证快照读取路径池化结果与 kpis 一致（单平台下和即等于 kpis 值）。
+    """
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_mixed_pool_run(db)
+        run_id = seeded["run_id"]
+        project_id = seeded["project_id"]
+
+    client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview"
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+
+    # summary 三计数：overview 端点不直接返回 summary（只在 dashboard 端点），
+    # 改校验 kpis + 平台级 + 持久化快照读取。
+    kpis = data["kpis"]
+    assert kpis["valid_answer_count"] == 3
+    assert kpis["brand_metric_answer_count"] == 2
+    assert kpis["excluded_brand_answer_count"] == 1
+    # 3 计数不变式
+    assert (
+        kpis["valid_answer_count"]
+        == kpis["brand_metric_answer_count"] + kpis["excluded_brand_answer_count"]
+    )
+
+    # 平台级：每平台都暴露两个计数
+    platforms = data["platforms"]
+    assert len(platforms) == 1
+    analysis = platforms[0]["analysis"]
+    assert analysis is not None
+    assert analysis["valid_answer_count"] == 3
+    assert analysis["brand_metric_answer_count"] == 2
+    assert analysis["excluded_brand_answer_count"] == 1
+    # 提及率分母 = 自然样本池大小（不能用 valid 顶替）
+    metrics_blob = (analysis.get("summary_json") or {}).get("metrics") or {}
+    assert metrics_blob.get("calculation_version") == 2
+    assert metrics_blob.get("metric_scope") == "organic_brand"
+    assert metrics_blob.get("brand_metric_answer_count") == 2
+    assert metrics_blob.get("excluded_brand_answer_count") == 1
+
+    # 直接读取持久化 PlatformAnalysis.summary_json["metrics"]，按平台求和，
+    # 验证快照读取路径池化结果与 overview kpis 数值一致。
+    with session_factory() as db:
+        rows = list(
+            db.execute(
+                select(PlatformAnalysis).where(
+                    PlatformAnalysis.run_id == run_id,
+                )
+            ).scalars()
+        )
+    assert rows, "expected persisted PlatformAnalysis for the seeded run"
+    snapshot_brand_metric = sum(
+        int(((row.summary_json or {}).get("metrics") or {}).get(
+            "brand_metric_answer_count"
+        ) or 0)
+        for row in rows
+    )
+    snapshot_excluded = sum(
+        int(((row.summary_json or {}).get("metrics") or {}).get(
+            "excluded_brand_answer_count"
+        ) or 0)
+        for row in rows
+    )
+    assert snapshot_brand_metric == kpis["brand_metric_answer_count"]
+    assert snapshot_excluded == kpis["excluded_brand_answer_count"]
+
+
+def test_project_dashboard_no_filter_pools_brand_pool_counts_in_summary(
+    client, session_factory, monkeypatch
+):
+    """Task 6 Step 1：/projects/{id}/dashboard（无时间筛选）的 summary 与平台级
+    analysis 均暴露两个样本池计数，且 3 计数不变式成立。"""
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_mixed_pool_run(db)
+        run_id = seeded["run_id"]
+        project_id = seeded["project_id"]
+
+    client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+
+    response = client.get(f"/api/geo-monitoring/projects/{project_id}/dashboard")
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    summary = data["summary"]
+    assert summary is not None
+    assert summary["valid_answer_count"] == 3
+    assert summary["brand_metric_answer_count"] == 2
+    assert summary["excluded_brand_answer_count"] == 1
+    # 不变式
+    assert (
+        summary["valid_answer_count"]
+        == summary["brand_metric_answer_count"]
+        + summary["excluded_brand_answer_count"]
+    )
+
+    platform = data["platforms"][0]
+    analysis = platform["analysis"]
+    assert analysis["brand_metric_answer_count"] == 2
+    assert analysis["excluded_brand_answer_count"] == 1
+
+
+def test_dashboard_overview_time_filter_fails_clearly_when_contains_brand_snapshot_missing(
+    client, session_factory, monkeypatch
+):
+    """Task 6 Step 3：时间筛选路径下若 QueryTask 缺失 contains_brand 快照，
+    overview 必须明确失败，不允许偷偷归零伪造自然分母。"""
+    import pytest
+
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run_id = seeded["run_id"]
+        project_id = seeded["project_id"]
+
+    client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+
+    collected_at = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    with session_factory() as db:
+        from app.geo_monitoring.models import Answer, QueryTask
+
+        answers = list(db.execute(select(Answer)).scalars().all())
+        for answer in answers:
+            answer.collected_at = collected_at
+        # 把所有 task 的 contains_brand 快照抹掉，模拟历史脏数据
+        tasks = list(
+            db.execute(select(QueryTask).where(QueryTask.run_id == run_id)).scalars()
+        )
+        for task in tasks:
+            task.request_json = None
+        db.commit()
+
+    # FastAPI TestClient 默认 raise_server_exceptions=True，未捕获 ValueError 会冒泡；
+    # 这正是“明确失败”的契约：错误必须显式抛出，绝不静默归零。
+    with pytest.raises(ValueError) as exc:
+        client.get(
+            f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
+            params={
+                "start_at": collected_at.isoformat(),
+                "end_at": collected_at.isoformat(),
+            },
+        )
+    assert "contains_brand" in str(exc.value)
+
+
+def test_project_trends_brand_metric_excludes_v1_snapshots(client, session_factory):
+    """Task 6 Step 5：同一 prompt_set_version 下混入 v1 + v2 品牌快照时，
+    /trends 必须只返回 v2 序列，不把两种样本池口径聚合到同一时间点。
+
+    通过两个 run（同 prompt_set_version）分别写入 v2 与 v1 快照模拟历史升级。
+    """
+    from app.geo_monitoring.models import MonitorRun
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        run1_id = seeded["run_id"]
+        run1 = db.execute(
+            select(MonitorRun).where(MonitorRun.id == run1_id)
+        ).scalar_one()
+        # 同 prompt_set_version 的第二个 run，承载 v1 历史快照
+        run2 = MonitorRun(
+            run_no="RUN-V1-LEGACY",
+            project_id=project_id,
+            prompt_set_id=run1.prompt_set_id,
+            prompt_set_version=run1.prompt_set_version,
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run2)
+        db.flush()
+        run2_id = run2.id
+
+        # v2 快照：自然样本池 1/2=0.5
+        _add_trend_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run1_id,
+            metric_code="brand_visibility",
+            platform_code="qwen",
+            brand_id=None,
+            numerator=Decimal(1),
+            denominator=Decimal(2),
+            metric_value=compute_rate(1, 2),
+            snapshot_at=datetime(2026, 6, 2, 12, 0, tzinfo=timezone.utc),
+            metric_json={
+                "calculation_version": 2,
+                "metric_scope": "organic_brand",
+            },
+        )
+        # v1 历史快照：旧全量池口径 3/4=0.75，应被过滤掉
+        _add_trend_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run2_id,
+            metric_code="brand_visibility",
+            platform_code="qwen",
+            brand_id=None,
+            numerator=Decimal(3),
+            denominator=Decimal(4),
+            metric_value=compute_rate(3, 4),
+            snapshot_at=datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc),
+            metric_json={
+                "calculation_version": 1,
+                "metric_scope": "all_valid",
+            },
+        )
+        # 缺字段的历史快照（更早期的 legacy v1）：也应被过滤掉
+        run3 = MonitorRun(
+            run_no="RUN-V1-LEGACY-MISSING",
+            project_id=project_id,
+            prompt_set_id=run1.prompt_set_id,
+            prompt_set_version=run1.prompt_set_version,
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run3)
+        db.flush()
+        _add_trend_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run3.id,
+            metric_code="brand_visibility",
+            platform_code="qwen",
+            brand_id=None,
+            numerator=Decimal(5),
+            denominator=Decimal(6),
+            metric_value=compute_rate(5, 6),
+            snapshot_at=datetime(2026, 5, 30, 12, 0, tzinfo=timezone.utc),
+            # 显式 legacy dict 不含 calculation_version，触发 v2 过滤排除
+            metric_json={"legacy": True},
+        )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={"metric_code": "brand_visibility", "platform_code": "qwen"},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    items = body["data"]["items"]
+    # 只保留 v2 那一条；v1（含 calc_ver=1 与缺字段）被排除
+    assert len(items) == 1
+    assert Decimal(items[0]["metric_value"]) == Decimal("0.500000")
+    assert Decimal(items[0]["numerator"]) == Decimal(1)
+    assert Decimal(items[0]["denominator"]) == Decimal(2)
+
+
+def test_project_trends_overall_brand_metric_filters_v1_before_aggregation(
+    client, session_factory
+):
+    """Task 6 Step 5：overall 聚合前必须先用 v2 过滤，避免 v1+v2 在同一时间点加和。
+
+    场景：run1（v2）两平台 1/2 各一条；run2（v1）两平台 3/4 各一条。
+    若过滤在聚合后做：会得到 (1+1+3+3)/(2+2+4+4)=0.6667（v1+v2 混合）；
+    正确：先过滤掉 v1，得到 (1+1)/(2+2)=0.5（仅 v2）。
+    """
+    from app.geo_monitoring.models import MonitorRun
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        project_id = seeded["project_id"]
+        run1_id = seeded["run_id"]
+        run1 = db.execute(
+            select(MonitorRun).where(MonitorRun.id == run1_id)
+        ).scalar_one()
+        run2 = MonitorRun(
+            run_no="RUN-V1-LEGACY-OVR",
+            project_id=project_id,
+            prompt_set_id=run1.prompt_set_id,
+            prompt_set_version=run1.prompt_set_version,
+            platform_codes=["qwen", "deepseek"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
+        )
+        db.add(run2)
+        db.flush()
+        run2_id = run2.id
+
+        for platform_code in ("qwen", "deepseek"):
+            _add_trend_snapshot(
+                db,
+                project_id=project_id,
+                run_id=run1_id,
+                metric_code="brand_visibility",
+                platform_code=platform_code,
+                brand_id=None,
+                numerator=Decimal(1),
+                denominator=Decimal(2),
+                metric_value=compute_rate(1, 2),
+                snapshot_at=datetime(2026, 6, 2, 12, 0, tzinfo=timezone.utc),
+                metric_json={
+                    "calculation_version": 2,
+                    "metric_scope": "organic_brand",
+                },
+            )
+            _add_trend_snapshot(
+                db,
+                project_id=project_id,
+                run_id=run2_id,
+                metric_code="brand_visibility",
+                platform_code=platform_code,
+                brand_id=None,
+                numerator=Decimal(3),
+                denominator=Decimal(4),
+                metric_value=compute_rate(3, 4),
+                snapshot_at=datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc),
+                metric_json={
+                    "calculation_version": 1,
+                    "metric_scope": "all_valid",
+                },
+            )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={"metric_code": "brand_visibility", "platform_scope": "overall"},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    items = body["data"]["items"]
+    assert len(items) == 1
+    item = items[0]
+    # 仅 v2 加权：(1+1)/(2+2) = 0.5；若混入 v1 会得到 0.6667。
+    assert Decimal(item["numerator"]) == Decimal(2)
+    assert Decimal(item["denominator"]) == Decimal(4)
+    assert Decimal(item["metric_value"]) == Decimal("0.500000")
+
+
+def test_project_trends_citation_metric_unaffected_by_v2_filter(
+    client, session_factory
+):
+    """Task 6 Step 5：引用率属 all_valid 全量池口径，不套用 v2 过滤；
+    即便快照缺 calculation_version 仍应正常返回。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        run_id = seeded["run_id"]
+        # 故意写一个缺 calculation_version 的 citation_rate 快照
+        _add_trend_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            metric_code="citation_rate",
+            platform_code="qwen",
+            brand_id=None,
+            numerator=Decimal(1),
+            denominator=Decimal(2),
+            metric_value=compute_rate(1, 2),
+            metric_json={"metric_scope": "all_valid"},
+        )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={"metric_code": "citation_rate", "platform_code": "qwen"},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    assert len(body["data"]["items"]) == 1
+    assert Decimal(body["data"]["items"][0]["metric_value"]) == Decimal("0.500000")
