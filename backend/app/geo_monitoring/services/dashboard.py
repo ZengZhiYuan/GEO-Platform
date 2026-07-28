@@ -85,24 +85,6 @@ _OVERALL_DECIMAL_RATIO_METRICS = frozenset({"brand_rank_score"})
 _OVERALL_PRECOMPUTED_SCALAR_METRICS = frozenset({"brand_comprehensive_rank"})
 # 整数序数序列化为 6 位小数，对齐 metric_value 列精度（Numeric(18, 6)）。
 _PRECOMPUTED_VALUE_QUANT = Decimal("0.000001")
-# Task 6：受 v2 同口径过滤约束的“品牌自然池”指标编码。
-# 这些指标在 v2 口径下 metric_scope=organic_brand、calculation_version=2，
-# 趋势序列必须排除 v1 / 缺失字段的历史快照，避免把不同样本池的分子分母混合。
-# 引用率 / 信源覆盖 / 情感率 / 推荐率属 all_valid 全量池口径，不在此列；
-# brand_comprehensive_rank 是预计算 v1 序数路径，独立分派，同样不在此列。
-_BRAND_SCOPE_TREND_METRICS = frozenset(
-    {
-        "brand_visibility",
-        "brand_mention_rate",
-        "brand_top1_mention_rate",
-        "brand_top3_mention_rate",
-        "brand_top10_mention_rate",
-        "average_mention_rank",
-        "share_of_voice",
-        "brand_mention_total_count",
-        "brand_rank_score",
-    }
-)
 
 
 def resolve_trend_metric_code(metric_code: str, *, has_brand_dimension: bool) -> str:
@@ -113,16 +95,6 @@ def resolve_trend_metric_code(metric_code: str, *, has_brand_dimension: bool) ->
     if has_brand_dimension:
         return metric_code
     return _TREND_METRIC_ALIASES.get(metric_code, metric_code)
-
-
-def _is_brand_scope_trend_metric(metric_code: str) -> bool:
-    """Task 6：判断指标是否属于“品牌自然池”口径，需应用 v2 同口径趋势过滤。
-
-    包含别名映射前的原始编码（``brand_mention_rate``）以及解析后的规范编码，
-    保证 ``resolve_trend_metric_code`` 把 ``brand_mention_rate`` 转成
-    ``brand_visibility`` 后仍可识别。
-    """
-    return metric_code in _BRAND_SCOPE_TREND_METRICS
 
 
 def _dec(value: Decimal | int | float | None) -> Decimal:
@@ -978,16 +950,6 @@ def build_project_trends(
         conditions.append(MetricSnapshot.snapshot_at >= start_at)
     if end_at is not None:
         conditions.append(MetricSnapshot.snapshot_at <= end_at)
-    # Task 6：品牌自然池指标必须限制为 calculation_version=2 同口径，避免 v1 / 缺字段
-    # 历史快照与 v2 自然样本池在同一时间点混合（分子分母口径不同，不可加和）。
-    # SQLAlchemy JSON 类型的 [key].as_integer() 在 Postgres(JSONB) / SQLite(JSON) 双方言下
-    # 都能编译为对应路径取值；缺失字段在 SQLite/JSONB 下均为 NULL，比较结果为 false，
-    # 即等价于“必须存在且 == 2”。
-    if _is_brand_scope_trend_metric(resolved_metric_code):
-        conditions.append(
-            MetricSnapshot.metric_json["calculation_version"].as_integer() == 2
-        )
-        conditions.append(MetricSnapshot.is_comparable.is_(True))
 
     has_platform_filter = bool(platform_code or normalized_platform_codes)
 
