@@ -16,9 +16,9 @@ from app.core.config import settings
 from app.core.exceptions import BusinessException
 from app.geo_monitoring.analysis.brands import BrandProfile, compute_brand_metrics_rows
 from app.geo_monitoring.analysis.comprehensive_rankings import (
-    ComprehensiveBrandRank,
     assign_competition_ranks,
     metric_sort_key,
+    order_by_mention_count,
 )
 from app.geo_monitoring.analysis.dto import AnswerInput
 from app.geo_monitoring.analysis.metrics import compute_brand_rank_rate, compute_rate
@@ -33,7 +33,7 @@ from app.geo_monitoring.analysis.scopes import (
     filter_organic_brand_answers,
     read_contains_brand_snapshot,
 )
-from app.geo_monitoring.models import Answer, Brand, MonitorRun, QueryTask
+from app.geo_monitoring.models import Answer, Brand, MonitorRun, Prompt, PromptSet, QueryTask
 from app.geo_monitoring.services.analysis import PlatformAnalysis
 from app.geo_monitoring.services.dashboard import (
     _raise_unrecoverable_history,
@@ -42,6 +42,7 @@ from app.geo_monitoring.services.dashboard import (
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.provider_brand_analysis import (
     aggregate_all_observed_brand_rankings,
+    aggregate_all_rankings_mentioned_brands,
 )
 from app.geo_monitoring.services.runs import get_run
 
@@ -51,6 +52,8 @@ _SCORE_QUANT = Decimal("0.000001")
 
 _RANK_SCOPE_ALL_OBSERVED = "all_observed"
 _RANK_SCOPE_CONFIGURED = "configured"
+# allRankings 提及榜单固定 scope：仅含被模型排进 allRankings 的品牌
+_RANK_SCOPE_ALL_RANKINGS = "all_rankings"
 _COLLECTION_SOURCE_MOLIZHISHU = "molizhishu"
 # 配置榜按 comprehensive_rank 排序时，空名次居后；该常量仅作排序哨兵，不进入响应。
 _RANK_SENTINEL_HIGH = 10**9
@@ -614,58 +617,6 @@ def _compute_configured_comprehensive_ranks(
     }
 
 
-def _serialize_global_ranking_item(row: ComprehensiveBrandRank) -> dict[str, Any]:
-    """ComprehensiveBrandRank -> 全品牌榜单 item dict（plan §1.5 11 字段）。"""
-    return {
-        "brand_id": row.brand_id,
-        "brand_name": row.brand_name,
-        "provider_brand_name": row.provider_brand_name,
-        "brand_key": row.brand_key,
-        "is_configured": row.is_configured,
-        "is_target": row.is_target,
-        "average_rank": _decimal_str(row.average_rank, quant=_RANK_QUANT),
-        "rank_score": _decimal_str(row.rank_score, quant=_SCORE_QUANT),
-        "rank_observation_count": row.rank_observation_count,
-        "rank_coverage_rate": _decimal_str(row.rank_coverage_rate, quant=_RATE_QUANT),
-        "comprehensive_rank": row.comprehensive_rank,
-    }
-
-
-def _build_global_ranking_envelope(
-    rows: list[ComprehensiveBrandRank],
-    *,
-    page: int,
-    page_size: int,
-    ranking_scope: str,
-) -> dict[str, Any]:
-    """全品牌榜单分页封套：先按 Task 2 已排序的 rows 切片，再序列化。"""
-    total = len(rows)
-    start_index = (page - 1) * page_size
-    paged_rows = rows[start_index : start_index + page_size]
-    items = [_serialize_global_ranking_item(row) for row in paged_rows]
-    return {
-        "items": items,
-        "total": total,
-        "page": page,
-        "page_size": page_size,
-        "cohort_size": total,
-        "ranking_scope": ranking_scope,
-    }
-
-
-def _empty_global_ranking_envelope(
-    *, page: int, page_size: int, ranking_scope: str
-) -> dict[str, Any]:
-    return {
-        "items": [],
-        "total": 0,
-        "page": page,
-        "page_size": page_size,
-        "cohort_size": 0,
-        "ranking_scope": ranking_scope,
-    }
-
-
 def _build_boards(
     buckets: dict[int, _AggBrandRow],
     *,
@@ -893,6 +844,7 @@ def _build_global_rank_from_scope(
     scope,
     *,
     platform_codes: list[str] | None = None,
+    prompt_ids: list[int] | None = None,
     page: int = 1,
     page_size: int = 20,
     request_start_at: datetime | None = None,
@@ -912,6 +864,7 @@ def _build_global_rank_from_scope(
         project_id,
         run_id=scope.anchor_run_id,
         run_ids=period_run_ids,
+        prompt_ids=prompt_ids,
         platform_codes=platform_codes,
         start_at=request_start_at if use_answer_time_filter else None,
         end_at=request_end_at if use_answer_time_filter else None,
@@ -1146,12 +1099,79 @@ def get_competitor_analysis(
     }
 
 
+def _normalize_prompt_ids(
+    prompt_ids: Collection[int] | None,
+) -> tuple[int, ...] | None:
+    """归一化 Prompt ID：None 透传；否则去重 + 升序 int 元组。"""
+    if prompt_ids is None:
+        return None
+    return tuple(sorted({int(value) for value in prompt_ids}))
+
+
+def _validate_prompt_ids_for_run(
+    db: Session,
+    *,
+    project_id: int,
+    run: MonitorRun,
+    prompt_ids: tuple[int, ...] | None,
+) -> None:
+    """校验 Prompt 归属：每个 ID 必须属于锚点 Run 的 PromptSet 且未被软删，
+    且该 PromptSet 归属当前项目。任一不满足 -> BusinessException(40400)。"""
+    if not prompt_ids:
+        return
+    matched = set(
+        db.execute(
+            select(Prompt.id)
+            .join(PromptSet, PromptSet.id == Prompt.prompt_set_id)
+            .where(
+                Prompt.id.in_(prompt_ids),
+                Prompt.prompt_set_id == run.prompt_set_id,
+                Prompt.is_deleted.is_(False),
+                PromptSet.project_id == project_id,
+                PromptSet.is_deleted.is_(False),
+            )
+        ).scalars()
+    )
+    if matched != set(prompt_ids):
+        raise BusinessException(
+            code=40400,
+            message="提示词不存在或不属于当前数据范围",
+        )
+
+
+def _load_current_brand_types(
+    db: Session,
+    *,
+    project_id: int,
+    brand_ids: Collection[int],
+) -> dict[int, str]:
+    """加载当前项目下 active 且未软删品牌的 brand_type 映射。
+
+    UI 标签事实（is_target / is_followed_competitor）只由该映射决定；
+    candidate / disabled / 软删除 / 未知品牌均不在映射中，统一得到 (False, False)。
+    历史 Provider 行的 is_target 不作为标签来源。
+    """
+    if not brand_ids:
+        return {}
+    return dict(
+        db.execute(
+            select(Brand.id, Brand.brand_type).where(
+                Brand.project_id == project_id,
+                Brand.id.in_(tuple(brand_ids)),
+                Brand.status == "active",
+                Brand.is_deleted.is_(False),
+            )
+        ).all()
+    )
+
+
 def get_global_rank_competitiveness(
     db: Session,
     project_id: int,
     *,
     run_id: int | None = None,
     run_ids: Collection[int] | None = None,
+    prompt_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
@@ -1160,11 +1180,14 @@ def get_global_rank_competitiveness(
 ) -> dict[str, Any]:
     """全品牌综合排名分页榜（从竞品分析概览拆出的独立接口）。
 
-    复用概览同口径的 run 解析、平台/时间过滤与 ``aggregate_all_observed_brand_rankings``
-    聚合 + ``_build_global_ranking_envelope`` 分页/序列化，不引入平行实现：
-    - molizhishu Run：按当前 platform/time 或期间 ``run_ids`` 实时重算全品牌池，
-      ``ranking_scope="all_observed"``；合并直方图后重新完整排名再分页；
-    - 官方采集 Run：无 provider 全品牌观测，``items=[]`` 且 ``ranking_scope="configured"``。
+    基于 Task 2 的 ``aggregate_all_rankings_mentioned_brands`` 严格 allRankings
+    提及品牌聚合 + Task 1 的 ``order_by_mention_count`` 提及名次：
+    - 仅统计被模型排进 ``allRankings`` 的品牌（``in_all_rankings=true AND all_rank IS NOT NULL``）；
+    - ``prompt_ids`` 可切片到选定 Prompt 子集，归属校验在解析 Run 后立即执行；
+    - ``is_target`` / ``is_followed_competitor`` 仅由当前项目 Brand.brand_type 决定，
+      candidate / disabled / 软删除 / 未知品牌统一为 (False, False)；
+    - 非 molizhishu、无 Run、空 Run scope：统一返回 ``ranking_scope="all_rankings"`` 的空响应。
+    分页在全量 mention_rank/comprehensive_rank 分配完成后执行，避免跨页重新编号。
     """
     require_active_project(db, project_id)
     _validate_time_range(start_at, end_at)
@@ -1173,10 +1196,8 @@ def get_global_rank_competitiveness(
     if run_ids is not None:
         selected_run_ids = _normalize_run_ids(run_ids=run_ids)
         if not selected_run_ids:
-            return _empty_global_ranking_envelope(
-                page=page,
-                page_size=page_size,
-                ranking_scope=_RANK_SCOPE_CONFIGURED,
+            return _empty_mentioned_brand_ranking_envelope(
+                page=page, page_size=page_size
             )
         anchor_id = run_id if run_id is not None else max(selected_run_ids)
         run = _resolve_run(db, project_id, run_id=anchor_id)
@@ -1185,35 +1206,82 @@ def get_global_rank_competitiveness(
         selected_run_ids = (run.id,) if run is not None else ()
 
     if run is None:
-        return _empty_global_ranking_envelope(
-            page=page,
-            page_size=page_size,
-            ranking_scope=_RANK_SCOPE_CONFIGURED,
+        return _empty_mentioned_brand_ranking_envelope(
+            page=page, page_size=page_size
         )
 
-    is_molizhishu = run.collection_source == _COLLECTION_SOURCE_MOLIZHISHU
-    ranking_scope = (
-        _RANK_SCOPE_ALL_OBSERVED if is_molizhishu else _RANK_SCOPE_CONFIGURED
+    # Prompt 归属校验：选定 Prompt 必须全部属于锚点 Run 的 PromptSet 且归属当前项目
+    normalized_prompt_ids = _normalize_prompt_ids(prompt_ids)
+    _validate_prompt_ids_for_run(
+        db,
+        project_id=project_id,
+        run=run,
+        prompt_ids=normalized_prompt_ids,
     )
-    if not is_molizhishu:
-        return _empty_global_ranking_envelope(
-            page=page,
-            page_size=page_size,
-            ranking_scope=ranking_scope,
+
+    if run.collection_source != _COLLECTION_SOURCE_MOLIZHISHU:
+        # 官方采集无 provider 全品牌观测，allRankings 提及榜单为空
+        return _empty_mentioned_brand_ranking_envelope(
+            page=page, page_size=page_size
         )
 
-    global_rows = aggregate_all_observed_brand_rankings(
+    rows, valid_answer_count = aggregate_all_rankings_mentioned_brands(
         db,
         project_id=project_id,
         run_ids=selected_run_ids,
+        prompt_ids=normalized_prompt_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
-        answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
     )
-    return _build_global_ranking_envelope(
-        global_rows,
-        page=page,
-        page_size=page_size,
-        ranking_scope=ranking_scope,
+    ordered = order_by_mention_count(rows)
+
+    brand_types = _load_current_brand_types(
+        db,
+        project_id=project_id,
+        brand_ids=[row.brand_id for row, _ in ordered if row.brand_id is not None],
     )
+    items = [
+        {
+            "mention_rank": mention_rank,
+            "brand_id": row.brand_id,
+            "brand_name": row.brand_name,
+            "is_target": brand_types.get(row.brand_id) == "target",
+            "is_followed_competitor": (
+                brand_types.get(row.brand_id) == "competitor"
+            ),
+            "mention_answer_count": row.rank_observation_count,
+            "mention_rate": _decimal_str(row.rank_coverage_rate, quant=_RATE_QUANT),
+            "average_rank": _decimal_str(row.average_rank, quant=_RANK_QUANT),
+            "rank_score": _decimal_str(row.rank_score, quant=_SCORE_QUANT),
+            "comprehensive_rank": row.comprehensive_rank,
+        }
+        for row, mention_rank in ordered
+    ]
+
+    # 全量 mention_rank/comprehensive_rank 分配完成后再分页，避免跨页重新编号
+    start_index = (page - 1) * page_size
+    return {
+        "items": items[start_index : start_index + page_size],
+        "valid_answer_count": valid_answer_count,
+        "total": len(items),
+        "page": page,
+        "page_size": page_size,
+        "cohort_size": len(items),
+        "ranking_scope": _RANK_SCOPE_ALL_RANKINGS,
+    }
+
+
+def _empty_mentioned_brand_ranking_envelope(
+    *, page: int, page_size: int
+) -> dict[str, Any]:
+    """allRankings 提及榜单统一空响应：与非空响应共享同一组键。"""
+    return {
+        "items": [],
+        "valid_answer_count": 0,
+        "total": 0,
+        "page": page,
+        "page_size": page_size,
+        "cohort_size": 0,
+        "ranking_scope": _RANK_SCOPE_ALL_RANKINGS,
+    }
