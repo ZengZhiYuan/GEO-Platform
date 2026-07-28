@@ -346,6 +346,21 @@ class MonitorRun(BaseModel):
         Index("ix_geo_monitor_run_status", "status", "created_at"),
         Index("ix_geo_monitor_run_status_completed", "status", "completed_at"),
         Index("ix_geo_monitor_run_tenant", "tenant_id"),
+        Index(
+            "ix_geo_monitor_run_period_selection",
+            "project_id",
+            "completed_at",
+            "id",
+            postgresql_ops={"completed_at": "DESC", "id": "DESC"},
+            postgresql_where=text(
+                "is_deleted = false AND completed_at IS NOT NULL "
+                "AND analysis_status IN ('completed', 'partial_success')"
+            ),
+            sqlite_where=text(
+                "is_deleted = 0 AND completed_at IS NOT NULL "
+                "AND analysis_status IN ('completed', 'partial_success')"
+            ),
+        ),
     )
 
     run_no: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)

@@ -108,6 +108,11 @@ pipeline {
             defaultValue: false,
             description: '是否运行后端监测域回归测试；临时默认关闭。'
         )
+        booleanParam(
+            name: 'RESTART_WORKER_ANALYTICS_CACHE',
+            defaultValue: true,
+            description: '部署时是否重启 analytics cache Worker（worker-analytics-cache）；默认重启。'
+        )
     }
 
     stages {
@@ -238,8 +243,26 @@ docker build \
                 expression { return !params.REFRESH_ONLY }
             }
             steps {
+                script {
+                    def restartServices = [
+                        'worker-collection',
+                        'worker-analysis',
+                        'worker-report',
+                        'scheduler',
+                    ]
+                    if (params.RESTART_WORKER_ANALYTICS_CACHE) {
+                        restartServices << 'worker-analytics-cache'
+                    }
+                    env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')
+                    echo "本次将重启后台服务：${env.RESTART_BACKGROUND_SERVICES}"
+                }
                 sh '''set -e
 cd "$DEPLOY_PATH"
+echo "同步部署目录代码：origin/test -> $DEPLOY_PATH"
+git rev-parse --is-inside-work-tree >/dev/null
+git fetch --prune origin test
+git checkout -B test origin/test
+git reset --hard origin/test
 export APP_IMAGE_TAG="$SELECTED_TAG"
 docker compose config --quiet
 check_no_running_geo_tasks() {
@@ -273,9 +296,9 @@ CHECK_RUNNING_GEO_TASKS
 }
 
 check_no_running_geo_tasks
-docker compose stop worker-collection worker-analysis worker-report scheduler
+docker compose stop $RESTART_BACKGROUND_SERVICES
 docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head
-docker compose up -d --no-build worker-collection worker-analysis worker-report scheduler
+docker compose up -d --no-build $RESTART_BACKGROUND_SERVICES
 docker compose up -d --no-build api
 docker compose ps
 '''

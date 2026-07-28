@@ -22,6 +22,18 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "DATABASE_URL",
         "REDIS_URL",
         "DRAMATIQ_BROKER",
+        "ANALYTICS_CACHE_ENABLED",
+        "ANALYTICS_CACHE_REDIS_HOST",
+        "ANALYTICS_CACHE_REDIS_PORT",
+        "ANALYTICS_CACHE_REDIS_DATABASE",
+        "ANALYTICS_CACHE_REDIS_USERNAME",
+        "ANALYTICS_CACHE_REDIS_PASSWORD",
+        "ANALYTICS_CACHE_REDIS_TIMEOUT_MS",
+        "ANALYTICS_CACHE_REDIS_SSL_ENABLED",
+        "ANALYTICS_CACHE_TTL_SECONDS",
+        "ANALYTICS_CACHE_LOCK_SECONDS",
+        "ANALYTICS_CACHE_MAX_VALUE_BYTES",
+        "ANALYTICS_CACHE_KEY_VERSION",
         "NACOS_ENABLED",
         "NACOS_SERVER_ADDRESSES",
         "NACOS_NAMESPACE",
@@ -319,6 +331,42 @@ def test_env_example_documents_prod_fail_fast_requirements():
     assert "DRAMATIQ_BROKER" in text and "redis" in text
     assert "AGENT_LLM_BASE_URL" in text
     assert "MOLIZHISHU_PROVIDER_BATCH_ENABLED" in text
+    assert "ANALYTICS_CACHE_ENABLED=false" in text
+    assert "ANALYTICS_CACHE_REDIS_HOST=<dedicated-cache-host>" in text
+    assert "ANALYTICS_CACHE_REDIS_USERNAME=<from-nacos-or-secret-store>" in text
+    assert "ANALYTICS_CACHE_REDIS_PASSWORD=<from-nacos-or-secret-store>" in text
+    assert "ANALYTICS_CACHE_TTL_SECONDS=604800" in text
+    assert "REDIS_URL=redis://" in text
+    assert "DRAMATIQ_BROKER=redis" in text
+
+
+def test_analytics_cache_ttl_accepts_env_string_604800(monkeypatch, tmp_path):
+    """.env 写入的是字符串；必须先完成 str→int 再强制等于 604800。"""
+    monkeypatch.setenv("ANALYTICS_CACHE_TTL_SECONDS", "604800")
+    settings = Settings(
+        _env_file=None,
+        APP_ENV="test",
+        DATABASE_URL="sqlite+pysqlite:///:memory:",
+        REDIS_URL="redis://test-redis.invalid:6379/15",
+        DRAMATIQ_BROKER="stub",
+        NACOS_ENABLED=False,
+        REPORT_STORAGE_DIR=str(tmp_path),
+    )
+    assert settings.ANALYTICS_CACHE_TTL_SECONDS == 604800
+
+
+def test_analytics_cache_ttl_rejects_env_string_other_than_604800(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANALYTICS_CACHE_TTL_SECONDS", "3600")
+    with pytest.raises(ValidationError, match="604800"):
+        Settings(
+            _env_file=None,
+            APP_ENV="test",
+            DATABASE_URL="sqlite+pysqlite:///:memory:",
+            REDIS_URL="redis://test-redis.invalid:6379/15",
+            DRAMATIQ_BROKER="stub",
+            NACOS_ENABLED=False,
+            REPORT_STORAGE_DIR=str(tmp_path),
+        )
 
 
 def test_database_and_redis_urls_are_required_without_env_file(monkeypatch, tmp_path):

@@ -96,7 +96,8 @@ def _match_tags(text: str) -> set[str]:
 def _load_prompt_answers(
     db: Session,
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: list[int] | tuple[int, ...] | None = None,
     prompt_id: int,
     platform_codes: list[str] | None,
     start_at: datetime | None,
@@ -104,6 +105,7 @@ def _load_prompt_answers(
 ) -> list[Answer]:
     conditions = _answer_filter_conditions(
         run_id=run_id,
+        run_ids=run_ids,
         prompt_id=prompt_id,
         platform_codes=platform_codes,
         start_at=start_at,
@@ -144,11 +146,19 @@ def _cluster_by_rule(
     return rows
 
 
-def _answer_fingerprint(answers: list[Answer]) -> str:
+def _answer_fingerprint(
+    answers: list[Answer],
+    *,
+    selection_fingerprint: str | None = None,
+) -> str:
     if not answers:
-        return "0"
-    answer_ids = [answer.id for answer in answers]
-    return f"{len(answer_ids)}:{min(answer_ids)}:{max(answer_ids)}"
+        base = "0"
+    else:
+        answer_ids = [answer.id for answer in answers]
+        base = f"{len(answer_ids)}:{min(answer_ids)}:{max(answer_ids)}"
+    if selection_fingerprint:
+        return f"{base}:{selection_fingerprint}"
+    return base
 
 
 def _cache_scope_key(
@@ -158,6 +168,7 @@ def _cache_scope_key(
     start_at: datetime | None,
     end_at: datetime | None,
     limit: int,
+    selection_fingerprint: str | None = None,
 ) -> str:
     payload = {
         "prompt_id": prompt_id,
@@ -165,6 +176,7 @@ def _cache_scope_key(
         "start_at": start_at.isoformat() if start_at else None,
         "end_at": end_at.isoformat() if end_at else None,
         "limit": limit,
+        "selection_fingerprint": selection_fingerprint or "",
     }
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -256,7 +268,12 @@ def _truncate_answer_text(text: str, max_chars: int) -> str:
 def _format_answer_snippets(answers: list[Answer], *, max_answers: int) -> str:
     per_answer_limit = 400
     lines: list[str] = []
-    for index, answer in enumerate(answers[:max_answers]):
+    ordered = sorted(
+        answers,
+        key=lambda answer: (answer.collected_at, answer.id),
+        reverse=True,
+    )
+    for index, answer in enumerate(ordered[:max_answers]):
         text = (answer.normalized_text or answer.raw_text or "").strip()
         if not text:
             continue
@@ -334,17 +351,21 @@ def _cluster_by_llm(
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
+    selection_fingerprint: str | None = None,
     settings: Settings | None = None,
     llm_client: AgentLLMClient | None = None,
 ) -> tuple[list[EvaluationTagItemOut], EffectiveClusterMethod] | None:
     cfg = _get_evaluation_tags_settings(settings)
-    fingerprint = _answer_fingerprint(answers)
+    fingerprint = _answer_fingerprint(
+        answers, selection_fingerprint=selection_fingerprint
+    )
     cache_key = _cache_scope_key(
         prompt_id=prompt.id,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
         limit=limit,
+        selection_fingerprint=selection_fingerprint,
     )
     cached = _load_cached_llm_payload(run, cache_key=cache_key, fingerprint=fingerprint)
     if cached is not None:
@@ -444,9 +465,11 @@ def cluster_evaluation_tags(
     prompt_id: int,
     *,
     run_id: int | None = None,
+    run_ids: list[int] | tuple[int, ...] | None = None,
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    selection_fingerprint: str | None = None,
     limit: int = 10,
     cluster_method: ClusterMethodParam | EvaluationTagClusterMethod = EvaluationTagClusterMethod.AUTO,
     settings: Settings | None = None,
@@ -457,7 +480,18 @@ def cluster_evaluation_tags(
     normalized_method = _normalize_cluster_method(cluster_method)
     cfg = _get_evaluation_tags_settings(settings)
     platform_codes = _normalize_platform_codes(platform_codes)
-    run = _resolve_run(db, project_id, run_id=run_id)
+
+    selected_run_ids: tuple[int, ...]
+    if run_ids is not None:
+        selected_run_ids = tuple(dict.fromkeys(int(value) for value in run_ids))
+        anchor_id = run_id if run_id is not None else (
+            max(selected_run_ids) if selected_run_ids else None
+        )
+        run = _resolve_run(db, project_id, run_id=anchor_id) if anchor_id else None
+    else:
+        run = _resolve_run(db, project_id, run_id=run_id)
+        selected_run_ids = (run.id,) if run is not None else ()
+
     if run is None:
         return _build_response(
             run_id=None,
@@ -479,7 +513,7 @@ def cluster_evaluation_tags(
 
     answers = _load_prompt_answers(
         db,
-        run_id=run.id,
+        run_ids=selected_run_ids,
         prompt_id=prompt_id,
         platform_codes=platform_codes,
         start_at=start_at,
@@ -511,6 +545,7 @@ def cluster_evaluation_tags(
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
+        selection_fingerprint=selection_fingerprint,
         settings=cfg,
         llm_client=llm_client,
     )

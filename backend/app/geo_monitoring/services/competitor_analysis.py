@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -33,7 +35,10 @@ from app.geo_monitoring.analysis.scopes import (
 )
 from app.geo_monitoring.models import Answer, Brand, MonitorRun, QueryTask
 from app.geo_monitoring.services.analysis import PlatformAnalysis
-from app.geo_monitoring.services.dashboard import _select_latest_run
+from app.geo_monitoring.services.dashboard import (
+    _raise_unrecoverable_history,
+    _select_latest_run,
+)
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.provider_brand_analysis import (
     aggregate_all_observed_brand_rankings,
@@ -128,14 +133,30 @@ def _load_competitor_brands(db: Session, project_id: int) -> list[Brand]:
     )
 
 
+def _normalize_run_ids(
+    *,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
+) -> tuple[int, ...]:
+    if run_ids is not None:
+        return tuple(dict.fromkeys(int(value) for value in run_ids))
+    if run_id is not None:
+        return (int(run_id),)
+    return ()
+
+
 def _load_platform_analyses(
     db: Session,
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
 ) -> list[PlatformAnalysis]:
+    resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
+    if not resolved:
+        return []
     conditions = [
-        PlatformAnalysis.run_id == run_id,
+        PlatformAnalysis.run_id.in_(resolved),
         PlatformAnalysis.is_deleted.is_(False),
     ]
     if platform_codes:
@@ -350,13 +371,15 @@ def _recompute_share_of_voice(buckets: dict[int, _AggBrandRow]) -> None:
 
 def _answer_filter_conditions(
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
 ) -> list[Any]:
+    resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
     conditions: list[Any] = [
-        QueryTask.run_id == run_id,
+        QueryTask.run_id.in_(resolved),
         QueryTask.is_deleted.is_(False),
         Answer.is_deleted.is_(False),
     ]
@@ -389,13 +412,15 @@ def _answer_input_from_row(answer: Answer, *, collection_source: str = "official
 def _load_answers(
     db: Session,
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
 ) -> list[Answer]:
     conditions = _answer_filter_conditions(
         run_id=run_id,
+        run_ids=run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
@@ -773,6 +798,7 @@ def _analysis_rows_have_rank_competitiveness(
     # 避免新旧口径或不同 p 混合产生近似值。
     # Task 8：额外强制 metric_scope=organic_brand + calculation_version=2，禁止旧 v1/
     # all_valid 快照与新快照混池；任一平台不满足即触发整组答案重算。
+    # 合法零排名（rank_value_sum="0" / observation_count=0）视为完整，不得误判为缺失。
     if not analysis_rows:
         return False
     observed_decay_factors: set[Decimal] = set()
@@ -803,11 +829,105 @@ def _analysis_rows_have_rank_competitiveness(
     return len(observed_decay_factors) <= 1
 
 
+def _brand_rank_facts_complete(
+    run_ids: Collection[int],
+    analysis_rows: list[PlatformAnalysis],
+    *,
+    allowed_brand_ids: frozenset[int],
+) -> bool:
+    """§3.6：selected Runs 的竞品排名事实族全部完整才可池化持久化 brand_metrics。"""
+    if not run_ids:
+        return True
+    by_run: dict[int, list[PlatformAnalysis]] = defaultdict(list)
+    for row in analysis_rows:
+        by_run[row.run_id].append(row)
+    for run_id in run_ids:
+        group = by_run.get(int(run_id)) or []
+        if not group:
+            return False
+        if not _analysis_rows_have_rank_competitiveness(
+            group, allowed_brand_ids=allowed_brand_ids
+        ):
+            return False
+    return True
+
+
+def _build_competitor_analysis_from_scope(
+    db: Session,
+    project_id: int,
+    scope,
+    *,
+    platform_codes: list[str] | None = None,
+    brand_scope: str = "top5",
+    request_start_at: datetime | None = None,
+    request_end_at: datetime | None = None,
+) -> dict[str, Any]:
+    """竞品分析页唯一 DB builder（API / 预热 Actor 共用）。"""
+    from app.geo_monitoring.services.analysis_scope import scope_payload
+
+    use_answer_time_filter = scope.mode == "single_run" and (
+        scope.answer_start_at is not None or scope.answer_end_at is not None
+    )
+    period_run_ids = (
+        tuple(scope.run_ids) if scope.mode == "daily_latest" else None
+    )
+    data = get_competitor_analysis(
+        db,
+        project_id,
+        run_id=scope.anchor_run_id,
+        run_ids=period_run_ids,
+        platform_codes=platform_codes,
+        start_at=request_start_at if use_answer_time_filter else None,
+        end_at=request_end_at if use_answer_time_filter else None,
+        brand_scope=brand_scope,
+    )
+    data["data_scope"] = scope_payload(scope)
+    if scope.anchor_run_id is not None:
+        data["run_id"] = scope.anchor_run_id
+    return data
+
+
+def _build_global_rank_from_scope(
+    db: Session,
+    project_id: int,
+    scope,
+    *,
+    platform_codes: list[str] | None = None,
+    page: int = 1,
+    page_size: int = 20,
+    request_start_at: datetime | None = None,
+    request_end_at: datetime | None = None,
+) -> dict[str, Any]:
+    """全品牌综合排名页唯一 DB builder。"""
+    from app.geo_monitoring.services.analysis_scope import scope_payload
+
+    use_answer_time_filter = scope.mode == "single_run" and (
+        scope.answer_start_at is not None or scope.answer_end_at is not None
+    )
+    period_run_ids = (
+        tuple(scope.run_ids) if scope.mode == "daily_latest" else None
+    )
+    data = get_global_rank_competitiveness(
+        db,
+        project_id,
+        run_id=scope.anchor_run_id,
+        run_ids=period_run_ids,
+        platform_codes=platform_codes,
+        start_at=request_start_at if use_answer_time_filter else None,
+        end_at=request_end_at if use_answer_time_filter else None,
+        page=page,
+        page_size=page_size,
+    )
+    data["data_scope"] = scope_payload(scope)
+    return data
+
+
 def get_competitor_analysis(
     db: Session,
     project_id: int,
     *,
     run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
@@ -818,6 +938,9 @@ def get_competitor_analysis(
     全品牌分页榜已拆分到 ``get_global_rank_competitiveness``；本函数仅为
     ``kpis.comprehensive_rank`` 与 4 个配置榜注入配置品牌在全局池中的综合名次，
     不再构建/返回全品牌分页 envelope。
+
+    ``run_ids`` 用于期间聚合（Dashboard overview / 后续竞品期间页）；未传时保持
+    单 ``run_id`` 行为。多 Run 时 ``start_at/end_at`` 仍按 Answer 时间过滤（若提供）。
     """
     require_active_project(db, project_id)
     _validate_time_range(start_at, end_at)
@@ -828,15 +951,36 @@ def get_competitor_analysis(
     scoped_brands = [target_brand, *competitor_brands]
     allowed_brand_ids = _allowed_brand_ids(target_brand, competitor_brands)
 
-    run = _resolve_run(db, project_id, run_id=run_id)
-    if run is None:
-        payload = _empty_payload(
-            run_id=None,
-            brand_scope=normalized_scope,
-            target_brand=target_brand,
-            rank_source="local",
-        )
-        return payload
+    if run_ids is not None:
+        # 期间调用方传入的 selected run_ids（可为空）；勿回退到最新单 Run。
+        selected_run_ids = _normalize_run_ids(run_ids=run_ids)
+        if not selected_run_ids:
+            return _empty_payload(
+                run_id=None,
+                brand_scope=normalized_scope,
+                target_brand=target_brand,
+                rank_source="local",
+            )
+        # 期间调用方可显式传入锚点 run_id；否则取 selected 中最大 id 作展示锚点。
+        anchor_id = run_id if run_id is not None else max(selected_run_ids)
+        run = _resolve_run(db, project_id, run_id=anchor_id)
+        if run is None:
+            return _empty_payload(
+                run_id=None,
+                brand_scope=normalized_scope,
+                target_brand=target_brand,
+                rank_source="local",
+            )
+    else:
+        run = _resolve_run(db, project_id, run_id=run_id)
+        if run is None:
+            return _empty_payload(
+                run_id=None,
+                brand_scope=normalized_scope,
+                target_brand=target_brand,
+                rank_source="local",
+            )
+        selected_run_ids = (run.id,)
 
     rank_source = rank_source_for(run.collection_source)
     is_molizhishu = run.collection_source == _COLLECTION_SOURCE_MOLIZHISHU
@@ -845,7 +989,7 @@ def get_competitor_analysis(
     )
     analysis_rows = _load_platform_analyses(
         db,
-        run_id=run.id,
+        run_ids=selected_run_ids,
         platform_codes=platform_codes,
     )
     if not analysis_rows:
@@ -857,19 +1001,22 @@ def get_competitor_analysis(
             comprehensive_rank_scope=comprehensive_rank_scope,
         )
 
+    # single_run + Answer 时间窗：实时重算；期间模式不把 start_at/end_at 当 Answer 过滤。
     use_time_filter = start_at is not None or end_at is not None
-    has_new_snapshot_metric = _analysis_rows_have_rank_competitiveness(
+    has_complete_rank_facts = _brand_rank_facts_complete(
+        selected_run_ids,
         analysis_rows,
         allowed_brand_ids=allowed_brand_ids,
     )
-    must_recompute_answers = use_time_filter or not has_new_snapshot_metric
+    # §3.6：任一 selected Run 排名事实不完整 → 整个 scope 统一走原始事实重算，禁止混用。
+    must_recompute_answers = use_time_filter or not has_complete_rank_facts
     buckets: dict[int, _AggBrandRow] = {}
     filtered_answers: list[Answer] | None = None
 
     if must_recompute_answers:
         filtered_answers = _load_answers(
             db,
-            run_id=run.id,
+            run_ids=selected_run_ids,
             platform_codes=platform_codes,
             start_at=start_at,
             end_at=end_at,
@@ -881,13 +1028,27 @@ def get_competitor_analysis(
                 collection_source=run.collection_source,
             )
         elif not use_time_filter:
-            # 分支不对称性：时间筛选查询无匹配答案属合法空结果，落到下方 _empty_payload；
-            # 422 仅在无筛选默认路径 + 全组 v2 快照缺失 + 无答案可重算时（见
-            # _aggregate_platform_analyses）触发，不在此处对时间筛选抛错。
-            buckets = _aggregate_platform_analyses(
-                analysis_rows,
-                allowed_brand_ids=allowed_brand_ids,
+            # 单 Run 保留 v2 口径错误；期间聚合按历史事实不可恢复契约返回 40930。
+            if run_ids is None:
+                raise BusinessException(
+                    code=422,
+                    message="缺少版本 2 brand_metrics 快照且无答案可重算，请重新触发分析",
+                )
+            missing = sorted(
+                candidate_run_id
+                for candidate_run_id in selected_run_ids
+                if not _brand_rank_facts_complete(
+                    [candidate_run_id],
+                    [
+                        row
+                        for row in analysis_rows
+                        if int(row.run_id) == int(candidate_run_id)
+                    ],
+                    allowed_brand_ids=allowed_brand_ids,
+                )
             )
+            if missing:
+                _raise_unrecoverable_history(missing)
     else:
         buckets = _aggregate_platform_analyses(
             analysis_rows,
@@ -919,7 +1080,7 @@ def get_competitor_analysis(
         global_rows = aggregate_all_observed_brand_rankings(
             db,
             project_id=project_id,
-            run_id=run.id,
+            run_ids=selected_run_ids,
             platform_codes=platform_codes,
             start_at=start_at,
             end_at=end_at,
@@ -990,6 +1151,7 @@ def get_global_rank_competitiveness(
     project_id: int,
     *,
     run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
@@ -1000,14 +1162,28 @@ def get_global_rank_competitiveness(
 
     复用概览同口径的 run 解析、平台/时间过滤与 ``aggregate_all_observed_brand_rankings``
     聚合 + ``_build_global_ranking_envelope`` 分页/序列化，不引入平行实现：
-    - molizhishu Run：按当前 platform/time 实时重算全品牌池，``ranking_scope="all_observed"``；
+    - molizhishu Run：按当前 platform/time 或期间 ``run_ids`` 实时重算全品牌池，
+      ``ranking_scope="all_observed"``；合并直方图后重新完整排名再分页；
     - 官方采集 Run：无 provider 全品牌观测，``items=[]`` 且 ``ranking_scope="configured"``。
     """
     require_active_project(db, project_id)
     _validate_time_range(start_at, end_at)
     platform_codes = _normalize_platform_codes(platform_codes)
 
-    run = _resolve_run(db, project_id, run_id=run_id)
+    if run_ids is not None:
+        selected_run_ids = _normalize_run_ids(run_ids=run_ids)
+        if not selected_run_ids:
+            return _empty_global_ranking_envelope(
+                page=page,
+                page_size=page_size,
+                ranking_scope=_RANK_SCOPE_CONFIGURED,
+            )
+        anchor_id = run_id if run_id is not None else max(selected_run_ids)
+        run = _resolve_run(db, project_id, run_id=anchor_id)
+    else:
+        run = _resolve_run(db, project_id, run_id=run_id)
+        selected_run_ids = (run.id,) if run is not None else ()
+
     if run is None:
         return _empty_global_ranking_envelope(
             page=page,
@@ -1029,7 +1205,7 @@ def get_global_rank_competitiveness(
     global_rows = aggregate_all_observed_brand_rankings(
         db,
         project_id=project_id,
-        run_id=run.id,
+        run_ids=selected_run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,

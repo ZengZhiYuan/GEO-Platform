@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 from urllib.parse import urlparse
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
@@ -26,6 +27,8 @@ from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.runs import get_run
 
 _RATE_QUANT = Decimal("0.0001")
+# 与 Dashboard KPI 就绪态对齐：分析终态才允许复用持久化 SourceStat。
+_SOURCE_STAT_READY_STATUSES = frozenset({"completed", "partial_success"})
 
 
 @dataclass(frozen=True)
@@ -64,22 +67,61 @@ def _resolve_run(
 
 
 def _resolve_platform_columns(
-    run: MonitorRun,
+    db: Session,
+    *,
+    selected_run_ids: tuple[int, ...],
+    anchor_run: MonitorRun,
     platform_codes: list[str] | None,
 ) -> list[str]:
+    """矩阵平台列：显式筛选优先；多 Run 时对 selected 的 platform_codes 取并集（按 selected 顺序）。"""
     if platform_codes:
-        return platform_codes
-    return list(run.platform_codes or [])
+        return list(platform_codes)
+    if len(selected_run_ids) <= 1:
+        return list(dict.fromkeys(anchor_run.platform_codes or []))
+
+    runs_by_id = {
+        selected.id: selected
+        for selected in db.execute(
+            select(MonitorRun).where(MonitorRun.id.in_(tuple(selected_run_ids)))
+        )
+        .scalars()
+        .all()
+    }
+    merged: list[str] = []
+    for run_id in selected_run_ids:
+        selected = runs_by_id.get(run_id)
+        if selected is None:
+            continue
+        for code in selected.platform_codes or []:
+            if code and code not in merged:
+                merged.append(code)
+    return merged or list(dict.fromkeys(anchor_run.platform_codes or []))
+
+
+def _normalize_run_ids(
+    *,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
+) -> tuple[int, ...]:
+    if run_ids is not None:
+        return tuple(dict.fromkeys(int(value) for value in run_ids))
+    if run_id is not None:
+        return (int(run_id),)
+    return ()
 
 
 def _load_source_stats(
     db: Session,
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
 ) -> list[SourceStat]:
+    resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
+    if not resolved:
+        return []
     conditions = [
-        SourceStat.run_id == run_id,
+        SourceStat.run_id.in_(resolved),
         SourceStat.is_deleted.is_(False),
     ]
     if platform_codes:
@@ -89,6 +131,118 @@ def _load_source_stats(
         .scalars()
         .all()
     )
+
+
+def _run_ids_with_citation_facts(
+    db: Session,
+    *,
+    run_ids: Collection[int],
+) -> set[int]:
+    """存在 is_citation=true 正文引用的 Run（合法零引用不在此集合）。"""
+    resolved = tuple(int(value) for value in run_ids)
+    if not resolved:
+        return set()
+    rows = db.execute(
+        select(QueryTask.run_id)
+        .join(Answer, Answer.task_id == QueryTask.id)
+        .join(AnswerCitation, AnswerCitation.answer_id == Answer.id)
+        .where(
+            QueryTask.run_id.in_(resolved),
+            QueryTask.is_deleted.is_(False),
+            Answer.is_deleted.is_(False),
+            AnswerCitation.is_deleted.is_(False),
+            AnswerCitation.is_citation.is_(True),
+        )
+        .distinct()
+    ).all()
+    return {int(run_id) for (run_id,) in rows}
+
+
+def _source_stat_family_complete(
+    db: Session,
+    *,
+    run_ids: Collection[int],
+) -> bool:
+    """SourceStat 指标族完整性：任一 Run 不完整则整个 scope 不可混用持久化事实。
+
+    谓词：
+    - 现代 SourceStat 必有非空 ``source_name``（分析落库始终写入站点名或 domain）。
+    - 合法零引用：无正文引用且无 SourceStat 行 → 完整。
+    - 有正文引用但无 SourceStat，或任一行 ``source_name`` 为空 → 不完整。
+    """
+    resolved = tuple(dict.fromkeys(int(value) for value in run_ids))
+    if not resolved:
+        return True
+
+    runs = list(
+        db.execute(select(MonitorRun).where(MonitorRun.id.in_(resolved))).scalars().all()
+    )
+    run_by_id = {run.id: run for run in runs}
+    citation_runs = _run_ids_with_citation_facts(db, run_ids=resolved)
+    stats = _load_source_stats(db, run_ids=resolved, platform_codes=None)
+    stats_by_run: dict[int, list[SourceStat]] = defaultdict(list)
+    for row in stats:
+        stats_by_run[row.run_id].append(row)
+
+    for run_id in resolved:
+        run = run_by_id.get(run_id)
+        if run is None:
+            return False
+        rows = stats_by_run.get(run_id, [])
+        has_citations = run_id in citation_runs
+        if has_citations and not rows:
+            return False
+        if rows and run.analysis_status not in _SOURCE_STAT_READY_STATUSES:
+            return False
+        for row in rows:
+            if not (row.source_name or "").strip():
+                return False
+    return True
+
+
+def _aggregate_source_stats_sql(
+    db: Session,
+    *,
+    run_ids: Collection[int],
+    platform_codes: list[str] | None,
+) -> list[_SourceAggRow]:
+    """期间主页面：SQL 侧按 domain/source/platform/type 累加 citation_count。"""
+    resolved = tuple(dict.fromkeys(int(value) for value in run_ids))
+    if not resolved:
+        return []
+    conditions = [
+        SourceStat.run_id.in_(resolved),
+        SourceStat.is_deleted.is_(False),
+    ]
+    if platform_codes:
+        conditions.append(SourceStat.platform_code.in_(platform_codes))
+
+    rows = db.execute(
+        select(
+            SourceStat.platform_code,
+            SourceStat.domain,
+            SourceStat.source_name,
+            SourceStat.source_type,
+            func.sum(SourceStat.citation_count),
+        )
+        .where(*conditions)
+        .group_by(
+            SourceStat.platform_code,
+            SourceStat.domain,
+            SourceStat.source_name,
+            SourceStat.source_type,
+        )
+    ).all()
+    return [
+        _SourceAggRow(
+            platform_code=platform_code or "",
+            domain=domain,
+            source_name=source_name,
+            source_type=source_type,
+            citation_count=int(citation_count or 0),
+        )
+        for platform_code, domain, source_name, source_type, citation_count in rows
+    ]
 
 
 def _source_stats_to_agg_rows(rows: list[SourceStat]) -> list[_SourceAggRow]:
@@ -124,13 +278,15 @@ def _domain_from_citation_row(
 def _load_agg_rows_from_citations(
     db: Session,
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
 ) -> list[_SourceAggRow]:
+    resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
     conditions = [
-        QueryTask.run_id == run_id,
+        QueryTask.run_id.in_(resolved),
         QueryTask.is_deleted.is_(False),
         Answer.is_deleted.is_(False),
         AnswerCitation.is_deleted.is_(False),
@@ -182,25 +338,42 @@ def _load_agg_rows_from_citations(
 def _load_agg_rows(
     db: Session,
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
 ) -> list[_SourceAggRow]:
+    """加载聚合行。
+
+    - single_run + Answer 时间窗：始终走 Citation 实时聚合。
+    - 期间 / 无时间窗：SourceStat 族全部完整则 SQL group；任一不完整则整段 Citation 回退。
+    """
+    resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
     if start_at is not None or end_at is not None:
         return _load_agg_rows_from_citations(
             db,
             run_id=run_id,
+            run_ids=run_ids,
             platform_codes=platform_codes,
             start_at=start_at,
             end_at=end_at,
         )
-    return _source_stats_to_agg_rows(
-        _load_source_stats(
+    if not resolved:
+        return []
+    if _source_stat_family_complete(db, run_ids=resolved):
+        return _aggregate_source_stats_sql(
             db,
-            run_id=run_id,
+            run_ids=resolved,
             platform_codes=platform_codes,
         )
+    return _load_agg_rows_from_citations(
+        db,
+        run_id=run_id,
+        run_ids=run_ids,
+        platform_codes=platform_codes,
+        start_at=None,
+        end_at=None,
     )
 
 
@@ -237,15 +410,17 @@ def _filter_agg_rows(
 def _count_distinct_article_urls(
     db: Session,
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
     keyword: str | None,
     source_type: str | None,
 ) -> int:
+    resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
     conditions = [
-        QueryTask.run_id == run_id,
+        QueryTask.run_id.in_(resolved),
         QueryTask.is_deleted.is_(False),
         Answer.is_deleted.is_(False),
         AnswerCitation.is_deleted.is_(False),
@@ -286,13 +461,15 @@ def _count_distinct_article_urls(
 def _compute_kpi_citation_rate(
     db: Session,
     *,
-    run_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
 ) -> str | None:
+    resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
     conditions = [
-        QueryTask.run_id == run_id,
+        QueryTask.run_id.in_(resolved),
         QueryTask.is_deleted.is_(False),
         Answer.is_deleted.is_(False),
     ]
@@ -492,11 +669,53 @@ def _empty_payload(
     }
 
 
+def _build_source_analysis_from_scope(
+    db: Session,
+    project_id: int,
+    scope,
+    *,
+    platform_codes: list[str] | None = None,
+    source_type: str | None = None,
+    keyword: str | None = None,
+    metric: str = "links",
+    page: int = 1,
+    page_size: int = 10,
+    request_start_at: datetime | None = None,
+    request_end_at: datetime | None = None,
+) -> dict[str, Any]:
+    """信源引用分析页唯一 DB builder（API / 预热 Actor 共用）。"""
+    from app.geo_monitoring.services.analysis_scope import scope_payload
+
+    use_answer_time_filter = scope.mode == "single_run" and (
+        scope.answer_start_at is not None or scope.answer_end_at is not None
+    )
+    period_run_ids = None if scope.mode == "single_run" else tuple(scope.run_ids)
+    data = get_source_analysis(
+        db,
+        project_id,
+        run_id=scope.anchor_run_id,
+        run_ids=period_run_ids,
+        platform_codes=platform_codes,
+        start_at=request_start_at if use_answer_time_filter else None,
+        end_at=request_end_at if use_answer_time_filter else None,
+        source_type=source_type,
+        keyword=keyword,
+        metric=metric,
+        page=page,
+        page_size=page_size,
+    )
+    data["data_scope"] = scope_payload(scope)
+    if scope.anchor_run_id is not None:
+        data["run_id"] = scope.anchor_run_id
+    return data
+
+
 def get_source_analysis(
     db: Session,
     project_id: int,
     *,
     run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
@@ -506,12 +725,30 @@ def get_source_analysis(
     page: int = 1,
     page_size: int = 10,
 ) -> dict[str, Any]:
-    """聚合信源引用分析页 KPI、类型分布、站点矩阵。"""
+    """聚合信源引用分析页 KPI、类型分布、站点矩阵。
+
+    ``run_ids`` 用于期间 SourceStat 池化（Dashboard overview）；未传时保持单 Run。
+    """
     require_active_project(db, project_id)
     normalized_metric = metric if metric in {"links", "rate"} else "links"
     platform_codes = _normalize_platform_codes(platform_codes)
 
-    run = _resolve_run(db, project_id, run_id=run_id)
+    if run_ids is not None:
+        # 期间调用方传入的 selected run_ids（可为空）；勿回退到最新单 Run。
+        selected_run_ids = _normalize_run_ids(run_ids=run_ids)
+        if not selected_run_ids:
+            return _empty_payload(
+                run_id=None,
+                metric=normalized_metric,
+                page=page,
+                page_size=page_size,
+            )
+        anchor_id = run_id if run_id is not None else max(selected_run_ids)
+        run = _resolve_run(db, project_id, run_id=anchor_id)
+    else:
+        run = _resolve_run(db, project_id, run_id=run_id)
+        selected_run_ids = (run.id,) if run is not None else ()
+
     if run is None:
         return _empty_payload(
             run_id=None,
@@ -520,10 +757,15 @@ def get_source_analysis(
             page_size=page_size,
         )
 
-    platform_columns = _resolve_platform_columns(run, platform_codes)
+    platform_columns = _resolve_platform_columns(
+        db,
+        selected_run_ids=selected_run_ids,
+        anchor_run=run,
+        platform_codes=platform_codes,
+    )
     agg_rows = _load_agg_rows(
         db,
-        run_id=run.id,
+        run_ids=selected_run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
@@ -554,7 +796,7 @@ def get_source_analysis(
         if agg_rows:
             payload["kpi"]["article_count"] = _count_distinct_article_urls(
                 db,
-                run_id=run.id,
+                run_ids=selected_run_ids,
                 platform_codes=platform_codes,
                 start_at=start_at,
                 end_at=end_at,
@@ -563,7 +805,7 @@ def get_source_analysis(
             )
             payload["kpi"]["citation_rate"] = _compute_kpi_citation_rate(
                 db,
-                run_id=run.id,
+                run_ids=selected_run_ids,
                 platform_codes=platform_codes,
                 start_at=start_at,
                 end_at=end_at,
@@ -591,7 +833,7 @@ def get_source_analysis(
             "site_count": len(distinct_domains),
             "article_count": _count_distinct_article_urls(
                 db,
-                run_id=run.id,
+                run_ids=selected_run_ids,
                 platform_codes=platform_codes,
                 start_at=start_at,
                 end_at=end_at,
@@ -600,7 +842,7 @@ def get_source_analysis(
             ),
             "citation_rate": _compute_kpi_citation_rate(
                 db,
-                run_id=run.id,
+                run_ids=selected_run_ids,
                 platform_codes=platform_codes,
                 start_at=start_at,
                 end_at=end_at,
@@ -638,6 +880,7 @@ def _collect_all_source_analysis_sites(
     project_id: int,
     *,
     run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
@@ -655,6 +898,7 @@ def _collect_all_source_analysis_sites(
             db,
             project_id,
             run_id=run_id,
+            run_ids=run_ids,
             platform_codes=platform_codes,
             start_at=start_at,
             end_at=end_at,
@@ -682,6 +926,7 @@ def export_source_analysis_rows(
     project_id: int,
     *,
     run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
@@ -694,6 +939,7 @@ def export_source_analysis_rows(
         db,
         project_id,
         run_id=run_id,
+        run_ids=run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
@@ -795,30 +1041,139 @@ def _load_citation_date_type_counts(
     )
 
 
+def _load_citation_type_counts_for_runs(
+    db: Session,
+    *,
+    run_ids: Collection[int],
+    platform_codes: list[str] | None,
+) -> list[tuple[int, str | None, int]]:
+    """按 (run_id, source_type) 聚合引用数；整 Run 合并，不按 Answer 跨午夜拆分。"""
+    resolved = tuple(dict.fromkeys(int(value) for value in run_ids))
+    if not resolved:
+        return []
+    conditions = [
+        QueryTask.run_id.in_(resolved),
+        QueryTask.is_deleted.is_(False),
+        Answer.is_deleted.is_(False),
+        AnswerCitation.is_deleted.is_(False),
+        AnswerCitation.is_citation.is_(True),
+    ]
+    if platform_codes:
+        conditions.append(Answer.platform_code.in_(platform_codes))
+    return list(
+        db.execute(
+            select(
+                QueryTask.run_id,
+                AnswerCitation.source_type,
+                func.count(AnswerCitation.id),
+            )
+            .join(Answer, Answer.id == AnswerCitation.answer_id)
+            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .where(*conditions)
+            .group_by(QueryTask.run_id, AnswerCitation.source_type)
+        ).all()
+    )
+
+
+def _build_type_trend_items(
+    *,
+    type_count: dict[tuple[str, str, str], int],
+    day_total: dict[str, int],
+    source_type: str | None,
+) -> list[dict[str, Any]]:
+    wanted_source_type = source_type.strip() if source_type else None
+    items: list[dict[str, Any]] = []
+    for (date_key, display_code, display_label), link_count in type_count.items():
+        if wanted_source_type and display_code != wanted_source_type:
+            continue
+        total = day_total[date_key]
+        rate = _decimal_str(compute_rate(link_count, total))
+        items.append(
+            {
+                "date": date_key,
+                "source_type": display_code,
+                "source_type_label": display_label,
+                "link_count": link_count,
+                "total_link_count": total,
+                "citation_rate": rate,
+                "display_value": rate,
+            }
+        )
+    items.sort(key=lambda item: (item["date"], item["source_type"]))
+    return items
+
+
 def get_source_type_trends(
     db: Session,
     project_id: int,
     *,
     run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
+    run_dates: Collection[tuple[int, date]] | None = None,
     platform_codes: list[str] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     source_type: str | None = None,
+    use_run_business_dates: bool = False,
 ) -> dict[str, Any]:
     """按天聚合各信源展示类型在当天引用总量中的占比趋势。
 
     口径：
-    - 始终走 AnswerCitation → Answer → QueryTask 实时聚合（日期维度来自 Answer.collected_at）。
-    - 三层 is_deleted=false；platform_codes 过滤 Answer.platform_code；start_at/end_at 过滤 Answer.collected_at。
-    - 分母 total_link_count 为当天全部有效引用数（受 platform_codes / 时间范围约束，不受 source_type 影响）。
-    - source_type 仅收窄输出的类型序列，分母保持当天全量。
-    - 缺失点稀疏返回：当天某类型引用数为 0 时不返回该点。
-
-    日期粒度当前固定为 day；API 层的 date_granularity 入参仅作前向兼容占位，不传入本函数。
+    - 显式 single_run：按 Answer.collected_at 分桶（兼容旧契约）。
+    - history scope：按 ``run_dates``（Run.completed_at 业务日）分桶；同一 Run 不跨午夜拆点。
+    - 分母 total_link_count 为当天全部有效引用数；source_type 仅收窄输出序列。
     """
     require_active_project(db, project_id)
     granularity = "day"
     platform_codes = _normalize_platform_codes(platform_codes)
+
+    if use_run_business_dates:
+        selected_run_ids = _normalize_run_ids(run_ids=run_ids)
+        date_by_run = {
+            int(run_key): data_date.isoformat()
+            for run_key, data_date in (run_dates or ())
+        }
+        anchor_id = run_id if run_id is not None else (
+            max(selected_run_ids) if selected_run_ids else None
+        )
+        if not selected_run_ids:
+            return {
+                "run_id": anchor_id,
+                "has_citation_data": False,
+                "date_granularity": granularity,
+                "items": [],
+            }
+        rows = _load_citation_type_counts_for_runs(
+            db,
+            run_ids=selected_run_ids,
+            platform_codes=platform_codes,
+        )
+        if not rows:
+            return {
+                "run_id": anchor_id,
+                "has_citation_data": False,
+                "date_granularity": granularity,
+                "items": [],
+            }
+        type_count: dict[tuple[str, str, str], int] = defaultdict(int)
+        day_total: dict[str, int] = defaultdict(int)
+        for selected_run_id, storage_source_type, count in rows:
+            date_key = date_by_run.get(int(selected_run_id))
+            if not date_key:
+                continue
+            display_code, display_label = resolve_display_source_type(storage_source_type)
+            day_total[date_key] += count
+            type_count[(date_key, display_code, display_label)] += count
+        return {
+            "run_id": anchor_id,
+            "has_citation_data": True,
+            "date_granularity": granularity,
+            "items": _build_type_trend_items(
+                type_count=type_count,
+                day_total=day_total,
+                source_type=source_type,
+            ),
+        }
 
     run = _resolve_run(db, project_id, run_id=run_id)
     if run is None:
@@ -845,40 +1200,23 @@ def get_source_type_trends(
             "items": [],
         }
 
-    type_count: dict[tuple[str, str, str], int] = defaultdict(int)
-    day_total: dict[str, int] = defaultdict(int)
+    type_count = defaultdict(int)
+    day_total = defaultdict(int)
     for date_value, storage_source_type, count in counts:
         date_key = _date_key_from_value(date_value)
         display_code, display_label = resolve_display_source_type(storage_source_type)
         day_total[date_key] += count
         type_count[(date_key, display_code, display_label)] += count
 
-    wanted_source_type = source_type.strip() if source_type else None
-    items: list[dict[str, Any]] = []
-    for (date_key, display_code, display_label), link_count in type_count.items():
-        if wanted_source_type and display_code != wanted_source_type:
-            continue
-        total = day_total[date_key]
-        rate = _decimal_str(compute_rate(link_count, total))
-        items.append(
-            {
-                "date": date_key,
-                "source_type": display_code,
-                "source_type_label": display_label,
-                "link_count": link_count,
-                "total_link_count": total,
-                "citation_rate": rate,
-                "display_value": rate,
-            }
-        )
-
-    items.sort(key=lambda item: (item["date"], item["source_type"]))
-
     return {
         "run_id": run.id,
         "has_citation_data": True,
         "date_granularity": granularity,
-        "items": items,
+        "items": _build_type_trend_items(
+            type_count=type_count,
+            day_total=day_total,
+            source_type=source_type,
+        ),
     }
 
 
@@ -943,35 +1281,131 @@ def _select_representative_title(agg: _SourceUrlAgg) -> str | None:
     return best_title
 
 
+def _empty_domain_url_host_hint(domain: str):
+    """历史空 domain 回退：仅拉回 URL host 疑似目标域的行，避免扫全库空 domain。"""
+    host = domain
+    www_host = f"www.{domain}"
+    return or_(
+        AnswerCitation.url.ilike(f"%://{host}/%"),
+        AnswerCitation.url.ilike(f"%://{host}?%"),
+        AnswerCitation.url.ilike(f"%://{host}"),
+        AnswerCitation.url.ilike(f"%://{www_host}/%"),
+        AnswerCitation.url.ilike(f"%://{www_host}?%"),
+        AnswerCitation.url.ilike(f"%://{www_host}"),
+    )
+
+
 def _load_source_url_rows(
     db: Session,
     *,
-    run_id: int,
-) -> list[tuple[Any, Any, Any, Any, Any]]:
-    """单次联表查询 Run 内有效 citation 的聚合所需标量列，避免 N+1。"""
-    return list(
-        db.execute(
-            select(
-                AnswerCitation.id,
-                AnswerCitation.domain,
-                AnswerCitation.url,
-                AnswerCitation.title,
-                Answer.platform_code,
+    run_ids: Collection[int],
+    platform_codes: list[str] | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    requested_domain: str | None = None,
+):
+    """联表查询有效 citation；SQL 先按 run_ids / platform / domain 收窄。
+
+    历史 domain 为空的行仅在 URL host 疑似匹配时拉回，交由 Python
+    ``_domain_from_citation_row`` 解析。使用 ``yield_per`` 流式迭代，避免
+    大窗口下 ``.all()`` 一次性物化全部行。
+    """
+    resolved = tuple(dict.fromkeys(int(value) for value in run_ids))
+    if not resolved:
+        return []
+    conditions = [
+        QueryTask.run_id.in_(resolved),
+        QueryTask.is_deleted.is_(False),
+        Answer.is_deleted.is_(False),
+        AnswerCitation.is_deleted.is_(False),
+        AnswerCitation.is_citation.is_(True),
+        # 无效 URL 在 Python 侧必被跳过，先在数据库侧排除空 URL 以减少回表行数。
+        AnswerCitation.url.is_not(None),
+        func.trim(AnswerCitation.url) != "",
+    ]
+    if platform_codes:
+        conditions.append(Answer.platform_code.in_(platform_codes))
+    if start_at is not None:
+        conditions.append(Answer.collected_at >= start_at)
+    if end_at is not None:
+        conditions.append(Answer.collected_at <= end_at)
+    if requested_domain:
+        # 精确 domain 命中 + 收窄后的空 domain 历史兼容行（Python 再过滤）
+        normalized_domain = requested_domain
+        empty_domain = or_(
+            AnswerCitation.domain.is_(None),
+            func.trim(AnswerCitation.domain) == "",
+        )
+        conditions.append(
+            or_(
+                AnswerCitation.domain == normalized_domain,
+                AnswerCitation.domain == f"www.{normalized_domain}",
+                and_(empty_domain, _empty_domain_url_host_hint(normalized_domain)),
             )
-            .join(Answer, Answer.id == AnswerCitation.answer_id)
-            .join(QueryTask, QueryTask.id == Answer.task_id)
-            .where(
-                QueryTask.run_id == run_id,
-                QueryTask.is_deleted.is_(False),
-                Answer.is_deleted.is_(False),
-                AnswerCitation.is_deleted.is_(False),
-                AnswerCitation.is_citation.is_(True),
-                # 无效 URL 在 Python 侧必被跳过，先在数据库侧排除空 URL 以减少回表行数。
-                AnswerCitation.url.is_not(None),
-                func.trim(AnswerCitation.url) != "",
-            )
-        ).all()
+        )
+    stmt = (
+        select(
+            AnswerCitation.id,
+            AnswerCitation.domain,
+            AnswerCitation.url,
+            AnswerCitation.title,
+            Answer.platform_code,
+        )
+        .join(Answer, Answer.id == AnswerCitation.answer_id)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .where(*conditions)
+        .execution_options(yield_per=500)
     )
+    return db.execute(stmt)
+
+
+def _aggregate_source_url_items(
+    rows,
+    *,
+    requested_domain: str,
+    base_platform_columns: list[str],
+) -> tuple[list[str], list[dict[str, Any]]]:
+    aggregated: dict[str, _SourceUrlAgg] = {}
+    seen_platforms: set[str] = set()
+    for citation_id, domain_value, url_value, title_value, platform_code in rows:
+        normalized_url = _normalize_url(url_value)
+        if normalized_url is None:
+            continue
+        resolved_domain = _domain_from_citation_row(domain_value, url_value)
+        if resolved_domain != requested_domain:
+            continue
+        platform_key = platform_code or ""
+        seen_platforms.add(platform_key)
+        agg = aggregated.setdefault(normalized_url, _SourceUrlAgg())
+        agg.citation_count += 1
+        agg.platform_counts[platform_key] = agg.platform_counts.get(platform_key, 0) + 1
+        cleaned_title = (title_value or "").strip()
+        if cleaned_title:
+            agg.title_counts[cleaned_title] = agg.title_counts.get(cleaned_title, 0) + 1
+            previous_min = agg.title_min_id.get(cleaned_title)
+            if previous_min is None or citation_id < previous_min:
+                agg.title_min_id[cleaned_title] = citation_id
+
+    platform_columns = list(base_platform_columns)
+    extras = sorted(code for code in seen_platforms if code not in set(base_platform_columns))
+    platform_columns.extend(extras)
+
+    items: list[dict[str, Any]] = []
+    for url, agg in aggregated.items():
+        platform_values = [
+            {"platform_code": code, "citation_count": agg.platform_counts.get(code, 0)}
+            for code in platform_columns
+        ]
+        items.append(
+            {
+                "url": url,
+                "title": _select_representative_title(agg),
+                "citation_count": agg.citation_count,
+                "platform_values": platform_values,
+            }
+        )
+    items.sort(key=lambda item: (-item["citation_count"], item["url"]))
+    return platform_columns, items
 
 
 def get_source_urls(
@@ -998,49 +1432,108 @@ def get_source_urls(
         raise BusinessException(code=422, message="domain 参数非法")
 
     base_columns = list(dict.fromkeys(run.platform_codes or []))
+    # 单 Run 审计：不在 SQL 侧按 domain 收窄，保留 domain 非法/空时由 URL 推导的兼容路径。
+    rows = _load_source_url_rows(db, run_ids=(run.id,))
+    platform_columns, items = _aggregate_source_url_items(
+        rows,
+        requested_domain=requested_domain,
+        base_platform_columns=base_columns,
+    )
 
-    rows = _load_source_url_rows(db, run_id=run.id)
+    total = len(items)
+    start_index = max(page - 1, 0) * page_size
+    end_index = start_index + page_size
+    page_items = items[start_index:end_index]
 
-    aggregated: dict[str, _SourceUrlAgg] = {}
-    seen_platforms: set[str] = set()
-    for citation_id, domain_value, url_value, title_value, platform_code in rows:
-        normalized_url = _normalize_url(url_value)
-        if normalized_url is None:
-            continue
-        resolved_domain = _domain_from_citation_row(domain_value, url_value)
-        if resolved_domain != requested_domain:
-            continue
-        platform_key = platform_code or ""
-        seen_platforms.add(platform_key)
-        agg = aggregated.setdefault(normalized_url, _SourceUrlAgg())
-        agg.citation_count += 1
-        agg.platform_counts[platform_key] = agg.platform_counts.get(platform_key, 0) + 1
-        cleaned_title = (title_value or "").strip()
-        if cleaned_title:
-            agg.title_counts[cleaned_title] = agg.title_counts.get(cleaned_title, 0) + 1
-            previous_min = agg.title_min_id.get(cleaned_title)
-            if previous_min is None or citation_id < previous_min:
-                agg.title_min_id[cleaned_title] = citation_id
+    return {
+        "run_id": run.id,
+        "domain": requested_domain,
+        "has_citation_data": total > 0,
+        "platform_columns": [{"platform_code": code} for code in platform_columns],
+        "urls": {
+            "items": page_items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        },
+    }
 
-    platform_columns = list(base_columns)
-    extras = sorted(code for code in seen_platforms if code not in set(base_columns))
-    platform_columns.extend(extras)
 
-    items: list[dict[str, Any]] = []
-    for url, agg in aggregated.items():
-        platform_values = [
-            {"platform_code": code, "citation_count": agg.platform_counts.get(code, 0)}
-            for code in platform_columns
-        ]
-        items.append(
-            {
-                "url": url,
-                "title": _select_representative_title(agg),
-                "citation_count": agg.citation_count,
-                "platform_values": platform_values,
+def get_project_source_urls(
+    db: Session,
+    project_id: int,
+    *,
+    domain: str,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
+    platform_codes: list[str] | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> dict[str, Any]:
+    """项目级期间 URL 下钻：metric scope 内规范化 URL 去重并累加引用次数。"""
+    require_active_project(db, project_id)
+    requested_domain = normalize_domain(domain)
+    if not requested_domain:
+        raise BusinessException(code=422, message="domain 参数非法")
+    platform_codes = _normalize_platform_codes(platform_codes)
+
+    if run_ids is not None:
+        selected_run_ids = _normalize_run_ids(run_ids=run_ids)
+        if not selected_run_ids:
+            return {
+                "run_id": None,
+                "domain": requested_domain,
+                "has_citation_data": False,
+                "platform_columns": [],
+                "urls": {
+                    "items": [],
+                    "total": 0,
+                    "page": page,
+                    "page_size": page_size,
+                },
             }
-        )
-    items.sort(key=lambda item: (-item["citation_count"], item["url"]))
+        anchor_id = run_id if run_id is not None else max(selected_run_ids)
+        run = _resolve_run(db, project_id, run_id=anchor_id)
+    else:
+        run = _resolve_run(db, project_id, run_id=run_id)
+        selected_run_ids = (run.id,) if run is not None else ()
+
+    if run is None:
+        return {
+            "run_id": None,
+            "domain": requested_domain,
+            "has_citation_data": False,
+            "platform_columns": [],
+            "urls": {
+                "items": [],
+                "total": 0,
+                "page": page,
+                "page_size": page_size,
+            },
+        }
+
+    base_columns = _resolve_platform_columns(
+        db,
+        selected_run_ids=selected_run_ids,
+        anchor_run=run,
+        platform_codes=platform_codes,
+    )
+
+    rows = _load_source_url_rows(
+        db,
+        run_ids=selected_run_ids,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+        requested_domain=requested_domain,
+    )
+    platform_columns, items = _aggregate_source_url_items(
+        rows,
+        requested_domain=requested_domain,
+        base_platform_columns=base_columns,
+    )
 
     total = len(items)
     start_index = max(page - 1, 0) * page_size

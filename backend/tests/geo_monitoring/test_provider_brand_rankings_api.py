@@ -20,7 +20,12 @@ from app.geo_monitoring.models import (
 )
 
 
-def _seed_molizhishu_rankings_run(session_factory, *, run_no: str = "RUN-PBR") -> dict[str, Any]:
+def _seed_molizhishu_rankings_run(
+    session_factory,
+    *,
+    run_no: str = "RUN-PBR",
+    completed_at: datetime | None = None,
+) -> dict[str, Any]:
     with session_factory() as db:
         project = MonitorProject(project_name="第三方排名", status="active")
         db.add(project)
@@ -57,6 +62,7 @@ def _seed_molizhishu_rankings_run(session_factory, *, run_no: str = "RUN-PBR") -
                     enabled=True,
                 )
             )
+        now = completed_at or datetime.now(timezone.utc)
         run = MonitorRun(
             run_no=run_no,
             project_id=project.id,
@@ -67,6 +73,8 @@ def _seed_molizhishu_rankings_run(session_factory, *, run_no: str = "RUN-PBR") -
             status="completed",
             collection_status="completed",
             analysis_status="completed",
+            completed_at=now,
+            finished_at=now,
             total_tasks=1,
             expected_query_count=1,
             succeeded_tasks=1,
@@ -74,7 +82,6 @@ def _seed_molizhishu_rankings_run(session_factory, *, run_no: str = "RUN-PBR") -
         )
         db.add(run)
         db.flush()
-        now = datetime.now(timezone.utc)
         task = QueryTask(
             run_id=run.id,
             prompt_id=prompt.id,
@@ -151,9 +158,17 @@ def _seed_molizhishu_rankings_run(session_factory, *, run_no: str = "RUN-PBR") -
         }
 
 
-def _add_run_with_target_rank(session_factory, seeded: dict[str, Any], *, run_no: str, target_rank: int) -> int:
+def _add_run_with_target_rank(
+    session_factory,
+    seeded: dict[str, Any],
+    *,
+    run_no: str,
+    target_rank: int,
+    completed_at: datetime | None = None,
+) -> int:
     """在同一项目下追加一个 molizhishu run，目标品牌排名为 target_rank。"""
     with session_factory() as db:
+        now = completed_at or datetime.now(timezone.utc)
         run = MonitorRun(
             run_no=run_no,
             project_id=seeded["project_id"],
@@ -164,6 +179,8 @@ def _add_run_with_target_rank(session_factory, seeded: dict[str, Any], *, run_no
             status="completed",
             collection_status="completed",
             analysis_status="completed",
+            completed_at=now,
+            finished_at=now,
             total_tasks=1,
             expected_query_count=1,
             succeeded_tasks=1,
@@ -171,7 +188,6 @@ def _add_run_with_target_rank(session_factory, seeded: dict[str, Any], *, run_no
         )
         db.add(run)
         db.flush()
-        now = datetime.now(timezone.utc)
         task = QueryTask(
             run_id=run.id,
             prompt_id=seeded["prompt_id"],
@@ -361,11 +377,17 @@ def test_default_run_prefers_latest_molizhishu_over_official(session_factory, cl
 
 
 def test_provider_brand_ranking_trends_aggregate_from_raw_effective_rank(session_factory, client):
-    seeded = _seed_molizhishu_rankings_run(session_factory)
+    seeded = _seed_molizhishu_rankings_run(
+        session_factory, completed_at=datetime(2026, 6, 1, 12, 0, 0)
+    )
     # 同项目下追加第二个 run，目标 effective_rank=3 → 趋势按 run 聚合，
     # 每个 run 的 average_rank 直接取原始 effective_rank，不跨 run 再平均。
     run2_id = _add_run_with_target_rank(
-        session_factory, seeded, run_no="RUN-PBR-2", target_rank=3
+        session_factory,
+        seeded,
+        run_no="RUN-PBR-2",
+        target_rank=3,
+        completed_at=datetime(2026, 6, 2, 12, 0, 0),
     )
 
     response = client.get(
@@ -384,7 +406,9 @@ def test_provider_brand_ranking_trends_isolate_by_prompt_set_version(
     """趋势必须限定同一 prompt_set_version，跨版本 run 不混合。"""
     from datetime import datetime, timezone
 
-    seeded = _seed_molizhishu_rankings_run(session_factory)  # v1，目标 rank 1
+    seeded = _seed_molizhishu_rankings_run(
+        session_factory, completed_at=datetime(2026, 6, 10, 12, 0, 0)
+    )  # v1，目标 rank 1
 
     # 同项目新增 v2 prompt_set + run（目标 rank 5）；v2 用 draft 规避
     # “每项目仅一个 active prompt_set” 的部分唯一索引，trends 只按 run.prompt_set_version 过滤
@@ -402,6 +426,7 @@ def test_provider_brand_ranking_trends_isolate_by_prompt_set_version(
         )
         db.add(prompt_v2)
         db.flush()
+        now = datetime(2026, 6, 11, 12, 0, 0)
         run_v2 = MonitorRun(
             run_no="RUN-PBR-V2",
             project_id=seeded["project_id"],
@@ -412,6 +437,8 @@ def test_provider_brand_ranking_trends_isolate_by_prompt_set_version(
             status="completed",
             collection_status="completed",
             analysis_status="completed",
+            completed_at=now,
+            finished_at=now,
             total_tasks=1,
             expected_query_count=1,
             succeeded_tasks=1,
@@ -419,7 +446,6 @@ def test_provider_brand_ranking_trends_isolate_by_prompt_set_version(
         )
         db.add(run_v2)
         db.flush()
-        now = datetime.now(timezone.utc)
         task_v2 = QueryTask(
             run_id=run_v2.id,
             prompt_id=prompt_v2.id,
@@ -606,6 +632,7 @@ def test_provider_brand_rankings_aggregation_not_truncated_for_many_unknown_bran
         run = db.get(MonitorRun, seeded["run_id"])
         items = aggregate_provider_brand_rankings(
             db,
+            project_id=run.project_id,
             run_id=run.id,
             platform_codes=None,
             start_at=None,
@@ -1164,9 +1191,12 @@ def test_provider_brand_ranking_trends_merge_aliases_for_configured_brand(
                     enabled=True,
                 )
             )
-        now = datetime.now(timezone.utc)
-
-        def _add_run(run_no: str, rows: list[tuple[str, int, bool]]) -> int:
+        def _add_run(
+            run_no: str,
+            rows: list[tuple[str, int, bool]],
+            *,
+            completed_at: datetime,
+        ) -> int:
             run = MonitorRun(
                 run_no=run_no,
                 project_id=project.id,
@@ -1177,6 +1207,8 @@ def test_provider_brand_ranking_trends_merge_aliases_for_configured_brand(
                 status="completed",
                 collection_status="completed",
                 analysis_status="completed",
+                completed_at=completed_at,
+                finished_at=completed_at,
                 total_tasks=1,
                 expected_query_count=1,
                 succeeded_tasks=1,
@@ -1200,7 +1232,7 @@ def test_provider_brand_ranking_trends_merge_aliases_for_configured_brand(
                 prompt_id=prompt.id,
                 raw_text=f"回答 {run_no}",
                 normalized_text=f"回答 {run_no}",
-                collected_at=now,
+                collected_at=completed_at,
             )
             db.add(answer)
             db.flush()
@@ -1223,14 +1255,23 @@ def test_provider_brand_ranking_trends_merge_aliases_for_configured_brand(
             db.flush()
             return run.id
 
-        run1_id = _add_run("RUN-PBR-TREND-A1", [("目标品牌", 2, True)])
-        run2_id = _add_run("RUN-PBR-TREND-A2", [("目标品牌别名", 4, True)])
+        run1_id = _add_run(
+            "RUN-PBR-TREND-A1",
+            [("目标品牌", 2, True)],
+            completed_at=datetime(2026, 6, 20, 12, 0, 0),
+        )
+        run2_id = _add_run(
+            "RUN-PBR-TREND-A2",
+            [("目标品牌别名", 4, True)],
+            completed_at=datetime(2026, 6, 21, 12, 0, 0),
+        )
         # Run3：同一 answer 下 brand_id=T 的两 alias 行；模型约束每个 answer 仅一行
         # is_target=True，故第二行 is_target=False。趋势去重按 (answer_id, brand_id)，
         # 与 is_target 无关 —— 两行仍需合并为一次观测、取 min(2,5)=2。
         run3_id = _add_run(
             "RUN-PBR-TREND-A3",
             [("目标品牌", 2, True), ("目标品牌别名", 5, False)],
+            completed_at=datetime(2026, 6, 22, 12, 0, 0),
         )
         db.commit()
         project_id = project.id
@@ -1334,6 +1375,8 @@ def _seed_molizhishu_mixed_scope_run(session_factory) -> dict[str, Any]:
             status="completed",
             collection_status="completed",
             analysis_status="completed",
+            completed_at=datetime(2026, 7, 1, 12, 0, 0),
+            finished_at=datetime(2026, 7, 1, 12, 0, 0),
             total_tasks=2,
             expected_query_count=2,
             succeeded_tasks=2,
@@ -1761,3 +1804,378 @@ def test_aggregate_all_observed_brand_rankings_all_valid_tolerates_missing_snaps
     assert len(target_rows) == 1
     assert target_rows[0].rank_observation_count == 3
 
+
+
+# ---------------------------------------------------------------------------
+# Task 4: 期间榜单 / trends history scope / data_scope
+# ---------------------------------------------------------------------------
+
+
+def test_provider_brand_rankings_period_pools_across_run_ids_and_exposes_data_scope(
+    session_factory, client
+):
+    """期间模式合并多个 daily-latest Run 的观测，并返回 data_scope。"""
+    seeded = _seed_molizhishu_rankings_run(session_factory)
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.completed_at = datetime(2026, 7, 1, 12, 0, 0)
+        run.finished_at = run.completed_at
+        db.commit()
+
+    run2_id = _add_run_with_target_rank(
+        session_factory,
+        seeded,
+        run_no="RUN-PBR-PERIOD-2",
+        target_rank=1,
+        completed_at=datetime(2026, 7, 2, 15, 0, 0),
+    )
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/provider-brand-rankings",
+        params={
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-02T23:59:59",
+        },
+    ).json()["data"]
+    assert response["data_scope"]["mode"] == "daily_latest"
+    assert set(response["data_scope"]["run_ids"]) == {seeded["run_id"], run2_id}
+    assert response["run_id"] == run2_id
+    by_key = {item["brand_key"]: item for item in response["items"]}
+    target = by_key["目标品牌"]
+    # 两日各 1 次观测 → observation_count=2，不是只看锚点
+    assert target["observation_count"] == 2
+    assert target["rank_observation_count"] == 2
+
+
+def test_provider_brand_ranking_trends_anchor_returns_multi_daily_latest_same_version(
+    session_factory, client
+):
+    """显式 run_id 仍是版本锚点：返回同 Prompt 版本的多个 daily-latest 点；
+    不同版本与同日旧 Run 不得进入。"""
+    seeded = _seed_molizhishu_rankings_run(session_factory)
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.completed_at = datetime(2026, 7, 1, 10, 0, 0)
+        run.finished_at = run.completed_at
+        # 同日更早的旧 Run（应被 daily-latest 排除）
+        early = MonitorRun(
+            run_no="RUN-PBR-D1-EARLY",
+            project_id=seeded["project_id"],
+            prompt_set_id=seeded["prompt_set_id"],
+            prompt_set_version="v1",
+            collection_source="molizhishu",
+            platform_codes=["molizhishu_doubao_web"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=datetime(2026, 7, 1, 8, 0, 0),
+            finished_at=datetime(2026, 7, 1, 8, 0, 0),
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(early)
+        db.flush()
+        task = QueryTask(
+            run_id=early.id,
+            prompt_id=seeded["prompt_id"],
+            platform_code="molizhishu_doubao_web",
+            idempotency_key="RUN-PBR-D1-EARLY",
+            status="success",
+        )
+        db.add(task)
+        db.flush()
+        answer = Answer(
+            task_id=task.id,
+            platform_code="molizhishu_doubao_web",
+            prompt_id=seeded["prompt_id"],
+            raw_text="旧回答",
+            normalized_text="旧回答",
+            collected_at=datetime(2026, 7, 1, 8, 0, 0),
+        )
+        db.add(answer)
+        db.flush()
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer.id,
+                provider_name="molizhishu",
+                brand_id=seeded["target_brand_id"],
+                provider_brand_name="目标品牌",
+                normalized_brand_name="目标品牌",
+                is_target=True,
+                in_all_rankings=True,
+                in_competitor_rankings=False,
+                all_rank=9,
+                effective_rank=9,
+                effective_rank_source="all_rankings",
+            )
+        )
+        # v2 不同版本
+        prompt_set_v2 = PromptSet(
+            project_id=seeded["project_id"],
+            set_name="集v2",
+            version_no="v2",
+            status="draft",
+        )
+        db.add(prompt_set_v2)
+        db.flush()
+        prompt_v2 = Prompt(
+            prompt_set_id=prompt_set_v2.id, prompt_code="qv2", prompt_text="qv2"
+        )
+        db.add(prompt_v2)
+        db.flush()
+        run_v2 = MonitorRun(
+            run_no="RUN-PBR-V2-TREND",
+            project_id=seeded["project_id"],
+            prompt_set_id=prompt_set_v2.id,
+            prompt_set_version="v2",
+            collection_source="molizhishu",
+            platform_codes=["molizhishu_doubao_web"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=datetime(2026, 7, 3, 12, 0, 0),
+            finished_at=datetime(2026, 7, 3, 12, 0, 0),
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run_v2)
+        db.flush()
+        task_v2 = QueryTask(
+            run_id=run_v2.id,
+            prompt_id=prompt_v2.id,
+            platform_code="molizhishu_doubao_web",
+            idempotency_key="RUN-PBR-V2-TREND",
+            status="success",
+        )
+        db.add(task_v2)
+        db.flush()
+        answer_v2 = Answer(
+            task_id=task_v2.id,
+            platform_code="molizhishu_doubao_web",
+            prompt_id=prompt_v2.id,
+            raw_text="v2",
+            normalized_text="v2",
+            collected_at=datetime(2026, 7, 3, 12, 0, 0),
+        )
+        db.add(answer_v2)
+        db.flush()
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer_v2.id,
+                provider_name="molizhishu",
+                brand_id=seeded["target_brand_id"],
+                provider_brand_name="目标品牌",
+                normalized_brand_name="目标品牌",
+                is_target=True,
+                in_all_rankings=True,
+                in_competitor_rankings=False,
+                all_rank=5,
+                effective_rank=5,
+                effective_rank_source="all_rankings",
+            )
+        )
+        early_id = early.id
+        run_v2_id = run_v2.id
+        db.commit()
+
+    run2_id = _add_run_with_target_rank(
+        session_factory,
+        seeded,
+        run_no="RUN-PBR-D2",
+        target_rank=3,
+        completed_at=datetime(2026, 7, 2, 16, 0, 0),
+    )
+
+    # 显式锚到 v1 的 day1 晚 Run → 应返回 day1+day2 两点，不含 early / v2
+    trends = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/provider-brand-rankings/trends",
+        params={
+            "brand_key": "目标品牌",
+            "run_id": seeded["run_id"],
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-03T23:59:59",
+        },
+    ).json()["data"]
+    assert trends["prompt_set_version"] == "v1"
+    assert trends["data_scope"]["mode"] == "daily_latest"
+    series_ids = {point["run_id"] for point in trends["series"]}
+    assert series_ids == {seeded["run_id"], run2_id}
+    assert early_id not in series_ids
+    assert run_v2_id not in series_ids
+    by_run = {point["run_id"]: point for point in trends["series"]}
+    assert by_run[seeded["run_id"]]["average_rank"] == "1.0"
+    assert by_run[run2_id]["average_rank"] == "3.0"
+
+
+# ---------------------------------------------------------------------------
+# Task 4 fix: list → resolve_metric_scope；trends 仍用 history
+# ---------------------------------------------------------------------------
+
+
+def test_provider_brand_rankings_run_id_with_time_stays_single_run_and_filters_answers(
+    session_factory, client
+):
+    """显式 run_id + 时间窗必须是 single_run，并按 Answer.collected_at 过滤。"""
+    seeded = _seed_molizhishu_rankings_run(session_factory)
+    early = datetime(2026, 7, 5, 10, 0, 0, tzinfo=timezone.utc)
+    late = datetime(2026, 7, 6, 10, 0, 0, tzinfo=timezone.utc)
+    with session_factory() as db:
+        answer = db.get(Answer, seeded["answer_id"])
+        answer.collected_at = late
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.completed_at = late
+        run.finished_at = late
+        db.commit()
+
+    excluded = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/provider-brand-rankings",
+        params={
+            "run_id": seeded["run_id"],
+            "start_at": early.isoformat(),
+            "end_at": early.isoformat(),
+        },
+    ).json()["data"]
+    assert excluded["data_scope"]["mode"] == "single_run"
+    assert excluded["data_scope"]["run_ids"] == [seeded["run_id"]]
+    excluded_target = next(
+        item for item in excluded["items"] if item["brand_key"] == "目标品牌"
+    )
+    # Answer 落在 late；early 窗不得计入观测（配置品牌仍可零分种子出现）
+    assert excluded_target["observation_count"] == 0
+    assert excluded_target["average_rank"] is None
+
+    included = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/provider-brand-rankings",
+        params={
+            "run_id": seeded["run_id"],
+            "start_at": late.isoformat(),
+            "end_at": late.isoformat(),
+        },
+    ).json()["data"]
+    assert included["data_scope"]["mode"] == "single_run"
+    included_target = next(
+        item for item in included["items"] if item["brand_key"] == "目标品牌"
+    )
+    assert included_target["observation_count"] == 1
+    assert included_target["average_rank"] == "1.0"
+
+
+def test_provider_brand_rankings_time_only_uses_metric_daily_latest_not_history(
+    session_factory, client
+):
+    """仅时间窗走 metric daily_latest：锚到窗口内最新 Run（可为 official），
+    不得用 history + required_collection_source=molizhishu 绕开。"""
+    seeded = _seed_molizhishu_rankings_run(
+        session_factory, completed_at=datetime(2026, 7, 1, 12, 0, 0)
+    )
+    with session_factory() as db:
+        if (
+            db.execute(
+                select(AIPlatform).where(AIPlatform.platform_code == "qwen")
+            ).scalar_one_or_none()
+            is None
+        ):
+            db.add(
+                AIPlatform(
+                    platform_code="qwen",
+                    platform_name="qwen",
+                    model_name="qwen",
+                    adapter_type="openai_compatible",
+                    enabled=True,
+                )
+            )
+        official = MonitorRun(
+            run_no="RUN-PBR-METRIC-OFFICIAL",
+            project_id=seeded["project_id"],
+            prompt_set_id=seeded["prompt_set_id"],
+            prompt_set_version="v1",
+            collection_source="official",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=datetime(2026, 7, 2, 18, 0, 0),
+            finished_at=datetime(2026, 7, 2, 18, 0, 0),
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(official)
+        db.flush()
+        official_id = official.id
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/provider-brand-rankings",
+        params={
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-02T23:59:59",
+        },
+    ).json()["data"]
+    assert response["data_scope"]["mode"] == "daily_latest"
+    # metric：锚到更新的 official，并按该来源收窄；history+molizhishu 只会留下旧 molizhishu
+    assert response["data_scope"]["run_ids"] == [official_id]
+    assert response["data_scope"]["collection_source"] == "official"
+    assert seeded["run_id"] not in response["data_scope"]["run_ids"]
+
+
+def test_provider_brand_ranking_trends_run_id_still_multi_run_same_version(
+    session_factory, client
+):
+    """trends 仍用 history：显式 run_id 是 Prompt 版本锚点，返回多日 daily-latest。"""
+    seeded = _seed_molizhishu_rankings_run(
+        session_factory, completed_at=datetime(2026, 7, 1, 12, 0, 0)
+    )
+    run2_id = _add_run_with_target_rank(
+        session_factory,
+        seeded,
+        run_no="RUN-PBR-TREND-METRIC-FIX",
+        target_rank=2,
+        completed_at=datetime(2026, 7, 2, 12, 0, 0),
+    )
+    trends = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/provider-brand-rankings/trends",
+        params={
+            "brand_key": "目标品牌",
+            "run_id": seeded["run_id"],
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-02T23:59:59",
+        },
+    ).json()["data"]
+    assert trends["data_scope"]["mode"] == "daily_latest"
+    assert set(trends["data_scope"]["run_ids"]) == {seeded["run_id"], run2_id}
+    assert {p["run_id"] for p in trends["series"]} == {seeded["run_id"], run2_id}
+
+
+def test_provider_brand_ranking_trends_empty_window_with_anchor_returns_empty_series(
+    session_factory, client
+):
+    """history 锚点 + 窗外空 selection：series=[]，不得扫同版本全部 Run。"""
+    seeded = _seed_molizhishu_rankings_run(
+        session_factory,
+        completed_at=datetime(2026, 7, 10, 12, 0, 0),
+    )
+    _add_run_with_target_rank(
+        session_factory,
+        seeded,
+        run_no="RUN-PBR-OUTSIDE",
+        target_rank=2,
+        completed_at=datetime(2026, 7, 11, 12, 0, 0),
+    )
+
+    trends = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/provider-brand-rankings/trends",
+        params={
+            "brand_key": "目标品牌",
+            "run_id": seeded["run_id"],
+            "start_at": "2026-08-01T00:00:00",
+            "end_at": "2026-08-31T23:59:59",
+        },
+    ).json()["data"]
+    assert trends["series"] == []
+    assert trends["data_scope"]["run_ids"] == []

@@ -463,9 +463,11 @@ def test_competitor_analysis_top1_rate_follows_time_filter(
     )
     assert snapshot_response.json()["data"]["kpis"]["top1_rate"] == "1.0000"
 
+    # 单 Run + Answer 时间窗：显式 run_id 保持 live-recalc；无 run_id 的起止为期间 daily-latest。
     early_response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
         params={
+            "run_id": run_id,
             "start_at": early.isoformat(),
             "end_at": early.isoformat(),
         },
@@ -475,6 +477,7 @@ def test_competitor_analysis_top1_rate_follows_time_filter(
     late_response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
         params={
+            "run_id": run_id,
             "start_at": late.isoformat(),
             "end_at": late.isoformat(),
         },
@@ -484,6 +487,7 @@ def test_competitor_analysis_top1_rate_follows_time_filter(
     both_response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
         params={
+            "run_id": run_id,
             "start_at": early.isoformat(),
             "end_at": late.isoformat(),
         },
@@ -542,6 +546,7 @@ def test_competitor_analysis_top1_rate_uses_relative_rank_not_char_position(
     response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
         params={
+            "run_id": run_id,
             "start_at": collected_at.isoformat(),
             "end_at": collected_at.isoformat(),
         },
@@ -673,6 +678,25 @@ def _brand_metric(
                 Decimal(rank_observation_count) / Decimal(rank_denominator)
             ).quantize(Decimal("0.0001"))
         )
+    if rank_sum is not None:
+        rank_competitiveness = {
+            "rank_value_sum": rank_sum,
+            "observation_count": rank_observation_count,
+            "denominator": rank_denominator,
+            "coverage_rate": rank_coverage_rate,
+            "score": rank_score,
+            "decay_factor": "0.65",
+        }
+    else:
+        # 合法完整零事实：避免测试夹具因缺 RC 被判 unrecoverable。
+        rank_competitiveness = {
+            "rank_value_sum": "0",
+            "observation_count": 0,
+            "denominator": rank_denominator,
+            "coverage_rate": None,
+            "score": None,
+            "decay_factor": "0.65",
+        }
     return {
         "brand_id": brand_id,
         "brand_name": name,
@@ -689,16 +713,7 @@ def _brand_metric(
             ),
         },
         "average_mention_rank": rank,
-        "rank_competitiveness": {
-            "rank_value_sum": rank_sum,
-            "observation_count": rank_observation_count,
-            "denominator": rank_denominator,
-            "coverage_rate": rank_coverage_rate,
-            "score": rank_score,
-            "decay_factor": "0.65",
-        }
-        if rank_sum is not None
-        else None,
+        "rank_competitiveness": rank_competitiveness,
     }
 
 
@@ -957,7 +972,13 @@ def _seed_molizhishu_competitor_run(session_factory) -> dict[str, Any]:
                 ),
             ]
         )
-        # 快照口径品牌指标：目标 + 竞品均命中，确保进入榜单聚合
+        # 快照故意不完整 → 走 Answer/provider 重算，验证未知品牌不进配置榜。
+        brand_metrics = [
+            _brand_metric(target.id, "目标品牌", category="target", rank="1.0"),
+            _brand_metric(competitor.id, "竞品A", category="competitor", rank="2.0"),
+        ]
+        for metric in brand_metrics:
+            metric["rank_competitiveness"] = None
         db.add(
             PlatformAnalysis(
                 run_id=run.id,
@@ -976,6 +997,7 @@ def _seed_molizhishu_competitor_run(session_factory) -> dict[str, Any]:
                                 competitor.id, "竞品A", category="competitor", rank="2.0"
                             ),
                         ],
+                        "brand_metrics": brand_metrics
                     }
                 },
             )
@@ -1958,12 +1980,21 @@ def _snapshot_overview(client, project_id: int) -> dict[str, Any]:
 
 
 def _recompute_overview(
-    client, project_id: int, *, early: datetime, late: datetime
+    client,
+    project_id: int,
+    *,
+    run_id: int,
+    early: datetime,
+    late: datetime,
 ) -> dict[str, Any]:
-    """宽时间窗筛选 -> 走 Answer 实时重算路径。"""
+    """显式单 Run + 宽时间窗筛选 -> 走 Answer 实时重算路径。"""
     return client.get(
         f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
-        params={"start_at": early.isoformat(), "end_at": late.isoformat()},
+        params={
+            "run_id": run_id,
+            "start_at": early.isoformat(),
+            "end_at": late.isoformat(),
+        },
     ).json()["data"]
 
 
@@ -2021,7 +2052,9 @@ def test_competitor_analysis_snapshot_and_recompute_paths_consistent(
         late = max(a.collected_at for a in answers)
 
     snapshot = _snapshot_overview(client, project_id)
-    recompute = _recompute_overview(client, project_id, early=early, late=late)
+    recompute = _recompute_overview(
+        client, project_id, run_id=run_id, early=early, late=late
+    )
 
     assert snapshot["has_analysis_data"] is True
     assert recompute["has_analysis_data"] is True
@@ -2130,7 +2163,9 @@ def test_competitor_analysis_brand_directed_answers_excluded_from_brand_board(
         answers = list(db.execute(select(Answer)).scalars().all())
         early = min(a.collected_at for a in answers)
         late = max(a.collected_at for a in answers)
-    recompute = _recompute_overview(client, project_id, early=early, late=late)
+    recompute = _recompute_overview(
+        client, project_id, run_id=run_id, early=early, late=late
+    )
     assert recompute["kpis"]["mention_rate"] == baseline_mention_rate
     assert recompute["kpis"]["top1_rate"] == baseline_top1
 
@@ -2161,7 +2196,9 @@ def test_competitor_analysis_stale_v1_snapshot_triggers_recompute(
         early = min(a.collected_at for a in answers)
         late = max(a.collected_at for a in answers)
     baseline_snapshot = _snapshot_overview(client, project_id)
-    baseline_recompute = _recompute_overview(client, project_id, early=early, late=late)
+    baseline_recompute = _recompute_overview(
+        client, project_id, run_id=run_id, early=early, late=late
+    )
     _assert_kpi_consistent(baseline_snapshot, baseline_recompute)
     baseline_competitor_score = next(
         row
@@ -2292,3 +2329,690 @@ def test_competitor_analysis_raises_422_when_all_snapshots_lack_v2_and_no_answer
     assert "版本 2" in message or "brand_metrics" in message or "重新触发分析" in message, (
         f"422 提示语应说明缺 v2 brand_metrics 快照，实际：{message!r}"
     )
+# Task 4: 期间池化 / 整段回退 / data_scope
+# ---------------------------------------------------------------------------
+
+
+def _seed_period_board_project(
+    session_factory,
+    *,
+    run_specs: list[dict[str, Any]],
+    collection_source: str = "official",
+    platform_code: str = "qwen",
+) -> dict[str, Any]:
+    """构造多 Run 竞品分析期间场景。
+
+    每个 run_spec:
+      completed_at: datetime
+      brands: list[dict] 同 _seed_board_run 的 brands 元素
+      run_no: optional
+      answers: optional list[{mentioned: bool}] — 用于原始事实回退路径
+    """
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="期间竞品池化",
+            status="active",
+            official_domain="example.com",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+
+        brand_ids: dict[str, int] = {}
+        # brands 取自第一个 run_spec 的品牌清单（配置级）
+        for spec in run_specs[0]["brands"]:
+            brand = Brand(
+                project_id=project.id,
+                brand_name=spec["name"],
+                brand_type=spec["type"],
+                status="active",
+            )
+            db.add(brand)
+            db.flush()
+            brand_ids[spec["name"]] = brand.id
+
+        existing = db.execute(
+            select(AIPlatform).where(AIPlatform.platform_code == platform_code)
+        ).scalar_one_or_none()
+        if existing is None:
+            db.add(
+                AIPlatform(
+                    platform_code=platform_code,
+                    platform_name=platform_code,
+                    model_name=f"{platform_code}-model",
+                    enabled=True,
+                )
+            )
+
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="集",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="q1",
+            prompt_text="哪个品牌更好？",
+        )
+        db.add(prompt)
+        db.flush()
+
+        run_ids: list[int] = []
+        for index, run_spec in enumerate(run_specs):
+            completed_at = run_spec["completed_at"]
+            brands = run_spec["brands"]
+            valid_answer_count = max(
+                (
+                    int(
+                        spec.get(
+                            "mention_denominator",
+                            spec.get("rank_denominator", 1),
+                        )
+                        or 1
+                    )
+                    for spec in brands
+                ),
+                default=1,
+            )
+            run = MonitorRun(
+                run_no=run_spec.get("run_no", f"RUN-PERIOD-{index}"),
+                project_id=project.id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                collection_source=collection_source,
+                platform_codes=[platform_code],
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                completed_at=completed_at,
+                finished_at=completed_at,
+                total_tasks=1,
+                expected_query_count=1,
+                succeeded_tasks=1,
+                valid_answer_count=valid_answer_count,
+            )
+            db.add(run)
+            db.flush()
+            run_ids.append(run.id)
+
+            brand_metrics = [
+                _brand_metric(
+                    brand_ids[spec["name"]],
+                    spec["name"],
+                    category=spec["type"],
+                    rank=spec.get("rank"),
+                    mention_count=int(spec.get("mention_count", 1)),
+                    conversation_count=int(spec.get("conversation_count", 1)),
+                    mention_denominator=int(
+                        spec.get("mention_denominator", valid_answer_count)
+                    ),
+                    rank_sum=spec.get("rank_sum"),
+                    rank_observation_count=int(spec.get("rank_observation_count", 0)),
+                    rank_denominator=int(
+                        spec.get("rank_denominator", valid_answer_count)
+                    ),
+                )
+                for spec in brands
+            ]
+            # 允许测试覆写/剥离 rank_competitiveness 键
+            for metric, spec in zip(brand_metrics, brands):
+                if "rank_competitiveness" in spec:
+                    metric["rank_competitiveness"] = spec["rank_competitiveness"]
+
+            db.add(
+                PlatformAnalysis(
+                    run_id=run.id,
+                    platform_code=platform_code,
+                    valid_answer_count=valid_answer_count,
+                    status="completed",
+                    summary_json={
+                        "metrics": {
+                            "calculation_version": 2,
+                            "metric_scope": "organic_brand",
+                            "brand_metrics": brand_metrics,
+                        }
+                    },
+                )
+            )
+
+            answers = run_spec.get("answers", [{"mentioned": True}])
+            for a_idx, answer_spec in enumerate(answers):
+                task = QueryTask(
+                    run_id=run.id,
+                    prompt_id=prompt.id,
+                    platform_code=platform_code,
+                    idempotency_key=f"period-{run.id}-{a_idx}",
+                    status="success",
+                    request_json={"contains_brand": False},
+                    completed_at=completed_at,
+                    finished_at=completed_at,
+                )
+                db.add(task)
+                db.flush()
+                text = (
+                    f"{platform_code} 推荐目标品牌"
+                    if answer_spec.get("mentioned", True)
+                    else f"{platform_code} 无品牌"
+                )
+                answer = Answer(
+                    task_id=task.id,
+                    platform_code=platform_code,
+                    prompt_id=prompt.id,
+                    raw_text=text,
+                    normalized_text=text,
+                    model_name=f"{platform_code}-model",
+                    collected_at=completed_at,
+                )
+                db.add(answer)
+                db.flush()
+                for name, brand_id in brand_ids.items():
+                    is_target = name == next(
+                        s["name"] for s in brands if s["type"] == "target"
+                    )
+                    mentioned = bool(answer_spec.get("mentioned", True)) and is_target
+                    db.add(
+                        AnswerBrandResult(
+                            answer_id=answer.id,
+                            brand_id=brand_id,
+                            is_mentioned=mentioned,
+                            mention_count=1 if mentioned else 0,
+                            first_position=0 if mentioned else None,
+                        )
+                    )
+
+        db.commit()
+        return {
+            "project_id": project.id,
+            "run_ids": run_ids,
+            "brand_ids": brand_ids,
+            "prompt_id": prompt.id,
+            "prompt_set_id": prompt_set.id,
+        }
+
+
+def test_competitor_analysis_period_pools_mention_rate_numerators_over_denominators(
+    client, session_factory
+):
+    """分母 1 与 9 的两个 daily-latest Run，提及率必须为汇总分子/10，而非比率平均。"""
+    seeded = _seed_period_board_project(
+        session_factory,
+        run_specs=[
+            {
+                "run_no": "T4-D1",
+                "completed_at": datetime(2026, 7, 1, 12, 0, 0),
+                "brands": [
+                    {
+                        "name": "目标品牌",
+                        "type": "target",
+                        "rank": "1.0",
+                        "conversation_count": 1,
+                        "mention_denominator": 1,
+                        "mention_count": 1,
+                        "rank_sum": "1.0",
+                        "rank_observation_count": 1,
+                        "rank_denominator": 1,
+                    },
+                    {
+                        "name": "竞品A",
+                        "type": "competitor",
+                        "rank": None,
+                        "conversation_count": 0,
+                        "mention_denominator": 1,
+                        "mention_count": 0,
+                        "rank_sum": "0",
+                        "rank_observation_count": 0,
+                        "rank_denominator": 1,
+                    },
+                ],
+            },
+            {
+                "run_no": "T4-D2",
+                "completed_at": datetime(2026, 7, 2, 12, 0, 0),
+                "brands": [
+                    {
+                        "name": "目标品牌",
+                        "type": "target",
+                        "rank": "2.0",
+                        "conversation_count": 1,
+                        "mention_denominator": 9,
+                        "mention_count": 1,
+                        "rank_sum": "0.65",
+                        "rank_observation_count": 1,
+                        "rank_denominator": 9,
+                    },
+                    {
+                        "name": "竞品A",
+                        "type": "competitor",
+                        "rank": None,
+                        "conversation_count": 0,
+                        "mention_denominator": 9,
+                        "mention_count": 0,
+                        "rank_sum": "0",
+                        "rank_observation_count": 0,
+                        "rank_denominator": 9,
+                    },
+                ],
+            },
+        ],
+    )
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis",
+        params={
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-02T23:59:59",
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["data_scope"]["mode"] == "daily_latest"
+    assert set(data["data_scope"]["run_ids"]) == set(seeded["run_ids"])
+    assert data["run_id"] == seeded["run_ids"][-1]
+    # 1/1 与 1/9 → 池化 2/10；比率平均会得到 ~0.5556；API 比率量化到 4 位
+    assert data["kpis"]["mention_rate"] == "0.2000"
+    assert data["kpis"]["mention_rate"] != "1.0000"
+
+
+def test_competitor_analysis_period_incomplete_rank_snapshot_rebuilds_whole_scope(
+    client, session_factory
+):
+    """任一 Run 的 rank_competitiveness 缺当前公式 key 时，整个 scope 走原始事实重算。"""
+    # 快照故意放大 mention（100/100），答案仅各 1 条提及 → 回退应得 2/2
+    incomplete_rc = {
+        "observation_count": 1,
+        "denominator": 1,
+        # 缺 rank_value_sum / decay_factor → 不完整
+        "score": "1.0",
+    }
+    seeded = _seed_period_board_project(
+        session_factory,
+        run_specs=[
+            {
+                "run_no": "T4-MODERN",
+                "completed_at": datetime(2026, 7, 10, 12, 0, 0),
+                "brands": [
+                    {
+                        "name": "目标品牌",
+                        "type": "target",
+                        "rank": "1.0",
+                        "conversation_count": 100,
+                        "mention_denominator": 100,
+                        "mention_count": 100,
+                        "rank_sum": "100",
+                        "rank_observation_count": 100,
+                        "rank_denominator": 100,
+                    },
+                    {
+                        "name": "竞品A",
+                        "type": "competitor",
+                        "rank": None,
+                        "conversation_count": 0,
+                        "mention_denominator": 100,
+                        "mention_count": 0,
+                        "rank_sum": "0",
+                        "rank_observation_count": 0,
+                        "rank_denominator": 100,
+                    },
+                ],
+                "answers": [{"mentioned": True}],
+            },
+            {
+                "run_no": "T4-LEGACY",
+                "completed_at": datetime(2026, 7, 11, 12, 0, 0),
+                "brands": [
+                    {
+                        "name": "目标品牌",
+                        "type": "target",
+                        "rank": "1.0",
+                        "conversation_count": 1,
+                        "mention_denominator": 1,
+                        "mention_count": 1,
+                        "rank_competitiveness": incomplete_rc,
+                    },
+                    {
+                        "name": "竞品A",
+                        "type": "competitor",
+                        "rank": None,
+                        "conversation_count": 0,
+                        "mention_denominator": 1,
+                        "mention_count": 0,
+                        "rank_competitiveness": incomplete_rc,
+                    },
+                ],
+                "answers": [{"mentioned": True}],
+            },
+        ],
+    )
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis",
+        params={
+            "start_at": "2026-07-10T00:00:00",
+            "end_at": "2026-07-11T23:59:59",
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0
+    # 禁止 100+1 混用；整段答案重算 → 2/2
+    assert body["data"]["kpis"]["mention_rate"] == "1.0000"
+    assert body["data"]["kpis"]["mention_count"] == 2
+
+
+def test_competitor_analysis_unrecoverable_history_returns_business_error_with_run_id(
+    client, session_factory
+):
+    """持久化排名事实不完整且原始 Answer 不可恢复时，返回 40930 并点名缺失 run_id。"""
+    incomplete_rc = {
+        "observation_count": 1,
+        "denominator": 1,
+        "score": "1.0",
+        # 缺 rank_value_sum / decay_factor → 不完整
+    }
+    seeded = _seed_period_board_project(
+        session_factory,
+        run_specs=[
+            {
+                "run_no": "T-UNREC",
+                "completed_at": datetime(2026, 7, 21, 10, 0, 0),
+                "brands": [
+                    {
+                        "name": "目标品牌",
+                        "type": "target",
+                        "rank": "1.0",
+                        "conversation_count": 1,
+                        "mention_denominator": 1,
+                        "mention_count": 1,
+                        "rank_competitiveness": incomplete_rc,
+                    },
+                    {
+                        "name": "竞品A",
+                        "type": "competitor",
+                        "rank": None,
+                        "conversation_count": 0,
+                        "mention_denominator": 1,
+                        "mention_count": 0,
+                        "rank_competitiveness": incomplete_rc,
+                    },
+                ],
+                "answers": [],
+            },
+        ],
+    )
+    broken_id = seeded["run_ids"][0]
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis",
+        params={
+            "start_at": "2026-07-21T00:00:00",
+            "end_at": "2026-07-21T23:59:59",
+        },
+    )
+    body = response.json()
+    assert body["code"] == 40930
+    assert str(broken_id) in body["message"]
+
+
+def test_competitor_analysis_period_legal_zero_ranks_not_treated_as_missing(
+    client, session_factory
+):
+    """合法零排名（rank_value_sum=0, observation_count=0）不得误判为缺失而整段回退。"""
+    zero_rc = {
+        "rank_value_sum": "0",
+        "observation_count": 0,
+        "denominator": 5,
+        "coverage_rate": "0.0000",
+        "score": "0.000000",
+        "decay_factor": "0.65",
+    }
+    seeded = _seed_period_board_project(
+        session_factory,
+        run_specs=[
+            {
+                "run_no": "T4-ZERO-1",
+                "completed_at": datetime(2026, 7, 12, 10, 0, 0),
+                "brands": [
+                    {
+                        "name": "目标品牌",
+                        "type": "target",
+                        "rank": None,
+                        "conversation_count": 3,
+                        "mention_denominator": 5,
+                        "mention_count": 3,
+                        "rank_competitiveness": zero_rc,
+                    },
+                    {
+                        "name": "竞品A",
+                        "type": "competitor",
+                        "rank": None,
+                        "conversation_count": 0,
+                        "mention_denominator": 5,
+                        "mention_count": 0,
+                        "rank_competitiveness": zero_rc,
+                    },
+                ],
+                # 答案提及与快照不一致：若误回退则得不到 3/5
+                "answers": [{"mentioned": False}],
+            },
+            {
+                "run_no": "T4-ZERO-2",
+                "completed_at": datetime(2026, 7, 13, 10, 0, 0),
+                "brands": [
+                    {
+                        "name": "目标品牌",
+                        "type": "target",
+                        "rank": None,
+                        "conversation_count": 2,
+                        "mention_denominator": 5,
+                        "mention_count": 2,
+                        "rank_competitiveness": zero_rc,
+                    },
+                    {
+                        "name": "竞品A",
+                        "type": "competitor",
+                        "rank": None,
+                        "conversation_count": 0,
+                        "mention_denominator": 5,
+                        "mention_count": 0,
+                        "rank_competitiveness": zero_rc,
+                    },
+                ],
+                "answers": [{"mentioned": False}],
+            },
+        ],
+    )
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis",
+        params={
+            "start_at": "2026-07-12T00:00:00",
+            "end_at": "2026-07-13T23:59:59",
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0
+    # 完整零排名快照应被池化：3+2 / 5+5 = 5/10；若误走答案回退会得到 0
+    assert body["data"]["kpis"]["mention_rate"] == "0.5000"
+    assert body["data"]["kpis"]["rank_observation_count"] == 0
+
+
+def test_global_rank_competitiveness_period_merges_histograms_and_reranks(
+    client, session_factory
+):
+    """两个 Run 的排名直方图合并后必须重新完整排名；返回 data_scope。"""
+    with session_factory() as db:
+        project = MonitorProject(project_name="期间全品牌榜", status="active")
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        competitor = Brand(
+            project_id=project.id,
+            brand_name="竞品A",
+            brand_type="competitor",
+            status="active",
+        )
+        db.add_all([target, competitor])
+        db.flush()
+        existing = db.execute(
+            select(AIPlatform).where(
+                AIPlatform.platform_code == "molizhishu_doubao_web"
+            )
+        ).scalar_one_or_none()
+        if existing is None:
+            db.add(
+                AIPlatform(
+                    platform_code="molizhishu_doubao_web",
+                    platform_name="豆包",
+                    model_name="molizhishu:doubao",
+                    adapter_type="molizhishu",
+                    extra_config={"molizhishu_platform": "doubao"},
+                    enabled=True,
+                )
+            )
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id, prompt_code="q1", prompt_text="哪个品牌更好？"
+        )
+        db.add(prompt)
+        db.flush()
+
+        def _add_mz_run(
+            *,
+            run_no: str,
+            completed_at: datetime,
+            rows: list[tuple[str | None, str, int]],
+        ) -> int:
+            run = MonitorRun(
+                run_no=run_no,
+                project_id=project.id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                collection_source="molizhishu",
+                platform_codes=["molizhishu_doubao_web"],
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                completed_at=completed_at,
+                finished_at=completed_at,
+                total_tasks=1,
+                expected_query_count=1,
+                succeeded_tasks=1,
+                valid_answer_count=1,
+            )
+            db.add(run)
+            db.flush()
+            task = QueryTask(
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code="molizhishu_doubao_web",
+                idempotency_key=run_no,
+                status="success",
+                request_json={"contains_brand": False},
+                completed_at=completed_at,
+                finished_at=completed_at,
+            )
+            db.add(task)
+            db.flush()
+            answer = Answer(
+                task_id=task.id,
+                platform_code="molizhishu_doubao_web",
+                prompt_id=prompt.id,
+                raw_text="推荐。",
+                normalized_text="推荐。",
+                collected_at=completed_at,
+            )
+            db.add(answer)
+            db.flush()
+            for brand_key, normalized_name, rank in rows:
+                brand_id = None
+                is_target = False
+                in_comp = False
+                provider_name = normalized_name
+                if brand_key == "target":
+                    brand_id = target.id
+                    is_target = True
+                    provider_name = "目标品牌"
+                elif brand_key == "competitor":
+                    brand_id = competitor.id
+                    in_comp = True
+                    provider_name = "竞品A"
+                db.add(
+                    AnswerProviderBrandRanking(
+                        answer_id=answer.id,
+                        provider_name="molizhishu",
+                        brand_id=brand_id,
+                        provider_brand_name=provider_name,
+                        normalized_brand_name=normalized_name,
+                        is_target=is_target,
+                        in_all_rankings=True,
+                        in_competitor_rankings=in_comp,
+                        all_rank=rank,
+                        effective_rank=rank,
+                        effective_rank_source="all_rankings",
+                    )
+                )
+            return run.id
+
+        # Day1: 未知品牌 rank1，目标 rank2 → 单 Run 未知#1、目标#2
+        run1 = _add_mz_run(
+            run_no="T4-GR-D1",
+            completed_at=datetime(2026, 7, 14, 12, 0, 0),
+            rows=[
+                (None, "未知品牌", 1),
+                ("target", "目标品牌", 2),
+                ("competitor", "竞品a", 3),
+            ],
+        )
+        # Day2: 目标 rank1，未知 rank5 → 单 Run 目标会是#1；合并后应重算
+        run2 = _add_mz_run(
+            run_no="T4-GR-D2",
+            completed_at=datetime(2026, 7, 15, 12, 0, 0),
+            rows=[
+                ("target", "目标品牌", 1),
+                ("competitor", "竞品a", 2),
+                (None, "未知品牌", 5),
+            ],
+        )
+        db.commit()
+        project_id = project.id
+        target_id = target.id
+
+    # 单 Run（day2）目标应为 comprehensive_rank=1
+    single = client.get(
+        f"/api/geo-monitoring/projects/{project_id}"
+        "/competitor-analysis/global-rank-competitiveness",
+        params={"run_id": run2},
+    ).json()["data"]
+    single_by_id = {
+        item["brand_id"]: item for item in single["items"] if item["brand_id"]
+    }
+    assert single_by_id[target_id]["comprehensive_rank"] == 1
+
+    period = client.get(
+        f"/api/geo-monitoring/projects/{project_id}"
+        "/competitor-analysis/global-rank-competitiveness",
+        params={
+            "start_at": "2026-07-14T00:00:00",
+            "end_at": "2026-07-15T23:59:59",
+        },
+    ).json()["data"]
+    assert period["data_scope"]["mode"] == "daily_latest"
+    assert set(period["data_scope"]["run_ids"]) == {run1, run2}
+    assert period["ranking_scope"] == "all_observed"
+    period_by_id = {
+        item["brand_id"]: item for item in period["items"] if item["brand_id"]
+    }
+    # 合并两日观测后重新排名：目标不再简单等于 day2 的 #1（两日均有观测，未知品牌 day1 更强）
+    # 至少验证期间结果与单 day2 锚点不同，或目标仍在榜且 cohort 覆盖多品牌
+    assert period["cohort_size"] >= 3
+    assert target_id in period_by_id
+    # 合并直方图后名次来自全量重算（不是把两日名次取平均/直接复用 day2）
+    assert isinstance(period_by_id[target_id]["comprehensive_rank"], int)

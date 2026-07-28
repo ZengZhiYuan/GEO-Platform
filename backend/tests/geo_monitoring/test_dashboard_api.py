@@ -20,9 +20,20 @@ from tests.geo_monitoring.agents.test_graph import _seed_run
 
 @pytest.fixture
 def analyzed_run(client, session_factory, monkeypatch):
+    from app.geo_monitoring.models import MonitorRun
+
     patch_fake_llm_for_analyze(monkeypatch)
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",))
+        run = db.execute(
+            select(MonitorRun).where(MonitorRun.id == seeded["run_id"])
+        ).scalar_one()
+        # history scope / daily-latest 要求 completed_at；seed 默认未写。
+        if run.completed_at is None:
+            completed = datetime(2026, 7, 1, 12, 0, 0)
+            run.completed_at = completed
+            run.finished_at = completed
+        db.commit()
     response = client.post(f"/api/geo-monitoring/runs/{seeded['run_id']}/analyze")
     assert response.json()["code"] == 0
     return seeded
@@ -522,6 +533,7 @@ def test_dashboard_overview_time_filter_share_of_voice_counts_competitors(
     response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
         params={
+            "run_id": run_id,
             "start_at": collected_at.isoformat(),
             "end_at": collected_at.isoformat(),
         },
@@ -531,9 +543,19 @@ def test_dashboard_overview_time_filter_share_of_voice_counts_competitors(
 
 @pytest.fixture
 def multi_platform_analyzed_run(client, session_factory, monkeypatch):
+    from app.geo_monitoring.models import MonitorRun
+
     patch_fake_llm_for_analyze(monkeypatch)
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        run = db.execute(
+            select(MonitorRun).where(MonitorRun.id == seeded["run_id"])
+        ).scalar_one()
+        if run.completed_at is None:
+            completed = datetime(2026, 7, 1, 12, 0, 0)
+            run.completed_at = completed
+            run.finished_at = completed
+        db.commit()
     response = client.post(f"/api/geo-monitoring/runs/{seeded['run_id']}/analyze")
     assert response.json()["code"] == 0
     return seeded
@@ -693,6 +715,7 @@ def _add_trend_snapshot(
     才能通过品牌指标趋势过滤；测试 v1 / 缺字段 legacy 行为时显式传不含
     ``calculation_version`` 的 dict 即可被过滤排除。
     """
+    from app.geo_monitoring.models import MonitorRun
     from app.geo_monitoring.services.analysis import MetricSnapshot
 
     if metric_json is None:
@@ -718,6 +741,18 @@ def _add_trend_snapshot(
     if snapshot_at is not None:
         row.snapshot_at = snapshot_at
     db.add(row)
+    # history scope 按 MonitorRun.completed_at 选日；测试夹具常漏写，这里用 snapshot_at 回填。
+    run = db.execute(select(MonitorRun).where(MonitorRun.id == run_id)).scalar_one_or_none()
+    if run is not None and run.completed_at is None:
+        stamp = snapshot_at or datetime(2026, 7, 1, 12, 0, 0)
+        if stamp.tzinfo is not None:
+            stamp = stamp.replace(tzinfo=None)
+        run.completed_at = stamp
+        run.finished_at = stamp
+        if run.analysis_status not in {"completed", "partial_success"}:
+            run.analysis_status = "completed"
+        if run.status not in {"completed", "partial_success", "failed", "cancelled"}:
+            run.status = "completed"
 
 
 def test_project_trends_default_per_platform_unchanged_and_omits_platform_scope(
@@ -1172,6 +1207,11 @@ def test_project_trends_overall_paginates_across_runs_desc(client, session_facto
 
         early = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
         late = datetime(2026, 6, 5, 12, 0, tzinfo=timezone.utc)
+        run1.analysis_status = "completed"
+        run1.completed_at = early
+        run1.finished_at = early
+        run2.completed_at = late
+        run2.finished_at = late
         for run_id, num, den, at in (
             (run1_id, 1, 2, early),
             (run2_id, 3, 4, late),
@@ -1505,6 +1545,11 @@ def test_project_trends_per_platform_brand_dedupes_by_latest_snapshot_at_not_max
 
         later_at = datetime(2026, 6, 10, 12, 0, tzinfo=timezone.utc)
         earlier_at = datetime(2026, 6, 10, 11, 0, tzinfo=timezone.utc)
+        run1.analysis_status = "completed"
+        run1.completed_at = later_at
+        run1.finished_at = later_at
+        run2.completed_at = earlier_at
+        run2.finished_at = earlier_at
         # 先插入较晚时间（较小 id），再插入较早时间（较大 id），制造 max(id) 与 max(snapshot_at) 脱钩。
         db.add(
             MetricSnapshot(
@@ -1571,7 +1616,7 @@ def test_project_trends_per_platform_brand_dedupes_by_latest_snapshot_at_not_max
 def test_project_trends_per_platform_brand_tie_breaks_same_snapshot_at_by_max_id(
     client, session_factory
 ):
-    """同日且 snapshot_at 完全相同时，取 id 最大的一条。"""
+    """同日且 completed_at 相同时，history scope 取 id 更大的 Run。"""
     from app.geo_monitoring.models import MonitorRun
     from app.geo_monitoring.services.analysis import MetricSnapshot
 
@@ -1608,6 +1653,10 @@ def test_project_trends_per_platform_brand_tie_breaks_same_snapshot_at_by_max_id
         run2_id = run2.id
 
         same_at = datetime(2026, 6, 10, 12, 0, tzinfo=timezone.utc)
+        run1.completed_at = same_at
+        run1.finished_at = same_at
+        run2.completed_at = same_at
+        run2.finished_at = same_at
         db.add(
             MetricSnapshot(
                 project_id=project_id,
@@ -1879,6 +1928,7 @@ def test_dashboard_overview_platform_codes_filter(
 
 
 def test_dashboard_overview_collection_only_run_no_error(client, session_factory):
+    """未落库 PlatformAnalysis 时，若 Answer 可恢复则整段原始事实重算，接口不报错。"""
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",), with_valid_answers=True)
     response = client.get(
@@ -1888,9 +1938,10 @@ def test_dashboard_overview_collection_only_run_no_error(client, session_factory
     assert body["code"] == 0
     data = body["data"]
     assert data["run_id"] == seeded["run_id"]
-    assert data["kpis"]["brand_mention_rate"] is None
-    assert data["kpis"]["valid_answer_count"] is None
-    assert data["platforms"][0]["analysis"] is None
+    assert data["kpis"]["valid_answer_count"] == 1
+    assert data["kpis"]["brand_mention_rate"] == str(compute_rate(1, 1))
+    assert data["platforms"][0]["analysis"] is not None
+    assert data["platforms"][0]["analysis"]["valid_answer_count"] == 1
     assert data["competitor_preview"]["boards"]["mention_rate"] == []
 
 
@@ -2254,6 +2305,7 @@ def test_dashboard_overview_kpis_follow_time_filter(client, session_factory, mon
     filtered_response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
         params={
+            "run_id": run_id,
             "start_at": early.isoformat(),
             "end_at": early.isoformat(),
         },
@@ -2303,6 +2355,7 @@ def test_dashboard_overview_time_filter_recompute_matches_snapshot_value(
     response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
         params={
+            "run_id": run_id,
             "start_at": window_start.isoformat(),
             "end_at": window_end.isoformat(),
         },
@@ -2366,6 +2419,7 @@ def test_dashboard_overview_time_filter_top_rank_uses_relative_rank(
     response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
         params={
+            "run_id": run_id,
             "start_at": collected_at.isoformat(),
             "end_at": collected_at.isoformat(),
         },
@@ -2406,6 +2460,7 @@ def test_dashboard_overview_time_filter_brand_mention_count_is_conversation_coun
     response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
         params={
+            "run_id": run_id,
             "start_at": collected_at.isoformat(),
             "end_at": collected_at.isoformat(),
         },
@@ -2479,6 +2534,19 @@ def _add_comprehensive_rank_snapshot(
     if snapshot_at is not None:
         row.snapshot_at = snapshot_at
     db.add(row)
+    from app.geo_monitoring.models import MonitorRun
+
+    run = db.execute(select(MonitorRun).where(MonitorRun.id == run_id)).scalar_one_or_none()
+    if run is not None and run.completed_at is None:
+        stamp = snapshot_at or datetime(2026, 7, 1, 10, 0, 0)
+        if stamp.tzinfo is not None:
+            stamp = stamp.replace(tzinfo=None)
+        run.completed_at = stamp
+        run.finished_at = stamp
+        if run.analysis_status not in {"completed", "partial_success"}:
+            run.analysis_status = "completed"
+        if run.status not in {"completed", "partial_success", "failed", "cancelled"}:
+            run.status = "completed"
 
 
 def _add_ranked_answer(
@@ -3541,6 +3609,7 @@ def test_dashboard_overview_time_filter_fails_clearly_when_contains_brand_snapsh
         client.get(
             f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
             params={
+                "run_id": run_id,
                 "start_at": collected_at.isoformat(),
                 "end_at": collected_at.isoformat(),
             },
@@ -3781,3 +3850,991 @@ def test_project_trends_citation_metric_unaffected_by_v2_filter(
     assert body["code"] == 0
     assert len(body["data"]["items"]) == 1
     assert Decimal(body["data"]["items"][0]["metric_value"]) == Decimal("0.500000")
+
+
+# ===== Task 3: daily-latest period overview & history-scoped trends =====
+
+from decimal import Decimal as _D
+
+from app.geo_monitoring.models import MonitorRun as _MonitorRun
+from app.geo_monitoring.services.analysis import PlatformAnalysis as _PlatformAnalysis
+
+
+def _rate_blob(numerator: int, denominator: int) -> dict:
+    rate = compute_rate(numerator, denominator)
+    return {
+        "numerator": numerator,
+        "denominator": denominator,
+        "rate": str(rate) if rate is not None else None,
+    }
+
+
+def _modern_summary_metrics(
+    *,
+    valid: int,
+    mentions: int,
+    top1: int | None = None,
+    top3: int | None = None,
+    top10: int | None = None,
+) -> dict:
+    top1 = mentions if top1 is None else top1
+    top3 = mentions if top3 is None else top3
+    top10 = mentions if top10 is None else top10
+    return {
+        "calculation_version": 2,
+        "metric_scope": "organic_brand",
+        "valid_answer_count": valid,
+        "brand_metric_answer_count": valid,
+        "excluded_brand_answer_count": 0,
+        "brand_visibility": _rate_blob(mentions, valid),
+        "brand_top1_mention_rate": _rate_blob(top1, valid),
+        "brand_top3_mention_rate": _rate_blob(top3, valid),
+        "brand_top10_mention_rate": _rate_blob(top10, valid),
+    }
+
+
+def _set_run_completed(db, run_id: int, completed_at: datetime) -> None:
+    run = db.execute(select(_MonitorRun).where(_MonitorRun.id == run_id)).scalar_one()
+    run.completed_at = completed_at
+    run.finished_at = completed_at
+    run.status = "completed"
+    run.analysis_status = "completed"
+    run.collection_status = "completed"
+
+
+def _upsert_platform_analysis_row(
+    db,
+    *,
+    run_id: int,
+    platform_code: str,
+    valid: int,
+    mentions: int,
+    top1: int | None = None,
+    metrics: dict | None = None,
+    improvement_json: dict | None = None,
+    risk: dict | None = None,
+    prompt_competitiveness_summary: list | None = None,
+    status: str = "completed",
+) -> _PlatformAnalysis:
+    top1 = mentions if top1 is None else top1
+    rate = compute_rate(mentions, valid) or _D("0")
+    first_rate = compute_rate(top1, valid) or _D("0")
+    summary_metrics = metrics if metrics is not None else _modern_summary_metrics(
+        valid=valid, mentions=mentions, top1=top1
+    )
+    existing = db.execute(
+        select(_PlatformAnalysis).where(
+            _PlatformAnalysis.run_id == run_id,
+            _PlatformAnalysis.platform_code == platform_code,
+            _PlatformAnalysis.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+    payload = {
+        "valid_answer_count": valid,
+        "data_completeness_rate": _D("1.0000"),
+        "brand_mention_count": mentions,
+        "brand_mention_rate": rate,
+        "brand_first_count": top1,
+        "brand_first_rate": first_rate,
+        "brand_first_among_mentions_rate": compute_rate(top1, mentions) or _D("0"),
+        "top_competitors": [],
+        "top_sources": [],
+        "prompt_competitiveness_summary": prompt_competitiveness_summary or [],
+        "improvement_json": improvement_json,
+        "summary_json": {"risk": risk, "metrics": summary_metrics},
+        "status": status,
+    }
+    if existing is None:
+        row = _PlatformAnalysis(run_id=run_id, platform_code=platform_code, **payload)
+        db.add(row)
+        db.flush()
+        return row
+    for key, value in payload.items():
+        setattr(existing, key, value)
+    db.flush()
+    return existing
+
+
+def _clone_run_with_answer(
+    db,
+    *,
+    base_run: _MonitorRun,
+    run_no: str,
+    completed_at: datetime,
+    platform_code: str = "qwen",
+    mention: bool = True,
+) -> tuple[int, int]:
+    """Create a sibling run + one valid answer; returns (run_id, answer_id)."""
+    from app.geo_monitoring.models import Answer, AnswerBrandResult, Brand, Prompt, QueryTask
+
+    run = _MonitorRun(
+        run_no=run_no,
+        project_id=base_run.project_id,
+        prompt_set_id=base_run.prompt_set_id,
+        prompt_set_version=base_run.prompt_set_version,
+        platform_codes=[platform_code],
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        collection_source=base_run.collection_source or "official",
+        completed_at=completed_at,
+        finished_at=completed_at,
+        total_tasks=1,
+        expected_query_count=1,
+        succeeded_tasks=1,
+        valid_answer_count=1,
+    )
+    db.add(run)
+    db.flush()
+    prompt_id = db.execute(
+        select(Prompt.id).where(Prompt.prompt_set_id == base_run.prompt_set_id)
+    ).scalars().first()
+    target_id = db.execute(
+        select(Brand.id).where(
+            Brand.project_id == base_run.project_id,
+            Brand.brand_type == "target",
+        )
+    ).scalar_one()
+    competitor_id = db.execute(
+        select(Brand.id).where(
+            Brand.project_id == base_run.project_id,
+            Brand.brand_type == "competitor",
+        )
+    ).scalars().first()
+    task = QueryTask(
+        run_id=run.id,
+        prompt_id=prompt_id,
+        platform_code=platform_code,
+        idempotency_key=f"t3-{run.id}-{platform_code}",
+        status="success",
+        request_json={"contains_brand": False},
+        completed_at=completed_at,
+        finished_at=completed_at,
+    )
+    db.add(task)
+    db.flush()
+    text = f"{platform_code} 推荐目标品牌" if mention else f"{platform_code} 无品牌"
+    answer = Answer(
+        task_id=task.id,
+        platform_code=platform_code,
+        prompt_id=prompt_id,
+        raw_text=text,
+        normalized_text=text,
+        model_name=f"{platform_code}-model",
+        collected_at=completed_at,
+    )
+    db.add(answer)
+    db.flush()
+    db.add(
+        AnswerBrandResult(
+            answer_id=answer.id,
+            brand_id=target_id,
+            is_mentioned=mention,
+            mention_count=1 if mention else 0,
+            first_position=0 if mention else None,
+        )
+    )
+    if competitor_id is not None:
+        db.add(
+            AnswerBrandResult(
+                answer_id=answer.id,
+                brand_id=competitor_id,
+                is_mentioned=False,
+                mention_count=0,
+                first_position=None,
+            )
+        )
+    db.flush()
+    return run.id, answer.id
+
+
+def test_dashboard_overview_period_pools_kpis_excludes_same_day_old_and_uses_anchor_insights(
+    client, session_factory, monkeypatch
+):
+    """期间 KPI 分子分母池化；同日旧 Run 不参与；平台卡聚合；LLM 字段取锚点并返回 insight_run_id。"""
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        run_day1_early_id = seeded["run_id"]
+        base = db.execute(
+            select(_MonitorRun).where(_MonitorRun.id == run_day1_early_id)
+        ).scalar_one()
+
+        day1_early = datetime(2026, 7, 1, 9, 0, 0)
+        day1_late = datetime(2026, 7, 1, 18, 0, 0)
+        day2 = datetime(2026, 7, 2, 15, 0, 0)
+        _set_run_completed(db, run_day1_early_id, day1_early)
+
+        run_day1_late_id, _ = _clone_run_with_answer(
+            db, base_run=base, run_no="T3-D1-LATE", completed_at=day1_late
+        )
+        run_day2_id, _ = _clone_run_with_answer(
+            db, base_run=base, run_no="T3-D2", completed_at=day2
+        )
+
+        # early same-day: would pollute if included (huge counts)
+        _upsert_platform_analysis_row(
+            db,
+            run_id=run_day1_early_id,
+            platform_code="qwen",
+            valid=50,
+            mentions=50,
+            improvement_json={"title": "from-early"},
+            risk={"level": "high", "summary": "early-risk"},
+            prompt_competitiveness_summary=[{"prompt_id": 1, "source": "early"}],
+        )
+        # late same-day winner: valid=2 mentions=1
+        _upsert_platform_analysis_row(
+            db,
+            run_id=run_day1_late_id,
+            platform_code="qwen",
+            valid=2,
+            mentions=1,
+            improvement_json={"title": "from-late-d1"},
+            risk={"level": "low", "summary": "late-d1"},
+            prompt_competitiveness_summary=[{"prompt_id": 2, "source": "late-d1"}],
+        )
+        # day2 anchor: valid=3 mentions=3
+        _upsert_platform_analysis_row(
+            db,
+            run_id=run_day2_id,
+            platform_code="qwen",
+            valid=3,
+            mentions=3,
+            improvement_json={"title": "from-anchor"},
+            risk={"level": "medium", "summary": "anchor-risk"},
+            prompt_competitiveness_summary=[{"prompt_id": 3, "source": "anchor"}],
+        )
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
+        params={
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-02T23:59:59",
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["run_id"] == run_day2_id
+    assert data["data_scope"]["mode"] == "daily_latest"
+    assert data["data_scope"]["anchor_run_id"] == run_day2_id
+    assert set(data["data_scope"]["run_ids"]) == {run_day1_late_id, run_day2_id}
+    assert run_day1_early_id not in data["data_scope"]["run_ids"]
+
+    # pooled 2+3 / 1+3 — never average rates, never include early 50/50
+    assert data["kpis"]["valid_answer_count"] == 5
+    assert data["kpis"]["brand_mention_count"] == 4
+    assert data["kpis"]["brand_mention_rate"] == str(compute_rate(4, 5))
+
+    platforms = {row["platform_code"]: row for row in data["platforms"]}
+    analysis = platforms["qwen"]["analysis"]
+    assert analysis is not None
+    assert analysis["valid_answer_count"] == 5
+    assert analysis["brand_mention_count"] == 4
+    assert analysis["improvement_json"]["title"] == "from-anchor"
+    assert analysis["summary_json"]["risk"]["summary"] == "anchor-risk"
+    assert analysis["prompt_competitiveness_summary"][0]["source"] == "anchor"
+    assert analysis["insight_run_id"] == run_day2_id
+
+
+def test_dashboard_overview_incomplete_metrics_triggers_whole_scope_raw_rebuild(
+    client, session_factory, monkeypatch
+):
+    """任一 selected Run 缺 summary_json.metrics 时，整个 scope KPI 走 Answer 重算，禁止混用。"""
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        modern_run_id = seeded["run_id"]
+        base = db.execute(
+            select(_MonitorRun).where(_MonitorRun.id == modern_run_id)
+        ).scalar_one()
+        day1 = datetime(2026, 7, 10, 12, 0, 0)
+        day2 = datetime(2026, 7, 11, 12, 0, 0)
+        _set_run_completed(db, modern_run_id, day1)
+        legacy_run_id, _ = _clone_run_with_answer(
+            db, base_run=base, run_no="T3-LEGACY", completed_at=day2, mention=True
+        )
+
+        # Modern persisted facts intentionally inflated vs real answers (1 answer).
+        _upsert_platform_analysis_row(
+            db,
+            run_id=modern_run_id,
+            platform_code="qwen",
+            valid=100,
+            mentions=100,
+        )
+        # Legacy: columns look complete but metrics key missing → incomplete family.
+        legacy = _upsert_platform_analysis_row(
+            db,
+            run_id=legacy_run_id,
+            platform_code="qwen",
+            valid=1,
+            mentions=1,
+        )
+        legacy.summary_json = {"risk": None}  # no metrics
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
+        params={
+            "start_at": "2026-07-10T00:00:00",
+            "end_at": "2026-07-11T23:59:59",
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0
+    kpis = body["data"]["kpis"]
+    # Raw rebuild: modern seed answer + legacy cloned answer = 2, not 100+1 mixed.
+    assert kpis["valid_answer_count"] == 2
+    assert kpis["brand_mention_count"] == 2
+    assert kpis["brand_mention_rate"] == str(compute_rate(2, 2))
+    assert body["data"]["data_scope"]["run_count"] == 2
+
+
+def test_dashboard_overview_unrecoverable_history_returns_business_error_with_run_id(
+    client, session_factory, monkeypatch
+):
+    """持久化不完整且原始 Answer 也不可恢复时，返回业务错误并点名缺失 run_id。"""
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        good_run_id = seeded["run_id"]
+        base = db.execute(
+            select(_MonitorRun).where(_MonitorRun.id == good_run_id)
+        ).scalar_one()
+        day1 = datetime(2026, 7, 20, 10, 0, 0)
+        day2 = datetime(2026, 7, 21, 10, 0, 0)
+        _set_run_completed(db, good_run_id, day1)
+        _upsert_platform_analysis_row(
+            db, run_id=good_run_id, platform_code="qwen", valid=1, mentions=1
+        )
+
+        broken = _MonitorRun(
+            run_no="T3-BROKEN",
+            project_id=project_id,
+            prompt_set_id=base.prompt_set_id,
+            prompt_set_version=base.prompt_set_version,
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            collection_source=base.collection_source or "official",
+            completed_at=day2,
+            finished_at=day2,
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=0,
+            valid_answer_count=0,
+        )
+        db.add(broken)
+        db.flush()
+        broken_id = broken.id
+        # Incomplete analysis and zero answers → unrecoverable.
+        incomplete = _upsert_platform_analysis_row(
+            db, run_id=broken_id, platform_code="qwen", valid=0, mentions=0
+        )
+        incomplete.summary_json = {"metrics": {}}  # missing required keys
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
+        params={
+            "start_at": "2026-07-20T00:00:00",
+            "end_at": "2026-07-21T23:59:59",
+        },
+    )
+    body = response.json()
+    assert body["code"] != 0
+    assert str(broken_id) in body["message"]
+
+
+def _rank_comp_blob(
+    *,
+    rank_value_sum: str,
+    observation_count: int,
+    denominator: int,
+    decay_factor: str = "0.5",
+) -> dict:
+    return {
+        "rank_value_sum": rank_value_sum,
+        "observation_count": observation_count,
+        "denominator": denominator,
+        "decay_factor": decay_factor,
+        "coverage_rate": None,
+        "score": None,
+    }
+
+
+def _brand_metric_row(
+    *,
+    brand_id: int,
+    brand_name: str,
+    mention_count: int,
+    mention_conversation_count: int,
+    valid: int,
+    average_mention_rank: str,
+    rank_value_sum: str,
+    observation_count: int,
+) -> dict:
+    return {
+        "brand_id": brand_id,
+        "brand_name": brand_name,
+        "mention_count": mention_count,
+        "mention_conversation_count": mention_conversation_count,
+        "mention_rate": _rate_blob(mention_conversation_count, valid),
+        "average_mention_rank": average_mention_rank,
+        "share_of_voice": None,
+        "rank_competitiveness": _rank_comp_blob(
+            rank_value_sum=rank_value_sum,
+            observation_count=observation_count,
+            denominator=valid,
+        ),
+    }
+
+
+def test_dashboard_overview_period_previews_and_comprehensive_rank_differ_from_anchor(
+    client, session_factory, monkeypatch
+):
+    """期间预览 / comprehensive_rank / 平台卡竞品信源与平均排名必须纳入非锚点 Run。"""
+    from app.geo_monitoring.models import Prompt, QueryTask, Answer
+    from app.geo_monitoring.services.analysis import SourceStat
+
+    patch_fake_llm_for_analyze(monkeypatch)
+    decay = "0.5"
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        run_day1_id = seeded["run_id"]
+        base = db.execute(
+            select(_MonitorRun).where(_MonitorRun.id == run_day1_id)
+        ).scalar_one()
+        target_id = db.execute(
+            select(Brand.id).where(
+                Brand.project_id == project_id, Brand.brand_type == "target"
+            )
+        ).scalar_one()
+        competitor_id = db.execute(
+            select(Brand.id).where(
+                Brand.project_id == project_id, Brand.brand_type == "competitor"
+            )
+        ).scalar_one()
+
+        day1 = datetime(2026, 7, 5, 12, 0, 0)
+        day2 = datetime(2026, 7, 6, 15, 0, 0)
+        _set_run_completed(db, run_day1_id, day1)
+        run_day2_id, _ = _clone_run_with_answer(
+            db, base_run=base, run_no="T3-PREV-D2", completed_at=day2
+        )
+
+        # Extra prompt answered only on day1 → period recent_questions total > anchor-only.
+        extra_prompt = Prompt(
+            prompt_set_id=base.prompt_set_id,
+            prompt_code="a2-period-only",
+            prompt_text="仅非锚点 Run 出现的问题？",
+        )
+        db.add(extra_prompt)
+        db.flush()
+        extra_task = QueryTask(
+            run_id=run_day1_id,
+            prompt_id=extra_prompt.id,
+            platform_code="qwen",
+            idempotency_key=f"t3-prev-extra-{run_day1_id}",
+            status="success",
+            request_json={"contains_brand": False},
+            completed_at=day1,
+            finished_at=day1,
+        )
+        db.add(extra_task)
+        db.flush()
+        db.add(
+            Answer(
+                task_id=extra_task.id,
+                platform_code="qwen",
+                prompt_id=extra_prompt.id,
+                raw_text="period-only answer",
+                normalized_text="period-only answer",
+                model_name="qwen-model",
+                collected_at=day1,
+            )
+        )
+
+        # Day1 (non-anchor): target strong on rank metrics; competitor high mentions;
+        # avg rank 3.0 with weight 2; exclusive source domain.
+        day1_metrics = _modern_summary_metrics(valid=10, mentions=8)
+        day1_metrics["average_mention_rank"] = "3.0"
+        day1_metrics["brand_metrics"] = [
+            _brand_metric_row(
+                brand_id=target_id,
+                brand_name="目标品牌",
+                mention_count=8,
+                mention_conversation_count=2,
+                valid=10,
+                average_mention_rank="3.0",
+                rank_value_sum="20",
+                observation_count=10,
+            ),
+            _brand_metric_row(
+                brand_id=competitor_id,
+                brand_name="竞品B",
+                mention_count=5,
+                mention_conversation_count=5,
+                valid=10,
+                average_mention_rank="2.0",
+                rank_value_sum="1",
+                observation_count=1,
+            ),
+        ]
+        for row in day1_metrics["brand_metrics"]:
+            row["rank_competitiveness"]["decay_factor"] = decay
+        day1_row = _upsert_platform_analysis_row(
+            db,
+            run_id=run_day1_id,
+            platform_code="qwen",
+            valid=10,
+            mentions=8,
+            metrics=day1_metrics,
+            improvement_json={"title": "from-day1"},
+        )
+        day1_row.top_competitors = [
+            {
+                "brand_id": competitor_id,
+                "brand_name": "竞品B",
+                "mention_answer_count": 5,
+                "visibility_rate": "0.5000",
+            }
+        ]
+        day1_row.top_sources = [
+            {
+                "platform_code": "qwen",
+                "domain": "period-only.example.com",
+                "citation_count": 10,
+                "answer_coverage_count": 5,
+                "share_rate": "1.0000",
+                "rank_no": 1,
+            }
+        ]
+        db.add(
+            SourceStat(
+                run_id=run_day1_id,
+                platform_code="qwen",
+                domain="period-only.example.com",
+                source_name="Period Only",
+                source_type="media",
+                citation_count=10,
+                brand_related_count=1,
+                share_rate=_D("1.0000"),
+                rank_no=1,
+            )
+        )
+
+        # Day2 (anchor): target weak alone → comprehensive_rank=2; avg rank 1.0 weight 1;
+        # competitor mentions=1; exclusive anchor source.
+        day2_metrics = _modern_summary_metrics(valid=10, mentions=1)
+        day2_metrics["average_mention_rank"] = "1.0"
+        day2_metrics["brand_metrics"] = [
+            _brand_metric_row(
+                brand_id=target_id,
+                brand_name="目标品牌",
+                mention_count=1,
+                mention_conversation_count=1,
+                valid=10,
+                average_mention_rank="1.0",
+                rank_value_sum="1",
+                observation_count=1,
+            ),
+            _brand_metric_row(
+                brand_id=competitor_id,
+                brand_name="竞品B",
+                mention_count=1,
+                mention_conversation_count=1,
+                valid=10,
+                average_mention_rank="1.0",
+                rank_value_sum="9",
+                observation_count=9,
+            ),
+        ]
+        for row in day2_metrics["brand_metrics"]:
+            row["rank_competitiveness"]["decay_factor"] = decay
+        day2_row = _upsert_platform_analysis_row(
+            db,
+            run_id=run_day2_id,
+            platform_code="qwen",
+            valid=10,
+            mentions=1,
+            metrics=day2_metrics,
+            improvement_json={"title": "from-anchor"},
+            risk={"level": "medium", "summary": "anchor-risk"},
+        )
+        day2_row.top_competitors = [
+            {
+                "brand_id": competitor_id,
+                "brand_name": "竞品B",
+                "mention_answer_count": 1,
+                "visibility_rate": "0.1000",
+            }
+        ]
+        day2_row.top_sources = [
+            {
+                "platform_code": "qwen",
+                "domain": "anchor-only.example.com",
+                "citation_count": 1,
+                "answer_coverage_count": 1,
+                "share_rate": "1.0000",
+                "rank_no": 1,
+            }
+        ]
+        db.add(
+            SourceStat(
+                run_id=run_day2_id,
+                platform_code="qwen",
+                domain="anchor-only.example.com",
+                source_name="Anchor Only",
+                source_type="official",
+                citation_count=1,
+                brand_related_count=1,
+                share_rate=_D("1.0000"),
+                rank_no=1,
+            )
+        )
+        db.commit()
+
+    period_params = {
+        "start_at": "2026-07-05T00:00:00",
+        "end_at": "2026-07-06T23:59:59",
+    }
+    period = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
+        params=period_params,
+    ).json()
+    assert period["code"] == 0
+    period_data = period["data"]
+    assert period_data["run_id"] == run_day2_id
+    assert set(period_data["data_scope"]["run_ids"]) == {run_day1_id, run_day2_id}
+
+    anchor_only = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
+        params={"run_id": run_day2_id},
+    ).json()
+    assert anchor_only["code"] == 0
+    anchor_data = anchor_only["data"]
+
+    # CRITICAL: comprehensive_rank period-reranked (anchor alone = 2, pooled target wins = 1)
+    assert anchor_data["kpis"]["comprehensive_rank"] == 2
+    assert period_data["kpis"]["comprehensive_rank"] == 1
+    assert (
+        period_data["kpis"]["comprehensive_rank"]
+        != anchor_data["kpis"]["comprehensive_rank"]
+    )
+
+    # IMPORTANT: extended KPIs from period competitor aggregation (SOV / average_rank)
+    assert period_data["kpis"]["average_rank"] != anchor_data["kpis"]["average_rank"]
+    assert period_data["kpis"]["share_of_voice"] != anchor_data["kpis"]["share_of_voice"]
+
+    # CRITICAL: competitor preview includes non-anchor mentions (5+1=6 vs anchor 1)
+    period_mention_board = period_data["competitor_preview"]["boards"]["mention_count"]
+    anchor_mention_board = anchor_data["competitor_preview"]["boards"]["mention_count"]
+    period_comp = next(
+        row for row in period_mention_board if row["brand_id"] == competitor_id
+    )
+    anchor_comp = next(
+        row for row in anchor_mention_board if row["brand_id"] == competitor_id
+    )
+    assert period_comp["mention_count"] == 6
+    assert anchor_comp["mention_count"] == 1
+
+    # CRITICAL: source preview includes non-anchor domain
+    period_domains = {item["domain"] for item in period_data["source_preview"]["items"]}
+    anchor_domains = {item["domain"] for item in anchor_data["source_preview"]["items"]}
+    assert "period-only.example.com" in period_domains
+    assert "period-only.example.com" not in anchor_domains
+    assert "anchor-only.example.com" in period_domains
+
+    # CRITICAL: conversation preview includes period-only prompt
+    period_texts = {
+        item["prompt_text"] for item in period_data["recent_questions"]["items"]
+    }
+    anchor_texts = {
+        item["prompt_text"] for item in anchor_data["recent_questions"]["items"]
+    }
+    assert "仅非锚点 Run 出现的问题？" in period_texts
+    assert "仅非锚点 Run 出现的问题？" not in anchor_texts
+    assert period_data["recent_questions"]["total"] > anchor_data["recent_questions"][
+        "total"
+    ]
+
+    # IMPORTANT: platform-card top_competitors / top_sources / average_mention_rank period-derived
+    period_platform = next(
+        row for row in period_data["platforms"] if row["platform_code"] == "qwen"
+    )["analysis"]
+    anchor_platform = next(
+        row for row in anchor_data["platforms"] if row["platform_code"] == "qwen"
+    )["analysis"]
+    assert period_platform["insight_run_id"] == run_day2_id
+    assert period_platform["improvement_json"]["title"] == "from-anchor"
+
+    period_top_comp = period_platform["top_competitors"] or []
+    assert period_top_comp
+    assert period_top_comp[0]["mention_answer_count"] == 6
+    assert (anchor_platform["top_competitors"] or [])[0]["mention_answer_count"] == 1
+
+    period_top_src_domains = {
+        item["domain"] for item in (period_platform["top_sources"] or [])
+    }
+    assert "period-only.example.com" in period_top_src_domains
+    assert "period-only.example.com" not in {
+        item["domain"] for item in (anchor_platform["top_sources"] or [])
+    }
+
+    # pooled avg rank: (3.0*2 + 1.0*1) / 3 ≠ anchor 1.0
+    assert period_platform["average_mention_rank"] != anchor_platform[
+        "average_mention_rank"
+    ]
+    # platform comprehensive_rank also period-reranked when multi-run scope
+    assert period_platform["comprehensive_rank"] == 1
+
+
+def test_project_trends_history_scope_branches_share_run_and_expose_data_date(
+    client, session_factory
+):
+    """趋势各分支共用 history scope；同日只来自一个 Run；返回 data_date 并保留 snapshot_at。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        project_id = seeded["project_id"]
+        run_early_id = seeded["run_id"]
+        base = db.execute(
+            select(_MonitorRun).where(_MonitorRun.id == run_early_id)
+        ).scalar_one()
+        brand_ids = list(
+            db.execute(
+                select(Brand.id)
+                .where(Brand.project_id == project_id, Brand.is_deleted.is_(False))
+                .order_by(Brand.id)
+            ).scalars().all()
+        )
+        target_id, competitor_id = brand_ids[0], brand_ids[1]
+
+        same_day_early = datetime(2026, 7, 14, 9, 0, 0)
+        same_day_late = datetime(2026, 7, 14, 18, 0, 0)
+        prev_day = datetime(2026, 7, 13, 12, 0, 0)
+        _set_run_completed(db, run_early_id, same_day_early)
+
+        run_late = _MonitorRun(
+            run_no="T3-TREND-LATE",
+            project_id=project_id,
+            prompt_set_id=base.prompt_set_id,
+            prompt_set_version="v1",
+            platform_codes=["qwen", "deepseek"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            collection_source="official",
+            completed_at=same_day_late,
+            finished_at=same_day_late,
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
+        )
+        run_prev = _MonitorRun(
+            run_no="T3-TREND-PREV",
+            project_id=project_id,
+            prompt_set_id=base.prompt_set_id,
+            prompt_set_version="v1",
+            platform_codes=["qwen", "deepseek"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            collection_source="official",
+            completed_at=prev_day,
+            finished_at=prev_day,
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
+        )
+        db.add_all([run_late, run_prev])
+        db.flush()
+        run_late_id, run_prev_id = run_late.id, run_prev.id
+
+        snap_early = datetime(2026, 7, 14, 9, 30, 0)
+        snap_late = datetime(2026, 7, 14, 18, 30, 0)
+        snap_prev = datetime(2026, 7, 13, 12, 30, 0)
+        for run_id, num, at, platforms in (
+            (run_early_id, 1, snap_early, ("qwen", "deepseek")),
+            (run_late_id, 3, snap_late, ("qwen", "deepseek")),
+            (run_prev_id, 2, snap_prev, ("qwen", "deepseek")),
+        ):
+            for platform_code in platforms:
+                _add_trend_snapshot(
+                    db,
+                    project_id=project_id,
+                    run_id=run_id,
+                    metric_code="brand_visibility",
+                    platform_code=platform_code,
+                    brand_id=None,
+                    numerator=_D(num),
+                    denominator=_D(4),
+                    metric_value=compute_rate(num, 4),
+                    snapshot_at=at,
+                )
+                for brand_id in (target_id, competitor_id):
+                    _add_trend_snapshot(
+                        db,
+                        project_id=project_id,
+                        run_id=run_id,
+                        metric_code="brand_mention_rate",
+                        platform_code=platform_code,
+                        brand_id=brand_id,
+                        numerator=_D(num),
+                        denominator=_D(4),
+                        metric_value=compute_rate(num, 4),
+                        snapshot_at=at,
+                    )
+            _add_comprehensive_rank_snapshot(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                brand_id=target_id,
+                comprehensive_rank=num,
+                platform_code=None,
+                snapshot_at=at,
+            )
+            _add_comprehensive_rank_snapshot(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                brand_id=target_id,
+                comprehensive_rank=num,
+                platform_code="qwen",
+                snapshot_at=at,
+            )
+        # multi-platform live path needs answers on late/prev runs
+        from app.geo_monitoring.models import Prompt
+
+        prompt_id = db.execute(
+            select(Prompt.id).where(Prompt.prompt_set_id == base.prompt_set_id)
+        ).scalars().first()
+        for run_id, at in ((run_late_id, same_day_late), (run_prev_id, prev_day)):
+            for platform_code, rankings in (
+                ("qwen", [(target_id, 1), (competitor_id, 2)]),
+                ("deepseek", [(competitor_id, 1), (target_id, 2)]),
+            ):
+                _add_ranked_answer(
+                    db,
+                    run_id=run_id,
+                    prompt_id=prompt_id,
+                    platform_code=platform_code,
+                    rankings=rankings,
+                    now=at,
+                )
+        db.commit()
+
+    def _assert_common(data, *, expected_runs: set[int]):
+        assert data["data_scope"]["mode"] == "daily_latest"
+        assert set(data["data_scope"]["run_ids"]) == expected_runs
+        assert "items" in data and "total" in data and "page" in data and "page_size" in data
+        for item in data["items"]:
+            assert "data_date" in item
+            assert "snapshot_at" in item
+            assert item["run_id"] in expected_runs
+            assert run_early_id not in {item["run_id"]}
+        # same calendar day → single run
+        by_date: dict[str, set[int]] = {}
+        for item in data["items"]:
+            by_date.setdefault(item["data_date"], set()).add(item["run_id"])
+        for day, runs in by_date.items():
+            assert len(runs) == 1, f"day {day} mixed runs {runs}"
+
+    expected = {run_late_id, run_prev_id}
+
+    # no-time history
+    no_time = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={"metric_code": "brand_visibility", "platform_code": "qwen"},
+    ).json()
+    assert no_time["code"] == 0
+    _assert_common(no_time["data"], expected_runs=expected)
+
+    # one-sided time (end_at only keeps both days before/on bound)
+    one_sided = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_mention_rate",
+            "brand_id": target_id,
+            "platform_code": "qwen",
+            "end_at": "2026-07-14T23:59:59",
+        },
+    ).json()
+    assert one_sided["code"] == 0
+    _assert_common(one_sided["data"], expected_runs=expected)
+    assert one_sided["data"]["items"][0]["brand_id"] == target_id
+
+    # overall
+    overall = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_mention_rate",
+            "brand_ids": [target_id],
+            "platform_scope": "overall",
+            "start_at": "2026-07-13T00:00:00",
+            "end_at": "2026-07-14T23:59:59",
+        },
+    ).json()
+    assert overall["code"] == 0
+    _assert_common(overall["data"], expected_runs=expected)
+    assert overall["data"]["total"] == 2
+
+    # brand_ids multi
+    multi_brand = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_mention_rate",
+            "brand_ids": [target_id, competitor_id],
+            "platform_code": "qwen",
+            "start_at": "2026-07-13T00:00:00",
+            "end_at": "2026-07-14T23:59:59",
+        },
+    ).json()
+    assert multi_brand["code"] == 0
+    _assert_common(multi_brand["data"], expected_runs=expected)
+    assert {item["brand_id"] for item in multi_brand["data"]["items"]} == {
+        target_id,
+        competitor_id,
+    }
+
+    # brand_comprehensive_rank overall snapshot path
+    rank = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_comprehensive_rank",
+            "brand_id": target_id,
+            "platform_scope": "overall",
+            "start_at": "2026-07-13T00:00:00",
+            "end_at": "2026-07-14T23:59:59",
+        },
+    ).json()
+    assert rank["code"] == 0
+    _assert_common(rank["data"], expected_runs=expected)
+
+    # multi-platform live rank
+    live = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "brand_comprehensive_rank",
+            "brand_id": target_id,
+            "platform_scope": "overall",
+            "platform_codes": ["qwen", "deepseek"],
+            "start_at": "2026-07-13T00:00:00",
+            "end_at": "2026-07-14T23:59:59",
+        },
+    ).json()
+    assert live["code"] == 0
+    _assert_common(live["data"], expected_runs=expected)
+    assert live["data"]["items"]
+    assert "data_date" in live["data"]["items"][0]

@@ -24,7 +24,8 @@
 - SQLAlchemy/PostgreSQL 负责 Run 过滤、集合 JOIN、分组、去重、分页和排名直方图；Python 继续负责公式、Decimal 量化、品牌身份、可比性和响应组装。
 - 期间 Dashboard 的确定性数值跨 Run 聚合；`improvement_json`、风险摘要等不可加总的 LLM 字段只取锚点 Run，并返回其来源 Run。
 - Redis 不缓存正文、完整推理、截图、引用原文、评价标签 LLM 结果或导出文件。
-- 生产优先使用独立 `ANALYTICS_CACHE_REDIS_URL`；允许开发环境指向同一 Redis 的独立 DB，但不得把大 payload 与 Dramatiq broker 使用同一淘汰空间。
+- 当前 `REDIS_URL`、Dramatiq broker 和 `geo:cred` 凭证池配置及代码路径保持不变；新增缓存只能使用独立的 `ANALYTICS_CACHE_REDIS_*` 连接配置，禁止回退或复用现有 `REDIS_URL`。
+- 所有 `geo:analytics:*` payload 缓存键固定设置 7 天 TTL（`604800` 秒）；并发预热锁使用独立的短 TTL，不得把锁的过期时间当作业务缓存 TTL。
 - 所有新增查询先调用 `require_active_project` 或 `get_run`，保持租户隔离；缓存 key 的 tenant_id 来自已校验的 `MonitorProject`。
 - 测试使用 SQLite、Stub broker 和 fake Redis，不访问真实 Provider、付费 LLM 或生产 Redis。
 - 当前功能分支新增 `docs/change-notes/`，不直接修改 `docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md`。
@@ -408,17 +409,45 @@ RANK_COMPETITIVENESS_DECAY_FACTOR
 
 ```python
 ANALYTICS_CACHE_ENABLED: bool = False
-ANALYTICS_CACHE_REDIS_URL: str | None = None
-ANALYTICS_CACHE_TTL_SECONDS: int = 172800
+ANALYTICS_CACHE_REDIS_HOST: str | None = None
+ANALYTICS_CACHE_REDIS_PORT: int = 6379
+ANALYTICS_CACHE_REDIS_DATABASE: int = 0
+ANALYTICS_CACHE_REDIS_USERNAME: str | None = None
+ANALYTICS_CACHE_REDIS_PASSWORD: SecretStr | None = None
+ANALYTICS_CACHE_REDIS_TIMEOUT_MS: int = 10000
+ANALYTICS_CACHE_REDIS_SSL_ENABLED: bool = False
+ANALYTICS_CACHE_TTL_SECONDS: Literal[604800] = 604800
 ANALYTICS_CACHE_LOCK_SECONDS: int = 300
 ANALYTICS_CACHE_MAX_VALUE_BYTES: int = 8 * 1024 * 1024
 ANALYTICS_CACHE_KEY_VERSION: str = "v1"
 ```
 
-- 启用时 URL 必须为 `redis://` 或 `rediss://`。
-- `APP_ENV=prod` 且启用时 URL 必填。
+`.env.example` 与 Nacos 使用同名扁平配置；仓库中只保留以下占位形式：
+
+```env
+# Existing broker/key-pool Redis: keep the deployed value unchanged.
+REDIS_URL=<unchanged-existing-redis-url>
+DRAMATIQ_BROKER=redis
+
+# Dedicated analytics cache Redis.
+ANALYTICS_CACHE_ENABLED=false
+ANALYTICS_CACHE_REDIS_HOST=<dedicated-cache-host>
+ANALYTICS_CACHE_REDIS_PORT=6379
+ANALYTICS_CACHE_REDIS_DATABASE=0
+ANALYTICS_CACHE_REDIS_USERNAME=<from-nacos-or-secret-store>
+ANALYTICS_CACHE_REDIS_PASSWORD=<from-nacos-or-secret-store>
+ANALYTICS_CACHE_REDIS_TIMEOUT_MS=10000
+ANALYTICS_CACHE_REDIS_SSL_ENABLED=false
+ANALYTICS_CACHE_TTL_SECONDS=604800
+```
+
+- 以上字段映射指定的独立阿里云 Redis：端口 `6379`、database `0`、timeout `10000` 毫秒、SSL 关闭；真实 host、username、password 只通过 `.env`、Nacos 或密钥系统注入，禁止写入仓库、日志和测试 fixture。
+- `ANALYTICS_CACHE_REDIS_TIMEOUT_MS` 必须使用正整数毫秒；传给 redis-py 前除以 `1000` 转为秒，同时用于连接和命令超时。
+- 启用缓存时 host、username、password 必填；port 限制为 `1..65535`，database 必须 `>= 0`。
+- `APP_ENV=prod` 下禁止使用空密码、localhost、测试域名或回退到 `REDIS_URL`。
+- `ANALYTICS_CACHE_TTL_SECONDS` 固定为 `604800`，不允许通过部署环境改成其它值；`set_json` 不再接受调用方自定义 payload TTL，避免不同 endpoint 产生不一致过期时间。
 - Redis 读写、锁和序列化异常统一记录脱敏 warning，并返回 miss/False。
-- `check_readiness()` 增加 `analytics_cache: {ok, enabled, optional, target}`；缓存失败不改变整体 `status=ready`，因为数据库仍可服务。
+- `check_readiness()` 增加 `analytics_cache: {ok, enabled, optional, target}`；`target` 只包含脱敏后的 host、port、database 和 SSL 状态，缓存失败不改变整体 `status=ready`，因为数据库仍可服务。
 - 缓存值只用 JSON，禁止 pickle；超过 8 MiB 跳过写入。
 
 ---
@@ -818,27 +847,45 @@ Expected: PASS。
 
 **Interfaces:**
 - `AnalyticsCache.get_json(key) -> dict[str, Any] | None`
-- `AnalyticsCache.set_json(key, payload, *, ttl) -> bool`
+- `AnalyticsCache.set_json(key, payload) -> bool`
 - `AnalyticsCache.acquire_lock(key, *, ttl) -> bool`
 - `build_analytics_revision(db, project, scope) -> str`
 - `canonical_window_days(scope, *, now) -> Literal[7, 30] | None`
 
 - [ ] **Step 1: 写配置、key、大小与故障回退测试**
 
-覆盖 URL 校验、生产启用必填、revision 随 Run/品牌/项目/衰减因子变化、Redis 异常返回 miss、超大值不写。
+覆盖以下行为：
+
+```text
+现有 REDIS_URL 和 DRAMATIQ_BROKER 不因新增缓存配置而变化
+缓存启用时 host/username/password 必填
+port、database、timeout_ms 的数值范围校验
+timeout_ms=10000 转换为 redis-py 的 10 秒
+ssl_enabled=false 原样传给客户端
+set_json 始终使用 ex=604800，调用方不能覆盖
+日志、readiness 和异常中不出现 username/password
+revision 随 Run/品牌/项目/衰减因子变化
+Redis 异常返回 miss，超大值不写
+```
 
 - [ ] **Step 2: 实现客户端**
 
 ```python
-client = Redis.from_url(
-    settings.ANALYTICS_CACHE_REDIS_URL,
+timeout_seconds = settings.ANALYTICS_CACHE_REDIS_TIMEOUT_MS / 1000
+client = Redis(
+    host=settings.ANALYTICS_CACHE_REDIS_HOST,
+    port=settings.ANALYTICS_CACHE_REDIS_PORT,
+    db=settings.ANALYTICS_CACHE_REDIS_DATABASE,
+    username=settings.ANALYTICS_CACHE_REDIS_USERNAME,
+    password=settings.ANALYTICS_CACHE_REDIS_PASSWORD.get_secret_value(),
     decode_responses=True,
-    socket_connect_timeout=1,
-    socket_timeout=2,
+    socket_connect_timeout=timeout_seconds,
+    socket_timeout=timeout_seconds,
+    ssl=settings.ANALYTICS_CACHE_REDIS_SSL_ENABLED,
 )
 ```
 
-日志只能输出 `_url_target_summary`，不能输出密码或完整 URL。
+缓存客户端必须使用独立连接池，不能调用 `Redis.from_url(settings.REDIS_URL)`，也不能复用 `app.worker.broker` 或凭证池客户端。日志只能输出脱敏 target，不能输出 username、password 或完整连接参数。
 
 - [ ] **Step 3: 接入 canonical 请求 Cache-Aside**
 
@@ -1003,7 +1050,7 @@ Redis canonical payload
 
 - [ ] **Step 3: 更新 README 与 .env.example**
 
-增加缓存 Redis provisioning、worker 启停、覆盖率审计、按缺口受控重分析/运行现有 backfill、回填后重新预热、故障回源和回滚说明。
+增加独立缓存 Redis 的 host/port/database/username/password/timeout_ms/ssl 配置说明、7 天固定 TTL、worker 启停、覆盖率审计、按缺口受控重分析/运行现有 backfill、回填后重新预热、故障回源和回滚说明。`.env.example` 中 host、username、password 只能使用占位符，不得写真实阿里云连接信息。
 
 - [ ] **Step 4: 运行完整回归**
 
@@ -1038,13 +1085,14 @@ analytics_cache 队列耗时
 1. 备份数据库和现有配置。
 2. 使用待发布构建对现有数据库运行只读覆盖率审计，保存审计结果。
 3. 仅对审计确认的缺口执行受控重分析或现有 backfill；不可恢复项必须在上线决策中显式确认。
-4. Provision 独立 Redis DB/实例，设置内存上限与 volatile-lru/allkeys-lru。
-5. 执行 geo_monitoring_0025 索引迁移。
-6. 发布 API、analysis worker 和 analytics-cache worker。
-7. 保持 ANALYTICS_CACHE_ENABLED=false，复跑覆盖率审计并验收数据库 daily-latest 路径。
-8. 启动 worker-analytics-cache，开启 ANALYTICS_CACHE_ENABLED。
-9. 运行 warm_analytics_cache.py 为 active 项目入队；历史回填发生后不得跳过本步，若 backfill 未更新 Run 则同时提升 cache key version 或确认当前 key 已被覆盖。
-10. 观察 API 错误率、冷/热 P95、缓存命中率和 analytics_cache 队列深度。
+4. 保持现有 `REDIS_URL`、Dramatiq 和凭证池配置不变；在 `.env`、Nacos 或密钥系统注入指定的独立阿里云缓存 Redis host、username 和 password，并设置 port=6379、database=0、timeout_ms=10000、ssl_enabled=false。
+5. 在不写业务数据的前提下验证独立缓存 Redis 的 DNS、TCP、AUTH/ACL、PING、database 选择和 10 秒超时；检查实例内存上限与淘汰策略，不得修改现有队列 Redis。
+6. 执行 geo_monitoring_0025 索引迁移。
+7. 发布 API、analysis worker 和 analytics-cache worker。
+8. 保持 ANALYTICS_CACHE_ENABLED=false，复跑覆盖率审计并验收数据库 daily-latest 路径。
+9. 启动 worker-analytics-cache，开启 ANALYTICS_CACHE_ENABLED。
+10. 运行 warm_analytics_cache.py 为 active 项目入队；抽查 `geo:analytics:*` payload 的 TTL 在写入后接近 604800 秒。历史回填发生后不得跳过本步，若 backfill 未更新 Run 则同时提升 cache key version 或确认当前 key 已被覆盖。
+11. 观察 API 错误率、冷/热 P95、缓存命中率、独立缓存 Redis 内存/淘汰/延迟和 analytics_cache 队列深度。
 ```
 
 回滚先关闭 `ANALYTICS_CACHE_ENABLED` 并停止 `worker-analytics-cache`，API 自动回源数据库。索引可保留，数据库无需 downgrade。
