@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Path, Query
+from pydantic import Field
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -15,6 +17,10 @@ from app.geo_monitoring.services.analytics_cache import cache_aside_get_or_build
 from app.geo_monitoring.services.projects import require_active_project
 
 router = APIRouter()
+
+# 提示词 ID：FastAPI/Pydantic 在路由层强制 ge=1，非法值（0、负数、非整数）返回 422，
+# 不在服务层静默丢弃。
+PromptId = Annotated[int, Field(ge=1)]
 
 
 @router.get(
@@ -69,12 +75,19 @@ def get_competitor_analysis(
 
 @router.get(
     "/projects/{project_id}/competitor-analysis/global-rank-competitiveness",
-    summary="全品牌综合排名分页榜",
+    summary="全部提及品牌排名分页榜",
 )
 def get_global_rank_competitiveness(
     project_id: int = Path(..., ge=1),
     run_id: int | None = Query(None, ge=1, description="指定运行 ID，默认取最近已分析或已终态 run"),
     platform_codes: list[str] | None = Query(None),
+    prompt_ids: list[PromptId] | None = Query(
+        None,
+        description=(
+            "提示词 ID 列表，例如 prompt_ids=1&prompt_ids=2；"
+            "多个提示词取并集"
+        ),
+    ),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
     page: int = Query(1, ge=1),
@@ -89,12 +102,19 @@ def get_global_rank_competitiveness(
         start_at=start_at,
         end_at=end_at,
     )
-    params: dict = {"page": page, "page_size": page_size}
-    if platform_codes:
+    # 排序 + 去重：使 prompt 顺序/重复不改变缓存参数哈希。
+    normalized_prompt_ids = (
+        sorted(set(prompt_ids)) if prompt_ids else None
+    )
+    # 无筛选默认参数须与 canonical 完全一致（保留标准 7/30 天缓存命中）；
+    # 任一筛选 -> 参数集偏离 canonical -> 绕过缓存。
+    params: dict[str, Any] = {"page": page, "page_size": page_size}
+    if platform_codes or normalized_prompt_ids:
         params = {
             "page": page,
             "page_size": page_size,
-            "platform_codes": sorted(platform_codes),
+            "platform_codes": sorted(set(platform_codes or [])),
+            "prompt_ids": normalized_prompt_ids or [],
         }
     data = cache_aside_get_or_build(
         db,
@@ -107,6 +127,7 @@ def get_global_rank_competitiveness(
             project_id,
             scope,
             platform_codes=platform_codes,
+            prompt_ids=normalized_prompt_ids,
             page=page,
             page_size=page_size,
             request_start_at=start_at,

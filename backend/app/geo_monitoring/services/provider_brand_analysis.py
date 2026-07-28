@@ -134,6 +134,7 @@ def _valid_answer_scope_conditions(
     start_at: datetime | None,
     end_at: datetime | None,
     answer_scope: ProviderAnswerScope,
+    prompt_ids: Collection[int] | None = None,
 ) -> list[Any]:
     """有效回答作用域条件（仅 Answer + QueryTask，不含排名表）。
 
@@ -155,6 +156,11 @@ def _valid_answer_scope_conditions(
     - ``ProviderAnswerScope.ORGANIC_BRAND``：业务综合排名语义——在 ``contains_brand``
       快照上追加 ``request_json["contains_brand"].as_boolean() == False`` 过滤，
       排除品牌导向问题，仅保留自然样本池。
+
+    ``prompt_ids``（Task 2）：可选 Prompt 作用域，非空时按
+    ``QueryTask.prompt_id IN (...)`` 进一步收窄，仅统计选定 Prompt 的回答——用于
+    业务综合排名按 Prompt 维度切片聚合（``aggregate_all_rankings_mentioned_brands``）。
+    缺省 ``None`` 保留全部 Prompt（与 Provider 原始排名榜口径一致）。
 
     SQLAlchemy JSON 类型 ``[key].as_boolean()`` 在 Postgres(JSONB) / SQLite(JSON)
     双方言下均能编译（PG: ``CAST((data ->> key) AS BOOLEAN)``；
@@ -179,6 +185,8 @@ def _valid_answer_scope_conditions(
         conditions.append(Answer.collected_at >= start_at)
     if end_at is not None:
         conditions.append(Answer.collected_at <= end_at)
+    if prompt_ids:
+        conditions.append(QueryTask.prompt_id.in_(tuple(prompt_ids)))
     if answer_scope is ProviderAnswerScope.ORGANIC_BRAND:
         # 自然样本池：排除品牌导向问题（contains_brand == False）。
         # ``as_boolean()`` 兼容 SQLite(JSON) / Postgres(JSONB)；缺失字段为 NULL，
@@ -197,14 +205,15 @@ def _base_conditions(
     start_at: datetime | None,
     end_at: datetime | None,
     answer_scope: ProviderAnswerScope,
+    prompt_ids: Collection[int] | None = None,
 ) -> list[Any]:
     """运行 / 平台 / 时间基础过滤（不含品牌过滤，用于直方图聚合）。
 
     在 ``_valid_answer_scope_conditions``（task success + 文本非空 + 平台/时间 +
     ``answer_scope`` 样本池口径）之上追加排名表 ``is_deleted`` 过滤；直方图查询本身通过
     ``_ranking_joins`` 关联 Answer+QueryTask，故 validity 条件被同步应用到
-    observation_count。``answer_scope`` 透传给 ``_valid_answer_scope_conditions``，
-    保证 denominator 与 histogram 共用同一作用域。
+    observation_count。``answer_scope`` 与 ``prompt_ids`` 透传给
+    ``_valid_answer_scope_conditions``，保证 denominator 与 histogram 共用同一作用域。
     """
     return [
         *_valid_answer_scope_conditions(
@@ -214,6 +223,7 @@ def _base_conditions(
             start_at=start_at,
             end_at=end_at,
             answer_scope=answer_scope,
+            prompt_ids=prompt_ids,
         ),
         AnswerProviderBrandRanking.is_deleted.is_(False),
     ]
@@ -241,6 +251,7 @@ def _count_query_tasks_missing_brand_snapshot(
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
+    prompt_ids: Collection[int] | None = None,
 ) -> int:
     """统计作用域内 *缺少有效 contains_brand 快照* 的 QueryTask 数（Task 9 review fix）。
 
@@ -256,6 +267,10 @@ def _count_query_tasks_missing_brand_snapshot(
     按 ``QueryTask.id`` 去重，避免一个 task 在多个 answer 下被重复计数（平台/时间
     过滤可能让同一 task 的部分 answer 命中过滤区间，但缺失快照的判定属于 task 本身，
     应只计一次）。
+
+    ``prompt_ids``（Task 2）：可选 Prompt 作用域，非空时只校验选定 Prompt 的 task。
+    避免未选 Prompt 的坏历史 contains_brand 快照阻断当前查询——缺失快照预检应当与
+    业务排名查询使用同一 Prompt 子集口径。
 
     "缺少有效快照" 的定义（与 ``scopes.read_contains_brand_snapshot`` 严格校验一致）：
     - ``request_json`` IS NULL，或
@@ -285,6 +300,8 @@ def _count_query_tasks_missing_brand_snapshot(
         missing = missing.where(Answer.collected_at >= start_at)
     if end_at is not None:
         missing = missing.where(Answer.collected_at <= end_at)
+    if prompt_ids:
+        missing = missing.where(QueryTask.prompt_id.in_(tuple(prompt_ids)))
     missing = missing.where(
         or_(
             QueryTask.request_json.is_(None),
@@ -308,13 +325,14 @@ def _count_valid_answers(
     start_at: datetime | None,
     end_at: datetime | None,
     answer_scope: ProviderAnswerScope,
+    prompt_ids: Collection[int] | None = None,
 ) -> int:
     """有效回答分母 N：与 ``is_valid_answer`` 同口径，在 Answer+QueryTask 上独立统计。
 
     不关联 ``AnswerProviderBrandRanking``，避免分母退化为「有排名行的回答数」。
     task_status==success + 文本非空 + 平台/时间过滤由 ``_valid_answer_scope_conditions``
-    提供，``answer_scope`` 同步透传，保证分母与直方图使用同一样本池口径
-    （Task 9：业务综合排名仅在自然样本池上算分母）。
+    提供，``answer_scope`` 与 ``prompt_ids`` 同步透传，保证分母与直方图使用同一样本池
+    口径（Task 9：业务综合排名仅在自然样本池上算分母；Task 2：按 Prompt 子集切片）。
     """
     return (
         db.scalar(
@@ -328,6 +346,7 @@ def _count_valid_answers(
                     start_at=start_at,
                     end_at=end_at,
                     answer_scope=answer_scope,
+                    prompt_ids=prompt_ids,
                 )
             )
         )
@@ -366,24 +385,40 @@ def _load_configured_brand_profiles(
 
 
 def _query_configured_brand_histogram(
-    db: Session, *, base_conditions: list[Any]
+    db: Session,
+    *,
+    base_conditions: list[Any],
+    rank_column=AnswerProviderBrandRanking.effective_rank,
+    extra_conditions: tuple[Any, ...] = (),
 ) -> tuple[list[ProviderRankHistogram], dict[int, str]]:
-    """配置品牌去重直方图：先按 (answer_id, brand_id) 取 min(effective_rank)，
-    再按 (brand_id, effective_rank) 统计频次。
+    """配置品牌去重直方图：先按 (answer_id, brand_id) 取 min(rank_column)，
+    再按 (brand_id, rank_value) 统计频次。
+
+    ``rank_column``（Task 2）：选择参与去重 / 分组 / DTO 构造的排名列。缺省
+    ``effective_rank``（Provider 原始排名榜口径，``/provider-brand-rankings``）；
+    严格 allRankings 聚合（``aggregate_all_rankings_mentioned_brands``）传入
+    ``AnswerProviderBrandRanking.all_rank``。子查询统一用
+    ``func.min(rank_column).label("rank_value")`` 产出列，后续 group-by 与 DTO 构造
+    均基于 ``rank_value``，与具体列解耦。
+
+    ``extra_conditions``（Task 2）：附加 where 条件元组（在 ``brand_id.is_not(None)`` /
+    ``rank_column.is_not(None)`` / ``base_conditions`` 之外）。严格 allRankings 聚合
+    传入 ``(AnswerProviderBrandRanking.in_all_rankings.is_(True),)``，确保只统计真正
+    出现在 allRankings 中的品牌事实；缺省空元组保持 Provider 原始排名榜语义不变。
 
     Returns:
-        histograms: 每个 (brand_id, effective_rank) 频次的 ProviderRankHistogram 行。
+        histograms: 每个 (brand_id, rank_value) 频次的 ProviderRankHistogram 行。
         observed_keys: brand_id -> 观察到的 normalized_brand_name（用于 brand_key 与
             provider_brand_name 富化，保留历史 API 输出口径）。来自独立按 brand_id 的
             标量聚合（``MAX(normalized_brand_name)`` over 全部 dedup 行），与直方图分组
-            解耦，保证同一 brand_id 即使存在多个不同 effective_rank 分组也得到唯一确定值。
+            解耦，保证同一 brand_id 即使存在多个不同 rank_value 分组也得到唯一确定值。
     """
     dedup = (
         _ranking_joins(
             select(
                 AnswerProviderBrandRanking.answer_id.label("answer_id"),
                 AnswerProviderBrandRanking.brand_id.label("brand_id"),
-                func.min(AnswerProviderBrandRanking.effective_rank).label("effective_rank"),
+                func.min(rank_column).label("rank_value"),
                 func.min(AnswerProviderBrandRanking.normalized_brand_name).label(
                     "normalized_brand_name"
                 ),
@@ -391,7 +426,8 @@ def _query_configured_brand_histogram(
         )
         .where(
             AnswerProviderBrandRanking.brand_id.is_not(None),
-            AnswerProviderBrandRanking.effective_rank.is_not(None),
+            rank_column.is_not(None),
+            *extra_conditions,
             *base_conditions,
         )
         .group_by(
@@ -403,14 +439,14 @@ def _query_configured_brand_histogram(
     rows = db.execute(
         select(
             dedup.c.brand_id.label("brand_id"),
-            dedup.c.effective_rank.label("effective_rank"),
+            dedup.c.rank_value.label("rank_value"),
             func.count().label("observation_count"),
             func.max(dedup.c.normalized_brand_name).label("normalized_brand_name"),
         )
         .select_from(dedup)
         .group_by(
             dedup.c.brand_id,
-            dedup.c.effective_rank,
+            dedup.c.rank_value,
         )
     ).all()
 
@@ -422,7 +458,7 @@ def _query_configured_brand_histogram(
                 brand_id=row.brand_id,
                 brand_key=normalized_name,
                 brand_name=normalized_name,
-                effective_rank=int(row.effective_rank),
+                effective_rank=int(row.rank_value),
                 observation_count=int(row.observation_count or 0),
                 is_target=False,
             )
@@ -445,10 +481,19 @@ def _query_configured_brand_histogram(
 
 
 def _query_unknown_brand_histogram(
-    db: Session, *, base_conditions: list[Any]
+    db: Session,
+    *,
+    base_conditions: list[Any],
+    rank_column=AnswerProviderBrandRanking.effective_rank,
+    extra_conditions: tuple[Any, ...] = (),
 ) -> list[ProviderRankHistogram]:
-    """未知品牌去重直方图：先按 (answer_id, normalized_brand_name) 取 min(effective_rank)，
-    再按 (normalized_brand_name, effective_rank) 统计频次。
+    """未知品牌去重直方图：先按 (answer_id, normalized_brand_name) 取 min(rank_column)，
+    再按 (normalized_brand_name, rank_value) 统计频次。
+
+    ``rank_column`` / ``extra_conditions``（Task 2）：与
+    ``_query_configured_brand_histogram`` 同口径，默认 ``effective_rank`` + 空附加条件，
+    保持 ``/provider-brand-rankings`` 语义不变；严格 allRankings 聚合传入 ``all_rank``
+    与 ``in_all_rankings=true``。
 
     brand_id 为 None；brand_key/brand_name 均使用归一化名称（Task 1 据此填充
     ComprehensiveBrandRank.provider_brand_name）。
@@ -460,12 +505,13 @@ def _query_unknown_brand_histogram(
                 AnswerProviderBrandRanking.normalized_brand_name.label(
                     "normalized_brand_name"
                 ),
-                func.min(AnswerProviderBrandRanking.effective_rank).label("effective_rank"),
+                func.min(rank_column).label("rank_value"),
             )
         )
         .where(
             AnswerProviderBrandRanking.brand_id.is_(None),
-            AnswerProviderBrandRanking.effective_rank.is_not(None),
+            rank_column.is_not(None),
+            *extra_conditions,
             *base_conditions,
         )
         .group_by(
@@ -477,13 +523,13 @@ def _query_unknown_brand_histogram(
     rows = db.execute(
         select(
             dedup.c.normalized_brand_name.label("normalized_brand_name"),
-            dedup.c.effective_rank.label("effective_rank"),
+            dedup.c.rank_value.label("rank_value"),
             func.count().label("observation_count"),
         )
         .select_from(dedup)
         .group_by(
             dedup.c.normalized_brand_name,
-            dedup.c.effective_rank,
+            dedup.c.rank_value,
         )
     ).all()
 
@@ -495,7 +541,7 @@ def _query_unknown_brand_histogram(
                 brand_id=None,
                 brand_key=normalized_name,
                 brand_name=normalized_name,
-                effective_rank=int(row.effective_rank),
+                effective_rank=int(row.rank_value),
                 observation_count=int(row.observation_count or 0),
                 is_target=False,
             )
@@ -591,6 +637,110 @@ def aggregate_all_observed_brand_rankings(
         decay_factor=resolved_decay_factor,
     )
     return _enrich_observed_provider_names(ranked, observed_keys)
+
+
+def aggregate_all_rankings_mentioned_brands(
+    db: Session,
+    *,
+    project_id: int,
+    run_ids: Collection[int],
+    prompt_ids: Collection[int] | None,
+    platform_codes: list[str] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+) -> tuple[list[ComprehensiveBrandRank], int]:
+    """严格 allRankings 提及品牌聚合（Task 2）：仅统计出现在 ``allRankings`` 榜单中的
+    品牌（``in_all_rankings=true AND all_rank IS NOT NULL``），并按 ``prompt_ids``
+    切片到选定 Prompt 子集。
+
+    与 ``aggregate_all_observed_brand_rankings``（Provider 原始排名榜，基于
+    ``effective_rank``）的关键区别（spec §8.1 / §8.2 / §8.3）：
+
+    - **作用域**：``ProviderAnswerScope.ORGANIC_BRAND``——排除品牌导向问题
+      （``contains_brand=true``），仅在自然样本池上算分母与直方图。
+    - **排名列**：固定 ``AnswerProviderBrandRanking.all_rank``，而非 ``effective_rank``；
+      附加条件 ``in_all_rankings=true``。绝不读 ``effective_rank`` / ``competitor_rank``
+      / ``mention_position`` 单独的榜——「提及」语义就是被模型排进了 allRankings。
+    - **独立分母**：``valid_answer_count`` 在 Answer+QueryTask 上独立计数，**不** join
+      排名表；一条有效 Answer 即使没有任何 allRankings 行仍计入分母，避免分母退化为
+      「被排到的回答数」。
+    - **不补零分桶**：``compute_comprehensive_brand_ranks(..., include_unobserved_configured=False)``，
+      未观察的配置 target / competitor 不强制出现——提及榜单只展示真正被提及的品牌。
+    - **不读 raw_response_json**：整个调用链只依赖结构化排名事实表。
+
+    缺失快照预检与 ``aggregate_all_observed_brand_rankings`` 同口径：若选定范围内存在
+    缺失 ``request_json.contains_brand`` 快照（或非严格 bool）的 QueryTask，抛
+    ``BusinessException``（code=422）要求先历史修复，避免 SQL 过滤静默排除样本。
+
+    Returns:
+        (rows, valid_answer_count)：rows 为按综合排名排序并富化 provider 名称后的
+        ``ComprehensiveBrandRank`` 列表；valid_answer_count 为独立统计的有效回答分母。
+    """
+    resolved_run_ids = _normalize_run_ids(run_ids=run_ids)
+    if not resolved_run_ids:
+        return [], 0
+
+    missing_count = _count_query_tasks_missing_brand_snapshot(
+        db,
+        run_ids=resolved_run_ids,
+        prompt_ids=prompt_ids,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    if missing_count > 0:
+        raise BusinessException(
+            code=422,
+            message=(
+                f"所选范围存在 {missing_count} 个 QueryTask 缺少 contains_brand "
+                "快照，需先执行历史修复再计算业务自然排名"
+            ),
+        )
+
+    base_conditions = _base_conditions(
+        run_ids=resolved_run_ids,
+        prompt_ids=prompt_ids,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+        answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
+    )
+    valid_answer_count = _count_valid_answers(
+        db,
+        run_ids=resolved_run_ids,
+        prompt_ids=prompt_ids,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+        answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
+    )
+    configured_brands = _load_configured_brand_profiles(
+        db,
+        project_id=project_id,
+    )
+    extra_conditions = (
+        AnswerProviderBrandRanking.in_all_rankings.is_(True),
+    )
+    configured_hists, observed_keys = _query_configured_brand_histogram(
+        db,
+        base_conditions=base_conditions,
+        rank_column=AnswerProviderBrandRanking.all_rank,
+        extra_conditions=extra_conditions,
+    )
+    unknown_hists = _query_unknown_brand_histogram(
+        db,
+        base_conditions=base_conditions,
+        rank_column=AnswerProviderBrandRanking.all_rank,
+        extra_conditions=extra_conditions,
+    )
+    rows = compute_comprehensive_brand_ranks(
+        tuple(configured_hists) + tuple(unknown_hists),
+        valid_answer_count=valid_answer_count,
+        configured_brands=configured_brands,
+        decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
+        include_unobserved_configured=False,
+    )
+    return _enrich_observed_provider_names(rows, observed_keys), valid_answer_count
 
 
 def _enrich_observed_provider_names(

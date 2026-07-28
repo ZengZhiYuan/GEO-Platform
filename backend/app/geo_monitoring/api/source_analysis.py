@@ -18,6 +18,10 @@ from app.geo_monitoring.services.analysis_scope import (
 from app.geo_monitoring.services.analytics_cache import cache_aside_get_or_build
 from app.geo_monitoring.services.exports import csv_file_response
 from app.geo_monitoring.services.projects import require_active_project
+from app.geo_monitoring.services.prompt_taxonomy_filter import (
+    normalize_id_list,
+    taxonomy_cache_params,
+)
 
 router = APIRouter()
 
@@ -47,11 +51,15 @@ def get_source_analysis(
     end_at: datetime | None = Query(None),
     source_type: str | None = Query(None, description="信源展示类型 code，见 GET /source-types"),
     keyword: str | None = Query(None, max_length=200, description="按域名或站点名模糊搜索"),
+    prompt_ids: list[int] | None = Query(
+        None, description="监测问题 Prompt ID，可重复 query"
+    ),
     metric: str = Query("links", pattern="^(links|rate)$", description="矩阵展示口径：links 或 rate"),
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> dict:
+    prompt_ids = normalize_id_list(prompt_ids)
     project = require_active_project(db, project_id)
     scope = resolve_metric_scope(
         db,
@@ -61,7 +69,7 @@ def get_source_analysis(
         end_at=end_at,
     )
     params: dict = {"metric": metric, "page": page, "page_size": page_size}
-    if source_type or keyword or platform_codes:
+    if source_type or keyword or platform_codes or prompt_ids is not None:
         params = {
             "metric": metric,
             "page": page,
@@ -69,6 +77,7 @@ def get_source_analysis(
             "source_type": source_type or "",
             "keyword": keyword or "",
             "platform_codes": sorted(platform_codes or []),
+            **taxonomy_cache_params(prompt_ids=prompt_ids),
         }
     data = cache_aside_get_or_build(
         db,
@@ -83,6 +92,7 @@ def get_source_analysis(
             platform_codes=platform_codes,
             source_type=source_type,
             keyword=keyword,
+            prompt_ids=prompt_ids,
             metric=metric,
             page=page,
             page_size=page_size,
@@ -105,9 +115,13 @@ def export_source_analysis(
     end_at: datetime | None = Query(None),
     source_type: str | None = Query(None),
     keyword: str | None = Query(None, max_length=200),
+    prompt_ids: list[int] | None = Query(
+        None, description="监测问题 Prompt ID，可重复 query"
+    ),
     metric: str = Query("links", pattern="^(links|rate)$"),
     db: Session = Depends(get_db),
 ):
+    prompt_ids = normalize_id_list(prompt_ids)
     scope = resolve_metric_scope(
         db,
         project_id,
@@ -126,6 +140,7 @@ def export_source_analysis(
         end_at=end_at if use_answer_time else None,
         source_type=source_type,
         keyword=keyword,
+        prompt_ids=prompt_ids,
         metric=metric,
     )
     # 文件流不加 JSON data_scope envelope；口径与主接口相同 scope。

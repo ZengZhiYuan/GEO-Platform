@@ -1927,6 +1927,151 @@ def test_dashboard_overview_platform_codes_filter(
         assert platform_codes <= {"qwen"}
 
 
+def test_dashboard_overview_prompt_ids_filter(client, analyzed_run, session_factory):
+    from app.geo_monitoring.models import Answer
+
+    with session_factory() as db:
+        prompt_id = db.execute(
+            select(Answer.prompt_id).where(Answer.is_deleted.is_(False)).limit(1)
+        ).scalar_one()
+
+    project_id = analyzed_run["project_id"]
+    matched = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
+        params={"prompt_ids": [prompt_id]},
+    ).json()
+    assert matched["code"] == 0
+    assert matched["data"]["kpis"]["valid_answer_count"] == 1
+    assert len(matched["data"]["recent_questions"]["items"]) >= 1
+    # 平台卡与 KPI 同源：过滤后 Answer 重算，不得仍读未过滤的 PlatformAnalysis 快照。
+    platform_analyses = [
+        row["analysis"]
+        for row in matched["data"]["platforms"]
+        if row.get("analysis") is not None
+    ]
+    assert platform_analyses
+    assert sum(int(row["valid_answer_count"] or 0) for row in platform_analyses) == 1
+
+    empty = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
+        params={"prompt_ids": [9_999_999]},
+    ).json()
+    assert empty["code"] == 0
+    assert empty["data"]["kpis"]["valid_answer_count"] in (0, None)
+    assert empty["data"]["recent_questions"]["items"] == []
+    assert all(row.get("analysis") is None for row in empty["data"]["platforms"])
+
+
+def test_dashboard_overview_prompt_ids_ignores_unfiltered_competitor_kpi_fill(
+    client, analyzed_run, session_factory, monkeypatch
+):
+    """prompt_ids 过滤后，Answer KPI 不得被未过滤竞品 mention_count 等字段回填。"""
+    import app.geo_monitoring.services.competitor_analysis as competitor_module
+    from app.geo_monitoring.models import Answer
+
+    with session_factory() as db:
+        prompt_id = db.execute(
+            select(Answer.prompt_id).where(Answer.is_deleted.is_(False)).limit(1)
+        ).scalar_one()
+
+    def _fake_competitor(*_args, **_kwargs):
+        return {
+            "has_analysis_data": True,
+            "kpis": {
+                "mention_count": 999,
+                "average_rank": "9.9",
+                "share_of_voice": "0.9900",
+                "rank_score": "0.900000",
+                "rank_observation_count": 99,
+                "rank_coverage_rate": "0.9900",
+                "comprehensive_rank": 2,
+                "brand_top10_mention_rate": "0.8800",
+                "positive_rate": "0.7000",
+                "neutral_rate": "0.2000",
+                "negative_rate": "0.1000",
+            },
+            "boards": {
+                "mention_rate": [],
+                "average_rank": [],
+                "rank_competitiveness": [],
+                "mention_count": [],
+            },
+        }
+
+    monkeypatch.setattr(
+        competitor_module, "get_competitor_analysis", _fake_competitor
+    )
+
+    body = client.get(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/dashboard/overview",
+        params={"prompt_ids": [prompt_id]},
+    ).json()
+    assert body["code"] == 0
+    kpis = body["data"]["kpis"]
+    assert kpis["valid_answer_count"] == 1
+    assert kpis["brand_mention_total_count"] != 999
+    assert kpis["share_of_voice"] != "0.9900"
+    assert kpis["average_rank"] != "9.9"
+    # 竞品专属字段仍允许透出（本轮不改竞品服务）
+    assert kpis["comprehensive_rank"] == 2
+
+
+def test_dashboard_overview_time_filter_ignores_competitor_kpi_fill(
+    client, analyzed_run, session_factory, monkeypatch
+):
+    """时间窗 Answer 重算时，Answer KPI 不得被竞品 extended 回填。"""
+    import app.geo_monitoring.services.competitor_analysis as competitor_module
+    from app.geo_monitoring.models import Answer
+
+    collected_at = datetime(2026, 6, 5, 12, 0, tzinfo=timezone.utc)
+    with session_factory() as db:
+        answer = db.execute(
+            select(Answer).where(Answer.is_deleted.is_(False)).limit(1)
+        ).scalar_one()
+        answer.collected_at = collected_at
+        db.commit()
+
+    def _fake_competitor(*_args, **_kwargs):
+        return {
+            "has_analysis_data": True,
+            "kpis": {
+                "mention_count": 999,
+                "average_rank": "9.9",
+                "share_of_voice": "0.9900",
+                "rank_score": "0.900000",
+                "rank_observation_count": 99,
+                "rank_coverage_rate": "0.9900",
+                "comprehensive_rank": 3,
+            },
+            "boards": {
+                "mention_rate": [],
+                "average_rank": [],
+                "rank_competitiveness": [],
+                "mention_count": [],
+            },
+        }
+
+    monkeypatch.setattr(
+        competitor_module, "get_competitor_analysis", _fake_competitor
+    )
+
+    body = client.get(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/dashboard/overview",
+        params={
+            "run_id": analyzed_run["run_id"],
+            "start_at": collected_at.isoformat(),
+            "end_at": collected_at.isoformat(),
+        },
+    ).json()
+    assert body["code"] == 0
+    kpis = body["data"]["kpis"]
+    assert kpis["valid_answer_count"] == 1
+    assert kpis["brand_mention_total_count"] != 999
+    assert kpis["share_of_voice"] != "0.9900"
+    assert kpis["average_rank"] != "9.9"
+    assert kpis["comprehensive_rank"] == 3
+
+
 def test_dashboard_overview_collection_only_run_no_error(client, session_factory):
     """未落库 PlatformAnalysis 时，若 Answer 可恢复则整段原始事实重算，接口不报错。"""
     with session_factory() as db:
@@ -2327,6 +2472,13 @@ def test_dashboard_overview_kpis_follow_time_filter(client, session_factory, mon
         row["valid_answer_count"] <= 2
         for row in filtered_data["recent_questions"]["items"]
     )
+    # 时间窗重算时平台卡指标也与 KPI 同源（仅 early/qwen 计入）。
+    filtered_platforms = [
+        row["analysis"]
+        for row in filtered_data["platforms"]
+        if row.get("analysis") is not None
+    ]
+    assert sum(int(row["valid_answer_count"] or 0) for row in filtered_platforms) == 1
 
 
 def test_dashboard_overview_time_filter_recompute_matches_snapshot_value(
