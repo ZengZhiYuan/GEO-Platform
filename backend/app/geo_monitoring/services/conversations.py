@@ -34,6 +34,7 @@ from app.geo_monitoring.analysis.provider_rankings import (
     build_brand_mentions,
     rank_source_for,
 )
+from app.geo_monitoring.analysis.scopes import read_contains_brand_snapshot
 from app.geo_monitoring.models import (
     Answer,
     AnswerBrandResult,
@@ -387,6 +388,41 @@ def _load_prompt_answers_page(
     )
 
 
+def _load_prompt_summary_answers(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
+    prompt_id: int,
+    start_at: datetime | None,
+    end_at: datetime | None,
+) -> list[Answer]:
+    """加载详情当前作用域内的全部回答，用于校验问题级 contains_brand 快照。"""
+    use_project = run_id is None and run_ids is None
+    conditions = _answer_filter_conditions(
+        run_id=run_id,
+        run_ids=run_ids,
+        project_id=project_id if use_project else None,
+        prompt_id=prompt_id,
+        platform_codes=None,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    return list(
+        db.execute(
+            _answers_base_query(
+                conditions=conditions,
+                join_monitor_run=use_project,
+            )
+            .options(selectinload(Answer.task))
+            .order_by(Answer.id)
+        )
+        .scalars()
+        .all()
+    )
+
+
 def _load_prompt_for_project(
     db: Session,
     *,
@@ -454,6 +490,9 @@ def _target_brand_result(answer: Answer, target_brand_id: int):
 def _is_answer_valid(answer: Answer) -> bool:
     task_status = answer.task.status if answer.task is not None else "failed"
     text = answer.normalized_text or answer.raw_text or ""
+    # Task 5：严格读取 QueryTask.request_json.contains_brand 快照
+    request_json = answer.task.request_json if answer.task is not None else None
+    contains_brand = read_contains_brand_snapshot(request_json)
     return is_valid_answer(
         AnswerInput(
             answer_id=answer.id,
@@ -461,6 +500,7 @@ def _is_answer_valid(answer: Answer) -> bool:
             platform_code=answer.platform_code,
             task_status=task_status,
             normalized_text=text,
+            contains_brand=contains_brand,
         )
     )
 
@@ -471,6 +511,9 @@ def _answer_inputs_from_answers(
     rows: list[AnswerInput] = []
     for answer in answers:
         task_status = answer.task.status if answer.task is not None else "failed"
+        # Task 5：严格读取 QueryTask.request_json.contains_brand 快照
+        request_json = answer.task.request_json if answer.task is not None else None
+        contains_brand = read_contains_brand_snapshot(request_json)
         rows.append(
             AnswerInput(
                 answer_id=answer.id,
@@ -478,6 +521,7 @@ def _answer_inputs_from_answers(
                 platform_code=answer.platform_code,
                 task_status=task_status,
                 normalized_text=answer.normalized_text or answer.raw_text or "",
+                contains_brand=contains_brand,
                 brand_mentions=build_brand_mentions(answer, collection_source=collection_source),
                 rank_source=rank_source_for(collection_source),
             )
@@ -511,6 +555,7 @@ def _compute_metrics(
     *,
     target_brand_id: int,
     collection_source: str = "official",
+    contains_brand: bool = False,
 ) -> dict[str, Any]:
     answer_inputs = _answer_inputs_from_answers(
         answers, collection_source=collection_source
@@ -542,18 +587,38 @@ def _compute_metrics(
     average_rank = compute_average_mention_rank(answer_inputs, target_brand_id)
     mention_count = compute_brand_mention_count(answer_inputs, target_brand_id)
 
+    # Task 7：品牌导向问题（contains_brand=True）的自然可见度类指标统一返回 None。
+    # 这 6 项是“自然品牌率”，品牌导向样本不应参与；其余字段（有效回答数/情感/提及次数）
+    # 仍基于全量有效回答正常计算。
+    visibility_rate = (
+        None
+        if contains_brand
+        else _rate_str(visibility.numerator, visibility.denominator)
+    )
+    average_rank_str = (
+        None
+        if contains_brand
+        else (
+            _decimal_str(average_rank, quant=_RANK_QUANT)
+            if average_rank is not None
+            else None
+        )
+    )
+    top1_rate = None if contains_brand else _rate_str(top1.numerator, top1.denominator)
+    top3_rate = None if contains_brand else _rate_str(top3.numerator, top3.denominator)
+    top10_rate = None if contains_brand else _rate_str(top10.numerator, top10.denominator)
+    share_of_voice_str = None if contains_brand else _decimal_str(share_of_voice)
+
     return {
         "valid_answer_count": visibility.denominator,
-        "visibility_rate": _rate_str(visibility.numerator, visibility.denominator),
+        "visibility_rate": visibility_rate,
         "mention_count": mention_count,
         "brand_mention_total_count": mention_count,
-        "average_rank": _decimal_str(average_rank, quant=_RANK_QUANT)
-        if average_rank is not None
-        else None,
-        "top1_rate": _rate_str(top1.numerator, top1.denominator),
-        "top3_rate": _rate_str(top3.numerator, top3.denominator),
-        "top10_rate": _rate_str(top10.numerator, top10.denominator),
-        "share_of_voice": _decimal_str(share_of_voice),
+        "average_rank": average_rank_str,
+        "top1_rate": top1_rate,
+        "top3_rate": top3_rate,
+        "top10_rate": top10_rate,
+        "share_of_voice": share_of_voice_str,
         "positive_rate": _rate_str(
             sentiment_rates["positive_rate"].numerator,
             sentiment_rates["positive_rate"].denominator,
@@ -576,6 +641,7 @@ def _build_platform_metrics(
     target_brand_id: int,
     platform_codes: list[str] | None,
     collection_source: str = "official",
+    contains_brand: bool = False,
 ) -> list[dict[str, Any]]:
     grouped: dict[str, list[Answer]] = defaultdict(list)
     for answer in answers:
@@ -591,9 +657,32 @@ def _build_platform_metrics(
             platform_answers,
             target_brand_id=target_brand_id,
             collection_source=collection_source,
+            contains_brand=contains_brand,
         )
         metrics.append({"platform_code": code, **payload})
     return metrics
+
+
+def _resolve_contains_brand_from_answers(answers: list[Answer]) -> bool:
+    """按 Prompt 维度聚合 contains_brand 快照。
+
+    Task 7：同一 Prompt 多平台 QueryTask 的 contains_brand 快照必须一致；
+    若出现 True/False 混合，明确报错而非任取一条。
+    """
+    seen: set[bool] = set()
+    for answer in answers:
+        if answer.task is None:
+            continue
+        seen.add(read_contains_brand_snapshot(answer.task.request_json))
+    if not seen:
+        # 没有任何 task 关联的退化场景：按自然样本池处理
+        return False
+    if len(seen) != 1:
+        raise BusinessException(
+            code=42200,
+            message="contains_brand 快照跨平台不一致，无法判定该问题是否为品牌导向",
+        )
+    return next(iter(seen))
 
 
 def _build_question_row(
@@ -605,16 +694,20 @@ def _build_question_row(
     platform_codes: list[str] | None,
     collection_source: str = "official",
 ) -> dict[str, Any]:
+    # Task 7：从 Run 的 QueryTask 快照聚合问题级 contains_brand，并校验跨平台一致性
+    contains_brand = _resolve_contains_brand_from_answers(answers)
     summary = _compute_metrics(
         answers,
         target_brand_id=target_brand_id,
         collection_source=collection_source,
+        contains_brand=contains_brand,
     )
     return {
         "prompt_id": prompt.id,
         "prompt_text": prompt.prompt_text,
         "prompt_type": prompt.prompt_type,
         "run_id": run_id,
+        "contains_brand": contains_brand,
         "conversation_at": _conversation_at(answers),
         **summary,
         "platform_metrics": _build_platform_metrics(
@@ -622,6 +715,7 @@ def _build_question_row(
             target_brand_id=target_brand_id,
             platform_codes=platform_codes,
             collection_source=collection_source,
+            contains_brand=contains_brand,
         ),
     }
 
@@ -839,7 +933,7 @@ def _list_conversation_questions_for_runs(
 def _build_conversation_questions_from_scope(
     db: Session,
     project_id: int,
-    scope,
+    scope=None,
     *,
     platform_codes: list[str] | None = None,
     keyword: str | None = None,
@@ -850,6 +944,20 @@ def _build_conversation_questions_from_scope(
 ) -> dict[str, Any]:
     """对话记录主表唯一 DB builder（API / 预热 Actor 共用）。"""
     from app.geo_monitoring.services.analysis_scope import scope_payload
+
+    if scope is None:
+        return list_conversation_questions(
+            db,
+            project_id,
+            run_id=None,
+            run_ids=None,
+            platform_codes=platform_codes,
+            start_at=None,
+            end_at=None,
+            keyword=keyword,
+            page=page,
+            page_size=page_size,
+        )
 
     use_answer_time_filter = scope.mode == "single_run" and (
         scope.answer_start_at is not None or scope.answer_end_at is not None
@@ -1217,6 +1325,19 @@ def list_conversation_question_answers(
         page_size=page_size,
     )
 
+    # Task 7：详情页需要全量 Prompt 维度的 contains_brand 快照做一致性校验，
+    # 因此即便分页也要读取该 Prompt 的全部 task（不分平台）。
+    all_prompt_answers = _load_prompt_summary_answers(
+        db,
+        project_id=project_id,
+        run_id=None if selected_run_ids is not None else scoped_run_id,
+        run_ids=selected_run_ids,
+        prompt_id=prompt_id,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    contains_brand = _resolve_contains_brand_from_answers(all_prompt_answers)
+
     brand_ids = {
         result.brand_id for answer in answers for result in answer.brand_results
     }
@@ -1271,6 +1392,7 @@ def list_conversation_question_answers(
     return {
         "run_id": scoped_run_id,
         "prompt_id": prompt_id,
+        "contains_brand": contains_brand,
         "items": items,
         "total": total,
         "page": page,
@@ -1283,6 +1405,8 @@ _CONVERSATION_EXPORT_HEADERS = [
     "问题文本",
     "问题类型",
     "对话时间",
+    # Task 7：在问题基本信息之后、自然指标之前加入“是否包含品牌”
+    "是否包含品牌",
     "有效答案数",
     "可见度",
     "提及次数",
@@ -1379,6 +1503,9 @@ def export_conversation_questions_rows(
                 item["prompt_text"],
                 resolve_prompt_type_label(item["prompt_type"]),
                 format_export_datetime(item.get("conversation_at")),
+                # Task 7：是否包含品牌（是/否），自然指标单元格在 contains_brand=True
+                # 时已由 _compute_metrics 置空，此处不再额外清空。
+                "是" if item.get("contains_brand") else "否",
                 item["valid_answer_count"],
                 format_export_rate_percent(item.get("visibility_rate")),
                 item["mention_count"],

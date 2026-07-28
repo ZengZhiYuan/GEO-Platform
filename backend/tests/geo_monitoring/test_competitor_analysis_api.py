@@ -105,6 +105,7 @@ def _seed_run_without_analysis(db) -> dict[str, Any]:
         status="success",
         completed_at=now,
         finished_at=now,
+        request_json={"contains_brand": False},  # Task 5：严格快照
     )
     db.add(task)
     db.flush()
@@ -301,10 +302,13 @@ def test_competitor_analysis_excludes_candidate_brand_from_boards(
     assert candidate_id not in brand_ids
 
 
-def test_competitor_analysis_mixed_platform_snapshot_fallback(
+def test_competitor_analysis_mixed_v2_and_missing_snapshot_recomputes_from_answers(
     client, session_factory, monkeypatch
 ):
-    llm = patch_fake_llm_for_analyze(monkeypatch)
+    """Task 8：旧路径在混合 v0/v2 快照时会用 valid_answer_count 兜底凑数（fallback）。
+    新口径禁止混池：任一平台缺 v2 brand_metrics -> 整组触发 Answer 重算，
+    竞品行从答案自然池聚合，不读 top_competitors / valid_answer_count。"""
+    patch_fake_llm_for_analyze(monkeypatch)
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen", "deepseek"))
         competitor_id = db.execute(
@@ -319,6 +323,8 @@ def test_competitor_analysis_mixed_platform_snapshot_fallback(
 
     client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
 
+    # 篡改 deepseek 快照：删除 brand_metrics 并写入误导性的旧路径数据。
+    # 旧逻辑会回退用 valid_answer_count=999 + top_competitors 算分；新逻辑必须重算。
     with session_factory() as db:
         deepseek_row = db.execute(
             select(PlatformAnalysis).where(
@@ -330,18 +336,23 @@ def test_competitor_analysis_mixed_platform_snapshot_fallback(
         metrics = summary.get("metrics") or {}
         metrics = dict(metrics)
         metrics.pop("brand_metrics", None)
+        # 同时清除 v2 元数据：彻底模拟旧 v0 快照
+        metrics.pop("calculation_version", None)
+        metrics.pop("metric_scope", None)
         summary["metrics"] = metrics
         deepseek_row.summary_json = summary
         deepseek_row.top_competitors = [
             {
                 "brand_id": competitor_id,
                 "brand_name": "竞品B",
-                "mention_answer_count": 1,
+                # 误导性：旧路径会把这条算进 mention_numerator
+                "mention_answer_count": 999,
                 "visibility_rate": "1.0000",
             }
         ]
         deepseek_row.brand_mention_count = 0
-        deepseek_row.valid_answer_count = 1
+        # 误导性高值：旧 fallback 会用它当 denominator
+        deepseek_row.valid_answer_count = 999
         db.commit()
 
     response = client.get(
@@ -351,6 +362,8 @@ def test_competitor_analysis_mixed_platform_snapshot_fallback(
     assert body["code"] == 0
     data = body["data"]
     assert data["has_analysis_data"] is True
+    # 竞品行从答案自然池聚合（每平台 1 条自然回答提及竞品B）：
+    # mention_count == 2（qwen + deepseek），未被旧 top_competitors/valid_answer_count 污染
     competitor_rows = [
         row
         for board in data["boards"].values()
@@ -358,7 +371,14 @@ def test_competitor_analysis_mixed_platform_snapshot_fallback(
         if row["brand_id"] == competitor_id
     ]
     assert competitor_rows
-    assert any(row["mention_count"] >= 1 for row in competitor_rows)
+    mention_rate_board = data["boards"]["mention_rate"]
+    competitor_row = next(
+        row for row in mention_rate_board if row["brand_id"] == competitor_id
+    )
+    assert competitor_row["mention_count"] == 2
+    # mention_rate 分母 = 2（自然池两条回答），分子 = 2（都被提及）-> 1.0
+    # 若误用旧 fallback 的 valid_answer_count=999 当分母 -> 0.0020
+    assert competitor_row["mention_rate"] == "1.0000"
 
 
 def test_competitor_analysis_brand_scope_validation(client, analyzed_competitor_run):
@@ -805,7 +825,14 @@ def _seed_board_run(
                 run_id=run.id,
                 platform_code=platform_code,
                 valid_answer_count=valid_answer_count,
-                summary_json={"metrics": {"brand_metrics": brand_metrics}},
+                summary_json={
+                    "metrics": {
+                        # Task 8：快照须带 v2 + organic_brand 元数据，否则门禁触发重算
+                        "calculation_version": 2,
+                        "metric_scope": "organic_brand",
+                        "brand_metrics": brand_metrics,
+                    }
+                },
             )
         )
         db.commit()
@@ -869,6 +896,7 @@ def _seed_molizhishu_competitor_run(session_factory) -> dict[str, Any]:
             platform_code="molizhishu_doubao_web",
             idempotency_key="RUN-BOARD-MZ",
             status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -958,6 +986,17 @@ def _seed_molizhishu_competitor_run(session_factory) -> dict[str, Any]:
                 valid_answer_count=1,
                 summary_json={
                     "metrics": {
+                        # Task 8：快照须带 v2 + organic_brand 元数据
+                        "calculation_version": 2,
+                        "metric_scope": "organic_brand",
+                        "brand_metrics": [
+                            _brand_metric(
+                                target.id, "目标品牌", category="target", rank="1.0"
+                            ),
+                            _brand_metric(
+                                competitor.id, "竞品A", category="competitor", rank="2.0"
+                            ),
+                        ],
                         "brand_metrics": brand_metrics
                     }
                 },
@@ -1179,6 +1218,10 @@ def test_competitor_analysis_rank_score_pools_platform_numerators(
                 valid_answer_count=10,
                 summary_json={
                     "metrics": {
+                        # Task 8：第二平台快照同样须带 v2 + organic_brand 元数据，
+                        # 否则门禁触发重算（无答案可重算 -> 不能跨平台池化分子）
+                        "calculation_version": 2,
+                        "metric_scope": "organic_brand",
                         "brand_metrics": [
                             _brand_metric(
                                 target_id,
@@ -1192,7 +1235,7 @@ def test_competitor_analysis_rank_score_pools_platform_numerators(
                                 rank_observation_count=9,
                                 rank_denominator=10,
                             )
-                        ]
+                        ],
                     }
                 },
             )
@@ -1475,6 +1518,7 @@ def _seed_molizhishu_global_rank_run(
                 platform_code=platform_code,
                 idempotency_key=f"RUN-GR-{run.id}-{platform_code}",
                 status="success",
+                request_json={"contains_brand": False},  # Task 5：严格快照
             )
             db.add(task)
             db.flush()
@@ -1589,7 +1633,14 @@ def _seed_molizhishu_global_rank_run(
                     run_id=run.id,
                     platform_code=platform_code,
                     valid_answer_count=1,
-                    summary_json={"metrics": {"brand_metrics": metric_rows}},
+                    summary_json={
+                        "metrics": {
+                            # Task 8：快照须带 v2 + organic_brand 元数据
+                            "calculation_version": 2,
+                            "metric_scope": "organic_brand",
+                            "brand_metrics": metric_rows,
+                        }
+                    },
                 )
             )
         db.commit()
@@ -1913,6 +1964,371 @@ def test_global_rank_competitiveness_run_id_belongs_to_other_project(
 
 
 # ---------------------------------------------------------------------------
+# Task 8：统一竞品分析与业务综合排名。
+# - 快照聚合路径只接受 metric_scope=organic_brand + calculation_version=2，
+#   旧 v1/all_valid 快照不得与新快照混池，必须触发同组 Answer 重算。
+# - 禁止使用 PlatformAnalysis.valid_answer_count 作为品牌指标 fallback denominator。
+# - 快照聚合与 Answer 实时重算（同 Run、同自然池口径）须产出一致的 KPI/榜单。
+# ---------------------------------------------------------------------------
+
+
+def _snapshot_overview(client, project_id: int) -> dict[str, Any]:
+    """无时间筛选 -> 走 PlatformAnalysis 快照聚合路径。"""
+    return client.get(
+        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
+    ).json()["data"]
+
+
+def _recompute_overview(
+    client,
+    project_id: int,
+    *,
+    run_id: int,
+    early: datetime,
+    late: datetime,
+) -> dict[str, Any]:
+    """显式单 Run + 宽时间窗筛选 -> 走 Answer 实时重算路径。"""
+    return client.get(
+        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
+        params={
+            "run_id": run_id,
+            "start_at": early.isoformat(),
+            "end_at": late.isoformat(),
+        },
+    ).json()["data"]
+
+
+def _assert_kpi_consistent(
+    snapshot: dict[str, Any], recompute: dict[str, Any]
+) -> None:
+    """断言快照聚合与实时重算的 KPI/榜单完全一致（同自然池口径）。"""
+    snapshot_kpis = snapshot["kpis"]
+    recompute_kpis = recompute["kpis"]
+    for key in (
+        "mention_rate",
+        "mention_count",
+        "average_rank",
+        "rank_score",
+        "rank_observation_count",
+        "rank_coverage_rate",
+        "top1_rate",
+        "share_of_voice",
+        "comprehensive_rank",
+    ):
+        assert snapshot_kpis[key] == recompute_kpis[key], (
+            f"KPI {key} 不一致：snapshot={snapshot_kpis[key]!r} "
+            f"recompute={recompute_kpis[key]!r}"
+        )
+    # 4 个配置榜 + comprehensive_rank 字段须同口径
+    for board_name in (
+        "mention_rate",
+        "average_rank",
+        "rank_competitiveness",
+        "mention_count",
+    ):
+        assert snapshot["boards"][board_name] == recompute["boards"][board_name], (
+            f"board {board_name} 不一致"
+        )
+
+
+def test_competitor_analysis_snapshot_and_recompute_paths_consistent(
+    client, session_factory, monkeypatch
+):
+    """同一 Run 自然回答：无时间筛选（快照路径）与宽时间窗筛选（重算路径）
+    产出的 KPI/Top1/平均排名/排名竞争力/SOV/品牌榜/配置综合排名须完全一致。"""
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        run_id = seeded["run_id"]
+        project_id = seeded["project_id"]
+        db.commit()
+
+    client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+
+    # 取回答采集时间窗口作为重算路径的宽筛选
+    with session_factory() as db:
+        answers = list(db.execute(select(Answer)).scalars().all())
+        early = min(a.collected_at for a in answers)
+        late = max(a.collected_at for a in answers)
+
+    snapshot = _snapshot_overview(client, project_id)
+    recompute = _recompute_overview(
+        client, project_id, run_id=run_id, early=early, late=late
+    )
+
+    assert snapshot["has_analysis_data"] is True
+    assert recompute["has_analysis_data"] is True
+    _assert_kpi_consistent(snapshot, recompute)
+
+
+def test_competitor_analysis_brand_directed_answers_excluded_from_brand_board(
+    client, session_factory, monkeypatch
+):
+    """品牌导向回答（contains_brand=True）不进入任一业务品牌榜分母：
+    追加一条品牌导向回答（不提及目标）后，目标品牌提及率/Top1/SOV 不变。"""
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        run_id = seeded["run_id"]
+        project_id = seeded["project_id"]
+        target_id = seeded["target_brand_id"]
+        db.commit()
+
+    client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+
+    baseline = _snapshot_overview(client, project_id)
+    assert baseline["has_analysis_data"] is True
+    baseline_mention_rate = baseline["kpis"]["mention_rate"]
+    baseline_top1 = baseline["kpis"]["top1_rate"]
+    baseline_sov = baseline["kpis"]["share_of_voice"]
+
+    # 在 deepseek 平台追加一条品牌导向回答（contains_brand=True）：
+    # 正文不含目标，仅提及竞品B。该回答不应进入自然样本池。
+    with session_factory() as db:
+        prompt = db.execute(select(Prompt).limit(1)).scalar_one()
+        now = datetime.now(timezone.utc)
+        bd_task = QueryTask(
+            run_id=run_id,
+            prompt_id=prompt.id,
+            # 复用 deepseek 平台：原 deepseek 任务使用同一 (run, prompt, platform)，
+            # 故此处改为新平台 qwen2 以避开 UNIQUE 约束
+            platform_code="qwen2",
+            idempotency_key=f"bd-{run_id}",
+            status="success",
+            # 品牌导向回答：contains_brand=True，不进入自然样本池
+            request_json={"contains_brand": True},
+            completed_at=now,
+            finished_at=now,
+        )
+        db.add(bd_task)
+        db.flush()
+        bd_answer = Answer(
+            task_id=bd_task.id,
+            platform_code="qwen2",
+            prompt_id=prompt.id,
+            raw_text="品牌导向：仅提及竞品B。",
+            normalized_text="品牌导向：仅提及竞品B。",
+            model_name="deepseek-model",
+            collected_at=now,
+        )
+        db.add(bd_answer)
+        db.flush()
+        competitor = db.execute(
+            select(Brand).where(
+                Brand.project_id == project_id, Brand.brand_type == "competitor"
+            )
+        ).scalar_one()
+        db.add_all(
+            [
+                AnswerBrandResult(
+                    answer_id=bd_answer.id,
+                    brand_id=target_id,
+                    is_mentioned=False,
+                    mention_count=0,
+                    first_position=None,
+                ),
+                AnswerBrandResult(
+                    answer_id=bd_answer.id,
+                    brand_id=competitor.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=0,
+                ),
+            ]
+        )
+        # 给 qwen2 也补一个空 v2 PlatformAnalysis 行，避免触发"无快照"分支
+        db.add(
+            PlatformAnalysis(
+                run_id=run_id,
+                platform_code="qwen2",
+                valid_answer_count=1,
+                summary_json={
+                    "metrics": {
+                        "calculation_version": 2,
+                        "metric_scope": "organic_brand",
+                        "brand_metrics": [],
+                    }
+                },
+            )
+        )
+        db.commit()
+
+    after = _snapshot_overview(client, project_id)
+    # 品牌导向回答不进入自然池：目标提及率/Top1/SOV 与基线一致
+    assert after["kpis"]["mention_rate"] == baseline_mention_rate
+    assert after["kpis"]["top1_rate"] == baseline_top1
+    assert after["kpis"]["share_of_voice"] == baseline_sov
+    # 重算路径（时间筛选）同样须排除品牌导向回答
+    with session_factory() as db:
+        answers = list(db.execute(select(Answer)).scalars().all())
+        early = min(a.collected_at for a in answers)
+        late = max(a.collected_at for a in answers)
+    recompute = _recompute_overview(
+        client, project_id, run_id=run_id, early=early, late=late
+    )
+    assert recompute["kpis"]["mention_rate"] == baseline_mention_rate
+    assert recompute["kpis"]["top1_rate"] == baseline_top1
+
+
+def test_competitor_analysis_stale_v1_snapshot_triggers_recompute(
+    client, session_factory, monkeypatch
+):
+    """旧 v1/all_valid 快照不得与新快照混池：把任一平台的 metric_scope 改成
+    all_valid（或 calculation_version=1）后，无时间筛选须触发整组 Answer 重算，
+    而非静默池化不同口径的分子。"""
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        run_id = seeded["run_id"]
+        project_id = seeded["project_id"]
+        competitor_id = db.execute(
+            select(Brand.id).where(
+                Brand.project_id == project_id, Brand.brand_type == "competitor"
+            )
+        ).scalar_one()
+        db.commit()
+
+    client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+
+    # 基线：v2 快照路径与重算路径产出一致
+    with session_factory() as db:
+        answers = list(db.execute(select(Answer)).scalars().all())
+        early = min(a.collected_at for a in answers)
+        late = max(a.collected_at for a in answers)
+    baseline_snapshot = _snapshot_overview(client, project_id)
+    baseline_recompute = _recompute_overview(
+        client, project_id, run_id=run_id, early=early, late=late
+    )
+    _assert_kpi_consistent(baseline_snapshot, baseline_recompute)
+    baseline_competitor_score = next(
+        row
+        for row in baseline_snapshot["boards"]["rank_competitiveness"]
+        if row["brand_id"] == competitor_id
+    )["rank_score"]
+
+    # 把 deepseek 平台快照降级为 v1/all_valid（旧口径），并写入误导性大分子：
+    # 旧逻辑会静默池化，让竞品 rank_score 远高于真实自然池；新逻辑必须拒绝混池。
+    with session_factory() as db:
+        deepseek_row = db.execute(
+            select(PlatformAnalysis).where(
+                PlatformAnalysis.run_id == run_id,
+                PlatformAnalysis.platform_code == "deepseek",
+            )
+        ).scalar_one()
+        summary = copy.deepcopy(deepseek_row.summary_json or {})
+        metrics = summary.setdefault("metrics", {})
+        metrics["calculation_version"] = 1
+        metrics["metric_scope"] = "all_valid"
+        # 写入远超真实值的 rank_value_sum：若被池化会让竞品得分暴涨
+        for bm in metrics.get("brand_metrics") or []:
+            if int(bm.get("brand_id") or 0) == competitor_id:
+                rc = dict(bm.get("rank_competitiveness") or {})
+                rc["rank_value_sum"] = "99.999999"
+                rc["score"] = "99.999999"
+                bm["rank_competitiveness"] = rc
+        deepseek_row.summary_json = summary
+        db.commit()
+
+    # 旧口径快照必须触发重算：结果与基线一致（同自然池），不混池
+    stale_snapshot = _snapshot_overview(client, project_id)
+    _assert_kpi_consistent(stale_snapshot, baseline_recompute)
+    stale_competitor_score = next(
+        row
+        for row in stale_snapshot["boards"]["rank_competitiveness"]
+        if row["brand_id"] == competitor_id
+    )["rank_score"]
+    assert stale_competitor_score == baseline_competitor_score
+
+
+def test_competitor_analysis_no_valid_answer_count_fallback_in_top1_kpi(
+    client, session_factory, monkeypatch
+):
+    """v2 快照缺 brand_top1_mention_rate.denominator 时不得回退到
+    PlatformAnalysis.valid_answer_count：缺分母应判定为不完整 -> 触发 Answer 重算，
+    Top1 来自答案口径。"""
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run_id = seeded["run_id"]
+        project_id = seeded["project_id"]
+        db.commit()
+
+    client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+
+    # 篡改快照：移除 brand_top1_mention_rate，并写一个误导性的高 valid_answer_count
+    with session_factory() as db:
+        row = db.execute(
+            select(PlatformAnalysis).where(
+                PlatformAnalysis.run_id == run_id,
+                PlatformAnalysis.platform_code == "qwen",
+            )
+        ).scalar_one()
+        summary = copy.deepcopy(row.summary_json or {})
+        metrics = summary.setdefault("metrics", {})
+        # 删除 Top1 子字典但保留 v2 元数据 -> 触发重算（缺关键计数）
+        metrics.pop("brand_top1_mention_rate", None)
+        # 同时把同口径 brand_metrics 也降级，强制门禁失败 -> 走重算
+        for bm in metrics.get("brand_metrics") or []:
+            bm.pop("rank_competitiveness", None)
+        row.summary_json = summary
+        # 故意抬高 valid_answer_count：若回退用它当 denominator，Top1 会被低估
+        row.valid_answer_count = 999
+        db.commit()
+
+    data = _snapshot_overview(client, project_id)
+    # 答案口径：目标 first_position=0 -> 本地相对排名 1 -> Top1=1.0
+    # 若误用 valid_answer_count=999 当分母，Top1 会变成 1/999 -> 0.0010
+    assert data["kpis"]["top1_rate"] == "1.0000"
+
+
+def test_competitor_analysis_raises_422_when_all_snapshots_lack_v2_and_no_answers(
+    client, session_factory
+):
+    """无时间筛选 + 全组快照缺 v2 元数据 + 无答案可重算时，
+    _aggregate_platform_analyses 必须显式抛 BusinessException(422)，
+    而不是退回旧 valid_answer_count 兜底凑数。
+
+    构造：用 _seed_board_run 落库的 PlatformAnalysis 携带 v2 元数据 + 答案空，
+    再把快照 metrics 降级为 v1（移除 metric_scope/calculation_version）。
+    门禁因此失败 -> use_time_filter=False -> _load_answers 命中无 Answer 行
+    -> elif not use_time_filter 走 _aggregate_platform_analyses -> 全组缺 v2 -> 422。
+    """
+    seeded = _seed_board_run(
+        session_factory,
+        brands=[
+            {"name": "目标品牌", "type": "target", "rank": "1.0"},
+            {"name": "竞品A", "type": "competitor", "rank": "2.0"},
+        ],
+    )
+    project_id = seeded["project_id"]
+    run_id = seeded["run_id"]
+
+    # 把唯一的 qwen 平台快照降级为 v1（缺 metric_scope/calculation_version）
+    with session_factory() as db:
+        row = db.execute(
+            select(PlatformAnalysis).where(
+                PlatformAnalysis.run_id == run_id,
+                PlatformAnalysis.platform_code == "qwen",
+            )
+        ).scalar_one()
+        summary = copy.deepcopy(row.summary_json or {})
+        metrics = summary.setdefault("metrics", {})
+        # Task 8：移除 v2 元数据，模拟纯 v1 旧快照
+        metrics.pop("metric_scope", None)
+        metrics.pop("calculation_version", None)
+        row.summary_json = summary
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
+    )
+    body = response.json()
+    # 无 v2 快照 + 无答案可重算 -> BusinessException(422) -> code != 0
+    assert body["code"] != 0
+    message = body.get("message") or ""
+    assert "版本 2" in message or "brand_metrics" in message or "重新触发分析" in message, (
+        f"422 提示语应说明缺 v2 brand_metrics 快照，实际：{message!r}"
+    )
 # Task 4: 期间池化 / 整段回退 / data_scope
 # ---------------------------------------------------------------------------
 
@@ -2052,7 +2468,13 @@ def _seed_period_board_project(
                     platform_code=platform_code,
                     valid_answer_count=valid_answer_count,
                     status="completed",
-                    summary_json={"metrics": {"brand_metrics": brand_metrics}},
+                    summary_json={
+                        "metrics": {
+                            "calculation_version": 2,
+                            "metric_scope": "organic_brand",
+                            "brand_metrics": brand_metrics,
+                        }
+                    },
                 )
             )
 
@@ -2064,6 +2486,7 @@ def _seed_period_board_project(
                     platform_code=platform_code,
                     idempotency_key=f"period-{run.id}-{a_idx}",
                     status="success",
+                    request_json={"contains_brand": False},
                     completed_at=completed_at,
                     finished_at=completed_at,
                 )
@@ -2492,6 +2915,7 @@ def test_global_rank_competitiveness_period_merges_histograms_and_reranks(
                 platform_code="molizhishu_doubao_web",
                 idempotency_key=run_no,
                 status="success",
+                request_json={"contains_brand": False},
                 completed_at=completed_at,
                 finished_at=completed_at,
             )

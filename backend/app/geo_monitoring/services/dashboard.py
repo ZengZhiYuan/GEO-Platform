@@ -26,10 +26,16 @@ from app.geo_monitoring.analysis.metrics import (
     compute_brand_rank_rate,
     compute_brand_visibility,
     compute_rate,
+    filter_valid_answers,
 )
 from app.geo_monitoring.analysis.provider_rankings import (
     build_brand_mentions,
     rank_source_for,
+)
+from app.geo_monitoring.analysis.scopes import (
+    ProviderAnswerScope,
+    filter_organic_brand_answers,
+    read_contains_brand_snapshot,
 )
 from app.geo_monitoring.models import AIPlatform, Answer, Brand, MonitorRun, QueryTask
 from app.geo_monitoring.services.analysis import MetricSnapshot, PlatformAnalysis
@@ -79,6 +85,24 @@ _OVERALL_DECIMAL_RATIO_METRICS = frozenset({"brand_rank_score"})
 _OVERALL_PRECOMPUTED_SCALAR_METRICS = frozenset({"brand_comprehensive_rank"})
 # 整数序数序列化为 6 位小数，对齐 metric_value 列精度（Numeric(18, 6)）。
 _PRECOMPUTED_VALUE_QUANT = Decimal("0.000001")
+# Task 6：受 v2 同口径过滤约束的“品牌自然池”指标编码。
+# 这些指标在 v2 口径下 metric_scope=organic_brand、calculation_version=2，
+# 趋势序列必须排除 v1 / 缺失字段的历史快照，避免把不同样本池的分子分母混合。
+# 引用率 / 信源覆盖 / 情感率 / 推荐率属 all_valid 全量池口径，不在此列；
+# brand_comprehensive_rank 是预计算 v1 序数路径，独立分派，同样不在此列。
+_BRAND_SCOPE_TREND_METRICS = frozenset(
+    {
+        "brand_visibility",
+        "brand_mention_rate",
+        "brand_top1_mention_rate",
+        "brand_top3_mention_rate",
+        "brand_top10_mention_rate",
+        "average_mention_rank",
+        "share_of_voice",
+        "brand_mention_total_count",
+        "brand_rank_score",
+    }
+)
 
 
 def resolve_trend_metric_code(metric_code: str, *, has_brand_dimension: bool) -> str:
@@ -89,6 +113,16 @@ def resolve_trend_metric_code(metric_code: str, *, has_brand_dimension: bool) ->
     if has_brand_dimension:
         return metric_code
     return _TREND_METRIC_ALIASES.get(metric_code, metric_code)
+
+
+def _is_brand_scope_trend_metric(metric_code: str) -> bool:
+    """Task 6：判断指标是否属于“品牌自然池”口径，需应用 v2 同口径趋势过滤。
+
+    包含别名映射前的原始编码（``brand_mention_rate``）以及解析后的规范编码，
+    保证 ``resolve_trend_metric_code`` 把 ``brand_mention_rate`` 转成
+    ``brand_visibility`` 后仍可识别。
+    """
+    return metric_code in _BRAND_SCOPE_TREND_METRICS
 
 
 def _dec(value: Decimal | int | float | None) -> Decimal:
@@ -713,6 +747,7 @@ def _build_multi_platform_combo_trend_page(
             start_at=None,
             end_at=None,
             decay_factor=decay_factor,
+            answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
         )
 
     items: list[dict[str, Any]] = []
@@ -939,6 +974,20 @@ def build_project_trends(
         conditions.append(MetricSnapshot.platform_code == platform_code)
     elif normalized_platform_codes:
         conditions.append(MetricSnapshot.platform_code.in_(normalized_platform_codes))
+    if start_at is not None:
+        conditions.append(MetricSnapshot.snapshot_at >= start_at)
+    if end_at is not None:
+        conditions.append(MetricSnapshot.snapshot_at <= end_at)
+    # Task 6：品牌自然池指标必须限制为 calculation_version=2 同口径，避免 v1 / 缺字段
+    # 历史快照与 v2 自然样本池在同一时间点混合（分子分母口径不同，不可加和）。
+    # SQLAlchemy JSON 类型的 [key].as_integer() 在 Postgres(JSONB) / SQLite(JSON) 双方言下
+    # 都能编译为对应路径取值；缺失字段在 SQLite/JSONB 下均为 NULL，比较结果为 false，
+    # 即等价于“必须存在且 == 2”。
+    if _is_brand_scope_trend_metric(resolved_metric_code):
+        conditions.append(
+            MetricSnapshot.metric_json["calculation_version"].as_integer() == 2
+        )
+        conditions.append(MetricSnapshot.is_comparable.is_(True))
 
     has_platform_filter = bool(platform_code or normalized_platform_codes)
 
@@ -1010,6 +1059,16 @@ def _summary_metric(row: PlatformAnalysis, metric_code: str) -> dict[str, Any]:
     return metrics.get(metric_code) or {}
 
 
+def _summary_metric_int(row: PlatformAnalysis, key: str) -> int:
+    """Task 6：从 summary_json["metrics"] 读取裸整数计数（valid/brand_metric/excluded_brand）。
+
+    与 rate dict 读取助手（``_summary_metric_count`` 读 numerator）区分：
+    v2 口径下这三个计数是 metrics 顶层裸整数，不在 numerator/denominator 结构内。
+    """
+    metrics = (row.summary_json or {}).get("metrics") or {}
+    return int(metrics.get(key) or 0)
+
+
 def _summary_metric_count(row: PlatformAnalysis, metric_code: str) -> int:
     metric = _summary_metric(row, metric_code)
     return int(metric.get("numerator") or 0)
@@ -1069,6 +1128,14 @@ def _platform_analysis_payload(
         "platform_code": row.platform_code,
         "status": row.status,
         "valid_answer_count": row.valid_answer_count,
+        # Task 6：暴露品牌可见度样本池计数，与 api/analysis.py 同口径
+        # （均从 summary_json["metrics"] 读取 v2 裸整数）。
+        "brand_metric_answer_count": _summary_metric_int(
+            row, "brand_metric_answer_count"
+        ),
+        "excluded_brand_answer_count": _summary_metric_int(
+            row, "excluded_brand_answer_count"
+        ),
         "data_completeness_rate": str(row.data_completeness_rate),
         "brand_mention_count": row.brand_mention_count,
         "brand_mention_rate": str(row.brand_mention_rate),
@@ -1371,6 +1438,8 @@ def _aggregated_platform_analysis_payload(
         "platform_code": anchor_row.platform_code,
         "status": anchor_row.status,
         "valid_answer_count": summary["valid_answer_count"],
+        "brand_metric_answer_count": summary["brand_metric_answer_count"],
+        "excluded_brand_answer_count": summary["excluded_brand_answer_count"],
         "data_completeness_rate": summary["data_completeness_rate"],
         "brand_mention_count": summary["brand_mention_count"],
         "brand_mention_rate": summary["brand_mention_rate"],
@@ -1706,9 +1775,21 @@ def _aggregate_analysis_summary(rows: list[PlatformAnalysis]) -> dict[str, Any] 
     else:
         completeness = Decimal("0")
 
+    # Task 6：池化两个样本池计数；旧版 v1 快照缺少这两个字段时按 0 兜底，
+    # 不使用 valid 伪造自然分母（brief Step 2：缺失即视为旧口径，禁止顶替）。
+    brand_metric_count = sum(
+        _summary_metric_int(row, "brand_metric_answer_count") for row in rows
+    )
+    excluded_brand_count = sum(
+        _summary_metric_int(row, "excluded_brand_answer_count") for row in rows
+    )
+
     return {
         "scope": "all",
         "valid_answer_count": valid,
+        # Task 6：暴露池化后的样本池计数，保持 valid = brand_metric + excluded 不变式
+        "brand_metric_answer_count": brand_metric_count,
+        "excluded_brand_answer_count": excluded_brand_count,
         "brand_mention_count": mentions,
         "brand_mention_rate": _decimal_str(compute_rate(mentions, valid)),
         "brand_first_count": first,
@@ -1995,12 +2076,16 @@ def _answer_input_from_row(
     answer: Answer, *, collection_source: str = "official"
 ) -> AnswerInput:
     task_status = answer.task.status if answer.task is not None else "failed"
+    # Task 5：严格读取 QueryTask.request_json.contains_brand 快照
+    request_json = answer.task.request_json if answer.task is not None else None
+    contains_brand = read_contains_brand_snapshot(request_json)
     return AnswerInput(
         answer_id=answer.id,
         prompt_id=answer.prompt_id,
         platform_code=answer.platform_code,
         task_status=task_status,
         normalized_text=answer.normalized_text or answer.raw_text or "",
+        contains_brand=contains_brand,
         brand_mentions=build_brand_mentions(answer, collection_source=collection_source),
         rank_source=rank_source_for(collection_source),
     )
@@ -2013,26 +2098,31 @@ def _summary_from_filtered_answers(
     brand_ids: tuple[int, ...] | None = None,
     collection_source: str = "official",
 ) -> dict[str, Any] | None:
+    # Task 6 Step 4：复用 scopes.py 的官方样本池助手，不在 Dashboard 层复制过滤规则。
+    # - all_valid：全量有效回答，用于 valid_answer_count 与情感率（与 compute_platform_metrics 同口径）
+    # - organic_inputs：自然样本池，用于一切品牌可见度类指标（与快照路径同口径）
     answer_inputs = [
         _answer_input_from_row(answer, collection_source=collection_source)
         for answer in answers
     ]
+    all_valid = filter_valid_answers(answer_inputs)
+    organic_inputs = filter_organic_brand_answers(answer_inputs)
     visibility = compute_brand_visibility(
-        answer_inputs,
+        organic_inputs,
         target_brand_id=target_brand_id,
     )
     top1 = compute_brand_rank_rate(
-        answer_inputs,
+        organic_inputs,
         target_brand_id=target_brand_id,
         max_rank=1,
     )
     top3 = compute_brand_rank_rate(
-        answer_inputs,
+        organic_inputs,
         target_brand_id=target_brand_id,
         max_rank=3,
     )
     top10 = compute_brand_rank_rate(
-        answer_inputs,
+        organic_inputs,
         target_brand_id=target_brand_id,
         max_rank=10,
     )
@@ -2040,23 +2130,32 @@ def _summary_from_filtered_answers(
         return None
 
     resolved_brand_ids = brand_ids or _collect_brand_ids(
-        answer_inputs,
+        organic_inputs,
         seed_ids=(target_brand_id,),
     )
-    sov = compute_share_of_voice(answer_inputs, brand_ids=resolved_brand_ids).get(
+    sov = compute_share_of_voice(organic_inputs, brand_ids=resolved_brand_ids).get(
         target_brand_id
     )
+    # 情感率继续基于全量有效回答（compute_platform_metrics 的 sentiment_answers=all_valid 同口径）
     sentiment_rates = compute_sentiment_rates(answer_inputs, target_brand_id)
-    average_rank = compute_average_mention_rank(answer_inputs, target_brand_id)
+    average_rank = compute_average_mention_rank(organic_inputs, target_brand_id)
     rank_metric = compute_rank_competitiveness(
-        answer_inputs,
+        organic_inputs,
         target_brand_id,
         decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
     )
 
+    # Task 6：3 计数不变式 valid = brand_metric + excluded；
+    # visibility.denominator 即自然样本池大小，与 brand_metric_answer_count 一致。
+    valid_count = len(all_valid)
+    brand_metric_count = len(organic_inputs)
+    excluded_count = valid_count - brand_metric_count
+
     return {
         "scope": "all",
-        "valid_answer_count": visibility.denominator,
+        "valid_answer_count": valid_count,
+        "brand_metric_answer_count": brand_metric_count,
+        "excluded_brand_answer_count": excluded_count,
         "brand_mention_count": visibility.numerator,
         "brand_mention_rate": _decimal_str(visibility.rate),
         "brand_top1_mention_count": top1.numerator,
@@ -2070,7 +2169,7 @@ def _summary_from_filtered_answers(
         else None,
         "share_of_voice": _decimal_str(sov, quant=Decimal("0.0001")),
         "brand_mention_total_count": compute_brand_mention_count(
-            answer_inputs,
+            organic_inputs,
             target_brand_id,
         ),
         "positive_rate": _decimal_str(sentiment_rates["positive_rate"].rate),
@@ -2092,6 +2191,9 @@ def _empty_kpis_payload() -> dict[str, Any]:
         "brand_top3_mention_rate": None,
         "brand_top10_mention_rate": None,
         "valid_answer_count": None,
+        # Task 6：KPI 同样暴露样本池计数；summary 为空时为 None
+        "brand_metric_answer_count": None,
+        "excluded_brand_answer_count": None,
         "brand_mention_count": None,
         "average_rank": None,
         "rank_score": None,
@@ -2120,6 +2222,9 @@ def _summary_to_kpis_payload(
         "brand_top10_mention_rate": summary.get("brand_top10_mention_rate")
         or extended.get("brand_top10_mention_rate"),
         "valid_answer_count": summary.get("valid_answer_count"),
+        # Task 6：从 summary 直接映射两个样本池计数（快照读取 + 重算两条路径都已写入）
+        "brand_metric_answer_count": summary.get("brand_metric_answer_count"),
+        "excluded_brand_answer_count": summary.get("excluded_brand_answer_count"),
         "brand_mention_count": summary.get("brand_mention_count"),
         "average_rank": summary.get("average_rank") or extended.get("average_rank"),
         "share_of_voice": summary.get("share_of_voice") or extended.get("share_of_voice"),

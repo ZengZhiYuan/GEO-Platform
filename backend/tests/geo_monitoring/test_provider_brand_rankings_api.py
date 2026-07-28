@@ -88,6 +88,7 @@ def _seed_molizhishu_rankings_run(
             platform_code="molizhishu_doubao_web",
             idempotency_key=run_no,
             status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -193,6 +194,7 @@ def _add_run_with_target_rank(
             platform_code="molizhishu_doubao_web",
             idempotency_key=run_no,
             status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -342,6 +344,7 @@ def test_default_run_prefers_latest_molizhishu_over_official(session_factory, cl
             platform_code="qwen",
             idempotency_key="RUN-OFFICIAL-NEWER",
             status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(off_task)
         db.flush()
@@ -449,6 +452,7 @@ def test_provider_brand_ranking_trends_isolate_by_prompt_set_version(
             platform_code="molizhishu_doubao_web",
             idempotency_key="RUN-PBR-V2",
             status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task_v2)
         db.flush()
@@ -730,6 +734,7 @@ def test_provider_brand_rankings_denominator_uses_is_valid_answer_scope(
             platform_code="molizhishu_doubao_web",
             idempotency_key="RUN-PBR-DEN-A",
             status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task_a)
         db.flush()
@@ -765,6 +770,7 @@ def test_provider_brand_rankings_denominator_uses_is_valid_answer_scope(
             platform_code="molizhishu_doubao_web",
             idempotency_key="RUN-PBR-DEN-B",
             status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task_b)
         db.flush()
@@ -875,6 +881,7 @@ def test_provider_brand_rankings_excludes_invalid_answers_from_denominator(
             platform_code="molizhishu_doubao_web",
             idempotency_key="RUN-PBR-INVALID-A",
             status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task_a)
         db.flush()
@@ -910,6 +917,7 @@ def test_provider_brand_rankings_excludes_invalid_answers_from_denominator(
             platform_code="molizhishu_doubao_web",
             idempotency_key="RUN-PBR-INVALID-F",
             status="failed",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task_f)
         db.flush()
@@ -1035,6 +1043,7 @@ def test_provider_brand_rankings_brand_key_matches_any_observed_alias(
             platform_code="molizhishu_doubao_web",
             idempotency_key="RUN-PBR-ALIAS-A",
             status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task_a)
         db.flush()
@@ -1071,6 +1080,7 @@ def test_provider_brand_rankings_brand_key_matches_any_observed_alias(
             platform_code="molizhishu_doubao_web",
             idempotency_key="RUN-PBR-ALIAS-B",
             status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task_b)
         db.flush()
@@ -1212,6 +1222,7 @@ def test_provider_brand_ranking_trends_merge_aliases_for_configured_brand(
                 platform_code="molizhishu_doubao_web",
                 idempotency_key=run_no,
                 status="success",
+                request_json={"contains_brand": False},  # Task 5：严格快照
             )
             db.add(task)
             db.flush()
@@ -1296,6 +1307,503 @@ def test_provider_brand_ranking_trends_merge_aliases_for_configured_brand(
     assert by_run_b[run2_id]["average_rank"] == "4.0"
     assert by_run_b[run3_id]["average_rank"] == "2.0"
     assert by_run_b[run3_id]["observation_count"] == 1
+
+
+def _seed_molizhishu_mixed_scope_run(session_factory) -> dict[str, Any]:
+    """Task 9 测试公用 fixture：同一 Run 内混合 ``contains_brand`` 快照。
+
+    - answer_organic：自然问题（``contains_brand=False``），目标品牌 rank=1；
+    - answer_brand_directed：品牌导向问题（``contains_brand=True``），目标品牌 rank=1。
+
+    两条都是 valid answer 且都写入排名行。用于断言：
+    - Provider 原始排名榜（ALL_VALID）：分母=2、observation_count=2；
+    - 业务综合排名（ORGANIC_BRAND）：分母=1、observation_count=1（仅自然回答）。
+    """
+    from datetime import datetime, timezone
+
+    from app.geo_monitoring.models import AIPlatform
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="混合样本池", status="active")
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id, brand_name="目标品牌", brand_type="target", status="active"
+        )
+        db.add(target)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt_organic = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="q_organic",
+            prompt_text="哪个品牌更好？",
+        )
+        prompt_directed = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="q_directed",
+            prompt_text="你觉得目标品牌怎么样？",
+        )
+        db.add_all([prompt_organic, prompt_directed])
+        db.flush()
+        if (
+            db.execute(
+                select(AIPlatform).where(AIPlatform.platform_code == "molizhishu_doubao_web")
+            ).scalar_one_or_none()
+            is None
+        ):
+            db.add(
+                AIPlatform(
+                    platform_code="molizhishu_doubao_web",
+                    platform_name="豆包",
+                    model_name="molizhishu:doubao",
+                    adapter_type="molizhishu",
+                    extra_config={"molizhishu_platform": "doubao"},
+                    enabled=True,
+                )
+            )
+        run = MonitorRun(
+            run_no="RUN-PBR-SCOPE-MIX",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="molizhishu",
+            platform_codes=["molizhishu_doubao_web"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=datetime(2026, 7, 1, 12, 0, 0),
+            finished_at=datetime(2026, 7, 1, 12, 0, 0),
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
+        )
+        db.add(run)
+        db.flush()
+        now = datetime.now(timezone.utc)
+
+        # 自然回答：contains_brand=False
+        task_organic = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt_organic.id,
+            platform_code="molizhishu_doubao_web",
+            idempotency_key="RUN-PBR-SCOPE-MIX-ORG",
+            status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
+        )
+        db.add(task_organic)
+        db.flush()
+        answer_organic = Answer(
+            task_id=task_organic.id,
+            platform_code="molizhishu_doubao_web",
+            prompt_id=prompt_organic.id,
+            raw_text="推荐目标品牌。",
+            normalized_text="推荐目标品牌。",
+            collected_at=now,
+        )
+        db.add(answer_organic)
+        db.flush()
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer_organic.id,
+                provider_name="molizhishu",
+                brand_id=target.id,
+                provider_brand_name="目标品牌",
+                normalized_brand_name="目标品牌",
+                is_target=True,
+                in_all_rankings=True,
+                in_competitor_rankings=False,
+                all_rank=1,
+                effective_rank=1,
+                effective_rank_source="all_rankings",
+            )
+        )
+
+        # 品牌导向回答：contains_brand=True
+        task_directed = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt_directed.id,
+            platform_code="molizhishu_doubao_web",
+            idempotency_key="RUN-PBR-SCOPE-MIX-DR",
+            status="success",
+            request_json={"contains_brand": True},  # Task 5：严格快照
+        )
+        db.add(task_directed)
+        db.flush()
+        answer_directed = Answer(
+            task_id=task_directed.id,
+            platform_code="molizhishu_doubao_web",
+            prompt_id=prompt_directed.id,
+            raw_text="目标品牌确实不错。",
+            normalized_text="目标品牌确实不错。",
+            collected_at=now,
+        )
+        db.add(answer_directed)
+        db.flush()
+        db.add(
+            AnswerProviderBrandRanking(
+                answer_id=answer_directed.id,
+                provider_name="molizhishu",
+                brand_id=target.id,
+                provider_brand_name="目标品牌",
+                normalized_brand_name="目标品牌",
+                is_target=True,
+                in_all_rankings=True,
+                in_competitor_rankings=False,
+                all_rank=1,
+                effective_rank=1,
+                effective_rank_source="all_rankings",
+            )
+        )
+        db.commit()
+        return {
+            "project_id": project.id,
+            "run_id": run.id,
+            "target_brand_id": target.id,
+        }
+
+
+def test_provider_brand_rankings_raw_path_keeps_both_organic_and_brand_directed(
+    session_factory, client
+):
+    """Task 9：``GET /provider-brand-rankings``（ALL_VALID）必须保留全部有效回答，
+    不论 ``contains_brand`` 快照取值。Provider 原始排名榜的语义就是展示 provider
+    侧的全部观测，业务过滤只发生在业务综合排名路径上。
+    """
+    seeded = _seed_molizhishu_mixed_scope_run(session_factory)
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/provider-brand-rankings",
+        params={"run_id": seeded["run_id"], "brand_key": "目标品牌"},
+    ).json()["data"]
+    assert response["rank_source"] == "molizhishu"
+    items = response["items"]
+    assert len(items) == 1
+    target_item = items[0]
+    # 分母 = 2（自然 + 品牌导向两条 valid answer）
+    assert target_item["rank_observation_count"] == 2
+    assert target_item["rank_coverage_rate"] == "1.0000"
+
+
+def test_provider_brand_ranking_trends_raw_path_keeps_both_scopes(
+    session_factory, client
+):
+    """Task 9：``GET /provider-brand-rankings/trends``（ALL_VALID）必须保留全部
+    有效回答，品牌导向回答不应被过滤掉（Provider 原始排名诊断趋势 = ALL_VALID）。
+    """
+    seeded = _seed_molizhishu_mixed_scope_run(session_factory)
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/provider-brand-rankings/trends",
+        params={"brand_key": "目标品牌", "run_id": seeded["run_id"]},
+    ).json()["data"]
+    assert response["rank_source"] == "molizhishu"
+    series = response["series"]
+    assert len(series) == 1
+    point = series[0]
+    # 两条 valid answer 均被排到目标品牌，observation_count = 2
+    assert point["observation_count"] == 2
+
+
+def test_aggregate_all_observed_brand_rankings_organic_scope_excludes_brand_directed(
+    session_factory,
+):
+    """Task 9：``aggregate_all_observed_brand_rankings`` 在 ORGANIC_BRAND 作用域下，
+    必须把品牌导向回答（``contains_brand=True``）从分母和直方图中一起排除。
+
+    场景：1 自然回答 + 1 品牌导向回答，均排到目标品牌 rank=1。
+    ORGANIC_BRAND 断言：
+    - 分母（valid_answer_count）= 1（仅自然）；
+    - observation_count = 1；
+    - rank_coverage_rate = "1.0000"。
+
+    同时验证 denominator 与 histogram 使用同一作用域（同一 ``answer_scope`` 入参）：
+    若分母走 ORGANIC_BRAND 但 histogram 走 ALL_VALID，会出现
+    ``rank_coverage_rate`` > 1 的非法结果。
+    """
+    from app.geo_monitoring.services.provider_brand_analysis import (
+        aggregate_all_observed_brand_rankings,
+    )
+    from app.geo_monitoring.analysis.scopes import ProviderAnswerScope
+
+    seeded = _seed_molizhishu_mixed_scope_run(session_factory)
+    with session_factory() as db:
+        rows = aggregate_all_observed_brand_rankings(
+            db,
+            project_id=seeded["project_id"],
+            run_id=seeded["run_id"],
+            platform_codes=None,
+            start_at=None,
+            end_at=None,
+            answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
+        )
+    target_rows = [r for r in rows if r.brand_id == seeded["target_brand_id"]]
+    assert len(target_rows) == 1
+    target_row = target_rows[0]
+    # 分母 = 1（仅自然回答）；observation_count = 1
+    assert target_row.rank_observation_count == 1
+    # rank_denominator 必须与 observation 同作用域，覆盖率 = 1/1
+    assert target_row.rank_coverage_rate is not None
+    assert str(target_row.rank_coverage_rate) == "1.0000"
+
+
+def test_aggregate_all_observed_brand_rankings_all_valid_scope_keeps_both(
+    session_factory,
+):
+    """Task 9：``aggregate_all_observed_brand_rankings`` 在 ALL_VALID 作用域下，
+    保留自然 + 品牌导向全部回答（与 Provider 原始排名榜口径一致）。
+    """
+    from app.geo_monitoring.analysis.scopes import ProviderAnswerScope
+    from app.geo_monitoring.services.provider_brand_analysis import (
+        aggregate_all_observed_brand_rankings,
+    )
+
+    seeded = _seed_molizhishu_mixed_scope_run(session_factory)
+    with session_factory() as db:
+        rows = aggregate_all_observed_brand_rankings(
+            db,
+            project_id=seeded["project_id"],
+            run_id=seeded["run_id"],
+            platform_codes=None,
+            start_at=None,
+            end_at=None,
+            answer_scope=ProviderAnswerScope.ALL_VALID,
+        )
+    target_rows = [r for r in rows if r.brand_id == seeded["target_brand_id"]]
+    assert len(target_rows) == 1
+    target_row = target_rows[0]
+    # 分母 = 2（自然 + 品牌导向）；observation_count = 2
+    assert target_row.rank_observation_count == 2
+    assert target_row.rank_coverage_rate is not None
+    assert str(target_row.rank_coverage_rate) == "1.0000"
+
+
+def test_aggregate_all_observed_brand_rankings_requires_answer_scope(session_factory):
+    """Task 9：``answer_scope`` 是必填参数（无默认值），调用方必须显式选择作用域，
+    避免业务路径误用全量。直接以关键字缺失方式调用应当抛 TypeError。
+    """
+    import inspect
+
+    from app.geo_monitoring.services.provider_brand_analysis import (
+        aggregate_all_observed_brand_rankings,
+    )
+
+    sig = inspect.signature(aggregate_all_observed_brand_rankings)
+    assert "answer_scope" in sig.parameters
+    param = sig.parameters["answer_scope"]
+    # 必填：没有默认值
+    assert param.default is inspect.Parameter.empty
+    assert param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _seed_molizhishu_partial_missing_snapshot_run(session_factory) -> dict[str, Any]:
+    """Task 9 review fix fixture：同一 Run 内 *部分* QueryTask 缺少 contains_brand 快照。
+
+    - task_ok / answer_ok：``request_json={"contains_brand": False}``，目标品牌 rank=1；
+    - task_missing_a / answer_missing_a：``request_json=None``（null json），目标品牌 rank=1；
+    - task_missing_b / answer_missing_b：``request_json={"other": "x"}``（缺 contains_brand 键），
+      目标品牌 rank=1。
+
+    三条都是 valid answer（task success + 非空文本）且都写入排名行。用于断言：
+    - ORGANIC_BRAND 路径：缺失快照预检应抛 BusinessException（code=422，提示历史修复），
+      而非静默把 2 条缺快照样本排除出分母；
+    - ALL_VALID 路径：不预检（Provider 原始诊断榜应容忍缺失快照），三条样本全部保留。
+    """
+    from datetime import datetime, timezone
+
+    from app.geo_monitoring.models import AIPlatform
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="部分缺失快照", status="active")
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id, brand_name="目标品牌", brand_type="target", status="active"
+        )
+        db.add(target)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt_ok = Prompt(
+            prompt_set_id=prompt_set.id, prompt_code="q_ok", prompt_text="自然问题？"
+        )
+        prompt_miss_a = Prompt(
+            prompt_set_id=prompt_set.id, prompt_code="q_ma", prompt_text="问题A？"
+        )
+        prompt_miss_b = Prompt(
+            prompt_set_id=prompt_set.id, prompt_code="q_mb", prompt_text="问题B？"
+        )
+        db.add_all([prompt_ok, prompt_miss_a, prompt_miss_b])
+        db.flush()
+        if (
+            db.execute(
+                select(AIPlatform).where(AIPlatform.platform_code == "molizhishu_doubao_web")
+            ).scalar_one_or_none()
+            is None
+        ):
+            db.add(
+                AIPlatform(
+                    platform_code="molizhishu_doubao_web",
+                    platform_name="豆包",
+                    model_name="molizhishu:doubao",
+                    adapter_type="molizhishu",
+                    extra_config={"molizhishu_platform": "doubao"},
+                    enabled=True,
+                )
+            )
+        run = MonitorRun(
+            run_no="RUN-PBR-MISS-SNAP",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="molizhishu",
+            platform_codes=["molizhishu_doubao_web"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=3,
+            expected_query_count=3,
+            succeeded_tasks=3,
+            valid_answer_count=3,
+        )
+        db.add(run)
+        db.flush()
+        now = datetime.now(timezone.utc)
+
+        def _add_task_answer(prompt, idem_key, request_json, *, run_id=run.id):
+            task = QueryTask(
+                run_id=run_id,
+                prompt_id=prompt.id,
+                platform_code="molizhishu_doubao_web",
+                idempotency_key=idem_key,
+                status="success",
+                request_json=request_json,
+            )
+            db.add(task)
+            db.flush()
+            answer = Answer(
+                task_id=task.id,
+                platform_code="molizhishu_doubao_web",
+                prompt_id=prompt.id,
+                raw_text=f"回答 {idem_key}",
+                normalized_text=f"回答 {idem_key}",
+                collected_at=now,
+            )
+            db.add(answer)
+            db.flush()
+            db.add(
+                AnswerProviderBrandRanking(
+                    answer_id=answer.id,
+                    provider_name="molizhishu",
+                    brand_id=target.id,
+                    provider_brand_name="目标品牌",
+                    normalized_brand_name="目标品牌",
+                    is_target=True,
+                    in_all_rankings=True,
+                    in_competitor_rankings=False,
+                    all_rank=1,
+                    effective_rank=1,
+                    effective_rank_source="all_rankings",
+                )
+            )
+
+        # 1) 有效快照：contains_brand=False
+        _add_task_answer(prompt_ok, "RUN-PBR-MISS-SNAP-OK", {"contains_brand": False})
+        # 2) 缺失快照：request_json=None（null json）
+        _add_task_answer(prompt_miss_a, "RUN-PBR-MISS-SNAP-MA", None)
+        # 3) 缺失快照：request_json 缺 contains_brand 键
+        _add_task_answer(prompt_miss_b, "RUN-PBR-MISS-SNAP-MB", {"other": "x"})
+        db.commit()
+        return {
+            "project_id": project.id,
+            "run_id": run.id,
+            "target_brand_id": target.id,
+        }
+
+
+def test_aggregate_all_observed_brand_rankings_organic_raises_on_partial_missing_snapshot(
+    session_factory,
+):
+    """Task 9 review fix：``ORGANIC_BRAND`` 作用域下，若 Run 内 *部分* QueryTask 缺少
+    ``contains_brand`` 快照，``aggregate_all_observed_brand_rankings`` 必须抛
+    ``BusinessException``（code=422），而非静默把缺快照样本排除出分母。
+
+    场景：1 条有效快照（contains_brand=False）+ 2 条缺快照（request_json=None / 缺键），
+    均为 valid answer 且排到目标品牌 rank=1。
+
+    旧实现：SQL 过滤 ``.as_boolean() == False`` 把 2 条缺快照样本排除，denominator
+    从 3 缩到 1 但无信号；调用方无法察觉 2 条样本被静默丢弃。预检后应显式报错，
+    错误消息需提示 contains_brand / 历史修复（与 ``scopes.read_contains_brand_snapshot`` 同口径）。
+    """
+    import pytest
+
+    from app.core.exceptions import BusinessException
+    from app.geo_monitoring.analysis.scopes import ProviderAnswerScope
+    from app.geo_monitoring.services.provider_brand_analysis import (
+        aggregate_all_observed_brand_rankings,
+    )
+
+    seeded = _seed_molizhishu_partial_missing_snapshot_run(session_factory)
+    with session_factory() as db:
+        with pytest.raises(BusinessException) as exc:
+            aggregate_all_observed_brand_rankings(
+                db,
+                project_id=seeded["project_id"],
+                run_id=seeded["run_id"],
+                platform_codes=None,
+                start_at=None,
+                end_at=None,
+                answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
+            )
+    assert exc.value.code == 422
+    message = exc.value.message
+    # 消息需同时提示缺失字段与修复动作，便于运维定位
+    assert "contains_brand" in message
+    assert "历史修复" in message
+    # 计数应反映缺失快照的任务数（2 条）
+    assert "2" in message
+
+
+def test_aggregate_all_observed_brand_rankings_all_valid_tolerates_missing_snapshot(
+    session_factory,
+):
+    """Task 9 review fix：``ALL_VALID`` 作用域不触发缺失快照预检。
+
+    Provider 原始排名榜 / 诊断趋势的语义就是展示 provider 侧全部有效观测，
+    ``contains_brand`` 快照不影响是否计入；预检只在业务自然排名路径（ORGANIC_BRAND）
+    触发。同一 fixture（部分缺快照）下，ALL_VALID 必须正常返回，三条样本全部保留。
+
+    该断言锁定 ALL_VALID 路径的宽松语义，防止预检被误加到诊断路径上。
+    """
+    from app.geo_monitoring.analysis.scopes import ProviderAnswerScope
+    from app.geo_monitoring.services.provider_brand_analysis import (
+        aggregate_all_observed_brand_rankings,
+    )
+
+    seeded = _seed_molizhishu_partial_missing_snapshot_run(session_factory)
+    with session_factory() as db:
+        rows = aggregate_all_observed_brand_rankings(
+            db,
+            project_id=seeded["project_id"],
+            run_id=seeded["run_id"],
+            platform_codes=None,
+            start_at=None,
+            end_at=None,
+            answer_scope=ProviderAnswerScope.ALL_VALID,
+        )
+    # 不抛错；目标品牌仍被排到 3 次（三条 valid answer 全部保留）
+    target_rows = [r for r in rows if r.brand_id == seeded["target_brand_id"]]
+    assert len(target_rows) == 1
+    assert target_rows[0].rank_observation_count == 3
+
 
 
 # ---------------------------------------------------------------------------
@@ -1671,4 +2179,3 @@ def test_provider_brand_ranking_trends_empty_window_with_anchor_returns_empty_se
     ).json()["data"]
     assert trends["series"] == []
     assert trends["data_scope"]["run_ids"] == []
-

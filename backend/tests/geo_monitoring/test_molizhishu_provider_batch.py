@@ -498,6 +498,7 @@ def _seed_large_molizhishu_run(
                     idempotency_key=sha256(key_source.encode("utf-8")).hexdigest(),
                     status="pending",
                     request_json={
+                        "contains_brand": False,  # Task 5：严格快照
                         "prompt_text": prompt.prompt_text,
                         "prompt_code": prompt.prompt_code,
                     },
@@ -574,7 +575,10 @@ def test_build_batch_items_uses_molizhishu_mapping_from_database(db):
             platform_code="molizhishu_custom_web",
             idempotency_key="dynamic-platform-task",
             status="pending",
-            request_json={"prompt_text": prompt.prompt_text},
+            request_json={
+                "contains_brand": False,  # Task 5：严格快照
+                "prompt_text": prompt.prompt_text,
+            },
         )
     )
     db.commit()
@@ -1057,6 +1061,7 @@ def _seed_molizhishu_run_without_batches(
                     idempotency_key=sha256(key_source.encode("utf-8")).hexdigest(),
                     status="pending",
                     request_json={
+                        "contains_brand": False,  # Task 5：严格快照
                         "prompt_text": prompt.prompt_text,
                         "prompt_code": prompt.prompt_code,
                     },
@@ -1212,6 +1217,7 @@ def _seed_historical_molizhishu_run_without_batches(
         provider_task_id="task-hist-success",
         provider_subtask_id="sub-hist-success",
         request_json={
+            "contains_brand": False,  # Task 5：严格快照
             "prompt_text": prompts[0].prompt_text,
             "molizhishu_task_id": "task-hist-success",
             "molizhishu_subtask_id": "sub-hist-success",
@@ -1226,6 +1232,7 @@ def _seed_historical_molizhishu_run_without_batches(
         error_code="invalid_request",
         error_message="provider timeout",
         request_json={
+            "contains_brand": False,  # Task 5：严格快照
             "prompt_text": prompts[1].prompt_text,
             "molizhishu_task_id": "task-hist-failed",
             "molizhishu_subtask_id": "sub-hist-failed",

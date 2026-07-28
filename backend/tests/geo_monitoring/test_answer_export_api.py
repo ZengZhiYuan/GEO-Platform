@@ -106,6 +106,7 @@ def test_answer_detail_includes_prompt_and_metadata(client, session_factory):
             platform_code="qwen",
             idempotency_key="detail-task",
             status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -199,6 +200,7 @@ def test_answer_detail_exposes_full_reasoning_from_dedicated_table(
             platform_code="qwen",
             idempotency_key="reasoning-task",
             status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -290,6 +292,7 @@ def test_conversation_questions_export_csv(client, conversation_run):
         "问题文本",
         "问题类型",
         "对话时间",
+        "是否包含品牌",
         "有效答案数",
         "可见度",
         "提及次数",
@@ -310,12 +313,14 @@ def test_conversation_questions_export_csv(client, conversation_run):
     assert "杭州" in rows[1][0]
     assert rows[1][1] == "品类探索"
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", rows[1][2])
-    assert rows[1][4] == "100.0%"
-    assert rows[1][5] == "2"
+    # Task 7：fixture 自然问题（contains_brand=False）→ 否
+    assert rows[1][3] == "否"
+    assert rows[1][5] == "100.0%"
     assert rows[1][6] == "2"
-    assert rows[1][15] == "2"
-    assert rows[1][16] == "0"
+    assert rows[1][7] == "2"
+    assert rows[1][16] == "2"
     assert rows[1][17] == "0"
+    assert rows[1][18] == "0"
 
 
 def test_conversation_questions_export_xlsx(client, conversation_run):
@@ -341,16 +346,101 @@ def test_conversation_questions_export_xlsx(client, conversation_run):
     wb = load_workbook(BytesIO(response.content))
     ws = wb.active
     assert ws["A1"].value == "问题文本"
-    assert ws["G1"].value == "品牌提及总次数"
+    # Task 7：插入“是否包含品牌”列后，品牌提及总次数从 G 列移到 H 列
+    assert ws["H1"].value == "品牌提及总次数"
+    assert ws["D1"].value == "是否包含品牌"
     assert ws["A1"].fill.fgColor.rgb in {"00D9D9D9", "D9D9D9"}
     assert ws["A1"].font.bold is True
     assert ws.freeze_panes == "A2"
     assert "杭州" in str(ws["A2"].value)
     assert ws["B2"].value == "品类探索"
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", str(ws["C2"].value))
-    assert ws["E2"].value == "100.0%"
+    # 是否包含品牌 = 否（自然问题）
+    assert ws["D2"].value == "否"
+    assert ws["F2"].value == "100.0%"
     assert ws["A2"].alignment.horizontal == "left"
-    assert ws["E2"].alignment.horizontal == "right"
+    assert ws["F2"].alignment.horizontal == "right"
+
+
+# ---------------------------------------------------------------------------
+# Task 7：导出新增“是否包含品牌”列
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def brand_directed_conversation_run(client, session_factory, monkeypatch):
+    """复用品牌导向场景：一个品牌导向 Prompt + 一个自然 Prompt。"""
+    from tests.geo_monitoring.test_conversations_api import _seed_brand_directed_run
+    from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
+
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_brand_directed_run(db)
+    response = client.post(f"/api/geo-monitoring/runs/{seeded['run_id']}/analyze")
+    assert response.json()["code"] == 0
+    return seeded
+
+
+def test_conversation_questions_export_csv_contains_brand_column(
+    client, brand_directed_conversation_run
+):
+    """CSV 新增“是否包含品牌”列：品牌导向行为“是”，自然行为“否”。"""
+    project_id = brand_directed_conversation_run["project_id"]
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/export",
+    )
+    assert response.status_code == 200
+    rows = _decode_csv(response.content)
+    headers = rows[0]
+    # 列在第 4 位（索引 3），位于“对话时间”之后、“有效答案数”之前
+    assert headers[3] == "是否包含品牌"
+    assert headers[4] == "有效答案数"
+
+    # 构造 prompt_text -> row 映射
+    rows_by_text = {row[0]: row for row in rows[1:]}
+
+    brand_row = rows_by_text["目标品牌最新推出的产品怎么样？"]
+    organic_row = rows_by_text["文旅行业有哪些品牌？"]
+
+    # 品牌导向：是否包含品牌=是，自然指标单元格为空
+    assert brand_row[3] == "是"
+    assert brand_row[headers.index("可见度")] == ""
+    assert brand_row[headers.index("平均排名")] in ("", "None", None)
+    assert brand_row[headers.index("Top1率")] == ""
+    assert brand_row[headers.index("Top3率")] == ""
+    assert brand_row[headers.index("Top10率")] == ""
+    assert brand_row[headers.index("SOV")] == ""
+    # 有效答案数与情感列保留
+    assert brand_row[headers.index("有效答案数")] == "2"
+    assert brand_row[headers.index("正向提及答案数")] == "2"
+
+    # 自然问题：是否包含品牌=否，可见度有值
+    assert organic_row[3] == "否"
+    assert organic_row[headers.index("可见度")] == "100.0%"
+
+
+def test_conversation_questions_export_xlsx_contains_brand_column(
+    client, brand_directed_conversation_run
+):
+    """XLSX 同步新增列，列样式与表头一致。"""
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    project_id = brand_directed_conversation_run["project_id"]
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/export",
+        params={"format": "xlsx"},
+    )
+    assert response.status_code == 200
+    wb = load_workbook(BytesIO(response.content))
+    ws = wb.active
+    # D 列即第 4 列，存放“是否包含品牌”
+    assert ws["D1"].value == "是否包含品牌"
+    # 表头居中
+    assert ws["D1"].alignment.horizontal == "center"
+    # 数据单元格左对齐（"是否包含品牌" 在 _LEFT_ALIGN_HEADERS 中）
+    assert ws["D2"].alignment.horizontal == "left"
 
 
 @pytest.fixture
@@ -390,6 +480,7 @@ def test_export_conversation_questions_fetches_all_pages(monkeypatch):
                         "prompt_text": "问题1",
                         "prompt_type": "generic",
                         "run_id": 9,
+                        "contains_brand": False,
                         "valid_answer_count": 1,
                         "visibility_rate": "1.0000",
                         "mention_count": 1,
@@ -409,6 +500,7 @@ def test_export_conversation_questions_fetches_all_pages(monkeypatch):
                         "prompt_text": "问题2",
                         "prompt_type": "generic",
                         "run_id": 9,
+                        "contains_brand": False,
                         "valid_answer_count": 1,
                         "visibility_rate": "1.0000",
                         "mention_count": 1,
@@ -433,6 +525,7 @@ def test_export_conversation_questions_fetches_all_pages(monkeypatch):
                     "prompt_text": "问题3",
                     "prompt_type": "generic",
                     "run_id": 9,
+                    "contains_brand": False,
                     "valid_answer_count": 1,
                     "visibility_rate": "1.0000",
                     "mention_count": 1,

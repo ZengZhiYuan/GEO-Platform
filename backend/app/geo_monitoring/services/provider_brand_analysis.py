@@ -38,6 +38,7 @@ from app.geo_monitoring.analysis.provider_rankings import (
     RANK_SOURCE_MOLIZHISHU,
     normalize_provider_brand_name,
 )
+from app.geo_monitoring.analysis.scopes import ProviderAnswerScope
 from app.geo_monitoring.models import (
     Answer,
     AnswerProviderBrandRanking,
@@ -132,6 +133,7 @@ def _valid_answer_scope_conditions(
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
+    answer_scope: ProviderAnswerScope,
 ) -> list[Any]:
     """有效回答作用域条件（仅 Answer + QueryTask，不含排名表）。
 
@@ -146,6 +148,19 @@ def _valid_answer_scope_conditions(
 
     用于 ``_count_valid_answers`` 分母统计，并被 ``_base_conditions`` 复用到直方图查询，
     保证 observation_count 也只在有效回答上统计。
+
+    ``answer_scope`` 为必填（无默认值），调用方必须显式选择：
+
+    - ``ProviderAnswerScope.ALL_VALID``：Provider 原始排名语义——全部有效回答；
+    - ``ProviderAnswerScope.ORGANIC_BRAND``：业务综合排名语义——在 ``contains_brand``
+      快照上追加 ``request_json["contains_brand"].as_boolean() == False`` 过滤，
+      排除品牌导向问题，仅保留自然样本池。
+
+    SQLAlchemy JSON 类型 ``[key].as_boolean()`` 在 Postgres(JSONB) / SQLite(JSON)
+    双方言下均能编译（PG: ``CAST((data ->> key) AS BOOLEAN)``；
+    SQLite: ``JSON_EXTRACT(data, '$.key') = 0``）。缺失字段在两种方言下都解析为
+    NULL，``NULL == False`` 比较结果为 false，即等价于“必须存在且 == false”。
+    与 Task 6 ``calculation_version`` 路径取值的 ``.as_integer()`` 是同一兼容方案。
     """
     resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
     conditions: list[Any] = [
@@ -164,6 +179,13 @@ def _valid_answer_scope_conditions(
         conditions.append(Answer.collected_at >= start_at)
     if end_at is not None:
         conditions.append(Answer.collected_at <= end_at)
+    if answer_scope is ProviderAnswerScope.ORGANIC_BRAND:
+        # 自然样本池：排除品牌导向问题（contains_brand == False）。
+        # ``as_boolean()`` 兼容 SQLite(JSON) / Postgres(JSONB)；缺失字段为 NULL，
+        # NULL == False 在两种方言下都为 false，即“必须存在且 == False”。
+        conditions.append(
+            QueryTask.request_json["contains_brand"].as_boolean() == False  # noqa: E712
+        )
     return conditions
 
 
@@ -174,12 +196,15 @@ def _base_conditions(
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
+    answer_scope: ProviderAnswerScope,
 ) -> list[Any]:
     """运行 / 平台 / 时间基础过滤（不含品牌过滤，用于直方图聚合）。
 
-    在 ``_valid_answer_scope_conditions``（task success + 文本非空 + 平台/时间）
-    之上追加排名表 ``is_deleted`` 过滤；直方图查询本身通过 ``_ranking_joins`` 关联
-    Answer+QueryTask，故 validity 条件被同步应用到 observation_count。
+    在 ``_valid_answer_scope_conditions``（task success + 文本非空 + 平台/时间 +
+    ``answer_scope`` 样本池口径）之上追加排名表 ``is_deleted`` 过滤；直方图查询本身通过
+    ``_ranking_joins`` 关联 Answer+QueryTask，故 validity 条件被同步应用到
+    observation_count。``answer_scope`` 透传给 ``_valid_answer_scope_conditions``，
+    保证 denominator 与 histogram 共用同一作用域。
     """
     return [
         *_valid_answer_scope_conditions(
@@ -188,6 +213,7 @@ def _base_conditions(
             platform_codes=platform_codes,
             start_at=start_at,
             end_at=end_at,
+            answer_scope=answer_scope,
         ),
         AnswerProviderBrandRanking.is_deleted.is_(False),
     ]
@@ -207,7 +233,7 @@ def _quantized_average(rank_sum: int, ranked_count: int) -> Decimal | None:
     )
 
 
-def _count_valid_answers(
+def _count_query_tasks_missing_brand_snapshot(
     db: Session,
     *,
     run_id: int | None = None,
@@ -216,11 +242,79 @@ def _count_valid_answers(
     start_at: datetime | None,
     end_at: datetime | None,
 ) -> int:
+    """统计作用域内 *缺少有效 contains_brand 快照* 的 QueryTask 数（Task 9 review fix）。
+
+    用于 ``ORGANIC_BRAND`` 业务综合排名路径的前置预检：当部分任务的
+    ``request_json.contains_brand`` 快照缺失或不是严格 bool 时，SQL 过滤
+    ``.as_boolean() == False`` 会把这些样本 *静默* 排除出自然样本池，
+    导致 denominator 缩小但调用方无感。本预检在 SQL 过滤之前显式报错，
+    要求先执行历史修复（见 ``scopes.read_contains_brand_snapshot`` 同口径）。
+
+    作用域口径：与 ``_valid_answer_scope_conditions`` 同 run_id / platform_codes /
+    start_at / end_at 过滤，但 **不含 Answer 有效性过滤**（task success + 文本非空）。
+    平台 / 时间过滤在 Answer 侧，故通过 ``QueryTask → Answer`` join 复用；
+    按 ``QueryTask.id`` 去重，避免一个 task 在多个 answer 下被重复计数（平台/时间
+    过滤可能让同一 task 的部分 answer 命中过滤区间，但缺失快照的判定属于 task 本身，
+    应只计一次）。
+
+    "缺少有效快照" 的定义（与 ``scopes.read_contains_brand_snapshot`` 严格校验一致）：
+    - ``request_json`` IS NULL，或
+    - ``request_json["contains_brand"]`` IS NULL（缺失键 / null json / 显式 null 值），或
+    - ``request_json["contains_brand"].as_boolean()`` NOT IN (True, False)
+      （非严格 bool：字符串 / 整数等脏数据，避免 ``"true"`` / ``1`` 之类被 ``bool()``
+      宽松归一化导致的口径漂移）。
+
+    SQLAlchemy JSON ``[key].as_boolean()`` 在 SQLite 渲染为
+    ``JSON_EXTRACT(data, '$.key')``（PG: ``CAST((data ->> key) AS BOOLEAN)``），
+    缺失键 / null json / null 值均解析为 SQL NULL；``NOT IN (1, 0)`` 兜底非 bool 脏数据。
+    """
+    resolved_run_ids = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
+    missing = (
+        select(QueryTask.id)
+        .join(Answer, Answer.task_id == QueryTask.id)
+        .where(
+            QueryTask.run_id.in_(resolved_run_ids),
+            QueryTask.is_deleted.is_(False),
+            Answer.is_deleted.is_(False),
+        )
+        .distinct()
+    )
+    if platform_codes:
+        missing = missing.where(Answer.platform_code.in_(platform_codes))
+    if start_at is not None:
+        missing = missing.where(Answer.collected_at >= start_at)
+    if end_at is not None:
+        missing = missing.where(Answer.collected_at <= end_at)
+    missing = missing.where(
+        or_(
+            QueryTask.request_json.is_(None),
+            QueryTask.request_json["contains_brand"].as_boolean().is_(None),
+            QueryTask.request_json["contains_brand"]
+            .as_boolean()
+            .notin_([True, False]),
+        )
+    )
+    return int(
+        db.scalar(select(func.count()).select_from(missing.subquery())) or 0
+    )
+
+
+def _count_valid_answers(
+    db: Session,
+    *,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
+    platform_codes: list[str] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    answer_scope: ProviderAnswerScope,
+) -> int:
     """有效回答分母 N：与 ``is_valid_answer`` 同口径，在 Answer+QueryTask 上独立统计。
 
     不关联 ``AnswerProviderBrandRanking``，避免分母退化为「有排名行的回答数」。
     task_status==success + 文本非空 + 平台/时间过滤由 ``_valid_answer_scope_conditions``
-    提供。
+    提供，``answer_scope`` 同步透传，保证分母与直方图使用同一样本池口径
+    （Task 9：业务综合排名仅在自然样本池上算分母）。
     """
     return (
         db.scalar(
@@ -233,6 +327,7 @@ def _count_valid_answers(
                     platform_codes=platform_codes,
                     start_at=start_at,
                     end_at=end_at,
+                    answer_scope=answer_scope,
                 )
             )
         )
@@ -417,6 +512,7 @@ def aggregate_all_observed_brand_rankings(
     platform_codes: list[str] | None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    answer_scope: ProviderAnswerScope,
     decay_factor: Decimal | None = None,
 ) -> list[ComprehensiveBrandRank]:
     """两类去重直方图聚合全部 Provider 品牌，返回排序后的 ComprehensiveBrandRank 列表。
@@ -430,6 +526,15 @@ def aggregate_all_observed_brand_rankings(
     - ``decay_factor`` 不显式传入时继续使用当前 ``settings.RANK_COMPETITIVENESS_DECAY_FACTOR``，
       保持实时分析与历史回填口径不变；多平台历史趋势重算历史 Run 时由调用方从该 Run
       整体快照 ``metric_json.decay_factor`` 显式传入，避免历史结果随当前配置漂移。
+    - ``answer_scope`` 为必填（Task 9）：业务综合排名调用方传 ``ORGANIC_BRAND``，
+      Provider 原始排名榜调用方传 ``ALL_VALID``。SQL 过滤在 ``_base_conditions`` /
+      ``_count_valid_answers`` 内部统一注入，denominator 与直方图共用同一作用域。
+    - **缺失快照预检（Task 9 review fix）**：仅在 ``ORGANIC_BRAND`` 作用域下，
+      在 SQL 过滤之前调用 ``_count_query_tasks_missing_brand_snapshot``。若存在缺失
+      ``request_json.contains_brand`` 快照（或非严格 bool）的任务，抛 ``BusinessException``
+      （code=422）要求先执行历史修复——避免 SQL 过滤把这些样本 *静默* 排除导致
+      denominator 缩小而无信号。``ALL_VALID`` 路径不预检（Provider 原始诊断榜应容忍
+      缺失快照，保持诊断语义）。
     - ``run_ids`` 期间路径与单 ``run_id`` wrapper 并存；多 Run 时仍可附带 Answer 时间过滤。
     """
     resolved_run_ids = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
@@ -440,11 +545,30 @@ def aggregate_all_observed_brand_rankings(
         if decay_factor is not None
         else settings.RANK_COMPETITIVENESS_DECAY_FACTOR
     )
+    if answer_scope is ProviderAnswerScope.ORGANIC_BRAND:
+        # 缺失快照预检：SQL 过滤会静默排除缺快照样本，这里在过滤前显式报错，
+        # 要求先历史修复。仅 ORGANIC_BRAND（业务路径）触发；ALL_VALID 不预检。
+        missing_count = _count_query_tasks_missing_brand_snapshot(
+            db,
+            run_ids=resolved_run_ids,
+            platform_codes=platform_codes,
+            start_at=start_at,
+            end_at=end_at,
+        )
+        if missing_count > 0:
+            raise BusinessException(
+                code=422,
+                message=(
+                    f"Run {run_id} 存在 {missing_count} 个 QueryTask 缺少 contains_brand "
+                    "快照，需先执行历史修复再计算业务自然排名"
+                ),
+            )
     base = _base_conditions(
         run_ids=resolved_run_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
+        answer_scope=answer_scope,
     )
     valid_answer_count = _count_valid_answers(
         db,
@@ -452,6 +576,7 @@ def aggregate_all_observed_brand_rankings(
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
+        answer_scope=answer_scope,
     )
     configured_brands = _load_configured_brand_profiles(db, project_id=project_id)
     configured_hists, observed_keys = _query_configured_brand_histogram(
@@ -571,6 +696,9 @@ def aggregate_provider_brand_rankings(
 
     复用 aggregate_all_observed_brand_rankings 的全局结果，按 brand_key/keyword 过滤后
     按 plan §Task 2 Step 5 字段映射序列化。TopN 比率以 rank_denominator 为分母。
+
+    Task 9：Provider 原始排名榜语义就是展示 provider 侧全部有效观测，
+    ``contains_brand`` 快照不影响是否计入，故显式传 ``ALL_VALID``。
     ``run_ids`` 期间路径与单 ``run_id`` wrapper 并存。
     """
     resolved_run_ids = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
@@ -584,6 +712,7 @@ def aggregate_provider_brand_rankings(
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
+        answer_scope=ProviderAnswerScope.ALL_VALID,
     )
 
     normalized_key = normalize_provider_brand_name(brand_key) if brand_key else None
@@ -597,6 +726,7 @@ def aggregate_provider_brand_rankings(
             platform_codes=platform_codes,
             start_at=start_at,
             end_at=end_at,
+            answer_scope=ProviderAnswerScope.ALL_VALID,
         )
         alias_index = _configured_brand_alias_index(db, base_conditions=alias_base)
 

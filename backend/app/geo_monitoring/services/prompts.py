@@ -3,12 +3,14 @@
 from datetime import datetime
 from hashlib import sha256
 
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
-from app.geo_monitoring.models import Prompt, PromptSet
+from app.geo_monitoring.models import Brand, BrandAlias, Prompt, PromptSet
+from app.geo_monitoring.repositories import brands as brand_repo
 from app.geo_monitoring.repositories import prompts as prompt_repo
 from app.geo_monitoring.schemas import (
     PromptCreate,
@@ -16,6 +18,7 @@ from app.geo_monitoring.schemas import (
     PromptSetUpdate,
     PromptUpdate,
 )
+from app.geo_monitoring.services.brand_matcher import match_brand_text
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
 
@@ -32,6 +35,50 @@ def _commit_unique(db: Session, *, code: int, message: str) -> None:
     except IntegrityError as exc:
         db.rollback()
         raise BusinessException(message=message, code=code) from exc
+
+
+# 按项目加载活动目标品牌（与 monitor_setup 等价的最小实现）
+def _get_target_brand(db: Session, project_id: int) -> Brand | None:
+    brand_id = brand_repo.find_target_brand_id(db, project_id)
+    if brand_id is None:
+        return None
+    return brand_repo.get_by_id(db, brand_id)
+
+
+# 重新加载目标品牌当前 enabled=true、is_deleted=false 的别名，供 contains_brand 匹配。
+# match_brand_text 信任调用方预过滤，因此此处必须显式过滤两层口径。
+def _load_enabled_aliases(db: Session, brand_id: int) -> tuple[BrandAlias, ...]:
+    return tuple(
+        db.execute(
+            select(BrandAlias)
+            .where(
+                BrandAlias.brand_id == brand_id,
+                BrandAlias.is_deleted.is_(False),
+                BrandAlias.enabled.is_(True),
+            )
+            .order_by(BrandAlias.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+
+# 基于 prompt_text 与目标品牌匹配上下文计算 contains_brand 服务端事实
+def _compute_contains_brand(
+    db: Session, *, project_id: int, prompt_text: str
+) -> bool:
+    target = _get_target_brand(db, project_id)
+    if target is None:
+        # 项目缺少活动目标品牌：Prompt 创建路径不强制要求目标品牌，
+        # contains_brand 视为 false（与"无目标品牌即不可命中"的判定语义一致，
+        # 但不抛业务异常、不阻断创建；监测设置保存路径另行在 brand 为空时抛 40028）。
+        return False
+    aliases = _load_enabled_aliases(db, target.id)
+    return match_brand_text(
+        prompt_text,
+        canonical_name=target.brand_name,
+        aliases=aliases,
+    ).matched
 
 
 # 按 ID 查询提示词集，不存在则抛业务异常
@@ -153,9 +200,15 @@ def create_prompt(
     ):
         raise BusinessException(message="提示词编码不能重复", code=40021)
     data = payload.model_dump()
+    # contains_brand 收口为后端只读分类：始终根据 prompt_text 与目标品牌匹配上下文计算，
+    # 客户端不再可写入（schema 已移除该字段）。
+    contains_brand = _compute_contains_brand(
+        db, project_id=prompt_set.project_id, prompt_text=data["prompt_text"]
+    )
     prompt = Prompt(
         prompt_set_id=prompt_set_id,
         **data,
+        contains_brand=contains_brand,
         content_hash=_content_hash(data["prompt_text"]),
     )
     prompt_repo.add_prompt(db, prompt)
@@ -174,6 +227,10 @@ def update_prompt(db: Session, prompt_id: int, payload: PromptUpdate) -> Prompt:
         setattr(prompt, field, value)
     if payload.prompt_text is not None:
         prompt.content_hash = _content_hash(payload.prompt_text)
+    # contains_brand 即使本次未修改 prompt_text 也以更新后的最终文本重新计算，保持服务端事实一致
+    prompt.contains_brand = _compute_contains_brand(
+        db, project_id=prompt_set.project_id, prompt_text=prompt.prompt_text
+    )
     _commit_unique(db, code=40021, message="提示词编码不能重复")
     db.refresh(prompt)
     return prompt

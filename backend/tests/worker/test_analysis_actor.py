@@ -195,6 +195,7 @@ def _seed_collection_run(session_factory) -> dict:
             idempotency_key="actor-task-1",
             status="queued",
             max_attempts=3,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.commit()

@@ -388,7 +388,6 @@ class PromptCreate(BaseModel):
     prompt_text: str
     prompt_type: str = Field(default="generic", max_length=50)
     scene_tag: str | None = Field(default=None, max_length=100)
-    contains_brand: bool = False
     core_keyword_id: int | None = Field(default=None, ge=1)
     enabled: bool = True
     sort_order: int = 0
@@ -411,7 +410,6 @@ class PromptUpdate(BaseModel):
     prompt_text: str | None = None
     prompt_type: str | None = Field(default=None, max_length=50)
     scene_tag: str | None = Field(default=None, max_length=100)
-    contains_brand: bool | None = None
     core_keyword_id: int | None = Field(default=None, ge=1)
     enabled: bool | None = None
     sort_order: int | None = None
@@ -1375,6 +1373,8 @@ class ConversationQuestionRead(BaseModel):
     prompt_text: str
     prompt_type: str
     run_id: int
+    # Task 7：来自 Run 的 QueryTask.request_json.contains_brand 严格快照
+    contains_brand: bool
     conversation_at: str | None = None
     valid_answer_count: int
     visibility_rate: str | None = None
@@ -1453,6 +1453,7 @@ class ConversationAnswerRead(BaseModel):
 class ConversationAnswersOut(BaseModel):
     run_id: int | None = None
     prompt_id: int
+    contains_brand: bool = False
     items: list[ConversationAnswerRead] = Field(default_factory=list)
     total: int
     page: int
@@ -1623,6 +1624,10 @@ class DashboardOverviewKpiRead(BaseModel):
     brand_top3_mention_rate: str | None = None
     brand_top10_mention_rate: str | None = None
     valid_answer_count: int | None = None
+    # Task 6：品牌可见度类指标的自然样本池计数与被排除的品牌导向样本计数，
+    # 与 valid_answer_count 共同满足 valid = brand_metric + excluded 不变式。
+    brand_metric_answer_count: int | None = None
+    excluded_brand_answer_count: int | None = None
     brand_mention_count: int | None = None
     average_rank: str | None = None
     rank_score: str | None = None
@@ -1699,4 +1704,3 @@ class ProjectDraftOut(BaseModel):
     monitor_setup: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     updated_at: datetime
-

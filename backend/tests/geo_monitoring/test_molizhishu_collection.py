@@ -200,6 +200,7 @@ def _seed_molizhishu_run(
             idempotency_key=f"mz-{run.id}-{prompt.id}",
             status="queued",
             max_attempts=3,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()

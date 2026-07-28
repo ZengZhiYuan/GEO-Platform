@@ -234,12 +234,25 @@ def compute_recommendation_rate(
 
 # 汇总单平台全部确定性指标为 PlatformMetricsOutput
 def compute_target_extended_metrics(
-    answers: list[AnswerInput],
+    brand_answers: list[AnswerInput],
     *,
+    sentiment_answers: list[AnswerInput],
     target_brand_id: int,
     brand_ids: tuple[int, ...],
     decay_factor: Decimal,
 ) -> dict[str, Any]:
+    """计算目标品牌的扩展指标。
+
+    Task 4 起拆分两个样本池入参：
+
+    - ``brand_answers``：自然样本池（organic_brand），用于排名/SOV/提及次数/Top10
+      等品牌可见度类指标。空池时各 helper 自然返回 null（不回退到全量池）。
+    - ``sentiment_answers``：全量有效池（all_valid），用于平台独立展示的
+      positive/neutral/negative 情感率，避免综合分与平台情感混入不同样本池。
+
+    品牌综合分（compute_brand_metrics_rows）内部的情感组件由调用方传入
+    organic_brand 自动使用同一池，无需在此重复传递。
+    """
     from app.geo_monitoring.analysis.brands import (
         compute_average_mention_rank,
         compute_brand_mention_count,
@@ -248,20 +261,20 @@ def compute_target_extended_metrics(
         compute_share_of_voice,
     )
 
-    sentiment_rates = compute_sentiment_rates(answers, target_brand_id)
-    sov_by_brand = compute_share_of_voice(answers, brand_ids=brand_ids)
+    sentiment_rates = compute_sentiment_rates(sentiment_answers, target_brand_id)
+    sov_by_brand = compute_share_of_voice(brand_answers, brand_ids=brand_ids)
     return {
-        "average_mention_rank": compute_average_mention_rank(answers, target_brand_id),
+        "average_mention_rank": compute_average_mention_rank(brand_answers, target_brand_id),
         "rank_competitiveness": compute_rank_competitiveness(
-            answers, target_brand_id, decay_factor=decay_factor
+            brand_answers, target_brand_id, decay_factor=decay_factor
         ),
         "share_of_voice": sov_by_brand.get(target_brand_id),
         "brand_mention_total_count": compute_brand_mention_count(
-            answers,
+            brand_answers,
             target_brand_id,
         ),
         "brand_top10_mention_rate": compute_brand_rank_rate(
-            answers,
+            brand_answers,
             target_brand_id=target_brand_id,
             max_rank=10,
         ),
@@ -304,87 +317,111 @@ def compute_platform_metrics(
         compute_prompt_competitiveness_rows,
         compute_top_competitors,
     )
+    from app.geo_monitoring.analysis.scopes import filter_organic_brand_answers
     from app.geo_monitoring.analysis.sources import (
         compute_source_coverage,
         compute_source_stats,
     )
 
     scoped = [answer for answer in answers if answer.platform_code == platform_code]
-    valid_answers = filter_valid_answers(scoped)
-    # 逐项计算平台级核心指标
+    # Task 4：显式建立两个样本池，禁止各子函数内部零散判断 contains_brand。
+    # all_valid：全量有效回答，用于引用/来源/推荐/平台独立情感率。
+    # organic_brand：自然样本池（contains_brand is False），用于一切品牌可见度类指标。
+    all_valid = filter_valid_answers(scoped)
+    organic_brand = filter_organic_brand_answers(scoped)
+
+    # 品牌可见度、Top1/3/10 只接收 organic_brand（自然池）
     brand_visibility = compute_brand_visibility(
-        scoped,
+        organic_brand,
         target_brand_id=target_brand_id,
     )
     brand_top1_mention_rate = compute_brand_rank_rate(
-        scoped,
+        organic_brand,
         target_brand_id=target_brand_id,
         max_rank=1,
     )
     brand_top3_mention_rate = compute_brand_rank_rate(
-        scoped,
+        organic_brand,
         target_brand_id=target_brand_id,
         max_rank=3,
     )
     brand_top10_mention_rate = compute_brand_rank_rate(
-        scoped,
+        organic_brand,
         target_brand_id=target_brand_id,
         max_rank=10,
     )
-    citation_rate = compute_citation_rate(scoped)
+    # 引用率、信源覆盖、来源统计、推荐意向只接收 all_valid（全量池）
+    citation_rate = compute_citation_rate(all_valid)
     recommendation = compute_recommendation_rate(
-        scoped,
+        all_valid,
         target_brand_id=target_brand_id,
         target_brand_name=target_brand_name,
         target_aliases=target_aliases,
     )
     source_coverage = compute_source_coverage(
-        scoped,
+        all_valid,
         official_domain=official_domain or "",
     )
+    # 竞品可见度与目标可见度必须使用同一池（organic_brand），否则差距会因分母不同而失真。
+    # 无竞品时回退 RateMetric 的分母也用 organic_brand 口径，保持一致。
     competitor_visibility = (
-        compute_brand_visibility_for_brand(scoped, competitor_brand_ids[0])
+        compute_brand_visibility_for_brand(organic_brand, competitor_brand_ids[0])
         if competitor_brand_ids
-        else RateMetric(0, len(valid_answers), compute_rate(0, len(valid_answers)))
+        else RateMetric(0, len(organic_brand), compute_rate(0, len(organic_brand)))
     )
     competitor_advantage_gap = compute_competitor_advantage_gap(
         brand_visibility.rate,
         competitor_visibility.rate,
     )
     names = brand_names or {}
-    top_competitors = tuple(
-        compute_top_competitors(
-            scoped,
-            competitor_brand_ids=competitor_brand_ids,
-            brand_names=names,
+    # 自然样本池为空时，品牌榜单类指标必须返回空，避免生成误导性的零分榜
+    # （compute_top_competitors / compute_brand_metrics_rows 即使输入空也会按 brand_id
+    # 枚举出零分行，违背“空池不可回退到全量池”的口径）。
+    if organic_brand:
+        top_competitors = tuple(
+            compute_top_competitors(
+                organic_brand,
+                competitor_brand_ids=competitor_brand_ids,
+                brand_names=names,
+            )
         )
-    )
-    source_stats = tuple(compute_source_stats(scoped, platform_code=platform_code))
-    prompt_rows = tuple(
-        compute_prompt_competitiveness_rows(
-            scoped,
-            target_brand_id=target_brand_id,
-            competitor_brand_ids=competitor_brand_ids,
+        prompt_rows = tuple(
+            compute_prompt_competitiveness_rows(
+                organic_brand,
+                target_brand_id=target_brand_id,
+                competitor_brand_ids=competitor_brand_ids,
+            )
         )
-    )
-    brand_metrics: tuple = ()
-    if brands:
-        brand_metrics = tuple(
-            compute_brand_metrics_rows(scoped, brands=brands, decay_factor=decay_factor)
-        )
+        brand_metrics: tuple = ()
+        if brands:
+            brand_metrics = tuple(
+                compute_brand_metrics_rows(
+                    organic_brand, brands=brands, decay_factor=decay_factor
+                )
+            )
+    else:
+        top_competitors = ()
+        prompt_rows = ()
+        brand_metrics = ()
+    # 来源统计属于全量池口径（反映整体引用分布）
+    source_stats = tuple(compute_source_stats(all_valid, platform_code=platform_code))
+    # SOV 种子品牌 ID 从 organic_brand 收集（SOV 属于品牌可见度类指标）
     brand_ids = _collect_brand_ids(
-        scoped,
+        organic_brand,
         seed_ids=(target_brand_id, *competitor_brand_ids),
     )
     extended = compute_target_extended_metrics(
-        scoped,
+        organic_brand,
+        sentiment_answers=all_valid,
         target_brand_id=target_brand_id,
         brand_ids=brand_ids,
         decay_factor=decay_factor,
     )
     return PlatformMetricsOutput(
         platform_code=platform_code,
-        valid_answer_count=len(valid_answers),
+        valid_answer_count=len(all_valid),
+        brand_metric_answer_count=len(organic_brand),
+        excluded_brand_answer_count=len(all_valid) - len(organic_brand),
         brand_visibility=brand_visibility,
         brand_top1_mention_rate=brand_top1_mention_rate,
         brand_top3_mention_rate=brand_top3_mention_rate,

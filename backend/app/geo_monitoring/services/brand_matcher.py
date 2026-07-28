@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,12 +23,77 @@ class BrandMatchResult:
     context_json: dict
 
 
+@dataclass(frozen=True)
+class BrandTextMatch:
+    """单品牌文本匹配内核结果。
+
+    供 Answer 层 ``match_brands_in_text`` 与 Prompt 层 ``contains_brand`` 共享，
+    避免出现两套独立的子串匹配规则。
+    """
+
+    matched: bool
+    matched_terms: tuple[str, ...]
+    # 所有原始命中区间，用于保持 first_position 既有语义
+    spans: tuple[tuple[int, int], ...]
+    # 同品牌重叠区间去重结果，用于 mention_count
+    deduped_spans: tuple[tuple[int, int], ...]
+
+
 def normalize_answer_text(text: str) -> str:
     """将平台回答标准化为可用于规则分析的纯文本。"""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     normalized = re.sub(r"[ \t]+", " ", normalized)
     normalized = re.sub(r"\n{3,}", "\n\n", normalized)
     return normalized.strip()
+
+
+def normalize_brand_match_text(text: str) -> str:
+    """公共品牌匹配内核使用的文本归一化。
+
+    相比 ``normalize_answer_text`` 增加了 NFKC 与 casefold，让全角字母（如
+    ``ＳＯＮＧＣＩＴＹ``）与半角小写（``songcity``）能互相命中。归一化顺序固定：
+    NFKC → casefold → 回车换行收敛 → 连续水平空白收敛 → 多余空行收敛 → 去首尾空白。
+    """
+    normalized = unicodedata.normalize("NFKC", text or "").casefold()
+    normalized = normalized.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = re.sub(r"[ \t]+", " ", normalized)
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+    return normalized.strip()
+
+
+def match_brand_text(
+    text: str,
+    *,
+    canonical_name: str,
+    aliases: tuple[BrandAlias, ...] = (),
+) -> BrandTextMatch:
+    """单品牌文本匹配内核。
+
+    将标准品牌名与各别名统一为 ``_MatchPattern`` 后，复用 ``_find_matches`` 与
+    ``_dedup_overlapping_spans`` 作为唯一匹配实现。标准品牌名固定按 ``contains``
+    模式匹配；别名沿用各自的 ``match_mode`` 与 ``context_keywords``。
+
+    调用方需事先过滤掉 ``enabled=False`` / ``is_deleted=True`` 的别名，本函数不再
+    重复过滤，以保持匹配内核无副作用、且与 Answer/Prompt 两侧一致。
+    """
+    normalized = normalize_brand_match_text(text)
+    lowered = normalized.lower()
+    patterns = _patterns_from_name_and_aliases(canonical_name, aliases)
+
+    matched_terms: list[str] = []
+    spans: list[tuple[int, int]] = []
+    for pattern in patterns:
+        found = _find_matches(normalized, lowered, pattern)
+        if found:
+            matched_terms.append(pattern.term)
+            spans.extend(found)
+    deduped_spans = _dedup_overlapping_spans(spans)
+    return BrandTextMatch(
+        matched=bool(deduped_spans),
+        matched_terms=tuple(matched_terms),
+        spans=tuple(spans),
+        deduped_spans=tuple(deduped_spans),
+    )
 
 
 def match_brands_in_text(
@@ -37,37 +103,29 @@ def match_brands_in_text(
 ) -> list[BrandMatchResult]:
     """对项目品牌及启用别名执行 exact / contains / context 规则匹配。
 
-    同一品牌内若不同匹配模式的命中区间相互重叠，``mention_count`` 只计一次：
-    优先保留更长的命中区间，长度相同时按更早出现稳定去重。不同品牌之间互不去重。
-
-    ``first_position`` 取该品牌所有原始命中区间的最早起始位置（不受去重影响），
-    以免短词早于长词的部分重叠场景把首次出现位置推迟、进而扭曲本地排名。
+    每个品牌逐个调用 ``match_brand_text``（公共内核）并映射为既有
+    ``BrandMatchResult``：``mention_count`` 取去重后区间数，``first_position``
+    取所有原始命中区间的最早起始位置（不受去重影响）。不同品牌之间互不去重。
     """
-    normalized = normalize_answer_text(text)
-    lowered = normalized.lower()
     results: list[BrandMatchResult] = []
-
     for brand in brands:
-        patterns = _brand_patterns(brand, aliases_by_brand.get(brand.id, ()))
-        matched_terms: list[str] = []
-        spans: list[tuple[int, int]] = []
-        # 汇总各匹配模式命中的区间与术语
-        for pattern in patterns:
-            found = _find_matches(normalized, lowered, pattern)
-            if found:
-                matched_terms.append(pattern.term)
-                spans.extend(found)
-        deduped_spans = _dedup_overlapping_spans(spans)
-        mention_count = len(deduped_spans)
-        # first_position 用原始命中最早起始位置，去重只影响 mention_count
-        first_position = min((start for start, _ in spans), default=None)
+        # 保留既有 Answer 侧过滤口径：仅 enabled 别名参与匹配（is_deleted 的过滤
+        # 由数据加载层负责；本任务不扩大范围，避免改变现有 Answer 结果语义）。
+        enabled_aliases = tuple(
+            alias for alias in aliases_by_brand.get(brand.id, ()) if alias.enabled
+        )
+        match = match_brand_text(
+            text,
+            canonical_name=brand.brand_name,
+            aliases=enabled_aliases,
+        )
         results.append(
             BrandMatchResult(
                 brand_id=brand.id,
-                is_mentioned=mention_count > 0,
-                mention_count=mention_count,
-                first_position=first_position,
-                context_json={"matched_terms": matched_terms},
+                is_mentioned=match.matched,
+                mention_count=len(match.deduped_spans),
+                first_position=min((start for start, _ in match.spans), default=None),
+                context_json={"matched_terms": list(match.matched_terms)},
             )
         )
     return results
@@ -148,20 +206,28 @@ class _MatchPattern:
     context_keywords: tuple[str, ...]
 
 
-# 构建品牌名与启用别名的匹配模式列表
-def _brand_patterns(brand: Brand, aliases: list[BrandAlias]) -> list[_MatchPattern]:
-    # 品牌名默认 contains 匹配，再叠加启用别名的规则
+# 公共内核用：标准名固定 contains，别名沿用各自 match_mode 与 context_keywords；
+# 术语文本经与正文相同的 normalize_brand_match_text 归一化，使全角/大小写两侧对称
+def _patterns_from_name_and_aliases(
+    canonical_name: str,
+    aliases: tuple[BrandAlias, ...],
+) -> list[_MatchPattern]:
     patterns = [
-        _MatchPattern(term=brand.brand_name, match_mode="contains", context_keywords=())
+        _MatchPattern(
+            term=normalize_brand_match_text(canonical_name),
+            match_mode="contains",
+            context_keywords=(),
+        )
     ]
     for alias in aliases:
-        if not alias.enabled:
-            continue
         patterns.append(
             _MatchPattern(
-                term=alias.alias_name,
+                term=normalize_brand_match_text(alias.alias_name),
                 match_mode=alias.match_mode,
-                context_keywords=tuple(alias.context_keywords or ()),
+                context_keywords=tuple(
+                    normalize_brand_match_text(kw)
+                    for kw in (alias.context_keywords or ())
+                ),
             )
         )
     return patterns
