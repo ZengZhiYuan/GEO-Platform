@@ -1,4 +1,4 @@
-"""AI 对话记录问题聚合服务。"""
+"""AI 对话记录服务：主表按回答粒度，问题聚合供 Dashboard 复用。"""
 
 from __future__ import annotations
 
@@ -36,15 +36,17 @@ from app.geo_monitoring.analysis.provider_rankings import (
 )
 from app.geo_monitoring.analysis.scopes import read_contains_brand_snapshot
 from app.geo_monitoring.models import (
+    AIPlatform,
     Answer,
     AnswerBrandResult,
     Brand,
+    CoreKeyword,
     MonitorRun,
     Prompt,
     PromptSet,
     QueryTask,
 )
-from app.geo_monitoring.schemas import CitationRead
+from app.geo_monitoring.schemas import CitationRead, PlatformEndpointType
 from app.geo_monitoring.services.answer_metadata import (
     extract_answer_metadata,
     truncate_text,
@@ -52,15 +54,27 @@ from app.geo_monitoring.services.answer_metadata import (
 from app.geo_monitoring.services.dashboard import _select_latest_run
 from app.geo_monitoring.services.exports import (
     format_export_datetime,
-    format_export_rate_percent,
 )
-from app.geo_monitoring.services.metadata import resolve_prompt_type_label
+from app.geo_monitoring.services.metadata import (
+    resolve_prompt_type_label,
+    serialize_platform_endpoint_summary,
+)
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.runs import get_run
 
 _RATE_QUANT = Decimal("0.0001")
 _RANK_QUANT = Decimal("0.1")
 _SENTIMENT_LABELS = ("positive", "neutral", "negative")
+_ENDPOINT_TYPE_SHORT_LABELS = {
+    PlatformEndpointType.WEB.value: "网页",
+    PlatformEndpointType.APP.value: "手机",
+}
+_SENTIMENT_EXPORT_LABELS = {
+    "positive": "正面",
+    "neutral": "中性",
+    "negative": "负面",
+    "mixed": "褒贬不一",
+}
 
 
 def _decimal_str(value: Decimal | None, *, quant: Decimal = _RATE_QUANT) -> str | None:
@@ -987,6 +1001,7 @@ def _build_conversation_questions_from_scope(
             start_at=None,
             end_at=None,
             keyword=keyword,
+            prompt_ids=prompt_ids,
             page=page,
             page_size=page_size,
         )
@@ -1014,6 +1029,231 @@ def _build_conversation_questions_from_scope(
     return data
 
 
+def _answer_record_filter_conditions(
+    *,
+    project_id: int,
+    run_id: int | None,
+    run_ids: Collection[int] | None,
+    platform_codes: list[str] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    keyword: str | None,
+    prompt_ids: Collection[int] | None,
+) -> tuple[list[Any], bool]:
+    """构建回答粒度主表过滤条件；返回 (conditions, join_monitor_run)。"""
+    from app.geo_monitoring.services.prompt_taxonomy_filter import (
+        prompt_ids_condition,
+    )
+
+    use_project = run_id is None and run_ids is None
+    conditions = _answer_filter_conditions(
+        run_id=run_id if run_ids is None else None,
+        run_ids=run_ids,
+        project_id=project_id if use_project else None,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    # 与指标口径 is_valid_answer 对齐：仅成功任务且 normalized_text 非空
+    conditions.extend(
+        [
+            Prompt.is_deleted.is_(False),
+            QueryTask.status == "success",
+            func.length(func.trim(func.coalesce(Answer.normalized_text, ""))) > 0,
+            *prompt_ids_condition(prompt_ids=prompt_ids),
+        ]
+    )
+    if keyword and keyword.strip():
+        conditions.append(Prompt.prompt_text.ilike(f"%{keyword.strip()}%"))
+    return conditions, use_project
+
+
+def _count_matching_answer_records(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int | None,
+    run_ids: Collection[int] | None,
+    platform_codes: list[str] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    keyword: str | None,
+    prompt_ids: Collection[int] | None,
+) -> int:
+    conditions, join_monitor_run = _answer_record_filter_conditions(
+        project_id=project_id,
+        run_id=run_id,
+        run_ids=run_ids,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+        keyword=keyword,
+        prompt_ids=prompt_ids,
+    )
+    stmt = (
+        select(func.count(Answer.id))
+        .select_from(Answer)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .join(Prompt, Prompt.id == Answer.prompt_id)
+    )
+    if join_monitor_run:
+        stmt = stmt.join(MonitorRun, MonitorRun.id == QueryTask.run_id)
+    return db.scalar(stmt.where(*conditions)) or 0
+
+
+def _load_matching_answer_records_page(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int | None,
+    run_ids: Collection[int] | None,
+    platform_codes: list[str] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    keyword: str | None,
+    prompt_ids: Collection[int] | None,
+    page: int,
+    page_size: int,
+) -> list[Answer]:
+    conditions, join_monitor_run = _answer_record_filter_conditions(
+        project_id=project_id,
+        run_id=run_id,
+        run_ids=run_ids,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+        keyword=keyword,
+        prompt_ids=prompt_ids,
+    )
+    stmt = (
+        select(Answer)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .join(Prompt, Prompt.id == Answer.prompt_id)
+    )
+    if join_monitor_run:
+        stmt = stmt.join(MonitorRun, MonitorRun.id == QueryTask.run_id)
+    return list(
+        db.execute(
+            stmt.where(*conditions)
+            .options(
+                selectinload(Answer.brand_results),
+                selectinload(Answer.task),
+            )
+            .order_by(Answer.collected_at.desc(), Answer.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        .scalars()
+        .all()
+    )
+
+
+def _load_platforms_by_codes(
+    db: Session, platform_codes: Collection[str]
+) -> dict[str, AIPlatform]:
+    codes = list({code for code in platform_codes if code})
+    if not codes:
+        return {}
+    platforms = list(
+        db.execute(select(AIPlatform).where(AIPlatform.platform_code.in_(codes)))
+        .scalars()
+        .all()
+    )
+    return {platform.platform_code: platform for platform in platforms}
+
+
+def _load_core_keywords_by_ids(
+    db: Session, keyword_ids: Collection[int]
+) -> dict[int, CoreKeyword]:
+    ids = list({int(value) for value in keyword_ids if value is not None})
+    if not ids:
+        return {}
+    keywords = list(
+        db.execute(
+            select(CoreKeyword).where(
+                CoreKeyword.id.in_(ids),
+                CoreKeyword.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {keyword.id: keyword for keyword in keywords}
+
+
+def _resolve_record_brand_mention(
+    answer: Answer,
+    *,
+    target_brand_id: int,
+) -> tuple[bool, str | None]:
+    """目标品牌是否提及，以及列表展示用情绪（未提及时为 null）。"""
+    brand_result = next(
+        (
+            result
+            for result in answer.brand_results
+            if result.brand_id == target_brand_id
+        ),
+        None,
+    )
+    if brand_result is None or not brand_result.is_mentioned:
+        return False, None
+    sentiment = (brand_result.sentiment or "").strip().lower() or None
+    if sentiment is None:
+        provider = (answer.provider_sentiment or "").strip().lower() or None
+        sentiment = provider
+    return True, sentiment
+
+
+def _serialize_conversation_record(
+    answer: Answer,
+    *,
+    prompt: Prompt,
+    target_brand_id: int,
+    platform: AIPlatform | None,
+    core_keyword: CoreKeyword | None,
+    run: MonitorRun | None,
+) -> dict[str, Any]:
+    if platform is not None:
+        endpoint = serialize_platform_endpoint_summary(platform)
+        platform_name = str(endpoint["platform_name"])
+        endpoint_type = endpoint["endpoint_type"]
+        if isinstance(endpoint_type, PlatformEndpointType):
+            endpoint_type_value = endpoint_type.value
+        else:
+            endpoint_type_value = str(endpoint_type)
+        logo_url = endpoint.get("logo_url")
+    else:
+        platform_name = answer.platform_code
+        endpoint_type_value = PlatformEndpointType.WEB.value
+        logo_url = None
+
+    mentioned, sentiment = _resolve_record_brand_mention(
+        answer, target_brand_id=target_brand_id
+    )
+    run_id = answer.task.run_id
+    return {
+        "answer_id": answer.id,
+        "run_id": run_id,
+        "run_no": run.run_no if run is not None else None,
+        "platform_code": answer.platform_code,
+        "platform_name": platform_name,
+        "endpoint_type": endpoint_type_value,
+        "endpoint_type_label": _ENDPOINT_TYPE_SHORT_LABELS.get(
+            endpoint_type_value, "网页"
+        ),
+        "logo_url": logo_url,
+        "prompt_id": prompt.id,
+        "prompt_text": prompt.prompt_text,
+        "prompt_type": prompt.prompt_type,
+        "prompt_type_label": resolve_prompt_type_label(prompt.prompt_type),
+        "core_keyword_id": prompt.core_keyword_id,
+        "core_keyword": core_keyword.keyword if core_keyword is not None else None,
+        "collected_at": answer.collected_at,
+        "is_brand_mentioned": mentioned,
+        "sentiment": sentiment,
+    }
+
+
 def list_conversation_questions(
     db: Session,
     project_id: int,
@@ -1028,7 +1268,163 @@ def list_conversation_questions(
     page: int = 1,
     page_size: int = 10,
 ) -> dict[str, Any]:
-    """按问题聚合对话记录主表。
+    """AI 对话记录主表：一行 = 一条平台回答。
+
+    - 显式传入 `run_ids`（含空）：期间路径，列出所选 Run 内回答
+    - 未传 `run_ids` 且未传 `run_id`：项目全历史回答
+    - 仅传 `run_id`：限定单 Run 回答
+    """
+    require_active_project(db, project_id)
+    platform_codes = _normalize_platform_codes(platform_codes)
+    from app.geo_monitoring.services.prompt_taxonomy_filter import (
+        resolve_filtered_prompt_ids,
+    )
+
+    prompt_ids = resolve_filtered_prompt_ids(
+        db, project_id, prompt_ids=prompt_ids
+    )
+
+    selected_run_ids: tuple[int, ...] | None = None
+    scoped_run_id: int | None = None
+
+    if run_ids is not None:
+        selected_run_ids = _normalize_run_ids(run_ids=run_ids)
+        if not selected_run_ids:
+            return {
+                "run_id": None,
+                "items": [],
+                "total": 0,
+                "page": page,
+                "page_size": page_size,
+            }
+        anchor_id = run_id if run_id is not None else max(selected_run_ids)
+        run = _resolve_run(db, project_id, run_id=anchor_id)
+        if run is None:
+            return {
+                "run_id": None,
+                "items": [],
+                "total": 0,
+                "page": page,
+                "page_size": page_size,
+            }
+        scoped_run_id = run.id
+    elif run_id is not None:
+        run = get_run(db, run_id)
+        if run.project_id != project_id:
+            raise BusinessException(code=40400, message="监测运行不存在")
+        scoped_run_id = run.id
+
+    total = _count_matching_answer_records(
+        db,
+        project_id=project_id,
+        run_id=None if selected_run_ids is not None else scoped_run_id,
+        run_ids=selected_run_ids,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+        keyword=keyword,
+        prompt_ids=prompt_ids,
+    )
+    answers = _load_matching_answer_records_page(
+        db,
+        project_id=project_id,
+        run_id=None if selected_run_ids is not None else scoped_run_id,
+        run_ids=selected_run_ids,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+        keyword=keyword,
+        prompt_ids=prompt_ids,
+        page=page,
+        page_size=page_size,
+    )
+    if not answers:
+        top_run_id = scoped_run_id
+        if run_ids is None and run_id is None:
+            top_run_id = None
+        return {
+            "run_id": top_run_id,
+            "items": [],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        }
+
+    # 全历史顶层 run_id 保持 null；期间 / 单 Run 返回 scoped_run_id
+    top_run_id = scoped_run_id
+    if run_ids is None and run_id is None:
+        top_run_id = None
+
+    target = _load_target_brand(db, project_id)
+    prompts_by_id = _load_prompts_by_ids(db, [answer.prompt_id for answer in answers])
+    runs_by_id = _load_runs_by_ids(
+        db,
+        [
+            answer.task.run_id
+            for answer in answers
+            if answer.task is not None
+        ],
+    )
+    platforms_by_code = _load_platforms_by_codes(
+        db, [answer.platform_code for answer in answers]
+    )
+    keywords_by_id = _load_core_keywords_by_ids(
+        db,
+        [
+            prompts_by_id[answer.prompt_id].core_keyword_id
+            for answer in answers
+            if answer.prompt_id in prompts_by_id
+            and prompts_by_id[answer.prompt_id].core_keyword_id is not None
+        ],
+    )
+
+    items: list[dict[str, Any]] = []
+    for answer in answers:
+        if answer.task is None:
+            continue
+        prompt = prompts_by_id.get(answer.prompt_id)
+        if prompt is None:
+            continue
+        core_keyword = (
+            keywords_by_id.get(prompt.core_keyword_id)
+            if prompt.core_keyword_id is not None
+            else None
+        )
+        items.append(
+            _serialize_conversation_record(
+                answer,
+                prompt=prompt,
+                target_brand_id=target.id,
+                platform=platforms_by_code.get(answer.platform_code),
+                core_keyword=core_keyword,
+                run=runs_by_id.get(answer.task.run_id),
+            )
+        )
+
+    return {
+        "run_id": top_run_id,
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+def list_conversation_question_aggregates(
+    db: Session,
+    project_id: int,
+    *,
+    run_id: int | None = None,
+    run_ids: Collection[int] | None = None,
+    platform_codes: list[str] | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    keyword: str | None = None,
+    prompt_ids: Collection[int] | None = None,
+    page: int = 1,
+    page_size: int = 10,
+) -> dict[str, Any]:
+    """按问题聚合对话记录（Dashboard recent_questions 等内部复用）。
 
     - 显式传入 `run_ids`（含空）：期间 / Dashboard 路径，按 prompt 跨 Run 汇总
     - 未传 `run_ids` 且未传 `run_id`：项目全历史，一行 = (run × prompt)
@@ -1118,9 +1514,9 @@ def list_conversation_questions(
     rows: list[dict[str, Any]] = []
     for pair_run_id, prompt_id in pairs:
         prompt = prompts_by_id.get(prompt_id)
-        if prompt is None:
-            continue
         run = runs_by_id.get(pair_run_id)
+        if prompt is None or run is None:
+            continue
         rows.append(
             _build_question_row(
                 prompt=prompt,
@@ -1128,9 +1524,7 @@ def list_conversation_questions(
                 answers=grouped.get((pair_run_id, prompt_id), []),
                 target_brand_id=target.id,
                 platform_codes=platform_codes,
-                collection_source=(
-                    run.collection_source if run is not None else "official"
-                ),
+                collection_source=run.collection_source,
             )
         )
     return {
@@ -1446,26 +1840,14 @@ def list_conversation_question_answers(
 
 _EXPORT_BATCH_SIZE = 1000
 _CONVERSATION_EXPORT_HEADERS = [
-    "问题文本",
-    "问题类型",
-    "对话时间",
-    # Task 7：在问题基本信息之后、自然指标之前加入“是否包含品牌”
-    "是否包含品牌",
-    "有效答案数",
-    "可见度",
-    "提及次数",
-    "品牌提及总次数",
-    "平均排名",
-    "Top1率",
-    "Top3率",
-    "Top10率",
-    "SOV",
-    "正面率",
-    "中性率",
-    "负面率",
-    "正向提及答案数",
-    "中性提及答案数",
-    "负向提及答案数",
+    "AI平台",
+    "端点",
+    "意图",
+    "核心词",
+    "问题内容",
+    "监测时间",
+    "是否提及品牌",
+    "情绪倾向",
 ]
 
 
@@ -1481,7 +1863,7 @@ def _collect_all_conversation_question_items(
     keyword: str | None = None,
     prompt_ids: Collection[int] | None = None,
 ) -> list[dict[str, Any]]:
-    """分批拉取全部匹配问题行，避免导出静默截断。"""
+    """分批拉取全部匹配回答行，避免导出静默截断。"""
     page = 1
     items: list[dict[str, Any]] = []
     total: int | None = None
@@ -1523,7 +1905,7 @@ def export_conversation_questions_rows(
     keyword: str | None = None,
     prompt_ids: Collection[int] | None = None,
 ) -> tuple[list[str], list[list[Any]]]:
-    """导出对话记录主表 CSV 行（筛选条件与列表接口一致，列做展示格式化）。"""
+    """导出对话记录主表 CSV 行（筛选条件与列表接口一致，列对齐原型）。"""
     rows: list[list[Any]] = []
     for item in _collect_all_conversation_question_items(
         db,
@@ -1536,39 +1918,23 @@ def export_conversation_questions_rows(
         keyword=keyword,
         prompt_ids=prompt_ids,
     ):
-        sentiment = item.get("sentiment") or {}
-        if not isinstance(sentiment, dict):
-            sentiment = {
-                "positive": getattr(sentiment, "positive", 0),
-                "neutral": getattr(sentiment, "neutral", 0),
-                "negative": getattr(sentiment, "negative", 0),
-            }
-        brand_mention_total = item.get("brand_mention_total_count")
-        if brand_mention_total is None:
-            brand_mention_total = item["mention_count"]
+        sentiment = item.get("sentiment")
+        sentiment_label = (
+            _SENTIMENT_EXPORT_LABELS.get(str(sentiment), str(sentiment))
+            if sentiment
+            else ""
+        )
         rows.append(
             [
-                item["prompt_text"],
-                resolve_prompt_type_label(item["prompt_type"]),
-                format_export_datetime(item.get("conversation_at")),
-                # Task 7：是否包含品牌（是/否），自然指标单元格在 contains_brand=True
-                # 时已由 _compute_metrics 置空，此处不再额外清空。
-                "是" if item.get("contains_brand") else "否",
-                item["valid_answer_count"],
-                format_export_rate_percent(item.get("visibility_rate")),
-                item["mention_count"],
-                brand_mention_total,
-                item.get("average_rank"),
-                format_export_rate_percent(item.get("top1_rate")),
-                format_export_rate_percent(item.get("top3_rate")),
-                format_export_rate_percent(item.get("top10_rate")),
-                format_export_rate_percent(item.get("share_of_voice")),
-                format_export_rate_percent(item.get("positive_rate")),
-                format_export_rate_percent(item.get("neutral_rate")),
-                format_export_rate_percent(item.get("negative_rate")),
-                int(sentiment.get("positive") or 0),
-                int(sentiment.get("neutral") or 0),
-                int(sentiment.get("negative") or 0),
+                item.get("platform_name") or item.get("platform_code") or "",
+                item.get("endpoint_type_label") or "",
+                item.get("prompt_type_label")
+                or resolve_prompt_type_label(item.get("prompt_type")),
+                item.get("core_keyword") or "",
+                item.get("prompt_text") or "",
+                format_export_datetime(item.get("collected_at")),
+                "是" if item.get("is_brand_mentioned") else "否",
+                sentiment_label,
             ]
         )
     return _CONVERSATION_EXPORT_HEADERS, rows

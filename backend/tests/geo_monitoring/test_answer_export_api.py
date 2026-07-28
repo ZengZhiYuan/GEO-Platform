@@ -6,6 +6,7 @@ import csv
 import io
 import re
 from datetime import datetime, timezone
+from typing import Any
 
 import pytest
 
@@ -289,38 +290,22 @@ def test_conversation_questions_export_csv(client, conversation_run):
     assert response.headers["content-type"].startswith("text/csv")
     rows = _decode_csv(response.content)
     assert rows[0] == [
-        "问题文本",
-        "问题类型",
-        "对话时间",
-        "是否包含品牌",
-        "有效答案数",
-        "可见度",
-        "提及次数",
-        "品牌提及总次数",
-        "平均排名",
-        "Top1率",
-        "Top3率",
-        "Top10率",
-        "SOV",
-        "正面率",
-        "中性率",
-        "负面率",
-        "正向提及答案数",
-        "中性提及答案数",
-        "负向提及答案数",
+        "AI平台",
+        "端点",
+        "意图",
+        "核心词",
+        "问题内容",
+        "监测时间",
+        "是否提及品牌",
+        "情绪倾向",
     ]
-    assert len(rows) == 2
-    assert "杭州" in rows[1][0]
-    assert rows[1][1] == "品类探索"
-    assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", rows[1][2])
-    # Task 7：fixture 自然问题（contains_brand=False）→ 否
-    assert rows[1][3] == "否"
-    assert rows[1][5] == "100.0%"
-    assert rows[1][6] == "2"
-    assert rows[1][7] == "2"
-    assert rows[1][16] == "2"
-    assert rows[1][17] == "0"
-    assert rows[1][18] == "0"
+    # prompt_b × 2 platforms
+    assert len(rows) == 3
+    assert all("杭州" in row[4] for row in rows[1:])
+    assert rows[1][2] == "品类探索"
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", rows[1][5])
+    assert rows[1][6] == "是"
+    assert rows[1][7] == "正面"
 
 
 def test_conversation_questions_export_xlsx(client, conversation_run):
@@ -345,25 +330,23 @@ def test_conversation_questions_export_xlsx(client, conversation_run):
 
     wb = load_workbook(BytesIO(response.content))
     ws = wb.active
-    assert ws["A1"].value == "问题文本"
-    # Task 7：插入“是否包含品牌”列后，品牌提及总次数从 G 列移到 H 列
-    assert ws["H1"].value == "品牌提及总次数"
-    assert ws["D1"].value == "是否包含品牌"
+    assert ws["A1"].value == "AI平台"
+    assert ws["E1"].value == "问题内容"
+    assert ws["G1"].value == "是否提及品牌"
+    assert ws["H1"].value == "情绪倾向"
     assert ws["A1"].fill.fgColor.rgb in {"00D9D9D9", "D9D9D9"}
     assert ws["A1"].font.bold is True
     assert ws.freeze_panes == "A2"
-    assert "杭州" in str(ws["A2"].value)
-    assert ws["B2"].value == "品类探索"
-    assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", str(ws["C2"].value))
-    # 是否包含品牌 = 否（自然问题）
-    assert ws["D2"].value == "否"
-    assert ws["F2"].value == "100.0%"
+    assert "杭州" in str(ws["E2"].value)
+    assert ws["C2"].value == "品类探索"
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", str(ws["F2"].value))
+    assert ws["G2"].value == "是"
+    assert ws["H2"].value == "正面"
     assert ws["A2"].alignment.horizontal == "left"
-    assert ws["F2"].alignment.horizontal == "right"
 
 
 # ---------------------------------------------------------------------------
-# Task 7：导出新增“是否包含品牌”列
+# 导出列对齐原型：是否提及品牌 / 情绪倾向
 # ---------------------------------------------------------------------------
 
 
@@ -381,10 +364,10 @@ def brand_directed_conversation_run(client, session_factory, monkeypatch):
     return seeded
 
 
-def test_conversation_questions_export_csv_contains_brand_column(
+def test_conversation_questions_export_csv_brand_mention_column(
     client, brand_directed_conversation_run
 ):
-    """CSV 新增“是否包含品牌”列：品牌导向行为“是”，自然行为“否”。"""
+    """CSV「是否提及品牌」按目标品牌 AnswerBrandResult 输出是/否。"""
     project_id = brand_directed_conversation_run["project_id"]
     response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/conversation-questions/export",
@@ -392,37 +375,22 @@ def test_conversation_questions_export_csv_contains_brand_column(
     assert response.status_code == 200
     rows = _decode_csv(response.content)
     headers = rows[0]
-    # 列在第 4 位（索引 3），位于“对话时间”之后、“有效答案数”之前
-    assert headers[3] == "是否包含品牌"
-    assert headers[4] == "有效答案数"
+    assert headers[6] == "是否提及品牌"
+    assert headers[7] == "情绪倾向"
+    assert headers[4] == "问题内容"
 
-    # 构造 prompt_text -> row 映射
-    rows_by_text = {row[0]: row for row in rows[1:]}
-
-    brand_row = rows_by_text["目标品牌最新推出的产品怎么样？"]
-    organic_row = rows_by_text["文旅行业有哪些品牌？"]
-
-    # 品牌导向：是否包含品牌=是，自然指标单元格为空
-    assert brand_row[3] == "是"
-    assert brand_row[headers.index("可见度")] == ""
-    assert brand_row[headers.index("平均排名")] in ("", "None", None)
-    assert brand_row[headers.index("Top1率")] == ""
-    assert brand_row[headers.index("Top3率")] == ""
-    assert brand_row[headers.index("Top10率")] == ""
-    assert brand_row[headers.index("SOV")] == ""
-    # 有效答案数与情感列保留
-    assert brand_row[headers.index("有效答案数")] == "2"
-    assert brand_row[headers.index("正向提及答案数")] == "2"
-
-    # 自然问题：是否包含品牌=否，可见度有值
-    assert organic_row[3] == "否"
-    assert organic_row[headers.index("可见度")] == "100.0%"
+    # 品牌导向与自然问题的回答均提及目标品牌（fixture 全部 is_mentioned=True）
+    assert all(row[6] == "是" for row in rows[1:])
+    assert all(row[7] == "正面" for row in rows[1:])
+    texts = {row[4] for row in rows[1:]}
+    assert "目标品牌最新推出的产品怎么样？" in texts
+    assert "文旅行业有哪些品牌？" in texts
 
 
-def test_conversation_questions_export_xlsx_contains_brand_column(
+def test_conversation_questions_export_xlsx_brand_mention_column(
     client, brand_directed_conversation_run
 ):
-    """XLSX 同步新增列，列样式与表头一致。"""
+    """XLSX 同步新列表头与对齐。"""
     from io import BytesIO
 
     from openpyxl import load_workbook
@@ -435,12 +403,10 @@ def test_conversation_questions_export_xlsx_contains_brand_column(
     assert response.status_code == 200
     wb = load_workbook(BytesIO(response.content))
     ws = wb.active
-    # D 列即第 4 列，存放“是否包含品牌”
-    assert ws["D1"].value == "是否包含品牌"
-    # 表头居中
-    assert ws["D1"].alignment.horizontal == "center"
-    # 数据单元格左对齐（"是否包含品牌" 在 _LEFT_ALIGN_HEADERS 中）
-    assert ws["D2"].alignment.horizontal == "left"
+    assert ws["G1"].value == "是否提及品牌"
+    assert ws["H1"].value == "情绪倾向"
+    assert ws["G1"].alignment.horizontal == "center"
+    assert ws["G2"].alignment.horizontal == "left"
 
 
 @pytest.fixture
@@ -468,6 +434,32 @@ def test_export_conversation_questions_fetches_all_pages(monkeypatch):
 
     calls: list[int] = []
 
+    def _record(
+        *,
+        answer_id: int,
+        prompt_text: str,
+        sentiment: str | None = "positive",
+    ) -> dict[str, Any]:
+        return {
+            "answer_id": answer_id,
+            "run_id": 9,
+            "run_no": "RUN-9",
+            "platform_code": "qwen",
+            "platform_name": "通义千问",
+            "endpoint_type": "web",
+            "endpoint_type_label": "网页",
+            "logo_url": None,
+            "prompt_id": answer_id,
+            "prompt_text": prompt_text,
+            "prompt_type": "generic",
+            "prompt_type_label": "品类情绪",
+            "core_keyword_id": None,
+            "core_keyword": None,
+            "collected_at": "2026-07-01T10:00:00+00:00",
+            "is_brand_mentioned": True,
+            "sentiment": sentiment,
+        }
+
     def fake_list(*_args, **kwargs):
         page = kwargs["page"]
         calls.append(page)
@@ -475,71 +467,14 @@ def test_export_conversation_questions_fetches_all_pages(monkeypatch):
             return {
                 "total": 3,
                 "items": [
-                    {
-                        "prompt_id": 1,
-                        "prompt_text": "问题1",
-                        "prompt_type": "generic",
-                        "run_id": 9,
-                        "contains_brand": False,
-                        "valid_answer_count": 1,
-                        "visibility_rate": "1.0000",
-                        "mention_count": 1,
-                        "brand_mention_total_count": 1,
-                        "average_rank": None,
-                        "top1_rate": None,
-                        "top3_rate": None,
-                        "top10_rate": None,
-                        "share_of_voice": None,
-                        "positive_rate": None,
-                        "neutral_rate": None,
-                        "negative_rate": None,
-                        "sentiment": {"positive": 1, "neutral": 0, "negative": 0},
-                    },
-                    {
-                        "prompt_id": 2,
-                        "prompt_text": "问题2",
-                        "prompt_type": "generic",
-                        "run_id": 9,
-                        "contains_brand": False,
-                        "valid_answer_count": 1,
-                        "visibility_rate": "1.0000",
-                        "mention_count": 1,
-                        "brand_mention_total_count": 1,
-                        "average_rank": None,
-                        "top1_rate": None,
-                        "top3_rate": None,
-                        "top10_rate": None,
-                        "share_of_voice": None,
-                        "positive_rate": None,
-                        "neutral_rate": None,
-                        "negative_rate": None,
-                        "sentiment": {"positive": 0, "neutral": 1, "negative": 0},
-                    },
+                    _record(answer_id=1, prompt_text="问题1", sentiment="positive"),
+                    _record(answer_id=2, prompt_text="问题2", sentiment="neutral"),
                 ],
             }
         return {
             "total": 3,
             "items": [
-                {
-                    "prompt_id": 3,
-                    "prompt_text": "问题3",
-                    "prompt_type": "generic",
-                    "run_id": 9,
-                    "contains_brand": False,
-                    "valid_answer_count": 1,
-                    "visibility_rate": "1.0000",
-                    "mention_count": 1,
-                    "brand_mention_total_count": 1,
-                    "average_rank": None,
-                    "top1_rate": None,
-                    "top3_rate": None,
-                    "top10_rate": None,
-                    "share_of_voice": None,
-                    "positive_rate": None,
-                    "neutral_rate": None,
-                    "negative_rate": None,
-                    "sentiment": {"positive": 0, "neutral": 0, "negative": 1},
-                }
+                _record(answer_id=3, prompt_text="问题3", sentiment="negative"),
             ],
         }
 
@@ -552,8 +487,8 @@ def test_export_conversation_questions_fetches_all_pages(monkeypatch):
         db=None,
         project_id=1,
     )
-    assert headers[0] == "问题文本"
-    assert [row[0] for row in rows] == ["问题1", "问题2", "问题3"]
+    assert headers[0] == "AI平台"
+    assert [row[4] for row in rows] == ["问题1", "问题2", "问题3"]
     assert calls == [1, 2]
 
 

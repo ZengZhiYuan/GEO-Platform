@@ -52,7 +52,11 @@ _CANONICAL_ENDPOINT_PARAMS: dict[str, dict[str, Any]] = {
     "dashboard_overview": {},
     "competitor_analysis": {"brand_scope": "top5"},
     "competitor_global_rank": {"page": 1, "page_size": 20},
-    "conversation_questions": {"page": 1, "page_size": 10},
+    "conversation_questions": {
+        "page": 1,
+        "page_size": 10,
+        "shape": "answer_row_v1",
+    },
     "source_analysis": {"metric": "links", "page": 1, "page_size": 10},
     "provider_brand_rankings": {"page": 1, "page_size": 20},
 }

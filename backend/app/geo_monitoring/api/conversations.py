@@ -53,7 +53,7 @@ def _scope_query_kwargs(
 
 @router.get(
     "/projects/{project_id}/conversation-questions",
-    summary="按 AI 问题聚合对话记录主表",
+    summary="AI 对话记录主表（回答粒度）",
     response_model=ResponseModel[ConversationQuestionsOut],
 )
 def list_conversation_questions(
@@ -61,7 +61,7 @@ def list_conversation_questions(
     run_id: int | None = Query(
         None,
         ge=1,
-        description="指定运行 ID；不传且无时间范围时返回项目全部历史对话（按 run×问题）",
+        description="指定运行 ID；不传且无时间范围时返回项目全部历史回答",
     ),
     platform_codes: list[str] | None = Query(None),
     platformCodes: list[str] | None = Query(None),
@@ -101,11 +101,15 @@ def list_conversation_questions(
         start_at=start_at,
         end_at=end_at,
     )
-    params: dict = {"page": page, "page_size": page_size}
+    # shape 变更使旧缓存失效（回答粒度 vs 问题聚合）
+    params: dict = {
+        "page": page,
+        "page_size": page_size,
+        "shape": "answer_row_v1",
+    }
     if keyword or resolved_platforms or prompt_ids is not None:
         params = {
-            "page": page,
-            "page_size": page_size,
+            **params,
             "keyword": keyword or "",
             "platform_codes": sorted(resolved_platforms or []),
             **taxonomy_cache_params(prompt_ids=prompt_ids),

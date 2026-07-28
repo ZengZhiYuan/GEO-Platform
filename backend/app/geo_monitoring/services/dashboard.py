@@ -2625,7 +2625,7 @@ def _build_dashboard_overview_from_scope(
         page=1,
         page_size=_OVERVIEW_SOURCE_PREVIEW_LIMIT,
     )
-    conversation_data = conversations_service.list_conversation_questions(
+    conversation_data = conversations_service.list_conversation_question_aggregates(
         db,
         project_id,
         run_id=anchor.id,

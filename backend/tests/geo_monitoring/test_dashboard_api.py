@@ -2472,13 +2472,13 @@ def test_dashboard_overview_kpis_follow_time_filter(client, session_factory, mon
         row["valid_answer_count"] <= 2
         for row in filtered_data["recent_questions"]["items"]
     )
-    # 时间窗重算时平台卡指标也与 KPI 同源（仅 early/qwen 计入）。
+    # 时间窗重算时平台卡指标与 KPI 同源（仅 early/qwen 计入；含自然+品牌导向共 2 条）。
     filtered_platforms = [
         row["analysis"]
         for row in filtered_data["platforms"]
         if row.get("analysis") is not None
     ]
-    assert sum(int(row["valid_answer_count"] or 0) for row in filtered_platforms) == 1
+    assert sum(int(row["valid_answer_count"] or 0) for row in filtered_platforms) == 2
 
 
 def test_dashboard_overview_time_filter_recompute_matches_snapshot_value(
