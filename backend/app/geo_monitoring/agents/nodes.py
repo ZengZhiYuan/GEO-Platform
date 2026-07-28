@@ -5,20 +5,16 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from datetime import datetime
-
-from urllib.parse import urlparse
-
-from app.core.config import settings
-from app.core.timezone import now_store
 from decimal import Decimal
 from typing import Any, Protocol
+from urllib.parse import urlparse
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-AnalysisState = dict[str, Any]
-
+from app.core.config import settings
+from app.core.timezone import now_store
 from app.geo_monitoring.agents.llm import (
-    AgentLLMClient,
     AgentLLMError,
     AgentLLMFailure,
     AgentLLMRequest,
@@ -63,6 +59,8 @@ from app.geo_monitoring.services.analysis import (
 from app.geo_monitoring.services.provider_brand_analysis import (
     aggregate_all_observed_brand_rankings,
 )
+
+AnalysisState = dict[str, Any]
 
 
 class LLMClientProtocol(Protocol):
@@ -242,7 +240,6 @@ def calculate_metrics(state: AnalysisState) -> AnalysisState:
         return {}
 
     answers = [_deserialize_answer(item) for item in state["answers"]]
-    valid_answers = filter_valid_answers(answers)
     brands = tuple(
         BrandProfile(
             brand_id=brand_id,
@@ -486,6 +483,45 @@ def generate_insights(state: AnalysisState, *, llm_client: LLMClientProtocol) ->
         "platform_failures": platform_failures,
         "execution_records": state.get("execution_records", []) + execution_records,
     }
+
+
+def extract_brand_sentiment(
+    state: AnalysisState,
+    *,
+    db: Session,
+    llm_client: LLMClientProtocol,
+) -> AnalysisState:
+    """对 Prompt 命中目标品牌/别名的回答提取情绪短语。
+
+    失败只写 extraction=failed，不写入 platform_failures，不改变主 run 状态。
+    """
+    if state.get("analysis_status") == "skipped":
+        return {}
+
+    from app.geo_monitoring.services.brand_sentiment import (
+        extract_brand_sentiment_for_run,
+    )
+
+    valid_answers = [
+        item
+        for item in (state.get("answers") or [])
+        if (item.get("normalized_text") or "").strip()
+    ]
+    summary = asyncio.run(
+        extract_brand_sentiment_for_run(
+            db,
+            run_id=state["run_id"],
+            project_id=state["project_id"],
+            brand_id=state["target_brand_id"],
+            brand_name=state["target_brand_name"],
+            aliases=tuple(state.get("target_aliases") or ()),
+            platform_codes=list(state.get("platform_codes") or []),
+            prompt_set_version=state["prompt_set_version"],
+            answers=valid_answers,
+            llm_client=llm_client,
+        )
+    )
+    return {"brand_sentiment_summary": summary}
 
 
 # 将分析结果持久化到数据库并更新运行状态

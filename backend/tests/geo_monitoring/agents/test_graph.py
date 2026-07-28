@@ -120,6 +120,10 @@ class FakeLLMClient:
                     for item in json.loads(request.variables.get("items_json") or "[]")
                 ]
             )
+        elif request.template_key == "extract_brand_sentiment_phrases":
+            from app.geo_monitoring.agents.schemas import BrandSentimentPhrasesLLMOutput
+
+            parsed = BrandSentimentPhrasesLLMOutput(items=[])
         else:
             raise AssertionError(f"unexpected template: {request.template_key}")
 

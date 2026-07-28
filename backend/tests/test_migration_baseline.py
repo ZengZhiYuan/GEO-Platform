@@ -63,6 +63,9 @@ ANSWER_CITATION_IS_CITATION_NAME = (
 PERIOD_RUN_LOOKUP_INDEX_NAME = (
     "20260723_0025-geo_monitoring_0025_period_run_lookup_index.py"
 )
+BRAND_SENTIMENT_NAME = (
+    "20260727_0026-geo_monitoring_0026_brand_sentiment.py"
+)
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -89,6 +92,7 @@ EXPECTED_MIGRATIONS = [
     SOURCE_TYPE_ENUM_ADJUSTMENT_NAME,
     ANSWER_CITATION_IS_CITATION_NAME,
     PERIOD_RUN_LOOKUP_INDEX_NAME,
+    BRAND_SENTIMENT_NAME,
 ]
 
 
@@ -207,3 +211,18 @@ def test_period_run_lookup_index_migration_creates_partial_desc_index():
         in migration
         or 'op.drop_index("ix_geo_monitor_run_period_selection"' in migration
     )
+
+
+def test_brand_sentiment_migration_creates_extraction_and_phrase_tables():
+    migration = (VERSIONS_DIR / BRAND_SENTIMENT_NAME).read_text(encoding="utf-8")
+
+    assert 'revision = "geo_monitoring_0026"' in migration
+    assert 'down_revision = "geo_monitoring_0025"' in migration
+    assert '"geo_brand_sentiment_extraction"' in migration
+    assert '"geo_brand_sentiment_phrase"' in migration
+    assert '"normalized_phrase"' in migration
+    assert '"matched_alias"' in migration
+    assert "status IN ('success', 'failed', 'skipped')" in migration
+    assert "sentiment IN ('positive', 'negative')" in migration
+    assert 'op.drop_table("geo_brand_sentiment_phrase")' in migration
+    assert 'op.drop_table("geo_brand_sentiment_extraction")' in migration

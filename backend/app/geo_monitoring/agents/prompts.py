@@ -249,6 +249,32 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "4. 只输出符合 JSON Schema 的 JSON，不要输出解释、Markdown 或其它内容。"
         ),
     ),
+    "extract_brand_sentiment_phrases": PromptTemplate(
+        key="extract_brand_sentiment_phrases",
+        version="1.0.0",
+        system=(
+            "你是品牌情绪短语提取助手。仅根据输入的 Prompt 文案与 AI 回答，"
+            "抽取目标品牌的正向或负向短语级评价，不得引入回答外知识。"
+            "只输出符合 JSON Schema 的 JSON，不要输出 Markdown、解释或其它内容。"
+        ),
+        user=(
+            "目标品牌：{brand_name}\n"
+            "启用别名：{aliases}\n"
+            "命中词：{matched_alias}\n"
+            "Prompt 类型：{prompt_type}\n"
+            "平台：{platform_code}\n"
+            "Prompt 文案：\n{prompt_text}\n\n"
+            "AI 回答：\n{answer_text}\n\n"
+            "输出字段：items（数组，每项含 sentiment(positive|negative)、"
+            "raw_phrase、normalized_phrase、evidence_text、confidence）。\n"
+            "规则：\n"
+            "1. 只抽取明确表达目标品牌的正向或负向评价短语，不抽取中性或事实描述；\n"
+            "2. 不抽取竞品评价；不基于常识补充回答中不存在的评价；\n"
+            "3. raw_phrase / normalized_phrase 必须是短语级（不少于 2 个字），"
+            "normalized_phrase 用于聚合；\n"
+            "4. evidence_text 必须来自回答原文；没有正负评价时返回空 items。"
+        ),
+    ),
 }
 
 REPAIR_PROMPT_VERSION = "1.0.0"
