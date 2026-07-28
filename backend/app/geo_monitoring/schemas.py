@@ -1584,26 +1584,26 @@ class CompetitorAnalysisBoardsRead(BaseModel):
 
 
 class GlobalBrandRankingItemRead(BaseModel):
+    mention_rank: int
     brand_id: int | None = None
     brand_name: str
-    provider_brand_name: str | None = None
-    brand_key: str
-    is_configured: bool
     is_target: bool
+    is_followed_competitor: bool
+    mention_answer_count: int = 0
+    mention_rate: str | None = None
     average_rank: str | None = None
     rank_score: str | None = None
-    rank_observation_count: int = 0
-    rank_coverage_rate: str | None = None
     comprehensive_rank: int | None = None
 
 
 class GlobalBrandRankingPageRead(BaseModel):
     items: list[GlobalBrandRankingItemRead] = Field(default_factory=list)
+    valid_answer_count: int = 0
     total: int = 0
     page: int = 1
     page_size: int = 20
     cohort_size: int = 0
-    ranking_scope: Literal["all_observed", "configured"] = "configured"
+    ranking_scope: Literal["all_rankings"] = "all_rankings"
     data_scope: AnalysisDataScopeRead | None = None
 
 
