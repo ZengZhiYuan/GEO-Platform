@@ -38,6 +38,7 @@ APPROVED_DOCS = {
     "docs/change-notes/analysis-reliability-dashboard-non-null.md",
     "docs/change-notes/async-report-worker-zombie-reaper.md",
     "docs/change-notes/brand-comprehensive-rank-platform-scope.md",
+    "docs/change-notes/brand-sentiment-analysis.md",
     "docs/change-notes/citation-source-type-backfill-references.md",
     "docs/change-notes/citation-source-type-name.md",
     "docs/change-notes/competitor-analysis-average-rank-scope-and-trend-removal.md",
@@ -77,6 +78,7 @@ APPROVED_DOCS = {
     "docs/superpowers/plans/2026-07-20-global-brand-comprehensive-ranking-trends.md",
     "docs/superpowers/plans/2026-07-23-daily-latest-period-analytics-cache.md",
     "docs/superpowers/plans/2026-07-23-rabbitmq-broker-redis-cache.md",
+    "docs/superpowers/plans/2026-07-27-brand-sentiment-analysis.md",
     "docs/superpowers/specs/2026-07-07-ai-generation-enable-thinking-design.md",
     "docs/superpowers/specs/2026-07-08-report-modules-enhancement-design.md",
     "docs/superpowers/specs/2026-07-09-stop-monitoring-molizhishu-design.md",
@@ -90,6 +92,7 @@ APPROVED_DOCS = {
     "docs/superpowers/specs/2026-07-15-playwright-local-base-image-design.md",
     "docs/superpowers/specs/2026-07-17-rank-competitiveness-score-design.md",
     "docs/superpowers/specs/2026-07-21-brand-comprehensive-rank-platform-scope-design.md",
+    "docs/superpowers/specs/2026-07-27-brand-sentiment-analysis-design.md",
 }
 
 REMOVED_LEGACY_DOCS = {
