@@ -410,6 +410,23 @@ def _resolve_run_provider_modes(
     )
 
 
+def _resolve_run_provider_screenshot(
+    payload: RunCreate, project: MonitorProject
+) -> int:
+    # 三级优先级：显式运行级传值 > 项目 monitor-setup 值 > schema 校验器回填的全局默认。
+    # 仅 molizhishu 运行继承项目级截图策略；official 等其他来源固定为 0。
+    # apply_molizhishu_default_screenshot 校验器用 object.__setattr__ 回填全局默认，不写入
+    # model_fields_set，因此此处仍能区分「客户端显式传值」与「校验器兜底」。
+    if "provider_screenshot" in payload.model_fields_set:
+        return payload.provider_screenshot
+    if (
+        payload.collection_source.value == "molizhishu"
+        and project.provider_screenshot is not None
+    ):
+        return project.provider_screenshot
+    return payload.provider_screenshot
+
+
 # 创建监测运行、扇出 QueryTask 并启动采集
 def create_run(db: Session, payload: RunCreate) -> MonitorRun:
     project, prompt_set, prompts, platforms, resolved_platform_codes = prepare_run_create(
@@ -421,6 +438,7 @@ def create_run(db: Session, payload: RunCreate) -> MonitorRun:
     provider_mode_by_platform = _resolve_run_provider_modes(
         project, payload, resolved_platform_codes, molizhishu_mappings
     )
+    provider_screenshot = _resolve_run_provider_screenshot(payload, project)
     task_count = len(prompts) * len(platforms)
     run = MonitorRun(
         run_no=_new_run_no(),
@@ -435,7 +453,7 @@ def create_run(db: Session, payload: RunCreate) -> MonitorRun:
         collection_source=payload.collection_source.value,
         aidso_thinking_enabled_by_platform={},
         provider_mode_by_platform=provider_mode_by_platform,
-        provider_screenshot=payload.provider_screenshot,
+        provider_screenshot=provider_screenshot,
         region_code=payload.region_code,
         provider_callback_url=payload.provider_callback_url,
         platform_codes=resolved_platform_codes,

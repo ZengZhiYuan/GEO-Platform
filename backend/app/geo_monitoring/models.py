@@ -68,6 +68,9 @@ class MonitorProject(BaseModel):
     search_enabled_by_platform: Mapped[dict] = mapped_column(
         JSON_VALUE, default=dict, server_default=text("'{}'"), nullable=False
     )
+    provider_screenshot: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, default=None
+    )
     monitoring_paused: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false"), nullable=False
     )

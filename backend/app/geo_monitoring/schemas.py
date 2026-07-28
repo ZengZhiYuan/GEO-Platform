@@ -782,7 +782,12 @@ class RunCreate(BaseModel):
         ):
             from app.core.config import settings
 
-            self.provider_screenshot = settings.MOLIZHISHU_DEFAULT_SCREENSHOT
+            # 用 object.__setattr__ 回填默认值，避免普通赋值把 provider_screenshot 写入
+            # model_fields_set，保证「客户端是否显式传值」信号在服务层 _resolve_run_provider_screenshot
+            # 中仍可区分（显式 > 项目值 > 全局默认三级优先级）。
+            object.__setattr__(
+                self, "provider_screenshot", settings.MOLIZHISHU_DEFAULT_SCREENSHOT
+            )
         return self
 
     @field_validator("platform_codes")
@@ -1316,6 +1321,7 @@ class MonitorSetupSave(BaseModel):
     selected_platform_codes: list[str] = Field(default_factory=list)
     deep_thinking_enabled_by_platform: dict[str, bool] = Field(default_factory=dict)
     search_enabled_by_platform: dict[str, bool] = Field(default_factory=dict)
+    provider_screenshot: StrictInt | None = None
     activate_prompt_set: bool = False
 
     @field_validator("selected_platform_codes")
@@ -1331,6 +1337,17 @@ class MonitorSetupSave(BaseModel):
         cls, value: dict[str, bool]
     ) -> dict[str, bool]:
         return {code.strip(): bool(enabled) for code, enabled in value.items() if code.strip()}
+
+    @field_validator("provider_screenshot")
+    @classmethod
+    def validate_provider_screenshot(cls, value: int | None) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("provider_screenshot 必须为整数 0、1 或 2")
+        if value not in PROVIDER_SCREENSHOT_VALUES:
+            raise ValueError("provider_screenshot 只允许 0、1 或 2")
+        return value
 
 
 class ProjectSetupCreate(BaseModel):
