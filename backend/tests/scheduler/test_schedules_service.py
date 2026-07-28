@@ -445,3 +445,17 @@ def test_fire_schedule_repeated_pre_commit_failure_reuses_failed_log(
     assert len(logs) == 1  # 复用，不是重复插入
     assert logs[0].status == "failed"
     assert logs[0].error_code == "RuntimeError"
+
+
+def test_fire_schedule_inherits_project_provider_screenshot(db, schedule_setup):
+    from app.geo_monitoring.models import MonitorProject
+
+    schedule = _create_schedule(db, schedule_setup["project_id"])
+    project = db.get(MonitorProject, schedule_setup["project_id"])
+    project.provider_screenshot = 1
+    db.commit()
+
+    planned = datetime(2026, 6, 17, 1, 0, tzinfo=timezone.utc)
+    run = schedule_service.fire_schedule(db, schedule.id, planned)
+
+    assert run.provider_screenshot == 1

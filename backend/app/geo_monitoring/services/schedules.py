@@ -442,6 +442,7 @@ def _create_scheduled_run(
         _collection_max_attempts,
         _new_run_no,
         _resolve_run_provider_modes,
+        _resolve_run_provider_screenshot,
         _start_collection,
         prepare_run_create,
     )
@@ -467,6 +468,7 @@ def _create_scheduled_run(
     provider_mode_by_platform = _resolve_run_provider_modes(
         project, payload, resolved_platform_codes, molizhishu_mappings
     )
+    provider_screenshot = _resolve_run_provider_screenshot(payload, project)
     task_count = len(prompts) * len(platforms)
     run = MonitorRun(
         run_no=_new_run_no(),
@@ -482,7 +484,7 @@ def _create_scheduled_run(
         collection_source=payload.collection_source.value,
         aidso_thinking_enabled_by_platform={},
         provider_mode_by_platform=provider_mode_by_platform,
-        provider_screenshot=payload.provider_screenshot,
+        provider_screenshot=provider_screenshot,
         region_code=payload.region_code,
         provider_callback_url=payload.provider_callback_url,
         platform_codes=resolved_platform_codes,
