@@ -25,6 +25,7 @@ from app.geo_monitoring.services.analytics_cache import (
     build_analytics_revision,
     cache_aside_get_or_build,
     canonical_window_days,
+    is_canonical_endpoint_params,
     redacted_analytics_cache_target,
     standard_window_bounds,
 )
@@ -690,9 +691,33 @@ def test_cache_aside_apis_call_scope_builders_not_public_wrappers():
             "_build_competitor_analysis_from_scope",
             "competitor_analysis_service.get_competitor_analysis(",
         ),
+        (
+            competitor_api.get_global_rank_competitiveness,
+            "_build_global_rank_from_scope",
+            "competitor_analysis_service.get_global_rank_competitiveness(",
+        ),
     )
     for handler, builder_name, forbidden_public in cases:
         src = inspect.getsource(handler)
         assert builder_name in src
         assert "cache_aside_get_or_build" in src
         assert forbidden_public not in src
+
+
+def test_global_rank_prompt_filter_is_not_canonical_cache_params():
+    """全品牌榜默认分页仍命中 canonical 7/30 天缓存；任何 prompt/平台筛选
+    使参数偏离 canonical -> 绕过缓存（最高风险回归：默认路径不得带 platform_codes/
+    prompt_ids 键，否则所有用户的标准缓存失效）。"""
+    assert is_canonical_endpoint_params(
+        "competitor_global_rank",
+        {"page": 1, "page_size": 20},
+    )
+    assert not is_canonical_endpoint_params(
+        "competitor_global_rank",
+        {
+            "page": 1,
+            "page_size": 20,
+            "platform_codes": [],
+            "prompt_ids": [1, 2],
+        },
+    )
