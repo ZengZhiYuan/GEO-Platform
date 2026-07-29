@@ -34,7 +34,7 @@ _session_factory: Callable[[], Session] | None = None
 
 # §4.1 标准预热 endpoint 与 canonical 默认参数。
 _WARM_ENDPOINTS: tuple[tuple[str, dict[str, Any]], ...] = (
-    ("dashboard_overview", {}),
+    ("dashboard_overview", {"shape": "overview_preview_v2"}),
     ("competitor_analysis", {"brand_scope": "top5"}),
     ("competitor_global_rank", {"page": 1, "page_size": 20}),
     ("conversation_questions", {"page": 1, "page_size": 10, "shape": "answer_row_v1"}),

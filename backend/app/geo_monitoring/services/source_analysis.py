@@ -597,36 +597,47 @@ def _build_site_rows(
     platform_columns: list[str],
     metric: str,
     total_links: int,
+    include_platform_values: bool = True,
 ) -> list[dict[str, Any]]:
     by_site: dict[tuple[str, str], dict[str, Any]] = {}
-    platform_totals = {
-        code: sum(row.citation_count for row in rows if row.platform_code == code)
-        for code in platform_columns
-    }
+    # include_platform_values=False（总览预览）：跳过每平台分桶、引用率、展示值与列表构造，
+    # 站点级 link_count / citation_rate / display_value 仍照常计算。
+    platform_totals = (
+        {
+            code: sum(row.citation_count for row in rows if row.platform_code == code)
+            for code in platform_columns
+        }
+        if include_platform_values
+        else {}
+    )
 
     for row in rows:
         display_code, display_label = resolve_display_source_type(row.source_type)
         site_key = (row.domain, row.source_name or "")
-        site = by_site.setdefault(
-            site_key,
-            {
+        site = by_site.get(site_key)
+        if site is None:
+            site = {
                 "domain": row.domain,
                 "source_name": row.source_name,
                 "source_type": display_code,
                 "source_type_label": display_label,
                 "link_count": 0,
-                "platform_values": {
+            }
+            if include_platform_values:
+                site["platform_values"] = {
                     code: {
                         "platform_code": code,
                         "link_count": 0,
                         "has_citation_data": platform_totals.get(code, 0) > 0,
                     }
                     for code in platform_columns
-                },
-            },
-        )
+                }
+            by_site[site_key] = site
         site["link_count"] += row.citation_count
-        if row.platform_code in site["platform_values"]:
+        if (
+            include_platform_values
+            and row.platform_code in site["platform_values"]
+        ):
             site["platform_values"][row.platform_code]["link_count"] += row.citation_count
 
     site_rows: list[dict[str, Any]] = []
@@ -638,20 +649,21 @@ def _build_site_rows(
             link_count=site["link_count"],
             citation_rate=site_rate,
         )
-        platform_values = []
-        for code in platform_columns:
-            bucket = site["platform_values"][code]
-            platform_rate = _decimal_str(
-                compute_rate(bucket["link_count"], platform_totals.get(code, 0))
-            )
-            bucket["citation_rate"] = platform_rate
-            bucket["display_value"] = _display_value(
-                metric=metric,
-                link_count=bucket["link_count"],
-                citation_rate=platform_rate,
-            )
-            platform_values.append(bucket)
-        site["platform_values"] = platform_values
+        if include_platform_values:
+            platform_values = []
+            for code in platform_columns:
+                bucket = site["platform_values"][code]
+                platform_rate = _decimal_str(
+                    compute_rate(bucket["link_count"], platform_totals.get(code, 0))
+                )
+                bucket["citation_rate"] = platform_rate
+                bucket["display_value"] = _display_value(
+                    metric=metric,
+                    link_count=bucket["link_count"],
+                    citation_rate=platform_rate,
+                )
+                platform_values.append(bucket)
+            site["platform_values"] = platform_values
         site_rows.append(site)
 
     site_rows.sort(
@@ -750,10 +762,13 @@ def get_source_analysis(
     metric: str = "links",
     page: int = 1,
     page_size: int = 10,
+    include_platform_values: bool = True,
 ) -> dict[str, Any]:
     """聚合信源引用分析页 KPI、类型分布、站点矩阵。
 
     ``run_ids`` 用于期间 SourceStat 池化（Dashboard overview）；未传时保持单 Run。
+    ``include_platform_values=False``（总览预览内部使用）跳过站点平台矩阵构造；
+    独立信源接口保持默认完整数据。
     """
     from app.geo_monitoring.services.prompt_taxonomy_filter import (
         resolve_filtered_prompt_ids,
@@ -857,6 +872,7 @@ def get_source_analysis(
         platform_columns=platform_columns,
         metric=normalized_metric,
         total_links=total_links,
+        include_platform_values=include_platform_values,
     )
     total_sites = len(site_rows)
     start_index = max(page - 1, 0) * page_size
