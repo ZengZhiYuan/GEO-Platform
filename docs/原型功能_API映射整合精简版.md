@@ -9,7 +9,7 @@
 原型图中展示的核心功能已经基本具备后端接口支撑：
 
 - 项目管理：首页直接展示所有项目；`GET /projects/overview` 已聚合品牌词/竞品/平台端图标/状态标签/更新时间，并支撑进入监测详情、编辑配置、暂停/恢复、删除前检查等动作。
-- 创建监测项目：向导草稿、平台端字典、Prompt 类型字典、AI 生成品牌词/竞品/问题、一步创建与完整配置保存均已覆盖；AI 生成监测问题返回扁平 `questions` 与分组 `groups`，前端可按核心词/意图分组展示候选。
+- 创建监测项目：向导草稿、平台端字典、Prompt 类型字典、AI 生成品牌词/竞品/问题、一步创建与完整配置保存均已覆盖；AI 生成监测问题返回按意图分类、核心词和问题三层组织的 `groups`，前端按该结构渲染，保存时遍历树写入 `ai_questions[]`。
 - 数据大盘：页面级总览、平台/时间筛选、趋势、竞品/信源/问题预览、综合排名 KPI、报告生成下载均已覆盖。
 - 竞品分析：页面级聚合、行业基准、品牌维度趋势快照、排名竞争力榜、全品牌综合排名榜均已覆盖。
 - AI 对话记录：按问题聚合、问题下多平台回答详情、高频评价标签、CSV 导出均已覆盖。
@@ -179,7 +179,7 @@
 | --- | --- |
 | 回填问题列表和意图分类 | `GET /projects/{project_id}/monitor-setup` + `GET /prompt-types` |
 | 从模板添加问题 | `GET /prompt-library` 获取模板，前端加入草稿；模板中的 `{brand_name}` 在保存 `library_prompt_code` 时由后端渲染为目标品牌名 |
-| AI 重新生成问题 | `POST /projects/{project_id}/ai/questions:generate`，返回 `groups` 与扁平 `questions`；前端优先按 `groups` 展示，用户选择后加入草稿 |
+| AI 重新生成问题 | `POST /projects/{project_id}/ai/questions:generate`，返回按意图分类、核心词和问题三层组织的 `groups`；前端按该结构渲染，保存时遍历树写入 `ai_questions[]` |
 | 手动新增/编辑/删除问题 | 前端先改本地草稿 |
 | 保存并启用新问题集 | `PUT /projects/{project_id}/monitor-setup`，传 `activate_prompt_set=true` |
 
@@ -245,12 +245,12 @@
 | --- | --- |
 | AI 生成品牌词 | `POST /ai/brand-words:generate`（推荐）或 `POST /projects/{project_id}/ai/brand-words:generate`（已创建项目） → 用户选择候选 → 写入草稿 `brand.brand_words` |
 | AI 生成竞品 | `POST /ai/competitors:generate`（推荐）或 `POST /projects/{project_id}/ai/competitors:generate` → 用户选择候选 → 写入草稿 `competitors[]` |
-| AI 生成监测问题 | `POST /ai/questions:generate`（推荐）或 `POST /projects/{project_id}/ai/questions:generate` → 按 `groups` 展示核心词/意图分组候选，用户选择后写入草稿 `ai_questions[]` |
+| AI 生成监测问题 | `POST /ai/questions:generate`（推荐）或 `POST /projects/{project_id}/ai/questions:generate` → 返回按意图分类、核心词和问题三层组织的 `groups`；前端按该结构渲染，保存时遍历树写入 `ai_questions[]` |
 
-生成接口只返回候选，不落库。真正保存发生在 `PUT /monitor-setup` 或 `POST /projects:setup`。监测问题生成的 `limit` 表示每个核心词/兜底意图的问题数，范围 1–10；扁平 `questions` 字段保留用于兼容旧前端。
+生成接口只返回候选，不落库。真正保存发生在 `PUT /monitor-setup` 或 `POST /projects:setup`。监测问题生成的 `limit` 表示每个核心词/兜底意图的问题数，默认 2、范围 1–10；接口返回按意图分类、核心词和问题三层组织的 `groups`，前端按该结构渲染，保存时遍历树写入 `ai_questions[]`。
 
 - **深度思考 `enable_thinking`：** 三个 AI 生成接口（品牌词 / 竞品 / 监测问题）均支持可选 `enable_thinking`（默认 `false`）。创建向导默认不开启；如需更高质量候选可显式传 `true`，但响应时间会显著增加（可能到分钟级），建议同时确认后端超时配置。
-- **核心词模式 `question_mode`：** 监测问题生成支持 `question_mode=core_keyword` + `core_keyword`，围绕单个核心词生成 1 组问题（与默认 `brand` 品牌名模式二选一）；两种模式响应结构一致（`groups` + 扁平 `questions`）。
+- **意图与核心词入参 `prompt_type` / `core_keywords`：** 监测问题生成支持可选 `prompt_type`（单个意图编码，不传则生成全部五类意图）与可选 `core_keywords`（核心词列表）。合法组合：二者都不传则 LLM 自由归纳五类意图、每个意图约 1 个核心词；只传 `prompt_type` 则仅生成该 1 类意图、核心词由 LLM 归纳；同时传 `prompt_type` 与 `core_keywords`(N 个) 则仅生成该 1 类意图、核心词限定为这 N 个。`core_keywords` 必须配合 `prompt_type` 使用，单独传 `core_keywords`（不传 `prompt_type`）返回 `422`。无论哪种组合，响应均为按意图分类、核心词和问题三层组织的 `groups`。
 
 ### 5.4 完成创建按钮
 

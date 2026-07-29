@@ -1,11 +1,12 @@
 """分析范围筛选项与 Prompt ID 过滤。
 
-- 选项接口：按 prompt_type / core_keyword_ids 返回核心词与监测问题
+- 选项接口：一次返回项目意图→核心词→问题整树（前端本地联动）
 - 页面级聚合：仅按 ``prompt_ids`` 过滤
 """
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Collection, Sequence
 from typing import Any
 
@@ -14,7 +15,11 @@ from sqlalchemy.orm import Session
 
 from app.geo_monitoring.models import CoreKeyword, Prompt, PromptSet
 from app.geo_monitoring.repositories import prompts as prompt_repo
-from app.geo_monitoring.services.metadata import expand_prompt_type_compatible_values
+from app.geo_monitoring.services.metadata import (
+    expand_prompt_type_compatible_values,
+    list_prompt_types,
+    resolve_prompt_type_label,
+)
 from app.geo_monitoring.services.projects import require_active_project
 
 
@@ -114,38 +119,76 @@ def _resolve_prompt_set_id(db: Session, project_id: int) -> int | None:
     return draft.id if draft is not None else None
 
 
+def _canonical_prompt_type(prompt_type: str | None) -> tuple[str, str]:
+    """将存储层 prompt_type 归一为字典 code + 展示标签。"""
+    raw = (prompt_type or "").strip()
+    if not raw:
+        return "", ""
+    expanded = expand_prompt_type_compatible_values(raw)
+    if expanded:
+        code = str(expanded[0])
+        return code, resolve_prompt_type_label(code)
+    return raw, resolve_prompt_type_label(raw)
+
+
+def _prompt_type_codes() -> list[str]:
+    return [str(item["code"]) for item in list_prompt_types().get("items", [])]
+
+
+def _keyword_sort_key(
+    kid: int | None, *, keywords_by_id: dict[int, CoreKeyword]
+) -> tuple[int, int, int]:
+    if kid is None:
+        return (1, 10**9, 10**9)
+    item = keywords_by_id.get(kid)
+    if item is None:
+        return (1, 10**9, kid)
+    return (0, int(item.sort_order or 0), int(item.id))
+
+
 def list_analysis_filter_options(
     db: Session,
     project_id: int,
-    *,
-    prompt_type: str | None = None,
-    core_keyword_ids: Collection[int] | None = None,
 ) -> dict[str, Any]:
-    """按分析意图和/或核心词返回可选核心词与监测问题。
+    """返回当前项目创建时配置的意图→核心词→监测问题整树。
 
-    ``core_keywords``: ``[{id, keyword}]``
-    ``prompts``: ``[{id, prompt_text}]``
+    数据来自 active（无则 draft）Prompt 集中 enabled 且未删除的问题；
+    兼容历史 ``recommendation`` 等别名，归并到字典意图 code。
+    前端本地做级联；本接口不做 ``prompt_type`` / ``core_keyword_ids`` 过滤。
     """
     require_active_project(db, project_id)
     prompt_set_id = _resolve_prompt_set_id(db, project_id)
     if prompt_set_id is None:
-        return {"core_keywords": [], "prompts": []}
+        return {"intents": []}
 
-    conditions: list[Any] = [
-        Prompt.prompt_set_id == prompt_set_id,
-        Prompt.is_deleted.is_(False),
-        Prompt.enabled.is_(True),
-    ]
-    type_values = expand_prompt_type_compatible_values(prompt_type)
-    if type_values is not None:
-        if not type_values:
-            return {"core_keywords": [], "prompts": []}
-        conditions.append(Prompt.prompt_type.in_(type_values))
-    keyword_ids = normalize_id_list(core_keyword_ids)
-    if keyword_ids is not None:
-        owned_keyword_ids = set(
+    prompts = list(
+        db.execute(
+            select(Prompt)
+            .where(
+                Prompt.prompt_set_id == prompt_set_id,
+                Prompt.is_deleted.is_(False),
+                Prompt.enabled.is_(True),
+            )
+            .order_by(Prompt.sort_order, Prompt.id)
+        )
+        .scalars()
+        .all()
+    )
+    if not prompts:
+        return {"intents": []}
+
+    keyword_ids = list(
+        dict.fromkeys(
+            int(prompt.core_keyword_id)
+            for prompt in prompts
+            if prompt.core_keyword_id is not None
+        )
+    )
+    keywords_by_id: dict[int, CoreKeyword] = {}
+    if keyword_ids:
+        keywords = list(
             db.execute(
-                select(CoreKeyword.id).where(
+                select(CoreKeyword).where(
                     CoreKeyword.project_id == project_id,
                     CoreKeyword.is_deleted.is_(False),
                     CoreKeyword.id.in_(keyword_ids),
@@ -154,53 +197,71 @@ def list_analysis_filter_options(
             .scalars()
             .all()
         )
-        keyword_ids = [kid for kid in keyword_ids if kid in owned_keyword_ids]
-        if not keyword_ids:
-            return {"core_keywords": [], "prompts": []}
-        conditions.append(Prompt.core_keyword_id.in_(keyword_ids))
+        keywords_by_id = {item.id: item for item in keywords}
 
-    prompts = list(
-        db.execute(
-            select(Prompt)
-            .where(*conditions)
-            .order_by(Prompt.sort_order, Prompt.id)
-        )
-        .scalars()
-        .all()
+    # intent_code -> keyword_id(or None) -> [prompt dict]
+    nested: dict[str, dict[int | None, list[dict[str, Any]]]] = defaultdict(
+        lambda: defaultdict(list)
     )
-    prompt_items = [
-        {"id": prompt.id, "prompt_text": prompt.prompt_text} for prompt in prompts
-    ]
-
-    linked_keyword_ids = list(
-        dict.fromkeys(
+    intent_labels: dict[str, str] = {}
+    for prompt in prompts:
+        intent_code, intent_label = _canonical_prompt_type(prompt.prompt_type)
+        if not intent_code:
+            continue
+        intent_labels[intent_code] = intent_label
+        keyword_id = (
             int(prompt.core_keyword_id)
-            for prompt in prompts
             if prompt.core_keyword_id is not None
+            else None
         )
-    )
-    if not linked_keyword_ids:
-        return {"core_keywords": [], "prompts": prompt_items}
+        if keyword_id is not None and keyword_id not in keywords_by_id:
+            keyword_id = None
+        nested[intent_code][keyword_id].append(
+            {"id": prompt.id, "prompt_text": prompt.prompt_text}
+        )
 
-    keywords = list(
-        db.execute(
-            select(CoreKeyword)
-            .where(
-                CoreKeyword.project_id == project_id,
-                CoreKeyword.is_deleted.is_(False),
-                CoreKeyword.id.in_(linked_keyword_ids),
+    type_codes = _prompt_type_codes()
+
+    def _intent_sort_key(prompt_type: str) -> tuple[int, str]:
+        try:
+            return type_codes.index(prompt_type), prompt_type
+        except ValueError:
+            return len(type_codes), prompt_type
+
+    intents: list[dict[str, Any]] = []
+    for intent_code in sorted(nested.keys(), key=_intent_sort_key):
+        keyword_map = nested[intent_code]
+        core_keywords: list[dict[str, Any]] = []
+        for kid in sorted(
+            keyword_map.keys(),
+            key=lambda value: _keyword_sort_key(
+                value, keywords_by_id=keywords_by_id
+            ),
+        ):
+            if kid is None:
+                core_keywords.append(
+                    {
+                        "id": None,
+                        "keyword": None,
+                        "prompts": keyword_map[kid],
+                    }
+                )
+                continue
+            item = keywords_by_id[kid]
+            core_keywords.append(
+                {
+                    "id": item.id,
+                    "keyword": item.keyword,
+                    "prompts": keyword_map[kid],
+                }
             )
-            .order_by(CoreKeyword.sort_order, CoreKeyword.id)
+        intents.append(
+            {
+                "prompt_type": intent_code,
+                "prompt_type_label": intent_labels.get(
+                    intent_code, resolve_prompt_type_label(intent_code)
+                ),
+                "core_keywords": core_keywords,
+            }
         )
-        .scalars()
-        .all()
-    )
-    # 保持与问题命中顺序一致：先按 linked 顺序，再补库内其余顺序字段
-    by_id = {item.id: item for item in keywords}
-    ordered = [by_id[kid] for kid in linked_keyword_ids if kid in by_id]
-    return {
-        "core_keywords": [
-            {"id": item.id, "keyword": item.keyword} for item in ordered
-        ],
-        "prompts": prompt_items,
-    }
+    return {"intents": intents}

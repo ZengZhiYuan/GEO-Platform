@@ -127,7 +127,12 @@ def _seed_run_without_analysis(db) -> dict[str, Any]:
     )
     db.add(answer)
     db.commit()
-    return {"project_id": project.id, "run_id": run.id, "collected_at": now}
+    return {
+        "project_id": project.id,
+        "run_id": run.id,
+        "prompt_id": prompt.id,
+        "collected_at": now,
+    }
 
 
 @pytest.fixture
@@ -842,7 +847,12 @@ def _seed_board_run(
             )
         )
         db.commit()
-        return {"project_id": project.id, "run_id": run.id, "brand_ids": brand_ids}
+        return {
+            "project_id": project.id,
+            "run_id": run.id,
+            "prompt_id": prompt.id,
+            "brand_ids": brand_ids,
+        }
 
 
 def _seed_molizhishu_competitor_run(session_factory) -> dict[str, Any]:
@@ -1653,6 +1663,7 @@ def _seed_molizhishu_global_rank_run(
         return {
             "project_id": project.id,
             "run_id": run.id,
+            "prompt_id": prompt.id,
             "target_brand_id": target.id,
             "competitor_brand_ids": {
                 name: comp.id for name, comp in competitor_brands.items()
@@ -1702,7 +1713,8 @@ def test_competitor_analysis_global_rank_not_compressed_by_configured_filter(
     # 全品牌榜走独立接口，复用同一聚合口径
     global_data = client.get(
         f"/api/geo-monitoring/projects/{project_id}"
-        "/competitor-analysis/global-rank-competitiveness"
+        "/competitor-analysis/global-rank-competitiveness",
+        params={"prompt_ids": seeded["prompt_id"]},
     ).json()["data"]
     GlobalBrandRankingPageRead.model_validate(global_data)
     global_items = global_data["items"]
@@ -1775,7 +1787,8 @@ def test_competitor_analysis_global_rank_filter_recomputes_live(
 
     all_global = client.get(
         f"/api/geo-monitoring/projects/{project_id}"
-        "/competitor-analysis/global-rank-competitiveness"
+        "/competitor-analysis/global-rank-competitiveness",
+        params={"prompt_ids": seeded["prompt_id"]},
     ).json()["data"]
     GlobalBrandRankingPageRead.model_validate(all_global)
     # 新契约：brand_key 字段已移除，改用 brand_name；ranking_scope 固定 all_rankings
@@ -1793,7 +1806,10 @@ def test_competitor_analysis_global_rank_filter_recomputes_live(
     filtered_global = client.get(
         f"/api/geo-monitoring/projects/{project_id}"
         "/competitor-analysis/global-rank-competitiveness",
-        params={"platform_codes": ["molizhishu_doubao_web"]},
+        params={
+            "prompt_ids": seeded["prompt_id"],
+            "platform_codes": ["molizhishu_doubao_web"],
+        },
     ).json()["data"]
     assert filtered_global["items"][0]["is_target"] is True
     # 新契约：未观察的配置品牌（竞品A 在两平台 provider 排名中均未出现）不再补零分桶，
@@ -1852,7 +1868,8 @@ def test_competitor_analysis_configured_scope_for_official_run(client, session_f
 
     global_data = client.get(
         f"/api/geo-monitoring/projects/{project_id}"
-        "/competitor-analysis/global-rank-competitiveness"
+        "/competitor-analysis/global-rank-competitiveness",
+        params={"prompt_ids": seeded["prompt_id"]},
     ).json()["data"]
     GlobalBrandRankingPageRead.model_validate(global_data)
     assert global_data["items"] == []
@@ -1921,8 +1938,14 @@ def test_global_rank_competitiveness_pagination(client, session_factory):
         "/competitor-analysis/global-rank-competitiveness"
     )
 
-    page1 = client.get(base, params={"page": 1, "page_size": 2}).json()["data"]
-    page2 = client.get(base, params={"page": 2, "page_size": 2}).json()["data"]
+    page1 = client.get(
+        base,
+        params={"prompt_ids": seeded["prompt_id"], "page": 1, "page_size": 2},
+    ).json()["data"]
+    page2 = client.get(
+        base,
+        params={"prompt_ids": seeded["prompt_id"], "page": 2, "page_size": 2},
+    ).json()["data"]
 
     assert page1["total"] == 5
     assert page1["cohort_size"] == 5
@@ -1953,11 +1976,13 @@ def test_global_rank_competitiveness_v1_prefix_matches_v0(client, session_factor
     project_id = seeded["project_id"]
     v0 = client.get(
         f"/api/geo-monitoring/projects/{project_id}"
-        "/competitor-analysis/global-rank-competitiveness"
+        "/competitor-analysis/global-rank-competitiveness",
+        params={"prompt_ids": seeded["prompt_id"]},
     ).json()["data"]
     v1 = client.get(
         f"/api/v1/geo-monitoring/projects/{project_id}"
-        "/competitor-analysis/global-rank-competitiveness"
+        "/competitor-analysis/global-rank-competitiveness",
+        params={"prompt_ids": seeded["prompt_id"]},
     ).json()["data"]
     # 新契约：ranking_scope 固定 all_rankings；两前缀行为完全一致
     assert v0["ranking_scope"] == "all_rankings"
@@ -1985,6 +2010,69 @@ def test_global_rank_competitiveness_run_id_belongs_to_other_project(
         params={"run_id": seeded_a["run_id"]},
     )
     assert response.json()["code"] == 40400
+
+
+def test_global_rank_competitiveness_requires_prompt_ids_when_run_exists(
+    client, session_factory
+):
+    """全品牌排名按问题维度统计：命中 Run 后不传 prompt_ids 视为参数缺失，
+    返回 code=422；无 Run 时维持返回空榜的容错，不报错。"""
+    seeded = _seed_molizhishu_global_rank_run(
+        session_factory,
+        platforms=(
+            (
+                "molizhishu_doubao_web",
+                "豆包",
+                [{"brand": "target", "normalized_name": "目标品牌", "rank": 1}],
+            ),
+        ),
+        competitors=(),
+    )
+    project_id = seeded["project_id"]
+    base = (
+        f"/api/geo-monitoring/projects/{project_id}"
+        "/competitor-analysis/global-rank-competitiveness"
+    )
+    # 命中 Run 但不传 prompt_ids -> 422
+    missing = client.get(base).json()
+    assert missing["code"] == 422
+    assert "prompt_ids" in missing["message"]
+
+    # 传空列表同样视为缺失 -> 422
+    empty = client.get(
+        base,
+        params=[("prompt_ids", "")],
+    ).json()
+    assert empty["code"] == 422
+
+    # 传合法 prompt_ids 后正常返回（code=0），证明仅缺失场景才报错
+    ok = client.get(
+        base,
+        params={"prompt_ids": seeded["prompt_id"]},
+    ).json()
+    assert ok["code"] == 0
+
+
+def test_global_rank_competitiveness_no_run_still_returns_empty_envelope(
+    client, session_factory
+):
+    """无 Run 时（anchor_run_id 为 None）维持容错：返回空榜而非 422，
+    即使不传 prompt_ids。"""
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="无 Run 项目", status="active", official_domain="norun.com"
+        )
+        db.add(project)
+        db.commit()
+        project_id = project.id
+
+    data = client.get(
+        f"/api/geo-monitoring/projects/{project_id}"
+        "/competitor-analysis/global-rank-competitiveness"
+    ).json()["data"]
+    assert data["items"] == []
+    assert data["total"] == 0
+    assert data["ranking_scope"] == "all_rankings"
 
 
 # ---------------------------------------------------------------------------
@@ -3059,7 +3147,7 @@ def test_global_rank_competitiveness_period_merges_histograms_and_reranks(
     single = client.get(
         f"/api/geo-monitoring/projects/{project_id}"
         "/competitor-analysis/global-rank-competitiveness",
-        params={"run_id": run2},
+        params={"run_id": run2, "prompt_ids": q1_id},
     ).json()["data"]
     single_by_id = {
         item["brand_id"]: item for item in single["items"] if item["brand_id"]
@@ -3070,6 +3158,7 @@ def test_global_rank_competitiveness_period_merges_histograms_and_reranks(
         f"/api/geo-monitoring/projects/{project_id}"
         "/competitor-analysis/global-rank-competitiveness",
         params={
+            "prompt_ids": q1_id,
             "start_at": "2026-07-14T00:00:00",
             "end_at": "2026-07-15T23:59:59",
         },
@@ -4059,13 +4148,20 @@ def test_global_rank_alias_dedup_min_all_rank(client, session_factory):
                 ]
             )
             db.commit()
-            return {"project_id": project.id, "run_id": run.id}
+            return {
+                "project_id": project.id,
+                "run_id": run.id,
+                "prompt_id": prompt.id,
+            }
 
     seeded = _seed_alias_run(session_factory)
     data = client.get(
         f"/api/geo-monitoring/projects/{seeded['project_id']}"
         "/competitor-analysis/global-rank-competitiveness",
-        params={"run_id": seeded["run_id"]},
+        params={
+            "run_id": seeded["run_id"],
+            "prompt_ids": seeded["prompt_id"],
+        },
     ).json()["data"]
     GlobalBrandRankingPageRead.model_validate(data)
     # 去重后该 brand_id 仅 1 条答案 -> 取 MIN(all_rank)=1
@@ -4209,15 +4305,20 @@ def test_global_rank_mention_rank_differs_from_comprehensive_rank(
             # 用 q1/deepseek 组合，避免与品牌A 的 (q1,doubao)/(q2,deepseek) 唯一键冲突
             _add(q1.id, "molizhishu_deepseek_web", brand_b, 1, "B1")
             db.commit()
-            return {"project_id": project.id, "run_id": run.id}
+            return {
+                "project_id": project.id,
+                "run_id": run.id,
+                "prompt_ids": [q1.id, q2.id],
+            }
 
     seeded = _seed_diverging_run(session_factory)
     project_id = seeded["project_id"]
     run_id = seeded["run_id"]
+    prompt_ids = seeded["prompt_ids"]
     data = client.get(
         f"/api/geo-monitoring/projects/{project_id}"
         "/competitor-analysis/global-rank-competitiveness",
-        params={"run_id": run_id},
+        params={"run_id": run_id, "prompt_ids": prompt_ids},
     ).json()["data"]
     GlobalBrandRankingPageRead.model_validate(data)
     by_name = {item["brand_name"]: item for item in data["items"]}
@@ -4235,12 +4336,22 @@ def test_global_rank_mention_rank_differs_from_comprehensive_rank(
     page1 = client.get(
         f"/api/geo-monitoring/projects/{project_id}"
         "/competitor-analysis/global-rank-competitiveness",
-        params={"run_id": run_id, "page": 1, "page_size": 1},
+        params={
+            "run_id": run_id,
+            "prompt_ids": prompt_ids,
+            "page": 1,
+            "page_size": 1,
+        },
     ).json()["data"]
     page2 = client.get(
         f"/api/geo-monitoring/projects/{project_id}"
         "/competitor-analysis/global-rank-competitiveness",
-        params={"run_id": run_id, "page": 2, "page_size": 1},
+        params={
+            "run_id": run_id,
+            "prompt_ids": prompt_ids,
+            "page": 2,
+            "page_size": 1,
+        },
     ).json()["data"]
     # 第二页品牌B 的 mention_rank==2（延续全量，不从 1 重编号）
     assert page2["items"][0]["brand_name"] == "品牌B"
@@ -4283,7 +4394,8 @@ def test_global_rank_empty_data_variants(client, session_factory):
         official = _seed_run_without_analysis(db)
     official_data = client.get(
         f"/api/geo-monitoring/projects/{official['project_id']}"
-        "/competitor-analysis/global-rank-competitiveness"
+        "/competitor-analysis/global-rank-competitiveness",
+        params={"prompt_ids": official["prompt_id"]},
     ).json()["data"]
     _assert_empty_envelope(official_data)
 
@@ -4370,10 +4482,14 @@ def test_global_rank_empty_data_variants(client, session_factory):
         db.commit()
         no_rankings_project_id = project.id
         no_rankings_run_id = run.id
+        no_rankings_prompt_id = prompt.id
     no_rankings = client.get(
         f"/api/geo-monitoring/projects/{no_rankings_project_id}"
         "/competitor-analysis/global-rank-competitiveness",
-        params={"run_id": no_rankings_run_id},
+        params={
+            "run_id": no_rankings_run_id,
+            "prompt_ids": no_rankings_prompt_id,
+        },
     ).json()["data"]
     # items 为空但 valid_answer_count 必须保留真实值（>0）
     assert no_rankings["items"] == []
@@ -4430,7 +4546,12 @@ def test_global_rank_empty_data_variants(client, session_factory):
     beyond = client.get(
         f"/api/geo-monitoring/projects/{seeded_paged['project_id']}"
         "/competitor-analysis/global-rank-competitiveness",
-        params={"run_id": seeded_paged["run_id"], "page": 99, "page_size": 20},
+        params={
+            "run_id": seeded_paged["run_id"],
+            "prompt_ids": seeded_paged["prompt_ids"]["q1"],
+            "page": 99,
+            "page_size": 20,
+        },
     ).json()["data"]
     # items 为空，但 total/cohort_size 仍反映全量（1 个被提及品牌）
     assert beyond["items"] == []
