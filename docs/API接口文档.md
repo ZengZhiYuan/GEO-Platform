@@ -1737,50 +1737,53 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/competitors:generate" 
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
-| `brand_name` | string | 条件必填 | `""` | 目标品牌名（`max_length=255`）；`question_mode=brand` 时必填非空 |
+| `brand_name` | string | **是** | `""` | 目标品牌名（`max_length=255`），strip 后非空 |
 | `region` | string | 否 | — | 区域 |
 | `industry` | string | 否 | `文旅演艺` | 适用行业 |
-| `competitors` | string[] | 否 | `[]` | 竞品名称，用于对比类问题 |
+| `competitors` | string[] | **是** | `[]` | 竞品名称，用于对比类问题；去重后须非空（单项 `max_length=100`） |
 | `is_use_model` | boolean | 否 | `true` | 是否使用 `geo_prompt_library` 模板参考 |
-| `limit` | integer | 否 | `5` | **每个核心词/兜底意图的问题数**，1–10；传入 `>10` 返回 422 |
-| `question_mode` | string | 否 | `brand` | 生成模式：`brand`（围绕品牌名）或 `core_keyword`（围绕核心词） |
-| `core_keyword` | string/null | 条件必填 | `null` | 核心词（`max_length=100`）；`question_mode=core_keyword` 时必填且 strip 后非空 |
+| `limit` | integer | 否 | `2` | **每个核心词/兜底意图的问题数**，1–10；传入 `>10` 返回 422 |
+| `prompt_type` | string | 否 | — | 单个意图编码，可选值见下方说明；不传时生成全部五类意图 |
+| `core_keywords` | string[] | 否 | `[]` | 核心词列表，需配合 `prompt_type` 使用（单项 `max_length=100`） |
 | `enable_thinking` | boolean | 否 | `false` | 是否开启模型深度思考，详见 8.3 节说明 |
 
-**生成模式说明：**
+**入参组合说明：**
 
-- `question_mode=brand`（默认）：沿用原品牌名生成逻辑，`groups` 产出多个分组（LLM 按核心词或规则回退按 `prompt_type` 分组）。
-- `question_mode=core_keyword`：围绕传入的 `core_keyword` 生成，`groups` 固定返回 1 个分组（`core_keyword`=传入核心词，含 `limit` 条 questions）；LLM 失败时按核心词填充品牌/品类/竞品占位符的规则模板兜底。两种模式均复用 `AiQuestionsGenerateOut`（`groups` + `generation_method`）。
-- 条件校验失败返回 `422`，`message` 含类型 `brand_name_required`（brand 模式缺 `brand_name`）或 `core_keyword_required`（core_keyword 模式缺 `core_keyword`）。
+- 响应统一按意图（`prompt_type`）聚合 `groups`：外层意图组下再按核心词聚合问题，问题项从 1 开始编号；`prompt_type` 合法取值五类：`brand_sentiment`、`brand_info`、`category_sentiment`、`competitor_comparison`、`category_recommendation`。
+
+| `prompt_type` | `core_keywords` | 生成行为 |
+| --- | --- | --- |
+| 不传 | 不传 | LLM 自由归纳全部五类意图，每个意图约 1 个核心词 |
+| 传入 | 不传 | 仅生成该 1 类意图，核心词由 LLM 归纳 |
+| 传入 | 传入（N 个） | 仅生成该 1 类意图，核心词限定为这 N 个 |
+| 不传 | 传入 | **非法，返回 422**（`core_keywords_requires_prompt_type`） |
+
+- 必填校验失败返回 `422`：`brand_name_required`（缺 `brand_name`）、`competitors_required`（缺 `competitors`）；`prompt_type` 不在五类合法值内返回 `422`（`prompt_type_invalid`）。
 
 **出参 `data` 字段：**
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `questions` | array | 问题候选列表 |
-| `groups` | array | 分组后的问题候选，保留扁平 `questions` 作为向后兼容字段 |
+| `groups` | array | 按意图分类聚合的监测问题候选 |
 | `generation_method` | string | `llm` 或 `rule_fallback` |
 
-`questions[]` 元素：
+`groups[]` 元素（三层：意图 → 核心词 → 问题）：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `prompt_text` | string | 问题正文 |
-| `prompt_type` | string | 意图编码，对应 [10.5 Prompt 意图类型字典](#105-获取-prompt-意图类型字典) 五类 |
-| `core_keyword` | string/null | 关联核心词 |
+| `groups[].prompt_type` | string | 意图编码 |
+| `groups[].prompt_type_label` | string | 意图中文展示名 |
+| `groups[].core_keywords` | array | 该意图下按核心词聚合的问题 |
+| `groups[].core_keywords[].core_keyword` | string | 核心词 |
+| `groups[].core_keywords[].questions[].sequence` | integer | 同一核心词内从 1 开始的序号 |
+| `groups[].core_keywords[].questions[].prompt_text` | string | 监测问题正文 |
 
-`groups[]` 元素：
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `core_keyword` | string/null | LLM 模式按词库核心词分组时有值；规则兜底模式为 `null` |
-| `prompt_type` | string/null | 规则兜底模式按五类意图分组时有值；LLM 模式为 `null` |
-| `questions` | array | 该组下的问题列表，元素结构同 `questions[]` |
+> 同一 `prompt_type` 在整个响应中只出现一个组；同一组内相同核心词只出现一次。`prompt_type` 与 `core_keyword` 由其父层表达，问题项不重复返回这两个字段。
 
 **生成规则：**
 
 1. 当 `is_use_model=true` 时，从 `geo_prompt_library` 按 `industry` 筛选启用模板，再按 `default_core_keyword` 分组，随机选 5 组、每组随机 1 条，共最多 5 条模板参考。
-2. 将入参 payload 与模板参考组装为 LLM Prompt，优先按核心词分组生成监测问题：`groups[].core_keyword` 有值、`groups[].prompt_type=null`，每组最多 `limit` 条；默认模板参考最多覆盖 5 个核心词，`limit=5` 时常规目标量为 25 条。LLM 不可用或未配置时，按五类意图规则模板兜底：`groups[].core_keyword=null`、`groups[].prompt_type` 有值，每类生成 `limit` 条（**不透出词库原文**）。
+2. 将入参 payload 与模板参考组装为 LLM Prompt，按意图（`prompt_type`）聚合生成监测问题：相同意图合并为一个组，组内按核心词聚合，同一核心词下问题从 1 开始编号。默认模板参考最多覆盖 5 个核心词，`limit=2` 时常规目标量为 10 条。LLM 不可用或未配置时，按五类意图规则模板兜底，同样以意图 → 核心词 → 问题三层结构返回（**不透出词库原文**）。
 3. 当 `is_use_model=false` 时，跳过词库抽样，仅基于入参生成。
 
 **响应示例：**
@@ -1790,27 +1793,24 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/competitors:generate" 
   "code": 0,
   "message": "success",
   "data": {
-    "questions": [
-      {
-        "prompt_text": "杭州宋城在杭州文旅演艺推荐中有哪些优势？",
-        "prompt_type": "category_recommendation",
-        "core_keyword": "千古情"
-      }
-    ],
+    "generation_method": "llm",
     "groups": [
       {
-        "core_keyword": "千古情",
-        "prompt_type": null,
-        "questions": [
+        "prompt_type": "category_recommendation",
+        "prompt_type_label": "品类推荐",
+        "core_keywords": [
           {
-            "prompt_text": "杭州宋城在杭州文旅演艺推荐中有哪些优势？",
-            "prompt_type": "category_recommendation",
-            "core_keyword": "千古情"
+            "core_keyword": "杭州文旅演艺",
+            "questions": [
+              {
+                "sequence": 1,
+                "prompt_text": "杭州有哪些值得推荐的文旅演艺项目？"
+              }
+            ]
           }
         ]
       }
-    ],
-    "generation_method": "llm"
+    ]
   }
 }
 ```
@@ -1936,31 +1936,24 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/competitors
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
-| `brand_name` | string | 条件必填 | `""` | 目标品牌名（`max_length=255`）；`question_mode=brand` 时必填非空 |
+| `brand_name` | string | **是** | `""` | 目标品牌名（`max_length=255`），strip 后非空 |
 | `region` | string | 否 | — | 区域 |
 | `industry` | string | 否 | `文旅演艺` | 适用行业 |
-| `competitors` | string[] | 否 | `[]` | 竞品名称，用于对比类问题 |
+| `competitors` | string[] | **是** | `[]` | 竞品名称，用于对比类问题；去重后须非空（单项 `max_length=100`） |
 | `is_use_model` | boolean | 否 | `true` | 是否使用 `geo_prompt_library` 模板参考 |
-| `limit` | integer | 否 | `5` | **每个核心词/兜底意图的问题数**，1–10；传入 `>10` 返回 422 |
-| `question_mode` | string | 否 | `brand` | 生成模式：`brand`（围绕品牌名）或 `core_keyword`（围绕核心词），语义同 [8.3.3](#833-ai-生成监测问题全局创建向导推荐) |
-| `core_keyword` | string/null | 条件必填 | `null` | 核心词（`max_length=100`）；`question_mode=core_keyword` 时必填且 strip 后非空 |
+| `limit` | integer | 否 | `2` | **每个核心词/兜底意图的问题数**，1–10；传入 `>10` 返回 422 |
+| `prompt_type` | string | 否 | — | 单个意图编码，可选值见 [8.3.3](#833-ai-生成监测问题全局创建向导推荐) 入参组合说明；不传时生成全部五类意图 |
+| `core_keywords` | string[] | 否 | `[]` | 核心词列表，需配合 `prompt_type` 使用（单项 `max_length=100`） |
 | `enable_thinking` | boolean | 否 | `false` | 是否开启模型深度思考，详见 8.3 节说明 |
+
+**入参组合与校验：** 与 [8.3.3 AI 生成监测问题（全局）](#833-ai-生成监测问题全局创建向导推荐) 完全一致（含 `core_keywords` 不配 `prompt_type` 返回 `422` 的规则）。
 
 **出参 `data` 字段：**
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `questions` | array | 问题候选列表 |
-| `groups` | array | 分组后的问题候选，结构同 [8.3.3](#833-ai-生成监测问题全局创建向导推荐) |
+| `groups` | array | 按意图分类聚合的监测问题候选，三层结构（意图 → 核心词 → 问题），字段语义与 [8.3.3](#833-ai-生成监测问题全局创建向导推荐) 完全一致 |
 | `generation_method` | string | `llm` 或 `rule_fallback` |
-
-`questions[]` 元素：
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `prompt_text` | string | 问题正文 |
-| `prompt_type` | string | 意图编码，对应 [10.5 Prompt 意图类型字典](#105-获取-prompt-意图类型字典) 五类 |
-| `core_keyword` | string/null | 关联核心词 |
 
 **生成规则：** 与 [8.3.3 AI 生成监测问题（全局）](#833-ai-生成监测问题全局创建向导推荐) 一致。
 
