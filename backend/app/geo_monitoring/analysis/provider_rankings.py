@@ -316,12 +316,15 @@ def build_brand_mentions(
     effective_rank 注入对应品牌；其它来源 effective_rank 留空，使用本地排名口径。
     """
     if collection_source == "molizhishu":
-        rank_by_brand: dict[int, int | None] = {}
+        # 同一 Answer 下一个 brand_id 可能映射多条 provider 别名排名行；
+        # 取最小有效 effective_rank（最优名次），None 行不参与覆盖。
+        rank_by_brand: dict[int, int] = {}
         for row in getattr(answer, "provider_brand_rankings", None) or []:
-            if row.brand_id is None:
+            if row.brand_id is None or row.effective_rank is None:
                 continue
-            # 一个 brand_id 理论上只对应一条排名行；保留首个有效 effective_rank
-            rank_by_brand.setdefault(row.brand_id, row.effective_rank)
+            current = rank_by_brand.get(row.brand_id)
+            if current is None or row.effective_rank < current:
+                rank_by_brand[row.brand_id] = row.effective_rank
     else:
         rank_by_brand = {}
     return tuple(
