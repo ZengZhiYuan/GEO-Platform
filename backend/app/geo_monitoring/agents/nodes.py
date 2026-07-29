@@ -829,6 +829,15 @@ def _deserialize_platform_metrics(payload: dict[str, Any]) -> PlatformMetricsOut
                 mention_rate_percent=Decimal(row["mention_rate_percent"])
                 if row.get("mention_rate_percent") is not None
                 else None,
+                brand_top1_mention_rate=_rate(
+                    row.get("brand_top1_mention_rate") or empty_rate
+                ),
+                brand_top3_mention_rate=_rate(
+                    row.get("brand_top3_mention_rate") or empty_rate
+                ),
+                brand_top10_mention_rate=_rate(
+                    row.get("brand_top10_mention_rate") or empty_rate
+                ),
                 average_mention_rank=Decimal(row["average_mention_rank"])
                 if row.get("average_mention_rank") is not None
                 else None,
@@ -1358,6 +1367,9 @@ def _upsert_metric_snapshots(
     for row in metrics.brand_metrics:
         brand_metric_rows: dict[str, Any] = {
             "brand_mention_rate": row.mention_rate,
+            "brand_top1_mention_rate": row.brand_top1_mention_rate,
+            "brand_top3_mention_rate": row.brand_top3_mention_rate,
+            "brand_top10_mention_rate": row.brand_top10_mention_rate,
             "average_mention_rank": row.average_mention_rank,
             "share_of_voice": row.share_of_voice,
             "brand_mention_total_count": row.mention_count,

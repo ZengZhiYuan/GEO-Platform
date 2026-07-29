@@ -719,6 +719,50 @@ def test_project_trends_brand_mention_rate_with_brand_id_queries_brand_snapshots
     assert body["data"]["items"][0]["brand_id"] == brand_snapshot.brand_id
 
 
+def test_project_trends_top_mention_rates_with_brand_id_queries_brand_snapshots(
+    client, session_factory, analyzed_run
+):
+    """brand_top1/3/10_mention_rate 支持品牌维度：传 brand_id 应返回该品牌的趋势行。
+
+    改动前这三个指标仅在平台级（brand_id=NULL）落库，传 brand_id 查询返回空。
+    改动后每个品牌各自写一条 brand_id 非空快照，趋势接口据此返回品牌维度序列。
+    """
+    from app.geo_monitoring.services.analysis import MetricSnapshot
+
+    project_id = analyzed_run["project_id"]
+    # 取一个已存在品牌维度提及率快照的品牌，保证该品牌在分析范围内
+    with session_factory() as db:
+        brand_snapshot = db.execute(
+            select(MetricSnapshot).where(
+                MetricSnapshot.run_id == analyzed_run["run_id"],
+                MetricSnapshot.brand_id.is_not(None),
+                MetricSnapshot.metric_code == "brand_mention_rate",
+            )
+        ).scalars().first()
+    assert brand_snapshot is not None
+    brand_id = brand_snapshot.brand_id
+
+    for metric_code in (
+        "brand_top1_mention_rate",
+        "brand_top3_mention_rate",
+        "brand_top10_mention_rate",
+    ):
+        response = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/trends",
+            params={
+                "metric_code": metric_code,
+                "brand_id": brand_id,
+                "platform_code": "qwen",
+            },
+        )
+        body = response.json()
+        assert body["code"] == 0, metric_code
+        assert body["data"]["total"] >= 1, metric_code
+        item = body["data"]["items"][0]
+        assert item["metric_code"] == metric_code
+        assert item["brand_id"] == brand_id
+
+
 def _add_trend_snapshot(
     db,
     *,
@@ -2567,9 +2611,7 @@ def test_dashboard_overview_extended_kpis_match_competitor_analysis_multi_platfo
     assert set(overview_preview.keys()) == {"mention_rate"}
     assert (
         overview_preview["mention_rate"]
-        == competitor_body["data"]["boards"]["mention_rate"]
-        overview_preview["rank_competitiveness"]
-        == competitor["boards"]["rank_competitiveness"]
+        == competitor["boards"]["mention_rate"]
     )
 
 

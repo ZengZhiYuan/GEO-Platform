@@ -500,6 +500,62 @@ def test_compute_platform_metrics_exposes_target_brand_rank_competitiveness():
     assert target_row.rank_competitiveness == metrics.rank_competitiveness
 
 
+def test_compute_brand_metrics_rows_expose_per_brand_topn_mention_rates():
+    # 自然池 2 条回答：
+    #   answer1：COMPETITOR_A 排名1，TARGET 排名2
+    #   answer2：均无提及
+    # 口径沿用 organic_brand，分母=2：
+    #   COMPETITOR_A：Top1/3/10 命中 answer1 → numerator=1，rate=0.5
+    #   TARGET：Top1 未命中（排名2>1），Top3/10 命中 answer1 → top1 numerator=0，top3/10 numerator=1
+    answers = [
+        make_answer(
+            answer_id=1,
+            platform_code="qwen",
+            brand_mentions=(
+                mention(COMPETITOR_A_ID, first_position=0),
+                mention(TARGET_BRAND_ID, first_position=5),
+            ),
+        ),
+        make_answer(
+            answer_id=2,
+            platform_code="qwen",
+            brand_mentions=(),
+        ),
+    ]
+    metrics = compute_platform_metrics(
+        answers,
+        platform_code="qwen",
+        target_brand_id=TARGET_BRAND_ID,
+        target_brand_name="Target",
+        brands=(
+            BrandProfile(TARGET_BRAND_ID, "Target", "target"),
+            BrandProfile(COMPETITOR_A_ID, "CompA", "competitor"),
+        ),
+        decay_factor=Decimal("0.65"),
+    )
+
+    competitor_row = next(
+        row for row in metrics.brand_metrics if row.brand_id == COMPETITOR_A_ID
+    )
+    # 竞品 Top1/3/10 率分母沿用自然池，与目标品牌口径一致
+    assert competitor_row.brand_top1_mention_rate.numerator == 1
+    assert competitor_row.brand_top1_mention_rate.denominator == 2
+    assert competitor_row.brand_top1_mention_rate.rate == Decimal("0.5")
+    assert competitor_row.brand_top3_mention_rate.numerator == 1
+    assert competitor_row.brand_top10_mention_rate.numerator == 1
+
+    target_row = next(
+        row for row in metrics.brand_metrics if row.brand_id == TARGET_BRAND_ID
+    )
+    # 目标品牌排名2：Top1 未命中，Top3/10 命中
+    assert target_row.brand_top1_mention_rate.numerator == 0
+    assert target_row.brand_top1_mention_rate.denominator == 2
+    assert target_row.brand_top3_mention_rate.numerator == 1
+    assert target_row.brand_top10_mention_rate.numerator == 1
+    # 品牌维度分母与平台级自然池一致
+    assert target_row.brand_top3_mention_rate.denominator == 2
+
+
 def test_filter_organic_brand_answers_isolates_organic_pool():
     # 混合样本池：自然成功 / 品牌导向成功 / 失败 / 正文为空的成功
     organic = make_answer(answer_id=1, contains_brand=False, normalized_text="自然回答")
