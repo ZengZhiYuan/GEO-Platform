@@ -143,7 +143,6 @@ OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
     "generate_brand_words": AiBrandWordsLLMOutput,
     "generate_competitors": AiCompetitorsLLMOutput,
     "generate_questions": AiQuestionsLLMOutput,
-    "generate_core_keyword_questions": AiQuestionsLLMOutput,
     "cluster_evaluation_tags": EvaluationTagsLLMOutput,
     "classify_domain_source_types": DomainSourceTypeLLMOutput,
     "extract_brand_sentiment_phrases": BrandSentimentPhrasesLLMOutput,
