@@ -12,6 +12,10 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.exceptions import BusinessException
 from app.core.response import success
+from app.geo_monitoring.schemas import (
+    CompetitorAnalysisMetric,
+    CompetitorMetricOut,
+)
 from app.geo_monitoring.services import competitor_analysis as competitor_analysis_service
 from app.geo_monitoring.services.analysis_scope import resolve_metric_scope
 from app.geo_monitoring.services.analytics_cache import cache_aside_get_or_build
@@ -25,53 +29,40 @@ PromptId = Annotated[int, Field(ge=1)]
 
 
 @router.get(
-    "/projects/{project_id}/competitor-analysis",
-    summary="竞品分析页面级聚合",
+    "/competitor-analysis",
+    summary="按问题和指标查询目标品牌与竞品",
 )
 def get_competitor_analysis(
-    project_id: int = Path(..., ge=1),
-    run_id: int | None = Query(None, ge=1, description="指定运行 ID，默认取最近已分析或已终态 run"),
+    project_id: int = Query(..., alias="projectId", ge=1),
+    prompt_ids: list[PromptId] = Query(
+        ...,
+        min_length=1,
+        description="问题 ID，可重复 query；多个问题合并回答后重算",
+    ),
+    metric: CompetitorAnalysisMetric = Query(...),
     platform_codes: list[str] | None = Query(None),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
-    brand_scope: str = Query(
-        "top5",
-        pattern="^(top5|all)$",
-        description="品牌范围参数（top5 或 all）；当前仅校验并在响应中回显，未对榜单裁剪",
-    ),
     db: Session = Depends(get_db),
 ) -> dict:
-    project = require_active_project(db, project_id)
+    require_active_project(db, project_id)
     scope = resolve_metric_scope(
         db,
         project_id,
-        run_id=run_id,
+        run_id=None,
         start_at=start_at,
         end_at=end_at,
     )
-    params: dict = {"brand_scope": brand_scope}
-    if platform_codes:
-        params = {
-            "brand_scope": brand_scope,
-            "platform_codes": sorted(platform_codes),
-        }
-    data = cache_aside_get_or_build(
+    data = competitor_analysis_service._build_competitor_metric_from_scope(
         db,
-        project=project,
-        scope=scope,
-        endpoint="competitor_analysis",
-        params=params,
-        builder=lambda: competitor_analysis_service._build_competitor_analysis_from_scope(
-            db,
-            project_id,
-            scope,
-            platform_codes=platform_codes,
-            brand_scope=brand_scope,
-            request_start_at=start_at,
-            request_end_at=end_at,
-        ),
+        project_id,
+        scope,
+        prompt_ids=tuple(sorted(set(prompt_ids))),
+        platform_codes=platform_codes,
+        metric=metric.value,
     )
-    return success(data)
+    payload = CompetitorMetricOut.model_validate(data).model_dump(mode="json")
+    return success(payload)
 
 
 @router.get(

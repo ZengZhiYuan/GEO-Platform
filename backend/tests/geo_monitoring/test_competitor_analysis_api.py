@@ -135,6 +135,61 @@ def _seed_run_without_analysis(db) -> dict[str, Any]:
     }
 
 
+def _get_internal_competitor_analysis(
+    session_factory,
+    project_id: int,
+    **params,
+) -> dict[str, Any]:
+    """直接调用内部 ``get_competitor_analysis``（Dashboard/报告/缓存预热依赖的旧字典契约）。
+
+    Task 4：公开 HTTP 概览路由已替换为精简 ``/competitor-analysis``，旧概览算法回归
+    不再走 HTTP envelope，改为直接调用 service 断言内部字典。
+    """
+    with session_factory() as db:
+        return competitor_analysis_service.get_competitor_analysis(
+            db,
+            project_id,
+            **params,
+        )
+
+
+def _get_internal_competitor_analysis_scoped(
+    session_factory,
+    project_id: int,
+    *,
+    run_id: int | None = None,
+    platform_codes: list[str] | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    brand_scope: str = "top5",
+) -> dict[str, Any]:
+    """按旧概览路由同口径解析 metric scope（daily-latest / 单 Run）后调用内部 builder。
+
+    期间池化等需要跨多 Run daily-latest 选择的能力不归 ``get_competitor_analysis`` 单函数
+    负责，须先经 ``resolve_metric_scope`` 选 Run，再调 ``_build_competitor_analysis_from_scope``
+    ——这正是旧公开路由内部走的路径，保证期间算法回归口径一致。
+    """
+    from app.geo_monitoring.services.analysis_scope import resolve_metric_scope
+
+    with session_factory() as db:
+        scope = resolve_metric_scope(
+            db,
+            project_id,
+            run_id=run_id,
+            start_at=start_at,
+            end_at=end_at,
+        )
+        return competitor_analysis_service._build_competitor_analysis_from_scope(
+            db,
+            project_id,
+            scope,
+            platform_codes=platform_codes,
+            brand_scope=brand_scope,
+            request_start_at=start_at,
+            request_end_at=end_at,
+        )
+
+
 @pytest.fixture
 def analyzed_competitor_run(client, session_factory, monkeypatch):
     llm = patch_fake_llm_for_analyze(monkeypatch)
@@ -152,12 +207,9 @@ def test_competitor_analysis_has_boards_when_llm_degraded(session_factory, clien
     with session_factory() as db:
         run_analysis(db, seeded["run_id"], llm_client=ThrowingLLMClient())
 
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
+    data = _get_internal_competitor_analysis(
+        session_factory, seeded["project_id"]
     )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
     assert data["has_analysis_data"] is True
     assert data["boards"]["mention_rate"]
     assert data["kpis"]["mention_rate"] is not None
@@ -175,26 +227,20 @@ def test_competitor_analysis_has_boards_when_agent_llm_unconfigured(
     with session_factory() as db:
         run_analysis(db, seeded["run_id"], llm_client=llm)
 
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
+    data = _get_internal_competitor_analysis(
+        session_factory, seeded["project_id"]
     )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
     assert data["has_analysis_data"] is True
     assert data["boards"]["mention_rate"]
 
 
-def test_competitor_analysis_empty_when_no_analysis_data(client, session_factory):
+def test_competitor_analysis_empty_when_no_analysis_data(session_factory):
     with session_factory() as db:
         seeded = _seed_run_without_analysis(db)
 
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
+    data = _get_internal_competitor_analysis(
+        session_factory, seeded["project_id"]
     )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
     assert data["run_id"] == seeded["run_id"]
     assert data["has_analysis_data"] is False
     assert data["boards"]["mention_rate"] == []
@@ -205,36 +251,27 @@ def test_competitor_analysis_empty_when_no_analysis_data(client, session_factory
 
 
 def test_competitor_analysis_empty_when_unanalyzed_run_with_time_filter(
-    client, session_factory
+    session_factory
 ):
     with session_factory() as db:
         seeded = _seed_run_without_analysis(db)
         collected_at = seeded["collected_at"]
 
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis",
-        params={
-            "start_at": collected_at.isoformat(),
-            "end_at": collected_at.isoformat(),
-        },
+    data = _get_internal_competitor_analysis(
+        session_factory,
+        seeded["project_id"],
+        start_at=collected_at,
+        end_at=collected_at,
     )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
     assert data["has_analysis_data"] is False
     assert data["boards"]["mention_rate"] == []
 
 
 def test_competitor_analysis_target_in_kpi_and_boards_when_analyzed(
-    client, analyzed_competitor_run
+    session_factory, analyzed_competitor_run
 ):
     project_id = analyzed_competitor_run["project_id"]
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
+    data = _get_internal_competitor_analysis(session_factory, project_id)
     assert data["has_analysis_data"] is True
     assert data["target_brand"]["brand_name"] == "目标品牌"
     assert data["kpis"]["mention_rate"] is not None
@@ -300,14 +337,10 @@ def test_competitor_analysis_excludes_candidate_brand_from_boards(
         row.summary_json = summary
         db.commit()
 
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
-    )
-    body = response.json()
-    assert body["code"] == 0
+    data = _get_internal_competitor_analysis(session_factory, project_id)
     brand_ids = {
         row["brand_id"]
-        for board in body["data"]["boards"].values()
+        for board in data["boards"].values()
         for row in board
     }
     assert candidate_id not in brand_ids
@@ -366,12 +399,7 @@ def test_competitor_analysis_mixed_v2_and_missing_snapshot_recomputes_from_answe
         deepseek_row.valid_answer_count = 999
         db.commit()
 
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
+    data = _get_internal_competitor_analysis(session_factory, project_id)
     assert data["has_analysis_data"] is True
     # 竞品行从答案自然池聚合（每平台 1 条自然回答提及竞品B）：
     # mention_count == 2（qwen + deepseek），未被旧 top_competitors/valid_answer_count 污染
@@ -390,16 +418,6 @@ def test_competitor_analysis_mixed_v2_and_missing_snapshot_recomputes_from_answe
     # mention_rate 分母 = 2（自然池两条回答），分子 = 2（都被提及）-> 1.0
     # 若误用旧 fallback 的 valid_answer_count=999 当分母 -> 0.0020
     assert competitor_row["mention_rate"] == "1.0000"
-
-
-def test_competitor_analysis_brand_scope_validation(client, analyzed_competitor_run):
-    project_id = analyzed_competitor_run["project_id"]
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
-        params={"brand_scope": "invalid"},
-    )
-    body = response.json()
-    assert body["code"] == 422
 
 
 def test_competitor_analysis_top1_rate_follows_time_filter(
@@ -469,43 +487,38 @@ def test_competitor_analysis_top1_rate_follows_time_filter(
                 competitor_result.first_position = 10
         db.commit()
 
-    snapshot_response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
-    )
-    assert snapshot_response.json()["data"]["kpis"]["top1_rate"] == "1.0000"
+    snapshot = _get_internal_competitor_analysis(session_factory, project_id)
+    assert snapshot["kpis"]["top1_rate"] == "1.0000"
 
     # 单 Run + Answer 时间窗：显式 run_id 保持 live-recalc；无 run_id 的起止为期间 daily-latest。
-    early_response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
-        params={
-            "run_id": run_id,
-            "start_at": early.isoformat(),
-            "end_at": early.isoformat(),
-        },
+    early_data = _get_internal_competitor_analysis(
+        session_factory,
+        project_id,
+        run_id=run_id,
+        start_at=early,
+        end_at=early,
     )
-    assert early_response.json()["data"]["kpis"]["top1_rate"] == "1.0000"
+    assert early_data["kpis"]["top1_rate"] == "1.0000"
 
-    late_response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
-        params={
-            "run_id": run_id,
-            "start_at": late.isoformat(),
-            "end_at": late.isoformat(),
-        },
+    late_data = _get_internal_competitor_analysis(
+        session_factory,
+        project_id,
+        run_id=run_id,
+        start_at=late,
+        end_at=late,
     )
-    assert late_response.json()["data"]["kpis"]["top1_rate"] == "0.0000"
+    assert late_data["kpis"]["top1_rate"] == "0.0000"
 
-    both_response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
-        params={
-            "run_id": run_id,
-            "start_at": early.isoformat(),
-            "end_at": late.isoformat(),
-        },
+    both_data = _get_internal_competitor_analysis(
+        session_factory,
+        project_id,
+        run_id=run_id,
+        start_at=early,
+        end_at=late,
     )
-    assert both_response.json()["data"]["kpis"]["top1_rate"] == "0.5000"
+    assert both_data["kpis"]["top1_rate"] == "0.5000"
     # 跨平台 recompute 池化：qwen 目标第 1（价值 1）+ deepseek 目标第 2（价值 0.65）= 1.65/2
-    both_kpis = both_response.json()["data"]["kpis"]
+    both_kpis = both_data["kpis"]
     assert both_kpis["rank_score"] == "0.825000"
     assert both_kpis["rank_observation_count"] == 2
     assert both_kpis["rank_coverage_rate"] == "1.0000"
@@ -554,63 +567,36 @@ def test_competitor_analysis_top1_rate_uses_relative_rank_not_char_position(
         competitor_result.first_position = 30
         db.commit()
 
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
-        params={
-            "run_id": run_id,
-            "start_at": collected_at.isoformat(),
-            "end_at": collected_at.isoformat(),
-        },
+    data = _get_internal_competitor_analysis(
+        session_factory,
+        project_id,
+        run_id=run_id,
+        start_at=collected_at,
+        end_at=collected_at,
     )
-    assert response.json()["data"]["kpis"]["top1_rate"] == "1.0000"
+    assert data["kpis"]["top1_rate"] == "1.0000"
     # 单条筛选答案目标第 1：rank_score = 1/1，覆盖率 1.0
-    filtered_kpis = response.json()["data"]["kpis"]
+    filtered_kpis = data["kpis"]
     assert filtered_kpis["rank_score"] == "1.000000"
     assert filtered_kpis["rank_observation_count"] == 1
     assert filtered_kpis["rank_coverage_rate"] == "1.0000"
 
 
-def test_competitor_analysis_rejects_start_after_end(client, analyzed_competitor_run):
+def test_competitor_analysis_rejects_start_after_end(analyzed_competitor_run, session_factory):
     project_id = analyzed_competitor_run["project_id"]
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
-        params={
-            "start_at": "2099-01-02T00:00:00+00:00",
-            "end_at": "2099-01-01T00:00:00+00:00",
-        },
-    )
-    body = response.json()
-    assert body["code"] == 422
+    start = datetime(2099, 1, 2, tzinfo=timezone.utc)
+    end = datetime(2099, 1, 1, tzinfo=timezone.utc)
+    with pytest.raises(BusinessException) as exc_info:
+        _get_internal_competitor_analysis(
+            session_factory,
+            project_id,
+            start_at=start,
+            end_at=end,
+        )
+    assert exc_info.value.code == 422
 
 
-def test_competitor_analysis_brand_scope_top5_and_all(client, analyzed_competitor_run):
-    project_id = analyzed_competitor_run["project_id"]
-    top5_response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
-        params={"brand_scope": "top5"},
-    )
-    all_response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
-        params={"brand_scope": "all"},
-    )
-    assert top5_response.json()["code"] == 0
-    assert all_response.json()["code"] == 0
-    assert top5_response.json()["data"]["brand_scope"] == "top5"
-    assert all_response.json()["data"]["brand_scope"] == "all"
-
-
-def test_competitor_analysis_platform_codes_filter(client, analyzed_competitor_run):
-    project_id = analyzed_competitor_run["project_id"]
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
-        params={"platform_codes": ["qwen"]},
-    )
-    body = response.json()
-    assert body["code"] == 0
-    assert body["data"]["has_analysis_data"] is True
-
-
-def test_competitor_analysis_run_id_belongs_to_other_project(client, session_factory):
+def test_competitor_analysis_run_id_belongs_to_other_project(session_factory):
     with session_factory() as db:
         seeded_a = _seed_run_without_analysis(db)
         project_b = MonitorProject(
@@ -621,12 +607,13 @@ def test_competitor_analysis_run_id_belongs_to_other_project(client, session_fac
         db.add(project_b)
         db.commit()
 
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_b.id}/competitor-analysis",
-        params={"run_id": seeded_a["run_id"]},
-    )
-    body = response.json()
-    assert body["code"] == 40400
+    with pytest.raises(BusinessException) as exc_info:
+        _get_internal_competitor_analysis(
+            session_factory,
+            project_b.id,
+            run_id=seeded_a["run_id"],
+        )
+    assert exc_info.value.code == 40400
 
 
 def test_competitor_analysis_mention_count_from_brand_results(
@@ -649,12 +636,8 @@ def test_competitor_analysis_mention_count_from_brand_results(
         db.commit()
 
     client.post(f"/api/geo-monitoring/runs/{seeded['run_id']}/analyze")
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    )
-    body = response.json()
-    assert body["code"] == 0
-    assert body["data"]["kpis"]["mention_count"] >= 5
+    data = _get_internal_competitor_analysis(session_factory, seeded["project_id"])
+    assert data["kpis"]["mention_count"] >= 5
 
 
 # ---------------------------------------------------------------------------
@@ -1028,7 +1011,7 @@ def _seed_molizhishu_competitor_run(session_factory) -> dict[str, Any]:
 
 
 def test_competitor_analysis_average_rank_excludes_irrelevant_brands(
-    client, session_factory
+    session_factory
 ):
     seeded = _seed_board_run(
         session_factory,
@@ -1039,18 +1022,15 @@ def test_competitor_analysis_average_rank_excludes_irrelevant_brands(
             {"name": "候选品牌", "type": "candidate", "rank": "1.0"},
         ],
     )
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    )
-    assert response.json()["code"] == 0
-    board = response.json()["data"]["boards"]["average_rank"]
+    data = _get_internal_competitor_analysis(session_factory, seeded["project_id"])
+    board = data["boards"]["average_rank"]
     names = {row["brand_name"] for row in board}
     assert names == {"目标品牌", "竞品A", "竞品B"}
     assert "候选品牌" not in names
 
 
 def test_competitor_analysis_average_rank_sorted_ascending_nulls_last(
-    client, session_factory
+    session_factory
 ):
     seeded = _seed_board_run(
         session_factory,
@@ -1060,24 +1040,18 @@ def test_competitor_analysis_average_rank_sorted_ascending_nulls_last(
             {"name": "竞品B", "type": "competitor", "rank": None},
         ],
     )
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    )
-    assert response.json()["code"] == 0
-    board = response.json()["data"]["boards"]["average_rank"]
+    data = _get_internal_competitor_analysis(session_factory, seeded["project_id"])
+    board = data["boards"]["average_rank"]
     names_ranks = [(row["brand_name"], row["average_rank"]) for row in board]
     assert names_ranks == [("竞品A", "2.0"), ("目标品牌", "5.0"), ("竞品B", None)]
 
 
 def test_competitor_analysis_average_rank_excludes_unknown_brands_molizhishu(
-    client, session_factory
+    session_factory
 ):
     seeded = _seed_molizhishu_competitor_run(session_factory)
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    )
-    assert response.json()["code"] == 0
-    board = response.json()["data"]["boards"]["average_rank"]
+    data = _get_internal_competitor_analysis(session_factory, seeded["project_id"])
+    board = data["boards"]["average_rank"]
     names = {row["brand_name"] for row in board}
     assert "未知品牌" not in names
     assert names == {"目标品牌", "竞品A"}
@@ -1090,7 +1064,7 @@ def test_competitor_analysis_average_rank_excludes_unknown_brands_molizhishu(
 
 
 def test_competitor_analysis_average_rank_has_no_duplicate_brands(
-    client, session_factory
+    session_factory
 ):
     seeded = _seed_board_run(
         session_factory,
@@ -1100,11 +1074,8 @@ def test_competitor_analysis_average_rank_has_no_duplicate_brands(
             {"name": "竞品B", "type": "competitor", "rank": "2.0"},
         ],
     )
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    )
-    assert response.json()["code"] == 0
-    board = response.json()["data"]["boards"]["average_rank"]
+    data = _get_internal_competitor_analysis(session_factory, seeded["project_id"])
+    board = data["boards"]["average_rank"]
     brand_ids = [row["brand_id"] for row in board]
     assert len(brand_ids) == len(set(brand_ids))
 
@@ -1147,9 +1118,7 @@ def test_competitor_analysis_rank_competitiveness_prefers_broad_second_place(
         ],
     )
 
-    data = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    ).json()["data"]
+    data = _get_internal_competitor_analysis(session_factory, seeded["project_id"])
 
     board = data["boards"]["rank_competitiveness"]
     assert [(row["brand_name"], row["rank_score"]) for row in board] == [
@@ -1163,7 +1132,6 @@ def test_competitor_analysis_rank_competitiveness_prefers_broad_second_place(
 
 
 def test_competitor_analysis_rank_score_zero_sorts_before_unavailable(
-    client,
     session_factory,
 ):
     seeded = _seed_board_run(
@@ -1194,9 +1162,8 @@ def test_competitor_analysis_rank_score_zero_sorts_before_unavailable(
         ],
     )
 
-    board = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    ).json()["data"]["boards"]["rank_competitiveness"]
+    data = _get_internal_competitor_analysis(session_factory, seeded["project_id"])
+    board = data["boards"]["rank_competitiveness"]
 
     assert [(row["brand_name"], row["rank_score"]) for row in board] == [
         ("目标品牌", "0.000000"),
@@ -1205,7 +1172,6 @@ def test_competitor_analysis_rank_score_zero_sorts_before_unavailable(
 
 
 def test_competitor_analysis_rank_score_pools_platform_numerators(
-    client,
     session_factory,
 ):
     seeded = _seed_board_run(
@@ -1258,9 +1224,7 @@ def test_competitor_analysis_rank_score_pools_platform_numerators(
         )
         db.commit()
 
-    data = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    ).json()["data"]
+    data = _get_internal_competitor_analysis(session_factory, seeded["project_id"])
 
     target = next(
         row
@@ -1311,9 +1275,7 @@ def test_competitor_analysis_mismatched_decay_factor_recomputes_from_answers(
         deepseek_row.summary_json = summary
         db.commit()
 
-    data = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
-    ).json()["data"]
+    data = _get_internal_competitor_analysis(session_factory, project_id)
     competitor = next(
         row
         for row in data["boards"]["rank_competitiveness"]
@@ -1360,70 +1322,25 @@ def test_competitor_analysis_top1_rate_recomputed_when_legacy_snapshot_lacks_ran
         row.brand_first_rate = Decimal("0")
         db.commit()
 
-    data = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
-    ).json()["data"]
+    data = _get_internal_competitor_analysis(session_factory, project_id)
     # 答案口径：目标 first_position=0 -> 本地相对排名 1 -> top1 1.0；而非过时快照 0.0
     assert data["kpis"]["top1_rate"] == "1.0000"
     assert data["kpis"]["rank_score"] == "1.000000"
-
-
-def test_competitor_analysis_omits_trends_field(client, session_factory):
-    seeded = _seed_board_run(
-        session_factory,
-        brands=[{"name": "目标品牌", "type": "target", "rank": "1.0"}],
-    )
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    )
-    data = response.json()["data"]
-    assert "trends" not in data
-    # 其余主要响应字段与统一响应结构保持不变
-    assert response.json()["code"] == 0
-    assert response.json()["message"] == "success"
-    for field in (
-        "run_id",
-        "brand_scope",
-        "target_brand",
-        "has_analysis_data",
-        "kpis",
-        "boards",
-    ):
-        assert field in data
-    for board_name in ("mention_rate", "average_rank", "mention_count"):
-        assert board_name in data["boards"]
-
-
-def test_competitor_analysis_empty_payload_omits_trends_field(client, session_factory):
-    with session_factory() as db:
-        seeded = _seed_run_without_analysis(db)
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    )
-    data = response.json()["data"]
-    assert "trends" not in data
-    assert data["has_analysis_data"] is False
 
 
 def test_competitor_analysis_schema_has_no_trends_field():
     assert "trends" not in CompetitorAnalysisOut.model_fields
 
 
-def test_competitor_analysis_v1_prefix_matches_v0(client, session_factory):
+def test_competitor_analysis_v1_prefix_matches_v0(session_factory):
+    """内部 service 不经 HTTP envelope：直接验证 molizhishu 运行的
+    average_rank / rank_competitiveness / rank_score 计算口径稳定。"""
     seeded = _seed_molizhishu_competitor_run(session_factory)
-    v0 = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    ).json()["data"]
-    v1 = client.get(
-        f"/api/v1/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
-    ).json()["data"]
-    assert "trends" not in v0
-    assert "trends" not in v1
-    assert v0["boards"]["average_rank"] == v1["boards"]["average_rank"]
-    assert v0["boards"]["rank_competitiveness"] == v1["boards"][
-        "rank_competitiveness"
-    ]
-    assert v0["kpis"]["rank_score"] == v1["kpis"]["rank_score"]
+    data = _get_internal_competitor_analysis(session_factory, seeded["project_id"])
+    assert "trends" not in data
+    assert data["boards"]["average_rank"]
+    assert data["boards"]["rank_competitiveness"]
+    assert data["kpis"]["rank_score"] is not None
 
 
 # ---------------------------------------------------------------------------
@@ -1695,10 +1612,8 @@ def test_competitor_analysis_global_rank_not_compressed_by_configured_filter(
         ),
     )
     project_id = seeded["project_id"]
-    overview = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
-    ).json()["data"]
-    # 概览不再返回全品牌分页榜
+    overview = _get_internal_competitor_analysis(session_factory, project_id)
+    # 内部字典不再返回全品牌分页榜
     assert "global_rank_competitiveness" not in overview
     assert overview["comprehensive_rank_scope"] == "all_observed"
 
@@ -1777,9 +1692,7 @@ def test_competitor_analysis_global_rank_filter_recomputes_live(
     )
     project_id = seeded["project_id"]
 
-    all_overview = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
-    ).json()["data"]
+    all_overview = _get_internal_competitor_analysis(session_factory, project_id)
     assert "global_rank_competitiveness" not in all_overview
     assert all_overview["comprehensive_rank_scope"] == "all_observed"
     # 跨两平台：未知X score=0.825 (1.0+0.65)/2，目标 score=0.711250 (1.0+0.4225)/2
@@ -1796,10 +1709,11 @@ def test_competitor_analysis_global_rank_filter_recomputes_live(
     assert all_global["items"][0]["comprehensive_rank"] == 1
     assert all_global["ranking_scope"] == "all_rankings"
 
-    filtered_overview = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
-        params={"platform_codes": ["molizhishu_doubao_web"]},
-    ).json()["data"]
+    filtered_overview = _get_internal_competitor_analysis(
+        session_factory,
+        project_id,
+        platform_codes=["molizhishu_doubao_web"],
+    )
     # 仅豆包平台：目标 1.0 / 1 = 1.0 第 1，未知X 0.65 / 1 = 0.65 第 2
     assert filtered_overview["kpis"]["comprehensive_rank"] == 1
 
@@ -1853,9 +1767,7 @@ def test_competitor_analysis_configured_scope_for_official_run(client, session_f
         ],
     )
     project_id = seeded["project_id"]
-    data = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
-    ).json()["data"]
+    data = _get_internal_competitor_analysis(session_factory, project_id)
     assert "global_rank_competitiveness" not in data
     assert data["comprehensive_rank_scope"] == "configured"
     assert data["kpis"]["comprehensive_rank"] is not None
@@ -1876,37 +1788,6 @@ def test_competitor_analysis_configured_scope_for_official_run(client, session_f
     assert global_data["total"] == 0
     assert global_data["cohort_size"] == 0
     assert global_data["ranking_scope"] == "all_rankings"
-
-
-def test_competitor_analysis_overview_omits_global_rank_field_and_params(
-    client, session_factory
-):
-    """概览接口移除 global_rank_competitiveness 出参与 global_rank_page/
-    global_rank_page_size 入参：传入旧分页参数不再影响概览，也不返回全品牌榜。"""
-    seeded = _seed_molizhishu_global_rank_run(
-        session_factory,
-        platforms=(
-            (
-                "molizhishu_doubao_web",
-                "豆包",
-                [
-                    {"brand": None, "normalized_name": "未知品牌", "rank": 1},
-                    {"brand": "target", "normalized_name": "目标品牌", "rank": 2},
-                ],
-            ),
-        ),
-        competitors=(),
-    )
-    project_id = seeded["project_id"]
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
-        params={"global_rank_page": 2, "global_rank_page_size": 5},
-    )
-    assert response.json()["code"] == 0
-    data = response.json()["data"]
-    assert "global_rank_competitiveness" not in data
-    # 旧分页参数已被忽略：概览目标综合名次与默认请求一致（#2）
-    assert data["kpis"]["comprehensive_rank"] == 2
 
 
 def test_competitor_analysis_schema_has_no_global_rank_field():
@@ -2084,15 +1965,13 @@ def test_global_rank_competitiveness_no_run_still_returns_empty_envelope(
 # ---------------------------------------------------------------------------
 
 
-def _snapshot_overview(client, project_id: int) -> dict[str, Any]:
+def _snapshot_overview(session_factory, project_id: int) -> dict[str, Any]:
     """无时间筛选 -> 走 PlatformAnalysis 快照聚合路径。"""
-    return client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
-    ).json()["data"]
+    return _get_internal_competitor_analysis(session_factory, project_id)
 
 
 def _recompute_overview(
-    client,
+    session_factory,
     project_id: int,
     *,
     run_id: int,
@@ -2100,14 +1979,13 @@ def _recompute_overview(
     late: datetime,
 ) -> dict[str, Any]:
     """显式单 Run + 宽时间窗筛选 -> 走 Answer 实时重算路径。"""
-    return client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis",
-        params={
-            "run_id": run_id,
-            "start_at": early.isoformat(),
-            "end_at": late.isoformat(),
-        },
-    ).json()["data"]
+    return _get_internal_competitor_analysis(
+        session_factory,
+        project_id,
+        run_id=run_id,
+        start_at=early,
+        end_at=late,
+    )
 
 
 def _assert_kpi_consistent(
@@ -2163,9 +2041,9 @@ def test_competitor_analysis_snapshot_and_recompute_paths_consistent(
         early = min(a.collected_at for a in answers)
         late = max(a.collected_at for a in answers)
 
-    snapshot = _snapshot_overview(client, project_id)
+    snapshot = _snapshot_overview(session_factory, project_id)
     recompute = _recompute_overview(
-        client, project_id, run_id=run_id, early=early, late=late
+        session_factory, project_id, run_id=run_id, early=early, late=late
     )
 
     assert snapshot["has_analysis_data"] is True
@@ -2188,7 +2066,7 @@ def test_competitor_analysis_brand_directed_answers_excluded_from_brand_board(
 
     client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
 
-    baseline = _snapshot_overview(client, project_id)
+    baseline = _snapshot_overview(session_factory, project_id)
     assert baseline["has_analysis_data"] is True
     baseline_mention_rate = baseline["kpis"]["mention_rate"]
     baseline_top1 = baseline["kpis"]["top1_rate"]
@@ -2265,7 +2143,7 @@ def test_competitor_analysis_brand_directed_answers_excluded_from_brand_board(
         )
         db.commit()
 
-    after = _snapshot_overview(client, project_id)
+    after = _snapshot_overview(session_factory, project_id)
     # 品牌导向回答不进入自然池：目标提及率/Top1/SOV 与基线一致
     assert after["kpis"]["mention_rate"] == baseline_mention_rate
     assert after["kpis"]["top1_rate"] == baseline_top1
@@ -2276,7 +2154,7 @@ def test_competitor_analysis_brand_directed_answers_excluded_from_brand_board(
         early = min(a.collected_at for a in answers)
         late = max(a.collected_at for a in answers)
     recompute = _recompute_overview(
-        client, project_id, run_id=run_id, early=early, late=late
+        session_factory, project_id, run_id=run_id, early=early, late=late
     )
     assert recompute["kpis"]["mention_rate"] == baseline_mention_rate
     assert recompute["kpis"]["top1_rate"] == baseline_top1
@@ -2307,9 +2185,9 @@ def test_competitor_analysis_stale_v1_snapshot_triggers_recompute(
         answers = list(db.execute(select(Answer)).scalars().all())
         early = min(a.collected_at for a in answers)
         late = max(a.collected_at for a in answers)
-    baseline_snapshot = _snapshot_overview(client, project_id)
+    baseline_snapshot = _snapshot_overview(session_factory, project_id)
     baseline_recompute = _recompute_overview(
-        client, project_id, run_id=run_id, early=early, late=late
+        session_factory, project_id, run_id=run_id, early=early, late=late
     )
     _assert_kpi_consistent(baseline_snapshot, baseline_recompute)
     baseline_competitor_score = next(
@@ -2342,7 +2220,7 @@ def test_competitor_analysis_stale_v1_snapshot_triggers_recompute(
         db.commit()
 
     # 旧口径快照必须触发重算：结果与基线一致（同自然池），不混池
-    stale_snapshot = _snapshot_overview(client, project_id)
+    stale_snapshot = _snapshot_overview(session_factory, project_id)
     _assert_kpi_consistent(stale_snapshot, baseline_recompute)
     stale_competitor_score = next(
         row
@@ -2387,7 +2265,7 @@ def test_competitor_analysis_no_valid_answer_count_fallback_in_top1_kpi(
         row.valid_answer_count = 999
         db.commit()
 
-    data = _snapshot_overview(client, project_id)
+    data = _snapshot_overview(session_factory, project_id)
     # 答案口径：目标 first_position=0 -> 本地相对排名 1 -> Top1=1.0
     # 若误用 valid_answer_count=999 当分母，Top1 会变成 1/999 -> 0.0010
     assert data["kpis"]["top1_rate"] == "1.0000"
@@ -2431,13 +2309,11 @@ def test_competitor_analysis_raises_422_when_all_snapshots_lack_v2_and_no_answer
         row.summary_json = summary
         db.commit()
 
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
-    )
-    body = response.json()
-    # 无 v2 快照 + 无答案可重算 -> BusinessException(422) -> code != 0
-    assert body["code"] != 0
-    message = body.get("message") or ""
+    # 无 v2 快照 + 无答案可重算 -> BusinessException(422)
+    with pytest.raises(BusinessException) as exc_info:
+        _get_internal_competitor_analysis(session_factory, project_id)
+    assert exc_info.value.code == 422
+    message = exc_info.value.message or ""
     assert "版本 2" in message or "brand_metrics" in message or "重新触发分析" in message, (
         f"422 提示语应说明缺 v2 brand_metrics 快照，实际：{message!r}"
     )
@@ -2646,7 +2522,7 @@ def _seed_period_board_project(
 
 
 def test_competitor_analysis_period_pools_mention_rate_numerators_over_denominators(
-    client, session_factory
+    session_factory
 ):
     """分母 1 与 9 的两个 daily-latest Run，提及率必须为汇总分子/10，而非比率平均。"""
     seeded = _seed_period_board_project(
@@ -2710,16 +2586,12 @@ def test_competitor_analysis_period_pools_mention_rate_numerators_over_denominat
             },
         ],
     )
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis",
-        params={
-            "start_at": "2026-07-01T00:00:00",
-            "end_at": "2026-07-02T23:59:59",
-        },
+    data = _get_internal_competitor_analysis_scoped(
+        session_factory,
+        seeded["project_id"],
+        start_at=datetime(2026, 7, 1, 0, 0, 0),
+        end_at=datetime(2026, 7, 2, 23, 59, 59),
     )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
     assert data["data_scope"]["mode"] == "daily_latest"
     assert set(data["data_scope"]["run_ids"]) == set(seeded["run_ids"])
     assert data["run_id"] == seeded["run_ids"][-1]
@@ -2729,7 +2601,7 @@ def test_competitor_analysis_period_pools_mention_rate_numerators_over_denominat
 
 
 def test_competitor_analysis_period_incomplete_rank_snapshot_rebuilds_whole_scope(
-    client, session_factory
+    session_factory
 ):
     """任一 Run 的 rank_competitiveness 缺当前公式 key 时，整个 scope 走原始事实重算。"""
     # 快照故意放大 mention（100/100），答案仅各 1 条提及 → 回退应得 2/2
@@ -2798,22 +2670,19 @@ def test_competitor_analysis_period_incomplete_rank_snapshot_rebuilds_whole_scop
             },
         ],
     )
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis",
-        params={
-            "start_at": "2026-07-10T00:00:00",
-            "end_at": "2026-07-11T23:59:59",
-        },
+    data = _get_internal_competitor_analysis_scoped(
+        session_factory,
+        seeded["project_id"],
+        start_at=datetime(2026, 7, 10, 0, 0, 0),
+        end_at=datetime(2026, 7, 11, 23, 59, 59),
     )
-    body = response.json()
-    assert body["code"] == 0
     # 禁止 100+1 混用；整段答案重算 → 2/2
-    assert body["data"]["kpis"]["mention_rate"] == "1.0000"
-    assert body["data"]["kpis"]["mention_count"] == 2
+    assert data["kpis"]["mention_rate"] == "1.0000"
+    assert data["kpis"]["mention_count"] == 2
 
 
 def test_competitor_analysis_unrecoverable_history_returns_business_error_with_run_id(
-    client, session_factory
+    session_factory
 ):
     """持久化排名事实不完整且原始 Answer 不可恢复时，返回 40930 并点名缺失 run_id。"""
     incomplete_rc = {
@@ -2853,20 +2722,19 @@ def test_competitor_analysis_unrecoverable_history_returns_business_error_with_r
         ],
     )
     broken_id = seeded["run_ids"][0]
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis",
-        params={
-            "start_at": "2026-07-21T00:00:00",
-            "end_at": "2026-07-21T23:59:59",
-        },
-    )
-    body = response.json()
-    assert body["code"] == 40930
-    assert str(broken_id) in body["message"]
+    with pytest.raises(BusinessException) as exc_info:
+        _get_internal_competitor_analysis_scoped(
+            session_factory,
+            seeded["project_id"],
+            start_at=datetime(2026, 7, 21, 0, 0, 0),
+            end_at=datetime(2026, 7, 21, 23, 59, 59),
+        )
+    assert exc_info.value.code == 40930
+    assert str(broken_id) in exc_info.value.message
 
 
 def test_competitor_analysis_period_legal_zero_ranks_not_treated_as_missing(
-    client, session_factory
+    session_factory
 ):
     """合法零排名（rank_value_sum=0, observation_count=0）不得误判为缺失而整段回退。"""
     zero_rc = {
@@ -2933,18 +2801,15 @@ def test_competitor_analysis_period_legal_zero_ranks_not_treated_as_missing(
             },
         ],
     )
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis",
-        params={
-            "start_at": "2026-07-12T00:00:00",
-            "end_at": "2026-07-13T23:59:59",
-        },
+    data = _get_internal_competitor_analysis_scoped(
+        session_factory,
+        seeded["project_id"],
+        start_at=datetime(2026, 7, 12, 0, 0, 0),
+        end_at=datetime(2026, 7, 13, 23, 59, 59),
     )
-    body = response.json()
-    assert body["code"] == 0
     # 完整零排名快照应被池化：3+2 / 5+5 = 5/10；若误走答案回退会得到 0
-    assert body["data"]["kpis"]["mention_rate"] == "0.5000"
-    assert body["data"]["kpis"]["rank_observation_count"] == 0
+    assert data["kpis"]["mention_rate"] == "0.5000"
+    assert data["kpis"]["rank_observation_count"] == 0
 
 
 def test_global_rank_competitiveness_period_merges_histograms_and_reranks(
