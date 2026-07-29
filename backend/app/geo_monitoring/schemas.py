@@ -1690,17 +1690,45 @@ class DashboardOverviewPlatformRead(BaseModel):
     analysis: dict[str, Any] | None = None
 
 
+class DashboardOverviewCompetitorBoardsRead(BaseModel):
+    """总览竞品预览专用：首屏只消费提及率榜，不返回其余三类完整榜单。"""
+
+    mention_rate: list[CompetitorAnalysisBoardRowRead] = Field(default_factory=list)
+
+
+class DashboardOverviewSourcePreviewItemRead(BaseModel):
+    """总览信源预览专用：仅站点公共字段，不含平台维度 platform_values。"""
+
+    domain: str
+    source_name: str | None = None
+    source_type: str
+    source_type_label: str
+    link_count: int
+    citation_rate: str | None = None
+    display_value: str
+
+
+class DashboardOverviewRecentQuestionRead(BaseModel):
+    """总览最近问题预览专用：仅保留五个基础字段，不含任何问题/平台指标。"""
+
+    prompt_id: int
+    prompt_text: str
+    prompt_type: str
+    run_id: int
+    conversation_at: str | None = None
+
+
 class DashboardOverviewCompetitorPreviewRead(BaseModel):
-    boards: CompetitorAnalysisBoardsRead
+    boards: DashboardOverviewCompetitorBoardsRead
 
 
 class DashboardOverviewSourcePreviewRead(BaseModel):
-    items: list[SourceAnalysisSiteRead] = Field(default_factory=list)
+    items: list[DashboardOverviewSourcePreviewItemRead] = Field(default_factory=list)
     total: int = 0
 
 
 class DashboardOverviewRecentQuestionsRead(BaseModel):
-    items: list[ConversationQuestionRead] = Field(default_factory=list)
+    items: list[DashboardOverviewRecentQuestionRead] = Field(default_factory=list)
     total: int = 0
 
 

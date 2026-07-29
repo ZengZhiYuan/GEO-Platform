@@ -1766,6 +1766,8 @@ def test_dashboard_overview_empty_when_no_runs(client, session_factory):
     assert data["kpis"]["brand_mention_rate"] is None
     assert data["kpis"]["valid_answer_count"] is None
     assert data["competitor_preview"]["boards"]["mention_rate"] == []
+    # 出参精简：竞品预览只保留 mention_rate 榜。
+    assert set(data["competitor_preview"]["boards"].keys()) == {"mention_rate"}
     assert data["source_preview"]["items"] == []
     assert data["recent_questions"]["items"] == []
 
@@ -1787,8 +1789,348 @@ def test_dashboard_overview_returns_kpis_and_previews(client, analyzed_run):
     assert len(data["platforms"]) == 1
     assert data["platforms"][0]["platform_code"] == "qwen"
     assert data["platforms"][0]["analysis"]["valid_answer_count"] == 1
-    assert len(data["competitor_preview"]["boards"]["mention_rate"]) >= 1
-    assert len(data["recent_questions"]["items"]) >= 1
+
+    # 出参精简：竞品预览只保留 mention_rate 榜，信源站点不含平台矩阵，问题行不含平台指标。
+    competitor_boards = data["competitor_preview"]["boards"]
+    assert set(competitor_boards.keys()) == {"mention_rate"}
+    assert len(competitor_boards["mention_rate"]) >= 1
+
+    source_items = data["source_preview"]["items"]
+    assert len(source_items) >= 1
+    for item in source_items:
+        assert "platform_values" not in item
+
+    question_items = data["recent_questions"]["items"]
+    assert len(question_items) >= 1
+    expected_question_keys = {
+        "prompt_id",
+        "prompt_text",
+        "prompt_type",
+        "run_id",
+        "conversation_at",
+    }
+    for item in question_items:
+        # 出参精简：最近问题行严格只保留五个基础字段，移除全部问题/平台指标。
+        assert set(item.keys()) == expected_question_keys
+
+
+def test_dashboard_overview_preview_slimmed_across_scopes_and_filters(
+    client, analyzed_run, session_factory
+):
+    """精简形状在 latest_run / single_run / daily_latest 与 platform_codes、prompt_ids 过滤下一致。"""
+    project_id = analyzed_run["project_id"]
+    run_id = analyzed_run["run_id"]
+    from app.geo_monitoring.models import Prompt, PromptSet
+
+    with session_factory() as db:
+        prompt_id = db.execute(
+            select(Prompt.id)
+            .join(PromptSet, PromptSet.id == Prompt.prompt_set_id)
+            .where(PromptSet.project_id == project_id)
+        ).scalar_one()
+
+    base = f"/api/geo-monitoring/projects/{project_id}/dashboard/overview"
+
+    expected_question_keys = {
+        "prompt_id",
+        "prompt_text",
+        "prompt_type",
+        "run_id",
+        "conversation_at",
+    }
+
+    def assert_slim(data):
+        assert set(data["competitor_preview"]["boards"].keys()) == {"mention_rate"}
+        for item in data["source_preview"]["items"]:
+            assert "platform_values" not in item
+        for item in data["recent_questions"]["items"]:
+            assert set(item.keys()) == expected_question_keys
+
+    # latest_run（无参数）
+    assert_slim(client.get(base).json()["data"])
+    # single_run（仅 run_id，仍走快照路径）
+    assert_slim(client.get(base, params={"run_id": run_id}).json()["data"])
+    # platform_codes 过滤
+    assert_slim(client.get(base, params={"platform_codes": "qwen"}).json()["data"])
+    # daily_latest（仅时间范围，命中已 completed 的 run）
+    assert_slim(
+        client.get(
+            base,
+            params={
+                "start_at": "2020-01-01T00:00:00",
+                "end_at": "2030-01-01T00:00:00",
+            },
+        ).json()["data"]
+    )
+    # prompt_ids 过滤（解析到当前 prompt，触发 Answer 重算路径）
+    assert_slim(client.get(base, params={"prompt_ids": prompt_id}).json()["data"])
+
+
+def test_dashboard_overview_preview_skips_platform_computation(
+    client, analyzed_run, monkeypatch
+):
+    """总览最小预览分支：信源跳过平台矩阵，问题行只组装五字段、不执行任何指标计算。"""
+    from app.geo_monitoring.services import conversations as conversations_service
+    from app.geo_monitoring.services import source_analysis as source_analysis_service
+
+    source_include_flags: list[bool | None] = []
+    source_raw_items: list = []
+    original_get_source_analysis = source_analysis_service.get_source_analysis
+
+    def spy_get_source_analysis(*args, **kwargs):
+        source_include_flags.append(kwargs.get("include_platform_values"))
+        data = original_get_source_analysis(*args, **kwargs)
+        source_raw_items.extend((data.get("sites") or {}).get("items") or [])
+        return data
+
+    monkeypatch.setattr(
+        source_analysis_service, "get_source_analysis", spy_get_source_analysis
+    )
+
+    conversation_include_flags: list[bool | None] = []
+    original_list_aggregates = (
+        conversations_service.list_conversation_question_aggregates
+    )
+
+    def spy_list_aggregates(*args, **kwargs):
+        conversation_include_flags.append(kwargs.get("include_question_metrics"))
+        return original_list_aggregates(*args, **kwargs)
+
+    monkeypatch.setattr(
+        conversations_service,
+        "list_conversation_question_aggregates",
+        spy_list_aggregates,
+    )
+
+    # 最小预览分支不得执行任何问题/平台指标计算：用抛异常 stub 证明不会被调用。
+    def raising_stub(*args, **kwargs):
+        raise AssertionError(
+            "overview minimal preview must not compute question/platform metrics"
+        )
+
+    monkeypatch.setattr(conversations_service, "_compute_metrics", raising_stub)
+    monkeypatch.setattr(conversations_service, "_build_platform_metrics", raising_stub)
+    monkeypatch.setattr(
+        conversations_service,
+        "_resolve_contains_brand_from_answers",
+        raising_stub,
+    )
+
+    project_id = analyzed_run["project_id"]
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview"
+    )
+    assert response.json()["code"] == 0
+
+    assert source_include_flags, "总览必须调用信源共享服务"
+    assert all(flag is False for flag in source_include_flags)
+    # 服务层真正跳过站点平台矩阵构造（而非仅由 dashboard 投影剔除）。
+    assert source_raw_items
+    assert all("platform_values" not in item for item in source_raw_items)
+    assert conversation_include_flags, "总览必须调用对话共享服务"
+    assert all(flag is False for flag in conversation_include_flags)
+
+
+def _seed_dashboard_preview_filter_run(db) -> dict:
+    """两平台 × 两 Prompt 的差异化数据：每个 Prompt 共用一个域名，被两个平台同时引用。
+
+    用于校验总览预览的 platform_codes / prompt_ids 筛选真正收窄站点与问题公共聚合，
+    而非仅移除 platform_values / platform_metrics 字段。
+    """
+    from datetime import datetime, timezone
+
+    from app.geo_monitoring.models import (
+        AIPlatform,
+        Answer,
+        AnswerBrandResult,
+        AnswerCitation,
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+        QueryTask,
+    )
+
+    project = MonitorProject(
+        project_name="大盘筛选项目",
+        status="active",
+        official_domain="example.com",
+    )
+    db.add(project)
+    db.flush()
+
+    target = Brand(
+        project_id=project.id,
+        brand_name="目标品牌",
+        brand_type="target",
+        status="active",
+    )
+    db.add(Brand(
+        project_id=project.id,
+        brand_name="竞品X",
+        brand_type="competitor",
+        status="active",
+    ))
+    db.add(target)
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="筛选集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+
+    prompts = []
+    for code, text in (("p1", "筛选问题一"), ("p2", "筛选问题二")):
+        prompt = Prompt(prompt_set_id=prompt_set.id, prompt_code=code, prompt_text=text)
+        db.add(prompt)
+        db.flush()
+        prompts.append(prompt)
+
+    platforms = ("qwen", "deepseek")
+    for platform_code in platforms:
+        db.add(
+            AIPlatform(
+                platform_code=platform_code,
+                platform_name=platform_code,
+                model_name=f"{platform_code}-model",
+                enabled=True,
+            )
+        )
+
+    completed = datetime(2026, 7, 1, 12, 0, 0)
+    run = MonitorRun(
+        run_no="RUN-FILTER-1",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=list(platforms),
+        status="completed",
+        collection_status="completed",
+        analysis_status="pending",
+        total_tasks=len(platforms) * len(prompts),
+        expected_query_count=len(platforms) * len(prompts),
+        succeeded_tasks=len(platforms) * len(prompts),
+        valid_answer_count=len(platforms) * len(prompts),
+        completed_at=completed,
+        finished_at=completed,
+    )
+    db.add(run)
+    db.flush()
+
+    # 每个 Prompt 共用一个域名，被两个平台同时引用：
+    # platform_codes 收窄 link_count；prompt_ids 收窄站点集合。
+    domain_by_prompt = {
+        prompts[0].id: "p1.example.com",
+        prompts[1].id: "p2.example.com",
+    }
+    collected_at = datetime(2026, 7, 1, 10, 0, 0, tzinfo=timezone.utc)
+    for prompt in prompts:
+        for platform_code in platforms:
+            task = QueryTask(
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code=platform_code,
+                idempotency_key=f"filter-{run.id}-{prompt.id}-{platform_code}",
+                status="success",
+                completed_at=collected_at.replace(tzinfo=None),
+                finished_at=collected_at.replace(tzinfo=None),
+                request_json={"contains_brand": False},
+            )
+            db.add(task)
+            db.flush()
+            text = f"{platform_code} 推荐目标品牌。"
+            answer = Answer(
+                task_id=task.id,
+                platform_code=platform_code,
+                prompt_id=prompt.id,
+                raw_text=text,
+                normalized_text=text,
+                model_name=f"{platform_code}-model",
+                collected_at=collected_at,
+            )
+            db.add(answer)
+            db.flush()
+            db.add(
+                AnswerBrandResult(
+                    answer_id=answer.id,
+                    brand_id=target.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=0,
+                )
+            )
+            db.add(
+                AnswerCitation(
+                    answer_id=answer.id,
+                    citation_no=1,
+                    title="引用",
+                    url=f"https://{domain_by_prompt[prompt.id]}/article",
+                    domain=domain_by_prompt[prompt.id],
+                    source_type="media",
+                )
+            )
+
+    db.commit()
+    return {
+        "project_id": project.id,
+        "run_id": run.id,
+        "prompt_ids": [prompts[0].id, prompts[1].id],
+    }
+
+
+def test_dashboard_overview_preview_filters_narrow_aggregates(
+    client, session_factory, monkeypatch
+):
+    """platform_codes / prompt_ids 必须真正收窄信源站点与问题公共聚合，而非仅移除字段。"""
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_dashboard_preview_filter_run(db)
+        run_id = seeded["run_id"]
+    # 触发分析落 PlatformAnalysis / SourceStat，使总览各路径就绪（与真实使用一致）。
+    assert client.post(f"/api/geo-monitoring/runs/{run_id}/analyze").json()["code"] == 0
+
+    project_id = seeded["project_id"]
+    p1_id, p2_id = seeded["prompt_ids"]
+    base = f"/api/geo-monitoring/projects/{project_id}/dashboard/overview"
+
+    expected_question_keys = {
+        "prompt_id",
+        "prompt_text",
+        "prompt_type",
+        "run_id",
+        "conversation_at",
+    }
+
+    # 无筛选基线：两个域名各被两平台引用(link_count=2)；两个问题均在，字段严格为五字段。
+    full = client.get(base).json()["data"]
+    full_sites = {item["domain"]: item for item in full["source_preview"]["items"]}
+    assert set(full_sites) == {"p1.example.com", "p2.example.com"}
+    assert all(site["link_count"] == 2 for site in full_sites.values())
+    full_questions = full["recent_questions"]["items"]
+    assert {item["prompt_id"] for item in full_questions} == {p1_id, p2_id}
+    assert all(set(item.keys()) == expected_question_keys for item in full_questions)
+
+    # platform_codes=qwen：站点集合不变，但每站 link_count 减半；问题字段集合仍为五字段。
+    qwen = client.get(base, params={"platform_codes": "qwen"}).json()["data"]
+    qwen_sites = {item["domain"]: item for item in qwen["source_preview"]["items"]}
+    assert set(qwen_sites) == {"p1.example.com", "p2.example.com"}
+    assert all(site["link_count"] == 1 for site in qwen_sites.values())
+    qwen_questions = qwen["recent_questions"]["items"]
+    assert {item["prompt_id"] for item in qwen_questions} == {p1_id, p2_id}
+    assert all(set(item.keys()) == expected_question_keys for item in qwen_questions)
+
+    # prompt_ids=[P1]：信源仅保留 P1 域名；recent_questions 仅 P1、total=1，字段集合仍为五字段。
+    p1 = client.get(base, params={"prompt_ids": p1_id}).json()["data"]
+    p1_sites = {item["domain"]: item for item in p1["source_preview"]["items"]}
+    assert set(p1_sites) == {"p1.example.com"}
+    p1_questions = p1["recent_questions"]["items"]
+    assert {item["prompt_id"] for item in p1_questions} == {p1_id}
+    assert p1["recent_questions"]["total"] == 1
+    assert all(set(item.keys()) == expected_question_keys for item in p1_questions)
 
 
 def test_dashboard_overview_platform_comprehensive_rank(client, analyzed_run, session_factory):
@@ -1923,8 +2265,14 @@ def test_dashboard_overview_platform_codes_filter(
     assert data["platforms"][0]["platform_code"] == "qwen"
     assert data["kpis"]["valid_answer_count"] == 1
     for item in data["recent_questions"]["items"]:
-        platform_codes = {row["platform_code"] for row in item["platform_metrics"]}
-        assert platform_codes <= {"qwen"}
+        # 出参精简：问题行严格只保留五个基础字段；platform_codes 过滤仍作用于命中集合。
+        assert set(item.keys()) == {
+            "prompt_id",
+            "prompt_text",
+            "prompt_type",
+            "run_id",
+            "conversation_at",
+        }
 
 
 def test_dashboard_overview_prompt_ids_filter(client, analyzed_run, session_factory):
@@ -2192,9 +2540,11 @@ def test_dashboard_overview_extended_kpis_match_competitor_analysis_multi_platfo
     ]
     assert overview_kpis["rank_coverage_rate"] == competitor_kpis["rank_coverage_rate"]
     overview_preview = overview_body["data"]["competitor_preview"]["boards"]
+    # 出参精简：总览竞品预览只保留 mention_rate 榜，且与竞品分析同榜切片一致。
+    assert set(overview_preview.keys()) == {"mention_rate"}
     assert (
-        overview_preview["rank_competitiveness"]
-        == competitor_body["data"]["boards"]["rank_competitiveness"]
+        overview_preview["mention_rate"]
+        == competitor_body["data"]["boards"]["mention_rate"]
     )
 
 
@@ -2240,19 +2590,18 @@ def test_dashboard_overview_comprehensive_rank_matches_competitor_analysis_moliz
     assert overview["kpis"]["comprehensive_rank"] == competitor["kpis"][
         "comprehensive_rank"
     ]
-    for board_name in (
-        "mention_rate",
-        "average_rank",
-        "rank_competitiveness",
-        "mention_count",
-    ):
+    # 出参精简：总览竞品预览只保留 mention_rate 榜；该榜每行 comprehensive_rank 仍与
+    # 竞品分析同榜切片一致（仅切片，不重排）。四类完整榜单只在竞品分析接口返回。
+    overview_boards = overview["competitor_preview"]["boards"]
+    assert set(overview_boards.keys()) == {"mention_rate"}
+    for board_name in ("mention_rate",):
         expected = {
             row["brand_id"]: row["comprehensive_rank"]
             for row in competitor["boards"][board_name][:5]
         }
         actual = {
             row["brand_id"]: row["comprehensive_rank"]
-            for row in overview["competitor_preview"]["boards"][board_name]
+            for row in overview_boards[board_name]
         }
         assert actual == expected
 
@@ -2260,7 +2609,7 @@ def test_dashboard_overview_comprehensive_rank_matches_competitor_analysis_moliz
 def test_dashboard_overview_comprehensive_rank_none_when_no_runs(
     client, session_factory
 ):
-    """空载 Overview kpis.comprehensive_rank 必须为 None，预览 4 榜为空。"""
+    """空载 Overview kpis.comprehensive_rank 必须为 None，预览仅 mention_rate 榜且为空。"""
     from app.geo_monitoring.models import MonitorProject
 
     with session_factory() as db:
@@ -2279,13 +2628,9 @@ def test_dashboard_overview_comprehensive_rank_none_when_no_runs(
     data = response.json()["data"]
     assert data["run_id"] is None
     assert data["kpis"]["comprehensive_rank"] is None
-    for board_name in (
-        "mention_rate",
-        "average_rank",
-        "rank_competitiveness",
-        "mention_count",
-    ):
-        assert data["competitor_preview"]["boards"][board_name] == []
+    # 出参精简：总览竞品预览只保留 mention_rate 榜。
+    assert set(data["competitor_preview"]["boards"].keys()) == {"mention_rate"}
+    assert data["competitor_preview"]["boards"]["mention_rate"] == []
 
 
 def test_dashboard_overview_kpis_follow_time_filter(client, session_factory, monkeypatch):
@@ -2469,7 +2814,14 @@ def test_dashboard_overview_kpis_follow_time_filter(client, session_factory, mon
     )
     assert filtered_data["recent_questions"]["items"]
     assert all(
-        row["valid_answer_count"] <= 2
+        set(row.keys())
+        == {
+            "prompt_id",
+            "prompt_text",
+            "prompt_type",
+            "run_id",
+            "conversation_at",
+        }
         for row in filtered_data["recent_questions"]["items"]
     )
     # 时间窗重算时平台卡 valid_answer_count 与 KPI 同源（仅 early/qwen 计入；
@@ -4700,8 +5052,9 @@ def test_dashboard_overview_period_previews_and_comprehensive_rank_differ_from_a
     assert period_data["kpis"]["share_of_voice"] != anchor_data["kpis"]["share_of_voice"]
 
     # CRITICAL: competitor preview includes non-anchor mentions (5+1=6 vs anchor 1)
-    period_mention_board = period_data["competitor_preview"]["boards"]["mention_count"]
-    anchor_mention_board = anchor_data["competitor_preview"]["boards"]["mention_count"]
+    # 出参精简：总览竞品预览只保留 mention_rate 榜；该榜每行仍带 mention_count，可校验跨 Run 提及聚合。
+    period_mention_board = period_data["competitor_preview"]["boards"]["mention_rate"]
+    anchor_mention_board = anchor_data["competitor_preview"]["boards"]["mention_rate"]
     period_comp = next(
         row for row in period_mention_board if row["brand_id"] == competitor_id
     )

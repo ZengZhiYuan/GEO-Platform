@@ -2217,43 +2217,61 @@ def _summary_to_kpis_payload(
 
 
 def _empty_competitor_preview() -> dict[str, Any]:
-    return {
-        "boards": {
-            "mention_rate": [],
-            "average_rank": [],
-            "rank_competitiveness": [],
-            "mention_count": [],
-        }
-    }
+    return {"boards": {"mention_rate": []}}
 
 
 def _competitor_preview_payload(
     competitor_data: dict[str, Any],
 ) -> dict[str, Any]:
     boards = competitor_data.get("boards") or {}
-    return {
-        "boards": {
-            "mention_rate": list(boards.get("mention_rate") or []),
-            "average_rank": list(boards.get("average_rank") or []),
-            "rank_competitiveness": list(boards.get("rank_competitiveness") or [])[:5],
-            "mention_count": list(boards.get("mention_count") or []),
-        }
-    }
+    return {"boards": {"mention_rate": list(boards.get("mention_rate") or [])}}
+
+
+# 总览预览只投影站点公共字段（与 DashboardOverviewSourcePreviewItemRead 对齐），
+# 不透传共享信源服务可能附加的平台维度 platform_values。
+_OVERVIEW_SOURCE_PREVIEW_FIELDS = (
+    "domain",
+    "source_name",
+    "source_type",
+    "source_type_label",
+    "link_count",
+    "citation_rate",
+    "display_value",
+)
 
 
 def _source_preview_payload(source_data: dict[str, Any]) -> dict[str, Any]:
     sites = source_data.get("sites") or {}
+    items = [
+        {field: site[field] for field in _OVERVIEW_SOURCE_PREVIEW_FIELDS if field in site}
+        for site in (sites.get("items") or [])
+    ]
     return {
-        "items": list(sites.get("items") or []),
+        "items": items,
         "total": int(sites.get("total") or 0),
     }
+
+
+# 总览最近问题预览只投影五个基础字段（与 DashboardOverviewRecentQuestionRead 严格对齐），
+# 不透传共享对话服务可能附加的任何问题/平台指标。
+_OVERVIEW_RECENT_QUESTION_FIELDS = (
+    "prompt_id",
+    "prompt_text",
+    "prompt_type",
+    "run_id",
+    "conversation_at",
+)
 
 
 def _recent_questions_preview_payload(
     conversation_data: dict[str, Any],
 ) -> dict[str, Any]:
+    items = [
+        {field: item[field] for field in _OVERVIEW_RECENT_QUESTION_FIELDS if field in item}
+        for item in (conversation_data.get("items") or [])
+    ]
     return {
-        "items": list(conversation_data.get("items") or []),
+        "items": items,
         "total": int(conversation_data.get("total") or 0),
     }
 
@@ -2304,12 +2322,15 @@ def build_dashboard_overview(
         start_at=start_at,
         end_at=end_at,
     )
-    params: dict[str, Any] = {}
+    # 固定响应形状版本：预览区已收缩，旧缓存 key 不得继续返回被移除字段。
+    params: dict[str, Any] = {"shape": "overview_preview_v2"}
     if platform_codes or normalize_id_list(prompt_ids) is not None:
-        params = {
-            **({"platform_codes": sorted(platform_codes)} if platform_codes else {}),
-            **taxonomy_cache_params(prompt_ids=prompt_ids),
-        }
+        params.update(
+            {
+                **({"platform_codes": sorted(platform_codes)} if platform_codes else {}),
+                **taxonomy_cache_params(prompt_ids=prompt_ids),
+            }
+        )
     return cache_aside_get_or_build(
         db,
         project=project,
@@ -2586,6 +2607,7 @@ def _build_dashboard_overview_from_scope(
         prompt_ids=resolved_prompt_ids,
         page=1,
         page_size=_OVERVIEW_SOURCE_PREVIEW_LIMIT,
+        include_platform_values=False,
     )
     conversation_data = conversations_service.list_conversation_question_aggregates(
         db,
@@ -2598,6 +2620,7 @@ def _build_dashboard_overview_from_scope(
         prompt_ids=resolved_prompt_ids,
         page=1,
         page_size=_OVERVIEW_RECENT_QUESTIONS_LIMIT,
+        include_question_metrics=False,
     )
 
     return {

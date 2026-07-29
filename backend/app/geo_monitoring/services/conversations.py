@@ -723,7 +723,19 @@ def _build_question_row(
     target_brand_id: int,
     platform_codes: list[str] | None,
     collection_source: str = "official",
+    include_question_metrics: bool = True,
 ) -> dict[str, Any]:
+    # 总览最小预览分支：只组装五个基础字段后立即返回，跳过品牌快照解析与全部
+    # 问题/平台指标计算（有效回答数、可见度、提及、排名、SOV、情感、platform_metrics）。
+    # 仅为 conversation_at 保留已加载的回答事实；既有筛选/排序在调用方完成。
+    if not include_question_metrics:
+        return {
+            "prompt_id": prompt.id,
+            "prompt_text": prompt.prompt_text,
+            "prompt_type": prompt.prompt_type,
+            "run_id": run_id,
+            "conversation_at": _conversation_at(answers),
+        }
     # Task 7：从 Run 的 QueryTask 快照聚合问题级 contains_brand，并校验跨平台一致性
     contains_brand = _resolve_contains_brand_from_answers(answers)
     summary = _compute_metrics(
@@ -889,6 +901,7 @@ def _list_conversation_questions_for_runs(
     prompt_ids: Collection[int] | None = None,
     page: int,
     page_size: int,
+    include_question_metrics: bool = True,
 ) -> dict[str, Any]:
     """期间 / Dashboard：按 prompt 聚合，答案跨 selected runs 汇总。"""
     if not selected_run_ids:
@@ -963,6 +976,7 @@ def _list_conversation_questions_for_runs(
             target_brand_id=target.id,
             platform_codes=platform_codes,
             collection_source=run.collection_source,
+            include_question_metrics=include_question_metrics,
         )
         for prompt in prompts
     ]
@@ -1423,12 +1437,15 @@ def list_conversation_question_aggregates(
     prompt_ids: Collection[int] | None = None,
     page: int = 1,
     page_size: int = 10,
+    include_question_metrics: bool = True,
 ) -> dict[str, Any]:
     """按问题聚合对话记录（Dashboard recent_questions 等内部复用）。
 
     - 显式传入 `run_ids`（含空）：期间 / Dashboard 路径，按 prompt 跨 Run 汇总
     - 未传 `run_ids` 且未传 `run_id`：项目全历史，一行 = (run × prompt)
     - 仅传 `run_id`：限定单 Run，仍按 (run × prompt) 行结构返回
+    - ``include_question_metrics=False``（总览预览内部使用）：问题行只返回五个基础字段，
+      跳过 contains_brand 解析与全部问题/平台指标计算；独立对话接口保持默认完整数据。
     """
     require_active_project(db, project_id)
     platform_codes = _normalize_platform_codes(platform_codes)
@@ -1453,6 +1470,7 @@ def list_conversation_question_aggregates(
             prompt_ids=prompt_ids,
             page=page,
             page_size=page_size,
+            include_question_metrics=include_question_metrics,
         )
 
     scoped_run_id: int | None = None
@@ -1525,6 +1543,7 @@ def list_conversation_question_aggregates(
                 target_brand_id=target.id,
                 platform_codes=platform_codes,
                 collection_source=run.collection_source,
+                include_question_metrics=include_question_metrics,
             )
         )
     return {
