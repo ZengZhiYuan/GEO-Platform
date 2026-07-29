@@ -23,6 +23,7 @@ from app.geo_monitoring.analysis.metrics import compute_rate
 from app.geo_monitoring.models import (
     AIPlatform,
     Answer,
+    Brand,
     BrandSentimentExtraction,
     BrandSentimentPhrase,
     MonitorRun,
@@ -41,6 +42,7 @@ METRIC_POSITIVE = "brand_sentiment_positive_rate"
 METRIC_NEGATIVE = "brand_sentiment_negative_rate"
 AGENT_CODE = "extract_brand_sentiment_phrases"
 TEMPLATE_KEY = "extract_brand_sentiment_phrases"
+SKIP_REASON_CONTAINS_BRAND_FALSE = "query_task_contains_brand_false"
 
 
 class LLMClientProtocol(Protocol):
@@ -48,29 +50,6 @@ class LLMClientProtocol(Protocol):
         self, request: AgentLLMRequest
     ) -> AgentLLMResult | AgentLLMFailure:
         ...
-
-
-def match_prompt_brand(
-    prompt_text: str,
-    brand_name: str,
-    aliases: tuple[str, ...] = (),
-) -> str | None:
-    """Prompt 文案命中目标品牌名或启用别名时返回命中词，否则 None。"""
-    text = (prompt_text or "").casefold()
-    candidates: list[str] = []
-    name = (brand_name or "").strip()
-    if name:
-        candidates.append(name)
-    for alias in aliases:
-        value = (alias or "").strip()
-        if value and value not in candidates:
-            candidates.append(value)
-    # 较长候选优先，避免短别名抢先误匹配更具体词
-    candidates.sort(key=len, reverse=True)
-    for candidate in candidates:
-        if candidate.casefold() in text:
-            return candidate
-    return None
 
 
 def _normalize_phrase(value: str) -> str:
@@ -386,9 +365,10 @@ async def extract_brand_sentiment_for_run(
     answers: list[dict[str, Any]],
     llm_client: LLMClientProtocol,
 ) -> dict[str, Any]:
-    """对 Prompt 文案命中目标品牌/别名的回答提取情绪短语并落库。
+    """按 Run 冻结的 contains_brand 快照提取情绪短语并落库。
 
-    失败只写 extraction=failed，不抛出、不改主 run 状态。
+    准入只读 item["contains_brand"] 严格 True；失败只写 extraction=failed，
+    不抛出、不改主 run 状态。matched_alias 保留列兼容历史，新记录写 null。
     """
     prompt_ids = sorted({int(item["prompt_id"]) for item in answers})
     prompts = {
@@ -440,8 +420,7 @@ async def extract_brand_sentiment_for_run(
             )
             skipped_count += 1
             continue
-        matched = match_prompt_brand(prompt.prompt_text, brand_name, aliases)
-        if matched is None:
+        if item["contains_brand"] is not True:
             started = now_store()
             _upsert_extraction(
                 db,
@@ -455,7 +434,7 @@ async def extract_brand_sentiment_for_run(
                 matched_alias=None,
                 positive_phrase_count=0,
                 negative_phrase_count=0,
-                error_message="prompt_not_matched",
+                error_message=SKIP_REASON_CONTAINS_BRAND_FALSE,
                 started_at=started,
                 finished_at=now_store(),
             )
@@ -480,7 +459,6 @@ async def extract_brand_sentiment_for_run(
             variables={
                 "brand_name": brand_name,
                 "aliases": "、".join(aliases) if aliases else "无",
-                "matched_alias": matched,
                 "prompt_type": prompt.prompt_type,
                 "platform_code": platform_code,
                 "prompt_text": prompt.prompt_text,
@@ -510,7 +488,7 @@ async def extract_brand_sentiment_for_run(
                 platform_code=platform_code,
                 brand_id=brand_id,
                 status="failed",
-                matched_alias=matched,
+                matched_alias=None,
                 positive_phrase_count=0,
                 negative_phrase_count=0,
                 error_message=str(exc)[:500],
@@ -543,7 +521,7 @@ async def extract_brand_sentiment_for_run(
                 platform_code=platform_code,
                 brand_id=brand_id,
                 status="failed",
-                matched_alias=matched,
+                matched_alias=None,
                 positive_phrase_count=0,
                 negative_phrase_count=0,
                 error_message=(result.error_message or result.error_code)[:500],
@@ -597,7 +575,7 @@ async def extract_brand_sentiment_for_run(
                 platform_code=platform_code,
                 brand_id=brand_id,
                 status="failed",
-                matched_alias=matched,
+                matched_alias=None,
                 positive_phrase_count=0,
                 negative_phrase_count=0,
                 error_message=(
@@ -643,7 +621,7 @@ async def extract_brand_sentiment_for_run(
             platform_code=platform_code,
             brand_id=brand_id,
             status="success",
-            matched_alias=matched,
+            matched_alias=None,
             positive_phrase_count=positive_count,
             negative_phrase_count=negative_count,
             error_message=None,
@@ -688,6 +666,17 @@ def _rate_str(numerator: int, denominator: int) -> str | None:
     return str(rate) if rate is not None else None
 
 
+def _get_active_target_brand(db: Session, project_id: int) -> Brand | None:
+    return db.execute(
+        select(Brand).where(
+            Brand.project_id == project_id,
+            Brand.brand_type == "target",
+            Brand.status == "active",
+            Brand.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+
+
 def get_brand_sentiment_filters(db: Session, project_id: int) -> dict[str, Any]:
     require_active_project(db, project_id)
     return {
@@ -728,6 +717,10 @@ def get_brand_sentiment_trend(
     if not run_ids:
         return {"items": [], "data_scope": scope_payload(scope)}
 
+    target_brand = _get_active_target_brand(db, project_id)
+    if target_brand is None:
+        return {"items": [], "data_scope": scope_payload(scope)}
+
     runs = {
         row.id: row
         for row in db.execute(select(MonitorRun).where(MonitorRun.id.in_(run_ids)))
@@ -742,6 +735,7 @@ def get_brand_sentiment_trend(
     extraction_query = select(BrandSentimentExtraction).where(
         BrandSentimentExtraction.project_id == project_id,
         BrandSentimentExtraction.run_id.in_(run_ids),
+        BrandSentimentExtraction.brand_id == target_brand.id,
         BrandSentimentExtraction.is_deleted.is_(False),
     )
     if platforms_filter:
@@ -774,6 +768,7 @@ def get_brand_sentiment_trend(
     phrase_query = select(BrandSentimentPhrase).where(
         BrandSentimentPhrase.project_id == project_id,
         BrandSentimentPhrase.run_id.in_(run_ids),
+        BrandSentimentPhrase.brand_id == target_brand.id,
         BrandSentimentPhrase.is_deleted.is_(False),
     )
     if platforms_filter:
@@ -912,6 +907,10 @@ def list_brand_sentiment_phrases(
     if not run_ids:
         return {"items": [], "data_scope": scope_payload(scope)}
 
+    target_brand = _get_active_target_brand(db, project_id)
+    if target_brand is None:
+        return {"items": [], "data_scope": scope_payload(scope)}
+
     platforms_filter = _parse_platform_codes(platform_codes)
     prompt_id_filter = _parse_prompt_ids(prompt_ids)
     prompt_type_value = (prompt_type or "").strip() or None
@@ -929,6 +928,7 @@ def list_brand_sentiment_phrases(
     query = select(BrandSentimentPhrase).where(
         BrandSentimentPhrase.project_id == project_id,
         BrandSentimentPhrase.run_id.in_(run_ids),
+        BrandSentimentPhrase.brand_id == target_brand.id,
         BrandSentimentPhrase.is_deleted.is_(False),
     )
     if platforms_filter:
@@ -1042,6 +1042,16 @@ def list_brand_sentiment_phrase_answers(
             "data_scope": scope_payload(scope),
         }
 
+    target_brand = _get_active_target_brand(db, project_id)
+    if target_brand is None:
+        return {
+            "items": [],
+            "total": 0,
+            "page": page,
+            "page_size": page_size,
+            "data_scope": scope_payload(scope),
+        }
+
     platforms_filter = _parse_platform_codes(platform_codes)
     prompt_id_filter = _parse_prompt_ids(prompt_ids)
     prompt_type_value = (prompt_type or "").strip() or None
@@ -1060,6 +1070,7 @@ def list_brand_sentiment_phrase_answers(
         .where(
             BrandSentimentPhrase.project_id == project_id,
             BrandSentimentPhrase.run_id.in_(run_ids),
+            BrandSentimentPhrase.brand_id == target_brand.id,
             BrandSentimentPhrase.normalized_phrase == phrase_value,
             BrandSentimentPhrase.is_deleted.is_(False),
         )

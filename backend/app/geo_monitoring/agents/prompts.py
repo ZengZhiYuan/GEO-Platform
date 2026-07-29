@@ -238,7 +238,6 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
         user=(
             "目标品牌：{brand_name}\n"
             "启用别名：{aliases}\n"
-            "命中词：{matched_alias}\n"
             "Prompt 类型：{prompt_type}\n"
             "平台：{platform_code}\n"
             "Prompt 文案：\n{prompt_text}\n\n"

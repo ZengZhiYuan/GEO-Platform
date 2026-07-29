@@ -33,9 +33,12 @@ from app.geo_monitoring.services.brands import (
     _ensure_target_available,
     _resurrect_or_create_brand,
 )
-from app.geo_monitoring.services.brand_matcher import match_brand_text
 from app.geo_monitoring.services.prompt_type_inference import infer_prompt_type
-from app.geo_monitoring.services.prompts import activate_prompt_set
+from app.geo_monitoring.services.prompts import (
+    activate_prompt_set,
+    compute_prompt_contains_brand_for_text,
+    load_prompt_contains_brand_match_context,
+)
 from app.geo_monitoring.services.projects import require_active_project
 
 
@@ -82,24 +85,6 @@ def _get_target_brand(db: Session, project_id: int) -> Brand | None:
     if brand_id is None:
         return None
     return brand_repo.get_by_id(db, brand_id)
-
-
-def _load_enabled_aliases(db: Session, brand_id: int) -> tuple[BrandAlias, ...]:
-    # 重新加载目标品牌当前 enabled=true、is_deleted=false 的别名，供 contains_brand 匹配使用。
-    # match_brand_text 信任调用方预过滤，因此此处必须显式过滤两层口径。
-    return tuple(
-        db.execute(
-            select(BrandAlias)
-            .where(
-                BrandAlias.brand_id == brand_id,
-                BrandAlias.is_deleted.is_(False),
-                BrandAlias.enabled.is_(True),
-            )
-            .order_by(BrandAlias.id.asc())
-        )
-        .scalars()
-        .all()
-    )
 
 
 def _list_competitor_brands(db: Session, project_id: int) -> list[Brand]:
@@ -380,9 +365,10 @@ def _replace_ai_questions(
         prompt.deleted_at = now_store()
     prompt_set.prompt_count = 0
 
-    # 此时 _upsert_target_brand 与 _sync_aliases 已执行完毕，重新加载最新的
-    # enabled=true、is_deleted=false 别名作为 contains_brand 匹配上下文。
-    enabled_aliases = _load_enabled_aliases(db, target_brand.id)
+    # 批量生成 Prompt 时只加载一次目标品牌/启用别名，循环内复用共享 matcher。
+    match_target, match_aliases = load_prompt_contains_brand_match_context(
+        db, project_id=project_id
+    )
 
     for index, item in enumerate(payload.ai_questions, start=1):
         prompt_text = item.prompt_text
@@ -423,12 +409,12 @@ def _replace_ai_questions(
         final_type = prompt_type or inferred_type
         prompt_code = item.prompt_code or library_code or f"Q{index:03d}"
         # contains_brand 收口为后端只读分类：在 {brand_name} 渲染完成后，基于最终
-        # prompt_text 调用共享匹配内核 match_brand_text 判定。
-        contains_brand = match_brand_text(
-            prompt_text,
-            canonical_name=target_brand.brand_name,
-            aliases=enabled_aliases,
-        ).matched
+        # prompt_text 与已加载的目标/别名上下文判定。
+        contains_brand = compute_prompt_contains_brand_for_text(
+            prompt_text.strip(),
+            target=match_target,
+            aliases=match_aliases,
+        )
         prompt = Prompt(
             prompt_set_id=prompt_set.id,
             prompt_code=prompt_code,

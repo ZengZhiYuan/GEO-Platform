@@ -38,7 +38,6 @@ from app.geo_monitoring.models import (
     QueryTask,
 )
 from app.geo_monitoring.services.analysis import MetricSnapshot, run_analysis
-from app.geo_monitoring.services.brand_sentiment import match_prompt_brand
 
 
 def _risk_payload() -> dict[str, Any]:
@@ -179,6 +178,7 @@ def _seed_sentiment_run(
     alias_enabled: bool = True,
     run_no: str = "RUN-SENTIMENT-1",
     completed_at: datetime | None = None,
+    contains_brand_snapshot: bool = True,
 ) -> dict[str, Any]:
     project = MonitorProject(
         project_name="情绪分析测试",
@@ -220,6 +220,7 @@ def _seed_sentiment_run(
         prompt_code="s1",
         prompt_text=prompt_text,
         prompt_type=prompt_type,
+        contains_brand=contains_brand_snapshot,
     )
     db.add(prompt)
     db.flush()
@@ -268,6 +269,7 @@ def _seed_sentiment_run(
             status="success",
             completed_at=finished,
             finished_at=finished,
+            request_json={"contains_brand": contains_brand_snapshot},
         )
         db.add(task)
         db.flush()
@@ -305,11 +307,115 @@ def _seed_sentiment_run(
     }
 
 
-def test_match_prompt_brand_by_name_and_alias():
-    assert match_prompt_brand("宋城演艺口碑如何", "宋城演艺", ("千古情",)) == "宋城演艺"
-    assert match_prompt_brand("杭州千古情值不值得看", "宋城演艺", ("千古情",)) == "千古情"
-    assert match_prompt_brand("周边有什么好玩的", "宋城演艺", ("千古情",)) is None
-    assert match_prompt_brand("杭州千古情怎么样", "宋城演艺", ()) is None
+def test_false_run_snapshot_skips_without_runtime_prompt_matching(session_factory):
+    """Prompt 文本含品牌但 Run 快照为 false：不调用情感 LLM，写 skipped。"""
+    with session_factory() as db:
+        seeded = _seed_sentiment_run(
+            db,
+            prompt_text="宋城演艺怎么样？",
+            alias_name=None,
+            contains_brand_snapshot=False,
+        )
+
+    llm = SentimentFakeLLM()
+    with session_factory() as db:
+        result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+    assert result["analysis_status"] == "completed"
+    assert not any(
+        c.template_key == "extract_brand_sentiment_phrases" for c in llm.calls
+    )
+    with session_factory() as db:
+        extractions = list(
+            db.execute(
+                select(BrandSentimentExtraction).where(
+                    BrandSentimentExtraction.run_id == seeded["run_id"]
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(extractions) == 1
+        assert extractions[0].status == "skipped"
+        assert extractions[0].matched_alias is None
+        assert extractions[0].positive_phrase_count == 0
+        assert extractions[0].negative_phrase_count == 0
+        assert extractions[0].error_message == "query_task_contains_brand_false"
+        phrases = list(
+            db.execute(
+                select(BrandSentimentPhrase).where(
+                    BrandSentimentPhrase.run_id == seeded["run_id"]
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert phrases == []
+
+
+def test_true_run_snapshot_survives_later_target_alias_change(session_factory):
+    """Run 快照为 true 后禁用/删除别名，仍应按快照进入情感 LLM。"""
+    with session_factory() as db:
+        seeded = _seed_sentiment_run(
+            db,
+            prompt_text="杭州千古情值不值得去？",
+            brand_name="宋城演艺",
+            alias_name="千古情",
+            alias_enabled=True,
+            contains_brand_snapshot=True,
+        )
+        alias = db.execute(
+            select(BrandAlias).where(BrandAlias.brand_id == seeded["target_brand_id"])
+        ).scalar_one()
+        alias.enabled = False
+        db.commit()
+
+    llm = SentimentFakeLLM()
+    with session_factory() as db:
+        run_analysis(db, seeded["run_id"], llm_client=llm)
+
+    assert any(
+        c.template_key == "extract_brand_sentiment_phrases" for c in llm.calls
+    )
+    with session_factory() as db:
+        extraction = db.execute(
+            select(BrandSentimentExtraction).where(
+                BrandSentimentExtraction.run_id == seeded["run_id"]
+            )
+        ).scalar_one()
+        assert extraction.status == "success"
+        assert extraction.matched_alias is None
+
+
+def test_missing_contains_brand_snapshot_fails_analysis_without_text_fallback(
+    session_factory,
+):
+    """缺失 contains_brand 快照时分析入口失败，且不得文本回退。"""
+    import pytest
+
+    with session_factory() as db:
+        seeded = _seed_sentiment_run(
+            db,
+            prompt_text="宋城演艺怎么样？",
+            alias_name=None,
+            contains_brand_snapshot=True,
+        )
+        for task in db.execute(
+            select(QueryTask).where(QueryTask.run_id == seeded["run_id"])
+        ).scalars():
+            task.request_json = None
+        db.commit()
+
+    llm = SentimentFakeLLM()
+    with session_factory() as db:
+        with pytest.raises(ValueError) as exc:
+            run_analysis(db, seeded["run_id"], llm_client=llm)
+        message = str(exc.value)
+        assert "contains_brand" in message
+        assert "修复" in message or "历史" in message
+    assert not any(
+        c.template_key == "extract_brand_sentiment_phrases" for c in llm.calls
+    )
 
 
 def test_prompt_hit_brand_name_extracts_phrases(session_factory):
@@ -369,7 +475,7 @@ def test_prompt_hit_brand_name_extracts_phrases(session_factory):
         assert extractions[0].status == "success"
         assert extractions[0].positive_phrase_count == 1
         assert extractions[0].negative_phrase_count == 1
-        assert extractions[0].matched_alias == "宋城演艺"
+        assert extractions[0].matched_alias is None
 
         phrases = list(
             db.execute(
@@ -430,15 +536,17 @@ def test_prompt_hit_enabled_alias_enters_analysis(session_factory):
             )
         ).scalar_one()
         assert extraction.status == "success"
-        assert extraction.matched_alias == "千古情"
+        assert extraction.matched_alias is None
 
 
-def test_prompt_miss_brand_skips_extraction(session_factory):
+def test_false_snapshot_skips_even_when_prompt_text_misses_brand(session_factory):
+    """快照为 false 时跳过；稳定错误码为 query_task_contains_brand_false。"""
     with session_factory() as db:
         seeded = _seed_sentiment_run(
             db,
             prompt_text="周边有什么好玩的？",
             alias_name=None,
+            contains_brand_snapshot=False,
         )
 
     llm = SentimentFakeLLM()
@@ -464,7 +572,7 @@ def test_prompt_miss_brand_skips_extraction(session_factory):
         assert extractions[0].matched_alias is None
         assert extractions[0].positive_phrase_count == 0
         assert extractions[0].negative_phrase_count == 0
-        assert extractions[0].error_message == "prompt_not_matched"
+        assert extractions[0].error_message == "query_task_contains_brand_false"
         phrases = list(
             db.execute(
                 select(BrandSentimentPhrase).where(
@@ -700,7 +808,8 @@ def test_llm_failure_records_failed_without_changing_run_status(session_factory)
         assert pos.metric_value is None
 
 
-def test_disabled_alias_does_not_match(session_factory):
+def test_disabled_alias_with_false_snapshot_skips(session_factory):
+    """Run 创建时别名已禁用对应快照 false，不进入情感提取。"""
     with session_factory() as db:
         seeded = _seed_sentiment_run(
             db,
@@ -708,6 +817,7 @@ def test_disabled_alias_does_not_match(session_factory):
             brand_name="宋城演艺",
             alias_name="千古情",
             alias_enabled=False,
+            contains_brand_snapshot=False,
         )
 
     llm = SentimentFakeLLM()
@@ -873,6 +983,7 @@ def _seed_sentiment_run_reuse_project(
     run_no: str,
     completed_at: datetime,
     prompt_text: str,
+    contains_brand_snapshot: bool = True,
 ) -> dict[str, Any]:
     prompt_set = db.execute(
         select(PromptSet).where(
@@ -885,6 +996,7 @@ def _seed_sentiment_run_reuse_project(
         prompt_code=f"code-{run_no}",
         prompt_text=prompt_text,
         prompt_type="brand_sentiment",
+        contains_brand=contains_brand_snapshot,
     )
     db.add(prompt)
     db.flush()
@@ -918,6 +1030,7 @@ def _seed_sentiment_run_reuse_project(
             status="success",
             completed_at=completed_at,
             finished_at=completed_at,
+            request_json={"contains_brand": contains_brand_snapshot},
         )
         db.add(task)
         db.flush()
@@ -949,3 +1062,198 @@ def _seed_sentiment_run_reuse_project(
         "prompt_id": prompt.id,
         "answer_ids": answer_ids,
     }
+
+
+def _seed_competitor_sentiment_rows(
+    db,
+    *,
+    project_id: int,
+    run_id: int,
+    prompt_set_id: int | None = None,
+    platform_code: str = "qwen",
+) -> dict[str, int]:
+    """人工写入竞品 brand 的独立回答 + extraction/phrase，用于验证读模型隔离。"""
+    competitor = Brand(
+        project_id=project_id,
+        brand_name="竞品情绪污染",
+        brand_type="competitor",
+        status="active",
+    )
+    db.add(competitor)
+    db.flush()
+
+    if prompt_set_id is None:
+        prompt_set_id = db.execute(
+            select(PromptSet.id).where(
+                PromptSet.project_id == project_id,
+                PromptSet.is_deleted.is_(False),
+            )
+        ).scalar_one()
+    prompt = Prompt(
+        prompt_set_id=prompt_set_id,
+        prompt_code=f"competitor-pollute-{competitor.id}",
+        prompt_text="竞品污染提示词",
+        prompt_type="brand_sentiment",
+        contains_brand=False,
+    )
+    db.add(prompt)
+    db.flush()
+
+    task = QueryTask(
+        run_id=run_id,
+        prompt_id=prompt.id,
+        platform_code=platform_code,
+        idempotency_key=f"sentiment-competitor-{run_id}-{platform_code}",
+        status="success",
+        completed_at=datetime(2026, 7, 24, 12, 0, 0),
+        finished_at=datetime(2026, 7, 24, 12, 0, 0),
+        request_json={"contains_brand": True},
+    )
+    db.add(task)
+    db.flush()
+    answer = Answer(
+        task_id=task.id,
+        platform_code=platform_code,
+        prompt_id=prompt.id,
+        raw_text="竞品回答污染文本",
+        normalized_text="竞品回答污染文本",
+        model_name=f"{platform_code}-model",
+        collected_at=datetime(2026, 7, 24, 12, 0, 0),
+    )
+    db.add(answer)
+    db.flush()
+
+    db.add(
+        BrandSentimentExtraction(
+            project_id=project_id,
+            run_id=run_id,
+            answer_id=answer.id,
+            prompt_id=prompt.id,
+            platform_code=platform_code,
+            brand_id=competitor.id,
+            status="success",
+            matched_alias=None,
+            positive_phrase_count=1,
+            negative_phrase_count=0,
+            error_message=None,
+        )
+    )
+    db.add(
+        BrandSentimentPhrase(
+            project_id=project_id,
+            run_id=run_id,
+            answer_id=answer.id,
+            prompt_id=prompt.id,
+            platform_code=platform_code,
+            brand_id=competitor.id,
+            sentiment="positive",
+            raw_phrase="竞品污染短语",
+            normalized_phrase="竞品污染短语",
+            evidence_text="竞品回答污染文本",
+            confidence=Decimal("0.9900"),
+        )
+    )
+    db.commit()
+    return {"competitor_brand_id": competitor.id, "answer_id": answer.id}
+
+
+def test_brand_sentiment_trend_filters_to_current_target_brand(client, session_factory):
+    """趋势分子/分母只计入当前目标品牌记录，忽略同 Run 竞品 extraction/phrase。"""
+    with session_factory() as db:
+        seeded = _seed_sentiment_run(
+            db,
+            alias_name=None,
+            completed_at=datetime(2026, 7, 24, 12, 0, 0),
+        )
+
+    llm = SentimentFakeLLM(
+        default_items=[
+            BrandSentimentPhraseLLMItem(
+                sentiment="positive",
+                raw_phrase="视觉冲击力极强",
+                normalized_phrase="视觉冲击力强",
+                evidence_text="这场演出的视觉冲击力极强",
+                confidence=0.92,
+            )
+        ]
+    )
+    with session_factory() as db:
+        run_analysis(db, seeded["run_id"], llm_client=llm)
+        _seed_competitor_sentiment_rows(
+            db,
+            project_id=seeded["project_id"],
+            run_id=seeded["run_id"],
+        )
+
+    trend_resp = client.get(
+        "/api/geo-monitoring/brand-sentiment/trend",
+        params={
+            "project_id": seeded["project_id"],
+            "start_at": "2026-07-24T00:00:00",
+            "end_at": "2026-07-24T23:59:59",
+        },
+    )
+    assert trend_resp.status_code == 200
+    body = trend_resp.json()
+    assert body["code"] == 0
+    items = body["data"]["items"]
+    assert items
+    assert all(item["evaluable_answer_count"] == 1 for item in items)
+    assert all(item["positive_answer_count"] == 1 for item in items)
+    # 若竞品记录混入，evaluable / positive 会被抬高到 2
+    assert all(item["evaluable_answer_count"] < 2 for item in items)
+
+
+def test_brand_sentiment_phrase_read_models_filters_to_current_target_brand(
+    client, session_factory
+):
+    """词云与短语下钻不返回竞品 brand 的情感明细。"""
+    with session_factory() as db:
+        seeded = _seed_sentiment_run(
+            db,
+            alias_name=None,
+            completed_at=datetime(2026, 7, 25, 12, 0, 0),
+        )
+
+    llm = SentimentFakeLLM(
+        default_items=[
+            BrandSentimentPhraseLLMItem(
+                sentiment="positive",
+                raw_phrase="视觉冲击力极强",
+                normalized_phrase="视觉冲击力强",
+                evidence_text="这场演出的视觉冲击力极强",
+                confidence=0.92,
+            )
+        ]
+    )
+    with session_factory() as db:
+        run_analysis(db, seeded["run_id"], llm_client=llm)
+        _seed_competitor_sentiment_rows(
+            db,
+            project_id=seeded["project_id"],
+            run_id=seeded["run_id"],
+        )
+
+    phrases_resp = client.get(
+        "/api/geo-monitoring/brand-sentiment/phrases",
+        params={
+            "project_id": seeded["project_id"],
+            "sentiment": "positive",
+        },
+    )
+    assert phrases_resp.status_code == 200
+    phrases = phrases_resp.json()["data"]["items"]
+    norms = {item["normalized_phrase"] for item in phrases}
+    assert "竞品污染短语" not in norms
+    assert "视觉冲击力强" in norms
+
+    answers_resp = client.get(
+        "/api/geo-monitoring/brand-sentiment/phrases/竞品污染短语/answers",
+        params={
+            "project_id": seeded["project_id"],
+            "sentiment": "positive",
+        },
+    )
+    assert answers_resp.status_code == 200
+    assert answers_resp.json()["data"]["items"] == []
+    assert answers_resp.json()["data"]["total"] == 0
