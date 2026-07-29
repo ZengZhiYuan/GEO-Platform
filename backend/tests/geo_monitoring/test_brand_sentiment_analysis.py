@@ -939,13 +939,21 @@ def test_phrases_and_answers_api(client, session_factory):
             "project_id": seeded["project_id"],
             "sentiment": "positive",
             "keyword": "视觉",
+            "page": 1,
+            "page_size": 20,
         },
     )
     assert phrases_resp.status_code == 200
-    phrases = phrases_resp.json()["data"]["items"]
+    payload = phrases_resp.json()["data"]
+    assert payload["page"] == 1
+    assert payload["page_size"] == 20
+    assert payload["total"] == 1
+    assert "data_scope" in payload
+    phrases = payload["items"]
     assert len(phrases) == 1
     assert phrases[0]["normalized_phrase"] == "视觉冲击力强"
     assert phrases[0]["answer_count"] == 1
+    assert phrases[0]["answer_ids"] == [seeded["answer_ids"][0]]
     assert phrases[0]["sentiment"] == "positive"
 
     answers_resp = client.get(
@@ -971,6 +979,53 @@ def test_phrases_and_answers_api(client, session_factory):
     filters = filters_resp.json()["data"]
     assert "sentiments" in filters
     assert {s["value"] for s in filters["sentiments"]} == {"positive", "negative"}
+
+
+def test_phrases_api_pagination(client, session_factory):
+    with session_factory() as db:
+        seeded = _seed_sentiment_run(
+            db,
+            platforms=("qwen",),
+            alias_name=None,
+            completed_at=datetime(2026, 7, 26, 12, 0, 0),
+        )
+
+    llm = SentimentFakeLLM(
+        default_items=[
+            BrandSentimentPhraseLLMItem(
+                sentiment="positive",
+                raw_phrase="视觉冲击力极强",
+                normalized_phrase="视觉冲击力强",
+                evidence_text="这场演出的视觉冲击力极强",
+                confidence=0.92,
+            ),
+            BrandSentimentPhraseLLMItem(
+                sentiment="negative",
+                raw_phrase="价格偏高",
+                normalized_phrase="价格偏高",
+                evidence_text="但价格偏高",
+                confidence=0.88,
+            ),
+        ]
+    )
+    with session_factory() as db:
+        run_analysis(db, seeded["run_id"], llm_client=llm)
+
+    page1 = client.get(
+        "/api/geo-monitoring/brand-sentiment/phrases",
+        params={"project_id": seeded["project_id"], "page": 1, "page_size": 1},
+    ).json()["data"]
+    page2 = client.get(
+        "/api/geo-monitoring/brand-sentiment/phrases",
+        params={"project_id": seeded["project_id"], "page": 2, "page_size": 1},
+    ).json()["data"]
+
+    assert page1["total"] == 2
+    assert page2["total"] == 2
+    assert len(page1["items"]) == 1
+    assert len(page2["items"]) == 1
+    assert page1["items"][0]["normalized_phrase"] != page2["items"][0]["normalized_phrase"]
+    assert "answer_ids" in page1["items"][0]
 
 
 def _seed_sentiment_run_reuse_project(

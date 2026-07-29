@@ -808,9 +808,10 @@ def list_brand_sentiment_phrases(
     end_at: datetime | None,
     platform_codes: list[str] | None = None,
     prompt_ids: list[int] | None = None,
-    prompt_type: str | None = None,
     sentiment: str | None = None,
     keyword: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
 ) -> dict[str, Any]:
     require_active_project(db, project_id)
     scope = resolve_history_scope(
@@ -821,15 +822,26 @@ def list_brand_sentiment_phrases(
     )
     run_ids = list(scope.run_ids)
     if not run_ids:
-        return {"items": [], "data_scope": scope_payload(scope)}
+        return {
+            "items": [],
+            "total": 0,
+            "page": page,
+            "page_size": page_size,
+            "data_scope": scope_payload(scope),
+        }
 
     target_brand = _get_active_target_brand(db, project_id)
     if target_brand is None:
-        return {"items": [], "data_scope": scope_payload(scope)}
+        return {
+            "items": [],
+            "total": 0,
+            "page": page,
+            "page_size": page_size,
+            "data_scope": scope_payload(scope),
+        }
 
     platforms_filter = _parse_platform_codes(platform_codes)
     prompt_id_filter = _parse_prompt_ids(prompt_ids)
-    prompt_type_value = (prompt_type or "").strip() or None
     sentiment_value = (sentiment or "").strip() or None
     if sentiment_value and sentiment_value not in {"positive", "negative"}:
         from app.core.exceptions import BusinessException
@@ -861,23 +873,6 @@ def list_brand_sentiment_phrases(
         )
     phrases = list(db.execute(query).scalars().all())
 
-    if prompt_type_value:
-        prompt_types = {
-            row.id: row.prompt_type
-            for row in db.execute(
-                select(Prompt).where(
-                    Prompt.id.in_({row.prompt_id for row in phrases} or {-1})
-                )
-            )
-            .scalars()
-            .all()
-        }
-        phrases = [
-            row
-            for row in phrases
-            if prompt_types.get(row.prompt_id) == prompt_type_value
-        ]
-
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     for phrase in phrases:
         key = (phrase.sentiment, phrase.normalized_phrase)
@@ -903,18 +898,20 @@ def list_brand_sentiment_phrases(
 
     items = []
     for bucket in groups.values():
+        answer_ids = sorted(bucket["answer_ids"])
         items.append(
             {
                 "sentiment": bucket["sentiment"],
                 "normalized_phrase": bucket["normalized_phrase"],
-                "answer_count": len(bucket["answer_ids"]),
+                "answer_count": len(answer_ids),
                 "raw_phrase_count": len(bucket["raw_phrases"]),
+                "answer_ids": answer_ids,
                 "platform_breakdown": [
                     {
                         "platform_code": code,
-                        "answer_count": len(answer_ids),
+                        "answer_count": len(ids),
                     }
-                    for code, answer_ids in sorted(bucket["platforms"].items())
+                    for code, ids in sorted(bucket["platforms"].items())
                 ],
                 "latest_seen_at": bucket["latest_seen_at"],
             }
@@ -922,7 +919,16 @@ def list_brand_sentiment_phrases(
     items.sort(
         key=lambda row: (-row["answer_count"], row["sentiment"], row["normalized_phrase"])
     )
-    return {"items": items, "data_scope": scope_payload(scope)}
+    total = len(items)
+    start = max(page - 1, 0) * page_size
+    page_items = items[start : start + page_size]
+    return {
+        "items": page_items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "data_scope": scope_payload(scope),
+    }
 
 
 def list_brand_sentiment_phrase_answers(
