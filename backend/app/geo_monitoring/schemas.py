@@ -1716,6 +1716,30 @@ class CompetitorAnalysisOut(BaseModel):
     data_scope: AnalysisDataScopeRead | None = None
 
 
+class CompetitorAnalysisMetric(StrEnum):
+    MENTION_RATE = "mention_rate"
+    TOP1_RATE = "top1_rate"
+    TOP3_RATE = "top3_rate"
+    TOP10_RATE = "top10_rate"
+    COMPREHENSIVE_RANK = "comprehensive_rank"
+
+
+class CompetitorMetricBrandRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    brand_id: int
+    brand_name: str
+    brand_type: Literal["target", "competitor"]
+    value: str | StrictInt | None = None
+
+
+class CompetitorMetricOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    valid_answer_count: int = 0
+    brands: list[CompetitorMetricBrandRead] = Field(default_factory=list)
+
+
 class DashboardOverviewKpiRead(BaseModel):
     brand_mention_rate: str | None = None
     brand_top1_mention_rate: str | None = None

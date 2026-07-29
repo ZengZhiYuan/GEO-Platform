@@ -1110,3 +1110,37 @@ def test_molizhishu_failure_sets_provider_error_message(session_factory, tmp_pat
         assert task.provider_platform_code == "doubao"
         assert task.provider_mode == "search"
         assert task.provider_status == "failed"
+
+
+def test_build_brand_mentions_uses_best_rank_for_same_brand_aliases():
+    from types import SimpleNamespace
+
+    from app.geo_monitoring.analysis.provider_rankings import (
+        build_brand_mentions,
+    )
+
+    answer = SimpleNamespace(
+        provider_brand_rankings=[
+            SimpleNamespace(brand_id=11, effective_rank=4),
+            SimpleNamespace(brand_id=11, effective_rank=1),
+        ],
+        brand_results=[
+            SimpleNamespace(
+                brand_id=11,
+                is_mentioned=True,
+                mention_count=1,
+                first_position=8,
+                sentiment="neutral",
+            )
+        ],
+    )
+    mentions = build_brand_mentions(
+        answer,
+        collection_source="molizhishu",
+    )
+    target = next(
+        item
+        for item in mentions
+        if item.brand_id == 11
+    )
+    assert target.effective_rank == 1

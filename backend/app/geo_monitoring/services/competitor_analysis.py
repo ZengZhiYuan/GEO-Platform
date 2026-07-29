@@ -14,7 +14,11 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
 from app.core.exceptions import BusinessException
-from app.geo_monitoring.analysis.brands import BrandProfile, compute_brand_metrics_rows
+from app.geo_monitoring.analysis.brands import (
+    BrandProfile,
+    compute_brand_mention_rate,
+    compute_brand_metrics_rows,
+)
 from app.geo_monitoring.analysis.comprehensive_rankings import (
     assign_competition_ranks,
     metric_sort_key,
@@ -84,6 +88,37 @@ def _decimal_str(value: Decimal | None, *, quant: Decimal = _RATE_QUANT) -> str 
 
 def _rate_str(numerator: int, denominator: int) -> str | None:
     return _decimal_str(compute_rate(numerator, denominator))
+
+
+# TopN 指标 max_rank 映射；comprehensive_rank 走独立分支，不在该表内。
+_RATE_METRIC_MAX_RANK = {
+    "top1_rate": 1,
+    "top3_rate": 3,
+    "top10_rate": 10,
+}
+
+
+def _rate_metric_value(
+    answers: list[AnswerInput],
+    *,
+    brand_id: int,
+    metric: str,
+) -> str | None:
+    """计算单项比率指标值（四位 decimal 字符串）。
+
+    ``answers`` 必须已经是 ``filter_organic_brand_answers`` 的结果（自然样本池），
+    使 mention_rate / topN 共享同一分母。未知 ``metric`` 由公开 API 枚举拦截，
+    service 单元测试只传合法枚举值，故这里不兜底。
+    """
+    if metric == "mention_rate":
+        result = compute_brand_mention_rate(answers, brand_id)
+    else:
+        result = compute_brand_rank_rate(
+            answers,
+            target_brand_id=brand_id,
+            max_rank=_RATE_METRIC_MAX_RANK[metric],
+        )
+    return _rate_str(result.numerator, result.denominator)
 
 
 def _normalize_platform_codes(platform_codes: list[str] | None) -> list[str] | None:
@@ -376,6 +411,7 @@ def _answer_filter_conditions(
     *,
     run_id: int | None = None,
     run_ids: Collection[int] | None = None,
+    prompt_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
@@ -386,6 +422,10 @@ def _answer_filter_conditions(
         QueryTask.is_deleted.is_(False),
         Answer.is_deleted.is_(False),
     ]
+    if prompt_ids is not None:
+        # None=内部旧聚合不过滤 Prompt；非空元组=新接口按选定 Prompt 过滤；
+        # 空元组由 API 层拦截（至少一个），service 不会收到。
+        conditions.append(QueryTask.prompt_id.in_(tuple(prompt_ids)))
     if platform_codes:
         conditions.append(Answer.platform_code.in_(platform_codes))
     if start_at is not None:
@@ -417,6 +457,7 @@ def _load_answers(
     *,
     run_id: int | None = None,
     run_ids: Collection[int] | None = None,
+    prompt_ids: Collection[int] | None = None,
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
@@ -424,6 +465,7 @@ def _load_answers(
     conditions = _answer_filter_conditions(
         run_id=run_id,
         run_ids=run_ids,
+        prompt_ids=prompt_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
@@ -1137,6 +1179,153 @@ def _validate_prompt_ids_for_run(
             code=40400,
             message="提示词不存在或不属于当前数据范围",
         )
+
+
+def get_competitor_metric_comparison(
+    db: Session,
+    project_id: int,
+    *,
+    run_id: int | None,
+    run_ids: Collection[int],
+    prompt_ids: Collection[int],
+    platform_codes: list[str] | None,
+    metric: str,
+) -> dict[str, Any]:
+    """按 Prompt + 单项指标聚合目标品牌与配置竞品（精简响应）。
+
+    与旧 ``get_competitor_analysis`` 区别：
+    - 强制 ``prompt_ids`` 作用域（合并回答池后重算，不平均比率、不合并既有综合排名）；
+    - 只返回 ``valid_answer_count`` 与 ``brands[]``（brand_id/name/type/value），不返回
+      data_scope/run_id/metric/kpis/boards；
+    - 比率类指标复用 ``compute_brand_mention_rate`` / ``compute_brand_rank_rate`` 纯函数，
+      分母为自然样本池（contains_brand is False）有效回答数；
+    - 模力指数综合排名走 ``aggregate_all_observed_brand_rankings(prompt_ids=非空)``（全品牌池），
+      官方采集走 ``_aggregate_from_answers`` + ``_compute_configured_comprehensive_ranks``（配置品牌池）。
+    """
+    require_active_project(db, project_id)
+    target = _load_target_brand(db, project_id)
+    competitors = _load_competitor_brands(db, project_id)
+    brands = [target, *competitors]
+    normalized_platform_codes = _normalize_platform_codes(platform_codes)
+
+    selected_run_ids = _normalize_run_ids(run_ids=run_ids)
+    run = _resolve_run(db, project_id, run_id=run_id) if run_id is not None else None
+    if run is None or not selected_run_ids:
+        return {
+            "valid_answer_count": 0,
+            "brands": [
+                {
+                    "brand_id": brand.id,
+                    "brand_name": brand.brand_name,
+                    "brand_type": brand.brand_type,
+                    "value": None,
+                }
+                for brand in brands
+            ],
+        }
+
+    normalized_prompt_ids = _normalize_prompt_ids(prompt_ids)
+    _validate_prompt_ids_for_run(
+        db,
+        project_id=project_id,
+        run=run,
+        prompt_ids=normalized_prompt_ids,
+    )
+
+    answers = _load_answers(
+        db,
+        run_ids=selected_run_ids,
+        prompt_ids=normalized_prompt_ids,
+        platform_codes=normalized_platform_codes,
+        start_at=None,
+        end_at=None,
+    )
+    try:
+        answer_inputs = [
+            _answer_input_from_row(
+                answer,
+                collection_source=run.collection_source,
+            )
+            for answer in answers
+        ]
+    except ValueError as exc:
+        raise BusinessException(code=422, message=str(exc)) from exc
+    organic_inputs = filter_organic_brand_answers(answer_inputs)
+    valid_answer_count = len(organic_inputs)
+
+    if valid_answer_count == 0:
+        value_by_brand_id: dict[int, Any] = {brand.id: None for brand in brands}
+    elif metric == "comprehensive_rank":
+        if run.collection_source == _COLLECTION_SOURCE_MOLIZHISHU:
+            ranked = aggregate_all_observed_brand_rankings(
+                db,
+                project_id=project_id,
+                run_ids=selected_run_ids,
+                prompt_ids=normalized_prompt_ids,
+                platform_codes=normalized_platform_codes,
+                start_at=None,
+                end_at=None,
+                answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
+            )
+            value_by_brand_id = {
+                row.brand_id: row.comprehensive_rank
+                for row in ranked
+                if row.brand_id is not None
+            }
+        else:
+            buckets = _aggregate_from_answers(
+                answers,
+                brands=brands,
+                collection_source=run.collection_source,
+            )
+            value_by_brand_id = _compute_configured_comprehensive_ranks(buckets)
+    else:
+        value_by_brand_id = {
+            brand.id: _rate_metric_value(
+                organic_inputs,
+                brand_id=brand.id,
+                metric=metric,
+            )
+            for brand in brands
+        }
+
+    return {
+        "valid_answer_count": valid_answer_count,
+        "brands": [
+            {
+                "brand_id": brand.id,
+                "brand_name": brand.brand_name,
+                "brand_type": brand.brand_type,
+                "value": value_by_brand_id.get(brand.id),
+            }
+            for brand in brands
+        ],
+    }
+
+
+def _build_competitor_metric_from_scope(
+    db: Session,
+    project_id: int,
+    scope,
+    *,
+    prompt_ids: Collection[int],
+    platform_codes: list[str] | None,
+    metric: str,
+) -> dict[str, Any]:
+    """精简竞品指标 scope builder（公开 API 使用）。
+
+    与旧 ``_build_competitor_analysis_from_scope`` 区别：不返回 data_scope/run_id/metric，
+    直接委托 ``get_competitor_metric_comparison``，由 scope 解析锚点 Run 与期间 run_ids。
+    """
+    return get_competitor_metric_comparison(
+        db,
+        project_id,
+        run_id=scope.anchor_run_id,
+        run_ids=tuple(scope.run_ids),
+        prompt_ids=prompt_ids,
+        platform_codes=platform_codes,
+        metric=metric,
+    )
 
 
 def _load_current_brand_types(
