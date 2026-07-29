@@ -116,6 +116,9 @@ class BrandMetricsRow:
     mention_conversation_count: int
     mention_rate: RateMetric
     mention_rate_percent: Decimal | None
+    brand_top1_mention_rate: RateMetric
+    brand_top3_mention_rate: RateMetric
+    brand_top10_mention_rate: RateMetric
     average_mention_rank: Decimal | None
     rank_competitiveness: RankCompetitivenessMetric
     share_of_voice: Decimal | None
