@@ -190,3 +190,200 @@ def test_prompt_schemas_no_longer_declare_contains_brand_input():
 
     assert "contains_brand" not in PromptCreate.model_fields
     assert "contains_brand" not in PromptUpdate.model_fields
+
+
+def _get_prompt(client, prompt_set_id: int, prompt_id: int) -> dict:
+    listed = client.get(
+        f"/api/geo-monitoring/prompt-sets/{prompt_set_id}/prompts"
+    ).json()["data"]
+    return next(item for item in listed["items"] if item["id"] == prompt_id)
+
+
+def test_target_alias_mutation_refreshes_existing_prompt_contains_brand(client, project_id):
+    """新增/禁用/删除目标别名后，既有 Prompt.contains_brand 同步刷新。"""
+    brand = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/brands",
+        json={"brand_name": "西安千古情", "brand_type": "target"},
+    ).json()["data"]
+    prompt_set = _create_prompt_set(client, project_id, "v1")
+    prompt = _create_prompt(
+        client, prompt_set["id"], "alias_refresh", "杭州千古情值得去吗"
+    )
+    assert prompt["contains_brand"] is False
+
+    alias = client.post(
+        f"/api/geo-monitoring/brands/{brand['id']}/aliases",
+        json={"alias_name": "千古情", "match_mode": "contains"},
+    ).json()["data"]
+    refreshed = _get_prompt(client, prompt_set["id"], prompt["id"])
+    assert refreshed["contains_brand"] is True
+
+    disabled = client.put(
+        f"/api/geo-monitoring/brand-aliases/{alias['id']}",
+        json={"enabled": False},
+    ).json()["data"]
+    assert disabled["enabled"] is False
+    after_disable = _get_prompt(client, prompt_set["id"], prompt["id"])
+    assert after_disable["contains_brand"] is False
+
+    # 重新启用以验证删除路径
+    client.put(
+        f"/api/geo-monitoring/brand-aliases/{alias['id']}",
+        json={"enabled": True},
+    )
+    assert _get_prompt(client, prompt_set["id"], prompt["id"])["contains_brand"] is True
+
+    assert client.delete(
+        f"/api/geo-monitoring/brand-aliases/{alias['id']}"
+    ).json()["code"] == 0
+    after_delete = _get_prompt(client, prompt_set["id"], prompt["id"])
+    assert after_delete["contains_brand"] is False
+
+
+def test_competitor_alias_mutation_does_not_refresh_target_prompt_scope(client, project_id):
+    """竞品别名变更不得刷新目标品牌口径下的 Prompt.contains_brand。"""
+    _seed_target_brand(client, project_id, brand_name="西安千古情", aliases=[])
+    competitor = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/brands",
+        json={"brand_name": "竞品A", "brand_type": "competitor"},
+    ).json()["data"]
+    prompt_set = _create_prompt_set(client, project_id, "v1")
+    prompt = _create_prompt(
+        client, prompt_set["id"], "comp_alias", "杭州千古情值得去吗"
+    )
+    assert prompt["contains_brand"] is False
+
+    client.post(
+        f"/api/geo-monitoring/brands/{competitor['id']}/aliases",
+        json={"alias_name": "千古情", "match_mode": "contains"},
+    )
+    after = _get_prompt(client, prompt_set["id"], prompt["id"])
+    assert after["contains_brand"] is False
+
+
+def test_target_brand_name_change_refreshes_existing_prompt_contains_brand(
+    client, project_id
+):
+    """目标品牌名称变更会刷新既有 Prompt.contains_brand。"""
+    brand = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/brands",
+        json={"brand_name": "旧品牌名", "brand_type": "target"},
+    ).json()["data"]
+    prompt_set = _create_prompt_set(client, project_id, "v1")
+    prompt = _create_prompt(
+        client, prompt_set["id"], "rename_q", "杭州千古情值得去吗"
+    )
+    assert prompt["contains_brand"] is False
+
+    client.put(
+        f"/api/geo-monitoring/brands/{brand['id']}",
+        json={"brand_name": "杭州千古情"},
+    )
+    refreshed = _get_prompt(client, prompt_set["id"], prompt["id"])
+    assert refreshed["contains_brand"] is True
+
+
+def test_target_brand_status_change_refreshes_existing_prompt_contains_brand(
+    client, project_id
+):
+    """目标品牌禁用后，既有 Prompt.contains_brand 全部为 false。"""
+    brand = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/brands",
+        json={"brand_name": "杭州千古情", "brand_type": "target"},
+    ).json()["data"]
+    prompt_set = _create_prompt_set(client, project_id, "v1")
+    prompt = _create_prompt(
+        client, prompt_set["id"], "status_q", "杭州千古情值得去吗"
+    )
+    assert prompt["contains_brand"] is True
+
+    client.put(
+        f"/api/geo-monitoring/brands/{brand['id']}",
+        json={"status": "disabled"},
+    )
+    refreshed = _get_prompt(client, prompt_set["id"], prompt["id"])
+    assert refreshed["contains_brand"] is False
+
+
+def test_creating_target_brand_refreshes_existing_prompt_contains_brand(
+    client, project_id
+):
+    """原先无目标品牌时创建目标品牌，会刷新既有 Prompt.contains_brand。"""
+    prompt_set = _create_prompt_set(client, project_id, "v1")
+    prompt = _create_prompt(
+        client, prompt_set["id"], "new_target", "杭州千古情值得去吗"
+    )
+    assert prompt["contains_brand"] is False
+
+    client.post(
+        f"/api/geo-monitoring/projects/{project_id}/brands",
+        json={"brand_name": "杭州千古情", "brand_type": "target"},
+    )
+    refreshed = _get_prompt(client, prompt_set["id"], prompt["id"])
+    assert refreshed["contains_brand"] is True
+
+
+def test_brand_type_switch_between_target_and_competitor_refreshes_contains_brand(
+    client, project_id
+):
+    """目标↔竞品类型切换会刷新既有 Prompt.contains_brand。"""
+    # competitor -> target
+    brand = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/brands",
+        json={"brand_name": "杭州千古情", "brand_type": "competitor"},
+    ).json()["data"]
+    prompt_set = _create_prompt_set(client, project_id, "v1")
+    prompt = _create_prompt(
+        client, prompt_set["id"], "type_switch", "杭州千古情值得去吗"
+    )
+    assert prompt["contains_brand"] is False
+
+    client.put(
+        f"/api/geo-monitoring/brands/{brand['id']}",
+        json={"brand_type": "target"},
+    )
+    assert _get_prompt(client, prompt_set["id"], prompt["id"])["contains_brand"] is True
+
+    # target -> competitor：无活动目标后应为 false
+    client.put(
+        f"/api/geo-monitoring/brands/{brand['id']}",
+        json={"brand_type": "competitor"},
+    )
+    assert (
+        _get_prompt(client, prompt_set["id"], prompt["id"])["contains_brand"] is False
+    )
+
+
+def test_target_alias_name_and_match_mode_update_refreshes_contains_brand(
+    client, project_id
+):
+    """目标别名名称与 match_mode 更新会刷新既有 Prompt.contains_brand。"""
+    brand = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/brands",
+        json={"brand_name": "西安千古情", "brand_type": "target"},
+    ).json()["data"]
+    alias = client.post(
+        f"/api/geo-monitoring/brands/{brand['id']}/aliases",
+        json={"alias_name": "无关别名", "match_mode": "contains"},
+    ).json()["data"]
+    prompt_set = _create_prompt_set(client, project_id, "v1")
+    prompt = _create_prompt(
+        client, prompt_set["id"], "alias_upd", "杭州千古情值得去吗"
+    )
+    assert prompt["contains_brand"] is False
+
+    # 别名改为命中词 → true
+    client.put(
+        f"/api/geo-monitoring/brand-aliases/{alias['id']}",
+        json={"alias_name": "千古情"},
+    )
+    assert _get_prompt(client, prompt_set["id"], prompt["id"])["contains_brand"] is True
+
+    # contains → exact：中文邻接字会破坏整词边界，应变回 false
+    client.put(
+        f"/api/geo-monitoring/brand-aliases/{alias['id']}",
+        json={"match_mode": "exact"},
+    )
+    assert (
+        _get_prompt(client, prompt_set["id"], prompt["id"])["contains_brand"] is False
+    )

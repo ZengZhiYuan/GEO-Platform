@@ -28,7 +28,6 @@ def get_brand_sentiment_trend(
     end_at: datetime | None = Query(None),
     platform_codes: list[str] | None = Query(None),
     prompt_ids: list[int] | None = Query(None),
-    prompt_type: str | None = Query(None),
     db: Session = Depends(get_db),
 ) -> dict:
     data = brand_sentiment_service.get_brand_sentiment_trend(
@@ -38,7 +37,6 @@ def get_brand_sentiment_trend(
         end_at=end_at,
         platform_codes=platform_codes,
         prompt_ids=prompt_ids,
-        prompt_type=prompt_type,
     )
     return success(data)
 
@@ -50,9 +48,10 @@ def list_brand_sentiment_phrases(
     end_at: datetime | None = Query(None),
     platform_codes: list[str] | None = Query(None),
     prompt_ids: list[int] | None = Query(None),
-    prompt_type: str | None = Query(None),
     sentiment: str | None = Query(None),
     keyword: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> dict:
     data = brand_sentiment_service.list_brand_sentiment_phrases(
@@ -62,11 +61,20 @@ def list_brand_sentiment_phrases(
         end_at=end_at,
         platform_codes=platform_codes,
         prompt_ids=prompt_ids,
-        prompt_type=prompt_type,
         sentiment=sentiment,
         keyword=keyword,
+        page=page,
+        page_size=page_size,
     )
-    return success(data)
+    return success(
+        {
+            "items": data["items"],
+            "total": data["total"],
+            "page": data["page"],
+            "page_size": data["page_size"],
+            "data_scope": data.get("data_scope"),
+        }
+    )
 
 
 @router.get(
