@@ -306,7 +306,7 @@ def test_reverse_order_same_day_runs_only_new_revision_key_wins(
             window_days=7,
             revision=current_rev,
             endpoint="dashboard_overview",
-            params={},
+            params={"shape": "overview_preview_v2"},
         )
 
     assert current_key in {c["key"] for c in fake.set_calls}
@@ -589,7 +589,7 @@ def test_warm_non_shanghai_timezone_selects_local_day_and_matches_api_key(
             window_days=7,
             revision=revision,
             endpoint="dashboard_overview",
-            params={},
+            params={"shape": "overview_preview_v2"},
         )
 
     assert expected_key in {c["key"] for c in fake.set_calls}
