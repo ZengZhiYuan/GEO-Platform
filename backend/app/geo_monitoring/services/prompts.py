@@ -37,12 +37,15 @@ def _commit_unique(db: Session, *, code: int, message: str) -> None:
         raise BusinessException(message=message, code=code) from exc
 
 
-# 按项目加载活动目标品牌（与 monitor_setup 等价的最小实现）
+# 按项目加载活动目标品牌（status=active、未删除）
 def _get_target_brand(db: Session, project_id: int) -> Brand | None:
     brand_id = brand_repo.find_target_brand_id(db, project_id)
     if brand_id is None:
         return None
-    return brand_repo.get_by_id(db, brand_id)
+    brand = brand_repo.get_by_id(db, brand_id)
+    if brand is None or brand.status != "active":
+        return None
+    return brand
 
 
 # 重新加载目标品牌当前 enabled=true、is_deleted=false 的别名，供 contains_brand 匹配。
@@ -64,22 +67,74 @@ def _load_enabled_aliases(db: Session, brand_id: int) -> tuple[BrandAlias, ...]:
 
 
 # 基于 prompt_text 与目标品牌匹配上下文计算 contains_brand 服务端事实
-def _compute_contains_brand(
-    db: Session, *, project_id: int, prompt_text: str
+def compute_prompt_contains_brand_for_text(
+    prompt_text: str,
+    *,
+    target: Brand | None,
+    aliases: tuple[BrandAlias, ...] = (),
 ) -> bool:
-    target = _get_target_brand(db, project_id)
+    """在已加载的目标品牌/别名上下文上计算 contains_brand（无额外查询）。"""
     if target is None:
-        # 项目缺少活动目标品牌：Prompt 创建路径不强制要求目标品牌，
-        # contains_brand 视为 false（与"无目标品牌即不可命中"的判定语义一致，
-        # 但不抛业务异常、不阻断创建；监测设置保存路径另行在 brand 为空时抛 40028）。
         return False
-    aliases = _load_enabled_aliases(db, target.id)
     return match_brand_text(
         prompt_text,
         canonical_name=target.brand_name,
         aliases=aliases,
     ).matched
 
+
+def load_prompt_contains_brand_match_context(
+    db: Session, *, project_id: int
+) -> tuple[Brand | None, tuple[BrandAlias, ...]]:
+    """加载项目当前活动目标品牌及启用别名，供批量计算复用。"""
+    target = _get_target_brand(db, project_id)
+    if target is None:
+        return None, ()
+    return target, _load_enabled_aliases(db, target.id)
+
+
+def compute_prompt_contains_brand(
+    db: Session, *, project_id: int, prompt_text: str
+) -> bool:
+    target, aliases = load_prompt_contains_brand_match_context(
+        db, project_id=project_id
+    )
+    # 项目缺少活动目标品牌：Prompt 创建路径不强制要求目标品牌，
+    # contains_brand 视为 false（与"无目标品牌即不可命中"的判定语义一致，
+    # 但不抛业务异常、不阻断创建；监测设置保存路径另行在 brand 为空时抛 40028）。
+    return compute_prompt_contains_brand_for_text(
+        prompt_text, target=target, aliases=aliases
+    )
+
+
+# 按当前活动目标品牌/启用别名刷新项目下未删除 Prompt 的 contains_brand。
+# 调用方负责事务提交；本函数仅 flush 可见性并返回变更行数。
+def refresh_project_prompt_contains_brand(db: Session, *, project_id: int) -> int:
+    db.flush()
+    target, aliases = load_prompt_contains_brand_match_context(
+        db, project_id=project_id
+    )
+    prompts = (
+        db.execute(
+            select(Prompt)
+            .join(PromptSet, Prompt.prompt_set_id == PromptSet.id)
+            .where(
+                PromptSet.project_id == project_id,
+                Prompt.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    changed = 0
+    for prompt in prompts:
+        new_value = compute_prompt_contains_brand_for_text(
+            prompt.prompt_text, target=target, aliases=aliases
+        )
+        if prompt.contains_brand is not new_value:
+            prompt.contains_brand = new_value
+            changed += 1
+    return changed
 
 # 按 ID 查询提示词集，不存在则抛业务异常
 def get_prompt_set(db: Session, prompt_set_id: int) -> PromptSet:
@@ -202,7 +257,7 @@ def create_prompt(
     data = payload.model_dump()
     # contains_brand 收口为后端只读分类：始终根据 prompt_text 与目标品牌匹配上下文计算，
     # 客户端不再可写入（schema 已移除该字段）。
-    contains_brand = _compute_contains_brand(
+    contains_brand = compute_prompt_contains_brand(
         db, project_id=prompt_set.project_id, prompt_text=data["prompt_text"]
     )
     prompt = Prompt(
@@ -228,7 +283,7 @@ def update_prompt(db: Session, prompt_id: int, payload: PromptUpdate) -> Prompt:
     if payload.prompt_text is not None:
         prompt.content_hash = _content_hash(payload.prompt_text)
     # contains_brand 即使本次未修改 prompt_text 也以更新后的最终文本重新计算，保持服务端事实一致
-    prompt.contains_brand = _compute_contains_brand(
+    prompt.contains_brand = compute_prompt_contains_brand(
         db, project_id=prompt_set.project_id, prompt_text=prompt.prompt_text
     )
     _commit_unique(db, code=40021, message="提示词编码不能重复")
