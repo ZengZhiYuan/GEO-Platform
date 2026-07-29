@@ -10,7 +10,7 @@
 
 | 能力 | 最新契约 |
 | --- | --- |
-| 下拉选项（意图→核心词→问题） | **新接口** `GET .../analysis-filter-options` |
+| 下拉选项（意图→核心词→问题） | `GET .../analysis-filter-options` 返回整树；前端本地联动（见 `analysis-filter-options-intent-tree.md`） |
 | 数据大盘 / 对话记录 / 信源分析主查询 | **仅**新增 `prompt_ids`（数组） |
 | 对话/信源导出 | 同主查询，仅 `prompt_ids` |
 
@@ -20,25 +20,27 @@
 
 ### `GET /api/geo-monitoring/projects/{project_id}/analysis-filter-options`
 
-按分析意图和/或核心词，返回当前项目 **active（无则 draft）Prompt 集** 下可选核心词与监测问题。
+> **已更新（见 `analysis-filter-options-intent-tree.md`）**：改为一次返回意图→核心词→问题整树，去掉服务端 `prompt_type` / `core_keyword_ids` 过滤；前端本地联动后把选中问题 id 作为 `prompt_ids` 传给三页主接口。
 
-**Query：**
-
-| 参数 | 类型 | 说明 |
-| --- | --- | --- |
-| `prompt_type` | string | 可选；字典 code，按 compatible_values 匹配 |
-| `core_keyword_ids` | int[] | 可选；可重复 query；与 `prompt_type` AND |
-
-**`data`：**
+**当前 `data`：**
 
 ```json
 {
-  "core_keywords": [{"id": 1, "keyword": "杭州景点"}],
-  "prompts": [{"id": 10, "prompt_text": "杭州最值得去的景点？"}]
+  "intents": [
+    {
+      "prompt_type": "category_recommendation",
+      "prompt_type_label": "品类推荐",
+      "core_keywords": [
+        {
+          "id": 1,
+          "keyword": "杭州景点",
+          "prompts": [{"id": 10, "prompt_text": "杭州最值得去的景点？"}]
+        }
+      ]
+    }
+  ]
 }
 ```
-
-前端用法：意图下拉用 `GET /prompt-types`；选意图后调本接口拿核心词/问题；再选核心词可带 `core_keyword_ids` 收窄问题；最终把选中的 `prompts[].id` 作为 `prompt_ids` 传给三页主接口。
 
 ## 修改接口（页面级）
 
@@ -54,7 +56,7 @@
 - 数据大盘：有 `prompt_ids` 和/或 single_run 时间窗时强制 Answer 重算 KPI；**平台卡数值指标与 KPI 同源**（洞察字段仍取锚点 PlatformAnalysis）；`source_preview` / `recent_questions` 同步过滤
 - Answer 重算路径下：KPI **不再**用竞品 extended 回填 Answer 口径字段；仅 `comprehensive_rank` 与 `competitor_preview` 仍取竞品（`prompt_ids` 时竞品未按问题过滤）
 - `prompt_ids` 会先在 API 层 `normalize`（空数组/`<=0` 视为未传），再在服务层投影到**当前项目**未删除 Prompt；全部非法/跨项目时得到 `[]` 空结果，且二次调用保持空范围不回退全量
-- 选项接口的 `core_keyword_ids` 同样投影到当前项目；跨项目/非法 ID → 空选项
+- 选项接口已改为整树出参，不再接受/使用 `core_keyword_ids` 服务端过滤（见 `analysis-filter-options-intent-tree.md`）
 
 ## 已知未覆盖偏差
 
@@ -65,7 +67,7 @@
 
 ## 测试
 
-- `test_analysis_filter_options_api.py`（含非法核心词）
+- `test_analysis_filter_options_api.py`（整树、禁用排除、无核心词 null 节点）
 - `test_conversations_api.py`：`prompt_ids` 过滤 / export / 非法 ID
 - `test_source_analysis_api.py`：`prompt_ids` 过滤 / export / 非法 ID
 - `test_dashboard_api.py`：`prompt_ids` 过滤、时间窗平台卡同源、竞品 extended 不回填（`prompt_ids` / 时间窗）
