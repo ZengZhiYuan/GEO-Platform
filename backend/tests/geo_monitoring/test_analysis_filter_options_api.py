@@ -1,4 +1,4 @@
-"""分析范围筛选项接口测试。"""
+"""分析范围筛选项接口测试：整树 intents → core_keywords → prompts。"""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ def _seed_filter_options_project(db) -> dict[str, Any]:
     )
     db.add(prompt_set)
     db.flush()
+    # recommendation 与 category_recommendation 同属「品类推荐」意图
     prompt_rec = Prompt(
         prompt_set_id=prompt_set.id,
         prompt_code="r1",
@@ -35,6 +36,7 @@ def _seed_filter_options_project(db) -> dict[str, Any]:
         prompt_type="recommendation",
         core_keyword_id=kw_a.id,
         enabled=True,
+        sort_order=1,
     )
     prompt_rec_b = Prompt(
         prompt_set_id=prompt_set.id,
@@ -43,6 +45,7 @@ def _seed_filter_options_project(db) -> dict[str, Any]:
         prompt_type="category_recommendation",
         core_keyword_id=kw_b.id,
         enabled=True,
+        sort_order=2,
     )
     prompt_sent = Prompt(
         prompt_set_id=prompt_set.id,
@@ -51,6 +54,7 @@ def _seed_filter_options_project(db) -> dict[str, Any]:
         prompt_type="brand_sentiment",
         core_keyword_id=kw_b.id,
         enabled=True,
+        sort_order=3,
     )
     db.add_all([prompt_rec, prompt_rec_b, prompt_sent])
     db.commit()
@@ -64,92 +68,174 @@ def _seed_filter_options_project(db) -> dict[str, Any]:
     }
 
 
-def test_analysis_filter_options_by_prompt_type(client, session_factory):
+def test_analysis_filter_options_returns_nested_intent_tree(client, session_factory):
+    """一次返回创建项目时的意图→核心词→问题整树，供前端本地联动。"""
     with session_factory() as db:
         seeded = _seed_filter_options_project(db)
 
     body = client.get(
         f"/api/geo-monitoring/projects/{seeded['project_id']}/analysis-filter-options",
-        params={"prompt_type": "category_recommendation"},
     ).json()
     assert body["code"] == 0
     data = body["data"]
-    assert {item["id"] for item in data["core_keywords"]} == {
+    assert "intents" in data
+    assert "core_keywords" not in data
+    assert "prompts" not in data
+
+    by_type = {item["prompt_type"]: item for item in data["intents"]}
+    assert set(by_type) == {"brand_sentiment", "category_recommendation"}
+
+    category = by_type["category_recommendation"]
+    assert category["prompt_type_label"] == "品类推荐"
+    assert [kw["id"] for kw in category["core_keywords"]] == [
         seeded["kw_a_id"],
         seeded["kw_b_id"],
+    ]
+    assert category["core_keywords"][0] == {
+        "id": seeded["kw_a_id"],
+        "keyword": "杭州景点",
+        "prompts": [
+            {
+                "id": seeded["prompt_rec_id"],
+                "prompt_text": "杭州最值得去的景点？",
+            }
+        ],
     }
-    assert {item["keyword"] for item in data["core_keywords"]} == {"杭州景点", "亲子游"}
-    assert {item["id"] for item in data["prompts"]} == {
-        seeded["prompt_rec_id"],
-        seeded["prompt_rec_b_id"],
-    }
-    assert all("prompt_text" in item for item in data["prompts"])
+    assert category["core_keywords"][1]["keyword"] == "亲子游"
+    assert category["core_keywords"][1]["prompts"] == [
+        {
+            "id": seeded["prompt_rec_b_id"],
+            "prompt_text": "杭州亲子游怎么玩？",
+        }
+    ]
+
+    sentiment = by_type["brand_sentiment"]
+    assert sentiment["prompt_type_label"] == "品牌情绪"
+    assert sentiment["core_keywords"] == [
+        {
+            "id": seeded["kw_b_id"],
+            "keyword": "亲子游",
+            "prompts": [
+                {
+                    "id": seeded["prompt_sent_id"],
+                    "prompt_text": "宋城口碑如何？",
+                }
+            ],
+        }
+    ]
 
 
-def test_analysis_filter_options_by_core_keyword_ids(client, session_factory):
+def test_analysis_filter_options_ignores_legacy_filter_query_params(
+    client, session_factory
+):
+    """不再按 prompt_type / core_keyword_ids 服务端过滤；传了也返回整树。"""
     with session_factory() as db:
         seeded = _seed_filter_options_project(db)
 
     body = client.get(
         f"/api/geo-monitoring/projects/{seeded['project_id']}/analysis-filter-options",
-        params={"core_keyword_ids": [seeded["kw_b_id"]]},
-    ).json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["core_keywords"] == [{"id": seeded["kw_b_id"], "keyword": "亲子游"}]
-    assert {item["id"] for item in data["prompts"]} == {
-        seeded["prompt_rec_b_id"],
-        seeded["prompt_sent_id"],
-    }
-
-
-def test_analysis_filter_options_combined_and_unknown_type(client, session_factory):
-    with session_factory() as db:
-        seeded = _seed_filter_options_project(db)
-
-    combined = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/analysis-filter-options",
         params={
-            "prompt_type": "category_recommendation",
+            "prompt_type": "brand_sentiment",
             "core_keyword_ids": [seeded["kw_a_id"]],
         },
     ).json()
-    assert combined["code"] == 0
-    assert combined["data"]["core_keywords"] == [
-        {"id": seeded["kw_a_id"], "keyword": "杭州景点"}
-    ]
-    assert combined["data"]["prompts"] == [
-        {"id": seeded["prompt_rec_id"], "prompt_text": "杭州最值得去的景点？"}
-    ]
-
-    unknown = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/analysis-filter-options",
-        params={"prompt_type": "not_a_real_intent"},
-    ).json()
-    assert unknown["code"] == 0
-    assert unknown["data"] == {"core_keywords": [], "prompts": []}
-
-    foreign_kw = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/analysis-filter-options",
-        params={"core_keyword_ids": [9_999_999]},
-    ).json()
-    assert foreign_kw["code"] == 0
-    assert foreign_kw["data"] == {"core_keywords": [], "prompts": []}
+    assert body["code"] == 0
+    types = {item["prompt_type"] for item in body["data"]["intents"]}
+    assert types == {"brand_sentiment", "category_recommendation"}
 
 
-def test_analysis_filter_options_without_filters_returns_all(client, session_factory):
+def test_analysis_filter_options_empty_project(client, session_factory):
     with session_factory() as db:
-        seeded = _seed_filter_options_project(db)
+        project = MonitorProject(project_name="空项目", status="active")
+        db.add(project)
+        db.commit()
+        project_id = project.id
 
     body = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/analysis-filter-options",
+        f"/api/geo-monitoring/projects/{project_id}/analysis-filter-options",
     ).json()
     assert body["code"] == 0
-    assert {item["id"] for item in body["data"]["prompts"]} == {
-        seeded["prompt_rec_id"],
-        seeded["prompt_rec_b_id"],
-        seeded["prompt_sent_id"],
-    }
+    assert body["data"] == {"intents": []}
+
+
+def test_analysis_filter_options_excludes_disabled_and_orphans_null_keyword(
+    client, session_factory
+):
+    """禁用问题不进树；无核心词 / 已删核心词挂 id=null 节点。"""
+    with session_factory() as db:
+        project = MonitorProject(project_name="边界筛选项", status="active")
+        db.add(project)
+        db.flush()
+        kw = CoreKeyword(project_id=project.id, keyword="有效核心词", sort_order=1)
+        deleted_kw = CoreKeyword(
+            project_id=project.id,
+            keyword="已删核心词",
+            sort_order=2,
+            is_deleted=True,
+        )
+        db.add_all([kw, deleted_kw])
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="active",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        enabled = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="ok",
+            prompt_text="有效问题",
+            prompt_type="brand_sentiment",
+            core_keyword_id=kw.id,
+            enabled=True,
+        )
+        disabled = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="off",
+            prompt_text="禁用问题",
+            prompt_type="brand_sentiment",
+            core_keyword_id=kw.id,
+            enabled=False,
+        )
+        orphan = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="orphan",
+            prompt_text="无核心词问题",
+            prompt_type="brand_sentiment",
+            core_keyword_id=None,
+            enabled=True,
+        )
+        dangling = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="dangling",
+            prompt_text="核心词已删问题",
+            prompt_type="brand_sentiment",
+            core_keyword_id=deleted_kw.id,
+            enabled=True,
+        )
+        db.add_all([enabled, disabled, orphan, dangling])
+        db.commit()
+        project_id = project.id
+        enabled_id = enabled.id
+        orphan_id = orphan.id
+        dangling_id = dangling.id
+        kw_id = kw.id
+
+    body = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/analysis-filter-options",
+    ).json()
+    assert body["code"] == 0
+    intents = body["data"]["intents"]
+    assert len(intents) == 1
+    assert intents[0]["prompt_type"] == "brand_sentiment"
+    keywords = intents[0]["core_keywords"]
+    by_id = {item["id"]: item for item in keywords}
+    assert set(by_id) == {kw_id, None}
+    assert [p["id"] for p in by_id[kw_id]["prompts"]] == [enabled_id]
+    assert {p["id"] for p in by_id[None]["prompts"]} == {orphan_id, dangling_id}
+    assert by_id[None]["keyword"] is None
 
 
 def test_resolve_filtered_prompt_ids_scopes_to_project(session_factory):
@@ -191,14 +277,12 @@ def test_resolve_filtered_prompt_ids_scopes_to_project(session_factory):
         assert normalize_id_list([]) is None
         assert normalize_id_list([0, -1]) is None
         assert resolve_filtered_prompt_ids(db, project_id, prompt_ids=None) is None
-        # HTTP 空数组应先 normalize 再 resolve，得到不过滤
         assert (
             resolve_filtered_prompt_ids(
                 db, project_id, prompt_ids=normalize_id_list([])
             )
             is None
         )
-        # 已解析的空范围必须保持 []，禁止二次 resolve 回退全量
         assert resolve_filtered_prompt_ids(db, project_id, prompt_ids=[]) == []
         assert resolve_filtered_prompt_ids(
             db, project_id, prompt_ids=[own_id, other_id]
