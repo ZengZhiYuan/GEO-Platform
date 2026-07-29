@@ -560,6 +560,7 @@ def aggregate_all_observed_brand_rankings(
     end_at: datetime | None = None,
     answer_scope: ProviderAnswerScope,
     decay_factor: Decimal | None = None,
+    prompt_ids: Collection[int] | None = None,
 ) -> list[ComprehensiveBrandRank]:
     """两类去重直方图聚合全部 Provider 品牌，返回排序后的 ComprehensiveBrandRank 列表。
 
@@ -582,6 +583,12 @@ def aggregate_all_observed_brand_rankings(
       denominator 缩小而无信号。``ALL_VALID`` 路径不预检（Provider 原始诊断榜应容忍
       缺失快照，保持诊断语义）。
     - ``run_ids`` 期间路径与单 ``run_id`` wrapper 并存；多 Run 时仍可附带 Answer 时间过滤。
+    - ``prompt_ids``（competitor-analysis-prompt-metric Task 1）：可选 Prompt 作用域，
+      透传给缺失快照预检、有效回答分母和直方图条件三处（``_count_query_tasks_missing_brand_snapshot``
+      / ``_count_valid_answers`` / ``_base_conditions``），非空时按
+      ``QueryTask.prompt_id IN (...)`` 仅统计选定 Prompt 的回答并在该子集上重算综合排名。
+      缺省 ``None`` 不过滤 Prompt，保留所有既有调用方（Provider 原始榜 ``ALL_VALID``、
+      业务综合排名 ``ORGANIC_BRAND``）默认语义不变。
     """
     resolved_run_ids = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
     if not resolved_run_ids:
@@ -597,6 +604,7 @@ def aggregate_all_observed_brand_rankings(
         missing_count = _count_query_tasks_missing_brand_snapshot(
             db,
             run_ids=resolved_run_ids,
+            prompt_ids=prompt_ids,
             platform_codes=platform_codes,
             start_at=start_at,
             end_at=end_at,
@@ -611,6 +619,7 @@ def aggregate_all_observed_brand_rankings(
             )
     base = _base_conditions(
         run_ids=resolved_run_ids,
+        prompt_ids=prompt_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
@@ -619,6 +628,7 @@ def aggregate_all_observed_brand_rankings(
     valid_answer_count = _count_valid_answers(
         db,
         run_ids=resolved_run_ids,
+        prompt_ids=prompt_ids,
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,

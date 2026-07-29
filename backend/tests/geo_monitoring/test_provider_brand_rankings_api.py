@@ -21,6 +21,7 @@ from app.geo_monitoring.models import (
 from app.geo_monitoring.services import (
     provider_brand_analysis as provider_brand_service,
 )
+from app.geo_monitoring.services import competitor_analysis as competitor_analysis_service
 
 
 def _seed_molizhishu_rankings_run(
@@ -332,14 +333,17 @@ def test_provider_brand_rankings_supports_brand_key_and_pagination(session_facto
     assert paged["total"] == 3
 
 
-def test_competitor_analysis_exposes_rank_source_for_molizhishu(session_factory, client):
+def test_competitor_analysis_exposes_rank_source_for_molizhishu(session_factory):
     seeded = _seed_molizhishu_rankings_run(session_factory)
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis",
-        params={"run_id": seeded["run_id"]},
-    ).json()["data"]
-    # 即使尚无 PlatformAnalysis（空榜单），rank_source 也应反映运行采集来源
-    assert response["rank_source"] == "molizhishu"
+    # 旧公开概览路由已替换为精简 /competitor-analysis；rank_source 仍由内部
+    # get_competitor_analysis 字段保留，验证它反映运行采集来源（即使无 PlatformAnalysis）。
+    with session_factory() as db:
+        data = competitor_analysis_service.get_competitor_analysis(
+            db,
+            seeded["project_id"],
+            run_id=seeded["run_id"],
+        )
+    assert data["rank_source"] == "molizhishu"
 
 
 def test_provider_brand_rankings_reject_inverted_time_range(session_factory, client):
@@ -2043,6 +2047,44 @@ def test_all_rankings_mentions_excludes_brand_directed_prompt_but_keeps_organic_
     assert valid_answer_count == 1
     # 自然回答无 allRankings 行 → 分子为空；品牌导向回答的 allRankings 行不会泄漏进来
     assert rows == []
+
+
+def test_all_observed_rankings_filter_prompt_ids_and_rerank(
+    session_factory,
+):
+    """Task 1（competitor-analysis-prompt-metric）：``aggregate_all_observed_brand_rankings``
+    必须支持 ``prompt_ids`` 作用域，按选定 Prompt 重算全品牌综合排名。
+
+    场景（基于 ``_seed_molizhishu_rankings_run`` 的 q1 自然 Prompt + 追加 q2）：
+    - q1：目标品牌 rank=1、竞品A rank=2、未知品牌 rank=3；
+    - q2（_add_second_prompt_answer）：仅写入「仅第二题品牌」rank=1。
+
+    按 ``prompt_ids=(q2,)`` 调用（ORGANIC_BRAND 作用域）：
+    - 仅第二题品牌的 observation_count = 1；
+    - 目标品牌在 q2 下无观测 → observation_count = 0（零分桶补齐仍出现）；
+    - 仅第二题品牌综合排名第一（comprehensive_rank == 1）。
+    """
+    from app.geo_monitoring.analysis.scopes import ProviderAnswerScope
+
+    seeded = _seed_molizhishu_rankings_run(session_factory)
+    prompt2_id = _add_second_prompt_answer(session_factory, seeded)
+
+    with session_factory() as db:
+        rows = provider_brand_service.aggregate_all_observed_brand_rankings(
+            db,
+            project_id=seeded["project_id"],
+            run_ids=(seeded["run_id"],),
+            prompt_ids=(prompt2_id,),
+            platform_codes=None,
+            start_at=None,
+            end_at=None,
+            answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
+        )
+
+    by_name = {row.brand_name: row for row in rows}
+    assert by_name["仅第二题品牌"].rank_observation_count == 1
+    assert by_name["目标品牌"].rank_observation_count == 0
+    assert by_name["仅第二题品牌"].comprehensive_rank == 1
 
 
 # ---------------------------------------------------------------------------

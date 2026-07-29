@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timezone
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from sqlalchemy import select
@@ -16,6 +17,32 @@ from app.geo_monitoring.models import Brand
 from app.geo_monitoring.services.analysis import PlatformAnalysis
 from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
 from tests.geo_monitoring.agents.test_graph import _seed_run
+from app.geo_monitoring.services import competitor_analysis as competitor_analysis_service
+
+
+def _get_internal_competitor_analysis_scoped(
+    session_factory,
+    project_id: int,
+) -> dict[str, Any]:
+    """按旧公开竞品分析路由同口径（daily-latest / 最近 Run）解析 metric scope 后调用内部 builder。
+
+    公开路由已替换为精简 ``/competitor-analysis``，Dashboard/概览与竞品分析内部口径一致性
+    回归改为直接调用 service：先经 ``resolve_metric_scope`` 选 Run，再调
+    ``_build_competitor_analysis_from_scope``，与旧公开路由内部路径一致。
+    """
+    from app.geo_monitoring.services.analysis_scope import resolve_metric_scope
+
+    with session_factory() as db:
+        scope = resolve_metric_scope(db, project_id, run_id=None, start_at=None, end_at=None)
+        return competitor_analysis_service._build_competitor_analysis_from_scope(
+            db,
+            project_id,
+            scope,
+            platform_codes=None,
+            brand_scope="top5",
+            request_start_at=None,
+            request_end_at=None,
+        )
 
 
 @pytest.fixture
@@ -2517,12 +2544,8 @@ def test_dashboard_overview_extended_kpis_match_competitor_analysis_multi_platfo
         deepseek_row.summary_json = deepseek_summary
         db.commit()
 
-    competitor_response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
-    )
-    competitor_body = competitor_response.json()
-    assert competitor_body["code"] == 0
-    competitor_kpis = competitor_body["data"]["kpis"]
+    competitor = _get_internal_competitor_analysis_scoped(session_factory, project_id)
+    competitor_kpis = competitor["kpis"]
     assert competitor_kpis["share_of_voice"] == "0.5000"
 
     overview_response = client.get(
@@ -2545,6 +2568,8 @@ def test_dashboard_overview_extended_kpis_match_competitor_analysis_multi_platfo
     assert (
         overview_preview["mention_rate"]
         == competitor_body["data"]["boards"]["mention_rate"]
+        overview_preview["rank_competitiveness"]
+        == competitor["boards"]["rank_competitiveness"]
     )
 
 
@@ -2576,10 +2601,9 @@ def test_dashboard_overview_comprehensive_rank_matches_competitor_analysis_moliz
         ),
     )
 
-    competitor_response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/competitor-analysis"
+    competitor = _get_internal_competitor_analysis_scoped(
+        session_factory, seeded["project_id"]
     )
-    competitor = competitor_response.json()["data"]
     assert competitor["kpis"]["comprehensive_rank"] == 2
 
     overview_response = client.get(

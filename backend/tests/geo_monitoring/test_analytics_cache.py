@@ -656,6 +656,7 @@ def test_page_scope_builders_exist_for_warm_actor_import():
     for name, mod in (
         ("_build_dashboard_overview_from_scope", dashboard_svc),
         ("_build_competitor_analysis_from_scope", competitor_svc),
+        ("_build_competitor_metric_from_scope", competitor_svc),
         ("_build_global_rank_from_scope", competitor_svc),
         ("_build_conversation_questions_from_scope", conversations_svc),
         ("_build_source_analysis_from_scope", source_svc),
@@ -687,11 +688,6 @@ def test_cache_aside_apis_call_scope_builders_not_public_wrappers():
             "provider_brand_service.get_provider_brand_rankings(",
         ),
         (
-            competitor_api.get_competitor_analysis,
-            "_build_competitor_analysis_from_scope",
-            "competitor_analysis_service.get_competitor_analysis(",
-        ),
-        (
             competitor_api.get_global_rank_competitiveness,
             "_build_global_rank_from_scope",
             "competitor_analysis_service.get_global_rank_competitiveness(",
@@ -702,6 +698,13 @@ def test_cache_aside_apis_call_scope_builders_not_public_wrappers():
         assert builder_name in src
         assert "cache_aside_get_or_build" in src
         assert forbidden_public not in src
+
+    # 公开竞品分析路由已替换为精简 /competitor-analysis：不再走 cache-aside，
+    # 也不再委托旧 _build_competitor_analysis_from_scope，改用 _build_competitor_metric_from_scope。
+    competitor_src = inspect.getsource(competitor_api.get_competitor_analysis)
+    assert "_build_competitor_metric_from_scope" in competitor_src
+    assert "cache_aside_get_or_build" not in competitor_src
+    assert "_build_competitor_analysis_from_scope" not in competitor_src
 
 
 def test_global_rank_prompt_filter_is_not_canonical_cache_params():
