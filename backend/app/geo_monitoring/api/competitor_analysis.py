@@ -10,6 +10,7 @@ from pydantic import Field
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.exceptions import BusinessException
 from app.core.response import success
 from app.geo_monitoring.services import competitor_analysis as competitor_analysis_service
 from app.geo_monitoring.services.analysis_scope import resolve_metric_scope
@@ -102,6 +103,11 @@ def get_global_rank_competitiveness(
         start_at=start_at,
         end_at=end_at,
     )
+    # 全品牌排名按问题维度统计：命中 Run 后必须指定 prompt_ids（至少一个），
+    # 否则视为参数缺失；无 Run 时维持返回空榜的容错，不报错。
+    # 校验须在缓存查询之前，避免空 prompt_ids 命中 canonical 全量缓存而绕过报错。
+    if scope.anchor_run_id is not None and not prompt_ids:
+        raise BusinessException(code=422, message="prompt_ids 为必填参数")
     # 排序 + 去重：使 prompt 顺序/重复不改变缓存参数哈希。
     normalized_prompt_ids = (
         sorted(set(prompt_ids)) if prompt_ids else None

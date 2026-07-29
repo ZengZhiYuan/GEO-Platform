@@ -4139,6 +4139,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 | --- | --- | --- | --- |
 | `run_id` | integer | 否 | 指定运行 ID，`ge=1`；不传时按时间筛选选择 Run（同 `dashboard/overview`，见 §2.14）；指定时校验归属项目，不归属返回 `40400` |
 | `platform_codes` | string[] | 否 | 平台端编码，可重复 query |
+| `prompt_ids` | integer[] | 是 | 提示词 ID 列表，`ge=1`，可重复 query（如 `prompt_ids=1&prompt_ids=2`）；多个提示词取并集。**命中数据范围（有 Run）后必填**，不传或传空返回 `422`；无 Run 时维持返回空榜的容错，不报错。选定 Prompt 须全部归属锚点 Run 的 PromptSet 且未软删，否则 `40400` |
 | `start_at` / `end_at` | datetime | 否 | 时间筛选（ISO8601）；`end_at` 不得早于 `start_at`，否则 `422` |
 | `page` | integer | 否 | 默认 1，`ge=1` |
 | `page_size` | integer | 否 | 默认 20，`ge=1, le=200` |
