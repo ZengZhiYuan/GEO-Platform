@@ -8,6 +8,8 @@ from typing import Any, Generic, Literal, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
+from app.geo_monitoring.agents.schemas import VALID_AI_QUESTION_PROMPT_TYPES
+
 T = TypeVar("T")
 
 
@@ -675,19 +677,20 @@ class AiQuestionsGenerateIn(BaseModel):
     industry: str = Field(default="文旅演艺", max_length=100)
     competitors: list[str] = Field(default_factory=list, max_length=20)
     is_use_model: bool = Field(default=True, description="是否使用 geo_prompt_library 模板参考")
-    limit: int = Field(default=5, ge=1, le=10)
+    limit: int = Field(default=2, ge=1, le=10)
     enable_thinking: bool = Field(
         default=False,
         description="是否开启模型深度思考，默认不开启；开启后响应时间会显著增加",
     )
-    question_mode: Literal["brand", "core_keyword"] = Field(
-        default="brand",
-        description="生成模式：brand 围绕品牌名生成；core_keyword 围绕核心词生成",
-    )
-    core_keyword: str | None = Field(
+    prompt_type: str | None = Field(
         default=None,
-        max_length=100,
-        description="核心词，question_mode=core_keyword 时必填",
+        max_length=64,
+        description="指定单一问题意图；为空时生成全部五类意图",
+    )
+    core_keywords: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description="核心词列表；为空时由模型归纳；非空时必须配合 prompt_type",
     )
 
     @field_validator("brand_name", mode="before")
@@ -721,25 +724,42 @@ class AiQuestionsGenerateIn(BaseModel):
             normalized.append(cleaned)
         return list(dict.fromkeys(normalized))
 
-    @field_validator("core_keyword")
+    @field_validator("core_keywords")
     @classmethod
-    def strip_core_keyword(cls, value: str | None) -> str | None:
-        return _strip_optional(value)
+    def normalize_core_keywords(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                continue
+            cleaned = item.strip()
+            if not cleaned:
+                continue
+            if len(cleaned) > 100:
+                raise ValueError("单项长度不能超过 100")
+            normalized.append(cleaned)
+        return list(dict.fromkeys(normalized))
 
     @model_validator(mode="after")
-    def validate_question_mode(self) -> "AiQuestionsGenerateIn":
-        if self.question_mode == "brand":
-            if not self.brand_name.strip():
+    def validate_questions_payload(self) -> "AiQuestionsGenerateIn":
+        if not self.brand_name.strip():
+            raise PydanticCustomError("brand_name_required", "brand_name 不能为空")
+        if not self.competitors:
+            raise PydanticCustomError(
+                "competitors_required", "competitors 不能为空"
+            )
+        if self.prompt_type is not None:
+            if self.prompt_type not in VALID_AI_QUESTION_PROMPT_TYPES:
                 raise PydanticCustomError(
-                    "brand_name_required",
-                    "question_mode=brand 时 brand_name 不能为空",
+                    "prompt_type_invalid",
+                    "prompt_type 必须是 "
+                    "brand_sentiment|brand_info|category_sentiment|"
+                    "competitor_comparison|category_recommendation 之一",
                 )
-        elif self.question_mode == "core_keyword":
-            if not self.core_keyword or not self.core_keyword.strip():
-                raise PydanticCustomError(
-                    "core_keyword_required",
-                    "question_mode=core_keyword 时 core_keyword 不能为空",
-                )
+        elif self.core_keywords:
+            raise PydanticCustomError(
+                "core_keywords_requires_prompt_type",
+                "指定 core_keywords 时必须同时指定 prompt_type",
+            )
         return self
 
 
@@ -749,10 +769,20 @@ class AiGeneratedQuestionOut(BaseModel):
     core_keyword: str | None = None
 
 
+class AiQuestionItemOut(BaseModel):
+    sequence: int = Field(ge=1)
+    prompt_text: str
+
+
+class AiCoreKeywordGroupOut(BaseModel):
+    core_keyword: str
+    questions: list[AiQuestionItemOut] = Field(default_factory=list)
+
+
 class AiQuestionGroupOut(BaseModel):
-    core_keyword: str | None = None
-    prompt_type: str | None = None
-    questions: list[AiGeneratedQuestionOut]
+    prompt_type: str
+    prompt_type_label: str
+    core_keywords: list[AiCoreKeywordGroupOut] = Field(default_factory=list)
 
 
 class AiQuestionsGenerateOut(BaseModel):
