@@ -1435,6 +1435,31 @@ class ConversationRecordRead(BaseModel):
     sentiment: str | None = None
 
 
+class AnalysisFilterPromptRead(BaseModel):
+    id: int
+    prompt_text: str
+
+
+class AnalysisFilterCoreKeywordRead(BaseModel):
+    """核心词节点；无绑定或核心词已删除时 id/keyword 为 null。"""
+
+    id: int | None = None
+    keyword: str | None = None
+    prompts: list[AnalysisFilterPromptRead] = Field(default_factory=list)
+
+
+class AnalysisFilterIntentRead(BaseModel):
+    prompt_type: str
+    prompt_type_label: str
+    core_keywords: list[AnalysisFilterCoreKeywordRead] = Field(default_factory=list)
+
+
+class AnalysisFilterOptionsOut(BaseModel):
+    """分析范围下拉：意图 → 核心词 → 监测问题整树。"""
+
+    intents: list[AnalysisFilterIntentRead] = Field(default_factory=list)
+
+
 class AnalysisDataScopeRead(BaseModel):
     mode: Literal["single_run", "latest_run", "daily_latest"]
     anchor_run_id: int | None = None
