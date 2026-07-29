@@ -48,7 +48,7 @@ def test_generate_questions_prompt_distinguishes_inferred_keywords_from_prompt_t
         },
     )
 
-    assert "归纳 5 个不同的语义核心词" in user_prompt
+    assert "每类意图各归纳 1 个语义核心词" in user_prompt
     assert "core_keyword 应描述问题讨论的具体主题" in user_prompt
     assert "不得使用 brand_info、competitor_comparison 等 prompt_type 值" in user_prompt
 
