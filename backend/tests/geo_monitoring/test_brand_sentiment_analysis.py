@@ -672,8 +672,11 @@ def test_rerun_exception_clears_previous_phrases(session_factory, client):
     assert trend_resp.status_code == 200
     items = trend_resp.json()["data"]["items"]
     assert items
-    assert all(item["positive_answer_count"] == 0 for item in items)
-    assert all(item["evaluable_answer_count"] == 0 for item in items)
+    assert all(
+        set(item.keys()) == {"date", "positive_rate", "negative_rate"} for item in items
+    )
+    assert all(item["positive_rate"] is None for item in items)
+    assert all(item["negative_rate"] is None for item in items)
 
 
 def test_invalid_evidence_text_fails_extraction(session_factory):
@@ -829,7 +832,7 @@ def test_disabled_alias_with_false_snapshot_skips(session_factory):
     )
 
 
-def test_trend_api_daily_latest_and_platform_split(client, session_factory):
+def test_trend_api_daily_latest_and_platform_aggregate(client, session_factory):
     day1 = datetime(2026, 7, 20, 10, 0, 0)
     day1_later = datetime(2026, 7, 20, 18, 0, 0)
     day2 = datetime(2026, 7, 21, 12, 0, 0)
@@ -891,15 +894,11 @@ def test_trend_api_daily_latest_and_platform_split(client, session_factory):
     assert response.status_code == 200
     body = response.json()
     assert body["code"] == 0
+    assert "data_scope" in body["data"]
     items = body["data"]["items"]
-    dates = sorted({item["date"] for item in items})
-    assert dates == ["2026-07-20", "2026-07-21"]
-    day1_items = [i for i in items if i["date"] == "2026-07-20"]
-    assert {i["run_id"] for i in day1_items} == {later["run_id"]}
-    platforms = {i["platform_code"] for i in day1_items}
-    assert platforms == {"qwen", "deepseek"}
-    for item in day1_items:
-        assert item["evaluable_answer_count"] == 1
+    assert [item["date"] for item in items] == ["2026-07-20", "2026-07-21"]
+    for item in items:
+        assert set(item.keys()) == {"date", "positive_rate", "negative_rate"}
         assert item["positive_rate"] == "1.000000"
         assert item["negative_rate"] == "0.000000"
 
@@ -1197,11 +1196,10 @@ def test_brand_sentiment_trend_filters_to_current_target_brand(client, session_f
     body = trend_resp.json()
     assert body["code"] == 0
     items = body["data"]["items"]
-    assert items
-    assert all(item["evaluable_answer_count"] == 1 for item in items)
-    assert all(item["positive_answer_count"] == 1 for item in items)
-    # 若竞品记录混入，evaluable / positive 会被抬高到 2
-    assert all(item["evaluable_answer_count"] < 2 for item in items)
+    assert len(items) == 1
+    assert set(items[0].keys()) == {"date", "positive_rate", "negative_rate"}
+    assert items[0]["positive_rate"] == "1.000000"
+    assert items[0]["negative_rate"] == "0.000000"
 
 
 def test_brand_sentiment_phrase_read_models_filters_to_current_target_brand(

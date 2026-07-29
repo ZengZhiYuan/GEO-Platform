@@ -28,7 +28,6 @@ def get_brand_sentiment_trend(
     end_at: datetime | None = Query(None),
     platform_codes: list[str] | None = Query(None),
     prompt_ids: list[int] | None = Query(None),
-    prompt_type: str | None = Query(None),
     db: Session = Depends(get_db),
 ) -> dict:
     data = brand_sentiment_service.get_brand_sentiment_trend(
@@ -38,7 +37,6 @@ def get_brand_sentiment_trend(
         end_at=end_at,
         platform_codes=platform_codes,
         prompt_ids=prompt_ids,
-        prompt_type=prompt_type,
     )
     return success(data)
 

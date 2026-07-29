@@ -699,9 +699,8 @@ def get_brand_sentiment_trend(
     end_at: datetime | None,
     platform_codes: list[str] | None = None,
     prompt_ids: list[int] | None = None,
-    prompt_type: str | None = None,
 ) -> dict[str, Any]:
-    project = require_active_project(db, project_id)
+    require_active_project(db, project_id)
     scope = resolve_history_scope(
         db,
         project_id,
@@ -710,7 +709,6 @@ def get_brand_sentiment_trend(
     )
     platforms_filter = _parse_platform_codes(platform_codes)
     prompt_id_filter = _parse_prompt_ids(prompt_ids)
-    prompt_type_value = (prompt_type or "").strip() or None
 
     run_date_map = {run_id: day.isoformat() for run_id, day in scope.run_dates}
     run_ids = list(scope.run_ids)
@@ -720,17 +718,6 @@ def get_brand_sentiment_trend(
     target_brand = _get_active_target_brand(db, project_id)
     if target_brand is None:
         return {"items": [], "data_scope": scope_payload(scope)}
-
-    runs = {
-        row.id: row
-        for row in db.execute(select(MonitorRun).where(MonitorRun.id.in_(run_ids)))
-        .scalars()
-        .all()
-    }
-    platform_names = {
-        row.platform_code: row.platform_name
-        for row in db.execute(select(AIPlatform)).scalars().all()
-    }
 
     extraction_query = select(BrandSentimentExtraction).where(
         BrandSentimentExtraction.project_id == project_id,
@@ -748,23 +735,6 @@ def get_brand_sentiment_trend(
         )
     extractions = list(db.execute(extraction_query).scalars().all())
 
-    if prompt_type_value:
-        prompt_rows = {
-            row.id: row.prompt_type
-            for row in db.execute(
-                select(Prompt).where(
-                    Prompt.id.in_({row.prompt_id for row in extractions} or {-1})
-                )
-            )
-            .scalars()
-            .all()
-        }
-        extractions = [
-            row
-            for row in extractions
-            if prompt_rows.get(row.prompt_id) == prompt_type_value
-        ]
-
     phrase_query = select(BrandSentimentPhrase).where(
         BrandSentimentPhrase.project_id == project_id,
         BrandSentimentPhrase.run_id.in_(run_ids),
@@ -780,11 +750,8 @@ def get_brand_sentiment_trend(
             BrandSentimentPhrase.prompt_id.in_(prompt_id_filter)
         )
     phrases = list(db.execute(phrase_query).scalars().all())
-    if prompt_type_value:
-        allowed_prompt_ids = {row.prompt_id for row in extractions}
-        phrases = [row for row in phrases if row.prompt_id in allowed_prompt_ids]
 
-    grouped: dict[tuple[str, str, int], dict[str, Any]] = {}
+    grouped: dict[str, dict[str, Any]] = {}
     for extraction in extractions:
         date_key = run_date_map.get(extraction.run_id)
         if date_key is None:
@@ -792,34 +759,23 @@ def get_brand_sentiment_trend(
         # skipped 仅用于审计完整性，不进入趋势分母/分子，也不单独造空点
         if extraction.status == "skipped":
             continue
-        key = (date_key, extraction.platform_code, extraction.run_id)
         bucket = grouped.setdefault(
-            key,
+            date_key,
             {
                 "date": date_key,
-                "run_id": extraction.run_id,
-                "run_no": (runs.get(extraction.run_id).run_no if runs.get(extraction.run_id) else None),
-                "platform_code": extraction.platform_code,
-                "platform_name": platform_names.get(
-                    extraction.platform_code, extraction.platform_code
-                ),
                 "success_answer_ids": set(),
-                "failed_count": 0,
                 "positive_answer_ids": set(),
                 "negative_answer_ids": set(),
             },
         )
         if extraction.status == "success":
             bucket["success_answer_ids"].add(extraction.answer_id)
-        elif extraction.status == "failed":
-            bucket["failed_count"] += 1
 
     for phrase in phrases:
         date_key = run_date_map.get(phrase.run_id)
         if date_key is None:
             continue
-        key = (date_key, phrase.platform_code, phrase.run_id)
-        bucket = grouped.get(key)
+        bucket = grouped.get(date_key)
         if bucket is None:
             continue
         if phrase.sentiment == "positive":
@@ -828,58 +784,18 @@ def get_brand_sentiment_trend(
             bucket["negative_answer_ids"].add(phrase.answer_id)
 
     items: list[dict[str, Any]] = []
-    for key in sorted(grouped.keys()):
-        bucket = grouped[key]
+    for date_key in sorted(grouped.keys()):
+        bucket = grouped[date_key]
         evaluable = len(bucket["success_answer_ids"])
         positive_count = len(bucket["positive_answer_ids"])
         negative_count = len(bucket["negative_answer_ids"])
         items.append(
             {
                 "date": bucket["date"],
-                "run_id": bucket["run_id"],
-                "run_no": bucket["run_no"],
-                "platform_code": bucket["platform_code"],
-                "platform_name": bucket["platform_name"],
-                "evaluable_answer_count": evaluable,
-                "positive_answer_count": positive_count,
-                "negative_answer_count": negative_count,
-                "extraction_failed_count": bucket["failed_count"],
                 "positive_rate": _rate_str(positive_count, evaluable),
                 "negative_rate": _rate_str(negative_count, evaluable),
-                "timezone": project.timezone,
             }
         )
-
-    # 确保筛选平台在无提取时也按 daily-latest run 露出空点（仅当请求了平台）
-    if platforms_filter:
-        existing = {(item["date"], item["platform_code"]) for item in items}
-        for run_id, day in scope.run_dates:
-            run = runs.get(run_id)
-            if run is None:
-                continue
-            date_key = day.isoformat()
-            for platform_code in platforms_filter:
-                if (date_key, platform_code) in existing:
-                    continue
-                if platform_code not in (run.platform_codes or []):
-                    continue
-                items.append(
-                    {
-                        "date": date_key,
-                        "run_id": run_id,
-                        "run_no": run.run_no,
-                        "platform_code": platform_code,
-                        "platform_name": platform_names.get(platform_code, platform_code),
-                        "evaluable_answer_count": 0,
-                        "positive_answer_count": 0,
-                        "negative_answer_count": 0,
-                        "extraction_failed_count": 0,
-                        "positive_rate": None,
-                        "negative_rate": None,
-                        "timezone": project.timezone,
-                    }
-                )
-        items.sort(key=lambda row: (row["date"], row["platform_code"]))
 
     return {"items": items, "data_scope": scope_payload(scope)}
 
