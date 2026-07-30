@@ -13,6 +13,7 @@ from app.geo_monitoring.services.answer_metadata import (
     build_answer_metadata_fields,
     truncate_text,
 )
+from app.geo_monitoring.services.metadata import resolve_prompt_type_label
 
 
 # 按 ID 查询答案，不存在则抛业务异常
@@ -66,6 +67,7 @@ def build_answer_detail_read(
         **base,
         prompt_text=resolved_prompt.prompt_text,
         prompt_type=resolved_prompt.prompt_type,
+        prompt_type_label=resolve_prompt_type_label(resolved_prompt.prompt_type),
         reasoning_text=reasoning_text,
         reasoning_summary=reasoning_summary,
         reasoning_content=reasoning_content,
