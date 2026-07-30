@@ -1735,36 +1735,47 @@ class CompetitorMetricBrandRead(BaseModel):
     value: str | StrictInt | None = None
 
 
-class CompetitorMetricCoreKeywordScopeRead(BaseModel):
+class CompetitorMetricResultLevel(StrEnum):
+    CORE_KEYWORD = "core_keyword"
+    PROMPT = "prompt"
+
+
+class CompetitorMetricCoreKeywordItemRead(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["core_keyword"]
     prompt_type: str
     prompt_type_label: str
     core_keyword_id: int
     core_keyword: str
-
-
-class CompetitorMetricPromptScopeRead(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    type: Literal["prompt"]
-    prompt_type: str
-    prompt_type_label: str
-    core_keyword_id: int | None = None
-    core_keyword: str | None = None
-    prompt_id: int
-    prompt_text: str
-
-
-class CompetitorMetricOut(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    scope: CompetitorMetricCoreKeywordScopeRead | CompetitorMetricPromptScopeRead = (
-        Field(discriminator="type")
-    )
     valid_answer_count: int = 0
     brands: list[CompetitorMetricBrandRead] = Field(default_factory=list)
+
+
+class CompetitorMetricCoreKeywordOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    result_level: Literal["core_keyword"]
+    items: list[CompetitorMetricCoreKeywordItemRead] = Field(default_factory=list)
+
+
+class CompetitorMetricPromptItemRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt_id: int
+    prompt_text: str
+    valid_answer_count: int = 0
+    brands: list[CompetitorMetricBrandRead] = Field(default_factory=list)
+
+
+class CompetitorMetricPromptOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    result_level: Literal["prompt"]
+    prompt_type: str
+    prompt_type_label: str
+    core_keyword_id: int
+    core_keyword: str
+    items: list[CompetitorMetricPromptItemRead] = Field(default_factory=list)
 
 
 class DashboardOverviewKpiRead(BaseModel):

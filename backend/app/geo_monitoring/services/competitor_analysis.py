@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
@@ -20,7 +20,9 @@ from app.geo_monitoring.analysis.brands import (
     compute_brand_metrics_rows,
 )
 from app.geo_monitoring.analysis.comprehensive_rankings import (
+    ProviderRankHistogram,
     assign_competition_ranks,
+    compute_comprehensive_brand_ranks,
     metric_sort_key,
     order_by_mention_count,
 )
@@ -51,7 +53,10 @@ from app.geo_monitoring.services.dashboard import (
     _raise_unrecoverable_history,
     _select_latest_run,
 )
-from app.geo_monitoring.services.metadata import resolve_prompt_type_label
+from app.geo_monitoring.services.metadata import (
+    list_prompt_types,
+    resolve_prompt_type_label,
+)
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.provider_brand_analysis import (
     aggregate_all_observed_brand_rankings,
@@ -1190,14 +1195,40 @@ def _validate_prompt_ids_for_run(
         )
 
 
-def _resolve_competitor_metric_scope(
+@dataclass(frozen=True)
+class _CompetitorMetricPromptMeta:
+    prompt_id: int
+    prompt_text: str
+    prompt_type: str
+    prompt_type_label: str
+    prompt_sort_order: int
+    core_keyword_id: int
+    core_keyword: str
+    core_keyword_sort_order: int
+
+
+@dataclass(frozen=True)
+class _CompetitorMetricPromptGroup:
+    prompt_type: str
+    prompt_type_label: str
+    core_keyword_id: int
+    core_keyword: str
+    core_keyword_sort_order: int
+    prompts: tuple[_CompetitorMetricPromptMeta, ...]
+
+
+def _load_competitor_metric_prompt_metas(
     db: Session,
     *,
     project_id: int,
     run: MonitorRun | None,
     prompt_ids: tuple[int, ...],
-) -> dict[str, Any]:
-    """解析精简竞品指标的表格行归属，并校验多问题聚合边界。"""
+) -> tuple[_CompetitorMetricPromptMeta, ...]:
+    """单次联表查询加载 Prompt 元数据，并构造分组用 meta。
+
+    Prompt 归属集合只由 Prompt + PromptSet 决定；keyword=None、跨项目或软删除核心词
+    在构造 meta 时统一报 422（提示词缺少有效意图或核心词），不误报为 Prompt 40400。
+    """
     statement = (
         select(Prompt, CoreKeyword)
         .join(PromptSet, PromptSet.id == Prompt.prompt_set_id)
@@ -1214,65 +1245,279 @@ def _resolve_competitor_metric_scope(
     else:
         statement = statement.where(PromptSet.status == "active")
 
-    rows_by_prompt_id = {
-        prompt.id: (prompt, core_keyword)
-        for prompt, core_keyword in db.execute(statement).all()
+    rows_by_id = {
+        prompt.id: (prompt, keyword)
+        for prompt, keyword in db.execute(statement).all()
     }
-    if set(rows_by_prompt_id) != set(prompt_ids):
+    if set(rows_by_id) != set(prompt_ids):
         raise BusinessException(
             code=40400,
             message="提示词不存在或不属于当前数据范围",
         )
 
-    rows = [rows_by_prompt_id[prompt_id] for prompt_id in prompt_ids]
-    first_prompt, first_core_keyword = rows[0]
-    prompt_type = first_prompt.prompt_type
-    prompt_type_label = resolve_prompt_type_label(prompt_type)
-    if len(rows) == 1:
-        core_keyword_available = (
-            first_core_keyword is not None
-            and first_core_keyword.project_id == project_id
-            and not first_core_keyword.is_deleted
+    metas = []
+    for prompt_id in prompt_ids:
+        prompt, keyword = rows_by_id[prompt_id]
+        prompt_type = (prompt.prompt_type or "").strip()
+        if (
+            not prompt_type
+            or prompt.core_keyword_id is None
+            or keyword is None
+            or keyword.project_id != project_id
+            or keyword.is_deleted
+        ):
+            raise BusinessException(code=422, message="提示词缺少有效意图或核心词")
+        metas.append(
+            _CompetitorMetricPromptMeta(
+                prompt_id=prompt.id,
+                prompt_text=prompt.prompt_text,
+                prompt_type=prompt_type,
+                prompt_type_label=resolve_prompt_type_label(prompt_type),
+                prompt_sort_order=int(prompt.sort_order or 0),
+                core_keyword_id=keyword.id,
+                core_keyword=keyword.keyword,
+                core_keyword_sort_order=int(keyword.sort_order or 0),
+            )
         )
-        return {
-            "type": "prompt",
-            "prompt_type": prompt_type,
-            "prompt_type_label": prompt_type_label,
-            "core_keyword_id": (
-                first_core_keyword.id if core_keyword_available else None
-            ),
-            "core_keyword": (
-                first_core_keyword.keyword if core_keyword_available else None
-            ),
-            "prompt_id": first_prompt.id,
-            "prompt_text": first_prompt.prompt_text,
-        }
+    return tuple(metas)
 
-    same_prompt_type = all(prompt.prompt_type == prompt_type for prompt, _ in rows)
-    same_core_keyword = first_prompt.core_keyword_id is not None and all(
-        prompt.core_keyword_id == first_prompt.core_keyword_id for prompt, _ in rows
-    )
-    core_keyword_available = (
-        first_core_keyword is not None
-        and first_core_keyword.project_id == project_id
-        and not first_core_keyword.is_deleted
-    )
-    if not same_prompt_type or not same_core_keyword or not core_keyword_available:
+
+def _prompt_type_order() -> dict[str, int]:
+    """以 list_prompt_types() 的声明顺序作为意图字典序依据。
+
+    每个 item 的 code 与 compatible_values 全部映射到同一个索引，使别名也能参与排序。
+    """
+    order: dict[str, int] = {}
+    for index, item in enumerate(list_prompt_types()["items"]):
+        values = [item["code"], *item["compatible_values"]]
+        for value in values:
+            order[str(value).strip().lower()] = index
+    return order
+
+
+def _group_competitor_metric_prompts(
+    metas: tuple[_CompetitorMetricPromptMeta, ...],
+    *,
+    result_level: str,
+) -> tuple[_CompetitorMetricPromptGroup, ...]:
+    """按 (意图, 核心词) 分组并确定性排序。
+
+    core_keyword 模式允许多组；prompt 模式要求所有 prompt 必须属于同一核心词和同一意图，
+    否则报 422。组间按 意图声明顺序 → CoreKeyword.sort_order → core_keyword_id 排序；
+    组内按 Prompt.sort_order → prompt_id 排序。
+    """
+    grouped: dict[tuple[str, int], list[_CompetitorMetricPromptMeta]] = defaultdict(list)
+    for meta in metas:
+        grouped[(meta.prompt_type, meta.core_keyword_id)].append(meta)
+    if result_level == "prompt" and len(grouped) != 1:
         raise BusinessException(
             code=422,
-            message="多个 prompt_ids 必须属于同一核心词和同一意图",
+            message="prompt 模式下 prompt_ids 必须属于同一核心词和同一意图",
         )
+    intent_order = _prompt_type_order()
+    groups = [
+        _CompetitorMetricPromptGroup(
+            prompt_type=items[0].prompt_type,
+            prompt_type_label=items[0].prompt_type_label,
+            core_keyword_id=items[0].core_keyword_id,
+            core_keyword=items[0].core_keyword,
+            core_keyword_sort_order=items[0].core_keyword_sort_order,
+            prompts=tuple(
+                sorted(
+                    items, key=lambda item: (item.prompt_sort_order, item.prompt_id)
+                )
+            ),
+        )
+        for items in grouped.values()
+    ]
+    return tuple(
+        sorted(
+            groups,
+            key=lambda group: (
+                intent_order.get(group.prompt_type.lower(), len(intent_order)),
+                group.core_keyword_sort_order,
+                group.core_keyword_id,
+            ),
+        )
+    )
 
+
+def _serialize_competitor_metric_brands(
+    brands: list[Brand],
+    *,
+    value_by_brand_id: dict[int, Any],
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "brand_id": brand.id,
+            "brand_name": brand.brand_name,
+            "brand_type": brand.brand_type,
+            "value": value_by_brand_id.get(brand.id),
+        }
+        for brand in brands
+    ]
+
+
+def _build_rate_metric_item(
+    *,
+    organic_inputs: list[AnswerInput],
+    brands: list[Brand],
+    metric: str,
+) -> dict[str, Any]:
+    """比率类单项指标行：合并自然样本池后重算，不平均 Prompt 指标。
+
+    分母为传入 ``organic_inputs`` 的长度（已是自然样本池）。无分母（长度 0）时
+    所有品牌 value=null；有分母但分子为零由 ``_rate_metric_value`` 返回 "0.0000"。
+    """
+    valid_answer_count = len(organic_inputs)
+    if valid_answer_count == 0:
+        values = {brand.id: None for brand in brands}
+    else:
+        values = {
+            brand.id: _rate_metric_value(
+                organic_inputs,
+                brand_id=brand.id,
+                metric=metric,
+            )
+            for brand in brands
+        }
     return {
-        "type": "core_keyword",
-        "prompt_type": prompt_type,
-        "prompt_type_label": prompt_type_label,
-        "core_keyword_id": first_core_keyword.id,
-        "core_keyword": first_core_keyword.keyword,
+        "valid_answer_count": valid_answer_count,
+        "brands": _serialize_competitor_metric_brands(
+            brands,
+            value_by_brand_id=values,
+        ),
     }
 
 
-def get_competitor_metric_comparison(
+def _provider_rank_histograms_from_answers(
+    answers: list[Answer],
+) -> tuple[ProviderRankHistogram, ...]:
+    """从预加载的 ``answer.provider_brand_rankings`` 构造去重直方图（纯内存）。
+
+    严格复刻 ``provider_brand_analysis`` 的 SQL 去重键：同一 Answer 下，对配置品牌
+    按 ``(answer_id, brand_id)`` 取最小 ``effective_rank``，对未知品牌按
+    ``(answer_id, normalized_brand_name)`` 取最小 ``effective_rank``。然后用 Counter
+    按 ``(brand_id, brand_key, effective_rank)`` 累计观测数。
+
+    禁止按输出项查询数据库：每个 Answer 对同一品牌最多贡献一次提及观测和一次排名观测。
+    """
+    configured_best: dict[tuple[int, int], int] = {}
+    unknown_best: dict[tuple[int, str], int] = {}
+    for answer in answers:
+        for row in answer.provider_brand_rankings:
+            rank = row.effective_rank
+            if row.is_deleted or rank is None:
+                continue
+            if row.brand_id is not None:
+                key = (answer.id, row.brand_id)
+                current_rank = configured_best.get(key)
+                if current_rank is None or rank < current_rank:
+                    configured_best[key] = int(rank)
+            else:
+                name = (row.normalized_brand_name or "").strip()
+                if not name:
+                    continue
+                key = (answer.id, name)
+                current_rank = unknown_best.get(key)
+                if current_rank is None or rank < current_rank:
+                    unknown_best[key] = int(rank)
+
+    counts: Counter[tuple[int | None, str, int]] = Counter()
+    for (_, brand_id), rank in configured_best.items():
+        counts[(brand_id, str(brand_id), rank)] += 1
+    for (_, name), rank in unknown_best.items():
+        counts[(None, name, rank)] += 1
+    return tuple(
+        ProviderRankHistogram(
+            brand_id=brand_id,
+            brand_key=name,
+            brand_name=name,
+            effective_rank=rank,
+            observation_count=count,
+            is_target=False,
+        )
+        for (brand_id, name, rank), count in counts.items()
+    )
+
+
+def _build_comprehensive_rank_metric_item(
+    *,
+    organic_answers: list[Answer],
+    brands: list[Brand],
+    collection_source: str,
+) -> dict[str, Any]:
+    """comprehensive_rank 单项指标行：按 collection_source 分派全品牌池或配置品牌池。
+
+    molizhishu 沿用全部 Provider 品牌池（``compute_comprehensive_brand_ranks`` 的
+    ``include_unobserved_configured`` 默认 True，未观测的配置目标/竞品保留零分候选），
+    只向响应输出配置品牌在全局池中的名次；官方采集走配置品牌池 competition ranking。
+    """
+    valid_answer_count = len(organic_answers)
+    if valid_answer_count == 0:
+        values = {brand.id: None for brand in brands}
+    elif collection_source == _COLLECTION_SOURCE_MOLIZHISHU:
+        profiles = tuple(
+            BrandProfile(
+                brand_id=brand.id,
+                brand_name=brand.brand_name,
+                category=brand.brand_type,
+            )
+            for brand in brands
+        )
+        ranked = compute_comprehensive_brand_ranks(
+            _provider_rank_histograms_from_answers(organic_answers),
+            valid_answer_count=valid_answer_count,
+            configured_brands=profiles,
+            decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
+        )
+        values = {
+            row.brand_id: row.comprehensive_rank
+            for row in ranked
+            if row.brand_id is not None
+        }
+    else:
+        values = _compute_configured_comprehensive_ranks(
+            _aggregate_from_answers(
+                organic_answers,
+                brands=brands,
+                collection_source=collection_source,
+            )
+        )
+    return {
+        "valid_answer_count": valid_answer_count,
+        "brands": _serialize_competitor_metric_brands(
+            brands,
+            value_by_brand_id=values,
+        ),
+    }
+
+
+def _build_metric_item(
+    *,
+    organic_answers: list[Answer],
+    answer_input_by_id: dict[int, AnswerInput],
+    brands: list[Brand],
+    metric: str,
+    collection_source: str,
+) -> dict[str, Any]:
+    """统一分派单项指标行：comprehensive_rank 走全品牌/配置池，其余走比率重算。"""
+    if metric == "comprehensive_rank":
+        return _build_comprehensive_rank_metric_item(
+            organic_answers=organic_answers,
+            brands=brands,
+            collection_source=collection_source,
+        )
+    return _build_rate_metric_item(
+        organic_inputs=[
+            answer_input_by_id[answer.id] for answer in organic_answers
+        ],
+        brands=brands,
+        metric=metric,
+    )
+
+
+def get_competitor_metric_table(
     db: Session,
     project_id: int,
     *,
@@ -1281,119 +1526,121 @@ def get_competitor_metric_comparison(
     prompt_ids: Collection[int],
     platform_codes: list[str] | None,
     metric: str,
+    result_level: str,
 ) -> dict[str, Any]:
-    """按 Prompt + 单项指标聚合目标品牌与配置竞品（精简响应）。
+    """一次加载回答、按 result_level 分桶、返回比率指标表格（公开 API 使用）。
 
-    与旧 ``get_competitor_analysis`` 区别：
-    - 强制 ``prompt_ids`` 作用域（合并回答池后重算，不平均比率、不合并既有综合排名）；
-    - 返回表格行归属 ``scope``、``valid_answer_count`` 与 ``brands[]``
-      （brand_id/name/type/value），不返回 data_scope/run_id/metric/kpis/boards；
-    - 比率类指标复用 ``compute_brand_mention_rate`` / ``compute_brand_rank_rate`` 纯函数，
-      分母为自然样本池（contains_brand is False）有效回答数；
-    - 模力指数综合排名走 ``aggregate_all_observed_brand_rankings(prompt_ids=非空)``（全品牌池），
-      官方采集走 ``_aggregate_from_answers`` + ``_compute_configured_comprehensive_ranks``（配置品牌池）。
+    与旧内部 ``get_competitor_analysis``（Dashboard/报告/缓存预热仍用）区别：
+    - 强制 ``prompt_ids`` 作用域；回答一次性加载全部，仅在内存中分桶，不按核心词/Prompt N+1；
+    - ``result_level="core_keyword"``：按 (意图, 核心词) 分组，组内所有 Prompt 的回答
+      合并为一个 AnswerInput 列表后重算（不平均 Prompt 指标），返回多行；
+    - ``result_level="prompt"``：要求所有 prompt 属同一核心词与同一意图（否则 422），
+      按组内每个 Prompt 单独重算，返回明细行；
+    - 比率类指标（mention_rate/topN_rate）合并自然样本池后重算；
+      comprehensive_rank 由 ``_build_metric_item`` 统一分派（molizhishu 全品牌池 /
+      官方采集配置品牌池），禁止按输出项查询数据库。
     """
     require_active_project(db, project_id)
-    target = _load_target_brand(db, project_id)
-    competitors = _load_competitor_brands(db, project_id)
-    brands = [target, *competitors]
-    normalized_platform_codes = _normalize_platform_codes(platform_codes)
-
+    brands = [
+        _load_target_brand(db, project_id),
+        *_load_competitor_brands(db, project_id),
+    ]
     selected_run_ids = _normalize_run_ids(run_ids=run_ids)
     run = _resolve_run(db, project_id, run_id=run_id) if run_id is not None else None
     normalized_prompt_ids = _normalize_prompt_ids(prompt_ids)
     if not normalized_prompt_ids:
         raise BusinessException(code=422, message="prompt_ids 为必填参数")
-    metric_scope = _resolve_competitor_metric_scope(
+    metas = _load_competitor_metric_prompt_metas(
         db,
         project_id=project_id,
         run=run,
         prompt_ids=normalized_prompt_ids,
     )
-    if run is None or not selected_run_ids:
-        return {
-            "scope": metric_scope,
-            "valid_answer_count": 0,
-            "brands": [
-                {
-                    "brand_id": brand.id,
-                    "brand_name": brand.brand_name,
-                    "brand_type": brand.brand_type,
-                    "value": None,
-                }
-                for brand in brands
-            ],
-        }
-
-    answers = _load_answers(
-        db,
-        run_ids=selected_run_ids,
-        prompt_ids=normalized_prompt_ids,
-        platform_codes=normalized_platform_codes,
-        start_at=None,
-        end_at=None,
+    groups = _group_competitor_metric_prompts(metas, result_level=result_level)
+    answers = (
+        _load_answers(
+            db,
+            run_ids=selected_run_ids,
+            prompt_ids=normalized_prompt_ids,
+            platform_codes=_normalize_platform_codes(platform_codes),
+            start_at=None,
+            end_at=None,
+        )
+        if run is not None and selected_run_ids
+        else []
     )
     try:
-        answer_inputs = [
-            _answer_input_from_row(
+        answer_input_by_id = {
+            answer.id: _answer_input_from_row(
                 answer,
-                collection_source=run.collection_source,
+                collection_source=(
+                    run.collection_source if run is not None else "official"
+                ),
             )
             for answer in answers
-        ]
+        }
     except ValueError as exc:
         raise BusinessException(code=422, message=str(exc)) from exc
-    organic_inputs = filter_organic_brand_answers(answer_inputs)
-    valid_answer_count = len(organic_inputs)
+    organic_answer_ids = {
+        item.answer_id
+        for item in filter_organic_brand_answers(list(answer_input_by_id.values()))
+    }
+    answers_by_prompt_id: dict[int, list[Answer]] = defaultdict(list)
+    for answer in answers:
+        if answer.id in organic_answer_ids:
+            answers_by_prompt_id[answer.prompt_id].append(answer)
 
-    if valid_answer_count == 0:
-        value_by_brand_id: dict[int, Any] = {brand.id: None for brand in brands}
-    elif metric == "comprehensive_rank":
-        if run.collection_source == _COLLECTION_SOURCE_MOLIZHISHU:
-            ranked = aggregate_all_observed_brand_rankings(
-                db,
-                project_id=project_id,
-                run_ids=selected_run_ids,
-                prompt_ids=normalized_prompt_ids,
-                platform_codes=normalized_platform_codes,
-                start_at=None,
-                end_at=None,
-                answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
-            )
-            value_by_brand_id = {
-                row.brand_id: row.comprehensive_rank
-                for row in ranked
-                if row.brand_id is not None
-            }
-        else:
-            buckets = _aggregate_from_answers(
-                answers,
+    if result_level == "core_keyword":
+        items = []
+        for group in groups:
+            group_answers = [
+                answer
+                for prompt in group.prompts
+                for answer in answers_by_prompt_id[prompt.prompt_id]
+            ]
+            metric_item = _build_metric_item(
+                organic_answers=group_answers,
+                answer_input_by_id=answer_input_by_id,
                 brands=brands,
-                collection_source=run.collection_source,
-            )
-            value_by_brand_id = _compute_configured_comprehensive_ranks(buckets)
-    else:
-        value_by_brand_id = {
-            brand.id: _rate_metric_value(
-                organic_inputs,
-                brand_id=brand.id,
                 metric=metric,
+                collection_source=run.collection_source if run is not None else "official",
             )
-            for brand in brands
-        }
+            items.append(
+                {
+                    "prompt_type": group.prompt_type,
+                    "prompt_type_label": group.prompt_type_label,
+                    "core_keyword_id": group.core_keyword_id,
+                    "core_keyword": group.core_keyword,
+                    **metric_item,
+                }
+            )
+        return {"result_level": "core_keyword", "items": items}
 
-    return {
-        "scope": metric_scope,
-        "valid_answer_count": valid_answer_count,
-        "brands": [
+    group = groups[0]
+    items = []
+    for prompt in group.prompts:
+        prompt_answers = answers_by_prompt_id[prompt.prompt_id]
+        metric_item = _build_metric_item(
+            organic_answers=prompt_answers,
+            answer_input_by_id=answer_input_by_id,
+            brands=brands,
+            metric=metric,
+            collection_source=run.collection_source if run is not None else "official",
+        )
+        items.append(
             {
-                "brand_id": brand.id,
-                "brand_name": brand.brand_name,
-                "brand_type": brand.brand_type,
-                "value": value_by_brand_id.get(brand.id),
+                "prompt_id": prompt.prompt_id,
+                "prompt_text": prompt.prompt_text,
+                **metric_item,
             }
-            for brand in brands
-        ],
+        )
+    return {
+        "result_level": "prompt",
+        "prompt_type": group.prompt_type,
+        "prompt_type_label": group.prompt_type_label,
+        "core_keyword_id": group.core_keyword_id,
+        "core_keyword": group.core_keyword,
+        "items": items,
     }
 
 
@@ -1405,13 +1652,15 @@ def _build_competitor_metric_from_scope(
     prompt_ids: Collection[int],
     platform_codes: list[str] | None,
     metric: str,
+    result_level: str,
 ) -> dict[str, Any]:
     """精简竞品指标 scope builder（公开 API 使用）。
 
     与旧 ``_build_competitor_analysis_from_scope`` 区别：不返回 data_scope/run_id/metric，
-    直接委托 ``get_competitor_metric_comparison``，由 scope 解析锚点 Run 与期间 run_ids。
+    直接委托 ``get_competitor_metric_table``，由 scope 解析锚点 Run 与期间 run_ids，
+    并按 ``result_level`` 返回多核心词聚合行或多 Prompt 明细行。
     """
-    return get_competitor_metric_comparison(
+    return get_competitor_metric_table(
         db,
         project_id,
         run_id=scope.anchor_run_id,
@@ -1419,6 +1668,7 @@ def _build_competitor_metric_from_scope(
         prompt_ids=prompt_ids,
         platform_codes=platform_codes,
         metric=metric,
+        result_level=result_level,
     )
 
 

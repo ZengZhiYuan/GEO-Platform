@@ -386,30 +386,32 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 调用顺序：
 
-1. 核心词汇总行调用 `GET /competitor-analysis?projectId={project_id}&prompt_ids=...&metric={metric}`，`prompt_ids` 传该核心词下全部问题 ID。
+1. 首屏核心词表格调用 `GET /competitor-analysis?projectId={project_id}&prompt_ids=...&metric={metric}&result_level=core_keyword`，`prompt_ids` 传当前筛选范围内的全部问题 ID；前端直接用响应 `items[]` 渲染各核心词父行，不再逐 Prompt 请求。
 2. `GET /benchmarks?industry={project.industry}`，用于行业平均和市场地位参照。
-3. 展开核心词时，对每个问题分别调用相同接口，每次只传一个 `prompt_id`。
-4. 如页面展示历史趋势，使用 `competitor-analysis.brands[]` 中的 `brand_id` 继续调用 `/trends`。
-5. 如页面展示全品牌综合排名榜，调用独立接口 `GET /projects/{project_id}/competitor-analysis/global-rank-competitiveness`，并携带当前 `run_id` / `platform_codes` / `start_at` / `end_at` 与 `page` / `page_size` 翻页。
+3. 展开某核心词时调用 `GET /competitor-analysis?...&result_level=prompt`，`prompt_ids` 只传该核心词下当前选中的问题 ID；前端直接用响应 `items[]` 渲染该核心词下的 Prompt 明细子行。
+4. 两次调用都透传 `metric`、`platform_codes`、`start_at`、`end_at`。
+5. 如页面展示历史趋势，使用 `competitor-analysis` 响应 `items[].brands[]` 中的 `brand_id` 继续调用 `/trends`。
+6. 如页面展示全品牌综合排名榜，调用独立接口 `GET /projects/{project_id}/competitor-analysis/global-rank-competitiveness`，并携带当前 `run_id` / `platform_codes` / `start_at` / `end_at` 与 `page` / `page_size` 翻页。
 
 ### 7.2 平台、时间、范围筛选
 
 | 原型动作 | 接口顺序 |
 | --- | --- |
-| 平台端筛选 | 保留 `projectId`、`prompt_ids`、`metric`，追加 `platform_codes=...` |
+| 平台端筛选 | 保留 `projectId`、`prompt_ids`、`metric`、`result_level`，追加 `platform_codes=...` |
 | 时间范围筛选 | 保留必传参数，追加 `start_at=...&end_at=...` |
-| 指标 Tab | `metric=mention_rate|top1_rate|top3_rate|top10_rate|comprehensive_rank` |
+| 指标 Tab | `metric=mention_rate|top1_rate|top3_rate|top10_rate|comprehensive_rank`；切换指标后按当前 `result_level` 重新请求核心词表格或展开明细 |
+| 响应层级切换 | `result_level=core_keyword`（核心词父行）/ `result_level=prompt`（某核心词下选中 Prompt 明细子行）；两个层级互斥，一次请求只渲染一个层级 |
 | 全品牌综合排名翻页 | `GET /competitor-analysis/global-rank-competitiveness?page={page}&page_size={page_size}`，同时带上当前 `run_id` / 平台/时间筛选 |
-| 刷新 | 保留 `projectId`、问题、指标、平台和时间条件重新请求；如有趋势图，也重新请求 `/trends` |
+| 刷新 | 保留 `projectId`、问题、指标、`result_level`、平台和时间条件重新请求；如有趋势图，也重新请求 `/trends` |
 
 ### 7.3 横向表现表格
 
 | 原型模块 | 数据来源 |
 | --- | --- |
-| 核心词父行 | 多 `prompt_ids` 响应；`scope.type=core_keyword`，标题用 `scope.core_keyword` |
-| 展开问题子行 | 单 `prompt_id` 响应；`scope.type=prompt`，标题用 `scope.prompt_text` |
-| 有效回答列 | `valid_answer_count` |
-| 目标品牌与竞品列 | `brands[]`；按 `brand_id` 映射稳定列，单元格使用 `value` |
+| 核心词父行 | `result_level=core_keyword` 响应 `items[]`，每行对应一个 `(prompt_type, core_keyword_id)`，标题用 `core_keyword` |
+| 展开问题子行 | `result_level=prompt` 响应 `items[]`，每行对应一个 `prompt_id`，标题用 `prompt_text` |
+| 有效回答列 | 每行的 `valid_answer_count`（核心词行与 Prompt 行各自独立分母） |
+| 目标品牌与竞品列 | 各行 `brands[]`；按 `brand_id` 映射稳定列，单元格使用 `value` |
 | 全品牌综合排名榜 | `GET /competitor-analysis/global-rank-competitiveness` 响应 `items[]`（独立接口，字段同原 `global_rank_competitiveness.items[]`） |
 | 行业平均 | `GET /benchmarks?industry={industry}` |
 
