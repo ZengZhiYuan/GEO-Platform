@@ -21,7 +21,7 @@
 - 业务接口在 `API_AUTH_ENABLED=true` 时必须带 `Authorization: Bearer <token>`；生产环境必须开启鉴权。Provider 回调使用独立 `X-Callback-Token`，不要复用普通 Bearer。
 - 第三方采集：新建 Run 使用 `collection_source=molizhishu` 与 `molizhishu_*` 平台码（见 `GET /platform-endpoints`）；**不得**再传 `collection_source=aidso` 或 `aidso_thinking_enabled_by_platform`（返回 422）。历史 Aidso Run 详情仍可只读展示。
 - `POST /runs` 已前置校验平台 DB 启用状态、adapter 注册与凭证；若返回 HTTP `409` + `40908`，前端应提示运维检查 `/api/geo-monitoring/ready` 的 `platform_runtime` 或关闭不可采集平台。
-- `/projects/{project_id}/competitor-analysis` 不再返回 `trends` 字段；竞品趋势图统一调用 `/projects/{project_id}/trends`，并传 `brand_id`（多竞品对比可用 `brand_ids=1&brand_ids=2`）。
+- `/competitor-analysis` 只返回当前核心词或单问题的单项横向指标，不返回 `trends`；竞品趋势图统一调用 `/projects/{project_id}/trends`，并传 `brand_id`（多竞品对比可用 `brand_ids=1&brand_ids=2`）。
 - `GET /projects/{project_id}/trends` 支持两种平台范围：默认 `platform_scope=per_platform`（可按单个 `platform_code` 过滤，或分平台分别请求画多条线）；`platform_scope=overall` 由后端按分子/分母加权聚合平台为一条整体趋势序列。全选平台不传 `platform_codes`；部分平台多选可传 `platform_scope=overall&platform_codes=...`；`platform_code` 与 `platform_codes` 互斥。多品牌趋势对比用 `brand_ids` 一次返回多条品牌线；`brand_id` 与 `brand_ids` 互斥。
 - 排名相关展示：`average_rank` 展示名应使用“被提及时平均排名”；综合榜优先展示 `rank_score`（排名竞争力）、`rank_coverage_rate`（排名覆盖率）和 `comprehensive_rank`（综合排名）。综合排名趋势使用 `/trends?metric_code=brand_comprehensive_rank&platform_scope=overall&brand_id=...`，不能带平台过滤。
 - AI 生成提供无 `project_id` 的全局路径 `/ai/*:generate`，**创建向导中途 AI 生成应优先使用该路径**，无需先 `POST /projects`；项目域路径 `/projects/{project_id}/ai/*:generate` 保留供已创建项目的编辑配置场景。
@@ -65,7 +65,7 @@
 | 项目管理 | `GET /projects/overview` | `/platform-endpoints`、`/monitor-setup`、`/pause`、`/resume`、`/delete-check`、`DELETE /projects/{project_id}` |
 | 创建监测项目向导 | `PUT /project-drafts/current` 或 `POST /projects` 后 `PUT /monitor-setup` | `/platform-endpoints`、`/prompt-types`、`/prompt-library`、`/ai/*:generate`、`/projects:setup` |
 | 数据大盘 | `GET /projects/{project_id}/dashboard/overview` | `/trends`、`/reports`、`/runs` |
-| 竞品分析 | `GET /projects/{project_id}/competitor-analysis` | `/benchmarks`、`/trends`、`/provider-brand-rankings`、`/trends?metric_code=brand_comprehensive_rank` |
+| 竞品分析 | `GET /competitor-analysis?projectId=...&prompt_ids=...&metric=...` | `/benchmarks`、`/trends`、`/provider-brand-rankings`、`/trends?metric_code=brand_comprehensive_rank` |
 | AI 对话记录 | `GET /projects/{project_id}/conversation-questions` | `/conversation-questions/{prompt_id}/answers`、`/evaluation-tags`、`/export` |
 | 信源引用分析 | `GET /projects/{project_id}/source-analysis` | `/source-types`、`/source-analysis/export`、`/source-analysis/type-trends`、`/runs/{run_id}/source-urls`、`/trends?metric_code=citation_rate` |
 
@@ -336,7 +336,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 | 原型动作 | 接口顺序 |
 | --- | --- |
-| 点击“查看更多竞品分析” | 跳转竞品分析页，调用 `GET /projects/{project_id}/competitor-analysis` |
+| 点击“查看更多竞品分析” | 跳转竞品分析页，按选中核心词调用 `GET /competitor-analysis?projectId=...&prompt_ids=...&metric=...` |
 | 点击某个竞品查看提及趋势 | 在竞品分析页使用该行 `brand_id` 调 `/trends?metric_code=brand_mention_rate&brand_id={brand_id}` |
 | 点击某个竞品查看综合排名趋势 | 调 `/trends?metric_code=brand_comprehensive_rank&platform_scope=overall&brand_id={brand_id}`；可选 `platform_code` 查单平台、`platform_codes` 查多平台组合，不传为整体 |
 
@@ -386,35 +386,34 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 调用顺序：
 
-1. `GET /projects/{project_id}/competitor-analysis`
+1. 核心词汇总行调用 `GET /competitor-analysis?projectId={project_id}&prompt_ids=...&metric={metric}`，`prompt_ids` 传该核心词下全部问题 ID。
 2. `GET /benchmarks?industry={project.industry}`，用于行业平均和市场地位参照。
-3. 如页面展示历史趋势，使用 `competitor-analysis.boards` 中的 `brand_id` 继续调用 `/trends`。
-4. 如页面展示全品牌综合排名榜，调用独立接口 `GET /projects/{project_id}/competitor-analysis/global-rank-competitiveness`，并携带当前 `run_id` / `platform_codes` / `start_at` / `end_at` 与 `page` / `page_size` 翻页；不再从概览响应读取，也不向概览接口传 `global_rank_page` / `global_rank_page_size`。
+3. 展开核心词时，对每个问题分别调用相同接口，每次只传一个 `prompt_id`。
+4. 如页面展示历史趋势，使用 `competitor-analysis.brands[]` 中的 `brand_id` 继续调用 `/trends`。
+5. 如页面展示全品牌综合排名榜，调用独立接口 `GET /projects/{project_id}/competitor-analysis/global-rank-competitiveness`，并携带当前 `run_id` / `platform_codes` / `start_at` / `end_at` 与 `page` / `page_size` 翻页。
 
 ### 7.2 平台、时间、范围筛选
 
 | 原型动作 | 接口顺序 |
 | --- | --- |
-| 平台端筛选 | `GET /competitor-analysis?platform_codes=...` |
-| 时间范围筛选 | `GET /competitor-analysis?start_at=...&end_at=...` |
-| Top5 / 全部切换 | `GET /competitor-analysis?brand_scope=top5|all`；当前后端仅校验并回显该参数，榜单裁剪由前端按展示需要处理 |
+| 平台端筛选 | 保留 `projectId`、`prompt_ids`、`metric`，追加 `platform_codes=...` |
+| 时间范围筛选 | 保留必传参数，追加 `start_at=...&end_at=...` |
+| 指标 Tab | `metric=mention_rate|top1_rate|top3_rate|top10_rate|comprehensive_rank` |
 | 全品牌综合排名翻页 | `GET /competitor-analysis/global-rank-competitiveness?page={page}&page_size={page_size}`，同时带上当前 `run_id` / 平台/时间筛选 |
-| 刷新 | 保留筛选条件重新请求 `competitor-analysis`；如有趋势图，也重新请求 `/trends` |
+| 刷新 | 保留 `projectId`、问题、指标、平台和时间条件重新请求；如有趋势图，也重新请求 `/trends` |
 
-### 7.3 KPI 与榜单
+### 7.3 横向表现表格
 
 | 原型模块 | 数据来源 |
 | --- | --- |
-| 目标品牌 KPI | `competitor-analysis.kpis` |
-| 目标品牌信息 | `competitor-analysis.target_brand` |
-| 提及率榜 | `competitor-analysis.boards.mention_rate[]` |
-| 平均排名榜 | `competitor-analysis.boards.average_rank[]` |
-| 排名竞争力榜 | `competitor-analysis.boards.rank_competitiveness[]` |
-| 提及次数榜 | `competitor-analysis.boards.mention_count[]` |
+| 核心词父行 | 多 `prompt_ids` 响应；`scope.type=core_keyword`，标题用 `scope.core_keyword` |
+| 展开问题子行 | 单 `prompt_id` 响应；`scope.type=prompt`，标题用 `scope.prompt_text` |
+| 有效回答列 | `valid_answer_count` |
+| 目标品牌与竞品列 | `brands[]`；按 `brand_id` 映射稳定列，单元格使用 `value` |
 | 全品牌综合排名榜 | `GET /competitor-analysis/global-rank-competitiveness` 响应 `items[]`（独立接口，字段同原 `global_rank_competitiveness.items[]`） |
 | 行业平均 | `GET /benchmarks?industry={industry}` |
 
-榜单行中的 `is_target=true` 用于高亮目标品牌。`average_rank` 展示名使用“被提及时平均排名”；`rank_score` 展示为“排名竞争力”，`rank_coverage_rate` 展示为“排名覆盖率”，`rank_observation_count` 展示为“排名观测数”。配置榜仅包含目标品牌与当前项目竞品；模力指数 Run 的 `comprehensive_rank` 来自全局品牌池，不会因配置榜过滤而重新编号。未配置到项目的未知品牌请在全品牌综合排名榜（`GET /competitor-analysis/global-rank-competitiveness` 响应 `items[]`）或 §7.6 provider 排名榜中查看。
+`brands[].brand_type=target` 用于高亮目标品牌。比率值为四位 decimal 字符串，综合排名为整数，无有效分母时为 `null`。跨响应匹配品牌列必须使用 `brand_id`，不得依赖数组下标。配置表只展示目标品牌与当前项目竞品；未配置品牌在全品牌综合排名榜或 §7.6 provider 排名榜查看。
 
 ### 7.4 趋势图
 

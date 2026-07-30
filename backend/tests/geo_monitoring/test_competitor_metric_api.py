@@ -14,6 +14,7 @@ from app.geo_monitoring.models import (
     AnswerBrandResult,
     AnswerProviderBrandRanking,
     Brand,
+    CoreKeyword,
     MonitorProject,
     MonitorRun,
     Prompt,
@@ -94,11 +95,25 @@ def _seed_competitor_metric_case(session_factory) -> dict[str, Any]:
         )
         db.add(prompt_set)
         db.flush()
+        core_keyword = CoreKeyword(
+            project_id=project.id,
+            keyword="测试核心词",
+        )
+        db.add(core_keyword)
+        db.flush()
         prompt1 = Prompt(
-            prompt_set_id=prompt_set.id, prompt_code="q1", prompt_text="问题一"
+            prompt_set_id=prompt_set.id,
+            prompt_code="q1",
+            prompt_text="问题一",
+            prompt_type="category_recommendation",
+            core_keyword_id=core_keyword.id,
         )
         prompt2 = Prompt(
-            prompt_set_id=prompt_set.id, prompt_code="q2", prompt_text="问题二"
+            prompt_set_id=prompt_set.id,
+            prompt_code="q2",
+            prompt_text="问题二",
+            prompt_type="category_recommendation",
+            core_keyword_id=core_keyword.id,
         )
         db.add_all([prompt1, prompt2])
         db.flush()
@@ -209,6 +224,7 @@ def _seed_competitor_metric_case(session_factory) -> dict[str, Any]:
             "run_id": run.id,
             "prompt1_id": prompt1.id,
             "prompt2_id": prompt2.id,
+            "core_keyword_id": core_keyword.id,
             "target_brand_id": target.id,
             "competitor_brand_id": competitor.id,
         }
@@ -335,12 +351,43 @@ def test_metric_service_zero_answers_returns_all_brands_with_null(
             platform_codes=["not-configured-platform"],
             metric="mention_rate",
         )
+    assert data["scope"] == {
+        "type": "core_keyword",
+        "prompt_type": "category_recommendation",
+        "prompt_type_label": "品类推荐",
+        "core_keyword_id": seeded["core_keyword_id"],
+        "core_keyword": "测试核心词",
+    }
     assert data["valid_answer_count"] == 0
     assert [row["brand_type"] for row in data["brands"]] == [
         "target",
         "competitor",
     ]
     assert all(row["value"] is None for row in data["brands"])
+
+
+def test_metric_service_without_run_rejects_prompt_from_inactive_set(
+    session_factory,
+):
+    seeded = _seed_competitor_metric_case(session_factory)
+    with session_factory() as db:
+        prompt = db.get(Prompt, seeded["prompt1_id"])
+        prompt_set = db.get(PromptSet, prompt.prompt_set_id)
+        prompt_set.status = "archived"
+        db.commit()
+
+    with session_factory() as db, pytest.raises(BusinessException) as exc_info:
+        competitor_analysis_service.get_competitor_metric_comparison(
+            db,
+            seeded["project_id"],
+            run_id=None,
+            run_ids=(),
+            prompt_ids=(seeded["prompt1_id"],),
+            platform_codes=None,
+            metric="mention_rate",
+        )
+
+    assert exc_info.value.code == 40400
 
 
 def test_metric_service_excludes_brand_directed_answers(session_factory):
@@ -427,7 +474,14 @@ def test_competitor_metric_api_returns_only_requested_metric(
     ).json()
 
     assert body["code"] == 0
-    assert set(body["data"]) == {"valid_answer_count", "brands"}
+    assert set(body["data"]) == {"scope", "valid_answer_count", "brands"}
+    assert body["data"]["scope"] == {
+        "type": "core_keyword",
+        "prompt_type": "category_recommendation",
+        "prompt_type_label": "品类推荐",
+        "core_keyword_id": seeded["core_keyword_id"],
+        "core_keyword": "测试核心词",
+    }
     assert set(body["data"]["brands"][0]) == {
         "brand_id",
         "brand_name",
@@ -435,6 +489,109 @@ def test_competitor_metric_api_returns_only_requested_metric(
         "value",
     }
     assert "metric" not in body["data"]
+
+
+def test_competitor_metric_api_identifies_single_prompt_scope(
+    client,
+    session_factory,
+):
+    seeded = _seed_competitor_metric_case(session_factory)
+    body = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={
+            "projectId": seeded["project_id"],
+            "prompt_ids": [seeded["prompt1_id"]],
+            "metric": "mention_rate",
+        },
+    ).json()
+
+    assert body["code"] == 0
+    assert body["data"]["scope"] == {
+        "type": "prompt",
+        "prompt_type": "category_recommendation",
+        "prompt_type_label": "品类推荐",
+        "core_keyword_id": seeded["core_keyword_id"],
+        "core_keyword": "测试核心词",
+        "prompt_id": seeded["prompt1_id"],
+        "prompt_text": "问题一",
+    }
+
+
+def test_competitor_metric_api_single_prompt_allows_no_core_keyword(
+    client,
+    session_factory,
+):
+    seeded = _seed_competitor_metric_case(session_factory)
+    with session_factory() as db:
+        prompt = db.get(Prompt, seeded["prompt1_id"])
+        prompt.core_keyword_id = None
+        db.commit()
+
+    body = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={
+            "projectId": seeded["project_id"],
+            "prompt_ids": [seeded["prompt1_id"]],
+            "metric": "mention_rate",
+        },
+    ).json()
+
+    assert body["code"] == 0
+    assert body["data"]["scope"]["type"] == "prompt"
+    assert body["data"]["scope"]["core_keyword_id"] is None
+    assert body["data"]["scope"]["core_keyword"] is None
+
+
+def test_competitor_metric_api_rejects_prompts_from_different_core_keywords(
+    client,
+    session_factory,
+):
+    seeded = _seed_competitor_metric_case(session_factory)
+    with session_factory() as db:
+        other_keyword = CoreKeyword(
+            project_id=seeded["project_id"],
+            keyword="其他核心词",
+        )
+        db.add(other_keyword)
+        db.flush()
+        prompt2 = db.get(Prompt, seeded["prompt2_id"])
+        prompt2.core_keyword_id = other_keyword.id
+        db.commit()
+
+    body = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={
+            "projectId": seeded["project_id"],
+            "prompt_ids": [seeded["prompt1_id"], seeded["prompt2_id"]],
+            "metric": "mention_rate",
+        },
+    ).json()
+
+    assert body["code"] == 422
+    assert body["message"] == "多个 prompt_ids 必须属于同一核心词和同一意图"
+
+
+def test_competitor_metric_api_rejects_prompts_from_different_intents(
+    client,
+    session_factory,
+):
+    seeded = _seed_competitor_metric_case(session_factory)
+    with session_factory() as db:
+        prompt2 = db.get(Prompt, seeded["prompt2_id"])
+        prompt2.prompt_type = "competitor_comparison"
+        db.commit()
+
+    body = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={
+            "projectId": seeded["project_id"],
+            "prompt_ids": [seeded["prompt1_id"], seeded["prompt2_id"]],
+            "metric": "mention_rate",
+        },
+    ).json()
+
+    assert body["code"] == 422
+    assert body["message"] == "多个 prompt_ids 必须属于同一核心词和同一意图"
 
 
 def test_competitor_metric_api_rejects_foreign_prompt(
