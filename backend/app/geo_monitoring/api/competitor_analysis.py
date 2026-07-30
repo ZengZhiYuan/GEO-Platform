@@ -14,7 +14,9 @@ from app.core.exceptions import BusinessException
 from app.core.response import success
 from app.geo_monitoring.schemas import (
     CompetitorAnalysisMetric,
-    CompetitorMetricOut,
+    CompetitorMetricCoreKeywordOut,
+    CompetitorMetricPromptOut,
+    CompetitorMetricResultLevel,
 )
 from app.geo_monitoring.services import competitor_analysis as competitor_analysis_service
 from app.geo_monitoring.services.analysis_scope import resolve_metric_scope
@@ -40,6 +42,7 @@ def get_competitor_analysis(
         description="问题 ID，可重复 query；多个问题合并回答后重算",
     ),
     metric: CompetitorAnalysisMetric = Query(...),
+    result_level: CompetitorMetricResultLevel = Query(...),
     platform_codes: list[str] | None = Query(None),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
@@ -60,8 +63,14 @@ def get_competitor_analysis(
         prompt_ids=tuple(sorted(set(prompt_ids))),
         platform_codes=platform_codes,
         metric=metric.value,
+        result_level=result_level.value,
     )
-    payload = CompetitorMetricOut.model_validate(data).model_dump(mode="json")
+    response_model = (
+        CompetitorMetricCoreKeywordOut
+        if result_level is CompetitorMetricResultLevel.CORE_KEYWORD
+        else CompetitorMetricPromptOut
+    )
+    payload = response_model.model_validate(data).model_dump(mode="json")
     return success(payload)
 
 

@@ -4033,64 +4033,83 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/runs/101/source-urls" \
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `projectId` | integer | 是 | 项目 ID，`ge=1` |
-| `prompt_ids` | integer[] | 是 | 至少一个，可重复 query；一个 ID 计算单问题，多个 ID 合并回答后重新计算核心词汇总 |
+| `prompt_ids` | integer[] | 是 | 至少一个，可重复 query；后端去重并升序归一化；只处理实际传入的 Prompt，不按核心词反查补齐 |
 | `metric` | string | 是 | `mention_rate`、`top1_rate`、`top3_rate`、`top10_rate`、`comprehensive_rank` |
+| `result_level` | string | 是 | `core_keyword` 或 `prompt`；决定响应是核心词聚合层级还是 Prompt 明细层级 |
 | `platform_codes` | string[] | 否 | 平台编码，可重复 query；多个平台取并集 |
 | `start_at` / `end_at` | datetime | 否 | ISO8601 时间范围；不传取最新单 Run，传任一边界按项目本地自然日选择每日最新可用 Run |
 
 **Prompt 与响应层级：**
 
-- 一个去重后的 `prompt_id`：返回 `scope.type=prompt`，指标只基于该问题计算。
-- 多个去重后的 `prompt_ids`：必须属于同一核心词和同一意图，否则返回 `422`；响应为 `scope.type=core_keyword`。
-- 多问题先合并原始有效回答，再重新计算分子、分母和综合排名；不平均单问题比率，也不合并或平均既有综合排名。
-- 每个 Prompt 必须未软删除、属于当前项目；存在锚点 Run 时必须属于该 Run 的 PromptSet，无命中 Run 时必须属于项目当前 active PromptSet。任一不匹配返回 `40400`。
+- `result_level=core_keyword`：可跨意图、跨核心词；按 `(prompt_type, core_keyword_id)` 分组，每组合并组内实际传入 Prompt 的原始回答后重新计算（**不平均比率、不合并或平均既有综合排名**），返回一个聚合行。每个 Prompt 必须未软删除、属于当前项目；存在锚点 Run 时必须属于该 Run 的 PromptSet，无命中 Run 时必须属于项目当前 active PromptSet。任一不匹配返回 `40400`。
+- `result_level=prompt`：所有 Prompt 必须属于同一 `prompt_type + core_keyword_id`，否则返回 `422`；按 `prompt_id` 分组，每个 Prompt 一个明细行，独立计算自己的 `valid_answer_count` 与 `brands[]`。
+- 接口只处理实际传入（去重后）的 `prompt_ids`，不按核心词反查、补齐或自动加入其他 Prompt；不在同一次请求中同时计算核心词父行和 Prompt 子行。响应回显 `result_level`，不回显 `metric`、`prompt_ids`、`run_id` 或 `data_scope`。
 
 **成功响应：**
 
-核心词汇总：
+`result_level=core_keyword`（核心词聚合行）：
 
 ```json
 {
   "code": 0,
   "message": "success",
   "data": {
-    "scope": {
-      "type": "core_keyword",
-      "prompt_type": "category_recommendation",
-      "prompt_type_label": "品类推荐",
-      "core_keyword_id": 12,
-      "core_keyword": "杭州夜游推荐"
-    },
-    "valid_answer_count": 96,
-    "brands": [
+    "result_level": "core_keyword",
+    "items": [
       {
-        "brand_id": 1,
-        "brand_name": "宋城千古情",
-        "brand_type": "target",
-        "value": "0.6800"
-      },
-      {
-        "brand_id": 2,
-        "brand_name": "西湖",
-        "brand_type": "competitor",
-        "value": "0.8200"
+        "prompt_type": "category_recommendation",
+        "prompt_type_label": "品类推荐",
+        "core_keyword_id": 12,
+        "core_keyword": "杭州夜游推荐",
+        "valid_answer_count": 96,
+        "brands": [
+          {
+            "brand_id": 1,
+            "brand_name": "宋城千古情",
+            "brand_type": "target",
+            "value": "0.6800"
+          },
+          {
+            "brand_id": 2,
+            "brand_name": "西湖",
+            "brand_type": "competitor",
+            "value": "0.8200"
+          }
+        ]
       }
     ]
   }
 }
 ```
 
-单问题响应的外层相同，`scope` 改为：
+`result_level=prompt`（顶层共同分类 + Prompt 明细行）：
 
 ```json
 {
-  "type": "prompt",
-  "prompt_type": "category_recommendation",
-  "prompt_type_label": "品类推荐",
-  "core_keyword_id": 12,
-  "core_keyword": "杭州夜游推荐",
-  "prompt_id": 101,
-  "prompt_text": "杭州有哪些值得推荐的夜游项目？"
+  "code": 0,
+  "message": "success",
+  "data": {
+    "result_level": "prompt",
+    "prompt_type": "category_recommendation",
+    "prompt_type_label": "品类推荐",
+    "core_keyword_id": 12,
+    "core_keyword": "杭州夜游推荐",
+    "items": [
+      {
+        "prompt_id": 101,
+        "prompt_text": "杭州有哪些值得推荐的夜游项目？",
+        "valid_answer_count": 48,
+        "brands": [
+          {
+            "brand_id": 1,
+            "brand_name": "宋城千古情",
+            "brand_type": "target",
+            "value": "0.7500"
+          }
+        ]
+      }
+    ]
+  }
 }
 ```
 
@@ -4098,11 +4117,16 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/runs/101/source-urls" \
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `scope` | object | 本次结果所属核心词或单问题，使用 `type` 判别 |
-| `valid_answer_count` | integer | 当前 Run、问题、平台和自然样本范围内的有效回答数 |
-| `brands` | array | 目标品牌和配置竞品的选定指标值 |
+| `result_level` | string | 本次响应层级，`core_keyword` 或 `prompt`，作为两种结构的判别字段 |
+| `prompt_type` | string | `result_level=prompt` 时顶层返回的共同意图编码；`core_keyword` 时位于各 `items[]` 内 |
+| `prompt_type_label` | string | 意图中文名称，位置同 `prompt_type` |
+| `core_keyword_id` | integer | `result_level=prompt` 时顶层共同核心词 ID；`core_keyword` 时位于各 `items[]` 内 |
+| `core_keyword` | string | 核心词文本，位置同 `core_keyword_id` |
+| `items` | array | 当前层级的表格行；`core_keyword` 时每项为一个核心词聚合行，`prompt` 时每项为一个 Prompt 明细行 |
 
-`scope` 公共字段为 `type`、`prompt_type`、`prompt_type_label`、`core_keyword_id`、`core_keyword`。`type=prompt` 时额外包含 `prompt_id`、`prompt_text`；Prompt 未绑定有效核心词时 `core_keyword_id`、`core_keyword` 为 `null`。`type=core_keyword` 时核心词字段必定非空。
+`items[]`（核心词聚合行）字段：`prompt_type`、`prompt_type_label`、`core_keyword_id`、`core_keyword`、`valid_answer_count`、`brands`。
+`items[]`（Prompt 明细行）字段：`prompt_id`、`prompt_text`、`valid_answer_count`、`brands`。
+每个 `items[]` 行的 `valid_answer_count` 与 `brands[]` 独立计算，各自独立分母。
 
 `brands[]` 字段：
 
@@ -4111,15 +4135,16 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/runs/101/source-urls" \
 | `brand_id` | integer | 品牌 ID；前端跨行匹配品牌列必须使用该字段，不依赖数组下标 |
 | `brand_name` | string | 品牌名称 |
 | `brand_type` | string | `target` 或 `competitor` |
-| `value` | string/integer/null | 比率为四位 decimal 字符串；综合排名为整数；无有效分母时为 `null` |
+| `value` | string/integer/null | 比率为四位 decimal 字符串（无分母 `null`、分子零 `"0.0000"`）；综合排名为整数 |
 
-目标品牌固定在首行，随后按当前配置顺序返回 active、未删除的竞品；未提及品牌仍保留。接口不回显 `metric`、`prompt_ids`、`run_id` 或 `data_scope`。
+目标品牌固定在首行，随后按当前配置顺序返回 active、未删除的竞品；未提及品牌仍保留。
 
 **计算口径：**
 
 - 有效回答范围为 scope 选中的 Run ∩ `prompt_ids` ∩ `platform_codes`（如传入）∩ 成功任务 ∩ 非空答案 ∩ 未软删除记录 ∩ `contains_brand=false`。
-- 提及率和 Top1/Top3/Top10 的分母均为 `valid_answer_count`；有分母但分子为 0 时返回 `"0.0000"`。
+- 提及率和 Top1/Top3/Top10 的分母均为各 `items[]` 行的 `valid_answer_count`；有分母但分子为 0 时返回 `"0.0000"`。
 - 模力指数综合排名沿用全 Provider 品牌池，官方采集沿用目标品牌和配置竞品池；仅输出目标品牌与配置竞品名次。
+- 核心词聚合行合并该组实际传入 Prompt 的原始回答后重新计算分子、分母和综合排名，**不平均单问题比率，也不合并或平均既有综合排名**；明细行基于单问题回答池重算。
 
 **调用示例：**
 
@@ -4129,10 +4154,11 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/competitor-analysis" \
   --data-urlencode "prompt_ids=101" \
   --data-urlencode "prompt_ids=102" \
   --data-urlencode "metric=mention_rate" \
+  --data-urlencode "result_level=core_keyword" \
   --data-urlencode "platform_codes=qwen"
 ```
 
-**错误码：** 项目、目标品牌或 Prompt 不存在/不属于当前数据范围为 `40400`；缺少必传参数、非法指标、跨核心词/意图传入多个 Prompt、`start_at > end_at` 为 `422`；项目未启用为 `40001`。
+**错误码：** 项目、目标品牌或 Prompt 不存在/不属于当前数据范围为 `40400`；缺少必传参数（含 `result_level`）、非法 `metric`、非法 `result_level`、Prompt 缺有效意图或核心词、`result_level=prompt` 跨核心词/意图、`start_at > end_at` 为 `422`；项目未启用为 `40001`。
 
 ---
 
