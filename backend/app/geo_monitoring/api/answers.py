@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.response import paginate, success
-from app.geo_monitoring.schemas import AnswerDetailRead, AnswerRead
+from app.geo_monitoring.schemas import AnswerRead
 from app.geo_monitoring.services import answers as answer_service
 
 router = APIRouter()
@@ -24,6 +24,18 @@ def list_run_answers(
     )
     data = [AnswerRead.model_validate(item).model_dump(mode="json") for item in items]
     return paginate(data, total=total, page=page, page_size=page_size)
+
+
+@router.get("/answers", summary="批量获取答案详情")
+# 按多个 ID 批量获取答案详情（含引用与品牌识别）
+def list_answers_by_ids(
+    answer_ids: list[int] = Query(..., min_length=1),
+    db: Session = Depends(get_db),
+) -> dict:
+    items = answer_service.list_answer_details(db, answer_ids)
+    return success(
+        {"items": [item.model_dump(mode="json") for item in items]}
+    )
 
 
 @router.get("/answers/{answer_id}", summary="获取答案详情")

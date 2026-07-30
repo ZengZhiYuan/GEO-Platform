@@ -584,3 +584,219 @@ def test_export_source_analysis_fetches_all_pages(monkeypatch):
         "c.example.com",
     ]
     assert calls == [1, 2]
+
+
+def _seed_two_answers(session_factory):
+    with session_factory() as db:
+        project = MonitorProject(project_name="批量详情", status="active")
+        db.add(project)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="集",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="batch-q1",
+            prompt_text="批量详情问题",
+            prompt_type="brand_recommendation",
+        )
+        db.add(prompt)
+        db.flush()
+        for code in ("qwen", "deepseek"):
+            db.add(
+                AIPlatform(
+                    platform_code=code,
+                    platform_name=code,
+                    model_name=f"{code}-model",
+                    enabled=True,
+                )
+            )
+        run = MonitorRun(
+            run_no="RUN-BATCH-DETAIL",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen", "deepseek"],
+            status="completed",
+            total_tasks=2,
+            expected_query_count=2,
+        )
+        db.add(run)
+        db.flush()
+        ids = []
+        for idx, (platform_code, text) in enumerate(
+            (("qwen", "回答甲"), ("deepseek", "回答乙")), start=1
+        ):
+            task = QueryTask(
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code=platform_code,
+                idempotency_key=f"batch-detail-task-{idx}",
+                status="success",
+                request_json={"contains_brand": False},
+            )
+            db.add(task)
+            db.flush()
+            answer = Answer(
+                task_id=task.id,
+                platform_code=platform_code,
+                prompt_id=prompt.id,
+                raw_text=text,
+                normalized_text=text,
+            )
+            db.add(answer)
+            db.flush()
+            ids.append(answer.id)
+        db.commit()
+        return ids[0], ids[1]
+
+
+def test_batch_answer_detail_returns_items_in_request_order(client, session_factory):
+    id_a, id_b = _seed_two_answers(session_factory)
+    response = client.get(
+        "/api/geo-monitoring/answers",
+        params=[("answer_ids", id_b), ("answer_ids", id_a)],
+    )
+    body = response.json()
+    assert response.status_code == 200
+    assert body["code"] == 0
+    items = body["data"]["items"]
+    assert [item["id"] for item in items] == [id_b, id_a]
+    assert items[0]["raw_text"] == "回答乙"
+    assert items[0]["prompt_text"] == "批量详情问题"
+    assert items[1]["raw_text"] == "回答甲"
+
+
+def test_batch_answer_detail_dedupes_preserving_first_order(client, session_factory):
+    id_a, id_b = _seed_two_answers(session_factory)
+    response = client.get(
+        "/api/geo-monitoring/answers",
+        params=[
+            ("answer_ids", id_b),
+            ("answer_ids", id_a),
+            ("answer_ids", id_b),
+        ],
+    )
+    items = response.json()["data"]["items"]
+    assert [item["id"] for item in items] == [id_b, id_a]
+
+
+def test_batch_answer_detail_partial_miss_returns_found_only(client, session_factory):
+    id_a, _id_b = _seed_two_answers(session_factory)
+    missing = 9_999_999
+    response = client.get(
+        "/api/geo-monitoring/answers",
+        params=[("answer_ids", missing), ("answer_ids", id_a)],
+    )
+    body = response.json()
+    assert response.status_code == 200
+    assert body["code"] == 0
+    items = body["data"]["items"]
+    assert [item["id"] for item in items] == [id_a]
+
+
+def test_batch_answer_detail_all_missing_returns_40400(client, session_factory):
+    response = client.get(
+        "/api/geo-monitoring/answers",
+        params=[("answer_ids", 9_999_998), ("answer_ids", 9_999_999)],
+    )
+    body = response.json()
+    assert body["code"] == 40400
+    assert "答案不存在" in body["message"]
+
+
+def test_batch_answer_detail_missing_param_returns_422(client):
+    response = client.get("/api/geo-monitoring/answers")
+    body = response.json()
+    assert body["code"] == 422
+    assert "参数校验失败" in body["message"]
+
+
+def test_batch_answer_detail_skips_soft_deleted_answer(client, session_factory):
+    id_a, id_b = _seed_two_answers(session_factory)
+    with session_factory() as db:
+        answer_a = db.get(Answer, id_a)
+        assert answer_a is not None
+        answer_a.is_deleted = True
+        db.commit()
+
+    response = client.get(
+        "/api/geo-monitoring/answers",
+        params=[("answer_ids", id_a), ("answer_ids", id_b)],
+    )
+    body = response.json()
+    assert body["code"] == 0
+    items = body["data"]["items"]
+    assert [item["id"] for item in items] == [id_b]
+
+
+def test_batch_answer_detail_skips_answer_when_prompt_missing(
+    client, session_factory
+):
+    id_a, id_b = _seed_two_answers(session_factory)
+    with session_factory() as db:
+        answer_a = db.get(Answer, id_a)
+        assert answer_a is not None
+        # 换到一个不存在的 prompt，模拟问题被删除后的脏引用
+        answer_a.prompt_id = 9_999_999
+        db.commit()
+
+    response = client.get(
+        "/api/geo-monitoring/answers",
+        params=[("answer_ids", id_a), ("answer_ids", id_b)],
+    )
+    body = response.json()
+    assert body["code"] == 0
+    items = body["data"]["items"]
+    assert [item["id"] for item in items] == [id_b]
+
+
+def test_batch_answer_detail_all_prompt_unusable_returns_40400(
+    client, session_factory
+):
+    id_a, id_b = _seed_two_answers(session_factory)
+    with session_factory() as db:
+        answer_a = db.get(Answer, id_a)
+        answer_b = db.get(Answer, id_b)
+        assert answer_a is not None and answer_b is not None
+        prompt = db.get(Prompt, answer_a.prompt_id)
+        assert prompt is not None
+        prompt.is_deleted = True
+        db.commit()
+
+    response = client.get(
+        "/api/geo-monitoring/answers",
+        params=[("answer_ids", id_a), ("answer_ids", id_b)],
+    )
+    body = response.json()
+    assert body["code"] == 40400
+    assert "答案不存在" in body["message"]
+
+
+def test_batch_answer_detail_includes_citations(client, session_factory):
+    id_a, id_b = _seed_two_answers(session_factory)
+    with session_factory() as db:
+        db.add(
+            AnswerCitation(
+                answer_id=id_a,
+                citation_no=1,
+                title="引用甲",
+                url="https://a.example.com",
+                domain="a.example.com",
+            )
+        )
+        db.commit()
+
+    response = client.get(
+        "/api/geo-monitoring/answers",
+        params=[("answer_ids", id_a), ("answer_ids", id_b)],
+    )
+    items = response.json()["data"]["items"]
+    assert len(items[0]["citations"]) == 1
+    assert items[0]["citations"][0]["title"] == "引用甲"
+    assert items[1]["citations"] == []
