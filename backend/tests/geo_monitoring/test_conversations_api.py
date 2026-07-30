@@ -28,7 +28,10 @@ from app.geo_monitoring.models import (
 )
 from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
 from tests.geo_monitoring.agents.test_graph import FakeLLMClient
-from app.geo_monitoring.services.metadata import resolve_display_source_type
+from app.geo_monitoring.services.metadata import (
+    resolve_display_source_type,
+    resolve_prompt_type_label,
+)
 
 
 def _seed_multi_prompt_run(
@@ -905,6 +908,25 @@ def test_conversation_question_answers_detail(client, conversation_run):
     qwen_item = next(
         item for item in data["items"] if item["platform_code"] == "qwen"
     )
+    for item in data["items"]:
+        assert item["prompt_type_label"] == resolve_prompt_type_label(
+            item["prompt_type"]
+        )
+    assert qwen_item["prompt_type"] == "brand_recommendation"
+    assert qwen_item["prompt_type_label"] == "品牌推荐"
+
+    # 另一意图 code 也走同一序列化路径（对齐详情侧栏中文意图）
+    explore_resp = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/"
+        f"{conversation_run['prompt_b_id']}/answers",
+        params={"run_id": conversation_run["run_id"]},
+    )
+    assert explore_resp.status_code == 200
+    explore_data = explore_resp.json()["data"]
+    assert explore_data["items"]
+    assert explore_data["items"][0]["prompt_type"] == "category_explore"
+    assert explore_data["items"][0]["prompt_type_label"] == "品类探索"
+
     assert qwen_item["citations"]
     assert qwen_item["citations"][0]["title"] == "官方介绍"
     # is_citation 默认为 True（历史 fixture 不显式指定时回填值）
