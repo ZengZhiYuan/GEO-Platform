@@ -334,7 +334,7 @@ Content-Type: application/json
 GET /api/geo-monitoring/reports/{report_id}/download
 ```
 
-`POST /runs/{run_id}/reports` 只创建报告记录并投递到 `report` 队列，返回的报告通常为 `pending`；调用方应轮询 `GET /api/geo-monitoring/reports/{report_id}` 或 `GET /api/geo-monitoring/runs/{run_id}/reports`，等待 `status=completed` 后再下载。`pdf` 响应类型为 `application/pdf`，`md` 和 `html` 使用 UTF-8 文本响应。报告文件写入 `REPORT_STORAGE_DIR`；容器部署时写入持久卷 `geo_platform_reports_data`。
+`POST /runs/{run_id}/reports` 只创建 `report_type=single_run` 报告记录并投递到 `report` 队列，返回的报告通常为 `pending`；调用方应轮询 `GET /api/geo-monitoring/reports/{report_id}` 或 `GET /api/geo-monitoring/runs/{run_id}/reports`，等待 `status=completed`（表示 OSS 业务确认成功）。所有新报告统一 **OSS-only**：渲染后经 OSS 登录 / 上传 / 业务确认三步上链，`geo_report` 只保存 `oss_id`，不保存 URL、token、上传批次 ID 或凭证，也不再写入 `REPORT_STORAGE_DIR` 本地文件（历史本地报告仍保留原下载能力）。
 
 预览结构化 HTML 报告（无需落盘，复用同一份 `ReportDocument`，返回 `text/html; charset=utf-8`，可用浏览器直接打开）：
 
@@ -344,13 +344,29 @@ GET /api/geo-monitoring/runs/{run_id}/reports/preview
 
 > **报告渲染说明：** `md` / `html` / `pdf` 三种格式共用同一份结构化 `ReportDocument`。`html` 导出与 `preview` 接口输出同一份结构化 HTML；`pdf` 默认经 Chromium/Playwright 将该 HTML 打印为 PDF，Chromium 不可用时按 `REPORT_PDF_ENABLE_FALLBACK` 回退 ReportLab 结构化 PDF。PDF 引擎由 `REPORT_PDF_ENGINE`（`chromium` 默认 / `reportlab`）、`REPORT_CHROMIUM_EXECUTABLE_PATH`、`REPORT_PDF_RENDER_TIMEOUT_MS` 控制，预览接口由 `REPORT_PREVIEW_ENABLED` 开关。HTML 模板不引用外部 CDN / 远程字体 / 远程 JS，动态文本全部 HTML 转义。Chromium 使用 Playwright 同步 API，必须由 `worker-report` 消费 `report` 队列执行；**报告 worker 线程数建议保持 1**（`REPORT_WORKER_THREADS=1`），需要更高吞吐请增加进程数而非线程数。
 
+### 周期报告与报告中心
+
+系统固定注册四个全局周期任务（不写入 `geo_monitor_schedule`，时区 `Asia/Shanghai`）：周报每周一 02:00、月报每月 1 日 03:00、季报每季度首月 1 日 04:00、年报每年 1 月 1 日 05:00。每个 Cron 只计算上一个自然周期（左闭右开）并投递 **周期批次 Actor**；批次 Actor 扫描 `status=active` 且未软删除的项目，按页面 `daily_latest` scope 检查周期数据，无数据时记录 `skipped/no_data` 不建档，有数据时幂等建档（唯一键 `project_id+report_type+period_start+period_end+format`）并投递 **单报告 Actor** 渲染 PDF 并走 OSS-only 上链。周期报告 `run_id=NULL`、`format=pdf`、确定性指标按选中 Run 集合重算（与 dashboard 同口径），不可加总洞察取 anchor Run。
+
+项目报告中心（分页、租户隔离、周期相交筛选）：
+
+```http
+GET /api/geo-monitoring/projects/{project_id}/reports?report_type=weekly&status=completed&start_at=...&end_at=...&page=1&page_size=20
+```
+
+传入 `start_at` / `end_at` 任一时间边界时只返回周期报告，并按 `period_end > start_at 且 period_start < end_at` 相交筛选。报告项新增 `run_id`（可空）、`report_type`、`period_start`、`period_end`、`oss_id`、`relative_storage_path`（可空）字段。
+
+> **下载边界：** 历史本地报告（有 `relative_storage_path`）继续可下载；新 OSS-only 报告本期不实现 OSS 下载，调用 `GET /reports/{report_id}/download` 返回业务错误 `40922`「OSS 报告下载暂未支持」，不返回 500 或伪造文件。删除与过期清理只软删除数据库记录，不删除 OSS 对象。
+
+> **OSS 配置与 fail-fast：** 所有新报告依赖 OSS，配置项见 `.env.example`（`OSS_BASE_URL`、`OSS_CLIENT_ID`、`OSS_LOGIN_ENCRYPTED_BODY`、`OSS_LOGIN_ENCRYPT_KEY` 成对生成；连接 / 读取超时与 token 安全窗口）。token 按 `expire_in` 在 worker 进程内缓存并预留安全窗口，401 自动刷新；网络 / 5xx 最多重试 3 次，其它 4xx 与业务 `code != 200` 不重试。生产 `APP_ENV=prod` 缺失上述必填 OSS 配置时启动 **fail-fast**。日志不记录登录体、token、Authorization 或完整外部响应。
+
 ## 后端部署、发布与回滚
 
 `docker-compose.yml` 只编排后端 API、Dramatiq worker 和 APScheduler scheduler，不启动 PostgreSQL、Redis、Nacos。生产建议将 Dramatiq worker 拆分为 `worker-collection`、`worker-analysis`、`worker-report`、`worker-analytics-cache` 四个服务；如部署文件尚未拆分，可继续使用 all-in-one `worker` 服务临时过渡（analytics cache 仍建议单独进程）。所有后端服务启用 Docker `init: true`，由容器 init 进程回收 Playwright/Chromium 等短生命周期子进程，避免业务进程承担 PID 1 reaper 职责。连接信息从根目录 `.env` 读取；现有 `REDIS_URL` 仅服务 Dramatiq / 凭证池，analytics 预热使用独立的 `ANALYTICS_CACHE_REDIS_*`。
 
 **Playwright 本地基础镜像：** 无 Registry 环境必须先在实际 Docker 构建节点准备 `geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1`。该低频基础镜像固化 Playwright、Chromium Headless Shell、系统 Chromium 依赖、中文字体、`gosu` 和 `appuser`；日常业务构建不再访问 Playwright CDN。Jenkins 构建前会检查该镜像，缺失时明确失败，不自动下载或回退。首次构建、仓库外备份、恢复和升级步骤见 [Playwright 本地基础镜像运维手册](./docs/Playwright本地基础镜像运维手册.md)。
 
-**发布前：** 备份数据库和报告目录；确认 `.env` 中 `APP_ENV=prod`、`DRAMATIQ_BROKER=redis`、Agent LLM 与需启用的平台开关已显式配置（未启用的官方平台保持 `*_ENABLED=false`；Nacos 不可用时设 `NACOS_ENABLED=false` 使用本地 `.env` 兜底）。
+**发布前：** 备份数据库和报告目录；确认 `.env` 中 `APP_ENV=prod`、`DRAMATIQ_BROKER=redis`、Agent LLM 与需启用的平台开关已显式配置（未启用的官方平台保持 `*_ENABLED=false`；Nacos 不可用时设 `NACOS_ENABLED=false` 使用本地 `.env` 兜底）。生产还必须显式配置 OSS 报告存储凭证（`OSS_BASE_URL`、`OSS_CLIENT_ID`、`OSS_LOGIN_ENCRYPTED_BODY`、`OSS_LOGIN_ENCRYPT_KEY`），否则新报告（手工与周期）无法上链，应用启动 fail-fast。
 
 **发布顺序（固定）：** 构建镜像 → 暂停 worker/scheduler → 执行迁移 → 启动拆分 worker/scheduler，最后切换 API。
 

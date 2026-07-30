@@ -1,0 +1,146 @@
+"""geo_report 新增字段、约束与默认值测试。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+import pytest
+from sqlalchemy.exc import IntegrityError
+
+from app.geo_monitoring.reports.storage import GeoReport
+
+
+def test_geo_report_has_period_and_oss_fields(db):
+    report = GeoReport(
+        project_id=1,
+        run_id=None,  # 周期报告 run_id 可空
+        status="pending",
+        format="pdf",
+        file_name="report-weekly.pdf",
+        relative_storage_path=None,  # OSS-only 无本地路径
+        report_type="weekly",
+        period_start=datetime(2026, 7, 20, 0, 0, 0),
+        period_end=datetime(2026, 7, 27, 0, 0, 0),
+    )
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    assert report.report_type == "weekly"
+    assert report.run_id is None
+    assert report.relative_storage_path is None
+    assert report.oss_id is None
+    assert report.period_start == datetime(2026, 7, 20, 0, 0, 0)
+    assert report.period_end == datetime(2026, 7, 27, 0, 0, 0)
+
+
+def test_single_run_report_type_default(db):
+    report = GeoReport(
+        project_id=1,
+        run_id=1,
+        format="md",
+        file_name="r.md",
+        relative_storage_path="1/1/1.md",
+    )
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    assert report.report_type == "single_run"
+
+
+def test_periodic_unique_constraint_blocks_duplicate(db):
+    bounds = dict(
+        period_start=datetime(2026, 7, 20, 0, 0, 0),
+        period_end=datetime(2026, 7, 27, 0, 0, 0),
+    )
+    db.add(
+        GeoReport(
+            project_id=1,
+            run_id=None,
+            format="pdf",
+            file_name="a.pdf",
+            report_type="weekly",
+            **bounds,
+        )
+    )
+    db.commit()
+    db.add(
+        GeoReport(
+            project_id=1,
+            run_id=None,
+            format="pdf",
+            file_name="b.pdf",
+            report_type="weekly",
+            **bounds,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db.commit()
+
+
+def test_single_run_rows_not_blocked_by_period_unique(db):
+    # single_run 周期字段为 NULL，不受周期唯一约束限制，可重复
+    db.add(
+        GeoReport(
+            project_id=1,
+            run_id=1,
+            format="md",
+            file_name="a.md",
+            relative_storage_path="1/1/1.md",
+        )
+    )
+    db.add(
+        GeoReport(
+            project_id=1,
+            run_id=2,
+            format="md",
+            file_name="b.md",
+            relative_storage_path="1/2/2.md",
+        )
+    )
+    db.commit()  # 不应抛 IntegrityError
+
+
+def test_single_run_requires_run_id(db):
+    # single_run 必须有 run_id、周期字段为空
+    db.add(
+        GeoReport(
+            project_id=1,
+            run_id=None,
+            format="md",
+            file_name="bad.md",
+            report_type="single_run",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db.commit()
+    db.rollback()
+
+
+def test_periodic_requires_run_id_null_and_period_and_pdf(db):
+    bounds = dict(
+        period_start=datetime(2026, 7, 20, 0, 0, 0),
+        period_end=datetime(2026, 7, 27, 0, 0, 0),
+    )
+    # 周期报告 + format=md 非法
+    db.add(
+        GeoReport(
+            project_id=1, run_id=None, format="md", file_name="x.md",
+            report_type="weekly", **bounds,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db.commit()
+    db.rollback()
+
+
+def test_periodic_requires_non_null_period(db):
+    # 周期报告缺 period 非法
+    db.add(
+        GeoReport(
+            project_id=1, run_id=None, format="pdf", file_name="y.pdf",
+            report_type="weekly", period_start=None, period_end=None,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db.commit()
+    db.rollback()

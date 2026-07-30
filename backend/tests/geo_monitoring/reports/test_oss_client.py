@@ -1,0 +1,267 @@
+"""OSS 客户端测试：登录/缓存/401/重试/上传/确认/脱敏。"""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from app.geo_monitoring.reports.oss_client import (
+    OSSClient,
+    OSSRetryExhausted,
+    OSSUnrecoverableError,
+)
+
+
+def _client(transport, *, token_safety_window=60, clock=None):
+    return OSSClient(
+        base_url="https://oss.example.test",
+        client_id="cid",
+        encrypted_body="ENC_BODY",
+        encrypt_key="ENC_KEY",
+        connect_timeout=1,
+        read_timeout=1,
+        token_safety_window=token_safety_window,
+        purpose_code="geo-document",
+        http_client=httpx.Client(transport=transport),
+        sleep=lambda *_a, **_k: None,
+        time_monotonic=clock or (lambda: 0.0),
+    )
+
+
+def _login_resp(token="tok", expire_in=3600, code=200, status=200):
+    return httpx.Response(
+        status,
+        json={
+            "code": code,
+            "msg": "ok",
+            "data": {"access_token": token, "expire_in": expire_in},
+        },
+    )
+
+
+def _upload_resp(oss_id="OSS-1", code=200, status=200):
+    return httpx.Response(
+        status, json={"code": code, "msg": "ok", "data": {"ossId": oss_id}}
+    )
+
+
+def test_login_caches_token_within_expiry():
+    calls = {"login": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/auth/login":
+            calls["login"] += 1
+            return _login_resp()
+        if request.url.path == "/resource/oss/v2/business/upload":
+            return _upload_resp("OSS-1")
+        raise AssertionError(request.url.path)
+
+    c = _client(httpx.MockTransport(handler))
+    assert c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf") == "OSS-1"
+    assert c.upload(file_name="b.pdf", content=b"y", content_type="application/pdf") == "OSS-1"
+    assert calls["login"] == 1
+
+
+def test_token_expiry_relogs_in():
+    calls = {"login": 0}
+    clock = {"t": 0.0}
+
+    def now():
+        return clock["t"]
+
+    def handler(request):
+        if request.url.path == "/auth/login":
+            calls["login"] += 1
+            return _login_resp(expire_in=100)
+        if request.url.path == "/resource/oss/v2/business/upload":
+            return _upload_resp("OSS-1")
+        raise AssertionError
+
+    c = _client(httpx.MockTransport(handler), token_safety_window=0, clock=now)
+    c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf")
+    clock["t"] = 200.0  # 超过 expire_in
+    c.upload(file_name="b.pdf", content=b"y", content_type="application/pdf")
+    assert calls["login"] == 2
+
+
+def test_401_refreshes_token_and_retries_once():
+    def handler(request):
+        auth = request.headers.get("Authorization")
+        if request.url.path == "/auth/login":
+            return _login_resp(token="tok2")
+        if request.url.path == "/resource/oss/v2/business/upload":
+            if auth == "Bearer tok":  # 旧 token → 401
+                return httpx.Response(401, text="unauth")
+            assert auth == "Bearer tok2"
+            return _upload_resp("OSS-9")
+        raise AssertionError
+
+    c = _client(httpx.MockTransport(handler))
+    assert c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf") == "OSS-9"
+
+
+def test_401_twice_is_unrecoverable():
+    logins = {"n": 0}
+
+    def handler(request):
+        if request.url.path == "/auth/login":
+            logins["n"] += 1
+            return _login_resp(token=f"tok{logins['n']}")
+        if request.url.path == "/resource/oss/v2/business/upload":
+            return httpx.Response(401, text="unauth")  # 始终 401
+        raise AssertionError
+
+    c = _client(httpx.MockTransport(handler))
+    with pytest.raises(OSSUnrecoverableError):
+        c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf")
+
+
+def test_5xx_retries_three_times_then_success():
+    tries = {"n": 0}
+
+    def handler(request):
+        if request.url.path == "/auth/login":
+            return _login_resp()
+        tries["n"] += 1
+        if tries["n"] < 3:
+            return httpx.Response(503, text="busy")
+        return _upload_resp("OSS-7")
+
+    c = _client(httpx.MockTransport(handler))
+    assert c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf") == "OSS-7"
+    assert tries["n"] == 3
+
+
+def test_5xx_exhausts_into_retry_exhausted():
+    def handler(request):
+        if request.url.path == "/auth/login":
+            return _login_resp()
+        return httpx.Response(500, text="down")
+
+    c = _client(httpx.MockTransport(handler))
+    with pytest.raises(OSSRetryExhausted):
+        c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf")
+
+
+def test_network_error_exhausts_into_retry_exhausted():
+    def handler(request):
+        if request.url.path == "/auth/login":
+            return _login_resp()
+        raise httpx.ConnectError("boom")
+
+    c = _client(httpx.MockTransport(handler))
+    with pytest.raises(OSSRetryExhausted):
+        c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf")
+
+
+def test_4xx_not_retried():
+    tries = {"n": 0}
+
+    def handler(request):
+        if request.url.path == "/auth/login":
+            return _login_resp()
+        tries["n"] += 1
+        return httpx.Response(403, text="forbidden")
+
+    c = _client(httpx.MockTransport(handler))
+    with pytest.raises(OSSUnrecoverableError):
+        c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf")
+    assert tries["n"] == 1
+
+
+def test_business_code_not_200_is_unrecoverable():
+    def handler(request):
+        if request.url.path == "/auth/login":
+            return _login_resp()
+        return httpx.Response(200, json={"code": 6487, "msg": "bad"})
+
+    c = _client(httpx.MockTransport(handler))
+    with pytest.raises(OSSUnrecoverableError):
+        c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf")
+
+
+def test_upload_requires_ossid():
+    def handler(request):
+        if request.url.path == "/auth/login":
+            return _login_resp()
+        return httpx.Response(200, json={"code": 200, "data": {"ossId": ""}})
+
+    c = _client(httpx.MockTransport(handler))
+    with pytest.raises(OSSUnrecoverableError):
+        c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf")
+
+
+def test_login_requires_access_token():
+    def handler(request):
+        if request.url.path == "/auth/login":
+            return httpx.Response(200, json={"code": 200, "data": {"access_token": "", "expire_in": 60}})
+        raise AssertionError
+
+    c = _client(httpx.MockTransport(handler))
+    with pytest.raises(OSSUnrecoverableError):
+        c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf")
+
+
+def test_upload_multipart_and_headers():
+    seen = {}
+
+    def handler(request):
+        if request.url.path == "/auth/login":
+            return _login_resp()
+        if request.url.path == "/resource/oss/v2/business/upload":
+            assert request.url.params["purposeCode"] == "geo-document"
+            assert request.headers["clientid"] == "cid"
+            assert request.headers["Authorization"] == "Bearer tok"
+            assert request.headers["Content-Type"].startswith("multipart/form-data")
+            seen["content"] = request.content
+            return _upload_resp("OSS-1")
+        raise AssertionError
+
+    c = _client(httpx.MockTransport(handler))
+    assert c.upload(file_name="a.pdf", content=b"PDFBYTES", content_type="application/pdf") == "OSS-1"
+    assert b"PDFBYTES" in seen["content"]
+    assert b'a.pdf' in seen["content"]
+
+
+def test_confirm_body_fields():
+    seen = {}
+
+    def handler(request):
+        if request.url.path == "/auth/login":
+            return _login_resp()
+        if request.url.path == "/resource/oss/v2/business/confirm":
+            seen["body"] = json.loads(request.content)
+            seen["auth"] = request.headers.get("Authorization")
+            return httpx.Response(200, json={"code": 200, "data": ""})
+        raise AssertionError
+
+    c = _client(httpx.MockTransport(handler))
+    c.confirm(biz_id="123", oss_id="OSS-1")
+    assert seen["body"] == {
+        "bizId": "123",
+        "bizService": "geoService",
+        "bizType": "geo-document",
+        "fieldCode": "oss_id",
+        "ossIds": ["OSS-1"],
+        "purposeCode": "geo-document",
+    }
+    assert seen["auth"] == "Bearer tok"
+
+
+def test_no_credentials_in_logs(caplog):
+    def handler(request):
+        if request.url.path == "/auth/login":
+            return _login_resp(token="SECRET-TOKEN")
+        return httpx.Response(403, text="nope")
+
+    c = _client(httpx.MockTransport(handler))
+    caplog.set_level("DEBUG")
+    with pytest.raises(OSSUnrecoverableError):
+        c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf")
+    text = caplog.text
+    assert "SECRET-TOKEN" not in text
+    assert "ENC_BODY" not in text
+    assert "ENC_KEY" not in text
+    assert "Bearer " not in text
