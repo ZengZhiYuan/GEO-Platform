@@ -68,6 +68,107 @@ def test_filter_by_report_type_and_status(client, session_factory, project_id, a
     assert len(items) == 1 and items[0]["status"] == "pending"
 
 
+def test_filter_by_keyword_fuzzy_matches_file_name(
+    client, session_factory, project_id, analyzed_run
+):
+    with session_factory() as db:
+        _insert_report(
+            db,
+            project_id=project_id,
+            run_id=None,
+            report_id=201,
+            fmt="pdf",
+            status="completed",
+            report_type="weekly",
+            period_start=WEEKLY_START,
+            period_end=WEEKLY_END,
+            oss_id="OSS-W",
+        )
+        weekly = db.get(GeoReport, 201)
+        weekly.file_name = "宋城千古情 2026 年第 30 周综合监测分析报告"
+        _insert_report(
+            db,
+            project_id=project_id,
+            run_id=None,
+            report_id=202,
+            fmt="pdf",
+            status="completed",
+            report_type="monthly",
+            period_start=MONTHLY_START,
+            period_end=MONTHLY_END,
+        )
+        monthly = db.get(GeoReport, 202)
+        monthly.file_name = "宋城千古情 2026 年 7 月综合监测分析报告"
+        db.commit()
+
+    resp = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/reports",
+        params={"keyword": "第 30 周"},
+    )
+    body = resp.json()
+    assert body["code"] == 0
+    items = body["data"]["items"]
+    assert len(items) == 1
+    assert items[0]["report_type"] == "weekly"
+    assert "第 30 周" in items[0]["file_name"]
+
+    resp = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/reports",
+        params={"keyword": "千古情"},
+    )
+    assert resp.json()["data"]["total"] == 2
+
+
+def test_filter_by_keyword_treats_percent_and_underscore_literally(
+    client, session_factory, project_id, analyzed_run
+):
+    with session_factory() as db:
+        _insert_report(
+            db,
+            project_id=project_id,
+            run_id=None,
+            report_id=301,
+            fmt="pdf",
+            status="completed",
+            report_type="weekly",
+            period_start=WEEKLY_START,
+            period_end=WEEKLY_END,
+        )
+        literal = db.get(GeoReport, 301)
+        literal.file_name = "品牌A_测试%报告"
+        _insert_report(
+            db,
+            project_id=project_id,
+            run_id=None,
+            report_id=302,
+            fmt="pdf",
+            status="completed",
+            report_type="monthly",
+            period_start=MONTHLY_START,
+            period_end=MONTHLY_END,
+        )
+        # 不含字面 A_ / 测试%，但会被未转义的 LIKE 通配符误命中
+        wildcard_bait = db.get(GeoReport, 302)
+        wildcard_bait.file_name = "品牌ABC任意报告"
+        db.commit()
+
+    # 未转义时 "%A_%" 会匹配 "ABC"；转义后只应命中含字面 "A_" 的标题
+    resp = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/reports",
+        params={"keyword": "A_"},
+    )
+    items = resp.json()["data"]["items"]
+    assert [item["id"] for item in items] == [301]
+
+    # 未转义时 "%测试%%" 过宽；转义后要求字面百分号
+    resp = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/reports",
+        params={"keyword": "测试%"},
+    )
+    items = resp.json()["data"]["items"]
+    assert [item["id"] for item in items] == [301]
+
+
 def test_time_filter_returns_only_periodic_with_overlap(client, session_factory, project_id, analyzed_run):
     _seed_reports(session_factory, project_id, analyzed_run["run_id"])
     # 时间边界 → 只返回周期报告；single_run 不参与

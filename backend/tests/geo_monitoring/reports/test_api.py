@@ -306,3 +306,235 @@ def test_generate_report_actor(session_factory, analyzed_run, tmp_path, monkeypa
         assert row.checksum
         assert row.completed_at is not None
         assert row.relative_storage_path is None  # OSS-only 不写本地
+
+
+def _put_run_in_period(session_factory, run_id, when):
+    from app.geo_monitoring.models import MonitorRun
+
+    with session_factory() as db:
+        db.get(MonitorRun, run_id).completed_at = when
+        db.commit()
+
+
+def test_manual_periodic_report_api_creates_weekly_report(
+    client, analyzed_run, session_factory, monkeypatch
+):
+    from datetime import datetime
+
+    _put_run_in_period(
+        session_factory, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0)
+    )
+    sent_report_ids: list[int] = []
+    monkeypatch.setattr(report_actor.generate_report_task, "send", sent_report_ids.append)
+
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
+        json={
+            "report_type": "weekly",
+            "period_start": "2026-07-20T00:00:00",
+            "period_end": "2026-07-27T00:00:00",
+            "enqueue": True,
+        },
+    )
+
+    body = resp.json()
+    assert body["code"] == 0
+    assert body["data"]["project_id"] == analyzed_run["project_id"]
+    assert body["data"]["action"] == "created"
+    assert body["data"]["enqueue_failed"] is False
+    report = body["data"]["report"]
+    assert report["run_id"] is None
+    assert report["report_type"] == "weekly"
+    assert report["format"] == "pdf"
+    assert report["status"] == "pending"
+    assert report["period_start"] == "2026-07-20T00:00:00"
+    assert report["period_end"] == "2026-07-27T00:00:00"
+    assert report["relative_storage_path"] is None
+    assert sent_report_ids == [report["id"]]
+
+
+def test_manual_periodic_report_api_rejects_non_natural_week(client, analyzed_run):
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
+        json={
+            "report_type": "weekly",
+            "period_start": "2026-07-21T00:00:00",
+            "period_end": "2026-07-28T00:00:00",
+        },
+    )
+
+    body = resp.json()
+    assert body["code"] == 40060
+    assert "非法自然周期边界" in body["message"]
+
+
+def test_manual_periodic_report_api_can_create_without_enqueue(
+    client, analyzed_run, session_factory, monkeypatch
+):
+    from datetime import datetime
+
+    _put_run_in_period(
+        session_factory, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0)
+    )
+    sent_report_ids: list[int] = []
+    monkeypatch.setattr(report_actor.generate_report_task, "send", sent_report_ids.append)
+
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
+        json={
+            "report_type": "weekly",
+            "period_start": "2026-07-20T00:00:00",
+            "period_end": "2026-07-27T00:00:00",
+            "enqueue": False,
+        },
+    )
+
+    body = resp.json()
+    assert body["code"] == 0
+    assert body["data"]["action"] == "created"
+    assert body["data"]["report"]["status"] == "pending"
+    assert sent_report_ids == []
+
+
+def test_manual_periodic_report_api_returns_no_data_without_report(client, analyzed_run):
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
+        json={
+            "report_type": "weekly",
+            "period_start": "2098-12-29T00:00:00",
+            "period_end": "2099-01-05T00:00:00",
+        },
+    )
+
+    body = resp.json()
+    assert body["code"] == 0
+    assert body["data"]["action"] == "no_data"
+    assert body["data"]["report"] is None
+
+
+def test_manual_periodic_report_api_does_not_render_or_upload_in_request(
+    client, analyzed_run, session_factory, monkeypatch
+):
+    from datetime import datetime
+
+    _put_run_in_period(
+        session_factory, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0)
+    )
+    sent_report_ids: list[int] = []
+
+    def fail_if_rendered(*args, **kwargs):
+        raise AssertionError("periodic report API must not render PDF synchronously")
+
+    monkeypatch.setattr(report_actor.generate_report_task, "send", sent_report_ids.append)
+    monkeypatch.setattr(
+        "app.geo_monitoring.reports.pdf_renderer.render_pdf_from_html",
+        fail_if_rendered,
+    )
+
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
+        json={
+            "report_type": "weekly",
+            "period_start": "2026-07-20T00:00:00",
+            "period_end": "2026-07-27T00:00:00",
+        },
+    )
+
+    body = resp.json()
+    assert body["code"] == 0
+    assert body["data"]["report"]["status"] == "pending"
+    assert sent_report_ids == [body["data"]["report"]["id"]]
+
+
+def test_manual_periodic_report_api_rejects_invalid_report_type(client, analyzed_run):
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
+        json={
+            "report_type": "daily",
+            "period_start": "2026-07-20T00:00:00",
+            "period_end": "2026-07-27T00:00:00",
+        },
+    )
+
+    body = resp.json()
+    assert body["code"] == 40060
+    assert "非法周期类型" in body["message"]
+
+
+def test_manual_periodic_report_api_hides_enqueue_exception_details(
+    client, analyzed_run, session_factory, monkeypatch
+):
+    from datetime import datetime
+
+    _put_run_in_period(
+        session_factory, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0)
+    )
+
+    def boom(_report_id):
+        raise RuntimeError("redis://internal-host:6379 connection refused secret=abc")
+
+    monkeypatch.setattr(report_actor.generate_report_task, "send", boom)
+
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
+        json={
+            "report_type": "weekly",
+            "period_start": "2026-07-20T00:00:00",
+            "period_end": "2026-07-27T00:00:00",
+        },
+    )
+
+    body = resp.json()
+    assert body["code"] == 0
+    assert body["data"]["action"] == "created"
+    assert body["data"]["enqueue_failed"] is True
+    assert body["data"]["error_message"] == "周期报告入队失败"
+    assert "redis://" not in (body["data"]["error_message"] or "")
+    assert "secret=" not in (body["data"]["error_message"] or "")
+    assert body["data"]["report"]["status"] == "failed"
+    assert body["data"]["report"]["error_message"] == "周期报告入队失败"
+
+
+def test_manual_periodic_report_api_returns_completed_without_redispatch(
+    client, analyzed_run, session_factory, monkeypatch
+):
+    from datetime import datetime
+
+    _put_run_in_period(
+        session_factory, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0)
+    )
+    with session_factory() as db:
+        db.add(
+            GeoReport(
+                project_id=analyzed_run["project_id"],
+                run_id=None,
+                status="completed",
+                format="pdf",
+                file_name="done.pdf",
+                relative_storage_path=None,
+                report_type="weekly",
+                period_start=datetime(2026, 7, 20, 0, 0, 0),
+                period_end=datetime(2026, 7, 27, 0, 0, 0),
+                oss_id="OSS-DONE",
+            )
+        )
+        db.commit()
+
+    sent_report_ids: list[int] = []
+    monkeypatch.setattr(report_actor.generate_report_task, "send", sent_report_ids.append)
+
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
+        json={
+            "report_type": "weekly",
+            "period_start": "2026-07-20T00:00:00",
+            "period_end": "2026-07-27T00:00:00",
+        },
+    )
+
+    body = resp.json()
+    assert body["code"] == 0
+    assert body["data"]["action"] == "completed"
+    assert body["data"]["enqueue_failed"] is False
+    assert body["data"]["report"]["status"] == "completed"
+    assert sent_report_ids == []

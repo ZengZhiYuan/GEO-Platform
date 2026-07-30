@@ -14,6 +14,10 @@ from app.core.database import get_db
 from app.core.exceptions import BusinessException
 from app.core.response import paginate, success
 from app.geo_monitoring.reports.html_renderer import render_structured_html
+from app.geo_monitoring.reports.periodic_service import (
+    PeriodicReportTriggerRequest as PeriodicReportServiceRequest,
+    trigger_periodic_report_for_project,
+)
 from app.geo_monitoring.reports.renderer import build_report_context
 from app.geo_monitoring.reports.storage import (
     GeoReport,
@@ -42,6 +46,13 @@ _CONTENT_TYPES = {
 
 class ReportCreateRequest(BaseModel):
     formats: list[str] = Field(default_factory=lambda: ["md", "html"])
+
+
+class PeriodicReportCreateRequest(BaseModel):
+    report_type: str
+    period_start: datetime
+    period_end: datetime
+    enqueue: bool = True
 
 
 # 将报告 ORM 行序列化为 API 响应字段
@@ -157,8 +168,40 @@ def list_reports_for_run(
     return paginate(data, total=total, page=page, page_size=page_size)
 
 
+@router.post(
+    "/projects/{project_id}/reports/periodic",
+    summary="手动触发项目周期报告生成",
+)
+def create_periodic_report_for_project(
+    payload: PeriodicReportCreateRequest,
+    project_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+) -> dict:
+    ensure_project_tenant_access(db, project_id)
+    result = trigger_periodic_report_for_project(
+        db,
+        project_id,
+        PeriodicReportServiceRequest(
+            report_type=payload.report_type,
+            period_start=payload.period_start,
+            period_end=payload.period_end,
+            enqueue=payload.enqueue,
+        ),
+        dispatch_report=generate_report_task.send,
+    )
+    return success(
+        {
+            "project_id": project_id,
+            "action": result.action,
+            "enqueue_failed": result.enqueue_failed,
+            "error_message": result.error_message,
+            "report": _report_payload(result.report) if result.report is not None else None,
+        }
+    )
+
+
 @router.get("/projects/{project_id}/reports", summary="分页查询项目报告中心")
-# 项目级报告中心：支持 report_type/status/周期相交筛选与租户隔离
+# 项目级报告中心：支持 report_type/status/周期相交/报告名称模糊筛选与租户隔离
 def list_reports_for_project(
     project_id: int = Path(..., ge=1),
     page: int = Query(1, ge=1),
@@ -167,6 +210,7 @@ def list_reports_for_project(
     status: str | None = Query(None),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
+    keyword: str | None = Query(None, max_length=200, description="按报告名称 file_name 模糊搜索"),
     db: Session = Depends(get_db),
 ) -> dict:
     ensure_project_tenant_access(db, project_id)
@@ -179,6 +223,7 @@ def list_reports_for_project(
         status=status,
         start_at=start_at,
         end_at=end_at,
+        keyword=keyword,
     )
     data = [_report_payload(item) for item in items]
     return paginate(data, total=total, page=page, page_size=page_size)
