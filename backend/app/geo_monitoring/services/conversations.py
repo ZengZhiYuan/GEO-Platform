@@ -1675,6 +1675,7 @@ def _serialize_answer_detail(
         "prompt_id": answer.prompt_id,
         "prompt_text": prompt.prompt_text,
         "prompt_type": prompt.prompt_type,
+        "prompt_type_label": resolve_prompt_type_label(prompt.prompt_type),
         "raw_text": answer.raw_text,
         "normalized_text": answer.normalized_text,
         "collected_at": answer.collected_at.isoformat(),

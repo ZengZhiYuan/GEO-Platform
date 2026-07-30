@@ -1536,6 +1536,7 @@ class ConversationAnswerRead(BaseModel):
     prompt_id: int
     prompt_text: str
     prompt_type: str
+    prompt_type_label: str
     raw_text: str
     normalized_text: str | None = None
     collected_at: datetime
