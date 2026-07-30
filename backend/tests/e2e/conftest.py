@@ -177,3 +177,31 @@ def fake_llm(monkeypatch):
     from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
 
     return patch_fake_llm_for_analyze(monkeypatch)
+
+
+class RecordingOSS:
+    """记录上传/确认调用的伪 OSS 客户端（E2E 不连真实 OSS）。"""
+
+    def __init__(self) -> None:
+        self.uploaded: dict[str, bytes] = {}
+        self.confirms: list[tuple[str, str]] = []
+
+    def upload(self, *, file_name, content, content_type):
+        self.uploaded[file_name] = content
+        return f"OSS-E2E-{len(self.uploaded)}"
+
+    def confirm(self, *, biz_id, oss_id):
+        self.confirms.append((biz_id, oss_id))
+
+
+@pytest.fixture
+def fake_oss():
+    """注入伪 OSS 客户端，供 E2E 报告 Actor 走 OSS-only 管线。"""
+    from app.geo_monitoring.reports import oss_client
+
+    instance = RecordingOSS()
+    oss_client.configure_oss_client_factory(lambda: instance)
+    try:
+        yield instance
+    finally:
+        oss_client.reset_oss_client_factory()

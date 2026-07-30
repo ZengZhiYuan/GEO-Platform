@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from datetime import datetime, timezone
 
@@ -34,6 +33,7 @@ def test_monitoring_mvp_mock_end_to_end(
     monkeypatch,
     e2e_project,
     fake_llm,
+    fake_oss,
     tmp_path,
 ):
     monkeypatch.setenv("REPORT_STORAGE_DIR", str(tmp_path))
@@ -105,10 +105,12 @@ def test_monitoring_mvp_mock_end_to_end(
     report_id = reports[0]["id"]
     meta = client.get(f"/api/geo-monitoring/reports/{report_id}").json()["data"]
     assert meta["status"] == "completed"
+    assert meta["oss_id"]  # OSS-only：已上传并确认
+    assert meta["relative_storage_path"] is None
+    # OSS-only 报告下载暂未支持 → 业务错误 40922（不返回 200 或伪造文件）
     download = client.get(f"/api/geo-monitoring/reports/{report_id}/download")
-    assert download.status_code == 200
-    expected_checksum = hashlib.sha256(download.content).hexdigest()
-    assert meta["checksum"] == expected_checksum
+    assert download.json()["code"] == 40922
+    assert meta["checksum"]  # 渲染内容校验值已在上传时落库
 
     with session_factory() as db:
         answer = db.execute(select(Answer).limit(1)).scalar_one()

@@ -29,6 +29,10 @@ from app.geo_monitoring.models import (
     MonitorRun,
     Prompt,
 )
+from app.geo_monitoring.analysis.scopes import (
+    BRAND_METRIC_SCOPE,
+    CALCULATION_VERSION,
+)
 from app.geo_monitoring.services.analysis import MetricSnapshot
 from app.geo_monitoring.services.analysis_scope import (
     resolve_history_scope,
@@ -317,7 +321,16 @@ def _write_platform_metrics(
             if code == platform_code and sentiment == "negative"
         }
         prompt_ids = sorted({row.prompt_id for row in success_rows})
+        total_attempted = len(platform_extractions)
+        # Task 5 平台契约：每条快照 metric_json 必须含版本 + 作用域 + 样本池三计数。
+        # 情感指标按品牌作用域（organic_brand）落库；样本池口径以情感提取为准：
+        # 成功提取数即自然品牌池，未成功（失败/跳过）计入排除池。
         metric_json = {
+            "calculation_version": CALCULATION_VERSION,
+            "metric_scope": BRAND_METRIC_SCOPE,
+            "valid_answer_count": total_attempted,
+            "brand_metric_answer_count": evaluable,
+            "excluded_brand_answer_count": total_attempted - evaluable,
             "evaluable_answer_count": evaluable,
             "positive_answer_count": len(positive_answers),
             "negative_answer_count": len(negative_answers),

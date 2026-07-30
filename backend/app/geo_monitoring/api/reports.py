@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, Path, Query
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
@@ -19,12 +21,14 @@ from app.geo_monitoring.reports.storage import (
     create_run_reports,
     delete_report,
     get_report,
+    list_project_reports,
     list_run_reports,
     read_report_bytes,
 )
 from app.geo_monitoring.reports.template_builder import build_structured_report
 from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.services.runs import get_run
+from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
 from app.worker.actors.report import generate_report_task
 
 router = APIRouter()
@@ -46,6 +50,10 @@ def _report_payload(report: GeoReport) -> dict:
         "id": report.id,
         "project_id": report.project_id,
         "run_id": report.run_id,
+        "report_type": report.report_type,
+        "period_start": report.period_start.isoformat() if report.period_start else None,
+        "period_end": report.period_end.isoformat() if report.period_end else None,
+        "oss_id": report.oss_id,
         "status": report.status,
         "format": report.format,
         "file_name": report.file_name,
@@ -145,6 +153,33 @@ def list_reports_for_run(
     db: Session = Depends(get_db),
 ) -> dict:
     items, total = list_run_reports(db, run_id, page=page, page_size=page_size)
+    data = [_report_payload(item) for item in items]
+    return paginate(data, total=total, page=page, page_size=page_size)
+
+
+@router.get("/projects/{project_id}/reports", summary="分页查询项目报告中心")
+# 项目级报告中心：支持 report_type/status/周期相交筛选与租户隔离
+def list_reports_for_project(
+    project_id: int = Path(..., ge=1),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    report_type: str | None = Query(None),
+    status: str | None = Query(None),
+    start_at: datetime | None = Query(None),
+    end_at: datetime | None = Query(None),
+    db: Session = Depends(get_db),
+) -> dict:
+    ensure_project_tenant_access(db, project_id)
+    items, total = list_project_reports(
+        db,
+        project_id,
+        page=page,
+        page_size=page_size,
+        report_type=report_type,
+        status=status,
+        start_at=start_at,
+        end_at=end_at,
+    )
     data = [_report_payload(item) for item in items]
     return paginate(data, total=total, page=page, page_size=page_size)
 

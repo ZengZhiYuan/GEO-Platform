@@ -10,11 +10,37 @@ from app.geo_monitoring.api import reports as reports_api
 from app.worker.actors import report as report_actor
 
 
+class _RecordingOSS:
+    """记录上传内容与确认调用的伪 OSS 客户端。"""
+
+    def __init__(self):
+        self.uploaded_content: bytes | None = None
+        self.upload_name = None
+        self.confirms = []
+
+    def upload(self, *, file_name, content, content_type):
+        self.uploaded_content = content
+        self.upload_name = file_name
+        return "OSS-REC-1"
+
+    def confirm(self, *, biz_id, oss_id):
+        self.confirms.append((biz_id, oss_id))
+
+
 @pytest.fixture(autouse=True)
 def configure_report_actor(session_factory):
     report_actor.configure_session_factory(session_factory)
     yield
     report_actor.reset_session_factory()
+
+
+@pytest.fixture(autouse=True)
+def configure_oss_factory():
+    from app.geo_monitoring.reports import oss_client
+
+    oss_client.configure_oss_client_factory(lambda: _RecordingOSS())
+    yield
+    oss_client.reset_oss_client_factory()
 
 
 def test_create_report_enqueues_generation_without_rendering_in_api(
@@ -119,14 +145,15 @@ def test_create_pdf_report_returns_pending_and_does_not_touch_chromium(
     assert report["status"] == "pending"
     assert report["format"] == "pdf"
     assert report["file_name"].endswith(".pdf")
-    assert report["relative_storage_path"].endswith(".pdf")
+    # OSS-only：不保存本地相对路径
+    assert report["relative_storage_path"] is None
+    assert report["report_type"] == "single_run"
     assert report["file_size"] is None
     assert report["checksum"] is None
     assert sent_report_ids == [report["id"]]
-    assert not (tmp_path / report["relative_storage_path"]).exists()
 
 
-def test_generate_report_content_pdf_reportlab_produces_downloadable_pdf(
+def test_generate_report_content_pdf_reportlab_produces_valid_pdf_bytes(
     client, session_factory, analyzed_run, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("REPORT_STORAGE_DIR", str(tmp_path))
@@ -135,6 +162,7 @@ def test_generate_report_content_pdf_reportlab_produces_downloadable_pdf(
 
     get_settings.cache_clear()
     storage = ReportStorage(str(tmp_path))
+    fake = _RecordingOSS()
     with session_factory() as db:
         report = GeoReport(
             project_id=analyzed_run["project_id"],
@@ -142,20 +170,22 @@ def test_generate_report_content_pdf_reportlab_produces_downloadable_pdf(
             status="pending",
             format="pdf",
             file_name="report.pdf",
-            relative_storage_path=(
-                f"{analyzed_run['project_id']}/{analyzed_run['run_id']}/8.pdf"
-            ),
+            relative_storage_path=None,
+            report_type="single_run",
         )
         db.add(report)
         db.commit()
         report_id = report.id
 
-        generate_report_content(db, report_id, storage=storage)
+        generate_report_content(db, report_id, storage=storage, oss_client=fake)
 
+    # OSS-only：上传内容是合法 PDF，且已确认
+    assert fake.uploaded_content is not None
+    assert fake.uploaded_content.startswith(b"%PDF")
+    assert fake.confirms == [(str(report_id), "OSS-REC-1")]
+    # 下载入口对 OSS-only 报告返回业务错误 40922（不返回 500 或伪造文件）
     download_resp = client.get(f"/api/geo-monitoring/reports/{report_id}/download")
-    assert download_resp.status_code == 200
-    assert download_resp.headers["content-type"] == "application/pdf"
-    assert download_resp.content.startswith(b"%PDF")
+    assert download_resp.json()["code"] == 40922
 
 def test_download_only_by_report_id_not_user_path(
     client, session_factory, analyzed_run, tmp_path, monkeypatch
@@ -172,9 +202,10 @@ def test_download_only_by_report_id_not_user_path(
     )
     report_id = create_resp.json()["data"]["reports"][0]["id"]
     storage = ReportStorage(str(tmp_path))
+    fake = _RecordingOSS()
 
     with session_factory() as db:
-        generate_report_content(db, report_id, storage=storage)
+        generate_report_content(db, report_id, storage=storage, oss_client=fake)
 
     bad_resp = client.get(
         "/api/geoFrom-monitoring/reports/999999/download",
@@ -183,17 +214,20 @@ def test_download_only_by_report_id_not_user_path(
     if bad_resp.status_code == 200:
         assert bad_resp.json()["code"] != 0
 
+    # OSS-only 报告下载返回业务错误 40922（仅按 report_id 下载，不信任用户路径）
     good = client.get(f"/api/geo-monitoring/reports/{report_id}/download")
-    assert good.status_code == 200
+    assert good.json()["code"] == 40922
 
 
-def test_delete_report_soft_deletes_and_removes_file(session_factory, analyzed_run, tmp_path):
+def test_delete_report_soft_deletes_and_removes_local_file(session_factory, analyzed_run, tmp_path):
+    from app.geo_monitoring.reports.storage import delete_report, write_report_file
+
     storage = ReportStorage(str(tmp_path))
     with session_factory() as db:
         report = GeoReport(
             project_id=analyzed_run["project_id"],
             run_id=analyzed_run["run_id"],
-            status="pending",
+            status="completed",
             format="md",
             file_name="report.md",
             relative_storage_path=f"{analyzed_run['project_id']}/{analyzed_run['run_id']}/5.md",
@@ -201,17 +235,44 @@ def test_delete_report_soft_deletes_and_removes_file(session_factory, analyzed_r
         db.add(report)
         db.commit()
         db.refresh(report)
-        generate_report_content(db, report.id, storage=storage)
+        # 历史本地报告：先写入本地文件，再删除应同时软删除记录并移除本地文件
+        write_report_file(storage, report.relative_storage_path, b"LOCAL")
         relative = report.relative_storage_path
         report_id = report.id
-
-    from app.geo_monitoring.reports.storage import delete_report
 
     with session_factory() as db:
         delete_report(db, report_id, storage=storage)
         row = db.get(GeoReport, report_id)
         assert row.is_deleted is True
         assert not storage.resolve_path(relative).exists()
+
+
+def test_delete_oss_report_only_soft_deletes_without_oss_call(session_factory, analyzed_run, tmp_path):
+    # OSS-only 报告删除：只软删除数据库记录，不调用 OSS 删除（无 relative_storage_path）
+    from app.geo_monitoring.reports.storage import delete_report
+
+    storage = ReportStorage(str(tmp_path))
+    with session_factory() as db:
+        report = GeoReport(
+            project_id=analyzed_run["project_id"],
+            run_id=analyzed_run["run_id"],
+            status="completed",
+            format="pdf",
+            file_name="report.pdf",
+            relative_storage_path=None,
+            report_type="single_run",
+            oss_id="OSS-X",
+        )
+        db.add(report)
+        db.commit()
+        db.refresh(report)
+        report_id = report.id
+
+    with session_factory() as db:
+        delete_report(db, report_id, storage=storage)
+        row = db.get(GeoReport, report_id)
+        assert row.is_deleted is True
+        assert row.oss_id == "OSS-X"  # 元数据保留，未调用 OSS 删除
 
 
 def test_generate_report_actor(session_factory, analyzed_run, tmp_path, monkeypatch):
@@ -227,20 +288,21 @@ def test_generate_report_actor(session_factory, analyzed_run, tmp_path, monkeypa
             status="pending",
             format="html",
             file_name="report.html",
-            relative_storage_path=(
-                f"{analyzed_run['project_id']}/{analyzed_run['run_id']}/9.html"
-            ),
+            relative_storage_path=None,
+            report_type="single_run",
         )
         db.add(report)
         db.commit()
         report_id = report.id
 
+    # autouse configure_oss_factory 注入伪 OSS；Actor 走 OSS-only 管线
     report_actor.generate_report_task(report_id)
 
     with session_factory() as db:
         row = db.get(GeoReport, report_id)
         assert row.status == "completed"
+        assert row.oss_id == "OSS-REC-1"
         assert row.file_size and row.file_size > 0
         assert row.checksum
         assert row.completed_at is not None
-        assert storage.read_bytes(row.relative_storage_path)
+        assert row.relative_storage_path is None  # OSS-only 不写本地

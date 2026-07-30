@@ -1,0 +1,213 @@
+"""周期报告批次 Actor 测试。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+import pytest
+
+from app.geo_monitoring.models import MonitorRun
+from app.geo_monitoring.reports.storage import GeoReport
+from app.worker.actors import report as report_actor
+
+WEEKLY_START = datetime(2026, 7, 20, 0, 0, 0)
+WEEKLY_END = datetime(2026, 7, 27, 0, 0, 0)
+
+
+def _put_run_in_period(db, run_id, when):
+    db.get(MonitorRun, run_id).completed_at = when
+    db.commit()
+
+
+def test_no_data_project_skipped_not_created(db, analyzed_run, monkeypatch):
+    # analyzed_run 的 run.completed_at 为 None → 周期内无可用数据
+    sent = []
+    monkeypatch.setattr(report_actor.generate_report_task, "send", lambda rid: sent.append(rid))
+    result = report_actor.run_periodic_report_batch.fn(
+        "weekly", WEEKLY_START.isoformat(), WEEKLY_END.isoformat()
+    )
+    assert result["created"] == 0
+    assert result["no_data"] >= 1
+    assert sent == []
+
+
+def test_idempotent_create_and_dispatch(db, analyzed_run, monkeypatch):
+    _put_run_in_period(db, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0))
+    sent = []
+    monkeypatch.setattr(report_actor.generate_report_task, "send", lambda rid: sent.append(rid))
+
+    r1 = report_actor.run_periodic_report_batch.fn(
+        "weekly", WEEKLY_START.isoformat(), WEEKLY_END.isoformat()
+    )
+    assert r1["created"] == 1
+    assert len(sent) == 1
+
+    # 第二次：同周期已存在 pending 报告 → 复用并再次投递，不重建
+    r2 = report_actor.run_periodic_report_batch.fn(
+        "weekly", WEEKLY_START.isoformat(), WEEKLY_END.isoformat()
+    )
+    assert r2["created"] == 0
+    assert r2["reused"] == 1
+    assert len(sent) == 2
+
+    # 数据库只有一条该周期的未删除报告
+    rows = _weekly_rows(db, analyzed_run["project_id"])
+    active = [r for r in rows if not r.is_deleted]
+    assert len(active) == 1
+
+
+def test_completed_report_skipped_not_redispatched(db, analyzed_run, monkeypatch):
+    _put_run_in_period(db, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0))
+    # 预置一条同周期已完成报告
+    db.add(
+        GeoReport(
+            project_id=analyzed_run["project_id"],
+            run_id=None,
+            status="completed",
+            format="pdf",
+            file_name="done.pdf",
+            relative_storage_path=None,
+            report_type="weekly",
+            period_start=WEEKLY_START,
+            period_end=WEEKLY_END,
+            oss_id="OSS-DONE",
+        )
+    )
+    db.commit()
+
+    sent = []
+    monkeypatch.setattr(report_actor.generate_report_task, "send", lambda rid: sent.append(rid))
+    result = report_actor.run_periodic_report_batch.fn(
+        "weekly", WEEKLY_START.isoformat(), WEEKLY_END.isoformat()
+    )
+    assert result["created"] == 0
+    assert result["completed"] >= 1
+    assert sent == []
+
+
+def test_generating_report_not_redispatched(db, analyzed_run, monkeypatch):
+    """generating 报告（单报告 Actor 仍在执行）不重复投递，避免并发重复渲染/上传。"""
+    _put_run_in_period(db, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0))
+    db.add(
+        GeoReport(
+            project_id=analyzed_run["project_id"],
+            run_id=None,
+            status="generating",
+            format="pdf",
+            file_name="inprogress.pdf",
+            relative_storage_path=None,
+            report_type="weekly",
+            period_start=WEEKLY_START,
+            period_end=WEEKLY_END,
+        )
+    )
+    db.commit()
+
+    sent = []
+    monkeypatch.setattr(report_actor.generate_report_task, "send", lambda rid: sent.append(rid))
+    result = report_actor.run_periodic_report_batch.fn(
+        "weekly", WEEKLY_START.isoformat(), WEEKLY_END.isoformat()
+    )
+    assert result["created"] == 0
+    assert sent == []  # generating 不重复投递
+
+
+def test_stale_generating_report_is_redispatched(db, analyzed_run, monkeypatch):
+    """超时卡住的 generating 应被周期批次重新投递，避免永久跳过。"""
+    from datetime import timedelta
+
+    from app.core.timezone import now_store
+    from app.geo_monitoring.reports.storage import REPORT_GENERATING_STALE_AFTER
+
+    _put_run_in_period(db, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0))
+    stuck = GeoReport(
+        project_id=analyzed_run["project_id"],
+        run_id=None,
+        status="generating",
+        format="pdf",
+        file_name="stale.pdf",
+        relative_storage_path=None,
+        report_type="weekly",
+        period_start=WEEKLY_START,
+        period_end=WEEKLY_END,
+    )
+    db.add(stuck)
+    db.commit()
+    db.refresh(stuck)
+    stuck.updated_at = now_store() - REPORT_GENERATING_STALE_AFTER - timedelta(seconds=1)
+    db.commit()
+
+    sent = []
+    monkeypatch.setattr(report_actor.generate_report_task, "send", lambda rid: sent.append(rid))
+    result = report_actor.run_periodic_report_batch.fn(
+        "weekly", WEEKLY_START.isoformat(), WEEKLY_END.isoformat()
+    )
+    assert result["created"] == 0
+    assert result["reused"] == 1
+    assert sent == [stuck.id]
+
+
+def test_soft_deleted_report_not_revived(db, analyzed_run, monkeypatch):
+    _put_run_in_period(db, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0))
+    soft = GeoReport(
+        project_id=analyzed_run["project_id"],
+        run_id=None,
+        status="completed",
+        format="pdf",
+        file_name="old.pdf",
+        relative_storage_path=None,
+        report_type="weekly",
+        period_start=WEEKLY_START,
+        period_end=WEEKLY_END,
+        oss_id="OSS-OLD",
+    )
+    soft.is_deleted = True
+    db.add(soft)
+    db.commit()
+
+    sent = []
+    monkeypatch.setattr(report_actor.generate_report_task, "send", lambda rid: sent.append(rid))
+    result = report_actor.run_periodic_report_batch.fn(
+        "weekly", WEEKLY_START.isoformat(), WEEKLY_END.isoformat()
+    )
+    assert result["created"] == 0
+    assert result["deleted"] >= 1
+    assert sent == []
+    # 没有新建未删除的同周期报告（仅原软删除记录）
+    rows = _weekly_rows(db, analyzed_run["project_id"])
+    assert all(r.is_deleted for r in rows)
+
+
+def _weekly_rows(db, project_id):
+    from sqlalchemy import select
+
+    return list(
+        db.execute(
+            select(GeoReport).where(
+                GeoReport.project_id == project_id,
+                GeoReport.report_type == "weekly",
+                GeoReport.period_start == WEEKLY_START,
+                GeoReport.period_end == WEEKLY_END,
+            )
+        ).scalars().all()
+    )
+
+
+def test_invalid_natural_period_rejected(db, analyzed_run, monkeypatch):
+    from app.core.exceptions import BusinessException
+
+    with pytest.raises(BusinessException):
+        report_actor.run_periodic_report_batch.fn(
+            "weekly",
+            datetime(2026, 7, 15, 0, 0, 0).isoformat(),  # 非自然周边界
+            datetime(2026, 7, 27, 0, 0, 0).isoformat(),
+        )
+
+
+def test_invalid_report_type_rejected(db, analyzed_run):
+    from app.core.exceptions import BusinessException
+
+    with pytest.raises(BusinessException):
+        report_actor.run_periodic_report_batch.fn(
+            "daily", WEEKLY_START.isoformat(), WEEKLY_END.isoformat()
+        )

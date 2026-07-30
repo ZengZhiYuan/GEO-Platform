@@ -268,26 +268,36 @@ def _insert_report(
     db,
     *,
     project_id: int,
-    run_id: int,
+    run_id: int | None = None,
     report_id: int | None = None,
     fmt: str = "md",
     status: str = "completed",
     relative_storage_path: str | None = None,
     created_at: datetime | None = None,
     retained: bool = False,
+    report_type: str = "single_run",
+    period_start: datetime | None = None,
+    period_end: datetime | None = None,
+    oss_id: str | None = None,
 ) -> GeoReport:
+    # single_run 默认提供本地路径（历史风格）；周期报告默认无本地路径
+    if relative_storage_path is None and report_type == "single_run":
+        relative_storage_path = f"{project_id}/{run_id}/{report_id or 1}.{fmt}"
     report = GeoReport(
         project_id=project_id,
         run_id=run_id,
         status=status,
         format=fmt,
-        file_name=f"report-{run_id}.{fmt}",
-        relative_storage_path=relative_storage_path
-        or f"{project_id}/{run_id}/{report_id or 1}.{fmt}",
+        file_name=f"report-{run_id or report_type}.{fmt}",
+        relative_storage_path=relative_storage_path,
         file_size=12,
         checksum="abc123",
         completed_at=datetime.now(timezone.utc) if status == "completed" else None,
         created_by=RETAIN_MARKER if retained else None,
+        report_type=report_type,
+        period_start=period_start,
+        period_end=period_end,
+        oss_id=oss_id,
     )
     if report_id is not None:
         report.id = report_id

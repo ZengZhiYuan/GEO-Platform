@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime
 from decimal import Decimal
 from html import escape
 from pathlib import Path
@@ -584,6 +585,346 @@ def _load_comprehensive_rank_by_brand_id(
     return result
 
 
+class PeriodicReportNoData(Exception):
+    """周期范围内无可用分析数据。"""
+
+
+# 加载 Prompt 文本与核心词文本映射，供回答摘录展示使用。
+def _load_prompt_and_keyword_maps(
+    db: Session, *, run_id: int, project_id: int
+) -> tuple[dict[int, str], dict[int, int | None], dict[int, str]]:
+    prompt_rows = list(
+        db.execute(
+            select(Prompt, QueryTask)
+            .join(QueryTask, QueryTask.prompt_id == Prompt.id)
+            .where(
+                QueryTask.run_id == run_id,
+                QueryTask.is_deleted.is_(False),
+                Prompt.is_deleted.is_(False),
+            )
+        )
+        .all()
+    )
+    prompt_map: dict[int, str] = {}
+    prompt_core_keyword_map: dict[int, int | None] = {}
+    for prompt, _task in prompt_rows:
+        prompt_map[prompt.id] = prompt.prompt_text
+        prompt_core_keyword_map[prompt.id] = prompt.core_keyword_id
+    core_keyword_text_map = {
+        row.id: row.keyword
+        for row in db.execute(
+            select(CoreKeyword).where(CoreKeyword.project_id == project_id)
+        ).scalars().all()
+    }
+    return prompt_map, prompt_core_keyword_map, core_keyword_text_map
+
+
+# 将 ORM Answer 列表组装为报告上下文使用的回答结构（含引用、平台名、核心词）。
+def _build_answer_payload(
+    answers,
+    platform_name_map: dict[str, str],
+    prompt_map: dict[int, str],
+    prompt_core_keyword_map: dict[int, int | None],
+    core_keyword_text_map: dict[int, str],
+) -> list[dict[str, Any]]:
+    payload = []
+    for answer in answers:
+        core_keyword_id = prompt_core_keyword_map.get(answer.prompt_id)
+        payload.append(
+            {
+                "platform_code": answer.platform_code,
+                "platform_name": platform_name_map.get(
+                    answer.platform_code,
+                    _display_platform_name(answer.platform_code, None),
+                ),
+                "prompt_id": answer.prompt_id,
+                "prompt_text": prompt_map.get(answer.prompt_id, ""),
+                "core_keyword_id": core_keyword_id,
+                "core_keyword": core_keyword_text_map.get(core_keyword_id, "")
+                if core_keyword_id is not None
+                else "",
+                "raw_text": answer.raw_text,
+                "raw_text_html": html_escape(answer.raw_text),
+                "model_name": answer.model_name,
+                "latency_ms": answer.latency_ms,
+                "collected_at": answer.collected_at.isoformat()
+                if answer.collected_at
+                else None,
+                "citations": [
+                    {
+                        "title": citation.title,
+                        "url": citation.url,
+                        "domain": citation.domain,
+                        "site_name": citation.site_name or "",
+                        "source_type": citation.source_type,
+                    }
+                    for citation in answer.citations
+                    if citation.is_citation
+                ],
+            }
+        )
+    return payload
+
+
+# 跨 Run 聚合 SourceStat：同 domain 引用次数加总后重算占比与排名。
+def _aggregate_source_stats_for_runs(
+    db: Session, run_ids: list[int]
+) -> list[dict[str, Any]]:
+    if not run_ids:
+        return []
+    rows = list(
+        db.execute(
+            select(SourceStat).where(
+                SourceStat.run_id.in_(tuple(run_ids)),
+                SourceStat.is_deleted.is_(False),
+            )
+        ).scalars().all()
+    )
+    bucket: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        key = (row.platform_code, row.domain)
+        b = bucket.setdefault(
+            key,
+            {
+                "platform_code": row.platform_code,
+                "domain": row.domain,
+                "source_name": row.source_name,
+                "site_name": row.source_name or row.domain or "",
+                "source_type": row.source_type,
+                "citation_count": 0,
+                "brand_related_count": 0,
+                "share_rate": Decimal("0"),
+                "rank_no": None,
+            },
+        )
+        b["citation_count"] += int(row.citation_count or 0)
+        b["brand_related_count"] += int(row.brand_related_count or 0)
+    total = sum(b["citation_count"] for b in bucket.values()) or Decimal(1)
+    ordered = sorted(
+        bucket.values(), key=lambda b: (-b["citation_count"], b["domain"])
+    )
+    for index, b in enumerate(ordered, start=1):
+        b["share_rate"] = _decimal(Decimal(b["citation_count"]) / Decimal(total))
+        b["rank_no"] = index
+    return ordered
+
+
+# 按 valid_answer_count 加权计算周期平台数据完整度，无平台返回 "0"。
+def _weighted_completeness(platforms: list[dict[str, Any]]) -> str:
+    total_valid = Decimal(sum(int(p.get("valid_answer_count") or 0) for p in platforms))
+    if total_valid == 0:
+        return "0"
+    weighted = sum(
+        _to_decimal(p["data_completeness_rate"]) * Decimal(int(p.get("valid_answer_count") or 0))
+        for p in platforms
+    )
+    return str(weighted / total_valid)
+
+
+# 按项目与周期构建周期报告上下文：复用 daily_latest scope 与 dashboard 跨 Run 聚合，
+# 不另写选 Run 逻辑；不可加总洞察（answers/agent_insights）取 anchor run。
+def build_periodic_report_context(
+    db: Session, project_id: int, period_start: datetime, period_end: datetime
+) -> dict[str, Any]:
+    from app.geo_monitoring.services.analysis_scope import resolve_metric_scope
+    from app.geo_monitoring.services.dashboard import (
+        _aggregated_platform_analysis_payload,
+        _load_platform_analyses_for_runs,
+    )
+
+    scope = resolve_metric_scope(
+        db,
+        project_id,
+        run_id=None,
+        start_at=period_start,
+        end_at=period_end,
+        end_exclusive=True,  # 周期报告左闭右开 [start, end)
+    )
+    if not scope.run_ids or scope.anchor_run_id is None:
+        raise PeriodicReportNoData(
+            f"project_id={project_id} no eligible runs in period"
+        )
+
+    anchor_base = load_run_context(db, scope.anchor_run_id)
+    project: MonitorProject = anchor_base["project"]
+    anchor_run: MonitorRun = anchor_base["run"]
+    target_brand_id = anchor_base["target_brand_id"]
+    target_brand_name = anchor_base["target_brand_name"]
+
+    platform_name_map = _load_platform_name_map(db)
+    site_name_map = _load_domain_site_name_map(db, scope.anchor_run_id)
+
+    # 确定性指标跨 Run 聚合（与 dashboard build_dashboard_overview 同源同口径）
+    analysis_rows = _load_platform_analyses_for_runs(
+        db, run_ids=list(scope.run_ids), platform_codes=None
+    )
+    rows_by_code: dict[str, list[Any]] = defaultdict(list)
+    for row in analysis_rows:
+        rows_by_code[row.platform_code].append(row)
+
+    platforms: list[dict[str, Any]] = []
+    for code, rows in rows_by_code.items():
+        agg = _aggregated_platform_analysis_payload(
+            rows, anchor_run_id=scope.anchor_run_id, target_brand_id=target_brand_id
+        )
+        if agg is None:
+            continue
+        platforms.append(
+            {
+                "platform_code": code,
+                "platform_name": platform_name_map.get(
+                    code, _display_platform_name(code, None)
+                ),
+                "status": agg.get("status"),
+                "valid_answer_count": agg.get("valid_answer_count") or 0,
+                "data_completeness_rate": _decimal(agg.get("data_completeness_rate")),
+                "brand_mention_rate": _decimal(agg.get("brand_mention_rate")),
+                "brand_first_rate": _decimal(agg.get("brand_top1_mention_rate")),
+                "brand_first_among_mentions_rate": _decimal(
+                    agg.get("brand_first_among_mentions_rate")
+                ),
+                "brand_top1_mention_rate": _decimal(agg.get("brand_top1_mention_rate")),
+                "brand_top3_mention_rate": _decimal(agg.get("brand_top3_mention_rate")),
+                "top_competitors": agg.get("top_competitors") or [],
+                "top_sources": agg.get("top_sources") or [],
+                "prompt_competitiveness_summary": agg.get(
+                    "prompt_competitiveness_summary"
+                )
+                or [],
+                "improvement_json": agg.get("improvement_json") or {},
+                "summary_json": agg.get("summary_json") or {},
+            }
+        )
+
+    sources = _aggregate_source_stats_for_runs(db, list(scope.run_ids))
+    # 不可加总洞察：answers / prompt 映射 / agent_insights 取 anchor run
+    prompt_map, prompt_core_keyword_map, core_keyword_text_map = (
+        _load_prompt_and_keyword_maps(
+            db, run_id=scope.anchor_run_id, project_id=project.id
+        )
+    )
+    answers = _build_answer_payload(
+        anchor_base["answers"], platform_name_map, prompt_map,
+        prompt_core_keyword_map, core_keyword_text_map,
+    )
+    # 补齐 sources 的站点名映射
+    for source in sources:
+        if site_name_map.get(source["domain"]):
+            source["site_name"] = site_name_map[source["domain"]]
+
+    agent_rows = list(
+        db.execute(
+            select(AgentExecution).where(
+                AgentExecution.run_id == scope.anchor_run_id,
+                AgentExecution.is_deleted.is_(False),
+                AgentExecution.status == "success",
+            )
+        ).scalars().all()
+    )
+    agent_insights = [
+        {
+            "platform_code": row.platform_code,
+            "platform_name": platform_name_map.get(
+                row.platform_code, _display_platform_name(row.platform_code, None)
+            ),
+            "agent_code": row.agent_code,
+            "output_json": row.output_json or {},
+            "model_name": row.model_name,
+        }
+        for row in agent_rows
+    ]
+
+    platform_scoreboard = _build_platform_scoreboard(platforms)
+    prompt_scene_cards = _build_prompt_scene_cards(platforms, prompt_map)
+    source_type_distribution = _build_source_type_distribution(sources)
+    top_source_cards = _build_top_source_cards(sources, answers)
+    action_recommendations = _build_recommendations(
+        platforms, prompt_scene_cards, top_source_cards
+    )
+    diagnosis = _build_diagnosis(
+        target_brand_name=target_brand_name,
+        platforms=platforms,
+        scoreboard=platform_scoreboard,
+        prompt_cards=prompt_scene_cards,
+        source_cards=top_source_cards,
+        recommendations=action_recommendations,
+    )
+    pooled_sample_counts = _pooled_brand_metric_counts(platforms)
+
+    context = {
+        "project": {
+            "id": project.id,
+            "name": project.project_name,
+            "industry": project.industry,
+            "report_title": project.report_title or project.project_name,
+            "report_subtitle": project.report_subtitle or "",
+            "official_domain": project.official_domain or "",
+        },
+        "run": {
+            "id": anchor_run.id,
+            "run_no": anchor_run.run_no,
+            "status": anchor_run.status,
+            "analysis_status": anchor_run.analysis_status,
+            "prompt_set_version": scope.prompt_set_version,
+            "valid_answer_count": sum(
+                int(p["valid_answer_count"] or 0) for p in platforms
+            ),
+            "brand_metric_answer_count": pooled_sample_counts[
+                "brand_metric_answer_count"
+            ],
+            "excluded_brand_answer_count": pooled_sample_counts[
+                "excluded_brand_answer_count"
+            ],
+            "data_completeness_rate": _decimal(_weighted_completeness(platforms)),
+            "completed_at": anchor_run.completed_at.isoformat()
+            if anchor_run.completed_at
+            else None,
+            "period_start": period_start.isoformat(),
+            "period_end": period_end.isoformat(),
+            "report_type": "periodic",
+        },
+        "target_brand_name": target_brand_name,
+        "platforms": platforms,
+        "sources": sources,
+        "answers": answers,
+        "agent_insights": agent_insights,
+        "diagnosis": diagnosis,
+        "platform_scoreboard": platform_scoreboard,
+        "prompt_scene_cards": prompt_scene_cards,
+        "source_type_distribution": source_type_distribution,
+        "top_source_cards": top_source_cards,
+        "action_recommendations": action_recommendations,
+    }
+    context["overall_kpi_items"] = compute_overall_kpis(context)
+    context["tier_note"] = tier_explanation()
+    context["appendix_rows"] = build_appendix_rows(answers)
+    context["platform_source_top5_tables"] = build_platform_source_top_tables(sources)
+    # 与单 Run 报告同源：注入配置品牌映射 + anchor Run 综合名次。
+    # 禁止传空 dict——_extract_brand_metrics 对非 None 映射启用过滤，空 dict 会清空排名。
+    competitor_brand_ids = list(anchor_base.get("competitor_brand_ids") or [])
+    brand_id_by_brand_name = {
+        name: bid
+        for bid, name in (anchor_base.get("brand_names") or {}).items()
+        if bid in {target_brand_id, *competitor_brand_ids}
+    }
+    comprehensive_rank_by_brand_id = _load_comprehensive_rank_by_brand_id(
+        db,
+        project_id=project.id,
+        run_id=anchor_run.id,
+        target_brand_id=target_brand_id,
+        competitor_brand_ids=competitor_brand_ids,
+    )
+    context["brand_id_by_brand_name"] = brand_id_by_brand_name
+    context["comprehensive_rank_by_brand_id"] = comprehensive_rank_by_brand_id
+    context["brand_ranking_rows"] = _extract_brand_metrics(
+        platforms,
+        target_brand_name,
+        comprehensive_rank_by_brand_id=comprehensive_rank_by_brand_id,
+        brand_id_by_brand_name=brand_id_by_brand_name,
+    )
+    return context
+
+
 # 聚合运行、平台分析、来源统计与回答数据，构建报告渲染上下文。
 def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
     base = load_run_context(db, run_id)
@@ -629,69 +970,14 @@ def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
         .all()
     )
 
-    # 关联 Prompt 文本以便在报告中展示问题内容
-    prompt_rows = list(
-        db.execute(
-            select(Prompt, QueryTask)
-            .join(QueryTask, QueryTask.prompt_id == Prompt.id)
-            .where(
-                QueryTask.run_id == run_id,
-                QueryTask.is_deleted.is_(False),
-                Prompt.is_deleted.is_(False),
-            )
-        )
-        .all()
+    # 关联 Prompt 文本与核心词映射，组装回答及其引用列表
+    prompt_map, prompt_core_keyword_map, core_keyword_text_map = (
+        _load_prompt_and_keyword_maps(db, run_id=run.id, project_id=project.id)
     )
-    prompt_map: dict[int, str] = {}
-    prompt_core_keyword_map: dict[int, int | None] = {}
-    for prompt, _task in prompt_rows:
-        prompt_map[prompt.id] = prompt.prompt_text
-        prompt_core_keyword_map[prompt.id] = prompt.core_keyword_id
-    # 核心词文本：原始回答摘录按核心词分组并展示
-    core_keyword_text_map: dict[int, str] = {
-        row.id: row.keyword
-        for row in db.execute(
-            select(CoreKeyword).where(CoreKeyword.project_id == project.id)
-        ).scalars().all()
-    }
-
-    answers = []
-    # 组装每条回答及其引用列表
-    for answer in base["answers"]:
-        core_keyword_id = prompt_core_keyword_map.get(answer.prompt_id)
-        answers.append(
-            {
-                "platform_code": answer.platform_code,
-                "platform_name": platform_name_map.get(
-                    answer.platform_code,
-                    _display_platform_name(answer.platform_code, None),
-                ),
-                "prompt_id": answer.prompt_id,
-                "prompt_text": prompt_map.get(answer.prompt_id, ""),
-                "core_keyword_id": core_keyword_id,
-                "core_keyword": core_keyword_text_map.get(core_keyword_id, "")
-                if core_keyword_id is not None
-                else "",
-                "raw_text": answer.raw_text,
-                "raw_text_html": html_escape(answer.raw_text),
-                "model_name": answer.model_name,
-                "latency_ms": answer.latency_ms,
-                "collected_at": answer.collected_at.isoformat()
-                if answer.collected_at
-                else None,
-                "citations": [
-                    {
-                        "title": citation.title,
-                        "url": citation.url,
-                        "domain": citation.domain,
-                        "site_name": citation.site_name or "",
-                        "source_type": citation.source_type,
-                    }
-                    for citation in answer.citations
-                    if citation.is_citation
-                ],
-            }
-        )
+    answers = _build_answer_payload(
+        base["answers"], platform_name_map, prompt_map,
+        prompt_core_keyword_map, core_keyword_text_map,
+    )
 
     platforms = []
     for row in platform_rows:

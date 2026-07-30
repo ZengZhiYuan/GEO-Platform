@@ -66,6 +66,7 @@ def resolve_metric_scope(
     run_id: int | None,
     start_at: datetime | None,
     end_at: datetime | None,
+    end_exclusive: bool = False,
 ) -> AnalysisScope:
     project = require_active_project(db, project_id)
     _ensure_bounds_order(project, start_at, end_at)
@@ -73,7 +74,9 @@ def resolve_metric_scope(
         return _single_run_scope(db, project, run_id, start_at, end_at)
     if start_at is None and end_at is None:
         return _latest_run_scope(db, project)
-    return _daily_latest_scope(db, project, start_at=start_at, end_at=end_at)
+    return _daily_latest_scope(
+        db, project, start_at=start_at, end_at=end_at, end_exclusive=end_exclusive
+    )
 
 
 def resolve_history_scope(
@@ -318,6 +321,7 @@ def _eligible_run_filters(
     normalized_end: datetime | None,
     prompt_set_version: str | None = None,
     collection_source: str | None = None,
+    end_exclusive: bool = False,
 ) -> list:
     conditions = [
         MonitorRun.project_id == project_id,
@@ -328,7 +332,12 @@ def _eligible_run_filters(
     if normalized_start is not None:
         conditions.append(MonitorRun.completed_at >= normalized_start)
     if normalized_end is not None:
-        conditions.append(MonitorRun.completed_at <= normalized_end)
+        # end_exclusive=True 实现 [start, end) 半开边界（周期报告口径）；
+        # 默认 False（<=）保持页面既有闭区间行为不变。
+        if end_exclusive:
+            conditions.append(MonitorRun.completed_at < normalized_end)
+        else:
+            conditions.append(MonitorRun.completed_at <= normalized_end)
     if prompt_set_version is not None:
         conditions.append(MonitorRun.prompt_set_version == prompt_set_version)
     if collection_source is not None:
@@ -344,6 +353,7 @@ def _fetch_eligible_runs(
     normalized_end: datetime | None,
     prompt_set_version: str | None = None,
     collection_source: str | None = None,
+    end_exclusive: bool = False,
 ) -> list[MonitorRun]:
     conditions = _eligible_run_filters(
         project_id,
@@ -351,6 +361,7 @@ def _fetch_eligible_runs(
         normalized_end=normalized_end,
         prompt_set_version=prompt_set_version,
         collection_source=collection_source,
+        end_exclusive=end_exclusive,
     )
     return list(
         db.execute(
@@ -390,6 +401,7 @@ def _latest_eligible_anchor(
     start_at: datetime | None,
     end_at: datetime | None,
     required_collection_source: str | None,
+    end_exclusive: bool = False,
 ) -> MonitorRun | None:
     normalized_start = (
         _normalize_bound(start_at, project.timezone) if start_at is not None else None
@@ -403,6 +415,7 @@ def _latest_eligible_anchor(
         normalized_start=normalized_start,
         normalized_end=normalized_end,
         collection_source=required_collection_source,
+        end_exclusive=end_exclusive,
     )
     if not candidates:
         return None
@@ -420,6 +433,7 @@ def _daily_latest_scope(
     end_at: datetime | None,
     anchor: MonitorRun | None = None,
     required_collection_source: str | None = None,
+    end_exclusive: bool = False,
 ) -> AnalysisScope:
     normalized_start = (
         _normalize_bound(start_at, project.timezone) if start_at is not None else None
@@ -436,6 +450,7 @@ def _daily_latest_scope(
             normalized_start=normalized_start,
             normalized_end=normalized_end,
             collection_source=required_collection_source,
+            end_exclusive=end_exclusive,
         )
         if not candidates:
             return _build_scope(
@@ -465,6 +480,7 @@ def _daily_latest_scope(
         normalized_end=normalized_end,
         prompt_set_version=anchor.prompt_set_version,
         collection_source=collection_source,
+        end_exclusive=end_exclusive,
     )
     selected = _pick_daily_latest(filtered, project.timezone)
     return _build_scope(
