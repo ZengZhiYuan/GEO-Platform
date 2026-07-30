@@ -229,7 +229,55 @@ def test_manual_periodic_trigger_creates_weekly_report_and_dispatches(
     assert row.relative_storage_path is None
     assert row.period_start == datetime(2026, 7, 20, 0, 0, 0)
     assert row.period_end == datetime(2026, 7, 27, 0, 0, 0)
-    assert row.file_name == "report-weekly-20260720-20260727.pdf"
+    assert row.file_name == "目标品牌 2026 年第 30 周综合监测分析报告"
+
+
+def test_periodic_file_name_formats_by_report_type():
+    from app.geo_monitoring.reports.periodic_service import periodic_file_name
+
+    brand = "宋城千古情"
+    assert periodic_file_name(
+        "weekly",
+        datetime(2026, 7, 13, 0, 0, 0),
+        datetime(2026, 7, 20, 0, 0, 0),
+        brand_name=brand,
+    ) == "宋城千古情 2026 年第 29 周综合监测分析报告"
+    assert periodic_file_name(
+        "monthly",
+        datetime(2026, 6, 1, 0, 0, 0),
+        datetime(2026, 7, 1, 0, 0, 0),
+        brand_name=brand,
+    ) == "宋城千古情 2026 年 6 月综合监测分析报告"
+    assert periodic_file_name(
+        "quarterly",
+        datetime(2026, 4, 1, 0, 0, 0),
+        datetime(2026, 7, 1, 0, 0, 0),
+        brand_name=brand,
+    ) == "宋城千古情 2026 年第二季度综合监测分析报告"
+    assert periodic_file_name(
+        "yearly",
+        datetime(2026, 1, 1, 0, 0, 0),
+        datetime(2027, 1, 1, 0, 0, 0),
+        brand_name=brand,
+    ) == "宋城千古情 2026 年全年综合监测分析报告"
+
+
+def test_periodic_file_name_truncates_long_brand_within_db_limit():
+    from app.geo_monitoring.reports.periodic_service import (
+        PERIODIC_FILE_NAME_MAX_LEN,
+        periodic_file_name,
+    )
+
+    brand = "品" * 255
+    name = periodic_file_name(
+        "weekly",
+        datetime(2026, 7, 20, 0, 0, 0),
+        datetime(2026, 7, 27, 0, 0, 0),
+        brand_name=brand,
+    )
+    assert len(name) <= PERIODIC_FILE_NAME_MAX_LEN
+    assert name.endswith("年第 30 周综合监测分析报告")
+    assert "2026" in name
 
 
 def test_manual_periodic_trigger_reuses_pending_report(db, analyzed_run):

@@ -551,6 +551,15 @@ def list_run_reports(
 
 # 分页查询项目报告中心。传入任一时间边界时只返回周期报告，并按周期相交筛选：
 # period_end > start_at 且 period_start < end_at。
+def _escape_like_literal(value: str) -> str:
+    """转义 LIKE/ILIKE 通配符，使 keyword 按字面子串匹配。"""
+    return (
+        value.replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+
+
 def list_project_reports(
     db: Session,
     project_id: int,
@@ -561,6 +570,7 @@ def list_project_reports(
     status: str | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
+    keyword: str | None = None,
 ) -> tuple[list[GeoReport], int]:
     conditions = [
         GeoReport.project_id == project_id,
@@ -570,6 +580,9 @@ def list_project_reports(
         conditions.append(GeoReport.report_type == report_type)
     if status:
         conditions.append(GeoReport.status == status)
+    if keyword and keyword.strip():
+        pattern = f"%{_escape_like_literal(keyword.strip())}%"
+        conditions.append(GeoReport.file_name.ilike(pattern, escape="\\"))
     if start_at is not None or end_at is not None:
         # 传入时间边界 → 只看周期报告（period 字段非空），不把 single_run 当周期
         conditions.append(GeoReport.period_start.is_not(None))

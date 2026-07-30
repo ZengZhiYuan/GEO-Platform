@@ -34,6 +34,7 @@
 - 仅允许自然周期边界；非法周期返回 `code=40060`。
 - 非法 `report_type`（如 `daily`）同样返回 `code=40060`（由 service 校验，不走 FastAPI `422` Literal 校验）。
 - 新建周期报告固定 `format=pdf`、`run_id=null`、`relative_storage_path=null`。
+- 新建周期报告 `file_name` 使用中文展示名（品牌 + 周期文案 +「综合监测分析报告」），规则见 `docs/change-notes/report-center-keyword-and-periodic-naming.md`。
 - 默认 `enqueue=true`，只入队，不在 API 请求内同步渲染 PDF 或调用 OSS。
 - 入队失败时 `enqueue_failed=true`，`error_message` 固定为「周期报告入队失败」；异常细节只写服务端日志，不返回给客户端。
 - 已存在同项目、同周期、同类型 PDF 报告时复用现有记录；已完成报告不重复入队。

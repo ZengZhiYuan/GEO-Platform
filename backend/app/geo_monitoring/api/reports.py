@@ -201,7 +201,7 @@ def create_periodic_report_for_project(
 
 
 @router.get("/projects/{project_id}/reports", summary="分页查询项目报告中心")
-# 项目级报告中心：支持 report_type/status/周期相交筛选与租户隔离
+# 项目级报告中心：支持 report_type/status/周期相交/报告名称模糊筛选与租户隔离
 def list_reports_for_project(
     project_id: int = Path(..., ge=1),
     page: int = Query(1, ge=1),
@@ -210,6 +210,7 @@ def list_reports_for_project(
     status: str | None = Query(None),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
+    keyword: str | None = Query(None, max_length=200, description="按报告名称 file_name 模糊搜索"),
     db: Session = Depends(get_db),
 ) -> dict:
     ensure_project_tenant_access(db, project_id)
@@ -222,6 +223,7 @@ def list_reports_for_project(
         status=status,
         start_at=start_at,
         end_at=end_at,
+        keyword=keyword,
     )
     data = [_report_payload(item) for item in items]
     return paginate(data, total=total, page=page, page_size=page_size)
