@@ -193,6 +193,126 @@ def _weekly_rows(db, project_id):
     )
 
 
+def test_manual_periodic_trigger_creates_weekly_report_and_dispatches(
+    db, analyzed_run
+):
+    from app.geo_monitoring.reports.periodic_service import (
+        PeriodicReportTriggerRequest,
+        trigger_periodic_report_for_project,
+    )
+
+    _put_run_in_period(db, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0))
+    sent_report_ids: list[int] = []
+    request = PeriodicReportTriggerRequest(
+        report_type="weekly",
+        period_start=datetime(2026, 7, 20, 0, 0, 0),
+        period_end=datetime(2026, 7, 27, 0, 0, 0),
+        enqueue=True,
+    )
+
+    result = trigger_periodic_report_for_project(
+        db,
+        analyzed_run["project_id"],
+        request,
+        dispatch_report=sent_report_ids.append,
+    )
+
+    assert result.action == "created"
+    assert result.report is not None
+    assert sent_report_ids == [result.report.id]
+    row = db.get(GeoReport, result.report.id)
+    assert row.project_id == analyzed_run["project_id"]
+    assert row.run_id is None
+    assert row.report_type == "weekly"
+    assert row.status == "pending"
+    assert row.format == "pdf"
+    assert row.relative_storage_path is None
+    assert row.period_start == datetime(2026, 7, 20, 0, 0, 0)
+    assert row.period_end == datetime(2026, 7, 27, 0, 0, 0)
+    assert row.file_name == "report-weekly-20260720-20260727.pdf"
+
+
+def test_manual_periodic_trigger_reuses_pending_report(db, analyzed_run):
+    from app.geo_monitoring.reports.periodic_service import (
+        PeriodicReportTriggerRequest,
+        trigger_periodic_report_for_project,
+    )
+
+    _put_run_in_period(db, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0))
+    sent_report_ids: list[int] = []
+    request = PeriodicReportTriggerRequest(
+        report_type="weekly",
+        period_start=datetime(2026, 7, 20, 0, 0, 0),
+        period_end=datetime(2026, 7, 27, 0, 0, 0),
+    )
+    first = trigger_periodic_report_for_project(
+        db, analyzed_run["project_id"], request, dispatch_report=lambda _id: None
+    )
+
+    second = trigger_periodic_report_for_project(
+        db, analyzed_run["project_id"], request, dispatch_report=sent_report_ids.append
+    )
+
+    assert second.action == "reused"
+    assert second.report.id == first.report.id
+    assert sent_report_ids == [first.report.id]
+
+
+def test_manual_periodic_trigger_rejects_non_natural_week(db, analyzed_run):
+    from app.core.exceptions import BusinessException
+    from app.geo_monitoring.reports.periodic_service import (
+        PeriodicReportTriggerRequest,
+        trigger_periodic_report_for_project,
+    )
+
+    request = PeriodicReportTriggerRequest(
+        report_type="weekly",
+        period_start=datetime(2026, 7, 21, 0, 0, 0),
+        period_end=datetime(2026, 7, 28, 0, 0, 0),
+    )
+
+    with pytest.raises(BusinessException) as exc:
+        trigger_periodic_report_for_project(
+            db,
+            analyzed_run["project_id"],
+            request,
+            dispatch_report=lambda _id: None,
+        )
+
+    assert exc.value.code == 40060
+    assert "非法自然周期边界" in exc.value.message
+
+
+def test_periodic_batch_service_returns_existing_count_shape(db, analyzed_run):
+    from app.geo_monitoring.reports.periodic_service import (
+        PeriodicReportTriggerRequest,
+        run_periodic_report_batch_for_all_projects,
+    )
+
+    _put_run_in_period(db, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0))
+    request = PeriodicReportTriggerRequest(
+        report_type="weekly",
+        period_start=datetime(2026, 7, 20, 0, 0, 0),
+        period_end=datetime(2026, 7, 27, 0, 0, 0),
+    )
+
+    result = run_periodic_report_batch_for_all_projects(
+        db, request, dispatch_report=lambda _id: None
+    )
+
+    assert result.as_dict().keys() == {
+        "scanned",
+        "no_data",
+        "created",
+        "reused",
+        "completed",
+        "deleted",
+        "enqueue_failed",
+    }
+    assert result.scanned >= 1
+    assert result.created == 1
+
+
 def test_invalid_natural_period_rejected(db, analyzed_run, monkeypatch):
     from app.core.exceptions import BusinessException
 
