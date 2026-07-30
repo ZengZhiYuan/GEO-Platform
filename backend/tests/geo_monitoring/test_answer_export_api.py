@@ -717,6 +717,16 @@ def test_batch_answer_detail_missing_param_returns_422(client):
     assert "参数校验失败" in body["message"]
 
 
+def test_batch_answer_detail_invalid_id_returns_422(client):
+    response = client.get(
+        "/api/geo-monitoring/answers",
+        params=[("answer_ids", 0), ("answer_ids", 1)],
+    )
+    body = response.json()
+    assert body["code"] == 422
+    assert "参数校验失败" in body["message"]
+
+
 def test_batch_answer_detail_skips_soft_deleted_answer(client, session_factory):
     id_a, id_b = _seed_two_answers(session_factory)
     with session_factory() as db:
