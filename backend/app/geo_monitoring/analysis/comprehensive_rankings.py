@@ -96,14 +96,35 @@ def assign_competition_ranks(
     return ranks
 
 
-# 提及名次纯函数：仅按提及回答数 competition ranking，平均排名与 identity 仅稳定展示顺序
+def assign_dense_ranks(
+    sorted_metric_keys: list[tuple],
+) -> list[int]:
+    """对已按 metric_sort_key 升序排序的键列表分配稠密排名（dense ranking）名次。
+
+    与 competition ranking 相反，相邻相同的键共享名次，但**并列后不跳号**
+    （1, 2, 2, 3, 3, 3, 3, 4 而非 1, 2, 2, 4, 4, 4, 4, 8）。
+    仅用于展示用提及名次（mention_rank）；comprehensive_rank 仍走 competition ranking。
+    返回与输入同序的名次列表，长度一致。
+    """
+    ranks: list[int] = []
+    previous_key: tuple | None = None
+    current_rank = 0
+    for key in sorted_metric_keys:
+        if previous_key is None or key != previous_key:
+            current_rank += 1
+            previous_key = key
+        ranks.append(current_rank)
+    return ranks
+
+
+# 提及名次纯函数：仅按提及回答数 dense ranking，平均排名与 identity 仅稳定展示顺序
 def order_by_mention_count(
     rows: list[ComprehensiveBrandRank],
 ) -> list[tuple[ComprehensiveBrandRank, int]]:
     """按提及回答数排序并分配提及名次。
 
     展示顺序（稳定）：提及数多在前、average_rank 非空在前、average_rank 小在前、identity_key 升序。
-    名次（competition ranking）：相等判断只使用提及回答数，相同提及数共享名次（1, 1, 3, ...）。
+    名次（dense ranking）：相等判断只使用提及回答数，相同提及数共享名次且并列后不跳号（1, 1, 2, ...）。
     """
     ordered = sorted(
         rows,
@@ -114,7 +135,7 @@ def order_by_mention_count(
             row.identity_key,
         ),
     )
-    ranks = assign_competition_ranks(
+    ranks = assign_dense_ranks(
         [(-row.rank_observation_count,) for row in ordered]
     )
     return list(zip(ordered, ranks, strict=True))
