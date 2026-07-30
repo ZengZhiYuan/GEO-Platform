@@ -498,7 +498,7 @@
 
 ### 2.14 AnalysisDataScopeRead（数据范围与 Run 选择）
 
-时间筛选下的页面级聚合接口（`dashboard/overview`、`competitor-analysis`、`competitor-analysis/global-rank-competitiveness`、`conversation-questions`、`source-analysis`、`runs/{run_id}/source-urls`）在响应 `data` 中统一返回 `data_scope`，描述本次实际命中的 Run 集合，供前端、趋势图与导出对齐同一选 Run 范围。
+时间筛选下的页面级聚合接口（`dashboard/overview`、`competitor-analysis/global-rank-competitiveness`、`conversation-questions`、`source-analysis`、`runs/{run_id}/source-urls`）在响应 `data` 中返回 `data_scope`，描述本次实际命中的 Run 集合，供前端、趋势图与导出对齐同一选 Run 范围。精简的按问题单指标接口 `GET /competitor-analysis` 不返回 `data_scope`。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -4020,106 +4020,119 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/runs/101/source-urls" \
 
 ## 18. 竞品分析
 
-### 18.1 竞品分析页面级聚合
+### 18.1 按问题与指标查询竞品表现
 
 | 项目 | 说明 |
 | --- | --- |
-| **接口名称** | 竞品分析页面级聚合 |
+| **接口名称** | 按问题与指标查询竞品表现 |
 | **请求方式** | `GET` |
-| **接口路径** | `/api/geo-monitoring/projects/{project_id}/competitor-analysis` |
+| **接口路径** | `/api/geo-monitoring/competitor-analysis` |
 
 **Query 入参：**
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `run_id` | integer | 否 | 指定运行 ID；不传时按时间筛选选择 Run（同 `dashboard/overview`，见 §2.14） |
-| `platform_codes` | string[] | 否 | 平台端编码，可重复 query；仅聚合选中平台分析快照 |
-| `start_at` / `end_at` | datetime | 否 | 时间筛选（ISO8601）；不传取最新单 Run，传入任意边界则按项目本地自然日选每日最新可用 Run（daily-latest），molizhishu 路径按当前筛选实时重算榜单 |
-| `brand_scope` | string | 否 | `top5`（默认）或 `all`；当前仅校验并在响应中回显，未裁剪榜单 |
+| `projectId` | integer | 是 | 项目 ID，`ge=1` |
+| `prompt_ids` | integer[] | 是 | 至少一个，可重复 query；一个 ID 计算单问题，多个 ID 合并回答后重新计算核心词汇总 |
+| `metric` | string | 是 | `mention_rate`、`top1_rate`、`top3_rate`、`top10_rate`、`comprehensive_rank` |
+| `platform_codes` | string[] | 否 | 平台编码，可重复 query；多个平台取并集 |
+| `start_at` / `end_at` | datetime | 否 | ISO8601 时间范围；不传取最新单 Run，传任一边界按项目本地自然日选择每日最新可用 Run |
 
-**口径说明：**
+**Prompt 与响应层级：**
 
-- 目标品牌来自项目 `brand_type=target`；竞品来自 `brand_type=competitor`；榜单仅保留上述品牌，`candidate` 与模力指数 allRankings 中未配置品牌不会出现在 `boards`。
-- 榜单优先聚合 `PlatformAnalysis.summary_json.metrics.brand_metrics[]`；单行缺失时对该平台退化使用 `top_competitors` 与目标品牌平台指标（按平台逐行处理，避免混合快照漏算）。
-- 传入 `start_at`/`end_at` 时仅在已存在 `PlatformAnalysis` 的前提下按答案重算；未分析 run 即使带时间过滤也返回空榜；`top1_rate` 与其它 KPI 同步按过滤后答案计算，且 Top1 口径与 `compute_brand_rank_rate(max_rank=1)` 一致（按品牌出现位置排序后的相对排名，而非字符 `first_position <= 1`）。
-- `mention_count` 来自 `BrandResult.mention_count` 或分析快照；同一品牌内重叠命中已去重；`average_rank`/`share_of_voice` 无可靠值时返回 `null`。
-- `average_rank` 保留“被提及时平均排名”语义；模力指数 Run 使用 provider 结构化 `effective_rank`，缺失时不回退本地字符位置；非模力指数 Run 保持本地 `first_position` 相对排名口径。
-- `rank_score` 为覆盖率校正的排名竞争力得分：每条有效回答按 `p ** (rank - 1)` 累计排名价值并除以有效回答数；默认 `p=0.65`，来自 `RANK_COMPETITIVENESS_DECAY_FACTOR`（合法范围 `0.5 < p < 1`）。
-- `boards.average_rank` 包含目标品牌与当前项目竞品，按平均排名数值升序，空排名居后；`boards.rank_competitiveness` 按 `rank_score` 降序稳定排序，`rank_score=0` 排在 `null` 之前。
-- 模力指数 Run 的综合排名使用全局品牌池（所有有效 provider 排名品牌 + 目标品牌 + 配置竞品）分配 competition ranking（1, 2, 2, 4）；配置榜只过滤展示，不重新编号。非模力指数/历史无 provider 全品牌数据时使用配置品牌集合口径。
-- **自然样本池口径（2026-07-27 起）：** 业务榜单（`boards.*[]`、`global_rank_competitiveness`）与综合排名的分母均为自然样本池（`metric_scope=organic_brand`，仅含 `contains_brand is False` 的有效回答，即 `brand_metric_answer_count`），不再是全量有效回答；引用率/信源/情感等指标仍按全量有效回答。详见 `docs/change-notes/brand-directed-prompt-metric-filter.md`。
-- `geo_metric_snapshot` 已支持可选 `brand_id` 维度；分析完成后写入平台级与品牌级快照，并为模力指数 Run 写入 `metric_code=brand_comprehensive_rank` 的整体快照（`metric_json.calculation_version=2`、`metric_json.metric_scope=organic_brand`）。竞品历史趋势请直接调用 `GET /trends` 并传入 `brand_id`（多竞品对比可用 `brand_ids`）；本接口不再返回 `trends` 字段。
+- 一个去重后的 `prompt_id`：返回 `scope.type=prompt`，指标只基于该问题计算。
+- 多个去重后的 `prompt_ids`：必须属于同一核心词和同一意图，否则返回 `422`；响应为 `scope.type=core_keyword`。
+- 多问题先合并原始有效回答，再重新计算分子、分母和综合排名；不平均单问题比率，也不合并或平均既有综合排名。
+- 每个 Prompt 必须未软删除、属于当前项目；存在锚点 Run 时必须属于该 Run 的 PromptSet，无命中 Run 时必须属于项目当前 active PromptSet。任一不匹配返回 `40400`。
+
+**成功响应：**
+
+核心词汇总：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "scope": {
+      "type": "core_keyword",
+      "prompt_type": "category_recommendation",
+      "prompt_type_label": "品类推荐",
+      "core_keyword_id": 12,
+      "core_keyword": "杭州夜游推荐"
+    },
+    "valid_answer_count": 96,
+    "brands": [
+      {
+        "brand_id": 1,
+        "brand_name": "宋城千古情",
+        "brand_type": "target",
+        "value": "0.6800"
+      },
+      {
+        "brand_id": 2,
+        "brand_name": "西湖",
+        "brand_type": "competitor",
+        "value": "0.8200"
+      }
+    ]
+  }
+}
+```
+
+单问题响应的外层相同，`scope` 改为：
+
+```json
+{
+  "type": "prompt",
+  "prompt_type": "category_recommendation",
+  "prompt_type_label": "品类推荐",
+  "core_keyword_id": 12,
+  "core_keyword": "杭州夜游推荐",
+  "prompt_id": 101,
+  "prompt_text": "杭州有哪些值得推荐的夜游项目？"
+}
+```
 
 **出参 `data` 字段：**
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `run_id` | integer/null | 实际使用的运行 ID |
-| `brand_scope` | string | `top5` 或 `all` |
-| `target_brand` | object | `{ brand_id, brand_name }` |
-| `has_analysis_data` | boolean | 是否存在可展示的分析聚合 |
-| `rank_source` | string | 排名口径：`molizhishu` 或 `local` |
-| `comprehensive_rank_scope` | string | 综合排名范围：`all_observed`（模力指数全局品牌池）或 `configured`（配置品牌集合） |
-| `kpis` | object | 目标品牌 KPI：`mention_rate`、`mention_count`、`average_rank`、`top1_rate`、`share_of_voice`、`rank_score`、`rank_observation_count`、`rank_coverage_rate`、`comprehensive_rank` |
-| `boards` | object | 四个榜单：`mention_rate`、`average_rank`、`rank_competitiveness`、`mention_count` |
-| `data_scope` | object | 数据范围与 Run 选择，见 §2.14 |
+| `scope` | object | 本次结果所属核心词或单问题，使用 `type` 判别 |
+| `valid_answer_count` | integer | 当前 Run、问题、平台和自然样本范围内的有效回答数 |
+| `brands` | array | 目标品牌和配置竞品的选定指标值 |
 
-> **全品牌综合排名榜已拆出为独立接口：** 本接口不再返回 `global_rank_competitiveness`，也不再接受 `global_rank_page` / `global_rank_page_size`（传入将被忽略）。需要展示/翻页全品牌综合排名时调用 [§18.2 全品牌综合排名榜](#182-全品牌综合排名榜独立接口)。目标品牌与配置竞品的综合排名仍由本接口 `kpis.comprehensive_rank` 与 `boards.*.comprehensive_rank` 提供。
+`scope` 公共字段为 `type`、`prompt_type`、`prompt_type_label`、`core_keyword_id`、`core_keyword`。`type=prompt` 时额外包含 `prompt_id`、`prompt_text`；Prompt 未绑定有效核心词时 `core_keyword_id`、`core_keyword` 为 `null`。`type=core_keyword` 时核心词字段必定非空。
 
-`target_brand` 对象字段：
+`brands[]` 字段：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `brand_id` | integer | 目标品牌 ID |
-| `brand_name` | string | 目标品牌名称 |
+| `brand_id` | integer | 品牌 ID；前端跨行匹配品牌列必须使用该字段，不依赖数组下标 |
+| `brand_name` | string | 品牌名称 |
+| `brand_type` | string | `target` 或 `competitor` |
+| `value` | string/integer/null | 比率为四位 decimal 字符串；综合排名为整数；无有效分母时为 `null` |
 
-`kpis` 对象字段：
+目标品牌固定在首行，随后按当前配置顺序返回 active、未删除的竞品；未提及品牌仍保留。接口不回显 `metric`、`prompt_ids`、`run_id` 或 `data_scope`。
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `mention_rate` | string/null | 目标品牌提及率（decimal 字符串；无分母为 `null`） |
-| `mention_count` | integer | 目标品牌提及次数 |
-| `average_rank` | string/null | 目标品牌平均提及排名 |
-| `top1_rate` | string/null | 目标品牌 Top1 提及率 |
-| `share_of_voice` | string/null | 目标品牌声量份额 |
-| `rank_score` | string/null | 目标品牌排名竞争力得分，6 位小数；无有效回答为 `null` |
-| `rank_observation_count` | integer | 目标品牌有效排名观测数 |
-| `rank_coverage_rate` | string/null | 目标品牌排名覆盖率，4 位小数；无有效回答为 `null` |
-| `comprehensive_rank` | integer/null | 目标品牌综合排名；无有效回答时为 `null` |
+**计算口径：**
 
-`boards` 对象字段：
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `mention_rate` | array | 按提及率排序的品牌榜单 |
-| `average_rank` | array | 按平均排名排序的品牌榜单 |
-| `rank_competitiveness` | array | 按排名竞争力排序的品牌榜单 |
-| `mention_count` | array | 按提及次数排序的品牌榜单 |
-
-**`boards.*[]` 字段：**
-
-| 字段 | 说明 |
-| --- | --- |
-| `brand_id` / `brand_name` | 品牌标识 |
-| `mention_rate` | 提及率（decimal 字符串，0–1；无分母为 `null`） |
-| `mention_count` | 提及次数 |
-| `average_rank` | 平均提及排名（decimal 字符串；未提及时 `null`） |
-| `share_of_voice` | 声量份额（decimal 字符串；无分母为 `null`） |
-| `rank_score` | 排名竞争力得分（decimal 字符串，6 位；无有效回答为 `null`） |
-| `rank_observation_count` | 有效排名观测数 |
-| `rank_coverage_rate` | 排名覆盖率（decimal 字符串，4 位；无有效回答为 `null`） |
-| `comprehensive_rank` | 综合排名；模力指数 Run 中为全局品牌池名次，非模力指数/历史数据为配置品牌集合名次 |
-| `is_target` | 是否目标品牌 |
+- 有效回答范围为 scope 选中的 Run ∩ `prompt_ids` ∩ `platform_codes`（如传入）∩ 成功任务 ∩ 非空答案 ∩ 未软删除记录 ∩ `contains_brand=false`。
+- 提及率和 Top1/Top3/Top10 的分母均为 `valid_answer_count`；有分母但分子为 0 时返回 `"0.0000"`。
+- 模力指数综合排名沿用全 Provider 品牌池，官方采集沿用目标品牌和配置竞品池；仅输出目标品牌与配置竞品名次。
 
 **调用示例：**
 
 ```bash
-curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis" \
-  --data-urlencode "platform_codes=qwen" \
-  --data-urlencode "brand_scope=top5"
+curl -G "http://127.0.0.1:8000/api/geo-monitoring/competitor-analysis" \
+  --data-urlencode "projectId=1" \
+  --data-urlencode "prompt_ids=101" \
+  --data-urlencode "prompt_ids=102" \
+  --data-urlencode "metric=mention_rate" \
+  --data-urlencode "platform_codes=qwen"
 ```
 
-**错误码：** 项目/运行/目标品牌不存在 `40400`；`brand_scope` 非法或 `start_at > end_at` 为 `422`；项目未启用 `40001`。
+**错误码：** 项目、目标品牌或 Prompt 不存在/不属于当前数据范围为 `40400`；缺少必传参数、非法指标、跨核心词/意图传入多个 Prompt、`start_at > end_at` 为 `422`；项目未启用为 `40001`。
 
 ---
 

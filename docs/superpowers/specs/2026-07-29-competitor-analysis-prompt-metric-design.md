@@ -2,7 +2,7 @@
 
 **日期：** 2026-07-29
 
-**状态：** 已确认，待实施
+**状态：** 已确认并实施
 
 **接口：** `GET /api/geo-monitoring/competitor-analysis`
 
@@ -40,7 +40,7 @@ Query 参数：
 - `top10_rate`
 - `comprehensive_rank`
 
-`prompt_ids` 先去重、升序归一化。每个 Prompt 必须未软删除，并属于当前项目和本次数据范围锚点 Run 的 PromptSet；任一 ID 不满足时整个请求返回 `40400`，不得忽略非法 ID或回退全部问题。
+`prompt_ids` 先去重、升序归一化。每个 Prompt 必须未软删除并属于当前项目；存在数据范围锚点 Run 时必须属于该 Run 的 PromptSet，无命中 Run 时必须属于项目当前 active PromptSet。任一 ID 不满足时整个请求返回 `40400`，不得忽略非法 ID或回退全部问题。去重后存在多个 Prompt 时，它们必须属于同一核心词和同一意图，否则返回 `422`。
 
 接口不再公开 `run_id` 和无实际裁剪行为的 `brand_scope`。
 
@@ -51,6 +51,13 @@ Query 参数：
   "code": 0,
   "message": "success",
   "data": {
+    "scope": {
+      "type": "core_keyword",
+      "prompt_type": "category_recommendation",
+      "prompt_type_label": "品类推荐",
+      "core_keyword_id": 12,
+      "core_keyword": "杭州夜游推荐"
+    },
     "valid_answer_count": 96,
     "brands": [
       {
@@ -69,6 +76,12 @@ Query 参数：
   }
 }
 ```
+
+`scope` 是表格行的归属信息：
+
+- 多 Prompt 聚合：`type=core_keyword`，返回所属意图和核心词。
+- 单 Prompt：`type=prompt`，除所属意图和核心词外，返回 `prompt_id`、`prompt_text`。
+- 单 Prompt 未绑定有效核心词时，`core_keyword_id`、`core_keyword` 为 `null`。
 
 `brands[]` 只包含：
 
