@@ -37,12 +37,21 @@ from app.geo_monitoring.analysis.scopes import (
     filter_organic_brand_answers,
     read_contains_brand_snapshot,
 )
-from app.geo_monitoring.models import Answer, Brand, MonitorRun, Prompt, PromptSet, QueryTask
+from app.geo_monitoring.models import (
+    Answer,
+    Brand,
+    CoreKeyword,
+    MonitorRun,
+    Prompt,
+    PromptSet,
+    QueryTask,
+)
 from app.geo_monitoring.services.analysis import PlatformAnalysis
 from app.geo_monitoring.services.dashboard import (
     _raise_unrecoverable_history,
     _select_latest_run,
 )
+from app.geo_monitoring.services.metadata import resolve_prompt_type_label
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.provider_brand_analysis import (
     aggregate_all_observed_brand_rankings,
@@ -1181,6 +1190,88 @@ def _validate_prompt_ids_for_run(
         )
 
 
+def _resolve_competitor_metric_scope(
+    db: Session,
+    *,
+    project_id: int,
+    run: MonitorRun | None,
+    prompt_ids: tuple[int, ...],
+) -> dict[str, Any]:
+    """解析精简竞品指标的表格行归属，并校验多问题聚合边界。"""
+    statement = (
+        select(Prompt, CoreKeyword)
+        .join(PromptSet, PromptSet.id == Prompt.prompt_set_id)
+        .outerjoin(CoreKeyword, CoreKeyword.id == Prompt.core_keyword_id)
+        .where(
+            Prompt.id.in_(prompt_ids),
+            Prompt.is_deleted.is_(False),
+            PromptSet.project_id == project_id,
+            PromptSet.is_deleted.is_(False),
+        )
+    )
+    if run is not None:
+        statement = statement.where(Prompt.prompt_set_id == run.prompt_set_id)
+    else:
+        statement = statement.where(PromptSet.status == "active")
+
+    rows_by_prompt_id = {
+        prompt.id: (prompt, core_keyword)
+        for prompt, core_keyword in db.execute(statement).all()
+    }
+    if set(rows_by_prompt_id) != set(prompt_ids):
+        raise BusinessException(
+            code=40400,
+            message="提示词不存在或不属于当前数据范围",
+        )
+
+    rows = [rows_by_prompt_id[prompt_id] for prompt_id in prompt_ids]
+    first_prompt, first_core_keyword = rows[0]
+    prompt_type = first_prompt.prompt_type
+    prompt_type_label = resolve_prompt_type_label(prompt_type)
+    if len(rows) == 1:
+        core_keyword_available = (
+            first_core_keyword is not None
+            and first_core_keyword.project_id == project_id
+            and not first_core_keyword.is_deleted
+        )
+        return {
+            "type": "prompt",
+            "prompt_type": prompt_type,
+            "prompt_type_label": prompt_type_label,
+            "core_keyword_id": (
+                first_core_keyword.id if core_keyword_available else None
+            ),
+            "core_keyword": (
+                first_core_keyword.keyword if core_keyword_available else None
+            ),
+            "prompt_id": first_prompt.id,
+            "prompt_text": first_prompt.prompt_text,
+        }
+
+    same_prompt_type = all(prompt.prompt_type == prompt_type for prompt, _ in rows)
+    same_core_keyword = first_prompt.core_keyword_id is not None and all(
+        prompt.core_keyword_id == first_prompt.core_keyword_id for prompt, _ in rows
+    )
+    core_keyword_available = (
+        first_core_keyword is not None
+        and first_core_keyword.project_id == project_id
+        and not first_core_keyword.is_deleted
+    )
+    if not same_prompt_type or not same_core_keyword or not core_keyword_available:
+        raise BusinessException(
+            code=422,
+            message="多个 prompt_ids 必须属于同一核心词和同一意图",
+        )
+
+    return {
+        "type": "core_keyword",
+        "prompt_type": prompt_type,
+        "prompt_type_label": prompt_type_label,
+        "core_keyword_id": first_core_keyword.id,
+        "core_keyword": first_core_keyword.keyword,
+    }
+
+
 def get_competitor_metric_comparison(
     db: Session,
     project_id: int,
@@ -1195,8 +1286,8 @@ def get_competitor_metric_comparison(
 
     与旧 ``get_competitor_analysis`` 区别：
     - 强制 ``prompt_ids`` 作用域（合并回答池后重算，不平均比率、不合并既有综合排名）；
-    - 只返回 ``valid_answer_count`` 与 ``brands[]``（brand_id/name/type/value），不返回
-      data_scope/run_id/metric/kpis/boards；
+    - 返回表格行归属 ``scope``、``valid_answer_count`` 与 ``brands[]``
+      （brand_id/name/type/value），不返回 data_scope/run_id/metric/kpis/boards；
     - 比率类指标复用 ``compute_brand_mention_rate`` / ``compute_brand_rank_rate`` 纯函数，
       分母为自然样本池（contains_brand is False）有效回答数；
     - 模力指数综合排名走 ``aggregate_all_observed_brand_rankings(prompt_ids=非空)``（全品牌池），
@@ -1210,8 +1301,18 @@ def get_competitor_metric_comparison(
 
     selected_run_ids = _normalize_run_ids(run_ids=run_ids)
     run = _resolve_run(db, project_id, run_id=run_id) if run_id is not None else None
+    normalized_prompt_ids = _normalize_prompt_ids(prompt_ids)
+    if not normalized_prompt_ids:
+        raise BusinessException(code=422, message="prompt_ids 为必填参数")
+    metric_scope = _resolve_competitor_metric_scope(
+        db,
+        project_id=project_id,
+        run=run,
+        prompt_ids=normalized_prompt_ids,
+    )
     if run is None or not selected_run_ids:
         return {
+            "scope": metric_scope,
             "valid_answer_count": 0,
             "brands": [
                 {
@@ -1223,14 +1324,6 @@ def get_competitor_metric_comparison(
                 for brand in brands
             ],
         }
-
-    normalized_prompt_ids = _normalize_prompt_ids(prompt_ids)
-    _validate_prompt_ids_for_run(
-        db,
-        project_id=project_id,
-        run=run,
-        prompt_ids=normalized_prompt_ids,
-    )
 
     answers = _load_answers(
         db,
@@ -1290,6 +1383,7 @@ def get_competitor_metric_comparison(
         }
 
     return {
+        "scope": metric_scope,
         "valid_answer_count": valid_answer_count,
         "brands": [
             {

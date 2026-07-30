@@ -16,14 +16,21 @@
   - `metric`（枚举，见 1.3）
 - **可选 Query 参数**：`platform_codes`（string[]，取并集）、`start_at`、`end_at`（datetime）。
 - **不再公开**：`run_id`、`brand_scope`。新接口不接收显式 `run_id`，由 `resolve_metric_scope` 自动解析锚点 Run（未传时间取最新已分析/终态 Run；传时间按项目本地自然日选范围内每日最新 Run）。
-- **Prompt 归属校验**：每个 `prompt_ids` 必须未被软删、属于当前项目且属于锚点 Run 的 PromptSet；任一 ID 不满足时整个请求返回 `40400`（`"提示词不存在或不属于当前数据范围"`），不忽略非法 ID、不回退全部问题。
+- **Prompt 归属校验**：每个 `prompt_ids` 必须未被软删且属于当前项目；存在锚点 Run 时必须属于该 Run 的 PromptSet，无命中 Run 时必须属于项目当前 active PromptSet。任一 ID 不满足时整个请求返回 `40400`（`"提示词不存在或不属于当前数据范围"`），不忽略非法 ID、不回退全部问题。
 
 ### 1.2 响应
 
-响应 `data` 仅含两个字段：
+响应 `data` 包含表格行归属、有效回答数和品牌指标：
 
 ```json
 {
+  "scope": {
+    "type": "core_keyword",
+    "prompt_type": "category_recommendation",
+    "prompt_type_label": "品类推荐",
+    "core_keyword_id": 12,
+    "core_keyword": "杭州夜游推荐"
+  },
   "valid_answer_count": 96,
   "brands": [
     { "brand_id": 1, "brand_name": "宋城千古情", "brand_type": "target", "value": "0.6800" },
@@ -32,6 +39,8 @@
 }
 ```
 
+- 多 Prompt 响应 `scope.type=core_keyword`，返回所属意图与核心词；多个 Prompt 必须属于同一核心词和同一意图，否则返回 `422`。
+- 单 Prompt 响应 `scope.type=prompt`，额外返回 `prompt_id`、`prompt_text`；未绑定有效核心词时核心词字段为 `null`。
 - `brands[]` 行仅含 `brand_id`、`brand_name`、`brand_type`（`target` 或 `competitor`）、`value`。
 - 目标品牌固定在第一行，随后按 `Brand.id` 升序返回所有 active、未软删的竞品；即使品牌未被提及也保留该行，保证前端列稳定。
 - **不再返回**：`run_id`、`data_scope`、`brand_scope`、`comprehensive_rank_scope`、`rank_source`、`target_brand`、`has_analysis_data`、旧 `kpis`（mention_rate/average_rank/rank_score/top1_rate 等）、旧 `boards`（四个榜单）、`metric` 字段。
@@ -103,13 +112,13 @@ scope 选中的 Run
 
 ## 6. 验证结果（实际执行）
 
-下列命令在 worktree `/Users/seam/Documents/01-Work/code-src/GEO-Platform-competitor-analysis-prompt-metric` 下使用主仓库 venv（`/Users/seam/Documents/01-Work/code-src/GEO-Platform/backend/.venv/bin/python`）执行：
+下列命令在工作区 `/Users/seam/Documents/01-Work/code-src/GEO-Platform` 下使用项目 venv 执行：
 
 - 新接口专项：
   ```
   backend/.venv/bin/python -m pytest -q backend/tests/geo_monitoring/test_competitor_metric_api.py
   ```
-  结果：16 passed, 1 warning in 1.87s（warning 为 fastapi/httpx 与 langgraph 的既有弃用提示，与本次改动无关）。
+  结果：21 passed, 1 warning in 2.68s（warning 为 fastapi/httpx 的既有弃用提示，与本次改动无关）。
 
 - 受影响模块回归：
   ```
@@ -118,7 +127,21 @@ scope 选中的 Run
     backend/tests/geo_monitoring/test_provider_brand_rankings_api.py \
     backend/tests/geo_monitoring/test_analytics_cache.py
   ```
-  结果：113 passed, 225 warnings in 5.54s。
+  结果：113 passed, 225 warnings in 8.43s。
+
+- 格式与最终合并回归：
+  ```
+  backend/.venv/bin/ruff check \
+    backend/app/geo_monitoring/schemas.py \
+    backend/app/geo_monitoring/services/competitor_analysis.py \
+    backend/tests/geo_monitoring/test_competitor_metric_api.py
+  backend/.venv/bin/python -m pytest -q \
+    backend/tests/geo_monitoring/test_competitor_metric_api.py \
+    backend/tests/geo_monitoring/test_competitor_analysis_api.py \
+    backend/tests/geo_monitoring/test_provider_brand_rankings_api.py \
+    backend/tests/geo_monitoring/test_analytics_cache.py
+  ```
+  结果：Ruff 与 `git diff --check` 通过；134 passed, 242 warnings in 10.17s。warnings 均来自测试依赖的既有弃用提示。
 
 > 本节仅记录本功能分支范围内实际执行过的命令与结果；未在功能分支执行的 test 分支总文档同步、CodeGraph 同步或完整 `backend/tests/geo_monitoring` 回归不在本 change-note 结论内。
 

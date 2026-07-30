@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 将公开 `/competitor-analysis` 接口改为按必传 `projectId + prompt_ids + metric` 查询目标品牌和配置竞品的单项指标，单 Prompt 计算单题数据，多 Prompt 在合并回答池上重新计算。
+**Goal:** 将公开 `/competitor-analysis` 接口改为按必传 `projectId + prompt_ids + metric` 查询目标品牌和配置竞品的单项指标；单 Prompt 返回问题行，多 Prompt 在合并回答池上重新计算并返回所属核心词行。
 
 **Architecture:** 保留当前 `services.competitor_analysis.get_competitor_analysis` 和 `_build_competitor_analysis_from_scope` 作为 Dashboard、报告和缓存预热的内部聚合能力，不改变其字典契约。公开 API 改用新的精简 builder；比率类指标直接复用现有 Answer DTO 与确定性纯函数，综合排名在相同 Prompt/平台/Run 范围内复用现有全品牌或配置品牌排名算法。任意 Prompt 组合不进入 canonical analytics cache。
 
@@ -17,9 +17,10 @@
 - 采用 Red-Green TDD：先证明目标行为缺失，再写最小实现。
 - `projectId`、`prompt_ids`、`metric` 必传；`prompt_ids` 至少一个。
 - 多 Prompt 必须合并原始回答后重新计算，不平均比率，不合并或平均既有综合排名。
+- Prompt 存在锚点 Run 时必须属于该 Run 的 PromptSet；无命中 Run 时必须属于项目当前 active PromptSet。
 - 比率使用 decimal 字符串；无分母返回 `null`，有分母但分子为零返回 `"0.0000"`。
 - 模力指数综合排名沿用全部 Provider 品牌池；官方采集沿用目标品牌和配置竞品池。
-- 公开响应只返回 `valid_answer_count` 和 `brands[]`；品牌行只含 `brand_id`、`brand_name`、`brand_type`、`value`。
+- 公开响应返回行归属 `scope`、`valid_answer_count` 和 `brands[]`；`scope.type` 判别核心词父行或问题子行，品牌行只含 `brand_id`、`brand_name`、`brand_type`、`value`。
 - 不新增数据库表、字段、索引或 Alembic migration。
 - 不调用真实 Provider、LLM 或任何可能付费的服务。
 - 不给新接口增加 legacy URL、旧响应回退或模拟成功路径。
@@ -868,7 +869,8 @@ def test_competitor_metric_api_returns_only_requested_metric(
     ).json()
 
     assert body["code"] == 0
-    assert set(body["data"]) == {"valid_answer_count", "brands"}
+    assert set(body["data"]) == {"scope", "valid_answer_count", "brands"}
+    assert body["data"]["scope"]["type"] == "core_keyword"
     assert set(body["data"]["brands"][0]) == {
         "brand_id",
         "brand_name",
@@ -912,9 +914,30 @@ class CompetitorMetricBrandRead(BaseModel):
     value: str | StrictInt | None = None
 
 
+class CompetitorMetricCoreKeywordScopeRead(BaseModel):
+    type: Literal["core_keyword"]
+    prompt_type: str
+    prompt_type_label: str
+    core_keyword_id: int
+    core_keyword: str
+
+
+class CompetitorMetricPromptScopeRead(BaseModel):
+    type: Literal["prompt"]
+    prompt_type: str
+    prompt_type_label: str
+    core_keyword_id: int | None = None
+    core_keyword: str | None = None
+    prompt_id: int
+    prompt_text: str
+
+
 class CompetitorMetricOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    scope: CompetitorMetricCoreKeywordScopeRead | CompetitorMetricPromptScopeRead = (
+        Field(discriminator="type")
+    )
     valid_answer_count: int = 0
     brands: list[CompetitorMetricBrandRead] = Field(default_factory=list)
 ```
@@ -1285,7 +1308,7 @@ Expected: 旧内部计算覆盖仍在；只移除已经废弃的旧 HTTP 契约�
 - 新路径 `/competitor-analysis` 使用必传 Query `projectId`。
 - `prompt_ids` 必传；单个计算单问题，多个合并回答后重算。
 - `metric` 枚举为 mention_rate/top1_rate/top3_rate/top10_rate/comprehensive_rank。
-- 响应仅含 valid_answer_count 与 brands[]。
+- 响应含 scope、valid_answer_count 与 brands[]；scope 区分核心词父行和问题子行。
 - Dashboard、报告和缓存预热继续使用内部旧 service，不受公开契约替换影响。
 - 无 migration、配置、部署和采集协议变化。
 ```
