@@ -363,6 +363,18 @@ class Settings(BaseSettings):
     REPORT_PDF_RENDER_TIMEOUT_MS: int = 30000
     REPORT_PREVIEW_ENABLED: bool = True
 
+    # OSS 报告存储（新报告统一 OSS-only）。
+    # 登录体 OSS_LOGIN_ENCRYPTED_BODY 与请求头 OSS_LOGIN_ENCRYPT_KEY 成对生成：
+    # 由运维离线用 RSA/AES 加密登录 JSON 后分别得到，系统不在运行时做加密。
+    OSS_BASE_URL: str = ""
+    OSS_CLIENT_ID: str = ""
+    OSS_LOGIN_ENCRYPTED_BODY: SecretStr = SecretStr("")
+    OSS_LOGIN_ENCRYPT_KEY: SecretStr = SecretStr("")
+    OSS_CONNECT_TIMEOUT_SECONDS: int = Field(default=5, gt=0)
+    OSS_READ_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
+    OSS_TOKEN_SAFETY_WINDOW_SECONDS: int = Field(default=60, ge=0)
+    OSS_UPLOAD_PURPOSE_CODE: str = "geo-document"
+
     # 业务 API 鉴权（O7）
     API_AUTH_ENABLED: bool = False
     API_AUTH_DEFAULT_TENANT_ID: int = 1
@@ -527,6 +539,8 @@ class Settings(BaseSettings):
         "SCHEDULER_POLL_SECONDS",
         "REPORT_RETENTION_DAYS",
         "REPORT_PDF_RENDER_TIMEOUT_MS",
+        "OSS_CONNECT_TIMEOUT_SECONDS",
+        "OSS_READ_TIMEOUT_SECONDS",
     )
     @classmethod
     def validate_positive_int(cls, value: int) -> int:
@@ -688,6 +702,19 @@ class Settings(BaseSettings):
                         "ANALYTICS_CACHE_REDIS_HOST must not use localhost "
                         "or test hosts when APP_ENV=prod"
                     )
+            # 新报告统一 OSS-only：生产缺少必需 OSS 凭证时 fail-fast
+            if not self.OSS_BASE_URL.strip():
+                raise ValueError("OSS_BASE_URL is required when APP_ENV=prod")
+            if not self.OSS_CLIENT_ID.strip():
+                raise ValueError("OSS_CLIENT_ID is required when APP_ENV=prod")
+            if not self.OSS_LOGIN_ENCRYPTED_BODY.get_secret_value().strip():
+                raise ValueError(
+                    "OSS_LOGIN_ENCRYPTED_BODY is required when APP_ENV=prod"
+                )
+            if not self.OSS_LOGIN_ENCRYPT_KEY.get_secret_value().strip():
+                raise ValueError(
+                    "OSS_LOGIN_ENCRYPT_KEY is required when APP_ENV=prod"
+                )
 
         return self
 
@@ -804,6 +831,15 @@ class Settings(BaseSettings):
                 "pdf_engine": self.REPORT_PDF_ENGINE,
                 "pdf_enable_fallback": self.REPORT_PDF_ENABLE_FALLBACK,
                 "preview_enabled": self.REPORT_PREVIEW_ENABLED,
+                "oss": {
+                    "base_url": self.OSS_BASE_URL or None,
+                    "purpose_code": self.OSS_UPLOAD_PURPOSE_CODE,
+                    "has_credentials": bool(
+                        self.OSS_CLIENT_ID.strip()
+                        and self.OSS_LOGIN_ENCRYPTED_BODY.get_secret_value().strip()
+                        and self.OSS_LOGIN_ENCRYPT_KEY.get_secret_value().strip()
+                    ),
+                },
             },
             "api_auth": {
                 "enabled": self.API_AUTH_ENABLED,

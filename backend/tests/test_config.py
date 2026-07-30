@@ -119,6 +119,14 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "REPORT_CHROMIUM_EXECUTABLE_PATH",
         "REPORT_PDF_RENDER_TIMEOUT_MS",
         "REPORT_PREVIEW_ENABLED",
+        "OSS_BASE_URL",
+        "OSS_CLIENT_ID",
+        "OSS_LOGIN_ENCRYPTED_BODY",
+        "OSS_LOGIN_ENCRYPT_KEY",
+        "OSS_CONNECT_TIMEOUT_SECONDS",
+        "OSS_READ_TIMEOUT_SECONDS",
+        "OSS_TOKEN_SAFETY_WINDOW_SECONDS",
+        "OSS_UPLOAD_PURPOSE_CODE",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
         "ANALYSIS_WORKER_PROCESSES",
@@ -205,6 +213,10 @@ def _prod_required_overrides() -> dict[str, object]:
         "API_AUTH_TOKEN_MAP_JSON": (
             '[{"token":"prod-token","tenant_id":1,"actor_id":1}]'
         ),
+        "OSS_BASE_URL": "https://oss.example.test",
+        "OSS_CLIENT_ID": "prod-client-id",
+        "OSS_LOGIN_ENCRYPTED_BODY": "prod-encrypted-body",
+        "OSS_LOGIN_ENCRYPT_KEY": "prod-encrypt-key",
     }
 
 
@@ -270,6 +282,10 @@ def test_prod_accepts_bearer_tokens_without_token_map_json(tmp_path, monkeypatch
         API_AUTH_ENABLED=True,
         API_AUTH_BEARER_TOKENS="prod-bearer-token",
         API_AUTH_TOKEN_MAP_JSON="[]",
+        OSS_BASE_URL="https://oss.example.test",
+        OSS_CLIENT_ID="prod-client-id",
+        OSS_LOGIN_ENCRYPTED_BODY="prod-encrypted-body",
+        OSS_LOGIN_ENCRYPT_KEY="prod-encrypt-key",
     )
 
     entries = settings.parsed_api_auth_token_entries()
@@ -307,6 +323,55 @@ def test_prod_molizhishu_accepts_explicit_env_vars(tmp_path, monkeypatch):
 
     assert settings.MOLIZHISHU_ENABLED is True
     assert settings.MOLIZHISHU_PROVIDER_BATCH_ENABLED is True
+
+
+def test_oss_settings_defaults_optional():
+    settings = make_settings()
+    assert settings.OSS_BASE_URL == ""
+    assert settings.OSS_CLIENT_ID == ""
+    assert settings.OSS_UPLOAD_PURPOSE_CODE == "geo-document"
+    assert settings.OSS_TOKEN_SAFETY_WINDOW_SECONDS == 60
+    assert settings.OSS_CONNECT_TIMEOUT_SECONDS == 5
+    assert settings.OSS_READ_TIMEOUT_SECONDS == 30
+
+
+def test_oss_prod_requires_credentials(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    overrides = _prod_required_overrides()
+    overrides.pop("OSS_BASE_URL")
+    with pytest.raises(ValidationError, match="OSS_BASE_URL"):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+
+
+def test_oss_prod_requires_encrypt_key(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    overrides = _prod_required_overrides()
+    overrides.pop("OSS_LOGIN_ENCRYPT_KEY")
+    with pytest.raises(ValidationError, match="OSS_LOGIN_ENCRYPT_KEY"):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+
+
+def test_oss_prod_accepts_full_credentials(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path), **_prod_required_overrides())
+    assert settings.OSS_BASE_URL == "https://oss.example.test"
+    assert settings.OSS_LOGIN_ENCRYPTED_BODY.get_secret_value() == "prod-encrypted-body"
+
+
+def test_runtime_summary_oss_block_desensitized():
+    settings = make_settings(
+        OSS_BASE_URL="https://oss.example.test",
+        OSS_CLIENT_ID="cid",
+        OSS_LOGIN_ENCRYPTED_BODY="secret-body",
+        OSS_LOGIN_ENCRYPT_KEY="secret-key",
+    )
+    summary = settings.runtime_summary()
+    oss = summary["report"]["oss"]
+    assert oss["base_url"] == "https://oss.example.test"
+    assert oss["purpose_code"] == "geo-document"
+    assert oss["has_credentials"] is True
+    rendered = repr(summary)
+    assert "secret-body" not in rendered and "secret-key" not in rendered
 
 
 def test_runtime_summary_includes_molizhishu_runtime_flags(tmp_path):

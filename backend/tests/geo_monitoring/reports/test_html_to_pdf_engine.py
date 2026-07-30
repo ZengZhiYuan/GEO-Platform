@@ -165,17 +165,16 @@ def test_report_marked_failed_when_chromium_fails_without_fallback(
             status="pending",
             format="pdf",
             file_name="report.pdf",
-            relative_storage_path=(
-                f"{analyzed_run['project_id']}/{analyzed_run['run_id']}/77.pdf"
-            ),
+            relative_storage_path=None,
+            report_type="single_run",
         )
         db.add(report)
         db.commit()
         report_id = report.id
 
     with session_factory() as db:
-        with pytest.raises(Exception):
-            generate_report_content(db, report_id, storage=storage)
+        # 渲染失败时，OSS-only 管线捕获异常并标记 failed（不再 re-raise，避免无限重试）
+        generate_report_content(db, report_id, storage=storage)
         row = db.get(GeoReport, report_id)
         assert row.status == "failed"
         assert row.error_message

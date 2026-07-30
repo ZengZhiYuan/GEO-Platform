@@ -72,6 +72,9 @@ BRAND_SENTIMENT_NAME = (
 PROJECT_PROVIDER_SCREENSHOT_NAME = (
     "20260728_0027-geo_monitoring_0027_project_provider_screenshot.py"
 )
+REPORT_PERIOD_OSS_NAME = (
+    "20260729_0028-geo_monitoring_0028_report_period_oss.py"
+)
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -100,6 +103,7 @@ EXPECTED_MIGRATIONS = [
     PERIOD_RUN_LOOKUP_INDEX_NAME,
     BRAND_SENTIMENT_NAME,
     PROJECT_PROVIDER_SCREENSHOT_NAME,
+    REPORT_PERIOD_OSS_NAME,
 ]
 
 
@@ -117,7 +121,7 @@ def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
 
-    assert script_directory.get_heads() == ["geo_monitoring_0027"]
+    assert script_directory.get_heads() == ["geo_monitoring_0028"]
 
 
 def test_baseline_contains_only_monitoring_business_tables():
