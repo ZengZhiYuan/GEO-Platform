@@ -326,6 +326,8 @@ def test_answer_detail_endpoint_returns_citations_and_brand_results(db, client):
     detail = client.get(f"/api/geo-monitoring/answers/{answer.id}").json()["data"]
     assert listed["total"] == 1
     assert detail["raw_text"] == "回答"
+    # Prompt 默认 prompt_type=generic → 字典映射「品类情绪」
+    assert detail["prompt_type_label"] == "品类情绪"
     assert len(detail["citations"]) == 1
     assert detail["citations"][0]["source_type"] is None
     assert detail["citations"][0]["source_type_name"] is None

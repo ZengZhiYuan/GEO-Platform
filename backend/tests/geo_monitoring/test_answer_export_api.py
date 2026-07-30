@@ -148,6 +148,7 @@ def test_answer_detail_includes_prompt_and_metadata(client, session_factory):
     data = body["data"]
     assert data["prompt_text"] == "哪个文旅品牌更值得推荐？"
     assert data["prompt_type"] == "brand_recommendation"
+    assert data["prompt_type_label"] == "品牌推荐"
     assert data["reasoning_text"] == "比较各品牌优势。"
     assert data["search_keywords"] == ["杭州文旅", "宋城"]
     assert data["raw_response_safe"] is not None
@@ -603,7 +604,7 @@ def _seed_two_answers(session_factory):
             prompt_set_id=prompt_set.id,
             prompt_code="batch-q1",
             prompt_text="批量详情问题",
-            prompt_type="brand_recommendation",
+            prompt_type="category_recommendation",
         )
         db.add(prompt)
         db.flush()
@@ -669,7 +670,10 @@ def test_batch_answer_detail_returns_items_in_request_order(client, session_fact
     assert [item["id"] for item in items] == [id_b, id_a]
     assert items[0]["raw_text"] == "回答乙"
     assert items[0]["prompt_text"] == "批量详情问题"
+    assert items[0]["prompt_type"] == "category_recommendation"
+    assert items[0]["prompt_type_label"] == "品类推荐"
     assert items[1]["raw_text"] == "回答甲"
+    assert items[1]["prompt_type_label"] == "品类推荐"
 
 
 def test_batch_answer_detail_dedupes_preserving_first_order(client, session_factory):

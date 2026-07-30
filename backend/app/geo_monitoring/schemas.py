@@ -1074,6 +1074,7 @@ class AnswerRead(BaseModel):
 class AnswerDetailRead(AnswerRead):
     prompt_text: str
     prompt_type: str
+    prompt_type_label: str
     reasoning_text: str | None = None
     reasoning_summary: str | None = None
     reasoning_content: str | None = None
