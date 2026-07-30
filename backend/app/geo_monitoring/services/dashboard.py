@@ -76,8 +76,9 @@ _PLATFORM_SCOPE_VALUES = frozenset(
 )
 # overall 聚合下需要确定性求和的计数类指标（numerator 即计数值）。
 _OVERALL_SUM_COUNT_METRICS = frozenset({"brand_mention_total_count"})
-# 标量指标：仅 metric_value 有值，缺少 numerator/denominator，跨平台无可靠聚合口径。
-_OVERALL_UNSUPPORTED_METRICS = frozenset({"average_mention_rank", "share_of_voice"})
+# 标量指标 overall：不再走快照 num/den 聚合，改由 trend_realtime Answer 实时重算。
+# 保留空集合以便 _build_overall_trend_page 对未来新增标量仍可显式拦截。
+_OVERALL_UNSUPPORTED_METRICS: frozenset[str] = frozenset()
 # 比率类指标中 numerator 为小数（指数排名价值分子 p**(r-1)），overall 聚合必须用 Decimal 除法，禁止 int() 截断。
 _OVERALL_DECIMAL_RATIO_METRICS = frozenset({"brand_rank_score"})
 # 预计算整体标量指标（如综合排名）：由分析链路提前算好整体序数，整体趋势直接读取
@@ -139,6 +140,25 @@ def _validate_trend_brand_scope(
 
 def _run_dates_map(scope: AnalysisScope) -> dict[int, str]:
     return {run_id: local_day.isoformat() for run_id, local_day in scope.run_dates}
+
+
+def _load_run_completed_at(
+    db: Session,
+    run_ids: Collection[int],
+) -> dict[int, datetime]:
+    """批量加载 MonitorRun.completed_at；history scope 保证非空。"""
+    if not run_ids:
+        return {}
+    rows = db.execute(
+        select(MonitorRun.id, MonitorRun.completed_at).where(
+            MonitorRun.id.in_(tuple(run_ids))
+        )
+    ).all()
+    result: dict[int, datetime] = {}
+    for run_id, completed_at in rows:
+        if completed_at is not None:
+            result[int(run_id)] = completed_at
+    return result
 
 
 def _attach_data_date(
@@ -928,6 +948,37 @@ def build_project_trends(
             message="platform_code 与 platform_codes 不能同时传入",
         )
     _validate_trend_brand_scope(db, project_id, brand_id, brand_ids)
+
+    # share_of_voice / average_mention_rank + overall：不读 metric 快照，
+    # 以 history scope run 为时间轴，在所选平台 Answer 并集上实时重算。
+    from app.geo_monitoring.services.trend_realtime import (
+        build_overall_scalar_trend_page,
+        is_overall_realtime_scalar_metric,
+    )
+
+    if (
+        is_overall_realtime_scalar_metric(resolved_metric_code)
+        and platform_scope == PLATFORM_SCOPE_OVERALL
+    ):
+        run_completed_at = _load_run_completed_at(db, run_ids)
+        return _trend_page_with_scope(
+            build_overall_scalar_trend_page(
+                db,
+                project_id=project_id,
+                metric_code=resolved_metric_code,
+                brand_id=brand_id,
+                brand_ids=brand_ids,
+                platform_codes=normalized_platform_codes,
+                run_ids=run_ids,
+                run_dates=run_dates,
+                run_completed_at=run_completed_at,
+                prompt_set_version=scope.prompt_set_version,
+                collection_source=scope.collection_source or "official",
+                page=page,
+                page_size=page_size,
+            ),
+            scope,
+        )
 
     conditions: list[Any] = [
         MetricSnapshot.project_id == project_id,

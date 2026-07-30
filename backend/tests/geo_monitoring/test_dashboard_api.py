@@ -8,13 +8,13 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.geo_monitoring.analysis.metrics import compute_rate
 
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
-from app.geo_monitoring.models import Brand
-from app.geo_monitoring.services.analysis import PlatformAnalysis
+from app.geo_monitoring.models import Brand, MonitorRun
+from app.geo_monitoring.services.analysis import MetricSnapshot, PlatformAnalysis
 from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
 from tests.geo_monitoring.agents.test_graph import _seed_run
 from app.geo_monitoring.services import competitor_analysis as competitor_analysis_service
@@ -1177,13 +1177,123 @@ def test_project_trends_overall_with_platform_code_rejected(client, analyzed_run
     assert response.json()["code"] == 40061
 
 
-def test_project_trends_overall_rejects_scalar_metric(client, analyzed_run):
-    """缺少 numerator/denominator 的标量指标在 overall 下返回明确错误。"""
+def test_project_trends_overall_share_of_voice_recomputes_from_answers(
+    client, session_factory
+):
+    """share_of_voice + overall 不再 40064，从 Answer 合并池实时重算。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        project_id = seeded["project_id"]
+        run_id = seeded["run_id"]
+        target_id = seeded["target_brand_id"]
+        # history scope 需要 completed_at
+        run = db.execute(select(MonitorRun).where(MonitorRun.id == run_id)).scalar_one()
+        stamp = datetime(2026, 7, 30, 12, 0, 0)
+        run.completed_at = stamp
+        run.finished_at = stamp
+        run.analysis_status = "completed"
+        run.status = "completed"
+        db.commit()
+
     response = client.get(
-        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/trends",
-        params={"metric_code": "average_mention_rank", "platform_scope": "overall"},
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "share_of_voice",
+            "platform_scope": "overall",
+            "platform_codes": ["qwen", "deepseek"],
+            "brand_id": target_id,
+            "page": 1,
+            "page_size": 50,
+        },
     )
-    assert response.json()["code"] == 40064
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["total"] >= 1
+    item = body["data"]["items"][0]
+    assert item["metric_code"] == "share_of_voice"
+    assert item["platform_code"] is None
+    assert item["platform_scope"] == "overall"
+    assert item["brand_id"] == target_id
+    assert "is_comparable" not in item
+    # _seed_run 两平台均提及目标品牌与竞品 → SOV 可算
+    assert item["metric_value"] is not None
+    assert item["numerator"] is not None
+    assert item["denominator"] is not None
+
+
+def test_project_trends_overall_average_mention_rank_recomputes(
+    client, session_factory
+):
+    """average_mention_rank + overall 从 Answer 合并池实时重算，不再 40064。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        project_id = seeded["project_id"]
+        run_id = seeded["run_id"]
+        target_id = seeded["target_brand_id"]
+        run = db.execute(select(MonitorRun).where(MonitorRun.id == run_id)).scalar_one()
+        stamp = datetime(2026, 7, 30, 12, 0, 0)
+        run.completed_at = stamp
+        run.finished_at = stamp
+        run.analysis_status = "completed"
+        run.status = "completed"
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "average_mention_rank",
+            "platform_scope": "overall",
+            "brand_id": target_id,
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["total"] >= 1
+    item = body["data"]["items"][0]
+    assert item["metric_code"] == "average_mention_rank"
+    assert item["platform_scope"] == "overall"
+    assert item["platform_code"] is None
+    assert item["numerator"] is None
+    assert item["denominator"] is None
+    assert "is_comparable" not in item
+    assert item["metric_value"] is not None
+
+
+def test_project_trends_overall_share_of_voice_readonly_snapshots(
+    client, session_factory
+):
+    """实时路径不写 MetricSnapshot。"""
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        project_id = seeded["project_id"]
+        run_id = seeded["run_id"]
+        target_id = seeded["target_brand_id"]
+        run = db.execute(select(MonitorRun).where(MonitorRun.id == run_id)).scalar_one()
+        stamp = datetime(2026, 7, 30, 12, 0, 0)
+        run.completed_at = stamp
+        run.finished_at = stamp
+        run.analysis_status = "completed"
+        run.status = "completed"
+        before = db.execute(
+            select(func.count()).select_from(MetricSnapshot)
+        ).scalar_one()
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "share_of_voice",
+            "platform_scope": "overall",
+            "brand_id": target_id,
+        },
+    )
+    assert response.json()["code"] == 0
+
+    with session_factory() as db:
+        after = db.execute(
+            select(func.count()).select_from(MetricSnapshot)
+        ).scalar_one()
+    assert after == before
 
 
 def test_project_trends_brand_ids_returns_multiple_brands(client, session_factory):
