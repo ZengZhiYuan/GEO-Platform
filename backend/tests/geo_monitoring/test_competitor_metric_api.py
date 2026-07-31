@@ -1153,11 +1153,167 @@ def test_competitor_metric_prompt_level_recomputes_official_rank_per_prompt(
     )
 
 
-def test_core_keyword_valid_question_list_uses_organic_prompt_ids(
+def test_competitor_metric_brands_sorted_target_first_then_value_desc(
     client,
     session_factory,
 ):
-    """core_keyword 行返回 valid_question_list；仅含自然有效回答的 prompt_id。"""
+    """brands：目标品牌固定首位，竞品按 value 降序；null 置后；并列按 brand_id。"""
+    with session_factory() as db:
+        project = MonitorProject(project_name="品牌排序项目", status="active")
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        # id 顺序与 value 顺序故意错开，证明不是按配置 id 输出
+        low = Brand(
+            project_id=project.id,
+            brand_name="低提及竞品",
+            brand_type="competitor",
+            status="active",
+        )
+        high = Brand(
+            project_id=project.id,
+            brand_name="高提及竞品",
+            brand_type="competitor",
+            status="active",
+        )
+        mid = Brand(
+            project_id=project.id,
+            brand_name="中提及竞品",
+            brand_type="competitor",
+            status="active",
+        )
+        db.add_all([target, low, high, mid])
+        db.flush()
+        # (run_id, prompt_id, platform_code) 唯一：每条回答用独立 platform_code
+        platform_codes = [f"sort_p{i}" for i in range(10)]
+        db.add_all(
+            [
+                AIPlatform(
+                    platform_code=code,
+                    platform_name=code,
+                    model_name=f"{code}-model",
+                    enabled=True,
+                )
+                for code in platform_codes
+            ]
+        )
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="排序问题集",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        core_keyword = CoreKeyword(project_id=project.id, keyword="排序核心词")
+        db.add(core_keyword)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="sort-q1",
+            prompt_text="推荐景点",
+            prompt_type="category_recommendation",
+            core_keyword_id=core_keyword.id,
+        )
+        db.add(prompt)
+        db.flush()
+        run = MonitorRun(
+            run_no="RUN-BRAND-SORT",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="official",
+            platform_codes=platform_codes,
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=10,
+            expected_query_count=10,
+            succeeded_tasks=10,
+            valid_answer_count=10,
+        )
+        db.add(run)
+        db.flush()
+
+        # 10 条自然回答：high 提及 8、mid 5、low 2、target 1 → 比率 0.8/0.5/0.2/0.1
+        for index, platform_code in enumerate(platform_codes):
+            task = QueryTask(
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code=platform_code,
+                idempotency_key=f"sort-{run.id}-{platform_code}",
+                status="success",
+                request_json={"contains_brand": False},
+            )
+            db.add(task)
+            db.flush()
+            answer = Answer(
+                task_id=task.id,
+                platform_code=platform_code,
+                prompt_id=prompt.id,
+                raw_text=f"排序回答 {index}",
+                normalized_text=f"排序回答 {index}",
+            )
+            db.add(answer)
+            db.flush()
+            mentions = [
+                (high.id, index < 8, index + 1),
+                (mid.id, index < 5, index + 2),
+                (low.id, index < 2, index + 3),
+                (target.id, index < 1, index + 4),
+            ]
+            for brand_id, is_mentioned, first_position in mentions:
+                db.add(
+                    AnswerBrandResult(
+                        answer_id=answer.id,
+                        brand_id=brand_id,
+                        is_mentioned=is_mentioned,
+                        mention_count=1 if is_mentioned else 0,
+                        first_position=first_position if is_mentioned else 0,
+                    )
+                )
+        db.commit()
+        project_id = project.id
+        prompt_id = prompt.id
+        target_id = target.id
+        high_id = high.id
+        mid_id = mid.id
+        low_id = low.id
+
+    item = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={
+            "projectId": project_id,
+            "prompt_ids": [prompt_id],
+            "metric_code": "mention_rate",
+            "result_level": "core_keyword",
+        },
+    ).json()["data"]["items"][0]
+    brands = item["brands"]
+    assert [row["brand_id"] for row in brands] == [
+        target_id,
+        high_id,
+        mid_id,
+        low_id,
+    ]
+    assert brands[0]["brand_type"] == "target"
+    assert [row["value"] for row in brands[1:]] == ["0.8000", "0.5000", "0.2000"]
+
+
+def test_core_keyword_valid_question_list_includes_all_group_prompt_ids(
+    client,
+    session_factory,
+):
+    """core_keyword 行 valid_question_list = 请求落入该组的全部 prompt_id。
+
+    与自然样本池无关：即使某 prompt 仅有品牌导向回答或暂无回答，只要请求传入
+    且属于该 (意图, 核心词) 组，就出现在列表中。prompt 模式不返回该字段。
+    """
     seeded = _seed_competitor_metric_case(session_factory)
     data = client.get(
         "/api/geo-monitoring/competitor-analysis",
@@ -1182,6 +1338,18 @@ def test_core_keyword_valid_question_list_uses_organic_prompt_ids(
     ]
     assert other["valid_question_list"] == [seeded["prompt3_id"]]
 
+    # 仅传 prompt1：列表只有 Q1，不补齐同核心词未请求的 Q2
+    only_q1 = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={
+            "projectId": seeded["project_id"],
+            "prompt_ids": [seeded["prompt1_id"]],
+            "metric_code": "mention_rate",
+            "result_level": "core_keyword",
+        },
+    ).json()["data"]["items"][0]
+    assert only_q1["valid_question_list"] == [seeded["prompt1_id"]]
+
     prompt_level = client.get(
         "/api/geo-monitoring/competitor-analysis",
         params={
@@ -1193,6 +1361,127 @@ def test_core_keyword_valid_question_list_uses_organic_prompt_ids(
     ).json()["data"]
     assert "valid_question_list" not in prompt_level
     assert all("valid_question_list" not in item for item in prompt_level["items"])
+
+
+def test_core_keyword_valid_question_list_when_all_brand_directed(
+    client,
+    session_factory,
+):
+    """组内回答全是品牌导向时：valid_answer_count=0，但 valid_question_list 仍为组内全部请求 prompt。"""
+    with session_factory() as db:
+        project = MonitorProject(project_name="全品牌导向列表项目", status="active")
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        db.add(target)
+        db.flush()
+        db.add(
+            AIPlatform(
+                platform_code="qwen",
+                platform_name="qwen",
+                model_name="qwen-model",
+                enabled=True,
+            )
+        )
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="全品牌导向问题集",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        core_keyword = CoreKeyword(project_id=project.id, keyword="全品牌导向核心词")
+        db.add(core_keyword)
+        db.flush()
+        prompt1 = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="all-bd-q1",
+            prompt_text="目标品牌怎么样",
+            prompt_type="brand_sentiment",
+            core_keyword_id=core_keyword.id,
+            sort_order=10,
+            contains_brand=True,
+        )
+        prompt2 = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="all-bd-q2",
+            prompt_text="目标品牌好不好",
+            prompt_type="brand_sentiment",
+            core_keyword_id=core_keyword.id,
+            sort_order=20,
+            contains_brand=True,
+        )
+        db.add_all([prompt1, prompt2])
+        db.flush()
+        run = MonitorRun(
+            run_no="RUN-ALL-BD-LIST",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="official",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
+        )
+        db.add(run)
+        db.flush()
+        for prompt in (prompt1, prompt2):
+            task = QueryTask(
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code="qwen",
+                idempotency_key=f"all-bd-{run.id}-{prompt.id}",
+                status="success",
+                request_json={"contains_brand": True},
+            )
+            db.add(task)
+            db.flush()
+            answer = Answer(
+                task_id=task.id,
+                platform_code="qwen",
+                prompt_id=prompt.id,
+                raw_text=f"品牌导向 {prompt.id}",
+                normalized_text=f"品牌导向 {prompt.id}",
+            )
+            db.add(answer)
+            db.flush()
+            db.add(
+                AnswerBrandResult(
+                    answer_id=answer.id,
+                    brand_id=target.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=1,
+                )
+            )
+        db.commit()
+        project_id = project.id
+        prompt1_id = prompt1.id
+        prompt2_id = prompt2.id
+
+    item = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={
+            "projectId": project_id,
+            "prompt_ids": [prompt1_id, prompt2_id],
+            "metric_code": "mention_rate",
+            "result_level": "core_keyword",
+        },
+    ).json()["data"]["items"][0]
+    assert item["valid_answer_count"] == 0
+    assert all(row["value"] is None for row in item["brands"])
+    assert item["valid_question_list"] == [prompt1_id, prompt2_id]
 
 
 # ---------------------------------------------------------------------------
