@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 
-from app.geo_monitoring.reports.oss_login_crypto import (
+from app.core.oss_login_crypto import (
     encrypt_oss_login_request,
     validate_oss_rsa_public_key,
 )

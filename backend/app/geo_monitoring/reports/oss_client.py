@@ -136,7 +136,7 @@ class OSSClient:
             self._expires_at = 0.0
 
     def _login(self) -> tuple[str, int]:
-        from app.geo_monitoring.reports.oss_login_crypto import encrypt_oss_login_request
+        from app.core.oss_login_crypto import encrypt_oss_login_request
 
         # 每次登录现场加密（与 Postman 前置脚本同口径），不落库、不缓存密文。
         encrypted_body, encrypt_key = encrypt_oss_login_request(
