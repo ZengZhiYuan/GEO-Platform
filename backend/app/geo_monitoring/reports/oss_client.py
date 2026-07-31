@@ -26,6 +26,7 @@ from typing import Any, Callable
 
 import httpx
 
+from app.core.logging import redact_sensitive_text
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -236,6 +237,28 @@ class OSSClient:
 
             body = self._parse_json(resp, step)
             if body.get("code") != 200:
+                upstream_message = redact_sensitive_text(
+                    str(body.get("msg") or body.get("message") or "")
+                )[:160]
+                trace_id = next(
+                    (
+                        resp.headers.get(header_name)
+                        for header_name in (
+                            "x-request-id",
+                            "x-trace-id",
+                            "trace-id",
+                        )
+                        if resp.headers.get(header_name)
+                    ),
+                    None,
+                )
+                logger.warning(
+                    "oss step=%s business_code=%s upstream_message=%s trace_id=%s",
+                    step,
+                    body.get("code"),
+                    upstream_message,
+                    trace_id,
+                )
                 raise OSSUnrecoverableError(
                     f"oss step={step} business_code={body.get('code')}"
                 )

@@ -198,6 +198,32 @@ def test_business_code_not_200_is_unrecoverable():
         c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf")
 
 
+def test_business_code_logs_redacted_upstream_message_and_trace_id(caplog):
+    def handler(request):
+        if request.url.path == "/auth/login":
+            return _login_resp()
+        return httpx.Response(
+            200,
+            headers={"X-Request-ID": "req-123"},
+            json={
+                "code": 500,
+                "msg": "upload rejected for Bearer SECRET-TOKEN",
+            },
+        )
+
+    c = _client(httpx.MockTransport(handler))
+    caplog.set_level("WARNING", logger="app.geo_monitoring.reports.oss_client")
+
+    with pytest.raises(
+        OSSUnrecoverableError, match="oss step=upload business_code=500"
+    ):
+        c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf")
+
+    assert "business_code=500" in caplog.text
+    assert "trace_id=req-123" in caplog.text
+    assert "SECRET-TOKEN" not in caplog.text
+
+
 def test_upload_requires_ossid():
     def handler(request):
         if request.url.path == "/auth/login":
