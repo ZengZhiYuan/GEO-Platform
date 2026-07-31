@@ -375,6 +375,19 @@ def test_prod_jenkins_worker_and_scheduler_restarts_are_guarded_and_required():
     assert "docker compose up -d --no-build --pull never api" in deploy_stage
 
 
+def test_prod_jenkins_reconstructs_all_background_services_after_ssh_argument_splitting():
+    jenkinsfile = read_root_file("Jenkinsfile.prod")
+    deploy_stage = jenkinsfile.split("stage('Transfer and Deploy')", 1)[1].split(
+        "post {", 1
+    )[0]
+    remote_deploy = deploy_stage.split("<<'REMOTE_DEPLOY'", 1)[1].split(
+        "REMOTE_DEPLOY", 1
+    )[0]
+
+    assert 'RESTART_BACKGROUND_SERVICES="${*:6}"' in remote_deploy
+    assert 'RESTART_BACKGROUND_SERVICES="$6"' not in remote_deploy
+
+
 def test_prod_jenkins_preserves_release_order_after_docker_load():
     jenkinsfile = read_root_file("Jenkinsfile.prod")
 
