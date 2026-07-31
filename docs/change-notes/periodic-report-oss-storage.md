@@ -12,7 +12,8 @@
 ### 新增
 
 - `GET /api/geo-monitoring/projects/{project_id}/reports`：项目报告中心。
-  - 查询参数：`page`、`page_size`、`report_type`、`status`、`start_at`、`end_at`。
+  - 查询参数：`page`、`page_size`、`report_type`、`status`（**默认 `completed`**）、`start_at`、`end_at`、`keyword`。
+  - 报告中心默认只返回已完成报告；显式传 `status=pending|generating|failed` 可查其它状态。
   - 时间筛选按周期相交：`period_end > start_at` 且 `period_start < end_at`；传入任一时间边界时只返回周期报告（`single_run` 不参与）。
   - 项目级租户隔离；标准分页结构 `items/total/page/page_size`。
   - 报告项新增字段：`run_id`（可空）、`report_type`、`period_start`、`period_end`、`oss_id`、`relative_storage_path`（可空）。

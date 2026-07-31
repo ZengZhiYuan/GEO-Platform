@@ -201,13 +201,14 @@ def create_periodic_report_for_project(
 
 
 @router.get("/projects/{project_id}/reports", summary="分页查询项目报告中心")
-# 项目级报告中心：支持 report_type/status/周期相交/报告名称模糊筛选与租户隔离
+# 项目级报告中心：支持 report_type/status/周期相交/报告名称模糊筛选与租户隔离。
+# status 默认 completed，避免报告中心混入 pending/generating/failed。
 def list_reports_for_project(
     project_id: int = Path(..., ge=1),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     report_type: str | None = Query(None),
-    status: str | None = Query(None),
+    status: str = Query("completed", description="报告状态；默认 completed"),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
     keyword: str | None = Query(None, max_length=200, description="按报告名称 file_name 模糊搜索"),
