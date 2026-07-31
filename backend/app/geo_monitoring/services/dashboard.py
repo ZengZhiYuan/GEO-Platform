@@ -882,18 +882,13 @@ def build_project_trends(
 
     has_brand_dimension = brand_id is not None or bool(brand_ids)
 
-    # 预计算标量指标（如 comprehensive_rank）：序数不可作为比率聚合，必须固定 platform_scope=overall。
+    # 预计算标量指标（如 comprehensive_rank）：支持跨平台整体、单平台与多平台实时组合。
     # 全品牌合法（不再强制 brand_id/brand_ids；Task 4 补 precomputed 无品牌条件）。
     # 平台范围归一化后分派三条只读路径：
     #   - 无平台过滤            -> 整体快照(platform_code IS NULL)
     #   - 单平台(code/去重后 1 个) -> 单平台快照(platform_code == code)
-    #   - 多平台(去重后 >=2 个) -> 所选平台 Anser 全集实时重算，不写快照
+    #   - 多平台(去重后 >=2 个) -> 所选平台 Answer 全集实时重算，不写快照
     if public_metric_code in _OVERALL_PRECOMPUTED_SCALAR_METRICS:
-        if platform_scope != PLATFORM_SCOPE_OVERALL:
-            raise BusinessException(
-                code=40066,
-                message="comprehensive_rank 仅支持 platform_scope=overall",
-            )
         if platform_code and normalized_platform_codes:
             raise BusinessException(
                 code=40065,

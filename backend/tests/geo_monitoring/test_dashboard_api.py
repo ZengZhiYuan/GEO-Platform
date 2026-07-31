@@ -3335,10 +3335,10 @@ def _seed_comprehensive_rank_multi_platform_run(
     }
 
 
-def test_project_trends_brand_comprehensive_rank_default_scope_rejected(
+def test_project_trends_brand_comprehensive_rank_default_scope(
     client, session_factory
 ):
-    """brand_comprehensive_rank 默认 per_platform 作用域非法，返回 40066。"""
+    """comprehensive_rank 默认 per_platform 不再拒绝，返回空数据。"""
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",))
         project_id = seeded["project_id"]
@@ -3352,13 +3352,15 @@ def test_project_trends_brand_comprehensive_rank_default_scope_rejected(
             "brand_id": target_id,
         },
     )
-    assert response.json()["code"] == 40066
+    body = response.json()
+    assert body["code"] == 0
+    assert body["data"]["total"] == 0
 
 
-def test_project_trends_brand_comprehensive_rank_per_platform_rejected(
+def test_project_trends_brand_comprehensive_rank_per_platform(
     client, session_factory
 ):
-    """显式 platform_scope=per_platform 同样返回 40066。"""
+    """显式 platform_scope=per_platform 不再拒绝，返回空数据。"""
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",))
         project_id = seeded["project_id"]
@@ -3373,7 +3375,9 @@ def test_project_trends_brand_comprehensive_rank_per_platform_rejected(
             "platform_scope": "per_platform",
         },
     )
-    assert response.json()["code"] == 40066
+    body = response.json()
+    assert body["code"] == 0
+    assert body["data"]["total"] == 0
 
 
 def test_project_trends_comprehensive_rank_allows_all_brands(
