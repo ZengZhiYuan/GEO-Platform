@@ -22,6 +22,7 @@ _ENQUEUE_FAILED_MESSAGE = "周期报告入队失败"
 _QUARTER_LABELS = {1: "第一", 2: "第二", 3: "第三", 4: "第四"}
 # 与 GeoReport.file_name = String(255) 对齐，避免长品牌名在生产库插入失败。
 PERIODIC_FILE_NAME_MAX_LEN = 255
+_PDF_EXTENSION = ".pdf"
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,13 @@ def _fit_file_name(brand: str, period_suffix: str) -> str:
     return f"{brand[:brand_budget]}{period_suffix}"
 
 
+def _ensure_pdf_extension(file_name: str) -> str:
+    """为历史周期 PDF 文件名补齐扩展名，且不超过数据库字段上限。"""
+    if file_name.lower().endswith(_PDF_EXTENSION):
+        return file_name
+    return f"{file_name[: PERIODIC_FILE_NAME_MAX_LEN - len(_PDF_EXTENSION)]}{_PDF_EXTENSION}"
+
+
 def periodic_file_name(
     report_type: str,
     period_start: datetime,
@@ -62,23 +70,34 @@ def periodic_file_name(
     if report_type == "weekly":
         iso_year, iso_week, _ = period_start.isocalendar()
         return _fit_file_name(
-            brand, f" {iso_year} 年第 {iso_week} 周综合监测分析报告"
+            brand, f" {iso_year} 年第 {iso_week} 周综合监测分析报告.pdf"
         )
     if report_type == "monthly":
         return _fit_file_name(
-            brand, f" {period_start.year} 年 {period_start.month} 月综合监测分析报告"
+            brand, f" {period_start.year} 年 {period_start.month} 月综合监测分析报告.pdf"
         )
     if report_type == "quarterly":
         quarter = (period_start.month - 1) // 3 + 1
         return _fit_file_name(
             brand,
-            f" {period_start.year} 年{_QUARTER_LABELS[quarter]}季度综合监测分析报告",
+            f" {period_start.year} 年{_QUARTER_LABELS[quarter]}季度综合监测分析报告.pdf",
         )
     if report_type == "yearly":
         return _fit_file_name(
-            brand, f" {period_start.year} 年全年综合监测分析报告"
+            brand, f" {period_start.year} 年全年综合监测分析报告.pdf"
         )
     raise BusinessException(message=f"非法周期类型: {report_type}", code=40060)
+
+
+def _repair_existing_periodic_pdf_file_name(db: Session, report: GeoReport) -> None:
+    """在重试旧失败周期 PDF 前持久化其缺失的扩展名。"""
+    if report.format != "pdf":
+        return
+    repaired_name = _ensure_pdf_extension(report.file_name)
+    if repaired_name == report.file_name:
+        return
+    report.file_name = repaired_name
+    db.commit()
 
 
 def _resolve_target_brand_name(db: Session, project_id: int) -> str:
@@ -163,6 +182,7 @@ def trigger_periodic_report_for_project(
             return PeriodicReportTriggerResult(project_id, "completed", existing)
         if existing.status == "generating" and not is_stale_generating_report(existing):
             return PeriodicReportTriggerResult(project_id, "generating", existing)
+        _repair_existing_periodic_pdf_file_name(db, existing)
         enqueue_failed, error_message = _dispatch_if_requested(
             db, existing, request=request, dispatch_report=dispatch_report
         )
