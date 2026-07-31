@@ -1342,12 +1342,35 @@ def _group_competitor_metric_prompts(
     )
 
 
+def _competitor_metric_value_sort_key(value: Any) -> tuple[int, Decimal]:
+    """非目标品牌 value 排序键：null 最后；比率数值降序；整数名次升序。"""
+    if value is None:
+        return (1, Decimal("0"))
+    if isinstance(value, bool):
+        return (1, Decimal("0"))
+    if isinstance(value, int):
+        # comprehensive_rank：名次越小越好
+        return (0, Decimal(value))
+    try:
+        dec = Decimal(str(value))
+    except Exception:
+        return (1, Decimal("0"))
+    # mention_rate / topN：数值越大越好 → 取负实现降序
+    return (0, -dec)
+
+
 def _serialize_competitor_metric_brands(
     brands: list[Brand],
     *,
     value_by_brand_id: dict[int, Any],
 ) -> list[dict[str, Any]]:
-    return [
+    """序列化 brands 行并稳定排序。
+
+    - 目标品牌（brand_type=target）固定首位；
+    - 竞品按 value：比率类降序、comprehensive_rank 升序；null 置后；
+    - 并列时按 brand_id 升序。
+    """
+    rows = [
         {
             "brand_id": brand.id,
             "brand_name": brand.brand_name,
@@ -1356,6 +1379,14 @@ def _serialize_competitor_metric_brands(
         }
         for brand in brands
     ]
+    return sorted(
+        rows,
+        key=lambda row: (
+            0 if row["brand_type"] == "target" else 1,
+            *_competitor_metric_value_sort_key(row["value"]),
+            int(row["brand_id"]),
+        ),
+    )
 
 
 def _build_rate_metric_item(
@@ -1443,15 +1474,12 @@ def _provider_rank_histograms_from_answers(
 
 def _valid_question_list_for_group(
     prompts: tuple[_CompetitorMetricPromptMeta, ...],
-    organic_answers: list[Answer],
 ) -> list[int]:
-    """组内有序 prompt 中，至少贡献 1 条自然有效回答的 prompt_id。"""
-    answered_prompt_ids = {answer.prompt_id for answer in organic_answers}
-    return [
-        prompt.prompt_id
-        for prompt in prompts
-        if prompt.prompt_id in answered_prompt_ids
-    ]
+    """请求落入该组的全部 prompt_id（组内已按 sort_order → prompt_id 排序）。
+
+    与自然样本池无关：不反查核心词下未传入的 Prompt，也不因品牌导向/无回答剔除。
+    """
+    return [prompt.prompt_id for prompt in prompts]
 
 
 def _build_comprehensive_rank_metric_item(
@@ -1547,7 +1575,7 @@ def get_competitor_metric_table(
     - 强制 ``prompt_ids`` 作用域；回答一次性加载全部，仅在内存中分桶，不按核心词/Prompt N+1；
     - ``result_level="core_keyword"``：按 (意图, 核心词) 分组，组内所有 Prompt 的回答
       合并为一个 AnswerInput 列表后重算（不平均 Prompt 指标），返回多行，并附
-      ``valid_question_list``（有自然有效回答的 prompt_id）；
+      ``valid_question_list``（请求落入该组的全部 prompt_id，与自然池无关）；
     - ``result_level="prompt"``：要求所有 prompt 属同一核心词与同一意图（否则 422），
       按组内每个 Prompt 单独重算，返回明细行（无 ``valid_question_list``）；
     - 比率类指标（mention_rate/topN_rate）合并自然样本池后重算；
@@ -1627,7 +1655,6 @@ def get_competitor_metric_table(
                     "core_keyword": group.core_keyword,
                     "valid_question_list": _valid_question_list_for_group(
                         group.prompts,
-                        group_answers,
                     ),
                     **metric_item,
                 }
