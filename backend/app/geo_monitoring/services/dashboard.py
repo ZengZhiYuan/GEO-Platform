@@ -163,11 +163,23 @@ def _attach_data_date(
     return payload
 
 
+def _load_brand_name_map(db: Session, project_id: int) -> dict[int, str]:
+    """加载项目所有品牌名称映射 {brand_id: brand_name}。"""
+    rows = db.execute(
+        select(Brand.id, Brand.brand_name).where(
+            Brand.project_id == project_id,
+            Brand.is_deleted.is_(False),
+        )
+    ).all()
+    return {int(brand_id): str(brand_name) for brand_id, brand_name in rows}
+
+
 def _snapshot_trend_payload(
     row: MetricSnapshot,
     *,
     public_metric_code: str,
     platform_scope: str | None,
+    brand_name_by_id: dict[int, str] | None = None,
     data_date: str | None = None,
 ) -> dict[str, Any]:
     """单条快照序列化；per_platform 模式不引入新字段以保持旧客户端兼容。"""
@@ -175,6 +187,7 @@ def _snapshot_trend_payload(
         "run_id": row.run_id,
         "platform_code": row.platform_code,
         "brand_id": row.brand_id,
+        "brand_name": (brand_name_by_id or {}).get(row.brand_id) if row.brand_id is not None else None,
         "metric_code": public_metric_code,
         "numerator": str(row.numerator) if row.numerator is not None else None,
         "denominator": str(row.denominator) if row.denominator is not None else None,
@@ -210,6 +223,7 @@ def _build_per_platform_brand_trend_page(
     page: int,
     page_size: int,
     run_dates: dict[int, str],
+    brand_name_by_id: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """品牌维度 per_platform：候选 Run 已由 history scope 按日去重，此处不再按日二次筛选。"""
     total = db.scalar(
@@ -231,6 +245,7 @@ def _build_per_platform_brand_trend_page(
             row,
             public_metric_code=public_metric_code,
             platform_scope=None,
+            brand_name_by_id=brand_name_by_id,
             data_date=run_dates.get(row.run_id),
         )
         for row in rows
@@ -247,6 +262,7 @@ def _build_overall_trend_page(
     page: int,
     page_size: int,
     run_dates: dict[int, str],
+    brand_name_by_id: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """platform_scope=overall：用 SQL GROUP BY 聚合所有平台为整体趋势序列并分页。
 
@@ -348,6 +364,7 @@ def _build_overall_trend_page(
                 "run_id": row.run_id,
                 "platform_code": None,
                 "brand_id": row.brand_id,
+                "brand_name": (brand_name_by_id or {}).get(row.brand_id) if row.brand_id is not None else None,
                 "metric_code": public_metric_code,
                 "numerator": str(numerator),
                 "denominator": str(denominator),
@@ -476,6 +493,7 @@ def _precomputed_overall_trend_payload(
     *,
     public_metric_code: str,
     platform_scope: str,
+    brand_name_by_id: dict[int, str] | None = None,
     baseline: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """序列化预计算整体标量趋势行，并按基线计算跨运行可比性。
@@ -512,6 +530,7 @@ def _precomputed_overall_trend_payload(
         "run_id": row.run_id,
         "platform_code": row.platform_code,
         "brand_id": row.brand_id,
+        "brand_name": (brand_name_by_id or {}).get(row.brand_id) if row.brand_id is not None else None,
         "metric_code": public_metric_code,
         "numerator": None,
         "denominator": None,
@@ -520,7 +539,6 @@ def _precomputed_overall_trend_payload(
         "snapshot_at": row.snapshot_at.isoformat(),
         "completeness_rate": str(row.completeness_rate),
         "platform_scope": platform_scope,
-        "rank_score": rank_score,
         "rank_score": rank_score,
         "cohort_size": cohort_size,
         "ranking_scope": ranking_scope,
@@ -599,6 +617,7 @@ def _build_precomputed_overall_trend_page(
     page: int,
     page_size: int,
     platform_code: str | None = None,
+    brand_name_by_id: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """预计算标量指标（如 comprehensive_rank）的快照趋势序列。
 
@@ -634,6 +653,7 @@ def _build_precomputed_overall_trend_page(
                 row,
                 public_metric_code=public_metric_code,
                 platform_scope=PLATFORM_SCOPE_PER_PLATFORM if platform_code else PLATFORM_SCOPE_OVERALL,
+                brand_name_by_id=brand_name_by_id,
                 baseline=baseline_metadata_by_brand.get(row.brand_id),
             ),
             run_dates,
@@ -656,6 +676,7 @@ def _build_multi_platform_combo_trend_page(
     run_dates: dict[int, str],
     page: int,
     page_size: int,
+    brand_name_by_id: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """多平台组合实时趋势：候选点来自整体快照(platform_code IS NULL)，按归一化平台组合在所选平台 Anser 全集上重算。
 
@@ -806,6 +827,7 @@ def _build_multi_platform_combo_trend_page(
                 "run_id": row.run_id,
                 "platform_code": None,
                 "brand_id": row.brand_id,
+                "brand_name": (brand_name_by_id or {}).get(row.brand_id) if row.brand_id is not None else None,
                 "metric_code": public_metric_code,
                 "numerator": None,
                 "denominator": None,
@@ -869,6 +891,9 @@ def build_project_trends(
     run_dates = _run_dates_map(scope)
     run_ids = scope.run_ids
 
+    # 加载品牌名称映射，供所有输出路径使用
+    brand_name_by_id = _load_brand_name_map(db, project_id)
+
     normalized_platform_codes = _normalize_trend_platform_codes(platform_codes)
 
     if platform_scope not in _PLATFORM_SCOPE_VALUES:
@@ -929,6 +954,7 @@ def build_project_trends(
                     run_dates=run_dates,
                     page=page,
                     page_size=page_size,
+                    brand_name_by_id=brand_name_by_id,
                 ),
                 scope,
             )
@@ -945,6 +971,7 @@ def build_project_trends(
                 page=page,
                 page_size=page_size,
                 platform_code=single_platform_code,
+                brand_name_by_id=brand_name_by_id,
             ),
             scope,
         )
@@ -988,6 +1015,7 @@ def build_project_trends(
                 collection_source=scope.collection_source or "official",
                 page=page,
                 page_size=page_size,
+                brand_name_by_id=brand_name_by_id,
             ),
             scope,
         )
@@ -1027,6 +1055,7 @@ def build_project_trends(
                 page=page,
                 page_size=page_size,
                 run_dates=run_dates,
+                brand_name_by_id=brand_name_by_id,
             ),
             scope,
         )
@@ -1040,6 +1069,7 @@ def build_project_trends(
                 page=page,
                 page_size=page_size,
                 run_dates=run_dates,
+                brand_name_by_id=brand_name_by_id,
             ),
             scope,
         )
@@ -1061,6 +1091,7 @@ def build_project_trends(
             row,
             public_metric_code=public_metric_code,
             platform_scope=None,
+            brand_name_by_id=brand_name_by_id,
             data_date=run_dates.get(row.run_id),
         )
         for row in rows
