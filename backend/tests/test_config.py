@@ -1,6 +1,8 @@
 import json
 import os
 import re
+import subprocess
+import sys
 from decimal import Decimal
 from pathlib import Path
 
@@ -215,6 +217,33 @@ def _valid_oss_rsa_public_key() -> str:
     return json.loads(fixture.read_text(encoding="utf-8"))["fixture"][
         "rsa_public_key_pem"
     ]
+
+
+def test_fresh_process_imports_config_with_valid_oss_rsa_public_key(tmp_path):
+    """配置模块初始化不得因 OSS 公钥校验触发报告包的循环导入。"""
+    env = os.environ.copy()
+    env.update(
+        {
+            "APP_ENV": "test",
+            "DATABASE_URL": "sqlite+pysqlite:///:memory:",
+            "REDIS_URL": "redis://test-redis.invalid:6379/15",
+            "DRAMATIQ_BROKER": "stub",
+            "NACOS_ENABLED": "false",
+            "REPORT_STORAGE_DIR": str(tmp_path / "reports"),
+            "OSS_RSA_PUBLIC_KEY": _valid_oss_rsa_public_key(),
+        }
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", "import app.core.config"],
+        cwd=Path(__file__).parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 def _prod_required_overrides() -> dict[str, object]:

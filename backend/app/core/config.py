@@ -715,14 +715,14 @@ class Settings(BaseSettings):
             if not self.OSS_RSA_PUBLIC_KEY.strip():
                 raise ValueError("OSS_RSA_PUBLIC_KEY is required when APP_ENV=prod")
 
-            from app.geo_monitoring.reports.oss_login_crypto import (
+            from app.core.oss_login_crypto import (
                 validate_oss_rsa_public_key,
             )
 
             validate_oss_rsa_public_key(self.OSS_RSA_PUBLIC_KEY)
         elif self.OSS_RSA_PUBLIC_KEY.strip():
             # 非生产：公钥非空时同样校验可解析，避免错误配置延迟到首次上传
-            from app.geo_monitoring.reports.oss_login_crypto import (
+            from app.core.oss_login_crypto import (
                 validate_oss_rsa_public_key,
             )
 

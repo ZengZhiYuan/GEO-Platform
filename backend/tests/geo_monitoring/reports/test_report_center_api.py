@@ -27,20 +27,28 @@ def _seed_reports(session_factory, project_id, run_id):
         )
         _insert_report(
             db, project_id=project_id, run_id=None, report_id=102, fmt="pdf",
-            status="pending", report_type="monthly",
-            period_start=MONTHLY_START, period_end=MONTHLY_END,
+            status="completed", report_type="monthly",
+            period_start=MONTHLY_START, period_end=MONTHLY_END, oss_id="OSS-M",
+        )
+        _insert_report(
+            db, project_id=project_id, run_id=None, report_id=103, fmt="pdf",
+            status="pending", report_type="yearly",
+            period_start=datetime(2026, 1, 1, 0, 0, 0),
+            period_end=datetime(2027, 1, 1, 0, 0, 0),
         )
 
 
-def test_list_project_reports_returns_all_with_new_fields(
+def test_list_project_reports_defaults_to_completed_only(
     client, session_factory, project_id, analyzed_run
 ):
+    """报告中心默认只返回 status=completed，不展示 pending/generating/failed。"""
     _seed_reports(session_factory, project_id, analyzed_run["run_id"])
     resp = client.get(f"/api/geo-monitoring/projects/{project_id}/reports")
     body = resp.json()
     assert body["code"] == 0
     items = body["data"]["items"]
     assert body["data"]["total"] == 3
+    assert {item["status"] for item in items} == {"completed"}
     by_type = {item["report_type"]: item for item in items}
     assert set(by_type) == {"single_run", "weekly", "monthly"}
     weekly = by_type["weekly"]
@@ -66,6 +74,7 @@ def test_filter_by_report_type_and_status(client, session_factory, project_id, a
     )
     items = resp.json()["data"]["items"]
     assert len(items) == 1 and items[0]["status"] == "pending"
+    assert items[0]["report_type"] == "yearly"
 
 
 def test_filter_by_keyword_fuzzy_matches_file_name(
