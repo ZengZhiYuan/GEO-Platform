@@ -211,6 +211,7 @@ def build_overall_scalar_trend_page(
     collection_source: str,
     page: int,
     page_size: int,
+    brand_name_by_id: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """按 history scope run 实时重算 overall SOV / average_mention_rank。
 
@@ -298,6 +299,7 @@ def build_overall_scalar_trend_page(
                     "run_id": run_id,
                     "platform_code": None,
                     "brand_id": item_brand_id,
+                    "brand_name": (brand_name_by_id or {}).get(item_brand_id) if item_brand_id is not None else None,
                     "metric_code": metric_code,
                     "numerator": str(numerator),
                     "denominator": str(denominator),
@@ -318,6 +320,7 @@ def build_overall_scalar_trend_page(
                 "run_id": run_id,
                 "platform_code": None,
                 "brand_id": item_brand_id,
+                "brand_name": (brand_name_by_id or {}).get(item_brand_id) if item_brand_id is not None else None,
                 "metric_code": metric_code,
                 "numerator": None,
                 "denominator": None,
