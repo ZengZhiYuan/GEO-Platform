@@ -27,11 +27,7 @@ from app.geo_monitoring.analysis.comprehensive_rankings import (
     order_by_mention_count,
 )
 from app.geo_monitoring.analysis.dto import AnswerInput
-from app.geo_monitoring.analysis.metrics import (
-    compute_brand_rank_rate,
-    compute_rate,
-    filter_valid_answers,
-)
+from app.geo_monitoring.analysis.metrics import compute_brand_rank_rate, compute_rate
 from app.geo_monitoring.analysis.provider_rankings import (
     build_brand_mentions,
     rank_source_for,
@@ -510,7 +506,6 @@ def _aggregate_from_answers(
     *,
     brands: list[Brand],
     collection_source: str = "official",
-    apply_organic_filter: bool = True,
 ) -> dict[int, _AggBrandRow]:
     profiles = tuple(
         BrandProfile(
@@ -524,18 +519,12 @@ def _aggregate_from_answers(
         _answer_input_from_row(answer, collection_source=collection_source)
         for answer in answers
     ]
-    # 默认：服务层显式建立自然样本池（contains_brand is False），
+    # Task 8：服务层显式建立自然样本池（contains_brand is False），
     # 与 compute_platform_metrics 同口径；compute_brand_metrics_rows 内部仅做
     # filter_valid_answers，不会自动剔除品牌导向回答，故须在此前置过滤。
-    # comprehensive_rank 公开表格在自然池为空回退品牌导向池时，调用方已完成选池，
-    # 传 apply_organic_filter=False，仅保留有效回答。
-    pool_inputs = (
-        filter_organic_brand_answers(answer_inputs)
-        if apply_organic_filter
-        else filter_valid_answers(answer_inputs)
-    )
+    organic_inputs = filter_organic_brand_answers(answer_inputs)
     rows = compute_brand_metrics_rows(
-        pool_inputs,
+        organic_inputs,
         brands=profiles,
         decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
     )
@@ -1452,43 +1441,12 @@ def _provider_rank_histograms_from_answers(
     )
 
 
-def _select_answers_for_metric(
-    answers: list[Answer],
-    answer_input_by_id: dict[int, AnswerInput],
-    *,
-    metric: str,
-) -> list[Answer]:
-    """按指标选择计算样本池。
-
-    - 比率类：仅自然样本池（contains_brand is False 的有效回答）。
-    - comprehensive_rank：自然池优先；自然为空时回退到品牌导向有效回答池。
-    """
-    inputs = [
-        answer_input_by_id[answer.id]
-        for answer in answers
-        if answer.id in answer_input_by_id
-    ]
-    organic_ids = {
-        item.answer_id for item in filter_organic_brand_answers(inputs)
-    }
-    if organic_ids:
-        return [answer for answer in answers if answer.id in organic_ids]
-    if metric != "comprehensive_rank":
-        return []
-    brand_directed_ids = {
-        item.answer_id
-        for item in filter_valid_answers(inputs)
-        if item.contains_brand is True
-    }
-    return [answer for answer in answers if answer.id in brand_directed_ids]
-
-
 def _valid_question_list_for_group(
     prompts: tuple[_CompetitorMetricPromptMeta, ...],
-    selected_answers: list[Answer],
+    organic_answers: list[Answer],
 ) -> list[int]:
-    """组内有序 prompt 中，至少贡献 1 条选中样本的 prompt_id。"""
-    answered_prompt_ids = {answer.prompt_id for answer in selected_answers}
+    """组内有序 prompt 中，至少贡献 1 条自然有效回答的 prompt_id。"""
+    answered_prompt_ids = {answer.prompt_id for answer in organic_answers}
     return [
         prompt.prompt_id
         for prompt in prompts
@@ -1498,7 +1456,7 @@ def _valid_question_list_for_group(
 
 def _build_comprehensive_rank_metric_item(
     *,
-    selected_answers: list[Answer],
+    organic_answers: list[Answer],
     brands: list[Brand],
     collection_source: str,
 ) -> dict[str, Any]:
@@ -1507,10 +1465,8 @@ def _build_comprehensive_rank_metric_item(
     molizhishu 沿用全部 Provider 品牌池（``compute_comprehensive_brand_ranks`` 的
     ``include_unobserved_configured`` 默认 True，未观测的配置目标/竞品保留零分候选），
     只向响应输出配置品牌在全局池中的名次；官方采集走配置品牌池 competition ranking。
-
-    ``selected_answers`` 已是最终样本池（自然优先，空则品牌导向回退），不再二次 organic 过滤。
     """
-    valid_answer_count = len(selected_answers)
+    valid_answer_count = len(organic_answers)
     if valid_answer_count == 0:
         values = {brand.id: None for brand in brands}
     elif collection_source == _COLLECTION_SOURCE_MOLIZHISHU:
@@ -1523,7 +1479,7 @@ def _build_comprehensive_rank_metric_item(
             for brand in brands
         )
         ranked = compute_comprehensive_brand_ranks(
-            _provider_rank_histograms_from_answers(selected_answers),
+            _provider_rank_histograms_from_answers(organic_answers),
             valid_answer_count=valid_answer_count,
             configured_brands=profiles,
             decay_factor=settings.RANK_COMPETITIVENESS_DECAY_FACTOR,
@@ -1536,10 +1492,9 @@ def _build_comprehensive_rank_metric_item(
     else:
         values = _compute_configured_comprehensive_ranks(
             _aggregate_from_answers(
-                selected_answers,
+                organic_answers,
                 brands=brands,
                 collection_source=collection_source,
-                apply_organic_filter=False,
             )
         )
     return {
@@ -1553,27 +1508,22 @@ def _build_comprehensive_rank_metric_item(
 
 def _build_metric_item(
     *,
-    answers: list[Answer],
+    organic_answers: list[Answer],
     answer_input_by_id: dict[int, AnswerInput],
     brands: list[Brand],
     metric: str,
     collection_source: str,
 ) -> dict[str, Any]:
     """统一分派单项指标行：comprehensive_rank 走全品牌/配置池，其余走比率重算。"""
-    selected_answers = _select_answers_for_metric(
-        answers,
-        answer_input_by_id,
-        metric=metric,
-    )
     if metric == "comprehensive_rank":
         return _build_comprehensive_rank_metric_item(
-            selected_answers=selected_answers,
+            organic_answers=organic_answers,
             brands=brands,
             collection_source=collection_source,
         )
     return _build_rate_metric_item(
         organic_inputs=[
-            answer_input_by_id[answer.id] for answer in selected_answers
+            answer_input_by_id[answer.id] for answer in organic_answers
         ],
         brands=brands,
         metric=metric,
@@ -1596,12 +1546,13 @@ def get_competitor_metric_table(
     与旧内部 ``get_competitor_analysis``（Dashboard/报告/缓存预热仍用）区别：
     - 强制 ``prompt_ids`` 作用域；回答一次性加载全部，仅在内存中分桶，不按核心词/Prompt N+1；
     - ``result_level="core_keyword"``：按 (意图, 核心词) 分组，组内所有 Prompt 的回答
-      合并后重算（不平均 Prompt 指标），返回多行，并附 ``valid_question_list``；
+      合并为一个 AnswerInput 列表后重算（不平均 Prompt 指标），返回多行，并附
+      ``valid_question_list``（有自然有效回答的 prompt_id）；
     - ``result_level="prompt"``：要求所有 prompt 属同一核心词与同一意图（否则 422），
       按组内每个 Prompt 单独重算，返回明细行（无 ``valid_question_list``）；
-    - 比率类（mention_rate/topN_rate）仅自然样本池；自然为空时 value=null；
-    - comprehensive_rank：自然池优先，自然为空则回退品牌导向有效回答池；
-      由 ``_build_metric_item`` 分派（molizhishu 全品牌池 / 官方配置池），禁止按输出项查库。
+    - 比率类指标（mention_rate/topN_rate）合并自然样本池后重算；
+      comprehensive_rank 由 ``_build_metric_item`` 统一分派（molizhishu 全品牌池 /
+      官方采集配置品牌池），禁止按输出项查询数据库。指标均仅用自然样本池。
     """
     require_active_project(db, project_id)
     brands = [
@@ -1644,10 +1595,14 @@ def get_competitor_metric_table(
         }
     except ValueError as exc:
         raise BusinessException(code=422, message=str(exc)) from exc
-    # 保留组内全部 Answer；自然/品牌导向选池在 _build_metric_item 内按指标完成。
+    organic_answer_ids = {
+        item.answer_id
+        for item in filter_organic_brand_answers(list(answer_input_by_id.values()))
+    }
     answers_by_prompt_id: dict[int, list[Answer]] = defaultdict(list)
     for answer in answers:
-        answers_by_prompt_id[answer.prompt_id].append(answer)
+        if answer.id in organic_answer_ids:
+            answers_by_prompt_id[answer.prompt_id].append(answer)
 
     if result_level == "core_keyword":
         items = []
@@ -1657,13 +1612,8 @@ def get_competitor_metric_table(
                 for prompt in group.prompts
                 for answer in answers_by_prompt_id[prompt.prompt_id]
             ]
-            selected_answers = _select_answers_for_metric(
-                group_answers,
-                answer_input_by_id,
-                metric=metric,
-            )
             metric_item = _build_metric_item(
-                answers=group_answers,
+                organic_answers=group_answers,
                 answer_input_by_id=answer_input_by_id,
                 brands=brands,
                 metric=metric,
@@ -1677,7 +1627,7 @@ def get_competitor_metric_table(
                     "core_keyword": group.core_keyword,
                     "valid_question_list": _valid_question_list_for_group(
                         group.prompts,
-                        selected_answers,
+                        group_answers,
                     ),
                     **metric_item,
                 }
@@ -1689,7 +1639,7 @@ def get_competitor_metric_table(
     for prompt in group.prompts:
         prompt_answers = answers_by_prompt_id[prompt.prompt_id]
         metric_item = _build_metric_item(
-            answers=prompt_answers,
+            organic_answers=prompt_answers,
             answer_input_by_id=answer_input_by_id,
             brands=brands,
             metric=metric,
