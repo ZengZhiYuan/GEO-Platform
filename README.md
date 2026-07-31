@@ -358,7 +358,7 @@ GET /api/geo-monitoring/projects/{project_id}/reports?report_type=weekly&status=
 
 > **下载边界：** 历史本地报告（有 `relative_storage_path`）继续可下载；新 OSS-only 报告本期不实现 OSS 下载，调用 `GET /reports/{report_id}/download` 返回业务错误 `40922`「OSS 报告下载暂未支持」，不返回 500 或伪造文件。删除与过期清理只软删除数据库记录，不删除 OSS 对象。
 
-> **OSS 配置与 fail-fast：** 所有新报告依赖 OSS，配置项见 `.env.example`（`OSS_BASE_URL`、`OSS_CLIENT_ID`、`OSS_LOGIN_ENCRYPTED_BODY`、`OSS_LOGIN_ENCRYPT_KEY` 成对生成；连接 / 读取超时与 token 安全窗口）。token 按 `expire_in` 在 worker 进程内缓存并预留安全窗口，401 自动刷新；网络 / 5xx 最多重试 3 次，其它 4xx 与业务 `code != 200` 不重试。生产 `APP_ENV=prod` 缺失上述必填 OSS 配置时启动 **fail-fast**。日志不记录登录体、token、Authorization 或完整外部响应。
+> **OSS 配置与 fail-fast：** 所有新报告依赖 OSS，配置项见 `.env.example`（`OSS_BASE_URL`、`OSS_CLIENT_ID`、`OSS_USERNAME`、`OSS_PASSWORD`、`OSS_RSA_PUBLIC_KEY`；可选 `OSS_TENANT_ID`，默认 `000000`；以及连接 / 读取超时与 token 安全窗口）。登录时按联调 Postman 同口径运行时 AES/RSA 加密，不必再预置 `OSS_LOGIN_ENCRYPTED_BODY` / `OSS_LOGIN_ENCRYPT_KEY`。token 按 `expire_in` 在 worker 进程内缓存并预留安全窗口，401 自动刷新；网络 / 5xx 最多重试 3 次，其它 4xx 与业务 `code != 200` 不重试。生产 `APP_ENV=prod` 缺失上述必填 OSS 配置时启动 **fail-fast**。日志不记录账号密码、token、Authorization 或完整外部响应。
 
 ## 后端部署、发布与回滚
 
@@ -366,7 +366,7 @@ GET /api/geo-monitoring/projects/{project_id}/reports?report_type=weekly&status=
 
 **Playwright 本地基础镜像：** 无 Registry 环境必须先在实际 Docker 构建节点准备 `geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1`。该低频基础镜像固化 Playwright、Chromium Headless Shell、系统 Chromium 依赖、中文字体、`gosu` 和 `appuser`；日常业务构建不再访问 Playwright CDN。Jenkins 构建前会检查该镜像，缺失时明确失败，不自动下载或回退。首次构建、仓库外备份、恢复和升级步骤见 [Playwright 本地基础镜像运维手册](./docs/Playwright本地基础镜像运维手册.md)。
 
-**发布前：** 备份数据库和报告目录；确认 `.env` 中 `APP_ENV=prod`、`DRAMATIQ_BROKER=redis`、Agent LLM 与需启用的平台开关已显式配置（未启用的官方平台保持 `*_ENABLED=false`；Nacos 不可用时设 `NACOS_ENABLED=false` 使用本地 `.env` 兜底）。生产还必须显式配置 OSS 报告存储凭证（`OSS_BASE_URL`、`OSS_CLIENT_ID`、`OSS_LOGIN_ENCRYPTED_BODY`、`OSS_LOGIN_ENCRYPT_KEY`），否则新报告（手工与周期）无法上链，应用启动 fail-fast。
+**发布前：** 备份数据库和报告目录；确认 `.env` 中 `APP_ENV=prod`、`DRAMATIQ_BROKER=redis`、Agent LLM 与需启用的平台开关已显式配置（未启用的官方平台保持 `*_ENABLED=false`；Nacos 不可用时设 `NACOS_ENABLED=false` 使用本地 `.env` 兜底）。生产还必须显式配置 OSS 报告存储凭证（`OSS_BASE_URL`、`OSS_CLIENT_ID`、`OSS_USERNAME`、`OSS_PASSWORD`、`OSS_RSA_PUBLIC_KEY`），否则新报告（手工与周期）无法上链，应用启动 fail-fast。
 
 **发布顺序（固定）：** 构建镜像 → 暂停 worker/scheduler → 执行迁移 → 启动拆分 worker/scheduler，最后切换 API。
 

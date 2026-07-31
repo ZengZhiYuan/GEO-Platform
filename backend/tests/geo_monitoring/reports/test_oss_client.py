@@ -6,6 +6,8 @@ import json
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from app.geo_monitoring.reports.oss_client import (
     OSSClient,
@@ -14,12 +16,26 @@ from app.geo_monitoring.reports.oss_client import (
 )
 
 
+def _rsa_public_pem() -> str:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return (
+        private_key.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+    )
+
+
 def _client(transport, *, token_safety_window=60, clock=None):
     return OSSClient(
         base_url="https://oss.example.test",
         client_id="cid",
-        encrypted_body="ENC_BODY",
-        encrypt_key="ENC_KEY",
+        username="demo-user",
+        password="demo-pass",
+        rsa_public_key=_rsa_public_pem(),
+        tenant_id="000000",
         connect_timeout=1,
         read_timeout=1,
         token_safety_window=token_safety_window,
@@ -250,6 +266,29 @@ def test_confirm_body_fields():
     assert seen["auth"] == "Bearer tok"
 
 
+def test_login_sends_runtime_encrypted_body_and_encrypt_key_header():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/auth/login":
+            seen["content"] = request.content.decode("utf-8")
+            seen["encrypt_key"] = request.headers.get("encrypt-key")
+            seen["content_type"] = request.headers.get("content-type")
+            seen["clientid"] = request.headers.get("clientid")
+            return _login_resp()
+        if request.url.path == "/resource/oss/v2/business/upload":
+            return _upload_resp("OSS-1")
+        raise AssertionError(request.url.path)
+
+    c = _client(httpx.MockTransport(handler))
+    assert c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf") == "OSS-1"
+    assert seen["clientid"] == "cid"
+    assert seen["encrypt_key"]
+    assert "demo-pass" not in seen["content"]
+    assert "demo-user" not in seen["content"]
+    assert (seen["content_type"] or "").replace(" ", "") == "application/json;charset=UTF-8"
+
+
 def test_no_credentials_in_logs(caplog):
     def handler(request):
         if request.url.path == "/auth/login":
@@ -262,6 +301,5 @@ def test_no_credentials_in_logs(caplog):
         c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf")
     text = caplog.text
     assert "SECRET-TOKEN" not in text
-    assert "ENC_BODY" not in text
-    assert "ENC_KEY" not in text
+    assert "demo-pass" not in text
     assert "Bearer " not in text

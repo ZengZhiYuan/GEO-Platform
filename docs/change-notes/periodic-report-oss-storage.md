@@ -64,7 +64,8 @@
 
 ## 5. OSS 链路与失败恢复
 
-- 接口：`POST /auth/login`（带 `clientid`、`encrypt-key`，加密登录体为裸文本）、`POST /resource/oss/v2/business/upload?purposeCode=geo-document`（multipart）、`POST /resource/oss/v2/business/confirm`。
+- 接口：`POST /auth/login`（`clientid` + 运行时生成的 `encrypt-key` 与 AES 加密登录体）、`POST /resource/oss/v2/business/upload?purposeCode=geo-document`（multipart）、`POST /resource/oss/v2/business/confirm`。
+- 登录加密与联调 Postman 前置脚本同口径：账号密码明文仅用于运行时构造 JSON，经 AES-128-ECB/PKCS7 + RSA/PKCS1 v1.5 后发送；不在 Nacos 预置密文。
 - 三接口均要求 HTTP 2xx 且响应体 `code=200`；登录返回非空 `access_token`，上传返回非空 `data.ossId`。
 - confirm 请求体固定：`{bizId: <report.id>, bizService: "geoService", bizType: "geo-document", fieldCode: "oss_id", ossIds: [<report.oss_id>], purposeCode: "geo-document"}`。
 - token 按 `expire_in` 在 worker 进程内缓存并预留安全窗口；并发刷新加锁；401 清缓存 + 重新登录 + 当前请求重试一次。
@@ -78,7 +79,7 @@
 
 ## 6. 配置
 
-`.env.example` 新增脱敏 OSS 配置项：`OSS_BASE_URL`、`OSS_CLIENT_ID`、`OSS_LOGIN_ENCRYPTED_BODY`（SecretStr）、`OSS_LOGIN_ENCRYPT_KEY`（SecretStr，与登录体成对生成）、`OSS_CONNECT_TIMEOUT_SECONDS`、`OSS_READ_TIMEOUT_SECONDS`、`OSS_TOKEN_SAFETY_WINDOW_SECONDS`、`OSS_UPLOAD_PURPOSE_CODE`。生产 `APP_ENV=prod` 缺失前四项必填配置时启动 fail-fast。README 已补充 OSS-only 报告依赖、周期任务、报告中心、下载限制与 fail-fast 条件。
+`.env.example` / Nacos 新增脱敏 OSS 配置项：`OSS_BASE_URL`、`OSS_CLIENT_ID`、`OSS_USERNAME`、`OSS_PASSWORD`（SecretStr）、`OSS_RSA_PUBLIC_KEY`（各环境可不同；支持多行 PEM / 字面量 `\n` 单行 PEM / 纯 Base64 DER；启动时 fail-fast 校验可解析）、`OSS_TENANT_ID`（默认 `000000`）、`OSS_CONNECT_TIMEOUT_SECONDS`、`OSS_READ_TIMEOUT_SECONDS`、`OSS_TOKEN_SAFETY_WINDOW_SECONDS`、`OSS_UPLOAD_PURPOSE_CODE`。生产 `APP_ENV=prod` 缺失前五项必填配置时启动 fail-fast。不再需要 `OSS_LOGIN_ENCRYPTED_BODY` / `OSS_LOGIN_ENCRYPT_KEY`。README 已补充 OSS-only 报告依赖、周期任务、报告中心、下载限制与 fail-fast 条件。
 
 ## 7. 测试
 
@@ -89,7 +90,8 @@
 - 有效项目筛选、无数据跳过、并发幂等、completed 跳过、软删除不复活、非法边界 / 类型拒绝、超时 generating 重新投递（`test_periodic_batch_actor.py`）。
 - 周期报告与页面 daily_latest scope 一致、跨 Run 确定性聚合、anchor 洞察、品牌排名非空 / 配置品牌口径、无数据抛出（`test_periodic_context.py`）。
 - 迁移回填、可空字段、周期唯一约束（`test_report_model_migration.py`）。
-- 登录 / token 缓存 / 过期 / 401 刷新、multipart 上传与 ossId、confirm 字段、三次重试与不可恢复错误、日志脱敏（`test_oss_client.py`）。
+- 登录 / token 缓存 / 过期 / 401 刷新、运行时加密请求头、multipart 上传与 ossId、confirm 字段、三次重试与不可恢复错误、日志脱敏（`test_oss_client.py`）。
+- 登录 AES/RSA 加密与 Postman 同口径：golden AES body fixture、字面量 `\n` PEM、公钥校验（`test_oss_login_crypto.py` + `fixtures/oss_login_postman_contract.json`）。
 - 上传后保存 oss_id、confirm 失败不重复上传、completed 幂等、周期无数据、历史下载兼容、新报告 40922、新鲜 generating 不抢占、超时 generating 可回收（`test_report_generation_oss.py`）。
 - 手工与周期均 OSS-only、删除只软删除（`test_api.py`）。
 - 报告中心分页 / 筛选 / 周期相交 / 租户校验（`test_report_center_api.py`）。

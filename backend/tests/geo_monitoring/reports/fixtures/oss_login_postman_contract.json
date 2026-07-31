@@ -1,0 +1,28 @@
+{
+  "source": "oss联调接口.postman_collection.json / 获取token prerequest",
+  "algorithm": {
+    "plaintext_fields_order": [
+      "clientId",
+      "grantType",
+      "tenantId",
+      "username",
+      "password"
+    ],
+    "grant_type": "password",
+    "aes": "AES-128-ECB/PKCS7",
+    "rsa": "RSAES-PKCS1-V1_5 over base64(aesPassword)",
+    "body_encoding": "base64",
+    "encrypt_key_encoding": "base64",
+    "content_type": "application/json;charset=UTF-8"
+  },
+  "fixture": {
+    "client_id": "cid-1",
+    "username": "demo-user",
+    "password": "demo-pass",
+    "tenant_id": "000000",
+    "aes_password": "Aa0Bb1Cc2Dd3Ee4F",
+    "plaintext": "{\"clientId\":\"cid-1\",\"grantType\":\"password\",\"tenantId\":\"000000\",\"username\":\"demo-user\",\"password\":\"demo-pass\"}",
+    "encrypted_body_b64": "LYZJK1fR0PwHgItgAIoTnKY1gXhxBJXTpCyoYjASRMmSg9X5x/6nxyDz50xKWQj+6xgTHrQBoE8bVvrBRqc8yUyryMtOE1kPP3J04e+4Cr7WD1AZM+jrL92+2s+fKXCkv9/dmoSrClSbfzGG+YnbGQ==",
+    "rsa_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7c5EzahGO73gqVsKfE5S\n1X68x/BJhxzVT9E0gzKHi55G7JZhp+5IC8Z9F19OoS0++/BasmsCQUpyT+sbKzEY\ngItjlc86i5ULxSzlu1Mkz5MsV2sioRStb6gSfymfcJG/sMaEQvkQA6fUOju5uKQ4\n+iu5mE6L0zROUsn9AO+ri2lHP0vyh+XIzDW/GvUc+rOrbrpzYPpFQ3wAmvNGPoRi\nNaMc+dinRHBz/kMKYcWFQpiu8jpwiVsc2Gzm/8YR10jzbp9h+AkRubTGXwZiBVeQ\n/G4HQEHcJKTAaZojD75qihGAvbggi0OswVCf5znwx9dKd51qxJ6rG1MaXJIJb0dd\n+QIDAQAB\n-----END PUBLIC KEY-----\n"
+  }
+}
