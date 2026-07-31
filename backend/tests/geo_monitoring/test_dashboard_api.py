@@ -3471,7 +3471,6 @@ def test_project_trends_brand_comprehensive_rank_single_platform_isolated(
         params={
             "metric_code": "comprehensive_rank",
             "brand_id": target_id,
-            "platform_scope": "overall",
             "platform_code": "qwen",
         },
     ).json()
@@ -3481,7 +3480,7 @@ def test_project_trends_brand_comprehensive_rank_single_platform_isolated(
     item = items[0]
     assert item["platform_code"] == "qwen"
     assert item["metric_value"] == "1.000000"
-    assert item["platform_scope"] == "overall"
+    assert item["platform_scope"] == "per_platform"
 
 
 def test_project_trends_brand_comprehensive_rank_platform_codes_single_equivalent(
@@ -3504,7 +3503,6 @@ def test_project_trends_brand_comprehensive_rank_platform_codes_single_equivalen
         params={
             "metric_code": "comprehensive_rank",
             "brand_id": target_id,
-            "platform_scope": "overall",
             "platform_code": "qwen",
         },
     ).json()["data"]["items"]
@@ -3513,7 +3511,6 @@ def test_project_trends_brand_comprehensive_rank_platform_codes_single_equivalen
         params={
             "metric_code": "comprehensive_rank",
             "brand_id": target_id,
-            "platform_scope": "overall",
             "platform_codes": ["qwen"],
         },
     ).json()["data"]["items"]
@@ -3669,7 +3666,6 @@ def _trends(client, project_id, target_id, **extra):
     params = {
         "metric_code": "comprehensive_rank",
         "brand_id": target_id,
-        "platform_scope": "overall",
     }
     params.update(extra)
     return client.get(
@@ -3703,7 +3699,7 @@ def test_project_trends_brand_comprehensive_rank_multi_platform_not_average(
     assert combo_rank == 1.0
     # 组合结果不属于任一单平台，platform_code 为 null
     assert combo[0]["platform_code"] is None
-    assert combo[0]["platform_scope"] == "overall"
+    assert combo[0]["platform_scope"] == "per_platform"
 
 
 def test_project_trends_brand_comprehensive_rank_multi_platform_order_invariant(
@@ -3916,7 +3912,6 @@ def test_project_trends_brand_comprehensive_rank_multi_platform_invalid_decay_fa
         params={
             "metric_code": "comprehensive_rank",
             "brand_id": target_id,
-            "platform_scope": "overall",
             "platform_codes": ["qwen", "deepseek"],
         },
     )

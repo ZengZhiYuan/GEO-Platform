@@ -475,6 +475,7 @@ def _precomputed_overall_trend_payload(
     row: MetricSnapshot,
     *,
     public_metric_code: str,
+    platform_scope: str,
     baseline: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """序列化预计算整体标量趋势行，并按基线计算跨运行可比性。
@@ -518,7 +519,8 @@ def _precomputed_overall_trend_payload(
         "prompt_set_version": row.prompt_set_version,
         "snapshot_at": row.snapshot_at.isoformat(),
         "completeness_rate": str(row.completeness_rate),
-        "platform_scope": PLATFORM_SCOPE_OVERALL,
+        "platform_scope": platform_scope,
+        "rank_score": rank_score,
         "rank_score": rank_score,
         "cohort_size": cohort_size,
         "ranking_scope": ranking_scope,
@@ -631,6 +633,7 @@ def _build_precomputed_overall_trend_page(
             _precomputed_overall_trend_payload(
                 row,
                 public_metric_code=public_metric_code,
+                platform_scope=PLATFORM_SCOPE_PER_PLATFORM if platform_code else PLATFORM_SCOPE_OVERALL,
                 baseline=baseline_metadata_by_brand.get(row.brand_id),
             ),
             run_dates,
@@ -810,7 +813,7 @@ def _build_multi_platform_combo_trend_page(
                 "prompt_set_version": row.prompt_set_version,
                 "snapshot_at": row.snapshot_at.isoformat(),
                 "completeness_rate": str(row.completeness_rate),
-                "platform_scope": PLATFORM_SCOPE_OVERALL,
+                "platform_scope": PLATFORM_SCOPE_PER_PLATFORM,
                 "rank_score": rank_score,
                 "cohort_size": cohort_size,
                 "ranking_scope": ranking_scope,
@@ -893,6 +896,11 @@ def build_project_trends(
             raise BusinessException(
                 code=40065,
                 message="comprehensive_rank 的 platform_code 与 platform_codes 不能同时传入",
+            )
+        if platform_scope == PLATFORM_SCOPE_OVERALL and platform_code:
+            raise BusinessException(
+                code=40061,
+                message="platform_scope=overall 时不能同时指定 platform_code",
             )
         _validate_trend_brand_scope(db, project_id, brand_id, brand_ids)
         # 归一化平台范围：platform_code 优先；否则看 platform_codes 去重后个数决定单平台/多平台；均缺省走整体。
