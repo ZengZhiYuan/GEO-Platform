@@ -9,6 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, m
 from pydantic_core import PydanticCustomError
 
 from app.geo_monitoring.agents.schemas import VALID_AI_QUESTION_PROMPT_TYPES
+from app.geo_monitoring.analysis.public_metrics import (
+    CompetitorMetricCode,
+    PublicMetricCode,
+)
 
 T = TypeVar("T")
 
@@ -1715,14 +1719,6 @@ class CompetitorAnalysisOut(BaseModel):
     kpis: CompetitorAnalysisKpiRead
     boards: CompetitorAnalysisBoardsRead
     data_scope: AnalysisDataScopeRead | None = None
-
-
-class CompetitorAnalysisMetric(StrEnum):
-    MENTION_RATE = "mention_rate"
-    TOP1_RATE = "top1_rate"
-    TOP3_RATE = "top3_rate"
-    TOP10_RATE = "top10_rate"
-    COMPREHENSIVE_RANK = "comprehensive_rank"
 
 
 class CompetitorMetricBrandRead(BaseModel):

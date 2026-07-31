@@ -174,20 +174,6 @@ def _load_seed_brand_ids(db: Session, project_id: int) -> tuple[int, ...]:
     return tuple(int(brand_id) for brand_id, _ in rows)
 
 
-def _load_target_brand_id(db: Session, project_id: int) -> int | None:
-    brand_id = db.execute(
-        select(Brand.id)
-        .where(
-            Brand.project_id == project_id,
-            Brand.is_deleted.is_(False),
-            Brand.brand_type == "target",
-        )
-        .order_by(Brand.id)
-        .limit(1)
-    ).scalar_one_or_none()
-    return int(brand_id) if brand_id is not None else None
-
-
 def _resolve_return_brand_ids(
     db: Session,
     project_id: int,
@@ -199,10 +185,8 @@ def _resolve_return_brand_ids(
         return [brand_id]
     if brand_ids:
         return list(dict.fromkeys(brand_ids))
-    target_id = _load_target_brand_id(db, project_id)
-    if target_id is None:
-        return []
-    return [target_id]
+    # No brand filter → all seed brands (target + competitors), stable order.
+    return list(_load_seed_brand_ids(db, project_id))
 
 
 def _completeness_str(success_count: int, total_count: int) -> str:
