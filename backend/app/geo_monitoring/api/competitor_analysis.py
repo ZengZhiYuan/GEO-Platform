@@ -12,8 +12,8 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.exceptions import BusinessException
 from app.core.response import success
+from app.geo_monitoring.analysis.public_metrics import CompetitorMetricCode
 from app.geo_monitoring.schemas import (
-    CompetitorAnalysisMetric,
     CompetitorMetricCoreKeywordOut,
     CompetitorMetricPromptOut,
     CompetitorMetricResultLevel,
@@ -41,7 +41,7 @@ def get_competitor_analysis(
         min_length=1,
         description="问题 ID，可重复 query；多个问题合并回答后重算",
     ),
-    metric: CompetitorAnalysisMetric = Query(...),
+    metric_code: CompetitorMetricCode = Query(...),
     result_level: CompetitorMetricResultLevel = Query(...),
     platform_codes: list[str] | None = Query(None),
     start_at: datetime | None = Query(None),
@@ -62,7 +62,7 @@ def get_competitor_analysis(
         scope,
         prompt_ids=tuple(sorted(set(prompt_ids))),
         platform_codes=platform_codes,
-        metric=metric.value,
+        metric=metric_code.value,
         result_level=result_level.value,
     )
     response_model = (

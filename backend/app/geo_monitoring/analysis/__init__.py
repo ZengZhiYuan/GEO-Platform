@@ -42,6 +42,11 @@ from app.geo_monitoring.analysis.metrics import (
     is_valid_answer,
     normalize_metric_text,
 )
+from app.geo_monitoring.analysis.public_metrics import (
+    CompetitorMetricCode,
+    PublicMetricCode,
+    to_snapshot_metric_code,
+)
 from app.geo_monitoring.analysis.scopes import (
     ALL_VALID_METRIC_SCOPE,
     BRAND_METRIC_SCOPE,
@@ -67,10 +72,12 @@ __all__ = [
     "BrandMetricsRow",
     "BrandProfile",
     "CitationInput",
+    "CompetitorMetricCode",
     "CompetitorRow",
     "PlatformMetricsOutput",
     "PromptCompetitivenessRow",
     "ProviderAnswerScope",
+    "PublicMetricCode",
     "RateMetric",
     "RecommendationMetric",
     "SourceStatRow",
@@ -104,4 +111,5 @@ __all__ = [
     "normalize_domain",
     "normalize_metric_text",
     "read_contains_brand_snapshot",
+    "to_snapshot_metric_code",
 ]

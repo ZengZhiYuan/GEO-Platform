@@ -28,6 +28,10 @@ from app.geo_monitoring.analysis.metrics import (
     compute_rate,
     filter_valid_answers,
 )
+from app.geo_monitoring.analysis.public_metrics import (
+    PublicMetricCode,
+    to_snapshot_metric_code,
+)
 from app.geo_monitoring.analysis.provider_rankings import (
     build_brand_mentions,
     rank_source_for,
@@ -63,11 +67,6 @@ _UNRECOVERABLE_HISTORY_CODE = 40930
 _OVERVIEW_RECENT_QUESTIONS_LIMIT = 5
 _OVERVIEW_SOURCE_PREVIEW_LIMIT = 5
 
-# 平台级目标品牌可见度在快照中写入 brand_visibility；brand_mention_rate 为历史/展示别名。
-_TREND_METRIC_ALIASES: dict[str, str] = {
-    "brand_mention_rate": "brand_visibility",
-}
-
 # 趋势查询的平台聚合范围。
 PLATFORM_SCOPE_PER_PLATFORM = "per_platform"
 PLATFORM_SCOPE_OVERALL = "overall"
@@ -75,26 +74,20 @@ _PLATFORM_SCOPE_VALUES = frozenset(
     {PLATFORM_SCOPE_PER_PLATFORM, PLATFORM_SCOPE_OVERALL}
 )
 # overall 聚合下需要确定性求和的计数类指标（numerator 即计数值）。
+# 公开 trends 入口已裁剪此类长码；集合仅保留内部/历史分支兼容。
 _OVERALL_SUM_COUNT_METRICS = frozenset({"brand_mention_total_count"})
-# 标量指标：仅 metric_value 有值，缺少 numerator/denominator，跨平台无可靠聚合口径。
-_OVERALL_UNSUPPORTED_METRICS = frozenset({"average_mention_rank", "share_of_voice"})
+# 标量指标 overall：不再走快照 num/den 聚合，改由 trend_realtime Answer 实时重算。
+# 保留空集合以便 _build_overall_trend_page 对未来新增标量仍可显式拦截。
+_OVERALL_UNSUPPORTED_METRICS: frozenset[str] = frozenset()
 # 比率类指标中 numerator 为小数（指数排名价值分子 p**(r-1)），overall 聚合必须用 Decimal 除法，禁止 int() 截断。
+# 公开 trends 入口已裁剪 brand_rank_score；集合仅保留内部/历史分支兼容。
 _OVERALL_DECIMAL_RATIO_METRICS = frozenset({"brand_rank_score"})
-# 预计算整体标量指标（如综合排名）：由分析链路提前算好整体序数，整体趋势直接读取
-# platform_code IS NULL 快照，禁止进入比率聚合（序数不能跨平台求和/平均/池化）。
-_OVERALL_PRECOMPUTED_SCALAR_METRICS = frozenset({"brand_comprehensive_rank"})
+# 预计算整体标量指标：入口用公开短码判断，查库映射为 brand_comprehensive_rank。
+_OVERALL_PRECOMPUTED_SCALAR_METRICS = frozenset(
+    {PublicMetricCode.COMPREHENSIVE_RANK.value}
+)
 # 整数序数序列化为 6 位小数，对齐 metric_value 列精度（Numeric(18, 6)）。
 _PRECOMPUTED_VALUE_QUANT = Decimal("0.000001")
-
-
-def resolve_trend_metric_code(metric_code: str, *, has_brand_dimension: bool) -> str:
-    """解析趋势查询指标编码；平台级 brand_mention_rate 兼容映射为 brand_visibility。
-
-    传品牌维度（brand_id 或 brand_ids）时保持 brand_mention_rate 品牌提及率语义，不做别名转换。
-    """
-    if has_brand_dimension:
-        return metric_code
-    return _TREND_METRIC_ALIASES.get(metric_code, metric_code)
 
 
 def _dec(value: Decimal | int | float | None) -> Decimal:
@@ -141,6 +134,25 @@ def _run_dates_map(scope: AnalysisScope) -> dict[int, str]:
     return {run_id: local_day.isoformat() for run_id, local_day in scope.run_dates}
 
 
+def _load_run_completed_at(
+    db: Session,
+    run_ids: Collection[int],
+) -> dict[int, datetime]:
+    """批量加载 MonitorRun.completed_at；history scope 保证非空。"""
+    if not run_ids:
+        return {}
+    rows = db.execute(
+        select(MonitorRun.id, MonitorRun.completed_at).where(
+            MonitorRun.id.in_(tuple(run_ids))
+        )
+    ).all()
+    result: dict[int, datetime] = {}
+    for run_id, completed_at in rows:
+        if completed_at is not None:
+            result[int(run_id)] = completed_at
+    return result
+
+
 def _attach_data_date(
     item: dict[str, Any],
     run_dates: dict[int, str],
@@ -154,6 +166,7 @@ def _attach_data_date(
 def _snapshot_trend_payload(
     row: MetricSnapshot,
     *,
+    public_metric_code: str,
     platform_scope: str | None,
     data_date: str | None = None,
 ) -> dict[str, Any]:
@@ -162,7 +175,7 @@ def _snapshot_trend_payload(
         "run_id": row.run_id,
         "platform_code": row.platform_code,
         "brand_id": row.brand_id,
-        "metric_code": row.metric_code,
+        "metric_code": public_metric_code,
         "numerator": str(row.numerator) if row.numerator is not None else None,
         "denominator": str(row.denominator) if row.denominator is not None else None,
         "metric_value": str(row.metric_value) if row.metric_value is not None else None,
@@ -193,6 +206,7 @@ def _build_per_platform_brand_trend_page(
     db: Session,
     *,
     conditions: list[Any],
+    public_metric_code: str,
     page: int,
     page_size: int,
     run_dates: dict[int, str],
@@ -215,6 +229,7 @@ def _build_per_platform_brand_trend_page(
     items = [
         _snapshot_trend_payload(
             row,
+            public_metric_code=public_metric_code,
             platform_scope=None,
             data_date=run_dates.get(row.run_id),
         )
@@ -227,25 +242,27 @@ def _build_overall_trend_page(
     db: Session,
     *,
     conditions: list[Any],
-    metric_code: str,
+    snapshot_metric_code: str,
+    public_metric_code: str,
     page: int,
     page_size: int,
     run_dates: dict[int, str],
 ) -> dict[str, Any]:
     """platform_scope=overall：用 SQL GROUP BY 聚合所有平台为整体趋势序列并分页。
 
-    聚合维度 run_id + brand_id + prompt_set_version（metric_code 在查询层已固定）：
+    聚合维度 run_id + brand_id + prompt_set_version（snapshot metric_code 在查询层已固定）：
     - 比率类指标：metric_value = sum(numerator) / sum(denominator)，按分子/分母加权。
     - 计数类指标（_OVERALL_SUM_COUNT_METRICS）：metric_value = sum(numerator)，确定性求和。
     - 完整率：按 denominator 加权平均，无 denominator 时退化为简单平均。
     - 同日去重由 history scope 保证，此处不再按 snapshot 日历日二次筛选。
+    - item.metric_code 始终回写 public 短码。
     """
-    if metric_code in _OVERALL_UNSUPPORTED_METRICS:
+    if snapshot_metric_code in _OVERALL_UNSUPPORTED_METRICS:
         raise BusinessException(
             code=40064,
-            message=f"指标 {metric_code} 暂不支持跨平台整体聚合",
+            message=f"指标 {public_metric_code} 暂不支持跨平台整体聚合",
         )
-    is_count_metric = metric_code in _OVERALL_SUM_COUNT_METRICS
+    is_count_metric = snapshot_metric_code in _OVERALL_SUM_COUNT_METRICS
 
     run_snapshot = (
         select(
@@ -308,7 +325,7 @@ def _build_overall_trend_page(
         denominator = _dec(row.denominator)
         if is_count_metric:
             metric_value: Decimal | None = numerator
-        elif denominator > 0 and metric_code in _OVERALL_DECIMAL_RATIO_METRICS:
+        elif denominator > 0 and snapshot_metric_code in _OVERALL_DECIMAL_RATIO_METRICS:
             metric_value = (numerator / denominator).quantize(
                 Decimal("0.000001"),
                 rounding=ROUND_HALF_UP,
@@ -331,7 +348,7 @@ def _build_overall_trend_page(
                 "run_id": row.run_id,
                 "platform_code": None,
                 "brand_id": row.brand_id,
-                "metric_code": metric_code,
+                "metric_code": public_metric_code,
                 "numerator": str(numerator),
                 "denominator": str(denominator),
                 "metric_value": str(metric_value) if metric_value is not None else None,
@@ -344,7 +361,7 @@ def _build_overall_trend_page(
         )
     # brand_rank_score 暴露 decay_factor 供跨运行可比性判断；同一 (run, brand) 下各平台
     # decay_factor 必须一致，否则抛 40064，禁止 overall 趋势静默混合不同 p 的分子。
-    if metric_code in _OVERALL_DECIMAL_RATIO_METRICS and items:
+    if snapshot_metric_code in _OVERALL_DECIMAL_RATIO_METRICS and items:
         decay_by_key = _resolve_overall_rank_score_decay_factors(
             db,
             conditions=conditions,
@@ -457,7 +474,8 @@ def _resolve_precomputed_baseline_metadata(
 def _precomputed_overall_trend_payload(
     row: MetricSnapshot,
     *,
-    metric_code: str,
+    public_metric_code: str,
+    platform_scope: str,
     baseline: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """序列化预计算整体标量趋势行，并按基线计算跨运行可比性。
@@ -465,6 +483,7 @@ def _precomputed_overall_trend_payload(
     出参附加 ``rank_score`` / ``cohort_size`` / ``ranking_scope`` / ``decay_factor`` /
     ``calculation_version`` / ``is_comparable`` 六个解释字段；``metric_value`` 直接取
     预计算序数（quantize 到 6 位小数对齐列精度），不进入比率聚合。
+    item.metric_code 始终回写 public 短码。
     """
     metric_json = row.metric_json or {}
     rank_score = metric_json.get("rank_score")
@@ -493,14 +512,15 @@ def _precomputed_overall_trend_payload(
         "run_id": row.run_id,
         "platform_code": row.platform_code,
         "brand_id": row.brand_id,
-        "metric_code": metric_code,
+        "metric_code": public_metric_code,
         "numerator": None,
         "denominator": None,
         "metric_value": metric_value_str,
         "prompt_set_version": row.prompt_set_version,
         "snapshot_at": row.snapshot_at.isoformat(),
         "completeness_rate": str(row.completeness_rate),
-        "platform_scope": PLATFORM_SCOPE_OVERALL,
+        "platform_scope": platform_scope,
+        "rank_score": rank_score,
         "rank_score": rank_score,
         "cohort_size": cohort_size,
         "ranking_scope": ranking_scope,
@@ -560,6 +580,9 @@ def _precomputed_trend_conditions(
         conditions.append(MetricSnapshot.brand_id == brand_id)
     elif brand_ids:
         conditions.append(MetricSnapshot.brand_id.in_(brand_ids))
+    else:
+        # 默认全品牌维度；禁止 IS NULL 行混入 precomputed/combo 候选。
+        conditions.append(MetricSnapshot.brand_id.is_not(None))
     return conditions
 
 
@@ -567,7 +590,8 @@ def _build_precomputed_overall_trend_page(
     db: Session,
     *,
     project_id: int,
-    metric_code: str,
+    snapshot_metric_code: str,
+    public_metric_code: str,
     brand_id: int | None,
     brand_ids: list[int] | None,
     run_ids: Collection[int],
@@ -576,17 +600,18 @@ def _build_precomputed_overall_trend_page(
     page_size: int,
     platform_code: str | None = None,
 ) -> dict[str, Any]:
-    """预计算标量指标（如 brand_comprehensive_rank）的快照趋势序列。
+    """预计算标量指标（如 comprehensive_rank）的快照趋势序列。
 
     与 ``_build_overall_trend_page`` 的核心差异：
     - 读取整体或单平台快照（``platform_code=None``=整体 IS NULL，单平台=该平台等值）；
     - 直接返回 ``metric_value``，不进入分子分母比率聚合（序数排名不可求和/平均/池化）；
     - 候选 Run 由 history scope 按日去重；
     - 基线比较条件同样包含 ``platform_code`` 条件，保证单平台基线不与整体或其它平台混合。
+    - 查库用 snapshot_metric_code；item 输出用 public_metric_code。
     """
     conditions = _precomputed_trend_conditions(
         project_id=project_id,
-        metric_code=metric_code,
+        metric_code=snapshot_metric_code,
         brand_id=brand_id,
         brand_ids=brand_ids,
         run_ids=run_ids,
@@ -607,7 +632,8 @@ def _build_precomputed_overall_trend_page(
         _attach_data_date(
             _precomputed_overall_trend_payload(
                 row,
-                metric_code=metric_code,
+                public_metric_code=public_metric_code,
+                platform_scope=PLATFORM_SCOPE_PER_PLATFORM if platform_code else PLATFORM_SCOPE_OVERALL,
                 baseline=baseline_metadata_by_brand.get(row.brand_id),
             ),
             run_dates,
@@ -621,7 +647,8 @@ def _build_multi_platform_combo_trend_page(
     db: Session,
     *,
     project_id: int,
-    metric_code: str,
+    snapshot_metric_code: str,
+    public_metric_code: str,
     brand_id: int | None,
     brand_ids: list[int] | None,
     platform_codes: list[str],
@@ -637,11 +664,12 @@ def _build_multi_platform_combo_trend_page(
       取自该 Run 整体快照 ``metric_json``，显式传入聚合，避免历史结果随当前配置漂移；
     - 缺失合法 ``decay_factor``、不支持的计算版本或组合内无有效 Anser 时返回 null 指标点且
       ``is_comparable=false``，不回退整体名次；只读，不写、不更新、不删除任何快照。
+    - 查库用 snapshot_metric_code；item 输出用 public_metric_code。
     """
     # 候选点始终来自整体快照（platform_code IS NULL），保证 total 不随实时过滤漂移。
     conditions = _precomputed_trend_conditions(
         project_id=project_id,
-        metric_code=metric_code,
+        metric_code=snapshot_metric_code,
         brand_id=brand_id,
         brand_ids=brand_ids,
         run_ids=run_ids,
@@ -778,14 +806,14 @@ def _build_multi_platform_combo_trend_page(
                 "run_id": row.run_id,
                 "platform_code": None,
                 "brand_id": row.brand_id,
-                "metric_code": metric_code,
+                "metric_code": public_metric_code,
                 "numerator": None,
                 "denominator": None,
                 "metric_value": metric_value_str,
                 "prompt_set_version": row.prompt_set_version,
                 "snapshot_at": row.snapshot_at.isoformat(),
                 "completeness_rate": str(row.completeness_rate),
-                "platform_scope": PLATFORM_SCOPE_OVERALL,
+                "platform_scope": PLATFORM_SCOPE_PER_PLATFORM,
                 "rank_score": rank_score,
                 "cohort_size": cohort_size,
                 "ranking_scope": ranking_scope,
@@ -825,11 +853,12 @@ def build_project_trends(
 ) -> dict[str, Any]:
     """按指标、平台范围、品牌维度和时间范围查询趋势。
 
+    - 入口 ``metric_code`` 必须为公开短码；内部拆为 public / snapshot 双维度。
     - 入口统一 ``resolve_history_scope``；所有分支共享 ``scope.run_ids``。
     - platform_scope=per_platform（默认）：按平台维度返回快照序列。
     - platform_scope=overall：聚合所有平台为一条整体趋势序列，platform_code 出参为 null。
     - 同日去重由 history scope 保证；``data_date`` 取自 ``scope.run_dates``。
-    - brand_id / brand_ids 二选一；brand_ids 一次返回多个品牌的品牌维度趋势。
+    - 默认全品牌（brand_id IS NOT NULL）；brand_id / brand_ids 二选一可再收窄。
     """
     scope = resolve_history_scope(
         db,
@@ -845,32 +874,33 @@ def build_project_trends(
     if platform_scope not in _PLATFORM_SCOPE_VALUES:
         raise BusinessException(code=422, message="platform_scope 取值非法")
 
-    has_brand_dimension = brand_id is not None or bool(brand_ids)
-    resolved_metric_code = resolve_trend_metric_code(
-        metric_code,
-        has_brand_dimension=has_brand_dimension,
-    )
+    public_metric_code = metric_code
+    try:
+        snapshot_metric_code = to_snapshot_metric_code(public_metric_code)
+    except ValueError as exc:
+        raise BusinessException(
+            code=422,
+            message=f"unsupported public metric_code: {public_metric_code}",
+        ) from exc
 
-    # 预计算标量指标（如 brand_comprehensive_rank）：序数不可作为比率聚合，必须固定 platform_scope=overall、指定品牌维度。
+    has_brand_dimension = brand_id is not None or bool(brand_ids)
+
+    # 预计算标量指标（如 comprehensive_rank）：支持跨平台整体、单平台与多平台实时组合。
+    # 全品牌合法（不再强制 brand_id/brand_ids；Task 4 补 precomputed 无品牌条件）。
     # 平台范围归一化后分派三条只读路径：
     #   - 无平台过滤            -> 整体快照(platform_code IS NULL)
     #   - 单平台(code/去重后 1 个) -> 单平台快照(platform_code == code)
-    #   - 多平台(去重后 >=2 个) -> 所选平台 Anser 全集实时重算，不写快照
-    if resolved_metric_code in _OVERALL_PRECOMPUTED_SCALAR_METRICS:
-        if platform_scope != PLATFORM_SCOPE_OVERALL:
-            raise BusinessException(
-                code=40066,
-                message="brand_comprehensive_rank 仅支持 platform_scope=overall",
-            )
-        if brand_id is None and not brand_ids:
-            raise BusinessException(
-                code=40067,
-                message="brand_comprehensive_rank 必须指定 brand_id 或 brand_ids",
-            )
+    #   - 多平台(去重后 >=2 个) -> 所选平台 Answer 全集实时重算，不写快照
+    if public_metric_code in _OVERALL_PRECOMPUTED_SCALAR_METRICS:
         if platform_code and normalized_platform_codes:
             raise BusinessException(
                 code=40065,
-                message="brand_comprehensive_rank 的 platform_code 与 platform_codes 不能同时传入",
+                message="comprehensive_rank 的 platform_code 与 platform_codes 不能同时传入",
+            )
+        if platform_scope == PLATFORM_SCOPE_OVERALL and platform_code:
+            raise BusinessException(
+                code=40061,
+                message="platform_scope=overall 时不能同时指定 platform_code",
             )
         _validate_trend_brand_scope(db, project_id, brand_id, brand_ids)
         # 归一化平台范围：platform_code 优先；否则看 platform_codes 去重后个数决定单平台/多平台；均缺省走整体。
@@ -890,7 +920,8 @@ def build_project_trends(
                 _build_multi_platform_combo_trend_page(
                     db,
                     project_id=project_id,
-                    metric_code=resolved_metric_code,
+                    snapshot_metric_code=snapshot_metric_code,
+                    public_metric_code=public_metric_code,
                     brand_id=brand_id,
                     brand_ids=brand_ids,
                     platform_codes=combo_platform_codes,
@@ -905,7 +936,8 @@ def build_project_trends(
             _build_precomputed_overall_trend_page(
                 db,
                 project_id=project_id,
-                metric_code=resolved_metric_code,
+                snapshot_metric_code=snapshot_metric_code,
+                public_metric_code=public_metric_code,
                 brand_id=brand_id,
                 brand_ids=brand_ids,
                 run_ids=run_ids,
@@ -929,9 +961,40 @@ def build_project_trends(
         )
     _validate_trend_brand_scope(db, project_id, brand_id, brand_ids)
 
+    # share_of_voice（公开短码）+ overall：不读 metric 快照，
+    # 以 history scope run 为时间轴，在所选平台 Answer 并集上实时重算。
+    from app.geo_monitoring.services.trend_realtime import (
+        build_overall_scalar_trend_page,
+        is_overall_realtime_scalar_metric,
+    )
+
+    if (
+        is_overall_realtime_scalar_metric(public_metric_code)
+        and platform_scope == PLATFORM_SCOPE_OVERALL
+    ):
+        run_completed_at = _load_run_completed_at(db, run_ids)
+        return _trend_page_with_scope(
+            build_overall_scalar_trend_page(
+                db,
+                project_id=project_id,
+                metric_code=public_metric_code,
+                brand_id=brand_id,
+                brand_ids=brand_ids,
+                platform_codes=normalized_platform_codes,
+                run_ids=run_ids,
+                run_dates=run_dates,
+                run_completed_at=run_completed_at,
+                prompt_set_version=scope.prompt_set_version,
+                collection_source=scope.collection_source or "official",
+                page=page,
+                page_size=page_size,
+            ),
+            scope,
+        )
+
     conditions: list[Any] = [
         MetricSnapshot.project_id == project_id,
-        MetricSnapshot.metric_code == resolved_metric_code,
+        MetricSnapshot.metric_code == snapshot_metric_code,
         MetricSnapshot.is_deleted.is_(False),
         MetricSnapshot.prompt_id.is_(None),
         MetricSnapshot.run_id.in_(tuple(run_ids) or (-1,)),
@@ -941,7 +1004,8 @@ def build_project_trends(
     elif brand_ids:
         conditions.append(MetricSnapshot.brand_id.in_(brand_ids))
     else:
-        conditions.append(MetricSnapshot.brand_id.is_(None))
+        # 默认全品牌维度；禁止 IS NULL 平台级行混入 trends 公开契约。
+        conditions.append(MetricSnapshot.brand_id.is_not(None))
     if platform_code:
         conditions.append(MetricSnapshot.platform_code == platform_code)
     elif normalized_platform_codes:
@@ -958,7 +1022,8 @@ def build_project_trends(
             _build_overall_trend_page(
                 db,
                 conditions=conditions,
-                metric_code=resolved_metric_code,
+                snapshot_metric_code=snapshot_metric_code,
+                public_metric_code=public_metric_code,
                 page=page,
                 page_size=page_size,
                 run_dates=run_dates,
@@ -971,6 +1036,7 @@ def build_project_trends(
             _build_per_platform_brand_trend_page(
                 db,
                 conditions=conditions,
+                public_metric_code=public_metric_code,
                 page=page,
                 page_size=page_size,
                 run_dates=run_dates,
@@ -993,6 +1059,7 @@ def build_project_trends(
     items = [
         _snapshot_trend_payload(
             row,
+            public_metric_code=public_metric_code,
             platform_scope=None,
             data_date=run_dates.get(row.run_id),
         )

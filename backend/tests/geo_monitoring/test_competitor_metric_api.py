@@ -489,7 +489,7 @@ def test_competitor_metric_api_returns_multiple_core_keyword_rows(
                 seeded["prompt2_id"],
                 seeded["prompt3_id"],
             ],
-            "metric": "mention_rate",
+            "metric_code": "mention_rate",
             "result_level": "core_keyword",
         },
     ).json()
@@ -508,7 +508,7 @@ def test_competitor_metric_api_returns_multiple_core_keyword_rows(
         params={
             "projectId": seeded["project_id"],
             "prompt_ids": [seeded["prompt1_id"]],
-            "metric": "mention_rate",
+            "metric_code": "mention_rate",
             "result_level": "core_keyword",
         },
     ).json()["data"]["items"][0]
@@ -525,7 +525,7 @@ def test_competitor_metric_api_returns_prompt_rows_for_one_keyword(
         params={
             "projectId": seeded["project_id"],
             "prompt_ids": [seeded["prompt2_id"], seeded["prompt1_id"]],
-            "metric": "top3_rate",
+            "metric_code": "top3_rate",
             "result_level": "prompt",
         },
     ).json()["data"]
@@ -682,7 +682,7 @@ def test_competitor_metric_api_requires_project_prompt_and_metric(client):
 
     missing_prompt = client.get(
         "/api/geo-monitoring/competitor-analysis",
-        params={"projectId": 1, "metric": "mention_rate"},
+        params={"projectId": 1, "metric_code": "mention_rate"},
     ).json()
     assert missing_prompt["code"] == 422
 
@@ -691,10 +691,39 @@ def test_competitor_metric_api_requires_project_prompt_and_metric(client):
         params={
             "projectId": 1,
             "prompt_ids": [1],
-            "metric": "top6_rate",
+            "metric_code": "top6_rate",
         },
     ).json()
     assert invalid_metric["code"] == 422
+
+
+def test_competitor_metric_api_rejects_legacy_metric_param_name(client, session_factory):
+    """旧参数名 metric 且缺 metric_code → 422（缺必填，非拒绝未知 query）。"""
+    seeded = _seed_competitor_metric_case(session_factory)
+    body = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={
+            "projectId": seeded["project_id"],
+            "prompt_ids": [seeded["prompt1_id"]],
+            "metric": "mention_rate",  # 旧参数名；框架忽略
+            "result_level": "core_keyword",
+        },
+    ).json()
+    assert body["code"] == 422
+
+
+def test_competitor_metric_api_rejects_share_of_voice(client, session_factory):
+    seeded = _seed_competitor_metric_case(session_factory)
+    body = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={
+            "projectId": seeded["project_id"],
+            "prompt_ids": [seeded["prompt1_id"]],
+            "metric_code": "share_of_voice",
+            "result_level": "core_keyword",
+        },
+    ).json()
+    assert body["code"] == 422
 
 
 def test_competitor_metric_api_requires_result_level(client):
@@ -703,7 +732,7 @@ def test_competitor_metric_api_requires_result_level(client):
         params={
             "projectId": 1,
             "prompt_ids": [1],
-            "metric": "mention_rate",
+            "metric_code": "mention_rate",
         },
     ).json()
     assert body["code"] == 422
@@ -715,7 +744,7 @@ def test_competitor_metric_api_rejects_invalid_result_level(client):
         params={
             "projectId": 1,
             "prompt_ids": [1],
-            "metric": "mention_rate",
+            "metric_code": "mention_rate",
             "result_level": "intent",
         },
     ).json()
@@ -732,7 +761,7 @@ def test_competitor_metric_api_returns_only_requested_metric(
         params={
             "projectId": seeded["project_id"],
             "prompt_ids": [seeded["prompt1_id"], seeded["prompt2_id"]],
-            "metric": "top3_rate",
+            "metric_code": "top3_rate",
             "result_level": "core_keyword",
         },
     ).json()
@@ -753,7 +782,7 @@ def test_competitor_metric_api_identifies_single_prompt_scope(
         params={
             "projectId": seeded["project_id"],
             "prompt_ids": [seeded["prompt1_id"]],
-            "metric": "mention_rate",
+            "metric_code": "mention_rate",
             "result_level": "prompt",
         },
     ).json()
@@ -783,7 +812,7 @@ def test_competitor_metric_api_rejects_cross_group_at_prompt_level_different_key
         params={
             "projectId": seeded["project_id"],
             "prompt_ids": [seeded["prompt1_id"], seeded["prompt3_id"]],
-            "metric": "mention_rate",
+            "metric_code": "mention_rate",
             "result_level": "prompt",
         },
     ).json()
@@ -808,7 +837,7 @@ def test_competitor_metric_api_rejects_cross_group_at_prompt_level_different_int
         params={
             "projectId": seeded["project_id"],
             "prompt_ids": [seeded["prompt1_id"], seeded["prompt2_id"]],
-            "metric": "mention_rate",
+            "metric_code": "mention_rate",
             "result_level": "prompt",
         },
     ).json()
@@ -831,7 +860,7 @@ def test_competitor_metric_api_rejects_prompt_without_core_keyword(
         params={
             "projectId": seeded["project_id"],
             "prompt_ids": [seeded["prompt1_id"]],
-            "metric": "mention_rate",
+            "metric_code": "mention_rate",
             "result_level": "prompt",
         },
     ).json()
@@ -849,7 +878,7 @@ def test_competitor_metric_api_rejects_foreign_prompt(
         params={
             "projectId": seeded["project_id"],
             "prompt_ids": [foreign_prompt_id],
-            "metric": "mention_rate",
+            "metric_code": "mention_rate",
             "result_level": "core_keyword",
         },
     ).json()
@@ -863,7 +892,7 @@ def test_competitor_metric_api_deduplicates_prompt_ids(
     seeded = _seed_competitor_metric_case(session_factory)
     base = {
         "projectId": seeded["project_id"],
-        "metric": "mention_rate",
+        "metric_code": "mention_rate",
         "result_level": "core_keyword",
     }
     unique = client.get(
@@ -893,7 +922,7 @@ def test_competitor_metric_api_orders_target_before_competitors(
         params={
             "projectId": seeded["project_id"],
             "prompt_ids": [seeded["prompt1_id"]],
-            "metric": "mention_rate",
+            "metric_code": "mention_rate",
             "result_level": "core_keyword",
         },
     ).json()["data"]
@@ -1090,7 +1119,7 @@ def test_competitor_metric_core_keyword_level_recomputes_molizhishu_rank_per_gro
         params={
             "projectId": seeded["project_id"],
             "prompt_ids": seeded["prompt_ids"],
-            "metric": "comprehensive_rank",
+            "metric_code": "comprehensive_rank",
             "result_level": "core_keyword",
         },
     ).json()["data"]
@@ -1112,7 +1141,7 @@ def test_competitor_metric_prompt_level_recomputes_official_rank_per_prompt(
         params={
             "projectId": seeded["project_id"],
             "prompt_ids": [seeded["prompt1_id"], seeded["prompt2_id"]],
-            "metric": "comprehensive_rank",
+            "metric_code": "comprehensive_rank",
             "result_level": "prompt",
         },
     ).json()["data"]
@@ -1304,7 +1333,7 @@ def test_competitor_metric_api_time_range_and_platform_combo(
     base_params = {
         "projectId": project_id,
         "prompt_ids": [prompt1_id, prompt2_id],
-        "metric": "mention_rate",
+        "metric_code": "mention_rate",
         "result_level": "core_keyword",
     }
 
@@ -1347,7 +1376,7 @@ def test_competitor_metric_api_time_range_and_platform_combo(
         params={
             "projectId": project_id,
             "prompt_ids": [prompt1_id, prompt2_id],
-            "metric": "mention_rate",
+            "metric_code": "mention_rate",
             "result_level": "prompt",
             "platform_codes": ["qwen", "deepseek"],
             "start_at": "2026-07-01T00:00:00+08:00",
@@ -1661,7 +1690,7 @@ def _request_metric(
         params={
             "projectId": seeded["project_id"],
             "prompt_ids": prompt_ids,
-            "metric": metric,
+            "metric_code": metric,
             "result_level": result_level,
         },
     ).json()["data"]
@@ -1853,7 +1882,7 @@ def test_competitor_metric_select_count_is_independent_of_group_count(
 
     base_params = {
         "projectId": seeded["project_id"],
-        "metric": metric,
+        "metric_code": metric,
         "result_level": "core_keyword",
     }
 
