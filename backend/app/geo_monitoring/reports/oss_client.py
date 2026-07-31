@@ -53,8 +53,10 @@ class OSSClient:
         *,
         base_url: str,
         client_id: str,
-        encrypted_body: str,
-        encrypt_key: str,
+        username: str,
+        password: str,
+        rsa_public_key: str,
+        tenant_id: str = "000000",
         connect_timeout: int,
         read_timeout: int,
         token_safety_window: int,
@@ -65,8 +67,10 @@ class OSSClient:
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._client_id = client_id
-        self._encrypted_body = encrypted_body
-        self._encrypt_key = encrypt_key
+        self._username = username
+        self._password = password
+        self._rsa_public_key = rsa_public_key
+        self._tenant_id = tenant_id or "000000"
         self._purpose_code = purpose_code
         self._safety_window = token_safety_window
         self._sleep = sleep
@@ -132,13 +136,23 @@ class OSSClient:
             self._expires_at = 0.0
 
     def _login(self) -> tuple[str, int]:
+        from app.geo_monitoring.reports.oss_login_crypto import encrypt_oss_login_request
+
+        # 每次登录现场加密（与 Postman 前置脚本同口径），不落库、不缓存密文。
+        encrypted_body, encrypt_key = encrypt_oss_login_request(
+            client_id=self._client_id,
+            username=self._username,
+            password=self._password,
+            rsa_public_key=self._rsa_public_key,
+            tenant_id=self._tenant_id,
+        )
         body = self._do_request(
             "POST",
             "/auth/login",
-            content=self._encrypted_body,
+            content=encrypted_body,
             extra_headers={
-                "Content-Type": "application/json",
-                "encrypt-key": self._encrypt_key,
+                "Content-Type": "application/json;charset=UTF-8",
+                "encrypt-key": encrypt_key,
             },
             with_auth=False,
             step="login",
@@ -265,8 +279,10 @@ def build_oss_client_from_settings() -> OSSClient:
     return OSSClient(
         base_url=s.OSS_BASE_URL,
         client_id=s.OSS_CLIENT_ID,
-        encrypted_body=s.OSS_LOGIN_ENCRYPTED_BODY.get_secret_value(),
-        encrypt_key=s.OSS_LOGIN_ENCRYPT_KEY.get_secret_value(),
+        username=s.OSS_USERNAME,
+        password=s.OSS_PASSWORD.get_secret_value(),
+        rsa_public_key=s.OSS_RSA_PUBLIC_KEY,
+        tenant_id=s.OSS_TENANT_ID,
         connect_timeout=s.OSS_CONNECT_TIMEOUT_SECONDS,
         read_timeout=s.OSS_READ_TIMEOUT_SECONDS,
         token_safety_window=s.OSS_TOKEN_SAFETY_WINDOW_SECONDS,

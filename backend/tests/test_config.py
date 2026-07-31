@@ -121,8 +121,10 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "REPORT_PREVIEW_ENABLED",
         "OSS_BASE_URL",
         "OSS_CLIENT_ID",
-        "OSS_LOGIN_ENCRYPTED_BODY",
-        "OSS_LOGIN_ENCRYPT_KEY",
+        "OSS_USERNAME",
+        "OSS_PASSWORD",
+        "OSS_RSA_PUBLIC_KEY",
+        "OSS_TENANT_ID",
         "OSS_CONNECT_TIMEOUT_SECONDS",
         "OSS_READ_TIMEOUT_SECONDS",
         "OSS_TOKEN_SAFETY_WINDOW_SECONDS",
@@ -202,6 +204,19 @@ def make_settings(**overrides) -> Settings:
     return Settings(_env_file=None, **values)
 
 
+def _valid_oss_rsa_public_key() -> str:
+    fixture = (
+        Path(__file__).resolve().parent
+        / "geo_monitoring"
+        / "reports"
+        / "fixtures"
+        / "oss_login_postman_contract.json"
+    )
+    return json.loads(fixture.read_text(encoding="utf-8"))["fixture"][
+        "rsa_public_key_pem"
+    ]
+
+
 def _prod_required_overrides() -> dict[str, object]:
     return {
         "APP_ENV": "prod",
@@ -215,8 +230,9 @@ def _prod_required_overrides() -> dict[str, object]:
         ),
         "OSS_BASE_URL": "https://oss.example.test",
         "OSS_CLIENT_ID": "prod-client-id",
-        "OSS_LOGIN_ENCRYPTED_BODY": "prod-encrypted-body",
-        "OSS_LOGIN_ENCRYPT_KEY": "prod-encrypt-key",
+        "OSS_USERNAME": "prod-user",
+        "OSS_PASSWORD": "prod-pass",
+        "OSS_RSA_PUBLIC_KEY": _valid_oss_rsa_public_key(),
     }
 
 
@@ -284,8 +300,9 @@ def test_prod_accepts_bearer_tokens_without_token_map_json(tmp_path, monkeypatch
         API_AUTH_TOKEN_MAP_JSON="[]",
         OSS_BASE_URL="https://oss.example.test",
         OSS_CLIENT_ID="prod-client-id",
-        OSS_LOGIN_ENCRYPTED_BODY="prod-encrypted-body",
-        OSS_LOGIN_ENCRYPT_KEY="prod-encrypt-key",
+        OSS_USERNAME="prod-user",
+        OSS_PASSWORD="prod-pass",
+        OSS_RSA_PUBLIC_KEY=_valid_oss_rsa_public_key(),
     )
 
     entries = settings.parsed_api_auth_token_entries()
@@ -343,27 +360,47 @@ def test_oss_prod_requires_credentials(tmp_path, monkeypatch):
         make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
 
 
-def test_oss_prod_requires_encrypt_key(tmp_path, monkeypatch):
+def test_oss_prod_requires_password(tmp_path, monkeypatch):
     _apply_prod_baseline_env(monkeypatch)
     overrides = _prod_required_overrides()
-    overrides.pop("OSS_LOGIN_ENCRYPT_KEY")
-    with pytest.raises(ValidationError, match="OSS_LOGIN_ENCRYPT_KEY"):
+    overrides.pop("OSS_PASSWORD")
+    with pytest.raises(ValidationError, match="OSS_PASSWORD"):
         make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+
+
+def test_oss_prod_rejects_malformed_rsa_public_key(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    overrides = _prod_required_overrides()
+    overrides["OSS_RSA_PUBLIC_KEY"] = (
+        "-----BEGIN PUBLIC KEY-----\nnot-a-real-key\n-----END PUBLIC KEY-----"
+    )
+    with pytest.raises(ValidationError, match="OSS_RSA_PUBLIC_KEY"):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+
+
+def test_oss_nonempty_rsa_public_key_must_be_parseable_outside_prod(tmp_path):
+    with pytest.raises(ValidationError, match="OSS_RSA_PUBLIC_KEY"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            OSS_RSA_PUBLIC_KEY="-----BEGIN PUBLIC KEY-----\nbad\n-----END PUBLIC KEY-----",
+        )
 
 
 def test_oss_prod_accepts_full_credentials(tmp_path, monkeypatch):
     _apply_prod_baseline_env(monkeypatch)
     settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path), **_prod_required_overrides())
     assert settings.OSS_BASE_URL == "https://oss.example.test"
-    assert settings.OSS_LOGIN_ENCRYPTED_BODY.get_secret_value() == "prod-encrypted-body"
+    assert settings.OSS_USERNAME == "prod-user"
+    assert settings.OSS_PASSWORD.get_secret_value() == "prod-pass"
 
 
 def test_runtime_summary_oss_block_desensitized():
     settings = make_settings(
         OSS_BASE_URL="https://oss.example.test",
         OSS_CLIENT_ID="cid",
-        OSS_LOGIN_ENCRYPTED_BODY="secret-body",
-        OSS_LOGIN_ENCRYPT_KEY="secret-key",
+        OSS_USERNAME="secret-user",
+        OSS_PASSWORD="secret-pass",
+        OSS_RSA_PUBLIC_KEY=_valid_oss_rsa_public_key(),
     )
     summary = settings.runtime_summary()
     oss = summary["report"]["oss"]
@@ -371,7 +408,7 @@ def test_runtime_summary_oss_block_desensitized():
     assert oss["purpose_code"] == "geo-document"
     assert oss["has_credentials"] is True
     rendered = repr(summary)
-    assert "secret-body" not in rendered and "secret-key" not in rendered
+    assert "secret-pass" not in rendered and "secret-user" not in rendered
 
 
 def test_runtime_summary_includes_molizhishu_runtime_flags(tmp_path):
