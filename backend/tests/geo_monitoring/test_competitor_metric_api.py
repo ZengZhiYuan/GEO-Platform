@@ -1153,6 +1153,262 @@ def test_competitor_metric_prompt_level_recomputes_official_rank_per_prompt(
     )
 
 
+def _seed_brand_directed_only_metric_case(session_factory) -> dict[str, Any]:
+    """仅品牌导向有效回答：自然样本池为空，用于 comprehensive_rank 回退与列表契约。
+
+    | Answer | Prompt | Platform | contains_brand | 目标 | 竞品 |
+    | ------ | ------ | -------- | -------------- | ---- | ---- |
+    | A1     | Q1     | qwen     | True           | r1   | r2   |
+    | A2     | Q2     | deepseek | True           | r2   | r1   |
+    """
+    with session_factory() as db:
+        project = MonitorProject(project_name="品牌导向指标项目", status="active")
+        db.add(project)
+        db.flush()
+
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        competitor = Brand(
+            project_id=project.id,
+            brand_name="竞品A",
+            brand_type="competitor",
+            status="active",
+        )
+        db.add_all([target, competitor])
+        db.flush()
+        db.add_all(
+            [
+                AIPlatform(
+                    platform_code="qwen",
+                    platform_name="qwen",
+                    model_name="qwen-model",
+                    enabled=True,
+                ),
+                AIPlatform(
+                    platform_code="deepseek",
+                    platform_name="deepseek",
+                    model_name="deepseek-model",
+                    enabled=True,
+                ),
+            ]
+        )
+
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="品牌导向问题集",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        core_keyword = CoreKeyword(project_id=project.id, keyword="品牌导向核心词")
+        db.add(core_keyword)
+        db.flush()
+        prompt1 = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="bd-q1",
+            prompt_text="目标品牌怎么样",
+            prompt_type="brand_sentiment",
+            core_keyword_id=core_keyword.id,
+            sort_order=10,
+            contains_brand=True,
+        )
+        prompt2 = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="bd-q2",
+            prompt_text="目标品牌和竞品A谁更好",
+            prompt_type="brand_sentiment",
+            core_keyword_id=core_keyword.id,
+            sort_order=20,
+            contains_brand=True,
+        )
+        db.add_all([prompt1, prompt2])
+        db.flush()
+
+        run = MonitorRun(
+            run_no="RUN-BRAND-DIRECTED",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="official",
+            platform_codes=["qwen", "deepseek"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
+        )
+        db.add(run)
+        db.flush()
+
+        def _add_answer(*, prompt_id, platform_code, brands):
+            task = QueryTask(
+                run_id=run.id,
+                prompt_id=prompt_id,
+                platform_code=platform_code,
+                idempotency_key=f"bd-{run.id}-{prompt_id}-{platform_code}",
+                status="success",
+                request_json={"contains_brand": True},
+            )
+            db.add(task)
+            db.flush()
+            answer = Answer(
+                task_id=task.id,
+                platform_code=platform_code,
+                prompt_id=prompt_id,
+                raw_text=f"品牌导向回答 {prompt_id}",
+                normalized_text=f"品牌导向回答 {prompt_id}",
+            )
+            db.add(answer)
+            db.flush()
+            for brand_id, is_mentioned, first_position in brands:
+                db.add(
+                    AnswerBrandResult(
+                        answer_id=answer.id,
+                        brand_id=brand_id,
+                        is_mentioned=is_mentioned,
+                        mention_count=1 if is_mentioned else 0,
+                        first_position=first_position,
+                    )
+                )
+            return answer
+
+        _add_answer(
+            prompt_id=prompt1.id,
+            platform_code="qwen",
+            brands=[
+                (target.id, True, 1),
+                (competitor.id, True, 2),
+            ],
+        )
+        _add_answer(
+            prompt_id=prompt2.id,
+            platform_code="deepseek",
+            brands=[
+                (target.id, True, 2),
+                (competitor.id, True, 1),
+            ],
+        )
+        db.commit()
+        return {
+            "project_id": project.id,
+            "run_id": run.id,
+            "prompt1_id": prompt1.id,
+            "prompt2_id": prompt2.id,
+            "core_keyword_id": core_keyword.id,
+            "target_brand_id": target.id,
+            "competitor_brand_id": competitor.id,
+        }
+
+
+def test_core_keyword_valid_question_list_uses_organic_prompt_ids(
+    client,
+    session_factory,
+):
+    """core_keyword 行返回 valid_question_list；仅含自然有效回答的 prompt_id。"""
+    seeded = _seed_competitor_metric_case(session_factory)
+    data = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={
+            "projectId": seeded["project_id"],
+            "prompt_ids": [
+                seeded["prompt1_id"],
+                seeded["prompt2_id"],
+                seeded["prompt3_id"],
+            ],
+            "metric_code": "mention_rate",
+            "result_level": "core_keyword",
+        },
+    ).json()["data"]
+
+    by_keyword = {item["core_keyword_id"]: item for item in data["items"]}
+    main = by_keyword[seeded["core_keyword_id"]]
+    other = by_keyword[seeded["other_core_keyword_id"]]
+    assert main["valid_question_list"] == [
+        seeded["prompt1_id"],
+        seeded["prompt2_id"],
+    ]
+    assert other["valid_question_list"] == [seeded["prompt3_id"]]
+
+    prompt_level = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={
+            "projectId": seeded["project_id"],
+            "prompt_ids": [seeded["prompt1_id"], seeded["prompt2_id"]],
+            "metric_code": "mention_rate",
+            "result_level": "prompt",
+        },
+    ).json()["data"]
+    assert "valid_question_list" not in prompt_level
+    assert all("valid_question_list" not in item for item in prompt_level["items"])
+
+
+def test_comprehensive_rank_falls_back_to_brand_directed_pool(
+    client,
+    session_factory,
+):
+    """自然池为空时 comprehensive_rank 用品牌导向池；比率仍 null。"""
+    seeded = _seed_brand_directed_only_metric_case(session_factory)
+    common = {
+        "projectId": seeded["project_id"],
+        "prompt_ids": [seeded["prompt1_id"], seeded["prompt2_id"]],
+        "result_level": "core_keyword",
+    }
+
+    rank_data = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={**common, "metric_code": "comprehensive_rank"},
+    ).json()["data"]
+    rank_item = rank_data["items"][0]
+    assert rank_item["valid_answer_count"] == 2
+    assert rank_item["valid_question_list"] == [
+        seeded["prompt1_id"],
+        seeded["prompt2_id"],
+    ]
+    rank_by_id = {row["brand_id"]: row["value"] for row in rank_item["brands"]}
+    assert isinstance(rank_by_id[seeded["target_brand_id"]], int)
+    assert isinstance(rank_by_id[seeded["competitor_brand_id"]], int)
+
+    rate_data = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={**common, "metric_code": "mention_rate"},
+    ).json()["data"]
+    rate_item = rate_data["items"][0]
+    assert rate_item["valid_answer_count"] == 0
+    assert rate_item["valid_question_list"] == []
+    assert all(row["value"] is None for row in rate_item["brands"])
+
+
+def test_comprehensive_rank_prefers_organic_when_mixed(
+    client,
+    session_factory,
+):
+    """混合样本：有自然回答时 comprehensive_rank 不把品牌导向算进分母。"""
+    seeded = _seed_competitor_metric_case(session_factory)
+    # 既有 fixture：Q1/Q2 有自然回答，Q2 另有品牌导向 A4；合并后自然分母应为 3。
+    data = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={
+            "projectId": seeded["project_id"],
+            "prompt_ids": [seeded["prompt1_id"], seeded["prompt2_id"]],
+            "metric_code": "comprehensive_rank",
+            "result_level": "core_keyword",
+        },
+    ).json()["data"]
+    item = data["items"][0]
+    assert item["valid_answer_count"] == 3
+    assert item["valid_question_list"] == [
+        seeded["prompt1_id"],
+        seeded["prompt2_id"],
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Task 4 Step 2：时间范围 + 平台组合（daily-latest 选 Run 后不再裁剪 Answer 时间）
 # ---------------------------------------------------------------------------
