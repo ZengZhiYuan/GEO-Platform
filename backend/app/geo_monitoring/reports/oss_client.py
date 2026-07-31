@@ -11,7 +11,7 @@
 - 三个接口均要求 HTTP 2xx 且响应体 ``code == 200``。
 - 登录必须返回非空 ``data.access_token``；上传必须返回非空 ``data.ossId``。
 - token 按 ``expire_in`` 在进程内缓存并预留安全窗口；并发刷新加锁。
-- 401：清缓存、重新登录、当前请求重试一次；再次 401 视为不可恢复。
+- HTTP 401 或业务码 401：清缓存、重新登录、当前请求重试一次；再次 401 视为不可恢复。
 - 网络/超时/连接错误、HTTP 5xx 最多重试 3 次（指数退避）。
 - 其它 4xx 与业务 ``code != 200`` 视为不可恢复，不重试。
 - 不记录登录体、token、Authorization 或完整响应。
@@ -236,6 +236,16 @@ class OSSClient:
                 raise OSSUnrecoverableError(f"oss step={step} http={resp.status_code}")
 
             body = self._parse_json(resp, step)
+            if body.get("code") == 401 and with_auth:
+                if not refreshed:
+                    refreshed = True
+                    self._clear_token()
+                    self._ensure_token(force=True)
+                    logger.info("oss step=%s token_refreshed", step)
+                    continue
+                raise OSSUnrecoverableError(
+                    f"oss step={step} business_code=401 after refresh"
+                )
             if body.get("code") != 200:
                 upstream_message = redact_sensitive_text(
                     str(body.get("msg") or body.get("message") or "")

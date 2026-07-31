@@ -103,19 +103,53 @@ def test_token_expiry_relogs_in():
 
 
 def test_401_refreshes_token_and_retries_once():
-    def handler(request):
+    logins = {"n": 0}
+    upload_tokens = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
         auth = request.headers.get("Authorization")
         if request.url.path == "/auth/login":
-            return _login_resp(token="tok2")
+            logins["n"] += 1
+            return _login_resp(token=f"tok{logins['n']}")
         if request.url.path == "/resource/oss/v2/business/upload":
-            if auth == "Bearer tok":  # 旧 token → 401
+            upload_tokens.append(auth)
+            if auth == "Bearer tok1":  # 旧 token → 401
                 return httpx.Response(401, text="unauth")
             assert auth == "Bearer tok2"
             return _upload_resp("OSS-9")
-        raise AssertionError
+        raise AssertionError(request.url.path)
 
     c = _client(httpx.MockTransport(handler))
     assert c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf") == "OSS-9"
+    assert logins["n"] == 2
+    assert upload_tokens == ["Bearer tok1", "Bearer tok2"]
+
+
+def test_business_code_401_refreshes_token_and_retries_once():
+    logins = {"n": 0}
+    upload_tokens = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/auth/login":
+            logins["n"] += 1
+            return _login_resp(token=f"tok{logins['n']}")
+        if request.url.path == "/resource/oss/v2/business/upload":
+            token = request.headers.get("Authorization")
+            upload_tokens.append(token)
+            if token == "Bearer tok1":
+                return httpx.Response(
+                    200,
+                    json={"code": 401, "msg": "token invalid", "data": None},
+                )
+            assert token == "Bearer tok2"
+            return _upload_resp("OSS-9")
+        raise AssertionError(request.url.path)
+
+    c = _client(httpx.MockTransport(handler))
+
+    assert c.upload(file_name="a.pdf", content=b"x", content_type="application/pdf") == "OSS-9"
+    assert logins["n"] == 2
+    assert upload_tokens == ["Bearer tok1", "Bearer tok2"]
 
 
 def test_401_twice_is_unrecoverable():
