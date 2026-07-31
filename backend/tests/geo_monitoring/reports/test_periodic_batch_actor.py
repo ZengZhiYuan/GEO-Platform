@@ -229,7 +229,7 @@ def test_manual_periodic_trigger_creates_weekly_report_and_dispatches(
     assert row.relative_storage_path is None
     assert row.period_start == datetime(2026, 7, 20, 0, 0, 0)
     assert row.period_end == datetime(2026, 7, 27, 0, 0, 0)
-    assert row.file_name == "目标品牌 2026 年第 30 周综合监测分析报告"
+    assert row.file_name == "目标品牌 2026 年第 30 周综合监测分析报告.pdf"
 
 
 def test_periodic_file_name_formats_by_report_type():
@@ -241,25 +241,25 @@ def test_periodic_file_name_formats_by_report_type():
         datetime(2026, 7, 13, 0, 0, 0),
         datetime(2026, 7, 20, 0, 0, 0),
         brand_name=brand,
-    ) == "宋城千古情 2026 年第 29 周综合监测分析报告"
+    ) == "宋城千古情 2026 年第 29 周综合监测分析报告.pdf"
     assert periodic_file_name(
         "monthly",
         datetime(2026, 6, 1, 0, 0, 0),
         datetime(2026, 7, 1, 0, 0, 0),
         brand_name=brand,
-    ) == "宋城千古情 2026 年 6 月综合监测分析报告"
+    ) == "宋城千古情 2026 年 6 月综合监测分析报告.pdf"
     assert periodic_file_name(
         "quarterly",
         datetime(2026, 4, 1, 0, 0, 0),
         datetime(2026, 7, 1, 0, 0, 0),
         brand_name=brand,
-    ) == "宋城千古情 2026 年第二季度综合监测分析报告"
+    ) == "宋城千古情 2026 年第二季度综合监测分析报告.pdf"
     assert periodic_file_name(
         "yearly",
         datetime(2026, 1, 1, 0, 0, 0),
         datetime(2027, 1, 1, 0, 0, 0),
         brand_name=brand,
-    ) == "宋城千古情 2026 年全年综合监测分析报告"
+    ) == "宋城千古情 2026 年全年综合监测分析报告.pdf"
 
 
 def test_periodic_file_name_truncates_long_brand_within_db_limit():
@@ -276,7 +276,7 @@ def test_periodic_file_name_truncates_long_brand_within_db_limit():
         brand_name=brand,
     )
     assert len(name) <= PERIODIC_FILE_NAME_MAX_LEN
-    assert name.endswith("年第 30 周综合监测分析报告")
+    assert name.endswith("年第 30 周综合监测分析报告.pdf")
     assert "2026" in name
 
 
@@ -304,6 +304,46 @@ def test_manual_periodic_trigger_reuses_pending_report(db, analyzed_run):
     assert second.action == "reused"
     assert second.report.id == first.report.id
     assert sent_report_ids == [first.report.id]
+
+
+def test_manual_periodic_trigger_repairs_failed_legacy_pdf_name_before_dispatch(
+    db, analyzed_run
+):
+    from app.geo_monitoring.reports.periodic_service import (
+        PeriodicReportTriggerRequest,
+        trigger_periodic_report_for_project,
+    )
+
+    legacy = GeoReport(
+        project_id=analyzed_run["project_id"],
+        run_id=None,
+        status="failed",
+        format="pdf",
+        file_name="目标品牌 2026 年第 30 周综合监测分析报告",
+        relative_storage_path=None,
+        report_type="weekly",
+        period_start=WEEKLY_START,
+        period_end=WEEKLY_END,
+    )
+    db.add(legacy)
+    db.commit()
+
+    sent_report_ids: list[int] = []
+    result = trigger_periodic_report_for_project(
+        db,
+        analyzed_run["project_id"],
+        PeriodicReportTriggerRequest(
+            report_type="weekly",
+            period_start=WEEKLY_START,
+            period_end=WEEKLY_END,
+        ),
+        dispatch_report=sent_report_ids.append,
+    )
+
+    assert result.action == "reused"
+    assert sent_report_ids == [legacy.id]
+    db.refresh(legacy)
+    assert legacy.file_name == "目标品牌 2026 年第 30 周综合监测分析报告.pdf"
 
 
 def test_manual_periodic_trigger_rejects_non_natural_week(db, analyzed_run):
