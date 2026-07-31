@@ -364,12 +364,13 @@ class Settings(BaseSettings):
     REPORT_PREVIEW_ENABLED: bool = True
 
     # OSS 报告存储（新报告统一 OSS-only）。
-    # 登录体 OSS_LOGIN_ENCRYPTED_BODY 与请求头 OSS_LOGIN_ENCRYPT_KEY 成对生成：
-    # 由运维离线用 RSA/AES 加密登录 JSON 后分别得到，系统不在运行时做加密。
+    # 登录时按 Postman 同口径运行时加密：账号密码 + RSA 公钥 → AES 请求体 + encrypt-key。
     OSS_BASE_URL: str = ""
     OSS_CLIENT_ID: str = ""
-    OSS_LOGIN_ENCRYPTED_BODY: SecretStr = SecretStr("")
-    OSS_LOGIN_ENCRYPT_KEY: SecretStr = SecretStr("")
+    OSS_USERNAME: str = ""
+    OSS_PASSWORD: SecretStr = SecretStr("")
+    OSS_RSA_PUBLIC_KEY: str = ""
+    OSS_TENANT_ID: str = "000000"
     OSS_CONNECT_TIMEOUT_SECONDS: int = Field(default=5, gt=0)
     OSS_READ_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
     OSS_TOKEN_SAFETY_WINDOW_SECONDS: int = Field(default=60, ge=0)
@@ -707,14 +708,25 @@ class Settings(BaseSettings):
                 raise ValueError("OSS_BASE_URL is required when APP_ENV=prod")
             if not self.OSS_CLIENT_ID.strip():
                 raise ValueError("OSS_CLIENT_ID is required when APP_ENV=prod")
-            if not self.OSS_LOGIN_ENCRYPTED_BODY.get_secret_value().strip():
-                raise ValueError(
-                    "OSS_LOGIN_ENCRYPTED_BODY is required when APP_ENV=prod"
-                )
-            if not self.OSS_LOGIN_ENCRYPT_KEY.get_secret_value().strip():
-                raise ValueError(
-                    "OSS_LOGIN_ENCRYPT_KEY is required when APP_ENV=prod"
-                )
+            if not self.OSS_USERNAME.strip():
+                raise ValueError("OSS_USERNAME is required when APP_ENV=prod")
+            if not self.OSS_PASSWORD.get_secret_value().strip():
+                raise ValueError("OSS_PASSWORD is required when APP_ENV=prod")
+            if not self.OSS_RSA_PUBLIC_KEY.strip():
+                raise ValueError("OSS_RSA_PUBLIC_KEY is required when APP_ENV=prod")
+
+            from app.geo_monitoring.reports.oss_login_crypto import (
+                validate_oss_rsa_public_key,
+            )
+
+            validate_oss_rsa_public_key(self.OSS_RSA_PUBLIC_KEY)
+        elif self.OSS_RSA_PUBLIC_KEY.strip():
+            # 非生产：公钥非空时同样校验可解析，避免错误配置延迟到首次上传
+            from app.geo_monitoring.reports.oss_login_crypto import (
+                validate_oss_rsa_public_key,
+            )
+
+            validate_oss_rsa_public_key(self.OSS_RSA_PUBLIC_KEY)
 
         return self
 
@@ -836,8 +848,9 @@ class Settings(BaseSettings):
                     "purpose_code": self.OSS_UPLOAD_PURPOSE_CODE,
                     "has_credentials": bool(
                         self.OSS_CLIENT_ID.strip()
-                        and self.OSS_LOGIN_ENCRYPTED_BODY.get_secret_value().strip()
-                        and self.OSS_LOGIN_ENCRYPT_KEY.get_secret_value().strip()
+                        and self.OSS_USERNAME.strip()
+                        and self.OSS_PASSWORD.get_secret_value().strip()
+                        and self.OSS_RSA_PUBLIC_KEY.strip()
                     ),
                 },
             },
