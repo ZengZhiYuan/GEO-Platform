@@ -1743,8 +1743,8 @@ class CompetitorMetricCoreKeywordItemRead(BaseModel):
     core_keyword_id: int
     core_keyword: str
     valid_answer_count: int = 0
-    # 实际进入本行计算池、且至少 1 条有效回答的 prompt_id（sort_order → id）。
-    # 仅 core_keyword 模式；prompt 模式不返回该字段。
+    # 请求落入该 (意图, 核心词) 组的全部 prompt_id（sort_order → id）。
+    # 与自然样本池无关；仅 core_keyword 模式，prompt 模式不返回该字段。
     valid_question_list: list[int] = Field(default_factory=list)
     brands: list[CompetitorMetricBrandRead] = Field(default_factory=list)
 
