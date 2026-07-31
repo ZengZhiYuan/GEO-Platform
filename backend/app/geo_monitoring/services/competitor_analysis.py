@@ -1441,6 +1441,19 @@ def _provider_rank_histograms_from_answers(
     )
 
 
+def _valid_question_list_for_group(
+    prompts: tuple[_CompetitorMetricPromptMeta, ...],
+    organic_answers: list[Answer],
+) -> list[int]:
+    """组内有序 prompt 中，至少贡献 1 条自然有效回答的 prompt_id。"""
+    answered_prompt_ids = {answer.prompt_id for answer in organic_answers}
+    return [
+        prompt.prompt_id
+        for prompt in prompts
+        if prompt.prompt_id in answered_prompt_ids
+    ]
+
+
 def _build_comprehensive_rank_metric_item(
     *,
     organic_answers: list[Answer],
@@ -1533,12 +1546,13 @@ def get_competitor_metric_table(
     与旧内部 ``get_competitor_analysis``（Dashboard/报告/缓存预热仍用）区别：
     - 强制 ``prompt_ids`` 作用域；回答一次性加载全部，仅在内存中分桶，不按核心词/Prompt N+1；
     - ``result_level="core_keyword"``：按 (意图, 核心词) 分组，组内所有 Prompt 的回答
-      合并为一个 AnswerInput 列表后重算（不平均 Prompt 指标），返回多行；
+      合并为一个 AnswerInput 列表后重算（不平均 Prompt 指标），返回多行，并附
+      ``valid_question_list``（有自然有效回答的 prompt_id）；
     - ``result_level="prompt"``：要求所有 prompt 属同一核心词与同一意图（否则 422），
-      按组内每个 Prompt 单独重算，返回明细行；
+      按组内每个 Prompt 单独重算，返回明细行（无 ``valid_question_list``）；
     - 比率类指标（mention_rate/topN_rate）合并自然样本池后重算；
       comprehensive_rank 由 ``_build_metric_item`` 统一分派（molizhishu 全品牌池 /
-      官方采集配置品牌池），禁止按输出项查询数据库。
+      官方采集配置品牌池），禁止按输出项查询数据库。指标均仅用自然样本池。
     """
     require_active_project(db, project_id)
     brands = [
@@ -1611,6 +1625,10 @@ def get_competitor_metric_table(
                     "prompt_type_label": group.prompt_type_label,
                     "core_keyword_id": group.core_keyword_id,
                     "core_keyword": group.core_keyword,
+                    "valid_question_list": _valid_question_list_for_group(
+                        group.prompts,
+                        group_answers,
+                    ),
                     **metric_item,
                 }
             )

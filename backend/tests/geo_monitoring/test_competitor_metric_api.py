@@ -1153,6 +1153,48 @@ def test_competitor_metric_prompt_level_recomputes_official_rank_per_prompt(
     )
 
 
+def test_core_keyword_valid_question_list_uses_organic_prompt_ids(
+    client,
+    session_factory,
+):
+    """core_keyword 行返回 valid_question_list；仅含自然有效回答的 prompt_id。"""
+    seeded = _seed_competitor_metric_case(session_factory)
+    data = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={
+            "projectId": seeded["project_id"],
+            "prompt_ids": [
+                seeded["prompt1_id"],
+                seeded["prompt2_id"],
+                seeded["prompt3_id"],
+            ],
+            "metric_code": "mention_rate",
+            "result_level": "core_keyword",
+        },
+    ).json()["data"]
+
+    by_keyword = {item["core_keyword_id"]: item for item in data["items"]}
+    main = by_keyword[seeded["core_keyword_id"]]
+    other = by_keyword[seeded["other_core_keyword_id"]]
+    assert main["valid_question_list"] == [
+        seeded["prompt1_id"],
+        seeded["prompt2_id"],
+    ]
+    assert other["valid_question_list"] == [seeded["prompt3_id"]]
+
+    prompt_level = client.get(
+        "/api/geo-monitoring/competitor-analysis",
+        params={
+            "projectId": seeded["project_id"],
+            "prompt_ids": [seeded["prompt1_id"], seeded["prompt2_id"]],
+            "metric_code": "mention_rate",
+            "result_level": "prompt",
+        },
+    ).json()["data"]
+    assert "valid_question_list" not in prompt_level
+    assert all("valid_question_list" not in item for item in prompt_level["items"])
+
+
 # ---------------------------------------------------------------------------
 # Task 4 Step 2：时间范围 + 平台组合（daily-latest 选 Run 后不再裁剪 Answer 时间）
 # ---------------------------------------------------------------------------
