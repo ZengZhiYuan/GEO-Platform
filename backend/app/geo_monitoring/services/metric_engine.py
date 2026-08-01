@@ -7,7 +7,7 @@ Aggregation is SQL conditional aggregation (``count(distinct Observation.id)`` /
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 from typing import Literal, cast
@@ -178,13 +178,13 @@ def aggregate_brand_metrics(
         if not definition.requires_brand:
             raise ValueError(f"{definition.metric_code} is not a brand metric")
 
-    # Share one SQL stats pass per (sample_scope, n). Keying by n keeps
-    # top1/top3/top10 numerators distinct when batched in one call.
-    stats_by_key: dict[tuple[str, int], dict[str, _BrandStat]] = {}
-    for definition in definitions:
-        key = _brand_stats_cache_key(definition)
-        if key not in stats_by_key:
-            stats_by_key[key] = _sql_brand_stats(db, scope, definition)
+    # One SQL stats pass per sample_scope, with distinct top-N columns for every
+    # requested n (so top1/top3/top10 stay correct when batched together).
+    stats_by_scope: dict[str, dict[str, _BrandStat]] = {}
+    for sample_scope, scoped_defs in _group_brand_definitions(definitions).items():
+        stats_by_scope[sample_scope] = _sql_brand_stats_for_scope(
+            db, scope, sample_scope, scoped_defs
+        )
 
     out: dict[str, MetricAggregate] = {}
     for definition in definitions:
@@ -192,7 +192,7 @@ def aggregate_brand_metrics(
             definition,
             cohort,
             quality,
-            stats_by_key[_brand_stats_cache_key(definition)],
+            stats_by_scope[definition.sample_scope],
         )
         if len(metric_codes) == 1:
             out.update(brand_rows)
@@ -222,16 +222,15 @@ def aggregate_brand_metrics_by_day(
         if not definition.requires_brand:
             raise ValueError(f"{definition.metric_code} is not a brand metric")
 
-    # Share one day-stats pass per (sample_scope, n) so batched top-N stay distinct.
-    stats_by_key: dict[tuple[str, int], dict[date, dict[str, _BrandStat]]] = {}
-    for definition in definitions:
-        key = _brand_stats_cache_key(definition)
-        if key not in stats_by_key:
-            stats_by_key[key] = _sql_brand_day_stats(db, scope, definition)
+    stats_by_scope: dict[str, dict[date, dict[str, _BrandStat]]] = {}
+    for sample_scope, scoped_defs in _group_brand_definitions(definitions).items():
+        stats_by_scope[sample_scope] = _sql_brand_day_stats_for_scope(
+            db, scope, sample_scope, scoped_defs
+        )
 
     out: dict[date, dict[str, MetricAggregate]] = {day: {} for day, _ in partitions}
     for definition in definitions:
-        day_stats = stats_by_key[_brand_stats_cache_key(definition)]
+        day_stats = stats_by_scope[definition.sample_scope]
         for day, _run_ids in partitions:
             quality = quality_by_day.get(day, _empty_quality())
             day_rows = _brand_aggregates_from_stats(
@@ -252,13 +251,32 @@ def _require_definition(metric_code: str) -> MetricDefinition:
     return definition
 
 
-def _brand_stats_cache_key(definition: MetricDefinition) -> tuple[str, int]:
-    """Cache key for shared brand SQL stats.
+def _group_brand_definitions(
+    definitions: Sequence[MetricDefinition],
+) -> dict[str, list[MetricDefinition]]:
+    grouped: dict[str, list[MetricDefinition]] = {}
+    for definition in definitions:
+        grouped.setdefault(definition.sample_scope, []).append(definition)
+    return grouped
 
-    ``n`` must be part of the key: top1/top3/top10 share sample_scope but need
-    distinct ``rank_no <= n`` numerators when batched in one aggregate call.
-    """
-    return (definition.sample_scope, int(definition.parameters.get("n", 0) or 0))
+
+def _top_n_values(definitions: Sequence[MetricDefinition]) -> tuple[int, ...]:
+    values = sorted(
+        {
+            int(definition.parameters.get("n", 0) or 0)
+            for definition in definitions
+            if definition.executor_code == "brand_top_n_rate"
+            and int(definition.parameters.get("n", 0) or 0) > 0
+        }
+    )
+    return tuple(values)
+
+
+def _decay_factor_for_stats(definitions: Sequence[MetricDefinition]) -> Decimal:
+    for definition in definitions:
+        if "decay_factor" in definition.parameters:
+            return Decimal(str(definition.parameters["decay_factor"]))
+    return Decimal("0.5")
 
 
 def _ratio(numerator: int | Decimal, denominator: int | Decimal) -> Decimal | None:
@@ -640,13 +658,16 @@ def _sql_cohort_brand_keys(
 @dataclass(frozen=True)
 class _BrandStat:
     mention_obs: int = 0
-    top_n_obs: int = 0
+    top_n_by_n: Mapping[int, int] = field(default_factory=dict)
     rank_sum: int = 0
     rank_count: int = 0
     score_sum: Decimal = Decimal("0")
     text_occurrences: int = 0
     sample_den: int = 0
     incomplete: bool = False
+
+    def top_n_obs(self, n: int) -> int:
+        return int(self.top_n_by_n.get(int(n), 0))
 
 
 def _sql_brand_metric(
@@ -656,7 +677,9 @@ def _sql_brand_metric(
     cohort: dict[str, RunBrandScope],
     quality: MetricQuality,
 ) -> dict[str, MetricAggregate]:
-    stats = _sql_brand_stats(db, scope, definition)
+    stats = _sql_brand_stats_for_scope(
+        db, scope, definition.sample_scope, (definition,)
+    )
     return _brand_aggregates_from_stats(definition, cohort, quality, stats)
 
 
@@ -714,13 +737,15 @@ def _brand_aggregates_from_stats(
             )
         elif executor == "brand_top_n_rate":
             den = sample_den
+            n = int(definition.parameters.get("n", 0) or 0)
+            top_n = stat.top_n_obs(n)
             out[key] = MetricAggregate(
                 metric_code=definition.metric_code,
                 metric_version=definition.metric_version,
                 group_key=(key,),
-                numerator=Decimal(stat.top_n_obs),
+                numerator=Decimal(top_n),
                 denominator=Decimal(den) if den else None,
-                metric_value=_ratio(stat.top_n_obs, den),
+                metric_value=_ratio(top_n, den),
                 data_status=status if den else "unavailable",
                 quality=quality,
             )
@@ -737,28 +762,17 @@ def _brand_aggregates_from_stats(
                     quality=quality,
                 )
             else:
+                avg = Decimal(stat.rank_sum) / Decimal(stat.rank_count)
                 out[key] = MetricAggregate(
                     metric_code=definition.metric_code,
                     metric_version=definition.metric_version,
                     group_key=(key,),
                     numerator=Decimal(stat.rank_sum),
                     denominator=Decimal(stat.rank_count),
-                    metric_value=_ratio(stat.rank_sum, stat.rank_count),
+                    metric_value=avg,
                     data_status=status,
                     quality=quality,
                 )
-        elif executor == "brand_rank_coverage_rate":
-            den = sample_den
-            out[key] = MetricAggregate(
-                metric_code=definition.metric_code,
-                metric_version=definition.metric_version,
-                group_key=(key,),
-                numerator=Decimal(stat.rank_count),
-                denominator=Decimal(den) if den else None,
-                metric_value=_ratio(stat.rank_count, den),
-                data_status=status if den else "unavailable",
-                quality=quality,
-            )
         elif executor == "brand_rank_score":
             den = sample_den
             out[key] = MetricAggregate(
@@ -768,6 +782,18 @@ def _brand_aggregates_from_stats(
                 numerator=stat.score_sum,
                 denominator=Decimal(den) if den else None,
                 metric_value=_ratio(stat.score_sum, den),
+                data_status=status if den else "unavailable",
+                quality=quality,
+            )
+        elif executor == "brand_rank_coverage_rate":
+            den = sample_den
+            out[key] = MetricAggregate(
+                metric_code=definition.metric_code,
+                metric_version=definition.metric_version,
+                group_key=(key,),
+                numerator=Decimal(stat.rank_count),
+                denominator=Decimal(den) if den else None,
+                metric_value=_ratio(stat.rank_count, den),
                 data_status=status if den else "unavailable",
                 quality=quality,
             )
@@ -803,21 +829,37 @@ def _sql_brand_stats(
     scope: ObservationScope,
     definition: MetricDefinition,
 ) -> dict[str, _BrandStat]:
+    return _sql_brand_stats_for_scope(
+        db, scope, definition.sample_scope, (definition,)
+    )
+
+
+def _sql_brand_stats_for_scope(
+    db: Session,
+    scope: ObservationScope,
+    sample_scope: str,
+    definitions: Sequence[MetricDefinition],
+) -> dict[str, _BrandStat]:
     if not scope.eligible.run_ids:
         return {}
-    sample_pred = _sample_predicate(definition.sample_scope)
-    n = int(definition.parameters.get("n", 0) or 0)
-    decay = Decimal(str(definition.parameters.get("decay_factor", "0.5")))
+    sample_pred = _sample_predicate(sample_scope)
+    n_values = _top_n_values(definitions)
+    decay = _decay_factor_for_stats(definitions)
 
     BrandState = aliased(ObservationAnalysisState)
     brand_key = _brand_key_expr()
     mentioned = ObservationBrand.is_mentioned.is_(True)
     ranked = and_(mentioned, ObservationBrand.rank_no.is_not(None))
-    top_n = and_(ranked, ObservationBrand.rank_no <= n) if n else literal(False)
     score_expr = case(
         (ranked, func.pow(float(decay), ObservationBrand.rank_no - 1)),
         else_=0,
     )
+    top_n_cols = [
+        _count_distinct_case(
+            and_(ranked, ObservationBrand.rank_no <= n), Observation.id
+        ).label(f"top_n_{n}")
+        for n in n_values
+    ]
 
     den_row = db.execute(
         select(
@@ -853,7 +895,7 @@ def _sql_brand_stats(
         select(
             brand_key.label("brand_key"),
             _count_distinct_case(mentioned, Observation.id).label("mention_obs"),
-            _count_distinct_case(top_n, Observation.id).label("top_n_obs"),
+            *top_n_cols,
             func.coalesce(
                 func.sum(case((ranked, ObservationBrand.rank_no), else_=0)),
                 0,
@@ -873,9 +915,12 @@ def _sql_brand_stats(
 
     out: dict[str, _BrandStat] = {}
     for row in db.execute(stmt).all():
+        top_n_by_n = {
+            n: int(getattr(row, f"top_n_{n}") or 0) for n in n_values
+        }
         out[str(row.brand_key)] = _BrandStat(
             mention_obs=int(row.mention_obs or 0),
-            top_n_obs=int(row.top_n_obs or 0),
+            top_n_by_n=top_n_by_n,
             rank_sum=int(row.rank_sum or 0),
             rank_count=int(row.rank_count or 0),
             score_sum=Decimal(str(row.score_sum or 0)),
@@ -899,25 +944,41 @@ def _sql_brand_day_stats(
     scope: ObservationScope,
     definition: MetricDefinition,
 ) -> dict[date, dict[str, _BrandStat]]:
+    return _sql_brand_day_stats_for_scope(
+        db, scope, definition.sample_scope, (definition,)
+    )
+
+
+def _sql_brand_day_stats_for_scope(
+    db: Session,
+    scope: ObservationScope,
+    sample_scope: str,
+    definitions: Sequence[MetricDefinition],
+) -> dict[date, dict[str, _BrandStat]]:
     """Brand stats per calendar day: SQL group by run_id, merge days in Python."""
     if not scope.eligible.run_ids:
         return {}
     run_day = _run_day_map(scope)
 
-    sample_pred = _sample_predicate(definition.sample_scope)
-    n = int(definition.parameters.get("n", 0) or 0)
-    decay = Decimal(str(definition.parameters.get("decay_factor", "0.5")))
+    sample_pred = _sample_predicate(sample_scope)
+    n_values = _top_n_values(definitions)
+    decay = _decay_factor_for_stats(definitions)
     BrandState = aliased(ObservationAnalysisState)
     brand_key = _brand_key_expr()
     mentioned = ObservationBrand.is_mentioned.is_(True)
     ranked = and_(mentioned, ObservationBrand.rank_no.is_not(None))
-    top_n = and_(ranked, ObservationBrand.rank_no <= n) if n else literal(False)
     score_expr = case(
         (ranked, func.pow(float(decay), ObservationBrand.rank_no - 1)),
         else_=0,
     )
+    top_n_cols = [
+        _count_distinct_case(
+            and_(ranked, ObservationBrand.rank_no <= n), Observation.id
+        ).label(f"top_n_{n}")
+        for n in n_values
+    ]
 
-    den_stmt = (
+    den_rows = db.execute(
         select(
             Observation.run_id.label("run_id"),
             func.count(Observation.id).label("sample_den"),
@@ -945,24 +1006,26 @@ def _sql_brand_day_stats(
         )
         .where(*_scope_observation_filters(scope), sample_pred)
         .group_by(Observation.run_id)
-    )
-    den_by_day: dict[date, list[int]] = {}
-    for row in db.execute(den_stmt).all():
+    ).all()
+
+    den_by_day: dict[date, list[tuple[int, int]]] = {}
+    for row in den_rows:
         day = run_day.get(int(row.run_id))
         if day is None:
             continue
-        bucket = den_by_day.setdefault(day, [0, 0])
-        bucket[0] += int(row.sample_den or 0)
-        bucket[1] += int(row.incomplete_count or 0)
+        den_by_day.setdefault(day, []).append(
+            (int(row.sample_den or 0), int(row.incomplete_count or 0))
+        )
 
     stmt = (
         select(
             Observation.run_id.label("run_id"),
             brand_key.label("brand_key"),
             _count_distinct_case(mentioned, Observation.id).label("mention_obs"),
-            _count_distinct_case(top_n, Observation.id).label("top_n_obs"),
+            *top_n_cols,
             func.coalesce(
-                func.sum(case((ranked, ObservationBrand.rank_no), else_=0)), 0
+                func.sum(case((ranked, ObservationBrand.rank_no), else_=0)),
+                0,
             ).label("rank_sum"),
             _count_distinct_case(ranked, Observation.id).label("rank_count"),
             func.coalesce(func.sum(score_expr), 0).label("score_sum"),
@@ -977,17 +1040,17 @@ def _sql_brand_day_stats(
         .group_by(Observation.run_id, brand_key)
     )
 
-    acc: dict[date, dict[str, dict[str, Decimal | int]]] = {}
+    merged: dict[date, dict[str, dict[str, object]]] = {}
     for row in db.execute(stmt).all():
         day = run_day.get(int(row.run_id))
         if day is None:
             continue
         brand = str(row.brand_key)
-        bucket = acc.setdefault(day, {}).setdefault(
+        bucket = merged.setdefault(day, {}).setdefault(
             brand,
             {
                 "mention_obs": 0,
-                "top_n_obs": 0,
+                "top_n_by_n": {n: 0 for n in n_values},
                 "rank_sum": 0,
                 "rank_count": 0,
                 "score_sum": Decimal("0"),
@@ -995,7 +1058,9 @@ def _sql_brand_day_stats(
             },
         )
         bucket["mention_obs"] = int(bucket["mention_obs"]) + int(row.mention_obs or 0)
-        bucket["top_n_obs"] = int(bucket["top_n_obs"]) + int(row.top_n_obs or 0)
+        top_map = cast(dict[int, int], bucket["top_n_by_n"])
+        for n in n_values:
+            top_map[n] = int(top_map[n]) + int(getattr(row, f"top_n_{n}") or 0)
         bucket["rank_sum"] = int(bucket["rank_sum"]) + int(row.rank_sum or 0)
         bucket["rank_count"] = int(bucket["rank_count"]) + int(row.rank_count or 0)
         bucket["score_sum"] = Decimal(str(bucket["score_sum"])) + Decimal(
@@ -1006,13 +1071,14 @@ def _sql_brand_day_stats(
         )
 
     out: dict[date, dict[str, _BrandStat]] = {}
-    for day, brands in acc.items():
-        sample_den, incomplete_count = den_by_day.get(day, [0, 0])
-        incomplete = incomplete_count > 0
+    for day, brands in merged.items():
+        den_parts = den_by_day.get(day, [])
+        sample_den = sum(part[0] for part in den_parts)
+        incomplete = any(part[1] > 0 for part in den_parts)
         out[day] = {
             brand: _BrandStat(
                 mention_obs=int(vals["mention_obs"]),
-                top_n_obs=int(vals["top_n_obs"]),
+                top_n_by_n=dict(cast(dict[int, int], vals["top_n_by_n"])),
                 rank_sum=int(vals["rank_sum"]),
                 rank_count=int(vals["rank_count"]),
                 score_sum=Decimal(str(vals["score_sum"])),
@@ -1022,28 +1088,23 @@ def _sql_brand_day_stats(
             )
             for brand, vals in brands.items()
         }
-    for day, (sample_den, incomplete_count) in den_by_day.items():
-        incomplete = incomplete_count > 0
-        if day not in out:
+        if not out[day] and (sample_den or incomplete):
+            out[day]["__sample__"] = _BrandStat(
+                sample_den=sample_den, incomplete=incomplete
+            )
+
+    for day, den_parts in den_by_day.items():
+        if day in out:
+            continue
+        sample_den = sum(part[0] for part in den_parts)
+        incomplete = any(part[1] > 0 for part in den_parts)
+        if sample_den or incomplete:
             out[day] = {
                 "__sample__": _BrandStat(
                     sample_den=sample_den, incomplete=incomplete
                 )
             }
-        else:
-            for key, stat in list(out[day].items()):
-                out[day][key] = _BrandStat(
-                    mention_obs=stat.mention_obs,
-                    top_n_obs=stat.top_n_obs,
-                    rank_sum=stat.rank_sum,
-                    rank_count=stat.rank_count,
-                    score_sum=stat.score_sum,
-                    text_occurrences=stat.text_occurrences,
-                    sample_den=sample_den,
-                    incomplete=incomplete,
-                )
     return out
-
 
 def _sql_citation_metrics(
     db: Session,
