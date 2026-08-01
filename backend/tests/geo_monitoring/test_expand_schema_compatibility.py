@@ -154,3 +154,64 @@ def test_cutover_0030_preserves_legacy_tables_after_0029():
         assert f'drop_table("{old_table}"' not in text_0029
         assert f'drop_table("{old_table}"' not in text_0030
         assert f"drop_table('{old_table}'" not in text_0030
+
+
+MIGRATION_0030_COVERING = (
+    "20260802_0030c-geo_monitoring_0030_metric_covering.py"
+)
+COVERING_INDEX_NAMES = [
+    "ix_geo_observation_brand_obs_mentioned_ranked",
+    "ix_geo_analysis_state_obs_brand_status",
+    "ix_geo_analysis_state_obs_sentiment_status",
+]
+
+
+def test_metric_covering_revision_chains_from_0030_not_named_0031():
+    path = VERSIONS_DIR / MIGRATION_0030_COVERING
+    assert path.is_file(), f"missing migration {path.name}"
+    text = path.read_text(encoding="utf-8")
+    assert 'revision = "geo_monitoring_0030_metric_covering"' in text
+    assert 'down_revision = "geo_monitoring_0030"' in text
+    assert 'revision = "geo_monitoring_0031"' not in text
+    assert "0031" not in path.name
+
+
+def test_metric_covering_adds_explain_justified_indexes_only():
+    path = VERSIONS_DIR / MIGRATION_0030_COVERING
+    text = path.read_text(encoding="utf-8")
+    upgrade_body = text.split("def downgrade", 1)[0]
+
+    for name in COVERING_INDEX_NAMES:
+        assert name in upgrade_body
+
+    created = re.findall(
+        r'op\.create_index\(\s*["\']([^"\']+)["\']',
+        upgrade_body,
+    )
+    assert created == COVERING_INDEX_NAMES
+
+    assert "is_mentioned = true" in upgrade_body or "is_mentioned = 1" in upgrade_body
+    assert "rank_no IS NOT NULL" in upgrade_body
+    assert "analyzer_code = 'brand'" in upgrade_body
+    assert "observation_brand_id IS NULL" in upgrade_body
+    assert "analyzer_code = 'sentiment'" in upgrade_body
+
+    assert "op.drop_table(" not in upgrade_body
+    assert "op.rename_table(" not in upgrade_body
+    assert "op.drop_column(" not in upgrade_body
+    assert "ForeignKeyConstraint" not in upgrade_body
+    assert "sa.ForeignKey" not in upgrade_body
+    assert "op.create_foreign_key" not in upgrade_body
+
+
+def test_observation_models_declare_metric_covering_indexes():
+    from app.geo_monitoring.observation_models import (
+        ObservationAnalysisState,
+        ObservationBrand,
+    )
+
+    brand_names = {idx.name for idx in ObservationBrand.__table__.indexes}
+    state_names = {idx.name for idx in ObservationAnalysisState.__table__.indexes}
+    assert "ix_geo_observation_brand_obs_mentioned_ranked" in brand_names
+    assert "ix_geo_analysis_state_obs_brand_status" in state_names
+    assert "ix_geo_analysis_state_obs_sentiment_status" in state_names

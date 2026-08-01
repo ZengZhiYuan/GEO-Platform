@@ -314,6 +314,14 @@ class ObservationBrand(SegmentIdBaseModel):
             "is_mentioned",
             "rank_no",
         ),
+        Index(
+            "ix_geo_observation_brand_obs_mentioned_ranked",
+            "observation_id",
+            "run_brand_scope_id",
+            "rank_no",
+            postgresql_where=text("is_mentioned = true AND rank_no IS NOT NULL"),
+            sqlite_where=text("is_mentioned = 1 AND rank_no IS NOT NULL"),
+        ),
     )
 
     observation_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -487,6 +495,25 @@ class ObservationAnalysisState(SegmentIdBaseModel):
             "ix_geo_observation_analysis_state_observation_brand",
             "observation_id",
             "observation_brand_id",
+        ),
+        Index(
+            "ix_geo_analysis_state_obs_brand_status",
+            "observation_id",
+            "status",
+            postgresql_where=text(
+                "analyzer_code = 'brand' AND observation_brand_id IS NULL"
+            ),
+            sqlite_where=text(
+                "analyzer_code = 'brand' AND observation_brand_id IS NULL"
+            ),
+        ),
+        Index(
+            "ix_geo_analysis_state_obs_sentiment_status",
+            "observation_id",
+            "observation_brand_id",
+            "status",
+            postgresql_where=text("analyzer_code = 'sentiment'"),
+            sqlite_where=text("analyzer_code = 'sentiment'"),
         ),
     )
 
