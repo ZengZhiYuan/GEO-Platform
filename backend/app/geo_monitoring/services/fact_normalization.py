@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.id_generator_runtime import next_segment_ids
 from app.geo_monitoring.analysis.brands import assign_local_rank_nos
@@ -20,19 +20,19 @@ from app.geo_monitoring.analysis.provider_rankings import (
     merge_provider_rankings,
     normalize_provider_brand_name,
 )
-from app.geo_monitoring.models import Brand, BrandAlias, MonitorRun
+from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.observation_models import (
     CURRENT_NORMALIZATION_VERSION,
+    BrandIdentityAlias,
     Observation,
     ObservationBrand,
     ObservationCitation,
     RunBrandScope,
 )
 from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
-from app.geo_monitoring.repositories import brands as brand_repo
 from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.repositories.brand_facts import BrandFactInput
-from app.geo_monitoring.services.brand_matcher import match_brands_in_text
+from app.geo_monitoring.services.brand_matcher import match_brand_text
 
 
 @dataclass(frozen=True)
@@ -48,6 +48,23 @@ class ClassifiedCitation:
     site_name: str | None = None
     icon_url: str | None = None
     is_citation: bool = True
+
+
+@dataclass(frozen=True)
+class _FrozenMatchAlias:
+    """供 match_brand_text 使用的冻结别名；历史事实默认 contains。"""
+
+    alias_name: str
+    match_mode: str = "contains"
+    context_keywords: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _ScopeMatchResult:
+    scope_id: int
+    is_mentioned: bool
+    mention_count: int
+    first_position: int | None
 
 
 def set_observation_analysis_state(
@@ -71,6 +88,37 @@ def set_observation_analysis_state(
         error_message=error_message,
         observation_brand_id=observation_brand_id,
     )
+
+
+def _commit_analysis_state_independently(
+    db: Session,
+    observation_id: int,
+    *,
+    analyzer_code: str,
+    status: str,
+    analysis_version: int | None = None,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    """短独立事务写入 AnalysisState，避免外层 rollback 吞掉失败态。"""
+    factory = sessionmaker(
+        bind=db.get_bind(),
+        autoflush=False,
+        autocommit=False,
+        expire_on_commit=False,
+        future=True,
+    )
+    with factory() as side_db:
+        set_observation_analysis_state(
+            side_db,
+            observation_id,
+            analyzer_code=analyzer_code,
+            status=status,
+            analysis_version=analysis_version,
+            error_code=error_code,
+            error_message=error_message,
+        )
+        side_db.commit()
 
 
 def replace_brand_facts(
@@ -145,46 +193,101 @@ def normalize_observation_citations(
     )
 
 
-def _load_configured_brands_for_scopes(
+def _configured_scopes(scopes: Sequence[RunBrandScope]) -> list[RunBrandScope]:
+    return [scope for scope in scopes if scope.is_configured]
+
+
+def _load_frozen_aliases(
     db: Session,
     scopes: Sequence[RunBrandScope],
-) -> tuple[list[Brand], dict[int, list[BrandAlias]], dict[int, RunBrandScope]]:
-    brand_ids = [
-        scope.configured_brand_id_snapshot
-        for scope in scopes
-        if scope.is_configured and scope.configured_brand_id_snapshot is not None
-    ]
-    brands: list[Brand] = []
-    aliases_by_brand: dict[int, list[BrandAlias]] = {}
-    scope_by_brand_id: dict[int, RunBrandScope] = {}
-    for scope in scopes:
-        if scope.configured_brand_id_snapshot is not None:
-            scope_by_brand_id[scope.configured_brand_id_snapshot] = scope
-    for brand_id in brand_ids:
-        brand = db.get(Brand, brand_id)
-        if brand is None or brand.is_deleted:
+) -> dict[int, list[BrandIdentityAlias]]:
+    identity_ids = [scope.brand_identity_id for scope in scopes]
+    if not identity_ids:
+        return {}
+    rows = list(
+        db.execute(
+            select(BrandIdentityAlias).where(
+                BrandIdentityAlias.brand_identity_id.in_(identity_ids)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    by_identity: dict[int, list[BrandIdentityAlias]] = {}
+    for row in rows:
+        by_identity.setdefault(row.brand_identity_id, []).append(row)
+    return by_identity
+
+
+def _frozen_match_aliases(
+    identity_aliases: Sequence[BrandIdentityAlias],
+    *,
+    display_name: str,
+) -> tuple[_FrozenMatchAlias, ...]:
+    aliases: list[_FrozenMatchAlias] = []
+    seen: set[str] = set()
+    for row in identity_aliases:
+        if row.alias_source == "canonical":
             continue
-        brands.append(brand)
-        aliases, _ = brand_repo.list_aliases(db, brand_id=brand.id, page=1, page_size=500)
-        aliases_by_brand[brand.id] = aliases
-    return brands, aliases_by_brand, scope_by_brand_id
+        key = row.raw_name.strip().casefold()
+        if not key or key in seen:
+            continue
+        if key == display_name.strip().casefold():
+            continue
+        seen.add(key)
+        aliases.append(_FrozenMatchAlias(alias_name=row.raw_name))
+    return tuple(aliases)
 
 
-def _build_provider_name_index(
-    brands: Sequence[Brand],
-    aliases_by_brand: Mapping[int, Sequence[BrandAlias]],
+def _match_configured_scopes(
+    db: Session,
+    text: str,
+    scopes: Sequence[RunBrandScope],
+) -> dict[int, _ScopeMatchResult]:
+    """按 RunBrandScope snapshot + BrandIdentityAlias 匹配；不读 live Brand/Alias。"""
+    configured = _configured_scopes(scopes)
+    aliases_by_identity = _load_frozen_aliases(db, configured)
+    results: dict[int, _ScopeMatchResult] = {}
+    for scope in configured:
+        frozen_aliases = _frozen_match_aliases(
+            aliases_by_identity.get(scope.brand_identity_id, ()),
+            display_name=scope.display_name_snapshot,
+        )
+        match = match_brand_text(
+            text,
+            canonical_name=scope.display_name_snapshot,
+            aliases=frozen_aliases,  # type: ignore[arg-type]
+        )
+        results[scope.id] = _ScopeMatchResult(
+            scope_id=scope.id,
+            is_mentioned=match.matched,
+            mention_count=len(match.deduped_spans),
+            first_position=min((start for start, _ in match.spans), default=None),
+        )
+    return results
+
+
+def _build_provider_name_index_from_scopes(
+    db: Session,
+    scopes: Sequence[RunBrandScope],
 ) -> dict[str, int]:
+    """normalized provider name → configured_brand_id_snapshot（冻结别名）。"""
+    configured = _configured_scopes(scopes)
+    aliases_by_identity = _load_frozen_aliases(db, configured)
     index: dict[str, int] = {}
-    for brand in brands:
-        norm = normalize_provider_brand_name(brand.brand_name)
-        if norm and norm not in index:
-            index[norm] = brand.id
-        for alias in aliases_by_brand.get(brand.id, ()):
-            if not alias.enabled or alias.is_deleted:
-                continue
-            alias_norm = normalize_provider_brand_name(alias.alias_name)
-            if alias_norm and alias_norm not in index:
-                index[alias_norm] = brand.id
+    for scope in configured:
+        brand_id = scope.configured_brand_id_snapshot
+        if brand_id is None:
+            continue
+        candidates = [scope.display_name_snapshot]
+        candidates.extend(
+            alias.raw_name
+            for alias in aliases_by_identity.get(scope.brand_identity_id, ())
+        )
+        for name in candidates:
+            norm = normalize_provider_brand_name(name)
+            if norm and norm not in index:
+                index[norm] = brand_id
     return index
 
 
@@ -195,44 +298,34 @@ def _normalize_local_brand_facts(
     scopes: Sequence[RunBrandScope],
     analysis_version: int,
 ) -> list[ObservationBrand]:
-    brands, aliases_by_brand, scope_by_brand_id = _load_configured_brands_for_scopes(
-        db, scopes
-    )
+    configured = _configured_scopes(scopes)
     text = observation.normalized_text or observation.raw_text or ""
-    matches = match_brands_in_text(text, brands, aliases_by_brand)
-    match_by_brand = {match.brand_id: match for match in matches}
+    matches = _match_configured_scopes(db, text, configured)
     rank_items = [
         (
-            brand.id,
-            match_by_brand[brand.id].first_position if brand.id in match_by_brand else None,
-            bool(match_by_brand[brand.id].is_mentioned)
-            if brand.id in match_by_brand
-            else False,
+            scope.id,
+            matches[scope.id].first_position,
+            matches[scope.id].is_mentioned,
         )
-        for brand in brands
-        if brand.id in scope_by_brand_id
+        for scope in configured
     ]
     ranks = assign_local_rank_nos(rank_items)
-    facts: list[BrandFactInput] = []
-    for brand in brands:
-        scope = scope_by_brand_id.get(brand.id)
-        if scope is None:
-            continue
-        match = match_by_brand.get(brand.id)
-        is_mentioned = bool(match and match.is_mentioned)
-        facts.append(
-            BrandFactInput(
-                run_brand_scope_id=scope.id,
-                is_mentioned=is_mentioned,
-                mention_count=match.mention_count if match else 0,
-                first_position=match.first_position if match else None,
-                rank_no=ranks.get(brand.id),
-                rank_source=RANK_SOURCE_LOCAL if is_mentioned else None,
-                rank_source_detail="first_position" if is_mentioned else None,
-                in_provider_global_ranking=False,
-                source_rank_json=None,
-            )
+    facts = [
+        BrandFactInput(
+            run_brand_scope_id=scope.id,
+            is_mentioned=matches[scope.id].is_mentioned,
+            mention_count=matches[scope.id].mention_count,
+            first_position=matches[scope.id].first_position,
+            rank_no=ranks.get(scope.id),
+            rank_source=RANK_SOURCE_LOCAL if matches[scope.id].is_mentioned else None,
+            rank_source_detail="first_position"
+            if matches[scope.id].is_mentioned
+            else None,
+            in_provider_global_ranking=False,
+            source_rank_json=None,
         )
+        for scope in configured
+    ]
     return replace_brand_facts(
         db, observation, facts, analysis_version=analysis_version
     )
@@ -246,18 +339,17 @@ def _normalize_provider_brand_facts(
     scopes: Sequence[RunBrandScope],
     analysis_version: int,
 ) -> list[ObservationBrand]:
-    brands, aliases_by_brand, scope_by_brand_id = _load_configured_brands_for_scopes(
-        db, scopes
-    )
+    configured = _configured_scopes(scopes)
     text = observation.normalized_text or observation.raw_text or ""
-    matches = match_brands_in_text(text, brands, aliases_by_brand)
-    match_by_brand = {match.brand_id: match for match in matches}
+    matches = _match_configured_scopes(db, text, configured)
 
     payload = extract_provider_ranking_payload(observation.raw_response_json)
-    brand_id_by_name = _build_provider_name_index(brands, aliases_by_brand)
-    target = next((brand for brand in brands if brand.brand_type == "target"), None)
-    if target is None:
-        # 无目标品牌时仍写出配置竞品的补零事实
+    brand_id_by_name = _build_provider_name_index_from_scopes(db, configured)
+    target_scope = next(
+        (scope for scope in configured if scope.brand_role == "target"),
+        None,
+    )
+    if target_scope is None or target_scope.configured_brand_id_snapshot is None:
         return _normalize_local_brand_facts(
             db,
             observation,
@@ -268,24 +360,24 @@ def _normalize_provider_brand_facts(
     items = merge_provider_rankings(
         payload,
         brand_id_by_name=brand_id_by_name,
-        target_brand_id=target.id,
-        target_brand_name=target.brand_name,
+        target_brand_id=target_scope.configured_brand_id_snapshot,
+        target_brand_name=target_scope.display_name_snapshot,
     )
     best_by_brand = best_effective_rank_by_brand_id(items)
 
     facts_by_scope: dict[int, BrandFactInput] = {}
-    for brand in brands:
-        scope = scope_by_brand_id.get(brand.id)
-        if scope is None:
+    for scope in configured:
+        brand_id = scope.configured_brand_id_snapshot
+        if brand_id is None:
             continue
-        match = match_by_brand.get(brand.id)
-        ranking = best_by_brand.get(brand.id)
+        match = matches[scope.id]
+        ranking = best_by_brand.get(brand_id)
         observed_in_provider = ranking is not None and (
             ranking.in_all_rankings
             or ranking.in_competitor_rankings
             or ranking.effective_rank is not None
         )
-        is_mentioned = bool(match and match.is_mentioned) or observed_in_provider
+        is_mentioned = match.is_mentioned or observed_in_provider
         detail = None
         source_rank_json = None
         in_global = False
@@ -305,8 +397,10 @@ def _normalize_provider_brand_facts(
         facts_by_scope[scope.id] = BrandFactInput(
             run_brand_scope_id=scope.id,
             is_mentioned=is_mentioned,
-            mention_count=match.mention_count if match else (1 if observed_in_provider else 0),
-            first_position=match.first_position if match else None,
+            mention_count=match.mention_count if match.is_mentioned else (
+                1 if observed_in_provider else 0
+            ),
+            first_position=match.first_position,
             rank_no=ranking.effective_rank if ranking is not None else None,
             rank_source=RANK_SOURCE_MOLIZHISHU
             if ranking is not None and ranking.effective_rank is not None
@@ -316,11 +410,14 @@ def _normalize_provider_brand_facts(
             source_rank_json=source_rank_json,
         )
 
-    # Provider-only：未映射到配置品牌的排名行
     for item in items:
         if item.brand_id is not None:
             continue
-        if item.effective_rank is None and not item.in_all_rankings and not item.in_competitor_rankings:
+        if (
+            item.effective_rank is None
+            and not item.in_all_rankings
+            and not item.in_competitor_rankings
+        ):
             continue
         scope = brand_facts_repo.ensure_provider_only_run_brand_scope(
             db,
@@ -409,7 +506,7 @@ def normalize_observation_brand_facts(
         )
         return rows
     except Exception as exc:  # noqa: BLE001 — analyzer 失败写入状态
-        set_observation_analysis_state(
+        _commit_analysis_state_independently(
             db,
             observation.id,
             analyzer_code="brand",
@@ -425,6 +522,7 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
     """分析阶段：对新 schema Run 的成功 Observation 写入品牌/引用事实。
 
     域名 LLM 分类应在调用方事务外完成；此处仅用规则/已有 source_type 冻结。
+    单条 Observation 失败独立落 failed AnalysisState 并继续，不把缺失当零提及。
     """
     from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
     from app.geo_monitoring.services.domain_source_types import (
@@ -449,34 +547,50 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
     collection_source = run.collection_source or "official"
     analysis_version = run.normalization_version or CURRENT_NORMALIZATION_VERSION
     for observation in observations:
-        normalize_observation_brand_facts(
-            db,
-            observation,
-            collection_source=collection_source,
-            analysis_version=analysis_version,
-        )
-        existing = list(
-            db.execute(
-                select(ObservationCitation).where(
-                    ObservationCitation.observation_id == observation.id
-                )
-            )
-            .scalars()
-            .all()
-        )
-        classified = build_classified_observation_citations(existing)
-        if classified:
-            normalize_observation_citations(
+        try:
+            normalize_observation_brand_facts(
                 db,
                 observation,
-                classified,
-                classifier_version=CURRENT_CITATION_CLASSIFIER_VERSION,
+                collection_source=collection_source,
+                analysis_version=analysis_version,
             )
-        else:
-            set_observation_analysis_state(
+        except Exception:  # noqa: BLE001 — 已独立提交 failed state
+            continue
+
+        try:
+            existing = list(
+                db.execute(
+                    select(ObservationCitation).where(
+                        ObservationCitation.observation_id == observation.id
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            classified = build_classified_observation_citations(existing)
+            if classified:
+                normalize_observation_citations(
+                    db,
+                    observation,
+                    classified,
+                    classifier_version=CURRENT_CITATION_CLASSIFIER_VERSION,
+                )
+            else:
+                set_observation_analysis_state(
+                    db,
+                    observation.id,
+                    analyzer_code="citation",
+                    status="success",
+                    analysis_version=CURRENT_CITATION_CLASSIFIER_VERSION,
+                )
+        except Exception as exc:  # noqa: BLE001
+            _commit_analysis_state_independently(
                 db,
                 observation.id,
                 analyzer_code="citation",
-                status="success",
+                status="failed",
                 analysis_version=CURRENT_CITATION_CLASSIFIER_VERSION,
+                error_code=type(exc).__name__,
+                error_message=str(exc)[:500],
             )
+            continue

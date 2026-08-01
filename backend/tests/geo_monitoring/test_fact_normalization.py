@@ -517,3 +517,145 @@ def test_analyzer_failed_state_without_treating_missing_as_zero(facts):
         )
     ).scalars().all()
     assert brands == []
+
+
+def test_brand_analyzer_failed_state_survives_outer_rollback(facts, monkeypatch):
+    """P1-1：失败 AnalysisState 必须在外层 rollback 后仍可见。"""
+    observation = facts._new_observation(text="杭州宋城 很好")
+    facts.db.commit()
+    observation_id = observation.id
+    run_id = facts.run.id
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("forced brand normalize failure")
+
+    monkeypatch.setattr(
+        fact_normalization,
+        "_normalize_local_brand_facts",
+        _boom,
+    )
+
+    with facts.session_factory() as db:
+        fact_normalization.normalize_run_observation_facts(db, run_id)
+        db.rollback()
+
+    with facts.session_factory() as db:
+        state = db.execute(
+            select(ObservationAnalysisState).where(
+                ObservationAnalysisState.observation_id == observation_id,
+                ObservationAnalysisState.analyzer_code == "brand",
+            )
+        ).scalar_one()
+        assert state.status == "failed"
+        assert state.error_code == "RuntimeError"
+        brands = db.execute(
+            select(ObservationBrand).where(
+                ObservationBrand.observation_id == observation_id
+            )
+        ).scalars().all()
+        assert brands == []
+
+
+def test_normalization_uses_frozen_aliases_after_live_alias_deleted(facts):
+    """P1-2：冻结后删除 live 别名，仍按 BrandIdentityAlias / snapshot 匹配。"""
+    from app.core.timezone import now_store
+
+    # 冻结时已有别名「宋城千古情」；删除 live 别名并软删品牌不应影响历史匹配
+    live_aliases = facts.db.execute(
+        select(BrandAlias).where(BrandAlias.brand_id == facts.target.id)
+    ).scalars().all()
+    assert any(alias.alias_name == "宋城千古情" for alias in live_aliases)
+    for alias in live_aliases:
+        alias.enabled = False
+        alias.is_deleted = True
+        alias.deleted_at = now_store()
+    facts.target.is_deleted = True
+    facts.target.deleted_at = now_store()
+    facts.db.flush()
+
+    observation = facts._new_observation(
+        text="游客都在夸 宋城千古情，周末很热闹。",
+        collection_source="official",
+    )
+    rows = fact_normalization.normalize_observation_brand_facts(
+        facts.db,
+        observation,
+        collection_source="official",
+        analysis_version=CURRENT_NORMALIZATION_VERSION,
+    )
+    facts.db.flush()
+    target_scope = facts.scopes_by_brand_id[facts.target.id]
+    row = next(r for r in rows if r.run_brand_scope_id == target_scope.id)
+    assert row.is_mentioned is True
+    assert row.rank_no == 1
+    # 竞品未提及仍应补零（不因 target soft-delete 被跳过）
+    assert len(rows) == 2
+
+
+def test_normalize_run_observation_facts_writes_brands_citations_and_states(facts):
+    """P1-3：新 schema Run 成功 Observation → Run 级归一化落库。"""
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.services.domain_source_types import (
+        CURRENT_CITATION_CLASSIFIER_VERSION,
+    )
+
+    observation = facts._new_observation(
+        text=f"{facts.competitor.brand_name} 领先，随后是 {facts.target.brand_name}。",
+        collection_source="official",
+    )
+    facts.db.add(
+        ObservationCitation(
+            id=next_segment_id(),
+            observation_id=observation.id,
+            citation_no=1,
+            title="官方介绍",
+            url="https://Example.COM/intro",
+            domain="Example.COM",
+            normalized_url="https://example.com/intro",
+            normalized_domain="example.com",
+            source_type=None,
+            is_citation=True,
+        )
+    )
+    facts.db.commit()
+
+    with facts.session_factory() as db:
+        fact_normalization.normalize_run_observation_facts(db, facts.run.id)
+        db.commit()
+
+    with facts.session_factory() as db:
+        brands = db.execute(
+            select(ObservationBrand).where(
+                ObservationBrand.observation_id == observation.id
+            )
+        ).scalars().all()
+        assert len(brands) == 2
+        target_scope = facts.scopes_by_brand_id[facts.target.id]
+        target_row = next(b for b in brands if b.run_brand_scope_id == target_scope.id)
+        assert target_row.is_mentioned is True
+        assert target_row.rank_no == 2
+        assert target_row.rank_source == "local"
+
+        citation = db.execute(
+            select(ObservationCitation).where(
+                ObservationCitation.observation_id == observation.id
+            )
+        ).scalar_one()
+        assert citation.normalized_domain == "example.com"
+        assert citation.source_type is not None
+        assert citation.classifier_version == CURRENT_CITATION_CLASSIFIER_VERSION
+
+        brand_state = db.execute(
+            select(ObservationAnalysisState).where(
+                ObservationAnalysisState.observation_id == observation.id,
+                ObservationAnalysisState.analyzer_code == "brand",
+            )
+        ).scalar_one()
+        citation_state = db.execute(
+            select(ObservationAnalysisState).where(
+                ObservationAnalysisState.observation_id == observation.id,
+                ObservationAnalysisState.analyzer_code == "citation",
+            )
+        ).scalar_one()
+        assert brand_state.status == "success"
+        assert citation_state.status == "success"
