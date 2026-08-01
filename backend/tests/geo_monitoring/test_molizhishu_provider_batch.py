@@ -2281,3 +2281,71 @@ def test_provider_attempt_unique_conflict_on_mode_task_subtask(db, provider_batc
     )
     with pytest.raises(IntegrityError):
         db.flush()
+
+
+@respx.mock
+def test_observation_provider_batch_commits_provider_task_id_before_poll(
+    db, provider_batch_env, session_factory, monkeypatch
+):
+    """submit 写回 provider_task_id 后必须 commit，且在 poll HTTP 之前完成。"""
+    from sqlalchemy.orm import Session
+
+    seeded = _seed_observation_molizhishu_run(db)
+    batch_id = seeded["batch_id"]
+    mapping_spec = MOLIZHISHU_PLATFORM_MAPPINGS[seeded["platform_code"]]
+    events: list[str] = []
+    original_commit = Session.commit
+
+    def _tracking_commit(self):
+        events.append("commit")
+        return original_commit(self)
+
+    monkeypatch.setattr(Session, "commit", _tracking_commit)
+
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "taskId": "task-commit-vis",
+                    "subTaskList": [
+                        {
+                            "subTaskId": "sub-commit-vis",
+                            "prompt": seeded["prompt_text"],
+                            "platform": str(mapping_spec["molizhishu_platform"]),
+                        }
+                    ],
+                },
+            },
+        )
+    )
+
+    def _status_side_effect(request: httpx.Request) -> httpx.Response:
+        events.append("status_http")
+        with session_factory() as other_db:
+            other_batch = batch_repo.get_by_id(other_db, batch_id)
+            assert other_batch is not None
+            assert other_batch.provider_task_id == "task-commit-vis"
+        return httpx.Response(
+            200,
+            json={"success": True, "code": 200, "data": {"status": "processing"}},
+        )
+
+    respx.get(f"{BASE_URL}/task/status/task-commit-vis").mock(
+        side_effect=_status_side_effect
+    )
+    respx.get(f"{BASE_URL}/task/result/task-commit-vis/sub-commit-vis").mock(
+        return_value=httpx.Response(
+            200,
+            json={"success": True, "code": 200, "data": {"status": "pending"}},
+        )
+    )
+
+    result = asyncio.run(collection_service.execute_provider_batch(batch_id))
+    assert result.should_retry is True
+    assert "status_http" in events
+    assert "commit" in events
+    assert events.index("commit") < events.index("status_http")
