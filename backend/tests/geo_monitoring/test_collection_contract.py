@@ -1745,3 +1745,79 @@ def test_empty_observation_answer_writes_explicit_invalid_reason(
     finally:
         collection_service.reset_runtime()
         shutdown_id_generator()
+
+
+def test_stale_running_observation_is_reclaimed_by_attempt_started_at(
+    session_factory, tmp_path, monkeypatch
+):
+    """claim 后卡在 running（无成功写回）时，应按 Attempt.started_at 回收，而非 collected_at or now。"""
+    from datetime import timedelta
+
+    from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
+    from app.core.timezone import now_store
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CollectionAttempt,
+        Observation,
+    )
+    from app.geo_monitoring.services import collection as collection_service
+
+    _adapter, runtime = _observation_collection_env(
+        session_factory, tmp_path, monkeypatch
+    )
+    try:
+        with session_factory() as db:
+            seeded = _seed_observation_graph(db)
+            observation_id = seeded["observation_id"]
+
+        first = collection_service.claim_observation(
+            observation_id, fact_schema_version=CURRENT_FACT_SCHEMA_VERSION
+        )
+        assert first is not None
+        assert first.reclaim is False
+
+        attempt = collection_service.start_attempt(
+            first, attempt_id=next_segment_id()
+        )
+        assert attempt.started_at is not None
+
+        # 模拟 worker 崩溃：Observation 保持 running，collected_at 仍为 None
+        with session_factory() as db:
+            observation = db.get(Observation, observation_id)
+            assert observation.status == "running"
+            assert observation.collected_at is None
+            row = db.get(CollectionAttempt, attempt.id)
+            row.started_at = now_store() - timedelta(
+                seconds=runtime.running_stale_after.total_seconds() + 1
+            )
+            db.commit()
+
+        # 未过期时不可回收
+        with session_factory() as db:
+            row = db.get(CollectionAttempt, attempt.id)
+            row.started_at = now_store()
+            db.commit()
+        assert (
+            collection_service.claim_observation(
+                observation_id, fact_schema_version=CURRENT_FACT_SCHEMA_VERSION
+            )
+            is None
+        )
+
+        # 强制过期后第二次 claim 成功（reclaim）
+        with session_factory() as db:
+            row = db.get(CollectionAttempt, attempt.id)
+            row.started_at = now_store() - timedelta(
+                seconds=runtime.running_stale_after.total_seconds() + 1
+            )
+            db.commit()
+
+        second = collection_service.claim_observation(
+            observation_id, fact_schema_version=CURRENT_FACT_SCHEMA_VERSION
+        )
+        assert second is not None
+        assert second.reclaim is True
+        assert second.observation_id == observation_id
+    finally:
+        collection_service.reset_runtime()
+        shutdown_id_generator()

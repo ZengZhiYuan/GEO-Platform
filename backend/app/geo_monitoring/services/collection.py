@@ -833,11 +833,22 @@ def claim_observation(
 
         reclaim = False
         if observation.status == "running":
-            # Observation 无 started_at；用 collected_at/无则视为可回收
-            started_at = _as_utc(observation.collected_at or now)
-            if _as_utc(now) - started_at < runtime.running_stale_after:
-                return None
-            reclaim = True
+            # Observation 无 started_at；以最近 Attempt.started_at 为回收时钟。
+            # 禁止 collected_at or now：collected_at 在成功前为 None，or now 会使年龄恒为 0。
+            latest_attempt = db.execute(
+                select(CollectionAttempt)
+                .where(CollectionAttempt.observation_id == observation.id)
+                .order_by(CollectionAttempt.attempt_no.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            if latest_attempt is None or latest_attempt.started_at is None:
+                # claim 后、start_attempt 前崩溃：无时钟，允许立即回收
+                reclaim = True
+            else:
+                started_at = _as_utc(latest_attempt.started_at)
+                if _as_utc(now) - started_at < runtime.running_stale_after:
+                    return None
+                reclaim = True
         elif observation.status != "pending":
             return None
 
