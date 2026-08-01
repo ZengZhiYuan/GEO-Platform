@@ -782,6 +782,33 @@ def test_sov_counts_mentioned_observations_not_text_occurrences(golden_scope):
     assert rows["target"].numerator != Decimal("20")
 
 
+def test_multi_topn_rates_use_distinct_n_in_one_call(golden_scope):
+    """Batching top1/top3/top10 must not reuse the largest-n top_n_obs counts.
+
+    Golden quality scope: target organic ranks are {1, 2}. Alone or together,
+    top1_rate numerator is 1 and top10_rate numerator is 2.
+    """
+    alone_top1 = aggregate_brand_metrics(
+        golden_scope.db, golden_scope.scope, ["top1_rate"], ()
+    )
+    alone_top10 = aggregate_brand_metrics(
+        golden_scope.db, golden_scope.scope, ["top10_rate"], ()
+    )
+    assert alone_top1["target"].numerator == Decimal("1")
+    assert alone_top10["target"].numerator == Decimal("2")
+
+    batched = aggregate_brand_metrics(
+        golden_scope.db,
+        golden_scope.scope,
+        ["top1_rate", "top3_rate", "top10_rate"],
+        (),
+    )
+    assert batched["top1_rate:target"].numerator == Decimal("1")
+    assert batched["top3_rate:target"].numerator == Decimal("2")
+    assert batched["top10_rate:target"].numerator == Decimal("2")
+    assert batched["top1_rate:target"].numerator != batched["top10_rate:target"].numerator
+
+
 def test_organic_denominator_excludes_brand_directed(golden_scope):
     rows = aggregate_brand_metrics(
         golden_scope.db, golden_scope.full_scope, ["mention_rate"], ()

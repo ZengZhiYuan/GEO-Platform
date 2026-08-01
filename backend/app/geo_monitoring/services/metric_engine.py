@@ -178,18 +178,13 @@ def aggregate_brand_metrics(
         if not definition.requires_brand:
             raise ValueError(f"{definition.metric_code} is not a brand metric")
 
-    # One SQL stats pass per sample_scope; prefer highest top-N so shared stats
-    # include top_n_obs for top1/top3/top10 callers.
-    stats_by_scope: dict[str, dict[str, _BrandStat]] = {}
-    for definition in sorted(
-        definitions,
-        key=lambda d: int(d.parameters.get("n", 0) or 0),
-        reverse=True,
-    ):
-        if definition.sample_scope not in stats_by_scope:
-            stats_by_scope[definition.sample_scope] = _sql_brand_stats(
-                db, scope, definition
-            )
+    # Share one SQL stats pass per (sample_scope, n). Keying by n keeps
+    # top1/top3/top10 numerators distinct when batched in one call.
+    stats_by_key: dict[tuple[str, int], dict[str, _BrandStat]] = {}
+    for definition in definitions:
+        key = _brand_stats_cache_key(definition)
+        if key not in stats_by_key:
+            stats_by_key[key] = _sql_brand_stats(db, scope, definition)
 
     out: dict[str, MetricAggregate] = {}
     for definition in definitions:
@@ -197,7 +192,7 @@ def aggregate_brand_metrics(
             definition,
             cohort,
             quality,
-            stats_by_scope[definition.sample_scope],
+            stats_by_key[_brand_stats_cache_key(definition)],
         )
         if len(metric_codes) == 1:
             out.update(brand_rows)
@@ -227,21 +222,16 @@ def aggregate_brand_metrics_by_day(
         if not definition.requires_brand:
             raise ValueError(f"{definition.metric_code} is not a brand metric")
 
-    # Prefer a definition that requests top-N so shared stats include top_n_obs.
-    stats_by_scope: dict[str, dict[date, dict[str, _BrandStat]]] = {}
-    for definition in sorted(
-        definitions,
-        key=lambda d: int(d.parameters.get("n", 0) or 0),
-        reverse=True,
-    ):
-        if definition.sample_scope not in stats_by_scope:
-            stats_by_scope[definition.sample_scope] = _sql_brand_day_stats(
-                db, scope, definition
-            )
+    # Share one day-stats pass per (sample_scope, n) so batched top-N stay distinct.
+    stats_by_key: dict[tuple[str, int], dict[date, dict[str, _BrandStat]]] = {}
+    for definition in definitions:
+        key = _brand_stats_cache_key(definition)
+        if key not in stats_by_key:
+            stats_by_key[key] = _sql_brand_day_stats(db, scope, definition)
 
     out: dict[date, dict[str, MetricAggregate]] = {day: {} for day, _ in partitions}
     for definition in definitions:
-        day_stats = stats_by_scope[definition.sample_scope]
+        day_stats = stats_by_key[_brand_stats_cache_key(definition)]
         for day, _run_ids in partitions:
             quality = quality_by_day.get(day, _empty_quality())
             day_rows = _brand_aggregates_from_stats(
@@ -260,6 +250,15 @@ def _require_definition(metric_code: str) -> MetricDefinition:
     if definition is None:
         raise KeyError(f"unknown metric_code: {metric_code}")
     return definition
+
+
+def _brand_stats_cache_key(definition: MetricDefinition) -> tuple[str, int]:
+    """Cache key for shared brand SQL stats.
+
+    ``n`` must be part of the key: top1/top3/top10 share sample_scope but need
+    distinct ``rank_no <= n`` numerators when batched in one aggregate call.
+    """
+    return (definition.sample_scope, int(definition.parameters.get("n", 0) or 0))
 
 
 def _ratio(numerator: int | Decimal, denominator: int | Decimal) -> Decimal | None:
@@ -1210,86 +1209,6 @@ def _sentiment_outcome_sql_expr(
         ),
         else_=target_brand.sentiment_label,
     )
-
-
-def _assert_sentiment_integrity(db: Session, scope: ObservationScope) -> None:
-    """Raise ValueError when brand=success lacks target fact or has bad label."""
-    if not scope.eligible.run_ids:
-        return
-    BrandState = aliased(ObservationAnalysisState)
-    TargetBrand = aliased(ObservationBrand)
-    TargetScope = aliased(RunBrandScope)
-
-    row = db.execute(
-        select(
-            func.coalesce(
-                func.sum(
-                    case(
-                        (
-                            and_(
-                                BrandState.status == "success",
-                                TargetBrand.id.is_(None),
-                            ),
-                            1,
-                        ),
-                        else_=0,
-                    )
-                ),
-                0,
-            ).label("missing_target"),
-            func.coalesce(
-                func.sum(
-                    case(
-                        (
-                            and_(
-                                BrandState.status == "success",
-                                TargetBrand.id.is_not(None),
-                                TargetBrand.is_mentioned.is_(True),
-                                TargetBrand.sentiment_label.is_not(None),
-                                TargetBrand.sentiment_label.notin_(
-                                    tuple(_VALID_SENTIMENT_LABELS)
-                                ),
-                            ),
-                            1,
-                        ),
-                        else_=0,
-                    )
-                ),
-                0,
-            ).label("bad_label"),
-        )
-        .select_from(Observation)
-        .join(
-            BrandState,
-            and_(
-                BrandState.observation_id == Observation.id,
-                BrandState.analyzer_code == "brand",
-                BrandState.observation_brand_id.is_(None),
-            ),
-        )
-        .outerjoin(
-            TargetScope,
-            and_(
-                TargetScope.run_id == Observation.run_id,
-                TargetScope.brand_role == "target",
-            ),
-        )
-        .outerjoin(
-            TargetBrand,
-            and_(
-                TargetBrand.observation_id == Observation.id,
-                TargetBrand.run_brand_scope_id == TargetScope.id,
-            ),
-        )
-        .where(
-            *_scope_observation_filters(scope),
-            _sample_predicate("brand_directed_valid"),
-        )
-    ).one()
-    if int(row.missing_target or 0) > 0:
-        raise ValueError("successful brand analysis is missing target fact")
-    if int(row.bad_label or 0) > 0:
-        raise ValueError("unsupported target sentiment label")
 
 
 def _sql_sentiment_metrics(
