@@ -1357,7 +1357,7 @@ Expected: Overview、全年日 Trends、Competitor、Source、Sentiment 冷查�
 
 - [ ] **Step 6b（Task 12c）：EXPLAIN 驱动 covering / partial 索引（0030 之后，禁止 0031）**
 
-在 `.env` PG（`NACOS_ENABLED=false`）对 year-wide competitor（`sql_rank_histograms` + brand mention/SOV）与 sentiment（`aggregate_metrics` + `platform_code`）跑 `EXPLAIN (ANALYZE, BUFFERS)`。仅当计划出现可证明的 Seq Scan / 缺失 join 索引时，先修订设计 §14，再增加非破坏 revision（例如 `geo_monitoring_0030_metric_covering`，`down_revision = geo_monitoring_0030`）。**禁止** revision id `geo_monitoring_0031`。
+在 `.env` PG（`NACOS_ENABLED=false`）对 year-wide competitor（`sql_rank_histograms` + brand mention/SOV）与 sentiment（`aggregate_metrics` + `platform_code`）跑 `EXPLAIN (ANALYZE, BUFFERS)`。仅当计划出现可证明的 Seq Scan / 缺失 join 索引时，先修订设计 §14，再增加非破坏 revision（例如 `geo_monitoring_0030_covering`，`down_revision = geo_monitoring_0030`；revision id ≤32 字符）。**禁止** revision id `geo_monitoring_0031`。
 
 Task 12c 已批准并实现的索引清单（与设计 §14.3 / §14.6 一致）：
 

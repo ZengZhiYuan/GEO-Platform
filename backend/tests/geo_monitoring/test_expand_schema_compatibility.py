@@ -157,7 +157,7 @@ def test_cutover_0030_preserves_legacy_tables_after_0029():
 
 
 MIGRATION_0030_COVERING = (
-    "20260802_0030c-geo_monitoring_0030_metric_covering.py"
+    "20260802_0030c-geo_monitoring_0030_covering.py"
 )
 COVERING_INDEX_NAMES = [
     "ix_geo_observation_brand_obs_mentioned_ranked",
@@ -170,10 +170,11 @@ def test_metric_covering_revision_chains_from_0030_not_named_0031():
     path = VERSIONS_DIR / MIGRATION_0030_COVERING
     assert path.is_file(), f"missing migration {path.name}"
     text = path.read_text(encoding="utf-8")
-    assert 'revision = "geo_monitoring_0030_metric_covering"' in text
+    assert 'revision = "geo_monitoring_0030_covering"' in text
     assert 'down_revision = "geo_monitoring_0030"' in text
     assert 'revision = "geo_monitoring_0031"' not in text
     assert "0031" not in path.name
+    assert len("geo_monitoring_0030_covering") <= 32
 
 
 def test_metric_covering_adds_explain_justified_indexes_only():

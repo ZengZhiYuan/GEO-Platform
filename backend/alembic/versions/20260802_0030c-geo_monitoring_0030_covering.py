@@ -1,6 +1,6 @@
 """Metric covering / partial indexes for Gate C competitor + sentiment.
 
-Revision ID: geo_monitoring_0030_metric_covering
+Revision ID: geo_monitoring_0030_covering
 Revises: geo_monitoring_0030
 Create Date: 2026-08-02
 
@@ -9,6 +9,7 @@ Create Date: 2026-08-02
 - 不 drop/rename 旧表或旧列，不新增外键
 - 禁止使用已保留的 Contract 删除 revision 命名
 - 无数据 backfill
+- revision id 必须 ≤32 字符（alembic_version.version_num）
 """
 
 from collections.abc import Sequence
@@ -16,7 +17,7 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision = "geo_monitoring_0030_metric_covering"
+revision = "geo_monitoring_0030_covering"
 down_revision = "geo_monitoring_0030"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
