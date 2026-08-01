@@ -1508,6 +1508,9 @@ class AnalysisDataScopeRead(BaseModel):
     timezone: str
     prompt_set_version: str | None = None
     collection_source: str | None = None
+    excluded_in_progress_run_count: int = 0
+    excluded_incompatible_run_count: int = 0
+    excluded_integrity_failed_run_count: int = 0
 
 
 class ConversationQuestionsOut(BaseModel):

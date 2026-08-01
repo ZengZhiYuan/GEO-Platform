@@ -578,6 +578,9 @@ def test_scope_payload_and_typed_response_schemas():
         prompt_set_version="v1",
         collection_source="official",
         selection_fingerprint="abc",
+        excluded_in_progress_run_count=0,
+        excluded_incompatible_run_count=1,
+        excluded_integrity_failed_run_count=0,
     )
     payload = scope_payload(scope)
     assert payload == {
@@ -590,6 +593,9 @@ def test_scope_payload_and_typed_response_schemas():
         "timezone": "Asia/Shanghai",
         "prompt_set_version": "v1",
         "collection_source": "official",
+        "excluded_in_progress_run_count": 0,
+        "excluded_incompatible_run_count": 1,
+        "excluded_integrity_failed_run_count": 0,
     }
     parsed = AnalysisDataScopeRead.model_validate(payload)
     assert parsed.run_count == 2
@@ -669,3 +675,91 @@ def test_selection_fingerprint_stable_across_resolution(db):
     assert first.selection_fingerprint
     assert first.selection_fingerprint == second.selection_fingerprint
     assert len(first.selection_fingerprint) == 64
+
+
+def test_legacy_null_version_runs_still_appear_via_analysis_scope(db):
+    """Cutover 前：仅有 NULL fact_schema_version 的旧 Run 仍应进入 analysis_scope。"""
+    project, prompt_set = _seed_project(db, name="legacy-only")
+    day1 = _add_run(
+        db,
+        project=project,
+        prompt_set=prompt_set,
+        run_no="LEGACY-D1",
+        completed_at=datetime(2026, 6, 1, 12, 0, 0),
+        brand_scope_version=None,
+        fact_schema_version=None,
+        normalization_version=None,
+        metric_version=None,
+        fact_integrity_status=None,
+    )
+    day2 = _add_run(
+        db,
+        project=project,
+        prompt_set=prompt_set,
+        run_no="LEGACY-D2",
+        completed_at=datetime(2026, 6, 2, 12, 0, 0),
+        brand_scope_version=None,
+        fact_schema_version=None,
+        normalization_version=None,
+        metric_version=None,
+        fact_integrity_status=None,
+    )
+    db.commit()
+
+    metric_scope = resolve_metric_scope(
+        db,
+        project.id,
+        run_id=None,
+        start_at=datetime(2026, 6, 1, 0, 0, 0),
+        end_at=datetime(2026, 6, 2, 23, 59, 59),
+    )
+    assert metric_scope.mode == "daily_latest"
+    assert metric_scope.run_ids == (day1.id, day2.id)
+    assert metric_scope.anchor_run_id == day2.id
+
+    history_scope = resolve_history_scope(
+        db,
+        project.id,
+        start_at=datetime(2026, 6, 1, 0, 0, 0),
+        end_at=datetime(2026, 6, 2, 23, 59, 59),
+    )
+    assert history_scope.mode == "daily_latest"
+    assert history_scope.run_ids == (day1.id, day2.id)
+
+
+def test_scope_payload_exposes_excluded_incompatible_run_count(db):
+    project, prompt_set = _seed_project(db, name="excl-payload")
+    _add_run(
+        db,
+        project=project,
+        prompt_set=prompt_set,
+        run_no="EXCL-V2",
+        completed_at=datetime(2026, 7, 1, 10, 0, 0),
+        metric_version=2,
+        prompt_set_version="v2",
+    )
+    keep = _add_run(
+        db,
+        project=project,
+        prompt_set=prompt_set,
+        run_no="EXCL-V1",
+        completed_at=datetime(2026, 7, 2, 10, 0, 0),
+        metric_version=1,
+        prompt_set_version="v1",
+    )
+    db.commit()
+
+    scope = resolve_history_scope(
+        db,
+        project.id,
+        start_at=datetime(2026, 7, 1, 0, 0, 0),
+        end_at=datetime(2026, 7, 2, 23, 59, 59),
+    )
+    assert scope.run_ids == (keep.id,)
+    assert scope.excluded_incompatible_run_count == 1
+    payload = scope_payload(scope)
+    assert payload["excluded_incompatible_run_count"] == 1
+    assert payload["excluded_in_progress_run_count"] == 0
+    assert payload["excluded_integrity_failed_run_count"] == 0
+    parsed = AnalysisDataScopeRead.model_validate(payload)
+    assert parsed.excluded_incompatible_run_count == 1
