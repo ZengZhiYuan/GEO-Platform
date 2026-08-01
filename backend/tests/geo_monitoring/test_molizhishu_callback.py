@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -126,6 +127,7 @@ def _seed_molizhishu_task(
     task_id: str = "task-mz-1",
     subtask_id: str = "subtask-mz-1",
     status: str = "queued",
+    ensure_platform: bool = True,
 ) -> dict:
     project = MonitorProject(project_name="回调测试", status="active")
     db.add(project)
@@ -145,16 +147,23 @@ def _seed_molizhishu_task(
     )
     db.add(prompt)
     db.flush()
-    db.add(
-        AIPlatform(
-            platform_code="molizhishu_deepseek_web",
-            platform_name="DeepSeek 网页端",
-            model_name="molizhishu:deepseek",
-            adapter_type="molizhishu",
-            enabled=True,
-            extra_config={"molizhishu_platform": "deepseek"},
-        )
-    )
+    if ensure_platform:
+        existing_platform = db.execute(
+            select(AIPlatform).where(
+                AIPlatform.platform_code == "molizhishu_deepseek_web"
+            )
+        ).scalar_one_or_none()
+        if existing_platform is None:
+            db.add(
+                AIPlatform(
+                    platform_code="molizhishu_deepseek_web",
+                    platform_name="DeepSeek 网页端",
+                    model_name="molizhishu:deepseek",
+                    adapter_type="molizhishu",
+                    enabled=True,
+                    extra_config={"molizhishu_platform": "deepseek"},
+                )
+            )
     run = MonitorRun(
         run_no=f"RUN-CB-{project.id}",
         project_id=project.id,
@@ -935,3 +944,234 @@ def test_late_callback_skips_recovery_when_run_not_terminal(
 
     force_calls = [c for c in analysis_calls if c["force"] is True]
     assert force_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Task 6: mixed observation / legacy callback routing
+# ---------------------------------------------------------------------------
+
+
+def _seed_observation_callback_target(
+    db: Session,
+    *,
+    task_id: str = "task-obs-cb-1",
+    subtask_id: str = "subtask-obs-cb-1",
+    provider_mode: str = "reasoning_search",
+) -> dict:
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.id_generator_runtime import next_segment_ids
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        CollectionAttempt,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
+
+    ensure_fact_tables(db)
+    init_segment_ids(sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False))
+    project = MonitorProject(project_name="Obs回调", status="active")
+    db.add(project)
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="p1",
+        prompt_text="哪个品牌更好？",
+    )
+    db.add(prompt)
+    db.flush()
+    db.add(
+        AIPlatform(
+            platform_code="molizhishu_deepseek_web",
+            platform_name="DeepSeek 网页端",
+            model_name="molizhishu:deepseek",
+            adapter_type="molizhishu",
+            enabled=True,
+            extra_config={"molizhishu_platform": "deepseek"},
+        )
+    )
+    run = MonitorRun(
+        run_no=f"RUN-OBS-CB-{project.id}",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version=prompt_set.version_no,
+        collection_source="molizhishu",
+        platform_codes=["molizhishu_deepseek_web"],
+        status="collecting",
+        collection_status="running",
+        total_tasks=1,
+        expected_query_count=1,
+        provider_mode_by_platform={"molizhishu_deepseek_web": provider_mode},
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="pending",
+    )
+    db.add(run)
+    db.flush()
+    observation_id, attempt_id = next_segment_ids(2)
+    observation = Observation(
+        id=observation_id,
+        project_id=project.id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="molizhishu_deepseek_web",
+        status="running",
+        is_valid=False,
+        contains_brand=False,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+    )
+    db.add(observation)
+    db.flush()
+    attempt = CollectionAttempt(
+        id=attempt_id,
+        observation_id=observation.id,
+        attempt_no=1,
+        provider_mode=provider_mode,
+        provider_task_id=task_id,
+        provider_subtask_id=subtask_id,
+        provider_platform_code="molizhishu_deepseek_web",
+        provider_status="running",
+        request_json={
+            "molizhishu_task_id": task_id,
+            "molizhishu_subtask_id": subtask_id,
+            "molizhishu_mode": provider_mode,
+        },
+    )
+    db.add(attempt)
+    db.commit()
+    return {
+        "run_id": run.id,
+        "observation_id": observation.id,
+        "attempt_id": attempt.id,
+        "provider_task_id": task_id,
+        "provider_subtask_id": subtask_id,
+    }
+
+
+def test_callback_prefers_attempt_then_falls_back_to_legacy_task(
+    client, session_factory, tmp_path
+):
+    _configure_callback_runtime(session_factory, tmp_path)
+    with session_factory() as db:
+        new_seeded = _seed_observation_callback_target(
+            db, task_id="task-new-1", subtask_id="sub-new-1"
+        )
+        # legacy 复用已写入的 molizhishu_deepseek_web 平台，避免 UNIQUE 冲突
+        legacy_seeded = _seed_molizhishu_task(
+            db,
+            task_id="task-legacy-1",
+            subtask_id="sub-legacy-1",
+            ensure_platform=False,
+        )
+
+    headers = {"X-Callback-Token": CALLBACK_TOKEN}
+    new_response = client.post(
+        CALLBACK_PATH,
+        json=_completed_callback_payload(
+            task_id=new_seeded["provider_task_id"],
+            subtask_id=new_seeded["provider_subtask_id"],
+        ),
+        headers=headers,
+    )
+    legacy_response = client.post(
+        CALLBACK_PATH,
+        json=_completed_callback_payload(
+            task_id=legacy_seeded["provider_task_id"],
+            subtask_id=legacy_seeded["provider_subtask_id"],
+        ),
+        headers=headers,
+    )
+    assert new_response.status_code == 200
+    assert legacy_response.status_code == 200
+    new_result = new_response.json()["data"]
+    legacy_result = legacy_response.json()["data"]
+    assert new_result["outcome"] in {"success", "processed"}
+    assert legacy_result["outcome"] in {"success", "processed"}
+
+    with session_factory() as db:
+        from app.geo_monitoring.observation_models import Observation
+        from app.geo_monitoring.repositories import answers as answer_repo
+
+        observation = db.get(Observation, new_seeded["observation_id"])
+        assert observation is not None
+        assert observation.status == "success"
+        assert answer_repo.get_by_task_id(db, legacy_seeded["task_id"]) is not None
+
+
+def test_duplicate_observation_callback_is_idempotent(
+    client, session_factory, tmp_path
+):
+    _configure_callback_runtime(session_factory, tmp_path)
+    with session_factory() as db:
+        seeded = _seed_observation_callback_target(db)
+
+    headers = {"X-Callback-Token": CALLBACK_TOKEN}
+    payload = _completed_callback_payload(
+        task_id=seeded["provider_task_id"],
+        subtask_id=seeded["provider_subtask_id"],
+    )
+    first = client.post(CALLBACK_PATH, json=payload, headers=headers)
+    second = client.post(CALLBACK_PATH, json=payload, headers=headers)
+    assert first.json()["data"]["outcome"] in {"success", "processed"}
+    assert second.json()["data"]["outcome"] == "duplicate"
+
+    with session_factory() as db:
+        from app.geo_monitoring.observation_models import CollectionAttempt, Observation
+
+        observation = db.get(Observation, seeded["observation_id"])
+        assert observation.status == "success"
+        assert (
+            db.query(CollectionAttempt)
+            .filter(CollectionAttempt.observation_id == seeded["observation_id"])
+            .count()
+            == 1
+        )
+
+
+def test_find_attempt_by_provider_ids_rejects_ambiguous_match(session_factory, tmp_path):
+    """新路径不得用 ORDER BY id DESC LIMIT 1 规避重复 Attempt。"""
+    _configure_callback_runtime(session_factory, tmp_path)
+    from app.core.id_generator_runtime import next_segment_ids
+    from app.geo_monitoring.observation_models import CollectionAttempt
+    from app.geo_monitoring.services.collection import find_attempt_by_provider_ids
+
+    with session_factory() as db:
+        seeded = _seed_observation_callback_target(
+            db, task_id="task-amb", subtask_id="sub-amb", provider_mode="search"
+        )
+        # Simulate ambiguous rows without hitting unique index (different mode null vs set)
+        ids = next_segment_ids(1)
+        # Clear unique fields on first attempt then insert twin with same ids but mode null
+        attempt = db.get(CollectionAttempt, seeded["attempt_id"])
+        attempt.provider_mode = None
+        db.flush()
+        db.add(
+            CollectionAttempt(
+                id=ids[0],
+                observation_id=seeded["observation_id"],
+                attempt_no=2,
+                provider_mode=None,
+                provider_task_id="task-amb",
+                provider_subtask_id="sub-amb",
+                provider_status="running",
+            )
+        )
+        db.commit()
+
+        with pytest.raises(ValueError, match="ambiguous"):
+            find_attempt_by_provider_ids(
+                db,
+                provider_task_id="task-amb",
+                provider_subtask_id="sub-amb",
+            )

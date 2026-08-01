@@ -2017,3 +2017,267 @@ def test_execute_provider_batch_submit_only_monitor_keyword_when_no_competitors(
     assert payload["monitorKeywords"] == "目标品牌"
     assert "competitors" not in payload
     assert "monitorKeywordAliases" not in payload
+
+
+# ---------------------------------------------------------------------------
+# Task 6: Observation ProviderBatch routing (RED → GREEN)
+# ---------------------------------------------------------------------------
+
+
+def test_provider_batch_item_requires_exactly_one_entity_id():
+    with pytest.raises(ValueError, match="exactly one batch entity id"):
+        ProviderBatchItem(
+            prompt_id=1,
+            platform_code=PLATFORM_CODES[0],
+            prompt_text="q",
+            molizhishu_platform="deepseek",
+            mode="search",
+            screenshot=0,
+            query_task_id=1,
+            observation_id=100_000_000_000,
+        )
+    with pytest.raises(ValueError, match="exactly one batch entity id"):
+        ProviderBatchItem(
+            prompt_id=1,
+            platform_code=PLATFORM_CODES[0],
+            prompt_text="q",
+            molizhishu_platform="deepseek",
+            mode="search",
+            screenshot=0,
+        )
+
+
+def test_provider_batch_item_accepts_observation_id_only():
+    item = ProviderBatchItem(
+        prompt_id=1,
+        platform_code=PLATFORM_CODES[0],
+        prompt_text="q",
+        molizhishu_platform="deepseek",
+        mode="search",
+        screenshot=0,
+        observation_id=100_000_000_001,
+    )
+    assert item.query_task_id is None
+    assert item.observation_id == 100_000_000_001
+    assert item.entity_id == 100_000_000_001
+
+
+def test_map_subtasks_keys_by_observation_entity_id():
+    items = [
+        ProviderBatchItem(
+            prompt_id=10,
+            platform_code=PLATFORM_CODES[0],
+            prompt_text="问题 1",
+            molizhishu_platform="qwen",
+            mode="search",
+            screenshot=0,
+            observation_id=100_000_000_010,
+        )
+    ]
+    _prompts, _platforms, indexes = build_submit_indexes(items)
+    mapping = map_subtasks_to_items(
+        [{"subTaskId": "sub-obs-1", "prompt": "问题 1", "platform": "qwen"}],
+        items,
+        indexes,
+    )
+    assert mapping == {100_000_000_010: "sub-obs-1"}
+
+
+def _seed_observation_molizhishu_run(db: Session, *, platform_code: str | None = None):
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
+
+    ensure_fact_tables(db)
+    init_segment_ids(sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False))
+    platform_code = platform_code or PLATFORM_CODES[0]
+    mapping = MOLIZHISHU_PLATFORM_MAPPINGS[platform_code]
+    project = MonitorProject(project_name="ObsBatch", status="active")
+    db.add(project)
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="p1",
+        prompt_text="观测问题",
+    )
+    db.add(prompt)
+    db.flush()
+    db.add(
+        AIPlatform(
+            platform_code=platform_code,
+            platform_name=platform_code,
+            model_name=f"molizhishu:{mapping['molizhishu_platform']}",
+            adapter_type="molizhishu",
+            enabled=True,
+            extra_config={"molizhishu_platform": mapping["molizhishu_platform"]},
+        )
+    )
+    run = MonitorRun(
+        run_no="RUN-OBS-PB-1",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        collection_source="molizhishu",
+        provider_mode_by_platform={platform_code: "search"},
+        provider_screenshot=0,
+        platform_codes=[platform_code],
+        status="collecting",
+        collection_status="running",
+        total_tasks=1,
+        expected_query_count=1,
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="pending",
+    )
+    db.add(run)
+    db.flush()
+    observation = Observation(
+        id=next_segment_id(),
+        project_id=project.id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code=platform_code,
+        status="pending",
+        is_valid=False,
+        contains_brand=False,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+    )
+    db.add(observation)
+    db.flush()
+    batches = create_provider_batches_for_run(db, run)
+    db.commit()
+    return {
+        "run_id": run.id,
+        "observation_id": observation.id,
+        "batch_id": batches[0].id if batches else None,
+        "platform_code": platform_code,
+        "prompt_text": prompt.prompt_text,
+    }
+
+
+@respx.mock
+def test_observation_provider_batch_submit_precreates_attempt_and_saves_provider_ids(
+    db, provider_batch_env
+):
+    from app.geo_monitoring.observation_models import CollectionAttempt
+    from app.geo_monitoring.services.collection import find_attempt_by_provider_ids
+
+    seeded = _seed_observation_molizhishu_run(db)
+    assert seeded["batch_id"] is not None
+    batch = batch_repo.get_by_id(db, seeded["batch_id"])
+    assert batch is not None
+    assert batch.total_items == 1
+
+    attempts_before = (
+        db.query(CollectionAttempt)
+        .filter(CollectionAttempt.observation_id == seeded["observation_id"])
+        .all()
+    )
+    assert len(attempts_before) == 1
+    assert attempts_before[0].provider_batch_id == seeded["batch_id"]
+    assert attempts_before[0].provider_task_id is None
+
+    mapping_spec = MOLIZHISHU_PLATFORM_MAPPINGS[seeded["platform_code"]]
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "taskId": "task-obs-1",
+                    "subTaskList": [
+                        {
+                            "subTaskId": "sub-obs-1",
+                            "prompt": seeded["prompt_text"],
+                            "platform": str(mapping_spec["molizhishu_platform"]),
+                        }
+                    ],
+                },
+            },
+        )
+    )
+    respx.get(f"{BASE_URL}/task/status/task-obs-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={"success": True, "code": 200, "data": {"status": "processing"}},
+        )
+    )
+    respx.get(f"{BASE_URL}/task/result/task-obs-1/sub-obs-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={"success": True, "code": 200, "data": {"status": "pending"}},
+        )
+    )
+
+    result = asyncio.run(collection_service.execute_provider_batch(seeded["batch_id"]))
+    assert result.should_retry is True
+
+    attempt = find_attempt_by_provider_ids(
+        db,
+        provider_task_id="task-obs-1",
+        provider_subtask_id="sub-obs-1",
+        provider_mode="search",
+    )
+    assert attempt is not None
+    assert attempt.observation_id == seeded["observation_id"]
+    assert attempt.provider_batch_id == seeded["batch_id"]
+    assert (
+        db.query(CollectionAttempt)
+        .filter(CollectionAttempt.observation_id == seeded["observation_id"])
+        .count()
+        == 1
+    )
+
+
+def test_provider_attempt_unique_conflict_on_mode_task_subtask(db, provider_batch_env):
+    from app.core.id_generator_runtime import next_segment_ids
+    from app.geo_monitoring.observation_models import CollectionAttempt
+    from sqlalchemy.exc import IntegrityError
+
+    seeded = _seed_observation_molizhishu_run(db)
+    ids = next_segment_ids(2)
+    db.add(
+        CollectionAttempt(
+            id=ids[0],
+            observation_id=seeded["observation_id"],
+            attempt_no=2,
+            provider_mode="search",
+            provider_task_id="dup-task",
+            provider_subtask_id="dup-sub",
+            provider_batch_id=seeded["batch_id"],
+            provider_status="running",
+        )
+    )
+    db.flush()
+    db.add(
+        CollectionAttempt(
+            id=ids[1],
+            observation_id=seeded["observation_id"],
+            attempt_no=3,
+            provider_mode="search",
+            provider_task_id="dup-task",
+            provider_subtask_id="dup-sub",
+            provider_batch_id=seeded["batch_id"],
+            provider_status="running",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db.flush()

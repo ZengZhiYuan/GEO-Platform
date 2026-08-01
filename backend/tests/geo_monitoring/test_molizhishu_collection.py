@@ -899,3 +899,168 @@ def test_context_load_failure_before_commit_keeps_task_reclaimable(
         # 未提交的 running 状态被丢弃，任务保持可重新认领
         assert task.status == "queued"
         assert task.started_at is None
+
+
+def test_enqueue_run_observations_routes_molizhishu_to_provider_batches(
+    session_factory, stub_broker, tmp_path, monkeypatch
+):
+    """新 schema molizhishu Run 入队 ProviderBatch，而不是官方 collect_observation。"""
+    from app.core.config import Settings, get_settings
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.adapters.key_pool import ApiKeyCredential, CredentialKeyPool
+    from app.geo_monitoring.adapters.molizhishu import MolizhishuAdapter
+    from app.geo_monitoring.adapters.registry import AdapterRegistry
+    from app.geo_monitoring.models import (
+        AIPlatform,
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+        ProviderBatch,
+    )
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+    from app.geo_monitoring.services.platforms import MOLIZHISHU_PLATFORM_MAPPINGS
+    from app.worker.actors import collection as collection_actors
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
+
+    platform_code = "molizhishu_deepseek_web"
+    mapping = MOLIZHISHU_PLATFORM_MAPPINGS[platform_code]
+    with session_factory() as db:
+        ensure_fact_tables(db)
+    init_segment_ids(session_factory)
+    settings = Settings(
+        _env_file=None,
+        APP_ENV="test",
+        DATABASE_URL="sqlite+pysqlite:///:memory:",
+        REDIS_URL="redis://test-redis.invalid:6379/15",
+        DRAMATIQ_BROKER="stub",
+        NACOS_ENABLED=False,
+        REPORT_STORAGE_DIR=str(tmp_path),
+        MOLIZHISHU_ENABLED=True,
+        MOLIZHISHU_API_TOKEN="token",
+        MOLIZHISHU_BASE_URL="https://molizhishu.test",
+        MOLIZHISHU_PROVIDER_BATCH_ENABLED=True,
+        GEO_FACT_WRITE_ENABLED=True,
+    )
+    get_settings.cache_clear()
+    monkeypatch.setenv("MOLIZHISHU_ENABLED", "true")
+    monkeypatch.setenv("MOLIZHISHU_API_TOKEN", "token")
+    registry = AdapterRegistry()
+    key_pool = CredentialKeyPool(None)
+    registry.register(
+        MolizhishuAdapter(
+            code=platform_code,
+            molizhishu_platform=str(mapping["molizhishu_platform"]),
+            default_mode=str(mapping["default_mode"]),
+            base_url="https://molizhishu.test",
+            timeout_seconds=0.5,
+        )
+    )
+    key_pool.register_platform_credentials(
+        platform_code,
+        [ApiKeyCredential(platform_code=platform_code, api_key="token")],
+    )
+    collection_service.configure_runtime(
+        collection_service.CollectionRuntime(
+            session_factory=session_factory,
+            settings=settings,
+            adapter_registry=registry,
+            key_pool=key_pool,
+        )
+    )
+
+    sent_batches: list[int] = []
+    sent_observations: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        collection_actors.collect_provider_batch,
+        "send",
+        lambda batch_id: sent_batches.append(batch_id),
+    )
+    monkeypatch.setattr(
+        collection_actors.collect_observation,
+        "send",
+        lambda observation_id, fact_schema_version: sent_observations.append(
+            (observation_id, fact_schema_version)
+        ),
+    )
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="ObsEnqueue", status="active")
+        db.add(project)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="集",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="p1",
+            prompt_text="入队观测",
+        )
+        db.add(prompt)
+        db.flush()
+        db.add(
+            AIPlatform(
+                platform_code=platform_code,
+                platform_name=platform_code,
+                model_name="molizhishu:deepseek",
+                adapter_type="molizhishu",
+                enabled=True,
+                extra_config={"molizhishu_platform": mapping["molizhishu_platform"]},
+            )
+        )
+        run = MonitorRun(
+            run_no="RUN-OBS-ENQ",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            collection_source="molizhishu",
+            platform_codes=[platform_code],
+            status="collecting",
+            collection_status="running",
+            total_tasks=1,
+            expected_query_count=1,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="pending",
+            provider_mode_by_platform={platform_code: "search"},
+        )
+        db.add(run)
+        db.flush()
+        db.add(
+            Observation(
+                id=next_segment_id(),
+                project_id=project.id,
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code=platform_code,
+                status="pending",
+                is_valid=False,
+                contains_brand=False,
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+            )
+        )
+        db.commit()
+        run_id = run.id
+
+    enqueued = collection_service.enqueue_run_observations(run_id)
+    assert enqueued >= 1
+    assert sent_batches
+    assert sent_observations == []
+
+    with session_factory() as db:
+        batches = (
+            db.query(ProviderBatch).filter(ProviderBatch.run_id == run_id).all()
+        )
+        assert len(batches) == 1
+        assert batches[0].id in sent_batches

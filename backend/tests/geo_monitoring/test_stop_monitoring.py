@@ -793,3 +793,133 @@ def _seed_soft_deleted_terminal_run(session_factory) -> int:
         )
         db.commit()
         return run.id
+
+
+def test_stop_monitoring_collects_observation_attempt_provider_task_ids(
+    client, session_factory, project_id, monkeypatch
+):
+    """停止监测应从 Observation Attempt / ProviderBatch 收集 provider taskId。"""
+    from app.core.id_generator_runtime import next_segment_ids
+    from app.geo_monitoring.models import Prompt, PromptSet
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        CollectionAttempt,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
+
+    scheduled = _patch_scheduler(monkeypatch)
+    _enable_molizhishu_runtime(session_factory)
+    _seed_platforms(session_factory)
+
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        init_segment_ids(session_factory)
+        project = db.get(MonitorProject, project_id)
+        project.default_platform_codes = ["molizhishu_doubao_web"]
+        prompt_set = PromptSet(
+            project_id=project_id,
+            set_name="ObsStop",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="p1",
+            prompt_text="停止观测",
+        )
+        db.add(prompt)
+        db.flush()
+        run = MonitorRun(
+            run_no="RUN-OBS-STOP",
+            project_id=project_id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            status="collecting",
+            collection_status="running",
+            collection_source="molizhishu",
+            platform_codes=["molizhishu_doubao_web"],
+            expected_query_count=1,
+            total_tasks=1,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="pending",
+        )
+        db.add(run)
+        db.flush()
+        obs_id, attempt_id = next_segment_ids(2)
+        observation = Observation(
+            id=obs_id,
+            project_id=project_id,
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="molizhishu_doubao_web",
+            status="running",
+            is_valid=False,
+            contains_brand=False,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+        )
+        db.add(observation)
+        batch = ProviderBatch(
+            run_id=run.id,
+            provider_name="molizhishu",
+            batch_no=1,
+            status="processing",
+            total_items=1,
+            provider_task_id="task-obs-stop-1",
+        )
+        db.add(batch)
+        db.flush()
+        db.add(
+            CollectionAttempt(
+                id=attempt_id,
+                observation_id=observation.id,
+                attempt_no=1,
+                provider_batch_id=batch.id,
+                provider_mode="search",
+                provider_task_id="task-obs-stop-1",
+                provider_subtask_id="sub-obs-stop-1",
+                provider_status="running",
+            )
+        )
+        db.commit()
+        run_id = run.id
+        observation_id = observation.id
+
+    response = client.post(f"/api/geo-monitoring/runs/{run_id}/stop-monitoring")
+    assert response.status_code == 200
+    body = response.json()["data"]
+    assert body["stopped"] is True
+    assert body["soft_deleted"] is True
+    assert "task-obs-stop-1" in body["provider_task_ids"]
+    assert scheduled
+    assert "task-obs-stop-1" in scheduled[0][1]
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, run_id)
+        assert run.is_deleted is True
+        observation = db.get(Observation, observation_id)
+        assert observation is not None
+        # soft-deleted run 下 late callback / poll 不得再写 Observation
+        from app.geo_monitoring.services import collection as collection_service
+
+        result = collection_service.handle_molizhishu_callback(
+            db,
+            {
+                "taskId": "task-obs-stop-1",
+                "subTaskId": "sub-obs-stop-1",
+                "status": "completed",
+                "answerContent": "晚到结果",
+                "citationList": [],
+                "referenceList": [],
+            },
+        )
+        assert result.outcome == "ignored"
+        db.refresh(observation)
+        assert observation.status == "running"
+        assert observation.raw_text is None
