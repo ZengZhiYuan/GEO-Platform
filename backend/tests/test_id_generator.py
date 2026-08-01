@@ -197,20 +197,38 @@ def test_unused_local_remainder_is_not_recycled_by_new_generator(session_factory
     assert second_id == TEST_RANGE_START + SEGMENT_SIZE
 
 
-def test_namespace_range_mismatch_rejects_initialize(session_factory_pair):
+def test_range_start_namespace_formula_check_rejects_insert(session_factory_pair):
+    """SQLite 表级 CHECK：range_start 必须等于 namespace × 10_000_000_000。"""
+    from sqlalchemy.exc import IntegrityError
+
     factory, _engine = session_factory_pair
-    # 保持 range_end = range_start + 9_999_999_999 以满足表级 span 检查，
-    # 但 range_start 偏离 namespace 公式，触发应用层一致性校验。
     bad_start = TEST_RANGE_START + 1
-    _seed_segment(
-        factory,
+    with pytest.raises(IntegrityError, match="ck_geo_id_segment_range_start_namespace"):
+        _seed_segment(
+            factory,
+            namespace=TEST_NAMESPACE,
+            range_start=bad_start,
+            range_end=bad_start + NAMESPACE_FACTOR - 1,
+            next_value=bad_start,
+        )
+
+
+def test_namespace_range_mismatch_rejects_validate_row():
+    """应用层仍拒绝公式不一致行（不依赖可持久化坏数据）。"""
+    from app.core.id_generator_runtime import _validate_row
+
+    bad_start = TEST_RANGE_START + 1
+    row = IdSegmentAllocation(
+        biz_tag=BIZ_TAG_GEO_FACT_V1,
         namespace=TEST_NAMESPACE,
         range_start=bad_start,
         range_end=bad_start + NAMESPACE_FACTOR - 1,
         next_value=bad_start,
+        segment_size=SEGMENT_SIZE,
+        version=0,
     )
     with pytest.raises(RuntimeError, match="namespace"):
-        initialize_id_generator(factory, namespace=TEST_NAMESPACE)
+        _validate_row(row, TEST_NAMESPACE)
 
 
 def test_segment_id_base_model_id_is_non_autoincrement():
@@ -286,9 +304,17 @@ def test_reserve_uses_independent_committed_transaction(session_factory_pair):
 
 @pytest.mark.integration
 def test_postgres_update_returning_concurrent_reserve():
+    """Gate A：PostgreSQL 并发 UPDATE...RETURNING 原子领取证据。
+
+    需要可达的 ``MIGRATION_TEST_DATABASE_URL``；未设置时 skip，不得用 SQLite
+    结果冒充 PostgreSQL 原子性通过。
+    """
     database_url = os.environ.get("MIGRATION_TEST_DATABASE_URL")
     if not database_url:
-        pytest.skip("MIGRATION_TEST_DATABASE_URL not set")
+        pytest.skip(
+            "MIGRATION_TEST_DATABASE_URL unset — Gate A still requires PostgreSQL "
+            "concurrent UPDATE...RETURNING evidence when a reachable PG URL is available"
+        )
 
     engine = create_engine(database_url, future=True)
     IdSegmentAllocation.__table__.create(engine, checkfirst=True)

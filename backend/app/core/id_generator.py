@@ -86,8 +86,10 @@ class SegmentIdGenerator:
                 self._session_factory,
                 namespace=self._namespace,
             )
-        except RuntimeError:
-            self._exhausted = True
+        except RuntimeError as exc:
+            # 仅真实耗尽锁定本地游标；row missing / 校验失败可重试，不得误标 exhausted。
+            if "exhausted" in str(exc):
+                self._exhausted = True
             raise
         self._next = segment_start
         self._end = segment_end

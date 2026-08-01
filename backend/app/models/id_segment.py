@@ -44,6 +44,10 @@ class IdSegmentAllocation(Base):
             "range_end = range_start + 9999999999",
             name="ck_geo_id_segment_range_span",
         ),
+        CheckConstraint(
+            "range_start = CAST(namespace AS BIGINT) * 10000000000",
+            name="ck_geo_id_segment_range_start_namespace",
+        ),
     )
 
     biz_tag: Mapped[str] = mapped_column(String(64), nullable=False)
