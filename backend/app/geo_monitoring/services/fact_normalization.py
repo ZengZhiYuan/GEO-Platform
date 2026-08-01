@@ -524,8 +524,8 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
     """分析阶段：对新 schema Run 的成功 Observation 写入品牌/引用事实。
 
     域名 LLM 分类应在调用方事务外完成；此处仅用规则/已有 source_type 冻结。
-    每条 Observation 在 SAVEPOINT 内归一化；失败回滚残缺行后，再独立提交 failed
-    AnalysisState 并继续，避免外层 commit 留下事实与 failed 状态不一致。
+    brand 与 citation 使用独立 SAVEPOINT：一方失败只回滚自身残缺行，并独立提交
+    对应 analyzer 的 failed AnalysisState，不互相撤销已成功事实。
     """
     from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
     from app.geo_monitoring.services.domain_source_types import (
@@ -551,8 +551,6 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
     analysis_version = run.normalization_version or CURRENT_NORMALIZATION_VERSION
     for observation in observations:
         observation_id = observation.id
-        failed_analyzer = "brand"
-        failed_version = analysis_version
         try:
             with db.begin_nested():
                 normalize_observation_brand_facts(
@@ -562,8 +560,19 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
                     analysis_version=analysis_version,
                     commit_failed_state=False,
                 )
-                failed_analyzer = "citation"
-                failed_version = CURRENT_CITATION_CLASSIFIER_VERSION
+        except Exception as exc:  # noqa: BLE001 — brand savepoint 已回滚
+            _commit_analysis_state_independently(
+                db,
+                observation_id,
+                analyzer_code="brand",
+                status="failed",
+                analysis_version=analysis_version,
+                error_code=type(exc).__name__,
+                error_message=str(exc)[:500],
+            )
+            # 品牌失败仍尝试引用归一化（独立 savepoint）
+        try:
+            with db.begin_nested():
                 existing = list(
                     db.execute(
                         select(ObservationCitation).where(
@@ -589,13 +598,13 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
                         status="success",
                         analysis_version=CURRENT_CITATION_CLASSIFIER_VERSION,
                     )
-        except Exception as exc:  # noqa: BLE001 — savepoint 已回滚残缺行
+        except Exception as exc:  # noqa: BLE001 — citation savepoint 已回滚
             _commit_analysis_state_independently(
                 db,
                 observation_id,
-                analyzer_code=failed_analyzer,
+                analyzer_code="citation",
                 status="failed",
-                analysis_version=failed_version,
+                analysis_version=CURRENT_CITATION_CLASSIFIER_VERSION,
                 error_code=type(exc).__name__,
                 error_message=str(exc)[:500],
             )

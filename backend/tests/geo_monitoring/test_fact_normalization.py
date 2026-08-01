@@ -621,6 +621,104 @@ def test_partial_flush_rolled_back_when_observation_normalize_fails(
         assert state.error_code == "RuntimeError"
 
 
+def test_citation_failure_keeps_successful_brand_facts(facts, monkeypatch):
+    """Fix3 P1：citation SAVEPOINT 失败不得回滚已成功的 brand 事实与 brand=success。"""
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.services.domain_source_types import (
+        CURRENT_CITATION_CLASSIFIER_VERSION,
+    )
+
+    observation = facts._new_observation(text="杭州宋城 很好")
+    facts.db.add(
+        ObservationCitation(
+            id=next_segment_id(),
+            observation_id=observation.id,
+            citation_no=1,
+            title="骨架引用",
+            url="https://example.com/a",
+            domain="example.com",
+            normalized_url="https://example.com/a",
+            normalized_domain="example.com",
+            source_type=None,
+            is_citation=True,
+        )
+    )
+    facts.db.commit()
+    observation_id = observation.id
+    run_id = facts.run.id
+    target_scope_id = facts.scopes_by_brand_id[facts.target.id].id
+
+    real_replace = fact_normalization.replace_citation_facts
+
+    def _flush_citation_then_fail(db, obs_id, rows):
+        real_replace(db, obs_id, rows)
+        db.flush()
+        assert (
+            db.execute(
+                select(ObservationCitation).where(
+                    ObservationCitation.observation_id == obs_id,
+                    ObservationCitation.classifier_version.is_not(None),
+                )
+            )
+            .scalars()
+            .first()
+            is not None
+        )
+        raise RuntimeError("fail after partial citation flush")
+
+    monkeypatch.setattr(
+        fact_normalization, "replace_citation_facts", _flush_citation_then_fail
+    )
+
+    with facts.session_factory() as db:
+        fact_normalization.normalize_run_observation_facts(db, run_id)
+        db.commit()
+
+    with facts.session_factory() as db:
+        brands = (
+            db.execute(
+                select(ObservationBrand).where(
+                    ObservationBrand.observation_id == observation_id
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(brands) == 2
+        target_row = next(b for b in brands if b.run_brand_scope_id == target_scope_id)
+        assert target_row.is_mentioned is True
+
+        brand_state = db.execute(
+            select(ObservationAnalysisState).where(
+                ObservationAnalysisState.observation_id == observation_id,
+                ObservationAnalysisState.analyzer_code == "brand",
+            )
+        ).scalar_one()
+        assert brand_state.status == "success"
+
+        frozen_citations = (
+            db.execute(
+                select(ObservationCitation).where(
+                    ObservationCitation.observation_id == observation_id,
+                    ObservationCitation.classifier_version
+                    == CURRENT_CITATION_CLASSIFIER_VERSION,
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert frozen_citations == []
+
+        citation_state = db.execute(
+            select(ObservationAnalysisState).where(
+                ObservationAnalysisState.observation_id == observation_id,
+                ObservationAnalysisState.analyzer_code == "citation",
+            )
+        ).scalar_one()
+        assert citation_state.status == "failed"
+        assert citation_state.error_code == "RuntimeError"
+
+
 def test_normalization_uses_frozen_aliases_after_live_alias_deleted(facts):
     """P1-2：冻结后删除 live 别名，仍按 BrandIdentityAlias / snapshot 匹配。"""
     from app.core.timezone import now_store
