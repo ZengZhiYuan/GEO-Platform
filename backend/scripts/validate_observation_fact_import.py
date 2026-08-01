@@ -175,16 +175,25 @@ def sample_import_issue_ids(
 
 
 def _table_exists(db: Session, name: str) -> bool:
+    """只读探测表是否存在。
+
+    全部探测包在 SAVEPOINT（begin_nested）内；失败只回滚嵌套点，
+    绝不调用 ``Session.rollback()``，以免清掉调用方未提交 staging。
+    """
     bind = db.get_bind()
     dialect = bind.dialect.name if bind is not None else ""
+
+    nested = db.begin_nested()
     try:
         if dialect == "sqlite":
             row = db.execute(
                 text(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=:name"
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type='table' AND name=:name"
                 ),
                 {"name": name},
             ).first()
+            nested.commit()
             return row is not None
         row = db.execute(
             text(
@@ -193,19 +202,88 @@ def _table_exists(db: Session, name: str) -> bool:
             ),
             {"name": name},
         ).first()
+        nested.commit()
         return row is not None
     except Exception:
-        db.rollback()
-        try:
-            db.execute(text(f"SELECT 1 FROM {name} LIMIT 1"))
-            return True
-        except Exception:
-            db.rollback()
-            return False
+        nested.rollback()
+
+    nested = db.begin_nested()
+    try:
+        db.execute(text(f"SELECT 1 FROM {name} LIMIT 1"))
+        nested.commit()
+        return True
+    except Exception:
+        nested.rollback()
+        return False
 
 
 def _stg(manifest: StagedFactManifest, table: str) -> str:
     return f"{manifest.staging_prefix}{table}"
+
+
+def _foreign_namespace_source_namespaces(
+    manifest: StagedFactManifest,
+) -> list[int]:
+    """允许出现在 staging 中的外环境 namespace（不含目标环境）。"""
+    return sorted(
+        n for n in manifest.registered_namespaces if n != manifest.target_namespace
+    )
+
+
+def _count_staging_ids_with_disallowed_namespace(
+    db: Session,
+    manifest: StagedFactManifest,
+    *,
+    table: str,
+) -> int:
+    stg = _stg(manifest, table)
+    if not _table_exists(db, stg):
+        return 0
+    allowed = _foreign_namespace_source_namespaces(manifest)
+    if not allowed:
+        # 无外环境可互迁时，staging 中任何事实 ID 都冲突（含目标 namespace与其它）
+        return int(db.execute(text(f"SELECT count(*) FROM {stg}")).scalar_one())
+    allowed_sql = ",".join(str(n) for n in allowed)
+    return int(
+        db.execute(
+            text(
+                f"SELECT count(*) FROM {stg} "
+                f"WHERE CAST(id / :factor AS INTEGER) NOT IN ({allowed_sql})"
+            ),
+            {"factor": NAMESPACE_FACTOR},
+        ).scalar_one()
+    )
+
+
+def _sample_staging_ids_with_disallowed_namespace(
+    db: Session,
+    manifest: StagedFactManifest,
+    *,
+    table: str,
+    limit: int,
+) -> list[int]:
+    if limit <= 0:
+        return []
+    stg = _stg(manifest, table)
+    if not _table_exists(db, stg):
+        return []
+    allowed = _foreign_namespace_source_namespaces(manifest)
+    if not allowed:
+        rows = db.execute(
+            text(f"SELECT id FROM {stg} LIMIT :lim"),
+            {"lim": limit},
+        ).fetchall()
+        return [int(r[0]) for r in rows]
+    allowed_sql = ",".join(str(n) for n in allowed)
+    rows = db.execute(
+        text(
+            f"SELECT id FROM {stg} "
+            f"WHERE CAST(id / :factor AS INTEGER) NOT IN ({allowed_sql}) "
+            f"LIMIT :lim"
+        ),
+        {"factor": NAMESPACE_FACTOR, "lim": limit},
+    ).fetchall()
+    return [int(r[0]) for r in rows]
 
 
 def _count_namespace_conflicts(db: Session, manifest: StagedFactManifest) -> int:
@@ -216,32 +294,10 @@ def _count_namespace_conflicts(db: Session, manifest: StagedFactManifest) -> int
         ).fetchall()
     }
     missing = len(manifest.registered_namespaces - registered)
-    return _count_namespace_conflicts_precise(
-        db, manifest, missing_count=missing
-    )
-
-
-def _count_namespace_conflicts_precise(
-    db: Session, manifest: StagedFactManifest, *, missing_count: int
-) -> int:
-    total = missing_count
-    allowed = sorted(
-        n for n in manifest.registered_namespaces if n != manifest.target_namespace
-    )
-    allowed_sql = ",".join(str(n) for n in allowed) if allowed else "NULL"
-
+    total = missing
     for table in _FACT_TABLES_WITH_ID:
-        stg = _stg(manifest, table)
-        if not _table_exists(db, stg):
-            continue
-        total += int(
-            db.execute(
-                text(
-                    f"SELECT count(*) FROM {stg} "
-                    f"WHERE CAST(id / :factor AS INTEGER) NOT IN ({allowed_sql})"
-                ),
-                {"factor": NAMESPACE_FACTOR},
-            ).scalar_one()
+        total += _count_staging_ids_with_disallowed_namespace(
+            db, manifest, table=table
         )
     return total
 
@@ -257,25 +313,14 @@ def _sample_namespace_conflicts(
     }
     missing = sorted(manifest.registered_namespaces - registered)
     ids: list[int] = list(missing[:limit])
-    allowed = sorted(
-        n for n in manifest.registered_namespaces if n != manifest.target_namespace
-    )
-    allowed_sql = ",".join(str(n) for n in allowed) if allowed else "NULL"
     for table in _FACT_TABLES_WITH_ID:
         if len(ids) >= limit:
             break
-        stg = _stg(manifest, table)
-        if not _table_exists(db, stg):
-            continue
-        rows = db.execute(
-            text(
-                f"SELECT id FROM {stg} "
-                f"WHERE CAST(id / :factor AS INTEGER) NOT IN ({allowed_sql}) "
-                f"LIMIT :lim"
-            ),
-            {"factor": NAMESPACE_FACTOR, "lim": limit - len(ids)},
-        ).fetchall()
-        ids.extend(int(r[0]) for r in rows)
+        ids.extend(
+            _sample_staging_ids_with_disallowed_namespace(
+                db, manifest, table=table, limit=limit - len(ids)
+            )
+        )
     return tuple(ids[:limit])
 
 

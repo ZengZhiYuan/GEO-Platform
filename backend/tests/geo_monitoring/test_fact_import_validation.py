@@ -222,6 +222,70 @@ def test_validate_rejects_namespace_conflict_when_target_namespace_mixed(db_sess
     assert report.issue_counts["NAMESPACE_CONFLICT"] >= 1
 
 
+def test_validate_rejects_foreign_namespace_when_allowed_set_empty(db_session):
+    """registered == {target} 时不得用 NOT IN (NULL) 漏检外环境 ID。"""
+    _, StagedFactManifest, validate = _require_validator()
+    foreign_id = 130000000001
+    db_session.execute(
+        text(
+            "INSERT INTO stg_geo_observation "
+            "(id, project_id, run_id, prompt_id, platform_code) "
+            "VALUES (:id, 1, 100, 1, 'qwen')"
+        ),
+        {"id": foreign_id},
+    )
+    db_session.commit()
+    report = validate(
+        db_session,
+        _base_manifest(
+            StagedFactManifest,
+            registered_namespaces=frozenset({12}),
+            target_namespace=12,
+        ),
+    )
+    assert report.passed is False
+    assert report.issue_counts["NAMESPACE_CONFLICT"] >= 1
+    assert foreign_id in report.sampled_ids["NAMESPACE_CONFLICT"]
+
+
+def test_table_exists_probe_failure_preserves_uncommitted_staging(db_session):
+    """目录探测异常时不得 db.rollback() 清掉调用方未提交 staging。"""
+    from scripts.validate_observation_fact_import import _table_exists
+
+    marker_id = 130000000777
+    db_session.execute(
+        text(
+            "INSERT INTO stg_geo_observation "
+            "(id, project_id, run_id, prompt_id, platform_code) "
+            "VALUES (:id, 1, 100, 1, 'qwen')"
+        ),
+        {"id": marker_id},
+    )
+    # 故意不 commit。伪造非 sqlite dialect，迫使 information_schema 探测失败。
+    bind = db_session.get_bind()
+    original_name = bind.dialect.name
+    rollback_calls = {"n": 0}
+    original_rollback = db_session.rollback
+
+    def _spy_rollback(*args, **kwargs):
+        rollback_calls["n"] += 1
+        return original_rollback(*args, **kwargs)
+
+    db_session.rollback = _spy_rollback  # type: ignore[method-assign]
+    try:
+        bind.dialect.name = "postgresql"
+        assert _table_exists(db_session, "stg_geo_observation") is True
+        assert rollback_calls["n"] == 0
+        still = db_session.execute(
+            text("SELECT id FROM stg_geo_observation WHERE id = :id"),
+            {"id": marker_id},
+        ).scalar_one()
+        assert still == marker_id
+    finally:
+        bind.dialect.name = original_name
+        db_session.rollback = original_rollback  # type: ignore[method-assign]
+
+
 def test_validate_rejects_unregistered_migratable_namespace(db_session):
     _, StagedFactManifest, validate = _require_validator()
     db_session.execute(
