@@ -24,6 +24,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "DATABASE_URL",
         "REDIS_URL",
         "DRAMATIQ_BROKER",
+        "ID_SEGMENT_NAMESPACE",
         "ANALYTICS_CACHE_ENABLED",
         "ANALYTICS_CACHE_REDIS_HOST",
         "ANALYTICS_CACHE_REDIS_PORT",
@@ -197,6 +198,7 @@ def make_settings(**overrides) -> Settings:
         "REDIS_URL": "redis://test-redis.invalid:6379/15",
         "DRAMATIQ_BROKER": "stub",
         "NACOS_ENABLED": False,
+        "ID_SEGMENT_NAMESPACE": 12,
         "REPORT_STORAGE_DIR": overrides.pop(
             "REPORT_STORAGE_DIR",
             str(Path(__file__).parent / "_tmp_reports"),
@@ -229,6 +231,7 @@ def test_fresh_process_imports_config_with_valid_oss_rsa_public_key(tmp_path):
             "REDIS_URL": "redis://test-redis.invalid:6379/15",
             "DRAMATIQ_BROKER": "stub",
             "NACOS_ENABLED": "false",
+            "ID_SEGMENT_NAMESPACE": "12",
             "REPORT_STORAGE_DIR": str(tmp_path / "reports"),
             "OSS_RSA_PUBLIC_KEY": _valid_oss_rsa_public_key(),
         }
@@ -513,11 +516,45 @@ def test_database_and_redis_urls_are_required_without_env_file(monkeypatch, tmp_
             _env_file=None,
             APP_ENV="test",
             DRAMATIQ_BROKER="stub",
+            ID_SEGMENT_NAMESPACE=12,
             REPORT_STORAGE_DIR=str(tmp_path),
         )
 
     errors = {error["loc"][0] for error in exc_info.value.errors()}
     assert {"DATABASE_URL", "REDIS_URL"} <= errors
+
+
+@pytest.mark.parametrize("namespace", [10, 12, 99])
+def test_id_segment_namespace_accepts_registered_bounds(tmp_path, namespace):
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        ID_SEGMENT_NAMESPACE=namespace,
+    )
+    assert settings.ID_SEGMENT_NAMESPACE == namespace
+
+
+@pytest.mark.parametrize("namespace", [9, 100, 0, -1])
+def test_id_segment_namespace_rejects_out_of_range(tmp_path, namespace):
+    with pytest.raises(ValidationError, match="ID_SEGMENT_NAMESPACE"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            ID_SEGMENT_NAMESPACE=namespace,
+        )
+
+
+def test_id_segment_namespace_is_required(tmp_path, monkeypatch):
+    monkeypatch.delenv("ID_SEGMENT_NAMESPACE", raising=False)
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            APP_ENV="test",
+            DATABASE_URL="sqlite+pysqlite:///:memory:",
+            REDIS_URL="redis://test-redis.invalid:6379/15",
+            DRAMATIQ_BROKER="stub",
+            REPORT_STORAGE_DIR=str(tmp_path),
+        )
+    errors = {error["loc"][0] for error in exc_info.value.errors()}
+    assert "ID_SEGMENT_NAMESPACE" in errors
 
 
 @pytest.mark.parametrize(

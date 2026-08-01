@@ -14,6 +14,8 @@ os.environ["DATABASE_URL"] = "sqlite+pysqlite:///:memory:"
 os.environ["REDIS_URL"] = "redis://test-redis.invalid:6379/15"
 os.environ["DRAMATIQ_BROKER"] = "stub"
 os.environ["NACOS_ENABLED"] = "false"
+# 隔离测试命名空间；不得依赖开发机隐式 ID_SEGMENT_NAMESPACE。
+os.environ["ID_SEGMENT_NAMESPACE"] = "12"
 
 # 官方平台默认启用测试凭证；模力指数默认关闭，需 molizhishu_client fixture 覆盖启用路径。
 for _env_key, _env_value in {

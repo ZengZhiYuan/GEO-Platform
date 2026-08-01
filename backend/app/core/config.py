@@ -229,6 +229,9 @@ class Settings(BaseSettings):
     REDIS_URL: str = Field(...)
     DRAMATIQ_BROKER: str = "redis"
 
+    # 12 位事实 ID 号段命名空间（全局登记唯一，范围 10..99；禁止互迁环境复用）
+    ID_SEGMENT_NAMESPACE: int = Field(...)
+
     # 独立 analytics 页面缓存 Redis（禁止回退/复用 REDIS_URL 或 Dramatiq 连接池）
     ANALYTICS_CACHE_ENABLED: bool = False
     ANALYTICS_CACHE_REDIS_HOST: str | None = None
@@ -456,6 +459,13 @@ class Settings(BaseSettings):
     @classmethod
     def validate_redis_url(cls, value: str) -> str:
         return _validate_url_scheme(value, "REDIS_URL", ("redis", "rediss"))
+
+    @field_validator("ID_SEGMENT_NAMESPACE")
+    @classmethod
+    def validate_id_segment_namespace(cls, value: int) -> int:
+        if not 10 <= value <= 99:
+            raise ValueError("ID_SEGMENT_NAMESPACE must be between 10 and 99")
+        return value
 
     @field_validator(
         "DOUBAO_API_KEYS",
