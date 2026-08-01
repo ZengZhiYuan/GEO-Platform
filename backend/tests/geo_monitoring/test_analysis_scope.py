@@ -727,6 +727,59 @@ def test_legacy_null_version_runs_still_appear_via_analysis_scope(db):
     assert history_scope.run_ids == (day1.id, day2.id)
 
 
+def test_mixed_window_legacy_inside_new_schema_outside_falls_back(db):
+    """查询窗内仅有 legacy 时，即使项目别处有新 schema Run，也应回退 legacy。"""
+    project, prompt_set = _seed_project(db, name="mixed-window")
+    legacy = _add_run(
+        db,
+        project=project,
+        prompt_set=prompt_set,
+        run_no="MIX-LEGACY-JUN",
+        completed_at=datetime(2026, 6, 15, 12, 0, 0),
+        brand_scope_version=None,
+        fact_schema_version=None,
+        normalization_version=None,
+        metric_version=None,
+        fact_integrity_status=None,
+    )
+    _add_run(
+        db,
+        project=project,
+        prompt_set=prompt_set,
+        run_no="MIX-NEW-JUL",
+        completed_at=datetime(2026, 7, 20, 12, 0, 0),
+        fact_schema_version=1,
+        fact_integrity_status="passed",
+        metric_version=1,
+        normalization_version=1,
+        brand_scope_version="bs-v1",
+    )
+    db.commit()
+
+    june_start = datetime(2026, 6, 1, 0, 0, 0)
+    june_end = datetime(2026, 6, 30, 23, 59, 59)
+
+    metric_scope = resolve_metric_scope(
+        db,
+        project.id,
+        run_id=None,
+        start_at=june_start,
+        end_at=june_end,
+    )
+    assert metric_scope.mode == "daily_latest"
+    assert metric_scope.run_ids == (legacy.id,)
+    assert metric_scope.anchor_run_id == legacy.id
+
+    history_scope = resolve_history_scope(
+        db,
+        project.id,
+        start_at=june_start,
+        end_at=june_end,
+    )
+    assert history_scope.mode == "daily_latest"
+    assert history_scope.run_ids == (legacy.id,)
+
+
 def test_scope_payload_exposes_excluded_incompatible_run_count(db):
     project, prompt_set = _seed_project(db, name="excl-payload")
     _add_run(

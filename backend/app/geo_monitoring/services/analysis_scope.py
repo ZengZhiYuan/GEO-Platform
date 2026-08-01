@@ -1,8 +1,8 @@
 """统一的分析 Run 选择 Scope。
 
-Expand 过渡期双路径：
-- 项目存在新 schema eligible Run → 委托 ObservationScope 兼容 cohort；
-- 否则回退 Cutover 前 daily-latest / latest_run，避免历史页空白。
+Expand 过渡期双路径（窗口感知）：
+- 查询窗内存在新 schema eligible Run → 委托 ObservationScope 兼容 cohort；
+- 否则（或 ObservationScope 空且窗内仍有 legacy 已分析 Run）回退 daily-latest / latest_run。
 """
 
 from __future__ import annotations
@@ -91,32 +91,46 @@ def resolve_metric_scope(
     if run_id is not None:
         return _single_run_scope(db, project, run_id, start_at, end_at)
 
-    if not _project_has_new_schema_eligible(db, project.id):
-        if start_at is None and end_at is None:
-            return _latest_run_scope(db, project)
-        return _daily_latest_scope(
-            db, project, start_at=start_at, end_at=end_at, end_exclusive=end_exclusive
-        )
-
-    latest_snapshot = start_at is None and end_at is None
-    observation = resolve_observation_scope(
+    use_observation = _window_has_new_schema_eligible(
         db,
-        ObservationScopeRequest(
-            project_id=project_id,
+        project,
+        start_at=start_at,
+        end_at=end_at,
+        end_exclusive=end_exclusive,
+    )
+    if use_observation:
+        latest_snapshot = start_at is None and end_at is None
+        observation = resolve_observation_scope(
+            db,
+            ObservationScopeRequest(
+                project_id=project_id,
+                start_at=start_at,
+                end_at=end_at,
+                end_exclusive=end_exclusive,
+                latest_snapshot=latest_snapshot,
+            ),
+        )
+        if observation.eligible.run_ids or not _window_has_legacy_analyzed(
+            db,
+            project,
             start_at=start_at,
             end_at=end_at,
             end_exclusive=end_exclusive,
-            latest_snapshot=latest_snapshot,
-        ),
-    )
-    return _from_observation(
-        project=project,
-        observation=observation,
-        mode="compatible_cohort",
-        requested_start_at=start_at,
-        requested_end_at=end_at,
-        answer_start_at=None,
-        answer_end_at=None,
+        ):
+            return _from_observation(
+                project=project,
+                observation=observation,
+                mode="compatible_cohort",
+                requested_start_at=start_at,
+                requested_end_at=end_at,
+                answer_start_at=None,
+                answer_end_at=None,
+            )
+
+    if start_at is None and end_at is None:
+        return _latest_run_scope(db, project)
+    return _daily_latest_scope(
+        db, project, start_at=start_at, end_at=end_at, end_exclusive=end_exclusive
     )
 
 
@@ -132,63 +146,162 @@ def resolve_history_scope(
     project = require_active_project(db, project_id)
     _ensure_bounds_order(project, start_at, end_at)
 
-    if not _project_has_new_schema_eligible(db, project.id):
-        anchor = (
-            _validated_anchor_run(db, project.id, anchor_run_id)
-            if anchor_run_id is not None
-            else _latest_eligible_anchor(
-                db,
-                project,
+    use_observation = _window_has_new_schema_eligible(
+        db,
+        project,
+        start_at=start_at,
+        end_at=end_at,
+        end_exclusive=False,
+        collection_source=required_collection_source,
+    )
+    if use_observation:
+        observation = resolve_observation_scope(
+            db,
+            ObservationScopeRequest(
+                project_id=project_id,
                 start_at=start_at,
                 end_at=end_at,
+                anchor_run_id=anchor_run_id,
                 required_collection_source=required_collection_source,
-            )
+                latest_snapshot=False,
+            ),
         )
-        return _daily_latest_scope(
+        if observation.eligible.run_ids or not _window_has_legacy_analyzed(
             db,
             project,
             start_at=start_at,
             end_at=end_at,
-            anchor=anchor,
-            required_collection_source=required_collection_source,
-        )
+            end_exclusive=False,
+            collection_source=required_collection_source,
+        ):
+            return _from_observation(
+                project=project,
+                observation=observation,
+                mode="compatible_cohort",
+                requested_start_at=start_at,
+                requested_end_at=end_at,
+                answer_start_at=None,
+                answer_end_at=None,
+            )
 
-    observation = resolve_observation_scope(
-        db,
-        ObservationScopeRequest(
-            project_id=project_id,
+    anchor = (
+        _validated_anchor_run(db, project.id, anchor_run_id)
+        if anchor_run_id is not None
+        else _latest_eligible_anchor(
+            db,
+            project,
             start_at=start_at,
             end_at=end_at,
-            anchor_run_id=anchor_run_id,
             required_collection_source=required_collection_source,
-            latest_snapshot=False,
-        ),
+        )
     )
-    return _from_observation(
-        project=project,
-        observation=observation,
-        mode="compatible_cohort",
-        requested_start_at=start_at,
-        requested_end_at=end_at,
-        answer_start_at=None,
-        answer_end_at=None,
+    return _daily_latest_scope(
+        db,
+        project,
+        start_at=start_at,
+        end_at=end_at,
+        anchor=anchor,
+        required_collection_source=required_collection_source,
     )
 
 
-def _project_has_new_schema_eligible(db: Session, project_id: int) -> bool:
-    """项目是否存在可进入 ObservationScope 的新 schema Run。"""
-    found = db.execute(
-        select(MonitorRun.id)
-        .where(
-            MonitorRun.project_id == project_id,
-            MonitorRun.is_deleted.is_(False),
+def _window_bounds(
+    project: MonitorProject,
+    *,
+    start_at: datetime | None,
+    end_at: datetime | None,
+) -> tuple[datetime | None, datetime | None]:
+    normalized_start = (
+        _normalize_bound(start_at, project.timezone) if start_at is not None else None
+    )
+    normalized_end = (
+        _normalize_bound(end_at, project.timezone) if end_at is not None else None
+    )
+    return normalized_start, normalized_end
+
+
+def _window_run_conditions(
+    project_id: int,
+    *,
+    normalized_start: datetime | None,
+    normalized_end: datetime | None,
+    end_exclusive: bool,
+    collection_source: str | None,
+) -> list:
+    conditions: list = [
+        MonitorRun.project_id == project_id,
+        MonitorRun.is_deleted.is_(False),
+        MonitorRun.analysis_status.in_(tuple(_ELIGIBLE_ANALYSIS)),
+        MonitorRun.completed_at.is_not(None),
+    ]
+    if normalized_start is not None:
+        conditions.append(MonitorRun.completed_at >= normalized_start)
+    if normalized_end is not None:
+        if end_exclusive:
+            conditions.append(MonitorRun.completed_at < normalized_end)
+        else:
+            conditions.append(MonitorRun.completed_at <= normalized_end)
+    if collection_source is not None:
+        conditions.append(MonitorRun.collection_source == collection_source)
+    return conditions
+
+
+def _window_has_new_schema_eligible(
+    db: Session,
+    project: MonitorProject,
+    *,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    end_exclusive: bool = False,
+    collection_source: str | None = None,
+) -> bool:
+    """查询窗内是否存在可进入 ObservationScope 的新 schema Run。"""
+    normalized_start, normalized_end = _window_bounds(
+        project, start_at=start_at, end_at=end_at
+    )
+    conditions = _window_run_conditions(
+        project.id,
+        normalized_start=normalized_start,
+        normalized_end=normalized_end,
+        end_exclusive=end_exclusive,
+        collection_source=collection_source,
+    )
+    conditions.extend(
+        [
             MonitorRun.status.in_(tuple(_ELIGIBLE_STATUS)),
-            MonitorRun.analysis_status.in_(tuple(_ELIGIBLE_ANALYSIS)),
             MonitorRun.fact_integrity_status == "passed",
             MonitorRun.fact_schema_version.is_not(None),
-            MonitorRun.completed_at.is_not(None),
-        )
-        .limit(1)
+        ]
+    )
+    found = db.execute(
+        select(MonitorRun.id).where(*conditions).limit(1)
+    ).scalar_one_or_none()
+    return found is not None
+
+
+def _window_has_legacy_analyzed(
+    db: Session,
+    project: MonitorProject,
+    *,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    end_exclusive: bool = False,
+    collection_source: str | None = None,
+) -> bool:
+    """查询窗内是否仍有 legacy（NULL fact_schema_version）已分析 Run。"""
+    normalized_start, normalized_end = _window_bounds(
+        project, start_at=start_at, end_at=end_at
+    )
+    conditions = _window_run_conditions(
+        project.id,
+        normalized_start=normalized_start,
+        normalized_end=normalized_end,
+        end_exclusive=end_exclusive,
+        collection_source=collection_source,
+    )
+    conditions.append(MonitorRun.fact_schema_version.is_(None))
+    found = db.execute(
+        select(MonitorRun.id).where(*conditions).limit(1)
     ).scalar_one_or_none()
     return found is not None
 
