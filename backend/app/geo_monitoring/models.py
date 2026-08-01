@@ -344,6 +344,11 @@ class MonitorRun(BaseModel):
             "collection_source IN ('official', 'aidso', 'molizhishu')",
             name="ck_geo_monitor_run_collection_source",
         ),
+        CheckConstraint(
+            "fact_integrity_status IS NULL OR fact_integrity_status IN "
+            "('pending', 'running', 'passed', 'failed')",
+            name="ck_geo_monitor_run_fact_integrity_status",
+        ),
         Index("ix_geo_monitor_run_project_created", "project_id", "created_at"),
         Index("ix_geo_monitor_run_status", "status", "created_at"),
         Index("ix_geo_monitor_run_status_completed", "status", "completed_at"),
@@ -449,6 +454,18 @@ class MonitorRun(BaseModel):
     )
     finished_at: Mapped[datetime | None] = mapped_column(
         DateTime(), nullable=True
+    )
+    # Expand：新事实 schema 版本与完整性门禁（旧 Run 可空）
+    brand_scope_version: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    fact_schema_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    normalization_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    metric_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fact_integrity_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    fact_integrity_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(), nullable=True
+    )
+    fact_integrity_report_json: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True
     )
 
 
