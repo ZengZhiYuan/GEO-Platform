@@ -16,7 +16,6 @@ from app.geo_monitoring.analysis.comprehensive_rankings import (
 from app.geo_monitoring.analysis.metric_registry import METRIC_DEFINITIONS
 from app.geo_monitoring.services.metric_engine import (
     sql_configured_brand_profiles,
-    sql_organic_count,
     sql_rank_histograms,
 )
 from app.geo_monitoring.services.observation_scope import ObservationScope
@@ -40,14 +39,14 @@ def build_comprehensive_ranking(
 
     Histograms and organic denominator are SQL-aggregated (no Observation row-load).
     """
-    organic_count = sql_organic_count(db, scope)
-
     if decay_factor is None:
         decay_factor = Decimal(
             str(METRIC_DEFINITIONS["rank_score"].parameters.get("decay_factor", "0.5"))
         )
 
-    hist_rows = sql_rank_histograms(db, scope, ranking_scope=ranking_scope)
+    organic_count, hist_rows = sql_rank_histograms(
+        db, scope, ranking_scope=ranking_scope
+    )
     histograms: list[ProviderRankHistogram] = []
     for (
         _identity_key,

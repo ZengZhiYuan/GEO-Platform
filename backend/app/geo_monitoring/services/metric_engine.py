@@ -1170,15 +1170,34 @@ def _sentiment_outcome_sql_expr(
     target_brand: ObservationBrand,
     sentiment_state: ObservationAnalysisState,
 ) -> ColumnElement[str]:
-    """SQL CASE mirroring classify_target_sentiment_outcome (non-integrity paths)."""
+    """SQL CASE mirroring classify_target_sentiment_outcome.
+
+    Integrity failures are emitted as sentinel outcomes and raised after fetch.
+    """
     return case(
+        (
+            and_(
+                brand_state.status == "success",
+                target_brand.id.is_(None),
+            ),
+            literal("__integrity_missing_target__"),
+        ),
+        (
+            and_(
+                brand_state.status == "success",
+                target_brand.id.is_not(None),
+                target_brand.is_mentioned.is_(True),
+                target_brand.sentiment_label.is_not(None),
+                target_brand.sentiment_label.notin_(tuple(_VALID_SENTIMENT_LABELS)),
+            ),
+            literal("__integrity_bad_label__"),
+        ),
         (
             or_(brand_state.id.is_(None), brand_state.status != "success"),
             literal("unavailable"),
         ),
         (
-            or_(target_brand.id.is_(None), target_brand.is_mentioned.is_(False)),
-            # target missing with brand success is integrity — checked separately.
+            target_brand.is_mentioned.is_(False),
             literal("not_mentioned"),
         ),
         (
@@ -1280,7 +1299,6 @@ def _sql_sentiment_metrics(
     group_by: tuple[str, ...],
     quality_by_group: dict[tuple[object, ...], MetricQuality],
 ) -> dict[str, list[MetricAggregate]]:
-    _assert_sentiment_integrity(db, scope)
     if not scope.eligible.run_ids:
         overall = quality_by_group.get((), _empty_quality())
         return {
@@ -1359,6 +1377,10 @@ def _sql_sentiment_metrics(
         n = len(group_cols)
         group_key = tuple(row[i] for i in range(n))
         outcome = str(row.outcome)
+        if outcome == "__integrity_missing_target__":
+            raise ValueError("successful brand analysis is missing target fact")
+        if outcome == "__integrity_bad_label__":
+            raise ValueError("unsupported target sentiment label")
         counts.setdefault(group_key, {})[outcome] = int(row.cnt or 0)
 
     # Ensure groups with quality but zero directed samples still emit.
@@ -1447,12 +1469,27 @@ def sql_rank_histograms(
     scope: ObservationScope,
     *,
     ranking_scope: Literal["configured", "all"],
-) -> list[tuple[str, int | None, str, str, bool, bool, int, int]]:
-    """Return histogram rows:
+) -> tuple[int, list[tuple[str, int | None, str, str, bool, bool, int, int]]]:
+    """Return (organic_count, histogram rows).
+
+    Histogram row:
     (identity_key, brand_id, brand_key, brand_name, is_target, is_configured, rank_no, count)
     """
     if not scope.eligible.run_ids:
-        return []
+        return 0, []
+
+    sample = (
+        select(Observation.id.label("id"), Observation.run_id.label("run_id"))
+        .where(
+            *_scope_observation_filters(scope),
+            _sample_predicate("organic_brand"),
+        )
+        .cte("organic_obs")
+    )
+    organic_count = int(
+        db.execute(select(func.count()).select_from(sample)).scalar_one() or 0
+    )
+
     identity = case(
         (
             RunBrandScope.configured_brand_id_snapshot.is_not(None),
@@ -1464,8 +1501,6 @@ def sql_rank_histograms(
         else_=func.concat(literal("provider:"), RunBrandScope.brand_key_snapshot),
     )
     filters = [
-        *_scope_observation_filters(scope),
-        _sample_predicate("organic_brand"),
         ObservationBrand.is_mentioned.is_(True),
         ObservationBrand.rank_no.is_not(None),
     ]
@@ -1481,10 +1516,10 @@ def sql_rank_histograms(
             (RunBrandScope.brand_role == "target").label("is_target"),
             RunBrandScope.is_configured.label("is_configured"),
             ObservationBrand.rank_no.label("rank_no"),
-            func.count(func.distinct(Observation.id)).label("obs_count"),
+            func.count(func.distinct(sample.c.id)).label("obs_count"),
         )
-        .select_from(Observation)
-        .join(ObservationBrand, ObservationBrand.observation_id == Observation.id)
+        .select_from(sample)
+        .join(ObservationBrand, ObservationBrand.observation_id == sample.c.id)
         .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
         .where(*filters)
         .group_by(
@@ -1511,7 +1546,7 @@ def sql_rank_histograms(
                 int(row.obs_count),
             )
         )
-    return rows
+    return organic_count, rows
 
 
 def cast_str(col: ColumnElement) -> ColumnElement:
