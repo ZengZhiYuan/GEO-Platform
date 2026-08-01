@@ -56,15 +56,11 @@ class FactIntegrityAuditResult:
     failed_run_ids: list[int] = field(default_factory=list)
 
 
-def _record_issue(
-    counts: dict[str, int],
+def _append_samples(
     samples: dict[str, list[int]],
     code: str,
     ids: list[int],
 ) -> None:
-    if not ids:
-        return
-    counts[code] = counts.get(code, 0) + len(ids)
     bucket = samples.setdefault(code, [])
     for item_id in ids:
         if len(bucket) >= _SAMPLE_BOUND:
@@ -73,8 +69,33 @@ def _record_issue(
             bucket.append(item_id)
 
 
-def _scalar_ids(db: Session, stmt) -> list[int]:
-    return [int(row) for row in db.execute(stmt).scalars().all()]
+def _count_ids(db: Session, id_stmt) -> int:
+    """对无 LIMIT 的 id 选择语句做 COUNT(*)。"""
+    return int(
+        db.scalar(select(func.count()).select_from(id_stmt.subquery())) or 0
+    )
+
+
+def _sample_ids(db: Session, id_stmt) -> list[int]:
+    """有界 ID 样本，与计数查询分离。"""
+    return [
+        int(row)
+        for row in db.execute(id_stmt.limit(_SAMPLE_BOUND)).scalars().all()
+    ]
+
+
+def _add_issue(
+    db: Session,
+    counts: dict[str, int],
+    samples: dict[str, list[int]],
+    code: str,
+    id_stmt,
+) -> None:
+    total = _count_ids(db, id_stmt)
+    if total <= 0:
+        return
+    counts[code] = counts.get(code, 0) + total
+    _append_samples(samples, code, _sample_ids(db, id_stmt))
 
 
 def validate_run_fact_integrity(db: Session, run_id: int) -> FactIntegrityReport:
@@ -98,8 +119,7 @@ def validate_run_fact_integrity(db: Session, run_id: int) -> FactIntegrityReport
     )
 
     # ORPHAN_OBSERVATION：本 Run scope 下 ObservationBrand 的 observation 不存在
-    orphan_obs_brand_ids = _scalar_ids(
-        db,
+    orphan_obs_brand_stmt = (
         select(ObservationBrand.id)
         .where(ObservationBrand.run_brand_scope_id.in_(select(run_scopes.c.id)))
         .where(
@@ -109,12 +129,10 @@ def validate_run_fact_integrity(db: Session, run_id: int) -> FactIntegrityReport
                 )
             )
         )
-        .limit(_SAMPLE_BOUND * 2),
     )
-    _record_issue(counts, samples, "ORPHAN_OBSERVATION", orphan_obs_brand_ids)
+    _add_issue(db, counts, samples, "ORPHAN_OBSERVATION", orphan_obs_brand_stmt)
 
-    orphan_state_ids = _scalar_ids(
-        db,
+    orphan_state_stmt = (
         select(ObservationAnalysisState.id)
         .where(
             ObservationAnalysisState.observation_brand_id.in_(
@@ -130,13 +148,11 @@ def validate_run_fact_integrity(db: Session, run_id: int) -> FactIntegrityReport
                 )
             )
         )
-        .limit(_SAMPLE_BOUND * 2),
     )
-    _record_issue(counts, samples, "ORPHAN_OBSERVATION", orphan_state_ids)
+    _add_issue(db, counts, samples, "ORPHAN_OBSERVATION", orphan_state_stmt)
 
     # ORPHAN_COLLECTION_ATTEMPT：本 Run 批任务下 Attempt 的 observation 不存在
-    orphan_attempt_ids = _scalar_ids(
-        db,
+    orphan_attempt_stmt = (
         select(CollectionAttempt.id)
         .where(
             CollectionAttempt.provider_batch_id.in_(
@@ -150,38 +166,19 @@ def validate_run_fact_integrity(db: Session, run_id: int) -> FactIntegrityReport
                 )
             )
         )
-        .limit(_SAMPLE_BOUND * 2),
     )
-    # 亦检查挂在本 Run Observation 上的 Attempt（防 observation 被删后仍残留的路径外补）
-    orphan_attempt_via_obs = _scalar_ids(
-        db,
-        select(CollectionAttempt.id)
-        .where(CollectionAttempt.observation_id.in_(select(run_obs.c.id)))
-        .where(
-            ~exists(
-                select(Observation.id).where(
-                    Observation.id == CollectionAttempt.observation_id
-                )
-            )
-        )
-        .limit(_SAMPLE_BOUND),
-    )
-    _record_issue(counts, samples, "ORPHAN_COLLECTION_ATTEMPT", orphan_attempt_ids)
-    _record_issue(counts, samples, "ORPHAN_COLLECTION_ATTEMPT", orphan_attempt_via_obs)
+    _add_issue(db, counts, samples, "ORPHAN_COLLECTION_ATTEMPT", orphan_attempt_stmt)
 
     # CROSS_PROJECT_OBSERVATION
-    cross_project_ids = _scalar_ids(
-        db,
+    cross_project_stmt = (
         select(Observation.id)
         .where(Observation.run_id == run_id)
         .where(Observation.project_id != run.project_id)
-        .limit(_SAMPLE_BOUND * 2),
     )
-    _record_issue(counts, samples, "CROSS_PROJECT_OBSERVATION", cross_project_ids)
+    _add_issue(db, counts, samples, "CROSS_PROJECT_OBSERVATION", cross_project_stmt)
 
     # CROSS_RUN_BRAND_SCOPE：ObservationBrand 两端不属于同一 Run
-    cross_run_brand_ids = _scalar_ids(
-        db,
+    cross_run_brand_stmt = (
         select(ObservationBrand.id)
         .join(Observation, Observation.id == ObservationBrand.observation_id)
         .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
@@ -192,13 +189,11 @@ def validate_run_fact_integrity(db: Session, run_id: int) -> FactIntegrityReport
             )
         )
         .where(Observation.run_id != RunBrandScope.run_id)
-        .limit(_SAMPLE_BOUND * 2),
     )
-    _record_issue(counts, samples, "CROSS_RUN_BRAND_SCOPE", cross_run_brand_ids)
+    _add_issue(db, counts, samples, "CROSS_RUN_BRAND_SCOPE", cross_run_brand_stmt)
 
     # ANALYSIS_STATE_TARGET_MISMATCH：sentiment 行的 brand 不属于同一 Observation
-    mismatch_state_ids = _scalar_ids(
-        db,
+    mismatch_state_stmt = (
         select(ObservationAnalysisState.id)
         .join(
             ObservationBrand,
@@ -209,10 +204,9 @@ def validate_run_fact_integrity(db: Session, run_id: int) -> FactIntegrityReport
             ObservationAnalysisState.observation_id
             != ObservationBrand.observation_id
         )
-        .limit(_SAMPLE_BOUND * 2),
     )
-    _record_issue(
-        counts, samples, "ANALYSIS_STATE_TARGET_MISMATCH", mismatch_state_ids
+    _add_issue(
+        db, counts, samples, "ANALYSIS_STATE_TARGET_MISMATCH", mismatch_state_stmt
     )
 
     # EXPECTED_OBSERVATION_COUNT_MISMATCH
@@ -226,13 +220,8 @@ def validate_run_fact_integrity(db: Session, run_id: int) -> FactIntegrityReport
     )
     expected = int(run.expected_query_count or 0)
     if actual_count != expected:
-        _record_issue(
-            counts,
-            samples,
-            "EXPECTED_OBSERVATION_COUNT_MISMATCH",
-            [run_id],
-        )
         counts["EXPECTED_OBSERVATION_COUNT_MISMATCH"] = abs(actual_count - expected)
+        _append_samples(samples, "EXPECTED_OBSERVATION_COUNT_MISMATCH", [run_id])
 
     # CONFIGURED_BRAND_FACT_COVERAGE_MISMATCH：
     # brand analyzer=success 的 Observation 必须具备本 Run 全部 active 配置品牌事实
@@ -260,8 +249,7 @@ def validate_run_fact_integrity(db: Session, run_id: int) -> FactIntegrityReport
         db.scalar(select(func.count()).select_from(configured_scope_ids)) or 0
     )
     if configured_count > 0:
-        coverage_gaps = _scalar_ids(
-            db,
+        coverage_gap_stmt = (
             select(Observation.id)
             .where(Observation.id.in_(select(success_brand_obs.c.observation_id)))
             .where(
@@ -279,15 +267,14 @@ def validate_run_fact_integrity(db: Session, run_id: int) -> FactIntegrityReport
                 )
                 < configured_count
             )
-            .limit(_SAMPLE_BOUND * 2),
         )
-        _record_issue(
-            counts, samples, "CONFIGURED_BRAND_FACT_COVERAGE_MISMATCH", coverage_gaps
+        _add_issue(
+            db,
+            counts,
+            samples,
+            "CONFIGURED_BRAND_FACT_COVERAGE_MISMATCH",
+            coverage_gap_stmt,
         )
-
-    # 有界样本裁剪
-    for code, ids in list(samples.items()):
-        samples[code] = ids[:_SAMPLE_BOUND]
 
     passed = not counts
     return FactIntegrityReport(

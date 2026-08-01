@@ -502,3 +502,31 @@ def test_publish_rejects_when_analysis_not_ready(db, session_factory):
         assert run.analysis_status == "running"
     finally:
         shutdown_id_generator()
+
+
+def test_orphan_issue_count_uses_full_count_not_sample_limit(db, session_factory):
+    """P1-2：issue_counts 必须用 COUNT(*)，不得被 samples LIMIT 截断低估。"""
+    init_segment_ids(session_factory)
+    try:
+        seeded = _seed_base_run(db)
+        run = seeded["run"]
+        target_scope = seeded["scopes_by_role"]["target"]
+        orphan_total = 45
+        for index in range(orphan_total):
+            db.add(
+                ObservationBrand(
+                    id=next_segment_id(),
+                    observation_id=199_100_000_000 + index,
+                    run_brand_scope_id=target_scope.id,
+                    is_mentioned=False,
+                    mention_count=0,
+                )
+            )
+        db.commit()
+
+        report = validate_run_fact_integrity(db, run.id)
+        assert report.issue_counts["ORPHAN_OBSERVATION"] == orphan_total
+        assert len(report.issue_samples["ORPHAN_OBSERVATION"]) <= _SAMPLE_BOUND
+        assert len(report.issue_samples["ORPHAN_OBSERVATION"]) > 0
+    finally:
+        shutdown_id_generator()

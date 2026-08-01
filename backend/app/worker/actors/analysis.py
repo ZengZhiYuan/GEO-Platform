@@ -210,11 +210,37 @@ def _maybe_enqueue_analytics_cache_warm(
         )
 
 
+def _mark_fact_integrity_failed_after_publish_error(db: Session, run_id: int) -> None:
+    """publish 失败时只标 integrity failed，不改写采集/分析阶段状态。"""
+    try:
+        db.rollback()
+        run = db.execute(
+            select(MonitorRun).where(
+                MonitorRun.id == run_id,
+                MonitorRun.is_deleted.is_(False),
+            )
+        ).scalar_one_or_none()
+        if run is None:
+            return
+        run.fact_integrity_status = "failed"
+        db.commit()
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        logger.warning(
+            "fact integrity failed-mark after publish error also failed run_id=%s",
+            run_id,
+            exc_info=True,
+        )
+
+
 # 消费分析队列消息，执行 LangGraph 语义分析并更新状态。
 @dramatiq.actor(queue_name="analysis", max_retries=0, time_limit=3600000)
 def analyze_run(run_id: int) -> None:
     """消费 run_id 消息，执行 LangGraph 分析。"""
     db = _open_session()
+    analysis_status = ""
+    is_fact_schema_run = False
+    project_id: int | None = None
     try:
         run = db.execute(
             select(MonitorRun).where(
@@ -226,6 +252,7 @@ def analyze_run(run_id: int) -> None:
             return
 
         is_fact_schema_run = run.fact_schema_version is not None
+        project_id = run.project_id
 
         try:
             begin_run_analysis(db, run_id)
@@ -244,16 +271,6 @@ def analyze_run(run_id: int) -> None:
             analysis_status,
             result.get("skip_reason"),
         )
-        if (
-            is_fact_schema_run
-            and analysis_status in {"completed", "partial_success"}
-        ):
-            publish_run_after_integrity_check(db, run_id)
-        _maybe_enqueue_analytics_cache_warm(
-            project_id=run.project_id,
-            trigger_run_id=run_id,
-            analysis_status=analysis_status,
-        )
     except Exception as exc:
         db.rollback()
         run = db.get(MonitorRun, run_id)
@@ -261,5 +278,26 @@ def analyze_run(run_id: int) -> None:
             record_run_analysis_error(db, run, str(exc), status="failed")
         logger.exception("analysis failed run_id=%s", run_id)
         raise
+    else:
+        # 完整性门禁与分析阶段隔离：publish 失败不得改写 analysis_status
+        if (
+            is_fact_schema_run
+            and analysis_status in {"completed", "partial_success"}
+        ):
+            try:
+                publish_run_after_integrity_check(db, run_id)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "fact integrity publish failed run_id=%s",
+                    run_id,
+                    exc_info=True,
+                )
+                _mark_fact_integrity_failed_after_publish_error(db, run_id)
+        if project_id is not None:
+            _maybe_enqueue_analytics_cache_warm(
+                project_id=project_id,
+                trigger_run_id=run_id,
+                analysis_status=analysis_status,
+            )
     finally:
         db.close()

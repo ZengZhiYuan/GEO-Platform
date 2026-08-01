@@ -929,3 +929,55 @@ def test_analyze_run_skips_integrity_publish_when_analysis_failed(
 
     analyze_run.fn(seeded["run_id"])
     assert published == []
+
+
+def test_publish_exception_does_not_rewrite_analysis_or_collection_status(
+    collection_env, session_factory, monkeypatch
+):
+    """P1-1：publish 异常不得经 record_run_analysis_error 改写已完成分析状态。"""
+    from datetime import datetime, timezone
+
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+
+    completed_at = datetime(2026, 7, 30, 15, 0, 0, tzinfo=timezone.utc)
+
+    def fake_run_analysis(db, run_id, **_kwargs):
+        run = db.get(MonitorRun, run_id)
+        run.analysis_status = "completed"
+        db.commit()
+        return {"analysis_status": "completed", "skip_reason": None}
+
+    def boom_publish(db, run_id):
+        raise RuntimeError("integrity publish boom")
+
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis", fake_run_analysis
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        boom_publish,
+    )
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "partial_success"
+        run.collection_status = "partial_success"
+        run.analysis_status = "skipped"
+        run.completed_at = completed_at
+        run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
+        run.fact_integrity_status = "pending"
+        db.commit()
+
+    # publish 失败不得向外抛出导致 Actor 重试/误标分析失败
+    analyze_run.fn(seeded["run_id"])
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == "completed"
+        assert run.collection_status == "partial_success"
+        assert run.status == "partial_success"
+        assert run.completed_at.replace(tzinfo=None) == completed_at.replace(
+            tzinfo=None
+        )
+        assert run.fact_integrity_status == "failed"
