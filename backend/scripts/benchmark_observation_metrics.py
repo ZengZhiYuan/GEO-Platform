@@ -18,10 +18,11 @@ import sys
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Sequence
 
 from sqlalchemy import create_engine, delete, select, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -67,9 +68,12 @@ from app.geo_monitoring.services.metric_engine import (  # noqa: E402
     aggregate_metrics,
 )
 from app.geo_monitoring.services.observation_scope import (  # noqa: E402
+    ObservationScope,
     ObservationScopeRequest,
     resolve_observation_scope,
 )
+
+TRENDS_DAY_METRICS = ("mention_rate", "top1_rate")
 
 OVERVIEW_METRICS = (
     "citation_rate",
@@ -591,9 +595,10 @@ def _measure(
     for _ in range(iterations):
         db = session_factory()
         try:
+            # Best-effort plan discard; not a substitute for OS/page-cache cold start.
             db.execute(text("DISCARD PLANS"))
         except Exception:
-            # SQLite / older PG: ignore; coldness still aided by fresh session.
+            # SQLite / older PG: ignore; freshness still aided by a new Session.
             pass
         try:
             started = time.perf_counter()
@@ -639,7 +644,57 @@ def _run_overview(db: Session, project_id: int) -> None:
     aggregate_brand_metrics(db, scope, BRAND_METRICS, ())
 
 
+def day_partitions_from_scope(
+    scope: ObservationScope,
+) -> list[tuple[date, tuple[int, ...]]]:
+    """Group cohort run_ids by local calendar day (design DailyObservationScope)."""
+    by_day: dict[date, list[int]] = {}
+    for run_id, day in scope.eligible.run_dates:
+        by_day.setdefault(day, []).append(int(run_id))
+    return [
+        (day, tuple(sorted(run_ids)))
+        for day, run_ids in sorted(by_day.items(), key=lambda item: item[0])
+    ]
+
+
+def _day_observation_scope(
+    scope: ObservationScope,
+    *,
+    day: date,
+    run_ids: Sequence[int],
+) -> ObservationScope:
+    day_run_ids = tuple(int(run_id) for run_id in run_ids)
+    if not day_run_ids:
+        raise ValueError("day partition requires at least one run_id")
+    day_eligible = replace(
+        scope.eligible,
+        anchor_run_id=day_run_ids[-1],
+        run_ids=day_run_ids,
+        run_dates=tuple((run_id, day) for run_id in day_run_ids),
+        data_fingerprint=f"{scope.eligible.data_fingerprint}|day={day.isoformat()}",
+    )
+    return replace(scope, eligible=day_eligible)
+
+
+def aggregate_trends_by_day(
+    db: Session,
+    scope: ObservationScope,
+    metric_codes: Sequence[str] = TRENDS_DAY_METRICS,
+) -> int:
+    """Run brand aggregation for every day partition. Redis is not used.
+
+    Returns the number of day partitions aggregated. Gate C requires this real
+    per-day workload (not year-wide aggregate + ``len(by_day)``).
+    """
+    partitions = day_partitions_from_scope(scope)
+    for day, run_ids in partitions:
+        day_scope = _day_observation_scope(scope, day=day, run_ids=run_ids)
+        aggregate_brand_metrics(db, day_scope, metric_codes, ())
+    return len(partitions)
+
+
 def _run_trends(db: Session, project_id: int, start_at: datetime, end_at: datetime) -> None:
+    """Year-daily Trends cold workload: resolve year cohort, aggregate each day."""
     scope = resolve_observation_scope(
         db,
         ObservationScopeRequest(
@@ -648,14 +703,9 @@ def _run_trends(db: Session, project_id: int, start_at: datetime, end_at: dateti
             end_at=end_at,
         ),
     )
-    # Year-daily Trends: one year-wide scope load, then per-day regroup in engine inputs.
-    # Reader cutover (Task 13+) may specialize SQL; this gates Query Core feasibility.
-    aggregate_brand_metrics(db, scope, ("mention_rate", "top1_rate"), ())
-    by_day: dict[object, list[int]] = {}
-    for run_id, day in scope.eligible.run_dates:
-        by_day.setdefault(day, []).append(run_id)
-    # Touch day partitions to keep the workload honest without N× full reloads.
-    _ = len(by_day)
+    days_done = aggregate_trends_by_day(db, scope, TRENDS_DAY_METRICS)
+    if days_done <= 0:
+        raise RuntimeError("trends workload found no eligible day partitions")
 
 
 def _run_competitor(db: Session, project_id: int, start_at: datetime, end_at: datetime) -> None:

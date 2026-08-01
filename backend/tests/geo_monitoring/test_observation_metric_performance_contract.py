@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -292,5 +292,179 @@ def test_metric_and_integrity_query_count_is_bounded(db, large_fact_run, count_s
         with count_sql() as counter:
             validate_run_fact_integrity(db, large_fact_run.run_id)
         assert counter.count <= _MAX_INTEGRITY_QUERIES
+    finally:
+        shutdown_id_generator()
+
+
+def _seed_multi_day_eligible_scope(db, session_factory, *, days: int = 3):
+    """Small multi-day eligible cohort for Trends day-partition contract."""
+    ensure_fact_tables(db)
+    init_segment_ids(session_factory)
+
+    project = MonitorProject(
+        project_name="perf-trends-days",
+        status="active",
+        timezone="Asia/Shanghai",
+    )
+    db.add(project)
+    db.flush()
+    target = Brand(
+        project_id=project.id,
+        brand_name="杭州宋城",
+        brand_type="target",
+        status="active",
+    )
+    competitor = Brand(
+        project_id=project.id,
+        brand_name="竞品乐园",
+        brand_type="competitor",
+        status="active",
+    )
+    db.add_all([target, competitor])
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="trends",
+        version_no="v1",
+        status="active",
+        prompt_count=1,
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="t1",
+        prompt_text="杭州宋城怎么样？",
+        contains_brand=True,
+        enabled=True,
+        sort_order=0,
+    )
+    db.add(prompt)
+    db.flush()
+    platform = AIPlatform(
+        platform_code="trends_p0",
+        platform_name="Trends P0",
+        adapter_type="openai_compatible",
+        enabled=True,
+    )
+    db.add(platform)
+    db.flush()
+
+    start = datetime(2026, 7, 1, 10, 0, 0)
+    run_ids: list[int] = []
+    for day_index in range(days):
+        completed_at = start + timedelta(days=day_index)
+        run = MonitorRun(
+            run_no=f"TRENDS-D{day_index}",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            brand_scope_version="bs-v1",
+            collection_source="official",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
+            platform_codes=[platform.platform_code],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=completed_at,
+            finished_at=completed_at,
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run)
+        db.flush()
+        run_ids.append(run.id)
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        scopes_by_role = {row.brand_role: row for row in scopes}
+        obs = Observation(
+            id=next_segment_id(),
+            project_id=project.id,
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code=platform.platform_code,
+            status="success",
+            is_valid=True,
+            contains_brand=True,
+            raw_text="杭州宋城值得去",
+            normalized_text="杭州宋城值得去",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            collected_at=completed_at,
+        )
+        db.add(obs)
+        db.flush()
+        target_brand = ObservationBrand(
+            id=next_segment_id(),
+            observation_id=obs.id,
+            run_brand_scope_id=scopes_by_role["target"].id,
+            is_mentioned=True,
+            mention_count=1,
+            rank_no=1,
+            sentiment_label="positive",
+            analysis_version=CURRENT_NORMALIZATION_VERSION,
+        )
+        db.add(target_brand)
+        db.add(
+            ObservationBrand(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                run_brand_scope_id=scopes_by_role["competitor"].id,
+                is_mentioned=False,
+                mention_count=0,
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
+            )
+        )
+        db.add(
+            ObservationAnalysisState(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                analyzer_code="brand",
+                status="success",
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
+            )
+        )
+    db.commit()
+
+    scope = resolve_observation_scope(
+        db,
+        ObservationScopeRequest(
+            project_id=project.id,
+            start_at=start,
+            end_at=start + timedelta(days=days),
+        ),
+    )
+    return scope, run_ids
+
+
+def test_trends_workload_aggregates_each_day_partition(db, session_factory, monkeypatch):
+    """Gate C Trends must call brand aggregation once per day partition (not len-only)."""
+    from scripts import benchmark_observation_metrics as bench
+
+    try:
+        scope, run_ids = _seed_multi_day_eligible_scope(db, session_factory, days=3)
+        partitions = bench.day_partitions_from_scope(scope)
+        assert len(partitions) == 3
+
+        calls: list[tuple[int, ...]] = []
+        real = bench.aggregate_brand_metrics
+
+        def _spy(db_session, day_scope, metric_codes, group_by):
+            calls.append(tuple(day_scope.eligible.run_ids))
+            return real(db_session, day_scope, metric_codes, group_by)
+
+        monkeypatch.setattr(bench, "aggregate_brand_metrics", _spy)
+        days_done = bench.aggregate_trends_by_day(db, scope)
+        assert days_done == 3
+        assert len(calls) == 3
+        # Each day aggregation uses that day's run_ids only (disjoint partitions).
+        assert set(calls) == {tuple(sorted(ids)) for _, ids in partitions}
+        for day_run_ids in calls:
+            assert len(day_run_ids) >= 1
+            assert set(day_run_ids).issubset(set(run_ids))
     finally:
         shutdown_id_generator()
