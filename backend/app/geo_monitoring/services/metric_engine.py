@@ -173,17 +173,37 @@ def aggregate_brand_metrics(
         raise ValueError("aggregate_brand_metrics does not support group_by yet")
     quality = _sql_quality_by_group(db, scope, ()).get((), _empty_quality())
     cohort = _sql_cohort_brand_keys(db, scope)
-    out: dict[str, MetricAggregate] = {}
-    for code in metric_codes:
-        definition = _require_definition(code)
+    definitions = [_require_definition(code) for code in metric_codes]
+    for definition in definitions:
         if not definition.requires_brand:
-            raise ValueError(f"{code} is not a brand metric")
-        brand_rows = _sql_brand_metric(db, scope, definition, cohort, quality)
+            raise ValueError(f"{definition.metric_code} is not a brand metric")
+
+    # One SQL stats pass per sample_scope; prefer highest top-N so shared stats
+    # include top_n_obs for top1/top3/top10 callers.
+    stats_by_scope: dict[str, dict[str, _BrandStat]] = {}
+    for definition in sorted(
+        definitions,
+        key=lambda d: int(d.parameters.get("n", 0) or 0),
+        reverse=True,
+    ):
+        if definition.sample_scope not in stats_by_scope:
+            stats_by_scope[definition.sample_scope] = _sql_brand_stats(
+                db, scope, definition
+            )
+
+    out: dict[str, MetricAggregate] = {}
+    for definition in definitions:
+        brand_rows = _brand_aggregates_from_stats(
+            definition,
+            cohort,
+            quality,
+            stats_by_scope[definition.sample_scope],
+        )
         if len(metric_codes) == 1:
             out.update(brand_rows)
         else:
             for brand_key, aggregate in brand_rows.items():
-                out[f"{code}:{brand_key}"] = aggregate
+                out[f"{definition.metric_code}:{brand_key}"] = aggregate
     return out
 
 
@@ -202,23 +222,36 @@ def aggregate_brand_metrics_by_day(
 
     quality_by_day = _sql_quality_by_day(db, scope)
     cohort = _sql_cohort_brand_keys(db, scope)
-    out: dict[date, dict[str, MetricAggregate]] = {day: {} for day, _ in partitions}
-
-    for code in metric_codes:
-        definition = _require_definition(code)
+    definitions = [_require_definition(code) for code in metric_codes]
+    for definition in definitions:
         if not definition.requires_brand:
-            raise ValueError(f"{code} is not a brand metric")
-        stats = _sql_brand_day_stats(db, scope, definition)
+            raise ValueError(f"{definition.metric_code} is not a brand metric")
+
+    # Prefer a definition that requests top-N so shared stats include top_n_obs.
+    stats_by_scope: dict[str, dict[date, dict[str, _BrandStat]]] = {}
+    for definition in sorted(
+        definitions,
+        key=lambda d: int(d.parameters.get("n", 0) or 0),
+        reverse=True,
+    ):
+        if definition.sample_scope not in stats_by_scope:
+            stats_by_scope[definition.sample_scope] = _sql_brand_day_stats(
+                db, scope, definition
+            )
+
+    out: dict[date, dict[str, MetricAggregate]] = {day: {} for day, _ in partitions}
+    for definition in definitions:
+        day_stats = stats_by_scope[definition.sample_scope]
         for day, _run_ids in partitions:
             quality = quality_by_day.get(day, _empty_quality())
             day_rows = _brand_aggregates_from_stats(
-                definition, cohort, quality, stats.get(day, {})
+                definition, cohort, quality, day_stats.get(day, {})
             )
             if len(metric_codes) == 1:
                 out[day].update(day_rows)
             else:
                 for brand_key, aggregate in day_rows.items():
-                    out[day][f"{code}:{brand_key}"] = aggregate
+                    out[day][f"{definition.metric_code}:{brand_key}"] = aggregate
     return out
 
 
@@ -779,29 +812,30 @@ def _sql_brand_stats(
 
     BrandState = aliased(ObservationAnalysisState)
     brand_key = _brand_key_expr()
-    mentioned = and_(
-        ObservationBrand.is_mentioned.is_(True),
-    )
+    mentioned = ObservationBrand.is_mentioned.is_(True)
     ranked = and_(mentioned, ObservationBrand.rank_no.is_not(None))
     top_n = and_(ranked, ObservationBrand.rank_no <= n) if n else literal(False)
-
-    # Rank score: sum(decay ** (rank_no - 1)) over mentioned ranked facts.
-    # Portable: compute in SQL via power when possible; SQLite/PG both support pow.
     score_expr = case(
-        (
-            ranked,
-            func.pow(float(decay), ObservationBrand.rank_no - 1),
-        ),
+        (ranked, func.pow(float(decay), ObservationBrand.rank_no - 1)),
         else_=0,
     )
 
-    sample_den_sq = (
-        select(func.count(Observation.id))
-        .where(*_scope_observation_filters(scope), sample_pred)
-        .scalar_subquery()
-    )
-    incomplete_sq = (
-        select(func.count(Observation.id))
+    den_row = db.execute(
+        select(
+            func.count(Observation.id).label("sample_den"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            or_(BrandState.id.is_(None), BrandState.status != "success"),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("incomplete_count"),
+        )
         .select_from(Observation)
         .outerjoin(
             BrandState,
@@ -811,13 +845,10 @@ def _sql_brand_stats(
                 BrandState.observation_brand_id.is_(None),
             ),
         )
-        .where(
-            *_scope_observation_filters(scope),
-            sample_pred,
-            or_(BrandState.id.is_(None), BrandState.status != "success"),
-        )
-        .scalar_subquery()
-    )
+        .where(*_scope_observation_filters(scope), sample_pred)
+    ).one()
+    sample_den = int(den_row.sample_den or 0)
+    incomplete = int(den_row.incomplete_count or 0) > 0
 
     stmt = (
         select(
@@ -825,29 +856,18 @@ def _sql_brand_stats(
             _count_distinct_case(mentioned, Observation.id).label("mention_obs"),
             _count_distinct_case(top_n, Observation.id).label("top_n_obs"),
             func.coalesce(
-                func.sum(
-                    case((ranked, ObservationBrand.rank_no), else_=0)
-                ),
+                func.sum(case((ranked, ObservationBrand.rank_no), else_=0)),
                 0,
             ).label("rank_sum"),
             _count_distinct_case(ranked, Observation.id).label("rank_count"),
             func.coalesce(func.sum(score_expr), 0).label("score_sum"),
-            func.coalesce(
-                func.sum(ObservationBrand.mention_count),
-                0,
-            ).label("text_occurrences"),
-            sample_den_sq.label("sample_den"),
-            incomplete_sq.label("incomplete_count"),
+            func.coalesce(func.sum(ObservationBrand.mention_count), 0).label(
+                "text_occurrences"
+            ),
         )
         .select_from(Observation)
-        .join(
-            ObservationBrand,
-            ObservationBrand.observation_id == Observation.id,
-        )
-        .join(
-            RunBrandScope,
-            RunBrandScope.id == ObservationBrand.run_brand_scope_id,
-        )
+        .join(ObservationBrand, ObservationBrand.observation_id == Observation.id)
+        .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
         .where(*_scope_observation_filters(scope), sample_pred)
         .group_by(brand_key)
     )
@@ -861,24 +881,13 @@ def _sql_brand_stats(
             rank_count=int(row.rank_count or 0),
             score_sum=Decimal(str(row.score_sum or 0)),
             text_occurrences=int(row.text_occurrences or 0),
-            sample_den=int(row.sample_den or 0),
-            incomplete=int(row.incomplete_count or 0) > 0,
+            sample_den=sample_den,
+            incomplete=incomplete,
         )
-    # When sample exists but no brand facts matched, still need sample_den /
-    # incomplete for zero cohort rows.
-    if not out:
-        den_row = db.execute(
-            select(sample_den_sq.label("sample_den"), incomplete_sq.label("incomplete_count"))
-        ).one()
-        # Return empty stats but callers use cohort keys; stamp via sentinel?
-        # Callers iterate cohort and default missing keys; inject sample_den via
-        # a private marker only if needed. For empty cohort, return {}.
-        if int(den_row.sample_den or 0) or int(den_row.incomplete_count or 0):
-            # Provide synthetic entry consumed only for sample_den/incomplete.
-            out["__sample__"] = _BrandStat(
-                sample_den=int(den_row.sample_den or 0),
-                incomplete=int(den_row.incomplete_count or 0) > 0,
-            )
+    if not out and (sample_den or incomplete):
+        out["__sample__"] = _BrandStat(
+            sample_den=sample_den, incomplete=incomplete
+        )
     return out
 
 
@@ -1192,8 +1201,44 @@ def _assert_sentiment_integrity(db: Session, scope: ObservationScope) -> None:
     TargetBrand = aliased(ObservationBrand)
     TargetScope = aliased(RunBrandScope)
 
-    missing_target = db.execute(
-        select(func.count(Observation.id))
+    row = db.execute(
+        select(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            and_(
+                                BrandState.status == "success",
+                                TargetBrand.id.is_(None),
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("missing_target"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            and_(
+                                BrandState.status == "success",
+                                TargetBrand.id.is_not(None),
+                                TargetBrand.is_mentioned.is_(True),
+                                TargetBrand.sentiment_label.is_not(None),
+                                TargetBrand.sentiment_label.notin_(
+                                    tuple(_VALID_SENTIMENT_LABELS)
+                                ),
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("bad_label"),
+        )
         .select_from(Observation)
         .join(
             BrandState,
@@ -1201,64 +1246,30 @@ def _assert_sentiment_integrity(db: Session, scope: ObservationScope) -> None:
                 BrandState.observation_id == Observation.id,
                 BrandState.analyzer_code == "brand",
                 BrandState.observation_brand_id.is_(None),
-                BrandState.status == "success",
+            ),
+        )
+        .outerjoin(
+            TargetScope,
+            and_(
+                TargetScope.run_id == Observation.run_id,
+                TargetScope.brand_role == "target",
             ),
         )
         .outerjoin(
             TargetBrand,
             and_(
                 TargetBrand.observation_id == Observation.id,
-                TargetBrand.run_brand_scope_id.in_(
-                    select(TargetScope.id).where(
-                        TargetScope.run_id == Observation.run_id,
-                        TargetScope.brand_role == "target",
-                    )
-                ),
+                TargetBrand.run_brand_scope_id == TargetScope.id,
             ),
         )
         .where(
             *_scope_observation_filters(scope),
             _sample_predicate("brand_directed_valid"),
-            TargetBrand.id.is_(None),
         )
-    ).scalar_one()
-    if int(missing_target or 0) > 0:
+    ).one()
+    if int(row.missing_target or 0) > 0:
         raise ValueError("successful brand analysis is missing target fact")
-
-    bad_label = db.execute(
-        select(func.count(Observation.id))
-        .select_from(Observation)
-        .join(
-            BrandState,
-            and_(
-                BrandState.observation_id == Observation.id,
-                BrandState.analyzer_code == "brand",
-                BrandState.observation_brand_id.is_(None),
-                BrandState.status == "success",
-            ),
-        )
-        .join(
-            TargetBrand,
-            and_(
-                TargetBrand.observation_id == Observation.id,
-                TargetBrand.is_mentioned.is_(True),
-            ),
-        )
-        .join(
-            TargetScope,
-            and_(
-                TargetScope.id == TargetBrand.run_brand_scope_id,
-                TargetScope.brand_role == "target",
-            ),
-        )
-        .where(
-            *_scope_observation_filters(scope),
-            _sample_predicate("brand_directed_valid"),
-            TargetBrand.sentiment_label.is_not(None),
-            TargetBrand.sentiment_label.notin_(tuple(_VALID_SENTIMENT_LABELS)),
-        )
-    ).scalar_one()
-    if int(bad_label or 0) > 0:
+    if int(row.bad_label or 0) > 0:
         raise ValueError("unsupported target sentiment label")
 
 
