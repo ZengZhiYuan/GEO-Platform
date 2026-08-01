@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from sqlalchemy import select
 
+from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
 from app.geo_monitoring.agents.llm import (
     AgentLLMFailure,
     AgentLLMRequest,
@@ -37,7 +40,40 @@ from app.geo_monitoring.models import (
     PromptSet,
     QueryTask,
 )
+from app.geo_monitoring.observation_models import (
+    CURRENT_FACT_SCHEMA_VERSION,
+    CURRENT_NORMALIZATION_VERSION,
+    Observation,
+    ObservationAnalysisState,
+    ObservationBrand,
+    ObservationSentimentPhrase,
+)
+from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
 from app.geo_monitoring.services.analysis import MetricSnapshot, run_analysis
+from tests.geo_monitoring.observation_factories import (
+    ensure_fact_tables,
+    init_segment_ids,
+)
+
+
+def make_phrases(polarities: tuple[str, ...]) -> list[SimpleNamespace]:
+    return [SimpleNamespace(sentiment=polarity) for polarity in polarities]
+
+
+@pytest.mark.parametrize(
+    ("polarities", "expected"),
+    [
+        (("positive",), "positive"),
+        (("negative",), "negative"),
+        (("positive", "neutral"), "positive"),
+        (("positive", "negative"), "mixed"),
+        (("neutral",), "neutral"),
+    ],
+)
+def test_derive_brand_sentiment_label(polarities, expected):
+    from app.geo_monitoring.services.brand_sentiment import derive_sentiment_label
+
+    assert derive_sentiment_label(make_phrases(polarities)) == expected
 
 
 def _risk_payload() -> dict[str, Any]:
@@ -1310,3 +1346,325 @@ def test_brand_sentiment_phrase_read_models_filters_to_current_target_brand(
     assert answers_resp.status_code == 200
     assert answers_resp.json()["data"]["items"] == []
     assert answers_resp.json()["data"]["total"] == 0
+
+
+def _seed_fact_sentiment_observation(db) -> dict[str, Any]:
+    """新 schema：同一 Observation 下目标/竞品均可提及，供品牌级情感事实测试。"""
+    ensure_fact_tables(db)
+    project = MonitorProject(project_name="品牌级情感事实", status="active")
+    db.add(project)
+    db.flush()
+
+    target = Brand(
+        project_id=project.id,
+        brand_name="杭州宋城",
+        brand_type="target",
+        status="active",
+    )
+    competitor = Brand(
+        project_id=project.id,
+        brand_name="竞品乐园",
+        brand_type="competitor",
+        status="active",
+    )
+    db.add_all([target, competitor])
+    db.flush()
+    db.add(
+        BrandAlias(
+            brand_id=target.id,
+            alias_name="宋城千古情",
+            match_mode="contains",
+            enabled=True,
+        )
+    )
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="sentiment-fact",
+        version_no="v1",
+        status="active",
+        prompt_count=1,
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="sf1",
+        prompt_text="文旅推荐",
+        contains_brand=False,
+        enabled=True,
+        sort_order=0,
+    )
+    db.add(prompt)
+    db.add(
+        AIPlatform(
+            platform_code="sent_fact",
+            platform_name="情感事实平台",
+            model_name="sent-model",
+            enabled=True,
+        )
+    )
+    db.flush()
+
+    run = MonitorRun(
+        run_no="RUN-SENT-FACT",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=["sent_fact"],
+        total_tasks=1,
+        expected_query_count=1,
+        status="analyzing",
+        collection_status="completed",
+        collection_source="official",
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=1,
+        fact_integrity_status="pending",
+    )
+    db.add(run)
+    db.flush()
+    scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+    scopes_by_brand = {
+        scope.configured_brand_id_snapshot: scope
+        for scope in scopes
+        if scope.configured_brand_id_snapshot is not None
+    }
+
+    text = "杭州宋城体验很好，竞品乐园服务很差。"
+    observation = Observation(
+        id=next_segment_id(),
+        project_id=project.id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="sent_fact",
+        status="success",
+        is_valid=True,
+        contains_brand=True,
+        raw_text=text,
+        normalized_text=text,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+    )
+    db.add(observation)
+    db.flush()
+
+    target_row = ObservationBrand(
+        id=next_segment_id(),
+        observation_id=observation.id,
+        run_brand_scope_id=scopes_by_brand[target.id].id,
+        is_mentioned=True,
+        mention_count=1,
+        first_position=0,
+        rank_no=1,
+        rank_source="local",
+        analysis_version=CURRENT_NORMALIZATION_VERSION,
+    )
+    competitor_row = ObservationBrand(
+        id=next_segment_id(),
+        observation_id=observation.id,
+        run_brand_scope_id=scopes_by_brand[competitor.id].id,
+        is_mentioned=True,
+        mention_count=1,
+        first_position=8,
+        rank_no=2,
+        rank_source="local",
+        analysis_version=CURRENT_NORMALIZATION_VERSION,
+    )
+    db.add_all([target_row, competitor_row])
+    db.flush()
+    db.commit()
+    return {
+        "run_id": run.id,
+        "observation_id": observation.id,
+        "target_brand_row_id": target_row.id,
+        "competitor_brand_row_id": competitor_row.id,
+        "target_brand_id": target.id,
+        "competitor_brand_id": competitor.id,
+        "scopes_by_brand": scopes_by_brand,
+        "project_id": project.id,
+        "prompt_id": prompt.id,
+    }
+
+
+def test_same_answer_target_positive_competitor_negative_are_separate(session_factory):
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(db)
+
+        from app.geo_monitoring.services.brand_sentiment import (
+            persist_observation_brand_sentiment_success,
+        )
+
+        with session_factory() as db:
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            competitor = db.get(ObservationBrand, seeded["competitor_brand_row_id"])
+            assert target is not None and competitor is not None
+
+            persist_observation_brand_sentiment_success(
+                db,
+                observation_id=seeded["observation_id"],
+                observation_brand=target,
+                phrase_payloads=[
+                    {
+                        "sentiment": "positive",
+                        "raw_phrase": "体验很好",
+                        "normalized_phrase": "体验很好",
+                        "evidence_text": "杭州宋城体验很好",
+                        "confidence": Decimal("0.91"),
+                    }
+                ],
+                model_provider="fake",
+                model_name="fake-agent-model",
+            )
+            persist_observation_brand_sentiment_success(
+                db,
+                observation_id=seeded["observation_id"],
+                observation_brand=competitor,
+                phrase_payloads=[
+                    {
+                        "sentiment": "negative",
+                        "raw_phrase": "服务很差",
+                        "normalized_phrase": "服务很差",
+                        "evidence_text": "竞品乐园服务很差",
+                        "confidence": Decimal("0.88"),
+                    }
+                ],
+                model_provider="fake",
+                model_name="fake-agent-model",
+            )
+            db.commit()
+
+        with session_factory() as db:
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            competitor = db.get(ObservationBrand, seeded["competitor_brand_row_id"])
+            assert target is not None and competitor is not None
+            assert target.sentiment_label == "positive"
+            assert competitor.sentiment_label == "negative"
+
+            phrases = list(
+                db.execute(
+                    select(ObservationSentimentPhrase).where(
+                        ObservationSentimentPhrase.observation_brand_id.in_(
+                            [
+                                seeded["target_brand_row_id"],
+                                seeded["competitor_brand_row_id"],
+                            ]
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(phrases) == 2
+            by_brand = {p.observation_brand_id: p.sentiment for p in phrases}
+            assert by_brand[seeded["target_brand_row_id"]] == "positive"
+            assert by_brand[seeded["competitor_brand_row_id"]] == "negative"
+    finally:
+        shutdown_id_generator()
+
+
+def test_failed_brand_sentiment_keeps_null_label(session_factory):
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(db)
+
+        from app.geo_monitoring.services.brand_sentiment import (
+            persist_observation_brand_sentiment_failure,
+        )
+
+        with session_factory() as db:
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            assert target is not None
+            persist_observation_brand_sentiment_failure(
+                db,
+                observation_id=seeded["observation_id"],
+                observation_brand=target,
+                error_code="provider_error",
+                error_message="sentiment extract failed",
+            )
+            db.commit()
+
+        with session_factory() as db:
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            assert target is not None
+            assert target.sentiment_label is None
+            state = db.execute(
+                select(ObservationAnalysisState).where(
+                    ObservationAnalysisState.observation_id == seeded["observation_id"],
+                    ObservationAnalysisState.observation_brand_id
+                    == seeded["target_brand_row_id"],
+                    ObservationAnalysisState.analyzer_code == "sentiment",
+                )
+            ).scalar_one()
+            assert state.status == "failed"
+            phrases = list(
+                db.execute(
+                    select(ObservationSentimentPhrase).where(
+                        ObservationSentimentPhrase.observation_brand_id
+                        == seeded["target_brand_row_id"]
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert phrases == []
+    finally:
+        shutdown_id_generator()
+
+
+def test_only_mentioned_brands_create_sentiment_targets(session_factory):
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(db)
+            # 追加一个未提及的零值品牌行（使用独立 observation 避免 unique 冲突）
+            scope = seeded["scopes_by_brand"][seeded["competitor_brand_id"]]
+            orphan_obs = Observation(
+                id=next_segment_id(),
+                project_id=seeded["project_id"],
+                run_id=seeded["run_id"],
+                prompt_id=seeded["prompt_id"],
+                platform_code="sent_fact_b",
+                status="success",
+                is_valid=True,
+                contains_brand=False,
+                raw_text="无关描述",
+                normalized_text="无关描述",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+            )
+            db.add(orphan_obs)
+            db.flush()
+            unmentioned = ObservationBrand(
+                id=next_segment_id(),
+                observation_id=orphan_obs.id,
+                run_brand_scope_id=scope.id,
+                is_mentioned=False,
+                mention_count=0,
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
+            )
+            db.add(unmentioned)
+            db.commit()
+            unmentioned_id = unmentioned.id
+            orphan_obs_id = orphan_obs.id
+
+        from app.geo_monitoring.services.brand_sentiment import (
+            list_sentiment_target_observation_brands,
+        )
+
+        with session_factory() as db:
+            targets = list_sentiment_target_observation_brands(
+                db, observation_id=seeded["observation_id"]
+            )
+            target_ids = {row.id for row in targets}
+            assert seeded["target_brand_row_id"] in target_ids
+            assert seeded["competitor_brand_row_id"] in target_ids
+
+            orphan_targets = list_sentiment_target_observation_brands(
+                db, observation_id=orphan_obs_id
+            )
+            assert orphan_targets == []
+            assert db.get(ObservationBrand, unmentioned_id).is_mentioned is False
+    finally:
+        shutdown_id_generator()

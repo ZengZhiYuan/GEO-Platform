@@ -16,6 +16,9 @@ from app.geo_monitoring.analysis.public_metrics import (
 
 T = TypeVar("T")
 
+# 品牌级情感汇总标签（ObservationBrand.sentiment_label；不可用时为 NULL）
+SentimentLabel = Literal["positive", "neutral", "negative", "mixed"]
+
 
 # 去除首尾空白并校验非空字符串。
 def _strip_required(value: str) -> str:

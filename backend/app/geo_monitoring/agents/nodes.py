@@ -54,6 +54,11 @@ from app.geo_monitoring.analysis.provider_rankings import (
 )
 from app.geo_monitoring.analysis.sources import normalize_domain
 from app.geo_monitoring.models import Answer, AnswerCitation, MonitorRun, QueryTask
+from app.geo_monitoring.observation_models import (
+    CURRENT_FACT_SCHEMA_VERSION,
+    CURRENT_NORMALIZATION_VERSION,
+)
+from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.services.analysis import (
     AgentExecution,
     MetricSnapshot,
@@ -70,6 +75,31 @@ from app.geo_monitoring.services.provider_brand_analysis import (
 
 AnalysisState = dict[str, Any]
 
+# PlatformInsight.content_json 不得携带确定性 KPI 键（亦禁止作为 Metric fallback）
+CANONICAL_KPI_KEYS = frozenset(
+    {
+        "mention_rate",
+        "top_n_rate",
+        "topn_rate",
+        "sov",
+        "share_of_voice",
+        "rank_score",
+        "average_rank",
+        "avg_rank",
+        "mention_count",
+        "rank_no",
+        "brand_mention_rate",
+        "brand_mention_count",
+        "brand_visibility",
+        "valid_answer_count",
+        "brand_first_count",
+        "brand_first_rate",
+        "data_completeness_rate",
+        "metrics",
+    }
+)
+PLATFORM_INSIGHT_CODE = "platform_summary"
+
 
 class LLMClientProtocol(Protocol):
     # LLM 结构化输出生成接口
@@ -77,6 +107,31 @@ class LLMClientProtocol(Protocol):
         self, request: AgentLLMRequest
     ) -> AgentLLMResult | AgentLLMFailure:
         ...
+
+
+def _is_fact_schema_run(run: MonitorRun) -> bool:
+    return run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION
+
+
+def _strip_canonical_kpi_keys(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _strip_canonical_kpi_keys(nested)
+            for key, nested in value.items()
+            if key not in CANONICAL_KPI_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_canonical_kpi_keys(item) for item in value]
+    return value
+
+
+def insight_payload_without_metrics(insights: dict[str, Any]) -> dict[str, Any]:
+    """只保留 LLM 洞察字段，剥离确定性 KPI。"""
+    payload = {
+        "risk": insights.get("risk"),
+        "insights": insights.get("insights"),
+    }
+    return _strip_canonical_kpi_keys(payload)
 
 
 # 返回当前数据表存储时间
@@ -299,6 +354,9 @@ def persist_deterministic_metrics(state: AnalysisState, *, db: Session) -> Analy
     summary_json 的 risk/insights）留空，待 LLM 节点完成后再由 persist_results
     补充并覆盖 status。这样即使 classify/generate_insights 抛异常或 worker
     中断，geo_platform_analysis 也已非空，dashboard 不会返回 analysis: null。
+
+    新 schema Run 不再写入 PlatformAnalysis（确定性快照改由 Metric Engine 承担）；
+    仍提前落库 SourceStat / PromptCompetitiveness / MetricSnapshot。
     """
     if state.get("analysis_status") == "skipped":
         return {}
@@ -306,19 +364,22 @@ def persist_deterministic_metrics(state: AnalysisState, *, db: Session) -> Analy
     run_id = state["run_id"]
     project_id = state["project_id"]
     prompt_set_version = state["prompt_set_version"]
+    run = db.execute(select(MonitorRun).where(MonitorRun.id == run_id)).scalar_one()
+    fact_schema = _is_fact_schema_run(run)
     for platform_code in state["platform_codes"]:
         metrics_dict = (state.get("platform_metrics") or {}).get(platform_code)
         if not metrics_dict:
             continue
         metrics = _deserialize_platform_metrics(metrics_dict)
-        _upsert_platform_analysis(
-            db,
-            run_id=run_id,
-            platform_code=platform_code,
-            metrics=metrics,
-            insights={},
-            status="running",
-        )
+        if not fact_schema:
+            _upsert_platform_analysis(
+                db,
+                run_id=run_id,
+                platform_code=platform_code,
+                metrics=metrics,
+                insights={},
+                status="running",
+            )
         _upsert_source_stats(db, run_id=run_id, metrics=metrics)
         _upsert_prompt_competitiveness(db, run_id=run_id, metrics=metrics)
         _upsert_metric_snapshots(
@@ -514,13 +575,32 @@ def extract_brand_sentiment(
     """对 Prompt 命中目标品牌/别名的回答提取情绪短语。
 
     失败只写 extraction=failed，不写入 platform_failures，不改变主 run 状态。
+    新 schema Run 写入 ObservationBrand 级情感事实；legacy 仍写旧 extraction 表。
     """
     if state.get("analysis_status") == "skipped":
         return {}
 
     from app.geo_monitoring.services.brand_sentiment import (
         extract_brand_sentiment_for_run,
+        extract_observation_brand_sentiments_for_run,
     )
+
+    run = db.execute(
+        select(MonitorRun).where(MonitorRun.id == state["run_id"])
+    ).scalar_one()
+    if _is_fact_schema_run(run):
+        summary = asyncio.run(
+            extract_observation_brand_sentiments_for_run(
+                db,
+                run_id=state["run_id"],
+                llm_client=llm_client,
+                brand_names=state.get("brand_names") or {},
+                target_brand_id=state.get("target_brand_id"),
+                target_aliases=tuple(state.get("target_aliases") or ()),
+                competitor_brand_ids=tuple(state.get("competitor_brand_ids") or ()),
+            )
+        )
+        return {"brand_sentiment_summary": summary}
 
     valid_answers = [
         item
@@ -585,6 +665,8 @@ def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
     platform_failures = state.get("platform_failures") or {}
     completed_platforms = 0
     partial_platforms = 0
+    fact_schema = _is_fact_schema_run(run)
+    insight_version = run.normalization_version or CURRENT_NORMALIZATION_VERSION
 
     for platform_code in state["platform_codes"]:
         metrics_dict = (state.get("platform_metrics") or {}).get(platform_code)
@@ -600,14 +682,28 @@ def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
             completed_platforms += 1
 
         insights = (state.get("platform_insights") or {}).get(platform_code) or {}
-        _upsert_platform_analysis(
-            db,
-            run_id=run_id,
-            platform_code=platform_code,
-            metrics=metrics,
-            insights=insights,
-            status=status,
-        )
+        if fact_schema:
+            insight_status = "success" if not failures else "failed"
+            observation_repo.upsert_platform_insight(
+                db,
+                run_id=run_id,
+                platform_code=platform_code,
+                insight_code=PLATFORM_INSIGHT_CODE,
+                analysis_version=insight_version,
+                status=insight_status,
+                content_json=insight_payload_without_metrics(insights),
+                error_code="llm_partial_failure" if failures else None,
+                error_message=",".join(failures) if failures else None,
+            )
+        else:
+            _upsert_platform_analysis(
+                db,
+                run_id=run_id,
+                platform_code=platform_code,
+                metrics=metrics,
+                insights=insights,
+                status=status,
+            )
         _upsert_source_stats(db, run_id=run_id, metrics=metrics)
         _upsert_prompt_competitiveness(db, run_id=run_id, metrics=metrics)
         _upsert_metric_snapshots(

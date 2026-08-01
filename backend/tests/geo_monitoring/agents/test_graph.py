@@ -963,3 +963,123 @@ def test_molizhishu_comprehensive_rank_reanalysis_soft_deletes_stale_scope_witho
         ).scalars().all()
         assert len(deepseek_rows) == 1
         assert deepseek_rows[0].is_deleted is True
+
+
+CANONICAL_KPI_KEYS = {
+    "mention_rate",
+    "top_n_rate",
+    "topn_rate",
+    "sov",
+    "share_of_voice",
+    "rank_score",
+    "average_rank",
+    "avg_rank",
+    "mention_count",
+    "rank_no",
+    "brand_mention_rate",
+    "brand_mention_count",
+    "brand_visibility",
+    "valid_answer_count",
+}
+
+
+def _collect_keys(value: Any) -> set[str]:
+    keys: set[str] = set()
+    if isinstance(value, dict):
+        keys.update(value.keys())
+        for nested in value.values():
+            keys.update(_collect_keys(nested))
+    elif isinstance(value, list):
+        for item in value:
+            keys.update(_collect_keys(item))
+    return keys
+
+
+def _seed_fact_schema_insight_run(db) -> dict[str, Any]:
+    """新 schema Run：保留 Answer 供分析图跑通，同时具备 Observation 事实。"""
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables
+
+    ensure_fact_tables(db)
+    seeded = _seed_run(db, platforms=("qwen",))
+    run = db.get(MonitorRun, seeded["run_id"])
+    assert run is not None
+    run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
+    run.normalization_version = CURRENT_NORMALIZATION_VERSION
+    run.metric_version = 1
+    run.fact_integrity_status = "pending"
+    run.collection_source = "official"
+
+    answer = db.execute(
+        select(Answer)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .where(QueryTask.run_id == run.id, QueryTask.platform_code == "qwen")
+    ).scalar_one()
+    observation = Observation(
+        id=next_segment_id(),
+        project_id=run.project_id,
+        run_id=run.id,
+        prompt_id=answer.prompt_id,
+        platform_code="qwen",
+        status="success",
+        is_valid=True,
+        contains_brand=True,
+        raw_text=answer.normalized_text,
+        normalized_text=answer.normalized_text,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+    )
+    db.add(observation)
+    db.commit()
+    return seeded
+
+
+def test_platform_insight_payload_excludes_canonical_kpi_keys(session_factory):
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.observation_models import PlatformInsight
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = FakeLLMClient()
+        with session_factory() as db:
+            seeded = _seed_fact_schema_insight_run(db)
+
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+        assert result["analysis_status"] == "completed"
+
+        with session_factory() as db:
+            insights = list(
+                db.execute(
+                    select(PlatformInsight).where(
+                        PlatformInsight.run_id == seeded["run_id"]
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(insights) == 1
+            row = insights[0]
+            assert row.insight_code == "platform_summary"
+            assert row.status == "success"
+            assert row.content_json is not None
+            overlap = _collect_keys(row.content_json) & CANONICAL_KPI_KEYS
+            assert not overlap
+
+            platform_rows = list(
+                db.execute(
+                    select(PlatformAnalysis).where(
+                        PlatformAnalysis.run_id == seeded["run_id"]
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert platform_rows == []
+    finally:
+        shutdown_id_generator()

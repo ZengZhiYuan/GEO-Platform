@@ -16,7 +16,10 @@ from app.geo_monitoring.observation_models import (
     CollectionAttempt,
     Observation,
     ObservationAnalysisState,
+    ObservationBrand,
     ObservationCitation,
+    ObservationSentimentPhrase,
+    PlatformInsight,
 )
 from app.geo_monitoring.services.prompts import PromptBrandMatch
 
@@ -224,5 +227,83 @@ def set_observation_analysis_state(
             existing.started_at = now
         if status in {"success", "failed", "skipped"}:
             existing.finished_at = now
+    db.flush()
+    return existing
+
+
+def list_observation_brands(
+    db: Session, observation_id: int
+) -> list[ObservationBrand]:
+    return list(
+        db.execute(
+            select(ObservationBrand)
+            .where(ObservationBrand.observation_id == observation_id)
+            .order_by(ObservationBrand.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+
+def replace_sentiment_phrases_for_brand(
+    db: Session,
+    observation_brand_id: int,
+    rows: Sequence[ObservationSentimentPhrase],
+) -> None:
+    """按 ObservationBrand 整体替换情感评价词（短事务内幂等重建）。"""
+    db.execute(
+        delete(ObservationSentimentPhrase).where(
+            ObservationSentimentPhrase.observation_brand_id == observation_brand_id
+        )
+    )
+    if rows:
+        db.add_all(list(rows))
+    db.flush()
+
+
+def upsert_platform_insight(
+    db: Session,
+    *,
+    run_id: int,
+    platform_code: str,
+    insight_code: str,
+    analysis_version: int,
+    status: str,
+    content_json: dict[str, Any] | None,
+    model_provider: str | None = None,
+    model_name: str | None = None,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> PlatformInsight:
+    existing = db.execute(
+        select(PlatformInsight).where(
+            PlatformInsight.run_id == run_id,
+            PlatformInsight.platform_code == platform_code,
+            PlatformInsight.insight_code == insight_code,
+            PlatformInsight.analysis_version == analysis_version,
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        existing = PlatformInsight(
+            id=next_segment_id(),
+            run_id=run_id,
+            platform_code=platform_code,
+            insight_code=insight_code,
+            analysis_version=analysis_version,
+            status=status,
+            content_json=content_json,
+            model_provider=model_provider,
+            model_name=model_name,
+            error_code=error_code,
+            error_message=error_message,
+        )
+        db.add(existing)
+    else:
+        existing.status = status
+        existing.content_json = content_json
+        existing.model_provider = model_provider
+        existing.model_name = model_name
+        existing.error_code = error_code
+        existing.error_message = error_message
     db.flush()
     return existing
