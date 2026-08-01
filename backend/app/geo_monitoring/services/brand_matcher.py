@@ -12,6 +12,8 @@ from app.geo_monitoring.models import Brand, BrandAlias
 _MAX_PROVIDER_TEXT_LENGTH = 2000
 _MAX_PROVIDER_RANKINGS = 20
 _SAFE_PROVIDER_RANKING_KEYS = frozenset({"brand", "name", "rank", "position"})
+_ASCII_WORD_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,9 @@ class BrandTextMatch:
     spans: tuple[tuple[int, int], ...]
     # 同品牌重叠区间去重结果，用于 mention_count
     deduped_spans: tuple[tuple[int, int], ...]
+    hit_raw_term: str | None = None
+    hit_normalized_term: str | None = None
+    hit_match_type: str | None = None
 
 
 def normalize_answer_text(text: str) -> str:
@@ -82,17 +87,23 @@ def match_brand_text(
 
     matched_terms: list[str] = []
     spans: list[tuple[int, int]] = []
+    first_hit: _MatchPattern | None = None
     for pattern in patterns:
         found = _find_matches(normalized, lowered, pattern)
         if found:
             matched_terms.append(pattern.term)
             spans.extend(found)
+            if first_hit is None:
+                first_hit = pattern
     deduped_spans = _dedup_overlapping_spans(spans)
     return BrandTextMatch(
         matched=bool(deduped_spans),
         matched_terms=tuple(matched_terms),
         spans=tuple(spans),
         deduped_spans=tuple(deduped_spans),
+        hit_raw_term=first_hit.raw_term if first_hit else None,
+        hit_normalized_term=first_hit.term if first_hit else None,
+        hit_match_type=first_hit.match_type if first_hit else None,
     )
 
 
@@ -202,8 +213,10 @@ def merge_brand_context_with_provider(
 @dataclass(frozen=True)
 class _MatchPattern:
     term: str
+    raw_term: str
     match_mode: str
     context_keywords: tuple[str, ...]
+    match_type: str
 
 
 # 公共内核用：标准名固定 contains，别名沿用各自 match_mode 与 context_keywords；
@@ -215,22 +228,34 @@ def _patterns_from_name_and_aliases(
     patterns = [
         _MatchPattern(
             term=normalize_brand_match_text(canonical_name),
+            raw_term=canonical_name,
             match_mode="contains",
             context_keywords=(),
+            match_type="canonical_name",
         )
     ]
     for alias in aliases:
         patterns.append(
             _MatchPattern(
                 term=normalize_brand_match_text(alias.alias_name),
+                raw_term=alias.alias_name,
                 match_mode=alias.match_mode,
                 context_keywords=tuple(
                     normalize_brand_match_text(kw)
                     for kw in (alias.context_keywords or ())
                 ),
+                match_type="alias",
             )
         )
     return patterns
+
+
+def _is_ascii_word_term(term: str) -> bool:
+    return bool(term) and bool(_ASCII_WORD_RE.fullmatch(term))
+
+
+def _is_single_cjk_char(term: str) -> bool:
+    return len(term) == 1 and bool(_CJK_CHAR_RE.fullmatch(term))
 
 
 # 按 match_mode 在文本中查找匹配区间 [start, end)
@@ -241,6 +266,9 @@ def _find_matches(
 ) -> list[tuple[int, int]]:
     term = pattern.term.strip()
     if not term:
+        return []
+    # 单字中文别名过短，禁止无边界子串误判
+    if pattern.match_type == "alias" and _is_single_cjk_char(term):
         return []
     term_lower = term.lower()
     if pattern.match_mode == "exact":
@@ -255,6 +283,13 @@ def _find_matches(
             keyword.lower() in lowered for keyword in pattern.context_keywords
         ):
             return []
+    # 拉丁 contains：ASCII 词边界，避免 AI ⊂ SAID
+    if pattern.match_mode in {"contains", "context"} and _is_ascii_word_term(term_lower):
+        regex = re.compile(
+            rf"(?<![A-Za-z0-9_]){re.escape(term_lower)}(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
+        return [(match.start(), match.end()) for match in regex.finditer(normalized)]
     # contains / context 命中后均按子串出现位置枚举区间
     length = len(term_lower)
     return [(start, start + length) for start in _find_substring_positions(lowered, term_lower)]

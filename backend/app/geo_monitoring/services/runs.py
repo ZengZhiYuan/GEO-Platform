@@ -429,11 +429,26 @@ def _resolve_run_provider_screenshot(
 
 # 创建监测运行、扇出 QueryTask 并启动采集
 def create_run(db: Session, payload: RunCreate) -> MonitorRun:
+    from app.core.config import get_settings
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+    )
+    from app.geo_monitoring.repositories import brand_facts as brand_fact_repo
+    from app.geo_monitoring.repositories import observations as observation_repo
+    from app.geo_monitoring.services.platforms import load_molizhishu_platform_mappings
+    from app.geo_monitoring.services.prompts import (
+        freeze_prompt_target_brand_match,
+        load_prompt_contains_brand_match_context,
+    )
+
+    # 开关只在创建事务起点读取一次，禁止创建后按当前配置重判路径
+    fact_write_enabled = bool(get_settings().GEO_FACT_WRITE_ENABLED)
+
     project, prompt_set, prompts, platforms, resolved_platform_codes = prepare_run_create(
         db, payload
     )
-    from app.geo_monitoring.services.platforms import load_molizhishu_platform_mappings
-
     molizhishu_mappings = load_molizhishu_platform_mappings(db)
     provider_mode_by_platform = _resolve_run_provider_modes(
         project, payload, resolved_platform_codes, molizhishu_mappings
@@ -460,40 +475,72 @@ def create_run(db: Session, payload: RunCreate) -> MonitorRun:
         expected_query_count=task_count,
         total_tasks=task_count,
     )
+    if fact_write_enabled:
+        run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
+        run.normalization_version = CURRENT_NORMALIZATION_VERSION
+        run.metric_version = CURRENT_METRIC_VERSION
+        run.fact_integrity_status = "pending"
     stamp_tenant_fields(run)
     try:
         run_repo.add_run(db, run)
         db.flush()
-        # 按提示词 × 平台组合生成查询子任务
-        run_repo.build_query_tasks(
-            db,
-            run,
-            prompts,
-            platforms,
-            max_attempts=_collection_max_attempts(),
-        )
-        from app.geo_monitoring.services import collection as collection_service
-        from app.geo_monitoring.services.provider_batches import (
-            create_provider_batches_for_run,
-            provider_batch_enabled,
-        )
-
-        if provider_batch_enabled(
-            run.collection_source,
-            runtime_settings=collection_service.get_runtime().settings,
-        ):
-            create_provider_batches_for_run(
+        if fact_write_enabled:
+            brand_fact_repo.freeze_run_brand_scope(db, run)
+            target, aliases = load_prompt_contains_brand_match_context(
+                db, project_id=run.project_id
+            )
+            matches = {
+                prompt.id: freeze_prompt_target_brand_match(
+                    prompt.prompt_text,
+                    manual_contains_brand=bool(prompt.contains_brand),
+                    canonical_name=target.brand_name if target else None,
+                    aliases=aliases,
+                    normalization_version=run.normalization_version
+                    or CURRENT_NORMALIZATION_VERSION,
+                )
+                for prompt in prompts
+            }
+            observation_repo.create_observation_matrix(
                 db,
                 run,
-                runtime_settings=collection_service.get_runtime().settings,
+                prompts,
+                platforms,
+                matches,
             )
-        db.commit()
+            db.commit()
+        else:
+            # 按提示词 × 平台组合生成查询子任务
+            run_repo.build_query_tasks(
+                db,
+                run,
+                prompts,
+                platforms,
+                max_attempts=_collection_max_attempts(),
+            )
+            from app.geo_monitoring.services import collection as collection_service
+            from app.geo_monitoring.services.provider_batches import (
+                create_provider_batches_for_run,
+                provider_batch_enabled,
+            )
+
+            if provider_batch_enabled(
+                run.collection_source,
+                runtime_settings=collection_service.get_runtime().settings,
+            ):
+                create_provider_batches_for_run(
+                    db,
+                    run,
+                    runtime_settings=collection_service.get_runtime().settings,
+                )
+            db.commit()
     except Exception:
         db.rollback()
         raise
     db.refresh(run)
-    _start_collection(db, run.id)
-    db.refresh(run)
+    if not fact_write_enabled:
+        # 新 schema Observation 入队由 Task 5 独立 actor 负责
+        _start_collection(db, run.id)
+        db.refresh(run)
     return run
 
 

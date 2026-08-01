@@ -1,5 +1,7 @@
 from decimal import Decimal
+from pathlib import Path
 
+import importlib.util
 import pytest
 from sqlalchemy import func, select
 
@@ -17,6 +19,30 @@ from app.geo_monitoring.schemas import RunCreate
 from app.geo_monitoring.services import collection as collection_service
 from app.geo_monitoring.services import runs as run_service
 from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS, OFFICIAL_PLATFORMS
+
+
+def _observation_factories():
+    path = Path(__file__).resolve().parent / "observation_factories.py"
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_observation_factories", path
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+_of = _observation_factories()
+
+
+@pytest.fixture
+def fact_write_enabled(monkeypatch):
+    return _of.build_fact_write_enabled(monkeypatch)
+
+
+@pytest.fixture
+def run_payload(db, session_factory, monkeypatch):
+    yield from _of.build_run_payload_fixture(db, session_factory, monkeypatch)
 
 
 def _disabled_except(*enabled_codes: str) -> set[str]:
@@ -990,3 +1016,105 @@ def test_create_molizhishu_run_explicit_provider_screenshot_overrides_project(
         },
     ).json()["data"]
     assert run["provider_screenshot"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Task 4：GEO_FACT_WRITE_ENABLED 时冻结版本 + Observation 矩阵
+# ---------------------------------------------------------------------------
+
+
+def test_new_schema_run_freezes_version_and_observation_matrix(
+    db, run_payload, fact_write_enabled
+):
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+    from app.geo_monitoring.repositories.observations import list_observations
+    from app.geo_monitoring.services.runs import create_run
+
+    fact_write_enabled(True)
+    run = create_run(db, run_payload)
+    rows = list_observations(db, run.id)
+    assert run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION
+    assert run.fact_integrity_status == "pending"
+    assert run.normalization_version is not None
+    assert run.metric_version is not None
+    assert run.brand_scope_version
+    assert len(rows) == 30 * 8
+    assert len({row.id for row in rows}) == len(rows)
+    assert all(100_000_000_000 <= row.id <= 999_999_999_999 for row in rows)
+
+
+def test_legacy_run_keeps_old_task_path(db, run_payload, fact_write_enabled):
+    from sqlalchemy import func, select
+
+    from app.geo_monitoring.models import QueryTask
+    from app.geo_monitoring.repositories.observations import list_observations
+    from app.geo_monitoring.services.runs import create_run
+
+    fact_write_enabled(False)
+    run = create_run(db, run_payload)
+    assert run.fact_schema_version is None
+    assert run.fact_integrity_status is None
+    assert run.normalization_version is None
+    assert run.brand_scope_version is None
+    assert list_observations(db, run.id) == []
+    task_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(QueryTask)
+            .where(QueryTask.run_id == run.id, QueryTask.is_deleted.is_(False))
+        )
+        or 0
+    )
+    assert task_count == 30 * 8
+
+
+def test_new_schema_run_freezes_brand_scope_idempotently(
+    db, run_payload, fact_write_enabled, session_factory
+):
+    from sqlalchemy import func, select
+
+    from app.geo_monitoring.observation_models import RunBrandScope
+    from app.geo_monitoring.repositories.brand_facts import (
+        freeze_run_brand_scope,
+        list_run_brand_scopes,
+    )
+    from app.geo_monitoring.repositories.observations import (
+        create_observation_matrix,
+        list_observations,
+    )
+    from app.geo_monitoring.services.runs import create_run
+
+    fact_write_enabled(True)
+    run = create_run(db, run_payload)
+    scopes = list_run_brand_scopes(db, run.id)
+    assert len(scopes) >= 2
+    roles = {scope.brand_role for scope in scopes}
+    assert "target" in roles
+    assert "competitor" in roles
+
+    # 重复初始化不得增加 Observation / RunBrandScope
+    before_obs = len(list_observations(db, run.id))
+    before_scopes = db.scalar(
+        select(func.count())
+        .select_from(RunBrandScope)
+        .where(RunBrandScope.run_id == run.id)
+    )
+    freeze_run_brand_scope(db, run)
+    # 幂等：再调 create_observation_matrix 应因唯一约束不增加行（或空操作）
+    existing = list_observations(db, run.id)
+    create_observation_matrix(
+        db,
+        run,
+        prompts=[],
+        platforms=[],
+        matches={},
+    )
+    db.flush()
+    after_obs = len(list_observations(db, run.id))
+    after_scopes = db.scalar(
+        select(func.count())
+        .select_from(RunBrandScope)
+        .where(RunBrandScope.run_id == run.id)
+    )
+    assert after_obs == before_obs == len(existing)
+    assert after_scopes == before_scopes

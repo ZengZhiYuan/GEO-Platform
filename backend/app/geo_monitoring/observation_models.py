@@ -35,6 +35,13 @@ FACT_ID_COL_RANGE_NULLABLE = (
     "({col} IS NULL OR {col} BETWEEN 100000000000 AND 999999999999)"
 )
 
+# Expand 阶段当前事实 / 归一化 / 指标版本（Run 创建时冻结）
+CURRENT_FACT_SCHEMA_VERSION = 1
+CURRENT_NORMALIZATION_VERSION = 1
+CURRENT_METRIC_VERSION = 1
+MIN_FACT_ID = 100_000_000_000
+MAX_FACT_ID = 999_999_999_999
+
 
 class Observation(SegmentIdBaseModel):
     """Run × Prompt × Platform 回答事实。"""

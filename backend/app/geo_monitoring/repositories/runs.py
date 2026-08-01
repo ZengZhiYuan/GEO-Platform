@@ -123,3 +123,15 @@ def list_query_tasks(
 # 统计监测运行总数量
 def count_runs(db: Session) -> int:
     return db.scalar(select(func.count()).select_from(MonitorRun)) or 0
+
+
+# 统计运行下未删除的 QueryTask 数量（旧 schema 路径）
+def count_query_tasks(db: Session, run_id: int) -> int:
+    return (
+        db.scalar(
+            select(func.count())
+            .select_from(QueryTask)
+            .where(QueryTask.run_id == run_id, QueryTask.is_deleted.is_(False))
+        )
+        or 0
+    )

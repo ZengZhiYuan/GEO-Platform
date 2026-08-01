@@ -1,4 +1,4 @@
-"""采集域契约测试。"""
+﻿"""采集域契约测试。"""
 
 from __future__ import annotations
 
@@ -1146,3 +1146,42 @@ def test_build_brand_mentions_uses_best_rank_for_same_brand_aliases():
         if item.brand_id == 11
     )
     assert target.effective_rank == 1
+
+# ---------------------------------------------------------------------------
+# Task 4：FactTaskMessage 契约 + 旧 collect_query_task 签名保留
+# ---------------------------------------------------------------------------
+
+
+def test_fact_task_message_actor_args_and_rejects_invalid():
+    import inspect
+
+    import pytest
+
+    from app.geo_monitoring.collection_messages import FactTaskMessage
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+    from app.worker.actors.collection import collect_query_task
+
+    msg = FactTaskMessage(
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        entity_id=120000000001,
+    )
+    assert msg.actor_args() == (120000000001, CURRENT_FACT_SCHEMA_VERSION)
+
+    with pytest.raises(ValueError):
+        FactTaskMessage(fact_schema_version=0, entity_id=120000000001)
+    with pytest.raises(ValueError):
+        FactTaskMessage(
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION + 1,
+            entity_id=120000000001,
+        )
+    with pytest.raises(ValueError):
+        FactTaskMessage(
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            entity_id=12345,
+        )
+
+    # 旧 actor 名称与单整数参数不得改签
+    fn = getattr(collect_query_task, "fn", collect_query_task)
+    assert fn.__name__ == "collect_query_task"
+    params = list(inspect.signature(fn).parameters)
+    assert params == ["task_id"]
