@@ -61,7 +61,7 @@ from app.geo_monitoring.observation_models import (  # noqa: E402
 )
 from app.geo_monitoring.repositories import brand_facts as brand_facts_repo  # noqa: E402
 from app.geo_monitoring.services.brand_ranking_engine import (  # noqa: E402
-    build_competitor_ranking_and_brand_metrics,
+    build_comprehensive_ranking,
 )
 from app.geo_monitoring.services.metric_engine import (  # noqa: E402
     aggregate_brand_metrics,
@@ -722,13 +722,8 @@ def _run_competitor(db: Session, project_id: int, start_at: datetime, end_at: da
             end_at=end_at,
         ),
     )
-    # Shared organic CTE for ranking histograms + mention/SOV (one year scan).
-    build_competitor_ranking_and_brand_metrics(
-        db,
-        scope,
-        ranking_scope="configured",
-        brand_metric_codes=("mention_rate", "share_of_voice"),
-    )
+    build_comprehensive_ranking(db, scope, ranking_scope="configured")
+    aggregate_brand_metrics(db, scope, ("mention_rate", "share_of_voice"), ())
 
 
 def _run_source(db: Session, project_id: int, start_at: datetime, end_at: datetime) -> None:

@@ -13,17 +13,13 @@ from decimal import Decimal
 from typing import Literal, cast
 
 from sqlalchemy import (
-    Boolean,
-    Integer,
     String,
     and_,
     case,
     func,
     literal,
-    null,
     or_,
     select,
-    union_all,
 )
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql import ColumnElement
@@ -40,10 +36,6 @@ from app.geo_monitoring.observation_models import (
     RunBrandScope,
 )
 from app.geo_monitoring.services.observation_scope import ObservationScope
-
-_SENTIMENT_EXECUTORS = frozenset(
-    {"sentiment_outcome_rate", "sentiment_presence_rate"}
-)
 
 SentimentOutcome = Literal[
     "positive",
@@ -113,29 +105,15 @@ def aggregate_metrics(
     group_by: Sequence[str],
 ) -> MetricAggregate | list[MetricAggregate]:
     group_fields = tuple(group_by)
-    definitions = [_require_definition(code) for code in metric_codes]
-
-    # Sentiment-only workloads: one Observation scan folds quality + outcomes
-    # (Gate C sentiment groups by platform_code).
-    if metric_codes and all(d.executor_code in _SENTIMENT_EXECUTORS for d in definitions):
-        quality_by_group, sentiment_rows = _sql_sentiment_and_quality(
-            db, scope, metric_codes, group_fields
-        )
-        results: list[MetricAggregate] = []
-        for code in metric_codes:
-            results.extend(sentiment_rows.get(code, []))
-        if len(metric_codes) == 1 and not group_by:
-            return results[0]
-        return results
-
     quality_by_group = _sql_quality_by_group(db, scope, group_fields)
     overall_quality = quality_by_group.get((), _empty_quality())
 
-    results = []
+    results: list[MetricAggregate] = []
     sentiment_codes = [
         code
         for code in metric_codes
-        if _require_definition(code).executor_code in _SENTIMENT_EXECUTORS
+        if _require_definition(code).executor_code
+        in {"sentiment_outcome_rate", "sentiment_presence_rate"}
     ]
     citation_codes = [
         code
@@ -157,7 +135,10 @@ def aggregate_metrics(
 
     for code in metric_codes:
         definition = _require_definition(code)
-        if definition.executor_code in _SENTIMENT_EXECUTORS:
+        if definition.executor_code in {
+            "sentiment_outcome_rate",
+            "sentiment_presence_rate",
+        }:
             results.extend(sentiment_rows.get(code, []))
             continue
         if definition.executor_code == "citation_rate":
@@ -1230,261 +1211,6 @@ def _sentiment_outcome_sql_expr(
     )
 
 
-_SENTIMENT_OUTCOME_LABELS = (
-    "positive",
-    "neutral",
-    "negative",
-    "mixed",
-    "not_mentioned",
-    "unavailable",
-    "__integrity_missing_target__",
-    "__integrity_bad_label__",
-)
-
-
-def _sql_sentiment_and_quality(
-    db: Session,
-    scope: ObservationScope,
-    metric_codes: Sequence[str],
-    group_by: tuple[str, ...],
-) -> tuple[dict[tuple[object, ...], MetricQuality], dict[str, list[MetricAggregate]]]:
-    """One Observation scan: quality counters + directed sentiment outcomes."""
-    if not scope.eligible.run_ids:
-        quality = {(): _empty_quality()} if not group_by else {}
-        empty = {
-            code: [
-                MetricAggregate(
-                    metric_code=_require_definition(code).metric_code,
-                    metric_version=_require_definition(code).metric_version,
-                    group_key=(),
-                    numerator=Decimal(0),
-                    denominator=None,
-                    metric_value=None,
-                    data_status="unavailable",
-                    quality=_empty_quality(),
-                )
-            ]
-            for code in metric_codes
-        }
-        return quality, empty
-
-    BrandState = aliased(ObservationAnalysisState)
-    SentimentState = aliased(ObservationAnalysisState)
-    TargetBrand = aliased(ObservationBrand)
-    TargetScope = aliased(RunBrandScope)
-    group_cols = _group_columns(group_by)
-    directed_pred = _sample_predicate("brand_directed_valid")
-    outcome_expr = _sentiment_outcome_sql_expr(
-        brand_state=BrandState,
-        target_brand=TargetBrand,
-        sentiment_state=SentimentState,
-    )
-    gated_outcome = case((directed_pred, outcome_expr), else_=null())
-    brand_success = and_(
-        Observation.status == "success",
-        Observation.is_valid.is_(True),
-        BrandState.status == "success",
-    )
-
-    outcome_cols = [
-        _count_distinct_case(gated_outcome == label, Observation.id).label(
-            f"out_{label}"
-        )
-        for label in _SENTIMENT_OUTCOME_LABELS
-    ]
-
-    stmt = (
-        select(
-            *group_cols,
-            func.count(Observation.id).label("expected"),
-            func.coalesce(
-                func.sum(case((Observation.status == "success", 1), else_=0)), 0
-            ).label("collected"),
-            func.coalesce(
-                func.sum(
-                    case(
-                        (
-                            and_(
-                                Observation.status == "success",
-                                Observation.is_valid.is_(True),
-                            ),
-                            1,
-                        ),
-                        else_=0,
-                    )
-                ),
-                0,
-            ).label("valid"),
-            func.coalesce(
-                func.sum(
-                    case(
-                        (
-                            and_(
-                                Observation.status == "success",
-                                Observation.is_valid.is_(True),
-                                Observation.contains_brand.is_(False),
-                            ),
-                            1,
-                        ),
-                        else_=0,
-                    )
-                ),
-                0,
-            ).label("organic"),
-            func.coalesce(
-                func.sum(
-                    case(
-                        (
-                            and_(
-                                Observation.status == "success",
-                                Observation.is_valid.is_(True),
-                                Observation.contains_brand.is_(True),
-                            ),
-                            1,
-                        ),
-                        else_=0,
-                    )
-                ),
-                0,
-            ).label("directed"),
-            func.coalesce(func.sum(case((brand_success, 1), else_=0)), 0).label(
-                "brand_success"
-            ),
-            *outcome_cols,
-        )
-        .select_from(Observation)
-        .outerjoin(
-            BrandState,
-            and_(
-                BrandState.observation_id == Observation.id,
-                BrandState.analyzer_code == "brand",
-                BrandState.observation_brand_id.is_(None),
-            ),
-        )
-        .outerjoin(
-            TargetScope,
-            and_(
-                TargetScope.run_id == Observation.run_id,
-                TargetScope.brand_role == "target",
-            ),
-        )
-        .outerjoin(
-            TargetBrand,
-            and_(
-                TargetBrand.observation_id == Observation.id,
-                TargetBrand.run_brand_scope_id == TargetScope.id,
-            ),
-        )
-        .outerjoin(
-            SentimentState,
-            and_(
-                SentimentState.observation_id == Observation.id,
-                SentimentState.analyzer_code == "sentiment",
-                SentimentState.observation_brand_id == TargetBrand.id,
-            ),
-        )
-        .where(*_scope_observation_filters(scope))
-    )
-    if group_cols:
-        stmt = stmt.group_by(*group_cols)
-
-    quality_by_group: dict[tuple[object, ...], MetricQuality] = {}
-    counts: dict[tuple[object, ...], dict[str, int]] = {}
-    for row in db.execute(stmt).all():
-        n = len(group_cols)
-        group_key = tuple(row[i] for i in range(n))
-        quality_by_group[group_key] = _quality_from_counts(
-            expected=int(row.expected or 0),
-            collected=int(row.collected or 0),
-            valid=int(row.valid or 0),
-            organic=int(row.organic or 0),
-            directed=int(row.directed or 0),
-            brand_success=int(row.brand_success or 0),
-            brand_total_valid=int(row.valid or 0),
-        )
-        outcome_counts: dict[str, int] = {}
-        for label in _SENTIMENT_OUTCOME_LABELS:
-            value = int(getattr(row, f"out_{label}") or 0)
-            if label == "__integrity_missing_target__" and value > 0:
-                raise ValueError("successful brand analysis is missing target fact")
-            if label == "__integrity_bad_label__" and value > 0:
-                raise ValueError("unsupported target sentiment label")
-            if not label.startswith("__integrity_") and value > 0:
-                outcome_counts[label] = value
-        counts[group_key] = outcome_counts
-
-    if not counts and not group_by:
-        counts[()] = {}
-        quality_by_group[()] = _empty_quality()
-
-    return quality_by_group, _brand_sentiment_aggregates(
-        metric_codes, group_by, quality_by_group, counts
-    )
-
-
-def _brand_sentiment_aggregates(
-    metric_codes: Sequence[str],
-    group_by: tuple[str, ...],
-    quality_by_group: dict[tuple[object, ...], MetricQuality],
-    counts: dict[tuple[object, ...], dict[str, int]],
-) -> dict[str, list[MetricAggregate]]:
-    if group_by:
-        for key in quality_by_group:
-            counts.setdefault(key, {})
-
-    out: dict[str, list[MetricAggregate]] = {code: [] for code in metric_codes}
-    for group_key, outcome_counts in counts.items():
-        quality = quality_by_group.get(
-            () if not group_by else group_key,
-            _empty_quality(),
-        )
-        denominator = sum(outcome_counts.values())
-        incomplete = outcome_counts.get("unavailable", 0) > 0
-        if quality.expected_count == 0 or (
-            not group_by
-            and quality.brand_directed_answer_count == 0
-            and denominator == 0
-        ):
-            base_status: DataStatus = "unavailable"
-        elif incomplete:
-            base_status = "incomplete"
-        else:
-            base_status = "complete"
-
-        for code in metric_codes:
-            defn = _require_definition(code)
-            if defn.executor_code == "sentiment_outcome_rate":
-                outcome = str(defn.parameters["outcome"])
-                numerator = outcome_counts.get(outcome, 0)
-            else:
-                polarity = str(defn.parameters["polarity"])
-                matched = (
-                    {"positive", "mixed"}
-                    if polarity == "positive"
-                    else {"negative", "mixed"}
-                )
-                numerator = sum(outcome_counts.get(label, 0) for label in matched)
-            if defn.executor_code == "sentiment_presence_rate" and denominator == 0:
-                status: DataStatus = "unavailable"
-            elif denominator == 0:
-                status = "unavailable"
-            else:
-                status = base_status
-            out[code].append(
-                MetricAggregate(
-                    metric_code=defn.metric_code,
-                    metric_version=defn.metric_version,
-                    group_key=group_key,
-                    numerator=Decimal(numerator),
-                    denominator=Decimal(denominator) if denominator else None,
-                    metric_value=_ratio(numerator, denominator),
-                    data_status=status,
-                    quality=quality,
-                )
-            )
-    return out
-
-
 def _sql_sentiment_metrics(
     db: Session,
     scope: ObservationScope,
@@ -1576,12 +1302,68 @@ def _sql_sentiment_metrics(
             raise ValueError("unsupported target sentiment label")
         counts.setdefault(group_key, {})[outcome] = int(row.cnt or 0)
 
+    # Ensure groups with quality but zero directed samples still emit.
     if not counts and not group_by:
         counts[()] = {}
 
-    return _brand_sentiment_aggregates(
-        metric_codes, group_by, quality_by_group, counts
-    )
+    if group_by:
+        for key in quality_by_group:
+            counts.setdefault(key, {})
+
+    out: dict[str, list[MetricAggregate]] = {code: [] for code in metric_codes}
+    for group_key, outcome_counts in counts.items():
+        quality = quality_by_group.get(
+            () if not group_by else group_key,
+            _empty_quality(),
+        )
+        denominator = sum(outcome_counts.values())
+        incomplete = outcome_counts.get("unavailable", 0) > 0
+        if quality.expected_count == 0 or (
+            not group_by
+            and quality.brand_directed_answer_count == 0
+            and denominator == 0
+        ):
+            base_status: DataStatus = "unavailable"
+        elif incomplete:
+            base_status = "incomplete"
+        else:
+            base_status = "complete"
+
+        for code in metric_codes:
+            defn = _require_definition(code)
+            if defn.executor_code == "sentiment_outcome_rate":
+                outcome = str(defn.parameters["outcome"])
+                numerator = outcome_counts.get(outcome, 0)
+            else:
+                polarity = str(defn.parameters["polarity"])
+                matched = (
+                    {"positive", "mixed"}
+                    if polarity == "positive"
+                    else {"negative", "mixed"}
+                )
+                numerator = sum(
+                    outcome_counts.get(label, 0) for label in matched
+                )
+            # Presence metrics: unavailable when no sample (matches old Python).
+            if defn.executor_code == "sentiment_presence_rate" and denominator == 0:
+                status: DataStatus = "unavailable"
+            elif denominator == 0:
+                status = "unavailable"
+            else:
+                status = base_status
+            out[code].append(
+                MetricAggregate(
+                    metric_code=defn.metric_code,
+                    metric_version=defn.metric_version,
+                    group_key=group_key,
+                    numerator=Decimal(numerator),
+                    denominator=Decimal(denominator) if denominator else None,
+                    metric_value=_ratio(numerator, denominator),
+                    data_status=status,
+                    quality=quality if not group_by else quality,
+                )
+            )
+    return out
 
 
 # --- Ranking support (SQL histograms; no full Observation row-load) ---
@@ -1601,162 +1383,6 @@ def sql_organic_count(db: Session, scope: ObservationScope) -> int:
     )
 
 
-def _organic_sample_cte(scope: ObservationScope):
-    """Organic Observation id CTE; prefer MATERIALIZED so one statement shares it."""
-    try:
-        return (
-            select(Observation.id.label("id"), Observation.run_id.label("run_id"))
-            .where(
-                *_scope_observation_filters(scope),
-                _sample_predicate("organic_brand"),
-            )
-            .cte("organic_obs", materialized=True)
-        )
-    except TypeError:
-        # Older SQLAlchemy without materialized= kwarg
-        return (
-            select(Observation.id.label("id"), Observation.run_id.label("run_id"))
-            .where(
-                *_scope_observation_filters(scope),
-                _sample_predicate("organic_brand"),
-            )
-            .cte("organic_obs")
-        )
-
-
-def sql_organic_competitor_bundle(
-    db: Session,
-    scope: ObservationScope,
-    *,
-    ranking_scope: Literal["configured", "all"] = "configured",
-) -> tuple[int, bool, list[tuple[str, int | None, str, str, bool, bool, int, int]], dict[str, int]]:
-    """One organic CTE → (organic_count, incomplete, hist_rows, mention_obs_by_brand_key).
-
-    Shares the organic sample between ranking histograms and brand mention/SOV
-    numerators so competitor workloads avoid a second year-wide organic scan.
-    """
-    if not scope.eligible.run_ids:
-        return 0, False, [], {}
-
-    BrandState = aliased(ObservationAnalysisState)
-    sample = _organic_sample_cte(scope)
-    brand_key = _brand_key_expr()
-    identity = case(
-        (
-            RunBrandScope.configured_brand_id_snapshot.is_not(None),
-            func.concat(
-                literal("brand:"),
-                cast_str(RunBrandScope.configured_brand_id_snapshot),
-            ),
-        ),
-        else_=func.concat(literal("provider:"), RunBrandScope.brand_key_snapshot),
-    )
-    hist_filters = [
-        ObservationBrand.is_mentioned.is_(True),
-        ObservationBrand.rank_no.is_not(None),
-    ]
-    if ranking_scope == "configured":
-        hist_filters.append(RunBrandScope.is_configured.is_(True))
-
-    incomplete_cond = or_(BrandState.id.is_(None), BrandState.status != "success")
-    meta = select(
-        literal("meta").label("kind"),
-        null().cast(String).label("identity_key"),
-        null().cast(Integer).label("brand_id"),
-        null().cast(String).label("brand_key"),
-        null().cast(String).label("brand_name"),
-        null().cast(Boolean).label("is_target"),
-        null().cast(Boolean).label("is_configured"),
-        null().cast(Integer).label("rank_no"),
-        func.count().label("obs_count"),
-        func.coalesce(
-            func.sum(case((incomplete_cond, 1), else_=0)), 0
-        ).label("extra"),
-    ).select_from(sample).outerjoin(
-        BrandState,
-        and_(
-            BrandState.observation_id == sample.c.id,
-            BrandState.analyzer_code == "brand",
-            BrandState.observation_brand_id.is_(None),
-        ),
-    )
-
-    hist = (
-        select(
-            literal("hist").label("kind"),
-            identity.label("identity_key"),
-            RunBrandScope.configured_brand_id_snapshot.label("brand_id"),
-            RunBrandScope.brand_key_snapshot.label("brand_key"),
-            RunBrandScope.display_name_snapshot.label("brand_name"),
-            (RunBrandScope.brand_role == "target").label("is_target"),
-            RunBrandScope.is_configured.label("is_configured"),
-            ObservationBrand.rank_no.label("rank_no"),
-            func.count(func.distinct(sample.c.id)).label("obs_count"),
-            literal(0).label("extra"),
-        )
-        .select_from(sample)
-        .join(ObservationBrand, ObservationBrand.observation_id == sample.c.id)
-        .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
-        .where(*hist_filters)
-        .group_by(
-            identity,
-            RunBrandScope.configured_brand_id_snapshot,
-            RunBrandScope.brand_key_snapshot,
-            RunBrandScope.display_name_snapshot,
-            RunBrandScope.brand_role,
-            RunBrandScope.is_configured,
-            ObservationBrand.rank_no,
-        )
-    )
-
-    mention = (
-        select(
-            literal("mention").label("kind"),
-            null().cast(String).label("identity_key"),
-            null().cast(Integer).label("brand_id"),
-            brand_key.label("brand_key"),
-            null().cast(String).label("brand_name"),
-            null().cast(Boolean).label("is_target"),
-            null().cast(Boolean).label("is_configured"),
-            null().cast(Integer).label("rank_no"),
-            _count_distinct_case(
-                ObservationBrand.is_mentioned.is_(True), sample.c.id
-            ).label("obs_count"),
-            literal(0).label("extra"),
-        )
-        .select_from(sample)
-        .join(ObservationBrand, ObservationBrand.observation_id == sample.c.id)
-        .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
-        .group_by(brand_key)
-    )
-
-    organic_count = 0
-    incomplete = False
-    hist_rows: list[tuple[str, int | None, str, str, bool, bool, int, int]] = []
-    mention_obs: dict[str, int] = {}
-    for row in db.execute(union_all(meta, hist, mention)).all():
-        kind = str(row.kind)
-        if kind == "meta":
-            organic_count = int(row.obs_count or 0)
-            incomplete = int(row.extra or 0) > 0
-        elif kind == "hist":
-            hist_rows.append(
-                (
-                    str(row.identity_key),
-                    int(row.brand_id) if row.brand_id is not None else None,
-                    str(row.brand_key),
-                    str(row.brand_name),
-                    bool(row.is_target),
-                    bool(row.is_configured),
-                    int(row.rank_no),
-                    int(row.obs_count),
-                )
-            )
-        elif kind == "mention" and row.brand_key is not None:
-            mention_obs[str(row.brand_key)] = int(row.obs_count or 0)
-    return organic_count, incomplete, hist_rows, mention_obs
-
-
 def sql_rank_histograms(
     db: Session,
     scope: ObservationScope,
@@ -1768,10 +1394,78 @@ def sql_rank_histograms(
     Histogram row:
     (identity_key, brand_id, brand_key, brand_name, is_target, is_configured, rank_no, count)
     """
-    organic_count, _incomplete, hist_rows, _mentions = sql_organic_competitor_bundle(
-        db, scope, ranking_scope=ranking_scope
+    if not scope.eligible.run_ids:
+        return 0, []
+
+    sample = (
+        select(Observation.id.label("id"), Observation.run_id.label("run_id"))
+        .where(
+            *_scope_observation_filters(scope),
+            _sample_predicate("organic_brand"),
+        )
+        .cte("organic_obs")
     )
-    return organic_count, hist_rows
+    organic_count = int(
+        db.execute(select(func.count()).select_from(sample)).scalar_one() or 0
+    )
+
+    identity = case(
+        (
+            RunBrandScope.configured_brand_id_snapshot.is_not(None),
+            func.concat(
+                literal("brand:"),
+                cast_str(RunBrandScope.configured_brand_id_snapshot),
+            ),
+        ),
+        else_=func.concat(literal("provider:"), RunBrandScope.brand_key_snapshot),
+    )
+    filters = [
+        ObservationBrand.is_mentioned.is_(True),
+        ObservationBrand.rank_no.is_not(None),
+    ]
+    if ranking_scope == "configured":
+        filters.append(RunBrandScope.is_configured.is_(True))
+
+    stmt = (
+        select(
+            identity.label("identity_key"),
+            RunBrandScope.configured_brand_id_snapshot.label("brand_id"),
+            RunBrandScope.brand_key_snapshot.label("brand_key"),
+            RunBrandScope.display_name_snapshot.label("brand_name"),
+            (RunBrandScope.brand_role == "target").label("is_target"),
+            RunBrandScope.is_configured.label("is_configured"),
+            ObservationBrand.rank_no.label("rank_no"),
+            func.count(func.distinct(sample.c.id)).label("obs_count"),
+        )
+        .select_from(sample)
+        .join(ObservationBrand, ObservationBrand.observation_id == sample.c.id)
+        .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
+        .where(*filters)
+        .group_by(
+            identity,
+            RunBrandScope.configured_brand_id_snapshot,
+            RunBrandScope.brand_key_snapshot,
+            RunBrandScope.display_name_snapshot,
+            RunBrandScope.brand_role,
+            RunBrandScope.is_configured,
+            ObservationBrand.rank_no,
+        )
+    )
+    rows = []
+    for row in db.execute(stmt).all():
+        rows.append(
+            (
+                str(row.identity_key),
+                int(row.brand_id) if row.brand_id is not None else None,
+                str(row.brand_key),
+                str(row.brand_name),
+                bool(row.is_target),
+                bool(row.is_configured),
+                int(row.rank_no),
+                int(row.obs_count),
+            )
+        )
+    return organic_count, rows
 
 
 def cast_str(col: ColumnElement) -> ColumnElement:
