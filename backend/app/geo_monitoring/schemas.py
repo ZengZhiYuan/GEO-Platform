@@ -1499,7 +1499,7 @@ class AnalysisFilterOptionsOut(BaseModel):
 
 
 class AnalysisDataScopeRead(BaseModel):
-    mode: Literal["single_run", "latest_run", "daily_latest"]
+    mode: Literal["single_run", "latest_run", "daily_latest", "compatible_cohort"]
     anchor_run_id: int | None = None
     run_ids: list[int] = Field(default_factory=list)
     run_count: int = 0
