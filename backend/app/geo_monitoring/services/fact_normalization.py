@@ -473,6 +473,7 @@ def normalize_observation_brand_facts(
     *,
     collection_source: str,
     analysis_version: int,
+    commit_failed_state: bool = True,
 ) -> list[ObservationBrand]:
     run = db.get(MonitorRun, observation.run_id)
     if run is None:
@@ -506,15 +507,16 @@ def normalize_observation_brand_facts(
         )
         return rows
     except Exception as exc:  # noqa: BLE001 — analyzer 失败写入状态
-        _commit_analysis_state_independently(
-            db,
-            observation.id,
-            analyzer_code="brand",
-            status="failed",
-            analysis_version=analysis_version,
-            error_code=type(exc).__name__,
-            error_message=str(exc)[:500],
-        )
+        if commit_failed_state:
+            _commit_analysis_state_independently(
+                db,
+                observation.id,
+                analyzer_code="brand",
+                status="failed",
+                analysis_version=analysis_version,
+                error_code=type(exc).__name__,
+                error_message=str(exc)[:500],
+            )
         raise
 
 
@@ -522,7 +524,8 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
     """分析阶段：对新 schema Run 的成功 Observation 写入品牌/引用事实。
 
     域名 LLM 分类应在调用方事务外完成；此处仅用规则/已有 source_type 冻结。
-    单条 Observation 失败独立落 failed AnalysisState 并继续，不把缺失当零提及。
+    每条 Observation 在 SAVEPOINT 内归一化；失败回滚残缺行后，再独立提交 failed
+    AnalysisState 并继续，避免外层 commit 留下事实与 failed 状态不一致。
     """
     from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
     from app.geo_monitoring.services.domain_source_types import (
@@ -547,49 +550,52 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
     collection_source = run.collection_source or "official"
     analysis_version = run.normalization_version or CURRENT_NORMALIZATION_VERSION
     for observation in observations:
+        observation_id = observation.id
+        failed_analyzer = "brand"
+        failed_version = analysis_version
         try:
-            normalize_observation_brand_facts(
-                db,
-                observation,
-                collection_source=collection_source,
-                analysis_version=analysis_version,
-            )
-        except Exception:  # noqa: BLE001 — 已独立提交 failed state
-            continue
-
-        try:
-            existing = list(
-                db.execute(
-                    select(ObservationCitation).where(
-                        ObservationCitation.observation_id == observation.id
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            classified = build_classified_observation_citations(existing)
-            if classified:
-                normalize_observation_citations(
+            with db.begin_nested():
+                normalize_observation_brand_facts(
                     db,
                     observation,
-                    classified,
-                    classifier_version=CURRENT_CITATION_CLASSIFIER_VERSION,
+                    collection_source=collection_source,
+                    analysis_version=analysis_version,
+                    commit_failed_state=False,
                 )
-            else:
-                set_observation_analysis_state(
-                    db,
-                    observation.id,
-                    analyzer_code="citation",
-                    status="success",
-                    analysis_version=CURRENT_CITATION_CLASSIFIER_VERSION,
+                failed_analyzer = "citation"
+                failed_version = CURRENT_CITATION_CLASSIFIER_VERSION
+                existing = list(
+                    db.execute(
+                        select(ObservationCitation).where(
+                            ObservationCitation.observation_id == observation.id
+                        )
+                    )
+                    .scalars()
+                    .all()
                 )
-        except Exception as exc:  # noqa: BLE001
+                classified = build_classified_observation_citations(existing)
+                if classified:
+                    normalize_observation_citations(
+                        db,
+                        observation,
+                        classified,
+                        classifier_version=CURRENT_CITATION_CLASSIFIER_VERSION,
+                    )
+                else:
+                    set_observation_analysis_state(
+                        db,
+                        observation.id,
+                        analyzer_code="citation",
+                        status="success",
+                        analysis_version=CURRENT_CITATION_CLASSIFIER_VERSION,
+                    )
+        except Exception as exc:  # noqa: BLE001 — savepoint 已回滚残缺行
             _commit_analysis_state_independently(
                 db,
-                observation.id,
-                analyzer_code="citation",
+                observation_id,
+                analyzer_code=failed_analyzer,
                 status="failed",
-                analysis_version=CURRENT_CITATION_CLASSIFIER_VERSION,
+                analysis_version=failed_version,
                 error_code=type(exc).__name__,
                 error_message=str(exc)[:500],
             )

@@ -556,6 +556,71 @@ def test_brand_analyzer_failed_state_survives_outer_rollback(facts, monkeypatch)
         assert brands == []
 
 
+def test_partial_flush_rolled_back_when_observation_normalize_fails(
+    facts, monkeypatch
+):
+    """Fix2 P1：flush 部分行后失败 → savepoint 回滚，外层 commit 不得留下残缺事实。"""
+    observation = facts._new_observation(text="杭州宋城 很好")
+    facts.db.commit()
+    observation_id = observation.id
+    run_id = facts.run.id
+
+    real_replace = fact_normalization.replace_brand_facts
+
+    def _flush_partial_then_fail(db, obs, brand_facts, *, analysis_version):
+        rows = real_replace(db, obs, brand_facts, analysis_version=analysis_version)
+        db.flush()
+        assert (
+            db.execute(
+                select(ObservationBrand).where(
+                    ObservationBrand.observation_id == obs.id
+                )
+            )
+            .scalars()
+            .first()
+            is not None
+        )
+        raise RuntimeError("fail after partial brand flush")
+
+    monkeypatch.setattr(
+        fact_normalization, "replace_brand_facts", _flush_partial_then_fail
+    )
+
+    with facts.session_factory() as db:
+        fact_normalization.normalize_run_observation_facts(db, run_id)
+        db.commit()
+
+    with facts.session_factory() as db:
+        brands = (
+            db.execute(
+                select(ObservationBrand).where(
+                    ObservationBrand.observation_id == observation_id
+                )
+            )
+            .scalars()
+            .all()
+        )
+        citations = (
+            db.execute(
+                select(ObservationCitation).where(
+                    ObservationCitation.observation_id == observation_id
+                )
+            )
+            .scalars()
+            .all()
+        )
+        state = db.execute(
+            select(ObservationAnalysisState).where(
+                ObservationAnalysisState.observation_id == observation_id,
+                ObservationAnalysisState.analyzer_code == "brand",
+            )
+        ).scalar_one()
+        assert brands == []
+        assert citations == []
+        assert state.status == "failed"
+        assert state.error_code == "RuntimeError"
+
+
 def test_normalization_uses_frozen_aliases_after_live_alias_deleted(facts):
     """P1-2：冻结后删除 live 别名，仍按 BrandIdentityAlias / snapshot 匹配。"""
     from app.core.timezone import now_store
