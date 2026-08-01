@@ -911,7 +911,14 @@ UNIQUE(observation_id, run_brand_scope_id)
 INDEX(run_brand_scope_id, observation_id)
 INDEX(observation_id, is_mentioned, rank_no)
 INDEX(run_brand_scope_id, is_mentioned, rank_no)
+INDEX(observation_id, run_brand_scope_id, rank_no)
+WHERE is_mentioned == true AND rank_no IS NOT NULL
 ```
+
+Gate C / Task 12c：`sql_rank_histograms` 在 year-wide organic 样本上对
+`geo_observation_brand` 做 Hash Join 时 Seq Scan 全表并过滤
+`is_mentioned AND rank_no IS NOT NULL`（约 1/6 行）。上述 partial 索引只覆盖
+histogram 行，避免为排名直方图扫描未提及/无排名行。
 
 ### 14.3.1 CollectionAttempt
 
@@ -949,12 +956,30 @@ INDEX(brand_identity.configured_brand_id)
 INDEX(brand_identity_alias.brand_identity_id)
 INDEX(run_brand_scope.run_id, run_brand_scope.brand_identity_id)
 INDEX(observation_analysis_state.observation_id, observation_analysis_state.observation_brand_id)
+INDEX(observation_analysis_state.observation_id, observation_analysis_state.status)
+WHERE analyzer_code == 'brand' AND observation_brand_id IS NULL
+INDEX(
+  observation_analysis_state.observation_id,
+  observation_analysis_state.observation_brand_id,
+  observation_analysis_state.status
+)
+WHERE analyzer_code == 'sentiment'
 INDEX(platform_insight.run_id, platform_insight.platform_code)
 ```
 
+Gate C / Task 12c：competitor brand-denominator 与 sentiment platform 聚合对
+`geo_observation_analysis_state` Hash Join 时 Seq Scan 全表（约 3×Observation），
+再分别过滤 `analyzer_code='brand' AND observation_brand_id IS NULL` 与
+`analyzer_code='sentiment'`。两条 partial 索引各约 1×Observation，避免为 brand /
+sentiment 状态连接扫描 citation 行。既有 `(observation_id, observation_brand_id)`
+与 analyzer 唯一 partial 仍保留；不得因本条删除它们。
+
+`run_brand_scope` 的 target 角色过滤在 year-wide EXPLAIN 中仅约 0.1ms Seq Scan，
+不另增 `(run_id, brand_role)` 索引。
+
 PostgreSQL 不会因为逻辑上的父子 ID 自动创建索引；迁移和 ORM metadata 测试必须逐项断言上述索引存在。`configured_brand_id_snapshot` 只是历史快照 ID，不建立外键，但仍可按实际查询需求建立普通索引。
 
-当前规模不需要按日期分区。只有单项目事实增长到百万级且执行计划证明索引不足时，才考虑按 Run 日期分区或增加物化层。
+当前规模不需要按日期分区。只有单项目事实增长到百万级且执行计划证明索引不足时，才考虑按 Run 日期分区或增加物化层。Task 12c 在 SQL 聚合之后若 covering / partial 索引仍无法让 Competitor / Sentiment 冷查询 p95 小于 500ms，再评估 derived layer（按日/平台预聚合），不得用 Redis 替代该门禁。
 
 ## 15. 缓存
 
