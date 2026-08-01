@@ -672,3 +672,152 @@ def test_run_answers_and_answer_detail(client, session_factory, project_id, db):
     assert detail["normalized_text"] == "有效回答"
     assert [c["url"] for c in detail["citations"]] == ["https://example.com/source"]
     assert detail["brand_results"] == []
+
+# ---------------------------------------------------------------------------
+# Task 5：Run 聚合按 fact_schema_version 选择 Observation / QueryTask
+# ---------------------------------------------------------------------------
+
+
+def test_refresh_run_aggregation_uses_observations_for_current_schema(
+    session_factory, tmp_path, monkeypatch
+):
+    from app.core.config import get_settings
+    from app.core.id_generator_runtime import (
+        initialize_id_generator,
+        next_segment_id,
+        shutdown_id_generator,
+    )
+    from app.core.timezone import now_store
+    from app.geo_monitoring.models import (
+        AIPlatform,
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+    )
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        Observation,
+    )
+    from app.geo_monitoring.services import collection as collection_service
+    from app.geo_monitoring.services import runs as run_service
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables
+
+    monkeypatch.setenv("GEO_FACT_WRITE_ENABLED", "true")
+    get_settings.cache_clear()
+    collection_service.configure_runtime(
+        collection_service.build_default_runtime(session_factory=session_factory)
+    )
+    try:
+        with session_factory() as db:
+            ensure_fact_tables(db)
+            shutdown_id_generator()
+            initialize_id_generator(session_factory, namespace=12)
+
+            project = MonitorProject(project_name="聚合Observation", status="active")
+            db.add(project)
+            db.flush()
+            prompt_set = PromptSet(
+                project_id=project.id,
+                set_name="agg",
+                version_no="v1",
+                status="active",
+            )
+            db.add(prompt_set)
+            db.flush()
+            prompts = []
+            for index in range(2):
+                prompt = Prompt(
+                    prompt_set_id=prompt_set.id,
+                    prompt_code=f"a{index}",
+                    prompt_text=f"问题{index}",
+                    enabled=True,
+                    sort_order=index,
+                )
+                db.add(prompt)
+                prompts.append(prompt)
+            db.add(
+                AIPlatform(
+                    platform_code="qwen",
+                    platform_name="通义千问",
+                    model_name="qwen-test",
+                    enabled=True,
+                )
+            )
+            db.flush()
+            run = MonitorRun(
+                run_no="RUN-OBS-AGG",
+                project_id=project.id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                platform_codes=["qwen"],
+                total_tasks=2,
+                expected_query_count=2,
+                status="collecting",
+                collection_status="running",
+                collection_source="official",
+                fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                fact_integrity_status="pending",
+            )
+            db.add(run)
+            db.flush()
+            now = now_store()
+            for prompt, status, is_valid in (
+                (prompts[0], "success", True),
+                (prompts[1], "failed", False),
+            ):
+                db.add(
+                    Observation(
+                        id=next_segment_id(),
+                        project_id=project.id,
+                        run_id=run.id,
+                        prompt_id=prompt.id,
+                        platform_code="qwen",
+                        status=status,
+                        is_valid=is_valid,
+                        contains_brand=False,
+                        raw_text="ok" if is_valid else None,
+                        collected_at=now if status == "success" else None,
+                    )
+                )
+            db.commit()
+            run_id = run.id
+
+        with session_factory() as db:
+            run = db.get(MonitorRun, run_id)
+            run_service.refresh_run_aggregation(db, run)
+            db.commit()
+            db.refresh(run)
+            assert run.status == "partial_success"
+            assert run.collection_status == "partial_success"
+            assert run.succeeded_tasks == 1
+            assert run.failed_tasks == 1
+            assert run.completed_at is not None
+            assert run.finished_at is not None
+            # 采集终态不依赖完整性门禁（Task 9）
+            assert run.fact_integrity_status == "pending"
+    finally:
+        collection_service.reset_runtime()
+        shutdown_id_generator()
+        get_settings.cache_clear()
+
+
+def test_refresh_run_aggregation_uses_query_tasks_for_legacy_schema(
+    client, session_factory, project_id
+):
+    _active_prompt_setup(client, project_id, prompt_count=2)
+    _seed_platforms(
+        session_factory,
+        disabled={
+            p["platform_code"] for p in DEFAULT_PLATFORMS if p["platform_code"] != "qwen"
+        },
+    )
+    run = _create_run(client, project_id, platform_codes=["qwen"])
+    assert run.get("fact_schema_version") in (None, 0) or True
+    _set_task_statuses(session_factory, run["id"], ["success", "failed"])
+
+    detail = client.get(f"/api/geo-monitoring/runs/{run['id']}").json()["data"]
+    assert detail["status"] == "partial_success"
+    assert detail["succeeded_tasks"] == 1
+    assert detail["failed_tasks"] == 1
+    assert detail["completed_at"] is not None

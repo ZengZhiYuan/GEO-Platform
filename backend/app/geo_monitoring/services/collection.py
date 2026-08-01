@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Callable
 from urllib.parse import urlparse, urlunparse
@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, object_session
 
 from app.core.config import Settings, settings as default_settings
 from app.core.database import SessionLocal
+from app.core.id_generator_runtime import next_segment_id
 from app.core.timezone import as_utc, now_store
 from app.geo_monitoring.adapters.base import PlatformAnswer, PlatformQuery
 from app.geo_monitoring.adapters.errors import (
@@ -51,7 +52,14 @@ from app.geo_monitoring.models import (
     ProviderBatch,
     QueryTask,
 )
+from app.geo_monitoring.observation_models import (
+    CURRENT_FACT_SCHEMA_VERSION,
+    CollectionAttempt,
+    Observation,
+    ObservationCitation,
+)
 from app.geo_monitoring.repositories import answers as answer_repo
+from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.repositories import provider_batches as batch_repo
 from app.geo_monitoring.analysis.provider_rankings import (
     NORMALIZATION_VERSION,
@@ -117,6 +125,47 @@ class QueryTaskExecutionResult:
 class ProviderBatchExecutionResult:
     should_retry: bool = False
     retry_delay_seconds: int | None = None
+
+
+@dataclass(frozen=True)
+class ObservationSnapshot:
+    observation_id: int
+    run_id: int
+    prompt_id: int
+    platform_code: str
+    prompt_text: str
+    model_name: str
+    project_id: int
+    collection_source: str
+    provider_mode: str | None
+    provider_screenshot: int | None
+    region_code: str | None
+    fact_schema_version: int
+    request_id: str
+    reclaim: bool
+    attempt_id: int | None = None
+    attempt_no: int | None = None
+
+
+@dataclass(frozen=True)
+class ObservationExecutionResult:
+    outcome: str  # success | failed | ignored
+
+
+@dataclass(frozen=True)
+class CollectionError:
+    category: ErrorCategory
+    message: str
+    status_code: int | None = None
+
+    @property
+    def error_code(self) -> str:
+        return self.category.value
+
+
+TERMINAL_OBSERVATION_STATUSES = frozenset({"success", "failed", "cancelled"})
+EMPTY_ANSWER_INVALID_REASON = "empty_answer"
+SCHEMA_VERSION_MISMATCH_REASON = "fact_schema_version_mismatch"
 
 
 TERMINAL_BATCH_STATUSES = frozenset(
@@ -654,6 +703,433 @@ async def execute_query_task(task_id: int) -> QueryTaskExecutionResult:
 
     _persist_platform_answer(runtime, snapshot, platform_answer, require_running=True)
     return QueryTaskExecutionResult()
+
+
+def enqueue_run_observations(run_id: int, *, db: Session | None = None) -> int:
+    """将 pending Observation 入队官方 collect_observation actor（无 queued 状态）。"""
+    runtime = get_runtime()
+    observation_ids: list[int] = []
+    owns_session = db is None
+    if owns_session:
+        db = runtime.session_factory()
+
+    try:
+        observations = list(
+            db.execute(
+                select(Observation)
+                .where(
+                    Observation.run_id == run_id,
+                    Observation.status == "pending",
+                )
+                .order_by(Observation.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+        run = db.execute(
+            select(MonitorRun).where(
+                MonitorRun.id == run_id,
+                MonitorRun.is_deleted.is_(False),
+            )
+        ).scalar_one_or_none()
+        fact_schema_version = (
+            int(run.fact_schema_version)
+            if run is not None and run.fact_schema_version is not None
+            else CURRENT_FACT_SCHEMA_VERSION
+        )
+        observation_ids = [row.id for row in observations]
+        if owns_session:
+            db.commit()
+    finally:
+        if owns_session:
+            db.close()
+
+    from app.worker.actors.collection import collect_observation
+
+    for observation_id in observation_ids:
+        collect_observation.send(observation_id, fact_schema_version)
+    return len(observation_ids)
+
+
+def normalize_collection_error(exc: BaseException) -> CollectionError:
+    if isinstance(exc, AdapterError):
+        return CollectionError(
+            category=exc.category,
+            message=exc.sanitized_message(),
+            status_code=exc.status_code,
+        )
+    if isinstance(exc, CollectionError):
+        return exc
+    return CollectionError(category=ErrorCategory.UNKNOWN, message=str(exc))
+
+
+class _ObservationSchemaMismatchError(Exception):
+    def __init__(self, observation_id: int) -> None:
+        self.observation_id = observation_id
+        super().__init__(
+            f"fact schema version mismatch for observation={observation_id}"
+        )
+
+
+def claim_observation(
+    observation_id: int,
+    *,
+    fact_schema_version: int | None = None,
+) -> ObservationSnapshot | None:
+    """短事务认领 Observation；不可执行返回 None。版本不一致时标记 failed。"""
+    runtime = get_runtime()
+    now = now_store()
+    db = runtime.session_factory()
+    try:
+        observation = db.execute(
+            select(Observation)
+            .where(Observation.id == observation_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if observation is None:
+            return None
+
+        run = db.execute(
+            select(MonitorRun).where(
+                MonitorRun.id == observation.run_id,
+                MonitorRun.is_deleted.is_(False),
+            )
+        ).scalar_one_or_none()
+        if run is None:
+            return None
+
+        expected_version = (
+            fact_schema_version
+            if fact_schema_version is not None
+            else CURRENT_FACT_SCHEMA_VERSION
+        )
+        run_version = run.fact_schema_version
+        if (
+            run_version is None
+            or int(run_version) != int(expected_version)
+            or int(expected_version) != CURRENT_FACT_SCHEMA_VERSION
+        ):
+            observation.status = "failed"
+            observation.is_valid = False
+            observation.invalid_reason = SCHEMA_VERSION_MISMATCH_REASON
+            run_id = observation.run_id
+            db.commit()
+            _after_observation_terminal(db, run_id)
+            # 用特殊哨兵：调用方通过再读状态区分；此处返回 None 会变成 ignored。
+            # 版本失败需 outcome=failed，因此抛出受控错误由 execute 捕获前处理。
+            raise _ObservationSchemaMismatchError(observation_id)
+
+        if observation.status in TERMINAL_OBSERVATION_STATUSES:
+            if observation.status == "success":
+                return None
+            # failed/cancelled 允许真实重试时由调用方先重置为 pending
+
+        if run.status == "cancelled" or observation.status == "cancelled":
+            observation.status = "cancelled"
+            run_id = observation.run_id
+            db.commit()
+            _after_observation_terminal(db, run_id)
+            return None
+
+        reclaim = False
+        if observation.status == "running":
+            # Observation 无 started_at；用 collected_at/无则视为可回收
+            started_at = _as_utc(observation.collected_at or now)
+            if _as_utc(now) - started_at < runtime.running_stale_after:
+                return None
+            reclaim = True
+        elif observation.status != "pending":
+            return None
+
+        prompt = db.execute(
+            select(Prompt).where(
+                Prompt.id == observation.prompt_id,
+                Prompt.is_deleted.is_(False),
+            )
+        ).scalar_one_or_none()
+        platform = db.execute(
+            select(AIPlatform).where(
+                AIPlatform.platform_code == observation.platform_code,
+                AIPlatform.is_deleted.is_(False),
+            )
+        ).scalar_one_or_none()
+        if prompt is None or platform is None or not platform.enabled:
+            observation.status = "failed"
+            observation.is_valid = False
+            observation.invalid_reason = "prompt or platform unavailable"
+            run_id = observation.run_id
+            db.commit()
+            _after_observation_terminal(db, run_id)
+            return None
+
+        observation.status = "running"
+        observation.invalid_reason = None
+        db.commit()
+
+        return ObservationSnapshot(
+            observation_id=observation.id,
+            run_id=observation.run_id,
+            prompt_id=observation.prompt_id,
+            platform_code=observation.platform_code,
+            prompt_text=prompt.prompt_text,
+            model_name=_resolve_model(runtime.settings, platform),
+            project_id=run.project_id,
+            collection_source=run.collection_source,
+            provider_mode=_resolve_provider_mode(run, platform),
+            provider_screenshot=run.provider_screenshot,
+            region_code=run.region_code,
+            fact_schema_version=int(run.fact_schema_version or CURRENT_FACT_SCHEMA_VERSION),
+            request_id=f"observation-{observation.id}",
+            reclaim=reclaim,
+        )
+    except _ObservationSchemaMismatchError:
+        raise
+    finally:
+        db.close()
+
+
+def start_attempt(
+    snapshot: ObservationSnapshot,
+    *,
+    attempt_id: int,
+) -> CollectionAttempt:
+    """短事务写入新 CollectionAttempt（12 位号段 ID）。"""
+    runtime = get_runtime()
+    now = now_store()
+    db = runtime.session_factory()
+    try:
+        attempt_no = observation_repo.next_attempt_no(db, snapshot.observation_id)
+        attempt = CollectionAttempt(
+            id=attempt_id,
+            observation_id=snapshot.observation_id,
+            attempt_no=attempt_no,
+            provider_platform_code=snapshot.platform_code,
+            provider_mode=snapshot.provider_mode,
+            provider_status="running",
+            started_at=now,
+            request_json={
+                "request_id": snapshot.request_id,
+                "reclaim": snapshot.reclaim,
+            },
+        )
+        db.add(attempt)
+        db.commit()
+        db.refresh(attempt)
+        return attempt
+    finally:
+        db.close()
+
+
+async def collect_platform_answer_for_observation(
+    snapshot: ObservationSnapshot,
+) -> PlatformAnswer:
+    """外部平台调用：不持有数据库事务。"""
+    runtime = get_runtime()
+    adapter = runtime.adapter_registry.get(snapshot.platform_code)
+    credential = await runtime.key_pool.acquire(
+        snapshot.platform_code,
+        request_id=snapshot.request_id,
+    )
+    request = PlatformQuery(
+        prompt=snapshot.prompt_text,
+        system_prompt=None,
+        model=snapshot.model_name,
+        temperature=None,
+        request_id=snapshot.request_id,
+        metadata={
+            "collection_source": snapshot.collection_source,
+            "provider_mode": snapshot.provider_mode,
+            "provider_screenshot": snapshot.provider_screenshot,
+            "region_code": snapshot.region_code,
+            "observation_id": snapshot.observation_id,
+        },
+    )
+    try:
+        answer = await adapter.query(request, credential=credential)
+        await runtime.key_pool.report_success(
+            credential.fingerprint,
+            platform_code=snapshot.platform_code,
+        )
+        return answer
+    except AdapterError as exc:
+        await runtime.key_pool.report_failure(
+            credential.fingerprint,
+            exc,
+            platform_code=snapshot.platform_code,
+            request_id=snapshot.request_id,
+        )
+        raise
+
+
+def persist_observation_success(
+    snapshot: ObservationSnapshot,
+    answer: PlatformAnswer,
+) -> None:
+    """短事务写回 Observation 成功结果与 Attempt 终态。"""
+    runtime = get_runtime()
+    now = now_store()
+    db = runtime.session_factory()
+    try:
+        observation = db.execute(
+            select(Observation)
+            .where(Observation.id == snapshot.observation_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if observation is None or observation.status != "running":
+            return
+
+        answer_text = answer.text or ""
+        normalized_text = normalize_answer_text(answer_text)
+        is_empty = not normalized_text.strip()
+        observation.raw_text = answer_text
+        observation.normalized_text = normalized_text
+        observation.model_name = answer.model
+        observation.prompt_tokens = int(answer.usage.get("prompt_tokens") or 0)
+        observation.completion_tokens = int(answer.usage.get("completion_tokens") or 0)
+        observation.total_tokens = int(answer.usage.get("total_tokens") or 0)
+        observation.latency_ms = answer.latency_ms
+        observation.raw_response_json = answer.raw_response
+        observation.page_screenshot_url = answer.page_screenshot_url
+        observation.provider_sentiment = answer.provider_sentiment
+        observation.reasoning_summary = answer.reasoning_summary
+        observation.reasoning_content = answer.reasoning_content
+        observation.collected_at = now
+        observation.status = "success"
+        observation.is_valid = not is_empty
+        observation.invalid_reason = EMPTY_ANSWER_INVALID_REASON if is_empty else None
+
+        if snapshot.attempt_id is not None:
+            attempt = db.get(CollectionAttempt, snapshot.attempt_id)
+            if attempt is not None:
+                attempt.provider_status = "success"
+                attempt.provider_request_id = answer.provider_request_id
+                attempt.finished_at = now
+                attempt.provider_result_json = {
+                    "model": answer.model,
+                    "latency_ms": answer.latency_ms,
+                }
+
+        # 采集阶段写入引用骨架；分类器版本留给后续 analyzer
+        existing_citations = db.scalar(
+            select(ObservationCitation.id)
+            .where(ObservationCitation.observation_id == observation.id)
+            .limit(1)
+        )
+        if existing_citations is None and answer.citations:
+            citation_ids = []
+            from app.core.id_generator_runtime import next_segment_ids
+
+            citation_ids = next_segment_ids(len(answer.citations))
+            used_nos: set[int] = set()
+            for index, (citation_id, citation) in enumerate(
+                zip(citation_ids, answer.citations, strict=True), start=1
+            ):
+                citation_no = citation.get("citation_no") or index
+                while citation_no in used_nos:
+                    citation_no += 1
+                used_nos.add(citation_no)
+                normalized_url = normalize_citation_url(citation.get("url"))
+                db.add(
+                    ObservationCitation(
+                        id=citation_id,
+                        observation_id=observation.id,
+                        citation_no=citation_no,
+                        title=citation.get("title"),
+                        url=normalized_url,
+                        domain=extract_domain(normalized_url),
+                        normalized_url=normalized_url,
+                        normalized_domain=extract_domain(normalized_url),
+                        source_type=citation.get("source_type"),
+                        quoted_text=citation.get("quoted_text")
+                        or citation.get("snippet"),
+                        site_name=citation.get("site_name"),
+                        icon_url=citation.get("icon_url"),
+                        is_citation=citation.get("is_citation", True),
+                    )
+                )
+
+        run_id = observation.run_id
+        db.commit()
+        _after_observation_terminal(db, run_id)
+    finally:
+        db.close()
+
+
+def persist_observation_failure(
+    snapshot: ObservationSnapshot,
+    error: CollectionError,
+) -> None:
+    """短事务写回 Observation 失败与 Attempt 错误。"""
+    runtime = get_runtime()
+    now = now_store()
+    db = runtime.session_factory()
+    try:
+        observation = db.execute(
+            select(Observation)
+            .where(Observation.id == snapshot.observation_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if observation is None:
+            return
+        if observation.status not in {"running", "pending"}:
+            return
+
+        observation.status = "failed"
+        observation.is_valid = False
+        if not observation.invalid_reason:
+            observation.invalid_reason = error.error_code
+
+        if snapshot.attempt_id is not None:
+            attempt = db.get(CollectionAttempt, snapshot.attempt_id)
+            if attempt is not None:
+                attempt.provider_status = "failed"
+                attempt.error_code = error.error_code
+                attempt.error_message = error.message
+                attempt.response_http_status = error.status_code
+                attempt.finished_at = now
+
+        run_id = observation.run_id
+        db.commit()
+        _after_observation_terminal(db, run_id)
+    finally:
+        db.close()
+
+
+async def execute_observation(
+    observation_id: int,
+    *,
+    fact_schema_version: int = CURRENT_FACT_SCHEMA_VERSION,
+) -> ObservationExecutionResult:
+    """官方 Observation 采集：认领 → 号段 Attempt → 外部调用 → 写回。"""
+    try:
+        snapshot = claim_observation(
+            observation_id, fact_schema_version=fact_schema_version
+        )
+    except _ObservationSchemaMismatchError:
+        return ObservationExecutionResult(outcome="failed")
+
+    if snapshot is None:
+        return ObservationExecutionResult(outcome="ignored")
+
+    # 号段领取与认领事务、外部调用相互分离
+    attempt_id = next_segment_id()
+    attempt = start_attempt(snapshot, attempt_id=attempt_id)
+    snapshot = replace(snapshot, attempt_id=attempt.id, attempt_no=attempt.attempt_no)
+
+    try:
+        answer = await collect_platform_answer_for_observation(snapshot)
+    except Exception as exc:
+        persist_observation_failure(snapshot, normalize_collection_error(exc))
+        return ObservationExecutionResult(outcome="failed")
+
+    persist_observation_success(snapshot, answer)
+    return ObservationExecutionResult(outcome="success")
+
+
+def _after_observation_terminal(db: Session, run_id: int) -> None:
+    from app.geo_monitoring.services.runs import on_observation_terminal
+
+    on_observation_terminal(db, run_id)
 
 
 async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:

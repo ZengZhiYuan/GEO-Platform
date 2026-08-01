@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.id_generator_runtime import next_segment_ids
 from app.geo_monitoring.models import AIPlatform, MonitorRun, Prompt
-from app.geo_monitoring.observation_models import Observation
+from app.geo_monitoring.observation_models import CollectionAttempt, Observation
 from app.geo_monitoring.services.prompts import PromptBrandMatch
 
 
@@ -23,6 +24,85 @@ def list_observations(db: Session, run_id: int) -> list[Observation]:
         .scalars()
         .all()
     )
+
+
+def get_by_id(db: Session, observation_id: int) -> Observation | None:
+    return db.get(Observation, observation_id)
+
+
+def count_observations_by_status(db: Session, run_id: int) -> Counter[str]:
+    rows = db.execute(
+        select(Observation.status, func.count())
+        .where(Observation.run_id == run_id)
+        .group_by(Observation.status)
+    ).all()
+    return Counter({status: count for status, count in rows})
+
+
+def count_valid_observations(db: Session, run_id: int) -> int:
+    return (
+        db.scalar(
+            select(func.count())
+            .select_from(Observation)
+            .where(
+                Observation.run_id == run_id,
+                Observation.status == "success",
+                Observation.is_valid.is_(True),
+            )
+        )
+        or 0
+    )
+
+
+def count_attempts(db: Session, observation_id: int) -> int:
+    return (
+        db.scalar(
+            select(func.count())
+            .select_from(CollectionAttempt)
+            .where(CollectionAttempt.observation_id == observation_id)
+        )
+        or 0
+    )
+
+
+def next_attempt_no(db: Session, observation_id: int) -> int:
+    current = db.scalar(
+        select(func.max(CollectionAttempt.attempt_no)).where(
+            CollectionAttempt.observation_id == observation_id
+        )
+    )
+    return int(current or 0) + 1
+
+
+def build_observation_error_summary(db: Session, run_id: int) -> str | None:
+    """汇总失败 Observation 最近一次 Attempt 的错误码与消息。"""
+    observations = list(
+        db.execute(
+            select(Observation)
+            .where(Observation.run_id == run_id, Observation.status == "failed")
+            .order_by(Observation.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    if not observations:
+        return None
+    parts: list[str] = []
+    for observation in observations:
+        attempt = db.execute(
+            select(CollectionAttempt)
+            .where(CollectionAttempt.observation_id == observation.id)
+            .order_by(CollectionAttempt.attempt_no.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if attempt is None:
+            reason = (observation.invalid_reason or "").strip()
+            parts.append(reason or "failed")
+            continue
+        code = attempt.error_code or "unknown"
+        message = (attempt.error_message or "").strip()
+        parts.append(f"{code}: {message}" if message else code)
+    return "; ".join(parts)
 
 
 def create_observation_matrix(

@@ -285,8 +285,20 @@ def _resolve_natural_terminal_status(counts: Counter[str]) -> str:
 
 
 def refresh_run_aggregation(db: Session, run: MonitorRun) -> MonitorRun:
-    """根据 QueryTask 终态刷新运行计数与聚合状态。"""
-    counts = _count_tasks_by_status(db, run.id)
+    """按 fact_schema_version 选择 Observation 或 QueryTask 计数并刷新聚合。"""
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+    from app.geo_monitoring.repositories import observations as observation_repo
+
+    use_observations = run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION
+    if use_observations:
+        counts = observation_repo.count_observations_by_status(db, run.id)
+        valid_count = observation_repo.count_valid_observations(db, run.id)
+        error_summary = observation_repo.build_observation_error_summary(db, run.id)
+    else:
+        counts = _count_tasks_by_status(db, run.id)
+        valid_count = _count_valid_answers(db, run.id)
+        error_summary = _build_error_summary(db, run.id)
+
     success = counts.get("success", 0)
     failed = counts.get("failed", 0)
     cancelled = counts.get("cancelled", 0)
@@ -301,16 +313,15 @@ def refresh_run_aggregation(db: Session, run: MonitorRun) -> MonitorRun:
     run.cancelled_tasks = cancelled
     run.success_query_count = success
     run.failed_query_count = failed
-    valid_count = _count_valid_answers(db, run.id)
     run.valid_answer_count = valid_count
     run.data_completeness_rate = (
         (Decimal(valid_count) / Decimal(total_tasks)).quantize(Decimal("0.0001"))
         if total_tasks > 0
         else Decimal("0")
     )
-    run.error_summary = _build_error_summary(db, run.id)
+    run.error_summary = error_summary
 
-    # 非终态运行：采集中或全部任务完成后写入终态
+    # 非终态运行：采集中或全部任务完成后写入终态（不依赖完整性门禁）
     if run.status not in RUN_TERMINAL_STATUSES:
         if in_progress > 0:
             if run.status == "pending":
@@ -337,6 +348,20 @@ def on_query_task_terminal(db: Session, run_id: int) -> None:
     refresh_run_aggregation(db, run)
     db.commit()
     # 运行首次进入终态时尝试入队分析任务
+    if run.status in RUN_TERMINAL_STATUSES and previous_status not in RUN_TERMINAL_STATUSES:
+        from app.worker.actors.analysis import maybe_enqueue_run_analysis
+
+        maybe_enqueue_run_analysis(run_id, db=db)
+
+
+def on_observation_terminal(db: Session, run_id: int) -> None:
+    """Observation 进入终态后刷新 Run 计数与聚合状态。"""
+    run = run_repo.get_by_id(db, run_id)
+    if run is None or run.is_deleted:
+        return
+    previous_status = run.status
+    refresh_run_aggregation(db, run)
+    db.commit()
     if run.status in RUN_TERMINAL_STATUSES and previous_status not in RUN_TERMINAL_STATUSES:
         from app.worker.actors.analysis import maybe_enqueue_run_analysis
 
@@ -386,6 +411,19 @@ def _start_collection(db: Session, run_id: int) -> None:
     run.started_at = now
     db.commit()
     collection_service.enqueue_run_query_tasks(run_id, db=db)
+
+
+def _start_observation_collection(db: Session, run_id: int) -> None:
+    """新 schema：标记采集中并入队 Observation actor。"""
+    from app.geo_monitoring.services import collection as collection_service
+
+    run = get_run(db, run_id)
+    now = now_store()
+    run.status = "collecting"
+    run.collection_status = "running"
+    run.started_at = now
+    db.commit()
+    collection_service.enqueue_run_observations(run_id, db=db)
 
 
 def _resolve_run_provider_modes(
@@ -537,8 +575,10 @@ def create_run(db: Session, payload: RunCreate) -> MonitorRun:
         db.rollback()
         raise
     db.refresh(run)
-    if not fact_write_enabled:
-        # 新 schema Observation 入队由 Task 5 独立 actor 负责
+    if fact_write_enabled:
+        _start_observation_collection(db, run.id)
+        db.refresh(run)
+    else:
         _start_collection(db, run.id)
         db.refresh(run)
     return run

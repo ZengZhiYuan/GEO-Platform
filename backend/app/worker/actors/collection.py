@@ -6,6 +6,7 @@ import asyncio
 
 import dramatiq
 
+from app.geo_monitoring.collection_messages import FactTaskMessage
 from app.geo_monitoring.services import collection as collection_service
 from app.worker import broker as _broker  # noqa: F401
 
@@ -24,6 +25,18 @@ def collect_query_task(task_id: int) -> None:
             args=(task_id,),
             delay=delay_seconds * 1000,
         )
+
+
+@dramatiq.actor(queue_name="collection", max_retries=0)
+def collect_observation(observation_id: int, fact_schema_version: int) -> None:
+    """消费 Observation 采集消息（entity_id + fact_schema_version）。"""
+    message = FactTaskMessage.from_actor_args(observation_id, fact_schema_version)
+    asyncio.run(
+        collection_service.execute_observation(
+            message.entity_id,
+            fact_schema_version=message.fact_schema_version,
+        )
+    )
 
 
 @dramatiq.actor(queue_name="collection", max_retries=0)

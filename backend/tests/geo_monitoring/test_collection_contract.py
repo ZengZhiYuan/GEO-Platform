@@ -1185,3 +1185,563 @@ def test_fact_task_message_actor_args_and_rejects_invalid():
     assert fn.__name__ == "collect_query_task"
     params = list(inspect.signature(fn).parameters)
     assert params == ["task_id"]
+
+
+# ---------------------------------------------------------------------------
+# Task 5：官方 Observation 采集路径 + 旧消息并存
+# ---------------------------------------------------------------------------
+
+
+class _ObservationMockAdapter:
+    code = "qwen"
+
+    def __init__(
+        self,
+        *,
+        text: str = "杭州宋城值得推荐。",
+        fail_with: Exception | None = None,
+    ) -> None:
+        self.text = text
+        self.fail_with = fail_with
+        self.calls: list = []
+
+    async def query(self, request, *, credential):
+        from app.geo_monitoring.adapters.base import PlatformAnswer
+
+        self.calls.append((request, credential))
+        if self.fail_with is not None:
+            raise self.fail_with
+        return PlatformAnswer(
+            text=self.text,
+            citations=[
+                {
+                    "title": "引用",
+                    "url": "https://example.com/a",
+                    "source_type": "web",
+                }
+            ],
+            model="mock-qwen",
+            usage={"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+            latency_ms=10,
+            provider_request_id="obs-req-1",
+            raw_response={"mock": True},
+        )
+
+
+def _observation_collection_env(session_factory, tmp_path, monkeypatch, adapter=None):
+    from app.core.config import Settings, get_settings
+    from app.core.id_generator_runtime import (
+        initialize_id_generator,
+        shutdown_id_generator,
+    )
+    from app.geo_monitoring.adapters.key_pool import ApiKeyCredential, CredentialKeyPool
+    from app.geo_monitoring.adapters.registry import AdapterRegistry
+    from app.geo_monitoring.observation_models import NEW_FACT_TABLES
+    from app.geo_monitoring.services import collection as collection_service
+    from app.models.id_segment import IdSegmentAllocation
+
+    adapter = adapter or _ObservationMockAdapter()
+    settings = Settings(
+        _env_file=None,
+        APP_ENV="test",
+        DATABASE_URL="sqlite+pysqlite:///:memory:",
+        REDIS_URL="redis://test-redis.invalid:6379/15",
+        DRAMATIQ_BROKER="stub",
+        NACOS_ENABLED=False,
+        REPORT_STORAGE_DIR=str(tmp_path),
+        QWEN_ENABLED=True,
+        QWEN_MODEL="qwen-test",
+        QWEN_API_KEYS="test-key",
+        GEO_FACT_WRITE_ENABLED=True,
+    )
+    get_settings.cache_clear()
+    monkeypatch.setenv("GEO_FACT_WRITE_ENABLED", "true")
+
+    registry = AdapterRegistry()
+    registry.register(adapter)
+    key_pool = CredentialKeyPool(None)
+    key_pool.register_platform_credentials(
+        "qwen",
+        [ApiKeyCredential(platform_code="qwen", api_key="test-key")],
+    )
+    runtime = collection_service.CollectionRuntime(
+        session_factory=session_factory,
+        settings=settings,
+        adapter_registry=registry,
+        key_pool=key_pool,
+        stale_running_seconds=1,
+    )
+    collection_service.configure_runtime(runtime)
+
+    with session_factory() as db:
+        bind = db.get_bind()
+        IdSegmentAllocation.__table__.create(bind, checkfirst=True)
+        for table in NEW_FACT_TABLES:
+            table.create(bind, checkfirst=True)
+    shutdown_id_generator()
+    initialize_id_generator(session_factory, namespace=12)
+
+    return adapter, runtime
+
+
+def _seed_observation_graph(db, *, fact_schema_version: int | None = 1):
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.models import (
+        AIPlatform,
+        Brand,
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+    )
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables
+
+    ensure_fact_tables(db)
+
+    project = MonitorProject(project_name="Observation采集", status="active")
+    db.add(project)
+    db.flush()
+    db.add(
+        Brand(
+            project_id=project.id,
+            brand_name="杭州宋城",
+            brand_type="target",
+            status="active",
+        )
+    )
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="obs",
+        version_no="v1",
+        status="active",
+        prompt_count=1,
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="obs1",
+        prompt_text="杭州宋城怎么样？",
+        contains_brand=True,
+        enabled=True,
+        sort_order=0,
+    )
+    db.add(prompt)
+    db.add(
+        AIPlatform(
+            platform_code="qwen",
+            platform_name="通义千问",
+            model_name="qwen-test",
+            enabled=True,
+        )
+    )
+    db.flush()
+    run = MonitorRun(
+        run_no="RUN-OBS-COLLECT",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=["qwen"],
+        total_tasks=1,
+        expected_query_count=1,
+        status="collecting",
+        collection_status="running",
+        collection_source="official",
+        fact_schema_version=fact_schema_version,
+        normalization_version=(
+            CURRENT_NORMALIZATION_VERSION if fact_schema_version is not None else None
+        ),
+        metric_version=1 if fact_schema_version is not None else None,
+        fact_integrity_status="pending" if fact_schema_version is not None else None,
+    )
+    db.add(run)
+    db.flush()
+    observation = Observation(
+        id=next_segment_id(),
+        project_id=project.id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="qwen",
+        status="pending",
+        is_valid=False,
+        contains_brand=True,
+        contains_brand_match_json={"matched": True},
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+    )
+    db.add(observation)
+    db.commit()
+    return {
+        "project_id": project.id,
+        "run_id": run.id,
+        "prompt_id": prompt.id,
+        "observation_id": observation.id,
+        "fact_schema_version": (
+            fact_schema_version
+            if fact_schema_version is not None
+            else CURRENT_FACT_SCHEMA_VERSION
+        ),
+    }
+
+
+def _seed_legacy_query_task(db):
+    from app.geo_monitoring.models import (
+        AIPlatform,
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+        QueryTask,
+    )
+
+    project = MonitorProject(project_name="Legacy采集", status="active")
+    db.add(project)
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="legacy",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="lg1",
+        prompt_text="旧问题",
+        enabled=True,
+    )
+    db.add(prompt)
+    db.add(
+        AIPlatform(
+            platform_code="qwen",
+            platform_name="通义千问",
+            model_name="qwen-test",
+            enabled=True,
+        )
+    )
+    db.flush()
+    run = MonitorRun(
+        run_no="RUN-LEGACY-COLLECT",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=["qwen"],
+        total_tasks=1,
+        expected_query_count=1,
+        status="collecting",
+        collection_status="running",
+        collection_source="official",
+    )
+    db.add(run)
+    db.flush()
+    task = QueryTask(
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="qwen",
+        idempotency_key="legacy-task-1",
+        status="pending",
+        max_attempts=3,
+        request_json={"contains_brand": False},
+    )
+    db.add(task)
+    db.commit()
+    return {"run_id": run.id, "task_id": task.id}
+
+
+def _observation_attempt_count(db, observation_id: int) -> int:
+    from sqlalchemy import func, select
+
+    from app.geo_monitoring.observation_models import CollectionAttempt
+
+    return (
+        db.scalar(
+            select(func.count())
+            .select_from(CollectionAttempt)
+            .where(CollectionAttempt.observation_id == observation_id)
+        )
+        or 0
+    )
+
+
+def test_legacy_actor_message_still_collects_query_task(
+    session_factory, tmp_path, monkeypatch
+):
+    from sqlalchemy import select
+
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.models import Answer, QueryTask
+    from app.geo_monitoring.services import collection as collection_service
+    from app.worker.actors.collection import collect_query_task
+
+    adapter, _runtime = _observation_collection_env(
+        session_factory, tmp_path, monkeypatch
+    )
+    try:
+        with session_factory() as db:
+            seeded = _seed_legacy_query_task(db)
+            task_id = seeded["task_id"]
+
+        # 旧消息：仅 task_id
+        collect_query_task.fn(task_id)
+
+        with session_factory() as db:
+            task = db.get(QueryTask, task_id)
+            assert task is not None
+            assert task.status == "success"
+            answers = list(
+                db.execute(select(Answer).where(Answer.task_id == task_id))
+                .scalars()
+                .all()
+            )
+            assert len(answers) == 1
+        assert len(adapter.calls) == 1
+    finally:
+        collection_service.reset_runtime()
+        shutdown_id_generator()
+
+
+def test_new_actor_writes_one_observation_and_new_attempt(
+    session_factory, tmp_path, monkeypatch
+):
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        Observation,
+    )
+    from app.geo_monitoring.services import collection as collection_service
+    from app.worker.actors.collection import collect_observation
+
+    adapter, _runtime = _observation_collection_env(
+        session_factory, tmp_path, monkeypatch
+    )
+    try:
+        with session_factory() as db:
+            seeded = _seed_observation_graph(db)
+            observation_id = seeded["observation_id"]
+
+        collect_observation.fn(observation_id, CURRENT_FACT_SCHEMA_VERSION)
+
+        with session_factory() as db:
+            observation = db.get(Observation, observation_id)
+            assert observation is not None
+            assert observation.status == "success"
+            assert observation.is_valid is True
+            assert observation.raw_text
+            assert _observation_attempt_count(db, observation_id) == 1
+            # 不创建第二个 Observation
+            from sqlalchemy import func, select
+
+            total = db.scalar(select(func.count()).select_from(Observation)) or 0
+            assert total == 1
+        assert len(adapter.calls) == 1
+    finally:
+        collection_service.reset_runtime()
+        shutdown_id_generator()
+
+
+def test_duplicate_observation_message_returns_ignored(
+    session_factory, tmp_path, monkeypatch
+):
+    import asyncio
+
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        Observation,
+    )
+    from app.geo_monitoring.services import collection as collection_service
+
+    adapter, _runtime = _observation_collection_env(
+        session_factory, tmp_path, monkeypatch
+    )
+    try:
+        with session_factory() as db:
+            seeded = _seed_observation_graph(db)
+            observation_id = seeded["observation_id"]
+
+        first = asyncio.run(
+            collection_service.execute_observation(
+                observation_id, fact_schema_version=CURRENT_FACT_SCHEMA_VERSION
+            )
+        )
+        second = asyncio.run(
+            collection_service.execute_observation(
+                observation_id, fact_schema_version=CURRENT_FACT_SCHEMA_VERSION
+            )
+        )
+        assert first.outcome == "success"
+        assert second.outcome == "ignored"
+
+        with session_factory() as db:
+            observation = db.get(Observation, observation_id)
+            assert observation.status == "success"
+            assert _observation_attempt_count(db, observation_id) == 1
+        assert len(adapter.calls) == 1
+    finally:
+        collection_service.reset_runtime()
+        shutdown_id_generator()
+
+
+def test_observation_retry_creates_new_12digit_attempt_not_second_observation(
+    session_factory, tmp_path, monkeypatch
+):
+    import asyncio
+
+    from sqlalchemy import func, select
+
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.adapters.errors import AdapterError, ErrorCategory
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CollectionAttempt,
+        Observation,
+        MIN_FACT_ID,
+        MAX_FACT_ID,
+    )
+    from app.geo_monitoring.services import collection as collection_service
+
+    fail_adapter = _ObservationMockAdapter(
+        fail_with=AdapterError("boom", category=ErrorCategory.SERVER_ERROR)
+    )
+    _adapter, _runtime = _observation_collection_env(
+        session_factory, tmp_path, monkeypatch, adapter=fail_adapter
+    )
+    try:
+        with session_factory() as db:
+            seeded = _seed_observation_graph(db)
+            observation_id = seeded["observation_id"]
+
+        first = asyncio.run(
+            collection_service.execute_observation(
+                observation_id, fact_schema_version=CURRENT_FACT_SCHEMA_VERSION
+            )
+        )
+        assert first.outcome == "failed"
+
+        # 真实重试：重置为 pending 后再执行；同一 Observation 新建 Attempt
+        with session_factory() as db:
+            observation = db.get(Observation, observation_id)
+            observation.status = "pending"
+            db.commit()
+
+        fail_adapter.fail_with = None
+        fail_adapter.text = "杭州宋城值得推荐。"
+        fail_adapter.calls = []
+
+        second = asyncio.run(
+            collection_service.execute_observation(
+                observation_id, fact_schema_version=CURRENT_FACT_SCHEMA_VERSION
+            )
+        )
+        assert second.outcome == "success"
+
+        with session_factory() as db:
+            attempts = list(
+                db.execute(
+                    select(CollectionAttempt)
+                    .where(CollectionAttempt.observation_id == observation_id)
+                    .order_by(CollectionAttempt.attempt_no.asc())
+                )
+                .scalars()
+                .all()
+            )
+            assert len(attempts) == 2
+            assert attempts[0].attempt_no == 1
+            assert attempts[1].attempt_no == 2
+            for attempt in attempts:
+                assert MIN_FACT_ID <= attempt.id <= MAX_FACT_ID
+            obs_count = db.scalar(select(func.count()).select_from(Observation)) or 0
+            assert obs_count == 1
+            observation = db.get(Observation, observation_id)
+            assert observation.status == "success"
+    finally:
+        collection_service.reset_runtime()
+        shutdown_id_generator()
+
+
+def test_schema_version_mismatch_fails_without_platform_call(
+    session_factory, tmp_path, monkeypatch
+):
+    import asyncio
+
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.observation_models import Observation
+    from app.geo_monitoring.services import collection as collection_service
+
+    adapter, _runtime = _observation_collection_env(
+        session_factory, tmp_path, monkeypatch
+    )
+    try:
+        with session_factory() as db:
+            # Run 冻结版本与消息版本不一致
+            seeded = _seed_observation_graph(db, fact_schema_version=1)
+            observation_id = seeded["observation_id"]
+            from app.geo_monitoring.models import MonitorRun
+
+            run = db.get(MonitorRun, seeded["run_id"])
+            assert run is not None
+            run.fact_schema_version = 99
+            db.commit()
+
+        result = asyncio.run(
+            collection_service.execute_observation(
+                observation_id, fact_schema_version=1
+            )
+        )
+        assert result.outcome == "failed"
+        assert len(adapter.calls) == 0
+
+        with session_factory() as db:
+            observation = db.get(Observation, observation_id)
+            assert observation.status == "failed"
+            assert observation.invalid_reason is not None
+            assert "schema" in observation.invalid_reason.lower() or "version" in (
+                observation.invalid_reason or ""
+            ).lower()
+    finally:
+        collection_service.reset_runtime()
+        shutdown_id_generator()
+
+
+def test_empty_observation_answer_writes_explicit_invalid_reason(
+    session_factory, tmp_path, monkeypatch
+):
+    import asyncio
+
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        Observation,
+    )
+    from app.geo_monitoring.services import collection as collection_service
+
+    empty_adapter = _ObservationMockAdapter(text="   ")
+    adapter, _runtime = _observation_collection_env(
+        session_factory, tmp_path, monkeypatch, adapter=empty_adapter
+    )
+    try:
+        with session_factory() as db:
+            seeded = _seed_observation_graph(db)
+            observation_id = seeded["observation_id"]
+
+        result = asyncio.run(
+            collection_service.execute_observation(
+                observation_id, fact_schema_version=CURRENT_FACT_SCHEMA_VERSION
+            )
+        )
+        assert result.outcome == "success"
+
+        with session_factory() as db:
+            observation = db.get(Observation, observation_id)
+            assert observation.status == "success"
+            assert observation.is_valid is False
+            assert observation.invalid_reason is not None
+            assert observation.invalid_reason.strip() != ""
+    finally:
+        collection_service.reset_runtime()
+        shutdown_id_generator()
