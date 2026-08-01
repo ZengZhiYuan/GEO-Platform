@@ -941,3 +941,45 @@ def test_zero_denominator_returns_null_metric_value(golden_scope):
     )
     assert result.metric_value is None
     assert result.data_status == "unavailable"
+
+
+def test_aggregate_metrics_raises_when_brand_success_missing_target(golden_scope):
+    """Integrity error: brand analyzer success without target fact must not map to unavailable."""
+    db = golden_scope.db
+    run = golden_scope.day_runs[1]
+    roles = golden_scope.scopes_by_run_role[run.id]
+    # Reuse an existing directed valid observation on run_b / prompt 0
+    obs = db.execute(
+        select(Observation).where(
+            Observation.run_id == run.id,
+            Observation.prompt_id == golden_scope.prompts[0].id,
+            Observation.contains_brand.is_(True),
+            Observation.is_valid.is_(True),
+        )
+    ).scalar_one()
+    brand_state = db.execute(
+        select(ObservationAnalysisState).where(
+            ObservationAnalysisState.observation_id == obs.id,
+            ObservationAnalysisState.analyzer_code == "brand",
+        )
+    ).scalar_one()
+    brand_state.status = "success"
+    for brand_row in list(
+        db.execute(
+            select(ObservationBrand).where(ObservationBrand.observation_id == obs.id)
+        )
+        .scalars()
+        .all()
+    ):
+        db.delete(brand_row)
+    # Keep competitor-less / target-less facts; assert scope still has brand success
+    assert roles["target"] is not None
+    db.flush()
+
+    with pytest.raises(ValueError, match="missing target fact"):
+        aggregate_metrics(
+            db,
+            golden_scope.full_scope,
+            ["sentiment_unavailable_rate"],
+            (),
+        )

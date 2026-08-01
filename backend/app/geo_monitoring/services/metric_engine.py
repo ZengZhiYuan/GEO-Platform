@@ -810,11 +810,9 @@ def _execute_sentiment_outcome(
         numerator = 0
         incomplete = False
         for bundle in sample:
-            try:
-                classified = _outcome_for_bundle(bundle)
-            except ValueError:
-                incomplete = True
-                classified = "unavailable"
+            # Integrity/data errors from classify_target_sentiment_outcome propagate;
+            # only analyzer failure/skip paths map to unavailable.
+            classified = _outcome_for_bundle(bundle)
             if classified == outcome:
                 numerator += 1
             if classified == "unavailable":
@@ -857,11 +855,7 @@ def _execute_sentiment_presence(
         numerator = 0
         incomplete = False
         for bundle in sample:
-            try:
-                classified = _outcome_for_bundle(bundle)
-            except ValueError:
-                incomplete = True
-                classified = "unavailable"
+            classified = _outcome_for_bundle(bundle)
             if classified in matched:
                 numerator += 1
             if classified == "unavailable":
