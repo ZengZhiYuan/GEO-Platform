@@ -4,13 +4,20 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from app.core.id_generator_runtime import next_segment_ids
+from app.core.id_generator_runtime import next_segment_id, next_segment_ids
+from app.core.timezone import now_store
 from app.geo_monitoring.models import AIPlatform, MonitorRun, Prompt
-from app.geo_monitoring.observation_models import CollectionAttempt, Observation
+from app.geo_monitoring.observation_models import (
+    CollectionAttempt,
+    Observation,
+    ObservationAnalysisState,
+    ObservationCitation,
+)
 from app.geo_monitoring.services.prompts import PromptBrandMatch
 
 
@@ -147,3 +154,75 @@ def create_observation_matrix(
     ]
     db.add_all(rows)
     return rows
+
+
+def replace_rows_for_observation(
+    db: Session,
+    model: Any,
+    observation_id: int,
+    rows: Sequence[Any],
+) -> None:
+    """按 Observation 整体替换子事实行（短事务内幂等重建）。"""
+    db.execute(delete(model).where(model.observation_id == observation_id))
+    if rows:
+        db.add_all(list(rows))
+    db.flush()
+
+
+def replace_citation_facts(
+    db: Session,
+    observation_id: int,
+    rows: Sequence[ObservationCitation],
+) -> None:
+    replace_rows_for_observation(db, ObservationCitation, observation_id, rows)
+
+
+def set_observation_analysis_state(
+    db: Session,
+    observation_id: int,
+    *,
+    analyzer_code: str,
+    status: str,
+    analysis_version: int | None = None,
+    error_code: str | None = None,
+    error_message: str | None = None,
+    observation_brand_id: int | None = None,
+) -> ObservationAnalysisState:
+    """Upsert Observation 级（或品牌级）analyzer 状态。"""
+    now = now_store()
+    query = select(ObservationAnalysisState).where(
+        ObservationAnalysisState.observation_id == observation_id,
+        ObservationAnalysisState.analyzer_code == analyzer_code,
+    )
+    if observation_brand_id is None:
+        query = query.where(ObservationAnalysisState.observation_brand_id.is_(None))
+    else:
+        query = query.where(
+            ObservationAnalysisState.observation_brand_id == observation_brand_id
+        )
+    existing = db.execute(query).scalar_one_or_none()
+    if existing is None:
+        existing = ObservationAnalysisState(
+            id=next_segment_id(),
+            observation_id=observation_id,
+            observation_brand_id=observation_brand_id,
+            analyzer_code=analyzer_code,
+            status=status,
+            analysis_version=analysis_version,
+            error_code=error_code,
+            error_message=error_message,
+            started_at=now,
+            finished_at=now if status in {"success", "failed", "skipped"} else None,
+        )
+        db.add(existing)
+    else:
+        existing.status = status
+        existing.analysis_version = analysis_version
+        existing.error_code = error_code
+        existing.error_message = error_message
+        if existing.started_at is None:
+            existing.started_at = now
+        if status in {"success", "failed", "skipped"}:
+            existing.finished_at = now
+    db.flush()
+    return existing

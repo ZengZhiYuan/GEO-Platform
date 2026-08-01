@@ -207,6 +207,12 @@ def _recommendation_bool(output: RecommendationIntentOutput) -> bool | None:
 # 从数据库加载监测运行上下文并初始化分析状态
 def load_run_data(state: AnalysisState, *, db: Session) -> AnalysisState:
     run_id = state["run_id"]
+    # Task 7：新 schema Run 在加载指标输入前写入品牌/引用归一化事实（不切换读取器）
+    from app.geo_monitoring.services.fact_normalization import (
+        normalize_run_observation_facts,
+    )
+
+    normalize_run_observation_facts(db, run_id)
     context = load_run_context(db, run_id)
     collection_source = context["run"].collection_source
     answers = [

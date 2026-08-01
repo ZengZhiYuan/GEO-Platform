@@ -1,0 +1,519 @@
+"""Task 7：Observation 品牌 / 排名 / 引用事实归一化。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
+from app.geo_monitoring.models import (
+    AIPlatform,
+    Brand,
+    BrandAlias,
+    MonitorProject,
+    MonitorRun,
+    Prompt,
+    PromptSet,
+)
+from app.geo_monitoring.observation_models import (
+    CURRENT_FACT_SCHEMA_VERSION,
+    CURRENT_NORMALIZATION_VERSION,
+    BrandIdentity,
+    Observation,
+    ObservationAnalysisState,
+    ObservationBrand,
+    ObservationCitation,
+    RunBrandScope,
+)
+from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
+from app.geo_monitoring.services import fact_normalization
+from tests.geo_monitoring.observation_factories import (
+    ensure_fact_tables,
+    init_segment_ids,
+)
+
+
+@dataclass
+class _NormalizedBrandFact:
+    rank_no: int | None
+    run_brand_scope: RunBrandScope
+    row: ObservationBrand
+
+
+class FactHarness:
+    """构造本地 / Provider 等价 Observation，并调用归一化写入。"""
+
+    def __init__(
+        self,
+        db: Session,
+        session_factory: sessionmaker[Session],
+        *,
+        project: MonitorProject,
+        run: MonitorRun,
+        prompt: Prompt,
+        target: Brand,
+        competitor: Brand,
+        scopes_by_brand_id: dict[int, RunBrandScope],
+    ) -> None:
+        self.db = db
+        self.session_factory = session_factory
+        self.project = project
+        self.run = run
+        self.prompt = prompt
+        self.target = target
+        self.competitor = competitor
+        self.scopes_by_brand_id = scopes_by_brand_id
+        self._obs_seq = 0
+
+    def _new_observation(
+        self,
+        *,
+        text: str,
+        collection_source: str = "official",
+        raw_response_json: dict | None = None,
+        platform_code: str | None = None,
+    ) -> Observation:
+        self._obs_seq += 1
+        self.run.collection_source = collection_source
+        observation = Observation(
+            id=next_segment_id(),
+            project_id=self.project.id,
+            run_id=self.run.id,
+            prompt_id=self.prompt.id,
+            platform_code=platform_code or f"norm_p{self._obs_seq}",
+            status="success",
+            is_valid=True,
+            contains_brand=False,
+            raw_text=text,
+            normalized_text=text,
+            raw_response_json=raw_response_json,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+        )
+        self.db.add(observation)
+        self.db.flush()
+        return observation
+
+    def normalize_local(self, *, rank: int = 2) -> _NormalizedBrandFact:
+        """构造 first_position 相对排名为 ``rank`` 的本地回答并归一化。"""
+        if rank < 1:
+            raise ValueError("rank must be >= 1")
+        # 竞品先出现，目标品牌排到第 2（默认）；rank=1 时目标先出现。
+        if rank == 1:
+            text = f"{self.target.brand_name} 很好，{self.competitor.brand_name} 其次。"
+        elif rank == 2:
+            text = f"{self.competitor.brand_name} 领先，随后是 {self.target.brand_name}。"
+        else:
+            raise ValueError("harness only supports rank 1 or 2 for local")
+        observation = self._new_observation(text=text, collection_source="official")
+        rows = fact_normalization.normalize_observation_brand_facts(
+            self.db,
+            observation,
+            collection_source="official",
+            analysis_version=CURRENT_NORMALIZATION_VERSION,
+        )
+        self.db.flush()
+        target_scope = self.scopes_by_brand_id[self.target.id]
+        row = next(r for r in rows if r.run_brand_scope_id == target_scope.id)
+        return _NormalizedBrandFact(
+            rank_no=row.rank_no,
+            run_brand_scope=target_scope,
+            row=row,
+        )
+
+    def normalize_provider(self, *, effective_rank: int = 2) -> _NormalizedBrandFact:
+        """构造 provider allRankings 有效排名并归一化。"""
+        text = f"{self.target.brand_name} 与 {self.competitor.brand_name} 都有提及。"
+        raw = {
+            "result": {
+                "data": {
+                    "mentionPosition": effective_rank,
+                    "allRankings": [
+                        {"name": self.target.brand_name, "rank": effective_rank},
+                        {"name": self.competitor.brand_name, "rank": 1},
+                    ],
+                    "competitorRankings": [],
+                }
+            }
+        }
+        observation = self._new_observation(
+            text=text,
+            collection_source="molizhishu",
+            raw_response_json=raw,
+        )
+        rows = fact_normalization.normalize_observation_brand_facts(
+            self.db,
+            observation,
+            collection_source="molizhishu",
+            analysis_version=CURRENT_NORMALIZATION_VERSION,
+        )
+        self.db.flush()
+        target_scope = self.scopes_by_brand_id[self.target.id]
+        row = next(r for r in rows if r.run_brand_scope_id == target_scope.id)
+        return _NormalizedBrandFact(
+            rank_no=row.rank_no,
+            run_brand_scope=target_scope,
+            row=row,
+        )
+
+
+@pytest.fixture
+def facts(db, session_factory) -> FactHarness:
+    ensure_fact_tables(db)
+    init_segment_ids(session_factory)
+
+    project = MonitorProject(project_name="事实归一化", status="active")
+    db.add(project)
+    db.flush()
+
+    target = Brand(
+        project_id=project.id,
+        brand_name="杭州宋城",
+        brand_type="target",
+        status="active",
+    )
+    competitor = Brand(
+        project_id=project.id,
+        brand_name="竞品乐园",
+        brand_type="competitor",
+        status="active",
+    )
+    db.add_all([target, competitor])
+    db.flush()
+    db.add(
+        BrandAlias(
+            brand_id=target.id,
+            alias_name="宋城千古情",
+            match_mode="contains",
+            enabled=True,
+        )
+    )
+    db.add(
+        BrandAlias(
+            brand_id=target.id,
+            alias_name="Songcheng",
+            match_mode="contains",
+            enabled=True,
+        )
+    )
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="norm",
+        version_no="v1",
+        status="active",
+        prompt_count=1,
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="n1",
+        prompt_text="文旅推荐",
+        contains_brand=False,
+        enabled=True,
+        sort_order=0,
+    )
+    db.add(prompt)
+    db.add(
+        AIPlatform(
+            platform_code="norm_base",
+            platform_name="归一化平台",
+            model_name="norm-model",
+            enabled=True,
+        )
+    )
+    db.flush()
+
+    run = MonitorRun(
+        run_no="RUN-FACT-NORM",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=["norm_base"],
+        total_tasks=1,
+        expected_query_count=1,
+        status="analyzing",
+        collection_status="completed",
+        collection_source="official",
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=1,
+        fact_integrity_status="pending",
+    )
+    db.add(run)
+    db.flush()
+    scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+    db.commit()
+
+    scopes_by_brand_id = {
+        scope.configured_brand_id_snapshot: scope
+        for scope in scopes
+        if scope.configured_brand_id_snapshot is not None
+    }
+    try:
+        yield FactHarness(
+            db,
+            session_factory,
+            project=project,
+            run=run,
+            prompt=prompt,
+            target=target,
+            competitor=competitor,
+            scopes_by_brand_id=scopes_by_brand_id,
+        )
+    finally:
+        shutdown_id_generator()
+
+
+def test_equivalent_local_and_provider_answers_produce_same_canonical_rank(facts):
+    local = facts.normalize_local(rank=2)
+    provider = facts.normalize_provider(effective_rank=2)
+    assert local.rank_no == provider.rank_no == 2
+    assert (
+        local.run_brand_scope.brand_identity_id
+        == provider.run_brand_scope.brand_identity_id
+    )
+
+
+def test_provider_aliases_merge_into_same_identity(facts):
+    raw = {
+        "result": {
+            "data": {
+                "allRankings": [
+                    {"name": "宋城千古情", "rank": 3},
+                    {"name": "Songcheng", "rank": 5},
+                    {"name": "杭州宋城", "rank": 2},
+                ],
+                "competitorRankings": [],
+            }
+        }
+    }
+    observation = facts._new_observation(
+        text="杭州宋城 宋城千古情 Songcheng",
+        collection_source="molizhishu",
+        raw_response_json=raw,
+    )
+    rows = fact_normalization.normalize_observation_brand_facts(
+        facts.db,
+        observation,
+        collection_source="molizhishu",
+        analysis_version=CURRENT_NORMALIZATION_VERSION,
+    )
+    facts.db.flush()
+    target_scope = facts.scopes_by_brand_id[facts.target.id]
+    matching = [r for r in rows if r.run_brand_scope_id == target_scope.id]
+    assert len(matching) == 1
+    assert matching[0].rank_no == 2  # 最优有效排名
+    assert matching[0].is_mentioned is True
+
+
+def test_brand_identity_unique_project_version_canonical_key(facts):
+    identity = facts.db.execute(
+        select(BrandIdentity).where(
+            BrandIdentity.project_id == facts.project.id,
+            BrandIdentity.normalization_version == CURRENT_NORMALIZATION_VERSION,
+            BrandIdentity.canonical_key.isnot(None),
+        )
+    ).scalars().first()
+    assert identity is not None
+    facts.db.add(
+        BrandIdentity(
+            id=next_segment_id(),
+            project_id=identity.project_id,
+            configured_brand_id=None,
+            canonical_key=identity.canonical_key,
+            display_name="dup",
+            identity_type="provider_only",
+            normalization_version=identity.normalization_version,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        facts.db.flush()
+    facts.db.rollback()
+
+
+def test_provider_only_identity_created_when_unconfigured(facts):
+    raw = {
+        "result": {
+            "data": {
+                "allRankings": [
+                    {"name": "未知乐园X", "rank": 4},
+                    {"name": facts.target.brand_name, "rank": 1},
+                ],
+                "competitorRankings": [],
+            }
+        }
+    }
+    observation = facts._new_observation(
+        text="提到了未知乐园X",
+        collection_source="molizhishu",
+        raw_response_json=raw,
+    )
+    rows = fact_normalization.normalize_observation_brand_facts(
+        facts.db,
+        observation,
+        collection_source="molizhishu",
+        analysis_version=CURRENT_NORMALIZATION_VERSION,
+    )
+    facts.db.flush()
+    provider_only_scopes = [
+        scope
+        for scope in brand_facts_repo.list_run_brand_scopes(facts.db, facts.run.id)
+        if scope.brand_role == "provider_only"
+    ]
+    assert len(provider_only_scopes) == 1
+    scope = provider_only_scopes[0]
+    identity = facts.db.get(BrandIdentity, scope.brand_identity_id)
+    assert identity is not None
+    assert identity.identity_type == "provider_only"
+    assert identity.configured_brand_id is None
+    matched = next(r for r in rows if r.run_brand_scope_id == scope.id)
+    assert matched.rank_no == 4
+    assert matched.is_mentioned is True
+
+
+def test_unmentioned_configured_brands_get_zero_facts(facts):
+    observation = facts._new_observation(
+        text="今天天气不错，没有品牌。",
+        collection_source="official",
+    )
+    rows = fact_normalization.normalize_observation_brand_facts(
+        facts.db,
+        observation,
+        collection_source="official",
+        analysis_version=CURRENT_NORMALIZATION_VERSION,
+    )
+    facts.db.flush()
+    assert len(rows) == 2  # target + competitor
+    assert all(r.is_mentioned is False for r in rows)
+    assert all(r.mention_count == 0 for r in rows)
+    assert all(r.rank_no is None for r in rows)
+    stored = facts.db.execute(
+        select(ObservationBrand).where(
+            ObservationBrand.observation_id == observation.id
+        )
+    ).scalars().all()
+    assert len(stored) == 2
+
+
+def test_duplicate_provider_aliases_take_best_rank(facts):
+    raw = {
+        "result": {
+            "data": {
+                "allRankings": [
+                    {"name": "宋城千古情", "rank": 7},
+                    {"name": "杭州宋城", "rank": 2},
+                ],
+                "competitorRankings": [
+                    {"name": "Songcheng", "rank": 3},
+                ],
+            }
+        }
+    }
+    observation = facts._new_observation(
+        text="杭州宋城",
+        collection_source="molizhishu",
+        raw_response_json=raw,
+    )
+    rows = fact_normalization.normalize_observation_brand_facts(
+        facts.db,
+        observation,
+        collection_source="molizhishu",
+        analysis_version=CURRENT_NORMALIZATION_VERSION,
+    )
+    facts.db.flush()
+    target_scope = facts.scopes_by_brand_id[facts.target.id]
+    row = next(r for r in rows if r.run_brand_scope_id == target_scope.id)
+    assert row.rank_no == 2
+
+
+def test_citation_url_domain_source_type_frozen(facts):
+    observation = facts._new_observation(text="引用测试")
+    classified = [
+        fact_normalization.ClassifiedCitation(
+            citation_no=1,
+            title="官方站",
+            url="https://Example.COM/Path?q=1#frag",
+            domain="Example.COM",
+            normalized_url="https://example.com/Path?q=1",
+            normalized_domain="example.com",
+            source_type="enterprise_official",
+            site_name="Example",
+            is_citation=True,
+        )
+    ]
+    fact_normalization.normalize_observation_citations(
+        facts.db,
+        observation,
+        classified,
+        classifier_version=1,
+    )
+    facts.db.flush()
+    row = facts.db.execute(
+        select(ObservationCitation).where(
+            ObservationCitation.observation_id == observation.id
+        )
+    ).scalar_one()
+    assert row.normalized_url == "https://example.com/Path?q=1"
+    assert row.normalized_domain == "example.com"
+    assert row.source_type == "enterprise_official"
+    assert row.classifier_version == 1
+
+    # 整体替换：再次写入应替换而非累加
+    fact_normalization.normalize_observation_citations(
+        facts.db,
+        observation,
+        [
+            fact_normalization.ClassifiedCitation(
+                citation_no=1,
+                title="新闻",
+                url="https://news.example.com/a",
+                domain="news.example.com",
+                normalized_url="https://news.example.com/a",
+                normalized_domain="news.example.com",
+                source_type="news_media",
+                is_citation=True,
+            )
+        ],
+        classifier_version=1,
+    )
+    facts.db.flush()
+    rows = facts.db.execute(
+        select(ObservationCitation).where(
+            ObservationCitation.observation_id == observation.id
+        )
+    ).scalars().all()
+    assert len(rows) == 1
+    assert rows[0].source_type == "news_media"
+
+
+def test_analyzer_failed_state_without_treating_missing_as_zero(facts):
+    observation = facts._new_observation(text="分析失败样本")
+    fact_normalization.set_observation_analysis_state(
+        facts.db,
+        observation.id,
+        analyzer_code="brand",
+        status="failed",
+        analysis_version=CURRENT_NORMALIZATION_VERSION,
+        error_code="brand_matcher_error",
+        error_message="boom",
+    )
+    facts.db.flush()
+    state = facts.db.execute(
+        select(ObservationAnalysisState).where(
+            ObservationAnalysisState.observation_id == observation.id,
+            ObservationAnalysisState.analyzer_code == "brand",
+        )
+    ).scalar_one()
+    assert state.status == "failed"
+    assert state.error_code == "brand_matcher_error"
+    brands = facts.db.execute(
+        select(ObservationBrand).where(
+            ObservationBrand.observation_id == observation.id
+        )
+    ).scalars().all()
+    assert brands == []

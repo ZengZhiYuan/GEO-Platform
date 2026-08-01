@@ -472,3 +472,93 @@ def test_molizhishu_and_official_run_report_field_structure_match(
     assert set(official_context["platform_scoreboard"][0].keys()) == set(
         molizhishu_context["platform_scoreboard"][0].keys()
     )
+
+
+def test_unified_rank_no_matches_legacy_resolve_brand_rank_semantics():
+    """Task 7：统一 rank_no 与 legacy resolve_brand_rank 口径对齐（不切换读取器）。"""
+    from app.geo_monitoring.analysis.brands import assign_local_rank_nos
+    from app.geo_monitoring.analysis.dto import AnswerInput, BrandMentionInput
+    from app.geo_monitoring.analysis.metrics import resolve_brand_rank
+    from app.geo_monitoring.analysis.provider_rankings import (
+        ProviderBrandRankingItem,
+        best_effective_rank_by_brand_id,
+    )
+
+    local_answer = AnswerInput(
+        answer_id=1,
+        prompt_id=1,
+        platform_code="qwen",
+        task_status="success",
+        normalized_text="竞品乐园 领先，随后是 杭州宋城。",
+        contains_brand=False,
+        brand_mentions=(
+            BrandMentionInput(
+                brand_id=10, is_mentioned=True, mention_count=1, first_position=20
+            ),
+            BrandMentionInput(
+                brand_id=20, is_mentioned=True, mention_count=1, first_position=0
+            ),
+        ),
+        rank_source="local",
+    )
+    local_ranks = assign_local_rank_nos(
+        [
+            (10, 20, True),
+            (20, 0, True),
+        ]
+    )
+    assert local_ranks[10] == resolve_brand_rank(local_answer, 10) == 2
+    assert local_ranks[20] == resolve_brand_rank(local_answer, 20) == 1
+
+    items = [
+        ProviderBrandRankingItem(
+            provider_brand_name="宋城千古情",
+            normalized_brand_name="宋城千古情",
+            mention_position=None,
+            competitor_rank=None,
+            all_rank=7,
+            effective_rank=7,
+            effective_rank_source="all_rankings",
+            rank_conflict=False,
+            in_all_rankings=True,
+            in_competitor_rankings=False,
+            is_target=False,
+            brand_id=10,
+        ),
+        ProviderBrandRankingItem(
+            provider_brand_name="杭州宋城",
+            normalized_brand_name="杭州宋城",
+            mention_position=None,
+            competitor_rank=None,
+            all_rank=2,
+            effective_rank=2,
+            effective_rank_source="all_rankings",
+            rank_conflict=False,
+            in_all_rankings=True,
+            in_competitor_rankings=False,
+            is_target=True,
+            brand_id=10,
+        ),
+    ]
+    best = best_effective_rank_by_brand_id(items)
+    assert best[10].effective_rank == 2
+
+    provider_answer = AnswerInput(
+        answer_id=2,
+        prompt_id=1,
+        platform_code="molizhishu_deepseek_web",
+        task_status="success",
+        normalized_text="杭州宋城",
+        contains_brand=False,
+        brand_mentions=(
+            BrandMentionInput(
+                brand_id=10,
+                is_mentioned=True,
+                mention_count=1,
+                first_position=0,
+                effective_rank=2,
+            ),
+        ),
+        rank_source="molizhishu",
+    )
+    assert resolve_brand_rank(provider_answer, 10) == best[10].effective_rank
