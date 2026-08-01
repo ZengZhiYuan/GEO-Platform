@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -382,6 +383,7 @@ def _seed_multi_day_eligible_scope(db, session_factory, *, days: int = 3):
         run_ids.append(run.id)
         scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
         scopes_by_role = {row.brand_role: row for row in scopes}
+        # organic_brand sample for Trends mention_rate / top1_rate
         obs = Observation(
             id=next_segment_id(),
             project_id=project.id,
@@ -390,7 +392,7 @@ def _seed_multi_day_eligible_scope(db, session_factory, *, days: int = 3):
             platform_code=platform.platform_code,
             status="success",
             is_valid=True,
-            contains_brand=True,
+            contains_brand=False,
             raw_text="杭州宋城值得去",
             normalized_text="杭州宋城值得去",
             normalization_version=CURRENT_NORMALIZATION_VERSION,
@@ -441,8 +443,10 @@ def _seed_multi_day_eligible_scope(db, session_factory, *, days: int = 3):
     return scope, run_ids
 
 
-def test_trends_workload_aggregates_each_day_partition(db, session_factory, monkeypatch):
-    """Gate C Trends must call brand aggregation once per day partition (not len-only)."""
+def test_trends_workload_uses_day_grouped_sql_not_per_day_loads(
+    db, session_factory, count_sql, monkeypatch
+):
+    """Gate C Trends must day-group in SQL (≤8 queries), not N× Python row-loads."""
     from scripts import benchmark_observation_metrics as bench
 
     try:
@@ -450,21 +454,33 @@ def test_trends_workload_aggregates_each_day_partition(db, session_factory, monk
         partitions = bench.day_partitions_from_scope(scope)
         assert len(partitions) == 3
 
-        calls: list[tuple[int, ...]] = []
-        real = bench.aggregate_brand_metrics
+        per_day_calls: list[tuple[int, ...]] = []
 
-        def _spy(db_session, day_scope, metric_codes, group_by):
-            calls.append(tuple(day_scope.eligible.run_ids))
-            return real(db_session, day_scope, metric_codes, group_by)
+        def _forbid_per_day(db_session, day_scope, metric_codes, group_by):
+            per_day_calls.append(tuple(day_scope.eligible.run_ids))
+            raise AssertionError(
+                "trends must use day-grouped SQL, not aggregate_brand_metrics per day"
+            )
 
-        monkeypatch.setattr(bench, "aggregate_brand_metrics", _spy)
-        days_done = bench.aggregate_trends_by_day(db, scope)
+        monkeypatch.setattr(bench, "aggregate_brand_metrics", _forbid_per_day)
+        with count_sql() as counter:
+            days_done = bench.aggregate_trends_by_day(db, scope)
         assert days_done == 3
-        assert len(calls) == 3
-        # Each day aggregation uses that day's run_ids only (disjoint partitions).
-        assert set(calls) == {tuple(sorted(ids)) for _, ids in partitions}
-        for day_run_ids in calls:
-            assert len(day_run_ids) >= 1
+        assert per_day_calls == []
+        assert counter.count <= _MAX_METRIC_QUERIES
+
+        # Real per-day metrics: each day partition has its own run ids and a target rate.
+        from app.geo_monitoring.services.metric_engine import (
+            aggregate_brand_metrics_by_day,
+        )
+
+        by_day = aggregate_brand_metrics_by_day(db, scope, ("mention_rate",))
+        assert set(by_day.keys()) == {day for day, _ in partitions}
+        for day, day_run_ids in partitions:
             assert set(day_run_ids).issubset(set(run_ids))
+            day_rows = by_day[day]
+            assert "target" in day_rows
+            assert day_rows["target"].denominator == Decimal("1")
+            assert day_rows["target"].metric_value == Decimal("1")
     finally:
         shutdown_id_generator()

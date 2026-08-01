@@ -65,6 +65,7 @@ from app.geo_monitoring.services.brand_ranking_engine import (  # noqa: E402
 )
 from app.geo_monitoring.services.metric_engine import (  # noqa: E402
     aggregate_brand_metrics,
+    aggregate_brand_metrics_by_day,
     aggregate_metrics,
 )
 from app.geo_monitoring.services.observation_scope import (  # noqa: E402
@@ -681,15 +682,19 @@ def aggregate_trends_by_day(
     scope: ObservationScope,
     metric_codes: Sequence[str] = TRENDS_DAY_METRICS,
 ) -> int:
-    """Run brand aggregation for every day partition. Redis is not used.
+    """Day-grouped SQL brand aggregation for every calendar day. Redis is not used.
 
-    Returns the number of day partitions aggregated. Gate C requires this real
-    per-day workload (not year-wide aggregate + ``len(by_day)``).
+    Returns the number of day partitions aggregated. Gate C requires real
+    per-day metrics (not year-wide aggregate + ``len(by_day)``), but must not
+    issue one Python row-load per day.
     """
     partitions = day_partitions_from_scope(scope)
-    for day, run_ids in partitions:
-        day_scope = _day_observation_scope(scope, day=day, run_ids=run_ids)
-        aggregate_brand_metrics(db, day_scope, metric_codes, ())
+    if not partitions:
+        return 0
+    by_day = aggregate_brand_metrics_by_day(db, scope, metric_codes)
+    if set(by_day.keys()) != {day for day, _ in partitions}:
+        missing = {day for day, _ in partitions} - set(by_day.keys())
+        raise RuntimeError(f"trends day-grouped SQL missing days: {sorted(missing)}")
     return len(partitions)
 
 
