@@ -20,3 +20,8 @@ def create_broker() -> dramatiq.Broker:
 
 broker = create_broker()
 dramatiq.set_broker(broker)
+
+# 在 create_broker() 之后注册：StubBroker 的 import 期 process_boot 不会触发本中间件。
+from app.worker.id_generator_middleware import IdGeneratorMiddleware  # noqa: E402
+
+broker.add_middleware(IdGeneratorMiddleware())

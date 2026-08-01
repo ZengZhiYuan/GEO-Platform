@@ -9,7 +9,8 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import Callable
+from contextlib import asynccontextmanager
+from typing import AsyncIterator, Callable
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,6 +36,22 @@ def _parse_cors_origins() -> list[str]:
     if not raw:
         return []
     return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """进程级号段游标：启动初始化，关闭释放；失败不阻断进程，由 readiness 报告。"""
+    from app.core.database import SessionLocal
+    from app.core.id_generator_runtime import initialize_id_generator, shutdown_id_generator
+
+    try:
+        initialize_id_generator(SessionLocal)
+    except Exception:
+        logger.exception("id generator initialization failed")
+    try:
+        yield
+    finally:
+        shutdown_id_generator()
 
 
 # 为每个 HTTP 请求注入 request_id 并记录响应耗时
@@ -64,6 +81,7 @@ def create_app() -> FastAPI:
         debug=settings.APP_DEBUG,
         docs_url="/docs",
         openapi_url="/openapi.json",
+        lifespan=lifespan,
     )
 
     allowed_origins = _parse_cors_origins()
@@ -98,7 +116,7 @@ def _register_geo_monitoring_probes(app: FastAPI) -> None:
             }
         )
 
-    # 就绪检查：探测数据库、Redis，可选探测 Nacos
+    # 就绪检查：探测数据库、Redis、号段生成器，可选探测 Nacos
     @app.get(f"{prefix}/ready", summary="监测服务就绪检查", tags=["AI 应用监测"])
     async def geo_monitoring_ready() -> dict:
         from app.core.database import SessionLocal
@@ -133,7 +151,8 @@ def _register_geo_monitoring_probes(app: FastAPI) -> None:
                     "error": "nacos probe failed",
                 }
                 payload["status"] = "not_ready"
-        status_code = 200 if payload.get("status") == "ready" else 503
+        # degraded 仍可消耗本地余量发号，不按 503 摘流
+        status_code = 200 if payload.get("status") in {"ready", "degraded"} else 503
         return JSONResponse(status_code=status_code, content=success(payload))
 
 

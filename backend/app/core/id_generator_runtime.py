@@ -212,5 +212,36 @@ def id_generator_health() -> dict[str, object]:
         payload["status"] = "not_ready"
         payload["reason"] = "exhausted"
         return payload
+
+    if not _probe_segment_store():
+        if _generator.remaining_local > 0:
+            payload["status"] = "degraded"
+            payload["reason"] = "database unavailable"
+            return payload
+        payload["status"] = "not_ready"
+        payload["reason"] = "database unavailable"
+        return payload
+
     payload["status"] = "ready"
     return payload
+
+
+def _probe_segment_store() -> bool:
+    """轻量探测号段存储是否仍可访问；失败不抛出。"""
+    if _session_factory is None:
+        return False
+    session: Session | None = None
+    try:
+        session = _session_factory()
+        session.execute(
+            select(IdSegmentAllocation.biz_tag).where(
+                IdSegmentAllocation.biz_tag == BIZ_TAG_GEO_FACT_V1,
+                IdSegmentAllocation.namespace == (_namespace or _generator.namespace),
+            ).limit(1)
+        )
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        if session is not None:
+            session.close()

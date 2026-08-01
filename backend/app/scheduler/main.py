@@ -15,6 +15,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
 from app.core.database import SessionLocal
+from app.core.id_generator_runtime import initialize_id_generator, shutdown_id_generator
 from app.scheduler import jobs as scheduler_jobs
 
 logger = logging.getLogger(__name__)
@@ -53,13 +54,20 @@ def create_scheduler(session_factory: sessionmaker | None = None) -> BlockingSch
     return scheduler
 
 
-# 调度进程主入口：校验开关、注册信号处理并启动调度器。
+# 调度进程主入口：校验开关、初始化号段、注册信号处理并启动调度器。
 def main() -> int:
     if not settings.SCHEDULER_ENABLED:
         logger.error("SCHEDULER_ENABLED=false，拒绝启动调度进程")
         return 1
 
     _configure_logging()
+    try:
+        initialize_id_generator(SessionLocal)
+    except Exception:
+        logger.exception("id generator initialization failed; refusing scheduler start")
+        shutdown_id_generator()
+        return 1
+
     scheduler = create_scheduler()
     stop_requested = False
 
@@ -81,6 +89,8 @@ def main() -> int:
         scheduler.start()
     except (KeyboardInterrupt, SystemExit):
         stop_requested = True
+    finally:
+        shutdown_id_generator()
     if stop_requested:
         logger.info("monitor scheduler stopped")
     return 0
