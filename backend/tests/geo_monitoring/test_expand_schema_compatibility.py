@@ -1,8 +1,7 @@
-"""Expand schema 兼容：MonitorRun 可空字段、0029 revision、离线 SQL 约束。"""
+"""Expand schema 兼容：MonitorRun 可空字段、0029/0030 revision、离线 SQL 约束。"""
 
 from __future__ import annotations
 
-import re
 import re
 from importlib.util import find_spec
 from pathlib import Path
@@ -13,7 +12,9 @@ import pytest
 VERSIONS_DIR = (
     Path(__file__).resolve().parents[2] / "alembic" / "versions"
 )
-MIGRATION_GLOB = "20260730_0029-geo_monitoring_0029_observation_facts.py"
+MIGRATION_0029 = "20260730_0029-geo_monitoring_0029_observation_facts.py"
+MIGRATION_0030 = "20260730_0030-geo_monitoring_0030_cutover_support.py"
+MIGRATION_GLOB = MIGRATION_0029
 
 
 def test_monitor_run_exposes_nullable_fact_version_fields():
@@ -100,3 +101,56 @@ def test_env_py_imports_observation_models():
     env_path = Path(__file__).resolve().parents[2] / "alembic" / "env.py"
     text = env_path.read_text(encoding="utf-8")
     assert "observation_models" in text
+
+
+def test_alembic_0030_revision_exists_and_chains_from_0029():
+    path = VERSIONS_DIR / MIGRATION_0030
+    assert path.is_file(), f"missing migration {path.name}"
+    text = path.read_text(encoding="utf-8")
+    assert 'revision = "geo_monitoring_0030"' in text
+    assert 'down_revision = "geo_monitoring_0029"' in text
+
+
+def test_cutover_0030_only_adds_eligible_index_without_destructive_ops():
+    path = VERSIONS_DIR / MIGRATION_0030
+    assert path.is_file()
+    text = path.read_text(encoding="utf-8")
+    upgrade_body = text.split("def downgrade", 1)[0]
+
+    assert "ix_geo_monitor_run_fact_eligible" in upgrade_body
+    assert 'op.create_index(' in upgrade_body
+    assert "geo_monitor_run" in upgrade_body
+    assert "fact_integrity_status = 'passed'" in upgrade_body
+    assert "completed_at IS NOT NULL" in upgrade_body
+
+    # 0030 非破坏：无 drop/rename/外键；不得创建 0031 或删旧表
+    assert "op.drop_table(" not in upgrade_body
+    assert "op.rename_table(" not in upgrade_body
+    assert "op.drop_column(" not in upgrade_body
+    assert "DROP TABLE" not in upgrade_body.upper()
+    assert "ForeignKeyConstraint" not in upgrade_body
+    assert "sa.ForeignKey" not in upgrade_body
+    assert "op.create_foreign_key" not in upgrade_body
+    assert "geo_monitoring_0031" not in text
+
+    # 只允许这一个新索引名出现在 create_index 目标中
+    created = re.findall(
+        r'op\.create_index\(\s*["\']([^"\']+)["\']',
+        upgrade_body,
+    )
+    assert created == ["ix_geo_monitor_run_fact_eligible"]
+
+
+def test_cutover_0030_preserves_legacy_tables_after_0029():
+    """0029→0030 后旧业务表仍应存在于 Expand 链中（0030 不删表）。"""
+    text_0029 = (VERSIONS_DIR / MIGRATION_0029).read_text(encoding="utf-8")
+    text_0030 = (VERSIONS_DIR / MIGRATION_0030).read_text(encoding="utf-8")
+    for old_table in (
+        "geo_query_task",
+        "geo_answer",
+        "geo_answer_citation",
+        "geo_brand_sentiment_phrase",
+    ):
+        assert f'drop_table("{old_table}"' not in text_0029
+        assert f'drop_table("{old_table}"' not in text_0030
+        assert f"drop_table('{old_table}'" not in text_0030

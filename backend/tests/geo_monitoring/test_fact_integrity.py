@@ -41,6 +41,7 @@ from app.geo_monitoring.services.fact_integrity import (
 from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
 
 _SAMPLE_BOUND = 20
+# 固定上界：集合化校验查询次数不得随 Observation 数增长（Task 12 性能门禁）。
 _MAX_INTEGRITY_QUERIES = 12
 
 
