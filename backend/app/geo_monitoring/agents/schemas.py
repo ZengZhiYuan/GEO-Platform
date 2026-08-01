@@ -122,6 +122,7 @@ class DomainSourceTypeLLMOutput(BaseModel):
 class BrandSentimentLabel(StrEnum):
     POSITIVE = "positive"
     NEGATIVE = "negative"
+    NEUTRAL = "neutral"
 
 
 class BrandSentimentPhraseLLMItem(BaseModel):

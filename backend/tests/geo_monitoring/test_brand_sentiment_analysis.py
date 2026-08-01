@@ -99,18 +99,23 @@ def _insight_payload() -> dict[str, Any]:
 
 
 class SentimentFakeLLM:
-    """可按 template / 平台 / 回答控制品牌情绪提取结果。"""
+    """可按 template / 平台 / 回答 / 品牌名控制品牌情绪提取结果。"""
 
     def __init__(
         self,
         *,
         fail_platforms: set[str] | None = None,
         sentiment_by_answer: dict[int, BrandSentimentPhrasesLLMOutput | str] | None = None,
+        sentiment_by_brand: dict[str, BrandSentimentPhrasesLLMOutput | str] | None = None,
         default_items: list[BrandSentimentPhraseLLMItem] | None = None,
+        assert_db_idle: Any | None = None,
     ) -> None:
         self.calls: list[AgentLLMRequest] = []
         self.fail_platforms = fail_platforms or set()
         self.sentiment_by_answer = sentiment_by_answer or {}
+        self.sentiment_by_brand = sentiment_by_brand or {}
+        self.assert_db_idle = assert_db_idle
+        self.llm_saw_open_transaction = False
         self.default_items = default_items or [
             BrandSentimentPhraseLLMItem(
                 sentiment="positive",
@@ -125,6 +130,10 @@ class SentimentFakeLLM:
         self, request: AgentLLMRequest
     ) -> AgentLLMResult | AgentLLMFailure:
         self.calls.append(request)
+        if self.assert_db_idle is not None:
+            db = self.assert_db_idle
+            if db.in_transaction():
+                self.llm_saw_open_transaction = True
         platform_code = request.variables.get("platform_code") or ""
         if platform_code in self.fail_platforms and request.template_key in {
             "classify_recommendation",
@@ -168,13 +177,16 @@ class SentimentFakeLLM:
             )
         elif request.template_key == "extract_brand_sentiment_phrases":
             answer_id = int(request.variables.get("answer_id") or 0)
-            override = self.sentiment_by_answer.get(answer_id)
+            brand_name = str(request.variables.get("brand_name") or "")
+            override = self.sentiment_by_brand.get(brand_name)
+            if override is None:
+                override = self.sentiment_by_answer.get(answer_id)
             if override == "fail":
                 return AgentLLMFailure(
                     error_code="provider_error",
                     error_message="sentiment extract failed",
                     prompt_version="1.0.0",
-                    input_metadata={"answer_id": answer_id},
+                    input_metadata={"answer_id": answer_id, "brand_name": brand_name},
                     raw_text=None,
                     repair_attempted=False,
                 )
@@ -1666,5 +1678,270 @@ def test_only_mentioned_brands_create_sentiment_targets(session_factory):
             )
             assert orphan_targets == []
             assert db.get(ObservationBrand, unmentioned_id).is_mentioned is False
+    finally:
+        shutdown_id_generator()
+
+
+def _run_observation_sentiment_extract(
+    db,
+    *,
+    seeded: dict[str, Any],
+    llm: SentimentFakeLLM,
+) -> dict[str, Any]:
+    import asyncio
+
+    from app.geo_monitoring.services.brand_sentiment import (
+        extract_observation_brand_sentiments_for_run,
+    )
+
+    return asyncio.run(
+        extract_observation_brand_sentiments_for_run(
+            db,
+            run_id=seeded["run_id"],
+            llm_client=llm,
+            brand_names={
+                seeded["target_brand_id"]: "杭州宋城",
+                seeded["competitor_brand_id"]: "竞品乐园",
+            },
+            target_brand_id=seeded["target_brand_id"],
+            target_aliases=("宋城千古情",),
+            competitor_brand_ids=(seeded["competitor_brand_id"],),
+        )
+    )
+
+
+def test_observation_sentiment_llm_awaits_outside_db_transaction(session_factory):
+    """P0：Fake LLM await 期间不得持有打开的 DB 事务。"""
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(db)
+
+        with session_factory() as db:
+            llm = SentimentFakeLLM(
+                assert_db_idle=db,
+                sentiment_by_brand={
+                    "杭州宋城": BrandSentimentPhrasesLLMOutput(
+                        items=[
+                            BrandSentimentPhraseLLMItem(
+                                sentiment="positive",
+                                raw_phrase="体验很好",
+                                normalized_phrase="体验很好",
+                                evidence_text="杭州宋城体验很好",
+                                confidence=0.91,
+                            )
+                        ]
+                    ),
+                    "竞品乐园": BrandSentimentPhrasesLLMOutput(
+                        items=[
+                            BrandSentimentPhraseLLMItem(
+                                sentiment="negative",
+                                raw_phrase="服务很差",
+                                normalized_phrase="服务很差",
+                                evidence_text="竞品乐园服务很差",
+                                confidence=0.88,
+                            )
+                        ]
+                    ),
+                },
+            )
+            # 先制造一次读，确保若未结束事务则 in_transaction 为真
+            db.execute(select(ObservationBrand).limit(1)).scalars().first()
+            assert db.in_transaction()
+            _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            assert llm.calls
+            assert llm.llm_saw_open_transaction is False
+    finally:
+        shutdown_id_generator()
+
+
+def test_extract_observation_sentiments_target_positive_competitor_negative(
+    session_factory,
+):
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(db)
+
+        with session_factory() as db:
+            llm = SentimentFakeLLM(
+                sentiment_by_brand={
+                    "杭州宋城": BrandSentimentPhrasesLLMOutput(
+                        items=[
+                            BrandSentimentPhraseLLMItem(
+                                sentiment="positive",
+                                raw_phrase="体验很好",
+                                normalized_phrase="体验很好",
+                                evidence_text="杭州宋城体验很好",
+                                confidence=0.91,
+                            )
+                        ]
+                    ),
+                    "竞品乐园": BrandSentimentPhrasesLLMOutput(
+                        items=[
+                            BrandSentimentPhraseLLMItem(
+                                sentiment="negative",
+                                raw_phrase="服务很差",
+                                normalized_phrase="服务很差",
+                                evidence_text="竞品乐园服务很差",
+                                confidence=0.88,
+                            )
+                        ]
+                    ),
+                },
+            )
+            summary = _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            assert summary["extracted_count"] == 2
+            assert summary["failed_count"] == 0
+
+        with session_factory() as db:
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            competitor = db.get(ObservationBrand, seeded["competitor_brand_row_id"])
+            assert target is not None and competitor is not None
+            assert target.sentiment_label == "positive"
+            assert competitor.sentiment_label == "negative"
+    finally:
+        shutdown_id_generator()
+
+
+def test_extract_observation_sentiments_only_neutral_succeeds(session_factory):
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(db)
+            obs = db.get(Observation, seeded["observation_id"])
+            assert obs is not None
+            obs.normalized_text = "杭州宋城位于杭州，竞品乐园是主题乐园。"
+            obs.raw_text = obs.normalized_text
+            db.commit()
+
+        with session_factory() as db:
+            llm = SentimentFakeLLM(
+                sentiment_by_brand={
+                    "杭州宋城": BrandSentimentPhrasesLLMOutput(
+                        items=[
+                            BrandSentimentPhraseLLMItem(
+                                sentiment="neutral",
+                                raw_phrase="位于杭州",
+                                normalized_phrase="位于杭州",
+                                evidence_text="杭州宋城位于杭州",
+                                confidence=0.8,
+                            )
+                        ]
+                    ),
+                    "竞品乐园": BrandSentimentPhrasesLLMOutput(
+                        items=[
+                            BrandSentimentPhraseLLMItem(
+                                sentiment="neutral",
+                                raw_phrase="主题乐园",
+                                normalized_phrase="主题乐园",
+                                evidence_text="竞品乐园是主题乐园",
+                                confidence=0.75,
+                            )
+                        ]
+                    ),
+                },
+            )
+            summary = _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            assert summary["failed_count"] == 0
+            assert summary["extracted_count"] == 2
+
+        with session_factory() as db:
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            competitor = db.get(ObservationBrand, seeded["competitor_brand_row_id"])
+            assert target is not None and competitor is not None
+            assert target.sentiment_label == "neutral"
+            assert competitor.sentiment_label == "neutral"
+            phrases = list(
+                db.execute(
+                    select(ObservationSentimentPhrase).where(
+                        ObservationSentimentPhrase.observation_brand_id
+                        == seeded["target_brand_row_id"]
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(phrases) == 1
+            assert phrases[0].sentiment == "neutral"
+    finally:
+        shutdown_id_generator()
+
+
+def test_extract_observation_sentiments_low_confidence_or_nondirected_fails_null(
+    session_factory,
+):
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(db)
+
+        with session_factory() as db:
+            llm = SentimentFakeLLM(
+                sentiment_by_brand={
+                    "杭州宋城": BrandSentimentPhrasesLLMOutput(
+                        items=[
+                            BrandSentimentPhraseLLMItem(
+                                sentiment="positive",
+                                raw_phrase="很好",
+                                normalized_phrase="很好",
+                                evidence_text="杭州宋城体验很好",
+                                confidence=0.2,
+                            ),
+                            BrandSentimentPhraseLLMItem(
+                                sentiment="negative",
+                                raw_phrase="很差",
+                                normalized_phrase="很差",
+                                evidence_text="整体体验很差",
+                                confidence=0.9,
+                            ),
+                        ]
+                    ),
+                    "竞品乐园": BrandSentimentPhrasesLLMOutput(items=[]),
+                },
+            )
+            summary = _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            assert summary["failed_count"] >= 1
+
+        with session_factory() as db:
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            assert target is not None
+            assert target.sentiment_label is None
+            state = db.execute(
+                select(ObservationAnalysisState).where(
+                    ObservationAnalysisState.observation_id == seeded["observation_id"],
+                    ObservationAnalysisState.observation_brand_id
+                    == seeded["target_brand_row_id"],
+                    ObservationAnalysisState.analyzer_code == "sentiment",
+                )
+            ).scalar_one()
+            assert state.status == "failed"
+    finally:
+        shutdown_id_generator()
+
+
+def test_extract_observation_sentiments_llm_failure_keeps_null(session_factory):
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(db)
+
+        with session_factory() as db:
+            llm = SentimentFakeLLM(
+                sentiment_by_brand={
+                    "杭州宋城": "fail",
+                    "竞品乐园": "fail",
+                },
+            )
+            summary = _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            assert summary["failed_count"] == 2
+            assert summary["extracted_count"] == 0
+
+        with session_factory() as db:
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            competitor = db.get(ObservationBrand, seeded["competitor_brand_row_id"])
+            assert target is not None and competitor is not None
+            assert target.sentiment_label is None
+            assert competitor.sentiment_label is None
     finally:
         shutdown_id_generator()

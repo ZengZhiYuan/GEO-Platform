@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Protocol
@@ -611,6 +612,28 @@ def _brand_terms_for_scope(
     return terms
 
 
+@dataclass(frozen=True)
+class _ObservationSentimentJob:
+    observation_id: int
+    observation_brand_id: int
+    answer_text: str
+    brand_terms: tuple[str, ...]
+    brand_name: str
+    aliases: tuple[str, ...]
+    prompt_type: str
+    platform_code: str
+    prompt_text: str
+
+
+@dataclass(frozen=True)
+class _ObservationSentimentSkip:
+    observation_id: int
+    observation_brand_id: int
+    error_code: str
+    error_message: str
+    status: str = "skipped"
+
+
 async def extract_observation_brand_sentiments_for_run(
     db: Session,
     *,
@@ -621,17 +644,21 @@ async def extract_observation_brand_sentiments_for_run(
     target_aliases: tuple[str, ...],
     competitor_brand_ids: tuple[int, ...],
 ) -> dict[str, Any]:
-    """新 schema：按已提及 ObservationBrand 提取情感事实（LLM 在短事务外）。"""
+    """新 schema：按已提及 ObservationBrand 提取情感事实。
+
+    读阶段物化后立即结束事务；LLM await 期间不持有 DB 事务；
+    每个品牌短事务落库并立即 commit。
+    """
     del competitor_brand_ids  # 预留；当前仅依赖 is_mentioned
+    jobs: list[_ObservationSentimentJob] = []
+    deferred_skips: list[_ObservationSentimentSkip] = []
+    skipped_count = 0
+
     observations = [
         row
         for row in observation_repo.list_observations(db, run_id)
         if row.status == "success" and row.is_valid and (row.normalized_text or "").strip()
     ]
-    extracted_count = 0
-    failed_count = 0
-    skipped_count = 0
-
     prompt_ids = sorted({row.prompt_id for row in observations})
     prompts = {
         row.id: row
@@ -660,117 +687,176 @@ async def extract_observation_brand_sentiments_for_run(
         for brand_row in targets:
             scope = scopes.get(brand_row.run_brand_scope_id)
             if scope is None:
-                persist_observation_brand_sentiment_failure(
-                    db,
-                    observation_id=observation.id,
-                    observation_brand=brand_row,
-                    error_code="scope_missing",
-                    error_message="run_brand_scope_missing",
-                    status="skipped",
+                deferred_skips.append(
+                    _ObservationSentimentSkip(
+                        observation_id=observation.id,
+                        observation_brand_id=brand_row.id,
+                        error_code="scope_missing",
+                        error_message="run_brand_scope_missing",
+                    )
                 )
-                skipped_count += 1
                 continue
-            brand_terms = _brand_terms_for_scope(
-                db,
-                scope,
-                brand_names=brand_names,
-                target_brand_id=target_brand_id,
-                target_aliases=target_aliases,
+            brand_terms = tuple(
+                _brand_terms_for_scope(
+                    db,
+                    scope,
+                    brand_names=brand_names,
+                    target_brand_id=target_brand_id,
+                    target_aliases=target_aliases,
+                )
             )
             brand_name = brand_terms[0] if brand_terms else scope.display_name_snapshot
-            aliases = tuple(brand_terms[1:])
-            request = AgentLLMRequest(
-                template_key=TEMPLATE_KEY,
-                variables={
-                    "brand_name": brand_name,
-                    "aliases": "、".join(aliases) if aliases else "无",
-                    "prompt_type": prompt.prompt_type if prompt else "",
-                    "platform_code": observation.platform_code,
-                    "prompt_text": prompt.prompt_text if prompt else "",
-                    "answer_text": answer_text,
-                    "answer_id": str(observation.id),
-                },
-                output_schema=BrandSentimentPhrasesLLMOutput,
-                agent_code=AGENT_CODE,
-                request_id=(
-                    f"run-{run_id}-obs-{observation.id}-brand-"
-                    f"{brand_row.id}-{AGENT_CODE}"
-                ),
-                extra_body=_disable_thinking_extra_body(),
+            jobs.append(
+                _ObservationSentimentJob(
+                    observation_id=observation.id,
+                    observation_brand_id=brand_row.id,
+                    answer_text=answer_text,
+                    brand_terms=brand_terms,
+                    brand_name=brand_name,
+                    aliases=tuple(brand_terms[1:]),
+                    prompt_type=prompt.prompt_type if prompt else "",
+                    platform_code=observation.platform_code,
+                    prompt_text=prompt.prompt_text if prompt else "",
+                )
             )
-            try:
-                result = await llm_client.generate_structured(request)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "observation brand sentiment raised run_id=%s obs=%s brand=%s err=%s",
-                    run_id,
-                    observation.id,
-                    brand_row.id,
-                    type(exc).__name__,
-                )
-                persist_observation_brand_sentiment_failure(
-                    db,
-                    observation_id=observation.id,
-                    observation_brand=brand_row,
-                    error_code="exception",
-                    error_message=str(exc)[:500],
-                )
-                failed_count += 1
-                continue
 
-            if isinstance(result, AgentLLMFailure):
-                persist_observation_brand_sentiment_failure(
-                    db,
-                    observation_id=observation.id,
-                    observation_brand=brand_row,
-                    error_code=result.error_code,
-                    error_message=(result.error_message or result.error_code)[:500],
-                )
-                failed_count += 1
-                continue
+    # 结束读事务：LLM await 前不得持有打开事务
+    db.rollback()
 
-            parsed = result.parsed
-            assert isinstance(parsed, BrandSentimentPhrasesLLMOutput)
-            raw_payloads = [
-                {
-                    "sentiment": phrase.sentiment.value,
-                    "raw_phrase": phrase.raw_phrase,
-                    "normalized_phrase": phrase.normalized_phrase,
-                    "evidence_text": phrase.evidence_text,
-                    "confidence": phrase.confidence,
-                }
-                for phrase in parsed.items
-                if phrase.sentiment.value in {"positive", "negative"}
-            ]
-            filtered = filter_valid_sentiment_phrase_payloads(
-                raw_payloads,
-                brand_terms=brand_terms,
-                answer_text=answer_text,
+    llm_outcomes: list[
+        tuple[
+            _ObservationSentimentJob,
+            AgentLLMResult | AgentLLMFailure | BaseException,
+        ]
+    ] = []
+    for job in jobs:
+        request = AgentLLMRequest(
+            template_key=TEMPLATE_KEY,
+            variables={
+                "brand_name": job.brand_name,
+                "aliases": "、".join(job.aliases) if job.aliases else "无",
+                "prompt_type": job.prompt_type,
+                "platform_code": job.platform_code,
+                "prompt_text": job.prompt_text,
+                "answer_text": job.answer_text,
+                "answer_id": str(job.observation_id),
+            },
+            output_schema=BrandSentimentPhrasesLLMOutput,
+            agent_code=AGENT_CODE,
+            request_id=(
+                f"run-{run_id}-obs-{job.observation_id}-brand-"
+                f"{job.observation_brand_id}-{AGENT_CODE}"
+            ),
+            extra_body=_disable_thinking_extra_body(),
+        )
+        try:
+            result = await llm_client.generate_structured(request)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "observation brand sentiment raised run_id=%s obs=%s brand=%s err=%s",
+                run_id,
+                job.observation_id,
+                job.observation_brand_id,
+                type(exc).__name__,
             )
-            if parsed.items and not filtered:
-                persist_observation_brand_sentiment_failure(
-                    db,
-                    observation_id=observation.id,
-                    observation_brand=brand_row,
-                    error_code="invalid_evidence",
-                    error_message="no valid brand-directed sentiment phrases",
-                )
-                failed_count += 1
-                continue
+            llm_outcomes.append((job, exc))
+            continue
+        llm_outcomes.append((job, result))
 
-            persist_observation_brand_sentiment_success(
+    extracted_count = 0
+    failed_count = 0
+
+    for skip in deferred_skips:
+        brand_row = db.get(ObservationBrand, skip.observation_brand_id)
+        if brand_row is None:
+            skipped_count += 1
+            db.rollback()
+            continue
+        persist_observation_brand_sentiment_failure(
+            db,
+            observation_id=skip.observation_id,
+            observation_brand=brand_row,
+            error_code=skip.error_code,
+            error_message=skip.error_message,
+            status=skip.status,
+        )
+        db.commit()
+        skipped_count += 1
+
+    for job, outcome in llm_outcomes:
+        brand_row = db.get(ObservationBrand, job.observation_brand_id)
+        if brand_row is None:
+            skipped_count += 1
+            db.rollback()
+            continue
+
+        if isinstance(outcome, BaseException):
+            persist_observation_brand_sentiment_failure(
                 db,
-                observation_id=observation.id,
+                observation_id=job.observation_id,
                 observation_brand=brand_row,
-                phrase_payloads=filtered,
-                model_provider=None,
-                model_name=result.model,
-                brand_terms=None,  # 已过滤
-                answer_text=None,
+                error_code="exception",
+                error_message=str(outcome)[:500],
             )
-            extracted_count += 1
+            db.commit()
+            failed_count += 1
+            continue
 
-    db.commit()
+        if isinstance(outcome, AgentLLMFailure):
+            persist_observation_brand_sentiment_failure(
+                db,
+                observation_id=job.observation_id,
+                observation_brand=brand_row,
+                error_code=outcome.error_code,
+                error_message=(outcome.error_message or outcome.error_code)[:500],
+            )
+            db.commit()
+            failed_count += 1
+            continue
+
+        parsed = outcome.parsed
+        assert isinstance(parsed, BrandSentimentPhrasesLLMOutput)
+        raw_payloads = [
+            {
+                "sentiment": phrase.sentiment.value,
+                "raw_phrase": phrase.raw_phrase,
+                "normalized_phrase": phrase.normalized_phrase,
+                "evidence_text": phrase.evidence_text,
+                "confidence": phrase.confidence,
+            }
+            for phrase in parsed.items
+            if phrase.sentiment.value in {"positive", "negative", "neutral"}
+        ]
+        filtered = filter_valid_sentiment_phrase_payloads(
+            raw_payloads,
+            brand_terms=job.brand_terms,
+            answer_text=job.answer_text,
+        )
+        if parsed.items and not filtered:
+            persist_observation_brand_sentiment_failure(
+                db,
+                observation_id=job.observation_id,
+                observation_brand=brand_row,
+                error_code="invalid_evidence",
+                error_message="no valid brand-directed sentiment phrases",
+            )
+            db.commit()
+            failed_count += 1
+            continue
+
+        persist_observation_brand_sentiment_success(
+            db,
+            observation_id=job.observation_id,
+            observation_brand=brand_row,
+            phrase_payloads=filtered,
+            model_provider=None,
+            model_name=outcome.model,
+            brand_terms=None,  # 已过滤
+            answer_text=None,
+        )
+        db.commit()
+        extracted_count += 1
+
     return {
         "extracted_count": extracted_count,
         "failed_count": failed_count,
