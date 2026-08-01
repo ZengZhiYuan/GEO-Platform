@@ -51,6 +51,8 @@ def create_scheduler(session_factory: sessionmaker | None = None) -> BlockingSch
 
     # 注册四个固定系统周期报告 Cron（周/月/季/年），不写入 geo_monitor_schedule
     scheduler_jobs.register_periodic_report_jobs(scheduler)
+    # 事实完整性周期巡检：最近 24 小时 passed Run 复查
+    scheduler_jobs.register_fact_integrity_audit_job(scheduler, factory)
     return scheduler
 
 

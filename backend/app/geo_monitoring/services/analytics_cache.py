@@ -336,6 +336,36 @@ def get_analytics_cache(settings: Settings | None = None) -> AnalyticsCache:
     return AnalyticsCache(settings=settings or global_settings)
 
 
+def invalidate_project_scope_cache(project_id: int) -> None:
+    """失效项目维度 analytics 缓存键；失败只 warning，不影响门禁提交。"""
+    cfg = global_settings
+    if not cfg.ANALYTICS_CACHE_ENABLED:
+        return
+    pattern = f"{_CACHE_KEY_PREFIX}:*:{int(project_id)}:*"
+    client: AnalyticsCache | None = None
+    try:
+        client = get_analytics_cache(cfg)
+        redis_client = client.client
+        cursor = 0
+        while True:
+            cursor, keys = redis_client.scan(cursor=cursor, match=pattern, count=200)
+            if keys:
+                redis_client.delete(*keys)
+            if cursor == 0:
+                break
+    except Exception as exc:  # noqa: BLE001
+        target = redacted_analytics_cache_target(cfg)
+        logger.warning(
+            "analytics cache invalidate failed project_id=%s (%s): %s",
+            project_id,
+            target,
+            type(exc).__name__,
+        )
+    finally:
+        if client is not None:
+            client.close()
+
+
 def cache_aside_get_or_build(
     db: Session,
     *,

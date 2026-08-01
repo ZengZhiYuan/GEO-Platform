@@ -838,3 +838,94 @@ def test_analyze_run_warm_send_failure_does_not_fail_completed_run(
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
         assert run.analysis_status == "completed"
+
+
+def test_analyze_run_publishes_integrity_after_completed_analysis(
+    collection_env, session_factory, monkeypatch
+):
+    """分析终态后必须调用完整性发布门禁。"""
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+
+    published: list[int] = []
+
+    def fake_publish(db, run_id: int):
+        published.append(run_id)
+        run = db.get(MonitorRun, run_id)
+        run.fact_integrity_status = "passed"
+        db.commit()
+        return run
+
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        fake_publish,
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis",
+        lambda *_a, **_k: {"analysis_status": "completed", "skip_reason": None},
+    )
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "completed"
+        run.analysis_status = "skipped"
+        run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
+        run.fact_integrity_status = "pending"
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+    assert published == [seeded["run_id"]]
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.fact_integrity_status == "passed"
+
+
+def test_analyze_run_skips_integrity_publish_for_legacy_schema(
+    collection_env, session_factory, monkeypatch
+):
+    published: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        lambda db, run_id: published.append(run_id),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis",
+        lambda *_a, **_k: {"analysis_status": "completed", "skip_reason": None},
+    )
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "completed"
+        run.analysis_status = "skipped"
+        assert run.fact_schema_version is None
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+    assert published == []
+
+
+def test_analyze_run_skips_integrity_publish_when_analysis_failed(
+    session_factory, stub_broker, tmp_path, monkeypatch
+):
+    published: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        lambda db, run_id: published.append(run_id),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis",
+        lambda *_a, **_k: {"analysis_status": "failed", "skip_reason": None},
+    )
+    monkeypatch.setenv("AGENT_LLM_BASE_URL", "https://agent.example.test/v1")
+    monkeypatch.setenv("AGENT_LLM_API_KEY", "test-agent-key")
+    monkeypatch.setenv("AGENT_LLM_MODEL", "agent-model")
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "completed"
+        run.analysis_status = "skipped"
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+    assert published == []

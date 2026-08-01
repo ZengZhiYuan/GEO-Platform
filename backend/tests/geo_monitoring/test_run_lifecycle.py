@@ -821,3 +821,100 @@ def test_refresh_run_aggregation_uses_query_tasks_for_legacy_schema(
     assert detail["succeeded_tasks"] == 1
     assert detail["failed_tasks"] == 1
     assert detail["completed_at"] is not None
+
+
+def test_publish_integrity_does_not_rewrite_completed_at_or_stage_status(
+    session_factory,
+):
+    """完整性失败只写 integrity 字段，不得改写采集终态或 completed_at。"""
+    from datetime import datetime, timezone
+
+    from app.core.id_generator_runtime import (
+        initialize_id_generator,
+        next_segment_id,
+        shutdown_id_generator,
+    )
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        Observation,
+    )
+    from app.geo_monitoring.services.fact_integrity import (
+        publish_run_after_integrity_check,
+        validate_run_fact_integrity,
+    )
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables
+
+    initialize_id_generator(session_factory, namespace=12)
+    try:
+        with session_factory() as db:
+            ensure_fact_tables(db)
+            project = MonitorProject(project_name="生命周期完整性", status="active")
+            db.add(project)
+            db.flush()
+            prompt_set = PromptSet(
+                project_id=project.id,
+                set_name="lc-integrity",
+                version_no="v1",
+                status="active",
+                prompt_count=1,
+            )
+            db.add(prompt_set)
+            db.flush()
+            prompt = Prompt(
+                prompt_set_id=prompt_set.id,
+                prompt_code="lc_i1",
+                prompt_text="问题",
+                enabled=True,
+                sort_order=0,
+            )
+            db.add(prompt)
+            db.flush()
+            completed_at = datetime(2026, 7, 30, 12, 0, 0, tzinfo=timezone.utc)
+            run = MonitorRun(
+                run_no="RUN-LC-INTEGRITY",
+                project_id=project.id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                platform_codes=["qwen"],
+                total_tasks=2,
+                expected_query_count=2,
+                status="partial_success",
+                collection_status="partial_success",
+                analysis_status="completed",
+                collection_source="official",
+                fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                fact_integrity_status="pending",
+                completed_at=completed_at,
+                finished_at=completed_at,
+            )
+            db.add(run)
+            db.flush()
+            # 故意少一条 Observation → EXPECTED_OBSERVATION_COUNT_MISMATCH
+            db.add(
+                Observation(
+                    id=next_segment_id(),
+                    project_id=project.id,
+                    run_id=run.id,
+                    prompt_id=prompt.id,
+                    platform_code="qwen",
+                    status="success",
+                    is_valid=True,
+                    contains_brand=False,
+                )
+            )
+            db.commit()
+            run_id = run.id
+            original_completed = run.completed_at
+
+            report = validate_run_fact_integrity(db, run_id)
+            publish_run_after_integrity_check(db, run_id)
+            db.refresh(run)
+            assert report.issue_counts.get("EXPECTED_OBSERVATION_COUNT_MISMATCH", 0) > 0
+            assert run.fact_integrity_status == "failed"
+            assert run.status == "partial_success"
+            assert run.analysis_status == "completed"
+            assert run.completed_at.replace(tzinfo=None) == original_completed.replace(
+                tzinfo=None
+            )
+    finally:
+        shutdown_id_generator()

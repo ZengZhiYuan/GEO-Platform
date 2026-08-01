@@ -21,6 +21,7 @@ from app.geo_monitoring.services.analysis import (
     resolve_agent_llm_client,
     run_analysis,
 )
+from app.geo_monitoring.services.fact_integrity import publish_run_after_integrity_check
 from app.geo_monitoring.services.runs import RUN_TERMINAL_STATUSES
 from app.worker import broker as _broker  # noqa: F401
 
@@ -224,6 +225,8 @@ def analyze_run(run_id: int) -> None:
         if run is None:
             return
 
+        is_fact_schema_run = run.fact_schema_version is not None
+
         try:
             begin_run_analysis(db, run_id)
         except BusinessException as exc:
@@ -234,16 +237,22 @@ def analyze_run(run_id: int) -> None:
 
         llm_client = resolve_agent_llm_client()
         result = run_analysis(db, run_id, llm_client=llm_client)
+        analysis_status = str(result.get("analysis_status") or "")
         logger.info(
             "analysis finished run_id=%s status=%s skip_reason=%s",
             run_id,
-            result.get("analysis_status"),
+            analysis_status,
             result.get("skip_reason"),
         )
+        if (
+            is_fact_schema_run
+            and analysis_status in {"completed", "partial_success"}
+        ):
+            publish_run_after_integrity_check(db, run_id)
         _maybe_enqueue_analytics_cache_warm(
             project_id=run.project_id,
             trigger_run_id=run_id,
-            analysis_status=str(result.get("analysis_status") or ""),
+            analysis_status=analysis_status,
         )
     except Exception as exc:
         db.rollback()

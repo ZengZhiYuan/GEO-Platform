@@ -125,3 +125,30 @@ def test_execute_schedule_fire_skips_when_project_has_running_run(
     )
 
     assert result is None
+
+
+def test_register_fact_integrity_audit_job_every_15_minutes():
+    scheduler = BackgroundScheduler(timezone="UTC")
+    scheduler_jobs.register_fact_integrity_audit_job(scheduler)
+    job = scheduler.get_job(scheduler_jobs.FACT_INTEGRITY_AUDIT_JOB_ID)
+    assert job is not None
+    trigger = job.trigger
+    assert trigger.interval.total_seconds() == 15 * 60
+
+
+def test_fact_integrity_audit_callback_invokes_audit(monkeypatch, session_factory):
+    from types import SimpleNamespace
+
+    called: list[object] = []
+
+    def fake_audit(db, *, within_hours: int = 24):
+        called.append({"within_hours": within_hours, "db": db})
+        return SimpleNamespace(checked_run_count=0, failed_run_count=0)
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.fact_integrity.audit_recent_eligible_run_integrity",
+        fake_audit,
+    )
+    scheduler_jobs.fact_integrity_audit_callback(session_factory=session_factory)
+    assert len(called) == 1
+    assert called[0]["within_hours"] == 24
