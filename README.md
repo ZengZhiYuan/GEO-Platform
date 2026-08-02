@@ -474,6 +474,8 @@ docker compose down
 | `MOLIZHISHU_*` / `COLLECTION_MOLIZHISHU_*` | 模力指数 API 开关、Token、超时、轮询、截图默认、回调与区域列表 |
 | `AIDSO_*` / `COLLECTION_AIDSO_MAX_POLLS` | **历史兼容**：仅用于续跑历史 pending Aidso 任务；新建 Run 不使用 |
 | `AGENT_LLM_*` | Agent 语义分析使用的 OpenAI-compatible 或 DashScope LLM 配置；`APP_ENV=prod` 时三项必填 |
+| `ID_SEGMENT_NAMESPACE` | Observation 统一事实模型 12 位 ID 环境命名空间（`10..99`）。`.env.example` 示例值非生产；上线前必须全局登记且互迁环境互不重复；号段耗尽时 readiness 报 `not_ready`，需扩容 namespace 或重置 |
+| `GEO_FACT_WRITE_ENABLED` | Observation 统一事实模型写入开关，默认 `false`；Cutover 发布时由部署配置切为 `true`（只在 Run 创建事务内读取一次，决定旧 QueryTask 路径或新 Observation 路径） |
 
 ### 生产环境 fail-fast（`APP_ENV=prod`）
 
@@ -486,6 +488,13 @@ docker compose down
 - `GET /api/geo-monitoring/ready` 会返回数据库、Redis、`platform_runtime` 和可选 Nacos 诊断；`platform_runtime` 用于脱敏展示 DB 启用平台、adapter 注册、凭证数量与 `ready_for_collection` 状态，不输出 token 明文。
 
 真实账号、密码、API Key 只写入 `.env`、Nacos 或服务器密钥管理系统，不写入仓库。
+
+### Observation 统一事实模型与 Cutover（2026-07-30 起）
+
+- **迁移顺序**：`geo_monitoring_0029`（Expand：新增事实表，无外键/自增）→ `geo_monitoring_0030`（Cutover eligible partial index）→ `geo_monitoring_0030_covering`（covering indexes）；唯一 head `geo_monitoring_0030_covering`，仅扩展结构，不删表/列/外键。
+- **路由**：按 Run 创建时冻结的 `fact_schema_version` 选择旧 QueryTask 路径或新 Observation 路径；版本创建后不可改变。`GEO_FACT_WRITE_ENABLED=true` 后新建 Run 走 Observation 采集/分析/完整性门禁；旧在途 Run（队列、ProviderBatch、回调、停止监测）在 Stabilize 期仍按旧路径结束。
+- **备份与回滚**：生产升级前必须备份数据库与报告目录；应用回滚不默认 downgrade 数据库。旧代码看不到 Cutover 后新 Run，但不会删除或改写它们。
+- **Contract 删除**：稳定期结束后基于届时最新代码/head 另写独立 Contract 计划删表；不在本变更内删表，不恢复固定 `0031` 步骤。详见 `docs/change-notes/prompt-filter-unified-fact-model.md` 与 `docs/采集任务生命周期说明.md` §9.6。
 
 ## 测试与验收
 
