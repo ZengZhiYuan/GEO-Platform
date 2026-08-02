@@ -469,9 +469,9 @@ def test_build_analytics_cache_key_format(db, tmp_path):
     )
 
     assert key.startswith(
-        f"geo:analytics:v1:{project.tenant_id}:{project.id}:7:{revision}:dashboard_overview:"
+        f"geo:analytics:v2:{project.tenant_id}:{project.id}:7:{revision}:dashboard_overview:"
     )
-    # geo:analytics:v1:tenant:project:window:revision:endpoint:params_hash
+    # geo:analytics:v2:tenant:project:window:revision:endpoint:params_hash
     assert key.count(":") == 8
 
 
@@ -724,3 +724,93 @@ def test_global_rank_prompt_filter_is_not_canonical_cache_params():
             "prompt_ids": [1, 2],
         },
     )
+
+def test_dual_fingerprint_cache_key_changes_only_on_run_stage_transition(db, session_factory):
+    """data_fingerprint + scope_meta_fingerprint both in key; observation text no-op."""
+    from datetime import datetime
+    from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
+    from app.geo_monitoring.models import AIPlatform, Brand, MonitorProject, MonitorRun, Prompt, PromptSet
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+    from app.geo_monitoring.services.observation_scope import (
+        ObservationScopeRequest,
+        resolve_observation_scope,
+    )
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
+
+    ensure_fact_tables(db)
+    init_segment_ids(session_factory)
+    project = MonitorProject(project_name="fp-cache", status="active", timezone="Asia/Shanghai")
+    db.add(project)
+    db.flush()
+    prompt_set = PromptSet(project_id=project.id, set_name="s", version_no="v1", status="active", prompt_count=1)
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(prompt_set_id=prompt_set.id, prompt_code="p1", prompt_text="q", contains_brand=False, enabled=True, sort_order=0)
+    db.add(prompt)
+    db.flush()
+    platform = AIPlatform(platform_code="qwen", platform_name="通义", adapter_type="openai_compatible", enabled=True)
+    db.add(platform)
+    db.flush()
+    eligible = MonitorRun(
+        run_no="FP-1", project_id=project.id, prompt_set_id=prompt_set.id,
+        prompt_set_version="v1", brand_scope_version="bs-v1", collection_source="official",
+        normalization_version=CURRENT_NORMALIZATION_VERSION, metric_version=CURRENT_METRIC_VERSION,
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION, fact_integrity_status="passed",
+        platform_codes=["qwen"], status="completed", collection_status="completed",
+        analysis_status="completed", completed_at=datetime(2026, 7, 10, 10, 0, 0),
+        finished_at=datetime(2026, 7, 10, 10, 0, 0), total_tasks=1, expected_query_count=1,
+        succeeded_tasks=1, valid_answer_count=1,
+    )
+    running = MonitorRun(
+        run_no="FP-R", project_id=project.id, prompt_set_id=prompt_set.id,
+        prompt_set_version="v1", brand_scope_version="bs-v1", collection_source="official",
+        normalization_version=CURRENT_NORMALIZATION_VERSION, metric_version=CURRENT_METRIC_VERSION,
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION, fact_integrity_status="pending",
+        platform_codes=["qwen"], status="analyzing", collection_status="completed",
+        analysis_status="running", completed_at=datetime(2026, 7, 10, 12, 0, 0),
+        finished_at=None, total_tasks=1, expected_query_count=1, succeeded_tasks=1, valid_answer_count=1,
+    )
+    db.add_all([eligible, running])
+    db.flush()
+    obs = Observation(
+        id=next_segment_id(), project_id=project.id, run_id=running.id, prompt_id=prompt.id,
+        platform_code="qwen", status="success", is_valid=True, contains_brand=False,
+        raw_text="v1", normalized_text="v1",
+    )
+    db.add(obs)
+    db.commit()
+
+    def key():
+        scope = resolve_observation_scope(
+            db,
+            ObservationScopeRequest(
+                project_id=project.id,
+                start_at=datetime(2026, 7, 10, 0, 0, 0),
+                end_at=datetime(2026, 7, 10, 23, 59, 59),
+            ),
+        )
+        return build_analytics_cache_key(
+            project=project, window_days=7, revision="x",
+            endpoint="dashboard_overview", params={},
+            data_fingerprint=scope.data_fingerprint,
+            scope_meta_fingerprint=scope.scope_meta_fingerprint,
+        )
+
+    first = key()
+    assert first.count(":") >= 8
+    obs.raw_text = "mutated"
+    obs.normalized_text = "mutated"
+    db.commit()
+    assert key() == first
+    running.status = "completed"
+    running.analysis_status = "completed"
+    running.fact_integrity_status = "passed"
+    running.finished_at = datetime(2026, 7, 10, 12, 30, 0)
+    db.commit()
+    assert key() != first
+    shutdown_id_generator()

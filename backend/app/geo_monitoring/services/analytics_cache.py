@@ -19,10 +19,11 @@ from app.core.config import Settings, settings as global_settings
 from app.core.timezone import to_store
 from app.geo_monitoring.models import Brand, MonitorProject
 from app.geo_monitoring.services.analysis_scope import AnalysisScope
+from app.geo_monitoring.services.observation_scope import ObservationScope
 
 logger = logging.getLogger(__name__)
 
-_CACHE_KEY_PREFIX = "geo:analytics:v1"
+_CACHE_KEY_PREFIX = "geo:analytics:v2"
 _LOCK_KEY_PREFIX = f"{_CACHE_KEY_PREFIX}:lock"
 _LOCK_VALUE = "1"
 
@@ -118,11 +119,26 @@ def standard_window_bounds(
 
 
 def canonical_window_days(
-    scope: AnalysisScope,
+    scope: AnalysisScope | ObservationScope,
     *,
     now: datetime,
+    request_start_at: datetime | None = None,
+    request_end_at: datetime | None = None,
 ) -> CanonicalWindowDays | None:
-    if scope.mode != "daily_latest":
+    if isinstance(scope, ObservationScope):
+        timezone_name = None
+        # ObservationScope has no timezone; caller should pass bounds for canonicity.
+        start = request_start_at
+        end = request_end_at
+        if start is None or end is None:
+            return None
+        # Resolve timezone via project id is not available here; use Asia/Shanghai only for
+        # bound comparison when project timezone unknown — prefer request_start/end already
+        # matching standard_window_bounds output from caller.
+        # Without timezone on ObservationScope, require exact match against both 7/30 windows
+        # in a caller-provided timezone via comparing normalized ISO-less wall times.
+        return None  # Observation path: canonicity decided in cache_aside via request bounds
+    if scope.mode not in {"daily_latest", "compatible_cohort"}:
         return None
     if scope.requested_start_at is None or scope.requested_end_at is None:
         return None
@@ -134,12 +150,33 @@ def canonical_window_days(
         expected_start, expected_end = standard_window_bounds(
             scope.timezone, days, now=now  # type: ignore[arg-type]
         )
-        # 请求边界与标准窗口均规范到存储时区后再比较，兼容 aware/naive 入参。
         if actual_start == _normalize_bound_for_compare(
             expected_start, scope.timezone
         ) and actual_end == _normalize_bound_for_compare(
             expected_end, scope.timezone
         ):
+            return days  # type: ignore[return-value]
+    return None
+
+
+def _observation_canonical_window_days(
+    *,
+    timezone_name: str,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    now: datetime,
+) -> CanonicalWindowDays | None:
+    if start_at is None or end_at is None:
+        return None
+    actual_start = _normalize_bound_for_compare(start_at, timezone_name)
+    actual_end = _normalize_bound_for_compare(end_at, timezone_name)
+    for days in (7, 30):
+        expected_start, expected_end = standard_window_bounds(
+            timezone_name, days, now=now  # type: ignore[arg-type]
+        )
+        if actual_start == _normalize_bound_for_compare(
+            expected_start, timezone_name
+        ) and actual_end == _normalize_bound_for_compare(expected_end, timezone_name):
             return days  # type: ignore[return-value]
     return None
 
@@ -163,9 +200,16 @@ def build_analytics_cache_key(
     revision: str,
     endpoint: str,
     params: dict[str, Any],
+    data_fingerprint: str | None = None,
+    scope_meta_fingerprint: str | None = None,
 ) -> str:
     tenant_id = project.tenant_id if project.tenant_id is not None else 0
     digest = _params_hash(params)
+    if data_fingerprint is not None and scope_meta_fingerprint is not None:
+        return (
+            f"{_CACHE_KEY_PREFIX}:{tenant_id}:{project.id}:{window_days}:"
+            f"{data_fingerprint}:{scope_meta_fingerprint}:{endpoint}:{digest}"
+        )
     return (
         f"{_CACHE_KEY_PREFIX}:{tenant_id}:{project.id}:{window_days}:"
         f"{revision}:{endpoint}:{digest}"
@@ -370,34 +414,68 @@ def cache_aside_get_or_build(
     db: Session,
     *,
     project: MonitorProject,
-    scope: AnalysisScope,
+    scope: AnalysisScope | ObservationScope,
     endpoint: str,
     params: dict[str, Any],
     builder: Callable[[], dict[str, Any]],
     cache: AnalyticsCache | None = None,
     settings: Settings | None = None,
     now: datetime | None = None,
+    request_start_at: datetime | None = None,
+    request_end_at: datetime | None = None,
 ) -> dict[str, Any]:
-    """Canonical 窗口 + 默认参数才走 Redis；否则直接 builder。"""
+    """Canonical 窗口 + 默认参数才走 Redis；否则直接 builder。
+
+    ObservationScope 路径：缓存键同时包含 ``data_fingerprint`` 与
+    ``scope_meta_fingerprint``，避免 eligible-only key 返回陈旧 excluded_*。
+    """
     cfg = settings or global_settings
     if not cfg.ANALYTICS_CACHE_ENABLED:
         return builder()
     if not is_canonical_endpoint_params(endpoint, params):
         return builder()
-    clock = now or datetime.now(ZoneInfo(scope.timezone))
-    window = canonical_window_days(scope, now=clock)
+
+    timezone_name = (
+        scope.timezone
+        if isinstance(scope, AnalysisScope)
+        else project.timezone
+    )
+    clock = now or datetime.now(ZoneInfo(timezone_name))
+    if isinstance(scope, ObservationScope):
+        window = _observation_canonical_window_days(
+            timezone_name=timezone_name,
+            start_at=request_start_at,
+            end_at=request_end_at,
+            now=clock,
+        )
+    else:
+        window = canonical_window_days(scope, now=clock)
     if window is None:
         return builder()
 
     client = cache or get_analytics_cache(cfg)
-    revision = build_analytics_revision(db, project, scope, settings=cfg)
-    key = build_analytics_cache_key(
-        project=project,
-        window_days=window,
-        revision=revision,
-        endpoint=endpoint,
-        params=params,
-    )
+    if isinstance(scope, ObservationScope):
+        data_fp = scope.data_fingerprint
+        meta_fp = scope.scope_meta_fingerprint
+        revision = f"{data_fp}:{meta_fp}"
+        key = build_analytics_cache_key(
+            project=project,
+            window_days=window,
+            revision=revision,
+            endpoint=endpoint,
+            params=params,
+            data_fingerprint=data_fp,
+            scope_meta_fingerprint=meta_fp,
+        )
+    else:
+        revision = build_analytics_revision(db, project, scope, settings=cfg)
+        key = build_analytics_cache_key(
+            project=project,
+            window_days=window,
+            revision=revision,
+            endpoint=endpoint,
+            params=params,
+        )
     cached = client.get_json(key)
     if cached is not None:
         return cached

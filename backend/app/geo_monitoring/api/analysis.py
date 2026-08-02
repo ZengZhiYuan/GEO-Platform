@@ -276,52 +276,15 @@ def trigger_run_analysis(
 
 
 @router.get("/runs/{run_id}/analysis", summary="获取运行平台指标与洞察")
-
-# 获取运行各平台的确定性指标与 Agent 洞察
-
 def get_run_analysis(
-
     run_id: int = Path(..., ge=1),
-
     db: Session = Depends(get_db),
-
 ) -> dict:
-
-    run = get_run(db, run_id)
-
-    rows = list(
-
-        db.execute(
-
-            select(PlatformAnalysis).where(
-
-                PlatformAnalysis.run_id == run_id,
-
-                PlatformAnalysis.is_deleted.is_(False),
-
-            )
-
-        )
-
-        .scalars()
-
-        .all()
-
+    from app.geo_monitoring.services.observation_readers import (
+        build_run_analysis_payload,
     )
 
-    return success(
-
-        {
-
-            "run_id": run_id,
-
-            "analysis_status": run.analysis_status,
-
-            "platforms": [_platform_analysis_payload(row) for row in rows],
-
-        }
-
-    )
+    return success(build_run_analysis_payload(db, run_id))
 
 
 

@@ -85,6 +85,9 @@ def list_project_trends(
     ),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
+    prompt_ids: list[int] | None = Query(
+        None, description="监测问题 Prompt ID，可重复 query"
+    ),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db),
@@ -100,6 +103,7 @@ def list_project_trends(
         platform_scope=platform_scope,
         start_at=start_at,
         end_at=end_at,
+        prompt_ids=normalize_id_list(prompt_ids),
         page=page,
         page_size=page_size,
     )

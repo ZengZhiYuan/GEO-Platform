@@ -702,3 +702,48 @@ def _normalize_bound(value: datetime, project_timezone: str) -> datetime:
     else:
         aware = value.astimezone(zone)
     return to_store(aware)
+
+
+def observation_scope_payload(
+    scope: ObservationScope,
+    *,
+    mode: Literal["single_run", "latest_run", "daily_latest", "compatible_cohort"],
+    timezone: str,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Serialize ObservationScope into API ``data_scope`` envelope."""
+    eligible = scope.eligible
+    versions = eligible.versions
+    return {
+        "mode": mode,
+        "anchor_run_id": eligible.anchor_run_id,
+        "run_ids": list(eligible.run_ids),
+        "run_count": len(eligible.run_ids),
+        "start_at": start_at,
+        "end_at": end_at,
+        "timezone": timezone,
+        "prompt_set_version": versions.prompt_set_version if versions else None,
+        "brand_scope_version": versions.brand_scope_version if versions else None,
+        "collection_source": versions.collection_source if versions else None,
+        "normalization_version": versions.normalization_version if versions else None,
+        "metric_version": versions.metric_version if versions else None,
+        "fact_schema_version": versions.fact_schema_version if versions else None,
+        "excluded_in_progress_run_count": eligible.exclusions.in_progress,
+        "excluded_incompatible_run_count": eligible.exclusions.incompatible,
+        "excluded_integrity_failed_run_count": eligible.exclusions.integrity_failed,
+    }
+
+
+def resolve_scope_mode(
+    *,
+    run_id: int | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    latest_snapshot: bool,
+) -> Literal["single_run", "latest_run", "daily_latest", "compatible_cohort"]:
+    if run_id is not None:
+        return "single_run"
+    if latest_snapshot or (start_at is None and end_at is None):
+        return "latest_run"
+    return "compatible_cohort"

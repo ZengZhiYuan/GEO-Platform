@@ -1507,7 +1507,11 @@ class AnalysisDataScopeRead(BaseModel):
     end_at: datetime | None = None
     timezone: str
     prompt_set_version: str | None = None
+    brand_scope_version: str | None = None
     collection_source: str | None = None
+    normalization_version: int | None = None
+    metric_version: int | None = None
+    fact_schema_version: int | None = None
     excluded_in_progress_run_count: int = 0
     excluded_incompatible_run_count: int = 0
     excluded_integrity_failed_run_count: int = 0
