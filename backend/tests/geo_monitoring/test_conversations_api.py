@@ -182,7 +182,7 @@ def conversation_run(client, session_factory, monkeypatch):
     return seeded
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_questions_lists_answer_rows(client, conversation_run):
     """主表按回答粒度返回，字段对齐原型列。"""
     project_id = conversation_run["project_id"]
@@ -232,7 +232,7 @@ def test_conversation_questions_lists_answer_rows(client, conversation_run):
     assert "visibility_rate" not in row
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_questions_excludes_invalid_answer_rows(client, session_factory):
     """主表不展示失败任务或空正文回答。"""
     with session_factory() as db:
@@ -251,7 +251,7 @@ def test_conversation_questions_excludes_invalid_answer_rows(client, session_fac
     assert data["items"][0]["is_brand_mentioned"] is True
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_questions_unmentioned_sentiment_is_null(
     client, session_factory, monkeypatch
 ):
@@ -369,7 +369,7 @@ def test_conversation_questions_unmentioned_sentiment_is_null(
     assert row["platform_name"] == "通义千问"
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_questions_includes_core_keyword(client, session_factory):
     """主表带回核心词字段。"""
     with session_factory() as db:
@@ -388,7 +388,7 @@ def test_conversation_questions_includes_core_keyword(client, session_factory):
     assert row["prompt_type_label"]
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_questions_sorted_by_collected_at_desc(
     client, session_factory, monkeypatch
 ):
@@ -499,7 +499,7 @@ def test_conversation_questions_sorted_by_collected_at_desc(
     assert str(row["collected_at"]).startswith("2026-06-01T12:30:00")
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer seed; replaced by test_conversation_observation_filter_combo")
 def test_conversation_questions_keyword_filter(client, conversation_run):
     project_id = conversation_run["project_id"]
     response = client.get(
@@ -634,7 +634,7 @@ def _seed_taxonomy_conversation_run(db) -> dict[str, Any]:
     }
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer seed; replaced by test_conversation_observation_filter_combo")
 def test_conversation_questions_prompt_ids_filter(client, session_factory):
     with session_factory() as db:
         seeded = _seed_taxonomy_conversation_run(db)
@@ -668,7 +668,7 @@ def test_conversation_questions_prompt_ids_filter(client, session_factory):
     assert foreign["data"]["items"] == []
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_questions_export_respects_prompt_ids_filter(
     client, session_factory
 ):
@@ -698,7 +698,7 @@ def test_conversation_questions_export_respects_prompt_ids_filter(
     assert "杭州最值得去的景点有哪些？" in rows[1][4]
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer seed; replaced by test_conversation_observation_filter_combo")
 def test_conversation_questions_platform_codes_filter(client, conversation_run):
     project_id = conversation_run["project_id"]
     response = client.get(
@@ -713,7 +713,7 @@ def test_conversation_questions_platform_codes_filter(client, conversation_run):
     assert conversation_run["prompt_a_id"] in {item["prompt_id"] for item in items}
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_questions_lists_all_runs_and_supports_filters(
     client, session_factory, monkeypatch
 ):
@@ -899,7 +899,7 @@ def test_conversation_questions_lists_all_runs_and_supports_filters(
     assert answers_scoped["items"][0]["run_id"] == older_run_id
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_question_answers_detail(client, conversation_run):
     project_id = conversation_run["project_id"]
     prompt_id = conversation_run["prompt_a_id"]
@@ -955,7 +955,7 @@ def test_conversation_question_answers_detail(client, conversation_run):
     assert qwen_item["search_keywords"] == []
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_question_answers_returns_both_citation_and_reference(
     client, conversation_run, session_factory
 ):
@@ -991,7 +991,7 @@ def test_conversation_question_answers_returns_both_citation_and_reference(
     assert by_no[2]["is_citation"] is False
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_answer_exposes_reasoning_summary_from_record(
     client, conversation_run, session_factory
 ):
@@ -1036,7 +1036,7 @@ def test_conversation_answer_exposes_reasoning_summary_from_record(
     assert "reasoning_content" not in qwen_item
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_question_answers_empty_citations_and_brands(
     client, session_factory, monkeypatch
 ):
@@ -1419,7 +1419,7 @@ def test_conversation_questions_all_invalid_answers_yield_null_rates(
     assert row["average_rank"] is None
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_questions_deduplicates_platform_codes(client, conversation_run):
     project_id = conversation_run["project_id"]
     response = client.get(
@@ -1433,7 +1433,7 @@ def test_conversation_questions_deduplicates_platform_codes(client, conversation
     assert {item["platform_code"] for item in items} == {"qwen"}
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_question_answers_db_pagination(client, conversation_run):
     project_id = conversation_run["project_id"]
     prompt_id = conversation_run["prompt_a_id"]
@@ -1447,7 +1447,7 @@ def test_conversation_question_answers_db_pagination(client, conversation_run):
     assert len(body["data"]["items"]) == 1
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_answer_brand_results_molizhishu_rank(client, session_factory):
     """molizhishu run：brand_results 暴露 provider effective_rank 与冲突信息。"""
     with session_factory() as db:
@@ -1613,7 +1613,7 @@ def test_conversation_answer_brand_results_molizhishu_rank(client, session_facto
     assert competitor_row["rank_conflict"] is False
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_answer_brand_results_local_rank_by_first_position(
     client, session_factory
 ):
@@ -1748,7 +1748,7 @@ def test_conversation_answer_brand_results_local_rank_by_first_position(
     assert target_row["rank_conflict"] is None
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_answer_brand_results_rank_null_when_unavailable(
     client, session_factory
 ):
@@ -2060,7 +2060,7 @@ def test_conversation_questions_brand_directed_nulls_natural_metrics(
     assert organic_item["share_of_voice"] is not None
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer seed; replaced by test_conversation_observation_contains_brand_envelope")
 def test_conversation_question_answers_envelope_contains_brand(
     client, brand_directed_run
 ):
@@ -2080,7 +2080,7 @@ def test_conversation_question_answers_envelope_contains_brand(
         assert "contains_brand" not in item
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer seed; replaced by test_conversation_observation_contains_brand_envelope")
 def test_conversation_question_answers_envelope_contains_brand_organic(
     client, brand_directed_run
 ):
@@ -2096,7 +2096,7 @@ def test_conversation_question_answers_envelope_contains_brand_organic(
     assert body["data"]["contains_brand"] is False
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_question_answers_inconsistent_snapshot_raises(
     client, session_factory
 ):
@@ -2321,7 +2321,7 @@ def _seed_period_conversation_runs(db) -> dict[str, Any]:
     }
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer seed; replaced by test_conversation_observation_period_data_scope_and_export")
 def test_conversation_questions_period_lists_answer_rows_and_exposes_data_scope(
     client, session_factory
 ):
@@ -2351,7 +2351,7 @@ def test_conversation_questions_period_lists_answer_rows_and_exposes_data_scope(
     }
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer seed; replaced by test_conversation_observation_period_data_scope_and_export")
 def test_conversation_question_answers_period_includes_run_id_run_no(
     client, session_factory
 ):
@@ -2377,7 +2377,7 @@ def test_conversation_question_answers_period_includes_run_id_run_no(
     assert by_run[seeded["run2_id"]]["run_no"] == seeded["run2_no"]
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer seed; replaced by test_conversation_observation_period_data_scope_and_export")
 def test_conversation_questions_export_matches_period_scope_without_json_envelope(
     client, session_factory
 ):
@@ -2403,7 +2403,7 @@ def test_conversation_questions_export_matches_period_scope_without_json_envelop
     assert all(row[4] for row in rows[1:])  # 问题内容列非空
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_apis_empty_when_period_has_no_eligible_runs(
     client, session_factory
 ):
@@ -2461,7 +2461,7 @@ def test_conversation_apis_empty_when_period_has_no_eligible_runs(
     assert tags_data["answer_count"] == 0
 
 
-@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed only (aggregates/detail variants); live contracts covered by Observation replacements")
 def test_conversation_questions_single_run_applies_answer_collected_at_filter(
     client, session_factory
 ):
@@ -2624,5 +2624,177 @@ def test_conversation_detail_batch_query_count(client, session_factory):
         assert body["code"] == 0, body
         assert len(statements) <= 24, f"too many SELECTs: {len(statements)}"
         assert len(statements) >= 3
+    finally:
+        _shutdown_t16_conv()
+
+
+def test_conversation_observation_filter_combo(client, session_factory):
+    """keyword + platform_codes + prompt_ids against Observation seeds."""
+    seeded = _seed_t16_conv(session_factory, with_running=False, with_invalid=False)
+    try:
+        keyword_only = _get_conversation_rows(
+            client,
+            seeded["project_id"],
+            keyword="杭州",
+            page_size=50,
+        )
+        assert keyword_only["total"] == 2
+        assert {row["prompt_id"] for row in keyword_only["items"]} == {
+            seeded["prompt_b_id"]
+        }
+
+        platform_only = _get_conversation_rows(
+            client,
+            seeded["project_id"],
+            platform_codes=["qwen"],
+            page_size=50,
+        )
+        assert platform_only["total"] == 2
+        assert {row["platform_code"] for row in platform_only["items"]} == {"qwen"}
+
+        combo = _get_conversation_rows(
+            client,
+            seeded["project_id"],
+            keyword="杭州",
+            platform_codes=["qwen"],
+            prompt_ids=[seeded["prompt_b_id"]],
+            page_size=50,
+        )
+        assert combo["total"] == 1
+        assert combo["items"][0]["prompt_id"] == seeded["prompt_b_id"]
+        assert combo["items"][0]["platform_code"] == "qwen"
+        assert combo["items"][0]["answer_id"] in seeded["all_valid_observation_ids"]
+    finally:
+        _shutdown_t16_conv()
+
+
+def test_conversation_observation_period_data_scope_and_export(
+    client, session_factory
+):
+    """Period list exposes data_scope; export matches in-window Observation rows."""
+    from tests.geo_monitoring._task16_observation_seeds import (
+        seed_observation_period_project as _seed_t16_period,
+    )
+
+    seeded = _seed_t16_period(session_factory)
+    try:
+        period_params = {
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-02T23:59:59",
+        }
+        body = client.get(
+            f"/api/geo-monitoring/projects/{seeded['project_id']}/conversation-questions",
+            params=period_params,
+        ).json()
+        assert body["code"] == 0, body
+        data = body["data"]
+        assert data["data_scope"]["mode"] == "compatible_cohort"
+        assert set(data["data_scope"]["run_ids"]) == {
+            seeded["run1_id"],
+            seeded["run2_id"],
+        }
+        assert seeded["out_run_id"] not in data["data_scope"]["run_ids"]
+        assert data["total"] == 2
+        assert {item["run_id"] for item in data["items"]} == {
+            seeded["run1_id"],
+            seeded["run2_id"],
+        }
+        assert {item["answer_id"] for item in data["items"]} == {
+            seeded["run1_observation_id"],
+            seeded["run2_observation_id"],
+        }
+
+        export = client.get(
+            f"/api/geo-monitoring/projects/{seeded['project_id']}/"
+            "conversation-questions/export",
+            params={**period_params, "format": "csv"},
+        )
+        assert export.status_code == 200
+        text = export.content.decode("utf-8-sig")
+        assert "data_scope" not in text
+        rows = list(csv.reader(io.StringIO(text)))
+        assert rows[0][0] == "AI平台"
+        assert len(rows) == 3
+        assert all(row[4] for row in rows[1:])
+    finally:
+        _shutdown_t16_conv()
+
+
+def test_conversation_observation_contains_brand_envelope(client, session_factory):
+    """Detail envelope contains_brand from Observation snapshot; items omit field."""
+    seeded = _seed_t16_conv(session_factory, with_running=False, with_invalid=False)
+    try:
+        brand = client.get(
+            f"/api/geo-monitoring/projects/{seeded['project_id']}/"
+            f"conversation-questions/{seeded['prompt_b_id']}/answers",
+            params={"run_id": seeded["run_id"]},
+        ).json()
+        assert brand["code"] == 0, brand
+        assert brand["data"]["contains_brand"] is True
+        for item in brand["data"]["items"]:
+            assert "contains_brand" not in item
+            assert item["brand_results"]
+            assert item["brand_results"][0]["rank"] == 1
+
+        organic = client.get(
+            f"/api/geo-monitoring/projects/{seeded['project_id']}/"
+            f"conversation-questions/{seeded['prompt_a_id']}/answers",
+            params={"run_id": seeded["run_id"]},
+        ).json()
+        assert organic["code"] == 0, organic
+        assert organic["data"]["contains_brand"] is False
+        for item in organic["data"]["items"]:
+            assert "contains_brand" not in item
+    finally:
+        _shutdown_t16_conv()
+
+
+def test_conversation_observation_brand_identity_provider_only(
+    client, session_factory
+):
+    """Configured brand → brand_id; provider_only → brand_identity_id only."""
+    seeded = _seed_t16_conv(
+        session_factory,
+        with_running=False,
+        with_invalid=False,
+        with_provider_only=True,
+    )
+    try:
+        obs_id = seeded["detail_observation_id"]
+        answer = client.get(f"/api/geo-monitoring/answers/{obs_id}").json()
+        assert answer["code"] == 0, answer
+        results = answer["data"]["brand_results"]
+        configured = next(
+            row for row in results if row.get("brand_id") == seeded["target_brand_id"]
+        )
+        assert configured["brand_identity_id"] is None
+        provider = next(
+            row
+            for row in results
+            if row.get("brand_identity_id") == seeded["provider_brand_identity_id"]
+        )
+        assert provider["brand_id"] is None
+        assert 100_000_000_000 <= provider["brand_identity_id"] <= 999_999_999_999
+
+        conv = client.get(
+            f"/api/geo-monitoring/projects/{seeded['project_id']}/"
+            f"conversation-questions/{seeded['prompt_a_id']}/answers",
+            params={
+                "run_id": seeded["run_id"],
+                "platform_codes": ["qwen"],
+            },
+        ).json()
+        assert conv["code"] == 0, conv
+        detail = next(
+            item for item in conv["data"]["items"] if item["answer_id"] == obs_id
+        )
+        conv_by_name = {row["brand_name"]: row for row in detail["brand_results"]}
+        assert conv_by_name["杭州宋城"]["brand_id"] == seeded["target_brand_id"]
+        assert conv_by_name["杭州宋城"]["brand_identity_id"] is None
+        assert conv_by_name["未知乐园"]["brand_id"] is None
+        assert (
+            conv_by_name["未知乐园"]["brand_identity_id"]
+            == seeded["provider_brand_identity_id"]
+        )
     finally:
         _shutdown_t16_conv()

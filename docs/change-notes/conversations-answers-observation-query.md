@@ -39,6 +39,7 @@ Task 16：答案详情 / 运行答案列表 / AI 对话记录主表与问题下�
 ## 测试
 
 - Observation 回归：`test_answer_id_*`、`test_conversations_match_all_valid_scope`、`test_conversation_*_observation*` / batch query_count
+- Fix1 补测：`test_conversation_observation_filter_combo`、`test_conversation_observation_period_data_scope_and_export`、`test_conversation_observation_contains_brand_envelope`、`test_conversation_observation_brand_identity_provider_only`
 - 旧 Answer/QueryTask 种子用例已窄化 skip，并指向上述替换
 
 ## 生命周期 / 配置

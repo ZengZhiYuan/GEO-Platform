@@ -36,6 +36,7 @@ __all__ = [
     "MAX_FACT_ID",
     "MIN_FACT_ID",
     "seed_observation_conversation_project",
+    "seed_observation_period_project",
     "shutdown_id_generator",
 ]
 
@@ -45,6 +46,7 @@ def seed_observation_conversation_project(
     *,
     with_running: bool = True,
     with_invalid: bool = True,
+    with_provider_only: bool = False,
     observation_ids: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """Eligible run with all_valid Observations + optional running/invalid rows."""
@@ -158,6 +160,11 @@ def seed_observation_conversation_project(
         db.flush()
         scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
         target_scope = next(s for s in scopes if s.brand_role == "target")
+        provider_scope = None
+        if with_provider_only:
+            provider_scope = brand_facts_repo.ensure_provider_only_run_brand_scope(
+                db, run, display_name="未知乐园"
+            )
 
         pairs = (
             (prompt_a.id, "qwen"),
@@ -170,6 +177,7 @@ def seed_observation_conversation_project(
             assigned_ids.append(next_segment_id())
 
         all_valid_ids: list[int] = []
+        detail_obs_id: int | None = None
         for index, ((prompt_id, platform_code), obs_id) in enumerate(
             zip(pairs, assigned_ids, strict=True)
         ):
@@ -201,6 +209,8 @@ def seed_observation_conversation_project(
             db.add(obs)
             db.flush()
             all_valid_ids.append(obs.id)
+            if index == 0:
+                detail_obs_id = obs.id
             db.add(
                 ObservationCitation(
                     id=next_segment_id(),
@@ -234,14 +244,31 @@ def seed_observation_conversation_project(
                     run_brand_scope_id=target_scope.id,
                     is_mentioned=True,
                     mention_count=1,
-                    first_position=0,
-                    rank_no=1,
+                    first_position=0 if index != 0 or not with_provider_only else 10,
+                    rank_no=1 if index != 0 or not with_provider_only else 2,
                     rank_source="local",
                     rank_source_detail="first_position",
                     sentiment_label="positive",
                     analysis_version=CURRENT_NORMALIZATION_VERSION,
                 )
             )
+            if with_provider_only and index == 0 and provider_scope is not None:
+                # Provider-only brand mentioned earlier → local rank 1.
+                db.add(
+                    ObservationBrand(
+                        id=next_segment_id(),
+                        observation_id=obs.id,
+                        run_brand_scope_id=provider_scope.id,
+                        is_mentioned=True,
+                        mention_count=1,
+                        first_position=0,
+                        rank_no=1,
+                        rank_source="local",
+                        rank_source_detail="first_position",
+                        sentiment_label="neutral",
+                        analysis_version=CURRENT_NORMALIZATION_VERSION,
+                    )
+                )
 
         invalid_id = None
         if with_invalid:
@@ -355,4 +382,153 @@ def seed_observation_conversation_project(
             "invalid_observation_id": invalid_id,
             "running_observation_id": running_obs_id,
             "target_scope_id": target_scope.id,
+            "detail_observation_id": detail_obs_id,
+            "provider_brand_identity_id": (
+                provider_scope.brand_identity_id if provider_scope is not None else None
+            ),
+        }
+
+
+def seed_observation_period_project(session_factory) -> dict[str, Any]:
+    """Two in-window eligible runs + one outside-window run for period/export."""
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        project = MonitorProject(
+            project_name="task16-period-obs",
+            status="active",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        db.add(target)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="t16-period",
+            version_no="v1",
+            status="active",
+            prompt_count=1,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="period-q1",
+            prompt_text="期间哪家文旅品牌更值得推荐？",
+            prompt_type="brand_recommendation",
+            contains_brand=False,
+            enabled=True,
+            sort_order=0,
+        )
+        db.add(prompt)
+        db.flush()
+        existing = db.execute(
+            select(AIPlatform).where(AIPlatform.platform_code == "qwen")
+        ).scalar_one_or_none()
+        if existing is None:
+            db.add(
+                AIPlatform(
+                    platform_code="qwen",
+                    platform_name="通义",
+                    adapter_type="openai_compatible",
+                    enabled=True,
+                )
+            )
+            db.flush()
+
+        # Outside window (June) + two in-window days (July 1 / July 2).
+        run_specs = (
+            ("T16-PERIOD-OUT", datetime(2026, 6, 15, 12, 0, 0), "窗外回答"),
+            ("T16-PERIOD-1", datetime(2026, 7, 1, 18, 0, 0), "第一天回答"),
+            ("T16-PERIOD-2", datetime(2026, 7, 2, 15, 0, 0), "第二天回答"),
+        )
+        run_ids: dict[str, int] = {}
+        observation_ids: dict[str, int] = {}
+        for run_no, completed_at, text in run_specs:
+            run = MonitorRun(
+                run_no=run_no,
+                project_id=project.id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                brand_scope_version="bs-v1",
+                collection_source="official",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+                metric_version=CURRENT_METRIC_VERSION,
+                fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                fact_integrity_status="passed",
+                platform_codes=["qwen"],
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                completed_at=completed_at,
+                finished_at=completed_at,
+                total_tasks=1,
+                expected_query_count=1,
+                succeeded_tasks=1,
+                valid_answer_count=1,
+            )
+            db.add(run)
+            db.flush()
+            run_ids[run_no] = run.id
+            scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+            target_scope = next(s for s in scopes if s.brand_role == "target")
+            obs_id = next_segment_id()
+            observation_ids[run_no] = obs_id
+            db.add(
+                Observation(
+                    id=obs_id,
+                    project_id=project.id,
+                    run_id=run.id,
+                    prompt_id=prompt.id,
+                    platform_code="qwen",
+                    status="success",
+                    is_valid=True,
+                    contains_brand=False,
+                    raw_text=f"{text} 推荐目标品牌。",
+                    normalized_text=f"{text} 推荐目标品牌。",
+                    model_name="qwen-model",
+                    # collected_at outside request window: period must use Run.completed_at.
+                    collected_at=datetime(2025, 1, 1, 0, 0, 0),
+                    normalization_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+            db.flush()
+            db.add(
+                ObservationBrand(
+                    id=next_segment_id(),
+                    observation_id=obs_id,
+                    run_brand_scope_id=target_scope.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=0,
+                    rank_no=1,
+                    rank_source="local",
+                    rank_source_detail="first_position",
+                    sentiment_label="positive",
+                    analysis_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+
+        db.commit()
+        return {
+            "project_id": project.id,
+            "prompt_id": prompt.id,
+            "run1_id": run_ids["T16-PERIOD-1"],
+            "run2_id": run_ids["T16-PERIOD-2"],
+            "out_run_id": run_ids["T16-PERIOD-OUT"],
+            "run1_no": "T16-PERIOD-1",
+            "run2_no": "T16-PERIOD-2",
+            "run1_observation_id": observation_ids["T16-PERIOD-1"],
+            "run2_observation_id": observation_ids["T16-PERIOD-2"],
         }

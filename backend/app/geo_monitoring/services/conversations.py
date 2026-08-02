@@ -1388,14 +1388,16 @@ def list_conversation_questions(
     if _pre_resolved_scope is not None:
         project = require_active_project(db, project_id)
         scope = _pre_resolved_scope
+        # Multi-run period/cohort: do not force single_run just because anchor run_id is set.
+        mode = resolve_scope_mode(
+            run_id=run_id if run_ids is None else None,
+            start_at=start_at,
+            end_at=end_at,
+            latest_snapshot=False,
+        )
         data_scope = observation_scope_payload(
             scope,
-            mode=resolve_scope_mode(
-                run_id=run_id,
-                start_at=start_at,
-                end_at=end_at,
-                latest_snapshot=False,
-            ),
+            mode=mode,
             timezone=project.timezone,
             start_at=start_at,
             end_at=end_at,
@@ -1440,7 +1442,7 @@ def list_conversation_questions(
     use_time_filter = (
         start_at is not None or end_at is not None
     ) and (
-        run_id is not None
+        (run_ids is None and run_id is not None)
         or (run_ids is not None and len(tuple(run_ids)) == 1)
     )
     observations, total = load_observation_page(
@@ -2061,7 +2063,7 @@ def list_conversation_question_answers(
     use_time_filter = (
         start_at is not None or end_at is not None
     ) and (
-        run_id is not None
+        (run_ids is None and run_id is not None)
         or (run_ids is not None and len(tuple(run_ids)) == 1)
     )
     observations, total = load_observation_page(
