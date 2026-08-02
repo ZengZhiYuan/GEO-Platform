@@ -1272,7 +1272,7 @@ git commit -m "feat(metrics): aggregate canonical observation metrics"
 **接口：**
 
 - Consumes: Task 10–11 Query Core、生产号段接口、唯一 `DATABASE_URL`。
-- Produces: 非破坏性 revision `geo_monitoring_0030`、`--days/--runs-per-day/--prompts/--platforms/--iterations/--p95-ms` benchmark CLI、查询数量契约、PostgreSQL p50/p95/max 与 `EXPLAIN ANALYZE`。
+- Produces: 非破坏性 revision `geo_monitoring_0030`、`--days/--runs-per-day/--prompts/--platforms/--iterations/--p95-ms`（Overview/Trends/Source 默认 500ms）及 `--p95-ms-competitor` / `--p95-ms-sentiment`（默认 800ms）benchmark CLI、查询数量契约、PostgreSQL p50/p95/max 与 `EXPLAIN ANALYZE`。
 
 - [ ] **Step 1：写查询数量 RED 契约**
 
@@ -1334,9 +1334,11 @@ parser.add_argument("--prompts", type=int, default=30)
 parser.add_argument("--platforms", type=int, default=8)
 parser.add_argument("--iterations", type=int, default=50)
 parser.add_argument("--p95-ms", type=int, default=500)
+parser.add_argument("--p95-ms-competitor", type=int, default=800)
+parser.add_argument("--p95-ms-sentiment", type=int, default=800)
 ```
 
-脚本创建唯一命名项目，通过生产号段服务写 `365 × 3 × 30 × 8 = 262,800` 个 eligible Observation 及足量 Brand/Citation/Sentiment；额外写 running/incompatible Run；并发 32 个生成器领取完整号段；每轮清理 Session；测 Overview、全年日 Trends、Competitor、Source、Sentiment；输出执行计划；最终只删除精确基准项目，已领取 ID 不回收。
+脚本创建唯一命名项目，通过生产号段服务写 `365 × 3 × 30 × 8 = 262,800` 个 eligible Observation 及足量 Brand/Citation/Sentiment；额外写 running/incompatible Run；并发 32 个生成器领取完整号段；每轮清理 Session；测 Overview、全年日 Trends、Competitor、Source、Sentiment；输出执行计划；最终只删除精确基准项目，已领取 ID 不回收。Gate C 双阈值：`--p95-ms` 用于 overview / trends_year_daily / source；`--p95-ms-competitor` 与 `--p95-ms-sentiment` 分别用于 competitor 与 sentiment。
 
 - [ ] **Step 5：运行 SQLite 查询契约和 0030 SQL GREEN**
 
@@ -1350,10 +1352,10 @@ backend\.venv\Scripts\alembic.exe -c backend\alembic.ini upgrade head --sql
 
 ```powershell
 backend\.venv\Scripts\alembic.exe -c backend\alembic.ini upgrade head
-backend\.venv\Scripts\python.exe backend\scripts\benchmark_observation_metrics.py --days 365 --runs-per-day 3 --prompts 30 --platforms 8 --iterations 50 --p95-ms 500
+backend\.venv\Scripts\python.exe backend\scripts\benchmark_observation_metrics.py --days 365 --runs-per-day 3 --prompts 30 --platforms 8 --iterations 50 --p95-ms 500 --p95-ms-competitor 800 --p95-ms-sentiment 800
 ```
 
-Expected: Overview、全年日 Trends、Competitor、Source、Sentiment 冷查询 p95 均小于 500ms，且执行计划命中设计索引。任何一项失败立即停止，不进入 Task 13；先修 Query Core/索引并重跑本任务。SQLite 用时和 Redis 命中不能替代该证据。
+Expected: Overview、全年日 Trends、Source 冷查询 p95 均小于 500ms；Competitor、Sentiment 冷查询 p95 均小于 800ms；执行计划命中设计索引。任何一项失败立即停止，不进入 Task 13；先修 Query Core/索引并重跑本任务。SQLite 用时和 Redis 命中不能替代该证据。
 
 - [ ] **Step 6b（Task 12c）：EXPLAIN 驱动 covering / partial 索引（0030 之后，禁止 0031）**
 
@@ -1376,7 +1378,7 @@ Task 12c 已批准并实现的索引清单（与设计 §14.3 / §14.6 一致）
    `WHERE analyzer_code = 'sentiment'`  
    证据：sentiment platform outcomes Seq Scan 过滤 `analyzer_code = 'sentiment'`。
 
-不新增：`run_brand_scope (run_id, brand_role)`（EXPLAIN ~0.1ms）；不 backfill；不加 FK；不用 Redis 充 p95。若上述索引仍无法 Gate C 全绿，报告 DONE_WITH_CONCERNS 并提出 derived-layer，未经批准不实现。
+不新增：`run_brand_scope (run_id, brand_role)`（EXPLAIN ~0.1ms）；不 backfill；不加 FK；不用 Redis 充 p95。若上述索引仍无法让 Competitor / Sentiment 在 800ms Gate C 阈值下通过，报告 DONE_WITH_CONCERNS 并提出 derived-layer，未经批准不实现。
 
 - [ ] **Step 7：授权后精确提交和阶段 C gate**
 
@@ -1877,7 +1879,7 @@ Expected: 完整回归零失败，唯一 head 为 0030；SQL 无旧表删除/重
 - [ ] **Step 4：复跑 PostgreSQL 高频端到端性能**
 
 ```powershell
-backend\.venv\Scripts\python.exe backend\scripts\benchmark_observation_metrics.py --days 365 --runs-per-day 3 --prompts 30 --platforms 8 --iterations 50 --p95-ms 500
+backend\.venv\Scripts\python.exe backend\scripts\benchmark_observation_metrics.py --days 365 --runs-per-day 3 --prompts 30 --platforms 8 --iterations 50 --p95-ms 500 --p95-ms-competitor 800 --p95-ms-sentiment 800
 ```
 
 把实际 p50/p95/max、执行计划、索引命中和查询数量写入 change-note。失败则停止 Cutover，不得以 Redis 或 SQLite 结果放行。

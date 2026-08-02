@@ -37,7 +37,7 @@
 - 支持时间、平台、单 Prompt、任意多 Prompt 和品牌组合筛选。
 - 多 Prompt 先合并回答池，再汇总分子、分母和排名观测；禁止平均单 Prompt 比率。
 - 数据大盘、趋势和竞品接口在相同筛选条件下返回一致数值。
-- 单项目支持 `30 Prompt × 8 Platform × 每日 1–3 Run`；一年约 87,600–262,800 条回答事实，高频规模下页面查询 p95 小于 500ms。
+- 单项目支持 `30 Prompt × 8 Platform × 每日 1–3 Run`；一年约 87,600–262,800 条回答事实，高频规模下常用大盘与全年日趋势 p95 小于 500ms，Competitor / Sentiment 冷查询 p95 小于 800ms。
 - 本次新增事实表继续使用 `BIGINT id` 关联，但主键由应用代码通过数据库号段生成严格 12 位十进制 ID，不使用数据库自增。
 - 新事实表不建立数据库 `FOREIGN KEY`；跨环境迁移原样保留号段 ID 和父子关联 ID，不重新编号。
 - 不改变现有同步 SQLAlchemy `Session` 和同步 Run/Repository 主调用链；号段服务提供同步取号核心，现有异步采集协程直接调用该同步核心，不为取号引入全链路异步化。
@@ -979,7 +979,7 @@ sentiment 状态连接扫描 citation 行。既有 `(observation_id, observation
 
 PostgreSQL 不会因为逻辑上的父子 ID 自动创建索引；迁移和 ORM metadata 测试必须逐项断言上述索引存在。`configured_brand_id_snapshot` 只是历史快照 ID，不建立外键，但仍可按实际查询需求建立普通索引。
 
-当前规模不需要按日期分区。只有单项目事实增长到百万级且执行计划证明索引不足时，才考虑按 Run 日期分区或增加物化层。Task 12c 在 SQL 聚合之后若 covering / partial 索引仍无法让 Competitor / Sentiment 冷查询 p95 小于 500ms，再评估 derived layer（按日/平台预聚合），不得用 Redis 替代该门禁。
+当前规模不需要按日期分区。只有单项目事实增长到百万级且执行计划证明索引不足时，才考虑按 Run 日期分区或增加物化层。Task 12c 在 SQL 聚合之后若 covering / partial 索引仍无法让 Competitor / Sentiment 冷查询 p95 小于 800ms（Gate C 用户批准阈值），再评估 derived layer（按日/平台预聚合），不得用 Redis 替代该门禁。
 
 ## 15. 缓存
 
@@ -1030,12 +1030,13 @@ TTL 建议 1–5 分钟。Run 首次进入 `EligibleRunScope`、退出 eligible�
 
 验收目标：
 
-- 高频规模下，常用大盘请求以及全年日趋势数据库冷查询 p95 小于 500ms。
+- 高频规模下，常用大盘请求（Overview）、Source 以及全年日趋势（Trends year-daily）数据库冷查询 p95 小于 500ms。
+- 同规模下 Competitor 与 Sentiment 冷查询 p95 小于 800ms（Gate C 双阈值；benchmark CLI 分别由 `--p95-ms` 与 `--p95-ms-competitor` / `--p95-ms-sentiment` 控制）。
 - Redis 命中不作为数据库性能验收结果。
 - 不允许 N+1。
 - 使用有限数量的集合聚合查询；Overview 可使用 CTE、条件聚合或 grouping sets 同时生成整体与平台分组。
 - 所有性能测试记录 PostgreSQL `EXPLAIN ANALYZE`，确认复合索引生效。
-- 性能验收必须覆盖 Overview、Trends、Competitor 和 Source；不得只用每日 1 Run 的基准结果推断每日 3 Run 的性能。
+- 性能验收必须覆盖 Overview、Trends、Competitor、Source 和 Sentiment；不得只用每日 1 Run 的基准结果推断每日 3 Run 的性能。
 - 性能验证分两道门禁：Query Core 完成后、业务读取器切换前，先用 PostgreSQL 合成数据验证关键 SQL 和索引可行性；全部读取器切换后再做端到端复验。若前置门禁无法达到目标，必须先优化查询、索引或重新评估受控派生层，不能把性能风险推迟到 Cutover 最后一步。
 
 ## 18. 切换策略
@@ -1063,7 +1064,7 @@ TTL 建议 1–5 分钟。Run 首次进入 `EligibleRunScope`、退出 eligible�
 
 1. 完成 EligibleRunScope、ObservationScope、Metric Registry/Engine、品牌排名、信源和情感查询核心。
 2. 使用同一黄金数据集验证单/多 Prompt、同日多 Run、失败语义、版本 cohort 和跨接口一致性。
-3. 在 PostgreSQL 高频规模数据上先执行关键 SQL 的冷查询与 `EXPLAIN ANALYZE`。未达到前置性能门禁时不得进入业务读取 Cutover。
+3. 在 PostgreSQL 高频规模数据上先执行关键 SQL 的冷查询与 `EXPLAIN ANALYZE`。未达到前置性能门禁（Overview / Trends year-daily / Source p95 &lt; 500ms；Competitor / Sentiment p95 &lt; 800ms）时不得进入业务读取 Cutover。
 4. 该阶段可以通过内部影子调用对比，但不得让同一个对外请求按“有无筛选”混用旧、新事实。
 
 ### 18.4 Cutover 与 Stabilize：切换业务但保留旧表
@@ -1146,7 +1147,7 @@ TTL 建议 1–5 分钟。Run 首次进入 `EligibleRunScope`、退出 eligible�
 - 通过代码搜索、应用遥测和数据库访问监控证明旧表无 canonical 读取，并证明旧 schema 非终态 Run、队列消息、ProviderBatch 和可达回调窗口已经归零。
 - Contract 在稳定期后依据最新代码另写计划，并在生产副本或预发布环境完成升级 SQL、旧表既有外键依赖顺序、锁影响、最终表名和最终 schema 验证。
 - 应用回滚演练明确验证 Cutover 后新 Run 对旧代码不可见的已知边界，并保证回滚不删除或改写新事实。
-- 每日 3 Run、全年 262,800 条 Observation 的 PostgreSQL 模拟数据下，常用接口和全年日趋势 p95 小于 500ms。
+- 每日 3 Run、全年 262,800 条 Observation 的 PostgreSQL 模拟数据下，常用接口（Overview）、Source 与全年日趋势 p95 小于 500ms；Competitor 与 Sentiment p95 小于 800ms。
 
 ## 20. 完成标准
 

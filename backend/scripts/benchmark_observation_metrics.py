@@ -6,6 +6,10 @@ ID service (32 concurrent generators), measures Overview / year-daily Trends /
 Competitor / Source / Sentiment cold-query latency, prints EXPLAIN ANALYZE, then
 deletes only that project. Claimed IDs are never reclaimed.
 
+Gate C uses dual p95 thresholds: overview / trends_year_daily / source default
+to ``--p95-ms`` (500); competitor and sentiment default to ``--p95-ms-competitor``
+and ``--p95-ms-sentiment`` (800).
+
 Requires PostgreSQL ``DATABASE_URL``. Redis cache is intentionally unused.
 """
 
@@ -879,7 +883,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--prompts", type=int, default=30)
     parser.add_argument("--platforms", type=int, default=8)
     parser.add_argument("--iterations", type=int, default=50)
-    parser.add_argument("--p95-ms", type=int, default=500)
+    parser.add_argument(
+        "--p95-ms",
+        type=int,
+        default=500,
+        help="p95 threshold (ms) for overview, trends_year_daily, and source",
+    )
+    parser.add_argument(
+        "--p95-ms-competitor",
+        type=int,
+        default=800,
+        help="p95 threshold (ms) for competitor cold query",
+    )
+    parser.add_argument(
+        "--p95-ms-sentiment",
+        type=int,
+        default=800,
+        help="p95 threshold (ms) for sentiment cold query",
+    )
     parser.add_argument(
         "--skip-cleanup",
         action="store_true",
@@ -976,7 +997,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_factory,
                 name="competitor",
                 iterations=args.iterations,
-                p95_ms=args.p95_ms,
+                p95_ms=args.p95_ms_competitor,
                 fn=lambda db: _run_competitor(db, project_id, start_at, end_at),
             ),
             _measure(
@@ -990,7 +1011,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_factory,
                 name="sentiment",
                 iterations=args.iterations,
-                p95_ms=args.p95_ms,
+                p95_ms=args.p95_ms_sentiment,
                 fn=lambda db: _run_sentiment(db, project_id, start_at, end_at),
             ),
         ]
