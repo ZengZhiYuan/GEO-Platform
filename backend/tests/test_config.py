@@ -25,6 +25,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "REDIS_URL",
         "DRAMATIQ_BROKER",
         "ID_SEGMENT_NAMESPACE",
+        "GEO_FACT_WRITE_ENABLED",
         "ANALYTICS_CACHE_ENABLED",
         "ANALYTICS_CACHE_REDIS_HOST",
         "ANALYTICS_CACHE_REDIS_PORT",
@@ -919,6 +920,12 @@ def test_env_example_uses_placeholders_without_real_connection_values():
     assert "MOLIZHISHU_REGIONS_URL=" in text
     assert "MOLIZHISHU_REGIONS_CACHE_SECONDS=300" in text
     assert "COLLECTION_AIDSO_MAX_POLLS=120" in text
+
+
+def test_env_example_is_utf8_without_bom():
+    content = (Path(__file__).parents[2] / ".env.example").read_bytes()
+
+    assert not content.startswith(b"\xef\xbb\xbf")
 
 
 def test_env_example_keys_match_settings_deployment_whitelist():
