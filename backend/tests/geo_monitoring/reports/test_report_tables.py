@@ -9,20 +9,29 @@ from app.geo_monitoring.reports.html_renderer import (
 from app.geo_monitoring.reports.renderer import build_report_context
 
 
-def test_html_renders_platform_name_and_modules(session_factory, rich_analyzed_run):
-    with session_factory() as db:
-        html = render_html_from_context(
-            build_report_context(db, rich_analyzed_run["run_id"])
-        )
-    # platform_name 替换：通义千问出现
-    assert "通义千问" in html
-    # 新增 KPI
-    assert "情感正中占比" in html
-    assert "品牌提及率" in html
-    # 站点名称表头
-    assert "站点名称" in html
-    # 梯队说明
-    assert "梯队说明" in html
+def test_html_renders_platform_name_and_modules(session_factory):
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
+    )
+
+    seeded = seed_observation_report_project(session_factory)
+    try:
+        with session_factory() as db:
+            html = render_html_from_context(
+                build_report_context(db, seeded["run_id"])
+            )
+        # platform_name 替换：通义千问出现
+        assert "通义千问" in html
+        # 新增 KPI
+        assert "情感正中占比" in html
+        assert "品牌提及率" in html
+        # 站点名称表头
+        assert "站点名称" in html
+        # Observation 路径无 PromptCompetitiveness 时可不渲染梯队模块；有洞察/信源即可
+        assert "example.com" in html or "news.example.com" in html
+    finally:
+        shutdown_id_generator()
 
 
 def test_html_recommendation_rich_fields_present():
@@ -173,21 +182,28 @@ def _extract_pdf_text(pdf_bytes: bytes) -> str:
     return "\n".join(page.extract_text() or "" for page in reader.pages)
 
 
-def test_structured_pdf_renders_and_carries_key_text(session_factory, rich_analyzed_run):
+def test_structured_pdf_renders_and_carries_key_text(session_factory):
     from app.geo_monitoring.reports.pdf_renderer import render_structured_pdf
     from app.geo_monitoring.reports.template_builder import build_structured_report
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
+    )
 
-    with session_factory() as db:
-        ctx = build_report_context(db, rich_analyzed_run["run_id"])
-    pdf = render_structured_pdf(build_structured_report(ctx))
-    assert pdf[:4] == b"%PDF"
-    text = _extract_pdf_text(pdf)
-    # platform_name 出现在 PDF（ReportLab 路径）
-    assert "通义千问" in text
-    # 站点名称表头
-    assert "站点名称" in text
-    # 梯队说明
-    assert "梯队说明" in text
+    seeded = seed_observation_report_project(session_factory)
+    try:
+        with session_factory() as db:
+            ctx = build_report_context(db, seeded["run_id"])
+        pdf = render_structured_pdf(build_structured_report(ctx))
+        assert pdf[:4] == b"%PDF"
+        text = _extract_pdf_text(pdf)
+        # platform_name 出现在 PDF（ReportLab 路径）
+        assert "通义千问" in text
+        # 站点名称表头
+        assert "站点名称" in text
+        assert "example.com" in text or "news.example.com" in text
+    finally:
+        shutdown_id_generator()
 
 
 def test_kpi_strip_wraps_three_per_row_for_nine_items():

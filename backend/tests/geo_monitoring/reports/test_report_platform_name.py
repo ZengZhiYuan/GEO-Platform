@@ -17,7 +17,8 @@ def test_context_attaches_platform_name(session_factory, rich_analyzed_run):
     assert all(p["platform_name"] for p in ctx["platforms"])
     # scoreboard / prompt_scene_cards 也带上展示名
     assert all(row.get("platform_name") for row in ctx["platform_scoreboard"])
-    assert all(card.get("platform_name") for card in ctx["prompt_scene_cards"])
+    if ctx["prompt_scene_cards"]:
+        assert all(card.get("platform_name") for card in ctx["prompt_scene_cards"])
 
 
 def test_context_attaches_site_name(session_factory, rich_analyzed_run):
