@@ -2384,3 +2384,64 @@ def test_sentiment_phrases_read_observation_facts(client, session_factory):
     phrases = {item["normalized_phrase"] for item in body["data"]["items"]}
     assert "归一positive" in phrases or "归一negative" in phrases
     assert body["data"]["total"] >= 1
+
+
+def test_sentiment_trend_daily_presence_observation(client, session_factory):
+    """Trend series must expose daily presence rates from Metric Engine."""
+    seeded = _seed_observation_sentiment_project(session_factory)
+    response = client.get(
+        "/api/geo-monitoring/brand-sentiment/trend",
+        params={
+            "project_id": seeded["project_id"],
+            "start_at": "2026-07-16T00:00:00",
+            "end_at": "2026-07-16T23:59:59",
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    items = body["data"]["items"]
+    assert len(items) >= 1
+    day = next(item for item in items if item["date"] == "2026-07-16")
+    assert day["positive_rate"] == "0.4000"
+    assert day["negative_rate"] == "0.4000"
+    run_ids = set((body["data"].get("data_scope") or {}).get("run_ids") or [])
+    assert seeded["run_id"] in run_ids
+    assert seeded["running_run_id"] not in run_ids
+    assert seeded["incompatible_run_id"] not in run_ids
+
+
+def test_sentiment_phrase_answers_observation_id_drill(client, session_factory):
+    """Answers drill returns 12-digit Observation id + Observation text."""
+    seeded = _seed_observation_sentiment_project(session_factory)
+    phrases = client.get(
+        "/api/geo-monitoring/brand-sentiment/phrases",
+        params={
+            "project_id": seeded["project_id"],
+            "run_id": seeded["run_id"],
+            "page": 1,
+            "page_size": 1,
+        },
+    ).json()["data"]
+    assert phrases["total"] >= 2
+    assert len(phrases["items"]) == 1
+    phrase = phrases["items"][0]["normalized_phrase"]
+
+    response = client.get(
+        f"/api/geo-monitoring/brand-sentiment/phrases/{phrase}/answers",
+        params={
+            "project_id": seeded["project_id"],
+            "run_id": seeded["run_id"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["total"] >= 1
+    item = body["data"]["items"][0]
+    answer_id = item["answer_id"]
+    assert isinstance(answer_id, int)
+    assert len(str(answer_id)) == 12
+    assert item["answer_text"]
+    assert str(item["answer_text"]).startswith("sent-")
+    assert item["normalized_phrase"] == phrase

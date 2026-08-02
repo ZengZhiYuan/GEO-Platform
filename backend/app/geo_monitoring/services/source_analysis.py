@@ -1287,76 +1287,81 @@ def _date_key_from_value(value: Any) -> str:
     return value.isoformat()
 
 
-def _load_citation_date_type_counts(
+def _observation_citation_base_conditions(
+    scope: ObservationScope,
+) -> list[Any]:
+    conditions: list[Any] = [
+        Observation.project_id == scope.project_id,
+        Observation.run_id.in_(scope.eligible.run_ids),
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+        ObservationCitation.is_citation.is_(True),
+    ]
+    if scope.prompt_ids is not None:
+        conditions.append(Observation.prompt_id.in_(scope.prompt_ids or (-1,)))
+    if scope.platform_codes is not None:
+        conditions.append(
+            Observation.platform_code.in_(scope.platform_codes or ("__none__",))
+        )
+    return conditions
+
+
+def _load_observation_citation_date_type_counts(
     db: Session,
+    scope: ObservationScope,
     *,
-    run_id: int,
-    platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
 ) -> list[tuple[Any, str | None, int]]:
-    """数据库侧按 (date(collected_at), source_type) 聚合计数。
-
-    在 SQL 层完成按天 × 存储类型分组与计数，只返回每个组合一行，避免把全部引用明细
-    拉进内存。趋势接口需要 Answer.collected_at 的日期维度，SourceStat 无日期拆分，不适用。
-    返回每行：(日期键, 存储层 source_type, 引用数)；展示类型映射交给调用方。
-    """
-    conditions = [
-        QueryTask.run_id == run_id,
-        QueryTask.is_deleted.is_(False),
-        Answer.is_deleted.is_(False),
-        AnswerCitation.is_deleted.is_(False),
-        AnswerCitation.is_citation.is_(True),
-    ]
-    if platform_codes:
-        conditions.append(Answer.platform_code.in_(platform_codes))
+    """按 (date(Observation.collected_at), source_type) 聚合 ObservationCitation。"""
+    if not scope.eligible.run_ids:
+        return []
+    conditions = _observation_citation_base_conditions(scope)
     if start_at is not None:
-        conditions.append(Answer.collected_at >= start_at)
+        conditions.append(Observation.collected_at >= start_at)
     if end_at is not None:
-        conditions.append(Answer.collected_at <= end_at)
-
-    date_expr = func.date(Answer.collected_at)
+        conditions.append(Observation.collected_at <= end_at)
+    date_expr = func.date(Observation.collected_at)
     return list(
         db.execute(
-            select(date_expr, AnswerCitation.source_type, func.count(AnswerCitation.id))
-            .join(Answer, Answer.id == AnswerCitation.answer_id)
-            .join(QueryTask, QueryTask.id == Answer.task_id)
+            select(
+                date_expr,
+                ObservationCitation.source_type,
+                func.count(ObservationCitation.id),
+            )
+            .select_from(Observation)
+            .join(
+                ObservationCitation,
+                ObservationCitation.observation_id == Observation.id,
+            )
             .where(*conditions)
-            .group_by(date_expr, AnswerCitation.source_type)
+            .group_by(date_expr, ObservationCitation.source_type)
         ).all()
     )
 
 
-def _load_citation_type_counts_for_runs(
+def _load_observation_citation_type_counts_for_runs(
     db: Session,
-    *,
-    run_ids: Collection[int],
-    platform_codes: list[str] | None,
+    scope: ObservationScope,
 ) -> list[tuple[int, str | None, int]]:
-    """按 (run_id, source_type) 聚合引用数；整 Run 合并，不按 Answer 跨午夜拆分。"""
-    resolved = tuple(dict.fromkeys(int(value) for value in run_ids))
-    if not resolved:
+    """按 (run_id, source_type) 聚合 ObservationCitation。"""
+    if not scope.eligible.run_ids:
         return []
-    conditions = [
-        QueryTask.run_id.in_(resolved),
-        QueryTask.is_deleted.is_(False),
-        Answer.is_deleted.is_(False),
-        AnswerCitation.is_deleted.is_(False),
-        AnswerCitation.is_citation.is_(True),
-    ]
-    if platform_codes:
-        conditions.append(Answer.platform_code.in_(platform_codes))
+    conditions = _observation_citation_base_conditions(scope)
     return list(
         db.execute(
             select(
-                QueryTask.run_id,
-                AnswerCitation.source_type,
-                func.count(AnswerCitation.id),
+                Observation.run_id,
+                ObservationCitation.source_type,
+                func.count(ObservationCitation.id),
             )
-            .join(Answer, Answer.id == AnswerCitation.answer_id)
-            .join(QueryTask, QueryTask.id == Answer.task_id)
+            .select_from(Observation)
+            .join(
+                ObservationCitation,
+                ObservationCitation.observation_id == Observation.id,
+            )
             .where(*conditions)
-            .group_by(QueryTask.run_id, AnswerCitation.source_type)
+            .group_by(Observation.run_id, ObservationCitation.source_type)
         ).all()
     )
 
@@ -1404,42 +1409,60 @@ def get_source_type_trends(
 ) -> dict[str, Any]:
     """按天聚合各信源展示类型在当天引用总量中的占比趋势。
 
-    口径：
-    - 显式 single_run：按 Answer.collected_at 分桶（兼容旧契约）。
-    - history scope：按 ``run_dates``（Run.completed_at 业务日）分桶；同一 Run 不跨午夜拆点。
+    Task 15 Fix1：ObservationCitation under ObservationScope。
+    - 显式 run_id：按 Observation.collected_at 分桶。
+    - 未传 run_id / history：按 eligible.run_dates（Run 业务日）分桶。
     - 分母 total_link_count 为当天全部有效引用数；source_type 仅收窄输出序列。
     """
-    require_active_project(db, project_id)
-    granularity = "day"
     platform_codes = _normalize_platform_codes(platform_codes)
+    _project, scope, data_scope = _resolve_source_observation_scope(
+        db,
+        project_id,
+        run_id=run_id,
+        run_ids=run_ids,
+        platform_codes=platform_codes,
+        prompt_ids=None,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    granularity = "day"
+    anchor_id = scope.eligible.anchor_run_id
+    if not scope.eligible.run_ids:
+        return {
+            "run_id": anchor_id,
+            "has_citation_data": False,
+            "date_granularity": granularity,
+            "items": [],
+            "data_scope": data_scope,
+        }
 
-    if use_run_business_dates:
-        selected_run_ids = _normalize_run_ids(run_ids=run_ids)
+    # Prefer business-date bucketing for multi-run / history scopes.
+    use_business_dates = use_run_business_dates or (
+        run_id is None and len(scope.eligible.run_ids) >= 1
+    )
+    if run_id is not None and not use_run_business_dates:
+        use_business_dates = False
+
+    if use_business_dates:
         date_by_run = {
             int(run_key): data_date.isoformat()
-            for run_key, data_date in (run_dates or ())
+            for run_key, data_date in scope.eligible.run_dates
         }
-        anchor_id = run_id if run_id is not None else (
-            max(selected_run_ids) if selected_run_ids else None
-        )
-        if not selected_run_ids:
-            return {
-                "run_id": anchor_id,
-                "has_citation_data": False,
-                "date_granularity": granularity,
-                "items": [],
-            }
-        rows = _load_citation_type_counts_for_runs(
-            db,
-            run_ids=selected_run_ids,
-            platform_codes=platform_codes,
-        )
+        if run_dates:
+            date_by_run.update(
+                {
+                    int(run_key): data_date.isoformat()
+                    for run_key, data_date in run_dates
+                }
+            )
+        rows = _load_observation_citation_type_counts_for_runs(db, scope)
         if not rows:
             return {
                 "run_id": anchor_id,
                 "has_citation_data": False,
                 "date_granularity": granularity,
                 "items": [],
+                "data_scope": data_scope,
             }
         type_count: dict[tuple[str, str, str], int] = defaultdict(int)
         day_total: dict[str, int] = defaultdict(int)
@@ -1459,31 +1482,22 @@ def get_source_type_trends(
                 day_total=day_total,
                 source_type=source_type,
             ),
+            "data_scope": data_scope,
         }
 
-    run = _resolve_run(db, project_id, run_id=run_id)
-    if run is None:
-        return {
-            "run_id": None,
-            "has_citation_data": False,
-            "date_granularity": granularity,
-            "items": [],
-        }
-
-    counts = _load_citation_date_type_counts(
+    counts = _load_observation_citation_date_type_counts(
         db,
-        run_id=run.id,
-        platform_codes=platform_codes,
+        scope,
         start_at=start_at,
         end_at=end_at,
     )
-
     if not counts:
         return {
-            "run_id": run.id,
+            "run_id": anchor_id,
             "has_citation_data": False,
             "date_granularity": granularity,
             "items": [],
+            "data_scope": data_scope,
         }
 
     type_count = defaultdict(int)
@@ -1495,7 +1509,7 @@ def get_source_type_trends(
         type_count[(date_key, display_code, display_label)] += count
 
     return {
-        "run_id": run.id,
+        "run_id": anchor_id,
         "has_citation_data": True,
         "date_granularity": granularity,
         "items": _build_type_trend_items(
@@ -1503,6 +1517,7 @@ def get_source_type_trends(
             day_total=day_total,
             source_type=source_type,
         ),
+        "data_scope": data_scope,
     }
 
 
@@ -1568,77 +1583,73 @@ def _select_representative_title(agg: _SourceUrlAgg) -> str | None:
 
 
 def _empty_domain_url_host_hint(domain: str):
-    """历史空 domain 回退：仅拉回 URL host 疑似目标域的行，避免扫全库空 domain。"""
+    """SQL 侧收窄：空 domain 行仅当 URL host 疑似匹配时拉回。"""
     host = domain
     www_host = f"www.{domain}"
     return or_(
-        AnswerCitation.url.ilike(f"%://{host}/%"),
-        AnswerCitation.url.ilike(f"%://{host}?%"),
-        AnswerCitation.url.ilike(f"%://{host}"),
-        AnswerCitation.url.ilike(f"%://{www_host}/%"),
-        AnswerCitation.url.ilike(f"%://{www_host}?%"),
-        AnswerCitation.url.ilike(f"%://{www_host}"),
+        ObservationCitation.url.ilike(f"%://{host}/%"),
+        ObservationCitation.url.ilike(f"%://{host}"),
+        ObservationCitation.url.ilike(f"%://{www_host}/%"),
+        ObservationCitation.url.ilike(f"%://{www_host}"),
+        ObservationCitation.normalized_url.ilike(f"%://{host}/%"),
+        ObservationCitation.normalized_url.ilike(f"%://{host}"),
+        ObservationCitation.normalized_url.ilike(f"%://{www_host}/%"),
+        ObservationCitation.normalized_url.ilike(f"%://{www_host}"),
     )
 
 
-def _load_source_url_rows(
+def _load_observation_source_url_rows(
     db: Session,
+    scope: ObservationScope,
     *,
-    run_ids: Collection[int],
-    platform_codes: list[str] | None = None,
-    start_at: datetime | None = None,
-    end_at: datetime | None = None,
     requested_domain: str | None = None,
 ):
-    """联表查询有效 citation；SQL 先按 run_ids / platform / domain 收窄。
-
-    历史 domain 为空的行仅在 URL host 疑似匹配时拉回，交由 Python
-    ``_domain_from_citation_row`` 解析。使用 ``yield_per`` 流式迭代，避免
-    大窗口下 ``.all()`` 一次性物化全部行。
-    """
-    resolved = tuple(dict.fromkeys(int(value) for value in run_ids))
-    if not resolved:
+    """Load ObservationCitation URL rows under ObservationScope."""
+    if not scope.eligible.run_ids:
         return []
-    conditions = [
-        QueryTask.run_id.in_(resolved),
-        QueryTask.is_deleted.is_(False),
-        Answer.is_deleted.is_(False),
-        AnswerCitation.is_deleted.is_(False),
-        AnswerCitation.is_citation.is_(True),
-        # 无效 URL 在 Python 侧必被跳过，先在数据库侧排除空 URL 以减少回表行数。
-        AnswerCitation.url.is_not(None),
-        func.trim(AnswerCitation.url) != "",
-    ]
-    if platform_codes:
-        conditions.append(Answer.platform_code.in_(platform_codes))
-    if start_at is not None:
-        conditions.append(Answer.collected_at >= start_at)
-    if end_at is not None:
-        conditions.append(Answer.collected_at <= end_at)
+    conditions = _observation_citation_base_conditions(scope)
+    conditions.extend(
+        [
+            ObservationCitation.url.is_not(None),
+            func.trim(ObservationCitation.url) != "",
+        ]
+    )
     if requested_domain:
-        # 精确 domain 命中 + 收窄后的空 domain 历史兼容行（Python 再过滤）
         normalized_domain = requested_domain
-        empty_domain = or_(
-            AnswerCitation.domain.is_(None),
-            func.trim(AnswerCitation.domain) == "",
+        empty_domain = and_(
+            or_(
+                ObservationCitation.normalized_domain.is_(None),
+                func.trim(ObservationCitation.normalized_domain) == "",
+            ),
+            or_(
+                ObservationCitation.domain.is_(None),
+                func.trim(ObservationCitation.domain) == "",
+            ),
         )
         conditions.append(
             or_(
-                AnswerCitation.domain == normalized_domain,
-                AnswerCitation.domain == f"www.{normalized_domain}",
+                ObservationCitation.normalized_domain == normalized_domain,
+                ObservationCitation.normalized_domain == f"www.{normalized_domain}",
+                ObservationCitation.domain == normalized_domain,
+                ObservationCitation.domain == f"www.{normalized_domain}",
                 and_(empty_domain, _empty_domain_url_host_hint(normalized_domain)),
             )
         )
     stmt = (
         select(
-            AnswerCitation.id,
-            AnswerCitation.domain,
-            AnswerCitation.url,
-            AnswerCitation.title,
-            Answer.platform_code,
+            ObservationCitation.id,
+            ObservationCitation.normalized_domain,
+            ObservationCitation.domain,
+            ObservationCitation.normalized_url,
+            ObservationCitation.url,
+            ObservationCitation.title,
+            Observation.platform_code,
         )
-        .join(Answer, Answer.id == AnswerCitation.answer_id)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .select_from(Observation)
+        .join(
+            ObservationCitation,
+            ObservationCitation.observation_id == Observation.id,
+        )
         .where(*conditions)
         .execution_options(yield_per=500)
     )
@@ -1653,7 +1664,18 @@ def _aggregate_source_url_items(
 ) -> tuple[list[str], list[dict[str, Any]]]:
     aggregated: dict[str, _SourceUrlAgg] = {}
     seen_platforms: set[str] = set()
-    for citation_id, domain_value, url_value, title_value, platform_code in rows:
+    for row in rows:
+        (
+            citation_id,
+            normalized_domain,
+            domain_value,
+            normalized_url_value,
+            url_value,
+            title_value,
+            platform_code,
+        ) = row
+        domain_value = normalized_domain or domain_value
+        url_value = normalized_url_value or url_value
         normalized_url = _normalize_url(url_value)
         if normalized_url is None:
             continue
@@ -1702,24 +1724,24 @@ def get_source_urls(
     page: int = 1,
     page_size: int = 20,
 ) -> dict[str, Any]:
-    """查询运行内指定信源域名的 URL 明细。
-
-    口径见 docs/superpowers/specs/2026-07-15-source-url-details-design.md：
-    - 复用 get_run 的 Run 存在性与租户权限校验。
-    - domain 经 normalize_domain 规范化后精确匹配，不含子域名。
-    - URL 按 _normalize_url 规则去重，无效 URL 跳过。
-    - citation_count 与各平台次数满足求和不变量；未引用平台返回 0。
-    - title 选择确定性代表值。
-    - 按 citation_count 降序、url 升序排序后分页。
-    """
+    """查询运行内指定信源域名的 URL 明细（ObservationCitation）。"""
     run = get_run(db, run_id)
     requested_domain = normalize_domain(domain)
     if not requested_domain:
         raise BusinessException(code=422, message="domain 参数非法")
 
+    _project, scope, data_scope = _resolve_source_observation_scope(
+        db,
+        run.project_id,
+        run_id=run.id,
+        run_ids=None,
+        platform_codes=None,
+        prompt_ids=None,
+        start_at=None,
+        end_at=None,
+    )
     base_columns = list(dict.fromkeys(run.platform_codes or []))
-    # 单 Run 审计：不在 SQL 侧按 domain 收窄，保留 domain 非法/空时由 URL 推导的兼容路径。
-    rows = _load_source_url_rows(db, run_ids=(run.id,))
+    rows = _load_observation_source_url_rows(db, scope)
     platform_columns, items = _aggregate_source_url_items(
         rows,
         requested_domain=requested_domain,
@@ -1742,6 +1764,7 @@ def get_source_urls(
             "page": page,
             "page_size": page_size,
         },
+        "data_scope": data_scope,
     }
 
 
@@ -1758,34 +1781,40 @@ def get_project_source_urls(
     page: int = 1,
     page_size: int = 20,
 ) -> dict[str, Any]:
-    """项目级期间 URL 下钻：metric scope 内规范化 URL 去重并累加引用次数。"""
-    require_active_project(db, project_id)
+    """项目级期间 URL 下钻：ObservationScope 内规范化 URL 去重并累加引用次数。"""
     requested_domain = normalize_domain(domain)
     if not requested_domain:
         raise BusinessException(code=422, message="domain 参数非法")
     platform_codes = _normalize_platform_codes(platform_codes)
 
-    if run_ids is not None:
-        selected_run_ids = _normalize_run_ids(run_ids=run_ids)
-        if not selected_run_ids:
-            return {
-                "run_id": None,
-                "domain": requested_domain,
-                "has_citation_data": False,
-                "platform_columns": [],
-                "urls": {
-                    "items": [],
-                    "total": 0,
-                    "page": page,
-                    "page_size": page_size,
-                },
-            }
-        anchor_id = run_id if run_id is not None else max(selected_run_ids)
-        run = _resolve_run(db, project_id, run_id=anchor_id)
-    else:
-        run = _resolve_run(db, project_id, run_id=run_id)
-        selected_run_ids = (run.id,) if run is not None else ()
+    _project, scope, data_scope = _resolve_source_observation_scope(
+        db,
+        project_id,
+        run_id=run_id,
+        run_ids=run_ids,
+        platform_codes=platform_codes,
+        prompt_ids=None,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    if not scope.eligible.run_ids:
+        return {
+            "run_id": None,
+            "domain": requested_domain,
+            "has_citation_data": False,
+            "platform_columns": [],
+            "urls": {
+                "items": [],
+                "total": 0,
+                "page": page,
+                "page_size": page_size,
+            },
+            "data_scope": data_scope,
+        }
 
+    selected_run_ids = tuple(scope.eligible.run_ids)
+    anchor_id = scope.eligible.anchor_run_id
+    run = _resolve_run(db, project_id, run_id=anchor_id) if anchor_id else None
     if run is None:
         return {
             "run_id": None,
@@ -1798,21 +1827,20 @@ def get_project_source_urls(
                 "page": page,
                 "page_size": page_size,
             },
+            "data_scope": data_scope,
         }
 
     base_columns = _resolve_platform_columns(
         db,
         selected_run_ids=selected_run_ids,
         anchor_run=run,
-        platform_codes=platform_codes,
+        platform_codes=list(scope.platform_codes)
+        if scope.platform_codes is not None
+        else platform_codes,
     )
-
-    rows = _load_source_url_rows(
+    rows = _load_observation_source_url_rows(
         db,
-        run_ids=selected_run_ids,
-        platform_codes=platform_codes,
-        start_at=start_at,
-        end_at=end_at,
+        scope,
         requested_domain=requested_domain,
     )
     platform_columns, items = _aggregate_source_url_items(
@@ -1837,4 +1865,5 @@ def get_project_source_urls(
             "page": page,
             "page_size": page_size,
         },
+        "data_scope": data_scope,
     }

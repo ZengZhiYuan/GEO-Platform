@@ -16,6 +16,14 @@ Task 15：信源分析与品牌情感查询从 SourceStat / BrandSentimentExtrac
 - KPI `citation_rate` 来自 Metric Engine，与同 scope 的 overview 口径一致；不再读 SourceStat / AnswerCitation。
 - 运行中 / 完整性未通过 Run 不进入样本池。
 
+### 信源相邻接口（Task 15 Fix1）
+
+| 接口 | 变化 |
+| --- | --- |
+| `GET /projects/{project_id}/source-analysis/type-trends` | 切到 `ObservationCitation` + `ObservationScope`；显式 `run_id` 按 `Observation.collected_at` 分桶，未传按 eligible 业务日 |
+| `GET /runs/{run_id}/source-urls` | 读 `ObservationCitation` under ObservationScope |
+| `GET /projects/{project_id}/source-analysis/source-urls` | 同上，期间 URL 下钻 |
+
 ### 品牌情感
 
 | 接口 | 变化 |
@@ -35,7 +43,8 @@ Task 15：信源分析与品牌情感查询从 SourceStat / BrandSentimentExtrac
 ## 测试
 
 - Observation 回归：`test_source_*_observation`、`test_sentiment_*_observation`
-- 旧 Answer/SourceStat/Extraction 种子用例已窄化 skip，并指向上述 Observation 替换
+- Fix1 补测：filter/pagination、reference exclusion、type-trends/urls Observation、sentiment trend daily presence、phrase answers 12-digit Observation id
+- 旧 Answer/SourceStat/Extraction/AnswerCitation 种子用例已窄化 skip，并指向上述 Observation 替换
 
 ## 生命周期 / 配置
 

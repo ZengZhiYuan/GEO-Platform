@@ -11,9 +11,7 @@ from app.core.database import get_db
 from app.core.response import success
 from app.geo_monitoring.services import source_analysis as source_analysis_service
 from app.geo_monitoring.services.analysis_scope import (
-    resolve_history_scope,
     resolve_metric_scope,
-    scope_payload,
 )
 from app.geo_monitoring.services.analytics_cache import cache_aside_get_or_build
 from app.geo_monitoring.services.exports import csv_file_response
@@ -174,46 +172,18 @@ def get_source_type_trends(
     db: Session = Depends(get_db),
 ) -> dict:
     # date_granularity 仅 day 一种合法值，服务层固定回显 day；入参保留作前向兼容占位。
-    # 显式 run_id → single_run（Answer.collected_at 分桶，兼容旧契约）；
-    # 未传 → history scope（按 Run 业务日期分桶）。
-    if run_id is not None:
-        scope = resolve_metric_scope(
-            db,
-            project_id,
-            run_id=run_id,
-            start_at=start_at,
-            end_at=end_at,
-        )
-        use_run_business_dates = False
-        use_answer_time = _use_answer_time_filter(scope)
-        trend_start = start_at if use_answer_time else None
-        trend_end = end_at if use_answer_time else None
-    else:
-        scope = resolve_history_scope(
-            db,
-            project_id,
-            start_at=start_at,
-            end_at=end_at,
-        )
-        use_run_business_dates = True
-        trend_start = None
-        trend_end = None
-
+    # 显式 run_id → Observation.collected_at 分桶；未传 → ObservationScope 业务日分桶。
+    use_run_business_dates = run_id is None
     data = source_analysis_service.get_source_type_trends(
         db,
         project_id,
-        run_id=scope.anchor_run_id,
-        run_ids=tuple(scope.run_ids),
-        run_dates=tuple(scope.run_dates),
+        run_id=run_id,
         platform_codes=platform_codes,
-        start_at=trend_start,
-        end_at=trend_end,
+        start_at=start_at,
+        end_at=end_at,
         source_type=source_type,
         use_run_business_dates=use_run_business_dates,
     )
-    data["data_scope"] = scope_payload(scope)
-    if scope.anchor_run_id is not None:
-        data["run_id"] = scope.anchor_run_id
     return success(data)
 
 
@@ -232,29 +202,17 @@ def get_project_source_urls(
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> dict:
-    scope = resolve_metric_scope(
-        db,
-        project_id,
-        run_id=run_id,
-        start_at=start_at,
-        end_at=end_at,
-    )
-    use_answer_time = _use_answer_time_filter(scope)
     data = source_analysis_service.get_project_source_urls(
         db,
         project_id,
         domain=domain,
-        run_id=scope.anchor_run_id,
-        run_ids=_metric_period_run_ids(scope),
+        run_id=run_id,
         platform_codes=platform_codes,
-        start_at=start_at if use_answer_time else None,
-        end_at=end_at if use_answer_time else None,
+        start_at=start_at,
+        end_at=end_at,
         page=page,
         page_size=page_size,
     )
-    data["data_scope"] = scope_payload(scope)
-    if scope.anchor_run_id is not None:
-        data["run_id"] = scope.anchor_run_id
     return success(data)
 
 
