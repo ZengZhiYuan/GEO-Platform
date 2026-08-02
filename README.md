@@ -16,7 +16,7 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 - 监测配置：目标品牌、竞品、品牌别名、核心词、Prompt 词库、Prompt 集版本、监测设置、平台端元数据与展示字典。
 - AI 生成辅助：优先 Agent LLM 结构化生成品牌词、竞品和监测问题候选，支持按请求开启 `enable_thinking`；失败或未配置时规则兜底，候选结果不自动落库。
 - 平台采集：支持豆包、通义千问、腾讯元宝、DeepSeek、Kimi 官方 Adapter，以及 `collection_source=molizhishu` 的模力指数第三方采集（11 个 `molizhishu_*` 平台端、ProviderBatch、回调与轮询兜底）。历史 Aidso 数据只读兼容，新建 Run 不再接受 `collection_source=aidso`。
-- 异步运行：创建监测运行后生成 QueryTask，由 Dramatiq worker 消费 `collection`、`analysis`、`report`、`analytics_cache` 队列；支持轻量进度轮询、普通取消和模力指数采集阶段停止监测，手工触发分析会入队并返回 `queued=true`。页面时间筛选按项目本地日选择每日最新 Run；可选独立 Redis 预热近 7/30 天标准页面结果（默认关闭）。
+- 异步运行：创建监测运行时冻结 `fact_schema_version`，按冻结版本生成 legacy QueryTask 或新 Observation，由 Dramatiq worker 消费 `collection`、`analysis`、`report`、`analytics_cache` 队列；支持轻量进度轮询、普通取消和模力指数采集阶段停止监测，手工触发分析会入队并返回 `queued=true`。确定性页面读取通过 EligibleRunScope 排除未就绪 Run，并只在事实/指标/Prompt 集版本兼容的 cohort 内按项目本地日选择符合条件的 Run；可选独立 Redis 预热近 7/30 天标准页面结果（默认关闭）。
 - 分析指标：品牌可见度、提及率、首位率、平均排名、平台表现、Prompt 竞争力、引用来源、竞品表现、趋势快照等确定性指标。
 - Agent 洞察：采集/分析完成后可通过 LangGraph + OpenAI-compatible LLM 生成诊断和建议，并保留 Agent 执行审计。
 - 页面级聚合：数据大盘、AI 对话记录、竞品分析、信源引用分析等原型页面所需聚合接口。
@@ -499,7 +499,7 @@ docker compose down
 ### Observation 统一事实模型与 Cutover（2026-07-30 起）
 
 - **迁移顺序**：`geo_monitoring_0029`（Expand：新增事实表，无外键/自增）→ `geo_monitoring_0030`（Cutover eligible partial index）→ `geo_monitoring_0030_covering`（covering indexes）；唯一 head `geo_monitoring_0030_covering`，仅扩展结构，不删表/列/外键。
-- **路由**：按 Run 创建时冻结的 `fact_schema_version` 选择旧 QueryTask 路径或新 Observation 路径；版本创建后不可改变。`GEO_FACT_WRITE_ENABLED=true` 后新建 Run 走 Observation 采集/分析/完整性门禁；旧在途 Run（队列、ProviderBatch、回调、停止监测）在 Stabilize 期仍按旧路径结束。
+- **路由与读取范围**：按 Run 创建时冻结的 `fact_schema_version` 选择 legacy QueryTask 路径或新 Observation 路径；版本创建后不可改变。`GEO_FACT_WRITE_ENABLED=true` 后新建 Run 走 Observation 采集/分析/完整性门禁；旧在途 Run（队列、ProviderBatch、回调、停止监测）在 Stabilize 期仍按旧路径结束。确定性读取由 EligibleRunScope 统一限定已就绪 Run 和兼容版本 cohort，不把“每日最新”解释为跨版本无条件取最新 Run。
 - **备份与回滚**：生产升级前必须备份数据库与报告目录；应用回滚不默认 downgrade 数据库。旧代码看不到 Cutover 后新 Run，但不会删除或改写它们。
 - **Contract 删除**：稳定期结束后基于届时最新代码/head 另写独立 Contract 计划删表；不在本变更内删表，不恢复固定 `0031` 步骤。详见 `docs/change-notes/prompt-filter-unified-fact-model.md` 与 `docs/采集任务生命周期说明.md` §9.6。
 

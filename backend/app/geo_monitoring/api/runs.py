@@ -66,7 +66,7 @@ def list_runs(
 
 
 @router.post("/runs", summary="创建监测运行")
-# 创建新的监测运行并生成查询子任务
+# 创建运行时冻结事实版本，并据此生成 legacy QueryTask 或新 Observation
 def create_run(payload: RunCreate, db: Session = Depends(get_db)) -> dict:
     run = run_service.create_run(db, payload)
     return success(MonitorRunOut.model_validate(run).model_dump(mode="json"))

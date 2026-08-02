@@ -6,6 +6,8 @@ from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.id_generator import (
@@ -49,27 +51,38 @@ def ensure_id_segment_row(
     namespace: int,
 ) -> IdSegmentAllocation:
     """创建或校验当前命名空间的 geo_fact_v1 号段记录。"""
+    range_start, range_end = _namespace_bounds(namespace)
+    values = {
+        "biz_tag": BIZ_TAG_GEO_FACT_V1,
+        "namespace": namespace,
+        "range_start": range_start,
+        "range_end": range_end,
+        "next_value": range_start,
+        "segment_size": SEGMENT_SIZE,
+        "version": 0,
+        "updated_at": _now_store_default(),
+    }
+    dialect_name = session.get_bind().dialect.name
+    if dialect_name == "postgresql":
+        stmt = postgresql_insert(IdSegmentAllocation).values(**values)
+    elif dialect_name == "sqlite":
+        stmt = sqlite_insert(IdSegmentAllocation).values(**values)
+    else:
+        raise RuntimeError(f"unsupported id segment database dialect: {dialect_name}")
+    session.execute(
+        stmt.on_conflict_do_nothing(
+            index_elements=[
+                IdSegmentAllocation.biz_tag,
+                IdSegmentAllocation.namespace,
+            ]
+        )
+    )
     row = session.execute(
         select(IdSegmentAllocation).where(
             IdSegmentAllocation.biz_tag == BIZ_TAG_GEO_FACT_V1,
             IdSegmentAllocation.namespace == namespace,
         )
-    ).scalar_one_or_none()
-    if row is None:
-        range_start, range_end = _namespace_bounds(namespace)
-        row = IdSegmentAllocation(
-            biz_tag=BIZ_TAG_GEO_FACT_V1,
-            namespace=namespace,
-            range_start=range_start,
-            range_end=range_end,
-            next_value=range_start,
-            segment_size=SEGMENT_SIZE,
-            version=0,
-            updated_at=_now_store_default(),
-        )
-        session.add(row)
-        session.flush()
-        return row
+    ).scalar_one()
     _validate_row(row, namespace)
     return row
 
