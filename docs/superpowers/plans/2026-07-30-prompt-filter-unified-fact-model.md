@@ -1363,19 +1363,19 @@ Expected: Overview、全年日 Trends、Source 冷查询 p95 均小于 500ms；C
 
 Task 12c 已批准并实现的索引清单（与设计 §14.3 / §14.6 一致）：
 
-1. `ix_geo_observation_brand_obs_mentioned_ranked`  
-   `geo_observation_brand (observation_id, run_brand_scope_id, rank_no)`  
-   `WHERE is_mentioned = true AND rank_no IS NOT NULL`  
+1. `ix_geo_observation_brand_obs_mentioned_ranked`<br>
+   `geo_observation_brand (observation_id, run_brand_scope_id, rank_no)`<br>
+   `WHERE is_mentioned = true AND rank_no IS NOT NULL`<br>
    证据：rank histogram Hash Join Seq Scan + `is_mentioned AND rank_no IS NOT NULL`。
 
-2. `ix_geo_analysis_state_obs_brand_status`  
-   `geo_observation_analysis_state (observation_id, status)`  
-   `WHERE analyzer_code = 'brand' AND observation_brand_id IS NULL`  
+2. `ix_geo_analysis_state_obs_brand_status`<br>
+   `geo_observation_analysis_state (observation_id, status)`<br>
+   `WHERE analyzer_code = 'brand' AND observation_brand_id IS NULL`<br>
    证据：brand-denominator / sentiment quality outer-join Seq Scan 过滤 brand analyzer。
 
-3. `ix_geo_analysis_state_obs_sentiment_status`  
-   `geo_observation_analysis_state (observation_id, observation_brand_id, status)`  
-   `WHERE analyzer_code = 'sentiment'`  
+3. `ix_geo_analysis_state_obs_sentiment_status`<br>
+   `geo_observation_analysis_state (observation_id, observation_brand_id, status)`<br>
+   `WHERE analyzer_code = 'sentiment'`<br>
    证据：sentiment platform outcomes Seq Scan 过滤 `analyzer_code = 'sentiment'`。
 
 不新增：`run_brand_scope (run_id, brand_role)`（EXPLAIN ~0.1ms）；不 backfill；不加 FK；不用 Redis 充 p95。若上述索引仍无法让 Competitor / Sentiment 在 800ms Gate C 阈值下通过，报告 DONE_WITH_CONCERNS 并提出 derived-layer，未经批准不实现。
