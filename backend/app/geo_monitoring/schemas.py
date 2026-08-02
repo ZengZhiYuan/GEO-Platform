@@ -1700,6 +1700,7 @@ class CompetitorAnalysisBoardsRead(BaseModel):
 class GlobalBrandRankingItemRead(BaseModel):
     mention_rank: int
     brand_id: int | None = None
+    brand_identity_id: int | None = None
     brand_name: str
     is_target: bool
     is_followed_competitor: bool

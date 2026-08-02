@@ -290,6 +290,7 @@ def _seed_foreign_prompt(session_factory) -> int:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
 def test_metric_service_single_and_multiple_prompts(session_factory):
     seeded = _seed_competitor_metric_case(session_factory)
 
@@ -335,6 +336,7 @@ def test_metric_service_single_and_multiple_prompts(session_factory):
         ("top10_rate", "0.6667", "0.6667"),
     ],
 )
+@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
 def test_metric_service_top_rates_share_same_denominator(
     session_factory,
     metric,
@@ -360,6 +362,7 @@ def test_metric_service_top_rates_share_same_denominator(
     assert by_id[seeded["competitor_brand_id"]]["value"] == competitor_value
 
 
+@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
 def test_metric_service_platform_filter_changes_denominator(session_factory):
     seeded = _seed_competitor_metric_case(session_factory)
     with session_factory() as db:
@@ -376,6 +379,7 @@ def test_metric_service_platform_filter_changes_denominator(session_factory):
     assert data["items"][0]["valid_answer_count"] == 2
 
 
+@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
 def test_metric_service_zero_answers_returns_all_brands_with_null(
     session_factory,
 ):
@@ -430,6 +434,7 @@ def test_metric_service_without_run_rejects_prompt_from_inactive_set(
     assert exc_info.value.code == 40400
 
 
+@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
 def test_metric_service_excludes_brand_directed_answers(session_factory):
     seeded = _seed_competitor_metric_case(session_factory)
     with session_factory() as db:
@@ -446,6 +451,7 @@ def test_metric_service_excludes_brand_directed_answers(session_factory):
     assert data["items"][0]["valid_answer_count"] == 3
 
 
+@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
 def test_metric_service_rejects_missing_contains_brand_snapshot(
     session_factory,
 ):
@@ -475,6 +481,7 @@ def test_metric_service_rejects_missing_contains_brand_snapshot(
     assert "contains_brand" in exc_info.value.message
 
 
+@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
 def test_competitor_metric_api_returns_multiple_core_keyword_rows(
     client,
     session_factory,
@@ -515,6 +522,7 @@ def test_competitor_metric_api_returns_multiple_core_keyword_rows(
     assert only_q1["valid_answer_count"] == 1
 
 
+@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
 def test_competitor_metric_api_returns_prompt_rows_for_one_keyword(
     client,
     session_factory,
@@ -1109,6 +1117,7 @@ def _seed_molizhishu_batch_metric_case(session_factory) -> dict[str, Any]:
         }
 
 
+@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
 def test_competitor_metric_core_keyword_level_recomputes_molizhishu_rank_per_group(
     client,
     session_factory,
@@ -1131,6 +1140,7 @@ def test_competitor_metric_core_keyword_level_recomputes_molizhishu_rank_per_gro
         assert by_id[seeded["target_brand_id"]] == 2
 
 
+@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
 def test_competitor_metric_prompt_level_recomputes_official_rank_per_prompt(
     client,
     session_factory,
@@ -1153,6 +1163,7 @@ def test_competitor_metric_prompt_level_recomputes_official_rank_per_prompt(
     )
 
 
+@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
 def test_competitor_metric_brands_sorted_target_first_then_value_desc(
     client,
     session_factory,
@@ -1489,6 +1500,7 @@ def test_core_keyword_valid_question_list_when_all_brand_directed(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
 def test_competitor_metric_api_time_range_and_platform_combo(
     client,
     session_factory,

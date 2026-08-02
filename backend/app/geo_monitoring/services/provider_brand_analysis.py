@@ -47,6 +47,16 @@ from app.geo_monitoring.models import (
     QueryTask,
 )
 from app.geo_monitoring.services.dashboard import _ANALYZED, _RUN_TERMINAL
+from app.geo_monitoring.observation_models import ObservationBrand, RunBrandScope
+from app.geo_monitoring.services.brand_ranking_engine import build_comprehensive_ranking
+from app.geo_monitoring.services.observation_readers import resolve_reader_scope
+from app.geo_monitoring.services.observation_scope import (
+    ObservationScope,
+    ObservationScopeRequest,
+    observation_scope_payload,
+    resolve_observation_scope,
+    resolve_scope_mode,
+)
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.runs import get_run
 
@@ -785,10 +795,15 @@ def _enrich_observed_provider_names(
     return enriched
 
 
-def _serialize_ranking_row(row: ComprehensiveBrandRank) -> dict[str, Any]:
+def _serialize_ranking_row(
+    row: ComprehensiveBrandRank,
+    *,
+    brand_identity_id: int | None = None,
+) -> dict[str, Any]:
     """ComprehensiveBrandRank -> API item dict（字段映射见 plan §Task 2 Step 5）。"""
     return {
         "brand_id": row.brand_id,
+        "brand_identity_id": None if row.brand_id is not None else brand_identity_id,
         "provider_brand_name": row.provider_brand_name,
         "brand_name": row.brand_name,
         "brand_key": row.brand_key,
@@ -805,6 +820,22 @@ def _serialize_ranking_row(row: ComprehensiveBrandRank) -> dict[str, Any]:
         "top3_rate": _rate_str(row.top3_count, row.rank_denominator),
         "top10_rate": _rate_str(row.top10_count, row.rank_denominator),
     }
+
+
+def _provider_identity_ids(db: Session, scope: ObservationScope) -> dict[str, int]:
+    if not scope.eligible.run_ids:
+        return {}
+    rows = (
+        db.execute(
+            select(RunBrandScope).where(
+                RunBrandScope.run_id.in_(list(scope.eligible.run_ids)),
+                RunBrandScope.is_configured.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {row.brand_key_snapshot: int(row.brand_identity_id) for row in rows}
 
 
 def _configured_brand_alias_index(
@@ -852,57 +883,75 @@ def aggregate_provider_brand_rankings(
     brand_key: str | None = None,
     keyword: str | None = None,
 ) -> list[dict[str, Any]]:
-    """数据库侧聚合全部品牌排名项（不分页），返回按综合排名排序后的 item 列表。
+    """Aggregate provider full-brand pool from ObservationScope + ranking engine."""
+    require_active_project(db, project_id)
+    _validate_time_range(start_at, end_at)
 
-    复用 aggregate_all_observed_brand_rankings 的全局结果，按 brand_key/keyword 过滤后
-    按 plan §Task 2 Step 5 字段映射序列化。TopN 比率以 rank_denominator 为分母。
-
-    Task 9：Provider 原始排名榜语义就是展示 provider 侧全部有效观测，
-    ``contains_brand`` 快照不影响是否计入，故显式传 ``ALL_VALID``。
-    ``run_ids`` 期间路径与单 ``run_id`` wrapper 并存。
-    """
-    resolved_run_ids = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
-    if not resolved_run_ids:
-        return []
-
-    ranked_rows = aggregate_all_observed_brand_rankings(
-        db,
-        project_id=project_id,
-        run_ids=resolved_run_ids,
-        platform_codes=platform_codes,
-        start_at=start_at,
-        end_at=end_at,
-        answer_scope=ProviderAnswerScope.ALL_VALID,
-    )
-
-    normalized_key = normalize_provider_brand_name(brand_key) if brand_key else None
-    # 仅在指定 brand_key 时构建配置品牌的别名索引（一次 distinct 查询）；
-    # 无 brand_key 时不付额外查询成本。alias_index 让 brand_key 可命中配置品牌的
-    # 任一观察别名或 canonical brand_name，而不只是 observed_keys 的 MAX 单值。
-    alias_index: dict[int, set[str]] | None = None
-    if normalized_key:
-        alias_base = _base_conditions(
-            run_ids=resolved_run_ids,
+    if run_ids is not None:
+        selected = tuple(sorted({int(v) for v in run_ids})) if run_ids else ()
+        if not selected:
+            return []
+        anchor = run_id if run_id is not None else max(selected)
+        request = ObservationScopeRequest(
+            project_id=project_id,
+            anchor_run_id=anchor,
             platform_codes=platform_codes,
+            required_collection_source="molizhishu",
+            latest_snapshot=False,
+        )
+        scope = resolve_observation_scope(db, request)
+        allowed = set(selected)
+        filtered = tuple(rid for rid in scope.eligible.run_ids if rid in allowed)
+        from app.geo_monitoring.services.observation_scope import EligibleRunScope
+
+        if filtered != scope.eligible.run_ids:
+            eligible = EligibleRunScope(
+                anchor_run_id=scope.eligible.anchor_run_id,
+                run_ids=filtered,
+                run_dates=tuple(
+                    item for item in scope.eligible.run_dates if item[0] in allowed
+                ),
+                versions=scope.eligible.versions,
+                exclusions=scope.eligible.exclusions,
+                data_fingerprint=scope.eligible.data_fingerprint,
+                scope_meta_fingerprint=scope.eligible.scope_meta_fingerprint,
+            )
+            scope = ObservationScope(
+                project_id=scope.project_id,
+                eligible=eligible,
+                prompt_ids=scope.prompt_ids,
+                platform_codes=scope.platform_codes,
+                configured_brand_ids=scope.configured_brand_ids,
+            )
+    else:
+        _project, scope, _ds = resolve_reader_scope(
+            db,
+            project_id=project_id,
+            run_id=run_id,
             start_at=start_at,
             end_at=end_at,
-            answer_scope=ProviderAnswerScope.ALL_VALID,
+            platform_codes=platform_codes,
         )
-        alias_index = _configured_brand_alias_index(db, base_conditions=alias_base)
 
+    if not scope.eligible.run_ids:
+        return []
+    anchor = get_run(db, scope.eligible.anchor_run_id) if scope.eligible.anchor_run_id else None
+    if anchor is None or anchor.collection_source != "molizhishu":
+        return []
+
+    ranked_rows = build_comprehensive_ranking(db, scope, ranking_scope="all")
+    identity_ids = _provider_identity_ids(db, scope)
+    normalized_key = normalize_provider_brand_name(brand_key) if brand_key else None
     keyword_text = (keyword or "").strip().lower()
 
     items: list[dict[str, Any]] = []
     for row in ranked_rows:
         if normalized_key:
-            if row.brand_id is not None:
-                # 配置品牌：匹配 canonical brand_name 或任一观察别名
+            if row.is_configured:
                 canonical = normalize_provider_brand_name(row.brand_name)
-                aliases = alias_index.get(row.brand_id, set()) if alias_index else set()
-                if normalized_key != canonical and normalized_key not in aliases:
+                if normalized_key != canonical and normalized_key != row.brand_key:
                     continue
             elif row.brand_key != normalized_key:
-                # 未知品牌：保留旧精确匹配（brand_key = normalized_brand_name）
                 continue
         if keyword_text:
             haystack_parts = [row.brand_name or ""]
@@ -911,8 +960,14 @@ def aggregate_provider_brand_rankings(
             haystack = " ".join(haystack_parts).lower()
             if keyword_text not in haystack:
                 continue
-        items.append(_serialize_ranking_row(row))
+        items.append(
+            _serialize_ranking_row(
+                row,
+                brand_identity_id=identity_ids.get(row.brand_key),
+            )
+        )
     return items
+
 
 
 def _build_provider_brand_rankings_from_scope(
@@ -1021,15 +1076,18 @@ def get_provider_brand_rankings(
     }
 
 
+
 def _resolve_configured_brand_ids_for_key(
     db: Session, *, project_id: int, normalized_key: str
 ) -> set[int]:
     """解析 ``brand_key`` 对应的项目级配置 brand_id 集合（target + competitor）。
 
-    匹配口径：canonical ``Brand.brand_name`` 归一化后等于 ``normalized_key``，或该
-    brand_id 在 ``AnswerProviderBrandRanking`` 中曾被以 ``normalized_key`` 观察到。
+    匹配口径：canonical ``Brand.brand_name`` 归一化后等于 ``normalized_key``，或
+    RunBrandScope / BrandIdentityAlias 快照键等于 ``normalized_key``。
     返回空集合表示该 brand_key 不解析到任何配置品牌（走未知品牌分支）。
     """
+    from app.geo_monitoring.observation_models import BrandIdentityAlias
+
     configured = _load_configured_brand_profiles(db, project_id=project_id)
     configured_ids = {profile.brand_id for profile in configured}
     if not configured_ids:
@@ -1040,16 +1098,36 @@ def _resolve_configured_brand_ids_for_key(
         if normalize_provider_brand_name(profile.brand_name) == normalized_key:
             resolved.add(profile.brand_id)
 
-    alias_ids = db.execute(
-        select(AnswerProviderBrandRanking.brand_id)
+    scope_ids = db.execute(
+        select(RunBrandScope.configured_brand_id_snapshot)
         .where(
-            AnswerProviderBrandRanking.normalized_brand_name == normalized_key,
-            AnswerProviderBrandRanking.brand_id.in_(configured_ids),
-            AnswerProviderBrandRanking.is_deleted.is_(False),
+            RunBrandScope.configured_brand_id_snapshot.in_(configured_ids),
+            RunBrandScope.is_configured.is_(True),
+            or_(
+                RunBrandScope.brand_key_snapshot == normalized_key,
+                RunBrandScope.display_name_snapshot == normalized_key,
+            ),
         )
         .distinct()
     ).scalars().all()
-    resolved.update(alias_ids)
+    resolved.update(int(v) for v in scope_ids if v is not None)
+
+    alias_ids = db.execute(
+        select(RunBrandScope.configured_brand_id_snapshot)
+        .select_from(BrandIdentityAlias)
+        .join(
+            RunBrandScope,
+            RunBrandScope.brand_identity_id == BrandIdentityAlias.brand_identity_id,
+        )
+        .where(
+            BrandIdentityAlias.project_id == project_id,
+            BrandIdentityAlias.normalized_alias_key == normalized_key,
+            RunBrandScope.configured_brand_id_snapshot.in_(configured_ids),
+            RunBrandScope.is_configured.is_(True),
+        )
+        .distinct()
+    ).scalars().all()
+    resolved.update(int(v) for v in alias_ids if v is not None)
     return resolved
 
 
@@ -1064,27 +1142,19 @@ def get_provider_brand_ranking_trends(
     start_at: datetime | None = None,
     end_at: datetime | None = None,
 ) -> dict[str, Any]:
-    """按 Run 聚合指定 brand_key 的平均排名。
+    """Provider raw-rank diagnostics from ObservationBrand.rank_no.
 
-    趋势限定同一 ``prompt_set_version``（以 ``run_id`` 锚定，缺省取最新模力指数运行），
-    避免跨版本混合比较；average_rank 取自原始 effective_rank，单次 GROUP BY 查询。
-    调用方可通过 ``run_ids`` 传入 history scope 的 daily-latest 集合；同日旧 Run、
-    不同版本不得进入。
-
-    配置品牌别名合并：``brand_key`` 经
-    ``_resolve_configured_brand_ids_for_key`` 解析到 1+ 配置 brand_id 时，按
-    ``(run_id, answer_id, brand_id)`` 取 ``MIN(effective_rank)`` 去重后再按 run 聚合
-    —— 与榜单直方图同一去重口径；这样同一配置品牌即便在不同 Run 下以不同 alias
-    出现，按任一 alias 查询都能得到完整序列，且同一 Answer 内多 alias 行不会重复计数
-    （``geo_answer_provider_brand_ranking`` 唯一约束建在 ``(answer_id,
-    normalized_brand_name)`` 上、而非 ``(answer_id, brand_id)``，故仅按 brand_id 过滤
-    会双计）。未配置品牌（brand_id 为 NULL）走原始精确名匹配，唯一约束天然防重。
+    Business average uses canonical ``rank_no``. ``source_rank_json`` remains on
+    ObservationBrand for diagnostics but is not mixed into metric values.
     """
+    from sqlalchemy import func
+
+    from app.geo_monitoring.observation_models import Observation
+
     require_active_project(db, project_id)
     _validate_time_range(start_at, end_at)
     normalized_key = normalize_provider_brand_name(brand_key)
 
-    # 显式空 selection（period run_ids=()）→ 空序列；不得丢掉 IN 过滤扫全版本。
     if run_ids is not None:
         scoped_run_ids = _normalize_run_ids(run_ids=run_ids)
         if not scoped_run_ids:
@@ -1122,48 +1192,44 @@ def get_provider_brand_ranking_trends(
         MonitorRun.collection_source == "molizhishu",
         MonitorRun.is_deleted.is_(False),
         MonitorRun.prompt_set_version == anchor_version,
-        QueryTask.is_deleted.is_(False),
-        Answer.is_deleted.is_(False),
-        AnswerProviderBrandRanking.is_deleted.is_(False),
+        Observation.is_valid.is_(True),
+        ObservationBrand.is_mentioned.is_(True),
+        ObservationBrand.rank_no.is_not(None),
     ]
     if scoped_run_ids:
         conditions.append(MonitorRun.id.in_(scoped_run_ids))
     if platform_codes:
-        conditions.append(Answer.platform_code.in_(platform_codes))
+        conditions.append(Observation.platform_code.in_(platform_codes))
     if start_at is not None:
-        conditions.append(Answer.collected_at >= start_at)
+        conditions.append(Observation.collected_at >= start_at)
     if end_at is not None:
-        conditions.append(Answer.collected_at <= end_at)
+        conditions.append(Observation.collected_at <= end_at)
 
     configured_brand_ids = _resolve_configured_brand_ids_for_key(
         db, project_id=project_id, normalized_key=normalized_key
     )
     if configured_brand_ids:
-        # 配置品牌（可能多 alias）：按 (run_id, answer_id, brand_id) 取 min(effective_rank)
-        # 去重后再按 run 聚合，覆盖该 brand_id 的全部 alias 行，且避免同 Answer 多 alias 双计。
         dedup = (
             select(
                 MonitorRun.id.label("run_id"),
                 MonitorRun.run_no.label("run_no"),
-                Answer.id.label("answer_id"),
-                AnswerProviderBrandRanking.brand_id.label("brand_id"),
-                func.min(AnswerProviderBrandRanking.effective_rank).label(
-                    "effective_rank"
-                ),
+                Observation.id.label("observation_id"),
+                RunBrandScope.configured_brand_id_snapshot.label("brand_id"),
+                func.min(ObservationBrand.rank_no).label("effective_rank"),
             )
-            .select_from(AnswerProviderBrandRanking)
-            .join(Answer, Answer.id == AnswerProviderBrandRanking.answer_id)
-            .join(QueryTask, QueryTask.id == Answer.task_id)
-            .join(MonitorRun, MonitorRun.id == QueryTask.run_id)
+            .select_from(ObservationBrand)
+            .join(Observation, Observation.id == ObservationBrand.observation_id)
+            .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
+            .join(MonitorRun, MonitorRun.id == Observation.run_id)
             .where(
                 *conditions,
-                AnswerProviderBrandRanking.brand_id.in_(configured_brand_ids),
+                RunBrandScope.configured_brand_id_snapshot.in_(configured_brand_ids),
             )
             .group_by(
                 MonitorRun.id,
                 MonitorRun.run_no,
-                Answer.id,
-                AnswerProviderBrandRanking.brand_id,
+                Observation.id,
+                RunBrandScope.configured_brand_id_snapshot,
             )
         ).subquery()
         rows = db.execute(
@@ -1179,42 +1245,41 @@ def get_provider_brand_ranking_trends(
             .order_by(dedup.c.run_id)
         ).all()
     else:
-        # 未知品牌（brand_id NULL）：按归一化名精确匹配，唯一约束 (answer_id,
-        # normalized_brand_name) 天然防重，无需额外去重。
         rows = db.execute(
             select(
                 MonitorRun.id.label("run_id"),
                 MonitorRun.run_no.label("run_no"),
-                func.count(AnswerProviderBrandRanking.id).label("observation_count"),
-                func.count(AnswerProviderBrandRanking.effective_rank).label(
-                    "ranked_count"
-                ),
-                func.sum(AnswerProviderBrandRanking.effective_rank).label("rank_sum"),
+                func.count(ObservationBrand.id).label("observation_count"),
+                func.count(ObservationBrand.rank_no).label("ranked_count"),
+                func.sum(ObservationBrand.rank_no).label("rank_sum"),
             )
-            .select_from(MonitorRun)
-            .join(QueryTask, QueryTask.run_id == MonitorRun.id)
-            .join(Answer, Answer.task_id == QueryTask.id)
-            .join(
-                AnswerProviderBrandRanking,
-                AnswerProviderBrandRanking.answer_id == Answer.id,
-            )
+            .select_from(ObservationBrand)
+            .join(Observation, Observation.id == ObservationBrand.observation_id)
+            .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
+            .join(MonitorRun, MonitorRun.id == Observation.run_id)
             .where(
                 *conditions,
-                AnswerProviderBrandRanking.normalized_brand_name == normalized_key,
+                RunBrandScope.is_configured.is_(False),
+                RunBrandScope.brand_key_snapshot == normalized_key,
             )
             .group_by(MonitorRun.id, MonitorRun.run_no)
             .order_by(MonitorRun.id)
         ).all()
 
-    series: list[dict[str, Any]] = []
+    series = []
     for row in rows:
-        average_rank = _quantized_average(row.rank_sum or 0, row.ranked_count or 0)
+        avg = None
+        if row.ranked_count:
+            avg = _decimal_str(
+                Decimal(row.rank_sum) / Decimal(row.ranked_count),
+                quant=_RANK_QUANT,
+            )
         series.append(
             {
                 "run_id": row.run_id,
                 "run_no": row.run_no,
-                "average_rank": _decimal_str(average_rank, quant=_RANK_QUANT),
-                "observation_count": row.observation_count or 0,
+                "average_rank": avg,
+                "observation_count": int(row.observation_count),
             }
         )
     return {

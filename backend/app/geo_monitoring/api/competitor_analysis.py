@@ -19,7 +19,7 @@ from app.geo_monitoring.schemas import (
     CompetitorMetricResultLevel,
 )
 from app.geo_monitoring.services import competitor_analysis as competitor_analysis_service
-from app.geo_monitoring.services.analysis_scope import resolve_metric_scope
+from app.geo_monitoring.services.observation_readers import resolve_reader_scope
 from app.geo_monitoring.services.analytics_cache import cache_aside_get_or_build
 from app.geo_monitoring.services.projects import require_active_project
 
@@ -49,12 +49,14 @@ def get_competitor_analysis(
     db: Session = Depends(get_db),
 ) -> dict:
     require_active_project(db, project_id)
-    scope = resolve_metric_scope(
+    _project, scope, _data_scope = resolve_reader_scope(
         db,
-        project_id,
+        project_id=project_id,
         run_id=None,
         start_at=start_at,
         end_at=end_at,
+        prompt_ids=tuple(sorted(set(prompt_ids))),
+        platform_codes=platform_codes,
     )
     data = competitor_analysis_service._build_competitor_metric_from_scope(
         db,
@@ -95,18 +97,19 @@ def get_global_rank_competitiveness(
     page_size: int = Query(20, ge=1, le=200),
     db: Session = Depends(get_db),
 ) -> dict:
-    project = require_active_project(db, project_id)
-    scope = resolve_metric_scope(
+    project, scope, _data_scope = resolve_reader_scope(
         db,
-        project_id,
+        project_id=project_id,
         run_id=run_id,
         start_at=start_at,
         end_at=end_at,
+        prompt_ids=sorted(set(prompt_ids)) if prompt_ids else None,
+        platform_codes=platform_codes,
     )
     # 全品牌排名按问题维度统计：命中 Run 后必须指定 prompt_ids（至少一个），
     # 否则视为参数缺失；无 Run 时维持返回空榜的容错，不报错。
     # 校验须在缓存查询之前，避免空 prompt_ids 命中 canonical 全量缓存而绕过报错。
-    if scope.anchor_run_id is not None and not prompt_ids:
+    if scope.eligible.anchor_run_id is not None and not prompt_ids:
         raise BusinessException(code=422, message="prompt_ids 为必填参数")
     # 排序 + 去重：使 prompt 顺序/重复不改变缓存参数哈希。
     normalized_prompt_ids = (
