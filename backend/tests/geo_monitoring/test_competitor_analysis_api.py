@@ -200,7 +200,7 @@ def analyzed_competitor_run(client, session_factory, monkeypatch):
     return seeded
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_has_boards_when_llm_degraded(session_factory, client):
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",))
@@ -216,7 +216,7 @@ def test_competitor_analysis_has_boards_when_llm_degraded(session_factory, clien
     assert data["kpis"]["mention_rate"] is not None
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_has_boards_when_agent_llm_unconfigured(
     session_factory, client
 ):
@@ -236,7 +236,7 @@ def test_competitor_analysis_has_boards_when_agent_llm_unconfigured(
     assert data["boards"]["mention_rate"]
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_empty_when_no_analysis_data(session_factory):
     with session_factory() as db:
         seeded = _seed_run_without_analysis(db)
@@ -270,7 +270,7 @@ def test_competitor_analysis_empty_when_unanalyzed_run_with_time_filter(
     assert data["boards"]["mention_rate"] == []
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_target_in_kpi_and_boards_when_analyzed(
     session_factory, analyzed_competitor_run
 ):
@@ -350,7 +350,7 @@ def test_competitor_analysis_excludes_candidate_brand_from_boards(
     assert candidate_id not in brand_ids
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_mixed_v2_and_missing_snapshot_recomputes_from_answers(
     client, session_factory, monkeypatch
 ):
@@ -425,7 +425,7 @@ def test_competitor_analysis_mixed_v2_and_missing_snapshot_recomputes_from_answe
     assert competitor_row["mention_rate"] == "1.0000"
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_top1_rate_follows_time_filter(
     client, session_factory, monkeypatch
 ):
@@ -530,7 +530,7 @@ def test_competitor_analysis_top1_rate_follows_time_filter(
     assert both_kpis["rank_coverage_rate"] == "1.0000"
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_top1_rate_uses_relative_rank_not_char_position(
     client, session_factory, monkeypatch
 ):
@@ -623,7 +623,7 @@ def test_competitor_analysis_run_id_belongs_to_other_project(session_factory):
     assert exc_info.value.code == 40400
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_mention_count_from_brand_results(
     client, session_factory, monkeypatch
 ):
@@ -1018,7 +1018,7 @@ def _seed_molizhishu_competitor_run(session_factory) -> dict[str, Any]:
         }
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_average_rank_excludes_irrelevant_brands(
     session_factory
 ):
@@ -1038,7 +1038,7 @@ def test_competitor_analysis_average_rank_excludes_irrelevant_brands(
     assert "候选品牌" not in names
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_average_rank_sorted_ascending_nulls_last(
     session_factory
 ):
@@ -1056,7 +1056,7 @@ def test_competitor_analysis_average_rank_sorted_ascending_nulls_last(
     assert names_ranks == [("竞品A", "2.0"), ("目标品牌", "5.0"), ("竞品B", None)]
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_average_rank_excludes_unknown_brands_molizhishu(
     session_factory
 ):
@@ -1097,7 +1097,7 @@ def test_competitor_analysis_average_rank_has_no_duplicate_brands(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_rank_competitiveness_prefers_broad_second_place(
     client,
     session_factory,
@@ -1143,7 +1143,7 @@ def test_competitor_analysis_rank_competitiveness_prefers_broad_second_place(
     assert data["kpis"]["rank_score"] == "0.100000"
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_rank_score_zero_sorts_before_unavailable(
     session_factory,
 ):
@@ -1184,7 +1184,7 @@ def test_competitor_analysis_rank_score_zero_sorts_before_unavailable(
     ]
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_rank_score_pools_platform_numerators(
     session_factory,
 ):
@@ -1250,7 +1250,7 @@ def test_competitor_analysis_rank_score_pools_platform_numerators(
     assert target["rank_coverage_rate"] == "0.5000"
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_mismatched_decay_factor_recomputes_from_answers(
     client, session_factory, monkeypatch
 ):
@@ -1300,7 +1300,7 @@ def test_competitor_analysis_mismatched_decay_factor_recomputes_from_answers(
     assert competitor["rank_score"] == "0.650000"
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_top1_rate_recomputed_when_legacy_snapshot_lacks_rank_metric(
     client, session_factory, monkeypatch
 ):
@@ -1348,7 +1348,7 @@ def test_competitor_analysis_schema_has_no_trends_field():
     assert "trends" not in CompetitorAnalysisOut.model_fields
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_v1_prefix_matches_v0(session_factory):
     """内部 service 不经 HTTP envelope：直接验证 molizhishu 运行的
     average_rank / rank_competitiveness / rank_score 计算口径稳定。"""
@@ -1605,7 +1605,7 @@ def _seed_molizhishu_global_rank_run(
         }
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_global_rank_not_compressed_by_configured_filter(
     client, session_factory
 ):
@@ -1682,7 +1682,7 @@ def test_competitor_analysis_global_rank_not_compressed_by_configured_filter(
     assert target_ranks == {2}
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_global_rank_filter_recomputes_live(
     client, session_factory
 ):
@@ -1754,7 +1754,7 @@ def test_competitor_analysis_global_rank_filter_recomputes_live(
     }
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_configured_scope_for_official_run(client, session_factory):
     """官方采集运行：概览 comprehensive_rank_scope=configured 且不再含全品牌榜，
     所有配置榜行拿到非空 comprehensive_rank；独立接口全品牌榜 items=[]、
@@ -1814,7 +1814,7 @@ def test_competitor_analysis_schema_has_no_global_rank_field():
     assert "global_rank_competitiveness" not in CompetitorAnalysisOut.model_fields
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_global_rank_competitiveness_pagination(client, session_factory):
     """独立接口在全量排名完成后按 page/page_size 切片，名次延续全量结果不重编号。"""
     seeded = _seed_molizhishu_global_rank_run(
@@ -1914,7 +1914,7 @@ def test_global_rank_competitiveness_run_id_belongs_to_other_project(
     assert response.json()["code"] == 40400
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_global_rank_competitiveness_requires_prompt_ids_when_run_exists(
     client, session_factory
 ):
@@ -2043,7 +2043,7 @@ def _assert_kpi_consistent(
         )
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_snapshot_and_recompute_paths_consistent(
     client, session_factory, monkeypatch
 ):
@@ -2074,7 +2074,7 @@ def test_competitor_analysis_snapshot_and_recompute_paths_consistent(
     _assert_kpi_consistent(snapshot, recompute)
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_brand_directed_answers_excluded_from_brand_board(
     client, session_factory, monkeypatch
 ):
@@ -2184,7 +2184,7 @@ def test_competitor_analysis_brand_directed_answers_excluded_from_brand_board(
     assert recompute["kpis"]["top1_rate"] == baseline_top1
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_stale_v1_snapshot_triggers_recompute(
     client, session_factory, monkeypatch
 ):
@@ -2255,7 +2255,7 @@ def test_competitor_analysis_stale_v1_snapshot_triggers_recompute(
     assert stale_competitor_score == baseline_competitor_score
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_no_valid_answer_count_fallback_in_top1_kpi(
     client, session_factory, monkeypatch
 ):
@@ -2297,7 +2297,7 @@ def test_competitor_analysis_no_valid_answer_count_fallback_in_top1_kpi(
     assert data["kpis"]["top1_rate"] == "1.0000"
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_raises_422_when_all_snapshots_lack_v2_and_no_answers(
     client, session_factory
 ):
@@ -2548,7 +2548,7 @@ def _seed_period_board_project(
         }
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_period_pools_mention_rate_numerators_over_denominators(
     session_factory
 ):
@@ -2628,7 +2628,7 @@ def test_competitor_analysis_period_pools_mention_rate_numerators_over_denominat
     assert data["kpis"]["mention_rate"] != "1.0000"
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_period_incomplete_rank_snapshot_rebuilds_whole_scope(
     session_factory
 ):
@@ -2710,7 +2710,7 @@ def test_competitor_analysis_period_incomplete_rank_snapshot_rebuilds_whole_scop
     assert data["kpis"]["mention_count"] == 2
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_unrecoverable_history_returns_business_error_with_run_id(
     session_factory
 ):
@@ -2763,7 +2763,7 @@ def test_competitor_analysis_unrecoverable_history_returns_business_error_with_r
     assert str(broken_id) in exc_info.value.message
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_competitor_analysis_period_legal_zero_ranks_not_treated_as_missing(
     session_factory
 ):
@@ -2843,7 +2843,7 @@ def test_competitor_analysis_period_legal_zero_ranks_not_treated_as_missing(
     assert data["kpis"]["rank_observation_count"] == 0
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_global_rank_competitiveness_period_merges_histograms_and_reranks(
     client, session_factory
 ):
@@ -3136,7 +3136,7 @@ def test_global_brand_ranking_schema_matches_mentioned_brand_contract():
     }
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_global_rank_prompt_ownership_validation_rejects_foreign_prompt(
     session_factory,
 ):
@@ -3189,7 +3189,7 @@ def test_global_rank_prompt_ownership_validation_rejects_foreign_prompt(
         assert exc_info.value.code == 40400
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_global_rank_prompt_ownership_validation_rejects_same_project_wrong_set(
     session_factory,
 ):
@@ -3237,7 +3237,7 @@ def test_global_rank_prompt_ownership_validation_rejects_same_project_wrong_set(
         assert exc_info.value.code == 40400
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_global_rank_brand_roles_from_current_brand_types(session_factory):
     """is_target / is_followed_competitor 仅由当前 Brand.brand_type 决定，
     candidate / 未知 / 软删除品牌均 (False, False)；不读 Provider 行历史 is_target。"""
@@ -3327,7 +3327,7 @@ def test_global_rank_brand_roles_from_current_brand_types(session_factory):
         ("competitor", "active", True),
     ],
 )
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_global_rank_brand_roles_false_for_non_target_non_active_competitor(
     session_factory, brand_type, status, is_deleted
 ):
@@ -3678,7 +3678,7 @@ def _seed_molizhishu_multi_prompt_run(
         }
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_global_rank_prompt_multi_select_union(client, session_factory):
     """Step 2：prompt_ids 多选并集。q1->品牌A、q2->品牌B、q3->品牌C；
     请求 prompt_ids=[q1,q2] 仅返回 {品牌A,品牌B} 且 valid_answer_count==2。"""
@@ -3721,7 +3721,7 @@ def test_global_rank_prompt_multi_select_union(client, session_factory):
     assert data["ranking_scope"] == "all_rankings"
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_global_rank_time_platform_prompt_combo(client, session_factory):
     """Step 3：run_id + prompt_ids + platform_codes + 时间窗组合筛选。
     4 条答案中仅 A1(q1/doubao/窗口内/品牌A) 同时满足全部条件。"""
@@ -3925,7 +3925,7 @@ def test_global_rank_time_platform_prompt_combo(client, session_factory):
     assert data["ranking_scope"] == "all_rankings"
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_global_rank_alias_dedup_min_all_rank(client, session_factory):
     """Step 5：同一 Answer 同一 brand_id 两条 provider 行（不同 normalized_brand_name，
     all_rank=2 与 1）按 (answer_id, brand_id) 去重并取 MIN(all_rank)。
@@ -4082,7 +4082,7 @@ def test_global_rank_alias_dedup_min_all_rank(client, session_factory):
     assert alias_item["rank_score"] == "1.000000"
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_global_rank_mention_rank_differs_from_comprehensive_rank(
     client, session_factory
 ):
@@ -4270,7 +4270,7 @@ def test_global_rank_mention_rank_differs_from_comprehensive_rank(
     assert page2["items"][0]["comprehensive_rank"] == full_b["comprehensive_rank"]
 
 
-@pytest.mark.skip(reason="obsolete Answer/Provider ranking path after Task 14 Observation cutover")
+@pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
 def test_global_rank_empty_data_variants(client, session_factory):
     """Step 7：空数据兼容性。覆盖无 Run / 官方 Run / 有有效答案但无 allRankings /
     prompt_ids 仅命中品牌导向 Prompt / page 超出总页数。统一断言空响应结构。"""
@@ -4465,3 +4465,387 @@ def test_global_rank_empty_data_variants(client, session_factory):
     assert beyond["total"] == 1
     assert beyond["cohort_size"] == 1
     assert beyond["ranking_scope"] == "all_rankings"
+
+
+# --- Task 14 Fix1 Observation replacements ---
+
+from app.core.id_generator_runtime import next_segment_id
+from app.geo_monitoring.observation_models import (
+    CURRENT_FACT_SCHEMA_VERSION,
+    CURRENT_METRIC_VERSION,
+    CURRENT_NORMALIZATION_VERSION,
+    Observation,
+    ObservationAnalysisState,
+    ObservationBrand,
+)
+from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
+from app.geo_monitoring.services import competitor_analysis as competitor_svc
+from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
+
+
+def _seed_observation_competitor_boards(session_factory) -> dict[str, Any]:
+    """Target@1 competitor@2 — average_rank / rank_score board ordering."""
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        project = MonitorProject(
+            project_name="task14-fix1-boards",
+            status="active",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        competitor = Brand(
+            project_id=project.id,
+            brand_name="竞品A",
+            brand_type="competitor",
+            status="active",
+        )
+        db.add_all([target, competitor])
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="t14-boards",
+            version_no="v1",
+            status="active",
+            prompt_count=1,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="p1",
+            prompt_text="推荐景区",
+            contains_brand=False,
+            enabled=True,
+            sort_order=0,
+        )
+        db.add(prompt)
+        db.flush()
+        if (
+            db.execute(
+                select(AIPlatform).where(
+                    AIPlatform.platform_code == "molizhishu_doubao_web"
+                )
+            ).scalar_one_or_none()
+            is None
+        ):
+            db.add(
+                AIPlatform(
+                    platform_code="molizhishu_doubao_web",
+                    platform_name="豆包",
+                    adapter_type="molizhishu",
+                    enabled=True,
+                )
+            )
+            db.flush()
+        completed = datetime(2026, 7, 14, 12, 0, 0)
+        run = MonitorRun(
+            run_no="T14-BOARD-1",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            brand_scope_version="bs-v1",
+            collection_source="molizhishu",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
+            platform_codes=["molizhishu_doubao_web"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=completed,
+            finished_at=completed,
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run)
+        db.flush()
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        target_scope = next(s for s in scopes if s.brand_role == "target")
+        competitor_scope = next(
+            s for s in scopes if s.configured_brand_id_snapshot == competitor.id
+        )
+        obs = Observation(
+            id=next_segment_id(),
+            project_id=project.id,
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="molizhishu_doubao_web",
+            status="success",
+            is_valid=True,
+            contains_brand=False,
+            raw_text="目标品牌 竞品A",
+            normalized_text="目标品牌 竞品A",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            collected_at=completed,
+        )
+        db.add(obs)
+        db.flush()
+        db.add(
+            ObservationAnalysisState(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                observation_brand_id=None,
+                analyzer_code="brand",
+                status="success",
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
+            )
+        )
+        for scope, rank in ((target_scope, 1), (competitor_scope, 2)):
+            db.add(
+                ObservationBrand(
+                    id=next_segment_id(),
+                    observation_id=obs.id,
+                    run_brand_scope_id=scope.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=0,
+                    rank_no=rank,
+                    rank_source="provider",
+                    rank_source_detail="all_rankings",
+                    in_provider_global_ranking=True,
+                    source_rank_json={"all_rank": rank},
+                    analysis_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+        db.commit()
+        return {
+            "project_id": project.id,
+            "run_id": run.id,
+            "prompt_id": prompt.id,
+            "target_brand_id": target.id,
+            "competitor_brand_id": competitor.id,
+        }
+
+
+def test_competitor_average_rank_and_rank_score_observation_boards(session_factory):
+    """Boards/KPIs beyond mention/Top1: average_rank ascending, rank_score present."""
+    seeded = _seed_observation_competitor_boards(session_factory)
+    with session_factory() as db:
+        data = competitor_svc.get_competitor_analysis(
+            db,
+            seeded["project_id"],
+            run_id=seeded["run_id"],
+        )
+    avg_board = data["boards"]["average_rank"]
+    assert [row["brand_id"] for row in avg_board] == [
+        seeded["target_brand_id"],
+        seeded["competitor_brand_id"],
+    ]
+    assert avg_board[0]["average_rank"] == "1.0"
+    assert avg_board[1]["average_rank"] == "2.0"
+    assert data["kpis"]["average_rank"] == "1.0"
+    assert data["kpis"]["rank_score"] is not None
+    score_board = data["boards"]["rank_competitiveness"]
+    assert score_board[0]["brand_id"] == seeded["target_brand_id"]
+    assert Decimal(score_board[0]["rank_score"]) > Decimal(
+        score_board[1]["rank_score"]
+    )
+
+
+def _seed_observation_global_rank_period(session_factory) -> dict[str, Any]:
+    """Two same-day runs with inverted ranks for period re-rank."""
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        project = MonitorProject(
+            project_name="task14-fix1-period",
+            status="active",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        competitor = Brand(
+            project_id=project.id,
+            brand_name="竞品A",
+            brand_type="competitor",
+            status="active",
+        )
+        db.add_all([target, competitor])
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="t14-period",
+            version_no="v1",
+            status="active",
+            prompt_count=1,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="p1",
+            prompt_text="推荐景区",
+            contains_brand=False,
+            enabled=True,
+            sort_order=0,
+        )
+        db.add(prompt)
+        db.flush()
+        if (
+            db.execute(
+                select(AIPlatform).where(
+                    AIPlatform.platform_code == "molizhishu_doubao_web"
+                )
+            ).scalar_one_or_none()
+            is None
+        ):
+            db.add(
+                AIPlatform(
+                    platform_code="molizhishu_doubao_web",
+                    platform_name="豆包",
+                    adapter_type="molizhishu",
+                    enabled=True,
+                )
+            )
+            db.flush()
+
+        run_ids: list[int] = []
+        # Same calendar day, two runs: early target worse; late target better alone.
+        for run_no, completed, target_rank, competitor_rank in (
+            ("T14-PERIOD-1", datetime(2026, 7, 15, 9, 0, 0), 3, 1),
+            ("T14-PERIOD-2", datetime(2026, 7, 15, 18, 0, 0), 1, 5),
+        ):
+            run = MonitorRun(
+                run_no=run_no,
+                project_id=project.id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                brand_scope_version="bs-v1",
+                collection_source="molizhishu",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+                metric_version=CURRENT_METRIC_VERSION,
+                fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                fact_integrity_status="passed",
+                platform_codes=["molizhishu_doubao_web"],
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                completed_at=completed,
+                finished_at=completed,
+                total_tasks=1,
+                expected_query_count=1,
+                succeeded_tasks=1,
+                valid_answer_count=1,
+            )
+            db.add(run)
+            db.flush()
+            scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+            target_scope = next(s for s in scopes if s.brand_role == "target")
+            competitor_scope = next(
+                s for s in scopes if s.configured_brand_id_snapshot == competitor.id
+            )
+            obs = Observation(
+                id=next_segment_id(),
+                project_id=project.id,
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code="molizhishu_doubao_web",
+                status="success",
+                is_valid=True,
+                contains_brand=False,
+                raw_text="目标品牌 竞品A",
+                normalized_text="目标品牌 竞品A",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+                collected_at=completed,
+            )
+            db.add(obs)
+            db.flush()
+            db.add(
+                ObservationAnalysisState(
+                    id=next_segment_id(),
+                    observation_id=obs.id,
+                    observation_brand_id=None,
+                    analyzer_code="brand",
+                    status="success",
+                    analysis_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+            for scope, rank in (
+                (target_scope, target_rank),
+                (competitor_scope, competitor_rank),
+            ):
+                db.add(
+                    ObservationBrand(
+                        id=next_segment_id(),
+                        observation_id=obs.id,
+                        run_brand_scope_id=scope.id,
+                        is_mentioned=True,
+                        mention_count=1,
+                        first_position=0,
+                        rank_no=rank,
+                        rank_source="provider",
+                        rank_source_detail="all_rankings",
+                        in_provider_global_ranking=True,
+                        source_rank_json={"all_rank": rank},
+                        analysis_version=CURRENT_NORMALIZATION_VERSION,
+                    )
+                )
+            run_ids.append(run.id)
+        db.commit()
+        return {
+            "project_id": project.id,
+            "run1_id": run_ids[0],
+            "run2_id": run_ids[1],
+            "prompt_id": prompt.id,
+            "target_brand_id": target.id,
+            "competitor_brand_id": competitor.id,
+        }
+
+
+def test_global_rank_same_day_multi_run_period_rerank_observation(session_factory):
+    """Period pool of same-day runs re-ranks vs single-run comprehensive_rank."""
+    seeded = _seed_observation_global_rank_period(session_factory)
+    with session_factory() as db:
+        single = competitor_svc.get_global_rank_competitiveness(
+            db,
+            seeded["project_id"],
+            run_id=seeded["run1_id"],
+            prompt_ids=(seeded["prompt_id"],),
+        )
+        period = competitor_svc.get_global_rank_competitiveness(
+            db,
+            seeded["project_id"],
+            run_id=seeded["run2_id"],
+            run_ids=(seeded["run1_id"], seeded["run2_id"]),
+            prompt_ids=(seeded["prompt_id"],),
+        )
+    single_by_id = {row["brand_id"]: row for row in single["items"]}
+    period_by_id = {row["brand_id"]: row for row in period["items"]}
+    # run1 alone: competitor rank 1 beats target rank 3
+    assert (
+        single_by_id[seeded["competitor_brand_id"]]["comprehensive_rank"]
+        < single_by_id[seeded["target_brand_id"]]["comprehensive_rank"]
+    )
+    # pooled: target avgs (3+1)/2=2, competitor (1+5)/2=3 → target re-ranks ahead
+    assert (
+        period_by_id[seeded["target_brand_id"]]["comprehensive_rank"]
+        < period_by_id[seeded["competitor_brand_id"]]["comprehensive_rank"]
+    )
+    assert period["data_scope"]["mode"] == "daily_latest"
+    assert set(period["data_scope"]["run_ids"]) == {
+        seeded["run1_id"],
+        seeded["run2_id"],
+    }

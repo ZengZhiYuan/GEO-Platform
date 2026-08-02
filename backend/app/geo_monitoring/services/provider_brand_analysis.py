@@ -942,14 +942,20 @@ def aggregate_provider_brand_rankings(
     ranked_rows = build_comprehensive_ranking(db, scope, ranking_scope="all")
     identity_ids = _provider_identity_ids(db, scope)
     normalized_key = normalize_provider_brand_name(brand_key) if brand_key else None
+    # Match configured brands by canonical name, observed brand_key, or any
+    # RunBrandScope / BrandIdentityAlias key (same resolver as trends).
+    matching_configured_ids: set[int] = set()
+    if normalized_key:
+        matching_configured_ids = _resolve_configured_brand_ids_for_key(
+            db, project_id=project_id, normalized_key=normalized_key
+        )
     keyword_text = (keyword or "").strip().lower()
 
     items: list[dict[str, Any]] = []
     for row in ranked_rows:
         if normalized_key:
             if row.is_configured:
-                canonical = normalize_provider_brand_name(row.brand_name)
-                if normalized_key != canonical and normalized_key != row.brand_key:
+                if row.brand_id not in matching_configured_ids:
                     continue
             elif row.brand_key != normalized_key:
                 continue
@@ -984,6 +990,38 @@ def _build_provider_brand_rankings_from_scope(
     request_end_at: datetime | None = None,
 ) -> dict[str, Any]:
     """模力指数第三方品牌排名页唯一 DB builder（API / 预热 Actor 共用）。"""
+    if isinstance(scope, ObservationScope):
+        period_run_ids = (
+            tuple(scope.eligible.run_ids)
+            if len(scope.eligible.run_ids) > 1
+            else None
+        )
+        data = get_provider_brand_rankings(
+            db,
+            project_id,
+            run_id=scope.eligible.anchor_run_id,
+            run_ids=period_run_ids,
+            platform_codes=platform_codes,
+            start_at=request_start_at,
+            end_at=request_end_at,
+            brand_key=brand_key,
+            keyword=keyword,
+            page=page,
+            page_size=page_size,
+        )
+        project = require_active_project(db, project_id)
+        mode = "daily_latest" if period_run_ids else "single_run"
+        data["data_scope"] = observation_scope_payload(
+            scope,
+            mode=mode,
+            timezone=project.timezone,
+            start_at=request_start_at,
+            end_at=request_end_at,
+        )
+        if scope.eligible.anchor_run_id is not None:
+            data["run_id"] = scope.eligible.anchor_run_id
+        return data
+
     from app.geo_monitoring.services.analysis_scope import scope_payload
 
     use_answer_time_filter = scope.mode == "single_run" and (

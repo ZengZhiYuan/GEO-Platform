@@ -98,9 +98,14 @@ def _brand_agg(
     metric_code: str,
     brand_key: str,
 ) -> MetricAggregate | None:
-    if metric_code in aggregates and aggregates[metric_code].metric_code == metric_code:
-        return aggregates.get(brand_key)
-    return aggregates.get(f"{metric_code}:{brand_key}")
+    prefixed = f"{metric_code}:{brand_key}"
+    if prefixed in aggregates:
+        return aggregates[prefixed]
+    # Single-metric aggregate_brand_metrics returns bare brand keys.
+    found = aggregates.get(brand_key)
+    if found is not None and found.metric_code == metric_code:
+        return found
+    return None
 
 
 def _pick_brand_metric(
