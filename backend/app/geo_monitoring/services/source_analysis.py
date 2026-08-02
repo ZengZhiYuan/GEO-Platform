@@ -19,10 +19,23 @@ from app.geo_monitoring.analysis.metrics import compute_citation_rate, compute_r
 from app.geo_monitoring.analysis.scopes import read_contains_brand_snapshot
 from app.geo_monitoring.analysis.sources import normalize_domain
 from app.geo_monitoring.models import Answer, AnswerCitation, MonitorRun, QueryTask
+from app.geo_monitoring.observation_models import Observation, ObservationCitation
 from app.geo_monitoring.repositories import answers as answer_repo
 from app.geo_monitoring.services.analysis import SourceStat
 from app.geo_monitoring.services.dashboard import _select_latest_run
 from app.geo_monitoring.services.metadata import resolve_display_source_type
+from app.geo_monitoring.services.metric_engine import aggregate_metrics
+from app.geo_monitoring.services.observation_readers import (
+    decimal_str,
+    resolve_reader_scope,
+)
+from app.geo_monitoring.services.observation_scope import (
+    ObservationScope,
+    ObservationScopeRequest,
+    observation_scope_payload,
+    resolve_observation_scope,
+    resolve_scope_mode,
+)
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.runs import get_run
 
@@ -273,6 +286,226 @@ def _domain_from_citation_row(
         # 残缺/非法 IPv6 等坏 URL 会让 urlparse 抛 ValueError；按行隔离，跳过该记录。
         return None
     return normalize_domain(host)
+
+
+def _resolve_source_observation_scope(
+    db: Session,
+    project_id: int,
+    *,
+    run_id: int | None,
+    run_ids: Collection[int] | None,
+    platform_codes: list[str] | None,
+    prompt_ids: Collection[int] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+) -> tuple[Any, ObservationScope, dict[str, Any]]:
+    """Build ObservationScope for source queries (API / dashboard / warm actor)."""
+    from app.geo_monitoring.services.prompt_taxonomy_filter import (
+        resolve_filtered_prompt_ids,
+    )
+
+    filtered_prompt_ids = resolve_filtered_prompt_ids(
+        db, project_id, prompt_ids=prompt_ids
+    )
+    if run_ids is not None:
+        selected = _normalize_run_ids(run_ids=run_ids)
+        if not selected:
+            project, scope, data_scope = resolve_reader_scope(
+                db,
+                project_id=project_id,
+                run_id=run_id,
+                start_at=start_at,
+                end_at=end_at,
+                prompt_ids=filtered_prompt_ids,
+                platform_codes=platform_codes,
+                latest_snapshot=True,
+            )
+            return project, scope, data_scope
+        anchor = run_id if run_id is not None else max(selected)
+        request = ObservationScopeRequest(
+            project_id=project_id,
+            anchor_run_id=anchor,
+            prompt_ids=filtered_prompt_ids,
+            platform_codes=platform_codes,
+            latest_snapshot=False,
+        )
+        scope = resolve_observation_scope(db, request)
+        allowed = set(selected)
+        from app.geo_monitoring.services.observation_scope import EligibleRunScope
+
+        filtered_ids = tuple(rid for rid in scope.eligible.run_ids if rid in allowed)
+        if filtered_ids != scope.eligible.run_ids:
+            eligible = EligibleRunScope(
+                anchor_run_id=scope.eligible.anchor_run_id,
+                run_ids=filtered_ids,
+                run_dates=tuple(
+                    item for item in scope.eligible.run_dates if item[0] in allowed
+                ),
+                versions=scope.eligible.versions,
+                exclusions=scope.eligible.exclusions,
+                data_fingerprint=scope.eligible.data_fingerprint,
+                scope_meta_fingerprint=scope.eligible.scope_meta_fingerprint,
+            )
+            scope = ObservationScope(
+                project_id=scope.project_id,
+                eligible=eligible,
+                prompt_ids=scope.prompt_ids,
+                platform_codes=scope.platform_codes,
+                configured_brand_ids=scope.configured_brand_ids,
+            )
+        project = require_active_project(db, project_id)
+        mode = "compatible_cohort" if len(filtered_ids) > 1 else "single_run"
+        return (
+            project,
+            scope,
+            observation_scope_payload(
+                scope,
+                mode=mode,
+                timezone=project.timezone,
+                start_at=start_at,
+                end_at=end_at,
+            ),
+        )
+
+    return resolve_reader_scope(
+        db,
+        project_id=project_id,
+        run_id=run_id,
+        start_at=start_at,
+        end_at=end_at,
+        prompt_ids=filtered_prompt_ids,
+        platform_codes=platform_codes,
+    )
+
+
+def _load_agg_rows_from_observation_citations(
+    db: Session,
+    scope: ObservationScope,
+) -> list[_SourceAggRow]:
+    """Aggregate ObservationCitation under ObservationScope (is_citation only)."""
+    if not scope.eligible.run_ids:
+        return []
+    conditions = [
+        Observation.project_id == scope.project_id,
+        Observation.run_id.in_(scope.eligible.run_ids),
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+        ObservationCitation.is_citation.is_(True),
+    ]
+    if scope.prompt_ids is not None:
+        conditions.append(Observation.prompt_id.in_(scope.prompt_ids or (-1,)))
+    if scope.platform_codes is not None:
+        conditions.append(
+            Observation.platform_code.in_(scope.platform_codes or ("__none__",))
+        )
+
+    rows = db.execute(
+        select(
+            Observation.platform_code,
+            ObservationCitation.domain,
+            ObservationCitation.normalized_domain,
+            ObservationCitation.site_name,
+            ObservationCitation.source_type,
+            ObservationCitation.url,
+            ObservationCitation.normalized_url,
+        )
+        .select_from(Observation)
+        .join(
+            ObservationCitation,
+            ObservationCitation.observation_id == Observation.id,
+        )
+        .where(*conditions)
+    ).all()
+
+    grouped: dict[tuple[str, str, str, str | None], int] = defaultdict(int)
+    for (
+        platform_code,
+        domain,
+        normalized_domain,
+        site_name,
+        source_type,
+        url,
+        normalized_url,
+    ) in rows:
+        resolved_domain = _domain_from_citation_row(
+            normalized_domain or domain, normalized_url or url
+        )
+        if not resolved_domain:
+            continue
+        source_name = (site_name or "").strip() or resolved_domain
+        key = (platform_code or "", resolved_domain, source_name, source_type)
+        grouped[key] += 1
+
+    return [
+        _SourceAggRow(
+            platform_code=platform_code,
+            domain=domain,
+            source_name=source_name or None,
+            source_type=source_type,
+            citation_count=count,
+        )
+        for (platform_code, domain, source_name, source_type), count in grouped.items()
+    ]
+
+
+def _count_distinct_observation_article_urls(
+    db: Session,
+    scope: ObservationScope,
+    *,
+    keyword: str | None,
+    source_type: str | None,
+) -> int:
+    if not scope.eligible.run_ids:
+        return 0
+    conditions = [
+        Observation.project_id == scope.project_id,
+        Observation.run_id.in_(scope.eligible.run_ids),
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+        ObservationCitation.is_citation.is_(True),
+    ]
+    if scope.prompt_ids is not None:
+        conditions.append(Observation.prompt_id.in_(scope.prompt_ids or (-1,)))
+    if scope.platform_codes is not None:
+        conditions.append(
+            Observation.platform_code.in_(scope.platform_codes or ("__none__",))
+        )
+    rows = db.execute(
+        select(
+            ObservationCitation.url,
+            ObservationCitation.normalized_url,
+            ObservationCitation.domain,
+            ObservationCitation.normalized_domain,
+            ObservationCitation.source_type,
+            ObservationCitation.site_name,
+        )
+        .select_from(Observation)
+        .join(
+            ObservationCitation,
+            ObservationCitation.observation_id == Observation.id,
+        )
+        .where(*conditions)
+    ).all()
+    urls: set[str] = set()
+    for url, normalized_url, domain, normalized_domain, storage_type, site_name in rows:
+        if not _text_matches_keyword(
+            normalized_domain or domain, site_name, keyword=keyword
+        ):
+            continue
+        if not _matches_source_type(storage_type, source_type):
+            continue
+        normalized = (normalized_url or url or "").strip()
+        if normalized:
+            urls.add(normalized)
+    return len(urls)
+
+
+def _metric_engine_citation_rate(db: Session, scope: ObservationScope) -> str | None:
+    if not scope.eligible.run_ids:
+        return None
+    result = aggregate_metrics(db, scope, ["citation_rate"], ())
+    agg = result if not isinstance(result, list) else result[0]
+    return decimal_str(agg.metric_value)
 
 
 def _load_agg_rows_from_citations(
@@ -720,6 +953,29 @@ def _build_source_analysis_from_scope(
     request_end_at: datetime | None = None,
 ) -> dict[str, Any]:
     """信源引用分析页唯一 DB builder（API / 预热 Actor 共用）。"""
+    if isinstance(scope, ObservationScope):
+        period_run_ids = (
+            tuple(scope.eligible.run_ids)
+            if len(scope.eligible.run_ids) > 1
+            else None
+        )
+        data = get_source_analysis(
+            db,
+            project_id,
+            run_id=scope.eligible.anchor_run_id,
+            run_ids=period_run_ids,
+            platform_codes=platform_codes,
+            start_at=request_start_at,
+            end_at=request_end_at,
+            source_type=source_type,
+            keyword=keyword,
+            prompt_ids=prompt_ids,
+            metric=metric,
+            page=page,
+            page_size=page_size,
+        )
+        return data
+
     from app.geo_monitoring.services.analysis_scope import scope_payload
 
     use_answer_time_filter = scope.mode == "single_run" and (
@@ -766,66 +1022,61 @@ def get_source_analysis(
 ) -> dict[str, Any]:
     """聚合信源引用分析页 KPI、类型分布、站点矩阵。
 
-    ``run_ids`` 用于期间 SourceStat 池化（Dashboard overview）；未传时保持单 Run。
-    ``include_platform_values=False``（总览预览内部使用）跳过站点平台矩阵构造；
-    独立信源接口保持默认完整数据。
+    Task 15：ObservationCitation 列表聚合 + Metric Engine citation_rate。
+    ``include_platform_values=False``（总览预览内部使用）跳过站点平台矩阵构造。
     """
-    from app.geo_monitoring.services.prompt_taxonomy_filter import (
-        resolve_filtered_prompt_ids,
-    )
-
-    require_active_project(db, project_id)
     normalized_metric = metric if metric in {"links", "rate"} else "links"
     platform_codes = _normalize_platform_codes(platform_codes)
-    filtered_prompt_ids = resolve_filtered_prompt_ids(
+
+    _project, scope, data_scope = _resolve_source_observation_scope(
         db,
         project_id,
+        run_id=run_id,
+        run_ids=run_ids,
+        platform_codes=platform_codes,
         prompt_ids=prompt_ids,
+        start_at=start_at,
+        end_at=end_at,
     )
 
-    if run_ids is not None:
-        # 期间调用方传入的 selected run_ids（可为空）；勿回退到最新单 Run。
-        selected_run_ids = _normalize_run_ids(run_ids=run_ids)
-        if not selected_run_ids:
-            return _empty_payload(
-                run_id=None,
-                metric=normalized_metric,
-                page=page,
-                page_size=page_size,
-            )
-        anchor_id = run_id if run_id is not None else max(selected_run_ids)
-        run = _resolve_run(db, project_id, run_id=anchor_id)
-    else:
-        run = _resolve_run(db, project_id, run_id=run_id)
-        selected_run_ids = (run.id,) if run is not None else ()
-
-    if run is None:
-        return _empty_payload(
+    if not scope.eligible.run_ids:
+        payload = _empty_payload(
             run_id=None,
             metric=normalized_metric,
             page=page,
             page_size=page_size,
         )
+        payload["data_scope"] = data_scope
+        return payload
+
+    selected_run_ids = tuple(scope.eligible.run_ids)
+    anchor_id = scope.eligible.anchor_run_id
+    run = _resolve_run(db, project_id, run_id=anchor_id) if anchor_id else None
+    if run is None:
+        payload = _empty_payload(
+            run_id=None,
+            metric=normalized_metric,
+            page=page,
+            page_size=page_size,
+        )
+        payload["data_scope"] = data_scope
+        return payload
 
     platform_columns = _resolve_platform_columns(
         db,
         selected_run_ids=selected_run_ids,
         anchor_run=run,
-        platform_codes=platform_codes,
+        platform_codes=list(scope.platform_codes)
+        if scope.platform_codes is not None
+        else platform_codes,
     )
-    agg_rows = _load_agg_rows(
-        db,
-        run_ids=selected_run_ids,
-        platform_codes=platform_codes,
-        start_at=start_at,
-        end_at=end_at,
-        filtered_prompt_ids=filtered_prompt_ids,
-    )
+    agg_rows = _load_agg_rows_from_observation_citations(db, scope)
     filtered_rows = _filter_agg_rows(
         agg_rows,
         source_type=source_type,
         keyword=keyword,
     )
+    citation_rate = _metric_engine_citation_rate(db, scope)
 
     if not filtered_rows:
         payload = _empty_payload(
@@ -844,25 +1095,12 @@ def get_source_analysis(
             }
             for code in platform_columns
         ]
+        payload["kpi"]["citation_rate"] = citation_rate
         if agg_rows:
-            payload["kpi"]["article_count"] = _count_distinct_article_urls(
-                db,
-                run_ids=selected_run_ids,
-                platform_codes=platform_codes,
-                start_at=start_at,
-                end_at=end_at,
-                keyword=keyword,
-                source_type=source_type,
-                filtered_prompt_ids=filtered_prompt_ids,
+            payload["kpi"]["article_count"] = _count_distinct_observation_article_urls(
+                db, scope, keyword=keyword, source_type=source_type
             )
-            payload["kpi"]["citation_rate"] = _compute_kpi_citation_rate(
-                db,
-                run_ids=selected_run_ids,
-                platform_codes=platform_codes,
-                start_at=start_at,
-                end_at=end_at,
-                filtered_prompt_ids=filtered_prompt_ids,
-            )
+        payload["data_scope"] = data_scope
         return payload
 
     total_links = sum(row.citation_count for row in filtered_rows)
@@ -885,24 +1123,10 @@ def get_source_analysis(
         "kpi": {
             "citation_count": total_links,
             "site_count": len(distinct_domains),
-            "article_count": _count_distinct_article_urls(
-                db,
-                run_ids=selected_run_ids,
-                platform_codes=platform_codes,
-                start_at=start_at,
-                end_at=end_at,
-                keyword=keyword,
-                source_type=source_type,
-                filtered_prompt_ids=filtered_prompt_ids,
+            "article_count": _count_distinct_observation_article_urls(
+                db, scope, keyword=keyword, source_type=source_type
             ),
-            "citation_rate": _compute_kpi_citation_rate(
-                db,
-                run_ids=selected_run_ids,
-                platform_codes=platform_codes,
-                start_at=start_at,
-                end_at=end_at,
-                filtered_prompt_ids=filtered_prompt_ids,
-            ),
+            "citation_rate": citation_rate,
         },
         "type_distribution": _build_type_distribution(
             filtered_rows,
@@ -925,7 +1149,9 @@ def get_source_analysis(
             "page": page,
             "page_size": page_size,
         },
+        "data_scope": data_scope,
     }
+
 
 
 _EXPORT_BATCH_SIZE = 1000

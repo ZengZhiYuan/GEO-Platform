@@ -1625,6 +1625,29 @@ class SourceAnalysisOut(BaseModel):
     data_scope: AnalysisDataScopeRead | None = None
 
 
+
+class BrandSentimentOutcomeRead(BaseModel):
+    numerator: int = 0
+    denominator: int = 0
+    rate: str | None = None
+
+
+class BrandSentimentOverviewRead(BaseModel):
+    positive: BrandSentimentOutcomeRead
+    neutral: BrandSentimentOutcomeRead
+    negative: BrandSentimentOutcomeRead
+    mixed: BrandSentimentOutcomeRead
+    not_mentioned: BrandSentimentOutcomeRead
+    unavailable: BrandSentimentOutcomeRead
+    brand_directed_answer_count: int = 0
+    sentiment_unavailable_rate: str | None = None
+    sentiment_positive_presence_rate: str | None = None
+    sentiment_negative_presence_rate: str | None = None
+    sentiment_coverage_rate: str | None = None
+    data_status: str | None = None
+    data_scope: dict[str, Any] | None = None
+
+
 class SourceUrlPlatformColumnRead(BaseModel):
     platform_code: str
 

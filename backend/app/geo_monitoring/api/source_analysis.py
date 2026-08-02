@@ -17,6 +17,7 @@ from app.geo_monitoring.services.analysis_scope import (
 )
 from app.geo_monitoring.services.analytics_cache import cache_aside_get_or_build
 from app.geo_monitoring.services.exports import csv_file_response
+from app.geo_monitoring.services.observation_readers import resolve_reader_scope
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.prompt_taxonomy_filter import (
     normalize_id_list,
@@ -60,13 +61,14 @@ def get_source_analysis(
     db: Session = Depends(get_db),
 ) -> dict:
     prompt_ids = normalize_id_list(prompt_ids)
-    project = require_active_project(db, project_id)
-    scope = resolve_metric_scope(
+    project, scope, _data_scope = resolve_reader_scope(
         db,
-        project_id,
+        project_id=project_id,
         run_id=run_id,
         start_at=start_at,
         end_at=end_at,
+        prompt_ids=prompt_ids,
+        platform_codes=platform_codes,
     )
     params: dict = {"metric": metric, "page": page, "page_size": page_size}
     if source_type or keyword or platform_codes or prompt_ids is not None:

@@ -38,6 +38,7 @@ from app.geo_monitoring.analysis.scopes import (
 )
 from app.geo_monitoring.observation_models import (
     BrandIdentityAlias,
+    Observation,
     ObservationBrand,
     ObservationSentimentPhrase,
     RunBrandScope,
@@ -48,6 +49,18 @@ from app.geo_monitoring.services.analysis import MetricSnapshot
 from app.geo_monitoring.services.analysis_scope import (
     resolve_history_scope,
     scope_payload,
+)
+from app.geo_monitoring.services.metric_engine import aggregate_metrics
+from app.geo_monitoring.services.observation_readers import (
+    decimal_str,
+    resolve_reader_scope,
+)
+from app.geo_monitoring.services.observation_scope import (
+    ObservationScope,
+    ObservationScopeRequest,
+    observation_scope_payload,
+    resolve_observation_scope,
+    resolve_scope_mode,
 )
 from app.geo_monitoring.services.projects import require_active_project
 
@@ -1189,6 +1202,148 @@ def _get_active_target_brand(db: Session, project_id: int) -> Brand | None:
     ).scalar_one_or_none()
 
 
+
+_SIX_OUTCOME_METRICS: dict[str, str] = {
+    "positive": "sentiment_positive_only_rate",
+    "neutral": "sentiment_neutral_rate",
+    "negative": "sentiment_negative_only_rate",
+    "mixed": "sentiment_mixed_rate",
+    "not_mentioned": "brand_not_mentioned_rate",
+    "unavailable": "sentiment_unavailable_rate",
+}
+_SENTIMENT_QUERY_METRICS: tuple[str, ...] = (
+    *_SIX_OUTCOME_METRICS.values(),
+    "sentiment_positive_presence_rate",
+    "sentiment_negative_presence_rate",
+)
+
+
+def _resolve_sentiment_observation_scope(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    platform_codes: list[str] | None = None,
+    prompt_ids: list[int] | None = None,
+) -> tuple[Any, ObservationScope, dict[str, Any]]:
+    platforms = _parse_platform_codes(platform_codes)
+    prompts = _parse_prompt_ids(prompt_ids)
+    project = require_active_project(db, project_id)
+    request = ObservationScopeRequest(
+        project_id=project_id,
+        run_id=run_id,
+        start_at=start_at,
+        end_at=end_at,
+        prompt_ids=prompts,
+        platform_codes=platforms,
+        require_sentiment_compatible=True,
+        latest_snapshot=run_id is None and start_at is None and end_at is None,
+    )
+    scope = resolve_observation_scope(db, request)
+    mode = resolve_scope_mode(
+        run_id=run_id,
+        start_at=start_at,
+        end_at=end_at,
+        latest_snapshot=request.latest_snapshot,
+    )
+    data_scope = observation_scope_payload(
+        scope,
+        mode=mode,
+        timezone=project.timezone,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    return project, scope, data_scope
+
+
+def get_brand_sentiment_overview(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    platform_codes: list[str] | None = None,
+    prompt_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """六类情感结果率 + presence / coverage；固定 brand_directed 分母。"""
+    _project, scope, data_scope = _resolve_sentiment_observation_scope(
+        db,
+        project_id=project_id,
+        run_id=run_id,
+        start_at=start_at,
+        end_at=end_at,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
+    )
+    empty_outcome = {"numerator": 0, "denominator": 0, "rate": None}
+    if not scope.eligible.run_ids:
+        payload = {
+            code: dict(empty_outcome) for code in _SIX_OUTCOME_METRICS
+        }
+        payload.update(
+            {
+                "brand_directed_answer_count": 0,
+                "sentiment_unavailable_rate": None,
+                "sentiment_positive_presence_rate": None,
+                "sentiment_negative_presence_rate": None,
+                "sentiment_coverage_rate": None,
+                "data_status": "unavailable",
+                "data_scope": data_scope,
+            }
+        )
+        return payload
+
+    results = aggregate_metrics(db, scope, list(_SENTIMENT_QUERY_METRICS), ())
+    rows = {item.metric_code: item for item in results}
+    payload: dict[str, Any] = {}
+    brand_directed = 0
+    data_status = "unavailable"
+    for outcome, metric_code in _SIX_OUTCOME_METRICS.items():
+        agg = rows.get(metric_code)
+        if agg is None:
+            payload[outcome] = dict(empty_outcome)
+            continue
+        brand_directed = int(agg.quality.brand_directed_answer_count)
+        data_status = agg.data_status
+        numerator = int(agg.numerator) if agg.numerator is not None else 0
+        denominator = int(agg.denominator) if agg.denominator is not None else 0
+        payload[outcome] = {
+            "numerator": numerator,
+            "denominator": denominator,
+            "rate": decimal_str(agg.metric_value),
+        }
+
+    unavailable = rows.get("sentiment_unavailable_rate")
+    positive_presence = rows.get("sentiment_positive_presence_rate")
+    negative_presence = rows.get("sentiment_negative_presence_rate")
+    coverage = None
+    probe = unavailable or positive_presence or next(iter(rows.values()), None)
+    if probe is not None:
+        coverage = decimal_str(probe.quality.analyzer_coverage.get("sentiment"))
+
+    payload.update(
+        {
+            "brand_directed_answer_count": brand_directed,
+            "sentiment_unavailable_rate": decimal_str(
+                unavailable.metric_value if unavailable else None
+            ),
+            "sentiment_positive_presence_rate": decimal_str(
+                positive_presence.metric_value if positive_presence else None
+            ),
+            "sentiment_negative_presence_rate": decimal_str(
+                negative_presence.metric_value if negative_presence else None
+            ),
+            "sentiment_coverage_rate": coverage,
+            "data_status": data_status,
+            "data_scope": data_scope,
+        }
+    )
+    return payload
+
+
 def get_brand_sentiment_filters(db: Session, project_id: int) -> dict[str, Any]:
     require_active_project(db, project_id)
     return {
@@ -1211,105 +1366,69 @@ def get_brand_sentiment_trend(
     end_at: datetime | None,
     platform_codes: list[str] | None = None,
     prompt_ids: list[int] | None = None,
+    run_id: int | None = None,
 ) -> dict[str, Any]:
-    require_active_project(db, project_id)
-    scope = resolve_history_scope(
+    """Daily presence rates from Metric Engine under ObservationScope."""
+    _project, scope, data_scope = _resolve_sentiment_observation_scope(
         db,
-        project_id,
+        project_id=project_id,
+        run_id=run_id,
         start_at=start_at,
         end_at=end_at,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
     )
-    platforms_filter = _parse_platform_codes(platform_codes)
-    prompt_id_filter = _parse_prompt_ids(prompt_ids)
+    if not scope.eligible.run_ids:
+        return {"items": [], "data_scope": data_scope}
 
-    run_date_map = {run_id: day.isoformat() for run_id, day in scope.run_dates}
-    run_ids = list(scope.run_ids)
-    if not run_ids:
-        return {"items": [], "data_scope": scope_payload(scope)}
-
-    target_brand = _get_active_target_brand(db, project_id)
-    if target_brand is None:
-        return {"items": [], "data_scope": scope_payload(scope)}
-
-    extraction_query = select(BrandSentimentExtraction).where(
-        BrandSentimentExtraction.project_id == project_id,
-        BrandSentimentExtraction.run_id.in_(run_ids),
-        BrandSentimentExtraction.brand_id == target_brand.id,
-        BrandSentimentExtraction.is_deleted.is_(False),
-    )
-    if platforms_filter:
-        extraction_query = extraction_query.where(
-            BrandSentimentExtraction.platform_code.in_(platforms_filter)
-        )
-    if prompt_id_filter:
-        extraction_query = extraction_query.where(
-            BrandSentimentExtraction.prompt_id.in_(prompt_id_filter)
-        )
-    extractions = list(db.execute(extraction_query).scalars().all())
-
-    phrase_query = select(BrandSentimentPhrase).where(
-        BrandSentimentPhrase.project_id == project_id,
-        BrandSentimentPhrase.run_id.in_(run_ids),
-        BrandSentimentPhrase.brand_id == target_brand.id,
-        BrandSentimentPhrase.is_deleted.is_(False),
-    )
-    if platforms_filter:
-        phrase_query = phrase_query.where(
-            BrandSentimentPhrase.platform_code.in_(platforms_filter)
-        )
-    if prompt_id_filter:
-        phrase_query = phrase_query.where(
-            BrandSentimentPhrase.prompt_id.in_(prompt_id_filter)
-        )
-    phrases = list(db.execute(phrase_query).scalars().all())
-
-    grouped: dict[str, dict[str, Any]] = {}
-    for extraction in extractions:
-        date_key = run_date_map.get(extraction.run_id)
-        if date_key is None:
-            continue
-        # skipped 仅用于审计完整性，不进入趋势分母/分子，也不单独造空点
-        if extraction.status == "skipped":
-            continue
-        bucket = grouped.setdefault(
-            date_key,
-            {
-                "date": date_key,
-                "success_answer_ids": set(),
-                "positive_answer_ids": set(),
-                "negative_answer_ids": set(),
-            },
-        )
-        if extraction.status == "success":
-            bucket["success_answer_ids"].add(extraction.answer_id)
-
-    for phrase in phrases:
-        date_key = run_date_map.get(phrase.run_id)
-        if date_key is None:
-            continue
-        bucket = grouped.get(date_key)
-        if bucket is None:
-            continue
-        if phrase.sentiment == "positive":
-            bucket["positive_answer_ids"].add(phrase.answer_id)
-        elif phrase.sentiment == "negative":
-            bucket["negative_answer_ids"].add(phrase.answer_id)
+    # Partition eligible runs by local business date.
+    by_day: dict[str, list[int]] = defaultdict(list)
+    for run_id_value, day in scope.eligible.run_dates:
+        by_day[day.isoformat()].append(run_id_value)
 
     items: list[dict[str, Any]] = []
-    for date_key in sorted(grouped.keys()):
-        bucket = grouped[date_key]
-        evaluable = len(bucket["success_answer_ids"])
-        positive_count = len(bucket["positive_answer_ids"])
-        negative_count = len(bucket["negative_answer_ids"])
+    from app.geo_monitoring.services.observation_scope import EligibleRunScope
+
+    for date_key in sorted(by_day.keys()):
+        day_run_ids = tuple(by_day[date_key])
+        day_eligible = EligibleRunScope(
+            anchor_run_id=max(day_run_ids),
+            run_ids=day_run_ids,
+            run_dates=tuple(
+                item for item in scope.eligible.run_dates if item[0] in set(day_run_ids)
+            ),
+            versions=scope.eligible.versions,
+            exclusions=scope.eligible.exclusions,
+            data_fingerprint=scope.eligible.data_fingerprint,
+            scope_meta_fingerprint=scope.eligible.scope_meta_fingerprint,
+        )
+        day_scope = ObservationScope(
+            project_id=scope.project_id,
+            eligible=day_eligible,
+            prompt_ids=scope.prompt_ids,
+            platform_codes=scope.platform_codes,
+            configured_brand_ids=scope.configured_brand_ids,
+        )
+        results = aggregate_metrics(
+            db,
+            day_scope,
+            [
+                "sentiment_positive_presence_rate",
+                "sentiment_negative_presence_rate",
+            ],
+            (),
+        )
+        rows = {item.metric_code: item for item in results}
+        pos = rows.get("sentiment_positive_presence_rate")
+        neg = rows.get("sentiment_negative_presence_rate")
         items.append(
             {
-                "date": bucket["date"],
-                "positive_rate": _rate_str(positive_count, evaluable),
-                "negative_rate": _rate_str(negative_count, evaluable),
+                "date": date_key,
+                "positive_rate": decimal_str(pos.metric_value if pos else None),
+                "negative_rate": decimal_str(neg.metric_value if neg else None),
             }
         )
-
-    return {"items": items, "data_scope": scope_payload(scope)}
+    return {"items": items, "data_scope": data_scope}
 
 
 def list_brand_sentiment_phrases(
@@ -1324,36 +1443,26 @@ def list_brand_sentiment_phrases(
     keyword: str | None = None,
     page: int = 1,
     page_size: int = 20,
+    run_id: int | None = None,
 ) -> dict[str, Any]:
-    require_active_project(db, project_id)
-    scope = resolve_history_scope(
+    _project, scope, data_scope = _resolve_sentiment_observation_scope(
         db,
-        project_id,
+        project_id=project_id,
+        run_id=run_id,
         start_at=start_at,
         end_at=end_at,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
     )
-    run_ids = list(scope.run_ids)
-    if not run_ids:
+    if not scope.eligible.run_ids:
         return {
             "items": [],
             "total": 0,
             "page": page,
             "page_size": page_size,
-            "data_scope": scope_payload(scope),
+            "data_scope": data_scope,
         }
 
-    target_brand = _get_active_target_brand(db, project_id)
-    if target_brand is None:
-        return {
-            "items": [],
-            "total": 0,
-            "page": page,
-            "page_size": page_size,
-            "data_scope": scope_payload(scope),
-        }
-
-    platforms_filter = _parse_platform_codes(platform_codes)
-    prompt_id_filter = _parse_prompt_ids(prompt_ids)
     sentiment_value = (sentiment or "").strip() or None
     if sentiment_value and sentiment_value not in {"positive", "negative"}:
         from app.core.exceptions import BusinessException
@@ -1365,28 +1474,61 @@ def list_brand_sentiment_phrases(
         )
     keyword_value = (keyword or "").strip() or None
 
-    query = select(BrandSentimentPhrase).where(
-        BrandSentimentPhrase.project_id == project_id,
-        BrandSentimentPhrase.run_id.in_(run_ids),
-        BrandSentimentPhrase.brand_id == target_brand.id,
-        BrandSentimentPhrase.is_deleted.is_(False),
-    )
-    if platforms_filter:
-        query = query.where(BrandSentimentPhrase.platform_code.in_(platforms_filter))
-    if prompt_id_filter:
-        query = query.where(BrandSentimentPhrase.prompt_id.in_(prompt_id_filter))
+    target_brand = _get_active_target_brand(db, project_id)
+    if target_brand is None:
+        return {
+            "items": [],
+            "total": 0,
+            "page": page,
+            "page_size": page_size,
+            "data_scope": data_scope,
+        }
+
+    conditions = [
+        Observation.project_id == project_id,
+        Observation.run_id.in_(scope.eligible.run_ids),
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+        RunBrandScope.configured_brand_id_snapshot == target_brand.id,
+        RunBrandScope.brand_role == "target",
+    ]
+    if scope.prompt_ids is not None:
+        conditions.append(Observation.prompt_id.in_(scope.prompt_ids or (-1,)))
+    if scope.platform_codes is not None:
+        conditions.append(
+            Observation.platform_code.in_(scope.platform_codes or ("__none__",))
+        )
     if sentiment_value:
-        query = query.where(BrandSentimentPhrase.sentiment == sentiment_value)
+        conditions.append(ObservationSentimentPhrase.sentiment == sentiment_value)
     if keyword_value:
         like = f"%{keyword_value}%"
-        query = query.where(
-            BrandSentimentPhrase.normalized_phrase.like(like)
-            | BrandSentimentPhrase.raw_phrase.like(like)
+        conditions.append(
+            ObservationSentimentPhrase.normalized_phrase.like(like)
+            | ObservationSentimentPhrase.raw_phrase.like(like)
         )
-    phrases = list(db.execute(query).scalars().all())
+
+    phrase_rows = list(
+        db.execute(
+            select(
+                ObservationSentimentPhrase,
+                Observation.id,
+                Observation.platform_code,
+                Observation.prompt_id,
+                Observation.run_id,
+            )
+            .join(
+                ObservationBrand,
+                ObservationBrand.id
+                == ObservationSentimentPhrase.observation_brand_id,
+            )
+            .join(Observation, Observation.id == ObservationBrand.observation_id)
+            .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
+            .where(*conditions)
+        ).all()
+    )
 
     groups: dict[tuple[str, str], dict[str, Any]] = {}
-    for phrase in phrases:
+    for phrase, observation_id, platform_code, prompt_id, run_id_value in phrase_rows:
         key = (phrase.sentiment, phrase.normalized_phrase)
         bucket = groups.setdefault(
             key,
@@ -1396,17 +1538,12 @@ def list_brand_sentiment_phrases(
                 "answer_ids": set(),
                 "raw_phrases": set(),
                 "platforms": defaultdict(set),
-                "latest_seen_at": phrase.created_at,
+                "latest_seen_at": None,
             },
         )
-        bucket["answer_ids"].add(phrase.answer_id)
+        bucket["answer_ids"].add(observation_id)
         bucket["raw_phrases"].add(phrase.raw_phrase)
-        bucket["platforms"][phrase.platform_code].add(phrase.answer_id)
-        if phrase.created_at and (
-            bucket["latest_seen_at"] is None
-            or phrase.created_at > bucket["latest_seen_at"]
-        ):
-            bucket["latest_seen_at"] = phrase.created_at
+        bucket["platforms"][platform_code].add(observation_id)
 
     items = []
     for bucket in groups.values():
@@ -1439,7 +1576,7 @@ def list_brand_sentiment_phrases(
         "total": total,
         "page": page,
         "page_size": page_size,
-        "data_scope": scope_payload(scope),
+        "data_scope": data_scope,
     }
 
 
@@ -1457,23 +1594,25 @@ def list_brand_sentiment_phrase_answers(
     keyword: str | None = None,
     page: int = 1,
     page_size: int = 20,
+    run_id: int | None = None,
 ) -> dict[str, Any]:
-    require_active_project(db, project_id)
-    scope = resolve_history_scope(
+    _project, scope, data_scope = _resolve_sentiment_observation_scope(
         db,
-        project_id,
+        project_id=project_id,
+        run_id=run_id,
         start_at=start_at,
         end_at=end_at,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
     )
-    run_ids = list(scope.run_ids)
     phrase_value = unquote(normalized_phrase or "").strip()
-    if not phrase_value or not run_ids:
+    if not phrase_value or not scope.eligible.run_ids:
         return {
             "items": [],
             "total": 0,
             "page": page,
             "page_size": page_size,
-            "data_scope": scope_payload(scope),
+            "data_scope": data_scope,
         }
 
     target_brand = _get_active_target_brand(db, project_id)
@@ -1483,12 +1622,9 @@ def list_brand_sentiment_phrase_answers(
             "total": 0,
             "page": page,
             "page_size": page_size,
-            "data_scope": scope_payload(scope),
+            "data_scope": data_scope,
         }
 
-    platforms_filter = _parse_platform_codes(platform_codes)
-    prompt_id_filter = _parse_prompt_ids(prompt_ids)
-    prompt_type_value = (prompt_type or "").strip() or None
     sentiment_value = (sentiment or "").strip() or None
     if sentiment_value and sentiment_value not in {"positive", "negative"}:
         from app.core.exceptions import BusinessException
@@ -1498,73 +1634,81 @@ def list_brand_sentiment_phrase_answers(
             code=40001,
             status_code=400,
         )
-
-    query = (
-        select(BrandSentimentPhrase)
-        .where(
-            BrandSentimentPhrase.project_id == project_id,
-            BrandSentimentPhrase.run_id.in_(run_ids),
-            BrandSentimentPhrase.brand_id == target_brand.id,
-            BrandSentimentPhrase.normalized_phrase == phrase_value,
-            BrandSentimentPhrase.is_deleted.is_(False),
-        )
-        .order_by(BrandSentimentPhrase.id.desc())
-    )
-    if platforms_filter:
-        query = query.where(BrandSentimentPhrase.platform_code.in_(platforms_filter))
-    if prompt_id_filter:
-        query = query.where(BrandSentimentPhrase.prompt_id.in_(prompt_id_filter))
-    if sentiment_value:
-        query = query.where(BrandSentimentPhrase.sentiment == sentiment_value)
     keyword_value = (keyword or "").strip() or None
-    if keyword_value:
-        # 下钻继承 phrases 的 keyword：仅当归一/原始短语仍匹配时返回
-        like = f"%{keyword_value}%"
-        query = query.where(
-            BrandSentimentPhrase.normalized_phrase.like(like)
-            | BrandSentimentPhrase.raw_phrase.like(like)
+    prompt_type_value = (prompt_type or "").strip() or None
+
+    conditions = [
+        Observation.project_id == project_id,
+        Observation.run_id.in_(scope.eligible.run_ids),
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+        RunBrandScope.configured_brand_id_snapshot == target_brand.id,
+        RunBrandScope.brand_role == "target",
+        ObservationSentimentPhrase.normalized_phrase == phrase_value,
+    ]
+    if scope.prompt_ids is not None:
+        conditions.append(Observation.prompt_id.in_(scope.prompt_ids or (-1,)))
+    if scope.platform_codes is not None:
+        conditions.append(
+            Observation.platform_code.in_(scope.platform_codes or ("__none__",))
         )
-    phrases = list(db.execute(query).scalars().all())
+    if sentiment_value:
+        conditions.append(ObservationSentimentPhrase.sentiment == sentiment_value)
+    if keyword_value:
+        like = f"%{keyword_value}%"
+        conditions.append(
+            ObservationSentimentPhrase.normalized_phrase.like(like)
+            | ObservationSentimentPhrase.raw_phrase.like(like)
+        )
+
+    rows = list(
+        db.execute(
+            select(
+                ObservationSentimentPhrase,
+                Observation,
+            )
+            .join(
+                ObservationBrand,
+                ObservationBrand.id
+                == ObservationSentimentPhrase.observation_brand_id,
+            )
+            .join(Observation, Observation.id == ObservationBrand.observation_id)
+            .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
+            .where(*conditions)
+            .order_by(ObservationSentimentPhrase.id.desc())
+        ).all()
+    )
 
     if prompt_type_value:
+        prompt_ids_needed = {obs.prompt_id for _phrase, obs in rows}
         prompt_types = {
             row.id: row.prompt_type
             for row in db.execute(
-                select(Prompt).where(
-                    Prompt.id.in_({row.prompt_id for row in phrases} or {-1})
-                )
+                select(Prompt).where(Prompt.id.in_(prompt_ids_needed or {-1}))
             )
             .scalars()
             .all()
         }
-        phrases = [
-            row
-            for row in phrases
-            if prompt_types.get(row.prompt_id) == prompt_type_value
+        rows = [
+            (phrase, obs)
+            for phrase, obs in rows
+            if prompt_types.get(obs.prompt_id) == prompt_type_value
         ]
 
-    total = len(phrases)
+    total = len(rows)
     start = max(page - 1, 0) * page_size
-    page_rows = phrases[start : start + page_size]
+    page_rows = rows[start : start + page_size]
     if not page_rows:
         return {
             "items": [],
             "total": total,
             "page": page,
             "page_size": page_size,
-            "data_scope": scope_payload(scope),
+            "data_scope": data_scope,
         }
 
-    answer_ids = [row.answer_id for row in page_rows]
-    prompt_ids_needed = {row.prompt_id for row in page_rows}
-    run_ids_needed = {row.run_id for row in page_rows}
-
-    answers = {
-        row.id: row
-        for row in db.execute(select(Answer).where(Answer.id.in_(answer_ids)))
-        .scalars()
-        .all()
-    }
+    prompt_ids_needed = {obs.prompt_id for _p, obs in page_rows}
+    run_ids_needed = {obs.run_id for _p, obs in page_rows}
     prompts = {
         row.id: row
         for row in db.execute(select(Prompt).where(Prompt.id.in_(prompt_ids_needed)))
@@ -1583,26 +1727,21 @@ def list_brand_sentiment_phrase_answers(
     }
 
     items = []
-    for phrase in page_rows:
-        answer = answers.get(phrase.answer_id)
-        prompt = prompts.get(phrase.prompt_id)
-        run = runs.get(phrase.run_id)
+    for phrase, obs in page_rows:
+        prompt = prompts.get(obs.prompt_id)
+        run = runs.get(obs.run_id)
         items.append(
             {
-                "run_id": phrase.run_id,
+                "run_id": obs.run_id,
                 "run_no": run.run_no if run else None,
                 "run_completed_at": run.completed_at if run else None,
-                "platform_code": phrase.platform_code,
-                "platform_name": platform_names.get(
-                    phrase.platform_code, phrase.platform_code
-                ),
-                "prompt_id": phrase.prompt_id,
+                "platform_code": obs.platform_code,
+                "platform_name": platform_names.get(obs.platform_code, obs.platform_code),
+                "prompt_id": obs.prompt_id,
                 "prompt_text": prompt.prompt_text if prompt else None,
                 "prompt_type": prompt.prompt_type if prompt else None,
-                "answer_id": phrase.answer_id,
-                "answer_text": (
-                    (answer.normalized_text or answer.raw_text) if answer else None
-                ),
+                "answer_id": obs.id,
+                "answer_text": obs.normalized_text or obs.raw_text,
                 "raw_phrase": phrase.raw_phrase,
                 "normalized_phrase": phrase.normalized_phrase,
                 "evidence_text": phrase.evidence_text,
@@ -1616,5 +1755,5 @@ def list_brand_sentiment_phrase_answers(
         "total": total,
         "page": page,
         "page_size": page_size,
-        "data_scope": scope_payload(scope),
+        "data_scope": data_scope,
     }

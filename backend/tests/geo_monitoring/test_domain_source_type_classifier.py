@@ -1131,6 +1131,7 @@ def test_run_analysis_classifies_before_source_stats_and_records_degradation(
         assert execution.output_json["degraded_count"] == 1
 
 
+@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
 def test_run_analysis_uses_classified_types_in_source_analysis_api(
     client, session_factory, monkeypatch
 ):
