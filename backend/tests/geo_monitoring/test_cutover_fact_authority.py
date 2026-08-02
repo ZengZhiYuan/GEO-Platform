@@ -616,6 +616,10 @@ def test_new_schema_collection_writes_no_legacy_query_task_answer_or_rankings(
     try:
         with session_factory() as db:
             seeded = _seed_observation_graph(db)
+            answer_ids_before = set(db.scalars(select(Answer.id)).all())
+            ranking_ids_before = set(
+                db.scalars(select(AnswerProviderBrandRanking.id)).all()
+            )
         observation_id = seeded["observation_id"]
         run_id = seeded["run_id"]
 
@@ -635,30 +639,13 @@ def test_new_schema_collection_writes_no_legacy_query_task_answer_or_rankings(
                 or 0
             )
             assert task_count == 0
-            # 新 schema Run 不写 legacy Answer（直接断言该 run 无 Answer 行，
-            # 通过 QueryTask.run_id 关联；无 QueryTask 即无 Answer）。
-            answer_count = (
-                db.scalar(
-                    select(func.count())
-                    .select_from(Answer)
-                    .join(QueryTask, QueryTask.id == Answer.task_id)
-                    .where(QueryTask.run_id == run_id)
-                )
-                or 0
+            # 独立比较 legacy 表全量 ID，避免空 QueryTask inner join 掩盖悬空写入。
+            answer_ids_after = set(db.scalars(select(Answer.id)).all())
+            ranking_ids_after = set(
+                db.scalars(select(AnswerProviderBrandRanking.id)).all()
             )
-            assert answer_count == 0
-            # Provider 综合排名快照不得为新 schema Run 创建（通过 Answer.task_id→QueryTask.run_id 关联）。
-            ranking_count = (
-                db.scalar(
-                    select(func.count())
-                    .select_from(AnswerProviderBrandRanking)
-                    .join(Answer, Answer.id == AnswerProviderBrandRanking.answer_id)
-                    .join(QueryTask, QueryTask.id == Answer.task_id)
-                    .where(QueryTask.run_id == run_id)
-                )
-                or 0
-            )
-            assert ranking_count == 0
+            assert answer_ids_after == answer_ids_before
+            assert ranking_ids_after == ranking_ids_before
     finally:
         collection_service.reset_runtime()
         shutdown_id_generator()

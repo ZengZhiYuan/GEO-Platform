@@ -6,7 +6,7 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 
 - 当前业务 API 前缀：`/api/geo-monitoring`
 - 兼容业务 API 前缀：`/api/v1/geo-monitoring`
-- 当前 Alembic head：`geo_monitoring_0025`
+- 当前 Alembic head：`geo_monitoring_0030_covering`
 - 默认配置文件：仓库根目录 `.env`
 - 报告默认目录：本地 `./data/reports`，容器内 `/app/backend/data/reports`
 
@@ -179,9 +179,16 @@ geo_monitoring_0001
   -> geo_monitoring_0022
   -> geo_monitoring_0023
   -> geo_monitoring_0024
+  -> geo_monitoring_0025
+  -> geo_monitoring_0026
+  -> geo_monitoring_0027
+  -> geo_monitoring_0028
+  -> geo_monitoring_0029
+  -> geo_monitoring_0030
+  -> geo_monitoring_0030_covering (head)
 ```
 
-空库优先通过 Alembic 初始化到最新版本。`docs/geo-platform_schema.sql` 是当前 Alembic head 的人工建表快照，可用于空库一次性建表；已有数据的库不要重复执行全量建表 SQL。
+空库和已有数据库都必须通过 Alembic 升级，并以 `alembic heads` 的输出为准。`docs/geo-platform_schema.sql` 是不包含 Observation 新事实 schema 的历史空库快照，不代表当前 head，也不能替代 Alembic 迁移。
 
 ### 3. 启动 API
 
@@ -474,7 +481,7 @@ docker compose down
 | `MOLIZHISHU_*` / `COLLECTION_MOLIZHISHU_*` | 模力指数 API 开关、Token、超时、轮询、截图默认、回调与区域列表 |
 | `AIDSO_*` / `COLLECTION_AIDSO_MAX_POLLS` | **历史兼容**：仅用于续跑历史 pending Aidso 任务；新建 Run 不使用 |
 | `AGENT_LLM_*` | Agent 语义分析使用的 OpenAI-compatible 或 DashScope LLM 配置；`APP_ENV=prod` 时三项必填 |
-| `ID_SEGMENT_NAMESPACE` | Observation 统一事实模型 12 位 ID 环境命名空间（`10..99`）。`.env.example` 示例值非生产；上线前必须全局登记且互迁环境互不重复；号段耗尽时 readiness 报 `not_ready`，需扩容 namespace 或重置 |
+| `ID_SEGMENT_NAMESPACE` | Observation 统一事实模型 12 位 ID 环境命名空间（`10..99`）。`.env.example` 示例值非生产；上线前必须全局登记且互迁环境互不重复。号段耗尽时 readiness 报 `not_ready` 并停止新事实写入；停止写入后只能经变更评审切换到已登记、未使用且全局不冲突的新 namespace，保留旧 namespace 数据，禁止重置既有分配行 |
 | `GEO_FACT_WRITE_ENABLED` | Observation 统一事实模型写入开关，默认 `false`；Cutover 发布时由部署配置切为 `true`（只在 Run 创建事务内读取一次，决定旧 QueryTask 路径或新 Observation 路径） |
 
 ### 生产环境 fail-fast（`APP_ENV=prod`）

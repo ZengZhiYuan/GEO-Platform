@@ -47,7 +47,7 @@
 - 迁移顺序：`0029 → 0030 → 0030_covering`；唯一 head `geo_monitoring_0030_covering`。
 - 生产升级前必须备份数据库与报告目录；应用回滚不默认 downgrade 数据库。
 - 应用回滚边界：旧代码看不到 Cutover 后新 Run，但不会删除或改写它们。
-- 号段容量/失败告警：每段固定 10_000 个 ID；号段耗尽 readiness 报 `not_ready`，需扩容 namespace 或重置。
+- 号段容量/失败告警：每段固定 10_000 个 ID；号段耗尽时 readiness 报 `not_ready` 并停止新事实写入。停止写入后只能经变更评审切换到已登记、未使用且全局不冲突的新 namespace；保留旧 namespace 数据，禁止重置既有分配行。
 
 ## 生命周期影响（详见 `docs/采集任务生命周期说明.md` 新增章节）
 
@@ -63,17 +63,15 @@
 - 唯一 head：`geo_monitoring_0030_covering`。
 - 0029→0030→0030_covering 离线 SQL：仅扩展结构（CREATE TABLE/INDEX），无 `DROP TABLE`、旧表 `DROP COLUMN`、rename、新外键、identity/sequence/`nextval`；旧表保留自增与既有外键，新表无自增与外键。
 
-### 测试（SQLite，Stub broker，mock HTTP，Fake Agent LLM）
-- 专项回归（ID generator、readiness、worker/scheduler 生命周期、observation_models、fact_import_validation、runs、collection_contract、molizhishu_provider_batch/callback、fact_normalization、fact_integrity、observation_scope、metric_engine、brand_ranking_engine、dashboard/competitor/source/sentiment/conversations API、cutover_fact_authority、reports）全部通过：批次 1（241 passed / 2 skipped）、批次 2（125 passed / 172 skipped，skips 为按计划废弃的 Answer-seed 替换）。
-- 完整后端回归：`pytest -q backend/tests` → **1837 passed, 33 failed, 244 skipped**。33 个失败全部为预存在的测试隔离/环境问题，与本次 cutover 无关，已在 baseline（Task 18 之前 `65a7919`）逐模块复现：
-  - `.env.example` UTF-8 BOM 导致 `test_config::test_env_example_keys_*` 解析失败（BOM 来自 Task 4 `293bdc2`，本次未改 `.env.example`）。
-  - SQLite `geo_id_segment` 表初始化顺序 + 应用 lifespan `initialize_id_generator` 在部分测试模块未建表时 `no such table`，触发 `test_security`、`test_molizhishu_analysis_regression`(6)、`test_answer_export_api`(16)、`test_run_lifecycle`(1)、`test_brand_comprehensive_rank_backfill`(1)、`e2e::test_monitoring_mvp`(2) 的 `422`/`409`/`assert` 失败。
-  - `test_migration_baseline`(2)：`_env_export` 注入的 env 在 SQLite 上使 alembic head 断言漂移。
-  - 本次 Task 18 唯一生产改动是 `nodes.py` 的 legacy 事实写入门控，针对性回归（cutover + legacy 分析图 graph.py + collection + sentiment + integrity + reports，335 passed）全部通过。
+### 历史测试记录（SQLite，Stub broker，mock HTTP，Fake Agent LLM）
+- 以下数字是 Task 19 当时的历史执行记录，不代表当前最终验收：专项批次 1 为 **241 passed / 2 skipped**，专项批次 2 为 **125 passed / 172 skipped**，Task 18 针对性回归为 **335 passed**。
+- 当时的完整后端回归 `pytest -q backend/tests` 结果为 **1837 passed, 33 failed, 244 skipped**，未达到计划要求的零失败门禁。现有记录不足以审计这 33 个失败的最终归因，因此不得声称它们全部预存在或与 Cutover 无关。
+- 最终归因与放行结论由控制器在新鲜、完整回归后记录到 gitignored SDD evidence；记录必须包含命令、HEAD、执行时间、完整结果与逐项归因。在该证据形成前，本段历史结果不能作为发布放行依据。
 
 ### PostgreSQL 性能门禁（Gate D / Task 19 Step 4，用户授权复跑）
 证据文件：`.superpowers/sdd/2026-07-30-prompt-filter-unified-fact-model/gate-d-pass.json`（`all_passed=true`，Task 18 cutover 之后复跑）。
 规模：`365 天 × 3 Run/天 × 30 Prompt × 8 平台 = 262_802` eligible Observation；`1_095` eligible Run；自清理 benchmark project（`ids_reclaimed=false`）。
+采样：overview、trends_year_daily、source、competitor、sentiment 每个端点均执行 **50 次冷查询**（`iterations=50`）。
 
 | 接口 | p50 (ms) | p95 (ms) | max (ms) | 阈值 (ms) | 命中 |
 | --- | --- | --- | --- | --- | --- |
