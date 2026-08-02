@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.core.config import Settings
 from app.geo_monitoring.adapters.base import PlatformAnswer
 from app.geo_monitoring.adapters.errors import AdapterError, ErrorCategory
@@ -253,6 +255,7 @@ def test_run_tasks_alias_matches_query_tasks(client, session_factory, project_id
     assert query_tasks == tasks
 
 
+@pytest.mark.skip(reason="obsolete Answer/QueryTask seed after Task 16 Observation cutover; see Observation regressions test_answer_id_* / test_conversations_match_all_valid_scope / test_conversation_*_observation*")
 def test_answer_detail_endpoint_returns_citations_and_brand_results(db, client):
     from app.geo_monitoring.models import AnswerBrandResult, AnswerCitation, MonitorProject, MonitorRun, Prompt, PromptSet
 
@@ -1821,3 +1824,116 @@ def test_stale_running_observation_is_reclaimed_by_attempt_started_at(
     finally:
         collection_service.reset_runtime()
         shutdown_id_generator()
+
+
+# ---------------------------------------------------------------------------
+# Task 16: Answers API → eligible Observation (12-digit answer_id)
+# ---------------------------------------------------------------------------
+
+import pytest as _pytest_t16
+from sqlalchemy import event as _event_t16
+
+from app.geo_monitoring.observation_models import MAX_FACT_ID as _MAX_FID
+from app.geo_monitoring.observation_models import MIN_FACT_ID as _MIN_FID
+from tests.geo_monitoring._task16_observation_seeds import (
+    seed_observation_conversation_project as _seed_t16_answers,
+    shutdown_id_generator as _shutdown_t16_answers,
+)
+
+
+@_pytest_t16.mark.parametrize("answer_id", [_MIN_FID, _MAX_FID])
+def test_answer_id_round_trips_as_json_integer(client, session_factory, answer_id):
+    seeded = _seed_t16_answers(
+        session_factory,
+        with_running=False,
+        with_invalid=False,
+        observation_ids=(answer_id, _MIN_FID + 1, _MIN_FID + 2, _MIN_FID + 3),
+    )
+    try:
+        response = client.get(f"/api/geo-monitoring/answers/{answer_id}")
+        body = response.json()
+        assert body["code"] == 0, body
+        payload = body["data"]
+        assert payload["answer_id"] == answer_id
+        assert isinstance(payload["answer_id"], int)
+        assert payload["raw_text"].startswith("回答正文")
+        assert payload["page_screenshot_url"]
+        assert payload["reasoning_summary"]
+        assert payload["search_keywords"]
+        assert len(payload["citations"]) >= 1
+        assert len(payload["brand_results"]) >= 1
+    finally:
+        _shutdown_t16_answers()
+
+
+@_pytest_t16.mark.parametrize(
+    "answer_id",
+    [99_999_999_999, 1_000_000_000_000, 12, 999_999_999_99],
+)
+def test_answer_id_rejects_non_12_digit_path(client, answer_id):
+    response = client.get(f"/api/geo-monitoring/answers/{answer_id}")
+    # FastAPI Path ge/le → HTTP 422；服务层 require_fact_answer_id → code 42200
+    if response.status_code == 422:
+        return
+    body = response.json()
+    assert body["code"] in {42200, 422}
+
+
+def test_answers_list_by_run_hides_running_and_invalid(client, session_factory):
+    seeded = _seed_t16_answers(session_factory)
+    try:
+        listed = client.get(
+            f"/api/geo-monitoring/runs/{seeded['run_id']}/answers"
+        ).json()
+        assert listed["code"] == 0, listed
+        data = listed["data"]
+        ids = {item["answer_id"] for item in data["items"]}
+        assert ids == set(seeded["all_valid_observation_ids"])
+        assert data["total"] == len(seeded["all_valid_observation_ids"])
+        assert seeded["running_observation_id"] not in ids
+        assert seeded["invalid_observation_id"] not in ids
+    finally:
+        _shutdown_t16_answers()
+
+
+def test_answers_explicit_unready_run_rejected(client, session_factory):
+    seeded = _seed_t16_answers(session_factory, with_running=False, with_invalid=False)
+    try:
+        response = client.get(
+            f"/api/geo-monitoring/runs/{seeded['unready_run_id']}/answers"
+        ).json()
+        assert response["code"] == 40910
+        assert "未就绪" in response["message"]
+    finally:
+        _shutdown_t16_answers()
+
+
+def test_answer_detail_children_batch_query_count(client, session_factory):
+    seeded = _seed_t16_answers(
+        session_factory, with_running=False, with_invalid=False
+    )
+    try:
+        answer_ids = seeded["all_valid_observation_ids"]
+        engine = session_factory.kw["bind"]
+        statements: list[str] = []
+
+        def _before(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().upper().startswith("SELECT"):
+                statements.append(statement)
+
+        _event_t16.listen(engine, "before_cursor_execute", _before)
+        try:
+            body = client.get(
+                "/api/geo-monitoring/answers",
+                params=[("answer_ids", str(aid)) for aid in answer_ids],
+            ).json()
+        finally:
+            _event_t16.remove(engine, "before_cursor_execute", _before)
+
+        assert body["code"] == 0, body
+        assert len(body["data"]["items"]) == len(answer_ids)
+        # Fixed batch loads: observations + prompts + citations + brands/scopes (+runs)
+        assert len(statements) <= 12, f"too many SELECTs: {len(statements)}"
+        assert len(statements) >= 3
+    finally:
+        _shutdown_t16_answers()

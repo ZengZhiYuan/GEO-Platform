@@ -1048,7 +1048,9 @@ class BrandResultRead(BaseModel):
 
     id: int
     answer_id: int
-    brand_id: int
+    brand_id: int | None = None
+    # Provider-only 品牌才返回；配置品牌保持 null，避免与 brand_id 双写。
+    brand_identity_id: int | None = None
     is_mentioned: bool
     mention_count: int
     first_position: int | None
@@ -1060,7 +1062,10 @@ class AnswerRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    task_id: int
+    # 兼容字段：Cutover 后等于 Observation 12 位 ID（与 id 同值）。
+    answer_id: int | None = None
+    # Observation 读路径无 QueryTask；legacy Answer 写入仍可能带 task_id。
+    task_id: int | None = None
     platform_code: str
     prompt_id: int
     raw_text: str
@@ -1076,6 +1081,12 @@ class AnswerRead(BaseModel):
     citations: list[CitationRead] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
+
+    @model_validator(mode="after")
+    def fill_answer_id(self) -> "AnswerRead":
+        if self.answer_id is None:
+            self.answer_id = self.id
+        return self
 
 
 class AnswerDetailRead(AnswerRead):
@@ -1527,7 +1538,9 @@ class ConversationQuestionsOut(BaseModel):
 
 
 class ConversationAnswerBrandResultRead(BaseModel):
-    brand_id: int
+    brand_id: int | None = None
+    # Provider-only 品牌才返回；配置品牌保持 null。
+    brand_identity_id: int | None = None
     brand_name: str
     is_mentioned: bool
     mention_count: int
