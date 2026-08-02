@@ -520,18 +520,6 @@ def build_trends_from_observations(
         latest_snapshot=False,
     )
 
-    brand_name_by_id = {
-        row.id: row.brand_name
-        for row in db.execute(
-            select(Brand).where(
-                Brand.project_id == project_id,
-                Brand.is_deleted.is_(False),
-            )
-        )
-        .scalars()
-        .all()
-    }
-
     if not scope.eligible.run_ids:
         return {
             "items": [],
@@ -543,6 +531,7 @@ def build_trends_from_observations(
         }
 
     engine_code = public_metric_code
+    brand_map = _configured_brand_key_map(db, scope)
     if public_metric_code == PublicMetricCode.COMPREHENSIVE_RANK.value:
         # Day-level comprehensive rank via ranking engine per day partition
         items = _trend_items_comprehensive(
@@ -551,8 +540,31 @@ def build_trends_from_observations(
             platform_scope=platform_scope,
             brand_id=brand_id,
             brand_ids=resolved_brand_ids,
-            brand_name_by_id=brand_name_by_id,
+            brand_map=brand_map,
+            explicit_platforms=resolved_platforms,
         )
+    elif platform_scope == "per_platform":
+        from dataclasses import replace
+
+        platform_list = list(resolved_platforms or ())
+        if not platform_list:
+            platform_list = _discover_scope_platform_codes(db, scope)
+        items = []
+        for code in platform_list:
+            plat_scope = replace(scope, platform_codes=(code,))
+            by_day = aggregate_brand_metrics_by_day(db, plat_scope, [engine_code])
+            items.extend(
+                _trend_items_from_day_aggs(
+                    plat_scope,
+                    by_day,
+                    metric_code=engine_code,
+                    platform_scope=platform_scope,
+                    platform_code=code,
+                    brand_id=brand_id,
+                    brand_ids=resolved_brand_ids,
+                    brand_map=brand_map,
+                )
+            )
     else:
         by_day = aggregate_brand_metrics_by_day(db, scope, [engine_code])
         items = _trend_items_from_day_aggs(
@@ -560,9 +572,10 @@ def build_trends_from_observations(
             by_day,
             metric_code=engine_code,
             platform_scope=platform_scope,
+            platform_code=None,
             brand_id=brand_id,
             brand_ids=resolved_brand_ids,
-            brand_name_by_id=brand_name_by_id,
+            brand_map=brand_map,
         )
 
     total = len(items)
@@ -576,6 +589,58 @@ def build_trends_from_observations(
         "data_scope": data_scope,
         "data_status": "complete",
     }
+
+
+def _discover_scope_platform_codes(db: Session, scope: ObservationScope) -> list[str]:
+    if scope.platform_codes:
+        return list(scope.platform_codes)
+    if not scope.eligible.run_ids:
+        return []
+    runs = (
+        db.execute(
+            select(MonitorRun).where(MonitorRun.id.in_(list(scope.eligible.run_ids)))
+        )
+        .scalars()
+        .all()
+    )
+    ordered: list[str] = []
+    for run in runs:
+        for code in run.platform_codes or []:
+            if code not in ordered:
+                ordered.append(code)
+    return ordered
+
+
+def _configured_brand_key_map(
+    db: Session, scope: ObservationScope
+) -> dict[str, tuple[int | None, str | None]]:
+    """Map Metric Engine brand_key → (configured_brand_id, display_name)."""
+    from app.geo_monitoring.observation_models import RunBrandScope
+
+    if not scope.eligible.run_ids:
+        return {}
+    rows = (
+        db.execute(
+            select(RunBrandScope).where(
+                RunBrandScope.run_id.in_(list(scope.eligible.run_ids)),
+                RunBrandScope.is_configured.is_(True),
+                RunBrandScope.brand_role.in_(("target", "competitor")),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    mapping: dict[str, tuple[int | None, str | None]] = {}
+    for row in rows:
+        key = "target" if row.brand_role == "target" else row.brand_key_snapshot
+        brand_id = row.configured_brand_id_snapshot
+        if scope.configured_brand_ids is not None and brand_id is not None:
+            if brand_id not in scope.configured_brand_ids:
+                continue
+        # Prefer target/competitor rows from the anchor-ish latest run when keys collide.
+        if key not in mapping:
+            mapping[key] = (brand_id, row.display_name_snapshot)
+    return mapping
 
 
 def _day_partitions(scope: ObservationScope) -> list[tuple[date, tuple[int, ...]]]:
@@ -592,29 +657,86 @@ def _pick_brand_aggregate(
     day_aggs: dict[str, MetricAggregate],
     metric_code: str,
     *,
-    brand_key: str | None = None,
+    brand_map: dict[str, tuple[int | None, str | None]],
     brand_id: int | None = None,
     brand_ids: list[int] | None = None,
-) -> list[tuple[str | None, int | None, MetricAggregate]]:
-    """Select brand aggregates for a day; returns (brand_key, brand_id, agg)."""
-    rows: list[tuple[str | None, int | None, MetricAggregate]] = []
-    # single metric → keys are brand_key
+) -> list[tuple[str | None, int | None, MetricAggregate | None]]:
+    """Select brand aggregates for a day; returns (brand_key, brand_id, agg).
+
+    Default (no brand_id/brand_ids): all configured brands from RunBrandScope.
+    """
+    by_key: dict[str, MetricAggregate] = {}
     for key, agg in day_aggs.items():
         if ":" in key and not key.startswith(f"{metric_code}:"):
             continue
         brand_key_value = key.split(":", 1)[-1] if ":" in key else key
-        if brand_key is not None and brand_key_value != brand_key:
-            continue
-        if brand_ids is not None or brand_id is not None:
-            # configured brand filter applied at scope; keep all remaining
-            pass
-        rows.append((brand_key_value, None, agg))
-    if brand_key == "target" or (brand_id is None and not brand_ids):
-        # Prefer target row when no brand filter
-        target_rows = [r for r in rows if r[0] == "target"]
-        if target_rows:
-            return target_rows
+        by_key[brand_key_value] = agg
+
+    selected_keys: list[str]
+    if brand_id is not None or brand_ids:
+        wanted = set(brand_ids or [])
+        if brand_id is not None:
+            wanted.add(brand_id)
+        selected_keys = [
+            key
+            for key, (mapped_id, _name) in brand_map.items()
+            if mapped_id in wanted
+        ]
+        # Also keep engine keys that map to wanted ids even if not in brand_map
+        for key in by_key:
+            if key in selected_keys:
+                continue
+            mapped_id = brand_map.get(key, (None, None))[0]
+            if mapped_id in wanted:
+                selected_keys.append(key)
+    else:
+        selected_keys = list(brand_map.keys()) if brand_map else list(by_key.keys())
+        # Prefer configured map order: target first
+        selected_keys.sort(key=lambda k: (0 if k == "target" else 1, k))
+
+    rows: list[tuple[str | None, int | None, MetricAggregate | None]] = []
+    for brand_key_value in selected_keys:
+        mapped_id, _name = brand_map.get(brand_key_value, (None, None))
+        rows.append((brand_key_value, mapped_id, by_key.get(brand_key_value)))
     return rows
+
+
+def _trend_item_payload(
+    *,
+    run_id: int | None,
+    platform_code: str | None,
+    brand_id: int | None,
+    brand_name: str | None,
+    metric_code: str,
+    agg: MetricAggregate | None,
+    prompt_set_version: str | None,
+    data_date: str,
+    platform_scope: str,
+) -> dict[str, Any]:
+    num, den, value = metric_triplet(agg)
+    data_status = agg.data_status if agg is not None else "unavailable"
+    completeness = None
+    if agg is not None:
+        completeness = decimal_str(agg.quality.usable_answer_rate)
+    item: dict[str, Any] = {
+        "run_id": run_id,
+        "platform_code": platform_code,
+        "brand_id": brand_id,
+        "brand_name": brand_name,
+        "metric_code": metric_code,
+        "numerator": num,
+        "denominator": den,
+        "metric_value": value,
+        "prompt_set_version": prompt_set_version,
+        "snapshot_at": None,
+        "completeness_rate": completeness,
+        "data_date": data_date,
+        "data_status": data_status,
+    }
+    # Default per_platform omits platform_scope for slim-item compatibility.
+    if platform_scope != "per_platform":
+        item["platform_scope"] = platform_scope
+    return item
 
 
 def _trend_items_from_day_aggs(
@@ -623,62 +745,49 @@ def _trend_items_from_day_aggs(
     *,
     metric_code: str,
     platform_scope: str,
+    platform_code: str | None,
     brand_id: int | None,
     brand_ids: list[int] | None,
-    brand_name_by_id: dict[int, str],
+    brand_map: dict[str, tuple[int | None, str | None]],
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     partitions = _day_partitions(scope)
+    prompt_set_version = (
+        scope.eligible.versions.prompt_set_version if scope.eligible.versions else None
+    )
     for day, run_ids in partitions:
         day_aggs = by_day.get(day) or {}
         selected = _pick_brand_aggregate(
             day_aggs,
             metric_code,
+            brand_map=brand_map,
             brand_id=brand_id,
             brand_ids=brand_ids,
         )
         if not selected:
-            # unavailable day still emits a null-value point for target
-            selected = [("target", brand_id, None)]  # type: ignore[list-item]
+            selected = [("target", brand_id, None)]
         for brand_key, resolved_brand_id, agg in selected:
-            num, den, value = metric_triplet(agg)
-            data_status = agg.data_status if agg is not None else "unavailable"
-            completeness = None
-            if agg is not None:
-                completeness = decimal_str(agg.quality.usable_answer_rate)
+            mapped_name = brand_map.get(brand_key or "", (None, None))[1]
+            brand_name = mapped_name or (
+                "目标品牌" if brand_key == "target" else brand_key
+            )
+            resolved_platform = (
+                None
+                if platform_scope == "overall"
+                else platform_code
+            )
             items.append(
-                {
-                    "run_id": run_ids[-1] if run_ids else None,
-                    "platform_code": (
-                        None
-                        if platform_scope == "overall"
-                        else (
-                            scope.platform_codes[0]
-                            if scope.platform_codes and len(scope.platform_codes) == 1
-                            else None
-                        )
-                    ),
-                    "brand_id": resolved_brand_id or brand_id,
-                    "brand_name": (
-                        brand_name_by_id.get(resolved_brand_id)
-                        if resolved_brand_id is not None
-                        else ("目标品牌" if brand_key == "target" else brand_key)
-                    ),
-                    "metric_code": metric_code,
-                    "numerator": num,
-                    "denominator": den,
-                    "metric_value": value,
-                    "prompt_set_version": (
-                        scope.eligible.versions.prompt_set_version
-                        if scope.eligible.versions
-                        else None
-                    ),
-                    "snapshot_at": None,
-                    "completeness_rate": completeness,
-                    "data_date": day.isoformat(),
-                    "data_status": data_status,
-                    "platform_scope": platform_scope,
-                }
+                _trend_item_payload(
+                    run_id=run_ids[-1] if run_ids else None,
+                    platform_code=resolved_platform,
+                    brand_id=resolved_brand_id if resolved_brand_id is not None else brand_id,
+                    brand_name=brand_name,
+                    metric_code=metric_code,
+                    agg=agg,
+                    prompt_set_version=prompt_set_version,
+                    data_date=day.isoformat(),
+                    platform_scope=platform_scope,
+                )
             )
     return items
 
@@ -690,67 +799,88 @@ def _trend_items_comprehensive(
     platform_scope: str,
     brand_id: int | None,
     brand_ids: list[int] | None,
-    brand_name_by_id: dict[int, str],
+    brand_map: dict[str, tuple[int | None, str | None]],
+    explicit_platforms: list[str] | None,
 ) -> list[dict[str, Any]]:
     from dataclasses import replace
 
     items: list[dict[str, Any]] = []
-    for day, run_ids in _day_partitions(scope):
-        day_eligible = replace(
-            scope.eligible,
-            anchor_run_id=run_ids[-1],
-            run_ids=run_ids,
-            run_dates=tuple((run_id, day) for run_id in run_ids),
+    platform_list: list[str | None]
+    if platform_scope == "per_platform":
+        platform_list = list(explicit_platforms or ())
+        if not platform_list:
+            platform_list = _discover_scope_platform_codes(db, scope)
+    else:
+        platform_list = [None]
+
+    prompt_set_version = (
+        scope.eligible.versions.prompt_set_version if scope.eligible.versions else None
+    )
+    for code in platform_list:
+        iter_scope = (
+            replace(scope, platform_codes=(code,))
+            if code is not None
+            else scope
         )
-        day_scope = replace(scope, eligible=day_eligible)
-        ranks = build_comprehensive_ranking(db, day_scope, ranking_scope="configured")
-        matched = []
-        for row in ranks:
-            row_brand_id = getattr(row, "brand_id", None) or getattr(
-                row, "configured_brand_id", None
+        for day, run_ids in _day_partitions(iter_scope):
+            day_eligible = replace(
+                iter_scope.eligible,
+                anchor_run_id=run_ids[-1],
+                run_ids=run_ids,
+                run_dates=tuple((run_id, day) for run_id in run_ids),
             )
-            if brand_ids and row_brand_id not in brand_ids:
-                continue
-            if brand_id is not None and row_brand_id != brand_id:
-                continue
-            matched.append(row)
-        if not matched and (brand_id is None and not brand_ids):
-            # default target
+            day_scope = replace(iter_scope, eligible=day_eligible)
+            ranks = build_comprehensive_ranking(db, day_scope, ranking_scope="configured")
+            matched = []
             for row in ranks:
-                if getattr(row, "brand_key", None) == "target":
-                    matched = [row]
-                    break
-            if not matched and ranks:
-                matched = [ranks[0]]
-        for row in matched:
-            row_brand_id = getattr(row, "brand_id", None) or getattr(
-                row, "configured_brand_id", None
-            )
-            rank_value = int(row.comprehensive_rank)
-            items.append(
-                {
-                    "run_id": run_ids[-1],
-                    "platform_code": None if platform_scope == "overall" else (
-                        scope.platform_codes[0]
-                        if scope.platform_codes and len(scope.platform_codes) == 1
-                        else None
-                    ),
-                    "brand_id": row_brand_id,
-                    "brand_name": brand_name_by_id.get(row_brand_id) if row_brand_id else None,
-                    "metric_code": PublicMetricCode.COMPREHENSIVE_RANK.value,
-                    "numerator": str(rank_value),
-                    "denominator": "1",
-                    "metric_value": f"{rank_value}.000000",
-                    "prompt_set_version": (
-                        scope.eligible.versions.prompt_set_version
-                        if scope.eligible.versions
-                        else None
-                    ),
-                    "snapshot_at": None,
-                    "completeness_rate": None,
-                    "data_date": day.isoformat(),
-                    "data_status": "complete",
-                    "platform_scope": platform_scope,
+                row_brand_id = getattr(row, "brand_id", None) or getattr(
+                    row, "configured_brand_id", None
+                )
+                if brand_ids and row_brand_id not in brand_ids:
+                    continue
+                if brand_id is not None and row_brand_id != brand_id:
+                    continue
+                matched.append(row)
+            if not matched and (brand_id is None and not brand_ids):
+                # Default: all configured brands present in ranking rows
+                configured_ids = {
+                    mapped_id
+                    for mapped_id, _name in brand_map.values()
+                    if mapped_id is not None
                 }
-            )
+                for row in ranks:
+                    row_brand_id = getattr(row, "brand_id", None) or getattr(
+                        row, "configured_brand_id", None
+                    )
+                    if row_brand_id in configured_ids or not configured_ids:
+                        matched.append(row)
+                if not matched and ranks:
+                    matched = [ranks[0]]
+            for row in matched:
+                row_brand_id = getattr(row, "brand_id", None) or getattr(
+                    row, "configured_brand_id", None
+                )
+                rank_value = int(row.comprehensive_rank)
+                brand_name = None
+                for _key, (mapped_id, mapped_name) in brand_map.items():
+                    if mapped_id == row_brand_id:
+                        brand_name = mapped_name
+                        break
+                item = _trend_item_payload(
+                    run_id=run_ids[-1],
+                    platform_code=None if platform_scope == "overall" else code,
+                    brand_id=row_brand_id,
+                    brand_name=brand_name,
+                    metric_code=PublicMetricCode.COMPREHENSIVE_RANK.value,
+                    agg=None,
+                    prompt_set_version=prompt_set_version,
+                    data_date=day.isoformat(),
+                    platform_scope=platform_scope,
+                )
+                # comprehensive_rank uses ordinal as metric_value
+                item["numerator"] = str(rank_value)
+                item["denominator"] = "1"
+                item["metric_value"] = f"{rank_value}.000000"
+                item["data_status"] = "complete"
+                items.append(item)
     return items

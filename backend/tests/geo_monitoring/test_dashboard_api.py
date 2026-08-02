@@ -85,7 +85,6 @@ def analyzed_run(client, session_factory, monkeypatch):
     return seeded
 
 
-@pytest.mark.skip(reason="obsolete Answer/PlatformAnalysis path after Task 13 Observation cutover")
 def test_manual_analyze_trigger(client, analyzed_run):
     response = client.post(
         f"/api/geo-monitoring/runs/{analyzed_run['run_id']}/analyze"
@@ -289,7 +288,6 @@ def test_get_run_analysis_reports_mixed_natural_and_brand_directed_counts(
     assert platform["excluded_brand_answer_count"] == 1
 
 
-@pytest.mark.skip(reason="obsolete Answer/PlatformAnalysis path after Task 13 Observation cutover")
 def test_get_agent_executions(client, analyzed_run):
     response = client.get(
         f"/api/geo-monitoring/runs/{analyzed_run['run_id']}/agent-executions"
@@ -696,7 +694,6 @@ def test_project_trends_filter_by_metric_and_platform(client, analyzed_run):
     assert item["platform_code"] == "qwen"
 
 
-@pytest.mark.skip(reason="obsolete Answer/PlatformAnalysis path after Task 13 Observation cutover")
 def test_project_trends_rejects_legacy_long_metric_codes(client, analyzed_run):
     for legacy in (
         "brand_visibility",
@@ -1102,7 +1099,6 @@ def test_project_trends_overall_rejects_missing_decay_factor(client, analyzed_ru
 
 
 
-@pytest.mark.skip(reason="obsolete Answer/PlatformAnalysis path after Task 13 Observation cutover")
 def test_project_trends_overall_with_platform_code_rejected(client, analyzed_run):
     """platform_scope=overall 与 platform_code 互斥，返回 400 业务错误。"""
     response = client.get(
@@ -1306,7 +1302,6 @@ def test_project_trends_brand_ids_returns_multiple_brands(client, session_factor
     assert all(item["metric_code"] == "mention_rate" for item in items)
 
 
-@pytest.mark.skip(reason="obsolete Answer/PlatformAnalysis path after Task 13 Observation cutover")
 def test_project_trends_brand_id_and_brand_ids_mutually_exclusive(client, analyzed_run):
     """brand_id 与 brand_ids 同时传入返回 400 业务错误。"""
     response = client.get(
@@ -1316,7 +1311,6 @@ def test_project_trends_brand_id_and_brand_ids_mutually_exclusive(client, analyz
     assert response.json()["code"] == 40062
 
 
-@pytest.mark.skip(reason="obsolete Answer/PlatformAnalysis path after Task 13 Observation cutover")
 def test_project_trends_brand_ids_rejects_brand_not_in_project(client, analyzed_run):
     """brand_ids 中存在不属于当前项目的品牌返回 400 业务错误。"""
     response = client.get(
@@ -1903,7 +1897,6 @@ def test_project_trends_per_platform_ignores_platform_codes_when_platform_code_a
     assert body["data"]["total"] >= 1
 
 
-@pytest.mark.skip(reason="obsolete Answer/PlatformAnalysis path after Task 13 Observation cutover")
 def test_analyze_rejects_missing_run(client):
     response = client.post("/api/geo-monitoring/runs/999999/analyze")
     assert response.json()["code"] == 40400
@@ -5791,15 +5784,153 @@ def observation_golden_project(client, session_factory):
 
 
 def test_dashboard_analysis_and_daily_trend_share_metric_triplet(
-    client, observation_golden_project
+    client, session_factory
 ):
-    project_id = observation_golden_project["project_id"]
-    prompt_ids = observation_golden_project["prompt_ids"]
-    run_id = observation_golden_project["run_ids"][-1]
+    """Single-run cohort: overview ≡ analysis ≡ day-bounded trend mention_rate triplet."""
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        project = MonitorProject(
+            project_name="t13-consistency",
+            status="active",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="一致性品牌",
+            brand_type="target",
+            status="active",
+        )
+        db.add(target)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="t13c",
+            version_no="v1",
+            status="active",
+            prompt_count=2,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompts = [
+            Prompt(
+                prompt_set_id=prompt_set.id,
+                prompt_code=f"c{i}",
+                prompt_text="一致性问题",
+                contains_brand=False,
+                enabled=True,
+                sort_order=i,
+            )
+            for i in range(2)
+        ]
+        db.add_all(prompts)
+        db.flush()
+        db.add(
+            AIPlatform(
+                platform_code="qwen",
+                platform_name="通义",
+                adapter_type="openai_compatible",
+                enabled=True,
+            )
+        )
+        db.flush()
+        day = datetime(2026, 7, 11, 10, 0, 0)
+        run = MonitorRun(
+            run_no="T13-CONSIST",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            brand_scope_version="bs-v1",
+            collection_source="official",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=day,
+            finished_at=day,
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
+        )
+        db.add(run)
+        db.flush()
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        target_scope = next(s for s in scopes if s.brand_role == "target")
+        for prompt in prompts:
+            obs = Observation(
+                id=next_segment_id(),
+                project_id=project.id,
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code="qwen",
+                status="success",
+                is_valid=True,
+                contains_brand=False,
+                raw_text="一致性品牌很好",
+                normalized_text="一致性品牌很好",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+                collected_at=day,
+            )
+            db.add(obs)
+            db.flush()
+            db.add(
+                ObservationAnalysisState(
+                    id=next_segment_id(),
+                    observation_id=obs.id,
+                    observation_brand_id=None,
+                    analyzer_code="brand",
+                    status="success",
+                    analysis_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+            db.add(
+                ObservationBrand(
+                    id=next_segment_id(),
+                    observation_id=obs.id,
+                    run_brand_scope_id=target_scope.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=0,
+                    rank_no=1,
+                    sentiment_label="positive",
+                    analysis_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+        db.add(
+            PlatformInsight(
+                id=next_segment_id(),
+                run_id=run.id,
+                platform_code="qwen",
+                insight_code="platform_summary",
+                analysis_version=1,
+                status="success",
+                content_json={"risk": "low", "insights": {"summary": "ok"}},
+            )
+        )
+        db.commit()
+        project_id = project.id
+        run_id = run.id
+        prompt_ids = [p.id for p in prompts]
+        target_brand_id = target.id
 
     overview = client.get(
         f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
-        params=[("prompt_ids", prompt_ids[0]), ("prompt_ids", prompt_ids[1])],
+        params=[
+            ("run_id", run_id),
+            ("platform_codes", "qwen"),
+            ("prompt_ids", prompt_ids[0]),
+            ("prompt_ids", prompt_ids[1]),
+        ],
     ).json()["data"]
     analysis = client.get(
         f"/api/geo-monitoring/runs/{run_id}/analysis",
@@ -5808,50 +5939,32 @@ def test_dashboard_analysis_and_daily_trend_share_metric_triplet(
         f"/api/geo-monitoring/projects/{project_id}/trends",
         params=[
             ("metric_code", "mention_rate"),
+            ("brand_id", target_brand_id),
             ("platform_codes", "qwen"),
             ("platform_scope", "overall"),
-            ("start_at", "2026-07-10T00:00:00"),
-            ("end_at", "2026-07-10T23:59:59"),
+            ("start_at", "2026-07-11T00:00:00"),
+            ("end_at", "2026-07-11T23:59:59"),
             ("prompt_ids", prompt_ids[0]),
             ("prompt_ids", prompt_ids[1]),
         ],
     ).json()["data"]
 
+    assert overview["data_scope"]["mode"] == "single_run"
     overview_platform = next(
         p for p in overview["platforms"] if p["platform_code"] == "qwen"
     )
     analysis_platform = next(
         p for p in analysis["platforms"] if p["platform_code"] == "qwen"
     )
-    # Latest snapshot overview vs single-run analysis may differ by cohort size;
-    # compare overview platform rate string type + trend day point for same filters.
-    assert overview_platform["analysis"]["brand_mention_rate"] is not None
-    assert isinstance(overview_platform["analysis"]["brand_mention_rate"], str)
-    assert analysis_platform["brand_mention_rate"] is not None
-    assert isinstance(analysis_platform["brand_mention_rate"], str)
-
-    # Same-day trend with prompt filter must match overview numerator/denominator via engine.
     assert trend["items"], trend
-    day_item = next(i for i in trend["items"] if i["data_date"] == "2026-07-10")
-    # Overview with latest_snapshot uses only anchor; re-query overview with day bounds.
-    overview_day = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
-        params=[
-            ("prompt_ids", prompt_ids[0]),
-            ("prompt_ids", prompt_ids[1]),
-            ("platform_codes", "qwen"),
-            ("start_at", "2026-07-10T00:00:00"),
-            ("end_at", "2026-07-10T23:59:59"),
-        ],
-    ).json()["data"]
-    ov_platform = next(
-        p for p in overview_day["platforms"] if p["platform_code"] == "qwen"
-    )
-    ov_trip = _metric_triplet_from_platform(ov_platform)
+    day_item = next(i for i in trend["items"] if i["data_date"] == "2026-07-11")
+
+    ov_trip = _metric_triplet_from_platform(overview_platform)
+    an_trip = _metric_triplet_from_platform(analysis_platform)
     tr_trip = _metric_triplet_from_trend(day_item)
-    assert ov_trip[0] == tr_trip[0]
-    assert ov_trip[1] == tr_trip[1]
-    assert ov_trip[2] == tr_trip[2]
+    assert ov_trip == an_trip == tr_trip
+    assert ov_trip[0] is not None and ov_trip[1] is not None and ov_trip[2] is not None
+    shutdown_id_generator()
 
 
 def test_same_day_three_runs_merged_not_daily_latest(client, observation_golden_project):
@@ -5970,3 +6083,224 @@ def test_run_analysis_uses_metric_engine_and_platform_insight_only(
     assert (platform.get("summary_json") or {}).get("risk") == "low"
     # Must not treat insight JSON as KPI source
     assert "brand_mention_rate" not in (platform.get("improvement_json") or {})
+
+
+def test_overview_run_id_preserves_single_run_data_scope_mode(
+    client, observation_golden_project
+):
+    project_id = observation_golden_project["project_id"]
+    run_id = observation_golden_project["run_ids"][0]
+    data = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview",
+        params={"run_id": run_id},
+    ).json()["data"]
+    assert data["data_scope"]["mode"] == "single_run"
+    assert data["data_scope"]["run_ids"] == [run_id]
+    assert data["run_id"] == run_id
+
+
+def test_project_trends_observation_default_per_platform_emits_platform_series(
+    client, session_factory
+):
+    """Default platform_scope=per_platform emits one series per platform; omits platform_scope field."""
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        project = MonitorProject(
+            project_name="t13-per-platform",
+            status="active",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="双平台品牌",
+            brand_type="target",
+            status="active",
+        )
+        competitor = Brand(
+            project_id=project.id,
+            brand_name="双平台竞品",
+            brand_type="competitor",
+            status="active",
+        )
+        db.add_all([target, competitor])
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="t13pp",
+            version_no="v1",
+            status="active",
+            prompt_count=1,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="pp1",
+            prompt_text="双平台问题",
+            contains_brand=False,
+            enabled=True,
+            sort_order=0,
+        )
+        db.add(prompt)
+        db.flush()
+        for code, name in (("qwen", "通义"), ("deepseek", "深度求索")):
+            db.add(
+                AIPlatform(
+                    platform_code=code,
+                    platform_name=name,
+                    adapter_type="openai_compatible",
+                    enabled=True,
+                )
+            )
+        db.flush()
+        day = datetime(2026, 7, 12, 10, 0, 0)
+        run = MonitorRun(
+            run_no="T13-PP",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            brand_scope_version="bs-v1",
+            collection_source="official",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
+            platform_codes=["qwen", "deepseek"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=day,
+            finished_at=day,
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
+        )
+        db.add(run)
+        db.flush()
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        target_scope = next(s for s in scopes if s.brand_role == "target")
+        for platform_code in ("qwen", "deepseek"):
+            obs = Observation(
+                id=next_segment_id(),
+                project_id=project.id,
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code=platform_code,
+                status="success",
+                is_valid=True,
+                contains_brand=False,
+                raw_text="双平台品牌很好",
+                normalized_text="双平台品牌很好",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+                collected_at=day,
+            )
+            db.add(obs)
+            db.flush()
+            db.add(
+                ObservationAnalysisState(
+                    id=next_segment_id(),
+                    observation_id=obs.id,
+                    observation_brand_id=None,
+                    analyzer_code="brand",
+                    status="success",
+                    analysis_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+            db.add(
+                ObservationBrand(
+                    id=next_segment_id(),
+                    observation_id=obs.id,
+                    run_brand_scope_id=target_scope.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=0,
+                    rank_no=1,
+                    sentiment_label="positive",
+                    analysis_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+        db.commit()
+        project_id = project.id
+        target_id = target.id
+        competitor_id = competitor.id
+
+    # Default per_platform (no platform_scope param): one point per platform for target filter
+    body = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "mention_rate",
+            "brand_id": target_id,
+            "start_at": "2026-07-12T00:00:00",
+            "end_at": "2026-07-12T23:59:59",
+        },
+    ).json()
+    assert body["code"] == 0
+    items = body["data"]["items"]
+    assert len(items) >= 2
+    platform_codes = {item["platform_code"] for item in items}
+    assert platform_codes == {"qwen", "deepseek"}
+    for item in items:
+        assert item["metric_code"] == "mention_rate"
+        assert item["brand_id"] == target_id
+        assert "platform_scope" not in item
+
+    # overall remains pooled with platform_code=None
+    overall = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "mention_rate",
+            "brand_id": target_id,
+            "platform_scope": "overall",
+            "start_at": "2026-07-12T00:00:00",
+            "end_at": "2026-07-12T23:59:59",
+        },
+    ).json()["data"]
+    assert overall["items"]
+    assert all(item["platform_code"] is None for item in overall["items"])
+    assert all(item.get("platform_scope") == "overall" for item in overall["items"])
+
+    # No brand filter → all configured brands (target + competitor)
+    all_brands = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "mention_rate",
+            "platform_code": "qwen",
+            "start_at": "2026-07-12T00:00:00",
+            "end_at": "2026-07-12T23:59:59",
+        },
+    ).json()["data"]
+    brand_ids = {item["brand_id"] for item in all_brands["items"]}
+    assert None not in brand_ids
+    assert {target_id, competitor_id} <= brand_ids
+    shutdown_id_generator()
+
+
+def test_project_trends_observation_without_brand_returns_all_configured_brands(
+    client, observation_golden_project
+):
+    project_id = observation_golden_project["project_id"]
+    target_id = observation_golden_project["target_brand_id"]
+    body = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={
+            "metric_code": "mention_rate",
+            "platform_code": "qwen",
+            "start_at": "2026-07-10T00:00:00",
+            "end_at": "2026-07-10T23:59:59",
+        },
+    ).json()
+    assert body["code"] == 0
+    brand_ids = {item["brand_id"] for item in body["data"]["items"]}
+    assert None not in brand_ids
+    assert target_id in brand_ids
+    assert len(brand_ids) >= 2
+    for item in body["data"]["items"]:
+        assert item["brand_name"]
+        assert "platform_scope" not in item

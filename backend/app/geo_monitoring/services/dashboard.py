@@ -2178,7 +2178,7 @@ def build_dashboard_overview(
     )
 
     platform_codes = _normalize_platform_codes(platform_codes)
-    project, scope, _data_scope = resolve_reader_scope(
+    project, scope, data_scope = resolve_reader_scope(
         db,
         project_id=project_id,
         run_id=run_id,
@@ -2209,6 +2209,8 @@ def build_dashboard_overview(
             prompt_ids=prompt_ids,
             request_start_at=start_at,
             request_end_at=end_at,
+            request_run_id=run_id,
+            data_scope=data_scope,
         ),
         request_start_at=start_at,
         request_end_at=end_at,
@@ -2224,6 +2226,8 @@ def _build_dashboard_overview_from_scope(
     prompt_ids: Collection[int] | None = None,
     request_start_at: datetime | None = None,
     request_end_at: datetime | None = None,
+    request_run_id: int | None = None,
+    data_scope: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Dashboard overview 唯一 DB builder（API 与预热 Actor 共用）。"""
     from app.geo_monitoring.services.observation_readers import (
@@ -2257,15 +2261,19 @@ def _build_dashboard_overview_from_scope(
                 and request_end_at is None
             ),
         )
-    else:
+    elif data_scope is None:
         project = require_active_project(db, project_id)
         data_scope = observation_scope_payload(
             scope,
             mode=resolve_scope_mode(
-                run_id=None,
+                run_id=request_run_id,
                 start_at=request_start_at,
                 end_at=request_end_at,
-                latest_snapshot=request_start_at is None and request_end_at is None,
+                latest_snapshot=(
+                    request_run_id is None
+                    and request_start_at is None
+                    and request_end_at is None
+                ),
             ),
             timezone=project.timezone,
             start_at=request_start_at,
