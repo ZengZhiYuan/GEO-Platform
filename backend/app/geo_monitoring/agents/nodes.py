@@ -355,8 +355,9 @@ def persist_deterministic_metrics(state: AnalysisState, *, db: Session) -> Analy
     补充并覆盖 status。这样即使 classify/generate_insights 抛异常或 worker
     中断，geo_platform_analysis 也已非空，dashboard 不会返回 analysis: null。
 
-    新 schema Run 不再写入 PlatformAnalysis（确定性快照改由 Metric Engine 承担）；
-    仍提前落库 SourceStat / PromptCompetitiveness / MetricSnapshot。
+    新 schema Run 不再写入 PlatformAnalysis / SourceStat / PromptCompetitiveness /
+    MetricSnapshot（确定性快照改由 Metric Engine 在读取期即时计算）；legacy Run
+    仍提前落库这些确定性表。
     """
     if state.get("analysis_status") == "skipped":
         return {}
@@ -371,15 +372,17 @@ def persist_deterministic_metrics(state: AnalysisState, *, db: Session) -> Analy
         if not metrics_dict:
             continue
         metrics = _deserialize_platform_metrics(metrics_dict)
-        if not fact_schema:
-            _upsert_platform_analysis(
-                db,
-                run_id=run_id,
-                platform_code=platform_code,
-                metrics=metrics,
-                insights={},
-                status="running",
-            )
+        if fact_schema:
+            # 新 schema Run：确定性指标不落 legacy 快照，由 Metric Engine 读取期计算。
+            continue
+        _upsert_platform_analysis(
+            db,
+            run_id=run_id,
+            platform_code=platform_code,
+            metrics=metrics,
+            insights={},
+            status="running",
+        )
         _upsert_source_stats(db, run_id=run_id, metrics=metrics)
         _upsert_prompt_competitiveness(db, run_id=run_id, metrics=metrics)
         _upsert_metric_snapshots(
@@ -704,27 +707,31 @@ def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
                 insights=insights,
                 status=status,
             )
-        _upsert_source_stats(db, run_id=run_id, metrics=metrics)
-        _upsert_prompt_competitiveness(db, run_id=run_id, metrics=metrics)
-        _upsert_metric_snapshots(
-            db,
-            run_id=run_id,
-            project_id=state["project_id"],
-            prompt_set_version=state["prompt_set_version"],
-            metrics=metrics,
-        )
+            # 新 schema Run 的确定性指标由 Metric Engine 读取期即时计算；
+            # SourceStat / PromptCompetitiveness / MetricSnapshot 仅 legacy Run 落库。
+            _upsert_source_stats(db, run_id=run_id, metrics=metrics)
+            _upsert_prompt_competitiveness(db, run_id=run_id, metrics=metrics)
+            _upsert_metric_snapshots(
+                db,
+                run_id=run_id,
+                project_id=state["project_id"],
+                prompt_set_version=state["prompt_set_version"],
+                metrics=metrics,
+            )
 
     for record in state.get("execution_records") or []:
         _upsert_execution(db, **record)
 
     # Run 级全品牌综合排名快照：平台循环结束后、最终 commit 前调用一次。
     # Provider 排名计算不依赖 LLM，partial_success 但存在有效 Answer 时仍需保存。
-    _upsert_run_comprehensive_rank_snapshots(
-        db,
-        run=run,
-        target_brand_id=state.get("target_brand_id"),
-        competitor_brand_ids=list(state.get("competitor_brand_ids") or []),
-    )
+    # 新 schema Run 的综合排名由 Metric Engine 读取期即时计算，分析阶段不再写 legacy 快照。
+    if not fact_schema:
+        _upsert_run_comprehensive_rank_snapshots(
+            db,
+            run=run,
+            target_brand_id=state.get("target_brand_id"),
+            competitor_brand_ids=list(state.get("competitor_brand_ids") or []),
+        )
 
     if partial_platforms and completed_platforms:
         analysis_status = "partial_success"
