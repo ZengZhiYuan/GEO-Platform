@@ -180,33 +180,26 @@ def test_analytics_cache_defaults_disabled_and_leaves_broker_redis_untouched(tmp
     assert settings.DRAMATIQ_BROKER == "stub"
 
 
-def test_analytics_cache_enabled_requires_host_username_password(tmp_path):
+def test_analytics_cache_enabled_requires_host_only_in_non_prod(tmp_path):
+    # host 必填（保持不变）
     with pytest.raises(ValidationError, match="ANALYTICS_CACHE_REDIS_HOST"):
         make_settings(
             REPORT_STORAGE_DIR=str(tmp_path),
             ANALYTICS_CACHE_ENABLED=True,
             ANALYTICS_CACHE_REDIS_HOST=None,
-            ANALYTICS_CACHE_REDIS_USERNAME="u",
-            ANALYTICS_CACHE_REDIS_PASSWORD="p",
         )
 
-    with pytest.raises(ValidationError, match="ANALYTICS_CACHE_REDIS_USERNAME"):
-        make_settings(
-            REPORT_STORAGE_DIR=str(tmp_path),
-            ANALYTICS_CACHE_ENABLED=True,
-            ANALYTICS_CACHE_REDIS_HOST="cache.example.test",
-            ANALYTICS_CACHE_REDIS_USERNAME=None,
-            ANALYTICS_CACHE_REDIS_PASSWORD="p",
-        )
-
-    with pytest.raises(ValidationError, match="ANALYTICS_CACHE_REDIS_PASSWORD"):
-        make_settings(
-            REPORT_STORAGE_DIR=str(tmp_path),
-            ANALYTICS_CACHE_ENABLED=True,
-            ANALYTICS_CACHE_REDIS_HOST="cache.example.test",
-            ANALYTICS_CACHE_REDIS_USERNAME="u",
-            ANALYTICS_CACHE_REDIS_PASSWORD=None,
-        )
+    # 凭证缺省 = 免密直连，非生产合法
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        ANALYTICS_CACHE_ENABLED=True,
+        ANALYTICS_CACHE_REDIS_HOST="cache.example.test",
+        ANALYTICS_CACHE_REDIS_USERNAME=None,
+        ANALYTICS_CACHE_REDIS_PASSWORD=None,
+    )
+    assert settings.ANALYTICS_CACHE_ENABLED is True
+    assert settings.ANALYTICS_CACHE_REDIS_USERNAME is None
+    assert settings.ANALYTICS_CACHE_REDIS_PASSWORD is None
 
 
 @pytest.mark.parametrize(
@@ -242,6 +235,9 @@ def test_prod_analytics_cache_rejects_empty_password_localhost_and_test_hosts(
         "ANALYTICS_CACHE_REDIS_PASSWORD": "secret",
         "ANALYTICS_CACHE_REDIS_HOST": "cache.prod.example.com",
     }
+
+    with pytest.raises(ValidationError, match="ANALYTICS_CACHE_REDIS_USERNAME"):
+        make_settings(**{**base, "ANALYTICS_CACHE_REDIS_USERNAME": ""})
 
     with pytest.raises(ValidationError, match="(?i)password"):
         make_settings(**{**base, "ANALYTICS_CACHE_REDIS_PASSWORD": ""})

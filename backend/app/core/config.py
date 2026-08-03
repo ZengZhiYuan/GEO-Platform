@@ -661,27 +661,12 @@ class Settings(BaseSettings):
 
         if self.ANALYTICS_CACHE_ENABLED:
             host = (self.ANALYTICS_CACHE_REDIS_HOST or "").strip()
-            username = (self.ANALYTICS_CACHE_REDIS_USERNAME or "").strip()
-            password = (
-                self.ANALYTICS_CACHE_REDIS_PASSWORD.get_secret_value()
-                if self.ANALYTICS_CACHE_REDIS_PASSWORD is not None
-                else ""
-            )
             if not host:
                 raise ValueError(
                     "ANALYTICS_CACHE_REDIS_HOST is required when "
                     "ANALYTICS_CACHE_ENABLED=true"
                 )
-            if not username:
-                raise ValueError(
-                    "ANALYTICS_CACHE_REDIS_USERNAME is required when "
-                    "ANALYTICS_CACHE_ENABLED=true"
-                )
-            if not password:
-                raise ValueError(
-                    "ANALYTICS_CACHE_REDIS_PASSWORD is required when "
-                    "ANALYTICS_CACHE_ENABLED=true"
-                )
+            # 非生产允许免密直连（username/password 缺省）；生产必填见下方 prod 块
 
         if _is_production_env(self.APP_ENV):
             if self.DRAMATIQ_BROKER.strip().lower() != "redis":
@@ -705,11 +690,17 @@ class Settings(BaseSettings):
                     _require_explicit_env_var(env_name)
             if self.ANALYTICS_CACHE_ENABLED:
                 host = (self.ANALYTICS_CACHE_REDIS_HOST or "").strip()
+                username = (self.ANALYTICS_CACHE_REDIS_USERNAME or "").strip()
                 password = (
                     self.ANALYTICS_CACHE_REDIS_PASSWORD.get_secret_value()
                     if self.ANALYTICS_CACHE_REDIS_PASSWORD is not None
                     else ""
                 )
+                if not username:
+                    raise ValueError(
+                        "ANALYTICS_CACHE_REDIS_USERNAME must be non-empty "
+                        "when APP_ENV=prod and ANALYTICS_CACHE_ENABLED=true"
+                    )
                 if not password:
                     raise ValueError(
                         "ANALYTICS_CACHE_REDIS_PASSWORD must be non-empty "
