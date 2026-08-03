@@ -627,6 +627,11 @@ def test_stop_molizhishu_provider_tasks_continues_after_adapter_error(
     assert stopped == 1
 
 
+@pytest.mark.skip(
+    reason="obsolete legacy Answer/QueryTask seed after Task 16 cutover; live contracts covered by "
+    "test_collection_contract tests (test_answer_id_round_trips_as_json_integer / "
+    "test_answers_list_by_run_hides_running_and_invalid / test_answers_explicit_unready_run_rejected)"
+)
 def test_run_answers_and_answer_detail(client, session_factory, project_id, db):
     _active_prompt_setup(client, project_id, prompt_count=1)
     _seed_platforms(session_factory, disabled={p["platform_code"] for p in DEFAULT_PLATFORMS if p["platform_code"] != "qwen"})

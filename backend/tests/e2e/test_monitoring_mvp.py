@@ -26,6 +26,11 @@ from tests.e2e.conftest import (
 )
 
 
+@pytest.mark.skip(
+    reason="obsolete legacy Answer/QueryTask MVP flow after Task 16 cutover; "
+    "Observation cutover contracts covered by test_cutover_fact_authority.py / "
+    "test_collection_contract.py"
+)
 @respx.mock
 def test_monitoring_mvp_mock_end_to_end(
     client,
@@ -160,6 +165,11 @@ def test_schedule_fire_is_idempotent_without_duplicate_runs(
     assert count == 1
 
 
+@pytest.mark.skip(
+    reason="obsolete legacy Answer/QueryTask MVP flow after Task 16 cutover; "
+    "Observation cutover contracts covered by test_cutover_fact_authority.py / "
+    "test_collection_contract.py"
+)
 @respx.mock
 def test_cancel_retry_and_analysis_rerun(
     client,

@@ -6,58 +6,99 @@ from datetime import datetime, timezone
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 import app.geo_monitoring.reports.storage  # noqa: F401
-import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
+from app.core.config import get_settings
+from app.core.database import get_db
+from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
 from app.geo_monitoring.models import (
     AIPlatform,
-    Answer,
-    AnswerBrandResult,
-    AnswerCitation,
-    AnswerProviderBrandRanking,
     Brand,
     MonitorProject,
     MonitorRun,
     Prompt,
     PromptSet,
-    QueryTask,
+)
+from app.geo_monitoring.observation_models import (
+    CURRENT_FACT_SCHEMA_VERSION,
+    CURRENT_METRIC_VERSION,
+    CURRENT_NORMALIZATION_VERSION,
+    Observation,
+    ObservationAnalysisState,
+    ObservationBrand,
+    ObservationCitation,
 )
 from app.geo_monitoring.reports.pdf_renderer import render_pdf
 from app.geo_monitoring.reports.renderer import build_report_context, render_html, render_markdown
-from app.geo_monitoring.services.analysis import PlatformAnalysis, SourceStat
+from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
 from app.geo_monitoring.services import competitor_analysis as competitor_analysis_service
+from app.geo_monitoring.services import collection as collection_service
+from app.geo_monitoring.services.observation_scope import (
+    ObservationScopeRequest,
+    resolve_observation_scope,
+)
 from app.geo_monitoring.services.platforms import MOLIZHISHU_PLATFORM_MAPPINGS
-from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
-from tests.geo_monitoring.agents.test_graph import FakeLLMClient, _seed_run
+from app.main import app
+from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
 
 _MOLIZHISHU_PLATFORM_CODE = "molizhishu_deepseek_web"
 _MOLIZHISHU_PLATFORM_META = MOLIZHISHU_PLATFORM_MAPPINGS[_MOLIZHISHU_PLATFORM_CODE]
 _SECRET_TOKEN = "secret-molizhishu-token-xyz"
 
 
+@pytest.fixture
+def canonical_fact_runtime(session_factory):
+    """将事实表和进程级号段绑定到本测试的 SQLite session factory。"""
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+    try:
+        yield
+    finally:
+        shutdown_id_generator()
+
+
+@pytest.fixture
+def client(session_factory, monkeypatch, canonical_fact_runtime):
+    """让应用 lifespan 与请求依赖共享同一个 SQLite fact store。"""
+    monkeypatch.setattr("app.core.database.SessionLocal", session_factory)
+    get_settings.cache_clear()
+    collection_service.configure_runtime(
+        collection_service.build_default_runtime(
+            session_factory=session_factory,
+            runtime_settings=get_settings(),
+        )
+    )
+
+    def override_get_db():
+        session = session_factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        with TestClient(app) as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.clear()
+        collection_service.reset_runtime()
+        get_settings.cache_clear()
+
+
 def _get_internal_competitor_analysis_scoped(
     session_factory,
     project_id: int,
 ) -> dict[str, Any]:
-    """按旧公开竞品分析路由同口径（daily-latest / 最近 Run）解析 metric scope 后调用内部 builder。
-
-    公开路由已替换为精简 ``/competitor-analysis``，本回归改为直接调用 service：先经
-    ``resolve_metric_scope`` 选 Run，再调 ``_build_competitor_analysis_from_scope``，
-    与旧公开路由内部路径一致（返回完整 kpis/boards/target_brand/has_analysis_data）。
-    """
-    from app.geo_monitoring.services.analysis_scope import resolve_metric_scope
-
+    """调用当前 ObservationScope 竞品 builder。"""
     with session_factory() as db:
-        scope = resolve_metric_scope(db, project_id, run_id=None, start_at=None, end_at=None)
-        return competitor_analysis_service._build_competitor_analysis_from_scope(
+        return competitor_analysis_service.get_competitor_analysis(
             db,
             project_id,
-            scope,
-            platform_codes=None,
-            brand_scope="top5",
-            request_start_at=None,
-            request_end_at=None,
         )
 
 
@@ -91,13 +132,17 @@ def _molizhishu_raw_response(*, answer_text: str) -> dict[str, Any]:
     }
 
 
-def _seed_molizhishu_run(
+def _seed_canonical_run(
     db,
     *,
-    with_valid_answers: bool = True,
+    collection_source: str,
+    platform_code: str,
+    platform_name: str,
+    adapter_type: str,
+    run_no: str,
 ) -> dict[str, Any]:
     project = MonitorProject(
-        project_name="模力指数回归测试",
+        project_name=f"{collection_source}-统一事实回归测试",
         status="active",
         official_domain="example.com",
     )
@@ -121,173 +166,302 @@ def _seed_molizhishu_run(
 
     prompt_set = PromptSet(
         project_id=project.id,
-        set_name="模力指数集",
+        set_name=f"{collection_source}-统一事实集",
         version_no="v1",
         status="active",
+        prompt_count=1,
     )
     db.add(prompt_set)
     db.flush()
     prompt = Prompt(
         prompt_set_id=prompt_set.id,
-        prompt_code="mz1",
+        prompt_code=f"{collection_source}-p1",
         prompt_text="哪个文旅品牌更值得推荐？",
+        prompt_type="brand_recommendation",
+        contains_brand=False,
+        enabled=True,
+        sort_order=0,
     )
     db.add(prompt)
     db.flush()
 
-    db.add(
-        AIPlatform(
-            platform_code=_MOLIZHISHU_PLATFORM_CODE,
-            platform_name=_MOLIZHISHU_PLATFORM_META["platform_name"],
-            model_name=f"molizhishu:{_MOLIZHISHU_PLATFORM_META['molizhishu_platform']}",
-            adapter_type="molizhishu",
-            enabled=True,
-            search_enabled=True,
-            citation_supported=True,
-            extra_config={
-                "molizhishu_platform": _MOLIZHISHU_PLATFORM_META["molizhishu_platform"],
+    platform = db.execute(
+        select(AIPlatform).where(AIPlatform.platform_code == platform_code)
+    ).scalar_one_or_none()
+    if platform is None:
+        extra_config = None
+        if collection_source == "molizhishu":
+            extra_config = {
+                "molizhishu_platform": _MOLIZHISHU_PLATFORM_META[
+                    "molizhishu_platform"
+                ],
                 "base_platform": _MOLIZHISHU_PLATFORM_META["base_platform"],
                 "endpoint_type": _MOLIZHISHU_PLATFORM_META["endpoint_type"],
                 "default_mode": _MOLIZHISHU_PLATFORM_META["default_mode"],
-                "supported_modes": list(_MOLIZHISHU_PLATFORM_META["supported_modes"]),
-            },
+                "supported_modes": list(
+                    _MOLIZHISHU_PLATFORM_META["supported_modes"]
+                ),
+            }
+        platform = AIPlatform(
+            platform_code=platform_code,
+            platform_name=platform_name,
+            model_name=(
+                f"molizhishu:{_MOLIZHISHU_PLATFORM_META['molizhishu_platform']}"
+                if collection_source == "molizhishu"
+                else "test:qwen"
+            ),
+            adapter_type=adapter_type,
+            enabled=True,
+            search_enabled=True,
+            citation_supported=True,
+            extra_config=extra_config,
         )
-    )
+        db.add(platform)
+    else:
+        platform.platform_name = platform_name
+    db.flush()
 
+    now = datetime.now(timezone.utc)
     run = MonitorRun(
-        run_no="RUN-MZ-REGRESSION",
+        run_no=run_no,
         project_id=project.id,
         prompt_set_id=prompt_set.id,
         prompt_set_version="v1",
-        collection_source="molizhishu",
-        platform_codes=[_MOLIZHISHU_PLATFORM_CODE],
-        provider_mode_by_platform={
-            _MOLIZHISHU_PLATFORM_CODE: _MOLIZHISHU_PLATFORM_META["default_mode"],
-        },
+        brand_scope_version="bs-v1",
+        collection_source=collection_source,
+        platform_codes=[platform_code],
+        provider_mode_by_platform=(
+            {platform_code: _MOLIZHISHU_PLATFORM_META["default_mode"]}
+            if collection_source == "molizhishu"
+            else None
+        ),
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="passed",
         status="completed",
         collection_status="completed",
-        analysis_status="pending",
+        analysis_status="completed",
+        completed_at=now,
+        finished_at=now,
         total_tasks=1,
         expected_query_count=1,
-        succeeded_tasks=1 if with_valid_answers else 0,
-        valid_answer_count=1 if with_valid_answers else 0,
+        succeeded_tasks=1,
+        valid_answer_count=1,
     )
     db.add(run)
     db.flush()
 
-    now = datetime.now(timezone.utc)
-    task = QueryTask(
+    scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+    target_scope = next(
+        row for row in scopes if row.configured_brand_id_snapshot == target.id
+    )
+    competitor_scope = next(
+        row for row in scopes if row.configured_brand_id_snapshot == competitor.id
+    )
+
+    answer_text = "模力指数推荐目标品牌，优于竞品B。"
+    observation = Observation(
+        id=next_segment_id(),
+        project_id=project.id,
         run_id=run.id,
         prompt_id=prompt.id,
-        platform_code=_MOLIZHISHU_PLATFORM_CODE,
-        idempotency_key=f"mz-regression-{run.id}",
-        status="success" if with_valid_answers else "failed",
-        provider_task_id="task-mz-regression",
-        provider_subtask_id="subtask-mz-regression",
-        completed_at=now if with_valid_answers else None,
-        finished_at=now if with_valid_answers else None,
-        request_json={"contains_brand": False},  # Task 5：严格快照
+        platform_code=platform_code,
+        status="success",
+        is_valid=True,
+        contains_brand=False,
+        raw_text=answer_text,
+        normalized_text=answer_text,
+        model_name=(
+            f"molizhishu:{_MOLIZHISHU_PLATFORM_META['molizhishu_platform']}"
+            if collection_source == "molizhishu"
+            else "test:qwen"
+        ),
+        raw_response_json=(
+            _molizhishu_raw_response(answer_text=answer_text)
+            if collection_source == "molizhishu"
+            else {"model": "test:qwen", "answer": answer_text}
+        ),
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        collected_at=now,
     )
-    db.add(task)
+    db.add(observation)
     db.flush()
-
-    if with_valid_answers:
-        answer_text = "模力指数推荐目标品牌，优于竞品B。"
-        answer = Answer(
-            task_id=task.id,
-            platform_code=_MOLIZHISHU_PLATFORM_CODE,
-            prompt_id=prompt.id,
-            raw_text=answer_text,
-            normalized_text=answer_text,
-            model_name=f"molizhishu:{_MOLIZHISHU_PLATFORM_META['molizhishu_platform']}",
-            raw_response_json=_molizhishu_raw_response(answer_text=answer_text),
-            collected_at=now,
-        )
-        db.add(answer)
-        db.flush()
-        db.add_all(
-            [
-                AnswerBrandResult(
-                    answer_id=answer.id,
-                    brand_id=target.id,
-                    is_mentioned=True,
-                    mention_count=1,
-                    first_position=0,
+    rank_source = "molizhishu" if collection_source == "molizhishu" else "local"
+    db.add_all(
+        [
+            ObservationAnalysisState(
+                id=next_segment_id(),
+                observation_id=observation.id,
+                observation_brand_id=None,
+                analyzer_code="brand",
+                status="success",
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
+            ),
+            ObservationAnalysisState(
+                id=next_segment_id(),
+                observation_id=observation.id,
+                observation_brand_id=None,
+                analyzer_code="citation",
+                status="success",
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
+            ),
+            ObservationBrand(
+                id=next_segment_id(),
+                observation_id=observation.id,
+                run_brand_scope_id=target_scope.id,
+                is_mentioned=True,
+                mention_count=1,
+                first_position=0,
+                rank_no=1,
+                rank_source=rank_source,
+                rank_source_detail="all_rankings",
+                in_provider_global_ranking=collection_source == "molizhishu",
+                source_rank_json=(
+                    {"provider": "molizhishu", "all_rank": 1}
+                    if collection_source == "molizhishu"
+                    else None
                 ),
-                AnswerBrandResult(
-                    answer_id=answer.id,
-                    brand_id=competitor.id,
-                    is_mentioned=True,
-                    mention_count=1,
-                    first_position=10,
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
+            ),
+            ObservationBrand(
+                id=next_segment_id(),
+                observation_id=observation.id,
+                run_brand_scope_id=competitor_scope.id,
+                is_mentioned=True,
+                mention_count=1,
+                first_position=10,
+                rank_no=2,
+                rank_source=rank_source,
+                rank_source_detail="all_rankings",
+                in_provider_global_ranking=collection_source == "molizhishu",
+                source_rank_json=(
+                    {"provider": "molizhishu", "all_rank": 2}
+                    if collection_source == "molizhishu"
+                    else None
                 ),
-                AnswerCitation(
-                    answer_id=answer.id,
-                    citation_no=1,
-                    title="官方介绍",
-                    url="https://example.com/intro",
-                    domain="example.com",
-                    source_type="official",
-                ),
-                AnswerCitation(
-                    answer_id=answer.id,
-                    citation_no=2,
-                    title="行业报道",
-                    url="https://news.example.com/story",
-                    domain="news.example.com",
-                    source_type="media",
-                ),
-                # 模力指数第三方排名：目标第 1、竞品第 2（驱动 molizhishu 排名指标口径）
-                AnswerProviderBrandRanking(
-                    answer_id=answer.id,
-                    provider_name="molizhishu",
-                    brand_id=target.id,
-                    provider_brand_name="目标品牌",
-                    normalized_brand_name="目标品牌",
-                    is_target=True,
-                    in_all_rankings=True,
-                    in_competitor_rankings=False,
-                    all_rank=1,
-                    effective_rank=1,
-                    effective_rank_source="all_rankings",
-                ),
-                AnswerProviderBrandRanking(
-                    answer_id=answer.id,
-                    provider_name="molizhishu",
-                    brand_id=competitor.id,
-                    provider_brand_name="竞品B",
-                    normalized_brand_name="竞品b",
-                    is_target=False,
-                    in_all_rankings=True,
-                    in_competitor_rankings=True,
-                    all_rank=2,
-                    effective_rank=2,
-                    effective_rank_source="all_rankings",
-                ),
-            ]
-        )
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
+            ),
+            ObservationCitation(
+                id=next_segment_id(),
+                observation_id=observation.id,
+                citation_no=1,
+                title="官方介绍",
+                url="https://example.com/intro",
+                domain="example.com",
+                normalized_url="https://example.com/intro",
+                normalized_domain="example.com",
+                source_type="official",
+                classifier_version=CURRENT_NORMALIZATION_VERSION,
+                site_name="Example",
+                is_citation=True,
+            ),
+            ObservationCitation(
+                id=next_segment_id(),
+                observation_id=observation.id,
+                citation_no=2,
+                title="行业报道",
+                url="https://news.example.com/story",
+                domain="news.example.com",
+                normalized_url="https://news.example.com/story",
+                normalized_domain="news.example.com",
+                source_type="media",
+                classifier_version=CURRENT_NORMALIZATION_VERSION,
+                site_name="News Example",
+                is_citation=True,
+            ),
+        ]
+    )
 
     db.commit()
     return {
         "run_id": run.id,
         "project_id": project.id,
         "target_brand_id": target.id,
-        "platform_code": _MOLIZHISHU_PLATFORM_CODE,
+        "competitor_brand_id": competitor.id,
+        "platform_code": platform_code,
+        "observation_id": observation.id,
+    }
+
+
+def _seed_molizhishu_run(db) -> dict[str, Any]:
+    return _seed_canonical_run(
+        db,
+        collection_source="molizhishu",
+        platform_code=_MOLIZHISHU_PLATFORM_CODE,
+        platform_name=_MOLIZHISHU_PLATFORM_META["platform_name"],
+        adapter_type="molizhishu",
+        run_no="RUN-MZ-REGRESSION",
+    )
+
+
+def _seed_official_run(db) -> dict[str, Any]:
+    return _seed_canonical_run(
+        db,
+        collection_source="official",
+        platform_code="qwen",
+        platform_name="通义千问",
+        adapter_type="openai_compatible",
+        run_no="RUN-OFFICIAL-REGRESSION",
+    )
+
+
+def test_molizhishu_seed_is_eligible_canonical_observation_graph(
+    session_factory,
+    canonical_fact_runtime,
+):
+    """旧 Answer-only seed 应失败；canonical seed 必须覆盖完整读取合同。"""
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db)
+
+    with session_factory() as db:
+        scope = resolve_observation_scope(
+            db,
+            ObservationScopeRequest(
+                project_id=seeded["project_id"],
+                run_id=seeded["run_id"],
+            ),
+        )
+        observations = list(
+            db.execute(
+                select(Observation).where(Observation.run_id == seeded["run_id"])
+            )
+            .scalars()
+            .all()
+        )
+        brand_rows = list(
+            db.execute(
+                select(ObservationBrand).where(
+                    ObservationBrand.observation_id == observations[0].id
+                )
+            )
+            .scalars()
+            .all()
+        )
+        citations = list(
+            db.execute(
+                select(ObservationCitation).where(
+                    ObservationCitation.observation_id == observations[0].id
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    assert scope.eligible.run_ids == (seeded["run_id"],)
+    assert len(observations) == 1
+    assert sorted(row.rank_no for row in brand_rows) == [1, 2]
+    assert {row.rank_source for row in brand_rows} == {"molizhishu"}
+    assert {row.normalized_domain for row in citations} == {
+        "example.com",
+        "news.example.com",
     }
 
 
 @pytest.fixture
-def molizhishu_analyzed_run(client, session_factory, monkeypatch):
-    llm = patch_fake_llm_for_analyze(monkeypatch)
+def molizhishu_analyzed_run(client, session_factory):
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
-    response = client.post(f"/api/geo-monitoring/runs/{seeded['run_id']}/analyze")
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["queued"] is True
-    assert data["analysis_status"] == "pending"
-    assert data["run_analysis_status"] == "completed"
     return seeded
 
 
@@ -301,8 +475,8 @@ def _dashboard_platform_keys(data: dict[str, Any]) -> set[str]:
     return set(platform.keys())
 
 
-def test_molizhishu_run_triggers_analysis_and_persists_platform_analysis(
-    client, molizhishu_analyzed_run, session_factory
+def test_molizhishu_canonical_analysis_exposes_platform_metrics(
+    client, molizhishu_analyzed_run
 ):
     run_id = molizhishu_analyzed_run["run_id"]
     response = client.get(f"/api/geo-monitoring/runs/{run_id}/analysis")
@@ -313,30 +487,13 @@ def test_molizhishu_run_triggers_analysis_and_persists_platform_analysis(
     assert platform["valid_answer_count"] == 1
     assert platform["brand_mention_rate"] is not None
     assert platform["brand_top1_mention_rate"] == "1.0000"
-
-    with session_factory() as db:
-        row = db.execute(
-            select(PlatformAnalysis).where(
-                PlatformAnalysis.run_id == run_id,
-                PlatformAnalysis.platform_code == _MOLIZHISHU_PLATFORM_CODE,
-            )
-        ).scalar_one()
-        assert row.status == "completed"
+    assert body["data"]["run_id"] == run_id
 
 
 def test_molizhishu_source_analysis_counts_domains_and_types(
-    client, molizhishu_analyzed_run, session_factory
+    client, molizhishu_analyzed_run
 ):
     project_id = molizhishu_analyzed_run["project_id"]
-    run_id = molizhishu_analyzed_run["run_id"]
-
-    with session_factory() as db:
-        source_stats = list(
-            db.execute(select(SourceStat).where(SourceStat.run_id == run_id))
-            .scalars()
-            .all()
-        )
-        assert source_stats
 
     response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/source-analysis"
@@ -427,20 +584,11 @@ def test_molizhishu_report_renders_without_token_leak(
 
 
 def test_molizhishu_and_official_run_report_field_structure_match(
-    client, session_factory, monkeypatch
+    client, session_factory
 ):
-    llm = patch_fake_llm_for_analyze(monkeypatch)
-
     with session_factory() as db:
-        official = _seed_run(db, platforms=("qwen",))
+        official = _seed_official_run(db)
         molizhishu = _seed_molizhishu_run(db)
-
-    for run_id in (official["run_id"], molizhishu["run_id"]):
-        response = client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
-        data = response.json()["data"]
-        assert data["queued"] is True
-        assert data["analysis_status"] == "pending"
-        assert data["run_analysis_status"] == "completed"
 
     official_analysis = client.get(
         f"/api/geo-monitoring/runs/{official['run_id']}/analysis"

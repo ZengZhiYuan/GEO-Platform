@@ -402,6 +402,11 @@ def test_provider_brand_rankings_isolated_by_tenant(
         PromptSet,
         QueryTask,
     )
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+    )
 
     with session_factory() as db:
         project = MonitorProject(
@@ -440,16 +445,25 @@ def test_provider_brand_rankings_isolated_by_tenant(
                     enabled=True,
                 )
             )
+        now = datetime.now(timezone.utc)
+        # Cutover 后排名榜读 eligible Observation 事实；seed 需满足就绪条件
         run = MonitorRun(
             run_no="RUN-TENANT-A",
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
+            brand_scope_version="bs-v1",
             collection_source="molizhishu",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
             platform_codes=["molizhishu_doubao_web"],
             status="completed",
             collection_status="completed",
             analysis_status="completed",
+            completed_at=now,
+            finished_at=now,
             total_tasks=1,
             expected_query_count=1,
             succeeded_tasks=1,
@@ -458,7 +472,6 @@ def test_provider_brand_rankings_isolated_by_tenant(
         )
         db.add(run)
         db.flush()
-        now = datetime.now(timezone.utc)
         task = QueryTask(
             run_id=run.id,
             prompt_id=prompt.id,

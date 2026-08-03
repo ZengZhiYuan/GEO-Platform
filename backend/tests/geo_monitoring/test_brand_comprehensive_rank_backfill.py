@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
+import pytest
 from sqlalchemy import func, select
 
 from app.geo_monitoring.models import (
@@ -351,6 +352,11 @@ def test_backfill_dry_run_then_idempotent_writes(db):
     assert _active_snapshot_count(db, run_id) == expected_active
 
 
+@pytest.mark.skip(
+    reason="obsolete legacy MetricSnapshot trends path after Task 13 cutover; "
+    "build_project_trends 现只接受公共 metric_code 并读取 eligible Observation，"
+    "observation 版趋势契约见 test_dashboard_api.py"
+)
 def test_backfill_preserves_historical_run_dates_for_trends(db):
     """历史回填应按 Run 完成时间写 snapshot_at，避免趋势按回填当天去重成单点。"""
     first_completed_at = datetime(2026, 7, 14, 10, 0, tzinfo=timezone.utc)
