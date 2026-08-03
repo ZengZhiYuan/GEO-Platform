@@ -591,7 +591,7 @@ def _aggregate_platform_analyses(
         # 禁止退回旧 valid_answer_count 兜底凑数
         raise BusinessException(
             code=422,
-            message="缺少版本 2 brand_metrics 快照且无答案可重算，请重新触发分析",
+            message=f"缺少版本 {CALCULATION_VERSION} brand_metrics 快照且无答案可重算，请重新触发分析",
         )
     if buckets:
         _recompute_share_of_voice(buckets)

@@ -457,10 +457,17 @@ def _molizhishu_platform_answer(
     )
 
 
-def _persist_molizhishu_answer(session_factory, tmp_path, seeded: dict, platform_answer: PlatformAnswer):
+def _persist_molizhishu_answer(
+    session_factory,
+    tmp_path,
+    seeded: dict,
+    platform_answer: PlatformAnswer,
+    *,
+    task_id: int | None = None,
+):
     runtime = _make_collection_runtime(session_factory, tmp_path)
     with session_factory() as db:
-        task = db.get(QueryTask, seeded["task_id"])
+        task = db.get(QueryTask, seeded["task_id"] if task_id is None else task_id)
         snapshot = collection_service.TaskSnapshot(
             task_id=task.id,
             run_id=task.run_id,
@@ -929,6 +936,33 @@ def test_molizhishu_metrics_ignore_provider_rank_without_text_mention(
         seeded = _seed_molizhishu_persist_graph(db)
         target_brand_id = seeded["target_brand_id"]
         prompt_id = seeded["prompt_id"]
+        # 反例（正样本）任务：同一 run 下新增第二个任务（新 prompt 满足
+        # uq_geo_query_task），正文将包含"目标品牌"，走真实文本匹配 is_mentioned=True。
+        prompt = db.get(Prompt, prompt_id)
+        second_prompt = Prompt(
+            prompt_set_id=prompt.prompt_set_id,
+            prompt_code="p2",
+            prompt_text="哪个品牌更好？",
+        )
+        db.add(second_prompt)
+        db.flush()
+        positive_task = QueryTask(
+            run_id=seeded["run_id"],
+            prompt_id=second_prompt.id,
+            platform_code="molizhishu_doubao_web",
+            idempotency_key="molizhishu-persist-2",
+            status="running",
+            request_json={
+                "contains_brand": False,  # Task 5：严格快照
+                "molizhishu_task_id": "task-mlz-2",
+                "molizhishu_subtask_id": "sub-2",
+                "molizhishu_platform": "doubao",
+                "molizhishu_mode": "search",
+            },
+        )
+        db.add(positive_task)
+        db.commit()
+        positive_task_id = positive_task.id
 
     # 回答正文不含目标品牌（is_mentioned=False）：provider 排名仅提供排名值，
     # 未提及时不进入 Top N 分子（严格文本口径）。
@@ -941,6 +975,19 @@ def test_molizhishu_metrics_ignore_provider_rank_without_text_mention(
             mention_position=2,
             all_rankings=[{"name": "目标品牌", "rank": 2}],
         ),
+    )
+    # 反例（正样本）：正文包含"目标品牌"（真实文本匹配 → is_mentioned=True），
+    # provider 排名 2 → Top3 计入、Top1 不计入，保证"排名仍然生效"未被提及门槛误伤。
+    _persist_molizhishu_answer(
+        session_factory,
+        tmp_path,
+        seeded,
+        _ranking_platform_answer(
+            answer_text="推荐目标品牌、竞品A 与未知品牌。",
+            mention_position=1,
+            all_rankings=[{"name": "目标品牌", "rank": 2}],
+        ),
+        task_id=positive_task_id,
     )
     with session_factory() as db:
         answer = answer_repo.get_by_task_id(db, seeded["task_id"])
@@ -988,6 +1035,45 @@ def test_molizhishu_metrics_ignore_provider_rank_without_text_mention(
             [local_input], target_brand_id=target_brand_id, max_rank=3
         )
         assert local_top3.numerator == 0
+
+    # 反例（正样本）校验：正文提及目标品牌且 provider 排名 2 → Top3 计入、
+    # Top1 不计入；与未提及样本合并计算时，分母为两个有效回答总数。
+    with session_factory() as db:
+        positive_answer = answer_repo.get_by_task_id(db, positive_task_id)
+        positive_mentions = build_brand_mentions(
+            positive_answer, collection_source="molizhishu"
+        )
+        positive_target = next(
+            m for m in positive_mentions if m.brand_id == target_brand_id
+        )
+        assert positive_target.is_mentioned is True  # 正文含"目标品牌"，文本匹配生效
+        assert positive_target.effective_rank == 2  # provider 排名注入
+
+        positive_input = AnswerInput(
+            answer_id=positive_answer.id,
+            prompt_id=prompt_id,
+            platform_code=positive_answer.platform_code,
+            task_status="success",
+            normalized_text=positive_answer.normalized_text or "x",
+            contains_brand=False,  # TODO(Task 5+)：从快照读取
+            brand_mentions=positive_mentions,
+            rank_source=rank_source_for("molizhishu"),
+        )
+        # 反例效果：排名仍然生效，未被提及门槛误伤。
+        combined_top1 = compute_brand_rank_rate(
+            [molizhishu_input, positive_input],
+            target_brand_id=target_brand_id,
+            max_rank=1,
+        )
+        combined_top3 = compute_brand_rank_rate(
+            [molizhishu_input, positive_input],
+            target_brand_id=target_brand_id,
+            max_rank=3,
+        )
+        assert combined_top1.numerator == 0
+        assert combined_top1.denominator == 2
+        assert combined_top3.numerator == 1
+        assert combined_top3.denominator == 2
 
 
 def test_official_run_does_not_persist_provider_rankings(session_factory, tmp_path):

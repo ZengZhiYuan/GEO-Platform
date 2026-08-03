@@ -25,7 +25,8 @@ from app.geo_monitoring.analysis.dto import AnswerInput
 from app.geo_monitoring.analysis.metrics import filter_valid_answers
 
 # 指标计算口径版本号：当样本池/算法发生破坏性变更时递增，便于结果缓存失效
-# 与跨周期对比。Task 3 起从 1 升到 2（引入 contains_brand 快照分池）。
+# 与跨周期对比。Task 3 起从 1 升到 2（引入 contains_brand 快照分池）；
+# 3 = 排名类指标要求品牌被提及（严格文本口径）。
 CALCULATION_VERSION = 3
 
 # 品牌指标样本池标识：表示“自然样本池”（contains_brand is False）。

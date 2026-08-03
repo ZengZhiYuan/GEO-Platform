@@ -4601,7 +4601,7 @@ def _modern_summary_metrics(
     top3 = mentions if top3 is None else top3
     top10 = mentions if top10 is None else top10
     return {
-        "calculation_version": 2,
+        "calculation_version": 3,
         "metric_scope": "organic_brand",
         "valid_answer_count": valid,
         "brand_metric_answer_count": valid,
