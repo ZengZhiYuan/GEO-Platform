@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, Path, Query
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
@@ -12,6 +14,10 @@ from app.core.database import get_db
 from app.core.exceptions import BusinessException
 from app.core.response import paginate, success
 from app.geo_monitoring.reports.html_renderer import render_structured_html
+from app.geo_monitoring.reports.periodic_service import (
+    PeriodicReportTriggerRequest as PeriodicReportServiceRequest,
+    trigger_periodic_report_for_project,
+)
 from app.geo_monitoring.reports.renderer import build_report_context
 from app.geo_monitoring.reports.storage import (
     GeoReport,
@@ -19,12 +25,14 @@ from app.geo_monitoring.reports.storage import (
     create_run_reports,
     delete_report,
     get_report,
+    list_project_reports,
     list_run_reports,
     read_report_bytes,
 )
 from app.geo_monitoring.reports.template_builder import build_structured_report
 from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.services.runs import get_run
+from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
 from app.worker.actors.report import generate_report_task
 
 router = APIRouter()
@@ -40,12 +48,23 @@ class ReportCreateRequest(BaseModel):
     formats: list[str] = Field(default_factory=lambda: ["md", "html"])
 
 
+class PeriodicReportCreateRequest(BaseModel):
+    report_type: str
+    period_start: datetime
+    period_end: datetime
+    enqueue: bool = True
+
+
 # 将报告 ORM 行序列化为 API 响应字段
 def _report_payload(report: GeoReport) -> dict:
     return {
         "id": report.id,
         "project_id": report.project_id,
         "run_id": report.run_id,
+        "report_type": report.report_type,
+        "period_start": report.period_start.isoformat() if report.period_start else None,
+        "period_end": report.period_end.isoformat() if report.period_end else None,
+        "oss_id": report.oss_id,
         "status": report.status,
         "format": report.format,
         "file_name": report.file_name,
@@ -145,6 +164,68 @@ def list_reports_for_run(
     db: Session = Depends(get_db),
 ) -> dict:
     items, total = list_run_reports(db, run_id, page=page, page_size=page_size)
+    data = [_report_payload(item) for item in items]
+    return paginate(data, total=total, page=page, page_size=page_size)
+
+
+@router.post(
+    "/projects/{project_id}/reports/periodic",
+    summary="手动触发项目周期报告生成",
+)
+def create_periodic_report_for_project(
+    payload: PeriodicReportCreateRequest,
+    project_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+) -> dict:
+    ensure_project_tenant_access(db, project_id)
+    result = trigger_periodic_report_for_project(
+        db,
+        project_id,
+        PeriodicReportServiceRequest(
+            report_type=payload.report_type,
+            period_start=payload.period_start,
+            period_end=payload.period_end,
+            enqueue=payload.enqueue,
+        ),
+        dispatch_report=generate_report_task.send,
+    )
+    return success(
+        {
+            "project_id": project_id,
+            "action": result.action,
+            "enqueue_failed": result.enqueue_failed,
+            "error_message": result.error_message,
+            "report": _report_payload(result.report) if result.report is not None else None,
+        }
+    )
+
+
+@router.get("/projects/{project_id}/reports", summary="分页查询项目报告中心")
+# 项目级报告中心：支持 report_type/status/周期相交/报告名称模糊筛选与租户隔离。
+# status 默认 completed，避免报告中心混入 pending/generating/failed。
+def list_reports_for_project(
+    project_id: int = Path(..., ge=1),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    report_type: str | None = Query(None),
+    status: str = Query("completed", description="报告状态；默认 completed"),
+    start_at: datetime | None = Query(None),
+    end_at: datetime | None = Query(None),
+    keyword: str | None = Query(None, max_length=200, description="按报告名称 file_name 模糊搜索"),
+    db: Session = Depends(get_db),
+) -> dict:
+    ensure_project_tenant_access(db, project_id)
+    items, total = list_project_reports(
+        db,
+        project_id,
+        page=page,
+        page_size=page_size,
+        report_type=report_type,
+        status=status,
+        start_at=start_at,
+        end_at=end_at,
+        keyword=keyword,
+    )
     data = [_report_payload(item) for item in items]
     return paginate(data, total=total, page=page, page_size=page_size)
 

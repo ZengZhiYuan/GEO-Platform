@@ -109,24 +109,9 @@ pipeline {
             description: '是否运行后端监测域回归测试；临时默认关闭。'
         )
         booleanParam(
-            name: 'RESTART_WORKER_COLLECTION',
-            defaultValue: false,
-            description: '部署时是否重启采集 Worker（worker-collection）；默认不重启。'
-        )
-        booleanParam(
-            name: 'RESTART_WORKER_ANALYSIS',
-            defaultValue: false,
-            description: '部署时是否重启分析 Worker（worker-analysis）；默认不重启。'
-        )
-        booleanParam(
-            name: 'RESTART_WORKER_REPORT',
-            defaultValue: false,
-            description: '部署时是否重启报告 Worker（worker-report）；默认不重启。'
-        )
-        booleanParam(
-            name: 'RESTART_SCHEDULER',
-            defaultValue: false,
-            description: '部署时是否重启 Scheduler（scheduler）；默认不重启。'
+            name: 'RESTART_WORKER_ANALYTICS_CACHE',
+            defaultValue: true,
+            description: '部署时是否重启 analytics cache Worker（worker-analytics-cache）；默认重启。'
         )
     }
 
@@ -259,37 +244,61 @@ docker build \
             }
             steps {
                 script {
-                    def restartServices = []
-                    if (params.RESTART_WORKER_COLLECTION) {
-                        restartServices << 'worker-collection'
-                    }
-                    if (params.RESTART_WORKER_ANALYSIS) {
-                        restartServices << 'worker-analysis'
-                    }
-                    if (params.RESTART_WORKER_REPORT) {
-                        restartServices << 'worker-report'
-                    }
-                    if (params.RESTART_SCHEDULER) {
-                        restartServices << 'scheduler'
+                    def restartServices = [
+                        'worker-collection',
+                        'worker-analysis',
+                        'worker-report',
+                        'scheduler',
+                    ]
+                    if (params.RESTART_WORKER_ANALYTICS_CACHE) {
+                        restartServices << 'worker-analytics-cache'
                     }
                     env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')
-                    if (env.RESTART_BACKGROUND_SERVICES) {
-                        echo "本次将重启后台服务：${env.RESTART_BACKGROUND_SERVICES}"
-                    } else {
-                        echo '本次未选择重启 worker/scheduler 后台服务。'
-                    }
+                    echo "本次将重启后台服务：${env.RESTART_BACKGROUND_SERVICES}"
                 }
                 sh '''set -e
 cd "$DEPLOY_PATH"
+echo "同步部署目录代码：origin/test -> $DEPLOY_PATH"
+git rev-parse --is-inside-work-tree >/dev/null
+git fetch --prune origin test
+git checkout -B test origin/test
+git reset --hard origin/test
 export APP_IMAGE_TAG="$SELECTED_TAG"
 docker compose config --quiet
-if [ -n "$RESTART_BACKGROUND_SERVICES" ]; then
-    docker compose stop $RESTART_BACKGROUND_SERVICES
-fi
+check_no_running_geo_tasks() {
+    docker compose run --rm -T api python - <<'CHECK_RUNNING_GEO_TASKS'
+import os
+import sys
+
+from sqlalchemy import create_engine, text
+
+engine = create_engine(os.environ["DATABASE_URL"])
+checks = [
+    ("采集 QueryTask", "SELECT COUNT(*) FROM geo_query_task WHERE status = 'running'"),
+    ("采集 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE collection_status = 'running' and is_deleted = false"),
+    ("分析 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE analysis_status = 'running' and is_deleted = false"),
+    ("报告 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE report_status = 'running' and is_deleted = false"),
+]
+
+with engine.connect() as connection:
+    running = [(name, connection.execute(text(sql)).scalar_one()) for name, sql in checks]
+
+blocked = [(name, count) for name, count in running if count]
+if blocked:
+    print("ERROR: 检测到正在跑的采集/分析/报告任务，拒绝重启 worker/scheduler。")
+    for name, count in blocked:
+        print(f"- {name}: {count}")
+    print("请等待任务结束后重新触发 Jenkins 构建，或取消后台服务重启选项。")
+    sys.exit(1)
+
+print("未检测到正在跑的采集/分析/报告任务，可以重启后台服务。")
+CHECK_RUNNING_GEO_TASKS
+}
+
+check_no_running_geo_tasks
+docker compose stop $RESTART_BACKGROUND_SERVICES
 docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head
-if [ -n "$RESTART_BACKGROUND_SERVICES" ]; then
-    docker compose up -d --no-build $RESTART_BACKGROUND_SERVICES
-fi
+docker compose up -d --no-build $RESTART_BACKGROUND_SERVICES
 docker compose up -d --no-build api
 docker compose ps
 '''

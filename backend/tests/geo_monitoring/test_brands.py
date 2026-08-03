@@ -76,6 +76,117 @@ def test_brand_recreate_after_delete_reuses_name(client, project_id):
     assert recreated["code"] == 0, recreated
 
 
+def test_competitor_brand_mutation_does_not_refresh_prompt_contains_brand(
+    client, project_id
+):
+    """竞品品牌变更不触发目标 Prompt.contains_brand 刷新。"""
+    target = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/brands",
+        json={"brand_name": "西安千古情", "brand_type": "target"},
+    ).json()["data"]
+    competitor = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/brands",
+        json={"brand_name": "竞品B", "brand_type": "competitor"},
+    ).json()["data"]
+
+    prompt_set = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/prompt-sets",
+        json={"set_name": "监测提示词 v1", "version_no": "v1"},
+    ).json()["data"]
+    prompt = client.post(
+        f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/prompts",
+        json={
+            "prompt_code": "comp_brand",
+            "prompt_text": "杭州千古情值得去吗",
+            "prompt_type": "brand_visibility",
+            "sort_order": 10,
+        },
+    ).json()["data"]
+    assert prompt["contains_brand"] is False
+
+    # 竞品更名含“千古情”也不应让目标分类变为 true
+    client.put(
+        f"/api/geo-monitoring/brands/{competitor['id']}",
+        json={"brand_name": "杭州千古情竞品"},
+    )
+    listed = client.get(
+        f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/prompts"
+    ).json()["data"]
+    refreshed = next(item for item in listed["items"] if item["id"] == prompt["id"])
+    assert refreshed["contains_brand"] is False
+    assert target["brand_type"] == "target"
+
+
+def test_target_brand_delete_refreshes_prompt_contains_brand_to_false(
+    client, project_id
+):
+    """删除目标品牌后，既有 Prompt.contains_brand 变为 false。"""
+    brand = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/brands",
+        json={"brand_name": "杭州千古情", "brand_type": "target"},
+    ).json()["data"]
+    prompt_set = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/prompt-sets",
+        json={"set_name": "监测提示词 v1", "version_no": "v1"},
+    ).json()["data"]
+    prompt = client.post(
+        f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/prompts",
+        json={
+            "prompt_code": "del_target",
+            "prompt_text": "杭州千古情值得去吗",
+            "prompt_type": "brand_visibility",
+            "sort_order": 10,
+        },
+    ).json()["data"]
+    assert prompt["contains_brand"] is True
+
+    assert client.delete(f"/api/geo-monitoring/brands/{brand['id']}").json()["code"] == 0
+    listed = client.get(
+        f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/prompts"
+    ).json()["data"]
+    refreshed = next(item for item in listed["items"] if item["id"] == prompt["id"])
+    assert refreshed["contains_brand"] is False
+
+
+def test_target_brand_description_update_does_not_refresh_prompt_contains_brand(
+    client, project_id, monkeypatch
+):
+    """目标品牌 description / official_domain 变更不应触发 Prompt 刷新。"""
+    brand = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/brands",
+        json={"brand_name": "杭州千古情", "brand_type": "target"},
+    ).json()["data"]
+    refresh_calls: list[int] = []
+
+    def _tracking_refresh(db, *, project_id):  # type: ignore[no-untyped-def]
+        refresh_calls.append(project_id)
+        return 0
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.prompts.refresh_project_prompt_contains_brand",
+        _tracking_refresh,
+    )
+
+    assert (
+        client.put(
+            f"/api/geo-monitoring/brands/{brand['id']}",
+            json={"description": "仅描述变更", "official_domain": "example.org"},
+        ).json()["code"]
+        == 0
+    )
+    assert refresh_calls == []
+
+    # 对照：名称变更仍应刷新
+    assert (
+        client.put(
+            f"/api/geo-monitoring/brands/{brand['id']}",
+            json={"brand_name": "杭州千古情演艺"},
+        ).json()["code"]
+        == 0
+    )
+    assert refresh_calls == [project_id]
+
+
 def test_resurrected_brand_retains_enabled_aliases_for_submit_context(
     client, project_id, db
 ):

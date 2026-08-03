@@ -35,6 +35,7 @@ from app.geo_monitoring.agents.nodes import (  # noqa: E402
     _resolve_run_platform_codes,
     _upsert_run_comprehensive_rank_snapshots,
 )
+from app.geo_monitoring.analysis.scopes import ProviderAnswerScope  # noqa: E402
 from app.geo_monitoring.models import (  # noqa: E402
     Answer,
     AnswerProviderBrandRanking,
@@ -204,6 +205,9 @@ def backfill_brand_comprehensive_ranks(
                 platform_codes=[scope] if scope is not None else None,
                 start_at=None,
                 end_at=None,
+                # 业务综合排名快照同口径：仅自然样本池（Task 9），与 nodes
+                # _upsert_run_comprehensive_rank_snapshots 保持一致。
+                answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
             )
             planned_for_run += sum(
                 1

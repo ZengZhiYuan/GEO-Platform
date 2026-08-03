@@ -887,3 +887,106 @@ def test_get_run_progress_returns_404_when_run_missing(client):
     assert response.status_code == 200
     assert body["code"] == 40400
     assert "不存在" in body["message"]
+
+
+def test_resolve_run_provider_screenshot_explicit_wins_over_project():
+    from types import SimpleNamespace
+
+    from app.geo_monitoring.schemas import RunCreate
+    from app.geo_monitoring.services.runs import _resolve_run_provider_screenshot
+
+    payload = RunCreate(
+        project_id=1,
+        collection_source="molizhishu",
+        platform_codes=["molizhishu_doubao_web"],
+        provider_screenshot=2,
+    )
+    project = SimpleNamespace(provider_screenshot=1)
+    assert _resolve_run_provider_screenshot(payload, project) == 2
+
+
+def test_resolve_run_provider_screenshot_inherits_project_when_omitted():
+    from types import SimpleNamespace
+
+    from app.geo_monitoring.schemas import RunCreate
+    from app.geo_monitoring.services.runs import _resolve_run_provider_screenshot
+
+    payload = RunCreate(
+        project_id=1,
+        collection_source="molizhishu",
+        platform_codes=["molizhishu_doubao_web"],
+    )
+    project = SimpleNamespace(provider_screenshot=1)
+    assert _resolve_run_provider_screenshot(payload, project) == 1
+
+
+def test_resolve_run_provider_screenshot_falls_back_to_global_when_project_unset(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from app.geo_monitoring.schemas import RunCreate
+    from app.geo_monitoring.services.runs import _resolve_run_provider_screenshot
+
+    monkeypatch.setattr("app.core.config.settings.MOLIZHISHU_DEFAULT_SCREENSHOT", 2)
+    payload = RunCreate(
+        project_id=1,
+        collection_source="molizhishu",
+        platform_codes=["molizhishu_doubao_web"],
+    )
+    project = SimpleNamespace(provider_screenshot=None)
+    assert _resolve_run_provider_screenshot(payload, project) == 2
+
+
+def test_create_molizhishu_run_inherits_project_provider_screenshot(
+    molizhishu_client, session_factory, project_id
+):
+    _seed_platforms(session_factory)
+    _active_prompt_setup(molizhishu_client, project_id, prompt_count=1)
+    # 通过 monitor-setup 设置项目级截图策略（activate_prompt_set=False 不触碰已激活问题集）
+    molizhishu_client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={
+            "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+            "selected_platform_codes": ["molizhishu_doubao_web"],
+            "provider_screenshot": 1,
+            "activate_prompt_set": False,
+        },
+    )
+
+    run = molizhishu_client.post(
+        "/api/geo-monitoring/runs",
+        json={
+            "project_id": project_id,
+            "collection_source": "molizhishu",
+            "platform_codes": ["molizhishu_doubao_web"],
+        },
+    ).json()["data"]
+    assert run["provider_screenshot"] == 1
+
+
+def test_create_molizhishu_run_explicit_provider_screenshot_overrides_project(
+    molizhishu_client, session_factory, project_id
+):
+    _seed_platforms(session_factory)
+    _active_prompt_setup(molizhishu_client, project_id, prompt_count=1)
+    molizhishu_client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={
+            "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+            "selected_platform_codes": ["molizhishu_doubao_web"],
+            "provider_screenshot": 1,
+            "activate_prompt_set": False,
+        },
+    )
+
+    run = molizhishu_client.post(
+        "/api/geo-monitoring/runs",
+        json={
+            "project_id": project_id,
+            "collection_source": "molizhishu",
+            "platform_codes": ["molizhishu_doubao_web"],
+            "provider_screenshot": 2,
+        },
+    ).json()["data"]
+    assert run["provider_screenshot"] == 2

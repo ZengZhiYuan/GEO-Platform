@@ -153,6 +153,33 @@ def _pooled_brand_mention_rate(platforms: list[dict[str, Any]]) -> Decimal | Non
     return Decimal(total_num) / Decimal(total_den)
 
 
+def _pooled_brand_metric_counts(platforms: list[dict[str, Any]]) -> dict[str, int]:
+    """跨平台池化样本池计数：自然样本数 + 排除品牌导向数 + 平台有效回答数。
+
+    Task 10：三个计数均从各平台 ``summary_json.metrics`` 读取并求和，
+    禁止使用 ``run.valid_answer_count``（Run 总任务数）推导。
+    返回字典键：
+    - ``brand_metric_answer_count``：自然样本池大小合计
+    - ``excluded_brand_answer_count``：被排除（品牌导向）回答数合计
+    - ``valid_answer_count``：平台层全量有效回答合计（仅供调试对照）
+    """
+    totals = {
+        "brand_metric_answer_count": 0,
+        "excluded_brand_answer_count": 0,
+        "valid_answer_count": 0,
+    }
+    for platform in platforms:
+        metrics = _platform_metrics(platform)
+        totals["brand_metric_answer_count"] += int(
+            metrics.get("brand_metric_answer_count") or 0
+        )
+        totals["excluded_brand_answer_count"] += int(
+            metrics.get("excluded_brand_answer_count") or 0
+        )
+        totals["valid_answer_count"] += int(metrics.get("valid_answer_count") or 0)
+    return totals
+
+
 
 # ---- 扩展指标提取 -----------------------------------------------------------
 
@@ -579,7 +606,9 @@ def _collect_platform_gap_cards(platforms: list[dict[str, Any]]) -> list[dict[st
 
 
 def _build_intro(context: dict[str, Any], *, prompt_count: int, platform_count: int,
-                 conversation_count: int, generated_at: str) -> ReportSection:
+                 conversation_count: int, generated_at: str,
+                 brand_metric_answer_count: int = 0,
+                 excluded_brand_answer_count: int = 0) -> ReportSection:
     project = context.get("project") or {}
     run = context.get("run") or {}
     return ReportSection(
@@ -597,6 +626,10 @@ def _build_intro(context: dict[str, Any], *, prompt_count: int, platform_count: 
             "prompt_count": prompt_count,
             "platform_count": platform_count,
             "conversation_count": conversation_count,
+            # Task 10：样本池说明——自然品牌样本数 + 排除品牌导向回答数。
+            # 与 conversation_count 一起展示给用户，让用户了解池化口径。
+            "brand_metric_answer_count": brand_metric_answer_count,
+            "excluded_brand_answer_count": excluded_brand_answer_count,
             "report_generated_at": generated_at,
         },
     )
@@ -948,6 +981,9 @@ def build_structured_report(context: dict[str, Any]) -> ReportDocument:
     platform_count = _platform_count(context)
     conversation_count = _conversation_count(context)
     generated_at = _format_generated_at((context.get("run") or {}).get("completed_at"))
+    # Task 10：从各平台 summary_json.metrics 池化样本池计数，注入到简介。
+    # 项目级自然样本数和排除数通过平台求和，禁止使用 Run 总任务数推导。
+    pooled_counts = _pooled_brand_metric_counts(platforms)
 
     candidate_sections: list[ReportSection | None] = [
         _build_intro(
@@ -956,6 +992,8 @@ def build_structured_report(context: dict[str, Any]) -> ReportDocument:
             platform_count=platform_count,
             conversation_count=conversation_count,
             generated_at=generated_at,
+            brand_metric_answer_count=pooled_counts["brand_metric_answer_count"],
+            excluded_brand_answer_count=pooled_counts["excluded_brand_answer_count"],
         ),
         _build_overall_kpis(context),
         _build_overall_diagnosis(context),

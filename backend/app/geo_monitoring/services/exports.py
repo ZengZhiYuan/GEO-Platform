@@ -19,7 +19,25 @@ XLSX_MEDIA_TYPE = (
 )
 
 # 文本列左对齐；其余数值/比率列右对齐
-_LEFT_ALIGN_HEADERS = frozenset({"问题文本", "问题类型", "对话时间", "域名", "站点名", "信源类型"})
+_LEFT_ALIGN_HEADERS = frozenset(
+    {
+        "问题文本",
+        "问题类型",
+        "对话时间",
+        "是否包含品牌",
+        "AI平台",
+        "端点",
+        "意图",
+        "核心词",
+        "问题内容",
+        "监测时间",
+        "是否提及品牌",
+        "情绪倾向",
+        "域名",
+        "站点名",
+        "信源类型",
+    }
+)
 
 
 def format_export_rate_percent(value: Any) -> str:
@@ -107,7 +125,7 @@ def rows_to_xlsx_bytes(
         for row in materialised:
             if col_idx - 1 < len(row):
                 max_len = max(max_len, len(str(row[col_idx - 1] or "")))
-        if header in {"问题文本", "域名", "站点名"}:
+        if header in {"问题文本", "问题内容", "域名", "站点名"}:
             width = min(max(max_len + 2, 28), 56)
         else:
             width = min(max(max_len + 2, 10), 18)

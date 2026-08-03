@@ -203,3 +203,113 @@ def test_template_builder_does_not_invent_brand_metrics():
     # 即便其它模块存在，也不得出现伪造的 brand_metrics 数据
     for section in document.sections:
         assert "brand_metrics" not in section.data or section.data["brand_metrics"] == []
+
+
+# ---- Task 10：报告简介样本池说明 + 空模块语义 -------------------------------
+
+
+def _ctx_with_brand_metric_counts(
+    *,
+    brand_metric_count: int = 3,
+    excluded_brand_count: int = 1,
+    valid_count: int = 4,
+) -> dict:
+    """构造带 brand_metric_answer_count / excluded_brand_answer_count 计数的上下文。
+
+    计数来源于各平台 summary_json["metrics"]，由 renderer 池化求和注入到 intro。
+    同时同步更新 run.valid_answer_count（conversation_count 来源），保证口径一致。
+    """
+    ctx = _minimal_context(with_sources=True, with_prompts=True)
+    metrics = ctx["platforms"][0]["summary_json"]["metrics"]
+    metrics["brand_metric_answer_count"] = brand_metric_count
+    metrics["excluded_brand_answer_count"] = excluded_brand_count
+    metrics["valid_answer_count"] = valid_count
+    # run.valid_answer_count 是 conversation_count 的来源（Run 级全量有效回答数），
+    # 与 metrics.valid_answer_count 保持一致以反映同一份回答池
+    ctx["run"]["valid_answer_count"] = valid_count
+    return ctx
+
+
+def test_intro_includes_total_valid_organic_and_excluded_counts():
+    """简介应同时展示：全部有效回答数 + 自然品牌样本数 + 排除品牌导向回答数。
+
+    自然样本数和排除数均来自 summary_json["metrics"]，禁止用 Run 总任务数推导。
+    """
+    ctx = _ctx_with_brand_metric_counts(
+        brand_metric_count=3, excluded_brand_count=1, valid_count=4
+    )
+
+    document = build_structured_report(ctx)
+    intro = document.get_section("intro")
+
+    assert intro is not None
+    data = intro.data
+    # 全部有效回答数（conversation_count，源自 run.valid_answer_count）
+    assert data["conversation_count"] == 4
+    # 新增：自然品牌指标样本数（来自 summary_json["metrics"] 池化）
+    assert data["brand_metric_answer_count"] == 3
+    # 新增：排除品牌导向回答数（来自 summary_json["metrics"] 池化）
+    assert data["excluded_brand_answer_count"] == 1
+
+
+def test_intro_pools_brand_metric_counts_across_platforms():
+    """项目级自然样本数和排除数通过平台求和，禁止使用 Run 总任务数推导。"""
+    ctx = _minimal_context(with_sources=True, with_prompts=True)
+    # 复制第二个平台，使计数需要跨平台池化
+    second_platform = {
+        **ctx["platforms"][0],
+        "platform_code": "deepseek",
+        "summary_json": {"metrics": {
+            "brand_metric_answer_count": 5,
+            "excluded_brand_answer_count": 2,
+            "valid_answer_count": 7,
+        }},
+    }
+    ctx["platforms"][0]["summary_json"]["metrics"]["brand_metric_answer_count"] = 3
+    ctx["platforms"][0]["summary_json"]["metrics"]["excluded_brand_answer_count"] = 1
+    ctx["platforms"][0]["summary_json"]["metrics"]["valid_answer_count"] = 4
+    ctx["platforms"].append(second_platform)
+
+    document = build_structured_report(ctx)
+    intro = document.get_section("intro")
+
+    # 池化结果：3 + 5 = 8 自然样本；1 + 2 = 3 排除；4 + 7 = 11 全量
+    assert intro.data["brand_metric_answer_count"] == 8
+    assert intro.data["excluded_brand_answer_count"] == 3
+
+
+def test_all_null_organic_metrics_omits_brand_modules():
+    """全部自然品牌指标为 null 时：品牌榜 + 热力图 + 表现场景全部缺失。
+
+    已存在的 _build_brand_ranking / _build_prompt_platform_heatmap /
+    _build_prompt_scene_extremes 都应在数据缺失时返回 None。
+    """
+    ctx = _minimal_context(with_sources=True, with_prompts=False)
+    # 无 brand_metrics，无 prompt_scene_cards
+    document = build_structured_report(ctx)
+    codes = set(document.section_codes())
+
+    assert "brand_ranking" not in codes
+    assert "prompt_platform_heatmap" not in codes
+    assert "prompt_scene_extremes" not in codes
+
+
+def test_modules_still_render_when_all_brand_metrics_null():
+    """全部品牌指标为 null 时：引用 / 来源 / 情感 / 优化建议模块仍可生成。"""
+    ctx = _minimal_context(with_sources=True, with_prompts=False)
+    # 注入情感率，验证情感模块仍渲染
+    ctx["platforms"][0]["summary_json"]["metrics"] = {
+        "positive_rate": {"numerator": 2, "denominator": 5},
+        "neutral_rate": {"numerator": 2, "denominator": 5},
+        "negative_rate": {"numerator": 1, "denominator": 5},
+    }
+    document = build_structured_report(ctx)
+    codes = set(document.section_codes())
+
+    # 引用/来源/情感/优化建议仍存在
+    assert "source_overview" in codes
+    assert "sentiment_analysis" in codes
+    assert "recommendations" in codes
+    # 但品牌类模块仍缺失
+    assert "brand_ranking" not in codes
+    assert "prompt_platform_heatmap" not in codes

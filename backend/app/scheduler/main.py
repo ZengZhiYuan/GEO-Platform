@@ -47,6 +47,9 @@ def create_scheduler(session_factory: sessionmaker | None = None) -> BlockingSch
         coalesce=True,
     )
     sync_job()  # 启动时立即同步一次
+
+    # 注册四个固定系统周期报告 Cron（周/月/季/年），不写入 geo_monitor_schedule
+    scheduler_jobs.register_periodic_report_jobs(scheduler)
     return scheduler
 
 

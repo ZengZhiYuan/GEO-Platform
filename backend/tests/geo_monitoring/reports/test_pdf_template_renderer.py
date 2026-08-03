@@ -29,6 +29,30 @@ def configure_report_actor(session_factory):
     report_actor.reset_session_factory()
 
 
+class _RecordingOSS:
+    def __init__(self):
+        self.uploaded_content: bytes | None = None
+
+    def upload(self, *, file_name, content, content_type):
+        self.uploaded_content = content
+        return "OSS-REC-PDF"
+
+    def confirm(self, *, biz_id, oss_id):
+        return None
+
+
+@pytest.fixture(autouse=True)
+def configure_oss_factory():
+    from app.geo_monitoring.reports import oss_client
+
+    instance = _RecordingOSS()
+    oss_client.configure_oss_client_factory(lambda: instance)
+    try:
+        yield instance
+    finally:
+        oss_client.reset_oss_client_factory()
+
+
 def _extract_text(pdf_bytes: bytes) -> str:
     reader = PdfReader(io.BytesIO(pdf_bytes))
     pages = [page.extract_text() or "" for page in reader.pages]
@@ -84,9 +108,9 @@ def test_pdf_renderer_omits_empty_sentiment_module():
 
 
 def test_create_and_download_pdf_report_keeps_api_contract(
-    client, analyzed_run, tmp_path, monkeypatch
+    client, analyzed_run, tmp_path, monkeypatch, configure_oss_factory
 ):
-    """接口契约：formats=["pdf"] 不变，worker 完成后下载仍为 application/pdf。"""
+    """接口契约：formats=["pdf"] 不变，OSS-only 上传内容为合法 PDF 且使用新模板。"""
     monkeypatch.setenv("REPORT_STORAGE_DIR", str(tmp_path))
     monkeypatch.setenv("REPORT_PDF_ENGINE", "reportlab")
     from app.core.config import get_settings
@@ -106,12 +130,15 @@ def test_create_and_download_pdf_report_keeps_api_contract(
 
     report_actor.generate_report_task(report["id"])
 
-    download_resp = client.get(f"/api/geo-monitoring/reports/{report['id']}/download")
-    assert download_resp.status_code == 200
-    assert download_resp.headers["content-type"] == "application/pdf"
-    assert download_resp.content.startswith(b"%PDF")
+    # OSS-only：上传内容即渲染产物，校验合法 PDF 与新结构化模板
+    pdf_bytes = configure_oss_factory.uploaded_content
+    assert pdf_bytes is not None
+    assert pdf_bytes.startswith(b"%PDF")
 
-    # 端到端确认新结构化模板被使用
-    text = _extract_text(download_resp.content)
+    text = _extract_text(pdf_bytes)
     assert "报告简介" in text
     assert "优化建议" in text
+
+    # OSS-only 报告下载入口返回业务错误 40922，不返回伪造文件
+    download_resp = client.get(f"/api/geo-monitoring/reports/{report['id']}/download")
+    assert download_resp.json()["code"] == 40922

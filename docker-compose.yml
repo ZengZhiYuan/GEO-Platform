@@ -91,6 +91,17 @@ services:
       --processes ${REPORT_WORKER_PROCESSES:-1}
       --threads ${REPORT_WORKER_THREADS:-1}
 
+  worker-analytics-cache:
+    <<: *backend-common
+    init: true
+    image: geo-platform-backend:${APP_IMAGE_TAG:-local}
+    build: *backend-build
+    command: >
+      dramatiq app.worker.actors.analytics_cache
+      -Q analytics_cache
+      --processes ${ANALYTICS_CACHE_WORKER_PROCESSES:-1}
+      --threads ${ANALYTICS_CACHE_WORKER_THREADS:-1}
+
   scheduler:
     <<: *backend-common
     init: true

@@ -20,6 +20,28 @@ from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
 
 
+def _refresh_prompt_contains_brand_if_needed(
+    db: Session, *, project_id: int, should_refresh: bool
+) -> None:
+    if not should_refresh:
+        return
+    from app.geo_monitoring.services.prompts import (
+        refresh_project_prompt_contains_brand,
+    )
+
+    refresh_project_prompt_contains_brand(db, project_id=project_id)
+
+
+def _brand_is_target(brand: Brand) -> bool:
+    return brand.brand_type == "target"
+
+
+# 仅这些字段变化会影响 Prompt.contains_brand 匹配语义
+_PROMPT_CONTAINS_BRAND_RELEVANT_FIELDS = frozenset(
+    {"brand_name", "brand_type", "status"}
+)
+
+
 # 提交数据库变更，唯一约束冲突时转为业务异常
 def _commit_unique(db: Session, *, code: int, message: str) -> None:
     try:
@@ -132,6 +154,9 @@ def create_brand(db: Session, project_id: int, payload: BrandCreate) -> Brand:
         description=payload.description,
         status=payload.status.value,
     )
+    _refresh_prompt_contains_brand_if_needed(
+        db, project_id=project_id, should_refresh=_brand_is_target(brand)
+    )
     _commit_unique(db, code=40012, message="项目内品牌名称不能重复")
     db.refresh(brand)
     return brand
@@ -140,6 +165,7 @@ def create_brand(db: Session, project_id: int, payload: BrandCreate) -> Brand:
 # 更新品牌字段并校验目标品牌约束
 def update_brand(db: Session, brand_id: int, payload: BrandUpdate) -> Brand:
     brand = get_brand(db, brand_id)
+    old_is_target = _brand_is_target(brand)
     data = payload.model_dump(exclude_unset=True)
     if data.get("brand_type") == "target" or getattr(
         data.get("brand_type"), "value", None
@@ -147,6 +173,15 @@ def update_brand(db: Session, brand_id: int, payload: BrandUpdate) -> Brand:
         _ensure_target_available(db, brand.project_id, exclude_brand_id=brand.id)
     for field, value in data.items():
         setattr(brand, field, value.value if isinstance(value, StrEnum) else value)
+    new_is_target = _brand_is_target(brand)
+    relevant_changed = bool(
+        _PROMPT_CONTAINS_BRAND_RELEVANT_FIELDS.intersection(data)
+    )
+    _refresh_prompt_contains_brand_if_needed(
+        db,
+        project_id=brand.project_id,
+        should_refresh=relevant_changed and (old_is_target or new_is_target),
+    )
     _commit_unique(db, code=40012, message="项目内品牌名称不能重复")
     db.refresh(brand)
     return brand
@@ -161,8 +196,12 @@ def delete_brand(db: Session, brand_id: int) -> None:
             code=40905,
             status_code=409,
         )
+    was_target = _brand_is_target(brand)
     brand.is_deleted = True
     brand.deleted_at = now_store()
+    _refresh_prompt_contains_brand_if_needed(
+        db, project_id=brand.project_id, should_refresh=was_target
+    )
     db.commit()
 
 
@@ -192,7 +231,7 @@ def list_aliases(
 def create_alias(
     db: Session, brand_id: int, payload: BrandAliasCreate
 ) -> BrandAlias:
-    get_brand(db, brand_id)
+    brand = get_brand(db, brand_id)
     if (
         brand_repo.find_duplicate_alias(db, brand_id, payload.alias_name)
         is not None
@@ -206,6 +245,9 @@ def create_alias(
         },
     )
     brand_repo.add_alias(db, alias)
+    _refresh_prompt_contains_brand_if_needed(
+        db, project_id=brand.project_id, should_refresh=_brand_is_target(brand)
+    )
     _commit_unique(db, code=40011, message="品牌内别名不能重复")
     db.refresh(alias)
     return alias
@@ -216,8 +258,12 @@ def update_alias(
     db: Session, alias_id: int, payload: BrandAliasUpdate
 ) -> BrandAlias:
     alias = get_alias(db, alias_id)
+    brand = get_brand(db, alias.brand_id)
     for field, value in payload.model_dump(exclude_unset=True).items():
         setattr(alias, field, value.value if isinstance(value, StrEnum) else value)
+    _refresh_prompt_contains_brand_if_needed(
+        db, project_id=brand.project_id, should_refresh=_brand_is_target(brand)
+    )
     _commit_unique(db, code=40011, message="品牌内别名不能重复")
     db.refresh(alias)
     return alias
@@ -226,6 +272,10 @@ def update_alias(
 # 软删除品牌别名
 def delete_alias(db: Session, alias_id: int) -> None:
     alias = get_alias(db, alias_id)
+    brand = get_brand(db, alias.brand_id)
     alias.is_deleted = True
     alias.deleted_at = now_store()
+    _refresh_prompt_contains_brand_if_needed(
+        db, project_id=brand.project_id, should_refresh=_brand_is_target(brand)
+    )
     db.commit()

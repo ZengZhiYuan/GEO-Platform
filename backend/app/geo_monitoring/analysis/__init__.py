@@ -42,6 +42,20 @@ from app.geo_monitoring.analysis.metrics import (
     is_valid_answer,
     normalize_metric_text,
 )
+from app.geo_monitoring.analysis.public_metrics import (
+    CompetitorMetricCode,
+    PublicMetricCode,
+    to_snapshot_metric_code,
+)
+from app.geo_monitoring.analysis.scopes import (
+    ALL_VALID_METRIC_SCOPE,
+    BRAND_METRIC_SCOPE,
+    CALCULATION_VERSION,
+    ProviderAnswerScope,
+    filter_organic_brand_answers,
+    metric_snapshot_json,
+    read_contains_brand_snapshot,
+)
 from app.geo_monitoring.analysis.sources import (
     compute_source_coverage,
     compute_source_stats,
@@ -50,14 +64,20 @@ from app.geo_monitoring.analysis.sources import (
 )
 
 __all__ = [
+    "ALL_VALID_METRIC_SCOPE",
+    "BRAND_METRIC_SCOPE",
+    "CALCULATION_VERSION",
     "AnswerInput",
     "BrandMentionInput",
     "BrandMetricsRow",
     "BrandProfile",
     "CitationInput",
+    "CompetitorMetricCode",
     "CompetitorRow",
     "PlatformMetricsOutput",
     "PromptCompetitivenessRow",
+    "ProviderAnswerScope",
+    "PublicMetricCode",
     "RateMetric",
     "RecommendationMetric",
     "SourceStatRow",
@@ -83,9 +103,13 @@ __all__ = [
     "compute_target_extended_metrics",
     "compute_top_competitors",
     "detect_rule_recommendation",
+    "filter_organic_brand_answers",
     "filter_valid_answers",
     "is_valid_answer",
     "is_valid_citation",
+    "metric_snapshot_json",
     "normalize_domain",
     "normalize_metric_text",
+    "read_contains_brand_snapshot",
+    "to_snapshot_metric_code",
 ]

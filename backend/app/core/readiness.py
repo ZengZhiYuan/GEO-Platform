@@ -68,16 +68,68 @@ def check_nacos_ready(
     return {"ok": True, "enabled": True, "target": addresses}
 
 
+def check_analytics_cache_ready(
+    *,
+    enabled: bool | None = None,
+    target: dict[str, Any] | None = None,
+    client_factory: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """可选 analytics 缓存探针；失败不改变整体 ready。"""
+    from app.geo_monitoring.services.analytics_cache import (
+        get_analytics_cache,
+        redacted_analytics_cache_target,
+    )
+
+    is_enabled = settings.ANALYTICS_CACHE_ENABLED if enabled is None else enabled
+    redacted = target if target is not None else redacted_analytics_cache_target()
+    if not is_enabled:
+        return {
+            "ok": True,
+            "enabled": False,
+            "optional": True,
+            "target": None,
+        }
+
+    client = None
+    try:
+        if client_factory is not None:
+            client = client_factory()
+        else:
+            client = get_analytics_cache().client
+        client.ping()
+        return {
+            "ok": True,
+            "enabled": True,
+            "optional": True,
+            "target": redacted,
+        }
+    except Exception:  # noqa: BLE001
+        return {
+            "ok": False,
+            "enabled": True,
+            "optional": True,
+            "target": redacted,
+        }
+    finally:
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 # 聚合数据库与 Redis 就绪状态，返回整体 ready / not_ready
 def check_readiness() -> dict[str, Any]:
     from app.core.database import engine
 
     database = check_database_ready(engine=engine)
     redis = check_redis_ready()
+    analytics_cache = check_analytics_cache_ready()
     return {
         "status": "ready" if database["ok"] and redis["ok"] else "not_ready",
         "database": database,
         "redis": redis,
+        "analytics_cache": analytics_cache,
     }
 
 

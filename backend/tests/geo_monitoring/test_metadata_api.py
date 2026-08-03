@@ -206,6 +206,19 @@ def test_resolve_prompt_type_label_maps_code_and_aliases():
     assert resolve_prompt_type_label("category_explore") == "品类探索"
 
 
+def test_expand_prompt_type_compatible_values_for_taxonomy_filter():
+    from app.geo_monitoring.services.metadata import expand_prompt_type_compatible_values
+
+    assert expand_prompt_type_compatible_values(None) is None
+    assert expand_prompt_type_compatible_values("  ") is None
+    values = expand_prompt_type_compatible_values("category_recommendation")
+    assert values is not None
+    assert "recommendation" in values
+    assert "category_recommendation" in values
+    assert expand_prompt_type_compatible_values("recommendation") == values
+    assert expand_prompt_type_compatible_values("not_a_real_intent") == []
+
+
 def test_source_types_returns_display_dictionary_and_storage_mappings(client):
     payload = client.get("/api/geo-monitoring/source-types").json()["data"]
 

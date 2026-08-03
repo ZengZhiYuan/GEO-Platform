@@ -34,7 +34,11 @@ from app.geo_monitoring.services.brands import (
     _resurrect_or_create_brand,
 )
 from app.geo_monitoring.services.prompt_type_inference import infer_prompt_type
-from app.geo_monitoring.services.prompts import activate_prompt_set
+from app.geo_monitoring.services.prompts import (
+    activate_prompt_set,
+    compute_prompt_contains_brand_for_text,
+    load_prompt_contains_brand_match_context,
+)
 from app.geo_monitoring.services.projects import require_active_project
 
 
@@ -154,6 +158,8 @@ def _serialize_ai_questions(db: Session, prompt_set_id: int) -> list[dict]:
                 "core_keyword": core_keyword,
                 "core_keyword_id": prompt.core_keyword_id,
                 "from_library": prompt.prompt_code.startswith("LIB_"),
+                # contains_brand 为服务端只读分类，回写数据库后直接透出
+                "contains_brand": prompt.contains_brand,
             }
         )
     return result
@@ -208,6 +214,7 @@ def get_monitor_setup(db: Session, project_id: int) -> dict:
         "selected_platform_codes": selected_platform_codes,
         "deep_thinking_enabled_by_platform": resolved_deep,
         "search_enabled_by_platform": resolved_search,
+        "provider_screenshot": project.provider_screenshot,
         "draft_prompt_set_id": draft_prompt_set.id if draft_prompt_set else None,
         "active_prompt_set_id": active_prompt_set.id if active_prompt_set else None,
     }
@@ -358,6 +365,11 @@ def _replace_ai_questions(
         prompt.deleted_at = now_store()
     prompt_set.prompt_count = 0
 
+    # 批量生成 Prompt 时只加载一次目标品牌/启用别名，循环内复用共享 matcher。
+    match_target, match_aliases = load_prompt_contains_brand_match_context(
+        db, project_id=project_id
+    )
+
     for index, item in enumerate(payload.ai_questions, start=1):
         prompt_text = item.prompt_text
         prompt_type = item.prompt_type
@@ -396,13 +408,20 @@ def _replace_ai_questions(
         )
         final_type = prompt_type or inferred_type
         prompt_code = item.prompt_code or library_code or f"Q{index:03d}"
+        # contains_brand 收口为后端只读分类：在 {brand_name} 渲染完成后，基于最终
+        # prompt_text 与已加载的目标/别名上下文判定。
+        contains_brand = compute_prompt_contains_brand_for_text(
+            prompt_text.strip(),
+            target=match_target,
+            aliases=match_aliases,
+        )
         prompt = Prompt(
             prompt_set_id=prompt_set.id,
             prompt_code=prompt_code,
             prompt_text=prompt_text.strip(),
             prompt_type=final_type,
             core_keyword_id=keyword.id if keyword else None,
-            contains_brand=target_brand.brand_name in prompt_text,
+            contains_brand=contains_brand,
             sort_order=index * 10,
             content_hash=_content_hash(prompt_text.strip()),
         )
@@ -442,6 +461,7 @@ def persist_monitor_setup(
     project.default_platform_codes = selected_platform_codes
     project.deep_thinking_enabled_by_platform = stored_deep
     project.search_enabled_by_platform = stored_search
+    project.provider_screenshot = payload.provider_screenshot
     if payload.brand.official_domain:
         project.official_domain = payload.brand.official_domain
     return prompt_set

@@ -788,6 +788,7 @@ def _seed_soft_deleted_terminal_run(session_factory) -> int:
                 status="cancelled",
                 is_deleted=True,
                 deleted_at=datetime.now(timezone.utc),
+                request_json={"contains_brand": False},  # Task 5：严格快照
             )
         )
         db.commit()

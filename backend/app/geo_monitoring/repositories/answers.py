@@ -21,6 +21,26 @@ def get_by_id(db: Session, answer_id: int) -> Answer | None:
     ).scalar_one_or_none()
 
 
+# 按 ID 列表批量查询答案，预加载与 get_by_id 相同
+def list_by_ids(db: Session, answer_ids: list[int]) -> list[Answer]:
+    ids = list(answer_ids)
+    if not ids:
+        return []
+    return list(
+        db.execute(
+            select(Answer)
+            .options(
+                selectinload(Answer.citations),
+                selectinload(Answer.brand_results),
+                selectinload(Answer.reasoning),
+            )
+            .where(Answer.id.in_(ids), Answer.is_deleted.is_(False))
+        )
+        .scalars()
+        .all()
+    )
+
+
 # 按查询任务 ID 查询关联答案
 def get_by_task_id(db: Session, task_id: int) -> Answer | None:
     return db.execute(

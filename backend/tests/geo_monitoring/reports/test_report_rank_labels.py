@@ -638,8 +638,12 @@ def test_markdown_brand_ranking_section_renders_target_and_competitor_rows():
     assert "综合排名" in markdown
 
 
-def test_markdown_brand_ranking_empty_state_unchanged():
-    """Fix 5：``brand_ranking_rows`` 为空时仍渲染 ``暂无品牌/竞品综合排名数据。`` 空状态。"""
+def test_markdown_brand_ranking_empty_state_omitted():
+    """Task 10：``brand_ranking_rows`` 为空时 Markdown 整段省略，不输出空壳或占位文本。
+
+    旧契约（Fix 5）保留「暂无品牌/竞品综合排名数据。」占位；Task 10 改为直接省略，
+    与结构化 HTML/PDF 路径（section 缺失即不渲染）一致。
+    """
     from app.geo_monitoring.reports.renderer import render_markdown
     from app.geo_monitoring.reports.template_builder import (
         build_appendix_rows,
@@ -653,6 +657,8 @@ def test_markdown_brand_ranking_empty_state_unchanged():
     ctx["appendix_rows"] = build_appendix_rows(ctx.get("answers") or [])
     ctx["brand_ranking_rows"] = []
     markdown = render_markdown(ctx)
-    assert "暂无品牌/竞品综合排名数据。" in markdown
+    # 章节整体不输出（无表头、无占位「暂无品牌/竞品综合排名数据。」）
+    assert "## 品牌/竞品综合排名" not in markdown
+    assert "暂无品牌/竞品综合排名数据" not in markdown
     # 空状态下不应渲染任何数据行（目标品牌表行不出现）
     assert "目标品牌（目标品牌）" not in markdown

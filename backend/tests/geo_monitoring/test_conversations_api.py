@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import csv
+import io
 from datetime import datetime, timezone
 from typing import Any
 
 import pytest
+from sqlalchemy import select
 
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
 from app.geo_monitoring.models import (
@@ -16,6 +19,7 @@ from app.geo_monitoring.models import (
     AnswerProviderBrandRanking,
     AnswerReasoning,
     Brand,
+    CoreKeyword,
     MonitorProject,
     MonitorRun,
     Prompt,
@@ -24,7 +28,10 @@ from app.geo_monitoring.models import (
 )
 from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
 from tests.geo_monitoring.agents.test_graph import FakeLLMClient
-from app.geo_monitoring.services.metadata import resolve_display_source_type
+from app.geo_monitoring.services.metadata import (
+    resolve_display_source_type,
+    resolve_prompt_type_label,
+)
 
 
 def _seed_multi_prompt_run(
@@ -112,6 +119,7 @@ def _seed_multi_prompt_run(
                 status="success",
                 completed_at=now,
                 finished_at=now,
+                request_json={"contains_brand": False},  # Task 5：严格快照
             )
             db.add(task)
             db.flush()
@@ -174,7 +182,8 @@ def conversation_run(client, session_factory, monkeypatch):
     return seeded
 
 
-def test_conversation_questions_aggregate_by_prompt(client, conversation_run):
+def test_conversation_questions_lists_answer_rows(client, conversation_run):
+    """主表按回答粒度返回，字段对齐原型列。"""
     project_id = conversation_run["project_id"]
     response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/conversation-questions"
@@ -182,36 +191,203 @@ def test_conversation_questions_aggregate_by_prompt(client, conversation_run):
     body = response.json()
     assert body["code"] == 0
     data = body["data"]
-    assert data["run_id"] == conversation_run["run_id"]
-    assert data["total"] == 2
-    assert len(data["items"]) == 2
+    # 不传 run_id 时展示项目全历史，顶层 run_id 为 null；行内仍带回所属 run_id
+    assert data["run_id"] is None
+    # 2 prompts × 2 platforms = 4 条回答
+    assert data["total"] == 4
+    assert len(data["items"]) == 4
 
     prompt_ids = {item["prompt_id"] for item in data["items"]}
     assert prompt_ids == {
         conversation_run["prompt_a_id"],
         conversation_run["prompt_b_id"],
     }
+    assert {item["run_id"] for item in data["items"]} == {conversation_run["run_id"]}
+    assert {item["answer_id"] for item in data["items"]} == set(
+        conversation_run["answer_ids"].values()
+    )
 
     row = next(
         item
         for item in data["items"]
         if item["prompt_id"] == conversation_run["prompt_a_id"]
+        and item["platform_code"] == "qwen"
     )
     assert row["prompt_text"] == "哪个文旅品牌更值得推荐？"
-    assert row["valid_answer_count"] == 2
-    assert row["mention_count"] == 2
-    assert row["visibility_rate"] == "1.0000"
-    assert row["top10_rate"] is not None
-    assert row["share_of_voice"] is not None
-    assert row["brand_mention_total_count"] == row["mention_count"]
-    assert len(row["platform_metrics"]) == 2
-    assert "conversation_at" in row
-    assert row["conversation_at"] is not None
+    assert row["platform_code"] == "qwen"
+    assert row["platform_name"]
+    assert row["endpoint_type"] in ("web", "app")
+    assert row["endpoint_type_label"] in ("网页", "手机")
+    assert "prompt_type" in row
+    assert "prompt_type_label" in row
+    assert "core_keyword" in row
+    assert "collected_at" in row
+    assert row["collected_at"] is not None
+    assert row["is_brand_mentioned"] is True
+    assert row["sentiment"] == "positive"
+    # 旧聚合字段不再出现
+    assert "valid_answer_count" not in row
+    assert "platform_metrics" not in row
+    assert "visibility_rate" not in row
 
 
-def test_conversation_questions_conversation_at_is_latest_collected_at(
+def test_conversation_questions_excludes_invalid_answer_rows(client, session_factory):
+    """主表不展示失败任务或空正文回答。"""
+    with session_factory() as db:
+        seeded = _seed_valid_answer_boundary_run(db)
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/conversation-questions",
+        params={"run_id": seeded["run_id"]},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["total"] == 1
+    assert len(data["items"]) == 1
+    assert data["items"][0]["platform_code"] == "qwen"
+    assert data["items"][0]["is_brand_mentioned"] is True
+
+
+def test_conversation_questions_unmentioned_sentiment_is_null(
     client, session_factory, monkeypatch
 ):
+    """未提及目标品牌时 is_brand_mentioned=false 且 sentiment=null。"""
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        project = MonitorProject(project_name="未提及情绪", status="active")
+        db.add(project)
+        db.flush()
+        db.add(
+            Brand(
+                project_id=project.id,
+                brand_name="目标品牌",
+                brand_type="target",
+                status="active",
+            )
+        )
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="未提及集",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="no-mention",
+            prompt_text="周末去哪里玩？",
+            prompt_type="category_recommendation",
+        )
+        db.add(prompt)
+        db.flush()
+        db.add(
+            AIPlatform(
+                platform_code="qwen",
+                platform_name="通义千问",
+                model_name="qwen-model",
+                enabled=True,
+                extra_config={"base_platform": "qwen", "endpoint_type": "web"},
+            )
+        )
+        run = MonitorRun(
+            run_no="RUN-NO-MENTION",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="pending",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run)
+        db.flush()
+        now = datetime.now(timezone.utc)
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="qwen",
+            idempotency_key=f"no-mention-{run.id}",
+            status="success",
+            completed_at=now,
+            finished_at=now,
+            request_json={"contains_brand": False},
+        )
+        db.add(task)
+        db.flush()
+        answer = Answer(
+            task_id=task.id,
+            platform_code="qwen",
+            prompt_id=prompt.id,
+            raw_text="可以去公园散步。",
+            normalized_text="可以去公园散步。",
+            model_name="qwen-model",
+            collected_at=now,
+        )
+        db.add(answer)
+        db.flush()
+        db.add(
+            AnswerBrandResult(
+                answer_id=answer.id,
+                brand_id=db.execute(
+                    select(Brand.id).where(
+                        Brand.project_id == project.id,
+                        Brand.brand_type == "target",
+                    )
+                ).scalar_one(),
+                is_mentioned=False,
+                mention_count=0,
+                first_position=None,
+                sentiment="positive",
+            )
+        )
+        db.commit()
+        project_id = project.id
+        run_id = run.id
+
+    response = client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+    assert response.json()["code"] == 0
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions",
+        params={"run_id": run_id},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    row = body["data"]["items"][0]
+    assert row["is_brand_mentioned"] is False
+    assert row["sentiment"] is None
+    assert row["endpoint_type"] == "web"
+    assert row["endpoint_type_label"] == "网页"
+    assert row["platform_name"] == "通义千问"
+
+
+def test_conversation_questions_includes_core_keyword(client, session_factory):
+    """主表带回核心词字段。"""
+    with session_factory() as db:
+        seeded = _seed_taxonomy_conversation_run(db)
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/conversation-questions",
+        params={"prompt_ids": [seeded["prompt_rec_id"]]},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    assert body["data"]["total"] >= 1
+    row = body["data"]["items"][0]
+    assert row["core_keyword_id"] == seeded["kw_a_id"]
+    assert row["core_keyword"] == "杭州景点"
+    assert row["prompt_type_label"]
+
+
+def test_conversation_questions_sorted_by_collected_at_desc(
+    client, session_factory, monkeypatch
+):
+    """主表按监测时间倒序，最新回答排在前面。"""
     patch_fake_llm_for_analyze(monkeypatch)
 
     with session_factory() as db:
@@ -282,6 +458,7 @@ def test_conversation_questions_conversation_at_is_latest_collected_at(
                 status="success",
                 completed_at=collected_at,
                 finished_at=collected_at,
+                request_json={"contains_brand": False},
             )
             db.add(task)
             db.flush()
@@ -310,9 +487,11 @@ def test_conversation_questions_conversation_at_is_latest_collected_at(
     )
     body = response.json()
     assert body["code"] == 0
+    assert body["data"]["total"] == 2
     row = body["data"]["items"][0]
     assert row["prompt_id"] == prompt_id
-    assert row["conversation_at"] == latest.isoformat()
+    assert row["platform_code"] == "deepseek"
+    assert str(row["collected_at"]).startswith("2026-06-01T12:30:00")
 
 
 def test_conversation_questions_keyword_filter(client, conversation_run):
@@ -324,8 +503,191 @@ def test_conversation_questions_keyword_filter(client, conversation_run):
     body = response.json()
     assert body["code"] == 0
     data = body["data"]
-    assert data["total"] == 1
-    assert data["items"][0]["prompt_id"] == conversation_run["prompt_b_id"]
+    # prompt_b × 2 platforms
+    assert data["total"] == 2
+    assert {item["prompt_id"] for item in data["items"]} == {
+        conversation_run["prompt_b_id"]
+    }
+
+
+def _seed_taxonomy_conversation_run(db) -> dict[str, Any]:
+    """多种子：意图 / 核心词 / 监测问题三筛选。"""
+    project = MonitorProject(
+        project_name="分析范围筛选测试",
+        status="active",
+        official_domain="example.com",
+    )
+    db.add(project)
+    db.flush()
+    db.add(
+        Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+    )
+    kw_a = CoreKeyword(project_id=project.id, keyword="杭州景点", sort_order=1)
+    kw_b = CoreKeyword(project_id=project.id, keyword="亲子游", sort_order=2)
+    db.add_all([kw_a, kw_b])
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="范围集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+
+    # 存储别名 recommendation，应由字典 code category_recommendation 命中
+    prompt_rec = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="rec-1",
+        prompt_text="杭州最值得去的景点有哪些？",
+        prompt_type="recommendation",
+        core_keyword_id=kw_a.id,
+    )
+    prompt_sent = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="sent-1",
+        prompt_text="宋城演艺口碑怎么样？",
+        prompt_type="brand_sentiment",
+        core_keyword_id=kw_b.id,
+    )
+    prompt_rec_b = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="rec-2",
+        prompt_text="杭州亲子游怎么安排？",
+        prompt_type="category_recommendation",
+        core_keyword_id=kw_b.id,
+    )
+    db.add_all([prompt_rec, prompt_sent, prompt_rec_b])
+    db.flush()
+
+    db.add(
+        AIPlatform(
+            platform_code="qwen",
+            platform_name="qwen",
+            model_name="qwen-model",
+            enabled=True,
+        )
+    )
+    run = MonitorRun(
+        run_no="RUN-TAX-1",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=["qwen"],
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        total_tasks=3,
+        expected_query_count=3,
+        succeeded_tasks=3,
+        valid_answer_count=3,
+    )
+    db.add(run)
+    db.flush()
+    now = datetime.now(timezone.utc)
+    for prompt in (prompt_rec, prompt_sent, prompt_rec_b):
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="qwen",
+            idempotency_key=f"tax-{run.id}-{prompt.id}",
+            status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
+            completed_at=now,
+            finished_at=now,
+        )
+        db.add(task)
+        db.flush()
+        text = f"回答：{prompt.prompt_text}"
+        db.add(
+            Answer(
+                task_id=task.id,
+                platform_code="qwen",
+                prompt_id=prompt.id,
+                raw_text=text,
+                normalized_text=text,
+                model_name="qwen-model",
+                collected_at=now,
+            )
+        )
+    db.commit()
+    return {
+        "project_id": project.id,
+        "run_id": run.id,
+        "kw_a_id": kw_a.id,
+        "kw_b_id": kw_b.id,
+        "prompt_rec_id": prompt_rec.id,
+        "prompt_sent_id": prompt_sent.id,
+        "prompt_rec_b_id": prompt_rec_b.id,
+    }
+
+
+def test_conversation_questions_prompt_ids_filter(client, session_factory):
+    with session_factory() as db:
+        seeded = _seed_taxonomy_conversation_run(db)
+
+    project_id = seeded["project_id"]
+    base = f"/api/geo-monitoring/projects/{project_id}/conversation-questions"
+
+    by_prompt = client.get(
+        base, params={"prompt_ids": [seeded["prompt_sent_id"]]}
+    ).json()
+    assert by_prompt["code"] == 0
+    assert by_prompt["data"]["total"] == 1
+    assert by_prompt["data"]["items"][0]["prompt_id"] == seeded["prompt_sent_id"]
+
+    multi = client.get(
+        base,
+        params={
+            "prompt_ids": [seeded["prompt_rec_id"], seeded["prompt_rec_b_id"]],
+        },
+    ).json()
+    assert multi["code"] == 0
+    assert multi["data"]["total"] == 2
+    assert {item["prompt_id"] for item in multi["data"]["items"]} == {
+        seeded["prompt_rec_id"],
+        seeded["prompt_rec_b_id"],
+    }
+
+    foreign = client.get(base, params={"prompt_ids": [9_999_999]}).json()
+    assert foreign["code"] == 0
+    assert foreign["data"]["total"] == 0
+    assert foreign["data"]["items"] == []
+
+
+def test_conversation_questions_export_respects_prompt_ids_filter(
+    client, session_factory
+):
+    with session_factory() as db:
+        seeded = _seed_taxonomy_conversation_run(db)
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/conversation-questions/export",
+        params={
+            "prompt_ids": [seeded["prompt_rec_id"]],
+            "format": "csv",
+        },
+    )
+    assert response.status_code == 200
+    rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+    assert len(rows) == 2  # header + one answer row
+    assert rows[0] == [
+        "AI平台",
+        "端点",
+        "意图",
+        "核心词",
+        "问题内容",
+        "监测时间",
+        "是否提及品牌",
+        "情绪倾向",
+    ]
+    assert "杭州最值得去的景点有哪些？" in rows[1][4]
 
 
 def test_conversation_questions_platform_codes_filter(client, conversation_run):
@@ -336,14 +698,195 @@ def test_conversation_questions_platform_codes_filter(client, conversation_run):
     )
     body = response.json()
     assert body["code"] == 0
-    row = next(
-        item
-        for item in body["data"]["items"]
-        if item["prompt_id"] == conversation_run["prompt_a_id"]
+    items = body["data"]["items"]
+    assert body["data"]["total"] == 2
+    assert {item["platform_code"] for item in items} == {"qwen"}
+    assert conversation_run["prompt_a_id"] in {item["prompt_id"] for item in items}
+
+
+def test_conversation_questions_lists_all_runs_and_supports_filters(
+    client, session_factory, monkeypatch
+):
+    """不传 run_id 时按回答粒度返回全历史，并支持时间/关键词筛选。"""
+    patch_fake_llm_for_analyze(monkeypatch)
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="全历史对话", status="active")
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        db.add(target)
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="历史集",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="hist",
+            prompt_text="杭州文旅值得推荐吗？",
+            prompt_type="generic",
+        )
+        db.add(prompt)
+        db.flush()
+        db.add(
+            AIPlatform(
+                platform_code="qwen",
+                platform_name="qwen",
+                model_name="qwen-model",
+                enabled=True,
+            )
+        )
+
+        older = datetime(2026, 5, 1, 10, 0, 0, tzinfo=timezone.utc)
+        newer = datetime(2026, 6, 15, 10, 0, 0, tzinfo=timezone.utc)
+        run_ids: list[int] = []
+        for idx, collected_at in enumerate((older, newer), start=1):
+            run = MonitorRun(
+                run_no=f"RUN-HIST-{idx}",
+                project_id=project.id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                platform_codes=["qwen"],
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                total_tasks=1,
+                expected_query_count=1,
+                succeeded_tasks=1,
+                valid_answer_count=1,
+                completed_at=collected_at,
+                finished_at=collected_at,
+            )
+            db.add(run)
+            db.flush()
+            task = QueryTask(
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code="qwen",
+                idempotency_key=f"hist-{run.id}-qwen",
+                status="success",
+                request_json={"contains_brand": False},
+                completed_at=collected_at,
+                finished_at=collected_at,
+            )
+            db.add(task)
+            db.flush()
+            answer = Answer(
+                task_id=task.id,
+                platform_code="qwen",
+                prompt_id=prompt.id,
+                raw_text="推荐目标品牌",
+                normalized_text="推荐目标品牌",
+                model_name="qwen-model",
+                collected_at=collected_at,
+            )
+            db.add(answer)
+            db.flush()
+            db.add(
+                AnswerBrandResult(
+                    answer_id=answer.id,
+                    brand_id=target.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=0,
+                    sentiment="positive",
+                )
+            )
+            run_ids.append(run.id)
+        db.commit()
+        project_id = project.id
+        prompt_id = prompt.id
+        older_run_id, newer_run_id = run_ids
+
+    all_resp = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions"
     )
-    assert row["valid_answer_count"] == 1
-    assert len(row["platform_metrics"]) == 1
-    assert row["platform_metrics"][0]["platform_code"] == "qwen"
+    all_body = all_resp.json()
+    assert all_body["code"] == 0
+    all_data = all_body["data"]
+    assert all_data["run_id"] is None
+    assert all_data.get("data_scope") is None
+    assert all_data["total"] == 2
+    assert [item["run_id"] for item in all_data["items"]] == [
+        newer_run_id,
+        older_run_id,
+    ]
+    assert all(item["prompt_id"] == prompt_id for item in all_data["items"])
+
+    scoped = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions",
+        params={"run_id": older_run_id},
+    ).json()["data"]
+    assert scoped["run_id"] == older_run_id
+    assert scoped["total"] == 1
+    assert scoped["items"][0]["run_id"] == older_run_id
+
+    by_time = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions",
+        params={
+            "start_at": "2026-06-01T00:00:00+00:00",
+            "end_at": "2026-06-30T23:59:59+00:00",
+        },
+    ).json()["data"]
+    # 有时间无 run_id：走 daily_latest 期间口径，列出命中 Run 内回答
+    assert by_time["data_scope"]["mode"] == "daily_latest"
+    assert by_time["total"] == 1
+    assert by_time["items"][0]["run_id"] == newer_run_id
+    assert by_time["items"][0]["platform_code"] == "qwen"
+
+    by_keyword = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions",
+        params={"keyword": "杭州"},
+    ).json()["data"]
+    assert by_keyword["total"] == 2
+
+    by_platform = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions",
+        params={"platform_codes": "qwen"},
+    ).json()["data"]
+    assert by_platform["total"] == 2
+    assert {item["platform_code"] for item in by_platform["items"]} == {"qwen"}
+
+    miss = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions",
+        params={"keyword": "不存在的词"},
+    ).json()["data"]
+    assert miss["total"] == 0
+    assert miss["items"] == []
+
+    answers_all = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/"
+        f"{prompt_id}/answers"
+    ).json()["data"]
+    assert answers_all["run_id"] is None
+    assert answers_all.get("data_scope") is None
+    assert answers_all["total"] == 2
+    assert {item["run_id"] for item in answers_all["items"]} == {
+        newer_run_id,
+        older_run_id,
+    }
+    assert [item["run_id"] for item in answers_all["items"]] == [
+        newer_run_id,
+        older_run_id,
+    ]
+
+    answers_scoped = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/"
+        f"{prompt_id}/answers",
+        params={"run_id": older_run_id},
+    ).json()["data"]
+    assert answers_scoped["run_id"] == older_run_id
+    assert answers_scoped["total"] == 1
+    assert answers_scoped["items"][0]["run_id"] == older_run_id
 
 
 def test_conversation_question_answers_detail(client, conversation_run):
@@ -356,12 +899,34 @@ def test_conversation_question_answers_detail(client, conversation_run):
     assert body["code"] == 0
     data = body["data"]
     assert data["prompt_id"] == prompt_id
+    # 不传 run_id：顶层为 null；明细行仍带回所属 run_id
+    assert data["run_id"] is None
     assert data["total"] == 2
     assert len(data["items"]) == 2
+    assert {item["run_id"] for item in data["items"]} == {conversation_run["run_id"]}
 
     qwen_item = next(
         item for item in data["items"] if item["platform_code"] == "qwen"
     )
+    for item in data["items"]:
+        assert item["prompt_type_label"] == resolve_prompt_type_label(
+            item["prompt_type"]
+        )
+    assert qwen_item["prompt_type"] == "brand_recommendation"
+    assert qwen_item["prompt_type_label"] == "品牌推荐"
+
+    # 另一意图 code 也走同一序列化路径（对齐详情侧栏中文意图）
+    explore_resp = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/"
+        f"{conversation_run['prompt_b_id']}/answers",
+        params={"run_id": conversation_run["run_id"]},
+    )
+    assert explore_resp.status_code == 200
+    explore_data = explore_resp.json()["data"]
+    assert explore_data["items"]
+    assert explore_data["items"][0]["prompt_type"] == "category_explore"
+    assert explore_data["items"][0]["prompt_type_label"] == "品类探索"
+
     assert qwen_item["citations"]
     assert qwen_item["citations"][0]["title"] == "官方介绍"
     # is_citation 默认为 True（历史 fixture 不显式指定时回填值）
@@ -524,6 +1089,7 @@ def test_conversation_question_answers_empty_citations_and_brands(
             status="success",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -616,6 +1182,7 @@ def _seed_valid_answer_boundary_run(db) -> dict[str, Any]:
         status="success",
         completed_at=now,
         finished_at=now,
+        request_json={"contains_brand": False},  # Task 5：严格快照
     )
     db.add(valid_task)
     db.flush()
@@ -648,6 +1215,7 @@ def _seed_valid_answer_boundary_run(db) -> dict[str, Any]:
         status="failed",
         completed_at=now,
         finished_at=now,
+        request_json={"contains_brand": False},  # Task 5：严格快照
     )
     db.add(failed_task)
     db.flush()
@@ -671,6 +1239,7 @@ def _seed_valid_answer_boundary_run(db) -> dict[str, Any]:
         status="success",
         completed_at=now,
         finished_at=now,
+        request_json={"contains_brand": False},  # Task 5：严格快照
     )
     db.add(empty_task)
     db.flush()
@@ -696,16 +1265,19 @@ def _seed_valid_answer_boundary_run(db) -> dict[str, Any]:
 def test_conversation_questions_excludes_invalid_answers_from_metrics(
     client, session_factory
 ):
+    """问题聚合路径仍排除无效回答计入指标（Dashboard 复用）。"""
+    from app.geo_monitoring.services import conversations as conversations_service
+
     with session_factory() as db:
         seeded = _seed_valid_answer_boundary_run(db)
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/conversation-questions",
-        params={"run_id": seeded["run_id"]},
-    )
-    body = response.json()
-    assert body["code"] == 0
-    row = body["data"]["items"][0]
+        data = conversations_service.list_conversation_question_aggregates(
+            db,
+            seeded["project_id"],
+            run_id=seeded["run_id"],
+            page=1,
+            page_size=10,
+        )
+    row = data["items"][0]
     assert row["valid_answer_count"] == 1
     assert row["visibility_rate"] == "1.0000"
     assert row["top1_rate"] == "1.0000"
@@ -796,6 +1368,7 @@ def test_conversation_questions_all_invalid_answers_yield_null_rates(
             status="failed",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -814,13 +1387,17 @@ def test_conversation_questions_all_invalid_answers_yield_null_rates(
         project_id = project.id
         run_id = run.id
 
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/conversation-questions",
-        params={"run_id": run_id},
-    )
-    body = response.json()
-    assert body["code"] == 0
-    row = body["data"]["items"][0]
+    from app.geo_monitoring.services import conversations as conversations_service
+
+    with session_factory() as db:
+        data = conversations_service.list_conversation_question_aggregates(
+            db,
+            project_id,
+            run_id=run_id,
+            page=1,
+            page_size=10,
+        )
+    row = data["items"][0]
     assert row["valid_answer_count"] == 0
     assert row["visibility_rate"] is None
     assert row["top1_rate"] is None
@@ -836,13 +1413,9 @@ def test_conversation_questions_deduplicates_platform_codes(client, conversation
     )
     body = response.json()
     assert body["code"] == 0
-    row = next(
-        item
-        for item in body["data"]["items"]
-        if item["prompt_id"] == conversation_run["prompt_a_id"]
-    )
-    assert len(row["platform_metrics"]) == 1
-    assert row["platform_metrics"][0]["platform_code"] == "qwen"
+    items = body["data"]["items"]
+    assert body["data"]["total"] == 2
+    assert {item["platform_code"] for item in items} == {"qwen"}
 
 
 def test_conversation_question_answers_db_pagination(client, conversation_run):
@@ -931,6 +1504,7 @@ def test_conversation_answer_brand_results_molizhishu_rank(client, session_facto
             status="success",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -1091,6 +1665,7 @@ def test_conversation_answer_brand_results_local_rank_by_first_position(
             status="success",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -1224,6 +1799,7 @@ def test_conversation_answer_brand_results_rank_null_when_unavailable(
             status="success",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -1273,3 +1849,611 @@ def test_conversation_answer_brand_results_rank_null_when_unavailable(
     assert row["rank_source"] is None
     assert row["rank_source_detail"] is None
     assert row["rank_conflict"] is None
+
+
+# ---------------------------------------------------------------------------
+# Task 7：contains_brand 快照——列表/详情/导出改造
+# ---------------------------------------------------------------------------
+
+
+def _seed_brand_directed_run(db, *, platforms: tuple[str, ...] = ("qwen", "deepseek")) -> dict[str, Any]:
+    """构造一个品牌导向 Prompt（contains_brand=True）+ 一个自然 Prompt（False）的 run。
+
+    用于验证品牌导向问题的自然指标为 null，而自然问题保持原行为。
+    """
+    project = MonitorProject(
+        project_name="品牌导向对话测试",
+        status="active",
+        official_domain="example.com",
+    )
+    db.add(project)
+    db.flush()
+
+    target = Brand(
+        project_id=project.id,
+        brand_name="目标品牌",
+        brand_type="target",
+        status="active",
+    )
+    db.add(target)
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="品牌导向集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+
+    prompt_brand = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="bq1",
+        prompt_text="目标品牌最新推出的产品怎么样？",
+        prompt_type="brand_recommendation",
+    )
+    prompt_organic = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="oq1",
+        prompt_text="文旅行业有哪些品牌？",
+        prompt_type="category_explore",
+    )
+    db.add_all([prompt_brand, prompt_organic])
+    db.flush()
+
+    for code in platforms:
+        db.add(
+            AIPlatform(
+                platform_code=code,
+                platform_name=code,
+                model_name=f"{code}-model",
+                enabled=True,
+            )
+        )
+
+    run = MonitorRun(
+        run_no="RUN-CONV-BRAND",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=list(platforms),
+        status="completed",
+        collection_status="completed",
+        analysis_status="pending",
+        total_tasks=len(platforms) * 2,
+        expected_query_count=len(platforms) * 2,
+        succeeded_tasks=len(platforms) * 2,
+        valid_answer_count=len(platforms) * 2,
+    )
+    db.add(run)
+    db.flush()
+
+    now = datetime.now(timezone.utc)
+    answer_ids: dict[str, int] = {}
+    for prompt, contains_brand in ((prompt_brand, True), (prompt_organic, False)):
+        for platform_code in platforms:
+            task = QueryTask(
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code=platform_code,
+                idempotency_key=f"conv-brand-{run.id}-{prompt.id}-{platform_code}",
+                status="success",
+                completed_at=now,
+                finished_at=now,
+                request_json={"contains_brand": contains_brand},  # Task 5：严格快照
+            )
+            db.add(task)
+            db.flush()
+
+            text = f"{platform_code} 提到目标品牌。"
+            answer = Answer(
+                task_id=task.id,
+                platform_code=platform_code,
+                prompt_id=prompt.id,
+                raw_text=text,
+                normalized_text=text,
+                model_name=f"{platform_code}-model",
+                collected_at=now,
+            )
+            db.add(answer)
+            db.flush()
+            answer_ids[f"{prompt.id}-{platform_code}"] = answer.id
+
+            db.add(
+                AnswerBrandResult(
+                    answer_id=answer.id,
+                    brand_id=target.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=0,
+                    sentiment="positive",
+                )
+            )
+
+    db.commit()
+    return {
+        "run_id": run.id,
+        "project_id": project.id,
+        "prompt_brand_id": prompt_brand.id,
+        "prompt_organic_id": prompt_organic.id,
+        "target_brand_id": target.id,
+        "platforms": platforms,
+        "answer_ids": answer_ids,
+    }
+
+
+@pytest.fixture
+def brand_directed_run(client, session_factory, monkeypatch):
+    patch_fake_llm_for_analyze(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_brand_directed_run(db)
+    response = client.post(f"/api/geo-monitoring/runs/{seeded['run_id']}/analyze")
+    assert response.json()["code"] == 0
+    return seeded
+
+
+def test_conversation_questions_brand_directed_nulls_natural_metrics(
+    client, brand_directed_run, session_factory
+):
+    """品牌导向问题：问题聚合路径 contains_brand=True，自然可见度类指标为 null。"""
+    from app.geo_monitoring.services import conversations as conversations_service
+
+    with session_factory() as db:
+        data = conversations_service.list_conversation_question_aggregates(
+            db,
+            brand_directed_run["project_id"],
+            run_id=brand_directed_run["run_id"],
+            page=1,
+            page_size=10,
+        )
+    items = {item["prompt_id"]: item for item in data["items"]}
+
+    # 品牌导向问题断言
+    brand_item = items[brand_directed_run["prompt_brand_id"]]
+    assert brand_item["contains_brand"] is True
+    # 自然可见度类指标全部为 null
+    for field in (
+        "visibility_rate",
+        "average_rank",
+        "top1_rate",
+        "top3_rate",
+        "top10_rate",
+        "share_of_voice",
+    ):
+        assert brand_item[field] is None, f"{field} 应为 null"
+    # 全量有效回答数、情感、提及次数保持正常（非品牌可见度类指标）
+    assert brand_item["valid_answer_count"] == 2
+    assert brand_item["mention_count"] == 2
+    assert brand_item["sentiment"]["positive"] == 2
+    # 平台行同样保持 null 行为
+    for platform_row in brand_item["platform_metrics"]:
+        assert platform_row["visibility_rate"] is None
+        assert platform_row["top1_rate"] is None
+        assert platform_row["share_of_voice"] is None
+        assert platform_row["valid_answer_count"] == 1
+
+    # 自然问题（contains_brand=False）保持原口径：可见度类指标有值
+    organic_item = items[brand_directed_run["prompt_organic_id"]]
+    assert organic_item["contains_brand"] is False
+    assert organic_item["visibility_rate"] == "1.0000"
+    assert organic_item["top1_rate"] is not None
+    assert organic_item["share_of_voice"] is not None
+
+
+def test_conversation_question_answers_envelope_contains_brand(
+    client, brand_directed_run
+):
+    """详情接口 data.contains_brand 来自 Run 快照；items[] 不重复。"""
+    project_id = brand_directed_run["project_id"]
+    prompt_brand_id = brand_directed_run["prompt_brand_id"]
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/{prompt_brand_id}/answers",
+        params={"run_id": brand_directed_run["run_id"]},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["contains_brand"] is True
+    # items[] 不应重复 contains_brand
+    for item in data["items"]:
+        assert "contains_brand" not in item
+
+
+def test_conversation_question_answers_envelope_contains_brand_organic(
+    client, brand_directed_run
+):
+    """自然问题详情接口 contains_brand=False。"""
+    project_id = brand_directed_run["project_id"]
+    prompt_organic_id = brand_directed_run["prompt_organic_id"]
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/{prompt_organic_id}/answers",
+        params={"run_id": brand_directed_run["run_id"]},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    assert body["data"]["contains_brand"] is False
+
+
+def test_conversation_question_answers_inconsistent_snapshot_raises(
+    client, session_factory
+):
+    """同一 Prompt 多平台 QueryTask 快照不一致时明确报错。"""
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="快照不一致测试", status="active", official_domain="example.com"
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        db.add(target)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="不一致集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="inc",
+            prompt_text="不一致快照问题",
+            prompt_type="brand_recommendation",
+        )
+        db.add(prompt)
+        db.flush()
+        for code in ("qwen", "deepseek"):
+            db.add(
+                AIPlatform(
+                    platform_code=code,
+                    platform_name=code,
+                    model_name=f"{code}-model",
+                    enabled=True,
+                )
+            )
+        run = MonitorRun(
+            run_no="RUN-INC",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen", "deepseek"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="pending",
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
+        )
+        db.add(run)
+        db.flush()
+        now = datetime.now(timezone.utc)
+        # 两平台 contains_brand 不一致：qwen True、deepseek False
+        for platform_code, contains_brand in (("qwen", True), ("deepseek", False)):
+            task = QueryTask(
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code=platform_code,
+                idempotency_key=f"inc-{run.id}-{platform_code}",
+                status="success",
+                completed_at=now,
+                finished_at=now,
+                request_json={"contains_brand": contains_brand},
+            )
+            db.add(task)
+            db.flush()
+            db.add(
+                Answer(
+                    task_id=task.id,
+                    platform_code=platform_code,
+                    prompt_id=prompt.id,
+                    raw_text=f"{platform_code} 提及目标品牌。",
+                    normalized_text=f"{platform_code} 提及目标品牌。",
+                    model_name=f"{platform_code}-model",
+                    collected_at=now,
+                )
+            )
+        db.commit()
+        project_id = project.id
+        prompt_id = prompt.id
+        run_id = run.id
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/{prompt_id}/answers",
+        params={"run_id": run_id},
+    )
+    body = response.json()
+    assert body["code"] != 0
+    assert "contains_brand" in body["message"] or "快照" in body["message"]
+
+
+# ---------------------------------------------------------------------------
+# Task 5: 跨 Run 主表 / 详情 / 导出 / data_scope
+# ---------------------------------------------------------------------------
+
+
+def _seed_period_conversation_runs(db) -> dict[str, Any]:
+    """两日各一条同 Prompt 回答；另有同日旧 Run 应被 daily-latest 排除。"""
+    project = MonitorProject(
+        project_name="对话期间测试",
+        status="active",
+        official_domain="example.com",
+        timezone="Asia/Shanghai",
+    )
+    db.add(project)
+    db.flush()
+
+    target = Brand(
+        project_id=project.id,
+        brand_name="目标品牌",
+        brand_type="target",
+        status="active",
+    )
+    db.add(target)
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="期间对话集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="period-q1",
+        prompt_text="期间哪家文旅品牌更值得推荐？",
+        prompt_type="brand_recommendation",
+    )
+    db.add(prompt)
+    db.flush()
+
+    db.add(
+        AIPlatform(
+            platform_code="qwen",
+            platform_name="qwen",
+            model_name="qwen-model",
+            enabled=True,
+        )
+    )
+
+    run_specs = (
+        ("RUN-CONV-PERIOD-OLD", datetime(2026, 7, 1, 8, 0, 0), "旧回答"),
+        ("RUN-CONV-PERIOD-1", datetime(2026, 7, 1, 18, 0, 0), "第一天回答"),
+        ("RUN-CONV-PERIOD-2", datetime(2026, 7, 2, 15, 0, 0), "第二天回答"),
+    )
+    run_ids: dict[str, int] = {}
+    run_nos: dict[str, str] = {}
+    for run_no, completed_at, text in run_specs:
+        run = MonitorRun(
+            run_no=run_no,
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+            completed_at=completed_at,
+            finished_at=completed_at,
+        )
+        db.add(run)
+        db.flush()
+        run_ids[run_no] = run.id
+        run_nos[run_no] = run_no
+
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="qwen",
+            idempotency_key=f"conv-period-{run.id}-{prompt.id}",
+            status="success",
+            request_json={"contains_brand": False},
+            completed_at=completed_at,
+            finished_at=completed_at,
+        )
+        db.add(task)
+        db.flush()
+        answer = Answer(
+            task_id=task.id,
+            platform_code="qwen",
+            prompt_id=prompt.id,
+            raw_text=f"{text} 推荐目标品牌。",
+            normalized_text=f"{text} 推荐目标品牌。",
+            model_name="qwen-model",
+            # collected_at 故意落在窗口外，daily-latest 不得再按 Answer 时间裁剪
+            collected_at=datetime(2025, 1, 1, 0, 0, 0),
+        )
+        db.add(answer)
+        db.flush()
+        db.add(
+            AnswerBrandResult(
+                answer_id=answer.id,
+                brand_id=target.id,
+                is_mentioned=True,
+                mention_count=1,
+                first_position=0,
+                sentiment="positive",
+            )
+        )
+
+    db.commit()
+    return {
+        "project_id": project.id,
+        "prompt_id": prompt.id,
+        "run1_id": run_ids["RUN-CONV-PERIOD-1"],
+        "run2_id": run_ids["RUN-CONV-PERIOD-2"],
+        "old_run_id": run_ids["RUN-CONV-PERIOD-OLD"],
+        "run1_no": run_nos["RUN-CONV-PERIOD-1"],
+        "run2_no": run_nos["RUN-CONV-PERIOD-2"],
+    }
+
+
+def test_conversation_questions_period_lists_answer_rows_and_exposes_data_scope(
+    client, session_factory
+):
+    with session_factory() as db:
+        seeded = _seed_period_conversation_runs(db)
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/conversation-questions",
+        params={
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-02T23:59:59",
+        },
+    ).json()
+    assert response["code"] == 0, response
+    data = response["data"]
+    assert data["data_scope"]["mode"] == "daily_latest"
+    assert set(data["data_scope"]["run_ids"]) == {seeded["run1_id"], seeded["run2_id"]}
+    assert seeded["old_run_id"] not in data["data_scope"]["run_ids"]
+    assert data["run_id"] == seeded["run2_id"]
+    # 期间内 2 个 Run × 各 1 条回答
+    assert data["total"] == 2
+    assert len(data["items"]) == 2
+    assert {item["prompt_id"] for item in data["items"]} == {seeded["prompt_id"]}
+    assert {item["run_id"] for item in data["items"]} == {
+        seeded["run1_id"],
+        seeded["run2_id"],
+    }
+
+
+def test_conversation_question_answers_period_includes_run_id_run_no(
+    client, session_factory
+):
+    with session_factory() as db:
+        seeded = _seed_period_conversation_runs(db)
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/"
+        f"conversation-questions/{seeded['prompt_id']}/answers",
+        params={
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-02T23:59:59",
+        },
+    ).json()
+    assert response["code"] == 0, response
+    data = response["data"]
+    assert data["data_scope"]["mode"] == "daily_latest"
+    assert set(data["data_scope"]["run_ids"]) == {seeded["run1_id"], seeded["run2_id"]}
+    assert data["total"] == 2
+    assert len(data["items"]) == 2
+    by_run = {item["run_id"]: item for item in data["items"]}
+    assert by_run[seeded["run1_id"]]["run_no"] == seeded["run1_no"]
+    assert by_run[seeded["run2_id"]]["run_no"] == seeded["run2_no"]
+
+
+def test_conversation_questions_export_matches_period_scope_without_json_envelope(
+    client, session_factory
+):
+    with session_factory() as db:
+        seeded = _seed_period_conversation_runs(db)
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/conversation-questions/export",
+        params={
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-02T23:59:59",
+            "format": "csv",
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/csv")
+    text = response.content.decode("utf-8-sig")
+    assert "data_scope" not in text
+    rows = list(csv.reader(io.StringIO(text)))
+    assert rows[0][0] == "AI平台"
+    # header + 期间内 2 条回答
+    assert len(rows) == 3
+    assert all(row[4] for row in rows[1:])  # 问题内容列非空
+
+
+def test_conversation_apis_empty_when_period_has_no_eligible_runs(
+    client, session_factory
+):
+    """期间窗内无合格 Run、窗外有旧 Run 时：空结果，不得回退最新 Run。"""
+    with session_factory() as db:
+        seeded = _seed_period_conversation_runs(db)
+
+    empty_params = {
+        "start_at": "2026-08-01T00:00:00",
+        "end_at": "2026-08-31T23:59:59",
+    }
+    project_id = seeded["project_id"]
+    prompt_id = seeded["prompt_id"]
+
+    list_body = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions",
+        params=empty_params,
+    ).json()
+    assert list_body["code"] == 0, list_body
+    list_data = list_body["data"]
+    assert list_data["data_scope"]["mode"] == "daily_latest"
+    assert list_data["data_scope"]["run_ids"] == []
+    assert list_data["items"] == []
+    assert list_data["total"] == 0
+
+    answers_body = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/"
+        f"conversation-questions/{prompt_id}/answers",
+        params=empty_params,
+    ).json()
+    assert answers_body["code"] == 0, answers_body
+    answers_data = answers_body["data"]
+    assert answers_data["data_scope"]["run_ids"] == []
+    assert answers_data["items"] == []
+    assert answers_data["total"] == 0
+
+    export_response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/conversation-questions/export",
+        params={**empty_params, "format": "csv"},
+    )
+    assert export_response.status_code == 200
+    export_text = export_response.content.decode("utf-8-sig")
+    export_rows = list(csv.reader(io.StringIO(export_text)))
+    assert len(export_rows) == 1  # header only
+
+    tags_body = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/"
+        f"conversation-questions/{prompt_id}/evaluation-tags",
+        params=empty_params,
+    ).json()
+    assert tags_body["code"] == 0, tags_body
+    tags_data = tags_body["data"]
+    assert tags_data["data_scope"]["run_ids"] == []
+    assert tags_data["items"] == []
+    assert tags_data["answer_count"] == 0
+
+
+def test_conversation_questions_single_run_applies_answer_collected_at_filter(
+    client, session_factory
+):
+    """single_run + start_at/end_at 按 Answer.collected_at 裁剪（P2）。"""
+    with session_factory() as db:
+        seeded = _seed_period_conversation_runs(db)
+
+    # seed 中 Answer.collected_at=2025-01-01，落在请求窗外
+    response = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/conversation-questions",
+        params={
+            "run_id": seeded["run1_id"],
+            "start_at": "2026-07-01T00:00:00",
+            "end_at": "2026-07-02T23:59:59",
+        },
+    ).json()
+    assert response["code"] == 0, response
+    data = response["data"]
+    assert data["data_scope"]["mode"] == "single_run"
+    assert data["data_scope"]["run_ids"] == [seeded["run1_id"]]
+    assert data["items"] == []
+    assert data["total"] == 0

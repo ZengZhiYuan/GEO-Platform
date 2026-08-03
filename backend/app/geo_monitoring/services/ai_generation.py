@@ -24,16 +24,20 @@ from app.geo_monitoring.agents.schemas import (
     AiBrandWordsLLMOutput,
     AiCompetitorsLLMOutput,
     AiQuestionsLLMOutput,
+    VALID_AI_QUESTION_PROMPT_TYPES,
 )
 from app.geo_monitoring.models import PromptLibrary
 from app.geo_monitoring.repositories import prompt_library as prompt_library_repo
 from app.geo_monitoring.schemas import (
     AiBrandWordsGenerateIn,
     AiCompetitorsGenerateIn,
+    AiCoreKeywordGroupOut,
     AiGeneratedQuestionOut,
     AiQuestionGroupOut,
+    AiQuestionItemOut,
     AiQuestionsGenerateIn,
 )
+from app.geo_monitoring.services import metadata as metadata_service
 from app.geo_monitoring.services import projects as project_service
 from app.geo_monitoring.services.analysis import build_agent_llm_config
 
@@ -86,6 +90,8 @@ _QUESTION_TEMPLATES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "推荐几个不错的{category}项目。",
     )),
 )
+
+_QUESTION_TEMPLATES_BY_TYPE: dict[str, tuple[str, ...]] = dict(_QUESTION_TEMPLATES)
 
 
 def _get_ai_generation_settings(settings: Settings | None = None) -> Settings:
@@ -445,9 +451,54 @@ def _resolve_competitor(payload: AiQuestionsGenerateIn) -> str:
     return "主要竞品"
 
 
-def _resolve_core_keyword(payload: AiQuestionsGenerateIn) -> str:
-    # brand 模式规则回退下，core_keyword 作为问题归类标签统一用行业兜底，保证非空。
-    return payload.industry.strip()
+def _build_question_groups(
+    questions: list[AiGeneratedQuestionOut],
+) -> list[dict[str, Any]]:
+    prompt_type_order = {
+        item["code"]: index
+        for index, item in enumerate(metadata_service.list_prompt_types()["items"])
+    }
+    grouped: dict[str, dict[str, list[AiGeneratedQuestionOut]]] = {}
+    for question in questions:
+        prompt_type = question.prompt_type
+        core_keyword = question.core_keyword
+        if core_keyword is None:
+            raise ValueError("AI 生成问题缺少核心词")
+        grouped.setdefault(prompt_type, {}).setdefault(core_keyword, []).append(question)
+
+    return [
+        AiQuestionGroupOut(
+            prompt_type=prompt_type,
+            prompt_type_label=metadata_service.resolve_prompt_type_label(prompt_type),
+            core_keywords=[
+                AiCoreKeywordGroupOut(
+                    core_keyword=core_keyword,
+                    questions=[
+                        AiQuestionItemOut(sequence=index, prompt_text=item.prompt_text)
+                        for index, item in enumerate(items, start=1)
+                    ],
+                )
+                for core_keyword, items in core_keywords.items()
+            ],
+        ).model_dump(mode="json")
+        for prompt_type, core_keywords in sorted(
+            grouped.items(), key=lambda item: prompt_type_order[item[0]]
+        )
+    ]
+
+
+def _resolve_core_keywords(payload: AiQuestionsGenerateIn) -> list[str]:
+    """规则回退时用于归类问题的核心词：优先使用入参，否则用行业兜底，保证非空。"""
+    if payload.core_keywords:
+        return list(payload.core_keywords)
+    return [payload.industry.strip()]
+
+
+def _target_prompt_types(payload: AiQuestionsGenerateIn) -> list[str]:
+    """生成目标意图列表：指定 prompt_type 只生成该意图，否则覆盖全部五类。"""
+    if payload.prompt_type:
+        return [payload.prompt_type]
+    return list(_QUESTION_TEMPLATES_BY_TYPE.keys())
 
 
 def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, Any]:
@@ -455,61 +506,56 @@ def _generate_questions_by_rules(payload: AiQuestionsGenerateIn) -> dict[str, An
     topic = _resolve_topic(payload)
     industry = _resolve_industry(payload)
     competitor = _resolve_competitor(payload)
+    core_keywords = _resolve_core_keywords(payload)
 
-    groups: list[dict[str, Any]] = []
-    for prompt_type, templates in _QUESTION_TEMPLATES:
-        group_questions: list[dict[str, Any]] = []
-        core_keyword = _resolve_core_keyword(payload)
-        for i in range(payload.limit):
-            template = templates[i % len(templates)]
-            prompt_text = template.format(
-                brand=brand_name,
-                topic=topic,
-                category=industry,
-                competitor=competitor,
-            )
-            dumped = AiGeneratedQuestionOut(
-                prompt_text=prompt_text,
-                prompt_type=prompt_type,
-                core_keyword=core_keyword,
-            ).model_dump(mode="json")
-            group_questions.append(dumped)
-        groups.append(
-            AiQuestionGroupOut(
-                core_keyword=core_keyword,
-                prompt_type=prompt_type,
-                questions=group_questions,
-            ).model_dump(mode="json")
-        )
-    return {"groups": groups}
+    questions: list[AiGeneratedQuestionOut] = []
+    for prompt_type in _target_prompt_types(payload):
+        templates = _QUESTION_TEMPLATES_BY_TYPE[prompt_type]
+        for core_keyword in core_keywords:
+            for i in range(payload.limit):
+                template = templates[i % len(templates)]
+                prompt_text = template.format(
+                    brand=brand_name,
+                    topic=topic,
+                    category=industry,
+                    competitor=competitor,
+                )
+                questions.append(
+                    AiGeneratedQuestionOut(
+                        prompt_text=prompt_text,
+                        prompt_type=prompt_type,
+                        core_keyword=core_keyword,
+                    )
+                )
+    return {"groups": _build_question_groups(questions)}
 
 
 def _normalize_llm_question_groups(
     payload: AiQuestionsGenerateIn, parsed: AiQuestionsLLMOutput
 ) -> dict[str, Any] | None:
-    groups_out: list[dict[str, Any]] = []
+    target_prompt_type = payload.prompt_type
+    questions: list[AiGeneratedQuestionOut] = []
     for group in parsed.groups:
         core_keyword = group.core_keyword.strip()
-        group_questions: list[dict[str, Any]] = []
-        for item in group.questions[: payload.limit]:
-            dumped = AiGeneratedQuestionOut(
-                prompt_text=item.prompt_text.strip(),
-                prompt_type=item.prompt_type,
-                core_keyword=core_keyword,
-            ).model_dump(mode="json")
-            group_questions.append(dumped)
-        if not group_questions:
-            continue
-        groups_out.append(
-            AiQuestionGroupOut(
-                core_keyword=core_keyword,
-                prompt_type=None,
-                questions=group_questions,
-            ).model_dump(mode="json")
-        )
-    if not groups_out:
+        # LLM 偶发返回纯空白核心词（schema 的 min_length 不拒空白），用行业兜底保证核心词非空
+        if not core_keyword:
+            core_keyword = payload.industry.strip()
+        # 先按 prompt_type 过滤，再按 limit 截断：确保指定意图时不会因其它意图占据前 limit 位而丢失匹配项
+        matched = [
+            item for item in group.questions
+            if not target_prompt_type or item.prompt_type == target_prompt_type
+        ]
+        for item in matched[: payload.limit]:
+            questions.append(
+                AiGeneratedQuestionOut(
+                    prompt_text=item.prompt_text.strip(),
+                    prompt_type=item.prompt_type,
+                    core_keyword=core_keyword,
+                )
+            )
+    if not questions:
         return None
-    return {"groups": groups_out}
+    return {"groups": _build_question_groups(questions)}
 
 
 def generate_questions(
@@ -519,11 +565,6 @@ def generate_questions(
     settings: Settings | None = None,
     llm_client: AgentLLMClient | None = None,
 ) -> dict[str, Any]:
-    if payload.question_mode == "core_keyword":
-        return _generate_core_keyword_questions(
-            db, payload, settings=settings, llm_client=llm_client
-        )
-
     templates: list[PromptLibrary] = []
     if payload.is_use_model:
         templates = _load_prompt_library_templates(db, payload)
@@ -545,6 +586,10 @@ def generate_questions(
                             templates
                         ),
                         "limit": str(payload.limit),
+                        "prompt_type": payload.prompt_type or "全部五类意图",
+                        "core_keywords": _format_keyword_list(payload.core_keywords)
+                        if payload.core_keywords
+                        else "由你归纳",
                     },
                     output_schema=AiQuestionsLLMOutput,
                     agent_code="generate_questions",
@@ -570,92 +615,6 @@ def generate_questions(
         _generate_questions_by_rules(payload),
         "rule_fallback",
     )
-
-
-def _generate_core_keyword_questions(
-    db: Session,
-    payload: AiQuestionsGenerateIn,
-    *,
-    settings: Settings | None = None,
-    llm_client: AgentLLMClient | None = None,
-) -> dict[str, Any]:
-    client = _build_ai_generation_llm_client(settings, llm_client=llm_client)
-    if client is not None:
-        try:
-            result = _run_async(
-                _generate_structured(
-                    client=client,
-                    template_key="generate_core_keyword_questions",
-                    variables={
-                        "core_keyword": _kw(payload),
-                        "industry": payload.industry,
-                        "limit": str(payload.limit),
-                    },
-                    output_schema=AiQuestionsLLMOutput,
-                    agent_code="generate_core_keyword_questions",
-                    extra_body=_enable_thinking_extra_body(payload.enable_thinking),
-                )
-            )
-        except Exception as exc:
-            logger.warning(
-                "ai generation llm transport failed "
-                "template=generate_core_keyword_questions: %s",
-                exc,
-            )
-        else:
-            if isinstance(result, AgentLLMResult):
-                normalized = _normalize_llm_question_groups(
-                    payload, result.parsed  # type: ignore[arg-type]
-                )
-                if normalized is not None:
-                    return _with_generation_method(normalized, "llm")
-            elif isinstance(result, AgentLLMFailure):
-                _log_llm_failure("generate_core_keyword_questions", result)
-
-    return _with_generation_method(
-        _generate_core_keyword_questions_by_rules(payload),
-        "rule_fallback",
-    )
-
-
-def _kw(payload: AiQuestionsGenerateIn) -> str:
-    return (payload.core_keyword or "").strip()
-
-
-def _generate_core_keyword_questions_by_rules(
-    payload: AiQuestionsGenerateIn,
-) -> dict[str, Any]:
-    keyword = _kw(payload)
-    topic = payload.region.strip() if payload.region else payload.industry.strip()
-    industry = payload.industry.strip()
-    competitor = "主要竞品"
-
-    group_questions: list[dict[str, Any]] = []
-    for i in range(payload.limit):
-        prompt_type, templates = _QUESTION_TEMPLATES[i % len(_QUESTION_TEMPLATES)]
-        template = templates[i % len(templates)]
-        prompt_text = template.format(
-            brand=keyword,
-            topic=topic,
-            category=industry,
-            competitor=competitor,
-        )
-        dumped = AiGeneratedQuestionOut(
-            prompt_text=prompt_text,
-            prompt_type=prompt_type,
-            core_keyword=keyword,
-        ).model_dump(mode="json")
-        group_questions.append(dumped)
-
-    return {
-        "groups": [
-            AiQuestionGroupOut(
-                core_keyword=keyword,
-                prompt_type=None,
-                questions=group_questions,
-            ).model_dump(mode="json")
-        ],
-    }
 
 
 def generate_brand_words_for_project(

@@ -176,6 +176,7 @@ def _seed_molizhishu_task(
         idempotency_key=f"callback-{run.id}-{prompt.id}",
         status=status,
         request_json={
+            "contains_brand": False,  # Task 5：严格快照
             "molizhishu_task_id": task_id,
             "molizhishu_subtask_id": subtask_id,
             "molizhishu_platform": "deepseek",
@@ -264,6 +265,7 @@ def test_find_query_task_by_molizhishu_ids_supports_custom_db_platform(session_f
             idempotency_key="callback-custom",
             status="queued",
             request_json={
+                "contains_brand": False,  # Task 5：严格快照
                 "molizhishu_task_id": "task-custom-1",
                 "molizhishu_subtask_id": "subtask-custom-1",
             },
@@ -773,6 +775,7 @@ def _seed_poll_limit_failed_task(
         provider_task_id=task_id,
         provider_subtask_id=subtask_id,
         request_json={
+            "contains_brand": False,  # Task 5：严格快照
             "prompt_text": prompt.prompt_text,
             "molizhishu_task_id": task_id,
             "molizhishu_subtask_id": subtask_id,
