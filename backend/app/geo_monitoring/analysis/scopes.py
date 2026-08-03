@@ -26,7 +26,7 @@ from app.geo_monitoring.analysis.metrics import filter_valid_answers
 
 # 指标计算口径版本号：当样本池/算法发生破坏性变更时递增，便于结果缓存失效
 # 与跨周期对比。Task 3 起从 1 升到 2（引入 contains_brand 快照分池）。
-CALCULATION_VERSION = 2
+CALCULATION_VERSION = 3
 
 # 品牌指标样本池标识：表示“自然样本池”（contains_brand is False）。
 # 用于 PlatformMetricsOutput / BrandMetricsRow 的样本池标记与下游对比。

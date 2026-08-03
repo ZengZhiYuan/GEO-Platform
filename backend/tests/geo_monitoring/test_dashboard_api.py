@@ -119,7 +119,7 @@ def test_get_run_analysis(client, analyzed_run):
     assert platform["brand_metric_answer_count"] == 1
     assert platform["excluded_brand_answer_count"] == 0
     metrics_blob = (platform.get("summary_json") or {}).get("metrics") or {}
-    assert metrics_blob.get("calculation_version") == 2
+    assert metrics_blob.get("calculation_version") == 3
     assert metrics_blob.get("metric_scope") == "organic_brand"
     assert metrics_blob.get("valid_answer_count") == 1
     assert metrics_blob.get("brand_metric_answer_count") == 1
@@ -441,7 +441,7 @@ def test_analyze_persists_extended_metric_snapshots(client, session_factory, ana
     # Task 5：每条快照的 metric_json 必须包含版本 + 作用域 + 三个计数。
     for row in snapshots:
         payload = row.metric_json or {}
-        assert payload.get("calculation_version") == 2, row.metric_code
+        assert payload.get("calculation_version") == 3, row.metric_code
         assert payload.get("metric_scope") in {"organic_brand", "all_valid"}, row.metric_code
         assert "valid_answer_count" in payload, row.metric_code
         assert "brand_metric_answer_count" in payload, row.metric_code
@@ -884,9 +884,9 @@ def _add_trend_snapshot(
 ) -> None:
     """直接写入受控 MetricSnapshot，便于精确断言聚合口径。
 
-    Task 6：未传入 metric_json 时默认注入 v2 + organic_brand 元数据，与生产链路
-    写入口径一致，便于趋势 v2 过滤自动放行。调用方一旦显式传入 metric_json
-    （包括仅含 decay_factor 等部分键的 dict），调用方需自行保证包含 v2 元数据
+    Task 6：未传入 metric_json 时默认注入 v3 + organic_brand 元数据，与生产链路
+    写入口径一致，便于趋势 v3 过滤自动放行。调用方一旦显式传入 metric_json
+    （包括仅含 decay_factor 等部分键的 dict），调用方需自行保证包含 v3 元数据
     才能通过品牌指标趋势过滤；测试 v1 / 缺字段 legacy 行为时显式传不含
     ``calculation_version`` 的 dict 即可被过滤排除。
     """
@@ -895,7 +895,7 @@ def _add_trend_snapshot(
 
     if metric_json is None:
         metric_json = {
-            "calculation_version": 2,
+            "calculation_version": 3,
             "metric_scope": "organic_brand",
         }
 
@@ -1378,7 +1378,7 @@ def test_project_trends_overall_paginates_across_runs_desc(client, session_facto
                     completeness_rate=Decimal("1.0"),
                     # Task 6：直接构造的快照补齐 v2 元数据，与生产写入一致
                     metric_json={
-                        "calculation_version": 2,
+                        "calculation_version": 3,
                         "metric_scope": "organic_brand",
                     },
                     snapshot_at=at,
@@ -1746,7 +1746,7 @@ def test_project_trends_per_platform_brand_dedupes_by_latest_snapshot_at_not_max
                 prompt_set_version="v1",
                 completeness_rate=Decimal("1.0"),
                 metric_json={
-                    "calculation_version": 2,
+                    "calculation_version": 3,
                     "metric_scope": "organic_brand",
                 },
                 snapshot_at=earlier_at,
@@ -1832,7 +1832,7 @@ def test_project_trends_per_platform_brand_tie_breaks_same_snapshot_at_by_max_id
                 completeness_rate=Decimal("1.0"),
                 # Task 6：直接构造的快照补齐 v2 元数据，与生产写入一致
                 metric_json={
-                    "calculation_version": 2,
+                    "calculation_version": 3,
                     "metric_scope": "organic_brand",
                 },
                 snapshot_at=same_at,
@@ -4225,7 +4225,7 @@ def test_dashboard_overview_no_filter_pools_brand_pool_counts(
     assert analysis["excluded_brand_answer_count"] == 1
     # 提及率分母 = 自然样本池大小（不能用 valid 顶替）
     metrics_blob = (analysis.get("summary_json") or {}).get("metrics") or {}
-    assert metrics_blob.get("calculation_version") == 2
+    assert metrics_blob.get("calculation_version") == 3
     assert metrics_blob.get("metric_scope") == "organic_brand"
     assert metrics_blob.get("brand_metric_answer_count") == 2
     assert metrics_blob.get("excluded_brand_answer_count") == 1
