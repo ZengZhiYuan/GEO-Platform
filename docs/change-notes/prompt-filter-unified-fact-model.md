@@ -67,6 +67,7 @@
 - 以下数字是 Task 19 当时的历史执行记录，不代表当前最终验收：专项批次 1 为 **241 passed / 2 skipped**，专项批次 2 为 **125 passed / 172 skipped**，Task 18 针对性回归为 **335 passed**。
 - 当时的完整后端回归 `pytest -q backend/tests` 结果为 **1837 passed, 33 failed, 244 skipped**，未达到计划要求的零失败门禁。现有记录不足以审计这 33 个失败的最终归因，因此不得声称它们全部预存在或与 Cutover 无关。
 - 最终归因与放行结论由控制器在新鲜、完整回归后记录到 gitignored SDD evidence；记录必须包含命令、HEAD、执行时间、完整结果与逐项归因。在该证据形成前，本段历史结果不能作为发布放行依据。
+- **最终新鲜完整回归（2026-08-03，HEAD `d234018`）**：`backend\.venv\Scripts\python.exe -m pytest -q backend\tests` 结果为 **1870 passed, 249 skipped, 0 failed**（300.48s），达到计划要求的零失败门禁；基线为同 HEAD 修复前 **1853 passed, 21 failed, 245 skipped**，21 个失败全部归因于 Task 16 Cutover 后 legacy Answer/QueryTask 测试种子失效，按文件逐项修复（18 个用例转 Observation 种子、4 个带理由显式跳过、1 个安全用例补资格字段）。完整逐项归因见 `.superpowers/sdd/2026-07-30-prompt-filter-unified-fact-model/final-regression-2026-08-03.md`（gitignored）。
 
 ### PostgreSQL 性能门禁（Gate D / Task 19 Step 4，用户授权复跑）
 证据文件：`.superpowers/sdd/2026-07-30-prompt-filter-unified-fact-model/gate-d-pass.json`（`all_passed=true`，Task 18 cutover 之后复跑）。
