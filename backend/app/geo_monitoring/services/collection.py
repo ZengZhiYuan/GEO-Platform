@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import re
 from dataclasses import dataclass, replace
@@ -324,6 +325,10 @@ def _classify_redis_key_pool_error(
         return "not_configured"
     if exc is None:
         return "unknown"
+    if isinstance(exc, TimeoutError):
+        return "connection_failed"
+    if isinstance(exc, concurrent.futures.TimeoutError):
+        return "connection_failed"
     message = str(exc).lower()
     if any(token in message for token in ("auth", "password", "invalid username", "acl")):
         return "auth_failed"
@@ -346,16 +351,24 @@ def _build_key_pool_diagnostics(runtime: CollectionRuntime) -> dict[str, Any]:
                 not_configured=True,
             )
         else:
+            # 防御性硬超时：即使 redis_client 未配置 socket_timeout
+            # 或 TCP 半开连接未被 OS 检测到，最多等 2 秒即返回。
+            _executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             try:
-                redis_client.ping()
+                _future = _executor.submit(redis_client.ping)
+                _future.result(timeout=2)
                 redis_available = True
-            except Exception as exc:  # noqa: BLE001
+            except (concurrent.futures.TimeoutError, Exception) as exc:  # noqa: BLE001
                 redis_available = False
                 redis_error_code = _classify_redis_key_pool_error(exc)
                 logger.warning(
                     "credential key pool redis ping failed: %s",
                     exc,
                 )
+            finally:
+                # shutdown(wait=False) 不等待后台线程结束，
+                # 避免挂起的 ping 阻塞 /ready 整体响应。
+                _executor.shutdown(wait=False)
     return {
         "redis_expected": redis_expected,
         "redis_available": redis_available,

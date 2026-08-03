@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
+import weakref
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -15,7 +17,7 @@ from redis import Redis
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings, settings as global_settings
+from app.core.config import Settings, register_settings_reload_hook, settings as global_settings
 from app.core.timezone import to_store
 from app.geo_monitoring.models import Brand, MonitorProject
 from app.geo_monitoring.services.analysis_scope import AnalysisScope
@@ -26,6 +28,51 @@ logger = logging.getLogger(__name__)
 _CACHE_KEY_PREFIX = "geo:analytics:v2"
 _LOCK_KEY_PREFIX = f"{_CACHE_KEY_PREFIX}:lock"
 _LOCK_VALUE = "1"
+
+# Nacos 热更新：活跃 AnalyticsCache 实例 weak 集合 + hook 幂等注册
+_active_cache_instances: weakref.WeakSet = weakref.WeakSet()
+_reload_hook_registered = False
+
+
+def _register_reload_hook_once() -> None:
+    """幂等注册 settings reload hook（模块加载时仅注册一次）。"""
+    global _reload_hook_registered
+    if _reload_hook_registered:
+        return
+    register_settings_reload_hook(_on_settings_reloaded)
+    _reload_hook_registered = True
+
+
+def _analytics_cache_fingerprint(cfg: Any) -> tuple | None:
+    """提取 analytics cache Redis 连接特征指纹；仅用于变更检测。"""
+    if not cfg.ANALYTICS_CACHE_ENABLED:
+        return None
+    password_val = (
+        cfg.ANALYTICS_CACHE_REDIS_PASSWORD.get_secret_value()
+        if cfg.ANALYTICS_CACHE_REDIS_PASSWORD is not None
+        else None
+    )
+    return (
+        cfg.ANALYTICS_CACHE_REDIS_HOST,
+        cfg.ANALYTICS_CACHE_REDIS_PORT,
+        cfg.ANALYTICS_CACHE_REDIS_DATABASE,
+        cfg.ANALYTICS_CACHE_REDIS_USERNAME,
+        password_val,
+        cfg.ANALYTICS_CACHE_REDIS_SSL_ENABLED,
+    )
+
+
+def _on_settings_reloaded(old: Settings, new: Settings) -> None:
+    """Settings reload hook：Redis 连接目标变化时失效所有活跃 AnalyticsCache 客户端。"""
+    if _analytics_cache_fingerprint(old) == _analytics_cache_fingerprint(new):
+        return
+    for cache in list(_active_cache_instances):
+        try:
+            cache.reset_client()
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "analytics cache reset failed: %s", type(exc).__name__
+            )
 
 
 def build_analytics_warm_lock_key(
@@ -268,12 +315,16 @@ class AnalyticsCache:
         self._settings = settings or global_settings
         self._client = client
         self._owns_client = client is None
+        self._lock = threading.RLock()
+        _active_cache_instances.add(self)
+        _register_reload_hook_once()
 
     @property
     def client(self) -> Any:
-        if self._client is None:
-            self._client = self._build_client()
-        return self._client
+        with self._lock:
+            if self._client is None:
+                self._client = self._build_client()
+            return self._client
 
     def _build_client(self) -> Redis:
         cfg = self._settings
@@ -366,14 +417,27 @@ class AnalyticsCache:
         except Exception as exc:  # noqa: BLE001
             self._warn("unlock", exc)
 
-    def close(self) -> None:
-        if self._client is not None and self._owns_client:
+    def reset_client(self) -> None:
+        """丢弃当前 Redis 连接，下次使用时按最新 settings 重建（热更新入口）。"""
+        old = None
+        with self._lock:
+            old, self._client = self._client, None
+        if old is not None and self._owns_client:
             try:
-                self._client.close()
+                old.close()
             except Exception as exc:  # noqa: BLE001
                 self._warn("close", exc)
-            finally:
-                self._client = None
+
+    def close(self) -> None:
+        if self._owns_client:
+            with self._lock:
+                if self._client is None:
+                    return
+                old, self._client = self._client, None
+            try:
+                old.close()
+            except Exception as exc:  # noqa: BLE001
+                self._warn("close", exc)
 
 
 def get_analytics_cache(settings: Settings | None = None) -> AnalyticsCache:

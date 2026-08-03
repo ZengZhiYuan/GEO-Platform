@@ -1,6 +1,10 @@
+import concurrent.futures
+import time
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -429,3 +433,128 @@ def test_api_lifespan_initializes_and_shuts_down_id_generator(monkeypatch):
         assert id_generator_health()["status"] == "not_ready"
     finally:
         engine.dispose()
+
+
+# ── engine timeout guards ──────────────────────────────────────────────
+
+
+def test_engine_options_includes_pool_timeout_for_postgresql(monkeypatch):
+    """连接池耗尽时 pool_timeout=5 防止阻塞默认的 30 秒。"""
+    monkeypatch.setattr(
+        "app.core.config.settings.DATABASE_URL",
+        "postgresql+psycopg2://user:pass@db.example.test:5432/app",
+    )
+
+    from app.core.database import _engine_options
+
+    opts = _engine_options()
+    assert opts["pool_timeout"] == 5
+    assert opts["connect_args"] == {"connect_timeout": 5}
+
+
+def test_engine_options_skips_pool_timeout_for_sqlite(monkeypatch):
+    """SQLite 无连接池，不添加 pool_timeout 和 connect_args。"""
+    monkeypatch.setattr(
+        "app.core.config.settings.DATABASE_URL",
+        "sqlite+pysqlite:///:memory:",
+    )
+
+    from app.core.database import _engine_options
+
+    opts = _engine_options()
+    assert "pool_timeout" not in opts
+    assert "connect_args" not in opts
+
+
+# ── key pool ping timeout guard ───────────────────────────────────────
+
+
+def test_key_pool_diagnostics_ping_has_hard_timeout(monkeypatch):
+    """_build_key_pool_diagnostics 对 redis ping 有硬超时，
+    即使 Redis 客户端未配置 socket_timeout 也不会无限挂起。"""
+
+    class _HangingRedis:
+        """模拟无响应 Redis：ping() 无限阻塞。"""
+
+        def ping(self):
+            time.sleep(30)
+            return True
+
+    from app.geo_monitoring.services.collection import _build_key_pool_diagnostics
+
+    fake_runtime = type(
+        "_FakeRuntime",
+        (),
+        {
+            "settings": type(
+                "_FakeSettings",
+                (),
+                {"DRAMATIQ_BROKER": "redis"},
+            )(),
+            "key_pool": type(
+                "_FakeKeyPool",
+                (),
+                {"_redis": _HangingRedis()},
+            )(),
+        },
+    )()
+
+    start = time.monotonic()
+    result = _build_key_pool_diagnostics(fake_runtime)
+    elapsed = time.monotonic() - start
+
+    assert result["redis_expected"] is True
+    assert result["redis_available"] is False
+    assert result["redis_error_code"] == "connection_failed"
+    # 硬超时应 <= 3 秒（2s 超时 + 1s 容错）
+    assert elapsed < 3.0, f"ping took {elapsed:.1f}s, expected < 3.0s"
+
+
+# ── /ready endpoint total timeout guard ────────────────────────────────
+
+
+def test_ready_endpoint_has_soft_timeout_bound(monkeypatch):
+    """即使内部探测缓慢，/ready 也应在合理时间内返回响应。"""
+    from app.main import create_app
+
+    _slow_called = 0
+
+    def _slow_check():
+        nonlocal _slow_called
+        _slow_called += 1
+        time.sleep(5)
+        return {
+            "status": "ready",
+            "database": {"ok": True, "target": "sqlite:///:memory:"},
+            "redis": {"ok": True, "target": "redis://redis.test:6379/0"},
+            "analytics_cache": {
+                "ok": True,
+                "enabled": False,
+                "optional": True,
+                "target": None,
+            },
+            "id_generator": {
+                "status": "ready",
+                "biz_tag": "geo_fact_v1",
+                "namespace": TEST_NAMESPACE,
+                "segment_size": 10_000,
+                "remaining_local": 0,
+            },
+        }
+
+    monkeypatch.setattr("app.main.check_readiness", _slow_check)
+    monkeypatch.setattr(
+        "app.main.check_platform_runtime_diagnostics",
+        lambda _db: {"collection_ready": True, "platforms": []},
+    )
+
+    app = create_app()
+    start = time.monotonic()
+    with TestClient(app) as client:
+        response = client.get("/api/geo-monitoring/ready")
+    elapsed = time.monotonic() - start
+
+    assert response.status_code == 200
+    # /ready 总耗时应 < 15s（/ready 端点整体超时保护兜底）
+    assert elapsed < 15.0, f"/ready took {elapsed:.1f}s, expected < 15.0s"
+    assert _slow_called == 1

@@ -814,3 +814,176 @@ def test_dual_fingerprint_cache_key_changes_only_on_run_stage_transition(db, ses
     db.commit()
     assert key() != first
     shutdown_id_generator()
+
+
+# ——— reset_client & Nacos reload hook ———
+
+
+def test_reset_client_closes_old_and_rebuilds():
+    """reset_client 关闭旧连接；下次 client 访问时用最新 settings 重建。"""
+    fake1 = FakeAnalyticsRedis()
+    settings = _enabled_cache_settings()
+    cache = AnalyticsCache(client=fake1, settings=settings)
+    cache._owns_client = True
+    assert cache.client is fake1
+
+    fake2 = FakeAnalyticsRedis()
+    # 手动替换 _build_client 让它返回 fake2（模拟 settings 变更后重建）
+    original_build = cache._build_client
+    cache._build_client = lambda: fake2
+
+    cache.reset_client()
+    assert fake1.closed is True
+
+    # 下次访问 client → 调用 _build_client → 返回 fake2
+    assert cache.client is fake2
+    # 恢复
+    cache._build_client = original_build
+    cache.close()
+
+
+def test_reset_client_without_client_is_noop():
+    """尚未构建 client 时 reset_client 不抛错。"""
+    settings = _enabled_cache_settings()
+    cache = AnalyticsCache(settings=settings)
+    cache._owns_client = True
+    # 不应抛错
+    cache.reset_client()
+    cache.close()
+
+
+def test_reset_client_does_not_close_injected_client():
+    """外部注入的 client（_owns_client=False）reset 时不 close。"""
+    fake = FakeAnalyticsRedis()
+    settings = _enabled_cache_settings()
+    cache = AnalyticsCache(client=fake, settings=settings)
+    assert cache._owns_client is False
+    cache.reset_client()
+    assert fake.closed is False  # 外部 client 不被关闭
+    cache.close()
+
+
+def test_reload_hook_resets_on_host_change(monkeypatch, tmp_path):
+    """ANALYTICS_CACHE_REDIS_HOST 变更时 reload hook 触发 reset_client。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+
+    # 清理：移除已有的 analytics cache hook
+    from app.geo_monitoring.services.analytics_cache import (
+        _analytics_cache_fingerprint,
+        _on_settings_reloaded,
+    )
+    original_hooks = list(config._settings_reload_hooks)
+    for h in original_hooks:
+        config._settings_reload_hooks.remove(h)
+
+    try:
+        fake = FakeAnalyticsRedis()
+        settings = _enabled_cache_settings()
+        cache = AnalyticsCache(client=fake, settings=settings)
+        cache._owns_client = True
+        assert cache.client is fake
+
+        # 构造 new settings（host 变化）
+        new_settings = _enabled_cache_settings(
+            ANALYTICS_CACHE_REDIS_HOST="new-host.example.test"
+        )
+        _on_settings_reloaded(settings, new_settings)
+        assert fake.closed is True
+        cache.close()
+    finally:
+        config._settings_reload_hooks[:] = original_hooks
+        config.get_settings.cache_clear()
+
+
+def test_reload_hook_noop_without_host_change(monkeypatch, tmp_path):
+    """host 未变时 reload hook 不触发 reset。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+
+    original_hooks = list(config._settings_reload_hooks)
+    for h in original_hooks:
+        config._settings_reload_hooks.remove(h)
+
+    try:
+        fake = FakeAnalyticsRedis()
+        settings = _enabled_cache_settings()
+        cache = AnalyticsCache(client=fake, settings=settings)
+        cache._owns_client = True
+
+        # 相同 settings → fingerprint 不变
+        same_settings = _enabled_cache_settings()
+        from app.geo_monitoring.services.analytics_cache import (
+            _on_settings_reloaded,
+        )
+        _on_settings_reloaded(settings, same_settings)
+        assert fake.closed is False
+        cache.close()
+    finally:
+        config._settings_reload_hooks[:] = original_hooks
+        config.get_settings.cache_clear()
+
+
+def test_reload_hook_resets_on_enabled_to_disabled(monkeypatch, tmp_path):
+    """ANALYTICS_CACHE_ENABLED 从 true→false 时 reload hook 关闭连接。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+
+    original_hooks = list(config._settings_reload_hooks)
+    for h in original_hooks:
+        config._settings_reload_hooks.remove(h)
+
+    try:
+        fake = FakeAnalyticsRedis()
+        settings = _enabled_cache_settings()
+        cache = AnalyticsCache(client=fake, settings=settings)
+        cache._owns_client = True
+
+        # disabled settings
+        disabled = _enabled_cache_settings(
+            ANALYTICS_CACHE_ENABLED=False,
+            ANALYTICS_CACHE_REDIS_HOST="unused.example.test",
+            ANALYTICS_CACHE_REDIS_USERNAME="unused",
+            ANALYTICS_CACHE_REDIS_PASSWORD="unused",
+        )
+        from app.geo_monitoring.services.analytics_cache import (
+            _on_settings_reloaded,
+        )
+        _on_settings_reloaded(settings, disabled)
+        assert fake.closed is True
+        cache.close()
+    finally:
+        config._settings_reload_hooks[:] = original_hooks
+        config.get_settings.cache_clear()
+
+
+def test_analytics_cache_fingerprint_disabled_is_none():
+    """ANALYTICS_CACHE_ENABLED=False 时 fingerprint 返回 None。"""
+    from app.geo_monitoring.services.analytics_cache import (
+        _analytics_cache_fingerprint,
+    )
+    settings = _enabled_cache_settings(ANALYTICS_CACHE_ENABLED=False)
+    assert _analytics_cache_fingerprint(settings) is None
+
+
+def test_analytics_cache_fingerprint_includes_all_connection_params():
+    """fingerprint 包含 host/port/db/user/pass/ssl 六个维度。"""
+    from app.geo_monitoring.services.analytics_cache import (
+        _analytics_cache_fingerprint,
+    )
+    s1 = _enabled_cache_settings()
+    fp1 = _analytics_cache_fingerprint(s1)
+    assert fp1 is not None
+    assert len(fp1) == 6
+
+    s2 = _enabled_cache_settings(ANALYTICS_CACHE_REDIS_PORT=6380)
+    assert _analytics_cache_fingerprint(s2) != fp1
+
+    s3 = _enabled_cache_settings(ANALYTICS_CACHE_REDIS_DATABASE=1)
+    assert _analytics_cache_fingerprint(s3) != fp1
+
+    s4 = _enabled_cache_settings(ANALYTICS_CACHE_REDIS_SSL_ENABLED=True)
+    assert _analytics_cache_fingerprint(s4) != fp1

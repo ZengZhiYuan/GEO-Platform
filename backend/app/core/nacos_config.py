@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any
+import threading
+from typing import Any, Callable
 
 from dotenv import dotenv_values
 
@@ -205,3 +206,117 @@ class NacosReadinessProbe:
                 f"group={endpoint['group']})"
             )
         return True
+
+
+class NacosConfigWatcher:
+    """监听 Nacos 配置变更并把解析后的值转发给 on_change 处理器。
+
+    使用 SDK 的 add_config_watcher（长轮询）。强制 ``client.no_snapshot=True``
+    并显式传入基线 content，避免含密钥的配置被写入本地 snapshot 目录。
+
+    ``start()`` 在 Nacos 未启用时是 no-op；变更回调由 SDK 线程池驱动，
+    解析失败或空配置只记录受控日志，保留旧状态不变。
+    """
+
+    def __init__(
+        self,
+        *,
+        client_factory=None,
+        on_change: Callable[[dict[str, str]], bool] | None = None,
+        fetch_timeout: int = 10,
+    ) -> None:
+        self._client_factory = client_factory
+        self._on_change = on_change
+        self._fetch_timeout = fetch_timeout
+        self._client: Any = None
+        self._endpoint: dict[str, Any] | None = None
+        self._started = False
+        self._watcher_cb: Callable | None = None  # 缓存绑定方法引用供 remove
+        self._callback_lock = threading.RLock()
+
+    def start(self) -> None:
+        """创建 Nacos 客户端并注册长轮询 watcher；未启用时直接返回。"""
+        endpoint = _resolve_enabled_endpoint()
+        if endpoint is None:
+            logger.info("Nacos config watcher skipped (disabled)")
+            return
+        factory = self._client_factory or _default_nacos_client_factory
+        client = factory(
+            server_addresses=endpoint["server_addresses"],
+            namespace=endpoint["namespace"],
+            username=endpoint["username"],
+            password=endpoint["password"],
+        )
+        # 阻止 puller 变更重取时把含密钥的配置写入本地 snapshot 目录
+        setattr(client, "no_snapshot", True)
+        content = client.get_config(
+            endpoint["data_id"],
+            endpoint["group"],
+            timeout=self._fetch_timeout,
+            no_snapshot=True,
+        )
+        if content is None or not str(content).strip():
+            raise RuntimeError(
+                f"Nacos watcher baseline config is empty "
+                f"(data_id={endpoint['data_id']}, group={endpoint['group']})"
+            )
+        # 缓存绑定方法引用：remove_config_watcher 按 cb is 匹配，必须传同一对象
+        self._watcher_cb = self._handle_change
+        # 显式传入 content 避免 SDK 内部再 fetch 一次（那次默认 no_snapshot=False）
+        client.add_config_watcher(
+            endpoint["data_id"],
+            endpoint["group"],
+            self._watcher_cb,
+            content=content,
+        )
+        self._client = client
+        self._endpoint = endpoint
+        self._started = True
+        logger.info(
+            "Nacos config watcher started (data_id=%s, group=%s)",
+            endpoint["data_id"],
+            endpoint["group"],
+        )
+
+    def stop(self) -> None:
+        """注销 watcher 并释放客户端引用；可安全重复调用。"""
+        if not self._started or self._client is None or self._endpoint is None:
+            self._client = None
+            return
+        try:
+            self._client.remove_config_watcher(
+                self._endpoint["data_id"],
+                self._endpoint["group"],
+                self._watcher_cb,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Nacos config watcher stop failed: %s", type(exc).__name__
+            )
+        finally:
+            self._client = None
+            self._endpoint = None
+            self._started = False
+            self._watcher_cb = None
+        logger.info("Nacos config watcher stopped")
+
+    def _handle_change(self, params: dict) -> None:
+        """SDK 线程池回调；绝不向上抛（SDK 已兜底，本方法记录受控日志）。"""
+        content = params.get("content")
+        if content is None or not str(content).strip():
+            logger.warning("Nacos config change ignored: empty content")
+            return
+        try:
+            values = parse_properties_config(str(content))
+        except ValueError as exc:  # noqa: BLE001
+            logger.warning(
+                "Nacos config change ignored (malformed): %s", type(exc).__name__
+            )
+            return
+        if self._on_change is None:
+            return
+        with self._callback_lock:
+            try:
+                self._on_change(values)
+            except Exception:  # noqa: BLE001
+                logger.exception("Nacos config change handler failed")
