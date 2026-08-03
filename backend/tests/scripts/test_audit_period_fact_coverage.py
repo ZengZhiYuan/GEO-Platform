@@ -135,10 +135,10 @@ def _complete_kpi_metrics(*, brand_id: int, brand_name: str) -> dict:
         "decay_factor": "0.85",
     }
     # 与真实写入（nodes.py）一致：summary_json["metrics"] 顶层携带 Task 8 契约字段
-    # metric_scope=organic_brand + calculation_version=2，且合法零排名视为完整。
+    # metric_scope=organic_brand + calculation_version=3，且合法零排名视为完整。
     return {
         "metric_scope": "organic_brand",
-        "calculation_version": 2,
+        "calculation_version": 3,
         "brand_visibility": _zero_rate_metric(),
         "brand_top1_mention_rate": _zero_rate_metric(),
         "brand_top3_mention_rate": _zero_rate_metric(),
