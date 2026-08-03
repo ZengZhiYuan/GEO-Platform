@@ -18,14 +18,13 @@ from app.geo_monitoring.services import runs as run_service
 from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
 
 
-def _enable_molizhishu_runtime(session_factory) -> None:
-    import os
-
+def _enable_molizhishu_runtime(session_factory, monkeypatch) -> None:
     from app.core.config import get_settings
     from app.geo_monitoring.services import collection as collection_service
 
-    os.environ["MOLIZHISHU_ENABLED"] = "true"
-    os.environ["MOLIZHISHU_API_TOKEN"] = "test-molizhishu-token"
+    # monkeypatch 负责在测试结束后还原 MOLIZHISHU 环境变量，避免污染后续测试。
+    monkeypatch.setenv("MOLIZHISHU_ENABLED", "true")
+    monkeypatch.setenv("MOLIZHISHU_API_TOKEN", "test-molizhishu-token")
     get_settings.cache_clear()
     collection_service.configure_runtime(
         collection_service.build_default_runtime(
@@ -73,6 +72,7 @@ def _seed_collecting_molizhishu_run(
     client,
     session_factory,
     project_id: int,
+    monkeypatch,
     *,
     statuses: list[str],
     provider_task_ids: list[str | None],
@@ -82,7 +82,7 @@ def _seed_collecting_molizhishu_run(
     注意：MOLIZHISHU_PROVIDER_BATCH_ENABLED 默认开启，run 创建会自动建 ProviderBatch
     并给任务写 provider_batch_id，因此测试中 batch 数量需动态计算、不可硬编码。
     """
-    _enable_molizhishu_runtime(session_factory)
+    _enable_molizhishu_runtime(session_factory, monkeypatch)
     _active_prompt_setup(client, project_id, prompt_count=len(statuses))
     _seed_platforms(session_factory)
     with session_factory() as db:
@@ -230,6 +230,7 @@ def test_stop_monitoring_soft_deletes_run_and_blocks_downstream(
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["success", "running"],
         provider_task_ids=[None, "provider-task-1"],
     )
@@ -271,6 +272,7 @@ def test_stop_monitoring_soft_deletes_related_data_including_successful_answers(
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["success"],
         provider_task_ids=["provider-task-done"],
     )
@@ -322,6 +324,7 @@ def test_stop_monitoring_rejects_non_collecting_phase(
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["running"],
         provider_task_ids=["provider-task-1"],
     )
@@ -374,6 +377,7 @@ def test_stop_monitoring_dedupes_shared_provider_task_id_across_tasks_and_batche
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["running", "running"],
         provider_task_ids=["shared-task-1", "shared-task-1"],
     )
@@ -403,6 +407,7 @@ def test_stop_monitoring_collects_provider_task_id_from_batch(
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["running"],
         provider_task_ids=[None],
     )
@@ -440,6 +445,7 @@ def test_provider_batch_write_blocked_after_stop_monitoring(
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["success"],
         provider_task_ids=["done-task-1"],
     )
@@ -636,6 +642,7 @@ def test_late_callback_does_not_recover_stopped_run(
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["running"],
         provider_task_ids=["cb-task-1"],
     )
@@ -811,7 +818,7 @@ def test_stop_monitoring_collects_observation_attempt_provider_task_ids(
     from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
 
     scheduled = _patch_scheduler(monkeypatch)
-    _enable_molizhishu_runtime(session_factory)
+    _enable_molizhishu_runtime(session_factory, monkeypatch)
     _seed_platforms(session_factory)
 
     with session_factory() as db:

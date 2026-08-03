@@ -19,14 +19,13 @@ from app.geo_monitoring.services import runs as run_service
 from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
 
 
-def _enable_molizhishu_runtime(session_factory) -> None:
-    import os
-
+def _enable_molizhishu_runtime(session_factory, monkeypatch) -> None:
     from app.core.config import get_settings
     from app.geo_monitoring.services import collection as collection_service
 
-    os.environ["MOLIZHISHU_ENABLED"] = "true"
-    os.environ["MOLIZHISHU_API_TOKEN"] = "test-molizhishu-token"
+    # monkeypatch 负责在测试结束后还原 MOLIZHISHU 环境变量，避免污染后续测试。
+    monkeypatch.setenv("MOLIZHISHU_ENABLED", "true")
+    monkeypatch.setenv("MOLIZHISHU_API_TOKEN", "test-molizhishu-token")
     get_settings.cache_clear()
     runtime_settings = get_settings()
     collection_service.configure_runtime(
@@ -329,13 +328,14 @@ def _seed_molizhishu_run_with_provider_tasks(
     client,
     session_factory,
     project_id: int,
+    monkeypatch,
     *,
     statuses: list[str],
     provider_task_ids: list[str | None],
 ) -> dict:
     from app.geo_monitoring.models import MonitorProject
 
-    _enable_molizhishu_runtime(session_factory)
+    _enable_molizhishu_runtime(session_factory, monkeypatch)
     _active_prompt_setup(client, project_id, prompt_count=len(statuses))
     _seed_platforms(session_factory)
     with session_factory() as db:
@@ -391,6 +391,7 @@ def test_cancel_molizhishu_run_schedules_provider_stop_after_local_cancel(
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["success", "running"],
         provider_task_ids=[None, "provider-task-1"],
     )
@@ -452,6 +453,7 @@ def test_cancel_molizhishu_run_preserves_successful_tasks(
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["success", "queued"],
         provider_task_ids=["provider-task-done", "provider-task-pending"],
     )

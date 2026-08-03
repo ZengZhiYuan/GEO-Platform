@@ -143,13 +143,14 @@ def client(session_factory) -> Generator[TestClient, None, None]:
 
 
 @pytest.fixture
-def molizhishu_client(client, session_factory):
+def molizhishu_client(client, session_factory, monkeypatch):
     """启用模力指数运行时配置，供默认 molizhishu Run 创建成功路径测试。"""
     from app.core.config import get_settings
     from app.geo_monitoring.services import collection as collection_service
 
-    os.environ["MOLIZHISHU_ENABLED"] = "true"
-    os.environ["MOLIZHISHU_API_TOKEN"] = "test-molizhishu-token"
+    # monkeypatch 负责在测试结束后还原 MOLIZHISHU 环境变量，避免污染后续测试。
+    monkeypatch.setenv("MOLIZHISHU_ENABLED", "true")
+    monkeypatch.setenv("MOLIZHISHU_API_TOKEN", "test-molizhishu-token")
     get_settings.cache_clear()
     runtime_settings = get_settings()
     collection_service.configure_runtime(
@@ -159,15 +160,9 @@ def molizhishu_client(client, session_factory):
         )
     )
     yield client
-    os.environ["MOLIZHISHU_ENABLED"] = "false"
-    os.environ["MOLIZHISHU_API_TOKEN"] = ""
+    # 清空 Settings 缓存，避免残留「启用态」快照在环境变量还原后被读到；
+    # 运行时由 client fixture 的 teardown reset_runtime() 复位。
     get_settings.cache_clear()
-    collection_service.configure_runtime(
-        collection_service.build_default_runtime(
-            session_factory=session_factory,
-            runtime_settings=get_settings(),
-        )
-    )
 
 
 @pytest.fixture
