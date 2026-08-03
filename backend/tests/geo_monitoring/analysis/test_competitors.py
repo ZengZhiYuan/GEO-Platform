@@ -100,6 +100,33 @@ def test_prompt_competitiveness_rank_by_first_position(first_positions, expected
     )
 
 
+def test_prompt_competitiveness_ignores_unmentioned_brand_for_molizhishu():
+    # molizhishu：目标品牌未提及（is_mentioned=False）即使 provider 排名 1 也无排名
+    answers = [
+        make_answer(
+            answer_id=1,
+            prompt_id=501,
+            platform_code="molizhishu_deepseek_web",
+            rank_source="molizhishu",
+            brand_mentions=(
+                mention(TARGET_BRAND_ID, mentioned=False, effective_rank=1),
+                mention(COMPETITOR_A_ID, mentioned=True, first_position=0, effective_rank=2),
+            ),
+        )
+    ]
+
+    rows = compute_prompt_competitiveness_rows(
+        answers,
+        target_brand_id=TARGET_BRAND_ID,
+        competitor_brand_ids=(COMPETITOR_A_ID,),
+    )
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.prompt_id == 501
+    assert row.target_rank is None
+    assert row.target_first is None
+
+
 def test_prompt_competitiveness_rows_are_idempotent():
     answers = [
         make_answer(

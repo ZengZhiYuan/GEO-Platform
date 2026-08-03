@@ -830,7 +830,7 @@ def _seed_board_run(
                 summary_json={
                     "metrics": {
                         # Task 8：快照须带 v2 + organic_brand 元数据，否则门禁触发重算
-                        "calculation_version": 2,
+                        "calculation_version": 3,
                         "metric_scope": "organic_brand",
                         "brand_metrics": brand_metrics,
                     }
@@ -994,7 +994,7 @@ def _seed_molizhishu_competitor_run(session_factory) -> dict[str, Any]:
                 summary_json={
                     "metrics": {
                         # Task 8：快照须带 v2 + organic_brand 元数据
-                        "calculation_version": 2,
+                        "calculation_version": 3,
                         "metric_scope": "organic_brand",
                         "brand_metrics": [
                             _brand_metric(
@@ -1216,7 +1216,7 @@ def test_competitor_analysis_rank_score_pools_platform_numerators(
                     "metrics": {
                         # Task 8：第二平台快照同样须带 v2 + organic_brand 元数据，
                         # 否则门禁触发重算（无答案可重算 -> 不能跨平台池化分子）
-                        "calculation_version": 2,
+                        "calculation_version": 3,
                         "metric_scope": "organic_brand",
                         "brand_metrics": [
                             _brand_metric(
@@ -1586,7 +1586,7 @@ def _seed_molizhishu_global_rank_run(
                     summary_json={
                         "metrics": {
                             # Task 8：快照须带 v2 + organic_brand 元数据
-                            "calculation_version": 2,
+                            "calculation_version": 3,
                             "metric_scope": "organic_brand",
                             "brand_metrics": metric_rows,
                         }
@@ -2158,7 +2158,7 @@ def test_competitor_analysis_brand_directed_answers_excluded_from_brand_board(
                 valid_answer_count=1,
                 summary_json={
                     "metrics": {
-                        "calculation_version": 2,
+                        "calculation_version": 3,
                         "metric_scope": "organic_brand",
                         "brand_metrics": [],
                     }
@@ -2485,7 +2485,7 @@ def _seed_period_board_project(
                     status="completed",
                     summary_json={
                         "metrics": {
-                            "calculation_version": 2,
+                            "calculation_version": 3,
                             "metric_scope": "organic_brand",
                             "brand_metrics": brand_metrics,
                         }

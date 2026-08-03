@@ -34,6 +34,8 @@ def resolve_brand_rank(answer: AnswerInput, brand_id: int) -> int | None:
     if answer.rank_source == RANK_SOURCE_MOLIZHISHU:
         for mention in answer.brand_mentions:
             if mention.brand_id == brand_id:
+                if not mention.is_mentioned:
+                    return None  # 未提及无排名（严格文本口径）
                 return mention.effective_rank
         return None
     return _local_relative_rank(answer, brand_id)
