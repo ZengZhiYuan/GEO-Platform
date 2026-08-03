@@ -304,6 +304,40 @@ def test_compute_brand_rank_rate_top10_uses_relative_rank():
     assert top10.rate == Decimal("0.666667")
 
 
+def test_compute_brand_rank_rate_requires_mention_for_molizhishu():
+    # molizhishu：provider 排名仅提供排名值；文本未提及（is_mentioned=False）不进入 Top N 分子
+    answers = [
+        make_answer(
+            answer_id=1,
+            rank_source="molizhishu",
+            brand_mentions=(
+                mention(TARGET_BRAND_ID, mentioned=False, effective_rank=2),
+            ),
+        ),
+        make_answer(
+            answer_id=2,
+            rank_source="molizhishu",
+            brand_mentions=(
+                mention(
+                    TARGET_BRAND_ID,
+                    mentioned=True,
+                    first_position=0,
+                    effective_rank=2,
+                ),
+            ),
+        ),
+    ]
+    top1 = compute_brand_rank_rate(
+        answers, target_brand_id=TARGET_BRAND_ID, max_rank=1
+    )
+    top3 = compute_brand_rank_rate(
+        answers, target_brand_id=TARGET_BRAND_ID, max_rank=3
+    )
+    assert top1.numerator == 0  # answer2 排名 2 不命中 Top1
+    assert top3.numerator == 1  # 仅 answer2（提及+排名 2）计入
+    assert top3.denominator == 2
+
+
 def test_compute_target_extended_metrics_covers_empty_multi_brand_and_mentions():
     empty = compute_target_extended_metrics(
         [],
@@ -357,8 +391,8 @@ def test_compute_target_extended_metrics_covers_empty_multi_brand_and_mentions()
     assert extended["negative_rate"].rate == Decimal("0")
 
 
-def test_brand_rank_rate_uses_effective_rank_for_molizhishu():
-    # molizhishu：TopN 基于 effective_rank（provider 绝对排名）；null 进入分母不进入分子
+def test_brand_rank_rate_requires_mention_for_molizhishu():
+    # molizhishu：provider 排名仅在文本提及时生效；未提及不进入 Top N 分子
     answers = [
         make_answer(
             answer_id=1,
@@ -382,9 +416,9 @@ def test_brand_rank_rate_uses_effective_rank_for_molizhishu():
     top3 = compute_brand_rank_rate(
         answers, target_brand_id=TARGET_BRAND_ID, max_rank=3
     )
-    assert top1.numerator == 1
+    assert top1.numerator == 0
     assert top1.denominator == 3
-    assert top3.numerator == 2
+    assert top3.numerator == 0
     assert top3.denominator == 3
 
 
