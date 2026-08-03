@@ -5757,7 +5757,9 @@ def test_dashboard_overview_full_platform_filter_equals_unfiltered_payload(
 ):
     """全量平台过滤与无过滤 payload 一致——归一化共享缓存 key 的正确性前提。
 
-    multi_platform_analyzed_run 的平台集为 (qwen, deepseek)，seed 顺序即排序序。"""
+    multi_platform_analyzed_run 的平台集为 (qwen, deepseek)；请求故意乱序传入
+    ["deepseek", "qwen"]：旧代码（不归一化）下过滤路径按请求序迭代，与无过滤
+    路径（run.platform_codes 序）payload 不等，用例失败——真实 Red→Green 守卫。"""
     project_id = multi_platform_analyzed_run["project_id"]
     base = f"/api/geo-monitoring/projects/{project_id}/dashboard/overview"
     unfiltered = client.get(base).json()["data"]
