@@ -1,7 +1,5 @@
 """调度测试夹具。"""
 
-import os
-
 import pytest
 
 from app.core.config import get_settings
@@ -25,9 +23,10 @@ def seed_platforms(session_factory, disabled: set[str] | None = None) -> None:
         db.commit()
 
 
-def _configure_molizhishu_runtime(session_factory) -> None:
-    os.environ["MOLIZHISHU_ENABLED"] = "true"
-    os.environ["MOLIZHISHU_API_TOKEN"] = "test-molizhishu-token"
+def _configure_molizhishu_runtime(session_factory, monkeypatch) -> None:
+    # monkeypatch 负责在测试结束后还原 MOLIZHISHU 环境变量，避免污染后续测试。
+    monkeypatch.setenv("MOLIZHISHU_ENABLED", "true")
+    monkeypatch.setenv("MOLIZHISHU_API_TOKEN", "test-molizhishu-token")
     get_settings.cache_clear()
     collection_service.configure_runtime(
         collection_service.build_default_runtime(
@@ -60,8 +59,8 @@ def active_prompt_setup(client, project_id: int, prompt_count: int = 1) -> dict:
 
 
 @pytest.fixture
-def schedule_setup(client, session_factory, project_id):
-    _configure_molizhishu_runtime(session_factory)
+def schedule_setup(client, session_factory, project_id, monkeypatch):
+    _configure_molizhishu_runtime(session_factory, monkeypatch)
     disabled = {
         platform["platform_code"]
         for platform in DEFAULT_PLATFORMS
