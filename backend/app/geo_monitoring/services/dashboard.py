@@ -2452,6 +2452,15 @@ def build_dashboard_overview(
         start_at=start_at,
         end_at=end_at,
     )
+    # 请求平台 == anchor run 实际全量采集平台时，过滤与无过滤语义等价：
+    # 归一化为无过滤 canonical 缓存并复用预热 payload；超集/子集保持过滤、绕过缓存。
+    if (
+        platform_codes
+        and scope.anchor_run_id is not None
+        and sorted(platform_codes)
+        == sorted(get_run(db, scope.anchor_run_id).platform_codes or [])
+    ):
+        platform_codes = None
     # 固定响应形状版本：预览区已收缩，旧缓存 key 不得继续返回被移除字段。
     params: dict[str, Any] = {"shape": "overview_preview_v2"}
     if platform_codes or normalize_id_list(prompt_ids) is not None:

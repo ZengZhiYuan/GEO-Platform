@@ -5633,3 +5633,18 @@ def test_dashboard_overview_non_full_platform_set_keeps_filtered_cache_params(
     )
     assert captured["params"]["platform_codes"] == sorted(requested)
     assert captured["params"] != {"shape": "overview_preview_v2"}
+
+
+def test_dashboard_overview_full_platform_filter_equals_unfiltered_payload(
+    client, multi_platform_analyzed_run
+):
+    """全量平台过滤与无过滤 payload 一致——归一化共享缓存 key 的正确性前提。
+
+    multi_platform_analyzed_run 的平台集为 (qwen, deepseek)，seed 顺序即排序序。"""
+    project_id = multi_platform_analyzed_run["project_id"]
+    base = f"/api/geo-monitoring/projects/{project_id}/dashboard/overview"
+    unfiltered = client.get(base).json()["data"]
+    full = client.get(
+        base, params={"platform_codes": ["qwen", "deepseek"]}
+    ).json()["data"]
+    assert full == unfiltered
