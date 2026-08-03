@@ -5,20 +5,16 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from datetime import datetime
-
-from urllib.parse import urlparse
-
-from app.core.config import settings
-from app.core.timezone import now_store
 from decimal import Decimal
 from typing import Any, Protocol
+from urllib.parse import urlparse
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-AnalysisState = dict[str, Any]
-
+from app.core.config import settings
+from app.core.timezone import now_store
 from app.geo_monitoring.agents.llm import (
-    AgentLLMClient,
     AgentLLMError,
     AgentLLMFailure,
     AgentLLMRequest,
@@ -44,6 +40,14 @@ from app.geo_monitoring.analysis.metrics import (
     compute_rate,
     filter_valid_answers,
 )
+from app.geo_monitoring.analysis.scopes import (
+    ALL_VALID_METRIC_SCOPE,
+    BRAND_METRIC_SCOPE,
+    CALCULATION_VERSION,
+    ProviderAnswerScope,
+    metric_snapshot_json,
+    read_contains_brand_snapshot,
+)
 from app.geo_monitoring.analysis.provider_rankings import (
     build_brand_mentions,
     rank_source_for,
@@ -63,6 +67,8 @@ from app.geo_monitoring.services.analysis import (
 from app.geo_monitoring.services.provider_brand_analysis import (
     aggregate_all_observed_brand_rankings,
 )
+
+AnalysisState = dict[str, Any]
 
 
 class LLMClientProtocol(Protocol):
@@ -141,12 +147,18 @@ def _answer_input_from_row(
     *,
     collection_source: str = "official",
 ) -> AnswerInput:
+    # Task 5：严格读取 QueryTask.request_json.contains_brand 快照。
+    # 历史数据缺失/非严格 bool 一律 ValueError，强制修复。
+    contains_brand = read_contains_brand_snapshot(
+        answer.task.request_json if answer.task is not None else None
+    )
     return AnswerInput(
         answer_id=answer.id,
         prompt_id=answer.prompt_id,
         platform_code=answer.platform_code,
         task_status=task_status,
         normalized_text=answer.normalized_text or "",
+        contains_brand=contains_brand,
         brand_mentions=build_brand_mentions(answer, collection_source=collection_source),
         citations=tuple(
             CitationInput(
@@ -242,7 +254,6 @@ def calculate_metrics(state: AnalysisState) -> AnalysisState:
         return {}
 
     answers = [_deserialize_answer(item) for item in state["answers"]]
-    valid_answers = filter_valid_answers(answers)
     brands = tuple(
         BrandProfile(
             brand_id=brand_id,
@@ -488,6 +499,45 @@ def generate_insights(state: AnalysisState, *, llm_client: LLMClientProtocol) ->
     }
 
 
+def extract_brand_sentiment(
+    state: AnalysisState,
+    *,
+    db: Session,
+    llm_client: LLMClientProtocol,
+) -> AnalysisState:
+    """对 Prompt 命中目标品牌/别名的回答提取情绪短语。
+
+    失败只写 extraction=failed，不写入 platform_failures，不改变主 run 状态。
+    """
+    if state.get("analysis_status") == "skipped":
+        return {}
+
+    from app.geo_monitoring.services.brand_sentiment import (
+        extract_brand_sentiment_for_run,
+    )
+
+    valid_answers = [
+        item
+        for item in (state.get("answers") or [])
+        if (item.get("normalized_text") or "").strip()
+    ]
+    summary = asyncio.run(
+        extract_brand_sentiment_for_run(
+            db,
+            run_id=state["run_id"],
+            project_id=state["project_id"],
+            brand_id=state["target_brand_id"],
+            brand_name=state["target_brand_name"],
+            aliases=tuple(state.get("target_aliases") or ()),
+            platform_codes=list(state.get("platform_codes") or []),
+            prompt_set_version=state["prompt_set_version"],
+            answers=valid_answers,
+            llm_client=llm_client,
+        )
+    )
+    return {"brand_sentiment_summary": summary}
+
+
 # 将分析结果持久化到数据库并更新运行状态
 def _orchestrator_started_at(run: MonitorRun) -> datetime | None:
     """读取 begin_run_analysis 写入的真实开始时间（store naive），缺失返回 None。"""
@@ -633,6 +683,8 @@ def _deserialize_answer(payload: dict[str, Any]) -> AnswerInput:
         platform_code=payload["platform_code"],
         task_status=payload["task_status"],
         normalized_text=payload["normalized_text"],
+        # 序列化态允许缺失（旧版本运行时状态恢复容错），生产路径由 _answer_input_from_row 严格写入
+        contains_brand=payload.get("contains_brand", False),
         brand_mentions=tuple(
             BrandMentionInput(**mention) for mention in payload.get("brand_mentions", [])
         ),
@@ -695,6 +747,9 @@ def _deserialize_platform_metrics(payload: dict[str, Any]) -> PlatformMetricsOut
     return PlatformMetricsOutput(
         platform_code=payload["platform_code"],
         valid_answer_count=int(payload["valid_answer_count"]),
+        # 旧版本序列化态可能不含这两个字段，使用 .get(..., 0) 容错（仅状态恢复路径）
+        brand_metric_answer_count=int(payload.get("brand_metric_answer_count", 0)),
+        excluded_brand_answer_count=int(payload.get("excluded_brand_answer_count", 0)),
         brand_visibility=_rate(payload["brand_visibility"]),
         brand_top1_mention_rate=_rate(payload["brand_top1_mention_rate"]),
         brand_top3_mention_rate=_rate(payload["brand_top3_mention_rate"]),
@@ -774,6 +829,15 @@ def _deserialize_platform_metrics(payload: dict[str, Any]) -> PlatformMetricsOut
                 mention_rate_percent=Decimal(row["mention_rate_percent"])
                 if row.get("mention_rate_percent") is not None
                 else None,
+                brand_top1_mention_rate=_rate(
+                    row.get("brand_top1_mention_rate") or empty_rate
+                ),
+                brand_top3_mention_rate=_rate(
+                    row.get("brand_top3_mention_rate") or empty_rate
+                ),
+                brand_top10_mention_rate=_rate(
+                    row.get("brand_top10_mention_rate") or empty_rate
+                ),
                 average_mention_rank=Decimal(row["average_mention_rank"])
                 if row.get("average_mention_rank") is not None
                 else None,
@@ -924,6 +988,12 @@ def _upsert_platform_analysis(
         target_first_count,
         metrics.brand_visibility.numerator,
     )
+    # Task 5：在 metrics 子字典中注入版本与样本池元数据，
+    # 与三个计数一起落入 PlatformAnalysis.summary_json["metrics"]。
+    # 注：序列化后注入而非扩展 DTO，避免污染 PlatformMetricsOutput 字段集合。
+    metrics_dict = serialize_state({"metrics": metrics})["metrics"]
+    metrics_dict["calculation_version"] = CALCULATION_VERSION
+    metrics_dict["metric_scope"] = BRAND_METRIC_SCOPE
     payload = {
         "run_id": run_id,
         "platform_code": platform_code,
@@ -942,7 +1012,7 @@ def _upsert_platform_analysis(
         "improvement_json": insights.get("insights"),
         "summary_json": {
             "risk": insights.get("risk"),
-            "metrics": serialize_state({"metrics": metrics})["metrics"],
+            "metrics": metrics_dict,
         },
         "status": status,
     }
@@ -1176,24 +1246,37 @@ def _upsert_metric_snapshots(
     prompt_set_version: str,
     metrics: PlatformMetricsOutput,
 ) -> None:
-    metric_rows: dict[str, Any] = {
+    # Task 5：统一构造样本池计数三件套，所有快照共用。
+    counts = {
+        "valid_answer_count": metrics.valid_answer_count,
+        "brand_metric_answer_count": metrics.brand_metric_answer_count,
+        "excluded_brand_answer_count": metrics.excluded_brand_answer_count,
+    }
+
+    # RateMetric 类指标：自然品牌池 vs 全量池
+    # 自然品牌池指标（denominator 已是 brand_metric_answer_count）：
+    organic_rate_rows: dict[str, Any] = {
         "brand_visibility": metrics.brand_visibility,
         "brand_top1_mention_rate": metrics.brand_top1_mention_rate,
         "brand_top3_mention_rate": metrics.brand_top3_mention_rate,
         "brand_top10_mention_rate": metrics.brand_top10_mention_rate,
+    }
+    # 全量池指标（denominator 是 valid_answer_count）：
+    all_valid_rate_rows: dict[str, Any] = {
         "citation_rate": metrics.citation_rate,
         "source_coverage": metrics.source_coverage,
         "positive_rate": metrics.positive_rate,
         "neutral_rate": metrics.neutral_rate,
         "negative_rate": metrics.negative_rate,
     }
-    scalar_rows: dict[str, Decimal | None | int] = {
-        "average_mention_rank": metrics.average_mention_rank,
-        "share_of_voice": metrics.share_of_voice,
-        "brand_mention_total_count": metrics.brand_mention_total_count,
-    }
-    for metric_code, metric in metric_rows.items():
-        payload = {
+
+    def _rate_payload(
+        metric_code: str,
+        metric: Any,
+        *,
+        metric_scope: str,
+    ) -> dict[str, Any]:
+        return {
             "project_id": project_id,
             "run_id": run_id,
             "platform_code": metrics.platform_code,
@@ -1203,11 +1286,15 @@ def _upsert_metric_snapshots(
             "numerator": Decimal(metric.numerator),
             "denominator": Decimal(metric.denominator),
             "metric_value": metric.rate,
-            "metric_json": serialize_state({"metric": metric})["metric"],
+            "metric_json": metric_snapshot_json(
+                metric, metric_scope=metric_scope, counts=counts
+            ),
             "prompt_set_version": prompt_set_version,
             "is_comparable": True,
             "completeness_rate": _decimal(metrics.brand_visibility.rate),
         }
+
+    for metric_code, metric in organic_rate_rows.items():
         _save_metric_snapshot(
             db,
             project_id=project_id,
@@ -1215,13 +1302,35 @@ def _upsert_metric_snapshots(
             platform_code=metrics.platform_code,
             prompt_id=None,
             metric_code=metric_code,
-            payload=payload,
+            payload=_rate_payload(
+                metric_code, metric, metric_scope=BRAND_METRIC_SCOPE
+            ),
+        )
+    for metric_code, metric in all_valid_rate_rows.items():
+        _save_metric_snapshot(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            platform_code=metrics.platform_code,
+            prompt_id=None,
+            metric_code=metric_code,
+            payload=_rate_payload(
+                metric_code, metric, metric_scope=ALL_VALID_METRIC_SCOPE
+            ),
         )
 
-    for metric_code, value in scalar_rows.items():
+    # 标量指标：平均名次 / SOV 是品牌自然池衍生；brand_mention_total_count 是计数值，
+    # 按 brief 其 denominator 应为 brand_metric_answer_count（不是 valid_answer_count）。
+    organic_scalar_rows: dict[str, Decimal | None | int] = {
+        "average_mention_rank": metrics.average_mention_rank,
+        "share_of_voice": metrics.share_of_voice,
+        "brand_mention_total_count": metrics.brand_mention_total_count,
+    }
+    for metric_code, value in organic_scalar_rows.items():
         if metric_code == "brand_mention_total_count":
             numerator = Decimal(int(value))
-            denominator = Decimal(metrics.valid_answer_count)
+            # Task 5：count 类指标的 denominator 改为自然品牌样本池大小
+            denominator = Decimal(metrics.brand_metric_answer_count)
             metric_value = numerator
         else:
             numerator = None
@@ -1237,7 +1346,9 @@ def _upsert_metric_snapshots(
             "numerator": numerator,
             "denominator": denominator,
             "metric_value": metric_value,
-            "metric_json": serialize_state({"metric": value})["metric"],
+            "metric_json": metric_snapshot_json(
+                value, metric_scope=BRAND_METRIC_SCOPE, counts=counts
+            ),
             "prompt_set_version": prompt_set_version,
             "is_comparable": True,
             "completeness_rate": _decimal(metrics.brand_visibility.rate),
@@ -1252,9 +1363,13 @@ def _upsert_metric_snapshots(
             payload=payload,
         )
 
+    # 品牌维度 BrandMetricsRow：所有指标均属于自然品牌池
     for row in metrics.brand_metrics:
-        brand_metric_rows = {
+        brand_metric_rows: dict[str, Any] = {
             "brand_mention_rate": row.mention_rate,
+            "brand_top1_mention_rate": row.brand_top1_mention_rate,
+            "brand_top3_mention_rate": row.brand_top3_mention_rate,
+            "brand_top10_mention_rate": row.brand_top10_mention_rate,
             "average_mention_rank": row.average_mention_rank,
             "share_of_voice": row.share_of_voice,
             "brand_mention_total_count": row.mention_count,
@@ -1269,9 +1384,12 @@ def _upsert_metric_snapshots(
                     "brand_id": row.brand_id,
                     "metric_code": metric_code,
                     "numerator": Decimal(metric),
-                    "denominator": Decimal(metrics.valid_answer_count),
+                    # Task 5：count 类 denominator 改为自然品牌样本池大小
+                    "denominator": Decimal(metrics.brand_metric_answer_count),
                     "metric_value": Decimal(metric),
-                    "metric_json": serialize_state({"metric": metric})["metric"],
+                    "metric_json": metric_snapshot_json(
+                        metric, metric_scope=BRAND_METRIC_SCOPE, counts=counts
+                    ),
                     "prompt_set_version": prompt_set_version,
                     "is_comparable": True,
                     "completeness_rate": _decimal(metrics.brand_visibility.rate),
@@ -1287,7 +1405,9 @@ def _upsert_metric_snapshots(
                     "numerator": None,
                     "denominator": None,
                     "metric_value": metric,
-                    "metric_json": serialize_state({"metric": metric})["metric"],
+                    "metric_json": metric_snapshot_json(
+                        metric, metric_scope=BRAND_METRIC_SCOPE, counts=counts
+                    ),
                     "prompt_set_version": prompt_set_version,
                     "is_comparable": True,
                     "completeness_rate": _decimal(metrics.brand_visibility.rate),
@@ -1303,7 +1423,9 @@ def _upsert_metric_snapshots(
                     "numerator": None,
                     "denominator": None,
                     "metric_value": metric,
-                    "metric_json": serialize_state({"metric": metric})["metric"],
+                    "metric_json": metric_snapshot_json(
+                        metric, metric_scope=BRAND_METRIC_SCOPE, counts=counts
+                    ),
                     "prompt_set_version": prompt_set_version,
                     "is_comparable": True,
                     "completeness_rate": _decimal(metrics.brand_visibility.rate),
@@ -1319,7 +1441,9 @@ def _upsert_metric_snapshots(
                     "numerator": Decimal(metric.numerator),
                     "denominator": Decimal(metric.denominator),
                     "metric_value": metric.rate,
-                    "metric_json": serialize_state({"metric": metric})["metric"],
+                    "metric_json": metric_snapshot_json(
+                        metric, metric_scope=BRAND_METRIC_SCOPE, counts=counts
+                    ),
                     "prompt_set_version": prompt_set_version,
                     "is_comparable": True,
                     "completeness_rate": _decimal(metrics.brand_visibility.rate),
@@ -1336,6 +1460,8 @@ def _upsert_metric_snapshots(
             )
 
     # 排名竞争力得分：平台级 + 品牌维度，复用 geo_metric_snapshot 通用结构
+    # metric_snapshot_json 通过 **payload 展开，保证 RankCompetitivenessMetric 的
+    # decay_factor / rank_value_sum 等键保持顶层位置（趋势读取契约）。
     def save_rank_score(
         metric: RankCompetitivenessMetric,
         *,
@@ -1351,7 +1477,9 @@ def _upsert_metric_snapshots(
             "numerator": metric.rank_value_sum,
             "denominator": Decimal(metric.denominator),
             "metric_value": metric.score,
-            "metric_json": serialize_state({"metric": metric})["metric"],
+            "metric_json": metric_snapshot_json(
+                metric, metric_scope=BRAND_METRIC_SCOPE, counts=counts
+            ),
             "prompt_set_version": prompt_set_version,
             "is_comparable": True,
             "completeness_rate": _decimal(metrics.brand_visibility.rate),
@@ -1371,6 +1499,7 @@ def _upsert_metric_snapshots(
     for row in metrics.brand_metrics:
         save_rank_score(row.rank_competitiveness, brand_id=row.brand_id)
 
+    # 推荐率：基于全量有效回答，标记为 all_valid
     recommendation = metrics.recommendation
     payload = {
         "project_id": project_id,
@@ -1382,7 +1511,9 @@ def _upsert_metric_snapshots(
         "numerator": Decimal(recommendation.combined_numerator),
         "denominator": Decimal(recommendation.denominator),
         "metric_value": recommendation.combined_rate,
-        "metric_json": serialize_state({"metric": recommendation})["metric"],
+        "metric_json": metric_snapshot_json(
+            recommendation, metric_scope=ALL_VALID_METRIC_SCOPE, counts=counts
+        ),
         "prompt_set_version": prompt_set_version,
         "is_comparable": True,
         "completeness_rate": _decimal(metrics.brand_visibility.rate),
@@ -1440,6 +1571,7 @@ def _upsert_run_comprehensive_rank_snapshots(
         platform_codes=None,
         start_at=None,
         end_at=None,
+        answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
     )
     written_keys |= {
         (None, brand_id)
@@ -1463,6 +1595,7 @@ def _upsert_run_comprehensive_rank_snapshots(
             platform_codes=[code],
             start_at=None,
             end_at=None,
+            answer_scope=ProviderAnswerScope.ORGANIC_BRAND,
         )
         written_keys |= {
             (code, brand_id)

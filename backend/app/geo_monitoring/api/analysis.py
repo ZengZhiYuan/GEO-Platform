@@ -77,6 +77,14 @@ def _summary_count(row: PlatformAnalysis, metric_code: str) -> int:
 
 
 
+def _summary_metric_int(row: PlatformAnalysis, key: str) -> int:
+    # Task 5：从 summary_json["metrics"] 读取裸整数计数（valid/brand_metric/excluded_brand）
+    metrics = (row.summary_json or {}).get("metrics") or {}
+    return int(metrics.get(key) or 0)
+
+
+
+
 
 # 将平台分析 ORM 行序列化为 API 响应字段
 
@@ -89,6 +97,11 @@ def _platform_analysis_payload(row: PlatformAnalysis) -> dict:
         "status": row.status,
 
         "valid_answer_count": row.valid_answer_count,
+
+        # Task 5：暴露品牌指标样本池计数，供前端展示样本池分布
+        "brand_metric_answer_count": _summary_metric_int(row, "brand_metric_answer_count"),
+
+        "excluded_brand_answer_count": _summary_metric_int(row, "excluded_brand_answer_count"),
 
         "data_completeness_rate": str(row.data_completeness_rate),
 

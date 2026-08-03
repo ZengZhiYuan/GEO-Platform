@@ -13,6 +13,7 @@ from app.geo_monitoring.services.answer_metadata import (
     build_answer_metadata_fields,
     truncate_text,
 )
+from app.geo_monitoring.services.metadata import resolve_prompt_type_label
 
 
 # 按 ID 查询答案，不存在则抛业务异常
@@ -23,20 +24,33 @@ def get_answer(db: Session, answer_id: int) -> Answer:
     return answer
 
 
-def _load_prompt_for_answer(db: Session, answer: Answer) -> Prompt:
-    prompt = db.execute(
-        select(Prompt).where(
-            Prompt.id == answer.prompt_id,
-            Prompt.is_deleted.is_(False),
+def _load_prompts_by_ids(db: Session, prompt_ids: set[int]) -> dict[int, Prompt]:
+    if not prompt_ids:
+        return {}
+    rows = (
+        db.execute(
+            select(Prompt).where(
+                Prompt.id.in_(prompt_ids),
+                Prompt.is_deleted.is_(False),
+            )
         )
-    ).scalar_one_or_none()
+        .scalars()
+        .all()
+    )
+    return {prompt.id: prompt for prompt in rows}
+
+
+def _load_prompt_for_answer(db: Session, answer: Answer) -> Prompt:
+    prompt = _load_prompts_by_ids(db, {answer.prompt_id}).get(answer.prompt_id)
     if prompt is None:
         raise BusinessException(message="监测问题不存在", code=40400)
     return prompt
 
 
-def build_answer_detail_read(db: Session, answer: Answer) -> AnswerDetailRead:
-    prompt = _load_prompt_for_answer(db, answer)
+def build_answer_detail_read(
+    db: Session, answer: Answer, *, prompt: Prompt | None = None
+) -> AnswerDetailRead:
+    resolved_prompt = prompt if prompt is not None else _load_prompt_for_answer(db, answer)
     base = AnswerRead.model_validate(answer).model_dump()
     metadata = build_answer_metadata_fields(answer.raw_response_json)
     reasoning = answer.reasoning
@@ -51,8 +65,9 @@ def build_answer_detail_read(db: Session, answer: Answer) -> AnswerDetailRead:
     )
     return AnswerDetailRead(
         **base,
-        prompt_text=prompt.prompt_text,
-        prompt_type=prompt.prompt_type,
+        prompt_text=resolved_prompt.prompt_text,
+        prompt_type=resolved_prompt.prompt_type,
+        prompt_type_label=resolve_prompt_type_label(resolved_prompt.prompt_type),
         reasoning_text=reasoning_text,
         reasoning_summary=reasoning_summary,
         reasoning_content=reasoning_content,
@@ -65,6 +80,39 @@ def build_answer_detail_read(db: Session, answer: Answer) -> AnswerDetailRead:
 # 获取答案详情 DTO
 def get_answer_detail(db: Session, answer_id: int) -> AnswerDetailRead:
     return build_answer_detail_read(db, get_answer(db, answer_id))
+
+
+# 按 ID 列表批量获取答案详情；去重保序，全部未命中则 404
+def list_answer_details(db: Session, answer_ids: list[int]) -> list[AnswerDetailRead]:
+    ordered_unique: list[int] = []
+    seen: set[int] = set()
+    for answer_id in answer_ids:
+        if answer_id < 1 or answer_id in seen:
+            continue
+        seen.add(answer_id)
+        ordered_unique.append(answer_id)
+    if not ordered_unique:
+        raise BusinessException(message="答案不存在", code=40400)
+
+    answers = answer_repo.list_by_ids(db, ordered_unique)
+    by_id = {answer.id: answer for answer in answers}
+    prompts_by_id = _load_prompts_by_ids(
+        db, {answer.prompt_id for answer in answers}
+    )
+
+    items: list[AnswerDetailRead] = []
+    for answer_id in ordered_unique:
+        answer = by_id.get(answer_id)
+        if answer is None:
+            continue
+        prompt = prompts_by_id.get(answer.prompt_id)
+        if prompt is None:
+            # 与「部分 ID 不存在」一致：跳过无法组装详情的行，不拖垮整批
+            continue
+        items.append(build_answer_detail_read(db, answer, prompt=prompt))
+    if not items:
+        raise BusinessException(message="答案不存在", code=40400)
+    return items
 
 
 # 分页列出某次运行下的答案

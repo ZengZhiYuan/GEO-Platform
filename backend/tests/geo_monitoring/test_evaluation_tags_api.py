@@ -124,6 +124,7 @@ def _seed_prompt_with_tagged_answers(db) -> dict[str, Any]:
             status="success",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -208,6 +209,7 @@ def _seed_prompt_with_neutral_answers(db, *, answer_count: int = 3) -> dict[str,
             status="success",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -318,6 +320,7 @@ def test_evaluation_tags_run_id_filter(client, session_factory):
             status="success",
             completed_at=now,
             finished_at=now,
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.flush()
@@ -380,6 +383,7 @@ def test_evaluation_tags_time_range_filter(client, session_factory):
         f"/api/geo-monitoring/projects/{seeded['project_id']}/"
         f"conversation-questions/{seeded['prompt_id']}/evaluation-tags",
         params={
+            "run_id": seeded["run_id"],
             "start_at": early_time.isoformat(),
             "end_at": (early_time + timedelta(hours=1)).isoformat(),
         },
@@ -625,4 +629,256 @@ def test_evaluation_tags_llm_error_does_not_leak_api_key(
     assert payload["code"] == 0, payload
     joined = " ".join(record.message for record in caplog.records)
     assert _LLM_API_KEY not in joined
+
+
+# ---------------------------------------------------------------------------
+# Task 5: selection_fingerprint 缓存隔离 + LLM 输入截断
+# ---------------------------------------------------------------------------
+
+
+def _seed_five_run_neutral_answers(db) -> dict[str, Any]:
+    """五日各 1 条回答，供构造相同 min/max Answer ID、不同中间集合的 scope。"""
+    project = MonitorProject(
+        project_name="评价标签期间缓存",
+        industry="文旅演艺",
+        status="active",
+        timezone="Asia/Shanghai",
+    )
+    db.add(project)
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="标签期间集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="q-period-tags",
+        prompt_text="某品牌整体评价如何？",
+        prompt_type="brand_sentiment",
+    )
+    db.add(prompt)
+    db.flush()
+
+    db.add(
+        AIPlatform(
+            platform_code="qwen",
+            platform_name="qwen",
+            model_name="qwen-model",
+            enabled=True,
+        )
+    )
+
+    run_ids: list[int] = []
+    answer_ids: list[int] = []
+    for day in range(1, 6):
+        completed_at = datetime(2026, 7, day, 12, 0, 0)
+        run = MonitorRun(
+            run_no=f"RUN-TAGS-PERIOD-{day}",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+            completed_at=completed_at,
+            finished_at=completed_at,
+        )
+        db.add(run)
+        db.flush()
+        run_ids.append(run.id)
+        task = QueryTask(
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="qwen",
+            idempotency_key=f"tags-period-{run.id}",
+            status="success",
+            completed_at=completed_at,
+            finished_at=completed_at,
+        )
+        db.add(task)
+        db.flush()
+        answer = Answer(
+            task_id=task.id,
+            platform_code="qwen",
+            prompt_id=prompt.id,
+            raw_text=f"第 {day} 天普通反馈，无预置关键词。",
+            normalized_text=f"第 {day} 天普通反馈，无预置关键词。",
+            model_name="qwen-model",
+            collected_at=completed_at,
+        )
+        db.add(answer)
+        db.flush()
+        answer_ids.append(answer.id)
+
+    db.commit()
+    return {
+        "project_id": project.id,
+        "prompt_id": prompt.id,
+        "run_ids": run_ids,
+        "answer_ids": answer_ids,
+        "anchor_run_id": run_ids[-1],
+    }
+
+
+def test_evaluation_tags_llm_cache_misses_for_scopes_with_same_answer_id_bounds(
+    session_factory, monkeypatch
+):
+    """相同 min/max Answer ID、不同中间集合的 scope 不得命中同一 LLM 缓存。"""
+    with session_factory() as db:
+        seeded = _seed_five_run_neutral_answers(db)
+        answer_ids = seeded["answer_ids"]
+        run_ids = seeded["run_ids"]
+
+    # 集合 A: ids[0], ids[1], ids[4]；集合 B: ids[0], ids[3], ids[4]
+    # 二者 len/min/max 相同，旧 fingerprint 会碰撞。
+    set_a = (run_ids[0], run_ids[1], run_ids[4])
+    set_b = (run_ids[0], run_ids[3], run_ids[4])
+    assert {answer_ids[0], answer_ids[1], answer_ids[4]} != {
+        answer_ids[0],
+        answer_ids[3],
+        answer_ids[4],
+    }
+    assert min(answer_ids[0], answer_ids[1], answer_ids[4]) == min(
+        answer_ids[0], answer_ids[3], answer_ids[4]
+    )
+    assert max(answer_ids[0], answer_ids[1], answer_ids[4]) == max(
+        answer_ids[0], answer_ids[3], answer_ids[4]
+    )
+
+    llm_payload = {"items": [{"tag": "缓存隔离标签", "answer_indexes": [0, 1, 2]}]}
+    transport = FakeTransport(
+        [
+            _completion(json.dumps(llm_payload, ensure_ascii=False)),
+            _completion(json.dumps(llm_payload, ensure_ascii=False)),
+        ]
+    )
+    monkeypatch.setattr(
+        evaluation_tags_service,
+        "_build_evaluation_tags_llm_client",
+        lambda *args, **kwargs: create_agent_llm_client(
+            AgentLLMConfig(
+                base_url=_LLM_BASE_URL,
+                api_key=_LLM_API_KEY,
+                model=_LLM_MODEL,
+                timeout_seconds=5.0,
+                max_attempts=1,
+                max_input_chars=8000,
+            ),
+            transport=transport,
+        ),
+    )
+    monkeypatch.setattr(
+        evaluation_tags_service,
+        "_get_evaluation_tags_settings",
+        lambda settings=None: _llm_settings(),
+    )
+
+    with session_factory() as db:
+        first = evaluation_tags_service.cluster_evaluation_tags(
+            db,
+            seeded["project_id"],
+            seeded["prompt_id"],
+            run_id=seeded["anchor_run_id"],
+            run_ids=set_a,
+            selection_fingerprint="scope-a-fingerprint",
+            cluster_method="llm",
+        )
+        second = evaluation_tags_service.cluster_evaluation_tags(
+            db,
+            seeded["project_id"],
+            seeded["prompt_id"],
+            run_id=seeded["anchor_run_id"],
+            run_ids=set_b,
+            selection_fingerprint="scope-b-fingerprint",
+            cluster_method="llm",
+        )
+
+    assert first["cluster_method"] == "llm"
+    assert second["cluster_method"] == "llm"
+    assert len(transport.calls) == 2
+
+
+def test_evaluation_tags_llm_input_capped_by_max_answers(
+    client, session_factory, monkeypatch
+):
+    with session_factory() as db:
+        seeded = _seed_prompt_with_neutral_answers(db, answer_count=3)
+        answers = (
+            db.query(Answer)
+            .filter(Answer.prompt_id == seeded["prompt_id"])
+            .order_by(Answer.id)
+            .all()
+        )
+        base = datetime(2026, 7, 1, 12, 0, 0, tzinfo=timezone.utc)
+        # 最旧 / 中间 / 最新：截断后应只保留最新 2 条（collected_at DESC, id DESC）
+        answers[0].collected_at = base
+        answers[1].collected_at = base + timedelta(hours=1)
+        answers[2].collected_at = base + timedelta(hours=2)
+        db.commit()
+        newest_ids = {answers[2].id, answers[1].id}
+
+    transport = FakeTransport(
+        [
+            _completion(
+                json.dumps(
+                    {"items": [{"tag": "截断标签", "answer_indexes": [0, 1]}]},
+                    ensure_ascii=False,
+                )
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        evaluation_tags_service,
+        "_build_evaluation_tags_llm_client",
+        lambda *args, **kwargs: create_agent_llm_client(
+            AgentLLMConfig(
+                base_url=_LLM_BASE_URL,
+                api_key=_LLM_API_KEY,
+                model=_LLM_MODEL,
+                timeout_seconds=5.0,
+                max_attempts=1,
+                max_input_chars=8000,
+            ),
+            transport=transport,
+        ),
+    )
+    monkeypatch.setattr(
+        evaluation_tags_service,
+        "_get_evaluation_tags_settings",
+        lambda settings=None: _llm_settings(EVALUATION_TAGS_LLM_MAX_ANSWERS=2),
+    )
+
+    payload = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/"
+        f"conversation-questions/{seeded['prompt_id']}/evaluation-tags",
+        params={"run_id": seeded["run_id"], "cluster_method": "llm"},
+    ).json()
+    assert payload["code"] == 0, payload
+    assert payload["data"]["cluster_method"] == "llm"
+    assert payload["data"]["data_scope"]["mode"] == "single_run"
+    assert len(transport.calls) == 1
+    user_content = next(
+        message["content"]
+        for message in transport.calls[0]["messages"]
+        if message["role"] == "user"
+    )
+    # snippets 按 collected_at DESC, id DESC 截断；最旧回答不得进入 LLM 输入
+    assert "这是第 3 条普通用户反馈" in user_content
+    assert "这是第 2 条普通用户反馈" in user_content
+    assert "这是第 1 条普通用户反馈" not in user_content
+    assert user_content.count("[0]") == 1
+    assert user_content.count("[1]") == 1
+    assert "[2]" not in user_content
+    assert newest_ids  # newest two answers must be the ones truncated into LLM input
 

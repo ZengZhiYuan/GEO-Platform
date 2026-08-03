@@ -194,6 +194,9 @@
       <div class="muted">
         覆盖 {{ intro.data.platform_count }} 个 AI 平台 · {{ intro.data.prompt_count }} 个问题场景 · {{ intro.data.conversation_count }} 条有效对话
       </div>
+      <div class="muted">
+        自然品牌样本 {{ intro.data.brand_metric_answer_count }} 条 · 排除品牌导向回答 {{ intro.data.excluded_brand_answer_count }} 条
+      </div>
     {%- endif -%}
 
     {%- for section in document.sections -%}

@@ -144,6 +144,30 @@ def test_project_setup_run_after_create(molizhishu_client, session_factory):
     assert data["run"]["status"] in {"pending", "collecting"}
 
 
+def test_project_setup_run_after_create_inherits_project_provider_screenshot(
+    molizhishu_client, session_factory
+):
+    """一步创建并运行：run_after_create 经 create_run 继承 monitor-setup 的项目级截图策略。"""
+    _seed_platforms(session_factory, enabled_codes=["molizhishu_doubao_web"])
+
+    payload = _setup_payload(
+        project_name="创建并运行-截图继承",
+        platform_codes=["molizhishu_doubao_web"],
+    )
+    payload["monitor_setup"]["provider_screenshot"] = 1
+    payload["run_after_create"] = True
+    response = molizhishu_client.post(
+        "/api/geo-monitoring/projects:setup", json=payload
+    ).json()
+    assert response["code"] == 0, response
+    data = response["data"]
+    assert data["run"] is not None
+    assert data["run"]["collection_source"] == "molizhishu"
+    # 项目级截图策略应落库并被新建运行继承
+    assert data["monitor_setup"]["provider_screenshot"] == 1
+    assert data["run"]["provider_screenshot"] == 1
+
+
 def test_project_setup_run_after_create_requires_activate_prompt_set(
     client, session_factory
 ):

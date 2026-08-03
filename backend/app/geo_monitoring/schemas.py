@@ -8,6 +8,12 @@ from typing import Any, Generic, Literal, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
+from app.geo_monitoring.agents.schemas import VALID_AI_QUESTION_PROMPT_TYPES
+from app.geo_monitoring.analysis.public_metrics import (
+    CompetitorMetricCode,
+    PublicMetricCode,
+)
+
 T = TypeVar("T")
 
 
@@ -388,7 +394,6 @@ class PromptCreate(BaseModel):
     prompt_text: str
     prompt_type: str = Field(default="generic", max_length=50)
     scene_tag: str | None = Field(default=None, max_length=100)
-    contains_brand: bool = False
     core_keyword_id: int | None = Field(default=None, ge=1)
     enabled: bool = True
     sort_order: int = 0
@@ -411,7 +416,6 @@ class PromptUpdate(BaseModel):
     prompt_text: str | None = None
     prompt_type: str | None = Field(default=None, max_length=50)
     scene_tag: str | None = Field(default=None, max_length=100)
-    contains_brand: bool | None = None
     core_keyword_id: int | None = Field(default=None, ge=1)
     enabled: bool | None = None
     sort_order: int | None = None
@@ -602,6 +606,7 @@ class EvaluationTagsOut(BaseModel):
     answer_count: int
     items: list[EvaluationTagItemOut] = Field(default_factory=list)
     total: int
+    data_scope: Any | None = None
 
 
 class AiBrandWordsGenerateIn(BaseModel):
@@ -676,19 +681,20 @@ class AiQuestionsGenerateIn(BaseModel):
     industry: str = Field(default="文旅演艺", max_length=100)
     competitors: list[str] = Field(default_factory=list, max_length=20)
     is_use_model: bool = Field(default=True, description="是否使用 geo_prompt_library 模板参考")
-    limit: int = Field(default=5, ge=1, le=10)
+    limit: int = Field(default=2, ge=1, le=10)
     enable_thinking: bool = Field(
         default=False,
         description="是否开启模型深度思考，默认不开启；开启后响应时间会显著增加",
     )
-    question_mode: Literal["brand", "core_keyword"] = Field(
-        default="brand",
-        description="生成模式：brand 围绕品牌名生成；core_keyword 围绕核心词生成",
-    )
-    core_keyword: str | None = Field(
+    prompt_type: str | None = Field(
         default=None,
-        max_length=100,
-        description="核心词，question_mode=core_keyword 时必填",
+        max_length=64,
+        description="指定单一问题意图；为空时生成全部五类意图",
+    )
+    core_keywords: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description="核心词列表；为空时由模型归纳；非空时必须配合 prompt_type",
     )
 
     @field_validator("brand_name", mode="before")
@@ -722,25 +728,42 @@ class AiQuestionsGenerateIn(BaseModel):
             normalized.append(cleaned)
         return list(dict.fromkeys(normalized))
 
-    @field_validator("core_keyword")
+    @field_validator("core_keywords")
     @classmethod
-    def strip_core_keyword(cls, value: str | None) -> str | None:
-        return _strip_optional(value)
+    def normalize_core_keywords(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                continue
+            cleaned = item.strip()
+            if not cleaned:
+                continue
+            if len(cleaned) > 100:
+                raise ValueError("单项长度不能超过 100")
+            normalized.append(cleaned)
+        return list(dict.fromkeys(normalized))
 
     @model_validator(mode="after")
-    def validate_question_mode(self) -> "AiQuestionsGenerateIn":
-        if self.question_mode == "brand":
-            if not self.brand_name.strip():
+    def validate_questions_payload(self) -> "AiQuestionsGenerateIn":
+        if not self.brand_name.strip():
+            raise PydanticCustomError("brand_name_required", "brand_name 不能为空")
+        if not self.competitors:
+            raise PydanticCustomError(
+                "competitors_required", "competitors 不能为空"
+            )
+        if self.prompt_type is not None:
+            if self.prompt_type not in VALID_AI_QUESTION_PROMPT_TYPES:
                 raise PydanticCustomError(
-                    "brand_name_required",
-                    "question_mode=brand 时 brand_name 不能为空",
+                    "prompt_type_invalid",
+                    "prompt_type 必须是 "
+                    "brand_sentiment|brand_info|category_sentiment|"
+                    "competitor_comparison|category_recommendation 之一",
                 )
-        elif self.question_mode == "core_keyword":
-            if not self.core_keyword or not self.core_keyword.strip():
-                raise PydanticCustomError(
-                    "core_keyword_required",
-                    "question_mode=core_keyword 时 core_keyword 不能为空",
-                )
+        elif self.core_keywords:
+            raise PydanticCustomError(
+                "core_keywords_requires_prompt_type",
+                "指定 core_keywords 时必须同时指定 prompt_type",
+            )
         return self
 
 
@@ -750,10 +773,20 @@ class AiGeneratedQuestionOut(BaseModel):
     core_keyword: str | None = None
 
 
+class AiQuestionItemOut(BaseModel):
+    sequence: int = Field(ge=1)
+    prompt_text: str
+
+
+class AiCoreKeywordGroupOut(BaseModel):
+    core_keyword: str
+    questions: list[AiQuestionItemOut] = Field(default_factory=list)
+
+
 class AiQuestionGroupOut(BaseModel):
-    core_keyword: str | None = None
-    prompt_type: str | None = None
-    questions: list[AiGeneratedQuestionOut]
+    prompt_type: str
+    prompt_type_label: str
+    core_keywords: list[AiCoreKeywordGroupOut] = Field(default_factory=list)
 
 
 class AiQuestionsGenerateOut(BaseModel):
@@ -783,7 +816,12 @@ class RunCreate(BaseModel):
         ):
             from app.core.config import settings
 
-            self.provider_screenshot = settings.MOLIZHISHU_DEFAULT_SCREENSHOT
+            # 用 object.__setattr__ 回填默认值，避免普通赋值把 provider_screenshot 写入
+            # model_fields_set，保证「客户端是否显式传值」信号在服务层 _resolve_run_provider_screenshot
+            # 中仍可区分（显式 > 项目值 > 全局默认三级优先级）。
+            object.__setattr__(
+                self, "provider_screenshot", settings.MOLIZHISHU_DEFAULT_SCREENSHOT
+            )
         return self
 
     @field_validator("platform_codes")
@@ -1040,6 +1078,7 @@ class AnswerRead(BaseModel):
 class AnswerDetailRead(AnswerRead):
     prompt_text: str
     prompt_type: str
+    prompt_type_label: str
     reasoning_text: str | None = None
     reasoning_summary: str | None = None
     reasoning_content: str | None = None
@@ -1317,6 +1356,7 @@ class MonitorSetupSave(BaseModel):
     selected_platform_codes: list[str] = Field(default_factory=list)
     deep_thinking_enabled_by_platform: dict[str, bool] = Field(default_factory=dict)
     search_enabled_by_platform: dict[str, bool] = Field(default_factory=dict)
+    provider_screenshot: StrictInt | None = None
     activate_prompt_set: bool = False
 
     @field_validator("selected_platform_codes")
@@ -1332,6 +1372,17 @@ class MonitorSetupSave(BaseModel):
         cls, value: dict[str, bool]
     ) -> dict[str, bool]:
         return {code.strip(): bool(enabled) for code, enabled in value.items() if code.strip()}
+
+    @field_validator("provider_screenshot")
+    @classmethod
+    def validate_provider_screenshot(cls, value: int | None) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("provider_screenshot 必须为整数 0、1 或 2")
+        if value not in PROVIDER_SCREENSHOT_VALUES:
+            raise ValueError("provider_screenshot 只允许 0、1 或 2")
+        return value
 
 
 class ProjectSetupCreate(BaseModel):
@@ -1370,10 +1421,14 @@ class ConversationPlatformMetricsRead(BaseModel):
 
 
 class ConversationQuestionRead(BaseModel):
+    """问题聚合行（Dashboard recent_questions 等内部复用）。"""
+
     prompt_id: int
     prompt_text: str
     prompt_type: str
     run_id: int
+    # Task 7：来自 Run 的 QueryTask.request_json.contains_brand 严格快照
+    contains_brand: bool
     conversation_at: str | None = None
     valid_answer_count: int
     visibility_rate: str | None = None
@@ -1391,12 +1446,74 @@ class ConversationQuestionRead(BaseModel):
     platform_metrics: list[ConversationPlatformMetricsRead] = Field(default_factory=list)
 
 
+class ConversationRecordRead(BaseModel):
+    """AI 对话记录主表行：一行 = 一条平台回答（对齐原型列）。"""
+
+    answer_id: int
+    run_id: int
+    run_no: str | None = None
+    platform_code: str
+    platform_name: str
+    endpoint_type: PlatformEndpointType
+    endpoint_type_label: str
+    logo_url: str | None = None
+    prompt_id: int
+    prompt_text: str
+    prompt_type: str
+    prompt_type_label: str
+    core_keyword_id: int | None = None
+    core_keyword: str | None = None
+    collected_at: datetime
+    is_brand_mentioned: bool
+    # 目标品牌被提及时的情绪；未提及为 null。取值 positive/neutral/negative/mixed
+    # 前端建议：positive→正面，neutral→中性，negative→负面，mixed→褒贬不一，null→—
+    sentiment: str | None = None
+
+
+class AnalysisFilterPromptRead(BaseModel):
+    id: int
+    prompt_text: str
+
+
+class AnalysisFilterCoreKeywordRead(BaseModel):
+    """核心词节点；无绑定或核心词已删除时 id/keyword 为 null。"""
+
+    id: int | None = None
+    keyword: str | None = None
+    prompts: list[AnalysisFilterPromptRead] = Field(default_factory=list)
+
+
+class AnalysisFilterIntentRead(BaseModel):
+    prompt_type: str
+    prompt_type_label: str
+    core_keywords: list[AnalysisFilterCoreKeywordRead] = Field(default_factory=list)
+
+
+class AnalysisFilterOptionsOut(BaseModel):
+    """分析范围下拉：意图 → 核心词 → 监测问题整树。"""
+
+    intents: list[AnalysisFilterIntentRead] = Field(default_factory=list)
+
+
+class AnalysisDataScopeRead(BaseModel):
+    mode: Literal["single_run", "latest_run", "daily_latest"]
+    anchor_run_id: int | None = None
+    run_ids: list[int] = Field(default_factory=list)
+    run_count: int = 0
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+    timezone: str
+    prompt_set_version: str | None = None
+    collection_source: str | None = None
+
+
 class ConversationQuestionsOut(BaseModel):
     run_id: int | None = None
-    items: list[ConversationQuestionRead] = Field(default_factory=list)
+    items: list[ConversationRecordRead] = Field(default_factory=list)
     total: int
     page: int
     page_size: int
+    data_scope: AnalysisDataScopeRead | None = None
 
 
 class ConversationAnswerBrandResultRead(BaseModel):
@@ -1418,10 +1535,13 @@ class ConversationAnswerBrandResultRead(BaseModel):
 
 class ConversationAnswerRead(BaseModel):
     answer_id: int
+    run_id: int | None = None
+    run_no: str | None = None
     platform_code: str
     prompt_id: int
     prompt_text: str
     prompt_type: str
+    prompt_type_label: str
     raw_text: str
     normalized_text: str | None = None
     collected_at: datetime
@@ -1432,6 +1552,17 @@ class ConversationAnswerRead(BaseModel):
     search_keywords: list[str] = Field(default_factory=list)
     citations: list[CitationRead] = Field(default_factory=list)
     brand_results: list[ConversationAnswerBrandResultRead] = Field(default_factory=list)
+
+
+class ConversationAnswersOut(BaseModel):
+    run_id: int | None = None
+    prompt_id: int
+    contains_brand: bool = False
+    items: list[ConversationAnswerRead] = Field(default_factory=list)
+    total: int
+    page: int
+    page_size: int
+    data_scope: AnalysisDataScopeRead | None = None
 
 
 class SourceAnalysisKpiRead(BaseModel):
@@ -1481,6 +1612,7 @@ class SourceAnalysisOut(BaseModel):
     type_distribution: list[SourceAnalysisTypeDistributionRead] = Field(default_factory=list)
     platform_columns: list[SourceAnalysisPlatformColumnRead] = Field(default_factory=list)
     sites: PaginatedResponse[SourceAnalysisSiteRead]
+    data_scope: AnalysisDataScopeRead | None = None
 
 
 class SourceUrlPlatformColumnRead(BaseModel):
@@ -1507,11 +1639,12 @@ class SourceUrlPageRead(BaseModel):
 
 
 class SourceUrlAnalysisRead(BaseModel):
-    run_id: int
+    run_id: int | None = None
     domain: str
     has_citation_data: bool
     platform_columns: list[SourceUrlPlatformColumnRead] = Field(default_factory=list)
     urls: SourceUrlPageRead
+    data_scope: AnalysisDataScopeRead | None = None
 
 
 class CompetitorAnalysisTargetBrandRead(BaseModel):
@@ -1555,26 +1688,27 @@ class CompetitorAnalysisBoardsRead(BaseModel):
 
 
 class GlobalBrandRankingItemRead(BaseModel):
+    mention_rank: int
     brand_id: int | None = None
     brand_name: str
-    provider_brand_name: str | None = None
-    brand_key: str
-    is_configured: bool
     is_target: bool
+    is_followed_competitor: bool
+    mention_answer_count: int = 0
+    mention_rate: str | None = None
     average_rank: str | None = None
     rank_score: str | None = None
-    rank_observation_count: int = 0
-    rank_coverage_rate: str | None = None
     comprehensive_rank: int | None = None
 
 
 class GlobalBrandRankingPageRead(BaseModel):
     items: list[GlobalBrandRankingItemRead] = Field(default_factory=list)
+    valid_answer_count: int = 0
     total: int = 0
     page: int = 1
     page_size: int = 20
     cohort_size: int = 0
-    ranking_scope: Literal["all_observed", "configured"] = "configured"
+    ranking_scope: Literal["all_rankings"] = "all_rankings"
+    data_scope: AnalysisDataScopeRead | None = None
 
 
 class CompetitorAnalysisOut(BaseModel):
@@ -1585,6 +1719,62 @@ class CompetitorAnalysisOut(BaseModel):
     has_analysis_data: bool
     kpis: CompetitorAnalysisKpiRead
     boards: CompetitorAnalysisBoardsRead
+    data_scope: AnalysisDataScopeRead | None = None
+
+
+class CompetitorMetricBrandRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    brand_id: int
+    brand_name: str
+    brand_type: Literal["target", "competitor"]
+    value: str | StrictInt | None = None
+
+
+class CompetitorMetricResultLevel(StrEnum):
+    CORE_KEYWORD = "core_keyword"
+    PROMPT = "prompt"
+
+
+class CompetitorMetricCoreKeywordItemRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt_type: str
+    prompt_type_label: str
+    core_keyword_id: int
+    core_keyword: str
+    valid_answer_count: int = 0
+    # 请求落入该 (意图, 核心词) 组的全部 prompt_id（sort_order → id）。
+    # 与自然样本池无关；仅 core_keyword 模式，prompt 模式不返回该字段。
+    valid_question_list: list[int] = Field(default_factory=list)
+    brands: list[CompetitorMetricBrandRead] = Field(default_factory=list)
+
+
+class CompetitorMetricCoreKeywordOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    result_level: Literal["core_keyword"]
+    items: list[CompetitorMetricCoreKeywordItemRead] = Field(default_factory=list)
+
+
+class CompetitorMetricPromptItemRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt_id: int
+    prompt_text: str
+    valid_answer_count: int = 0
+    brands: list[CompetitorMetricBrandRead] = Field(default_factory=list)
+
+
+class CompetitorMetricPromptOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    result_level: Literal["prompt"]
+    prompt_type: str
+    prompt_type_label: str
+    core_keyword_id: int
+    core_keyword: str
+    items: list[CompetitorMetricPromptItemRead] = Field(default_factory=list)
 
 
 class DashboardOverviewKpiRead(BaseModel):
@@ -1593,6 +1783,10 @@ class DashboardOverviewKpiRead(BaseModel):
     brand_top3_mention_rate: str | None = None
     brand_top10_mention_rate: str | None = None
     valid_answer_count: int | None = None
+    # Task 6：品牌可见度类指标的自然样本池计数与被排除的品牌导向样本计数，
+    # 与 valid_answer_count 共同满足 valid = brand_metric + excluded 不变式。
+    brand_metric_answer_count: int | None = None
+    excluded_brand_answer_count: int | None = None
     brand_mention_count: int | None = None
     average_rank: str | None = None
     rank_score: str | None = None
@@ -1612,17 +1806,45 @@ class DashboardOverviewPlatformRead(BaseModel):
     analysis: dict[str, Any] | None = None
 
 
+class DashboardOverviewCompetitorBoardsRead(BaseModel):
+    """总览竞品预览专用：首屏只消费提及率榜，不返回其余三类完整榜单。"""
+
+    mention_rate: list[CompetitorAnalysisBoardRowRead] = Field(default_factory=list)
+
+
+class DashboardOverviewSourcePreviewItemRead(BaseModel):
+    """总览信源预览专用：仅站点公共字段，不含平台维度 platform_values。"""
+
+    domain: str
+    source_name: str | None = None
+    source_type: str
+    source_type_label: str
+    link_count: int
+    citation_rate: str | None = None
+    display_value: str
+
+
+class DashboardOverviewRecentQuestionRead(BaseModel):
+    """总览最近问题预览专用：仅保留五个基础字段，不含任何问题/平台指标。"""
+
+    prompt_id: int
+    prompt_text: str
+    prompt_type: str
+    run_id: int
+    conversation_at: str | None = None
+
+
 class DashboardOverviewCompetitorPreviewRead(BaseModel):
-    boards: CompetitorAnalysisBoardsRead
+    boards: DashboardOverviewCompetitorBoardsRead
 
 
 class DashboardOverviewSourcePreviewRead(BaseModel):
-    items: list[SourceAnalysisSiteRead] = Field(default_factory=list)
+    items: list[DashboardOverviewSourcePreviewItemRead] = Field(default_factory=list)
     total: int = 0
 
 
 class DashboardOverviewRecentQuestionsRead(BaseModel):
-    items: list[ConversationQuestionRead] = Field(default_factory=list)
+    items: list[DashboardOverviewRecentQuestionRead] = Field(default_factory=list)
     total: int = 0
 
 
@@ -1634,6 +1856,7 @@ class DashboardOverviewOut(BaseModel):
     competitor_preview: DashboardOverviewCompetitorPreviewRead
     source_preview: DashboardOverviewSourcePreviewRead
     recent_questions: DashboardOverviewRecentQuestionsRead
+    data_scope: AnalysisDataScopeRead | None = None
 
 
 class ProjectDraftCreate(BaseModel):
@@ -1668,4 +1891,3 @@ class ProjectDraftOut(BaseModel):
     monitor_setup: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     updated_at: datetime
-

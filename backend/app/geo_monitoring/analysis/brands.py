@@ -6,7 +6,12 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 
 from app.geo_monitoring.analysis.dto import AnswerInput, BrandMetricsRow, BrandMentionInput, RankCompetitivenessMetric, RateMetric
-from app.geo_monitoring.analysis.metrics import compute_rate, filter_valid_answers, resolve_brand_rank
+from app.geo_monitoring.analysis.metrics import (
+    compute_brand_rank_rate,
+    compute_rate,
+    filter_valid_answers,
+    resolve_brand_rank,
+)
 
 _SCORE_QUANT = Decimal("0.000001")
 _DEFAULT_AVG_RANK_DISPLAY_LIMIT = 20
@@ -302,6 +307,16 @@ def compute_brand_metrics_rows(
         rank_competitiveness = compute_rank_competitiveness(
             answers, brand.brand_id, decay_factor=decay_factor
         )
+        # Top1/3/10 提及率：分母沿用自然样本池（answers=organic_brand），与目标品牌平台级口径一致
+        brand_top1_mention_rate = compute_brand_rank_rate(
+            answers, target_brand_id=brand.brand_id, max_rank=1
+        )
+        brand_top3_mention_rate = compute_brand_rank_rate(
+            answers, target_brand_id=brand.brand_id, max_rank=3
+        )
+        brand_top10_mention_rate = compute_brand_rank_rate(
+            answers, target_brand_id=brand.brand_id, max_rank=10
+        )
         sentiment = compute_positive_neutral_sentiment(answers, brand.brand_id)
         sentiment_percent = _to_percent(sentiment.rate)
         mention_count = mention_counts[brand.brand_id]
@@ -314,6 +329,9 @@ def compute_brand_metrics_rows(
                 mention_conversation_count=mention_rate.numerator,
                 mention_rate=mention_rate,
                 mention_rate_percent=mention_rate_percent,
+                brand_top1_mention_rate=brand_top1_mention_rate,
+                brand_top3_mention_rate=brand_top3_mention_rate,
+                brand_top10_mention_rate=brand_top10_mention_rate,
                 average_mention_rank=average_rank,
                 rank_competitiveness=rank_competitiveness,
                 share_of_voice=sov_by_brand.get(brand.brand_id),

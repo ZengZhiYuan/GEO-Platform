@@ -14,6 +14,8 @@ def test_generate_questions_prompt_treats_core_keyword_as_category_label():
             "region": "杭州",
             "competitors": "印象西湖",
             "is_use_model": "是",
+            "prompt_type": "全部五类意图",
+            "core_keywords": "由你归纳",
             "reference_templates": (
                 "- 核心词=杭州夜游推荐；类型=category_recommendation；"
                 "场景=夜游；模板问题=杭州晚上去哪玩？"
@@ -22,7 +24,7 @@ def test_generate_questions_prompt_treats_core_keyword_as_category_label():
         },
     )
 
-    assert version == "1.5.0"
+    assert version == "1.6.0"
     assert "输出字段：groups（数组，每项含 core_keyword、questions" in user_prompt
     assert "每个核心词的问题数量上限：5" in user_prompt
     assert "核心词是问题归类标签" in user_prompt
@@ -39,12 +41,14 @@ def test_generate_questions_prompt_distinguishes_inferred_keywords_from_prompt_t
             "region": "杭州",
             "competitors": "印象西湖",
             "is_use_model": "否",
+            "prompt_type": "全部五类意图",
+            "core_keywords": "由你归纳",
             "reference_templates": "无",
             "limit": "5",
         },
     )
 
-    assert "归纳 5 个不同的语义核心词" in user_prompt
+    assert "每类意图各归纳 1 个语义核心词" in user_prompt
     assert "core_keyword 应描述问题讨论的具体主题" in user_prompt
     assert "不得使用 brand_info、competitor_comparison 等 prompt_type 值" in user_prompt
 
@@ -58,6 +62,8 @@ def test_generate_questions_prompt_ignores_qianguqing_series_as_competitors():
             "region": "杭州",
             "competitors": "丽江千古情、印象西湖",
             "is_use_model": "否",
+            "prompt_type": "全部五类意图",
+            "core_keywords": "由你归纳",
             "reference_templates": "无",
             "limit": "5",
         },
@@ -77,6 +83,8 @@ def test_generate_questions_prompt_adapts_template_keyword_to_current_region():
             "region": "未知",
             "competitors": "长隆集团、华侨城",
             "is_use_model": "是",
+            "prompt_type": "全部五类意图",
+            "core_keywords": "由你归纳",
             "reference_templates": (
                 "- 核心词=杭州亲子游；类型=category_recommendation；"
                 "场景=亲子游；模板问题=带娃去哪玩？"

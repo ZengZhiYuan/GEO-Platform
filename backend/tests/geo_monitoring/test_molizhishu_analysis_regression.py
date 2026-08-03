@@ -26,6 +26,7 @@ from app.geo_monitoring.models import (
 from app.geo_monitoring.reports.pdf_renderer import render_pdf
 from app.geo_monitoring.reports.renderer import build_report_context, render_html, render_markdown
 from app.geo_monitoring.services.analysis import PlatformAnalysis, SourceStat
+from app.geo_monitoring.services import competitor_analysis as competitor_analysis_service
 from app.geo_monitoring.services.platforms import MOLIZHISHU_PLATFORM_MAPPINGS
 from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
 from tests.geo_monitoring.agents.test_graph import FakeLLMClient, _seed_run
@@ -33,6 +34,31 @@ from tests.geo_monitoring.agents.test_graph import FakeLLMClient, _seed_run
 _MOLIZHISHU_PLATFORM_CODE = "molizhishu_deepseek_web"
 _MOLIZHISHU_PLATFORM_META = MOLIZHISHU_PLATFORM_MAPPINGS[_MOLIZHISHU_PLATFORM_CODE]
 _SECRET_TOKEN = "secret-molizhishu-token-xyz"
+
+
+def _get_internal_competitor_analysis_scoped(
+    session_factory,
+    project_id: int,
+) -> dict[str, Any]:
+    """按旧公开竞品分析路由同口径（daily-latest / 最近 Run）解析 metric scope 后调用内部 builder。
+
+    公开路由已替换为精简 ``/competitor-analysis``，本回归改为直接调用 service：先经
+    ``resolve_metric_scope`` 选 Run，再调 ``_build_competitor_analysis_from_scope``，
+    与旧公开路由内部路径一致（返回完整 kpis/boards/target_brand/has_analysis_data）。
+    """
+    from app.geo_monitoring.services.analysis_scope import resolve_metric_scope
+
+    with session_factory() as db:
+        scope = resolve_metric_scope(db, project_id, run_id=None, start_at=None, end_at=None)
+        return competitor_analysis_service._build_competitor_analysis_from_scope(
+            db,
+            project_id,
+            scope,
+            platform_codes=None,
+            brand_scope="top5",
+            request_start_at=None,
+            request_end_at=None,
+        )
 
 
 def _molizhishu_raw_response(*, answer_text: str) -> dict[str, Any]:
@@ -160,6 +186,7 @@ def _seed_molizhishu_run(
         provider_subtask_id="subtask-mz-regression",
         completed_at=now if with_valid_answers else None,
         finished_at=now if with_valid_answers else None,
+        request_json={"contains_brand": False},  # Task 5：严格快照
     )
     db.add(task)
     db.flush()
@@ -333,15 +360,10 @@ def test_molizhishu_source_analysis_counts_domains_and_types(
 
 
 def test_molizhishu_competitor_analysis_boards_and_kpis(
-    client, molizhishu_analyzed_run
+    client, molizhishu_analyzed_run, session_factory
 ):
     project_id = molizhishu_analyzed_run["project_id"]
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/competitor-analysis"
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
+    data = _get_internal_competitor_analysis_scoped(session_factory, project_id)
     assert data["has_analysis_data"] is True
     assert data["target_brand"]["brand_name"] == "目标品牌"
     assert data["kpis"]["mention_rate"] is not None

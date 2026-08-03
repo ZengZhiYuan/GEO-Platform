@@ -247,6 +247,35 @@ def list_prompt_types() -> dict[str, Any]:
     )
 
 
+def expand_prompt_type_compatible_values(prompt_type: str | None) -> list[str] | None:
+    """将分析意图筛选值展开为存储层 ``prompt_type`` 匹配集。
+
+    - ``None`` / 空白：不过滤（返回 ``None``）
+    - 命中字典 ``code`` 或其 ``compatible_values``：返回该组全部兼容值
+    - 未知值：返回空列表（调用方应得到空结果）
+    """
+    if prompt_type is None:
+        return None
+    needle = str(prompt_type).strip()
+    if not needle:
+        return None
+    needle_lower = needle.lower()
+    for item in _PROMPT_TYPES:
+        aliases = [str(item["code"]), *[str(value) for value in item["compatible_values"]]]
+        alias_lower = {alias.strip().lower() for alias in aliases}
+        if needle in aliases or needle_lower in alias_lower:
+            # code 与 compatible_values 一并返回，避免字典漏写 code 时筛丢官方存储值
+            return list(
+                dict.fromkeys(
+                    [
+                        str(item["code"]),
+                        *[str(value) for value in item["compatible_values"]],
+                    ]
+                )
+            )
+    return []
+
+
 _PROMPT_TYPE_LABEL_BY_VALUE: dict[str, str] = {}
 for _item in _PROMPT_TYPES:
     _label = str(_item["label"])

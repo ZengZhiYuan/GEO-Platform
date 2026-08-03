@@ -98,6 +98,7 @@ def test_duplicate_answer_creation_is_idempotent(db):
         platform_code="qwen",
         idempotency_key="dup-key",
         status="pending",
+        request_json={"contains_brand": False},  # Task 5：严格快照
     )
     db.add(task)
     db.flush()
@@ -175,6 +176,69 @@ def test_run_detail_includes_task_counters_and_progress(
     assert "succeeded_tasks" in detail
 
 
+def test_run_freezes_contains_brand_into_query_task_request_json(
+    client, session_factory, project_id
+):
+    """Run 创建时将服务端计算的 prompt.contains_brand 冻结进 QueryTask.request_json。"""
+    # 装配目标品牌 + 启用别名，使 prompt 的 contains_brand 由服务端计算为 true
+    target_brand = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/brands",
+        json={"brand_name": "西安千古情", "brand_type": "target"},
+    ).json()["data"]
+    client.post(
+        f"/api/geo-monitoring/brands/{target_brand['id']}/aliases",
+        json={"alias_name": "千古情", "match_mode": "contains"},
+    )
+
+    prompt_set = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/prompt-sets",
+        json={"set_name": "Run 冻结契约", "version_no": "v1"},
+    ).json()["data"]
+    prompt = client.post(
+        f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/prompts",
+        json={
+            "prompt_code": "brand_q",
+            "prompt_text": "西安千古情演出好看吗？",
+            "sort_order": 0,
+        },
+    ).json()["data"]
+    # 服务端事实必须为 true，否则契约测试无意义
+    assert prompt["contains_brand"] is True
+
+    activated = client.post(
+        f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/activate"
+    ).json()["data"]
+
+    _seed_platforms(session_factory, disabled=_disabled_except("qwen"))
+    run = client.post(
+        "/api/geo-monitoring/runs",
+        json={"project_id": project_id, "collection_source": "official"},
+    ).json()["data"]
+    assert run["prompt_set_id"] == activated["id"]
+
+    query_tasks = client.get(
+        f"/api/geo-monitoring/runs/{run['id']}/query-tasks"
+    ).json()["data"]
+    assert query_tasks["total"] == 1
+    task = query_tasks["items"][0]
+    # request_json 中冻结的 contains_brand 必须与 prompt 服务端事实一致，且类型为 bool
+    assert task["request_json"]["contains_brand"] == prompt["contains_brand"]
+    assert type(task["request_json"]["contains_brand"]) is bool
+
+    # 创建 Run 后修改别名不改变既有 QueryTask 快照：软删目标品牌会让
+    # _compute_contains_brand 重新计算得到 false（find_target_brand_id 过滤
+    # is_deleted），但已冻结的 request_json 必须保持不变。
+    assert (
+        client.delete(f"/api/geo-monitoring/brands/{target_brand['id']}").json()["code"]
+        == 0
+    )
+    refetched = client.get(
+        f"/api/geo-monitoring/runs/{run['id']}/query-tasks"
+    ).json()["data"]["items"][0]
+    assert refetched["request_json"]["contains_brand"] == prompt["contains_brand"]
+    assert type(refetched["request_json"]["contains_brand"]) is bool
+
+
 def test_run_tasks_alias_matches_query_tasks(client, session_factory, project_id):
     _active_prompt_setup(client, project_id)
     _seed_platforms(session_factory, disabled=_disabled_except("doubao", "qwen"))
@@ -227,6 +291,7 @@ def test_answer_detail_endpoint_returns_citations_and_brand_results(db, client):
         platform_code="qwen",
         idempotency_key="task-key",
         status="success",
+        request_json={"contains_brand": False},  # Task 5：严格快照
     )
     db.add(task)
     db.flush()
@@ -261,6 +326,8 @@ def test_answer_detail_endpoint_returns_citations_and_brand_results(db, client):
     detail = client.get(f"/api/geo-monitoring/answers/{answer.id}").json()["data"]
     assert listed["total"] == 1
     assert detail["raw_text"] == "回答"
+    # Prompt 默认 prompt_type=generic → 字典映射「品类情绪」
+    assert detail["prompt_type_label"] == "品类情绪"
     assert len(detail["citations"]) == 1
     assert detail["citations"][0]["source_type"] is None
     assert detail["citations"][0]["source_type_name"] is None
@@ -343,6 +410,7 @@ def _seed_molizhishu_persist_graph(db) -> dict:
         idempotency_key="molizhishu-persist-1",
         status="running",
         request_json={
+            "contains_brand": False,  # Task 5：严格快照
             "molizhishu_task_id": "task-mlz-1",
             "molizhishu_subtask_id": "sub-1",
             "molizhishu_platform": "doubao",
@@ -884,6 +952,7 @@ def test_molizhishu_metrics_use_provider_effective_rank_without_local_fallback(
             platform_code=answer.platform_code,
             task_status="success",
             normalized_text=answer.normalized_text or "x",
+            contains_brand=False,  # TODO(Task 5+)：从快照读取
             brand_mentions=mentions,
             rank_source=rank_source_for("molizhishu"),
         )
@@ -906,6 +975,7 @@ def test_molizhishu_metrics_use_provider_effective_rank_without_local_fallback(
             platform_code=answer.platform_code,
             task_status="success",
             normalized_text=answer.normalized_text or "x",
+            contains_brand=False,  # TODO(Task 5+)：从快照读取
             brand_mentions=local_mentions,
             rank_source=rank_source_for("official"),
         )
@@ -962,6 +1032,7 @@ def test_official_run_does_not_persist_provider_rankings(session_factory, tmp_pa
             platform_code="qwen",
             idempotency_key="off-1",
             status="running",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add(task)
         db.commit()
@@ -1041,3 +1112,37 @@ def test_molizhishu_failure_sets_provider_error_message(session_factory, tmp_pat
         assert task.provider_platform_code == "doubao"
         assert task.provider_mode == "search"
         assert task.provider_status == "failed"
+
+
+def test_build_brand_mentions_uses_best_rank_for_same_brand_aliases():
+    from types import SimpleNamespace
+
+    from app.geo_monitoring.analysis.provider_rankings import (
+        build_brand_mentions,
+    )
+
+    answer = SimpleNamespace(
+        provider_brand_rankings=[
+            SimpleNamespace(brand_id=11, effective_rank=4),
+            SimpleNamespace(brand_id=11, effective_rank=1),
+        ],
+        brand_results=[
+            SimpleNamespace(
+                brand_id=11,
+                is_mentioned=True,
+                mention_count=1,
+                first_position=8,
+                sentiment="neutral",
+            )
+        ],
+    )
+    mentions = build_brand_mentions(
+        answer,
+        collection_source="molizhishu",
+    )
+    target = next(
+        item
+        for item in mentions
+        if item.brand_id == 11
+    )
+    assert target.effective_rank == 1

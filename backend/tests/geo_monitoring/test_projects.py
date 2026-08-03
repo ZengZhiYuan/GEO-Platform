@@ -340,6 +340,7 @@ def test_delete_project_cancels_active_query_tasks_before_soft_delete(
             platform_code="doubao",
             idempotency_key=f"cancel-pending-{run.id}",
             status="pending",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         running = QueryTask(
             run_id=run.id,
@@ -347,6 +348,7 @@ def test_delete_project_cancels_active_query_tasks_before_soft_delete(
             platform_code="doubao",
             idempotency_key=f"cancel-running-{run.id}",
             status="running",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         success = QueryTask(
             run_id=run.id,
@@ -354,6 +356,7 @@ def test_delete_project_cancels_active_query_tasks_before_soft_delete(
             platform_code="doubao",
             idempotency_key=f"cancel-success-{run.id}",
             status="success",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         db.add_all([pending, running, success])
         db.commit()
@@ -423,6 +426,7 @@ def test_delete_project_cancels_provider_batch_and_schedules_batch_stop(
             idempotency_key=f"batch-task-{run.id}",
             status="running",
             provider_name="molizhishu",
+            request_json={"contains_brand": False},  # Task 5：严格快照
         )
         batch = ProviderBatch(
             run_id=run.id,

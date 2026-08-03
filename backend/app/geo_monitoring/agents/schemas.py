@@ -119,6 +119,23 @@ class DomainSourceTypeLLMOutput(BaseModel):
     items: list[DomainSourceTypeLLMItem] = Field(default_factory=list, max_length=200)
 
 
+class BrandSentimentLabel(StrEnum):
+    POSITIVE = "positive"
+    NEGATIVE = "negative"
+
+
+class BrandSentimentPhraseLLMItem(BaseModel):
+    sentiment: BrandSentimentLabel
+    raw_phrase: str = Field(min_length=2, max_length=100)
+    normalized_phrase: str = Field(min_length=2, max_length=100)
+    evidence_text: str = Field(min_length=1, max_length=500)
+    confidence: float = Field(ge=0.0, le=1.0)
+
+
+class BrandSentimentPhrasesLLMOutput(BaseModel):
+    items: list[BrandSentimentPhraseLLMItem] = Field(default_factory=list, max_length=50)
+
+
 OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
     "classify_recommendation": RecommendationIntentOutput,
     "assess_risk": RiskAssessmentOutput,
@@ -126,7 +143,7 @@ OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
     "generate_brand_words": AiBrandWordsLLMOutput,
     "generate_competitors": AiCompetitorsLLMOutput,
     "generate_questions": AiQuestionsLLMOutput,
-    "generate_core_keyword_questions": AiQuestionsLLMOutput,
     "cluster_evaluation_tags": EvaluationTagsLLMOutput,
     "classify_domain_source_types": DomainSourceTypeLLMOutput,
+    "extract_brand_sentiment_phrases": BrandSentimentPhrasesLLMOutput,
 }

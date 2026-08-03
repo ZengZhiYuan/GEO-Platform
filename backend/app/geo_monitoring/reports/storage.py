@@ -16,8 +16,12 @@ from sqlalchemy import (
     Index,
     String,
     Text,
+    UniqueConstraint,
+    and_,
     func,
+    or_,
     select,
+    update,
 )
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -26,6 +30,8 @@ from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
 from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.reports.renderer import (
+    PeriodicReportNoData,
+    build_periodic_report_context,
     build_report_context,
     render_html,
     render_markdown,
@@ -40,6 +46,8 @@ from app.models.base import BaseModel
 
 RETAIN_MARKER = -1
 _VALID_FORMATS = frozenset({"md", "html", "pdf"})
+# worker 认领后崩溃时，超过该时长的 generating 视为可回收（重新认领 / 重新投递）。
+REPORT_GENERATING_STALE_AFTER = timedelta(minutes=30)
 
 
 class PathTraversalError(ValueError):
@@ -57,6 +65,34 @@ class GeoReport(BaseModel):
             "format IN ('md', 'html', 'pdf')",
             name="ck_geo_report_format",
         ),
+        CheckConstraint(
+            "report_type IN ('single_run', 'weekly', 'monthly', 'quarterly', 'yearly')",
+            name="ck_geo_report_report_type",
+        ),
+        # 报告类型组合契约（设计 §7.2）：
+        # single_run 必须 run_id 非空且周期字段为空；
+        # 周期报告必须 run_id 为空、周期字段非空、format='pdf'。
+        CheckConstraint(
+            "("
+            "(report_type = 'single_run' AND run_id IS NOT NULL "
+            " AND period_start IS NULL AND period_end IS NULL)"
+            " OR "
+            "(report_type IN ('weekly','monthly','quarterly','yearly') "
+            " AND run_id IS NULL AND period_start IS NOT NULL "
+            " AND period_end IS NOT NULL AND format = 'pdf')"
+            ")",
+            name="ck_geo_report_type_combo",
+        ),
+        # 周期唯一键：single_run 周期字段为 NULL，在 PG/SQLite 中均不参与唯一
+        # （NULL 不冲突），故该约束只对周期报告生效；软删除行仍占用此键（不排除 is_deleted）。
+        UniqueConstraint(
+            "project_id",
+            "report_type",
+            "period_start",
+            "period_end",
+            "format",
+            name="uq_geo_report_period",
+        ),
         Index("uq_geo_report_relative_storage_path", "relative_storage_path", unique=True),
         Index("ix_geo_report_project_run", "project_id", "run_id"),
         Index("ix_geo_report_tenant", "tenant_id"),
@@ -67,23 +103,52 @@ class GeoReport(BaseModel):
         ForeignKey("geo_monitor_project.id", ondelete="CASCADE"),
         nullable=False,
     )
-    run_id: Mapped[int] = mapped_column(
+    # run_id 可空：周期报告 run_id 为 NULL；单 Run 报告填写具体 run_id
+    run_id: Mapped[int | None] = mapped_column(
         BigInteger,
         ForeignKey("geo_monitor_run.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
     )
+    # 报告类型：single_run（手工单 Run）/ weekly / monthly / quarterly / yearly
+    report_type: Mapped[str] = mapped_column(
+        String(20), default="single_run", server_default="single_run", nullable=False
+    )
+    # 周期边界（左闭右开，naive 本地时间）；仅周期报告填写
+    period_start: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    period_end: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    # OSS 上传返回的 ossId；上传成功后立即落库
+    oss_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     status: Mapped[str] = mapped_column(
         String(20), default="pending", server_default="pending", nullable=False
     )
     format: Mapped[str] = mapped_column(String(20), nullable=False)
     file_name: Mapped[str] = mapped_column(String(255), nullable=False)
-    relative_storage_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    # OSS-only 报告无本地路径（NULL）；仅历史本地报告保留相对路径
+    relative_storage_path: Mapped[str | None] = mapped_column(
+        String(500), nullable=True, default=None
+    )
     file_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     checksum: Mapped[str | None] = mapped_column(String(128), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(), nullable=True
     )
+
+
+def is_stale_generating_report(
+    report: GeoReport,
+    *,
+    now: datetime | None = None,
+    stale_after: timedelta = REPORT_GENERATING_STALE_AFTER,
+) -> bool:
+    """判断 generating 报告是否因超时可被回收。"""
+    if report.status != "generating":
+        return False
+    reference = now or now_store()
+    updated = report.updated_at
+    if updated is None:
+        return True
+    return updated <= reference - stale_after
 
 
 class ReportStorage:
@@ -177,7 +242,7 @@ def _default_storage() -> ReportStorage:
     return ReportStorage(get_settings().REPORT_STORAGE_DIR)
 
 
-# 为已完成分析的运行创建待生成的报告元数据记录。
+# 为已完成分析的运行创建待生成的 single_run 报告元数据记录（OSS-only，无本地路径）。
 def create_run_reports(
     db: Session,
     run_id: int,
@@ -208,15 +273,12 @@ def create_run_reports(
             status="pending",
             format=fmt,
             file_name=f"report-{run.run_no}.{fmt}",
-            relative_storage_path="pending",
+            # OSS-only：不写本地文件，不保存相对路径
+            relative_storage_path=None,
+            report_type="single_run",
         )
         stamp_tenant_fields(report)
         db.add(report)
-        db.flush()
-        # flush 后获得 report.id，再确定最终存储路径
-        report.relative_storage_path = (
-            f"{run.project_id}/{run.id}/{report.id}.{fmt}"
-        )
         reports.append(report)
 
     run.report_status = "running"
@@ -226,71 +288,163 @@ def create_run_reports(
     return reports
 
 
-# 渲染指定报告内容、写入文件并更新状态与运行报告进度。
+# 报告内容 MIME 类型映射。
+def _content_type_for(fmt: str) -> str:
+    return {
+        "pdf": "application/pdf",
+        "md": "text/markdown",
+        "html": "text/html",
+    }.get(fmt, "application/octet-stream")
+
+
+# 按报告类型与格式渲染报告内容字节（不写本地文件、不调用 OSS）。
+def _render_report_content(db: Session, report: GeoReport) -> bytes:
+    if report.report_type == "single_run":
+        if report.run_id is None:
+            raise BusinessException(message="报告缺少 run_id", code=40060)
+        context = build_report_context(db, report.run_id)
+    else:
+        if report.period_start is None or report.period_end is None:
+            raise BusinessException(message="周期报告缺少周期边界", code=40060)
+        context = build_periodic_report_context(
+            db, report.project_id, report.period_start, report.period_end
+        )
+    if report.format == "pdf":
+        return render_pdf(context)
+    if report.format == "md":
+        return render_markdown(context).encode("utf-8")
+    if report.format == "html":
+        return render_html(context).encode("utf-8")
+    raise BusinessException(message=f"不支持的报告格式: {report.format}", code=40060)
+
+
+# 对脱敏错误摘要：截断首行，避免泄露内部细节。
+def _sanitize_error(exc: Exception) -> str:
+    raw = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+    return raw[:200]
+
+
+# 更新单 Run 报告对应的运行报告进度（仅 single_run）。
+def _advance_run_report_status(db: Session, report: GeoReport) -> None:
+    if report.report_type != "single_run" or report.run_id is None:
+        return
+    run = db.get(MonitorRun, report.run_id)
+    if run is None:
+        return
+    if report.status == "completed":
+        sibling_pending = db.scalar(
+            select(func.count())
+            .select_from(GeoReport)
+            .where(
+                GeoReport.run_id == report.run_id,
+                GeoReport.is_deleted.is_(False),
+                GeoReport.status.in_({"pending", "generating"}),
+                GeoReport.id != report.id,
+            )
+        )
+        if not sibling_pending:
+            run.report_status = "completed"
+    else:
+        run.report_status = "failed"
+
+
+# OSS-only 报告生成管线：认领→渲染→（按断点）上传→业务确认→completed/failed。
+# 渲染与 OSS 请求均位于数据库长事务之外；上传成功后立即短事务落库 oss_id。
+def process_report_generation(
+    db: Session,
+    report_id: int,
+    *,
+    oss_client,
+    storage: ReportStorage | None = None,  # noqa: ARG001（保留兼容签名，新流程不写本地）
+) -> GeoReport:
+    report = db.get(GeoReport, report_id)
+    if report is None or report.is_deleted:
+        raise BusinessException(message="报告不存在", code=40420, status_code=404)
+    if report.status == "completed":
+        return report
+
+    # 原子认领：pending/failed 可进入 generating；超时卡住的 generating 也可回收。
+    # Core update 不会触发 ORM onupdate，须显式写 updated_at，避免二次回收竞态。
+    now = now_store()
+    stale_before = now - REPORT_GENERATING_STALE_AFTER
+    claimed = db.execute(
+        update(GeoReport)
+        .where(
+            GeoReport.id == report_id,
+            or_(
+                GeoReport.status.in_(["pending", "failed"]),
+                and_(
+                    GeoReport.status == "generating",
+                    GeoReport.updated_at <= stale_before,
+                ),
+            ),
+        )
+        .values(status="generating", error_message=None, updated_at=now)
+    )
+    db.commit()
+    if claimed.rowcount == 0:
+        # 已被其它 worker 认领（新鲜 generating）或刚完成 → 不重复执行
+        db.refresh(report)
+        return report
+    db.refresh(report)
+
+    try:
+        if report.oss_id:
+            # 断点：上传已成功 → 只重试 confirm，不重新渲染、不重复上传。
+            # file_size/checksum 已在上传时落库，此处保持不变。
+            oss_client.confirm(biz_id=str(report.id), oss_id=report.oss_id)
+        else:
+            # 渲染（不写本地文件）；PeriodicReportNoData 在此抛出
+            content = _render_report_content(db, report)
+            oss_id = oss_client.upload(
+                file_name=report.file_name,
+                content=content,
+                content_type=_content_type_for(report.format),
+            )
+            # 上传成功后立即短事务落库 oss_id + 当次内容的 size/checksum
+            report.oss_id = oss_id
+            report.file_size = len(content)
+            report.checksum = hashlib.sha256(content).hexdigest()
+            db.commit()
+            oss_client.confirm(biz_id=str(report.id), oss_id=report.oss_id)
+
+        report.status = "completed"
+        report.completed_at = now_store()
+        report.error_message = None
+        _advance_run_report_status(db, report)
+        db.commit()
+    except PeriodicReportNoData:
+        report.status = "failed"
+        report.error_message = "周期内无可用分析数据，跳过生成"
+        _advance_run_report_status(db, report)
+        db.commit()
+        return report
+    except Exception as exc:
+        report.status = "failed"
+        report.error_message = _sanitize_error(exc)
+        _advance_run_report_status(db, report)
+        db.commit()
+        return report
+    db.refresh(report)
+    return report
+
+
+# 向后兼容入口：使用进程级 OSS 客户端执行 OSS-only 生成管线。
 def generate_report_content(
     db: Session,
     report_id: int,
     *,
     storage: ReportStorage | None = None,
+    oss_client=None,
 ) -> GeoReport:
-    storage = storage or _default_storage()
-    report = db.get(GeoReport, report_id)
-    if report is None or report.is_deleted:
-        raise BusinessException(message="报告不存在", code=40420, status_code=404)
+    from app.geo_monitoring.reports.oss_client import get_oss_client
 
-    report.status = "generating"
-    db.commit()
-
-    try:
-        context = build_report_context(db, report.run_id)
-        # 按格式选择 Markdown、HTML 或 PDF 渲染
-        if report.format == "md":
-            content = render_markdown(context).encode("utf-8")
-        elif report.format == "html":
-            content = render_html(context).encode("utf-8")
-        elif report.format == "pdf":
-            content = render_pdf(context)
-        else:
-            raise BusinessException(message=f"不支持的报告格式: {report.format}", code=40060)
-
-        file_size, checksum = write_report_file(
-            storage,
-            report.relative_storage_path,
-            content,
-        )
-        report.status = "completed"
-        report.file_size = file_size
-        report.checksum = checksum
-        report.completed_at = now_store()
-        report.error_message = None
-
-        run = db.get(MonitorRun, report.run_id)
-        if run is not None:
-            # 同运行下无其他待生成报告时标记报告阶段完成
-            sibling_pending = db.scalar(
-                select(func.count())
-                .select_from(GeoReport)
-                .where(
-                    GeoReport.run_id == report.run_id,
-                    GeoReport.is_deleted.is_(False),
-                    GeoReport.status.in_({"pending", "generating"}),
-                    GeoReport.id != report.id,
-                )
-            )
-            if not sibling_pending:
-                run.report_status = "completed"
-    except Exception as exc:
-        report.status = "failed"
-        report.error_message = str(exc)
-        run = db.get(MonitorRun, report.run_id)
-        if run is not None:
-            run.report_status = "failed"
-        db.commit()
-        raise
-
-    db.commit()
-    db.refresh(report)
-    return report
+    return process_report_generation(
+        db,
+        report_id,
+        oss_client=oss_client or get_oss_client(),
+        storage=storage,
+    )
 
 
 # 软删除报告记录并移除本地存储文件。
@@ -367,7 +521,7 @@ def get_report(db: Session, report_id: int) -> GeoReport:
     return report
 
 
-# 分页查询指定运行下的报告列表。
+# 分页查询指定运行下的报告列表（仅该 Run 的 single_run 报告；周期报告 run_id 为 NULL 不在此列）。
 def list_run_reports(
     db: Session,
     run_id: int,
@@ -395,10 +549,72 @@ def list_run_reports(
     return items, total
 
 
+# 分页查询项目报告中心。传入任一时间边界时只返回周期报告，并按周期相交筛选：
+# period_end > start_at 且 period_start < end_at。
+def _escape_like_literal(value: str) -> str:
+    """转义 LIKE/ILIKE 通配符，使 keyword 按字面子串匹配。"""
+    return (
+        value.replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+
+
+def list_project_reports(
+    db: Session,
+    project_id: int,
+    *,
+    page: int = 1,
+    page_size: int = 20,
+    report_type: str | None = None,
+    status: str | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    keyword: str | None = None,
+) -> tuple[list[GeoReport], int]:
+    conditions = [
+        GeoReport.project_id == project_id,
+        GeoReport.is_deleted.is_(False),
+    ]
+    if report_type:
+        conditions.append(GeoReport.report_type == report_type)
+    if status:
+        conditions.append(GeoReport.status == status)
+    if keyword and keyword.strip():
+        pattern = f"%{_escape_like_literal(keyword.strip())}%"
+        conditions.append(GeoReport.file_name.ilike(pattern, escape="\\"))
+    if start_at is not None or end_at is not None:
+        # 传入时间边界 → 只看周期报告（period 字段非空），不把 single_run 当周期
+        conditions.append(GeoReport.period_start.is_not(None))
+        conditions.append(GeoReport.period_end.is_not(None))
+        if start_at is not None:
+            conditions.append(GeoReport.period_end > start_at)
+        if end_at is not None:
+            conditions.append(GeoReport.period_start < end_at)
+    total = db.scalar(select(func.count()).select_from(GeoReport).where(*conditions)) or 0
+    items = list(
+        db.execute(
+            select(GeoReport)
+            .where(*conditions)
+            .order_by(GeoReport.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        .scalars()
+        .all()
+    )
+    return items, total
+
+
 # 读取已完成报告文件的二进制内容。
+# 历史本地报告（有 relative_storage_path）继续从本地读取；OSS-only 报告暂不支持下载。
 def read_report_bytes(report: GeoReport, storage: ReportStorage | None = None) -> bytes:
     if report.status != "completed":
         raise BusinessException(message="报告尚未生成完成", code=40921, status_code=409)
+    if not report.relative_storage_path:
+        raise BusinessException(
+            message="OSS 报告下载暂未支持", code=40922, status_code=409
+        )
     storage = storage or _default_storage()
     return storage.read_bytes(report.relative_storage_path)
 

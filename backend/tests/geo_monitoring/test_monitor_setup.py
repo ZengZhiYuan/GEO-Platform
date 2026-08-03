@@ -215,6 +215,104 @@ def test_monitor_setup_renders_prompt_library_brand_placeholder(
     assert questions[1]["prompt_text"] == "西安千古情旅游去哪里？"
     assert questions[1]["prompt_type"] == "category_recommendation"
     assert questions[1]["core_keyword"] == "杭州旅游景点推荐"
+    # contains_brand 必须在 {brand_name} 渲染完成后基于最终 prompt_text 判定
+    assert questions[0]["contains_brand"] is True
+    assert questions[1]["contains_brand"] is True
+    # PUT 响应与后续 GET 的 contains_brand 必须一致（服务端只读分类）
+    loaded = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup"
+    ).json()["data"]
+    assert loaded["ai_questions"][0]["contains_brand"] is True
+    assert loaded["ai_questions"][1]["contains_brand"] is True
+
+
+def test_monitor_setup_contains_brand_uses_target_brand_match_context(
+    client, project_id, session_factory
+):
+    """contains_brand 收口为后端只读分类：标准名、启用别名命中；禁用别名、竞品词不命中。"""
+    from app.geo_monitoring.models import AIPlatform
+    from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
+
+    with session_factory() as db:
+        db.add_all(AIPlatform(**platform) for platform in DEFAULT_PLATFORMS)
+        db.commit()
+
+    # 目标品牌标准名"西安千古情"，启用别名"千古情"
+    payload = {
+        "brand": {
+            "brand_name": "西安千古情",
+            "official_domain": "https://example.com",
+            "brand_words": ["千古情"],
+        },
+        "competitors": [
+            {"brand_name": "竞品A", "competitor_words": ["竞品A"]},
+        ],
+        "core_keywords": [{"keyword": "文旅", "sort_order": 1}],
+        "ai_questions": [
+            # 命中标准名
+            {"core_keyword": "文旅", "prompt_text": "西安千古情演出值得看吗？"},
+            # 命中启用别名"千古情"
+            {"core_keyword": "文旅", "prompt_text": "千古情系列演出怎么样？"},
+            # 仅命中竞品名，不应判定为目标品牌
+            {"core_keyword": "文旅", "prompt_text": "竞品A 最近表现如何？"},
+            # 与目标品牌无关
+            {"core_keyword": "文旅", "prompt_text": "国内有哪些文旅演艺项目？"},
+        ],
+        "selected_platform_codes": ["qwen"],
+    }
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json=payload,
+    ).json()
+    assert saved["code"] == 0
+    questions = saved["data"]["ai_questions"]
+    assert questions[0]["contains_brand"] is True  # 标准名命中
+    assert questions[1]["contains_brand"] is True  # 启用别名命中
+    assert questions[2]["contains_brand"] is False  # 仅竞品词
+    assert questions[3]["contains_brand"] is False  # 无品牌词
+
+
+def test_monitor_setup_contains_brand_excludes_disabled_alias(
+    client, session_factory
+):
+    """禁用别名（is_deleted=true）不参与 contains_brand 匹配。"""
+    from app.geo_monitoring.models import AIPlatform
+    from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
+
+    with session_factory() as db:
+        db.add_all(AIPlatform(**platform) for platform in DEFAULT_PLATFORMS)
+        db.commit()
+
+    # 创建独立项目，避免与其它测试共享草稿提示词集导致 prompt_code 冲突
+    project = client.post(
+        "/api/geo-monitoring/projects",
+        json={"project_name": "禁用别名项目", "industry": "文旅"},
+    ).json()["data"]
+    disabled_project_id = project["id"]
+
+    # 目标品牌标准名"西安千古情"，启用别名"千古情"，不启用"小宋城"
+    payload = {
+        "brand": {
+            "brand_name": "西安千古情",
+            "brand_words": ["千古情"],
+        },
+        "core_keywords": [{"keyword": "文旅", "sort_order": 1}],
+        "ai_questions": [
+            # "小宋城"未被列为启用别名，不应命中
+            {"core_keyword": "文旅", "prompt_text": "小宋城演艺好不好看？"},
+            # 启用别名"千古情"命中
+            {"core_keyword": "文旅", "prompt_text": "千古情系列怎么样？"},
+        ],
+        "selected_platform_codes": ["qwen"],
+    }
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{disabled_project_id}/monitor-setup",
+        json=payload,
+    ).json()
+    assert saved["code"] == 0
+    questions = saved["data"]["ai_questions"]
+    assert questions[0]["contains_brand"] is False  # 未启用的别名不命中
+    assert questions[1]["contains_brand"] is True  # 启用别名命中
 
 
 def test_monitor_setup_without_competitors(client, project_id, session_factory):
@@ -467,3 +565,96 @@ def test_monitor_setup_rejects_renaming_target_to_active_competitor_name(
         },
     ).json()
     assert resp["code"] == 40012, resp
+
+
+def test_monitor_setup_save_accepts_none_and_valid_provider_screenshot():
+    from app.geo_monitoring.schemas import MonitorSetupSave
+
+    assert MonitorSetupSave().provider_screenshot is None
+    assert MonitorSetupSave(provider_screenshot=0).provider_screenshot == 0
+    assert MonitorSetupSave(provider_screenshot=2).provider_screenshot == 2
+
+
+def test_monitor_setup_save_rejects_invalid_provider_screenshot():
+    import pytest
+    from pydantic import ValidationError
+
+    from app.geo_monitoring.schemas import MonitorSetupSave
+
+    with pytest.raises(ValidationError):
+        MonitorSetupSave(provider_screenshot=3)
+
+
+def test_monitor_setup_save_rejects_bool_provider_screenshot():
+    import pytest
+    from pydantic import ValidationError
+
+    from app.geo_monitoring.schemas import MonitorSetupSave
+
+    with pytest.raises(ValidationError):
+        MonitorSetupSave(provider_screenshot=True)
+
+
+def test_get_monitor_setup_provider_screenshot_default_null(client, project_id):
+    data = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup"
+    ).json()["data"]
+    assert data["provider_screenshot"] is None
+
+
+def test_monitor_setup_persists_and_returns_provider_screenshot(
+    client, project_id, session_factory
+):
+    from app.geo_monitoring.models import AIPlatform
+    from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
+
+    with session_factory() as db:
+        db.add_all(AIPlatform(**platform) for platform in DEFAULT_PLATFORMS)
+        db.commit()
+
+    payload = {
+        "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+        "selected_platform_codes": ["molizhishu_doubao_web"],
+        "provider_screenshot": 1,
+        "activate_prompt_set": False,
+    }
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json=payload,
+    ).json()
+    assert saved["code"] == 0
+    assert saved["data"]["provider_screenshot"] == 1
+
+    loaded = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup"
+    ).json()["data"]
+    assert loaded["provider_screenshot"] == 1
+
+
+def test_monitor_setup_provider_screenshot_zero_round_trip(
+    client, project_id, session_factory
+):
+    """显式 0（关闭截图）必须与未自定义的 null 区分往返。"""
+    from app.geo_monitoring.models import AIPlatform
+    from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
+
+    with session_factory() as db:
+        db.add_all(AIPlatform(**platform) for platform in DEFAULT_PLATFORMS)
+        db.commit()
+
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={
+            "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+            "selected_platform_codes": ["molizhishu_doubao_web"],
+            "provider_screenshot": 0,
+            "activate_prompt_set": False,
+        },
+    ).json()
+    assert saved["code"] == 0
+    assert saved["data"]["provider_screenshot"] == 0
+
+    loaded = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup"
+    ).json()["data"]
+    assert loaded["provider_screenshot"] == 0

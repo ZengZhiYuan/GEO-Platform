@@ -1,6 +1,8 @@
 import json
 import os
 import re
+import subprocess
+import sys
 from decimal import Decimal
 from pathlib import Path
 
@@ -22,6 +24,18 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "DATABASE_URL",
         "REDIS_URL",
         "DRAMATIQ_BROKER",
+        "ANALYTICS_CACHE_ENABLED",
+        "ANALYTICS_CACHE_REDIS_HOST",
+        "ANALYTICS_CACHE_REDIS_PORT",
+        "ANALYTICS_CACHE_REDIS_DATABASE",
+        "ANALYTICS_CACHE_REDIS_USERNAME",
+        "ANALYTICS_CACHE_REDIS_PASSWORD",
+        "ANALYTICS_CACHE_REDIS_TIMEOUT_MS",
+        "ANALYTICS_CACHE_REDIS_SSL_ENABLED",
+        "ANALYTICS_CACHE_TTL_SECONDS",
+        "ANALYTICS_CACHE_LOCK_SECONDS",
+        "ANALYTICS_CACHE_MAX_VALUE_BYTES",
+        "ANALYTICS_CACHE_KEY_VERSION",
         "NACOS_ENABLED",
         "NACOS_SERVER_ADDRESSES",
         "NACOS_NAMESPACE",
@@ -107,12 +121,24 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "REPORT_CHROMIUM_EXECUTABLE_PATH",
         "REPORT_PDF_RENDER_TIMEOUT_MS",
         "REPORT_PREVIEW_ENABLED",
+        "OSS_BASE_URL",
+        "OSS_CLIENT_ID",
+        "OSS_USERNAME",
+        "OSS_PASSWORD",
+        "OSS_RSA_PUBLIC_KEY",
+        "OSS_TENANT_ID",
+        "OSS_CONNECT_TIMEOUT_SECONDS",
+        "OSS_READ_TIMEOUT_SECONDS",
+        "OSS_TOKEN_SAFETY_WINDOW_SECONDS",
+        "OSS_UPLOAD_PURPOSE_CODE",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
         "ANALYSIS_WORKER_PROCESSES",
         "ANALYSIS_WORKER_THREADS",
         "REPORT_WORKER_PROCESSES",
         "REPORT_WORKER_THREADS",
+        "ANALYTICS_CACHE_WORKER_PROCESSES",
+        "ANALYTICS_CACHE_WORKER_THREADS",
     }
 )
 
@@ -126,6 +152,8 @@ _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS = frozenset(
         "ANALYSIS_WORKER_THREADS",
         "REPORT_WORKER_PROCESSES",
         "REPORT_WORKER_THREADS",
+        "ANALYTICS_CACHE_WORKER_PROCESSES",
+        "ANALYTICS_CACHE_WORKER_THREADS",
     }
 )
 
@@ -178,6 +206,46 @@ def make_settings(**overrides) -> Settings:
     return Settings(_env_file=None, **values)
 
 
+def _valid_oss_rsa_public_key() -> str:
+    fixture = (
+        Path(__file__).resolve().parent
+        / "geo_monitoring"
+        / "reports"
+        / "fixtures"
+        / "oss_login_postman_contract.json"
+    )
+    return json.loads(fixture.read_text(encoding="utf-8"))["fixture"][
+        "rsa_public_key_pem"
+    ]
+
+
+def test_fresh_process_imports_config_with_valid_oss_rsa_public_key(tmp_path):
+    """配置模块初始化不得因 OSS 公钥校验触发报告包的循环导入。"""
+    env = os.environ.copy()
+    env.update(
+        {
+            "APP_ENV": "test",
+            "DATABASE_URL": "sqlite+pysqlite:///:memory:",
+            "REDIS_URL": "redis://test-redis.invalid:6379/15",
+            "DRAMATIQ_BROKER": "stub",
+            "NACOS_ENABLED": "false",
+            "REPORT_STORAGE_DIR": str(tmp_path / "reports"),
+            "OSS_RSA_PUBLIC_KEY": _valid_oss_rsa_public_key(),
+        }
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", "import app.core.config"],
+        cwd=Path(__file__).parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
 def _prod_required_overrides() -> dict[str, object]:
     return {
         "APP_ENV": "prod",
@@ -189,6 +257,11 @@ def _prod_required_overrides() -> dict[str, object]:
         "API_AUTH_TOKEN_MAP_JSON": (
             '[{"token":"prod-token","tenant_id":1,"actor_id":1}]'
         ),
+        "OSS_BASE_URL": "https://oss.example.test",
+        "OSS_CLIENT_ID": "prod-client-id",
+        "OSS_USERNAME": "prod-user",
+        "OSS_PASSWORD": "prod-pass",
+        "OSS_RSA_PUBLIC_KEY": _valid_oss_rsa_public_key(),
     }
 
 
@@ -254,6 +327,11 @@ def test_prod_accepts_bearer_tokens_without_token_map_json(tmp_path, monkeypatch
         API_AUTH_ENABLED=True,
         API_AUTH_BEARER_TOKENS="prod-bearer-token",
         API_AUTH_TOKEN_MAP_JSON="[]",
+        OSS_BASE_URL="https://oss.example.test",
+        OSS_CLIENT_ID="prod-client-id",
+        OSS_USERNAME="prod-user",
+        OSS_PASSWORD="prod-pass",
+        OSS_RSA_PUBLIC_KEY=_valid_oss_rsa_public_key(),
     )
 
     entries = settings.parsed_api_auth_token_entries()
@@ -293,6 +371,75 @@ def test_prod_molizhishu_accepts_explicit_env_vars(tmp_path, monkeypatch):
     assert settings.MOLIZHISHU_PROVIDER_BATCH_ENABLED is True
 
 
+def test_oss_settings_defaults_optional():
+    settings = make_settings()
+    assert settings.OSS_BASE_URL == ""
+    assert settings.OSS_CLIENT_ID == ""
+    assert settings.OSS_UPLOAD_PURPOSE_CODE == "geo-document"
+    assert settings.OSS_TOKEN_SAFETY_WINDOW_SECONDS == 60
+    assert settings.OSS_CONNECT_TIMEOUT_SECONDS == 5
+    assert settings.OSS_READ_TIMEOUT_SECONDS == 30
+
+
+def test_oss_prod_requires_credentials(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    overrides = _prod_required_overrides()
+    overrides.pop("OSS_BASE_URL")
+    with pytest.raises(ValidationError, match="OSS_BASE_URL"):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+
+
+def test_oss_prod_requires_password(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    overrides = _prod_required_overrides()
+    overrides.pop("OSS_PASSWORD")
+    with pytest.raises(ValidationError, match="OSS_PASSWORD"):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+
+
+def test_oss_prod_rejects_malformed_rsa_public_key(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    overrides = _prod_required_overrides()
+    overrides["OSS_RSA_PUBLIC_KEY"] = (
+        "-----BEGIN PUBLIC KEY-----\nnot-a-real-key\n-----END PUBLIC KEY-----"
+    )
+    with pytest.raises(ValidationError, match="OSS_RSA_PUBLIC_KEY"):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+
+
+def test_oss_nonempty_rsa_public_key_must_be_parseable_outside_prod(tmp_path):
+    with pytest.raises(ValidationError, match="OSS_RSA_PUBLIC_KEY"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            OSS_RSA_PUBLIC_KEY="-----BEGIN PUBLIC KEY-----\nbad\n-----END PUBLIC KEY-----",
+        )
+
+
+def test_oss_prod_accepts_full_credentials(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path), **_prod_required_overrides())
+    assert settings.OSS_BASE_URL == "https://oss.example.test"
+    assert settings.OSS_USERNAME == "prod-user"
+    assert settings.OSS_PASSWORD.get_secret_value() == "prod-pass"
+
+
+def test_runtime_summary_oss_block_desensitized():
+    settings = make_settings(
+        OSS_BASE_URL="https://oss.example.test",
+        OSS_CLIENT_ID="cid",
+        OSS_USERNAME="secret-user",
+        OSS_PASSWORD="secret-pass",
+        OSS_RSA_PUBLIC_KEY=_valid_oss_rsa_public_key(),
+    )
+    summary = settings.runtime_summary()
+    oss = summary["report"]["oss"]
+    assert oss["base_url"] == "https://oss.example.test"
+    assert oss["purpose_code"] == "geo-document"
+    assert oss["has_credentials"] is True
+    rendered = repr(summary)
+    assert "secret-pass" not in rendered and "secret-user" not in rendered
+
+
 def test_runtime_summary_includes_molizhishu_runtime_flags(tmp_path):
     settings = make_settings(
         REPORT_STORAGE_DIR=str(tmp_path),
@@ -319,6 +466,42 @@ def test_env_example_documents_prod_fail_fast_requirements():
     assert "DRAMATIQ_BROKER" in text and "redis" in text
     assert "AGENT_LLM_BASE_URL" in text
     assert "MOLIZHISHU_PROVIDER_BATCH_ENABLED" in text
+    assert "ANALYTICS_CACHE_ENABLED=false" in text
+    assert "ANALYTICS_CACHE_REDIS_HOST=<dedicated-cache-host>" in text
+    assert "ANALYTICS_CACHE_REDIS_USERNAME=<from-nacos-or-secret-store>" in text
+    assert "ANALYTICS_CACHE_REDIS_PASSWORD=<from-nacos-or-secret-store>" in text
+    assert "ANALYTICS_CACHE_TTL_SECONDS=604800" in text
+    assert "REDIS_URL=redis://" in text
+    assert "DRAMATIQ_BROKER=redis" in text
+
+
+def test_analytics_cache_ttl_accepts_env_string_604800(monkeypatch, tmp_path):
+    """.env 写入的是字符串；必须先完成 str→int 再强制等于 604800。"""
+    monkeypatch.setenv("ANALYTICS_CACHE_TTL_SECONDS", "604800")
+    settings = Settings(
+        _env_file=None,
+        APP_ENV="test",
+        DATABASE_URL="sqlite+pysqlite:///:memory:",
+        REDIS_URL="redis://test-redis.invalid:6379/15",
+        DRAMATIQ_BROKER="stub",
+        NACOS_ENABLED=False,
+        REPORT_STORAGE_DIR=str(tmp_path),
+    )
+    assert settings.ANALYTICS_CACHE_TTL_SECONDS == 604800
+
+
+def test_analytics_cache_ttl_rejects_env_string_other_than_604800(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANALYTICS_CACHE_TTL_SECONDS", "3600")
+    with pytest.raises(ValidationError, match="604800"):
+        Settings(
+            _env_file=None,
+            APP_ENV="test",
+            DATABASE_URL="sqlite+pysqlite:///:memory:",
+            REDIS_URL="redis://test-redis.invalid:6379/15",
+            DRAMATIQ_BROKER="stub",
+            NACOS_ENABLED=False,
+            REPORT_STORAGE_DIR=str(tmp_path),
+        )
 
 
 def test_database_and_redis_urls_are_required_without_env_file(monkeypatch, tmp_path):

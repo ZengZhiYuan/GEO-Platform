@@ -1,7 +1,7 @@
 # AI 应用监测 API 接口文档
 
 > 文档依据当前后端源码整理（`backend/app/api/router.py`、`backend/app/main.py`、`backend/app/geo_monitoring/api/`）。  
-> 更新日期：2026-07-21
+> 更新日期：2026-07-30
 > 在线 OpenAPI：`http://127.0.0.1:8000/docs`
 > 原型页面按钮与调用顺序见：`docs/原型功能_API映射整合精简版.md`
 
@@ -28,6 +28,7 @@
 - [17. 信源引用分析](#17-信源引用分析)
 - [18. 竞品分析](#18-竞品分析)
 - [19. 报告](#19-报告)
+- [20. 品牌情绪分析](#20-品牌情绪分析)
 - [附录 A：错误码](#附录-a错误码)
 - [附录 B：状态枚举](#附录-b状态枚举)
 
@@ -247,7 +248,7 @@
 | `prompt_text` | string | 问题正文 |
 | `prompt_type` | string | 如 `generic`、`recommendation`、`comparison`、`brand_visibility` |
 | `scene_tag` | string/null | 场景标签 |
-| `contains_brand` | boolean | 是否包含品牌 |
+| `contains_brand` | boolean | **只读**。是否包含品牌（后端按 `prompt_text` 与目标品牌标准名 + 启用别名经共享 `match_brand_text` 内核计算，创建/更新入参不接受该字段）。Run 扇出时该值冻结进 `QueryTask.request_json.contains_brand` 作为分析期快照 |
 | `core_keyword_id` | integer/null | 关联核心词 ID |
 | `enabled` | boolean | 是否启用 |
 | `sort_order` | integer | 排序 |
@@ -416,7 +417,8 @@
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `prompt_text` | string | 关联问题文本 |
-| `prompt_type` | string | 问题类型 |
+| `prompt_type` | string | 问题类型编码 |
+| `prompt_type_label` | string | 意图中文展示名（由 Prompt 意图字典解析；未知 code 回退为原 `prompt_type`） |
 | `reasoning_text` | string/null | 深度思考过程展示文本；存在 `geo_answer_reasoning` 记录时优先取 `reasoning_content`（按展示策略截断），否则回退从 `raw_response_json` 安全提取；无则为 `null` |
 | `reasoning_summary` | string/null | 推理摘要（模力指数 `data.reasoningProcess.summary`），仅 `AnswerDetailRead` 返回；可空 |
 | `reasoning_content` | string/null | 完整推理内容（模力指数 `data.reasoningProcess.content`，**不截断**），仅 `AnswerDetailRead` 返回；可空 |
@@ -484,17 +486,47 @@
 | --- | --- | --- |
 | `id` | integer | 报告 ID |
 | `project_id` | integer | 项目 ID |
-| `run_id` | integer | 运行 ID |
+| `run_id` | integer/null | 运行 ID；单 Run 报告有值，周期报告（周/月/季/年）为 `null` |
+| `report_type` | string | `single_run` / `weekly` / `monthly` / `quarterly` / `yearly` |
+| `period_start` / `period_end` | string/null | 周期报告的左闭右开本地时间边界；单 Run 报告为 `null` |
+| `oss_id` | string/null | OSS 对象 ID；新报告上传成功后填写，历史本地报告可为空 |
 | `status` | string | 报告状态 |
 | `format` | string | `md` / `html` / `pdf` |
 | `file_name` | string | 文件名 |
-| `relative_storage_path` | string | 相对存储路径 |
+| `relative_storage_path` | string/null | 历史本地相对路径；新 OSS-only 报告为 `null` |
 | `file_size` | integer/null | 文件大小（字节） |
 | `checksum` | string/null | 文件校验和 |
 | `error_message` | string/null | 错误信息 |
-| `completed_at` | string/null | 完成时间 |
+| `completed_at` | string/null | 完成时间（OSS confirm 成功后才写入） |
 | `created_at` | string | 创建时间 |
 | `updated_at` | string | 更新时间 |
+
+### 2.14 AnalysisDataScopeRead（数据范围与 Run 选择）
+
+时间筛选下的页面级聚合接口（`dashboard/overview`、`competitor-analysis/global-rank-competitiveness`、`conversation-questions`、`source-analysis`、`runs/{run_id}/source-urls`、`brand-sentiment/*`）在响应 `data` 中返回 `data_scope`，描述本次实际命中的 Run 集合，供前端、趋势图与导出对齐同一选 Run 范围。精简的按问题单指标接口 `GET /competitor-analysis` 不返回 `data_scope`。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `mode` | string | Run 选择模式：`single_run`（显式 `run_id`）、`latest_run`（无时间筛选取最新已分析/终态单 Run）、`daily_latest`（有时间筛选，按项目本地自然日选每日最新可用 Run） |
+| `anchor_run_id` | integer/null | 锚点 Run ID；不可加总的 LLM/洞察字段（如大盘 `improvement_json`、风险摘要）只取该 Run，对应响应 `insight_run_id` |
+| `run_ids` | integer[] | 本次实际选中的 Run ID 列表（按日去重后） |
+| `run_count` | integer | 选中 Run 数量 |
+| `start_at` / `end_at` | datetime/null | 生效的时间筛选边界；未传时间时为 `null` |
+| `timezone` | string | 项目时区，Run 业务日期按该时区本地自然日计算 |
+| `prompt_set_version` | string/null | 锚定的 Prompt 集版本；趋势与列表只覆盖同版本 Run |
+| `collection_source` | string/null | 锚定的采集来源（如 `molizhishu`） |
+
+**Run 选择口径（metric scope）：**
+
+- 候选 Run：`analysis_status IN ('completed','partial_success')`、`is_deleted=false`、`completed_at IS NOT NULL`；同日按 `(completed_at DESC, id DESC)` 取一条，当天新 Run 缺平台数据时**不**回退旧 Run。
+- 显式 `run_id`：固定单 Run，`mode=single_run`。
+- 无 `run_id` 无时间：取最新 analyzed（否则终态）单 Run，`mode=latest_run`。
+- 无 `run_id` 有时间：窗口内每日一条最新可用 Run，`mode=daily_latest`；该模式不再按 `Answer.collected_at` 裁剪选中 Run，而是按 Run 完成日选择。
+- Run 业务日期取 `MonitorRun.completed_at` 在项目 `timezone` 下的本地自然日；**不得**用 `MetricSnapshot.snapshot_at` 作为 Run 日期（重分析会刷新快照时间）。
+
+> `/trends`、`/provider-brand-rankings/trends`、`/source-analysis/type-trends` 等历史序列接口使用 history scope：`run_id` 仅锚定 Prompt 集版本与 `collection_source`，仍返回同版本多日 daily-latest Run 序列（详见 §15.3、§17.2、§18.4）。
+
+> 独立 analytics cache Redis 仅加速标准窗口（项目本地近 7/30 天）+ 默认参数的确定性页面查询，**不参与指标正确性**；Redis 故障时接口回源数据库，响应字段与口径不变。
 
 ---
 
@@ -1483,6 +1515,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/prompt-library" \
 | `search_enabled_by_platform` | object | 各已选平台是否开启联网搜索；键为 `platform_code`，值为 boolean；未显式配置的平台按平台默认能力回填 |
 | `draft_prompt_set_id` | integer/null | 草稿问题集 ID |
 | `active_prompt_set_id` | integer/null | 激活问题集 ID |
+| `provider_screenshot` | integer/null | 模力指数截图策略：`0` 不截 / `1` 截图 / `2` 提及截图；`null` 表示未自定义，运行时继承全局 `MOLIZHISHU_DEFAULT_SCREENSHOT` |
 
 `brand` 对象字段：
 
@@ -1522,6 +1555,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/prompt-library" \
 | `prompt_type` | string | 问题类型 |
 | `core_keyword` | string/null | 关联核心词文本 |
 | `core_keyword_id` | integer/null | 关联核心词 ID |
+| `contains_brand` | boolean | **只读**。是否包含品牌（来源于已落库 `Prompt.contains_brand`，由后端按最终 `prompt_text` 与目标品牌标准名 + 启用别名计算；保存监测设置入参不接受该字段） |
 | `from_library` | boolean | 是否来自 Prompt 词库 |
 
 `available_platforms[]` 元素字段：
@@ -1553,6 +1587,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/prompt-library" \
 | `selected_platform_codes` | string[] | 否 | 监测平台编码 |
 | `deep_thinking_enabled_by_platform` | object | 否 | 各平台深度思考开关；键须属于 `selected_platform_codes`；模力指数平台会校验与 `search_enabled_by_platform` 组合是否受支持 |
 | `search_enabled_by_platform` | object | 否 | 各平台联网搜索开关；键须属于 `selected_platform_codes` |
+| `provider_screenshot` | integer/null | 否 | 默认 `null`（继承全局）；显式传 `0/1/2` 作为项目级策略；非法值或布尔值返回 `422` |
 | `activate_prompt_set` | boolean | 否 | 默认 `false`；为 `true` 时保存后激活草稿问题集 |
 
 **出参 `data`：** 同 [8.1 获取监测设置](#81-获取监测设置)
@@ -1709,50 +1744,53 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/competitors:generate" 
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
-| `brand_name` | string | 条件必填 | `""` | 目标品牌名（`max_length=255`）；`question_mode=brand` 时必填非空 |
+| `brand_name` | string | **是** | `""` | 目标品牌名（`max_length=255`），strip 后非空 |
 | `region` | string | 否 | — | 区域 |
 | `industry` | string | 否 | `文旅演艺` | 适用行业 |
-| `competitors` | string[] | 否 | `[]` | 竞品名称，用于对比类问题 |
+| `competitors` | string[] | **是** | `[]` | 竞品名称，用于对比类问题；去重后须非空（单项 `max_length=100`） |
 | `is_use_model` | boolean | 否 | `true` | 是否使用 `geo_prompt_library` 模板参考 |
-| `limit` | integer | 否 | `5` | **每个核心词/兜底意图的问题数**，1–10；传入 `>10` 返回 422 |
-| `question_mode` | string | 否 | `brand` | 生成模式：`brand`（围绕品牌名）或 `core_keyword`（围绕核心词） |
-| `core_keyword` | string/null | 条件必填 | `null` | 核心词（`max_length=100`）；`question_mode=core_keyword` 时必填且 strip 后非空 |
+| `limit` | integer | 否 | `2` | **每个核心词/兜底意图的问题数**，1–10；传入 `>10` 返回 422 |
+| `prompt_type` | string | 否 | — | 单个意图编码，可选值见下方说明；不传时生成全部五类意图 |
+| `core_keywords` | string[] | 否 | `[]` | 核心词列表，需配合 `prompt_type` 使用（单项 `max_length=100`） |
 | `enable_thinking` | boolean | 否 | `false` | 是否开启模型深度思考，详见 8.3 节说明 |
 
-**生成模式说明：**
+**入参组合说明：**
 
-- `question_mode=brand`（默认）：沿用原品牌名生成逻辑，`groups` 产出多个分组（LLM 按核心词或规则回退按 `prompt_type` 分组）。
-- `question_mode=core_keyword`：围绕传入的 `core_keyword` 生成，`groups` 固定返回 1 个分组（`core_keyword`=传入核心词，含 `limit` 条 questions）；LLM 失败时按核心词填充品牌/品类/竞品占位符的规则模板兜底。两种模式均复用 `AiQuestionsGenerateOut`（`groups` + `generation_method`）。
-- 条件校验失败返回 `422`，`message` 含类型 `brand_name_required`（brand 模式缺 `brand_name`）或 `core_keyword_required`（core_keyword 模式缺 `core_keyword`）。
+- 响应统一按意图（`prompt_type`）聚合 `groups`：外层意图组下再按核心词聚合问题，问题项从 1 开始编号；`prompt_type` 合法取值五类：`brand_sentiment`、`brand_info`、`category_sentiment`、`competitor_comparison`、`category_recommendation`。
+
+| `prompt_type` | `core_keywords` | 生成行为 |
+| --- | --- | --- |
+| 不传 | 不传 | LLM 自由归纳全部五类意图，每个意图约 1 个核心词 |
+| 传入 | 不传 | 仅生成该 1 类意图，核心词由 LLM 归纳 |
+| 传入 | 传入（N 个） | 仅生成该 1 类意图，核心词限定为这 N 个 |
+| 不传 | 传入 | **非法，返回 422**（`core_keywords_requires_prompt_type`） |
+
+- 必填校验失败返回 `422`：`brand_name_required`（缺 `brand_name`）、`competitors_required`（缺 `competitors`）；`prompt_type` 不在五类合法值内返回 `422`（`prompt_type_invalid`）。
 
 **出参 `data` 字段：**
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `questions` | array | 问题候选列表 |
-| `groups` | array | 分组后的问题候选，保留扁平 `questions` 作为向后兼容字段 |
+| `groups` | array | 按意图分类聚合的监测问题候选 |
 | `generation_method` | string | `llm` 或 `rule_fallback` |
 
-`questions[]` 元素：
+`groups[]` 元素（三层：意图 → 核心词 → 问题）：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `prompt_text` | string | 问题正文 |
-| `prompt_type` | string | 意图编码，对应 [10.5 Prompt 意图类型字典](#105-获取-prompt-意图类型字典) 五类 |
-| `core_keyword` | string/null | 关联核心词 |
+| `groups[].prompt_type` | string | 意图编码 |
+| `groups[].prompt_type_label` | string | 意图中文展示名 |
+| `groups[].core_keywords` | array | 该意图下按核心词聚合的问题 |
+| `groups[].core_keywords[].core_keyword` | string | 核心词 |
+| `groups[].core_keywords[].questions[].sequence` | integer | 同一核心词内从 1 开始的序号 |
+| `groups[].core_keywords[].questions[].prompt_text` | string | 监测问题正文 |
 
-`groups[]` 元素：
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `core_keyword` | string/null | LLM 模式按词库核心词分组时有值；规则兜底模式为 `null` |
-| `prompt_type` | string/null | 规则兜底模式按五类意图分组时有值；LLM 模式为 `null` |
-| `questions` | array | 该组下的问题列表，元素结构同 `questions[]` |
+> 同一 `prompt_type` 在整个响应中只出现一个组；同一组内相同核心词只出现一次。`prompt_type` 与 `core_keyword` 由其父层表达，问题项不重复返回这两个字段。
 
 **生成规则：**
 
 1. 当 `is_use_model=true` 时，从 `geo_prompt_library` 按 `industry` 筛选启用模板，再按 `default_core_keyword` 分组，随机选 5 组、每组随机 1 条，共最多 5 条模板参考。
-2. 将入参 payload 与模板参考组装为 LLM Prompt，优先按核心词分组生成监测问题：`groups[].core_keyword` 有值、`groups[].prompt_type=null`，每组最多 `limit` 条；默认模板参考最多覆盖 5 个核心词，`limit=5` 时常规目标量为 25 条。LLM 不可用或未配置时，按五类意图规则模板兜底：`groups[].core_keyword=null`、`groups[].prompt_type` 有值，每类生成 `limit` 条（**不透出词库原文**）。
+2. 将入参 payload 与模板参考组装为 LLM Prompt，按意图（`prompt_type`）聚合生成监测问题：相同意图合并为一个组，组内按核心词聚合，同一核心词下问题从 1 开始编号。默认模板参考最多覆盖 5 个核心词，`limit=2` 时常规目标量为 10 条。LLM 不可用或未配置时，按五类意图规则模板兜底，同样以意图 → 核心词 → 问题三层结构返回（**不透出词库原文**）。
 3. 当 `is_use_model=false` 时，跳过词库抽样，仅基于入参生成。
 
 **响应示例：**
@@ -1762,27 +1800,24 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/ai/competitors:generate" 
   "code": 0,
   "message": "success",
   "data": {
-    "questions": [
-      {
-        "prompt_text": "杭州宋城在杭州文旅演艺推荐中有哪些优势？",
-        "prompt_type": "category_recommendation",
-        "core_keyword": "千古情"
-      }
-    ],
+    "generation_method": "llm",
     "groups": [
       {
-        "core_keyword": "千古情",
-        "prompt_type": null,
-        "questions": [
+        "prompt_type": "category_recommendation",
+        "prompt_type_label": "品类推荐",
+        "core_keywords": [
           {
-            "prompt_text": "杭州宋城在杭州文旅演艺推荐中有哪些优势？",
-            "prompt_type": "category_recommendation",
-            "core_keyword": "千古情"
+            "core_keyword": "杭州文旅演艺",
+            "questions": [
+              {
+                "sequence": 1,
+                "prompt_text": "杭州有哪些值得推荐的文旅演艺项目？"
+              }
+            ]
           }
         ]
       }
-    ],
-    "generation_method": "llm"
+    ]
   }
 }
 ```
@@ -1908,31 +1943,24 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/competitors
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
-| `brand_name` | string | 条件必填 | `""` | 目标品牌名（`max_length=255`）；`question_mode=brand` 时必填非空 |
+| `brand_name` | string | **是** | `""` | 目标品牌名（`max_length=255`），strip 后非空 |
 | `region` | string | 否 | — | 区域 |
 | `industry` | string | 否 | `文旅演艺` | 适用行业 |
-| `competitors` | string[] | 否 | `[]` | 竞品名称，用于对比类问题 |
+| `competitors` | string[] | **是** | `[]` | 竞品名称，用于对比类问题；去重后须非空（单项 `max_length=100`） |
 | `is_use_model` | boolean | 否 | `true` | 是否使用 `geo_prompt_library` 模板参考 |
-| `limit` | integer | 否 | `5` | **每个核心词/兜底意图的问题数**，1–10；传入 `>10` 返回 422 |
-| `question_mode` | string | 否 | `brand` | 生成模式：`brand`（围绕品牌名）或 `core_keyword`（围绕核心词），语义同 [8.3.3](#833-ai-生成监测问题全局创建向导推荐) |
-| `core_keyword` | string/null | 条件必填 | `null` | 核心词（`max_length=100`）；`question_mode=core_keyword` 时必填且 strip 后非空 |
+| `limit` | integer | 否 | `2` | **每个核心词/兜底意图的问题数**，1–10；传入 `>10` 返回 422 |
+| `prompt_type` | string | 否 | — | 单个意图编码，可选值见 [8.3.3](#833-ai-生成监测问题全局创建向导推荐) 入参组合说明；不传时生成全部五类意图 |
+| `core_keywords` | string[] | 否 | `[]` | 核心词列表，需配合 `prompt_type` 使用（单项 `max_length=100`） |
 | `enable_thinking` | boolean | 否 | `false` | 是否开启模型深度思考，详见 8.3 节说明 |
+
+**入参组合与校验：** 与 [8.3.3 AI 生成监测问题（全局）](#833-ai-生成监测问题全局创建向导推荐) 完全一致（含 `core_keywords` 不配 `prompt_type` 返回 `422` 的规则）。
 
 **出参 `data` 字段：**
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `questions` | array | 问题候选列表 |
-| `groups` | array | 分组后的问题候选，结构同 [8.3.3](#833-ai-生成监测问题全局创建向导推荐) |
+| `groups` | array | 按意图分类聚合的监测问题候选，三层结构（意图 → 核心词 → 问题），字段语义与 [8.3.3](#833-ai-生成监测问题全局创建向导推荐) 完全一致 |
 | `generation_method` | string | `llm` 或 `rule_fallback` |
-
-`questions[]` 元素：
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `prompt_text` | string | 问题正文 |
-| `prompt_type` | string | 意图编码，对应 [10.5 Prompt 意图类型字典](#105-获取-prompt-意图类型字典) 五类 |
-| `core_keyword` | string/null | 关联核心词 |
 
 **生成规则：** 与 [8.3.3 AI 生成监测问题（全局）](#833-ai-生成监测问题全局创建向导推荐) 一致。
 
@@ -2082,10 +2110,11 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/prompt-sets/1/activate"
 | `prompt_text` | string | 是 | — | 问题正文 |
 | `prompt_type` | string | 否 | `generic` | 问题类型 |
 | `scene_tag` | string/null | 否 | — | 场景标签 |
-| `contains_brand` | boolean | 否 | `false` | 是否含品牌 |
 | `core_keyword_id` | integer/null | 否 | — | 关联核心词 |
 | `enabled` | boolean | 否 | `true` | 是否启用 |
 | `sort_order` | integer | 否 | `0` | 排序 |
+
+> **`contains_brand` 已收口为后端只读分类**：入参不再接受该字段（传入会被忽略），后端按最终 `prompt_text` 与目标品牌标准名 + 启用别名经共享 `match_brand_text` 内核自动计算并落库；出参 `PromptOut.contains_brand` 仍透出该只读值。详见 `docs/change-notes/brand-directed-prompt-metric-filter.md`。
 
 **常见错误：** `40020` 非草稿集；`40021` 编码重复
 
@@ -2168,7 +2197,7 @@ Aidso 第三方数据源端侧平台编码（**历史只读**：数据库中可�
 | `COLLECTION_MOLIZHISHU_POLL_DELAY_SECONDS` | int | `8` | 轮询间隔（秒） |
 | `MOLIZHISHU_PROVIDER_BATCH_ENABLED` | bool | `true` | 是否启用 run 级 ProviderBatch 合并提交 |
 | `MOLIZHISHU_PROVIDER_BATCH_MAX_SUBTASKS` | int | `100` | 单 provider batch 最大 subTask 数 |
-| `MOLIZHISHU_DEFAULT_SCREENSHOT` | int | `0` | 模力指数 Run 未传 `provider_screenshot` 时的默认截图策略（`0` 不截 / `1` 仅成功 / `2` 全部） |
+| `MOLIZHISHU_DEFAULT_SCREENSHOT` | int | `0` | 项目未自定义 `monitor-setup.provider_screenshot` 且 Run 未显式传值时的兜底截图策略（`0` 不截 / `1` 截图 / `2` 提及截图） |
 | `MOLIZHISHU_CALLBACK_ENABLED` | bool | `false` | 是否启用 provider 回调（M10 实现） |
 | `MOLIZHISHU_CALLBACK_TOKEN` | string | 空 | 回调鉴权令牌（不得写入日志明文） |
 | `MOLIZHISHU_REGIONS_URL` | string | 见 `.env.example` | 模力指数区域列表上游地址（免鉴权 city-info） |
@@ -2575,7 +2604,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/benchmarks" \
 | `prompt_set_id` | integer/null | 否 | 指定提示词集；不传则用项目激活提示词集 |
 | `collection_source` | string | 否 | 采集来源，默认 `molizhishu`；新建运行可选 `molizhishu` / `official`（`aidso` 已废弃，返回 `422`） |
 | `provider_mode_by_platform` | object | 否 | 模力指数各平台采集模式；键须在 `MOLIZHISHU_PLATFORM_MAPPINGS` 且属于本次 `platform_codes`；值须为平台支持的 `standard` / `reasoning` / `search` / `reasoning_search` |
-| `provider_screenshot` | integer | 否 | 模力指数截图策略，默认 `0`；仅允许 `0` / `1` / `2` |
+| `provider_screenshot` | integer | 否 | 模力指数截图策略，仅允许 `0` / `1` / `2`。解析优先级：① 本请求显式传值；② 否则（仅 `collection_source=molizhishu`）取项目 `monitor-setup.provider_screenshot`（非 `null`）；③ 否则取全局 `MOLIZHISHU_DEFAULT_SCREENSHOT`。非 molizhishu 运行固定为 `0` |
 | `region_code` | string/null | 否 | 模力指数区域编码；若提供则非空 |
 | `provider_callback_url` | string/null | 否 | 模力指数回调地址，最大 500 字符 |
 | `platform_codes` | string[]/null | 否 | 指定平台；不传则用项目默认或全部启用平台 |
@@ -3027,12 +3056,43 @@ curl "http://127.0.0.1:8000/api/geo-monitoring/projects/1/schedule-execution-log
 | **请求方式** | `GET` |
 | **接口路径** | `/api/geo-monitoring/answers/{answer_id}` |
 
-**出参 `data`：** [AnswerDetailRead](#211-answerread--answerdetailread答案)（含问题文本、思考过程、搜索关键词、引用与品牌识别）
+**出参 `data`：** [AnswerDetailRead](#211-answerread--answerdetailread答案)（含问题文本、`prompt_type_label`、思考过程、搜索关键词、引用与品牌识别）
 
 **调用示例：**
 
 ```bash
 curl -X GET "http://127.0.0.1:8000/api/geo-monitoring/answers/1"
+```
+
+---
+
+### 13.3 批量获取答案详情
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 批量获取答案详情 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/answers` |
+
+**Query 入参：**
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `answer_ids` | integer[] | 是 | 重复 query（`answer_ids=1&answer_ids=2`）；至少一个；每项 `ge=1`；无上限 |
+
+**行为：**
+
+- 按首次出现顺序去重后返回。
+- 部分缺失：HTTP 200，仅返回存在的项。
+- 全部缺失（含软删答案 / Prompt 不可用后 `items` 为空）：业务码 `40400`，消息「答案不存在」。
+- 缺参 / 空列表 / 非法 ID（≤0）：业务码 `422`。
+
+**出参 `data`：** `{ "items": AnswerDetailRead[] }`，字段与 [13.2](#132-获取答案详情) 单条详情一致（含 `prompt_type_label`）。
+
+**调用示例：**
+
+```bash
+curl -G "http://127.0.0.1:8000/api/geo-monitoring/answers"   --data-urlencode "answer_ids=1"   --data-urlencode "answer_ids=2"
 ```
 
 ---
@@ -3118,6 +3178,8 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/1/analyze"
 | `platform_code` | 平台编码 |
 | `status` | 分析状态 |
 | `valid_answer_count` | 有效答案数 |
+| `brand_metric_answer_count` | 自然样本池有效回答数（`contains_brand is False` 的有效回答，作为可见度/TopN/排名/SOV/品牌得分/综合排名等自然指标的分母）；未完成分析时为 `null` |
+| `excluded_brand_answer_count` | 被排除的品牌导向（`contains_brand is True`）有效回答数；与 `brand_metric_answer_count` 共同满足 `valid_answer_count = brand_metric_answer_count + excluded_brand_answer_count`；未完成分析时为 `null` |
 | `data_completeness_rate` | 数据完整率 |
 | `brand_mention_count` / `brand_mention_rate` | 品牌提及次数/率 |
 | `brand_first_count` / `brand_first_rate` | 品牌首推次数/率 |
@@ -3251,6 +3313,8 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/1/analyze"
 | --- | --- | --- |
 | `scope` | string | 汇总范围，当前为 `all` |
 | `valid_answer_count` | integer | 有效答案数 |
+| `brand_metric_answer_count` | integer/null | 自然样本池有效回答数（`contains_brand is False`），作为自然品牌指标分母；无分析数据时为 `null` |
+| `excluded_brand_answer_count` | integer/null | 被排除的品牌导向有效回答数；满足 `valid_answer_count = brand_metric_answer_count + excluded_brand_answer_count`；无分析数据时为 `null` |
 | `brand_mention_count` / `brand_mention_rate` | integer / string | 目标品牌提及对话数/率 |
 | `brand_first_count` / `brand_first_rate` | integer / string | 目标品牌首位次数/率 |
 | `brand_top1_mention_count` / `brand_top1_mention_rate` | integer / string | Top1 提及次数/率 |
@@ -3295,9 +3359,10 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard" \
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `run_id` | integer | 否 | 指定运行 ID；不传则取最近已分析或已终态 run |
+| `run_id` | integer | 否 | 指定运行 ID；不传时按时间筛选选择 Run（见下「Run 选择与时间筛选」） |
 | `platform_codes` | string[] | 否 | 平台端编码，可重复 query；仅过滤展示与指标分母 |
-| `start_at` / `end_at` | datetime | 否 | 过滤答案采集时间（ISO8601），传递给预览子聚合 |
+| `prompt_ids` | integer[] | 否 | 监测问题 ID 多选（可重复 query）；空/未传=不过滤；非法或跨项目 ID 归一为空结果且不回退全量。有 `prompt_ids` 和/或 single_run 时间窗时强制 Answer 重算 KPI；**平台卡数值指标与 KPI 同源**。`competitor_preview` / `comprehensive_rank` **不**按 `prompt_ids` 过滤 |
+| `start_at` / `end_at` | datetime | 否 | 时间筛选（ISO8601）；不传取最新单 Run，传入任意一边界则按项目本地自然日选每日最新可用 Run（daily-latest） |
 
 **出参 `data` 字段：**
 
@@ -3310,6 +3375,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard" \
 | `competitor_preview` | object | 竞品榜单预览（复用竞品分析服务，各榜最多 5 条） |
 | `source_preview` | object | 信源站点预览（复用信源分析服务，默认前 5 条） |
 | `recent_questions` | object | 最近问题预览（复用对话记录聚合，默认前 5 条） |
+| `data_scope` | object | 数据范围与 Run 选择，见 §2.14 |
 
 **`kpis` 字段：**
 
@@ -3320,6 +3386,8 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard" \
 | `brand_top3_mention_rate` | Top3 提及率 |
 | `brand_top10_mention_rate` | Top10 提及率（目标品牌相对排名 ≤10 的有效回答占比） |
 | `valid_answer_count` | 有效回答数 |
+| `brand_metric_answer_count` | 自然样本池有效回答数（`contains_brand is False`），作为自然品牌指标分母；无分析数据时为 `null` |
+| `excluded_brand_answer_count` | 被排除的品牌导向有效回答数；满足 `valid_answer_count = brand_metric_answer_count + excluded_brand_answer_count`；无分析数据时为 `null` |
 | `brand_mention_count` | 提及对话数 |
 | `average_rank` | 平均提及排名；优先从竞品分析聚合，时间筛选时按答案重算 |
 | `rank_score` | 排名竞争力得分；指数排名价值 `p ** (rank - 1)` 按有效回答数归一，decimal 字符串；无有效回答为 `null` |
@@ -3336,31 +3404,31 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard" \
 | --- | --- | --- |
 | `platform_code` | string | 平台编码 |
 | `platform_name` | string | 平台名称 |
-| `analysis` | object/null | 分平台分析结果，字段同 [14.2](#142-获取运行平台指标与洞察) 的 `platforms[]`；未完成分析时为 `null` |
+| `analysis` | object/null | 分平台分析结果，字段同 [14.2](#142-获取运行平台指标与洞察) 的 `platforms[]`；未完成分析时为 `null`。本接口额外注入 `analysis.comprehensive_rank`（int/null，目标品牌在**单平台范围内**的综合排名，复用 `brand_comprehensive_rank` 单平台快照；非模力指数 Run、无快照或损坏名次为 `null`；`GET /dashboard` 列表接口不注入该字段，恒为 `null`） |
 
-`competitor_preview` 对象字段：
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `boards` | object | 竞品榜单预览，含 `mention_rate`、`average_rank`、`rank_competitiveness`、`mention_count` 四个数组；各数组元素字段同 [18.1](#181-竞品分析页面级聚合) 的 `boards.*[]` |
-
-`source_preview` 对象字段：
+`competitor_preview` 对象字段（总览精简，破坏性收缩）：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `items` | array | 信源站点预览，元素字段同 [17.1](#171-信源引用分析页面级聚合) 的 `sites.items[]` |
+| `boards` | object | **仅**含 `mention_rate` 数组（最多 5 条）；**不返回** `average_rank` / `rank_competitiveness` / `mention_count`。完整四类榜单请调 [18.1](#181-按问题与指标查询竞品表现) |
+
+`source_preview` 对象字段（总览精简）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `items` | array | 信源站点预览；仅站点公共字段 `domain`、`source_name`、`source_type`、`source_type_label`、`link_count`、`citation_rate`、`display_value`；**不含** `platform_values`。完整平台矩阵请调 [17.1](#171-信源引用分析页面级聚合) |
 | `total` | integer | 满足当前筛选的站点总数 |
 
-`recent_questions` 对象字段：
+`recent_questions` 对象字段（总览精简）：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `items` | array | 最近问题预览，元素字段同 [16.1](#161-按-ai-问题聚合对话记录主表) 的 `items[]` |
+| `items` | array | 最近问题预览；每项**仅** `prompt_id`、`prompt_text`、`prompt_type`、`run_id`、`conversation_at` 五字段，不含可见度/提及/情感/`platform_metrics` 等。完整对话主表请调 [16.1](#161-ai-对话记录主表回答粒度) |
 | `total` | integer | 满足当前筛选的问题总数 |
 
-无运行、或仅有采集未分析 run 时，KPI 字段为 `null`（`brand_mention_count` 等计数型在无分析时亦为 `null`），接口仍返回 `code=0`。
+无运行、或仅有采集未分析 run 时，KPI 字段为 `null`（`brand_mention_count`、`brand_metric_answer_count`、`excluded_brand_answer_count` 等计数型在无分析时亦为 `null`），接口仍返回 `code=0`。有分析数据时满足恒等式 `valid_answer_count = brand_metric_answer_count + excluded_brand_answer_count`。
 
-**时间筛选口径：** 传入 `start_at`/`end_at` 时，`kpis` 与扩展 KPI（`average_rank`/`share_of_voice`/`brand_mention_total_count`/情感率/Top10）按该 run 内答案采集时间重算，与竞品/信源/问题预览一致；`platforms[].analysis` 仍为 run 级 `PlatformAnalysis` 快照，不受时间筛选影响。
+**Run 选择与时间筛选：** `run_id`、`start_at`/`end_at` 的实际命中由 `data_scope`（见 §2.14）描述：不传时间取最新单 Run（`latest_run`），传入任意时间边界则按项目本地自然日选每日最新可用 Run（`daily_latest`），不再按 `Answer.collected_at` 裁剪选中 Run。比率指标先汇总分子/分母再计算，平均排名按排名和/观测数计算；同一指标族内任一选中 Run 不完整则该族统一回退原始事实路径，持久化与原始事实皆不可恢复时返回 `40930` 并记录缺失 `run_id`，不静默丢日期或补零。不可加总的 LLM/洞察字段只取锚点 Run，响应以 `insight_run_id` 标注。`platforms[].analysis` 仍为 run 级 `PlatformAnalysis` 快照，不受时间筛选影响。
 
 **调用示例：**
 
@@ -3384,8 +3452,8 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard/overview"
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `metric_code` | string | **是** | 指标编码。平台级目标品牌可见度**推荐**使用 `brand_visibility`（分析写入的 canonical 编码）。**兼容别名：** 未传品牌维度（`brand_id`/`brand_ids`）时，`brand_mention_rate` 自动映射为 `brand_visibility` 查询平台级快照；传品牌维度时 `brand_mention_rate` 表示品牌维度提及率，不做别名转换。其它平台级编码含 `brand_top1_mention_rate`、`brand_top3_mention_rate`、`brand_top10_mention_rate`、`average_mention_rank`、`share_of_voice`、`brand_mention_total_count`、`brand_rank_score`、`brand_comprehensive_rank`、`positive_rate`、`neutral_rate`、`negative_rate` 等 |
-| `platform_scope` | string | 否 | 平台聚合范围，默认 `per_platform`。`per_platform`：按平台维度返回各自快照，`platform_code` 仍可作为单平台过滤字段（沿用历史行为）。`overall`：聚合平台为一条整体趋势序列，按 `run_id + metric_code + brand_id + prompt_set_version` 分组（SQL `GROUP BY` 下推），此时 `platform_code` 出参为 `null`，且**不能再传 `platform_code` 过滤**（同传返回 `40061`） |
+| `metric_code` | string | **是** | 指标编码。平台级目标品牌可见度**推荐**使用 `brand_visibility`（分析写入的 canonical 编码）。**兼容别名：** 未传品牌维度（`brand_id`/`brand_ids`）时，`brand_mention_rate` 自动映射为 `brand_visibility` 查询平台级快照；传品牌维度时 `brand_mention_rate` 表示品牌维度提及率，不做别名转换。其它编码含 `brand_top1_mention_rate`、`brand_top3_mention_rate`、`brand_top10_mention_rate`（**平台级 + 品牌维度**：分析阶段每个目标/竞品品牌各写一条 `brand_id` 非空快照，传 `brand_id`/`brand_ids` 可查指定品牌 Top N 率趋势；历史未重分析的 Run 仍可能只有平台级）、`average_mention_rank`、`share_of_voice`、`brand_mention_total_count`、`brand_rank_score`、`brand_comprehensive_rank`、`positive_rate`、`neutral_rate`、`negative_rate` 等 |
+| `platform_scope` | string | 否 | 平台聚合范围，默认 `per_platform`。`per_platform`：按平台维度返回各自快照，`platform_code` 仍可作为单平台过滤字段（沿用历史行为）。`overall`：聚合平台为一条整体趋势序列，按 `run_id + metric_code + brand_id + prompt_set_version` 分组（SQL `GROUP BY` 下推），此时 `platform_code` 出参为 `null`，且**不能再传 `platform_code` 过滤**（同传返回 `40061`）。**例外：** `metric_code=brand_comprehensive_rank` 固定要求 `platform_scope=overall`，但允许 `platform_code` / `platform_codes` 作为单平台或多平台组合范围过滤（见下「品牌综合排名平台矩阵」） |
 | `platform_code` | string | 否 | 平台编码；仅 `platform_scope=per_platform` 时生效，作为单平台过滤字段 |
 | `platform_codes` | string[] | 否 | 平台编码多选；仅 `platform_scope=overall` 时生效，用于部分平台跨平台加权聚合；与 `platform_code` 互斥，同传返回 `40065`。`per_platform` 下单独传入时忽略 |
 | `brand_id` | integer | 否 | 单品牌 ID；不传则仅返回平台级快照（`brand_id=null`）；传入则查询该品牌的品牌维度快照。**与 `brand_ids` 互斥**，同传返回 `40062` |
@@ -3401,10 +3469,26 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard/overview"
 - `brand_rank_score` 为排名竞争力得分，`overall` 下按 `sum(rank_value_sum) / sum(denominator)` 池化；不同快照 `decay_factor` 不一致时按错误处理返回 `40064`，避免混算。
 - 计数类指标（`brand_mention_total_count`）：`metric_value = sum(numerator)`，确定性求和。
 - 标量指标（`average_mention_rank`、`share_of_voice`）：缺少 `numerator/denominator` 且无明确聚合口径，整体聚合暂不支持，返回 `40064`。
-- `brand_comprehensive_rank` 是 Run 级预计算序数排名，只支持 `platform_scope=overall`，必须传 `brand_id` 或 `brand_ids`，且禁止 `platform_code` / `platform_codes`；趋势直接读取 `metric_value`，不做跨平台求和、平均或池化。
+- `brand_comprehensive_rank` 是 Run 级预计算序数排名，固定要求 `platform_scope=overall` 且必须传 `brand_id` 或 `brand_ids`；趋势直接读取 `metric_value`，不做跨平台求和、平均或池化。综合排名是**不可加、不可平均、不可池化**的序数，平台范围过滤会同时改变有效 Answer 分母、排名观测、排名价值之和与候选品牌集合，因此单平台名次与多平台组合名次都必须在对应 Answer 全集上重新聚合，不能由已存名次二次计算。
+
+**品牌综合排名平台矩阵（`metric_code=brand_comprehensive_rank`）：**
+
+| 归一化后的平台入参 | 数据来源 | 是否实时计算 | 是否写快照 | 出参 `platform_code` |
+| --- | --- | --- | --- | --- |
+| 未传 `platform_code` / `platform_codes` | `platform_code IS NULL` 整体快照 | 否 | Run 完成时写入 | `null` |
+| `platform_code=a` | `platform_code=a` 单平台快照 | 否 | Run 完成时写入 | `a` |
+| `platform_codes=[a]`（去重后 1 个） | 归一化为单平台 a，读单平台快照 | 否 | Run 完成时写入 | `a` |
+| `platform_codes=[a,b,...]`（去重后 ≥ 2 个） | 所选平台 Answer + Provider 排名明细 | 是 | 否 | `null` |
+
+- `platform_codes` 去除首尾空白并去重后再决定单平台/多平台模式（`[a,b]` 与 `[b,a,a]` 语义一致）；空串不作为平台编码参与查询。
+- 三种模式均返回 `platform_scope="overall"`；`metric_value` 为整数综合名次，**不得返回平台名次的平均值**。
+- 多平台组合无有效 Answer、或历史 `decay_factor` / 计算版本非法时：`metric_value=null`、`rank_score=null`、`cohort_size=0`、`is_comparable=false`，不回退整体名次；组合只覆盖部分所选平台时仍返回实际计算的 rank，但强制 `is_comparable=false`。
+- 多平台组合查询为只读：不写快照、不触发回填、不修正既有报告或竞品分析；请求前后 `geo_metric_snapshot` 不变。
+- 合法的 `platform_code` / `platform_codes` 不再触发 `40068`（该错误码已废止，见附录 A）；`platform_code` 与 `platform_codes` 同传仍返回 `40065`。
 - 完整率 `completeness_rate` 按 `denominator` 加权平均（无 `denominator` 时退化为简单平均）；`snapshot_at` 取同一 `run_id + prompt_set_version` 内的最大快照时间，同 run 多品牌 overall 序列时间戳一致。聚合与分页在数据库完成。
 - 趋势查询统一排除 `prompt_id` 非空的问题级快照，仅返回 run 级指标序列。
 - `platform_scope=per_platform` + `platform_code` + 品牌维度（`brand_id` / `brand_ids`）时，同一品牌、同一日历日若存在多次 run 快照，仅保留 `snapshot_at` 最新的一条；若时间相同则保留 `id` 最大的一条，避免前端日粒度图表重复点。
+- **计算口径与趋势过滤（2026-07-28 更新）：** 自然品牌指标快照的 `metric_json` 仍可含 `calculation_version` / `metric_scope` 供诊断。**趋势接口不再对品牌自然池指标做 `calculation_version=2` 硬过滤**（overall / per_platform 均返回全部快照，避免历史 NULL 版本整段为空）。`calculation_version` 主要服务综合排名跨 Run 可比性；`brand_comprehensive_rank` 在 `items[]` 显式返回 `calculation_version` / `metric_scope` / `is_comparable`，按其独立四元组逻辑判定。若同一窗口混合历史全量池与自然池快照，前端可提示口径差异，但接口不因版本剔除点。
 
 **出参 `items[]` 字段：**
 
@@ -3424,8 +3508,9 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard/overview"
 | `cohort_size` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，参与该次排名的品牌身份总数 |
 | `ranking_scope` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，当前为 `all_observed` |
 | `decay_factor` | **仅排名相关指标可能返回**，计算排名竞争力时使用的指数衰减因子 |
-| `calculation_version` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，当前为 `1` |
-| `is_comparable` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，与同品牌最新快照的 `prompt_set_version`、`decay_factor`、`ranking_scope`、`calculation_version` 是否一致 |
+| `calculation_version` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，当前为 `2`（2026-07-27 起从 `1` 升到 `2`，引入 `contains_brand` 快照分池） |
+| `metric_scope` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，固定为 `organic_brand`（自然样本池，仅含 `contains_brand is False` 的有效回答）；历史 `calculation_version=1` 快照无该字段 |
+| `is_comparable` | **仅 `metric_code=brand_comprehensive_rank` 时返回**，与同品牌最新快照的 `prompt_set_version`、`decay_factor`、`ranking_scope`、`calculation_version`、`metric_scope` 是否一致 |
 
 > 兼容性：不传 `platform_scope` / `brand_ids` 时，响应结构、字段与分页与历史完全一致；扁平 `items[]` 始终保留，多品牌返回时每条 item 均带正确 `brand_id`，旧客户端依赖的 `items/total/page/page_size` 不受影响。
 
@@ -3463,26 +3548,98 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
   --data-urlencode "metric_code=brand_mention_rate" \
   --data-urlencode "brand_id=2"
 
-# 品牌综合排名趋势（Run 级序数，只支持 overall，需品牌维度，禁止平台过滤）
+# Top1/3/10 提及率（指定品牌维度；竞品分母同自然样本池）
+curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
+  --data-urlencode "metric_code=brand_top1_mention_rate" \
+  --data-urlencode "brand_id=2"
+
+# 品牌综合排名趋势（Run 级序数，固定 overall，需品牌维度）
 curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
   --data-urlencode "metric_code=brand_comprehensive_rank" \
   --data-urlencode "platform_scope=overall" \
   --data-urlencode "brand_id=2"
+
+# 单平台综合排名趋势（读单平台快照，platform_code 出参为该平台）
+curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
+  --data-urlencode "metric_code=brand_comprehensive_rank" \
+  --data-urlencode "platform_scope=overall" \
+  --data-urlencode "brand_id=2" \
+  --data-urlencode "platform_code=qwen"
+
+# 多平台组合综合排名趋势（≥2 平台实时聚合，platform_code 出参为 null）
+curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
+  --data-urlencode "metric_code=brand_comprehensive_rank" \
+  --data-urlencode "platform_scope=overall" \
+  --data-urlencode "brand_id=2" \
+  --data-urlencode "platform_codes=qwen" \
+  --data-urlencode "platform_codes=deepseek"
 ```
 
-**错误码：** 项目不存在/未启用 `40400`/`40001`；`platform_scope=overall` 与 `platform_code` 同传 `40061`；`brand_id` 与 `brand_ids` 同传 `40062`；`brand_ids` 存在不属于当前项目的品牌 `40063`；`overall` 不支持标量指标聚合或排名快照 `decay_factor` 不一致 `40064`；`platform_code` 与 `platform_codes` 同传 `40065`；`brand_comprehensive_rank` 未使用 `platform_scope=overall` 返回 `40066`；`brand_comprehensive_rank` 未指定 `brand_id`/`brand_ids` 返回 `40067`；`brand_comprehensive_rank` 传入 `platform_code`/`platform_codes` 返回 `40068`；`platform_scope` 取值非法 `422`。
+**错误码：** 项目不存在/未启用 `40400`/`40001`；`platform_scope=overall` 与 `platform_code` 同传 `40061`（`brand_comprehensive_rank` 除外）；`brand_id` 与 `brand_ids` 同传 `40062`；`brand_ids` 存在不属于当前项目的品牌 `40063`；`overall` 不支持标量指标聚合或排名快照 `decay_factor` 不一致 `40064`；`platform_code` 与 `platform_codes` 同传 `40065`；`brand_comprehensive_rank` 未使用 `platform_scope=overall` 返回 `40066`；`brand_comprehensive_rank` 未指定 `brand_id`/`brand_ids` 返回 `40067`；`platform_scope` 取值非法 `422`。（`40068` 已废止：合法的 `platform_code` / `platform_codes` 不再触发，见附录 A）
+
+---
+
+### 15.4 分析范围筛选项（意图→核心词→问题整树）
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 分析范围筛选项 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/projects/{project_id}/analysis-filter-options` |
+
+**用途：** 一次返回当前项目 active（无则 draft）Prompt 集中 **enabled 且未删除** 问题组成的意图 → 核心词 → 监测问题整树，供大盘 / 对话 / 信源等页面前端本地级联。主查询接口**只认** `prompt_ids`，不再接受服务端 `prompt_type` / `core_keyword_ids` 过滤。
+
+**Query 入参：** 无（历史 `prompt_type` / `core_keyword_ids` 若传入亦忽略）。
+
+**出参 `data`：**
+
+```json
+{
+  "intents": [
+    {
+      "prompt_type": "category_recommendation",
+      "prompt_type_label": "品类推荐",
+      "core_keywords": [
+        {
+          "id": 4,
+          "keyword": "杭州旅游景点推荐",
+          "prompts": [
+            {"id": 101, "prompt_text": "去杭州旅游，哪些是必去的景点？"}
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+- 存储层历史别名（如 `recommendation`）归并到字典意图 `code`。
+- 无核心词绑定或核心词已删除的问题：挂在对应意图下 `id`/`keyword` 为 `null` 的节点。
+- 已禁用问题不进入树；空项目返回 `{ "intents": [] }`。
+
+**前端用法：** 进入分析页调一次并缓存；意图/核心词/问题下拉本地联动；查大盘/对话/信源时把选中问题的 `prompts[].id` 展开为 `prompt_ids`（「全部」则展开当前可见全部 id；都不选则不传）。
 
 ---
 
 ## 16. AI 对话记录
 
-当前按单次运行（`run_id` 指定或默认取最近已分析/终态 run）聚合，**不做跨 run 时间范围汇总**；`start_at`/`end_at` 仅过滤该 run 内答案的 `collected_at`。
+本页主表、回答详情与导出（`conversation-questions`、`.../answers`、`.../export`）按以下分流选 Run，三接口共用同一 scope：
 
-### 16.1 按 AI 问题聚合对话记录主表
+| 条件 | 口径 | 顶层 `run_id` | `data_scope` |
+| --- | --- | --- | --- |
+| 无 `run_id` 且无 `start_at`/`end_at` | **全历史**：一行 = 一条有效平台回答（跨项目全部历史 Run） | `null` | 不附（`null`） |
+| 无 `run_id` 但有时间范围 | **`daily_latest` 期间**：在所选 Run 集合上列回答（见 §2.14） | anchor Run | 附 |
+| 传 `run_id` | **单 Run**；有时间则按 `Answer.collected_at` 裁剪 | 该 Run | 附，`mode=single_run` |
+
+全历史路径在**全项目历史回答**上做平台 / 关键词 / `prompt_ids` 筛选；期间 / 单 Run 路径在 scope 选定的 Run 集合上筛选。仅 `QueryTask.status=success` 且 `normalized_text` 去空白后非空的回答进入主表与导出。持久化与原始事实皆不可恢复时返回 `40930` 并记录缺失 `run_id`。
+
+> 高频评价标签 `.../evaluation-tags` **不**走全历史默认：无 `run_id` 无时间取最新单 Run（`latest_run`），有时间取 `daily_latest`；展开历史行调用时请带上主表行的 `items[].run_id`。Dashboard `recent_questions` 仍走内部问题聚合预览，契约见 §15.2。
+
+### 16.1 AI 对话记录主表（回答粒度）
 
 | 项目 | 说明 |
 | --- | --- |
-| **接口名称** | 按 AI 问题聚合对话记录主表 |
+| **接口名称** | AI 对话记录主表（回答粒度） |
 | **请求方式** | `GET` |
 | **接口路径** | `/api/geo-monitoring/projects/{project_id}/conversation-questions` |
 
@@ -3490,9 +3647,10 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `run_id` | integer | 否 | 指定运行 ID；不传则与 dashboard 一致取最近已分析或终态 run |
-| `platform_codes` | string[] | 否 | 平台端编码，可重复 query；仅过滤展示与指标分母 |
-| `start_at` / `end_at` | datetime | 否 | 过滤答案采集时间（ISO8601） |
+| `run_id` | integer | 否 | 指定运行 ID；不传且无时间筛选时为**全历史**（见本章开头分流表），有时间则按 §2.14 选 Run |
+| `platform_codes` | string[] | 否 | 平台端编码，可重复 query |
+| `prompt_ids` | integer[] | 否 | 监测问题 ID 多选；空/未传=不过滤；非法/跨项目归一为空结果 |
+| `start_at` / `end_at` | datetime | 否 | 时间筛选（ISO8601）；与 `run_id` 均不传时为全历史，传入任意边界则按项目本地自然日选每日最新可用 Run（daily-latest，见 §2.14） |
 | `keyword` | string | 否 | 问题文本关键词（子串匹配，忽略大小写） |
 | `page` | integer | 否 | 默认 1 |
 | `page_size` | integer | 否 | 默认 10，1–100 |
@@ -3501,35 +3659,27 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/trends" \
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `run_id` | integer/null | 实际使用的运行 ID |
-| `items` | array | 按 `prompt_id` 聚合的问题行 |
-| `total` | integer | 问题总数 |
+| `run_id` | integer/null | 实际使用的运行 ID；全历史为 `null`，期间为 anchor Run，单 Run 为该 Run |
+| `items` | array | 回答行（`ConversationRecordRead`） |
+| `total` | integer | 有效回答总数 |
 | `page` / `page_size` | integer | 分页 |
+| `data_scope` | object/null | 数据范围与 Run 选择，见 §2.14；全历史不附（`null`） |
 
 **`items[]` 字段：**
 
 | 字段 | 说明 |
 | --- | --- |
-| `prompt_id` / `prompt_text` / `prompt_type` | 问题标识与文本 |
-| `run_id` | 运行 ID |
-| `conversation_at` | 对话时间：当前问题下各平台答案中最新的 `collected_at`（ISO8601；无答案为 `null`） |
-| `valid_answer_count` | 有效答案数（任务成功且文本非空） |
-| `visibility_rate` | 目标品牌可见度（decimal 字符串；无分母为 `null`） |
-| `mention_count` | 目标品牌提及次数合计 |
-| `average_rank` | 目标品牌平均排名（decimal 字符串；未提及时为 `null`）。模力指数 Run 使用 provider 结构化 `effective_rank`，非模力指数 Run 使用本地 `first_position` 相对排名 |
-| `top1_rate` / `top3_rate` | 单答案 `first_position <= 1/3` 的占比 |
-| `sentiment` | `{ positive, neutral, negative }` 计数 |
-| `platform_metrics` | 分平台同上指标 |
+| `answer_id` / `run_id` / `run_no` | 答案与所属运行 |
+| `platform_code` / `platform_name` / `endpoint_type` / `endpoint_type_label` / `logo_url` | 平台与端点（`endpoint_type_label` 为 `网页`/`手机`；`logo_url` 可空） |
+| `prompt_id` / `prompt_text` / `prompt_type` / `prompt_type_label` | 问题与意图（展示用 `prompt_type_label`） |
+| `core_keyword_id` / `core_keyword` | 核心词（可空） |
+| `collected_at` | 监测时间（ISO8601） |
+| `is_brand_mentioned` | 目标品牌是否在该回答中被提及 |
+| `sentiment` | `positive`/`neutral`/`negative`/`mixed`；未提及时为 `null` |
 
-`sentiment` 对象字段：
+> 主表**不再返回**问题聚合指标（`valid_answer_count`、`visibility_rate`、`mention_count`、`average_rank`、TopN、SOV、`platform_metrics`、`contains_brand`、`conversation_at` 等）。「查看回答」推荐用行内 `answer_id` 调 [13.2](#132-获取答案详情) / [13.3](#133-批量获取答案详情)；同问题多平台列表仍可用 [16.2](#162-获取指定问题下各平台回答详情)（请带行内 `run_id`）。
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `positive` | integer | 正向提及答案数 |
-| `neutral` | integer | 中性提及答案数 |
-| `negative` | integer | 负向提及答案数 |
-
-`platform_metrics[]` 元素字段：`platform_code`、`valid_answer_count`、`visibility_rate`、`mention_count`、`brand_mention_total_count`、`average_rank`、`top1_rate`、`top3_rate`、`top10_rate`、`share_of_voice`、`positive_rate`、`neutral_rate`、`negative_rate`、`sentiment`；其中 `sentiment` 字段结构同上。
+**排序：** `collected_at` 倒序，再 `answer_id` 倒序。
 
 **调用示例：**
 
@@ -3549,23 +3699,26 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 | **请求方式** | `GET` |
 | **接口路径** | `/api/geo-monitoring/projects/{project_id}/conversation-questions/{prompt_id}/answers` |
 
-**Query 入参：** 同 16.1 的 `run_id`、`platform_codes`、`start_at`、`end_at`，以及 `page`（默认 1）、`page_size`（默认 50，1–200）。
+**Query 入参：** `run_id`、`platform_codes`、`start_at`、`end_at` 同 16.1 分流口径（无 `run_id` 无时间为全历史），以及 `page`（默认 1）、`page_size`（默认 50，1–200）。
 
-**出参 `data` 字段：**
+**出参 `data` 字段（`ConversationAnswersOut`，含可选 `data_scope`）：**
 
 | 字段 | 说明 |
 | --- | --- |
-| `run_id` | 运行 ID |
+| `run_id` | 运行 ID；全历史为 `null`，期间为 anchor Run，单 Run 为该 Run |
 | `prompt_id` | 问题 ID |
+| `contains_brand` | boolean。是否为品牌导向问题（来自 Run 的 `QueryTask.request_json.contains_brand` 快照聚合并校验跨平台一致性；同一 Prompt 多平台快照不一致时返回 `422`，`code=42200`）。`true` 时该问题下的自然品牌指标应按 null 语义展示 |
 | `items` | 各平台答案详情 |
 | `total` / `page` / `page_size` | 分页 |
+| `data_scope` | object/null；数据范围与 Run 选择，见 §2.14；全历史不附（`null`） |
 
 **`items[]` 字段：**
 
 | 字段 | 说明 |
 | --- | --- |
 | `answer_id` / `platform_code` | 答案与平台 |
-| `prompt_text` / `prompt_type` | 问题文本与类型 |
+| `run_id` / `run_no` | 答案所属运行 ID 与编号 |
+| `prompt_text` / `prompt_type` / `prompt_type_label` | 问题文本、类型编码与意图中文名（未知 code 回退为原 `prompt_type`） |
 | `raw_text` / `normalized_text` | 回答正文 |
 | `collected_at` | 采集时间 ISO8601 |
 | `page_screenshot_url` | 对话原文截图 URL；无则为 `null` |
@@ -3585,7 +3738,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 | `rank_source_detail` | string/null | `molizhishu` 时为 provider `effective_rank_source`，`local` 时为 `first_position` |
 | `rank_conflict` | boolean/null | 模力指数 provider 多来源排名冲突标记；local / 无排名时为 `null` |
 
-**错误码：** 项目/运行/问题不存在 `40400`；项目未启用 `40001`。
+**错误码：** 项目/运行/问题不存在 `40400`；项目未启用 `40001`；`contains_brand` 快照跨平台不一致 `422`（`code=42200`）。
 
 ---
 
@@ -3601,9 +3754,9 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `run_id` | integer | 否 | 指定运行 ID；不传则与 16.1 一致 |
+| `run_id` | integer | 否 | 指定运行 ID；不传且无时间取最新单 Run（`latest_run`），有时间取 `daily_latest`；**不走全历史默认**（见本章开头） |
 | `platform_codes` | string[] | 否 | 平台端编码 |
-| `start_at` / `end_at` | datetime | 否 | 过滤答案采集时间 |
+| `start_at` / `end_at` | datetime | 否 | 时间筛选；传入后按 §2.14 选 Run（`daily_latest`） |
 | `limit` | integer | 否 | 返回标签数上限，默认 10，1–50 |
 | `cluster_method` | string | 否 | 聚类策略，默认 `auto`：`rule` / `llm` / `auto` |
 
@@ -3657,7 +3810,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 | **请求方式** | `GET` |
 | **接口路径** | `/api/geo-monitoring/projects/{project_id}/conversation-questions/export` |
 
-**Query 入参：** 与 16.1 一致（`run_id`、`platform_codes`、`start_at`、`end_at`、`keyword`），不含分页；另支持 `format=csv|xlsx`，默认 `csv`。
+**Query 入参：** 与 16.1 同一分流口径（`run_id`、`platform_codes`、`prompt_ids`、`start_at`、`end_at`、`keyword`；无 `run_id` 无时间为全历史），不含分页；另支持 `format=csv|xlsx`，默认 `csv`。文件流响应不带 JSON `data_scope` envelope，导出范围与主表相同（含有效回答过滤）。
 
 **响应：**
 
@@ -3666,7 +3819,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 | `csv` | `text/csv; charset=utf-8` | `conversation-questions-{project_id}.csv` | 默认；UTF-8 BOM |
 | `xlsx` | `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` | `conversation-questions-{project_id}.xlsx` | 灰色表头、细边框、冻结首行、自动筛选 |
 
-**导出列（csv / xlsx 共用）：** 问题文本、问题类型（中文标签）、对话时间、有效答案数、可见度、提及次数、品牌提及总次数、平均排名、Top1率、Top3率、Top10率、SOV、正面率、中性率、负面率、正向提及答案数、中性提及答案数、负向提及答案数。比率列按百分比格式化，保留 1 位小数。
+**导出列（csv / xlsx 共用）：** `AI平台`、`端点`、`意图`、`核心词`、`问题内容`、`监测时间`、`是否提及品牌`、`情绪倾向`（与主表回答行字段对齐）。
 
 **调用示例：**
 
@@ -3693,9 +3846,10 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `run_id` | integer | 否 | 指定运行 ID；不传则与 dashboard 一致取最近已分析或终态 run |
+| `run_id` | integer | 否 | 指定运行 ID；不传时按时间筛选选择 Run（同 `dashboard/overview`，见 §2.14） |
 | `platform_codes` | string[] | 否 | 平台端编码，可重复 query；仅聚合选中平台列并更新 KPI |
-| `start_at` / `end_at` | datetime | 否 | 过滤答案采集时间（ISO8601）；传入后 KPI/类型分布/矩阵改按 `AnswerCitation` 重聚合，不再使用 `SourceStat` |
+| `prompt_ids` | integer[] | 否 | 监测问题 ID 多选；空/未传=不过滤；按 `Answer.prompt_id` 过滤聚合与导出；非法/跨项目归一为空结果 |
+| `start_at` / `end_at` | datetime | 否 | 时间筛选（ISO8601）；不传取最新单 Run，传入任意边界则按项目本地自然日选每日最新可用 Run（daily-latest）；传入后 KPI/类型分布/矩阵改按 `AnswerCitation` 重聚合，不再使用 `SourceStat` |
 | `source_type` | string | 否 | 信源展示类型 code，见 `GET /source-types` |
 | `keyword` | string | 否 | 域名或站点名子串匹配（忽略大小写） |
 | `metric` | string | 否 | `links`（默认）或 `rate`；控制矩阵 `display_value` 口径 |
@@ -3724,6 +3878,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 | `type_distribution` | array | 信源类型分布 |
 | `platform_columns` | array | 矩阵平台列及 `has_citation_data` |
 | `sites` | object | 站点矩阵分页 `{ items, total, page, page_size }` |
+| `data_scope` | object | 数据范围与 Run 选择，见 §2.14 |
 
 `kpi` 对象字段：
 
@@ -3865,7 +4020,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/source-analysis/typ
 | **请求方式** | `GET` |
 | **接口路径** | `/api/geo-monitoring/projects/{project_id}/source-analysis/export` |
 
-**Query 入参：** 与 17.1 一致（`run_id`、`platform_codes`、`start_at`、`end_at`、`source_type`、`keyword`、`metric`），不含分页。
+**Query 入参：** 与 17.1 一致（`run_id`、`platform_codes`、`prompt_ids`、`start_at`、`end_at`、`source_type`、`keyword`、`metric`），不含分页。
 
 **响应：** 文件流，`Content-Type: text/csv; charset=utf-8`，UTF-8 BOM，文件名 `source-analysis-{project_id}.csv`。
 
@@ -3908,6 +4063,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/source-analysis/exp
 | `has_citation_data` | boolean | 目标域名是否至少存在一个有效 URL |
 | `platform_columns` | array | 平台列，顺序为 Run `platform_codes` 去重原序，额外出现的平台按编码升序追加 |
 | `urls` | object | 分页 URL 明细 `{ items, total, page, page_size }` |
+| `data_scope` | object | 数据范围与 Run 选择，见 §2.14 |
 
 `urls.items[]` 字段：
 
@@ -3940,134 +4096,220 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/runs/101/source-urls" \
 
 ## 18. 竞品分析
 
-### 18.1 竞品分析页面级聚合
+### 18.1 按问题与指标查询竞品表现
 
 | 项目 | 说明 |
 | --- | --- |
-| **接口名称** | 竞品分析页面级聚合 |
+| **接口名称** | 按问题与指标查询竞品表现 |
 | **请求方式** | `GET` |
-| **接口路径** | `/api/geo-monitoring/projects/{project_id}/competitor-analysis` |
+| **接口路径** | `/api/geo-monitoring/competitor-analysis` |
 
 **Query 入参：**
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `run_id` | integer | 否 | 指定运行 ID；不传则与 dashboard 一致取最近已分析或终态 run |
-| `platform_codes` | string[] | 否 | 平台端编码，可重复 query；仅聚合选中平台分析快照 |
-| `start_at` / `end_at` | datetime | 否 | 过滤答案采集时间（ISO8601）；传入后改按 `Answer`/`BrandResult` 重算榜单 |
-| `brand_scope` | string | 否 | `top5`（默认）或 `all`；当前仅校验并在响应中回显，未裁剪榜单 |
-| `global_rank_page` | integer | 否 | 全品牌综合排名榜页码，默认 1，≥1 |
-| `global_rank_page_size` | integer | 否 | 全品牌综合排名榜每页条数，默认 20，1–200 |
+| `projectId` | integer | 是 | 项目 ID，`ge=1` |
+| `prompt_ids` | integer[] | 是 | 至少一个，可重复 query；后端去重并升序归一化；只处理实际传入的 Prompt，不按核心词反查补齐 |
+| `metric` | string | 是 | `mention_rate`、`top1_rate`、`top3_rate`、`top10_rate`、`comprehensive_rank` |
+| `result_level` | string | 是 | `core_keyword` 或 `prompt`；决定响应是核心词聚合层级还是 Prompt 明细层级 |
+| `platform_codes` | string[] | 否 | 平台编码，可重复 query；多个平台取并集 |
+| `start_at` / `end_at` | datetime | 否 | ISO8601 时间范围；不传取最新单 Run，传任一边界按项目本地自然日选择每日最新可用 Run |
 
-**口径说明：**
+**Prompt 与响应层级：**
 
-- 目标品牌来自项目 `brand_type=target`；竞品来自 `brand_type=competitor`；榜单仅保留上述品牌，`candidate` 与模力指数 allRankings 中未配置品牌不会出现在 `boards`。
-- 榜单优先聚合 `PlatformAnalysis.summary_json.metrics.brand_metrics[]`；单行缺失时对该平台退化使用 `top_competitors` 与目标品牌平台指标（按平台逐行处理，避免混合快照漏算）。
-- 传入 `start_at`/`end_at` 时仅在已存在 `PlatformAnalysis` 的前提下按答案重算；未分析 run 即使带时间过滤也返回空榜；`top1_rate` 与其它 KPI 同步按过滤后答案计算，且 Top1 口径与 `compute_brand_rank_rate(max_rank=1)` 一致（按品牌出现位置排序后的相对排名，而非字符 `first_position <= 1`）。
-- `mention_count` 来自 `BrandResult.mention_count` 或分析快照；同一品牌内重叠命中已去重；`average_rank`/`share_of_voice` 无可靠值时返回 `null`。
-- `average_rank` 保留“被提及时平均排名”语义；模力指数 Run 使用 provider 结构化 `effective_rank`，缺失时不回退本地字符位置；非模力指数 Run 保持本地 `first_position` 相对排名口径。
-- `rank_score` 为覆盖率校正的排名竞争力得分：每条有效回答按 `p ** (rank - 1)` 累计排名价值并除以有效回答数；默认 `p=0.65`，来自 `RANK_COMPETITIVENESS_DECAY_FACTOR`（合法范围 `0.5 < p < 1`）。
-- `boards.average_rank` 包含目标品牌与当前项目竞品，按平均排名数值升序，空排名居后；`boards.rank_competitiveness` 按 `rank_score` 降序稳定排序，`rank_score=0` 排在 `null` 之前。
-- 模力指数 Run 的综合排名使用全局品牌池（所有有效 provider 排名品牌 + 目标品牌 + 配置竞品）分配 competition ranking（1, 2, 2, 4）；配置榜只过滤展示，不重新编号。非模力指数/历史无 provider 全品牌数据时使用配置品牌集合口径。
-- `geo_metric_snapshot` 已支持可选 `brand_id` 维度；分析完成后写入平台级与品牌级快照，并为模力指数 Run 写入 `metric_code=brand_comprehensive_rank` 的整体快照。竞品历史趋势请直接调用 `GET /trends` 并传入 `brand_id`（多竞品对比可用 `brand_ids`）；本接口不再返回 `trends` 字段。
+- `result_level=core_keyword`：可跨意图、跨核心词；按 `(prompt_type, core_keyword_id)` 分组，每组合并组内实际传入 Prompt 的原始回答后重新计算（**不平均比率、不合并或平均既有综合排名**），返回一个聚合行。每个 Prompt 必须未软删除、属于当前项目；存在锚点 Run 时必须属于该 Run 的 PromptSet，无命中 Run 时必须属于项目当前 active PromptSet。任一不匹配返回 `40400`。
+- `result_level=prompt`：所有 Prompt 必须属于同一 `prompt_type + core_keyword_id`，否则返回 `422`；按 `prompt_id` 分组，每个 Prompt 一个明细行，独立计算自己的 `valid_answer_count` 与 `brands[]`。
+- 接口只处理实际传入（去重后）的 `prompt_ids`，不按核心词反查、补齐或自动加入其他 Prompt；不在同一次请求中同时计算核心词父行和 Prompt 子行。响应回显 `result_level`，不回显 `metric`、`prompt_ids`、`run_id` 或 `data_scope`。
+
+**成功响应：**
+
+`result_level=core_keyword`（核心词聚合行）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "result_level": "core_keyword",
+    "items": [
+      {
+        "prompt_type": "category_recommendation",
+        "prompt_type_label": "品类推荐",
+        "core_keyword_id": 12,
+        "core_keyword": "杭州夜游推荐",
+        "valid_answer_count": 96,
+        "brands": [
+          {
+            "brand_id": 1,
+            "brand_name": "宋城千古情",
+            "brand_type": "target",
+            "value": "0.6800"
+          },
+          {
+            "brand_id": 2,
+            "brand_name": "西湖",
+            "brand_type": "competitor",
+            "value": "0.8200"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+`result_level=prompt`（顶层共同分类 + Prompt 明细行）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "result_level": "prompt",
+    "prompt_type": "category_recommendation",
+    "prompt_type_label": "品类推荐",
+    "core_keyword_id": 12,
+    "core_keyword": "杭州夜游推荐",
+    "items": [
+      {
+        "prompt_id": 101,
+        "prompt_text": "杭州有哪些值得推荐的夜游项目？",
+        "valid_answer_count": 48,
+        "brands": [
+          {
+            "brand_id": 1,
+            "brand_name": "宋城千古情",
+            "brand_type": "target",
+            "value": "0.7500"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
 
 **出参 `data` 字段：**
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `run_id` | integer/null | 实际使用的运行 ID |
-| `brand_scope` | string | `top5` 或 `all` |
-| `target_brand` | object | `{ brand_id, brand_name }` |
-| `has_analysis_data` | boolean | 是否存在可展示的分析聚合 |
-| `rank_source` | string | 排名口径：`molizhishu` 或 `local` |
-| `comprehensive_rank_scope` | string | 综合排名范围：`all_observed`（模力指数全局品牌池）或 `configured`（配置品牌集合） |
-| `kpis` | object | 目标品牌 KPI：`mention_rate`、`mention_count`、`average_rank`、`top1_rate`、`share_of_voice`、`rank_score`、`rank_observation_count`、`rank_coverage_rate`、`comprehensive_rank` |
-| `boards` | object | 四个榜单：`mention_rate`、`average_rank`、`rank_competitiveness`、`mention_count` |
-| `global_rank_competitiveness` | object | 全品牌综合排名分页榜；模力指数 Run 返回全局品牌池，非模力指数 Run 为 `items=[]` |
+| `result_level` | string | 本次响应层级，`core_keyword` 或 `prompt`，作为两种结构的判别字段 |
+| `prompt_type` | string | `result_level=prompt` 时顶层返回的共同意图编码；`core_keyword` 时位于各 `items[]` 内 |
+| `prompt_type_label` | string | 意图中文名称，位置同 `prompt_type` |
+| `core_keyword_id` | integer | `result_level=prompt` 时顶层共同核心词 ID；`core_keyword` 时位于各 `items[]` 内 |
+| `core_keyword` | string | 核心词文本，位置同 `core_keyword_id` |
+| `items` | array | 当前层级的表格行；`core_keyword` 时每项为一个核心词聚合行，`prompt` 时每项为一个 Prompt 明细行 |
 
-`target_brand` 对象字段：
+`items[]`（核心词聚合行）字段：`prompt_type`、`prompt_type_label`、`core_keyword_id`、`core_keyword`、`valid_answer_count`、`brands`。
+`items[]`（Prompt 明细行）字段：`prompt_id`、`prompt_text`、`valid_answer_count`、`brands`。
+每个 `items[]` 行的 `valid_answer_count` 与 `brands[]` 独立计算，各自独立分母。
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `brand_id` | integer | 目标品牌 ID |
-| `brand_name` | string | 目标品牌名称 |
-
-`kpis` 对象字段：
+`brands[]` 字段：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `mention_rate` | string/null | 目标品牌提及率（decimal 字符串；无分母为 `null`） |
-| `mention_count` | integer | 目标品牌提及次数 |
-| `average_rank` | string/null | 目标品牌平均提及排名 |
-| `top1_rate` | string/null | 目标品牌 Top1 提及率 |
-| `share_of_voice` | string/null | 目标品牌声量份额 |
-| `rank_score` | string/null | 目标品牌排名竞争力得分，6 位小数；无有效回答为 `null` |
-| `rank_observation_count` | integer | 目标品牌有效排名观测数 |
-| `rank_coverage_rate` | string/null | 目标品牌排名覆盖率，4 位小数；无有效回答为 `null` |
-| `comprehensive_rank` | integer/null | 目标品牌综合排名；无有效回答时为 `null` |
+| `brand_id` | integer | 品牌 ID；前端跨行匹配品牌列必须使用该字段，不依赖数组下标 |
+| `brand_name` | string | 品牌名称 |
+| `brand_type` | string | `target` 或 `competitor` |
+| `value` | string/integer/null | 比率为四位 decimal 字符串（无分母 `null`、分子零 `"0.0000"`）；综合排名为整数 |
 
-`boards` 对象字段：
+目标品牌固定在首行，随后按当前配置顺序返回 active、未删除的竞品；未提及品牌仍保留。
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `mention_rate` | array | 按提及率排序的品牌榜单 |
-| `average_rank` | array | 按平均排名排序的品牌榜单 |
-| `rank_competitiveness` | array | 按排名竞争力排序的品牌榜单 |
-| `mention_count` | array | 按提及次数排序的品牌榜单 |
+**计算口径：**
 
-**`boards.*[]` 字段：**
-
-| 字段 | 说明 |
-| --- | --- |
-| `brand_id` / `brand_name` | 品牌标识 |
-| `mention_rate` | 提及率（decimal 字符串，0–1；无分母为 `null`） |
-| `mention_count` | 提及次数 |
-| `average_rank` | 平均提及排名（decimal 字符串；未提及时 `null`） |
-| `share_of_voice` | 声量份额（decimal 字符串；无分母为 `null`） |
-| `rank_score` | 排名竞争力得分（decimal 字符串，6 位；无有效回答为 `null`） |
-| `rank_observation_count` | 有效排名观测数 |
-| `rank_coverage_rate` | 排名覆盖率（decimal 字符串，4 位；无有效回答为 `null`） |
-| `comprehensive_rank` | 综合排名；模力指数 Run 中为全局品牌池名次，非模力指数/历史数据为配置品牌集合名次 |
-| `is_target` | 是否目标品牌 |
-
-`global_rank_competitiveness` 对象字段：
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `items` | array | 全品牌综合排名项，先完成全量聚合、排序和名次分配后再分页 |
-| `total` / `page` / `page_size` | integer | 分页信息 |
-| `cohort_size` | integer | 参与排名的品牌身份总数，等于 `total` |
-| `ranking_scope` | string | 固定为 `all_observed` |
-
-`global_rank_competitiveness.items[]` 字段：
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `brand_id` | integer/null | 配置品牌 ID；未知 provider 品牌为 `null` |
-| `brand_name` | string | 展示品牌名 |
-| `provider_brand_name` | string/null | provider 原始品牌名；配置品牌可为空或为命中的 provider 名 |
-| `brand_key` | string | 归一化品牌键 |
-| `is_configured` | boolean | 是否已配置为目标品牌或竞品 |
-| `is_target` | boolean | 是否目标品牌 |
-| `average_rank` | string/null | 被提及时平均排名 |
-| `rank_score` | string/null | 排名竞争力得分 |
-| `rank_observation_count` | integer | 有效排名观测数 |
-| `rank_coverage_rate` | string/null | 排名覆盖率 |
-| `comprehensive_rank` | integer/null | 全局综合排名，分页后名次不重编号 |
+- 有效回答范围为 scope 选中的 Run ∩ `prompt_ids` ∩ `platform_codes`（如传入）∩ 成功任务 ∩ 非空答案 ∩ 未软删除记录 ∩ `contains_brand=false`。
+- 提及率和 Top1/Top3/Top10 的分母均为各 `items[]` 行的 `valid_answer_count`；有分母但分子为 0 时返回 `"0.0000"`。
+- 模力指数综合排名沿用全 Provider 品牌池，官方采集沿用目标品牌和配置竞品池；仅输出目标品牌与配置竞品名次。
+- 核心词聚合行合并该组实际传入 Prompt 的原始回答后重新计算分子、分母和综合排名，**不平均单问题比率，也不合并或平均既有综合排名**；明细行基于单问题回答池重算。
 
 **调用示例：**
 
 ```bash
-curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis" \
-  --data-urlencode "platform_codes=qwen" \
-  --data-urlencode "brand_scope=top5"
+curl -G "http://127.0.0.1:8000/api/geo-monitoring/competitor-analysis" \
+  --data-urlencode "projectId=1" \
+  --data-urlencode "prompt_ids=101" \
+  --data-urlencode "prompt_ids=102" \
+  --data-urlencode "metric=mention_rate" \
+  --data-urlencode "result_level=core_keyword" \
+  --data-urlencode "platform_codes=qwen"
 ```
 
-**错误码：** 项目/运行/目标品牌不存在 `40400`；`brand_scope` 非法或 `start_at > end_at` 为 `422`；项目未启用 `40001`。
+**错误码：** 项目、目标品牌或 Prompt 不存在/不属于当前数据范围为 `40400`；缺少必传参数（含 `result_level`）、非法 `metric`、非法 `result_level`、Prompt 缺有效意图或核心词、`result_level=prompt` 跨核心词/意图、`start_at > end_at` 为 `422`；项目未启用为 `40001`。
 
 ---
 
-### 18.2 查询模力指数品牌排名榜
+### 18.2 全部提及品牌排名（独立接口）
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 全部提及品牌排名分页榜 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/projects/{project_id}/competitor-analysis/global-rank-competitiveness` |
+
+**用途：** 「全部提及品牌」页专用。严格聚合结构化 `geo_answer_provider_brand_ranking` 中 `allRankings`（`in_all_rankings=true AND all_rank IS NOT NULL`）实际出现过的品牌；**不读取/解析** `Answer.raw_response_json`。URL 不变，响应契约已相对旧全品牌综合榜变更。
+
+**Query 入参：**
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `run_id` | integer | 否 | 指定运行 ID，`ge=1`；不传时按时间筛选选择 Run（同 `dashboard/overview`，见 §2.14） |
+| `platform_codes` | string[] | 否 | 平台端编码，可重复 query；多个平台取并集 |
+| `prompt_ids` | integer[] | 是* | 提示词 ID 列表，`ge=1`，可重复 query；去重升序后进入缓存键。多个 Prompt 取并集。**命中数据范围（有 Run）后业务必填**，不传或传空返回 `422`（`prompt_ids 为必填参数`）；无 Run 时仍返回空榜不报错。选定 Prompt 须未软删、属当前项目且属锚点 Run 的 PromptSet，否则 `40400` |
+| `start_at` / `end_at` | datetime | 否 | 时间筛选（ISO8601）；`end_at` 不得早于 `start_at`，否则 `422` |
+| `page` | integer | 否 | 默认 1，`ge=1` |
+| `page_size` | integer | 否 | 默认 20，`ge=1, le=200` |
+
+**出参 `data` 字段（`GlobalBrandRankingPageRead`）：**
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `items` | array | 当前页品牌行；全量聚合、分配排名后再分页 |
+| `valid_answer_count` | integer | 当前筛选范围内进入自然品牌样本池的有效回答总数（独立统计，不连接品牌排名事实） |
+| `total` / `page` / `page_size` | integer | 至少出现在一条 `allRankings` 中的品牌身份总数与分页 |
+| `cohort_size` | integer | 排名品牌池大小，等于 `total` |
+| `ranking_scope` | string | 固定 `all_rankings` |
+| `data_scope` | object | 数据范围与 Run 选择，见 §2.14 |
+
+`items[]` 字段（10 字段）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `mention_rank` | integer | 按 `mention_answer_count` 的**稠密排名**（并列不跳号，如 `1,2,2,3`）；分页后不重编号 |
+| `brand_id` | integer/null | 匹配到 `geo_brand` 时返回 ID；未知品牌为 `null` |
+| `brand_name` | string | 品牌展示名称 |
+| `is_target` | boolean | 是否当前项目本品牌（查询时 active 配置） |
+| `is_followed_competitor` | boolean | 是否当前关注竞品 |
+| `mention_answer_count` | integer | `allRankings` 包含该品牌的去重有效回答数 |
+| `mention_rate` | string/null | `mention_answer_count / valid_answer_count`（4 位小数） |
+| `average_rank` | string/null | 品牌 `all_rank` 平均值（1 位小数） |
+| `rank_score` | string/null | 覆盖率校正后的指数排名竞争力得分（6 位小数） |
+| `comprehensive_rank` | integer/null | 综合名次（仍为竞赛排名：按 `rank_score` 等高→低；分页后不重编号） |
+
+**已删除旧字段：** `provider_brand_name`、`brand_key`、`is_configured`、`rank_observation_count`、`rank_coverage_rate`。
+
+**口径说明：**
+
+- 仅 `allRankings` 事实入榜；仅存在于 `competitorRankings` / `mentionPosition` 的品牌不进入；未观察配置品牌**不补零分行**。
+- 分子分母与排名共用自然样本池 `ProviderAnswerScope.ORGANIC_BRAND`（排除 `contains_brand=true` 的品牌导向回答）。
+- 配置品牌按 `brand_id` 合并（同答多别名取最小 `all_rank`）；未知品牌按 `normalized_brand_name`；内部身份键不暴露。
+- `is_target` / `is_followed_competitor` 基于查询时当前 active 配置计算。
+
+**调用示例：**
+
+```bash
+curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis/global-rank-competitiveness" \
+  --data-urlencode "prompt_ids=101" \
+  --data-urlencode "prompt_ids=102" \
+  --data-urlencode "platform_codes=qwen" \
+  --data-urlencode "page=1" \
+  --data-urlencode "page_size=20"
+```
+
+**错误码：** 项目/运行/Prompt 不存在或不属于当前范围 `40400`；有 Run 但缺少 `prompt_ids`、`start_at > end_at` 或分页非法为 `422`；项目未启用 `40001`。
+
+---
+
+### 18.3 查询模力指数品牌排名榜
 
 | 项目 | 说明 |
 | --- | --- |
@@ -4081,9 +4323,9 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `run_id` | integer | 否 | 指定运行 ID；不传时取最新模力指数 Run（优先已分析，其次终态） |
+| `run_id` | integer | 否 | 指定运行 ID；不传时按时间筛选选择 Run（metric scope：无时间取最新单 Run，有时间则按项目本地自然日选每日最新可用 Run，见 §2.14） |
 | `platform_codes` | string[] | 否 | 平台端编码，可重复 query |
-| `start_at` / `end_at` | datetime | 否 | 过滤答案采集时间；`start_at > end_at` 返回 `422` |
+| `start_at` / `end_at` | datetime | 否 | 时间筛选（ISO8601）；`start_at > end_at` 返回 `422` |
 | `brand_key` | string | 否 | 标准化品牌键精确过滤 |
 | `keyword` | string | 否 | provider 品牌名模糊过滤 |
 | `page` | integer | 否 | 默认 1 |
@@ -4115,11 +4357,13 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 | `top1_rate` / `top3_rate` / `top10_rate` | string/null | TopN 占比；分母为有效回答数 |
 | `observation_count` | integer | 有效排名观测数 |
 
-**口径说明：** 榜单使用与竞品分析相同的全品牌聚合函数，并在全量排名完成后分页，第二页名次延续全量结果；TopN 比率分母为有效回答数。配置品牌身份按 `brand_id` 合并，同一回答同一配置品牌的多个 provider 别名取最小 `effective_rank`，避免重复计分；未知品牌按精确 `normalized_brand_name` 独立展示。`brand_key` 过滤对配置品牌同时匹配 canonical 品牌名和任一 observed alias，未知品牌仍按精确品牌键匹配。
+**口径说明：** 榜单使用与竞品分析相同的全品牌聚合函数，并在全量排名完成后分页，第二页名次延续全量结果；TopN 比率分母为有效回答数。配置品牌身份按 `brand_id` 合并，同一回答同一配置品牌的多个 provider 别名取最小 `effective_rank`，避免重复计分；未知品牌按精确 `normalized_brand_name` 独立展示。`brand_key` 过滤对配置品牌同时匹配 canonical 品牌名和任一 observed alias，未知品牌仍按精确品牌键匹配。该接口使用 metric scope 选 Run；标准窗口（项目本地近 7/30 天）+ 默认分页的 molizhishu 查询可命中独立 analytics cache（仅加速，不影响正确性，见 §2.14）。
+
+> **本接口为 Provider 原始排名诊断口径（2026-07-27 起明确）：** 聚合时显式使用 `ProviderAnswerScope.ALL_VALID`，`contains_brand` 快照**不影响是否计入**，仍展示 provider 侧全部有效观测。因此本榜单**不代表自然品牌指标**——业务综合排名、自然可见度等请以竞品分析（§18.1，自然样本池）与 `GET /trends` 为准；本接口仅供 provider 原始排名诊断与未知品牌/别名追溯。
 
 ---
 
-### 18.3 Provider 原始排名诊断接口
+### 18.4 Provider 原始排名诊断接口
 
 | 项目 | 说明 |
 | --- | --- |
@@ -4134,7 +4378,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `brand_key` | string | 是 | 标准化品牌键 |
-| `run_id` | integer | 否 | 指定锚定 Run；不传时取最新模力指数 Run |
+| `run_id` | integer | 否 | 指定锚定 Run（history scope）；不传时取最新模力指数 Run。`run_id` 仅锚定 `prompt_set_version` 与 `collection_source`，查询仍覆盖同版本多日 daily-latest Run，**不**只返回该单 Run |
 | `platform_codes` | string[] | 否 | 平台端编码 |
 | `start_at` / `end_at` | datetime | 否 | 时间范围过滤；`start_at > end_at` 返回 `422` |
 
@@ -4149,7 +4393,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 
 `series[]` 字段：`run_id`、`run_no`、`average_rank`、`observation_count`。
 
-**口径说明：** 本接口不是业务指标趋势接口，不读取 `geo_metric_snapshot`，也不返回 `brand_comprehensive_rank` / `brand_rank_score` 等标准趋势指标。每个 Run 的 `average_rank` 直接从 provider 原始 `effective_rank` 观测聚合；配置品牌的 `brand_key` 先解析到 `brand_id`，再按 `(answer_id, brand_id)` 去重取最小 `effective_rank`，因此任一别名查询都会返回该品牌完整 Run 序列；未知品牌仍按精确名匹配。缺省 Run 与榜单一致，均限定 `collection_source=molizhishu`，项目最新 Run 为官方采集时不会误判为空。
+**口径说明：** 本接口不是业务指标趋势接口，不读取 `geo_metric_snapshot`，也不返回 `brand_comprehensive_rank` / `brand_rank_score` 等标准趋势指标。每个 Run 的 `average_rank` 直接从 provider 原始 `effective_rank` 观测聚合（显式使用 `ProviderAnswerScope.ALL_VALID`，`contains_brand` 快照不影响是否计入，**不代表自然品牌指标**）；配置品牌的 `brand_key` 先解析到 `brand_id`，再按 `(answer_id, brand_id)` 去重取最小 `effective_rank`，因此任一别名查询都会返回该品牌完整 Run 序列；未知品牌仍按精确名匹配。缺省 Run 与榜单一致，均限定 `collection_source=molizhishu`，项目最新 Run 为官方采集时不会误判为空。
 
 ---
 
@@ -4159,9 +4403,13 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 
 | 项目 | 说明 |
 | --- | --- |
-| **接口名称** | 创建并生成监测报告 |
+| **接口名称** | 创建监测报告生成任务 |
 | **请求方式** | `POST` |
 | **接口路径** | `/api/geo-monitoring/runs/{run_id}/reports` |
+
+> **异步生成（2026-07 起）：** 本接口创建报告元数据后投递 `generate_report_task` 到 `report` 队列，**不在 API 请求内同步渲染文件**（PDF/Chromium 渲染只发生在报告 worker 中）。响应返回的报告通常为 `status=pending`，不保证响应返回时文件已写入。调用方应使用 `GET /reports/{report_id}` 或 `GET /runs/{run_id}/reports` 轮询状态，待 `status=completed` 后再调用 `GET /reports/{report_id}/download` 下载；未完成报告下载仍返回 `40921`。若多格式入队过程中某个 `send` 失败，失败点及其后续尚未入队的报告会标记为 `failed` 并记录 `error_message`，已成功入队的报告继续由 worker 消费。
+>
+> **OSS-only（2026-07-29 起）：** 本接口创建的为 `report_type=single_run` 的新报告，渲染成功后上传 OSS（写 `oss_id`），**不再写本地文件**（`relative_storage_path=null`）。历史已有本地路径的报告仍可下载；新 OSS 报告下载见 [19.4](#194-下载报告文件) 的 `40922`。系统另有周/月/季/年固定 Cron 周期报告（`run_id=null`，按 `period_start`/`period_end` 左闭右开，daily-latest scope），不写入 `geo_monitor_schedule`；列表见 [19.7](#197-项目报告中心)。
 
 **Body 入参：**
 
@@ -4169,7 +4417,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 | --- | --- | --- | --- | --- |
 | `formats` | string[] | 否 | `["md","html"]` | 支持 `md`、`html`、`pdf`，自动去重 |
 
-> **报告模板说明（2026-07-21 起）：** `md` / `html` / `pdf` 三种格式共用同一份结构化 `ReportDocument`。`html` 与 `pdf` 均按“报告简介 → 整体表现 KPI → 整体表现诊断 → 平台品牌得分 → 品牌/竞品排名 → 问题场景热力图 → 信源分析 → 来源追踪 → 优化建议”的模块顺序渲染，主色紫色、卡片化排版、表格内嵌进度条与热力图。品牌/竞品综合排名表三种格式固定 5 列：`品牌`、`品牌提及率`、`综合排名`、`声量份额`、`品牌得分`；模力指数 Run 的综合排名优先读取 `brand_comprehensive_rank` 整体快照，历史缺快照或非模力指数 Run 回退到竞品分析同源口径。**缺失数据的模块会自动省略**（如无 `brand_metrics` 不输出品牌排名、无正/中/负情感率不输出舆情模块、无来源数据不输出引用源模块），不输出空壳、不调用 LLM 编造指标。`html` 导出与 `GET /runs/{run_id}/reports/preview` 预览输出同一份结构化 HTML；`pdf` 默认经 Chromium/Playwright 将该 HTML 打印为 PDF，Chromium 不可用时按配置回退 ReportLab 结构化 PDF（接口入参/出参与下载方式不变）。
+> **报告模板说明（2026-07-21 起，2026-07-27 更新）：** `md` / `html` / `pdf` 三种格式共用同一份结构化 `ReportDocument`。`html` 与 `pdf` 均按“报告简介 → 整体表现 KPI → 整体表现诊断 → 平台品牌得分 → 品牌/竞品排名 → 问题场景热力图 → 信源分析 → 来源追踪 → 优化建议”的模块顺序渲染，主色紫色、卡片化排版、表格内嵌进度条与热力图。品牌/竞品综合排名表三种格式固定 5 列：`品牌`、`品牌提及率`、`综合排名`、`声量份额`、`品牌得分`；模力指数 Run 的综合排名优先读取 `brand_comprehensive_rank` 整体快照（自然样本池口径 `metric_scope=organic_brand`），历史缺快照或非模力指数 Run 回退到竞品分析同源口径。**缺失数据的模块会自动省略**（如无 `brand_metrics` 不输出品牌排名、无正/中/负情感率不输出舆情模块、无来源数据不输出引用源模块），不输出空壳、不调用 LLM 编造指标。**自然样本池省略规则（2026-07-27 起）：** 报告简介标注「自然品牌样本 N 条 · 排除品牌导向回答 M 条」（`brand_metric_answer_count` / `excluded_brand_answer_count`）；当 `brand_metric_answer_count=0`（全部问题均为品牌导向）时，品牌排名/得分模块省略，但基于全量有效回答的引用源/情感等模块仍正常渲染。`html` 导出与 `GET /runs/{run_id}/reports/preview` 预览输出同一份结构化 HTML；`pdf` 默认经 Chromium/Playwright 将该 HTML 打印为 PDF，Chromium 不可用时按配置回退 ReportLab 结构化 PDF（接口入参/出参与下载方式不变）。
 >
 > **PDF 引擎配置：** 由 `REPORT_PDF_ENGINE`（`chromium` 默认 / `reportlab`）、`REPORT_PDF_ENABLE_FALLBACK`（Chromium 失败是否回退）、`REPORT_CHROMIUM_EXECUTABLE_PATH`（显式指定 Chromium 可执行文件路径；未设置时使用 Playwright 自带 headless shell）、`REPORT_PDF_RENDER_TIMEOUT_MS` 控制；预览接口由 `REPORT_PREVIEW_ENABLED` 开关。生产视觉严格模式建议 `REPORT_PDF_ENGINE=chromium` 且 `REPORT_PDF_ENABLE_FALLBACK=false`，可用性优先建议保留 fallback。
 
@@ -4202,7 +4450,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports" \
 
 **Query 入参：** `page`（默认 1）、`page_size`（默认 20，1–100）
 
-**出参：** 分页 [ReportOut](#213-reportout报告元数据) 列表
+**出参：** 分页 [ReportOut](#213-reportout报告元数据) 列表（仅该 Run 的 `single_run` 报告；周期报告 `run_id=NULL` 不在此列）
 
 ---
 
@@ -4237,7 +4485,12 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports" \
 | `Content-Type` | `text/markdown; charset=utf-8`、`text/html; charset=utf-8` 或 `application/pdf` |
 | `Content-Disposition` | `attachment; filename="<file_name>"` |
 
-**常见错误：** 报告未生成完成 HTTP `409`，`code=40921`
+**常见错误：**
+
+| 场景 | HTTP | code | 说明 |
+| --- | --- | --- | --- |
+| 报告未生成完成 | 409 | `40921` | 继续轮询状态 |
+| 新 OSS-only 报告 | 409 | `40922` | 「OSS 报告下载暂未支持」；历史本地报告（有 `relative_storage_path`）仍可下载 |
 
 **调用示例：**
 
@@ -4256,6 +4509,8 @@ curl -O -J "http://127.0.0.1:8000/api/geo-monitoring/reports/1/download"
 | **接口路径** | `/api/geo-monitoring/reports/{report_id}` |
 
 **出参 `data`：** 被删除报告的 [ReportOut](#213-reportout报告元数据)
+
+> 只软删除数据库记录；历史本地报告同时移除本地文件，**OSS 对象不删除**。
 
 ---
 
@@ -4299,6 +4554,94 @@ curl "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports/preview"
 
 ---
 
+### 19.7 项目报告中心
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 分页查询项目报告中心 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/projects/{project_id}/reports` |
+
+**Query 入参：**
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `page` / `page_size` | integer | 否 | 默认 1 / 20，`page_size` 最大 100 |
+| `report_type` | string | 否 | `single_run` / `weekly` / `monthly` / `quarterly` / `yearly` |
+| `status` | string | 否 | 报告状态过滤 |
+| `start_at` / `end_at` | datetime | 否 | 按周期相交筛选：`period_end > start_at` 且 `period_start < end_at`；传入任一时间边界时**只返回周期报告**（`single_run` 不参与） |
+
+**出参：** 标准分页 `{ items, total, page, page_size }`，`items[]` 为 [ReportOut](#213-reportout报告元数据)（含 `run_id`/`report_type`/`period_start`/`period_end`/`oss_id`/`relative_storage_path`）。
+
+**调用示例：**
+
+```bash
+curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports" \
+  --data-urlencode "report_type=weekly" \
+  --data-urlencode "page=1"
+```
+
+---
+
+## 20. 品牌情绪分析
+
+对 Prompt 文案包含目标品牌（Run 创建时冻结的 `QueryTask.request_json.contains_brand=true`）的回答，用 Agent LLM 提取目标品牌正向/负向短语级评价词。读接口只返回**当前活动目标品牌**的提取结果；无活动目标品牌时返回空 `items` + `data_scope`。历史不补算；不进入报告导出；LLM 失败写 `failed` extraction，不影响主 run `analysis_status`。
+
+> 提取范围**只**读冻结快照 `contains_brand` 严格 `bool`；不得回退 Prompt 文本匹配。快照为 `false` 时跳过 LLM 并写 `skipped`（`error_message=query_task_contains_brand_false`）。
+
+### 20.1 情绪筛选项
+
+| 项目 | 说明 |
+| --- | --- |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/brand-sentiment/filters` |
+
+**Query：** `project_id`（必填）。
+
+**出参 `data`：** `sentiments[]`（`value`/`label`，当前 `positive`/`negative`）与 `note`（提示项目/平台/Prompt 复用既有接口）。
+
+### 20.2 正负向情绪占比趋势
+
+| 项目 | 说明 |
+| --- | --- |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/brand-sentiment/trend` |
+
+**Query 入参：** `project_id`（必填）、`start_at`/`end_at`、`platform_codes`、`prompt_ids`（**已移除** `prompt_type`）。
+
+**出参 `data`：**
+
+| 字段 | 说明 |
+| --- | --- |
+| `items[]` | 按天聚合全平台，每天一条：`date`、`positive_rate`、`negative_rate`（decimal 字符串；无分母 `null`） |
+| `data_scope` | history scope（daily-latest），见 §2.14 |
+
+趋势分母：当前筛选下 LLM 提取成功的品牌相关回答数；分子：至少命中一个对应情绪短语的回答数（同一回答可同时计入正负）。
+
+### 20.3 情绪词云
+
+| 项目 | 说明 |
+| --- | --- |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/brand-sentiment/phrases` |
+
+**Query 入参：** `project_id`、`start_at`/`end_at`、`platform_codes`、`prompt_ids`、`sentiment`、`keyword`、`page`（默认 1）、`page_size`（默认 20，最大 100）。**已移除** `prompt_type`。
+
+**出参 `data`：** `items[]`（含 `normalized_phrase`、`sentiment`、`answer_count`、`answer_ids` 去重排序等）、`total`/`page`/`page_size`、`data_scope`。词云大小默认可按 `answer_count`；可用 `answer_ids` 跳转 [13.2](#132-获取答案详情)/[13.3](#133-批量获取答案详情)。
+
+### 20.4 评价词下钻原始问答
+
+| 项目 | 说明 |
+| --- | --- |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/brand-sentiment/phrases/{normalized_phrase}/answers` |
+
+**Query 入参：** 同词云筛选，另可带 `prompt_type`、`sentiment`、`keyword`、分页。
+
+**出参 `data`：** 分页原始问答列表 + `data_scope`。
+
+---
+
 ## 附录 A：错误码
 
 | code | HTTP | 说明 |
@@ -4332,7 +4675,7 @@ curl "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports/preview"
 | `40065` | 200 | trends：platform_code 与 platform_codes 不能同时传入 |
 | `40066` | 200 | trends：`brand_comprehensive_rank` 必须使用 `platform_scope=overall` |
 | `40067` | 200 | trends：`brand_comprehensive_rank` 必须指定 `brand_id` 或 `brand_ids` |
-| `40068` | 200 | trends：`brand_comprehensive_rank` 不支持 `platform_code` 或 `platform_codes` 过滤 |
+| `40068` | 200 | **已废止**：原「trends：`brand_comprehensive_rank` 不支持 `platform_code` 或 `platform_codes` 过滤」。综合排名现支持单平台/多平台组合查询，合法的平台过滤不再触发该错误码（详见 §15.3） |
 | `40320` | 403 | 报告预览已关闭（`REPORT_PREVIEW_ENABLED=false`） |
 | `40400` | 200 | 资源不存在（项目/品牌/运行等） |
 | `40420` | 404 | 报告不存在 |
@@ -4348,7 +4691,10 @@ curl "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports/preview"
 | `40911` | 409 | 分析正在进行中，不可重复触发 |
 | `40920` | 409 | 分析未完成，不可生成报告 |
 | `40921` | 409 | 报告未生成完成，不可下载 |
+| `40922` | 409 | OSS 报告下载暂未支持（新 OSS-only 报告；历史本地报告仍可下载） |
+| `40930` | 200 | 历史分析事实不可恢复（持久化与原始事实皆缺失，缺失 `run_id` 在 message 中列出）；dashboard / competitor-analysis / conversation-questions / source-analysis 在 daily-latest 聚合时遇到不可恢复 Run 抛出 |
 | `40401` | 200 | Provider 回调找不到对应 QueryTask |
+| `42200` | 422 | 对话记录：`contains_brand` 快照跨平台不一致，无法判定该问题是否为品牌导向（需历史修复） |
 | `42201` | 200 | Provider 回调 payload 非法 |
 | `50210` | 200 | 模力指数区域列表上游不可用 |
 | `50301` | 503 | Agent LLM 配置不完整 |
@@ -4370,6 +4716,9 @@ curl "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports/preview"
 | 查询任务状态 | `pending`、`queued`、`running`、`success`、`failed`、`cancelled` |
 | 调度错过策略 | `fire_once`、`ignore` |
 | 调度执行日志状态 | `started`、`success`、`skipped`、`failed` |
+| 报告类型 | `single_run`、`weekly`、`monthly`、`quarterly`、`yearly` |
+| 报告状态 | `pending`、`generating`、`completed`、`failed` |
+| 模力指数截图策略 | `0` 不截、`1` 截图、`2` 提及截图（项目级可 `null` 继承全局默认） |
 
 ---
 

@@ -202,6 +202,7 @@ def _seed_classifier_run(
         completed_at=now,
         finished_at=now,
         is_deleted=soft_deleted_task,
+        request_json={"contains_brand": False},  # Task 5：严格快照
     )
     db.add(task)
     db.flush()

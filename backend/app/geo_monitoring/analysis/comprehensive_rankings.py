@@ -96,6 +96,51 @@ def assign_competition_ranks(
     return ranks
 
 
+def assign_dense_ranks(
+    sorted_metric_keys: list[tuple],
+) -> list[int]:
+    """对已按 metric_sort_key 升序排序的键列表分配稠密排名（dense ranking）名次。
+
+    与 competition ranking 相反，相邻相同的键共享名次，但**并列后不跳号**
+    （1, 2, 2, 3, 3, 3, 3, 4 而非 1, 2, 2, 4, 4, 4, 4, 8）。
+    仅用于展示用提及名次（mention_rank）；comprehensive_rank 仍走 competition ranking。
+    返回与输入同序的名次列表，长度一致。
+    """
+    ranks: list[int] = []
+    previous_key: tuple | None = None
+    current_rank = 0
+    for key in sorted_metric_keys:
+        if previous_key is None or key != previous_key:
+            current_rank += 1
+            previous_key = key
+        ranks.append(current_rank)
+    return ranks
+
+
+# 提及名次纯函数：仅按提及回答数 dense ranking，平均排名与 identity 仅稳定展示顺序
+def order_by_mention_count(
+    rows: list[ComprehensiveBrandRank],
+) -> list[tuple[ComprehensiveBrandRank, int]]:
+    """按提及回答数排序并分配提及名次。
+
+    展示顺序（稳定）：提及数多在前、average_rank 非空在前、average_rank 小在前、identity_key 升序。
+    名次（dense ranking）：相等判断只使用提及回答数，相同提及数共享名次且并列后不跳号（1, 1, 2, ...）。
+    """
+    ordered = sorted(
+        rows,
+        key=lambda row: (
+            -row.rank_observation_count,
+            row.average_rank is None,
+            row.average_rank or Decimal("0"),
+            row.identity_key,
+        ),
+    )
+    ranks = assign_dense_ranks(
+        [(-row.rank_observation_count,) for row in ordered]
+    )
+    return list(zip(ordered, ranks, strict=True))
+
+
 # 计算全品牌综合排名：合并身份相同的直方图、为配置品牌补零分桶、按 6 位/4 位/1 位量化并分配 competition ranking 名次
 def compute_comprehensive_brand_ranks(
     histograms: tuple[ProviderRankHistogram, ...],
@@ -103,7 +148,9 @@ def compute_comprehensive_brand_ranks(
     valid_answer_count: int,
     configured_brands: tuple[BrandProfile, ...],
     decay_factor: Decimal,
+    include_unobserved_configured: bool = True,
 ) -> list[ComprehensiveBrandRank]:
+    # 配置品牌映射始终保留：已观察配置品牌仍需获得 canonical brand_name、is_configured 与 is_target。
     configured_by_id = {profile.brand_id: profile for profile in configured_brands}
 
     aggregated: dict[str, dict] = {}
@@ -160,10 +207,11 @@ def compute_comprehensive_brand_ranks(
         if hist.effective_rank <= 10:
             entry["top10_count"] += hist.observation_count
 
-    # 为未出现的配置品牌补零分桶
-    for profile in configured_brands:
-        identity = _ranking_identity(brand_id=profile.brand_id, brand_key=profile.brand_name)
-        _ensure_entry(identity, hist=None, profile=profile)
+    # 为未出现的配置品牌补零分桶；开关关闭时跳过，仅保留已观察的配置/未知品牌。
+    if include_unobserved_configured:
+        for profile in configured_brands:
+            identity = _ranking_identity(brand_id=profile.brand_id, brand_key=profile.brand_name)
+            _ensure_entry(identity, hist=None, profile=profile)
 
     # 量化并构造行（comprehensive_rank 暂为 None，待排序后赋值）
     denominator = valid_answer_count
