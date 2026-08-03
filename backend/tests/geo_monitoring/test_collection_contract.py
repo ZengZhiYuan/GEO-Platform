@@ -912,7 +912,7 @@ def test_molizhishu_persists_full_all_rankings_without_truncation(
         assert len(rows) == 26
 
 
-def test_molizhishu_metrics_use_provider_effective_rank_without_local_fallback(
+def test_molizhishu_metrics_rank_requires_mention_without_local_fallback(
     session_factory, tmp_path
 ):
     from app.geo_monitoring.analysis.dto import AnswerInput
@@ -928,6 +928,7 @@ def test_molizhishu_metrics_use_provider_effective_rank_without_local_fallback(
         prompt_id = seeded["prompt_id"]
 
     # 回答正文不含目标品牌（本地匹配 first_position=None），但 provider 给出目标排名 2。
+    # TopN 口径 = 文本被提及 且 排名进前 N：未提及不进入 TopN 分子，也不回退本地排名。
     _persist_molizhishu_answer(
         session_factory,
         tmp_path,
@@ -940,7 +941,6 @@ def test_molizhishu_metrics_use_provider_effective_rank_without_local_fallback(
     )
     with session_factory() as db:
         answer = answer_repo.get_by_task_id(db, seeded["task_id"])
-        # molizhishu 口径：effective_rank=2 命中 Top3，不命中 Top1；不回退本地 first_position
         mentions = build_brand_mentions(answer, collection_source="molizhishu")
         target_mention = next(m for m in mentions if m.brand_id == target_brand_id)
         assert target_mention.first_position is None  # 本地未匹配
@@ -962,9 +962,10 @@ def test_molizhishu_metrics_use_provider_effective_rank_without_local_fallback(
         top3 = compute_brand_rank_rate(
             [molizhishu_input], target_brand_id=target_brand_id, max_rank=3
         )
+        # 文本未提及（is_mentioned=False）：即使 effective_rank=2 ≤ 3 也不计入
         assert top1.numerator == 0
         assert top1.denominator == 1
-        assert top3.numerator == 1
+        assert top3.numerator == 0
         assert top3.denominator == 1
 
         # 本地口径：first_position=None → 目标无排名，不回退 provider

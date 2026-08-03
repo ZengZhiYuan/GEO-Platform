@@ -110,7 +110,9 @@ def _brand_rank(answer: AnswerInput, brand_id: int) -> int | None:
     return resolve_brand_rank(answer, brand_id)
 
 
-# 计算目标品牌出现在指定 Top N 排名内的有效回答占比
+# 计算目标品牌出现在指定 Top N 排名内、且文本中被提及的有效回答占比。
+# TopN 口径 = 文本被提及 且 排名进前 N：molizhishu 下 provider 排名与文本提及
+# 是两个独立来源，未提及但有排名的回答不得计入，避免 TopN 率超过提及率。
 def compute_brand_rank_rate(
     answers: list[AnswerInput],
     *,
@@ -121,7 +123,8 @@ def compute_brand_rank_rate(
     numerator = sum(
         1
         for answer in valid_answers
-        if (rank := _brand_rank(answer, target_brand_id)) is not None
+        if _brand_mentioned(answer, target_brand_id)
+        and (rank := _brand_rank(answer, target_brand_id)) is not None
         and rank <= max_rank
     )
     denominator = len(valid_answers)

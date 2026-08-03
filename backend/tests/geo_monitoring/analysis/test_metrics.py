@@ -358,7 +358,51 @@ def test_compute_target_extended_metrics_covers_empty_multi_brand_and_mentions()
 
 
 def test_brand_rank_rate_uses_effective_rank_for_molizhishu():
-    # molizhishu：TopN 基于 effective_rank（provider 绝对排名）；null 进入分母不进入分子
+    # molizhishu：TopN 基于 effective_rank（provider 绝对排名），不回退本地相对排名；
+    # 无 provider 排名的回答即使本地 first_position 存在也不进入分子。
+    answers = [
+        make_answer(
+            answer_id=1,
+            rank_source="molizhishu",
+            brand_mentions=(
+                mention(
+                    TARGET_BRAND_ID,
+                    mentioned=True,
+                    first_position=0,
+                    effective_rank=5,
+                ),
+            ),
+        ),
+        make_answer(
+            answer_id=2,
+            rank_source="molizhishu",
+            brand_mentions=(
+                mention(
+                    TARGET_BRAND_ID,
+                    mentioned=True,
+                    first_position=0,
+                    effective_rank=None,
+                ),
+            ),
+        ),
+    ]
+    top1 = compute_brand_rank_rate(
+        answers, target_brand_id=TARGET_BRAND_ID, max_rank=1
+    )
+    top10 = compute_brand_rank_rate(
+        answers, target_brand_id=TARGET_BRAND_ID, max_rank=10
+    )
+    # answer1 本地相对排名 1（first_position=0），但 effective_rank=5：不回退本地
+    assert top1.numerator == 0
+    assert top1.denominator == 2
+    # answer1 提及且排名 5 ≤ 10 计入；answer2 无 provider 排名不计入
+    assert top10.numerator == 1
+    assert top10.denominator == 2
+
+
+def test_brand_rank_rate_molizhishu_excludes_unmentioned_answers():
+    # 未在文本中提及、仅 provider 给出排名 ≤ N 的回答不得计入 TopN 分子
+    # （TopN 口径 = 文本被提及 且 排名进前 N，保证 TopN 率不超过提及率）
     answers = [
         make_answer(
             answer_id=1,
@@ -368,24 +412,19 @@ def test_brand_rank_rate_uses_effective_rank_for_molizhishu():
         make_answer(
             answer_id=2,
             rank_source="molizhishu",
-            brand_mentions=(mention(TARGET_BRAND_ID, mentioned=False, effective_rank=3),),
-        ),
-        make_answer(
-            answer_id=3,
-            rank_source="molizhishu",
-            brand_mentions=(mention(TARGET_BRAND_ID, mentioned=False, effective_rank=None),),
+            brand_mentions=(mention(TARGET_BRAND_ID, mentioned=False, effective_rank=10),),
         ),
     ]
     top1 = compute_brand_rank_rate(
         answers, target_brand_id=TARGET_BRAND_ID, max_rank=1
     )
-    top3 = compute_brand_rank_rate(
-        answers, target_brand_id=TARGET_BRAND_ID, max_rank=3
+    top10 = compute_brand_rank_rate(
+        answers, target_brand_id=TARGET_BRAND_ID, max_rank=10
     )
-    assert top1.numerator == 1
-    assert top1.denominator == 3
-    assert top3.numerator == 2
-    assert top3.denominator == 3
+    assert top1.numerator == 0
+    assert top1.denominator == 2
+    assert top10.numerator == 0
+    assert top10.denominator == 2
 
 
 def test_brand_rank_rate_local_still_uses_relative_first_position():

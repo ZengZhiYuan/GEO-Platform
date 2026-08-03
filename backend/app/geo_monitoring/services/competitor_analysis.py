@@ -347,9 +347,10 @@ def _aggregate_from_brand_metrics(
     *,
     allowed_brand_ids: frozenset[int],
 ) -> dict[int, _AggBrandRow]:
-    # Task 8：快照聚合只接受 v2 + organic_brand 同口径数据。上层门禁
-    # `_analysis_rows_have_rank_competitiveness` 已保证整组快照同口径才进入本路径，
-    # 这里再做一次防御性校验：跳过任何 scope/version 不符的行，禁止混池。
+    # Task 8：快照聚合只接受当前版本（CALCULATION_VERSION）+ organic_brand
+    # 同口径数据。上层门禁 `_analysis_rows_have_rank_competitiveness` 已保证
+    # 整组快照同口径才进入本路径，这里再做一次防御性校验：跳过任何
+    # scope/version 不符的行，禁止混池。
     buckets: dict[int, _AggBrandRow] = {}
     for analysis_row in analysis_rows:
         metrics = ((analysis_row.summary_json or {}).get("metrics") or {})
@@ -374,10 +375,10 @@ def _aggregate_platform_analyses(
     *,
     allowed_brand_ids: frozenset[int],
 ) -> dict[int, _AggBrandRow]:
-    # Task 8：删除 `_aggregate_from_top_competitors` 旧路径。任一平台缺少 v2
+    # Task 8：删除 `_aggregate_from_top_competitors` 旧路径。任一平台缺少当前版本
     # brand_metrics 时，上层门禁已判定 must_recompute_answers=True；若答案也缺失，
-    # 则本路径不应再用 valid_answer_count 兜底凑数。这里在所有行均缺 v2 数据时
-    # 显式抛错（"明确失败"），其余情况按 v2 brand_metrics 池化。
+    # 则本路径不应再用 valid_answer_count 兜底凑数。这里在所有行均缺当前版本数据时
+    # 显式抛错（"明确失败"），其余情况按当前版本 brand_metrics 池化。
     buckets: dict[int, _AggBrandRow] = {}
     consumed_any_v2 = False
     for analysis_row in analysis_rows:
@@ -388,7 +389,7 @@ def _aggregate_platform_analyses(
         )
         brand_metrics = metrics.get("brand_metrics") or []
         if not is_v2 or not brand_metrics:
-            # 缺 v2 brand_metrics：跳过本行；若全组都缺，下面统一抛错
+            # 缺当前版本 brand_metrics：跳过本行；若全组都缺，下面统一抛错
             continue
         consumed_any_v2 = True
         row_buckets = _aggregate_from_brand_metrics(
@@ -397,7 +398,7 @@ def _aggregate_platform_analyses(
         )
         _merge_into_buckets(buckets, row_buckets)
     if not consumed_any_v2:
-        # Task 8：所有平台均缺 v2 brand_metrics 且答案也缺失 -> 明确失败，
+        # Task 8：所有平台均缺当前版本 brand_metrics 且答案也缺失 -> 明确失败，
         # 禁止退回旧 valid_answer_count 兜底凑数
         raise BusinessException(
             code=422,
@@ -552,15 +553,15 @@ def _aggregate_from_answers(
 
 
 def _aggregate_top1_kpi(analysis_rows: list[PlatformAnalysis]) -> str | None:
-    # Task 8：仅信任 v2 快照的 brand_top1_mention_rate 计数，不再回退到
-    # PlatformAnalysis.valid_answer_count 当分母。门禁已保证此处只会收到 v2
-    # 完整快照；缺分母应在上游触发整组答案重算，而不是用全量池分母稀释 Top1。
+    # Task 8：仅信任当前版本快照的 brand_top1_mention_rate 计数，不再回退到
+    # PlatformAnalysis.valid_answer_count 当分母。门禁已保证此处只会收到当前
+    # 版本完整快照；缺分母应在上游触发整组答案重算，而不是用全量池分母稀释 Top1。
     numerator = 0
     denominator = 0
     for row in analysis_rows:
         metrics = ((row.summary_json or {}).get("metrics") or {})
         top1 = metrics.get("brand_top1_mention_rate") or {}
-        # v2 快照总会带 numerator；brand_first_count 仅为绕过门禁的历史调用方保留兼容，v2 路径下不会触发。
+        # 当前版本快照总会带 numerator；brand_first_count 仅为绕过门禁的历史调用方保留兼容，新路径下不会触发。
         numerator += int(top1.get("numerator") or row.brand_first_count or 0)
         denominator += int(top1.get("denominator") or 0)
     return _rate_str(numerator, denominator)
@@ -811,7 +812,7 @@ def _analysis_rows_have_rank_competitiveness(
     observed_decay_factors: set[Decimal] = set()
     for analysis_row in analysis_rows:
         metrics = ((analysis_row.summary_json or {}).get("metrics") or {})
-        # Task 8：快照必须是 v2 + organic_brand 同口径，否则视为不可池化
+        # Task 8：快照必须是当前版本 + organic_brand 同口径，否则视为不可池化
         if metrics.get("metric_scope") != BRAND_METRIC_SCOPE:
             return False
         if metrics.get("calculation_version") != CALCULATION_VERSION:
@@ -1037,11 +1038,14 @@ def get_competitor_analysis(
                 collection_source=run.collection_source,
             )
         elif not use_time_filter:
-            # 单 Run 保留 v2 口径错误；期间聚合按历史事实不可恢复契约返回 40930。
+            # 单 Run 保留当前版本口径错误；期间聚合按历史事实不可恢复契约返回 40930。
             if run_ids is None:
                 raise BusinessException(
                     code=422,
-                    message="缺少版本 2 brand_metrics 快照且无答案可重算，请重新触发分析",
+                    message=(
+                        f"缺少版本 {CALCULATION_VERSION} brand_metrics 快照且无答案可重算，"
+                        "请重新触发分析"
+                    ),
                 )
             missing = sorted(
                 candidate_run_id
