@@ -2418,6 +2418,32 @@ def _empty_overview_payload(project_id: int) -> dict[str, Any]:
     }
 
 
+def _pooled_runs_within_platforms(
+    db: Session,
+    run_ids: Collection[int],
+    requested: Collection[str],
+) -> bool:
+    """窗口内所有池化 Run 的平台集均为请求平台子集（KPI 汇总等价前提）。
+
+    期间模式（daily_latest 多 Run 池）下无过滤 KPI 汇总会加载池内所有 Run 的
+    分析行；任一池化 Run 含请求集之外的平台时，无过滤汇总与过滤语义不等价，
+    不得归一化为无过滤 canonical 缓存。
+    """
+    if not run_ids:
+        return True
+    requested_set = set(requested)
+    codes = (
+        db.execute(
+            select(MonitorRun.platform_codes).where(
+                MonitorRun.id.in_(tuple(run_ids))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return all(set(run_codes or []) <= requested_set for run_codes in codes)
+
+
 def build_dashboard_overview(
     db: Session,
     project_id: int,
@@ -2452,6 +2478,17 @@ def build_dashboard_overview(
         start_at=start_at,
         end_at=end_at,
     )
+    # 请求平台 == anchor run 实际全量采集平台，且窗口内所有池化 Run 的平台集
+    # 均为请求集子集时，过滤与无过滤语义等价（无过滤 KPI 汇总不受池外平台影响）：
+    # 归一化为无过滤 canonical 缓存并复用预热 payload；否则保持过滤、绕过缓存。
+    if (
+        platform_codes
+        and scope.anchor_run_id is not None
+        and sorted(platform_codes)
+        == sorted(get_run(db, scope.anchor_run_id).platform_codes or [])
+        and _pooled_runs_within_platforms(db, scope.run_ids, platform_codes)
+    ):
+        platform_codes = None
     # 固定响应形状版本：预览区已收缩，旧缓存 key 不得继续返回被移除字段。
     params: dict[str, Any] = {"shape": "overview_preview_v2"}
     if platform_codes or normalize_id_list(prompt_ids) is not None:
