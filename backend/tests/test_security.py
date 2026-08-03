@@ -630,18 +630,15 @@ def test_provider_callback_does_not_require_bearer_auth(
     assert response.json()["code"] != 401
 
 
-def test_prod_requires_api_auth_enabled(monkeypatch):
-    monkeypatch.setenv("APP_ENV", "prod")
-    monkeypatch.setenv("DRAMATIQ_BROKER", "redis")
-    monkeypatch.setenv("AGENT_LLM_BASE_URL", "https://llm.example.test/v1")
-    monkeypatch.setenv("AGENT_LLM_API_KEY", "prod-key")
-    monkeypatch.setenv("AGENT_LLM_MODEL", "prod-model")
-    monkeypatch.setenv("API_AUTH_ENABLED", "false")
-    monkeypatch.setenv("API_AUTH_TOKEN_MAP_JSON", "[]")
-    from app.core.config import Settings
+def test_prod_allows_api_auth_disabled(monkeypatch, tmp_path):
+    from tests.test_config import _prod_required_overrides, make_settings
 
-    with pytest.raises(ValueError, match="API_AUTH_ENABLED"):
-        Settings(
-            DATABASE_URL="postgresql+psycopg2://u:p@localhost:5432/geo",
-            REDIS_URL="redis://localhost:6379/0",
-        )
+    overrides = _prod_required_overrides()
+    overrides["API_AUTH_ENABLED"] = False
+    overrides["API_AUTH_BEARER_TOKENS"] = ""
+    overrides["API_AUTH_TOKEN_MAP_JSON"] = "[]"
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+
+    assert settings.APP_ENV == "prod"
+    assert settings.API_AUTH_ENABLED is False
+    assert settings.parsed_api_auth_token_entries() == []

@@ -186,17 +186,6 @@ _PRODUCTION_MOLIZHISHU_EXPLICIT_ENV_VARS = (
     "MOLIZHISHU_PROVIDER_BATCH_ENABLED",
 )
 
-def _require_production_api_auth_env_vars() -> None:
-    _require_explicit_env_var("API_AUTH_ENABLED")
-    if (
-        "API_AUTH_TOKEN_MAP_JSON" not in os.environ
-        and "API_AUTH_BEARER_TOKENS" not in os.environ
-    ):
-        raise ValueError(
-            "API_AUTH_TOKEN_MAP_JSON or API_AUTH_BEARER_TOKENS must be "
-            "explicitly set when APP_ENV=prod"
-        )
-
 
 class Settings(BaseSettings):
     # 同时兼容从项目根目录或 backend/ 目录启动的两种情况
@@ -677,14 +666,6 @@ class Settings(BaseSettings):
                 raise ValueError("AGENT_LLM_API_KEY is required when APP_ENV=prod")
             if not self.AGENT_LLM_MODEL.strip():
                 raise ValueError("AGENT_LLM_MODEL is required when APP_ENV=prod")
-            if not self.API_AUTH_ENABLED:
-                raise ValueError("API_AUTH_ENABLED must be true when APP_ENV=prod")
-            if not self.parsed_api_auth_token_entries():
-                raise ValueError(
-                    "API_AUTH_TOKEN_MAP_JSON or API_AUTH_BEARER_TOKENS is required "
-                    "when APP_ENV=prod"
-                )
-            _require_production_api_auth_env_vars()
             if self.MOLIZHISHU_ENABLED:
                 for env_name in _PRODUCTION_MOLIZHISHU_EXPLICIT_ENV_VARS:
                     _require_explicit_env_var(env_name)
