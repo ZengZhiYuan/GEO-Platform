@@ -1768,6 +1768,14 @@ def _aggregate_extended_from_analysis(rows: list[PlatformAnalysis]) -> dict[str,
     if not rows:
         return {}
     total_mention_count = 0
+    # 品牌可见度类率指标一律按 summary_json.metrics 的分子分母池化（organic_brand 自然池），
+    # 与 valid_answer_count / brand_mention_count 列（全量有效池）区分，避免 topN 率恒超提及率。
+    visibility_num = 0
+    visibility_den = 0
+    top1_num = 0
+    top1_den = 0
+    top3_num = 0
+    top3_den = 0
     top10_num = 0
     top10_den = 0
     pos_num = 0
@@ -1781,6 +1789,15 @@ def _aggregate_extended_from_analysis(rows: list[PlatformAnalysis]) -> dict[str,
             row,
             "brand_mention_total_count",
         )
+        visibility = _summary_metric(row, "brand_visibility")
+        visibility_num += int(visibility.get("numerator") or 0)
+        visibility_den += int(visibility.get("denominator") or 0)
+        top1 = _summary_metric(row, "brand_top1_mention_rate")
+        top1_num += int(top1.get("numerator") or 0)
+        top1_den += int(top1.get("denominator") or 0)
+        top3 = _summary_metric(row, "brand_top3_mention_rate")
+        top3_num += int(top3.get("numerator") or 0)
+        top3_den += int(top3.get("denominator") or 0)
         top10 = _summary_metric(row, "brand_top10_mention_rate")
         top10_num += int(top10.get("numerator") or 0)
         top10_den += int(top10.get("denominator") or 0)
@@ -1796,6 +1813,15 @@ def _aggregate_extended_from_analysis(rows: list[PlatformAnalysis]) -> dict[str,
 
     return {
         "brand_mention_total_count": total_mention_count or None,
+        "brand_mention_rate": _decimal_str(compute_rate(visibility_num, visibility_den))
+        if visibility_den > 0
+        else None,
+        "brand_top1_mention_rate": _decimal_str(compute_rate(top1_num, top1_den))
+        if top1_den > 0
+        else None,
+        "brand_top3_mention_rate": _decimal_str(compute_rate(top3_num, top3_den))
+        if top3_den > 0
+        else None,
         "brand_top10_mention_rate": _decimal_str(
             compute_rate(top10_num, top10_den),
             quant=Decimal("0.0001"),
@@ -1851,13 +1877,19 @@ def _aggregate_analysis_summary(rows: list[PlatformAnalysis]) -> dict[str, Any] 
         "brand_metric_answer_count": brand_metric_count,
         "excluded_brand_answer_count": excluded_brand_count,
         "brand_mention_count": mentions,
-        "brand_mention_rate": _decimal_str(compute_rate(mentions, valid)),
+        # 品牌可见度类率与 topN 一律用自然池 metric 分子分母池化值（extended），
+        # 与计数列口径（全量池 valid/brand_mention_count）区分，保证 topN ≤ 提及率；
+        # 旧快照缺 metric 时回退列口径。
+        "brand_mention_rate": extended.get("brand_mention_rate")
+        or _decimal_str(compute_rate(mentions, valid)),
         "brand_first_count": first,
         "brand_first_rate": _decimal_str(compute_rate(first, valid)),
         "brand_top1_mention_count": top1,
-        "brand_top1_mention_rate": _decimal_str(compute_rate(top1, valid)),
+        "brand_top1_mention_rate": extended.get("brand_top1_mention_rate")
+        or _decimal_str(compute_rate(top1, valid)),
         "brand_top3_mention_count": top3,
-        "brand_top3_mention_rate": _decimal_str(compute_rate(top3, valid)),
+        "brand_top3_mention_rate": extended.get("brand_top3_mention_rate")
+        or _decimal_str(compute_rate(top3, valid)),
         "brand_top10_mention_count": top10,
         "brand_top10_mention_rate": extended.get("brand_top10_mention_rate")
         or _decimal_str(compute_rate(top10, valid)),
