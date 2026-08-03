@@ -25,7 +25,8 @@
 - [7. 运行状态说明](#7-运行状态说明)
 - [8. 常见问题与排错](#8-常见问题与排错)
 - [9. 自动化验证](#9-自动化验证)
-- [10. 相关文档](#10-相关文档)
+- [10. 统一事实模型（Observation）发布与 Stabilize 操作](#10-统一事实模型observation发布与-stabilize-操作)
+- [11. 相关文档](#11-相关文档)
 
 ---
 
@@ -840,12 +841,106 @@ backend\.venv\Scripts\python.exe backend\scripts\run_e2e_pipeline_test.py
 
 ---
 
-## 10. 相关文档
+## 10. 统一事实模型（Observation）发布与 Stabilize 操作
+
+> 关联文档：`docs/change-notes/prompt-filter-unified-fact-model.md`（契约变化 / 发布边界 / 验证证据）、`docs/采集任务生命周期说明.md` §9.6（Observation 生命周期与 Cutover 路由）、计划 `docs/superpowers/plans/2026-07-30-prompt-filter-unified-fact-model.md`（Task 0–19 已全部验收完成）。
+
+### 10.1 决策：本地运行还是合并 test 分支
+
+| 目标 | 方式 | 结论 |
+| --- | --- | --- |
+| 行为验证（回归 / 接口契约 / 新链路冒烟） | 本地运行 | 完整后端回归已零失败（1870 passed / 249 skipped / 0 failed）；本地 `.env` 设 `GEO_FACT_WRITE_ENABLED=true` 可冒烟新链路 |
+| **进入 Stabilize 阶段** | **合并到 test 并部署** | Stabilize 监控的是**已部署环境**的真实数据 drain（旧 schema 非终态 Run、队列消息、ProviderBatch、回调窗口）与生产告警，本地无真实采集数据，无法替代 |
+| 生产发布 | test 验收通过后按发布流程执行 | Cutover flag 在部署配置切换，不修改代码 |
+
+**结论：本地运行只能完成行为验收；进入 Stabilize 必须走「合并 test → 部署 → 切换 flag → 监控」。**
+
+### 10.2 合并到 test 分支（集成与验收）
+
+前置条件：当前功能分支 `dev-restructure/zzy-restructure_all_schema_and_service_logic` 已验收（HEAD `5df5414`）；test 落后 56 个提交且为当前分支的严格子集（可 fast-forward）。
+
+```powershell
+# 1. 确保 test 工作区干净（先备份或确认无未提交改动）
+git fetch origin
+git checkout test
+git pull origin test
+
+# 2. 合并（应为 fast-forward：test 是当前分支历史的严格子集）
+git merge dev-restructure/zzy-restructure_all_schema_and_service_logic
+git push origin test
+```
+
+合并后在 **test 分支**完成集成收尾（AGENTS.md 集成分支职责）：
+
+1. 依据 change-note「契约变化」章节同步两份总文档：
+   - `docs/API接口文档.md`：`prompt_ids` / `anchor_run_id` / `data_scope` / 12 位 `answer_id` / `brand_identity_id` / 错误码 40910 / 指标口径
+   - `docs/原型功能_API映射整合精简版.md`：页面覆盖与字段映射
+2. 在 `docs/change-notes/_integration-log.md` 记录本次同步结果。
+3. 集成回归：`backend\.venv\Scripts\python.exe -m pytest -q backend\tests`（应为零失败）。
+4. 部署 test 环境（见 10.3），做端到端验收（见 10.4）。
+
+### 10.3 部署与 Cutover 切换
+
+1. **备份**：生产/目标环境升级前必须备份数据库与报告目录；应用回滚不默认 downgrade 数据库。
+2. **迁移**：按顺序执行 `0029 → 0030 → 0030_covering`（唯一 head `geo_monitoring_0030_covering`）。新事实表主键为 12 位 `BIGINT`（无外键、无自增）；迁移为非破坏式（仅扩展结构）。批量执行前可核对离线 SQL：`alembic -c alembic.ini upgrade head --sql`。
+3. **环境变量（部署配置）**：
+   - `ID_SEGMENT_NAMESPACE`：各环境必须**全局登记**（10..99，互迁环境互不重复）；`.env.example` 的示例值 `12` 非生产。号段耗尽时 readiness 报 `not_ready` 并停止新事实写入。
+   - `GEO_FACT_WRITE_ENABLED`：Cutover 发布时在部署配置中切为 `true`（默认 `false`；只在 Run 创建事务内读取一次）。
+4. **重启与就绪检查**：按章节 4 顺序重启 API / worker / scheduler；确认全局就绪（数据库 + Redis）与监测服务就绪接口为 `ready`。
+5. **切换后行为**：新 Run 冻结 `fact_schema_version=1` 并预创建 Observation 矩阵，走 Observation 采集/分析/完整性门禁；旧 Run（`fact_schema_version=None`）继续按旧路径结束，互不干扰。
+
+### 10.4 切换后验收清单
+
+- [ ] 新建 Run：详情中确认 Observation 矩阵（`Run × Prompt × Platform`）预创建，采集终态正常。
+- [ ] 分析终态 → `fact_integrity_status=passed` 无外键完整性门禁通过；失败不改写真实采集/分析状态。
+- [ ] 看板 / 趋势 / 来源 / 情感 / 竞争 / 会话 / 报告接口按 10.5 契约核对正常返回。
+- [ ] 显式未就绪 Run 返回错误码 `40910`。
+- [ ] 报告生成与下载正常（md / html / pdf）。
+- [ ] 旧在途 ProviderBatch、轮询、回调、停止监测仍可正常结束（Stabilize 兼容期）。
+
+### 10.5 接口契约兼容性（指标计算逻辑更新后的接口）
+
+**路由、方法、字段名与大部分入参均沿用**（同一前缀 `/api/geo-monitoring`，兼容 `/api/v1/geo-monitoring`）。变化为兼容式演进：
+
+| 项 | 状态 | 说明 |
+| --- | --- | --- |
+| 路由 / 方法 / 字段名 | 不变 | 看板、趋势、来源、情感、竞争、会话、报告等接口沿用原路径与入参命名 |
+| `prompt_ids` | 新增可选入参 | 数组重复筛选；与 `run_id` / `platform_codes` / `start_at` / `end_at` 等既有筛选并存 |
+| `anchor_run_id` | 新增可选入参 | 显式锚点 Run；显式未就绪 Run 返回 `40910` |
+| `start_at` / `end_at` | 语义变化 | 时间范围改为版本兼容 cohort 选择；不兼容 Run 排除并返回 `excluded_incompatible_run_count`，不静默混算 |
+| `answer_id` | 值变化 | 12 位 Observation ID（`100000000000..999999999999`，JSON integer）；小于 12 位或越界路径参数被拒绝 |
+| `brand_identity_id` | 新增出参 | Provider-only 品牌行返回它（`brand_id` 为 `null`）；配置品牌仍返回 `brand_id` |
+| `data_scope` | 新增出参 | 聚合响应附带 `run_ids` / `exclusions` / `anchor_run_id` / `versions` / 质量比率 |
+| 错误码 `40910` | 新增 | 显式未就绪 Run / 分析尚未就绪 |
+| 指标口径 | 服务端计算变化 | SOV 用品牌提及 Observation 数（非原文 `mention_count`）；综合排名复用 `metric_sort_key` 与 competition ranking；比率与平均排名用 decimal 字符串、无分母返回 `null`；多 Prompt / 同日多兼容 Run 合并后统一计算 |
+
+**前端 / 调用方适配点**：12 位 `answer_id` 的展示与校验、`brand_identity_id`（Provider 品牌行）分支、`data_scope` 展示、`prompt_ids` 传参能力。页面覆盖映射在 test 分支集成时同步到原型映射文档。
+
+### 10.6 Stabilize 监控清单
+
+进入稳定期后监控以下指标，**全部归零并获得破坏性授权前，不创建 Contract migration**（不恢复固定 `0031` 删除步骤）：
+
+- 各环境 `ID_SEGMENT_NAMESPACE` 登记与号段容量 / 失败告警（每段固定 10 000 个 ID）。
+- 完整性巡检（Scheduler 每 15 分钟）异常率。
+- 观察周期数、旧 schema 非终态 Run / 队列消息 / ProviderBatch / 回调窗口计数。
+- 旧表（QueryTask / Answer / PlatformAnalysis / SourceStat / PromptCompetitiveness / MetricSnapshot / AnswerProviderBrandRanking）生产读写监控。
+- 错误率 / 完整率 / 延迟阈值。
+- 备份与应用回滚边界。
+
+### 10.7 回滚与 Contract 边界
+
+- **应用回滚**：旧代码看不到 Cutover 后新 Run，但不会删除或改写它们；旧 schema 兼容写入保留至稳定期 drain 完成。
+- **数据库**：升级前备份；回滚不默认 downgrade 数据库。
+- **Contract 清理**：稳定期 drain 归零后，基于届时最新代码 / head 另写独立 Contract 设计 / 计划，禁止按固定 `0031` 步骤删除旧表。
+
+---
+
+## 11. 相关文档
 
 | 文档 | 说明 |
 | --- | --- |
 | [API接口文档.md](./API接口文档.md) | 全部 REST 接口字段与错误码 |
-| [采集任务生命周期说明.md](./采集任务生命周期说明.md) | Run、QueryTask、ProviderBatch、回调与轮询生命周期 |
+| [采集任务生命周期说明.md](./采集任务生命周期说明.md) | Run、QueryTask、ProviderBatch、回调与轮询生命周期；§9.6 Observation 统一事实模型与 Cutover |
 | [PostgreSQL远程建表操作文档_无需部署代码.md](./PostgreSQL远程建表操作文档_无需部署代码.md) | 无代码部署时的建表指南 |
 | `backend/scripts/run_api_full_test.py` | 本地 API 全量联调脚本 |
 | `backend/scripts/run_e2e_pipeline_test.py` | 本地业务流水线端到端脚本 |
