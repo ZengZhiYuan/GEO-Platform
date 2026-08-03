@@ -389,7 +389,7 @@ def test_backfill_preserves_historical_run_dates_for_trends(db):
     trend = build_project_trends(
         db,
         seeded["project_id"],
-        metric_code="brand_comprehensive_rank",
+        metric_code="comprehensive_rank",
         platform_code=None,
         platform_codes=None,
         brand_id=seeded["target_brand_id"],
