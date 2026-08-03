@@ -5635,6 +5635,123 @@ def test_dashboard_overview_non_full_platform_set_keeps_filtered_cache_params(
     assert captured["params"] != {"shape": "overview_preview_v2"}
 
 
+def test_dashboard_overview_pooled_run_superset_platform_set_keeps_filtered_cache_params(
+    session_factory, monkeypatch
+):
+    """窗口内旧 Run 平台集为请求集超集时不得归一化（KPI 汇总等价前提不成立）。
+
+    daily_latest 期间模式池化窗口内有两个 Run：anchor（较新，qwen+deepseek）
+    与旧 Run（qwen+deepseek+baiduai）。请求 anchor 全量集虽与 anchor run 平台集
+    一致，但无过滤 KPI 汇总会包含旧 Run 的 baiduai 平台分析行，与过滤语义
+    不等价——params 必须保留 platform_codes（保持绕过缓存），不得归一化。"""
+    from app.geo_monitoring.models import (
+        AIPlatform,
+        Answer,
+        AnswerBrandResult,
+        QueryTask,
+    )
+    from app.geo_monitoring.services import dashboard as dashboard_module
+    from app.geo_monitoring.services.analytics_cache import standard_window_bounds
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        anchor = db.execute(
+            select(MonitorRun).where(MonitorRun.id == seeded["run_id"])
+        ).scalar_one()
+        anchor.analysis_status = "completed"
+        anchor.completed_at = datetime(2026, 7, 21, 12, 0, 0)
+        anchor.finished_at = anchor.completed_at
+        prompt_id = db.execute(
+            select(QueryTask.prompt_id)
+            .where(QueryTask.run_id == seeded["run_id"])
+            .limit(1)
+        ).scalar_one()
+        # 同一项目下新增旧 Run：平台集为请求集超集（含 baiduai），窗口内更早日期完成。
+        db.add(
+            AIPlatform(
+                platform_code="baiduai",
+                platform_name="baiduai",
+                model_name="baiduai-model",
+                enabled=True,
+            )
+        )
+        old_run = MonitorRun(
+            run_no="RUN-ANALYSIS-2",
+            project_id=seeded["project_id"],
+            prompt_set_id=anchor.prompt_set_id,
+            prompt_set_version=anchor.prompt_set_version,
+            platform_codes=["qwen", "deepseek", "baiduai"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=datetime(2026, 7, 20, 12, 0, 0),
+            total_tasks=3,
+            expected_query_count=3,
+            succeeded_tasks=3,
+            valid_answer_count=3,
+        )
+        db.add(old_run)
+        db.flush()
+        # 旧 Run 带可恢复 Answer（镜像 _seed_run 模式），避免 builder 判为不可恢复历史。
+        for code in old_run.platform_codes:
+            task = QueryTask(
+                run_id=old_run.id,
+                prompt_id=prompt_id,
+                platform_code=code,
+                idempotency_key=f"analysis-{old_run.id}-{code}",
+                status="success",
+                request_json={"contains_brand": True},
+                completed_at=datetime(2026, 7, 20, 12, 0, 0),
+                finished_at=datetime(2026, 7, 20, 12, 0, 0),
+            )
+            db.add(task)
+            db.flush()
+            text = f"{code} 推荐目标品牌，优于竞品B。"
+            answer = Answer(
+                task_id=task.id,
+                platform_code=code,
+                prompt_id=prompt_id,
+                raw_text=text,
+                normalized_text=text,
+                model_name=f"{code}-model",
+            )
+            db.add(answer)
+            db.flush()
+            db.add(
+                AnswerBrandResult(
+                    answer_id=answer.id,
+                    brand_id=seeded["target_brand_id"],
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=0,
+                )
+            )
+        db.commit()
+
+    captured: dict[str, Any] = {}
+
+    def fake_cache_aside(db, *, project, scope, endpoint, params, builder, **kwargs):
+        captured["params"] = params
+        return builder()
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.analytics_cache.cache_aside_get_or_build",
+        fake_cache_aside,
+    )
+    now = datetime(2026, 7, 25, 12, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    start, end = standard_window_bounds("Asia/Shanghai", 7, now=now)
+    with session_factory() as db:
+        dashboard_module.build_dashboard_overview(
+            db,
+            seeded["project_id"],
+            platform_codes=["deepseek", "qwen"],
+            start_at=start,
+            end_at=end,
+        )
+    assert captured["params"]["platform_codes"] == ["deepseek", "qwen"]
+    assert captured["params"] != {"shape": "overview_preview_v2"}
+
+
 def test_dashboard_overview_full_platform_filter_equals_unfiltered_payload(
     client, multi_platform_analyzed_run
 ):
@@ -5645,6 +5762,6 @@ def test_dashboard_overview_full_platform_filter_equals_unfiltered_payload(
     base = f"/api/geo-monitoring/projects/{project_id}/dashboard/overview"
     unfiltered = client.get(base).json()["data"]
     full = client.get(
-        base, params={"platform_codes": ["qwen", "deepseek"]}
+        base, params={"platform_codes": ["deepseek", "qwen"]}
     ).json()["data"]
     assert full == unfiltered
