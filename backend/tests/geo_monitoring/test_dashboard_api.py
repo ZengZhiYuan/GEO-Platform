@@ -620,6 +620,97 @@ def test_project_dashboard_multi_platform_summary_and_breakdown(
         assert platform["analysis"]["brand_top3_mention_rate"] == "1.0000"
 
 
+def test_project_dashboard_summary_mention_rate_pools_metric_denominators(
+    client, session_factory
+):
+    """大盘 summary 提及率/TOP1/3 必须与 top10 同池（organic_brand 自然池）分子分母。
+
+    生产形态：PlatformAnalysis.valid_answer_count（全量有效池）大于
+    summary_json.metrics 品牌类指标分母（自然池），若提及率沿用列分母，
+    topN 率会恒超提及率（run 79：60/203 与 60/148）。方案 A 要求 summary
+    提及率/TOP1/3 与 top10 一致按 metric 分子分母池化，三者率必须相等。
+    """
+
+    def rate_metric(numerator: int, denominator: int) -> dict[str, Any]:
+        return {
+            "numerator": numerator,
+            "denominator": denominator,
+            "rate": f"{numerator / denominator:.6f}",
+        }
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+        run = db.execute(
+            select(MonitorRun).where(MonitorRun.id == seeded["run_id"])
+        ).scalar_one()
+        run.analysis_status = "completed"
+        run.completed_at = datetime(2026, 7, 1, 12, 0, 0)
+        run.finished_at = run.completed_at
+        db.add_all(
+            [
+                PlatformAnalysis(
+                    run_id=run.id,
+                    platform_code="qwen",
+                    valid_answer_count=3,
+                    data_completeness_rate=Decimal("0.5"),
+                    brand_mention_count=1,
+                    brand_first_count=1,
+                    status="completed",
+                    summary_json={
+                        "metrics": {
+                            "calculation_version": CALCULATION_VERSION,
+                            "metric_scope": "organic_brand",
+                            "brand_visibility": rate_metric(1, 2),
+                            "brand_top1_mention_rate": rate_metric(1, 2),
+                            "brand_top3_mention_rate": rate_metric(1, 2),
+                            "brand_top10_mention_rate": rate_metric(1, 2),
+                            "brand_metric_answer_count": 2,
+                            "excluded_brand_answer_count": 1,
+                        }
+                    },
+                ),
+                PlatformAnalysis(
+                    run_id=run.id,
+                    platform_code="deepseek",
+                    valid_answer_count=2,
+                    data_completeness_rate=Decimal("0"),
+                    brand_mention_count=0,
+                    brand_first_count=0,
+                    status="completed",
+                    summary_json={
+                        "metrics": {
+                            "calculation_version": CALCULATION_VERSION,
+                            "metric_scope": "organic_brand",
+                            "brand_visibility": rate_metric(0, 1),
+                            "brand_top1_mention_rate": rate_metric(0, 1),
+                            "brand_top3_mention_rate": rate_metric(0, 1),
+                            "brand_top10_mention_rate": rate_metric(0, 1),
+                            "brand_metric_answer_count": 1,
+                            "excluded_brand_answer_count": 1,
+                        }
+                    },
+                ),
+            ]
+        )
+        db.commit()
+        project_id = seeded["project_id"]
+
+    response = client.get(f"/api/geo-monitoring/projects/{project_id}/dashboard")
+    assert response.json()["code"] == 0
+    summary = response.json()["data"]["summary"]
+    # 列口径：全量池 5 条；自然池 metric 分母合计 3 条（203 与 148 的生产形态）
+    assert summary["valid_answer_count"] == 5
+    assert summary["brand_mention_count"] == 1
+    # 方案 A：提及率/TOP1/3 与 top10 一律按自然池 metric 分子分母池化，率一致
+    assert summary["brand_mention_rate"] == "0.333333"
+    assert summary["brand_top1_mention_rate"] == "0.333333"
+    assert summary["brand_top3_mention_rate"] == "0.333333"
+    assert summary["brand_top10_mention_rate"] == "0.3333"
+    assert summary["brand_top1_mention_count"] == 1
+    assert summary["brand_top3_mention_count"] == 1
+    assert summary["brand_top10_mention_count"] == 1
+
+
 def test_project_dashboard_filter_by_run_id(client, multi_platform_analyzed_run):
     project_id = multi_platform_analyzed_run["project_id"]
     run_id = multi_platform_analyzed_run["run_id"]
