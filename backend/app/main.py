@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -116,41 +117,73 @@ def _register_geo_monitoring_probes(app: FastAPI) -> None:
             }
         )
 
-    # 就绪检查：探测数据库、Redis、号段生成器，可选探测 Nacos
+    # 就绪检查：探测数据库、Redis、号段生成器，可选探测 Nacos。
+    # 整体超时 15 秒兜底：任一子探测挂起也不会让请求无限等待。
+    _READY_PROBE_TIMEOUT_SECONDS = 15.0
+
     @app.get(f"{prefix}/ready", summary="监测服务就绪检查", tags=["AI 应用监测"])
     async def geo_monitoring_ready() -> dict:
         from app.core.database import SessionLocal
 
-        payload = check_readiness()
-        with SessionLocal() as db:
-            payload["platform_runtime"] = check_platform_runtime_diagnostics(db)
-        platform_runtime = payload.get("platform_runtime") or {}
-        if settings.APP_ENV == "prod":
-            if not platform_runtime.get("collection_ready", False):
-                payload["status"] = "not_ready"
-            key_pool = platform_runtime.get("key_pool") or {}
-            if key_pool.get("redis_expected") and not key_pool.get("redis_available"):
-                payload["status"] = "not_ready"
-        # Nacos 启用时追加配置中心连通性探测
-        if settings.NACOS_ENABLED:
-            try:
-                payload["nacos"] = check_nacos_ready(
-                    enabled=True,
-                    server_addresses=settings.NACOS_SERVER_ADDRESSES,
-                    client_factory=lambda: NacosReadinessProbe(),
-                )
-            except Exception as exc:  # noqa: BLE001
-                # 仅写受控日志（warning 只记异常类型，debug 记详情），响应只回固定文案，
-                # 避免把 SDK/代理/鉴权异常原文（可能含内部地址等敏感上下文）暴露给调用方。
-                logger.warning("Nacos readiness probe failed: %s", type(exc).__name__)
-                logger.debug("Nacos readiness probe failure detail", exc_info=True)
-                payload["nacos"] = {
-                    "ok": False,
-                    "enabled": True,
-                    "target": settings.NACOS_SERVER_ADDRESSES,
-                    "error": "nacos probe failed",
-                }
-                payload["status"] = "not_ready"
+        def _run_probes() -> dict:
+            """同步就绪探测（在独立线程中执行，可被 asyncio 超时取消）。"""
+            payload = check_readiness()
+            with SessionLocal() as db:
+                payload["platform_runtime"] = check_platform_runtime_diagnostics(db)
+            platform_runtime = payload.get("platform_runtime") or {}
+            if settings.APP_ENV == "prod":
+                if not platform_runtime.get("collection_ready", False):
+                    payload["status"] = "not_ready"
+                key_pool = platform_runtime.get("key_pool") or {}
+                if key_pool.get("redis_expected") and not key_pool.get("redis_available"):
+                    payload["status"] = "not_ready"
+            # Nacos 启用时追加配置中心连通性探测
+            if settings.NACOS_ENABLED:
+                try:
+                    payload["nacos"] = check_nacos_ready(
+                        enabled=True,
+                        server_addresses=settings.NACOS_SERVER_ADDRESSES,
+                        client_factory=lambda: NacosReadinessProbe(),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    # 仅写受控日志（warning 只记异常类型，debug 记详情），响应只回固定文案，
+                    # 避免把 SDK/代理/鉴权异常原文（可能含内部地址等敏感上下文）暴露给调用方。
+                    logger.warning("Nacos readiness probe failed: %s", type(exc).__name__)
+                    logger.debug("Nacos readiness probe failure detail", exc_info=True)
+                    payload["nacos"] = {
+                        "ok": False,
+                        "enabled": True,
+                        "target": settings.NACOS_SERVER_ADDRESSES,
+                        "error": "nacos probe failed",
+                    }
+                    payload["status"] = "not_ready"
+            return payload
+
+        try:
+            payload = await asyncio.wait_for(
+                asyncio.to_thread(_run_probes),
+                timeout=_READY_PROBE_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "geo-monitoring /ready probe timed out after %.0fs",
+                _READY_PROBE_TIMEOUT_SECONDS,
+            )
+            payload = {
+                "status": "not_ready",
+                "reason": "probe timeout",
+                "database": {"ok": False, "target": None},
+                "redis": {"ok": False, "target": None},
+            }
+            return JSONResponse(status_code=503, content=success(payload))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("geo-monitoring /ready probe failed")
+            payload = {
+                "status": "not_ready",
+                "reason": "probe error",
+                "error": str(exc),
+            }
+            return JSONResponse(status_code=503, content=success(payload))
         # degraded 仍可消耗本地余量发号，不按 503 摘流
         status_code = 200 if payload.get("status") in {"ready", "degraded"} else 503
         return JSONResponse(status_code=status_code, content=success(payload))

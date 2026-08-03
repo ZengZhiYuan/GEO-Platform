@@ -32,6 +32,11 @@ def _engine_options() -> dict:
             {
                 "pool_size": settings.DB_POOL_SIZE,
                 "max_overflow": settings.DB_MAX_OVERFLOW,
+                # 连接池耗尽时最多等待 5 秒（SQLAlchemy 默认 30 秒），
+                # 避免 /ready 等探活端点在池满时堆积请求。
+                "pool_timeout": 5,
+                # psycopg2 TCP 连接超时，配合 pool_timeout 实现快速失败。
+                "connect_args": {"connect_timeout": 5},
             }
         )
     return options
