@@ -631,8 +631,13 @@ def test_provider_callback_does_not_require_bearer_auth(
 
 
 def test_prod_allows_api_auth_disabled(monkeypatch, tmp_path):
-    from tests.test_config import _prod_required_overrides, make_settings
+    from tests.test_config import (
+        _apply_prod_baseline_env,
+        _prod_required_overrides,
+        make_settings,
+    )
 
+    _apply_prod_baseline_env(monkeypatch)
     overrides = _prod_required_overrides()
     overrides["API_AUTH_ENABLED"] = False
     overrides["API_AUTH_BEARER_TOKENS"] = ""
