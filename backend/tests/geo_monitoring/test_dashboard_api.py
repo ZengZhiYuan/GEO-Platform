@@ -6,6 +6,7 @@ import copy
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import func, select
@@ -5555,3 +5556,80 @@ def test_project_trends_history_scope_branches_share_run_and_expose_data_date(
     _assert_common(live["data"], expected_runs=expected)
     assert live["data"]["items"]
     assert "data_date" in live["data"]["items"][0]
+
+
+# ---------------------------------------------------------------------------
+# 平台过滤缓存归一化：全量平台请求 == anchor run 实际采集集 → 复用无过滤 canonical 缓存
+# ---------------------------------------------------------------------------
+
+
+def _capture_cache_aside_params(session_factory, monkeypatch, *, platforms, requested):
+    """seed 一个 completed run 后调用 build_dashboard_overview，捕获 cache-aside params。"""
+    from app.geo_monitoring.services import dashboard as dashboard_module
+    from app.geo_monitoring.services.analytics_cache import standard_window_bounds
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=platforms)
+        run = db.execute(
+            select(MonitorRun).where(MonitorRun.id == seeded["run_id"])
+        ).scalar_one()
+        run.analysis_status = "completed"
+        run.completed_at = datetime(2026, 7, 20, 12, 0, 0)
+        run.finished_at = run.completed_at
+        db.commit()
+
+    captured: dict[str, Any] = {}
+
+    def fake_cache_aside(db, *, project, scope, endpoint, params, builder, **kwargs):
+        captured["params"] = params
+        return builder()
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.analytics_cache.cache_aside_get_or_build",
+        fake_cache_aside,
+    )
+    now = datetime(2026, 7, 25, 12, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    start, end = standard_window_bounds("Asia/Shanghai", 7, now=now)
+    with session_factory() as db:
+        dashboard_module.build_dashboard_overview(
+            db,
+            seeded["project_id"],
+            platform_codes=requested,
+            start_at=start,
+            end_at=end,
+        )
+    return captured
+
+
+def test_dashboard_overview_full_platform_set_normalizes_to_unfiltered_cache_params(
+    session_factory, monkeypatch
+):
+    """请求平台集 == anchor run 全量采集集（乱序传入）→ params 归一化为 canonical。"""
+    captured = _capture_cache_aside_params(
+        session_factory,
+        monkeypatch,
+        platforms=("qwen", "deepseek"),
+        requested=["deepseek", "qwen"],
+    )
+    assert captured["params"] == {"shape": "overview_preview_v2"}
+
+
+@pytest.mark.parametrize(
+    "requested",
+    [
+        ["qwen"],  # 子集
+        ["qwen", "deepseek", "baiduai"],  # 超集
+    ],
+)
+def test_dashboard_overview_non_full_platform_set_keeps_filtered_cache_params(
+    session_factory, monkeypatch, requested
+):
+    """子集/超集请求不得归一化：params 保留 platform_codes（保持绕过缓存）。"""
+    captured = _capture_cache_aside_params(
+        session_factory,
+        monkeypatch,
+        platforms=("qwen", "deepseek"),
+        requested=requested,
+    )
+    assert captured["params"]["platform_codes"] == sorted(requested)
+    assert captured["params"] != {"shape": "overview_preview_v2"}
