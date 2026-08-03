@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import threading
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
@@ -333,7 +335,9 @@ class Settings(BaseSettings):
 
     # 排名竞争力得分衰减因子 p：指数排名价值 u(r) = p ** (r - 1)。
     # 合法范围 0.5 < p < 1；默认 0.65。配置来源优先级与其它业务键一致：
-    # Nacos > 进程环境变量 > .env > 默认值。修改后需重启 API/worker/scheduler（无热更新）。
+    # Nacos > 进程环境变量 > .env > 默认值。
+    # 热更新：API 进程中行内 settings 读取随 Nacos 热更新即时生效；
+    # CollectionRuntime / 适配器启动期捕获的旧值需重启才能切换。
     RANK_COMPETITIVENESS_DECAY_FACTOR: Decimal = Field(
         default=Decimal("0.65"),
         gt=Decimal("0.5"),
@@ -895,6 +899,123 @@ class Settings(BaseSettings):
 # 可注入的 Nacos 配置提供者；默认指向真实实现，测试可替换为 stub。
 _nacos_config_provider = fetch_nacos_config
 
+logger = logging.getLogger(__name__)
+
+
+class SettingsProxy:
+    """线程安全的 Settings 快照代理：reload() 原子替换快照。
+
+    属性读取通过 __getattr__ 委托给当前快照；_snapshot 和 current
+    由实例属性/类属性直接解析，不触发 __getattr__ 递归。
+    CPython 下对 _snapshot 的赋值是原子操作，读线程要么看到旧快照
+    要么看到新快照，不会出现撕裂读取。
+    """
+
+    def __init__(self, snapshot: Settings) -> None:
+        self._snapshot = snapshot
+
+    def reload(self, snapshot: Settings) -> None:
+        """原子替换当前快照（线程安全）。"""
+        self._snapshot = snapshot
+
+    @property
+    def current(self) -> Settings:
+        """返回当前快照引用。"""
+        return self._snapshot
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._snapshot, name)
+
+
+# 热更新基础设施：重载锁、已应用 Nacos 值快照、reload 成功回调注册表
+_settings_reload_lock = threading.RLock()
+_last_applied_nacos_values: dict[str, str] = {}
+_settings_reload_hooks: list[Callable[[Settings, Settings], None]] = []
+
+
+def register_settings_reload_hook(
+    hook: Callable[[Settings, Settings], None],
+) -> None:
+    """注册 reload 成功后的回调 ``hook(old_settings, new_settings)``。
+
+    回调中抛出的异常被捕获并记录，不会中断其他 hook 或重载流程。
+    """
+    _settings_reload_hooks.append(hook)
+
+
+def _apply_nacos_values_to_environ(
+    values: dict[str, str],
+) -> dict[str, str | None]:
+    """把 Nacos 下发的值写入 ``os.environ``（跳过 NACOS_* bootstrap 键）。
+
+    返回 ``{key: 原值或 None}`` 的变更清单，供失败回滚。
+    """
+    previous: dict[str, str | None] = {}
+    for key, value in values.items():
+        if key in _NACOS_BOOTSTRAP_KEYS:
+            continue
+        previous[key] = os.environ.get(key)
+        os.environ[key] = value
+    return previous
+
+
+def _rollback_environ(previous: dict[str, str | None]) -> None:
+    """按变更清单回滚 ``os.environ`` 至写入前状态。"""
+    for key, old in previous.items():
+        if old is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = old
+
+
+def handle_nacos_config_change(nacos_values: dict[str, str]) -> bool:
+    """应用 Nacos 下发的新值并原子重载 settings 代理。
+
+    任何失败（空配置 / Settings 校验失败）都保持旧状态不变并返回 ``False``。
+    可在 Nacos SDK 回调线程中安全调用。
+    """
+    if not nacos_values:
+        logger.warning("Nacos config change rejected: empty config")
+        return False
+    with _settings_reload_lock:
+        old_settings = settings.current
+        previous_env: dict[str, str | None] = {}
+        # 1) 删除：上次 Nacos 下发、本次消失的键；仅当 env 当前值仍是上次
+        #    Nacos 值时才删除（避免覆盖人工手动覆盖），使该键回退到
+        #    进程环境变量 > .env > 默认值 的既有优先级。
+        for key, old_value in _last_applied_nacos_values.items():
+            if key in _NACOS_BOOTSTRAP_KEYS:
+                continue
+            if key not in nacos_values and os.environ.get(key) == old_value:
+                previous_env[key] = os.environ.pop(key)
+        # 2) 新增 / 修改（跳过 bootstrap 键）
+        for key, value in nacos_values.items():
+            if key in _NACOS_BOOTSTRAP_KEYS:
+                continue
+            previous_env[key] = os.environ.get(key)
+            os.environ[key] = value
+        try:
+            new_settings = Settings()
+        except Exception as exc:  # noqa: BLE001
+            _rollback_environ(previous_env)
+            logger.warning(
+                "Nacos config change rejected (invalid settings): %s",
+                type(exc).__name__,
+            )
+            return False
+        # 成功后才清缓存 —— 失败时 get_settings() 仍返回旧快照
+        get_settings.cache_clear()
+        _last_applied_nacos_values.clear()
+        _last_applied_nacos_values.update(nacos_values)
+        settings.reload(new_settings)
+        for hook in _settings_reload_hooks:
+            try:
+                hook(old_settings, new_settings)
+            except Exception:  # noqa: BLE001
+                logger.exception("settings reload hook failed")
+        logger.info("Nacos config change applied (%d keys)", len(nacos_values))
+        return True
+
 
 # 单例获取应用配置（带 LRU 缓存）
 @lru_cache
@@ -904,16 +1025,13 @@ def get_settings() -> Settings:
     # 失败时 fetch_nacos_config 抛错 → 应用拒绝启动（fail-fast）。
     nacos_values = _nacos_config_provider()
     if nacos_values:
-        for key, value in nacos_values.items():
-            # 拒绝 Nacos 下发覆盖 bootstrap 连接参数（NACOS_*），避免污染后续 /ready
-            # 探测目标与 settings.NACOS_*；bootstrap 只能由 .env / 进程环境变量提供。
-            if key in _NACOS_BOOTSTRAP_KEYS:
-                continue
-            os.environ[key] = value
+        _apply_nacos_values_to_environ(nacos_values)
+        _last_applied_nacos_values.clear()
+        _last_applied_nacos_values.update(nacos_values)
     return Settings()
 
 
-settings = get_settings()
+settings = SettingsProxy(get_settings())
 
 from app.core.timezone import configure_process_timezone  # noqa: E402
 

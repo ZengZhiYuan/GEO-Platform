@@ -19,10 +19,10 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 
 from app.api.router import api_router
-from app.core.config import settings
+from app.core.config import handle_nacos_config_change, settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging, new_request_id, request_id_var
-from app.core.nacos_config import NacosReadinessProbe
+from app.core.nacos_config import NacosConfigWatcher, NacosReadinessProbe
 from app.core.readiness import check_nacos_ready, check_platform_runtime_diagnostics, check_readiness
 from app.core.response import success
 from app.core.security import bind_request, reset_request_binding
@@ -49,9 +49,20 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         initialize_id_generator(SessionLocal)
     except Exception:
         logger.exception("id generator initialization failed")
+
+    # Nacos 热更新 watcher：启动失败只降级（无热更新），不阻断服务。
+    # 启动期 get_settings() 已 fail-fast 校验过 Nacos 连通性，此处是最佳努力。
+    nacos_watcher = NacosConfigWatcher(on_change=handle_nacos_config_change)
+    try:
+        nacos_watcher.start()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Nacos config watcher failed to start: %s", type(exc).__name__
+        )
     try:
         yield
     finally:
+        nacos_watcher.stop()
         shutdown_id_generator()
 
 
