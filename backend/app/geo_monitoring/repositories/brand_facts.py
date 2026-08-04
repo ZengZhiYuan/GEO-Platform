@@ -112,11 +112,16 @@ def _ensure_identity_aliases(
     aliases: list[BrandAlias],
     normalization_version: int,
 ) -> None:
+    # 唯一约束 uq_geo_brand_identity_alias_project_version_key 是项目级
+    # (project_id, normalization_version, normalized_alias_key) 的，去重必须
+    # 按项目查；只查本 identity 会让跨品牌别名归一化撞键（如竞品别名 ==
+    # 目标本名）时第二个品牌插入触发 UniqueViolation，导致整次冻结回滚。
     existing_keys = {
         row.normalized_alias_key
         for row in db.execute(
             select(BrandIdentityAlias).where(
-                BrandIdentityAlias.brand_identity_id == identity.id
+                BrandIdentityAlias.project_id == project_id,
+                BrandIdentityAlias.normalization_version == normalization_version,
             )
         )
         .scalars()
@@ -200,6 +205,27 @@ def freeze_run_brand_scope(db: Session, run: MonitorRun) -> list[RunBrandScope]:
         return rows
 
     scope_ids = next_segment_ids(len(scoped))
+    # 第一遍：全部品牌先写 canonical 本名别名。项目级唯一键下，品牌本名
+    # 必须优先于其他品牌的配置别名占位——否则本名会被竞品的同名配置别名
+    # 抢先占用，导致该品牌自己的名字匹配失效。
+    for _, brand in zip(scope_ids, scoped, strict=True):
+        identity = _get_or_create_identity(
+            db,
+            project_id=run.project_id,
+            brand=brand,
+            normalization_version=normalization_version,
+        )
+        _ensure_identity_aliases(
+            db,
+            project_id=run.project_id,
+            identity=identity,
+            brand=brand,
+            aliases=[],
+            normalization_version=normalization_version,
+        )
+    # autoflush=False 的调用方下，第二遍的项目级查重必须看到本名占位
+    db.flush()
+    # 第二遍：配置别名（撞 canonical / 其他品牌已占键则跳过）+ scope 行
     for fact_id, brand in zip(scope_ids, scoped, strict=True):
         identity = _get_or_create_identity(
             db,
@@ -263,18 +289,30 @@ def get_or_create_provider_only_identity(
     )
     db.add(identity)
     db.flush()
-    # 标准名别名，便于后续映射
-    db.add(
-        BrandIdentityAlias(
-            id=next_segment_id(),
-            project_id=project_id,
-            brand_identity_id=identity.id,
-            raw_name=display_name,
-            normalized_alias_key=canonical_key,
-            alias_source="provider",
-            normalization_version=normalization_version,
-        )
+    # 标准名别名，便于后续映射；项目级唯一键下该键可能已被配置 identity
+    # 占用（如 provider 名 == 其他品牌别名），已占则跳过，不触发冲突。
+    key_taken = (
+        db.execute(
+            select(BrandIdentityAlias.id).where(
+                BrandIdentityAlias.project_id == project_id,
+                BrandIdentityAlias.normalization_version == normalization_version,
+                BrandIdentityAlias.normalized_alias_key == canonical_key,
+            )
+        ).scalar_one_or_none()
+        is not None
     )
+    if not key_taken:
+        db.add(
+            BrandIdentityAlias(
+                id=next_segment_id(),
+                project_id=project_id,
+                brand_identity_id=identity.id,
+                raw_name=display_name,
+                normalized_alias_key=canonical_key,
+                alias_source="provider",
+                normalization_version=normalization_version,
+            )
+        )
     db.flush()
     return identity
 

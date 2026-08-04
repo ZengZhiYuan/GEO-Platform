@@ -23,6 +23,7 @@ from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
     CURRENT_NORMALIZATION_VERSION,
     BrandIdentity,
+    BrandIdentityAlias,
     Observation,
     ObservationAnalysisState,
     ObservationBrand,
@@ -374,6 +375,99 @@ def test_provider_only_identity_created_when_unconfigured(facts):
     matched = next(r for r in rows if r.run_brand_scope_id == scope.id)
     assert matched.rank_no == 4
     assert matched.is_mentioned is True
+
+
+def test_freeze_dedupes_cross_brand_alias_key_collision(facts):
+    """P0：项目内两个品牌别名归一化撞键（竞品别名 == 目标本名）时，
+    freeze 不得触发项目级唯一约束冲突；撞键别名只保留一份且本名优先。"""
+    db = facts.db
+    project = MonitorProject(project_name="别名撞键", status="active")
+    db.add(project)
+    db.flush()
+    target = Brand(
+        project_id=project.id,
+        brand_name="方特",
+        brand_type="target",
+        status="active",
+    )
+    competitor = Brand(
+        project_id=project.id,
+        brand_name="竞品文旅",
+        brand_type="competitor",
+        status="active",
+    )
+    db.add_all([target, competitor])
+    db.flush()
+    db.add(
+        BrandAlias(
+            brand_id=competitor.id,
+            alias_name="方特",
+            match_mode="contains",
+            enabled=True,
+        )
+    )
+    db.flush()
+    run = MonitorRun(
+        run_no="RUN-ALIAS-COLLIDE",
+        project_id=project.id,
+        prompt_set_id=facts.prompt.prompt_set_id,
+        prompt_set_version="v1",
+        platform_codes=["norm_base"],
+        total_tasks=1,
+        expected_query_count=1,
+        status="analyzing",
+        collection_status="completed",
+        collection_source="official",
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=1,
+        fact_integrity_status="pending",
+    )
+    db.add(run)
+    db.flush()
+
+    scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+    db.flush()
+
+    assert len(scopes) == 2
+    alias_keys = {
+        (row.normalized_alias_key, row.alias_source, row.raw_name)
+        for row in db.execute(
+            select(BrandIdentityAlias).where(
+                BrandIdentityAlias.project_id == project.id
+            )
+        ).scalars()
+    }
+    # 撞键别名只有一份：品牌本名（canonical）优先占位，竞品同名配置别名被跳过
+    assert alias_keys == {
+        ("方特", "canonical", "方特"),
+        ("竞品文旅", "canonical", "竞品文旅"),
+    }
+
+
+def test_provider_only_identity_skips_taken_alias_key(facts):
+    """P0：provider-only 品牌名与既有配置别名归一化撞键（夹具中目标品牌
+    「杭州宋城」已冻结别名「宋城千古情」）时，不得触发项目级唯一约束冲突；
+    撞键别名跳过，键保持归属配置 identity。"""
+    db = facts.db
+    scope = brand_facts_repo.ensure_provider_only_run_brand_scope(
+        db,
+        facts.run,
+        display_name="宋城千古情",
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+    )
+    db.flush()
+    target_identity_id = facts.scopes_by_brand_id[facts.target.id].brand_identity_id
+    assert scope.brand_identity_id != target_identity_id
+    alias_rows = db.execute(
+        select(BrandIdentityAlias).where(
+            BrandIdentityAlias.project_id == facts.project.id,
+            BrandIdentityAlias.normalized_alias_key == "宋城千古情",
+        )
+    ).scalars().all()
+    # 键只有一份，且仍归属配置 identity（目标品牌）
+    assert len(alias_rows) == 1
+    assert alias_rows[0].brand_identity_id == target_identity_id
 
 
 def test_unmentioned_configured_brands_get_zero_facts(facts):
