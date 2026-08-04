@@ -175,14 +175,18 @@ def check_run(db, run_id: int) -> dict:
     else:
         lines.append(f"contains_brand: 与 request_json 快照一致 {len(old_by_key)}/{len(old_by_key)}")
 
-    # 5. 引用编号连续 + 规范化字段
-    bad_seq = []
+    # 5. 引用编号唯一且 >= 1 + 规范化字段
+    #    （旧数据直映射，citation_no 可能从 0 起或跳号——允许断号，仅查唯一性）
+    bad_nos = []
+    gap_nos = 0
     for obs_id in obs_ids:
         nos = sorted(c.citation_no for c in obs_citations if c.observation_id == obs_id)
-        if nos != list(range(1, len(nos) + 1)):
-            bad_seq.append(obs_id)
-    if bad_seq:
-        issue(f"引用编号不连续（{len(bad_seq)} 个观测）")
+        if len(set(nos)) != len(nos) or any(n < 1 for n in nos):
+            bad_nos.append(obs_id)
+        elif nos and nos != list(range(nos[0], nos[0] + len(nos))):
+            gap_nos += 1
+    if bad_nos:
+        issue(f"引用编号非法（重复或 <1，{len(bad_nos)} 个观测）")
     missing_norm = [
         c.id for c in obs_citations
         if not (c.normalized_url and c.normalized_domain and c.source_type)
@@ -193,7 +197,8 @@ def check_run(db, run_id: int) -> dict:
     if no_classifier:
         issue(f"引用缺 classifier_version（{len(no_classifier)} 条）")
     lines.append(
-        f"引用: 编号连续 ✓; 规范化/分类器 "
+        f"引用: 编号唯一/≥1 ✓" + (f"（{gap_nos} 个观测有断号，直映射允许）" if gap_nos else "") +
+        f"; 规范化/分类器 "
         f"{len(obs_citations) - len(missing_norm) - len(no_classifier)}/{len(obs_citations)}"
     )
 
@@ -206,8 +211,9 @@ def check_run(db, run_id: int) -> dict:
     if missing_coverage:
         issue(f"品牌覆盖不全（{len(missing_coverage)} 个 success 观测）")
     lines.append(
-        f"品牌覆盖: 配置 scope {len(configured_scope_ids)}; "
-        f"success 观测 {len(success_obs) - len(missing_coverage)}/{len(success_obs)} 全覆盖"
+        f"scope: 冻结 {len(scopes)} 行（配置 {len(configured_scope_ids)}）; "
+        f"品牌覆盖 success 观测 "
+        f"{len(success_obs) - len(missing_coverage)}/{len(success_obs)} 全覆盖"
     )
     failed_obs_ids = {o.id for o in failed_obs}
     failed_brand_rows = [b for b in obs_brands if b.observation_id in failed_obs_ids]
@@ -244,6 +250,26 @@ def check_run(db, run_id: int) -> dict:
         f"analysis_state: brand+citation success "
         f"{len(success_obs) - len(bad_state)}/{len(success_obs)}"
     )
+    # 状态明细（含失败原因），去重后逐条打印，便于定位品牌分支异常
+    seen_states: set[tuple] = set()
+    for st in sorted(states, key=lambda s: (s.observation_id, s.analyzer_code)):
+        detail = (
+            st.analyzer_code, st.status, st.error_code,
+            (st.error_message or "")[:200],
+        )
+        if detail in seen_states:
+            continue
+        seen_states.add(detail)
+        if st.status == "success":
+            lines.append(
+                f"  状态明细: {st.analyzer_code}={st.status} "
+                f"v{st.analysis_version}（{st.observation_id} 起）"
+            )
+        else:
+            issue(
+                f"分析器失败 {st.analyzer_code}: {st.status} "
+                f"{st.error_code} {st.error_message or ''}".strip()
+            )
 
     # 8. run 版本 stamp + 门禁
     stamp_issues = []
@@ -326,6 +352,17 @@ def check_orphans(db, project_ids: tuple[int, ...]) -> list[str]:
     ) or 0
     if alias_orphan:
         issues.append(f"BrandIdentityAlias 存在 {alias_orphan} 条孤儿行")
+    alias_project_mismatch = db.scalar(
+        select(func.count())
+        .select_from(BrandIdentityAlias)
+        .join(BrandIdentity, BrandIdentity.id == BrandIdentityAlias.brand_identity_id)
+        .where(BrandIdentityAlias.project_id != BrandIdentity.project_id)
+    ) or 0
+    if alias_project_mismatch:
+        issues.append(
+            f"BrandIdentityAlias 存在 {alias_project_mismatch} 条 "
+            "project_id 与所属 identity 不一致"
+        )
     return issues
 
 
@@ -370,6 +407,24 @@ def check_project_identities(db, project_ids: tuple[int, ...]) -> list[str]:
             )
             if alias_count < 1:
                 issues.append(f"项目 {project_id}: identity {identity.id} 无别名")
+            # 本名 canonical 别名必须存在且与 display_name 一致——若本名键被
+            # 其他品牌的配置别名抢先占用，identity 会失去 canonical 别名，
+            # 该品牌本名匹配将失效（修复轮前跨品牌别名撞键 bug 的残留信号）
+            canonical_rows = db.execute(
+                select(BrandIdentityAlias).where(
+                    BrandIdentityAlias.brand_identity_id == identity.id,
+                    BrandIdentityAlias.alias_source == "canonical",
+                )
+            ).scalars().all()
+            if not canonical_rows:
+                issues.append(
+                    f"项目 {project_id}: identity {identity.id} 无 canonical 本名别名"
+                )
+            elif any(row.raw_name != identity.display_name for row in canonical_rows):
+                issues.append(
+                    f"项目 {project_id}: identity {identity.id} "
+                    "canonical 别名与本名 display_name 不一致"
+                )
     return issues
 
 
