@@ -6304,3 +6304,86 @@ def test_project_trends_observation_without_brand_returns_all_configured_brands(
     for item in body["data"]["items"]:
         assert item["brand_name"]
         assert "platform_scope" not in item
+
+
+def test_project_trends_comprehensive_rank_no_valid_answer_no_crash(
+    client, session_factory
+):
+    """valid_answer_count=0（无有效回答）时 comprehensive_rank 趋势不得 500。
+
+    回归：build_comprehensive_ranking 在无有效回答时不发放名次（comprehensive_rank=None，
+    但配置品牌补零行仍返回），趋势读取曾对 None 执行 int() 抛 TypeError → HTTP 500。
+    """
+    init_segment_ids(session_factory)
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        project = MonitorProject(
+            project_name="综合排名空回答回归",
+            status="active",
+            official_domain="example.com",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id, brand_name="目标品牌", brand_type="target", status="active"
+        )
+        db.add(target)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="空回答集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id, prompt_code="a1", prompt_text="哪个品牌更好？"
+        )
+        db.add(prompt)
+        db.flush()
+        db.add(
+            AIPlatform(
+                platform_code="qwen",
+                platform_name="通义",
+                adapter_type="openai_compatible",
+                enabled=True,
+            )
+        )
+        db.flush()
+        run = MonitorRun(
+            run_no="RUN-COMPR-NO-ANSWER",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            brand_scope_version="bs-v1",
+            collection_source="official",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=0,
+            valid_answer_count=0,
+            completed_at=datetime(2026, 7, 1, 12, 0, 0),
+            finished_at=datetime(2026, 7, 1, 12, 0, 0),
+        )
+        db.add(run)
+        db.flush()
+        # 冻结配置品牌 scope（无任何 Observation，organic_count=0）
+        brand_facts_repo.freeze_run_brand_scope(db, run)
+        db.commit()
+        project_id = project.id
+
+    resp = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/trends",
+        params={"metric_code": "comprehensive_rank"},
+    )
+    body = resp.json()
+    assert resp.status_code == 200
+    assert body["code"] == 0
+    # 无有效回答：不输出排名趋势点（不回退整体名次），而非 500
+    assert body["data"]["items"] == []

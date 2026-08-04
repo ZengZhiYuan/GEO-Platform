@@ -860,6 +860,9 @@ def _trend_items_comprehensive(
                 row_brand_id = getattr(row, "brand_id", None) or getattr(
                     row, "configured_brand_id", None
                 )
+                # 无有效回答的时间窗不发放名次（comprehensive_rank=None），跳过不输出趋势点。
+                if row.comprehensive_rank is None:
+                    continue
                 rank_value = int(row.comprehensive_rank)
                 brand_name = None
                 for _key, (mapped_id, mapped_name) in brand_map.items():
