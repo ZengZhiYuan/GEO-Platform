@@ -752,17 +752,23 @@ def backfill_run(
     }
     citations_by_task: dict[int, list[AnswerCitation]] = {}
     if answers:
+        # 必须按 answer_id 关联本 Run 自己的 answer（不能拿 task_id 过滤：
+        # 旧库不同表自增序列独立，其他 Run 的 answer.id 可能恰等于本 Run 的
+        # task.id，按 task_id 过滤会串入外部引用或漏写全部引用——测试环境
+        # 实跑复现，见 ledger 修复记录）
+        answer_by_id = {a.id: a for a in answers.values()}
         citation_rows = (
             db.execute(
                 select(AnswerCitation).where(
-                    AnswerCitation.answer_id.in_(list(answers))
+                    AnswerCitation.answer_id.in_(list(answer_by_id))
                 )
             )
             .scalars()
             .all()
         )
         for row in citation_rows:
-            citations_by_task.setdefault(answers[row.answer_id].task_id, []).append(row)
+            answer = answer_by_id[row.answer_id]
+            citations_by_task.setdefault(answer.task_id, []).append(row)
 
     ids = next_segment_ids(len(tasks))
     observations = [
@@ -1340,7 +1346,8 @@ Expected: 无输出、退出码 0
 - [ ] **Step 3: 全量回归**
 
 Run: `backend/.venv/Scripts/python.exe -m pytest -q backend/tests/geo_monitoring/test_observation_fact_backfill.py`
-Expected: 全部通过（Task 1–3 用例，现 19 个）
+Expected: 全部通过（Task 1–3 用例，现 20 个；含测试环境实跑后新增的引用按
+answer_id 关联用例）
 Run: `backend/.venv/Scripts/python.exe -m pytest -q backend/tests/geo_monitoring`
 Expected: 无回归（既有 geo_monitoring 套件全绿）
 
