@@ -31,8 +31,10 @@
 
 ## 2. 范围
 
-**入选 Run：** `is_deleted=false AND status IN ('completed','partial_success')
-AND analysis_status IN ('completed','partial_success')`，且该 Run 尚无
+**入选 Run：** 未指定 `--run-ids` 时：`is_deleted=false AND status IN
+('completed','partial_success') AND analysis_status IN ('completed','partial_success')`；
+指定 `--run-ids` 时以显式清单为准（不再要求状态终态，用户指定为权威），仍与
+`project_ids` 取交集、排除 `is_deleted`。两种情况均要求该 Run 尚无
 observation 事实（已回填的跳过；`--rebuild` 时重建）。
 
 **覆盖表（写入）：**
@@ -106,8 +108,12 @@ observation 事实（已回填的跳过；`--rebuild` 时重建）。
 9. 输出该 Run 对账报告
 ```
 
-**失败语义：** 任一步失败，该 Run 所在事务整体回滚（不含独立提交的
-analysis_state 失败态，沿用管线既有语义），计入"失败"列表，可单独重跑。
+**失败语义（对齐实际管线提交行为）：** `publish_run_after_integrity_check`
+内部 commit 即为该 Run 的提交点——其前发生的异常整体回滚；analysis_state
+失败态由管线以独立短事务提交（`_commit_analysis_state_independently`），外层
+回滚不影响（沿用管线既有语义）。publish 之后对账未通过的 Run 计入"失败"列表
+（`reconcile_failed` / `existing_facts_failed_reconcile` 消息），修复根因后
+以 `--rebuild --run-ids <id>` 重建。
 
 ## 6. 幂等与安全
 
@@ -117,6 +123,11 @@ analysis_state 失败态，沿用管线既有语义），计入"失败"列表，
   预计 ID 数、对账预期，供生产执行前人工审阅。
 - **生产前备份数据库**（AGENTS.md 要求），脚本只 INSERT 新表 + 更新 run 版本字段，
   不碰旧表。
+- **部分成功 Run 的对账边界：** 若某 Run `task_count < expected_query_count`
+  （计划了未派发的 task），该 Run 将按设计触发门禁
+  `EXPECTED_OBSERVATION_COUNT_MISMATCH` 进入 failed——需人工确认后（显式授权）
+  修正 `geo_monitor_run.expected_query_count` 或调整入选范围后 `--rebuild` 重跑；
+  dry-run 已打印 `tasks` 与 `expected_query_count` 两数供预判。
 - **ID：** `next_segment_ids` 从生产环境 `ID_SEGMENT_NAMESPACE` 号段分配，
   12 位严格十进制，与 staging 导入的互迁命名空间契约一致；与旧表自增 ID 无冲突。
 
@@ -141,11 +152,17 @@ analysis_state 失败态，沿用管线既有语义），计入"失败"列表，
 
 - 位置：`backend/scripts/backfill_observation_facts.py`
 - 参数：`--project-ids 196,198,199,200`、`--dry-run`、`--rebuild`、
-  `--run-ids 123,456`（指定单个或多个 Run 重跑，可与 `--rebuild` 组合）
+  `--run-ids`（Run 清单，可与 `--rebuild` 组合；平铺 `123,456` 或按项目分组
+  `196:1,2;198:3,4`——分组仅用于组织与审计，最终以 run_id 集合与
+  project_ids 取交集；指定后仅处理这些 Run，不再要求状态终态）
 - 启动模式复用 `backfill_provider_brand_rankings.py` 惯例：
   `sys.path` 引导 + `app.core.database.SessionLocal` + argparse
+- dry-run 报告含每 Run `action`（backfill/skip/rebuild）、`contains_brand_missing`
+  （request_json 无法通过严格快照读取的 task 数，实跑将失败）与 `task_mismatch`
+  （task 数 != expected_query_count，将触发门禁失败）字段，供生产执行前人工审阅。
 - 最终报告：成功 / 跳过 / 失败 计数 + 每 Run 对账明细；失败 Run 清单与原因，
-  可用 `--run-ids` 单独重跑
+  可用 `--rebuild --run-ids <id>` 单独重跑；跳过前先对账，已存在但对账不通过的
+  Run 报 `existing_facts_failed_reconcile`，不会产生假"全部通过"。
 
 ## 9. 测试
 

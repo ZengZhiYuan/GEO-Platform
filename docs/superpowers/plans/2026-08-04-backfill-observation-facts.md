@@ -14,7 +14,7 @@
 
 - 所有 pytest / python 命令使用 `backend/.venv` 显式可执行文件：`backend/.venv/Scripts/python.exe`（bash 下写 `backend/.venv/Scripts/python.exe`）。
 - 文本与命令输出 UTF-8；Python 文件写 `encoding="utf-8"`（源代码默认即可，不得写回乱码）。
-- 只读旧表：脚本绝不 INSERT/UPDATE/DELETE 旧表；失败 Run 事务回滚。
+- 只读旧表：脚本绝不 INSERT/UPDATE/DELETE 旧表。失败 Run 语义对齐已批准 spec §5/§6：`publish_run_after_integrity_check` 内部 commit（fact_integrity.py:308）即为该 Run 的提交点——其前发生的异常整体回滚；analysis_state 失败态沿用管线既有语义独立提交（spec §5 已认可）；publish 之后对账未通过的 Run 计入 failed 列表（不进入 succeeded），修复根因后用 `--rebuild --run-ids <id>` 重建。
 - 新事实 ID 一律来自 `app.core.id_generator_runtime.next_segment_ids`（环境 namespace 12 位），禁止自增/手写 ID。
 - 复用既有函数（`normalize_run_observation_facts`、`publish_run_after_integrity_check`、`freeze_run_brand_scope`、`read_contains_brand_snapshot`），不新建平行实现。
 - 测试环境默认 SQLite + Stub broker + 不连接真实平台；测试用 `ID_SEGMENT_NAMESPACE=12`（conftest 已设）。
@@ -41,7 +41,7 @@ class BackfillOptions:
     project_ids: tuple[int, ...]
     dry_run: bool = False
     rebuild: bool = False
-    run_ids: tuple[int, ...] = ()
+    run_ids: tuple[int, ...] = ()  # 显式 Run 清单（权威：给出后不限终态，仍与 project_ids 取交集）
 
 @dataclass(frozen=True)
 class RunReconciliation:
@@ -59,7 +59,7 @@ class RunReconciliation:
 @dataclass(frozen=True)
 class BackfillReport:
     dry_run: bool
-    planned: dict[int, dict]                      # dry-run 计划：run_id -> {tasks, answers, citations, action}
+    planned: dict[int, dict]                      # dry-run 计划：run_id -> {tasks, answers, citations, existing, contains_brand_missing, task_mismatch, action}
     succeeded: list[int]
     skipped: list[int]
     failed: dict[int, str]
@@ -79,7 +79,7 @@ def build_citation_from_old(
 
 def list_eligible_runs(db: Session, options: BackfillOptions) -> list[MonitorRun]
 def plan_run(db: Session, run: MonitorRun) -> dict
-def backfill_run(db: Session, run: MonitorRun, options: BackfillOptions) -> RunReconciliation
+def backfill_run(db: Session, run: MonitorRun) -> RunReconciliation
 def reconcile_run(db: Session, run_id: int) -> RunReconciliation
 def backfill_projects(db: Session, options: BackfillOptions) -> BackfillReport
 ```
@@ -316,7 +316,7 @@ def build_citation_from_old(
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `backend/.venv/Scripts/python.exe -m pytest -q backend/tests/geo_monitoring/test_observation_fact_backfill.py -v`
-Expected: 9 passed
+Expected: 10 passed（6 个参数化状态映射 + 4 个构造用例）
 
 - [ ] **Step 5: Commit**
 
@@ -336,7 +336,7 @@ Co-Authored-By: Claude <noreply@anthropic.com>"
 
 **Interfaces:**
 - Consumes: Task 1 纯函数；`app.core.id_generator_runtime.next_segment_ids`；`app.geo_monitoring.services.fact_normalization.normalize_run_observation_facts`；`app.geo_monitoring.services.fact_integrity.publish_run_after_integrity_check`；`app.geo_monitoring.repositories.observations.replace_citation_facts`；`tests.geo_monitoring.observation_factories.ensure_fact_tables / init_segment_ids`
-- Produces: `backfill_run(db, run, options) -> RunReconciliation`、`reconcile_run(db, run_id) -> RunReconciliation`
+- Produces: `backfill_run(db, run) -> RunReconciliation`、`reconcile_run(db, run_id) -> RunReconciliation`
 
 - [ ] **Step 1: 写失败测试**（在 Task 1 的 import 块上追加；夹具与用例追加到文件末尾）：
 
@@ -464,7 +464,7 @@ def old_run_graph(db):
 def test_backfill_run_writes_facts_and_passes_gate(db, seg_ids, old_run_graph):
     run_id = old_run_graph["run_id"]
     run = db.get(MonitorRun, run_id)
-    rec = backfill_run(db, run, BackfillOptions(project_ids=(196,)))
+    rec = backfill_run(db, run)
 
     observations = list(
         db.execute(
@@ -480,6 +480,19 @@ def test_backfill_run_writes_facts_and_passes_gate(db, seg_ids, old_run_graph):
     assert failed_obs.is_valid is False
     assert failed_obs.invalid_reason == "collection_failed"
     assert failed_obs.contains_brand is False
+    # 失败 observation 无品牌/引用事实（管线只处理 status=="success"）
+    failed_brand_count = db.scalar(
+        select(func.count()).select_from(ObservationBrand).where(
+            ObservationBrand.observation_id == failed_obs.id
+        )
+    ) or 0
+    failed_citation_count = db.scalar(
+        select(func.count()).select_from(ObservationCitation).where(
+            ObservationCitation.observation_id == failed_obs.id
+        )
+    ) or 0
+    assert failed_brand_count == 0
+    assert failed_citation_count == 0
 
     brand_rows = list(
         db.execute(
@@ -620,19 +633,24 @@ class RunReconciliation:
 
 
 def list_eligible_runs(db: Session, options: BackfillOptions) -> list[MonitorRun]:
-    """已完成且分析终态、未删除的历史 Run（按 id 升序）。"""
+    """入选 Run（按 id 升序）：指定 run_ids 时以显式清单为准（不再要求终态，
+    用户指定为权威），仍与 project_ids 取交集、排除 is_deleted；
+    未指定时取已完成且分析终态、未删除的历史 Run。"""
     stmt = (
         select(MonitorRun)
         .where(
             MonitorRun.project_id.in_(options.project_ids),
             MonitorRun.is_deleted.is_(False),
-            MonitorRun.status.in_(("completed", "partial_success")),
-            MonitorRun.analysis_status.in_(("completed", "partial_success")),
         )
         .order_by(MonitorRun.id)
     )
     if options.run_ids:
         stmt = stmt.where(MonitorRun.id.in_(options.run_ids))
+    else:
+        stmt = stmt.where(
+            MonitorRun.status.in_(("completed", "partial_success")),
+            MonitorRun.analysis_status.in_(("completed", "partial_success")),
+        )
     return list(db.execute(stmt).scalars().all())
 
 
@@ -706,7 +724,7 @@ def reconcile_run(db: Session, run_id: int) -> RunReconciliation:
 
 
 def backfill_run(
-    db: Session, run: MonitorRun, options: BackfillOptions,
+    db: Session, run: MonitorRun,
 ) -> RunReconciliation:
     """单 Run 回填：建 Observation/引用 → 重算 → 门禁发布 → 对账。"""
     # stamp 版本字段（normalize 只处理 fact_schema_version=1 的 Run；
@@ -785,7 +803,7 @@ def backfill_run(
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `backend/.venv/Scripts/python.exe -m pytest -q backend/tests/geo_monitoring/test_observation_fact_backfill.py -v`
-Expected: 通过（含 Task 1 的 9 个用例）
+Expected: 通过（含 Task 1 的 13 个用例）
 
 - [ ] **Step 5: Commit**
 
@@ -807,7 +825,7 @@ Co-Authored-By: Claude <noreply@anthropic.com>"
 - Consumes: Task 2 的 `backfill_run` / `reconcile_run` / `list_eligible_runs` / `BackfillOptions`
 - Produces: `plan_run(db, run) -> dict`、`backfill_projects(db, options) -> BackfillReport`
 
-- [ ] **Step 1: 写失败测试**（追加）：
+- [ ] **Step 1: 写失败测试**（追加；同时把文件顶部 import 块的 `from sqlalchemy import func, select` 改为 `from sqlalchemy import delete, func, select`）：
 
 ```python
 def test_backfill_projects_skip_and_rebuild(db, seg_ids, old_run_graph):
@@ -834,15 +852,15 @@ def test_backfill_projects_skip_and_rebuild(db, seg_ids, old_run_graph):
     assert rec3.passed is True
     assert rec3.observation_count == 2
     assert rec3.new_citation_count == 1
-    # 无残留孤儿子事实
-    from sqlalchemy import delete
-    orphan = db.scalar(
-        select(func.count())
-        .select_from(ObservationBrand)
-        .outerjoin(Observation, Observation.id == ObservationBrand.observation_id)
-        .where(Observation.id.is_(None))
-    )
-    assert orphan == 0
+    # 无残留孤儿子事实（三个子表）
+    for model in (ObservationBrand, ObservationCitation, ObservationAnalysisState):
+        orphan = db.scalar(
+            select(func.count())
+            .select_from(model)
+            .outerjoin(Observation, Observation.id == model.observation_id)
+            .where(Observation.id.is_(None))
+        )
+        assert orphan == 0
 
 
 def test_dry_run_writes_nothing(db, seg_ids, old_run_graph):
@@ -882,6 +900,31 @@ def test_backfill_run_failure_rolls_back(db, seg_ids, old_run_graph):
     ) == 0
     run = db.get(MonitorRun, run_id)
     assert run.fact_schema_version is None
+
+
+def test_reconcile_failure_routed_to_failed(db, seg_ids, old_run_graph):
+    """对账不通过（成功 task 无 answer）→ 该 Run 计入 failed，不进 succeeded。"""
+    project_id = old_run_graph["project_id"]
+    run_id = old_run_graph["run_id"]
+    # 删除成功回答 → success_observation_count(1) != answer_count(0)
+    db.execute(delete(Answer))
+    db.commit()
+    report = backfill_projects(db, BackfillOptions(project_ids=(project_id,)))
+    assert run_id in report.failed
+    assert "reconcile_failed" in report.failed[run_id]
+    assert report.succeeded == []
+    assert report.passed() is False
+    # publish 在管线内已提交：事实保留（该 Run 提交点语义），仅对账失败
+    assert db.scalar(select(func.count()).select_from(Observation)) == 2
+    run = db.get(MonitorRun, run_id)
+    assert run.fact_integrity_status == "passed"
+    # 再次执行不带 --rebuild：不得假绿——对账未过 → failed（existing_facts_failed_reconcile）
+    report2 = backfill_projects(db, BackfillOptions(project_ids=(project_id,)))
+    assert run_id in report2.failed
+    assert "existing_facts_failed_reconcile" in report2.failed[run_id]
+    assert run_id not in report2.skipped
+    assert report2.succeeded == []
+    assert report2.passed() is False
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -907,8 +950,30 @@ class BackfillReport:
         )
 
 
+def _count_missing_contains_brand(db: Session, run_id: int) -> int:
+    """统计 request_json 无法通过严格 contains_brand 快照读取的 task 数。"""
+    rows = (
+        db.execute(
+            select(QueryTask.request_json).where(
+                QueryTask.run_id == run_id, QueryTask.is_deleted.is_(False)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    missing = 0
+    for request_json in rows:
+        if not isinstance(request_json, dict):
+            missing += 1
+            continue
+        value = request_json.get("contains_brand")
+        if type(value) is not bool:
+            missing += 1
+    return missing
+
+
 def plan_run(db: Session, run: MonitorRun) -> dict:
-    """dry-run：只读统计该 Run 的计划行数与 ID 用量，不写库。"""
+    """dry-run：只读统计该 Run 的计划行数、ID 用量与执行期风险，不写库。"""
     task_count = _count(
         db,
         select(func.count())
@@ -930,6 +995,12 @@ def plan_run(db: Session, run: MonitorRun) -> dict:
         .join(QueryTask, QueryTask.id == Answer.task_id)
         .where(QueryTask.run_id == run.id, QueryTask.is_deleted.is_(False)),
     )
+    existing = _count(
+        db,
+        select(func.count())
+        .select_from(Observation)
+        .where(Observation.run_id == run.id),
+    )
     return {
         "run_id": run.id,
         "project_id": run.project_id,
@@ -939,7 +1010,9 @@ def plan_run(db: Session, run: MonitorRun) -> dict:
         "answers": answer_count,
         "citations": citation_count,
         "expected_query_count": run.expected_query_count,
-        "action": "backfill",
+        "existing": existing,
+        "contains_brand_missing": _count_missing_contains_brand(db, run.id),
+        "task_mismatch": task_count != run.expected_query_count,
     }
 
 
@@ -984,7 +1057,14 @@ def backfill_projects(
     runs = list_eligible_runs(db, options)
     for run in runs:
         if options.dry_run:
-            report.planned[run.id] = plan_run(db, run)
+            planned = plan_run(db, run)
+            if planned["existing"] and not options.rebuild:
+                planned["action"] = "skip"
+            elif planned["existing"]:
+                planned["action"] = "rebuild"
+            else:
+                planned["action"] = "backfill"
+            report.planned[run.id] = planned
             continue
         if not options.rebuild:
             existing = _count(
@@ -994,6 +1074,16 @@ def backfill_projects(
                 .where(Observation.run_id == run.id),
             )
             if existing:
+                rec = reconcile_run(db, run.id)
+                if not rec.passed:
+                    report.failed[run.id] = (
+                        "existing_facts_failed_reconcile: "
+                        f"observation={rec.observation_count}/{rec.task_count} "
+                        f"success_obs={rec.success_observation_count}/{rec.answer_count} "
+                        f"citation={rec.new_citation_count}/{rec.old_citation_count} "
+                        f"integrity={rec.integrity_status}"
+                    )
+                    continue
                 report.skipped.append(run.id)
                 continue
         try:
@@ -1004,9 +1094,20 @@ def backfill_projects(
                 run.fact_integrity_report_json = None
                 run.brand_scope_version = None
                 db.flush()
-            rec = backfill_run(db, run, options)
-            report.succeeded.append(run.id)
+            rec = backfill_run(db, run)
             report.reconciliations[run.id] = rec
+            if not rec.passed:
+                # publish 已在管线内提交（该 Run 提交点，见 Global Constraints）；
+                # 对账未通过按失败处理，修复根因后以 --rebuild --run-ids <id> 重建
+                report.failed[run.id] = (
+                    "reconcile_failed: "
+                    f"observation={rec.observation_count}/{rec.task_count} "
+                    f"success_obs={rec.success_observation_count}/{rec.answer_count} "
+                    f"citation={rec.new_citation_count}/{rec.old_citation_count} "
+                    f"integrity={rec.integrity_status}"
+                )
+                continue
+            report.succeeded.append(run.id)
         except Exception as exc:  # noqa: BLE001 — 运维脚本逐 Run 容错
             db.rollback()
             report.failed[run.id] = f"{type(exc).__name__}: {exc}"
@@ -1089,6 +1190,64 @@ from app.geo_monitoring.services.observation_fact_backfill import (  # noqa: E40
 )
 
 
+def _parse_id_list(raw: str, arg_name: str) -> tuple[int, ...]:
+    """解析逗号分隔的 ID 列表；空或畸形输入报 argparse 错而非 traceback。"""
+    try:
+        ids = tuple(int(part) for part in raw.split(",") if part.strip())
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"{arg_name} 必须是逗号分隔的整数"
+        ) from exc
+    if not ids:
+        raise argparse.ArgumentTypeError(f"{arg_name} 不能为空")
+    return ids
+
+
+def _parse_run_ids(raw: str) -> tuple[int, ...]:
+    """解析 --run-ids：平铺（123,456）或按项目分组（196:1,2;198:3,4）。
+
+    分组形式仅用于组织与可读性（审计）；最终以 run_id 集合与
+    --project-ids 取交集。空或畸形输入报 argparse 错而非 traceback。
+    """
+    parts = [part.strip() for part in raw.split(";") if part.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError("--run-ids 不能为空")
+    run_ids: list[int] = []
+    for part in parts:
+        if ":" in part:
+            project_part, _, ids_part = part.partition(":")
+            try:
+                int(project_part.strip())
+            except ValueError as exc:
+                raise argparse.ArgumentTypeError(
+                    "--run-ids 分组格式须为 项目ID:run1,run2（如 196:1,2）"
+                ) from exc
+            for item in ids_part.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                try:
+                    run_ids.append(int(item))
+                except ValueError as exc:
+                    raise argparse.ArgumentTypeError(
+                        "--run-ids 必须是逗号分隔的整数"
+                    ) from exc
+        else:
+            for item in part.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                try:
+                    run_ids.append(int(item))
+                except ValueError as exc:
+                    raise argparse.ArgumentTypeError(
+                        "--run-ids 必须是逗号分隔的整数"
+                    ) from exc
+    if not run_ids:
+        raise argparse.ArgumentTypeError("--run-ids 不能为空")
+    return tuple(run_ids)
+
+
 def _print_report(report) -> None:
     if report.dry_run:
         print("=== dry-run 计划（不写库）===")
@@ -1096,10 +1255,19 @@ def _print_report(report) -> None:
             print(
                 f"run_id={run_id} project_id={planned['project_id']} "
                 f"status={planned['status']}/{planned['analysis_status']} "
+                f"action={planned['action']} "
                 f"tasks={planned['tasks']} answers={planned['answers']} "
                 f"citations={planned['citations']} "
-                f"expected_query_count={planned['expected_query_count']}"
+                f"expected_query_count={planned['expected_query_count']} "
+                f"contains_brand_missing={planned['contains_brand_missing']} "
+                f"task_mismatch={planned['task_mismatch']}"
             )
+        risky = [
+            run_id for run_id, planned in sorted(report.planned.items())
+            if planned["contains_brand_missing"] or planned["task_mismatch"]
+        ]
+        if risky:
+            print(f"⚠️ 风险 Run（实跑会失败或需人工审阅，见 --rebuild/补救说明）：{risky}")
         print(f"计划 Run 数：{len(report.planned)}")
         return
     print("=== 回填结果 ===")
@@ -1123,6 +1291,7 @@ def main() -> int:
     parser.add_argument(
         "--project-ids",
         required=True,
+        type=lambda raw: _parse_id_list(raw, "--project-ids"),
         help="逗号分隔的项目 ID，例如 196,198,199,200",
     )
     parser.add_argument(
@@ -1132,14 +1301,15 @@ def main() -> int:
         "--rebuild", action="store_true", help="重建已有事实（先删后建）"
     )
     parser.add_argument(
-        "--run-ids", default=None, help="逗号分隔的 Run ID；仅处理这些 Run"
+        "--run-ids", default=None,
+        type=_parse_run_ids,
+        help="Run ID 清单：平铺（123,456）或按项目分组（196:1,2;198:3,4）；"
+             "给出后仅处理这些 Run（不再要求状态终态，以清单为准）",
     )
     args = parser.parse_args()
 
-    project_ids = tuple(int(x) for x in args.project_ids.split(","))
-    run_ids = (
-        tuple(int(x) for x in args.run_ids.split(",")) if args.run_ids else ()
-    )
+    project_ids = args.project_ids
+    run_ids = args.run_ids or ()
     options = BackfillOptions(
         project_ids=project_ids,
         dry_run=args.dry_run,
@@ -1170,7 +1340,7 @@ Expected: 无输出、退出码 0
 - [ ] **Step 3: 全量回归**
 
 Run: `backend/.venv/Scripts/python.exe -m pytest -q backend/tests/geo_monitoring/test_observation_fact_backfill.py`
-Expected: 全部通过（Task 1–3 用例）
+Expected: 全部通过（Task 1–3 用例，现 19 个）
 Run: `backend/.venv/Scripts/python.exe -m pytest -q backend/tests/geo_monitoring`
 Expected: 无回归（既有 geo_monitoring 套件全绿）
 
@@ -1196,14 +1366,15 @@ Co-Authored-By: Claude <noreply@anthropic.com>"
 ## 生产执行（不在代码任务内，计划完成后由用户显式授权）
 
 1. 备份数据库（AGENTS.md 要求）。
-2. `backend\.venv\Scripts\python.exe scripts\backfill_observation_facts.py --project-ids 196,198,199,200 --dry-run` 审阅计划。
-3. 实跑 `... --project-ids 196,198,199,200`，确认最终报告"对账全部通过：True"。
-4. 失败 Run 修复原因后以 `--run-ids <id>` 单独重跑。
-5. 在 `docs/change-notes/_integration-log.md` 追加一行执行记录（时间、项目、Run 数、对账结果）。
+2. `backend\.venv\Scripts\python.exe scripts\backfill_observation_facts.py --project-ids 196,198,199,200 --run-ids "196:...;198:...;199:...;200:..." --dry-run` 审阅计划（`--run-ids` 按项目分组指定目标 Run 清单，可省略以回退到"已完成 Run"入选条件）：核对每 Run `tasks` 与 `expected_query_count` 一致、`contains_brand_missing` 与 `task_mismatch` 为 0；有风险 Run 先修复历史数据（如补齐 `request_json.contains_brand` 为严格 bool）再实跑。
+3. 实跑 `... --project-ids 196,198,199,200 --run-ids "196:...;198:...;199:...;200:..."`，确认最终报告"对账全部通过：True"。
+4. 失败 Run 修复原因后以 `--rebuild --run-ids <id>` 单独重跑（skip 路径会先对账——已存在但对账不通过的 Run 报 `existing_facts_failed_reconcile`，不会假绿）。
+5. 部分成功 Run（task_count < expected_query_count）按设计进入 failed：人工确认数据后，显式授权修正 `expected_query_count` 或调整入选范围，再 `--rebuild` 重跑。
+6. 在 `docs/change-notes/_integration-log.md` 追加一行执行记录（时间、项目、Run 数、对账结果）。
 
 ## 自审记录（对照 spec）
 
-- §2 入选条件（status/analysis_status 终态、跳过已有）→ Task 3 `list_eligible_runs` + skip 分支 ✅
+- §2 入选条件（status/analysis_status 终态、跳过已有；`--run-ids` 指定时以显式清单为准）→ Task 3 `list_eligible_runs` + skip 分支 ✅
 - §4 映射（逐 task、contains_brand 快照、citation 直映射、版本 stamp）→ Task 1/2 ✅
 - §5 流程 1–9 → Task 2 `backfill_run` ✅
 - §6 幂等与安全（事务、rebuild、dry-run、备份）→ Task 3 + 生产执行段 ✅
