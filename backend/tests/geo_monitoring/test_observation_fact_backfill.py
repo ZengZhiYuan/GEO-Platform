@@ -384,6 +384,25 @@ def test_backfill_run_citations_scoped_to_own_answers(db, seg_ids, old_run_graph
     assert rec.passed is True
 
 
+def test_verify_backfill_reports_healthy(db, seg_ids, old_run_graph):
+    """回填校验脚本对健康回填结果零问题（数量/状态/引用/品牌/状态/stamp/孤儿/身份）。"""
+    run_id = old_run_graph["run_id"]
+    project_id = old_run_graph["project_id"]
+    rec = backfill_run(db, db.get(MonitorRun, run_id))
+    assert rec.passed is True
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    from verify_backfill_observation_facts import (
+        check_orphans, check_project_identities, check_run,
+    )
+
+    result = check_run(db, run_id)
+    assert result["issues"] == [], result["issues"]
+    assert result["ok"] is True
+    assert check_orphans(db, (project_id,)) == []
+    assert check_project_identities(db, (project_id,)) == []
+
+
 def test_list_eligible_runs_filters(db, seg_ids, old_run_graph):
     project_id = old_run_graph["project_id"]
     run_id = old_run_graph["run_id"]
