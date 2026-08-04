@@ -1,0 +1,489 @@
+"""四个项目历史 Observation 事实回填核心（生产运维）。
+
+回填路径：旧 query_task/answer → 新 observation（逐 task 一条）→ 调用生产同款
+normalize_run_observation_facts 重算品牌/引用事实 → 既有完整性门禁发布。
+旧表只读；新事实 ID 一律来自号段服务（12 位）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.id_generator_runtime import next_segment_ids
+from app.geo_monitoring.analysis.scopes import read_contains_brand_snapshot
+from app.geo_monitoring.models import Answer, AnswerCitation, MonitorRun, QueryTask
+from app.geo_monitoring.observation_models import (
+    CURRENT_FACT_SCHEMA_VERSION,
+    CURRENT_METRIC_VERSION,
+    CURRENT_NORMALIZATION_VERSION,
+    Observation,
+    ObservationAnalysisState,
+    ObservationBrand,
+    ObservationCitation,
+    RunBrandScope,
+)
+from app.geo_monitoring.repositories.observations import replace_citation_facts
+from app.geo_monitoring.services.fact_integrity import (
+    publish_run_after_integrity_check,
+)
+from app.geo_monitoring.services.fact_normalization import (
+    normalize_run_observation_facts,
+)
+
+# 终态 task 的确定映射；非终态一律按失败观测处理并给出原因
+_TASK_TO_OBSERVATION: dict[str, tuple[str, bool, str | None]] = {
+    "success": ("success", True, None),
+    "failed": ("failed", False, "collection_failed"),
+    "cancelled": ("cancelled", False, "task_cancelled"),
+}
+
+
+def map_task_to_observation_status(
+    task_status: str,
+) -> tuple[str, bool, str | None]:
+    """task 状态 → (observation.status, is_valid, invalid_reason)。"""
+    if task_status in _TASK_TO_OBSERVATION:
+        return _TASK_TO_OBSERVATION[task_status]
+    return ("failed", False, f"task_not_terminal:{task_status}")
+
+
+def build_observation_from_task(
+    task: QueryTask,
+    answer: Answer | None,
+    *,
+    project_id: int,
+    normalization_version: int,
+    fact_id: int,
+) -> Observation:
+    """由一条旧 query_task（+ 可空 answer）构造新 Observation。"""
+    status, is_valid, invalid_reason = map_task_to_observation_status(task.status)
+    return Observation(
+        id=fact_id,
+        project_id=project_id,
+        run_id=task.run_id,
+        prompt_id=task.prompt_id,
+        platform_code=task.platform_code,
+        status=status,
+        is_valid=is_valid,
+        invalid_reason=invalid_reason,
+        contains_brand=read_contains_brand_snapshot(task.request_json),
+        contains_brand_match_json=None,  # 旧数据无证据结构，字段可空
+        raw_text=answer.raw_text if answer is not None else None,
+        normalized_text=answer.normalized_text if answer is not None else None,
+        raw_response_json=answer.raw_response_json if answer is not None else None,
+        model_name=answer.model_name if answer is not None else None,
+        prompt_tokens=answer.prompt_tokens if answer is not None else None,
+        completion_tokens=answer.completion_tokens if answer is not None else None,
+        total_tokens=answer.total_tokens if answer is not None else None,
+        latency_ms=answer.latency_ms if answer is not None else None,
+        collected_at=answer.collected_at if answer is not None else None,
+        page_screenshot_url=answer.page_screenshot_url if answer is not None else None,
+        provider_sentiment=answer.provider_sentiment if answer is not None else None,
+        reasoning_summary=(
+            answer.reasoning.reasoning_summary
+            if answer is not None and answer.reasoning is not None
+            else None
+        ),
+        reasoning_content=(
+            answer.reasoning.reasoning_content
+            if answer is not None and answer.reasoning is not None
+            else None
+        ),
+        normalization_version=normalization_version,
+    )
+
+
+def build_citation_from_old(
+    old_citation: AnswerCitation,
+    *,
+    observation_id: int,
+    fact_id: int,
+) -> ObservationCitation:
+    """由旧 answer_citation 行构造 ObservationCitation 骨架。
+
+    normalized_url / normalized_domain / classifier_version 留空，
+    由 normalize_run_observation_facts 重读时按既有分类逻辑补齐。
+    """
+    return ObservationCitation(
+        id=fact_id,
+        observation_id=observation_id,
+        citation_no=old_citation.citation_no,
+        title=old_citation.title,
+        url=old_citation.url,
+        domain=old_citation.domain,
+        source_type=old_citation.source_type,
+        quoted_text=old_citation.quoted_text,
+        site_name=old_citation.site_name,
+        icon_url=old_citation.icon_url,
+        is_citation=old_citation.is_citation,
+    )
+
+
+@dataclass(frozen=True)
+class BackfillOptions:
+    project_ids: tuple[int, ...]
+    dry_run: bool = False
+    rebuild: bool = False
+    run_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class RunReconciliation:
+    run_id: int
+    task_count: int
+    expected_query_count: int
+    observation_count: int
+    answer_count: int
+    success_observation_count: int
+    old_citation_count: int
+    new_citation_count: int
+    integrity_status: str | None
+    passed: bool
+
+
+def list_eligible_runs(db: Session, options: BackfillOptions) -> list[MonitorRun]:
+    """入选 Run（按 id 升序）：指定 run_ids 时以显式清单为准（不再要求终态，
+    用户指定为权威），仍与 project_ids 取交集、排除 is_deleted；
+    未指定时取已完成且分析终态、未删除的历史 Run。"""
+    stmt = (
+        select(MonitorRun)
+        .where(
+            MonitorRun.project_id.in_(options.project_ids),
+            MonitorRun.is_deleted.is_(False),
+        )
+        .order_by(MonitorRun.id)
+    )
+    if options.run_ids:
+        stmt = stmt.where(MonitorRun.id.in_(options.run_ids))
+    else:
+        stmt = stmt.where(
+            MonitorRun.status.in_(("completed", "partial_success")),
+            MonitorRun.analysis_status.in_(("completed", "partial_success")),
+        )
+    return list(db.execute(stmt).scalars().all())
+
+
+def _count(db: Session, stmt) -> int:
+    return int(db.execute(stmt).scalar_one() or 0)
+
+
+def reconcile_run(db: Session, run_id: int) -> RunReconciliation:
+    """数量对账：旧表 vs 新表，全部满足才算 passed。"""
+    run = db.get(MonitorRun, run_id)
+    task_count = _count(
+        db,
+        select(func.count())
+        .select_from(QueryTask)
+        .where(QueryTask.run_id == run_id, QueryTask.is_deleted.is_(False)),
+    )
+    answer_count = _count(
+        db,
+        select(func.count())
+        .select_from(Answer)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .where(QueryTask.run_id == run_id, QueryTask.is_deleted.is_(False)),
+    )
+    observation_count = _count(
+        db,
+        select(func.count())
+        .select_from(Observation)
+        .where(Observation.run_id == run_id),
+    )
+    success_observation_count = _count(
+        db,
+        select(func.count())
+        .select_from(Observation)
+        .where(Observation.run_id == run_id, Observation.status == "success"),
+    )
+    old_citation_count = _count(
+        db,
+        select(func.count())
+        .select_from(AnswerCitation)
+        .join(Answer, Answer.id == AnswerCitation.answer_id)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .where(QueryTask.run_id == run_id, QueryTask.is_deleted.is_(False)),
+    )
+    new_citation_count = _count(
+        db,
+        select(func.count())
+        .select_from(ObservationCitation)
+        .join(Observation, Observation.id == ObservationCitation.observation_id)
+        .where(Observation.run_id == run_id),
+    )
+    integrity_status = run.fact_integrity_status if run is not None else None
+    passed = (
+        observation_count == task_count
+        and observation_count == (run.expected_query_count if run else 0)
+        and success_observation_count == answer_count
+        and new_citation_count == old_citation_count
+        and integrity_status == "passed"
+    )
+    return RunReconciliation(
+        run_id=run_id,
+        task_count=task_count,
+        expected_query_count=run.expected_query_count if run else 0,
+        observation_count=observation_count,
+        answer_count=answer_count,
+        success_observation_count=success_observation_count,
+        old_citation_count=old_citation_count,
+        new_citation_count=new_citation_count,
+        integrity_status=integrity_status,
+        passed=passed,
+    )
+
+
+def backfill_run(db: Session, run: MonitorRun) -> RunReconciliation:
+    """单 Run 回填：建 Observation/引用 → 重算 → 门禁发布 → 对账。"""
+    # stamp 版本字段（normalize 只处理 fact_schema_version=1 的 Run；
+    # brand_scope_version 由 freeze_run_brand_scope 在 normalize 内自动计算）
+    run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
+    run.normalization_version = CURRENT_NORMALIZATION_VERSION
+    run.metric_version = CURRENT_METRIC_VERSION
+
+    tasks = list(
+        db.execute(
+            select(QueryTask)
+            .where(QueryTask.run_id == run.id, QueryTask.is_deleted.is_(False))
+            .order_by(QueryTask.id)
+        )
+        .scalars()
+        .all()
+    )
+    answers = {
+        row.task_id: row
+        for row in db.execute(
+            select(Answer).where(Answer.task_id.in_([t.id for t in tasks]))
+        )
+        .scalars()
+        .all()
+    }
+    citations_by_task: dict[int, list[AnswerCitation]] = {}
+    if answers:
+        citation_rows = (
+            db.execute(
+                select(AnswerCitation).where(
+                    AnswerCitation.answer_id.in_(list(answers))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for row in citation_rows:
+            citations_by_task.setdefault(answers[row.answer_id].task_id, []).append(row)
+
+    ids = next_segment_ids(len(tasks))
+    observations = [
+        build_observation_from_task(
+            task,
+            answers.get(task.id),
+            project_id=run.project_id,
+            normalization_version=run.normalization_version,
+            fact_id=fact_id,
+        )
+        for task, fact_id in zip(tasks, ids, strict=True)
+    ]
+    db.add_all(observations)
+    db.flush()
+
+    for obs, task in zip(observations, tasks, strict=True):
+        old_citations = citations_by_task.get(task.id)
+        if not old_citations:
+            continue
+        citation_ids = next_segment_ids(len(old_citations))
+        rows = [
+            build_citation_from_old(
+                old, observation_id=obs.id, fact_id=fact_id,
+            )
+            for old, fact_id in zip(old_citations, citation_ids, strict=True)
+        ]
+        replace_citation_facts(db, obs.id, rows)
+
+    # 生产同款管线：重算品牌事实、引用分类复用、写 analysis_state
+    normalize_run_observation_facts(db, run.id)
+
+    # 既有完整性门禁：通过则置 fact_integrity_status=passed
+    publish_run_after_integrity_check(db, run.id)
+
+    return reconcile_run(db, run.id)
+
+
+@dataclass(frozen=True)
+class BackfillReport:
+    dry_run: bool
+    planned: dict[int, dict]
+    succeeded: list[int]
+    skipped: list[int]
+    failed: dict[int, str]
+    reconciliations: dict[int, RunReconciliation]
+
+    def passed(self) -> bool:
+        return not self.failed and all(
+            rec.passed for rec in self.reconciliations.values()
+        )
+
+
+def _count_missing_contains_brand(db: Session, run_id: int) -> int:
+    """统计 request_json 无法通过严格 contains_brand 快照读取的 task 数。"""
+    rows = (
+        db.execute(
+            select(QueryTask.request_json).where(
+                QueryTask.run_id == run_id, QueryTask.is_deleted.is_(False)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    missing = 0
+    for request_json in rows:
+        if not isinstance(request_json, dict):
+            missing += 1
+            continue
+        value = request_json.get("contains_brand")
+        if type(value) is not bool:
+            missing += 1
+    return missing
+
+
+def plan_run(db: Session, run: MonitorRun) -> dict:
+    """dry-run：只读统计该 Run 的计划行数、ID 用量与执行期风险，不写库。"""
+    task_count = _count(
+        db,
+        select(func.count())
+        .select_from(QueryTask)
+        .where(QueryTask.run_id == run.id, QueryTask.is_deleted.is_(False)),
+    )
+    answer_count = _count(
+        db,
+        select(func.count())
+        .select_from(Answer)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .where(QueryTask.run_id == run.id, QueryTask.is_deleted.is_(False)),
+    )
+    citation_count = _count(
+        db,
+        select(func.count())
+        .select_from(AnswerCitation)
+        .join(Answer, Answer.id == AnswerCitation.answer_id)
+        .join(QueryTask, QueryTask.id == Answer.task_id)
+        .where(QueryTask.run_id == run.id, QueryTask.is_deleted.is_(False)),
+    )
+    existing = _count(
+        db,
+        select(func.count())
+        .select_from(Observation)
+        .where(Observation.run_id == run.id),
+    )
+    return {
+        "run_id": run.id,
+        "project_id": run.project_id,
+        "status": run.status,
+        "analysis_status": run.analysis_status,
+        "tasks": task_count,
+        "answers": answer_count,
+        "citations": citation_count,
+        "expected_query_count": run.expected_query_count,
+        "existing": existing,
+        "contains_brand_missing": _count_missing_contains_brand(db, run.id),
+        "task_mismatch": task_count != run.expected_query_count,
+    }
+
+
+def _delete_run_facts(db: Session, run_id: int) -> None:
+    """--rebuild：删除该 Run 既有新事实（子表 → 主表 → scope）。"""
+    obs_ids = select(Observation.id).where(Observation.run_id == run_id).scalar_subquery()
+    db.execute(
+        ObservationAnalysisState.__table__.delete().where(
+            ObservationAnalysisState.observation_id.in_(obs_ids)
+        )
+    )
+    db.execute(
+        ObservationBrand.__table__.delete().where(
+            ObservationBrand.observation_id.in_(obs_ids)
+        )
+    )
+    db.execute(
+        ObservationCitation.__table__.delete().where(
+            ObservationCitation.observation_id.in_(obs_ids)
+        )
+    )
+    db.execute(
+        Observation.__table__.delete().where(Observation.run_id == run_id)
+    )
+    db.execute(
+        RunBrandScope.__table__.delete().where(RunBrandScope.run_id == run_id)
+    )
+
+
+def backfill_projects(
+    db: Session, options: BackfillOptions,
+) -> BackfillReport:
+    """主循环：dry-run 只规划；实跑逐 Run 独立事务 + 对账 + 报告。"""
+    report = BackfillReport(
+        dry_run=options.dry_run,
+        planned={},
+        succeeded=[],
+        skipped=[],
+        failed={},
+        reconciliations={},
+    )
+    runs = list_eligible_runs(db, options)
+    for run in runs:
+        if options.dry_run:
+            planned = plan_run(db, run)
+            if planned["existing"] and not options.rebuild:
+                planned["action"] = "skip"
+            elif planned["existing"]:
+                planned["action"] = "rebuild"
+            else:
+                planned["action"] = "backfill"
+            report.planned[run.id] = planned
+            continue
+        if not options.rebuild:
+            existing = _count(
+                db,
+                select(func.count())
+                .select_from(Observation)
+                .where(Observation.run_id == run.id),
+            )
+            if existing:
+                rec = reconcile_run(db, run.id)
+                if not rec.passed:
+                    report.failed[run.id] = (
+                        "existing_facts_failed_reconcile: "
+                        f"observation={rec.observation_count}/{rec.task_count} "
+                        f"success_obs={rec.success_observation_count}/{rec.answer_count} "
+                        f"citation={rec.new_citation_count}/{rec.old_citation_count} "
+                        f"integrity={rec.integrity_status}"
+                    )
+                    continue
+                report.skipped.append(run.id)
+                continue
+        try:
+            if options.rebuild:
+                _delete_run_facts(db, run.id)
+                run.fact_integrity_status = None
+                run.fact_integrity_checked_at = None
+                run.fact_integrity_report_json = None
+                run.brand_scope_version = None
+                db.flush()
+            rec = backfill_run(db, run)
+            report.reconciliations[run.id] = rec
+            if not rec.passed:
+                # publish 已在管线内提交（该 Run 提交点，见 Global Constraints）；
+                # 对账未通过按失败处理，修复根因后以 --rebuild --run-ids <id> 重建
+                report.failed[run.id] = (
+                    "reconcile_failed: "
+                    f"observation={rec.observation_count}/{rec.task_count} "
+                    f"success_obs={rec.success_observation_count}/{rec.answer_count} "
+                    f"citation={rec.new_citation_count}/{rec.old_citation_count} "
+                    f"integrity={rec.integrity_status}"
+                )
+                continue
+            report.succeeded.append(run.id)
+        except Exception as exc:  # noqa: BLE001 — 运维脚本逐 Run 容错
+            db.rollback()
+            report.failed[run.id] = f"{type(exc).__name__}: {exc}"
+    return report
