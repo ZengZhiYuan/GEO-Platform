@@ -262,17 +262,22 @@ def backfill_run(db: Session, run: MonitorRun) -> RunReconciliation:
     }
     citations_by_task: dict[int, list[AnswerCitation]] = {}
     if answers:
+        # 必须按 answer_id 关联本 Run 自己的 answer（不能拿 task_id 过滤：
+        # 旧库不同表自增序列独立，其他 Run 的 answer.id 可能恰等于本 Run 的
+        # task.id，按 task_id 过滤会串入外部引用或漏写全部引用）
+        answer_by_id = {a.id: a for a in answers.values()}
         citation_rows = (
             db.execute(
                 select(AnswerCitation).where(
-                    AnswerCitation.answer_id.in_(list(answers))
+                    AnswerCitation.answer_id.in_(list(answer_by_id))
                 )
             )
             .scalars()
             .all()
         )
         for row in citation_rows:
-            citations_by_task.setdefault(answers[row.answer_id].task_id, []).append(row)
+            answer = answer_by_id[row.answer_id]
+            citations_by_task.setdefault(answer.task_id, []).append(row)
 
     ids = next_segment_ids(len(tasks))
     observations = [
