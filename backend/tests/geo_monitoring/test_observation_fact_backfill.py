@@ -190,7 +190,11 @@ def old_run_graph(db):
     )
     db.add(task_ok)
     db.flush()
+    # 旧库不同表自增序列相互独立：answer.id 与 task.id 不重叠
+    # （若二者撞号，回填预写入会按 task_id 误匹配引用——生产实测踩中，见
+    # test_backfill_run_citations_scoped_to_own_answers）
     answer = Answer(
+        id=task_ok.id + 1000,
         task_id=task_ok.id, platform_code="bf_p1", prompt_id=prompt.id,
         raw_text="推荐目标品牌，价格合理",
         normalized_text="推荐目标品牌，价格合理",
@@ -301,6 +305,83 @@ def test_backfill_run_writes_facts_and_passes_gate(db, seg_ids, old_run_graph):
     assert rec.old_citation_count == 1
     assert rec.new_citation_count == 1
     assert rec.integrity_status == "passed"
+
+
+def test_backfill_run_citations_scoped_to_own_answers(db, seg_ids, old_run_graph):
+    """引用预写入必须按 answer_id 关联本 Run 自己的 answer。
+
+    旧库不同表自增序列独立：其他 Run 的 answer.id 可能恰等于本 Run 的 task.id。
+    若预写入按 task_id 过滤，会串入外部 Run 的引用（测试环境回填实测复现：
+    run 38/41/47 的 new citation 分别为 210/423/286，远超旧表 85/92/82 行）。
+    """
+    run_id = old_run_graph["run_id"]
+    project_id = old_run_graph["project_id"]
+    task_ok = db.execute(
+        select(QueryTask).where(
+            QueryTask.run_id == run_id, QueryTask.status == "success"
+        )
+    ).scalar_one()
+    prompt = db.execute(
+        select(Prompt).where(Prompt.id == task_ok.prompt_id)
+    ).scalar_one()
+    prompt_set_id = db.scalar(
+        select(PromptSet.id).where(PromptSet.id == prompt.prompt_set_id)
+    )
+
+    # 外部 Run：其 answer.id 恰等于本 Run 的 task.id（历史库不同表序列撞号）
+    foreign_run = MonitorRun(
+        run_no="BF-FOREIGN", project_id=project_id,
+        prompt_set_id=prompt_set_id, prompt_set_version="v1",
+        status="completed", collection_status="completed",
+        analysis_status="completed", report_status="skipped",
+        collection_source="official",
+        platform_codes=["bf_p1"],
+        expected_query_count=1, success_query_count=1, failed_query_count=0,
+        valid_answer_count=1,
+        completed_at=datetime(2026, 7, 2, 10, 0),
+        finished_at=datetime(2026, 7, 2, 11, 0),
+    )
+    db.add(foreign_run)
+    db.flush()
+    foreign_task = QueryTask(
+        run_id=foreign_run.id, prompt_id=prompt.id, platform_code="bf_p1",
+        idempotency_key=f"foreign-{run_id}", status="success",
+        request_json={"contains_brand": True},
+    )
+    db.add(foreign_task)
+    db.flush()
+    foreign_answer = Answer(
+        id=task_ok.id,  # 与主 Run 的 task.id 撞号
+        task_id=foreign_task.id, platform_code="bf_p1", prompt_id=prompt.id,
+        raw_text="外部回答", normalized_text="外部回答",
+    )
+    db.add(foreign_answer)
+    db.flush()
+    db.add(AnswerCitation(
+        answer_id=foreign_answer.id, citation_no=1,
+        title="外部来源", url="https://foreign.example.com/f",
+        domain="foreign.example.com", source_type="news_media",
+    ))
+    db.commit()
+
+    run = db.get(MonitorRun, run_id)
+    rec = backfill_run(db, run)
+
+    success_obs = db.execute(
+        select(Observation).where(
+            Observation.run_id == run_id, Observation.status == "success"
+        )
+    ).scalar_one()
+    citations = db.execute(
+        select(ObservationCitation).where(
+            ObservationCitation.observation_id == success_obs.id
+        )
+    ).scalars().all()
+    # 只允许本 Run 自己的引用（主 Run 的 task 有 1 条 answer + 1 条引用）
+    assert len(citations) == 1
+    assert citations[0].url == "https://example.com/a"
+    assert rec.new_citation_count == rec.old_citation_count == 1
+    assert rec.passed is True
 
 
 def test_list_eligible_runs_filters(db, seg_ids, old_run_graph):
