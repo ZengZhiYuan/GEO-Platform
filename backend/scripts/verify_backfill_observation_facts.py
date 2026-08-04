@@ -47,7 +47,8 @@ def _count(db, stmt) -> int:
 
 
 def _active_brand_count(db, project_id: int) -> int:
-    """项目当前配置品牌数（回填冻结 scope 的口径：target/competitor + active）。"""
+    """项目当前配置品牌数（回填冻结 scope 的口径：
+    target/competitor + active + 未软删除，与 list_brands 一致）。"""
     return _count(
         db,
         select(func.count())
@@ -56,6 +57,7 @@ def _active_brand_count(db, project_id: int) -> int:
             Brand.project_id == project_id,
             Brand.brand_type.in_(("target", "competitor")),
             Brand.status == "active",
+            Brand.is_deleted.is_(False),
         ),
     )
 
@@ -202,11 +204,13 @@ def check_run(db, run_id: int) -> dict:
         f"{len(obs_citations) - len(missing_norm) - len(no_classifier)}/{len(obs_citations)}"
     )
 
-    # 6. 品牌事实覆盖：success 观测全覆盖配置 scope；failed 观测零品牌行
+    # 6. 品牌事实覆盖：success 观测必须覆盖全部配置 scope（provider 路径还会
+    #    附带 provider-only scope 行，行集合是配置集合的超集——只查包含关系，
+    #    不要求恰好相等）；failed 观测零品牌行
     missing_coverage = []
     for obs in success_obs:
         row_scope_ids = {b.run_brand_scope_id for b in obs_brands if b.observation_id == obs.id}
-        if row_scope_ids != configured_scope_ids:
+        if not configured_scope_ids.issubset(row_scope_ids):
             missing_coverage.append(obs.id)
     if missing_coverage:
         issue(f"品牌覆盖不全（{len(missing_coverage)} 个 success 观测）")
