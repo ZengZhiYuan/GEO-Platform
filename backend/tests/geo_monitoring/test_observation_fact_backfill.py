@@ -403,6 +403,51 @@ def test_verify_backfill_reports_healthy(db, seg_ids, old_run_graph):
     assert check_project_identities(db, (project_id,)) == []
 
 
+def test_verify_coverage_accepts_provider_only_scope_rows(
+    db, seg_ids, old_run_graph,
+):
+    """molizhishu provider 路径会给观测附带 provider-only scope 品牌行——
+    verify 的覆盖检查须按"配置 scope 全覆盖"（包含关系）判定，不得误报。
+    修复前按行集合恰好相等判定，凡有 provider 行的观测全被判覆盖不全。"""
+    run_id = old_run_graph["run_id"]
+    run = db.get(MonitorRun, run_id)
+    run.collection_source = "molizhishu"
+    answer = db.execute(
+        select(Answer).where(
+            Answer.task_id.in_(
+                select(QueryTask.id).where(QueryTask.run_id == run_id)
+            )
+        )
+    ).scalars().first()
+    answer.raw_response_json = {
+        "result": {
+            "data": {
+                "mentionPosition": 1,
+                "allRankings": [
+                    {"name": "目标品牌", "rank": 1},
+                    {"name": "未配置品牌X", "rank": 2},
+                ],
+                "competitorRankings": [],
+            }
+        }
+    }
+    db.flush()
+    rec = backfill_run(db, run)
+    assert rec.passed is True
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    from verify_backfill_observation_facts import check_run
+
+    result = check_run(db, run_id)
+    assert result["issues"] == [], result["issues"]
+    assert result["ok"] is True
+    # provider-only scope 确实已冻结（未配置品牌出现在 provider 排名载荷中）
+    from app.geo_monitoring.repositories.brand_facts import (
+        list_run_brand_scopes,
+    )
+    assert any(s.brand_role == "provider_only" for s in list_run_brand_scopes(db, run_id))
+
+
 def test_list_eligible_runs_filters(db, seg_ids, old_run_graph):
     project_id = old_run_graph["project_id"]
     run_id = old_run_graph["run_id"]
