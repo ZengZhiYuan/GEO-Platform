@@ -364,3 +364,42 @@ def test_parse_retry_rejects_cross_project(client, parse_failed_material, other_
         f"/brand-kb/materials/{parse_failed_material.id}/parse-retry"
     ).json()
     assert body["code"] == 40400
+
+
+def test_create_material_stamps_audit_fields(db, target_brand, auth_context):
+    """鉴权开启时创建素材写入 tenant_id / created_by / updated_by（SPEC §4.1）。"""
+    from unittest.mock import Mock
+
+    from app.geo_generate.schemas.materials import MaterialCreate
+    from app.geo_generate.services import materials as material_service
+
+    auth_context(tenant_id=100, actor_id=1001)
+    confirmer = Mock()
+    row = material_service.create_material(
+        db,
+        target_brand.project_id,
+        MaterialCreate(
+            name="audit.pdf",
+            material_type="pdf",
+            file_size_bytes=1,
+            oss_id="OSS-AUDIT-M",
+            source_url=None,
+        ),
+        confirmer=confirmer,
+    )
+    assert row.tenant_id == 100
+    assert row.created_by == 1001
+    assert row.updated_by == 1001
+
+
+def test_retry_parse_stamps_updated_by(db, parse_failed_material, auth_context):
+    """解析重试是更新路径：仅刷新 updated_by，不覆盖 created_by / tenant_id。"""
+    from app.geo_generate.services import materials as material_service
+
+    auth_context(tenant_id=100, actor_id=1001)
+    row = material_service.retry_parse(
+        db,
+        project_id=parse_failed_material.project_id,
+        material_id=parse_failed_material.id,
+    )
+    assert row.updated_by == 1001

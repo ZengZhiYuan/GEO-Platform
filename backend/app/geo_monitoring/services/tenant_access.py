@@ -43,6 +43,15 @@ def stamp_tenant_fields(entity: object) -> None:
             entity.updated_by = auth.actor_id
 
 
+def stamp_updated_by(entity: object) -> None:
+    """仅刷新 updated_by（更新/软删路径），不覆盖 created_by 与 tenant_id。"""
+    auth = get_current_auth()
+    if not auth.enabled or auth.actor_id is None:
+        return
+    if hasattr(entity, "updated_by"):
+        entity.updated_by = auth.actor_id
+
+
 def ensure_project_tenant_access(db: Session, project_id: int) -> None:
     project = project_repo.get_by_id(db, project_id)
     if project is None:

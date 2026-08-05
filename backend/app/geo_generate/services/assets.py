@@ -23,15 +23,15 @@ from app.geo_generate.services.oss_confirmation import (
     confirm_oss_entity,
 )
 from app.geo_generate.services.scope import require_kb_image_brand, require_target_brand
-from app.geo_monitoring.services.tenant_access import stamp_tenant_fields
+from app.geo_monitoring.services.tenant_access import stamp_tenant_fields, stamp_updated_by
 
 
 def _resolve_group_id_for_create(
     db: Session, *, project_id: int, brand, group_id: int | None
 ) -> int | None:
     if brand.brand_type == "competitor":
+        # 竞品图片分组恒为空（请求层 Schema 允许 group_id 但业务层拒绝）
         if group_id is not None:
-            # 与全局 Schema 校验同口径：body code=422（HTTP 200）
             raise BusinessException(message="竞品图片不能指定分组", code=422)
         return None
 
@@ -57,6 +57,7 @@ def create_image_group(
         name=payload.name,
         sort_order=payload.sort_order,
     )
+    stamp_tenant_fields(row)
     try:
         db.commit()
     except IntegrityError as exc:
@@ -94,9 +95,13 @@ def create_images(
     db: Session, project_id: int, payload: ImageCreate, confirmer
 ) -> dict:
     brand = require_kb_image_brand(db, project_id, payload.brand_id)
-    # 竞品 group_id 规则在逐张短事务前先校验，避免部分成功后才 422
+    # 归属/分组规则是请求级校验：在逐张短事务前整体校验并锁定分组，
+    # 无效 group_id 必须整请求失败（40400），不得落入部分成功。
     if brand.brand_type == "competitor" and payload.group_id is not None:
         raise BusinessException(message="竞品图片不能指定分组", code=422)
+    resolved_group_id = _resolve_group_id_for_create(
+        db, project_id=project_id, brand=brand, group_id=payload.group_id
+    )
 
     for item in payload.fileList:
         existing = image_repo.find_by_oss_id(
@@ -108,10 +113,7 @@ def create_images(
     items: list[dict] = []
     failed: list[dict] = []
     for item in payload.fileList:
-        # 每张图独立短事务内锁定分组，避免与删除空分组竞态
-        resolved_group_id = _resolve_group_id_for_create(
-            db, project_id=project_id, brand=brand, group_id=payload.group_id
-        )
+        # 分组已在循环前校验并锁定，逐张仅创建记录与 OSS confirm
         row = KbImage(
             project_id=project_id,
             brand_id=brand.id,
@@ -121,6 +123,7 @@ def create_images(
             oss_id=item.oss_id,
             sort_order=0,
         )
+        stamp_tenant_fields(row)
         try:
             confirm_oss_entity(db, row, oss_id=item.oss_id, confirmer=confirmer)
             commit_after_oss_confirm(db, biz_id=row.id, oss_id=item.oss_id)
@@ -190,17 +193,19 @@ def delete_images(
             raise BusinessException(message="图片不存在", code=40400)
 
     oss_ids = [row.oss_id for row in rows]
-    try:
-        oss_deleter.delete_many(oss_ids=oss_ids)
-    except Exception as exc:
-        db.rollback()
-        raise BusinessException(
-            message="OSS 对象删除失败",
-            code=50221,
-            status_code=502,
-        ) from exc
+    if oss_ids:
+        try:
+            oss_deleter.delete_many(oss_ids=oss_ids)
+        except Exception as exc:
+            db.rollback()
+            raise BusinessException(
+                message="OSS 对象删除失败",
+                code=50221,
+                status_code=502,
+            ) from exc
 
     for row in rows:
+        stamp_updated_by(row)
         image_repo.soft_delete_image(db, row)
     commit_after_oss_delete(
         db, biz_id=rows[0].id, oss_id=oss_ids[0] if oss_ids else ""

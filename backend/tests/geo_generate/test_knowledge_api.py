@@ -267,3 +267,29 @@ def test_ai_summary_requires_at_least_one_material_id(client, ai_ready_material)
     )
     body = client.post(path, json={"material_ids": []}).json()
     assert body["code"] == 422
+
+
+def test_manual_edit_stamps_audit_fields(db, target_brand, auth_context):
+    """鉴权开启时人工编辑的知识项/任务/版本写入审计字段（SPEC §4.1）。"""
+    from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
+    from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask
+    from app.geo_generate.services import knowledge as knowledge_service
+
+    auth_context(tenant_id=100, actor_id=1001)
+    result = knowledge_service.save_knowledge_markdown(
+        db, project_id=target_brand.project_id, content=_full_md()
+    )
+    assert result["saved_count"] == len(KNOWLEDGE_TEMPLATE)
+
+    items = db.scalars(select(BrandKbItem)).all()
+    assert items
+    assert all(item.tenant_id == 100 for item in items)
+    assert all(item.created_by == 1001 for item in items)
+    tasks = db.scalars(select(BrandKbTask)).all()
+    assert tasks
+    assert all(task.tenant_id == 100 for task in tasks)
+    assert all(task.created_by == 1001 for task in tasks)
+    revisions = db.scalars(select(BrandKbRevision)).all()
+    assert revisions
+    assert all(rev.tenant_id == 100 for rev in revisions)
+    assert all(rev.created_by == 1001 for rev in revisions)

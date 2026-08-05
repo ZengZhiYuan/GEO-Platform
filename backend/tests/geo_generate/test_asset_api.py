@@ -223,6 +223,64 @@ def test_create_images_rejects_invalid_extension(client, image_group):
     assert body["code"] == 422
 
 
+def test_create_images_invalid_group_id_fails_whole_request(client, image_group):
+    """无效 group_id 是请求级归属错误：整请求 40400，不得落入 failed 部分成功。"""
+    response = client.post(
+        f"/api/geo-generate/projects/{image_group.project_id}/brand-kb/images",
+        json={
+            "brand_id": image_group.brand_id,
+            "group_id": 999999,
+            "fileList": [{"oss_id": "OSS-G-OK", "file_name": "a.webp"}],
+        },
+    )
+    body = response.json()
+    assert body["code"] == 40400
+    assert body["data"] is None
+
+
+def test_create_image_group_stamps_audit_fields(db, project, auth_context):
+    """鉴权开启时创建分组写入 tenant_id / created_by / updated_by（SPEC §4.1）。"""
+    from app.geo_generate.schemas.assets import ImageGroupCreate
+    from app.geo_generate.services import assets as asset_service
+
+    auth_context(tenant_id=100, actor_id=1001)
+    row = asset_service.create_image_group(
+        db, project.id, ImageGroupCreate(name="审计分组", sort_order=1)
+    )
+    assert row.tenant_id == 100
+    assert row.created_by == 1001
+    assert row.updated_by == 1001
+
+
+def test_create_image_stamps_audit_fields(db, image_group, auth_context):
+    """鉴权开启时创建图片写入 tenant_id / created_by / updated_by（SPEC §4.1）。"""
+    from unittest.mock import Mock
+
+    from app.geo_generate.schemas.assets import ImageCreate
+    from app.geo_generate.services import assets as asset_service
+
+    auth_context(tenant_id=100, actor_id=1001)
+    confirmer = Mock()
+    result = asset_service.create_images(
+        db,
+        image_group.project_id,
+        ImageCreate(
+            brand_id=image_group.brand_id,
+            group_id=None,
+            fileList=[{"oss_id": "OSS-AUDIT-IMG", "file_name": "a.webp"}],
+        ),
+        confirmer=confirmer,
+    )
+    assert len(result["items"]) == 1
+    row = db.scalar(
+        select(KbImage).where(KbImage.oss_id == "OSS-AUDIT-IMG")
+    )
+    assert row is not None
+    assert row.tenant_id == 100
+    assert row.created_by == 1001
+    assert row.updated_by == 1001
+
+
 def test_create_target_image_does_not_create_kb_task(
     client, db, image_group, fake_oss
 ):

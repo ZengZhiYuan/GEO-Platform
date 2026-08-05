@@ -15,9 +15,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
-
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -34,23 +31,13 @@ from app.geo_generate.services.knowledge_md import (
     render_knowledge_markdown,
 )
 from app.geo_generate.services.scope import require_target_brand
-from app.geo_generate.services.task_inputs import material_input_hash
+from app.geo_generate.services.task_inputs import (
+    canonical_sha256,
+    material_input_hash,
+    sha256_text,
+)
 from app.geo_generate.task_types import resolve_task_type
-
-
-def _canonical_sha256(payload: object) -> str:
-    """规范化 JSON 哈希：排序键、紧凑分隔符，SHA-256 hex。"""
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _sha256_text(content: str) -> str:
-    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+from app.geo_monitoring.services.tenant_access import stamp_tenant_fields
 
 
 # 按模板幂等补齐缺失知识项；只插入缺失 kb_key，不覆盖已有项。
@@ -67,13 +54,14 @@ def ensure_template_items(db: Session, project_id: int, brand_id: int) -> list[B
     ]
     try:
         for leaf in missing:
-            kb_item_repo.create_item(
+            item = kb_item_repo.create_item(
                 db,
                 project_id=project_id,
                 brand_id=brand_id,
                 kb_key=leaf.kb_key,
                 title=leaf.title,
             )
+            stamp_tenant_fields(item)
     except IntegrityError:
         # 并发方已插入部分/全部模板项：回滚本次插入后重查
         db.rollback()
@@ -119,10 +107,11 @@ def _apply_manual_edit(
         status="pending",
         retry_count=0,
         # 事务内临时哈希仅用于满足非空与长度约束，最终哈希含 revision_id
-        input_hash=_canonical_sha256(
+        input_hash=canonical_sha256(
             {"kb_item_id": item.id, "content_hash": content_hash}
         ),
     )
+    stamp_tenant_fields(task)
     db.add(task)
     db.flush()
     revision = BrandKbRevision(
@@ -133,10 +122,11 @@ def _apply_manual_edit(
         content_hash=content_hash,
         status="ready",
     )
+    stamp_tenant_fields(revision)
     db.add(revision)
     db.flush()
     # 覆盖为数据库设计规定的最终哈希（含 revision_id）后再切指针
-    task.input_hash = _canonical_sha256(
+    task.input_hash = canonical_sha256(
         {
             "kb_item_id": item.id,
             "revision_id": revision.id,
@@ -210,7 +200,7 @@ def save_knowledge_markdown(
         if new_content == current_content:
             # 内容未变化：幂等跳过
             continue
-        content_hash = _sha256_text(new_content)
+        content_hash = sha256_text(new_content)
         task = _apply_manual_edit(db, item, new_content, content_hash)
         saved_count += 1
         saved_item_ids.append(item.id)
@@ -260,7 +250,7 @@ def create_ai_summary_task(
     )
     if existing is not None:
         return existing
-    return kb_task_repo.create_task(
+    task = kb_task_repo.create_task(
         db,
         project_id=project_id,
         brand_id=brand.id,
@@ -272,3 +262,5 @@ def create_ai_summary_task(
         status="pending",
         retry_count=0,
     )
+    stamp_tenant_fields(task)
+    return task

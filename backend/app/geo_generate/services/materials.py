@@ -19,6 +19,7 @@ from app.geo_generate.services.oss_confirmation import (
 from app.geo_generate.services.scope import require_target_brand
 from app.geo_generate.services.task_inputs import material_input_hash
 from app.geo_generate.task_types import resolve_task_type
+from app.geo_monitoring.services.tenant_access import stamp_tenant_fields, stamp_updated_by
 
 
 def _require_scoped_material(
@@ -53,6 +54,7 @@ def create_material(
         source_url=source_url,
         status="pending",
     )
+    stamp_tenant_fields(row)
     confirm_oss_entity(db, row, oss_id=payload.oss_id, confirmer=confirmer)
     commit_after_oss_confirm(db, biz_id=row.id, oss_id=payload.oss_id)
     db.refresh(row)
@@ -101,6 +103,7 @@ def retry_parse(db: Session, *, project_id: int, material_id: int) -> BrandMater
         )
     material.status = "parsing"
     material.error_message = None
+    stamp_updated_by(material)
     db.add(material)
     db.commit()
     db.refresh(material)
@@ -133,7 +136,7 @@ def _ensure_delete_task(
     )
     if existing is not None:
         return existing
-    return kb_task_repo.create_task(
+    task = kb_task_repo.create_task(
         db,
         project_id=project_id,
         brand_id=brand_id,
@@ -145,6 +148,8 @@ def _ensure_delete_task(
         status="pending",
         retry_count=0,
     )
+    stamp_tenant_fields(task)
+    return task
 
 
 def accept_material_deletion(
@@ -193,6 +198,7 @@ def accept_material_deletion(
 
     if material.status == "deletion_failed":
         material.status = "deleting"
+        stamp_updated_by(material)
         task = _ensure_delete_task(
             db,
             project_id=project_id,
@@ -219,6 +225,7 @@ def accept_material_deletion(
 
     delete_oss_entity(db, oss_id=material.oss_id, deleter=oss_deleter)
     material.status = "deleting"
+    stamp_updated_by(material)
     task = _ensure_delete_task(
         db,
         project_id=project_id,
