@@ -1,0 +1,178 @@
+# 素材解析与 AI 归纳执行器 · 规格说明书
+
+## 1. 背景与目标
+
+品牌知识库第一版 API（`2026-08-05-品牌知识库API设计/SPEC.md`）定义了素材创建/列表/详情/删除与 AI 归纳受理，但执行链路缺失：
+
+- 素材创建后停留在 `pending`，没有任何执行器将素材推进到 `ready`（无解析全文、无 `content_hash`、无 `parsed_at`）。
+- `POST /ai-summaries` 只创建 `pending` 的 `kb_rebuild` 任务，从不执行，知识项永远不会被 AI 填充。
+- `parse-retry` 接口依赖 `parse_failed` 状态，但没有任何流程能产生该状态，属于死接口。
+
+本规格收敛执行器缺口，与主 SPEC 同步交付：
+
+1. **素材解析执行器**：按 `material_type` 选择解析器（txt / markdown / docx），产出解析全文并落库；`pending / parse_failed -> parsing -> ready / parse_failed`。
+2. **AI 归纳执行**：`POST /ai-summaries` 同步执行一次 LLM 调用，生成整套品牌知识并写 `origin_type=ai` 版本、切换知识项指针；任务 `pending -> rebuilding -> success / failed`。
+3. **生成域自有 LLM 封装**（不依赖 `geo_monitoring.agents.llm`）与 `prompts.py` 提示词管理。
+
+暂缓（主 SPEC §18 保留）：素材 OSS 文件下载（TODO 占位）、素材向量化执行器、PDF / `doc` 解析器、任务自动重试。
+
+## 2. 范围
+
+### 2.1 包含
+
+- 解析器抽象层：`FileParser` 接口 + 工厂（按 `material_type` 选择）。
+- 三个具体解析器：TXT（UTF-8 文本）、Markdown（文本提取）、Word（`docx`，python-docx 段落 + 表格）。
+- `POST /projects/{project_id}/brand-kb/materials/{material_id}/parse`：同步受理解析。
+- `parse-retry` 复用同一解析链路（入口限定 `parse_failed`）。
+- `POST /projects/{project_id}/brand-kb/ai-summaries`：改为同步执行（校验 → 创建/复用任务 → LLM 归纳 → **全量覆盖**写版本切指针 → 任务 `success`）。
+- 生成域 LLM 封装：`services/llm.py`（openai-compatible 同步 chat completion）、`services/prompts.py`（归纳提示词模板，输入含当前知识内容）。
+- 素材 OSS 下载 TODO 占位：`services/oss_download.py::download_material_bytes`。
+- `python-docx` 依赖（`requirements.txt`）。
+
+### 2.2 不包含
+
+- 素材向量化执行器与 `material_parsed` 任务生成（主 SPEC §18，后续主题）。
+- PDF / `doc`（Word 97）解析器（解析失败进入 `parse_failed`）。
+- AI 归纳的候选版本/人工确认（LLM 输出直接写 `ai` 版本并切换指针）。
+- 任务自动重试与最终失败补偿（`retry_count` 字段保留未用）。
+- 后端文件上传 / OSS 代理上传 / 文件预览下载。
+- 调用 `geo_monitoring.agents.llm`。
+
+## 3. 总体设计
+
+### 3.1 素材解析链路
+
+```text
+POST /parse（pending / parse_failed）
+  → 素材置 parsing、清空 error_message、提交
+  → download_material_bytes(oss_id)  →  bytes
+        │ TODO 占位：AI 中台无下载端点时抛 UnsupportedMaterialSourceError
+  → 按 material_type 选择解析器（工厂）
+  → 解析全文（规范化：去 BOM、\r\n→\n、去首尾空白）
+  → 成功：写入 parsed_content / content_hash(sha256) / parsed_at，置 ready
+  → 失败（解析异常 / 空全文 / 未实现类型 / 下载不可用）：置 parse_failed + error_message
+```
+
+- 不创建 `geo_brand_kb_task`。
+- 解析异常、空全文统一视为解析失败，不允许产生 `ready` 且空全文的素材。
+- 解析成功不触发 AI 归纳、不触发向量化。
+
+### 3.2 AI 归纳链路
+
+```text
+POST /ai-summaries（勾选 ready 素材）
+  → 校验（去重 / 归属 / status=ready）
+  → 同事务创建/复用 kb_rebuild 任务（input_hash 按 id+content_hash）
+  → 任务置 rebuilding
+  → 组装输入：模板渲染的当前知识整份 md（含既有内容，标题结构见 knowledge_template.py）
+      + 所选素材解析全文
+  → 生成域 LLM 一次调用（services/llm.py + prompts.py）
+  → 解析 LLM 输出（整份 md，复用 knowledge_md.parse_knowledge_markdown）
+  → 全量覆盖：每个模板知识项按 LLM 输出写 origin_type=ai 版本并切换指针
+      （含 update_mode=manual_locked 的人工编辑项，覆盖后 update_mode 置回 auto）；
+      空内容项清空置 empty（历史版本保留）；内容未变化跳过
+  → 任务置 success + completed_at
+  → LLM 失败 / 输出不可解析：任务置 failed + error_message，不改动知识项
+```
+
+全量覆盖语义（用户确认）：AI 归纳是自动流程接管整套品牌知识，不对人工编辑项做跳过保护；归纳覆盖人工内容后知识项 `update_mode` 统一置回 `auto`。`§2.2` 的「知识项恢复为 `auto`」不提供单独手动接口，仅由 AI 归纳覆盖自然达成。
+
+### 3.3 解析器抽象
+
+```python
+class FileParser(Protocol):
+    def parse(self, *, content: bytes, file_name: str | None = None) -> str: ...
+
+def parse_material_content(*, material_type: str, content: bytes, file_name: str | None = None) -> str:
+    """工厂：按 material_type 选择解析器；未实现类型抛 UnsupportedMaterialTypeError。"""
+```
+
+- `txt` → 解码 UTF-8（含 BOM）。
+- `markdown` → 文本提取：保留标题与正文层级，剥离 Markdown 标记符号，代码块保留原样。
+- `docx` → python-docx 读取段落与表格单元格文本，段间空行分隔。
+
+### 3.4 LLM 封装（生成域自有）
+
+```python
+class GenerateLlmError(Exception): ...
+
+class GenerateLlm:
+    def __init__(self, *, base_url: str, api_key: str, model: str, timeout_seconds: float) -> None: ...
+    def generate_text(self, *, system_prompt: str, user_prompt: str) -> str: ...
+```
+
+- 使用 OpenAI SDK 同步 `chat.completions.create`（openai-compatible），不依赖 `geo_monitoring.agents.llm`。
+- 配置独立于监测域：`GEO_GENERATE_LLM_BASE_URL` / `GEO_GENERATE_LLM_API_KEY` / `GEO_GENERATE_LLM_MODEL`，未配置时抛未配置错误。
+- 测试使用显式 fake（依赖注入），不连接真实服务。
+
+### 3.5 提示词管理
+
+`services/prompts.py` 集中管理：
+
+- `AI_SUMMARIZE_SYSTEM_PROMPT`：角色与输出规则（严格按固定模板标题输出整份 md、只输出 md 正文、不编造）。
+- `build_ai_summarize_user_prompt(*, template_md: str, material_texts: list[str])`：拼接知识模板整份 md（含当前既有内容）与所选素材解析全文，限定输入长度。提示词明确要求：在既有知识基础上结合素材更新内容，人工编辑内容允许被覆盖（全量覆盖语义）。
+
+归纳输入口径（用户确认）：LLM 输入 = 固定模板标题结构（含当前知识内容）+ 所选素材解析全文。
+
+## 4. 接口契约
+
+### 4.1 素材解析
+
+`POST /projects/{project_id}/brand-kb/materials/{material_id}/parse`
+
+仅允许 `pending -> parsing` 与 `parse_failed -> parsing`；其余状态返回 `409`（`40941`）。
+
+响应 `data` 使用 `MaterialDetail`（含 `parsed_content` / `content_hash` / `parsed_at`）。
+
+### 4.2 解析重试
+
+`POST /projects/{project_id}/brand-kb/materials/{material_id}/parse-retry`
+
+仅允许 `parse_failed -> parsing`；复用 §4.1 解析链路。
+
+### 4.3 AI 归纳
+
+`POST /projects/{project_id}/brand-kb/ai-summaries`
+
+请求与校验规则沿用主 SPEC §8.4；执行行为见本文 §3.2。响应沿用统一结构（`code` / `message` / `data`，见主 SPEC §4.3）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "task_id": 9002,
+    "status": "success",
+    "source_material_ids": [101, 102],
+    "accepted": true
+  }
+}
+```
+
+`status` 为 `success` / `failed`；`accepted` 恒为 `true`（已受理执行）。
+
+## 5. 状态与幂等
+
+- 素材：`pending / parse_failed -> parsing -> ready / parse_failed`；`ready` 与 `deleting/deleted` 不允许再解析。
+- 任务：`ai_summarize` 相同品牌 + `input_hash` 命中非终态任务时复用（不重复执行）；终态任务不原地恢复。
+- LLM 失败不改动任何知识项（任务 `failed`），知识可重试归纳。
+
+## 6. 依赖与配置
+
+- `python-docx`：新增至 `backend/requirements.txt`（生产运行期依赖）。
+- 配置（`backend/app/core/config.py`）：新增 `GEO_GENERATE_LLM_BASE_URL` / `GEO_GENERATE_LLM_API_KEY` / `GEO_GENERATE_LLM_MODEL` / `GEO_GENERATE_LLM_TIMEOUT_SECONDS`；`APP_ENV=prod` 下显式配置校验。
+- 测试：Fake LLM 注入（依赖覆盖），不连接真实服务。
+
+## 7. 测试要求
+
+- 解析器纯函数单测：txt（含 BOM / CRLF / 空文件）、markdown（标题层级 / 列表 / 代码块）、docx（段落 + 表格）、未实现类型抛错。
+- 解析链路：`pending -> ready`、`parse_failed -> parse-retry -> ready`、`ready` 拒绝重复解析、OSS 下载不可用 → `parse_failed`。
+- AI 归纳：成功写 `ai` 版本并切指针（含覆盖 `manual_locked` 项，`update_mode` 置回 `auto`）、空项清空、LLM 失败任务 `failed` 且知识不动、非终态任务复用、素材非 `ready` 拒绝。
+- 现有回归：`backend/tests/geo_generate` 全量。
+
+## 8. 关联文档
+
+- 主契约：`../2026-08-05-品牌知识库API设计/SPEC.md`（§7.4 / §7.5 / §8.4 / §18）
+- 页面功能：`../目标品牌素材与知识库管理/品牌知识库页面功能说明.md`
+- 实体与数据访问：`../2026-08-05-品牌知识库实体与数据访问层/SPEC.md`
+- 变更记录：`../FEATURE_CHANGES.md`
