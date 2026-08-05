@@ -1,4 +1,4 @@
-"""图片分组与统一图片服务。"""
+"""图片分组、统一图片与链接服务。"""
 
 from __future__ import annotations
 
@@ -6,16 +6,24 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
-from app.geo_generate.models import KbImage, KbImageGroup
+from app.core.security import get_current_auth
+from app.geo_generate.models import KbImage, KbImageGroup, KbLink
 from app.geo_generate.repositories import image_groups as image_group_repo
 from app.geo_generate.repositories import images as image_repo
-from app.geo_generate.schemas.assets import ImageCreate, ImageDelete, ImageGroupCreate
+from app.geo_generate.repositories import links as link_repo
+from app.geo_generate.schemas.assets import (
+    ImageCreate,
+    ImageDelete,
+    ImageGroupCreate,
+    LinkCreate,
+)
 from app.geo_generate.services.oss_confirmation import (
     commit_after_oss_confirm,
     commit_after_oss_delete,
     confirm_oss_entity,
 )
 from app.geo_generate.services.scope import require_kb_image_brand, require_target_brand
+from app.geo_monitoring.services.tenant_access import stamp_tenant_fields
 
 
 def _resolve_group_id_for_create(
@@ -198,3 +206,52 @@ def delete_images(
         db, biz_id=rows[0].id, oss_id=oss_ids[0] if oss_ids else ""
     )
     return {"deleted": True, "deleted_count": len(rows)}
+
+
+def create_link(db: Session, project_id: int, payload: LinkCreate) -> KbLink:
+    brand = require_target_brand(db, project_id)
+    row = link_repo.create_link(
+        db,
+        project_id=project_id,
+        brand_id=brand.id,
+        name=payload.name,
+        url=str(payload.url),
+    )
+    stamp_tenant_fields(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def list_links(
+    db: Session,
+    *,
+    project_id: int,
+    page: int,
+    page_size: int,
+) -> tuple[list[KbLink], int]:
+    brand = require_target_brand(db, project_id)
+    return link_repo.list_links(
+        db,
+        project_id=project_id,
+        brand_id=brand.id,
+        page=page,
+        page_size=page_size,
+    )
+
+
+def delete_link(db: Session, *, project_id: int, link_id: int) -> dict:
+    brand = require_target_brand(db, project_id)
+    link = link_repo.get_by_id_for_update(db, link_id)
+    if (
+        link is None
+        or link.project_id != project_id
+        or link.brand_id != brand.id
+    ):
+        raise BusinessException(message="链接不存在", code=40400)
+    auth = get_current_auth()
+    if auth.enabled and auth.actor_id is not None:
+        link.updated_by = auth.actor_id
+    link_repo.soft_delete_link(db, link)
+    db.commit()
+    return {"link_id": link_id, "deleted": True}

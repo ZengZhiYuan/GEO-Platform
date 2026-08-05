@@ -8,6 +8,7 @@ from app.geo_generate.api.image_groups import router as image_groups_router
 from app.geo_generate.api.images import router as images_router
 from app.geo_generate.api.kb_tasks import router as kb_tasks_router
 from app.geo_generate.api.knowledge import router as knowledge_router
+from app.geo_generate.api.links import router as links_router
 from app.geo_generate.api.materials import router as materials_router
 
 _SUB_ROUTERS = (
@@ -16,6 +17,7 @@ _SUB_ROUTERS = (
     materials_router,
     image_groups_router,
     images_router,
+    links_router,
 )
 
 

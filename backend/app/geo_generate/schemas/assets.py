@@ -1,11 +1,18 @@
-"""图片分组与统一图片输入输出 Schema。"""
+"""图片分组、统一图片与链接输入输出 Schema。"""
 
 from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AnyHttpUrl,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 from pydantic_core import PydanticCustomError
 
 ALLOWED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
@@ -130,3 +137,36 @@ class ImageDelete(BaseModel):
 class ImageDeleteResult(BaseModel):
     deleted: bool
     deleted_count: int
+
+
+class LinkCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    url: AnyHttpUrl
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def strip_name(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+class LinkItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    project_id: int
+    brand_id: int
+    name: str
+    url: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class LinkDetail(LinkItem):
+    pass
+
+
+class LinkDeleted(BaseModel):
+    link_id: int
+    deleted: bool

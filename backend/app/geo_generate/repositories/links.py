@@ -17,6 +17,18 @@ def get_by_id(db: Session, link_id: int) -> KbLink | None:
     ).scalar_one_or_none()
 
 
+# 写操作前锁定链接行
+def get_by_id_for_update(db: Session, link_id: int) -> KbLink | None:
+    return db.execute(
+        select(KbLink)
+        .where(
+            KbLink.id == link_id,
+            KbLink.is_deleted.is_(False),
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+
+
 # 分页查询品牌下的链接列表
 def list_links(
     db: Session,
