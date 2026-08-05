@@ -30,6 +30,7 @@
 | `backend/app/geo_generate/services/knowledge.py` | `create_ai_summary_task` 改为同步执行 `execute_ai_summary`（LLM + 写版本切指针 + 任务终态） |
 | `backend/app/geo_generate/api/materials.py` | `POST .../parse` 路由；`parse-retry` 复用解析链路 |
 | `backend/app/geo_generate/api/knowledge.py` | `POST ai-summaries` 依赖注入生成域 LLM，返回终态任务 |
+| `backend/app/geo_generate/schemas/knowledge.py` | ai-summaries 响应 `status` 由 `pending` 改为 `success` / `failed`（终态任务） |
 | `backend/app/core/config.py` | 生成域 LLM 配置项 + prod 校验 |
 | `backend/requirements.txt` | 增加 `python-docx` |
 | `backend/tests/geo_generate/test_parsers.py` | 解析器纯函数单测 |
@@ -40,7 +41,7 @@
 
 ## Tasks
 
-- [ ] **T1 文档先行**：本目录 `SPEC.md` / `PLAN.md` 已创建并确认；主 SPEC（`2026-08-05-品牌知识库API设计/SPEC.md`）已同步 §2/§6/§7/§8/§17/§18；`FEATURE_CHANGES.md` 交付时补充变更条目。
+- [ ] **T1 文档先行**：本目录 `SPEC.md` / `PLAN.md` 已创建并确认；主 SPEC（`2026-08-05-品牌知识库API设计/SPEC.md`）已同步 §2/§3/§7/§8/§17/§18 与顶部更新记录（执行器措辞统一为「规格确认、代码待实施」，`40941` 描述补充 parse 场景）；本 SPEC 已补齐事务边界（§3.1/§3.2，对齐主 SPEC §13.2）、任务复用与重试语义（§3.2）、`content_hash` 口径与 OSS 下载依赖声明（§2.2）；`FEATURE_CHANGES.md` 交付时补充变更条目。
 
 - [ ] **T2 依赖与配置**
   - `requirements.txt` 增加 `python-docx`，安装到 `backend/.venv`。
@@ -67,8 +68,8 @@
   - 测试：fake transport 断言请求（system/user/model）、未配置抛错。
 
 - [ ] **T7 AI 归纳同步执行（Red-Green）**
-  - 测试先行（`tests/geo_generate/test_ai_summary_api.py`）：成功 → 写 `origin_type=ai` 版本 + 切指针 + 任务 `success`；**覆盖 `manual_locked` 项并置回 `auto`**；空项清空置 `empty`；LLM 失败 → 任务 `failed` 且知识项不动；非终态任务复用；素材非 `ready` 拒绝；响应 `status` 为 `success/failed`。
-  - 实现 `services/knowledge.py`：`execute_ai_summary`（创建/复用任务 → `rebuilding` → 组装输入（**当前知识整份 md + 素材全文**）→ LLM → `parse_knowledge_markdown` → 写 ai 版本/切指针/清空，**全量覆盖不跳过 `manual_locked`** → `success`；失败 `failed` 不落知识）；`api/knowledge.py` 依赖注入 `GenerateLlm`。
+  - 测试先行（`tests/geo_generate/test_ai_summary_api.py`）：成功 → 写 `origin_type=ai` 版本 + 切指针 + 任务 `success`；**覆盖 `manual_locked` 项并置回 `auto`**；空项清空置 `empty`；LLM 失败 → 任务 `failed` 且知识项不动；非终态任务复用**并同步执行到终态**（非跳过）；命中终态任务返回原任务；素材非 `ready` 拒绝；响应 `status` 为 `success/failed`。
+  - 实现 `services/knowledge.py`：`execute_ai_summary`（创建/复用任务 → `rebuilding` → 组装输入（**当前知识整份 md + 素材全文**）→ LLM → `parse_knowledge_markdown` → 写 ai 版本/切指针/清空，**全量覆盖不跳过 `manual_locked`** → `success`；失败 `failed` 不落知识；终态任务复用返回原任务）；`api/knowledge.py` 依赖注入 `GenerateLlm`。
   - 验证：AI 归纳测试 + 既有 `test_kb_task_api.py` / `test_knowledge_api.py` 回归（旧「创建 pending 任务」断言同步更新）。
 
 - [ ] **T8 文档与验收**

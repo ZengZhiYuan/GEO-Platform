@@ -38,20 +38,26 @@
 - 后端文件上传 / OSS 代理上传 / 文件预览下载。
 - 调用 `geo_monitoring.agents.llm`。
 
+> **OSS 下载依赖声明（验收前提）**：`download_material_bytes` 依赖 AI 中台提供素材文件下载端点。AI 中台未提供该端点前，所有解析请求都会因下载不可用进入 `parse_failed`，素材无法到达 `ready`，§1 目标 1（将素材推进到 `ready`）无法达成。**AI 中台下载端点是本主题验收的前置依赖**；解析器与解析链路仍按完整语义交付并测试，下载占位仅影响端到端就绪。
+
 ## 3. 总体设计
 
 ### 3.1 素材解析链路
 
 ```text
 POST /parse（pending / parse_failed）
-  → 素材置 parsing、清空 error_message、提交
-  → download_material_bytes(oss_id)  →  bytes
+  → 校验归属与状态 → 素材置 parsing、清空 error_message、提交状态
+  → [事务外] download_material_bytes(oss_id)  →  bytes
         │ TODO 占位：AI 中台无下载端点时抛 UnsupportedMaterialSourceError
-  → 按 material_type 选择解析器（工厂）
-  → 解析全文（规范化：去 BOM、\r\n→\n、去首尾空白）
-  → 成功：写入 parsed_content / content_hash(sha256) / parsed_at，置 ready
-  → 失败（解析异常 / 空全文 / 未实现类型 / 下载不可用）：置 parse_failed + error_message
+  → [事务外] 按 material_type 选择解析器（工厂）
+  → [事务外] 解析全文（规范化：去 BOM、\r\n→\n、去首尾空白）
+  → 成功：事务内写入 parsed_content / content_hash(sha256) / parsed_at，置 ready，提交
+  → 失败（解析异常 / 空全文 / 未实现类型 / 下载不可用）：事务内置 parse_failed + error_message，提交
 ```
+
+事务边界：素材置 `parsing` 先提交；下载与解析在事务外执行（对应主 SPEC §13.2「文件下载和解析」）；最终 `ready` / `parse_failed` 状态与解析全文在短事务内落库。
+
+`content_hash` 取**规范化后解析全文**的 SHA-256（与主 SPEC §7.4 一致）。
 
 - 不创建 `geo_brand_kb_task`。
 - 解析异常、空全文统一视为解析失败，不允许产生 `ready` 且空全文的素材。
@@ -62,20 +68,26 @@ POST /parse（pending / parse_failed）
 ```text
 POST /ai-summaries（勾选 ready 素材）
   → 校验（去重 / 归属 / status=ready）
-  → 同事务创建/复用 kb_rebuild 任务（input_hash 按 id+content_hash）
-  → 任务置 rebuilding
-  → 组装输入：模板渲染的当前知识整份 md（含既有内容，标题结构见 knowledge_template.py）
+  → 同事务创建/复用 kb_rebuild 任务（input_hash 按 id+content_hash）并置 rebuilding，提交
+  → [事务外] 组装输入：模板渲染的当前知识整份 md（含既有内容，标题结构见 knowledge_template.py）
       + 所选素材解析全文
-  → 生成域 LLM 一次调用（services/llm.py + prompts.py）
-  → 解析 LLM 输出（整份 md，复用 knowledge_md.parse_knowledge_markdown）
-  → 全量覆盖：每个模板知识项按 LLM 输出写 origin_type=ai 版本并切换指针
+  → [事务外] 生成域 LLM 一次调用（services/llm.py + prompts.py）
+  → [事务外] 解析 LLM 输出（整份 md，复用 knowledge_md.parse_knowledge_markdown）
+  → 成功：事务内全量覆盖——每个模板知识项按 LLM 输出写 origin_type=ai 版本并切换指针
       （含 update_mode=manual_locked 的人工编辑项，覆盖后 update_mode 置回 auto）；
-      空内容项清空置 empty（历史版本保留）；内容未变化跳过
-  → 任务置 success + completed_at
-  → LLM 失败 / 输出不可解析：任务置 failed + error_message，不改动知识项
+      空内容项清空置 empty（历史版本保留）；内容未变化跳过；任务置 success + completed_at，提交
+  → LLM 失败 / 输出不可解析：事务内任务置 failed + error_message，不改动知识项，提交
 ```
 
+事务边界：任务创建与置 `rebuilding` 先提交；输入组装、LLM 调用与输出解析在事务外执行（对应主 SPEC §13.2「AI 品牌知识生成」）；知识版本写入、指针切换与任务终态在同一短事务内落库。
+
 全量覆盖语义（用户确认）：AI 归纳是自动流程接管整套品牌知识，不对人工编辑项做跳过保护；归纳覆盖人工内容后知识项 `update_mode` 统一置回 `auto`。`§2.2` 的「知识项恢复为 `auto`」不提供单独手动接口，仅由 AI 归纳覆盖自然达成。
+
+任务复用与重试（明确语义）：
+
+- 相同品牌 + `ai_summarize` + 相同 `input_hash` 命中**非终态**任务时：**复用该任务并同步执行到终态**（不新建任务、不重复计数；复用不等同于跳过执行）。
+- 命中**终态**（`success` / `failed`）任务时：终态任务不原地恢复；由于本次同步执行已完成，相同 `input_hash` 不重复归纳（结果即该终态任务），直接返回现有终态任务。
+- 重试路径：`failed` 任务的 `input_hash` 不变时，再次调用返回原 `failed` 任务（不重复执行）；用户调整勾选素材（`content_hash` 变化 → `input_hash` 变化）后，以新 `input_hash` 创建新任务重试。素材重解析会更新 `content_hash`，可由此产生新 `input_hash`。
 
 ### 3.3 解析器抽象
 
@@ -154,8 +166,8 @@ class GenerateLlm:
 ## 5. 状态与幂等
 
 - 素材：`pending / parse_failed -> parsing -> ready / parse_failed`；`ready` 与 `deleting/deleted` 不允许再解析。
-- 任务：`ai_summarize` 相同品牌 + `input_hash` 命中非终态任务时复用（不重复执行）；终态任务不原地恢复。
-- LLM 失败不改动任何知识项（任务 `failed`），知识可重试归纳。
+- 任务：`ai_summarize` 相同品牌 + `input_hash` 命中非终态任务时**复用并同步执行到终态**（见 §3.2「任务复用与重试」）；终态任务不原地恢复，相同 `input_hash` 再次调用返回终态任务。
+- LLM 失败不改动任何知识项（任务 `failed`）；知识可重试归纳——以变化后的 `input_hash`（如素材重解析）创建新任务。
 
 ## 6. 依赖与配置
 

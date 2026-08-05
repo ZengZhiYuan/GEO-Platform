@@ -1,5 +1,28 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-05 素材解析与 AI 归纳执行器
+
+### 变更摘要
+
+新增素材解析与 AI 归纳执行器规格（代码待实施）：解析器抽象层（txt/markdown/docx）+ `POST /parse` 同步受理解析（`pending/parse_failed -> parsing -> ready/parse_failed`，不创建任务）；`parse-retry` 复用同一解析链路；`POST /ai-summaries` 由「创建 pending 任务」改为同步执行一次生成域 LLM 调用并**全量覆盖**写 `origin_type=ai` 知识版本、切换知识项指针（含覆盖 `manual_locked` 人工项后 `update_mode` 置回 `auto`）、任务 `pending -> rebuilding -> success/failed`；生成域自有 LLM 封装（`GEO_GENERATE_LLM_*` 配置，不依赖 `geo_monitoring.agents.llm`）与 `prompts.py` 提示词管理。
+
+### 影响范围
+
+- 规格：`docs/geo-generate/2026-08-05-素材解析与AI归纳执行器/`（`SPEC.md`、`PLAN.md`）
+- 文档：`docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`（§1 / §2.2 / §2.3 / §3 / §7.1 / §7.4 / §7.5 / §8.4 / §17.3 / §18 / §14 错误码，执行器措辞统一为「规格确认、代码待实施」）
+- 依赖：`backend/requirements.txt` 新增 `python-docx`
+- 配置：`backend/app/core/config.py` 新增 `GEO_GENERATE_LLM_BASE_URL` / `GEO_GENERATE_LLM_API_KEY` / `GEO_GENERATE_LLM_MODEL` / `GEO_GENERATE_LLM_TIMEOUT_SECONDS`（`APP_ENV=prod` 显式校验）
+
+### 验证方式
+
+- 解析器纯函数单测（txt BOM/CRLF/空文件、markdown、docx 段落+表格、未实现类型抛错）
+- 解析链路：`pending -> parse -> ready`、`parse_failed -> parse-retry -> ready`、`ready` 拒绝重复解析（40941）、下载不可用 → `parse_failed`
+- AI 归纳：成功写 `ai` 版本切指针（含覆盖 `manual_locked` 置回 `auto`）、空项清空、LLM 失败任务 `failed` 且知识不动、非终态任务复用并执行到终态、素材非 `ready` 拒绝
+- 回归：`backend/.venv/bin/python -m pytest -q backend/tests/geo_generate`
+- 局部目录检查：新目录 `SPEC.md` / `PLAN.md` 齐全、主 SPEC 引用有效；`git diff --check`
+
+> 注意：素材 OSS 文件下载（`download_material_bytes`）暂为 TODO 占位，依赖 AI 中台提供下载端点；该端点是本能力验收的前置依赖，实现前素材无法到达 `ready`。
+
 ## 2026-08-05 生成域 OSS 确认与删除
 
 ### 变更摘要

@@ -1,6 +1,6 @@
 # 品牌知识库 API 设计 SPEC
 
-> 日期：2026-08-05（更新于 2026-08-05：移除后端文件大小限制；素材与图片删除改为先 OSS 删除后提交事务；链接 URL 校验归请求层 `422`，补充链接响应结构与归属校验；品牌知识改为整份 Markdown 读写；图片创建/列表/详情/删除合并为统一图片 API——按 `brand_id` 归属、`fileList` 批量上传、唯一 `delete` 删除接口；生成域 OSS 确认与删除：`confirm_batch` 整批原子图片创建、`delete-batch` 已落地、`image_ids` `1..50`、竞品关联图 >50 → `422`；素材解析与 AI 归纳执行器落地——解析器抽象层（txt/markdown/docx）、`POST /parse` 同步受理解析、`POST /ai-summaries` 同步执行 AI 归纳并全量覆盖写知识版本、生成域自有 LLM 封装与 `prompts.py`，详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)）
+> 日期：2026-08-05（更新于 2026-08-05：移除后端文件大小限制；素材与图片删除改为先 OSS 删除后提交事务；链接 URL 校验归请求层 `422`，补充链接响应结构与归属校验；品牌知识改为整份 Markdown 读写；图片创建/列表/详情/删除合并为统一图片 API——按 `brand_id` 归属、`fileList` 批量上传、唯一 `delete` 删除接口；生成域 OSS 确认与删除：`confirm_batch` 整批原子图片创建、`delete-batch` 已落地、`image_ids` `1..50`、竞品关联图 >50 → `422`；素材解析与 AI 归纳执行器规格确认（代码待实施）——解析器抽象层（txt/markdown/docx）、`POST /parse` 同步受理解析、`POST /ai-summaries` 同步执行 AI 归纳并全量覆盖写知识版本、生成域自有 LLM 封装与 `prompts.py`，详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)）
 >
 > 状态：已确认
 >
@@ -16,14 +16,14 @@
 
 本文档定义目标品牌素材与知识库管理第一版 HTTP API，以及 API 层需要保证的鉴权、租户隔离、状态校验、事务边界、OSS 业务确认和异步任务创建规则。
 
-本期采用“资源 CRUD + 显式异步命令”，其中素材解析与 AI 归纳执行器已在第一版落地（同步受理，详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)）：
+本期采用“资源 CRUD + 显式异步命令”，其中素材解析与 AI 归纳执行器规格已在第一版确认（同步受理语义，详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)），代码待实施：
 
 - 素材、知识项、图片分组、图片、链接和竞品信息使用资源型 API。
 - AI 归纳、素材解析和素材删除联动使用显式命令。
 - 素材向量化、AI 归纳和竞品向量化统一创建真实的 `geo_brand_kb_task`。
 - 素材解析全文是唯一需要向量化的目标品牌内容；AI 归纳与人工编辑产出的品牌知识正文不向量化。
 - 平台不实现素材分片、Embedding 与向量索引写入：向量化执行器只需将待向量化内容（素材解析全文、竞品 `vector_content`）通过一个向量服务 API 调用传输过去，分片由向量服务端完成。
-- 素材解析执行器（txt/markdown/docx）与品牌知识生成器（AI 归纳一次 LLM 调用）已在第一版实现；素材向量化执行器与 `material_parsed` 任务生成暂列为 TODO，后续独立实现。
+- 素材解析执行器（txt/markdown/docx）与品牌知识生成器（AI 归纳一次 LLM 调用）规格已在第一版确认（见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)），代码待实施；素材向量化执行器与 `material_parsed` 任务生成暂列为 TODO，后续独立实现。
 - 暂缓能力不得返回模拟成功、伪造知识或伪造向量同步结果。
 
 数据库字段、约束和物理枚举以数据库设计说明书为真源；本文档只定义 API 契约和应用服务行为。
@@ -48,7 +48,7 @@
 - 品牌形象独立维护 API。
 - 后端接收文件二进制或代理上传 OSS。
 - 文件预览、下载或临时签名 URL 生成。
-- 素材 OSS 文件下载（`download_material_bytes` 暂为 TODO 占位：`oss_id -> bytes` 待 AI 中台提供下载端点后实现；解析器输入抽象已落地，见执行器 SPEC）。
+- 素材 OSS 文件下载（`download_material_bytes` 暂为 TODO 占位：`oss_id -> bytes` 待 AI 中台提供下载端点后实现；解析器输入抽象规格已确认，见执行器 SPEC）。
 - 素材向量化执行器与 `material_parsed` 素材向量化任务生成（TODO，见 §18）。
 - 向量切片、Embedding、写入、检索、删除和对账实现。
 - 竞品智能生成。
@@ -68,7 +68,7 @@ API 负责：
 - 提供任务查询。
 - 同步受理素材解析与 AI 归纳执行（见 §7.4 / §8.4）。
 
-已落地执行器：
+已定义规格的执行器（代码待实施，详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)）：
 
 - 素材解析（txt/markdown/docx）：`pending/parse_failed -> parsing -> ready/parse_failed`，不创建 `geo_brand_kb_task`。
 - AI 归纳（`kb_rebuild` 一次 LLM 调用）：`pending -> rebuilding -> success/failed`，成功时写 `origin_type=ai` 知识版本并切换知识项指针（全量覆盖，含人工编辑项）。
@@ -97,10 +97,10 @@ PostgreSQL / SQLite(test)
 前端 → OSS upload → oss_id → API → DB flush → OSS confirm → DB commit
 
 素材解析（同步受理）：
-API → 素材（pending/parse_failed）→ 解析器（txt/markdown/docx）→ 写入解析全文 → ready/parse_failed
+API → 素材（pending/parse_failed）→ 置 parsing 提交 → 下载（TODO 占位）→ 解析器（txt/markdown/docx）→ 落库解析全文 → ready/parse_failed（事务边界见 §13.2）
 
 AI 归纳（同步受理）：
-API → 勾选 ready 素材 → 同事务创建 kb_rebuild(pending) → 组装当前知识整份 md + 素材全文 → LLM 归纳（生成域封装）→ 全量覆盖写 ai 版本 → 切换知识项指针 → 任务 success
+API → 勾选 ready 素材 → 同事务创建/复用 kb_rebuild 任务并置 rebuilding → 组装当前知识整份 md + 素材全文（事务外）→ LLM 归纳（生成域封装）→ 全量覆盖写 ai 版本 → 切换知识项指针 → 任务 success（事务边界见 §13.2）
 
 后续异步业务：
 API → 同事务创建 geo_brand_kb_task(pending) → 后续执行器领取（素材向量化 / 素材删除重构 / 竞品向量化）
@@ -384,7 +384,7 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 4. confirm 成功后提交。
 5. 事务提交后才允许派发解析。
 
-响应 `data` 使用 `MaterialDetail`。解析成功只切换为 `ready`，不得由本接口自动创建 AI 知识重构任务；素材解析全文的向量化由解析执行器创建 `trigger_type=material_parsed` 的素材向量化任务处理（见 §18）。
+响应 `data` 使用 `MaterialDetail`。解析成功只切换为 `ready`，不得由本接口自动创建 AI 知识重构任务；素材解析全文的向量化由后续向量化执行器以 `trigger_type=material_parsed` 处理（见 §18），不在本接口创建。
 
 ### 7.2 素材列表
 
@@ -1045,7 +1045,7 @@ OSS confirm 与 OSS delete 是用户确认的特殊短事务步骤，严格受�
 | `40400` | 200 | 项目、目标品牌、图片品牌或业务资源不存在；跨租户同样返回该错误；资源不属于当前品牌/项目时也返回该码（不使用校验码） |
 | `40012` | 200 | 项目内品牌名称重复（**复用**监测侧既有码，竞品创建/编辑与监测品牌主数据一致） |
 | `40070` | 200 | 同项目图片分组名称重复 |
-| `40941` | 409 | 素材当前状态不允许该操作（如非 `ready` 不可删除、非 `parse_failed` 不可重试解析） |
+| `40941` | 409 | 素材当前状态不允许该操作（如非 `ready` 不可删除、非 `parse_failed` 不可重试解析、`ready`/`deleting`/`deleted` 不可再解析） |
 | `40942` | 409 | 图片分组仍有图片占用，禁止删除 |
 | `42210` | 200 | 知识内容不能为空（去除首尾空白后） |
 | `42211` | 200 | 请求中的素材 ID 列表存在重复 |
@@ -1165,9 +1165,9 @@ backend/app/geo_generate/
 
 以下能力保留稳定接口，但不在本 API 主题中实现：
 
-1. 素材 OSS 文件下载（`download_material_bytes`：`oss_id -> bytes`，待 AI 中台提供下载端点；解析器输入抽象与工厂已落地，见执行器 SPEC）。
-2. 素材向量化执行器与 `material_parsed` 素材向量化任务生成（解析执行器已落地，仅向量化延后）。
-3. PDF / `doc`（Word 97）解析器（txt/markdown/docx 已落地）。
+1. 素材 OSS 文件下载（`download_material_bytes`：`oss_id -> bytes`，待 AI 中台提供下载端点；解析器输入抽象与工厂规格已确认，见执行器 SPEC）。
+2. 素材向量化执行器与 `material_parsed` 素材向量化任务生成（解析执行器规格已确认，仅向量化延后）。
+3. PDF / `doc`（Word 97）解析器（txt/markdown/docx 规格已确认）。
 4. 竞品信息向量化：向量化执行器将竞品 `vector_content` 通过向量服务 API 调用传输入库。
 5. 任务阶段自动重试和最终失败处理。
 
