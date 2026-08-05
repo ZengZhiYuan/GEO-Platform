@@ -4,6 +4,30 @@ import pytest
 from sqlalchemy import CheckConstraint
 from sqlalchemy.exc import IntegrityError
 
+# Task 6 import 门禁：legacy ORM 类已物理删除，models.py / services.analysis 不得再暴露。
+LEGACY_MODEL_NAMES = [
+    "QueryTask",
+    "Answer",
+    "AnswerCitation",
+    "AnswerBrandResult",
+    "AnswerReasoning",
+    "AnswerProviderBrandRanking",
+    "BrandSentimentExtraction",
+    "BrandSentimentPhrase",
+    "PlatformAnalysis",
+    "MetricSnapshot",
+    "SourceStat",
+    "PromptCompetitiveness",
+]
+
+
+@pytest.mark.parametrize("name", LEGACY_MODEL_NAMES)
+def test_legacy_orm_model_is_removed(name):
+    from app.geo_monitoring import models as m
+    from app.geo_monitoring.services import analysis as a
+
+    assert not hasattr(m, name) and not hasattr(a, name)
+
 
 def test_monitoring_metadata_contains_only_expected_business_tables():
     assert find_spec("app.geo_monitoring.models") is not None
@@ -16,14 +40,16 @@ def test_monitoring_metadata_contains_only_expected_business_tables():
         "geo_brand",
         "geo_brand_alias",
         "geo_prompt_set",
+        "geo_core_keyword",
         "geo_prompt",
+        "geo_prompt_library",
         "geo_ai_platform",
         "geo_monitor_run",
         "geo_provider_batch",
-        "geo_query_task",
-        "geo_answer",
-        "geo_answer_citation",
-        "geo_answer_brand_result",
+        "geo_domain_source_type",
+        "geo_monitor_schedule",
+        "geo_monitor_schedule_execution_log",
+        "geo_project_draft",
     }
     assert expected.issubset(Base.metadata.tables)
     assert "keyword_library" not in Base.metadata.tables
@@ -36,31 +62,38 @@ def test_model_table_names_are_stable():
 
     from app.geo_monitoring.models import (
         AIPlatform,
-        Answer,
-        AnswerBrandResult,
-        AnswerCitation,
         Brand,
         BrandAlias,
+        CoreKeyword,
+        DomainSourceType,
         MonitorProject,
         MonitorRun,
+        MonitorSchedule,
+        MonitorScheduleExecutionLog,
+        ProjectDraft,
         Prompt,
+        PromptLibrary,
         PromptSet,
         ProviderBatch,
-        QueryTask,
     )
 
     assert MonitorProject.__tablename__ == "geo_monitor_project"
     assert Brand.__tablename__ == "geo_brand"
     assert BrandAlias.__tablename__ == "geo_brand_alias"
     assert PromptSet.__tablename__ == "geo_prompt_set"
+    assert CoreKeyword.__tablename__ == "geo_core_keyword"
     assert Prompt.__tablename__ == "geo_prompt"
+    assert PromptLibrary.__tablename__ == "geo_prompt_library"
     assert AIPlatform.__tablename__ == "geo_ai_platform"
     assert MonitorRun.__tablename__ == "geo_monitor_run"
     assert ProviderBatch.__tablename__ == "geo_provider_batch"
-    assert QueryTask.__tablename__ == "geo_query_task"
-    assert Answer.__tablename__ == "geo_answer"
-    assert AnswerCitation.__tablename__ == "geo_answer_citation"
-    assert AnswerBrandResult.__tablename__ == "geo_answer_brand_result"
+    assert DomainSourceType.__tablename__ == "geo_domain_source_type"
+    assert MonitorSchedule.__tablename__ == "geo_monitor_schedule"
+    assert (
+        MonitorScheduleExecutionLog.__tablename__
+        == "geo_monitor_schedule_execution_log"
+    )
+    assert ProjectDraft.__tablename__ == "geo_project_draft"
 
 
 def test_project_and_run_input_validation():
@@ -277,23 +310,6 @@ def test_monitor_run_provider_fields_have_defaults():
     assert table.c.provider_screenshot.server_default is not None
     assert table.c.provider_callback_url.nullable is True
     assert table.c.region_code.nullable is True
-
-
-def test_query_task_has_provider_tracking_columns():
-    from app.geo_monitoring.models import QueryTask
-
-    table = QueryTask.__table__
-    for column in {
-        "provider_name",
-        "provider_task_id",
-        "provider_subtask_id",
-        "provider_platform_code",
-        "provider_mode",
-        "provider_status",
-        "provider_result_json",
-        "provider_error_message",
-    }:
-        assert column in table.c
 
 
 def _seed_run(db, *, collection_source: str) -> None:

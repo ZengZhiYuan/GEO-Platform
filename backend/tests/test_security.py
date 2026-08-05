@@ -391,24 +391,35 @@ def test_provider_brand_rankings_isolated_by_tenant(
     """新排名接口必须按 project_id 做租户归属校验，禁止跨租户读取。"""
     from datetime import datetime, timezone
 
+    from app.core.id_generator_runtime import next_segment_id
     from app.geo_monitoring.models import (
         AIPlatform,
-        Answer,
-        AnswerProviderBrandRanking,
         Brand,
         MonitorProject,
         MonitorRun,
         Prompt,
         PromptSet,
-        QueryTask,
     )
     from app.geo_monitoring.observation_models import (
         CURRENT_FACT_SCHEMA_VERSION,
         CURRENT_METRIC_VERSION,
         CURRENT_NORMALIZATION_VERSION,
+        Observation,
+        ObservationAnalysisState,
+        ObservationBrand,
+    )
+    from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
+    from tests.geo_monitoring.observation_factories import (
+        ensure_fact_tables,
+        init_segment_ids,
     )
 
     with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+    with session_factory() as db:
+        ensure_fact_tables(db)
         project = MonitorProject(
             project_name="租户A排名项目", status="active", tenant_id=100
         )
@@ -472,42 +483,48 @@ def test_provider_brand_rankings_isolated_by_tenant(
         )
         db.add(run)
         db.flush()
-        task = QueryTask(
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        target_scope = next(s for s in scopes if s.brand_role == "target")
+        obs = Observation(
+            id=next_segment_id(),
+            project_id=project.id,
             run_id=run.id,
             prompt_id=prompt.id,
             platform_code="molizhishu_doubao_web",
-            idempotency_key="RUN-TENANT-A",
             status="success",
-            tenant_id=100,
-            request_json={"contains_brand": False},  # Task 5：严格快照
-        )
-        db.add(task)
-        db.flush()
-        answer = Answer(
-            task_id=task.id,
-            platform_code="molizhishu_doubao_web",
-            prompt_id=prompt.id,
-            raw_text="回答",
-            normalized_text="回答",
+            is_valid=True,
+            contains_brand=False,  # Task 5：自然结果快照
+            raw_text="目标品牌",
+            normalized_text="目标品牌",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
             collected_at=now,
-            tenant_id=100,
         )
-        db.add(answer)
+        db.add(obs)
         db.flush()
         db.add(
-            AnswerProviderBrandRanking(
-                answer_id=answer.id,
-                provider_name="molizhishu",
-                brand_id=target.id,
-                provider_brand_name="目标品牌",
-                normalized_brand_name="目标品牌",
-                is_target=True,
-                in_all_rankings=True,
-                in_competitor_rankings=False,
-                all_rank=1,
-                effective_rank=1,
-                effective_rank_source="all_rankings",
-                tenant_id=100,
+            ObservationAnalysisState(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                observation_brand_id=None,
+                analyzer_code="brand",
+                status="success",
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
+            )
+        )
+        db.add(
+            ObservationBrand(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                run_brand_scope_id=target_scope.id,
+                is_mentioned=True,
+                mention_count=1,
+                first_position=0,
+                rank_no=1,
+                rank_source="provider",
+                rank_source_detail="all_rankings",
+                in_provider_global_ranking=True,
+                source_rank_json={"all_rank": 1},
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
             )
         )
         db.commit()
