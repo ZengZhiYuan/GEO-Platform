@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.response import paginate, success
 from app.geo_monitoring.observation_models import MAX_FACT_ID, MIN_FACT_ID
-from app.geo_monitoring.schemas import AnswerRead
 from app.geo_monitoring.services import answers as answer_service
 
 router = APIRouter()

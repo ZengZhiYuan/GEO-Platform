@@ -16,7 +16,6 @@ from app.geo_monitoring.services.analysis_scope import (
 from app.geo_monitoring.services.analytics_cache import cache_aside_get_or_build
 from app.geo_monitoring.services.exports import csv_file_response
 from app.geo_monitoring.services.observation_readers import resolve_reader_scope
-from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.prompt_taxonomy_filter import (
     normalize_id_list,
     taxonomy_cache_params,

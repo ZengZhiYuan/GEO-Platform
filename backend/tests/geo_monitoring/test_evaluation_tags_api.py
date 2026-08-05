@@ -13,12 +13,10 @@ from openai import APITimeoutError
 from app.geo_monitoring.agents.llm import AgentLLMConfig, create_agent_llm_client
 from app.geo_monitoring.models import (
     AIPlatform,
-    Answer,
     MonitorProject,
     MonitorRun,
     Prompt,
     PromptSet,
-    QueryTask,
 )
 from app.geo_monitoring.schemas import EvaluationTagsOut
 from app.geo_monitoring.services import evaluation_tags as evaluation_tags_service
@@ -55,6 +53,15 @@ def _llm_client(responses: list[Any]):
 
 
 def _seed_prompt_with_tagged_answers(db) -> dict[str, Any]:
+    """Task 5：事实 schema Run + 每平台 1 条 all_valid Observation。"""
+    from app.core.id_generator_runtime import next_segment_ids
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+
     project = MonitorProject(
         project_name="评价标签测试",
         industry="文旅演艺",
@@ -91,6 +98,7 @@ def _seed_prompt_with_tagged_answers(db) -> dict[str, Any]:
             )
         )
 
+    now = datetime.now(timezone.utc)
     run = MonitorRun(
         run_no="RUN-TAGS",
         project_id=project.id,
@@ -104,38 +112,36 @@ def _seed_prompt_with_tagged_answers(db) -> dict[str, Any]:
         expected_query_count=2,
         succeeded_tasks=2,
         valid_answer_count=2,
+        completed_at=now,
+        finished_at=now,
+        collection_source="official",
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="passed",
     )
     db.add(run)
     db.flush()
 
-    now = datetime.now(timezone.utc)
     answer_texts = (
         "宋城演艺演出非常精彩，舞台视觉效果震撼，票价性价比也不错。",
         "交通很方便，演出质量高，适合全家一起观看，沉浸体验很好。",
     )
-    for index, (platform_code, text) in enumerate(
-        zip(("qwen", "deepseek"), answer_texts, strict=True)
-    ):
-        task = QueryTask(
-            run_id=run.id,
-            prompt_id=prompt.id,
-            platform_code=platform_code,
-            idempotency_key=f"tags-{run.id}-{index}",
-            status="success",
-            completed_at=now,
-            finished_at=now,
-            request_json={"contains_brand": False},  # Task 5：严格快照
-        )
-        db.add(task)
-        db.flush()
+    for platform_code, text in zip(("qwen", "deepseek"), answer_texts, strict=True):
         db.add(
-            Answer(
-                task_id=task.id,
-                platform_code=platform_code,
+            Observation(
+                id=next_segment_ids(1)[0],
+                project_id=project.id,
+                run_id=run.id,
                 prompt_id=prompt.id,
+                platform_code=platform_code,
+                status="success",
+                is_valid=True,
+                contains_brand=True,
                 raw_text=text,
                 normalized_text=text,
                 model_name=f"{platform_code}-model",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
                 collected_at=now,
             )
         )
@@ -144,6 +150,15 @@ def _seed_prompt_with_tagged_answers(db) -> dict[str, Any]:
 
 
 def _seed_prompt_with_neutral_answers(db, *, answer_count: int = 3) -> dict[str, Any]:
+    """Task 5：事实 schema Run + 每平台 1 条 all_valid Observation。"""
+    from app.core.id_generator_runtime import next_segment_ids
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+
     project = MonitorProject(
         project_name="评价标签 LLM 测试",
         industry="文旅演艺",
@@ -181,6 +196,7 @@ def _seed_prompt_with_neutral_answers(db, *, answer_count: int = 3) -> dict[str,
             )
         )
 
+    now = datetime.now(timezone.utc)
     run = MonitorRun(
         run_no="RUN-TAGS-NEUTRAL",
         project_id=project.id,
@@ -194,33 +210,33 @@ def _seed_prompt_with_neutral_answers(db, *, answer_count: int = 3) -> dict[str,
         expected_query_count=answer_count,
         succeeded_tasks=answer_count,
         valid_answer_count=answer_count,
+        completed_at=now,
+        finished_at=now,
+        collection_source="official",
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="passed",
     )
     db.add(run)
     db.flush()
 
-    now = datetime.now(timezone.utc)
     for index in range(answer_count):
         platform_code = platform_codes[index]
-        task = QueryTask(
-            run_id=run.id,
-            prompt_id=prompt.id,
-            platform_code=platform_code,
-            idempotency_key=f"tags-neutral-{run.id}-{platform_code}",
-            status="success",
-            completed_at=now,
-            finished_at=now,
-            request_json={"contains_brand": False},  # Task 5：严格快照
-        )
-        db.add(task)
-        db.flush()
         db.add(
-            Answer(
-                task_id=task.id,
-                platform_code=platform_code,
+            Observation(
+                id=next_segment_ids(1)[0],
+                project_id=project.id,
+                run_id=run.id,
                 prompt_id=prompt.id,
+                platform_code=platform_code,
+                status="success",
+                is_valid=True,
+                contains_brand=True,
                 raw_text=f"这是第 {index + 1} 条普通用户反馈，没有预置关键词。",
                 normalized_text=f"这是第 {index + 1} 条普通用户反馈，没有预置关键词。",
                 model_name=f"{platform_code}-model",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
                 collected_at=now,
             )
         )
@@ -288,12 +304,21 @@ def test_evaluation_tags_platform_codes_filter(client, session_factory):
 
 def test_evaluation_tags_run_id_filter(client, session_factory):
     with session_factory() as db:
+        from app.core.id_generator_runtime import next_segment_ids
+        from app.geo_monitoring.observation_models import (
+            CURRENT_FACT_SCHEMA_VERSION,
+            CURRENT_METRIC_VERSION,
+            CURRENT_NORMALIZATION_VERSION,
+            Observation,
+        )
+
         seeded = _seed_prompt_with_tagged_answers(db)
         older_run = db.get(MonitorRun, seeded["run_id"])
         older_run.status = "completed"
         older_run.analysis_status = "completed"
         older_run.completed_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
+        now = datetime(2026, 6, 1, tzinfo=timezone.utc)
         newer_run = MonitorRun(
             run_no="RUN-TAGS-NEW",
             project_id=seeded["project_id"],
@@ -307,31 +332,30 @@ def test_evaluation_tags_run_id_filter(client, session_factory):
             expected_query_count=1,
             succeeded_tasks=1,
             valid_answer_count=1,
-            completed_at=datetime(2026, 6, 1, tzinfo=timezone.utc),
+            completed_at=now,
+            finished_at=now,
+            collection_source="official",
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="passed",
         )
         db.add(newer_run)
         db.flush()
-        now = datetime(2026, 6, 1, tzinfo=timezone.utc)
-        task = QueryTask(
-            run_id=newer_run.id,
-            prompt_id=seeded["prompt_id"],
-            platform_code="qwen",
-            idempotency_key=f"tags-new-{newer_run.id}",
-            status="success",
-            completed_at=now,
-            finished_at=now,
-            request_json={"contains_brand": False},  # Task 5：严格快照
-        )
-        db.add(task)
-        db.flush()
         db.add(
-            Answer(
-                task_id=task.id,
-                platform_code="qwen",
+            Observation(
+                id=next_segment_ids(1)[0],
+                project_id=seeded["project_id"],
+                run_id=newer_run.id,
                 prompt_id=seeded["prompt_id"],
+                platform_code="qwen",
+                status="success",
+                is_valid=True,
+                contains_brand=True,
                 raw_text="交通便利，停车方便。",
                 normalized_text="交通便利，停车方便。",
                 model_name="qwen-model",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
                 collected_at=now,
             )
         )
@@ -370,9 +394,15 @@ def test_evaluation_tags_run_id_belongs_to_other_project(client, session_factory
 
 def test_evaluation_tags_time_range_filter(client, session_factory):
     with session_factory() as db:
+        from app.geo_monitoring.observation_models import Observation
+
         seeded = _seed_prompt_with_tagged_answers(db)
-        answers = db.query(Answer).filter(Answer.prompt_id == seeded["prompt_id"]).all()
-        by_platform = {answer.platform_code: answer for answer in answers}
+        observations = (
+            db.query(Observation)
+            .filter(Observation.prompt_id == seeded["prompt_id"])
+            .all()
+        )
+        by_platform = {obs.platform_code: obs for obs in observations}
         early_time = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
         late_time = datetime(2026, 1, 2, 10, 0, tzinfo=timezone.utc)
         by_platform["qwen"].collected_at = early_time
@@ -396,10 +426,14 @@ def test_evaluation_tags_time_range_filter(client, session_factory):
 
 def test_evaluation_tags_no_matching_tags_returns_empty_items(client, session_factory):
     with session_factory() as db:
+        from app.geo_monitoring.observation_models import Observation
+
         seeded = _seed_prompt_with_tagged_answers(db)
-        for answer in db.query(Answer).filter(Answer.prompt_id == seeded["prompt_id"]):
-            answer.raw_text = "没有任何评价关键词的普通回复。"
-            answer.normalized_text = answer.raw_text
+        for obs in db.query(Observation).filter(
+            Observation.prompt_id == seeded["prompt_id"]
+        ):
+            obs.raw_text = "没有任何评价关键词的普通回复。"
+            obs.normalized_text = obs.raw_text
         db.commit()
 
     payload = client.get(
@@ -637,7 +671,15 @@ def test_evaluation_tags_llm_error_does_not_leak_api_key(
 
 
 def _seed_five_run_neutral_answers(db) -> dict[str, Any]:
-    """五日各 1 条回答，供构造相同 min/max Answer ID、不同中间集合的 scope。"""
+    """五日各 1 条回答（Observation 事实），供构造相同 min/max ID、不同中间集合的 scope。"""
+    from app.core.id_generator_runtime import next_segment_ids
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+
     project = MonitorProject(
         project_name="评价标签期间缓存",
         industry="文旅演艺",
@@ -675,7 +717,7 @@ def _seed_five_run_neutral_answers(db) -> dict[str, Any]:
     )
 
     run_ids: list[int] = []
-    answer_ids: list[int] = []
+    observation_ids: list[int] = []
     for day in range(1, 6):
         completed_at = datetime(2026, 7, day, 12, 0, 0)
         run = MonitorRun(
@@ -693,40 +735,40 @@ def _seed_five_run_neutral_answers(db) -> dict[str, Any]:
             valid_answer_count=1,
             completed_at=completed_at,
             finished_at=completed_at,
+            collection_source="official",
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="passed",
         )
         db.add(run)
         db.flush()
         run_ids.append(run.id)
-        task = QueryTask(
+        observation = Observation(
+            id=next_segment_ids(1)[0],
+            project_id=project.id,
             run_id=run.id,
             prompt_id=prompt.id,
             platform_code="qwen",
-            idempotency_key=f"tags-period-{run.id}",
             status="success",
-            completed_at=completed_at,
-            finished_at=completed_at,
-        )
-        db.add(task)
-        db.flush()
-        answer = Answer(
-            task_id=task.id,
-            platform_code="qwen",
-            prompt_id=prompt.id,
+            is_valid=True,
+            contains_brand=True,
             raw_text=f"第 {day} 天普通反馈，无预置关键词。",
             normalized_text=f"第 {day} 天普通反馈，无预置关键词。",
             model_name="qwen-model",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
             collected_at=completed_at,
         )
-        db.add(answer)
+        db.add(observation)
         db.flush()
-        answer_ids.append(answer.id)
+        observation_ids.append(observation.id)
 
     db.commit()
     return {
         "project_id": project.id,
         "prompt_id": prompt.id,
         "run_ids": run_ids,
-        "answer_ids": answer_ids,
+        "observation_ids": observation_ids,
         "anchor_run_id": run_ids[-1],
     }
 
@@ -734,26 +776,33 @@ def _seed_five_run_neutral_answers(db) -> dict[str, Any]:
 def test_evaluation_tags_llm_cache_misses_for_scopes_with_same_answer_id_bounds(
     session_factory, monkeypatch
 ):
-    """相同 min/max Answer ID、不同中间集合的 scope 不得命中同一 LLM 缓存。"""
-    with session_factory() as db:
-        seeded = _seed_five_run_neutral_answers(db)
-        answer_ids = seeded["answer_ids"]
-        run_ids = seeded["run_ids"]
+    """相同 min/max Observation ID、不同中间集合的 scope 不得命中同一 LLM 缓存。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_five_run_neutral_answers(db)
+            observation_ids = seeded["observation_ids"]
+            run_ids = seeded["run_ids"]
+    finally:
+        shutdown_id_generator()
 
     # 集合 A: ids[0], ids[1], ids[4]；集合 B: ids[0], ids[3], ids[4]
     # 二者 len/min/max 相同，旧 fingerprint 会碰撞。
     set_a = (run_ids[0], run_ids[1], run_ids[4])
     set_b = (run_ids[0], run_ids[3], run_ids[4])
-    assert {answer_ids[0], answer_ids[1], answer_ids[4]} != {
-        answer_ids[0],
-        answer_ids[3],
-        answer_ids[4],
+    assert {observation_ids[0], observation_ids[1], observation_ids[4]} != {
+        observation_ids[0],
+        observation_ids[3],
+        observation_ids[4],
     }
-    assert min(answer_ids[0], answer_ids[1], answer_ids[4]) == min(
-        answer_ids[0], answer_ids[3], answer_ids[4]
+    assert min(observation_ids[0], observation_ids[1], observation_ids[4]) == min(
+        observation_ids[0], observation_ids[3], observation_ids[4]
     )
-    assert max(answer_ids[0], answer_ids[1], answer_ids[4]) == max(
-        answer_ids[0], answer_ids[3], answer_ids[4]
+    assert max(observation_ids[0], observation_ids[1], observation_ids[4]) == max(
+        observation_ids[0], observation_ids[3], observation_ids[4]
     )
 
     llm_payload = {"items": [{"tag": "缓存隔离标签", "answer_indexes": [0, 1, 2]}]}
@@ -813,20 +862,22 @@ def test_evaluation_tags_llm_input_capped_by_max_answers(
     client, session_factory, monkeypatch
 ):
     with session_factory() as db:
+        from app.geo_monitoring.observation_models import Observation
+
         seeded = _seed_prompt_with_neutral_answers(db, answer_count=3)
-        answers = (
-            db.query(Answer)
-            .filter(Answer.prompt_id == seeded["prompt_id"])
-            .order_by(Answer.id)
+        observations = (
+            db.query(Observation)
+            .filter(Observation.prompt_id == seeded["prompt_id"])
+            .order_by(Observation.id)
             .all()
         )
         base = datetime(2026, 7, 1, 12, 0, 0, tzinfo=timezone.utc)
         # 最旧 / 中间 / 最新：截断后应只保留最新 2 条（collected_at DESC, id DESC）
-        answers[0].collected_at = base
-        answers[1].collected_at = base + timedelta(hours=1)
-        answers[2].collected_at = base + timedelta(hours=2)
+        observations[0].collected_at = base
+        observations[1].collected_at = base + timedelta(hours=1)
+        observations[2].collected_at = base + timedelta(hours=2)
         db.commit()
-        newest_ids = {answers[2].id, answers[1].id}
+        newest_ids = {observations[2].id, observations[1].id}
 
     transport = FakeTransport(
         [
@@ -881,4 +932,213 @@ def test_evaluation_tags_llm_input_capped_by_max_answers(
     assert user_content.count("[1]") == 1
     assert "[2]" not in user_content
     assert newest_ids  # newest two answers must be the ones truncated into LLM input
+
+
+# ---------------------------------------------------------------------------
+# Task 5（读取回退单一化）：evaluation-tags 数据源迁移到 Observation 事实
+# ---------------------------------------------------------------------------
+
+
+def _seed_evaluation_observation_run(db) -> dict[str, Any]:
+    """纯 Observation 事实种子：2 个 Run × 各 1 条 qwen Observation（1 条命中规则标签）。
+
+    geo_observation 有 (run_id, prompt_id, platform_code) 唯一约束，同一
+    Run 下同平台只能有 1 条 Observation，故用 2 个 Run 表达 2 条回答。
+    Task 6 后 legacy Answer / QueryTask 已删除，evaluation-tags 只可能走
+    Observation 事实链（test_evaluation_tags_read_observations_not_answers）。
+    """
+    from app.core.id_generator_runtime import next_segment_ids
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+
+    project = MonitorProject(
+        project_name="评价标签 Observation 测试",
+        industry="文旅演艺",
+        status="active",
+    )
+    db.add(project)
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="标签集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="q1",
+        prompt_text="宋城演艺怎么样？",
+        prompt_type="brand_sentiment",
+    )
+    db.add(prompt)
+    db.flush()
+
+    db.add(
+        AIPlatform(
+            platform_code="qwen",
+            platform_name="qwen",
+            model_name="qwen-model",
+            enabled=True,
+        )
+    )
+
+    now = datetime.now(timezone.utc)
+    run_ids: list[int] = []
+    for day_offset, text in (
+        (2, "交通便利，停车方便，地铁直达。"),
+        (1, "没有任何评价关键词的普通回复。"),
+    ):
+        completed_at = now - timedelta(days=day_offset)
+        run = MonitorRun(
+            run_no=f"RUN-TAGS-OBS-{day_offset}",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+            completed_at=completed_at,
+            finished_at=completed_at,
+            collection_source="official",
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="passed",
+        )
+        db.add(run)
+        db.flush()
+        run_ids.append(run.id)
+        db.add(
+            Observation(
+                id=next_segment_ids(1)[0],
+                project_id=project.id,
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code="qwen",
+                status="success",
+                is_valid=True,
+                contains_brand=True,
+                raw_text=text,
+                normalized_text=text,
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+                collected_at=completed_at,
+            )
+        )
+    db.commit()
+    return {
+        "project_id": project.id,
+        "prompt_id": prompt.id,
+        "run_id": run_ids[-1],
+        "obs_count": 2,
+        "tagged_count": 1,
+    }
+
+
+def test_evaluation_tags_read_observations_not_answers(client, session_factory):
+    """Task 5：evaluation-tags 数据源必须是 Observation 事实而非 legacy Answer。
+
+    时间边界让 scope 收敛为两 Run 完整 cohort：无边界时 latest_snapshot 只取
+    锚点 Run，2 条 qwen Observation（分属 2 Run，因 geo_observation 的
+    (run_id, prompt_id, platform_code) 唯一约束）无法同时入窗。
+    """
+    with session_factory() as db:
+        seeded = _seed_evaluation_observation_run(db)
+        now = datetime.now(timezone.utc)
+        start_at = (now - timedelta(days=3)).isoformat()
+        end_at = now.isoformat()
+    payload = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/"
+        f"conversation-questions/{seeded['prompt_id']}/evaluation-tags",
+        params={"platform_codes": "qwen", "start_at": start_at, "end_at": end_at},
+    ).json()
+    assert payload["code"] == 0, payload
+    data = payload["data"]
+    assert data["answer_count"] == seeded["obs_count"]
+    assert sum(item["count"] for item in data["items"]) == seeded["tagged_count"]
+    assert data["items"][0]["tag"] == "交通便利"
+
+
+def _seed_legacy_only_project(db) -> dict[str, Any]:
+    """仅含未回填旧 Run（fact_schema_version=None、无 Observation 事实）的项目。"""
+    project = MonitorProject(
+        project_name="评价标签 legacy 窗口",
+        industry="文旅演艺",
+        status="active",
+    )
+    db.add(project)
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="旧集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="q1",
+        prompt_text="宋城演艺怎么样？",
+    )
+    db.add(prompt)
+    db.flush()
+
+    db.add(
+        AIPlatform(
+            platform_code="qwen",
+            platform_name="qwen",
+            model_name="qwen-model",
+            enabled=True,
+        )
+    )
+
+    now = datetime.now(timezone.utc)
+    run = MonitorRun(
+        run_no="RUN-TAGS-LEGACY",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=["qwen"],
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        total_tasks=1,
+        expected_query_count=1,
+        succeeded_tasks=1,
+        valid_answer_count=1,
+        completed_at=now,
+        finished_at=now,
+    )
+    db.add(run)
+    db.flush()
+    # Task 6：legacy QueryTask/Answer 已删除；unavailable 由「无 fact 版本且无
+    # Observation 事实」表达，不再需要 legacy 行。
+    db.commit()
+    return {"project_id": project.id, "prompt_id": prompt.id, "run_id": run.id}
+
+
+def test_legacy_only_window_returns_unavailable(client, session_factory):
+    """Task 5：仅含 legacy（未回填）Run 的窗口不得静默回退旧表读取，返回 unavailable。"""
+    with session_factory() as db:
+        seeded = _seed_legacy_only_project(db)
+    payload = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/dashboard/overview"
+    ).json()
+    assert payload["code"] == 0, payload
+    assert payload["data"]["data_status"] == "unavailable"
 

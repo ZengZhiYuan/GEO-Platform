@@ -1,6 +1,5 @@
 """提示词集与提示词服务。"""
 
-from datetime import datetime
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Sequence
@@ -345,12 +344,6 @@ def delete_prompt(db: Session, prompt_id: int) -> None:
     prompt = get_prompt(db, prompt_id)
     prompt_set = get_prompt_set(db, prompt.prompt_set_id)
     _require_draft(prompt_set)
-    if prompt_repo.has_query_tasks(db, prompt_id):
-        raise BusinessException(
-            message="提示词已被监测任务引用，无法删除",
-            code=40907,
-            status_code=409,
-        )
     prompt.is_deleted = True
     prompt.deleted_at = now_store()
     prompt_set.prompt_count = max(0, prompt_set.prompt_count - 1)
