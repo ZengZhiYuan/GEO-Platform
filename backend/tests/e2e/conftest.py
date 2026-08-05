@@ -11,7 +11,11 @@ import pytest
 import respx
 from sqlalchemy import select
 
-from app.geo_monitoring.models import AIPlatform, QueryTask
+from app.geo_monitoring.models import AIPlatform
+from app.geo_monitoring.observation_models import (
+    CURRENT_FACT_SCHEMA_VERSION,
+    Observation,
+)
 from app.geo_monitoring.services import collection as collection_service
 from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
 from tests.geo_monitoring.agents.test_graph import FakeLLMClient
@@ -126,23 +130,18 @@ def register_qwen_success_route(
 
 async def drain_run_collection(session_factory, run_id: int) -> None:
     with session_factory() as db:
-        task_ids = list(
+        observation_ids = list(
             db.execute(
-                select(QueryTask.id).where(
-                    QueryTask.run_id == run_id,
-                    QueryTask.is_deleted.is_(False),
-                )
+                select(Observation.id).where(Observation.run_id == run_id)
             )
             .scalars()
             .all()
         )
-    for task_id in task_ids:
-        attempts = 0
-        while attempts < 5:
-            attempts += 1
-            result = await collection_service.execute_query_task(task_id)
-            if not result.should_retry:
-                break
+    for observation_id in observation_ids:
+        await collection_service.execute_observation(
+            observation_id,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        )
 
 
 def drain_run_collection_sync(session_factory, run_id: int) -> None:

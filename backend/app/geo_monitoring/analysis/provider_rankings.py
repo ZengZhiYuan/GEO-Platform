@@ -305,38 +305,24 @@ def rank_source_for(collection_source: str | None) -> str:
     return RANK_SOURCE_MOLIZHISHU if collection_source == "molizhishu" else RANK_SOURCE_LOCAL
 
 
-def build_brand_mentions(
-    answer: Any,
-    *,
-    collection_source: str | None,
-) -> tuple[BrandMentionInput, ...]:
-    """从 Answer ORM 构建 BrandMentionInput 列表。
+def build_brand_mentions(answer: Any) -> tuple[BrandMentionInput, ...]:
+    """从 Observation 品牌事实视图构建 BrandMentionInput 列表。
 
-    molizhishu 运行时，按 brand_id 将 geo_answer_provider_brand_ranking 的
-    effective_rank 注入对应品牌；其它来源 effective_rank 留空，使用本地排名口径。
+    ``answer.brand_results`` 由 ``services.analysis.load_run_context`` 挂载的
+    ``_ObservationBrandView`` 提供：molizhishu 运行时视图已携带 provider
+    effective_rank（归一化期写入 ObservationBrand.rank_no），直接透传；
+    其它来源 effective_rank 留空，使用本地 first_position 相对排名口径。
     """
-    if collection_source == "molizhishu":
-        # 同一 Answer 下一个 brand_id 可能映射多条 provider 别名排名行；
-        # 取最小有效 effective_rank（最优名次），None 行不参与覆盖。
-        rank_by_brand: dict[int, int] = {}
-        for row in getattr(answer, "provider_brand_rankings", None) or []:
-            if row.brand_id is None or row.effective_rank is None:
-                continue
-            current = rank_by_brand.get(row.brand_id)
-            if current is None or row.effective_rank < current:
-                rank_by_brand[row.brand_id] = row.effective_rank
-    else:
-        rank_by_brand = {}
     return tuple(
         BrandMentionInput(
-            brand_id=result.brand_id,
-            is_mentioned=result.is_mentioned,
-            mention_count=result.mention_count,
-            first_position=result.first_position,
-            sentiment=result.sentiment,
-            effective_rank=rank_by_brand.get(result.brand_id),
+            brand_id=view.brand_id,
+            is_mentioned=view.is_mentioned,
+            mention_count=view.mention_count,
+            first_position=view.first_position,
+            sentiment=view.sentiment,
+            effective_rank=view.effective_rank,
         )
-        for result in (getattr(answer, "brand_results", None) or [])
+        for view in (getattr(answer, "brand_results", None) or [])
     )
 
 

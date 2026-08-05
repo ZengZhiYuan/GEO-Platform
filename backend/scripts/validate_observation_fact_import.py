@@ -31,7 +31,7 @@ _FACT_TABLES_WITH_ID = (
     "geo_run_brand_scope",
     "geo_observation_brand",
     "geo_observation_citation",
-    "geo_observation_sentiment_phrase",
+    "geo_brand_sentiment_phrase",
     "geo_observation_analysis_state",
     "geo_platform_insight",
 )

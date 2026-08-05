@@ -420,16 +420,22 @@ def test_build_agent_llm_config_returns_explicit_settings(tmp_path):
 
 
 def test_run_analysis_accepts_explicit_fake_llm_client(session_factory, monkeypatch):
+    from app.core.id_generator_runtime import shutdown_id_generator
     from tests.geo_monitoring.agents.test_graph import FakeLLMClient, _seed_run
+    from tests.geo_monitoring.observation_factories import init_segment_ids
 
-    llm = FakeLLMClient()
-    with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen",))
+    init_segment_ids(session_factory)
+    try:
+        llm = FakeLLMClient()
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen",))
 
-    with session_factory() as db:
-        result = run_analysis(db, seeded["run_id"], llm_client=llm)
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
 
-    assert result["analysis_status"] in {"completed", "partial_success", "failed", "skipped"}
+        assert result["analysis_status"] in {"completed", "partial_success", "failed", "skipped"}
+    finally:
+        shutdown_id_generator()
 
 
 def test_extra_body_passed_on_main_call():

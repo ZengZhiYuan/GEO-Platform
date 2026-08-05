@@ -25,7 +25,7 @@ def test_context_attaches_site_name(session_factory, rich_analyzed_run):
     with session_factory() as db:
         ctx = build_report_context(db, rich_analyzed_run["run_id"])
 
-    # sources（来自 SourceStat）按 domain 补 site_name
+    # sources（来自 ObservationCitation）按 domain 补 site_name
     assert any(s.get("site_name") for s in ctx["sources"])
     # citation dict 带 site_name
     assert any(

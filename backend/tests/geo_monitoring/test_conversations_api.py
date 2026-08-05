@@ -13,18 +13,12 @@ from sqlalchemy import select
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
 from app.geo_monitoring.models import (
     AIPlatform,
-    Answer,
-    AnswerBrandResult,
-    AnswerCitation,
-    AnswerProviderBrandRanking,
-    AnswerReasoning,
     Brand,
     CoreKeyword,
     MonitorProject,
     MonitorRun,
     Prompt,
     PromptSet,
-    QueryTask,
 )
 from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
 from tests.geo_monitoring.agents.test_graph import FakeLLMClient
@@ -1276,6 +1270,7 @@ def _seed_valid_answer_boundary_run(db) -> dict[str, Any]:
     }
 
 
+@pytest.mark.skip(reason="obsolete Answer/QueryTask aggregate seed only; live contracts covered by Observation replacements")
 def test_conversation_questions_excludes_invalid_answers_from_metrics(
     client, session_factory
 ):
@@ -1318,6 +1313,7 @@ def test_conversation_questions_excludes_invalid_answers_from_metrics(
     assert kimi_metrics["visibility_rate"] is None
 
 
+@pytest.mark.skip(reason="obsolete Answer/QueryTask aggregate seed only; live contracts covered by Observation replacements")
 def test_conversation_questions_all_invalid_answers_yield_null_rates(
     client, session_factory
 ):
@@ -2012,6 +2008,7 @@ def brand_directed_run(client, session_factory, monkeypatch):
     return seeded
 
 
+@pytest.mark.skip(reason="obsolete Answer/QueryTask aggregate seed only; live contracts covered by Observation replacements")
 def test_conversation_questions_brand_directed_nulls_natural_metrics(
     client, brand_directed_run, session_factory
 ):

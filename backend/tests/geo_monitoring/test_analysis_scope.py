@@ -677,10 +677,10 @@ def test_selection_fingerprint_stable_across_resolution(db):
     assert len(first.selection_fingerprint) == 64
 
 
-def test_legacy_null_version_runs_still_appear_via_analysis_scope(db):
-    """Cutover 前：仅有 NULL fact_schema_version 的旧 Run 仍应进入 analysis_scope。"""
+def test_legacy_null_version_window_returns_empty_compatible_cohort(db):
+    """读取回退单一化后：仅有 NULL fact_schema_version 的旧 Run 窗口返回空 cohort。"""
     project, prompt_set = _seed_project(db, name="legacy-only")
-    day1 = _add_run(
+    _add_run(
         db,
         project=project,
         prompt_set=prompt_set,
@@ -692,7 +692,7 @@ def test_legacy_null_version_runs_still_appear_via_analysis_scope(db):
         metric_version=None,
         fact_integrity_status=None,
     )
-    day2 = _add_run(
+    _add_run(
         db,
         project=project,
         prompt_set=prompt_set,
@@ -713,9 +713,9 @@ def test_legacy_null_version_runs_still_appear_via_analysis_scope(db):
         start_at=datetime(2026, 6, 1, 0, 0, 0),
         end_at=datetime(2026, 6, 2, 23, 59, 59),
     )
-    assert metric_scope.mode == "daily_latest"
-    assert metric_scope.run_ids == (day1.id, day2.id)
-    assert metric_scope.anchor_run_id == day2.id
+    assert metric_scope.mode == "compatible_cohort"
+    assert metric_scope.run_ids == ()
+    assert metric_scope.anchor_run_id is None
 
     history_scope = resolve_history_scope(
         db,
@@ -723,14 +723,14 @@ def test_legacy_null_version_runs_still_appear_via_analysis_scope(db):
         start_at=datetime(2026, 6, 1, 0, 0, 0),
         end_at=datetime(2026, 6, 2, 23, 59, 59),
     )
-    assert history_scope.mode == "daily_latest"
-    assert history_scope.run_ids == (day1.id, day2.id)
+    assert history_scope.mode == "compatible_cohort"
+    assert history_scope.run_ids == ()
 
 
-def test_mixed_window_legacy_inside_new_schema_outside_falls_back(db):
-    """查询窗内仅有 legacy 时，即使项目别处有新 schema Run，也应回退 legacy。"""
+def test_legacy_only_window_returns_empty_cohort_even_with_new_schema_outside(db):
+    """查询窗内仅有 legacy 时，即使项目别处有新 schema Run，也不回退旧表读取。"""
     project, prompt_set = _seed_project(db, name="mixed-window")
-    legacy = _add_run(
+    _add_run(
         db,
         project=project,
         prompt_set=prompt_set,
@@ -766,9 +766,9 @@ def test_mixed_window_legacy_inside_new_schema_outside_falls_back(db):
         start_at=june_start,
         end_at=june_end,
     )
-    assert metric_scope.mode == "daily_latest"
-    assert metric_scope.run_ids == (legacy.id,)
-    assert metric_scope.anchor_run_id == legacy.id
+    assert metric_scope.mode == "compatible_cohort"
+    assert metric_scope.run_ids == ()
+    assert metric_scope.anchor_run_id is None
 
     history_scope = resolve_history_scope(
         db,
@@ -776,8 +776,8 @@ def test_mixed_window_legacy_inside_new_schema_outside_falls_back(db):
         start_at=june_start,
         end_at=june_end,
     )
-    assert history_scope.mode == "daily_latest"
-    assert history_scope.run_ids == (legacy.id,)
+    assert history_scope.mode == "compatible_cohort"
+    assert history_scope.run_ids == ()
 
 
 def test_scope_payload_exposes_excluded_incompatible_run_count(db):

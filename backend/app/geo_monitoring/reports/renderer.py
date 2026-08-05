@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal
-from html import escape
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -16,21 +15,11 @@ from sqlalchemy.orm import Session
 
 from app.geo_monitoring.models import (
     AIPlatform,
-    CoreKeyword,
-    MonitorProject,
-    MonitorRun,
-    Prompt,
 )
 from app.geo_monitoring.reports.html_renderer import render_html_from_context
 from app.geo_monitoring.reports.template_builder import (
-    build_appendix_rows,
-    build_platform_source_top_tables,
-    compute_overall_kpis,
     target_brand_score,
-    tier_explanation,
 )
-from app.geo_monitoring.reports.template_builder import _extract_brand_metrics
-from app.geo_monitoring.reports.template_builder import _pooled_brand_metric_counts
 from app.geo_monitoring.services.metadata import resolve_display_source_type
 from app.geo_monitoring.services.platforms import (
     AIDSO_PLATFORM_MAPPINGS,
@@ -43,11 +32,6 @@ _jinja_env = Environment(
     loader=FileSystemLoader(str(_TEMPLATE_DIR)),
     autoescape=select_autoescape(enabled_extensions=("html", "j2")),
 )
-
-
-# 对文本进行 HTML 转义，供模板安全输出。
-def html_escape(text: str | None) -> str:
-    return escape(text or "", quote=True)
 
 
 # 将 Decimal 指标格式化为字符串，空值输出 "0"。

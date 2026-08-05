@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from hashlib import sha256
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, settings as default_settings
-from app.geo_monitoring.models import MonitorRun, ProviderBatch, QueryTask
+from app.geo_monitoring.models import MonitorRun, ProviderBatch
 from app.geo_monitoring.repositories import provider_batches as batch_repo
 from app.geo_monitoring.services.platforms import (
     MolizhishuPlatformMapping,
@@ -24,8 +23,8 @@ MAX_PROVIDER_BATCH_SUBTASKS = 100
 class ProviderBatchItem:
     """单条 prompt×platform 子任务，用于拆批与提交映射。
 
-    过渡期 ``query_task_id`` 与 ``observation_id`` 互斥：旧 schema 绑 QueryTask，
-    新 schema 绑 Observation。
+    ``query_task_id`` 与 ``observation_id`` 互斥：``query_task_id`` 仅保留给迁移期
+    旧数据兼容读取，新 schema 一律绑 ``observation_id``。
     """
 
     prompt_id: int
@@ -289,124 +288,47 @@ def _resolve_molizhishu_platform(
     return str(mapping["molizhishu_platform"])
 
 
-def task_has_molizhishu_provider_submission(task: QueryTask) -> bool:
-    """任务是否已向模力指数提交过（含 request_json 或结构化 provider 字段）。"""
-    if task.provider_task_id or task.provider_subtask_id or task.provider_batch_id:
-        return True
-    request_json = task.request_json or {}
-    task_id = request_json.get("molizhishu_task_id")
-    subtask_id = request_json.get("molizhishu_subtask_id")
-    if isinstance(task_id, str) and task_id.strip():
-        return True
-    if isinstance(subtask_id, str) and subtask_id.strip():
-        return True
-    return False
-
-
 def run_eligible_for_provider_batch_creation(db: Session, run_id: int) -> bool:
     """仅首次入队、全体 pending 且尚未提交 provider 的 Run 可自动补建 batch。"""
-    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION, Observation
-    from app.geo_monitoring.observation_models import CollectionAttempt
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CollectionAttempt,
+        Observation,
+    )
 
     run = db.get(MonitorRun, run_id)
-    if run is None:
+    if run is None or run.fact_schema_version != CURRENT_FACT_SCHEMA_VERSION:
         return False
-    if run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION:
-        observations = list(
-            db.execute(
-                select(Observation).where(Observation.run_id == run_id)
-            )
-            .scalars()
-            .all()
-        )
-        if not observations:
-            return False
-        for observation in observations:
-            if observation.status != "pending":
-                return False
-            submitted = db.scalar(
-                select(CollectionAttempt.id)
-                .where(
-                    CollectionAttempt.observation_id == observation.id,
-                    CollectionAttempt.provider_task_id.is_not(None),
-                )
-                .limit(1)
-            )
-            if submitted is not None:
-                return False
-        return True
 
-    tasks = list(
+    observations = list(
         db.execute(
-            select(QueryTask).where(
-                QueryTask.run_id == run_id,
-                QueryTask.is_deleted.is_(False),
-            )
+            select(Observation).where(Observation.run_id == run_id)
         )
         .scalars()
         .all()
     )
-    if not tasks:
+    if not observations:
         return False
-    for task in tasks:
-        if task.status != "pending":
+    for observation in observations:
+        if observation.status != "pending":
             return False
-        if task_has_molizhishu_provider_submission(task):
+        submitted = db.scalar(
+            select(CollectionAttempt.id)
+            .where(
+                CollectionAttempt.observation_id == observation.id,
+                CollectionAttempt.provider_task_id.is_not(None),
+            )
+            .limit(1)
+        )
+        if submitted is not None:
             return False
     return True
-
-
-def build_batch_items_for_run(db: Session, run: MonitorRun) -> list[ProviderBatchItem]:
-    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
-
-    if run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION:
-        return build_batch_items_for_observations(db, run)
-    return build_batch_items_for_query_tasks(db, run)
-
-
-def build_batch_items_for_query_tasks(
-    db: Session, run: MonitorRun
-) -> list[ProviderBatchItem]:
-    mappings = load_molizhishu_platform_mappings(db)
-    tasks = list(
-        db.execute(
-            select(QueryTask)
-            .where(
-                QueryTask.run_id == run.id,
-                QueryTask.is_deleted.is_(False),
-            )
-            .order_by(QueryTask.prompt_id, QueryTask.platform_code, QueryTask.id)
-        )
-        .scalars()
-        .all()
-    )
-    items: list[ProviderBatchItem] = []
-    for task in tasks:
-        request_json = task.request_json or {}
-        prompt_text = str(request_json.get("prompt_text") or "").strip()
-        if not prompt_text:
-            raise ValueError(f"query task {task.id} missing prompt_text")
-        items.append(
-            ProviderBatchItem(
-                query_task_id=task.id,
-                prompt_id=task.prompt_id,
-                platform_code=task.platform_code,
-                prompt_text=prompt_text,
-                molizhishu_platform=_resolve_molizhishu_platform(
-                    task.platform_code, mappings
-                ),
-                mode=_resolve_mode(run, task.platform_code, mappings),
-                screenshot=run.provider_screenshot,
-            )
-        )
-    return items
 
 
 def build_batch_items_for_observations(
     db: Session, run: MonitorRun
 ) -> list[ProviderBatchItem]:
     from app.geo_monitoring.models import Prompt
-    from app.geo_monitoring.observation_models import Observation
     from app.geo_monitoring.repositories import observations as observation_repo
 
     mappings = load_molizhishu_platform_mappings(db)
@@ -441,7 +363,7 @@ def create_provider_batches_for_run(
     *,
     runtime_settings: Settings | None = None,
 ) -> list[ProviderBatch]:
-    """为 molizhishu run 创建 ProviderBatch；新 schema 预创建 CollectionAttempt。"""
+    """为 molizhishu run 创建 ProviderBatch 并预创建 CollectionAttempt。"""
     if not provider_batch_enabled(run.collection_source, runtime_settings=runtime_settings):
         return []
 
@@ -452,10 +374,7 @@ def create_provider_batches_for_run(
         RUNTIME_ADAPTER_MISMATCH_CODE,
         _molizhishu_configured,
     )
-    from app.geo_monitoring.observation_models import (
-        CURRENT_FACT_SCHEMA_VERSION,
-        CollectionAttempt,
-    )
+    from app.geo_monitoring.observation_models import CollectionAttempt
     from app.geo_monitoring.services.collection import get_runtime
 
     resolved_settings = runtime_settings or get_runtime().settings
@@ -469,12 +388,11 @@ def create_provider_batches_for_run(
             status_code=409,
         )
 
-    items = build_batch_items_for_run(db, run)
+    items = build_batch_items_for_observations(db, run)
     chunks = plan_provider_batch_chunks(
         items,
         runtime_settings=runtime_settings,
     )
-    use_observations = run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION
     batches: list[ProviderBatch] = []
     for batch_no, chunk in enumerate(chunks, start=1):
         batch = ProviderBatch(
@@ -488,39 +406,28 @@ def create_provider_batches_for_run(
         )
         batch_repo.add_batch(db, batch)
         db.flush()
-        if use_observations:
-            attempt_ids = next_segment_ids(len(chunk))
-            now = now_store()
-            for attempt_id, item in zip(attempt_ids, chunk, strict=True):
-                db.add(
-                    CollectionAttempt(
-                        id=attempt_id,
-                        observation_id=item.observation_id,
-                        attempt_no=1,
-                        provider_batch_id=batch.id,
-                        provider_platform_code=item.platform_code,
-                        provider_mode=item.mode,
-                        provider_status="pending",
-                        started_at=now,
-                        request_json={
-                            "provider_batch_id": batch.id,
-                            "provider_batch_no": batch_no,
-                            "prompt_text": item.prompt_text,
-                            "molizhishu_platform": item.molizhishu_platform,
-                            "molizhishu_mode": item.mode,
-                        },
-                    )
+        attempt_ids = next_segment_ids(len(chunk))
+        now = now_store()
+        for attempt_id, item in zip(attempt_ids, chunk, strict=True):
+            db.add(
+                CollectionAttempt(
+                    id=attempt_id,
+                    observation_id=item.observation_id,
+                    attempt_no=1,
+                    provider_batch_id=batch.id,
+                    provider_platform_code=item.platform_code,
+                    provider_mode=item.mode,
+                    provider_status="pending",
+                    started_at=now,
+                    request_json={
+                        "provider_batch_id": batch.id,
+                        "provider_batch_no": batch_no,
+                        "prompt_text": item.prompt_text,
+                        "molizhishu_platform": item.molizhishu_platform,
+                        "molizhishu_mode": item.mode,
+                    },
                 )
-        else:
-            for item in chunk:
-                task = db.get(QueryTask, item.query_task_id)
-                if task is None:
-                    continue
-                task.provider_batch_id = batch.id
-                request_json = dict(task.request_json or {})
-                request_json["provider_batch_id"] = batch.id
-                request_json["provider_batch_no"] = batch_no
-                task.request_json = request_json
+            )
         batches.append(batch)
     return batches
 
@@ -540,30 +447,30 @@ def list_attempts_for_batch(db: Session, batch_id: int) -> list:
 
 
 def refresh_batch_counters(db: Session, batch: ProviderBatch) -> ProviderBatch:
-    """根据关联 QueryTask 或 Observation 终态刷新 batch 计数与状态。"""
-    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION, Observation
+    """根据关联 Observation 终态刷新 batch 计数与状态。"""
+    from app.geo_monitoring.observation_models import Observation
 
-    run = db.get(MonitorRun, batch.run_id)
-    if run is not None and run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION:
-        attempts = list_attempts_for_batch(db, batch.id)
-        observation_ids = [attempt.observation_id for attempt in attempts]
-        observations = []
-        if observation_ids:
-            observations = list(
-                db.execute(
-                    select(Observation).where(Observation.id.in_(observation_ids))
-                )
-                .scalars()
-                .all()
+    attempts = list_attempts_for_batch(db, batch.id)
+    observation_ids = [attempt.observation_id for attempt in attempts]
+    observations = []
+    if observation_ids:
+        # 采集成功/失败由 persist_observation_* 在独立会话提交，本会话 identity map 中
+        # 的 Observation 可能是陈旧状态（expire_on_commit=False）；本会话自身对失败/
+        # 取消的修改又可能尚未 flush（autoflush=False）。先 flush 落库再强制重读，
+        # 保证 batch 计数收敛到已完成/失败而不是停留在 running。
+        db.flush()
+        observations = list(
+            db.execute(
+                select(Observation)
+                .where(Observation.id.in_(observation_ids))
+                .execution_options(populate_existing=True)
             )
-        completed = sum(1 for obs in observations if obs.status == "success")
-        failed = sum(1 for obs in observations if obs.status == "failed")
-        cancelled = sum(1 for obs in observations if obs.status == "cancelled")
-    else:
-        tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-        completed = sum(1 for task in tasks if task.status == "success")
-        failed = sum(1 for task in tasks if task.status == "failed")
-        cancelled = sum(1 for task in tasks if task.status == "cancelled")
+            .scalars()
+            .all()
+        )
+    completed = sum(1 for obs in observations if obs.status == "success")
+    failed = sum(1 for obs in observations if obs.status == "failed")
+    cancelled = sum(1 for obs in observations if obs.status == "cancelled")
     batch.completed_items = completed
     batch.failed_items = failed + cancelled
     terminal = completed + failed + cancelled
@@ -579,48 +486,3 @@ def refresh_batch_counters(db: Session, batch: ProviderBatch) -> ProviderBatch:
     else:
         batch.status = "partial_completed"
     return batch
-
-
-def prepare_provider_batch_retry(db: Session, batch: ProviderBatch) -> None:
-    """重试单个 batch：保留已成功 QueryTask，重置其余子任务与 batch 提交状态。"""
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-    for task in tasks:
-        if task.status == "success":
-            continue
-        task.status = "queued"
-        task.started_at = None
-        task.completed_at = None
-        task.finished_at = None
-        task.error_code = None
-        task.error_message = None
-        task.last_error_code = None
-        task.last_error_message = None
-        task.provider_task_id = None
-        task.provider_subtask_id = None
-        task.provider_status = None
-        task.provider_result_json = None
-        task.provider_error_message = None
-        request_json = dict(task.request_json or {})
-        for key in (
-            "molizhishu_task_id",
-            "molizhishu_subtask_id",
-            "molizhishu_status",
-            "molizhishu_poll_count",
-        ):
-            request_json.pop(key, None)
-        task.request_json = request_json
-
-    batch.status = "pending"
-    batch.provider_task_id = None
-    batch.submitted_at = None
-    batch.completed_at = None
-    batch.raw_submit_json = None
-    batch.raw_status_json = None
-    batch.raw_result_json = None
-    batch.error_message = None
-    refresh_batch_counters(db, batch)
-
-
-def batch_idempotency_key(run_id: int, batch_no: int) -> str:
-    source = f"molizhishu-batch:{run_id}:{batch_no}"
-    return sha256(source.encode("utf-8")).hexdigest()

@@ -54,10 +54,6 @@ def build_analysis_graph(*, db: Session, llm_client: AgentLLMClient):
     def calculate_metrics(state: AnalysisState) -> AnalysisState:
         return nodes.calculate_metrics(state)
 
-    # 确定性指标尽早落库节点（LLM 之前）
-    def persist_deterministic_metrics(state: AnalysisState) -> AnalysisState:
-        return nodes.persist_deterministic_metrics(state, db=db)
-
     # LLM 回答分类节点
     def classify_answers(state: AnalysisState) -> AnalysisState:
         return nodes.classify_answers(state, llm_client=llm_client)
@@ -76,7 +72,6 @@ def build_analysis_graph(*, db: Session, llm_client: AgentLLMClient):
 
     graph.add_node("load_run_data", load_run_data)
     graph.add_node("calculate_metrics", calculate_metrics)
-    graph.add_node("persist_deterministic_metrics", persist_deterministic_metrics)
     graph.add_node("classify_answers", classify_answers)
     graph.add_node("generate_insights", generate_insights)
     graph.add_node("extract_brand_sentiment", extract_brand_sentiment)
@@ -91,8 +86,7 @@ def build_analysis_graph(*, db: Session, llm_client: AgentLLMClient):
             "persist_results": "persist_results",
         },
     )
-    graph.add_edge("calculate_metrics", "persist_deterministic_metrics")
-    graph.add_edge("persist_deterministic_metrics", "classify_answers")
+    graph.add_edge("calculate_metrics", "classify_answers")
     graph.add_edge("classify_answers", "generate_insights")
     graph.add_edge("generate_insights", "extract_brand_sentiment")
     graph.add_edge("extract_brand_sentiment", "persist_results")

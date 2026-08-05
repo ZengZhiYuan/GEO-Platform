@@ -13,12 +13,12 @@ from app.core.id_generator_runtime import next_segment_id, next_segment_ids
 from app.core.timezone import now_store
 from app.geo_monitoring.models import AIPlatform, MonitorRun, Prompt
 from app.geo_monitoring.observation_models import (
+    BrandSentimentPhrase,
     CollectionAttempt,
     Observation,
     ObservationAnalysisState,
     ObservationBrand,
     ObservationCitation,
-    ObservationSentimentPhrase,
     PlatformInsight,
 )
 from app.geo_monitoring.services.prompts import PromptBrandMatch
@@ -63,16 +63,6 @@ def count_valid_observations(db: Session, run_id: int) -> int:
         or 0
     )
 
-
-def count_attempts(db: Session, observation_id: int) -> int:
-    return (
-        db.scalar(
-            select(func.count())
-            .select_from(CollectionAttempt)
-            .where(CollectionAttempt.observation_id == observation_id)
-        )
-        or 0
-    )
 
 
 def next_attempt_no(db: Session, observation_id: int) -> int:
@@ -248,12 +238,12 @@ def list_observation_brands(
 def replace_sentiment_phrases_for_brand(
     db: Session,
     observation_brand_id: int,
-    rows: Sequence[ObservationSentimentPhrase],
+    rows: Sequence[BrandSentimentPhrase],
 ) -> None:
     """按 ObservationBrand 整体替换情感评价词（短事务内幂等重建）。"""
     db.execute(
-        delete(ObservationSentimentPhrase).where(
-            ObservationSentimentPhrase.observation_brand_id == observation_brand_id
+        delete(BrandSentimentPhrase).where(
+            BrandSentimentPhrase.observation_brand_id == observation_brand_id
         )
     )
     if rows:

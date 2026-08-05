@@ -10,13 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
-from app.geo_monitoring.models import (
-    Answer,
-    MonitorProject,
-    MonitorRun,
-    ProviderBatch,
-    QueryTask,
-)
+from app.geo_monitoring.models import MonitorProject, MonitorRun, ProviderBatch
 from app.geo_monitoring.repositories import platforms as platform_repo
 from app.geo_monitoring.repositories import prompts as prompt_repo
 from app.geo_monitoring.repositories import runs as run_repo
@@ -32,14 +26,6 @@ from app.geo_monitoring.services.tenant_access import (
 RUN_TERMINAL_STATUSES = frozenset(
     {"completed", "partial_success", "failed", "cancelled"}
 )
-CANCELLABLE_TASK_STATUSES = frozenset({"pending", "queued", "running"})
-
-
-# 读取采集任务最大尝试次数配置
-def _collection_max_attempts() -> int:
-    from app.geo_monitoring.services.collection import get_runtime
-
-    return get_runtime().settings.COLLECTION_MAX_ATTEMPTS
 
 
 # 生成带时间戳与随机后缀的运行编号
@@ -198,59 +184,6 @@ def _to_run_detail(run: MonitorRun) -> RunDetailRead:
     )
 
 
-# 按状态统计某次运行下的 QueryTask 数量
-def _count_tasks_by_status(db: Session, run_id: int) -> Counter[str]:
-    rows = db.execute(
-        select(QueryTask.status, func.count())
-        .where(
-            QueryTask.run_id == run_id,
-            QueryTask.is_deleted.is_(False),
-        )
-        .group_by(QueryTask.status)
-    ).all()
-    return Counter({status: count for status, count in rows})
-
-
-# 统计某次运行下非空有效答案数量
-def _count_valid_answers(db: Session, run_id: int) -> int:
-    return (
-        db.scalar(
-            select(func.count())
-            .select_from(Answer)
-            .join(QueryTask, QueryTask.id == Answer.task_id)
-            .where(
-                QueryTask.run_id == run_id,
-                QueryTask.status == "success",
-                QueryTask.is_deleted.is_(False),
-                Answer.is_deleted.is_(False),
-                func.length(func.trim(Answer.normalized_text)) > 0,
-            )
-        )
-        or 0
-    )
-
-
-# 汇总失败任务的错误码与消息为单行摘要
-def _build_error_summary(db: Session, run_id: int) -> str | None:
-    rows = db.execute(
-        select(QueryTask.error_code, QueryTask.error_message)
-        .where(
-            QueryTask.run_id == run_id,
-            QueryTask.status == "failed",
-            QueryTask.is_deleted.is_(False),
-        )
-        .order_by(QueryTask.id)
-    ).all()
-    if not rows:
-        return None
-    parts: list[str] = []
-    for error_code, error_message in rows:
-        code = error_code or "unknown"
-        message = (error_message or "").strip()
-        parts.append(f"{code}: {message}" if message else code)
-    return "; ".join(parts)
-
-
 # 将运行终态映射为采集阶段状态
 def _map_collection_status(run_status: str) -> str:
     if run_status == "completed":
@@ -285,19 +218,12 @@ def _resolve_natural_terminal_status(counts: Counter[str]) -> str:
 
 
 def refresh_run_aggregation(db: Session, run: MonitorRun) -> MonitorRun:
-    """按 fact_schema_version 选择 Observation 或 QueryTask 计数并刷新聚合。"""
-    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+    """按 Observation 事实矩阵统计并刷新运行聚合（读取回退单一化）。"""
     from app.geo_monitoring.repositories import observations as observation_repo
 
-    use_observations = run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION
-    if use_observations:
-        counts = observation_repo.count_observations_by_status(db, run.id)
-        valid_count = observation_repo.count_valid_observations(db, run.id)
-        error_summary = observation_repo.build_observation_error_summary(db, run.id)
-    else:
-        counts = _count_tasks_by_status(db, run.id)
-        valid_count = _count_valid_answers(db, run.id)
-        error_summary = _build_error_summary(db, run.id)
+    counts = observation_repo.count_observations_by_status(db, run.id)
+    valid_count = observation_repo.count_valid_observations(db, run.id)
+    error_summary = observation_repo.build_observation_error_summary(db, run.id)
 
     success = counts.get("success", 0)
     failed = counts.get("failed", 0)
@@ -339,21 +265,6 @@ def refresh_run_aggregation(db: Session, run: MonitorRun) -> MonitorRun:
     return run
 
 
-def on_query_task_terminal(db: Session, run_id: int) -> None:
-    """QueryTask 进入终态后刷新 Run 计数与聚合状态。"""
-    run = run_repo.get_by_id(db, run_id)
-    if run is None or run.is_deleted:
-        return
-    previous_status = run.status
-    refresh_run_aggregation(db, run)
-    db.commit()
-    # 运行首次进入终态时尝试入队分析任务
-    if run.status in RUN_TERMINAL_STATUSES and previous_status not in RUN_TERMINAL_STATUSES:
-        from app.worker.actors.analysis import maybe_enqueue_run_analysis
-
-        maybe_enqueue_run_analysis(run_id, db=db)
-
-
 def on_observation_terminal(db: Session, run_id: int) -> None:
     """Observation 进入终态后刷新 Run 计数与聚合状态。"""
     run = run_repo.get_by_id(db, run_id)
@@ -371,8 +282,8 @@ def on_observation_terminal(db: Session, run_id: int) -> None:
 def retrigger_run_analysis_after_recovery(db: Session, run_id: int) -> bool:
     """晚到结果回填后，对「已终态且已有有效答案」的 run 重新触发分析（force 重算）。
 
-    与 ``on_query_task_terminal`` 的首次终态过渡入队互补：当第三方结果晚到（callback/
-    repair）把因轮询上限误判 failed 的 QueryTask 恢复为 success 时，run 通常早已终态、
+    与 Observation 终态事件的首次终态过渡入队互补：当第三方结果晚到（callback/
+    repair）把因轮询上限误判失败的采集恢复为 success 时，run 通常早已终态、
     分析已落 skipped/completed/partial_success，首次过渡不会再触发分析，因此需要 force
     重算刷新洞察。
 
@@ -398,19 +309,6 @@ def retrigger_run_analysis_after_recovery(db: Session, run_id: int) -> bool:
             # TODO(analysis-reliability): geo-agent-analysis 合入 force 重算后移除兼容分支
             return maybe_enqueue_run_analysis(run_id, db=db)
         raise
-
-
-# 将运行标记为采集中并入队全部 QueryTask
-def _start_collection(db: Session, run_id: int) -> None:
-    from app.geo_monitoring.services import collection as collection_service
-
-    run = get_run(db, run_id)
-    now = now_store()
-    run.status = "collecting"
-    run.collection_status = "running"
-    run.started_at = now
-    db.commit()
-    collection_service.enqueue_run_query_tasks(run_id, db=db)
 
 
 def _start_observation_collection(db: Session, run_id: int) -> None:
@@ -465,9 +363,8 @@ def _resolve_run_provider_screenshot(
     return payload.provider_screenshot
 
 
-# 创建监测运行、扇出 QueryTask 并启动采集
+# 创建监测运行：恒走 Observation 事实路径（无开关单一路径）
 def create_run(db: Session, payload: RunCreate) -> MonitorRun:
-    from app.core.config import get_settings
     from app.geo_monitoring.observation_models import (
         CURRENT_FACT_SCHEMA_VERSION,
         CURRENT_METRIC_VERSION,
@@ -480,9 +377,6 @@ def create_run(db: Session, payload: RunCreate) -> MonitorRun:
         freeze_prompt_target_brand_match,
         load_prompt_contains_brand_match_context,
     )
-
-    # 开关只在创建事务起点读取一次，禁止创建后按当前配置重判路径
-    fact_write_enabled = bool(get_settings().GEO_FACT_WRITE_ENABLED)
 
     project, prompt_set, prompts, platforms, resolved_platform_codes = prepare_run_create(
         db, payload
@@ -513,74 +407,44 @@ def create_run(db: Session, payload: RunCreate) -> MonitorRun:
         expected_query_count=task_count,
         total_tasks=task_count,
     )
-    if fact_write_enabled:
-        run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
-        run.normalization_version = CURRENT_NORMALIZATION_VERSION
-        run.metric_version = CURRENT_METRIC_VERSION
-        run.fact_integrity_status = "pending"
+    run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
+    run.normalization_version = CURRENT_NORMALIZATION_VERSION
+    run.metric_version = CURRENT_METRIC_VERSION
+    run.fact_integrity_status = "pending"
     stamp_tenant_fields(run)
     try:
         run_repo.add_run(db, run)
         db.flush()
-        if fact_write_enabled:
-            brand_fact_repo.freeze_run_brand_scope(db, run)
-            target, aliases = load_prompt_contains_brand_match_context(
-                db, project_id=run.project_id
+        brand_fact_repo.freeze_run_brand_scope(db, run)
+        target, aliases = load_prompt_contains_brand_match_context(
+            db, project_id=run.project_id
+        )
+        matches = {
+            prompt.id: freeze_prompt_target_brand_match(
+                prompt.prompt_text,
+                manual_contains_brand=bool(prompt.contains_brand),
+                canonical_name=target.brand_name if target else None,
+                aliases=aliases,
+                normalization_version=run.normalization_version
+                or CURRENT_NORMALIZATION_VERSION,
             )
-            matches = {
-                prompt.id: freeze_prompt_target_brand_match(
-                    prompt.prompt_text,
-                    manual_contains_brand=bool(prompt.contains_brand),
-                    canonical_name=target.brand_name if target else None,
-                    aliases=aliases,
-                    normalization_version=run.normalization_version
-                    or CURRENT_NORMALIZATION_VERSION,
-                )
-                for prompt in prompts
-            }
-            observation_repo.create_observation_matrix(
-                db,
-                run,
-                prompts,
-                platforms,
-                matches,
-            )
-            db.commit()
-        else:
-            # 按提示词 × 平台组合生成查询子任务
-            run_repo.build_query_tasks(
-                db,
-                run,
-                prompts,
-                platforms,
-                max_attempts=_collection_max_attempts(),
-            )
-            from app.geo_monitoring.services import collection as collection_service
-            from app.geo_monitoring.services.provider_batches import (
-                create_provider_batches_for_run,
-                provider_batch_enabled,
-            )
-
-            if provider_batch_enabled(
-                run.collection_source,
-                runtime_settings=collection_service.get_runtime().settings,
-            ):
-                create_provider_batches_for_run(
-                    db,
-                    run,
-                    runtime_settings=collection_service.get_runtime().settings,
-                )
-            db.commit()
+            for prompt in prompts
+        }
+        observation_repo.create_observation_matrix(
+            db,
+            run,
+            prompts,
+            platforms,
+            matches,
+        )
+        db.commit()
     except Exception:
         db.rollback()
         raise
     db.refresh(run)
-    if fact_write_enabled:
-        _start_observation_collection(db, run.id)
-        db.refresh(run)
-    else:
-        _start_collection(db, run.id)
-        db.refresh(run)
+    # ProviderBatch 由 enqueue_run_observations 在入队阶段创建，这里不重复建批
+    _start_observation_collection(db, run.id)
+    db.refresh(run)
     return run
 
 
@@ -663,7 +527,7 @@ def list_runs(
     return items, total
 
 
-# 分页列出某次运行下的 QueryTask
+# 旧查询任务模型已由 Observation 事实矩阵取代；恒空存根（保留 run 存在性校验）
 def list_query_tasks(
     db: Session,
     *,
@@ -674,14 +538,7 @@ def list_query_tasks(
     platform_code: str | None = None,
 ) -> tuple[list, int]:
     get_run(db, run_id)
-    return run_repo.list_query_tasks(
-        db,
-        run_id=run_id,
-        page=page,
-        page_size=page_size,
-        status=status,
-        platform_code=platform_code,
-    )
+    return [], 0
 
 
 def cancel_active_runs_for_project(
@@ -713,24 +570,6 @@ def cancel_active_runs_for_project(
             stop_targets = collection_service.collect_molizhishu_run_stop_targets(
                 db, run.id
             )
-        tasks = list(
-            db.execute(
-                select(QueryTask)
-                .where(
-                    QueryTask.run_id == run.id,
-                    QueryTask.status.in_(CANCELLABLE_TASK_STATUSES),
-                    QueryTask.is_deleted.is_(False),
-                )
-                .with_for_update()
-            )
-            .scalars()
-            .all()
-        )
-        for task in tasks:
-            task.status = "cancelled"
-            task.completed_at = now
-            task.finished_at = now
-
         terminal_batch_statuses = collection_service.TERMINAL_BATCH_STATUSES
         active_batches = list(
             db.execute(
@@ -760,7 +599,7 @@ def cancel_active_runs_for_project(
     return stop_jobs
 
 
-# 取消运行并将可取消任务标记为 cancelled
+# 取消运行：置 Run/ProviderBatch 终态并刷新聚合
 def cancel_run(db: Session, run_id: int) -> MonitorRun:
     run = get_run(db, run_id)
     if run.status in RUN_TERMINAL_STATUSES:
@@ -778,25 +617,6 @@ def cancel_run(db: Session, run_id: int) -> MonitorRun:
         )
 
     now = now_store()
-    # 锁定并取消所有 pending/queued/running 任务
-    tasks = list(
-        db.execute(
-            select(QueryTask)
-            .where(
-                QueryTask.run_id == run_id,
-                QueryTask.status.in_(CANCELLABLE_TASK_STATUSES),
-                QueryTask.is_deleted.is_(False),
-            )
-            .with_for_update()
-        )
-        .scalars()
-        .all()
-    )
-    for task in tasks:
-        task.status = "cancelled"
-        task.completed_at = now
-        task.finished_at = now
-
     run.status = "cancelled"
     run.collection_status = "cancelled"
     run.completed_at = now
@@ -822,7 +642,7 @@ def stop_monitoring(db: Session, run_id: int) -> dict:
     - 仅允许 ``status=collecting`` 且 ``collection_status=running`` 的 run；
     - 仅允许 ``collection_source=molizhishu``；
     - 取消后对 run 及其全部关联数据软删除（``is_deleted=True``），不再进入分析与报告；
-    - taskId 收集覆盖 ``ProviderBatch.provider_task_id`` 与 ``QueryTask.provider_task_id``。
+    - taskId 收集覆盖 ``ProviderBatch.provider_task_id``。
     """
     run = get_run(db, run_id)
     if not (run.status == "collecting" and run.collection_status == "running"):
@@ -846,25 +666,6 @@ def stop_monitoring(db: Session, run_id: int) -> dict:
     now = now_store()
     terminal_batch_statuses = collection_service.TERMINAL_BATCH_STATUSES
 
-    # 取消未终态 QueryTask
-    cancellable_tasks = list(
-        db.execute(
-            select(QueryTask)
-            .where(
-                QueryTask.run_id == run_id,
-                QueryTask.status.in_(CANCELLABLE_TASK_STATUSES),
-                QueryTask.is_deleted.is_(False),
-            )
-            .with_for_update()
-        )
-        .scalars()
-        .all()
-    )
-    for task in cancellable_tasks:
-        task.status = "cancelled"
-        task.completed_at = now
-        task.finished_at = now
-
     # 取消未终态 ProviderBatch
     active_batches = list(
         db.execute(
@@ -881,6 +682,16 @@ def stop_monitoring(db: Session, run_id: int) -> dict:
     for batch in active_batches:
         batch.status = "cancelled"
         batch.completed_at = now
+
+    # 事实矩阵 Observation 不做软删除/状态改写：run 软删除即停止门禁，后续
+    # worker / 轮询 / callback 一律按 run 软删除跳过写入（见 collection 写入路径守卫）。
+    from app.geo_monitoring.observation_models import Observation
+
+    affected_observation_count = db.execute(
+        select(func.count())
+        .select_from(Observation)
+        .where(Observation.run_id == run_id)
+    ).scalar_one()
 
     # run 进入 cancelled，分析与报告阶段标记 skipped，不再推进
     run.status = "cancelled"
@@ -911,7 +722,7 @@ def stop_monitoring(db: Session, run_id: int) -> dict:
         "soft_deleted": True,
         "provider_stop_scheduled": provider_stop_scheduled,
         "provider_task_ids": sorted(targets.keys()),
-        "affected_query_task_count": counts.get("query_task", 0),
+        "affected_observation_count": affected_observation_count,
         "affected_provider_batch_count": counts.get("provider_batch", 0),
         "message": (
             "已停止采集，该 run 不会进入数据分析与报告阶段；模力指数 assigned 子任务"
@@ -924,22 +735,15 @@ def stop_monitoring(db: Session, run_id: int) -> dict:
 def _soft_delete_run_cascade(db: Session, run_id: int, now: datetime) -> dict[str, int]:
     """软删除 run 关联数据，返回各表受影响行数。
 
-    MonitorRun 本身由 ``stop_monitoring`` 软删除；此处覆盖 QueryTask、ProviderBatch、
-    Answer 及其下属 AnswerCitation/AnswerBrandResult/AnswerReasoning，以及分析与报告
-    阶段按 run_id 关联的 AgentExecution/PlatformAnalysis/MetricSnapshot/
-    PromptCompetitiveness/SourceStat/GeoReport。后两类模型在 services.analysis 与
-    reports.storage 中定义，二者在模块顶层 import 本模块，故惰性 import 避免循环依赖。
+    MonitorRun 本身由 ``stop_monitoring`` 软删除；事实矩阵 Observation/CollectionAttempt
+    无 is_deleted 列，不参与软删除（run 软删除即停止门禁），此处覆盖 ProviderBatch，
+    以及分析与报告阶段按 run_id 关联的 AgentExecution/GeoReport。二者分别在
+    services.analysis 与 reports.storage 中定义，这些模块在顶层 import 本模块，
+    故惰性 import 避免循环依赖。
     """
     from sqlalchemy import update
 
-    from app.geo_monitoring.models import (
-        Answer,
-        AnswerBrandResult,
-        AnswerCitation,
-        AnswerReasoning,
-        ProviderBatch,
-        QueryTask,
-    )
+    from app.geo_monitoring.models import ProviderBatch
 
     counts: dict[str, int] = {}
 
@@ -952,45 +756,14 @@ def _soft_delete_run_cascade(db: Session, run_id: int, now: datetime) -> dict[st
         )
         counts[label] = int(result.rowcount or 0)
 
-    _mark(QueryTask, QueryTask.run_id == run_id, label="query_task")
     _mark(ProviderBatch, ProviderBatch.run_id == run_id, label="provider_batch")
-
-    # Answer 经 QueryTask(run_id) 关联；引用/品牌/推理经 Answer(answer_id) 关联
-    run_task_ids = select(QueryTask.id).where(QueryTask.run_id == run_id)
-    _mark(Answer, Answer.task_id.in_(run_task_ids), label="answer")
-    run_answer_ids = select(Answer.id).where(Answer.task_id.in_(run_task_ids))
-    _mark(
-        AnswerCitation,
-        AnswerCitation.answer_id.in_(run_answer_ids),
-        label="answer_citation",
-    )
-    _mark(
-        AnswerBrandResult,
-        AnswerBrandResult.answer_id.in_(run_answer_ids),
-        label="answer_brand_result",
-    )
-    _mark(
-        AnswerReasoning,
-        AnswerReasoning.answer_id.in_(run_answer_ids),
-        label="answer_reasoning",
-    )
 
     # 分析/报告阶段实体（run_id 关联）
     from app.geo_monitoring.reports.storage import GeoReport
-    from app.geo_monitoring.services.analysis import (
-        AgentExecution,
-        MetricSnapshot,
-        PlatformAnalysis,
-        PromptCompetitiveness,
-        SourceStat,
-    )
+    from app.geo_monitoring.services.analysis import AgentExecution
 
     for model, label in (
         (AgentExecution, "agent_execution"),
-        (PlatformAnalysis, "platform_analysis"),
-        (MetricSnapshot, "metric_snapshot"),
-        (PromptCompetitiveness, "prompt_competitiveness"),
-        (SourceStat, "source_stat"),
         (GeoReport, "report"),
     ):
         _mark(model, model.run_id == run_id, label=label)
@@ -998,55 +771,9 @@ def _soft_delete_run_cascade(db: Session, run_id: int, now: datetime) -> dict[st
     return counts
 
 
-# 重置失败任务为 pending 并重新入队采集
+# 旧查询任务模型已由 Observation 事实矩阵取代；恒 no-op 存根（保留取消校验）
 def retry_failed_tasks(db: Session, run_id: int) -> tuple[MonitorRun, int]:
     run = get_run(db, run_id)
     if run.status == "cancelled":
         raise BusinessException(message="已取消的运行不可重试", code=40040)
-
-    failed_tasks = list(
-        db.execute(
-            select(QueryTask)
-            .where(
-                QueryTask.run_id == run_id,
-                QueryTask.status == "failed",
-                QueryTask.is_deleted.is_(False),
-            )
-            .with_for_update()
-        )
-        .scalars()
-        .all()
-    )
-    if not failed_tasks:
-        refresh_run_aggregation(db, run)
-        db.commit()
-        db.refresh(run)
-        return run, 0
-
-    # 清空错误信息并将失败任务重置为 pending
-    for task in failed_tasks:
-        task.attempt_count += 1
-        task.status = "pending"
-        task.error_code = None
-        task.error_message = None
-        task.last_error_code = None
-        task.last_error_message = None
-        task.started_at = None
-        task.queued_at = None
-        task.completed_at = None
-        task.finished_at = None
-
-    run.status = "collecting"
-    run.collection_status = "running"
-    run.completed_at = None
-    run.finished_at = None
-    run.error_summary = None
-    db.flush()
-    refresh_run_aggregation(db, run)
-    db.commit()
-
-    from app.geo_monitoring.services import collection as collection_service
-
-    collection_service.enqueue_run_query_tasks(run_id, db=db)
-    db.refresh(run)
-    return run, len(failed_tasks)
+    return run, 0

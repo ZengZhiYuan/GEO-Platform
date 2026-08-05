@@ -617,7 +617,7 @@ def _platform_insights_as_agent_rows(
 
 
 def build_observation_report_context(db: Session, run_id: int) -> dict[str, Any]:
-    """Single-run report context from Observation facts (no PlatformAnalysis/SourceStat)."""
+    """Single-run report context from Observation facts (insight JSON only)."""
     run = db.execute(
         select(MonitorRun).where(
             MonitorRun.id == run_id,

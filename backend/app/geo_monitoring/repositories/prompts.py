@@ -3,7 +3,7 @@
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.geo_monitoring.models import MonitorRun, Prompt, PromptSet, QueryTask
+from app.geo_monitoring.models import MonitorRun, Prompt, PromptSet
 
 
 # 按 ID 查询未删除的提示词集
@@ -185,19 +185,6 @@ def has_runs(db: Session, prompt_set_id: int) -> bool:
             select(MonitorRun.id).where(
                 MonitorRun.prompt_set_id == prompt_set_id,
                 MonitorRun.is_deleted.is_(False),
-            )
-        ).first()
-        is not None
-    )
-
-
-# 判断提示词是否已被查询任务引用
-def has_query_tasks(db: Session, prompt_id: int) -> bool:
-    return (
-        db.execute(
-            select(QueryTask.id).where(
-                QueryTask.prompt_id == prompt_id,
-                QueryTask.is_deleted.is_(False),
             )
         ).first()
         is not None

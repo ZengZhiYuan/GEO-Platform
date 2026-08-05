@@ -8,7 +8,6 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 import dramatiq
@@ -16,14 +15,17 @@ import dramatiq
 from app.core.config import Settings, get_settings
 from app.core.database import SessionLocal
 from app.geo_monitoring.models import MonitorProject, MonitorRun
-from app.geo_monitoring.services.analysis_scope import AnalysisScope, resolve_metric_scope
 from app.geo_monitoring.services.analytics_cache import (
     AnalyticsCache,
     build_analytics_cache_key,
-    build_analytics_revision,
     build_analytics_warm_lock_key,
     get_analytics_cache,
     standard_window_bounds,
+)
+from app.geo_monitoring.services.observation_scope import (
+    ObservationScope,
+    ObservationScopeRequest,
+    resolve_observation_scope,
 )
 from app.geo_monitoring.services.projects import require_active_project
 from app.worker import broker as _broker  # noqa: F401
@@ -63,24 +65,20 @@ def _warm_now(timezone_name: str) -> datetime:
     return datetime.now(ZoneInfo(timezone_name))
 
 
-def _scope_has_molizhishu(db: Session, scope: AnalysisScope) -> bool:
-    if scope.collection_source == "molizhishu":
-        return True
-    if not scope.run_ids:
-        return False
-    sources = db.execute(
-        select(MonitorRun.collection_source).where(
-            MonitorRun.id.in_(list(scope.run_ids))
-        )
-    ).scalars().all()
-    return any(source == "molizhishu" for source in sources)
+def _scope_has_molizhishu(scope: ObservationScope) -> bool:
+    versions = scope.eligible.versions
+    return versions is not None and versions.collection_source == "molizhishu"
+
+
+def _scope_revision(scope: ObservationScope) -> str:
+    return f"{scope.data_fingerprint}:{scope.scope_meta_fingerprint}"
 
 
 def _build_endpoint_payload(
     db: Session,
     *,
     project_id: int,
-    scope: AnalysisScope,
+    scope: ObservationScope,
     endpoint: str,
     params: dict[str, Any],
     start_at: datetime,
@@ -184,21 +182,20 @@ def _warm_one_endpoint(
     cache: AnalyticsCache,
     settings: Settings,
 ) -> None:
-    scope_before = resolve_metric_scope(
+    scope_before = resolve_observation_scope(
         db,
-        project_id,
-        run_id=None,
-        start_at=start_at,
-        end_at=end_at,
+        ObservationScopeRequest(
+            project_id=project_id,
+            start_at=start_at,
+            end_at=end_at,
+        ),
     )
     if endpoint == "provider_brand_rankings" and not _scope_has_molizhishu(
-        db, scope_before
+        scope_before
     ):
         return
 
-    revision_before = build_analytics_revision(
-        db, project, scope_before, settings=settings
-    )
+    revision_before = _scope_revision(scope_before)
     payload = _build_endpoint_payload(
         db,
         project_id=project_id,
@@ -210,16 +207,15 @@ def _warm_one_endpoint(
     )
 
     db.refresh(project)
-    scope_after = resolve_metric_scope(
+    scope_after = resolve_observation_scope(
         db,
-        project_id,
-        run_id=None,
-        start_at=start_at,
-        end_at=end_at,
+        ObservationScopeRequest(
+            project_id=project_id,
+            start_at=start_at,
+            end_at=end_at,
+        ),
     )
-    revision_after = build_analytics_revision(
-        db, project, scope_after, settings=settings
-    )
+    revision_after = _scope_revision(scope_after)
     if revision_after != revision_before:
         logger.info(
             "discard stale analytics warm payload project_id=%s window=%s "
@@ -238,6 +234,8 @@ def _warm_one_endpoint(
         revision=revision_after,
         endpoint=endpoint,
         params=params,
+        data_fingerprint=scope_after.data_fingerprint,
+        scope_meta_fingerprint=scope_after.scope_meta_fingerprint,
     )
     cache.set_json(key, payload)
 
