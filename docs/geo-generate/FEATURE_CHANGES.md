@@ -1,5 +1,125 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-05 同步关注竞品 API
+
+### 变更摘要
+
+新增显式同步接口 `POST /api/geo-generate/projects/{project_id}/competitors/sync`：将项目监测配置中的活动竞品 Brand 同步为 `geo_competitor_kb`，供竞品页列表展示与后续编辑。
+
+- **显式同步**：不在 GET 竞品列表为空时自动回填。
+- **已有活动 KB**：跳过，不覆盖。
+- **软删 KB**：复活并复用原 `competitor_kb_id`；`aliases` / `description` / `url` 清空。
+- **首次新建**：尽量回填监测别名 / `description` / `official_domain`（URL 须带 scheme）。
+- **不创建**向量任务（`geo_brand_kb_task`）。
+
+### 影响范围
+
+- 接口：`POST /api/geo-generate/projects/{project_id}/competitors/sync`
+- 代码：`backend/app/geo_generate/api/competitors.py`、`services/competitors.py`、`schemas/competitors.py`
+- 规格：`docs/geo-generate/2026-08-05-同步关注竞品/`（`SPEC.md`、`PLAN.md`）
+- 文档：`docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`（§2.2 / §6.5 / §11.6）、`docs/geo-generate/API接口文档.md`（§2.12 / §3.5 / §9.6）
+- Apifox：`docs/geo-generate/apifox/`（OpenAPI 含 sync；竞品 tag 6 个接口；总 26 operations）
+
+### 验证方式
+
+- `backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/test_competitor_api.py -k sync`（含新建、跳过、复活清空、跨租户、空配置、GET 无自动回填）
+- `backend/.venv/bin/python docs/geo-generate/apifox/export_openapi.py --from-app` → `operations=26`，竞品 tag 含 `POST .../competitors/sync`
+- 局部目录检查：`2026-08-05-同步关注竞品` 目录含 `SPEC.md` / `PLAN.md`；`FEATURE_CHANGES.md` 已同步
+
+## 2026-08-05 GEO 生成域 Apifox OpenAPI：按页面模块分组 tags
+
+### 变更摘要
+
+导出脚本按页面模块写入独立 OpenAPI tags（素材库 / 品牌知识 / 图片分组 / 图片库 / 链接 / 竞品 / 处理任务），并降级为 OpenAPI `3.0.3`（`anyOf+null` → `nullable`），便于 Apifox 按目录分组显示。重新导入 `geo-generate.openapi.json` 即可。无接口行为变更。
+
+### 影响范围
+
+- 文档：`docs/geo-generate/apifox/geo-generate.openapi.json`、`export_openapi.py`、`README.md`
+
+### 验证方式
+
+- tags 共 7 组、operation 合计以当前导出为准（同步关注竞品落地后为 **26**）；`openapi` 字段为 `3.0.3`
+- Apifox「导入数据 → OpenAPI/Swagger」后侧栏按上述目录分组
+
+## 2026-08-05 新增 GEO 生成域 Apifox OpenAPI 导入包
+
+### 变更摘要
+
+新增 Apifox 可导入的 OpenAPI JSON 与导出脚本：从运行中的 FastAPI `/openapi.json` 过滤 `/api/geo-generate`（25 个接口），输出 `docs/geo-generate/apifox/geo-generate.openapi.json`；附 `export_openapi.py` 与导入说明。无接口行为变更。
+
+### 影响范围
+
+- 文档：`docs/geo-generate/apifox/`（`geo-generate.openapi.json`、`export_openapi.py`、`README.md`）
+- 交叉引用：`docs/geo-generate/API接口文档.md` 文首增加 Apifox 导入入口
+
+### 验证方式
+
+- JSON 含 16 条 path、25 个 operation；Apifox「导入 → OpenAPI」可加载
+- `backend/.venv/bin/python docs/geo-generate/apifox/export_openapi.py --from-url http://127.0.0.1:8000/openapi.json` 可重生成
+
+## 2026-08-05 新增 GEO 生成侧 API 接口文档
+
+### 变更摘要
+
+新增面向联调与集成的接口总文档 `docs/geo-generate/API接口文档.md`，体例对齐监测侧 `docs/API接口文档.md`：覆盖 `/api/geo-generate` 下素材、品牌知识、图片分组、图片、链接、竞品、统一处理任务共 25 个接口，以及公共模型、错误码、枚举与 OSS/异步边界说明。无接口行为变更。
+
+### 影响范围
+
+- 文档：`docs/geo-generate/API接口文档.md`（新建）
+- 事实来源：当前 `backend/app/geo_generate/` 源码与 schema；规格引用 `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`
+
+### 验证方式
+
+- 对照 OpenAPI Tag「GEO 生成与分析」路径清单与文档第 3 章路由总览一致（25 个接口）
+- 文档内部锚点与 `FEATURE_CHANGES.md` / SPEC 引用可解析；`git diff --check` 通过
+
+## 2026-08-05 生成文章工作台 PRD 定稿
+
+### 变更摘要
+
+完成生成文章工作台第一版产品需求收敛：
+
+- 优化任务按“项目 × 问题 × 所有 AI 平台”综合分析，仅纳入非品牌导向且目标品牌提及率低于 60% 的问题，以及品牌导向且情绪为“褒贬不一”或“纯负面”的问题。
+- 采用“当前优化任务 + 创作任务快照”结构，保留精确 `run_ids`、监测时间范围、综合指标、优化依据和文章配置历史事实。
+- 信源平台按规范化域名去重，并返回引用该信源的 AI 平台集合；每篇文章只能选择一个信源平台。
+- 本期交付范围收敛为文章创作配置、在线编辑、手动保存和单篇 DOCX 导出。
+- 文章生成执行、调度与 Run 选择、文章模板、图片自动插入和排版均保留为显式 TODO，不构造模拟成功路径。
+
+### 影响范围
+
+- 新增规格：`docs/geo-generate/2026-08-05-生成文章工作台/SPEC.md`。
+- 后端、前端、数据库和 API 尚未实施；待 PRD 最终审阅后另行形成实施计划。
+
+### 验证方式
+
+- 检查规格与已确认的优化准入、信源聚合、创作快照、编辑和 DOCX 导出规则一致。
+- 检查目录命名、标题结构、TODO 边界和内部引用。
+- 执行 `git diff --check`。
+
+## 2026-08-05 品牌知识库 API 审查问题修复：审计字段、分组归属、OSS 空删除与写响应状态
+
+### 变更摘要
+
+按代码审查结论修复品牌知识库 API 的契约与功能问题：
+
+- **审计字段补齐（SPEC §4.1）**：素材、图片分组、图片、知识项、`kb_manual` 任务、知识版本、素材/AI 归纳/竞品任务的创建统一 `stamp_tenant_fields`（写入 `tenant_id` / `created_by` / `updated_by`）；解析重试、素材删除受理、图片批量删除、竞品编辑与整体删除等更新/软删路径刷新 `updated_by`（新增 `stamp_updated_by`，不覆盖 `created_by` / `tenant_id`）。
+- **图片创建归属校验前置**：`group_id` 归属与竞品非空校验提到 `fileList` 逐张短事务前，无效分组整请求 `40400`（不再落入 `failed` 部分成功）；移除逐张循环内的重复校验。
+- **OSS 空删除跳过**：竞品删除与图片批量删除在无关联 `oss_id` 时跳过 OSS `delete_many` 调用；有对象才调用。OSS delete HTTP 客户端仍为 SPEC §5.4 TODO。
+- **竞品写响应状态回填**：创建/编辑响应与列表/详情一致，统一按最新任务状态回填 `vector_task_status`（无任务为 `null`）；复用 `parse_aliases` / `latest_task_statuses`，消除别名拆分重复实现。
+- **哈希工具去重**：知识服务复用 `task_inputs.canonical_sha256` / `sha256_text`，移除本地重复实现。
+- **文档修正**：接口前缀清单中 `brand-kb/image-groups` 更正为 `image-groups`。
+
+### 影响范围
+
+- 代码：`backend/app/geo_monitoring/services/tenant_access.py`（新增 `stamp_updated_by`）、`backend/app/geo_generate/services/`（materials / assets / knowledge / competitors）、`backend/app/geo_generate/api/competitors.py`。
+- 测试：`backend/tests/geo_generate/test_material_api.py`、`test_asset_api.py`、`test_knowledge_api.py`、`test_competitor_api.py`（新增审计字段、无图竞品删除、无效分组整请求失败、幂等 PUT 状态回填断言）。
+
+### 验证方式
+
+- `backend/.venv/bin/python -m pytest -q backend/tests/geo_generate`（187 passed）
+- `backend/.venv/bin/python -m pytest -q backend/tests/test_security.py backend/tests/test_api_contract.py`（26 passed）
+- `git diff --check` 通过。
+
 ## 2026-08-05 品牌知识库 API 交付收口
 
 ### 变更摘要
@@ -13,7 +133,7 @@
 
 ### 影响范围
 
-- 接口前缀：`/api/geo-generate/projects/{project_id}/...`（`brand-kb/materials`、`brand-kb/knowledge-items`、`brand-kb/ai-summaries`、`brand-kb/image-groups`、`brand-kb/images`、`brand-kb/links`、`competitors`、`kb-tasks`）。
+- 接口前缀：`/api/geo-generate/projects/{project_id}/...`（`brand-kb/materials`、`brand-kb/knowledge-items`、`brand-kb/ai-summaries`、`image-groups`、`brand-kb/images`、`brand-kb/links`、`competitors`、`kb-tasks`）。
 - 代码：`backend/app/geo_generate/`（api / schemas / services / repositories）、`backend/app/api/router.py`。
 - 测试：`backend/tests/geo_generate/`（含 `test_api_contract.py` 跨租户参数化、`test_knowledge_api.py` / `test_kb_task_api.py` / `test_competitor_api.py` 无伪执行断言等）。
 - 规格与计划：`docs/geo-generate/2026-08-05-品牌知识库API设计/`（`SPEC.md`、`PLAN.md`、`PLAN-00`～`PLAN-06`）。
