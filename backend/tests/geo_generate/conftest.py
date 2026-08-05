@@ -15,13 +15,19 @@ _AUTH_TOKEN_MAP = (
 
 @pytest.fixture
 def fake_oss(client):
-    """可断言的 Fake OSS，并注入到 geo-generate OSS 依赖。"""
+    """可断言的 Fake OSS，并注入到 geo-generate OSS 依赖。
+
+    图片创建走 confirm_batch；素材创建仍走单对象 confirm。
+    """
     from unittest.mock import Mock
 
     from app.geo_generate.api.deps import get_oss_confirmer, get_oss_deleter
     from app.main import app
 
     oss = Mock()
+    # 显式可调用，避免误用时 AttributeError 掩盖断言
+    oss.confirm = Mock()
+    oss.confirm_batch = Mock()
     app.dependency_overrides[get_oss_confirmer] = lambda: oss
     app.dependency_overrides[get_oss_deleter] = lambda: oss
     return oss

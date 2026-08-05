@@ -91,15 +91,8 @@ class ImageCreateSuccessItem(BaseModel):
     file_name: str
 
 
-class ImageCreateFailedItem(BaseModel):
-    oss_id: str
-    code: int
-    message: str
-
-
 class ImageCreateResult(BaseModel):
     items: list[ImageCreateSuccessItem]
-    failed: list[ImageCreateFailedItem]
 
 
 class ImageListItem(BaseModel):
@@ -125,7 +118,7 @@ class ImageDelete(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     brand_id: int = Field(ge=1)
-    image_ids: list[int] = Field(min_length=1, max_length=100)
+    image_ids: list[int] = Field(min_length=1, max_length=50)
 
     @model_validator(mode="after")
     def reject_duplicate_ids(self) -> ImageDelete:

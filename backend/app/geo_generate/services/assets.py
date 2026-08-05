@@ -20,7 +20,6 @@ from app.geo_generate.schemas.assets import (
 from app.geo_generate.services.oss_confirmation import (
     commit_after_oss_confirm,
     commit_after_oss_delete,
-    confirm_oss_entity,
 )
 from app.geo_generate.services.scope import require_kb_image_brand, require_target_brand
 from app.geo_monitoring.services.tenant_access import stamp_tenant_fields, stamp_updated_by
@@ -95,8 +94,7 @@ def create_images(
     db: Session, project_id: int, payload: ImageCreate, confirmer
 ) -> dict:
     brand = require_kb_image_brand(db, project_id, payload.brand_id)
-    # 归属/分组规则是请求级校验：在逐张短事务前整体校验并锁定分组，
-    # 无效 group_id 必须整请求失败（40400），不得落入部分成功。
+    # 归属/分组是请求级校验：无效 group_id 整请求失败（40400）。
     if brand.brand_type == "competitor" and payload.group_id is not None:
         raise BusinessException(message="竞品图片不能指定分组", code=422)
     resolved_group_id = _resolve_group_id_for_create(
@@ -110,10 +108,8 @@ def create_images(
         if existing is not None:
             raise BusinessException(message="oss_id 在项目内已存在", code=422)
 
-    items: list[dict] = []
-    failed: list[dict] = []
+    rows: list[KbImage] = []
     for item in payload.fileList:
-        # 分组已在循环前校验并锁定，逐张仅创建记录与 OSS confirm
         row = KbImage(
             project_id=project_id,
             brand_id=brand.id,
@@ -124,26 +120,35 @@ def create_images(
             sort_order=0,
         )
         stamp_tenant_fields(row)
-        try:
-            confirm_oss_entity(db, row, oss_id=item.oss_id, confirmer=confirmer)
-            commit_after_oss_confirm(db, biz_id=row.id, oss_id=item.oss_id)
-        except BusinessException as exc:
-            # 确认后提交失败需整请求中止，不可记入 partial failed 后继续 confirm
-            if exc.code in (50020, 50021):
-                raise
-            failed.append(
-                {"oss_id": item.oss_id, "code": exc.code, "message": exc.message}
-            )
-            continue
-        db.refresh(row)
-        items.append(
-            {
-                "oss_id": row.oss_id,
-                "image_id": row.id,
-                "file_name": row.file_name,
-            }
+        db.add(row)
+        rows.append(row)
+
+    try:
+        # flush / confirm_batch 任一失败 → 整批 rollback → 50220
+        db.flush()
+        confirmer.confirm_batch(
+            bindings=[(str(r.id), r.oss_id) for r in rows]
         )
-    return {"items": items, "failed": failed}
+    except Exception as exc:
+        db.rollback()
+        raise BusinessException(
+            message="OSS 业务确认失败",
+            code=50220,
+            status_code=502,
+        ) from exc
+
+    # confirm 成功后一次 commit；commit 失败 → 50020（不得误报 50220）
+    commit_after_oss_confirm(db, biz_id=rows[0].id, oss_id=rows[0].oss_id)
+    return {
+        "items": [
+            {
+                "oss_id": r.oss_id,
+                "image_id": r.id,
+                "file_name": r.file_name,
+            }
+            for r in rows
+        ]
+    }
 
 
 def list_images(

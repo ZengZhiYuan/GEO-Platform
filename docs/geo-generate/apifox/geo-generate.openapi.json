@@ -112,7 +112,7 @@
         "tags": [
           "图片库"
         ],
-        "summary": "批量创建图片并逐张确认 OSS",
+        "summary": "批量创建图片并整批确认 OSS",
         "operationId": "create_images_api_geo_generate_projects__project_id__brand_kb_images_post",
         "parameters": [
           {
@@ -1996,7 +1996,7 @@
               "type": "integer"
             },
             "type": "array",
-            "maxItems": 100,
+            "maxItems": 50,
             "minItems": 1,
             "title": "Image Ids"
           }

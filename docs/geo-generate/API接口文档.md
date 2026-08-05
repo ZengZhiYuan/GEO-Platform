@@ -153,8 +153,8 @@
 | 领域 | 当前实现 |
 | --- | --- |
 | 异步执行器 | 素材解析 / 向量化 / AI 归纳 / 知识重建执行器未接入；API 仅创建真实业务记录与 `pending` 任务 |
-| OSS 上传 | 前端直传 OSS，后端做业务 confirm / delete 编排 |
-| OSS 删除客户端 | HTTP 删除客户端仍为 TODO；服务层已按「先 OSS 删除后提交、失败回滚」编排 |
+| OSS 上传 | 前端直传 OSS；素材单对象 `confirm`，图片一次 `confirm-batch` 整批原子 |
+| OSS 删除客户端 | 已实现 `delete-batch`（≤50）；服务层「先 OSS 删除受理后提交、失败回滚」 |
 | 品牌知识正文 | 人工版本与 AI 重构产出正文不写入向量知识库 |
 | 竞品图片 | 与目标品牌共用统一图片接口；图片增删不刷新竞品 `vector_content` / `content_hash` |
 
@@ -259,10 +259,9 @@ API 不生成 OSS 访问 URL。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `items` | object[] | 成功项：`oss_id`、`image_id`、`file_name` |
-| `failed` | object[] | 失败项：`oss_id`、`code`、`message` |
+| `items` | object[] | 全部成功项：`oss_id`、`image_id`、`file_name` |
 
-外层 `code=0` 表示请求已受理，不代表全部成功；前端按 `failed` 逐张提示。
+整批原子：成功时 `data` 仅含 `items`；任一张确认失败则整请求业务错误（如 `50220`），不返回 `failed` 部分成功结构。
 
 ### 2.9 ImageDeleteResult（图片批量删除结果）
 
@@ -381,7 +380,7 @@ API 不生成 OSS 访问 URL。
 | POST | `/projects/{project_id}/image-groups` | 创建分组 |
 | DELETE | `/projects/{project_id}/image-groups/{group_id}` | 删除空分组 |
 | GET | `/projects/{project_id}/brand-kb/images` | 图片分页列表 |
-| POST | `/projects/{project_id}/brand-kb/images` | 批量创建图片并逐张确认 OSS |
+| POST | `/projects/{project_id}/brand-kb/images` | 批量创建图片，一次 `confirm-batch` 整批原子 |
 | GET | `/projects/{project_id}/brand-kb/images/{image_id}` | 图片详情 |
 | POST | `/projects/{project_id}/brand-kb/images/delete` | 批量软删除图片 |
 
@@ -796,11 +795,11 @@ curl -G "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/images" \
 
 | 项目 | 说明 |
 | --- | --- |
-| **接口名称** | 批量创建图片并逐张确认 OSS |
+| **接口名称** | 批量创建图片，一次 `confirm-batch` 整批原子 |
 | **请求方式** | `POST` |
 | **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/images` |
 
-每张图片在**独立短事务**中：创建 + flush + 一次 OSS confirm。单张失败不影响其它图片。`group_id` 归属与竞品非空校验在逐张短事务之前整请求校验；无效分组整请求 `40400`。
+请求级校验 `brand_id` / `group_id` / `fileList` 后，同一事务创建全部图片行并 flush，再一次 OSS `confirm-batch`；成功则一次 commit，失败整批回滚（`50220`）。无效分组整请求 `40400`。成功响应仅含 `items`，无 `failed`。
 
 **Body 入参：**
 
@@ -870,14 +869,14 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/images/601?bra
 | **请求方式** | `POST` |
 | **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/images/delete` |
 
-唯一删除接口（单张删除传单元素 `image_ids`）。全有或全无：任一 ID 不存在或越权则整批失败。一次 OSS 批量删除；失败回滚 `50221`。无关联 `oss_id` 时跳过 OSS 调用。
+唯一删除接口（单张删除传单元素 `image_ids`）。全有或全无：任一 ID 不存在或越权则整批失败。一次 OSS `delete-batch`（`oss_ids` ≤50）；失败回滚 `50221`。无关联 `oss_id` 时跳过 OSS 调用。
 
 **Body 入参：**
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `brand_id` | integer | 是 | 项目内有效目标/竞品品牌 |
-| `image_ids` | integer[] | 是 | 长度 1–100，不得重复；禁止额外字段 |
+| `image_ids` | integer[] | 是 | 长度 1–50，不得重复；禁止额外字段 |
 
 **出参 `data`：** [ImageDeleteResult](#29-imagedeleteresult图片批量删除结果)
 
@@ -1115,7 +1114,7 @@ curl -X PUT "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors/701"
 
 处理：
 
-1. 批量 OSS 删除该竞品全部图片（无 `oss_id` 则跳过）；失败回滚 `50221`。
+1. 收集该竞品全部活动图片 `oss_id` 后一次 OSS `delete-batch`（无 `oss_id` 则跳过）；若数量 **>50**，调用 OSS 前返回 `422`。OSS 失败回滚 `50221`。
 2. 软删除 `geo_competitor_kb` 及该竞品下全部图片。
 3. **保留**监测侧 `geo_brand`，不影响监测关注关系。
 4. 创建 `competitor_deleted` → `competitor_vectorize`、`pending` 任务。
@@ -1312,16 +1311,16 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 ```text
 1. 前端上传文件/图片到 OSS，取得 oss_id
 2. 前端调用本模块创建接口
-3. 后端校验 → 创建记录并 flush → OSS confirm(biz_id=记录 id)
-4. confirm 成功：commit；失败：rollback（50220）
+3. 后端校验 → 创建记录并 flush → OSS 确认
+4. 确认成功：commit；失败：rollback（50220）
 ```
 
-- 素材：单次一个 `oss_id`。
-- 图片：`fileList` 逐张独立短事务 confirm，允许部分成功。
+- 素材：单次一个 `oss_id`，单对象 `confirm`。
+- 图片：`fileList`（1–50）同一事务 flush 后一次 `confirm-batch`，整批原子；无 `failed` 部分成功。
 
 ### C.2 删除编排
 
-删除素材或图片必须先 OSS 删除成功，再提交数据库软删除/状态变更；OSS 删除失败回滚（`50221`）。前端不得把数据库软删除解释为 OSS 对象已物理删除。
+删除素材或图片必须先 OSS `delete-batch` 受理成功，再提交数据库软删除/状态变更；OSS 删除失败回滚（`50221`）。图片批量删除 `image_ids` ≤50；竞品删除关联活动图片 >50 时返回 `422`。前端不得把数据库软删除解释为 OSS 对象已物理删除。
 
 ### C.3 API 与执行器
 

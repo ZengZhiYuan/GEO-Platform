@@ -1,6 +1,6 @@
 # 品牌知识库 API 设计 SPEC
 
-> 日期：2026-08-05（更新于 2026-08-05：移除后端文件大小限制；素材与图片删除改为先 OSS 删除后提交事务；链接 URL 校验归请求层 `422`，补充链接响应结构与归属校验；品牌知识改为整份 Markdown 读写；图片创建/列表/详情/删除合并为统一图片 API——按 `brand_id` 归属、`fileList` 批量上传、唯一 `delete` 删除接口）
+> 日期：2026-08-05（更新于 2026-08-05：移除后端文件大小限制；素材与图片删除改为先 OSS 删除后提交事务；链接 URL 校验归请求层 `422`，补充链接响应结构与归属校验；品牌知识改为整份 Markdown 读写；图片创建/列表/详情/删除合并为统一图片 API——按 `brand_id` 归属、`fileList` 批量上传、唯一 `delete` 删除接口；生成域 OSS 确认与删除：`confirm_batch` 整批原子图片创建、`delete-batch` 已落地、`image_ids` `1..50`、竞品关联图 >50 → `422`；素材解析与 AI 归纳执行器落地——解析器抽象层（txt/markdown/docx）、`POST /parse` 同步受理解析、`POST /ai-summaries` 同步执行 AI 归纳并全量覆盖写知识版本、生成域自有 LLM 封装与 `prompts.py`，详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)）
 >
 > 状态：已确认
 >
@@ -16,14 +16,14 @@
 
 本文档定义目标品牌素材与知识库管理第一版 HTTP API，以及 API 层需要保证的鉴权、租户隔离、状态校验、事务边界、OSS 业务确认和异步任务创建规则。
 
-本期采用“资源 CRUD + 显式异步命令”：
+本期采用“资源 CRUD + 显式异步命令”，其中素材解析与 AI 归纳执行器已在第一版落地（同步受理，详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)）：
 
 - 素材、知识项、图片分组、图片、链接和竞品信息使用资源型 API。
-- AI 归纳、素材解析重试和素材删除联动使用显式命令。
+- AI 归纳、素材解析和素材删除联动使用显式命令。
 - 素材向量化、AI 归纳和竞品向量化统一创建真实的 `geo_brand_kb_task`。
 - 素材解析全文是唯一需要向量化的目标品牌内容；AI 归纳与人工编辑产出的品牌知识正文不向量化。
 - 平台不实现素材分片、Embedding 与向量索引写入：向量化执行器只需将待向量化内容（素材解析全文、竞品 `vector_content`）通过一个向量服务 API 调用传输过去，分片由向量服务端完成。
-- 具体品牌知识生成器和向量执行器暂列为 TODO，后续独立实现。
+- 素材解析执行器（txt/markdown/docx）与品牌知识生成器（AI 归纳一次 LLM 调用）已在第一版实现；素材向量化执行器与 `material_parsed` 任务生成暂列为 TODO，后续独立实现。
 - 暂缓能力不得返回模拟成功、伪造知识或伪造向量同步结果。
 
 数据库字段、约束和物理枚举以数据库设计说明书为真源；本文档只定义 API 契约和应用服务行为。
@@ -32,9 +32,9 @@
 
 ### 2.1 本期 API 包含
 
-1. 目标品牌素材创建、列表、详情、解析重试和删除受理。
-2. 固定知识模板初始化、知识项整份 Markdown 查询和整体人工编辑。
-3. 用户勾选素材后创建 AI 归纳任务。
+1. 目标品牌素材创建、列表、详情、解析、解析重试和删除受理。
+2. 固定知识模板初始化、知识项整份 Markdown 查询、整体人工编辑和 AI 归纳（同步执行并写知识版本）。
+3. 用户勾选素材后执行 AI 归纳（见 §8.4）。
 4. 项目图片分组创建、列表和删除（不支持修改）。
 5. 项目图片统一创建、列表、详情和批量删除（不支持修改）：目标品牌与竞品图片共用同一接口，按 `brand_id` 归属。
 6. 链接创建、列表和删除。
@@ -48,12 +48,13 @@
 - 品牌形象独立维护 API。
 - 后端接收文件二进制或代理上传 OSS。
 - 文件预览、下载或临时签名 URL 生成。
-- 品牌知识生成器的模型调用、提示词和输出解析。
+- 素材 OSS 文件下载（`download_material_bytes` 暂为 TODO 占位：`oss_id -> bytes` 待 AI 中台提供下载端点后实现；解析器输入抽象已落地，见执行器 SPEC）。
+- 素材向量化执行器与 `material_parsed` 素材向量化任务生成（TODO，见 §18）。
 - 向量切片、Embedding、写入、检索、删除和对账实现。
 - 竞品智能生成。
 - 链接抓取、解析和向量化。
 - 目标品牌图片向量化。
-- 知识项恢复为 `auto`。
+- 知识项恢复为 `auto`（不提供单独手动接口；AI 归纳全量覆盖后自然置回 `auto`，见 §8.4）。
 - 任务终态原地恢复。
 
 ### 2.3 API 与异步执行器边界
@@ -65,13 +66,18 @@ API 负责：
 - 在业务事务内创建真实任务。
 - 返回真实的 `pending` 状态。
 - 提供任务查询。
+- 同步受理素材解析与 AI 归纳执行（见 §7.4 / §8.4）。
+
+已落地执行器：
+
+- 素材解析（txt/markdown/docx）：`pending/parse_failed -> parsing -> ready/parse_failed`，不创建 `geo_brand_kb_task`。
+- AI 归纳（`kb_rebuild` 一次 LLM 调用）：`pending -> rebuilding -> success/failed`，成功时写 `origin_type=ai` 知识版本并切换知识项指针（全量覆盖，含人工编辑项）。
 
 后续执行器负责：
 
 - 素材向量化：`pending -> vectorizing -> success/failed`。
-- AI 归纳与素材删除重构：`pending -> rebuilding -> success/failed`。
+- 素材删除重构：`pending -> rebuilding -> success/failed`。
 - 竞品向量化：`pending -> vectorizing -> success/failed`。
-- AI 候选知识版本生成和原子发布。
 - 向量同步及立即重试（仅针对素材解析全文与竞品有效信息；品牌知识正文不向量化）。
 
 执行器未接入时，任务保持 `pending`。API、页面和测试不得把 `pending` 解释为处理完成。
@@ -90,8 +96,14 @@ PostgreSQL / SQLite(test)
 文件与图片创建：
 前端 → OSS upload → oss_id → API → DB flush → OSS confirm → DB commit
 
-异步业务：
-API → 同事务创建 geo_brand_kb_task(pending) → 后续执行器领取
+素材解析（同步受理）：
+API → 素材（pending/parse_failed）→ 解析器（txt/markdown/docx）→ 写入解析全文 → ready/parse_failed
+
+AI 归纳（同步受理）：
+API → 勾选 ready 素材 → 同事务创建 kb_rebuild(pending) → 组装当前知识整份 md + 素材全文 → LLM 归纳（生成域封装）→ 全量覆盖写 ai 版本 → 切换知识项指针 → 任务 success
+
+后续异步业务：
+API → 同事务创建 geo_brand_kb_task(pending) → 后续执行器领取（素材向量化 / 素材删除重构 / 竞品向量化）
 ```
 
 依赖方向保持：
@@ -200,32 +212,32 @@ geo_monitoring ↛ geo_generate（禁止）
 
 OSS 平台侧的具体调用（登录、上传、业务确认、对象删除的 HTTP 端点、参数与鉴权）由 OSS 客户端封装，本 API 主题只定义服务层编排：何时调用、失败如何回滚、成功后如何提交。
 
-- 业务确认（confirm）复用既有 OSS 客户端（已实现）。
-- 对象删除（含批量 `oss_ids` 删除）的客户端调用列为 TODO：需 OSS 平台提供删除接口契约后由 OSS 客户端补齐；本主题服务层只依赖 deleter 协议，已按"先 OSS 删除后提交、失败回滚"定义编排。
+- 业务确认：素材使用单对象 `confirm`；图片多文件使用一次 `confirm_batch`（见 [`../2026-08-05-生成域OSS确认与删除/SPEC.md`](../2026-08-05-生成域OSS确认与删除/SPEC.md)）。
+- 对象删除：OSS 客户端已实现 `delete_batch` / `delete` / `delete_many`（单次 `oss_ids` ≤50）；服务层按「先 OSS 删除受理后提交、失败回滚」编排。
 
 ### 5.1 标准流程
 
 文件和图片均由前端直接上传 OSS：
 
 ```text
-1. 前端上传一个文件或一张图片到 OSS。
-2. OSS 上传成功后，前端取得 oss_id。
-3. 前端调用本模块单对象创建接口。
-4. 后端完成业务校验，创建记录并 flush，取得记录 id。
-5. 后端调用 OSS confirm(biz_id=记录 id, oss_id=请求 oss_id)。
-6. OSS confirm 成功：提交数据库事务并返回创建成功。
-7. OSS confirm 失败：回滚数据库事务并返回失败。
+1. 前端上传文件或图片到 OSS，取得 oss_id（图片可多文件直传后一次提交）。
+2. 前端调用本模块创建接口。
+3. 后端完成业务校验，创建记录并 flush，取得记录 id。
+4. 素材：调用 OSS confirm(biz_id=记录 id, oss_id)。
+   图片：同一事务 flush 全部图片行后，一次 confirm_batch(bindings=[{bizId, ossId}, ...])。
+5. OSS 确认成功：提交数据库事务并返回创建成功。
+6. OSS 确认失败：回滚数据库事务并返回失败（图片为整批回滚，见 §9.2）。
 ```
 
-素材创建接口每次只接收一个 `oss_id`。图片创建接口接收 `fileList` 数组（每项一个 `oss_id`），每张图片按上述流程独立执行一次 OSS confirm，单张失败不影响其它图片（部分成功，见 §9.2）。
+素材创建接口每次只接收一个 `oss_id`。图片创建接口接收 `fileList` 数组（每项一个 `oss_id`，长度 `1..50`），一次 `confirm_batch` 整批原子确认，失败则全部回滚（见 §9.2）。
 
 ### 5.2 短事务限制
 
-包含 OSS confirm 或 OSS delete 的事务只能执行：
+包含 OSS confirm / confirm_batch 或 OSS delete 的事务只能执行：
 
 - 必要的项目、品牌、分组和重复资源校验。
-- 单个业务对象创建与 `flush`（删除侧为软删除状态更新；图片批量上传按张拆分为独立短事务，见 §9.2）。
-- 一次 OSS confirm，或一次 OSS delete（允许单次批量 `oss_ids`，见 §9.4）。
+- 业务对象创建与 `flush`（素材为单行；图片批量创建可在同一事务内创建并 flush 全部行，见 §9.2；删除侧为软删除状态更新）。
+- 一次 OSS confirm，或一次 OSS confirm_batch（图片批量，bindings ≤50），或一次 OSS delete / delete_batch（`oss_ids` ≤50，见 §9.4）。
 - 该对象必须同步产生的确定性字段和任务写入。
 - `commit` 或 `rollback`。
 
@@ -234,10 +246,10 @@ OSS 平台侧的具体调用（登录、上传、业务确认、对象删除的 
 - 文件下载或解析。
 - AI 调用。
 - 向量调用。
-- 创建侧单事务批量文件处理（图片批量上传按张拆分为独立短事务，见 §9.2）。
+- 循环单对象 `confirm` 替代 `confirm_batch`（图片多文件必须一次批量确认）。
 - 非必要聚合查询。
 
-OSS confirm 使用既有客户端超时和鉴权策略。错误日志只能记录 `biz_id`、`oss_id`、受控错误摘要和 `X-Request-ID`，不得记录 Token。
+OSS confirm / confirm_batch 使用既有客户端超时和鉴权策略。错误日志只能记录 `biz_id`、`oss_id`、受控错误摘要和 `X-Request-ID`，不得记录 Token。
 
 ### 5.3 分布式事务边界
 
@@ -265,9 +277,9 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 
 删除素材或图片必须先调用 OSS 删除接口，OSS 删除返回成功才算删除，随后在同一数据库事务内提交软删除或状态变更；OSS 删除失败必须回滚数据库事务并返回业务错误（`50221`）。OSS 删除成功但数据库提交失败返回 `50021` 并进入运维对账。
 
-> TODO：OSS 删除的具体客户端调用（单对象删除与批量 `oss_ids` 删除的 HTTP 接口、参数与鉴权）需 OSS 平台提供删除接口契约后实现，现有 `oss_client.py` 仅具备 upload / confirm；本主题只定义服务层 deleter 协议与事务编排。
+> 已实现：`OSSClient.delete_batch`（`POST .../delete-batch`，`ossIds` 长度 `1..50`）；`delete` / `delete_many` 为其薄封装。生成域经 `get_oss_deleter` 注入生成域客户端（`GEO_GENERATE_OSS_*` 账号，与报告侧 token 缓存隔离）。完整契约见 [`../2026-08-05-生成域OSS确认与删除/SPEC.md`](../2026-08-05-生成域OSS确认与删除/SPEC.md)。
 
-前端不得把数据库软删除解释为 OSS 对象已经物理删除；OSS 对象是否删除以后端调用 OSS 的结果为准。单对象删除每次调用传一个 `oss_id`；批量删除图片使用一次 OSS 批量删除调用（`oss_ids` 数组），全有或全无。
+前端不得把数据库软删除解释为 OSS 对象已经物理删除；OSS 对象是否删除以后端调用 OSS 的结果为准。单对象删除每次调用传一个 `oss_id`；批量删除图片使用一次 OSS `delete-batch`（`oss_ids` 数组，≤50），全有或全无。
 
 ## 6. 资源与路由总览
 
@@ -278,6 +290,7 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 | GET | `/projects/{project_id}/brand-kb/materials` | 素材分页列表 |
 | POST | `/projects/{project_id}/brand-kb/materials` | 创建单份素材并确认 OSS |
 | GET | `/projects/{project_id}/brand-kb/materials/{material_id}` | 素材详情 |
+| POST | `/projects/{project_id}/brand-kb/materials/{material_id}/parse` | 同步受理素材解析 |
 | POST | `/projects/{project_id}/brand-kb/materials/{material_id}/parse-retry` | 重试最终解析失败素材 |
 | DELETE | `/projects/{project_id}/brand-kb/materials/{material_id}` | 受理素材删除联动 |
 
@@ -287,7 +300,7 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 | --- | --- | --- |
 | GET | `/projects/{project_id}/brand-kb/knowledge-items` | 查询品牌知识（首次幂等初始化模板，返回整份 Markdown） |
 | PUT | `/projects/{project_id}/brand-kb/knowledge-items` | 整体保存品牌知识（提交整份 Markdown） |
-| POST | `/projects/{project_id}/brand-kb/ai-summaries` | 使用勾选素材创建 AI 归纳任务 |
+| POST | `/projects/{project_id}/brand-kb/ai-summaries` | 使用勾选素材同步执行 AI 归纳并写知识版本 |
 
 ### 6.3 图片分组和图片
 
@@ -297,7 +310,7 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 | POST | `/projects/{project_id}/image-groups` | 创建分组 |
 | DELETE | `/projects/{project_id}/image-groups/{group_id}` | 删除空分组 |
 | GET | `/projects/{project_id}/brand-kb/images` | 图片分页列表（按 `brand_id` 归属，支持 `group_id` 过滤） |
-| POST | `/projects/{project_id}/brand-kb/images` | 批量创建图片并逐张确认 OSS（按 `brand_id` 归属） |
+| POST | `/projects/{project_id}/brand-kb/images` | 批量创建图片，一次 `confirm-batch` 整批原子（按 `brand_id` 归属） |
 | GET | `/projects/{project_id}/brand-kb/images/{image_id}` | 图片详情 |
 | POST | `/projects/{project_id}/brand-kb/images/delete` | 批量软删除图片（全有或全无） |
 
@@ -417,7 +430,41 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 
 本接口只返回当前解析全文，不返回解析历史版本。
 
-### 7.4 解析重试
+### 7.4 素材解析
+
+`POST /projects/{project_id}/brand-kb/materials/{material_id}/parse`
+
+仅允许：
+
+```text
+pending -> parsing
+parse_failed -> parsing
+```
+
+处理：
+
+1. 校验项目租户与目标品牌归属。
+2. 素材置 `parsing`（清空 `error_message`）并提交，随后派发解析。
+3. 通过 `download_material_bytes(oss_id)` 获取文件字节。该函数当前为 TODO 占位：AI 中台未提供 OSS 下载端点时抛 `UnsupportedMaterialSourceError`，素材进入 `parse_failed`（保留 `error_message`）。
+4. 按 `material_type` 选择解析器解析全文（映射见下表）。
+5. 解析成功：写入 `parsed_content`、`content_hash`（sha256）与 `parsed_at`，素材置 `ready`。
+6. 解析失败：置 `parse_failed` 并写入 `error_message`（解析器异常 / 空全文 / 未实现类型）。
+7. 不创建 `geo_brand_kb_task`。
+8. 不执行 AI 归纳；素材解析全文的向量化由后续向量化执行器以 `material_parsed` 触发（见 §18）。
+
+解析器映射：
+
+| `material_type` | 解析器 | 说明 |
+| --- | --- | --- |
+| `txt` | TXT 文本 | 按 UTF-8 解码（含 BOM） |
+| `markdown` | Markdown | 文本提取，保留标题与正文层级 |
+| `docx` | Word | 段落与表格文本（python-docx） |
+| `doc` | 未实现 | 解析失败 `parse_failed`（待后续） |
+| `pdf` | 未实现 | 解析失败 `parse_failed`（待后续） |
+
+解析结果规范化：去除 BOM、`\r\n` / `\r` 归一为 `\n`、去除首尾空白；规范化后为空视为解析失败。解析器抽象与工厂见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)。
+
+### 7.5 解析重试
 
 `POST /projects/{project_id}/brand-kb/materials/{material_id}/parse-retry`
 
@@ -429,14 +476,13 @@ parse_failed -> parsing
 
 处理：
 
-- 清空 `error_message`。
-- 提交状态后派发新的解析操作。
+- 复用 §7.4 素材解析链路（下载、解析器选择、写全文、状态流转完全一致），仅起点限定 `parse_failed -> parsing`。
 - 不创建 `geo_brand_kb_task`。
-- 不执行 AI 归纳；解析成功后由解析执行器流程创建 `material_parsed` 素材向量化任务（见 §18），不在本接口执行。
+- 不执行 AI 归纳；素材解析全文的向量化由后续向量化执行器以 `material_parsed` 触发（见 §18）。
 
 非 `parse_failed` 状态返回冲突错误。
 
-### 7.5 删除素材
+### 7.6 删除素材
 
 `DELETE /projects/{project_id}/brand-kb/materials/{material_id}`
 
@@ -450,14 +496,18 @@ parse_failed -> parsing
 6. 以 `trigger_type=material_deleted` 创建任务，并在写入前执行 `task_type = resolve_task_type(trigger_type)`，得到 `kb_rebuild`；任务状态为 `pending`。
 7. 素材状态与任务创建在同一事务提交。
 
-响应：
+响应（统一结构 `code` / `message` / `data`，见 §4.3）：
 
 ```json
 {
-  "material_id": 101,
-  "status": "deleting",
-  "task_id": 9001,
-  "accepted": true
+  "code": 0,
+  "message": "success",
+  "data": {
+    "material_id": 101,
+    "status": "deleting",
+    "task_id": 9001,
+    "accepted": true
+  }
 }
 ```
 
@@ -563,31 +613,44 @@ current_revision_id=null
 - `input_hash` 严格根据所选素材的 `id + content_hash` 计算。
 - 不自动加入未勾选的 `ready` 素材。
 
-创建：
+执行（同步）：
+
+1. 校验后同事务创建任务并置 `rebuilding`：
 
 ```text
 trigger_type=ai_summarize
 task_type=resolve_task_type(trigger_type)  # kb_rebuild
 trigger_id=null
-status=pending
+status=rebuilding
 source_material_ids=[...]
 input_hash=<sha256>
 ```
 
-相同品牌、相同触发类型、相同 `input_hash` 已存在非终态任务时，返回现有任务，不重复创建。
+2. 相同品牌、相同触发类型、相同 `input_hash` 已存在非终态任务时，返回现有任务，不重复执行。
+3. 组装归纳输入：模板渲染的当前知识整份 md（含既有内容，标题结构见 `knowledge_template.py`）拼接所选素材解析全文（输入口径见执行器 SPEC）。
+4. 调用生成域 LLM 一次（封装见执行器 SPEC），Prompt 要求按固定模板输出完整品牌知识 Markdown。
+5. **全量覆盖**：每个模板知识项按 LLM 输出写 `origin_type=ai`、`status=ready` 版本并切换知识项指针；`update_mode=manual_locked` 的人工编辑项同样覆盖，覆盖后 `update_mode` 置回 `auto`；空内容项清空置 `empty`（历史版本保留）；内容未变化跳过。
+6. 任务置 `success`（`completed_at` 记录）。
+7. LLM 调用失败 / 输出不可解析：任务置 `failed` 并写入 `error_message`；不改动任何知识项。
 
-响应：
+响应（统一结构 `code` / `message` / `data`，见 §4.3）：
 
 ```json
 {
-  "task_id": 9002,
-  "status": "pending",
-  "source_material_ids": [101, 102],
-  "accepted": true
+  "code": 0,
+  "message": "success",
+  "data": {
+    "task_id": 9002,
+    "status": "success",
+    "source_material_ids": [101, 102],
+    "accepted": true
+  }
 }
 ```
 
-本期不创建候选知识版本、不修改当前知识、不调用 AI、不调用向量服务。AI 归纳任务只承载整套品牌知识重构，重构产出的品牌知识正文不向量化。
+失败时 `status=failed`、`accepted=true`。重构产出的品牌知识正文不向量化。任务重试：终态任务不原地恢复；用户调整素材后再次调用本接口按新 `input_hash` 创建新任务。
+
+全量覆盖语义：AI 归纳是自动流程接管整套品牌知识，不对人工编辑项做跳过保护；「知识项恢复为 `auto`」（见 §2.2）不提供单独手动接口，仅由 AI 归纳覆盖自然达成。
 
 ## 9. 图片分组与图片 API
 
@@ -639,13 +702,14 @@ input_hash=<sha256>
 
 处理：
 
-1. 校验 `brand_id` 归属与 `group_id` 规则。
-2. 逐张处理 `fileList`，每张图片在**独立短事务**中：创建记录并 flush → 调用一次 OSS confirm → 成功提交、失败回滚。
-3. 单张失败不影响其它图片，返回部分成功结构（见下）。
+1. 请求级校验 `brand_id` 归属、`group_id` 规则与 `fileList`（含同项目 `oss_id` 去重）。
+2. 同一事务内创建全部 `KbImage` 并 flush，取得全部记录 id。
+3. 一次 OSS `confirm_batch(bindings=[{biz_id: image.id, oss_id}, ...])`；成功则一次 commit，失败则整批 rollback 并返回 `50220`。
+4. confirm 成功后 commit 失败返回 `50020`（对账）。
 
 目标品牌图片与竞品图片均**不创建向量任务**。
 
-响应（部分成功）：
+成功响应（整批原子，无 `failed`）：
 
 ```json
 {
@@ -653,19 +717,16 @@ input_hash=<sha256>
   "message": "success",
   "data": {
     "items": [
-      { "oss_id": "OSS-IMAGE-1", "image_id": 601, "file_name": "宋城景区入口.webp" }
-    ],
-    "failed": [
-      { "oss_id": "OSS-IMAGE-2", "code": 50220, "message": "OSS 业务确认失败" }
+      { "oss_id": "OSS-IMAGE-1", "image_id": 601, "file_name": "宋城景区入口.webp" },
+      { "oss_id": "OSS-IMAGE-2", "image_id": 602, "file_name": "宋城夜景.webp" }
     ]
   }
 }
 ```
 
-- `items`：每张成功图片的 `oss_id`、`image_id`、`file_name`。
-- `failed`：每张失败图片的 `oss_id`、错误码与受控错误信息。
-- `code=0` 表示请求已受理，不代表全部成功；前端按 `failed` 逐张提示。单张失败必须回滚该张图片，不得出现无记录引用或伪造成功。
-- 若全部失败，`data` 仍返回 `items=[]`、`failed` 全量。
+- `items`：全部成功图片的 `oss_id`、`image_id`、`file_name`。
+- 不返回 `failed`；任一张确认失败则整请求失败，数据库无任何本次创建行。
+- 禁止循环单对象 `confirm` 或「部分成功 / 部分失败」混合结果。
 
 ### 9.3 图片列表和详情
 
@@ -712,9 +773,9 @@ input_hash=<sha256>
 
 规则：
 
-- `brand_id` 必填，属于当前项目内有效品牌（§4.2.1）；`image_ids` 非空、无重复、长度 `1..100`。
-- 所有图片必须属于当前项目且属于该 `brand_id`；任一 ID 不存在或越权时整批失败，不允许部分成功。
-- 使用一次 OSS 批量删除调用删除全部 `oss_id`；OSS 删除失败则数据库事务回滚并返回 `50221`，整批图片保持未删除。
+- `brand_id` 必填，属于当前项目内有效品牌（§4.2.1）；`image_ids` 非空、无重复、长度 `1..50`。
+- 所有图片必须属于当前项目且属于该 `brand_id`；任一 ID 不存在或越权时整批失败，不允许部分删除。
+- 使用一次 OSS `delete-batch` 删除全部 `oss_id`（≤50）；OSS 删除失败则数据库事务回滚并返回 `50221`，整批图片保持未删除。
 - 在同一事务内全部软删除。
 - 不创建向量任务。
 
@@ -792,7 +853,7 @@ URL 入库前转为字符串（AnyHttpUrl 会小写 scheme/host、去除默认�
 5. 确定性生成 `vector_content` 和 `content_hash`。
 6. 以 `trigger_type=competitor_created` 创建任务，并在写入前执行 `task_type = resolve_task_type(trigger_type)`，得到 `competitor_vectorize`；任务状态为 `pending`。
 
-创建接口不接收图片数组。竞品创建成功后，前端通过统一图片 API（§9.2）以该竞品 `brand_id` 逐张上传。
+创建接口不接收图片数组。竞品创建成功后，前端通过统一图片 API（§9.2）以该竞品 `brand_id` 上传（`fileList`，一次 `confirm-batch`）。
 
 ### 11.3 列表、搜索和详情
 
@@ -842,7 +903,8 @@ URL 入库前转为字符串（AnyHttpUrl 会小写 scheme/host、去除默认�
 
 删除操作：
 
-- 使用一次 OSS 批量删除调用删除该竞品全部图片的 `oss_id`；OSS 删除失败则数据库事务回滚并返回 `50221`。
+- 收集该竞品全部活动图片 `oss_id` 后一次 OSS `delete-batch`；若数量 **>50**，在调用 OSS 前返回 `422`，不切块、不静默截断。
+- OSS 删除失败则数据库事务回滚并返回 `50221`。
 - 软删除 `geo_competitor_kb`。
 - 软删除该竞品下所有图片。
 - 保留监测侧 `geo_brand`，不影响监测关注关系。
@@ -950,9 +1012,9 @@ is_deleted = false
 - 素材 OSS 删除成功、素材进入 `deleting` 与删除任务创建。
 - 人工知识版本、当前指针、锁定状态和 `kb_manual` 任务创建（整份 md 逐项保存一次 commit）。
 - 竞品字段、派生正文、哈希和任务创建。
-- 单张图片记录与一次 OSS confirm 成功提交（图片批量上传按张独立短事务，见 §9.2）。
-- 图片 OSS 删除成功与图片软删除（含竞品整体删除联动删图）。
-- 图片批量删除的 OSS 批量删除成功与全有或全无软删除。
+- 图片批量创建：同一事务 flush 全部行后一次 `confirm_batch`，整批提交或整批回滚（见 §9.2）。
+- 图片 OSS `delete-batch` 受理成功与图片软删除（含竞品整体删除联动删图；关联图 >50 时拒绝）。
+- 图片批量删除的 OSS `delete-batch` 成功与全有或全无软删除（`image_ids` ≤50）。
 
 ### 13.2 事务外执行
 
@@ -1061,12 +1123,12 @@ backend/app/geo_generate/
 
 ### 17.2 OSS
 
-- 前端上传后的单个 `oss_id` 可以创建素材或图片。
-- confirm 使用 flush 后的业务记录 ID。
-- confirm 失败时数据库不存在对应记录。
-- confirm 成功后才提交记录。
-- 模拟“confirm 成功、commit 失败”时返回 `50020` 并记录对账字段。
-- 创建接口不接收二进制文件。
+- 前端上传后的单个 `oss_id` 可以创建素材；图片经 `fileList` 一次创建。
+- 素材 `confirm` / 图片 `confirm_batch` 使用 flush 后的业务记录 ID。
+- 确认失败时数据库不存在对应记录（图片为整批无残留）。
+- 确认成功后才提交记录。
+- 模拟“确认成功、commit 失败”时返回 `50020` 并记录对账字段。
+- OSS 删除走真实 `delete-batch`（≤50）；创建接口不接收二进制文件。
 
 ### 17.3 素材和知识
 
@@ -1081,17 +1143,17 @@ backend/app/geo_generate/
 - PUT 提交整份 md 后按知识项拆分保存：缺块保留原内容、多余块忽略、空正文清空、内容未变化幂等跳过。
 - 人工编辑生成新版本并锁定知识项；相同 md 重复提交不重复创建版本与任务。
 - 空正文清空知识项后 `status=empty`、指针释放，历史版本保留。
-- 生成执行器未接入时不产生 AI 候选版本。
+- AI 归纳同步执行：任务置 `rebuilding` 调用一次 LLM，成功全量覆盖写 `ai` 版本并切换指针、任务置 `success`；失败任务置 `failed` 且不改动知识项。
 
 ### 17.4 图片、链接和竞品
 
 - 分组有图片时拒绝删除。
 - 图片创建必传有效 `brand_id`；目标品牌图片 `group_id` 可选，竞品图片 `group_id` 恒为空。
-- 图片批量创建按张独立事务，部分成功时返回 `items` / `failed`，失败图片不产生记录。
-- 图片批量删除全有或全无，OSS 批量删除失败时整批保持未删除；删除须校验图片属于 `brand_id` 与项目。
+- 图片批量创建一次 `confirm_batch` 整批原子，成功仅返回 `items`，失败整请求错误且无残留行。
+- 图片批量删除 `image_ids` `1..50`，全有或全无；OSS `delete-batch` 失败时整批保持未删除；删除须校验图片属于 `brand_id` 与项目。
 - 链接不创建任何任务。
 - 竞品和竞品信息变化刷新确定性正文并创建 pending 任务；竞品图片增删不刷新正文、不创建任务。
-- 删除竞品信息不删除监测侧品牌。
+- 删除竞品信息不删除监测侧品牌；关联活动图片 >50 时删除前返回 `422`。
 
 ### 17.5 租户和失败
 
@@ -1103,13 +1165,12 @@ backend/app/geo_generate/
 
 以下能力保留稳定接口，但不在本 API 主题中实现：
 
-1. 素材文件下载、TXT/Markdown/PDF/Word 解析执行器。
-2. `kb_rebuild` 的品牌知识生成和候选版本构建。
-3. AI 知识原子发布。
-4. 目标品牌素材解析全文向量化：解析执行器将 `parsed_content` 通过一个向量服务 API 调用传输入库，不在平台内执行分片、Embedding 与索引写入。
-5. 竞品信息向量化：向量化执行器将竞品 `vector_content` 通过向量服务 API 调用传输入库。
-6. 任务阶段自动重试和最终失败处理。
+1. 素材 OSS 文件下载（`download_material_bytes`：`oss_id -> bytes`，待 AI 中台提供下载端点；解析器输入抽象与工厂已落地，见执行器 SPEC）。
+2. 素材向量化执行器与 `material_parsed` 素材向量化任务生成（解析执行器已落地，仅向量化延后）。
+3. PDF / `doc`（Word 97）解析器（txt/markdown/docx 已落地）。
+4. 竞品信息向量化：向量化执行器将竞品 `vector_content` 通过向量服务 API 调用传输入库。
+5. 任务阶段自动重试和最终失败处理。
 
-素材解析和素材向量化仍属于第一版业务交付范围，只是不属于 HTTP API 实现；应另建执行计划并在前后端联调验收前交付。品牌知识生成器和向量执行器按用户确认暂缓到后续主题；品牌知识正文（AI 归纳与人工编辑产物）不写入向量知识库。
+素材解析与 AI 归纳（品牌知识生成）已在第一版落地；素材向量化执行器暂缓到后续主题；品牌知识正文（AI 归纳与人工编辑产物）不写入向量知识库。
 
 后续实现必须复用本文的任务、输入哈希和查询契约，不得新建平行任务表或返回模拟结果。

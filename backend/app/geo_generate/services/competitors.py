@@ -601,7 +601,12 @@ def delete_competitor_kb(
         db, project_id=project_id, brand_id=brand_id
     )
     oss_ids = [image.oss_id for image in images]
-    # 仅删除存在的 OSS 对象：无关联图片时跳过 OSS 调用（deleter 客户端仍为 TODO）
+    if len(oss_ids) > 50:
+        raise BusinessException(
+            message="竞品关联活动图片数量超过 50，无法删除",
+            code=422,
+        )
+    # 有关联图片时一次 delete_many（底层 delete-batch，≤50；上文已拦截 >50）
     if oss_ids:
         try:
             oss_deleter.delete_many(oss_ids=oss_ids)

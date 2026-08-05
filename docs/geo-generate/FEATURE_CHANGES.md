@@ -1,21 +1,31 @@
 # GEO 生成与分析功能变更
 
-## 2026-08-05 生成域 OSS 确认与删除规格
+## 2026-08-05 生成域 OSS 确认与删除
 
 ### 变更摘要
 
-新增生成域 OSS 确认与删除主题规格与实施计划：前端直传取得 `ossId` 后，后端落库并调用 AI 中台 `confirm` / `confirm-batch`；删除先 `delete-batch` 再软删业务行。图片创建改为一次 `confirm-batch` + 整批原子；生成域使用独立账号配置 `GEO_GENERATE_OSS_*`。需求规格说明书同步补充 §3.0 / MAT-001A / MAT-024 等 OSS 规则。代码尚未实施。
+已落地生成域 OSS 确认与删除：扩展 `OSSClient` 支持 `confirm_batch` / `delete_batch`；生成域独立账号 `GEO_GENERATE_OSS_*`（与报告侧 token 缓存隔离）；素材创建走单对象 `confirm`；图片创建改为一次 `confirm-batch` + 整批原子（响应仅 `items`，无 `failed` 部分成功）；素材/图片/竞品删图走真实 `delete-batch`；`image_ids` 上限 `1..50`；竞品关联活动图片 >50 时删除前返回 `422`。
 
 ### 影响范围
 
-- 规格：`docs/geo-generate/2026-08-05-生成域OSS确认与删除/`（`SPEC.md`、`PLAN.md`、`AI中台.apifox.json`）
-- 文档：`docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md`（§3.0 等）
+- 代码：`backend/app/geo_monitoring/reports/oss_client.py`、`backend/app/core/config.py`、`backend/app/geo_generate/api/deps.py`、`schemas/assets.py`、`services/assets.py`、`services/competitors.py`、相关测试与 `.env.example`
+- 规格：`docs/geo-generate/2026-08-05-生成域OSS确认与删除/`（`SPEC.md`、`PLAN.md`）
+- 文档：`docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`（§5 / §9 / 验收）、`docs/geo-generate/API接口文档.md`、`docs/geo-generate/apifox/geo-generate.openapi.json`、需求规格说明书 §3.0 等（已先修订）
 
 ### 验证方式
 
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_monitoring/reports/test_oss_client.py \
+  backend/tests/test_config.py \
+  backend/tests/geo_generate/test_asset_api.py \
+  backend/tests/geo_generate/test_material_api.py \
+  backend/tests/geo_generate/test_competitor_api.py \
+  backend/tests/geo_generate/test_oss_confirmation.py
+```
+
+- `backend/.venv/bin/python docs/geo-generate/apifox/export_openapi.py --from-app`
 - 局部目录检查：`2026-08-05-生成域OSS确认与删除` 含 `SPEC.md` / `PLAN.md`；`FEATURE_CHANGES.md` 已同步
-- 对照 Apifox 导出核对 `confirm-batch` / `delete-batch` 字段与上限（50）
-- `git diff --check`
 
 ## 2026-08-05 同步关注竞品 API
 

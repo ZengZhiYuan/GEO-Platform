@@ -1,4 +1,4 @@
-"""图片分组与统一图片 API：归属、fileList 部分成功、删除全有或全无。"""
+"""图片分组与统一图片 API：归属、fileList 整批原子、删除全有或全无。"""
 
 from __future__ import annotations
 
@@ -93,13 +93,7 @@ def test_competitor_image_rejects_group_id(client, competitor):
     assert response.json()["code"] == 422
 
 
-def test_create_images_partial_success(client, db, image_group, fake_oss):
-    def confirm_side_effect(biz_id, oss_id):
-        if oss_id == "OSS-FAIL":
-            raise RuntimeError("boom")
-        return None
-
-    fake_oss.confirm.side_effect = confirm_side_effect
+def test_create_images_confirm_batch_success(client, db, image_group, fake_oss):
     response = client.post(
         f"/api/geo-generate/projects/{image_group.project_id}/brand-kb/images",
         json={
@@ -107,32 +101,45 @@ def test_create_images_partial_success(client, db, image_group, fake_oss):
             "group_id": image_group.group_id,
             "fileList": [
                 {"oss_id": "OSS-OK-1", "file_name": "a.webp"},
-                {"oss_id": "OSS-FAIL", "file_name": "b.webp"},
+                {"oss_id": "OSS-OK-2", "file_name": "b.webp"},
             ],
         },
     ).json()
     assert response["code"] == 0
-    assert len(response["data"]["items"]) == 1
-    assert len(response["data"]["failed"]) == 1
-    assert response["data"]["failed"][0]["oss_id"] == "OSS-FAIL"
-    assert response["data"]["failed"][0]["code"] == 50220
-    assert db.scalar(select(func.count()).select_from(KbImage)) == 1
-    assert db.scalar(select(KbImage.oss_id)) == "OSS-OK-1"
+    assert len(response["data"]["items"]) == 2
+    assert "failed" not in response["data"]
+    fake_oss.confirm_batch.assert_called_once()
+    fake_oss.confirm.assert_not_called()
+    bindings = fake_oss.confirm_batch.call_args.kwargs["bindings"]
+    assert len(bindings) == 2
+
+
+def test_create_images_confirm_batch_failure_rolls_back_all(
+    client, db, image_group, fake_oss
+):
+    fake_oss.confirm_batch.side_effect = RuntimeError("boom")
+    response = client.post(
+        f"/api/geo-generate/projects/{image_group.project_id}/brand-kb/images",
+        json={
+            "brand_id": image_group.brand_id,
+            "group_id": image_group.group_id,
+            "fileList": [
+                {"oss_id": "OSS-1", "file_name": "a.webp"},
+                {"oss_id": "OSS-2", "file_name": "b.webp"},
+            ],
+        },
+    ).json()
+    assert response["code"] == 50220
+    assert db.scalar(select(func.count()).select_from(KbImage)) == 0
+    fake_oss.confirm.assert_not_called()
 
 
 def test_create_images_aborts_on_post_confirm_commit_failure(
-    client, image_group, fake_oss, monkeypatch
+    client, db, image_group, fake_oss, monkeypatch
 ):
-    """confirm 成功后 commit 失败（50020）应中止整请求，不继续 confirm 后续项。"""
+    """confirm_batch 成功后 commit 失败须返回 50020（不得误报 50220），且整批回滚。"""
     from app.core.exceptions import BusinessException
     from app.geo_generate.services import assets as assets_svc
-
-    confirmed: list[str] = []
-
-    def tracking_confirm(*, biz_id, oss_id):
-        confirmed.append(oss_id)
-
-    fake_oss.confirm.side_effect = tracking_confirm
 
     def fail_commit(_db, *, biz_id, oss_id):
         raise BusinessException(
@@ -155,8 +162,21 @@ def test_create_images_aborts_on_post_confirm_commit_failure(
         },
     )
     assert response.status_code == 500
-    assert response.json()["code"] == 50020
-    assert confirmed == ["OSS-ABORT-1"]
+    body = response.json()
+    assert body["code"] == 50020
+    assert body["code"] != 50220
+    fake_oss.confirm_batch.assert_called_once()
+    fake_oss.confirm.assert_not_called()
+    assert db.scalar(select(func.count()).select_from(KbImage)) == 0
+
+
+def test_image_delete_rejects_more_than_50_ids(client, image_group):
+    ids = list(range(1, 52))
+    response = client.post(
+        f"/api/geo-generate/projects/{image_group.project_id}/brand-kb/images/delete",
+        json={"brand_id": image_group.brand_id, "image_ids": ids},
+    ).json()
+    assert response["code"] == 422
 
 
 def test_create_images_rejects_existing_project_oss_id(
@@ -181,7 +201,8 @@ def test_create_images_rejects_existing_project_oss_id(
         },
     ).json()
     assert body["code"] == 422
-    fake_oss.confirm.assert_called_once()
+    fake_oss.confirm_batch.assert_called_once()
+    fake_oss.confirm.assert_not_called()
 
 
 def test_create_images_rejects_empty_file_list(client, image_group):
@@ -224,7 +245,7 @@ def test_create_images_rejects_invalid_extension(client, image_group):
 
 
 def test_create_images_invalid_group_id_fails_whole_request(client, image_group):
-    """无效 group_id 是请求级归属错误：整请求 40400，不得落入 failed 部分成功。"""
+    """无效 group_id 是请求级归属错误：整请求 40400，不得创建任何图片。"""
     response = client.post(
         f"/api/geo-generate/projects/{image_group.project_id}/brand-kb/images",
         json={
@@ -261,6 +282,7 @@ def test_create_image_stamps_audit_fields(db, image_group, auth_context):
 
     auth_context(tenant_id=100, actor_id=1001)
     confirmer = Mock()
+    confirmer.confirm_batch = Mock()
     result = asset_service.create_images(
         db,
         image_group.project_id,
@@ -272,6 +294,9 @@ def test_create_image_stamps_audit_fields(db, image_group, auth_context):
         confirmer=confirmer,
     )
     assert len(result["items"]) == 1
+    assert "failed" not in result
+    confirmer.confirm_batch.assert_called_once()
+    confirmer.confirm.assert_not_called()
     row = db.scalar(
         select(KbImage).where(KbImage.oss_id == "OSS-AUDIT-IMG")
     )

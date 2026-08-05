@@ -23,7 +23,7 @@ router = APIRouter()
 
 @router.post(
     "/projects/{project_id}/brand-kb/images",
-    summary="批量创建图片并逐张确认 OSS",
+    summary="批量创建图片并整批确认 OSS",
 )
 def create_images(
     project_id: int = Path(..., ge=1),

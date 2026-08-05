@@ -387,6 +387,46 @@ def _seed_competitor_images(db, *, project_id: int, brand_id: int, oss_ids: list
     db.commit()
 
 
+def test_delete_competitor_rejects_more_than_50_images(
+    client, db, project, fake_oss
+):
+    created = client.post(
+        f"/api/geo-generate/projects/{project.id}/competitors",
+        json={"brand_name": "超多图竞品", "url": "https://example.com"},
+    ).json()["data"]
+    brand_id = created["brand_id"]
+    oss_ids = [f"OSS-OVER-{i}" for i in range(51)]
+    _seed_competitor_images(
+        db, project_id=project.id, brand_id=brand_id, oss_ids=oss_ids
+    )
+    fake_oss.reset_mock()
+    response = client.delete(
+        f"/api/geo-generate/projects/{project.id}/competitors/{brand_id}"
+    )
+    body = response.json()
+    assert body["code"] == 422
+    fake_oss.delete_many.assert_not_called()
+    assert (
+        db.scalar(
+            select(func.count())
+            .select_from(CompetitorKb)
+            .where(
+                CompetitorKb.brand_id == brand_id,
+                CompetitorKb.is_deleted.is_(False),
+            )
+        )
+        == 1
+    )
+    assert (
+        db.scalar(
+            select(func.count())
+            .select_from(KbImage)
+            .where(KbImage.brand_id == brand_id, KbImage.is_deleted.is_(False))
+        )
+        == 51
+    )
+
+
 def test_delete_competitor_oss_failure_keeps_everything(
     client, db, project, fake_oss
 ):
