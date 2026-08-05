@@ -1,4 +1,10 @@
-"""四个项目历史 Observation 事实回填：映射纯函数与端到端。"""
+"""四个项目历史 Observation 事实回填：映射纯函数与端到端。
+
+Task 6 删除旧 ORM 类（QueryTask/Answer/AnswerCitation/AnswerReasoning）后恢复：
+旧表种子与断言改用 SQLAlchemy Core（observation_fact_backfill 模块内的独立
+MetaData 表对象），其余模型类（AIPlatform/Brand/BrandAlias/MonitorProject/
+Prompt/PromptSet/MonitorRun/Observation 族）仍用 ORM。
+"""
 
 from __future__ import annotations
 
@@ -13,8 +19,7 @@ from sqlalchemy import delete, func, select
 
 from app.core.id_generator_runtime import shutdown_id_generator
 from app.geo_monitoring.models import (
-    AIPlatform, Answer, AnswerCitation, Brand, BrandAlias, MonitorProject,
-    MonitorRun, Prompt, PromptSet, QueryTask,
+    AIPlatform, Brand, BrandAlias, MonitorProject, MonitorRun, Prompt, PromptSet,
 )
 from app.geo_monitoring.observation_models import (
     Observation, ObservationAnalysisState, ObservationBrand, ObservationCitation,
@@ -22,12 +27,20 @@ from app.geo_monitoring.observation_models import (
 )
 from app.geo_monitoring.services.observation_fact_backfill import (
     BackfillOptions, backfill_projects, backfill_run, build_citation_from_old,
-    build_observation_from_task, list_eligible_runs, map_task_to_observation_status,
-    reconcile_run,
+    build_observation_from_task, geo_answer, geo_answer_citation,
+    geo_answer_reasoning, geo_query_task, list_eligible_runs,
+    map_task_to_observation_status, reconcile_run,
 )
 from tests.geo_monitoring.observation_factories import (
     ensure_fact_tables, init_segment_ids,
 )
+
+
+def _ensure_legacy_tables(db) -> None:
+    """旧 schema 四表不再注册在 Base.metadata（legacy ORM 已删），显式建表。"""
+    bind = db.get_bind()
+    for table in (geo_query_task, geo_answer, geo_answer_reasoning, geo_answer_citation):
+        table.create(bind, checkfirst=True)
 
 
 @pytest.mark.parametrize(
@@ -45,18 +58,26 @@ def test_map_task_to_observation_status(task_status, expected):
     assert map_task_to_observation_status(task_status) == expected
 
 
-def test_build_observation_from_task_maps_fields():
-    task = QueryTask(
-        run_id=7, prompt_id=11, platform_code="bf_p1", status="success",
-        idempotency_key="k1", request_json={"contains_brand": True},
+def test_build_observation_from_task_maps_fields(db):
+    _ensure_legacy_tables(db)
+    db.execute(
+        geo_query_task.insert().values(
+            run_id=7, prompt_id=11, platform_code="bf_p1", status="success",
+            is_deleted=False, request_json={"contains_brand": True},
+        )
     )
-    answer = Answer(
-        task_id=99, platform_code="bf_p1", prompt_id=11, raw_text="推荐目标品牌",
-        normalized_text="推荐目标品牌", raw_response_json={"data": 1},
-        page_screenshot_url="http://shot/1", provider_sentiment="positive",
-        prompt_tokens=10, completion_tokens=5, total_tokens=15,
-        latency_ms=300,
+    task = db.execute(
+        select(geo_query_task).where(geo_query_task.c.run_id == 7)
+    ).mappings().one()
+    db.execute(
+        geo_answer.insert().values(
+            task_id=99, raw_text="推荐目标品牌", normalized_text="推荐目标品牌",
+            raw_response_json={"data": 1}, page_screenshot_url="http://shot/1",
+            provider_sentiment="positive", prompt_tokens=10, completion_tokens=5,
+            total_tokens=15, latency_ms=300,
+        )
     )
+    answer = db.execute(select(geo_answer)).mappings().one()
     obs = build_observation_from_task(
         task, answer, project_id=196, normalization_version=1, fact_id=123456789012
     )
@@ -72,13 +93,62 @@ def test_build_observation_from_task_maps_fields():
     assert obs.prompt_tokens == 10 and obs.total_tokens == 15
     assert obs.latency_ms == 300
     assert obs.normalization_version == 1
+    # 无 geo_answer_reasoning 行 → 推理字段为空
+    assert obs.reasoning_summary is None
+    assert obs.reasoning_content is None
 
 
-def test_build_observation_from_task_failed_without_answer():
-    task = QueryTask(
-        run_id=7, prompt_id=11, platform_code="bf_p2", status="failed",
-        idempotency_key="k2", request_json={"contains_brand": False},
+def test_build_observation_from_task_maps_reasoning(db):
+    """显式查询 geo_answer_reasoning（原 ORM 关系访问替代）→ 推理字段映射。"""
+    _ensure_legacy_tables(db)
+    db.execute(
+        geo_query_task.insert().values(
+            run_id=7, prompt_id=11, platform_code="bf_p1", status="success",
+            is_deleted=False, request_json={"contains_brand": True},
+        )
     )
+    task = db.execute(select(geo_query_task)).mappings().one()
+    db.execute(
+        geo_answer.insert().values(
+            task_id=task["id"], raw_text="x", normalized_text="x",
+            prompt_tokens=0, completion_tokens=0, total_tokens=0,
+        )
+    )
+    answer = db.execute(select(geo_answer)).mappings().one()
+    db.execute(
+        geo_answer_reasoning.insert().values(
+            answer_id=answer["id"], reasoning_summary="推理摘要",
+            reasoning_content="完整推理过程",
+        )
+    )
+    reasoning = db.execute(
+        select(geo_answer_reasoning)
+        .where(geo_answer_reasoning.c.answer_id == answer["id"])
+    ).mappings().one()
+    obs = build_observation_from_task(
+        task, answer, project_id=196, normalization_version=1,
+        fact_id=123456789016, reasoning=reasoning,
+    )
+    assert obs.reasoning_summary == "推理摘要"
+    assert obs.reasoning_content == "完整推理过程"
+    # 缺失推理行 → None
+    obs_without = build_observation_from_task(
+        task, answer, project_id=196, normalization_version=1,
+        fact_id=123456789017,
+    )
+    assert obs_without.reasoning_summary is None
+    assert obs_without.reasoning_content is None
+
+
+def test_build_observation_from_task_failed_without_answer(db):
+    _ensure_legacy_tables(db)
+    db.execute(
+        geo_query_task.insert().values(
+            run_id=7, prompt_id=11, platform_code="bf_p2", status="failed",
+            is_deleted=False, request_json={"contains_brand": False},
+        )
+    )
+    task = db.execute(select(geo_query_task)).mappings().one()
     obs = build_observation_from_task(
         task, None, project_id=196, normalization_version=1, fact_id=123456789013
     )
@@ -87,23 +157,31 @@ def test_build_observation_from_task_failed_without_answer():
     assert obs.raw_text is None and obs.raw_response_json is None
 
 
-def test_build_observation_from_task_missing_snapshot_raises():
-    task = QueryTask(
-        run_id=7, prompt_id=11, platform_code="bf_p1", status="success",
-        idempotency_key="k3", request_json={},
+def test_build_observation_from_task_missing_snapshot_raises(db):
+    _ensure_legacy_tables(db)
+    db.execute(
+        geo_query_task.insert().values(
+            run_id=7, prompt_id=11, platform_code="bf_p1", status="success",
+            is_deleted=False, request_json={},
+        )
     )
+    task = db.execute(select(geo_query_task)).mappings().one()
     with pytest.raises(ValueError, match="contains_brand"):
         build_observation_from_task(
             task, None, project_id=196, normalization_version=1, fact_id=123456789014
         )
 
 
-def test_build_citation_from_old_maps_fields():
-    old = AnswerCitation(
-        answer_id=99, citation_no=2, title="来源二", url="https://b.example.com/x",
-        domain="b.example.com", source_type="news_media", quoted_text="引文",
-        site_name="站点B", icon_url="http://icon/b", is_citation=True,
+def test_build_citation_from_old_maps_fields(db):
+    _ensure_legacy_tables(db)
+    db.execute(
+        geo_answer_citation.insert().values(
+            answer_id=99, citation_no=2, title="来源二", url="https://b.example.com/x",
+            domain="b.example.com", source_type="news_media", quoted_text="引文",
+            site_name="站点B", icon_url="http://icon/b", is_citation=True,
+        )
     )
+    old = db.execute(select(geo_answer_citation)).mappings().one()
     row = build_citation_from_old(
         old, observation_id=123456789012, fact_id=123456789015
     )
@@ -129,8 +207,13 @@ def seg_ids(session_factory):
 
 @pytest.fixture
 def old_run_graph(db):
-    """旧模型已完成 Run：1 成功回答（含引用）+ 1 失败 task；品牌/别名齐全。"""
+    """旧模型已完成 Run：1 成功回答（含引用）+ 1 失败 task；品牌/别名齐全。
+
+    旧表（geo_query_task/geo_answer/geo_answer_citation）不再有 ORM 类，
+    以模块内 Core 表对象 insert 种子。
+    """
     ensure_fact_tables(db)
+    _ensure_legacy_tables(db)
     project = MonitorProject(project_name="回填测试项目", status="active")
     db.add(project)
     db.flush()
@@ -183,36 +266,38 @@ def old_run_graph(db):
     )
     db.add(run)
     db.flush()
-    task_ok = QueryTask(
-        run_id=run.id, prompt_id=prompt.id, platform_code="bf_p1",
-        idempotency_key=f"ok-{run.id}", status="success",
-        request_json={"contains_brand": True},
-    )
-    db.add(task_ok)
-    db.flush()
+    task_ok_id = db.execute(
+        geo_query_task.insert().values(
+            run_id=run.id, prompt_id=prompt.id, platform_code="bf_p1",
+            status="success", is_deleted=False,
+            request_json={"contains_brand": True},
+        )
+    ).inserted_primary_key[0]
     # 旧库不同表自增序列相互独立：answer.id 与 task.id 不重叠
     # （若二者撞号，回填预写入会按 task_id 误匹配引用——生产实测踩中，见
     # test_backfill_run_citations_scoped_to_own_answers）
-    answer = Answer(
-        id=task_ok.id + 1000,
-        task_id=task_ok.id, platform_code="bf_p1", prompt_id=prompt.id,
-        raw_text="推荐目标品牌，价格合理",
-        normalized_text="推荐目标品牌，价格合理",
-        raw_response_json=None, page_screenshot_url=None, provider_sentiment=None,
+    answer_id = db.execute(
+        geo_answer.insert().values(
+            id=task_ok_id + 1000,
+            task_id=task_ok_id, raw_text="推荐目标品牌，价格合理",
+            normalized_text="推荐目标品牌，价格合理",
+            prompt_tokens=0, completion_tokens=0, total_tokens=0,
+        )
+    ).inserted_primary_key[0]
+    db.execute(
+        geo_answer_citation.insert().values(
+            answer_id=answer_id, citation_no=1, title="来源一",
+            url="https://example.com/a", domain="example.com",
+            source_type="news_media", quoted_text="引文", is_citation=True,
+        )
     )
-    db.add(answer)
-    db.flush()
-    db.add(AnswerCitation(
-        answer_id=answer.id, citation_no=1, title="来源一",
-        url="https://example.com/a", domain="example.com",
-        source_type="news_media", quoted_text="引文",
-    ))
-    task_fail = QueryTask(
-        run_id=run.id, prompt_id=prompt.id, platform_code="bf_p2",
-        idempotency_key=f"fail-{run.id}", status="failed",
-        request_json={"contains_brand": False},
+    db.execute(
+        geo_query_task.insert().values(
+            run_id=run.id, prompt_id=prompt.id, platform_code="bf_p2",
+            status="failed", is_deleted=False,
+            request_json={"contains_brand": False},
+        )
     )
-    db.add(task_fail)
     db.commit()
     return {
         "project_id": project.id, "run_id": run.id,
@@ -317,12 +402,12 @@ def test_backfill_run_citations_scoped_to_own_answers(db, seg_ids, old_run_graph
     run_id = old_run_graph["run_id"]
     project_id = old_run_graph["project_id"]
     task_ok = db.execute(
-        select(QueryTask).where(
-            QueryTask.run_id == run_id, QueryTask.status == "success"
+        select(geo_query_task).where(
+            geo_query_task.c.run_id == run_id, geo_query_task.c.status == "success"
         )
-    ).scalar_one()
+    ).mappings().one()
     prompt = db.execute(
-        select(Prompt).where(Prompt.id == task_ok.prompt_id)
+        select(Prompt).where(Prompt.id == task_ok["prompt_id"])
     ).scalar_one()
     prompt_set_id = db.scalar(
         select(PromptSet.id).where(PromptSet.id == prompt.prompt_set_id)
@@ -343,25 +428,34 @@ def test_backfill_run_citations_scoped_to_own_answers(db, seg_ids, old_run_graph
     )
     db.add(foreign_run)
     db.flush()
-    foreign_task = QueryTask(
-        run_id=foreign_run.id, prompt_id=prompt.id, platform_code="bf_p1",
-        idempotency_key=f"foreign-{run_id}", status="success",
-        request_json={"contains_brand": True},
+    db.execute(
+        geo_query_task.insert().values(
+            run_id=foreign_run.id, prompt_id=prompt.id, platform_code="bf_p1",
+            status="success", is_deleted=False,
+            request_json={"contains_brand": True},
+        )
     )
-    db.add(foreign_task)
-    db.flush()
-    foreign_answer = Answer(
-        id=task_ok.id,  # 与主 Run 的 task.id 撞号
-        task_id=foreign_task.id, platform_code="bf_p1", prompt_id=prompt.id,
-        raw_text="外部回答", normalized_text="外部回答",
+    foreign_task = db.execute(
+        select(geo_query_task).where(geo_query_task.c.run_id == foreign_run.id)
+    ).mappings().one()
+    db.execute(
+        geo_answer.insert().values(
+            id=task_ok["id"],  # 与主 Run 的 task.id 撞号
+            task_id=foreign_task["id"], raw_text="外部回答", normalized_text="外部回答",
+            prompt_tokens=0, completion_tokens=0, total_tokens=0,
+        )
     )
-    db.add(foreign_answer)
-    db.flush()
-    db.add(AnswerCitation(
-        answer_id=foreign_answer.id, citation_no=1,
-        title="外部来源", url="https://foreign.example.com/f",
-        domain="foreign.example.com", source_type="news_media",
-    ))
+    foreign_answer = db.execute(
+        select(geo_answer).where(geo_answer.c.id == task_ok["id"])
+    ).mappings().one()
+    db.execute(
+        geo_answer_citation.insert().values(
+            answer_id=foreign_answer["id"], citation_no=1,
+            title="外部来源", url="https://foreign.example.com/f",
+            domain="foreign.example.com", source_type="news_media",
+            is_citation=True,
+        )
+    )
     db.commit()
 
     run = db.get(MonitorRun, run_id)
@@ -384,63 +478,76 @@ def test_backfill_run_citations_scoped_to_own_answers(db, seg_ids, old_run_graph
     assert rec.passed is True
 
 
-def test_verify_backfill_reports_healthy(db, seg_ids, old_run_graph):
-    """回填校验脚本对健康回填结果零问题（数量/状态/引用/品牌/状态/stamp/孤儿/身份）。"""
+def test_reconcile_reports_healthy_run(db, seg_ids, old_run_graph):
+    """健康回填结果：reconcile_run / backfill_projects 对账零问题。
+
+    （原 test_verify_backfill_reports_healthy 依赖已删除的 verify 脚本，
+    改写为基于核心模块 reconcile_run / backfill_projects 报告的对账断言，
+    覆盖原「healthy 报告」语义。）
+    """
     run_id = old_run_graph["run_id"]
     project_id = old_run_graph["project_id"]
     rec = backfill_run(db, db.get(MonitorRun, run_id))
     assert rec.passed is True
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-    from verify_backfill_observation_facts import (
-        check_orphans, check_project_identities, check_run,
-    )
+    reconciled = reconcile_run(db, run_id)
+    assert reconciled.passed is True
+    assert reconciled.task_count == 2
+    assert reconciled.expected_query_count == 2
+    assert reconciled.observation_count == 2
+    assert reconciled.answer_count == 1
+    assert reconciled.success_observation_count == 1
+    assert reconciled.old_citation_count == 1
+    assert reconciled.new_citation_count == 1
+    assert reconciled.integrity_status == "passed"
 
-    result = check_run(db, run_id)
-    assert result["issues"] == [], result["issues"]
-    assert result["ok"] is True
-    assert check_orphans(db, (project_id,)) == []
-    assert check_project_identities(db, (project_id,)) == []
+    # 对健康 Run 重跑（不 --rebuild）→ 先对账通过 → skipped，不重复写
+    report = backfill_projects(db, BackfillOptions(project_ids=(project_id,)))
+    assert report.succeeded == []
+    assert report.skipped == [run_id]
+    assert report.failed == {}
+    assert report.passed() is True
 
 
-def test_verify_coverage_accepts_provider_only_scope_rows(
-    db, seg_ids, old_run_graph,
-):
+def test_reconcile_accepts_provider_only_scope_rows(db, seg_ids, old_run_graph):
     """molizhishu provider 路径会给观测附带 provider-only scope 品牌行——
-    verify 的覆盖检查须按"配置 scope 全覆盖"（包含关系）判定，不得误报。
-    修复前按行集合恰好相等判定，凡有 provider 行的观测全被判覆盖不全。"""
+    对账/回填按"配置 scope 全覆盖"（包含关系）判定，不得误报覆盖不全。
+
+    （原 test_verify_coverage_accepts_provider_only_scope_rows 依赖已删除的
+    verify 脚本，改写为 backfill_run / reconcile_run 断言，保留原语义。）
+    """
     run_id = old_run_graph["run_id"]
     run = db.get(MonitorRun, run_id)
     run.collection_source = "molizhishu"
     answer = db.execute(
-        select(Answer).where(
-            Answer.task_id.in_(
-                select(QueryTask.id).where(QueryTask.run_id == run_id)
+        select(geo_answer).where(
+            geo_answer.c.task_id.in_(
+                select(geo_query_task.c.id).where(geo_query_task.c.run_id == run_id)
             )
         )
-    ).scalars().first()
-    answer.raw_response_json = {
-        "result": {
-            "data": {
-                "mentionPosition": 1,
-                "allRankings": [
-                    {"name": "目标品牌", "rank": 1},
-                    {"name": "未配置品牌X", "rank": 2},
-                ],
-                "competitorRankings": [],
+    ).mappings().first()
+    db.execute(
+        geo_answer.update()
+        .where(geo_answer.c.id == answer["id"])
+        .values(
+            raw_response_json={
+                "result": {
+                    "data": {
+                        "mentionPosition": 1,
+                        "allRankings": [
+                            {"name": "目标品牌", "rank": 1},
+                            {"name": "未配置品牌X", "rank": 2},
+                        ],
+                        "competitorRankings": [],
+                    }
+                }
             }
-        }
-    }
+        )
+    )
     db.flush()
     rec = backfill_run(db, run)
     assert rec.passed is True
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-    from verify_backfill_observation_facts import check_run
-
-    result = check_run(db, run_id)
-    assert result["issues"] == [], result["issues"]
-    assert result["ok"] is True
+    assert reconcile_run(db, run_id).passed is True
     # provider-only scope 确实已冻结（未配置品牌出现在 provider 排名载荷中）
     from app.geo_monitoring.repositories.brand_facts import (
         list_run_brand_scopes,
@@ -579,9 +686,14 @@ def test_backfill_run_failure_rolls_back(db, seg_ids, old_run_graph):
     project_id = old_run_graph["project_id"]
     run_id = old_run_graph["run_id"]
     # 人为破坏：删掉 task 的 request_json → contains_brand 快照读取抛 ValueError
+    first_task = db.execute(
+        select(geo_query_task).where(geo_query_task.c.run_id == run_id)
+    ).mappings().first()
     db.execute(
-        select(QueryTask).where(QueryTask.run_id == run_id)
-    ).scalars().first().request_json = None
+        geo_query_task.update()
+        .where(geo_query_task.c.id == first_task["id"])
+        .values(request_json=None)
+    )
     db.commit()
     report = backfill_projects(db, BackfillOptions(project_ids=(project_id,)))
     assert run_id in report.failed
@@ -600,14 +712,14 @@ def test_reconcile_failure_routed_to_failed(db, seg_ids, old_run_graph):
     project_id = old_run_graph["project_id"]
     run_id = old_run_graph["run_id"]
     # 删除成功回答 → success_observation_count(1) != answer_count(0)
-    db.execute(delete(Answer))
+    db.execute(delete(geo_answer))
     db.commit()
     report = backfill_projects(db, BackfillOptions(project_ids=(project_id,)))
     assert run_id in report.failed
     assert "reconcile_failed" in report.failed[run_id]
     assert report.succeeded == []
     assert report.passed() is False
-    # publish 在管线内已提交：事实保留（该 Run 提交点语义），仅对账失败
+    # publish 已在管线内提交（该 Run 提交点语义）：事实保留，仅对账失败
     assert db.scalar(select(func.count()).select_from(Observation)) == 2
     run = db.get(MonitorRun, run_id)
     assert run.fact_integrity_status == "passed"
