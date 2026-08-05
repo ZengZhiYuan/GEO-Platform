@@ -95,6 +95,25 @@ def create_image(db: Session, **fields) -> KbImage:
     return row
 
 
+# 查询品牌下全部未删除图片（竞品整体删除联动）
+def list_active_by_brand(
+    db: Session, *, project_id: int, brand_id: int
+) -> list[KbImage]:
+    return list(
+        db.execute(
+            select(KbImage)
+            .where(
+                KbImage.project_id == project_id,
+                KbImage.brand_id == brand_id,
+                KbImage.is_deleted.is_(False),
+            )
+            .order_by(KbImage.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+
 # 软删除图片
 def soft_delete_image(db: Session, image: KbImage) -> KbImage:
     image.is_deleted = True

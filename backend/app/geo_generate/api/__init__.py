@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends
 
 from app.core.security import require_api_auth
 
+from app.geo_generate.api.competitors import router as competitors_router
 from app.geo_generate.api.image_groups import router as image_groups_router
 from app.geo_generate.api.images import router as images_router
 from app.geo_generate.api.kb_tasks import router as kb_tasks_router
@@ -18,6 +19,7 @@ _SUB_ROUTERS = (
     image_groups_router,
     images_router,
     links_router,
+    competitors_router,
 )
 
 

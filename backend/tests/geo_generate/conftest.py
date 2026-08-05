@@ -184,3 +184,117 @@ def ready_material(db, target_brand):
     db.commit()
     db.refresh(row)
     return row
+
+
+class _AuthedClient:
+    """给 TestClient 固定 Authorization，便于跨租户参数化请求。"""
+
+    def __init__(self, client: TestClient, token: str):
+        self._client = client
+        self._headers = {"Authorization": f"Bearer {token}"}
+
+    def _merge_headers(self, kwargs: dict) -> dict:
+        headers = dict(self._headers)
+        headers.update(kwargs.pop("headers", None) or {})
+        kwargs["headers"] = headers
+        return kwargs
+
+    def get(self, url, **kwargs):
+        return self._client.get(url, **self._merge_headers(kwargs))
+
+    def post(self, url, **kwargs):
+        return self._client.post(url, **self._merge_headers(kwargs))
+
+    def put(self, url, **kwargs):
+        return self._client.put(url, **self._merge_headers(kwargs))
+
+    def delete(self, url, **kwargs):
+        return self._client.delete(url, **self._merge_headers(kwargs))
+
+
+@pytest.fixture
+def tenant_b_client(auth_enabled_client):
+    """租户 200 的鉴权 client。"""
+    return _AuthedClient(auth_enabled_client, "tenant-b-token")
+
+
+@pytest.fixture
+def tenant_a_resources(db):
+    """租户 100 下可被跨租户探测的素材/任务/图片/竞品资源。"""
+    from app.geo_generate.models import BrandMaterial, BrandKbTask, CompetitorKb, KbImage
+    from app.geo_monitoring.models import Brand, MonitorProject
+
+    project = MonitorProject(
+        project_name="跨租户探测项目A",
+        status="active",
+        tenant_id=100,
+    )
+    db.add(project)
+    db.flush()
+    target = Brand(
+        project_id=project.id,
+        brand_name="目标品牌A",
+        brand_type="target",
+        status="active",
+        tenant_id=100,
+    )
+    competitor = Brand(
+        project_id=project.id,
+        brand_name="竞品品牌A",
+        brand_type="competitor",
+        status="active",
+        tenant_id=100,
+    )
+    db.add_all([target, competitor])
+    db.flush()
+
+    material = BrandMaterial(
+        project_id=project.id,
+        brand_id=target.id,
+        name="cross-tenant.pdf",
+        material_type="pdf",
+        file_size_bytes=64,
+        oss_id="OSS-CROSS-TENANT",
+        status="ready",
+        content_hash="a" * 64,
+    )
+    task = BrandKbTask(
+        project_id=project.id,
+        brand_id=target.id,
+        task_type="kb_rebuild",
+        trigger_type="ai_summarize",
+        input_hash="b" * 64,
+        source_material_ids=[],
+        status="pending",
+    )
+    image = KbImage(
+        project_id=project.id,
+        brand_id=target.id,
+        group_id=None,
+        file_name="cross.webp",
+        oss_id="OSS-CROSS-IMG",
+        sort_order=0,
+    )
+    kb = CompetitorKb(
+        project_id=project.id,
+        brand_id=competitor.id,
+        aliases=None,
+        description=None,
+        url="https://competitor-a.test",
+        vector_content="竞品名称：竞品品牌A\n竞品URL：https://competitor-a.test",
+        content_hash="c" * 64,
+    )
+    db.add_all([material, task, image, kb])
+    db.commit()
+    db.refresh(material)
+    db.refresh(task)
+    db.refresh(image)
+    db.refresh(competitor)
+    return {
+        "project_id": project.id,
+        "brand_id": target.id,
+        "material_id": material.id,
+        "task_id": task.id,
+        "image_id": image.id,
+        "competitor_brand_id": competitor.id,
+    }

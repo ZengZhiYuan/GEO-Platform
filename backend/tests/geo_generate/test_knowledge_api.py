@@ -167,6 +167,7 @@ def test_put_creates_pending_task_without_ai_revision(client, db, project_id, ta
         task = db.get(BrandKbTask, task_id)
         assert task.status == "pending"
         assert task.retry_count == 0
+        assert task.completed_at is None
         assert task.trigger_type == "manual_edited"
         assert task.task_type == "kb_manual"
     ai_count = db.scalar(
@@ -223,7 +224,10 @@ def test_ai_summary_accepts_pending_task_without_knowledge_revision(
     assert body["code"] == 0
     task_id = body["data"]["task_id"]
     assert db.scalar(select(func.count()).select_from(BrandKbRevision)) == 0
-    assert db.get(BrandKbTask, task_id).status == "pending"
+    task = db.get(BrandKbTask, task_id)
+    assert task.status == "pending"
+    assert task.retry_count == 0
+    assert task.completed_at is None
 
 
 def test_ai_summary_rejects_duplicate_material_ids(client, ai_ready_material):

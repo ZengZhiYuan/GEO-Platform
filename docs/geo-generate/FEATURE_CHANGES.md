@@ -1,5 +1,29 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-05 品牌知识库 API 交付收口
+
+### 变更摘要
+
+新增 `/api/geo-generate` 品牌知识库 API 全量交付并完成契约收口：
+
+- **能力范围**：素材库、知识 Markdown 整份读写、图片分组与统一图片（按 `brand_id`）、链接、竞品信息、统一处理任务查询与 AI 归纳受理。
+- **上传与 OSS**：前端直传 OSS；后端单对象 confirm（素材）与 `fileList` 逐张独立 confirm（图片）；删除走后端 OSS delete / delete_many，失败回滚数据库事务（`50220` / `50221`）。
+- **无伪执行**：AI 归纳、向量化与素材解析执行器未交付；API 仅创建真实业务记录与 `pending` 任务（`retry_count=0`、`completed_at=null`），AI 归纳不新增 `BrandKbRevision`。
+- **租户隔离**：跨租户访问项目下素材/任务/图片删除/竞品等资源统一 `40400`，不泄露资源存在性。
+
+### 影响范围
+
+- 接口前缀：`/api/geo-generate/projects/{project_id}/...`（`brand-kb/materials`、`brand-kb/knowledge-items`、`brand-kb/ai-summaries`、`brand-kb/image-groups`、`brand-kb/images`、`brand-kb/links`、`competitors`、`kb-tasks`）。
+- 代码：`backend/app/geo_generate/`（api / schemas / services / repositories）、`backend/app/api/router.py`。
+- 测试：`backend/tests/geo_generate/`（含 `test_api_contract.py` 跨租户参数化、`test_knowledge_api.py` / `test_kb_task_api.py` / `test_competitor_api.py` 无伪执行断言等）。
+- 规格与计划：`docs/geo-generate/2026-08-05-品牌知识库API设计/`（`SPEC.md`、`PLAN.md`、`PLAN-00`～`PLAN-06`）。
+
+### 验证方式
+
+- `backend/.venv/bin/python -m pytest -q backend/tests/geo_generate`
+- `backend/.venv/bin/python -m pytest -q backend/tests/test_security.py backend/tests/test_api_contract.py`
+- 文档局部检查：`SPEC.md` / `PLAN.md` / `PLAN-00`～`PLAN-06` 齐全；内部 `.md` 引用目标存在；模拟/伪造/静默降级仅出现在禁止性语义；`git diff --check` 通过。
+
 ## 2026-08-05 品牌知识库图片 API 收敛：统一图片接口（按 brand_id 归属、fileList 批量、唯一批量删除）
 
 ### 变更摘要

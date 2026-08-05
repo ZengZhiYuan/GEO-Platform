@@ -28,6 +28,39 @@ def get_by_brand_id(db: Session, brand_id: int) -> CompetitorKb | None:
     ).scalar_one_or_none()
 
 
+# 写操作前按 ID 锁定未删除竞品信息行
+def get_by_id_for_update(db: Session, competitor_kb_id: int) -> CompetitorKb | None:
+    return db.execute(
+        select(CompetitorKb)
+        .where(
+            CompetitorKb.id == competitor_kb_id,
+            CompetitorKb.is_deleted.is_(False),
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+
+
+# 写操作前按品牌 ID 锁定未删除竞品信息行（编辑/删除串行锁）
+def get_by_brand_id_for_update(db: Session, brand_id: int) -> CompetitorKb | None:
+    return db.execute(
+        select(CompetitorKb)
+        .where(
+            CompetitorKb.brand_id == brand_id,
+            CompetitorKb.is_deleted.is_(False),
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+
+
+# 按品牌 ID 查询竞品信息（含软删行，用于复活复用）
+def get_by_brand_id_including_deleted(
+    db: Session, brand_id: int
+) -> CompetitorKb | None:
+    return db.execute(
+        select(CompetitorKb).where(CompetitorKb.brand_id == brand_id)
+    ).scalar_one_or_none()
+
+
 # 分页查询项目下的竞品列表；keyword 同时匹配品牌名称（join Brand）与本表 url
 def list_competitors(
     db: Session,

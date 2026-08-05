@@ -120,3 +120,32 @@ def find_non_terminal_task(
         .scalars()
         .first()
     )
+
+
+# 按品牌批量取最新任务状态，一次 SQL 防 N+1。
+# 「最新」：同一品牌按任务 id DESC（max id）；无任务不在返回 dict 中。
+def latest_task_status_by_brand(
+    db: Session, *, project_id: int, brand_ids: list[int], task_type: str
+) -> dict[int, str]:
+    if not brand_ids:
+        return {}
+    latest = (
+        select(
+            BrandKbTask.brand_id.label("brand_id"),
+            func.max(BrandKbTask.id).label("max_id"),
+        )
+        .where(
+            BrandKbTask.project_id == project_id,
+            BrandKbTask.brand_id.in_(brand_ids),
+            BrandKbTask.task_type == task_type,
+            BrandKbTask.is_deleted.is_(False),
+        )
+        .group_by(BrandKbTask.brand_id)
+        .subquery()
+    )
+    rows = db.execute(
+        select(BrandKbTask.brand_id, BrandKbTask.status).join(
+            latest, BrandKbTask.id == latest.c.max_id
+        )
+    ).all()
+    return {int(brand_id): str(status) for brand_id, status in rows}

@@ -70,6 +70,8 @@ def test_ai_summary_uses_only_selected_ready_materials(
     assert task.trigger_type == "ai_summarize"
     assert task.task_type == "kb_rebuild"
     assert task.status == "pending"
+    assert task.retry_count == 0
+    assert task.completed_at is None
     assert db.scalar(select(func.count()).select_from(BrandKbRevision)) == 0
 
 

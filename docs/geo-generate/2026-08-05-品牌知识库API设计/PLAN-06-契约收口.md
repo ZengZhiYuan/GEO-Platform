@@ -42,7 +42,7 @@
 - Consumes: Tasks 1–8 全部接口
 - Produces: 可追溯的最终验收记录
 
-- [ ] **Step 1: 补齐跨租户参数化测试**
+- [x] **Step 1: 补齐跨租户参数化测试**
 
 ```python
 @pytest.mark.parametrize(
@@ -62,7 +62,7 @@ def test_cross_tenant_resource_is_hidden(
     assert response.json()["code"] == 40400
 ```
 
-- [ ] **Step 2: 补齐无伪执行测试**
+- [x] **Step 2: 补齐无伪执行测试**
 
 AI 归纳、人工编辑、竞品变更后断言：
 
@@ -74,7 +74,7 @@ assert task.completed_at is None
 
 AI 归纳还须断言没有新增 `BrandKbRevision`。
 
-- [ ] **Step 3: 运行格式与专项测试**
+- [x] **Step 3: 运行格式与专项测试**
 
 ```bash
 backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
@@ -82,7 +82,7 @@ backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
 
 Expected: PASS，且单次执行在 60 秒内完成。
 
-- [ ] **Step 4: 运行相关安全和 API 契约回归**
+- [x] **Step 4: 运行相关安全和 API 契约回归**
 
 ```bash
 backend/.venv/bin/python -m pytest -q backend/tests/test_security.py backend/tests/test_api_contract.py
@@ -90,7 +90,7 @@ backend/.venv/bin/python -m pytest -q backend/tests/test_security.py backend/tes
 
 Expected: PASS。
 
-- [ ] **Step 5: 更新功能变更**
+- [x] **Step 5: 更新功能变更**
 
 在 `docs/geo-generate/FEATURE_CHANGES.md` 记录：
 
@@ -99,7 +99,7 @@ Expected: PASS。
 - AI/向量执行器未交付，任务保持真实 pending。
 - 受影响接口、测试文件和验证命令。
 
-- [ ] **Step 6: 文档局部检查**
+- [x] **Step 6: 文档局部检查**
 
 ```bash
 test -f docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md
@@ -123,7 +123,7 @@ Expected:
 - 文档只在禁止性语义中出现模拟/伪造/降级。
 - `git diff --check` 无输出。
 
-- [ ] **Step 7: 源码完成后同步 CodeGraph**
+- [x] **Step 7: 源码完成后同步 CodeGraph**
 
 仅当仓库存在 `.codegraph/`：
 
@@ -135,7 +135,7 @@ codegraph status
 
 索引失败单独记录，不掩盖测试结果。
 
-- [ ] **Step 8: 最终 diff 审核**
+- [x] **Step 8: 最终 diff 审核**
 
 ```bash
 git status --short
