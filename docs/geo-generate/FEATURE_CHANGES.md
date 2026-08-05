@@ -1,5 +1,22 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-05 生成域 OSS 确认与删除规格
+
+### 变更摘要
+
+新增生成域 OSS 确认与删除主题规格与实施计划：前端直传取得 `ossId` 后，后端落库并调用 AI 中台 `confirm` / `confirm-batch`；删除先 `delete-batch` 再软删业务行。图片创建改为一次 `confirm-batch` + 整批原子；生成域使用独立账号配置 `GEO_GENERATE_OSS_*`。需求规格说明书同步补充 §3.0 / MAT-001A / MAT-024 等 OSS 规则。代码尚未实施。
+
+### 影响范围
+
+- 规格：`docs/geo-generate/2026-08-05-生成域OSS确认与删除/`（`SPEC.md`、`PLAN.md`、`AI中台.apifox.json`）
+- 文档：`docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md`（§3.0 等）
+
+### 验证方式
+
+- 局部目录检查：`2026-08-05-生成域OSS确认与删除` 含 `SPEC.md` / `PLAN.md`；`FEATURE_CHANGES.md` 已同步
+- 对照 Apifox 导出核对 `confirm-batch` / `delete-batch` 字段与上限（50）
+- `git diff --check`
+
 ## 2026-08-05 同步关注竞品 API
 
 ### 变更摘要
