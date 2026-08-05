@@ -1,6 +1,6 @@
 # 品牌知识库 API 设计 SPEC
 
-> 日期：2026-08-05（更新于 2026-08-05：移除后端文件大小限制；素材与图片删除改为先 OSS 删除后提交事务；链接 URL 校验归请求层 `422`，补充链接响应结构与归属校验；品牌知识改为整份 Markdown 读写）
+> 日期：2026-08-05（更新于 2026-08-05：移除后端文件大小限制；素材与图片删除改为先 OSS 删除后提交事务；链接 URL 校验归请求层 `422`，补充链接响应结构与归属校验；品牌知识改为整份 Markdown 读写；图片创建/列表/详情/删除合并为统一图片 API——按 `brand_id` 归属、`fileList` 批量上传、唯一 `delete` 删除接口）
 >
 > 状态：已确认
 >
@@ -36,13 +36,12 @@
 2. 固定知识模板初始化、知识项整份 Markdown 查询和整体人工编辑。
 3. 用户勾选素材后创建 AI 归纳任务。
 4. 项目图片分组创建、列表和删除（不支持修改）。
-5. 目标品牌图片创建、列表、详情、单删和批量删除（不支持修改）。
+5. 项目图片统一创建、列表、详情和批量删除（不支持修改）：目标品牌与竞品图片共用同一接口，按 `brand_id` 归属。
 6. 链接创建、列表和删除。
 7. 竞品信息创建、列表、详情、编辑和删除。
-8. 竞品图片创建、列表、详情和删除。
-9. 品牌知识任务列表和详情查询。
-10. 前端直传 OSS 后，后端保存单条业务记录并调用 OSS 业务确认。
-11. Bearer Token 鉴权、租户隔离、统一响应、分页和业务错误。
+8. 品牌知识任务列表和详情查询。
+9. 前端直传 OSS 后，后端保存业务记录并调用 OSS 业务确认。
+10. Bearer Token 鉴权、租户隔离、统一响应、分页和业务错误。
 
 ### 2.2 本期 API 不包含
 
@@ -131,6 +130,13 @@ geo_monitoring ↛ geo_generate（禁止）
 /projects/{project_id}/competitors/{competitor_brand_id}
 ```
 
+### 4.2.1 图片品牌归属寻址
+
+图片创建、列表、详情和批量删除统一按 `brand_id` 归属：请求必传 `brand_id`，须属于当前项目内**有效品牌**（`geo_brand.brand_type IN (target, competitor)` 且未删除）。跨项目、跨租户或无效品牌一律返回 `40400`，不泄露资源真实存在性。
+
+- `brand_type=target`：目标品牌图片，`group_id` 可选。
+- `brand_type=competitor`：竞品图片，`group_id` 固定为空（NULL），传非空 `group_id` 返回 `422`。
+
 ### 4.3 统一响应
 
 成功：
@@ -212,14 +218,14 @@ OSS 平台侧的具体调用（登录、上传、业务确认、对象删除的 
 7. OSS confirm 失败：回滚数据库事务并返回失败。
 ```
 
-素材和图片创建接口每次只接收一个 `oss_id`。多文件上传由前端逐个调用，单个对象独立成功或失败。
+素材创建接口每次只接收一个 `oss_id`。图片创建接口接收 `fileList` 数组（每项一个 `oss_id`），每张图片按上述流程独立执行一次 OSS confirm，单张失败不影响其它图片（部分成功，见 §9.2）。
 
 ### 5.2 短事务限制
 
 包含 OSS confirm 或 OSS delete 的事务只能执行：
 
 - 必要的项目、品牌、分组和重复资源校验。
-- 单个业务对象创建与 `flush`（删除侧为软删除状态更新）。
+- 单个业务对象创建与 `flush`（删除侧为软删除状态更新；图片批量上传按张拆分为独立短事务，见 §9.2）。
 - 一次 OSS confirm，或一次 OSS delete（允许单次批量 `oss_ids`，见 §9.4）。
 - 该对象必须同步产生的确定性字段和任务写入。
 - `commit` 或 `rollback`。
@@ -229,7 +235,7 @@ OSS 平台侧的具体调用（登录、上传、业务确认、对象删除的 
 - 文件下载或解析。
 - AI 调用。
 - 向量调用。
-- 创建侧批量文件处理。
+- 创建侧单事务批量文件处理（图片批量上传按张拆分为独立短事务，见 §9.2）。
 - 非必要聚合查询。
 
 OSS confirm 使用既有客户端超时和鉴权策略。错误日志只能记录 `biz_id`、`oss_id`、受控错误摘要和 `X-Request-ID`，不得记录 Token。
@@ -284,18 +290,17 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 | PUT | `/projects/{project_id}/brand-kb/knowledge-items` | 整体保存品牌知识（提交整份 Markdown） |
 | POST | `/projects/{project_id}/brand-kb/ai-summaries` | 使用勾选素材创建 AI 归纳任务 |
 
-### 6.3 图片分组和目标品牌图片
+### 6.3 图片分组和图片
 
 | Method | Path | 说明 |
 | --- | --- | --- |
 | GET | `/projects/{project_id}/image-groups` | 分组列表 |
 | POST | `/projects/{project_id}/image-groups` | 创建分组 |
 | DELETE | `/projects/{project_id}/image-groups/{group_id}` | 删除空分组 |
-| GET | `/projects/{project_id}/brand-kb/images` | 目标品牌图片分页列表 |
-| POST | `/projects/{project_id}/brand-kb/images` | 创建单张图片并确认 OSS |
+| GET | `/projects/{project_id}/brand-kb/images` | 图片分页列表（按 `brand_id` 归属，支持 `group_id` 过滤） |
+| POST | `/projects/{project_id}/brand-kb/images` | 批量创建图片并逐张确认 OSS（按 `brand_id` 归属） |
 | GET | `/projects/{project_id}/brand-kb/images/{image_id}` | 图片详情 |
-| DELETE | `/projects/{project_id}/brand-kb/images/{image_id}` | 删除单张图片 |
-| POST | `/projects/{project_id}/brand-kb/images/batch-delete` | 批量软删除目标品牌图片 |
+| POST | `/projects/{project_id}/brand-kb/images/delete` | 批量软删除图片（全有或全无） |
 
 ### 6.4 链接
 
@@ -314,10 +319,8 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 | GET | `/projects/{project_id}/competitors/{competitor_brand_id}` | 竞品详情 |
 | PUT | `/projects/{project_id}/competitors/{competitor_brand_id}` | 编辑竞品 |
 | DELETE | `/projects/{project_id}/competitors/{competitor_brand_id}` | 删除竞品知识信息 |
-| GET | `/projects/{project_id}/competitors/{competitor_brand_id}/images` | 竞品图片列表 |
-| POST | `/projects/{project_id}/competitors/{competitor_brand_id}/images` | 创建单张竞品图片并确认 OSS |
-| GET | `/projects/{project_id}/competitors/{competitor_brand_id}/images/{image_id}` | 竞品图片详情 |
-| DELETE | `/projects/{project_id}/competitors/{competitor_brand_id}/images/{image_id}` | 删除竞品图片 |
+
+竞品图片不再提供独立路由，统一使用 §6.3 图片 API（按 `brand_id` 归属，`group_id` 恒为空）。
 
 ### 6.6 任务
 
@@ -586,7 +589,7 @@ input_hash=<sha256>
 
 本期不创建候选知识版本、不修改当前知识、不调用 AI、不调用向量服务。AI 归纳任务只承载整套品牌知识重构，重构产出的品牌知识正文不向量化。
 
-## 9. 图片分组与目标品牌图片 API
+## 9. 图片分组与图片 API
 
 ### 9.1 图片分组
 
@@ -607,7 +610,7 @@ input_hash=<sha256>
 - 分组不支持修改：创建后只能删除，删除前存在未删除图片时拒绝。
 - 页面“全部”不创建数据库记录。
 
-### 9.2 创建目标品牌图片
+### 9.2 创建图片
 
 `POST /projects/{project_id}/brand-kb/images`
 
@@ -615,32 +618,65 @@ input_hash=<sha256>
 
 ```json
 {
-  "group_id": 501,
-  "file_name": "宋城景区入口.webp",
-  "description": "景区入口场景",
-  "oss_id": "OSS-IMAGE-ID",
-  "sort_order": 0
+  "brand_id": 501,
+  "group_id": null,
+  "fileList": [
+    { "oss_id": "OSS-IMAGE-1", "file_name": "宋城景区入口.webp" },
+    { "oss_id": "OSS-IMAGE-2", "file_name": "宋城夜景.webp" }
+  ]
 }
 ```
 
-规则：
+字段规则：
 
-- `group_id` 必填，分组属于同项目且未删除。
-- `file_name` 必填，长度 `1..255`。
-- 文件扩展名只允许 `.jpg`、`.jpeg`、`.png`、`.webp`，不区分大小写。
-- `description` 可空，最长 500 字符。
-- `oss_id` 必填，长度 `1..128`。
-- 一次只创建一张图片。
+| 字段 | 规则 |
+| --- | --- |
+| `brand_id` | 必填，属于当前项目内有效品牌（`target` 或 `competitor`，见 §4.2.1） |
+| `group_id` | 可空；仅对目标品牌生效，省略或空表示不分组；竞品图片固定为空，传非空返回 `422` |
+| `fileList` | 必填，非空数组，长度 `1..50`；项内 `oss_id` 必填（`1..128`），`file_name` 必填（长度 `1..255`，扩展名只允许 `.jpg`、`.jpeg`、`.png`、`.webp`，不区分大小写）；同项目内 `oss_id` 不得重复 |
 
-后端创建记录并 flush 后调用 OSS confirm；confirm 成功才提交。目标品牌图片不创建向量任务。
+`description` 与 `sort_order` 不入参，数据库暂留空（`description=NULL`、`sort_order=0`），为后续扩展预留。图片不支持修改：归属与展示信息的变更通过删除后重新创建实现，不提供 PUT 接口。
+
+处理：
+
+1. 校验 `brand_id` 归属与 `group_id` 规则。
+2. 逐张处理 `fileList`，每张图片在**独立短事务**中：创建记录并 flush → 调用一次 OSS confirm → 成功提交、失败回滚。
+3. 单张失败不影响其它图片，返回部分成功结构（见下）。
+
+目标品牌图片与竞品图片均**不创建向量任务**。
+
+响应（部分成功）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "items": [
+      { "oss_id": "OSS-IMAGE-1", "image_id": 601, "file_name": "宋城景区入口.webp" }
+    ],
+    "failed": [
+      { "oss_id": "OSS-IMAGE-2", "code": 50220, "message": "OSS 业务确认失败" }
+    ]
+  }
+}
+```
+
+- `items`：每张成功图片的 `oss_id`、`image_id`、`file_name`。
+- `failed`：每张失败图片的 `oss_id`、错误码与受控错误信息。
+- `code=0` 表示请求已受理，不代表全部成功；前端按 `failed` 逐张提示。单张失败必须回滚该张图片，不得出现无记录引用或伪造成功。
+- 若全部失败，`data` 仍返回 `items=[]`、`failed` 全量。
 
 ### 9.3 图片列表和详情
 
 列表查询：
 
+`GET /projects/{project_id}/brand-kb/images`
+
 | 参数 | 说明 |
 | --- | --- |
-| `group_id` | 可空；省略表示全部分组 |
+| `brand_id` | 必填，属于当前项目内有效品牌（§4.2.1） |
+| `group_id` | 可空；省略表示全部分组；竞品图片分组为空，`group_id` 过滤恒无结果 |
 | `page` | 页码 |
 | `page_size` | 每页数量 |
 
@@ -650,7 +686,6 @@ input_hash=<sha256>
 - `project_id`
 - `brand_id`
 - `group_id`
-- `group_name`
 - `file_name`
 - `description`
 - `oss_id`
@@ -658,26 +693,32 @@ input_hash=<sha256>
 - `created_at`
 - `updated_at`
 
-API 不生成 OSS 访问 URL。
+详情：`GET /projects/{project_id}/brand-kb/images/{image_id}?brand_id=...`，`image_id` 须属于该 `brand_id` 与项目，否则 `40400`。API 不生成 OSS 访问 URL。
 
 ### 9.4 删除
 
-单删使用 DELETE。批量删除请求：
+唯一删除接口为批量删除（单张删除通过传入单元素 `image_ids` 实现）。
+
+`POST /projects/{project_id}/brand-kb/images/delete`
+
+请求：
 
 ```json
 {
+  "brand_id": 501,
   "image_ids": [601, 602]
 }
 ```
 
-批量规则：
+规则：
 
-- ID 列表非空、无重复。
-- 所有图片必须属于当前项目目标品牌。
+- `brand_id` 必填，属于当前项目内有效品牌（§4.2.1）；`image_ids` 非空、无重复、长度 `1..100`。
+- 所有图片必须属于当前项目且属于该 `brand_id`；任一 ID 不存在或越权时整批失败，不允许部分成功。
 - 使用一次 OSS 批量删除调用删除全部 `oss_id`；OSS 删除失败则数据库事务回滚并返回 `50221`，整批图片保持未删除。
 - 在同一事务内全部软删除。
-- 任一 ID 不存在或越权时整批失败，不允许部分成功。
 - 不创建向量任务。
+
+响应：`data` 返回 `{"deleted": true, "deleted_count": 2}`。
 
 ## 10. 链接 API
 
@@ -751,7 +792,7 @@ URL 入库前转为字符串（AnyHttpUrl 会小写 scheme/host、去除默认�
 5. 确定性生成 `vector_content` 和 `content_hash`。
 6. 以 `trigger_type=competitor_created` 创建任务，并在写入前执行 `task_type = resolve_task_type(trigger_type)`，得到 `competitor_vectorize`；任务状态为 `pending`。
 
-创建接口不接收图片数组。竞品创建成功后，前端逐张调用竞品图片创建接口。
+创建接口不接收图片数组。竞品创建成功后，前端通过统一图片 API（§9.2）以该竞品 `brand_id` 逐张上传。
 
 ### 11.3 列表、搜索和详情
 
@@ -778,7 +819,7 @@ URL 入库前转为字符串（AnyHttpUrl 会小写 scheme/host、去除默认�
 }
 ```
 
-详情增加关联竞品图片列表。`vector_content` 是服务端派生缓存，默认不对页面返回。
+`vector_content` 是服务端派生缓存，默认不对页面返回。详情不返回关联图片列表：图片由前端通过统一图片 API（§9.3）按 `brand_id` 拉取。
 
 竞品列表的 `vector_task_status` 必须通过一次批量查询获取各竞品最新任务状态，不得逐条查询造成 N+1。
 
@@ -792,7 +833,7 @@ URL 入库前转为字符串（AnyHttpUrl 会小写 scheme/host、去除默认�
 
 1. 校验竞品品牌和竞品信息归属。
 2. 更新 `geo_brand.brand_name` 和竞品普通字段。
-3. 按关联图片当前 `file_name` 稳定排序重新计算 `vector_content`。
+3. 由品牌名、别名、描述和 URL 重新计算 `vector_content`（不含图片；图片不参与竞品派生内容）。
 4. 计算新的 `content_hash`。
 5. 内容哈希有变化时创建 `competitor_updated` 任务。
 6. 内容无变化时不创建重复任务。
@@ -812,26 +853,15 @@ URL 入库前转为字符串（AnyHttpUrl 会小写 scheme/host、去除默认�
 
 ### 11.6 竞品图片
 
-竞品图片创建请求：
+竞品图片不再提供独立接口，统一使用 §9 图片 API：创建、列表、详情与批量删除均按竞品 `brand_id` 归属（§4.2.1），`group_id` 恒为空（NULL），传非空 `group_id` 返回 `422`。
 
-```json
-{
-  "file_name": "乌镇景区.jpg",
-  "description": "景区外观",
-  "oss_id": "OSS-COMPETITOR-IMAGE",
-  "sort_order": 0
-}
-```
+- 竞品图片创建：§9.2，`brand_id` 传竞品品牌 ID，`group_id` 省略或空。
+- 竞品图片列表/详情：§9.3，`brand_id` 传竞品品牌 ID；`group_id` 过滤对竞品恒无结果。
+- 竞品图片删除：§9.4 批量删除，`brand_id` 传竞品品牌 ID，单张删除传单元素 `image_ids`。
 
-规则：
+竞品图片增删只维护 `geo_kb_image` 记录，**不刷新**竞品 `vector_content` / `content_hash`，**不创建** `competitor_updated` 任务。
 
-- `group_id` 不出现在请求中，数据库固定为空。
-- 格式和字段长度与目标品牌图片一致。
-- 单图创建并完成 OSS confirm。
-- confirm 成功后，刷新竞品 `vector_content` / `content_hash` 并创建 `competitor_updated` 任务。
-- 图片不支持修改：删除后重新创建。
-- 删除图片：先调用 OSS 删除该图片 `oss_id`，OSS 删除失败则回滚并返回 `50221`；成功后再刷新派生内容并创建任务。
-- 相同内容哈希已有非终态任务时返回现有任务，不重复创建。
+图片不支持修改：删除后重新创建。
 
 ## 12. 任务 API
 
@@ -903,8 +933,8 @@ is_deleted = false
 - 素材 OSS 删除成功、素材进入 `deleting` 与删除任务创建。
 - 人工知识版本、当前指针、锁定状态和 `kb_manual` 任务创建（整份 md 逐项保存一次 commit）。
 - 竞品字段、派生正文、哈希和任务创建。
-- 竞品图片记录、派生正文、哈希和任务创建。
-- 目标图片或竞品图片 OSS 删除成功与图片软删除。
+- 单张图片记录与一次 OSS confirm 成功提交（图片批量上传按张独立短事务，见 §9.2）。
+- 图片 OSS 删除成功与图片软删除（含竞品整体删除联动删图）。
 - 图片批量删除的 OSS 批量删除成功与全有或全无软删除。
 
 ### 13.2 事务外执行
@@ -922,7 +952,7 @@ OSS confirm 与 OSS delete 是用户确认的特殊短事务步骤，严格受�
 - 写操作在修改前重新查询并锁定直接业务对象。
 - 知识人工编辑采用整份 Markdown 内容哈希幂等（§8.3）：内容未变化零副作用，内容变化后写覆盖，不做逐项乐观锁。
 - 删除分组与创建图片必须通过数据库锁和最终占用查询避免竞态。
-- 竞品信息与竞品图片变更串行锁定同一 `geo_competitor_kb`。
+- 竞品信息变更与竞品整体删除串行锁定同一 `geo_competitor_kb`。
 - 相同输入的非终态任务应用层去重。
 - 后续执行器发布 AI 知识前仍须按任务输入快照复算哈希。
 
@@ -933,7 +963,7 @@ OSS confirm 与 OSS delete 是用户确认的特殊短事务步骤，严格受�
 | code | HTTP | 场景 |
 | --- | --- | --- |
 | `40101` | 401 | 租户上下文无效（鉴权开启但无租户）；token 缺失或无效走全局 `code=401` |
-| `40400` | 200 | 项目、目标品牌或业务资源不存在；跨租户同样返回该错误；资源不属于当前品牌/项目时也返回该码（不使用校验码） |
+| `40400` | 200 | 项目、目标品牌、图片品牌或业务资源不存在；跨租户同样返回该错误；资源不属于当前品牌/项目时也返回该码（不使用校验码） |
 | `40012` | 200 | 项目内品牌名称重复（**复用**监测侧既有码，竞品创建/编辑与监测品牌主数据一致） |
 | `40070` | 200 | 同项目图片分组名称重复 |
 | `40941` | 409 | 素材当前状态不允许该操作（如非 `ready` 不可删除、非 `parse_failed` 不可重试解析） |
@@ -1039,10 +1069,11 @@ backend/app/geo_generate/
 ### 17.4 图片、链接和竞品
 
 - 分组有图片时拒绝删除。
-- 目标品牌图片必须有分组；竞品图片分组为空。
-- 批量删除目标图片全有或全无，OSS 批量删除失败时整批保持未删除。
+- 图片创建必传有效 `brand_id`；目标品牌图片 `group_id` 可选，竞品图片 `group_id` 恒为空。
+- 图片批量创建按张独立事务，部分成功时返回 `items` / `failed`，失败图片不产生记录。
+- 图片批量删除全有或全无，OSS 批量删除失败时整批保持未删除；删除须校验图片属于 `brand_id` 与项目。
 - 链接不创建任何任务。
-- 竞品和竞品图片变化刷新确定性正文并创建 pending 任务。
+- 竞品和竞品信息变化刷新确定性正文并创建 pending 任务；竞品图片增删不刷新正文、不创建任务。
 - 删除竞品信息不删除监测侧品牌。
 
 ### 17.5 租户和失败

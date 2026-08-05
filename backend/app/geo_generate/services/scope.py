@@ -38,3 +38,18 @@ def require_brand(
     ):
         raise BusinessException(message="品牌不存在", code=40400)
     return brand
+
+
+# 图片 API 归属：项目内 target/competitor 且 active；无效/跨项目/跨租户 → 40400。
+def require_kb_image_brand(db: Session, project_id: int, brand_id: int) -> Brand:
+    ensure_project_tenant_access(db, project_id)
+    brand = brand_repo.get_by_id(db, brand_id)
+    if (
+        brand is None
+        or brand.is_deleted
+        or brand.project_id != project_id
+        or brand.brand_type not in ("target", "competitor")
+        or brand.status != "active"
+    ):
+        raise BusinessException(message="品牌不存在", code=40400)
+    return brand

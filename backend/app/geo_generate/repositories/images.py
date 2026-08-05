@@ -17,6 +17,36 @@ def get_by_id(db: Session, image_id: int) -> KbImage | None:
     ).scalar_one_or_none()
 
 
+# 写操作前按 id 升序锁定图片行（批量删除：OSS 删除前持有行锁，稳定锁序）
+def list_by_ids_for_update(db: Session, image_ids: list[int]) -> list[KbImage]:
+    if not image_ids:
+        return []
+    return list(
+        db.execute(
+            select(KbImage)
+            .where(
+                KbImage.id.in_(image_ids),
+                KbImage.is_deleted.is_(False),
+            )
+            .order_by(KbImage.id.asc())
+            .with_for_update()
+        )
+        .scalars()
+        .all()
+    )
+
+
+# 项目内未删除图片按 oss_id 查重
+def find_by_oss_id(db: Session, *, project_id: int, oss_id: str) -> KbImage | None:
+    return db.execute(
+        select(KbImage).where(
+            KbImage.project_id == project_id,
+            KbImage.oss_id == oss_id,
+            KbImage.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+
+
 # 分页查询品牌下的图片列表。group_id 传入具体 id 时按分组过滤；
 # group_id=None（默认）表示不过滤分组，返回「全部」；
 # group_id_is_null=True 时显式查询 group_id IS NULL 的无分组图片，

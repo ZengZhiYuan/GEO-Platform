@@ -1,5 +1,31 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-05 品牌知识库图片 API 收敛：统一图片接口（按 brand_id 归属、fileList 批量、唯一批量删除）
+
+### 变更摘要
+
+目标品牌图片与竞品图片合并为统一图片 API，按 `brand_id` 归属：
+
+- **归属寻址**：图片创建/列表/详情/批量删除请求必传 `brand_id`，须属于当前项目内有效品牌（`brand_type ∈ {target, competitor}`）；无效、跨项目、跨租户一律 `40400`。目标品牌图片 `group_id` 可选（省略 = 不分组）；竞品图片 `group_id` 恒为空，传非空返回 `422`。
+- **创建**：`POST /projects/{project_id}/brand-kb/images` 接收 `fileList` 数组（每项仅 `oss_id` + `file_name`）；`description` / `sort_order` 不入参，数据库留空（`NULL` / `0`）作后续冗余。每张图片独立短事务（创建 + flush + 一次 OSS confirm），单张失败不影响其它图片，响应 `items` / `failed` 部分成功。目标品牌与竞品图片均不创建向量任务。
+- **删除**：唯一删除接口为 `POST /brand-kb/images/delete`（`brand_id` + `image_ids`，全有或全无，一次 OSS 批量删除，失败回滚 `50221`）；移除原单删 `DELETE /brand-kb/images/{image_id}` 与竞品独立图片路由。
+- **竞品图片**：移除 `competitors/{competitor_brand_id}/images` 独立接口；竞品图片增删不再刷新竞品 `vector_content` / `content_hash`、不再创建 `competitor_updated` 任务；竞品 `vector_content` 改为仅由品牌名/别名/描述/URL 生成（不含图片）。竞品详情不再内嵌图片列表，由前端按 `brand_id` 调统一图片列表拉取。竞品整体删除仍联动批量删除其全部图片。
+- **列表**：`GET /brand-kb/images` 增加必填 `brand_id`，支持可选 `group_id` 过滤；响应项移除 `group_name`。
+
+### 影响范围
+
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`：§2.1 范围、§4.2.1 图片品牌归属寻址、§5.1/5.2 图片批量 confirm、§6.3 图片路由表、§6.5 竞品路由（移除图片）、§9 图片分组与图片 API 重写、§11.3（详情移除内嵌图片列表）、§11.4（vector_content 不含图片）、§11.6（竞品图片归统一接口）、§13 事务、§14 错误码（40400）、§17.4 测试验收。
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN.md`：Global Constraints、子计划索引、File Structure 归属。
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-03-图片库.md`：Task 6 重写为统一图片 API（含 `fileList` 部分成功、归属测试）。
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-05-竞品.md`：Task 8 移除竞品图片接口与派生刷新，竞品图片归 PLAN-03。
+- 实体层无需改动：`KbImage` 字段与索引保持不变（`description` / `sort_order` 留空使用）。
+
+### 验证方式
+
+- 局部目录检查（目录命名、`SPEC.md` / `PLAN.md` 齐全、内部引用有效）。
+- `rg` 确认 SPEC 与子计划中不再残留竞品图片独立接口、单删 `DELETE /images/{image_id}`、`image_names` 派生正文引用。
+- `git diff --check` 通过。
+
 ## 2026-08-05 品牌知识库 API：基础设施与素材库
 
 ### 变更摘要

@@ -19,7 +19,7 @@
 - 所有后端 Python/pytest 命令使用 `backend/.venv/bin/python`
 - 单次 pytest 命令超时不超过 60 秒
 - 前端上传 OSS；后端接口不接收二进制
-- 素材和图片创建每个请求只确认一个 `oss_id`
+- 素材创建每个请求只确认一个 `oss_id`；图片创建按 `fileList` 逐张独立确认（部分成功）
 - OSS confirm 失败必须回滚数据库事务
 - AI、向量、文件解析执行器不提供 stub、fake 成功路径或规则兜底
 - API 创建的异步任务保持真实 `pending`
@@ -32,9 +32,9 @@
 | 0 | [`PLAN-00-基础设施.md`](./PLAN-00-基础设施.md) | Task 1–2 | 路由鉴权、公共 Schema、任务列表投影、非终态查重 helper、scope / OSS / 哈希 |
 | 1 | [`PLAN-01-素材库.md`](./PLAN-01-素材库.md) | Task 3 | 素材 CRUD / 解析重试 / 删除受理（含幂等） |
 | 2 | [`PLAN-02-品牌知识.md`](./PLAN-02-品牌知识.md) | Task 4–5 | 固定模板、人工编辑、AI 归纳；任务详情（复用 PLAN-00 去重） |
-| 3 | [`PLAN-03-图片库.md`](./PLAN-03-图片库.md) | Task 6 | 图片分组与目标品牌图片 |
+| 3 | [`PLAN-03-图片库.md`](./PLAN-03-图片库.md) | Task 6 | 图片分组与统一图片 API（目标品牌与竞品按 `brand_id` 归属） |
 | 4 | [`PLAN-04-链接.md`](./PLAN-04-链接.md) | Task 7 | 链接 |
-| 5 | [`PLAN-05-竞品.md`](./PLAN-05-竞品.md) | Task 8 | 竞品信息与竞品图片 |
+| 5 | [`PLAN-05-竞品.md`](./PLAN-05-竞品.md) | Task 8 | 竞品信息（竞品图片并入 PLAN-03 统一图片 API） |
 | 6 | [`PLAN-06-契约收口.md`](./PLAN-06-契约收口.md) | Task 9 | 全量回归与文档收口 |
 
 并行说明：素材库、图片库在基础设施完成后可并行；链接依赖 `assets` 模块文件；竞品依赖基础设施；非终态查重 helper 在 PLAN-00 落地，素材删除与 AI 归纳均复用；契约收口最后执行。
@@ -47,9 +47,9 @@
 | `backend/app/geo_generate/api/materials.py` | 素材 API | 01 |
 | `backend/app/geo_generate/api/knowledge.py` | 知识项与 AI 归纳 API | 02 |
 | `backend/app/geo_generate/api/image_groups.py` | 图片分组 API | 03 |
-| `backend/app/geo_generate/api/images.py` | 目标品牌图片 API | 03 |
+| `backend/app/geo_generate/api/images.py` | 统一图片 API（目标品牌与竞品，按 `brand_id` 归属） | 03 / 05 |
 | `backend/app/geo_generate/api/links.py` | 链接 API | 04 |
-| `backend/app/geo_generate/api/competitors.py` | 竞品信息与竞品图片 API | 05 |
+| `backend/app/geo_generate/api/competitors.py` | 竞品信息 API | 05 |
 | `backend/app/geo_generate/api/kb_tasks.py` | 任务查询 API | 00（详情扩展在 02） |
 | `backend/app/geo_generate/api/deps.py` | OSS confirmer / deleter 依赖注入 | 00 |
 | `backend/tests/geo_generate/conftest.py` | 生成域共享 fixture | 00 |
@@ -64,7 +64,7 @@
 | `backend/app/geo_generate/services/task_inputs.py` | 规范化输入与 SHA-256 | 00 |
 | `backend/app/geo_generate/services/materials.py` | 素材状态与删除任务编排 | 01 |
 | `backend/app/geo_generate/services/knowledge.py` | 模板初始化、人工编辑和归纳任务 | 02 |
-| `backend/app/geo_generate/services/assets.py` | 分组、图片和链接服务 | 03 / 04 |
+| `backend/app/geo_generate/services/assets.py` | 分组、图片和链接服务（图片含竞品归属） | 03 / 04 / 05 |
 | `backend/app/geo_generate/services/competitors.py` | 竞品跨表编排 | 05 |
 | `backend/app/geo_generate/services/kb_tasks.py` | 任务查询、非终态查重 helper；详情在 02 | 00 / 02 |
 | `backend/app/api/router.py` | include 生成域 router | 00 |
@@ -74,7 +74,7 @@
 | `backend/tests/geo_generate/test_material_api.py` | 素材 API | 01 / 06 |
 | `backend/tests/geo_generate/test_knowledge_api.py` | 知识与归纳 API | 02 / 06 |
 | `backend/tests/geo_generate/test_asset_api.py` | 分组、图片、链接 API | 03 / 04 / 06 |
-| `backend/tests/geo_generate/test_competitor_api.py` | 竞品与竞品图片 API | 05 / 06 |
+| `backend/tests/geo_generate/test_competitor_api.py` | 竞品 API | 05 / 06 |
 | `backend/tests/geo_generate/test_kb_task_api.py` | 任务 API | 02 / 06 |
 | `docs/geo-generate/FEATURE_CHANGES.md` | 面向用户变更记录 | 06 |
 
