@@ -16,12 +16,12 @@ def get_by_id(db: Session, task_id: int) -> BrandKbTask | None:
     ).scalar_one_or_none()
 
 
-# 分页查询品牌下的任务列表，支持按类型与状态筛选
+# 分页查询项目下的任务列表；brand_id 为空时不按品牌过滤
 def list_tasks(
     db: Session,
     *,
     project_id: int,
-    brand_id: int,
+    brand_id: int | None = None,
     page: int,
     page_size: int,
     task_type: str | None = None,
@@ -29,9 +29,10 @@ def list_tasks(
 ) -> tuple[list[BrandKbTask], int]:
     conditions = [
         BrandKbTask.project_id == project_id,
-        BrandKbTask.brand_id == brand_id,
         BrandKbTask.is_deleted.is_(False),
     ]
+    if brand_id is not None:
+        conditions.append(BrandKbTask.brand_id == brand_id)
     if task_type:
         conditions.append(BrandKbTask.task_type == task_type)
     if status:
@@ -43,7 +44,7 @@ def list_tasks(
         db.execute(
             select(BrandKbTask)
             .where(*conditions)
-            .order_by(BrandKbTask.created_at.desc(), BrandKbTask.id.desc())
+            .order_by(BrandKbTask.updated_at.desc(), BrandKbTask.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -73,6 +74,33 @@ def find_running_task(
                 BrandKbTask.brand_id == brand_id,
                 BrandKbTask.task_type == task_type,
                 BrandKbTask.status.in_(("rebuilding", "vectorizing")),
+                BrandKbTask.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .first()
+    )
+
+
+# SPEC §12.3：五维非终态查重（含 pending）。
+def find_non_terminal_task(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    task_type: str,
+    trigger_type: str,
+    input_hash: str,
+) -> BrandKbTask | None:
+    return (
+        db.execute(
+            select(BrandKbTask).where(
+                BrandKbTask.project_id == project_id,
+                BrandKbTask.brand_id == brand_id,
+                BrandKbTask.task_type == task_type,
+                BrandKbTask.trigger_type == trigger_type,
+                BrandKbTask.input_hash == input_hash,
+                BrandKbTask.status.in_(("pending", "rebuilding", "vectorizing")),
                 BrandKbTask.is_deleted.is_(False),
             )
         )

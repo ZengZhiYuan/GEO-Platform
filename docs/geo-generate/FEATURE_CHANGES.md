@@ -1,5 +1,25 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-05 品牌知识库 API：基础设施与素材库
+
+### 变更摘要
+
+落地 `/api/geo-generate` 鉴权路由与素材库第一版 API：
+
+- **基础设施**：公共 Schema（`MaterialStatus` / `KbTaskType` / `KbTaskStatus`）、任务列表投影（不含 `source_material_ids` / `input_hash`）、租户/目标品牌 scope、`canonical_sha256` / `material_input_hash`、非终态五维查重 helper、单对象 OSS confirm/delete 事务编排（delete HTTP 客户端仍为 TODO）。
+- **素材库**：创建（`pending` + OSS confirm）、列表/详情投影、解析重试（`parse_failed → parsing`）、删除受理（先 OSS 再 `deleting`，§7.5 幂等；删除任务经 `resolve_task_type` + `find_non_terminal_task` 去重）。
+- **错误码**：素材状态冲突统一为 `40941`；OSS confirm/delete 失败为 `50220` / `50221`，提交对账为 `50020` / `50021`。
+
+### 影响范围
+
+- `backend/app/geo_generate/api/`、`schemas/`、`services/`、`repositories/materials.py`、`repositories/kb_tasks.py`
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md` §7 / §14
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-00-基础设施.md`、`PLAN-01-素材库.md`
+
+### 验证方式
+
+- `backend/.venv/bin/python -m pytest -q backend/tests/geo_generate`（含契约、scope/OSS、素材 API）
+
 ## 2026-08-05 品牌知识 API：知识项改为整份 Markdown 读写
 
 ### 变更摘要

@@ -18,3 +18,23 @@ def require_target_brand(db: Session, project_id: int) -> Brand:
     if brand is None or brand.is_deleted or brand.status != "active":
         raise BusinessException(message="目标品牌不存在", code=40400)
     return brand
+
+
+# 按项目 + 品牌类型校验归属；跨项目/类型不匹配/已删/非 active 一律 40400。
+def require_brand(
+    db: Session,
+    project_id: int,
+    brand_id: int,
+    brand_type: str,
+) -> Brand:
+    ensure_project_tenant_access(db, project_id)
+    brand = brand_repo.get_by_id(db, brand_id)
+    if (
+        brand is None
+        or brand.is_deleted
+        or brand.project_id != project_id
+        or brand.brand_type != brand_type
+        or brand.status != "active"
+    ):
+        raise BusinessException(message="品牌不存在", code=40400)
+    return brand

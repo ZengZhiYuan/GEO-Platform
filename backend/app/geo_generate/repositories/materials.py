@@ -4,7 +4,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.timezone import now_store
-from app.geo_generate.models import BrandMaterial
+from app.geo_generate.models import BrandKbTask, BrandMaterial
 
 
 # 按 ID 查询未删除的素材
@@ -15,6 +15,59 @@ def get_by_id(db: Session, material_id: int) -> BrandMaterial | None:
             BrandMaterial.is_deleted.is_(False),
         )
     ).scalar_one_or_none()
+
+
+# 写操作前锁定素材行
+def get_by_id_for_update(db: Session, material_id: int) -> BrandMaterial | None:
+    return db.execute(
+        select(BrandMaterial)
+        .where(
+            BrandMaterial.id == material_id,
+            BrandMaterial.is_deleted.is_(False),
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+
+
+# 同品牌其余 ready 素材（用于删除后重建 input_hash）
+def list_ready_materials_excluding(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    exclude_id: int,
+) -> list[BrandMaterial]:
+    return list(
+        db.execute(
+            select(BrandMaterial).where(
+                BrandMaterial.project_id == project_id,
+                BrandMaterial.brand_id == brand_id,
+                BrandMaterial.status == "ready",
+                BrandMaterial.id != exclude_id,
+                BrandMaterial.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
+# 查找素材删除触发的非终态任务
+def find_material_delete_task(
+    db: Session, *, material_id: int
+) -> BrandKbTask | None:
+    return (
+        db.execute(
+            select(BrandKbTask).where(
+                BrandKbTask.trigger_type == "material_deleted",
+                BrandKbTask.trigger_id == material_id,
+                BrandKbTask.status.in_(("pending", "rebuilding", "vectorizing")),
+                BrandKbTask.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .first()
+    )
 
 
 # 分页查询品牌下的素材列表，支持按名称与状态筛选

@@ -4,9 +4,11 @@ from fastapi import APIRouter, Depends
 
 from app.core.security import require_api_auth
 
+from app.geo_generate.api.kb_tasks import router as kb_tasks_router
 from app.geo_generate.api.knowledge import router as knowledge_router
+from app.geo_generate.api.materials import router as materials_router
 
-_SUB_ROUTERS = (knowledge_router,)
+_SUB_ROUTERS = (knowledge_router, kb_tasks_router, materials_router)
 
 
 # 组装生成域子路由并挂载到指定前缀，整组依赖鉴权
