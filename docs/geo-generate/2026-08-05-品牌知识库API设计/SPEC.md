@@ -38,7 +38,7 @@
 4. 项目图片分组创建、列表和删除（不支持修改）。
 5. 项目图片统一创建、列表、详情和批量删除（不支持修改）：目标品牌与竞品图片共用同一接口，按 `brand_id` 归属。
 6. 链接创建、列表和删除。
-7. 竞品信息创建、列表、详情、编辑和删除。
+7. 竞品信息创建、列表、详情、编辑、删除与同步关注竞品。
 8. 品牌知识任务列表和详情查询。
 9. 前端直传 OSS 后，后端保存业务记录并调用 OSS 业务确认。
 10. Bearer Token 鉴权、租户隔离、统一响应、分页和业务错误。
@@ -51,7 +51,6 @@
 - 品牌知识生成器的模型调用、提示词和输出解析。
 - 向量切片、Embedding、写入、检索、删除和对账实现。
 - 竞品智能生成。
-- 同步关注竞品。
 - 链接抓取、解析和向量化。
 - 目标品牌图片向量化。
 - 知识项恢复为 `auto`。
@@ -319,6 +318,7 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 | GET | `/projects/{project_id}/competitors/{competitor_brand_id}` | 竞品详情 |
 | PUT | `/projects/{project_id}/competitors/{competitor_brand_id}` | 编辑竞品 |
 | DELETE | `/projects/{project_id}/competitors/{competitor_brand_id}` | 删除竞品知识信息 |
+| POST | `/projects/{project_id}/competitors/sync` | 同步关注竞品（从监测配置写入 KB） |
 
 竞品图片不再提供独立路由，统一使用 §6.3 图片 API（按 `brand_id` 归属，`group_id` 恒为空）。
 
@@ -851,7 +851,24 @@ URL 入库前转为字符串（AnyHttpUrl 会小写 scheme/host、去除默认�
 
 响应只表示删除已受理，不表示向量清理完成。
 
-### 11.6 竞品图片
+### 11.6 同步关注竞品
+
+`POST /projects/{project_id}/competitors/sync`
+
+无请求体。将项目监测配置中活动竞品 Brand（`brand_type=competitor`、`status=active`、未删除）同步为 `geo_competitor_kb` 记录，供竞品页列表展示与后续编辑。
+
+要点：
+
+- **显式同步**：不在 GET 竞品列表为空时自动回填。
+- **已有活动 KB**：跳过，不覆盖字段。
+- **软删 KB**：复活并复用原 `competitor_kb_id`；`aliases` / `description` / `url` **清空**（不回填监测字段）。
+- **首次新建**：写入名称对应 KB；尽量从监测侧回填别名、`description`、`official_domain`（URL 须带 `http://` 或 `https://` scheme，否则 `url=null`）。
+- **向量任务**：不创建 `geo_brand_kb_task`。
+- **响应**：`created_count`、`reactivated_count`、`skipped_count`；`items` 仅含本次新建或复活项（UI 列 + `brand_id`）。配置无竞品时三计数为 0、`items=[]`，仍 `code=0`。
+
+完整契约、字段映射与测试验收见 [`../2026-08-05-同步关注竞品/SPEC.md`](../2026-08-05-同步关注竞品/SPEC.md)。
+
+### 11.7 竞品图片
 
 竞品图片不再提供独立接口，统一使用 §9 图片 API：创建、列表、详情与批量删除均按竞品 `brand_id` 归属（§4.2.1），`group_id` 恒为空（NULL），传非空 `group_id` 返回 `422`。
 

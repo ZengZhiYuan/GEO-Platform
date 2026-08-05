@@ -20,19 +20,16 @@ from app.geo_generate.services import competitors as competitor_service
 router = APIRouter()
 
 
-def _mutation_to_detail(result) -> dict:
-    status_by_brand = {}
-    if result.task is not None:
-        status_by_brand[result.brand.id] = result.task.status
+def _mutation_to_detail(db: Session, result) -> dict:
+    # 写响应与列表/详情一致：回填该品牌最新任务状态（无任务时为 None）
+    status_by_brand = competitor_service.latest_task_statuses(
+        db, project_id=result.brand.project_id, brand_ids=[result.brand.id]
+    )
     item = CompetitorDetail(
         brand_id=result.brand.id,
         competitor_kb_id=result.competitor.id,
         brand_name=result.brand.brand_name,
-        aliases=(
-            [part for part in (result.competitor.aliases or "").split(",") if part]
-            if result.competitor.aliases
-            else []
-        ),
+        aliases=competitor_service.parse_aliases(result.competitor.aliases),
         description=result.competitor.description,
         url=result.competitor.url,
         content_hash=result.competitor.content_hash,
@@ -77,7 +74,19 @@ def create_competitor(
     result = competitor_service.create_or_reactivate_competitor(
         db, project_id=project_id, payload=payload
     )
-    return success(_mutation_to_detail(result))
+    return success(_mutation_to_detail(db, result))
+
+
+@router.post(
+    "/projects/{project_id}/competitors/sync",
+    summary="同步关注竞品",
+)
+def sync_watched_competitors(
+    project_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+) -> dict:
+    result = competitor_service.sync_watched_competitors(db, project_id=project_id)
+    return success(result.model_dump(mode="json"))
 
 
 @router.get(
@@ -111,7 +120,7 @@ def update_competitor(
         brand_id=competitor_brand_id,
         payload=payload,
     )
-    return success(_mutation_to_detail(result))
+    return success(_mutation_to_detail(db, result))
 
 
 @router.delete(

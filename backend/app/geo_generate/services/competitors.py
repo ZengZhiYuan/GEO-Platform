@@ -16,6 +16,8 @@ from app.geo_generate.schemas.competitors import (
     CompetitorCreate,
     CompetitorDetail,
     CompetitorItem,
+    CompetitorSyncItem,
+    CompetitorSyncResult,
     CompetitorUpdate,
 )
 from app.geo_generate.services.kb_tasks import find_non_terminal_task
@@ -23,11 +25,12 @@ from app.geo_generate.services.oss_confirmation import commit_after_oss_delete
 from app.geo_generate.services.scope import require_brand
 from app.geo_generate.services.task_inputs import canonical_sha256, sha256_text
 from app.geo_generate.task_types import resolve_task_type
-from app.geo_monitoring.models import Brand
+from app.geo_monitoring.models import Brand, BrandAlias
 from app.geo_monitoring.repositories import brands as brand_repo
 from app.geo_monitoring.services.tenant_access import (
     ensure_project_tenant_access,
     stamp_tenant_fields,
+    stamp_updated_by,
 )
 
 
@@ -44,14 +47,15 @@ def build_competitor_vector_content(
     brand_name: str,
     aliases: list[str] | None,
     description: str | None,
-    url: str,
+    url: str | None,
 ) -> str:
     lines = [f"竞品名称：{brand_name}"]
     if aliases:
         lines.append(f"竞品别名：{','.join(aliases)}")
     if description:
         lines.append(f"竞品描述：{description}")
-    lines.append(f"竞品URL：{url}")
+    if url:
+        lines.append(f"竞品URL：{url}")
     return "\n".join(lines)
 
 
@@ -70,6 +74,23 @@ def _parse_aliases(stored: str | None) -> list[str]:
     if not stored:
         return []
     return [part for part in stored.split(",") if part]
+
+
+# 竞品别名出参拆分：英文逗号存储 → list；空串视为 []。
+def parse_aliases(stored: str | None) -> list[str]:
+    return _parse_aliases(stored)
+
+
+# 写响应/详情统一取该品牌最新竞品向量任务状态（一次批量查询防 N+1）。
+def latest_task_statuses(
+    db: Session, *, project_id: int, brand_ids: list[int]
+) -> dict[int, str]:
+    return kb_task_repo.latest_task_status_by_brand(
+        db,
+        project_id=project_id,
+        brand_ids=brand_ids,
+        task_type="competitor_vectorize",
+    )
 
 
 def _to_item(
@@ -99,7 +120,7 @@ def _apply_content_fields(
     aliases: list[str],
     aliases_joined: str | None,
     description: str | None,
-    url: str,
+    url: str | None,
 ) -> str:
     vector_content = build_competitor_vector_content(
         brand_name=brand_name,
@@ -113,6 +134,147 @@ def _apply_content_fields(
     competitor.vector_content = vector_content
     competitor.content_hash = sha256_text(vector_content)
     return competitor.content_hash
+
+
+def _list_all_active_competitor_brands(db: Session, project_id: int) -> list[Brand]:
+    """枚举项目下全部活动竞品 Brand，按 id 升序，禁止分页截断。"""
+    return list(
+        db.execute(
+            select(Brand)
+            .where(
+                Brand.project_id == project_id,
+                Brand.is_deleted.is_(False),
+                Brand.brand_type == "competitor",
+                Brand.status == "active",
+            )
+            .order_by(Brand.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+
+def _normalize_sync_aliases(values: list[str]) -> tuple[list[str], str | None]:
+    """同步路径别名规范化：strip、去重；含逗号项丢弃，不抛 42212。"""
+    normalized: list[str] = []
+    for raw in values:
+        value = raw.strip()
+        if not value or "," in value:
+            continue
+        if value not in normalized:
+            normalized.append(value)
+    return normalized, ",".join(normalized) or None
+
+
+def _map_description_from_monitoring(description: str | None) -> str | None:
+    if description is None:
+        return None
+    value = description.strip()
+    if not value:
+        return None
+    return value[:500]
+
+
+def _map_url_from_official_domain(official_domain: str | None) -> str | None:
+    if official_domain is None:
+        return None
+    value = official_domain.strip()
+    if not value:
+        return None
+    lower = value.lower()
+    if lower.startswith("http://") or lower.startswith("https://"):
+        return value
+    return None
+
+
+def _map_from_monitoring(
+    db: Session, brand: Brand
+) -> tuple[list[str], str | None, str | None, str | None]:
+    alias_names = list(
+        db.execute(
+            select(BrandAlias.alias_name)
+            .where(
+                BrandAlias.brand_id == brand.id,
+                BrandAlias.is_deleted.is_(False),
+            )
+            .order_by(BrandAlias.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    aliases, aliases_joined = _normalize_sync_aliases(alias_names)
+    description = _map_description_from_monitoring(brand.description)
+    url = _map_url_from_official_domain(brand.official_domain)
+    return aliases, aliases_joined, description, url
+
+
+def _to_sync_item(brand: Brand, competitor: CompetitorKb) -> CompetitorSyncItem:
+    return CompetitorSyncItem(
+        brand_id=brand.id,
+        brand_name=brand.brand_name,
+        aliases=_parse_aliases(competitor.aliases),
+        description=competitor.description,
+        url=competitor.url,
+    )
+
+
+def sync_watched_competitors(db: Session, *, project_id: int) -> CompetitorSyncResult:
+    """将项目配置中的活动竞品 Brand 同步为 CompetitorKb（新建或软删复活）。"""
+    ensure_project_tenant_access(db, project_id)
+    brands = _list_all_active_competitor_brands(db, project_id)
+    created = reactivated = skipped = 0
+    items: list[CompetitorSyncItem] = []
+    for brand in brands:
+        kb = competitor_kb_repo.get_by_brand_id_including_deleted(db, brand.id)
+        if kb is not None and not kb.is_deleted:
+            skipped += 1
+            continue
+        if kb is None:
+            aliases, aliases_joined, description, url = _map_from_monitoring(db, brand)
+            kb = competitor_kb_repo.create_competitor_kb(
+                db,
+                project_id=project_id,
+                brand_id=brand.id,
+                aliases=aliases_joined,
+                description=description,
+                url=url,
+                vector_content="",
+                content_hash="0" * 64,
+            )
+            stamp_tenant_fields(kb)
+            _apply_content_fields(
+                kb,
+                brand_name=brand.brand_name,
+                aliases=aliases,
+                aliases_joined=aliases_joined,
+                description=description,
+                url=url,
+            )
+            created += 1
+            items.append(_to_sync_item(brand, kb))
+        else:
+            kb.is_deleted = False
+            kb.deleted_at = None
+            kb.project_id = project_id
+            _apply_content_fields(
+                kb,
+                brand_name=brand.brand_name,
+                aliases=[],
+                aliases_joined=None,
+                description=None,
+                url=None,
+            )
+            stamp_updated_by(kb)
+            db.add(kb)
+            reactivated += 1
+            items.append(_to_sync_item(brand, kb))
+    db.commit()
+    return CompetitorSyncResult(
+        created_count=created,
+        reactivated_count=reactivated,
+        skipped_count=skipped,
+        items=items,
+    )
 
 
 def _ensure_competitor_task(
@@ -135,7 +297,7 @@ def _ensure_competitor_task(
     )
     if existing is not None:
         return existing
-    return kb_task_repo.create_task(
+    task = kb_task_repo.create_task(
         db,
         project_id=project_id,
         brand_id=brand_id,
@@ -147,6 +309,8 @@ def _ensure_competitor_task(
         status="pending",
         retry_count=0,
     )
+    stamp_tenant_fields(task)
+    return task
 
 
 def _resurrect_or_create_competitor_brand(
@@ -322,6 +486,7 @@ def update_competitor(
         description=payload.description,
         url=url,
     )
+    stamp_updated_by(competitor)
     db.add(competitor)
     db.flush()
 
@@ -436,18 +601,22 @@ def delete_competitor_kb(
         db, project_id=project_id, brand_id=brand_id
     )
     oss_ids = [image.oss_id for image in images]
-    try:
-        oss_deleter.delete_many(oss_ids=oss_ids)
-    except Exception as exc:
-        db.rollback()
-        raise BusinessException(
-            message="OSS 对象删除失败",
-            code=50221,
-            status_code=502,
-        ) from exc
+    # 仅删除存在的 OSS 对象：无关联图片时跳过 OSS 调用（deleter 客户端仍为 TODO）
+    if oss_ids:
+        try:
+            oss_deleter.delete_many(oss_ids=oss_ids)
+        except Exception as exc:
+            db.rollback()
+            raise BusinessException(
+                message="OSS 对象删除失败",
+                code=50221,
+                status_code=502,
+            ) from exc
 
+    stamp_updated_by(competitor)
     competitor_kb_repo.soft_delete_competitor_kb(db, competitor)
     for image in images:
+        stamp_updated_by(image)
         image_repo.soft_delete_image(db, image)
 
     task = _ensure_competitor_task(

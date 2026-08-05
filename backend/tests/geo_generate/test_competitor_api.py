@@ -15,7 +15,8 @@ from app.geo_generate.services.competitors import (
     update_competitor,
 )
 from app.geo_generate.services.task_inputs import canonical_sha256
-from app.geo_monitoring.models import Brand, MonitorProject
+from app.geo_generate.repositories import competitor_kb as competitor_kb_repo
+from app.geo_monitoring.models import Brand, BrandAlias, MonitorProject
 
 
 @pytest.fixture
@@ -25,6 +26,38 @@ def project(db):
     db.commit()
     db.refresh(row)
     return row
+
+
+def _sync_url(project_id: int) -> str:
+    return f"/api/geo-generate/projects/{project_id}/competitors/sync"
+
+
+def _seed_configured_competitor_brand(
+    db,
+    *,
+    project_id: int,
+    brand_name: str = "乌镇景区",
+    description: str | None = "监测侧描述",
+    official_domain: str | None = "https://wuzhen.example.com",
+    aliases: list[str] | None = None,
+    tenant_id: int = 100,
+) -> Brand:
+    brand = Brand(
+        project_id=project_id,
+        brand_name=brand_name,
+        brand_type="competitor",
+        status="active",
+        description=description,
+        official_domain=official_domain,
+        tenant_id=tenant_id,
+    )
+    db.add(brand)
+    db.flush()
+    for alias_name in aliases or []:
+        db.add(BrandAlias(brand_id=brand.id, alias_name=alias_name))
+    db.commit()
+    db.refresh(brand)
+    return brand
 
 
 def _create_payload(**overrides) -> dict:
@@ -78,6 +111,9 @@ def test_competitor_vector_content_omits_empty_optional_fields():
     assert build_competitor_vector_content(
         brand_name="A", aliases=[], description=None, url="https://a.test"
     ) == "竞品名称：A\n竞品URL：https://a.test"
+    assert build_competitor_vector_content(
+        brand_name="A", aliases=[], description=None, url=None
+    ) == "竞品名称：A"
 
 
 def test_competitor_vector_content_joins_multiple_aliases():
@@ -438,3 +474,277 @@ def test_delete_competitor_soft_deletes_kb_images_keeps_brand(
             "is_deleted": True,
         }
     )
+
+
+def test_delete_competitor_without_images_skips_oss(client, db, project, fake_oss):
+    """无关联图片的竞品删除不调用 OSS delete_many，软删成功并建任务。"""
+    created = client.post(
+        f"/api/geo-generate/projects/{project.id}/competitors",
+        json={"brand_name": "无图竞品", "url": "https://noimg.test"},
+    ).json()["data"]
+    brand_id = created["brand_id"]
+    fake_oss.reset_mock()
+    response = client.delete(
+        f"/api/geo-generate/projects/{project.id}/competitors/{brand_id}"
+    )
+    assert response.json()["code"] == 0
+    fake_oss.delete_many.assert_not_called()
+    assert (
+        db.scalar(
+            select(func.count())
+            .select_from(CompetitorKb)
+            .where(
+                CompetitorKb.brand_id == brand_id,
+                CompetitorKb.is_deleted.is_(False),
+            )
+        )
+        == 0
+    )
+    task = db.scalars(
+        select(BrandKbTask).where(
+            BrandKbTask.brand_id == brand_id,
+            BrandKbTask.trigger_type == "competitor_deleted",
+        )
+    ).one()
+    assert task.status == "pending"
+
+
+def test_update_competitor_idempotent_returns_latest_task_status(client, db, project):
+    """内容未变的 PUT 响应回填最新任务状态（pending），不得返回 null。"""
+    created = client.post(
+        f"/api/geo-generate/projects/{project.id}/competitors",
+        json={"brand_name": "乌镇景区", "aliases": ["乌镇"], "url": "https://example.com"},
+    ).json()["data"]
+    response = client.put(
+        f"/api/geo-generate/projects/{project.id}/competitors/{created['brand_id']}",
+        json={"brand_name": "乌镇景区", "aliases": ["乌镇"], "url": "https://example.com"},
+    )
+    assert response.json()["code"] == 0
+    assert response.json()["data"]["vector_task_status"] == "pending"
+    assert response.json()["data"]["brand_id"] == created["brand_id"]
+
+
+def test_sync_watched_competitors_creates_from_project_brands(client, db, project):
+    brand = _seed_configured_competitor_brand(
+        db,
+        project_id=project.id,
+        aliases=["乌镇", "Wuzhen"],
+        description="监测侧描述",
+        official_domain="https://wuzhen.example.com",
+    )
+    response = client.post(_sync_url(project.id))
+    assert response.json()["code"] == 0
+    data = response.json()["data"]
+    assert data["created_count"] == 1
+    assert data["reactivated_count"] == 0
+    assert data["skipped_count"] == 0
+    assert len(data["items"]) == 1
+    item = data["items"][0]
+    assert item["brand_id"] == brand.id
+    assert item["brand_name"] == "乌镇景区"
+    assert item["aliases"] == ["乌镇", "Wuzhen"]
+    assert item["description"] == "监测侧描述"
+    assert item["url"] == "https://wuzhen.example.com"
+    assert (
+        db.scalar(
+            select(func.count())
+            .select_from(BrandKbTask)
+            .where(
+                BrandKbTask.brand_id == brand.id,
+                BrandKbTask.trigger_type.like("competitor_%"),
+            )
+        )
+        == 0
+    )
+
+
+def test_sync_watched_competitors_skips_active_kb(client, db, project):
+    brand = _seed_configured_competitor_brand(
+        db,
+        project_id=project.id,
+        aliases=["监测别名"],
+        description="监测描述",
+        official_domain="https://monitor.example.com",
+    )
+    kb = competitor_kb_repo.create_competitor_kb(
+        db,
+        project_id=project.id,
+        brand_id=brand.id,
+        aliases="已有别名",
+        description="已有描述",
+        url="https://existing.example.com",
+        vector_content="竞品名称：乌镇景区\n竞品别名：已有别名",
+        content_hash="d" * 64,
+    )
+    db.commit()
+    kb_id = kb.id
+    response = client.post(_sync_url(project.id))
+    assert response.json()["code"] == 0
+    data = response.json()["data"]
+    assert data["created_count"] == 0
+    assert data["reactivated_count"] == 0
+    assert data["skipped_count"] == 1
+    assert data["items"] == []
+    db.expire_all()
+    unchanged = db.get(CompetitorKb, kb_id)
+    assert unchanged is not None
+    assert unchanged.is_deleted is False
+    assert unchanged.aliases == "已有别名"
+    assert unchanged.description == "已有描述"
+    assert unchanged.url == "https://existing.example.com"
+
+
+def test_sync_watched_competitors_reactivates_soft_deleted_and_clears_fields(
+    client, db, project
+):
+    brand = _seed_configured_competitor_brand(
+        db,
+        project_id=project.id,
+        aliases=["监测别名"],
+        description="监测描述",
+        official_domain="https://monitor.example.com",
+    )
+    kb = competitor_kb_repo.create_competitor_kb(
+        db,
+        project_id=project.id,
+        brand_id=brand.id,
+        aliases="旧别名,旧别名2",
+        description="旧描述",
+        url="https://old.example.com",
+        vector_content="旧正文",
+        content_hash="e" * 64,
+    )
+    competitor_kb_repo.soft_delete_competitor_kb(db, kb)
+    db.commit()
+    kb_id = kb.id
+    response = client.post(_sync_url(project.id))
+    assert response.json()["code"] == 0
+    data = response.json()["data"]
+    assert data["created_count"] == 0
+    assert data["reactivated_count"] == 1
+    assert data["skipped_count"] == 0
+    assert len(data["items"]) == 1
+    item = data["items"][0]
+    assert item["brand_id"] == brand.id
+    assert item["brand_name"] == "乌镇景区"
+    assert item["aliases"] == []
+    assert item["description"] is None
+    assert item["url"] is None
+    db.expire_all()
+    revived = db.get(CompetitorKb, kb_id)
+    assert revived is not None
+    assert revived.id == kb_id
+    assert revived.is_deleted is False
+    assert revived.deleted_at is None
+    assert revived.aliases is None or revived.aliases == ""
+    assert revived.description is None
+    assert revived.url is None
+    assert (
+        db.scalar(
+            select(func.count())
+            .select_from(BrandKbTask)
+            .where(
+                BrandKbTask.brand_id == brand.id,
+                BrandKbTask.trigger_type.like("competitor_%"),
+            )
+        )
+        == 0
+    )
+
+
+def test_sync_watched_competitors_rejects_cross_tenant(db, auth_context, project):
+    from app.geo_generate.services.competitors import sync_watched_competitors
+
+    auth_context(tenant_id=200)
+    with pytest.raises(BusinessException) as exc:
+        sync_watched_competitors(db, project_id=project.id)
+    assert exc.value.code == 40400
+
+
+def test_sync_official_domain_without_scheme_yields_null_url(client, db, project):
+    brand = _seed_configured_competitor_brand(
+        db,
+        project_id=project.id,
+        aliases=["乌镇"],
+        description="描述",
+        official_domain="wuzhen.example.com",
+    )
+    response = client.post(_sync_url(project.id))
+    assert response.json()["code"] == 0
+    data = response.json()["data"]
+    assert data["created_count"] == 1
+    assert data["items"][0]["brand_id"] == brand.id
+    assert data["items"][0]["url"] is None
+    kb = competitor_kb_repo.get_by_brand_id(db, brand.id)
+    assert kb is not None
+    assert kb.url is None
+    assert "竞品URL" not in kb.vector_content
+
+
+def test_sync_drops_alias_containing_comma(client, db, project):
+    brand = _seed_configured_competitor_brand(
+        db,
+        project_id=project.id,
+        aliases=["乌镇", "A,B", "Wuzhen"],
+        description=None,
+        official_domain="https://wuzhen.example.com",
+    )
+    response = client.post(_sync_url(project.id))
+    assert response.json()["code"] == 0
+    data = response.json()["data"]
+    assert data["created_count"] == 1
+    assert data["items"][0]["brand_id"] == brand.id
+    assert data["items"][0]["aliases"] == ["乌镇", "Wuzhen"]
+
+
+def test_sync_empty_config_returns_zero_counts(client, project):
+    response = client.post(_sync_url(project.id))
+    assert response.json()["code"] == 0
+    data = response.json()["data"]
+    assert data["created_count"] == 0
+    assert data["reactivated_count"] == 0
+    assert data["skipped_count"] == 0
+    assert data["items"] == []
+
+
+def test_list_competitors_does_not_auto_sync_when_empty(client, db, project):
+    _seed_configured_competitor_brand(
+        db,
+        project_id=project.id,
+        aliases=["乌镇"],
+        description="监测侧描述",
+        official_domain="https://wuzhen.example.com",
+    )
+    response = client.get(f"/api/geo-generate/projects/{project.id}/competitors")
+    assert response.json()["code"] == 0
+    assert response.json()["data"]["total"] == 0
+    assert response.json()["data"]["items"] == []
+    assert (
+        db.scalar(
+            select(func.count())
+            .select_from(CompetitorKb)
+            .where(CompetitorKb.project_id == project.id)
+        )
+        == 0
+    )
+
+
+def test_update_competitor_stamps_updated_by(db, project, auth_context, client):
+    """鉴权开启时编辑竞品刷新 updated_by（创建走匿名上下文，created_by 留空）。"""
+    created = client.post(
+        f"/api/geo-generate/projects/{project.id}/competitors",
+        json={"brand_name": "乌镇景区", "aliases": ["乌镇"], "url": "https://example.com"},
+    ).json()["data"]
+    auth_context(tenant_id=100, actor_id=1001)
+    response = client.put(
+        f"/api/geo-generate/projects/{project.id}/competitors/{created['brand_id']}",
+        json={
+            "brand_name": "乌镇景区",
+            "aliases": ["乌镇"],
+            "description": "新描述",
+            "url": "https://example.com",
+        },
+    )
+    assert response.json()["code"] == 0
+    kb = db.get(CompetitorKb, created["competitor_kb_id"])
+    assert kb.updated_by == 1001

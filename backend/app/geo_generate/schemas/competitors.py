@@ -56,3 +56,18 @@ class CompetitorDeleted(BaseModel):
     brand_id: int
     competitor_kb_id: int
     deleted: bool
+
+
+class CompetitorSyncItem(BaseModel):
+    brand_id: int
+    brand_name: str
+    aliases: list[str]
+    description: str | None
+    url: str | None
+
+
+class CompetitorSyncResult(BaseModel):
+    created_count: int
+    reactivated_count: int
+    skipped_count: int
+    items: list[CompetitorSyncItem]
