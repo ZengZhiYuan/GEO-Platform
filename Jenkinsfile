@@ -274,7 +274,7 @@ from sqlalchemy import create_engine, text
 
 engine = create_engine(os.environ["DATABASE_URL"])
 checks = [
-    ("采集 QueryTask", "SELECT COUNT(*) FROM geo_query_task WHERE status = 'running'"),
+    ("采集 Observation", "SELECT COUNT(*) FROM geo_observation WHERE status = 'running'"),
     ("采集 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE collection_status = 'running' and is_deleted = false"),
     ("分析 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE analysis_status = 'running' and is_deleted = false"),
     ("报告 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE report_status = 'running' and is_deleted = false"),

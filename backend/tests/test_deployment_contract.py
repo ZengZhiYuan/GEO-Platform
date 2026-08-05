@@ -40,7 +40,7 @@ def assert_background_restarts_are_required(jenkinsfile: str, deploy_stage: str)
 
 def assert_running_task_guard_queries_active_work(deploy_stage: str) -> None:
     for snippet in (
-        "geo_query_task WHERE status = 'running'",
+        "geo_observation WHERE status = 'running'",
         "geo_monitor_run WHERE collection_status = 'running'",
         "geo_monitor_run WHERE analysis_status = 'running'",
         "geo_monitor_run WHERE report_status = 'running'",
