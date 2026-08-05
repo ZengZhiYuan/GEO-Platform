@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import BusinessException
 from app.geo_generate.models import BrandKbTask
 from app.geo_generate.repositories import kb_tasks as kb_task_repo
 from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
@@ -29,6 +30,16 @@ def list_tasks(
         page=page,
         page_size=page_size,
     )
+
+
+def get_task(db: Session, *, project_id: int, task_id: int) -> BrandKbTask:
+    ensure_project_tenant_access(db, project_id)
+    task = kb_task_repo.get_by_project_and_id(
+        db, project_id=project_id, task_id=task_id
+    )
+    if task is None:
+        raise BusinessException(message="任务不存在", code=40400)
+    return task
 
 
 def find_non_terminal_task(

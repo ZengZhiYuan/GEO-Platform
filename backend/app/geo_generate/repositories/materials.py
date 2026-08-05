@@ -17,6 +17,30 @@ def get_by_id(db: Session, material_id: int) -> BrandMaterial | None:
     ).scalar_one_or_none()
 
 
+# 批量按 ID 查询当前项目目标品牌下未删除素材（单次 SQL）
+def list_by_ids_for_brand(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    material_ids: list[int],
+) -> list[BrandMaterial]:
+    if not material_ids:
+        return []
+    return list(
+        db.execute(
+            select(BrandMaterial).where(
+                BrandMaterial.project_id == project_id,
+                BrandMaterial.brand_id == brand_id,
+                BrandMaterial.id.in_(material_ids),
+                BrandMaterial.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
 # 写操作前锁定素材行
 def get_by_id_for_update(db: Session, material_id: int) -> BrandMaterial | None:
     return db.execute(

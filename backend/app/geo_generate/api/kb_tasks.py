@@ -6,9 +6,9 @@ from fastapi import APIRouter, Depends, Path, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.response import paginate
+from app.core.response import paginate, success
 from app.geo_generate.schemas.common import KbTaskStatus, KbTaskType
-from app.geo_generate.schemas.tasks import KbTaskListItem
+from app.geo_generate.schemas.tasks import KbTaskDetail, KbTaskListItem
 from app.geo_generate.services import kb_tasks as kb_task_service
 
 router = APIRouter()
@@ -35,3 +35,16 @@ def list_kb_tasks(
     )
     items = [KbTaskListItem.model_validate(row).model_dump(mode="json") for row in rows]
     return paginate(items, total=total, page=page, page_size=page_size)
+
+
+@router.get(
+    "/projects/{project_id}/kb-tasks/{task_id}",
+    summary="查询统一处理任务详情",
+)
+def get_kb_task(
+    project_id: int = Path(..., ge=1),
+    task_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+) -> dict:
+    row = kb_task_service.get_task(db, project_id=project_id, task_id=task_id)
+    return success(KbTaskDetail.model_validate(row).model_dump(mode="json"))

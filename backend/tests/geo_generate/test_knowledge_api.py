@@ -1,29 +1,33 @@
-"""品牌知识整份 Markdown 读写 API 测试。"""
+"""品牌知识整份 Markdown 读写与 AI 归纳受理 API 测试。"""
 
+import pytest
 from sqlalchemy import func, select
 
-from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
-from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask
+from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE, KnowledgeTemplateLeaf
+from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask, BrandMaterial
+from app.geo_generate.services.knowledge_md import render_knowledge_markdown
+
+_FULL_CONTENT_BY_KEY = {
+    "brand.basic_info.introduction": "杭州宋城位于杭州西湖之南。",
+    "brand.basic_info.founded_at": "1999年",
+    "brand.basic_info.headquarters": "浙江省杭州市",
+    "brand.basic_info.official_website": "https://www.songcn.com",
+    "brand.positioning.slogan": "给我一天，还你千年",
+    "brand.positioning.target_audience": "游客与研学团体",
+    "brand.positioning.differentiation": "大型实景演艺与主题公园结合",
+    "brand.product.core_products": "《宋城千古情》",
+    "brand.product.product_highlights": "沉浸式演出体验",
+    "brand.service.service_scope": "演艺与旅游服务",
+    "brand.service.service_promise": "品质服务与安全保障",
+    "brand.strength.honors": "国家5A级旅游景区",
+    "brand.strength.milestones": "全国多地连锁发展",
+}
 
 
 def _full_md() -> str:
-    """按当前模板构造一份含全部知识项标题的整份 md。"""
-    return (
-        "# 基本信息\n\n"
-        "## 品牌介绍\n\n"
-        "杭州宋城位于杭州西湖之南。\n\n"
-        "## 成立时间\n\n"
-        "1999年\n\n"
-        "# 品牌定位\n\n"
-        "## 目标受众\n\n"
-        "游客与研学团体\n\n"
-        "# 产品\n\n"
-        "## 核心产品\n\n"
-        "《宋城千古情》\n\n"
-        "# 服务\n\n"
-        "## 服务范围\n\n"
-        "演艺与旅游服务"
-    )
+    """按当前模板构造一份含全部知识项标题与正文的整份 md。"""
+    assert set(_FULL_CONTENT_BY_KEY) == {leaf.kb_key for leaf in KNOWLEDGE_TEMPLATE}
+    return render_knowledge_markdown(KNOWLEDGE_TEMPLATE, _FULL_CONTENT_BY_KEY)
 
 
 def test_get_knowledge_items_initializes_template_once(client, db, project_id, target_brand_id):
@@ -34,6 +38,7 @@ def test_get_knowledge_items_initializes_template_once(client, db, project_id, t
     assert first["data"] == second["data"]
     count = db.scalar(select(func.count()).select_from(BrandKbItem))
     assert count == len(KNOWLEDGE_TEMPLATE)
+    assert count == 13
 
 
 def test_get_knowledge_items_returns_full_markdown(client, project_id, target_brand_id):
@@ -45,6 +50,7 @@ def test_get_knowledge_items_returns_full_markdown(client, project_id, target_br
     md = body["data"]
     assert isinstance(md, str)
     assert "# 基本信息" in md
+    assert "# 企业实力" in md
     for leaf in KNOWLEDGE_TEMPLATE:
         assert f"## {leaf.title}" in md
 
@@ -84,21 +90,24 @@ def test_put_knowledge_items_is_idempotent(client, db, project_id, target_brand_
 def test_put_missing_block_keeps_existing_content(client, db, project_id, target_brand_id):
     path = f"/api/geo-generate/projects/{project_id}/brand-kb/knowledge-items"
     client.put(path, json={"content": _full_md()})
-    # 提交缺「成立时间」块的 md
-    partial = (
-        "# 基本信息\n\n"
-        "## 品牌介绍\n\n"
-        "新的品牌介绍\n\n"
-        "# 品牌定位\n\n"
-        "## 目标受众\n\n"
-        "游客与研学团体\n\n"
-        "# 产品\n\n"
-        "## 核心产品\n\n"
-        "《宋城千古情》\n\n"
-        "# 服务\n\n"
-        "## 服务范围\n\n"
-        "演艺与旅游服务"
+    # 提交缺「成立时间」块的 md（其余模板项仍在）
+    content = dict(_FULL_CONTENT_BY_KEY)
+    del content["brand.basic_info.founded_at"]
+    # 故意用手工 md，跳过 founded_at 标题
+    partial_leaves = [
+        leaf for leaf in KNOWLEDGE_TEMPLATE if leaf.kb_key != "brand.basic_info.founded_at"
+    ]
+    partial_template = tuple(
+        KnowledgeTemplateLeaf(
+            kb_key=leaf.kb_key,
+            title=leaf.title,
+            group_key=leaf.group_key,
+            group_title=leaf.group_title,
+            sort_order=leaf.sort_order,
+        )
+        for leaf in partial_leaves
     )
+    partial = render_knowledge_markdown(partial_template, content)
     response = client.put(path, json={"content": partial}).json()
     assert response["code"] == 0
     assert any(w["reason"] == "missing_block" for w in response["data"]["warnings"])
@@ -113,21 +122,9 @@ def test_put_empty_content_clears_item(client, db, project_id, target_brand_id):
     path = f"/api/geo-generate/projects/{project_id}/brand-kb/knowledge-items"
     client.put(path, json={"content": _full_md()})
     # 品牌介绍正文置空，其余不变
-    cleared = (
-        "# 基本信息\n\n"
-        "## 品牌介绍\n\n"
-        "## 成立时间\n\n"
-        "1999年\n\n"
-        "# 品牌定位\n\n"
-        "## 目标受众\n\n"
-        "游客与研学团体\n\n"
-        "# 产品\n\n"
-        "## 核心产品\n\n"
-        "《宋城千古情》\n\n"
-        "# 服务\n\n"
-        "## 服务范围\n\n"
-        "演艺与旅游服务"
-    )
+    content = dict(_FULL_CONTENT_BY_KEY)
+    content["brand.basic_info.introduction"] = ""
+    cleared = render_knowledge_markdown(KNOWLEDGE_TEMPLATE, content)
     response = client.put(path, json={"content": cleared}).json()
     assert response["code"] == 0
     intro = db.scalar(
@@ -178,3 +175,91 @@ def test_put_creates_pending_task_without_ai_revision(client, db, project_id, ta
         .where(BrandKbRevision.origin_type == "ai")
     )
     assert ai_count == 0
+
+
+@pytest.fixture
+def ai_ready_material(db, target_brand):
+    row = BrandMaterial(
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        name="ai-ready.pdf",
+        material_type="pdf",
+        file_size_bytes=10,
+        oss_id="OSS-AI-READY",
+        status="ready",
+        content_hash="f" * 64,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+@pytest.fixture
+def ai_pending_material(db, target_brand):
+    row = BrandMaterial(
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        name="ai-pending.pdf",
+        material_type="pdf",
+        file_size_bytes=10,
+        oss_id="OSS-AI-PENDING",
+        status="pending",
+        content_hash="1" * 64,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def test_ai_summary_accepts_pending_task_without_knowledge_revision(
+    client, db, ai_ready_material
+):
+    path = (
+        f"/api/geo-generate/projects/{ai_ready_material.project_id}/brand-kb/ai-summaries"
+    )
+    body = client.post(path, json={"material_ids": [ai_ready_material.id]}).json()
+    assert body["code"] == 0
+    task_id = body["data"]["task_id"]
+    assert db.scalar(select(func.count()).select_from(BrandKbRevision)) == 0
+    assert db.get(BrandKbTask, task_id).status == "pending"
+
+
+def test_ai_summary_rejects_duplicate_material_ids(client, ai_ready_material):
+    path = (
+        f"/api/geo-generate/projects/{ai_ready_material.project_id}/brand-kb/ai-summaries"
+    )
+    body = client.post(
+        path,
+        json={"material_ids": [ai_ready_material.id, ai_ready_material.id]},
+    ).json()
+    assert body["code"] == 42211
+
+
+def test_ai_summary_rejects_missing_material(client, ai_ready_material):
+    path = (
+        f"/api/geo-generate/projects/{ai_ready_material.project_id}/brand-kb/ai-summaries"
+    )
+    body = client.post(path, json={"material_ids": [ai_ready_material.id, 999999]}).json()
+    assert body["code"] == 40400
+
+
+def test_ai_summary_rejects_non_ready_material(client, ai_pending_material):
+    path = (
+        f"/api/geo-generate/projects/{ai_pending_material.project_id}"
+        "/brand-kb/ai-summaries"
+    )
+    response = client.post(
+        path, json={"material_ids": [ai_pending_material.id]}
+    )
+    assert response.status_code == 409
+    assert response.json()["code"] == 40941
+
+
+def test_ai_summary_requires_at_least_one_material_id(client, ai_ready_material):
+    path = (
+        f"/api/geo-generate/projects/{ai_ready_material.project_id}/brand-kb/ai-summaries"
+    )
+    body = client.post(path, json={"material_ids": []}).json()
+    assert body["code"] == 422

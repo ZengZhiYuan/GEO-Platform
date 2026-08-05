@@ -27,11 +27,14 @@ from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask
 from app.geo_generate.repositories import kb_items as kb_item_repo
 from app.geo_generate.repositories import kb_revisions as kb_revision_repo
 from app.geo_generate.repositories import kb_tasks as kb_task_repo
+from app.geo_generate.repositories import materials as material_repo
+from app.geo_generate.services.kb_tasks import find_non_terminal_task
 from app.geo_generate.services.knowledge_md import (
     parse_knowledge_markdown,
     render_knowledge_markdown,
 )
 from app.geo_generate.services.scope import require_target_brand
+from app.geo_generate.services.task_inputs import material_input_hash
 from app.geo_generate.task_types import resolve_task_type
 
 
@@ -219,3 +222,53 @@ def save_knowledge_markdown(
         "task_ids": task_ids,
         "warnings": warnings,
     }
+
+
+# 受理 AI 归纳：严格校验勾选 ready 素材，创建/复用 pending 任务，不调用 AI、不写知识版本。
+def create_ai_summary_task(
+    db: Session, *, project_id: int, material_ids: list[int]
+) -> BrandKbTask:
+    brand = require_target_brand(db, project_id)
+    if len(set(material_ids)) != len(material_ids):
+        raise BusinessException(message="素材 ID 不得重复", code=42211)
+
+    rows = material_repo.list_by_ids_for_brand(
+        db,
+        project_id=project_id,
+        brand_id=brand.id,
+        material_ids=material_ids,
+    )
+    if len(rows) != len(material_ids):
+        raise BusinessException(message="素材不存在或不属于当前品牌", code=40400)
+    if any(row.status != "ready" for row in rows):
+        raise BusinessException(
+            message="只有待使用素材可以执行 AI 归纳",
+            code=40941,
+            status_code=409,
+        )
+
+    source_material_ids, input_hash = material_input_hash(rows)
+    trigger_type = "ai_summarize"
+    task_type = resolve_task_type(trigger_type)
+    existing = find_non_terminal_task(
+        db,
+        project_id=project_id,
+        brand_id=brand.id,
+        task_type=task_type,
+        trigger_type=trigger_type,
+        input_hash=input_hash,
+    )
+    if existing is not None:
+        return existing
+    return kb_task_repo.create_task(
+        db,
+        project_id=project_id,
+        brand_id=brand.id,
+        task_type=task_type,
+        trigger_type=trigger_type,
+        trigger_id=None,
+        source_material_ids=source_material_ids,
+        input_hash=input_hash,
+        status="pending",
+        retry_count=0,
+    )

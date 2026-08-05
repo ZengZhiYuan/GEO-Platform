@@ -16,6 +16,19 @@ def get_by_id(db: Session, task_id: int) -> BrandKbTask | None:
     ).scalar_one_or_none()
 
 
+# 按项目 + ID 查询未删除任务（详情作用域）
+def get_by_project_and_id(
+    db: Session, *, project_id: int, task_id: int
+) -> BrandKbTask | None:
+    return db.execute(
+        select(BrandKbTask).where(
+            BrandKbTask.project_id == project_id,
+            BrandKbTask.id == task_id,
+            BrandKbTask.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+
+
 # 分页查询项目下的任务列表；brand_id 为空时不按品牌过滤
 def list_tasks(
     db: Session,

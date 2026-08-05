@@ -1,10 +1,10 @@
-"""统一处理任务列表/详情出站 Schema。"""
+"""统一处理任务列表/详情与 AI 归纳受理 Schema。"""
 
 from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.geo_generate.schemas.common import KbTaskStatus, KbTaskType
 
@@ -26,3 +26,21 @@ class KbTaskListItem(BaseModel):
     completed_at: datetime | None
     created_at: datetime
     updated_at: datetime
+
+
+class KbTaskDetail(KbTaskListItem):
+    """详情出站：在列表投影上增加输入快照字段（SPEC §12.2）。"""
+
+    source_material_ids: list[int]
+    input_hash: str
+
+
+class AiSummaryCreate(BaseModel):
+    material_ids: list[int] = Field(min_length=1)
+
+
+class AiSummaryAccepted(BaseModel):
+    task_id: int
+    status: KbTaskStatus
+    source_material_ids: list[int]
+    accepted: bool
