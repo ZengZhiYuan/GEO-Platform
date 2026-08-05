@@ -61,9 +61,8 @@ def create_task(db: Session, **fields) -> BrandKbTask:
     return row
 
 
-# 查找同品牌同类进行中的任务；依赖执行态部分唯一索引（设计书 §6.4.10）保证
-# 正常情况下最多一条，用 first() 而非 scalar_one 以容忍异常数据，避免抛出
-# MultipleResultsFound。
+# 查找同品牌同类进行中的任务。第一版无执行态唯一约束，可能多条；
+# 用 first() 返回其中一条，避免 MultipleResultsFound。
 def find_running_task(
     db: Session, project_id: int, brand_id: int, task_type: str
 ) -> BrandKbTask | None:

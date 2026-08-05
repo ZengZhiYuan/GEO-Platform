@@ -1,0 +1,20 @@
+"""生成域作用域校验：项目租户与目标品牌寻址。"""
+
+from __future__ import annotations
+
+from sqlalchemy.orm import Session
+
+from app.core.exceptions import BusinessException
+from app.geo_monitoring.models import Brand
+from app.geo_monitoring.repositories import brands as brand_repo
+from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
+
+
+# 解析项目下的目标品牌：跨租户与不存在统一表现为 40400。
+def require_target_brand(db: Session, project_id: int) -> Brand:
+    ensure_project_tenant_access(db, project_id)
+    brand_id = brand_repo.find_target_brand_id(db, project_id)
+    brand = brand_repo.get_by_id(db, brand_id) if brand_id is not None else None
+    if brand is None or brand.is_deleted or brand.status != "active":
+        raise BusinessException(message="目标品牌不存在", code=40400)
+    return brand

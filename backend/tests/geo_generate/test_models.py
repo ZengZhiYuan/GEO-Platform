@@ -56,18 +56,14 @@ def test_hash_columns_use_varchar_64_not_char():
         assert str(column.type) == "VARCHAR(64)", (table_name, column_name)
 
 
-# 三个部分唯一索引均须同时提供 postgresql_where 与 sqlite_where，
+# 部分唯一索引均须同时提供 postgresql_where 与 sqlite_where，
 # 保证 SQLite 测试环境与 PostgreSQL 生产环境的部分唯一约束语义一致。
+# 第一版不做任务执行态互斥，故不包含 uq_geo_brand_kb_task_running。
 PARTIAL_UNIQUE_INDEXES = {
     "geo_brand_kb_revision": (
         "uq_geo_brand_kb_revision_task_item_ready",
         "status = 'ready' AND is_deleted = false",
         "status = 'ready' AND is_deleted = 0",
-    ),
-    "geo_brand_kb_task": (
-        "uq_geo_brand_kb_task_running",
-        "status IN ('rebuilding', 'vectorizing') AND is_deleted = false",
-        "status IN ('rebuilding', 'vectorizing') AND is_deleted = 0",
     ),
     "geo_kb_image_group": (
         "uq_geo_kb_image_group_project_name",
@@ -75,6 +71,27 @@ PARTIAL_UNIQUE_INDEXES = {
         "is_deleted = 0",
     ),
 }
+
+
+def test_brand_kb_task_has_no_running_unique_index():
+    table = Base.metadata.tables["geo_brand_kb_task"]
+    index_names = {index.name for index in table.indexes}
+    assert "uq_geo_brand_kb_task_running" not in index_names
+
+
+def test_brand_kb_task_type_check_uses_work_kinds():
+    table = Base.metadata.tables["geo_brand_kb_task"]
+    checks = {c.name: str(c.sqltext) for c in table.constraints if hasattr(c, "sqltext")}
+    sql = checks["ck_geo_brand_kb_task_task_type"]
+    for value in (
+        "material_vectorize",
+        "kb_rebuild",
+        "kb_manual",
+        "competitor_vectorize",
+    ):
+        assert value in sql
+    assert "target_kb" not in sql
+    assert "competitor_kb" not in sql
 
 
 def test_partial_unique_indexes_have_both_dialect_where_clauses():

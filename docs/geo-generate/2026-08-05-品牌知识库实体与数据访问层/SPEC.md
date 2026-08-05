@@ -110,6 +110,8 @@ geo_monitoring ↛ geo_generate（禁止）
 
 字段、CHECK、唯一约束、部分唯一索引、默认值必须与数据库设计说明书第 6 章一致。实现时以设计书为唯一字段真源，本 SPEC 不重复抄录全部列定义。
 
+`BrandKbTask.task_type` 的任务种类枚举及其与 `trigger_type` 的确定性映射，以[品牌知识库任务类型重定义](../2026-08-05-品牌知识库任务类型重定义/SPEC.md)主题为准；本历史主题不再单独定义或示例化旧的品牌侧任务类型。
+
 ## 5. 仓储接口约定
 
 风格对齐 `app.geo_monitoring.repositories.brands`：
@@ -144,7 +146,7 @@ geo_monitoring ↛ geo_generate（禁止）
 - `get_by_id`
 - `list_tasks(db, *, project_id, brand_id, task_type=None, status=None, page, page_size)`
 - `create_task`
-- `find_running_task(db, project_id, brand_id, task_type)`（`status in ('rebuilding','vectorizing')`；依赖执行态部分唯一索引保证同品牌同类最多一条，实现时用 `.first()` 容忍异常数据，避免 `MultipleResultsFound`）
+- `find_running_task(db, project_id, brand_id, task_type)`（`status in ('rebuilding','vectorizing')`；第一版无执行态唯一约束，可能存在多条，实现用 `.first()` 返回其中一条，避免 `MultipleResultsFound`）
 
 **competitor_kb**
 

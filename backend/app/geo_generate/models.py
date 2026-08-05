@@ -139,17 +139,18 @@ class BrandKbRevision(BaseModel):
     prompt_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 
-# 统一处理任务：目标品牌知识重构、目标品牌向量化、竞品向量化。
+# 统一处理任务：素材向量化、品牌知识重构、人工版本归属与竞品向量化。
 class BrandKbTask(BaseModel):
     __tablename__ = "geo_brand_kb_task"
     __table_args__ = (
         CheckConstraint(
-            "task_type IN ('target_kb','competitor_kb')",
+            "task_type IN ('material_vectorize','kb_rebuild','kb_manual','competitor_vectorize')",
             name="ck_geo_brand_kb_task_task_type",
         ),
         CheckConstraint(
-            "trigger_type IN ('ai_summarize','material_deleted','manual_edited',"
-            "'competitor_created','competitor_updated','competitor_deleted')",
+            "trigger_type IN ('material_parsed','ai_summarize','material_deleted',"
+            "'manual_edited','competitor_created','competitor_updated',"
+            "'competitor_deleted')",
             name="ck_geo_brand_kb_task_trigger_type",
         ),
         CheckConstraint(
@@ -172,19 +173,6 @@ class BrandKbTask(BaseModel):
         ),
         Index("ix_geo_brand_kb_task_trigger", "trigger_type", "trigger_id"),
         Index("ix_geo_brand_kb_task_created", "created_at"),
-        Index(
-            "uq_geo_brand_kb_task_running",
-            "project_id",
-            "brand_id",
-            "task_type",
-            unique=True,
-            postgresql_where=text(
-                "status IN ('rebuilding', 'vectorizing') AND is_deleted = false"
-            ),
-            sqlite_where=text(
-                "status IN ('rebuilding', 'vectorizing') AND is_deleted = 0"
-            ),
-        ),
     )
 
     project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)

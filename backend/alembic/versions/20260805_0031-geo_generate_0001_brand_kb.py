@@ -263,13 +263,14 @@ def upgrade() -> None:
     op.create_check_constraint(
         "ck_geo_brand_kb_task_task_type",
         "geo_brand_kb_task",
-        "task_type IN ('target_kb','competitor_kb')",
+        "task_type IN ('material_vectorize','kb_rebuild','kb_manual','competitor_vectorize')",
     )
     op.create_check_constraint(
         "ck_geo_brand_kb_task_trigger_type",
         "geo_brand_kb_task",
-        "trigger_type IN ('ai_summarize','material_deleted','manual_edited',"
-        "'competitor_created','competitor_updated','competitor_deleted')",
+        "trigger_type IN ('material_parsed','ai_summarize','material_deleted',"
+        "'manual_edited','competitor_created','competitor_updated',"
+        "'competitor_deleted')",
     )
     op.create_check_constraint(
         "ck_geo_brand_kb_task_status",
@@ -303,18 +304,6 @@ def upgrade() -> None:
         "geo_brand_kb_task",
         ["created_at"],
         unique=False,
-    )
-    op.create_index(
-        "uq_geo_brand_kb_task_running",
-        "geo_brand_kb_task",
-        ["project_id", "brand_id", "task_type"],
-        unique=True,
-        postgresql_where=sa.text(
-            "status IN ('rebuilding', 'vectorizing') AND is_deleted = false"
-        ),
-        sqlite_where=sa.text(
-            "status IN ('rebuilding', 'vectorizing') AND is_deleted = 0"
-        ),
     )
 
     # geo_brand_kb_item

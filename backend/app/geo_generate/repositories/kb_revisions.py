@@ -16,6 +16,25 @@ def get_by_id(db: Session, revision_id: int) -> BrandKbRevision | None:
     ).scalar_one_or_none()
 
 
+# 批量按 ID 查询未删除版本，返回 id -> revision 映射，避免列表 N+1
+def get_many_by_ids(
+    db: Session, revision_ids: list[int]
+) -> dict[int, BrandKbRevision]:
+    if not revision_ids:
+        return {}
+    rows = list(
+        db.execute(
+            select(BrandKbRevision).where(
+                BrandKbRevision.id.in_(revision_ids),
+                BrandKbRevision.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {row.id: row for row in rows}
+
+
 # 按知识项列出历史版本，按创建时间升序
 def list_by_item(db: Session, kb_item_id: int) -> list[BrandKbRevision]:
     return list(

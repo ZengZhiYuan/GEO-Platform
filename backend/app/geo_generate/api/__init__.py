@@ -1,0 +1,20 @@
+"""GEO 生成与分析 API 路由聚合。"""
+
+from fastapi import APIRouter, Depends
+
+from app.core.security import require_api_auth
+
+from app.geo_generate.api.knowledge import router as knowledge_router
+
+_SUB_ROUTERS = (knowledge_router,)
+
+
+# 组装生成域子路由并挂载到指定前缀，整组依赖鉴权
+def build_router(*, prefix: str, tags: list[str]) -> APIRouter:
+    router = APIRouter(prefix=prefix, tags=tags)
+    for sub_router in _SUB_ROUTERS:
+        router.include_router(sub_router, dependencies=[Depends(require_api_auth)])
+    return router
+
+
+router = build_router(prefix="/geo-generate", tags=["GEO 生成与分析"])

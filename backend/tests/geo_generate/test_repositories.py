@@ -219,7 +219,7 @@ def test_kb_revision_create_and_list_by_item(db):
         db,
         project_id=project.id,
         brand_id=brand.id,
-        task_type="target_kb",
+        task_type="kb_rebuild",
         trigger_type="ai_summarize",
         input_hash="a" * 64,
     )
@@ -250,8 +250,8 @@ def test_kb_task_create_get_list_and_find_running(db):
         db,
         project_id=project.id,
         brand_id=brand.id,
-        task_type="target_kb",
-        trigger_type="manual_edited",
+        task_type="kb_rebuild",
+        trigger_type="ai_summarize",
         input_hash="b" * 64,
         status="rebuilding",
     )
@@ -275,7 +275,7 @@ def test_kb_task_create_get_list_and_find_running(db):
         db,
         project_id=project.id,
         brand_id=brand.id,
-        task_type="target_kb",
+        task_type="kb_rebuild",
         status="rebuilding",
         page=1,
         page_size=10,
@@ -284,13 +284,13 @@ def test_kb_task_create_get_list_and_find_running(db):
     assert filtered_items[0].id == task.id
 
     running = kb_task_repo.find_running_task(
-        db, project.id, brand.id, "target_kb"
+        db, project.id, brand.id, "kb_rebuild"
     )
     assert running is not None
     assert running.id == task.id
 
     not_running = kb_task_repo.find_running_task(
-        db, project.id, brand.id, "competitor_kb"
+        db, project.id, brand.id, "competitor_vectorize"
     )
     assert not_running is None
 

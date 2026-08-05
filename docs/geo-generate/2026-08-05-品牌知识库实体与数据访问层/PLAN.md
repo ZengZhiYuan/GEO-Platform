@@ -18,6 +18,7 @@
 - API / service / worker 本计划不做
 - 依赖方向：`geo_generate → geo_monitoring` 允许；反向禁止
 - 后续 API 前缀约定：`/api/geo-generate`
+- `BrandKbTask.task_type` 的任务种类枚举与 `trigger_type` 映射，以[品牌知识库任务类型重定义](../2026-08-05-品牌知识库任务类型重定义/SPEC.md)主题为准；不得再使用旧的品牌侧任务类型示例
 
 ## File Structure
 
@@ -260,7 +261,7 @@ class BrandMaterial(BaseModel):
 - `BrandKbTask.source_material_ids: Mapped[list] = mapped_column(JSON_VALUE, ...)`
 - `BrandKbItem`：`UNIQUE(project_id, brand_id, kb_key)`；`update_mode` / `status` CHECK
 - `BrandKbRevision`：部分唯一 `(task_id, kb_item_id) WHERE status='ready' AND is_deleted=false`（sqlite 用 `is_deleted=0`）
-- `BrandKbTask`：执行态部分唯一 `(project_id, brand_id, task_type) WHERE status IN ('rebuilding','vectorizing') AND is_deleted=false`
+- `BrandKbTask`：第一版不做执行态部分唯一索引（互斥暂缓）
 - `CompetitorKb`：`UNIQUE(brand_id)`；`description` `String(500)`
 - `KbImageGroup`：部分唯一 `(project_id, name) WHERE is_deleted=false`
 - `KbImage` / `KbLink`：无 FK；索引名与设计书一致
@@ -545,7 +546,7 @@ def soft_delete_material(db: Session, material: BrandMaterial) -> BrandMaterial:
 def find_running_task(
     db: Session, project_id: int, brand_id: int, task_type: str
 ) -> BrandKbTask | None:
-    # 依赖执行态部分唯一索引（设计书 §6.4.10）；用 first() 避免异常数据下抛 MultipleResultsFound
+    # 第一版无执行态唯一约束；用 first() 在多条时返回其中一条
     return db.execute(
         select(BrandKbTask).where(
             BrandKbTask.project_id == project_id,

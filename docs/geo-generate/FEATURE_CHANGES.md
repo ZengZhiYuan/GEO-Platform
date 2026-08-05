@@ -1,5 +1,210 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-05 品牌知识 API：知识项改为整份 Markdown 读写
+
+### 变更摘要
+
+品牌知识人工编辑契约由「逐项 JSON + 乐观锁」改为「整份 Markdown 整体读写」：
+
+- **GET `/projects/{project_id}/brand-kb/knowledge-items`**：首次访问幂等初始化固定模板后，`data` 直接返回整份 Markdown（`# 分组标题` + `## 知识项标题` + 当前正文，按模板分组与 `sort_order` 渲染，空知识项只渲染标题占位），不再返回逐项结构化 JSON。
+- **PUT `/projects/{project_id}/brand-kb/knowledge-items`（无 `item_id`）**：入参为整份 md，后端按行解析回各知识项（标题精确匹配模板 `title`）后逐项保存，单请求单事务、一次 commit。放弃逐项乐观锁（`40940` 不再用于知识接口），改为内容哈希幂等 + 后写覆盖：相同 md 重复提交零副作用。
+- **容错规则**：缺块（md 未含某模板项）保留原内容并记录 `warnings`；多余块（标题不匹配模板）忽略并记录 `warnings`；标题在但正文为空则清空该项（`status=empty`、`update_mode=auto`、`current_revision_id=null`，历史版本保留）；内容未变化幂等跳过。
+- **保存机制不变**：内容变化时仍原子写 `manual_edited → kb_manual` 任务（事务内临时哈希 → 建 manual ready 版本 → 覆盖最终 `input_hash` 后切指针），任务保持真实 `pending`。
+- **移除** `GET /knowledge-items/{item_id}` 详情接口（md 化后无增量信息）；错误码示例改用 `42210`（知识内容为空）。
+- 代码交付：`knowledge_template.py`、`services/scope.py`、`services/knowledge_md.py`、`services/knowledge.py`、`schemas/knowledge.py`、`api/knowledge.py`、`api/__init__.py`（`/api/geo-generate` 聚合路由），并接入 `app/api/router.py`。模板常量按需求规格 5 示例键占位落地，完整表仍待产品确认（阻塞门维持）。
+
+### 影响范围
+
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`：§2.1、§6.2 路由表、§8 品牌知识 API（整份 md 读写）、§13.1/§13.3 事务与并发、§14 错误码示例、§17.3 测试验收。
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-02-品牌知识.md`：Task 4 重写为整份 md 契约；Task 5（AI 归纳/任务详情）保留待后续实施。
+- `backend/app/geo_generate/`：新增知识模板、scope、md 渲染/解析、知识服务、knowledge API 与路由聚合；`repositories/kb_revisions.py` 新增 `get_many_by_ids`。
+- `backend/app/api/router.py`：include `/api/geo-generate`。
+- 前端展示与编辑需按整份 md 适配（另行安排）。
+
+### 验证方式
+
+- `backend/.venv/bin/python -m pytest -v backend/tests/geo_generate/test_knowledge_api.py backend/tests/geo_generate/test_knowledge_md.py`（18 用例，含幂等、缺块保留、空正文清空、多余块忽略、无伪执行断言）。
+- `backend/.venv/bin/python -m pytest -q backend/tests/geo_generate` 与 `backend/tests/test_api_contract.py backend/tests/test_security.py` 回归通过。
+- 文档局部检查（SPEC / PLAN-02 / FEATURE_CHANGES 存在、内部引用有效）。
+- `git diff --check` 通过。
+
+## 2026-08-05 品牌知识库链接 API：契约细化（错误码归位、归属校验、响应结构）
+
+### 变更摘要
+
+细化 `2026-08-05-品牌知识库API设计` 链接子计划（`PLAN-04-链接.md`）与 SPEC §10 的链接契约，消除实施歧义：
+
+- **URL 校验归请求层**：`url` 使用 Pydantic `AnyHttpUrl`，非法绝对 URL（`javascript:`、相对路径、`ftp://` 等）返回全局 `code=422`（HTTP 200），不映射 `4221x` 业务码。
+- **归属校验补全**：创建与删除前按 SPEC §4.2 解析当前项目有效目标品牌；解析不到目标品牌、或链接不属于当前项目目标品牌（含跨项目/跨租户）一律返回 `40400`，与 §14 `40400` 行（资源不属于当前品牌/项目）对齐，消除仓储 `get_by_id` 不带项目/品牌过滤的越权路径。
+- **响应结构定义**：创建返回链接详情（含 `id`、`project_id`、`brand_id`、`name`、`url`、时间字段）；列表为标准分页；删除返回 `{"link_id": 123, "deleted": true}`。URL 入库前 `str()` 归一化（AnyHttpUrl 小写 scheme/host、去默认端口）。
+- **PLAN-04 测试规范**：新增归属校验测试、名称边界测试、列表排序/分页测试；"不创建任务"测试统计范围限定当前项目；`target_brand` fixture 归属本计划模块级定义（与 PLAN-03 共用 `test_asset_api.py`，避免重复定义）。
+
+### 影响范围
+
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`：§10 链接 API（URL 校验、归属校验、响应结构）、头部更新注记。
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-04-链接.md`：Step 1–7 测试与实现说明重排。
+- 实现代码尚未落地；链接 API 属于第一版交付范围。
+
+### 验证方式
+
+- `rg` 确认 `42200` / `40930` 不再出现在链接 API 契约中（说明性「禁止复用」除外）。
+- 局部目录检查（目录命名、`SPEC.md`/`PLAN.md` 齐全、内部引用有效）。
+- `git diff --check` 通过。
+
+## 2026-08-05 品牌知识库 API：错误码与监测侧全局空间对齐
+
+### 变更摘要
+
+修订 `2026-08-05-品牌知识库API设计` 错误码，避免占用监测侧已有语义，并拆分原先笼统的校验桶：
+
+- **禁止复用**监测侧 `40930`（历史分析事实不可恢复）、`42200`（对话 `contains_brand` 不一致等）。
+- 冲突类改用 `40940`（知识版本乐观锁）、`40941`（素材状态不允许）、`40942`（分组仍有图片）；HTTP **409**。非终态任务去重仍返回已有任务，不另设冲突码。
+- 唯一性：图片分组重名 `40070`；项目内品牌重名**复用**监测侧 `40012`。
+- 服务层业务校验拆为 `42210`（知识内容为空）、`42211`（素材 ID 重复）、`42212`（竞品别名格式）、`42213`（服务层文件类型兜底）；Schema 可表达的规则（含绝对 URL、`material_type` 枚举）继续全局 `code=422`。
+- OSS 编排码 `50220` / `50020` / `50221` / `50021` 不变；错误码表补齐 HTTP 列。
+- 同步修正 `2026-08-05-品牌知识库任务类型重定义/SPEC.md`：品牌类型不匹配改为 `40400`。
+
+### 影响范围
+
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`：§4.3 失败示例、§11 竞品名称冲突、§14 错误码表。
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-01`～`PLAN-05`：示例 `BusinessException` / 断言中的业务码与 HTTP status。
+- `docs/geo-generate/2026-08-05-品牌知识库任务类型重定义/SPEC.md`：品牌类型校验错误码。
+- 实现代码尚未按新码落地时，以本 SPEC 为契约真源。
+
+### 验证方式
+
+- `rg` 确认 API 设计目录内业务抛错不再使用 `40930`–`40935` / `42200`（说明性「禁止复用」除外）。
+- 局部目录检查（目录命名、`SPEC.md`/`PLAN.md` 齐全、内部引用有效）。
+- `git diff --check` 通过。
+
+## 2026-08-05 品牌知识库图片库收敛：图片与分组不支持修改
+
+### 变更摘要
+
+按产品收敛决策，图片库范围缩窄——**图片只允许上传、删除，不支持修改；图片分组不支持修改，只允许删除和新建**。涉及目标品牌图片与竞品图片：
+
+- **图片分组**：只保留创建、列表、删除；移除「重命名 / 调整排序」（PUT）。名称唯一校验 `40070`、分组占用删除拒绝 `40942`（见同日「错误码与监测侧全局空间对齐」）。
+- **目标品牌图片**：只保留创建、列表、详情、单删、批量删除；移除「编辑图片分组和展示信息」（PUT）。
+- **竞品图片**：只保留创建、列表、详情、删除；移除「编辑竞品图片展示信息」（PUT）及其派生内容刷新 / 任务创建逻辑。
+- 图片归属与展示信息的变更统一通过「删除后重新创建」实现；删除流程（先 OSS 删除成功再软删，失败回滚 `50221`）与 OSS delete 客户端 TODO 边界不变。
+
+### 影响范围
+
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`：§2.1 范围、§6.3 图片分组与目标品牌图片路由表、§6.5 竞品路由表、§9.1 图片分组规则（移除更新请求示例）、删除 §9.5 编辑图片、§11.6 竞品图片规则（移除编辑与派生刷新）。
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-03-图片库.md`：Goal、Interfaces、Step 1（删除接口拒绝编辑字段测试）、Step 4（编辑 oss_id 拒绝 → 删除重命名拒绝）、Step 6/7（分组与图片实现移除 PUT）、`-k` 测试选择器保留 `group or target_image`。
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-05-竞品.md`：Goal、Interfaces（移除 `update_competitor_image`）、Step 7 竞品图片编辑逻辑移除。
+- 实体层与迁移无需改动：`KbImage` / `KbImageGroup` 字段与索引保持不变，仅不再提供修改接口。
+
+### 验证方式
+
+- `rg` 确认三个子计划与 SPEC 中不再残留图片 / 分组 PUT 编辑接口与 `update_competitor_image` 引用。
+- 局部目录检查（目录命名、`SPEC.md`/`PLAN.md` 齐全、内部引用有效）。
+- `git diff --check` 通过。
+
+## 2026-08-05 品牌知识库 API：移除后端文件大小限制，删除改为先 OSS 删除后提交事务
+
+### 变更摘要
+
+修订 `2026-08-05-品牌知识库API设计` 主题的 API 契约（SPEC 与子计划），两项行为变化：
+
+**素材大小不再后端限制**：第一版不对 `file_size_bytes` 做后端大小限制，由前端上传前限制；后端仅校验非负。原 txt/markdown ≤1MiB、pdf/doc/docx ≤10MiB 的规则移除。
+
+**删除必须先调用 OSS 删除，成功才算删除**：素材删除受理、目标品牌图片单删/批量删除、竞品删除、竞品图片删除，均先调用 OSS 删除接口（批量使用一次 `oss_ids` 批量调用），OSS 删除失败则数据库事务回滚并返回 `50221`（OSS 对象删除失败，数据库已回滚）；OSS 删除成功但数据库提交失败返回 `50021`（需运维对账）。素材删除受理时同步删除 OSS 对象，`deleting` / `deletion_failed` 幂等重试不重复调用 OSS 删除。
+
+**遗留一致性问题修复**：
+
+- 错误码 `40101` 更正为「租户上下文无效（鉴权开启但无租户）」，token 缺失/无效走全局 `code=401`，与既有 `require_api_auth` 行为一致。
+- 知识/竞品哈希措辞由「64位」更正为「64字符 SHA-256 hexdigest」，含人工编辑事务内临时哈希。
+
+**OSS 具体调用边界**：OSS 客户端的具体调用列为 TODO——现有 `oss_client.py` 仅具备 upload / confirm，对象删除（含批量 `oss_ids` 删除）的 HTTP 接口、参数与鉴权需 OSS 平台提供删除接口契约后由客户端补齐。本主题只实现服务层编排（何时调用、失败回滚 `50221`、提交失败 `50021`、幂等规则），不实现 OSS 平台侧调用。
+
+### 影响范围
+
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`：范围、OSS 契约（5.2–5.4，含 delete 客户端调用 TODO 边界）、素材创建与删除（7.1/7.5）、图片删除（9.4）、竞品删除与图片删除（11.5/11.6）、事务边界（13）、错误码（14）、可观测性（16）、测试验收（17）。
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-00-基础设施.md`：OSS delete 服务层编排、失败回滚测试与客户端调用 TODO。
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-01-素材库.md`、`PLAN-03-图片库.md`、`PLAN-05-竞品.md`：删除编排逻辑与测试同步。
+- 实体层与迁移无需改动（`material_parsed` 等枚举已落地，本次不新增枚举）。
+
+### 验证方式
+
+- 核对 SPEC §5.3/§5.4 分布式事务边界、§14 错误码表与各删除接口逻辑一致。
+- 核对 PLAN-00 新增 OSS 删除失败回滚测试，PLAN-01/03/05 删除步骤引用 `50221`。
+- 局部目录检查（目录命名、`SPEC.md`/`PLAN.md` 齐全、内部引用有效、禁止性语义仅否定形式出现）。
+- `git diff --check` 通过。
+
+## 2026-08-05 品牌知识库 task_type 重定义为任务种类
+
+### 变更摘要
+
+已完成 `geo_brand_kb_task.task_type` 从品牌侧别名到任务种类的代码与文档交付。旧值 `target_kb` / `competitor_kb` 已废弃，任务创建按 `trigger_type` 确定性推导新值：
+
+| `task_type` | `trigger_type` |
+| --- | --- |
+| `material_vectorize` | `material_parsed` |
+| `kb_rebuild` | `ai_summarize`、`material_deleted` |
+| `kb_manual` | `manual_edited` |
+| `competitor_vectorize` | `competitor_created`、`competitor_updated`、`competitor_deleted` |
+
+品牌侧只通过 `brand_id → geo_brand.brand_type` 表达：前三类任务要求 `target`，`competitor_vectorize` 要求 `competitor`。第一版执行态互斥仍暂缓，不恢复 `uq_geo_brand_kb_task_running`；普通查询索引保留。`geo_competitor_kb` 仍是竞品信息表名，不因任务类型重定义改名。
+
+### 影响范围
+
+- `docs/geo-generate/2026-08-05-品牌知识库任务类型重定义/SPEC.md`
+- `docs/geo-generate/2026-08-05-品牌知识库任务类型重定义/PLAN.md`
+- `docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md`
+- `docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md`
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`、`PLAN.md`、`PLAN-00-基础设施.md`、`PLAN-01-素材库.md`、`PLAN-02-品牌知识.md`、`PLAN-05-竞品.md`
+- `docs/geo-generate/2026-08-05-品牌知识库实体与数据访问层/SPEC.md`、`PLAN.md`
+- `backend/app/geo_generate/task_types.py`、`models.py`、`repositories/kb_tasks.py`
+- `backend/alembic/versions/20260805_0031-geo_generate_0001_brand_kb.py`
+- `backend/tests/geo_generate/test_task_types.py`、`test_models.py`、`test_repositories.py`
+
+### 验证方式
+
+- `backend/.venv/bin/python -m pytest -q backend/tests/geo_generate`
+- `rg -n "task_type.?=.?['\"]target_kb|task_type.?=.?['\"]competitor_kb|IN \\('target_kb'" backend/app/geo_generate backend/tests/geo_generate backend/alembic/versions`
+- 核对任务类型重定义主题的 `SPEC.md` / `PLAN.md` 存在。
+- `git diff --check`
+
+## 2026-08-05 品牌知识库向量化边界澄清：仅素材解析内容向量化，知识正文不向量化
+
+> **命名更正：** 下文示例中的 `task_type=target_kb` / `competitor_kb` 已由同日「task_type 重定义为任务种类」条目取代。当前物理枚举为 `material_vectorize` / `kb_rebuild` / `kb_manual` / `competitor_vectorize`；本条向量化边界结论仍然有效。
+
+### 变更摘要
+
+明确两个关键边界并同步修订全部品牌知识库文档与落地代码：
+
+**分片边界**：平台不执行分片、Embedding 与向量索引写入；向量化执行器只需将待向量化内容（素材解析全文、竞品 `vector_content`）通过一个向量服务 API 调用传输过去，分片由向量服务端完成。
+
+**向量化对象**：AI 归纳与人工编辑产出的品牌知识正文不再向量化，只有素材解析后的 `parsed_content` 需要向量化。建模方式为复用目标品牌任务新增 `material_parsed` 触发：
+
+- 素材解析成功后创建 `task_type=material_vectorize`、`trigger_type=material_parsed` 的素材向量化任务，路径 `pending -> vectorizing -> success/failed`。
+- AI 归纳（`ai_summarize`）与素材删除（`material_deleted`）任务只执行整套 AI 知识重构（`task_type=kb_rebuild`），路径 `pending -> rebuilding -> success/failed`，不再进入 `vectorizing`。
+- 人工编辑（`manual_edited`）任务只承担版本归属与审计（`task_type=kb_manual`），路径 `pending -> success`，不重构也不向量化。
+- 竞品向量化（`task_type=competitor_vectorize`）保持不变，路径 `pending -> vectorizing -> success/failed`。
+- 第一版暂不做任务执行态互斥（不建 `uq_geo_brand_kb_task_running`）；仍保留相同输入非终态去重与输入变化失败规则。
+
+### 影响范围
+
+- `docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md`：范围边界、总体/删除流程图、MAT/KNW/CMP 需求、任务状态机（12.3/12.4/12.6/12.7）、数据模型枚举、向量知识库（14）、异常与一致性（17）、非功能（18）、验收（19）、明确不做（20）、实施顺序（21）、交付判定（22）。
+- `docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md`：表职责（6.4.1）、触发枚举（6.4.3）、任务路径（6.4.4）、触发对象映射（6.4.5）、输入快照（6.4.6）、输入哈希（6.4.7）、重试约束（6.4.8）、触发-品牌匹配（6.4.9）、一致性规则（7.2–7.5）、向量文档 ID 与元数据（8）、应用服务保证（9.2）、设计验收清单（12）。
+- `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`：文档目标、执行器边界（2.3）、素材创建/解析重试、人工编辑与 AI 归纳响应语义、后续实现边界（18）。
+- `backend/app/geo_generate/models.py` 与 `backend/alembic/versions/20260805_0031-geo_generate_0001_brand_kb.py`：`geo_brand_kb_task.trigger_type` CHECK 约束新增 `material_parsed`（migration 仅本地功能分支、未推送，直接修改文件）。
+- 各子 PLAN（00–06）无需改动：仅断言 `status=pending`，`REBUILDING`/`VECTORIZING` 状态枚举保留。
+
+### 验证方式
+
+- `backend/.venv/bin/python -m pytest -q backend/tests/geo_generate`（实体层与仓储测试已通过）。
+- 核对需求规格、数据库设计与 API SPEC 三处任务状态机表述一致。
+- 局部目录检查（目录命名、`SPEC.md`/`PLAN.md` 齐全、`FEATURE_CHANGES.md` 已同步、内部引用有效）。
+- `git diff --check` 通过。
+
+### 后续补丁（同日）
+
+- 修正数据库设计 §6.1.3 / §6.1.4 残留旧规则：进入 `ready` 后创建 `material_parsed`；向量化不依赖勾选；知识重构仅 `ai_summarize` / `material_deleted` 输入集合。
+- 收敛需求规格 KNW-016 / §12.3 / §13.9 / §14 与删除流程措辞：按触发类型区分是否进入 `vectorizing`；平台不分片，删除按业务 ID 调用向量服务。
+- 任务执行态互斥暂缓：移除 ORM/migration 中 `uq_geo_brand_kb_task_running`，并同步需求 §12.7、库设 §6.4.10、API SPEC 任务去重说明。
+
 ## 2026-08-05 品牌知识库 API 实施计划按页面拆分
 
 ### 变更摘要
