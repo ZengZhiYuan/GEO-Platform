@@ -4,7 +4,10 @@
 与统一响应契约保持一致；参数校验错误返回 code=422，未捕获异常返回 code=500。
 """
 
+from __future__ import annotations
+
 import logging
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -32,6 +35,17 @@ class BusinessException(Exception):
         super().__init__(message)
 
 
+def _json_safe(value: Any) -> Any:
+    """将校验错误细节转为可 JSON 序列化结构（处理 bytes 等）。"""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """注册全局异常处理器。"""
 
@@ -52,7 +66,11 @@ def register_exception_handlers(app: FastAPI) -> None:
     ) -> JSONResponse:
         return JSONResponse(
             status_code=200,
-            content=fail(code=422, message="参数校验失败", data=exc.errors()),
+            content=fail(
+                code=422,
+                message="参数校验失败",
+                data=_json_safe(exc.errors()),
+            ),
         )
 
     # 将 Starlette HTTP 异常转为统一失败响应
