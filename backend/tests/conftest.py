@@ -65,6 +65,7 @@ def compile_big_integer_for_sqlite(type_, compiler, **kw):
 def session_factory():
     from app.core.database import Base
     from app.geo_monitoring import models  # noqa: F401
+    import app.geo_generate.models  # noqa: F401
     import app.geo_monitoring.reports.storage  # noqa: F401
 
     engine = create_engine(

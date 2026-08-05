@@ -1,0 +1,79 @@
+"""竞品信息仓储。"""
+
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session
+
+from app.core.timezone import now_store
+from app.geo_generate.models import CompetitorKb
+from app.geo_monitoring.models import Brand
+
+
+# 按 ID 查询未删除的竞品信息
+def get_by_id(db: Session, competitor_kb_id: int) -> CompetitorKb | None:
+    return db.execute(
+        select(CompetitorKb).where(
+            CompetitorKb.id == competitor_kb_id,
+            CompetitorKb.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+
+
+# 按品牌 ID 查询竞品信息，一条竞品品牌唯一对应一条记录
+def get_by_brand_id(db: Session, brand_id: int) -> CompetitorKb | None:
+    return db.execute(
+        select(CompetitorKb).where(
+            CompetitorKb.brand_id == brand_id,
+            CompetitorKb.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+
+
+# 分页查询项目下的竞品列表；keyword 同时匹配品牌名称（join Brand）与本表 url
+def list_competitors(
+    db: Session,
+    *,
+    project_id: int,
+    page: int,
+    page_size: int,
+    keyword: str | None = None,
+) -> tuple[list[CompetitorKb], int]:
+    conditions = [
+        CompetitorKb.project_id == project_id,
+        CompetitorKb.is_deleted.is_(False),
+        Brand.is_deleted.is_(False),
+    ]
+    stmt = select(CompetitorKb).join(Brand, Brand.id == CompetitorKb.brand_id).where(
+        *conditions
+    )
+    if keyword and (q := keyword.strip()):
+        stmt = stmt.where(or_(Brand.brand_name.ilike(f"%{q}%"), CompetitorKb.url.ilike(f"%{q}%")))
+    total = db.execute(
+        select(func.count()).select_from(stmt.order_by(None).subquery())
+    ).scalar_one()
+    items = list(
+        db.execute(
+            stmt.order_by(CompetitorKb.updated_at.desc(), CompetitorKb.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        .scalars()
+        .all()
+    )
+    return items, total
+
+
+# 创建竞品信息记录
+def create_competitor_kb(db: Session, **fields) -> CompetitorKb:
+    row = CompetitorKb(**fields)
+    db.add(row)
+    db.flush()
+    return row
+
+
+# 软删除竞品信息
+def soft_delete_competitor_kb(db: Session, competitor_kb: CompetitorKb) -> CompetitorKb:
+    competitor_kb.is_deleted = True
+    competitor_kb.deleted_at = now_store()
+    db.add(competitor_kb)
+    db.flush()
+    return competitor_kb

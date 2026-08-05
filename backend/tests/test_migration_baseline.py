@@ -84,6 +84,9 @@ CUTOVER_SUPPORT_NAME = (
 COVERING_INDEXES_NAME = (
     "20260802_0030c-geo_monitoring_0030_covering.py"
 )
+BRAND_KB_NAME = (
+    "20260805_0031-geo_generate_0001_brand_kb.py"
+)
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -116,6 +119,7 @@ EXPECTED_MIGRATIONS = [
     OBSERVATION_FACTS_NAME,
     CUTOVER_SUPPORT_NAME,
     COVERING_INDEXES_NAME,
+    BRAND_KB_NAME,
 ]
 
 
@@ -133,7 +137,7 @@ def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
 
-    assert script_directory.get_heads() == ["geo_monitoring_0030_covering"]
+    assert script_directory.get_heads() == ["geo_generate_0001"]
 
 
 def test_baseline_contains_only_monitoring_business_tables():

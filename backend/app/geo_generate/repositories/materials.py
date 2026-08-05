@@ -1,0 +1,71 @@
+"""目标品牌素材仓储。"""
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.timezone import now_store
+from app.geo_generate.models import BrandMaterial
+
+
+# 按 ID 查询未删除的素材
+def get_by_id(db: Session, material_id: int) -> BrandMaterial | None:
+    return db.execute(
+        select(BrandMaterial).where(
+            BrandMaterial.id == material_id,
+            BrandMaterial.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+
+
+# 分页查询品牌下的素材列表，支持按名称与状态筛选
+def list_materials(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    page: int,
+    page_size: int,
+    keyword: str | None = None,
+    status: str | None = None,
+) -> tuple[list[BrandMaterial], int]:
+    conditions = [
+        BrandMaterial.project_id == project_id,
+        BrandMaterial.brand_id == brand_id,
+        BrandMaterial.is_deleted.is_(False),
+    ]
+    if keyword and (q := keyword.strip()):
+        conditions.append(BrandMaterial.name.ilike(f"%{q}%"))
+    if status:
+        conditions.append(BrandMaterial.status == status)
+    total = db.execute(
+        select(func.count()).select_from(BrandMaterial).where(*conditions)
+    ).scalar_one()
+    items = list(
+        db.execute(
+            select(BrandMaterial)
+            .where(*conditions)
+            .order_by(BrandMaterial.updated_at.desc(), BrandMaterial.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        .scalars()
+        .all()
+    )
+    return items, total
+
+
+# 创建素材记录
+def create_material(db: Session, **fields) -> BrandMaterial:
+    row = BrandMaterial(**fields)
+    db.add(row)
+    db.flush()
+    return row
+
+
+# 软删除素材：仅置删除标记，不改 status（deleting/deleted 由后续 service 维护）
+def soft_delete_material(db: Session, material: BrandMaterial) -> BrandMaterial:
+    material.is_deleted = True
+    material.deleted_at = now_store()
+    db.add(material)
+    db.flush()
+    return material
