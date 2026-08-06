@@ -4,21 +4,25 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import timedelta
+from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
-from app.geo_generate.models import BrandKbTask, BrandMaterial
-from app.geo_generate.repositories import kb_tasks as kb_task_repo
+from app.geo_generate.models import BrandMaterial
 from app.geo_generate.repositories import materials as material_repo
 from app.geo_generate.schemas.materials import MaterialCreate
-from app.geo_generate.services.kb_tasks import find_non_terminal_task
+from app.geo_generate.services import knowledge as knowledge_service
+from app.geo_generate.services.knowledge_base import (
+    KnowledgeBaseClient,
+    KnowledgeBaseError,
+)
 from app.geo_generate.services.oss_confirmation import (
     commit_after_oss_confirm,
     commit_after_oss_delete,
-    confirm_oss_entity,
+    confirm_oss_entities,
     delete_oss_entity,
 )
 from app.geo_generate.services.parsers import (
@@ -27,7 +31,10 @@ from app.geo_generate.services.parsers import (
 )
 from app.geo_generate.services.scope import require_target_brand
 from app.geo_generate.services.task_inputs import material_input_hash, sha256_text
-from app.geo_generate.task_types import resolve_task_type
+from app.geo_generate.services.vectorize import (
+    clear_material_vector,
+    execute_material_vectorize,
+)
 from app.geo_monitoring.services.tenant_access import stamp_tenant_fields, stamp_updated_by
 
 def _require_scoped_material(
@@ -63,7 +70,9 @@ def create_material(
         status="pending",
     )
     stamp_tenant_fields(row)
-    confirm_oss_entity(db, row, oss_id=payload.oss_id, confirmer=confirmer)
+    confirm_oss_entities(
+        db, items=[(row, payload.oss_id)], confirmer=confirmer
+    )
     commit_after_oss_confirm(db, biz_id=row.id, oss_id=payload.oss_id)
     db.refresh(row)
     return row
@@ -142,8 +151,12 @@ def parse_material(
     file_name: str | None = None,
     parse_content: Callable[..., str] | None = None,
     allow_stale_reclaim: bool = True,
+    kb_client: KnowledgeBaseClient | None = None,
 ) -> BrandMaterial:
-    """同步解析：认领 parsing 后事务外解析，再短事务落 ready/parse_failed。"""
+    """同步解析：认领 parsing 后事务外解析，再短事务落 ready/parse_failed。
+
+    ready 成功后同一请求内同步执行 material_vectorize（需注入 kb_client）。
+    """
     parse_fn = parse_content or default_parse_material_content
 
     _, material = _require_scoped_material(
@@ -213,57 +226,81 @@ def parse_material(
     db.add(material)
     db.commit()
     db.refresh(material)
+
+    # 解析失败不向量化；向量失败不回退 parse_failed（执行器内落任务 failed）
+    if material.status == "ready" and kb_client is not None:
+        try:
+            execute_material_vectorize(
+                db,
+                project_id=project_id,
+                material_id=material.id,
+                kb_client=kb_client,
+            )
+        except BusinessException as exc:
+            # SPEC §3.5：未超时 vectorizing 冲突 → 跳过，仍返回 ready
+            if exc.code != 40943:
+                raise
+        db.refresh(material)
     return material
 
 
-def _ensure_delete_task(
+def _finalize_deleted_material(
     db: Session,
     *,
     project_id: int,
-    brand_id: int,
-    material: BrandMaterial,
-) -> BrandKbTask:
-    remaining = material_repo.list_ready_materials_excluding(
-        db,
-        project_id=project_id,
-        brand_id=brand_id,
-        exclude_id=material.id,
+    material_id: int,
+    task_id: int | None,
+    task_status: str,
+) -> dict:
+    _brand, material = _require_scoped_material(
+        db, project_id=project_id, material_id=material_id, for_update=True
     )
-    source_ids, input_hash = material_input_hash(remaining)
-    trigger_type = "material_deleted"
-    task_type = resolve_task_type(trigger_type)
-    existing = find_non_terminal_task(
-        db,
-        project_id=project_id,
-        brand_id=brand_id,
-        task_type=task_type,
-        trigger_type=trigger_type,
-        input_hash=input_hash,
-    )
-    if existing is not None:
-        return existing
-    task = kb_task_repo.create_task(
-        db,
-        project_id=project_id,
-        brand_id=brand_id,
-        task_type=task_type,
-        trigger_type=trigger_type,
-        trigger_id=material.id,
-        source_material_ids=source_ids,
-        input_hash=input_hash,
-        status="pending",
-        retry_count=0,
-    )
-    stamp_tenant_fields(task)
-    return task
+    if task_status == "success":
+        if material.status != "deleted":
+            material.status = "deleted"
+            stamp_updated_by(material)
+            material_repo.soft_delete_material(db, material)
+            db.commit()
+            db.refresh(material)
+        return {
+            "material_id": material.id,
+            "status": "deleted",
+            "task_id": task_id,
+            "accepted": True,
+        }
+
+    material.status = "deletion_failed"
+    stamp_updated_by(material)
+    db.add(material)
+    db.commit()
+    db.refresh(material)
+    return {
+        "material_id": material.id,
+        "status": "deletion_failed",
+        "task_id": task_id,
+        "accepted": True,
+    }
 
 
 def accept_material_deletion(
-    db: Session, *, project_id: int, material_id: int, oss_deleter
+    db: Session,
+    *,
+    project_id: int,
+    material_id: int,
+    oss_deleter,
+    llm: Any,
+    kb_client: KnowledgeBaseClient,
 ) -> dict:
-    brand, material = _require_scoped_material(
-        db, project_id=project_id, material_id=material_id, for_update=True
+    brand = require_target_brand(db, project_id)
+    material = material_repo.get_by_id_including_deleted(
+        db, material_id, for_update=True
     )
+    if (
+        material is None
+        or material.project_id != project_id
+        or material.brand_id != brand.id
+    ):
+        raise BusinessException(message="素材不存在", code=40400)
 
     if material.status == "deleted":
         return {
@@ -273,75 +310,62 @@ def accept_material_deletion(
             "accepted": False,
         }
 
-    if material.status == "deleting":
-        # 与首次受理相同：按剩余 ready 快照五维查重，避免复用他人 trigger_id 时重入丢 task_id
-        remaining = material_repo.list_ready_materials_excluding(
-            db,
-            project_id=project_id,
-            brand_id=brand.id,
-            exclude_id=material.id,
-        )
-        _, input_hash = material_input_hash(remaining)
-        trigger_type = "material_deleted"
-        task = find_non_terminal_task(
-            db,
-            project_id=project_id,
-            brand_id=brand.id,
-            task_type=resolve_task_type(trigger_type),
-            trigger_type=trigger_type,
-            input_hash=input_hash,
-        )
-        if task is None:
-            task = material_repo.find_material_delete_task(
-                db, material_id=material.id
-            )
-        return {
-            "material_id": material.id,
-            "status": "deleting",
-            "task_id": task.id if task is not None else None,
-            "accepted": True,
-        }
-
-    if material.status == "deletion_failed":
+    if material.status == "ready":
+        if not material.oss_id:
+            raise BusinessException(message="素材缺少 OSS 对象", code=40400)
+        delete_oss_entity(db, oss_id=material.oss_id, deleter=oss_deleter)
         material.status = "deleting"
         stamp_updated_by(material)
-        task = _ensure_delete_task(
-            db,
-            project_id=project_id,
-            brand_id=brand.id,
-            material=material,
-        )
+        commit_after_oss_delete(db, biz_id=material.id, oss_id=material.oss_id)
+    elif material.status == "deletion_failed":
+        material.status = "deleting"
+        stamp_updated_by(material)
+        db.add(material)
         db.commit()
-        return {
-            "material_id": material.id,
-            "status": "deleting",
-            "task_id": task.id,
-            "accepted": True,
-        }
-
-    if material.status != "ready":
+    elif material.status == "deleting":
+        db.commit()
+    else:
         raise BusinessException(
             message="素材当前状态不可删除",
             code=40941,
             status_code=409,
         )
 
-    if not material.oss_id:
-        raise BusinessException(message="素材缺少 OSS 对象", code=40400)
+    # deleting 已提交后再清向量（clear 内会再 commit 后 HTTP）；失败不进 kb_rebuild
+    material = material_repo.get_by_id_including_deleted(db, material_id)
+    if material is None:
+        raise BusinessException(message="素材不存在", code=40400)
+    try:
+        clear_material_vector(db, material=material, kb_client=kb_client)
+    except KnowledgeBaseError:
+        return _finalize_deleted_material(
+            db,
+            project_id=project_id,
+            material_id=material_id,
+            task_id=None,
+            task_status="failed",
+        )
 
-    delete_oss_entity(db, oss_id=material.oss_id, deleter=oss_deleter)
-    material.status = "deleting"
-    stamp_updated_by(material)
-    task = _ensure_delete_task(
+    remaining = material_repo.list_ready_materials_excluding(
         db,
         project_id=project_id,
         brand_id=brand.id,
-        material=material,
+        exclude_id=material_id,
     )
-    commit_after_oss_delete(db, biz_id=material.id, oss_id=material.oss_id)
-    return {
-        "material_id": material.id,
-        "status": "deleting",
-        "task_id": task.id,
-        "accepted": True,
-    }
+    source_ids, input_hash = material_input_hash(remaining)
+    task = knowledge_service.execute_material_deleted_rebuild(
+        db,
+        project_id=project_id,
+        brand_id=brand.id,
+        trigger_id=material_id,
+        source_material_ids=source_ids,
+        input_hash=input_hash,
+        llm=llm,
+    )
+    return _finalize_deleted_material(
+        db,
+        project_id=project_id,
+        material_id=material_id,
+        task_id=task.id,
+        task_status=task.status,
+    )

@@ -71,7 +71,9 @@ def _create_payload(**overrides) -> dict:
     return body
 
 
-def test_create_competitor_creates_brand_kb_and_pending_task(client, db, project):
+def test_create_competitor_creates_brand_kb_and_vectorize_success(
+    client, db, project, fake_kb
+):
     body = client.post(
         f"/api/geo-generate/projects/{project.id}/competitors",
         json=_create_payload(),
@@ -80,6 +82,8 @@ def test_create_competitor_creates_brand_kb_and_pending_task(client, db, project
     kb = db.get(CompetitorKb, body["competitor_kb_id"])
     assert brand.brand_type == "competitor"
     assert kb.content_hash
+    assert kb.vector_raw_id is not None
+    assert len(fake_kb.ingest_calls) == 1
     tasks = db.scalars(
         select(BrandKbTask).where(
             BrandKbTask.brand_id == brand.id,
@@ -89,9 +93,10 @@ def test_create_competitor_creates_brand_kb_and_pending_task(client, db, project
     assert len(tasks) == 1
     task = tasks[0]
     assert task.task_type == "competitor_vectorize"
-    assert task.status == "pending"
+    assert task.status == "success"
     assert task.retry_count == 0
-    assert task.completed_at is None
+    assert task.completed_at is not None
+    assert body["vector_task_status"] == "success"
 
 
 def test_competitor_vector_content():
@@ -185,7 +190,9 @@ def test_create_competitor_resurrects_soft_deleted_brand(client, db, project):
     assert second["competitor_kb_id"] == first["competitor_kb_id"]
 
 
-def test_update_competitor_creates_task_when_hash_changes(client, db, project):
+def test_update_competitor_creates_task_when_hash_changes(
+    client, db, project, fake_kb
+):
     created = client.post(
         f"/api/geo-generate/projects/{project.id}/competitors",
         json={
@@ -194,6 +201,11 @@ def test_update_competitor_creates_task_when_hash_changes(client, db, project):
             "url": "https://example.com",
         },
     ).json()["data"]
+    old_raw_id = db.get(CompetitorKb, created["competitor_kb_id"]).vector_raw_id
+    assert old_raw_id is not None
+    fake_kb.ingest_calls.clear()
+    fake_kb.delete_calls.clear()
+
     response = client.put(
         f"/api/geo-generate/projects/{project.id}/competitors/{created['brand_id']}",
         json={
@@ -212,10 +224,15 @@ def test_update_competitor_creates_task_when_hash_changes(client, db, project):
     ).all()
     assert len(task) == 1
     updated_task = task[0]
-    assert updated_task.status == "pending"
+    assert updated_task.status == "success"
     assert updated_task.retry_count == 0
-    assert updated_task.completed_at is None
+    assert updated_task.completed_at is not None
     kb = db.get(CompetitorKb, created["competitor_kb_id"])
+    assert kb.vector_raw_id is not None
+    assert kb.vector_raw_id != old_raw_id
+    assert len(fake_kb.delete_calls) == 1
+    assert fake_kb.delete_calls[0].raw_id == old_raw_id
+    assert len(fake_kb.ingest_calls) == 1
     assert updated_task.input_hash == canonical_sha256(
         {
             "competitor_kb_id": kb.id,
@@ -274,6 +291,8 @@ def test_update_competitor_renaming_conflict_returns_40012(client, project):
 
 
 def test_update_competitor_rejects_cross_tenant(db, auth_context, project, client):
+    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+
     created = client.post(
         f"/api/geo-generate/projects/{project.id}/competitors",
         json={"brand_name": "乌镇景区", "url": "https://example.com"},
@@ -288,6 +307,7 @@ def test_update_competitor_rejects_cross_tenant(db, auth_context, project, clien
                 brand_name="乌镇景区",
                 url="https://example.com",
             ),
+            kb_client=FakeKnowledgeBaseClient(),
         )
     assert exc.value.code == 40400
 
@@ -325,13 +345,13 @@ def test_list_competitors_vector_task_status_no_n_plus_one(client, db, project):
         f"/api/geo-generate/projects/{project.id}/competitors",
         json={"brand_name": "竞品B", "url": "https://b.test"},
     ).json()["data"]
-    task_a = db.scalars(
+    task_b = db.scalars(
         select(BrandKbTask).where(
-            BrandKbTask.brand_id == a["brand_id"],
+            BrandKbTask.brand_id == b["brand_id"],
             BrandKbTask.trigger_type == "competitor_created",
         )
     ).one()
-    task_a.status = "success"
+    task_b.status = "pending"
     db.commit()
 
     body = client.get(
@@ -470,13 +490,17 @@ def test_delete_competitor_oss_failure_keeps_everything(
 
 
 def test_delete_competitor_soft_deletes_kb_images_keeps_brand(
-    client, db, project, fake_oss
+    client, db, project, fake_oss, fake_kb
 ):
     created = client.post(
         f"/api/geo-generate/projects/{project.id}/competitors",
         json={"brand_name": "乌镇景区", "url": "https://example.com"},
     ).json()["data"]
     brand_id = created["brand_id"]
+    kb_before = db.get(CompetitorKb, created["competitor_kb_id"])
+    old_raw_id = kb_before.vector_raw_id
+    assert old_raw_id is not None
+    fake_kb.delete_calls.clear()
     _seed_competitor_images(
         db, project_id=project.id, brand_id=brand_id, oss_ids=["OSS-DEL-1"]
     )
@@ -507,23 +531,34 @@ def test_delete_competitor_soft_deletes_kb_images_keeps_brand(
         )
     ).one()
     assert task.task_type == "competitor_vectorize"
-    assert task.status == "pending"
+    assert task.status == "success"
     assert task.input_hash == canonical_sha256(
         {
             "competitor_kb_id": created["competitor_kb_id"],
             "is_deleted": True,
         }
     )
+    assert len(fake_kb.delete_calls) == 1
+    assert fake_kb.delete_calls[0].raw_id == old_raw_id
+    db.expire_all()
+    soft = db.get(CompetitorKb, created["competitor_kb_id"])
+    assert soft is not None
+    assert soft.is_deleted is True
+    assert soft.vector_raw_id is None
 
 
-def test_delete_competitor_without_images_skips_oss(client, db, project, fake_oss):
-    """无关联图片的竞品删除不调用 OSS delete_many，软删成功并建任务。"""
+def test_delete_competitor_without_images_skips_oss(
+    client, db, project, fake_oss, fake_kb
+):
+    """无关联图片的竞品删除不调用 OSS delete_many，软删成功并执行向量清理。"""
     created = client.post(
         f"/api/geo-generate/projects/{project.id}/competitors",
         json={"brand_name": "无图竞品", "url": "https://noimg.test"},
     ).json()["data"]
     brand_id = created["brand_id"]
+    old_raw_id = db.get(CompetitorKb, created["competitor_kb_id"]).vector_raw_id
     fake_oss.reset_mock()
+    fake_kb.delete_calls.clear()
     response = client.delete(
         f"/api/geo-generate/projects/{project.id}/competitors/{brand_id}"
     )
@@ -546,11 +581,15 @@ def test_delete_competitor_without_images_skips_oss(client, db, project, fake_os
             BrandKbTask.trigger_type == "competitor_deleted",
         )
     ).one()
-    assert task.status == "pending"
+    assert task.status == "success"
+    assert len(fake_kb.delete_calls) == 1
+    assert fake_kb.delete_calls[0].raw_id == old_raw_id
+    db.expire_all()
+    assert db.get(CompetitorKb, created["competitor_kb_id"]).vector_raw_id is None
 
 
 def test_update_competitor_idempotent_returns_latest_task_status(client, db, project):
-    """内容未变的 PUT 响应回填最新任务状态（pending），不得返回 null。"""
+    """内容未变的 PUT 响应回填最新任务状态（success），不得返回 null。"""
     created = client.post(
         f"/api/geo-generate/projects/{project.id}/competitors",
         json={"brand_name": "乌镇景区", "aliases": ["乌镇"], "url": "https://example.com"},
@@ -560,7 +599,7 @@ def test_update_competitor_idempotent_returns_latest_task_status(client, db, pro
         json={"brand_name": "乌镇景区", "aliases": ["乌镇"], "url": "https://example.com"},
     )
     assert response.json()["code"] == 0
-    assert response.json()["data"]["vector_task_status"] == "pending"
+    assert response.json()["data"]["vector_task_status"] == "success"
     assert response.json()["data"]["brand_id"] == created["brand_id"]
 
 

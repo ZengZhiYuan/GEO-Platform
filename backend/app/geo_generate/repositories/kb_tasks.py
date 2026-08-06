@@ -136,13 +136,18 @@ def find_task_by_input_hash(
     input_hash: str,
     for_update: bool = False,
 ) -> BrandKbTask | None:
-    stmt = select(BrandKbTask).where(
-        BrandKbTask.project_id == project_id,
-        BrandKbTask.brand_id == brand_id,
-        BrandKbTask.task_type == task_type,
-        BrandKbTask.trigger_type == trigger_type,
-        BrandKbTask.input_hash == input_hash,
-        BrandKbTask.is_deleted.is_(False),
+    """同五维多行时取 id 最大（最新）任务，避免无序 .first() 摸到历史终态。"""
+    stmt = (
+        select(BrandKbTask)
+        .where(
+            BrandKbTask.project_id == project_id,
+            BrandKbTask.brand_id == brand_id,
+            BrandKbTask.task_type == task_type,
+            BrandKbTask.trigger_type == trigger_type,
+            BrandKbTask.input_hash == input_hash,
+            BrandKbTask.is_deleted.is_(False),
+        )
+        .order_by(BrandKbTask.id.desc())
     )
     if for_update:
         stmt = stmt.with_for_update()

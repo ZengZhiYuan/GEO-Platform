@@ -1,8 +1,10 @@
-"""单对象 OSS confirm / delete 与确认后提交编排。"""
+"""OSS confirm_batch / delete 与确认后提交编排。"""
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
+from typing import Any
 
 from sqlalchemy.orm import Session
 
@@ -11,11 +13,19 @@ from app.core.exceptions import BusinessException
 logger = logging.getLogger(__name__)
 
 
-def confirm_oss_entity(db: Session, entity, *, oss_id: str, confirmer) -> None:
-    db.add(entity)
+def confirm_oss_entities(
+    db: Session,
+    *,
+    items: Sequence[tuple[Any, str]],
+    confirmer,
+) -> None:
+    for entity, _oss_id in items:
+        db.add(entity)
     try:
         db.flush()
-        confirmer.confirm(biz_id=str(entity.id), oss_id=oss_id)
+        confirmer.confirm_batch(
+            bindings=[(str(entity.id), oss_id) for entity, oss_id in items]
+        )
     except Exception as exc:
         db.rollback()
         raise BusinessException(

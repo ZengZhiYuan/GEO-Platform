@@ -383,6 +383,13 @@ class Settings(BaseSettings):
     GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS: int = Field(default=300, gt=0)
     GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=300, gt=0)
 
+    # 生成域知识库向量服务（素材/竞品向量化；独立于 GEO_GENERATE_LLM_*）
+    GEO_GENERATE_KB_BASE_URL: str = ""
+    GEO_GENERATE_KB_TENANT_ID: str = ""
+    GEO_GENERATE_KB_API_KEY: str = ""
+    GEO_GENERATE_KB_TIMEOUT_SECONDS: int = Field(default=60, gt=0)
+    GEO_GENERATE_VECTORIZE_STALE_SECONDS: int = Field(default=300, gt=0)
+
     # 业务 API 鉴权（O7）
     API_AUTH_ENABLED: bool = False
     API_AUTH_DEFAULT_TENANT_ID: int = 1
@@ -551,6 +558,8 @@ class Settings(BaseSettings):
         "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
+        "GEO_GENERATE_KB_TIMEOUT_SECONDS",
+        "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
@@ -698,6 +707,14 @@ class Settings(BaseSettings):
             if not self.GEO_GENERATE_LLM_MODEL.strip():
                 raise ValueError(
                     "GEO_GENERATE_LLM_MODEL is required when APP_ENV=prod"
+                )
+            if not self.GEO_GENERATE_KB_BASE_URL.strip():
+                raise ValueError(
+                    "GEO_GENERATE_KB_BASE_URL is required when APP_ENV=prod"
+                )
+            if not self.GEO_GENERATE_KB_TENANT_ID.strip():
+                raise ValueError(
+                    "GEO_GENERATE_KB_TENANT_ID is required when APP_ENV=prod"
                 )
             if self.MOLIZHISHU_ENABLED:
                 for env_name in _PRODUCTION_MOLIZHISHU_EXPLICIT_ENV_VARS:

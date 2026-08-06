@@ -134,7 +134,12 @@ def test_parse_pending_markdown_to_ready(client, db, target_brand):
     assert data["error_message"] is None
     db.refresh(row)
     assert row.status == "ready"
-    assert db.scalar(select(func.count()).select_from(BrandKbTask)) == 0
+    vec_tasks = db.scalars(
+        select(BrandKbTask).where(BrandKbTask.task_type == "material_vectorize")
+    ).all()
+    assert len(vec_tasks) == 1
+    assert vec_tasks[0].status == "success"
+    assert row.vector_raw_id is not None
 
 
 def test_parse_pending_docx_to_ready(client, db, target_brand):
@@ -173,7 +178,12 @@ def test_parse_pending_docx_to_ready(client, db, target_brand):
     assert data["error_message"] is None
     db.refresh(row)
     assert row.status == "ready"
-    assert db.scalar(select(func.count()).select_from(BrandKbTask)) == 0
+    vec_tasks = db.scalars(
+        select(BrandKbTask).where(BrandKbTask.task_type == "material_vectorize")
+    ).all()
+    assert len(vec_tasks) == 1
+    assert vec_tasks[0].status == "success"
+    assert row.vector_raw_id is not None
 
 
 def test_parse_pending_to_ready(client, db, pending_txt_material):
@@ -198,7 +208,15 @@ def test_parse_pending_to_ready(client, db, pending_txt_material):
     assert pending_txt_material.parsed_content == expected_text
     assert pending_txt_material.content_hash == expected_hash
     assert pending_txt_material.parsed_at is not None
-    assert db.scalar(select(func.count()).select_from(BrandKbTask)) == 0
+    assert pending_txt_material.vector_raw_id is not None
+    assert (
+        db.scalar(
+            select(func.count())
+            .select_from(BrandKbTask)
+            .where(BrandKbTask.task_type == "material_vectorize")
+        )
+        == 1
+    )
 
 
 def test_parse_failed_retry_via_parse(client, db, parse_failed_txt_material):
@@ -212,7 +230,15 @@ def test_parse_failed_retry_via_parse(client, db, parse_failed_txt_material):
     assert body["data"]["error_message"] is None
     db.refresh(parse_failed_txt_material)
     assert parse_failed_txt_material.status == "ready"
-    assert db.scalar(select(func.count()).select_from(BrandKbTask)) == 0
+    assert parse_failed_txt_material.vector_raw_id is not None
+    assert (
+        db.scalar(
+            select(func.count())
+            .select_from(BrandKbTask)
+            .where(BrandKbTask.task_type == "material_vectorize")
+        )
+        == 1
+    )
 
 
 def test_parse_rejects_empty_file(client, db, pending_txt_material):

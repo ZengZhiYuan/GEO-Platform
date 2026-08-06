@@ -140,6 +140,11 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
+        "GEO_GENERATE_KB_BASE_URL",
+        "GEO_GENERATE_KB_TENANT_ID",
+        "GEO_GENERATE_KB_API_KEY",
+        "GEO_GENERATE_KB_TIMEOUT_SECONDS",
+        "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
         "ANALYSIS_WORKER_PROCESSES",
@@ -273,6 +278,8 @@ def _prod_required_overrides() -> dict[str, object]:
         "GEO_GENERATE_LLM_BASE_URL": "https://geo-generate-llm.example.test/v1",
         "GEO_GENERATE_LLM_API_KEY": "geo-generate-key",
         "GEO_GENERATE_LLM_MODEL": "geo-generate-model",
+        "GEO_GENERATE_KB_BASE_URL": "https://kb.example.test",
+        "GEO_GENERATE_KB_TENANT_ID": "00000000-0000-4000-8000-000000000001",
         "API_AUTH_ENABLED": True,
         "API_AUTH_TOKEN_MAP_JSON": (
             '[{"token":"prod-token","tenant_id":1,"actor_id":1}]'
@@ -347,6 +354,8 @@ def test_prod_accepts_bearer_tokens_without_token_map_json(tmp_path, monkeypatch
         GEO_GENERATE_LLM_BASE_URL="https://geo-generate-llm.example.test/v1",
         GEO_GENERATE_LLM_API_KEY="geo-generate-key",
         GEO_GENERATE_LLM_MODEL="geo-generate-model",
+        GEO_GENERATE_KB_BASE_URL="https://kb.example.test",
+        GEO_GENERATE_KB_TENANT_ID="00000000-0000-4000-8000-000000000001",
         API_AUTH_ENABLED=True,
         API_AUTH_BEARER_TOKENS="prod-bearer-token",
         API_AUTH_TOKEN_MAP_JSON="[]",
@@ -465,6 +474,44 @@ def test_geo_generate_ai_summary_stale_must_exceed_llm_timeout(tmp_path):
             GEO_GENERATE_LLM_TIMEOUT_SECONDS=120,
             GEO_GENERATE_AI_SUMMARY_STALE_SECONDS=120,
         )
+
+
+def test_geo_generate_kb_settings_defaults():
+    settings = make_settings()
+    assert settings.GEO_GENERATE_KB_BASE_URL == ""
+    assert settings.GEO_GENERATE_KB_TENANT_ID == ""
+    assert settings.GEO_GENERATE_KB_API_KEY == ""
+    assert settings.GEO_GENERATE_KB_TIMEOUT_SECONDS == 60
+    assert settings.GEO_GENERATE_VECTORIZE_STALE_SECONDS == 300
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "GEO_GENERATE_KB_BASE_URL",
+        "GEO_GENERATE_KB_TENANT_ID",
+    ],
+)
+def test_prod_requires_geo_generate_kb_configuration(tmp_path, field_name, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    overrides = _prod_required_overrides()
+    overrides[field_name] = ""
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("GEO_GENERATE_KB_TIMEOUT_SECONDS", 0),
+        ("GEO_GENERATE_VECTORIZE_STALE_SECONDS", 0),
+    ],
+)
+def test_geo_generate_kb_positive_int_settings_reject_non_positive(
+    tmp_path, field_name, value
+):
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: value})
 
 
 def test_oss_settings_defaults_optional():
