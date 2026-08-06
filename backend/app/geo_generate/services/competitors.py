@@ -24,7 +24,7 @@ from app.geo_generate.schemas.competitors import (
     CompetitorSyncResult,
     CompetitorUpdate,
 )
-from app.geo_generate.services.kb_tasks import find_non_terminal_task
+from app.geo_generate.services.knowledge_base import KnowledgeBaseClient
 from app.geo_generate.services.llm import (
     GenerateLlm,
     GenerateLlmError,
@@ -36,8 +36,8 @@ from app.geo_generate.services.prompts import (
     build_competitor_alias_user_prompt,
 )
 from app.geo_generate.services.scope import require_brand
-from app.geo_generate.services.task_inputs import canonical_sha256, sha256_text
-from app.geo_generate.task_types import resolve_task_type
+from app.geo_generate.services.task_inputs import sha256_text
+from app.geo_generate.services.vectorize import execute_competitor_vectorize
 from app.geo_monitoring.models import Brand, BrandAlias
 from app.geo_monitoring.repositories import brands as brand_repo
 from app.geo_monitoring.services.tenant_access import (
@@ -377,42 +377,6 @@ def sync_watched_competitors(db: Session, *, project_id: int) -> CompetitorSyncR
     )
 
 
-def _ensure_competitor_task(
-    db: Session,
-    *,
-    project_id: int,
-    brand_id: int,
-    competitor: CompetitorKb,
-    trigger_type: str,
-    input_hash: str,
-) -> BrandKbTask:
-    task_type = resolve_task_type(trigger_type)
-    existing = find_non_terminal_task(
-        db,
-        project_id=project_id,
-        brand_id=brand_id,
-        task_type=task_type,
-        trigger_type=trigger_type,
-        input_hash=input_hash,
-    )
-    if existing is not None:
-        return existing
-    task = kb_task_repo.create_task(
-        db,
-        project_id=project_id,
-        brand_id=brand_id,
-        task_type=task_type,
-        trigger_type=trigger_type,
-        trigger_id=competitor.id,
-        source_material_ids=[],
-        input_hash=input_hash,
-        status="pending",
-        retry_count=0,
-    )
-    stamp_tenant_fields(task)
-    return task
-
-
 def _resurrect_or_create_competitor_brand(
     db: Session, *, project_id: int, brand_name: str
 ) -> Brand:
@@ -439,7 +403,11 @@ def _resurrect_or_create_competitor_brand(
 
 
 def create_or_reactivate_competitor(
-    db: Session, *, project_id: int, payload: CompetitorCreate
+    db: Session,
+    *,
+    project_id: int,
+    payload: CompetitorCreate,
+    kb_client: KnowledgeBaseClient,
 ) -> CompetitorMutationResult:
     ensure_project_tenant_access(db, project_id)
     aliases, aliases_joined = normalize_aliases(payload.aliases)
@@ -481,23 +449,16 @@ def create_or_reactivate_competitor(
             description=payload.description,
             url=url,
         )
-        db.flush()
-        task = _ensure_competitor_task(
+        db.commit()
+        db.refresh(brand)
+        db.refresh(competitor)
+        task = execute_competitor_vectorize(
             db,
             project_id=project_id,
             brand_id=brand.id,
-            competitor=competitor,
             trigger_type="competitor_created",
-            input_hash=canonical_sha256(
-                {
-                    "competitor_kb_id": competitor.id,
-                    "content_hash": competitor.content_hash,
-                    "is_deleted": False,
-                }
-            ),
+            kb_client=kb_client,
         )
-        db.commit()
-        db.refresh(brand)
         db.refresh(competitor)
         return CompetitorMutationResult(
             brand=brand, competitor=competitor, task=task
@@ -533,23 +494,16 @@ def create_or_reactivate_competitor(
         description=payload.description,
         url=url,
     )
-    db.flush()
-    task = _ensure_competitor_task(
+    db.commit()
+    db.refresh(brand)
+    db.refresh(competitor)
+    task = execute_competitor_vectorize(
         db,
         project_id=project_id,
         brand_id=brand.id,
-        competitor=competitor,
         trigger_type="competitor_created",
-        input_hash=canonical_sha256(
-            {
-                "competitor_kb_id": competitor.id,
-                "content_hash": competitor.content_hash,
-                "is_deleted": False,
-            }
-        ),
+        kb_client=kb_client,
     )
-    db.commit()
-    db.refresh(brand)
     db.refresh(competitor)
     return CompetitorMutationResult(brand=brand, competitor=competitor, task=task)
 
@@ -560,6 +514,7 @@ def update_competitor(
     project_id: int,
     brand_id: int,
     payload: CompetitorUpdate,
+    kb_client: KnowledgeBaseClient,
 ) -> CompetitorMutationResult:
     brand = require_brand(db, project_id, brand_id, brand_type="competitor")
     competitor = competitor_kb_repo.get_by_brand_id_for_update(db, brand_id)
@@ -588,27 +543,21 @@ def update_competitor(
     )
     stamp_updated_by(competitor)
     db.add(competitor)
-    db.flush()
-
-    task: BrandKbTask | None = None
-    if competitor.content_hash != old_hash:
-        task = _ensure_competitor_task(
-            db,
-            project_id=project_id,
-            brand_id=brand.id,
-            competitor=competitor,
-            trigger_type="competitor_updated",
-            input_hash=canonical_sha256(
-                {
-                    "competitor_kb_id": competitor.id,
-                    "content_hash": competitor.content_hash,
-                    "is_deleted": False,
-                }
-            ),
-        )
+    hash_changed = competitor.content_hash != old_hash
     db.commit()
     db.refresh(brand)
     db.refresh(competitor)
+
+    task: BrandKbTask | None = None
+    if hash_changed:
+        task = execute_competitor_vectorize(
+            db,
+            project_id=project_id,
+            brand_id=brand.id,
+            trigger_type="competitor_updated",
+            kb_client=kb_client,
+        )
+        db.refresh(competitor)
     return CompetitorMutationResult(brand=brand, competitor=competitor, task=task)
 
 
@@ -690,7 +639,12 @@ def get_competitor(
 
 
 def delete_competitor_kb(
-    db: Session, *, project_id: int, brand_id: int, oss_deleter
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    oss_deleter,
+    kb_client: KnowledgeBaseClient,
 ) -> CompetitorMutationResult:
     brand = require_brand(db, project_id, brand_id, brand_type="competitor")
     competitor = competitor_kb_repo.get_by_brand_id_for_update(db, brand_id)
@@ -724,24 +678,19 @@ def delete_competitor_kb(
         stamp_updated_by(image)
         image_repo.soft_delete_image(db, image)
 
-    task = _ensure_competitor_task(
-        db,
-        project_id=project_id,
-        brand_id=brand.id,
-        competitor=competitor,
-        trigger_type="competitor_deleted",
-        input_hash=canonical_sha256(
-            {
-                "competitor_kb_id": competitor.id,
-                "is_deleted": True,
-            }
-        ),
-    )
     commit_after_oss_delete(
         db,
         biz_id=competitor.id,
         oss_id=oss_ids[0] if oss_ids else "",
     )
+    task = execute_competitor_vectorize(
+        db,
+        project_id=project_id,
+        brand_id=brand.id,
+        trigger_type="competitor_deleted",
+        kb_client=kb_client,
+    )
+    db.refresh(competitor)
     return CompetitorMutationResult(
         brand=brand,
         competitor=competitor,

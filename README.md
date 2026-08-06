@@ -481,6 +481,8 @@ docker compose down
 | `MOLIZHISHU_*` / `COLLECTION_MOLIZHISHU_*` | 模力指数 API 开关、Token、超时、轮询、截图默认、回调与区域列表 |
 | `AIDSO_*` / `COLLECTION_AIDSO_MAX_POLLS` | **历史兼容**：仅用于续跑历史 pending Aidso 任务；新建 Run 不使用 |
 | `AGENT_LLM_*` | Agent 语义分析使用的 OpenAI-compatible 或 DashScope LLM 配置；`APP_ENV=prod` 时三项必填 |
+| `GEO_GENERATE_KB_BASE_URL` / `GEO_GENERATE_KB_TENANT_ID` / `GEO_GENERATE_KB_API_KEY` / `GEO_GENERATE_KB_TIMEOUT_SECONDS` | 生成域知识库向量服务（素材/竞品向量化）；`APP_ENV=prod` 时 `GEO_GENERATE_KB_BASE_URL` 与 `GEO_GENERATE_KB_TENANT_ID` 必填 |
+| `GEO_GENERATE_VECTORIZE_STALE_SECONDS` | `vectorizing` 超时回收阈值，默认 `300` |
 | `ID_SEGMENT_NAMESPACE` | Observation 统一事实模型 12 位 ID 环境命名空间（`10..99`）。`.env.example` 示例值非生产；上线前必须全局登记且互迁环境互不重复。号段耗尽时 readiness 报 `not_ready` 并停止新事实写入；停止写入后只能经变更评审切换到已登记、未使用且全局不冲突的新 namespace，保留旧 namespace 数据，禁止重置既有分配行 |
 
 ### 生产环境 fail-fast（`APP_ENV=prod`）
@@ -489,6 +491,7 @@ docker compose down
 
 - `DRAMATIQ_BROKER` 必须为 `redis`，不得为 `stub`。
 - `AGENT_LLM_BASE_URL`、`AGENT_LLM_API_KEY`、`AGENT_LLM_MODEL` 不能为空。
+- `GEO_GENERATE_KB_BASE_URL`、`GEO_GENERATE_KB_TENANT_ID` 不能为空（生成域知识库向量服务）。
 - `API_AUTH_ENABLED` 必须为 `true`，且必须显式配置 `API_AUTH_TOKEN_MAP_JSON` 或 `API_AUTH_BEARER_TOKENS`。
 - 启用模力指数（`MOLIZHISHU_ENABLED=true`）时，`.env` 必须显式提供 `MOLIZHISHU_ENABLED`、`MOLIZHISHU_API_TOKEN`、`MOLIZHISHU_PROVIDER_BATCH_ENABLED`，不能仅依赖代码默认值。
 - `GET /api/geo-monitoring/ready` 会返回数据库、Redis、`platform_runtime` 和可选 Nacos 诊断；`platform_runtime` 用于脱敏展示 DB 启用平台、adapter 注册、凭证数量与 `ready_for_collection` 状态，不输出 token 明文。

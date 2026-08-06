@@ -83,6 +83,7 @@ def test_put_brand_profile_updates_text_without_oss_when_logo_unchanged(
     assert brand.brand_name == "更新后名称"
     assert brand.description == "更新后介绍"
     assert brand.logo_oss_id == "OSS-LOGO-OLD"
+    fake_oss.confirm_batch.assert_not_called()
     fake_oss.confirm.assert_not_called()
     fake_oss.delete.assert_not_called()
 
@@ -98,9 +99,10 @@ def test_put_brand_profile_replaces_logo_confirms_then_deletes_old(
     assert response.json()["code"] == 0
     db.refresh(brand)
     assert brand.logo_oss_id == "OSS-LOGO-NEW"
-    fake_oss.confirm.assert_called_once_with(
-        biz_id=str(brand.id), oss_id="OSS-LOGO-NEW"
+    fake_oss.confirm_batch.assert_called_once_with(
+        bindings=[(str(brand.id), "OSS-LOGO-NEW")]
     )
+    fake_oss.confirm.assert_not_called()
     fake_oss.delete.assert_called_once_with(oss_id="OSS-LOGO-OLD")
 
 
@@ -113,13 +115,14 @@ def test_put_brand_profile_clear_logo_deletes_old(client, db, project, fake_oss)
     assert response.json()["code"] == 0
     db.refresh(brand)
     assert brand.logo_oss_id is None
+    fake_oss.confirm_batch.assert_not_called()
     fake_oss.confirm.assert_not_called()
     fake_oss.delete.assert_called_once_with(oss_id="OSS-LOGO-OLD")
 
 
 def test_put_brand_profile_confirm_failure_rolls_back(client, db, project, fake_oss):
     brand = _target_brand(db, project.id)
-    fake_oss.confirm.side_effect = RuntimeError("confirm failed")
+    fake_oss.confirm_batch.side_effect = RuntimeError("confirm failed")
     response = client.put(
         _profile_url(project.id),
         json=_put_payload(
@@ -134,6 +137,10 @@ def test_put_brand_profile_confirm_failure_rolls_back(client, db, project, fake_
     assert brand.brand_name == "目标品牌"
     assert brand.description == "初始品牌介绍"
     assert brand.logo_oss_id == "OSS-LOGO-OLD"
+    fake_oss.confirm_batch.assert_called_once_with(
+        bindings=[(str(brand.id), "OSS-LOGO-FAIL")]
+    )
+    fake_oss.confirm.assert_not_called()
     fake_oss.delete.assert_not_called()
 
 
@@ -148,11 +155,11 @@ def test_put_brand_profile_old_delete_failure_still_succeeds(
     assert response.json()["code"] == 0
     db.refresh(brand)
     assert brand.logo_oss_id == "OSS-LOGO-NEW"
-    failing_oss.confirm.assert_called_once_with(
-        biz_id=str(brand.id), oss_id="OSS-LOGO-NEW"
+    failing_oss.confirm_batch.assert_called_once_with(
+        bindings=[(str(brand.id), "OSS-LOGO-NEW")]
     )
+    failing_oss.confirm.assert_not_called()
     failing_oss.delete.assert_called_once_with(oss_id="OSS-LOGO-OLD")
-
 
 def test_put_brand_profile_duplicate_name_40012(client, db, project):
     competitor = Brand(
@@ -195,6 +202,7 @@ def test_put_brand_profile_soft_deleted_name_conflict_40012_not_50220(
     brand = _target_brand(db, project.id)
     assert brand.brand_name == "目标品牌"
     assert brand.logo_oss_id == "OSS-LOGO-OLD"
+    fake_oss.confirm_batch.assert_not_called()
     fake_oss.confirm.assert_not_called()
 
 

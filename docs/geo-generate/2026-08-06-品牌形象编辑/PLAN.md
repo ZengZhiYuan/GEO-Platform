@@ -6,7 +6,7 @@
 
 **Goal:** 交付 `GET/PUT /api/geo-generate/projects/{project_id}/brand-kb/profile`，读写目标品牌名称、介绍与 `logo_oss_id`，并完成 Logo OSS confirm / 旧对象尽力删除编排。
 
-**Architecture:** 生成域独立 Profile Schema/Service/API；通过 `require_target_brand` 寻址；写路径复用 `confirm_oss_entity` / `commit_after_oss_confirm`；旧 Logo 删除使用 best-effort（失败只打日志，不用 `delete_oss_entity` 的失败回滚路径）。无新表、无 migration。
+**Architecture:** 生成域独立 Profile Schema/Service/API；通过 `require_target_brand` 寻址；写路径复用 `confirm_oss_entities`（add → flush → `confirm_batch`，bindings 单元素）/ `commit_after_oss_confirm`；换 Logo 前先独立 `flush` 映射 `40012`；旧 Logo 删除使用 best-effort（失败只打日志，不用 `delete_oss_entity` 的失败回滚路径）。无新表、无 migration。
 
 **Tech Stack:** Python 3、FastAPI、Pydantic v2、SQLAlchemy 2.0、pytest、`backend/.venv`。
 
@@ -77,13 +77,13 @@ def test_put_brand_profile_updates_text_without_oss_when_logo_unchanged(
     # confirmer/deleter 均未被调用
 
 def test_put_brand_profile_replaces_logo_confirms_then_deletes_old(...):
-    # old → new；confirm(new) 一次；commit 后 delete(old)
+    # old → new；confirm_batch(bindings 单元素) 一次；commit 后 delete(old)；不得调 confirm
 
 def test_put_brand_profile_clear_logo_deletes_old(...):
     # logo_oss_id=null；库 null；delete(old)
 
 def test_put_brand_profile_confirm_failure_rolls_back(...):
-    # confirmer 抛错 → 50220，库未变
+    # confirm_batch 抛错 → 50220，库未变；confirm 未被调用
 
 def test_put_brand_profile_old_delete_failure_still_succeeds(...):
     # deleter 抛错 → code=0，库已是新 logo
@@ -118,7 +118,7 @@ Expected: FAIL（路由/service 不存在）
 - Consumes:
   - `require_target_brand`、`ensure_project_tenant_access`（若尚未被 require 覆盖）
   - `brand_repo.find_duplicate_name`（或等价）
-  - `confirm_oss_entity`、`commit_after_oss_confirm`
+  - `confirm_oss_entities`、`commit_after_oss_confirm`
   - `get_oss_confirmer` / `get_oss_deleter`（API Depends）
   - `stamp_updated_by`
 - Produces:
@@ -162,7 +162,12 @@ def update_brand_profile(db, *, project_id, payload, confirmer, deleter):
     stamp_updated_by(brand)
 
     if new_logo is not None and new_logo != old_logo:
-        confirm_oss_entity(db, brand, oss_id=new_logo, confirmer=confirmer)
+        try:
+            db.flush()  # 先暴露唯一约束 → 40012，避免 confirm_oss_entities 误标 50220
+        except IntegrityError:
+            db.rollback()
+            raise BusinessException(..., code=40012)
+        confirm_oss_entities(db, items=[(brand, new_logo)], confirmer=confirmer)
         commit_after_oss_confirm(db, biz_id=brand.id, oss_id=new_logo)
     else:
         db.add(brand)

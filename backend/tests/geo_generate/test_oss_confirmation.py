@@ -1,4 +1,4 @@
-"""单对象 OSS 确认 / 删除事务编排测试。"""
+"""OSS 确认 / 删除事务编排测试（生成域统一 confirm-batch）。"""
 
 from __future__ import annotations
 
@@ -12,14 +12,14 @@ from app.geo_generate.models import KbImage
 from app.geo_generate.services.oss_confirmation import (
     commit_after_oss_confirm,
     commit_after_oss_delete,
-    confirm_oss_entity,
+    confirm_oss_entities,
     delete_oss_entity,
 )
 
 
-def test_confirm_failure_rolls_back_row(db, target_brand):
+def test_confirm_batch_failure_rolls_back_row(db, target_brand):
     confirmer = Mock()
-    confirmer.confirm.side_effect = RuntimeError("confirm failed")
+    confirmer.confirm_batch.side_effect = RuntimeError("confirm failed")
     row = KbImage(
         project_id=target_brand.project_id,
         brand_id=target_brand.id,
@@ -29,11 +29,12 @@ def test_confirm_failure_rolls_back_row(db, target_brand):
     )
 
     with pytest.raises(BusinessException) as exc:
-        confirm_oss_entity(db, row, oss_id="OSS-1", confirmer=confirmer)
+        confirm_oss_entities(db, items=[(row, "OSS-1")], confirmer=confirmer)
 
     assert exc.value.code == 50220
     assert db.scalar(select(func.count()).select_from(KbImage)) == 0
-    confirmer.confirm.assert_called_once()
+    confirmer.confirm_batch.assert_called_once()
+    confirmer.confirm.assert_not_called()
 
 
 def test_confirm_success_then_commit(db, target_brand):
@@ -45,9 +46,12 @@ def test_confirm_success_then_commit(db, target_brand):
         file_name="ok.png",
         oss_id="OSS-OK",
     )
-    confirm_oss_entity(db, row, oss_id="OSS-OK", confirmer=confirmer)
+    confirm_oss_entities(db, items=[(row, "OSS-OK")], confirmer=confirmer)
     commit_after_oss_confirm(db, biz_id=row.id, oss_id="OSS-OK")
-    confirmer.confirm.assert_called_once_with(biz_id=str(row.id), oss_id="OSS-OK")
+    confirmer.confirm_batch.assert_called_once_with(
+        bindings=[(str(row.id), "OSS-OK")]
+    )
+    confirmer.confirm.assert_not_called()
     assert db.scalar(select(func.count()).select_from(KbImage)) == 1
 
 
@@ -60,11 +64,34 @@ def test_commit_after_oss_confirm_failure_code(db, target_brand):
         file_name="c.png",
         oss_id="OSS-C",
     )
-    confirm_oss_entity(db, row, oss_id="OSS-C", confirmer=confirmer)
+    confirm_oss_entities(db, items=[(row, "OSS-C")], confirmer=confirmer)
     db.commit = Mock(side_effect=RuntimeError("commit failed"))
     with pytest.raises(BusinessException) as exc:
         commit_after_oss_confirm(db, biz_id=row.id, oss_id="OSS-C")
     assert exc.value.code == 50020
+
+
+def test_confirm_oss_entities_batch_bindings(db, target_brand):
+    confirmer = Mock()
+    rows = [
+        KbImage(
+            project_id=target_brand.project_id,
+            brand_id=target_brand.id,
+            group_id=1,
+            file_name=f"{i}.png",
+            oss_id=f"OSS-{i}",
+        )
+        for i in (1, 2)
+    ]
+    confirm_oss_entities(
+        db,
+        items=[(rows[0], "OSS-1"), (rows[1], "OSS-2")],
+        confirmer=confirmer,
+    )
+    confirmer.confirm_batch.assert_called_once()
+    bindings = confirmer.confirm_batch.call_args.kwargs["bindings"]
+    assert bindings == [(str(rows[0].id), "OSS-1"), (str(rows[1].id), "OSS-2")]
+    confirmer.confirm.assert_not_called()
 
 
 def test_delete_failure_rolls_back_status_change(db, ready_material):
