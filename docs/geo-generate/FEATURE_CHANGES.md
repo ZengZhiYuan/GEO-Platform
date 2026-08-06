@@ -1,5 +1,26 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-06 素材上传与解析解耦
+
+### 变更摘要
+
+- 创建素材接口不变（OSS confirm → `pending`，不自动解析）。
+- `POST .../parse` 改为 multipart 字段 `file` 提交二进制；不再从 OSS 下载。
+- 删除 `POST .../parse-retry`；失败重试与首次解析同一接口。
+- 移除 `oss_download` 占位依赖。
+
+### 影响范围
+
+- 代码：`services/materials.py`、`api/materials.py`、`api/deps.py`；删除 `oss_download.py`
+- 测试：`test_material_parse_api.py`、`test_material_api.py`；删除 `test_oss_download.py`
+- 文档：本主题 SPEC/PLAN；执行器 SPEC；主 SPEC；API接口文档；OpenAPI；本文件
+
+### 验证方式
+
+- pytest geo_generate（含 multipart pending→ready、空文件 422、parse-retry 404）
+- 局部目录检查；`git diff --check`
+
+
 ## 2026-08-06 品牌形象编辑
 
 ### 变更摘要

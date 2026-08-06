@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Body, Depends, Path, Query
+from fastapi import APIRouter, Body, Depends, File, Path, Query, UploadFile
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.exceptions import BusinessException
 from app.core.response import paginate, success
 from app.geo_generate.api.deps import (
-    get_material_downloader,
     get_oss_confirmer,
     get_oss_deleter,
 )
@@ -84,38 +84,24 @@ def get_material(
     "/projects/{project_id}/brand-kb/materials/{material_id}/parse",
     summary="同步解析素材",
 )
-def parse_material(
+async def parse_material(
     project_id: int = Path(..., ge=1),
     material_id: int = Path(..., ge=1),
+    file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    download_bytes=Depends(get_material_downloader),
 ) -> dict:
+    content = await file.read()
+    if not content:
+        raise BusinessException(message="解析文件不能为空", code=422)
     row = material_service.parse_material(
         db,
         project_id=project_id,
         material_id=material_id,
-        download_bytes=download_bytes,
+        content=content,
+        file_name=file.filename,
     )
     return success(MaterialDetail.model_validate(row).model_dump(mode="json"))
 
-
-@router.post(
-    "/projects/{project_id}/brand-kb/materials/{material_id}/parse-retry",
-    summary="重试解析失败素材",
-)
-def retry_parse(
-    project_id: int = Path(..., ge=1),
-    material_id: int = Path(..., ge=1),
-    db: Session = Depends(get_db),
-    download_bytes=Depends(get_material_downloader),
-) -> dict:
-    row = material_service.retry_parse(
-        db,
-        project_id=project_id,
-        material_id=material_id,
-        download_bytes=download_bytes,
-    )
-    return success(MaterialDetail.model_validate(row).model_dump(mode="json"))
 
 @router.delete(
     "/projects/{project_id}/brand-kb/materials/{material_id}",

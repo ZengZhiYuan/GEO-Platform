@@ -1065,6 +1065,16 @@
             }
           }
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_parse_material_api_geo_generate_projects__project_id__brand_kb_materials__material_id__parse_post"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1074,71 +1084,6 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Parse Material Api Geo Generate Projects  Project Id  Brand Kb Materials  Material Id  Parse Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/geo-generate/projects/{project_id}/brand-kb/materials/{material_id}/parse-retry": {
-      "post": {
-        "tags": [
-          "素材库"
-        ],
-        "summary": "重试解析失败素材",
-        "operationId": "retry_parse_api_geo_generate_projects__project_id__brand_kb_materials__material_id__parse_retry_post",
-        "parameters": [
-          {
-            "name": "project_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "title": "Project Id"
-            }
-          },
-          {
-            "name": "material_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "title": "Material Id"
-            }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "nullable": true,
-              "title": "Authorization"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Retry Parse Api Geo Generate Projects  Project Id  Brand Kb Materials  Material Id  Parse Retry Post"
                 }
               }
             }
@@ -2057,6 +2002,20 @@
           "material_ids"
         ],
         "title": "AiSummaryCreate"
+      },
+      "Body_parse_material_api_geo_generate_projects__project_id__brand_kb_materials__material_id__parse_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_parse_material_api_geo_generate_projects__project_id__brand_kb_materials__material_id__parse_post"
       },
       "BrandProfileUpdate": {
         "properties": {

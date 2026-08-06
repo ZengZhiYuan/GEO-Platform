@@ -1,4 +1,4 @@
-"""素材 API：创建确认、列表投影、解析重试与删除受理。"""
+"""素材 API：创建确认、列表投影与删除受理。"""
 
 from __future__ import annotations
 
@@ -155,6 +155,7 @@ def test_create_material_confirms_oss(client, db, target_brand, fake_oss):
     assert response.json()["code"] == 0
     row = db.scalar(select(BrandMaterial))
     assert row.status == "pending"
+    assert row.parsed_content is None
     assert row.brand_id == target_brand.id
     fake_oss.confirm.assert_called_once_with(biz_id=str(row.id), oss_id="OSS-M-1")
 
@@ -337,49 +338,6 @@ def parse_failed_material(db, target_brand):
     return row
 
 
-@pytest.fixture
-def fake_download_bytes(client):
-    """parse-retry 同步终态路径：注入可返回文本字节的下载函数。"""
-    from unittest.mock import Mock
-
-    from app.geo_generate.api.deps import get_material_downloader
-    from app.main import app
-
-    downloader = Mock(return_value=b"retry content")
-    app.dependency_overrides[get_material_downloader] = lambda: downloader
-    return downloader
-
-
-def test_parse_retry_success(client, db, parse_failed_material, fake_download_bytes):
-    body = client.post(
-        f"/api/geo-generate/projects/{parse_failed_material.project_id}"
-        f"/brand-kb/materials/{parse_failed_material.id}/parse-retry"
-    ).json()
-    assert body["code"] == 0
-    assert body["data"]["status"] == "ready"
-    assert body["data"]["error_message"] is None
-    assert body["data"]["parsed_content"] == "retry content"
-    db.refresh(parse_failed_material)
-    assert parse_failed_material.status == "ready"
-    assert db.scalar(select(func.count()).select_from(BrandKbTask)) == 0
-
-
-def test_parse_retry_rejects_non_failed(client, ready_material):
-    body = client.post(
-        f"/api/geo-generate/projects/{ready_material.project_id}"
-        f"/brand-kb/materials/{ready_material.id}/parse-retry"
-    ).json()
-    assert body["code"] == 40941
-
-
-def test_parse_retry_rejects_cross_project(client, parse_failed_material, other_project):
-    body = client.post(
-        f"/api/geo-generate/projects/{other_project.id}"
-        f"/brand-kb/materials/{parse_failed_material.id}/parse-retry"
-    ).json()
-    assert body["code"] == 40400
-
-
 def test_create_material_stamps_audit_fields(db, target_brand, auth_context):
     """鉴权开启时创建素材写入 tenant_id / created_by / updated_by（SPEC §4.1）。"""
     from unittest.mock import Mock
@@ -406,14 +364,15 @@ def test_create_material_stamps_audit_fields(db, target_brand, auth_context):
     assert row.updated_by == 1001
 
 
-def test_retry_parse_stamps_updated_by(db, parse_failed_material, auth_context):
-    """解析重试是更新路径：仅刷新 updated_by，不覆盖 created_by / tenant_id。"""
+def test_parse_material_stamps_updated_by(db, parse_failed_material, auth_context):
+    """解析是更新路径：仅刷新 updated_by，不覆盖 created_by / tenant_id。"""
     from app.geo_generate.services import materials as material_service
 
     auth_context(tenant_id=100, actor_id=1001)
-    row = material_service.retry_parse(
+    row = material_service.parse_material(
         db,
         project_id=parse_failed_material.project_id,
         material_id=parse_failed_material.id,
+        content=b"hello parse content",
     )
     assert row.updated_by == 1001

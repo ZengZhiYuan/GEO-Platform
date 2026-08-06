@@ -2,10 +2,10 @@
 
 > 文档依据当前后端源码整理（`backend/app/api/router.py`、`backend/app/geo_generate/api/`、`backend/app/geo_generate/schemas/`）。  
 > 更新日期：2026-08-06  
-> 接口规模：`/api/geo-generate` 共 **29** 个接口（含素材同步解析、品牌形象、同步关注竞品）  
+> 接口规模：`/api/geo-generate` 共 **28** 个接口（含素材同步解析 multipart、品牌形象、同步关注竞品）
 > 在线 OpenAPI：`http://127.0.0.1:8000/docs`（Tag：`GEO 生成与分析`）  
 > Apifox 导入：`docs/geo-generate/apifox/geo-generate.openapi.json`（说明见同目录 `README.md`；可用 `export_openapi.py` 重导）  
-> 规格与计划：`docs/geo-generate/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；同步关注竞品见 `docs/geo-generate/2026-08-05-同步关注竞品/SPEC.md`  
+> 规格与计划：`docs/geo-generate/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；素材上传与解析解耦见 `docs/geo-generate/2026-08-06-素材上传与解析解耦/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；同步关注竞品见 `docs/geo-generate/2026-08-05-同步关注竞品/SPEC.md`  
 > 功能变更：`docs/geo-generate/FEATURE_CHANGES.md`  
 > 监测侧接口总文档：`docs/API接口文档.md`（本文件不覆盖监测域）
 
@@ -153,7 +153,7 @@
 
 | 领域 | 当前实现 |
 | --- | --- |
-| 素材解析 | `POST .../parse` 与 `parse-retry` **同步**执行到 `ready` / `parse_failed`（不建任务）；依赖 OSS 下载（AI 中台端点未就绪时落 `parse_failed`）；`pdf` / `doc` 解析器未实现 |
+| 素材解析 | `POST .../parse` **同步**执行到 `ready` / `parse_failed`（不建任务）；请求体 `multipart/form-data` 字段 `file`；失败重试与首次解析同一接口；`pdf` / `doc` 解析器未实现 |
 | AI 归纳 | `POST .../ai-summaries` **同步**执行到任务终态 `success` / `failed`，全量覆盖写 `origin_type=ai` 知识版本 |
 | 异步执行器 | 素材向量化、删除联动 `kb_rebuild`、竞品向量化等仍未接入；相关 API 仅创建真实业务记录与 `pending` 任务 |
 | OSS 上传 | 前端直传 OSS；素材单对象 `confirm`，图片一次 `confirm-batch` 整批原子 |
@@ -376,8 +376,7 @@ API 不生成 OSS 访问 URL。
 | GET | `/projects/{project_id}/brand-kb/materials` | 素材分页列表 |
 | POST | `/projects/{project_id}/brand-kb/materials` | 创建单份素材并确认 OSS |
 | GET | `/projects/{project_id}/brand-kb/materials/{material_id}` | 素材详情 |
-| POST | `/projects/{project_id}/brand-kb/materials/{material_id}/parse` | 同步解析素材 |
-| POST | `/projects/{project_id}/brand-kb/materials/{material_id}/parse-retry` | 重试解析失败素材 |
+| POST | `/projects/{project_id}/brand-kb/materials/{material_id}/parse` | 同步解析素材（multipart `file`） |
 | DELETE | `/projects/{project_id}/brand-kb/materials/{material_id}` | 受理素材删除联动 |
 
 ### 3.2 品牌知识
@@ -540,15 +539,22 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials/101"
 | **接口名称** | 同步解析素材 |
 | **请求方式** | `POST` |
 | **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/materials/{material_id}/parse` |
+| **Content-Type** | `multipart/form-data` |
 
-请求内同步完成：认领 `parsing` → 事务外下载与解析 → 短事务落 `ready` / `parse_failed`。不创建 `geo_brand_kb_task`。
+请求内同步完成：认领 `parsing` → 事务外读取 `file` 并解析 → 短事务落 `ready` / `parse_failed`。不创建 `geo_brand_kb_task`。
+
+**Body 入参：**
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `file` | file | 是 | 待解析文件字节；缺字段或空文件 → 全局 `422`，不进入 `parsing` |
 
 **允许进入：**
 
 | 当前状态 | 行为 |
 | --- | --- |
 | `pending` | 认领并解析 |
-| `parse_failed` | 认领并重新解析 |
+| `parse_failed` | 认领并重新解析（失败重试与首次解析同一接口） |
 | `parsing` 且已超时 | 回收重入（刷新 `updated_at` 后走同一链路） |
 | `parsing` 未超时 | `40941` |
 | `ready` / `deleting` / `deleted` / `deletion_failed` | `40941` |
@@ -558,7 +564,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials/101"
 解析规则摘要：
 
 - 按 `material_type` 选择解析器；当前实现 `txt` / `markdown` / `docx`；`pdf` / `doc` 未实现 → `parse_failed`。
-- 下载依赖 `oss_id`；AI 中台下载端点未就绪时 → `parse_failed`（受控 `error_message`）。
+- 弱校验：不强制与创建时 `file_size_bytes` / 文件名一致。
 - 空全文、解析异常统一 `parse_failed`；成功写入 `parsed_content` / `content_hash` / `parsed_at`。
 - 解析成功不触发 AI 归纳、不触发向量化。
 
@@ -567,32 +573,13 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials/101"
 **调用示例：**
 
 ```bash
-curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials/101/parse"
+curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials/101/parse" \
+  -F "file=@./brief.txt;type=text/plain"
 ```
 
 ---
 
-### 4.5 解析重试
-
-| 项目 | 说明 |
-| --- | --- |
-| **接口名称** | 重试解析失败素材 |
-| **请求方式** | `POST` |
-| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/materials/{material_id}/parse-retry` |
-
-仅允许 `parse_failed` 入口；复用 [4.4](#44-同步解析素材) 同一同步解析链路。不回收超时 `parsing`（回收请调 `/parse`）。非 `parse_failed` 返回 `40941`。
-
-**出参 `data`：** [MaterialDetail](#22-materialdetail素材详情)
-
-**调用示例：**
-
-```bash
-curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials/101/parse-retry"
-```
-
----
-
-### 4.6 受理素材删除
+### 4.5 受理素材删除
 
 | 项目 | 说明 |
 | --- | --- |
@@ -1419,7 +1406,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 | `40400` | 200 | 项目/品牌/业务资源不存在；跨租户同等；归属不匹配 |
 | `40012` | 200 | 项目内品牌名称重复（复用监测侧既有码） |
 | `40070` | 200 | 同项目图片分组名称重复 |
-| `40941` | 409 | 素材状态不允许该操作（如非 `ready` 不可删 / 不可 AI 归纳、非 `parse_failed` 不可重试、未超时 `parsing` 不可再解析） |
+| `40941` | 409 | 素材状态不允许该操作（如非 `ready` 不可删 / 不可 AI 归纳、`ready`/`deleting`/`deleted` 不可再解析、未超时 `parsing` 不可重入） |
 | `40942` | 409 | 图片分组仍有图片占用，禁止删除 |
 | `40943` | 409 | AI 归纳任务执行中（同 `input_hash` 未超时非终态；禁止双跑） |
 | `422` | 200 | Pydantic/结构校验失败；含非法 URL、枚举、长度、竞品图片指定分组等 |
@@ -1500,7 +1487,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 
 | 同步完成（请求内到终态） | 仍异步 / 未接入（任务可保持 pending） |
 | --- | --- |
-| 素材 `/parse`、`parse-retry` → `ready` / `parse_failed` | 素材向量化（`material_parsed`） |
+| 素材 `/parse`（multipart `file`）→ `ready` / `parse_failed` | 素材向量化（`material_parsed`） |
 | `POST /ai-summaries` → 任务 `success` / `failed` + 知识全量覆盖 | 删除联动 `kb_rebuild`、竞品向量化、向量同步 |
 
 - `/parse`、`/ai-summaries` 的成功响应表示本请求承诺的同步处理已结束（素材终态或任务终态）；不得把进行中的 `parsing` / `rebuilding` 当作完成。
