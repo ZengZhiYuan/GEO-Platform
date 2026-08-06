@@ -656,7 +656,7 @@ def test_report_comprehensive_rank_matches_competitor_api(session_factory):
         assert report_rank == competitor["boards"]["mention_rate"][0][
             "comprehensive_rank"
         ]
-        # Observation cutover: brand_metrics must be present (not empty PlatformAnalysis path)
+        # Observation cutover: brand_metrics must be present (metrics come from Observation facts)
         assert ctx["platforms"], "report platforms must come from Observation metrics"
         assert any(
             ((p.get("summary_json") or {}).get("metrics") or {}).get("brand_metrics")

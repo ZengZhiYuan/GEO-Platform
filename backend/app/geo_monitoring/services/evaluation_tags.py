@@ -26,15 +26,14 @@ from app.geo_monitoring.agents.llm import (
 )
 from app.geo_monitoring.agents.schemas import EvaluationTagsLLMOutput
 from app.geo_monitoring.analysis.metrics import compute_rate, normalize_metric_text
-from app.geo_monitoring.models import Answer, MonitorRun, Prompt
+from app.geo_monitoring.models import MonitorRun, Prompt
+from app.geo_monitoring.observation_models import Observation
 from app.geo_monitoring.schemas import (
     EvaluationTagClusterMethod,
     EvaluationTagItemOut,
     EvaluationTagsOut,
 )
 from app.geo_monitoring.services.conversations import (
-    _answer_filter_conditions,
-    _answers_base_query,
     _normalize_platform_codes,
     _resolve_run,
 )
@@ -93,7 +92,7 @@ def _match_tags(text: str) -> set[str]:
     return matched
 
 
-def _load_prompt_answers(
+def _load_observation_texts(
     db: Session,
     *,
     run_id: int | None = None,
@@ -102,18 +101,26 @@ def _load_prompt_answers(
     platform_codes: list[str] | None,
     start_at: datetime | None,
     end_at: datetime | None,
-) -> list[Answer]:
-    conditions = _answer_filter_conditions(
-        run_id=run_id,
-        run_ids=run_ids,
-        prompt_id=prompt_id,
-        platform_codes=platform_codes,
-        start_at=start_at,
-        end_at=end_at,
-    )
+) -> list[Observation]:
+    """读取 all_valid Observation（status=success 且 is_valid=True）作为聚类输入。"""
+    conditions: list = [
+        Observation.prompt_id == prompt_id,
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+    ]
+    if run_id is not None:
+        conditions.append(Observation.run_id == run_id)
+    elif run_ids is not None:
+        conditions.append(Observation.run_id.in_(run_ids or (-1,)))
+    if platform_codes:
+        conditions.append(Observation.platform_code.in_(platform_codes))
+    if start_at is not None:
+        conditions.append(Observation.collected_at >= start_at)
+    if end_at is not None:
+        conditions.append(Observation.collected_at <= end_at)
     return list(
         db.execute(
-            _answers_base_query(conditions=conditions).order_by(Answer.id)
+            select(Observation).where(*conditions).order_by(Observation.id)
         )
         .scalars()
         .all()
@@ -121,15 +128,15 @@ def _load_prompt_answers(
 
 
 def _cluster_by_rule(
-    answers: list[Answer], *, limit: int
+    observations: list[Observation], *, limit: int
 ) -> list[EvaluationTagItemOut]:
     tag_counts: dict[str, int] = {}
-    for answer in answers:
-        text = answer.normalized_text or answer.raw_text or ""
+    for observation in observations:
+        text = observation.normalized_text or observation.raw_text or ""
         for tag in _match_tags(text):
             tag_counts[tag] = tag_counts.get(tag, 0) + 1
 
-    answer_count = len(answers)
+    answer_count = len(observations)
     rows = [
         EvaluationTagItemOut(
             tag=tag,
@@ -146,16 +153,16 @@ def _cluster_by_rule(
     return rows
 
 
-def _answer_fingerprint(
-    answers: list[Answer],
+def _observation_fingerprint(
+    observations: list[Observation],
     *,
     selection_fingerprint: str | None = None,
 ) -> str:
-    if not answers:
+    if not observations:
         base = "0"
     else:
-        answer_ids = [answer.id for answer in answers]
-        base = f"{len(answer_ids)}:{min(answer_ids)}:{max(answer_ids)}"
+        observation_ids = [observation.id for observation in observations]
+        base = f"{len(observation_ids)}:{min(observation_ids)}:{max(observation_ids)}"
     if selection_fingerprint:
         return f"{base}:{selection_fingerprint}"
     return base
@@ -265,16 +272,20 @@ def _truncate_answer_text(text: str, max_chars: int) -> str:
     return text[: max_chars - 3] + "..."
 
 
-def _format_answer_snippets(answers: list[Answer], *, max_answers: int) -> str:
+def _format_observation_snippets(
+    observations: list[Observation], *, max_answers: int
+) -> str:
     per_answer_limit = 400
     lines: list[str] = []
     ordered = sorted(
-        answers,
-        key=lambda answer: (answer.collected_at, answer.id),
+        observations,
+        key=lambda observation: (observation.collected_at, observation.id),
         reverse=True,
     )
-    for index, answer in enumerate(ordered[:max_answers]):
-        text = (answer.normalized_text or answer.raw_text or "").strip()
+    for index, observation in enumerate(ordered[:max_answers]):
+        text = (
+            observation.normalized_text or observation.raw_text or ""
+        ).strip()
         if not text:
             continue
         clipped = _truncate_answer_text(text, per_answer_limit)
@@ -320,7 +331,7 @@ async def _call_llm_cluster(
     *,
     client: AgentLLMClient,
     prompt_text: str,
-    answers: list[Answer],
+    observations: list[Observation],
     limit: int,
     max_answers: int,
 ) -> AgentLLMResult | AgentLLMFailure:
@@ -328,10 +339,10 @@ async def _call_llm_cluster(
         template_key="cluster_evaluation_tags",
         variables={
             "prompt_text": prompt_text,
-            "answer_count": str(len(answers)),
+            "answer_count": str(len(observations)),
             "limit": str(limit),
-            "answer_snippets": _format_answer_snippets(
-                answers, max_answers=max_answers
+            "answer_snippets": _format_observation_snippets(
+                observations, max_answers=max_answers
             ),
         },
         output_schema=EvaluationTagsLLMOutput,
@@ -346,7 +357,7 @@ def _cluster_by_llm(
     *,
     run: MonitorRun,
     prompt: Prompt,
-    answers: list[Answer],
+    observations: list[Observation],
     limit: int,
     platform_codes: list[str] | None,
     start_at: datetime | None,
@@ -356,8 +367,8 @@ def _cluster_by_llm(
     llm_client: AgentLLMClient | None = None,
 ) -> tuple[list[EvaluationTagItemOut], EffectiveClusterMethod] | None:
     cfg = _get_evaluation_tags_settings(settings)
-    fingerprint = _answer_fingerprint(
-        answers, selection_fingerprint=selection_fingerprint
+    fingerprint = _observation_fingerprint(
+        observations, selection_fingerprint=selection_fingerprint
     )
     cache_key = _cache_scope_key(
         prompt_id=prompt.id,
@@ -384,7 +395,7 @@ def _cluster_by_llm(
             _call_llm_cluster(
                 client=client,
                 prompt_text=prompt.prompt_text,
-                answers=answers,
+                observations=observations,
                 limit=limit,
                 max_answers=cfg.EVALUATION_TAGS_LLM_MAX_ANSWERS,
             )
@@ -403,7 +414,7 @@ def _cluster_by_llm(
 
     items = _items_from_llm_output(
         result.parsed,  # type: ignore[arg-type]
-        answer_count=len(answers),
+        answer_count=len(observations),
         limit=limit,
     )
     if not items:
@@ -511,7 +522,7 @@ def cluster_evaluation_tags(
     if prompt is None:
         raise BusinessException(code=40400, message="监测问题不存在")
 
-    answers = _load_prompt_answers(
+    observations = _load_observation_texts(
         db,
         run_ids=selected_run_ids,
         prompt_id=prompt_id,
@@ -519,8 +530,8 @@ def cluster_evaluation_tags(
         start_at=start_at,
         end_at=end_at,
     )
-    answer_count = len(answers)
-    rule_items = _cluster_by_rule(answers, limit=limit)
+    answer_count = len(observations)
+    rule_items = _cluster_by_rule(observations, limit=limit)
 
     if normalized_method == "rule" or not _should_try_llm(
         cluster_method=normalized_method,
@@ -540,7 +551,7 @@ def cluster_evaluation_tags(
         db,
         run=run,
         prompt=prompt,
-        answers=answers,
+        observations=observations,
         limit=limit,
         platform_codes=platform_codes,
         start_at=start_at,

@@ -98,29 +98,3 @@ def list_timestamp_without_tz_columns(
         {"table_schema": table_schema, "prefix": f"{table_prefix}%"},
     ).fetchall()
     return [(str(table_name), str(column_name)) for table_name, column_name in rows]
-
-
-def convert_timestamptz_columns(
-    connection: Connection,
-    *,
-    table_schema: str = "public",
-    table_prefix: str = "geo_",
-    store_timezone: str = DEFAULT_STORE_TIMEZONE,
-) -> list[tuple[str, str]]:
-    """转换所有匹配的 timestamptz 列，返回已转换的 (table, column) 列表。"""
-    converted: list[tuple[str, str]] = []
-    for table_name, column_name in list_timestamptz_columns(
-        connection, table_schema=table_schema, table_prefix=table_prefix
-    ):
-        connection.execute(
-            text(
-                alter_timestamptz_to_timestamp_sql(
-                    table_name,
-                    column_name,
-                    table_schema=table_schema,
-                    store_timezone=store_timezone,
-                )
-            )
-        )
-        converted.append((table_name, column_name))
-    return converted

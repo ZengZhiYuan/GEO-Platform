@@ -67,6 +67,9 @@ def session_factory():
     from app.geo_monitoring import models  # noqa: F401
     import app.geo_generate.models  # noqa: F401
     import app.geo_monitoring.reports.storage  # noqa: F401
+    # 分析阶段实体（AgentExecution/PlatformAnalysis/...）注册在 Base.metadata，
+    # 需随 create_all 建表，否则 stop-monitoring 级联软删除在单文件运行时缺表
+    from app.geo_monitoring.services import analysis  # noqa: F401
 
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
@@ -74,6 +77,14 @@ def session_factory():
         poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
+    # Observation 事实表不注册在 Base.metadata（观察模型未随 models/__init__ 导入），
+    # 需显式建表；IdSegmentAllocation 与 NEW_FACT_TABLES 供事实 ID 号段生成使用。
+    from app.geo_monitoring.observation_models import NEW_FACT_TABLES
+    from app.models.id_segment import IdSegmentAllocation
+
+    IdSegmentAllocation.__table__.create(engine, checkfirst=True)
+    for table in NEW_FACT_TABLES:
+        table.create(engine, checkfirst=True)
     from prompt_library_seed import seed_prompt_library
 
     with sessionmaker(bind=engine)() as seed_session:
@@ -105,11 +116,20 @@ def session_factory():
 
 @pytest.fixture
 def db(session_factory) -> Generator[Session, None, None]:
+    # 事实 ID 号段生成器绑定测试引擎（app.main lifespan 绑定的是 SessionLocal，
+    # 对 :memory: 引擎失效）；调度等创建 Observation 矩阵的路径依赖进程级生成器。
+    from app.core.id_generator_runtime import (
+        initialize_id_generator,
+        shutdown_id_generator,
+    )
+
+    initialize_id_generator(session_factory)
     session = session_factory()
     try:
         yield session
     finally:
         session.close()
+        shutdown_id_generator()
 
 
 @pytest.fixture
@@ -137,10 +157,18 @@ def client(session_factory) -> Generator[TestClient, None, None]:
     app.dependency_overrides[get_db] = override_get_db
     try:
         with TestClient(app) as test_client:
+            # lifespan 用 SessionLocal 初始化号段生成器，对 :memory: 测试引擎失效；
+            # 进入应用上下文后以测试 session_factory 重绑，供 API 创建 Observation 矩阵使用。
+            from app.core.id_generator_runtime import initialize_id_generator
+
+            initialize_id_generator(session_factory)
             yield test_client
     finally:
+        from app.core.id_generator_runtime import shutdown_id_generator
+
         app.dependency_overrides.clear()
         collection_service.reset_runtime()
+        shutdown_id_generator()
 
 
 @pytest.fixture

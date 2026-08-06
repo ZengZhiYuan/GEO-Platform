@@ -14,14 +14,10 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
-from app.geo_monitoring.analysis.dto import AnswerInput, CitationInput
-from app.geo_monitoring.analysis.metrics import compute_citation_rate, compute_rate
-from app.geo_monitoring.analysis.scopes import read_contains_brand_snapshot
+from app.geo_monitoring.analysis.metrics import compute_rate
 from app.geo_monitoring.analysis.sources import normalize_domain
-from app.geo_monitoring.models import Answer, AnswerCitation, MonitorRun, QueryTask
+from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.observation_models import Observation, ObservationCitation
-from app.geo_monitoring.repositories import answers as answer_repo
-from app.geo_monitoring.services.analysis import SourceStat
 from app.geo_monitoring.services.dashboard import _select_latest_run
 from app.geo_monitoring.services.metadata import resolve_display_source_type
 from app.geo_monitoring.services.metric_engine import aggregate_metrics
@@ -34,14 +30,11 @@ from app.geo_monitoring.services.observation_scope import (
     ObservationScopeRequest,
     observation_scope_payload,
     resolve_observation_scope,
-    resolve_scope_mode,
 )
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.runs import get_run
 
 _RATE_QUANT = Decimal("0.0001")
-# 与 Dashboard KPI 就绪态对齐：分析终态才允许复用持久化 SourceStat。
-_SOURCE_STAT_READY_STATUSES = frozenset({"completed", "partial_success"})
 
 
 @dataclass(frozen=True)
@@ -121,154 +114,6 @@ def _normalize_run_ids(
     if run_id is not None:
         return (int(run_id),)
     return ()
-
-
-def _load_source_stats(
-    db: Session,
-    *,
-    run_id: int | None = None,
-    run_ids: Collection[int] | None = None,
-    platform_codes: list[str] | None,
-) -> list[SourceStat]:
-    resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
-    if not resolved:
-        return []
-    conditions = [
-        SourceStat.run_id.in_(resolved),
-        SourceStat.is_deleted.is_(False),
-    ]
-    if platform_codes:
-        conditions.append(SourceStat.platform_code.in_(platform_codes))
-    return list(
-        db.execute(select(SourceStat).where(*conditions).order_by(SourceStat.rank_no))
-        .scalars()
-        .all()
-    )
-
-
-def _run_ids_with_citation_facts(
-    db: Session,
-    *,
-    run_ids: Collection[int],
-) -> set[int]:
-    """存在 is_citation=true 正文引用的 Run（合法零引用不在此集合）。"""
-    resolved = tuple(int(value) for value in run_ids)
-    if not resolved:
-        return set()
-    rows = db.execute(
-        select(QueryTask.run_id)
-        .join(Answer, Answer.task_id == QueryTask.id)
-        .join(AnswerCitation, AnswerCitation.answer_id == Answer.id)
-        .where(
-            QueryTask.run_id.in_(resolved),
-            QueryTask.is_deleted.is_(False),
-            Answer.is_deleted.is_(False),
-            AnswerCitation.is_deleted.is_(False),
-            AnswerCitation.is_citation.is_(True),
-        )
-        .distinct()
-    ).all()
-    return {int(run_id) for (run_id,) in rows}
-
-
-def _source_stat_family_complete(
-    db: Session,
-    *,
-    run_ids: Collection[int],
-) -> bool:
-    """SourceStat 指标族完整性：任一 Run 不完整则整个 scope 不可混用持久化事实。
-
-    谓词：
-    - 现代 SourceStat 必有非空 ``source_name``（分析落库始终写入站点名或 domain）。
-    - 合法零引用：无正文引用且无 SourceStat 行 → 完整。
-    - 有正文引用但无 SourceStat，或任一行 ``source_name`` 为空 → 不完整。
-    """
-    resolved = tuple(dict.fromkeys(int(value) for value in run_ids))
-    if not resolved:
-        return True
-
-    runs = list(
-        db.execute(select(MonitorRun).where(MonitorRun.id.in_(resolved))).scalars().all()
-    )
-    run_by_id = {run.id: run for run in runs}
-    citation_runs = _run_ids_with_citation_facts(db, run_ids=resolved)
-    stats = _load_source_stats(db, run_ids=resolved, platform_codes=None)
-    stats_by_run: dict[int, list[SourceStat]] = defaultdict(list)
-    for row in stats:
-        stats_by_run[row.run_id].append(row)
-
-    for run_id in resolved:
-        run = run_by_id.get(run_id)
-        if run is None:
-            return False
-        rows = stats_by_run.get(run_id, [])
-        has_citations = run_id in citation_runs
-        if has_citations and not rows:
-            return False
-        if rows and run.analysis_status not in _SOURCE_STAT_READY_STATUSES:
-            return False
-        for row in rows:
-            if not (row.source_name or "").strip():
-                return False
-    return True
-
-
-def _aggregate_source_stats_sql(
-    db: Session,
-    *,
-    run_ids: Collection[int],
-    platform_codes: list[str] | None,
-) -> list[_SourceAggRow]:
-    """期间主页面：SQL 侧按 domain/source/platform/type 累加 citation_count。"""
-    resolved = tuple(dict.fromkeys(int(value) for value in run_ids))
-    if not resolved:
-        return []
-    conditions = [
-        SourceStat.run_id.in_(resolved),
-        SourceStat.is_deleted.is_(False),
-    ]
-    if platform_codes:
-        conditions.append(SourceStat.platform_code.in_(platform_codes))
-
-    rows = db.execute(
-        select(
-            SourceStat.platform_code,
-            SourceStat.domain,
-            SourceStat.source_name,
-            SourceStat.source_type,
-            func.sum(SourceStat.citation_count),
-        )
-        .where(*conditions)
-        .group_by(
-            SourceStat.platform_code,
-            SourceStat.domain,
-            SourceStat.source_name,
-            SourceStat.source_type,
-        )
-    ).all()
-    return [
-        _SourceAggRow(
-            platform_code=platform_code or "",
-            domain=domain,
-            source_name=source_name,
-            source_type=source_type,
-            citation_count=int(citation_count or 0),
-        )
-        for platform_code, domain, source_name, source_type, citation_count in rows
-    ]
-
-
-def _source_stats_to_agg_rows(rows: list[SourceStat]) -> list[_SourceAggRow]:
-    return [
-        _SourceAggRow(
-            platform_code=row.platform_code or "",
-            domain=row.domain,
-            source_name=row.source_name,
-            source_type=row.source_type,
-            citation_count=row.citation_count,
-        )
-        for row in rows
-    ]
 
 
 def _domain_from_citation_row(
@@ -508,120 +353,6 @@ def _metric_engine_citation_rate(db: Session, scope: ObservationScope) -> str | 
     return decimal_str(agg.metric_value)
 
 
-def _load_agg_rows_from_citations(
-    db: Session,
-    *,
-    run_id: int | None = None,
-    run_ids: Collection[int] | None = None,
-    platform_codes: list[str] | None,
-    start_at: datetime | None,
-    end_at: datetime | None,
-    filtered_prompt_ids: Collection[int] | None = None,
-) -> list[_SourceAggRow]:
-    resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
-    if filtered_prompt_ids is not None and not filtered_prompt_ids:
-        return []
-    conditions = [
-        QueryTask.run_id.in_(resolved),
-        QueryTask.is_deleted.is_(False),
-        Answer.is_deleted.is_(False),
-        AnswerCitation.is_deleted.is_(False),
-        AnswerCitation.is_citation.is_(True),
-    ]
-    if platform_codes:
-        conditions.append(Answer.platform_code.in_(platform_codes))
-    if start_at is not None:
-        conditions.append(Answer.collected_at >= start_at)
-    if end_at is not None:
-        conditions.append(Answer.collected_at <= end_at)
-    if filtered_prompt_ids is not None:
-        conditions.append(Answer.prompt_id.in_(tuple(filtered_prompt_ids)))
-
-    rows = db.execute(
-        select(
-            Answer.platform_code,
-            AnswerCitation.domain,
-            AnswerCitation.site_name,
-            AnswerCitation.source_type,
-            AnswerCitation.url,
-        )
-        .join(Answer, Answer.id == AnswerCitation.answer_id)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .where(*conditions)
-    ).all()
-
-    grouped: dict[tuple[str, str, str, str | None], int] = defaultdict(int)
-    for platform_code, domain, site_name, source_type, url in rows:
-        resolved_domain = _domain_from_citation_row(domain, url)
-        if not resolved_domain and not (url and url.strip()):
-            continue
-        if not resolved_domain:
-            continue
-        source_name = (site_name or "").strip() or resolved_domain
-        key = (platform_code, resolved_domain, source_name, source_type)
-        grouped[key] += 1
-
-    return [
-        _SourceAggRow(
-            platform_code=platform_code,
-            domain=domain,
-            source_name=source_name or None,
-            source_type=source_type,
-            citation_count=count,
-        )
-        for (platform_code, domain, source_name, source_type), count in grouped.items()
-    ]
-
-
-def _load_agg_rows(
-    db: Session,
-    *,
-    run_id: int | None = None,
-    run_ids: Collection[int] | None = None,
-    platform_codes: list[str] | None,
-    start_at: datetime | None,
-    end_at: datetime | None,
-    filtered_prompt_ids: Collection[int] | None = None,
-) -> list[_SourceAggRow]:
-    """加载聚合行。
-
-    - single_run + Answer 时间窗：始终走 Citation 实时聚合。
-    - 分析范围（Prompt 维）筛选：SourceStat 无 prompt 粒度，强制 Citation 回退。
-    - 期间 / 无时间窗：SourceStat 族全部完整则 SQL group；任一不完整则整段 Citation 回退。
-    """
-    resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
-    if (
-        start_at is not None
-        or end_at is not None
-        or filtered_prompt_ids is not None
-    ):
-        return _load_agg_rows_from_citations(
-            db,
-            run_id=run_id,
-            run_ids=run_ids,
-            platform_codes=platform_codes,
-            start_at=start_at,
-            end_at=end_at,
-            filtered_prompt_ids=filtered_prompt_ids,
-        )
-    if not resolved:
-        return []
-    if _source_stat_family_complete(db, run_ids=resolved):
-        return _aggregate_source_stats_sql(
-            db,
-            run_ids=resolved,
-            platform_codes=platform_codes,
-        )
-    return _load_agg_rows_from_citations(
-        db,
-        run_id=run_id,
-        run_ids=run_ids,
-        platform_codes=platform_codes,
-        start_at=None,
-        end_at=None,
-        filtered_prompt_ids=None,
-    )
-
 
 def _text_matches_keyword(*values: str | None, keyword: str | None) -> bool:
     if not keyword:
@@ -652,131 +383,6 @@ def _filter_agg_rows(
         and _text_matches_keyword(row.domain, row.source_name, keyword=keyword)
     ]
 
-
-def _count_distinct_article_urls(
-    db: Session,
-    *,
-    run_id: int | None = None,
-    run_ids: Collection[int] | None = None,
-    platform_codes: list[str] | None,
-    start_at: datetime | None,
-    end_at: datetime | None,
-    keyword: str | None,
-    source_type: str | None,
-    filtered_prompt_ids: Collection[int] | None = None,
-) -> int:
-    resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
-    if filtered_prompt_ids is not None and not filtered_prompt_ids:
-        return 0
-    conditions = [
-        QueryTask.run_id.in_(resolved),
-        QueryTask.is_deleted.is_(False),
-        Answer.is_deleted.is_(False),
-        AnswerCitation.is_deleted.is_(False),
-        AnswerCitation.is_citation.is_(True),
-        AnswerCitation.url.is_not(None),
-        AnswerCitation.url != "",
-    ]
-    if platform_codes:
-        conditions.append(Answer.platform_code.in_(platform_codes))
-    if start_at is not None:
-        conditions.append(Answer.collected_at >= start_at)
-    if end_at is not None:
-        conditions.append(Answer.collected_at <= end_at)
-    if filtered_prompt_ids is not None:
-        conditions.append(Answer.prompt_id.in_(tuple(filtered_prompt_ids)))
-
-    rows = db.execute(
-        select(
-            AnswerCitation.url,
-            AnswerCitation.domain,
-            AnswerCitation.source_type,
-        )
-        .join(Answer, Answer.id == AnswerCitation.answer_id)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .where(*conditions)
-    ).all()
-
-    urls: set[str] = set()
-    for url, domain, storage_type in rows:
-        if not _text_matches_keyword(domain, keyword=keyword):
-            continue
-        if not _matches_source_type(storage_type, source_type):
-            continue
-        normalized = (url or "").strip()
-        if normalized:
-            urls.add(normalized)
-    return len(urls)
-
-
-def _compute_kpi_citation_rate(
-    db: Session,
-    *,
-    run_id: int | None = None,
-    run_ids: Collection[int] | None = None,
-    platform_codes: list[str] | None,
-    start_at: datetime | None,
-    end_at: datetime | None,
-    filtered_prompt_ids: Collection[int] | None = None,
-) -> str | None:
-    resolved = _normalize_run_ids(run_id=run_id, run_ids=run_ids)
-    if filtered_prompt_ids is not None and not filtered_prompt_ids:
-        return None
-    conditions = [
-        QueryTask.run_id.in_(resolved),
-        QueryTask.is_deleted.is_(False),
-        Answer.is_deleted.is_(False),
-    ]
-    if platform_codes:
-        conditions.append(Answer.platform_code.in_(platform_codes))
-    if start_at is not None:
-        conditions.append(Answer.collected_at >= start_at)
-    if end_at is not None:
-        conditions.append(Answer.collected_at <= end_at)
-    if filtered_prompt_ids is not None:
-        conditions.append(Answer.prompt_id.in_(tuple(filtered_prompt_ids)))
-
-    # Task 5：必须取出 QueryTask.request_json 以读取 contains_brand 快照
-    answers = db.execute(
-        select(Answer, QueryTask.status, QueryTask.request_json)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .where(*conditions)
-    ).all()
-    if not answers:
-        return None
-
-    answer_ids = [row[0].id for row in answers]
-    citations_by_answer: dict[int, list[CitationInput]] = defaultdict(list)
-    if answer_ids:
-        # 仅正文引用（is_citation=True）参与引用率统计，参考资料不计入。
-        citation_rows_by_answer = answer_repo.list_citations_by_answer_ids(db, answer_ids)
-        for answer_id, citation_rows in citation_rows_by_answer.items():
-            for citation in citation_rows:
-                citations_by_answer[answer_id].append(
-                    CitationInput(
-                        citation_no=citation.citation_no,
-                        url=citation.url,
-                        domain=citation.domain,
-                        title=citation.title,
-                        source_type=citation.source_type,
-                    )
-                )
-
-    answer_inputs = [
-        AnswerInput(
-            answer_id=answer.id,
-            prompt_id=answer.prompt_id,
-            platform_code=answer.platform_code,
-            task_status=status,
-            normalized_text=answer.normalized_text or answer.raw_text or "",
-            # Task 5：严格读取 QueryTask.request_json.contains_brand 快照
-            contains_brand=read_contains_brand_snapshot(request_json),
-            citations=tuple(citations_by_answer.get(answer.id, [])),
-        )
-        for answer, status, request_json in answers
-    ]
-    metric = compute_citation_rate(answer_inputs)
-    return _decimal_str(metric.rate)
 
 
 def _display_value(

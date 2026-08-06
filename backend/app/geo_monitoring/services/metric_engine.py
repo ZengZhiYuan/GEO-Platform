@@ -670,18 +670,6 @@ class _BrandStat:
         return int(self.top_n_by_n.get(int(n), 0))
 
 
-def _sql_brand_metric(
-    db: Session,
-    scope: ObservationScope,
-    definition: MetricDefinition,
-    cohort: dict[str, RunBrandScope],
-    quality: MetricQuality,
-) -> dict[str, MetricAggregate]:
-    stats = _sql_brand_stats_for_scope(
-        db, scope, definition.sample_scope, (definition,)
-    )
-    return _brand_aggregates_from_stats(definition, cohort, quality, stats)
-
 
 def _brand_aggregates_from_stats(
     definition: MetricDefinition,
@@ -824,15 +812,6 @@ def _brand_aggregates_from_stats(
     return out
 
 
-def _sql_brand_stats(
-    db: Session,
-    scope: ObservationScope,
-    definition: MetricDefinition,
-) -> dict[str, _BrandStat]:
-    return _sql_brand_stats_for_scope(
-        db, scope, definition.sample_scope, (definition,)
-    )
-
 
 def _sql_brand_stats_for_scope(
     db: Session,
@@ -938,15 +917,6 @@ def _sql_brand_stats_for_scope(
 def _count_distinct_case(condition: ColumnElement[bool], col: ColumnElement) -> ColumnElement:
     return func.count(func.distinct(case((condition, col))))
 
-
-def _sql_brand_day_stats(
-    db: Session,
-    scope: ObservationScope,
-    definition: MetricDefinition,
-) -> dict[date, dict[str, _BrandStat]]:
-    return _sql_brand_day_stats_for_scope(
-        db, scope, definition.sample_scope, (definition,)
-    )
 
 
 def _sql_brand_day_stats_for_scope(
@@ -1429,19 +1399,6 @@ def _sql_sentiment_metrics(
 
 # --- Ranking support (SQL histograms; no full Observation row-load) ---
 
-
-def sql_organic_count(db: Session, scope: ObservationScope) -> int:
-    if not scope.eligible.run_ids:
-        return 0
-    return int(
-        db.execute(
-            select(func.count(Observation.id)).where(
-                *_scope_observation_filters(scope),
-                _sample_predicate("organic_brand"),
-            )
-        ).scalar_one()
-        or 0
-    )
 
 
 def sql_rank_histograms(

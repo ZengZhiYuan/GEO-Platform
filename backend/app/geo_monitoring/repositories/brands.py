@@ -3,7 +3,7 @@
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.geo_monitoring.models import AnswerBrandResult, Brand, BrandAlias
+from app.geo_monitoring.models import Brand, BrandAlias
 
 
 # 按 ID 查询未删除的品牌
@@ -141,16 +141,3 @@ def find_duplicate_alias(
 # 将品牌别名实体加入当前会话
 def add_alias(db: Session, alias: BrandAlias) -> None:
     db.add(alias)
-
-
-# 判断品牌是否已有答案识别结果引用
-def has_answer_results(db: Session, brand_id: int) -> bool:
-    return (
-        db.execute(
-            select(AnswerBrandResult.id).where(
-                AnswerBrandResult.brand_id == brand_id,
-                AnswerBrandResult.is_deleted.is_(False),
-            )
-        ).first()
-        is not None
-    )

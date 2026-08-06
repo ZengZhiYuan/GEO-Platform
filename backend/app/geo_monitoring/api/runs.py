@@ -9,7 +9,6 @@ from app.core.database import get_db
 from app.core.response import paginate, success
 from app.geo_monitoring.schemas import (
     MonitorRunOut,
-    QueryTaskOut,
     QueryTaskStatus,
     RunCreate,
     RunStatus,
@@ -19,7 +18,7 @@ from app.geo_monitoring.services import runs as run_service
 router = APIRouter()
 
 
-# 查询子任务分页响应的共用逻辑
+# 旧查询任务模型已由 Observation 事实矩阵取代：恒空存根（保留 run 存在性校验）
 def _list_query_tasks(
     db: Session,
     *,
@@ -29,7 +28,7 @@ def _list_query_tasks(
     status: QueryTaskStatus | None,
     platform_code: str | None,
 ) -> dict:
-    items, total = run_service.list_query_tasks(
+    run_service.list_query_tasks(
         db,
         run_id=run_id,
         page=page,
@@ -37,8 +36,7 @@ def _list_query_tasks(
         status=status.value if status else None,
         platform_code=platform_code,
     )
-    data = [QueryTaskOut.model_validate(item).model_dump(mode="json") for item in items]
-    return paginate(data, total=total, page=page, page_size=page_size)
+    return paginate([], total=0, page=page, page_size=page_size)
 
 
 @router.get("/runs", summary="分页查询监测运行")
@@ -66,7 +64,7 @@ def list_runs(
 
 
 @router.post("/runs", summary="创建监测运行")
-# 创建运行时冻结事实版本，并据此生成 legacy QueryTask 或新 Observation
+# 创建运行时恒冻结事实版本并生成 Observation 事实矩阵
 def create_run(payload: RunCreate, db: Session = Depends(get_db)) -> dict:
     run = run_service.create_run(db, payload)
     return success(MonitorRunOut.model_validate(run).model_dump(mode="json"))

@@ -26,14 +26,12 @@ from app.geo_monitoring.agents.llm import (
 from app.geo_monitoring.agents.schemas import DomainSourceTypeLLMOutput
 from app.geo_monitoring.analysis.sources import normalize_domain
 from app.geo_monitoring.models import (
-    Answer,
-    AnswerCitation,
     Brand,
     DomainSourceType,
     MonitorRun,
     MonitorProject,
-    QueryTask,
 )
+from app.geo_monitoring.observation_models import Observation, ObservationCitation
 from app.geo_monitoring.services.analysis import AgentExecution
 from app.geo_monitoring.services.metadata import resolve_display_source_type
 
@@ -212,21 +210,15 @@ def _trusted_existing_source_type(value: str | None) -> str | None:
 def _load_domain_samples(db: Session, run_id: int) -> dict[str, _DomainSample]:
     rows = db.execute(
         select(
-            AnswerCitation.domain,
-            AnswerCitation.url,
-            AnswerCitation.title,
-            AnswerCitation.site_name,
-            AnswerCitation.source_type,
-            Answer.platform_code,
+            ObservationCitation.domain,
+            ObservationCitation.url,
+            ObservationCitation.title,
+            ObservationCitation.site_name,
+            ObservationCitation.source_type,
+            Observation.platform_code,
         )
-        .join(Answer, Answer.id == AnswerCitation.answer_id)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .where(
-            QueryTask.run_id == run_id,
-            QueryTask.is_deleted.is_(False),
-            Answer.is_deleted.is_(False),
-            AnswerCitation.is_deleted.is_(False),
-        )
+        .join(Observation, Observation.id == ObservationCitation.observation_id)
+        .where(Observation.run_id == run_id)
     ).all()
     samples: dict[str, _DomainSample] = {}
     for domain, url, title, site_name, source_type, platform_code in rows:
@@ -664,18 +656,17 @@ def _backfill_current_run(
     run_id: int,
     classifications: dict[str, str],
 ) -> None:
+    """将分类结果回写当前 Run 的 ObservationCitation.source_type（读取回退单一化）。"""
     if not classifications:
         return
     rows = db.execute(
-        select(AnswerCitation.id, AnswerCitation.domain, AnswerCitation.url)
-        .join(Answer, Answer.id == AnswerCitation.answer_id)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .where(
-            QueryTask.run_id == run_id,
-            QueryTask.is_deleted.is_(False),
-            Answer.is_deleted.is_(False),
-            AnswerCitation.is_deleted.is_(False),
+        select(
+            ObservationCitation.id,
+            ObservationCitation.domain,
+            ObservationCitation.url,
         )
+        .join(Observation, Observation.id == ObservationCitation.observation_id)
+        .where(Observation.run_id == run_id)
     ).all()
     ids_by_source_type: dict[str, list[int]] = defaultdict(list)
     for citation_id, domain, url in rows:
@@ -684,8 +675,8 @@ def _backfill_current_run(
             ids_by_source_type[classifications[resolved]].append(citation_id)
     for source_type, citation_ids in ids_by_source_type.items():
         db.execute(
-            update(AnswerCitation)
-            .where(AnswerCitation.id.in_(citation_ids))
+            update(ObservationCitation)
+            .where(ObservationCitation.id.in_(citation_ids))
             .values(source_type=source_type)
         )
 
@@ -716,7 +707,7 @@ def _build_classifier_error_message(summary: DomainSourceTypeSummary) -> str | N
         parts.append(f"conflict={conflict_total}")
     if summary.repaired_or_reconciled_count:
         parts.append(f"repaired={summary.repaired_or_reconciled_count}")
-    return f"source_domain_classifier " + ", ".join(parts)
+    return "source_domain_classifier " + ", ".join(parts)
 
 
 def _upsert_classifier_execution(

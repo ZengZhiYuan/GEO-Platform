@@ -14,7 +14,8 @@ import dramatiq
 from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store, to_store
-from app.geo_monitoring.models import MonitorRun, QueryTask
+from app.geo_monitoring.models import MonitorRun
+from app.geo_monitoring.observation_models import CollectionAttempt, Observation
 from app.geo_monitoring.services.analysis import (
     begin_run_analysis,
     record_run_analysis_error,
@@ -27,7 +28,7 @@ from app.worker import broker as _broker  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
-_TASK_IN_PROGRESS = frozenset({"pending", "queued", "running"})
+_ATTEMPT_IN_PROGRESS = frozenset({"running", "submitted"})
 
 _session_factory: Callable[[], Session] | None = None
 
@@ -57,7 +58,7 @@ def maybe_enqueue_run_analysis(
 ) -> bool:
     """采集进入终态后自动入队一次分析（幂等；stale 可自动重试）。
 
-    - 终态且仍有 pending/queued/running QueryTask：不入队（采集未真正结束）。
+    - 终态且仍有 running/submitted CollectionAttempt：不入队（采集未真正结束）。
     - 终态且有效答案为 0：直接标记 analysis_status=skipped，不入队。
     - analysis_status=skipped：首次入队。
     - analysis_status=running 且超过 stale 阈值：重置为 pending 重新入队（受最大
@@ -81,15 +82,15 @@ def maybe_enqueue_run_analysis(
         if run is None or run.status not in RUN_TERMINAL_STATUSES:
             return False
 
-        # 仍有进行中的查询任务时不触发分析
+        # 仍有已开始未结束的采集尝试时不触发分析（pending 视为未开始，不阻塞）
         in_progress = (
             db.scalar(
                 select(func.count())
-                .select_from(QueryTask)
+                .select_from(CollectionAttempt)
+                .join(Observation, Observation.id == CollectionAttempt.observation_id)
                 .where(
-                    QueryTask.run_id == run_id,
-                    QueryTask.status.in_(_TASK_IN_PROGRESS),
-                    QueryTask.is_deleted.is_(False),
+                    Observation.run_id == run_id,
+                    CollectionAttempt.provider_status.in_(_ATTEMPT_IN_PROGRESS),
                 )
             )
             or 0
@@ -164,8 +165,8 @@ def _analysis_auto_retries(run: MonitorRun) -> int:
 
 def _is_analysis_stale(run: MonitorRun, stale_seconds: int) -> bool:
     # 注意：stale 判断仅在 maybe_enqueue_run_analysis 被调用时执行，触发方为
-    # on_query_task_terminal、手工重跑或调度分支的周期扫描。采集已全部终态且
-    # 无后续 QueryTask 事件时不会自动触发，需调度分支（feat/geo-scheduler-runflow）
+    # Observation 终态事件、手工重跑或调度分支的周期扫描。
+    # 采集已全部终态且无后续事件时不会自动触发，需调度分支（feat/geo-scheduler-runflow）
     # 周期扫描 analysis_status=running 的终态 run 作为最终兜底。
     started = _analysis_started_at(run)
     if started is None:
