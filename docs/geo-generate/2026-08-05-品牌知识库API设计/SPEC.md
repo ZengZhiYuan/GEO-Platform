@@ -1,6 +1,6 @@
 # 品牌知识库 API 设计 SPEC
 
-> 日期：2026-08-05（更新于 2026-08-05：移除后端文件大小限制；素材与图片删除改为先 OSS 删除后提交事务；链接 URL 校验归请求层 `422`，补充链接响应结构与归属校验；品牌知识改为整份 Markdown 读写；图片创建/列表/详情/删除合并为统一图片 API——按 `brand_id` 归属、`fileList` 批量上传、唯一 `delete` 删除接口；生成域 OSS 确认与删除：`confirm_batch` 整批原子图片创建、`delete-batch` 已落地、`image_ids` `1..50`、竞品关联图 >50 → `422`；素材解析与 AI 归纳执行器规格确认（代码待实施）——解析器抽象层（txt/markdown/docx）、`POST /parse` 同步受理解析、`POST /ai-summaries` 同步执行 AI 归纳并全量覆盖写知识版本、生成域自有 LLM 封装与 `prompts.py`，详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)）
+> 日期：2026-08-05（更新于 2026-08-06：品牌形象 GET/PUT profile 已落地，详见 [`../2026-08-06-品牌形象编辑/SPEC.md`](../2026-08-06-品牌形象编辑/SPEC.md)；2026-08-05：移除后端文件大小限制；素材与图片删除改为先 OSS 删除后提交事务；链接 URL 校验归请求层 `422`，补充链接响应结构与归属校验；品牌知识改为整份 Markdown 读写；图片创建/列表/详情/删除合并为统一图片 API——按 `brand_id` 归属、`fileList` 批量上传、唯一 `delete` 删除接口；生成域 OSS 确认与删除：`confirm_batch` 整批原子图片创建、`delete-batch` 已落地、`image_ids` `1..50`、竞品关联图 >50 → `422`；素材解析与 AI 归纳执行器规格确认——解析器抽象层（txt/markdown/docx）、`POST /parse` 同步受理解析、`POST /ai-summaries` 同步执行 AI 归纳并全量覆盖写知识版本、生成域自有 LLM 封装与 `prompts.py`，详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)）
 >
 > 状态：已确认
 >
@@ -11,6 +11,7 @@
 > - [目标品牌素材与知识库管理数据库设计说明书_V1.0.md](../目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md)
 > - [品牌知识库页面功能说明.md](../目标品牌素材与知识库管理/品牌知识库页面功能说明.md)
 > - [品牌知识库实体与数据访问层 SPEC](../2026-08-05-品牌知识库实体与数据访问层/SPEC.md)
+> - [品牌形象编辑 SPEC](../2026-08-06-品牌形象编辑/SPEC.md)
 
 ## 1. 文档目标
 
@@ -41,11 +42,11 @@
 7. 竞品信息创建、列表、详情、编辑、删除与同步关注竞品。
 8. 品牌知识任务列表和详情查询。
 9. 前端直传 OSS 后，后端保存业务记录并调用 OSS 业务确认。
-10. Bearer Token 鉴权、租户隔离、统一响应、分页和业务错误。
+10. 目标品牌形象查询与全量保存（名称、介绍、`logo_oss_id`；Logo OSS confirm / 旧对象尽力删除）。
+11. Bearer Token 鉴权、租户隔离、统一响应、分页和业务错误。
 
 ### 2.2 本期 API 不包含
 
-- 品牌形象独立维护 API。
 - 后端接收文件二进制或代理上传 OSS。
 - 文件预览、下载或临时签名 URL 生成。
 - 素材 OSS 文件下载（`download_material_bytes` 暂为 TODO 占位：`oss_id -> bytes` 待 AI 中台提供下载端点后实现；解析器输入抽象规格已确认，见执行器 SPEC）。
@@ -301,6 +302,15 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 | GET | `/projects/{project_id}/brand-kb/knowledge-items` | 查询品牌知识（首次幂等初始化模板，返回整份 Markdown） |
 | PUT | `/projects/{project_id}/brand-kb/knowledge-items` | 整体保存品牌知识（提交整份 Markdown） |
 | POST | `/projects/{project_id}/brand-kb/ai-summaries` | 使用勾选素材同步执行 AI 归纳并写知识版本 |
+
+### 6.2.1 品牌形象
+
+| Method | Path | 说明 |
+| --- | --- | --- |
+| GET | `/projects/{project_id}/brand-kb/profile` | 查询目标品牌形象 |
+| PUT | `/projects/{project_id}/brand-kb/profile` | 全量保存目标品牌形象 |
+
+按 `project_id` 解析唯一目标品牌，读写 `geo_brand.brand_name`、`description`、`logo_oss_id`。PUT 要求 `brand_name`、`description`（1–500）必填；`logo_oss_id` 键必出现（`null` 表示清空）。换 Logo 时 confirm 新对象后 commit，再尽力删除旧 OSS 对象；旧对象删除失败不回滚、不新增错误码。不返回 Logo URL、不联动品牌知识 Markdown 知识项、不创建 `geo_brand_kb_task`。完整契约见 [`../2026-08-06-品牌形象编辑/SPEC.md`](../2026-08-06-品牌形象编辑/SPEC.md)。
 
 ### 6.3 图片分组和图片
 
