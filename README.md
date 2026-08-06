@@ -209,7 +209,7 @@ cd backend
 ```powershell
 cd backend
 .\.venv\Scripts\dramatiq.exe app.worker.actors.collection app.worker.actors.analysis app.worker.actors.report `
-  -Q collection -Q analysis -Q report --processes 2 --threads 1
+  -Q collection analysis report --processes 2 --threads 1
 ```
 
 worker 消费三类队列：
@@ -481,6 +481,7 @@ docker compose down
 | `MOLIZHISHU_*` / `COLLECTION_MOLIZHISHU_*` | 模力指数 API 开关、Token、超时、轮询、截图默认、回调与区域列表 |
 | `AIDSO_*` / `COLLECTION_AIDSO_MAX_POLLS` | **历史兼容**：仅用于续跑历史 pending Aidso 任务；新建 Run 不使用 |
 | `AGENT_LLM_*` | Agent 语义分析使用的 OpenAI-compatible 或 DashScope LLM 配置；`APP_ENV=prod` 时三项必填 |
+| `ANALYSIS_LLM_MAX_CONCURRENCY` | 单 Run 分析链路内 Agent LLM 受控并发上限（默认 `4`，正整数；设为 `1` 严格串行，推荐发布先 `1` 再 `2` 稳定后 `4`） |
 | `GEO_GENERATE_KB_BASE_URL` / `GEO_GENERATE_KB_TENANT_ID` / `GEO_GENERATE_KB_API_KEY` / `GEO_GENERATE_KB_TIMEOUT_SECONDS` | 生成域知识库向量服务（素材/竞品向量化）；`APP_ENV=prod` 时 `GEO_GENERATE_KB_BASE_URL` 与 `GEO_GENERATE_KB_TENANT_ID` 必填 |
 | `GEO_GENERATE_VECTORIZE_STALE_SECONDS` | `vectorizing` 超时回收阈值，默认 `300` |
 | `ID_SEGMENT_NAMESPACE` | Observation 统一事实模型 12 位 ID 环境命名空间（`10..99`）。`.env.example` 示例值非生产；上线前必须全局登记且互迁环境互不重复。号段耗尽时 readiness 报 `not_ready` 并停止新事实写入；停止写入后只能经变更评审切换到已登记、未使用且全局不冲突的新 namespace，保留旧 namespace 数据，禁止重置既有分配行 |

@@ -318,6 +318,9 @@ class Settings(BaseSettings):
     # 分析可靠性：running 卡死的 stale 判定与自动重试上限
     ANALYSIS_STALE_SECONDS: int = 900
     ANALYSIS_MAX_AUTO_RETRIES: int = 3
+    # 分析 Agent LLM 最大并发数：仅作用于推荐分类 / 平台洞察 / 品牌情绪的
+    # 平台级与品牌级并发；配置为 1 时严格恢复串行执行。
+    ANALYSIS_LLM_MAX_CONCURRENCY: int = 4
 
     # 排名竞争力得分衰减因子 p：指数排名价值 u(r) = p ** (r - 1)。
     # 合法范围 0.5 < p < 1；默认 0.65。配置来源优先级与其它业务键一致：
@@ -559,6 +562,7 @@ class Settings(BaseSettings):
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
+        "ANALYSIS_LLM_MAX_CONCURRENCY",
         "AI_GENERATION_MAX_ATTEMPTS",
         "SCHEDULER_POLL_SECONDS",
         "REPORT_RETENTION_DAYS",

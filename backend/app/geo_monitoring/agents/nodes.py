@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
@@ -11,8 +13,9 @@ from typing import Any, Protocol
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
+from app.core.config import get_settings, settings
 from app.core.timezone import now_store
+from app.geo_monitoring.agents.concurrency import gather_bounded
 from app.geo_monitoring.agents.llm import (
     AgentLLMError,
     AgentLLMFailure,
@@ -47,8 +50,10 @@ from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.services.analysis import (
     AgentExecution,
     load_run_context,
+    read_analysis_runtime,
     serialize_state,
     summarize_analysis_llm_failures,
+    write_analysis_runtime,
 )
 
 AnalysisState = dict[str, Any]
@@ -111,6 +116,11 @@ def insight_payload_without_metrics(insights: dict[str, Any]) -> dict[str, Any]:
 # 返回当前数据表存储时间
 def _store_now() -> datetime:
     return now_store()
+
+
+def _stage_duration_ms(start_ns: int) -> int:
+    """单调时钟耗时（毫秒），用于 analysis_runtime.stage_durations_ms。"""
+    return int((time.perf_counter_ns() - start_ns) / 1_000_000)
 
 
 _FAST_FAIL_ERROR_CODES = frozenset(
@@ -226,6 +236,7 @@ def _recommendation_bool(output: RecommendationIntentOutput) -> bool | None:
 
 # 从数据库加载监测运行上下文并初始化分析状态
 def load_run_data(state: AnalysisState, *, db: Session) -> AnalysisState:
+    stage_started = time.perf_counter_ns()
     run_id = state["run_id"]
     # Task 7：新 schema Run 在加载指标输入前写入品牌/引用归一化事实（不切换读取器）
     from app.geo_monitoring.services.fact_normalization import (
@@ -233,6 +244,10 @@ def load_run_data(state: AnalysisState, *, db: Session) -> AnalysisState:
     )
 
     normalize_run_observation_facts(db, run_id)
+    # normalize 只 flush 不提交；后续 sentiment 节点会先 rollback 再以全新
+    # 事务查询 ObservationBrand。不在此提交会把归一化事实一并回滚，导致
+    # 情感提取全部 skip、geo_brand_sentiment_phrase 为空（run 12143 实证）。
+    db.commit()
     context = load_run_context(db, run_id)
     collection_source = context["run"].collection_source
     answers = [
@@ -271,6 +286,11 @@ def load_run_data(state: AnalysisState, *, db: Session) -> AnalysisState:
     if not valid_answers:
         next_state["analysis_status"] = "skipped"
         next_state["skip_reason"] = "no_valid_answers"
+    # LLM await 前结束数据库事务：后续节点只读序列化状态，不访问 ORM 对象
+    db.commit()
+    next_state["stage_durations_ms"] = {
+        "load_run_data": _stage_duration_ms(stage_started)
+    }
     return next_state
 
 
@@ -315,78 +335,129 @@ def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> 
     if state.get("analysis_status") == "skipped":
         return {}
 
-    # 异步遍历有效回答，逐条调用分类 Agent
+    stage_started = time.perf_counter_ns()
+
+    # 平台级受控并行：平台间并发（上限 ANALYSIS_LLM_MAX_CONCURRENCY）、
+    # 平台内严格串行；快速失败只跳过同平台剩余回答；结果按平台顺序合并。
     async def _run() -> tuple[dict[str, Any], dict[str, list[str]], list[dict[str, Any]]]:
         answers = [_deserialize_answer(item) for item in state["answers"]]
         valid_answers = filter_valid_answers(answers)
         answer_updates: dict[int, AnswerInput] = {
             answer.answer_id: answer for answer in answers
         }
-        classifications: dict[str, dict[str, Any]] = {}
         # 合并上游已记录的失败（如 load_run_data 写入的 source_domain_classifier 降级），
         # 避免本节点用空字典覆盖 state，导致仅信源分类失败时最终 Run 误判 completed。
-        platform_failures: dict[str, list[str]] = {
+        upstream_failures: dict[str, list[str]] = {
             platform_code: list(codes)
             for platform_code, codes in (state.get("platform_failures") or {}).items()
         }
-        execution_records: list[dict[str, Any]] = []
-        platform_skip_llm: set[str] = set()
 
-        for answer in valid_answers:
-            platform_code = answer.platform_code
-            answer_key = str(answer.answer_id)
-            platform_failures.setdefault(platform_code, [])
-            if platform_code in platform_skip_llm:
-                classifications[answer_key] = {}
+        # 按平台分组：平台顺序与 state["platform_codes"] 一致，组内保持回答原始顺序
+        platform_groups: list[tuple[str, list[AnswerInput]]] = []
+        grouped_platforms: set[str] = set()
+        for platform_code in state["platform_codes"]:
+            if platform_code in grouped_platforms:
                 continue
+            grouped_platforms.add(platform_code)
+            group = [
+                answer
+                for answer in valid_answers
+                if answer.platform_code == platform_code
+            ]
+            if group:
+                platform_groups.append((platform_code, group))
 
-            answer_labels: dict[str, Any] = {}
-            current = answer_updates[answer.answer_id]
+        async def _classify_platform(
+            platform_item: tuple[str, list[AnswerInput]],
+        ) -> tuple[dict[str, Any], dict[str, list[str]], list[dict[str, Any]]]:
+            platform_code, group = platform_item
+            classifications: dict[str, dict[str, Any]] = {}
+            platform_failures: dict[str, list[str]] = {}
+            execution_records: list[dict[str, Any]] = []
+            platform_skip_llm = False
 
-            # 情感由采集期 provider sentiment 决定（写入目标品牌
-            # ObservationBrand.sentiment_label），此处仅做推荐意图分类。
-            for template_key, agent_code, schema, variables in (
-                (
-                    "classify_recommendation",
-                    "classify_recommendation",
-                    RecommendationIntentOutput,
-                    {"answer_text": answer.normalized_text, "platform_code": platform_code},
-                ),
-            ):
-                if platform_code in platform_skip_llm:
-                    break
-
-                request = AgentLLMRequest(
-                    template_key=template_key,
-                    variables=variables,
-                    output_schema=schema,
-                    agent_code=agent_code,
-                    request_id=f"run-{state['run_id']}-{platform_code}-{answer.answer_id}-{agent_code}",
-                    extra_body=_disable_thinking_extra_body(),
-                )
-                result = await _safe_generate_structured(llm_client, request)
-                record = _execution_record_from_result(
-                    run_id=state["run_id"],
-                    platform_code=platform_code,
-                    agent_code=agent_code,
-                    request=request,
-                    result=result,
-                )
-                execution_records.append(record)
-                if isinstance(result, AgentLLMFailure):
-                    _append_platform_failure(platform_failures, platform_code, agent_code)
-                    if _is_fast_fail_failure(result):
-                        platform_skip_llm.add(platform_code)
-                        break
+            for answer in group:
+                answer_key = str(answer.answer_id)
+                if platform_skip_llm:
+                    classifications[answer_key] = {}
                     continue
-                answer_labels["recommendation"] = result.parsed.model_dump()
-                current = replace(
-                    current,
-                    agent_recommendation=_recommendation_bool(result.parsed),
-                )
-                answer_updates[answer.answer_id] = current
 
-            classifications[answer_key] = answer_labels
+                answer_labels: dict[str, Any] = {}
+                current = answer_updates[answer.answer_id]
+
+                # 情感由采集期 provider sentiment 决定（写入目标品牌
+                # ObservationBrand.sentiment_label），此处仅做推荐意图分类。
+                for template_key, agent_code, schema, variables in (
+                    (
+                        "classify_recommendation",
+                        "classify_recommendation",
+                        RecommendationIntentOutput,
+                        {"answer_text": answer.normalized_text, "platform_code": platform_code},
+                    ),
+                ):
+                    if platform_skip_llm:
+                        break
+
+                    request = AgentLLMRequest(
+                        template_key=template_key,
+                        variables=variables,
+                        output_schema=schema,
+                        agent_code=agent_code,
+                        request_id=f"run-{state['run_id']}-{platform_code}-{answer.answer_id}-{agent_code}",
+                        extra_body=_disable_thinking_extra_body(),
+                    )
+                    started_at = _store_now()
+                    result = await _safe_generate_structured(llm_client, request)
+                    finished_at = _store_now()
+                    record = _execution_record_from_result(
+                        run_id=state["run_id"],
+                        platform_code=platform_code,
+                        agent_code=agent_code,
+                        request=request,
+                        result=result,
+                        started_at=started_at,
+                        finished_at=finished_at,
+                    )
+                    execution_records.append(record)
+                    if isinstance(result, AgentLLMFailure):
+                        _append_platform_failure(
+                            platform_failures, platform_code, agent_code
+                        )
+                        if _is_fast_fail_failure(result):
+                            platform_skip_llm = True
+                            break
+                        continue
+                    answer_labels["recommendation"] = result.parsed.model_dump()
+                    current = replace(
+                        current,
+                        agent_recommendation=_recommendation_bool(result.parsed),
+                    )
+                    answer_updates[answer.answer_id] = current
+
+                classifications[answer_key] = answer_labels
+
+            return classifications, platform_failures, execution_records
+
+        concurrency = get_settings().ANALYSIS_LLM_MAX_CONCURRENCY
+        results = await gather_bounded(
+            platform_groups,
+            _classify_platform,
+            limit=concurrency,
+        )
+
+        classifications: dict[str, dict[str, Any]] = {}
+        platform_failures: dict[str, list[str]] = {
+            platform_code: list(codes)
+            for platform_code, codes in upstream_failures.items()
+        }
+        execution_records: list[dict[str, Any]] = []
+        for (_, _group), (platform_classifications, platform_failures_part, records) in zip(
+            platform_groups, results
+        ):
+            classifications.update(platform_classifications)
+            for platform_code, codes in platform_failures_part.items():
+                platform_failures.setdefault(platform_code, []).extend(codes)
+            execution_records.extend(records)
 
         updated_answers = [
             serialize_state({"answer": answer_updates[_deserialize_answer(item).answer_id]})[
@@ -401,14 +472,16 @@ def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> 
         _run()
     )
 
-    # 分类完成后用更新后的回答重新计算指标
-    metrics_update = calculate_metrics({**state, "answers": updated_answers})
+    # 指标计算已由独立的 calculate_metrics 节点在分类完成后执行一次
     return {
         "answers": updated_answers,
         "classifications": classifications,
         "platform_failures": platform_failures,
         "execution_records": state.get("execution_records", []) + execution_records,
-        **metrics_update,
+        "stage_durations_ms": {
+            **state.get("stage_durations_ms", {}),
+            "classify_answers": _stage_duration_ms(stage_started),
+        },
     }
 
 
@@ -417,22 +490,29 @@ def generate_insights(state: AnalysisState, *, llm_client: LLMClientProtocol) ->
     if state.get("analysis_status") == "skipped":
         return {}
 
-    # 异步逐平台调用风险与洞察 Agent
-    async def _run() -> tuple[dict[str, Any], dict[str, list[str]], list[dict[str, Any]]]:
-        platform_insights: dict[str, Any] = {}
-        platform_failures = dict(state.get("platform_failures") or {})
-        execution_records: list[dict[str, Any]] = []
+    stage_started = time.perf_counter_ns()
 
-        for platform_code in state["platform_codes"]:
+    # 平台级受控并行：平台间并发（上限 ANALYSIS_LLM_MAX_CONCURRENCY）、
+    # 平台内 assess_risk → generate_insights 严格串行；上游失败的平台跳过；
+    # 结果按平台顺序合并。
+    async def _run() -> tuple[dict[str, Any], dict[str, list[str]], list[dict[str, Any]]]:
+        platform_failures = dict(state.get("platform_failures") or {})
+
+        async def _insights_for_platform(
+            platform_code: str,
+        ) -> tuple[dict[str, Any], dict[str, list[str]], list[dict[str, Any]]]:
             metrics_dict = (state.get("platform_metrics") or {}).get(platform_code)
             if not metrics_dict:
-                continue
+                return {}, {}, []
             if platform_failures.get(platform_code):
-                continue
+                return {}, {}, []
 
+            platform_insights: dict[str, Any] = {}
+            local_failures: dict[str, list[str]] = {}
+            execution_records: list[dict[str, Any]] = []
             metrics = _deserialize_platform_metrics(metrics_dict)
             summary = _metrics_summary(metrics)
-            platform_failures.setdefault(platform_code, [])
+            local_failures.setdefault(platform_code, [])
 
             for template_key, agent_code, schema in (
                 ("assess_risk", "assess_risk", RiskAssessmentOutput),
@@ -449,7 +529,9 @@ def generate_insights(state: AnalysisState, *, llm_client: LLMClientProtocol) ->
                     request_id=f"run-{state['run_id']}-{platform_code}-{agent_code}",
                     extra_body=_disable_thinking_extra_body(),
                 )
+                started_at = _store_now()
                 result = await _safe_generate_structured(llm_client, request)
+                finished_at = _store_now()
                 execution_records.append(
                     _execution_record_from_result(
                         run_id=state["run_id"],
@@ -457,10 +539,14 @@ def generate_insights(state: AnalysisState, *, llm_client: LLMClientProtocol) ->
                         agent_code=agent_code,
                         request=request,
                         result=result,
+                        started_at=started_at,
+                        finished_at=finished_at,
                     )
                 )
                 if isinstance(result, AgentLLMFailure):
-                    _append_platform_failure(platform_failures, platform_code, agent_code)
+                    _append_platform_failure(
+                        local_failures, platform_code, agent_code
+                    )
                     if _is_fast_fail_failure(result):
                         break
                     continue
@@ -473,13 +559,37 @@ def generate_insights(state: AnalysisState, *, llm_client: LLMClientProtocol) ->
                         result.parsed.model_dump()
                     )
 
-        return platform_insights, platform_failures, execution_records
+            return platform_insights, local_failures, execution_records
+
+        concurrency = get_settings().ANALYSIS_LLM_MAX_CONCURRENCY
+        results = await gather_bounded(
+            list(state["platform_codes"]),
+            _insights_for_platform,
+            limit=concurrency,
+        )
+
+        platform_insights: dict[str, Any] = {}
+        merged_failures = dict(platform_failures)
+        execution_records: list[dict[str, Any]] = []
+        for platform_code, (insights, local_failures, records) in zip(
+            state["platform_codes"], results
+        ):
+            platform_insights.update(insights)
+            for failure_platform, codes in local_failures.items():
+                merged_failures.setdefault(failure_platform, []).extend(codes)
+            execution_records.extend(records)
+
+        return platform_insights, merged_failures, execution_records
 
     platform_insights, platform_failures, execution_records = asyncio.run(_run())
     return {
         "platform_insights": platform_insights,
         "platform_failures": platform_failures,
         "execution_records": state.get("execution_records", []) + execution_records,
+        "stage_durations_ms": {
+            **state.get("stage_durations_ms", {}),
+            "generate_insights": _stage_duration_ms(stage_started),
+        },
     }
 
 
@@ -497,6 +607,7 @@ def extract_brand_sentiment(
     if state.get("analysis_status") == "skipped":
         return {}
 
+    stage_started = time.perf_counter_ns()
     from app.geo_monitoring.services.brand_sentiment import (
         extract_observation_brand_sentiments_for_run,
     )
@@ -512,7 +623,16 @@ def extract_brand_sentiment(
             competitor_brand_ids=tuple(state.get("competitor_brand_ids") or ()),
         )
     )
-    return {"brand_sentiment_summary": summary}
+    # 品牌情绪 job 数 = 实际发起 LLM 的品牌级任务（成功 + 失败）
+    sentiment_job_count = summary["extracted_count"] + summary["failed_count"]
+    return {
+        "brand_sentiment_summary": summary,
+        "sentiment_job_count": sentiment_job_count,
+        "stage_durations_ms": {
+            **state.get("stage_durations_ms", {}),
+            "extract_brand_sentiment": _stage_duration_ms(stage_started),
+        },
+    }
 
 
 # 将分析结果持久化到数据库并更新运行状态
@@ -528,7 +648,24 @@ def _orchestrator_started_at(run: MonitorRun) -> datetime | None:
         return None
 
 
+def _write_analysis_runtime_stats(
+    run: MonitorRun,
+    state: AnalysisState,
+    *,
+    stage_durations_ms: dict[str, int],
+) -> None:
+    """把本次分析的分阶段耗时与统计写入 run.result_json.analysis_runtime。"""
+    runtime = read_analysis_runtime(run)
+    runtime["stage_durations_ms"] = stage_durations_ms
+    runtime["llm_call_counts"] = len(state.get("execution_records") or [])
+    runtime["valid_answer_count"] = int(state.get("valid_answer_count") or 0)
+    runtime["platform_count"] = len(state.get("platform_codes") or [])
+    runtime["sentiment_job_count"] = int(state.get("sentiment_job_count") or 0)
+    write_analysis_runtime(run, runtime)
+
+
 def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
+    stage_started = time.perf_counter_ns()
     run_id = state["run_id"]
     now = _store_now()
     run = db.execute(
@@ -548,6 +685,14 @@ def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
             started_at=started,
             finished_at=now,
             input_snapshot={"reason": state.get("skip_reason")},
+        )
+        _write_analysis_runtime_stats(
+            run,
+            state,
+            stage_durations_ms={
+                **state.get("stage_durations_ms", {}),
+                "persist_results": _stage_duration_ms(stage_started),
+            },
         )
         run.analysis_status = "skipped"
         db.commit()
@@ -582,8 +727,7 @@ def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
             error_message=",".join(failures) if failures else None,
         )
 
-    for record in state.get("execution_records") or []:
-        _upsert_execution(db, **record)
+    upsert_execution_records(db, state.get("execution_records") or [])
 
     if partial_platforms and completed_platforms:
         analysis_status = "partial_success"
@@ -631,6 +775,14 @@ def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
             finished_at=now,
         )
 
+    _write_analysis_runtime_stats(
+        run,
+        state,
+        stage_durations_ms={
+            **state.get("stage_durations_ms", {}),
+            "persist_results": _stage_duration_ms(stage_started),
+        },
+    )
     run.analysis_status = analysis_status
     db.commit()
     return {"analysis_status": analysis_status}
@@ -840,8 +992,9 @@ def _execution_record_from_result(
     agent_code: str,
     request: AgentLLMRequest,
     result: AgentLLMResult | AgentLLMFailure,
+    started_at: datetime,
+    finished_at: datetime,
 ) -> dict[str, Any]:
-    now = _store_now()
     if isinstance(result, AgentLLMFailure):
         return {
             "run_id": run_id,
@@ -860,8 +1013,8 @@ def _execution_record_from_result(
             "prompt_tokens": None,
             "completion_tokens": None,
             "error_message": result.error_message,
-            "started_at": now,
-            "finished_at": now,
+            "started_at": started_at,
+            "finished_at": finished_at,
         }
 
     return {
@@ -877,30 +1030,13 @@ def _execution_record_from_result(
         "prompt_tokens": result.prompt_tokens,
         "completion_tokens": result.completion_tokens,
         "error_message": None,
-        "started_at": now,
-        "finished_at": now,
+        "started_at": started_at,
+        "finished_at": finished_at,
     }
 
 
-# 插入或更新 Agent 执行审计记录（保留历史快照）
-def _upsert_execution(db: Session, **fields: Any) -> None:
-    existing = db.execute(
-        select(AgentExecution).where(
-            AgentExecution.run_id == fields["run_id"],
-            AgentExecution.agent_code == fields["agent_code"],
-            AgentExecution.schema_version == fields.get("schema_version", SCHEMA_VERSION),
-            AgentExecution.platform_code.is_(None)
-            if fields.get("platform_code") is None
-            else AgentExecution.platform_code == fields["platform_code"],
-            AgentExecution.is_deleted.is_(False),
-        )
-    ).scalar_one_or_none()
-
-    if existing is None:
-        db.add(AgentExecution(**fields))
-        db.flush()
-        return
-
+# 把新快照合并进现有执行记录行，保留旧快照到 execution_history（内容与顺序递增）
+def _merge_execution_record(existing: AgentExecution, fields: Mapping[str, Any]) -> None:
     history = list((existing.input_snapshot or {}).get("execution_history") or [])
     history.append(
         {
@@ -924,3 +1060,74 @@ def _upsert_execution(db: Session, **fields: Any) -> None:
     existing.error_message = fields.get("error_message")
     existing.started_at = fields.get("started_at")
     existing.finished_at = fields.get("finished_at")
+
+
+def _execution_key(fields: Mapping[str, Any]) -> tuple[int, str, str, str | None]:
+    return (
+        fields["run_id"],
+        fields["agent_code"],
+        fields.get("schema_version", SCHEMA_VERSION),
+        fields.get("platform_code"),
+    )
+
+
+# 插入或更新 Agent 执行审计记录（保留历史快照；单行调用方继续使用）
+def _upsert_execution(db: Session, **fields: Any) -> None:
+    existing = db.execute(
+        select(AgentExecution).where(
+            AgentExecution.run_id == fields["run_id"],
+            AgentExecution.agent_code == fields["agent_code"],
+            AgentExecution.schema_version == fields.get("schema_version", SCHEMA_VERSION),
+            AgentExecution.platform_code.is_(None)
+            if fields.get("platform_code") is None
+            else AgentExecution.platform_code == fields["platform_code"],
+            AgentExecution.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+
+    if existing is None:
+        db.add(AgentExecution(**fields))
+        db.flush()
+        return
+    _merge_execution_record(existing, fields)
+
+
+def upsert_execution_records(
+    db: Session, records: Sequence[Mapping[str, Any]]
+) -> None:
+    """按唯一键批量 upsert AgentExecution 执行记录。
+
+    同 run 的全部 records 只查询一次现有行（候选键全覆盖），内存中按键合并，
+    保留 execution_history 内容与顺序；最后统一 flush，供 persist_results 批量落库。
+    """
+    if not records:
+        return
+    run_ids = {record["run_id"] for record in records}
+    agent_codes = {record["agent_code"] for record in records}
+    schema_versions = {
+        record.get("schema_version", SCHEMA_VERSION) for record in records
+    }
+    existing_by_key: dict[tuple[int, str, str, str | None], AgentExecution] = {}
+    for row in db.execute(
+        select(AgentExecution).where(
+            AgentExecution.run_id.in_(list(run_ids) or [-1]),
+            AgentExecution.agent_code.in_(list(agent_codes) or [-1]),
+            AgentExecution.schema_version.in_(list(schema_versions) or [-1]),
+            AgentExecution.is_deleted.is_(False),
+        )
+    ).scalars().all():
+        existing_by_key[_execution_key(
+            {
+                "run_id": row.run_id,
+                "agent_code": row.agent_code,
+                "schema_version": row.schema_version,
+                "platform_code": row.platform_code,
+            }
+        )] = row
+    for fields in records:
+        existing = existing_by_key.get(_execution_key(fields))
+        if existing is None:
+            db.add(AgentExecution(**fields))
+            continue
+        _merge_execution_record(existing, fields)
+    db.flush()

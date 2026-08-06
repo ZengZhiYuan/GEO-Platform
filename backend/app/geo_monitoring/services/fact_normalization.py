@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -25,6 +27,7 @@ from app.geo_monitoring.observation_models import (
     CURRENT_NORMALIZATION_VERSION,
     BrandIdentityAlias,
     Observation,
+    ObservationAnalysisState,
     ObservationBrand,
     ObservationCitation,
     RunBrandScope,
@@ -32,7 +35,11 @@ from app.geo_monitoring.observation_models import (
 from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
 from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.repositories.brand_facts import BrandFactInput
+from app.geo_monitoring.repositories.observations import ANALYSIS_STATE_UNSEEN
 from app.geo_monitoring.services.brand_matcher import match_brand_text
+
+# Run 级预加载的 AnalysisState 候选键（analyzer_code, observation_id）→ 行或 None（确认不存在）
+AnalysisStatesByKey = dict[tuple[str, int], Any]
 
 
 @dataclass(frozen=True)
@@ -77,6 +84,7 @@ def set_observation_analysis_state(
     error_code: str | None = None,
     error_message: str | None = None,
     observation_brand_id: int | None = None,
+    existing: Any = ANALYSIS_STATE_UNSEEN,
 ) -> None:
     observation_repo.set_observation_analysis_state(
         db,
@@ -87,6 +95,7 @@ def set_observation_analysis_state(
         error_code=error_code,
         error_message=error_message,
         observation_brand_id=observation_brand_id,
+        existing=existing,
     )
 
 
@@ -177,6 +186,7 @@ def normalize_observation_citations(
     classified: Sequence[ClassifiedCitation],
     *,
     classifier_version: int,
+    existing_state: Any = ANALYSIS_STATE_UNSEEN,
 ) -> None:
     rows = build_citation_rows(
         classified,
@@ -190,6 +200,7 @@ def normalize_observation_citations(
         analyzer_code="citation",
         status="success",
         analysis_version=classifier_version,
+        existing=existing_state,
     )
 
 
@@ -243,10 +254,13 @@ def _match_configured_scopes(
     db: Session,
     text: str,
     scopes: Sequence[RunBrandScope],
+    *,
+    aliases_by_identity: Mapping[int, Sequence[BrandIdentityAlias]] | None = None,
 ) -> dict[int, _ScopeMatchResult]:
     """按 RunBrandScope snapshot + BrandIdentityAlias 匹配；不读 live Brand/Alias。"""
     configured = _configured_scopes(scopes)
-    aliases_by_identity = _load_frozen_aliases(db, configured)
+    if aliases_by_identity is None:
+        aliases_by_identity = _load_frozen_aliases(db, configured)
     results: dict[int, _ScopeMatchResult] = {}
     for scope in configured:
         frozen_aliases = _frozen_match_aliases(
@@ -270,10 +284,13 @@ def _match_configured_scopes(
 def _build_provider_name_index_from_scopes(
     db: Session,
     scopes: Sequence[RunBrandScope],
+    *,
+    aliases_by_identity: Mapping[int, Sequence[BrandIdentityAlias]] | None = None,
 ) -> dict[str, int]:
     """normalized provider name → configured_brand_id_snapshot（冻结别名）。"""
     configured = _configured_scopes(scopes)
-    aliases_by_identity = _load_frozen_aliases(db, configured)
+    if aliases_by_identity is None:
+        aliases_by_identity = _load_frozen_aliases(db, configured)
     index: dict[str, int] = {}
     for scope in configured:
         brand_id = scope.configured_brand_id_snapshot
@@ -297,10 +314,13 @@ def _normalize_local_brand_facts(
     *,
     scopes: Sequence[RunBrandScope],
     analysis_version: int,
+    aliases_by_identity: Mapping[int, Sequence[BrandIdentityAlias]] | None = None,
 ) -> list[ObservationBrand]:
     configured = _configured_scopes(scopes)
     text = observation.normalized_text or observation.raw_text or ""
-    matches = _match_configured_scopes(db, text, configured)
+    matches = _match_configured_scopes(
+        db, text, configured, aliases_by_identity=aliases_by_identity
+    )
     rank_items = [
         (
             scope.id,
@@ -338,13 +358,18 @@ def _normalize_provider_brand_facts(
     *,
     scopes: Sequence[RunBrandScope],
     analysis_version: int,
+    aliases_by_identity: Mapping[int, Sequence[BrandIdentityAlias]] | None = None,
 ) -> list[ObservationBrand]:
     configured = _configured_scopes(scopes)
     text = observation.normalized_text or observation.raw_text or ""
-    matches = _match_configured_scopes(db, text, configured)
+    matches = _match_configured_scopes(
+        db, text, configured, aliases_by_identity=aliases_by_identity
+    )
 
     payload = extract_provider_ranking_payload(observation.raw_response_json)
-    brand_id_by_name = _build_provider_name_index_from_scopes(db, configured)
+    brand_id_by_name = _build_provider_name_index_from_scopes(
+        db, configured, aliases_by_identity=aliases_by_identity
+    )
     target_scope = next(
         (scope for scope in configured if scope.brand_role == "target"),
         None,
@@ -355,6 +380,7 @@ def _normalize_provider_brand_facts(
             observation,
             scopes=scopes,
             analysis_version=analysis_version,
+            aliases_by_identity=aliases_by_identity,
         )
 
     items = merge_provider_rankings(
@@ -474,13 +500,19 @@ def normalize_observation_brand_facts(
     collection_source: str,
     analysis_version: int,
     commit_failed_state: bool = True,
+    run: MonitorRun | None = None,
+    scopes: Sequence[RunBrandScope] | None = None,
+    aliases_by_identity: Mapping[int, Sequence[BrandIdentityAlias]] | None = None,
+    existing_state: Any = ANALYSIS_STATE_UNSEEN,
 ) -> list[ObservationBrand]:
-    run = db.get(MonitorRun, observation.run_id)
     if run is None:
-        raise ValueError(f"run not found for observation {observation.id}")
-    scopes = brand_facts_repo.list_run_brand_scopes(db, run.id)
-    if not scopes:
-        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        run = db.get(MonitorRun, observation.run_id)
+        if run is None:
+            raise ValueError(f"run not found for observation {observation.id}")
+    if scopes is None:
+        scopes = brand_facts_repo.list_run_brand_scopes(db, run.id)
+        if not scopes:
+            scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
 
     try:
         if collection_source == "molizhishu":
@@ -490,6 +522,7 @@ def normalize_observation_brand_facts(
                 run,
                 scopes=scopes,
                 analysis_version=analysis_version,
+                aliases_by_identity=aliases_by_identity,
             )
         else:
             rows = _normalize_local_brand_facts(
@@ -497,6 +530,7 @@ def normalize_observation_brand_facts(
                 observation,
                 scopes=scopes,
                 analysis_version=analysis_version,
+                aliases_by_identity=aliases_by_identity,
             )
         set_observation_analysis_state(
             db,
@@ -504,6 +538,7 @@ def normalize_observation_brand_facts(
             analyzer_code="brand",
             status="success",
             analysis_version=analysis_version,
+            existing=existing_state,
         )
         return rows
     except Exception as exc:  # noqa: BLE001 — analyzer 失败写入状态
@@ -547,8 +582,55 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
         .scalars()
         .all()
     )
+    if not observations:
+        return
+    observation_ids = [observation.id for observation in observations]
     collection_source = run.collection_source or "official"
     analysis_version = run.normalization_version or CURRENT_NORMALIZATION_VERSION
+
+    # Run 级预加载：品牌 scope、冻结别名、引用骨架、brand/citation AnalysisState
+    # 各查一次；候选键全覆盖（未命中即确认不存在），不在 Observation 循环内重复查询。
+    scopes = brand_facts_repo.list_run_brand_scopes(db, run.id)
+    if not scopes:
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+    aliases_by_identity = _load_frozen_aliases(db, scopes)
+    citations_by_observation: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for citation in db.execute(
+        select(ObservationCitation).where(
+            ObservationCitation.observation_id.in_(observation_ids or [-1])
+        )
+    ).scalars().all():
+        citations_by_observation[citation.observation_id].append(
+            {
+                "citation_no": citation.citation_no,
+                "title": citation.title,
+                "url": citation.url,
+                "domain": citation.domain,
+                "normalized_url": citation.normalized_url,
+                "normalized_domain": citation.normalized_domain,
+                "source_type": citation.source_type,
+                "quoted_text": citation.quoted_text,
+                "site_name": citation.site_name,
+                "icon_url": citation.icon_url,
+                "is_citation": citation.is_citation,
+            }
+        )
+    analysis_states: AnalysisStatesByKey = {}
+    for state_row in db.execute(
+        select(ObservationAnalysisState).where(
+            ObservationAnalysisState.observation_id.in_(observation_ids or [-1]),
+            ObservationAnalysisState.analyzer_code.in_(["brand", "citation"]),
+            ObservationAnalysisState.observation_brand_id.is_(None),
+        )
+    ).scalars().all():
+        analysis_states[(state_row.analyzer_code, state_row.observation_id)] = state_row
+    for observation_id in observation_ids:
+        analysis_states.setdefault(("brand", observation_id), None)
+        analysis_states.setdefault(("citation", observation_id), None)
+
+    def _existing_state(analyzer_code: str, observation_id: int) -> Any:
+        return analysis_states.get((analyzer_code, observation_id), ANALYSIS_STATE_UNSEEN)
+
     for observation in observations:
         observation_id = observation.id
         try:
@@ -559,6 +641,10 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
                     collection_source=collection_source,
                     analysis_version=analysis_version,
                     commit_failed_state=False,
+                    run=run,
+                    scopes=scopes,
+                    aliases_by_identity=aliases_by_identity,
+                    existing_state=_existing_state("brand", observation_id),
                 )
         except Exception as exc:  # noqa: BLE001 — brand savepoint 已回滚
             _commit_analysis_state_independently(
@@ -573,15 +659,7 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
             # 品牌失败仍尝试引用归一化（独立 savepoint）
         try:
             with db.begin_nested():
-                existing = list(
-                    db.execute(
-                        select(ObservationCitation).where(
-                            ObservationCitation.observation_id == observation.id
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
+                existing = citations_by_observation.get(observation.id, ())
                 classified = build_classified_observation_citations(existing)
                 if classified:
                     normalize_observation_citations(
@@ -589,6 +667,7 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
                         observation,
                         classified,
                         classifier_version=CURRENT_CITATION_CLASSIFIER_VERSION,
+                        existing_state=_existing_state("citation", observation_id),
                     )
                 else:
                     set_observation_analysis_state(
@@ -597,6 +676,7 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
                         analyzer_code="citation",
                         status="success",
                         analysis_version=CURRENT_CITATION_CLASSIFIER_VERSION,
+                        existing=_existing_state("citation", observation_id),
                     )
         except Exception as exc:  # noqa: BLE001 — citation savepoint 已回滚
             _commit_analysis_state_independently(

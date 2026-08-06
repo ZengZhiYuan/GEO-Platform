@@ -23,6 +23,9 @@ from app.geo_monitoring.observation_models import (
 )
 from app.geo_monitoring.services.prompts import PromptBrandMatch
 
+# AnalysisState 预加载三态：行对象=已存在；None=已确认不存在；该哨兵=未预加载（默认查询）
+ANALYSIS_STATE_UNSEEN: Any = object()
+
 
 def list_observations(db: Session, run_id: int) -> list[Observation]:
     return list(
@@ -180,20 +183,30 @@ def set_observation_analysis_state(
     error_code: str | None = None,
     error_message: str | None = None,
     observation_brand_id: int | None = None,
+    existing: Any = ANALYSIS_STATE_UNSEEN,
 ) -> ObservationAnalysisState:
-    """Upsert Observation 级（或品牌级）analyzer 状态。"""
+    """Upsert Observation 级（或品牌级）analyzer 状态。
+
+    批量场景可注入已预加载的 ``existing`` 行避免逐条 SELECT：
+    传行对象按行更新；传 ``None`` 表示已确认不存在、直接插入；
+    不传则按唯一键查询后 upsert（默认）。
+    """
     now = now_store()
-    query = select(ObservationAnalysisState).where(
-        ObservationAnalysisState.observation_id == observation_id,
-        ObservationAnalysisState.analyzer_code == analyzer_code,
-    )
-    if observation_brand_id is None:
-        query = query.where(ObservationAnalysisState.observation_brand_id.is_(None))
-    else:
-        query = query.where(
-            ObservationAnalysisState.observation_brand_id == observation_brand_id
+    if existing is ANALYSIS_STATE_UNSEEN:
+        query = select(ObservationAnalysisState).where(
+            ObservationAnalysisState.observation_id == observation_id,
+            ObservationAnalysisState.analyzer_code == analyzer_code,
         )
-    existing = db.execute(query).scalar_one_or_none()
+        if observation_brand_id is None:
+            query = query.where(
+                ObservationAnalysisState.observation_brand_id.is_(None)
+            )
+        else:
+            query = query.where(
+                ObservationAnalysisState.observation_brand_id
+                == observation_brand_id
+            )
+        existing = db.execute(query).scalar_one_or_none()
     if existing is None:
         existing = ObservationAnalysisState(
             id=next_segment_id(),
