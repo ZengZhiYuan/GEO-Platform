@@ -190,6 +190,8 @@ def test_metric_covering_adds_explain_justified_indexes_only():
         upgrade_body,
     )
     assert created == COVERING_INDEX_NAMES
+    # 已存在索引的环境（版本仍停在 0030）可幂等通过，避免 DuplicateTable 阻断部署
+    assert upgrade_body.count("if_not_exists=True") == len(COVERING_INDEX_NAMES)
 
     assert "is_mentioned = true" in upgrade_body or "is_mentioned = 1" in upgrade_body
     assert "rank_no IS NOT NULL" in upgrade_body
