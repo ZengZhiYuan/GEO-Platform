@@ -994,6 +994,7 @@ def list_brand_sentiment_phrases(
                 Observation.platform_code,
                 Observation.prompt_id,
                 Observation.run_id,
+                Observation.collected_at,
             )
             .join(
                 ObservationBrand,
@@ -1007,7 +1008,14 @@ def list_brand_sentiment_phrases(
     )
 
     groups: dict[tuple[str, str], dict[str, Any]] = {}
-    for phrase, observation_id, platform_code, prompt_id, run_id_value in phrase_rows:
+    for (
+        phrase,
+        observation_id,
+        platform_code,
+        prompt_id,
+        run_id_value,
+        collected_at,
+    ) in phrase_rows:
         key = (phrase.sentiment, phrase.normalized_phrase)
         bucket = groups.setdefault(
             key,
@@ -1023,6 +1031,11 @@ def list_brand_sentiment_phrases(
         bucket["answer_ids"].add(observation_id)
         bucket["raw_phrases"].add(phrase.raw_phrase)
         bucket["platforms"][platform_code].add(observation_id)
+        if collected_at and (
+            bucket["latest_seen_at"] is None
+            or collected_at > bucket["latest_seen_at"]
+        ):
+            bucket["latest_seen_at"] = collected_at
 
     items = []
     for bucket in groups.values():
