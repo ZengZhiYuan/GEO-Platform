@@ -14,7 +14,9 @@ from urllib.parse import unquote
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.id_generator_runtime import next_segment_ids
+from app.geo_monitoring.agents.concurrency import gather_bounded
 from app.geo_monitoring.agents.llm import (
     AgentLLMFailure,
     AgentLLMRequest,
@@ -32,10 +34,12 @@ from app.geo_monitoring.observation_models import (
     BrandIdentityAlias,
     BrandSentimentPhrase,
     Observation,
+    ObservationAnalysisState,
     ObservationBrand,
     RunBrandScope,
 )
 from app.geo_monitoring.repositories import observations as observation_repo
+from app.geo_monitoring.repositories.observations import ANALYSIS_STATE_UNSEEN
 from app.geo_monitoring.schemas import SentimentLabel
 from app.geo_monitoring.services.metric_engine import aggregate_metrics
 from app.geo_monitoring.services.observation_readers import (
@@ -162,6 +166,7 @@ def persist_observation_brand_sentiment_success(
     brand_terms: Sequence[str] | None = None,
     answer_text: str | None = None,
     analysis_version: int = CURRENT_SENTIMENT_ANALYSIS_VERSION,
+    analysis_state: ObservationAnalysisState | None = None,
 ) -> SentimentLabel:
     """成功路径：写短语、汇总标签、品牌级 AnalysisState=success。"""
     terms = list(brand_terms or ())
@@ -229,6 +234,7 @@ def persist_observation_brand_sentiment_success(
         status="success",
         analysis_version=analysis_version,
         observation_brand_id=observation_brand.id,
+        existing=analysis_state,
     )
     db.flush()
     return label
@@ -243,6 +249,7 @@ def persist_observation_brand_sentiment_failure(
     error_message: str | None,
     status: str = "failed",
     analysis_version: int = CURRENT_SENTIMENT_ANALYSIS_VERSION,
+    analysis_state: ObservationAnalysisState | None = None,
 ) -> None:
     """失败/跳过：清空短语，label 保持 NULL，不调用成功汇总。"""
     observation_repo.replace_sentiment_phrases_for_brand(db, observation_brand.id, [])
@@ -257,6 +264,7 @@ def persist_observation_brand_sentiment_failure(
         error_code=error_code,
         error_message=error_message,
         observation_brand_id=observation_brand.id,
+        existing=analysis_state,
     )
     db.flush()
 
@@ -278,13 +286,14 @@ def _disable_thinking_extra_body() -> dict[str, bool]:
 
 
 def _brand_terms_for_scope(
-    db: Session,
     scope: RunBrandScope,
     *,
     brand_names: dict[int, str],
     target_brand_id: int | None,
     target_aliases: tuple[str, ...],
+    identity_aliases: Sequence[BrandIdentityAlias] = (),
 ) -> list[str]:
+    """构建品牌术语表；identity_aliases 为 Run 级预加载的 BrandIdentityAlias 列表。"""
     terms: list[str] = []
     display = (scope.display_name_snapshot or "").strip()
     if display:
@@ -299,16 +308,7 @@ def _brand_terms_for_scope(
                 token = (alias or "").strip()
                 if token and token not in terms:
                     terms.append(token)
-    aliases = list(
-        db.execute(
-            select(BrandIdentityAlias).where(
-                BrandIdentityAlias.brand_identity_id == scope.brand_identity_id
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for alias in aliases:
+    for alias in identity_aliases:
         token = (alias.raw_name or "").strip()
         if token and token not in terms:
             terms.append(token)
@@ -349,8 +349,10 @@ async def extract_observation_brand_sentiments_for_run(
 ) -> dict[str, Any]:
     """新 schema：按已提及 ObservationBrand 提取情感事实。
 
-    读阶段物化后立即结束事务；LLM await 期间不持有 DB 事务；
-    每个品牌短事务落库并立即 commit。
+    读阶段一次性物化（Observation / Prompt / RunBrandScope / ObservationBrand /
+    BrandIdentityAlias 各一次）后立即结束事务；LLM 以
+    ANALYSIS_LLM_MAX_CONCURRENCY 为上限受控并行，await 期间不持有 DB 事务；
+    完成后串行落库，每个品牌短事务 commit。
     """
     del competitor_brand_ids  # 预留；当前仅依赖 is_mentioned
     jobs: list[_ObservationSentimentJob] = []
@@ -378,12 +380,37 @@ async def extract_observation_brand_sentiments_for_run(
         .all()
     }
 
+    # 批量预加载已提及 ObservationBrand（不随 Observation 数逐条查询）
+    observation_ids = [row.id for row in observations]
+    brands_by_observation: dict[int, list[ObservationBrand]] = defaultdict(list)
+    for brand_row in db.execute(
+        select(ObservationBrand)
+        .where(
+            ObservationBrand.observation_id.in_(observation_ids or [-1]),
+            ObservationBrand.is_mentioned.is_(True),
+        )
+        .order_by(ObservationBrand.observation_id, ObservationBrand.id)
+    ).scalars().all():
+        brands_by_observation[brand_row.observation_id].append(brand_row)
+
+    # 批量预加载 BrandIdentityAlias（按 brand_identity_id 分组，不随 scope 数逐条查询）
+    identity_ids = {
+        scope.brand_identity_id
+        for scope in scopes.values()
+        if scope.brand_identity_id is not None
+    }
+    aliases_by_identity: dict[int, list[BrandIdentityAlias]] = defaultdict(list)
+    for alias in db.execute(
+        select(BrandIdentityAlias).where(
+            BrandIdentityAlias.brand_identity_id.in_(list(identity_ids) or [-1])
+        )
+    ).scalars().all():
+        aliases_by_identity[alias.brand_identity_id].append(alias)
+
     for observation in observations:
         answer_text = str(observation.normalized_text or "")
         prompt = prompts.get(observation.prompt_id)
-        targets = list_sentiment_target_observation_brands(
-            db, observation_id=observation.id
-        )
+        targets = brands_by_observation.get(observation.id)
         if not targets:
             skipped_count += 1
             continue
@@ -401,11 +428,13 @@ async def extract_observation_brand_sentiments_for_run(
                 continue
             brand_terms = tuple(
                 _brand_terms_for_scope(
-                    db,
                     scope,
                     brand_names=brand_names,
                     target_brand_id=target_brand_id,
                     target_aliases=target_aliases,
+                    identity_aliases=aliases_by_identity.get(
+                        scope.brand_identity_id, ()
+                    ),
                 )
             )
             brand_name = brand_terms[0] if brand_terms else scope.display_name_snapshot
@@ -426,13 +455,10 @@ async def extract_observation_brand_sentiments_for_run(
     # 结束读事务：LLM await 前不得持有打开事务
     db.rollback()
 
-    llm_outcomes: list[
-        tuple[
-            _ObservationSentimentJob,
-            AgentLLMResult | AgentLLMFailure | BaseException,
-        ]
-    ] = []
-    for job in jobs:
+    async def _run_sentiment_job(
+        job: _ObservationSentimentJob,
+    ) -> tuple[_ObservationSentimentJob, AgentLLMResult | AgentLLMFailure | BaseException]:
+        """单个品牌级情感 job：只接收物化后的 job 与 LLM client，不接触 DB。"""
         request = AgentLLMRequest(
             template_key=TEMPLATE_KEY,
             variables={
@@ -462,15 +488,58 @@ async def extract_observation_brand_sentiments_for_run(
                 job.observation_brand_id,
                 type(exc).__name__,
             )
-            llm_outcomes.append((job, exc))
-            continue
-        llm_outcomes.append((job, result))
+            return job, exc
+        return job, result
+
+    concurrency = get_settings().ANALYSIS_LLM_MAX_CONCURRENCY
+    llm_outcomes: list[
+        tuple[
+            _ObservationSentimentJob,
+            AgentLLMResult | AgentLLMFailure | BaseException,
+        ]
+    ] = await gather_bounded(jobs, _run_sentiment_job, limit=concurrency)
+
+    # 批量预加载落库目标 ObservationBrand 行（避免逐 job db.get）
+    brand_id_set = {job.observation_brand_id for job in jobs}
+    brand_id_set.update(skip.observation_brand_id for skip in deferred_skips)
+    brand_rows_by_id: dict[int, ObservationBrand] = {
+        row.id: row
+        for row in db.execute(
+            select(ObservationBrand).where(
+                ObservationBrand.id.in_(list(brand_id_set) or [-1])
+            )
+        )
+        .scalars()
+        .all()
+    }
+
+    # 批量预加载 sentiment AnalysisState（避免落库逐 job upsert 查询）
+    existing_states: dict[tuple[int, int | None], ObservationAnalysisState | None] = {}
+    for state_row in db.execute(
+        select(ObservationAnalysisState).where(
+            ObservationAnalysisState.observation_id.in_(observation_ids or [-1]),
+            ObservationAnalysisState.analyzer_code == "sentiment",
+        )
+    ).scalars().all():
+        existing_states[
+            (state_row.observation_id, state_row.observation_brand_id)
+        ] = state_row
+    # 登记全部候选 ObservationBrand 键：无历史状态行即确认不存在（None）
+    for brand_row in brand_rows_by_id.values():
+        existing_states.setdefault(
+            (brand_row.observation_id, brand_row.id), None
+        )
+
+    def _existing_state(observation_id: int, brand_id: int | None):
+        # 候选键均已预加载：命中返回行对象或 None（确认不存在）；
+        # 意外未覆盖的键返回哨兵，由仓储兜底查询。
+        return existing_states.get((observation_id, brand_id), ANALYSIS_STATE_UNSEEN)
 
     extracted_count = 0
     failed_count = 0
 
     for skip in deferred_skips:
-        brand_row = db.get(ObservationBrand, skip.observation_brand_id)
+        brand_row = brand_rows_by_id.get(skip.observation_brand_id)
         if brand_row is None:
             skipped_count += 1
             db.rollback()
@@ -482,12 +551,15 @@ async def extract_observation_brand_sentiments_for_run(
             error_code=skip.error_code,
             error_message=skip.error_message,
             status=skip.status,
+            analysis_state=_existing_state(
+                skip.observation_id, skip.observation_brand_id
+            ),
         )
         db.commit()
         skipped_count += 1
 
     for job, outcome in llm_outcomes:
-        brand_row = db.get(ObservationBrand, job.observation_brand_id)
+        brand_row = brand_rows_by_id.get(job.observation_brand_id)
         if brand_row is None:
             skipped_count += 1
             db.rollback()
@@ -500,6 +572,9 @@ async def extract_observation_brand_sentiments_for_run(
                 observation_brand=brand_row,
                 error_code="exception",
                 error_message=str(outcome)[:500],
+                analysis_state=_existing_state(
+                    job.observation_id, job.observation_brand_id
+                ),
             )
             db.commit()
             failed_count += 1
@@ -512,6 +587,9 @@ async def extract_observation_brand_sentiments_for_run(
                 observation_brand=brand_row,
                 error_code=outcome.error_code,
                 error_message=(outcome.error_message or outcome.error_code)[:500],
+                analysis_state=_existing_state(
+                    job.observation_id, job.observation_brand_id
+                ),
             )
             db.commit()
             failed_count += 1
@@ -542,6 +620,9 @@ async def extract_observation_brand_sentiments_for_run(
                 observation_brand=brand_row,
                 error_code="invalid_evidence",
                 error_message="no valid brand-directed sentiment phrases",
+                analysis_state=_existing_state(
+                    job.observation_id, job.observation_brand_id
+                ),
             )
             db.commit()
             failed_count += 1
@@ -556,6 +637,9 @@ async def extract_observation_brand_sentiments_for_run(
             model_name=outcome.model,
             brand_terms=None,  # 已过滤
             answer_text=None,
+            analysis_state=_existing_state(
+                job.observation_id, job.observation_brand_id
+            ),
         )
         db.commit()
         extracted_count += 1

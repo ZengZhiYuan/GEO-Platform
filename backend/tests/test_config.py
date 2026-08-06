@@ -52,6 +52,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "COLLECTION_RAW_RESPONSE_ENABLED",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
+        "ANALYSIS_LLM_MAX_CONCURRENCY",
         "DOUBAO_ENABLED",
         "DOUBAO_BASE_URL",
         "DOUBAO_MODEL",
@@ -97,6 +98,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "AGENT_LLM_MAX_ATTEMPTS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
+        "ANALYSIS_LLM_MAX_CONCURRENCY",
         "RANK_COMPETITIVENESS_DECAY_FACTOR",
         "AI_GENERATION_LLM_ENABLED",
         "AI_GENERATION_TIMEOUT_SECONDS",
@@ -446,6 +448,7 @@ def test_prod_requires_geo_generate_llm_configuration(tmp_path, field_name, monk
         ("GEO_GENERATE_LLM_TIMEOUT_SECONDS", 0),
         ("GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS", 0),
         ("GEO_GENERATE_AI_SUMMARY_STALE_SECONDS", 0),
+        ("ANALYSIS_LLM_MAX_CONCURRENCY", 0),
     ],
 )
 def test_geo_generate_positive_int_settings_reject_non_positive(

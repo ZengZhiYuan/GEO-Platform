@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
@@ -1335,3 +1336,210 @@ def test_sentiment_phrase_answers_observation_id_drill(client, session_factory):
     assert item["answer_text"]
     assert str(item["answer_text"]).startswith("sent-")
     assert item["normalized_phrase"] == phrase
+
+
+
+def _sentiment_by_brand_for_multi_observation() -> dict[str, BrandSentimentPhrasesLLMOutput]:
+    """多 Observation 测试用：目标/竞品各返回与种子文本匹配的短语。"""
+    return {
+        "杭州宋城": BrandSentimentPhrasesLLMOutput(
+            items=[
+                BrandSentimentPhraseLLMItem(
+                    sentiment="positive",
+                    raw_phrase="体验很好",
+                    normalized_phrase="体验很好",
+                    evidence_text="杭州宋城体验很好",
+                    confidence=0.91,
+                )
+            ]
+        ),
+        "竞品乐园": BrandSentimentPhrasesLLMOutput(
+            items=[
+                BrandSentimentPhraseLLMItem(
+                    sentiment="negative",
+                    raw_phrase="服务很差",
+                    normalized_phrase="服务很差",
+                    evidence_text="竞品乐园服务很差",
+                    confidence=0.88,
+                )
+            ]
+        ),
+    }
+
+
+class _ConcurrentSentimentLLM(SentimentFakeLLM):
+    """统计情感调用并发峰值；调用内可注入固定延迟制造调度窗口。"""
+
+    def __init__(self, *, delay_ticks: int = 1, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.delay_ticks = delay_ticks
+        self.active_calls = 0
+        self.max_active_calls = 0
+
+    async def generate_structured(
+        self, request: AgentLLMRequest
+    ) -> AgentLLMResult | AgentLLMFailure:
+        self.active_calls += 1
+        self.max_active_calls = max(self.max_active_calls, self.active_calls)
+        try:
+            for _ in range(self.delay_ticks):
+                await asyncio.sleep(0)
+            return await super().generate_structured(request)
+        finally:
+            self.active_calls -= 1
+
+
+def _seed_multi_observation_sentiment_run(db, *, observation_count: int = 4) -> dict:
+    """同一 run 下多个 Observation，每个均提及目标与竞品品牌（2 个 job/条）。"""
+    seeded = _seed_fact_sentiment_observation(db)
+    prompt_set_id = db.get(MonitorRun, seeded["run_id"]).prompt_set_id
+    for index in range(1, observation_count):
+        prompt = Prompt(
+            prompt_set_id=prompt_set_id,
+            prompt_code=f"sf{index + 1}",
+            prompt_text="文旅推荐",
+            contains_brand=False,
+            enabled=True,
+            sort_order=index,
+        )
+        db.add(prompt)
+        db.flush()
+        text = f"第{index}条回答：杭州宋城体验很好，竞品乐园服务很差。"
+        observation = Observation(
+            id=next_segment_id(),
+            project_id=seeded["project_id"],
+            run_id=seeded["run_id"],
+            prompt_id=prompt.id,
+            platform_code="sent_fact",
+            status="success",
+            is_valid=True,
+            contains_brand=True,
+            raw_text=text,
+            normalized_text=text,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+        )
+        db.add(observation)
+        db.flush()
+        for scope in seeded["scopes_by_brand"].values():
+            db.add(
+                ObservationBrand(
+                    id=next_segment_id(),
+                    observation_id=observation.id,
+                    run_brand_scope_id=scope.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=0,
+                    rank_no=1,
+                    rank_source="local",
+                    analysis_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+    db.commit()
+    return seeded
+
+
+def test_sentiment_jobs_run_concurrently(session_factory):
+    """多个 ObservationBrand 的情感 job 必须受控并行执行。"""
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_multi_observation_sentiment_run(db, observation_count=4)
+
+        with session_factory() as db:
+            llm = _ConcurrentSentimentLLM(delay_ticks=4, sentiment_by_brand=_sentiment_by_brand_for_multi_observation())
+            summary = _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            assert summary["extracted_count"] == 8
+            assert summary["failed_count"] == 0
+            assert llm.max_active_calls >= 2, "情感 job 必须跨品牌并行执行"
+    finally:
+        shutdown_id_generator()
+
+
+def test_sentiment_job_materialization_has_bounded_select_count(session_factory):
+    """情感 job 物化读查询有固定上界，不随 Observation 数线性增长。"""
+    import asyncio
+    from contextlib import contextmanager
+
+    from sqlalchemy import event
+
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_multi_observation_sentiment_run(db, observation_count=4)
+
+        with session_factory() as db:
+            engine = db.get_bind()
+            counter = SimpleNamespace(count=0)
+
+            def _before(_conn, _cursor, statement, _parameters, _context, _executemany):
+                sql = str(statement).lstrip().lower()
+                if sql.startswith(("select", "with")):
+                    counter.count += 1
+
+            event.listen(engine, "before_cursor_execute", _before)
+            try:
+                llm = SentimentFakeLLM(sentiment_by_brand=_sentiment_by_brand_for_multi_observation())
+                _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            finally:
+                event.remove(engine, "before_cursor_execute", _before)
+
+            assert counter.count <= 8, f"情感 job 物化读查询过多: {counter.count}"
+    finally:
+        shutdown_id_generator()
+
+
+def test_sentiment_jobs_do_not_share_database_session(session_factory):
+    """并发情感 job 的 LLM await 期间不得持有任何 DB 事务。"""
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_multi_observation_sentiment_run(db, observation_count=4)
+
+        with session_factory() as db:
+            llm = SentimentFakeLLM(assert_db_idle=db, sentiment_by_brand=_sentiment_by_brand_for_multi_observation())
+            # 先制造一次读，确保若未结束事务则 in_transaction 为真
+            db.execute(select(ObservationBrand).limit(1)).scalars().first()
+            assert db.in_transaction()
+            _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            assert llm.calls
+            assert llm.llm_saw_open_transaction is False
+    finally:
+        shutdown_id_generator()
+
+
+def test_sentiment_concurrency_one_runs_serially(session_factory, monkeypatch):
+    """ANALYSIS_LLM_MAX_CONCURRENCY=1 时情感 job 严格串行。"""
+    init_segment_ids(session_factory)
+    monkeypatch.setenv("ANALYSIS_LLM_MAX_CONCURRENCY", "1")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+    try:
+        with session_factory() as db:
+            seeded = _seed_multi_observation_sentiment_run(db, observation_count=4)
+
+        with session_factory() as db:
+            llm = _ConcurrentSentimentLLM(delay_ticks=2, sentiment_by_brand=_sentiment_by_brand_for_multi_observation())
+            summary = _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            assert summary["extracted_count"] == 8
+            assert llm.max_active_calls == 1
+    finally:
+        get_settings.cache_clear()
+        shutdown_id_generator()
+
+
+def test_sentiment_jobs_keep_logical_llm_call_count(session_factory):
+    """并行化不改变情感 job 的逻辑 LLM 调用次数（每品牌 job 一次）。"""
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_multi_observation_sentiment_run(db, observation_count=4)
+
+        with session_factory() as db:
+            llm = SentimentFakeLLM(sentiment_by_brand=_sentiment_by_brand_for_multi_observation())
+            summary = _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            assert summary["extracted_count"] == 8
+            assert summary["failed_count"] == 0
+            assert len(llm.calls) == 8
+    finally:
+        shutdown_id_generator()

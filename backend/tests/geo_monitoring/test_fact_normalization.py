@@ -916,3 +916,103 @@ def test_normalize_run_observation_facts_writes_brands_citations_and_states(fact
         ).scalar_one()
         assert brand_state.status == "success"
         assert citation_state.status == "success"
+
+
+def _run_with_observation_count(
+    facts: FactHarness, observation_count: int, *, with_citation: bool
+) -> int:
+    """构造带指定数量成功 Observation 的独立 Run，返回 normalize 期间 SELECT 计数。"""
+    import sqlalchemy as sa
+    from app.core.id_generator_runtime import next_segment_id
+
+    run = MonitorRun(
+        run_no=f"RUN-SELECT-{observation_count}-{'c' if with_citation else 'n'}",
+        project_id=facts.project.id,
+        prompt_set_id=facts.run.prompt_set_id,
+        prompt_set_version="v1",
+        platform_codes=["norm_base"],
+        total_tasks=observation_count,
+        expected_query_count=observation_count,
+        status="analyzing",
+        collection_status="completed",
+        collection_source="official",
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=1,
+        fact_integrity_status="pending",
+    )
+    facts.db.add(run)
+    facts.db.flush()
+    for index in range(observation_count):
+        observation = Observation(
+            id=next_segment_id(),
+            project_id=facts.project.id,
+            run_id=run.id,
+            prompt_id=facts.prompt.id,
+            platform_code=f"sel_p{observation_count}_{index}",
+            status="success",
+            is_valid=True,
+            contains_brand=False,
+            raw_text=f"{facts.competitor.brand_name} 领先，随后是 {facts.target.brand_name}。",
+            normalized_text=(
+                f"{facts.competitor.brand_name} 领先，随后是 {facts.target.brand_name}。"
+            ),
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+        )
+        facts.db.add(observation)
+        if with_citation:
+            facts.db.add(
+                ObservationCitation(
+                    id=next_segment_id(),
+                    observation_id=observation.id,
+                    citation_no=1,
+                    title="官方介绍",
+                    url="https://Example.COM/intro",
+                    domain="Example.COM",
+                    normalized_url="https://example.com/intro",
+                    normalized_domain="example.com",
+                    source_type=None,
+                    is_citation=True,
+                )
+            )
+    brand_facts_repo.freeze_run_brand_scope(facts.db, run)
+    facts.db.commit()
+
+    counter = {"count": 0}
+
+    def _before(
+        _conn, _cursor, statement, _parameters, _context, _executemany
+    ):
+        sql = str(statement).lstrip().lower()
+        if sql.startswith(("select", "with")):
+            counter["count"] += 1
+
+    engine = facts.db.get_bind()
+    sa.event.listen(engine, "before_cursor_execute", _before)
+    try:
+        with facts.session_factory() as db:
+            fact_normalization.normalize_run_observation_facts(db, run.id)
+            db.commit()
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", _before)
+    return counter["count"]
+
+
+def test_normalize_run_observation_facts_select_count_is_bounded(facts):
+    """Run 级预加载：品牌归一化 SELECT 计数固定，不随 Observation 数线性增长。"""
+    single = _run_with_observation_count(facts, 1, with_citation=False)
+    multiple = _run_with_observation_count(facts, 4, with_citation=False)
+    assert single <= 12, f"1 个 Observation 基线 SELECT 过多: {single}"
+    assert multiple <= single + 2, (
+        f"SELECT 随 Observation 数线性增长: {single} -> {multiple}"
+    )
+
+
+def test_normalize_run_observation_facts_citation_preload_is_bounded(facts):
+    """Run 级预加载：引用归一化 SELECT 计数固定，不随 Observation 数线性增长。"""
+    single = _run_with_observation_count(facts, 1, with_citation=True)
+    multiple = _run_with_observation_count(facts, 4, with_citation=True)
+    assert single <= 14, f"1 个带引用 Observation 基线 SELECT 过多: {single}"
+    assert multiple <= single + 2, (
+        f"带引用 SELECT 随 Observation 数线性增长: {single} -> {multiple}"
+    )

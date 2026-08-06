@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import select
 
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401 — register ORM
+from app.geo_monitoring.agents import nodes as nodes_module
 from app.geo_monitoring.agents.llm import (
     AgentLLMFailure,
     AgentLLMRequest,
@@ -69,15 +71,21 @@ class FakeLLMClient:
         *,
         fail_platforms: set[str] | None = None,
         with_sentiment_phrases: bool = False,
+        assert_db_idle: Any | None = None,
     ) -> None:
         self.calls: list[AgentLLMRequest] = []
         self.fail_platforms = fail_platforms or set()
         self.with_sentiment_phrases = with_sentiment_phrases
+        self.assert_db_idle = assert_db_idle
+        self.llm_saw_open_transaction = False
 
     async def generate_structured(
         self, request: AgentLLMRequest
     ) -> AgentLLMResult | AgentLLMFailure:
         self.calls.append(request)
+        if self.assert_db_idle is not None:
+            if self.assert_db_idle.in_transaction():
+                self.llm_saw_open_transaction = True
         platform_code = request.variables.get("platform_code") or ""
         if platform_code in self.fail_platforms:
             return AgentLLMFailure(
@@ -704,5 +712,588 @@ def test_analysis_graph_persists_sentiment_phrases(session_factory):
                 brand.sentiment_label == "positive"
                 for brand in brand_rows
             )
+    finally:
+        shutdown_id_generator()
+
+
+def test_recommendation_and_insight_llm_awaits_outside_db_transaction(session_factory):
+    """P0：推荐分类与平台洞察 LLM await 期间不得持有打开的 DB 事务。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.observation_models import Observation
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = FakeLLMClient()
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen",))
+
+        with session_factory() as db:
+            llm.assert_db_idle = db
+            # 先制造一次读，确保若未结束事务则 in_transaction 为真
+            db.execute(select(Observation).limit(1)).scalars().first()
+            assert db.in_transaction()
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        assert result["analysis_status"] == "completed"
+        assert llm.calls
+        assert llm.llm_saw_open_transaction is False
+    finally:
+        shutdown_id_generator()
+
+
+class _DelayedLLMClient(FakeLLMClient):
+    """每次调用等待固定时长，用于验证执行记录窗口为真实调用前后。"""
+
+    async def generate_structured(
+        self, request: AgentLLMRequest
+    ) -> AgentLLMResult | AgentLLMFailure:
+        await asyncio.sleep(0.03)
+        return await super().generate_structured(request)
+
+
+def test_agent_execution_records_real_call_window(session_factory):
+    """AgentExecution.started_at/finished_at 必须反映真实调用窗口而非同一时刻。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = _DelayedLLMClient()
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen",))
+
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        assert result["analysis_status"] == "completed"
+        with session_factory() as db:
+            records = db.execute(
+                select(AgentExecution).where(
+                    AgentExecution.run_id == seeded["run_id"],
+                    AgentExecution.agent_code.in_(
+                        ["classify_recommendation", "assess_risk", "generate_insights"]
+                    ),
+                )
+            ).scalars().all()
+            assert records, "必须存在 Agent 执行记录"
+            for record in records:
+                assert record.started_at is not None
+                assert record.finished_at is not None
+                window = record.finished_at - record.started_at
+                assert window >= timedelta(milliseconds=25), (
+                    f"{record.agent_code} 记录未反映真实调用窗口: {window}"
+                )
+    finally:
+        shutdown_id_generator()
+
+
+def test_analysis_runtime_contains_stage_durations(session_factory):
+    """analysis_runtime 必须记录各阶段耗时与本次分析统计。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = FakeLLMClient()
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen",))
+
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+        assert result["analysis_status"] == "completed"
+
+        with session_factory() as db:
+            run = db.get(MonitorRun, seeded["run_id"])
+            runtime = (run.result_json or {}).get("analysis_runtime") or {}
+            stage_durations = runtime.get("stage_durations_ms")
+            assert stage_durations is not None, (
+                "analysis_runtime 缺少 stage_durations_ms"
+            )
+            assert set(stage_durations) >= {
+                "load_run_data",
+                "classify_answers",
+                "generate_insights",
+                "extract_brand_sentiment",
+                "persist_results",
+            }
+            assert all(
+                isinstance(value, int) and value >= 0
+                for value in stage_durations.values()
+            )
+            # classify(1) + assess_risk(1) + generate_insights(1)
+            assert runtime.get("llm_call_counts") == 3
+            assert runtime.get("valid_answer_count") == 1
+            assert runtime.get("platform_count") == 1
+            # 文本同时提及目标品牌与竞品 → 2 个品牌情绪 job
+            assert runtime.get("sentiment_job_count") == 2
+    finally:
+        shutdown_id_generator()
+
+
+def test_analysis_calculates_platform_metrics_once(session_factory, monkeypatch):
+    """每个平台只调用一次 compute_platform_metrics（推荐分类之后）。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.agents import nodes
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        call_count = 0
+        original = nodes.compute_platform_metrics
+
+        def counting(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(nodes, "compute_platform_metrics", counting)
+        llm = FakeLLMClient()
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        assert result["analysis_status"] == "completed"
+        assert call_count == 2, f"每个平台必须只计算一次指标，实际 {call_count} 次"
+    finally:
+        shutdown_id_generator()
+
+
+class _NotRecommendLLM(FakeLLMClient):
+    """推荐分类统一返回 NOT_RECOMMEND，其余模板走父类。"""
+
+    async def generate_structured(
+        self, request: AgentLLMRequest
+    ) -> AgentLLMResult | AgentLLMFailure:
+        self.calls.append(request)
+        if self.assert_db_idle is not None:
+            if self.assert_db_idle.in_transaction():
+                self.llm_saw_open_transaction = True
+        if request.template_key == "classify_recommendation":
+            platform_code = request.variables.get("platform_code") or ""
+            return AgentLLMResult(
+                parsed=RecommendationIntentOutput(
+                    intent=RecommendationIntent.NOT_RECOMMEND,
+                    confidence=0.9,
+                    evidence="不推荐目标品牌。",
+                ),
+                prompt_version="1.0.0",
+                input_metadata={
+                    "agent_code": request.agent_code,
+                    "template_key": request.template_key,
+                    "platform_code": platform_code,
+                },
+                model="fake-agent-model",
+                prompt_tokens=12,
+                completion_tokens=8,
+                raw_text="{}",
+            )
+        return await super().generate_structured(request)
+
+
+def test_metrics_use_classified_recommendation_result(session_factory):
+    """指标计算发生在推荐分类之后，agent 推荐口径来自分类结果。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = _NotRecommendLLM()
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen",))
+
+        with session_factory() as db:
+            result = run_analysis(
+                db,
+                seeded["run_id"],
+                llm_client=llm,
+                include_state=True,
+            )
+        assert result["analysis_status"] == "completed"
+
+        state = result["state"]
+        recommendation = state["platform_metrics"]["qwen"]["recommendation"]
+        # NOT_RECOMMEND → agent_recommendation=False → agent 分子为 0
+        assert recommendation["agent_numerator"] == 0
+        assert recommendation["agent_rate"] == "0.000000"
+    finally:
+        shutdown_id_generator()
+
+
+class _ConcurrencyTrackingLLM(FakeLLMClient):
+    """按模板统计并发调用峰值；调用内可注入固定延迟制造调度窗口。"""
+
+    def __init__(self, *, delay_ticks: int = 1, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.delay_ticks = delay_ticks
+        self.active_by_template: dict[str, int] = {}
+        self.max_active_by_template: dict[str, int] = {}
+
+    async def generate_structured(
+        self, request: AgentLLMRequest
+    ) -> AgentLLMResult | AgentLLMFailure:
+        key = request.template_key
+        self.active_by_template[key] = self.active_by_template.get(key, 0) + 1
+        self.max_active_by_template[key] = max(
+            self.max_active_by_template.get(key, 0),
+            self.active_by_template[key],
+        )
+        try:
+            for _ in range(self.delay_ticks):
+                await asyncio.sleep(0)
+            return await super().generate_structured(request)
+        finally:
+            self.active_by_template[key] -= 1
+
+
+def test_recommendation_classification_runs_platforms_concurrently(session_factory):
+    """推荐分类按平台受控并行：两个平台的 classify 必须同时处于活跃调用。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = _ConcurrencyTrackingLLM(delay_ticks=4)
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        assert result["analysis_status"] == "completed"
+        assert (
+            llm.max_active_by_template.get("classify_recommendation", 0) >= 2
+        ), "推荐分类必须跨平台并行执行"
+    finally:
+        shutdown_id_generator()
+
+
+def test_recommendation_fast_failure_skips_only_same_platform(session_factory):
+    """deepseek 快速失败后：跳过 deepseek 剩余回答，不影响 qwen 分类。"""
+    from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
+    from app.geo_monitoring.observation_models import (
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = _ConcurrencyTrackingLLM(fail_platforms={"deepseek"}, delay_ticks=1)
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+            run = db.get(MonitorRun, seeded["run_id"])
+            second_prompt = Prompt(
+                prompt_set_id=run.prompt_set_id,
+                prompt_code="a2",
+                prompt_text="第二个问题？",
+            )
+            db.add(second_prompt)
+            db.flush()
+            db.add(
+                Observation(
+                    id=next_segment_id(),
+                    project_id=seeded["project_id"],
+                    run_id=seeded["run_id"],
+                    prompt_id=second_prompt.id,
+                    platform_code="deepseek",
+                    status="success",
+                    is_valid=True,
+                    contains_brand=False,
+                    raw_text="deepseek 第二个回答，不应触发额外 classify。",
+                    normalized_text="deepseek 第二个回答，不应触发额外 classify。",
+                    model_name="deepseek-model",
+                    collected_at=datetime.now(timezone.utc),
+                    normalization_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+            db.commit()
+
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        deepseek_classify = [
+            call
+            for call in llm.calls
+            if call.template_key == "classify_recommendation"
+            and call.variables.get("platform_code") == "deepseek"
+        ]
+        qwen_classify = [
+            call
+            for call in llm.calls
+            if call.template_key == "classify_recommendation"
+            and call.variables.get("platform_code") == "qwen"
+        ]
+        # 快速失败只跳过同平台剩余回答：deepseek 只调用 1 次，qwen 不受影响
+        assert len(deepseek_classify) == 1
+        assert len(qwen_classify) == 1
+        # 同平台 assess_risk 失败后不调用 generate_insights；qwen 正常完成洞察
+        assert not any(
+            call.template_key == "generate_insights"
+            and call.variables.get("platform_code") == "deepseek"
+            for call in llm.calls
+        )
+        assert any(
+            call.template_key == "generate_insights"
+            and call.variables.get("platform_code") == "qwen"
+            for call in llm.calls
+        )
+        assert result["analysis_status"] == "partial_success"
+    finally:
+        shutdown_id_generator()
+
+
+def test_insights_run_platforms_concurrently(session_factory):
+    """平台洞察按平台受控并行：assess_risk 与 generate_insights 跨平台并发。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = _ConcurrencyTrackingLLM(delay_ticks=4)
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        assert result["analysis_status"] == "completed"
+        assert (
+            llm.max_active_by_template.get("assess_risk", 0) >= 2
+        ), "assess_risk 必须跨平台并行执行"
+        assert (
+            llm.max_active_by_template.get("generate_insights", 0) >= 2
+        ), "generate_insights 必须跨平台并行执行"
+    finally:
+        shutdown_id_generator()
+
+
+def test_insight_agents_remain_ordered_within_platform(session_factory):
+    """同一平台内 assess_risk 必须先于 generate_insights（平台内串行）。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = _ConcurrencyTrackingLLM(delay_ticks=2)
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        assert result["analysis_status"] == "completed"
+        for platform_code in ("qwen", "deepseek"):
+            risk_index = next(
+                i
+                for i, call in enumerate(llm.calls)
+                if call.template_key == "assess_risk"
+                and call.variables.get("platform_code") == platform_code
+            )
+            insight_index = next(
+                i
+                for i, call in enumerate(llm.calls)
+                if call.template_key == "generate_insights"
+                and call.variables.get("platform_code") == platform_code
+            )
+            assert risk_index < insight_index, (
+                f"{platform_code} 平台内 assess_risk 必须先于 generate_insights"
+            )
+    finally:
+        shutdown_id_generator()
+
+
+def test_concurrency_one_preserves_serial_execution(session_factory, monkeypatch):
+    """ANALYSIS_LLM_MAX_CONCURRENCY=1 时所有阶段严格串行。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.core.config import get_settings
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    monkeypatch.setenv("ANALYSIS_LLM_MAX_CONCURRENCY", "1")
+    get_settings.cache_clear()
+    init_segment_ids(session_factory)
+    try:
+        llm = _ConcurrencyTrackingLLM(delay_ticks=2)
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        assert result["analysis_status"] == "completed"
+        assert llm.max_active_by_template.get("classify_recommendation", 0) == 1
+        assert llm.max_active_by_template.get("assess_risk", 0) == 1
+        assert llm.max_active_by_template.get("generate_insights", 0) == 1
+    finally:
+        get_settings.cache_clear()
+        shutdown_id_generator()
+
+
+def test_successful_analysis_keeps_logical_llm_call_count(session_factory):
+    """并行化不改变成功场景的逻辑 LLM 调用次数（每平台 classify + 双洞察）。"""
+    from collections import Counter
+
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = _ConcurrencyTrackingLLM()
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        assert result["analysis_status"] == "completed"
+        counts = Counter(call.template_key for call in llm.calls)
+        # 无 citation 时信源分类不调用 LLM；逻辑调用 = classify + assess_risk + generate_insights
+        assert counts["classify_recommendation"] == 2
+        assert counts["assess_risk"] == 2
+        assert counts["generate_insights"] == 2
+        # 品牌情绪按 ObservationBrand 数调用（2 平台 × 目标品牌/竞品 各 1）
+        assert counts["extract_brand_sentiment_phrases"] == 4
+        assert sum(counts.values()) == 10
+    finally:
+        shutdown_id_generator()
+
+
+def _execution_record(
+    *,
+    run_id: int,
+    platform_code: str | None,
+    agent_code: str,
+    status: str = "success",
+    serial: int = 0,
+) -> dict[str, Any]:
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    return {
+        "run_id": run_id,
+        "platform_code": platform_code,
+        "agent_code": agent_code,
+        "status": status,
+        "schema_version": nodes_module.SCHEMA_VERSION,
+        "input_snapshot": {"serial": serial, "extra": "x"},
+        "output_json": {"out": serial},
+        "model_name": "model",
+        "prompt_version": "1.0.0",
+        "prompt_tokens": 10,
+        "completion_tokens": 20,
+        "error_message": None,
+        "started_at": now,
+        "finished_at": now,
+    }
+
+
+def test_upsert_execution_records_select_count_is_bounded(session_factory):
+    """批量 upsert：同 run 全部 records 只触发一次 SELECT，不随记录数增长。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from sqlalchemy import event
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = FakeLLMClient()
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen", "deepseek"))
+
+        with session_factory() as db:
+            records = [
+                _execution_record(
+                    run_id=seeded["run_id"],
+                    platform_code=code,
+                    agent_code=agent,
+                    serial=index,
+                )
+                for index, (code, agent) in enumerate(
+                    [
+                        ("qwen", "classify_recommendation"),
+                        ("deepseek", "classify_recommendation"),
+                        (None, "analysis_orchestrator"),
+                        ("qwen", "generate_insights"),
+                        ("deepseek", "generate_insights"),
+                    ]
+                )
+            ]
+            counter = {"count": 0}
+
+            def _before(
+                _conn, _cursor, statement, _parameters, _context, _executemany
+            ):
+                sql = str(statement).lstrip().lower()
+                if sql.startswith(("select", "with")):
+                    counter["count"] += 1
+
+            event.listen(db.get_bind(), "before_cursor_execute", _before)
+            try:
+                nodes_module.upsert_execution_records(db, records)
+                db.commit()
+            finally:
+                event.remove(db.get_bind(), "before_cursor_execute", _before)
+            assert counter["count"] <= 1, (
+                f"批量 upsert SELECT 数随记录数增长: {counter['count']}"
+            )
+            rows = db.execute(
+                select(AgentExecution).where(
+                    AgentExecution.run_id == seeded["run_id"]
+                )
+            ).scalars().all()
+            assert len(rows) == 5
+    finally:
+        shutdown_id_generator()
+
+
+def test_upsert_execution_records_merges_and_preserves_history_order(session_factory):
+    """批量 upsert：同键合并为一行，execution_history 保留旧快照且顺序递增。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = FakeLLMClient()
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen",))
+        key = {
+            "run_id": seeded["run_id"],
+            "platform_code": "qwen",
+            "agent_code": "classify_recommendation",
+        }
+
+        with session_factory() as db:
+            nodes_module.upsert_execution_records(
+                db, [_execution_record(**key, status="running", serial=1)]
+            )
+            nodes_module.upsert_execution_records(
+                db, [_execution_record(**key, status="success", serial=2)]
+            )
+            nodes_module.upsert_execution_records(
+                db, [_execution_record(**key, status="failed", serial=3)]
+            )
+            db.commit()
+
+        with session_factory() as db:
+            rows = db.execute(
+                select(AgentExecution).where(
+                    AgentExecution.run_id == seeded["run_id"],
+                    AgentExecution.agent_code == "classify_recommendation",
+                    AgentExecution.platform_code == "qwen",
+                )
+            ).scalars().all()
+            assert len(rows) == 1
+            row = rows[0]
+            assert row.status == "failed"
+            history = (row.input_snapshot or {}).get("execution_history") or []
+            assert len(history) == 2
+            assert [item["status"] for item in history] == ["running", "success"]
+            assert history[0]["output_json"] == {"out": 1}
+            assert history[1]["output_json"] == {"out": 2}
+            assert history[0]["prompt_version"] == "1.0.0"
+            assert history[0]["finished_at"] is not None
+            assert (row.input_snapshot or {}).get("serial") == 3
+            assert row.output_json == {"out": 3}
     finally:
         shutdown_id_generator()
