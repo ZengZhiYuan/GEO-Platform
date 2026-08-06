@@ -12,9 +12,10 @@
 并发：放弃逐项乐观锁（40930 从知识接口移除），靠内容哈希幂等与
 后写覆盖；网络重试相同 md 时零副作用。
 
-AI 归纳（执行器 SPEC §3.2）：短事务认领 rebuilding → 组装后结束事务 →
-事务外 LLM → 要求 LLM md 含全部模板叶标题，缺块则 failed 且不改知识 →
-短事务全量覆盖写 ai 版本并切指针，任务终态 success/failed。
+AI 归纳与删除联动 kb_rebuild：短事务认领 rebuilding → 组装后结束事务 →
+事务外 LLM（无剩余素材则跳过并清空知识）→ 要求 LLM md 含全部模板叶标题，
+缺块则 failed 且不改知识 → 短事务全量覆盖写 ai 版本并切指针，任务终态
+success/failed。删除成功另将素材置 deleted（见删除联动 SPEC）。
 """
 
 from __future__ import annotations
@@ -431,7 +432,7 @@ def _mark_task_terminal(
     return task
 
 
-def _require_ai_summary_claim(
+def _require_kb_rebuild_claim(
     db: Session, *, task_id: int, claimed_updated_at: datetime
 ) -> tuple[BrandKbTask, bool]:
     """终态写入前校验认领世代。
@@ -441,7 +442,7 @@ def _require_ai_summary_claim(
     """
     task = kb_task_repo.get_by_id(db, task_id, for_update=True)
     if task is None:
-        raise BusinessException(message="AI 归纳任务不存在", code=40400)
+        raise BusinessException(message="知识重构任务不存在", code=40400)
     # expire_on_commit=False 时需显式 refresh，避免读到认领后的会话缓存
     db.refresh(task)
     if task.status == "rebuilding" and task.updated_at == claimed_updated_at:
@@ -449,9 +450,246 @@ def _require_ai_summary_claim(
     if task.status in _TERMINAL_TASK_STATUSES:
         return task, False
     raise BusinessException(
-        message="AI 归纳任务执行中",
+        message="知识重构任务执行中",
         code=40943,
         status_code=409,
+    )
+
+
+def _clear_all_knowledge_items(
+    db: Session, *, project_id: int, brand_id: int
+) -> None:
+    """删除最后一份素材：全量清空模板知识项（历史版本保留）。"""
+    items = ensure_template_items(db, project_id, brand_id)
+    for item in items:
+        if item.status == "empty" and item.current_revision_id is None:
+            if item.update_mode != "auto":
+                kb_item_repo.update_item_fields(db, item, update_mode="auto")
+            continue
+        kb_item_repo.update_item_fields(
+            db,
+            item,
+            status="empty",
+            update_mode="auto",
+            current_revision_id=None,
+        )
+
+
+def _execute_claimed_kb_rebuild(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    task: BrandKbTask,
+    claimed_updated_at: datetime,
+    material_rows: list[Any],
+    llm: Any,
+) -> BrandKbTask:
+    """已认领任务：有素材则 LLM 全量覆盖；无素材则清空知识。"""
+    task_id = task.id
+
+    if not material_rows:
+        task, owns = _require_kb_rebuild_claim(
+            db, task_id=task_id, claimed_updated_at=claimed_updated_at
+        )
+        if not owns:
+            return task
+        try:
+            _clear_all_knowledge_items(db, project_id=project_id, brand_id=brand_id)
+            return _mark_task_terminal(db, task, status="success")
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            message = str(exc) or type(exc).__name__
+            task, owns = _require_kb_rebuild_claim(
+                db, task_id=task_id, claimed_updated_at=claimed_updated_at
+            )
+            if not owns:
+                return task
+            return _mark_task_terminal(
+                db, task, status="failed", error_message=message
+            )
+
+    # 事务外：组装输入后结束读事务，再 LLM + 完整性预检（不得持有开放事务）
+    try:
+        ensure_template_items(db, project_id, brand_id)
+        template_md = get_knowledge_markdown(db, project_id=project_id)
+        ordered_rows = sorted(material_rows, key=lambda m: m.id)
+        material_texts = [
+            (row.parsed_content or "").strip() for row in ordered_rows
+        ]
+        user_prompt = build_ai_summarize_user_prompt(
+            template_md=template_md,
+            material_texts=material_texts,
+        )
+        db.commit()
+        llm_md = llm.generate_text(
+            system_prompt=AI_SUMMARIZE_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+        )
+        if not (llm_md or "").strip():
+            raise GenerateLlmError("LLM 输出为空")
+        _parse_complete_ai_knowledge_md(llm_md)
+    except Exception as exc:  # noqa: BLE001 — LLM/解析失败统一落 failed，不改知识
+        message = str(exc) or type(exc).__name__
+        task, owns = _require_kb_rebuild_claim(
+            db, task_id=task_id, claimed_updated_at=claimed_updated_at
+        )
+        if not owns:
+            return task
+        return _mark_task_terminal(
+            db, task, status="failed", error_message=message
+        )
+
+    task, owns = _require_kb_rebuild_claim(
+        db, task_id=task_id, claimed_updated_at=claimed_updated_at
+    )
+    if not owns:
+        return task
+    try:
+        _apply_ai_summary_result(
+            db,
+            task=task,
+            project_id=project_id,
+            brand_id=brand_id,
+            llm_md=llm_md,
+        )
+        return _mark_task_terminal(db, task, status="success")
+    except Exception as exc:  # noqa: BLE001 — 落库失败亦置 failed，避免卡在 rebuilding
+        db.rollback()
+        message = str(exc) or type(exc).__name__
+        task, owns = _require_kb_rebuild_claim(
+            db, task_id=task_id, claimed_updated_at=claimed_updated_at
+        )
+        if not owns:
+            return task
+        return _mark_task_terminal(
+            db, task, status="failed", error_message=message
+        )
+
+
+def _claim_material_deleted_task(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    trigger_id: int,
+    source_material_ids: list[int],
+    input_hash: str,
+) -> tuple[BrandKbTask, bool]:
+    """删除联动认领：pending 可认领；failed 新建；rebuilding 未超时冲突。"""
+    trigger_type = "material_deleted"
+    task_type = resolve_task_type(trigger_type)
+    existing = kb_task_repo.find_task_by_input_hash(
+        db,
+        project_id=project_id,
+        brand_id=brand_id,
+        task_type=task_type,
+        trigger_type=trigger_type,
+        input_hash=input_hash,
+        for_update=True,
+    )
+    if existing is not None and existing.status == "success":
+        return existing, False
+
+    if existing is not None and existing.status == "pending":
+        claim_time = now_store()
+        existing.status = "rebuilding"
+        existing.error_message = None
+        existing.trigger_id = trigger_id
+        existing.updated_at = claim_time
+        stamp_updated_by(existing)
+        db.add(existing)
+        db.commit()
+        db.refresh(existing)
+        return existing, True
+
+    if existing is not None and existing.status == "rebuilding":
+        stale_seconds = get_settings().GEO_GENERATE_AI_SUMMARY_STALE_SECONDS
+        age = now_store() - existing.updated_at
+        if age < timedelta(seconds=stale_seconds):
+            raise BusinessException(
+                message="知识重构任务执行中",
+                code=40943,
+                status_code=409,
+            )
+        claim_time = now_store()
+        existing.status = "rebuilding"
+        existing.error_message = None
+        existing.trigger_id = trigger_id
+        existing.updated_at = claim_time
+        stamp_updated_by(existing)
+        db.add(existing)
+        db.commit()
+        db.refresh(existing)
+        return existing, True
+
+    if existing is not None and existing.status == "vectorizing":
+        raise BusinessException(
+            message="知识重构任务执行中",
+            code=40943,
+            status_code=409,
+        )
+
+    # 未命中，或同 input_hash 的 failed：新建 rebuilding（删除失败可重试）
+    claim_time = now_store()
+    task = kb_task_repo.create_task(
+        db,
+        project_id=project_id,
+        brand_id=brand_id,
+        task_type=task_type,
+        trigger_type=trigger_type,
+        trigger_id=trigger_id,
+        source_material_ids=source_material_ids,
+        input_hash=input_hash,
+        status="rebuilding",
+        retry_count=0,
+        updated_at=claim_time,
+    )
+    stamp_tenant_fields(task)
+    db.commit()
+    db.refresh(task)
+    return task, True
+
+
+def execute_material_deleted_rebuild(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    trigger_id: int,
+    source_material_ids: list[int],
+    input_hash: str,
+    llm: Any,
+) -> BrandKbTask:
+    """同步删除联动 kb_rebuild：认领 → 重构/清空 → 任务终态。"""
+    task, should_execute = _claim_material_deleted_task(
+        db,
+        project_id=project_id,
+        brand_id=brand_id,
+        trigger_id=trigger_id,
+        source_material_ids=source_material_ids,
+        input_hash=input_hash,
+    )
+    if not should_execute:
+        return task
+
+    claimed_updated_at = task.updated_at
+    rows = material_repo.list_by_ids_for_brand(
+        db,
+        project_id=project_id,
+        brand_id=brand_id,
+        material_ids=source_material_ids,
+    )
+    # 仅使用仍为 ready 的素材；软删/非 ready 不参与（输入快照以认领时 ids 为准）
+    rows = [row for row in rows if row.status == "ready"]
+    return _execute_claimed_kb_rebuild(
+        db,
+        project_id=project_id,
+        brand_id=brand_id,
+        task=task,
+        claimed_updated_at=claimed_updated_at,
+        material_rows=rows,
+        llm=llm,
     )
 
 
@@ -475,66 +713,12 @@ def execute_ai_summary(
     )
     if not should_execute:
         return task
-    claimed_updated_at = task.updated_at
-    task_id = task.id
-    brand_id = brand.id
-
-    # 事务外：组装输入后结束读事务，再 LLM + 完整性预检（不得持有开放事务）
-    try:
-        ensure_template_items(db, project_id, brand_id)
-        template_md = get_knowledge_markdown(db, project_id=project_id)
-        ordered_rows = sorted(rows, key=lambda m: m.id)
-        material_texts = [
-            (row.parsed_content or "").strip() for row in ordered_rows
-        ]
-        user_prompt = build_ai_summarize_user_prompt(
-            template_md=template_md,
-            material_texts=material_texts,
-        )
-        # 读侧组装完毕：显式结束事务后再调 LLM（对齐 parse_material 事务外工作）
-        db.commit()
-        llm_md = llm.generate_text(
-            system_prompt=AI_SUMMARIZE_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-        )
-        if not (llm_md or "").strip():
-            raise GenerateLlmError("LLM 输出为空")
-        # 预检：每个模板叶标题必须出现；缺块视为不可解析（真正写入在成功事务内）
-        _parse_complete_ai_knowledge_md(llm_md)
-    except Exception as exc:  # noqa: BLE001 — LLM/解析失败统一落 failed，不改知识
-        message = str(exc) or type(exc).__name__
-        task, owns = _require_ai_summary_claim(
-            db, task_id=task_id, claimed_updated_at=claimed_updated_at
-        )
-        if not owns:
-            return task
-        return _mark_task_terminal(
-            db, task, status="failed", error_message=message
-        )
-
-    # 成功短事务：认领世代校验 → 写版本/切指针 + 任务 success
-    task, owns = _require_ai_summary_claim(
-        db, task_id=task_id, claimed_updated_at=claimed_updated_at
+    return _execute_claimed_kb_rebuild(
+        db,
+        project_id=project_id,
+        brand_id=brand.id,
+        task=task,
+        claimed_updated_at=task.updated_at,
+        material_rows=rows,
+        llm=llm,
     )
-    if not owns:
-        return task
-    try:
-        _apply_ai_summary_result(
-            db,
-            task=task,
-            project_id=project_id,
-            brand_id=brand_id,
-            llm_md=llm_md,
-        )
-        return _mark_task_terminal(db, task, status="success")
-    except Exception as exc:  # noqa: BLE001 — 落库失败亦置 failed，避免卡在 rebuilding
-        db.rollback()
-        message = str(exc) or type(exc).__name__
-        task, owns = _require_ai_summary_claim(
-            db, task_id=task_id, claimed_updated_at=claimed_updated_at
-        )
-        if not owns:
-            return task
-        return _mark_task_terminal(
-            db, task, status="failed", error_message=message
-        )

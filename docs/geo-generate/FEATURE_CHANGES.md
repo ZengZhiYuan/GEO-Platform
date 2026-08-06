@@ -1,5 +1,42 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-06 任务阶段自动重试本版暂缓
+
+### 变更摘要
+
+- **本交付版不做**品牌知识库任务阶段后端自动重试与最终失败补偿循环（含 AI 归纳 / 删除联动 `kb_rebuild` 的「最多 3 次」、素材解析后台自动重试）。
+- 同步执行路径保持单次尝试后写终态；`retry_count` 字段与 `0..3` 约束保留，本版恒为 `0`、不递增。
+- 失败后的人工路径不变：素材再调 `POST .../parse`；同 `input_hash` 的 `failed` 任务直返不重跑；变更输入后创建新任务；删除失败可再调 `DELETE`。
+
+### 影响范围
+
+- 代码：无改动
+- 文档：品牌知识库 API SPEC §6.6 / §18；执行器 SPEC §1 / §2.2；API 接口文档；需求说明书实现边界；库设 `retry_count` 口径；本文件
+
+### 验证方式
+
+- 局部目录检查；`git diff --check`
+
+## 2026-08-06 素材删除联动 kb_rebuild 同步执行
+
+### 变更摘要
+
+- `DELETE .../brand-kb/materials/{id}` 在 OSS 删除受理后，同请求内同步执行 `trigger_type=material_deleted` → `task_type=kb_rebuild`（复用 AI 归纳全量覆盖路径）。
+- 成功：任务 `success`，素材 `deleted`（含软删除）；失败：任务 `failed`，素材 `deletion_failed`（可再次 DELETE 重试，不重复调 OSS）。
+- 删除品牌下最后一份 ready 素材时跳过 LLM，全量清空知识项为 `empty`。
+- 向量按 `material_id` 清理仍暂缓（不做假成功）；不引入异步 worker。
+
+### 影响范围
+
+- 代码：`services/knowledge.py`、`services/materials.py`、`api/materials.py`
+- 测试：`test_material_api.py`（及 AI 归纳回归）
+- 文档：`2026-08-06-素材删除联动kb_rebuild/` SPEC/PLAN；主 SPEC §7.5；API 接口文档 §1.6/§4.5/§C.3；本文件
+
+### 验证方式
+
+- pytest：`backend/tests/geo_generate/test_material_api.py`、`test_ai_summary_api.py`
+- 局部目录检查；`git diff --check`
+
 ## 2026-08-06 竞品别名智能生成
 
 ### 变更摘要
@@ -59,6 +96,33 @@
 - pytest geo_generate（含 multipart pending→ready、空文件 422、parse-retry 404）
 - 局部目录检查；`git diff --check`
 
+## 2026-08-06 生成文章工作台标准需求说明书
+
+### 变更摘要
+
+依据新版线上原型及确认后的业务口径，退役原 `SPEC.md`，形成面向产品、研发和测试的《生成文章工作台需求说明书》：
+
+- **逐平台判断**：提及率或情绪结论按 AI 平台分别计算，问题只展示未达到标准的平台；不再以跨平台综合结果替代平台级判断。
+- **多选题综合创作**：一次选择 1–5 个待优化问题、生成 1–5 篇文章；每篇文章综合全部已选问题，不建立问题与文章的一一映射。
+- **发布信源交集**：对各已选问题的监测引用域名集合求交集，只有全部问题都引用过的域名才可选；适配平台按该域名在全部问题中的引用平台汇总。
+- **文章主记录**：移除“创作记录”页面和创作任务级产品状态；每篇文章独立保存完整选题分析快照、发布信源、适配平台、文章类型和配图。
+- **新版页面行为**：补充问题分类 / 核心词 / 优先级 / 文本筛选、五项选择上限、1–5 篇文章数量、文章标题搜索、10 / 20 / 50 分页、富文本工具栏、图片库选择及新增、DOCX 导出和不可恢复删除确认。
+- **删除旧配置**：取消目标字数档位和期望图片数量；文章配图改为每篇直接选择多张图片且允许不配置。
+- **业务流程细化**：补充业务角色、前置条件、数据依赖、总体流转图、待优化分析、信源交集、三步创作、生成状态、编辑、导出、删除、异常分支、规则矩阵、数据留痕和验收要求。
+
+### 影响范围
+
+- `docs/geo-generate/生成文章工作台/生成文章工作台需求说明书.md`
+- 原 `docs/geo-generate/2026-08-05-生成文章工作台/SPEC.md` 已退役。
+- 本次只更新产品需求文档，不包含数据库、API、前后端实现或测试变更。
+
+### 验证方式
+
+- 对照线上原型核对文章列表、三步创作向导、配图选择、在线编辑、DOCX 导出和删除确认。
+- 检查待优化平台与适配平台定义不混用。
+- 检查选题数量、文章数量和发布信源交集规则在正文与验收标准中一致。
+- 检查 Mermaid 流程、业务规则、异常分支和验收标准可相互追溯。
+- 检查内部结构、敏感信息、`git diff --check` 和最终 diff。
 
 ## 2026-08-06 品牌形象编辑
 
@@ -74,7 +138,7 @@
 ### 影响范围
 
 - 代码：`backend/app/geo_generate/api/profile.py`、`services/profile.py`、`schemas/profile.py`；`api/__init__.py` 注册 router
-- 测试：`backend/tests/geo_generate/test_profile_api.py`（11 项）
+- 测试：`backend/tests/geo_generate/test_profile_api.py`（12 项）
 - 规格：`docs/geo-generate/2026-08-06-品牌形象编辑/`（`SPEC.md`、`PLAN.md`）；主契约 `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`（§2.2 移除排除项、§6.2.1 profile 路由）
 - 联调文档：`docs/geo-generate/API接口文档.md`（§2.15 BrandProfile、§3.3 / §6 品牌形象；接口规模 29）；`docs/geo-generate/apifox/`（OpenAPI 含 profile，`operations=29`）
 
@@ -236,7 +300,7 @@ backend/.venv/bin/python -m pytest -q \
 
 ### 影响范围
 
-- 新增规格：`docs/geo-generate/2026-08-05-生成文章工作台/SPEC.md`。
+- 原第一版规格已由 `docs/geo-generate/生成文章工作台/生成文章工作台需求说明书.md` 替代。
 - 后端、前端、数据库和 API 尚未实施；待 PRD 最终审阅后另行形成实施计划。
 
 ### 验证方式

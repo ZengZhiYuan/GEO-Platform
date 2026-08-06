@@ -9,6 +9,7 @@ from app.core.database import get_db
 from app.core.exceptions import BusinessException
 from app.core.response import paginate, success
 from app.geo_generate.api.deps import (
+    get_generate_llm,
     get_oss_confirmer,
     get_oss_deleter,
 )
@@ -112,11 +113,13 @@ def delete_material(
     material_id: int = Path(..., ge=1),
     db: Session = Depends(get_db),
     oss_deleter=Depends(get_oss_deleter),
+    llm=Depends(get_generate_llm),
 ) -> dict:
     data = material_service.accept_material_deletion(
         db,
         project_id=project_id,
         material_id=material_id,
         oss_deleter=oss_deleter,
+        llm=llm,
     )
     return success(MaterialDeletionAccepted.model_validate(data).model_dump(mode="json"))

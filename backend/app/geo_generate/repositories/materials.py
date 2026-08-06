@@ -17,6 +17,16 @@ def get_by_id(db: Session, material_id: int) -> BrandMaterial | None:
     ).scalar_one_or_none()
 
 
+# 按 ID 查询素材（含软删除），供删除幂等受理
+def get_by_id_including_deleted(
+    db: Session, material_id: int, *, for_update: bool = False
+) -> BrandMaterial | None:
+    stmt = select(BrandMaterial).where(BrandMaterial.id == material_id)
+    if for_update:
+        stmt = stmt.with_for_update()
+    return db.execute(stmt).scalar_one_or_none()
+
+
 # 批量按 ID 查询当前项目目标品牌下未删除素材（单次 SQL）
 def list_by_ids_for_brand(
     db: Session,

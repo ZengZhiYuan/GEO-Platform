@@ -102,8 +102,11 @@ API → 素材（pending/parse_failed/超时 parsing）→ FOR UPDATE → 读取
 AI 归纳（同步受理）：
 API → 勾选 ready 素材 → 短事务 FOR UPDATE 认领/创建 kb_rebuild 并置 rebuilding → 组装当前知识整份 md + 素材全文（事务外）→ LLM 归纳（生成域封装）→ 全量覆盖写 ai 版本 → 切换知识项指针 → 任务 success（事务边界见 §13.2；认领/超时见执行器 SPEC）
 
+素材删除联动（同步）：
+API → OSS delete → 素材 deleting → 认领/创建 kb_rebuild(rebuilding) → 知识重构（有剩余则 LLM，无剩余则清空）→ 任务终态 + 素材 deleted/deletion_failed（见删除联动 SPEC；向量清理暂缓）
+
 后续异步业务：
-API → 同事务创建 geo_brand_kb_task(pending) → 后续执行器领取（素材向量化 / 素材删除重构 / 竞品向量化）
+API → 同事务创建 geo_brand_kb_task(pending) → 后续执行器领取（素材向量化 / 竞品向量化）
 ```
 
 依赖方向保持：
@@ -351,7 +354,7 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 | GET | `/projects/{project_id}/kb-tasks` | 任务分页列表 |
 | GET | `/projects/{project_id}/kb-tasks/{task_id}` | 任务详情 |
 
-第一版不提供手工“重试任务”接口。自动重试由后续执行器实现；终态任务再次执行时由原业务操作创建新任务。
+第一版不提供手工“重试任务”接口。**本交付版不实现**任务阶段后台自动重试：同步执行路径单次尝试失败即写 `failed`（`retry_count` 恒为 `0`）。终态任务再次执行时由原业务操作按输入规则创建新任务（同 `input_hash` 的 `failed` 直返不重跑）。
 
 ## 7. 素材 API
 
@@ -483,17 +486,17 @@ parsing（已超时）-> parsing
 
 `DELETE /projects/{project_id}/brand-kb/materials/{material_id}`
 
-首次受理：
+首次受理并**同步执行**（完整契约见 [`../2026-08-06-素材删除联动kb_rebuild/SPEC.md`](../2026-08-06-素材删除联动kb_rebuild/SPEC.md)）：
 
 1. 只允许有效目标品牌下 `ready` 素材进入删除。
 2. 调用 OSS 删除该素材 `oss_id`；OSS 删除失败则数据库事务回滚并返回 `50221`，素材保持 `ready`。
 3. 素材更新为 `deleting`。
-4. 查询同品牌其他全部 `ready` 素材。
-5. 生成排序后的 `source_material_ids` 和 `input_hash`。
-6. 以 `trigger_type=material_deleted` 创建任务，并在写入前执行 `task_type = resolve_task_type(trigger_type)`，得到 `kb_rebuild`；任务状态为 `pending`。
-7. 素材状态与任务创建在同一事务提交。
+4. 查询同品牌其他全部 `ready` 素材，生成排序后的 `source_material_ids` 和 `input_hash`。
+5. 以 `trigger_type=material_deleted` 创建或复用任务（`task_type=resolve_task_type(...)` → `kb_rebuild`），认领为 `rebuilding`。
+6. 同请求内同步执行知识重构到任务终态：有剩余素材则复用 AI 归纳 LLM 全量覆盖；无剩余则跳过 LLM、清空全部知识项。
+7. 成功：任务 `success`，素材 `deleted`（含软删除）；失败：任务 `failed`，素材 `deletion_failed`。向量清理仍暂缓。
 
-响应（统一结构 `code` / `message` / `data`，见 §4.3）：
+响应（统一结构 `code` / `message` / `data`，见 §4.3）成功示例：
 
 ```json
 {
@@ -501,20 +504,20 @@ parsing（已超时）-> parsing
   "message": "success",
   "data": {
     "material_id": 101,
-    "status": "deleting",
+    "status": "deleted",
     "task_id": 9001,
     "accepted": true
   }
 }
 ```
 
-该响应表示 OSS 对象已删除、知识重建任务已受理；素材进入 `deleted` 仍需执行器完成知识重建与向量清理。执行器暂未实现时，素材保持 `deleting`、任务保持 `pending`。
+执行失败时 `status=deletion_failed`、`accepted=true`、带 `task_id`。执行中冲突为 HTTP `409` / `40943`。
 
 幂等规则：
 
-- 已为 `deleting`：返回当前删除任务；OSS 对象已在受理时删除，不重复调用 OSS 删除。
+- 已为 `deleting`：不重复调用 OSS；按认领规则继续同步执行或收敛终态。
 - 已为 `deleted`：返回 `accepted=false` 和 `status=deleted`。
-- `deletion_failed`：OSS 对象已删除，再次调用只重建删除任务，不重复调用 OSS 删除（OSS 删除按幂等处理）。
+- `deletion_failed`：不重复调用 OSS；重建/认领任务后再次同步执行。
 - 其他不允许状态返回冲突。
 
 ## 8. 品牌知识 API
@@ -1216,7 +1219,7 @@ backend/app/geo_generate/
 1. 素材向量化执行器与 `material_parsed` 素材向量化任务生成（解析执行器规格已确认，仅向量化延后）。
 2. PDF / `doc`（Word 97）解析器（txt/markdown/docx 规格已确认）。
 3. 竞品信息向量化：向量化执行器将竞品 `vector_content` 通过向量服务 API 调用传输入库。
-4. 任务阶段自动重试和最终失败处理。
+4. 任务阶段自动重试和最终失败处理（**本版确认暂缓**）：当前行为为单次执行 → `success` / `failed`；`retry_count` 保留且本版恒为 `0`，不在同请求内循环重试。
 
 素材解析与 AI 归纳（品牌知识生成）执行器已落地（见执行器 SPEC；解析字节来源见 [`../2026-08-06-素材上传与解析解耦/SPEC.md`](../2026-08-06-素材上传与解析解耦/SPEC.md)）；素材向量化执行器暂缓到后续主题；品牌知识正文（AI 归纳与人工编辑产物）不写入向量知识库。
 

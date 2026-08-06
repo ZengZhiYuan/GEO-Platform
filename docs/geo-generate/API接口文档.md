@@ -155,7 +155,8 @@
 | --- | --- |
 | 素材解析 | `POST .../parse` **同步**执行到 `ready` / `parse_failed`（不建任务）；请求体 `multipart/form-data` 字段 `file`；失败重试与首次解析同一接口；`pdf` / `doc` 解析器未实现 |
 | AI 归纳 | `POST .../ai-summaries` **同步**执行到任务终态 `success` / `failed`，全量覆盖写 `origin_type=ai` 知识版本 |
-| 异步执行器 | 素材向量化、删除联动 `kb_rebuild`、竞品向量化等仍未接入；相关 API 仅创建真实业务记录与 `pending` 任务 |
+| 异步执行器 | 素材向量化、竞品向量化等仍未接入；相关 API 仅创建真实业务记录与 `pending` 任务 |
+| 素材删除联动 | `DELETE .../materials/{id}` **同步**执行 `material_deleted` → `kb_rebuild` 到任务终态；成功素材 `deleted`，失败 `deletion_failed`；向量清理仍暂缓 |
 | OSS 上传 | 前端直传 OSS；素材单对象 `confirm`，图片一次 `confirm-batch` 整批原子 |
 | OSS 删除客户端 | 已实现 `delete-batch`（≤50）；服务层「先 OSS 删除受理后提交、失败回滚」 |
 | 品牌知识正文 | 人工版本与 AI 重构产出正文不写入向量知识库 |
@@ -202,9 +203,9 @@
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `material_id` | integer | 素材 ID |
-| `status` | string | 当前素材状态 |
-| `task_id` | integer/null | 关联 `kb_rebuild` 任务 ID |
-| `accepted` | boolean | 是否受理删除联动 |
+| `status` | string | 同步终态多为 `deleted` / `deletion_failed`；已删除幂等为 `deleted` |
+| `task_id` | integer/null | 关联 `kb_rebuild` 任务 ID；已删除幂等为 `null` |
+| `accepted` | boolean | 是否受理删除联动（执行失败仍为 `true`；已是 `deleted` 为 `false`） |
 
 ### 2.4 KnowledgeSaveResult（知识整体保存结果）
 
@@ -355,7 +356,7 @@ API 不生成 OSS 访问 URL。
 | `trigger_type` | string | 业务触发类型 |
 | `trigger_id` | integer/null | 触发资源 ID |
 | `status` | string | 任务状态 |
-| `retry_count` | integer | 重试次数 |
+| `retry_count` | integer | 当前阶段自动重试次数；**本版始终为 `0`**（字段预留，不递增） |
 | `error_message` | string/null | 受控错误信息 |
 | `completed_at` | string/null | 完成时间 |
 | `created_at` | string | 创建时间 |
@@ -613,18 +614,20 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materi
 1. OSS 删除该素材 `oss_id`；失败回滚并返回 `50221`。
 2. 素材置为 `deleting`。
 3. 以同品牌其余 `ready` 素材生成 `source_material_ids` / `input_hash`。
-4. 创建 `trigger_type=material_deleted` → `task_type=kb_rebuild`、`status=pending` 任务。
+4. 创建或复用 `trigger_type=material_deleted` → `task_type=kb_rebuild` 任务，认领为 `rebuilding`。
+5. **同步**执行知识重构到任务终态：有剩余素材则 LLM 全量覆盖；无剩余则跳过 LLM、清空全部知识项。
+6. 成功：素材 `deleted`（软删除）；失败：素材 `deletion_failed`（`accepted=true`，带 `task_id`）。
 
-**幂等：**
+**幂等 / 并发：**
 
 | 当前状态 | 行为 |
 | --- | --- |
-| `deleting` | 返回当前删除任务；不重复调 OSS 删除 |
+| `deleting` | 不重复调 OSS；按任务认领规则继续同步执行或收敛终态；未超时执行中 → `40943` |
 | `deleted` | `accepted=false`，`status=deleted` |
-| `deletion_failed` | 只重建删除任务，不重复调 OSS 删除 |
+| `deletion_failed` | 不重复调 OSS；重建/认领任务后再次同步执行 |
 | 其他 | `40941` |
 
-执行器未实现时，素材保持 `deleting`、任务保持 `pending`。
+向量按素材清理仍未接入；成功响应表示知识重构与素材终态已完成，不表示向量已清理。
 
 **出参 `data`：** [MaterialDeletionAccepted](#23-materialdeletionaccepted素材删除受理)
 
@@ -744,6 +747,8 @@ curl -X PUT "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/knowled
 | 未命中 | 创建任务并置 `rebuilding`，同步执行到终态 |
 
 超时阈值：`GEO_GENERATE_AI_SUMMARY_STALE_SECONDS`（默认 `300`，须 `> GEO_GENERATE_LLM_TIMEOUT_SECONDS`）。
+
+执行次数：同步路径对 LLM **单次执行**，无阶段内自动重试（本版暂缓；`retry_count` 恒为 `0`）。
 
 知识写入语义：
 
@@ -1565,7 +1570,8 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 | 同步完成（请求内到终态） | 仍异步 / 未接入（任务可保持 pending） |
 | --- | --- |
 | 素材 `/parse`（multipart `file`）→ `ready` / `parse_failed` | 素材向量化（`material_parsed`） |
-| `POST /ai-summaries` → 任务 `success` / `failed` + 知识全量覆盖 | 删除联动 `kb_rebuild`、竞品向量化、向量同步 |
+| `POST /ai-summaries` → 任务 `success` / `failed` + 知识全量覆盖 | 竞品向量化、向量同步 |
+| `DELETE .../materials/{id}` → 删除联动 `kb_rebuild` 终态 + 素材 `deleted` / `deletion_failed` | 删除后的向量清理 |
 
 - `/parse`、`/ai-summaries` 的成功响应表示本请求承诺的同步处理已结束（素材终态或任务终态）；不得把进行中的 `parsing` / `rebuilding` 当作完成。
 
