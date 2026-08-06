@@ -11,7 +11,7 @@ from app.core.exceptions import BusinessException
 from app.geo_generate.schemas.profile import BrandProfileOut, BrandProfileUpdate
 from app.geo_generate.services.oss_confirmation import (
     commit_after_oss_confirm,
-    confirm_oss_entity,
+    confirm_oss_entities,
 )
 from app.geo_generate.services.scope import require_target_brand
 from app.geo_monitoring.repositories import brands as brand_repo
@@ -66,13 +66,15 @@ def update_brand_profile(
     db.add(brand)
 
     if new_logo is not None and new_logo != old_logo:
-        # flush 先暴露唯一约束冲突，避免被 confirm_oss_entity 误标为 50220
+        # flush 先暴露唯一约束冲突，避免被 confirm_oss_entities 误标为 50220
         try:
             db.flush()
         except IntegrityError as exc:
             db.rollback()
             raise BusinessException(message=_DUP_NAME_MESSAGE, code=40012) from exc
-        confirm_oss_entity(db, brand, oss_id=new_logo, confirmer=confirmer)
+        confirm_oss_entities(
+            db, items=[(brand, new_logo)], confirmer=confirmer
+        )
         commit_after_oss_confirm(db, biz_id=brand.id, oss_id=new_logo)
     else:
         try:

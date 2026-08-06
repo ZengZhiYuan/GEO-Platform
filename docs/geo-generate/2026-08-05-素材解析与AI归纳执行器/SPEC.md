@@ -13,7 +13,7 @@
 2. **AI 归纳执行**：`POST /ai-summaries` 同步执行一次 LLM 调用，生成整套品牌知识并写 `origin_type=ai` 版本、切换知识项指针；任务 `pending -> rebuilding -> success / failed`。
 3. **生成域自有 LLM 封装**（不依赖 `geo_monitoring.agents.llm`）与 `prompts.py` 提示词管理。
 
-暂缓（主 SPEC §18 保留）：素材向量化执行器、PDF / `doc` 解析器、任务自动重试。
+暂缓（主 SPEC §18 保留）：素材向量化执行器、PDF / `doc` 解析器。**本版明确不做**任务阶段自动重试：LLM / 解析失败不在同请求内循环重试，单次失败即终态。
 
 > **2026-08-06 更新**：解析字节由前端经 `POST /parse` 以 `multipart/form-data` 字段 `file` 提交，不再从 OSS 下载；`/parse-retry` 已删除，失败重试与首次解析同一接口。详见 [`../2026-08-06-素材上传与解析解耦/SPEC.md`](../2026-08-06-素材上传与解析解耦/SPEC.md)。
 
@@ -33,7 +33,7 @@
 - 素材向量化执行器与 `material_parsed` 任务生成（主 SPEC §18，后续主题）。
 - PDF / `doc`（Word 97）解析器（解析失败进入 `parse_failed`）。
 - AI 归纳的候选版本/人工确认（LLM 输出直接写 `ai` 版本并切换指针）。
-- 任务自动重试与最终失败补偿（`retry_count` 字段保留未用）。
+- 任务阶段自动重试与最终失败补偿循环（**本版明确不做**；`retry_count` 字段保留，本版恒为 `0`；LLM / 解析失败不在同请求内循环重试）。
 - 后端代理上传 OSS / 文件预览下载。
 - 解析时从 OSS 下载文件（含 `oss_download` 占位）。
 - 调用 `geo_monitoring.agents.llm`。

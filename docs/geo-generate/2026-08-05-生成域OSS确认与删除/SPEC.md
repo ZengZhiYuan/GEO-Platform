@@ -28,8 +28,9 @@
   - 新增 `confirm_batch`
   - 新增 `delete_batch`；`delete` / `delete_many` 薄封装到 `delete_batch`
 - 生成域依赖注入：`get_oss_confirmer` / `get_oss_deleter` 使用与报告侧共用的 `get_oss_client()`（`OSS_*`）
-- 素材创建：真实单对象 `confirm`
-- 图片创建：一次 `confirm_batch`，整批成功或整批失败
+- 素材创建：经 `confirm_oss_entities` 走 `confirm_batch`（bindings 单元素）；生成域禁止单对象 `/confirm`（见 [`../2026-08-06-生成域OSS确认统一confirm-batch/SPEC.md`](../2026-08-06-生成域OSS确认统一confirm-batch/SPEC.md)）
+- 品牌 Logo（PUT profile 换新）：同上，单条 `confirm_batch`（`bizId=brand.id`）
+- 图片创建：一次 `confirm_batch`，整批成功或整批失败（共用 `confirm_oss_entities` 编排）
 - 素材/图片/竞品关联图片删除：真实 `delete-batch`
 - Schema：`ImageDelete.image_ids` 上限 `100 → 50`
 - 同步更新品牌知识库 API SPEC、`FEATURE_CHANGES.md`、`.env.example`、生成域 API 文档 / OpenAPI（实现阶段）
@@ -145,14 +146,18 @@ get_oss_deleter()   → get_oss_client()
 
 测试继续 override；默认实现连接真实客户端，自动化测试必须注入 fake，不得打真实 OSS。
 
-### 6.2 素材创建（单对象）
+### 6.2 素材创建（confirm-batch 单条）
 
 ```text
-校验 → 创建行 → flush → confirm(biz_id=material.id, oss_id) → commit
+校验 → 创建行 → confirm_oss_entities([(material, oss_id)]) → commit
 ```
 
-- confirm 失败：`50220`，回滚
-- confirm 成功后 commit 失败：`50020`（对账）
+（`confirm_oss_entities` 内：add → flush → confirm_batch(bindings=[(str(material.id), oss_id)])）
+
+- confirm_batch 失败：`50220`，回滚
+- confirm_batch 成功后 commit 失败：`50020`（对账）
+
+生成域不得调用单对象 `/confirm`；报告侧 `confirm` 不在本变更范围。
 
 ### 6.3 图片创建（批量原子）
 
@@ -198,7 +203,7 @@ OSS 删除失败：`50221` 回滚；commit 失败：`50021`。
 1. **OSSClient**：`confirm_batch` / `delete_batch` 路径、headers、body 字段；401 刷新一次；业务码非 200 不重试；bindings/ossIds 为空或 >50 本地失败。
 2. **配置**：`OSS_*` 可读；prod 缺项 fail-fast；`get_oss_confirmer` / `get_oss_deleter` 与 `get_oss_client()` 为同一实例。
 3. **图片创建**：整批成功只调一次 `confirm_batch`；失败无残留行、不调用单对象 `confirm`。
-4. **素材创建**：仍调 `confirm`（可被真实客户端或 fake 满足）。
+4. **素材 / Logo / 图片 OSS 确认**：生成域只调 `confirm_batch`（素材 / Logo 为 bindings 单元素），**不得**调用单对象 `confirm`；报告侧不在本测试范围。
 5. **删除**：`delete_many` 发出 `delete-batch`；`image_ids` >50 → `422`。
 6. 删除或改写原「部分成功」用例，改为整批失败语义。
 

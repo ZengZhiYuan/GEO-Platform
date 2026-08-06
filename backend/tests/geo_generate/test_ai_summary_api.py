@@ -399,9 +399,12 @@ def test_ai_summary_non_stale_non_terminal_returns_40943(
 def test_ai_summary_stale_non_terminal_reclaims_and_runs_to_terminal(
     client, db, ready_material, ai_summary_llm, target_brand
 ):
+    from app.core.config import get_settings
+
     _, input_hash = material_input_hash([ready_material])
-    # 默认 AI_SUMMARY_STALE_SECONDS=300；updated_at 回拨超过阈值以触发回收
-    stale_at = now_store() - timedelta(seconds=301)
+    # updated_at 回拨超过当前配置阈值以触发回收（避免本地 .env 覆盖默认 300）
+    stale_seconds = get_settings().GEO_GENERATE_AI_SUMMARY_STALE_SECONDS
+    stale_at = now_store() - timedelta(seconds=stale_seconds + 1)
     task = BrandKbTask(
         project_id=target_brand.project_id,
         brand_id=target_brand.id,
