@@ -2,10 +2,10 @@
 
 > 文档依据当前后端源码整理（`backend/app/api/router.py`、`backend/app/geo_generate/api/`、`backend/app/geo_generate/schemas/`）。  
 > 更新日期：2026-08-06  
-> 接口规模：`/api/geo-generate` 共 **28** 个接口（含素材同步解析 multipart、品牌形象、同步关注竞品）
+> 接口规模：`/api/geo-generate` 共 **29** 个接口（含素材同步解析 multipart、品牌形象、同步关注竞品、竞品别名智能生成）
 > 在线 OpenAPI：`http://127.0.0.1:8000/docs`（Tag：`GEO 生成与分析`）  
 > Apifox 导入：`docs/geo-generate/apifox/geo-generate.openapi.json`（说明见同目录 `README.md`；可用 `export_openapi.py` 重导）  
-> 规格与计划：`docs/geo-generate/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；素材上传与解析解耦见 `docs/geo-generate/2026-08-06-素材上传与解析解耦/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；同步关注竞品见 `docs/geo-generate/2026-08-05-同步关注竞品/SPEC.md`  
+> 规格与计划：`docs/geo-generate/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；素材上传与解析解耦见 `docs/geo-generate/2026-08-06-素材上传与解析解耦/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；同步关注竞品见 `docs/geo-generate/2026-08-05-同步关注竞品/SPEC.md`；竞品别名智能生成见 `docs/geo-generate/2026-08-06-竞品别名智能生成/SPEC.md`
 > 功能变更：`docs/geo-generate/FEATURE_CHANGES.md`  
 > 监测侧接口总文档：`docs/API接口文档.md`（本文件不覆盖监测域）
 
@@ -324,7 +324,27 @@ API 不生成 OSS 访问 URL。
 | `description` | string/null | 描述 |
 | `url` | string/null | URL |
 
-### 2.13 KbTaskListItem（任务列表项）
+### 2.13 CompetitorAliasGenerateRequest / CompetitorAliasGenerateResult（竞品别名智能生成）
+
+**请求 Body（`CompetitorAliasGenerateRequest`）：**
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `brand_name` | string | 是 | strip 后 1–255 |
+| `description` | string/null | 否 | strip 后空视为 `null`；非空 1–500 |
+| `url` | string/null | 否 | 省略或 `null` 允许；若提供须为合法 `http`/`https` URL |
+
+禁止未声明额外字段（`extra=forbid`）。
+
+**响应 `data`（`CompetitorAliasGenerateResult`）：**
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `aliases` | string[] | 规范化后的建议别名，至少 1 个、至多 8 个 |
+
+预览接口：**不写库**、**不创建**向量任务。前端成功时用 `aliases` **整表替换**别名字段；失败展示 `message`，不改动现有别名。
+
+### 2.14 KbTaskListItem（任务列表项）
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -343,16 +363,16 @@ API 不生成 OSS 访问 URL。
 
 列表不返回 `source_material_ids`、`input_hash`。
 
-### 2.14 KbTaskDetail（任务详情）
+### 2.15 KbTaskDetail（任务详情）
 
-在 [KbTaskListItem](#213-kbtasklistitem任务列表项) 基础上增加：
+在 [KbTaskListItem](#214-kbtasklistitem任务列表项) 基础上增加：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `source_material_ids` | integer[] | 输入素材 ID 快照 |
 | `input_hash` | string | 输入哈希 |
 
-### 2.15 BrandProfile（品牌形象）
+### 2.16 BrandProfile（品牌形象）
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -421,6 +441,7 @@ API 不生成 OSS 访问 URL。
 | GET | `/projects/{project_id}/competitors` | 竞品分页和搜索 |
 | POST | `/projects/{project_id}/competitors` | 创建或重新启用竞品信息 |
 | POST | `/projects/{project_id}/competitors/sync` | 同步关注竞品（从监测配置写入 KB；须注册在动态路径之前） |
+| POST | `/projects/{project_id}/competitors/generate-aliases` | 智能生成竞品别名（预览，不写库；须注册在动态路径之前） |
 | GET | `/projects/{project_id}/competitors/{competitor_brand_id}` | 竞品详情 |
 | PUT | `/projects/{project_id}/competitors/{competitor_brand_id}` | 编辑竞品 |
 | DELETE | `/projects/{project_id}/competitors/{competitor_brand_id}` | 删除竞品知识信息 |
@@ -774,7 +795,7 @@ Logo 由前端直传 OSS 取得 `oss_id` 后提交；换 Logo 时服务端 confi
 
 **Path：** `project_id` integer，≥ 1。
 
-**出参 `data`：** [BrandProfile](#215-brandprofile品牌形象)
+**出参 `data`：** [BrandProfile](#216-brandprofile品牌形象)
 
 无目标品牌或跨租户 → `40400`。
 
@@ -814,7 +835,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/profile"
 
 **错误码：** 同项目品牌重名 → `40012`；新 Logo confirm 失败 → `50220`；confirm 成功 commit 失败 → `50020`；参数校验 → `422`。不因旧 Logo 删除失败新增错误码。
 
-**出参 `data`：** 与 GET 相同 [BrandProfile](#215-brandprofile品牌形象)
+**出参 `data`：** 与 GET 相同 [BrandProfile](#216-brandprofile品牌形象)
 
 **调用示例：**
 
@@ -1341,6 +1362,60 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors/syn
 
 ---
 
+### 10.7 智能生成竞品别名
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 智能生成竞品别名 |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/competitors/generate-aliases` |
+
+**Path 入参：**
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `project_id` | integer | 是 | `≥ 1` |
+
+**Body 入参：** [CompetitorAliasGenerateRequest](#213-competitoraliasgeneraterequest--competitoraliasgenerateresult竞品别名智能生成)
+
+```json
+{
+  "brand_name": "西湖景区",
+  "description": "杭州著名景点",
+  "url": "https://example.com"
+}
+```
+
+**出参 `data`：** [CompetitorAliasGenerateResult](#213-competitoraliasgeneraterequest--competitoraliasgenerateresult竞品别名智能生成)
+
+```json
+{
+  "aliases": ["杭州西湖", "西湖景区", "西湖"]
+}
+```
+
+处理要点：
+
+1. 短读：`ensure_project_tenant_access(project_id)` 后结束读事务，**不得在开放 DB 事务内调 LLM**。
+2. 同步调用生成域 `GenerateLlm`；模型输出 JSON 字符串数组，服务端规范化（去空、去逗号项、去与名称全等项、去超长、保序去重、截断至 8）。
+3. **不写库**（不插入/更新 `geo_competitor_kb` / `geo_brand` / `geo_brand_alias`）；**不创建** `geo_brand_kb_task`。
+4. 跨租户或项目不可见 → `40400`；Body 校验失败 → `422`。
+5. 生成域 LLM 未配置 → `50340`（`message`：`生成服务未配置`）。
+6. LLM 调用失败、输出不可解析或规范化后为空 → `50341`（`message`：`别名生成失败`）。
+7. 前端约定：成功时用 `aliases` **整表替换**别名字段；用户点「确定」仍走创建/编辑接口落库。
+
+规格详情：[`2026-08-06-竞品别名智能生成/SPEC.md`](2026-08-06-竞品别名智能生成/SPEC.md)
+
+**调用示例：**
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors/generate-aliases" \
+  -H "Content-Type: application/json" \
+  -d '{"brand_name":"西湖景区","description":"杭州著名景点"}'
+```
+
+---
+
 ## 11. 统一处理任务
 
 ### 11.1 分页查询任务
@@ -1361,7 +1436,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors/syn
 | `page` | integer | 否 | `1` | 页码 |
 | `page_size` | integer | 否 | `10` | 每页条数，1–100 |
 
-**出参：** 分页结构，`items` 为 [KbTaskListItem](#213-kbtasklistitem任务列表项) 数组
+**出参：** 分页结构，`items` 为 [KbTaskListItem](#214-kbtasklistitem任务列表项) 数组
 
 **调用示例：**
 
@@ -1383,7 +1458,7 @@ curl -G "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks" \
 | **请求方式** | `GET` |
 | **接口路径** | `/api/geo-generate/projects/{project_id}/kb-tasks/{task_id}` |
 
-**出参 `data`：** [KbTaskDetail](#214-kbtaskdetail任务详情)
+**出参 `data`：** [KbTaskDetail](#215-kbtaskdetail任务详情)
 
 失败任务的 `error_message` 为受控信息，不得包含密钥、完整提示词、素材全文或向量服务原始响应。
 
@@ -1397,7 +1472,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 
 ## 附录 A：错误码
 
-本模块错误码与监测侧共用全局 `code` 空间，**禁止复用**已占用的 `40930`、`42200`。生成域号段：`40070`、`40940+`、`42210+`、`50220+` / `50020+`。
+本模块错误码与监测侧共用全局 `code` 空间，**禁止复用**已占用的 `40930`、`42200`。生成域号段：`40070`、`40940+`、`42210+`、`50220+` / `50020+`、`50340+`（LLM 相关）。
 
 | code | HTTP | 场景 |
 | --- | --- | --- |
@@ -1418,6 +1493,8 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 | `50020` | 500 | OSS 已确认但数据库提交失败，需运维对账 |
 | `50221` | 502 | OSS 对象删除失败，数据库已回滚 |
 | `50021` | 500 | OSS 对象已删除但数据库提交失败，需运维对账 |
+| `50340` | 503 | 生成域 LLM 未配置（`GEO_GENERATE_LLM_*` 缺失；竞品别名智能生成等） |
+| `50341` | 503 | LLM 调用失败、输出不可解析或规范化后为空（竞品别名智能生成等） |
 
 任务去重键：`project_id` + `brand_id` + `task_type` + `trigger_type` + `input_hash`。
 

@@ -71,3 +71,30 @@ class CompetitorSyncResult(BaseModel):
     reactivated_count: int
     skipped_count: int
     items: list[CompetitorSyncItem]
+
+
+class CompetitorAliasGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    brand_name: str = Field(min_length=1, max_length=255)
+    description: str | None = Field(default=None, max_length=500)
+    url: AnyHttpUrl | None = None
+
+    @field_validator("brand_name", mode="before")
+    @classmethod
+    def strip_brand_name(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def strip_description(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+
+class CompetitorAliasGenerateResult(BaseModel):
+    aliases: list[str]

@@ -1,5 +1,25 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-06 竞品别名智能生成
+
+### 变更摘要
+
+- 新增预览接口 `POST /api/geo-generate/projects/{project_id}/competitors/generate-aliases`：根据表单草稿（`brand_name` 必填，`description` / `url` 可选）同步调用生成域 LLM，返回规范化后的 `{ "aliases": string[] }`。
+- **不写库**、**不创建** `geo_brand_kb_task`；用户点「确定」仍走既有创建/编辑竞品接口落库。
+- 前端约定：成功时用返回的 `aliases` **整表替换**别名字段。
+- 错误码：`40400`（跨租户）、`422`（Body 校验）、`50340`（LLM 未配置）、`50341`（LLM/解析/规范化后为空）。
+
+### 影响范围
+
+- 代码：`api/competitors.py`、`services/competitors.py`、`services/prompts.py`、`schemas/competitors.py`、`api/deps.py`
+- 测试：`test_competitor_alias_generate.py`
+- 文档：本主题 SPEC/PLAN；主 SPEC §2.2/§6.5/§11.7；API 接口文档；OpenAPI；页面功能说明 §9.4；本文件
+
+### 验证方式
+
+- pytest：`backend/tests/geo_generate/test_competitor_alias_generate.py`（或 `-k generate_aliases`）
+- 局部目录检查；`git diff --check`
+
 ## 2026-08-06 生成域 OSS 配置合并
 
 ### 变更摘要

@@ -1,6 +1,6 @@
 # 品牌知识库 API 设计 SPEC
 
-> 日期：2026-08-05（更新于 2026-08-06：素材上传与解析解耦——`POST /parse` 改为 multipart `file`、删除 `/parse-retry` 与 OSS 下载依赖，详见 [`../2026-08-06-素材上传与解析解耦/SPEC.md`](../2026-08-06-素材上传与解析解耦/SPEC.md)；品牌形象 GET/PUT profile 已落地，详见 [`../2026-08-06-品牌形象编辑/SPEC.md`](../2026-08-06-品牌形象编辑/SPEC.md)；2026-08-05：移除后端文件大小限制；素材与图片删除改为先 OSS 删除后提交事务；链接 URL 校验归请求层 `422`，补充链接响应结构与归属校验；品牌知识改为整份 Markdown 读写；图片创建/列表/详情/删除合并为统一图片 API——按 `brand_id` 归属、`fileList` 批量上传、唯一 `delete` 删除接口；生成域 OSS 确认与删除：`confirm_batch` 整批原子图片创建、`delete-batch` 已落地、`image_ids` `1..50`、竞品关联图 >50 → `422`；素材解析与 AI 归纳执行器规格确认——解析器抽象层（txt/markdown/docx）、`POST /parse` 同步受理解析、`POST /ai-summaries` 同步执行 AI 归纳并全量覆盖写知识版本、生成域自有 LLM 封装与 `prompts.py`，详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)）
+> 日期：2026-08-05（更新于 2026-08-06：竞品别名智能生成预览接口已落地，详见 [`../2026-08-06-竞品别名智能生成/SPEC.md`](../2026-08-06-竞品别名智能生成/SPEC.md)；素材上传与解析解耦——`POST /parse` 改为 multipart `file`、删除 `/parse-retry` 与 OSS 下载依赖，详见 [`../2026-08-06-素材上传与解析解耦/SPEC.md`](../2026-08-06-素材上传与解析解耦/SPEC.md)；品牌形象 GET/PUT profile 已落地，详见 [`../2026-08-06-品牌形象编辑/SPEC.md`](../2026-08-06-品牌形象编辑/SPEC.md)；2026-08-05：移除后端文件大小限制；素材与图片删除改为先 OSS 删除后提交事务；链接 URL 校验归请求层 `422`，补充链接响应结构与归属校验；品牌知识改为整份 Markdown 读写；图片创建/列表/详情/删除合并为统一图片 API——按 `brand_id` 归属、`fileList` 批量上传、唯一 `delete` 删除接口；生成域 OSS 确认与删除：`confirm_batch` 整批原子图片创建、`delete-batch` 已落地、`image_ids` `1..50`、竞品关联图 >50 → `422`；素材解析与 AI 归纳执行器规格确认——解析器抽象层（txt/markdown/docx）、`POST /parse` 同步受理解析、`POST /ai-summaries` 同步执行 AI 归纳并全量覆盖写知识版本、生成域自有 LLM 封装与 `prompts.py`，详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)）
 >
 > 状态：已确认
 >
@@ -52,7 +52,6 @@
 - 解析时从 OSS 下载文件（含 `download_material_bytes` / `oss_download` 占位，已删除）。
 - 素材向量化执行器与 `material_parsed` 素材向量化任务生成（TODO，见 §18）。
 - 向量切片、Embedding、写入、检索、删除和对账实现。
-- 竞品智能生成。
 - 链接抓取、解析和向量化。
 - 目标品牌图片向量化。
 - 知识项恢复为 `auto`（不提供单独手动接口；AI 归纳全量覆盖后自然置回 `auto`，见 §8.4）。
@@ -341,6 +340,7 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 | PUT | `/projects/{project_id}/competitors/{competitor_brand_id}` | 编辑竞品 |
 | DELETE | `/projects/{project_id}/competitors/{competitor_brand_id}` | 删除竞品知识信息 |
 | POST | `/projects/{project_id}/competitors/sync` | 同步关注竞品（从监测配置写入 KB） |
+| POST | `/projects/{project_id}/competitors/generate-aliases` | 智能生成竞品别名（预览，不写库；须注册在动态 `{competitor_brand_id}` 之前） |
 
 竞品图片不再提供独立路由，统一使用 §6.3 图片 API（按 `brand_id` 归属，`group_id` 恒为空）。
 
@@ -931,7 +931,49 @@ URL 入库前转为字符串（AnyHttpUrl 会小写 scheme/host、去除默认�
 
 完整契约、字段映射与测试验收见 [`../2026-08-05-同步关注竞品/SPEC.md`](../2026-08-05-同步关注竞品/SPEC.md)。
 
-### 11.7 竞品图片
+### 11.7 智能生成竞品别名
+
+`POST /projects/{project_id}/competitors/generate-aliases`
+
+根据表单草稿同步调用生成域 LLM，返回规范化后的别名建议；**不写库**、**不创建** `geo_brand_kb_task`。添加/编辑竞品弹窗「智能生成」使用；用户点「确定」仍走 §11.2 创建或 §11.4 编辑落库。
+
+请求：
+
+```json
+{
+  "brand_name": "西湖景区",
+  "description": "杭州著名景点",
+  "url": "https://example.com"
+}
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `brand_name` | 是 | strip 后 1–255 |
+| `description` | 否 | strip 后空视为 `null`；非空 1–500 |
+| `url` | 否 | 省略或 `null` 允许；若提供须为合法 `http`/`https` URL |
+
+禁止未声明额外字段（`extra=forbid`）。
+
+响应 `data`：
+
+```json
+{
+  "aliases": ["杭州西湖", "西湖景区", "西湖"]
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `aliases` | 规范化后的建议别名，至少 1 个、至多 8 个；顺序即展示顺序 |
+
+前端约定：成功时用 `aliases` **整表替换**别名字段（逗号拼接展示）；失败展示 `message`，不改动现有别名。
+
+错误码：`40400`（跨租户/项目不可见）、`422`（Body 校验）、`50340`（生成域 LLM 未配置）、`50341`（LLM 调用失败、输出不可解析或规范化后为空）。不复用 `42212`（模型输出非法项丢弃，仅最终列表为空时升 `50341`）。
+
+完整契约、规范化规则与测试验收见 [`../2026-08-06-竞品别名智能生成/SPEC.md`](../2026-08-06-竞品别名智能生成/SPEC.md)。
+
+### 11.8 竞品图片
 
 竞品图片不再提供独立接口，统一使用 §9 图片 API：创建、列表、详情与批量删除均按竞品 `brand_id` 归属（§4.2.1），`group_id` 恒为空（NULL），传非空 `group_id` 返回 `422`。
 
@@ -1058,6 +1100,8 @@ OSS confirm 与 OSS delete 是用户确认的特殊短事务步骤，严格受�
 | `50020` | 500 | OSS 已确认但数据库提交失败，需要运维对账 |
 | `50221` | 502 | OSS 对象删除失败，数据库已回滚 |
 | `50021` | 500 | OSS 对象已删除但数据库提交失败，需要运维对账 |
+| `50340` | 503 | 生成域 LLM 未配置（`GEO_GENERATE_LLM_*` 缺失） |
+| `50341` | 503 | LLM 调用失败、输出不可解析为字符串数组、或规范化后别名为空 |
 
 Pydantic / FastAPI 结构与类型校验仍使用全局 `code=422`（HTTP 200），包括非法绝对 URL、枚举取值、长度与必填字段。URL 与 `material_type` 等能由 Schema 表达的规则不得再抛 `4221x`。
 

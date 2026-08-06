@@ -18,7 +18,19 @@ def get_oss_deleter():
 
 
 def get_generate_llm():
-    """返回生成域 GenerateLlm；测试可覆盖为 Fake。"""
-    from app.geo_generate.services.llm import GenerateLlm
+    """返回生成域 GenerateLlm；测试可覆盖为 Fake。
 
-    return GenerateLlm.from_settings()
+    配置缺失时映射为 BusinessException(50340)，避免 Depends 阶段未处理异常变成 500。
+    """
+    from app.core.exceptions import BusinessException
+    from app.geo_generate.services.llm import (
+        GenerateLlm,
+        GenerateLlmNotConfiguredError,
+    )
+
+    try:
+        return GenerateLlm.from_settings()
+    except GenerateLlmNotConfiguredError as exc:
+        raise BusinessException(
+            message="生成服务未配置", code=50340, status_code=503
+        ) from exc
