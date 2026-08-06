@@ -7,7 +7,11 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.response import paginate, success
-from app.geo_generate.api.deps import get_oss_confirmer, get_oss_deleter
+from app.geo_generate.api.deps import (
+    get_material_downloader,
+    get_oss_confirmer,
+    get_oss_deleter,
+)
 from app.geo_generate.schemas.common import MaterialStatus
 from app.geo_generate.schemas.materials import (
     MaterialCreate,
@@ -18,7 +22,6 @@ from app.geo_generate.schemas.materials import (
 from app.geo_generate.services import materials as material_service
 
 router = APIRouter()
-
 
 @router.post(
     "/projects/{project_id}/brand-kb/materials",
@@ -78,6 +81,25 @@ def get_material(
 
 
 @router.post(
+    "/projects/{project_id}/brand-kb/materials/{material_id}/parse",
+    summary="同步解析素材",
+)
+def parse_material(
+    project_id: int = Path(..., ge=1),
+    material_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+    download_bytes=Depends(get_material_downloader),
+) -> dict:
+    row = material_service.parse_material(
+        db,
+        project_id=project_id,
+        material_id=material_id,
+        download_bytes=download_bytes,
+    )
+    return success(MaterialDetail.model_validate(row).model_dump(mode="json"))
+
+
+@router.post(
     "/projects/{project_id}/brand-kb/materials/{material_id}/parse-retry",
     summary="重试解析失败素材",
 )
@@ -85,12 +107,15 @@ def retry_parse(
     project_id: int = Path(..., ge=1),
     material_id: int = Path(..., ge=1),
     db: Session = Depends(get_db),
+    download_bytes=Depends(get_material_downloader),
 ) -> dict:
     row = material_service.retry_parse(
-        db, project_id=project_id, material_id=material_id
+        db,
+        project_id=project_id,
+        material_id=material_id,
+        download_bytes=download_bytes,
     )
     return success(MaterialDetail.model_validate(row).model_dump(mode="json"))
-
 
 @router.delete(
     "/projects/{project_id}/brand-kb/materials/{material_id}",

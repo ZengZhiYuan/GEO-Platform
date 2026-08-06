@@ -64,14 +64,14 @@ API 负责：
 - 校验输入及资源归属。
 - 计算确定性输入快照和哈希。
 - 在业务事务内创建真实任务。
-- 返回真实的 `pending` 状态。
+- 异步任务路径返回真实的 `pending` 状态；同步路径（素材解析、AI 归纳）返回终态或明确冲突码（见 §7.4 / §8.4）。
 - 提供任务查询。
 - 同步受理素材解析与 AI 归纳执行（见 §7.4 / §8.4）。
 
 已定义规格的执行器（代码待实施，详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)）：
 
-- 素材解析（txt/markdown/docx）：`pending/parse_failed -> parsing -> ready/parse_failed`，不创建 `geo_brand_kb_task`。
-- AI 归纳（`kb_rebuild` 一次 LLM 调用）：`pending -> rebuilding -> success/failed`，成功时写 `origin_type=ai` 知识版本并切换知识项指针（全量覆盖，含人工编辑项）。
+- 素材解析（txt/markdown/docx）：`pending/parse_failed/超时 parsing -> parsing -> ready/parse_failed`，不创建 `geo_brand_kb_task`；未超时 `parsing` 拒绝重入（`40941`）。
+- AI 归纳（`kb_rebuild` 一次 LLM 调用）：创建或超时回收非终态任务后同步执行到 `success/failed`；未超时非终态返回 `40943`；成功时写 `origin_type=ai` 知识版本并切换知识项指针（全量覆盖，含人工编辑项）。
 
 后续执行器负责：
 
@@ -80,7 +80,7 @@ API 负责：
 - 竞品向量化：`pending -> vectorizing -> success/failed`。
 - 向量同步及立即重试（仅针对素材解析全文与竞品有效信息；品牌知识正文不向量化）。
 
-执行器未接入时，任务保持 `pending`。API、页面和测试不得把 `pending` 解释为处理完成。
+后续异步执行器未接入时，对应任务保持 `pending`。API、页面和测试不得把异步路径的 `pending` 解释为处理完成；不得把 AI 归纳同步路径的中间态 `rebuilding` 作为成功响应返回。
 
 ## 3. 总体架构
 
@@ -97,10 +97,10 @@ PostgreSQL / SQLite(test)
 前端 → OSS upload → oss_id → API → DB flush → OSS confirm → DB commit
 
 素材解析（同步受理）：
-API → 素材（pending/parse_failed）→ 置 parsing 提交 → 下载（TODO 占位）→ 解析器（txt/markdown/docx）→ 落库解析全文 → ready/parse_failed（事务边界见 §13.2）
+API → 素材（pending/parse_failed/超时 parsing）→ FOR UPDATE → 置 parsing 提交 → 下载（TODO 占位）→ 解析器（txt/markdown/docx）→ 落库解析全文 → ready/parse_failed（事务边界见 §13.2；超时回收见执行器 SPEC）
 
 AI 归纳（同步受理）：
-API → 勾选 ready 素材 → 同事务创建/复用 kb_rebuild 任务并置 rebuilding → 组装当前知识整份 md + 素材全文（事务外）→ LLM 归纳（生成域封装）→ 全量覆盖写 ai 版本 → 切换知识项指针 → 任务 success（事务边界见 §13.2）
+API → 勾选 ready 素材 → 短事务 FOR UPDATE 认领/创建 kb_rebuild 并置 rebuilding → 组装当前知识整份 md + 素材全文（事务外）→ LLM 归纳（生成域封装）→ 全量覆盖写 ai 版本 → 切换知识项指针 → 任务 success（事务边界见 §13.2；认领/超时见执行器 SPEC）
 
 后续异步业务：
 API → 同事务创建 geo_brand_kb_task(pending) → 后续执行器领取（素材向量化 / 素材删除重构 / 竞品向量化）
@@ -439,18 +439,20 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 ```text
 pending -> parsing
 parse_failed -> parsing
+parsing（已超时）-> parsing
 ```
 
 处理：
 
-1. 校验项目租户与目标品牌归属。
-2. 素材置 `parsing`（清空 `error_message`）并提交，随后派发解析。
-3. 通过 `download_material_bytes(oss_id)` 获取文件字节。该函数当前为 TODO 占位：AI 中台未提供 OSS 下载端点时抛 `UnsupportedMaterialSourceError`，素材进入 `parse_failed`（保留 `error_message`）。
-4. 按 `material_type` 选择解析器解析全文（映射见下表）。
-5. 解析成功：写入 `parsed_content`、`content_hash`（sha256）与 `parsed_at`，素材置 `ready`。
-6. 解析失败：置 `parse_failed` 并写入 `error_message`（解析器异常 / 空全文 / 未实现类型）。
-7. 不创建 `geo_brand_kb_task`。
-8. 不执行 AI 归纳；素材解析全文的向量化由后续向量化执行器以 `material_parsed` 触发（见 §18）。
+1. 校验项目租户与目标品牌归属；对素材行 `SELECT … FOR UPDATE`。
+2. 状态门禁：`pending` / `parse_failed` 可进入；`parsing` 仅当 `now - updated_at >= MATERIAL_PARSE_STALE_SECONDS`（默认 300，见执行器 SPEC）时可超时回收重入；未超时 `parsing` 及其他状态返回 `40941`。
+3. 素材置 `parsing`（清空 `error_message`、刷新 `updated_at`）并提交，随后执行解析。
+4. 通过 `download_material_bytes(oss_id)` 获取文件字节。该函数当前为 TODO 占位：AI 中台未提供 OSS 下载端点时抛 `UnsupportedMaterialSourceError`，素材进入 `parse_failed`（保留 `error_message`）。
+5. 按 `material_type` 选择解析器解析全文（映射见下表）。
+6. 解析成功：写入 `parsed_content`、`content_hash`（sha256）与 `parsed_at`，素材置 `ready`。
+7. 解析失败：置 `parse_failed` 并写入 `error_message`（解析器异常 / 空全文 / 未实现类型）。
+8. 不创建 `geo_brand_kb_task`。
+9. 不执行 AI 归纳；素材解析全文的向量化由后续向量化执行器以 `material_parsed` 触发（见 §18）。
 
 解析器映射：
 
@@ -477,6 +479,7 @@ parse_failed -> parsing
 处理：
 
 - 复用 §7.4 素材解析链路（下载、解析器选择、写全文、状态流转完全一致），仅起点限定 `parse_failed -> parsing`。
+- 超时卡在 `parsing` 的回收重入走 §7.4 `/parse`，不走本接口。
 - 不创建 `geo_brand_kb_task`。
 - 不执行 AI 归纳；素材解析全文的向量化由后续向量化执行器以 `material_parsed` 触发（见 §18）。
 
@@ -613,9 +616,9 @@ current_revision_id=null
 - `input_hash` 严格根据所选素材的 `id + content_hash` 计算。
 - 不自动加入未勾选的 `ready` 素材。
 
-执行（同步）：
+执行（同步；细则见执行器 SPEC §3.2）：
 
-1. 校验后同事务创建任务并置 `rebuilding`：
+1. 校验后短事务内按相同品牌 + `trigger_type=ai_summarize` + `input_hash` 查找任务，并对命中行 `SELECT … FOR UPDATE` 认领或创建：
 
 ```text
 trigger_type=ai_summarize
@@ -626,7 +629,11 @@ source_material_ids=[...]
 input_hash=<sha256>
 ```
 
-2. 相同品牌、相同触发类型、相同 `input_hash` 已存在非终态任务时，返回现有任务，不重复执行。
+2. 认领结果：
+   - **终态**（`success` / `failed`）：直接返回该任务，不执行 LLM。
+   - **非终态且未超时**（`now - updated_at < AI_SUMMARY_STALE_SECONDS`）：返回 `40943`（执行中），禁止双跑。
+   - **非终态且已超时**：回收同一任务，置/保持 `rebuilding` 并刷新 `updated_at`，提交后同步执行到终态。
+   - **未命中**：创建任务并置 `rebuilding`（同事务直接落库，`pending` 可不观察），提交后同步执行到终态。
 3. 组装归纳输入：模板渲染的当前知识整份 md（含既有内容，标题结构见 `knowledge_template.py`）拼接所选素材解析全文（输入口径见执行器 SPEC）。
 4. 调用生成域 LLM 一次（封装见执行器 SPEC），Prompt 要求按固定模板输出完整品牌知识 Markdown。
 5. **全量覆盖**：每个模板知识项按 LLM 输出写 `origin_type=ai`、`status=ready` 版本并切换知识项指针；`update_mode=manual_locked` 的人工编辑项同样覆盖，覆盖后 `update_mode` 置回 `auto`；空内容项清空置 `empty`（历史版本保留）；内容未变化跳过。
@@ -648,7 +655,7 @@ input_hash=<sha256>
 }
 ```
 
-失败时 `status=failed`、`accepted=true`。重构产出的品牌知识正文不向量化。任务重试：终态任务不原地恢复；用户调整素材后再次调用本接口按新 `input_hash` 创建新任务。
+执行到终态失败时 `status=failed`、`accepted=true`。执行中冲突为 HTTP `409` / `40943`。重构产出的品牌知识正文不向量化。任务重试：终态任务不原地恢复；同 `input_hash` 的 `failed` 再次调用直接返回原任务；用户调整素材后按新 `input_hash` 创建新任务。
 
 全量覆盖语义：AI 归纳是自动流程接管整套品牌知识，不对人工编辑项做跳过保护；「知识项恢复为 `auto`」（见 §2.2）不提供单独手动接口，仅由 AI 归纳覆盖自然达成。
 
@@ -1002,7 +1009,7 @@ status IN (pending, rebuilding, vectorizing)
 is_deleted = false
 ```
 
-完全相同时返回已有任务。输入不同时允许再创建 `pending` 任务。第一版不做执行态数据库互斥；后续若引入串行领取，另开专题定义互斥键，不在本 API 主题用唯一索引强约束。
+完全相同时：异步创建路径返回已有任务；AI 归纳同步路径按 §8.4 认领（未超时 → `40943`，超时 → 回收执行）。输入不同时允许再创建任务。第一版不做全库唯一索引互斥；同步路径以行锁 + stale 秒数防双跑。
 
 ## 13. 事务与一致性
 
@@ -1032,8 +1039,9 @@ OSS confirm 与 OSS delete 是用户确认的特殊短事务步骤，严格受�
 - 知识人工编辑采用整份 Markdown 内容哈希幂等（§8.3）：内容未变化零副作用，内容变化后写覆盖，不做逐项乐观锁。
 - 删除分组与创建图片必须通过数据库锁和最终占用查询避免竞态。
 - 竞品信息变更与竞品整体删除串行锁定同一 `geo_competitor_kb`。
-- 相同输入的非终态任务应用层去重。
-- 后续执行器发布 AI 知识前仍须按任务输入快照复算哈希。
+- 相同输入的非终态任务应用层去重；**AI 归纳同步路径**对任务行加锁认领：未超时非终态返回 `40943`，超时非终态由本请求回收并执行到终态（见 §8.4 / 执行器 SPEC），禁止持锁调用 LLM。
+- 素材解析对素材行加锁；未超时 `parsing` 返回 `40941`，超时 `parsing` 由 `/parse` 回收重入（见 §7.4 / 执行器 SPEC）。
+- 后续异步执行器发布前仍须按任务输入快照复算哈希。
 
 ## 14. 错误码
 
@@ -1045,8 +1053,9 @@ OSS confirm 与 OSS delete 是用户确认的特殊短事务步骤，严格受�
 | `40400` | 200 | 项目、目标品牌、图片品牌或业务资源不存在；跨租户同样返回该错误；资源不属于当前品牌/项目时也返回该码（不使用校验码） |
 | `40012` | 200 | 项目内品牌名称重复（**复用**监测侧既有码，竞品创建/编辑与监测品牌主数据一致） |
 | `40070` | 200 | 同项目图片分组名称重复 |
-| `40941` | 409 | 素材当前状态不允许该操作（如非 `ready` 不可删除、非 `parse_failed` 不可重试解析、`ready`/`deleting`/`deleted` 不可再解析） |
+| `40941` | 409 | 素材当前状态不允许该操作（如非 `ready` 不可删除、非 `parse_failed` 不可重试解析、`ready`/`deleting`/`deleted` 不可再解析、未超时 `parsing` 不可重入） |
 | `40942` | 409 | 图片分组仍有图片占用，禁止删除 |
+| `40943` | 409 | AI 归纳任务执行中（相同 `input_hash` 存在未超时非终态任务） |
 | `42210` | 200 | 知识内容不能为空（去除首尾空白后） |
 | `42211` | 200 | 请求中的素材 ID 列表存在重复 |
 | `42212` | 200 | 竞品别名格式错误（含逗号等非法字符） |
@@ -1060,7 +1069,7 @@ Pydantic / FastAPI 结构与类型校验仍使用全局 `code=422`（HTTP 200）
 
 业务错误通过 `BusinessException` 抛出；上表未另行标明时默认 HTTP 200。冲突类 `4094x` 使用 HTTP 409；OSS 编排失败使用 HTTP 502/500。不得使用监测侧已占用的 `42200` / `40930` 表达本主题业务语义。
 
-非终态任务去重（§12.3）在输入完全相同时**返回已有任务**，不抛冲突码。品牌类型与操作不匹配（如对竞品品牌调用目标品牌知识接口）按资源不可用处理，返回 `40400`。
+非终态任务去重（§12.3）在**异步创建路径**上输入完全相同时返回已有任务，不抛冲突码。AI 归纳同步路径例外：未超时非终态返回 `40943`，超时非终态回收执行（§8.4）。品牌类型与操作不匹配（如对竞品品牌调用目标品牌知识接口）按资源不可用处理，返回 `40400`。
 
 ## 15. 代码结构
 
@@ -1143,7 +1152,8 @@ backend/app/geo_generate/
 - PUT 提交整份 md 后按知识项拆分保存：缺块保留原内容、多余块忽略、空正文清空、内容未变化幂等跳过。
 - 人工编辑生成新版本并锁定知识项；相同 md 重复提交不重复创建版本与任务。
 - 空正文清空知识项后 `status=empty`、指针释放，历史版本保留。
-- AI 归纳同步执行：任务置 `rebuilding` 调用一次 LLM，成功全量覆盖写 `ai` 版本并切换指针、任务置 `success`；失败任务置 `failed` 且不改动知识项。
+- AI 归纳同步执行：短事务认领/创建任务并置 `rebuilding` 后调用一次 LLM；成功全量覆盖写 `ai` 版本并切换指针、任务置 `success`；失败任务置 `failed` 且不改动知识项；未超时非终态返回 `40943`；超时非终态可回收执行。
+- 素材解析：未超时 `parsing` 返回 `40941`；超时 `parsing` 可由 `/parse` 回收重入。
 
 ### 17.4 图片、链接和竞品
 
@@ -1171,6 +1181,6 @@ backend/app/geo_generate/
 4. 竞品信息向量化：向量化执行器将竞品 `vector_content` 通过向量服务 API 调用传输入库。
 5. 任务阶段自动重试和最终失败处理。
 
-素材解析与 AI 归纳（品牌知识生成）已在第一版落地；素材向量化执行器暂缓到后续主题；品牌知识正文（AI 归纳与人工编辑产物）不写入向量知识库。
+素材解析与 AI 归纳（品牌知识生成）规格已在第一版确认（代码待实施，见执行器 SPEC）；素材向量化执行器暂缓到后续主题；品牌知识正文（AI 归纳与人工编辑产物）不写入向量知识库。
 
 后续实现必须复用本文的任务、输入哈希和查询契约，不得新建平行任务表或返回模拟结果。

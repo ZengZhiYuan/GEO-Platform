@@ -41,38 +41,38 @@
 
 ## Tasks
 
-- [ ] **T1 文档先行**：本目录 `SPEC.md` / `PLAN.md` 已创建并确认；主 SPEC（`2026-08-05-品牌知识库API设计/SPEC.md`）已同步 §2/§3/§7/§8/§17/§18 与顶部更新记录（执行器措辞统一为「规格确认、代码待实施」，`40941` 描述补充 parse 场景）；本 SPEC 已补齐事务边界（§3.1/§3.2，对齐主 SPEC §13.2）、任务复用与重试语义（§3.2）、`content_hash` 口径与 OSS 下载依赖声明（§2.2）；`FEATURE_CHANGES.md` 交付时补充变更条目。
+- [x] **T1 文档先行**：本目录 `SPEC.md` / `PLAN.md` 已创建并确认；主 SPEC 已同步认领/超时回收语义（§2.3 / §3 / §7.4 / §8.4 / §12.3 / §13.3 / §14 `40943` / §17.3 / §18）；执行器 SPEC 已裁定：同步路径禁止「非终态跳过执行」；未超时非终态 → `40943`；超时非终态 / 超时 `parsing` → 回收执行；`FEATURE_CHANGES.md` 已记录规格阶段条目。
 
-- [ ] **T2 依赖与配置**
+- [x] **T2 依赖与配置**
   - `requirements.txt` 增加 `python-docx`，安装到 `backend/.venv`。
-  - `app/core/config.py` 增加 `GEO_GENERATE_LLM_BASE_URL` / `GEO_GENERATE_LLM_API_KEY` / `GEO_GENERATE_LLM_MODEL` / `GEO_GENERATE_LLM_TIMEOUT_SECONDS`；`APP_ENV=prod` 时 base_url/key/model 必填。
+  - `app/core/config.py` 增加 `GEO_GENERATE_LLM_*`（含 `TIMEOUT_SECONDS`）、`GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS`（默认 300）、`GEO_GENERATE_AI_SUMMARY_STALE_SECONDS`（默认 300，且必须 `> LLM_TIMEOUT`）；`APP_ENV=prod` 时 LLM base_url/key/model 必填。
   - 验证：`backend/.venv/bin/python -c "import docx"`；`get_settings()` 加载配置。
 
-- [ ] **T3 解析器抽象层（Red-Green）**
+- [x] **T3 解析器抽象层（Red-Green）**
   - 测试先行（`tests/geo_generate/test_parsers.py`）：txt（BOM/CRLF/空文件）、markdown（标题/列表/代码块）、docx（段落+表格）、未实现类型抛错。
   - 实现 `services/parsers.py`：`parse_material_content` 工厂 + 三个解析器 + 规范化（去 BOM、`\r\n`/`\r`→`\n`、去首尾空白）。
   - 验证：解析器单测通过。
 
-- [ ] **T4 OSS 下载占位（Red-Green）**
+- [x] **T4 OSS 下载占位（Red-Green）**
   - 实现 `services/oss_download.py::download_material_bytes(oss_id) -> bytes`，抛 `UnsupportedMaterialSourceError`（注释说明待 AI 中台下载端点）。
   - 测试：调用抛 `UnsupportedMaterialSourceError`。
 
-- [ ] **T5 素材解析链路（Red-Green）**
-  - 测试先行（`tests/geo_generate/test_material_parse_api.py`）：`pending -> parse -> ready`（含全文/哈希/parsed_at）、`parse_failed -> parse-retry -> ready`、`ready` 拒绝再解析（40941）、下载不可用 → `parse_failed`（留 error_message）、空全文 → `parse_failed`、非当前品牌素材 404。
-  - 实现 `services/materials.py::parse_material`：状态机 + `download_material_bytes` 注入 + 工厂解析 + 落库；`retry_parse` 复用同一执行函数；`api/materials.py` 增加 `POST .../parse`。
+- [x] **T5 素材解析链路（Red-Green）**
+  - 测试先行（`tests/geo_generate/test_material_parse_api.py`）：`pending -> parse -> ready`（含全文/哈希/parsed_at）、`parse_failed -> parse-retry -> ready`、`ready` 拒绝再解析（40941）、未超时 `parsing` → 40941、超时 `parsing` → `/parse` 回收成功、下载不可用 → `parse_failed`（留 error_message）、空全文 → `parse_failed`、非当前品牌素材 404。
+  - 实现 `services/materials.py::parse_material`：`FOR UPDATE` + 超时回收门禁 + `download_material_bytes` 注入 + 工厂解析 + 落库；`retry_parse` 复用同一执行函数（仅 `parse_failed`）；`api/materials.py` 增加 `POST .../parse`。
   - 验证：素材解析测试 + 既有 `test_material_api.py` 回归。
 
-- [ ] **T6 生成域 LLM 封装与提示词（Red-Green）**
+- [x] **T6 生成域 LLM 封装与提示词（Red-Green）**
   - 实现 `services/llm.py::GenerateLlm`（openai-compatible 同步 `chat.completions.create`，返回文本；未配置/调用失败分别抛错）。
   - 实现 `services/prompts.py`：系统提示词（严格按模板输出、不编造）+ `build_ai_summarize_user_prompt`（模板 md + 素材全文，长度裁剪）。
   - 测试：fake transport 断言请求（system/user/model）、未配置抛错。
 
-- [ ] **T7 AI 归纳同步执行（Red-Green）**
-  - 测试先行（`tests/geo_generate/test_ai_summary_api.py`）：成功 → 写 `origin_type=ai` 版本 + 切指针 + 任务 `success`；**覆盖 `manual_locked` 项并置回 `auto`**；空项清空置 `empty`；LLM 失败 → 任务 `failed` 且知识项不动；非终态任务复用**并同步执行到终态**（非跳过）；命中终态任务返回原任务；素材非 `ready` 拒绝；响应 `status` 为 `success/failed`。
-  - 实现 `services/knowledge.py`：`execute_ai_summary`（创建/复用任务 → `rebuilding` → 组装输入（**当前知识整份 md + 素材全文**）→ LLM → `parse_knowledge_markdown` → 写 ai 版本/切指针/清空，**全量覆盖不跳过 `manual_locked`** → `success`；失败 `failed` 不落知识；终态任务复用返回原任务）；`api/knowledge.py` 依赖注入 `GenerateLlm`。
+- [x] **T7 AI 归纳同步执行（Red-Green）**
+  - 测试先行（`tests/geo_generate/test_ai_summary_api.py`）：成功 → 写 `origin_type=ai` 版本 + 切指针 + 任务 `success`；**覆盖 `manual_locked` 项并置回 `auto`**；空项清空置 `empty`；LLM 失败 → 任务 `failed` 且知识项不动；**未超时非终态 → 40943**；**超时非终态回收并执行到终态**；命中终态任务返回原任务；素材非 `ready` 拒绝；响应 `status` 为 `success/failed`。
+  - 实现 `services/knowledge.py`：`execute_ai_summary`（短事务 FOR UPDATE 认领/创建 → `rebuilding` → 事务外组装输入（**当前知识整份 md + 素材全文**）→ LLM → `parse_knowledge_markdown` → 写 ai 版本/切指针/清空，**全量覆盖不跳过 `manual_locked`** → `success`；失败 `failed` 不落知识）；`api/knowledge.py` 依赖注入 `GenerateLlm`。
   - 验证：AI 归纳测试 + 既有 `test_kb_task_api.py` / `test_knowledge_api.py` 回归（旧「创建 pending 任务」断言同步更新）。
 
-- [ ] **T8 文档与验收**
+- [x] **T8 文档与验收**
   - `FEATURE_CHANGES.md` 新增变更条目（摘要/影响范围/验证方式）。
   - 局部目录检查：新目录 `SPEC.md`/`PLAN.md` 齐全、主 SPEC 引用有效。
   - 全量验证：`backend/.venv/bin/python -m pytest -q backend/tests/geo_generate`；`git diff --check`；`git status` 无无关改动。
@@ -80,7 +80,7 @@
 ## Verification
 
 - 解析器：txt/markdown/docx 单测；未实现类型 `doc`/`pdf` 走 `parse_failed` 链路测试。
-- 解析链路：`pending -> ready`、`parse_failed -> parse-retry -> ready`、`ready` 拒绝、下载占位失败路径。
-- AI 归纳：成功落版本切指针、失败任务 `failed` 知识不动、任务复用、租户/归属校验。
+- 解析链路：`pending -> ready`、`parse_failed -> parse-retry -> ready`、`ready` 拒绝、未超时/超时 `parsing`、下载占位失败路径。
+- AI 归纳：成功落版本切指针、失败任务 `failed` 知识不动、未超时 `40943`、超时回收执行、终态直返、租户/归属校验。
 - 回归：`backend/.venv/bin/python -m pytest -q backend/tests/geo_generate`。
 - 文档：`git diff --check`；局部目录检查；`FEATURE_CHANGES.md` 同步。

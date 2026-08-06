@@ -4,24 +4,35 @@
 
 ### 变更摘要
 
-新增素材解析与 AI 归纳执行器规格（代码待实施）：解析器抽象层（txt/markdown/docx）+ `POST /parse` 同步受理解析（`pending/parse_failed -> parsing -> ready/parse_failed`，不创建任务）；`parse-retry` 复用同一解析链路；`POST /ai-summaries` 由「创建 pending 任务」改为同步执行一次生成域 LLM 调用并**全量覆盖**写 `origin_type=ai` 知识版本、切换知识项指针（含覆盖 `manual_locked` 人工项后 `update_mode` 置回 `auto`）、任务 `pending -> rebuilding -> success/failed`；生成域自有 LLM 封装（`GEO_GENERATE_LLM_*` 配置，不依赖 `geo_monitoring.agents.llm`）与 `prompts.py` 提示词管理。
+已落地素材解析与 AI 归纳执行器：
+
+- **解析器抽象层**：`services/parsers.py`（txt / markdown / docx 工厂 + 规范化）；`requirements.txt` 新增 `python-docx`。
+- **素材解析**：`POST /api/geo-generate/projects/{project_id}/brand-kb/materials/{material_id}/parse` 同步受理解析（`pending / parse_failed / 超时 parsing → parsing → ready / parse_failed`，不创建任务）；`parse-retry` 复用同一链路（仅 `parse_failed`）；未超时 `parsing` / `ready` 等 → `40941`；超时 `parsing` 由 `/parse` 回收重入。
+- **AI 归纳**：`POST /api/geo-generate/projects/{project_id}/brand-kb/ai-summaries` 同步执行一次生成域 LLM 调用并**全量覆盖**写 `origin_type=ai` 知识版本、切换知识项指针（含覆盖 `manual_locked` 人工项后 `update_mode` 置回 `auto`）；响应 `status` 为终态 `success` / `failed`。
+- **同步认领**：禁止「命中非终态后跳过执行」；未超时非终态 → `40943`；超时非终态 / 超时 `parsing` → 回收并执行到终态。
+- **生成域 LLM**：`services/llm.py`（`GEO_GENERATE_LLM_*`，openai-compatible，不依赖 `geo_monitoring.agents.llm`）与 `services/prompts.py`。
+- **OSS 下载占位**：`services/oss_download.py::download_material_bytes` 暂抛 `UnsupportedMaterialSourceError`（待 AI 中台下载端点）；**该端点是端到端将素材推进到 `ready` 的前置依赖**，解析链路与单测通过 fake 注入覆盖。
 
 ### 影响范围
 
+- 代码：`backend/app/geo_generate/services/parsers.py`、`oss_download.py`、`llm.py`、`prompts.py`、`materials.py`、`knowledge.py`；`api/materials.py`（`/parse`）、`api/knowledge.py`、`api/deps.py`；`backend/app/core/config.py`；`backend/requirements.txt`（`python-docx`）
+- 测试：`backend/tests/geo_generate/test_parsers.py`、`test_material_parse_api.py`、`test_ai_summary_api.py`、`test_generate_llm.py`、`test_oss_download.py`；既有 `test_material_api.py` / `test_knowledge_api.py` / `test_kb_task_api.py` 断言同步更新
 - 规格：`docs/geo-generate/2026-08-05-素材解析与AI归纳执行器/`（`SPEC.md`、`PLAN.md`）
-- 文档：`docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`（§1 / §2.2 / §2.3 / §3 / §7.1 / §7.4 / §7.5 / §8.4 / §17.3 / §18 / §14 错误码，执行器措辞统一为「规格确认、代码待实施」）
-- 依赖：`backend/requirements.txt` 新增 `python-docx`
-- 配置：`backend/app/core/config.py` 新增 `GEO_GENERATE_LLM_BASE_URL` / `GEO_GENERATE_LLM_API_KEY` / `GEO_GENERATE_LLM_MODEL` / `GEO_GENERATE_LLM_TIMEOUT_SECONDS`（`APP_ENV=prod` 显式校验）
+- 文档：`docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`（§2.3 / §3 / §7.4 / §7.5 / §8.4 / §12.3 / §13.3 / §14 `40943` / §17.3 / §18）
+- 配置：`GEO_GENERATE_LLM_BASE_URL` / `GEO_GENERATE_LLM_API_KEY` / `GEO_GENERATE_LLM_MODEL` / `GEO_GENERATE_LLM_TIMEOUT_SECONDS`（默认 120）、`GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS`（默认 300）、`GEO_GENERATE_AI_SUMMARY_STALE_SECONDS`（默认 300，须 `> LLM_TIMEOUT`）；`APP_ENV=prod` 下 LLM base_url / key / model 必填
 
 ### 验证方式
 
-- 解析器纯函数单测（txt BOM/CRLF/空文件、markdown、docx 段落+表格、未实现类型抛错）
-- 解析链路：`pending -> parse -> ready`、`parse_failed -> parse-retry -> ready`、`ready` 拒绝重复解析（40941）、下载不可用 → `parse_failed`
-- AI 归纳：成功写 `ai` 版本切指针（含覆盖 `manual_locked` 置回 `auto`）、空项清空、LLM 失败任务 `failed` 且知识不动、非终态任务复用并执行到终态、素材非 `ready` 拒绝
-- 回归：`backend/.venv/bin/python -m pytest -q backend/tests/geo_generate`
-- 局部目录检查：新目录 `SPEC.md` / `PLAN.md` 齐全、主 SPEC 引用有效；`git diff --check`
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+```
 
-> 注意：素材 OSS 文件下载（`download_material_bytes`）暂为 TODO 占位，依赖 AI 中台提供下载端点；该端点是本能力验收的前置依赖，实现前素材无法到达 `ready`。
+- 解析器纯函数单测（txt BOM/CRLF/空文件、markdown、docx 段落+表格、未实现类型抛错）
+- 解析链路：`pending -> parse -> ready`、`parse_failed -> parse-retry -> ready`、`ready`/未超时 `parsing` → 40941、超时 `parsing` → `/parse` 回收、下载不可用 → `parse_failed`
+- AI 归纳：成功写 `ai` 版本切指针（含覆盖 `manual_locked` 置回 `auto`）、空项清空、LLM 失败任务 `failed` 且知识不动、未超时非终态 → 40943、超时非终态回收执行、终态直返、素材非 `ready` 拒绝
+- 局部目录检查：`2026-08-05-素材解析与AI归纳执行器` 含 `SPEC.md` / `PLAN.md`、主 SPEC 引用有效；`git diff --check`
+
+> **运维注意**：生产环境须配置 `GEO_GENERATE_LLM_*`；AI 中台素材 OSS 下载端点未就绪前，真实 `/parse` 会因下载不可用进入 `parse_failed`，素材无法到达 `ready`。
 
 ## 2026-08-05 生成域 OSS 确认与删除
 

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from datetime import timedelta
+
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
 from app.geo_generate.models import BrandKbTask, BrandMaterial
 from app.geo_generate.repositories import kb_tasks as kb_task_repo
 from app.geo_generate.repositories import materials as material_repo
@@ -16,11 +21,18 @@ from app.geo_generate.services.oss_confirmation import (
     confirm_oss_entity,
     delete_oss_entity,
 )
+from app.geo_generate.services.oss_download import (
+    UnsupportedMaterialSourceError,
+    download_material_bytes as default_download_material_bytes,
+)
+from app.geo_generate.services.parsers import (
+    UnsupportedMaterialTypeError,
+    parse_material_content as default_parse_material_content,
+)
 from app.geo_generate.services.scope import require_target_brand
-from app.geo_generate.services.task_inputs import material_input_hash
+from app.geo_generate.services.task_inputs import material_input_hash, sha256_text
 from app.geo_generate.task_types import resolve_task_type
 from app.geo_monitoring.services.tenant_access import stamp_tenant_fields, stamp_updated_by
-
 
 def _require_scoped_material(
     db: Session, *, project_id: int, material_id: int, for_update: bool = False
@@ -91,24 +103,151 @@ def get_material_detail(
     return material
 
 
-def retry_parse(db: Session, *, project_id: int, material_id: int) -> BrandMaterial:
+def _assert_can_enter_parse(
+    material: BrandMaterial,
+    *,
+    allow_stale_reclaim: bool,
+    allow_pending: bool = True,
+) -> None:
+    """校验素材是否可进入解析；超时 parsing 仅 /parse 可回收。"""
+    status = material.status
+    if status == "parse_failed":
+        return
+    if status == "pending":
+        if not allow_pending:
+            raise BusinessException(
+                message="素材当前状态不可重试解析",
+                code=40941,
+                status_code=409,
+            )
+        return
+    if status == "parsing":
+        if not allow_stale_reclaim:
+            raise BusinessException(
+                message="素材当前状态不可重试解析",
+                code=40941,
+                status_code=409,
+            )
+        stale_seconds = get_settings().GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS
+        age = now_store() - material.updated_at
+        if age < timedelta(seconds=stale_seconds):
+            raise BusinessException(
+                message="素材正在解析中",
+                code=40941,
+                status_code=409,
+            )
+        return
+    raise BusinessException(
+        message="素材当前状态不可解析",
+        code=40941,
+        status_code=409,
+    )
+
+
+def parse_material(
+    db: Session,
+    *,
+    project_id: int,
+    material_id: int,
+    download_bytes: Callable[[str], bytes] | None = None,
+    parse_content: Callable[..., str] | None = None,
+    allow_stale_reclaim: bool = True,
+    allow_pending: bool = True,
+) -> BrandMaterial:
+    """同步解析：认领 parsing 后事务外下载/解析，再短事务落 ready/parse_failed。"""
+    download = download_bytes or default_download_material_bytes
+    parse_fn = parse_content or default_parse_material_content
+
     _, material = _require_scoped_material(
         db, project_id=project_id, material_id=material_id, for_update=True
     )
-    if material.status != "parse_failed":
+    _assert_can_enter_parse(
+        material,
+        allow_stale_reclaim=allow_stale_reclaim,
+        allow_pending=allow_pending,
+    )
+
+    # 显式刷新 updated_at：status 已是 parsing 时 ORM onupdate 可能不触发
+    claim_time = now_store()
+    material.status = "parsing"
+    material.error_message = None
+    material.updated_at = claim_time
+    stamp_updated_by(material)
+    db.add(material)
+    db.commit()
+    db.refresh(material)
+    claimed_updated_at = material.updated_at
+
+    oss_id = material.oss_id
+    material_type = material.material_type
+    file_name = material.name
+
+    parsed_text: str | None = None
+    error_message: str | None = None
+    try:
+        if not oss_id:
+            raise UnsupportedMaterialSourceError("素材缺少 OSS 对象")
+        content = download(oss_id)
+        text = parse_fn(
+            material_type=material_type,
+            content=content,
+            file_name=file_name,
+        )
+        if not text:
+            error_message = "解析全文为空"
+        else:
+            parsed_text = text
+    except (UnsupportedMaterialSourceError, UnsupportedMaterialTypeError) as exc:
+        error_message = str(exc)
+    except Exception as exc:  # noqa: BLE001 — 解析链路失败统一落 parse_failed
+        error_message = str(exc) or type(exc).__name__
+
+    _, material = _require_scoped_material(
+        db, project_id=project_id, material_id=material_id, for_update=True
+    )
+    # expire_on_commit=False 时需显式 refresh，否则可能读到认领后的会话缓存
+    db.refresh(material)
+    # 认领世代校验：另一请求已回收则不得覆写终态
+    if material.status != "parsing" or material.updated_at != claimed_updated_at:
         raise BusinessException(
-            message="素材当前状态不可重试解析",
+            message="素材当前状态不可解析",
             code=40941,
             status_code=409,
         )
-    material.status = "parsing"
-    material.error_message = None
+    if parsed_text is None:
+        material.status = "parse_failed"
+        material.error_message = error_message or "解析失败"
+    else:
+        material.status = "ready"
+        material.parsed_content = parsed_text
+        material.content_hash = sha256_text(parsed_text)
+        material.parsed_at = now_store()
+        material.error_message = None
     stamp_updated_by(material)
     db.add(material)
     db.commit()
     db.refresh(material)
     return material
 
+
+def retry_parse(
+    db: Session,
+    *,
+    project_id: int,
+    material_id: int,
+    download_bytes: Callable[[str], bytes] | None = None,
+    parse_content: Callable[..., str] | None = None,
+) -> BrandMaterial:
+    """仅允许 parse_failed 入口，复用同步解析链路（不含超时 parsing 回收）。"""
+    return parse_material(
+        db,
+        project_id=project_id,
+        material_id=material_id,
+        download_bytes=download_bytes,
+        parse_content=parse_content,
+        allow_stale_reclaim=False,
+        allow_pending=False,
+    )
 
 def _ensure_delete_task(
     db: Session,

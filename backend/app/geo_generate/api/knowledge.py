@@ -1,8 +1,8 @@
-"""品牌知识 API：整份 Markdown 读取与整体保存、AI 归纳受理。
+"""品牌知识 API：整份 Markdown 读取与整体保存、AI 归纳同步执行。
 
 - GET：首次访问幂等初始化固定模板，返回整份 md。
 - PUT：接收整份 md，解析回各知识项后逐项保存。
-- POST ai-summaries：勾选 ready 素材创建 pending 归纳任务（本期不执行 AI）。
+- POST ai-summaries：勾选 ready 素材，同步认领并执行到终态 success/failed。
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.response import success
+from app.geo_generate.api.deps import get_generate_llm
 from app.geo_generate.schemas.knowledge import KnowledgeMarkdownUpdate
 from app.geo_generate.schemas.tasks import AiSummaryAccepted, AiSummaryCreate
 from app.geo_generate.services import knowledge as knowledge_service
@@ -50,17 +51,20 @@ def put_knowledge_items(
 
 @router.post(
     "/projects/{project_id}/brand-kb/ai-summaries",
-    summary="使用勾选素材创建 AI 归纳任务",
+    summary="使用勾选素材同步执行 AI 归纳",
 )
 def create_ai_summary(
     project_id: int = Path(..., ge=1),
     payload: AiSummaryCreate = Body(...),
     db: Session = Depends(get_db),
+    llm=Depends(get_generate_llm),
 ) -> dict:
-    task = knowledge_service.create_ai_summary_task(
-        db, project_id=project_id, material_ids=payload.material_ids
+    task = knowledge_service.execute_ai_summary(
+        db,
+        project_id=project_id,
+        material_ids=payload.material_ids,
+        llm=llm,
     )
-    db.commit()
     db.refresh(task)
     return success(
         AiSummaryAccepted(

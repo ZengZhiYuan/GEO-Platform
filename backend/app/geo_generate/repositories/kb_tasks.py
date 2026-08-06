@@ -6,14 +6,17 @@ from sqlalchemy.orm import Session
 from app.geo_generate.models import BrandKbTask
 
 
-# 按 ID 查询未删除的任务
-def get_by_id(db: Session, task_id: int) -> BrandKbTask | None:
-    return db.execute(
-        select(BrandKbTask).where(
-            BrandKbTask.id == task_id,
-            BrandKbTask.is_deleted.is_(False),
-        )
-    ).scalar_one_or_none()
+# 按 ID 查询未删除的任务；AI 归纳终态写入前可选 FOR UPDATE。
+def get_by_id(
+    db: Session, task_id: int, *, for_update: bool = False
+) -> BrandKbTask | None:
+    stmt = select(BrandKbTask).where(
+        BrandKbTask.id == task_id,
+        BrandKbTask.is_deleted.is_(False),
+    )
+    if for_update:
+        stmt = stmt.with_for_update()
+    return db.execute(stmt).scalar_one_or_none()
 
 
 # 按项目 + ID 查询未删除任务（详情作用域）
@@ -120,6 +123,30 @@ def find_non_terminal_task(
         .scalars()
         .first()
     )
+
+
+# 按五维查找任务（含终态）；AI 归纳认领时可选 FOR UPDATE。
+def find_task_by_input_hash(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    task_type: str,
+    trigger_type: str,
+    input_hash: str,
+    for_update: bool = False,
+) -> BrandKbTask | None:
+    stmt = select(BrandKbTask).where(
+        BrandKbTask.project_id == project_id,
+        BrandKbTask.brand_id == brand_id,
+        BrandKbTask.task_type == task_type,
+        BrandKbTask.trigger_type == trigger_type,
+        BrandKbTask.input_hash == input_hash,
+        BrandKbTask.is_deleted.is_(False),
+    )
+    if for_update:
+        stmt = stmt.with_for_update()
+    return db.execute(stmt).scalars().first()
 
 
 # 按品牌批量取最新任务状态，一次 SQL 防 N+1。

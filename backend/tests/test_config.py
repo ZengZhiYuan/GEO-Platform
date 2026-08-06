@@ -138,6 +138,12 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_OSS_PASSWORD",
         "GEO_GENERATE_OSS_RSA_PUBLIC_KEY",
         "GEO_GENERATE_OSS_TENANT_ID",
+        "GEO_GENERATE_LLM_BASE_URL",
+        "GEO_GENERATE_LLM_API_KEY",
+        "GEO_GENERATE_LLM_MODEL",
+        "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
+        "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
+        "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
         "ANALYSIS_WORKER_PROCESSES",
@@ -262,6 +268,9 @@ def _prod_required_overrides() -> dict[str, object]:
         "AGENT_LLM_BASE_URL": "https://agent.example.test/v1",
         "AGENT_LLM_API_KEY": "agent-key",
         "AGENT_LLM_MODEL": "agent-model",
+        "GEO_GENERATE_LLM_BASE_URL": "https://geo-generate-llm.example.test/v1",
+        "GEO_GENERATE_LLM_API_KEY": "geo-generate-key",
+        "GEO_GENERATE_LLM_MODEL": "geo-generate-model",
         "API_AUTH_ENABLED": True,
         "API_AUTH_TOKEN_MAP_JSON": (
             '[{"token":"prod-token","tenant_id":1,"actor_id":1}]'
@@ -337,6 +346,9 @@ def test_prod_accepts_bearer_tokens_without_token_map_json(tmp_path, monkeypatch
         AGENT_LLM_BASE_URL="https://agent.example.test/v1",
         AGENT_LLM_API_KEY="agent-key",
         AGENT_LLM_MODEL="agent-model",
+        GEO_GENERATE_LLM_BASE_URL="https://geo-generate-llm.example.test/v1",
+        GEO_GENERATE_LLM_API_KEY="geo-generate-key",
+        GEO_GENERATE_LLM_MODEL="geo-generate-model",
         API_AUTH_ENABLED=True,
         API_AUTH_BEARER_TOKENS="prod-bearer-token",
         API_AUTH_TOKEN_MAP_JSON="[]",
@@ -395,6 +407,56 @@ def test_geo_generate_oss_settings_defaults():
     assert settings.GEO_GENERATE_OSS_PASSWORD.get_secret_value() == ""
     assert settings.GEO_GENERATE_OSS_RSA_PUBLIC_KEY == ""
     assert settings.GEO_GENERATE_OSS_TENANT_ID == "000000"
+
+
+def test_geo_generate_llm_settings_defaults():
+    settings = make_settings()
+    assert settings.GEO_GENERATE_LLM_BASE_URL == ""
+    assert settings.GEO_GENERATE_LLM_API_KEY == ""
+    assert settings.GEO_GENERATE_LLM_MODEL == ""
+    assert settings.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 120
+    assert settings.GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS == 300
+    assert settings.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS == 300
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "GEO_GENERATE_LLM_BASE_URL",
+        "GEO_GENERATE_LLM_API_KEY",
+        "GEO_GENERATE_LLM_MODEL",
+    ],
+)
+def test_prod_requires_geo_generate_llm_configuration(tmp_path, field_name, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    overrides = _prod_required_overrides()
+    overrides[field_name] = ""
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("GEO_GENERATE_LLM_TIMEOUT_SECONDS", 0),
+        ("GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS", 0),
+        ("GEO_GENERATE_AI_SUMMARY_STALE_SECONDS", 0),
+    ],
+)
+def test_geo_generate_positive_int_settings_reject_non_positive(
+    tmp_path, field_name, value
+):
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: value})
+
+
+def test_geo_generate_ai_summary_stale_must_exceed_llm_timeout(tmp_path):
+    with pytest.raises(ValidationError, match="GEO_GENERATE_AI_SUMMARY_STALE_SECONDS"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            GEO_GENERATE_LLM_TIMEOUT_SECONDS=120,
+            GEO_GENERATE_AI_SUMMARY_STALE_SECONDS=120,
+        )
 
 
 def test_geo_generate_oss_prod_requires_client_id(tmp_path, monkeypatch):

@@ -50,7 +50,7 @@ def ready_material_with_hash(db, target_brand):
 
 
 def test_ai_summary_uses_only_selected_ready_materials(
-    client, db, three_ready_materials
+    client, db, three_ready_materials, fake_llm
 ):
     selected = three_ready_materials[:2]
     body = client.post(
@@ -60,7 +60,7 @@ def test_ai_summary_uses_only_selected_ready_materials(
     assert body["code"] == 0
     data = body["data"]
     assert data["accepted"] is True
-    assert data["status"] == "pending"
+    assert data["status"] == "success"
     assert data["source_material_ids"] == sorted(x.id for x in selected)
     task = db.get(BrandKbTask, data["task_id"])
     assert task.source_material_ids == sorted([x.id for x in selected])
@@ -69,25 +69,32 @@ def test_ai_summary_uses_only_selected_ready_materials(
     assert three_ready_materials[2].id not in task.source_material_ids
     assert task.trigger_type == "ai_summarize"
     assert task.task_type == "kb_rebuild"
-    assert task.status == "pending"
+    assert task.status == "success"
     assert task.retry_count == 0
-    assert task.completed_at is None
-    assert db.scalar(select(func.count()).select_from(BrandKbRevision)) == 0
+    assert task.completed_at is not None
+    assert db.scalar(select(func.count()).select_from(BrandKbRevision)) == 13
+    fake_llm.generate_text.assert_called_once()
 
 
 def test_ai_summary_dedupes_same_materials_different_order(
-    client, db, three_ready_materials
+    client, db, three_ready_materials, fake_llm
 ):
     project_id = three_ready_materials[0].project_id
     path = f"/api/geo-generate/projects/{project_id}/brand-kb/ai-summaries"
     id_a, id_b = three_ready_materials[0].id, three_ready_materials[1].id
     first = client.post(path, json={"material_ids": [id_b, id_a]}).json()
     second = client.post(path, json={"material_ids": [id_a, id_b]}).json()
+    assert first["data"]["status"] == "success"
     assert second["data"]["task_id"] == first["data"]["task_id"]
+    assert second["data"]["status"] == "success"
     assert db.scalar(select(func.count()).select_from(BrandKbTask)) == 1
+    # 第二次命中终态，不再调用 LLM
+    assert fake_llm.generate_text.call_count == 1
 
 
-def test_ai_summary_returns_existing_pending_task(client, db, ready_material_with_hash):
+def test_ai_summary_returns_existing_terminal_task(
+    client, db, ready_material_with_hash, fake_llm
+):
     path = (
         f"/api/geo-generate/projects/{ready_material_with_hash.project_id}"
         "/brand-kb/ai-summaries"
@@ -98,12 +105,15 @@ def test_ai_summary_returns_existing_pending_task(client, db, ready_material_wit
     second = client.post(
         path, json={"material_ids": [ready_material_with_hash.id]}
     ).json()
+    assert first["data"]["status"] == "success"
     assert second["data"]["task_id"] == first["data"]["task_id"]
+    assert second["data"]["status"] == "success"
     assert db.scalar(select(func.count()).select_from(BrandKbTask)) == 1
+    assert fake_llm.generate_text.call_count == 1
 
 
-def test_ai_summary_allows_different_input_pending_tasks(
-    client, db, three_ready_materials
+def test_ai_summary_allows_different_input_tasks(
+    client, db, three_ready_materials, fake_llm
 ):
     project_id = three_ready_materials[0].project_id
     path = f"/api/geo-generate/projects/{project_id}/brand-kb/ai-summaries"
@@ -114,7 +124,10 @@ def test_ai_summary_allows_different_input_pending_tasks(
         path, json={"material_ids": [three_ready_materials[1].id]}
     ).json()
     assert first["data"]["task_id"] != second["data"]["task_id"]
+    assert first["data"]["status"] == "success"
+    assert second["data"]["status"] == "success"
     assert db.scalar(select(func.count()).select_from(BrandKbTask)) == 2
+    assert fake_llm.generate_text.call_count == 2
 
 
 def test_get_kb_task_detail_includes_input_snapshot(client, sample_kb_task):

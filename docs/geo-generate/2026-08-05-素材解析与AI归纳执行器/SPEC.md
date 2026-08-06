@@ -45,8 +45,9 @@
 ### 3.1 素材解析链路
 
 ```text
-POST /parse（pending / parse_failed）
-  → 校验归属与状态 → 素材置 parsing、清空 error_message、提交状态
+POST /parse（pending / parse_failed / 超时 parsing）
+  → FOR UPDATE 锁定素材 → 校验归属与可进入状态
+  → 素材置 parsing、清空 error_message、刷新 updated_at、提交状态
   → [事务外] download_material_bytes(oss_id)  →  bytes
         │ TODO 占位：AI 中台无下载端点时抛 UnsupportedMaterialSourceError
   → [事务外] 按 material_type 选择解析器（工厂）
@@ -59,6 +60,13 @@ POST /parse（pending / parse_failed）
 
 `content_hash` 取**规范化后解析全文**的 SHA-256（与主 SPEC §7.4 一致）。
 
+**`parsing` 超时回收**（常量 `MATERIAL_PARSE_STALE_SECONDS`，默认 `300`，配置项 `GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS`）：
+
+- 判定时钟：进入 / 重新认领 `parsing` 时刷新的 `updated_at`（`BaseModel.updated_at`）。
+- `status=parsing` 且 `now - updated_at < MATERIAL_PARSE_STALE_SECONDS`：视为解析进行中，返回 `409`（`40941`），不打断进行中的请求。
+- `status=parsing` 且已超时：允许 `/parse` **回收重入**（再次置 `parsing`、清空 `error_message`、刷新 `updated_at` 后走同一下载/解析链路），用于进程崩溃或中断后的自愈。
+- `parse-retry` 入口仍仅限 `parse_failed`；超时 `parsing` 的回收入口为 `/parse`。
+
 - 不创建 `geo_brand_kb_task`。
 - 解析异常、空全文统一视为解析失败，不允许产生 `ready` 且空全文的素材。
 - 解析成功不触发 AI 归纳、不触发向量化。
@@ -68,7 +76,7 @@ POST /parse（pending / parse_failed）
 ```text
 POST /ai-summaries（勾选 ready 素材）
   → 校验（去重 / 归属 / status=ready）
-  → 同事务创建/复用 kb_rebuild 任务（input_hash 按 id+content_hash）并置 rebuilding，提交
+  → 短事务：按 input_hash 查找任务 → 认领/创建并置 rebuilding（见下方复用规则）→ 提交
   → [事务外] 组装输入：模板渲染的当前知识整份 md（含既有内容，标题结构见 knowledge_template.py）
       + 所选素材解析全文
   → [事务外] 生成域 LLM 一次调用（services/llm.py + prompts.py）
@@ -79,15 +87,24 @@ POST /ai-summaries（勾选 ready 素材）
   → LLM 失败 / 输出不可解析：事务内任务置 failed + error_message，不改动知识项，提交
 ```
 
-事务边界：任务创建与置 `rebuilding` 先提交；输入组装、LLM 调用与输出解析在事务外执行（对应主 SPEC §13.2「AI 品牌知识生成」）；知识版本写入、指针切换与任务终态在同一短事务内落库。
+事务边界：任务创建/认领与置 `rebuilding` 先提交（**不得**在持有行锁的事务内调用 LLM）；输入组装、LLM 调用与输出解析在事务外执行（对应主 SPEC §13.2「AI 品牌知识生成」）；知识版本写入、指针切换与任务终态在同一短事务内落库。
 
-全量覆盖语义（用户确认）：AI 归纳是自动流程接管整套品牌知识，不对人工编辑项做跳过保护；归纳覆盖人工内容后知识项 `update_mode` 统一置回 `auto`。`§2.2` 的「知识项恢复为 `auto`」不提供单独手动接口，仅由 AI 归纳覆盖自然达成。
+全量覆盖语义（用户确认）：AI 归纳是自动流程接管整套品牌知识，不对人工编辑项做跳过保护；归纳覆盖人工内容后知识项 `update_mode` 统一置回 `auto`。主 SPEC §2.2 的「知识项恢复为 `auto`」不提供单独手动接口，仅由 AI 归纳覆盖自然达成。
 
-任务复用与重试（明确语义）：
+任务复用、并发与重试（明确语义；与主 SPEC §8.4 / §13.3 对齐）：
 
-- 相同品牌 + `ai_summarize` + 相同 `input_hash` 命中**非终态**任务时：**复用该任务并同步执行到终态**（不新建任务、不重复计数；复用不等同于跳过执行）。
-- 命中**终态**（`success` / `failed`）任务时：终态任务不原地恢复；由于本次同步执行已完成，相同 `input_hash` 不重复归纳（结果即该终态任务），直接返回现有终态任务。
-- 重试路径：`failed` 任务的 `input_hash` 不变时，再次调用返回原 `failed` 任务（不重复执行）；用户调整勾选素材（`content_hash` 变化 → `input_hash` 变化）后，以新 `input_hash` 创建新任务重试。素材重解析会更新 `content_hash`，可由此产生新 `input_hash`。
+同步接口必须返回终态 `success` / `failed`，因此**禁止**「命中非终态后直接返回、跳过执行」——否则崩溃留存的 `rebuilding` / 旧 `pending` 会永久卡住，且响应会出现非契约状态。
+
+认领规则（短事务内对任务行 `SELECT … FOR UPDATE`）：
+
+1. 命中**终态**（`success` / `failed`）：直接返回该任务，不新建、不执行 LLM。
+2. 命中**非终态**且**未超时**（`now - updated_at < AI_SUMMARY_STALE_SECONDS`）：其他请求正在执行，返回 `409`（`40943`），不双跑 LLM。
+3. 命中**非终态**且**已超时**：本请求**回收认领**——复用该任务、置/保持 `rebuilding`、刷新 `updated_at`，提交后同步执行到终态（不新建任务、不递增 `retry_count`）。
+4. 未命中：创建任务并置 `rebuilding`（逻辑上经历 `pending`，同事务直接落 `rebuilding`，`pending` 可不落库观察），提交后同步执行到终态。
+
+超时常量 `AI_SUMMARY_STALE_SECONDS` 默认 `300`，配置项 `GEO_GENERATE_AI_SUMMARY_STALE_SECONDS`；**必须**大于 `GEO_GENERATE_LLM_TIMEOUT_SECONDS`（默认建议 LLM 超时 ≤120s），避免正常执行中被误回收导致双跑。
+
+重试路径：`failed` 且 `input_hash` 不变时再次调用返回原 `failed` 任务（不重复执行）；用户调整勾选素材或素材重解析导致 `content_hash` / `input_hash` 变化后，以新 `input_hash` 创建新任务。
 
 ### 3.3 解析器抽象
 
@@ -132,7 +149,15 @@ class GenerateLlm:
 
 `POST /projects/{project_id}/brand-kb/materials/{material_id}/parse`
 
-仅允许 `pending -> parsing` 与 `parse_failed -> parsing`；其余状态返回 `409`（`40941`）。
+允许进入：
+
+```text
+pending -> parsing
+parse_failed -> parsing
+parsing（已超时）-> parsing   # 超时回收，见 §3.1
+```
+
+`parsing` 未超时、或 `ready` / `deleting` / `deleted` / `deletion_failed`：返回 `409`（`40941`）。
 
 响应 `data` 使用 `MaterialDetail`（含 `parsed_content` / `content_hash` / `parsed_at`）。
 
@@ -140,7 +165,7 @@ class GenerateLlm:
 
 `POST /projects/{project_id}/brand-kb/materials/{material_id}/parse-retry`
 
-仅允许 `parse_failed -> parsing`；复用 §4.1 解析链路。
+仅允许 `parse_failed -> parsing`；复用 §4.1 解析链路（不含超时 `parsing` 回收；回收走 `/parse`）。
 
 ### 4.3 AI 归纳
 
@@ -161,25 +186,31 @@ class GenerateLlm:
 }
 ```
 
-`status` 为 `success` / `failed`；`accepted` 恒为 `true`（已受理执行）。
+成功受理并执行到终态时：`status` 为 `success` / `failed`，`accepted` 为 `true`。
+命中未超时非终态（执行中）时：HTTP `409`、`code=40943`，不返回上述 `data` 成功体。
+命中终态直接返回时：`status` 为该终态，`accepted` 为 `true`（表示受理查得既有结果，未必再次执行 LLM）。
 
 ## 5. 状态与幂等
 
-- 素材：`pending / parse_failed -> parsing -> ready / parse_failed`；`ready` 与 `deleting/deleted` 不允许再解析。
-- 任务：`ai_summarize` 相同品牌 + `input_hash` 命中非终态任务时**复用并同步执行到终态**（见 §3.2「任务复用与重试」）；终态任务不原地恢复，相同 `input_hash` 再次调用返回终态任务。
-- LLM 失败不改动任何知识项（任务 `failed`）；知识可重试归纳——以变化后的 `input_hash`（如素材重解析）创建新任务。
+- 素材：`pending / parse_failed / 超时 parsing -> parsing -> ready / parse_failed`；未超时 `parsing` 与 `ready` / `deleting` / `deleted` / `deletion_failed` 不允许再解析（`40941`）。
+- 任务：终态按 `input_hash` 直接返回；未超时非终态 → `40943`；超时非终态 → 回收并同步执行到终态（见 §3.2）。
+- LLM 失败不改动任何知识项（任务 `failed`）；同 `input_hash` 的 `failed` 不原地重跑；变更 `input_hash` 后创建新任务。
 
 ## 6. 依赖与配置
 
 - `python-docx`：新增至 `backend/requirements.txt`（生产运行期依赖）。
-- 配置（`backend/app/core/config.py`）：新增 `GEO_GENERATE_LLM_BASE_URL` / `GEO_GENERATE_LLM_API_KEY` / `GEO_GENERATE_LLM_MODEL` / `GEO_GENERATE_LLM_TIMEOUT_SECONDS`；`APP_ENV=prod` 下显式配置校验。
+- 配置（`backend/app/core/config.py`）：
+  - `GEO_GENERATE_LLM_BASE_URL` / `GEO_GENERATE_LLM_API_KEY` / `GEO_GENERATE_LLM_MODEL` / `GEO_GENERATE_LLM_TIMEOUT_SECONDS`
+  - `GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS`（默认 `300`）
+  - `GEO_GENERATE_AI_SUMMARY_STALE_SECONDS`（默认 `300`，且必须 `> GEO_GENERATE_LLM_TIMEOUT_SECONDS`）
+  - `APP_ENV=prod` 下 LLM base_url / key / model 显式配置校验；两档 stale 秒数须为正整数。
 - 测试：Fake LLM 注入（依赖覆盖），不连接真实服务。
 
 ## 7. 测试要求
 
 - 解析器纯函数单测：txt（含 BOM / CRLF / 空文件）、markdown（标题层级 / 列表 / 代码块）、docx（段落 + 表格）、未实现类型抛错。
-- 解析链路：`pending -> ready`、`parse_failed -> parse-retry -> ready`、`ready` 拒绝重复解析、OSS 下载不可用 → `parse_failed`。
-- AI 归纳：成功写 `ai` 版本并切指针（含覆盖 `manual_locked` 项，`update_mode` 置回 `auto`）、空项清空、LLM 失败任务 `failed` 且知识不动、非终态任务复用、素材非 `ready` 拒绝。
+- 解析链路：`pending -> ready`、`parse_failed -> parse-retry -> ready`、`ready` 拒绝重复解析、未超时 `parsing` → `40941`、超时 `parsing` → `/parse` 回收成功、OSS 下载不可用 → `parse_failed`。
+- AI 归纳：成功写 `ai` 版本并切指针（含覆盖 `manual_locked` 项，`update_mode` 置回 `auto`）、空项清空、LLM 失败任务 `failed` 且知识不动、超时非终态回收并执行到终态、未超时非终态 → `40943`、命中终态直接返回、素材非 `ready` 拒绝。
 - 现有回归：`backend/tests/geo_generate` 全量。
 
 ## 8. 关联文档

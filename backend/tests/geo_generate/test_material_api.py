@@ -324,8 +324,8 @@ def parse_failed_material(db, target_brand):
     row = BrandMaterial(
         project_id=target_brand.project_id,
         brand_id=target_brand.id,
-        name="failed-parse.pdf",
-        material_type="pdf",
+        name="failed-parse.txt",
+        material_type="txt",
         file_size_bytes=10,
         oss_id="OSS-PARSE-FAIL",
         status="parse_failed",
@@ -337,16 +337,30 @@ def parse_failed_material(db, target_brand):
     return row
 
 
-def test_parse_retry_success(client, db, parse_failed_material):
+@pytest.fixture
+def fake_download_bytes(client):
+    """parse-retry 同步终态路径：注入可返回文本字节的下载函数。"""
+    from unittest.mock import Mock
+
+    from app.geo_generate.api.deps import get_material_downloader
+    from app.main import app
+
+    downloader = Mock(return_value=b"retry content")
+    app.dependency_overrides[get_material_downloader] = lambda: downloader
+    return downloader
+
+
+def test_parse_retry_success(client, db, parse_failed_material, fake_download_bytes):
     body = client.post(
         f"/api/geo-generate/projects/{parse_failed_material.project_id}"
         f"/brand-kb/materials/{parse_failed_material.id}/parse-retry"
     ).json()
     assert body["code"] == 0
-    assert body["data"]["status"] == "parsing"
+    assert body["data"]["status"] == "ready"
     assert body["data"]["error_message"] is None
+    assert body["data"]["parsed_content"] == "retry content"
     db.refresh(parse_failed_material)
-    assert parse_failed_material.status == "parsing"
+    assert parse_failed_material.status == "ready"
     assert db.scalar(select(func.count()).select_from(BrandKbTask)) == 0
 
 

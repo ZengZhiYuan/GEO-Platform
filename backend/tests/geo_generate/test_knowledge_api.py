@@ -214,23 +214,33 @@ def ai_pending_material(db, target_brand):
     return row
 
 
-def test_ai_summary_accepts_pending_task_without_knowledge_revision(
-    client, db, ai_ready_material
+def test_ai_summary_sync_success_writes_ai_revisions(
+    client, db, ai_ready_material, fake_llm
 ):
     path = (
         f"/api/geo-generate/projects/{ai_ready_material.project_id}/brand-kb/ai-summaries"
     )
     body = client.post(path, json={"material_ids": [ai_ready_material.id]}).json()
     assert body["code"] == 0
+    assert body["data"]["status"] == "success"
     task_id = body["data"]["task_id"]
-    assert db.scalar(select(func.count()).select_from(BrandKbRevision)) == 0
     task = db.get(BrandKbTask, task_id)
-    assert task.status == "pending"
+    assert task.status == "success"
     assert task.retry_count == 0
-    assert task.completed_at is None
+    assert task.completed_at is not None
+    assert db.scalar(select(func.count()).select_from(BrandKbRevision)) == len(
+        KNOWLEDGE_TEMPLATE
+    )
+    ai_count = db.scalar(
+        select(func.count())
+        .select_from(BrandKbRevision)
+        .where(BrandKbRevision.origin_type == "ai")
+    )
+    assert ai_count == len(KNOWLEDGE_TEMPLATE)
+    fake_llm.generate_text.assert_called_once()
 
 
-def test_ai_summary_rejects_duplicate_material_ids(client, ai_ready_material):
+def test_ai_summary_rejects_duplicate_material_ids(client, ai_ready_material, fake_llm):
     path = (
         f"/api/geo-generate/projects/{ai_ready_material.project_id}/brand-kb/ai-summaries"
     )
@@ -239,17 +249,19 @@ def test_ai_summary_rejects_duplicate_material_ids(client, ai_ready_material):
         json={"material_ids": [ai_ready_material.id, ai_ready_material.id]},
     ).json()
     assert body["code"] == 42211
+    fake_llm.generate_text.assert_not_called()
 
 
-def test_ai_summary_rejects_missing_material(client, ai_ready_material):
+def test_ai_summary_rejects_missing_material(client, ai_ready_material, fake_llm):
     path = (
         f"/api/geo-generate/projects/{ai_ready_material.project_id}/brand-kb/ai-summaries"
     )
     body = client.post(path, json={"material_ids": [ai_ready_material.id, 999999]}).json()
     assert body["code"] == 40400
+    fake_llm.generate_text.assert_not_called()
 
 
-def test_ai_summary_rejects_non_ready_material(client, ai_pending_material):
+def test_ai_summary_rejects_non_ready_material(client, ai_pending_material, fake_llm):
     path = (
         f"/api/geo-generate/projects/{ai_pending_material.project_id}"
         "/brand-kb/ai-summaries"
@@ -259,14 +271,16 @@ def test_ai_summary_rejects_non_ready_material(client, ai_pending_material):
     )
     assert response.status_code == 409
     assert response.json()["code"] == 40941
+    fake_llm.generate_text.assert_not_called()
 
 
-def test_ai_summary_requires_at_least_one_material_id(client, ai_ready_material):
+def test_ai_summary_requires_at_least_one_material_id(client, ai_ready_material, fake_llm):
     path = (
         f"/api/geo-generate/projects/{ai_ready_material.project_id}/brand-kb/ai-summaries"
     )
     body = client.post(path, json={"material_ids": []}).json()
     assert body["code"] == 422
+    fake_llm.generate_text.assert_not_called()
 
 
 def test_manual_edit_stamps_audit_fields(db, target_brand, auth_context):

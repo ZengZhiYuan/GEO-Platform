@@ -11,24 +11,37 @@
 
 并发：放弃逐项乐观锁（40930 从知识接口移除），靠内容哈希幂等与
 后写覆盖；网络重试相同 md 时零副作用。
+
+AI 归纳（执行器 SPEC §3.2）：短事务认领 rebuilding → 组装后结束事务 →
+事务外 LLM → 要求 LLM md 含全部模板叶标题，缺块则 failed 且不改知识 →
+短事务全量覆盖写 ai 版本并切指针，任务终态 success/failed。
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+from typing import Any
+
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
 from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
 from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask
 from app.geo_generate.repositories import kb_items as kb_item_repo
 from app.geo_generate.repositories import kb_revisions as kb_revision_repo
 from app.geo_generate.repositories import kb_tasks as kb_task_repo
 from app.geo_generate.repositories import materials as material_repo
-from app.geo_generate.services.kb_tasks import find_non_terminal_task
 from app.geo_generate.services.knowledge_md import (
     parse_knowledge_markdown,
     render_knowledge_markdown,
+)
+from app.geo_generate.services.llm import GenerateLlmError
+from app.geo_generate.services.prompts import (
+    AI_SUMMARIZE_SYSTEM_PROMPT,
+    build_ai_summarize_user_prompt,
 )
 from app.geo_generate.services.scope import require_target_brand
 from app.geo_generate.services.task_inputs import (
@@ -37,7 +50,13 @@ from app.geo_generate.services.task_inputs import (
     sha256_text,
 )
 from app.geo_generate.task_types import resolve_task_type
-from app.geo_monitoring.services.tenant_access import stamp_tenant_fields
+from app.geo_monitoring.services.tenant_access import (
+    stamp_tenant_fields,
+    stamp_updated_by,
+)
+
+_TERMINAL_TASK_STATUSES = frozenset({"success", "failed"})
+_NON_TERMINAL_TASK_STATUSES = frozenset({"pending", "rebuilding", "vectorizing"})
 
 
 # 按模板幂等补齐缺失知识项；只插入缺失 kb_key，不覆盖已有项。
@@ -214,10 +233,9 @@ def save_knowledge_markdown(
     }
 
 
-# 受理 AI 归纳：严格校验勾选 ready 素材，创建/复用 pending 任务，不调用 AI、不写知识版本。
-def create_ai_summary_task(
+def _validate_ai_summary_materials(
     db: Session, *, project_id: int, material_ids: list[int]
-) -> BrandKbTask:
+) -> tuple[Any, list[Any], list[int], str]:
     brand = require_target_brand(db, project_id)
     if len(set(material_ids)) != len(material_ids):
         raise BusinessException(message="素材 ID 不得重复", code=42211)
@@ -236,31 +254,287 @@ def create_ai_summary_task(
             code=40941,
             status_code=409,
         )
-
     source_material_ids, input_hash = material_input_hash(rows)
+    return brand, rows, source_material_ids, input_hash
+
+
+def _claim_ai_summary_task(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    source_material_ids: list[int],
+    input_hash: str,
+) -> tuple[BrandKbTask, bool]:
+    """短事务认领：返回 (task, should_execute)。终态直返时 should_execute=False。"""
     trigger_type = "ai_summarize"
     task_type = resolve_task_type(trigger_type)
-    existing = find_non_terminal_task(
+    existing = kb_task_repo.find_task_by_input_hash(
         db,
         project_id=project_id,
-        brand_id=brand.id,
+        brand_id=brand_id,
         task_type=task_type,
         trigger_type=trigger_type,
         input_hash=input_hash,
+        for_update=True,
     )
     if existing is not None:
-        return existing
+        if existing.status in _TERMINAL_TASK_STATUSES:
+            return existing, False
+        if existing.status in _NON_TERMINAL_TASK_STATUSES:
+            stale_seconds = get_settings().GEO_GENERATE_AI_SUMMARY_STALE_SECONDS
+            age = now_store() - existing.updated_at
+            if age < timedelta(seconds=stale_seconds):
+                raise BusinessException(
+                    message="AI 归纳任务执行中",
+                    code=40943,
+                    status_code=409,
+                )
+            # 超时回收：复用任务，不递增 retry_count
+            claim_time = now_store()
+            existing.status = "rebuilding"
+            existing.error_message = None
+            existing.updated_at = claim_time
+            stamp_updated_by(existing)
+            db.add(existing)
+            db.commit()
+            db.refresh(existing)
+            return existing, True
+        # 未知状态按冲突处理，避免双跑
+        raise BusinessException(
+            message="AI 归纳任务执行中",
+            code=40943,
+            status_code=409,
+        )
+
+    claim_time = now_store()
     task = kb_task_repo.create_task(
         db,
         project_id=project_id,
-        brand_id=brand.id,
+        brand_id=brand_id,
         task_type=task_type,
         trigger_type=trigger_type,
         trigger_id=None,
         source_material_ids=source_material_ids,
         input_hash=input_hash,
-        status="pending",
+        status="rebuilding",
         retry_count=0,
+        updated_at=claim_time,
     )
     stamp_tenant_fields(task)
+    db.commit()
+    db.refresh(task)
+    return task, True
+
+
+def _apply_ai_revision(
+    db: Session, *, item: BrandKbItem, task: BrandKbTask, content: str
+) -> None:
+    content_hash = sha256_text(content)
+    revision = BrandKbRevision(
+        kb_item_id=item.id,
+        task_id=task.id,
+        origin_type="ai",
+        content=content,
+        content_hash=content_hash,
+        status="ready",
+    )
+    stamp_tenant_fields(revision)
+    db.add(revision)
+    db.flush()
+    kb_item_repo.update_item_fields(
+        db,
+        item,
+        current_revision_id=revision.id,
+        status="active",
+        update_mode="auto",
+    )
+
+
+def _parse_complete_ai_knowledge_md(llm_md: str) -> dict[str, str]:
+    """解析 LLM md；要求每个模板叶标题均出现，否则视为不可解析。
+
+    标题在但正文为空 → 该项映射为空串（调用方清空为 empty）。
+    标题整块缺失 → 抛 GenerateLlmError，调用方不得改写知识项。
+    """
+    title_map = {leaf.title: leaf.kb_key for leaf in KNOWLEDGE_TEMPLATE}
+    blocks = parse_knowledge_markdown(llm_md)
+    parsed_by_key: dict[str, str] = {}
+    for block in blocks:
+        kb_key = title_map.get(block.title)
+        if kb_key is not None:
+            parsed_by_key[kb_key] = block.content
+
+    missing_titles = [
+        leaf.title for leaf in KNOWLEDGE_TEMPLATE if leaf.kb_key not in parsed_by_key
+    ]
+    if missing_titles:
+        raise GenerateLlmError(
+            f"LLM 输出不可解析：缺少模板知识项标题（{len(missing_titles)}）"
+        )
+    return parsed_by_key
+
+
+def _apply_ai_summary_result(
+    db: Session, *, task: BrandKbTask, project_id: int, brand_id: int, llm_md: str
+) -> None:
+    """全量覆盖：写 ai 版本/切指针/清空；含 manual_locked，update_mode 置回 auto。"""
+    items = ensure_template_items(db, project_id, brand_id)
+    item_by_key = {item.kb_key: item for item in items}
+    current_content_by_key = _current_content_by_key(db, items)
+    parsed_by_key = _parse_complete_ai_knowledge_md(llm_md)
+
+    leaves = sorted(KNOWLEDGE_TEMPLATE, key=lambda leaf: (leaf.sort_order, leaf.kb_key))
+    for leaf in leaves:
+        item = item_by_key[leaf.kb_key]
+        new_content = parsed_by_key[leaf.kb_key]
+        current_content = current_content_by_key.get(leaf.kb_key) or ""
+        if not new_content:
+            # 标题在、正文空：清空置 empty（全量覆盖）
+            if item.status == "empty" and not current_content:
+                continue
+            kb_item_repo.update_item_fields(
+                db,
+                item,
+                status="empty",
+                update_mode="auto",
+                current_revision_id=None,
+            )
+            continue
+        if new_content == current_content:
+            # 内容未变化：跳过写版本，但仍确保 update_mode=auto（覆盖人工锁）
+            if item.update_mode != "auto" or item.status != "active":
+                kb_item_repo.update_item_fields(
+                    db,
+                    item,
+                    status="active",
+                    update_mode="auto",
+                )
+            continue
+        _apply_ai_revision(db, item=item, task=task, content=new_content)
+
+
+def _mark_task_terminal(
+    db: Session,
+    task: BrandKbTask,
+    *,
+    status: str,
+    error_message: str | None = None,
+) -> BrandKbTask:
+    task.status = status
+    task.error_message = error_message
+    task.completed_at = now_store()
+    stamp_updated_by(task)
+    db.add(task)
+    db.commit()
+    db.refresh(task)
     return task
+
+
+def _require_ai_summary_claim(
+    db: Session, *, task_id: int, claimed_updated_at: datetime
+) -> tuple[BrandKbTask, bool]:
+    """终态写入前校验认领世代。
+
+    返回 (task, owns_claim)。owns_claim=False 且 task 已终态时，调用方直接返回该任务；
+    仍为非终态但世代不匹配（另一请求已回收）时抛 40943。
+    """
+    task = kb_task_repo.get_by_id(db, task_id, for_update=True)
+    if task is None:
+        raise BusinessException(message="AI 归纳任务不存在", code=40400)
+    # expire_on_commit=False 时需显式 refresh，避免读到认领后的会话缓存
+    db.refresh(task)
+    if task.status == "rebuilding" and task.updated_at == claimed_updated_at:
+        return task, True
+    if task.status in _TERMINAL_TASK_STATUSES:
+        return task, False
+    raise BusinessException(
+        message="AI 归纳任务执行中",
+        code=40943,
+        status_code=409,
+    )
+
+
+def execute_ai_summary(
+    db: Session,
+    *,
+    project_id: int,
+    material_ids: list[int],
+    llm: Any,
+) -> BrandKbTask:
+    """同步 AI 归纳：认领 → 事务外 LLM → 全量覆盖写版本 → 任务终态。"""
+    brand, rows, source_material_ids, input_hash = _validate_ai_summary_materials(
+        db, project_id=project_id, material_ids=material_ids
+    )
+    task, should_execute = _claim_ai_summary_task(
+        db,
+        project_id=project_id,
+        brand_id=brand.id,
+        source_material_ids=source_material_ids,
+        input_hash=input_hash,
+    )
+    if not should_execute:
+        return task
+    claimed_updated_at = task.updated_at
+    task_id = task.id
+    brand_id = brand.id
+
+    # 事务外：组装输入后结束读事务，再 LLM + 完整性预检（不得持有开放事务）
+    try:
+        ensure_template_items(db, project_id, brand_id)
+        template_md = get_knowledge_markdown(db, project_id=project_id)
+        ordered_rows = sorted(rows, key=lambda m: m.id)
+        material_texts = [
+            (row.parsed_content or "").strip() for row in ordered_rows
+        ]
+        user_prompt = build_ai_summarize_user_prompt(
+            template_md=template_md,
+            material_texts=material_texts,
+        )
+        # 读侧组装完毕：显式结束事务后再调 LLM（对齐 parse_material 事务外工作）
+        db.commit()
+        llm_md = llm.generate_text(
+            system_prompt=AI_SUMMARIZE_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+        )
+        if not (llm_md or "").strip():
+            raise GenerateLlmError("LLM 输出为空")
+        # 预检：每个模板叶标题必须出现；缺块视为不可解析（真正写入在成功事务内）
+        _parse_complete_ai_knowledge_md(llm_md)
+    except Exception as exc:  # noqa: BLE001 — LLM/解析失败统一落 failed，不改知识
+        message = str(exc) or type(exc).__name__
+        task, owns = _require_ai_summary_claim(
+            db, task_id=task_id, claimed_updated_at=claimed_updated_at
+        )
+        if not owns:
+            return task
+        return _mark_task_terminal(
+            db, task, status="failed", error_message=message
+        )
+
+    # 成功短事务：认领世代校验 → 写版本/切指针 + 任务 success
+    task, owns = _require_ai_summary_claim(
+        db, task_id=task_id, claimed_updated_at=claimed_updated_at
+    )
+    if not owns:
+        return task
+    try:
+        _apply_ai_summary_result(
+            db,
+            task=task,
+            project_id=project_id,
+            brand_id=brand_id,
+            llm_md=llm_md,
+        )
+        return _mark_task_terminal(db, task, status="success")
+    except Exception as exc:  # noqa: BLE001 — 落库失败亦置 failed，避免卡在 rebuilding
+        db.rollback()
+        message = str(exc) or type(exc).__name__
+        task, owns = _require_ai_summary_claim(
+            db, task_id=task_id, claimed_updated_at=claimed_updated_at
+        )
+        if not owns:
+            return task
+        return _mark_task_terminal(
+            db, task, status="failed", error_message=message
+        )
