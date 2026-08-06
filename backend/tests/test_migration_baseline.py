@@ -86,6 +86,7 @@ COVERING_INDEXES_NAME = (
 )
 CONTRACT_0031_NAME = (
     "20260805_0031-geo_monitoring_0031_legacy_schema_contract.py"
+)
 BRAND_KB_NAME = (
     "20260805_0032-geo_generate_0001_brand_kb.py"
 )

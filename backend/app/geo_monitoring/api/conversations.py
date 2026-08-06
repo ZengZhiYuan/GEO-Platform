@@ -23,7 +23,6 @@ from app.geo_monitoring.services.analytics_cache import cache_aside_get_or_build
 from app.geo_monitoring.services.exports import csv_file_response, xlsx_file_response
 from app.geo_monitoring.services.observation_readers import resolve_reader_scope
 from app.geo_monitoring.services.observation_scope import ObservationScope
-from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.prompt_taxonomy_filter import (
     normalize_id_list,
     taxonomy_cache_params,
@@ -79,7 +78,6 @@ def list_conversation_questions(
         description="指定运行 ID；不传且无时间范围时返回项目全部历史回答",
     ),
     platform_codes: list[str] | None = Query(None),
-    platformCodes: list[str] | None = Query(None),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
     keyword: str | None = Query(None, max_length=200),
@@ -90,9 +88,6 @@ def list_conversation_questions(
     page_size: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> dict:
-    resolved_platforms = (
-        platform_codes if platform_codes is not None else platformCodes
-    )
     prompt_ids = normalize_id_list(prompt_ids)
     # 无 run_id、无时间：全历史（compatible cohort，不强制 latest_snapshot）
     if run_id is None and start_at is None and end_at is None:
@@ -100,7 +95,7 @@ def list_conversation_questions(
             db,
             project_id,
             None,
-            platform_codes=resolved_platforms,
+            platform_codes=platform_codes,
             keyword=keyword,
             prompt_ids=prompt_ids,
             page=page,
@@ -115,7 +110,7 @@ def list_conversation_questions(
         start_at=start_at,
         end_at=end_at,
         prompt_ids=prompt_ids,
-        platform_codes=resolved_platforms,
+        platform_codes=platform_codes,
         latest_snapshot=False,
     )
     params: dict = {
@@ -123,11 +118,11 @@ def list_conversation_questions(
         "page_size": page_size,
         "shape": "answer_row_v1",
     }
-    if keyword or resolved_platforms or prompt_ids is not None:
+    if keyword or platform_codes or prompt_ids is not None:
         params = {
             **params,
             "keyword": keyword or "",
-            "platform_codes": sorted(resolved_platforms or []),
+            "platform_codes": sorted(platform_codes or []),
             **taxonomy_cache_params(prompt_ids=prompt_ids),
         }
     data = cache_aside_get_or_build(
@@ -140,7 +135,7 @@ def list_conversation_questions(
             db,
             project_id,
             scope,
-            platform_codes=resolved_platforms,
+            platform_codes=platform_codes,
             keyword=keyword,
             prompt_ids=prompt_ids,
             page=page,
@@ -242,7 +237,7 @@ def list_evaluation_tags(
     ),
     db: Session = Depends(get_db),
 ) -> dict:
-    # evaluation-tags 仍走 AnalysisScope（短语聚类未在 Task 16 切换）。
+    # evaluation-tags 已切换 Observation 数据源；scope 经 analysis_scope 收敛委托 ObservationScope。
     scope = resolve_metric_scope(
         db,
         project_id,
