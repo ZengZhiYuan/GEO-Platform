@@ -1277,6 +1277,48 @@ def test_sentiment_phrases_read_observation_facts(client, session_factory):
     assert body["data"]["total"] >= 1
 
 
+def test_sentiment_phrases_latest_seen_at_is_max_collected_at(client, session_factory):
+    """latest_seen_at 应取同组短语观测的最大 collected_at（schema 重构回归）。"""
+    seeded = _seed_observation_sentiment_project(session_factory)
+    with session_factory() as db:
+        rows = list(
+            db.execute(
+                select(Observation)
+                .where(
+                    Observation.run_id == seeded["run_id"],
+                    Observation.raw_text == "sent-positive",
+                )
+                .order_by(Observation.id)
+            ).scalars()
+        )
+        assert len(rows) >= 2
+        rows[0].collected_at = _dt_bs(2026, 7, 16, 9, 0, 0)
+        rows[1].collected_at = _dt_bs(2026, 7, 16, 11, 30, 0)
+        db.commit()
+
+    response = client.get(
+        "/api/geo-monitoring/brand-sentiment/phrases",
+        params={
+            "project_id": seeded["project_id"],
+            "run_id": seeded["run_id"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    positive = next(
+        item
+        for item in body["data"]["items"]
+        if item["sentiment"] == "positive"
+        and item["normalized_phrase"] == "归一positive"
+    )
+    assert positive["latest_seen_at"] is not None
+    assert (
+        _dt_bs.fromisoformat(positive["latest_seen_at"])
+        == _dt_bs(2026, 7, 16, 11, 30, 0)
+    )
+
+
 def test_sentiment_trend_daily_presence_observation(client, session_factory):
     """Trend series must expose daily presence rates from Metric Engine."""
     seeded = _seed_observation_sentiment_project(session_factory)
