@@ -11,6 +11,7 @@ from app.geo_generate.api.kb_tasks import router as kb_tasks_router
 from app.geo_generate.api.knowledge import router as knowledge_router
 from app.geo_generate.api.links import router as links_router
 from app.geo_generate.api.materials import router as materials_router
+from app.geo_generate.api.profile import router as profile_router
 
 _SUB_ROUTERS = (
     knowledge_router,
@@ -20,6 +21,7 @@ _SUB_ROUTERS = (
     images_router,
     links_router,
     competitors_router,
+    profile_router,
 )
 
 

@@ -33,8 +33,9 @@ HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete"})
 
 # Apifox 按 OpenAPI tags 生成目录；按页面/模块拆分，避免全部落在同一文件夹。
 TAG_DEFS: list[tuple[str, str]] = [
-    ("素材库", "目标品牌素材：创建、列表、详情、解析重试、删除受理"),
-    ("品牌知识", "整份 Markdown 读写与 AI 归纳任务受理"),
+    ("素材库", "目标品牌素材：创建、列表、详情、同步解析、解析重试、删除受理"),
+    ("品牌形象", "目标品牌名称、介绍与 Logo（logo_oss_id）查询与全量保存"),
+    ("品牌知识", "整份 Markdown 读写与 AI 归纳同步执行"),
     ("图片分组", "项目图片分组：列表、创建、删除空分组"),
     ("图片库", "统一图片（目标品牌/竞品按 brand_id）：创建、列表、详情、批量删除"),
     ("链接", "目标品牌链接：创建、列表、删除"),
@@ -46,6 +47,8 @@ TAG_DEFS: list[tuple[str, str]] = [
 def tag_for_path(path: str) -> str:
     if "/brand-kb/materials" in path:
         return "素材库"
+    if "/brand-kb/profile" in path:
+        return "品牌形象"
     if "/brand-kb/knowledge-items" in path or "/brand-kb/ai-summaries" in path:
         return "品牌知识"
     if "/image-groups" in path:
@@ -124,7 +127,7 @@ def filter_geo_generate(doc: dict[str, Any]) -> dict[str, Any]:
             "version": "0.1.0",
             "description": (
                 "从 FastAPI OpenAPI 过滤 `/api/geo-generate` 路径生成，"
-                "按页面模块拆分 tags（素材库/品牌知识/图片分组/图片库/链接/竞品/处理任务），"
+                "按页面模块拆分 tags（素材库/品牌形象/品牌知识/图片分组/图片库/链接/竞品/处理任务），"
                 "可直接导入 Apifox（导入数据 → OpenAPI/Swagger，勿选 Apifox 格式）。"
                 "规格见 docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md；"
                 "接口说明见 docs/geo-generate/API接口文档.md。"
