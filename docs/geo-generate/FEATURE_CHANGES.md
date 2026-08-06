@@ -1,5 +1,33 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-06 品牌形象编辑
+
+### 变更摘要
+
+已落地品牌知识库页「品牌形象」专用接口：
+
+- **查询**：`GET /api/geo-generate/projects/{project_id}/brand-kb/profile` 按项目解析唯一目标品牌，返回 `brand_name`、`description`、`logo_oss_id`、`updated_at`；不返回 Logo URL。
+- **保存**：`PUT .../profile` 全量提交 `brand_name`（1–255）、`description`（1–500，必填）、`logo_oss_id`（键必出现，`null` 清空）；同项目重名 → `40012`。
+- **Logo OSS 编排**：换 Logo 时 confirm 新对象（`biz_id=brand.id`）后 commit，再尽力删除旧对象；旧对象删除失败只记日志，接口仍成功；新对象 confirm 失败回滚 → `50220`。
+- **边界**：不联动品牌知识 Markdown 知识项、不创建 `geo_brand_kb_task`、无新 migration（复用 `geo_brand.logo_oss_id`）。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/api/profile.py`、`services/profile.py`、`schemas/profile.py`；`api/__init__.py` 注册 router
+- 测试：`backend/tests/geo_generate/test_profile_api.py`（11 项）
+- 规格：`docs/geo-generate/2026-08-06-品牌形象编辑/`（`SPEC.md`、`PLAN.md`）；主契约 `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`（§2.2 移除排除项、§6.2.1 profile 路由）
+- 联调文档：`docs/geo-generate/API接口文档.md`（§2.15 BrandProfile、§3.3 / §6 品牌形象；接口规模 29）；`docs/geo-generate/apifox/`（OpenAPI 含 profile，`operations=29`）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/test_profile_api.py
+```
+
+- GET：返回目标品牌字段；无目标品牌 / 跨租户 → `40400`
+- PUT：文案更新；Logo 不变不 confirm/delete；换 Logo confirm+delete 旧；`logo_oss_id=null` 清空并 delete 旧；confirm 失败 → `50220` 且库未改；旧 delete 失败仍 `code=0`；重名（含软删同名撞唯一约束）→ `40012`；介绍空/超 500 → `422`
+- 局部目录检查：`2026-08-06-品牌形象编辑` 含 `SPEC.md` / `PLAN.md`；`FEATURE_CHANGES.md` 已同步；`git diff --check`
+
 ## 2026-08-05 素材解析与 AI 归纳执行器
 
 ### 变更摘要
@@ -17,8 +45,8 @@
 
 - 代码：`backend/app/geo_generate/services/parsers.py`、`oss_download.py`、`llm.py`、`prompts.py`、`materials.py`、`knowledge.py`；`api/materials.py`（`/parse`）、`api/knowledge.py`、`api/deps.py`；`backend/app/core/config.py`；`backend/requirements.txt`（`python-docx`）
 - 测试：`backend/tests/geo_generate/test_parsers.py`、`test_material_parse_api.py`、`test_ai_summary_api.py`、`test_generate_llm.py`、`test_oss_download.py`；既有 `test_material_api.py` / `test_knowledge_api.py` / `test_kb_task_api.py` 断言同步更新
-- 规格：`docs/geo-generate/2026-08-05-素材解析与AI归纳执行器/`（`SPEC.md`、`PLAN.md`）
-- 文档：`docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`（§2.3 / §3 / §7.4 / §7.5 / §8.4 / §12.3 / §13.3 / §14 `40943` / §17.3 / §18）
+- 规格：`docs/geo-generate/2026-08-05-素材解析与AI归纳执行器/`（`SPEC.md`、`PLAN.md`）；主契约 `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`（§2.3 / §3 / §7.4 / §7.5 / §8.4 / §12.3 / §13.3 / §14 `40943` / §17.3 / §18）
+- 联调文档：`docs/geo-generate/API接口文档.md`（§1.6 / §2.5 / §3.1 / §4.4–§4.5 / §5.3 / 附录 A `40943` / 附录 C.3；接口规模 27）；`docs/geo-generate/apifox/`（OpenAPI 含 `/parse`，素材库 6 个接口）
 - 配置：`GEO_GENERATE_LLM_BASE_URL` / `GEO_GENERATE_LLM_API_KEY` / `GEO_GENERATE_LLM_MODEL` / `GEO_GENERATE_LLM_TIMEOUT_SECONDS`（默认 120）、`GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS`（默认 300）、`GEO_GENERATE_AI_SUMMARY_STALE_SECONDS`（默认 300，须 `> LLM_TIMEOUT`）；`APP_ENV=prod` 下 LLM base_url / key / model 必填
 
 ### 验证方式
@@ -30,7 +58,7 @@ backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
 - 解析器纯函数单测（txt BOM/CRLF/空文件、markdown、docx 段落+表格、未实现类型抛错）
 - 解析链路：`pending -> parse -> ready`、`parse_failed -> parse-retry -> ready`、`ready`/未超时 `parsing` → 40941、超时 `parsing` → `/parse` 回收、下载不可用 → `parse_failed`
 - AI 归纳：成功写 `ai` 版本切指针（含覆盖 `manual_locked` 置回 `auto`）、空项清空、LLM 失败任务 `failed` 且知识不动、未超时非终态 → 40943、超时非终态回收执行、终态直返、素材非 `ready` 拒绝
-- 局部目录检查：`2026-08-05-素材解析与AI归纳执行器` 含 `SPEC.md` / `PLAN.md`、主 SPEC 引用有效；`git diff --check`
+- 局部目录检查：`2026-08-05-素材解析与AI归纳执行器` 含 `SPEC.md` / `PLAN.md`、主 SPEC 引用有效；`API接口文档.md` 路由总览与 OpenAPI `operations=27` 一致；`git diff --check`
 
 > **运维注意**：生产环境须配置 `GEO_GENERATE_LLM_*`；AI 中台素材 OSS 下载端点未就绪前，真实 `/parse` 会因下载不可用进入 `parse_failed`，素材无法到达 `ready`。
 

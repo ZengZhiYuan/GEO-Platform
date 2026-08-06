@@ -3,7 +3,7 @@
   "info": {
     "title": "GEO 生成与分析 API",
     "version": "0.1.0",
-    "description": "从 FastAPI OpenAPI 过滤 `/api/geo-generate` 路径生成，按页面模块拆分 tags（素材库/品牌知识/图片分组/图片库/链接/竞品/处理任务），可直接导入 Apifox（导入数据 → OpenAPI/Swagger，勿选 Apifox 格式）。规格见 docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md；接口说明见 docs/geo-generate/API接口文档.md。"
+    "description": "从 FastAPI OpenAPI 过滤 `/api/geo-generate` 路径生成，按页面模块拆分 tags（素材库/品牌形象/品牌知识/图片分组/图片库/链接/竞品/处理任务），可直接导入 Apifox（导入数据 → OpenAPI/Swagger，勿选 Apifox 格式）。规格见 docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md；接口说明见 docs/geo-generate/API接口文档.md。"
   },
   "servers": [
     {
@@ -14,11 +14,15 @@
   "tags": [
     {
       "name": "素材库",
-      "description": "目标品牌素材：创建、列表、详情、解析重试、删除受理"
+      "description": "目标品牌素材：创建、列表、详情、同步解析、解析重试、删除受理"
+    },
+    {
+      "name": "品牌形象",
+      "description": "目标品牌名称、介绍与 Logo（logo_oss_id）查询与全量保存"
     },
     {
       "name": "品牌知识",
-      "description": "整份 Markdown 读写与 AI 归纳任务受理"
+      "description": "整份 Markdown 读写与 AI 归纳同步执行"
     },
     {
       "name": "图片分组",
@@ -47,7 +51,7 @@
         "tags": [
           "品牌知识"
         ],
-        "summary": "使用勾选素材创建 AI 归纳任务",
+        "summary": "使用勾选素材同步执行 AI 归纳",
         "operationId": "create_ai_summary_api_geo_generate_projects__project_id__brand_kb_ai_summaries_post",
         "parameters": [
           {
@@ -1022,6 +1026,71 @@
         }
       }
     },
+    "/api/geo-generate/projects/{project_id}/brand-kb/materials/{material_id}/parse": {
+      "post": {
+        "tags": [
+          "素材库"
+        ],
+        "summary": "同步解析素材",
+        "operationId": "parse_material_api_geo_generate_projects__project_id__brand_kb_materials__material_id__parse_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "material_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Material Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true,
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Parse Material Api Geo Generate Projects  Project Id  Brand Kb Materials  Material Id  Parse Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/geo-generate/projects/{project_id}/brand-kb/materials/{material_id}/parse-retry": {
       "post": {
         "tags": [
@@ -1070,6 +1139,124 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Retry Parse Api Geo Generate Projects  Project Id  Brand Kb Materials  Material Id  Parse Retry Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/geo-generate/projects/{project_id}/brand-kb/profile": {
+      "get": {
+        "tags": [
+          "品牌形象"
+        ],
+        "summary": "查询品牌形象",
+        "operationId": "get_profile_api_geo_generate_projects__project_id__brand_kb_profile_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true,
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Profile Api Geo Generate Projects  Project Id  Brand Kb Profile Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "品牌形象"
+        ],
+        "summary": "保存品牌形象",
+        "operationId": "put_profile_api_geo_generate_projects__project_id__brand_kb_profile_put",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true,
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrandProfileUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Put Profile Api Geo Generate Projects  Project Id  Brand Kb Profile Put"
                 }
               }
             }
@@ -1870,6 +2057,37 @@
           "material_ids"
         ],
         "title": "AiSummaryCreate"
+      },
+      "BrandProfileUpdate": {
+        "properties": {
+          "brand_name": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Brand Name"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Description"
+          },
+          "logo_oss_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "nullable": true,
+            "title": "Logo Oss Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "brand_name",
+          "description",
+          "logo_oss_id"
+        ],
+        "title": "BrandProfileUpdate"
       },
       "CompetitorCreate": {
         "properties": {
