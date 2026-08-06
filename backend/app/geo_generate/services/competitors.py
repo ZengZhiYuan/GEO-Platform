@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass
 
 from sqlalchemy import select
@@ -13,6 +15,8 @@ from app.geo_generate.repositories import competitor_kb as competitor_kb_repo
 from app.geo_generate.repositories import images as image_repo
 from app.geo_generate.repositories import kb_tasks as kb_task_repo
 from app.geo_generate.schemas.competitors import (
+    CompetitorAliasGenerateRequest,
+    CompetitorAliasGenerateResult,
     CompetitorCreate,
     CompetitorDetail,
     CompetitorItem,
@@ -21,7 +25,16 @@ from app.geo_generate.schemas.competitors import (
     CompetitorUpdate,
 )
 from app.geo_generate.services.kb_tasks import find_non_terminal_task
+from app.geo_generate.services.llm import (
+    GenerateLlm,
+    GenerateLlmError,
+    GenerateLlmNotConfiguredError,
+)
 from app.geo_generate.services.oss_confirmation import commit_after_oss_delete
+from app.geo_generate.services.prompts import (
+    COMPETITOR_ALIAS_SYSTEM_PROMPT,
+    build_competitor_alias_user_prompt,
+)
 from app.geo_generate.services.scope import require_brand
 from app.geo_generate.services.task_inputs import canonical_sha256, sha256_text
 from app.geo_generate.task_types import resolve_task_type
@@ -68,6 +81,93 @@ def normalize_aliases(values: list[str]) -> tuple[list[str], str | None]:
         if value not in normalized:
             normalized.append(value)
     return normalized, ",".join(normalized) or None
+
+
+GENERATED_ALIAS_MAX_COUNT = 8
+GENERATED_ALIAS_MAX_LEN = 64
+
+_JSON_FENCE_RE = re.compile(
+    r"^```(?:json)?\s*\n?(.*?)\n?```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _strip_json_fence(text: str) -> str:
+    match = _JSON_FENCE_RE.match(text)
+    if match:
+        return match.group(1).strip()
+    return text
+
+
+def parse_alias_json_list(raw: str) -> list[str]:
+    text = _strip_json_fence(raw.strip())
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("LLM alias output is not valid JSON") from exc
+    if not isinstance(parsed, list):
+        raise ValueError("LLM alias output root must be a JSON array")
+    return [item for item in parsed if isinstance(item, str)]
+
+
+def normalize_generated_aliases(*, brand_name: str, values: list[str]) -> list[str]:
+    normalized_brand = brand_name.strip()
+    normalized: list[str] = []
+    for raw in values:
+        value = raw.strip()
+        if not value or "," in value:
+            continue
+        if value == normalized_brand:
+            continue
+        if len(value) > GENERATED_ALIAS_MAX_LEN:
+            continue
+        if value not in normalized:
+            normalized.append(value)
+        if len(normalized) >= GENERATED_ALIAS_MAX_COUNT:
+            break
+    return normalized
+
+
+def generate_competitor_aliases(
+    db: Session,
+    *,
+    project_id: int,
+    payload: CompetitorAliasGenerateRequest,
+    llm: GenerateLlm,
+) -> CompetitorAliasGenerateResult:
+    """租户校验后结束读事务，再同步调用 LLM 生成别名建议（不写库）。"""
+    ensure_project_tenant_access(db, project_id)
+    # 读侧校验完毕：显式结束事务后再调 LLM（对齐 AI 归纳事务外工作）
+    db.commit()
+
+    url_str = str(payload.url) if payload.url is not None else None
+    try:
+        raw = llm.generate_text(
+            system_prompt=COMPETITOR_ALIAS_SYSTEM_PROMPT,
+            user_prompt=build_competitor_alias_user_prompt(
+                brand_name=payload.brand_name,
+                description=payload.description,
+                url=url_str,
+            ),
+        )
+        values = parse_alias_json_list(raw)
+    except GenerateLlmNotConfiguredError as exc:
+        raise BusinessException(
+            message="生成服务未配置", code=50340, status_code=503
+        ) from exc
+    except (GenerateLlmError, ValueError) as exc:
+        raise BusinessException(
+            message="别名生成失败", code=50341, status_code=503
+        ) from exc
+
+    aliases = normalize_generated_aliases(
+        brand_name=payload.brand_name, values=values
+    )
+    if not aliases:
+        raise BusinessException(
+            message="别名生成失败", code=50341, status_code=503
+        )
+    return CompetitorAliasGenerateResult(aliases=aliases)
 
 
 def _parse_aliases(stored: str | None) -> list[str]:

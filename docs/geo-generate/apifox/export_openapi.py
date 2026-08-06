@@ -33,7 +33,7 @@ HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete"})
 
 # Apifox 按 OpenAPI tags 生成目录；按页面/模块拆分，避免全部落在同一文件夹。
 TAG_DEFS: list[tuple[str, str]] = [
-    ("素材库", "目标品牌素材：创建、列表、详情、同步解析、解析重试、删除受理"),
+    ("素材库", "目标品牌素材：创建、列表、详情、同步解析（multipart file）、删除受理"),
     ("品牌形象", "目标品牌名称、介绍与 Logo（logo_oss_id）查询与全量保存"),
     ("品牌知识", "整份 Markdown 读写与 AI 归纳同步执行"),
     ("图片分组", "项目图片分组：列表、创建、删除空分组"),

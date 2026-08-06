@@ -1,31 +1,36 @@
-"""生成域 API 依赖注入点（OSS confirm / delete / 素材下载）。"""
+"""生成域 API 依赖注入点（OSS confirm / delete / LLM）。"""
 
 from __future__ import annotations
 
 
 def get_oss_confirmer():
-    """返回具备 confirm / confirm_batch 的对象；默认接生成域独立 OSSClient。"""
-    from app.geo_monitoring.reports.oss_client import get_geo_generate_oss_client
+    """返回具备 confirm / confirm_batch 的对象；与报告侧共用 get_oss_client()。"""
+    from app.geo_monitoring.reports.oss_client import get_oss_client
 
-    return get_geo_generate_oss_client()
+    return get_oss_client()
 
 
 def get_oss_deleter():
-    """返回具备 delete / delete_many 协议的对象；默认接生成域独立 OSSClient。"""
-    from app.geo_monitoring.reports.oss_client import get_geo_generate_oss_client
+    """返回具备 delete / delete_many 协议的对象；与报告侧共用 get_oss_client()。"""
+    from app.geo_monitoring.reports.oss_client import get_oss_client
 
-    return get_geo_generate_oss_client()
-
-
-def get_material_downloader():
-    """返回 `download_material_bytes(oss_id) -> bytes`；测试可覆盖。"""
-    from app.geo_generate.services.oss_download import download_material_bytes
-
-    return download_material_bytes
+    return get_oss_client()
 
 
 def get_generate_llm():
-    """返回生成域 GenerateLlm；测试可覆盖为 Fake。"""
-    from app.geo_generate.services.llm import GenerateLlm
+    """返回生成域 GenerateLlm；测试可覆盖为 Fake。
 
-    return GenerateLlm.from_settings()
+    配置缺失时映射为 BusinessException(50340)，避免 Depends 阶段未处理异常变成 500。
+    """
+    from app.core.exceptions import BusinessException
+    from app.geo_generate.services.llm import (
+        GenerateLlm,
+        GenerateLlmNotConfiguredError,
+    )
+
+    try:
+        return GenerateLlm.from_settings()
+    except GenerateLlmNotConfiguredError as exc:
+        raise BusinessException(
+            message="生成服务未配置", code=50340, status_code=503
+        ) from exc

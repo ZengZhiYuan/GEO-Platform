@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 fastapi>=0.115,<1
+# FastAPI UploadFile / multipart form（素材 /parse 等）
+python-multipart>=0.0.9,<1
 uvicorn[standard]>=0.30,<1
 pydantic>=2.7,<3
 pydantic-settings>=2.3,<3

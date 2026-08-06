@@ -21,10 +21,6 @@ from app.geo_generate.services.oss_confirmation import (
     confirm_oss_entity,
     delete_oss_entity,
 )
-from app.geo_generate.services.oss_download import (
-    UnsupportedMaterialSourceError,
-    download_material_bytes as default_download_material_bytes,
-)
 from app.geo_generate.services.parsers import (
     UnsupportedMaterialTypeError,
     parse_material_content as default_parse_material_content,
@@ -107,19 +103,12 @@ def _assert_can_enter_parse(
     material: BrandMaterial,
     *,
     allow_stale_reclaim: bool,
-    allow_pending: bool = True,
 ) -> None:
     """校验素材是否可进入解析；超时 parsing 仅 /parse 可回收。"""
     status = material.status
     if status == "parse_failed":
         return
     if status == "pending":
-        if not allow_pending:
-            raise BusinessException(
-                message="素材当前状态不可重试解析",
-                code=40941,
-                status_code=409,
-            )
         return
     if status == "parsing":
         if not allow_stale_reclaim:
@@ -149,13 +138,12 @@ def parse_material(
     *,
     project_id: int,
     material_id: int,
-    download_bytes: Callable[[str], bytes] | None = None,
+    content: bytes,
+    file_name: str | None = None,
     parse_content: Callable[..., str] | None = None,
     allow_stale_reclaim: bool = True,
-    allow_pending: bool = True,
 ) -> BrandMaterial:
-    """同步解析：认领 parsing 后事务外下载/解析，再短事务落 ready/parse_failed。"""
-    download = download_bytes or default_download_material_bytes
+    """同步解析：认领 parsing 后事务外解析，再短事务落 ready/parse_failed。"""
     parse_fn = parse_content or default_parse_material_content
 
     _, material = _require_scoped_material(
@@ -164,7 +152,6 @@ def parse_material(
     _assert_can_enter_parse(
         material,
         allow_stale_reclaim=allow_stale_reclaim,
-        allow_pending=allow_pending,
     )
 
     # 显式刷新 updated_at：status 已是 parsing 时 ORM onupdate 可能不触发
@@ -178,26 +165,25 @@ def parse_material(
     db.refresh(material)
     claimed_updated_at = material.updated_at
 
-    oss_id = material.oss_id
     material_type = material.material_type
-    file_name = material.name
+    resolved_file_name = file_name if file_name is not None else material.name
 
     parsed_text: str | None = None
     error_message: str | None = None
     try:
-        if not oss_id:
-            raise UnsupportedMaterialSourceError("素材缺少 OSS 对象")
-        content = download(oss_id)
-        text = parse_fn(
-            material_type=material_type,
-            content=content,
-            file_name=file_name,
-        )
-        if not text:
-            error_message = "解析全文为空"
+        if not content:
+            error_message = "解析文件为空"
         else:
-            parsed_text = text
-    except (UnsupportedMaterialSourceError, UnsupportedMaterialTypeError) as exc:
+            text = parse_fn(
+                material_type=material_type,
+                content=content,
+                file_name=resolved_file_name,
+            )
+            if not text:
+                error_message = "解析全文为空"
+            else:
+                parsed_text = text
+    except UnsupportedMaterialTypeError as exc:
         error_message = str(exc)
     except Exception as exc:  # noqa: BLE001 — 解析链路失败统一落 parse_failed
         error_message = str(exc) or type(exc).__name__
@@ -229,25 +215,6 @@ def parse_material(
     db.refresh(material)
     return material
 
-
-def retry_parse(
-    db: Session,
-    *,
-    project_id: int,
-    material_id: int,
-    download_bytes: Callable[[str], bytes] | None = None,
-    parse_content: Callable[..., str] | None = None,
-) -> BrandMaterial:
-    """仅允许 parse_failed 入口，复用同步解析链路（不含超时 parsing 回收）。"""
-    return parse_material(
-        db,
-        project_id=project_id,
-        material_id=material_id,
-        download_bytes=download_bytes,
-        parse_content=parse_content,
-        allow_stale_reclaim=False,
-        allow_pending=False,
-    )
 
 def _ensure_delete_task(
     db: Session,

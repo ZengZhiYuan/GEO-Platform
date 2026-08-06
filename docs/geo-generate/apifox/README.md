@@ -2,7 +2,7 @@
 
 ## 导入文件
 
-- [`geo-generate.openapi.json`](./geo-generate.openapi.json)：OpenAPI 3.x，仅含 `/api/geo-generate` 共 **29** 个接口。
+- [`geo-generate.openapi.json`](./geo-generate.openapi.json)：OpenAPI 3.x，仅含 `/api/geo-generate` 共 **28** 个接口。
 
 ## 导入步骤
 
@@ -15,7 +15,7 @@
 
 | 目录 | 接口数 | 覆盖 |
 | --- | --- | --- |
-| 素材库 | 6 | materials |
+| 素材库 | 5 | materials |
 | 品牌形象 | 2 | profile |
 | 品牌知识 | 3 | knowledge-items、ai-summaries |
 | 图片分组 | 3 | image-groups |
