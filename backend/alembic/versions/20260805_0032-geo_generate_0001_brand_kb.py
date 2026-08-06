@@ -21,7 +21,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision = "geo_generate_0001"
-down_revision = "geo_monitoring_0030_covering"
+down_revision = "geo_monitoring_0031"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
