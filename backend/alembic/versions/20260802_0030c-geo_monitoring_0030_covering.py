@@ -10,6 +10,7 @@ Create Date: 2026-08-02
 - 禁止使用已保留的 Contract 删除 revision 命名
 - 无数据 backfill
 - revision id 必须 ≤32 字符（alembic_version.version_num）
+- create_index 使用 if_not_exists：索引已存在但版本仍停在 0030 时可幂等推进
 """
 
 from collections.abc import Sequence
@@ -29,6 +30,7 @@ def upgrade() -> None:
         "geo_observation_brand",
         ["observation_id", "run_brand_scope_id", "rank_no"],
         unique=False,
+        if_not_exists=True,
         postgresql_where=sa.text(
             "is_mentioned = true AND rank_no IS NOT NULL"
         ),
@@ -39,6 +41,7 @@ def upgrade() -> None:
         "geo_observation_analysis_state",
         ["observation_id", "status"],
         unique=False,
+        if_not_exists=True,
         postgresql_where=sa.text(
             "analyzer_code = 'brand' AND observation_brand_id IS NULL"
         ),
@@ -51,6 +54,7 @@ def upgrade() -> None:
         "geo_observation_analysis_state",
         ["observation_id", "observation_brand_id", "status"],
         unique=False,
+        if_not_exists=True,
         postgresql_where=sa.text("analyzer_code = 'sentiment'"),
         sqlite_where=sa.text("analyzer_code = 'sentiment'"),
     )

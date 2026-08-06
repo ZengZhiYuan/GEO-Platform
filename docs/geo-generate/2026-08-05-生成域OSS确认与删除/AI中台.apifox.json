@@ -1,0 +1,1931 @@
+{
+  "apifoxProject": "1.0.0",
+  "$schema": {
+    "app": "apifox",
+    "type": "project",
+    "version": "1.2.0"
+  },
+  "info": {
+    "name": "AI中台",
+    "description": "",
+    "mockRule": {
+      "rules": [],
+      "enableSystemRule": true
+    }
+  },
+  "projectSetting": {
+    "id": "8724239",
+    "auth": {},
+    "securityScheme": {},
+    "gateway": [],
+    "language": "zh-CN",
+    "apiStatuses": [
+      "developing",
+      "testing",
+      "released",
+      "deprecated"
+    ],
+    "mockSettings": {},
+    "preProcessors": [],
+    "postProcessors": [],
+    "advancedSettings": {
+      "allowAutomationWriteAutomationCreatedSprintBranch": true,
+      "enableJsonc": false,
+      "enableBigint": false,
+      "responseValidate": true,
+      "enableTestScenarioSetting": false,
+      "enableYAPICompatScript": false,
+      "isDefaultUrlEncoding": 2,
+      "publishedDocUrlRules": {
+        "defaultRule": "RESOURCE_KEY_ONLY",
+        "resourceKeyStandard": "NEW"
+      }
+    },
+    "initialDisabledMockIds": [],
+    "servers": [
+      {
+        "id": "default",
+        "name": "默认服务",
+        "importSourceServerId": "8333860",
+        "moduleId": 8329650
+      },
+      {
+        "id": "8329734",
+        "name": "默认服务",
+        "moduleId": 8329734
+      },
+      {
+        "id": "8329774",
+        "name": "默认服务",
+        "moduleId": 8329774
+      },
+      {
+        "id": "8333860",
+        "name": "默认服务",
+        "moduleId": 8333860
+      }
+    ],
+    "cloudMock": {
+      "enable": false,
+      "security": "free",
+      "tokenKey": "apifoxToken",
+      "isCreatedAutomaticallyByDefaultConfigFromAdmin": true
+    }
+  },
+  "apiCollection": [
+    {
+      "name": "根目录",
+      "id": 92670468,
+      "auth": {},
+      "securityScheme": {},
+      "parentId": 0,
+      "serverId": "",
+      "description": "",
+      "identityPattern": {
+        "httpApi": {
+          "type": "methodAndPath",
+          "bodyType": "",
+          "fields": []
+        }
+      },
+      "shareSettings": {},
+      "visibility": "SHARED",
+      "moduleId": 8329650,
+      "preProcessors": [
+        {
+          "id": "inheritProcessors",
+          "type": "inheritProcessors",
+          "data": {}
+        }
+      ],
+      "postProcessors": [
+        {
+          "id": "inheritProcessors",
+          "type": "inheritProcessors",
+          "data": {}
+        }
+      ],
+      "inheritPostProcessors": {},
+      "inheritPreProcessors": {},
+      "items": [
+        {
+          "name": "获取token",
+          "api": {
+            "id": "497224460",
+            "method": "post",
+            "path": "{{baseUrl}}/auth/login",
+            "parameters": {
+              "path": [],
+              "query": [],
+              "cookie": [],
+              "header": [
+                {
+                  "id": "31ktZmvnyT",
+                  "name": "Content-Type",
+                  "required": true,
+                  "enable": true,
+                  "description": "",
+                  "example": "application/json",
+                  "type": "string",
+                  "omitGeneratedExample": false
+                },
+                {
+                  "id": "J2Gicn5CW5",
+                  "name": "Accept",
+                  "required": true,
+                  "enable": true,
+                  "description": "",
+                  "example": "*/*",
+                  "type": "string",
+                  "omitGeneratedExample": false
+                },
+                {
+                  "id": "b0unJTq5AP",
+                  "name": "clientid",
+                  "required": true,
+                  "enable": true,
+                  "description": "",
+                  "example": "{{clientId}}",
+                  "type": "string",
+                  "omitGeneratedExample": false
+                }
+              ]
+            },
+            "auth": {},
+            "securityScheme": {},
+            "commonParameters": {},
+            "responses": [
+              {
+                "id": "128588632",
+                "code": 200,
+                "name": "成功",
+                "jsonSchema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "scope": {
+                          "type": "string"
+                        },
+                        "openid": {
+                          "type": "string"
+                        },
+                        "access_token": {
+                          "type": "string"
+                        },
+                        "refresh_token": {
+                          "type": "string"
+                        },
+                        "expire_in": {
+                          "type": "integer"
+                        },
+                        "refresh_expire_in": {
+                          "type": "integer"
+                        },
+                        "client_id": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "scope",
+                        "openid",
+                        "access_token",
+                        "refresh_token",
+                        "expire_in",
+                        "refresh_expire_in",
+                        "client_id"
+                      ],
+                      "x-apifox-orders": [
+                        "scope",
+                        "openid",
+                        "access_token",
+                        "refresh_token",
+                        "expire_in",
+                        "refresh_expire_in",
+                        "client_id"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "msg",
+                    "data"
+                  ],
+                  "x-apifox-orders": [
+                    "code",
+                    "msg",
+                    "data"
+                  ]
+                },
+                "itemSchema": {},
+                "contentType": "raw"
+              },
+              {
+                "id": "169946384",
+                "code": 401,
+                "name": "未认证",
+                "jsonSchema": {
+                  "type": "object",
+                  "properties": {},
+                  "x-apifox-orders": []
+                },
+                "itemSchema": {},
+                "contentType": "raw"
+              }
+            ],
+            "responseExamples": [
+              {
+                "name": "结果",
+                "data": "{\n  \"code\": 463,\n  \"msg\": \"string\",\n  \"data\": {\n    \"scope\": \"string\",\n    \"openid\": \"string\",\n    \"access_token\": \"string\",\n    \"refresh_token\": \"string\",\n    \"expire_in\": 9816,\n    \"refresh_expire_in\": 1726,\n    \"client_id\": \"string\"\n  }\n}",
+                "responseId": "128588632",
+                "description": "",
+                "oasKey": "",
+                "oasExtensions": ""
+              },
+              {
+                "name": "Unauthorized",
+                "data": "string",
+                "responseId": "169946384",
+                "description": "",
+                "oasKey": "",
+                "oasExtensions": ""
+              }
+            ],
+            "requestBody": {
+              "type": "application/json",
+              "parameters": [],
+              "jsonSchema": {
+                "type": "object",
+                "properties": {},
+                "x-apifox-orders": []
+              },
+              "required": false,
+              "additionalContentTypes": [],
+              "examples": [
+                {
+                  "value": "{{loginEncryptedBody}}",
+                  "mediaType": "application/json",
+                  "description": ""
+                }
+              ],
+              "oasExtensions": ""
+            },
+            "description": "登录方法<br><h3>访问权限</h3><br>> **权限策略**：需要登录<br><br>",
+            "tags": [],
+            "status": "released",
+            "serverId": "",
+            "operationId": "",
+            "sourceUrl": "",
+            "ordering": 6,
+            "cases": [
+              {
+                "id": 400861664,
+                "type": "DEBUG_CASE",
+                "path": "/auth/login",
+                "name": "结果",
+                "responseId": "128588632",
+                "parameters": {
+                  "path": [],
+                  "query": [],
+                  "cookie": [],
+                  "header": [
+                    {
+                      "id": "uitAQzG0if",
+                      "relatedId": "ObR3Q6M2pf",
+                      "relatedName": "Content-Type",
+                      "name": "Content-Type",
+                      "type": "string",
+                      "value": "application/json",
+                      "enable": true,
+                      "description": "",
+                      "isDelete": false
+                    },
+                    {
+                      "id": "fWZCifPBea",
+                      "relatedId": "510k2FJDgF",
+                      "relatedName": "Accept",
+                      "name": "Accept",
+                      "type": "string",
+                      "value": "*/*",
+                      "enable": true,
+                      "description": "",
+                      "isDelete": false
+                    }
+                  ]
+                },
+                "commonParameters": {},
+                "requestBody": {
+                  "parameters": [],
+                  "data": "string",
+                  "type": "application/json",
+                  "generateMode": "normal"
+                },
+                "auth": {},
+                "securityScheme": {},
+                "advancedSettings": {
+                  "disabledSystemHeaders": {}
+                },
+                "requestResult": "{\"response\":{\"code\":200,\"status\":\"OK\",\"header\":[{\"key\":\"Content-Type\",\"value\":\"*/*\"}],\"cookie\":[],\"stream\":{\"type\":\"Buffer\",\"data\":[123,10,32,32,34,99,111,100,101,34,58,32,52,54,51,44,10,32,32,34,109,115,103,34,58,32,34,115,116,114,105,110,103,34,44,10,32,32,34,100,97,116,97,34,58,32,123,10,32,32,32,32,34,115,99,111,112,101,34,58,32,34,115,116,114,105,110,103,34,44,10,32,32,32,32,34,111,112,101,110,105,100,34,58,32,34,115,116,114,105,110,103,34,44,10,32,32,32,32,34,97,99,99,101,115,115,95,116,111,107,101,110,34,58,32,34,115,116,114,105,110,103,34,44,10,32,32,32,32,34,114,101,102,114,101,115,104,95,116,111,107,101,110,34,58,32,34,115,116,114,105,110,103,34,44,10,32,32,32,32,34,101,120,112,105,114,101,95,105,110,34,58,32,57,56,49,54,44,10,32,32,32,32,34,114,101,102,114,101,115,104,95,101,120,112,105,114,101,95,105,110,34,58,32,49,55,50,54,44,10,32,32,32,32,34,99,108,105,101,110,116,95,105,100,34,58,32,34,115,116,114,105,110,103,34,10,32,32,125,10,125]}},\"responseValidation\":{}}",
+                "visibility": "INHERITED",
+                "moduleId": 8329650,
+                "categoryId": 0,
+                "tagIds": [],
+                "apiTestDataList": [],
+                "preProcessors": [],
+                "postProcessors": [],
+                "inheritPostProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                },
+                "inheritPreProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                }
+              },
+              {
+                "id": 400861665,
+                "type": "DEBUG_CASE",
+                "path": "/auth/login",
+                "name": "Unauthorized",
+                "responseId": "169946384",
+                "parameters": {
+                  "path": [],
+                  "query": [],
+                  "cookie": [],
+                  "header": [
+                    {
+                      "id": "3wOGxryIco",
+                      "relatedId": "yFt1zdy95y",
+                      "relatedName": "Content-Type",
+                      "name": "Content-Type",
+                      "type": "string",
+                      "value": "application/json",
+                      "enable": true,
+                      "description": "",
+                      "isDelete": false
+                    },
+                    {
+                      "id": "pX6F72oraj",
+                      "relatedId": "hlbvIeETH0",
+                      "relatedName": "Accept",
+                      "name": "Accept",
+                      "type": "string",
+                      "value": "*/*",
+                      "enable": true,
+                      "description": "",
+                      "isDelete": false
+                    }
+                  ]
+                },
+                "commonParameters": {},
+                "requestBody": {
+                  "parameters": [],
+                  "data": "string",
+                  "type": "application/json",
+                  "generateMode": "normal"
+                },
+                "auth": {},
+                "securityScheme": {},
+                "advancedSettings": {
+                  "disabledSystemHeaders": {}
+                },
+                "requestResult": "{\"response\":{\"code\":401,\"status\":\"Unauthorized\",\"header\":[{\"key\":\"Content-Type\",\"value\":\"*/*\"}],\"cookie\":[],\"stream\":{\"type\":\"Buffer\",\"data\":[115,116,114,105,110,103]}},\"responseValidation\":{}}",
+                "visibility": "INHERITED",
+                "moduleId": 8329650,
+                "categoryId": 0,
+                "tagIds": [],
+                "apiTestDataList": [],
+                "preProcessors": [],
+                "postProcessors": [],
+                "inheritPostProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                },
+                "inheritPreProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                }
+              }
+            ],
+            "mocks": [],
+            "customApiFields": "{}",
+            "advancedSettings": {
+              "disabledSystemHeaders": {}
+            },
+            "mockScript": {},
+            "codeSamples": [],
+            "commonResponseStatus": {},
+            "responseChildren": [],
+            "visibility": "INHERITED",
+            "moduleId": 8329650,
+            "oasExtensions": "",
+            "type": "http",
+            "preProcessors": [
+              {
+                "executionTiming": "prerequest",
+                "defaultEnable": true,
+                "enable": true,
+                "data": "const forge = pm.require(\"npm:node-forge@1.3.1\");\r\n\r\n/**\r\n * 获取必填变量。\r\n * 支持 Environment、Collection 等 Postman 变量作用域。\r\n */\r\nfunction getRequiredVariable(name) {\r\n    const value = pm.variables.get(name);\r\n\r\n    if (value === undefined || value === null || String(value).trim() === \"\") {\r\n        throw new Error(`缺少 Postman 变量：${name}`);\r\n    }\r\n\r\n    return String(value).trim();\r\n}\r\n\r\n/**\r\n * 将 Base64 DER 公钥转换为 PEM。\r\n * 如果已经是 PEM，则直接返回。\r\n */\r\nfunction buildPublicKeyPem(publicKeyValue) {\r\n    if (publicKeyValue.includes(\"-----BEGIN PUBLIC KEY-----\")) {\r\n        return publicKeyValue;\r\n    }\r\n\r\n    const normalized = publicKeyValue.replace(/\\s+/g, \"\");\r\n    const lines = normalized.match(/.{1,64}/g);\r\n\r\n    if (!lines) {\r\n        throw new Error(\"rsaPublicKey 格式不正确\");\r\n    }\r\n\r\n    return [\r\n        \"-----BEGIN PUBLIC KEY-----\",\r\n        ...lines,\r\n        \"-----END PUBLIC KEY-----\"\r\n    ].join(\"\\n\");\r\n}\r\n\r\n/**\r\n * 生成16位字母数字 AES 密钥。\r\n */\r\nfunction generateAesPassword() {\r\n    const alphabet =\r\n        \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\";\r\n\r\n    const randomBytes = forge.random.getBytesSync(16);\r\n    let result = \"\";\r\n\r\n    for (let i = 0; i < randomBytes.length; i++) {\r\n        const index = randomBytes.charCodeAt(i) % alphabet.length;\r\n        result += alphabet[index];\r\n    }\r\n\r\n    return result;\r\n}\r\n\r\n// 1. 读取登录参数\r\nconst clientId = getRequiredVariable(\"clientId\");\r\nconst username = getRequiredVariable(\"username\");\r\nconst password = getRequiredVariable(\"password\");\r\nconst rsaPublicKey = getRequiredVariable(\"rsaPublicKey\");\r\n\r\nconst tenantId = String(\r\n    pm.variables.get(\"tenantId\") || \"000000\"\r\n).trim();\r\n\r\n// 2. 构造登录明文\r\nconst loginPayload = {\r\n    clientId: clientId,\r\n    grantType: \"password\",\r\n    tenantId: tenantId,\r\n    username: username,\r\n    password: password\r\n};\r\n\r\nconst plaintext = JSON.stringify(loginPayload);\r\n\r\n// 3. 生成 AES-128 密钥\r\nconst aesPassword = generateAesPassword();\r\n\r\n// Python 中会先将 AES 密钥进行 Base64，再进行 RSA 加密\r\nconst aesPasswordBase64 = forge.util.encode64(aesPassword);\r\n\r\n// 4. RSA/PKCS#1 v1.5 加密 AES 密钥\r\nconst publicKeyPem = buildPublicKeyPem(rsaPublicKey);\r\nconst publicKey = forge.pki.publicKeyFromPem(publicKeyPem);\r\n\r\nconst rsaEncryptedBytes = publicKey.encrypt(\r\n    aesPasswordBase64,\r\n    \"RSAES-PKCS1-V1_5\"\r\n);\r\n\r\n// encrypt-key 请求头最终值\r\nconst encryptKey = forge.util.encode64(rsaEncryptedBytes);\r\n\r\n// 5. AES/ECB/PKCS7Padding 加密登录 JSON\r\nconst cipher = forge.cipher.createCipher(\r\n    \"AES-ECB\",\r\n    aesPassword\r\n);\r\n\r\ncipher.start();\r\n\r\ncipher.update(\r\n    forge.util.createBuffer(plaintext, \"utf8\")\r\n);\r\n\r\nconst aesSuccess = cipher.finish();\r\n\r\nif (!aesSuccess) {\r\n    throw new Error(\"AES 登录请求体加密失败\");\r\n}\r\n\r\n// 请求体最终值\r\nconst encryptedBody = forge.util.encode64(\r\n    cipher.output.getBytes()\r\n);\r\n\r\n// 6. 设置请求变量\r\npm.variables.set(\r\n    \"loginEncryptKey\",\r\n    encryptKey\r\n);\r\n\r\npm.variables.set(\r\n    \"loginEncryptedBody\",\r\n    encryptedBody\r\n);\r\n\r\n// 7. 直接设置请求头，避免变量没有正确替换\r\npm.request.headers.upsert({\r\n    key: \"Content-Type\",\r\n    value: \"application/json;charset=UTF-8\"\r\n});\r\n\r\npm.request.headers.upsert({\r\n    key: \"clientid\",\r\n    value: clientId\r\n});\r\n\r\npm.request.headers.upsert({\r\n    key: \"encrypt-key\",\r\n    value: encryptKey\r\n});\r\n\r\n// 只输出非敏感调试信息\r\nconsole.log(\"登录请求加密完成\", {\r\n    clientId: clientId,\r\n    tenantId: tenantId,\r\n    username: username,\r\n    encryptKeyLength: encryptKey.length,\r\n    encryptedBodyLength: encryptedBody.length\r\n});",
+                "type": "customScript",
+                "id": "gsDUA1vVC7trx9IUpNYjwLKvDlGu0LHf"
+              }
+            ],
+            "postProcessors": [
+              {
+                "executionTiming": "prerequest",
+                "defaultEnable": true,
+                "enable": true,
+                "data": "let result;\r\n\r\ntry {\r\n    result = pm.response.json();\r\n} catch (error) {\r\n    console.error(\"响应不是合法 JSON：\", pm.response.text());\r\n    throw new Error(\"登录接口响应不是合法 JSON\");\r\n}\r\n\r\npm.test(\"HTTP 状态码正常\", function () {\r\n    pm.expect(pm.response.code).to.be.oneOf([200, 201]);\r\n});\r\n\r\npm.test(\"返回业务状态码\", function () {\r\n    pm.expect(result).to.have.property(\"code\");\r\n});\r\n\r\npm.test(\"登录业务处理成功\", function () {\r\n    pm.expect(result.code, result.msg || \"登录失败\").to.eql(200);\r\n});\r\n\r\nconst data = result.data || {};\r\n\r\nconst accessToken =\r\n    data.access_token ||\r\n    data.accessToken ||\r\n    null;\r\n\r\npm.test(\"返回 access_token\", function () {\r\n    pm.expect(\r\n        accessToken,\r\n        result.msg || \"响应中没有 access_token\"\r\n    ).to.be.a(\"string\");\r\n\r\n    pm.expect(accessToken.length).to.be.above(0);\r\n});\r\n\r\nif (accessToken) {\r\n    pm.environment.set(\"accessToken\", accessToken);\r\n\r\n    console.log(\"登录成功，Token 已保存\", {\r\n        tokenLength: accessToken.length,\r\n        tokenType: data.token_type || data.tokenType || \"Bearer\"\r\n    });\r\n} else {\r\n    console.error(\"登录响应：\", result);\r\n}",
+                "type": "customScript",
+                "id": "2YzP95cIE9E2FiIlHJ0gO75nLwskhZ5p"
+              }
+            ],
+            "inheritPostProcessors": {},
+            "inheritPreProcessors": {}
+          }
+        },
+        {
+          "name": "upload",
+          "api": {
+            "id": "497224461",
+            "method": "post",
+            "path": "{{baseUrl}}/resource/oss/v2/business/upload",
+            "parameters": {
+              "query": [
+                {
+                  "id": "9OgJpezzPV",
+                  "name": "purposeCode",
+                  "required": true,
+                  "enable": true,
+                  "description": "不能乱写，只能填geo-document",
+                  "example": "geo-document",
+                  "type": "string",
+                  "omitGeneratedExample": false
+                }
+              ],
+              "path": [],
+              "cookie": [],
+              "header": [
+                {
+                  "id": "04WzIU9Wdx",
+                  "name": "Content-Type",
+                  "required": true,
+                  "enable": true,
+                  "description": "",
+                  "example": "multipart/form-data",
+                  "type": "string",
+                  "omitGeneratedExample": false
+                },
+                {
+                  "id": "9H201NhMfG",
+                  "name": "Accept",
+                  "required": true,
+                  "enable": true,
+                  "description": "",
+                  "example": "*/*",
+                  "type": "string",
+                  "omitGeneratedExample": false
+                },
+                {
+                  "id": "cCvoUGut1R",
+                  "name": "clientid",
+                  "required": true,
+                  "enable": true,
+                  "description": "",
+                  "example": "{{clientId}}",
+                  "type": "string",
+                  "omitGeneratedExample": false
+                },
+                {
+                  "id": "tbjp3kwGiH",
+                  "name": "Authorization",
+                  "required": true,
+                  "enable": true,
+                  "description": "",
+                  "example": "Bearer {{accessToken}}",
+                  "type": "string",
+                  "omitGeneratedExample": false
+                }
+              ]
+            },
+            "auth": {
+              "type": "noauth",
+              "noauth": {}
+            },
+            "securityScheme": {},
+            "commonParameters": {
+              "query": [],
+              "body": [],
+              "cookie": [],
+              "header": []
+            },
+            "responses": [
+              {
+                "id": "170610407",
+                "code": 200,
+                "name": "成功",
+                "headers": [],
+                "jsonSchema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "ossId": {
+                          "type": "string"
+                        },
+                        "uploadBatchId": {
+                          "type": "string"
+                        },
+                        "fileStatus": {
+                          "type": "integer"
+                        },
+                        "originalName": {
+                          "type": "string"
+                        },
+                        "fileSize": {
+                          "type": "integer"
+                        },
+                        "contentType": {
+                          "type": "string"
+                        },
+                        "url": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "ossId",
+                        "uploadBatchId",
+                        "fileStatus",
+                        "originalName",
+                        "fileSize",
+                        "contentType",
+                        "url"
+                      ],
+                      "x-apifox-orders": [
+                        "ossId",
+                        "uploadBatchId",
+                        "fileStatus",
+                        "originalName",
+                        "fileSize",
+                        "contentType",
+                        "url"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "msg",
+                    "data"
+                  ],
+                  "x-apifox-orders": [
+                    "code",
+                    "msg",
+                    "data"
+                  ]
+                },
+                "itemSchema": {},
+                "description": "",
+                "contentType": "raw",
+                "mediaType": ""
+              },
+              {
+                "id": "193642364",
+                "code": 401,
+                "name": "未认证",
+                "headers": [],
+                "jsonSchema": {
+                  "type": "object",
+                  "properties": {},
+                  "x-apifox-orders": []
+                },
+                "itemSchema": {},
+                "description": "",
+                "contentType": "raw",
+                "mediaType": ""
+              }
+            ],
+            "responseExamples": [
+              {
+                "name": "OK",
+                "data": "{\n  \"code\": 6487,\n  \"msg\": \"string\",\n  \"data\": {\n    \"ossId\": \"string\",\n    \"uploadBatchId\": \"string\",\n    \"fileStatus\": 7259,\n    \"originalName\": \"string\",\n    \"fileSize\": 9323,\n    \"contentType\": \"string\",\n    \"url\": \"string\"\n  }\n}",
+                "responseId": "170610407",
+                "description": "",
+                "oasKey": "",
+                "oasExtensions": ""
+              },
+              {
+                "name": "Unauthorized",
+                "data": "string",
+                "responseId": "193642364",
+                "description": "",
+                "oasKey": "",
+                "oasExtensions": ""
+              }
+            ],
+            "requestBody": {
+              "type": "multipart/form-data",
+              "parameters": [
+                {
+                  "id": "PCswfDQJPi",
+                  "name": "file",
+                  "required": true,
+                  "enable": true,
+                  "description": "文件",
+                  "example": "/C:/Users/PC/Downloads/receipt-730246085188423680.pdf",
+                  "type": "file",
+                  "omitGeneratedExample": false
+                }
+              ],
+              "required": false,
+              "mediaType": "",
+              "examples": [],
+              "oasExtensions": ""
+            },
+            "description": "<br><h3>访问权限</h3><br>**权限校验：**<br><br>- `resource:oss:businessUpload`<br><br>",
+            "tags": [],
+            "status": "released",
+            "serverId": "",
+            "operationId": "",
+            "sourceUrl": "",
+            "ordering": 12,
+            "cases": [
+              {
+                "id": 400861666,
+                "type": "DEBUG_CASE",
+                "path": "/resource/oss/v2/business/upload",
+                "name": "OK",
+                "responseId": "170610407",
+                "parameters": {
+                  "path": [],
+                  "query": [
+                    {
+                      "id": "LpL7rd5MXb",
+                      "relatedId": "QsaNZGZArr",
+                      "relatedName": "purposeCode",
+                      "name": "purposeCode",
+                      "type": "string",
+                      "value": "string",
+                      "enable": true,
+                      "description": "",
+                      "isDelete": false
+                    }
+                  ],
+                  "cookie": [],
+                  "header": [
+                    {
+                      "id": "xdsj5Pd3lQ",
+                      "relatedId": "M9KzUmLFIV",
+                      "relatedName": "Content-Type",
+                      "name": "Content-Type",
+                      "type": "string",
+                      "value": "multipart/form-data",
+                      "enable": true,
+                      "description": "",
+                      "isDelete": false
+                    },
+                    {
+                      "id": "iwmu2HFd9e",
+                      "relatedId": "OZc4oC943u",
+                      "relatedName": "Accept",
+                      "name": "Accept",
+                      "type": "string",
+                      "value": "*/*",
+                      "enable": true,
+                      "description": "",
+                      "isDelete": false
+                    }
+                  ]
+                },
+                "commonParameters": {},
+                "requestBody": {
+                  "parameters": [
+                    {
+                      "id": "WBwNXrlIvb",
+                      "relatedId": "T8s44B3LnA",
+                      "relatedName": "file",
+                      "name": "file",
+                      "type": "file",
+                      "value": "",
+                      "enable": true,
+                      "description": "文件",
+                      "isDelete": false
+                    }
+                  ],
+                  "type": "multipart/form-data",
+                  "generateMode": "normal"
+                },
+                "auth": {},
+                "securityScheme": {},
+                "advancedSettings": {
+                  "disabledSystemHeaders": {}
+                },
+                "requestResult": "{\"response\":{\"code\":200,\"status\":\"OK\",\"header\":[{\"key\":\"Content-Type\",\"value\":\"*/*\"}],\"cookie\":[],\"stream\":{\"type\":\"Buffer\",\"data\":[123,10,32,32,34,99,111,100,101,34,58,32,54,52,56,55,44,10,32,32,34,109,115,103,34,58,32,34,115,116,114,105,110,103,34,44,10,32,32,34,100,97,116,97,34,58,32,123,10,32,32,32,32,34,111,115,115,73,100,34,58,32,34,115,116,114,105,110,103,34,44,10,32,32,32,32,34,117,112,108,111,97,100,66,97,116,99,104,73,100,34,58,32,34,115,116,114,105,110,103,34,44,10,32,32,32,32,34,102,105,108,101,83,116,97,116,117,115,34,58,32,55,50,53,57,44,10,32,32,32,32,34,111,114,105,103,105,110,97,108,78,97,109,101,34,58,32,34,115,116,114,105,110,103,34,44,10,32,32,32,32,34,102,105,108,101,83,105,122,101,34,58,32,57,51,50,51,44,10,32,32,32,32,34,99,111,110,116,101,110,116,84,121,112,101,34,58,32,34,115,116,114,105,110,103,34,44,10,32,32,32,32,34,117,114,108,34,58,32,34,115,116,114,105,110,103,34,10,32,32,125,10,125]}},\"responseValidation\":{}}",
+                "visibility": "INHERITED",
+                "moduleId": 8329650,
+                "categoryId": 0,
+                "tagIds": [],
+                "apiTestDataList": [],
+                "preProcessors": [],
+                "postProcessors": [],
+                "inheritPostProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                },
+                "inheritPreProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                }
+              },
+              {
+                "id": 400861667,
+                "type": "DEBUG_CASE",
+                "path": "/resource/oss/v2/business/upload",
+                "name": "Unauthorized",
+                "responseId": "193642364",
+                "parameters": {
+                  "path": [],
+                  "query": [
+                    {
+                      "id": "3X6MVvzU1E",
+                      "relatedId": "bDjP8B7vsF",
+                      "relatedName": "purposeCode",
+                      "name": "purposeCode",
+                      "type": "string",
+                      "value": "string",
+                      "enable": true,
+                      "description": "",
+                      "isDelete": false
+                    }
+                  ],
+                  "cookie": [],
+                  "header": [
+                    {
+                      "id": "EXehCkF5Ms",
+                      "relatedId": "5oZMY93hd0",
+                      "relatedName": "Content-Type",
+                      "name": "Content-Type",
+                      "type": "string",
+                      "value": "multipart/form-data",
+                      "enable": true,
+                      "description": "",
+                      "isDelete": false
+                    },
+                    {
+                      "id": "WSV5AHlVC0",
+                      "relatedId": "Wq45beFoBJ",
+                      "relatedName": "Accept",
+                      "name": "Accept",
+                      "type": "string",
+                      "value": "*/*",
+                      "enable": true,
+                      "description": "",
+                      "isDelete": false
+                    }
+                  ]
+                },
+                "commonParameters": {},
+                "requestBody": {
+                  "parameters": [
+                    {
+                      "id": "YQACofMzq7",
+                      "relatedId": "4doZLzSEQD",
+                      "relatedName": "file",
+                      "name": "file",
+                      "type": "file",
+                      "value": "",
+                      "enable": true,
+                      "description": "文件",
+                      "isDelete": false
+                    }
+                  ],
+                  "type": "multipart/form-data",
+                  "generateMode": "normal"
+                },
+                "auth": {},
+                "securityScheme": {},
+                "advancedSettings": {
+                  "disabledSystemHeaders": {}
+                },
+                "requestResult": "{\"response\":{\"code\":401,\"status\":\"Unauthorized\",\"header\":[{\"key\":\"Content-Type\",\"value\":\"*/*\"}],\"cookie\":[],\"stream\":{\"type\":\"Buffer\",\"data\":[115,116,114,105,110,103]}},\"responseValidation\":{}}",
+                "visibility": "INHERITED",
+                "moduleId": 8329650,
+                "categoryId": 0,
+                "tagIds": [],
+                "apiTestDataList": [],
+                "preProcessors": [],
+                "postProcessors": [],
+                "inheritPostProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                },
+                "inheritPreProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                }
+              }
+            ],
+            "mocks": [],
+            "customApiFields": "{}",
+            "advancedSettings": {
+              "disabledSystemHeaders": {}
+            },
+            "mockScript": {},
+            "codeSamples": [],
+            "commonResponseStatus": {},
+            "responseChildren": [],
+            "visibility": "INHERITED",
+            "moduleId": 8329650,
+            "oasExtensions": "",
+            "type": "http",
+            "preProcessors": [],
+            "postProcessors": [],
+            "inheritPostProcessors": {},
+            "inheritPreProcessors": {}
+          }
+        },
+        {
+          "name": "外部业务服务批量受理文件删除",
+          "api": {
+            "id": "497548269",
+            "method": "post",
+            "path": "/resource/oss/v2/business/delete-batch",
+            "parameters": {
+              "path": [],
+              "query": [],
+              "cookie": [],
+              "header": []
+            },
+            "auth": {},
+            "securityScheme": {},
+            "commonParameters": {},
+            "responses": [
+              {
+                "id": "138593701",
+                "code": "200",
+                "headers": [],
+                "jsonSchema": {
+                  "$ref": "#/definitions/301645933"
+                },
+                "itemSchema": {},
+                "description": "OK",
+                "contentType": "json",
+                "mediaType": "*/*",
+                "oasExtensions": ""
+              },
+              {
+                "id": "142120929",
+                "code": "401",
+                "headers": [],
+                "jsonSchema": {
+                  "type": "string"
+                },
+                "itemSchema": {},
+                "description": "Unauthorized",
+                "contentType": "json",
+                "mediaType": "*/*",
+                "oasExtensions": ""
+              }
+            ],
+            "responseExamples": [],
+            "requestBody": {
+              "type": "application/json",
+              "parameters": [],
+              "jsonSchema": {
+                "$ref": "#/definitions/301645932"
+              },
+              "mediaType": "application/json",
+              "oasExtensions": "",
+              "required": true,
+              "additionalContentTypes": []
+            },
+            "description": "外部业务服务批量受理文件删除。实际 OSS 删除由异步任务执行。<br><h3>访问权限</h3><br>**权限校验：**<br><br>- `resource:oss:businessDelete`<br><br>",
+            "tags": [
+              "oss"
+            ],
+            "status": "released",
+            "serverId": "",
+            "operationId": "ossUploadV2DeleteBusinessBatch",
+            "sourceUrl": "",
+            "ordering": 6,
+            "cases": [
+              {
+                "id": 401076253,
+                "type": "DEBUG_CASE",
+                "path": null,
+                "name": "成功",
+                "responseId": "138593701",
+                "parameters": {
+                  "path": [],
+                  "query": [],
+                  "cookie": [],
+                  "header": []
+                },
+                "commonParameters": {},
+                "requestBody": {
+                  "parameters": [],
+                  "data": "",
+                  "type": "application/json",
+                  "generateMode": "normal"
+                },
+                "auth": {},
+                "securityScheme": {},
+                "advancedSettings": {
+                  "disabledSystemHeaders": {}
+                },
+                "requestResult": null,
+                "visibility": "INHERITED",
+                "moduleId": 8329650,
+                "categoryId": 0,
+                "tagIds": [],
+                "apiTestDataList": [],
+                "preProcessors": [],
+                "postProcessors": [],
+                "inheritPostProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                },
+                "inheritPreProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                }
+              }
+            ],
+            "mocks": [],
+            "customApiFields": "{}",
+            "advancedSettings": {
+              "disabledSystemHeaders": {}
+            },
+            "mockScript": {},
+            "codeSamples": [],
+            "commonResponseStatus": {},
+            "responseChildren": [],
+            "visibility": "INHERITED",
+            "moduleId": 8329650,
+            "oasExtensions": "",
+            "type": "http",
+            "preProcessors": [],
+            "postProcessors": [],
+            "inheritPostProcessors": {},
+            "inheritPreProcessors": {}
+          }
+        },
+        {
+          "name": "confirm",
+          "api": {
+            "id": "497224462",
+            "method": "post",
+            "path": "{{baseUrl}}/resource/oss/v2/business/confirm",
+            "parameters": {
+              "query": [],
+              "path": [],
+              "cookie": [],
+              "header": [
+                {
+                  "id": "Xzt1XBMtRm",
+                  "name": "Content-Type",
+                  "required": true,
+                  "enable": true,
+                  "description": "",
+                  "example": "application/json",
+                  "type": "string",
+                  "omitGeneratedExample": false
+                },
+                {
+                  "id": "tLQem0PCVv",
+                  "name": "Accept",
+                  "required": true,
+                  "enable": true,
+                  "description": "",
+                  "example": "*/*",
+                  "type": "string",
+                  "omitGeneratedExample": false
+                },
+                {
+                  "id": "hxic6lHOxg",
+                  "name": "clientid",
+                  "required": true,
+                  "enable": true,
+                  "description": "",
+                  "example": "{{clientId}}",
+                  "type": "string",
+                  "omitGeneratedExample": false
+                },
+                {
+                  "id": "ZmEapAKu0j",
+                  "name": "Authorization",
+                  "required": true,
+                  "enable": true,
+                  "description": "",
+                  "example": "Bearer {{accessToken}}",
+                  "type": "string",
+                  "omitGeneratedExample": false
+                }
+              ]
+            },
+            "auth": {},
+            "securityScheme": {},
+            "commonParameters": {
+              "query": [],
+              "body": [],
+              "cookie": [],
+              "header": []
+            },
+            "responses": [
+              {
+                "id": "186672848",
+                "code": 200,
+                "name": "成功",
+                "headers": [],
+                "jsonSchema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "msg",
+                    "data"
+                  ],
+                  "x-apifox-orders": [
+                    "code",
+                    "msg",
+                    "data"
+                  ]
+                },
+                "itemSchema": {},
+                "description": "",
+                "contentType": "raw",
+                "mediaType": ""
+              },
+              {
+                "id": "111328687",
+                "code": 401,
+                "name": "未认证",
+                "headers": [],
+                "jsonSchema": {
+                  "type": "object",
+                  "properties": {},
+                  "x-apifox-orders": []
+                },
+                "itemSchema": {},
+                "description": "",
+                "contentType": "raw",
+                "mediaType": ""
+              }
+            ],
+            "responseExamples": [
+              {
+                "name": "OK",
+                "data": "{\n  \"code\": 5751,\n  \"msg\": \"string\",\n  \"data\": \"\"\n}",
+                "responseId": "186672848",
+                "description": "",
+                "oasKey": "",
+                "oasExtensions": ""
+              },
+              {
+                "name": "Unauthorized",
+                "data": "string",
+                "responseId": "111328687",
+                "description": "",
+                "oasKey": "",
+                "oasExtensions": ""
+              }
+            ],
+            "requestBody": {
+              "type": "application/json",
+              "parameters": [],
+              "jsonSchema": {
+                "type": "object",
+                "properties": {
+                  "bizId": {
+                    "type": "string",
+                    "description": "业务ID"
+                  },
+                  "bizService": {
+                    "type": "string",
+                    "description": "业务服务名称"
+                  },
+                  "bizType": {
+                    "type": "string",
+                    "description": "业务类型"
+                  },
+                  "fieldCode": {
+                    "type": "string",
+                    "description": "业务字段名称"
+                  },
+                  "ossIds": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "description": "id"
+                    },
+                    "description": "所需要绑定的ossid"
+                  },
+                  "purposeCode": {
+                    "type": "string",
+                    "description": "业务code(geo-document)，根据业务确定"
+                  }
+                },
+                "required": [
+                  "bizId",
+                  "bizService",
+                  "bizType",
+                  "fieldCode",
+                  "ossIds",
+                  "purposeCode"
+                ],
+                "x-apifox-orders": [
+                  "bizId",
+                  "bizService",
+                  "bizType",
+                  "fieldCode",
+                  "ossIds",
+                  "purposeCode"
+                ]
+              },
+              "required": false,
+              "mediaType": "",
+              "examples": [
+                {
+                  "value": "{\n  \"bizId\": \"2082362079045611522\",\n  \"bizService\": \"geoService\",\n  \"bizType\": \"geo-document\",\n  \"fieldCode\": \"fieldCode\",\n  \"ossIds\": [\n    \"2082362079045611522\"\n  ],\n  \"purposeCode\": \"geo-document\"\n}",
+                  "mediaType": "application/json",
+                  "description": ""
+                }
+              ],
+              "oasExtensions": ""
+            },
+            "description": "<br><h3>访问权限</h3><br>**权限校验：**<br><br>- `resource:oss:businessConfirm`<br><br>",
+            "tags": [],
+            "status": "released",
+            "serverId": "",
+            "operationId": "",
+            "sourceUrl": "",
+            "ordering": 18,
+            "cases": [
+              {
+                "id": 400861668,
+                "type": "DEBUG_CASE",
+                "path": "/resource/oss/v2/business/confirm",
+                "name": "OK",
+                "responseId": "186672848",
+                "parameters": {
+                  "path": [],
+                  "query": [],
+                  "cookie": [],
+                  "header": [
+                    {
+                      "id": "yar8rKN9EF",
+                      "relatedId": "7KqCk8ANpQ",
+                      "relatedName": "Content-Type",
+                      "name": "Content-Type",
+                      "type": "string",
+                      "value": "application/json",
+                      "enable": true,
+                      "description": "",
+                      "isDelete": false
+                    },
+                    {
+                      "id": "I9oHASxtY1",
+                      "relatedId": "xsuJzXMLSd",
+                      "relatedName": "Accept",
+                      "name": "Accept",
+                      "type": "string",
+                      "value": "*/*",
+                      "enable": true,
+                      "description": "",
+                      "isDelete": false
+                    }
+                  ]
+                },
+                "commonParameters": {},
+                "requestBody": {
+                  "parameters": [],
+                  "data": "{\n  \"bizId\": \"string\",\n  \"bizService\": \"string\",\n  \"bizType\": \"s\",\n  \"fieldCode\": \"string\",\n  \"ossIds\": [\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\"\n  ],\n  \"purposeCode\": \"string\"\n}",
+                  "type": "application/json",
+                  "generateMode": "normal"
+                },
+                "auth": {},
+                "securityScheme": {},
+                "advancedSettings": {
+                  "disabledSystemHeaders": {}
+                },
+                "requestResult": "{\"response\":{\"code\":200,\"status\":\"OK\",\"header\":[{\"key\":\"Content-Type\",\"value\":\"*/*\"}],\"cookie\":[],\"stream\":{\"type\":\"Buffer\",\"data\":[123,10,32,32,34,99,111,100,101,34,58,32,53,55,53,49,44,10,32,32,34,109,115,103,34,58,32,34,115,116,114,105,110,103,34,44,10,32,32,34,100,97,116,97,34,58,32,34,34,10,125]}},\"responseValidation\":{}}",
+                "visibility": "INHERITED",
+                "moduleId": 8329650,
+                "categoryId": 0,
+                "tagIds": [],
+                "apiTestDataList": [],
+                "preProcessors": [],
+                "postProcessors": [],
+                "inheritPostProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                },
+                "inheritPreProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                }
+              },
+              {
+                "id": 400861669,
+                "type": "DEBUG_CASE",
+                "path": "/resource/oss/v2/business/confirm",
+                "name": "Unauthorized",
+                "responseId": "111328687",
+                "parameters": {
+                  "path": [],
+                  "query": [],
+                  "cookie": [],
+                  "header": [
+                    {
+                      "id": "HjuQpbF4iY",
+                      "relatedId": "uUGsjnC8ia",
+                      "relatedName": "Content-Type",
+                      "name": "Content-Type",
+                      "type": "string",
+                      "value": "application/json",
+                      "enable": true,
+                      "description": "",
+                      "isDelete": false
+                    },
+                    {
+                      "id": "y3ci1e4Gj0",
+                      "relatedId": "vE2LdOeTJ0",
+                      "relatedName": "Accept",
+                      "name": "Accept",
+                      "type": "string",
+                      "value": "*/*",
+                      "enable": true,
+                      "description": "",
+                      "isDelete": false
+                    }
+                  ]
+                },
+                "commonParameters": {},
+                "requestBody": {
+                  "parameters": [],
+                  "data": "{\n  \"bizId\": \"string\",\n  \"bizService\": \"string\",\n  \"bizType\": \"s\",\n  \"fieldCode\": \"string\",\n  \"ossIds\": [\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\",\n    \"string\"\n  ],\n  \"purposeCode\": \"string\"\n}",
+                  "type": "application/json",
+                  "generateMode": "normal"
+                },
+                "auth": {},
+                "securityScheme": {},
+                "advancedSettings": {
+                  "disabledSystemHeaders": {}
+                },
+                "requestResult": "{\"response\":{\"code\":401,\"status\":\"Unauthorized\",\"header\":[{\"key\":\"Content-Type\",\"value\":\"*/*\"}],\"cookie\":[],\"stream\":{\"type\":\"Buffer\",\"data\":[115,116,114,105,110,103]}},\"responseValidation\":{}}",
+                "visibility": "INHERITED",
+                "moduleId": 8329650,
+                "categoryId": 0,
+                "tagIds": [],
+                "apiTestDataList": [],
+                "preProcessors": [],
+                "postProcessors": [],
+                "inheritPostProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                },
+                "inheritPreProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                }
+              }
+            ],
+            "mocks": [],
+            "customApiFields": "{}",
+            "advancedSettings": {
+              "disabledSystemHeaders": {}
+            },
+            "mockScript": {},
+            "codeSamples": [],
+            "commonResponseStatus": {},
+            "responseChildren": [],
+            "visibility": "INHERITED",
+            "moduleId": 8329650,
+            "oasExtensions": "",
+            "type": "http",
+            "preProcessors": [],
+            "postProcessors": [],
+            "inheritPostProcessors": {},
+            "inheritPreProcessors": {}
+          }
+        },
+        {
+          "name": "外部业务服务批量确认文件",
+          "api": {
+            "id": "497437976",
+            "method": "post",
+            "path": "/resource/oss/v2/business/confirm-batch",
+            "parameters": {
+              "query": [],
+              "path": [],
+              "cookie": [],
+              "header": []
+            },
+            "auth": {},
+            "securityScheme": {},
+            "commonParameters": {
+              "query": [],
+              "body": [],
+              "cookie": [],
+              "header": []
+            },
+            "responses": [
+              {
+                "id": "132458493",
+                "code": "200",
+                "name": "",
+                "headers": [],
+                "jsonSchema": {
+                  "$ref": "#/definitions/301573581"
+                },
+                "itemSchema": {},
+                "description": "OK",
+                "contentType": "json",
+                "mediaType": "*/*",
+                "oasExtensions": ""
+              },
+              {
+                "id": "160861342",
+                "code": "401",
+                "name": "",
+                "headers": [],
+                "jsonSchema": {
+                  "type": "string"
+                },
+                "itemSchema": {},
+                "description": "Unauthorized",
+                "contentType": "json",
+                "mediaType": "*/*",
+                "oasExtensions": ""
+              }
+            ],
+            "responseExamples": [],
+            "requestBody": {
+              "type": "application/json",
+              "parameters": [],
+              "jsonSchema": {
+                "$ref": "#/definitions/301573582"
+              },
+              "required": true,
+              "mediaType": "application/json",
+              "examples": [],
+              "oasExtensions": ""
+            },
+            "description": "外部业务服务批量确认文件已分别绑定到对应业务数据。<br><h3>访问权限</h3><br>**权限校验：**<br><br>- `resource:oss:businessConfirm`<br><br>",
+            "tags": [
+              "oss"
+            ],
+            "status": "released",
+            "serverId": "",
+            "operationId": "ossUploadV2ConfirmBusinessBatch",
+            "sourceUrl": "",
+            "ordering": 24,
+            "cases": [
+              {
+                "id": 401008194,
+                "type": "DEBUG_CASE",
+                "path": null,
+                "name": "成功",
+                "responseId": "132458493",
+                "parameters": {
+                  "path": [],
+                  "query": [],
+                  "cookie": [],
+                  "header": []
+                },
+                "commonParameters": {},
+                "requestBody": {
+                  "parameters": [],
+                  "data": "",
+                  "type": "application/json",
+                  "generateMode": "normal"
+                },
+                "auth": {},
+                "securityScheme": {},
+                "advancedSettings": {
+                  "disabledSystemHeaders": {}
+                },
+                "requestResult": null,
+                "visibility": "INHERITED",
+                "moduleId": 8329650,
+                "categoryId": 0,
+                "tagIds": [],
+                "apiTestDataList": [],
+                "preProcessors": [],
+                "postProcessors": [],
+                "inheritPostProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                },
+                "inheritPreProcessors": {
+                  "enable": {},
+                  "defaultEnable": {}
+                }
+              }
+            ],
+            "mocks": [],
+            "customApiFields": "{}",
+            "advancedSettings": {
+              "disabledSystemHeaders": {}
+            },
+            "mockScript": {},
+            "codeSamples": [],
+            "commonResponseStatus": {},
+            "responseChildren": [],
+            "visibility": "INHERITED",
+            "moduleId": 8329650,
+            "oasExtensions": "",
+            "type": "http",
+            "preProcessors": [],
+            "postProcessors": [],
+            "inheritPostProcessors": {},
+            "inheritPreProcessors": {}
+          }
+        }
+      ]
+    }
+  ],
+  "socketCollection": [],
+  "docCollection": [],
+  "webSocketCollection": [],
+  "socketIOCollection": [],
+  "mcpClientCollection": [],
+  "responseCollection": [],
+  "schemaCollection": [
+    {
+      "id": 20752976,
+      "name": "根目录",
+      "visibility": "SHARED",
+      "moduleId": 8329650,
+      "items": [
+        {
+          "name": "OssScopedIdListRequest",
+          "displayName": "",
+          "id": "#/definitions/301645932",
+          "description": "带用途约束的 OSS 文件 ID 批量请求。",
+          "schema": {
+            "jsonSchema": {
+              "type": "object",
+              "description": "带用途约束的 OSS 文件 ID 批量请求。",
+              "properties": {
+                "purposeCode": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "minLength": 0
+                },
+                "ossIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 50,
+                  "minItems": 0
+                }
+              },
+              "required": [
+                "ossIds",
+                "purposeCode"
+              ],
+              "x-apifox-orders": [
+                "purposeCode",
+                "ossIds"
+              ]
+            }
+          },
+          "visibility": "INHERITED",
+          "moduleId": 8329650
+        },
+        {
+          "name": "RVoid",
+          "displayName": "",
+          "id": "#/definitions/301573581",
+          "description": "响应信息主体",
+          "schema": {
+            "jsonSchema": {
+              "type": "object",
+              "description": "响应信息主体",
+              "properties": {
+                "code": {
+                  "type": "integer",
+                  "format": "int32",
+                  "description": "消息状态码"
+                },
+                "msg": {
+                  "type": "string",
+                  "description": "消息内容"
+                },
+                "data": {
+                  "description": "数据对象"
+                }
+              },
+              "x-apifox-orders": [
+                "code",
+                "msg",
+                "data"
+              ]
+            }
+          },
+          "visibility": "INHERITED",
+          "moduleId": 8329650
+        },
+        {
+          "name": "ROssBatchDeleteVo",
+          "displayName": "",
+          "id": "#/definitions/301645933",
+          "description": "响应信息主体",
+          "schema": {
+            "jsonSchema": {
+              "type": "object",
+              "description": "响应信息主体",
+              "properties": {
+                "code": {
+                  "type": "integer",
+                  "format": "int32",
+                  "description": "消息状态码"
+                },
+                "msg": {
+                  "type": "string",
+                  "description": "消息内容"
+                },
+                "data": {
+                  "$ref": "#/definitions/301645934",
+                  "description": "数据对象"
+                }
+              },
+              "x-apifox-orders": [
+                "code",
+                "msg",
+                "data"
+              ]
+            }
+          },
+          "visibility": "INHERITED",
+          "moduleId": 8329650
+        },
+        {
+          "name": "OssBusinessBatchConfirmRequest",
+          "displayName": "",
+          "id": "#/definitions/301573582",
+          "description": "外部业务服务批量确认文件已绑定请求。",
+          "schema": {
+            "jsonSchema": {
+              "type": "object",
+              "description": "外部业务服务批量确认文件已绑定请求。",
+              "properties": {
+                "purposeCode": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "minLength": 0,
+                  "description": "业务code"
+                },
+                "bizService": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "minLength": 0,
+                  "description": "业务服务名称"
+                },
+                "bizType": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "minLength": 0,
+                  "description": "业务类型-不同业务指定不同的名称即可"
+                },
+                "fieldCode": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "minLength": 0,
+                  "description": "字段code"
+                },
+                "bindings": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/301573583",
+                    "description": "集合"
+                  },
+                  "maxItems": 50,
+                  "minItems": 0,
+                  "description": "所需要绑定的ossid 和 业务id之间的集合"
+                }
+              },
+              "required": [
+                "bindings",
+                "bizService",
+                "bizType",
+                "fieldCode",
+                "purposeCode"
+              ],
+              "x-apifox-orders": [
+                "purposeCode",
+                "bizService",
+                "bizType",
+                "fieldCode",
+                "bindings"
+              ]
+            }
+          },
+          "visibility": "INHERITED",
+          "moduleId": 8329650
+        },
+        {
+          "name": "OssBatchDeleteVo",
+          "displayName": "",
+          "id": "#/definitions/301645934",
+          "description": "批量删除受理结果。",
+          "schema": {
+            "jsonSchema": {
+              "type": "object",
+              "description": "批量删除受理结果。",
+              "properties": {
+                "acceptedIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "alreadyDeletingIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "alreadyDeletedIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "x-apifox-orders": [
+                "acceptedIds",
+                "alreadyDeletingIds",
+                "alreadyDeletedIds"
+              ]
+            }
+          },
+          "visibility": "INHERITED",
+          "moduleId": 8329650
+        },
+        {
+          "name": "OssBusinessBatchConfirmItem",
+          "displayName": "",
+          "id": "#/definitions/301573583",
+          "description": "外部业务文件批量绑定项。",
+          "schema": {
+            "jsonSchema": {
+              "type": "object",
+              "description": "外部业务文件批量绑定项。",
+              "properties": {
+                "bizId": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "minLength": 0,
+                  "description": "业务id"
+                },
+                "ossId": {
+                  "type": "string",
+                  "maxLength": 20,
+                  "minLength": 0,
+                  "description": "ossid"
+                }
+              },
+              "required": [
+                "bizId",
+                "ossId"
+              ],
+              "x-apifox-orders": [
+                "bizId",
+                "ossId"
+              ]
+            }
+          },
+          "visibility": "INHERITED",
+          "moduleId": 8329650
+        }
+      ]
+    }
+  ],
+  "securitySchemeCollection": [],
+  "oasComponentCollection": [],
+  "requestCollection": [
+    {
+      "name": "根目录",
+      "children": [],
+      "ordering": [
+        "requestFolder.9380078"
+      ],
+      "items": []
+    }
+  ],
+  "environments": [],
+  "commonScripts": [],
+  "globalVariables": [],
+  "commonParameters": null,
+  "customFunctions": [],
+  "projectTestCaseCategories": [
+    {
+      "id": 12602565,
+      "name": "正向",
+      "description": "有效的输入和正确的预期结果,代表典型的用法。"
+    },
+    {
+      "id": 12602566,
+      "name": "负向",
+      "description": "消极的、无效的输入,如缺少字段、错误的类型、不支持的方法等。"
+    },
+    {
+      "id": 12602567,
+      "name": "边界值",
+      "description": "极端或边缘条件,如最大字符串长度、空值、零、null等"
+    },
+    {
+      "id": 12602568,
+      "name": "安全性",
+      "description": "可能暴露API安全性风险的测试用例。"
+    },
+    {
+      "id": 12602569,
+      "name": "其他",
+      "description": "其他未归属的测试用例。"
+    }
+  ],
+  "projectTestCaseTags": [
+    {
+      "id": 62121380,
+      "name": "仅传必要字段",
+      "description": "仅发送具有有效值的必填字段,省略所有可选字段,以测试最小有效请求。"
+    },
+    {
+      "id": 62121381,
+      "name": "语义合法",
+      "description": "使用语法正确且在业务逻辑或域上下文中也有意义的值。"
+    },
+    {
+      "id": 62121382,
+      "name": "覆盖枚举组合",
+      "description": "对所有枚举型参数,应用正交设计系统地构建参数及其枚举值的测试用例组合,专用于测试枚举覆盖率"
+    },
+    {
+      "id": 62121383,
+      "name": "其他正向",
+      "description": "提供符合API规范的真实有效的输入,产生正确和预期的结果。"
+    },
+    {
+      "id": 62121384,
+      "name": "缺失必填字段",
+      "description": "在请求主体或参数中省略一个或多个必需字段。"
+    },
+    {
+      "id": 62121385,
+      "name": "无效值",
+      "description": "提供的值类型和格式正确,但在逻辑上对该字段无效。"
+    },
+    {
+      "id": 62121386,
+      "name": "类型错误",
+      "description": "使用数据类型不正确的值,例如发送字符串而不是整数。"
+    },
+    {
+      "id": 62121387,
+      "name": "格式错误",
+      "description": "以不正确的格式提供值,例如,错误的日期模式,格式错误的电子邮件地址。"
+    },
+    {
+      "id": 62121388,
+      "name": "语义非法",
+      "description": "使用语法正确且格式正确的值,这些值在逻辑上不可能或违反域规则。"
+    },
+    {
+      "id": 62121389,
+      "name": "其他负向",
+      "description": "提供无效或意外的输入,应触发错误处理或拒绝API。"
+    },
+    {
+      "id": 62121390,
+      "name": "Null",
+      "description": "必须是 JSON 字面量 `null`(不是空的,也不是 \"null\")。"
+    },
+    {
+      "id": 62121391,
+      "name": "零值",
+      "description": "必须是数字字面值0。"
+    },
+    {
+      "id": 62121392,
+      "name": "空值",
+      "description": "必须是\"\"。"
+    },
+    {
+      "id": 62121393,
+      "name": "极大值",
+      "description": "Max/min值 - 为数字或日期字段提供精确的最小值和最大值。"
+    },
+    {
+      "id": 62121394,
+      "name": "极小值",
+      "description": "Max/min值 - 为数字或日期字段提供精确的最小值和最大值。"
+    },
+    {
+      "id": 62121395,
+      "name": "超出最大边界值",
+      "description": "过长/过短字符串 - 提供超出允许的最小或最大边界的值。"
+    },
+    {
+      "id": 62121396,
+      "name": "超出最小边界值",
+      "description": "过长/过短字符串 - 提供超出允许的最小或最大边界的值。"
+    },
+    {
+      "id": 62121397,
+      "name": "字符串过长",
+      "description": "超出范围的值 - 提供大于允许的最大长度或小于要求的最小长度的字符串。"
+    },
+    {
+      "id": 62121398,
+      "name": "字符串过短",
+      "description": "超出范围的值 - 提供大于允许的最大长度或小于要求的最小长度的字符串。"
+    },
+    {
+      "id": 62121399,
+      "name": "对象级别授权缺失",
+      "description": "对象级别授权缺失 - 用户在没有适当授权的情况下访问或操作数据对象。"
+    },
+    {
+      "id": 62121400,
+      "name": "访问控制",
+      "description": "基于角色、权限或属性来限制用户能访问哪些资源、能执行哪些操作"
+    },
+    {
+      "id": 62121401,
+      "name": "认证失败",
+      "description": "认证失败 - 认证薄弱、配置错误或被绕过,导致未授权访问。"
+    },
+    {
+      "id": 62121402,
+      "name": "SQL注入",
+      "description": "在输入字段中插入恶意SQL代码,测试是否存在SQL注入漏洞。"
+    },
+    {
+      "id": 62121403,
+      "name": "XSS注入",
+      "description": "注入JavaScript或HTML标签来测试跨站点脚本漏洞。"
+    },
+    {
+      "id": 62121404,
+      "name": "模糊输入",
+      "description": "发送大型或随机生成的有效载荷,以测试输入的有效性和稳定性。"
+    },
+    {
+      "id": 62121405,
+      "name": "命令行注入",
+      "description": "将shell命令插入输入以测试命令执行漏洞。"
+    },
+    {
+      "id": 62121406,
+      "name": "JSON注入",
+      "description": "插入恶意或意外的JSON结构来测试解析和验证。"
+    },
+    {
+      "id": 62121407,
+      "name": "NoSQL注入",
+      "description": "提供NoSQL特定的恶意查询或操作符来测试注入漏洞。"
+    },
+    {
+      "id": 62121408,
+      "name": "其他",
+      "description": "其他未归属的测试用例。"
+    }
+  ],
+  "projectAssociations": [],
+  "moduleSettings": [
+    {
+      "id": "8329650",
+      "name": "oss联调接口",
+      "description": "描述：微服务权限管理系统, 具体包括XXX,XXX模块...",
+      "moduleVariables": [],
+      "openApiInfo": {}
+    }
+  ]
+}

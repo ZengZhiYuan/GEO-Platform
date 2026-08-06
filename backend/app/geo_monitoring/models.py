@@ -106,6 +106,7 @@ class Brand(BaseModel):
     status: Mapped[str] = mapped_column(
         String(20), default="active", server_default="active", nullable=False
     )
+    logo_oss_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 
 # 品牌别名：支持多种匹配模式的品牌识别变体。
