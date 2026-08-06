@@ -490,6 +490,16 @@ def _write_analysis_runtime(run: MonitorRun, runtime: dict[str, Any]) -> None:
     run.result_json = result_json
 
 
+def read_analysis_runtime(run: MonitorRun) -> dict[str, Any]:
+    """读取 result_json 中的分析运行时信息（缺失则返回空 dict）。"""
+    return _analysis_runtime(run)
+
+
+def write_analysis_runtime(run: MonitorRun, runtime: dict[str, Any]) -> None:
+    """将分析运行时信息写回 result_json.analysis_runtime。"""
+    _write_analysis_runtime(run, runtime)
+
+
 def begin_run_analysis(db: Session, run_id: int) -> MonitorRun:
     """加锁认领运行分析，防止并发重复触发。"""
     run = db.execute(
