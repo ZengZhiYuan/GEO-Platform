@@ -363,3 +363,135 @@ def test_no_credentials_in_logs(caplog):
     assert "SECRET-TOKEN" not in text
     assert "demo-pass" not in text
     assert "Bearer " not in text
+
+
+def test_confirm_batch_body_and_headers():
+    seen = {}
+
+    def handler(request):
+        if request.url.path == "/auth/login":
+            return _login_resp()
+        if request.url.path == "/resource/oss/v2/business/confirm-batch":
+            seen["body"] = json.loads(request.content)
+            seen["auth"] = request.headers.get("Authorization")
+            seen["clientid"] = request.headers.get("clientid")
+            return httpx.Response(200, json={"code": 200, "msg": "ok", "data": None})
+        raise AssertionError(request.url.path)
+
+    c = _client(httpx.MockTransport(handler))
+    c.confirm_batch(bindings=[("101", "OSS-A"), ("102", "OSS-B")])
+    assert seen["clientid"] == "cid"
+    assert seen["auth"] == "Bearer tok"
+    assert seen["body"] == {
+        "purposeCode": "geo-document",
+        "bizService": "geoService",
+        "bizType": "geo-document",
+        "fieldCode": "oss_id",
+        "bindings": [
+            {"bizId": "101", "ossId": "OSS-A"},
+            {"bizId": "102", "ossId": "OSS-B"},
+        ],
+    }
+
+
+def test_confirm_batch_rejects_empty_and_over_50():
+    c = _client(httpx.MockTransport(lambda r: (_ for _ in ()).throw(AssertionError)))
+    with pytest.raises(OSSUnrecoverableError):
+        c.confirm_batch(bindings=[])
+    with pytest.raises(OSSUnrecoverableError):
+        c.confirm_batch(bindings=[(str(i), f"O-{i}") for i in range(51)])
+
+
+def test_delete_batch_body_and_delete_wrappers():
+    seen = {"paths": []}
+
+    def handler(request):
+        if request.url.path == "/auth/login":
+            return _login_resp()
+        if request.url.path == "/resource/oss/v2/business/delete-batch":
+            seen["paths"].append(request.url.path)
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "code": 200,
+                    "msg": "ok",
+                    "data": {
+                        "acceptedIds": ["OSS-1"],
+                        "alreadyDeletingIds": [],
+                        "alreadyDeletedIds": [],
+                    },
+                },
+            )
+        raise AssertionError(request.url.path)
+
+    c = _client(httpx.MockTransport(handler))
+    c.delete(oss_id="OSS-1")
+    assert seen["body"] == {"purposeCode": "geo-document", "ossIds": ["OSS-1"]}
+    c.delete_many(oss_ids=["OSS-2", "OSS-3"])
+    assert seen["body"] == {
+        "purposeCode": "geo-document",
+        "ossIds": ["OSS-2", "OSS-3"],
+    }
+
+
+def test_delete_batch_rejects_empty_and_over_50():
+    c = _client(httpx.MockTransport(lambda r: (_ for _ in ()).throw(AssertionError)))
+    with pytest.raises(OSSUnrecoverableError):
+        c.delete_batch(oss_ids=[])
+    with pytest.raises(OSSUnrecoverableError):
+        c.delete_batch(oss_ids=[f"O-{i}" for i in range(51)])
+
+
+def test_confirm_batch_business_code_not_200_is_unrecoverable():
+    def handler(request):
+        if request.url.path == "/auth/login":
+            return _login_resp()
+        return httpx.Response(200, json={"code": 500, "msg": "nope", "data": None})
+
+    c = _client(httpx.MockTransport(handler))
+    with pytest.raises(OSSUnrecoverableError, match="confirm-batch|confirm_batch"):
+        c.confirm_batch(bindings=[("1", "OSS-1")])
+
+
+def test_geo_generate_factory_uses_geo_generate_credentials(monkeypatch):
+    from tests.test_config import make_settings
+
+    from app.geo_monitoring.reports import oss_client as oc
+
+    monkeypatch.setattr(
+        oc,
+        "get_settings",
+        lambda: make_settings(
+            OSS_USERNAME="report-user",
+            GEO_GENERATE_OSS_CLIENT_ID="geo-gen-cid",
+            GEO_GENERATE_OSS_USERNAME="gen-user",
+        ),
+    )
+    oc.reset_oss_client_factory()
+    gen = oc.build_geo_generate_oss_client_from_settings()
+    report = oc.build_oss_client_from_settings()
+    assert gen._username == "gen-user"
+    assert gen._client_id == "geo-gen-cid"
+    assert report._username == "report-user"
+    assert report._client_id == ""
+
+
+def test_deps_deleter_is_real_client_protocol(monkeypatch):
+    from tests.test_config import make_settings
+
+    from app.geo_generate.api.deps import get_oss_deleter
+    from app.geo_monitoring.reports import oss_client as oc
+
+    monkeypatch.setattr(
+        oc,
+        "get_settings",
+        lambda: make_settings(
+            GEO_GENERATE_OSS_CLIENT_ID="geo-gen-cid",
+            GEO_GENERATE_OSS_USERNAME="gen-user",
+        ),
+    )
+    oc.reset_oss_client_factory()
+    deleter = get_oss_deleter()
+    assert hasattr(deleter, "delete") and hasattr(deleter, "delete_many")
+    assert not type(deleter).__name__.startswith("_OssDeleter")

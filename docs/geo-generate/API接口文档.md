@@ -1,0 +1,1331 @@
+# GEO 生成与分析 API 接口文档
+
+> 文档依据当前后端源码整理（`backend/app/api/router.py`、`backend/app/geo_generate/api/`、`backend/app/geo_generate/schemas/`）。  
+> 更新日期：2026-08-05  
+> 接口规模：`/api/geo-generate` 共 **26** 个接口（含同步关注竞品）  
+> 在线 OpenAPI：`http://127.0.0.1:8000/docs`（Tag：`GEO 生成与分析`）  
+> Apifox 导入：`docs/geo-generate/apifox/geo-generate.openapi.json`（说明见同目录 `README.md`；可用 `export_openapi.py` 重导）  
+> 规格与计划：`docs/geo-generate/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；同步关注竞品见 `docs/geo-generate/2026-08-05-同步关注竞品/SPEC.md`  
+> 功能变更：`docs/geo-generate/FEATURE_CHANGES.md`  
+> 监测侧接口总文档：`docs/API接口文档.md`（本文件不覆盖监测域）
+
+---
+
+## 目录
+
+- [1. 通用说明](#1-通用说明)
+- [2. 公共数据模型](#2-公共数据模型)
+- [3. 资源与路由总览](#3-资源与路由总览)
+- [4. 素材](#4-素材)
+- [5. 品牌知识](#5-品牌知识)
+- [6. 图片分组](#6-图片分组)
+- [7. 图片](#7-图片)
+- [8. 链接](#8-链接)
+- [9. 竞品](#9-竞品)
+- [10. 统一处理任务](#10-统一处理任务)
+- [附录 A：错误码](#附录-a错误码)
+- [附录 B：状态与任务枚举](#附录-b状态与任务枚举)
+- [附录 C：OSS 与异步边界](#附录-coss-与异步边界)
+
+---
+
+## 1. 通用说明
+
+### 1.1 服务地址与路径前缀
+
+| 项目 | 值 |
+| --- | --- |
+| 默认 Base URL | `http://127.0.0.1:8000` |
+| 全局 API 前缀 | `/api` |
+| GEO 生成业务前缀 | `/api/geo-generate` |
+
+下文路径均以 **主前缀** `/api/geo-generate` 为例。监测域使用 `/api/geo-monitoring`，见监测侧总文档。
+
+### 1.2 请求头
+
+| 请求头 | 必填 | 说明 |
+| --- | --- | --- |
+| `Content-Type` | Body 为 JSON 时必填 | 建议 `application/json` |
+| `Accept` | 否 | 建议 `application/json` |
+| `X-Request-ID` | 否 | 自定义请求追踪 ID |
+| `Authorization` | `API_AUTH_ENABLED=true` 时必填 | `Bearer <api_token>`；token 与租户映射见 `API_AUTH_TOKEN_MAP_JSON` / `API_AUTH_BEARER_TOKENS` |
+
+响应头：
+
+| 响应头 | 说明 |
+| --- | --- |
+| `X-Request-ID` | 本次请求 ID |
+| `X-Response-Time-Ms` | 服务端处理耗时（毫秒） |
+
+**鉴权说明：**
+
+- 本模块全部接口依赖 `require_api_auth`。
+- 开发/测试默认 `API_AUTH_ENABLED=false`，业务接口可不携带 `Authorization`。
+- 生产环境（`APP_ENV=prod`）必须开启鉴权并配置 token；未携带或 token 无效返回 HTTP `401`。
+- 启用鉴权后按 token 绑定的 `tenant_id` 隔离；跨租户访问统一返回「不存在」类业务错误（`40400`），不泄露资源真实存在性。
+- 新增/更新记录在鉴权开启时写入 `tenant_id`、`created_by`、`updated_by`。
+
+### 1.3 统一 JSON 响应
+
+**普通接口：**
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {}
+}
+```
+
+**分页接口：**
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "items": [],
+    "total": 0,
+    "page": 1,
+    "page_size": 10
+  }
+}
+```
+
+**失败响应（业务异常，HTTP 通常为 200；冲突/OSS 类见附录 A）：**
+
+```json
+{
+  "code": 40400,
+  "message": "目标品牌不存在",
+  "data": null
+}
+```
+
+**参数校验失败（HTTP 200，`code=422`）：**
+
+```json
+{
+  "code": 422,
+  "message": "参数校验失败",
+  "data": []
+}
+```
+
+### 1.4 分页、排序与时间
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `page` | integer | `1` | 页码，≥ 1 |
+| `page_size` | integer | `10` | 每页条数，1–100；图片列表前端可显式传 `12` |
+
+- 素材、链接、竞品、任务默认排序：`updated_at DESC, id DESC`。
+- 图片分组：`sort_order ASC, id ASC`。
+- 图片：`sort_order ASC, id ASC`。
+- 时间为项目统一 ISO 8601 JSON 格式。
+- 空字段使用 JSON `null`，不使用空字符串代替。
+
+### 1.5 目标品牌与图片品牌寻址
+
+**目标品牌 API**（素材、知识、链接等）路径形态：
+
+```text
+/projects/{project_id}/brand-kb/...
+```
+
+服务端按 `project_id` 解析 `brand_type=target` 且未删除的有效品牌；响应中返回实际 `brand_id`。不存在目标品牌时返回 `40400`。
+
+**竞品 API** 使用竞品品牌 ID：
+
+```text
+/projects/{project_id}/competitors/{competitor_brand_id}
+```
+
+**图片 API** 统一按 `brand_id` 归属（目标或竞品）：
+
+- 请求必传 `brand_id`，须属于当前项目内有效品牌（`brand_type ∈ {target, competitor}` 且未删除）。
+- 跨项目、跨租户或无效品牌一律 `40400`。
+- `brand_type=target`：`group_id` 可选。
+- `brand_type=competitor`：`group_id` 固定为空；传非空返回全局 `422`。
+
+### 1.6 当前实现边界
+
+| 领域 | 当前实现 |
+| --- | --- |
+| 异步执行器 | 素材解析 / 向量化 / AI 归纳 / 知识重建执行器未接入；API 仅创建真实业务记录与 `pending` 任务 |
+| OSS 上传 | 前端直传 OSS；素材单对象 `confirm`，图片一次 `confirm-batch` 整批原子 |
+| OSS 删除客户端 | 已实现 `delete-batch`（≤50）；服务层「先 OSS 删除受理后提交、失败回滚」 |
+| 品牌知识正文 | 人工版本与 AI 重构产出正文不写入向量知识库 |
+| 竞品图片 | 与目标品牌共用统一图片接口；图片增删不刷新竞品 `vector_content` / `content_hash` |
+
+---
+
+## 2. 公共数据模型
+
+以下模型在多个接口中复用，字段说明集中于此，各接口章节引用模型名称。
+
+### 2.1 MaterialListItem（素材列表项）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | integer | 素材 ID |
+| `project_id` | integer | 项目 ID |
+| `brand_id` | integer | 目标品牌 ID |
+| `name` | string | 素材名称 |
+| `material_type` | string | `txt` / `markdown` / `pdf` / `doc` / `docx` |
+| `file_size_bytes` | integer | 文件大小（字节），非负 |
+| `status` | string | 见 [附录 B](#附录-b状态与任务枚举) |
+| `error_message` | string/null | 受控错误信息 |
+| `parsed_at` | string/null | 解析完成时间 |
+| `created_at` | string | 创建时间 |
+| `updated_at` | string | 更新时间 |
+
+列表不返回 `parsed_content`、`oss_id`、`content_hash`、`source_url`。
+
+### 2.2 MaterialDetail（素材详情）
+
+在 [MaterialListItem](#21-materiallistitem素材列表项) 基础上增加：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `oss_id` | string/null | OSS 对象 ID |
+| `source_url` | string/null | 原始来源 URL（不代替文件上传） |
+| `parsed_content` | string/null | 当前解析全文（无历史版本） |
+| `content_hash` | string/null | 解析内容哈希 |
+
+### 2.3 MaterialDeletionAccepted（素材删除受理）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `material_id` | integer | 素材 ID |
+| `status` | string | 当前素材状态 |
+| `task_id` | integer/null | 关联 `kb_rebuild` 任务 ID |
+| `accepted` | boolean | 是否受理删除联动 |
+
+### 2.4 KnowledgeSaveResult（知识整体保存结果）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `saved_count` | integer | 本次实际保存（新增版本或清空）的知识项数 |
+| `saved_item_ids` | integer[] | 对应知识项 ID |
+| `task_ids` | integer[] | 本次新增的 `kb_manual` 任务 ID（均为真实 `pending`） |
+| `warnings` | object[] | 容错明细，见下表 |
+
+`warnings[]` 项：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `kb_key` | string | 模板项缺失时为 `kb_key`；模板外块时为块标题 |
+| `reason` | string | `missing_block` / `unknown_block` |
+
+### 2.5 AiSummaryAccepted（AI 归纳受理）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `task_id` | integer | 任务 ID |
+| `status` | string | 任务状态（受理时为 `pending`） |
+| `source_material_ids` | integer[] | 勾选素材 ID（升序） |
+| `accepted` | boolean | 是否受理 |
+
+### 2.6 ImageGroupItem（图片分组）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | integer | 分组 ID |
+| `project_id` | integer | 项目 ID |
+| `name` | string | 分组名，最大 64 |
+| `sort_order` | integer | 排序 |
+| `created_at` | string | 创建时间 |
+| `updated_at` | string | 更新时间 |
+
+### 2.7 ImageListItem / ImageDetail（图片）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | integer | 图片 ID |
+| `project_id` | integer | 项目 ID |
+| `brand_id` | integer | 归属品牌 ID |
+| `group_id` | integer/null | 分组 ID；竞品恒为 `null` |
+| `file_name` | string | 文件名 |
+| `description` | string/null | 描述（创建接口不入参，当前为 `null`） |
+| `oss_id` | string | OSS 对象 ID |
+| `sort_order` | integer | 排序（创建接口不入参，当前为 `0`） |
+| `created_at` | string | 创建时间 |
+| `updated_at` | string | 更新时间 |
+
+API 不生成 OSS 访问 URL。
+
+### 2.8 ImageCreateResult（图片批量创建结果）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `items` | object[] | 全部成功项：`oss_id`、`image_id`、`file_name` |
+
+整批原子：成功时 `data` 仅含 `items`；任一张确认失败则整请求业务错误（如 `50220`），不返回 `failed` 部分成功结构。
+
+### 2.9 ImageDeleteResult（图片批量删除结果）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `deleted` | boolean | 是否删除成功 |
+| `deleted_count` | integer | 删除条数 |
+
+### 2.10 LinkItem / LinkDetail（链接）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | integer | 链接 ID |
+| `project_id` | integer | 项目 ID |
+| `brand_id` | integer | 目标品牌 ID |
+| `name` | string | 名称 |
+| `url` | string | 绝对 URL（入库前规范化） |
+| `created_at` | string | 创建时间 |
+| `updated_at` | string | 更新时间 |
+
+### 2.11 CompetitorItem / CompetitorDetail（竞品）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `brand_id` | integer | `geo_brand.id` |
+| `competitor_kb_id` | integer | `geo_competitor_kb.id` |
+| `brand_name` | string | 竞品名称 |
+| `aliases` | string[] | 别名列表 |
+| `description` | string/null | 描述，最长 500 |
+| `url` | string/null | 官网 URL |
+| `content_hash` | string | 派生内容哈希（64 字符 hex） |
+| `vector_task_status` | string/null | 最新向量任务状态；无任务为 `null` |
+| `created_at` | string | 创建时间 |
+| `updated_at` | string | 更新时间 |
+
+`vector_content` 为服务端派生缓存，不对页面返回。详情不内嵌图片列表。
+
+### 2.12 CompetitorSyncItem / CompetitorSyncResult（同步关注竞品）
+
+**CompetitorSyncResult：**
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `created_count` | integer | 本次新建 `geo_competitor_kb` 条数 |
+| `reactivated_count` | integer | 本次软删复活条数 |
+| `skipped_count` | integer | 已有活动 KB、未改动条数 |
+| `items` | array | 仅本次新建或复活项；按配置 Brand `id` 升序 |
+
+**CompetitorSyncItem（`items[]`）：**
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `brand_id` | integer | `geo_brand.id`，供编辑/删除 |
+| `brand_name` | string | 竞品名称 |
+| `aliases` | string[] | 别名；无则为 `[]` |
+| `description` | string/null | 描述 |
+| `url` | string/null | URL |
+
+### 2.13 KbTaskListItem（任务列表项）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | integer | 任务 ID |
+| `project_id` | integer | 项目 ID |
+| `brand_id` | integer | 品牌 ID |
+| `task_type` | string | 见 [附录 B](#附录-b状态与任务枚举) |
+| `trigger_type` | string | 业务触发类型 |
+| `trigger_id` | integer/null | 触发资源 ID |
+| `status` | string | 任务状态 |
+| `retry_count` | integer | 重试次数 |
+| `error_message` | string/null | 受控错误信息 |
+| `completed_at` | string/null | 完成时间 |
+| `created_at` | string | 创建时间 |
+| `updated_at` | string | 更新时间 |
+
+列表不返回 `source_material_ids`、`input_hash`。
+
+### 2.14 KbTaskDetail（任务详情）
+
+在 [KbTaskListItem](#213-kbtasklistitem任务列表项) 基础上增加：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `source_material_ids` | integer[] | 输入素材 ID 快照 |
+| `input_hash` | string | 输入哈希 |
+
+---
+
+## 3. 资源与路由总览
+
+路径均相对 `/api/geo-generate`。
+
+### 3.1 素材
+
+| Method | Path | 说明 |
+| --- | --- | --- |
+| GET | `/projects/{project_id}/brand-kb/materials` | 素材分页列表 |
+| POST | `/projects/{project_id}/brand-kb/materials` | 创建单份素材并确认 OSS |
+| GET | `/projects/{project_id}/brand-kb/materials/{material_id}` | 素材详情 |
+| POST | `/projects/{project_id}/brand-kb/materials/{material_id}/parse-retry` | 重试解析失败素材 |
+| DELETE | `/projects/{project_id}/brand-kb/materials/{material_id}` | 受理素材删除联动 |
+
+### 3.2 品牌知识
+
+| Method | Path | 说明 |
+| --- | --- | --- |
+| GET | `/projects/{project_id}/brand-kb/knowledge-items` | 查询品牌知识（整份 Markdown） |
+| PUT | `/projects/{project_id}/brand-kb/knowledge-items` | 整体保存品牌知识 |
+| POST | `/projects/{project_id}/brand-kb/ai-summaries` | 创建 AI 归纳任务 |
+
+### 3.3 图片分组与图片
+
+| Method | Path | 说明 |
+| --- | --- | --- |
+| GET | `/projects/{project_id}/image-groups` | 分组列表 |
+| POST | `/projects/{project_id}/image-groups` | 创建分组 |
+| DELETE | `/projects/{project_id}/image-groups/{group_id}` | 删除空分组 |
+| GET | `/projects/{project_id}/brand-kb/images` | 图片分页列表 |
+| POST | `/projects/{project_id}/brand-kb/images` | 批量创建图片，一次 `confirm-batch` 整批原子 |
+| GET | `/projects/{project_id}/brand-kb/images/{image_id}` | 图片详情 |
+| POST | `/projects/{project_id}/brand-kb/images/delete` | 批量软删除图片 |
+
+### 3.4 链接
+
+| Method | Path | 说明 |
+| --- | --- | --- |
+| GET | `/projects/{project_id}/brand-kb/links` | 链接分页列表 |
+| POST | `/projects/{project_id}/brand-kb/links` | 创建链接 |
+| DELETE | `/projects/{project_id}/brand-kb/links/{link_id}` | 删除链接 |
+
+### 3.5 竞品
+
+| Method | Path | 说明 |
+| --- | --- | --- |
+| GET | `/projects/{project_id}/competitors` | 竞品分页和搜索 |
+| POST | `/projects/{project_id}/competitors` | 创建或重新启用竞品信息 |
+| POST | `/projects/{project_id}/competitors/sync` | 同步关注竞品（从监测配置写入 KB；须注册在动态路径之前） |
+| GET | `/projects/{project_id}/competitors/{competitor_brand_id}` | 竞品详情 |
+| PUT | `/projects/{project_id}/competitors/{competitor_brand_id}` | 编辑竞品 |
+| DELETE | `/projects/{project_id}/competitors/{competitor_brand_id}` | 删除竞品知识信息 |
+
+### 3.6 任务
+
+| Method | Path | 说明 |
+| --- | --- | --- |
+| GET | `/projects/{project_id}/kb-tasks` | 任务分页列表 |
+| GET | `/projects/{project_id}/kb-tasks/{task_id}` | 任务详情 |
+
+第一版不提供手工「重试任务」接口。
+
+---
+
+## 4. 素材
+
+### 4.1 分页查询素材
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 素材分页列表 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/materials` |
+
+**Path 入参：**
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `project_id` | integer | 是 | 监测项目 ID，≥ 1 |
+
+**Query 入参：**
+
+| 参数 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `keyword` | string | 否 | — | 按素材名称模糊搜索 |
+| `status` | string | 否 | — | 素材物理状态枚举 |
+| `page` | integer | 否 | `1` | 页码 |
+| `page_size` | integer | 否 | `10` | 每页条数，1–100 |
+
+**出参：** 分页结构，`items` 为 [MaterialListItem](#21-materiallistitem素材列表项) 数组
+
+**调用示例：**
+
+```bash
+curl -G "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials" \
+  --data-urlencode "page=1" \
+  --data-urlencode "page_size=10" \
+  --data-urlencode "status=ready"
+```
+
+---
+
+### 4.2 创建素材
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 创建素材并确认 OSS |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/materials` |
+
+前端先直传 OSS 取得 `oss_id`，再调用本接口。后端创建 `status=pending` 记录并 flush 后调用 OSS confirm；confirm 失败回滚（`50220`）。
+
+**Body 入参：**
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `name` | string | 是 | — | 去除首尾空白后长度 1–255 |
+| `material_type` | string | 是 | — | `txt` / `markdown` / `pdf` / `doc` / `docx` |
+| `file_size_bytes` | integer | 是 | — | 非负；第一版不做后端大小上限 |
+| `oss_id` | string | 是 | — | 去除首尾空白后长度 1–128 |
+| `source_url` | string/null | 否 | `null` | 绝对 http(s) URL，仅保存来源 |
+
+**出参 `data`：** [MaterialDetail](#22-materialdetail素材详情)
+
+本接口不自动创建 AI 知识重构任务；解析成功后由解析执行器创建 `material_parsed` 向量化任务。
+
+**调用示例：**
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "杭州宋城品牌介绍.pdf",
+    "material_type": "pdf",
+    "file_size_bytes": 5242880,
+    "oss_id": "OSS-OBJECT-ID",
+    "source_url": null
+  }'
+```
+
+---
+
+### 4.3 获取素材详情
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 素材详情 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/materials/{material_id}` |
+
+**出参 `data`：** [MaterialDetail](#22-materialdetail素材详情)
+
+**调用示例：**
+
+```bash
+curl "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials/101"
+```
+
+---
+
+### 4.4 解析重试
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 重试解析失败素材 |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/materials/{material_id}/parse-retry` |
+
+仅允许 `parse_failed → parsing`。清空 `error_message`；不创建 `geo_brand_kb_task`。非 `parse_failed` 返回 `40941`。
+
+**出参 `data`：** [MaterialDetail](#22-materialdetail素材详情)
+
+**调用示例：**
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials/101/parse-retry"
+```
+
+---
+
+### 4.5 受理素材删除
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 受理素材删除 |
+| **请求方式** | `DELETE` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/materials/{material_id}` |
+
+首次受理（`ready`）：
+
+1. OSS 删除该素材 `oss_id`；失败回滚并返回 `50221`。
+2. 素材置为 `deleting`。
+3. 以同品牌其余 `ready` 素材生成 `source_material_ids` / `input_hash`。
+4. 创建 `trigger_type=material_deleted` → `task_type=kb_rebuild`、`status=pending` 任务。
+
+**幂等：**
+
+| 当前状态 | 行为 |
+| --- | --- |
+| `deleting` | 返回当前删除任务；不重复调 OSS 删除 |
+| `deleted` | `accepted=false`，`status=deleted` |
+| `deletion_failed` | 只重建删除任务，不重复调 OSS 删除 |
+| 其他 | `40941` |
+
+执行器未实现时，素材保持 `deleting`、任务保持 `pending`。
+
+**出参 `data`：** [MaterialDeletionAccepted](#23-materialdeletionaccepted素材删除受理)
+
+**调用示例：**
+
+```bash
+curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials/101"
+```
+
+---
+
+## 5. 品牌知识
+
+品牌知识采用**整份 Markdown 读写**：GET 返回模板结构渲染的 md，PUT 提交整份 md，后端按模板标题解析回各知识项后逐项保存。
+
+固定模板定义在生成域代码（当前 13 个叶子项，分组如「基本信息」「品牌定位」「产品」「服务」「企业实力」）。首次 GET 幂等补齐缺失项（`status=empty`、`update_mode=auto`、`current_revision_id=null`），不覆盖已有项。
+
+### 5.1 查询品牌知识（整份 Markdown）
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 查询品牌知识（整份 Markdown） |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/knowledge-items` |
+
+首次访问触发模板初始化。响应 `data` **直接为 Markdown 字符串**（仍由统一 `code`/`message` 包裹）：
+
+- `# {group_title}` 分组标题
+- `## {title}` 知识项标题，空行后为当前生效正文
+- 空知识项只渲染标题占位、正文为空，可直接回传编辑
+
+**调用示例：**
+
+```bash
+curl "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/knowledge-items"
+```
+
+**成功响应示例：**
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": "# 基本信息\n\n## 品牌介绍\n\n\n## 成立时间\n\n..."
+}
+```
+
+---
+
+### 5.2 整体保存品牌知识
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 整体保存品牌知识（整份 Markdown） |
+| **请求方式** | `PUT` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/knowledge-items` |
+
+**Body 入参：**
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `content` | string | 是 | 整份品牌知识 Markdown；去除首尾空白后不得为空（否则 `42210`） |
+
+**解析与保存规则：**
+
+| 情况 | 行为 |
+| --- | --- |
+| 缺块（md 未含某模板项） | 保留原内容；`warnings` 记 `missing_block` |
+| 多余块（标题不匹配模板） | 忽略；`warnings` 记 `unknown_block` |
+| 空正文 | 清空该项：`status=empty`、`update_mode=auto`、`current_revision_id=null` |
+| 内容未变化 | 跳过（幂等） |
+| 内容变化 | 创建 `kb_manual` 任务与 `origin_type=manual` 版本，切换当前指针，`update_mode=manual_locked` |
+
+并发不做逐项乐观锁；靠内容哈希幂等 + 后写覆盖。`warnings` 前端必须展示。
+
+**出参 `data`：** [KnowledgeSaveResult](#24-knowledgesaveresult知识整体保存结果)
+
+**调用示例：**
+
+```bash
+curl -X PUT "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/knowledge-items" \
+  -H "Content-Type: application/json" \
+  -d '{"content":"# 基本信息\n\n## 品牌介绍\n\n人工维护后的品牌介绍\n\n## 成立时间\n\n\n## 总部所在地\n\n\n## 官方网站\n\n# 品牌定位\n\n## 品牌口号\n\n\n## 目标受众\n\n\n## 差异化优势\n\n# 产品\n\n## 核心产品\n\n\n## 产品卖点\n\n# 服务\n\n## 服务范围\n\n\n## 服务承诺\n\n# 企业实力\n\n## 荣誉资质\n\n\n## 发展历程\n"}'
+```
+
+---
+
+### 5.3 创建 AI 归纳任务
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 使用勾选素材创建 AI 归纳任务 |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/ai-summaries` |
+
+**Body 入参：**
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `material_ids` | integer[] | 是 | 至少一个；去重后数量须与请求一致，重复返回 `42211` |
+
+规则：
+
+- 所有素材属于当前项目目标品牌，`status=ready` 且未软删除。
+- 不自动加入未勾选的 `ready` 素材。
+- 创建 `trigger_type=ai_summarize` → `task_type=kb_rebuild`、`status=pending`。
+- 相同品牌 + 触发类型 + `input_hash` 已存在非终态任务时，返回现有任务，不重复创建。
+
+本期不创建候选知识版本、不修改当前知识、不调用 AI/向量。
+
+**出参 `data`：** [AiSummaryAccepted](#25-aisummaryacceptedai-归纳受理)
+
+**调用示例：**
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/ai-summaries" \
+  -H "Content-Type: application/json" \
+  -d '{"material_ids":[101,102]}'
+```
+
+---
+
+## 6. 图片分组
+
+分组不支持修改：创建后只能删除；删除前存在未删除图片时拒绝（`40942`）。页面「全部」不创建数据库记录。
+
+### 6.1 图片分组列表
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 图片分组列表 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/image-groups` |
+
+**出参 `data`：** [ImageGroupItem](#26-imagegroupitem图片分组) 数组（非分页）
+
+**调用示例：**
+
+```bash
+curl "http://127.0.0.1:8000/api/geo-generate/projects/13/image-groups"
+```
+
+---
+
+### 6.2 创建图片分组
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 创建图片分组 |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/image-groups` |
+
+**Body 入参：**
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `name` | string | 是 | — | 去除首尾空白后长度 1–64；同项目未删除名称唯一（冲突 `40070`） |
+| `sort_order` | integer | 否 | `0` | 排序 |
+
+**出参 `data`：** [ImageGroupItem](#26-imagegroupitem图片分组)
+
+**调用示例：**
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/image-groups" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"景区","sort_order":10}'
+```
+
+---
+
+### 6.3 删除空图片分组
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 删除空图片分组 |
+| **请求方式** | `DELETE` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/image-groups/{group_id}` |
+
+分组下仍有未删除图片时返回 `40942`。
+
+**出参 `data`：**
+
+```json
+{"deleted": true, "group_id": 1}
+```
+
+**调用示例：**
+
+```bash
+curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/image-groups/1"
+```
+
+---
+
+## 7. 图片
+
+目标品牌与竞品图片共用本接口，按 `brand_id` 归属。图片不支持修改；变更通过删除后重新创建。目标品牌与竞品图片均**不创建向量任务**。
+
+### 7.1 分页查询图片
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 图片分页列表 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/images` |
+
+**Query 入参：**
+
+| 参数 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `brand_id` | integer | 是 | — | 项目内有效目标/竞品品牌 ID |
+| `group_id` | integer | 否 | — | 省略表示全部分组；对竞品过滤恒空结果 |
+| `page` | integer | 否 | `1` | 页码 |
+| `page_size` | integer | 否 | `10` | 每页条数，1–100 |
+
+**出参：** 分页结构，`items` 为 [ImageListItem](#27-imagelistitem--imagedetail图片) 数组
+
+**调用示例：**
+
+```bash
+# 目标品牌
+curl -G "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/images" \
+  --data-urlencode "brand_id=42" \
+  --data-urlencode "page=1" \
+  --data-urlencode "page_size=12"
+
+# 竞品
+curl -G "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/images" \
+  --data-urlencode "brand_id=43" \
+  --data-urlencode "page=1" \
+  --data-urlencode "page_size=10"
+```
+
+---
+
+### 7.2 批量创建图片
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 批量创建图片，一次 `confirm-batch` 整批原子 |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/images` |
+
+请求级校验 `brand_id` / `group_id` / `fileList` 后，同一事务创建全部图片行并 flush，再一次 OSS `confirm-batch`；成功则一次 commit，失败整批回滚（`50220`）。无效分组整请求 `40400`。成功响应仅含 `items`，无 `failed`。
+
+**Body 入参：**
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `brand_id` | integer | 是 | — | 项目内有效目标/竞品品牌 |
+| `group_id` | integer/null | 否 | `null` | 仅目标品牌可用；竞品传非空 → `422` |
+| `fileList` | object[] | 是 | — | 长度 1–50；项内 `oss_id` 不得重复 |
+
+`fileList[]` 项：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `oss_id` | string | 是 | 长度 1–128；同项目内不得与已有图片重复 |
+| `file_name` | string | 是 | 长度 1–255；扩展名限 `.jpg` / `.jpeg` / `.png` / `.webp`（不区分大小写） |
+
+`description` / `sort_order` 不入参。
+
+**出参 `data`：** [ImageCreateResult](#28-imagecreateresult图片批量创建结果)
+
+**调用示例：**
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/images" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "brand_id": 42,
+    "group_id": null,
+    "fileList": [
+      {"oss_id": "OSS-IMAGE-1", "file_name": "宋城景区入口.webp"},
+      {"oss_id": "OSS-IMAGE-2", "file_name": "宋城夜景.webp"}
+    ]
+  }'
+```
+
+---
+
+### 7.3 获取图片详情
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 图片详情 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/images/{image_id}` |
+
+**Query 入参：**
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `brand_id` | integer | 是 | 图片必须属于该品牌与项目，否则 `40400` |
+
+**出参 `data`：** [ImageDetail](#27-imagelistitem--imagedetail图片)
+
+**调用示例：**
+
+```bash
+curl "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/images/601?brand_id=42"
+```
+
+---
+
+### 7.4 批量删除图片
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 批量软删除图片 |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/images/delete` |
+
+唯一删除接口（单张删除传单元素 `image_ids`）。全有或全无：任一 ID 不存在或越权则整批失败。一次 OSS `delete-batch`（`oss_ids` ≤50）；失败回滚 `50221`。无关联 `oss_id` 时跳过 OSS 调用。
+
+**Body 入参：**
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `brand_id` | integer | 是 | 项目内有效目标/竞品品牌 |
+| `image_ids` | integer[] | 是 | 长度 1–50，不得重复；禁止额外字段 |
+
+**出参 `data`：** [ImageDeleteResult](#29-imagedeleteresult图片批量删除结果)
+
+**调用示例：**
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/images/delete" \
+  -H "Content-Type: application/json" \
+  -d '{"brand_id":42,"image_ids":[601,602]}'
+```
+
+---
+
+## 8. 链接
+
+不抓取、不解析、不向量化。第一版允许同一目标品牌保存重复 URL。
+
+### 8.1 分页查询链接
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 链接分页列表 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/links` |
+
+**Query 入参：**
+
+| 参数 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `page` | integer | 否 | `1` | 页码 |
+| `page_size` | integer | 否 | `10` | 每页条数，1–100 |
+
+列表不提供搜索。
+
+**出参：** 分页结构，`items` 为 [LinkItem](#210-linkitem--linkdetail链接) 数组
+
+**调用示例：**
+
+```bash
+curl -G "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/links" \
+  --data-urlencode "page=1" \
+  --data-urlencode "page_size=10"
+```
+
+---
+
+### 8.2 创建链接
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 创建链接 |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/links` |
+
+**Body 入参：**
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `name` | string | 是 | 去除首尾空白后长度 1–255 |
+| `url` | string | 是 | 绝对 `http`/`https` URL；非法格式走全局 `422` |
+
+**出参 `data`：** [LinkDetail](#210-linkitem--linkdetail链接)
+
+**调用示例：**
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/links" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"杭州宋城官方网站","url":"https://example.com"}'
+```
+
+---
+
+### 8.3 删除链接
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 删除链接 |
+| **请求方式** | `DELETE` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/links/{link_id}` |
+
+软删除。链接不属于当前项目目标品牌时返回 `40400`。
+
+**出参 `data`：**
+
+```json
+{"link_id": 123, "deleted": true}
+```
+
+**调用示例：**
+
+```bash
+curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/links/123"
+```
+
+---
+
+## 9. 竞品
+
+路径使用 `geo_brand.id`（`competitor_brand_id`）；响应同时返回 `brand_id` 与 `competitor_kb_id`。竞品名称在 `geo_brand`；别名、描述、URL 在 `geo_competitor_kb`。
+
+竞品图片不走独立路由，统一使用 [第 7 章 图片](#7-图片)（`brand_id` 传竞品品牌 ID，`group_id` 恒空）。
+
+### 9.1 分页查询竞品
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 竞品分页列表 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/competitors` |
+
+**Query 入参：**
+
+| 参数 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `keyword` | string | 否 | — | 按竞品名称或 URL 模糊搜索 |
+| `page` | integer | 否 | `1` | 页码 |
+| `page_size` | integer | 否 | `10` | 每页条数，1–100 |
+
+**出参：** 分页结构，`items` 为 [CompetitorItem](#211-competitoritem--competitordetail竞品) 数组  
+`vector_task_status` 一次批量回填，避免 N+1。
+
+**调用示例：**
+
+```bash
+curl -G "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors" \
+  --data-urlencode "page=1" \
+  --data-urlencode "page_size=10" \
+  --data-urlencode "keyword=乌镇"
+```
+
+---
+
+### 9.2 创建或重新启用竞品
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 创建或重新启用竞品信息 |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/competitors` |
+
+**Body 入参：**
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `brand_name` | string | 是 | — | 去除首尾空白后长度 1–255 |
+| `aliases` | string[] | 否 | `[]` | 去空白、去重；项内不得含逗号（否则 `42212`） |
+| `description` | string/null | 否 | `null` | 最长 500 |
+| `url` | string | 是 | — | 绝对 `http`/`https` URL |
+
+处理要点：
+
+1. 活动竞品品牌且已有活动竞品信息 → 名称重复 `40012`。
+2. 活动竞品品牌但竞品信息已软删 → 复用并恢复。
+3. 同名品牌已整体软删 → 复用原品牌 ID / 竞品信息 ID。
+4. 否则新建 `brand_type=competitor` 品牌与竞品信息。
+5. 确定性生成 `vector_content` / `content_hash`（不含图片）。
+6. 创建 `competitor_created` → `competitor_vectorize`、`pending` 任务。
+
+创建接口不接收图片；创建成功后前端用统一图片 API 上传。
+
+**出参 `data`：** [CompetitorDetail](#211-competitoritem--competitordetail竞品)
+
+**调用示例：**
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "brand_name": "乌镇景区",
+    "aliases": ["乌镇", "Wuzhen"],
+    "description": "竞品描述",
+    "url": "https://example.com"
+  }'
+```
+
+---
+
+### 9.3 获取竞品详情
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 竞品详情 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/competitors/{competitor_brand_id}` |
+
+无活动 `geo_competitor_kb` 时返回 `40400`（即使监测侧 `geo_brand` 仍存在）。详情不含图片列表。
+
+**出参 `data`：** [CompetitorDetail](#211-competitoritem--competitordetail竞品)
+
+**调用示例：**
+
+```bash
+curl "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors/701"
+```
+
+---
+
+### 9.4 编辑竞品
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 编辑竞品 |
+| **请求方式** | `PUT` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/competitors/{competitor_brand_id}` |
+
+**Body 入参：** 与 [9.2 创建](#92-创建或重新启用竞品) 相同（`url` 必填）。
+
+内容哈希变化时创建 `competitor_updated` 任务；无变化不重复创建任务。写响应与列表/详情一致，回填最新 `vector_task_status`。
+
+**出参 `data`：** [CompetitorDetail](#211-competitoritem--competitordetail竞品)
+
+**调用示例：**
+
+```bash
+curl -X PUT "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors/701" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "brand_name": "乌镇景区",
+    "aliases": ["乌镇"],
+    "description": "更新后的描述",
+    "url": "https://example.com"
+  }'
+```
+
+---
+
+### 9.5 删除竞品知识信息
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 删除竞品知识信息 |
+| **请求方式** | `DELETE` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/competitors/{competitor_brand_id}` |
+
+处理：
+
+1. 收集该竞品全部活动图片 `oss_id` 后一次 OSS `delete-batch`（无 `oss_id` 则跳过）；若数量 **>50**，调用 OSS 前返回 `422`。OSS 失败回滚 `50221`。
+2. 软删除 `geo_competitor_kb` 及该竞品下全部图片。
+3. **保留**监测侧 `geo_brand`，不影响监测关注关系。
+4. 创建 `competitor_deleted` → `competitor_vectorize`、`pending` 任务。
+
+响应只表示删除已受理，不表示向量清理完成。
+
+**出参 `data`：**
+
+```json
+{"brand_id": 701, "competitor_kb_id": 801, "deleted": true}
+```
+
+**调用示例：**
+
+```bash
+curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors/701"
+```
+
+---
+
+### 9.6 同步关注竞品
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 同步关注竞品 |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/competitors/sync` |
+
+无请求体（不解析 body）。
+
+**出参 `data`：** [CompetitorSyncResult](#212-competitorsyncitem--competitorsyncresult同步关注竞品)
+
+```json
+{
+  "created_count": 1,
+  "reactivated_count": 0,
+  "skipped_count": 3,
+  "items": [
+    {
+      "brand_id": 701,
+      "brand_name": "乌镇景区",
+      "aliases": [],
+      "description": null,
+      "url": null
+    }
+  ]
+}
+```
+
+处理要点：
+
+1. 读取项目下活动竞品 Brand（`brand_type=competitor`、`status=active`、未删除），枚举全部匹配行。
+2. **已有活动 KB** → `skipped_count += 1`，不改库。
+3. **无 KB 行** → 新建；尽量回填监测别名 / `description` / `official_domain`（URL 须带 `http://` 或 `https://` scheme，否则 `url=null`）；`created_count += 1`。
+4. **软删 KB** → 复活并复用原 `competitor_kb_id`；**清空** `aliases` / `description` / `url`；`reactivated_count += 1`。
+5. **不创建** `geo_brand_kb_task`；GET 竞品列表为空时不自动回填。
+6. 配置无竞品 → 三计数为 `0`、`items=[]`，仍 `code=0`。
+7. 跨租户或项目不可见 → `40400`。
+
+规格详情：[`2026-08-05-同步关注竞品/SPEC.md`](2026-08-05-同步关注竞品/SPEC.md)
+
+**调用示例：**
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors/sync"
+```
+
+---
+
+## 10. 统一处理任务
+
+### 10.1 分页查询任务
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 查询统一处理任务列表 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/kb-tasks` |
+
+**Query 入参：**
+
+| 参数 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `brand_id` | integer | 否 | — | 按品牌过滤 |
+| `task_type` | string | 否 | — | `material_vectorize` / `kb_rebuild` / `kb_manual` / `competitor_vectorize` |
+| `status` | string | 否 | — | `pending` / `rebuilding` / `vectorizing` / `success` / `failed` |
+| `page` | integer | 否 | `1` | 页码 |
+| `page_size` | integer | 否 | `10` | 每页条数，1–100 |
+
+**出参：** 分页结构，`items` 为 [KbTaskListItem](#213-kbtasklistitem任务列表项) 数组
+
+**调用示例：**
+
+```bash
+curl -G "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks" \
+  --data-urlencode "page=1" \
+  --data-urlencode "page_size=10" \
+  --data-urlencode "task_type=kb_rebuild" \
+  --data-urlencode "status=pending"
+```
+
+---
+
+### 10.2 获取任务详情
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 查询统一处理任务详情 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/kb-tasks/{task_id}` |
+
+**出参 `data`：** [KbTaskDetail](#214-kbtaskdetail任务详情)
+
+失败任务的 `error_message` 为受控信息，不得包含密钥、完整提示词、素材全文或向量服务原始响应。
+
+**调用示例：**
+
+```bash
+curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
+```
+
+---
+
+## 附录 A：错误码
+
+本模块错误码与监测侧共用全局 `code` 空间，**禁止复用**已占用的 `40930`、`42200`。生成域号段：`40070`、`40940+`、`42210+`、`50220+` / `50020+`。
+
+| code | HTTP | 场景 |
+| --- | --- | --- |
+| `401` | 401 | token 缺失或无效（全局鉴权） |
+| `40101` | 401 | 鉴权开启但租户上下文无效 |
+| `40400` | 200 | 项目/品牌/业务资源不存在；跨租户同等；归属不匹配 |
+| `40012` | 200 | 项目内品牌名称重复（复用监测侧既有码） |
+| `40070` | 200 | 同项目图片分组名称重复 |
+| `40941` | 409 | 素材状态不允许该操作（如非 `ready` 不可删、非 `parse_failed` 不可重试） |
+| `40942` | 409 | 图片分组仍有图片占用，禁止删除 |
+| `422` | 200 | Pydantic/结构校验失败；含非法 URL、枚举、长度、竞品图片指定分组等 |
+| `42210` | 200 | 知识内容不能为空 |
+| `42211` | 200 | 素材 ID 列表存在重复 |
+| `42212` | 200 | 竞品别名格式错误（含逗号等） |
+| `42213` | 200 | 服务层不支持的素材/文件类型（Schema 兜底；优先走全局 `422`） |
+| `50220` | 502 | OSS 业务确认失败，数据库已回滚 |
+| `50020` | 500 | OSS 已确认但数据库提交失败，需运维对账 |
+| `50221` | 502 | OSS 对象删除失败，数据库已回滚 |
+| `50021` | 500 | OSS 对象已删除但数据库提交失败，需运维对账 |
+
+非终态任务去重（相同 `project_id` + `brand_id` + `task_type` + `trigger_type` + `input_hash` + 非终态）时**返回已有任务**，不抛冲突码。
+
+---
+
+## 附录 B：状态与任务枚举
+
+### B.1 素材状态 `MaterialStatus`
+
+| 值 | 说明 |
+| --- | --- |
+| `pending` | 已创建，待解析 |
+| `parsing` | 解析中 |
+| `ready` | 解析成功（页面「待使用」映射此状态） |
+| `parse_failed` | 解析最终失败 |
+| `deleting` | 删除已受理，待执行器完成重建 |
+| `deleted` | 已删除 |
+| `deletion_failed` | 删除联动失败 |
+
+### B.2 任务类型 `task_type`
+
+| 值 | 由 `trigger_type` 推导 |
+| --- | --- |
+| `material_vectorize` | `material_parsed` |
+| `kb_rebuild` | `ai_summarize`、`material_deleted` |
+| `kb_manual` | `manual_edited` |
+| `competitor_vectorize` | `competitor_created`、`competitor_updated`、`competitor_deleted` |
+
+调用方不得传入 `task_type`；服务只接收业务 `trigger_type` 并调用 `resolve_task_type`。
+
+### B.3 任务状态 `KbTaskStatus`
+
+| 值 | 说明 |
+| --- | --- |
+| `pending` | 已创建，待执行器领取 |
+| `rebuilding` | 知识重建中 |
+| `vectorizing` | 向量化中 |
+| `success` | 成功（终态） |
+| `failed` | 失败（终态） |
+
+非终态：`pending` / `rebuilding` / `vectorizing`。
+
+---
+
+## 附录 C：OSS 与异步边界
+
+### C.1 前端直传 + 后端确认
+
+```text
+1. 前端上传文件/图片到 OSS，取得 oss_id
+2. 前端调用本模块创建接口
+3. 后端校验 → 创建记录并 flush → OSS 确认
+4. 确认成功：commit；失败：rollback（50220）
+```
+
+- 素材：单次一个 `oss_id`，单对象 `confirm`。
+- 图片：`fileList`（1–50）同一事务 flush 后一次 `confirm-batch`，整批原子；无 `failed` 部分成功。
+
+### C.2 删除编排
+
+删除素材或图片必须先 OSS `delete-batch` 受理成功，再提交数据库软删除/状态变更；OSS 删除失败回滚（`50221`）。图片批量删除 `image_ids` ≤50；竞品删除关联活动图片 >50 时返回 `422`。前端不得把数据库软删除解释为 OSS 对象已物理删除。
+
+### C.3 API 与执行器
+
+| API 负责 | 执行器负责（未接入时任务保持 pending） |
+| --- | --- |
+| 校验、快照与哈希、事务内创建真实 `pending` 任务、任务查询 | 素材向量化、AI 归纳/删除重建、竞品向量化、候选知识发布、向量同步 |
+
+API 成功只表示数据库操作与本接口承诺的外部确认成功；异步是否完成以任务状态为准。不得把 `pending` 解释为处理完成。
