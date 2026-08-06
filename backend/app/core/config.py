@@ -372,6 +372,14 @@ class Settings(BaseSettings):
     OSS_TOKEN_SAFETY_WINDOW_SECONDS: int = Field(default=60, ge=0)
     OSS_UPLOAD_PURPOSE_CODE: str = "geo-document"
 
+    # 生成域 LLM（素材解析后的 AI 归纳等；独立于监测域 AGENT_LLM_*）
+    GEO_GENERATE_LLM_BASE_URL: str = ""
+    GEO_GENERATE_LLM_API_KEY: str = ""
+    GEO_GENERATE_LLM_MODEL: str = ""
+    GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=120, gt=0)
+    GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS: int = Field(default=300, gt=0)
+    GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=300, gt=0)
+
     # 业务 API 鉴权（O7）
     API_AUTH_ENABLED: bool = False
     API_AUTH_DEFAULT_TENANT_ID: int = 1
@@ -537,6 +545,9 @@ class Settings(BaseSettings):
         "COLLECTION_MAX_CONCURRENCY",
         "AGENT_LLM_TIMEOUT_SECONDS",
         "AGENT_LLM_MAX_ATTEMPTS",
+        "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
+        "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
+        "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "AI_GENERATION_MAX_ATTEMPTS",
@@ -645,6 +656,15 @@ class Settings(BaseSettings):
                 "MOLIZHISHU_API_TOKEN is required when MOLIZHISHU_ENABLED=true"
             )
 
+        if (
+            self.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS
+            <= self.GEO_GENERATE_LLM_TIMEOUT_SECONDS
+        ):
+            raise ValueError(
+                "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS must be greater than "
+                "GEO_GENERATE_LLM_TIMEOUT_SECONDS"
+            )
+
         if self.ANALYTICS_CACHE_ENABLED:
             host = (self.ANALYTICS_CACHE_REDIS_HOST or "").strip()
             if not host:
@@ -663,6 +683,18 @@ class Settings(BaseSettings):
                 raise ValueError("AGENT_LLM_API_KEY is required when APP_ENV=prod")
             if not self.AGENT_LLM_MODEL.strip():
                 raise ValueError("AGENT_LLM_MODEL is required when APP_ENV=prod")
+            if not self.GEO_GENERATE_LLM_BASE_URL.strip():
+                raise ValueError(
+                    "GEO_GENERATE_LLM_BASE_URL is required when APP_ENV=prod"
+                )
+            if not self.GEO_GENERATE_LLM_API_KEY.strip():
+                raise ValueError(
+                    "GEO_GENERATE_LLM_API_KEY is required when APP_ENV=prod"
+                )
+            if not self.GEO_GENERATE_LLM_MODEL.strip():
+                raise ValueError(
+                    "GEO_GENERATE_LLM_MODEL is required when APP_ENV=prod"
+                )
             if self.MOLIZHISHU_ENABLED:
                 for env_name in _PRODUCTION_MOLIZHISHU_EXPLICIT_ENV_VARS:
                     _require_explicit_env_var(env_name)
@@ -838,6 +870,28 @@ class Settings(BaseSettings):
                         and self.OSS_PASSWORD.get_secret_value().strip()
                         and self.OSS_RSA_PUBLIC_KEY.strip()
                     ),
+                },
+            },
+            "geo_generate": {
+                "oss": {
+                    "has_credentials": bool(
+                        self.OSS_CLIENT_ID.strip()
+                        and self.OSS_USERNAME.strip()
+                        and self.OSS_PASSWORD.get_secret_value().strip()
+                        and self.OSS_RSA_PUBLIC_KEY.strip()
+                    ),
+                },
+                "llm": {
+                    "base_url": self.GEO_GENERATE_LLM_BASE_URL or None,
+                    "model": self.GEO_GENERATE_LLM_MODEL or None,
+                    "timeout_seconds": self.GEO_GENERATE_LLM_TIMEOUT_SECONDS,
+                    "material_parse_stale_seconds": (
+                        self.GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS
+                    ),
+                    "ai_summary_stale_seconds": (
+                        self.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS
+                    ),
+                    "has_api_key": bool(self.GEO_GENERATE_LLM_API_KEY.strip()),
                 },
             },
             "api_auth": {

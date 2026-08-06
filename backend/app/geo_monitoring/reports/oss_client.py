@@ -1,10 +1,12 @@
-"""OSS 业务客户端：登录 / 上传 / 业务确认。
+"""OSS 业务客户端：登录 / 上传 / 业务确认 / 批量确认 / 批量删除。
 
 外部契约来源 ``oss联调接口.postman_collection.json``：
 
 - ``POST /auth/login``：请求头 ``clientid``、``encrypt-key``，请求体为加密登录体（裸文本）。
 - ``POST /resource/oss/v2/business/upload?purposeCode=geo-document``：multipart，``Authorization: Bearer``。
 - ``POST /resource/oss/v2/business/confirm``：JSON，``Authorization: Bearer``。
+- ``POST /resource/oss/v2/business/confirm-batch``：JSON，``Authorization: Bearer``。
+- ``POST /resource/oss/v2/business/delete-batch``：JSON，``Authorization: Bearer``。
 
 规则：
 
@@ -33,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_RETRIES = 3
 _BACKOFF_BASE = 0.5
+_MAX_BATCH = 50
 _RETRYABLE_NETWORK = (
     httpx.TimeoutException,
     httpx.NetworkError,
@@ -118,6 +121,56 @@ class OSSClient:
             with_auth=True,
             step="confirm",
         )
+
+    def confirm_batch(self, *, bindings: list[tuple[str, str]]) -> None:
+        """批量业务确认：bindings 每项为 (biz_id, oss_id)。"""
+        if not bindings or len(bindings) > _MAX_BATCH:
+            raise OSSUnrecoverableError(
+                "confirm_batch bindings size out of range 1..50"
+            )
+        payload = {
+            "purposeCode": self._purpose_code,
+            "bizService": "geoService",
+            "bizType": "geo-document",
+            "fieldCode": "oss_id",
+            "bindings": [
+                {"bizId": str(biz_id), "ossId": str(oss_id)}
+                for biz_id, oss_id in bindings
+            ],
+        }
+        self._do_request(
+            "POST",
+            "/resource/oss/v2/business/confirm-batch",
+            json_body=payload,
+            with_auth=True,
+            step="confirm_batch",
+        )
+
+    def delete_batch(self, *, oss_ids: list[str]) -> None:
+        """批量删除 ossId。"""
+        if not oss_ids or len(oss_ids) > _MAX_BATCH:
+            raise OSSUnrecoverableError(
+                "delete_batch oss_ids size out of range 1..50"
+            )
+        payload = {
+            "purposeCode": self._purpose_code,
+            "ossIds": [str(x) for x in oss_ids],
+        }
+        self._do_request(
+            "POST",
+            "/resource/oss/v2/business/delete-batch",
+            json_body=payload,
+            with_auth=True,
+            step="delete_batch",
+        )
+
+    def delete(self, *, oss_id: str) -> None:
+        """删除单个 ossId。"""
+        self.delete_batch(oss_ids=[str(oss_id)])
+
+    def delete_many(self, *, oss_ids: list[str]) -> None:
+        """删除多个 ossId。"""
+        self.delete_batch(oss_ids=[str(x) for x in oss_ids])
 
     # ---- token 缓存 -----------------------------------------------------
     def _ensure_token(self, *, force: bool = False) -> str:

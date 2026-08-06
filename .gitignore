@@ -38,6 +38,7 @@ Thumbs.db
 .idea/
 .vscode/
 .cursor/
+.zcode/
 
 .claude/settings.local.json
 .worktrees/
