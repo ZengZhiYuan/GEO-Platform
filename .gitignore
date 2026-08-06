@@ -8,6 +8,7 @@ __pycache__/
 .pytest-tmp*/
 .mypy_cache/
 .ruff_cache/
+docs/other_docs
 
 # ---- Node / Frontend ----
 node_modules/
