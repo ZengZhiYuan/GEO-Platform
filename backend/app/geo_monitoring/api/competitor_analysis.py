@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Path, Query
 from pydantic import Field
@@ -93,11 +93,15 @@ def get_global_rank_competitiveness(
     ),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
+    scope: Literal["all", "followed"] = Query(
+        "all",
+        description="品牌筛选范围：all 返回全部提及品牌（默认）；followed 仅返回目标品牌与竞品",
+    ),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
     db: Session = Depends(get_db),
 ) -> dict:
-    project, scope, _data_scope = resolve_reader_scope(
+    project, scope_obj, _data_scope = resolve_reader_scope(
         db,
         project_id=project_id,
         run_id=run_id,
@@ -109,7 +113,7 @@ def get_global_rank_competitiveness(
     # 全品牌排名按问题维度统计：命中 Run 后必须指定 prompt_ids（至少一个），
     # 否则视为参数缺失；无 Run 时维持返回空榜的容错，不报错。
     # 校验须在缓存查询之前，避免空 prompt_ids 命中 canonical 全量缓存而绕过报错。
-    if scope.eligible.anchor_run_id is not None and not prompt_ids:
+    if scope_obj.eligible.anchor_run_id is not None and not prompt_ids:
         raise BusinessException(code=422, message="prompt_ids 为必填参数")
     # 排序 + 去重：使 prompt 顺序/重复不改变缓存参数哈希。
     normalized_prompt_ids = (
@@ -125,22 +129,25 @@ def get_global_rank_competitiveness(
             "platform_codes": sorted(set(platform_codes or [])),
             "prompt_ids": normalized_prompt_ids or [],
         }
+    if scope == "followed":
+        params["scope"] = "followed"
     data = cache_aside_get_or_build(
         db,
         project=project,
-        scope=scope,
+        scope=scope_obj,
         endpoint="competitor_global_rank",
         params=params,
         builder=lambda: competitor_analysis_service._build_global_rank_from_scope(
             db,
             project_id,
-            scope,
+            scope_obj,
             platform_codes=platform_codes,
             prompt_ids=normalized_prompt_ids,
             page=page,
             page_size=page_size,
             request_start_at=start_at,
             request_end_at=end_at,
+            followed_only=scope == "followed",
         ),
     )
     return success(data)

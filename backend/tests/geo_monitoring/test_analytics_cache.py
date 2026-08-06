@@ -720,6 +720,10 @@ def test_global_rank_prompt_filter_is_not_canonical_cache_params():
             "prompt_ids": [1, 2],
         },
     )
+    assert not is_canonical_endpoint_params(
+        "competitor_global_rank",
+        {"page": 1, "page_size": 20, "scope": "followed"},
+    )
 
 def test_dual_fingerprint_cache_key_changes_only_on_run_stage_transition(db, session_factory):
     """data_fingerprint + scope_meta_fingerprint both in key; observation text no-op."""
