@@ -1,5 +1,65 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-06 竞品别名智能生成
+
+### 变更摘要
+
+- 新增预览接口 `POST /api/geo-generate/projects/{project_id}/competitors/generate-aliases`：根据表单草稿（`brand_name` 必填，`description` / `url` 可选）同步调用生成域 LLM，返回规范化后的 `{ "aliases": string[] }`。
+- **不写库**、**不创建** `geo_brand_kb_task`；用户点「确定」仍走既有创建/编辑竞品接口落库。
+- 前端约定：成功时用返回的 `aliases` **整表替换**别名字段。
+- 错误码：`40400`（跨租户）、`422`（Body 校验）、`50340`（LLM 未配置）、`50341`（LLM/解析/规范化后为空）。
+
+### 影响范围
+
+- 代码：`api/competitors.py`、`services/competitors.py`、`services/prompts.py`、`schemas/competitors.py`、`api/deps.py`
+- 测试：`test_competitor_alias_generate.py`
+- 文档：本主题 SPEC/PLAN；主 SPEC §2.2/§6.5/§11.7；API 接口文档；OpenAPI；页面功能说明 §9.4；本文件
+
+### 验证方式
+
+- pytest：`backend/tests/geo_generate/test_competitor_alias_generate.py`（或 `-k generate_aliases`）
+- 局部目录检查；`git diff --check`
+
+## 2026-08-06 生成域 OSS 配置合并
+
+### 变更摘要
+
+- 删除 `GEO_GENERATE_OSS_*`；生成域素材/图片 confirm、delete 与报告侧共用 `OSS_*`。
+- `get_oss_confirmer` / `get_oss_deleter` 改为返回同一 `get_oss_client()`（同一 token 缓存）。
+- 生产 fail-fast 不再额外要求生成域独立 OSS 账号。
+
+### 影响范围
+
+- 代码：`config.py`、`oss_client.py`、`geo_generate/api/deps.py`
+- 测试：`test_config.py`、`test_oss_client.py`
+- 文档：本主题 SPEC/PLAN；生成域 OSS SPEC；品牌知识库 API SPEC；需求说明书配置段；`.env.example`；`README.md`；本文件
+
+### 验证方式
+
+- pytest：`test_config.py`（含 env.example 白名单）、`test_oss_client.py`、`tests/geo_generate`
+- 局部目录检查；`git diff --check`
+
+## 2026-08-06 素材上传与解析解耦
+
+### 变更摘要
+
+- 创建素材接口不变（OSS confirm → `pending`，不自动解析）。
+- `POST .../parse` 改为 multipart 字段 `file` 提交二进制；不再从 OSS 下载。
+- 删除 `POST .../parse-retry`；失败重试与首次解析同一接口。
+- 移除 `oss_download` 占位依赖。
+
+### 影响范围
+
+- 代码：`services/materials.py`、`api/materials.py`、`api/deps.py`；删除 `oss_download.py`
+- 测试：`test_material_parse_api.py`、`test_material_api.py`；删除 `test_oss_download.py`
+- 文档：本主题 SPEC/PLAN；执行器 SPEC；主 SPEC；API接口文档；OpenAPI；本文件
+
+### 验证方式
+
+- pytest geo_generate（含 multipart pending→ready、空文件 422、parse-retry 404）
+- 局部目录检查；`git diff --check`
+
+
 ## 2026-08-06 品牌形象编辑
 
 ### 变更摘要

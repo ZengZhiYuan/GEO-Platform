@@ -7,8 +7,9 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.response import paginate, success
-from app.geo_generate.api.deps import get_oss_deleter
+from app.geo_generate.api.deps import get_generate_llm, get_oss_deleter
 from app.geo_generate.schemas.competitors import (
+    CompetitorAliasGenerateRequest,
     CompetitorCreate,
     CompetitorDeleted,
     CompetitorDetail,
@@ -86,6 +87,22 @@ def sync_watched_competitors(
     db: Session = Depends(get_db),
 ) -> dict:
     result = competitor_service.sync_watched_competitors(db, project_id=project_id)
+    return success(result.model_dump(mode="json"))
+
+
+@router.post(
+    "/projects/{project_id}/competitors/generate-aliases",
+    summary="智能生成竞品别名",
+)
+def generate_competitor_aliases(
+    project_id: int = Path(..., ge=1),
+    payload: CompetitorAliasGenerateRequest = Body(...),
+    db: Session = Depends(get_db),
+    llm=Depends(get_generate_llm),
+) -> dict:
+    result = competitor_service.generate_competitor_aliases(
+        db, project_id=project_id, payload=payload, llm=llm
+    )
     return success(result.model_dump(mode="json"))
 
 

@@ -372,13 +372,6 @@ class Settings(BaseSettings):
     OSS_TOKEN_SAFETY_WINDOW_SECONDS: int = Field(default=60, ge=0)
     OSS_UPLOAD_PURPOSE_CODE: str = "geo-document"
 
-    # 生成域 OSS 账号（与报告侧 OSS_* 共用 baseUrl / 超时 / purposeCode）。
-    GEO_GENERATE_OSS_CLIENT_ID: str = ""
-    GEO_GENERATE_OSS_USERNAME: str = ""
-    GEO_GENERATE_OSS_PASSWORD: SecretStr = SecretStr("")
-    GEO_GENERATE_OSS_RSA_PUBLIC_KEY: str = ""
-    GEO_GENERATE_OSS_TENANT_ID: str = "000000"
-
     # 生成域 LLM（素材解析后的 AI 归纳等；独立于监测域 AGENT_LLM_*）
     GEO_GENERATE_LLM_BASE_URL: str = ""
     GEO_GENERATE_LLM_API_KEY: str = ""
@@ -745,25 +738,6 @@ class Settings(BaseSettings):
             )
 
             validate_oss_rsa_public_key(self.OSS_RSA_PUBLIC_KEY)
-
-            if not self.GEO_GENERATE_OSS_CLIENT_ID.strip():
-                raise ValueError(
-                    "GEO_GENERATE_OSS_CLIENT_ID is required when APP_ENV=prod"
-                )
-            if not self.GEO_GENERATE_OSS_USERNAME.strip():
-                raise ValueError(
-                    "GEO_GENERATE_OSS_USERNAME is required when APP_ENV=prod"
-                )
-            if not self.GEO_GENERATE_OSS_PASSWORD.get_secret_value().strip():
-                raise ValueError(
-                    "GEO_GENERATE_OSS_PASSWORD is required when APP_ENV=prod"
-                )
-            if not self.GEO_GENERATE_OSS_RSA_PUBLIC_KEY.strip():
-                raise ValueError(
-                    "GEO_GENERATE_OSS_RSA_PUBLIC_KEY is required when APP_ENV=prod"
-                )
-
-            validate_oss_rsa_public_key(self.GEO_GENERATE_OSS_RSA_PUBLIC_KEY)
         elif self.OSS_RSA_PUBLIC_KEY.strip():
             # 非生产：公钥非空时同样校验可解析，避免错误配置延迟到首次上传
             from app.core.oss_login_crypto import (
@@ -771,18 +745,6 @@ class Settings(BaseSettings):
             )
 
             validate_oss_rsa_public_key(self.OSS_RSA_PUBLIC_KEY)
-
-        if self.APP_ENV != "prod" and self.GEO_GENERATE_OSS_RSA_PUBLIC_KEY.strip():
-            from app.core.oss_login_crypto import (
-                validate_oss_rsa_public_key,
-            )
-
-            try:
-                validate_oss_rsa_public_key(self.GEO_GENERATE_OSS_RSA_PUBLIC_KEY)
-            except ValueError as exc:
-                raise ValueError(
-                    "GEO_GENERATE_OSS_RSA_PUBLIC_KEY is not a valid PEM/Base64 DER public key"
-                ) from exc
 
         return self
 
@@ -913,10 +875,10 @@ class Settings(BaseSettings):
             "geo_generate": {
                 "oss": {
                     "has_credentials": bool(
-                        self.GEO_GENERATE_OSS_CLIENT_ID.strip()
-                        and self.GEO_GENERATE_OSS_USERNAME.strip()
-                        and self.GEO_GENERATE_OSS_PASSWORD.get_secret_value().strip()
-                        and self.GEO_GENERATE_OSS_RSA_PUBLIC_KEY.strip()
+                        self.OSS_CLIENT_ID.strip()
+                        and self.OSS_USERNAME.strip()
+                        and self.OSS_PASSWORD.get_secret_value().strip()
+                        and self.OSS_RSA_PUBLIC_KEY.strip()
                     ),
                 },
                 "llm": {

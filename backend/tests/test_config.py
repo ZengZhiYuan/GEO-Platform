@@ -132,11 +132,6 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "OSS_READ_TIMEOUT_SECONDS",
         "OSS_TOKEN_SAFETY_WINDOW_SECONDS",
         "OSS_UPLOAD_PURPOSE_CODE",
-        "GEO_GENERATE_OSS_CLIENT_ID",
-        "GEO_GENERATE_OSS_USERNAME",
-        "GEO_GENERATE_OSS_PASSWORD",
-        "GEO_GENERATE_OSS_RSA_PUBLIC_KEY",
-        "GEO_GENERATE_OSS_TENANT_ID",
         "GEO_GENERATE_LLM_BASE_URL",
         "GEO_GENERATE_LLM_API_KEY",
         "GEO_GENERATE_LLM_MODEL",
@@ -285,10 +280,6 @@ def _prod_required_overrides() -> dict[str, object]:
         "OSS_USERNAME": "prod-user",
         "OSS_PASSWORD": "prod-pass",
         "OSS_RSA_PUBLIC_KEY": _valid_oss_rsa_public_key(),
-        "GEO_GENERATE_OSS_CLIENT_ID": "geo-gen-client-id",
-        "GEO_GENERATE_OSS_USERNAME": "geo-gen-user",
-        "GEO_GENERATE_OSS_PASSWORD": "geo-gen-pass",
-        "GEO_GENERATE_OSS_RSA_PUBLIC_KEY": _valid_oss_rsa_public_key(),
     }
 
 
@@ -362,10 +353,6 @@ def test_prod_accepts_bearer_tokens_without_token_map_json(tmp_path, monkeypatch
         OSS_USERNAME="prod-user",
         OSS_PASSWORD="prod-pass",
         OSS_RSA_PUBLIC_KEY=_valid_oss_rsa_public_key(),
-        GEO_GENERATE_OSS_CLIENT_ID="geo-gen-client-id",
-        GEO_GENERATE_OSS_USERNAME="geo-gen-user",
-        GEO_GENERATE_OSS_PASSWORD="geo-gen-pass",
-        GEO_GENERATE_OSS_RSA_PUBLIC_KEY=_valid_oss_rsa_public_key(),
     )
 
     entries = settings.parsed_api_auth_token_entries()
@@ -405,13 +392,26 @@ def test_prod_molizhishu_accepts_explicit_env_vars(tmp_path, monkeypatch):
     assert settings.MOLIZHISHU_PROVIDER_BATCH_ENABLED is True
 
 
-def test_geo_generate_oss_settings_defaults():
-    settings = make_settings()
-    assert settings.GEO_GENERATE_OSS_CLIENT_ID == ""
-    assert settings.GEO_GENERATE_OSS_USERNAME == ""
-    assert settings.GEO_GENERATE_OSS_PASSWORD.get_secret_value() == ""
-    assert settings.GEO_GENERATE_OSS_RSA_PUBLIC_KEY == ""
-    assert settings.GEO_GENERATE_OSS_TENANT_ID == "000000"
+def test_prod_without_geo_generate_oss_keys_still_loads(tmp_path, monkeypatch):
+    """生成域不再要求独立 OSS 账号；仅 OSS_* 即可。"""
+    _apply_prod_baseline_env(monkeypatch)
+    overrides = _prod_required_overrides()
+    assert "GEO_GENERATE_OSS_CLIENT_ID" not in overrides
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+    assert settings.OSS_CLIENT_ID == "prod-client-id"
+    assert not hasattr(settings, "GEO_GENERATE_OSS_CLIENT_ID")
+
+
+def test_runtime_summary_geo_generate_oss_reuses_report_credentials():
+    settings = make_settings(
+        OSS_CLIENT_ID="cid",
+        OSS_USERNAME="u",
+        OSS_PASSWORD="p",
+        OSS_RSA_PUBLIC_KEY=_valid_oss_rsa_public_key(),
+    )
+    summary = settings.runtime_summary()
+    assert summary["geo_generate"]["oss"]["has_credentials"] is True
+    assert summary["report"]["oss"]["has_credentials"] is True
 
 
 def test_geo_generate_llm_settings_defaults():
@@ -461,24 +461,6 @@ def test_geo_generate_ai_summary_stale_must_exceed_llm_timeout(tmp_path):
             REPORT_STORAGE_DIR=str(tmp_path),
             GEO_GENERATE_LLM_TIMEOUT_SECONDS=120,
             GEO_GENERATE_AI_SUMMARY_STALE_SECONDS=120,
-        )
-
-
-def test_geo_generate_oss_prod_requires_client_id(tmp_path, monkeypatch):
-    _apply_prod_baseline_env(monkeypatch)
-    overrides = _prod_required_overrides()
-    overrides.pop("GEO_GENERATE_OSS_CLIENT_ID")
-    with pytest.raises(ValidationError, match="GEO_GENERATE_OSS_CLIENT_ID"):
-        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
-
-
-def test_geo_generate_oss_nonempty_rsa_must_parse_outside_prod(tmp_path):
-    with pytest.raises(ValidationError, match="GEO_GENERATE_OSS_RSA_PUBLIC_KEY"):
-        make_settings(
-            REPORT_STORAGE_DIR=str(tmp_path),
-            GEO_GENERATE_OSS_RSA_PUBLIC_KEY=(
-                "-----BEGIN PUBLIC KEY-----\nbad\n-----END PUBLIC KEY-----"
-            ),
         )
 
 

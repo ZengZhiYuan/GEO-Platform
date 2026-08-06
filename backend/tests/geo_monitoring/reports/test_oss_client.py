@@ -454,27 +454,25 @@ def test_confirm_batch_business_code_not_200_is_unrecoverable():
         c.confirm_batch(bindings=[("1", "OSS-1")])
 
 
-def test_geo_generate_factory_uses_geo_generate_credentials(monkeypatch):
+def test_deps_confirmer_and_deleter_share_report_oss_client(monkeypatch):
     from tests.test_config import make_settings
 
+    from app.geo_generate.api.deps import get_oss_confirmer, get_oss_deleter
     from app.geo_monitoring.reports import oss_client as oc
 
     monkeypatch.setattr(
         oc,
         "get_settings",
-        lambda: make_settings(
-            OSS_USERNAME="report-user",
-            GEO_GENERATE_OSS_CLIENT_ID="geo-gen-cid",
-            GEO_GENERATE_OSS_USERNAME="gen-user",
-        ),
+        lambda: make_settings(OSS_CLIENT_ID="shared-cid", OSS_USERNAME="shared-user"),
     )
     oc.reset_oss_client_factory()
-    gen = oc.build_geo_generate_oss_client_from_settings()
-    report = oc.build_oss_client_from_settings()
-    assert gen._username == "gen-user"
-    assert gen._client_id == "geo-gen-cid"
-    assert report._username == "report-user"
-    assert report._client_id == ""
+    confirmer = get_oss_confirmer()
+    deleter = get_oss_deleter()
+    report = oc.get_oss_client()
+    assert confirmer is report
+    assert deleter is report
+    assert confirmer._username == "shared-user"
+    assert confirmer._client_id == "shared-cid"
 
 
 def test_deps_deleter_is_real_client_protocol(monkeypatch):
@@ -486,10 +484,7 @@ def test_deps_deleter_is_real_client_protocol(monkeypatch):
     monkeypatch.setattr(
         oc,
         "get_settings",
-        lambda: make_settings(
-            GEO_GENERATE_OSS_CLIENT_ID="geo-gen-cid",
-            GEO_GENERATE_OSS_USERNAME="gen-user",
-        ),
+        lambda: make_settings(OSS_CLIENT_ID="cid", OSS_USERNAME="u"),
     )
     oc.reset_oss_client_factory()
     deleter = get_oss_deleter()

@@ -14,7 +14,7 @@
   "tags": [
     {
       "name": "素材库",
-      "description": "目标品牌素材：创建、列表、详情、同步解析、解析重试、删除受理"
+      "description": "目标品牌素材：创建、列表、详情、同步解析（multipart file）、删除受理"
     },
     {
       "name": "品牌形象",
@@ -1065,6 +1065,16 @@
             }
           }
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_parse_material_api_geo_generate_projects__project_id__brand_kb_materials__material_id__parse_post"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1074,71 +1084,6 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Parse Material Api Geo Generate Projects  Project Id  Brand Kb Materials  Material Id  Parse Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/geo-generate/projects/{project_id}/brand-kb/materials/{material_id}/parse-retry": {
-      "post": {
-        "tags": [
-          "素材库"
-        ],
-        "summary": "重试解析失败素材",
-        "operationId": "retry_parse_api_geo_generate_projects__project_id__brand_kb_materials__material_id__parse_retry_post",
-        "parameters": [
-          {
-            "name": "project_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "title": "Project Id"
-            }
-          },
-          {
-            "name": "material_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "title": "Material Id"
-            }
-          },
-          {
-            "name": "authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "nullable": true,
-              "title": "Authorization"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Retry Parse Api Geo Generate Projects  Project Id  Brand Kb Materials  Material Id  Parse Retry Post"
                 }
               }
             }
@@ -1408,6 +1353,71 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Create Competitor Api Geo Generate Projects  Project Id  Competitors Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/geo-generate/projects/{project_id}/competitors/generate-aliases": {
+      "post": {
+        "tags": [
+          "竞品"
+        ],
+        "summary": "智能生成竞品别名",
+        "operationId": "generate_competitor_aliases_api_geo_generate_projects__project_id__competitors_generate_aliases_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true,
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompetitorAliasGenerateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Generate Competitor Aliases Api Geo Generate Projects  Project Id  Competitors Generate Aliases Post"
                 }
               }
             }
@@ -2058,6 +2068,20 @@
         ],
         "title": "AiSummaryCreate"
       },
+      "Body_parse_material_api_geo_generate_projects__project_id__brand_kb_materials__material_id__parse_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_parse_material_api_geo_generate_projects__project_id__brand_kb_materials__material_id__parse_post"
+      },
       "BrandProfileUpdate": {
         "properties": {
           "brand_name": {
@@ -2088,6 +2112,35 @@
           "logo_oss_id"
         ],
         "title": "BrandProfileUpdate"
+      },
+      "CompetitorAliasGenerateRequest": {
+        "properties": {
+          "brand_name": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Brand Name"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 500,
+            "nullable": true,
+            "title": "Description"
+          },
+          "url": {
+            "type": "string",
+            "minLength": 1,
+            "format": "uri",
+            "nullable": true,
+            "title": "Url"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "brand_name"
+        ],
+        "title": "CompetitorAliasGenerateRequest"
       },
       "CompetitorCreate": {
         "properties": {
