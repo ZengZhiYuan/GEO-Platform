@@ -8,6 +8,7 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+
 os.environ["APP_DEBUG"] = "false"
 os.environ["APP_ENV"] = "test"
 os.environ["DATABASE_URL"] = "sqlite+pysqlite:///:memory:"
@@ -76,6 +77,27 @@ def session_factory():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
+
+    from sqlalchemy import event
+
+    @event.listens_for(engine, "connect")
+    def _do_connect(dbapi_connection, connection_record):
+        # 禁用 sqlite3 自动 BEGIN，改由 do_begin 事件显式控制（官方
+        # sqlite_enabling_transactions 模式），对齐 PostgreSQL 事务语义：
+        # 默认隐式事务下 SAVEPOINT 会隐式 BEGIN、RELEASE SAVEPOINT 会把
+        # 该隐式事务提交掉，此后 rollback 变 no-op——依赖回滚语义的代码
+        # （如 sentiment 节点回滚 normalize 未提交写入）在测试中假绿。
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(engine, "begin")
+    def _do_begin(conn):
+        # 官方 sqlite_enabling_transactions 模式：显式发送 BEGIN。
+        # 嵌套事务（SAVEPOINT）直接执行 SAVEPOINT SQL，不触发 begin 事件。
+        # 守卫检查 DBAPI 层状态：StaticPool 单连接被多 session 共享时，
+        # 后续 session 复用已有事务，不重复 BEGIN（对齐旧隐式事务行为）。
+        dbapi = conn.connection.dbapi_connection
+        if not dbapi.in_transaction:
+            conn.exec_driver_sql("BEGIN")
     Base.metadata.create_all(engine)
     # Observation 事实表不注册在 Base.metadata（观察模型未随 models/__init__ 导入），
     # 需显式建表；IdSegmentAllocation 与 NEW_FACT_TABLES 供事实 ID 号段生成使用。

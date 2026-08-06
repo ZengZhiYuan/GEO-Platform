@@ -233,6 +233,10 @@ def load_run_data(state: AnalysisState, *, db: Session) -> AnalysisState:
     )
 
     normalize_run_observation_facts(db, run_id)
+    # normalize 只 flush 不提交；后续 sentiment 节点会先 rollback 再以全新
+    # 事务查询 ObservationBrand。不在此提交会把归一化事实一并回滚，导致
+    # 情感提取全部 skip、geo_brand_sentiment_phrase 为空（run 12143 实证）。
+    db.commit()
     context = load_run_context(db, run_id)
     collection_source = context["run"].collection_source
     answers = [

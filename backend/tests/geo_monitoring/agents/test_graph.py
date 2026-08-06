@@ -68,9 +68,11 @@ class FakeLLMClient:
         self,
         *,
         fail_platforms: set[str] | None = None,
+        with_sentiment_phrases: bool = False,
     ) -> None:
         self.calls: list[AgentLLMRequest] = []
         self.fail_platforms = fail_platforms or set()
+        self.with_sentiment_phrases = with_sentiment_phrases
 
     async def generate_structured(
         self, request: AgentLLMRequest
@@ -112,9 +114,35 @@ class FakeLLMClient:
                 ]
             )
         elif request.template_key == "extract_brand_sentiment_phrases":
-            from app.geo_monitoring.agents.schemas import BrandSentimentPhrasesLLMOutput
+            from app.geo_monitoring.agents.schemas import (
+                BrandSentimentLabel,
+                BrandSentimentPhraseLLMItem,
+                BrandSentimentPhrasesLLMOutput,
+            )
 
-            parsed = BrandSentimentPhrasesLLMOutput(items=[])
+            if self.with_sentiment_phrases:
+                answer_text = request.variables.get("answer_text") or ""
+                # 短语需指向该品牌：证据片段必须同时是 answer_text 子串且含品牌名
+                brand_name = request.variables.get("brand_name") or ""
+                phrase_text = f"推荐{brand_name}" if brand_name else "推荐目标品牌"
+                if brand_name and brand_name in answer_text:
+                    start = answer_text.index(brand_name)
+                    evidence = answer_text[max(0, start - 2) : start + len(brand_name) + 2]
+                else:
+                    evidence = answer_text[:20]
+                parsed = BrandSentimentPhrasesLLMOutput(
+                    items=[
+                        BrandSentimentPhraseLLMItem(
+                            sentiment=BrandSentimentLabel.POSITIVE,
+                            raw_phrase=phrase_text,
+                            normalized_phrase=phrase_text,
+                            evidence_text=evidence,
+                            confidence=0.9,
+                        )
+                    ]
+                )
+            else:
+                parsed = BrandSentimentPhrasesLLMOutput(items=[])
         else:
             raise AssertionError(f"unexpected template: {request.template_key}")
 
@@ -520,5 +548,161 @@ def test_platform_insight_payload_excludes_canonical_kpi_keys(session_factory):
             # Task 6：legacy 快照 ORM 已物理删除，分析写入结构上不可能落旧表。
             assert not hasattr(analysis_module, "PlatformAnalysis")
             assert not hasattr(analysis_module, "MetricSnapshot")
+    finally:
+        shutdown_id_generator()
+
+
+def _seed_sentiment_observation_run(db) -> dict[str, Any]:
+    """含采集期 citation 的种子 run：normalize 需将 classifier_version 升级到 1。"""
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.observation_models import (
+        Observation,
+        ObservationCitation,
+    )
+
+    seeded = _seed_run(db, platforms=("qwen",), contains_brand=True)
+    obs = db.execute(
+        select(Observation).where(Observation.run_id == seeded["run_id"])
+    ).scalar_one()
+    db.add(
+        ObservationCitation(
+            id=next_segment_id(),
+            observation_id=obs.id,
+            citation_no=1,
+            title="示例来源",
+            url="https://example.com/a",
+            domain="example.com",
+            normalized_url="https://example.com/a",
+            normalized_domain="example.com",
+            is_citation=True,
+            classifier_version=None,  # 采集期原始行
+        )
+    )
+    db.commit()
+    return seeded
+
+
+def test_analysis_graph_preserves_normalized_brand_facts(session_factory):
+    """sentiment 节点执行后，load_run_data 阶段 normalize 的品牌/引用事实必须仍在。
+
+    回归：extract_brand_sentiment 曾对共享 session 执行 db.rollback()，把
+    normalize 未提交的 ObservationBrand / analysis_state / citation 归一化
+    一并回滚，导致新 schema Run 全链路丢失品牌与情感数据。
+    """
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.observation_models import (
+        Observation,
+        ObservationAnalysisState,
+        ObservationBrand,
+        ObservationCitation,
+    )
+    from app.geo_monitoring.services.domain_source_types import (
+        CURRENT_CITATION_CLASSIFIER_VERSION,
+    )
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = FakeLLMClient()
+        with session_factory() as db:
+            seeded = _seed_sentiment_observation_run(db)
+
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+        assert result["analysis_status"] == "completed"
+
+        with session_factory() as db:
+            obs = db.execute(
+                select(Observation).where(Observation.run_id == seeded["run_id"])
+            ).scalar_one()
+            brand_rows = list(
+                db.execute(
+                    select(ObservationBrand).where(
+                        ObservationBrand.observation_id == obs.id
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(brand_rows) == 2, (
+                "normalize 的 ObservationBrand 被 sentiment 节点 rollback 回滚"
+            )
+            states = db.execute(
+                select(ObservationAnalysisState).where(
+                    ObservationAnalysisState.observation_id == obs.id
+                )
+            ).scalars().all()
+            codes = {
+                (state.analyzer_code, state.status, state.observation_brand_id)
+                for state in states
+            }
+            assert ("brand", "success", None) in codes
+            assert ("citation", "success", None) in codes
+            citation = db.execute(
+                select(ObservationCitation).where(
+                    ObservationCitation.observation_id == obs.id
+                )
+            ).scalar_one()
+            assert citation.classifier_version == CURRENT_CITATION_CLASSIFIER_VERSION
+    finally:
+        shutdown_id_generator()
+
+
+def test_analysis_graph_persists_sentiment_phrases(session_factory):
+    """已提及品牌的 sentiment 短语必须在 graph 全流程后落库。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.observation_models import (
+        BrandSentimentPhrase,
+        Observation,
+        ObservationAnalysisState,
+        ObservationBrand,
+    )
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = FakeLLMClient(with_sentiment_phrases=True)
+        with session_factory() as db:
+            seeded = _seed_sentiment_observation_run(db)
+
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+        assert result["analysis_status"] == "completed"
+
+        with session_factory() as db:
+            obs = db.execute(
+                select(Observation).where(Observation.run_id == seeded["run_id"])
+            ).scalar_one()
+            brand_rows = list(
+                db.execute(
+                    select(ObservationBrand).where(
+                        ObservationBrand.observation_id == obs.id
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert brand_rows, "ObservationBrand 必须在 sentiment 节点后可读"
+            phrases = list(
+                db.execute(select(BrandSentimentPhrase)).scalars().all()
+            )
+            assert phrases, "sentiment 短语必须落库"
+            sentiment_states = [
+                state
+                for state in db.execute(
+                    select(ObservationAnalysisState).where(
+                        ObservationAnalysisState.observation_id == obs.id
+                    )
+                ).scalars().all()
+                if state.analyzer_code == "sentiment"
+            ]
+            assert sentiment_states, "sentiment AnalysisState 必须存在"
+            assert all(
+                state.status == "success" for state in sentiment_states
+            )
+            assert any(
+                brand.sentiment_label == "positive"
+                for brand in brand_rows
+            )
     finally:
         shutdown_id_generator()
