@@ -4,17 +4,17 @@ from __future__ import annotations
 
 
 def get_oss_confirmer():
-    """返回具备 confirm / confirm_batch 的对象；默认接生成域独立 OSSClient。"""
-    from app.geo_monitoring.reports.oss_client import get_geo_generate_oss_client
+    """返回具备 confirm / confirm_batch 的对象；与报告侧共用 get_oss_client()。"""
+    from app.geo_monitoring.reports.oss_client import get_oss_client
 
-    return get_geo_generate_oss_client()
+    return get_oss_client()
 
 
 def get_oss_deleter():
-    """返回具备 delete / delete_many 协议的对象；默认接生成域独立 OSSClient。"""
-    from app.geo_monitoring.reports.oss_client import get_geo_generate_oss_client
+    """返回具备 delete / delete_many 协议的对象；与报告侧共用 get_oss_client()。"""
+    from app.geo_monitoring.reports.oss_client import get_oss_client
 
-    return get_geo_generate_oss_client()
+    return get_oss_client()
 
 
 def get_generate_llm():

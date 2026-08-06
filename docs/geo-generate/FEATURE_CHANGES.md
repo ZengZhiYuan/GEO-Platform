@@ -1,5 +1,24 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-06 生成域 OSS 配置合并
+
+### 变更摘要
+
+- 删除 `GEO_GENERATE_OSS_*`；生成域素材/图片 confirm、delete 与报告侧共用 `OSS_*`。
+- `get_oss_confirmer` / `get_oss_deleter` 改为返回同一 `get_oss_client()`（同一 token 缓存）。
+- 生产 fail-fast 不再额外要求生成域独立 OSS 账号。
+
+### 影响范围
+
+- 代码：`config.py`、`oss_client.py`、`geo_generate/api/deps.py`
+- 测试：`test_config.py`、`test_oss_client.py`
+- 文档：本主题 SPEC/PLAN；生成域 OSS SPEC；品牌知识库 API SPEC；需求说明书配置段；`.env.example`；`README.md`；本文件
+
+### 验证方式
+
+- pytest：`test_config.py`（含 env.example 白名单）、`test_oss_client.py`、`tests/geo_generate`
+- 局部目录检查；`git diff --check`
+
 ## 2026-08-06 素材上传与解析解耦
 
 ### 变更摘要

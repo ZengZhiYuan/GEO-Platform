@@ -278,7 +278,7 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 
 删除素材或图片必须先调用 OSS 删除接口，OSS 删除返回成功才算删除，随后在同一数据库事务内提交软删除或状态变更；OSS 删除失败必须回滚数据库事务并返回业务错误（`50221`）。OSS 删除成功但数据库提交失败返回 `50021` 并进入运维对账。
 
-> 已实现：`OSSClient.delete_batch`（`POST .../delete-batch`，`ossIds` 长度 `1..50`）；`delete` / `delete_many` 为其薄封装。生成域经 `get_oss_deleter` 注入生成域客户端（`GEO_GENERATE_OSS_*` 账号，与报告侧 token 缓存隔离）。完整契约见 [`../2026-08-05-生成域OSS确认与删除/SPEC.md`](../2026-08-05-生成域OSS确认与删除/SPEC.md)。
+> 已实现：`OSSClient.delete_batch`（`POST .../delete-batch`，`ossIds` 长度 `1..50`）；`delete` / `delete_many` 为其薄封装。生成域经 `get_oss_deleter` 注入与报告侧共用的 `get_oss_client()`（`OSS_*` 账号）。完整契约见 [`../2026-08-05-生成域OSS确认与删除/SPEC.md`](../2026-08-05-生成域OSS确认与删除/SPEC.md)；配置合并见 [`../2026-08-06-生成域OSS配置合并/SPEC.md`](../2026-08-06-生成域OSS配置合并/SPEC.md)。
 
 前端不得把数据库软删除解释为 OSS 对象已经物理删除；OSS 对象是否删除以后端调用 OSS 的结果为准。单对象删除每次调用传一个 `oss_id`；批量删除图片使用一次 OSS `delete-batch`（`oss_ids` 数组，≤50），全有或全无。
 

@@ -346,8 +346,6 @@ class OSSClient:
 # ---- 进程级工厂（测试可替换）-------------------------------------------
 _factory: Callable[[], OSSClient] | None = None
 _default_client: OSSClient | None = None
-_geo_factory: Callable[[], OSSClient] | None = None
-_geo_default_client: OSSClient | None = None
 
 
 def configure_oss_client_factory(factory: Callable[[], OSSClient] | None) -> None:
@@ -356,20 +354,10 @@ def configure_oss_client_factory(factory: Callable[[], OSSClient] | None) -> Non
     _factory = factory
 
 
-def configure_geo_generate_oss_client_factory(
-    factory: Callable[[], OSSClient] | None,
-) -> None:
-    """注入可替换的生成域 OSSClient 工厂，便于测试。"""
-    global _geo_factory
-    _geo_factory = factory
-
-
 def reset_oss_client_factory() -> None:
-    global _factory, _default_client, _geo_factory, _geo_default_client
+    global _factory, _default_client
     _factory = None
     _default_client = None
-    _geo_factory = None
-    _geo_default_client = None
 
 
 def build_oss_client_from_settings() -> OSSClient:
@@ -388,23 +376,6 @@ def build_oss_client_from_settings() -> OSSClient:
     )
 
 
-def build_geo_generate_oss_client_from_settings() -> OSSClient:
-    """用 GEO_GENERATE_OSS_* 账号构建客户端；base_url/超时/purpose 共用 OSS_*。"""
-    s = get_settings()
-    return OSSClient(
-        base_url=s.OSS_BASE_URL,
-        client_id=s.GEO_GENERATE_OSS_CLIENT_ID,
-        username=s.GEO_GENERATE_OSS_USERNAME,
-        password=s.GEO_GENERATE_OSS_PASSWORD.get_secret_value(),
-        rsa_public_key=s.GEO_GENERATE_OSS_RSA_PUBLIC_KEY,
-        tenant_id=s.GEO_GENERATE_OSS_TENANT_ID,
-        connect_timeout=s.OSS_CONNECT_TIMEOUT_SECONDS,
-        read_timeout=s.OSS_READ_TIMEOUT_SECONDS,
-        token_safety_window=s.OSS_TOKEN_SAFETY_WINDOW_SECONDS,
-        purpose_code=s.OSS_UPLOAD_PURPOSE_CODE,
-    )
-
-
 def get_oss_client() -> OSSClient:
     """返回当前 OSSClient：优先使用注入工厂，否则惰性构建进程级单例。"""
     global _default_client
@@ -413,13 +384,3 @@ def get_oss_client() -> OSSClient:
     if _default_client is None:
         _default_client = build_oss_client_from_settings()
     return _default_client
-
-
-def get_geo_generate_oss_client() -> OSSClient:
-    """返回生成域 OSSClient：独立单例与工厂，不与报告侧共享 token 缓存。"""
-    global _geo_default_client
-    if _geo_factory is not None:
-        return _geo_factory()
-    if _geo_default_client is None:
-        _geo_default_client = build_geo_generate_oss_client_from_settings()
-    return _geo_default_client

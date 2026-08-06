@@ -4,7 +4,7 @@
 
 品牌知识库素材与图片由**前端直传** AI 中台 OSS，拿到 `ossId` 后调用 GEO 创建接口。后端在落库后调用 OSS 业务确认，将 `ossId` 绑定到业务记录；删除时先调用 OSS 批量删除受理，再软删业务行。
 
-报告侧已有 `OSSClient`（login / upload / confirm）与 `OSS_*` 配置。本主题在同一客户端上补齐 `confirm-batch`、`delete-batch`，为生成域接入**独立账号配置**，并将图片创建从「逐张 confirm + 部分成功」改为「一次 confirm-batch + 整批原子」。
+报告侧已有 `OSSClient`（login / upload / confirm）与 `OSS_*` 配置。本主题在同一客户端上补齐 `confirm-batch`、`delete-batch`，并将图片创建从「逐张 confirm + 部分成功」改为「一次 confirm-batch + 整批原子」。生成域与报告侧共用 `OSS_*` 与同一 `get_oss_client()`（配置合并见 [`../2026-08-06-生成域OSS配置合并/SPEC.md`](../2026-08-06-生成域OSS配置合并/SPEC.md)）。
 
 外部契约依据：本目录 [`./AI中台.apifox.json`](./AI中台.apifox.json)（`auth/login` / `upload` / `confirm` / `confirm-batch` / `delete-batch`）。已对照导出内容核对：
 
@@ -27,8 +27,7 @@
   - 保持 `confirm`
   - 新增 `confirm_batch`
   - 新增 `delete_batch`；`delete` / `delete_many` 薄封装到 `delete_batch`
-- 生成域独立 OSS 账号配置（Nacos / Settings）：`GEO_GENERATE_OSS_*`
-- 生成域工厂与依赖注入：`get_oss_confirmer` / `get_oss_deleter` 使用生成域客户端（与报告侧 token 缓存隔离）
+- 生成域依赖注入：`get_oss_confirmer` / `get_oss_deleter` 使用与报告侧共用的 `get_oss_client()`（`OSS_*`）
 - 素材创建：真实单对象 `confirm`
 - 图片创建：一次 `confirm_batch`，整批成功或整批失败
 - 素材/图片/竞品关联图片删除：真实 `delete-batch`
@@ -53,42 +52,33 @@
 | confirm 业务字段 | 与报告相同：`bizService=geoService`，`bizType=geo-document`，`fieldCode=oss_id`，`purposeCode=geo-document` |
 | `bizId` | 上传文件对应的**业务记录主键**（素材/图片 flush 后的 id） |
 | 删除批量上限 | API 收紧为单次最多 50；一次请求对应一次 `delete-batch` |
-| 配置形态 | 账号类独立 `GEO_GENERATE_OSS_*`；`OSS_BASE_URL`、超时、`purposeCode` 与报告共用 |
+| 配置形态 | 报告与生成共用 `OSS_*` 账号与同一 `get_oss_client()` |
 | 本轮接口 | 打通 `confirm`、`confirm-batch`、`delete-batch` |
 
 ## 4. 配置
 
-### 4.1 共用（报告 + 生成）
+报告与生成共用：
 
 | 键 | 说明 |
 | --- | --- |
 | `OSS_BASE_URL` | AI 中台 baseUrl |
+| `OSS_CLIENT_ID` | clientid |
+| `OSS_USERNAME` | 登录用户名 |
+| `OSS_PASSWORD` | 登录密码（SecretStr） |
+| `OSS_RSA_PUBLIC_KEY` | 登录 RSA 公钥 |
+| `OSS_TENANT_ID` | 默认 `000000` |
 | `OSS_CONNECT_TIMEOUT_SECONDS` | 连接超时 |
 | `OSS_READ_TIMEOUT_SECONDS` | 读写超时 |
 | `OSS_TOKEN_SAFETY_WINDOW_SECONDS` | token 提前失效窗口 |
 | `OSS_UPLOAD_PURPOSE_CODE` | 默认 `geo-document`（Apifox：只能填此值） |
 
-### 4.2 报告侧账号（不变）
+生产 `APP_ENV=prod`：`OSS_BASE_URL` 与账号五项（client/username/password/rsa；tenant 可默认）必填；公钥须通过既有可解析校验。非生产：公钥非空时同样校验。
 
-`OSS_CLIENT_ID` / `OSS_USERNAME` / `OSS_PASSWORD` / `OSS_RSA_PUBLIC_KEY` / `OSS_TENANT_ID`
-
-### 4.3 生成域账号（Nacos 新增）
-
-| 键 | 说明 |
-| --- | --- |
-| `GEO_GENERATE_OSS_CLIENT_ID` | clientid |
-| `GEO_GENERATE_OSS_USERNAME` | 登录用户名 |
-| `GEO_GENERATE_OSS_PASSWORD` | 登录密码（SecretStr） |
-| `GEO_GENERATE_OSS_RSA_PUBLIC_KEY` | 登录 RSA 公钥 |
-| `GEO_GENERATE_OSS_TENANT_ID` | 默认 `000000` |
-
-生产 `APP_ENV=prod`：共用 `OSS_BASE_URL` 与生成域账号五项必填；`GEO_GENERATE_OSS_RSA_PUBLIC_KEY`（及非空时的报告侧公钥）须通过既有可解析校验。非生产：生成域公钥非空时同样校验。
-
-`.env.example` 与 Nacos 配置模板同步列出上述键；禁止把真实密码/私钥写入仓库。
+`.env.example` 与 Nacos 配置模板同步列出上述键；禁止把真实密码/私钥写入仓库。不再使用 `GEO_GENERATE_OSS_*`。
 
 ## 5. OSSClient 契约
 
-客户端类复用；生成域通过独立工厂构建进程内单例，**不与** `get_oss_client()`（报告）共享 token 缓存。
+客户端类复用；生成域与报告共用 `get_oss_client()` 进程级单例（含 token 缓存）。
 
 ### 5.1 已有：`confirm`
 
@@ -149,8 +139,8 @@
 ### 6.1 依赖注入
 
 ```text
-get_oss_confirmer() → get_geo_generate_oss_client()
-get_oss_deleter()   → get_geo_generate_oss_client()
+get_oss_confirmer() → get_oss_client()
+get_oss_deleter()   → get_oss_client()
 ```
 
 测试继续 override；默认实现连接真实客户端，自动化测试必须注入 fake，不得打真实 OSS。
@@ -206,7 +196,7 @@ OSS 删除失败：`50221` 回滚；commit 失败：`50021`。
 采用与改动相称的 Red-Green 测试（SQLite + fake HTTP / dependency override）：
 
 1. **OSSClient**：`confirm_batch` / `delete_batch` 路径、headers、body 字段；401 刷新一次；业务码非 200 不重试；bindings/ossIds 为空或 >50 本地失败。
-2. **配置**：`GEO_GENERATE_OSS_*` 可读；prod 缺项 fail-fast；生成域与报告账号构建的客户端凭证隔离。
+2. **配置**：`OSS_*` 可读；prod 缺项 fail-fast；`get_oss_confirmer` / `get_oss_deleter` 与 `get_oss_client()` 为同一实例。
 3. **图片创建**：整批成功只调一次 `confirm_batch`；失败无残留行、不调用单对象 `confirm`。
 4. **素材创建**：仍调 `confirm`（可被真实客户端或 fake 满足）。
 5. **删除**：`delete_many` 发出 `delete-batch`；`image_ids` >50 → `422`。
