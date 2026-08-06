@@ -1,5 +1,24 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-06 生成域 OSS 确认统一 confirm-batch
+
+### 变更摘要
+
+- 生成域弃用单对象 OSS `confirm`：素材创建、品牌 Logo、图片创建统一调用 `confirm-batch`。
+- `confirm_oss_entity` 替换为 `confirm_oss_entities`（add → flush → 一次 `confirm_batch`）。
+- 报告侧 `/confirm` 行为不变。
+
+### 影响范围
+
+- 代码：`oss_confirmation.py`、`materials.py`、`profile.py`、`assets.py`
+- 测试：`test_oss_confirmation.py`、`test_material_api.py`、`test_profile_api.py`、`test_asset_api.py`
+- 文档：本主题 SPEC/PLAN；旧 OSS SPEC；品牌知识库 API SPEC；API 接口文档；本文件
+
+### 验证方式
+
+- pytest：`tests/geo_generate`（或上述专项）
+- 局部目录检查；`git diff --check`
+
 ## 2026-08-06 任务阶段自动重试本版暂缓
 
 ### 变更摘要

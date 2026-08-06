@@ -17,7 +17,7 @@ _AUTH_TOKEN_MAP = (
 def fake_oss(client):
     """可断言的 Fake OSS，并注入到 geo-generate OSS 依赖。
 
-    图片创建走 confirm_batch；素材创建仍走单对象 confirm。
+    图片 / 素材 / logo 创建均经 confirm_oss_entities 走 confirm_batch。
     """
     from unittest.mock import Mock
 

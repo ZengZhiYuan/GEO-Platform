@@ -20,6 +20,7 @@ from app.geo_generate.schemas.assets import (
 from app.geo_generate.services.oss_confirmation import (
     commit_after_oss_confirm,
     commit_after_oss_delete,
+    confirm_oss_entities,
 )
 from app.geo_generate.services.scope import require_kb_image_brand, require_target_brand
 from app.geo_monitoring.services.tenant_access import stamp_tenant_fields, stamp_updated_by
@@ -120,23 +121,14 @@ def create_images(
             sort_order=0,
         )
         stamp_tenant_fields(row)
-        db.add(row)
         rows.append(row)
 
-    try:
-        # flush / confirm_batch 任一失败 → 整批 rollback → 50220
-        db.flush()
-        confirmer.confirm_batch(
-            bindings=[(str(r.id), r.oss_id) for r in rows]
-        )
-    except Exception as exc:
-        db.rollback()
-        raise BusinessException(
-            message="OSS 业务确认失败",
-            code=50220,
-            status_code=502,
-        ) from exc
-
+    # flush / confirm_batch 任一失败 → 整批 rollback → 50220（由编排统一映射）
+    confirm_oss_entities(
+        db,
+        items=[(r, r.oss_id) for r in rows],
+        confirmer=confirmer,
+    )
     # confirm 成功后一次 commit；commit 失败 → 50020（不得误报 50220）
     commit_after_oss_confirm(db, biz_id=rows[0].id, oss_id=rows[0].oss_id)
     return {

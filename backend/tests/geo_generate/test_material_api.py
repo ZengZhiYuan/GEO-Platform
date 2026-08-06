@@ -166,7 +166,10 @@ def test_create_material_confirms_oss(client, db, target_brand, fake_oss):
     assert row.status == "pending"
     assert row.parsed_content is None
     assert row.brand_id == target_brand.id
-    fake_oss.confirm.assert_called_once_with(biz_id=str(row.id), oss_id="OSS-M-1")
+    fake_oss.confirm_batch.assert_called_once_with(
+        bindings=[(str(row.id), "OSS-M-1")]
+    )
+    fake_oss.confirm.assert_not_called()
 
 
 def test_create_material_strips_name_and_oss_id(client, db, target_brand, fake_oss):

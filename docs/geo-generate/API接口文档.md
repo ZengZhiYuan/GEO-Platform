@@ -157,11 +157,11 @@
 | AI 归纳 | `POST .../ai-summaries` **同步**执行到任务终态 `success` / `failed`，全量覆盖写 `origin_type=ai` 知识版本 |
 | 异步执行器 | 素材向量化、竞品向量化等仍未接入；相关 API 仅创建真实业务记录与 `pending` 任务 |
 | 素材删除联动 | `DELETE .../materials/{id}` **同步**执行 `material_deleted` → `kb_rebuild` 到任务终态；成功素材 `deleted`，失败 `deletion_failed`；向量清理仍暂缓 |
-| OSS 上传 | 前端直传 OSS；素材单对象 `confirm`，图片一次 `confirm-batch` 整批原子 |
+| OSS 上传 | 前端直传 OSS；生成域统一 `confirm-batch`（素材 / Logo 单条 bindings；图片整批原子）；报告侧 `/confirm` 不变 |
 | OSS 删除客户端 | 已实现 `delete-batch`（≤50）；服务层「先 OSS 删除受理后提交、失败回滚」 |
 | 品牌知识正文 | 人工版本与 AI 重构产出正文不写入向量知识库 |
 | 竞品图片 | 与目标品牌共用统一图片接口；图片增删不刷新竞品 `vector_content` / `content_hash` |
-| 品牌形象 | `GET/PUT .../brand-kb/profile` 读写目标品牌名称、介绍与 `logo_oss_id`；换 Logo confirm 新对象后尽力删除旧对象（删除失败不回滚） |
+| 品牌形象 | `GET/PUT .../brand-kb/profile` 读写目标品牌名称、介绍与 `logo_oss_id`；换 Logo 经 `confirm-batch` 确认新对象后尽力删除旧对象（删除失败不回滚） |
 
 ---
 
@@ -504,7 +504,7 @@ curl -G "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials" 
 | **请求方式** | `POST` |
 | **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/materials` |
 
-前端先直传 OSS 取得 `oss_id`，再调用本接口。后端创建 `status=pending` 记录并 flush 后调用 OSS confirm；confirm 失败回滚（`50220`）。
+前端先直传 OSS 取得 `oss_id`，再调用本接口。后端创建 `status=pending` 记录，经 `confirm_oss_entities` 调用 OSS `confirm-batch`（bindings 单元素）；失败回滚（`50220`）。
 
 **Body 入参：**
 
@@ -788,7 +788,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/ai-sum
 
 品牌知识库页顶部「品牌形象」卡片专用接口：按 `project_id` 解析唯一目标品牌，读写 `brand_name`、`description`（品牌介绍，PUT 必填 1–500）与 `logo_oss_id`。不返回 Logo URL、不联动品牌知识 Markdown 知识项、不创建 `geo_brand_kb_task`。规格详见 [`2026-08-06-品牌形象编辑/SPEC.md`](2026-08-06-品牌形象编辑/SPEC.md)。
 
-Logo 由前端直传 OSS 取得 `oss_id` 后提交；换 Logo 时服务端 confirm 新对象（`biz_id=brand.id`），commit 成功后尽力删除旧 OSS 对象——**旧对象删除失败只记日志，接口仍返回成功**。
+Logo 由前端直传 OSS 取得 `oss_id` 后提交；换 Logo 时服务端经 `confirm-batch` 确认新对象（`biz_id=brand.id`，bindings 单元素），commit 成功后尽力删除旧 OSS 对象——**旧对象删除失败只记日志，接口仍返回成功**。
 
 ### 6.1 查询品牌形象
 
@@ -832,13 +832,13 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/profile"
 
 **Logo 保存编排：**
 
-| 条件 | OSS confirm | 写库 | 旧对象删除 |
+| 条件 | OSS confirm-batch | 写库 | 旧对象删除 |
 | --- | --- | --- | --- |
 | `new_logo == old_logo`（含均为 null） | 否 | 更新名称/介绍 | 否 |
-| `new_logo` 非 null 且 ≠ `old_logo` | 是；失败 → `50220` 回滚 | confirm 成功后 commit | commit 后尽力删除旧 id |
+| `new_logo` 非 null 且 ≠ `old_logo` | 是（bindings 单元素）；失败 → `50220` 回滚 | confirm-batch 成功后 commit | commit 后尽力删除旧 id |
 | `new_logo` 为 null 且 `old_logo` 非 null | 否 | 清空 `logo_oss_id` | commit 后尽力删除旧 id |
 
-**错误码：** 同项目品牌重名 → `40012`；新 Logo confirm 失败 → `50220`；confirm 成功 commit 失败 → `50020`；参数校验 → `422`。不因旧 Logo 删除失败新增错误码。
+**错误码：** 同项目品牌重名 → `40012`；新 Logo confirm-batch 失败 → `50220`；confirm-batch 成功 commit 失败 → `50020`；参数校验 → `422`。不因旧 Logo 删除失败新增错误码。
 
 **出参 `data`：** 与 GET 相同 [BrandProfile](#216-brandprofile品牌形象)
 
@@ -1558,8 +1558,9 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 4. 确认成功：commit；失败：rollback（50220）
 ```
 
-- 素材：单次一个 `oss_id`，单对象 `confirm`。
+- 素材：单次一个 `oss_id`，经 `confirm-batch`（bindings 单元素）确认；禁止单对象 `/confirm`。
 - 图片：`fileList`（1–50）同一事务 flush 后一次 `confirm-batch`，整批原子；无 `failed` 部分成功。
+- Logo 换新：单条 `confirm-batch`（`bizId=brand.id`）。
 
 ### C.2 删除编排
 
@@ -1577,9 +1578,9 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 
 ### C.4 品牌形象 Logo 编排
 
-- 换 Logo：`confirm(biz_id=brand.id, oss_id=new)` → commit → 尽力 `delete` 旧 `oss_id`。
+- 换 Logo：`confirm-batch(biz_id=brand.id, oss_id=new)` → commit → 尽力 `delete` 旧 `oss_id`。
 - 清空 Logo：`logo_oss_id=null` → commit → 尽力删除旧对象。
-- Logo 不变：不调用 confirm/delete。
+- Logo 不变：不调用 confirm-batch/delete。
 - 旧对象删除失败：**不回滚**已成功的写库，不新增错误码（与素材/图片删除的 `50221` 路径不同）。
-- 新对象 confirm 失败：回滚写库 → `50220`。
+- 新对象 confirm-batch 失败：回滚写库 → `50220`。
 - 仍异步的接口：API 成功只表示数据库操作与本接口承诺的外部确认成功；异步是否完成以任务状态为准。不得把 `pending` 解释为处理完成。

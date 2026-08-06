@@ -42,7 +42,7 @@
 7. 竞品信息创建、列表、详情、编辑、删除与同步关注竞品。
 8. 品牌知识任务列表和详情查询。
 9. 前端直传 OSS 后，后端保存业务记录并调用 OSS 业务确认。
-10. 目标品牌形象查询与全量保存（名称、介绍、`logo_oss_id`；Logo OSS confirm / 旧对象尽力删除）。
+10. 目标品牌形象查询与全量保存（名称、介绍、`logo_oss_id`；Logo OSS confirm_batch（bindings 单元素）/ 旧对象尽力删除）。
 11. Bearer Token 鉴权、租户隔离、统一响应、分页和业务错误。
 
 ### 2.2 本期 API 不包含
@@ -94,7 +94,7 @@ Repository
 PostgreSQL / SQLite(test)
 
 文件与图片创建：
-前端 → OSS upload → oss_id → API → DB flush → OSS confirm → DB commit
+前端 → OSS upload → oss_id → API → DB flush → OSS confirm_batch → DB commit
 
 素材解析（同步受理）：
 API → 素材（pending/parse_failed/超时 parsing）→ FOR UPDATE → 读取 multipart file → 置 parsing 提交 → 解析器（txt/markdown/docx）→ 落库解析全文 → ready/parse_failed（事务边界见 §13.2；超时回收见执行器 SPEC）
@@ -215,7 +215,7 @@ geo_monitoring ↛ geo_generate（禁止）
 
 OSS 平台侧的具体调用（登录、上传、业务确认、对象删除的 HTTP 端点、参数与鉴权）由 OSS 客户端封装，本 API 主题只定义服务层编排：何时调用、失败如何回滚、成功后如何提交。
 
-- 业务确认：素材使用单对象 `confirm`；图片多文件使用一次 `confirm_batch`（见 [`../2026-08-05-生成域OSS确认与删除/SPEC.md`](../2026-08-05-生成域OSS确认与删除/SPEC.md)）。
+- 业务确认：生成域统一 `confirm_batch`（素材 / Logo 为 bindings 单元素；图片多文件一次批量）；禁止单对象 `/confirm`（见 [`../2026-08-05-生成域OSS确认与删除/SPEC.md`](../2026-08-05-生成域OSS确认与删除/SPEC.md)、[`../2026-08-06-生成域OSS确认统一confirm-batch/SPEC.md`](../2026-08-06-生成域OSS确认统一confirm-batch/SPEC.md)）。报告侧 `/confirm` 不在本变更范围。
 - 对象删除：OSS 客户端已实现 `delete_batch` / `delete` / `delete_many`（单次 `oss_ids` ≤50）；服务层按「先 OSS 删除受理后提交、失败回滚」编排。
 
 ### 5.1 标准流程
@@ -226,8 +226,7 @@ OSS 平台侧的具体调用（登录、上传、业务确认、对象删除的 
 1. 前端上传文件或图片到 OSS，取得 oss_id（图片可多文件直传后一次提交）。
 2. 前端调用本模块创建接口。
 3. 后端完成业务校验，创建记录并 flush，取得记录 id。
-4. 素材：调用 OSS confirm(biz_id=记录 id, oss_id)。
-   图片：同一事务 flush 全部图片行后，一次 confirm_batch(bindings=[{bizId, ossId}, ...])。
+4. 素材 / Logo / 图片：经 `confirm_oss_entities` 一次 `confirm_batch`（素材 / Logo 为 bindings 单元素；图片 flush 全部行后 bindings 多元素）。
 5. OSS 确认成功：提交数据库事务并返回创建成功。
 6. OSS 确认失败：回滚数据库事务并返回失败（图片为整批回滚，见 §9.2）。
 ```
@@ -240,7 +239,7 @@ OSS 平台侧的具体调用（登录、上传、业务确认、对象删除的 
 
 - 必要的项目、品牌、分组和重复资源校验。
 - 业务对象创建与 `flush`（素材为单行；图片批量创建可在同一事务内创建并 flush 全部行，见 §9.2；删除侧为软删除状态更新）。
-- 一次 OSS confirm，或一次 OSS confirm_batch（图片批量，bindings ≤50），或一次 OSS delete / delete_batch（`oss_ids` ≤50，见 §9.4）。
+- 一次 OSS confirm_batch（素材 / Logo 单条或多图片批量，bindings 长度 1..50），或一次 OSS delete / delete_batch（`oss_ids` ≤50，见 §9.4）。生成域禁止单对象 `confirm`。
 - 该对象必须同步产生的确定性字段和任务写入。
 - `commit` 或 `rollback`。
 
@@ -260,9 +259,9 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 
 创建侧：
 
-- OSS confirm 失败：数据库事务回滚，业务记录不存在。
-- OSS confirm 成功且数据库提交成功：创建成功。
-- OSS confirm 成功后数据库提交失败：OSS 侧可能保留没有对应数据库记录的业务关联。
+- OSS confirm_batch 失败：数据库事务回滚，业务记录不存在。
+- OSS confirm_batch 成功且数据库提交成功：创建成功。
+- OSS confirm_batch 成功后数据库提交失败：OSS 侧可能保留没有对应数据库记录的业务关联。
 
 删除侧：
 
@@ -311,7 +310,7 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 | GET | `/projects/{project_id}/brand-kb/profile` | 查询目标品牌形象 |
 | PUT | `/projects/{project_id}/brand-kb/profile` | 全量保存目标品牌形象 |
 
-按 `project_id` 解析唯一目标品牌，读写 `geo_brand.brand_name`、`description`、`logo_oss_id`。PUT 要求 `brand_name`、`description`（1–500）必填；`logo_oss_id` 键必出现（`null` 表示清空）。换 Logo 时 confirm 新对象后 commit，再尽力删除旧 OSS 对象；旧对象删除失败不回滚、不新增错误码。不返回 Logo URL、不联动品牌知识 Markdown 知识项、不创建 `geo_brand_kb_task`。完整契约见 [`../2026-08-06-品牌形象编辑/SPEC.md`](../2026-08-06-品牌形象编辑/SPEC.md)。
+按 `project_id` 解析唯一目标品牌，读写 `geo_brand.brand_name`、`description`、`logo_oss_id`。PUT 要求 `brand_name`、`description`（1–500）必填；`logo_oss_id` 键必出现（`null` 表示清空）。换 Logo 时经 `confirm_oss_entities` 对 `confirm_batch`（bindings 单元素，`bizId=brand.id`）确认新对象后 commit，再尽力删除旧 OSS 对象；旧对象删除失败不回滚、不新增错误码。不返回 Logo URL、不联动品牌知识 Markdown 知识项、不创建 `geo_brand_kb_task`。完整契约见 [`../2026-08-06-品牌形象编辑/SPEC.md`](../2026-08-06-品牌形象编辑/SPEC.md)。
 
 ### 6.3 图片分组和图片
 
@@ -392,8 +391,8 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 
 1. 校验项目租户和目标品牌。
 2. 创建 `status=pending` 素材记录并 flush。
-3. 使用素材 ID 调用 OSS confirm。
-4. confirm 成功后提交。
+3. 经 `confirm_oss_entities` 调用 OSS confirm_batch（bindings 单元素，biz_id=素材 id）。
+4. confirm_batch 成功后提交。
 5. **不自动解析**；前端须另调 §7.4 `/parse` 并提交 multipart `file` 推进到 `ready` / `parse_failed`。
 
 响应 `data` 使用 `MaterialDetail`。创建后素材为 `pending`；解析成功只切换为 `ready`，不得由本接口自动创建 AI 知识重构任务；素材解析全文的向量化由后续向量化执行器以 `trigger_type=material_parsed` 处理（见 §18），不在本接口创建。
@@ -709,7 +708,7 @@ input_hash=<sha256>
 1. 请求级校验 `brand_id` 归属、`group_id` 规则与 `fileList`（含同项目 `oss_id` 去重）。
 2. 同一事务内创建全部 `KbImage` 并 flush，取得全部记录 id。
 3. 一次 OSS `confirm_batch(bindings=[{biz_id: image.id, oss_id}, ...])`；成功则一次 commit，失败则整批 rollback 并返回 `50220`。
-4. confirm 成功后 commit 失败返回 `50020`（对账）。
+4. confirm_batch 成功后 commit 失败返回 `50020`（对账）。
 
 目标品牌图片与竞品图片均**不创建向量任务**。
 
@@ -1054,7 +1053,7 @@ is_deleted = false
 
 ### 13.1 事务内完成
 
-- 素材创建记录和 OSS confirm 成功提交。
+- 素材创建记录和 OSS confirm_batch 成功提交。
 - 素材 OSS 删除成功、素材进入 `deleting` 与删除任务创建。
 - 人工知识版本、当前指针、锁定状态和 `kb_manual` 任务创建（整份 md 逐项保存一次 commit）。
 - 竞品字段、派生正文、哈希和任务创建。
@@ -1174,7 +1173,7 @@ backend/app/geo_generate/
 ### 17.2 OSS
 
 - 前端上传后的单个 `oss_id` 可以创建素材；图片经 `fileList` 一次创建。
-- 素材 `confirm` / 图片 `confirm_batch` 使用 flush 后的业务记录 ID。
+- 素材 / Logo / 图片 `confirm_batch` 使用 flush 后的业务记录 ID（生成域统一编排，禁止单对象 `confirm`）。
 - 确认失败时数据库不存在对应记录（图片为整批无残留）。
 - 确认成功后才提交记录。
 - 模拟“确认成功、commit 失败”时返回 `50020` 并记录对账字段。

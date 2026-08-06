@@ -18,7 +18,7 @@ from app.geo_generate.services import knowledge as knowledge_service
 from app.geo_generate.services.oss_confirmation import (
     commit_after_oss_confirm,
     commit_after_oss_delete,
-    confirm_oss_entity,
+    confirm_oss_entities,
     delete_oss_entity,
 )
 from app.geo_generate.services.parsers import (
@@ -62,7 +62,9 @@ def create_material(
         status="pending",
     )
     stamp_tenant_fields(row)
-    confirm_oss_entity(db, row, oss_id=payload.oss_id, confirmer=confirmer)
+    confirm_oss_entities(
+        db, items=[(row, payload.oss_id)], confirmer=confirmer
+    )
     commit_after_oss_confirm(db, biz_id=row.id, oss_id=payload.oss_id)
     db.refresh(row)
     return row

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 
 def get_oss_confirmer():
-    """返回具备 confirm / confirm_batch 的对象；与报告侧共用 get_oss_client()。"""
+    """返回具备 confirm_batch 的对象（生成域只使用 batch；客户端仍可能带 confirm 供报告侧）；与报告侧共用 get_oss_client()。"""
     from app.geo_monitoring.reports.oss_client import get_oss_client
 
     return get_oss_client()
