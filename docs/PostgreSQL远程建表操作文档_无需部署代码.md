@@ -1,6 +1,6 @@
 # PostgreSQL 远程建表操作文档（无需部署代码）
 
-适用范围：GEO-Platform 后端当前 Alembic 迁移链，目标版本 `geo_monitoring_0024`。
+适用范围：GEO-Platform 后端当前 Alembic 迁移链，目标版本 `geo_monitoring_0031`（legacy-schema-contract 收敛后的最终 schema）。
 
 本文档面向**尚未将项目代码部署到服务器、但已通过 Navicat 等工具连上远程 PostgreSQL** 的场景。你只需：
 
@@ -56,7 +56,7 @@
 ──────────                              ────────────────────────────
 （可选）重新生成 geo-platform_schema.sql
   ↓
-Navicat 打开该 SQL 并执行        ──→    空库 geo-platform 创建 27 张表
+Navicat 打开该 SQL 并执行        ──→    空库 geo-platform 创建 28 张表
   ↓                                     写入 alembic_version
 （可选）修正中文种子数据
   ↓
@@ -140,9 +140,9 @@ backend\.venv\Scripts\python.exe -m alembic -c backend\alembic.ini upgrade head 
 
 预期：
 
-- `heads` 输出 `geo_monitoring_0024 (head)`；
+- `heads` 输出 `geo_monitoring_0031 (head)`；
 - SQL 文件以 `BEGIN;` 开头、`COMMIT;` 结尾；
-- 含 `INSERT INTO geo_ai_platform` 与 `geo_monitoring_0024` 版本更新。
+- 含 `INSERT INTO geo_ai_platform` 与 `geo_monitoring_0031` 版本更新。
 
 ---
 
@@ -210,7 +210,7 @@ UPDATE geo_ai_platform SET platform_name = '文心一言'            WHERE platf
 SELECT version_num FROM alembic_version;
 ```
 
-预期：`geo_monitoring_0024`
+预期：`geo_monitoring_0031`
 
 ### 6.2 表数量
 
@@ -220,7 +220,7 @@ FROM information_schema.tables
 WHERE table_schema = 'public' AND table_type = 'BASE TABLE';
 ```
 
-预期：`27`（26 张业务表 + `alembic_version`）
+预期：`28`（27 张业务表 + `alembic_version`）
 
 ### 6.3 业务表清单
 
@@ -237,30 +237,31 @@ ORDER BY tablename;
 alembic_version
 geo_agent_execution
 geo_ai_platform
-geo_answer
-geo_answer_brand_result
-geo_answer_citation
-geo_answer_provider_brand_ranking
-geo_answer_reasoning
 geo_brand
 geo_brand_alias
+geo_brand_identity
+geo_brand_identity_alias
+geo_brand_sentiment_phrase
+geo_collection_attempt
 geo_core_keyword
 geo_domain_source_type
-geo_metric_snapshot
+geo_id_segment
 geo_monitor_project
 geo_monitor_run
 geo_monitor_schedule
 geo_monitor_schedule_execution_log
-geo_platform_analysis
+geo_observation
+geo_observation_analysis_state
+geo_observation_brand
+geo_observation_citation
+geo_platform_insight
 geo_prompt
-geo_prompt_competitiveness
 geo_prompt_library
 geo_prompt_set
 geo_project_draft
 geo_provider_batch
-geo_query_task
 geo_report
-geo_source_stat
+geo_run_brand_scope
 ```
 
 也可在 Navicat 左侧展开 **表**，目视确认上述表均存在。
@@ -338,13 +339,13 @@ REDIS_URL=redis://:<redis-password>@<redis-host>:6379/0
 
 ## 11. 后续代码部署到服务器
 
-正式部署后，服务器上也可使用 `alembic upgrade head` 做增量迁移。若远程库已通过本文档建好且 `alembic_version = geo_monitoring_0024`，首次部署不会重复建表；后续新增迁移只会从当前版本向后执行。
+正式部署后，服务器上也可使用 `alembic upgrade head` 做增量迁移。若远程库已通过本文档建好且 `alembic_version = geo_monitoring_0031`，首次部署不会重复建表；后续新增迁移只会从当前版本向后执行。
 
 ---
 
 ## 附录 A：表与字段说明（供 Navicat 对照）
 
-以下说明对应 `geo-platform_schema.sql` 将创建的表结构。所有业务表均继承一组**公共字段**（`alembic_version` 除外）。
+以下说明对应 `geo-platform_schema.sql` 将创建的表结构。除 `alembic_version`、**Observation 事实族**（`geo_observation` 及其品牌/引用/分析子表，见 A.3）和 `geo_id_segment` 外，业务表均继承一组**公共字段**。
 
 ### A.1 公共字段（业务表通用）
 
@@ -367,7 +368,7 @@ REDIS_URL=redis://:<redis-password>@<redis-host>:6379/0
 
 | 字段 | 说明 |
 |------|------|
-| version_num | 当前 Alembic 迁移版本号，预期 `geo_monitoring_0024` |
+| version_num | 当前 Alembic 迁移版本号，预期 `geo_monitoring_0031` |
 
 #### geo_monitor_project — 监测项目
 
@@ -484,80 +485,126 @@ REDIS_URL=redis://:<redis-password>@<redis-host>:6379/0
 | error_message / error_summary | 错误信息 |
 | started_at / completed_at / finished_at | 各阶段时间 |
 
-#### geo_query_task — 查询子任务
+### A.3 采集域与事实矩阵（迁移 geo_monitoring_0029）
+
+> Observation 事实族（`geo_observation` 及其品牌/引用/分析子表）为 SegmentIdBaseModel：ID 由 `geo_id_segment` 分配段号（100000000000–999999999999），表间均为**逻辑关联，无外键**。0031 将 `geo_observation_sentiment_phrase` 重命名为 `geo_brand_sentiment_phrase`（列与约束不变）。
+
+#### geo_observation — 回答观测（事实矩阵核心）
 
 | 字段 | 说明 |
 |------|------|
-| run_id | 所属运行 ID |
-| prompt_id | Prompt ID |
-| platform_code | AI 平台编码 |
-| idempotency_key | 幂等键，全局唯一 |
-| status | 状态：pending / queued / running / success / failed / cancelled |
-| key_slot | API Key 槽位 |
-| retry_count / attempt_count / max_attempts | 重试相关 |
-| request_json | 请求快照（JSONB） |
-| response_http_status | HTTP 状态码 |
-| error_code / error_message | 错误信息 |
-| latency_ms | 耗时（毫秒） |
-| queued_at / started_at / completed_at / finished_at | 时间戳 |
-| last_error_code / last_error_message | 最后一次错误 |
-| provider_request_id | 平台侧请求 ID |
-| provider_name / provider_task_id / provider_subtask_id | 第三方 provider 任务标识 |
-| provider_platform_code / provider_mode / provider_status | 第三方平台、模式与状态 |
-| provider_result_json / provider_error_message | 第三方原始结果与错误 |
-| provider_batch_id | 关联 `geo_provider_batch`，ProviderBatch 启用时有值 |
-
----
-
-### A.3 采集域（迁移 geo_monitoring_0002）
-
-#### geo_answer — AI 回答
-
-| 字段 | 说明 |
-|------|------|
-| task_id | 关联查询任务 ID，一对一 |
-| platform_code | 平台编码 |
-| prompt_id | Prompt ID |
-| raw_text | 原始回答文本 |
-| normalized_text | 规范化文本 |
-| model_name | 实际使用模型 |
-| prompt_tokens / completion_tokens / total_tokens | Token 用量 |
-| latency_ms | 采集耗时 |
+| id | 段号 ID（geo_id_segment 分配） |
+| project_id / run_id | 项目与运行（逻辑关联 geo_monitor_project / geo_monitor_run） |
+| prompt_id | Prompt ID（逻辑关联 geo_prompt，无外键） |
+| platform_code | 平台编码（逻辑关联 geo_ai_platform，无外键） |
+| status | `pending` / `running` / `success` / `failed` / `cancelled` |
+| is_valid / invalid_reason | 有效性判定与原因 |
+| contains_brand / contains_brand_match_json | 是否含品牌词及匹配信息（JSONB） |
+| raw_text / normalized_text | 原始与规范化文本 |
+| model_name / prompt_tokens / completion_tokens / total_tokens / latency_ms | 模型与 Token 用量 |
 | collected_at | 采集时间 |
-| raw_response_json | 原始响应（JSONB，可选） |
 | page_screenshot_url | 模力指数对话原文截图 URL |
 | provider_sentiment | provider 返回的整体情感，仅结构化保存合法值 |
+| reasoning_summary / reasoning_content | 推理摘要与完整推理内容 |
+| search_keywords / raw_response_json | 搜索关键词与原始响应（JSONB） |
+| normalization_version | 归一化版本 |
 
-#### geo_answer_citation — 回答引用来源
+约束：`run_id + prompt_id + platform_code` 唯一。
+
+#### geo_collection_attempt — 采集尝试
 
 | 字段 | 说明 |
 |------|------|
-| answer_id | 所属回答 ID |
-| citation_no | 引用序号 |
-| title | 来源标题 |
-| url | 来源 URL |
-| domain | 来源域名 |
+| observation_id | 所属 Observation ID（逻辑关联，无外键） |
+| attempt_no | 尝试序号，observation 内唯一 |
+| provider_batch_id | 关联 `geo_provider_batch`（逻辑关联） |
+| provider_request_id / provider_task_id / provider_subtask_id | provider 请求 / 任务 / 子任务标识 |
+| provider_platform_code / provider_mode | provider 平台与模式 |
+| request_json / provider_result_json | 请求与结果原文（JSONB） |
+| response_http_status / provider_status | HTTP 状态码与 provider 状态 |
+| error_code / error_message | 错误信息 |
+| started_at / finished_at | 起止时间 |
+
+#### geo_observation_citation — 回答引用来源
+
+| 字段 | 说明 |
+|------|------|
+| observation_id | 所属 Observation ID（逻辑关联，无外键） |
+| citation_no | 引用序号，observation 内唯一 |
+| title / url / domain | 来源标题、URL、域名 |
+| normalized_url / normalized_domain | 归一化 URL 与域名 |
 | source_type | 来源类型 |
-| quoted_text | 引用片段 |
-| site_name | 引用站点名称 |
-| icon_url | 引用站点图标 URL |
+| classifier_version | 分类器版本 |
+| quoted_text / site_name / icon_url | 引用片段、站点名称、站点图标 |
 | is_citation | 是否为正文引用；`false` 表示参考资料来源 |
 
-#### geo_answer_brand_result — 回答品牌识别结果
+#### geo_brand_identity — 品牌身份（归一化品牌字典）
 
 | 字段 | 说明 |
 |------|------|
-| answer_id | 所属回答 ID |
-| brand_id | 品牌 ID |
-| is_mentioned | 是否提及 |
-| mention_count | 提及次数 |
-| first_position | 首次出现位置 |
-| sentiment | 情感标签 |
-| context_json | 上下文证据（JSONB） |
+| project_id | 项目 ID |
+| configured_brand_id | 关联配置品牌 `geo_brand.id`，可为空（逻辑关联） |
+| canonical_key | 规范化品牌键，项目 + 归一化版本内唯一 |
+| display_name | 展示名 |
+| identity_type | `configured`（配置品牌）/ `provider_only`（仅 provider 出现） |
+| normalization_version | 归一化版本 |
+
+#### geo_brand_identity_alias — 品牌身份别名
+
+| 字段 | 说明 |
+|------|------|
+| project_id / brand_identity_id | 项目与品牌身份（逻辑关联，无外键） |
+| raw_name | provider 原始品牌名 |
+| normalized_alias_key | 规范化别名键，项目 + 版本内唯一 |
+| alias_source | 别名来源 |
+| normalization_version | 归一化版本 |
+
+#### geo_run_brand_scope — Run 品牌范围快照
+
+| 字段 | 说明 |
+|------|------|
+| run_id | 运行 ID |
+| brand_identity_id | 品牌身份 ID（逻辑关联，无外键） |
+| configured_brand_id_snapshot / brand_key_snapshot / display_name_snapshot | 配置快照 |
+| brand_role | `target` / `competitor` / `provider_only` |
+| is_configured / is_active | 是否配置、是否激活 |
+
+#### geo_observation_brand — Observation × 品牌识别结果
+
+| 字段 | 说明 |
+|------|------|
+| observation_id / run_brand_scope_id | 观测与品牌范围（逻辑关联，无外键） |
+| is_mentioned / mention_count | 是否提及与提及次数 |
+| first_position / rank_no / rank_source / rank_source_detail | 首现位置与排名 |
+| in_provider_global_ranking | 是否出现在 provider 全局排名 |
+| sentiment_label | 情感标签 |
+| source_rank_json | 来源排名原文（JSONB） |
+| analysis_version | 分析版本 |
+
+#### geo_brand_sentiment_phrase — 品牌情感短语
+
+| 字段 | 说明 |
+|------|------|
+| observation_brand_id | 所属观测品牌（逻辑关联，无外键） |
+| sentiment | `positive` / `negative` / `neutral` |
+| raw_phrase / normalized_phrase | 原始与规范化短语 |
+| evidence_text | 证据文本 |
+| confidence | 置信度 |
+| extraction_model_provider / extraction_model_name / extraction_version | 抽取模型与版本 |
+
+#### geo_observation_analysis_state — 观测分析状态
+
+| 字段 | 说明 |
+|------|------|
+| observation_id / observation_brand_id | 观测与品牌；brand / citation 分析 brand_id 为空，sentiment 分析非空 |
+| analyzer_code | `brand` / `citation` / `sentiment` |
+| status | `pending` / `running` / `success` / `failed` / `skipped` |
+| analysis_version / error_code / error_message | 分析版本与错误 |
+| started_at / finished_at | 起止时间 |
 
 ---
 
-### A.4 分析域（迁移 geo_monitoring_0003）
+### A.4 分析域与 ID 号段（迁移 geo_monitoring_0003 / 0029）
 
 #### geo_agent_execution — Agent 执行记录
 
@@ -575,65 +622,28 @@ REDIS_URL=redis://:<redis-password>@<redis-host>:6379/0
 | error_message | 错误信息 |
 | started_at / finished_at | 执行时间 |
 
-#### geo_platform_analysis — 平台级分析汇总
+#### geo_platform_insight — 平台级洞察
 
 | 字段 | 说明 |
 |------|------|
-| run_id | 运行 ID |
-| platform_code | 平台编码 |
-| valid_answer_count | 有效回答数 |
-| data_completeness_rate | 数据完整率 |
-| brand_mention_count / brand_mention_rate | 品牌提及次数/率 |
-| brand_first_count / brand_first_rate | 品牌首位次数/率 |
-| brand_first_among_mentions_rate | 提及中首位占比 |
-| top_competitors | Top 竞品（JSONB） |
-| top_sources | Top 来源（JSONB） |
-| prompt_competitiveness_summary | Prompt 竞争力摘要（JSONB） |
-| improvement_json / summary_json | 改进建议与摘要（JSONB） |
-| status | 分析状态 |
+| run_id / platform_code | 运行与平台（逻辑关联，无外键） |
+| insight_code | 洞察编码，run + 平台 + 分析版本内唯一 |
+| analysis_version | 分析版本 |
+| status | `pending` / `running` / `success` / `failed` / `skipped` |
+| content_json | 洞察内容（JSONB） |
+| model_provider / model_name | 使用的 LLM |
+| error_code / error_message | 错误信息 |
 
-#### geo_metric_snapshot — 指标快照
+#### geo_id_segment — ID 号段（事实矩阵段号分配）
 
 | 字段 | 说明 |
 |------|------|
-| project_id / run_id | 项目与运行 |
-| platform_code | 平台，可为空表示汇总 |
-| prompt_id | Prompt，可为空 |
-| metric_code | 指标编码 |
-| numerator / denominator | 分子/分母 |
-| metric_value | 指标值 |
-| metric_json | 扩展指标数据（JSONB） |
-| snapshot_at | 快照时间 |
-| prompt_set_version | Prompt 集版本（趋势可比口径） |
-| is_comparable | 是否可用于趋势对比 |
-| completeness_rate | 完整率 |
-
-#### geo_prompt_competitiveness — Prompt 竞争力
-
-| 字段 | 说明 |
-|------|------|
-| run_id / prompt_id / platform_code | 维度键 |
-| target_mentioned | 目标品牌是否被提及 |
-| target_rank | 目标品牌排名 |
-| target_first | 目标是否首位 |
-| competitors_json | 竞品表现（JSONB） |
-| position_label | 位置标签 |
-| competitiveness_score | 竞争力得分 |
-| evidence_json | 证据（JSONB） |
-
-#### geo_source_stat — 引用来源统计
-
-| 字段 | 说明 |
-|------|------|
-| run_id | 运行 ID |
-| platform_code | 平台，可为空 |
-| domain | 来源域名 |
-| source_name | 来源名称 |
-| source_type | 来源类型 |
-| citation_count | 引用次数 |
-| brand_related_count | 品牌相关引用次数 |
-| share_rate | 占比 |
-| rank_no | 排名 |
+| biz_tag / namespace | 业务标签与号段命名空间（10-99），联合主键 |
+| range_start / range_end | 号段范围，`range_start = namespace × 10^10` |
+| next_value | 下一可用值 |
+| segment_size | 段大小（固定 10000） |
+| version | 乐观锁版本 |
+| updated_at | 更新时间 |
 
 ---
 
@@ -718,7 +728,7 @@ REDIS_URL=redis://:<redis-password>@<redis-host>:6379/0
 | raw_submit_json / raw_status_json / raw_result_json | 提交、轮询、回调或结果原文（JSONB） |
 | error_message | 批次级错误信息 |
 
-`geo_query_task.provider_batch_id` 指向该表；ProviderBatch 启用时，worker 可按批次提交、轮询和刷新 run/task 聚合。
+`geo_collection_attempt.provider_batch_id` 指向该表（逻辑关联）；ProviderBatch 启用时，worker 可按批次提交、轮询，并刷新 run / Observation 聚合。
 
 ---
 
@@ -754,34 +764,6 @@ REDIS_URL=redis://:<redis-password>@<redis-host>:6379/0
 
 ---
 
-### A.11 回答推理与第三方排名（迁移 geo_monitoring_0020 / 0021）
-
-#### geo_answer_reasoning — 回答推理过程
-
-| 字段 | 说明 |
-|------|------|
-| answer_id | 回答 ID，一对一唯一 |
-| provider_name | provider 名称 |
-| reasoning_summary | 推理摘要 |
-| reasoning_content | provider 返回的完整推理内容 |
-
-#### geo_answer_provider_brand_ranking — 第三方品牌排名
-
-| 字段 | 说明 |
-|------|------|
-| answer_id | 回答 ID |
-| provider_name | provider 名称 |
-| brand_id | 匹配到的品牌 ID，可为空 |
-| provider_brand_name / normalized_brand_name | provider 原始品牌名与规范化品牌名 |
-| is_target | 是否目标品牌 |
-| in_competitor_rankings / in_all_rankings | 来源列表标记 |
-| mention_position / competitor_rank / all_rank | provider 各来源排名 |
-| effective_rank / effective_rank_source | 对外使用的有效排名及来源 |
-| rank_conflict | 多来源排名是否冲突 |
-| normalization_version | 排名归一化版本 |
-
----
-
 ### A.12 全局域名来源类型缓存（迁移 geo_monitoring_0022 / 0023）
 
 #### geo_domain_source_type — 域名来源类型缓存
@@ -799,7 +781,7 @@ REDIS_URL=redis://:<redis-password>@<redis-host>:6379/0
 
 ### A.13 正文引用标记（迁移 geo_monitoring_0024）
 
-`geo_answer_citation.is_citation` 标记来源是否为正文引用：`true` 表示正文引用，`false` 表示参考资料来源。历史行通过默认值 `true` 对齐既有口径。
+`geo_observation_citation.is_citation` 标记来源是否为正文引用：`true` 表示正文引用，`false` 表示参考资料来源。历史行通过默认值 `true` 对齐既有口径（0031 后旧 `geo_answer_citation` 已删除）。
 
 ---
 
@@ -810,22 +792,24 @@ geo_monitor_project
   ├── geo_brand → geo_brand_alias
   ├── geo_core_keyword
   ├── geo_prompt_set → geo_prompt
-  ├── geo_monitor_schedule
+  ├── geo_monitor_schedule → geo_monitor_schedule_execution_log
+  ├── geo_report
   └── geo_monitor_run
         ├── geo_provider_batch
-        ├── geo_query_task → geo_answer → geo_answer_citation
-        │                              ├── geo_answer_brand_result
-        │                              ├── geo_answer_reasoning
-        │                              └── geo_answer_provider_brand_ranking
         ├── geo_agent_execution
-        ├── geo_platform_analysis
-        ├── geo_metric_snapshot
-        ├── geo_prompt_competitiveness
-        ├── geo_source_stat
         └── geo_report
-  └── geo_monitor_schedule → geo_monitor_schedule_execution_log
 
-geo_ai_platform ← 被 geo_query_task / geo_answer / geo_platform_analysis 等引用
+Observation 事实矩阵（逻辑关联，无外键；id 由 geo_id_segment 分配段号）
+geo_monitor_run ── geo_observation ── geo_collection_attempt → geo_provider_batch
+                          ├── geo_observation_citation
+                          ├── geo_observation_brand ── geo_brand_sentiment_phrase
+                          ├── geo_observation_analysis_state
+                          └── geo_platform_insight（直接关联 run）
+geo_brand_identity → geo_brand_identity_alias → geo_run_brand_scope → geo_observation_brand
+  （geo_brand_identity.configured_brand_id 逻辑关联 geo_brand）
+
+geo_ai_platform ← geo_observation.platform_code 逻辑引用
+geo_prompt ← geo_observation.prompt_id 逻辑引用
 geo_prompt_library ← 监测设置保存时可作为问题模板来源
 geo_domain_source_type ← 全局域名来源类型缓存，分析阶段复用
 geo_project_draft ← 创建向导草稿，按 draft_key 读取/更新，不直接外键关联项目

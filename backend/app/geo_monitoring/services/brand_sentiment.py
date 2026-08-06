@@ -15,7 +15,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.id_generator_runtime import next_segment_ids
-from app.core.timezone import now_store
 from app.geo_monitoring.agents.llm import (
     AgentLLMFailure,
     AgentLLMRequest,
@@ -25,35 +24,22 @@ from app.geo_monitoring.agents.schemas import BrandSentimentPhrasesLLMOutput
 from app.geo_monitoring.analysis.metrics import compute_rate
 from app.geo_monitoring.models import (
     AIPlatform,
-    Answer,
     Brand,
-    BrandSentimentExtraction,
-    BrandSentimentPhrase,
     MonitorRun,
     Prompt,
 )
-from app.geo_monitoring.analysis.scopes import (
-    BRAND_METRIC_SCOPE,
-    CALCULATION_VERSION,
-)
 from app.geo_monitoring.observation_models import (
     BrandIdentityAlias,
+    BrandSentimentPhrase,
     Observation,
     ObservationBrand,
-    ObservationSentimentPhrase,
     RunBrandScope,
 )
 from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.schemas import SentimentLabel
-from app.geo_monitoring.services.analysis import MetricSnapshot
-from app.geo_monitoring.services.analysis_scope import (
-    resolve_history_scope,
-    scope_payload,
-)
 from app.geo_monitoring.services.metric_engine import aggregate_metrics
 from app.geo_monitoring.services.observation_readers import (
     decimal_str,
-    resolve_reader_scope,
 )
 from app.geo_monitoring.services.observation_scope import (
     ObservationScope,
@@ -66,11 +52,8 @@ from app.geo_monitoring.services.projects import require_active_project
 
 logger = logging.getLogger(__name__)
 
-METRIC_POSITIVE = "brand_sentiment_positive_rate"
-METRIC_NEGATIVE = "brand_sentiment_negative_rate"
 AGENT_CODE = "extract_brand_sentiment_phrases"
 TEMPLATE_KEY = "extract_brand_sentiment_phrases"
-SKIP_REASON_CONTAINS_BRAND_FALSE = "query_task_contains_brand_false"
 MIN_SENTIMENT_PHRASE_CONFIDENCE = Decimal("0.50")
 CURRENT_SENTIMENT_ANALYSIS_VERSION = 1
 
@@ -219,7 +202,7 @@ def persist_observation_brand_sentiment_success(
 
     ids = next_segment_ids(len(filtered)) if filtered else []
     rows = [
-        ObservationSentimentPhrase(
+        BrandSentimentPhrase(
             id=fact_id,
             observation_brand_id=observation_brand.id,
             sentiment=item["sentiment"],
@@ -292,299 +275,6 @@ def _evidence_in_answer(evidence_text: str, answer_text: str) -> bool:
 
 def _disable_thinking_extra_body() -> dict[str, bool]:
     return {"enable_thinking": False}
-
-
-def _find_extraction(
-    db: Session, *, answer_id: int, brand_id: int
-) -> BrandSentimentExtraction | None:
-    return db.execute(
-        select(BrandSentimentExtraction).where(
-            BrandSentimentExtraction.answer_id == answer_id,
-            BrandSentimentExtraction.brand_id == brand_id,
-            BrandSentimentExtraction.is_deleted.is_(False),
-        )
-    ).scalar_one_or_none()
-
-
-def _upsert_extraction(
-    db: Session,
-    *,
-    project_id: int,
-    run_id: int,
-    answer_id: int,
-    prompt_id: int,
-    platform_code: str,
-    brand_id: int,
-    status: str,
-    matched_alias: str | None,
-    positive_phrase_count: int,
-    negative_phrase_count: int,
-    error_message: str | None,
-    started_at: datetime | None,
-    finished_at: datetime | None,
-) -> BrandSentimentExtraction:
-    existing = _find_extraction(db, answer_id=answer_id, brand_id=brand_id)
-    if existing is None:
-        row = BrandSentimentExtraction(
-            project_id=project_id,
-            run_id=run_id,
-            answer_id=answer_id,
-            prompt_id=prompt_id,
-            platform_code=platform_code,
-            brand_id=brand_id,
-            status=status,
-            matched_alias=matched_alias,
-            positive_phrase_count=positive_phrase_count,
-            negative_phrase_count=negative_phrase_count,
-            error_message=error_message,
-            started_at=started_at,
-            finished_at=finished_at,
-        )
-        db.add(row)
-        return row
-    existing.project_id = project_id
-    existing.run_id = run_id
-    existing.prompt_id = prompt_id
-    existing.platform_code = platform_code
-    existing.status = status
-    existing.matched_alias = matched_alias
-    existing.positive_phrase_count = positive_phrase_count
-    existing.negative_phrase_count = negative_phrase_count
-    existing.error_message = error_message
-    existing.started_at = started_at
-    existing.finished_at = finished_at
-    existing.is_deleted = False
-    existing.deleted_at = None
-    return existing
-
-
-def _replace_phrases_for_answer(
-    db: Session,
-    *,
-    project_id: int,
-    run_id: int,
-    answer_id: int,
-    prompt_id: int,
-    platform_code: str,
-    brand_id: int,
-    items: list[dict[str, Any]],
-    model_provider: str | None,
-    model_name: str | None,
-) -> tuple[int, int]:
-    existing_rows = list(
-        db.execute(
-            select(BrandSentimentPhrase).where(
-                BrandSentimentPhrase.answer_id == answer_id,
-                BrandSentimentPhrase.brand_id == brand_id,
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for row in existing_rows:
-        db.delete(row)
-    db.flush()
-
-    seen: set[tuple[str, str]] = set()
-    positive = 0
-    negative = 0
-    for item in items:
-        sentiment = str(item["sentiment"])
-        normalized = _normalize_phrase(str(item["normalized_phrase"]))
-        raw_phrase = _normalize_phrase(str(item["raw_phrase"]))
-        if not normalized or not raw_phrase:
-            continue
-        key = (sentiment, normalized)
-        if key in seen:
-            continue
-        seen.add(key)
-        db.add(
-            BrandSentimentPhrase(
-                project_id=project_id,
-                run_id=run_id,
-                answer_id=answer_id,
-                prompt_id=prompt_id,
-                platform_code=platform_code,
-                brand_id=brand_id,
-                sentiment=sentiment,
-                raw_phrase=raw_phrase[:100],
-                normalized_phrase=normalized[:100],
-                evidence_text=str(item["evidence_text"]),
-                confidence=Decimal(str(item["confidence"])),
-                extraction_model_provider=model_provider,
-                extraction_model_name=model_name,
-            )
-        )
-        if sentiment == "positive":
-            positive += 1
-        elif sentiment == "negative":
-            negative += 1
-    return positive, negative
-
-
-def _find_metric_snapshot(
-    db: Session,
-    *,
-    project_id: int,
-    run_id: int,
-    metric_code: str,
-    platform_code: str,
-    brand_id: int,
-) -> MetricSnapshot | None:
-    return db.execute(
-        select(MetricSnapshot).where(
-            MetricSnapshot.project_id == project_id,
-            MetricSnapshot.run_id == run_id,
-            MetricSnapshot.metric_code == metric_code,
-            MetricSnapshot.platform_code == platform_code,
-            MetricSnapshot.brand_id == brand_id,
-            MetricSnapshot.prompt_id.is_(None),
-        )
-    ).scalar_one_or_none()
-
-
-def _save_metric_snapshot(
-    db: Session,
-    *,
-    project_id: int,
-    run_id: int,
-    platform_code: str,
-    brand_id: int,
-    metric_code: str,
-    numerator: int,
-    denominator: int,
-    metric_json: dict[str, Any],
-    prompt_set_version: str,
-) -> None:
-    rate = compute_rate(numerator, denominator)
-    payload = {
-        "project_id": project_id,
-        "run_id": run_id,
-        "platform_code": platform_code,
-        "brand_id": brand_id,
-        "prompt_id": None,
-        "metric_code": metric_code,
-        "numerator": Decimal(numerator),
-        "denominator": Decimal(denominator),
-        "metric_value": rate,
-        "metric_json": metric_json,
-        "prompt_set_version": prompt_set_version,
-        "is_comparable": True,
-        "completeness_rate": Decimal("1") if denominator > 0 else Decimal("0"),
-        "snapshot_at": now_store(),
-    }
-    existing = _find_metric_snapshot(
-        db,
-        project_id=project_id,
-        run_id=run_id,
-        metric_code=metric_code,
-        platform_code=platform_code,
-        brand_id=brand_id,
-    )
-    if existing is None:
-        db.add(MetricSnapshot(**payload))
-        return
-    for key, value in payload.items():
-        setattr(existing, key, value)
-    existing.is_deleted = False
-    existing.deleted_at = None
-
-
-def _write_platform_metrics(
-    db: Session,
-    *,
-    project_id: int,
-    run_id: int,
-    brand_id: int,
-    prompt_set_version: str,
-    platform_codes: list[str],
-) -> None:
-    extractions = list(
-        db.execute(
-            select(BrandSentimentExtraction).where(
-                BrandSentimentExtraction.run_id == run_id,
-                BrandSentimentExtraction.brand_id == brand_id,
-                BrandSentimentExtraction.is_deleted.is_(False),
-            )
-        )
-        .scalars()
-        .all()
-    )
-    phrases = list(
-        db.execute(
-            select(BrandSentimentPhrase).where(
-                BrandSentimentPhrase.run_id == run_id,
-                BrandSentimentPhrase.brand_id == brand_id,
-                BrandSentimentPhrase.is_deleted.is_(False),
-            )
-        )
-        .scalars()
-        .all()
-    )
-    phrase_answers = {
-        (row.platform_code, row.sentiment, row.answer_id) for row in phrases
-    }
-
-    for platform_code in platform_codes:
-        platform_extractions = [
-            row for row in extractions if row.platform_code == platform_code
-        ]
-        success_rows = [row for row in platform_extractions if row.status == "success"]
-        failed_count = sum(1 for row in platform_extractions if row.status == "failed")
-        evaluable = len(success_rows)
-        positive_answers = {
-            answer_id
-            for code, sentiment, answer_id in phrase_answers
-            if code == platform_code and sentiment == "positive"
-        }
-        negative_answers = {
-            answer_id
-            for code, sentiment, answer_id in phrase_answers
-            if code == platform_code and sentiment == "negative"
-        }
-        prompt_ids = sorted({row.prompt_id for row in success_rows})
-        total_attempted = len(platform_extractions)
-        # Task 5 平台契约：每条快照 metric_json 必须含版本 + 作用域 + 样本池三计数。
-        # 情感指标按品牌作用域（organic_brand）落库；样本池口径以情感提取为准：
-        # 成功提取数即自然品牌池，未成功（失败/跳过）计入排除池。
-        metric_json = {
-            "calculation_version": CALCULATION_VERSION,
-            "metric_scope": BRAND_METRIC_SCOPE,
-            "valid_answer_count": total_attempted,
-            "brand_metric_answer_count": evaluable,
-            "excluded_brand_answer_count": total_attempted - evaluable,
-            "evaluable_answer_count": evaluable,
-            "positive_answer_count": len(positive_answers),
-            "negative_answer_count": len(negative_answers),
-            "extraction_failed_count": failed_count,
-            "prompt_ids": prompt_ids,
-            "prompt_type_filter": None,
-            "daily_latest_run": True,
-        }
-        _save_metric_snapshot(
-            db,
-            project_id=project_id,
-            run_id=run_id,
-            platform_code=platform_code,
-            brand_id=brand_id,
-            metric_code=METRIC_POSITIVE,
-            numerator=len(positive_answers),
-            denominator=evaluable,
-            metric_json=metric_json,
-            prompt_set_version=prompt_set_version,
-        )
-        _save_metric_snapshot(
-            db,
-            project_id=project_id,
-            run_id=run_id,
-            platform_code=platform_code,
-            brand_id=brand_id,
-            metric_code=METRIC_NEGATIVE,
-            numerator=len(negative_answers),
-            denominator=evaluable,
-            metric_json=metric_json,
-            prompt_set_version=prompt_set_version,
-        )
 
 
 def _brand_terms_for_scope(
@@ -870,301 +560,6 @@ async def extract_observation_brand_sentiments_for_run(
         db.commit()
         extracted_count += 1
 
-    return {
-        "extracted_count": extracted_count,
-        "failed_count": failed_count,
-        "skipped_count": skipped_count,
-    }
-
-
-async def extract_brand_sentiment_for_run(
-    db: Session,
-    *,
-    run_id: int,
-    project_id: int,
-    brand_id: int,
-    brand_name: str,
-    aliases: tuple[str, ...],
-    platform_codes: list[str],
-    prompt_set_version: str,
-    answers: list[dict[str, Any]],
-    llm_client: LLMClientProtocol,
-) -> dict[str, Any]:
-    """按 Run 冻结的 contains_brand 快照提取情绪短语并落库。
-
-    准入只读 item["contains_brand"] 严格 True；失败只写 extraction=failed，
-    不抛出、不改主 run 状态。matched_alias 保留列兼容历史，新记录写 null。
-    """
-    prompt_ids = sorted({int(item["prompt_id"]) for item in answers})
-    prompts = {
-        row.id: row
-        for row in db.execute(select(Prompt).where(Prompt.id.in_(prompt_ids or [-1])))
-        .scalars()
-        .all()
-    }
-
-    extracted_count = 0
-    failed_count = 0
-    skipped_count = 0
-
-    for item in answers:
-        answer_id = int(item["answer_id"])
-        prompt_id = int(item["prompt_id"])
-        platform_code = str(item["platform_code"])
-        answer_text = str(item.get("normalized_text") or "")
-        prompt = prompts.get(prompt_id)
-        if prompt is None:
-            started = now_store()
-            _upsert_extraction(
-                db,
-                project_id=project_id,
-                run_id=run_id,
-                answer_id=answer_id,
-                prompt_id=prompt_id,
-                platform_code=platform_code,
-                brand_id=brand_id,
-                status="skipped",
-                matched_alias=None,
-                positive_phrase_count=0,
-                negative_phrase_count=0,
-                error_message="prompt_missing",
-                started_at=started,
-                finished_at=now_store(),
-            )
-            _replace_phrases_for_answer(
-                db,
-                project_id=project_id,
-                run_id=run_id,
-                answer_id=answer_id,
-                prompt_id=prompt_id,
-                platform_code=platform_code,
-                brand_id=brand_id,
-                items=[],
-                model_provider=None,
-                model_name=None,
-            )
-            skipped_count += 1
-            continue
-        if item["contains_brand"] is not True:
-            started = now_store()
-            _upsert_extraction(
-                db,
-                project_id=project_id,
-                run_id=run_id,
-                answer_id=answer_id,
-                prompt_id=prompt_id,
-                platform_code=platform_code,
-                brand_id=brand_id,
-                status="skipped",
-                matched_alias=None,
-                positive_phrase_count=0,
-                negative_phrase_count=0,
-                error_message=SKIP_REASON_CONTAINS_BRAND_FALSE,
-                started_at=started,
-                finished_at=now_store(),
-            )
-            _replace_phrases_for_answer(
-                db,
-                project_id=project_id,
-                run_id=run_id,
-                answer_id=answer_id,
-                prompt_id=prompt_id,
-                platform_code=platform_code,
-                brand_id=brand_id,
-                items=[],
-                model_provider=None,
-                model_name=None,
-            )
-            skipped_count += 1
-            continue
-
-        started = now_store()
-        request = AgentLLMRequest(
-            template_key=TEMPLATE_KEY,
-            variables={
-                "brand_name": brand_name,
-                "aliases": "、".join(aliases) if aliases else "无",
-                "prompt_type": prompt.prompt_type,
-                "platform_code": platform_code,
-                "prompt_text": prompt.prompt_text,
-                "answer_text": answer_text,
-                "answer_id": str(answer_id),
-            },
-            output_schema=BrandSentimentPhrasesLLMOutput,
-            agent_code=AGENT_CODE,
-            request_id=f"run-{run_id}-answer-{answer_id}-{AGENT_CODE}",
-            extra_body=_disable_thinking_extra_body(),
-        )
-        try:
-            result = await llm_client.generate_structured(request)
-        except Exception as exc:  # noqa: BLE001 - 隔离增强分析失败
-            logger.warning(
-                "brand sentiment extract raised run_id=%s answer_id=%s err=%s",
-                run_id,
-                answer_id,
-                type(exc).__name__,
-            )
-            _upsert_extraction(
-                db,
-                project_id=project_id,
-                run_id=run_id,
-                answer_id=answer_id,
-                prompt_id=prompt_id,
-                platform_code=platform_code,
-                brand_id=brand_id,
-                status="failed",
-                matched_alias=None,
-                positive_phrase_count=0,
-                negative_phrase_count=0,
-                error_message=str(exc)[:500],
-                started_at=started,
-                finished_at=now_store(),
-            )
-            _replace_phrases_for_answer(
-                db,
-                project_id=project_id,
-                run_id=run_id,
-                answer_id=answer_id,
-                prompt_id=prompt_id,
-                platform_code=platform_code,
-                brand_id=brand_id,
-                items=[],
-                model_provider=None,
-                model_name=None,
-            )
-            failed_count += 1
-            continue
-
-        finished = now_store()
-        if isinstance(result, AgentLLMFailure):
-            _upsert_extraction(
-                db,
-                project_id=project_id,
-                run_id=run_id,
-                answer_id=answer_id,
-                prompt_id=prompt_id,
-                platform_code=platform_code,
-                brand_id=brand_id,
-                status="failed",
-                matched_alias=None,
-                positive_phrase_count=0,
-                negative_phrase_count=0,
-                error_message=(result.error_message or result.error_code)[:500],
-                started_at=started,
-                finished_at=finished,
-            )
-            _replace_phrases_for_answer(
-                db,
-                project_id=project_id,
-                run_id=run_id,
-                answer_id=answer_id,
-                prompt_id=prompt_id,
-                platform_code=platform_code,
-                brand_id=brand_id,
-                items=[],
-                model_provider=None,
-                model_name=None,
-            )
-            failed_count += 1
-            continue
-
-        parsed = result.parsed
-        assert isinstance(parsed, BrandSentimentPhrasesLLMOutput)
-        item_payloads: list[dict[str, Any]] = []
-        invalid_evidence_count = 0
-        for phrase in parsed.items:
-            if phrase.sentiment.value not in {"positive", "negative"}:
-                continue
-            evidence = str(phrase.evidence_text or "")
-            if not _evidence_in_answer(evidence, answer_text):
-                invalid_evidence_count += 1
-                continue
-            item_payloads.append(
-                {
-                    "sentiment": phrase.sentiment.value,
-                    "raw_phrase": phrase.raw_phrase,
-                    "normalized_phrase": phrase.normalized_phrase,
-                    "evidence_text": evidence,
-                    "confidence": phrase.confidence,
-                }
-            )
-
-        # LLM 返回了条目但全部证据非法：视为无效输出，记 failed 并清空旧短语
-        if parsed.items and not item_payloads and invalid_evidence_count > 0:
-            _upsert_extraction(
-                db,
-                project_id=project_id,
-                run_id=run_id,
-                answer_id=answer_id,
-                prompt_id=prompt_id,
-                platform_code=platform_code,
-                brand_id=brand_id,
-                status="failed",
-                matched_alias=None,
-                positive_phrase_count=0,
-                negative_phrase_count=0,
-                error_message=(
-                    f"invalid evidence_text: {invalid_evidence_count} item(s) "
-                    "not found in answer"
-                )[:500],
-                started_at=started,
-                finished_at=finished,
-            )
-            _replace_phrases_for_answer(
-                db,
-                project_id=project_id,
-                run_id=run_id,
-                answer_id=answer_id,
-                prompt_id=prompt_id,
-                platform_code=platform_code,
-                brand_id=brand_id,
-                items=[],
-                model_provider=None,
-                model_name=None,
-            )
-            failed_count += 1
-            continue
-
-        positive_count, negative_count = _replace_phrases_for_answer(
-            db,
-            project_id=project_id,
-            run_id=run_id,
-            answer_id=answer_id,
-            prompt_id=prompt_id,
-            platform_code=platform_code,
-            brand_id=brand_id,
-            items=item_payloads,
-            model_provider=None,
-            model_name=result.model,
-        )
-        _upsert_extraction(
-            db,
-            project_id=project_id,
-            run_id=run_id,
-            answer_id=answer_id,
-            prompt_id=prompt_id,
-            platform_code=platform_code,
-            brand_id=brand_id,
-            status="success",
-            matched_alias=None,
-            positive_phrase_count=positive_count,
-            negative_phrase_count=negative_count,
-            error_message=None,
-            started_at=started,
-            finished_at=finished,
-        )
-        extracted_count += 1
-
-    db.flush()
-    _write_platform_metrics(
-        db,
-        project_id=project_id,
-        run_id=run_id,
-        brand_id=brand_id,
-        prompt_set_version=prompt_set_version,
-        platform_codes=platform_codes,
-    )
-    db.commit()
     return {
         "extracted_count": extracted_count,
         "failed_count": failed_count,
@@ -1499,18 +894,18 @@ def list_brand_sentiment_phrases(
             Observation.platform_code.in_(scope.platform_codes or ("__none__",))
         )
     if sentiment_value:
-        conditions.append(ObservationSentimentPhrase.sentiment == sentiment_value)
+        conditions.append(BrandSentimentPhrase.sentiment == sentiment_value)
     if keyword_value:
         like = f"%{keyword_value}%"
         conditions.append(
-            ObservationSentimentPhrase.normalized_phrase.like(like)
-            | ObservationSentimentPhrase.raw_phrase.like(like)
+            BrandSentimentPhrase.normalized_phrase.like(like)
+            | BrandSentimentPhrase.raw_phrase.like(like)
         )
 
     phrase_rows = list(
         db.execute(
             select(
-                ObservationSentimentPhrase,
+                BrandSentimentPhrase,
                 Observation.id,
                 Observation.platform_code,
                 Observation.prompt_id,
@@ -1519,7 +914,7 @@ def list_brand_sentiment_phrases(
             .join(
                 ObservationBrand,
                 ObservationBrand.id
-                == ObservationSentimentPhrase.observation_brand_id,
+                == BrandSentimentPhrase.observation_brand_id,
             )
             .join(Observation, Observation.id == ObservationBrand.observation_id)
             .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
@@ -1644,7 +1039,7 @@ def list_brand_sentiment_phrase_answers(
         Observation.is_valid.is_(True),
         RunBrandScope.configured_brand_id_snapshot == target_brand.id,
         RunBrandScope.brand_role == "target",
-        ObservationSentimentPhrase.normalized_phrase == phrase_value,
+        BrandSentimentPhrase.normalized_phrase == phrase_value,
     ]
     if scope.prompt_ids is not None:
         conditions.append(Observation.prompt_id.in_(scope.prompt_ids or (-1,)))
@@ -1653,29 +1048,29 @@ def list_brand_sentiment_phrase_answers(
             Observation.platform_code.in_(scope.platform_codes or ("__none__",))
         )
     if sentiment_value:
-        conditions.append(ObservationSentimentPhrase.sentiment == sentiment_value)
+        conditions.append(BrandSentimentPhrase.sentiment == sentiment_value)
     if keyword_value:
         like = f"%{keyword_value}%"
         conditions.append(
-            ObservationSentimentPhrase.normalized_phrase.like(like)
-            | ObservationSentimentPhrase.raw_phrase.like(like)
+            BrandSentimentPhrase.normalized_phrase.like(like)
+            | BrandSentimentPhrase.raw_phrase.like(like)
         )
 
     rows = list(
         db.execute(
             select(
-                ObservationSentimentPhrase,
+                BrandSentimentPhrase,
                 Observation,
             )
             .join(
                 ObservationBrand,
                 ObservationBrand.id
-                == ObservationSentimentPhrase.observation_brand_id,
+                == BrandSentimentPhrase.observation_brand_id,
             )
             .join(Observation, Observation.id == ObservationBrand.observation_id)
             .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
             .where(*conditions)
-            .order_by(ObservationSentimentPhrase.id.desc())
+            .order_by(BrandSentimentPhrase.id.desc())
         ).all()
     )
 

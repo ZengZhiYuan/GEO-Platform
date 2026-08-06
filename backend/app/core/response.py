@@ -49,10 +49,3 @@ class ResponseModel(BaseModel, Generic[T]):
     code: int = 0
     message: str = "success"
     data: T | None = None
-
-
-class PageData(BaseModel, Generic[T]):
-    items: list[T] = []
-    total: int = 0
-    page: int = 1
-    page_size: int = 10

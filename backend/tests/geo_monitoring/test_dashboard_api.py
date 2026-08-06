@@ -14,7 +14,6 @@ from app.geo_monitoring.analysis.metrics import compute_rate
 
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
 from app.geo_monitoring.models import Brand, MonitorRun, MonitorProject, AIPlatform, Prompt, PromptSet
-from app.geo_monitoring.services.analysis import MetricSnapshot, PlatformAnalysis
 from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
 
 from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
@@ -4577,7 +4576,6 @@ def test_project_trends_citation_metric_unaffected_by_v2_filter(client, analyzed
 from decimal import Decimal as _D
 
 from app.geo_monitoring.models import MonitorRun as _MonitorRun
-from app.geo_monitoring.services.analysis import PlatformAnalysis as _PlatformAnalysis
 
 
 def _rate_blob(numerator: int, denominator: int) -> dict:
@@ -4620,60 +4618,6 @@ def _set_run_completed(db, run_id: int, completed_at: datetime) -> None:
     run.status = "completed"
     run.analysis_status = "completed"
     run.collection_status = "completed"
-
-
-def _upsert_platform_analysis_row(
-    db,
-    *,
-    run_id: int,
-    platform_code: str,
-    valid: int,
-    mentions: int,
-    top1: int | None = None,
-    metrics: dict | None = None,
-    improvement_json: dict | None = None,
-    risk: dict | None = None,
-    prompt_competitiveness_summary: list | None = None,
-    status: str = "completed",
-) -> _PlatformAnalysis:
-    top1 = mentions if top1 is None else top1
-    rate = compute_rate(mentions, valid) or _D("0")
-    first_rate = compute_rate(top1, valid) or _D("0")
-    summary_metrics = metrics if metrics is not None else _modern_summary_metrics(
-        valid=valid, mentions=mentions, top1=top1
-    )
-    existing = db.execute(
-        select(_PlatformAnalysis).where(
-            _PlatformAnalysis.run_id == run_id,
-            _PlatformAnalysis.platform_code == platform_code,
-            _PlatformAnalysis.is_deleted.is_(False),
-        )
-    ).scalar_one_or_none()
-    payload = {
-        "valid_answer_count": valid,
-        "data_completeness_rate": _D("1.0000"),
-        "brand_mention_count": mentions,
-        "brand_mention_rate": rate,
-        "brand_first_count": top1,
-        "brand_first_rate": first_rate,
-        "brand_first_among_mentions_rate": compute_rate(top1, mentions) or _D("0"),
-        "top_competitors": [],
-        "top_sources": [],
-        "prompt_competitiveness_summary": prompt_competitiveness_summary or [],
-        "improvement_json": improvement_json,
-        "summary_json": {"risk": risk, "metrics": summary_metrics},
-        "status": status,
-    }
-    if existing is None:
-        row = _PlatformAnalysis(run_id=run_id, platform_code=platform_code, **payload)
-        db.add(row)
-        db.flush()
-        return row
-    for key, value in payload.items():
-        setattr(existing, key, value)
-    db.flush()
-    return existing
-
 
 def _clone_run_with_answer(
     db,

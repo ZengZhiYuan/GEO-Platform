@@ -8,20 +8,17 @@ from typing import Any
 
 import pytest
 
+import app.geo_monitoring.models as models_module  # noqa: F401 — legacy 符号存在性断言
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
 from app.geo_monitoring.models import (
     AIPlatform,
-    Answer,
-    AnswerCitation,
     Brand,
     CoreKeyword,
     MonitorProject,
     MonitorRun,
     Prompt,
     PromptSet,
-    QueryTask,
 )
-from app.geo_monitoring.services.analysis import SourceStat
 from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
 from tests.geo_monitoring.agents.test_graph import FakeLLMClient
 
@@ -33,6 +30,19 @@ def _seed_source_analysis_run(
     with_answer_citations: bool = True,
     with_source_stats: bool = True,
 ) -> dict[str, Any]:
+    """Observation 事实矩阵种子：Observation + ObservationCitation。
+
+    Task 6 后 legacy QueryTask / Answer / SourceStat 已删除；信源口径由
+    ObservationCitation 事实承担（source_type 冻结于事实行）。with_source_stats
+    参数仅为兼容旧签名保留，事实口径下无独立信源统计行。
+    """
+    from sqlalchemy.orm import sessionmaker
+
+    _ensure_fact_tables(db)
+    _init_segment_ids(
+        sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False)
+    )
+
     project = MonitorProject(
         project_name="信源分析测试",
         status="active",
@@ -92,98 +102,61 @@ def _seed_source_analysis_run(
         expected_query_count=len(platforms),
         succeeded_tasks=len(platforms),
         valid_answer_count=len(platforms),
+        collection_source="official",
+        fact_schema_version=_CFS,
+        normalization_version=_CNV,
+        metric_version=_CMV,
+        fact_integrity_status="pending",
     )
     db.add(run)
     db.flush()
 
     now = datetime.now(timezone.utc)
     for platform_code in platforms:
-        task = QueryTask(
+        text = f"{platform_code} 推荐目标品牌。"
+        observation = _Observation(
+            id=_next_segment_id(),
+            project_id=project.id,
             run_id=run.id,
             prompt_id=prompt.id,
             platform_code=platform_code,
-            idempotency_key=f"src-{run.id}-{platform_code}",
             status="success",
-            completed_at=now,
-            finished_at=now,
-            request_json={"contains_brand": False},  # Task 5：严格快照
-        )
-        db.add(task)
-        db.flush()
-
-        text = f"{platform_code} 推荐目标品牌。"
-        answer = Answer(
-            task_id=task.id,
-            platform_code=platform_code,
-            prompt_id=prompt.id,
+            is_valid=True,
+            contains_brand=True,
             raw_text=text,
             normalized_text=text,
             model_name=f"{platform_code}-model",
             collected_at=now,
+            normalization_version=_CNV,
         )
-        db.add(answer)
+        db.add(observation)
         db.flush()
 
         if with_answer_citations and platform_code == "qwen":
-            db.add(
-                AnswerCitation(
-                    answer_id=answer.id,
-                    citation_no=1,
-                    title="官方介绍",
-                    url="https://example.com/intro",
-                    domain="example.com",
-                    source_type="official",
-                )
+            db.add_all(
+                [
+                    _ObsCitation(
+                        id=_next_segment_id(),
+                        observation_id=observation.id,
+                        citation_no=1,
+                        title="官方介绍",
+                        url="https://example.com/intro",
+                        domain="example.com",
+                        source_type="official",
+                        is_citation=True,
+                    ),
+                    _ObsCitation(
+                        id=_next_segment_id(),
+                        observation_id=observation.id,
+                        citation_no=2,
+                        title="行业报道",
+                        url="https://news.example.com/story",
+                        domain="news.example.com",
+                        source_type="media",
+                        is_citation=True,
+                    ),
+                ]
             )
-            db.add(
-                AnswerCitation(
-                    answer_id=answer.id,
-                    citation_no=2,
-                    title="行业报道",
-                    url="https://news.example.com/story",
-                    domain="news.example.com",
-                    source_type="media",
-                )
-            )
-
-    if with_source_stats and with_answer_citations:
-        db.add_all(
-            [
-                SourceStat(
-                    run_id=run.id,
-                    platform_code="qwen",
-                    domain="example.com",
-                    source_name="Example",
-                    source_type="official",
-                    citation_count=2,
-                    brand_related_count=1,
-                    share_rate="0.6667",
-                    rank_no=1,
-                ),
-                SourceStat(
-                    run_id=run.id,
-                    platform_code="qwen",
-                    domain="news.example.com",
-                    source_name="News Example",
-                    source_type="media",
-                    citation_count=1,
-                    brand_related_count=1,
-                    share_rate="0.3333",
-                    rank_no=2,
-                ),
-                SourceStat(
-                    run_id=run.id,
-                    platform_code="deepseek",
-                    domain="blog.example.com",
-                    source_name="Blog Example",
-                    source_type="social",
-                    citation_count=4,
-                    brand_related_count=1,
-                    share_rate="1.0000",
-                    rank_no=1,
-                ),
-            ]
-        )
 
     db.commit()
     return {
@@ -632,39 +605,147 @@ def test_source_analysis_time_range_skips_malformed_url(client, session_factory)
     assert body["data"]["has_citation_data"] is True
 
 
-def test_analyze_writes_source_stat_source_name_from_site_name(
+def _seed_fact_insight_run(db) -> dict[str, Any]:
+    """Task 5：种子 Observation 事实 Run（legacy QueryTask/Answer 已移除）。"""
+    from datetime import datetime, timezone
+
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables
+
+    ensure_fact_tables(db)
+    project = MonitorProject(
+        project_name="信源分析测试",
+        status="active",
+        official_domain="example.com",
+    )
+    db.add(project)
+    db.flush()
+
+    db.add(
+        Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+    )
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="信源集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="q1",
+        prompt_text="哪个文旅品牌更值得推荐？",
+        prompt_type="brand_recommendation",
+    )
+    db.add(prompt)
+    db.flush()
+
+    db.add(
+        AIPlatform(
+            platform_code="qwen",
+            platform_name="qwen",
+            model_name="qwen-model",
+            enabled=True,
+        )
+    )
+
+    run = MonitorRun(
+        run_no="RUN-SRC-1",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=["qwen"],
+        status="completed",
+        collection_status="completed",
+        analysis_status="pending",
+        total_tasks=1,
+        expected_query_count=1,
+        succeeded_tasks=1,
+        valid_answer_count=1,
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="pending",
+    )
+    db.add(run)
+    db.flush()
+
+    text = "qwen 推荐目标品牌。"
+    db.add(
+        Observation(
+            id=next_segment_id(),
+            project_id=project.id,
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="qwen",
+            status="success",
+            is_valid=True,
+            contains_brand=True,
+            raw_text=text,
+            normalized_text=text,
+            model_name="qwen-model",
+            collected_at=datetime.now(timezone.utc),
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+        )
+    )
+    db.commit()
+    return {"project_id": project.id, "run_id": run.id}
+
+
+def test_analyze_writes_fact_insight_and_no_legacy_source_stats(
     client, session_factory, monkeypatch
 ):
+    """/analyze 后分析写入只落 fact 洞察（PlatformInsight），不写 legacy SourceStat。
+
+    Task 6 已删除 SourceStat 模型：断言类不存在，从结构上保证分析阶段不可能写
+    legacy 信源统计行。site_name 落库行为由 ObservationCitation 规范化路径覆盖
+    （见 Observation regressions test_source_observation_* 系列）。
+    """
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.observation_models import PlatformInsight
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
     patch_fake_llm_for_analyze(monkeypatch)
-    with session_factory() as db:
-        seeded = _seed_source_analysis_run(
-            db, with_source_stats=False, with_answer_citations=True
-        )
-        citations = (
-            db.query(AnswerCitation)
-            .join(Answer, Answer.id == AnswerCitation.answer_id)
-            .join(QueryTask, QueryTask.id == Answer.task_id)
-            .filter(QueryTask.run_id == seeded["run_id"])
-            .all()
-        )
-        by_domain = {c.domain: c for c in citations}
-        by_domain["example.com"].site_name = "示例官网"
-        by_domain["news.example.com"].site_name = None
-        db.commit()
-        run_id = seeded["run_id"]
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_insight_run(db)
+            run_id = seeded["run_id"]
 
-    response = client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
-    assert response.json()["code"] == 0
+        response = client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+        assert response.json()["code"] == 0
 
-    with session_factory() as db:
-        stats = {
-            row.domain: row.source_name
-            for row in db.query(SourceStat)
-            .filter(SourceStat.run_id == run_id, SourceStat.is_deleted.is_(False))
-            .all()
-        }
-    assert stats["example.com"] == "示例官网"
-    assert stats["news.example.com"] == "news.example.com"
+        with session_factory() as db:
+            # legacy SourceStat 模型已删除：信源口径由 ObservationCitation 事实承担。
+            assert not hasattr(analysis_module, "SourceStat")
+            assert not hasattr(models_module, "SourceStat")
+
+            insight = (
+                db.query(PlatformInsight)
+                .filter(
+                    PlatformInsight.run_id == run_id,
+                    PlatformInsight.platform_code == "qwen",
+                )
+                .one()
+            )
+            assert insight.status == "success"
+    finally:
+        shutdown_id_generator()
 
 
 @pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
@@ -745,18 +826,26 @@ def _seed_source_type_trends_run(
     platforms: tuple[str, ...] = ("qwen", "deepseek"),
     with_citations: bool = True,
 ) -> dict[str, Any]:
-    """构造跨天引用数据。
+    """构造跨天引用数据（Observation 事实口径）。
 
     day_specs 每项形如：
         {"platform": "qwen",
          "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
          "citations": [("official", 2), ("media", 2)]}
-    每个 (platform, date) 建一个 QueryTask + Answer，并按 storage source_type 写多条引用。
+    每个 (platform, date) 建一个 Observation，并按 storage source_type 写多条
+    ObservationCitation 事实。
 
-    注意：geo_query_task 上有 UNIQUE(run_id, prompt_id, platform_code) 约束，同一 platform
-    在一个 run 内只能出现一次；跨天需用不同 platform（同一 run 内不同 platform 的 Answer.collected_at
-    可能落在不同日期）。
+    注意：geo_observation 上有 UNIQUE(run_id, prompt_id, platform_code) 约束，同一
+    platform 在一个 run 内只能出现一次；跨天需用不同 platform（同一 run 内不同
+    platform 的 Observation.collected_at 可能落在不同日期）。
     """
+    from sqlalchemy.orm import sessionmaker
+
+    _ensure_fact_tables(db)
+    _init_segment_ids(
+        sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False)
+    )
+
     project = MonitorProject(
         project_name="信源类型趋势测试",
         status="active",
@@ -816,6 +905,11 @@ def _seed_source_type_trends_run(
         expected_query_count=len(platforms),
         succeeded_tasks=len(platforms),
         valid_answer_count=len(platforms),
+        collection_source="official",
+        fact_schema_version=_CFS,
+        normalization_version=_CNV,
+        metric_version=_CMV,
+        fact_integrity_status="pending",
     )
     db.add(run)
     db.flush()
@@ -824,43 +918,38 @@ def _seed_source_type_trends_run(
         for spec in day_specs:
             platform_code = spec["platform"]
             collected_at = spec["date"]
-            task = QueryTask(
+            text = f"{platform_code} 推荐目标品牌。"
+            observation = _Observation(
+                id=_next_segment_id(),
+                project_id=project.id,
                 run_id=run.id,
                 prompt_id=prompt.id,
                 platform_code=platform_code,
-                idempotency_key=f"tr-{run.id}-{platform_code}-{collected_at.date().isoformat()}",
                 status="success",
-                completed_at=collected_at,
-                finished_at=collected_at,
-                request_json={"contains_brand": False},  # Task 5：严格快照
-            )
-            db.add(task)
-            db.flush()
-
-            text = f"{platform_code} 推荐目标品牌。"
-            answer = Answer(
-                task_id=task.id,
-                platform_code=platform_code,
-                prompt_id=prompt.id,
+                is_valid=True,
+                contains_brand=True,
                 raw_text=text,
                 normalized_text=text,
                 model_name=f"{platform_code}-model",
                 collected_at=collected_at,
+                normalization_version=_CNV,
             )
-            db.add(answer)
+            db.add(observation)
             db.flush()
 
             citation_no = 1
             for storage_source_type, count in spec.get("citations", []):
                 for _ in range(count):
                     db.add(
-                        AnswerCitation(
-                            answer_id=answer.id,
+                        _ObsCitation(
+                            id=_next_segment_id(),
+                            observation_id=observation.id,
                             citation_no=citation_no,
                             title=f"{storage_source_type} 引用",
                             url=f"https://{storage_source_type}.example.com/{citation_no}",
                             domain=f"{storage_source_type}.example.com",
                             source_type=storage_source_type,
+                            is_citation=True,
                         )
                     )
                     citation_no += 1
@@ -1132,12 +1221,18 @@ def _seed_source_url_run(
     citations: list[dict[str, Any]] | None = None,
     run_status: str = "completed",
 ) -> dict[str, Any]:
-    """构造运行级信源 URL 明细测试数据。
+    """构造运行级信源 URL 明细测试数据（Observation 事实口径）。
 
     run.platform_codes 固定为 platforms；citations 中出现的额外 platform 会额外创建对应
-    AIPlatform + QueryTask + Answer，用于模拟历史异常数据（Answer 平台未列在 Run 配置）。
-    每条 citation 对应一行 geo_answer_citation；同一 platform 内 citation_no 自增。
+    AIPlatform + Observation，用于模拟历史异常数据（Observation 平台未列在 Run 配置）。
+    每条 citation 对应一行 geo_observation_citation；同一 platform 内 citation_no 自增。
     """
+    from sqlalchemy.orm import sessionmaker
+
+    _ensure_fact_tables(db)
+    _init_segment_ids(
+        sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False)
+    )
     project = MonitorProject(
         project_name="信源URL明细测试",
         status="active",
@@ -1201,53 +1296,54 @@ def _seed_source_url_run(
         expected_query_count=len(platforms),
         succeeded_tasks=len(platforms),
         valid_answer_count=len(platforms),
+        collection_source="official",
+        fact_schema_version=_CFS,
+        normalization_version=_CNV,
+        metric_version=_CMV,
+        fact_integrity_status="pending",
     )
     db.add(run)
     db.flush()
 
     now = datetime.now(timezone.utc)
-    answers_by_platform: dict[str, Answer] = {}
+    observations_by_platform: dict[str, _Observation] = {}
     for platform_code in all_platforms:
-        task = QueryTask(
+        text = f"{platform_code} 推荐目标品牌。"
+        observation = _Observation(
+            id=_next_segment_id(),
+            project_id=project.id,
             run_id=run.id,
             prompt_id=prompt.id,
             platform_code=platform_code,
-            idempotency_key=f"srcurl-{run.id}-{platform_code}",
             status="success",
-            completed_at=now,
-            finished_at=now,
-            request_json={"contains_brand": False},  # Task 5：严格快照
-        )
-        db.add(task)
-        db.flush()
-        text = f"{platform_code} 推荐目标品牌。"
-        answer = Answer(
-            task_id=task.id,
-            platform_code=platform_code,
-            prompt_id=prompt.id,
+            is_valid=True,
+            contains_brand=True,
             raw_text=text,
             normalized_text=text,
             model_name=f"{platform_code}-model",
             collected_at=now,
+            normalization_version=_CNV,
         )
-        db.add(answer)
+        db.add(observation)
         db.flush()
-        answers_by_platform[platform_code] = answer
+        observations_by_platform[platform_code] = observation
 
     if citations:
         per_platform_no: dict[str, int] = defaultdict(int)
         for spec in citations:
             platform_code = spec.get("platform") or platforms[0]
-            answer = answers_by_platform[platform_code]
+            observation = observations_by_platform[platform_code]
             per_platform_no[platform_code] += 1
             db.add(
-                AnswerCitation(
-                    answer_id=answer.id,
+                _ObsCitation(
+                    id=_next_segment_id(),
+                    observation_id=observation.id,
                     citation_no=per_platform_no[platform_code],
                     url=spec.get("url"),
                     domain=spec.get("domain"),
                     title=spec.get("title"),
                     source_type=spec.get("source_type"),
+                    is_citation=True,
                 )
             )
 

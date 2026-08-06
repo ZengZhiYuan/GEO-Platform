@@ -15,7 +15,7 @@ LOGICAL_FACT_ID_COLUMNS = {
     "geo_run_brand_scope": ("brand_identity_id",),
     "geo_observation_brand": ("observation_id", "run_brand_scope_id"),
     "geo_observation_citation": ("observation_id",),
-    "geo_observation_sentiment_phrase": ("observation_brand_id",),
+    "geo_brand_sentiment_phrase": ("observation_brand_id",),
     "geo_observation_analysis_state": ("observation_id", "observation_brand_id"),
 }
 LEGACY_ID_COLUMNS = {
@@ -213,7 +213,7 @@ def test_observation_models_inherit_segment_id_base():
         models.RunBrandScope,
         models.ObservationBrand,
         models.ObservationCitation,
-        models.ObservationSentimentPhrase,
+        models.BrandSentimentPhrase,
         models.ObservationAnalysisState,
         models.PlatformInsight,
     ):

@@ -1,4 +1,4 @@
-"""采集任务消息契约：旧 QueryTask 与新 Observation 并存。"""
+"""采集任务消息契约：Observation 事实矩阵任务消息。"""
 
 from __future__ import annotations
 

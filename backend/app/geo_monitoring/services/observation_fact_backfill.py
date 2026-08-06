@@ -1,20 +1,42 @@
 """四个项目历史 Observation 事实回填核心（生产运维）。
 
-回填路径：旧 query_task/answer → 新 observation（逐 task 一条）→ 调用生产同款
-normalize_run_observation_facts 重算品牌/引用事实 → 既有完整性门禁发布。
-旧表只读；新事实 ID 一律来自号段服务（12 位）。
+回填路径：旧 query_task/answer（SQLAlchemy Core 只读）→ 新 observation
+（逐 task 一条）→ 调用生产同款 normalize_run_observation_facts 重算品牌/引用
+事实 → 既有完整性门禁发布。旧表只读；新事实 ID 一律来自号段服务（12 位）。
+
+legacy-schema-contract 计划（Task 6）删除旧 ORM 类（QueryTask / Answer /
+AnswerCitation / AnswerReasoning）后，本模块以独立 ``MetaData()`` 声明旧表
+Core 映射（列名与旧 ORM 完全一致），避免依赖已删除的 ORM 类；该独立 MetaData
+不注册进任何 Base，alembic autogenerate 不会发现这些表。部署顺序：本脚本在
+新代码上运行（迁移生产数据），之后才执行 DROP 旧表的 0031 迁移。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import func, select
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Column,
+    DateTime,
+    Integer,
+    JSON,
+    MetaData,
+    String,
+    Table,
+    Text,
+    false,
+    func,
+    select,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.orm import Session
 
 from app.core.id_generator_runtime import next_segment_ids
 from app.geo_monitoring.analysis.scopes import read_contains_brand_snapshot
-from app.geo_monitoring.models import Answer, AnswerCitation, MonitorRun, QueryTask
+from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
     CURRENT_METRIC_VERSION,
@@ -31,6 +53,67 @@ from app.geo_monitoring.services.fact_integrity import (
 )
 from app.geo_monitoring.services.fact_normalization import (
     normalize_run_observation_facts,
+)
+
+# ── 旧 schema 只读 Core 映射（独立 MetaData，不共享 observation_models/models
+# 的 metadata，alembic autogenerate 不可见）。仅声明回填实际用到的列，
+# 列名/类型与旧 ORM（见 git HEAD models.py QueryTask/Answer/AnswerCitation/
+# AnswerReasoning）一致。
+_LEGACY_META = MetaData()
+_JSON_VALUE = JSONB().with_variant(JSON(), "sqlite")
+
+geo_query_task = Table(
+    "geo_query_task",
+    _LEGACY_META,
+    Column("id", BigInteger, primary_key=True, autoincrement=True),
+    Column("run_id", BigInteger, nullable=False),
+    Column("prompt_id", BigInteger, nullable=False),
+    Column("platform_code", String(32), nullable=False),
+    Column("status", String(20), nullable=False),
+    Column("is_deleted", Boolean, nullable=False, server_default=false()),
+    Column("request_json", _JSON_VALUE, nullable=True),
+)
+
+geo_answer = Table(
+    "geo_answer",
+    _LEGACY_META,
+    Column("id", BigInteger, primary_key=True, autoincrement=True),
+    Column("task_id", BigInteger, nullable=False),
+    Column("raw_text", Text, nullable=False),
+    Column("normalized_text", Text, nullable=True),
+    Column("raw_response_json", _JSON_VALUE, nullable=True),
+    Column("model_name", String(255), nullable=True),
+    Column("prompt_tokens", Integer, nullable=False, server_default="0"),
+    Column("completion_tokens", Integer, nullable=False, server_default="0"),
+    Column("total_tokens", Integer, nullable=False, server_default="0"),
+    Column("latency_ms", Integer, nullable=True),
+    Column("collected_at", DateTime, nullable=True),
+    Column("page_screenshot_url", Text, nullable=True),
+    Column("provider_sentiment", String(30), nullable=True),
+)
+
+geo_answer_reasoning = Table(
+    "geo_answer_reasoning",
+    _LEGACY_META,
+    Column("answer_id", BigInteger, nullable=False),
+    Column("reasoning_summary", Text, nullable=True),
+    Column("reasoning_content", Text, nullable=False),
+)
+
+geo_answer_citation = Table(
+    "geo_answer_citation",
+    _LEGACY_META,
+    Column("id", BigInteger, primary_key=True, autoincrement=True),
+    Column("answer_id", BigInteger, nullable=False),
+    Column("citation_no", Integer, nullable=False),
+    Column("title", String(500), nullable=True),
+    Column("url", Text, nullable=True),
+    Column("domain", String(255), nullable=True),
+    Column("source_type", String(50), nullable=True),
+    Column("quoted_text", Text, nullable=True),
+    Column("site_name", String(255), nullable=True),
+    Column("icon_url", Text, nullable=True),
+    Column("is_citation", Boolean, nullable=False),
 )
 
 # 终态 task 的确定映射；非终态一律按失败观测处理并给出原因
@@ -51,53 +134,62 @@ def map_task_to_observation_status(
 
 
 def build_observation_from_task(
-    task: QueryTask,
-    answer: Answer | None,
+    task: RowMapping,
+    answer: RowMapping | None,
     *,
     project_id: int,
     normalization_version: int,
     fact_id: int,
+    reasoning: RowMapping | None = None,
 ) -> Observation:
-    """由一条旧 query_task（+ 可空 answer）构造新 Observation。"""
-    status, is_valid, invalid_reason = map_task_to_observation_status(task.status)
+    """由一条旧 query_task（+ 可空 answer，+ 显式查询的 reasoning）构造新 Observation。
+
+    legacy ORM 已删除：task / answer / reasoning 均为 Core 查询经
+    ``result.mappings()`` 得到的 RowMapping（``row["col"]`` 访问）。
+    """
+    status, is_valid, invalid_reason = map_task_to_observation_status(task["status"])
     return Observation(
         id=fact_id,
         project_id=project_id,
-        run_id=task.run_id,
-        prompt_id=task.prompt_id,
-        platform_code=task.platform_code,
+        run_id=task["run_id"],
+        prompt_id=task["prompt_id"],
+        platform_code=task["platform_code"],
         status=status,
         is_valid=is_valid,
         invalid_reason=invalid_reason,
-        contains_brand=read_contains_brand_snapshot(task.request_json),
+        contains_brand=read_contains_brand_snapshot(task["request_json"]),
         contains_brand_match_json=None,  # 旧数据无证据结构，字段可空
-        raw_text=answer.raw_text if answer is not None else None,
-        normalized_text=answer.normalized_text if answer is not None else None,
-        raw_response_json=answer.raw_response_json if answer is not None else None,
-        model_name=answer.model_name if answer is not None else None,
-        prompt_tokens=answer.prompt_tokens if answer is not None else None,
-        completion_tokens=answer.completion_tokens if answer is not None else None,
-        total_tokens=answer.total_tokens if answer is not None else None,
-        latency_ms=answer.latency_ms if answer is not None else None,
-        collected_at=answer.collected_at if answer is not None else None,
-        page_screenshot_url=answer.page_screenshot_url if answer is not None else None,
-        provider_sentiment=answer.provider_sentiment if answer is not None else None,
+        raw_text=answer["raw_text"] if answer is not None else None,
+        normalized_text=answer["normalized_text"] if answer is not None else None,
+        raw_response_json=(
+            answer["raw_response_json"] if answer is not None else None
+        ),
+        model_name=answer["model_name"] if answer is not None else None,
+        prompt_tokens=answer["prompt_tokens"] if answer is not None else None,
+        completion_tokens=(
+            answer["completion_tokens"] if answer is not None else None
+        ),
+        total_tokens=answer["total_tokens"] if answer is not None else None,
+        latency_ms=answer["latency_ms"] if answer is not None else None,
+        collected_at=answer["collected_at"] if answer is not None else None,
+        page_screenshot_url=(
+            answer["page_screenshot_url"] if answer is not None else None
+        ),
+        provider_sentiment=(
+            answer["provider_sentiment"] if answer is not None else None
+        ),
         reasoning_summary=(
-            answer.reasoning.reasoning_summary
-            if answer is not None and answer.reasoning is not None
-            else None
+            reasoning["reasoning_summary"] if reasoning is not None else None
         ),
         reasoning_content=(
-            answer.reasoning.reasoning_content
-            if answer is not None and answer.reasoning is not None
-            else None
+            reasoning["reasoning_content"] if reasoning is not None else None
         ),
         normalization_version=normalization_version,
     )
 
 
 def build_citation_from_old(
-    old_citation: AnswerCitation,
+    old_citation: RowMapping,
     *,
     observation_id: int,
     fact_id: int,
@@ -110,15 +202,15 @@ def build_citation_from_old(
     return ObservationCitation(
         id=fact_id,
         observation_id=observation_id,
-        citation_no=old_citation.citation_no,
-        title=old_citation.title,
-        url=old_citation.url,
-        domain=old_citation.domain,
-        source_type=old_citation.source_type,
-        quoted_text=old_citation.quoted_text,
-        site_name=old_citation.site_name,
-        icon_url=old_citation.icon_url,
-        is_citation=old_citation.is_citation,
+        citation_no=old_citation["citation_no"],
+        title=old_citation["title"],
+        url=old_citation["url"],
+        domain=old_citation["domain"],
+        source_type=old_citation["source_type"],
+        quoted_text=old_citation["quoted_text"],
+        site_name=old_citation["site_name"],
+        icon_url=old_citation["icon_url"],
+        is_citation=old_citation["is_citation"],
     )
 
 
@@ -176,15 +268,21 @@ def reconcile_run(db: Session, run_id: int) -> RunReconciliation:
     task_count = _count(
         db,
         select(func.count())
-        .select_from(QueryTask)
-        .where(QueryTask.run_id == run_id, QueryTask.is_deleted.is_(False)),
+        .select_from(geo_query_task)
+        .where(
+            geo_query_task.c.run_id == run_id,
+            geo_query_task.c.is_deleted.is_(False),
+        ),
     )
     answer_count = _count(
         db,
         select(func.count())
-        .select_from(Answer)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .where(QueryTask.run_id == run_id, QueryTask.is_deleted.is_(False)),
+        .select_from(geo_answer)
+        .join(geo_query_task, geo_query_task.c.id == geo_answer.c.task_id)
+        .where(
+            geo_query_task.c.run_id == run_id,
+            geo_query_task.c.is_deleted.is_(False),
+        ),
     )
     observation_count = _count(
         db,
@@ -201,10 +299,13 @@ def reconcile_run(db: Session, run_id: int) -> RunReconciliation:
     old_citation_count = _count(
         db,
         select(func.count())
-        .select_from(AnswerCitation)
-        .join(Answer, Answer.id == AnswerCitation.answer_id)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .where(QueryTask.run_id == run_id, QueryTask.is_deleted.is_(False)),
+        .select_from(geo_answer_citation)
+        .join(geo_answer, geo_answer.c.id == geo_answer_citation.c.answer_id)
+        .join(geo_query_task, geo_query_task.c.id == geo_answer.c.task_id)
+        .where(
+            geo_query_task.c.run_id == run_id,
+            geo_query_task.c.is_deleted.is_(False),
+        ),
     )
     new_citation_count = _count(
         db,
@@ -245,56 +346,73 @@ def backfill_run(db: Session, run: MonitorRun) -> RunReconciliation:
 
     tasks = list(
         db.execute(
-            select(QueryTask)
-            .where(QueryTask.run_id == run.id, QueryTask.is_deleted.is_(False))
-            .order_by(QueryTask.id)
+            select(geo_query_task)
+            .where(
+                geo_query_task.c.run_id == run.id,
+                geo_query_task.c.is_deleted.is_(False),
+            )
+            .order_by(geo_query_task.c.id)
         )
-        .scalars()
+        .mappings()
         .all()
     )
     answers = {
-        row.task_id: row
+        row["task_id"]: row
         for row in db.execute(
-            select(Answer).where(Answer.task_id.in_([t.id for t in tasks]))
+            select(geo_answer).where(
+                geo_answer.c.task_id.in_([task["id"] for task in tasks])
+            )
         )
-        .scalars()
+        .mappings()
         .all()
     }
-    citations_by_task: dict[int, list[AnswerCitation]] = {}
+    citations_by_task: dict[int, list[RowMapping]] = {}
+    reasonings_by_answer: dict[int, RowMapping] = {}
     if answers:
         # 必须按 answer_id 关联本 Run 自己的 answer（不能拿 task_id 过滤：
         # 旧库不同表自增序列独立，其他 Run 的 answer.id 可能恰等于本 Run 的
         # task.id，按 task_id 过滤会串入外部引用或漏写全部引用）
-        answer_by_id = {a.id: a for a in answers.values()}
-        citation_rows = (
-            db.execute(
-                select(AnswerCitation).where(
-                    AnswerCitation.answer_id.in_(list(answer_by_id))
-                )
+        answer_by_id = {a["id"]: a for a in answers.values()}
+        citation_rows = db.execute(
+            select(geo_answer_citation).where(
+                geo_answer_citation.c.answer_id.in_(list(answer_by_id))
             )
-            .scalars()
-            .all()
-        )
+        ).mappings().all()
         for row in citation_rows:
-            answer = answer_by_id[row.answer_id]
-            citations_by_task.setdefault(answer.task_id, []).append(row)
+            answer = answer_by_id[row["answer_id"]]
+            citations_by_task.setdefault(answer["task_id"], []).append(row)
+        reasoning_rows = db.execute(
+            select(geo_answer_reasoning).where(
+                geo_answer_reasoning.c.answer_id.in_(list(answer_by_id))
+            )
+        ).mappings().all()
+        for row in reasoning_rows:
+            reasonings_by_answer[row["answer_id"]] = row
 
     ids = next_segment_ids(len(tasks))
-    observations = [
-        build_observation_from_task(
-            task,
-            answers.get(task.id),
-            project_id=run.project_id,
-            normalization_version=run.normalization_version,
-            fact_id=fact_id,
+    observations: list[Observation] = []
+    for task, fact_id in zip(tasks, ids, strict=True):
+        answer = answers.get(task["id"])
+        reasoning = (
+            reasonings_by_answer.get(answer["id"])
+            if answer is not None
+            else None
         )
-        for task, fact_id in zip(tasks, ids, strict=True)
-    ]
+        observations.append(
+            build_observation_from_task(
+                task,
+                answer,
+                project_id=run.project_id,
+                normalization_version=run.normalization_version,
+                fact_id=fact_id,
+                reasoning=reasoning,
+            )
+        )
     db.add_all(observations)
     db.flush()
 
     for obs, task in zip(observations, tasks, strict=True):
-        old_citations = citations_by_task.get(task.id)
+        old_citations = citations_by_task.get(task["id"])
         if not old_citations:
             continue
         citation_ids = next_segment_ids(len(old_citations))
@@ -334,8 +452,9 @@ def _count_missing_contains_brand(db: Session, run_id: int) -> int:
     """统计 request_json 无法通过严格 contains_brand 快照读取的 task 数。"""
     rows = (
         db.execute(
-            select(QueryTask.request_json).where(
-                QueryTask.run_id == run_id, QueryTask.is_deleted.is_(False)
+            select(geo_query_task.c.request_json).where(
+                geo_query_task.c.run_id == run_id,
+                geo_query_task.c.is_deleted.is_(False),
             )
         )
         .scalars()
@@ -357,23 +476,32 @@ def plan_run(db: Session, run: MonitorRun) -> dict:
     task_count = _count(
         db,
         select(func.count())
-        .select_from(QueryTask)
-        .where(QueryTask.run_id == run.id, QueryTask.is_deleted.is_(False)),
+        .select_from(geo_query_task)
+        .where(
+            geo_query_task.c.run_id == run.id,
+            geo_query_task.c.is_deleted.is_(False),
+        ),
     )
     answer_count = _count(
         db,
         select(func.count())
-        .select_from(Answer)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .where(QueryTask.run_id == run.id, QueryTask.is_deleted.is_(False)),
+        .select_from(geo_answer)
+        .join(geo_query_task, geo_query_task.c.id == geo_answer.c.task_id)
+        .where(
+            geo_query_task.c.run_id == run.id,
+            geo_query_task.c.is_deleted.is_(False),
+        ),
     )
     citation_count = _count(
         db,
         select(func.count())
-        .select_from(AnswerCitation)
-        .join(Answer, Answer.id == AnswerCitation.answer_id)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .where(QueryTask.run_id == run.id, QueryTask.is_deleted.is_(False)),
+        .select_from(geo_answer_citation)
+        .join(geo_answer, geo_answer.c.id == geo_answer_citation.c.answer_id)
+        .join(geo_query_task, geo_query_task.c.id == geo_answer.c.task_id)
+        .where(
+            geo_query_task.c.run_id == run.id,
+            geo_query_task.c.is_deleted.is_(False),
+        ),
     )
     existing = _count(
         db,

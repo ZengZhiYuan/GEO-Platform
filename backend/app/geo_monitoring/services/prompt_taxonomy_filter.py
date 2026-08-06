@@ -54,17 +54,6 @@ def prompt_ids_condition(prompt_ids: Collection[int] | None) -> list[Any]:
     return [Prompt.id.in_(ids)]
 
 
-def answer_prompt_ids_condition(prompt_ids: Collection[int] | None) -> list[Any]:
-    """按 Answer.prompt_id 过滤（信源 / 大盘 Answer 路径）。语义同 ``prompt_ids_condition``。"""
-    from app.geo_monitoring.models import Answer
-
-    if prompt_ids is None:
-        return []
-    ids = list(prompt_ids)
-    if not ids:
-        return [Answer.prompt_id.in_(())]
-    return [Answer.prompt_id.in_(ids)]
-
 
 def taxonomy_cache_params(*, prompt_ids: Sequence[int] | None = None) -> dict[str, Any]:
     resolved = normalize_id_list(prompt_ids)

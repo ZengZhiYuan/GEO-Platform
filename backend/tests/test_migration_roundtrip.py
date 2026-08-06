@@ -234,17 +234,6 @@ RUN_PROVIDER_COLUMNS = (
     "region_code",
 )
 
-QUERY_TASK_PROVIDER_COLUMNS = (
-    "provider_name",
-    "provider_task_id",
-    "provider_subtask_id",
-    "provider_platform_code",
-    "provider_mode",
-    "provider_status",
-    "provider_result_json",
-    "provider_error_message",
-)
-
 
 def _insert_run(connection, *, collection_source: str) -> None:
     project_id = connection.execute(
@@ -355,9 +344,7 @@ def test_molizhishu_migration_on_postgresql(migrated_head_database):
         engine.dispose()
 
     run_columns = _column_names(database_url, "geo_monitor_run")
-    task_columns = _column_names(database_url, "geo_query_task")
     assert RUN_PROVIDER_COLUMNS <= run_columns
-    assert QUERY_TASK_PROVIDER_COLUMNS <= task_columns
 
     engine = create_engine(database_url, pool_pre_ping=True)
     try:

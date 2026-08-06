@@ -396,10 +396,12 @@ class ObservationCitation(SegmentIdBaseModel):
     )
 
 
-class ObservationSentimentPhrase(SegmentIdBaseModel):
-    """ObservationBrand 级情感评价词（Expand 物理表名）。"""
+class BrandSentimentPhrase(SegmentIdBaseModel):
+    """ObservationBrand 级情感评价词（Contract 0031 重命名后的最终表名）。"""
 
-    __tablename__ = "geo_observation_sentiment_phrase"
+    # 约束/索引名称保留 geo_observation_sentiment_phrase 前缀为设计 §3.2 接受的
+    # 美观性偏差（避免跨数据库不可移植的 rename_constraint，语义不变）。
+    __tablename__ = "geo_brand_sentiment_phrase"
     __table_args__ = (
         CheckConstraint(
             FACT_ID_RANGE_CHECK, name="ck_geo_observation_sentiment_phrase_id_range"
@@ -572,7 +574,7 @@ NEW_FACT_TABLES: tuple[Table, ...] = (
     RunBrandScope.__table__,
     ObservationBrand.__table__,
     ObservationCitation.__table__,
-    ObservationSentimentPhrase.__table__,
+    BrandSentimentPhrase.__table__,
     ObservationAnalysisState.__table__,
     PlatformInsight.__table__,
 )

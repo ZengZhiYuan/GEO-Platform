@@ -10,8 +10,6 @@ from typing import Any
 from app.geo_monitoring.analysis.dto import (
     RANK_SOURCE_MOLIZHISHU,
     AnswerInput,
-    BrandMentionInput,
-    CitationInput,
     PlatformMetricsOutput,
     RateMetric,
     RecommendationMetric,
@@ -312,7 +310,11 @@ def compute_platform_metrics(
     brands: tuple["BrandProfile", ...] | None = None,
     decay_factor: Decimal,
 ) -> PlatformMetricsOutput:
-    from app.geo_monitoring.analysis.brands import BrandProfile, compute_brand_metrics_rows
+    # BrandProfile 仅用于签名字符串注解（forward reference），函数体内 import 不构成 F401 可见引用
+    from app.geo_monitoring.analysis.brands import (  # noqa: F401
+        BrandProfile,
+        compute_brand_metrics_rows,
+    )
     from app.geo_monitoring.analysis.competitors import (
         compute_brand_visibility_for_brand,
         compute_competitor_advantage_gap,

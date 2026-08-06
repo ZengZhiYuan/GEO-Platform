@@ -98,12 +98,12 @@ def test_log_worker_startup_lists_registered_actors(log_capture):
     logging.getLogger("app.worker").handlers.clear()
     logging.getLogger("app.worker").addHandler(logger.handlers[0])
     logging.getLogger("app.worker").setLevel(logging.INFO)
-    log_worker_startup(["collect_query_task", "analyze_run", "generate_report_task"])
+    log_worker_startup(["collect_observation", "analyze_run", "generate_report_task"])
     payload = json.loads(records[0])
     assert payload["event"] == "worker_startup"
     assert payload["registered_actors"] == [
         "analyze_run",
-        "collect_query_task",
+        "collect_observation",
         "generate_report_task",
     ]
 

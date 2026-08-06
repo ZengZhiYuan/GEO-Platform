@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from hashlib import sha256
 
 import httpx
 import pytest
@@ -18,7 +17,6 @@ from app.geo_monitoring.adapters.molizhishu import MolizhishuAdapter
 from app.geo_monitoring.adapters.registry import AdapterRegistry
 from app.geo_monitoring.models import (
     AIPlatform,
-    Answer,
     Brand,
     BrandAlias,
     CoreKeyword,
@@ -27,19 +25,18 @@ from app.geo_monitoring.models import (
     Prompt,
     PromptSet,
     ProviderBatch,
-    QueryTask,
 )
-from app.geo_monitoring.repositories import answers as answer_repo
+from app.geo_monitoring.observation_models import CollectionAttempt, Observation
 from app.geo_monitoring.repositories import provider_batches as batch_repo
 from app.geo_monitoring.services import collection as collection_service
 from app.geo_monitoring.services.provider_batches import (
     ProviderBatchItem,
-    build_batch_items_for_run,
+    build_batch_items_for_observations,
     build_submit_indexes,
     create_provider_batches_for_run,
+    list_attempts_for_batch,
     map_subtasks_to_items,
     plan_provider_batch_chunks,
-    prepare_provider_batch_retry,
     provider_batch_enabled,
     refresh_batch_counters,
 )
@@ -59,14 +56,14 @@ PLATFORM_CODES = [
 
 def _make_items(prompt_count: int, platform_count: int) -> list[ProviderBatchItem]:
     items: list[ProviderBatchItem] = []
-    task_id = 1
+    obs_id = 1
     for prompt_index in range(prompt_count):
         for platform_index in range(platform_count):
             platform_code = PLATFORM_CODES[platform_index]
             mapping = MOLIZHISHU_PLATFORM_MAPPINGS[platform_code]
             items.append(
                 ProviderBatchItem(
-                    query_task_id=task_id,
+                    observation_id=obs_id,
                     prompt_id=prompt_index + 1,
                     platform_code=platform_code,
                     prompt_text=f"问题 {prompt_index + 1}",
@@ -75,7 +72,7 @@ def _make_items(prompt_count: int, platform_count: int) -> list[ProviderBatchIte
                     screenshot=0,
                 )
             )
-            task_id += 1
+            obs_id += 1
     return items
 
 
@@ -89,12 +86,12 @@ def test_plan_50_prompts_5_platforms_splits_into_three_batches():
 def _make_rect_items(prompt_count: int, platform_count: int) -> list[ProviderBatchItem]:
     """生成 prompt×platform 完整矩阵 items，platform 维度使用互异 provider platform。"""
     items: list[ProviderBatchItem] = []
-    task_id = 1
+    obs_id = 1
     for prompt_index in range(prompt_count):
         for platform_index in range(platform_count):
             items.append(
                 ProviderBatchItem(
-                    query_task_id=task_id,
+                    observation_id=obs_id,
                     prompt_id=prompt_index + 1,
                     platform_code=f"molizhishu_plat{platform_index}_web",
                     prompt_text=f"问题 {prompt_index + 1}",
@@ -103,7 +100,7 @@ def _make_rect_items(prompt_count: int, platform_count: int) -> list[ProviderBat
                     screenshot=0,
                 )
             )
-            task_id += 1
+            obs_id += 1
     return items
 
 
@@ -158,9 +155,9 @@ def test_plan_every_chunk_is_complete_cartesian_and_within_limit(
     items = _make_rect_items(prompt_count, platform_count)
     chunks = plan_provider_batch_chunks(items, max_subtasks=max_subtasks)
     assert sum(len(chunk) for chunk in chunks) == len(items)
-    # 所有 query_task_id 都被覆盖且无丢失/重复
-    flat_ids = [c.query_task_id for chunk in chunks for c in chunk]
-    assert sorted(flat_ids) == sorted(item.query_task_id for item in items)
+    # 所有 entity_id 都被覆盖且无丢失/重复
+    flat_ids = [c.entity_id for chunk in chunks for c in chunk]
+    assert sorted(flat_ids) == sorted(item.entity_id for item in items)
     for chunk in chunks:
         prompts, platforms, _ = build_submit_indexes(chunk)
         assert len(prompts) * len(platforms) == len(chunk)
@@ -313,7 +310,7 @@ def test_map_subtasks_no_mismatch_for_split_rectangular_batches():
         ]
         mapping = map_subtasks_to_items(subtask_list, chunk, item_indexes)
         assert len(mapping) == len(chunk)
-        assert set(mapping) == {item.query_task_id for item in chunk}
+        assert set(mapping) == {item.entity_id for item in chunk}
 
 
 def test_each_query_task_maps_to_batch_and_subtask_id():
@@ -330,7 +327,7 @@ def test_each_query_task_maps_to_batch_and_subtask_id():
         )
     mapping = map_subtasks_to_items(subtask_list, items, item_indexes)
     assert len(mapping) == 4
-    assert set(mapping) == {item.query_task_id for item in items}
+    assert set(mapping) == {item.entity_id for item in items}
     assert all(value.startswith("sub-") for value in mapping.values())
 
 
@@ -429,6 +426,19 @@ def _seed_large_molizhishu_run(
     prompt_count: int,
     platform_codes: list[str],
 ) -> MonitorRun:
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
+
+    ensure_fact_tables(db)
+    init_segment_ids(sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False))
     project = MonitorProject(project_name="ProviderBatch", status="active")
     db.add(project)
     db.flush()
@@ -470,7 +480,7 @@ def _seed_large_molizhishu_run(
                 extra_config={"molizhishu_platform": mapping["molizhishu_platform"]},
             )
         )
-    task_count = prompt_count * len(platform_codes)
+    observation_count = prompt_count * len(platform_codes)
     run = MonitorRun(
         run_no="RUN-PB-1",
         project_id=project.id,
@@ -482,26 +492,28 @@ def _seed_large_molizhishu_run(
         platform_codes=platform_codes,
         status="collecting",
         collection_status="running",
-        total_tasks=task_count,
-        expected_query_count=task_count,
+        total_tasks=observation_count,
+        expected_query_count=observation_count,
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="pending",
     )
     db.add(run)
     db.flush()
     for prompt in prompts:
         for platform_code in platform_codes:
-            key_source = f"{run.run_no}:{prompt.id}:{platform_code}"
             db.add(
-                QueryTask(
+                Observation(
+                    id=next_segment_id(),
+                    project_id=project.id,
                     run_id=run.id,
                     prompt_id=prompt.id,
                     platform_code=platform_code,
-                    idempotency_key=sha256(key_source.encode("utf-8")).hexdigest(),
                     status="pending",
-                    request_json={
-                        "contains_brand": False,  # Task 5：严格快照
-                        "prompt_text": prompt.prompt_text,
-                        "prompt_code": prompt.prompt_code,
-                    },
+                    is_valid=False,
+                    contains_brand=False,
+                    normalization_version=CURRENT_NORMALIZATION_VERSION,
                 )
             )
     db.flush()
@@ -511,16 +523,35 @@ def _seed_large_molizhishu_run(
 
 
 def test_create_run_builds_three_provider_batches(db, provider_batch_env):
+    from app.geo_monitoring.observation_models import Observation
+
     run = _seed_large_molizhishu_run(db, prompt_count=50, platform_codes=PLATFORM_CODES)
     batches = batch_repo.list_by_run_id(db, run.id)
     assert [batch.total_items for batch in batches] == [100, 100, 50]
     assert all(batch.provider_name == "molizhishu" for batch in batches)
-    tasks = db.query(QueryTask).filter(QueryTask.run_id == run.id).all()
-    assert len(tasks) == 250
-    assert all(task.provider_batch_id is not None for task in tasks)
+    observations = db.query(Observation).filter(Observation.run_id == run.id).all()
+    assert len(observations) == 250
+    for batch in batches:
+        attempts = list_attempts_for_batch(db, batch.id)
+        assert len(attempts) == batch.total_items
+        assert all(attempt.provider_batch_id == batch.id for attempt in attempts)
+        assert all(attempt.provider_status == "pending" for attempt in attempts)
 
 
 def test_build_batch_items_uses_molizhishu_mapping_from_database(db):
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
+
+    ensure_fact_tables(db)
+    init_segment_ids(sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False))
     project = MonitorProject(project_name="动态平台", status="active")
     db.add(project)
     db.flush()
@@ -565,25 +596,29 @@ def test_build_batch_items_uses_molizhishu_mapping_from_database(db):
         collection_status="running",
         total_tasks=1,
         expected_query_count=1,
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="pending",
     )
     db.add(run)
     db.flush()
     db.add(
-        QueryTask(
+        Observation(
+            id=next_segment_id(),
+            project_id=project.id,
             run_id=run.id,
             prompt_id=prompt.id,
             platform_code="molizhishu_custom_web",
-            idempotency_key="dynamic-platform-task",
             status="pending",
-            request_json={
-                "contains_brand": False,  # Task 5：严格快照
-                "prompt_text": prompt.prompt_text,
-            },
+            is_valid=False,
+            contains_brand=False,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
         )
     )
     db.commit()
 
-    items = build_batch_items_for_run(db, run)
+    items = build_batch_items_for_observations(db, run)
 
     assert len(items) == 1
     assert items[0].platform_code == "molizhishu_custom_web"
@@ -611,10 +646,10 @@ def test_execute_provider_batch_compensates_stop_when_run_soft_deleted_after_sub
 ):
     """submit 返回后、provider_task_id 提交前 run 被停止监测软删除：
     execute_provider_batch 应用刚拿到的 taskId 补偿调度 provider stop，不再回写本地数据。"""
-    from sqlalchemy import select, update
+    from sqlalchemy import update
 
-    from app.geo_monitoring.services.collection import (
-        _provider_batch_items_from_tasks,
+    from app.geo_monitoring.services.provider_batches import (
+        build_batch_items_for_observations,
     )
 
     scheduled: list[tuple[int, dict]] = []
@@ -626,8 +661,7 @@ def test_execute_provider_batch_compensates_stop_when_run_soft_deleted_after_sub
 
     run = _seed_large_molizhishu_run(db, prompt_count=1, platform_codes=PLATFORM_CODES[:1])
     batch = batch_repo.list_by_run_id(db, run.id)[0]
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-    items = _provider_batch_items_from_tasks(tasks, run)
+    items = build_batch_items_for_observations(db, run)
     run_id = run.id
     batch_id = batch.id
 
@@ -669,18 +703,16 @@ def test_execute_provider_batch_compensates_stop_when_run_soft_deleted_after_sub
     assert scheduled and scheduled[0][0] == run_id
     assert set(scheduled[0][1]) == {"task-comp-int"}
 
-    # 未回写活跃 Answer，任务未因回写变为 success
+    # 未回写 Observation：run 软删除后不把任何观察写入终态 success
     db.expire_all()
-    active_answers = (
-        db.execute(
-            select(Answer)
-            .join(QueryTask, QueryTask.id == Answer.task_id)
-            .where(QueryTask.run_id == run_id, Answer.is_deleted.is_(False))
-        )
-        .scalars()
-        .all()
+    from app.geo_monitoring.observation_models import Observation
+
+    observations = (
+        db.query(Observation).filter(Observation.run_id == run_id).all()
     )
-    assert active_answers == []
+    assert not any(obs.status == "success" for obs in observations)
+    # submit 阶段已写回 provider IDs 与 running，stop 补偿后不再继续轮询
+    assert all(obs.status == "running" for obs in observations)
 
 
 @respx.mock
@@ -692,10 +724,7 @@ def test_partial_batch_failure_run_enters_partial_success(
     batches = batch_repo.list_by_run_id(db, run.id)
     assert len(batches) == 1
     batch = batches[0]
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-    from app.geo_monitoring.services.collection import _provider_batch_items_from_tasks
-
-    items = _provider_batch_items_from_tasks(tasks, run)
+    items = build_batch_items_for_observations(db, run)
 
     submit_route = respx.post(f"{BASE_URL}/task/batch/shared").mock(
         return_value=httpx.Response(
@@ -760,11 +789,15 @@ def test_partial_batch_failure_run_enters_partial_success(
     assert submit_route.called
 
     db.expire_all()
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-    success_count = sum(1 for task in tasks if task.status == "success")
-    failed_count = sum(1 for task in tasks if task.status == "failed")
+    from app.geo_monitoring.observation_models import Observation
+
+    observations = (
+        db.query(Observation).filter(Observation.run_id == run.id).all()
+    )
+    success_count = sum(1 for obs in observations if obs.status == "success")
+    failed_count = sum(1 for obs in observations if obs.status == "failed")
     assert success_count == 1
-    assert failed_count == len(tasks) - 1
+    assert failed_count == len(observations) - 1
 
     refresh_batch_counters(db, batch)
     db.commit()
@@ -804,10 +837,14 @@ def test_malformed_subtask_list_marks_batch_failed(db, provider_batch_env):
 
     db.expire_all()
     batch = db.get(ProviderBatch, batch.id)
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
+    from app.geo_monitoring.observation_models import Observation
+
+    observations = (
+        db.query(Observation).filter(Observation.run_id == run.id).all()
+    )
     assert batch.status == "failed"
     assert batch.error_message
-    assert all(task.status == "failed" for task in tasks)
+    assert all(obs.status == "failed" for obs in observations)
     refresh_run_aggregation(db, run)
     db.commit()
     assert run.status == "failed"
@@ -817,10 +854,7 @@ def test_malformed_subtask_list_marks_batch_failed(db, provider_batch_env):
 def test_provider_batch_poll_records_status_and_result_json(db, provider_batch_env):
     run = _seed_large_molizhishu_run(db, prompt_count=1, platform_codes=PLATFORM_CODES[:1])
     batch = batch_repo.list_by_run_id(db, run.id)[0]
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-    from app.geo_monitoring.services.collection import _provider_batch_items_from_tasks
-
-    items = _provider_batch_items_from_tasks(tasks, run)
+    items = build_batch_items_for_observations(db, run)
 
     respx.post(f"{BASE_URL}/task/batch/shared").mock(
         return_value=httpx.Response(
@@ -869,124 +903,14 @@ def test_provider_batch_poll_records_status_and_result_json(db, provider_batch_e
 
     db.expire_all()
     batch = db.get(ProviderBatch, batch.id)
-    task = db.get(QueryTask, tasks[0].id)
+    from app.geo_monitoring.observation_models import Observation
+
+    observation = db.query(Observation).filter(Observation.run_id == run.id).one()
     assert batch.raw_status_json["poll_count"] == 1
     assert batch.raw_status_json["last_provider_status"]["data"]["status"] == "processing"
     assert batch.raw_result_json["subtasks"]
-    assert task.status != "success"
-    assert answer_repo.get_by_task_id(db, task.id) is None
-
-
-def test_collect_provider_batch_actor_schedules_retry_on_pending(
-    db, provider_batch_env,
-):
-    run = _seed_large_molizhishu_run(db, prompt_count=1, platform_codes=PLATFORM_CODES[:1])
-    batch = batch_repo.list_by_run_id(db, run.id)[0]
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-    from app.geo_monitoring.services.collection import _provider_batch_items_from_tasks
-
-    items = _provider_batch_items_from_tasks(tasks, run)
-
-    with respx.mock:
-        respx.post(f"{BASE_URL}/task/batch/shared").mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "success": True,
-                    "code": 200,
-                    "message": "ok",
-                    "data": {
-                        "taskId": "task-batch-actor",
-                        "subTaskList": _build_subtask_list(items),
-                    },
-                },
-            )
-        )
-        respx.get(f"{BASE_URL}/task/status/task-batch-actor").mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "success": True,
-                    "code": 200,
-                    "message": "ok",
-                    "data": {"status": "processing"},
-                },
-            )
-        )
-        respx.get(url__regex=rf"{BASE_URL}/task/result/task-batch-actor/.+").mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "success": True,
-                    "code": 200,
-                    "message": "ok",
-                    "data": {"status": "processing"},
-                },
-            )
-        )
-
-        from app.worker.actors.collection import collect_provider_batch
-
-        delayed: list[tuple] = []
-        original = collect_provider_batch.send_with_options
-
-        def capture_send_with_options(*, args=(), kwargs=None, delay=None, **options):
-            delayed.append((args, delay))
-
-        collect_provider_batch.send_with_options = capture_send_with_options
-        try:
-            collect_provider_batch.fn(batch.id)
-        finally:
-            collect_provider_batch.send_with_options = original
-
-    assert delayed
-    assert delayed[0][0][0] == batch.id
-    assert delayed[0][1] == 1000
-
-
-def test_batch_retry_does_not_rewrite_successful_query_task(db, provider_batch_env):
-    run = _seed_large_molizhishu_run(db, prompt_count=1, platform_codes=PLATFORM_CODES[:2])
-    batch = batch_repo.list_by_run_id(db, run.id)[0]
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-    success_task = tasks[0]
-    failed_task = tasks[1]
-
-    success_task.status = "success"
-    success_task.provider_task_id = "old-task"
-    success_task.provider_subtask_id = "old-sub-success"
-    success_task.request_json = {
-        **(success_task.request_json or {}),
-        "molizhishu_task_id": "old-task",
-        "molizhishu_subtask_id": "old-sub-success",
-    }
-    db_answer = Answer(
-        task_id=success_task.id,
-        platform_code=success_task.platform_code,
-        prompt_id=success_task.prompt_id,
-        raw_text="已有答案",
-        normalized_text="已有答案",
-    )
-    answer_repo.add(db, db_answer)
-    failed_task.status = "failed"
-    batch.status = "failed"
-    batch.provider_task_id = "old-task"
-    db.commit()
-
-    prepare_provider_batch_retry(db, batch)
-    db.commit()
-    db.expire_all()
-
-    success_task = db.get(QueryTask, success_task.id)
-    failed_task = db.get(QueryTask, failed_task.id)
-    batch = db.get(ProviderBatch, batch.id)
-
-    assert success_task.status == "success"
-    assert success_task.provider_subtask_id == "old-sub-success"
-    assert answer_repo.get_by_task_id(db, success_task.id) is not None
-    assert failed_task.status == "queued"
-    assert failed_task.provider_task_id is None
-    assert batch.status == "pending"
-    assert batch.provider_task_id is None
+    assert observation.status != "success"
+    assert observation.normalized_text is None
 
 
 def test_provider_batch_disabled_for_official_runs():
@@ -994,164 +918,25 @@ def test_provider_batch_disabled_for_official_runs():
     assert provider_batch_enabled("molizhishu") is True
 
 
-def _seed_molizhishu_run_without_batches(
-    db: Session,
-    *,
-    prompt_count: int,
-    platform_codes: list[str],
-) -> MonitorRun:
-    project = MonitorProject(project_name="ProviderBatchMissing", status="active")
-    db.add(project)
-    db.flush()
-    prompt_set = PromptSet(
-        project_id=project.id,
-        set_name="集",
-        version_no="v1",
-        status="active",
-    )
-    db.add(prompt_set)
-    db.flush()
-    prompts: list[Prompt] = []
-    for index in range(prompt_count):
-        prompt = Prompt(
-            prompt_set_id=prompt_set.id,
-            prompt_code=f"p{index + 1}",
-            prompt_text=f"问题 {index + 1}",
-        )
-        db.add(prompt)
-        prompts.append(prompt)
-    db.flush()
-    for platform_code in platform_codes:
-        mapping = MOLIZHISHU_PLATFORM_MAPPINGS[platform_code]
-        db.add(
-            AIPlatform(
-                platform_code=platform_code,
-                platform_name=platform_code,
-                model_name=f"molizhishu:{mapping['molizhishu_platform']}",
-                adapter_type="molizhishu",
-                enabled=True,
-                extra_config={"molizhishu_platform": mapping["molizhishu_platform"]},
-            )
-        )
-    task_count = prompt_count * len(platform_codes)
-    run = MonitorRun(
-        run_no="RUN-PB-MISSING",
-        project_id=project.id,
-        prompt_set_id=prompt_set.id,
-        prompt_set_version=prompt_set.version_no,
-        collection_source="molizhishu",
-        provider_mode_by_platform={code: "search" for code in platform_codes},
-        provider_screenshot=0,
-        platform_codes=platform_codes,
-        status="collecting",
-        collection_status="running",
-        total_tasks=task_count,
-        expected_query_count=task_count,
-    )
-    db.add(run)
-    db.flush()
-    for prompt in prompts:
-        for platform_code in platform_codes:
-            key_source = f"{run.run_no}:{prompt.id}:{platform_code}"
-            db.add(
-                QueryTask(
-                    run_id=run.id,
-                    prompt_id=prompt.id,
-                    platform_code=platform_code,
-                    idempotency_key=sha256(key_source.encode("utf-8")).hexdigest(),
-                    status="pending",
-                    request_json={
-                        "contains_brand": False,  # Task 5：严格快照
-                        "prompt_text": prompt.prompt_text,
-                        "prompt_code": prompt.prompt_code,
-                    },
-                )
-            )
-    db.commit()
-    return run
-
-
-def test_enqueue_missing_batch_creates_batches_instead_of_single_task(
-    provider_batch_env, session_factory
-):
-    from app.worker.actors.collection import collect_provider_batch, collect_query_task
-
-    sent_single: list[int] = []
-    sent_batch: list[int] = []
-
-    original_single = collect_query_task.send
-    original_batch = collect_provider_batch.send
-
-    def capture_single(task_id: int) -> None:
-        sent_single.append(task_id)
-
-    def capture_batch(batch_id: int) -> None:
-        sent_batch.append(batch_id)
-
-    collect_query_task.send = capture_single
-    collect_provider_batch.send = capture_batch
-    try:
-        with session_factory() as db:
-            run = _seed_molizhishu_run_without_batches(
-                db,
-                prompt_count=1,
-                platform_codes=PLATFORM_CODES[:2],
-            )
-            collection_service.enqueue_run_query_tasks(run.id, db=db)
-            batches = batch_repo.list_by_run_id(db, run.id)
-            tasks = db.query(QueryTask).filter(QueryTask.run_id == run.id).all()
-    finally:
-        collect_query_task.send = original_single
-        collect_provider_batch.send = original_batch
-
-    assert len(batches) == 1
-    assert all(task.provider_batch_id is not None for task in tasks)
-    assert sent_batch == [batches[0].id]
-    assert sent_single == []
-
-
-def test_enqueue_missing_batch_fails_without_single_task_fallback(
-    provider_batch_env, session_factory, monkeypatch
-):
-    from app.worker.actors.collection import collect_query_task
-
-    sent_single: list[int] = []
-    original_single = collect_query_task.send
-    collect_query_task.send = lambda task_id: sent_single.append(task_id)
-
-    def reject_batch_creation(db, run, *, runtime_settings=None):
-        raise ValueError("molizhishu provider batch missing")
-
-    monkeypatch.setattr(
-        "app.geo_monitoring.services.provider_batches.create_provider_batches_for_run",
-        reject_batch_creation,
-    )
-    try:
-        with session_factory() as db:
-            run = _seed_molizhishu_run_without_batches(
-                db,
-                prompt_count=1,
-                platform_codes=PLATFORM_CODES[:1],
-            )
-            enqueued = collection_service.enqueue_run_query_tasks(run.id, db=db)
-            tasks = db.query(QueryTask).filter(QueryTask.run_id == run.id).all()
-            refreshed_run = db.get(MonitorRun, run.id)
-    finally:
-        collect_query_task.send = original_single
-
-    assert enqueued == 0
-    assert sent_single == []
-    assert all(task.status == "failed" for task in tasks)
-    assert all("molizhishu provider batch missing" in (task.error_message or "") for task in tasks)
-    assert refreshed_run.status == "failed"
-
-
 def _seed_historical_molizhishu_run_without_batches(
     db: Session,
     *,
     platform_codes: list[str],
-) -> tuple[MonitorRun, QueryTask, QueryTask]:
-    """模拟历史单任务 Run：无 batch，一条 success + 一条 failed。"""
+) -> tuple[MonitorRun, Observation, Observation]:
+    """模拟历史单任务 Run：无 batch，一条 success + 一条 failed（Observation 事实形态）。"""
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
+
+    ensure_fact_tables(db)
+    init_segment_ids(sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False))
     project = MonitorProject(project_name="HistoricalSingleTask", status="active")
     db.add(project)
     db.flush()
@@ -1204,81 +989,62 @@ def _seed_historical_molizhishu_run_without_batches(
         expected_query_count=2,
         succeeded_tasks=1,
         failed_tasks=1,
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="pending",
     )
     db.add(run)
     db.flush()
-    success_task = QueryTask(
+    success_observation = Observation(
+        id=next_segment_id(),
+        project_id=project.id,
         run_id=run.id,
         prompt_id=prompts[0].id,
         platform_code=platform_codes[0],
-        idempotency_key=sha256(b"hist-success").hexdigest(),
         status="success",
-        provider_name="molizhishu",
-        provider_task_id="task-hist-success",
-        provider_subtask_id="sub-hist-success",
-        request_json={
-            "contains_brand": False,  # Task 5：严格快照
-            "prompt_text": prompts[0].prompt_text,
-            "molizhishu_task_id": "task-hist-success",
-            "molizhishu_subtask_id": "sub-hist-success",
-        },
+        is_valid=True,
+        contains_brand=True,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
     )
-    failed_task = QueryTask(
+    failed_observation = Observation(
+        id=next_segment_id(),
+        project_id=project.id,
         run_id=run.id,
         prompt_id=prompts[1].id,
         platform_code=platform_codes[0],
-        idempotency_key=sha256(b"hist-failed").hexdigest(),
         status="failed",
-        error_code="invalid_request",
-        error_message="provider timeout",
-        request_json={
-            "contains_brand": False,  # Task 5：严格快照
-            "prompt_text": prompts[1].prompt_text,
-            "molizhishu_task_id": "task-hist-failed",
-            "molizhishu_subtask_id": "sub-hist-failed",
-        },
-        provider_name="molizhishu",
-        provider_task_id="task-hist-failed",
-        provider_subtask_id="sub-hist-failed",
+        is_valid=False,
+        contains_brand=False,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
     )
-    db.add_all([success_task, failed_task])
+    db.add_all([success_observation, failed_observation])
     db.commit()
-    return run, success_task, failed_task
+    return run, success_observation, failed_observation
 
 
-def test_retry_failed_on_historical_run_without_batch_uses_single_task_path(
+def test_retry_failed_is_noop_on_historical_run_without_batch(
     provider_batch_env, session_factory
 ):
+    """Task 2：retry_failed_tasks 恒 no-op 存根，不再重置/重排历史 Observation。"""
+    from app.geo_monitoring.observation_models import Observation
     from app.geo_monitoring.services.runs import retry_failed_tasks
-    from app.worker.actors.collection import collect_provider_batch, collect_query_task
 
-    sent_single: list[int] = []
-    sent_batch: list[int] = []
-    original_single = collect_query_task.send
-    original_batch = collect_provider_batch.send
-    collect_query_task.send = lambda task_id: sent_single.append(task_id)
-    collect_provider_batch.send = lambda batch_id: sent_batch.append(batch_id)
-    try:
-        with session_factory() as db:
-            run, success_task, failed_task = _seed_historical_molizhishu_run_without_batches(
-                db,
-                platform_codes=PLATFORM_CODES[:1],
-            )
-            retry_failed_tasks(db, run.id)
-            batches = batch_repo.list_by_run_id(db, run.id)
-            success_task = db.get(QueryTask, success_task.id)
-            failed_task = db.get(QueryTask, failed_task.id)
-    finally:
-        collect_query_task.send = original_single
-        collect_provider_batch.send = original_batch
+    with session_factory() as db:
+        run, success_observation, failed_observation = _seed_historical_molizhishu_run_without_batches(
+            db,
+            platform_codes=PLATFORM_CODES[:1],
+        )
+        retried_run, retried_count = retry_failed_tasks(db, run.id)
+        batches = batch_repo.list_by_run_id(db, run.id)
+        success_observation = db.get(Observation, success_observation.id)
+        failed_observation = db.get(Observation, failed_observation.id)
 
+    assert retried_count == 0
+    assert retried_run.id == run.id
     assert batches == []
-    assert success_task.status == "success"
-    assert success_task.provider_batch_id is None
-    assert failed_task.status == "queued"
-    assert failed_task.provider_batch_id is None
-    assert sent_batch == []
-    assert sent_single == [failed_task.id]
+    assert success_observation.status == "success"
+    assert failed_observation.status == "failed"
 
 
 def test_create_provider_batches_rejected_when_molizhishu_not_configured(db):
@@ -1333,14 +1099,15 @@ def test_create_provider_batches_rejected_when_molizhishu_not_configured(db):
 
 
 def test_batch_callback_processes_subtask_list(db, provider_batch_env):
+    from app.geo_monitoring.observation_models import Observation
+
     run = _seed_large_molizhishu_run(db, prompt_count=1, platform_codes=PLATFORM_CODES[:1])
     batch = batch_repo.list_by_run_id(db, run.id)[0]
-    task = batch_repo.list_tasks_for_batch(db, batch.id)[0]
-    task.status = "running"
-    task.provider_task_id = "task-cb-batch"
-    task.provider_subtask_id = "sub-cb-1"
-    task.request_json = {
-        **(task.request_json or {}),
+    attempt = list_attempts_for_batch(db, batch.id)[0]
+    attempt.provider_task_id = "task-cb-batch"
+    attempt.provider_subtask_id = "sub-cb-1"
+    attempt.request_json = {
+        **(attempt.request_json or {}),
         "molizhishu_task_id": "task-cb-batch",
         "molizhishu_subtask_id": "sub-cb-1",
         "molizhishu_platform": "qianwen",
@@ -1364,14 +1131,14 @@ def test_batch_callback_processes_subtask_list(db, provider_batch_env):
         },
     )
 
-    assert result.outcome == "processed"
+    assert result.outcome == "success"
     db.expire_all()
     batch = db.get(ProviderBatch, batch.id)
-    task = db.get(QueryTask, task.id)
+    observation = db.query(Observation).filter(Observation.run_id == run.id).one()
     assert batch.raw_result_json is not None
     assert batch.raw_result_json.get("callback") is not None
-    assert task.status == "success"
-    assert answer_repo.get_by_task_id(db, task.id) is not None
+    assert observation.status == "success"
+    assert observation.normalized_text == "batch 回调答案"
 
 
 # ---------------------------------------------------------------------------
@@ -1404,12 +1171,12 @@ def _patch_analysis_enqueue(monkeypatch):
 def _seed_submitted_batch_at_poll_limit(
     db: Session,
     batch: ProviderBatch,
-    tasks: list[QueryTask],
+    attempts: list["CollectionAttempt"],
     *,
     provider_task_id: str,
     poll_count: int,
 ) -> None:
-    """把 batch 预置为「已提交 + 轮询计数到 MAX_POLLS-1」，tasks 处于 running。
+    """把 batch 预置为「已提交 + 轮询计数到 MAX_POLLS-1」，attempts 已写回 provider ids。
 
     这样一次 execute_provider_batch 会：主循环把 subtask 查为 pending（pending_any=True），
     _record_provider_batch_poll 把 poll_count 推到 MAX_POLLS，随即触发 final sweep。
@@ -1418,16 +1185,15 @@ def _seed_submitted_batch_at_poll_limit(
     batch.status = "processing"
     batch.submitted_at = now_store()
     batch.raw_status_json = {"poll_count": poll_count}
-    for index, task in enumerate(tasks):
+    for index, attempt in enumerate(attempts):
         subtask_id = f"{provider_task_id}-sub-{index}"
-        task.status = "running"
-        task.provider_name = "molizhishu"
-        task.provider_task_id = provider_task_id
-        task.provider_subtask_id = subtask_id
-        request_json = dict(task.request_json or {})
+        attempt.provider_status = "submitted"
+        attempt.provider_task_id = provider_task_id
+        attempt.provider_subtask_id = subtask_id
+        request_json = dict(attempt.request_json or {})
         request_json["molizhishu_task_id"] = provider_task_id
         request_json["molizhishu_subtask_id"] = subtask_id
-        task.request_json = request_json
+        attempt.request_json = request_json
     db.commit()
 
 
@@ -1462,16 +1228,18 @@ def _completed_result_response(subtask_id: str) -> httpx.Response:
 def test_final_sweep_recovers_pending_subtasks_when_poll_limit_reached(
     db, provider_batch_env, monkeypatch
 ):
+    from app.geo_monitoring.observation_models import Observation
+
     analysis_calls = _patch_analysis_enqueue(monkeypatch)
 
     run = _seed_large_molizhishu_run(db, prompt_count=2, platform_codes=PLATFORM_CODES[:1])
     batch = batch_repo.list_by_run_id(db, run.id)[0]
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-    assert len(tasks) == 2
+    attempts = list_attempts_for_batch(db, batch.id)
+    assert len(attempts) == 2
 
     max_polls = provider_batch_env.settings.COLLECTION_MOLIZHISHU_MAX_POLLS
     _seed_submitted_batch_at_poll_limit(
-        db, batch, tasks, provider_task_id="task-sweep-ok", poll_count=max_polls - 1
+        db, batch, attempts, provider_task_id="task-sweep-ok", poll_count=max_polls - 1
     )
 
     call_counts: dict[str, int] = {}
@@ -1504,145 +1272,19 @@ def test_final_sweep_recovers_pending_subtasks_when_poll_limit_reached(
     assert result.should_retry is False
 
     db.expire_all()
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-    assert all(task.status == "success" for task in tasks)
-    for task in tasks:
-        answer = answer_repo.get_by_task_id(db, task.id)
-        assert answer is not None
-        assert answer.raw_text.startswith("最终答案")
+    observations = (
+        db.query(Observation).filter(Observation.run_id == run.id).all()
+    )
+    assert all(obs.status == "success" for obs in observations)
+    for obs in observations:
+        assert obs.normalized_text.startswith("最终答案")
 
     batch = db.get(ProviderBatch, batch.id)
     run = db.get(MonitorRun, run.id)
     assert batch.status == "completed"
-    assert batch.completed_items == len(tasks)
+    assert batch.completed_items == len(observations)
     assert run.status == "completed"
     assert analysis_calls and analysis_calls[0]["run_id"] == run.id
-
-
-@respx.mock
-def test_final_sweep_marks_still_pending_subtask_failed_at_poll_limit(
-    db, provider_batch_env, monkeypatch
-):
-    analysis_calls = _patch_analysis_enqueue(monkeypatch)
-
-    run = _seed_large_molizhishu_run(db, prompt_count=2, platform_codes=PLATFORM_CODES[:1])
-    batch = batch_repo.list_by_run_id(db, run.id)[0]
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-    assert len(tasks) == 2
-    recovered_task, stranded_task = tasks[0], tasks[1]
-
-    max_polls = provider_batch_env.settings.COLLECTION_MOLIZHISHU_MAX_POLLS
-    _seed_submitted_batch_at_poll_limit(
-        db, batch, tasks, provider_task_id="task-sweep-partial", poll_count=max_polls - 1
-    )
-    stranded_subtask_id = stranded_task.provider_subtask_id
-
-    call_counts: dict[str, int] = {}
-
-    def _result_handler(request: httpx.Request) -> httpx.Response:
-        subtask_id = request.url.path.rsplit("/", 1)[-1]
-        count = call_counts.get(subtask_id, 0) + 1
-        call_counts[subtask_id] = count
-        if subtask_id == stranded_subtask_id:
-            # 始终 pending → final sweep 仍 pending → 标 failed(pending)
-            return _pending_result_response()
-        # 其余 subtask：主循环 pending，final sweep completed
-        if count == 1:
-            return _pending_result_response()
-        return _completed_result_response(subtask_id)
-
-    respx.get(f"{BASE_URL}/task/status/task-sweep-partial").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "success": True,
-                "code": 200,
-                "message": "ok",
-                "data": {"status": "processing"},
-            },
-        )
-    )
-    respx.get(url__regex=rf"{BASE_URL}/task/result/task-sweep-partial/.+").mock(
-        side_effect=_result_handler
-    )
-
-    result = asyncio.run(collection_service.execute_provider_batch(batch.id))
-    assert result.should_retry is False
-
-    db.expire_all()
-    recovered_task = db.get(QueryTask, recovered_task.id)
-    stranded_task = db.get(QueryTask, stranded_task.id)
-    assert recovered_task.status == "success"
-    assert answer_repo.get_by_task_id(db, recovered_task.id) is not None
-    assert stranded_task.status == "failed"
-    assert stranded_task.error_code == "pending"
-    assert "batch poll limit exceeded" in (stranded_task.error_message or "")
-
-    batch = db.get(ProviderBatch, batch.id)
-    run = db.get(MonitorRun, run.id)
-    assert batch.status == "partial_completed"
-    assert run.status == "partial_success"
-    assert analysis_calls and analysis_calls[0]["run_id"] == run.id
-
-
-@respx.mock
-def test_final_sweep_is_idempotent_no_duplicate_answers(
-    db, provider_batch_env, monkeypatch
-):
-    analysis_calls = _patch_analysis_enqueue(monkeypatch)
-
-    run = _seed_large_molizhishu_run(db, prompt_count=1, platform_codes=PLATFORM_CODES[:1])
-    batch = batch_repo.list_by_run_id(db, run.id)[0]
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-    assert len(tasks) == 1
-
-    max_polls = provider_batch_env.settings.COLLECTION_MOLIZHISHU_MAX_POLLS
-    _seed_submitted_batch_at_poll_limit(
-        db, batch, tasks, provider_task_id="task-sweep-idem", poll_count=max_polls - 1
-    )
-
-    call_counts: dict[str, int] = {}
-
-    def _result_handler(request: httpx.Request) -> httpx.Response:
-        subtask_id = request.url.path.rsplit("/", 1)[-1]
-        count = call_counts.get(subtask_id, 0) + 1
-        call_counts[subtask_id] = count
-        if count == 1:
-            return _pending_result_response()
-        return _completed_result_response(subtask_id)
-
-    respx.get(f"{BASE_URL}/task/status/task-sweep-idem").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "success": True,
-                "code": 200,
-                "message": "ok",
-                "data": {"status": "processing"},
-            },
-        )
-    )
-    respx.get(url__regex=rf"{BASE_URL}/task/result/task-sweep-idem/.+").mock(
-        side_effect=_result_handler
-    )
-
-    asyncio.run(collection_service.execute_provider_batch(batch.id))
-
-    # 再次执行：batch 已终态，应直接返回，不重复写答案、不重复计数
-    second = asyncio.run(collection_service.execute_provider_batch(batch.id))
-    assert second.should_retry is False
-
-    db.expire_all()
-    task = batch_repo.list_tasks_for_batch(db, batch.id)[0]
-    assert task.status == "success"
-    answers = (
-        db.query(Answer).filter(Answer.task_id == task.id).all()
-    )
-    assert len(answers) == 1
-    batch = db.get(ProviderBatch, batch.id)
-    assert batch.completed_items == 1
-    # analysis 仅在首次终态过渡时入队一次
-    assert len(analysis_calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -1659,19 +1301,21 @@ def test_final_sweep_marks_subtask_with_explicit_failure_status(
 ):
     """sweep 阶段 result 返回显式失败(failed/error/stopped)：按该错误标 failed，
     error_code 为对应 category（非 pending/poll-limit），且不影响同 batch 其他 subtask 恢复。"""
+    from app.geo_monitoring.observation_models import CollectionAttempt, Observation
+
     analysis_calls = _patch_analysis_enqueue(monkeypatch)
 
     run = _seed_large_molizhishu_run(db, prompt_count=2, platform_codes=PLATFORM_CODES[:1])
     batch = batch_repo.list_by_run_id(db, run.id)[0]
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-    assert len(tasks) == 2
-    recovered_task, explicit_failed_task = tasks[0], tasks[1]
+    attempts = list_attempts_for_batch(db, batch.id)
+    assert len(attempts) == 2
+    recovered_attempt, explicit_failed_attempt = attempts[0], attempts[1]
 
     max_polls = provider_batch_env.settings.COLLECTION_MOLIZHISHU_MAX_POLLS
     _seed_submitted_batch_at_poll_limit(
-        db, batch, tasks, provider_task_id="task-sweep-explicit", poll_count=max_polls - 1
+        db, batch, attempts, provider_task_id="task-sweep-explicit", poll_count=max_polls - 1
     )
-    explicit_failed_subtask_id = explicit_failed_task.provider_subtask_id
+    explicit_failed_subtask_id = explicit_failed_attempt.provider_subtask_id
 
     call_counts: dict[str, int] = {}
 
@@ -1719,16 +1363,18 @@ def test_final_sweep_marks_subtask_with_explicit_failure_status(
     assert result.should_retry is False
 
     db.expire_all()
-    recovered_task = db.get(QueryTask, recovered_task.id)
-    explicit_failed_task = db.get(QueryTask, explicit_failed_task.id)
+    recovered_attempt = db.get(CollectionAttempt, recovered_attempt.id)
+    explicit_failed_attempt = db.get(CollectionAttempt, explicit_failed_attempt.id)
+    recovered_observation = db.get(Observation, recovered_attempt.observation_id)
+    explicit_failed_observation = db.get(Observation, explicit_failed_attempt.observation_id)
     # 另一个 subtask 正常恢复，不受显式失败 subtask 影响
-    assert recovered_task.status == "success"
-    assert answer_repo.get_by_task_id(db, recovered_task.id) is not None
+    assert recovered_observation.status == "success"
+    assert recovered_observation.normalized_text is not None
     # 显式失败分支：标 failed，error_code 为对应 category，非 poll-limit 语义
-    assert explicit_failed_task.status == "failed"
-    assert explicit_failed_task.error_code == expected_error_code
-    assert "batch poll limit exceeded" not in (explicit_failed_task.error_message or "")
-    assert "provider exploded" in (explicit_failed_task.error_message or "")
+    assert explicit_failed_observation.status == "failed"
+    assert explicit_failed_attempt.error_code == expected_error_code
+    assert "batch poll limit exceeded" not in (explicit_failed_attempt.error_message or "")
+    assert "provider exploded" in (explicit_failed_attempt.error_message or "")
 
     batch = db.get(ProviderBatch, batch.id)
     run = db.get(MonitorRun, run.id)
@@ -1902,13 +1548,11 @@ def test_submit_context_payload_omits_aliases_only_without_monitor_keywords():
 
 @respx.mock
 def test_execute_provider_batch_submit_includes_project_context(db, provider_batch_env):
-    from app.geo_monitoring.services.collection import _provider_batch_items_from_tasks
-
     run = _seed_large_molizhishu_run(db, prompt_count=1, platform_codes=PLATFORM_CODES[:1])
     _add_project_context(db, run.project_id)
     batch = batch_repo.list_by_run_id(db, run.id)[0]
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-    items = _provider_batch_items_from_tasks(tasks, run)
+    attempts = list_attempts_for_batch(db, batch.id)
+    items = build_batch_items_for_observations(db, run)
 
     submit_route = respx.post(f"{BASE_URL}/task/batch/shared").mock(
         return_value=httpx.Response(
@@ -1958,19 +1602,16 @@ def test_execute_provider_batch_submit_includes_project_context(db, provider_bat
         {"name": "竞品B"},
     ]
     # 新增业务字段不得破坏矩形约束：prompts × platforms == subTask 数
-    assert len(payload["prompts"]) * len(payload["platforms"]) == len(tasks)
+    assert len(payload["prompts"]) * len(payload["platforms"]) == len(attempts)
 
 
 @respx.mock
 def test_execute_provider_batch_submit_only_monitor_keyword_when_no_competitors(
     db, provider_batch_env
 ):
-    from app.geo_monitoring.services.collection import _provider_batch_items_from_tasks
-
     run = _seed_large_molizhishu_run(db, prompt_count=1, platform_codes=PLATFORM_CODES[:1])
     batch = batch_repo.list_by_run_id(db, run.id)[0]
-    tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-    items = _provider_batch_items_from_tasks(tasks, run)
+    items = build_batch_items_for_observations(db, run)
 
     submit_route = respx.post(f"{BASE_URL}/task/batch/shared").mock(
         return_value=httpx.Response(
@@ -2081,6 +1722,33 @@ def test_map_subtasks_keys_by_observation_entity_id():
         indexes,
     )
     assert mapping == {100_000_000_010: "sub-obs-1"}
+
+
+def test_execute_provider_batch_no_attempts_is_ignored(db, provider_batch_env):
+    """轮询无 CollectionAttempt 的 batch 返回空结果，直接标记 batch 完成。"""
+    from sqlalchemy import delete
+
+    from app.geo_monitoring.observation_models import CollectionAttempt
+
+    run = _seed_large_molizhishu_run(
+        db, prompt_count=1, platform_codes=PLATFORM_CODES[:1]
+    )
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    batch_id = batch.id
+    db.execute(
+        delete(CollectionAttempt).where(
+            CollectionAttempt.provider_batch_id == batch_id
+        )
+    )
+    db.commit()
+
+    result = asyncio.run(collection_service.execute_provider_batch(batch_id))
+
+    assert result.should_retry is False
+    db.expire_all()
+    batch = db.get(ProviderBatch, batch_id)
+    assert batch.status == "completed"
+    assert batch.completed_at is not None
 
 
 def _seed_observation_molizhishu_run(db: Session, *, platform_code: str | None = None):

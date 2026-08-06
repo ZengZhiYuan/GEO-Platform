@@ -25,7 +25,6 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "REDIS_URL",
         "DRAMATIQ_BROKER",
         "ID_SEGMENT_NAMESPACE",
-        "GEO_FACT_WRITE_ENABLED",
         "ANALYTICS_CACHE_ENABLED",
         "ANALYTICS_CACHE_REDIS_HOST",
         "ANALYTICS_CACHE_REDIS_PORT",
@@ -231,6 +230,12 @@ def _valid_oss_rsa_public_key() -> str:
     return json.loads(fixture.read_text(encoding="utf-8"))["fixture"][
         "rsa_public_key_pem"
     ]
+
+
+def test_settings_no_longer_expose_fact_write_switch():
+    """Contract：GEO_FACT_WRITE_ENABLED 开关已删除，配置模型不存在该字段。"""
+    assert "GEO_FACT_WRITE_ENABLED" not in Settings.model_fields
+    assert not hasattr(make_settings(), "GEO_FACT_WRITE_ENABLED")
 
 
 def test_fresh_process_imports_config_with_valid_oss_rsa_public_key(tmp_path):

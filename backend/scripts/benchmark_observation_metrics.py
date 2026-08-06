@@ -53,6 +53,7 @@ from app.geo_monitoring.models import (  # noqa: E402
     PromptSet,
 )
 from app.geo_monitoring.observation_models import (  # noqa: E402
+    BrandSentimentPhrase,
     CURRENT_FACT_SCHEMA_VERSION,
     CURRENT_METRIC_VERSION,
     CURRENT_NORMALIZATION_VERSION,
@@ -60,7 +61,6 @@ from app.geo_monitoring.observation_models import (  # noqa: E402
     ObservationAnalysisState,
     ObservationBrand,
     ObservationCitation,
-    ObservationSentimentPhrase,
     RunBrandScope,
 )
 from app.geo_monitoring.repositories import brand_facts as brand_facts_repo  # noqa: E402
@@ -406,7 +406,7 @@ def _seed_observations_for_run(
                 )
             )
             db.add(
-                ObservationSentimentPhrase(
+                BrandSentimentPhrase(
                     id=phrase_id,
                     observation_brand_id=target_brand_id,
                     sentiment="positive",
@@ -837,8 +837,8 @@ def _cleanup_project(db: Session, project_id: int) -> None:
         )
         if brand_ids:
             db.execute(
-                delete(ObservationSentimentPhrase).where(
-                    ObservationSentimentPhrase.observation_brand_id.in_(brand_ids)
+                delete(BrandSentimentPhrase).where(
+                    BrandSentimentPhrase.observation_brand_id.in_(brand_ids)
                 )
             )
             db.execute(

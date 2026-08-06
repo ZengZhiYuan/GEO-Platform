@@ -432,18 +432,23 @@ def _create_scheduled_run(
     planned_fire_time_utc: datetime,
     commit: bool = True,
 ) -> MonitorRun:
-    from app.geo_monitoring.services import collection as collection_service
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+    )
+    from app.geo_monitoring.repositories import brand_facts as brand_fact_repo
+    from app.geo_monitoring.repositories import observations as observation_repo
     from app.geo_monitoring.schemas import RunCreate, RunCreateCollectionSource
-    from app.geo_monitoring.services.provider_batches import (
-        create_provider_batches_for_run,
-        provider_batch_enabled,
+    from app.geo_monitoring.services.prompts import (
+        freeze_prompt_target_brand_match,
+        load_prompt_contains_brand_match_context,
     )
     from app.geo_monitoring.services.runs import (
-        _collection_max_attempts,
         _new_run_no,
         _resolve_run_provider_modes,
         _resolve_run_provider_screenshot,
-        _start_collection,
+        _start_observation_collection,
         prepare_run_create,
     )
     from app.geo_monitoring.services.tenant_access import stamp_tenant_fields
@@ -498,25 +503,35 @@ def _create_scheduled_run(
             ).isoformat(),
         },
     )
+    run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
+    run.normalization_version = CURRENT_NORMALIZATION_VERSION
+    run.metric_version = CURRENT_METRIC_VERSION
+    run.fact_integrity_status = "pending"
     stamp_tenant_fields(run)
     run_repo.add_run(db, run)
     db.flush()
-    run_repo.build_query_tasks(
+    brand_fact_repo.freeze_run_brand_scope(db, run)
+    target, aliases = load_prompt_contains_brand_match_context(
+        db, project_id=run.project_id
+    )
+    matches = {
+        prompt.id: freeze_prompt_target_brand_match(
+            prompt.prompt_text,
+            manual_contains_brand=bool(prompt.contains_brand),
+            canonical_name=target.brand_name if target else None,
+            aliases=aliases,
+            normalization_version=run.normalization_version
+            or CURRENT_NORMALIZATION_VERSION,
+        )
+        for prompt in prompts
+    }
+    observation_repo.create_observation_matrix(
         db,
         run,
         prompts,
         platforms,
-        max_attempts=_collection_max_attempts(),
+        matches,
     )
-    if provider_batch_enabled(
-        run.collection_source,
-        runtime_settings=collection_service.get_runtime().settings,
-    ):
-        create_provider_batches_for_run(
-            db,
-            run,
-            runtime_settings=collection_service.get_runtime().settings,
-        )
     now_store_at = now_store()
     # 更新调度上次/下次运行时间（next_run_at 为上海 naive 墙钟）
     schedule.last_run_at = now_store_at
@@ -530,7 +545,7 @@ def _create_scheduled_run(
     if commit:
         db.commit()
         db.refresh(run)
-        _start_collection(db, run.id)
+        _start_observation_collection(db, run.id)
         db.refresh(run)
     else:
         db.flush()
@@ -700,18 +715,18 @@ def fire_schedule(
         db.commit()
         committed = True
         db.refresh(run)
-        # _start_collection 仅在事务提交后调用；与 services.runs 存在循环依赖，
+        # _start_observation_collection 仅在事务提交后调用；与 services.runs 存在循环依赖，
         # 故沿用与 _create_scheduled_run 一致的惰性导入方式。
-        from app.geo_monitoring.services.runs import _start_collection
+        from app.geo_monitoring.services.runs import _start_observation_collection
 
-        _start_collection(db, run.id)
+        _start_observation_collection(db, run.id)
         db.refresh(run)
         return run
     except Exception as exc:
         if committed and run is not None:
-            # Run + success 日志已提交；_start_collection 入队阶段失败（如 broker 不可用）。
-            # 此时 _start_collection 已把 Run 提交为 collecting，且部分 query task 可能已
-            # 进入 broker、会被 worker 消费并写入采集结果。因此不得把 Run 改成 failed
+            # Run + success 日志已提交；_start_observation_collection 入队阶段失败（如 broker 不可用）。
+            # 此时 _start_observation_collection 已把 Run 提交为 collecting，且部分 observation
+            # 可能已进入 broker、会被 worker 消费并写入采集结果。因此不得把 Run 改成 failed
             #（否则出现“failed Run 仍在产生结果”的不一致）；保留 collecting 真实状态，
             # 仅在执行日志上记录入队失败供审计，由运行生命周期自然收尾。
             _finish_execution_log(

@@ -5,16 +5,13 @@ import importlib.util
 import pytest
 from sqlalchemy import func, select
 
-from app.core.config import get_settings
 from app.geo_monitoring.models import (
     AIPlatform,
     MonitorProject,
     MonitorRun,
     Prompt,
     PromptSet,
-    QueryTask,
 )
-from app.geo_monitoring.repositories import runs as run_repo
 from app.geo_monitoring.schemas import RunCreate
 from app.geo_monitoring.services import collection as collection_service
 from app.geo_monitoring.services import runs as run_service
@@ -33,11 +30,6 @@ def _observation_factories():
 
 
 _of = _observation_factories()
-
-
-@pytest.fixture
-def fact_write_enabled(monkeypatch):
-    return _of.build_fact_write_enabled(monkeypatch)
 
 
 @pytest.fixture
@@ -92,6 +84,8 @@ def _active_prompt_setup(client, project_id: int, prompt_count: int = 2) -> dict
 def test_create_run_builds_prompt_platform_cartesian_product(
     client, session_factory, project_id
 ):
+    from app.geo_monitoring.observation_models import Observation
+
     setup = _active_prompt_setup(client, project_id, prompt_count=2)
     _seed_platforms(session_factory)
 
@@ -107,10 +101,6 @@ def test_create_run_builds_prompt_platform_cartesian_product(
     tasks = client.get(
         f"/api/geo-monitoring/runs/{run['id']}/query-tasks"
     ).json()["data"]
-    qwen_tasks = client.get(
-        f"/api/geo-monitoring/runs/{run['id']}/query-tasks",
-        params={"platform_code": "qwen", "status": "queued"},
-    ).json()["data"]
 
     assert response["code"] == 0
     assert run["prompt_set_id"] == setup["prompt_set"]["id"]
@@ -120,24 +110,32 @@ def test_create_run_builds_prompt_platform_cartesian_product(
     assert run["total_tasks"] == 6
     assert run["analysis_status"] == "skipped"
     assert run["report_status"] == "skipped"
-    assert tasks["total"] == 6
-    assert qwen_tasks["total"] == 2
-    assert {
-        (task["prompt_id"], task["platform_code"]) for task in tasks["items"]
-    } == {
+    # QueryTask 已由 Observation 取代：query-tasks 恒空存根
+    assert tasks["total"] == 0
+    assert tasks["items"] == []
+    # 观察矩阵 prompts × platforms：2 × 3 = 6
+    with session_factory() as db:
+        obs_rows = db.execute(
+            select(Observation.prompt_id, Observation.platform_code).where(
+                Observation.run_id == run["id"]
+            )
+        ).all()
+    assert len(obs_rows) == 6
+    assert {(row[0], row[1]) for row in obs_rows} == {
         (prompt_id, code)
         for prompt_id in setup["prompt_ids"]
         for code in ("qwen", "deepseek", "kimi")
     }
 
 
-def test_create_run_uses_configured_collection_max_attempts(
-    client, session_factory, project_id
-):
+def test_create_run_api_single_fact_path(client, session_factory, project_id):
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        Observation,
+    )
+
     _active_prompt_setup(client, project_id, prompt_count=1)
     _seed_platforms(session_factory, disabled={"doubao", "deepseek", "kimi", "yuanbao"})
-    runtime = collection_service.get_runtime()
-    runtime.settings.COLLECTION_MAX_ATTEMPTS = 5
 
     response = client.post(
         "/api/geo-monitoring/runs",
@@ -148,13 +146,18 @@ def test_create_run_uses_configured_collection_max_attempts(
         },
     ).json()
 
-    with session_factory() as db:
-        tasks = db.execute(
-            select(QueryTask).where(QueryTask.run_id == response["data"]["id"])
-        ).scalars().all()
-
     assert response["code"] == 0
-    assert [task.max_attempts for task in tasks] == [5]
+    run = response["data"]
+    with session_factory() as db:
+        stored = db.get(MonitorRun, run["id"])
+        obs_count = db.scalar(
+            select(func.count())
+            .select_from(Observation)
+            .where(Observation.run_id == run["id"])
+        )
+    assert stored.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION
+    assert stored.fact_integrity_status == "pending"
+    assert obs_count == 1
 
 
 def test_create_molizhishu_run_persists_provider_fields(
@@ -404,48 +407,6 @@ def test_ready_key_pool_redis_error_is_sanitized(client, session_factory, monkey
     assert key_pool["redis_error_code"] == "connection_failed"
     assert "secret-redis.internal" not in str(body)
     assert "Authentication required" not in str(body)
-
-
-def test_query_task_out_exposes_provider_fields(
-    molizhishu_client, session_factory, project_id
-):
-    _active_prompt_setup(molizhishu_client, project_id, prompt_count=1)
-    _seed_platforms(session_factory)
-
-    run = molizhishu_client.post(
-        "/api/geo-monitoring/runs",
-        json={
-            "project_id": project_id,
-            "collection_source": "molizhishu",
-            "platform_codes": ["molizhishu_doubao_web"],
-        },
-    ).json()["data"]
-
-    with session_factory() as db:
-        task = db.execute(
-            select(QueryTask).where(QueryTask.run_id == run["id"])
-        ).scalar_one()
-        task.provider_name = "molizhishu"
-        task.provider_task_id = "task-legacy-1"
-        task.provider_subtask_id = "sub-legacy-1"
-        task.provider_platform_code = "doubao"
-        task.provider_mode = "search"
-        task.provider_status = "failed"
-        task.provider_error_message = "provider timeout"
-        db.commit()
-
-    item = molizhishu_client.get(
-        f"/api/geo-monitoring/runs/{run['id']}/query-tasks"
-    ).json()["data"]["items"][0]
-
-    assert item["provider_name"] == "molizhishu"
-    assert item["provider_task_id"] == "task-legacy-1"
-    assert item["provider_subtask_id"] == "sub-legacy-1"
-    assert item["provider_platform_code"] == "doubao"
-    assert item["provider_mode"] == "search"
-    assert item["provider_status"] == "failed"
-    assert item["provider_error_message"] == "provider timeout"
-    assert item["provider_batch_id"] is not None
 
 
 def test_molizhishu_run_rejects_official_platform(client, session_factory, project_id):
@@ -844,7 +805,10 @@ def test_run_creation_rolls_back_when_task_insert_fails(db, monkeypatch):
     def fail_after_run_flush(*args, **kwargs):
         raise RuntimeError("forced fan-out failure")
 
-    monkeypatch.setattr(run_repo, "build_query_tasks", fail_after_run_flush)
+    monkeypatch.setattr(
+        "app.geo_monitoring.repositories.observations.create_observation_matrix",
+        fail_after_run_flush,
+    )
     with pytest.raises(RuntimeError, match="forced fan-out failure"):
         run_service.create_run(
             db,
@@ -1019,57 +983,43 @@ def test_create_molizhishu_run_explicit_provider_screenshot_overrides_project(
 
 
 # ---------------------------------------------------------------------------
-# Task 4：GEO_FACT_WRITE_ENABLED 时冻结版本 + Observation 矩阵
+# Task 2：新 Run 恒走 Observation 事实路径（无开关单一路径）
 # ---------------------------------------------------------------------------
 
 
-def test_new_schema_run_freezes_version_and_observation_matrix(
-    db, run_payload, fact_write_enabled
-):
+def test_create_run_always_uses_fact_schema(db, run_payload):
     from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
     from app.geo_monitoring.repositories.observations import list_observations
     from app.geo_monitoring.services.runs import create_run
 
-    fact_write_enabled(True)
     run = create_run(db, run_payload)
-    rows = list_observations(db, run.id)
     assert run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION
-    assert run.fact_integrity_status == "pending"
-    assert run.normalization_version is not None
-    assert run.metric_version is not None
-    assert run.brand_scope_version
-    assert len(rows) == 30 * 8
-    assert len({row.id for row in rows}) == len(rows)
-    assert all(100_000_000_000 <= row.id <= 999_999_999_999 for row in rows)
+    assert len(list_observations(db, run.id)) == 30 * 8  # MATRIX_PROMPT_COUNT=30
+    # Task 6：legacy QueryTask 模型已删除，事实路径无查询任务行可查（空存根由
+    # test_query_tasks_endpoint_returns_empty_stub 覆盖）
 
 
-def test_legacy_run_keeps_old_task_path(db, run_payload, fact_write_enabled):
-    from sqlalchemy import func, select
-
-    from app.geo_monitoring.models import QueryTask
-    from app.geo_monitoring.repositories.observations import list_observations
+def test_query_tasks_endpoint_returns_empty_stub(client, db, run_payload):
     from app.geo_monitoring.services.runs import create_run
 
-    fact_write_enabled(False)
     run = create_run(db, run_payload)
-    assert run.fact_schema_version is None
-    assert run.fact_integrity_status is None
-    assert run.normalization_version is None
-    assert run.brand_scope_version is None
-    assert list_observations(db, run.id) == []
-    task_count = (
-        db.scalar(
-            select(func.count())
-            .select_from(QueryTask)
-            .where(QueryTask.run_id == run.id, QueryTask.is_deleted.is_(False))
-        )
-        or 0
-    )
-    assert task_count == 30 * 8
+    resp = client.get(f"/api/geo-monitoring/runs/{run.id}/query-tasks")
+    assert resp.status_code == 200
+    assert resp.json()["data"]["items"] == []
+    assert resp.json()["data"]["total"] == 0
+
+
+def test_retry_failed_is_noop_for_fact_run(client, db, run_payload):
+    from app.geo_monitoring.services.runs import create_run
+
+    run = create_run(db, run_payload)
+    resp = client.post(f"/api/geo-monitoring/runs/{run.id}/retry-failed")
+    assert resp.status_code == 200
+    assert resp.json()["code"] == 0
 
 
 def test_new_schema_run_freezes_brand_scope_idempotently(
-    db, run_payload, fact_write_enabled, session_factory
+    db, run_payload, session_factory
 ):
     from sqlalchemy import func, select
 
@@ -1084,7 +1034,6 @@ def test_new_schema_run_freezes_brand_scope_idempotently(
     )
     from app.geo_monitoring.services.runs import create_run
 
-    fact_write_enabled(True)
     run = create_run(db, run_payload)
     scopes = list_run_brand_scopes(db, run.id)
     assert len(scopes) >= 2

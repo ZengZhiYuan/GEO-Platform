@@ -7,11 +7,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
-from app.geo_monitoring.models import Answer, Prompt
+from app.geo_monitoring.models import Prompt
 from app.geo_monitoring.observation_models import (
     MAX_FACT_ID,
     MIN_FACT_ID,
@@ -20,11 +19,9 @@ from app.geo_monitoring.observation_models import (
     ObservationCitation,
     RunBrandScope,
 )
-from app.geo_monitoring.repositories import answers as answer_repo
 from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.repositories import runs as run_repo
 from app.geo_monitoring.schemas import (
-    AnswerCreate,
     AnswerDetailRead,
     AnswerRead,
     BrandResultRead,
@@ -464,23 +461,3 @@ def list_run_answers(
         for row in observations
     ]
     return items, total
-
-
-# 创建答案记录，同一任务幂等返回已有答案（legacy write path；Cutover 前保留）
-def create_answer(db: Session, payload: AnswerCreate) -> Answer:
-    existing = answer_repo.get_by_task_id(db, payload.task_id)
-    if existing is not None:
-        return existing
-
-    answer = Answer(**payload.model_dump())
-    try:
-        answer_repo.add(db, answer)
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        existing = answer_repo.get_by_task_id(db, payload.task_id)
-        if existing is not None:
-            return existing
-        raise BusinessException(message="答案写入冲突", code=40904, status_code=409)
-    db.refresh(answer)
-    return answer

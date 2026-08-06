@@ -28,7 +28,7 @@ def test_html_renders_platform_name_and_modules(session_factory):
         assert "品牌提及率" in html
         # 站点名称表头
         assert "站点名称" in html
-        # Observation 路径无 PromptCompetitiveness 时可不渲染梯队模块；有洞察/信源即可
+        # Observation 路径无梯队模块数据时可不渲染；有洞察/信源即可
         assert "example.com" in html or "news.example.com" in html
     finally:
         shutdown_id_generator()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from hashlib import sha256
 from uuid import uuid4
 
@@ -25,6 +24,7 @@ from app.geo_monitoring.repositories import prompts as prompt_repo
 from app.geo_monitoring.schemas import MonitorSetupSave
 from app.geo_monitoring.services import platforms as platform_service
 from app.geo_monitoring.services import prompt_library as prompt_library_service
+from app.geo_monitoring.services.analytics_cache import invalidate_project_scope_cache
 from app.geo_monitoring.services.platform_collection_options import (
     normalize_platform_toggle_maps,
     serialize_platform_toggles,
@@ -472,6 +472,8 @@ def save_monitor_setup(db: Session, project_id: int, payload: MonitorSetupSave) 
     try:
         prompt_set = persist_monitor_setup(db, project, payload)
         db.commit()
+        # 品牌/竞品配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
+        invalidate_project_scope_cache(project_id)
         if payload.activate_prompt_set and prompt_set.prompt_count > 0:
             activate_prompt_set(db, prompt_set.id)
     except BusinessException:

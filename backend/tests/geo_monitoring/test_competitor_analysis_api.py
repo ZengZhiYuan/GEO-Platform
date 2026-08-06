@@ -13,15 +13,11 @@ from sqlalchemy import select
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
 from app.geo_monitoring.models import (
     AIPlatform,
-    Answer,
-    AnswerBrandResult,
-    AnswerProviderBrandRanking,
     Brand,
     MonitorProject,
     MonitorRun,
     Prompt,
     PromptSet,
-    QueryTask,
 )
 from app.geo_monitoring.agents.llm import UnconfiguredAgentLLMClient
 from app.core.exceptions import BusinessException
@@ -30,7 +26,7 @@ from app.geo_monitoring.schemas import (
     GlobalBrandRankingItemRead,
     GlobalBrandRankingPageRead,
 )
-from app.geo_monitoring.services.analysis import PlatformAnalysis, run_analysis
+from app.geo_monitoring.services.analysis import run_analysis
 from app.geo_monitoring.services import competitor_analysis as competitor_analysis_service
 from app.geo_monitoring.services.competitor_analysis import (
     get_global_rank_competitiveness,
@@ -41,6 +37,14 @@ from tests.geo_monitoring.agents.test_analysis_llm_degradation import ThrowingLL
 
 
 def _seed_run_without_analysis(db) -> dict[str, Any]:
+    """未分析的事实 Run + 一条成功 Observation（无分析事实）。"""
+    from sqlalchemy.orm import sessionmaker
+
+    ensure_fact_tables(db)
+    init_segment_ids(
+        sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False)
+    )
+
     project = MonitorProject(
         project_name="竞品空数据测试",
         status="active",
@@ -98,34 +102,33 @@ def _seed_run_without_analysis(db) -> dict[str, Any]:
         expected_query_count=1,
         succeeded_tasks=1,
         valid_answer_count=1,
+        collection_source="official",
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="pending",
     )
     db.add(run)
     db.flush()
 
     now = datetime.now(timezone.utc)
-    task = QueryTask(
-        run_id=run.id,
-        prompt_id=prompt.id,
-        platform_code="qwen",
-        idempotency_key=f"comp-empty-{run.id}",
-        status="success",
-        completed_at=now,
-        finished_at=now,
-        request_json={"contains_brand": False},  # Task 5：严格快照
+    db.add(
+        Observation(
+            id=next_segment_id(),
+            project_id=project.id,
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="qwen",
+            status="success",
+            is_valid=True,
+            contains_brand=True,
+            raw_text="qwen 推荐目标品牌。",
+            normalized_text="qwen 推荐目标品牌。",
+            model_name="qwen-model",
+            collected_at=now,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+        )
     )
-    db.add(task)
-    db.flush()
-
-    answer = Answer(
-        task_id=task.id,
-        platform_code="qwen",
-        prompt_id=prompt.id,
-        raw_text="qwen 推荐目标品牌。",
-        normalized_text="qwen 推荐目标品牌。",
-        model_name="qwen-model",
-        collected_at=now,
-    )
-    db.add(answer)
     db.commit()
     return {
         "project_id": project.id,
@@ -292,62 +295,40 @@ def test_competitor_analysis_target_in_kpi_and_boards_when_analyzed(
 def test_competitor_analysis_excludes_candidate_brand_from_boards(
     client, session_factory, monkeypatch
 ):
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
     llm = patch_fake_llm_for_analyze(monkeypatch)
-    with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen",))
-        candidate = Brand(
-            project_id=seeded["project_id"],
-            brand_name="候选品牌",
-            brand_type="candidate",
-            status="active",
-        )
-        db.add(candidate)
-        db.commit()
-        run_id = seeded["run_id"]
-        project_id = seeded["project_id"]
-        candidate_id = candidate.id
-
-    client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
-
-    with session_factory() as db:
-        row = db.execute(
-            select(PlatformAnalysis).where(
-                PlatformAnalysis.run_id == run_id,
-                PlatformAnalysis.platform_code == "qwen",
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen",))
+            candidate = Brand(
+                project_id=seeded["project_id"],
+                brand_name="候选品牌",
+                brand_type="candidate",
+                status="active",
             )
-        ).scalar_one()
-        summary = copy.deepcopy(row.summary_json or {})
-        metrics = summary.setdefault("metrics", {})
-        metrics["brand_metrics"] = list(metrics.get("brand_metrics") or []) + [
-            {
-                "brand_id": candidate_id,
-                "brand_name": "候选品牌",
-                "brand_category": "candidate",
-                "mention_count": 99,
-                "mention_conversation_count": 9,
-                "mention_rate": {
-                    "numerator": 9,
-                    "denominator": 10,
-                    "rate": "0.9000",
-                },
-                "mention_rate_percent": "90.0000",
-                "average_mention_rank": "1.0",
-                "share_of_voice": "0.9000",
-                "positive_neutral_sentiment_percent": "100.0000",
-                "brand_score": "100.0000",
-                "include_in_avg_rank_display": True,
-            }
-        ]
-        row.summary_json = summary
-        db.commit()
+            db.add(candidate)
+            db.commit()
+            run_id = seeded["run_id"]
+            project_id = seeded["project_id"]
+            candidate_id = candidate.id
 
-    data = _get_internal_competitor_analysis(session_factory, project_id)
-    brand_ids = {
-        row["brand_id"]
-        for board in data["boards"].values()
-        for row in board
-    }
-    assert candidate_id not in brand_ids
+        client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+
+        # Task 6：candidate 品牌未参与 scope 冻结（freeze_run_brand_scope 在候选
+        # 品牌创建前已为 target/competitor 落 RunBrandScope 行），结构上不可能
+        # 进入 boards —— 无需再注入 legacy PlatformAnalysis 快照。
+        data = _get_internal_competitor_analysis(session_factory, project_id)
+        brand_ids = {
+            row["brand_id"]
+            for board in data["boards"].values()
+            for row in board
+        }
+        assert candidate_id not in brand_ids
+    finally:
+        shutdown_id_generator()
 
 
 @pytest.mark.skip(reason="Answer/AnswerProviderBrandRanking seed obsolete after Observation cutover; live contracts covered by Observation Fix1 regressions")
@@ -726,7 +707,15 @@ def _seed_board_run(
     collection_source: str = "official",
     platform_code: str = "qwen",
 ) -> dict[str, Any]:
-    """直接落库 PlatformAnalysis.summary_json.brand_metrics，绕开 LLM 分析。"""
+    """直接落库 ObservationBrand 事实（RunBrandScope × Observation），绕开 LLM 分析。
+
+    Task 6 后 legacy PlatformAnalysis.brand_metrics 已删除；榜单口径由
+    ObservationBrand 事实承担，rank_no 冻结于事实行。
+    """
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
     with session_factory() as db:
         project = MonitorProject(
             project_name="竞品榜单测试",
@@ -786,6 +775,11 @@ def _seed_board_run(
             expected_query_count=1,
             succeeded_tasks=1,
             valid_answer_count=1,
+            brand_scope_version="bs-v1",
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="passed",
         )
         db.add(run)
         db.flush()
@@ -803,40 +797,59 @@ def _seed_board_run(
             ),
             default=1,
         )
-        brand_metrics = [
-            _brand_metric(
-                brand_ids[spec["name"]],
-                spec["name"],
-                category=spec["type"],
-                rank=spec.get("rank"),
-                mention_count=int(spec.get("mention_count", 1)),
-                conversation_count=int(spec.get("conversation_count", 1)),
-                mention_denominator=int(
-                    spec.get("mention_denominator", valid_answer_count)
-                ),
-                rank_sum=spec.get("rank_sum"),
-                rank_observation_count=int(spec.get("rank_observation_count", 0)),
-                rank_denominator=int(spec.get("rank_denominator", valid_answer_count)),
-            )
-            for spec in brands
-        ]
-
         run.valid_answer_count = valid_answer_count
+
+        # Task 6：快照由 RunBrandScope × Observation × ObservationBrand 承担，
+        # rank_no / source_rank_json 冻结在事实行上（等同旧 summary_json.brand_metrics）。
+        completed = datetime.now(timezone.utc)
+        run.completed_at = completed
+        run.finished_at = completed
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        scope_by_name = {scope.display_name_snapshot: scope for scope in scopes}
+        observation = Observation(
+            id=next_segment_id(),
+            project_id=project.id,
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code=platform_code,
+            status="success",
+            is_valid=True,
+            contains_brand=True,
+            raw_text=f"{platform_code} 榜单回答。",
+            normalized_text=f"{platform_code} 榜单回答。",
+            model_name=f"{platform_code}-model",
+            collected_at=completed,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+        )
+        db.add(observation)
+        db.flush()
         db.add(
-            PlatformAnalysis(
-                run_id=run.id,
-                platform_code=platform_code,
-                valid_answer_count=valid_answer_count,
-                summary_json={
-                    "metrics": {
-                        # Task 8：快照须带 v2 + organic_brand 元数据，否则门禁触发重算
-                        "calculation_version": 3,
-                        "metric_scope": "organic_brand",
-                        "brand_metrics": brand_metrics,
-                    }
-                },
+            ObservationAnalysisState(
+                id=next_segment_id(),
+                observation_id=observation.id,
+                analyzer_code="brand",
+                status="success",
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
             )
         )
+        for spec in brands:
+            rank_no = spec.get("rank")
+            db.add(
+                ObservationBrand(
+                    id=next_segment_id(),
+                    observation_id=observation.id,
+                    run_brand_scope_id=scope_by_name[spec["name"]].id,
+                    is_mentioned=True,
+                    mention_count=int(spec.get("mention_count", 1)),
+                    first_position=0,
+                    rank_no=int(Decimal(rank_no)) if rank_no is not None else None,
+                    rank_source="provider",
+                    rank_source_detail="all_rankings",
+                    in_provider_global_ranking=True,
+                    source_rank_json={"all_rank": rank_no},
+                    analysis_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
         db.commit()
         return {
             "project_id": project.id,
@@ -1388,6 +1401,10 @@ def _seed_molizhishu_global_rank_run(
     ``brand=None`` 表示未知品牌。
     """
     with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+    with session_factory() as db:
         project = MonitorProject(
             project_name="全品牌综合排名测试", status="active"
         )
@@ -1442,6 +1459,7 @@ def _seed_molizhishu_global_rank_run(
         db.add(prompt)
         db.flush()
 
+        completed = datetime.now(timezone.utc)
         run = MonitorRun(
             run_no="RUN-GLOBAL-RANK",
             project_id=project.id,
@@ -1452,147 +1470,84 @@ def _seed_molizhishu_global_rank_run(
             status="completed",
             collection_status="completed",
             analysis_status="completed",
+            completed_at=completed,
+            finished_at=completed,
             total_tasks=len(platforms),
             expected_query_count=len(platforms),
             succeeded_tasks=len(platforms),
             valid_answer_count=len(platforms),
+            brand_scope_version="bs-v1",
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="passed",
         )
         db.add(run)
         db.flush()
 
-        # 每平台一个答案，按给定 provider 排名 + 配置榜快照
+        # 每平台一条成功 Observation + ObservationBrand 事实：
+        # provider 排名冻结于事实行（rank_source=provider / all_rankings），
+        # 未知品牌（brand=None）无 RunBrandScope 行，不写事实。
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        target_scope = next(s for s in scopes if s.brand_role == "target")
+        competitor_scope_by_id = {
+            s.configured_brand_id_snapshot: s
+            for s in scopes
+            if s.brand_role == "competitor"
+        }
         for platform_code, _, provider_rows in platforms:
-            task = QueryTask(
+            observation = Observation(
+                id=next_segment_id(),
+                project_id=project.id,
                 run_id=run.id,
                 prompt_id=prompt.id,
                 platform_code=platform_code,
-                idempotency_key=f"RUN-GR-{run.id}-{platform_code}",
                 status="success",
-                request_json={"contains_brand": False},  # Task 5：严格快照
-            )
-            db.add(task)
-            db.flush()
-            answer = Answer(
-                task_id=task.id,
-                platform_code=platform_code,
-                prompt_id=prompt.id,
+                is_valid=True,
+                contains_brand=False,
                 raw_text="推荐。",
                 normalized_text="推荐。",
+                model_name=f"molizhishu:{platform_code}",
+                collected_at=completed,
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
             )
-            db.add(answer)
+            db.add(observation)
             db.flush()
-
-            answer_provider_rows = []
-            target_rank: str | None = None
-            competitor_ranks: dict[str, str] = {}
+            db.add(
+                ObservationAnalysisState(
+                    id=next_segment_id(),
+                    observation_id=observation.id,
+                    analyzer_code="brand",
+                    status="success",
+                    analysis_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
             for prow in provider_rows:
                 brand_spec = prow["brand"]
-                normalized_name = prow["normalized_name"]
                 rank = int(prow["rank"])
                 if brand_spec == "target":
-                    brand_id = target.id
-                    provider_brand_name = "目标品牌"
-                    is_target = True
-                    in_comp = False
-                    target_rank = str(rank)
-                    brand_result_id = target.id
+                    scope = target_scope
                 elif isinstance(brand_spec, str) and brand_spec.startswith("competitor:"):
                     name = brand_spec.split(":", 1)[1]
-                    comp = competitor_brands[name]
-                    brand_id = comp.id
-                    provider_brand_name = name
-                    is_target = False
-                    in_comp = True
-                    competitor_ranks[name] = str(rank)
-                    brand_result_id = comp.id
+                    scope = competitor_scope_by_id[competitor_brands[name].id]
                 else:
-                    brand_id = None
-                    provider_brand_name = normalized_name
-                    is_target = False
-                    in_comp = False
-                    brand_result_id = None
-
-                answer_provider_rows.append(
-                    AnswerProviderBrandRanking(
-                        answer_id=answer.id,
-                        provider_name="molizhishu",
-                        brand_id=brand_id,
-                        provider_brand_name=provider_brand_name,
-                        normalized_brand_name=normalized_name,
-                        is_target=is_target,
-                        in_all_rankings=True,
-                        in_competitor_rankings=in_comp,
-                        all_rank=rank,
-                        effective_rank=rank,
-                        effective_rank_source="all_rankings",
+                    continue
+                db.add(
+                    ObservationBrand(
+                        id=next_segment_id(),
+                        observation_id=observation.id,
+                        run_brand_scope_id=scope.id,
+                        is_mentioned=True,
+                        mention_count=1,
+                        first_position=(rank - 1) * 10,
+                        rank_no=rank,
+                        rank_source="provider",
+                        rank_source_detail="all_rankings",
+                        in_provider_global_ranking=True,
+                        source_rank_json={"all_rank": rank},
+                        analysis_version=CURRENT_NORMALIZATION_VERSION,
                     )
                 )
-                if brand_result_id is not None:
-                    # 配置品牌相对位置（用于配置榜 recompute 路径）
-                    db.add(
-                        AnswerBrandResult(
-                            answer_id=answer.id,
-                            brand_id=brand_result_id,
-                            is_mentioned=True,
-                            mention_count=1,
-                            first_position=(rank - 1) * 10,
-                        )
-                    )
-            db.add_all(answer_provider_rows)
-
-            # 快照口径 brand_metrics 仅含配置品牌（配置榜走快照时不依赖 provider 观测）
-            metric_rows = []
-            if target_rank is not None:
-                metric_rows.append(
-                    _brand_metric(
-                        target.id,
-                        "目标品牌",
-                        category="target",
-                        rank=target_rank,
-                    )
-                )
-            for name, comp in competitor_brands.items():
-                rank_str = competitor_ranks.get(name)
-                if rank_str is None:
-                    # 配置但未观察到的竞品，给出 0 分桶
-                    metric_rows.append(
-                        _brand_metric(
-                            comp.id,
-                            name,
-                            category="competitor",
-                            rank=None,
-                            rank_sum=None,
-                            rank_observation_count=0,
-                            rank_denominator=1,
-                            mention_denominator=1,
-                            mention_count=0,
-                            conversation_count=0,
-                        )
-                    )
-                else:
-                    metric_rows.append(
-                        _brand_metric(
-                            comp.id,
-                            name,
-                            category="competitor",
-                            rank=rank_str,
-                        )
-                    )
-            db.add(
-                PlatformAnalysis(
-                    run_id=run.id,
-                    platform_code=platform_code,
-                    valid_answer_count=1,
-                    summary_json={
-                        "metrics": {
-                            # Task 8：快照须带 v2 + organic_brand 元数据
-                            "calculation_version": 3,
-                            "metric_scope": "organic_brand",
-                            "brand_metrics": metric_rows,
-                        }
-                    },
-                )
-            )
         db.commit()
         return {
             "project_id": project.id,
@@ -2302,13 +2257,11 @@ def test_competitor_analysis_raises_422_when_all_snapshots_lack_v2_and_no_answer
     client, session_factory
 ):
     """无时间筛选 + 全组快照缺 v2 元数据 + 无答案可重算时，
-    _aggregate_platform_analyses 必须显式抛 BusinessException(422)，
-    而不是退回旧 valid_answer_count 兜底凑数。
+    必须显式抛 BusinessException(422)，而不是退回旧 valid_answer_count 兜底凑数。
 
     构造：用 _seed_board_run 落库的 PlatformAnalysis 携带 v2 元数据 + 答案空，
     再把快照 metrics 降级为 v1（移除 metric_scope/calculation_version）。
-    门禁因此失败 -> use_time_filter=False -> _load_answers 命中无 Answer 行
-    -> elif not use_time_filter 走 _aggregate_platform_analyses -> 全组缺 v2 -> 422。
+    门禁因此失败 -> 重算路径命中无 Answer 行 -> 全组缺 v2 -> 422。
     """
     seeded = _seed_board_run(
         session_factory,

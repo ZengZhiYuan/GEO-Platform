@@ -1,6 +1,5 @@
 """品牌与品牌别名服务。"""
 
-from datetime import datetime
 from enum import StrEnum
 
 from sqlalchemy.exc import IntegrityError
@@ -16,6 +15,7 @@ from app.geo_monitoring.schemas import (
     BrandCreate,
     BrandUpdate,
 )
+from app.geo_monitoring.services.analytics_cache import invalidate_project_scope_cache
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
 
@@ -159,6 +159,8 @@ def create_brand(db: Session, project_id: int, payload: BrandCreate) -> Brand:
     )
     _commit_unique(db, code=40012, message="项目内品牌名称不能重复")
     db.refresh(brand)
+    # 品牌配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
+    invalidate_project_scope_cache(project_id)
     return brand
 
 
@@ -184,18 +186,14 @@ def update_brand(db: Session, brand_id: int, payload: BrandUpdate) -> Brand:
     )
     _commit_unique(db, code=40012, message="项目内品牌名称不能重复")
     db.refresh(brand)
+    # 品牌配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
+    invalidate_project_scope_cache(brand.project_id)
     return brand
 
 
-# 软删除品牌，已被答案引用则拒绝
+# 软删除品牌
 def delete_brand(db: Session, brand_id: int) -> None:
     brand = get_brand(db, brand_id)
-    if brand_repo.has_answer_results(db, brand_id):
-        raise BusinessException(
-            message="品牌已被监测答案引用，无法删除",
-            code=40905,
-            status_code=409,
-        )
     was_target = _brand_is_target(brand)
     brand.is_deleted = True
     brand.deleted_at = now_store()
@@ -203,6 +201,8 @@ def delete_brand(db: Session, brand_id: int) -> None:
         db, project_id=brand.project_id, should_refresh=was_target
     )
     db.commit()
+    # 品牌配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
+    invalidate_project_scope_cache(brand.project_id)
 
 
 # 按 ID 查询品牌别名，不存在则抛业务异常
@@ -250,6 +250,8 @@ def create_alias(
     )
     _commit_unique(db, code=40011, message="品牌内别名不能重复")
     db.refresh(alias)
+    # 品牌配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
+    invalidate_project_scope_cache(brand.project_id)
     return alias
 
 
@@ -266,6 +268,8 @@ def update_alias(
     )
     _commit_unique(db, code=40011, message="品牌内别名不能重复")
     db.refresh(alias)
+    # 品牌配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
+    invalidate_project_scope_cache(brand.project_id)
     return alias
 
 
@@ -279,3 +283,5 @@ def delete_alias(db: Session, alias_id: int) -> None:
         db, project_id=brand.project_id, should_refresh=_brand_is_target(brand)
     )
     db.commit()
+    # 品牌配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
+    invalidate_project_scope_cache(brand.project_id)

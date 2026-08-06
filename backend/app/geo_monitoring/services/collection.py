@@ -1,21 +1,20 @@
-"""采集队列编排与 QueryTask 执行服务。"""
+"""采集队列编排与 Observation 执行服务。"""
 
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
 import logging
-import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Callable
 from urllib.parse import urlparse, urlunparse
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session, object_session
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
-from app.core.config import Settings, settings as default_settings
+from app.core.config import Settings
 from app.core.database import SessionLocal
 from app.core.id_generator_runtime import next_segment_id
 from app.core.timezone import as_utc, now_store
@@ -24,7 +23,6 @@ from app.geo_monitoring.adapters.errors import (
     AdapterError,
     ErrorCategory,
     NoAvailableCredentialError,
-    is_retryable,
 )
 from app.geo_monitoring.adapters.key_pool import (
     ApiKeyCredential,
@@ -41,17 +39,9 @@ from app.geo_monitoring.adapters.registry import (
 from app.geo_monitoring.adapters.molizhishu import MolizhishuPendingError
 from app.geo_monitoring.models import (
     AIPlatform,
-    Answer,
-    AnswerBrandResult,
-    AnswerCitation,
-    AnswerProviderBrandRanking,
-    AnswerReasoning,
-    Brand,
-    BrandAlias,
     MonitorRun,
     Prompt,
     ProviderBatch,
-    QueryTask,
 )
 from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
@@ -59,19 +49,9 @@ from app.geo_monitoring.observation_models import (
     Observation,
     ObservationCitation,
 )
-from app.geo_monitoring.repositories import answers as answer_repo
 from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.repositories import provider_batches as batch_repo
-from app.geo_monitoring.analysis.provider_rankings import (
-    NORMALIZATION_VERSION,
-    ProviderRankingPayload,
-    merge_provider_rankings,
-    normalize_provider_brand_name,
-)
 from app.geo_monitoring.services.brand_matcher import (
-    build_provider_brand_context,
-    match_brands_in_text,
-    merge_brand_context_with_provider,
     normalize_answer_text,
 )
 from app.geo_monitoring.services.platforms import (
@@ -83,7 +63,6 @@ from app.geo_monitoring.services.platforms import (
 logger = logging.getLogger(__name__)
 
 TERMINAL_TASK_STATUSES = frozenset({"success", "failed", "cancelled"})
-CLAIMABLE_TASK_STATUSES = frozenset({"pending", "queued", "running"})
 _KEY_POOL_REDIS_UNSET = object()
 _OFFICIAL_API_KEY_PLATFORM_PREFIXES: tuple[tuple[str, str], ...] = (
     ("doubao", "DOUBAO"),
@@ -94,35 +73,6 @@ _OFFICIAL_API_KEY_PLATFORM_PREFIXES: tuple[tuple[str, str], ...] = (
 
 
 @dataclass(frozen=True)
-class TaskSnapshot:
-    task_id: int
-    run_id: int
-    prompt_id: int
-    platform_code: str
-    idempotency_key: str
-    prompt_text: str
-    model_name: str
-    project_id: int
-    collection_source: str
-    provider_mode: str | None
-    provider_screenshot: int
-    region_code: str | None
-    aidso_thinking_enabled: bool
-    request_json: dict[str, Any] | None
-    reclaim: bool
-    provider_callback_url: str | None = None
-    # 预构造的模力指数提交上下文字段（monitorKeywords/monitorKeywordAliases/competitors）；
-    # 非模力指数或无上下文时为 None。
-    molizhishu_submit_context: dict[str, Any] | None = None
-
-
-@dataclass(frozen=True)
-class QueryTaskExecutionResult:
-    should_retry: bool = False
-    retry_delay_seconds: int | None = None
-
-
-@dataclass(frozen=True)
 class ProviderBatchExecutionResult:
     should_retry: bool = False
     retry_delay_seconds: int | None = None
@@ -130,14 +80,13 @@ class ProviderBatchExecutionResult:
 
 @dataclass(frozen=True)
 class ResolvedProviderTarget:
-    """Provider 回调/轮询解析后的目标：Observation 或 legacy QueryTask 互斥。"""
+    """Provider 回调/轮询解析后的目标：Observation。"""
 
     provider_task_id: str
     provider_subtask_id: str
     provider_mode: str | None = None
     observation_id: int | None = None
     attempt_id: int | None = None
-    query_task_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -469,9 +418,6 @@ def _register_api_keys(
     )
 
 
-def _resolve_aidso_thinking_enabled(run: MonitorRun, platform_code: str) -> bool:
-    value = (run.aidso_thinking_enabled_by_platform or {}).get(platform_code)
-    return value if isinstance(value, bool) else True
 
 
 def _resolve_provider_mode(run: MonitorRun, platform: AIPlatform) -> str | None:
@@ -489,151 +435,24 @@ def _resolve_provider_mode(run: MonitorRun, platform: AIPlatform) -> str | None:
     return None
 
 
-def _task_uses_molizhishu(task: QueryTask) -> bool:
-    if task.provider_name == "molizhishu":
-        return True
-    request_json = task.request_json or {}
-    if any(str(key).startswith("molizhishu_") for key in request_json):
-        return True
-    return task.platform_code.startswith("molizhishu_")
-
-
-def _sync_molizhishu_provider_fields_from_request_json(
-    task: QueryTask,
-    metadata: dict[str, Any] | None = None,
-) -> None:
-    """从 request_json 与可选 metadata 同步模力指数 provider 结构化字段。"""
-    if not _task_uses_molizhishu(task):
-        return
-    merged = dict(task.request_json or {})
-    if metadata:
-        merged.update(metadata)
-    task.provider_name = "molizhishu"
-    task_id = merged.get("molizhishu_task_id")
-    if isinstance(task_id, str) and task_id.strip():
-        task.provider_task_id = task_id.strip()
-    subtask_id = merged.get("molizhishu_subtask_id")
-    if isinstance(subtask_id, str) and subtask_id.strip():
-        normalized_subtask = subtask_id.strip()
-        task.provider_subtask_id = normalized_subtask
-        task.provider_request_id = normalized_subtask
-    platform_code = merged.get("molizhishu_platform")
-    if isinstance(platform_code, str) and platform_code.strip():
-        task.provider_platform_code = platform_code.strip()
-    mode = merged.get("molizhishu_mode")
-    if isinstance(mode, str) and mode.strip():
-        task.provider_mode = mode.strip()
-    status = merged.get("molizhishu_status")
-    if isinstance(status, str) and status.strip():
-        task.provider_status = status.strip()
-
-
-def enqueue_run_query_tasks(run_id: int, *, db: Session | None = None) -> int:
-    """运行事务提交后，将 pending 任务标记为 queued 并逐个入队。"""
-    runtime = get_runtime()
-    owns_session = db is None
-    if owns_session:
-        db = runtime.session_factory()
-
-    try:
-        run = db.execute(
-            select(MonitorRun).where(
-                MonitorRun.id == run_id,
-                MonitorRun.is_deleted.is_(False),
-            )
-        ).scalar_one_or_none()
-        if run is not None:
-            from app.geo_monitoring.services.provider_batches import (
-                create_provider_batches_for_run,
-                provider_batch_enabled,
-            )
-
-            if provider_batch_enabled(
-                run.collection_source,
-                runtime_settings=runtime.settings,
-            ):
-                batches = batch_repo.list_by_run_id(db, run_id)
-                if batches:
-                    return _enqueue_run_provider_batches(run_id, db=db)
-                from app.geo_monitoring.services.provider_batches import (
-                    run_eligible_for_provider_batch_creation,
-                )
-
-                if not run_eligible_for_provider_batch_creation(db, run_id):
-                    return _enqueue_individual_query_tasks(run_id, db=db)
-                try:
-                    create_provider_batches_for_run(
-                        db,
-                        run,
-                        runtime_settings=runtime.settings,
-                    )
-                    db.commit()
-                    batches = batch_repo.list_by_run_id(db, run_id)
-                except Exception as exc:
-                    db.rollback()
-                    _fail_run_missing_provider_batch(
-                        db,
-                        run_id,
-                        f"molizhishu provider batch missing: {exc}",
-                    )
-                    return 0
-                if not batches:
-                    _fail_run_missing_provider_batch(
-                        db,
-                        run_id,
-                        "molizhishu provider batch missing",
-                    )
-                    return 0
-                return _enqueue_run_provider_batches(run_id, db=db)
-        return _enqueue_individual_query_tasks(run_id, db=db)
-    finally:
-        if owns_session:
-            db.close()
-
-
 def _fail_run_missing_provider_batch(db: Session, run_id: int, reason: str) -> None:
-    """ProviderBatch 开启但无法创建 batch 时，明确失败 Run 与 pending 实体。"""
+    """ProviderBatch 开启但无法创建 batch 时，明确失败 Run 与 pending Observation。"""
     now = now_store()
     run = db.get(MonitorRun, run_id)
-    use_observations = (
-        run is not None and run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION
+    observations = list(
+        db.execute(
+            select(Observation).where(
+                Observation.run_id == run_id,
+                Observation.status.in_(("pending", "running")),
+            )
+        )
+        .scalars()
+        .all()
     )
-    if use_observations:
-        observations = list(
-            db.execute(
-                select(Observation).where(
-                    Observation.run_id == run_id,
-                    Observation.status.in_(("pending", "running")),
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for observation in observations:
-            observation.status = "failed"
-            observation.is_valid = False
-            observation.invalid_reason = reason
-    else:
-        tasks = list(
-            db.execute(
-                select(QueryTask).where(
-                    QueryTask.run_id == run_id,
-                    QueryTask.is_deleted.is_(False),
-                    QueryTask.status.in_(("pending", "queued", "running")),
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for task in tasks:
-            _sync_molizhishu_provider_fields_from_request_json(task)
-            _mark_task_failed(
-                db,
-                task,
-                now,
-                error_code=ErrorCategory.INVALID_REQUEST.value,
-                error_message=reason,
-            )
+    for observation in observations:
+        observation.status = "failed"
+        observation.is_valid = False
+        observation.invalid_reason = reason
     if run is not None:
         run.status = "failed"
         run.collection_status = "failed"
@@ -641,51 +460,11 @@ def _fail_run_missing_provider_batch(db: Session, run_id: int, reason: str) -> N
         run.completed_at = now
         run.finished_at = now
     db.commit()
-    if use_observations:
-        _after_observation_terminal(db, run_id)
-    else:
-        _after_task_terminal(db, run_id)
-
-
-def _enqueue_individual_query_tasks(run_id: int, *, db: Session | None = None) -> int:
-    runtime = get_runtime()
-    now = now_store()
-    task_ids: list[int] = []
-    owns_session = db is None
-    if owns_session:
-        db = runtime.session_factory()
-
-    try:
-        tasks = list(
-            db.execute(
-                select(QueryTask).where(
-                    QueryTask.run_id == run_id,
-                    QueryTask.status == "pending",
-                    QueryTask.is_deleted.is_(False),
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for task in tasks:
-            task.status = "queued"
-            task.queued_at = now
-            task_ids.append(task.id)
-        db.commit()
-    finally:
-        if owns_session:
-            db.close()
-
-    from app.worker.actors.collection import collect_query_task
-
-    for task_id in task_ids:
-        collect_query_task.send(task_id)
-    return len(task_ids)
+    _after_observation_terminal(db, run_id)
 
 
 def _enqueue_run_provider_batches(run_id: int, *, db: Session | None = None) -> int:
     runtime = get_runtime()
-    now = now_store()
     batch_ids: list[int] = []
     owns_session = db is None
     if owns_session:
@@ -693,22 +472,6 @@ def _enqueue_run_provider_batches(run_id: int, *, db: Session | None = None) -> 
 
     try:
         batches = batch_repo.list_by_run_id(db, run_id)
-        run = db.get(MonitorRun, run_id)
-        if run is None or run.fact_schema_version != CURRENT_FACT_SCHEMA_VERSION:
-            tasks = list(
-                db.execute(
-                    select(QueryTask).where(
-                        QueryTask.run_id == run_id,
-                        QueryTask.status == "pending",
-                        QueryTask.is_deleted.is_(False),
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            for task in tasks:
-                task.status = "queued"
-                task.queued_at = now
         for batch in batches:
             if batch.status in TERMINAL_BATCH_STATUSES:
                 continue
@@ -725,33 +488,6 @@ def _enqueue_run_provider_batches(run_id: int, *, db: Session | None = None) -> 
     return len(batch_ids)
 
 
-# QueryTask 终态后回调刷新 Run 聚合状态
-def _after_task_terminal(db: Session, run_id: int) -> None:
-    from app.geo_monitoring.services.runs import on_query_task_terminal
-
-    on_query_task_terminal(db, run_id)
-
-
-# 执行单个 QueryTask：认领、调用平台、持久化或处理失败
-async def execute_query_task(task_id: int) -> QueryTaskExecutionResult:
-    runtime = get_runtime()
-    snapshot = _claim_task_for_execution(runtime, task_id)
-    if snapshot is None:
-        return QueryTaskExecutionResult()
-
-    try:
-        platform_answer = await _collect_platform_answer(runtime, snapshot)
-    except AdapterError as exc:
-        return _handle_adapter_failure(runtime, task_id, exc)
-    except Exception as exc:
-        return _handle_adapter_failure(
-            runtime,
-            task_id,
-            AdapterError(str(exc), category=ErrorCategory.UNKNOWN),
-        )
-
-    _persist_platform_answer(runtime, snapshot, platform_answer, require_running=True)
-    return QueryTaskExecutionResult()
 
 
 def enqueue_run_observations(run_id: int, *, db: Session | None = None) -> int:
@@ -1077,6 +813,15 @@ def persist_observation_success(
         ).scalar_one_or_none()
         if observation is None or observation.status != "running":
             return
+        run = db.execute(
+            select(MonitorRun).where(
+                MonitorRun.id == observation.run_id,
+                MonitorRun.is_deleted.is_(False),
+            )
+        ).scalar_one_or_none()
+        if run is None:
+            # run 已软删除（停止监测）：不再落盘任何新写入，结果静默丢弃
+            return
 
         answer_text = answer.text or ""
         normalized_text = normalize_answer_text(answer_text)
@@ -1173,6 +918,15 @@ def persist_observation_failure(
             return
         if observation.status not in {"running", "pending"}:
             return
+        run = db.execute(
+            select(MonitorRun).where(
+                MonitorRun.id == observation.run_id,
+                MonitorRun.is_deleted.is_(False),
+            )
+        ).scalar_one_or_none()
+        if run is None:
+            # run 已软删除（停止监测）：不再落盘任何新写入，失败结果静默丢弃
+            return
 
         observation.status = "failed"
         observation.is_valid = False
@@ -1232,8 +986,25 @@ def _after_observation_terminal(db: Session, run_id: int) -> None:
     on_observation_terminal(db, run_id)
 
 
+def _mark_provider_batch_cancelled(db: Session, batch: ProviderBatch) -> None:
+    """Run 取消后清理 batch 与未终态 Attempt/Observation（与 stop 口径一致）。"""
+    from app.geo_monitoring.services.provider_batches import list_attempts_for_batch
+
+    now = now_store()
+    batch.status = "cancelled"
+    attempts = list_attempts_for_batch(db, batch.id)
+    for attempt in attempts:
+        observation = db.get(Observation, attempt.observation_id)
+        if observation is None or observation.status in TERMINAL_TASK_STATUSES:
+            continue
+        observation.status = "cancelled"
+        observation.is_valid = False
+        attempt.provider_status = "cancelled"
+        attempt.finished_at = now
+
+
 async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
-    """执行 ProviderBatch：合并提交、轮询子任务并回填 QueryTask。"""
+    """执行 ProviderBatch：合并提交、轮询子任务并回写 Observation + Attempt。"""
     runtime = get_runtime()
     db = runtime.session_factory()
     try:
@@ -1252,370 +1023,10 @@ async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
         if run.status == "cancelled":
             _mark_provider_batch_cancelled(db, batch)
             db.commit()
-            if run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION:
-                _after_observation_terminal(db, run.id)
-            else:
-                _after_task_terminal(db, run.id)
+            _after_observation_terminal(db, run.id)
             return ProviderBatchExecutionResult()
 
-        if run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION:
-            return await _execute_observation_provider_batch(
-                db, runtime, batch, run
-            )
-
-        tasks = batch_repo.list_tasks_for_batch(db, batch.id)
-        if not tasks:
-            batch.status = "completed"
-            batch.completed_at = now_store()
-            db.commit()
-            return ProviderBatchExecutionResult()
-
-        from app.geo_monitoring.services.provider_batches import (
-            ProviderBatchItem,
-            build_submit_indexes,
-            ensure_provider_batch_rectangular,
-            map_subtasks_to_items,
-            refresh_batch_counters,
-        )
-
-        items = _provider_batch_items_from_tasks(tasks, run)
-        credential_platform = tasks[0].platform_code
-        credential = await runtime.key_pool.acquire(
-            credential_platform,
-            request_id=f"provider-batch-{batch.id}",
-        )
-        api_key = credential.api_key or ""
-        settings = runtime.settings
-
-        try:
-            if not batch.provider_task_id:
-                prompts, platforms, item_indexes = build_submit_indexes(items)
-                # 提交前防御：items 必须构成完整 prompt×platform 矩形，
-                # 否则 provider 按 prompts×platforms 展开的 subTaskList 会与本地数量不一致
-                ensure_provider_batch_rectangular(items)
-                from app.geo_monitoring.adapters.molizhishu import (
-                    MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY,
-                    extract_molizhishu_subtask_list,
-                    submit_molizhishu_shared_batch,
-                )
-                from app.geo_monitoring.services.molizhishu_submit_context import (
-                    load_molizhishu_submit_context,
-                )
-
-                # 提交前一次性加载项目上下文（竞品/核心词/别名）并构造提交字段，
-                # 不放进外部 API 调用的长事务；空上下文自动省略业务字段。
-                submit_context = load_molizhishu_submit_context(db, run.project_id)
-                submit_data = await submit_molizhishu_shared_batch(
-                    prompts=prompts,
-                    platforms=platforms,
-                    api_key=api_key,
-                    base_url=settings.MOLIZHISHU_BASE_URL,
-                    timeout_seconds=settings.MOLIZHISHU_REQUEST_TIMEOUT_SECONDS,
-                    region_code=run.region_code,
-                    metadata={
-                        "provider_callback_url": run.provider_callback_url,
-                        MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY: (
-                            submit_context.as_payload_fields()
-                        ),
-                    },
-                )
-                payload = submit_data.get("data")
-                provider_task_id = (
-                    payload.get("taskId")
-                    if isinstance(payload, dict)
-                    else None
-                )
-                if not isinstance(provider_task_id, str) or not provider_task_id.strip():
-                    raise AdapterError(
-                        "molizhishu batch submit missing taskId",
-                        category=ErrorCategory.INVALID_REQUEST,
-                    )
-                subtask_list = extract_molizhishu_subtask_list(submit_data)
-                try:
-                    mapping = map_subtasks_to_items(subtask_list, items, item_indexes)
-                except ValueError as exc:
-                    raise AdapterError(
-                        str(exc),
-                        category=ErrorCategory.INVALID_REQUEST,
-                    ) from exc
-                now = now_store()
-                for task in tasks:
-                    if task.status == "success":
-                        continue
-                    subtask_id = mapping.get(task.id)
-                    if subtask_id is None:
-                        continue
-                    request_json = dict(task.request_json or {})
-                    request_json["molizhishu_task_id"] = provider_task_id.strip()
-                    request_json["molizhishu_subtask_id"] = subtask_id
-                    item = next(
-                        (entry for entry in items if entry.query_task_id == task.id),
-                        None,
-                    )
-                    if item is not None:
-                        request_json["molizhishu_platform"] = item.molizhishu_platform
-                        request_json["molizhishu_mode"] = item.mode
-                    task.request_json = request_json
-                    task.provider_name = "molizhishu"
-                    task.provider_task_id = provider_task_id.strip()
-                    task.provider_subtask_id = subtask_id
-                    task.status = "running"
-                    task.started_at = now
-                batch.provider_task_id = provider_task_id.strip()
-                batch.status = "submitted"
-                batch.submitted_at = now
-                batch.raw_submit_json = submit_data
-                db.flush()
-
-            # 补偿：submit 已在第三方创建任务。若期间 run 被停止监测软删除，stop-monitoring
-            # 收集不到刚拿到（尚未提交）的 taskId，这里用 batch.provider_task_id 调度 stop 兜底，
-            # 避免第三方任务无人停止 / 继续计费；run 已软删除则立即退出，不再回写本地数据。
-            if _refresh_run_or_compensate_provider_stop(db, batch) is None:
-                return ProviderBatchExecutionResult()
-
-            from app.geo_monitoring.adapters.molizhishu import (
-                extract_molizhishu_task_status_payload,
-                get_molizhishu_task_status,
-            )
-
-            status_response: dict[str, Any] | None = None
-            if batch.provider_task_id:
-                status_response = await get_molizhishu_task_status(
-                    batch.provider_task_id,
-                    api_key=api_key,
-                    base_url=settings.MOLIZHISHU_BASE_URL,
-                    timeout_seconds=settings.MOLIZHISHU_REQUEST_TIMEOUT_SECONDS,
-                )
-                provider_main_status = extract_molizhishu_task_status_payload(
-                    status_response
-                )
-                if provider_main_status == "failed":
-                    now = now_store()
-                    for task in tasks:
-                        if task.status == "success":
-                            continue
-                        _mark_task_failed(
-                            db,
-                            task,
-                            now,
-                            error_code=ErrorCategory.INVALID_REQUEST.value,
-                            error_message="molizhishu provider batch failed",
-                        )
-                    batch.status = "failed"
-                    batch.error_message = "molizhishu provider batch failed"
-                    batch.completed_at = now
-                    _record_provider_batch_poll(
-                        batch,
-                        status_response=status_response,
-                    )
-                    db.commit()
-                    _after_task_terminal(db, run.id)
-                    return ProviderBatchExecutionResult()
-                if provider_main_status == "stopped":
-                    now = now_store()
-                    for task in tasks:
-                        if task.status in TERMINAL_TASK_STATUSES:
-                            continue
-                        _mark_task_cancelled(db, task, now)
-                    batch.status = "cancelled"
-                    batch.completed_at = now
-                    _record_provider_batch_poll(
-                        batch,
-                        status_response=status_response,
-                    )
-                    db.commit()
-                    _after_task_terminal(db, run.id)
-                    return ProviderBatchExecutionResult()
-
-            # 并发软删除防御（停止监测）：外部状态查询返回后再次校验 run；若已软删除，
-            # 用 batch.provider_task_id 补偿调度 stop 并退出，避免回写本地数据 / 第三方无人停止。
-            if _refresh_run_or_compensate_provider_stop(db, batch) is None:
-                return ProviderBatchExecutionResult()
-
-            pending_any = False
-            subtask_snapshots: list[dict[str, Any]] = []
-            for task in tasks:
-                if task.status in TERMINAL_TASK_STATUSES:
-                    continue
-                snapshot = _build_snapshot_for_task(db, runtime, task)
-                if snapshot is None:
-                    continue
-                item = next(
-                    (entry for entry in items if entry.query_task_id == task.id),
-                    None,
-                )
-                if item is None:
-                    continue
-                try:
-                    platform_answer = await _fetch_molizhishu_subtask_answer(
-                        runtime,
-                        snapshot=snapshot,
-                        item=item,
-                        provider_task_id=batch.provider_task_id or "",
-                        api_key=api_key,
-                    )
-                    _write_platform_answer_to_session(
-                        db,
-                        snapshot,
-                        platform_answer,
-                        require_running=False,
-                    )
-                    subtask_snapshots.append(
-                        {
-                            "query_task_id": task.id,
-                            "subtask_id": task.provider_subtask_id,
-                            "status": "success",
-                        }
-                    )
-                except MolizhishuPendingError as exc:
-                    pending_any = True
-                    request_json = dict(task.request_json or {})
-                    request_json.update(exc.pending_metadata)
-                    task.request_json = request_json
-                    _sync_molizhishu_provider_fields_from_request_json(
-                        task,
-                        metadata=exc.pending_metadata,
-                    )
-                    subtask_snapshots.append(
-                        {
-                            "query_task_id": task.id,
-                            "subtask_id": task.provider_subtask_id,
-                            "status": exc.pending_metadata.get(
-                                "molizhishu_status", "pending"
-                            ),
-                        }
-                    )
-                except AdapterError as exc:
-                    pending_metadata = getattr(exc, "pending_metadata", None)
-                    if isinstance(pending_metadata, dict):
-                        request_json = dict(task.request_json or {})
-                        request_json.update(pending_metadata)
-                        task.request_json = request_json
-                    _sync_molizhishu_provider_fields_from_request_json(
-                        task,
-                        metadata=(
-                            pending_metadata
-                            if isinstance(pending_metadata, dict)
-                            else None
-                        ),
-                    )
-                    _mark_task_failed(
-                        db,
-                        task,
-                        now_store(),
-                        error_code=exc.category.value,
-                        error_message=exc.sanitized_message(),
-                        provider_error_message=getattr(
-                            exc, "provider_error_message", None
-                        ),
-                    )
-                    subtask_snapshots.append(
-                        {
-                            "query_task_id": task.id,
-                            "subtask_id": task.provider_subtask_id,
-                            "status": "failed",
-                            "error": exc.sanitized_message(),
-                        }
-                    )
-
-            poll_count = 0
-            if batch.provider_task_id and (
-                status_response is not None or subtask_snapshots
-            ):
-                poll_count = _record_provider_batch_poll(
-                    batch,
-                    status_response=status_response,
-                    subtask_snapshots=subtask_snapshots or None,
-                )
-
-            refresh_batch_counters(db, batch)
-            if batch.status in TERMINAL_BATCH_STATUSES:
-                batch.completed_at = now_store()
-            db.commit()
-            _after_task_terminal(db, run.id)
-
-            if pending_any:
-                if poll_count >= settings.COLLECTION_MOLIZHISHU_MAX_POLLS:
-                    # 轮询上限触发 final sweep：先对每个仍未终态的 subtask 做最后一次
-                    # result 查询，已完成的回填为 success，仍 pending 的才标 failed(pending)。
-                    await _final_sweep_pending_subtasks(
-                        db, runtime, batch, tasks, items, api_key=api_key
-                    )
-                    refresh_batch_counters(db, batch)
-                    batch.completed_at = now_store()
-                    db.commit()
-                    _after_task_terminal(db, run.id)
-                    return ProviderBatchExecutionResult()
-                return ProviderBatchExecutionResult(
-                    should_retry=True,
-                    retry_delay_seconds=settings.COLLECTION_MOLIZHISHU_POLL_DELAY_SECONDS,
-                )
-
-            await runtime.key_pool.report_success(
-                credential.fingerprint,
-                platform_code=credential_platform,
-            )
-            return ProviderBatchExecutionResult()
-        except ValueError as exc:
-            await runtime.key_pool.report_failure(
-                credential.fingerprint,
-                AdapterError(str(exc), category=ErrorCategory.INVALID_REQUEST),
-                platform_code=credential_platform,
-                request_id=f"provider-batch-{batch.id}",
-            )
-            now = now_store()
-            for task in tasks:
-                if task.status == "success":
-                    continue
-                _sync_molizhishu_provider_fields_from_request_json(task)
-                _mark_task_failed(
-                    db,
-                    task,
-                    now,
-                    error_code=ErrorCategory.INVALID_REQUEST.value,
-                    error_message=str(exc),
-                )
-            batch.status = "failed"
-            batch.error_message = str(exc)
-            batch.completed_at = now
-            db.commit()
-            _after_task_terminal(db, run.id)
-            return ProviderBatchExecutionResult()
-        except AdapterError as exc:
-            await runtime.key_pool.report_failure(
-                credential.fingerprint,
-                exc,
-                platform_code=credential_platform,
-                request_id=f"provider-batch-{batch.id}",
-            )
-            now = now_store()
-            pending_metadata = getattr(exc, "pending_metadata", None)
-            for task in tasks:
-                if task.status == "success":
-                    continue
-                if isinstance(pending_metadata, dict):
-                    request_json = dict(task.request_json or {})
-                    request_json.update(pending_metadata)
-                    task.request_json = request_json
-                _sync_molizhishu_provider_fields_from_request_json(
-                    task,
-                    metadata=(
-                        pending_metadata if isinstance(pending_metadata, dict) else None
-                    ),
-                )
-                _mark_task_failed(
-                    db,
-                    task,
-                    now,
-                    error_code=exc.category.value,
-                    error_message=exc.sanitized_message(),
-                )
-            batch.status = "failed"
-            batch.error_message = exc.sanitized_message()
-            batch.completed_at = now
-            db.commit()
-            _after_task_terminal(db, run.id)
-            return ProviderBatchExecutionResult()
+        return await _execute_observation_provider_batch(db, runtime, batch, run)
     finally:
         db.close()
 
@@ -2150,121 +1561,6 @@ async def _final_sweep_pending_observation_subtasks(
             observation.invalid_reason = exc.sanitized_message()
 
 
-def _provider_batch_items_from_tasks(
-    tasks: list[QueryTask],
-    run: MonitorRun,
-) -> list:
-    if not tasks:
-        return []
-
-    from app.geo_monitoring.services.provider_batches import (
-        ProviderBatchItem,
-        _resolve_mode,
-        _resolve_molizhishu_platform,
-    )
-    from app.geo_monitoring.services.platforms import load_molizhishu_platform_mappings
-
-    session = object_session(run) or object_session(tasks[0])
-    if session is None:
-        raise RuntimeError("provider batch tasks must be attached to a Session")
-    mappings = load_molizhishu_platform_mappings(session)
-
-    items: list[ProviderBatchItem] = []
-    for task in tasks:
-        request_json = task.request_json or {}
-        prompt_text = str(request_json.get("prompt_text") or "").strip()
-        items.append(
-            ProviderBatchItem(
-                query_task_id=task.id,
-                prompt_id=task.prompt_id,
-                platform_code=task.platform_code,
-                prompt_text=prompt_text,
-                molizhishu_platform=_resolve_molizhishu_platform(
-                    task.platform_code, mappings
-                ),
-                mode=_resolve_mode(run, task.platform_code, mappings),
-                screenshot=run.provider_screenshot,
-            )
-        )
-    return items
-
-
-async def _fetch_molizhishu_subtask_answer(
-    runtime: CollectionRuntime,
-    *,
-    snapshot: TaskSnapshot,
-    item,
-    provider_task_id: str,
-    api_key: str,
-) -> PlatformAnswer:
-    from app.geo_monitoring.adapters.molizhishu import (
-        MolizhishuPendingError,
-        get_molizhishu_subtask_result,
-        platform_answer_from_molizhishu_result,
-    )
-
-    request_json = snapshot.request_json or {}
-    last_status = request_json.get("molizhishu_status")
-    subtask_id = snapshot.request_json.get("molizhishu_subtask_id") if snapshot.request_json else None
-    if not isinstance(subtask_id, str) or not subtask_id.strip():
-        subtask_id = None
-    if subtask_id is None:
-        raise AdapterError(
-            "molizhishu batch task missing subTaskId",
-            category=ErrorCategory.INVALID_REQUEST,
-        )
-
-    result_data = await get_molizhishu_subtask_result(
-        provider_task_id,
-        subtask_id,
-        api_key=api_key,
-        base_url=runtime.settings.MOLIZHISHU_BASE_URL,
-        timeout_seconds=runtime.settings.MOLIZHISHU_REQUEST_TIMEOUT_SECONDS,
-        molizhishu_platform=item.molizhishu_platform,
-        mode=item.mode,
-        last_status=last_status if isinstance(last_status, str) else None,
-    )
-    payload = result_data.get("data")
-    if not isinstance(payload, dict):
-        payload = result_data
-    status = payload.get("status")
-    status_text = status.strip() if isinstance(status, str) else ""
-    if status_text in {"pending", "assigned", "processing"}:
-        raise MolizhishuPendingError(
-            pending_metadata={
-                "molizhishu_task_id": provider_task_id,
-                "molizhishu_subtask_id": subtask_id,
-                "molizhishu_platform": item.molizhishu_platform,
-                "molizhishu_mode": item.mode,
-                "molizhishu_status": status_text or "unknown",
-            }
-        )
-    pending_metadata = {
-        "molizhishu_task_id": provider_task_id,
-        "molizhishu_subtask_id": subtask_id,
-        "molizhishu_platform": item.molizhishu_platform,
-        "molizhishu_mode": item.mode,
-        "molizhishu_status": status_text or "unknown",
-    }
-    if status_text == "stopped":
-        raise AdapterError(
-            f"molizhishu subtask stopped: {payload.get('errorMessage') or ''}",
-            category=ErrorCategory.CANCELLED,
-            pending_metadata=pending_metadata,
-        )
-    if status_text in {"failed", "error"}:
-        raise AdapterError(
-            f"molizhishu subtask failed: {payload.get('errorMessage') or ''}",
-            category=ErrorCategory.INVALID_REQUEST,
-            provider_error_message=str(payload.get("errorMessage") or ""),
-            pending_metadata=pending_metadata,
-        )
-    return platform_answer_from_molizhishu_result(
-        payload,
-        model=snapshot.model_name,
-        subtask_id=subtask_id,
-        raw_response={"result": result_data},
-    )
 
 
 def _record_provider_batch_poll(
@@ -2287,930 +1583,6 @@ def _record_provider_batch_poll(
     return poll_count
 
 
-def _increment_provider_batch_poll_count(batch: ProviderBatch) -> int:
-    return _record_provider_batch_poll(batch)
-
-
-def _mark_task_poll_limit_exceeded(db: Session, task: QueryTask, now: datetime) -> None:
-    """单个 subtask 轮询上限仍 pending：标 failed(pending)。
-
-    保留 error_code=pending 与 'batch poll limit exceeded' 语义，便于第三方结果晚到
-    时（callback/repair）按该特征恢复为 success（见 _is_poll_limit_failed_task）。
-    """
-    _sync_molizhishu_provider_fields_from_request_json(task)
-    _mark_task_failed(
-        db,
-        task,
-        now,
-        error_code=ErrorCategory.PENDING.value,
-        error_message="molizhishu batch poll limit exceeded",
-    )
-
-
-async def _final_sweep_pending_subtasks(
-    db: Session,
-    runtime: CollectionRuntime,
-    batch: ProviderBatch,
-    tasks: list[QueryTask],
-    items: list,
-    *,
-    api_key: str,
-) -> None:
-    """达到 COLLECTION_MOLIZHISHU_MAX_POLLS 时，对仍未终态的 subtask 做最后一次 result 查询。
-
-    - result 已有 answerContent → 复用主轮询的归一化与幂等写入回填 Answer/引用/品牌匹配，
-      QueryTask 标 success；
-    - 仍 pending/assigned/processing → 标 failed(pending)，error_message 保持
-      'molizhishu batch poll limit exceeded'，供晚到结果恢复识别；
-    - result 显式失败（failed/error/stopped）→ 按该错误标 failed。
-
-    复用 _write_platform_answer_to_session 的幂等保护：重复 sweep 不重复写 Answer。
-    """
-    now = now_store()
-    swept_any = False
-    for task in tasks:
-        if task.status in TERMINAL_TASK_STATUSES:
-            continue
-        swept_any = True
-        snapshot = _build_snapshot_for_task(db, runtime, task)
-        item = next(
-            (entry for entry in items if entry.query_task_id == task.id),
-            None,
-        )
-        if snapshot is None or item is None:
-            _mark_task_poll_limit_exceeded(db, task, now)
-            continue
-        try:
-            platform_answer = await _fetch_molizhishu_subtask_answer(
-                runtime,
-                snapshot=snapshot,
-                item=item,
-                provider_task_id=batch.provider_task_id or "",
-                api_key=api_key,
-            )
-            _write_platform_answer_to_session(
-                db,
-                snapshot,
-                platform_answer,
-                require_running=False,
-            )
-        except MolizhishuPendingError as exc:
-            request_json = dict(task.request_json or {})
-            request_json.update(exc.pending_metadata)
-            task.request_json = request_json
-            _sync_molizhishu_provider_fields_from_request_json(
-                task, metadata=exc.pending_metadata
-            )
-            _mark_task_poll_limit_exceeded(db, task, now)
-        except AdapterError as exc:
-            pending_metadata = getattr(exc, "pending_metadata", None)
-            if isinstance(pending_metadata, dict):
-                request_json = dict(task.request_json or {})
-                request_json.update(pending_metadata)
-                task.request_json = request_json
-            _sync_molizhishu_provider_fields_from_request_json(
-                task,
-                metadata=(
-                    pending_metadata
-                    if isinstance(pending_metadata, dict)
-                    else None
-                ),
-            )
-            _mark_task_failed(
-                db,
-                task,
-                now,
-                error_code=exc.category.value,
-                error_message=exc.sanitized_message(),
-                provider_error_message=getattr(exc, "provider_error_message", None),
-            )
-    # 仅当确实扫到了未终态 subtask 时才落 poll-limit 批级错误（保留原语义用于恢复识别）
-    if swept_any:
-        batch.error_message = "molizhishu batch poll limit exceeded"
-
-
-def _mark_provider_batch_cancelled(db: Session, batch: ProviderBatch) -> None:
-    now = now_store()
-    batch.status = "cancelled"
-    batch.completed_at = now
-    for task in batch_repo.list_tasks_for_batch(db, batch.id):
-        if task.status not in TERMINAL_TASK_STATUSES:
-            _mark_task_cancelled(db, task, now)
-
-
-def _refresh_provider_batch_after_task(db: Session, task: QueryTask) -> None:
-    if task.provider_batch_id is None:
-        return
-    from app.geo_monitoring.services.provider_batches import refresh_batch_counters
-
-    batch = batch_repo.get_by_id(db, task.provider_batch_id)
-    if batch is None:
-        return
-    refresh_batch_counters(db, batch)
-    if batch.status in TERMINAL_BATCH_STATUSES and batch.completed_at is None:
-        batch.completed_at = now_store()
-    db.flush()
-
-
-# 加锁认领 QueryTask 并构建执行快照，不可执行时返回 None
-def _claim_task_for_execution(
-    runtime: CollectionRuntime,
-    task_id: int,
-) -> TaskSnapshot | None:
-    now = now_store()
-    db = runtime.session_factory()
-    try:
-        task = db.execute(
-            select(QueryTask)
-            .where(QueryTask.id == task_id, QueryTask.is_deleted.is_(False))
-            .with_for_update()
-        ).scalar_one_or_none()
-        if task is None:
-            return None
-
-        if task.status in TERMINAL_TASK_STATUSES:
-            return None
-
-        if task.provider_batch_id is not None:
-            return None
-
-        run = db.execute(
-            select(MonitorRun).where(
-                MonitorRun.id == task.run_id,
-                MonitorRun.is_deleted.is_(False),
-            )
-        ).scalar_one_or_none()
-        if run is None:
-            return None
-
-        # 运行或任务已取消则标记 cancelled 并刷新聚合
-        if run.status == "cancelled" or task.status == "cancelled":
-            _mark_task_cancelled(db, task, now)
-            run_id = task.run_id
-            db.commit()
-            _after_task_terminal(db, run_id)
-            return None
-
-        if task.status == "running":
-            started_at = _as_utc(task.started_at or task.updated_at or now)
-            # running 未超时则跳过，避免重复执行
-            if _as_utc(now) - started_at < runtime.running_stale_after:
-                return None
-            reclaim = True
-        elif task.status in {"pending", "queued"}:
-            reclaim = False
-        else:
-            return None
-
-        # 答案已存在则直接将任务标为 success
-        if answer_repo.get_by_task_id(db, task.id) is not None:
-            task.status = "success"
-            task.completed_at = now
-            task.finished_at = now
-            run_id = task.run_id
-            db.commit()
-            _after_task_terminal(db, run_id)
-            return None
-
-        prompt = db.execute(
-            select(Prompt).where(
-                Prompt.id == task.prompt_id,
-                Prompt.is_deleted.is_(False),
-            )
-        ).scalar_one_or_none()
-        platform = db.execute(
-            select(AIPlatform).where(
-                AIPlatform.platform_code == task.platform_code,
-                AIPlatform.is_deleted.is_(False),
-            )
-        ).scalar_one_or_none()
-        if prompt is None or platform is None or not platform.enabled:
-            # 提示词或平台不可用则标记失败
-            _mark_task_failed(
-                db,
-                task,
-                now,
-                error_code=ErrorCategory.INVALID_REQUEST.value,
-                error_message="prompt or platform unavailable",
-            )
-            run_id = task.run_id
-            db.commit()
-            _after_task_terminal(db, run_id)
-            return None
-
-        # 模力指数单任务提交需附带项目上下文（监控词/别名/竞品）。
-        # 必须在标记 running 并 commit 之前加载：认领阶段异常不会被 execute_query_task
-        # 的 try 捕获（其 try 从 _collect_platform_answer 才开始）。若放在 commit 之后
-        # 加载失败，任务会卡在 running 只能等 stale reclaim；放在 commit 之前失败则会
-        # 丢弃尚未提交的 running 状态，任务保持 pending/queued 可被正常重新认领。
-        molizhishu_submit_context: dict[str, Any] | None = None
-        if run.collection_source == "molizhishu":
-            from app.geo_monitoring.services.molizhishu_submit_context import (
-                load_molizhishu_submit_context,
-            )
-
-            context_fields = load_molizhishu_submit_context(
-                db, run.project_id
-            ).as_payload_fields()
-            molizhishu_submit_context = context_fields or None
-
-        if not reclaim and not _is_provider_pending_poll(task):
-            task.attempt_count += 1
-        # 更新为 running 并返回执行快照
-        task.status = "running"
-        task.started_at = now
-        task.error_code = None
-        task.error_message = None
-        db.commit()
-
-        return TaskSnapshot(
-            task_id=task.id,
-            run_id=task.run_id,
-            prompt_id=task.prompt_id,
-            platform_code=task.platform_code,
-            idempotency_key=task.idempotency_key,
-            prompt_text=prompt.prompt_text,
-            model_name=_resolve_model(runtime.settings, platform),
-            project_id=run.project_id,
-            collection_source=run.collection_source,
-            provider_mode=_resolve_provider_mode(run, platform),
-            provider_screenshot=run.provider_screenshot,
-            region_code=run.region_code,
-            aidso_thinking_enabled=_resolve_aidso_thinking_enabled(
-                run, task.platform_code
-            ),
-            request_json=task.request_json,
-            reclaim=reclaim,
-            provider_callback_url=run.provider_callback_url,
-            molizhishu_submit_context=molizhishu_submit_context,
-        )
-    finally:
-        db.close()
-
-
-# 调用平台适配器查询并上报密钥池成功/失败
-async def _collect_platform_answer(
-    runtime: CollectionRuntime,
-    snapshot: TaskSnapshot,
-) -> PlatformAnswer:
-    adapter = runtime.adapter_registry.get(snapshot.platform_code)
-    credential = await runtime.key_pool.acquire(
-        snapshot.platform_code,
-        request_id=snapshot.idempotency_key,
-    )
-    request = PlatformQuery(
-        prompt=snapshot.prompt_text,
-        system_prompt=None,
-        model=snapshot.model_name,
-        temperature=None,
-        request_id=snapshot.idempotency_key,
-        metadata=_build_platform_query_metadata(runtime, snapshot),
-    )
-    try:
-        answer = await adapter.query(request, credential=credential)
-        await runtime.key_pool.report_success(
-            credential.fingerprint,
-            platform_code=snapshot.platform_code,
-        )
-        return answer
-    except AdapterError as exc:
-        # 失败时通知密钥池以便轮换或退避
-        await runtime.key_pool.report_failure(
-            credential.fingerprint,
-            exc,
-            platform_code=snapshot.platform_code,
-            request_id=snapshot.idempotency_key,
-        )
-        raise
-
-
-# 持久化平台答案、引用、品牌匹配结果并标记任务成功
-def _persist_success(
-    runtime: CollectionRuntime,
-    snapshot: TaskSnapshot,
-    platform_answer: PlatformAnswer,
-) -> None:
-    _persist_platform_answer(
-        runtime,
-        snapshot,
-        platform_answer,
-        require_running=True,
-    )
-
-
-def _persist_platform_answer(
-    runtime: CollectionRuntime,
-    snapshot: TaskSnapshot,
-    platform_answer: PlatformAnswer,
-    *,
-    require_running: bool,
-) -> bool:
-    """写入答案与引用；返回 True 表示新写入，False 表示重复或跳过。"""
-    db = runtime.session_factory()
-    try:
-        created = _write_platform_answer_to_session(
-            db,
-            snapshot,
-            platform_answer,
-            require_running=require_running,
-        )
-        db.commit()
-        task = db.get(QueryTask, snapshot.task_id)
-        if task is not None and task.status == "success":
-            _after_task_terminal(db, task.run_id)
-        return created
-    except IntegrityError:
-        db.rollback()
-        return _recover_duplicate_platform_answer(
-            runtime,
-            snapshot,
-            platform_answer,
-            require_running=require_running,
-        )
-    finally:
-        db.close()
-
-
-def _recover_duplicate_platform_answer(
-    runtime: CollectionRuntime,
-    snapshot: TaskSnapshot,
-    platform_answer: PlatformAnswer,
-    *,
-    require_running: bool,
-) -> bool:
-    """唯一约束冲突后按 duplicate 收敛，避免并发写入返回异常。"""
-    db = runtime.session_factory()
-    try:
-        created = _write_platform_answer_to_session(
-            db,
-            snapshot,
-            platform_answer,
-            require_running=require_running,
-        )
-        db.commit()
-        task = db.get(QueryTask, snapshot.task_id)
-        if task is not None and task.status == "success":
-            _after_task_terminal(db, task.run_id)
-        return created
-    finally:
-        db.close()
-
-
-def _mark_task_success_if_needed(
-    db: Session,
-    task: QueryTask,
-    *,
-    platform_answer: PlatformAnswer | None = None,
-    snapshot: TaskSnapshot | None = None,
-    now: datetime | None = None,
-) -> None:
-    if task.status == "success":
-        return
-    now = now or now_store()
-    task.status = "success"
-    task.completed_at = now
-    task.finished_at = now
-    if platform_answer is not None:
-        task.latency_ms = platform_answer.latency_ms
-        task.provider_request_id = platform_answer.provider_request_id
-        task.response_http_status = 200
-        task.last_error_code = None
-        task.last_error_message = None
-        if snapshot is not None and snapshot.collection_source == "molizhishu":
-            _merge_molizhishu_request_json_from_platform_answer(
-                task,
-                snapshot=snapshot,
-                platform_answer=platform_answer,
-            )
-        if snapshot is not None:
-            _apply_provider_task_fields(task, snapshot, platform_answer)
-
-
-def _write_platform_answer_to_session(
-    db: Session,
-    snapshot: TaskSnapshot,
-    platform_answer: PlatformAnswer,
-    *,
-    require_running: bool,
-) -> bool:
-    """在同一 session 内写入答案；返回 True 表示新写入，False 表示重复或跳过。"""
-    now = now_store()
-    allowed_citation_nos = {
-        citation.get("citation_no") or index
-        for index, citation in enumerate(platform_answer.citations, start=1)
-    }
-    answer_text = re.sub(
-        r"\[(?:citation|reference):(\d+)\]",
-        lambda match: (
-            match.group(0)
-            if int(match.group(1)) in allowed_citation_nos
-            else ""
-        ),
-        platform_answer.text,
-    )
-    normalized_text = normalize_answer_text(answer_text)
-    # 并发软删除防御（如停止监测）：用带 is_deleted 过滤的查询而不是 db.get 的身份映射
-    # 缓存对象，确保看到其它会话已提交的软删除，避免在已软删除 run / task 下回写新答案。
-    task = db.execute(
-        select(QueryTask).where(
-            QueryTask.id == snapshot.task_id,
-            QueryTask.is_deleted.is_(False),
-        )
-    ).scalar_one_or_none()
-    if task is None:
-        return False
-    run_active = db.execute(
-        select(MonitorRun.id).where(
-            MonitorRun.id == task.run_id,
-            MonitorRun.is_deleted.is_(False),
-        )
-    ).scalar_one_or_none()
-    if run_active is None:
-        return False
-    if require_running and task.status != "running":
-        return False
-    if (
-        not require_running
-        and task.status in TERMINAL_TASK_STATUSES
-        and task.status != "success"
-    ):
-        return False
-
-    existing = answer_repo.get_by_task_id(db, task.id)
-    if existing is not None:
-        _mark_task_success_if_needed(
-            db,
-            task,
-            platform_answer=platform_answer,
-            snapshot=snapshot,
-            now=now,
-        )
-        return False
-
-    answer = Answer(
-        task_id=task.id,
-        platform_code=snapshot.platform_code,
-        prompt_id=snapshot.prompt_id,
-        raw_text=answer_text,
-        normalized_text=normalized_text,
-        model_name=platform_answer.model,
-        prompt_tokens=int(platform_answer.usage.get("prompt_tokens") or 0),
-        completion_tokens=int(platform_answer.usage.get("completion_tokens") or 0),
-        total_tokens=int(platform_answer.usage.get("total_tokens") or 0),
-        latency_ms=platform_answer.latency_ms,
-        raw_response_json=platform_answer.raw_response,
-        page_screenshot_url=platform_answer.page_screenshot_url,
-        provider_sentiment=platform_answer.provider_sentiment,
-        collected_at=now,
-    )
-    answer_repo.add(db, answer)
-    db.flush()
-
-    used_citation_nos: set[int] = set()
-    for index, citation in enumerate(platform_answer.citations, start=1):
-        normalized_url = normalize_citation_url(citation.get("url"))
-        citation_no = citation.get("citation_no") or index
-        if citation_no in used_citation_nos:
-            # provider index 与位置回退编号可能碰撞，让冲突项落到空闲编号，
-            # 避免 (answer_id, citation_no) 唯一约束导致整条 Answer 落库失败。
-            while citation_no in used_citation_nos:
-                citation_no += 1
-        used_citation_nos.add(citation_no)
-        answer_repo.add_citation(
-            db,
-            AnswerCitation(
-                answer_id=answer.id,
-                citation_no=citation_no,
-                title=citation.get("title"),
-                url=normalized_url,
-                domain=extract_domain(normalized_url),
-                source_type=citation.get("source_type"),
-                quoted_text=citation.get("quoted_text") or citation.get("snippet"),
-                site_name=citation.get("site_name"),
-                icon_url=citation.get("icon_url"),
-                is_citation=citation.get("is_citation", True),
-            ),
-        )
-
-    brands, aliases_by_brand = _load_project_brands(db, snapshot.project_id)
-    provider_brand_context = build_provider_brand_context(
-        _extract_molizhishu_result_payload(platform_answer)
-    )
-    brand_type_by_id = {brand.id: brand.brand_type for brand in brands}
-    provider_sentiment = platform_answer.provider_sentiment
-    for match in match_brands_in_text(normalized_text, brands, aliases_by_brand):
-        # provider sentiment 仅写入目标品牌，避免把目标品牌 sentiment 复制给竞品
-        brand_sentiment = (
-            provider_sentiment
-            if provider_sentiment and brand_type_by_id.get(match.brand_id) == "target"
-            else None
-        )
-        answer_repo.add_brand_result(
-            db,
-            AnswerBrandResult(
-                answer_id=answer.id,
-                brand_id=match.brand_id,
-                is_mentioned=match.is_mentioned,
-                mention_count=match.mention_count,
-                first_position=match.first_position,
-                sentiment=brand_sentiment,
-                context_json=merge_brand_context_with_provider(
-                    match.context_json,
-                    provider_brand_context,
-                ),
-            ),
-        )
-
-    # 第三方品牌排名结构化落库（仅 molizhishu）：与答案/引用/品牌结果同事务写入。
-    # 入口唯一（_write_platform_answer_to_session）受 uq_geo_answer_task 保护，重复
-    # callback/轮询在 existing 分支提前返回，不会产生重复排名行。
-    if snapshot.collection_source == "molizhishu":
-        _persist_provider_brand_rankings(
-            db,
-            answer=answer,
-            platform_answer=platform_answer,
-            brands=brands,
-            aliases_by_brand=aliases_by_brand,
-            provider_name=snapshot.collection_source,
-        )
-
-    # 完整推理内容落库到独立表（仅新答案分支，受 answer_id 唯一约束保护避免重复）
-    if platform_answer.reasoning_content:
-        answer_repo.add_reasoning(
-            db,
-            AnswerReasoning(
-                answer_id=answer.id,
-                provider_name=snapshot.collection_source,
-                reasoning_summary=platform_answer.reasoning_summary,
-                reasoning_content=platform_answer.reasoning_content,
-            ),
-        )
-
-    _mark_task_success_if_needed(
-        db,
-        task,
-        platform_answer=platform_answer,
-        snapshot=snapshot,
-        now=now,
-    )
-    return True
-
-
-def _handle_adapter_failure(
-    runtime: CollectionRuntime,
-    task_id: int,
-    error: AdapterError,
-) -> QueryTaskExecutionResult:
-    """记录失败并在可重试时返回重试决策，由调用方在 asyncio.run 结束后入队。"""
-    now = now_store()
-    db = runtime.session_factory()
-    try:
-        task = db.get(QueryTask, task_id)
-        if task is None or task.status not in {"running", "queued", "pending"}:
-            return QueryTaskExecutionResult()
-
-        task.last_error_code = error.category.value
-        task.last_error_message = error.sanitized_message()
-        task.error_code = error.category.value
-        task.error_message = error.sanitized_message()
-        pending_poll_count = _persist_pending_metadata(task, error)
-        pending_metadata = getattr(error, "pending_metadata", None)
-        _sync_molizhishu_provider_fields_from_request_json(
-            task,
-            metadata=pending_metadata if isinstance(pending_metadata, dict) else None,
-        )
-
-        # 可重试且未达上限则重新入队
-        if _should_retry_task(runtime, task, error, pending_poll_count):
-            task.status = "queued"
-            task.retry_count += 1
-            task.started_at = None
-            retry_delay_seconds = None
-            if (
-                error.category == ErrorCategory.PENDING
-                and _task_uses_molizhishu(task)
-            ):
-                retry_delay_seconds = (
-                    runtime.settings.COLLECTION_MOLIZHISHU_POLL_DELAY_SECONDS
-                )
-            db.commit()
-            return QueryTaskExecutionResult(
-                should_retry=True,
-                retry_delay_seconds=retry_delay_seconds,
-            )
-
-        if error.category == ErrorCategory.CANCELLED:
-            _mark_task_cancelled(db, task, now)
-        else:
-            _mark_task_failed(
-                db,
-                task,
-                now,
-                error_code=error.category.value,
-                error_message=error.sanitized_message(),
-                provider_error_message=getattr(error, "provider_error_message", None),
-            )
-        run_id = task.run_id
-        db.commit()
-        _after_task_terminal(db, run_id)
-        return QueryTaskExecutionResult()
-    finally:
-        db.close()
-
-
-def _build_platform_query_metadata(
-    runtime: CollectionRuntime,
-    snapshot: TaskSnapshot,
-) -> dict[str, Any]:
-    metadata: dict[str, Any] = {
-        **(snapshot.request_json or {}),
-        "collection_source": snapshot.collection_source,
-    }
-    if snapshot.provider_mode is not None:
-        metadata["provider_mode"] = snapshot.provider_mode
-    metadata["provider_screenshot"] = snapshot.provider_screenshot
-    if snapshot.region_code:
-        metadata["region_code"] = snapshot.region_code
-    if snapshot.provider_callback_url:
-        metadata["provider_callback_url"] = snapshot.provider_callback_url
-    if snapshot.molizhishu_submit_context:
-        from app.geo_monitoring.adapters.molizhishu import (
-            MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY,
-        )
-
-        metadata[MOLIZHISHU_SUBMIT_CONTEXT_METADATA_KEY] = (
-            snapshot.molizhishu_submit_context
-        )
-    if (
-        snapshot.collection_source == "aidso"
-        and snapshot.platform_code in AIDSO_PLATFORM_MAPPINGS
-    ):
-        metadata["aidso_thinking_enabled"] = snapshot.aidso_thinking_enabled
-    return metadata
-
-
-def _is_provider_pending_poll(task: QueryTask) -> bool:
-    if task.last_error_code != ErrorCategory.PENDING.value:
-        return False
-    request_json = task.request_json or {}
-    if task.platform_code in AIDSO_PLATFORM_MAPPINGS:
-        return isinstance(request_json.get("aidso_req_id"), str) and bool(
-            request_json.get("aidso_req_id", "").strip()
-        )
-    if _task_uses_molizhishu(task):
-        return isinstance(request_json.get("molizhishu_subtask_id"), str) and bool(
-            request_json.get("molizhishu_subtask_id", "").strip()
-        )
-    return False
-
-
-def _pending_poll_count_key(task: QueryTask) -> str:
-    if _task_uses_molizhishu(task):
-        return "molizhishu_poll_count"
-    return "aidso_poll_count"
-
-
-def _pending_max_polls(runtime: CollectionRuntime, task: QueryTask) -> int:
-    if _task_uses_molizhishu(task):
-        return runtime.settings.COLLECTION_MOLIZHISHU_MAX_POLLS
-    return runtime.settings.COLLECTION_AIDSO_MAX_POLLS
-
-
-def _should_retry_task(
-    runtime: CollectionRuntime,
-    task: QueryTask,
-    error: AdapterError,
-    pending_poll_count: int | None,
-) -> bool:
-    if not is_retryable(error.category):
-        return False
-    if error.category == ErrorCategory.PENDING:
-        if pending_poll_count is None:
-            return False
-        return pending_poll_count < _pending_max_polls(runtime, task)
-    return task.attempt_count < task.max_attempts
-
-
-def _persist_pending_metadata(task: QueryTask, error: AdapterError) -> int | None:
-    pending_metadata = getattr(error, "pending_metadata", None)
-    if not isinstance(pending_metadata, dict):
-        return None
-    request_json = dict(task.request_json or {})
-    request_json.update(pending_metadata)
-    poll_count = None
-    if error.category == ErrorCategory.PENDING:
-        poll_key = _pending_poll_count_key(task)
-        poll_count = int(request_json.get(poll_key) or 0) + 1
-        request_json[poll_key] = poll_count
-    task.request_json = request_json
-    if not _task_uses_molizhishu(task):
-        req_id = pending_metadata.get("aidso_req_id")
-        if isinstance(req_id, str) and req_id.strip():
-            task.provider_request_id = req_id.strip()
-    _sync_molizhishu_provider_fields_from_request_json(
-        task,
-        metadata=pending_metadata,
-    )
-    return poll_count
-
-
-# 将 QueryTask 标记为 failed 并写入错误信息
-def _mark_task_failed(
-    db: Session,
-    task: QueryTask,
-    now: datetime,
-    *,
-    error_code: str,
-    error_message: str,
-    provider_error_message: str | None = None,
-) -> None:
-    task.status = "failed"
-    task.error_code = error_code
-    task.error_message = error_message
-    task.last_error_code = error_code
-    task.last_error_message = error_message
-    if provider_error_message and _task_uses_molizhishu(task):
-        task.provider_error_message = provider_error_message
-    task.completed_at = now
-    task.finished_at = now
-
-
-def _extract_molizhishu_result_payload(
-    platform_answer: PlatformAnswer,
-) -> dict[str, Any] | None:
-    raw = platform_answer.raw_response
-    if not isinstance(raw, dict):
-        return None
-    result = raw.get("result")
-    if not isinstance(result, dict):
-        return None
-    data = result.get("data")
-    return data if isinstance(data, dict) else None
-
-
-# 构建标准化品牌名/启用别名 → brand_id 的精确匹配索引（禁止 contains 模糊身份映射）
-def _build_brand_identity_index(
-    brands: list[Brand],
-    aliases_by_brand: dict[int, list[BrandAlias]],
-) -> dict[str, int]:
-    index: dict[str, int] = {}
-    for brand in brands:
-        norm = normalize_provider_brand_name(brand.brand_name)
-        if norm and norm not in index:
-            index[norm] = brand.id
-        for alias in aliases_by_brand.get(brand.id, ()):
-            alias_norm = normalize_provider_brand_name(alias.alias_name)
-            if alias_norm and alias_norm not in index:
-                index[alias_norm] = brand.id
-    return index
-
-
-# 将模力指数第三方品牌排名合并后写入 geo_answer_provider_brand_ranking（同事务）
-def _persist_provider_brand_rankings(
-    db: Session,
-    *,
-    answer: Answer,
-    platform_answer: PlatformAnswer,
-    brands: list[Brand],
-    aliases_by_brand: dict[int, list[BrandAlias]],
-    provider_name: str,
-) -> None:
-    """每个成功落库的 molizhishu Answer 都创建目标品牌排名行（即使未被提及）。
-
-    数据来源为 PlatformAnswer.provider_ranking 结构化载荷，不依赖 raw_response_json。
-    重复 callback/轮询在调用方（_write_platform_answer_to_session）的 existing 分支
-    提前返回，本函数仅在新答案首次写入时执行一次。
-    """
-    target = next((brand for brand in brands if brand.brand_type == "target"), None)
-    if target is None:
-        # 项目无目标品牌：无法建立目标行，跳过以避免无效数据。
-        return
-
-    payload = platform_answer.provider_ranking
-    if payload is None:
-        # 缺结构化载荷（molizhishu adapter 正常总会设置）：用空载荷保证目标行存在。
-        payload = ProviderRankingPayload(
-            mention_position=None,
-            competitor_rankings=(),
-            all_rankings=(),
-        )
-
-    brand_id_by_name = _build_brand_identity_index(brands, aliases_by_brand)
-    items = merge_provider_rankings(
-        payload,
-        brand_id_by_name=brand_id_by_name,
-        target_brand_id=target.id,
-        target_brand_name=target.brand_name,
-    )
-    for item in items:
-        db.add(
-            AnswerProviderBrandRanking(
-                answer_id=answer.id,
-                provider_name=provider_name,
-                brand_id=item.brand_id,
-                provider_brand_name=item.provider_brand_name,
-                normalized_brand_name=item.normalized_brand_name,
-                is_target=item.is_target,
-                in_competitor_rankings=item.in_competitor_rankings,
-                in_all_rankings=item.in_all_rankings,
-                mention_position=item.mention_position,
-                competitor_rank=item.competitor_rank,
-                all_rank=item.all_rank,
-                effective_rank=item.effective_rank,
-                effective_rank_source=item.effective_rank_source,
-                rank_conflict=item.rank_conflict,
-                normalization_version=NORMALIZATION_VERSION,
-            )
-        )
-
-
-def _merge_molizhishu_request_json_from_platform_answer(
-    task: QueryTask,
-    *,
-    snapshot: TaskSnapshot | None,
-    platform_answer: PlatformAnswer,
-) -> dict[str, Any]:
-    """从 submit/result raw_response 与 provider_request_id 补全 request_json。"""
-    request_json = dict(task.request_json or {})
-    if snapshot is not None:
-        request_json.update(snapshot.request_json or {})
-    metadata: dict[str, Any] = {}
-    raw = platform_answer.raw_response
-    if isinstance(raw, dict):
-        submit = raw.get("submit")
-        if isinstance(submit, dict):
-            from app.geo_monitoring.adapters.molizhishu import (
-                _extract_subtask_id,
-                _extract_task_id,
-            )
-
-            try:
-                metadata["molizhishu_task_id"] = _extract_task_id(submit)
-                metadata["molizhishu_subtask_id"] = _extract_subtask_id(submit)
-                payload = submit.get("data") if isinstance(submit.get("data"), dict) else {}
-                subtasks = payload.get("subTaskList") if isinstance(payload, dict) else None
-                if isinstance(subtasks, list) and subtasks:
-                    first = subtasks[0]
-                    if isinstance(first, dict):
-                        platform = first.get("platform")
-                        if isinstance(platform, str) and platform.strip():
-                            metadata["molizhishu_platform"] = platform.strip()
-            except AdapterError:
-                pass
-        result = raw.get("result")
-        if isinstance(result, dict):
-            result_data = (
-                result.get("data") if isinstance(result.get("data"), dict) else result
-            )
-            if isinstance(result_data, dict):
-                status = result_data.get("status")
-                if isinstance(status, str) and status.strip():
-                    metadata["molizhishu_status"] = status.strip()
-    subtask_id = platform_answer.provider_request_id
-    if isinstance(subtask_id, str) and subtask_id.strip():
-        metadata.setdefault("molizhishu_subtask_id", subtask_id.strip())
-    if snapshot is not None:
-        if snapshot.provider_mode:
-            metadata.setdefault("molizhishu_mode", snapshot.provider_mode)
-        platform_code = (snapshot.request_json or {}).get("molizhishu_platform")
-        if isinstance(platform_code, str) and platform_code.strip():
-            metadata.setdefault("molizhishu_platform", platform_code.strip())
-    request_json.update(metadata)
-    task.request_json = request_json
-    return metadata
-
-
-def _apply_provider_task_fields(
-    task: QueryTask,
-    snapshot: TaskSnapshot,
-    platform_answer: PlatformAnswer,
-) -> None:
-    if snapshot.collection_source != "molizhishu":
-        return
-    request_json = dict(snapshot.request_json or {})
-    request_json.update(task.request_json or {})
-    task.provider_name = "molizhishu"
-    task_id = request_json.get("molizhishu_task_id")
-    if isinstance(task_id, str) and task_id.strip():
-        task.provider_task_id = task_id.strip()
-    subtask_id = platform_answer.provider_request_id or request_json.get(
-        "molizhishu_subtask_id"
-    )
-    if isinstance(subtask_id, str) and subtask_id.strip():
-        task.provider_subtask_id = subtask_id.strip()
-    platform_code = request_json.get("molizhishu_platform")
-    if isinstance(platform_code, str) and platform_code.strip():
-        task.provider_platform_code = platform_code.strip()
-    mode = snapshot.provider_mode or request_json.get("molizhishu_mode")
-    if isinstance(mode, str) and mode.strip():
-        task.provider_mode = mode.strip()
-    payload = _extract_molizhishu_result_payload(platform_answer)
-    if isinstance(payload, dict):
-        status = payload.get("status")
-        if isinstance(status, str) and status.strip():
-            task.provider_status = status.strip()
-        task.provider_result_json = payload
-    _sync_molizhishu_provider_fields_from_request_json(task, metadata=request_json)
 
 
 def find_attempt_by_provider_ids(
@@ -3248,33 +1620,21 @@ def resolve_provider_target(
     provider_subtask_id: str,
     provider_mode: str | None = None,
 ) -> ResolvedProviderTarget | None:
-    """先查 Attempt，未命中再回落 legacy QueryTask；禁止旧回调误绑新 Run。"""
+    """按唯一 Provider key 解析 CollectionAttempt；未命中返回 None。"""
     attempt = find_attempt_by_provider_ids(
         db,
         provider_task_id=provider_task_id,
         provider_subtask_id=provider_subtask_id,
         provider_mode=provider_mode,
     )
-    if attempt is not None:
-        return ResolvedProviderTarget(
-            provider_task_id=provider_task_id,
-            provider_subtask_id=provider_subtask_id,
-            provider_mode=attempt.provider_mode or provider_mode,
-            observation_id=attempt.observation_id,
-            attempt_id=attempt.id,
-        )
-    task = find_query_task_by_molizhishu_ids(
-        db,
-        provider_task_id=provider_task_id,
-        provider_subtask_id=provider_subtask_id,
-    )
-    if task is None:
+    if attempt is None:
         return None
     return ResolvedProviderTarget(
         provider_task_id=provider_task_id,
         provider_subtask_id=provider_subtask_id,
-        provider_mode=provider_mode,
-        query_task_id=task.id,
+        provider_mode=attempt.provider_mode or provider_mode,
+        observation_id=attempt.observation_id,
+        attempt_id=attempt.id,
     )
 
 
@@ -3283,18 +1643,8 @@ def route_provider_result(
     resolved: ResolvedProviderTarget,
     payload: dict[str, Any],
 ) -> MolizhishuCallbackResult:
-    if resolved.observation_id is not None:
-        return apply_observation_provider_result(db, resolved, payload)
-    return apply_legacy_query_task_result(db, resolved, payload)
-
-
-def apply_legacy_query_task_result(
-    db: Session,
-    resolved: ResolvedProviderTarget,
-    payload: dict[str, Any],
-) -> MolizhishuCallbackResult:
-    """旧路径：委托现有单条 subTask callback 处理。"""
-    return _handle_molizhishu_legacy_query_task_callback(db, payload)
+    assert resolved.observation_id is not None
+    return apply_observation_provider_result(db, resolved, payload)
 
 
 def apply_observation_provider_result(
@@ -3473,117 +1823,6 @@ def apply_observation_provider_result(
     return MolizhishuCallbackResult(outcome="success", task_id=observation.id)
 
 
-def find_query_task_by_molizhishu_ids(
-    db: Session,
-    *,
-    provider_task_id: str,
-    provider_subtask_id: str,
-) -> QueryTask | None:
-    """根据模力指数 taskId/subTaskId 查找本地 QueryTask。"""
-    task = db.execute(
-        select(QueryTask).where(
-            QueryTask.is_deleted.is_(False),
-            QueryTask.provider_task_id == provider_task_id,
-            QueryTask.provider_subtask_id == provider_subtask_id,
-        )
-    ).scalar_one_or_none()
-    if task is not None:
-        return task
-
-    candidates = list(
-        db.execute(
-            select(QueryTask)
-            .join(AIPlatform, QueryTask.platform_code == AIPlatform.platform_code)
-            .where(
-                QueryTask.is_deleted.is_(False),
-                AIPlatform.adapter_type == "molizhishu",
-                AIPlatform.is_deleted.is_(False),
-                QueryTask.provider_task_id == provider_task_id,
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for candidate in candidates:
-        request_json = candidate.request_json or {}
-        subtask_id = request_json.get("molizhishu_subtask_id")
-        if candidate.provider_subtask_id == provider_subtask_id or (
-            isinstance(subtask_id, str) and subtask_id.strip() == provider_subtask_id
-        ):
-            return candidate
-
-    candidates = list(
-        db.execute(
-            select(QueryTask)
-            .join(AIPlatform, QueryTask.platform_code == AIPlatform.platform_code)
-            .where(
-                QueryTask.is_deleted.is_(False),
-                AIPlatform.adapter_type == "molizhishu",
-                AIPlatform.is_deleted.is_(False),
-                QueryTask.provider_task_id.is_(None),
-                QueryTask.status.notin_(tuple(TERMINAL_TASK_STATUSES)),
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for candidate in candidates:
-        request_json = candidate.request_json or {}
-        task_id = request_json.get("molizhishu_task_id")
-        subtask_id = request_json.get("molizhishu_subtask_id")
-        if (
-            isinstance(task_id, str)
-            and task_id.strip() == provider_task_id
-            and isinstance(subtask_id, str)
-            and subtask_id.strip() == provider_subtask_id
-        ):
-            return candidate
-    return None
-
-
-def _build_snapshot_for_task(
-    db: Session,
-    runtime: CollectionRuntime,
-    task: QueryTask,
-) -> TaskSnapshot | None:
-    run = db.execute(
-        select(MonitorRun).where(
-            MonitorRun.id == task.run_id,
-            MonitorRun.is_deleted.is_(False),
-        )
-    ).scalar_one_or_none()
-    prompt = db.execute(
-        select(Prompt).where(
-            Prompt.id == task.prompt_id,
-            Prompt.is_deleted.is_(False),
-        )
-    ).scalar_one_or_none()
-    platform = db.execute(
-        select(AIPlatform).where(
-            AIPlatform.platform_code == task.platform_code,
-            AIPlatform.is_deleted.is_(False),
-        )
-    ).scalar_one_or_none()
-    if run is None or prompt is None or platform is None:
-        return None
-    return TaskSnapshot(
-        task_id=task.id,
-        run_id=task.run_id,
-        prompt_id=task.prompt_id,
-        platform_code=task.platform_code,
-        idempotency_key=task.idempotency_key,
-        prompt_text=prompt.prompt_text,
-        model_name=_resolve_model(runtime.settings, platform),
-        project_id=run.project_id,
-        collection_source=run.collection_source,
-        provider_mode=_resolve_provider_mode(run, platform),
-        provider_screenshot=run.provider_screenshot,
-        region_code=run.region_code,
-        aidso_thinking_enabled=_resolve_aidso_thinking_enabled(run, task.platform_code),
-        request_json=task.request_json,
-        reclaim=False,
-        provider_callback_url=run.provider_callback_url,
-    )
 
 
 def _aggregate_molizhishu_callback_outcomes(
@@ -3591,11 +1830,11 @@ def _aggregate_molizhishu_callback_outcomes(
 ) -> MolizhishuCallbackResult:
     if not outcomes:
         return MolizhishuCallbackResult(outcome="ignored")
-    if any(item.outcome == "processed" for item in outcomes):
+    if any(item.outcome == "success" for item in outcomes):
         task_id = next(
-            item.task_id for item in outcomes if item.outcome == "processed"
+            item.task_id for item in outcomes if item.outcome == "success"
         )
-        return MolizhishuCallbackResult(outcome="processed", task_id=task_id)
+        return MolizhishuCallbackResult(outcome="success", task_id=task_id)
     if any(item.outcome == "failed_task" for item in outcomes):
         task_id = next(
             item.task_id for item in outcomes if item.outcome == "failed_task"
@@ -3656,57 +1895,12 @@ def _dispatch_molizhishu_batch_callback(
     return _aggregate_molizhishu_callback_outcomes(outcomes)
 
 
-def _task_provider_subtask_id(task: QueryTask) -> str | None:
-    """读取任务的 provider subtask id（优先结构化字段，回退 request_json）。"""
-    sub = task.provider_subtask_id
-    if isinstance(sub, str) and sub.strip():
-        return sub.strip()
-    request_json = task.request_json or {}
-    fallback = request_json.get("molizhishu_subtask_id")
-    if isinstance(fallback, str) and fallback.strip():
-        return fallback.strip()
-    return None
-
-
-def _is_poll_limit_failed_task(task: QueryTask, provider_subtask_id: str) -> bool:
-    """任务是否为「轮询上限误判 failed、可由晚到结果恢复」的目标。
-
-    判据：status==failed、error_code==pending、error_message 含 'batch poll limit
-    exceeded'、且 provider_subtask_id 与命中的子任务一致。满足时晚到结果（callback/
-    repair）可将其恢复为 success 并回填 Answer。
-    """
-    if task.status != "failed":
-        return False
-    if task.error_code != ErrorCategory.PENDING.value:
-        return False
-    if "batch poll limit exceeded" not in (task.error_message or ""):
-        return False
-    return _task_provider_subtask_id(task) == provider_subtask_id
-
-
-def _reset_task_for_late_result_recovery(task: QueryTask) -> None:
-    """把因轮询上限误判 failed 的任务重置为可重新写入答案的状态。
-
-    清理 pending/failed 错误字段并回到 running，使幂等写入 ``_write_platform_answer_to_session``
-    能正常落 Answer 并标 success；调用方负责后续 refresh_run_aggregation 与按需重算触发。
-    """
-    now = now_store()
-    task.status = "running"
-    task.error_code = None
-    task.error_message = None
-    task.last_error_code = None
-    task.last_error_message = None
-    task.completed_at = None
-    task.finished_at = None
-    if task.started_at is None:
-        task.started_at = now
-
 
 def _handle_molizhishu_single_subtask_callback(
     db: Session,
     payload: dict[str, Any],
 ) -> MolizhishuCallbackResult:
-    """处理单条 subTask callback：先 Attempt 再 legacy QueryTask。"""
+    """处理单条 subTask callback：按唯一 Provider key 解析 CollectionAttempt。"""
     from app.geo_monitoring.adapters.molizhishu import parse_molizhishu_callback_payload
 
     try:
@@ -3744,238 +1938,6 @@ def _handle_molizhishu_single_subtask_callback(
     return route_provider_result(db, resolved, payload)
 
 
-def _handle_molizhishu_legacy_query_task_callback(
-    db: Session,
-    payload: dict[str, Any],
-) -> MolizhishuCallbackResult:
-    """处理单条 subTask callback（供 batch dispatch 与 HTTP 入口复用）。"""
-    from app.geo_monitoring.adapters.molizhishu import (
-        _PENDING_STATUSES,
-        _TERMINAL_FAILURE_STATUSES,
-        molizhishu_callback_result_status,
-        parse_molizhishu_callback_payload,
-        platform_answer_from_molizhishu_result,
-    )
-
-    runtime = get_runtime()
-    try:
-        provider_task_id, provider_subtask_id, result_data = (
-            parse_molizhishu_callback_payload(payload)
-        )
-    except ValueError as exc:
-        logger.warning("molizhishu callback invalid payload: %s", exc)
-        return MolizhishuCallbackResult(outcome="invalid_payload", message=str(exc))
-
-    task = find_query_task_by_molizhishu_ids(
-        db,
-        provider_task_id=provider_task_id,
-        provider_subtask_id=provider_subtask_id,
-    )
-    if task is None:
-        logger.warning(
-            "molizhishu callback task not found task_id=%s subtask_id=%s",
-            provider_task_id,
-            provider_subtask_id,
-        )
-        return MolizhishuCallbackResult(outcome="task_not_found")
-
-    locked_task = db.execute(
-        select(QueryTask)
-        .where(QueryTask.id == task.id, QueryTask.is_deleted.is_(False))
-        .with_for_update()
-    ).scalar_one_or_none()
-    if locked_task is None:
-        return MolizhishuCallbackResult(outcome="task_not_found")
-
-    # run 已软删除（如停止监测后）：late callback 仅记录，不恢复任务、不写答案、
-    # 不触发 run 聚合与分析入队。assigned 子任务可能仍在第三方完成并计费，但本地流程不再推进。
-    callback_run = db.get(MonitorRun, locked_task.run_id)
-    if callback_run is None or callback_run.is_deleted:
-        logger.info(
-            "molizhishu callback ignored run soft-deleted run_id=%s task_id=%s subtask_id=%s",
-            locked_task.run_id,
-            provider_task_id,
-            provider_subtask_id,
-        )
-        return MolizhishuCallbackResult(
-            outcome="ignored",
-            task_id=locked_task.id,
-            message="run soft deleted",
-        )
-
-    if answer_repo.get_by_task_id(db, locked_task.id) is not None:
-        was_success = locked_task.status == "success"
-        _mark_task_success_if_needed(db, locked_task)
-        db.commit()
-        if not was_success:
-            _after_task_terminal(db, locked_task.run_id)
-        logger.info(
-            "molizhishu callback duplicate task_id=%s subtask_id=%s query_task_id=%s",
-            provider_task_id,
-            provider_subtask_id,
-            locked_task.id,
-        )
-        return MolizhishuCallbackResult(outcome="duplicate", task_id=locked_task.id)
-
-    status = molizhishu_callback_result_status(result_data)
-    if status in _PENDING_STATUSES:
-        request_json = dict(locked_task.request_json or {})
-        request_json.update(
-            {
-                "molizhishu_task_id": provider_task_id,
-                "molizhishu_subtask_id": provider_subtask_id,
-                "molizhishu_status": status,
-            }
-        )
-        locked_task.request_json = request_json
-        _sync_molizhishu_provider_fields_from_request_json(
-            locked_task,
-            metadata={
-                "molizhishu_task_id": provider_task_id,
-                "molizhishu_subtask_id": provider_subtask_id,
-                "molizhishu_status": status,
-            },
-        )
-        db.commit()
-        return MolizhishuCallbackResult(outcome="ignored", task_id=locked_task.id)
-
-    snapshot = _build_snapshot_for_task(db, runtime, locked_task)
-    if snapshot is None:
-        db.rollback()
-        return MolizhishuCallbackResult(
-            outcome="task_not_found", task_id=locked_task.id
-        )
-
-    if status in _TERMINAL_FAILURE_STATUSES or status == "stopped":
-        now = now_store()
-        error_message = str(result_data.get("errorMessage") or f"status={status}")
-        callback_metadata = {
-            "molizhishu_task_id": provider_task_id,
-            "molizhishu_subtask_id": provider_subtask_id,
-            "molizhishu_status": status,
-        }
-        request_json = dict(locked_task.request_json or {})
-        request_json.update(callback_metadata)
-        locked_task.request_json = request_json
-        _sync_molizhishu_provider_fields_from_request_json(
-            locked_task,
-            metadata=callback_metadata,
-        )
-        if status == "stopped":
-            _mark_task_cancelled(db, locked_task, now)
-        else:
-            _mark_task_failed(
-                db,
-                locked_task,
-                now,
-                error_code=ErrorCategory.INVALID_REQUEST.value,
-                error_message=error_message,
-                provider_error_message=error_message,
-            )
-        locked_task.provider_result_json = result_data
-        run_id = locked_task.run_id
-        db.commit()
-        _refresh_provider_batch_after_task(db, locked_task)
-        _after_task_terminal(db, run_id)
-        return MolizhishuCallbackResult(outcome="failed_task", task_id=locked_task.id)
-
-    if status != "completed":
-        db.commit()
-        return MolizhishuCallbackResult(
-            outcome="ignored",
-            task_id=locked_task.id,
-            message=f"unsupported status: {status or 'unknown'}",
-        )
-
-    try:
-        platform_answer = platform_answer_from_molizhishu_result(
-            result_data,
-            model=snapshot.model_name,
-            subtask_id=provider_subtask_id,
-            raw_response={"callback": payload, "result": {"data": result_data}},
-        )
-    except AdapterError as exc:
-        logger.warning(
-            "molizhishu callback normalize failed task_id=%s subtask_id=%s message=%s",
-            provider_task_id,
-            provider_subtask_id,
-            exc.sanitized_message(),
-        )
-        db.rollback()
-        return MolizhishuCallbackResult(
-            outcome="invalid_payload",
-            task_id=locked_task.id,
-            message=exc.sanitized_message(),
-        )
-
-    request_json = dict(locked_task.request_json or {})
-    request_json.update(
-        {
-            "molizhishu_task_id": provider_task_id,
-            "molizhishu_subtask_id": provider_subtask_id,
-            "molizhishu_status": status,
-        }
-    )
-    locked_task.request_json = request_json
-    locked_task.provider_task_id = provider_task_id
-    locked_task.provider_subtask_id = provider_subtask_id
-
-    # 晚到结果恢复：若任务因轮询上限被误判 failed（且 subtask 匹配），先记录恢复前的
-    # run 状态，再把任务重置为可写入状态，交由下方幂等写入回填 Answer 并标 success。
-    pre_recovery_run = db.get(MonitorRun, snapshot.run_id)
-    pre_recovery_status = pre_recovery_run.status if pre_recovery_run else None
-    recovered_from_poll_limit = _is_poll_limit_failed_task(
-        locked_task, provider_subtask_id
-    )
-    if recovered_from_poll_limit:
-        _reset_task_for_late_result_recovery(locked_task)
-
-    try:
-        created = _write_platform_answer_to_session(
-            db,
-            snapshot,
-            platform_answer,
-            require_running=False,
-        )
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        existing = answer_repo.get_by_task_id(db, task.id)
-        if existing is None:
-            raise
-        locked_task = db.get(QueryTask, task.id)
-        if locked_task is not None:
-            _mark_task_success_if_needed(
-                db,
-                locked_task,
-                platform_answer=platform_answer,
-                snapshot=snapshot,
-            )
-            db.commit()
-        created = False
-
-    _refresh_provider_batch_after_task(db, locked_task)
-    _after_task_terminal(db, snapshot.run_id)
-    # 仅当恢复前 run 早已终态（首次过渡不会再触发分析）时，才 force 重算刷新洞察；
-    # run 仍在采集中时由上方 _after_task_terminal 的自然终态过渡负责入队分析。
-    if recovered_from_poll_limit:
-        from app.geo_monitoring.services.runs import (
-            RUN_TERMINAL_STATUSES,
-            retrigger_run_analysis_after_recovery,
-        )
-
-        if pre_recovery_status in RUN_TERMINAL_STATUSES:
-            retrigger_run_analysis_after_recovery(db, snapshot.run_id)
-    outcome = "processed" if created else "duplicate"
-    logger.info(
-        "molizhishu callback %s task_id=%s subtask_id=%s query_task_id=%s",
-        outcome,
-        provider_task_id,
-        provider_subtask_id,
-        locked_task.id,
-    )
-    return MolizhishuCallbackResult(outcome=outcome, task_id=locked_task.id)
-
 
 def handle_molizhishu_callback(
     db: Session,
@@ -3998,11 +1960,6 @@ def handle_molizhishu_callback(
     return _handle_molizhishu_single_subtask_callback(db, payload)
 
 
-# 将 QueryTask 标记为 cancelled
-def _mark_task_cancelled(db: Session, task: QueryTask, now: datetime) -> None:
-    task.status = "cancelled"
-    task.completed_at = now
-    task.finished_at = now
 
 
 async def _stop_single_molizhishu_provider_task(
@@ -4102,11 +2059,15 @@ def collect_molizhishu_provider_stop_targets(
         return {}
 
     rows = db.execute(
-        select(QueryTask.provider_task_id, QueryTask.provider_subtask_id).where(
-            QueryTask.run_id == run_id,
-            QueryTask.status.in_(CLAIMABLE_TASK_STATUSES),
-            QueryTask.provider_task_id.isnot(None),
-            QueryTask.is_deleted.is_(False),
+        select(
+            CollectionAttempt.provider_task_id,
+            CollectionAttempt.provider_subtask_id,
+        )
+        .join(Observation, Observation.id == CollectionAttempt.observation_id)
+        .where(
+            Observation.run_id == run_id,
+            Observation.status.in_(("pending", "running")),
+            CollectionAttempt.provider_task_id.isnot(None),
         )
     ).all()
 
@@ -4125,7 +2086,8 @@ def collect_molizhishu_run_stop_targets(
     """收集停止监测需要 provider stop 的唯一 taskId。
 
     优先覆盖 ``ProviderBatch.provider_task_id``（生产批量提交的主任务），同时兼容
-    ``QueryTask.provider_task_id``；按 taskId 去重，同一 taskId 后续只 stop 一次
+    ``CollectionAttempt.provider_task_id``（新 schema Observation 路径）；
+    按 taskId 去重，同一 taskId 后续只 stop 一次
     （由 ``_stop_molizhishu_provider_tasks_async`` 的 dict 天然保证）。
     仅读 DB，不在事务内做外部 HTTP。
     """
@@ -4151,20 +2113,7 @@ def collect_molizhishu_run_stop_targets(
         if isinstance(task_id, str) and task_id.strip():
             task_subtasks.setdefault(task_id.strip(), [])
 
-    # 2) QueryTask.provider_task_id（非终态任务，与 cancel 同口径）
-    task_rows = db.execute(
-        select(QueryTask.provider_task_id, QueryTask.provider_subtask_id).where(
-            QueryTask.run_id == run_id,
-            QueryTask.status.in_(CLAIMABLE_TASK_STATUSES),
-            QueryTask.provider_task_id.isnot(None),
-            QueryTask.is_deleted.is_(False),
-        )
-    ).all()
-    for task_id, subtask_id in task_rows:
-        if isinstance(task_id, str) and task_id.strip():
-            task_subtasks.setdefault(task_id.strip(), []).append(subtask_id)
-
-    # 3) CollectionAttempt.provider_task_id（新 schema Observation 路径）
+    # 2) CollectionAttempt.provider_task_id（新 schema Observation 路径）
     attempt_rows = db.execute(
         select(
             CollectionAttempt.provider_task_id,
@@ -4239,49 +2188,6 @@ def schedule_molizhishu_provider_stop(
     return True
 
 
-def stop_molizhishu_provider_tasks_for_run(db: Session, run_id: int) -> int:
-    """同步收集并 stop（保留给脚本或测试；取消 API 应使用 schedule）。"""
-    task_subtasks = collect_molizhishu_provider_stop_targets(db, run_id)
-    return stop_molizhishu_provider_tasks(run_id, task_subtasks)
-
-
-# 加载项目活跃品牌及按品牌分组的启用别名
-def _load_project_brands(
-    db: Session,
-    project_id: int,
-) -> tuple[list[Brand], dict[int, list[BrandAlias]]]:
-    brands = list(
-        db.execute(
-            select(Brand).where(
-                Brand.project_id == project_id,
-                Brand.status == "active",
-                Brand.is_deleted.is_(False),
-            )
-        )
-        .scalars()
-        .all()
-    )
-    if not brands:
-        return [], {}
-
-    brand_ids = [brand.id for brand in brands]
-    aliases = list(
-        db.execute(
-            select(BrandAlias).where(
-                BrandAlias.brand_id.in_(brand_ids),
-                BrandAlias.enabled.is_(True),
-                BrandAlias.is_deleted.is_(False),
-            )
-        )
-        .scalars()
-        .all()
-    )
-    aliases_by_brand: dict[int, list[BrandAlias]] = {
-        brand_id: [] for brand_id in brand_ids
-    }
-    for alias in aliases:
-        aliases_by_brand.setdefault(alias.brand_id, []).append(alias)
-    return brands, aliases_by_brand
 
 
 # 解析平台实际使用的模型名（平台配置或环境变量）

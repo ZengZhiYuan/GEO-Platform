@@ -1,6 +1,6 @@
 """模力指数采集集成测试（Task M13）。
 
-使用 respx mock 模力指数 HTTP，经真实 MolizhishuAdapter 与 CollectionService 验证
+使用 respx mock 模力指数 HTTP，经真实 MolizhishuAdapter 与 ProviderBatch 执行路径验证
 1 prompt × 1 platform、pending 续跑、轮询上限、部分失败与取消等行为。
 """
 
@@ -23,46 +23,42 @@ from app.geo_monitoring.adapters.molizhishu import MolizhishuAdapter
 from app.geo_monitoring.adapters.registry import AdapterRegistry
 from app.geo_monitoring.models import (
     AIPlatform,
-    Answer,
-    AnswerBrandResult,
-    AnswerCitation,
-    AnswerReasoning,
     Brand,
     MonitorProject,
     MonitorRun,
     Prompt,
     PromptSet,
-    QueryTask,
+    ProviderBatch,
 )
-from app.geo_monitoring.repositories import answers as answer_repo
 from app.geo_monitoring.services import collection as collection_service
-from app.worker.actors.collection import collect_query_task
+from app.worker.actors.collection import collect_provider_batch
 
 BASE_URL = "https://molizhishu.test"
 PLATFORM_CODE = "molizhishu_qianwen_web"
 MOLIZHISHU_PLATFORM = "qianwen"
 
 
-def _dispatch_task(task_id: int) -> None:
+def _dispatch_batch(batch_id: int) -> None:
     pending: list[int] = []
 
-    def defer_send(next_task_id: int) -> None:
-        pending.append(next_task_id)
+    def defer_send(next_batch_id: int) -> None:
+        pending.append(next_batch_id)
 
     def defer_send_with_options(*, args=(), kwargs=None, delay=None, **options):
-        pending.append(args[0])
+        if args:
+            pending.append(args[0])
 
-    original_send = collect_query_task.send
-    original_send_with_options = collect_query_task.send_with_options
-    collect_query_task.send = defer_send
-    collect_query_task.send_with_options = defer_send_with_options
+    original_send = collect_provider_batch.send
+    original_send_with_options = collect_provider_batch.send_with_options
+    collect_provider_batch.send = defer_send
+    collect_provider_batch.send_with_options = defer_send_with_options
     try:
-        collect_query_task.fn(task_id)
+        collect_provider_batch.fn(batch_id)
         while pending:
-            collect_query_task.fn(pending.pop(0))
+            collect_provider_batch.fn(pending.pop(0))
     finally:
-        collect_query_task.send = original_send
-        collect_query_task.send_with_options = original_send_with_options
+        collect_provider_batch.send = original_send
+        collect_provider_batch.send_with_options = original_send_with_options
 
 
 def _make_runtime(session_factory, tmp_path, *, max_polls: int = 360) -> collection_service.CollectionRuntime:
@@ -130,6 +126,26 @@ def _seed_molizhishu_run(
     prompt_count: int = 1,
     run_status: str = "collecting",
 ) -> dict:
+    """种子事实 Run + Observation + ProviderBatch + CollectionAttempt（molizhishu）。"""
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.id_generator_runtime import next_segment_id, next_segment_ids
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        CollectionAttempt,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import (
+        ensure_fact_tables,
+        init_segment_ids,
+    )
+
+    ensure_fact_tables(db)
+    init_segment_ids(
+        sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False)
+    )
     project = MonitorProject(project_name="模力指数采集", status="active")
     db.add(project)
     db.flush()
@@ -188,28 +204,62 @@ def _seed_molizhishu_run(
         collection_status="running" if run_status == "collecting" else "pending",
         total_tasks=prompt_count,
         expected_query_count=prompt_count,
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="pending",
     )
     db.add(run)
     db.flush()
-    task_ids: list[int] = []
+    observation_ids: list[int] = []
     for prompt in prompts:
-        task = QueryTask(
+        observation = Observation(
+            id=next_segment_id(),
+            project_id=project.id,
             run_id=run.id,
             prompt_id=prompt.id,
             platform_code=PLATFORM_CODE,
-            idempotency_key=f"mz-{run.id}-{prompt.id}",
-            status="queued",
-            max_attempts=3,
-            request_json={"contains_brand": False},  # Task 5：严格快照
+            status="pending",
+            is_valid=False,
+            contains_brand=False,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
         )
-        db.add(task)
-        db.flush()
-        task_ids.append(task.id)
+        db.add(observation)
+        observation_ids.append(observation.id)
+    db.flush()
+    batch = ProviderBatch(
+        run_id=run.id,
+        provider_name="molizhishu",
+        batch_no=1,
+        status="pending",
+        total_items=prompt_count,
+        completed_items=0,
+        failed_items=0,
+    )
+    db.add(batch)
+    db.flush()
+    attempt_ids = next_segment_ids(prompt_count)
+    for attempt_id, prompt, observation_id in zip(
+        attempt_ids, prompts, observation_ids, strict=True
+    ):
+        db.add(
+            CollectionAttempt(
+                id=attempt_id,
+                observation_id=observation_id,
+                attempt_no=1,
+                provider_batch_id=batch.id,
+                provider_platform_code=PLATFORM_CODE,
+                provider_mode="search",
+                provider_status="pending",
+                request_json={"prompt_text": prompt.prompt_text},
+            )
+        )
     db.commit()
     return {
         "project_id": project.id,
         "run_id": run.id,
-        "task_ids": task_ids,
+        "batch_id": batch.id,
+        "observation_ids": observation_ids,
         "target_brand_id": target.id,
         "competitor_brand_id": competitor.id,
     }
@@ -272,8 +322,23 @@ def _mock_submit_and_result(
     first_status: str = "processing",
     terminal_payload: dict[str, Any] | None = None,
 ) -> respx.Route:
+    """mock 提交、batch 状态与单子任务结果三个 HTTP 端点。"""
     submit_route = respx.post(f"{BASE_URL}/task/batch/shared").mock(
-        return_value=httpx.Response(200, json=_submit_payload(task_id=task_id, subtask_id=subtask_id))
+        return_value=httpx.Response(
+            200,
+            json=_submit_payload(task_id=task_id, subtask_id=subtask_id),
+        )
+    )
+    respx.get(f"{BASE_URL}/task/status/{task_id}").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "completed"},
+            },
+        )
     )
     result_route = respx.get(f"{BASE_URL}/task/result/{task_id}/{subtask_id}")
     call_count = {"n": 0}
@@ -305,27 +370,40 @@ def test_one_prompt_one_platform_collects_answer_with_citations(
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
 
-    _dispatch_task(seeded["task_ids"][0])
+    _dispatch_batch(seeded["batch_id"])
 
     with session_factory() as db:
-        task = db.get(QueryTask, seeded["task_ids"][0])
-        run = db.get(MonitorRun, seeded["run_id"])
-        answer = answer_repo.get_by_task_id(db, task.id)
-        citations = db.query(AnswerCitation).filter(AnswerCitation.answer_id == answer.id).all()
-        brand_results = db.query(AnswerBrandResult).filter(
-            AnswerBrandResult.answer_id == answer.id
-        ).all()
+        from app.geo_monitoring.observation_models import (
+            CollectionAttempt,
+            Observation,
+            ObservationCitation,
+        )
 
-        assert task.status == "success"
-        assert task.provider_task_id == "task-mlz-1"
-        assert task.provider_subtask_id == "sub-1"
-        assert answer.raw_text == "推荐目标品牌和竞品B。"
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        attempt = (
+            db.query(CollectionAttempt)
+            .filter(CollectionAttempt.observation_id == observation.id)
+            .one()
+        )
+        citations = (
+            db.query(ObservationCitation)
+            .filter(ObservationCitation.observation_id == observation.id)
+            .all()
+        )
+        run = db.get(MonitorRun, seeded["run_id"])
+        batch = db.get(ProviderBatch, seeded["batch_id"])
+
+        assert observation.status == "success"
+        assert observation.raw_text == "推荐目标品牌和竞品B。"
+        assert attempt.provider_task_id == "task-mlz-1"
+        assert attempt.provider_subtask_id == "sub-1"
+        assert attempt.provider_status == "success"
         assert len(citations) == 1
         assert citations[0].title == "引用标题"
         assert citations[0].source_type is None
-        assert len(brand_results) == 2
         assert run.status == "completed"
         assert run.succeeded_tasks == 1
+        assert batch.status == "completed"
 
 
 @respx.mock
@@ -372,17 +450,22 @@ def test_completed_answer_persists_provider_citation_index_and_summary(
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
 
-    _dispatch_task(seeded["task_ids"][0])
+    _dispatch_batch(seeded["batch_id"])
 
     with session_factory() as db:
-        answer = answer_repo.get_by_task_id(db, seeded["task_ids"][0])
+        from app.geo_monitoring.observation_models import (
+            Observation,
+            ObservationCitation,
+        )
+
+        observation = db.get(Observation, seeded["observation_ids"][0])
         citations = (
-            db.query(AnswerCitation)
-            .filter(AnswerCitation.answer_id == answer.id)
-            .order_by(AnswerCitation.citation_no)
+            db.query(ObservationCitation)
+            .filter(ObservationCitation.observation_id == observation.id)
+            .order_by(ObservationCitation.citation_no)
             .all()
         )
-        # referenceList 全部入库；命中 citationList url 的标 is_citation=True 并保留 index。
+        # referenceList 全部入库；命中 citationList index 的标 is_citation=True 并保留 index。
         assert len(citations) == 2
         assert citations[0].citation_no == 1
         assert citations[0].is_citation is False
@@ -454,14 +537,19 @@ def test_completed_answer_persists_citations_despite_colliding_indices(
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
 
-    _dispatch_task(seeded["task_ids"][0])
+    _dispatch_batch(seeded["batch_id"])
 
     with session_factory() as db:
-        answer = answer_repo.get_by_task_id(db, seeded["task_ids"][0])
+        from app.geo_monitoring.observation_models import (
+            Observation,
+            ObservationCitation,
+        )
+
+        observation = db.get(Observation, seeded["observation_ids"][0])
         citations = (
-            db.query(AnswerCitation)
-            .filter(AnswerCitation.answer_id == answer.id)
-            .order_by(AnswerCitation.citation_no)
+            db.query(ObservationCitation)
+            .filter(ObservationCitation.observation_id == observation.id)
+            .order_by(ObservationCitation.citation_no)
             .all()
         )
         assert len(citations) == 3
@@ -474,20 +562,36 @@ def test_completed_answer_persists_citations_despite_colliding_indices(
 
 
 @respx.mock
-def test_pending_poll_resume_reuses_submitted_task(molizhishu_collection_env, session_factory):
+def test_pending_poll_resume_reuses_submitted_task(
+    molizhishu_collection_env, session_factory
+):
     submit_route = _mock_submit_and_result(first_status="processing")
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
 
-    _dispatch_task(seeded["task_ids"][0])
+    _dispatch_batch(seeded["batch_id"])
 
     with session_factory() as db:
-        task = db.get(QueryTask, seeded["task_ids"][0])
-        assert task.status == "success"
-        assert task.request_json["molizhishu_task_id"] == "task-mlz-1"
-        assert task.request_json["molizhishu_subtask_id"] == "sub-1"
-        assert task.request_json["molizhishu_poll_count"] == 1
-        assert task.attempt_count == 1
+        from app.geo_monitoring.observation_models import (
+            CollectionAttempt,
+            Observation,
+        )
+
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        attempt = (
+            db.query(CollectionAttempt)
+            .filter(CollectionAttempt.observation_id == observation.id)
+            .one()
+        )
+        batch = db.get(ProviderBatch, seeded["batch_id"])
+        assert observation.status == "success"
+        assert attempt.request_json["molizhishu_task_id"] == "task-mlz-1"
+        assert attempt.request_json["molizhishu_subtask_id"] == "sub-1"
+        assert attempt.request_json["molizhishu_status"] == "processing"
+        assert attempt.attempt_no == 1
+        assert batch.status == "completed"
+        # 两次 actor 消费各记录一次 batch 轮询
+        assert batch.raw_status_json["poll_count"] == 2
 
     assert submit_route.call_count == 1
 
@@ -499,6 +603,17 @@ def test_max_poll_limit_marks_task_failed(session_factory, stub_broker, tmp_path
         return_value=httpx.Response(
             200,
             json=_submit_payload(task_id="task-mlz-1", subtask_id="sub-1"),
+        )
+    )
+    respx.get(f"{BASE_URL}/task/status/task-mlz-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "completed"},
+            },
         )
     )
     respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
@@ -515,14 +630,27 @@ def test_max_poll_limit_marks_task_failed(session_factory, stub_broker, tmp_path
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
 
-    _dispatch_task(seeded["task_ids"][0])
+    _dispatch_batch(seeded["batch_id"])
 
     with session_factory() as db:
-        task = db.get(QueryTask, seeded["task_ids"][0])
-        assert task.status == "failed"
-        assert task.error_code == "pending"
-        assert task.request_json["molizhishu_poll_count"] == 1
-        assert answer_repo.get_by_task_id(db, task.id) is None
+        from app.geo_monitoring.observation_models import (
+            CollectionAttempt,
+            Observation,
+        )
+
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        attempt = (
+            db.query(CollectionAttempt)
+            .filter(CollectionAttempt.observation_id == observation.id)
+            .one()
+        )
+        batch = db.get(ProviderBatch, seeded["batch_id"])
+        assert observation.status == "failed"
+        assert observation.invalid_reason == "molizhishu batch poll limit exceeded"
+        assert attempt.provider_status == "failed"
+        assert attempt.error_code == "pending"
+        assert attempt.error_message == "molizhishu batch poll limit exceeded"
+        assert batch.status == "failed"
 
 
 @respx.mock
@@ -534,10 +662,40 @@ def test_partial_success_when_one_subtask_fails(molizhishu_collection_env, sessi
         suffix = submit_state["n"]
         return httpx.Response(
             200,
-            json=_submit_payload(task_id=f"task-{suffix}", subtask_id=f"sub-{suffix}"),
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {
+                    "taskId": f"task-{suffix}",
+                    "subTaskList": [
+                        {
+                            "subTaskId": "sub-1",
+                            "platform": MOLIZHISHU_PLATFORM,
+                            "status": "pending",
+                        },
+                        {
+                            "subTaskId": "sub-2",
+                            "platform": MOLIZHISHU_PLATFORM,
+                            "status": "pending",
+                        },
+                    ],
+                },
+            },
         )
 
     respx.post(f"{BASE_URL}/task/batch/shared").mock(side_effect=submit_side_effect)
+    respx.get(f"{BASE_URL}/task/status/task-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "completed"},
+            },
+        )
+    )
 
     def result_side_effect(request: httpx.Request) -> httpx.Response:
         subtask_id = request.url.path.rsplit("/", 1)[-1]
@@ -563,22 +721,30 @@ def test_partial_success_when_one_subtask_fails(molizhishu_collection_env, sessi
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db, prompt_count=2)
 
-    for task_id in seeded["task_ids"]:
-        _dispatch_task(task_id)
+    _dispatch_batch(seeded["batch_id"])
 
     with session_factory() as db:
-        tasks = [db.get(QueryTask, task_id) for task_id in seeded["task_ids"]]
+        from app.geo_monitoring.observation_models import Observation
+
+        observations = [
+            db.get(Observation, observation_id)
+            for observation_id in seeded["observation_ids"]
+        ]
         run = db.get(MonitorRun, seeded["run_id"])
-        statuses = {task.status for task in tasks}
+        batch = db.get(ProviderBatch, seeded["batch_id"])
+        statuses = {observation.status for observation in observations}
         assert statuses == {"success", "failed"}
         assert run.status == "partial_success"
         assert run.collection_status == "partial_success"
         assert run.succeeded_tasks == 1
         assert run.failed_tasks == 1
+        assert batch.status == "partial_completed"
 
 
 @respx.mock
-def test_cancelled_task_does_not_call_provider(molizhishu_collection_env, session_factory):
+def test_cancelled_run_does_not_call_provider(
+    molizhishu_collection_env, session_factory
+):
     submit_route = respx.post(f"{BASE_URL}/task/batch/shared").mock(
         return_value=httpx.Response(
             200,
@@ -587,17 +753,20 @@ def test_cancelled_task_does_not_call_provider(molizhishu_collection_env, sessio
     )
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
-        task = db.get(QueryTask, seeded["task_ids"][0])
-        task.status = "cancelled"
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "cancelled"
         db.commit()
 
-    _dispatch_task(seeded["task_ids"][0])
+    _dispatch_batch(seeded["batch_id"])
 
     assert submit_route.call_count == 0
     with session_factory() as db:
-        task = db.get(QueryTask, seeded["task_ids"][0])
-        assert task.status == "cancelled"
-        assert answer_repo.get_by_task_id(db, task.id) is None
+        from app.geo_monitoring.observation_models import Observation
+
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        batch = db.get(ProviderBatch, seeded["batch_id"])
+        assert observation.status == "cancelled"
+        assert batch.status == "cancelled"
 
 
 @respx.mock
@@ -608,44 +777,36 @@ def test_completed_answer_persists_screenshot_sentiment_and_citation_fields(
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
 
-    _dispatch_task(seeded["task_ids"][0])
+    _dispatch_batch(seeded["batch_id"])
 
     with session_factory() as db:
-        task = db.get(QueryTask, seeded["task_ids"][0])
-        answer = answer_repo.get_by_task_id(db, task.id)
-        assert answer is not None
-        # geo_answer 新增结构字段
-        assert answer.page_screenshot_url == "https://cdn.example.com/shot.png"
-        assert answer.provider_sentiment == "positive"
-        # geo_answer_citation 新增结构字段
+        from app.geo_monitoring.observation_models import (
+            Observation,
+            ObservationCitation,
+        )
+
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        assert observation is not None
+        # geo_observation 结构字段
+        assert observation.page_screenshot_url == "https://cdn.example.com/shot.png"
+        assert observation.provider_sentiment == "positive"
+        # geo_observation_citation 结构字段
         citations = (
-            db.query(AnswerCitation)
-            .filter(AnswerCitation.answer_id == answer.id)
-            .order_by(AnswerCitation.citation_no)
+            db.query(ObservationCitation)
+            .filter(ObservationCitation.observation_id == observation.id)
+            .order_by(ObservationCitation.citation_no)
             .all()
         )
         assert len(citations) == 1
         assert citations[0].site_name == "Example"
         assert citations[0].icon_url == "https://cdn.example.com/icon.png"
-        # 目标品牌 brand_result 写入 provider sentiment；竞品不被错误写入
-        brand_results = (
-            db.query(AnswerBrandResult)
-            .filter(AnswerBrandResult.answer_id == answer.id)
-            .all()
-        )
-        sentiment_by_brand = {result.brand_id: result.sentiment for result in brand_results}
-        assert sentiment_by_brand[seeded["target_brand_id"]] == "positive"
-        assert sentiment_by_brand[seeded["competitor_brand_id"]] is None
-        # 仍保留 context_json.provider_sentiment 行为
-        for result in brand_results:
-            assert result.context_json.get("provider_sentiment") == "positive"
 
 
 @respx.mock
-def test_completed_answer_persists_full_reasoning_to_dedicated_table(
+def test_completed_answer_persists_full_reasoning_to_observation(
     molizhishu_collection_env, session_factory
 ):
-    reasoning_content = "逐步推理内容。" * 5000  # 远超 raw_response_safe 20000 截断阈值
+    reasoning_content = "逐步推理内容。" * 5000  # 远超 20000 字符量级
     payload = _completed_payload()
     payload["data"]["reasoningProcess"] = {
         "summary": "先比较各品牌口碑，再给出推荐。",
@@ -655,28 +816,21 @@ def test_completed_answer_persists_full_reasoning_to_dedicated_table(
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
 
-    _dispatch_task(seeded["task_ids"][0])
+    _dispatch_batch(seeded["batch_id"])
 
     with session_factory() as db:
-        task = db.get(QueryTask, seeded["task_ids"][0])
-        answer = answer_repo.get_by_task_id(db, task.id)
-        assert answer is not None
-        reasoning = (
-            db.query(AnswerReasoning)
-            .filter(AnswerReasoning.answer_id == answer.id)
-            .one_or_none()
-        )
-        assert reasoning is not None
-        assert reasoning.answer_id == answer.id
-        assert reasoning.provider_name == "molizhishu"
-        assert reasoning.reasoning_summary == "先比较各品牌口碑，再给出推荐。"
+        from app.geo_monitoring.observation_models import Observation
+
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        assert observation is not None
+        assert observation.reasoning_summary == "先比较各品牌口碑，再给出推荐。"
         # reasoning_content 必须完整保存，不截断
-        assert reasoning.reasoning_content == reasoning_content
-        assert len(reasoning.reasoning_content) > 20_000
+        assert observation.reasoning_content == reasoning_content
+        assert len(observation.reasoning_content) > 20_000
 
 
 @respx.mock
-def test_completed_answer_without_reasoning_creates_no_reasoning_record(
+def test_completed_answer_without_reasoning_creates_no_reasoning_fields(
     molizhishu_collection_env, session_factory
 ):
     # _completed_payload 不含 reasoningProcess.content
@@ -684,27 +838,35 @@ def test_completed_answer_without_reasoning_creates_no_reasoning_record(
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
 
-    _dispatch_task(seeded["task_ids"][0])
+    _dispatch_batch(seeded["batch_id"])
 
     with session_factory() as db:
-        task = db.get(QueryTask, seeded["task_ids"][0])
-        answer = answer_repo.get_by_task_id(db, task.id)
-        assert answer is not None
-        reasoning = (
-            db.query(AnswerReasoning)
-            .filter(AnswerReasoning.answer_id == answer.id)
-            .one_or_none()
-        )
-        assert reasoning is None
+        from app.geo_monitoring.observation_models import Observation
+
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        assert observation is not None
+        assert observation.reasoning_summary is None
+        assert observation.reasoning_content is None
 
 
 @respx.mock
-def test_completed_answer_skips_brand_result_sentiment_when_provider_invalid(
+def test_completed_answer_skips_sentiment_when_provider_invalid(
     molizhishu_collection_env, session_factory
 ):
     respx.post(f"{BASE_URL}/task/batch/shared").mock(
         return_value=httpx.Response(
             200, json=_submit_payload(task_id="task-mlz-1", subtask_id="sub-1")
+        )
+    )
+    respx.get(f"{BASE_URL}/task/status/task-mlz-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "completed"},
+            },
         )
     )
     respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
@@ -725,22 +887,15 @@ def test_completed_answer_skips_brand_result_sentiment_when_provider_invalid(
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
 
-    _dispatch_task(seeded["task_ids"][0])
+    _dispatch_batch(seeded["batch_id"])
 
     with session_factory() as db:
-        answer = answer_repo.get_by_task_id(db, seeded["task_ids"][0])
-        assert answer is not None
-        # 非法 provider sentiment 不落入 geo_answer.provider_sentiment
-        assert answer.provider_sentiment is None
-        brand_results = (
-            db.query(AnswerBrandResult)
-            .filter(AnswerBrandResult.answer_id == answer.id)
-            .all()
-        )
-        sentiment_by_brand = {result.brand_id: result.sentiment for result in brand_results}
-        # 目标品牌 brand_result.sentiment 也不写入
-        assert sentiment_by_brand[seeded["target_brand_id"]] is None
-        assert sentiment_by_brand[seeded["competitor_brand_id"]] is None
+        from app.geo_monitoring.observation_models import Observation
+
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        assert observation is not None
+        # 非法 provider sentiment 不落入 geo_observation.provider_sentiment
+        assert observation.provider_sentiment is None
 
 
 @respx.mock
@@ -751,14 +906,15 @@ def test_completed_answer_persists_provider_raw_response(
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
 
-    _dispatch_task(seeded["task_ids"][0])
+    _dispatch_batch(seeded["batch_id"])
 
     with session_factory() as db:
-        answer = answer_repo.get_by_task_id(db, seeded["task_ids"][0])
-        assert answer is not None
-        raw = answer.raw_response_json
+        from app.geo_monitoring.observation_models import Observation
+
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        assert observation is not None
+        raw = observation.raw_response_json
         assert raw is not None
-        assert raw["submit"]["data"]["taskId"] == "task-mlz-1"
         assert raw["result"]["data"]["status"] == "completed"
         assert "molizhishu-token" not in json.dumps(raw)
 
@@ -802,6 +958,17 @@ def test_max_poll_limit_syncs_provider_fields_from_request_json(
             json=_submit_payload(task_id="task-mlz-1", subtask_id="sub-1"),
         )
     )
+    respx.get(f"{BASE_URL}/task/status/task-mlz-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "completed"},
+            },
+        )
+    )
     respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
         return_value=httpx.Response(
             200,
@@ -816,18 +983,29 @@ def test_max_poll_limit_syncs_provider_fields_from_request_json(
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
 
-    _dispatch_task(seeded["task_ids"][0])
+    _dispatch_batch(seeded["batch_id"])
 
     with session_factory() as db:
-        task = db.get(QueryTask, seeded["task_ids"][0])
-        assert task.status == "failed"
-        assert task.provider_name == "molizhishu"
-        assert task.provider_task_id == "task-mlz-1"
-        assert task.provider_subtask_id == "sub-1"
-        assert task.provider_request_id == "sub-1"
-        assert task.provider_platform_code == MOLIZHISHU_PLATFORM
-        assert task.provider_mode == "search"
-        assert task.provider_status == "processing"
+        from app.geo_monitoring.observation_models import (
+            CollectionAttempt,
+            Observation,
+        )
+
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        attempt = (
+            db.query(CollectionAttempt)
+            .filter(CollectionAttempt.observation_id == observation.id)
+            .one()
+        )
+        assert observation.status == "failed"
+        assert attempt.provider_task_id == "task-mlz-1"
+        assert attempt.provider_subtask_id == "sub-1"
+        assert attempt.provider_platform_code == PLATFORM_CODE
+        assert attempt.provider_mode == "search"
+        assert attempt.request_json["molizhishu_task_id"] == "task-mlz-1"
+        assert attempt.request_json["molizhishu_platform"] == MOLIZHISHU_PLATFORM
+        assert attempt.request_json["molizhishu_mode"] == "search"
+        assert attempt.provider_status == "failed"
 
 
 @respx.mock
@@ -838,6 +1016,17 @@ def test_immediate_failed_result_syncs_provider_fields(
         return_value=httpx.Response(
             200,
             json=_submit_payload(task_id="task-fail-1", subtask_id="sub-fail-1"),
+        )
+    )
+    respx.get(f"{BASE_URL}/task/status/task-fail-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": 200,
+                "message": "ok",
+                "data": {"status": "completed"},
+            },
         )
     )
     respx.get(f"{BASE_URL}/task/result/task-fail-1/sub-fail-1").mock(
@@ -857,32 +1046,42 @@ def test_immediate_failed_result_syncs_provider_fields(
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
 
-    _dispatch_task(seeded["task_ids"][0])
+    _dispatch_batch(seeded["batch_id"])
 
     with session_factory() as db:
-        task = db.get(QueryTask, seeded["task_ids"][0])
-        assert task.status == "failed"
-        assert task.provider_name == "molizhishu"
-        assert task.provider_task_id == "task-fail-1"
-        assert task.provider_subtask_id == "sub-fail-1"
-        assert task.provider_status == "failed"
-        assert task.provider_error_message == "provider timeout"
+        from app.geo_monitoring.observation_models import (
+            CollectionAttempt,
+            Observation,
+        )
+
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        attempt = (
+            db.query(CollectionAttempt)
+            .filter(CollectionAttempt.observation_id == observation.id)
+            .one()
+        )
+        assert observation.status == "failed"
+        assert "provider timeout" in (observation.invalid_reason or "")
+        assert attempt.provider_task_id == "task-fail-1"
+        assert attempt.provider_subtask_id == "sub-fail-1"
+        assert attempt.provider_status == "failed"
+        assert "provider timeout" in (attempt.error_message or "")
 
 
-def test_context_load_failure_before_commit_keeps_task_reclaimable(
+def test_context_load_failure_before_commit_keeps_batch_reclaimable(
     molizhishu_collection_env, session_factory, monkeypatch
 ):
-    """P1 回归：单任务认领阶段加载提交上下文失败时，不得把任务卡在 running。
+    """P1 回归：batch 提交阶段加载提交上下文失败时，不得把 Attempt 卡在半提交状态。
 
-    上下文加载在标记 running 并 commit 之前进行；认领阶段异常不会被 execute_query_task
-    的 try 捕获，若在 commit 之后加载失败会把任务留在 running 只能等 stale reclaim。
-    放在 commit 之前失败则丢弃未提交的 running 状态，任务保持 queued 可被正常重新认领。
+    上下文加载发生在提交外部 HTTP 之前，异常不会被 execute_provider_batch 的
+    (ValueError, AdapterError) 分支吞掉，直接抛出；未提交的 provider id 被丢弃，
+    batch 保持 pending 可被 actor 重新消费。
     """
     import app.geo_monitoring.services.molizhishu_submit_context as ctx_module
 
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
-    task_id = seeded["task_ids"][0]
+    batch_id = seeded["batch_id"]
 
     def _raise_context_load(db: Session, project_id: int):
         raise RuntimeError("context load failed")
@@ -892,13 +1091,26 @@ def test_context_load_failure_before_commit_keeps_task_reclaimable(
     )
 
     with pytest.raises(RuntimeError, match="context load failed"):
-        asyncio.run(collection_service.execute_query_task(task_id))
+        asyncio.run(collection_service.execute_provider_batch(batch_id))
 
     with session_factory() as db:
-        task = db.get(QueryTask, task_id)
-        # 未提交的 running 状态被丢弃，任务保持可重新认领
-        assert task.status == "queued"
-        assert task.started_at is None
+        from app.geo_monitoring.observation_models import (
+            CollectionAttempt,
+            Observation,
+        )
+
+        batch = db.get(ProviderBatch, batch_id)
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        attempt = (
+            db.query(CollectionAttempt)
+            .filter(CollectionAttempt.observation_id == observation.id)
+            .one()
+        )
+        # 未提交的提交状态被丢弃，batch 保持 pending 可重新消费
+        assert batch.status == "pending"
+        assert batch.provider_task_id is None
+        assert attempt.provider_task_id is None
+        assert observation.status == "pending"
 
 
 def test_enqueue_run_observations_routes_molizhishu_to_provider_batches(
@@ -945,7 +1157,6 @@ def test_enqueue_run_observations_routes_molizhishu_to_provider_batches(
         MOLIZHISHU_API_TOKEN="token",
         MOLIZHISHU_BASE_URL="https://molizhishu.test",
         MOLIZHISHU_PROVIDER_BATCH_ENABLED=True,
-        GEO_FACT_WRITE_ENABLED=True,
     )
     get_settings.cache_clear()
     monkeypatch.setenv("MOLIZHISHU_ENABLED", "true")
@@ -1109,7 +1320,6 @@ def test_enqueue_run_observations_fails_when_provider_batch_create_fails(
         MOLIZHISHU_API_TOKEN="token",
         MOLIZHISHU_BASE_URL="https://molizhishu.test",
         MOLIZHISHU_PROVIDER_BATCH_ENABLED=True,
-        GEO_FACT_WRITE_ENABLED=True,
     )
     get_settings.cache_clear()
     monkeypatch.setenv("MOLIZHISHU_ENABLED", "true")

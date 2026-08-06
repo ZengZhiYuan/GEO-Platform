@@ -6,7 +6,6 @@ from __future__ import annotations
 
 
 
-from decimal import Decimal
 
 
 
@@ -28,11 +27,7 @@ from app.geo_monitoring.services.analysis import (
 
     AgentExecution,
 
-    PlatformAnalysis,
-
     build_agent_llm_config,
-
-    create_agent_llm_client,
 
 )
 
@@ -48,112 +43,7 @@ router = APIRouter()
 
 
 
-def _summary_rate(row: PlatformAnalysis, metric_code: str) -> str:
 
-    metrics = ((row.summary_json or {}).get("metrics") or {})
-
-    metric = metrics.get(metric_code) or {}
-
-    value = metric.get("rate")
-
-    if value is None:
-
-        return "0.0000"
-
-    return str(Decimal(str(value)).quantize(Decimal("0.0001")))
-
-
-
-
-
-def _summary_count(row: PlatformAnalysis, metric_code: str) -> int:
-
-    metrics = ((row.summary_json or {}).get("metrics") or {})
-
-    metric = metrics.get(metric_code) or {}
-
-    return int(metric.get("numerator") or 0)
-
-
-
-
-def _summary_metric_int(row: PlatformAnalysis, key: str) -> int:
-    # Task 5：从 summary_json["metrics"] 读取裸整数计数（valid/brand_metric/excluded_brand）
-    metrics = (row.summary_json or {}).get("metrics") or {}
-    return int(metrics.get(key) or 0)
-
-
-
-
-
-# 将平台分析 ORM 行序列化为 API 响应字段
-
-def _platform_analysis_payload(row: PlatformAnalysis) -> dict:
-
-    return {
-
-        "platform_code": row.platform_code,
-
-        "status": row.status,
-
-        "valid_answer_count": row.valid_answer_count,
-
-        # Task 5：暴露品牌指标样本池计数，供前端展示样本池分布
-        "brand_metric_answer_count": _summary_metric_int(row, "brand_metric_answer_count"),
-
-        "excluded_brand_answer_count": _summary_metric_int(row, "excluded_brand_answer_count"),
-
-        "data_completeness_rate": str(row.data_completeness_rate),
-
-        "brand_mention_count": row.brand_mention_count,
-
-        "brand_mention_rate": str(row.brand_mention_rate),
-
-        "brand_first_count": row.brand_first_count,
-
-        "brand_first_rate": str(row.brand_first_rate),
-
-        "brand_first_among_mentions_rate": str(row.brand_first_among_mentions_rate),
-
-
-
-        "brand_top1_mention_count": _summary_count(row, "brand_top1_mention_rate")
-
-        or row.brand_first_count,
-
-
-
-        "brand_top1_mention_rate": _summary_rate(row, "brand_top1_mention_rate")
-
-        if row.summary_json
-
-        else str(row.brand_first_rate),
-
-
-
-        "brand_top3_mention_count": _summary_count(row, "brand_top3_mention_rate"),
-
-
-
-        "brand_top3_mention_rate": _summary_rate(row, "brand_top3_mention_rate"),
-
-        "top_competitors": row.top_competitors,
-
-        "top_sources": row.top_sources,
-
-        "prompt_competitiveness_summary": row.prompt_competitiveness_summary,
-
-        "improvement_json": row.improvement_json,
-
-        "summary_json": row.summary_json,
-
-    }
-
-
-
-
-
-# 将 Agent 执行审计 ORM 行序列化为 API 响应字段
 
 def _agent_execution_payload(row: AgentExecution) -> dict:
 
