@@ -604,6 +604,7 @@ def _build_global_rank_from_scope(
     page_size: int = 20,
     request_start_at: datetime | None = None,
     request_end_at: datetime | None = None,
+    followed_only: bool = False,
 ) -> dict[str, Any]:
     """全品牌综合排名页唯一 DB builder。"""
     if isinstance(scope, ObservationScope):
@@ -623,6 +624,7 @@ def _build_global_rank_from_scope(
             end_at=request_end_at,
             page=page,
             page_size=page_size,
+            followed_only=followed_only,
         )
 
     from app.geo_monitoring.services.analysis_scope import scope_payload
@@ -644,6 +646,7 @@ def _build_global_rank_from_scope(
         end_at=request_end_at if use_answer_time_filter else None,
         page=page,
         page_size=page_size,
+        followed_only=followed_only,
     )
     data["data_scope"] = scope_payload(scope)
     return data
@@ -1240,8 +1243,13 @@ def get_global_rank_competitiveness(
     end_at: datetime | None = None,
     page: int = 1,
     page_size: int = 20,
+    followed_only: bool = False,
 ) -> dict[str, Any]:
-    """All-mentioned brand ranking page from ObservationBrand + ranking engine."""
+    """All-mentioned brand ranking page from ObservationBrand + ranking engine.
+
+    followed_only=True 时仅保留目标品牌与当前 active 竞品行；名次保持全池名次，
+    过滤后可能出现跳号（如 1、3、5），不重排。
+    """
     require_active_project(db, project_id)
     _validate_time_range(start_at, end_at)
     platform_codes = _normalize_platform_codes(platform_codes)
@@ -1314,6 +1322,12 @@ def get_global_rank_competitiveness(
             else identity_ids.get(row.brand_key),
         }
         items.append(item)
+    if followed_only:
+        items = [
+            item
+            for item in items
+            if item["is_target"] or item["is_followed_competitor"]
+        ]
 
     start_index = (page - 1) * page_size
     organic = next(
