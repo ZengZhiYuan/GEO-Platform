@@ -69,6 +69,7 @@ class BrandMaterial(BaseModel):
     )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     parsed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    vector_raw_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 # 目标品牌知识项：固定知识模板的叶子节点，保存当前生效版本指针。
@@ -214,6 +215,7 @@ class CompetitorKb(BaseModel):
     url: Mapped[str | None] = mapped_column(Text, nullable=True)
     vector_content: Mapped[str] = mapped_column(Text, nullable=False)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    vector_raw_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 # 图片分组：项目维度维护，供目标品牌图片库筛选与上传时选择。

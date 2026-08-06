@@ -15,6 +15,10 @@ from app.geo_generate.models import BrandMaterial
 from app.geo_generate.repositories import materials as material_repo
 from app.geo_generate.schemas.materials import MaterialCreate
 from app.geo_generate.services import knowledge as knowledge_service
+from app.geo_generate.services.knowledge_base import (
+    KnowledgeBaseClient,
+    KnowledgeBaseError,
+)
 from app.geo_generate.services.oss_confirmation import (
     commit_after_oss_confirm,
     commit_after_oss_delete,
@@ -27,6 +31,10 @@ from app.geo_generate.services.parsers import (
 )
 from app.geo_generate.services.scope import require_target_brand
 from app.geo_generate.services.task_inputs import material_input_hash, sha256_text
+from app.geo_generate.services.vectorize import (
+    clear_material_vector,
+    execute_material_vectorize,
+)
 from app.geo_monitoring.services.tenant_access import stamp_tenant_fields, stamp_updated_by
 
 def _require_scoped_material(
@@ -143,8 +151,12 @@ def parse_material(
     file_name: str | None = None,
     parse_content: Callable[..., str] | None = None,
     allow_stale_reclaim: bool = True,
+    kb_client: KnowledgeBaseClient | None = None,
 ) -> BrandMaterial:
-    """同步解析：认领 parsing 后事务外解析，再短事务落 ready/parse_failed。"""
+    """同步解析：认领 parsing 后事务外解析，再短事务落 ready/parse_failed。
+
+    ready 成功后同一请求内同步执行 material_vectorize（需注入 kb_client）。
+    """
     parse_fn = parse_content or default_parse_material_content
 
     _, material = _require_scoped_material(
@@ -214,11 +226,31 @@ def parse_material(
     db.add(material)
     db.commit()
     db.refresh(material)
+
+    # 解析失败不向量化；向量失败不回退 parse_failed（执行器内落任务 failed）
+    if material.status == "ready" and kb_client is not None:
+        try:
+            execute_material_vectorize(
+                db,
+                project_id=project_id,
+                material_id=material.id,
+                kb_client=kb_client,
+            )
+        except BusinessException as exc:
+            # SPEC §3.5：未超时 vectorizing 冲突 → 跳过，仍返回 ready
+            if exc.code != 40943:
+                raise
+        db.refresh(material)
     return material
 
 
 def _finalize_deleted_material(
-    db: Session, *, project_id: int, material_id: int, task_id: int, task_status: str
+    db: Session,
+    *,
+    project_id: int,
+    material_id: int,
+    task_id: int | None,
+    task_status: str,
 ) -> dict:
     _brand, material = _require_scoped_material(
         db, project_id=project_id, material_id=material_id, for_update=True
@@ -257,6 +289,7 @@ def accept_material_deletion(
     material_id: int,
     oss_deleter,
     llm: Any,
+    kb_client: KnowledgeBaseClient,
 ) -> dict:
     brand = require_target_brand(db, project_id)
     material = material_repo.get_by_id_including_deleted(
@@ -296,6 +329,21 @@ def accept_material_deletion(
             message="素材当前状态不可删除",
             code=40941,
             status_code=409,
+        )
+
+    # deleting 已提交后再清向量（clear 内会再 commit 后 HTTP）；失败不进 kb_rebuild
+    material = material_repo.get_by_id_including_deleted(db, material_id)
+    if material is None:
+        raise BusinessException(message="素材不存在", code=40400)
+    try:
+        clear_material_vector(db, material=material, kb_client=kb_client)
+    except KnowledgeBaseError:
+        return _finalize_deleted_material(
+            db,
+            project_id=project_id,
+            material_id=material_id,
+            task_id=None,
+            task_status="failed",
         )
 
     remaining = material_repo.list_ready_materials_excluding(

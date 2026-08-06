@@ -1,5 +1,38 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-06 向量服务接入
+
+### 变更摘要
+
+已落地 GEO 知识库 HTTP 客户端与同步向量化执行器（详见 [`2026-08-06-向量服务接入/SPEC.md`](2026-08-06-向量服务接入/SPEC.md)）：
+
+- **`KnowledgeBaseClient`**：`ingest`（upload→slice）/ `delete` / `search` / `health`；`HttpKnowledgeBaseClient` + `FakeKnowledgeBaseClient`；业务层禁止直接拼 raw-data URL。
+- **配置**：`GEO_GENERATE_KB_BASE_URL` / `GEO_GENERATE_KB_TENANT_ID` / `GEO_GENERATE_KB_API_KEY` / `GEO_GENERATE_KB_TIMEOUT_SECONDS` / `GEO_GENERATE_VECTORIZE_STALE_SECONDS`；`APP_ENV=prod` 缺 KB 配置 fail-fast。
+- **数据**：`geo_brand_material.vector_raw_id`、`geo_competitor_kb.vector_raw_id`（Alembic `geo_generate_0002`）；页面 API 默认不返回。
+- **素材**：`POST .../parse` 成功后同请求内同步执行 `material_vectorize`（`trigger_type=material_parsed`）；成功写入 `vector_raw_id`；向量失败不回退 `parse_failed`。
+- **竞品**：create / update / delete 后同请求内同步执行 `competitor_vectorize` 到终态；替换先删后写。
+- **素材删除**：OSS 删除后、**先**向量 `delete`（有 `vector_raw_id` 时），再 `kb_rebuild`；向量失败 → `deletion_failed`，不假成功；无 ID 跳过远端 delete。
+- **`search`**：客户端契约与 HTTP 映射已落地并有单测；**生成文章工作台等产品检索调用仍不在本期**。
+
+### 影响范围
+
+- 代码：`services/knowledge_base.py`、`services/vectorize.py`、`services/materials.py`、`services/competitors.py`、`services/knowledge.py`、`api/deps.py`、`core/config.py`；迁移 `geo_generate_0002`
+- 测试：`test_knowledge_base_client.py`、`test_vectorize.py`、`test_material_api.py`、`test_competitor_api.py`、`test_config.py`
+- 文档：本主题 SPEC/PLAN；主 SPEC §2.2 / §18；删除联动 SPEC；`API接口文档.md`；库设 §8；本文件「素材删除联动」条目
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_knowledge_base_client.py \
+  backend/tests/geo_generate/test_vectorize.py \
+  backend/tests/geo_generate/test_material_api.py \
+  backend/tests/geo_generate/test_competitor_api.py \
+  --timeout=60
+```
+
+- 局部目录检查（`2026-08-06-向量服务接入/` 含 SPEC/PLAN、内部引用有效）；`git diff --check`
+
 ## 2026-08-06 生成域 OSS 确认统一 confirm-batch
 
 ### 变更摘要
@@ -43,17 +76,19 @@
 - `DELETE .../brand-kb/materials/{id}` 在 OSS 删除受理后，同请求内同步执行 `trigger_type=material_deleted` → `task_type=kb_rebuild`（复用 AI 归纳全量覆盖路径）。
 - 成功：任务 `success`，素材 `deleted`（含软删除）；失败：任务 `failed`，素材 `deletion_failed`（可再次 DELETE 重试，不重复调 OSS）。
 - 删除品牌下最后一份 ready 素材时跳过 LLM，全量清空知识项为 `empty`。
-- 向量按 `material_id` 清理仍暂缓（不做假成功）；不引入异步 worker。
+- 向量清理已随 [`2026-08-06-向量服务接入`](2026-08-06-向量服务接入/SPEC.md) 落地：有 `vector_raw_id` 时先远端 `delete`，失败 → `deletion_failed` 且不进入 `kb_rebuild`；无 ID 跳过远端 delete。
+- 不引入异步 worker。
+- **补丁：** `success` 短路须 `trigger_id` 与当前素材一致，避免跨世代同 `input_hash`（含 empty-hash）误跳过重构/清空；`find_task_by_input_hash` 按 `id DESC` 取最新。
 
 ### 影响范围
 
-- 代码：`services/knowledge.py`、`services/materials.py`、`api/materials.py`
+- 代码：`services/knowledge.py`、`services/materials.py`、`api/materials.py`、`repositories/kb_tasks.py`
 - 测试：`test_material_api.py`（及 AI 归纳回归）
 - 文档：`2026-08-06-素材删除联动kb_rebuild/` SPEC/PLAN；主 SPEC §7.5；API 接口文档 §1.6/§4.5/§C.3；本文件
 
 ### 验证方式
 
-- pytest：`backend/tests/geo_generate/test_material_api.py`、`test_ai_summary_api.py`
+- pytest：`backend/tests/geo_generate/test_material_api.py`、`test_ai_summary_api.py`（含跨世代 empty-hash）
 - 局部目录检查；`git diff --check`
 
 ## 2026-08-06 竞品别名智能生成

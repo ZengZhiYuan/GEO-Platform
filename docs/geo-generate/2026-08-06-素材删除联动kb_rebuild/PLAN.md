@@ -2,9 +2,9 @@
 
 > **For agentic workers:** 按任务顺序执行；行为变更用 Red-Green TDD；文档与代码同主题交付。
 
-**Goal:** `DELETE` 素材同步完成 `material_deleted` → `kb_rebuild`，成功素材 `deleted`，失败 `deletion_failed`。
+**Goal:** `DELETE` 素材同步完成向量清理（若有 `vector_raw_id`，见向量 SPEC §3.7）→ `material_deleted` → `kb_rebuild`，成功素材 `deleted`，失败 `deletion_failed`。
 
-**Architecture:** 抽取 `knowledge.py` 中 LLM/全量覆盖核心；删除受理后认领并调用；向量清理不做。
+**Architecture:** 抽取 `knowledge.py` 中 LLM/全量覆盖核心；删除受理后先向量清理再认领 kb_rebuild 并调用；向量协议见 [`../2026-08-06-向量服务接入/SPEC.md`](../2026-08-06-向量服务接入/SPEC.md) §3.7。
 
 **Tech Stack:** FastAPI、SQLAlchemy、pytest、生成域 Fake LLM。
 

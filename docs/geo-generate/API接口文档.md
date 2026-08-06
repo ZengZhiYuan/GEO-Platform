@@ -5,7 +5,7 @@
 > 接口规模：`/api/geo-generate` 共 **29** 个接口（含素材同步解析 multipart、品牌形象、同步关注竞品、竞品别名智能生成）
 > 在线 OpenAPI：`http://127.0.0.1:8000/docs`（Tag：`GEO 生成与分析`）  
 > Apifox 导入：`docs/geo-generate/apifox/geo-generate.openapi.json`（说明见同目录 `README.md`；可用 `export_openapi.py` 重导）  
-> 规格与计划：`docs/geo-generate/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；素材上传与解析解耦见 `docs/geo-generate/2026-08-06-素材上传与解析解耦/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；同步关注竞品见 `docs/geo-generate/2026-08-05-同步关注竞品/SPEC.md`；竞品别名智能生成见 `docs/geo-generate/2026-08-06-竞品别名智能生成/SPEC.md`
+> 规格与计划：`docs/geo-generate/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；向量服务见 `docs/geo-generate/2026-08-06-向量服务接入/SPEC.md`；素材上传与解析解耦见 `docs/geo-generate/2026-08-06-素材上传与解析解耦/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；同步关注竞品见 `docs/geo-generate/2026-08-05-同步关注竞品/SPEC.md`；竞品别名智能生成见 `docs/geo-generate/2026-08-06-竞品别名智能生成/SPEC.md`
 > 功能变更：`docs/geo-generate/FEATURE_CHANGES.md`  
 > 监测侧接口总文档：`docs/API接口文档.md`（本文件不覆盖监测域）
 
@@ -27,6 +27,7 @@
 - [附录 A：错误码](#附录-a错误码)
 - [附录 B：状态与任务枚举](#附录-b状态与任务枚举)
 - [附录 C：OSS 与异步边界](#附录-coss-与异步边界)
+- [附录 D：向量服务配置](#附录-d向量服务配置)
 
 ---
 
@@ -153,10 +154,10 @@
 
 | 领域 | 当前实现 |
 | --- | --- |
-| 素材解析 | `POST .../parse` **同步**执行到 `ready` / `parse_failed`（不建任务）；请求体 `multipart/form-data` 字段 `file`；失败重试与首次解析同一接口；`pdf` / `doc` 解析器未实现 |
+| 素材解析 | `POST .../parse` **同步**执行到 `ready` / `parse_failed`（不建任务）；成功后同请求内同步执行 `material_vectorize` 到终态；请求体 `multipart/form-data` 字段 `file`；`pdf` / `doc` 解析器未实现 |
 | AI 归纳 | `POST .../ai-summaries` **同步**执行到任务终态 `success` / `failed`，全量覆盖写 `origin_type=ai` 知识版本 |
-| 异步执行器 | 素材向量化、竞品向量化等仍未接入；相关 API 仅创建真实业务记录与 `pending` 任务 |
-| 素材删除联动 | `DELETE .../materials/{id}` **同步**执行 `material_deleted` → `kb_rebuild` 到任务终态；成功素材 `deleted`，失败 `deletion_failed`；向量清理仍暂缓 |
+| 向量化 | 素材 `material_vectorize`、竞品 `competitor_vectorize` **同步**执行到终态；落库 `vector_raw_id`；`KnowledgeBaseClient.search` 契约已落地，产品检索调用仍不在本期 |
+| 素材删除联动 | `DELETE .../materials/{id}`：OSS 删除 → **先**向量清理（有 `vector_raw_id`）→ 再同步 `kb_rebuild`；成功素材 `deleted`，向量或知识失败 `deletion_failed` |
 | OSS 上传 | 前端直传 OSS；生成域统一 `confirm-batch`（素材 / Logo 单条 bindings；图片整批原子）；报告侧 `/confirm` 不变 |
 | OSS 删除客户端 | 已实现 `delete-batch`（≤50）；服务层「先 OSS 删除受理后提交、失败回滚」 |
 | 品牌知识正文 | 人工版本与 AI 重构产出正文不写入向量知识库 |
@@ -518,7 +519,7 @@ curl -G "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials" 
 
 **出参 `data`：** [MaterialDetail](#22-materialdetail素材详情)
 
-创建后素材为 `pending`，**不自动解析**。调用方需再调 [4.4 同步解析](#44-同步解析素材) 推进到 `ready` / `parse_failed`。本接口不创建 AI 归纳任务；解析成功后的 `material_parsed` 向量化任务仍未接入。
+创建后素材为 `pending`，**不自动解析**。调用方需再调 [4.4 同步解析](#44-同步解析素材) 推进到 `ready` / `parse_failed`。本接口不创建 AI 归纳任务；解析成功后在 `/parse` 请求内同步执行 `material_parsed` → `material_vectorize`。
 
 **调用示例：**
 
@@ -588,7 +589,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials/101"
 - 按 `material_type` 选择解析器；当前实现 `txt` / `markdown` / `docx`；`pdf` / `doc` 未实现 → `parse_failed`。
 - 弱校验：不强制与创建时 `file_size_bytes` / 文件名一致。
 - 空全文、解析异常统一 `parse_failed`；成功写入 `parsed_content` / `content_hash` / `parsed_at`。
-- 解析成功不触发 AI 归纳、不触发向量化。
+- 解析成功不触发 AI 归纳；同请求内创建并同步执行 `material_vectorize`（`trigger_type=material_parsed`）；成功写入 `vector_raw_id`；向量任务 `failed` 时素材仍保持 `ready`。
 
 **出参 `data`：** [MaterialDetail](#22-materialdetail素材详情)
 
@@ -613,10 +614,11 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materi
 
 1. OSS 删除该素材 `oss_id`；失败回滚并返回 `50221`。
 2. 素材置为 `deleting`。
-3. 以同品牌其余 `ready` 素材生成 `source_material_ids` / `input_hash`。
-4. 创建或复用 `trigger_type=material_deleted` → `task_type=kb_rebuild` 任务，认领为 `rebuilding`。
-5. **同步**执行知识重构到任务终态：有剩余素材则 LLM 全量覆盖；无剩余则跳过 LLM、清空全部知识项。
-6. 成功：素材 `deleted`（软删除）；失败：素材 `deletion_failed`（`accepted=true`，带 `task_id`）。
+3. **先**向量清理：有 `vector_raw_id` 时调用知识库 Client `delete`；失败则素材 `deletion_failed`（`accepted=true`），不进入 kb_rebuild。
+4. 以同品牌其余 `ready` 素材生成 `source_material_ids` / `input_hash`。
+5. 创建或复用 `trigger_type=material_deleted` → `task_type=kb_rebuild` 任务，认领为 `rebuilding`。
+6. **同步**执行知识重构到任务终态：有剩余素材则 LLM 全量覆盖；无剩余则跳过 LLM、清空全部知识项。
+7. 成功：素材 `deleted`（软删除）；失败：素材 `deletion_failed`（`accepted=true`，带 `task_id`）。
 
 **幂等 / 并发：**
 
@@ -627,7 +629,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materi
 | `deletion_failed` | 不重复调 OSS；重建/认领任务后再次同步执行 |
 | 其他 | `40941` |
 
-向量按素材清理仍未接入；成功响应表示知识重构与素材终态已完成，不表示向量已清理。
+向量清理在 kb_rebuild 之前执行；向量失败时响应 `deletion_failed`，不表示知识已重构完成。
 
 **出参 `data`：** [MaterialDeletionAccepted](#23-materialdeletionaccepted素材删除受理)
 
@@ -1217,7 +1219,7 @@ curl -G "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors" \
 3. 同名品牌已整体软删 → 复用原品牌 ID / 竞品信息 ID。
 4. 否则新建 `brand_type=competitor` 品牌与竞品信息。
 5. 确定性生成 `vector_content` / `content_hash`（不含图片）。
-6. 创建 `competitor_created` → `competitor_vectorize`、`pending` 任务。
+6. 创建 `competitor_created` → `competitor_vectorize` 任务，同请求内同步执行到终态；成功写入 `vector_raw_id`。
 
 创建接口不接收图片；创建成功后前端用统一图片 API 上传。
 
@@ -1268,7 +1270,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors/701"
 
 **Body 入参：** 与 [9.2 创建](#92-创建或重新启用竞品) 相同（`url` 必填）。
 
-内容哈希变化时创建 `competitor_updated` 任务；无变化不重复创建任务。写响应与列表/详情一致，回填最新 `vector_task_status`。
+内容哈希变化时创建 `competitor_updated` 任务并同请求内同步执行到终态；无变化不重复创建任务。写响应与列表/详情一致，回填最新 `vector_task_status`（`success` / `failed` / `vectorizing` 等）。
 
 **出参 `data`：** [CompetitorDetail](#211-competitoritem--competitordetail竞品)
 
@@ -1300,9 +1302,9 @@ curl -X PUT "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors/701"
 1. 收集该竞品全部活动图片 `oss_id` 后一次 OSS `delete-batch`（无 `oss_id` 则跳过）；若数量 **>50**，调用 OSS 前返回 `422`。OSS 失败回滚 `50221`。
 2. 软删除 `geo_competitor_kb` 及该竞品下全部图片。
 3. **保留**监测侧 `geo_brand`，不影响监测关注关系。
-4. 创建 `competitor_deleted` → `competitor_vectorize`、`pending` 任务。
+4. 创建 `competitor_deleted` → `competitor_vectorize` 任务，同请求内同步执行向量清理到终态；成功清空 `vector_raw_id`。
 
-响应只表示删除已受理，不表示向量清理完成。
+响应表示业务软删与向量清理已在同请求内执行到终态。
 
 **出参 `data`：**
 
@@ -1477,7 +1479,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 
 ## 附录 A：错误码
 
-本模块错误码与监测侧共用全局 `code` 空间，**禁止复用**已占用的 `40930`、`42200`。生成域号段：`40070`、`40940+`、`42210+`、`50220+` / `50020+`、`50340+`（LLM 相关）。
+本模块错误码与监测侧共用全局 `code` 空间，**禁止复用**已占用的 `40930`、`42200`。生成域号段：`40070`、`40940+`、`42210+`、`50220+` / `50020+`、`50340+`（LLM / 知识库向量服务未配置；`50340` 与 LLM、KB 共用，靠 `message` 区分）。
 
 | code | HTTP | 场景 |
 | --- | --- | --- |
@@ -1498,13 +1500,15 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 | `50020` | 500 | OSS 已确认但数据库提交失败，需运维对账 |
 | `50221` | 502 | OSS 对象删除失败，数据库已回滚 |
 | `50021` | 500 | OSS 对象已删除但数据库提交失败，需运维对账 |
-| `50340` | 503 | 生成域 LLM 未配置（`GEO_GENERATE_LLM_*` 缺失；竞品别名智能生成等） |
+| `50340` | 503 | 生成域依赖服务未配置：LLM（`GEO_GENERATE_LLM_*` 缺失，`message`：`生成服务未配置`）或知识库向量（`GEO_GENERATE_KB_*` 缺失，`message`：`知识库服务未配置`）；共用码，靠 `message` 区分 |
 | `50341` | 503 | LLM 调用失败、输出不可解析或规范化后为空（竞品别名智能生成等） |
 
 任务去重键：`project_id` + `brand_id` + `task_type` + `trigger_type` + `input_hash`。
 
 - **AI 归纳（同步）**：终态直返；未超时非终态 → `40943`；超时非终态 → 回收后执行到终态。
-- **其他仍异步的任务类型**（如删除联动 `kb_rebuild`、竞品向量化）：命中非终态时返回已有任务，不抛冲突码。
+- **删除联动 kb_rebuild（同步）**：`DELETE .../materials/{id}` 同请求内完成向量清理（若有 `vector_raw_id`）与重建到终态；素材 `deleted` / `deletion_failed`。
+- **竞品向量化（同步）**：create/update/delete 同请求内 `competitor_vectorize` 到终态。
+- **其余仅落库、尚无同步执行器的任务类型**（如 `kb_manual`）：命中非终态时返回已有任务，不抛冲突码。
 
 ---
 
@@ -1518,7 +1522,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 | `parsing` | 解析中 |
 | `ready` | 解析成功（页面「待使用」映射此状态） |
 | `parse_failed` | 解析最终失败 |
-| `deleting` | 删除已受理，待执行器完成重建 |
+| `deleting` | 删除受理中（同请求内同步执行向量清理与 kb_rebuild） |
 | `deleted` | 已删除 |
 | `deletion_failed` | 删除联动失败 |
 
@@ -1568,11 +1572,12 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 
 ### C.3 API 与执行边界
 
-| 同步完成（请求内到终态） | 仍异步 / 未接入（任务可保持 pending） |
+| 同步完成（请求内到终态） | 仍不在本期 / 未接入 |
 | --- | --- |
-| 素材 `/parse`（multipart `file`）→ `ready` / `parse_failed` | 素材向量化（`material_parsed`） |
-| `POST /ai-summaries` → 任务 `success` / `failed` + 知识全量覆盖 | 竞品向量化、向量同步 |
-| `DELETE .../materials/{id}` → 删除联动 `kb_rebuild` 终态 + 素材 `deleted` / `deletion_failed` | 删除后的向量清理 |
+| 素材 `/parse`（multipart `file`）→ `ready` / `parse_failed` + 同请求 `material_vectorize` | 生成文章工作台等产品侧 `search` 调用 |
+| `POST /ai-summaries` → 任务 `success` / `failed` + 知识全量覆盖 | 任务阶段自动重试循环（`retry_count` 恒 `0`） |
+| `DELETE .../materials/{id}` → 向量清理 + `kb_rebuild` 终态 + 素材 `deleted` / `deletion_failed` | PDF / `doc` 解析器 |
+| 竞品 create / update / delete → `competitor_vectorize` 终态 | |
 
 - `/parse`、`/ai-summaries` 的成功响应表示本请求承诺的同步处理已结束（素材终态或任务终态）；不得把进行中的 `parsing` / `rebuilding` 当作完成。
 
@@ -1583,4 +1588,20 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 - Logo 不变：不调用 confirm-batch/delete。
 - 旧对象删除失败：**不回滚**已成功的写库，不新增错误码（与素材/图片删除的 `50221` 路径不同）。
 - 新对象 confirm-batch 失败：回滚写库 → `50220`。
-- 仍异步的接口：API 成功只表示数据库操作与本接口承诺的外部确认成功；异步是否完成以任务状态为准。不得把 `pending` 解释为处理完成。
+- 旧 Logo 对象删除为受理后尽力执行，不在本接口响应内等待；写库与 confirm-batch 成功即返回，不得把旧对象仍存于 OSS 解释为写库失败。
+
+---
+
+## 附录 D：向量服务配置
+
+| 配置项 | 说明 |
+| --- | --- |
+| `GEO_GENERATE_KB_BASE_URL` | 知识库服务根 URL（可含 `/api/v1` 前缀；Client 负责规范化拼接） |
+| `GEO_GENERATE_KB_TENANT_ID` | 对方要求的 tenant UUID（HTTP 查询参数；与 tags 内业务 `tenant_id` 分离） |
+| `GEO_GENERATE_KB_API_KEY` | 可选；有则写入 Authorization 或约定 Header |
+| `GEO_GENERATE_KB_TIMEOUT_SECONDS` | 单次 HTTP 超时，默认 `60` |
+| `GEO_GENERATE_VECTORIZE_STALE_SECONDS` | `vectorizing` 超时回收阈值，默认 `300`；时钟为任务认领时刷新的 `updated_at` |
+
+`APP_ENV=prod`：`GEO_GENERATE_KB_BASE_URL` 与 `GEO_GENERATE_KB_TENANT_ID` 必填。测试 / 本地可用 Fake 注入，不连真实向量服务。
+
+规格详见 [`2026-08-06-向量服务接入/SPEC.md`](2026-08-06-向量服务接入/SPEC.md)。

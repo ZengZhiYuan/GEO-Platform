@@ -4,7 +4,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.timezone import now_store
-from app.geo_generate.models import BrandKbTask, BrandMaterial
+from app.geo_generate.models import BrandMaterial
 
 
 # 按 ID 查询未删除的素材
@@ -83,24 +83,6 @@ def list_ready_materials_excluding(
         )
         .scalars()
         .all()
-    )
-
-
-# 查找素材删除触发的非终态任务
-def find_material_delete_task(
-    db: Session, *, material_id: int
-) -> BrandKbTask | None:
-    return (
-        db.execute(
-            select(BrandKbTask).where(
-                BrandKbTask.trigger_type == "material_deleted",
-                BrandKbTask.trigger_id == material_id,
-                BrandKbTask.status.in_(("pending", "rebuilding", "vectorizing")),
-                BrandKbTask.is_deleted.is_(False),
-            )
-        )
-        .scalars()
-        .first()
     )
 
 

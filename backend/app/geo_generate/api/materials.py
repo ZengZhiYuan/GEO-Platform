@@ -10,6 +10,7 @@ from app.core.exceptions import BusinessException
 from app.core.response import paginate, success
 from app.geo_generate.api.deps import (
     get_generate_llm,
+    get_knowledge_base_client,
     get_oss_confirmer,
     get_oss_deleter,
 )
@@ -90,6 +91,7 @@ async def parse_material(
     material_id: int = Path(..., ge=1),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
+    kb_client=Depends(get_knowledge_base_client),
 ) -> dict:
     content = await file.read()
     if not content:
@@ -100,6 +102,7 @@ async def parse_material(
         material_id=material_id,
         content=content,
         file_name=file.filename,
+        kb_client=kb_client,
     )
     return success(MaterialDetail.model_validate(row).model_dump(mode="json"))
 
@@ -114,6 +117,7 @@ def delete_material(
     db: Session = Depends(get_db),
     oss_deleter=Depends(get_oss_deleter),
     llm=Depends(get_generate_llm),
+    kb_client=Depends(get_knowledge_base_client),
 ) -> dict:
     data = material_service.accept_material_deletion(
         db,
@@ -121,5 +125,6 @@ def delete_material(
         material_id=material_id,
         oss_deleter=oss_deleter,
         llm=llm,
+        kb_client=kb_client,
     )
     return success(MaterialDeletionAccepted.model_validate(data).model_dump(mode="json"))

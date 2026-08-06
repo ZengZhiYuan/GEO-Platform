@@ -1,6 +1,6 @@
 # 品牌知识库 API 设计 SPEC
 
-> 日期：2026-08-05（更新于 2026-08-06：竞品别名智能生成预览接口已落地，详见 [`../2026-08-06-竞品别名智能生成/SPEC.md`](../2026-08-06-竞品别名智能生成/SPEC.md)；素材上传与解析解耦——`POST /parse` 改为 multipart `file`、删除 `/parse-retry` 与 OSS 下载依赖，详见 [`../2026-08-06-素材上传与解析解耦/SPEC.md`](../2026-08-06-素材上传与解析解耦/SPEC.md)；品牌形象 GET/PUT profile 已落地，详见 [`../2026-08-06-品牌形象编辑/SPEC.md`](../2026-08-06-品牌形象编辑/SPEC.md)；2026-08-05：移除后端文件大小限制；素材与图片删除改为先 OSS 删除后提交事务；链接 URL 校验归请求层 `422`，补充链接响应结构与归属校验；品牌知识改为整份 Markdown 读写；图片创建/列表/详情/删除合并为统一图片 API——按 `brand_id` 归属、`fileList` 批量上传、唯一 `delete` 删除接口；生成域 OSS 确认与删除：`confirm_batch` 整批原子图片创建、`delete-batch` 已落地、`image_ids` `1..50`、竞品关联图 >50 → `422`；素材解析与 AI 归纳执行器规格确认——解析器抽象层（txt/markdown/docx）、`POST /parse` 同步受理解析、`POST /ai-summaries` 同步执行 AI 归纳并全量覆盖写知识版本、生成域自有 LLM 封装与 `prompts.py`，详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)）
+> 日期：2026-08-05（更新于 2026-08-06：向量服务接入——`KnowledgeBaseClient`、`material_vectorize` / `competitor_vectorize` 同步执行与素材删除向量清理已落地，详见 [`../2026-08-06-向量服务接入/SPEC.md`](../2026-08-06-向量服务接入/SPEC.md)；竞品别名智能生成预览接口已落地，详见 [`../2026-08-06-竞品别名智能生成/SPEC.md`](../2026-08-06-竞品别名智能生成/SPEC.md)；素材上传与解析解耦——`POST /parse` 改为 multipart `file`、删除 `/parse-retry` 与 OSS 下载依赖，详见 [`../2026-08-06-素材上传与解析解耦/SPEC.md`](../2026-08-06-素材上传与解析解耦/SPEC.md)；品牌形象 GET/PUT profile 已落地，详见 [`../2026-08-06-品牌形象编辑/SPEC.md`](../2026-08-06-品牌形象编辑/SPEC.md)；2026-08-05：移除后端文件大小限制；素材与图片删除改为先 OSS 删除后提交事务；链接 URL 校验归请求层 `422`，补充链接响应结构与归属校验；品牌知识改为整份 Markdown 读写；图片创建/列表/详情/删除合并为统一图片 API——按 `brand_id` 归属、`fileList` 批量上传、唯一 `delete` 删除接口；生成域 OSS 确认与删除：`confirm_batch` 整批原子图片创建、`delete-batch` 已落地、`image_ids` `1..50`、竞品关联图 >50 → `422`；素材解析与 AI 归纳执行器规格确认——解析器抽象层（txt/markdown/docx）、`POST /parse` 同步受理解析、`POST /ai-summaries` 同步执行 AI 归纳并全量覆盖写知识版本、生成域自有 LLM 封装与 `prompts.py`，详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)）
 >
 > 状态：已确认
 >
@@ -24,7 +24,7 @@
 - 素材向量化、AI 归纳和竞品向量化统一创建真实的 `geo_brand_kb_task`。
 - 素材解析全文是唯一需要向量化的目标品牌内容；AI 归纳与人工编辑产出的品牌知识正文不向量化。
 - 平台不实现素材分片、Embedding 与向量索引写入：向量化执行器只需将待向量化内容（素材解析全文、竞品 `vector_content`）通过一个向量服务 API 调用传输过去，分片由向量服务端完成。
-- 素材解析执行器（txt/markdown/docx）与品牌知识生成器（AI 归纳一次 LLM 调用）已落地（见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)；解析字节来源见 [`../2026-08-06-素材上传与解析解耦/SPEC.md`](../2026-08-06-素材上传与解析解耦/SPEC.md)）；素材向量化执行器与 `material_parsed` 任务生成暂列为 TODO，后续独立实现。
+- 素材解析执行器（txt/markdown/docx）与品牌知识生成器（AI 归纳一次 LLM 调用）已落地（见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)；解析字节来源见 [`../2026-08-06-素材上传与解析解耦/SPEC.md`](../2026-08-06-素材上传与解析解耦/SPEC.md)）；素材向量化执行器与 `material_parsed` 任务已落地（见 [`../2026-08-06-向量服务接入/SPEC.md`](../2026-08-06-向量服务接入/SPEC.md)）。
 - 暂缓能力不得返回模拟成功、伪造知识或伪造向量同步结果。
 
 数据库字段、约束和物理枚举以数据库设计说明书为真源；本文档只定义 API 契约和应用服务行为。
@@ -50,8 +50,8 @@
 - 创建接口接收文件二进制或代理上传 OSS（解析字节由 `POST /parse` 以 multipart `file` 提交，见 §7.4 与 [`../2026-08-06-素材上传与解析解耦/SPEC.md`](../2026-08-06-素材上传与解析解耦/SPEC.md)）。
 - 文件预览、下载或临时签名 URL 生成。
 - 解析时从 OSS 下载文件（含 `download_material_bytes` / `oss_download` 占位，已删除）。
-- 素材向量化执行器与 `material_parsed` 素材向量化任务生成（TODO，见 §18）。
-- 向量切片、Embedding、写入、检索、删除和对账实现。
+- 向量知识库产品侧检索（`KnowledgeBaseClient.search` 契约已落地，工作台 RAG 调用仍不在本期，见 [`../2026-08-06-向量服务接入/SPEC.md`](../2026-08-06-向量服务接入/SPEC.md) §2.2）。
+- 向量切片、Embedding 与索引写入（由向量服务端完成；平台经 Client 传输全文）。
 - 链接抓取、解析和向量化。
 - 目标品牌图片向量化。
 - 知识项恢复为 `auto`（不提供单独手动接口；AI 归纳全量覆盖后自然置回 `auto`，见 §8.4）。
@@ -68,19 +68,15 @@ API 负责：
 - 提供任务查询。
 - 同步受理素材解析与 AI 归纳执行（见 §7.4 / §8.4）。
 
-已落地的执行器（详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)；解析字节来源见 [`../2026-08-06-素材上传与解析解耦/SPEC.md`](../2026-08-06-素材上传与解析解耦/SPEC.md)）：
+已落地的执行器（详见 [`../2026-08-05-素材解析与AI归纳执行器/SPEC.md`](../2026-08-05-素材解析与AI归纳执行器/SPEC.md)；解析字节来源见 [`../2026-08-06-素材上传与解析解耦/SPEC.md`](../2026-08-06-素材上传与解析解耦/SPEC.md)；向量化见 [`../2026-08-06-向量服务接入/SPEC.md`](../2026-08-06-向量服务接入/SPEC.md)）：
 
-- 素材解析（txt/markdown/docx）：`pending/parse_failed/超时 parsing -> parsing -> ready/parse_failed`，不创建 `geo_brand_kb_task`；未超时 `parsing` 拒绝重入（`40941`）。
+- 素材解析（txt/markdown/docx）：`pending/parse_failed/超时 parsing -> parsing -> ready/parse_failed`，不创建 `geo_brand_kb_task`；未超时 `parsing` 拒绝重入（`40941`）；`ready` 后同请求内同步执行 `material_vectorize`。
 - AI 归纳（`kb_rebuild` 一次 LLM 调用）：创建或超时回收非终态任务后同步执行到 `success/failed`；未超时非终态返回 `40943`；成功时写 `origin_type=ai` 知识版本并切换知识项指针（全量覆盖，含人工编辑项）。
+- 素材向量化（`material_vectorize`）：`pending -> vectorizing -> success/failed`；成功写入 `vector_raw_id`；向量失败不回退素材 `parse_failed`。
+- 素材删除重构（`kb_rebuild`，`material_deleted`）：OSS 删除后先向量清理（有 `vector_raw_id` 时），再同步执行知识重构到终态（见删除联动 SPEC）。
+- 竞品向量化（`competitor_vectorize`）：create/update/delete 后同请求内同步执行到 `success/failed`；替换先删后写；删除清空 `vector_raw_id`。
 
-后续执行器负责：
-
-- 素材向量化：`pending -> vectorizing -> success/failed`。
-- 素材删除重构：`pending -> rebuilding -> success/failed`。
-- 竞品向量化：`pending -> vectorizing -> success/failed`。
-- 向量同步及立即重试（仅针对素材解析全文与竞品有效信息；品牌知识正文不向量化）。
-
-后续异步执行器未接入时，对应任务保持 `pending`。API、页面和测试不得把异步路径的 `pending` 解释为处理完成；不得把 AI 归纳同步路径的中间态 `rebuilding` 作为成功响应返回。
+未接入时，对应任务保持 `pending`。API、页面和测试不得把仍异步路径的 `pending` 解释为处理完成；不得把 AI 归纳同步路径的中间态 `rebuilding` 作为成功响应返回。
 
 ## 3. 总体架构
 
@@ -103,10 +99,8 @@ AI 归纳（同步受理）：
 API → 勾选 ready 素材 → 短事务 FOR UPDATE 认领/创建 kb_rebuild 并置 rebuilding → 组装当前知识整份 md + 素材全文（事务外）→ LLM 归纳（生成域封装）→ 全量覆盖写 ai 版本 → 切换知识项指针 → 任务 success（事务边界见 §13.2；认领/超时见执行器 SPEC）
 
 素材删除联动（同步）：
-API → OSS delete → 素材 deleting → 认领/创建 kb_rebuild(rebuilding) → 知识重构（有剩余则 LLM，无剩余则清空）→ 任务终态 + 素材 deleted/deletion_failed（见删除联动 SPEC；向量清理暂缓）
-
-后续异步业务：
-API → 同事务创建 geo_brand_kb_task(pending) → 后续执行器领取（素材向量化 / 竞品向量化）
+API → OSS delete → 素材 deleting → [事务外] 若 vector_raw_id：向量 delete → 向量失败则 deletion_failed 且不进入 kb_rebuild
+  → 认领/创建 kb_rebuild(rebuilding) → 知识重构（有剩余则 LLM，无剩余则清空）→ 任务终态 + 素材 deleted/deletion_failed（见删除联动 SPEC 与向量 SPEC）
 ```
 
 依赖方向保持：
@@ -395,7 +389,7 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 4. confirm_batch 成功后提交。
 5. **不自动解析**；前端须另调 §7.4 `/parse` 并提交 multipart `file` 推进到 `ready` / `parse_failed`。
 
-响应 `data` 使用 `MaterialDetail`。创建后素材为 `pending`；解析成功只切换为 `ready`，不得由本接口自动创建 AI 知识重构任务；素材解析全文的向量化由后续向量化执行器以 `trigger_type=material_parsed` 处理（见 §18），不在本接口创建。
+响应 `data` 使用 `MaterialDetail`。创建后素材为 `pending`；解析成功只切换为 `ready`，不得由本接口自动创建 AI 知识重构任务；素材解析全文的向量化在 `POST /parse` 成功后的同请求内以 `trigger_type=material_parsed` 同步执行（见 [`../2026-08-06-向量服务接入/SPEC.md`](../2026-08-06-向量服务接入/SPEC.md)），不在本接口创建。
 
 ### 7.2 素材列表
 
@@ -465,7 +459,7 @@ parsing（已超时）-> parsing
 6. 解析成功：写入 `parsed_content`、`content_hash`（sha256）与 `parsed_at`，素材置 `ready`。
 7. 解析失败：置 `parse_failed` 并写入 `error_message`（解析器异常 / 空全文 / 未实现类型）。
 8. 不创建 `geo_brand_kb_task`。
-9. 不执行 AI 归纳；素材解析全文的向量化由后续向量化执行器以 `material_parsed` 触发（见 §18）。
+9. 不执行 AI 归纳；`ready` 后同请求内同步执行 `material_parsed` → `material_vectorize`（见 [`../2026-08-06-向量服务接入/SPEC.md`](../2026-08-06-向量服务接入/SPEC.md)）。
 
 失败重试：再次调用本接口并重新提交 `file`（含 `parse_failed` 与超时 `parsing` 回收）。原 §7.5 `/parse-retry` 已删除，见解耦 SPEC。
 
@@ -490,10 +484,11 @@ parsing（已超时）-> parsing
 1. 只允许有效目标品牌下 `ready` 素材进入删除。
 2. 调用 OSS 删除该素材 `oss_id`；OSS 删除失败则数据库事务回滚并返回 `50221`，素材保持 `ready`。
 3. 素材更新为 `deleting`。
-4. 查询同品牌其他全部 `ready` 素材，生成排序后的 `source_material_ids` 和 `input_hash`。
-5. 以 `trigger_type=material_deleted` 创建或复用任务（`task_type=resolve_task_type(...)` → `kb_rebuild`），认领为 `rebuilding`。
-6. 同请求内同步执行知识重构到任务终态：有剩余素材则复用 AI 归纳 LLM 全量覆盖；无剩余则跳过 LLM、清空全部知识项。
-7. 成功：任务 `success`，素材 `deleted`（含软删除）；失败：任务 `failed`，素材 `deletion_failed`。向量清理仍暂缓。
+4. [事务外] 若 `vector_raw_id`：调用知识库 Client `delete`；失败则素材 `deletion_failed`（`accepted=true`），不进入 kb_rebuild。
+5. 查询同品牌其他全部 `ready` 素材，生成排序后的 `source_material_ids` 和 `input_hash`。
+6. 以 `trigger_type=material_deleted` 创建或复用任务（`task_type=resolve_task_type(...)` → `kb_rebuild`），认领为 `rebuilding`。
+7. 同请求内同步执行知识重构到任务终态：有剩余素材则复用 AI 归纳 LLM 全量覆盖；无剩余则跳过 LLM、清空全部知识项。
+8. 成功：任务 `success`，素材 `deleted`（含软删除）；失败：任务 `failed`，素材 `deletion_failed`。
 
 响应（统一结构 `code` / `message` / `data`，见 §4.3）成功示例：
 
@@ -854,7 +849,7 @@ URL 入库前转为字符串（AnyHttpUrl 会小写 scheme/host、去除默认�
 3. 同名品牌已整体软删除：复用原品牌 ID 和竞品信息 ID。
 4. 不存在时创建 `brand_type=competitor` 品牌和竞品信息。
 5. 确定性生成 `vector_content` 和 `content_hash`。
-6. 以 `trigger_type=competitor_created` 创建任务，并在写入前执行 `task_type = resolve_task_type(trigger_type)`，得到 `competitor_vectorize`；任务状态为 `pending`。
+6. 以 `trigger_type=competitor_created` 创建任务，并在写入前执行 `task_type = resolve_task_type(trigger_type)`，得到 `competitor_vectorize`；同请求内同步执行到终态。
 
 创建接口不接收图片数组。竞品创建成功后，前端通过统一图片 API（§9.2）以该竞品 `brand_id` 上传（`fileList`，一次 `confirm-batch`）。
 
@@ -899,7 +894,7 @@ URL 入库前转为字符串（AnyHttpUrl 会小写 scheme/host、去除默认�
 2. 更新 `geo_brand.brand_name` 和竞品普通字段。
 3. 由品牌名、别名、描述和 URL 重新计算 `vector_content`（不含图片；图片不参与竞品派生内容）。
 4. 计算新的 `content_hash`。
-5. 内容哈希有变化时创建 `competitor_updated` 任务。
+5. 内容哈希有变化时创建 `competitor_updated` 任务并同请求内同步执行 `competitor_vectorize` 到终态。
 6. 内容无变化时不创建重复任务。
 
 ### 11.5 删除竞品知识
@@ -911,10 +906,10 @@ URL 入库前转为字符串（AnyHttpUrl 会小写 scheme/host、去除默认�
 - 软删除 `geo_competitor_kb`。
 - 软删除该竞品下所有图片。
 - 保留监测侧 `geo_brand`，不影响监测关注关系。
-- 创建 `competitor_deleted + pending` 任务。
+- 创建 `competitor_deleted` 任务并同请求内同步执行向量清理到终态；成功清空 `vector_raw_id`。
 - 删除任务输入哈希使用 `{competitor_kb_id, is_deleted:true}`。
 
-响应只表示删除已受理，不表示向量清理完成。
+响应表示业务软删与向量清理已在同请求内执行到终态（或 `deletion_failed` 类失败由任务 `failed` 反映）。
 
 ### 11.6 同步关注竞品
 
@@ -1215,11 +1210,10 @@ backend/app/geo_generate/
 
 以下能力保留稳定接口，但不在本 API 主题中实现：
 
-1. 素材向量化执行器与 `material_parsed` 素材向量化任务生成（解析执行器规格已确认，仅向量化延后）。
-2. PDF / `doc`（Word 97）解析器（txt/markdown/docx 规格已确认）。
-3. 竞品信息向量化：向量化执行器将竞品 `vector_content` 通过向量服务 API 调用传输入库。
-4. 任务阶段自动重试和最终失败处理（**本版确认暂缓**）：当前行为为单次执行 → `success` / `failed`；`retry_count` 保留且本版恒为 `0`，不在同请求内循环重试。
+1. PDF / `doc`（Word 97）解析器（txt/markdown/docx 规格已确认）。
+2. 生成文章工作台等产品侧调用 `KnowledgeBaseClient.search` 做 RAG（Client 契约与 HTTP 映射已落地，见 [`../2026-08-06-向量服务接入/SPEC.md`](../2026-08-06-向量服务接入/SPEC.md)）。
+3. 任务阶段自动重试和最终失败处理（**本版确认暂缓**）：当前行为为单次执行 → `success` / `failed`；`retry_count` 保留且本版恒为 `0`，不在同请求内循环重试。
 
-素材解析与 AI 归纳（品牌知识生成）执行器已落地（见执行器 SPEC；解析字节来源见 [`../2026-08-06-素材上传与解析解耦/SPEC.md`](../2026-08-06-素材上传与解析解耦/SPEC.md)）；素材向量化执行器暂缓到后续主题；品牌知识正文（AI 归纳与人工编辑产物）不写入向量知识库。
+素材解析、AI 归纳、素材/竞品向量化与素材删除向量清理已落地（见执行器 SPEC、向量 SPEC 与删除联动 SPEC）；品牌知识正文（AI 归纳与人工编辑产物）不写入向量知识库。
 
 后续实现必须复用本文的任务、输入哈希和查询契约，不得新建平行任务表或返回模拟结果。

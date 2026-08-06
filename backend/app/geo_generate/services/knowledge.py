@@ -588,7 +588,12 @@ def _claim_material_deleted_task(
         input_hash=input_hash,
         for_update=True,
     )
-    if existing is not None and existing.status == "success":
+    # success 短路仅限同 trigger_id（同素材幂等）；跨世代同 input_hash 必须新建执行
+    if (
+        existing is not None
+        and existing.status == "success"
+        and existing.trigger_id == trigger_id
+    ):
         return existing, False
 
     if existing is not None and existing.status == "pending":

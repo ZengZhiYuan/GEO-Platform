@@ -17,14 +17,15 @@
 - 删除受理后同步认领 `kb_rebuild`（`material_deleted`）并执行到终态。
 - 复用 AI 归纳的 LLM 组装、全量覆盖写版本、认领世代与超时回收语义。
 - 剩余 ready 素材为空时：跳过 LLM，将全部模板知识项清空为 `empty`。
-- 文档与 API 边界同步（执行器已接入删除联动知识重构；向量清理仍暂缓）。
+- 文档与 API 边界同步（执行器已接入删除联动知识重构与向量清理，见 [`../2026-08-06-向量服务接入/SPEC.md`](../2026-08-06-向量服务接入/SPEC.md) §3.7）。
 
 ### 2.2 不包含
 
 - 异步 worker / 调度领取。
-- 按 `material_id` 调用向量服务删除（向量服务未落地；不做假成功）。
 - 任务自动重试「最多 3 次」（与本版全局暂缓一致，见 `FEATURE_CHANGES`「任务阶段自动重试本版暂缓」）。
 - 局部知识重算（需求第二期）。
+
+> 向量清理（有 `vector_raw_id` 时 Client `delete`；失败 → `deletion_failed` 且不进 kb_rebuild）已纳入本主题删除链路（§2.1 / §3.1），协议细节见 [`../2026-08-06-向量服务接入/SPEC.md`](../2026-08-06-向量服务接入/SPEC.md) §3.7。
 
 ## 3. 总体设计
 
@@ -32,7 +33,9 @@
 
 ```text
 DELETE /materials/{id}
-  → [ready] OSS delete → 素材 deleting → 按剩余 ready 建/复用任务
+  → [ready] OSS delete → 素材 deleting
+  → [事务外] 若 vector_raw_id：KnowledgeBaseClient.delete；失败 → deletion_failed（不进 kb_rebuild）
+  → 按剩余 ready 建/复用任务
   → 短事务认领 rebuilding（创建时可直接落 rebuilding）→ 提交
   → 有剩余素材：[事务外] 组装模板 md + 剩余素材全文 → LLM → 全量覆盖写 ai 版本
   → 无剩余素材：[事务外跳过 LLM] 短事务全量清空知识项
@@ -48,11 +51,14 @@ DELETE /materials/{id}
 
 | 命中 | 行为 |
 | --- | --- |
-| 终态 `success` | 若素材仍非 `deleted`，收敛为 `deleted` 后返回；不重复 LLM |
+| 终态 `success` 且 `trigger_id` 等于当前素材 | 同素材幂等：若素材仍非 `deleted`，收敛为 `deleted` 后返回；不重复执行 |
+| 终态 `success` 但 `trigger_id` 不同 | **不得短路**：`input_hash` 只描述剩余 ready 集合，会跨世代重复（含 empty-hash）；须**新建**任务并执行 |
 | 终态 `failed` | 对 `deletion_failed` 重试：按新/同 input_hash 规则重建或回收后再次执行（见下） |
 | 非终态未超时 | `40943`，不双跑 |
 | 非终态已超时 | 回收认领，刷新 `updated_at`，同步执行到终态 |
 | 未命中 | 创建并置 `rebuilding`，同步执行 |
+
+同五维多行时按任务 `id` 降序取最新一条再套上表规则。
 
 `deletion_failed` 再次 DELETE：不调 OSS；将素材置 `deleting`；按剩余 ready（排除本素材）计算 `input_hash`；若同五维存在非终态则走上表认领；若仅有同 hash 的 `failed` 终态则**新建**任务再执行（与 AI 归纳「同 hash failed 直返」不同——删除失败必须可重试至成功）。
 
@@ -94,4 +100,5 @@ OSS 删除失败仍为 `50221`，素材保持 `ready`，不建任务。
 - 删除最后一份素材：LLM 未调用、知识项全 `empty`、素材 `deleted`。
 - LLM 失败：任务 `failed`、素材 `deletion_failed`、知识未改；再次 DELETE 不调 OSS 且可成功。
 - 未超时 `rebuilding` 并发：`40943`。
-- 向量清理未实现：成功路径不得伪造向量删除结果。
+- 向量 delete 失败：任务不建或按失败收敛，素材 `deletion_failed`，不伪造向量已删。
+- 有 `vector_raw_id` 且向量 delete 成功：继续 kb_rebuild；无 ID：跳过远端 delete 直接 kb_rebuild。

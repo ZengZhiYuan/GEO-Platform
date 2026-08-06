@@ -7,7 +7,11 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.response import paginate, success
-from app.geo_generate.api.deps import get_generate_llm, get_oss_deleter
+from app.geo_generate.api.deps import (
+    get_generate_llm,
+    get_knowledge_base_client,
+    get_oss_deleter,
+)
 from app.geo_generate.schemas.competitors import (
     CompetitorAliasGenerateRequest,
     CompetitorCreate,
@@ -71,9 +75,10 @@ def create_competitor(
     project_id: int = Path(..., ge=1),
     payload: CompetitorCreate = Body(...),
     db: Session = Depends(get_db),
+    kb_client=Depends(get_knowledge_base_client),
 ) -> dict:
     result = competitor_service.create_or_reactivate_competitor(
-        db, project_id=project_id, payload=payload
+        db, project_id=project_id, payload=payload, kb_client=kb_client
     )
     return success(_mutation_to_detail(db, result))
 
@@ -130,12 +135,14 @@ def update_competitor(
     competitor_brand_id: int = Path(..., ge=1),
     payload: CompetitorUpdate = Body(...),
     db: Session = Depends(get_db),
+    kb_client=Depends(get_knowledge_base_client),
 ) -> dict:
     result = competitor_service.update_competitor(
         db,
         project_id=project_id,
         brand_id=competitor_brand_id,
         payload=payload,
+        kb_client=kb_client,
     )
     return success(_mutation_to_detail(db, result))
 
@@ -149,12 +156,14 @@ def delete_competitor(
     competitor_brand_id: int = Path(..., ge=1),
     db: Session = Depends(get_db),
     oss_deleter=Depends(get_oss_deleter),
+    kb_client=Depends(get_knowledge_base_client),
 ) -> dict:
     result = competitor_service.delete_competitor_kb(
         db,
         project_id=project_id,
         brand_id=competitor_brand_id,
         oss_deleter=oss_deleter,
+        kb_client=kb_client,
     )
     return success(
         CompetitorDeleted(

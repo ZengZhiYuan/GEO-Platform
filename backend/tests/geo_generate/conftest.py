@@ -55,6 +55,26 @@ def fake_llm(client):
 
 
 @pytest.fixture
+def fake_kb(client):
+    """注入 FakeKnowledgeBaseClient；记录 ingest/delete，不连真实 KB。"""
+    from app.geo_generate.api.deps import get_knowledge_base_client
+    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+    from app.main import app
+
+    kb = FakeKnowledgeBaseClient()
+    app.dependency_overrides[get_knowledge_base_client] = lambda: kb
+    return kb
+
+
+@pytest.fixture(autouse=True)
+def _auto_fake_kb_for_client(request):
+    """解析/竞品/删除 API 已 Depends KB 客户端；有 client 时默认注入 Fake。"""
+    if "client" not in request.fixturenames:
+        return
+    request.getfixturevalue("fake_kb")
+
+
+@pytest.fixture
 def failing_oss(client):
     """delete 失败的 OSS，注入依赖供删除失败用例。"""
     from unittest.mock import Mock
@@ -94,7 +114,14 @@ def auth_enabled_client(session_factory, monkeypatch):
         finally:
             session.close()
 
+    from app.geo_generate.api.deps import get_knowledge_base_client
+    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+
     app.dependency_overrides[get_db] = override_get_db
+    # 独立 create_app() 实例，不共享 client 的 Fake KB 覆盖
+    app.dependency_overrides[get_knowledge_base_client] = (
+        lambda: FakeKnowledgeBaseClient()
+    )
     try:
         with TestClient(app, raise_server_exceptions=False) as test_client:
             yield test_client
