@@ -504,7 +504,7 @@ docker compose down
 - **迁移顺序**：`geo_monitoring_0029`（Expand：新增事实表）→ `geo_monitoring_0030`（Cutover eligible partial index）→ `geo_monitoring_0030_covering`（covering indexes）→ **`geo_monitoring_0031`（Contract：12 张 legacy 表 DROP + 情感表重命名 `geo_observation_sentiment_phrase` → `geo_brand_sentiment_phrase`）**。0031 为破坏性迁移，**downgrade 不可用（抛 NotImplementedError，恢复=从备份恢复）**；唯一 head `geo_monitoring_0031`。
 - **事实模型**：Observation 为唯一事实来源（`Run × Prompt × Platform` 矩阵 + CollectionAttempt 尝试 + 完整性门禁）；`GEO_FACT_WRITE_ENABLED` 开关已删除（Cutover 已完成，不再存在旧路径）。
 - **备份与回滚**：生产升级前必须备份数据库与报告目录；应用回滚不默认 downgrade 数据库。
-- **生产部署时序**：测试环境验证 → 合并 main → 同步代码 → **回填生产数据**（`scripts/backfill_observation_facts.py`，旧表只读，新事实走号段）→ 执行 0031 → 部署服务。完整步骤见 `docs/change-notes/legacy-schema-contract.md` 部署手册；历史 Cutover 说明见 `docs/change-notes/prompt-filter-unified-fact-model.md` 与 `docs/采集任务生命周期说明.md` §9.6。
+- **生产部署时序**：测试环境验证 → 合并 main → 同步代码 → 执行 0031 表迁移 → 部署服务。历史数据回填已完成（项目 1/5/7/13，按 Run 打 `fact_schema_version=1`），回填脚本与服务已按部署手册删除、不再提供；完整部署手册见 `docs/change-notes/legacy-schema-contract.md`；历史 Cutover 说明见 `docs/change-notes/prompt-filter-unified-fact-model.md` 与 `docs/采集任务生命周期说明.md` §9.6。
 
 ## 测试与验收
 
