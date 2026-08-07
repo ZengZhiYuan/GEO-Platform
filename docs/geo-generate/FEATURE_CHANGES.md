@@ -24,6 +24,26 @@ backend/.venv/bin/alembic -c backend/alembic.ini upgrade head --sql
 
 - 局部目录检查：`2026-08-07-素材已使用状态/` 含 SPEC/PLAN；本文件已同步；`git diff --check`
 
+## 2026-08-07 图片库列表排序统一为 updated_at 降序
+
+### 变更摘要
+
+图片库分页列表 `GET .../brand-kb/images` 排序由 `sort_order ASC, id ASC` 统一为 `updated_at DESC, id DESC`，与素材库、链接库一致：最近上传/更新的图片排最前。原图片 `sort_order` 恒为 0 且无接口维护，改动前实际等价于 `id ASC`；`sort_order` 列仍保留在图片输出 schema 中，仅不再参与列表排序。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/repositories/images.py`、`backend/app/geo_generate/models.py`
+- 迁移：**待 rebase**（索引变更计划为后续 revision，如 `geo_generate_0004`（`down_revision = geo_generate_0003`）：删除 `ix_geo_kb_image_brand_sort`，新增 `ix_geo_kb_image_brand_updated(brand_id, updated_at)`；迁移文件尚未合入 `backend/alembic/versions/`，暂存 `.superpowers/sdd/parked/`）
+- 测试：`backend/tests/geo_generate/test_repositories.py`
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_repositories.py \
+  -k "image_list"
+```
+
 ## 2026-08-06 素材列表返回 oss_id
 
 ### 变更摘要

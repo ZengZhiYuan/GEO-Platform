@@ -77,7 +77,7 @@ def list_images(
         db.execute(
             select(KbImage)
             .where(*conditions)
-            .order_by(KbImage.sort_order.asc(), KbImage.id.asc())
+            .order_by(KbImage.updated_at.desc(), KbImage.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
