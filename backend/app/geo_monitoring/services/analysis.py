@@ -11,6 +11,7 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -18,6 +19,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     select,
     text,
 )
@@ -126,6 +128,41 @@ class AgentExecution(BaseModel):
     finished_at: Mapped[datetime | None] = mapped_column(
         DateTime(), nullable=True
     )
+
+
+class LLMCallLog(BaseModel):
+    __tablename__ = "geo_llm_call_log"
+    __table_args__ = (
+        CheckConstraint(
+            "error_category IN "
+            "('timeout', 'rate_limited', 'network', 'provider', 'parse', 'validation')",
+            name="ck_geo_llm_call_log_category",
+        ),
+        UniqueConstraint("run_id", "request_id", name="uq_geo_llm_call_log_run_request"),
+        Index("ix_geo_llm_call_log_run", "run_id"),
+    )
+
+    # 按 spec：run_id 不加外键，仅普通索引列
+    run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    agent_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    platform_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    template_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    prompt_version: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    error_category: Mapped[str] = mapped_column(String(20), nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rendered_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    repair_attempted: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
 
 
 # 递归将 Decimal、datetime 等转为 JSON 可序列化值
