@@ -15,19 +15,11 @@ from app.geo_generate.services.task_inputs import material_input_hash
 
 
 _AI_CONTENT_BY_KEY = {
-    "brand.basic_info.introduction": "AI 品牌介绍",
-    "brand.basic_info.founded_at": "2000年",
-    "brand.basic_info.headquarters": "杭州",
-    "brand.basic_info.official_website": "https://example.com",
-    "brand.positioning.slogan": "AI 口号",
-    "brand.positioning.target_audience": "AI 受众",
-    "brand.positioning.differentiation": "AI 差异化",
-    "brand.product.core_products": "AI 核心产品",
-    "brand.product.product_highlights": "AI 卖点",
-    "brand.service.service_scope": "AI 服务范围",
-    "brand.service.service_promise": "AI 服务承诺",
-    "brand.strength.honors": "AI 荣誉",
-    "brand.strength.milestones": "AI 历程",
+    "brand.perspective": "AI 品牌视角",
+    "brand.sales": "AI 销售视角",
+    "brand.reviews": "AI 好评素材",
+    "brand.official_materials": "AI 官方宣传物料",
+    "brand.redlines": "AI 红线事件",
 }
 
 
@@ -107,7 +99,7 @@ def test_ai_summary_success_writes_ai_revisions_and_success_task(
     ai_summary_llm.generate_text.assert_called_once()
     call_kwargs = ai_summary_llm.generate_text.call_args.kwargs
     assert "素材全文：宋城演艺与主题公园。" in call_kwargs["user_prompt"]
-    assert "## 品牌介绍" in call_kwargs["user_prompt"]
+    assert "# 品牌视角" in call_kwargs["user_prompt"]
 
 
 def test_ai_summary_overwrites_manual_locked_and_sets_auto(
@@ -125,7 +117,7 @@ def test_ai_summary_overwrites_manual_locked_and_sets_auto(
                 {
                     leaf.kb_key: (
                         "人工锁定介绍"
-                        if leaf.kb_key == "brand.basic_info.introduction"
+                        if leaf.kb_key == "brand.perspective"
                         else f"人工-{leaf.title}"
                     )
                     for leaf in KNOWLEDGE_TEMPLATE
@@ -136,7 +128,7 @@ def test_ai_summary_overwrites_manual_locked_and_sets_auto(
     assert put_body["code"] == 0
 
     intro = db.scalar(
-        select(BrandKbItem).where(BrandKbItem.kb_key == "brand.basic_info.introduction")
+        select(BrandKbItem).where(BrandKbItem.kb_key == "brand.perspective")
     )
     assert intro.update_mode == "manual_locked"
     manual_revision_id = intro.current_revision_id
@@ -153,7 +145,7 @@ def test_ai_summary_overwrites_manual_locked_and_sets_auto(
     assert intro.current_revision_id != manual_revision_id
     revision = db.get(BrandKbRevision, intro.current_revision_id)
     assert revision.origin_type == "ai"
-    assert revision.content == "AI 品牌介绍"
+    assert revision.content == "AI 品牌视角"
     # 历史人工版本保留
     assert db.get(BrandKbRevision, manual_revision_id) is not None
 
@@ -162,7 +154,7 @@ def test_ai_summary_empty_llm_block_clears_item(
     client, db, ready_material, ai_summary_llm
 ):
     ai_summary_llm.generate_text.return_value = _ai_md(
-        clear_keys={"brand.basic_info.introduction"}
+        clear_keys={"brand.perspective"}
     )
 
     # 先写入一项内容，再被 AI 清空
@@ -174,7 +166,7 @@ def test_ai_summary_empty_llm_block_clears_item(
                 {
                     leaf.kb_key: (
                         "将被清空"
-                        if leaf.kb_key == "brand.basic_info.introduction"
+                        if leaf.kb_key == "brand.perspective"
                         else f"保留-{leaf.title}"
                     )
                     for leaf in KNOWLEDGE_TEMPLATE
@@ -191,7 +183,7 @@ def test_ai_summary_empty_llm_block_clears_item(
     assert body["data"]["status"] == "success"
 
     intro = db.scalar(
-        select(BrandKbItem).where(BrandKbItem.kb_key == "brand.basic_info.introduction")
+        select(BrandKbItem).where(BrandKbItem.kb_key == "brand.perspective")
     )
     assert intro.status == "empty"
     assert intro.update_mode == "auto"
@@ -243,7 +235,7 @@ def test_ai_summary_incomplete_llm_md_fails_without_knowledge_mutation(
         {
             leaf.kb_key: (
                 "保留介绍"
-                if leaf.kb_key == "brand.basic_info.introduction"
+                if leaf.kb_key == "brand.perspective"
                 else f"保留-{leaf.title}"
             )
             for leaf in KNOWLEDGE_TEMPLATE
@@ -265,10 +257,8 @@ def test_ai_summary_incomplete_llm_md_fails_without_knowledge_mutation(
     }
     revisions_before = db.scalar(select(func.count()).select_from(BrandKbRevision))
 
-    # 仅含一个模板标题，其余叶标题整块缺失（不是空正文）
-    ai_summary_llm.generate_text.return_value = (
-        "# 品牌基本信息\n\n## 品牌介绍\n\n不完整输出\n"
-    )
+    # 仅含一个模板标题，其余标题整块缺失（不是空正文）
+    ai_summary_llm.generate_text.return_value = "# 品牌视角\n\n不完整输出\n"
 
     body = client.post(
         _ai_url(ready_material.project_id),
@@ -345,7 +335,7 @@ def test_ai_summary_unchanged_content_still_unlocks_manual_locked(
     assert put_body["code"] == 0
 
     intro = db.scalar(
-        select(BrandKbItem).where(BrandKbItem.kb_key == "brand.basic_info.introduction")
+        select(BrandKbItem).where(BrandKbItem.kb_key == "brand.perspective")
     )
     assert intro.update_mode == "manual_locked"
     locked_revision_id = intro.current_revision_id
