@@ -986,6 +986,10 @@ class BrandResultRead(BaseModel):
     first_position: int | None
     sentiment: str | None
     context_json: dict[str, Any]
+    # Run 冻结的品牌展示名（RunBrandScope.display_name_snapshot）。
+    brand_name: str | None = None
+    # 该品牌在该回答中的名次（canonical ObservationBrand.rank_no）。
+    rank: int | None = None
 
 
 class AnswerRead(BaseModel):
