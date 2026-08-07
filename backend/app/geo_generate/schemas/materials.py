@@ -26,7 +26,7 @@ class MaterialCreate(BaseModel):
 
 
 class MaterialListItem(BaseModel):
-    """列表出站：不含 parsed_content / oss_id / content_hash / source_url。"""
+    """列表出站：含 oss_id；不含 parsed_content / content_hash / source_url。"""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -36,6 +36,7 @@ class MaterialListItem(BaseModel):
     name: str
     material_type: str
     file_size_bytes: int
+    oss_id: str | None
     status: MaterialStatus
     error_message: str | None
     parsed_at: datetime | None
@@ -44,7 +45,6 @@ class MaterialListItem(BaseModel):
 
 
 class MaterialDetail(MaterialListItem):
-    oss_id: str | None
     source_url: str | None
     parsed_content: str | None
     content_hash: str | None
