@@ -241,3 +241,71 @@ def test_run_analysis_with_failing_llm_writes_llm_call_log(session_factory):
             assert any(row.agent_code == "source_domain_classifier" for row in rows)
     finally:
         shutdown_id_generator()
+
+
+def _seed_log_rows(session_factory, run_id: int) -> None:
+    with session_factory() as db:
+        for i, (agent, category) in enumerate(
+            [
+                ("assess_risk", "timeout"),
+                ("generate_insights", "parse"),
+                ("classify_recommendation", "provider"),
+            ],
+            start=1,
+        ):
+            db.add(
+                LLMCallLog(
+                    run_id=run_id,
+                    agent_code=agent,
+                    platform_code="qwen",
+                    template_key=agent,
+                    request_id=f"req-{i}",
+                    prompt_version="1.0",
+                    error_category=category,
+                    error_message=f"err-{category}",
+                    rendered_prompt=f"prompt-{i}",
+                    raw_response=f"raw-{i}",
+                    repair_attempted=False,
+                    attempts=1,
+                    started_at=datetime(2026, 8, 7, 10, 0, 0),
+                    finished_at=datetime(2026, 8, 7, 10, 0, 1),
+                )
+            )
+        db.commit()
+
+
+def test_list_llm_call_logs_paginates_and_filters(client, session_factory):
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run_id = seeded["run_id"]
+    _seed_log_rows(session_factory, run_id)
+
+    response = client.get(
+        f"/api/geo-monitoring/runs/{run_id}/llm-call-logs",
+        params={"agent_code": "assess_risk"},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["code"] == 0
+    assert body["data"]["total"] == 1
+    item = body["data"]["items"][0]
+    assert item["agent_code"] == "assess_risk"
+    assert item["error_category"] == "timeout"
+    assert item["rendered_prompt"] == "prompt-1"
+    assert item["raw_response"] == "raw-1"
+    assert item["started_at"].startswith("2026-08-07")
+
+    response = client.get(
+        f"/api/geo-monitoring/runs/{run_id}/llm-call-logs",
+        params={"error_category": "parse", "page_size": 1},
+    )
+    assert response.json()["data"]["total"] == 1
+    assert response.json()["data"]["items"][0]["agent_code"] == "generate_insights"
+
+
+def test_list_llm_call_logs_404_for_missing_run(client):
+    # 项目契约：业务异常统一 HTTP 200 + 非零 code（见 app/core/exceptions.py）；
+    # 不存在的 Run 由 get_run 抛 BusinessException(code=40400)，全库沿用该约定。
+    response = client.get("/api/geo-monitoring/runs/999999/llm-call-logs")
+    assert response.status_code == 200
+    assert response.json()["code"] == 40400
