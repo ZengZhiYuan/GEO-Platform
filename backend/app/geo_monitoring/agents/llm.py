@@ -118,7 +118,7 @@ class AgentLLMFailure:
 
 @dataclass(frozen=True)
 class LLMCallFailureRecord:
-    run_id: int
+    run_id: int | None
     agent_code: str
     platform_code: str | None
     template_key: str

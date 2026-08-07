@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -27,12 +29,14 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.core.config import Settings
+from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
 from app.geo_monitoring.adapters.errors import REDACTED, sanitize_message
 from app.geo_monitoring.agents.llm import (
     AgentLLMClient,
     AgentLLMConfig,
+    LLMCallFailureRecord,
     UnconfiguredAgentLLMClient,
     create_agent_llm_client,
 )
@@ -57,6 +61,8 @@ from app.models.base import BaseModel
 JSON_VALUE = JSONB().with_variant(
     __import__("sqlalchemy", fromlist=["JSON"]).JSON(), "sqlite"
 )
+
+logger = logging.getLogger(__name__)
 
 _ANALYSIS_ERROR_SECRET_PATTERNS = (
     re.compile(r"sk-[A-Za-z0-9_-]+"),
@@ -165,6 +171,45 @@ class LLMCallLog(BaseModel):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
 
 
+class DbLLMFailureSink:
+    """把 LLM 失败调用记录写入 geo_llm_call_log（独立短会话、失败不抛）。"""
+
+    def __init__(
+        self, session_factory: Callable[[], Session] | None = None
+    ) -> None:
+        self._session_factory = session_factory or SessionLocal
+
+    def __call__(self, record: LLMCallFailureRecord) -> None:
+        # 无 run 上下文的失败不落库：sink 只记录分析链路失败
+        if record.run_id is None:
+            return
+        try:
+            db = self._session_factory()
+            try:
+                existing = db.execute(
+                    select(LLMCallLog).where(
+                        LLMCallLog.run_id == record.run_id,
+                        LLMCallLog.request_id == record.request_id,
+                        LLMCallLog.is_deleted.is_(False),
+                    )
+                ).scalar_one_or_none()
+                if existing is None:
+                    db.add(LLMCallLog(**asdict(record)))
+                else:
+                    for key, value in asdict(record).items():
+                        setattr(existing, key, value)
+                db.commit()
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "llm failure log write failed run_id=%s request_id=%s",
+                record.run_id,
+                record.request_id,
+                exc_info=True,
+            )
+
+
 # 递归将 Decimal、datetime 等转为 JSON 可序列化值
 def _json_default(value: Any) -> Any:
     if isinstance(value, Decimal):
@@ -213,6 +258,7 @@ def build_agent_llm_config(settings: Settings | None = None) -> AgentLLMConfig:
         provider=cfg.AGENT_LLM_PROVIDER,
         timeout_seconds=float(cfg.AGENT_LLM_TIMEOUT_SECONDS),
         max_attempts=cfg.AGENT_LLM_MAX_ATTEMPTS,
+        max_failure_log_chars=cfg.LLM_FAILURE_LOG_MAX_CHARS,
     )
 
 
@@ -235,7 +281,10 @@ def resolve_agent_llm_client(
         missing.append("AGENT_LLM_MODEL")
     if missing:
         return UnconfiguredAgentLLMClient(missing_fields=tuple(missing))
-    return create_agent_llm_client(build_agent_llm_config(settings))
+    sink: Callable[[LLMCallFailureRecord], None] | None = None
+    if cfg.LLM_FAILURE_LOG_ENABLED:
+        sink = DbLLMFailureSink()
+    return create_agent_llm_client(build_agent_llm_config(settings), failure_sink=sink)
 
 
 def summarize_analysis_llm_failures(
