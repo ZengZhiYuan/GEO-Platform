@@ -1,6 +1,6 @@
 """品牌知识 API：整份 Markdown 读取与整体保存、AI 归纳同步执行。
 
-- GET：首次访问幂等初始化固定模板，返回整份 md。
+- GET：首次访问幂等初始化固定模板，返回整份 md（一级 # 标题）。
 - PUT：接收整份 md，解析回各知识项后逐项保存。
 - POST ai-summaries：勾选 ready 素材，同步认领并执行到终态 success/failed。
 """

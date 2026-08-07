@@ -8,19 +8,11 @@ from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask, B
 from app.geo_generate.services.knowledge_md import render_knowledge_markdown
 
 _FULL_CONTENT_BY_KEY = {
-    "brand.basic_info.introduction": "杭州宋城位于杭州西湖之南。",
-    "brand.basic_info.founded_at": "1999年",
-    "brand.basic_info.headquarters": "浙江省杭州市",
-    "brand.basic_info.official_website": "https://www.songcn.com",
-    "brand.positioning.slogan": "给我一天，还你千年",
-    "brand.positioning.target_audience": "游客与研学团体",
-    "brand.positioning.differentiation": "大型实景演艺与主题公园结合",
-    "brand.product.core_products": "《宋城千古情》",
-    "brand.product.product_highlights": "沉浸式演出体验",
-    "brand.service.service_scope": "演艺与旅游服务",
-    "brand.service.service_promise": "品质服务与安全保障",
-    "brand.strength.honors": "国家5A级旅游景区",
-    "brand.strength.milestones": "全国多地连锁发展",
+    "brand.perspective": "杭州宋城位于杭州西湖之南。",
+    "brand.sales": "面向游客与渠道的销售话术要点。",
+    "brand.reviews": "游客好评摘要。",
+    "brand.official_materials": "官方宣传物料摘要。",
+    "brand.redlines": "需规避的红线事件说明。",
 }
 
 
@@ -38,7 +30,7 @@ def test_get_knowledge_items_initializes_template_once(client, db, project_id, t
     assert first["data"] == second["data"]
     count = db.scalar(select(func.count()).select_from(BrandKbItem))
     assert count == len(KNOWLEDGE_TEMPLATE)
-    assert count == 13
+    assert count == 5
 
 
 def test_get_knowledge_items_returns_full_markdown(client, project_id, target_brand_id):
@@ -49,10 +41,11 @@ def test_get_knowledge_items_returns_full_markdown(client, project_id, target_br
     assert body["code"] == 0
     md = body["data"]
     assert isinstance(md, str)
-    assert "# 基本信息" in md
-    assert "# 企业实力" in md
+    assert "# 品牌视角" in md
+    assert "# 红线事件" in md
+    assert "## " not in md
     for leaf in KNOWLEDGE_TEMPLATE:
-        assert f"## {leaf.title}" in md
+        assert f"# {leaf.title}" in md
 
 
 def test_put_knowledge_items_saves_edited_items(client, db, project_id, target_brand_id):
@@ -65,7 +58,7 @@ def test_put_knowledge_items_saves_edited_items(client, db, project_id, target_b
     assert len(result["task_ids"]) == len(KNOWLEDGE_TEMPLATE)
     assert result["warnings"] == []
 
-    item = db.scalar(select(BrandKbItem).where(BrandKbItem.kb_key == "brand.basic_info.introduction"))
+    item = db.scalar(select(BrandKbItem).where(BrandKbItem.kb_key == "brand.perspective"))
     assert item.status == "active"
     assert item.update_mode == "manual_locked"
     assert item.current_revision_id is not None
@@ -90,12 +83,11 @@ def test_put_knowledge_items_is_idempotent(client, db, project_id, target_brand_
 def test_put_missing_block_keeps_existing_content(client, db, project_id, target_brand_id):
     path = f"/api/geo-generate/projects/{project_id}/brand-kb/knowledge-items"
     client.put(path, json={"content": _full_md()})
-    # 提交缺「成立时间」块的 md（其余模板项仍在）
+    # 提交缺「红线事件」块的 md（其余模板项仍在）
     content = dict(_FULL_CONTENT_BY_KEY)
-    del content["brand.basic_info.founded_at"]
-    # 故意用手工 md，跳过 founded_at 标题
+    del content["brand.redlines"]
     partial_leaves = [
-        leaf for leaf in KNOWLEDGE_TEMPLATE if leaf.kb_key != "brand.basic_info.founded_at"
+        leaf for leaf in KNOWLEDGE_TEMPLATE if leaf.kb_key != "brand.redlines"
     ]
     partial_template = tuple(
         KnowledgeTemplateLeaf(
@@ -111,24 +103,24 @@ def test_put_missing_block_keeps_existing_content(client, db, project_id, target
     response = client.put(path, json={"content": partial}).json()
     assert response["code"] == 0
     assert any(w["reason"] == "missing_block" for w in response["data"]["warnings"])
-    founded = db.scalar(
-        select(BrandKbItem).where(BrandKbItem.kb_key == "brand.basic_info.founded_at")
+    redlines = db.scalar(
+        select(BrandKbItem).where(BrandKbItem.kb_key == "brand.redlines")
     )
-    assert founded.status == "active"  # 缺块保留原内容
-    assert founded.current_revision_id is not None
+    assert redlines.status == "active"  # 缺块保留原内容
+    assert redlines.current_revision_id is not None
 
 
 def test_put_empty_content_clears_item(client, db, project_id, target_brand_id):
     path = f"/api/geo-generate/projects/{project_id}/brand-kb/knowledge-items"
     client.put(path, json={"content": _full_md()})
-    # 品牌介绍正文置空，其余不变
+    # 品牌视角正文置空，其余不变
     content = dict(_FULL_CONTENT_BY_KEY)
-    content["brand.basic_info.introduction"] = ""
+    content["brand.perspective"] = ""
     cleared = render_knowledge_markdown(KNOWLEDGE_TEMPLATE, content)
     response = client.put(path, json={"content": cleared}).json()
     assert response["code"] == 0
     intro = db.scalar(
-        select(BrandKbItem).where(BrandKbItem.kb_key == "brand.basic_info.introduction")
+        select(BrandKbItem).where(BrandKbItem.kb_key == "brand.perspective")
     )
     assert intro.status == "empty"
     assert intro.update_mode == "auto"
@@ -139,7 +131,7 @@ def test_put_empty_content_clears_item(client, db, project_id, target_brand_id):
 
 def test_put_unknown_block_is_ignored(client, db, project_id, target_brand_id):
     path = f"/api/geo-generate/projects/{project_id}/brand-kb/knowledge-items"
-    md = _full_md() + "\n\n# 额外分组\n\n## 模板外标题\n\n不应保存"
+    md = _full_md() + "\n\n# 模板外标题\n\n不应保存"
     response = client.put(path, json={"content": md}).json()
     assert response["code"] == 0
     assert any(w["reason"] == "unknown_block" for w in response["data"]["warnings"])
@@ -155,7 +147,7 @@ def test_put_blank_content_rejected(client, project_id, target_brand_id):
 def test_knowledge_items_rejects_unknown_project(client):
     path = "/api/geo-generate/projects/999999/brand-kb/knowledge-items"
     assert client.get(path).json()["code"] == 40400
-    assert client.put(path, json={"content": "# 基本信息"}).json()["code"] == 40400
+    assert client.put(path, json={"content": "# 品牌视角"}).json()["code"] == 40400
 
 
 def test_put_creates_pending_task_without_ai_revision(client, db, project_id, target_brand_id):
