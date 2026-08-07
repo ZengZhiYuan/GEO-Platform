@@ -231,6 +231,8 @@ def _serialize_brand_results(
                 first_position=brand.first_position,
                 sentiment=brand.sentiment_label,
                 context_json={},
+                brand_name=scope.display_name_snapshot,
+                rank=brand.rank_no,
             )
         )
     return rows
