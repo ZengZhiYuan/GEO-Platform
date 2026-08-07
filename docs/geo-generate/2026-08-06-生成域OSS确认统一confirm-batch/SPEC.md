@@ -117,7 +117,7 @@ Red-Green；SQLite + fake OSS；禁止打真实中台。
 
 - 本目录 `SPEC.md` / `PLAN.md` 齐全
 - 更新旧 OSS SPEC 生成域编排与测试要求
-- 更新 [`../2026-08-05-品牌知识库API设计/SPEC.md`](../2026-08-05-品牌知识库API设计/SPEC.md) 相关句
+- 更新 [`../品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md`](../品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md) 相关句
 - 更新 [`../FEATURE_CHANGES.md`](../FEATURE_CHANGES.md)
 - 更新 [`../API接口文档.md`](../API接口文档.md) 中素材/Logo「单对象 confirm」表述（若有）
 - 相关 pytest 通过并按实际输出汇报

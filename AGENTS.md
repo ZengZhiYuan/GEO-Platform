@@ -17,7 +17,7 @@ GEO-Platform 是后端优先的 AI 应用监测平台：按 `Prompt × Platform`
 | 生产安全、鉴权/租户、配置 fail-fast、镜像、部署、ready、smoke | 当前代码与测试、README、API 文档和采集生命周期；`docs/superpowers/plans/2026-06-30-production-readiness-remediation.md` 仅作为已完成基线记录与历史审计入口 |
 | `collection_source=molizhishu`、ProviderBatch、task/subTask、callback、轮询、regionCode、screenshot、停止监测 | 当前代码与测试、API 文档、采集生命周期和最新 change-note；现有链路优先复用，历史 Aidso 只做数据与迁移兼容 |
 | 普通接口、分析、调度、报告、页面聚合 | 从当前代码与同模块测试定位，按影响局部读取 API 文档、原型映射、生命周期或操作手册 |
-| 品牌知识库、生成文章工作台、作品引用追踪等 GEO 生成与分析 | `docs/geo-generate/` 下对应功能目录的 `SPEC.md` / `PLAN.md`，以及 `docs/geo-generate/FEATURE_CHANGES.md`；再按影响局部读取代码与测试 |
+| 品牌知识库、生成文章工作台、作品引用追踪等 GEO 生成与分析 | `docs/geo-generate/品牌知识库/`、`docs/geo-generate/生成文章工作台/` 等分组目录下对应功能主题的 `SPEC.md` / `PLAN.md`，以及 `docs/geo-generate/FEATURE_CHANGES.md`；再按影响局部读取代码与测试 |
 | 代码审核 | 先读 `docs/代码审核要求.md`，再检查工作树与目标差异；默认只报告，不修改 |
 
 新增或改造接口前必须局部读取 API 文档；写测试前先读同模块测试与 fixture。大型计划只读摘要、当前任务和验收段落，不一次性通读。
@@ -111,10 +111,11 @@ $env:PYTHONUTF8 = "1"
 
 品牌知识库、生成文章工作台、作品引用追踪等 GEO 生成与分析相关文档统一维护在 `docs/geo-generate/`：
 
-- **目录命名：** 功能文档目录必须使用 `YYYY-MM-DD-中文功能名` 格式，日期取该功能首次形成规格或实施计划的日期；标准文件统一命名为 `SPEC.md` 和 `PLAN.md`。
-- **开发前置：** 新功能开发前，必须在 `docs/geo-generate/YYYY-MM-DD-中文功能名/` 创建并确认 `SPEC.md`；规格确认后必须在同一目录创建 `PLAN.md`，再开始开发。
+- **分组目录：** 按产品能力分组存放，当前为 `品牌知识库/`、`生成文章工作台/`；跨能力共用文档（如 `FEATURE_CHANGES.md`、`API接口文档.md`、`apifox/`、生成域 OSS 主题）保留在 `docs/geo-generate/` 根下。
+- **目录命名：** 功能主题目录必须使用 `YYYY-MM-DD-中文功能名` 格式，日期取该功能首次形成规格或实施计划的日期；标准文件统一命名为 `SPEC.md` 和 `PLAN.md`。主题目录放在对应分组目录下（例如 `docs/geo-generate/品牌知识库/YYYY-MM-DD-中文功能名/`）。
+- **开发前置：** 新功能开发前，必须在对应分组目录下创建 `YYYY-MM-DD-中文功能名/` 并确认 `SPEC.md`；规格确认后必须在同一目录创建 `PLAN.md`，再开始开发。
 - **变更记录：** 存在功能或行为变化时，同步更新 `docs/geo-generate/FEATURE_CHANGES.md`。该文件是面向用户的功能和行为变更的唯一记录；每次功能变更都应至少包含变更摘要、影响范围和验证方式。
-- **局部检查：** 每次产生或修改 `docs/geo-generate/` 下文档时，都应执行局部目录检查（目录命名、`SPEC.md` / `PLAN.md` 是否齐全、`FEATURE_CHANGES.md` 是否已同步、内部引用是否有效）。
+- **局部检查：** 每次产生或修改 `docs/geo-generate/` 下文档时，都应执行局部目录检查（分组与主题目录命名、`SPEC.md` / `PLAN.md` 是否齐全、`FEATURE_CHANGES.md` 是否已同步、内部引用是否有效）。
 
 ## 最小验证命令
 

@@ -19,7 +19,7 @@
 - 不修改前端；报告侧 `get_oss_client()` 行为与 `OSS_*` 账号键语义不变。
 - Commit 步骤仅在用户明确要求提交时执行。
 - 实现交付时同步 `FEATURE_CHANGES.md` 与本目录局部检查（`SPEC.md` / `PLAN.md` 齐全）。
-- 涉及业务规则变化时，同步更新 `docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md`（§3.0 等已先修订）。
+- 涉及业务规则变化时，同步更新 `docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md`（§3.0 等已先修订）。
 
 ## File Structure
 
@@ -38,7 +38,7 @@
 | `backend/app/geo_generate/services/oss_confirmation.py` | 可选：批量 confirm 编排 helper（若 assets 内联更短则可不抽） |
 | `backend/tests/geo_generate/test_asset_api.py` | 改写部分成功；整批失败；`image_ids`>50 |
 | `backend/tests/geo_generate/test_competitor_api.py` | 竞品删图 >50 |
-| `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md` | §5/§9 语义同步 |
+| `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md` | §5/§9 语义同步 |
 | `docs/geo-generate/API接口文档.md` | 图片创建/删除契约 |
 | `docs/geo-generate/FEATURE_CHANGES.md` | 面向用户变更 |
 | `docs/geo-generate/apifox/` | 若导出脚本覆盖则重导 openapi |
@@ -646,8 +646,8 @@ Expected: PASS
 ### Task 6: 文档与变更记录
 
 **Files:**
-- Modify: `docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md`（**已先更新** §3.0 / MAT-001A / MAT-024 / IMG-012 / IMG-013 / CMP-012 / §18 / §19；实现过程若契约再变须同步回写）
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`（§5.1 流程、§5.2 短事务、§9.2 图片创建、验收条：去掉部分成功；改为 confirm-batch 整批原子；`image_ids` 1..50；删除 TODO 指向本主题已实现）
+- Modify: `docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md`（**已先更新** §3.0 / MAT-001A / MAT-024 / IMG-012 / IMG-013 / CMP-012 / §18 / §19；实现过程若契约再变须同步回写）
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md`（§5.1 流程、§5.2 短事务、§9.2 图片创建、验收条：去掉部分成功；改为 confirm-batch 整批原子；`image_ids` 1..50；删除 TODO 指向本主题已实现）
 - Modify: `docs/geo-generate/API接口文档.md`（图片创建响应、`image_ids` 上限、OSS 说明）
 - Modify: `docs/geo-generate/FEATURE_CHANGES.md`（置顶本主题变更摘要 / 影响范围 / 验证命令）
 - Modify: `docs/geo-generate/apifox/geo-generate.openapi.json`（若有导出脚本则运行脚本重生成，勿手改与脚本冲突的字段）
@@ -661,8 +661,8 @@ Expected: PASS
 - `docs/geo-generate/API接口文档.md` §2.8：出参表 `failed` 字段与「外层 `code=0` 表示请求已受理，不代表全部成功；前端按 `failed` 逐张提示」说明 → 删除
 - `docs/geo-generate/API接口文档.md` §3.3 路由表：「批量创建图片并**逐张确认 OSS**」→「批量创建图片，一次 `confirm-batch` 整批原子」
 - `docs/geo-generate/API接口文档.md` §7 图片创建/删除：`image_ids` 上限 100→50；删除响应语义
-- `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md` §5.2 事务边界：「一次 OSS confirm」/「单张失败不影响其它图片（部分成功，见 §9.2）」→ 整批原子
-- `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md` §5.4 与 §11：两处「OSS delete 客户端 TODO」→ 本主题已实现 `delete-batch`（≤50）
+- `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md` §5.2 事务边界：「一次 OSS confirm」/「单张失败不影响其它图片（部分成功，见 §9.2）」→ 整批原子
+- `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md` §5.4 与 §11：两处「OSS delete 客户端 TODO」→ 本主题已实现 `delete-batch`（≤50）
 - `docs/geo-generate/apifox/geo-generate.openapi.json`：`ImageDelete.image_ids` `maxItems: 100 → 50`；`ImageCreateResult` 移除 `failed`（经 `export_openapi.py` 重导，勿手改与脚本冲突的字段）
 - [ ] **Step 3: 回归测试**
 

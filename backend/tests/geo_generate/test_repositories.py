@@ -492,6 +492,55 @@ def test_image_list_filters_by_group_and_all_and_null(db):
     assert remaining_items[0].id == ungrouped.id
 
 
+def test_image_list_order_by_updated_at_desc_id_desc(db):
+    from datetime import timedelta
+
+    from app.core.timezone import now_store
+
+    project, brand = _seed_project_and_target(db)
+    img1 = image_repo.create_image(
+        db,
+        project_id=project.id,
+        brand_id=brand.id,
+        group_id=None,
+        file_name="a.png",
+        oss_id="oss-order-1",
+    )
+    img2 = image_repo.create_image(
+        db,
+        project_id=project.id,
+        brand_id=brand.id,
+        group_id=None,
+        file_name="b.png",
+        oss_id="oss-order-2",
+    )
+    img3 = image_repo.create_image(
+        db,
+        project_id=project.id,
+        brand_id=brand.id,
+        group_id=None,
+        file_name="c.png",
+        oss_id="oss-order-3",
+    )
+    db.commit()
+
+    # 新建时 updated_at 相近，按 id DESC 兜底 → 最新创建的排最前
+    items, total = image_repo.list_images(
+        db, project_id=project.id, brand_id=brand.id, page=1, page_size=10
+    )
+    assert total == 3
+    assert [item.id for item in items] == [img3.id, img2.id, img1.id]
+
+    # 更新最早的 img1，使其 updated_at 最新 → 跃至队首，验证 updated_at 为主排序键
+    img1.updated_at = now_store() + timedelta(seconds=5)
+    db.add(img1)
+    db.commit()
+    reordered, _ = image_repo.list_images(
+        db, project_id=project.id, brand_id=brand.id, page=1, page_size=10
+    )
+    assert [item.id for item in reordered] == [img1.id, img3.id, img2.id]
+
+
 def test_link_create_list_and_soft_delete(db):
     project, brand = _seed_project_and_target(db)
     link = link_repo.create_link(

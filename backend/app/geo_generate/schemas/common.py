@@ -11,6 +11,7 @@ class MaterialStatus(StrEnum):
     PENDING = "pending"
     PARSING = "parsing"
     READY = "ready"
+    USED = "used"
     PARSE_FAILED = "parse_failed"
     DELETING = "deleting"
     DELETED = "deleted"
