@@ -14,7 +14,8 @@ from app.core.timezone import now_store
 from app.geo_generate.models import BrandMaterial
 from app.geo_generate.repositories import materials as material_repo
 from app.geo_generate.schemas.materials import MaterialCreate
-from app.geo_generate.services import knowledge as knowledge_service
+# 临时停用删除联动品牌知识重建；恢复时打开此 import
+# from app.geo_generate.services import knowledge as knowledge_service
 from app.geo_generate.services.knowledge_base import (
     KnowledgeBaseClient,
     KnowledgeBaseError,
@@ -30,7 +31,8 @@ from app.geo_generate.services.parsers import (
     parse_material_content as default_parse_material_content,
 )
 from app.geo_generate.services.scope import require_target_brand
-from app.geo_generate.services.task_inputs import material_input_hash, sha256_text
+# material_input_hash 已临时停用（删除联动重建）
+from app.geo_generate.services.task_inputs import sha256_text
 from app.geo_generate.services.vectorize import (
     clear_material_vector,
     execute_material_vectorize,
@@ -346,26 +348,28 @@ def accept_material_deletion(
             task_status="failed",
         )
 
-    remaining = material_repo.list_ready_materials_excluding(
-        db,
-        project_id=project_id,
-        brand_id=brand.id,
-        exclude_id=material_id,
-    )
-    source_ids, input_hash = material_input_hash(remaining)
-    task = knowledge_service.execute_material_deleted_rebuild(
-        db,
-        project_id=project_id,
-        brand_id=brand.id,
-        trigger_id=material_id,
-        source_material_ids=source_ids,
-        input_hash=input_hash,
-        llm=llm,
-    )
+    # 临时停用：删除素材后不再自动触发品牌知识重建任务（kb_rebuild/material_deleted）。
+    # 清理远端向量后直接落 deleted；恢复时打开下面注释并传入 task 结果。
+    # remaining = material_repo.list_ready_materials_excluding(
+    #     db,
+    #     project_id=project_id,
+    #     brand_id=brand.id,
+    #     exclude_id=material_id,
+    # )
+    # source_ids, input_hash = material_input_hash(remaining)
+    # task = knowledge_service.execute_material_deleted_rebuild(
+    #     db,
+    #     project_id=project_id,
+    #     brand_id=brand.id,
+    #     trigger_id=material_id,
+    #     source_material_ids=source_ids,
+    #     input_hash=input_hash,
+    #     llm=llm,
+    # )
     return _finalize_deleted_material(
         db,
         project_id=project_id,
         material_id=material_id,
-        task_id=task.id,
-        task_status=task.status,
+        task_id=None,
+        task_status="success",
     )

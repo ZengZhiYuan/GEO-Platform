@@ -219,6 +219,9 @@ def test_material_detail_rejects_cross_project(client, ready_material, other_pro
     assert body["code"] == 40400
 
 
+@pytest.mark.skip(
+    reason="临时停用：删除素材后不再自动触发品牌知识重建（material_deleted），恢复后移除"
+)
 def test_delete_material_sync_rebuild_success(
     client, db, ready_materials, fake_oss, fake_llm
 ):
@@ -249,6 +252,9 @@ def test_delete_material_sync_rebuild_success(
     assert all(item.status == "active" for item in items)
 
 
+@pytest.mark.skip(
+    reason="临时停用：删除素材后自动重建已注释，恢复后移除"
+)
 def test_delete_last_material_skips_llm_and_clears_knowledge(
     client, db, ready_material, fake_oss, fake_llm
 ):
@@ -270,6 +276,9 @@ def test_delete_last_material_skips_llm_and_clears_knowledge(
     assert all(item.current_revision_id is None for item in items)
 
 
+@pytest.mark.skip(
+    reason="临时停用：删除素材后自动重建已注释，恢复后移除"
+)
 def test_delete_last_material_cross_generation_same_empty_hash_clears_again(
     client, db, target_brand, fake_oss, fake_llm
 ):
@@ -344,6 +353,9 @@ def test_delete_last_material_cross_generation_same_empty_hash_clears_again(
     assert all(item.current_revision_id is None for item in items)
 
 
+@pytest.mark.skip(
+    reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
+)
 def test_delete_material_llm_failure_sets_deletion_failed(
     client, db, ready_materials, fake_oss, fake_llm
 ):
@@ -377,6 +389,9 @@ def test_delete_material_oss_failure_keeps_ready(client, db, ready_material, fai
     assert db.scalar(select(func.count()).select_from(BrandKbTask)) == 0
 
 
+@pytest.mark.skip(
+    reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
+)
 def test_delete_material_deleting_pending_runs_to_deleted(
     client, db, deleting_material_with_task, fake_oss, fake_llm
 ):
@@ -405,6 +420,9 @@ def test_delete_material_deleted_returns_accepted_false(client, deleted_material
     fake_oss.delete.assert_not_called()
 
 
+@pytest.mark.skip(
+    reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
+)
 def test_delete_material_deletion_failed_retries_without_oss(
     client, db, deletion_failed_material, fake_oss, fake_llm
 ):
@@ -432,6 +450,9 @@ def test_delete_material_rejects_non_ready(client, pending_material):
     assert body["code"] == 40941
 
 
+@pytest.mark.skip(
+    reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
+)
 def test_delete_material_reuses_pending_task_by_hash_and_runs(
     client, db, ready_materials, fake_oss, fake_llm
 ):
@@ -471,6 +492,9 @@ def test_delete_material_reuses_pending_task_by_hash_and_runs(
     fake_llm.generate_text.assert_not_called()
 
 
+@pytest.mark.skip(
+    reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
+)
 def test_delete_material_non_stale_rebuilding_returns_40943(
     client, db, target_brand, fake_oss, fake_llm
 ):
@@ -514,6 +538,9 @@ def test_delete_material_non_stale_rebuilding_returns_40943(
     assert material.status == "deleting"
 
 
+@pytest.mark.skip(
+    reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
+)
 def test_delete_material_llm_failure_then_retry_succeeds(
     client, db, ready_materials, fake_oss, fake_llm
 ):
@@ -731,6 +758,9 @@ def test_parse_skips_vectorize_when_non_stale_vectorizing(
     assert task.status == "vectorizing"
 
 
+@pytest.mark.skip(
+    reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
+)
 def test_delete_material_clears_vector_before_kb_rebuild(
     client, db, ready_materials, fake_oss, fake_llm, fake_kb
 ):
