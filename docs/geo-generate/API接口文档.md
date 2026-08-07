@@ -645,7 +645,7 @@ curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/mate
 
 品牌知识采用**整份 Markdown 读写**：GET 返回模板结构渲染的 md，PUT 提交整份 md，后端按模板标题解析回各知识项后逐项保存。
 
-固定模板定义在生成域代码（当前 13 个叶子项，分组如「基本信息」「品牌定位」「产品」「服务」「企业实力」）。首次 GET 幂等补齐缺失项（`status=empty`、`update_mode=auto`、`current_revision_id=null`），不覆盖已有项。
+固定模板定义在生成域代码（当前 5 个平行内容单元：品牌视角、销售视角、好评素材、官方宣传物料、红线事件；见 `品牌知识库/2026-08-07-品牌知识模板五视角重定义/`）。首次 GET 幂等补齐缺失项（`status=empty`、`update_mode=auto`、`current_revision_id=null`），不覆盖已有项，不删除旧键残留。
 
 ### 5.1 查询品牌知识（整份 Markdown）
 
@@ -657,9 +657,9 @@ curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/mate
 
 首次访问触发模板初始化。响应 `data` **直接为 Markdown 字符串**（仍由统一 `code`/`message` 包裹）：
 
-- `# {group_title}` 分组标题
-- `## {title}` 知识项标题，空行后为当前生效正文
-- 空知识项只渲染标题占位、正文为空，可直接回传编辑
+- `# {title}` 内容单元标题，空行后为当前生效正文
+- 空单元只渲染标题占位、正文为空，可直接回传编辑
+- 不使用 `##` 作为模板骨架
 
 **调用示例：**
 
@@ -673,7 +673,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/knowledge-item
 {
   "code": 0,
   "message": "success",
-  "data": "# 基本信息\n\n## 品牌介绍\n\n\n## 成立时间\n\n..."
+  "data": "# 品牌视角\n\n\n# 销售视角\n\n\n# 好评素材\n\n\n# 官方宣传物料\n\n\n# 红线事件\n"
 }
 ```
 
@@ -712,7 +712,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/knowledge-item
 ```bash
 curl -X PUT "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/knowledge-items" \
   -H "Content-Type: application/json" \
-  -d '{"content":"# 基本信息\n\n## 品牌介绍\n\n人工维护后的品牌介绍\n\n## 成立时间\n\n\n## 总部所在地\n\n\n## 官方网站\n\n# 品牌定位\n\n## 品牌口号\n\n\n## 目标受众\n\n\n## 差异化优势\n\n# 产品\n\n## 核心产品\n\n\n## 产品卖点\n\n# 服务\n\n## 服务范围\n\n\n## 服务承诺\n\n# 企业实力\n\n## 荣誉资质\n\n\n## 发展历程\n"}'
+  -d '{"content":"# 品牌视角\n\n人工维护后的品牌视角\n\n# 销售视角\n\n\n# 好评素材\n\n\n# 官方宣传物料\n\n\n# 红线事件\n"}'
 ```
 
 ---

@@ -1,5 +1,26 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-07 品牌知识模板五视角重定义
+
+### 变更摘要
+
+固定知识模板由原 13 叶子项（基本信息/品牌定位/产品/服务/企业实力）替换为 5 个平行内容单元：品牌视角、销售视角、好评素材、官方宣传物料、红线事件。整份 Markdown 协议改为仅用一级 `# {title}` 切块与渲染，不再输出/解析 `##` 模板骨架；正文内 `##` 及更深标题视为正文。无 DB migration、无旧键清理；旧 `kb_key` 行可能残留但不参与 GET/PUT/AI 读写。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/knowledge_template.py`、`services/knowledge_md.py`、`services/prompts.py`
+- 测试：`test_knowledge_md.py`、`test_knowledge_api.py`、`test_ai_summary_api.py`、`test_kb_task_api.py` 等
+- 文档：主题 `品牌知识库/2026-08-07-品牌知识模板五视角重定义/`（SPEC/PLAN）；`API接口文档.md` §5；`2026-08-05-品牌知识库API设计/SPEC.md` §8；本文件
+- 前端：本仓库不改 `frontend/`；若按旧 `##` 拼装需联调适配
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+```
+
+- 局部目录检查：主题含 SPEC/PLAN；本文件已同步；`git diff --check`
+
 ## 2026-08-07 素材已使用状态
 
 ### 变更摘要

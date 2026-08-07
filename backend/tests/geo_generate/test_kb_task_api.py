@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import func, select
 
+from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
 from app.geo_generate.models import BrandKbRevision, BrandKbTask, BrandMaterial
 from app.geo_generate.services.task_inputs import material_input_hash
 
@@ -72,7 +73,9 @@ def test_ai_summary_uses_only_selected_ready_materials(
     assert task.status == "success"
     assert task.retry_count == 0
     assert task.completed_at is not None
-    assert db.scalar(select(func.count()).select_from(BrandKbRevision)) == 13
+    assert db.scalar(select(func.count()).select_from(BrandKbRevision)) == len(
+        KNOWLEDGE_TEMPLATE
+    )
     fake_llm.generate_text.assert_called_once()
 
 
