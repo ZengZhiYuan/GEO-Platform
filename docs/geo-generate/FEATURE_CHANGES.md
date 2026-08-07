@@ -1,5 +1,29 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-07 知识库私有竞品隔离
+
+### 变更摘要
+
+知识库「添加竞品」新建/软删复活的 Brand 使用 `brand_type=kb_competitor`，不再出现在监测项目配置，也不进入监测分析/报告/采集的配置竞品范围。项目配置竞品仍为 `competitor`，「同步关注竞品」只消费该类。同名活动监测竞品可继续被添加接口复用（类型保持 `competitor`）。存量不做自动迁移。已落地：`geo_generate_0004` 扩展 `ck_geo_brand_type`；竞品/图片/向量化 scope 接受双类型。
+
+### 影响范围
+
+- 代码：`geo_monitoring/models.py`；`alembic/...geo_generate_0004_brand_type_kb_competitor.py`；`geo_generate/services/{scope,competitors,vectorize,assets}.py`；`task_types.py`
+- 测试：`test_competitor_api.py`、`test_monitor_setup.py`、`test_task_types.py`
+- 文档：`品牌知识库/2026-08-07-知识库私有竞品隔离/`（SPEC/PLAN）；同步关注竞品 / 品牌知识库 API 设计交叉引用；`API接口文档.md`；本文件
+- 前端：无（本仓库不改 `frontend/`）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_competitor_api.py \
+  backend/tests/geo_generate/test_task_types.py \
+  backend/tests/geo_monitoring/test_monitor_setup.py
+```
+
+- 局部目录检查：主题含 SPEC/PLAN；本文件已同步；`git diff --check`
+
 ## 2026-08-07 品牌知识模板五视角重定义
 
 ### 变更摘要
@@ -20,6 +44,26 @@ backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
 ```
 
 - 局部目录检查：主题含 SPEC/PLAN；本文件已同步；`git diff --check`
+
+## 2026-08-07 生成文章工作台数据库设计
+
+### 变更摘要
+
+依据生成文章工作台需求及已确认决策，完成数据库说明书，并确认落地规格与实施计划（方案 B）：三张表 `geo_optimization_analysis` / `geo_optimization_issue` / `geo_generate_article`；交付 ORM、`geo_generate_0005` 迁移与函数式仓储；不包含 service / API / §18 TODO。设计不保存 `analysis_rule_version` 等无消费方冗余字段；未决能力以显式失败 TODO 阻断。当前为文档交付，代码实现按同目录 `PLAN.md` 执行。
+
+### 影响范围
+
+- 文档：`生成文章工作台/2026-08-07-生成文章工作台数据库设计/SPEC.md`
+- 文档：`生成文章工作台/2026-08-07-生成文章工作台数据库设计/PLAN.md`
+- 文档：`生成文章工作台/2026-08-07-生成文章工作台数据库设计/生成文章工作台数据库设计说明书_V1.0.md`
+- 数据库、后端接口、配置、部署和前端：无运行时变更（待按 PLAN 实施）
+
+### 验证方式
+
+- 检查主题目录命名、`SPEC.md` / `PLAN.md` / 说明书齐全与内部引用
+- 核对交付边界为 ORM + 迁移 + 仓储，且排除 API / TODO 实装
+- 检查文档不含真实凭证或敏感配置值
+- 执行 `git diff --check`
 
 ## 2026-08-07 素材已使用状态
 

@@ -22,14 +22,18 @@ from app.geo_generate.services.oss_confirmation import (
     commit_after_oss_delete,
     confirm_oss_entities,
 )
-from app.geo_generate.services.scope import require_kb_image_brand, require_target_brand
+from app.geo_generate.services.scope import (
+    COMPETITOR_KB_BRAND_TYPES,
+    require_kb_image_brand,
+    require_target_brand,
+)
 from app.geo_monitoring.services.tenant_access import stamp_tenant_fields, stamp_updated_by
 
 
 def _resolve_group_id_for_create(
     db: Session, *, project_id: int, brand, group_id: int | None
 ) -> int | None:
-    if brand.brand_type == "competitor":
+    if brand.brand_type in COMPETITOR_KB_BRAND_TYPES:
         # 竞品图片分组恒为空（请求层 Schema 允许 group_id 但业务层拒绝）
         if group_id is not None:
             raise BusinessException(message="竞品图片不能指定分组", code=422)
@@ -96,7 +100,7 @@ def create_images(
 ) -> dict:
     brand = require_kb_image_brand(db, project_id, payload.brand_id)
     # 归属/分组是请求级校验：无效 group_id 整请求失败（40400）。
-    if brand.brand_type == "competitor" and payload.group_id is not None:
+    if brand.brand_type in COMPETITOR_KB_BRAND_TYPES and payload.group_id is not None:
         raise BusinessException(message="竞品图片不能指定分组", code=422)
     resolved_group_id = _resolve_group_id_for_create(
         db, project_id=project_id, brand=brand, group_id=payload.group_id
