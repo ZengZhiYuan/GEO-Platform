@@ -108,11 +108,6 @@ pipeline {
             defaultValue: false,
             description: '是否运行后端监测域回归测试；临时默认关闭。'
         )
-        booleanParam(
-            name: 'RESTART_WORKER_ANALYTICS_CACHE',
-            defaultValue: true,
-            description: '部署时是否重启 analytics cache Worker（worker-analytics-cache）；默认重启。'
-        )
     }
 
     stages {
@@ -248,11 +243,9 @@ docker build \
                         'worker-collection',
                         'worker-analysis',
                         'worker-report',
+                        'worker-analytics-cache',
                         'scheduler',
                     ]
-                    if (params.RESTART_WORKER_ANALYTICS_CACHE) {
-                        restartServices << 'worker-analytics-cache'
-                    }
                     env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')
                     echo "本次将重启后台服务：${env.RESTART_BACKGROUND_SERVICES}"
                 }

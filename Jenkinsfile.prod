@@ -78,11 +78,6 @@ pipeline {
             trim: true,
             description: '生产服务器部署目录，必须包含 docker-compose.yml 与 .env。'
         )
-        booleanParam(
-            name: 'RESTART_WORKER_ANALYTICS_CACHE',
-            defaultValue: true,
-            description: '部署时是否重启 analytics cache Worker（worker-analytics-cache）；默认重启。'
-        )
     }
 
     stages {
@@ -239,11 +234,9 @@ sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
                         'worker-collection',
                         'worker-analysis',
                         'worker-report',
+                        'worker-analytics-cache',
                         'scheduler',
                     ]
-                    if (params.RESTART_WORKER_ANALYTICS_CACHE) {
-                        restartServices << 'worker-analytics-cache'
-                    }
                     env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')
                     echo "本次生产部署将重启后台服务：${env.RESTART_BACKGROUND_SERVICES}"
                 }
