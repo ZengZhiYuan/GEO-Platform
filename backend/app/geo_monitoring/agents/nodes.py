@@ -1125,9 +1125,14 @@ def upsert_execution_records(
             }
         )] = row
     for fields in records:
-        existing = existing_by_key.get(_execution_key(fields))
+        key = _execution_key(fields)
+        existing = existing_by_key.get(key)
         if existing is None:
-            db.add(AgentExecution(**fields))
+            pending = AgentExecution(**fields)
+            db.add(pending)
+            # 本批内同键后续记录合并进 pending 对象（同平台多回答的
+            # classify_recommendation 等场景），避免同一次 flush 出现重复唯一键
+            existing_by_key[key] = pending
             continue
         _merge_execution_record(existing, fields)
     db.flush()
