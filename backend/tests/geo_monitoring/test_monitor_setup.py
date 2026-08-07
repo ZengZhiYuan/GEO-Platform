@@ -658,3 +658,58 @@ def test_monitor_setup_provider_screenshot_zero_round_trip(
         f"/api/geo-monitoring/projects/{project_id}/monitor-setup"
     ).json()["data"]
     assert loaded["provider_screenshot"] == 0
+
+
+def test_monitor_setup_excludes_kb_competitor_brands(
+    client, project_id, session_factory
+):
+    from app.geo_monitoring.models import Brand
+
+    with session_factory() as db:
+        db.add(
+            Brand(
+                project_id=project_id,
+                brand_name="知识库私有竞品",
+                brand_type="kb_competitor",
+                status="active",
+            )
+        )
+        db.commit()
+
+    data = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup"
+    ).json()["data"]
+    names = {item["brand_name"] for item in data["competitors"]}
+    assert "知识库私有竞品" not in names
+
+
+def test_monitor_setup_save_does_not_soft_delete_kb_competitor(
+    client, project_id, session_factory
+):
+    from app.geo_monitoring.models import Brand
+
+    with session_factory() as db:
+        row = Brand(
+            project_id=project_id,
+            brand_name="知识库私有竞品",
+            brand_type="kb_competitor",
+            status="active",
+        )
+        db.add(row)
+        db.commit()
+        private_id = row.id
+
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={
+            "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+            "competitors": [],
+        },
+    ).json()
+    assert saved["code"] == 0, saved
+
+    with session_factory() as db:
+        brand = db.get(Brand, private_id)
+        assert brand is not None
+        assert brand.is_deleted is False
+        assert brand.brand_type == "kb_competitor"

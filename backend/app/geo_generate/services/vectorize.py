@@ -22,7 +22,10 @@ from app.geo_generate.services.knowledge_base import (
     KnowledgeBaseClient,
     KnowledgeBaseError,
 )
-from app.geo_generate.services.scope import require_brand, require_target_brand
+from app.geo_generate.services.scope import (
+    require_competitor_kb_brand,
+    require_target_brand,
+)
 from app.geo_generate.services.task_inputs import canonical_sha256
 from app.geo_generate.task_types import resolve_task_type
 from app.geo_monitoring.services.tenant_access import (
@@ -346,7 +349,7 @@ def execute_competitor_vectorize(
     ):
         raise ValueError(f"unsupported competitor trigger_type: {trigger_type}")
 
-    brand = require_brand(db, project_id, brand_id, brand_type="competitor")
+    brand = require_competitor_kb_brand(db, project_id, brand_id)
     competitor = competitor_kb_repo.get_by_brand_id_including_deleted(
         db, brand.id
     )

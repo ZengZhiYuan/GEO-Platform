@@ -5,7 +5,7 @@
 > 接口规模：`/api/geo-generate` 共 **29** 个接口（含素材同步解析 multipart、品牌形象、同步关注竞品、竞品别名智能生成）
 > 在线 OpenAPI：`http://127.0.0.1:8000/docs`（Tag：`GEO 生成与分析`）  
 > Apifox 导入：`docs/geo-generate/apifox/geo-generate.openapi.json`（说明见同目录 `README.md`；可用 `export_openapi.py` 重导）  
-> 规格与计划：`docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；向量服务见 `docs/geo-generate/品牌知识库/2026-08-06-向量服务接入/SPEC.md`；素材上传与解析解耦见 `docs/geo-generate/品牌知识库/2026-08-06-素材上传与解析解耦/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/品牌知识库/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/品牌知识库/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；素材已使用状态见 `docs/geo-generate/品牌知识库/2026-08-07-素材已使用状态/`（`SPEC.md` / `PLAN.md`）；同步关注竞品见 `docs/geo-generate/品牌知识库/2026-08-05-同步关注竞品/SPEC.md`；竞品别名智能生成见 `docs/geo-generate/品牌知识库/2026-08-06-竞品别名智能生成/SPEC.md`
+> 规格与计划：`docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；向量服务见 `docs/geo-generate/品牌知识库/2026-08-06-向量服务接入/SPEC.md`；素材上传与解析解耦见 `docs/geo-generate/品牌知识库/2026-08-06-素材上传与解析解耦/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/品牌知识库/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/品牌知识库/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；素材已使用状态见 `docs/geo-generate/品牌知识库/2026-08-07-素材已使用状态/`（`SPEC.md` / `PLAN.md`）；同步关注竞品见 `docs/geo-generate/品牌知识库/2026-08-05-同步关注竞品/SPEC.md`；知识库私有竞品隔离见 `docs/geo-generate/品牌知识库/2026-08-07-知识库私有竞品隔离/SPEC.md`；竞品别名智能生成见 `docs/geo-generate/品牌知识库/2026-08-06-竞品别名智能生成/SPEC.md`
 > 功能变更：`docs/geo-generate/FEATURE_CHANGES.md`  
 > 监测侧接口总文档：`docs/API接口文档.md`（本文件不覆盖监测域）
 
@@ -1216,10 +1216,10 @@ curl -G "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors" \
 
 处理要点：
 
-1. 活动竞品品牌且已有活动竞品信息 → 名称重复 `40012`。
-2. 活动竞品品牌但竞品信息已软删 → 复用并恢复。
-3. 同名品牌已整体软删 → 复用原品牌 ID / 竞品信息 ID。
-4. 否则新建 `brand_type=competitor` 品牌与竞品信息。
+1. 活动竞品品牌（`competitor` / `kb_competitor`）且已有活动竞品信息 → 名称重复 `40012`。
+2. 活动竞品品牌但竞品信息已软删 → 复用并恢复（监测侧 `competitor` 保持原类型）。
+3. 同名品牌已整体软删 → 复用原品牌 ID / 竞品信息 ID，并将 `brand_type` 写为 `kb_competitor`。
+4. 否则新建 `brand_type=kb_competitor` 品牌与竞品信息（不进入监测项目配置；见 [`品牌知识库/2026-08-07-知识库私有竞品隔离/SPEC.md`](品牌知识库/2026-08-07-知识库私有竞品隔离/SPEC.md)）。
 5. 确定性生成 `vector_content` / `content_hash`（不含图片）。
 6. 创建 `competitor_created` → `competitor_vectorize` 任务，同请求内同步执行到终态；成功写入 `vector_raw_id`。
 
@@ -1353,7 +1353,7 @@ curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors/7
 
 处理要点：
 
-1. 读取项目下活动竞品 Brand（`brand_type=competitor`、`status=active`、未删除），枚举全部匹配行。
+1. 读取项目下活动竞品 Brand（`brand_type=competitor`、`status=active`、未删除），枚举全部匹配行；**不**读取 `kb_competitor`。
 2. **已有活动 KB** → `skipped_count += 1`，不改库。
 3. **无 KB 行** → 新建；尽量回填监测别名 / `description` / `official_domain`（URL 须带 `http://` 或 `https://` scheme，否则 `url=null`）；`created_count += 1`。
 4. **软删 KB** → 复活并复用原 `competitor_kb_id`；**清空** `aliases` / `description` / `url`；`reactivated_count += 1`。
@@ -1361,7 +1361,7 @@ curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors/7
 6. 配置无竞品 → 三计数为 `0`、`items=[]`，仍 `code=0`。
 7. 跨租户或项目不可见 → `40400`。
 
-规格详情：[`品牌知识库/2026-08-05-同步关注竞品/SPEC.md`](品牌知识库/2026-08-05-同步关注竞品/SPEC.md)
+规格详情：[`品牌知识库/2026-08-05-同步关注竞品/SPEC.md`](品牌知识库/2026-08-05-同步关注竞品/SPEC.md)；私有类型隔离：[`品牌知识库/2026-08-07-知识库私有竞品隔离/SPEC.md`](品牌知识库/2026-08-07-知识库私有竞品隔离/SPEC.md)
 
 **调用示例：**
 
