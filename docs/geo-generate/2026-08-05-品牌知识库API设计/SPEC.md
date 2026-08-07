@@ -414,6 +414,7 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
   "name": "杭州宋城品牌介绍.pdf",
   "material_type": "pdf",
   "file_size_bytes": 5242880,
+  "oss_id": "OSS-OBJECT-ID",
   "status": "ready",
   "error_message": null,
   "parsed_at": "2026-08-05T10:00:00",
@@ -422,13 +423,12 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 }
 ```
 
-列表不返回 `parsed_content`。
+列表返回 `oss_id`；不返回 `parsed_content`、`content_hash`、`source_url`。
 
 ### 7.3 素材详情
 
 详情在列表字段基础上增加：
 
-- `oss_id`
 - `source_url`
 - `parsed_content`
 - `content_hash`

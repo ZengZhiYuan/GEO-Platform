@@ -221,7 +221,7 @@ class MaterialCreate(BaseModel):
         return value
 ```
 
-第一版不做后端文件大小限制，由前端上传前限制；后端仅校验 `file_size_bytes >= 0`。另定义 `MaterialListItem`（无全文/无 oss 快照字段）与 `MaterialDetail`（含 `oss_id`、`source_url`、`parsed_content`、`content_hash`）。
+第一版不做后端文件大小限制，由前端上传前限制；后端仅校验 `file_size_bytes >= 0`。另定义 `MaterialListItem`（含 `oss_id`，无全文/`content_hash`/`source_url`）与 `MaterialDetail`（另含 `source_url`、`parsed_content`、`content_hash`）。
 
 - [ ] **Step 5: 实现创建、查询和解析重试**
 

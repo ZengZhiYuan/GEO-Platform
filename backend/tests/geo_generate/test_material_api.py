@@ -188,14 +188,15 @@ def test_create_material_strips_name_and_oss_id(client, db, target_brand, fake_o
     assert row.name == "brand.pdf"
 
 
-def test_material_list_omits_parsed_content(client, ready_material):
+def test_material_list_includes_oss_id_omits_content_fields(client, ready_material):
     body = client.get(
         f"/api/geo-generate/projects/{ready_material.project_id}/brand-kb/materials"
     ).json()
     item = body["data"]["items"][0]
+    assert item["oss_id"] == ready_material.oss_id
     assert "parsed_content" not in item
-    assert "oss_id" not in item
     assert "content_hash" not in item
+    assert "source_url" not in item
 
 
 def test_material_detail_includes_content_fields(client, ready_material):

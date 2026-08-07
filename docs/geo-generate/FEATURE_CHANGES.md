@@ -1,5 +1,25 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-06 素材列表返回 oss_id
+
+### 变更摘要
+
+素材分页列表 `GET .../brand-kb/materials` 的 `MaterialListItem` 增加返回 `oss_id`，便于列表直接拼装 OSS 访问；仍不返回 `parsed_content` / `content_hash` / `source_url`（详情接口不变）。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/schemas/materials.py`
+- 测试：`backend/tests/geo_generate/test_material_api.py`
+- 文档：`docs/geo-generate/API接口文档.md`；`PLAN-01-素材库.md`；本文件；OpenAPI 导出
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_material_api.py \
+  -k "material_list or material_detail"
+```
+
 ## 2026-08-06 向量服务接入
 
 ### 变更摘要

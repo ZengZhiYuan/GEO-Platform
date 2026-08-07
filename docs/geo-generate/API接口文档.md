@@ -180,13 +180,14 @@
 | `name` | string | 素材名称 |
 | `material_type` | string | `txt` / `markdown` / `pdf` / `doc` / `docx` |
 | `file_size_bytes` | integer | 文件大小（字节），非负 |
+| `oss_id` | string/null | OSS 对象 ID |
 | `status` | string | 见 [附录 B](#附录-b状态与任务枚举) |
 | `error_message` | string/null | 受控错误信息 |
 | `parsed_at` | string/null | 解析完成时间 |
 | `created_at` | string | 创建时间 |
 | `updated_at` | string | 更新时间 |
 
-列表不返回 `parsed_content`、`oss_id`、`content_hash`、`source_url`。
+列表不返回 `parsed_content`、`content_hash`、`source_url`。
 
 ### 2.2 MaterialDetail（素材详情）
 
@@ -194,7 +195,6 @@
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `oss_id` | string/null | OSS 对象 ID |
 | `source_url` | string/null | 原始来源 URL（不代替文件上传） |
 | `parsed_content` | string/null | 当前解析全文（无历史版本） |
 | `content_hash` | string/null | 解析内容哈希 |
