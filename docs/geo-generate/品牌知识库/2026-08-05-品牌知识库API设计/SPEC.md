@@ -209,7 +209,7 @@ geo_monitoring ↛ geo_generate（禁止）
 
 OSS 平台侧的具体调用（登录、上传、业务确认、对象删除的 HTTP 端点、参数与鉴权）由 OSS 客户端封装，本 API 主题只定义服务层编排：何时调用、失败如何回滚、成功后如何提交。
 
-- 业务确认：生成域统一 `confirm_batch`（素材 / Logo 为 bindings 单元素；图片多文件一次批量）；禁止单对象 `/confirm`（见 [`../2026-08-05-生成域OSS确认与删除/SPEC.md`](../2026-08-05-生成域OSS确认与删除/SPEC.md)、[`../2026-08-06-生成域OSS确认统一confirm-batch/SPEC.md`](../2026-08-06-生成域OSS确认统一confirm-batch/SPEC.md)）。报告侧 `/confirm` 不在本变更范围。
+- 业务确认：生成域统一 `confirm_batch`（素材 / Logo 为 bindings 单元素；图片多文件一次批量）；禁止单对象 `/confirm`（见 [`../../2026-08-05-生成域OSS确认与删除/SPEC.md`](../../2026-08-05-生成域OSS确认与删除/SPEC.md)、[`../../2026-08-06-生成域OSS确认统一confirm-batch/SPEC.md`](../../2026-08-06-生成域OSS确认统一confirm-batch/SPEC.md)）。报告侧 `/confirm` 不在本变更范围。
 - 对象删除：OSS 客户端已实现 `delete_batch` / `delete` / `delete_many`（单次 `oss_ids` ≤50）；服务层按「先 OSS 删除受理后提交、失败回滚」编排。
 
 ### 5.1 标准流程
@@ -273,7 +273,7 @@ OSS 提供上传、业务确认和对象删除接口，但删除接口没有取�
 
 删除素材或图片必须先调用 OSS 删除接口，OSS 删除返回成功才算删除，随后在同一数据库事务内提交软删除或状态变更；OSS 删除失败必须回滚数据库事务并返回业务错误（`50221`）。OSS 删除成功但数据库提交失败返回 `50021` 并进入运维对账。
 
-> 已实现：`OSSClient.delete_batch`（`POST .../delete-batch`，`ossIds` 长度 `1..50`）；`delete` / `delete_many` 为其薄封装。生成域经 `get_oss_deleter` 注入与报告侧共用的 `get_oss_client()`（`OSS_*` 账号）。完整契约见 [`../2026-08-05-生成域OSS确认与删除/SPEC.md`](../2026-08-05-生成域OSS确认与删除/SPEC.md)；配置合并见 [`../2026-08-06-生成域OSS配置合并/SPEC.md`](../2026-08-06-生成域OSS配置合并/SPEC.md)。
+> 已实现：`OSSClient.delete_batch`（`POST .../delete-batch`，`ossIds` 长度 `1..50`）；`delete` / `delete_many` 为其薄封装。生成域经 `get_oss_deleter` 注入与报告侧共用的 `get_oss_client()`（`OSS_*` 账号）。完整契约见 [`../../2026-08-05-生成域OSS确认与删除/SPEC.md`](../../2026-08-05-生成域OSS确认与删除/SPEC.md)；配置合并见 [`../../2026-08-06-生成域OSS配置合并/SPEC.md`](../../2026-08-06-生成域OSS配置合并/SPEC.md)。
 
 前端不得把数据库软删除解释为 OSS 对象已经物理删除；OSS 对象是否删除以后端调用 OSS 的结果为准。单对象删除每次调用传一个 `oss_id`；批量删除图片使用一次 OSS `delete-batch`（`oss_ids` 数组，≤50），全有或全无。
 

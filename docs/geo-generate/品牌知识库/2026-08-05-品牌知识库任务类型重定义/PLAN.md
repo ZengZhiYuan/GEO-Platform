@@ -10,8 +10,8 @@
 
 ## Global Constraints
 
-- 契约真源：`docs/geo-generate/2026-08-05-品牌知识库任务类型重定义/SPEC.md`
-- 字段与表结构真源：`docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md`（本计划同步修订）
+- 契约真源：`docs/geo-generate/品牌知识库/2026-08-05-品牌知识库任务类型重定义/SPEC.md`
+- 字段与表结构真源：`docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md`（本计划同步修订）
 - 四值枚举固定为：`material_vectorize`、`kb_rebuild`、`kb_manual`、`competitor_vectorize`
 - `VARCHAR(20)` 不变；禁止加长列除非枚举放不下
 - 不恢复 `uq_geo_brand_kb_task_running`
@@ -24,15 +24,15 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `docs/geo-generate/2026-08-05-品牌知识库任务类型重定义/SPEC.md` | 本主题契约（已存在） |
-| `docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md` | 物理枚举与映射 |
-| `docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md` | 需求侧 task_type 用语 |
-| `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md` | API 契约枚举与示例 |
-| `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-00-基础设施.md` | KbTaskType 枚举 |
-| `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-01-素材库.md` | 创建任务示例 |
-| `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-02-品牌知识.md` | 重构/人工任务示例 |
-| `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-05-竞品.md` | 竞品任务示例 |
-| `docs/geo-generate/2026-08-05-品牌知识库实体与数据访问层/SPEC.md` / `PLAN.md` | 历史文档对齐 |
+| `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库任务类型重定义/SPEC.md` | 本主题契约（已存在） |
+| `docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md` | 物理枚举与映射 |
+| `docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md` | 需求侧 task_type 用语 |
+| `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md` | API 契约枚举与示例 |
+| `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-00-基础设施.md` | KbTaskType 枚举 |
+| `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-01-素材库.md` | 创建任务示例 |
+| `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-02-品牌知识.md` | 重构/人工任务示例 |
+| `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-05-竞品.md` | 竞品任务示例 |
+| `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库实体与数据访问层/SPEC.md` / `PLAN.md` | 历史文档对齐 |
 | `backend/app/geo_generate/models.py` | CHECK 约束 |
 | `backend/alembic/versions/20260805_0031-geo_generate_0001_brand_kb.py` | migration CHECK |
 | `backend/app/geo_generate/task_types.py` | 映射与校验纯函数 |
@@ -277,7 +277,7 @@ git commit -m "feat(geo-generate): redefine kb task_type as work kinds"
 ### Task 3: 数据库设计说明书
 
 **Files:**
-- Modify: `docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md`
+- Modify: `docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md`
 
 **Interfaces:**
 - Produces: 物理枚举、映射表、触发-品牌匹配规则与验收清单与 SPEC 一致
@@ -321,7 +321,7 @@ git commit -m "feat(geo-generate): redefine kb task_type as work kinds"
 
 ```bash
 rg -n "task_type.*target_kb|task_type.*competitor_kb|IN \\('target_kb'|target_knowledge|competitor_knowledge" \
-  "docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md"
+  "docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md"
 ```
 
 Expected: 无作为任务类型的旧枚举命中（表名 `geo_competitor_kb`、字段 `competitor_kb_id` 除外）。
@@ -331,7 +331,7 @@ Expected: 无作为任务类型的旧枚举命中（表名 `geo_competitor_kb`�
 ### Task 4: 需求规格说明书
 
 **Files:**
-- Modify: `docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md`
+- Modify: `docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md`
 
 **Interfaces:**
 - Produces: 需求文档 `task_type` 与 SPEC 四值一致；废弃 `target_knowledge` / `competitor_knowledge` 作为任务类型
@@ -370,7 +370,7 @@ competitor_vectorize
 
 ```bash
 rg -n "target_knowledge|competitor_knowledge" \
-  "docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md"
+  "docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md"
 ```
 
 Expected: 无残留；若需保留历史别名说明，仅允许在「命名变更」脚注中出现一次并指向新枚举。
@@ -380,12 +380,12 @@ Expected: 无残留；若需保留历史别名说明，仅允许在「命名变�
 ### Task 5: API SPEC 与子 PLAN
 
 **Files:**
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-00-基础设施.md`
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-01-素材库.md`
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-02-品牌知识.md`
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-05-竞品.md`
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN.md`（若索引表提及旧枚举）
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md`
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-00-基础设施.md`
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-01-素材库.md`
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-02-品牌知识.md`
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-05-竞品.md`
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN.md`（若索引表提及旧枚举）
 
 **Interfaces:**
 - Produces: API 层 `KbTaskType` 与创建任务示例使用新四值；创建时调用 `resolve_task_type`
@@ -423,7 +423,7 @@ class KbTaskType(StrEnum):
 
 ```bash
 rg -n "target_kb|competitor_kb|target_knowledge|competitor_knowledge" \
-  "docs/geo-generate/2026-08-05-品牌知识库API设计"
+  "docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计"
 ```
 
 Expected: 仅允许出现在「已废弃旧值」说明或表名 `geo_competitor_kb` / 字段 `competitor_kb_id`。
@@ -433,8 +433,8 @@ Expected: 仅允许出现在「已废弃旧值」说明或表名 `geo_competitor
 ### Task 6: 实体层文档对齐与 FEATURE_CHANGES
 
 **Files:**
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库实体与数据访问层/SPEC.md`
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库实体与数据访问层/PLAN.md`
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库实体与数据访问层/SPEC.md`
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库实体与数据访问层/PLAN.md`
 - Modify: `docs/geo-generate/FEATURE_CHANGES.md`
 
 **Interfaces:**
@@ -462,8 +462,8 @@ Expected: 仅允许出现在「已废弃旧值」说明或表名 `geo_competitor
 backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
 rg -n "task_type.?=.?['\"]target_kb|task_type.?=.?['\"]competitor_kb|IN \\('target_kb'" \
   backend/app/geo_generate backend/tests/geo_generate backend/alembic/versions
-test -f docs/geo-generate/2026-08-05-品牌知识库任务类型重定义/SPEC.md
-test -f docs/geo-generate/2026-08-05-品牌知识库任务类型重定义/PLAN.md
+test -f docs/geo-generate/品牌知识库/2026-08-05-品牌知识库任务类型重定义/SPEC.md
+test -f docs/geo-generate/品牌知识库/2026-08-05-品牌知识库任务类型重定义/PLAN.md
 git diff --check
 ```
 
@@ -473,10 +473,10 @@ Expected: 测试 PASS；代码侧无旧 `task_type` 字面量；文档局部文�
 
 ```bash
 git add \
-  docs/geo-generate/2026-08-05-品牌知识库任务类型重定义 \
-  docs/geo-generate/目标品牌素材与知识库管理 \
-  docs/geo-generate/2026-08-05-品牌知识库API设计 \
-  docs/geo-generate/2026-08-05-品牌知识库实体与数据访问层 \
+  docs/geo-generate/品牌知识库/2026-08-05-品牌知识库任务类型重定义 \
+  docs/geo-generate/品牌知识库/目标品牌素材与知识库管理 \
+  docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计 \
+  docs/geo-generate/品牌知识库/2026-08-05-品牌知识库实体与数据访问层 \
   docs/geo-generate/FEATURE_CHANGES.md \
   backend/app/geo_generate backend/alembic/versions/20260805_0031-geo_generate_0001_brand_kb.py \
   backend/tests/geo_generate

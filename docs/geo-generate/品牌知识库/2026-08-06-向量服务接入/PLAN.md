@@ -218,17 +218,17 @@ backend/.venv/bin/python -m pytest -q backend/tests/geo_generate --timeout=60
 
 **Files:**
 - Modify: `docs/geo-generate/FEATURE_CHANGES.md`（文首新增本主题）
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`（§2.2 / §18）
-- Modify: `docs/geo-generate/2026-08-06-素材删除联动kb_rebuild/SPEC.md`（去掉向量清理暂缓）
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md`（§2.2 / §18）
+- Modify: `docs/geo-generate/品牌知识库/2026-08-06-素材删除联动kb_rebuild/SPEC.md`（去掉向量清理暂缓）
 - Modify: `docs/geo-generate/API接口文档.md`（任务/删除/配置）
-- Modify: `docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md` §8（`vector_raw_id`）
+- Modify: `docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md` §8（`vector_raw_id`）
 - Modify: `FEATURE_CHANGES` 中「素材删除联动」条：向量清理改为已由本主题交付（避免两处矛盾）
 
 - [ ] **Step 1: 按 SPEC §6 改交叉引用**
 - [ ] **Step 2: 局部目录检查**
 
 ```text
-docs/geo-generate/2026-08-06-向量服务接入/
+docs/geo-generate/品牌知识库/2026-08-06-向量服务接入/
   SPEC.md  ✓
   PLAN.md  ✓
 FEATURE_CHANGES.md 已含本主题

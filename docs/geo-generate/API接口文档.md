@@ -5,7 +5,7 @@
 > 接口规模：`/api/geo-generate` 共 **29** 个接口（含素材同步解析 multipart、品牌形象、同步关注竞品、竞品别名智能生成）
 > 在线 OpenAPI：`http://127.0.0.1:8000/docs`（Tag：`GEO 生成与分析`）  
 > Apifox 导入：`docs/geo-generate/apifox/geo-generate.openapi.json`（说明见同目录 `README.md`；可用 `export_openapi.py` 重导）  
-> 规格与计划：`docs/geo-generate/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；向量服务见 `docs/geo-generate/2026-08-06-向量服务接入/SPEC.md`；素材上传与解析解耦见 `docs/geo-generate/2026-08-06-素材上传与解析解耦/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；同步关注竞品见 `docs/geo-generate/2026-08-05-同步关注竞品/SPEC.md`；竞品别名智能生成见 `docs/geo-generate/2026-08-06-竞品别名智能生成/SPEC.md`
+> 规格与计划：`docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；向量服务见 `docs/geo-generate/品牌知识库/2026-08-06-向量服务接入/SPEC.md`；素材上传与解析解耦见 `docs/geo-generate/品牌知识库/2026-08-06-素材上传与解析解耦/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/品牌知识库/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/品牌知识库/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；同步关注竞品见 `docs/geo-generate/品牌知识库/2026-08-05-同步关注竞品/SPEC.md`；竞品别名智能生成见 `docs/geo-generate/品牌知识库/2026-08-06-竞品别名智能生成/SPEC.md`
 > 功能变更：`docs/geo-generate/FEATURE_CHANGES.md`  
 > 监测侧接口总文档：`docs/API接口文档.md`（本文件不覆盖监测域）
 
@@ -788,7 +788,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/ai-sum
 
 ## 6. 品牌形象
 
-品牌知识库页顶部「品牌形象」卡片专用接口：按 `project_id` 解析唯一目标品牌，读写 `brand_name`、`description`（品牌介绍，PUT 必填 1–500）与 `logo_oss_id`。不返回 Logo URL、不联动品牌知识 Markdown 知识项、不创建 `geo_brand_kb_task`。规格详见 [`2026-08-06-品牌形象编辑/SPEC.md`](2026-08-06-品牌形象编辑/SPEC.md)。
+品牌知识库页顶部「品牌形象」卡片专用接口：按 `project_id` 解析唯一目标品牌，读写 `brand_name`、`description`（品牌介绍，PUT 必填 1–500）与 `logo_oss_id`。不返回 Logo URL、不联动品牌知识 Markdown 知识项、不创建 `geo_brand_kb_task`。规格详见 [`品牌知识库/2026-08-06-品牌形象编辑/SPEC.md`](品牌知识库/2026-08-06-品牌形象编辑/SPEC.md)。
 
 Logo 由前端直传 OSS 取得 `oss_id` 后提交；换 Logo 时服务端经 `confirm-batch` 确认新对象（`biz_id=brand.id`，bindings 单元素），commit 成功后尽力删除旧 OSS 对象——**旧对象删除失败只记日志，接口仍返回成功**。
 
@@ -1359,7 +1359,7 @@ curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors/7
 6. 配置无竞品 → 三计数为 `0`、`items=[]`，仍 `code=0`。
 7. 跨租户或项目不可见 → `40400`。
 
-规格详情：[`2026-08-05-同步关注竞品/SPEC.md`](2026-08-05-同步关注竞品/SPEC.md)
+规格详情：[`品牌知识库/2026-08-05-同步关注竞品/SPEC.md`](品牌知识库/2026-08-05-同步关注竞品/SPEC.md)
 
 **调用示例：**
 
@@ -1411,7 +1411,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/competitors/syn
 6. LLM 调用失败、输出不可解析或规范化后为空 → `50341`（`message`：`别名生成失败`）。
 7. 前端约定：成功时用 `aliases` **整表替换**别名字段；用户点「确定」仍走创建/编辑接口落库。
 
-规格详情：[`2026-08-06-竞品别名智能生成/SPEC.md`](2026-08-06-竞品别名智能生成/SPEC.md)
+规格详情：[`品牌知识库/2026-08-06-竞品别名智能生成/SPEC.md`](品牌知识库/2026-08-06-竞品别名智能生成/SPEC.md)
 
 **调用示例：**
 
@@ -1604,4 +1604,4 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 
 `APP_ENV=prod`：`GEO_GENERATE_KB_BASE_URL` 与 `GEO_GENERATE_KB_TENANT_ID` 必填。测试 / 本地可用 Fake 注入，不连真实向量服务。
 
-规格详见 [`2026-08-06-向量服务接入/SPEC.md`](2026-08-06-向量服务接入/SPEC.md)。
+规格详见 [`品牌知识库/2026-08-06-向量服务接入/SPEC.md`](品牌知识库/2026-08-06-向量服务接入/SPEC.md)。

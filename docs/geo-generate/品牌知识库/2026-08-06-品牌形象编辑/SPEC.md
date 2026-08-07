@@ -9,8 +9,8 @@
 - [`../目标品牌素材与知识库管理/品牌知识库页面功能说明.md`](../目标品牌素材与知识库管理/品牌知识库页面功能说明.md) §4
 - [`../目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md`](../目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md) §6.0（`geo_brand.logo_oss_id`）
 - [`../2026-08-05-品牌知识库API设计/SPEC.md`](../2026-08-05-品牌知识库API设计/SPEC.md)（原 §2.2 排除「品牌形象独立维护 API」，本规格将其移出排除项）
-- [`../2026-08-05-生成域OSS确认与删除/SPEC.md`](../2026-08-05-生成域OSS确认与删除/SPEC.md)
-- [`../2026-08-06-生成域OSS确认统一confirm-batch/SPEC.md`](../2026-08-06-生成域OSS确认统一confirm-batch/SPEC.md)（Logo 换新经 `confirm_oss_entities` → `confirm_batch`，bindings 单元素）
+- [`../../2026-08-05-生成域OSS确认与删除/SPEC.md`](../../2026-08-05-生成域OSS确认与删除/SPEC.md)
+- [`../../2026-08-06-生成域OSS确认统一confirm-batch/SPEC.md`](../../2026-08-06-生成域OSS确认统一confirm-batch/SPEC.md)（Logo 换新经 `confirm_oss_entities` → `confirm_batch`，bindings 单元素）
 
 ## 1. 背景与目标
 
@@ -176,9 +176,9 @@ PUT 必须提交非空介绍（1–500）。前端若 GET 到 `description=null`
 
 - 本目录 `PLAN.md` 任务勾选
 - [`../2026-08-05-品牌知识库API设计/SPEC.md`](../2026-08-05-品牌知识库API设计/SPEC.md)：§2.2 移除「品牌形象独立维护 API」排除；路由表登记 profile
-- [`../API接口文档.md`](../API接口文档.md)：新增 profile 章节，更新接口数量
-- [`../FEATURE_CHANGES.md`](../FEATURE_CHANGES.md)
-- 可选重导 [`../apifox/geo-generate.openapi.json`](../apifox/geo-generate.openapi.json)
+- [`../../API接口文档.md`](../../API接口文档.md)：新增 profile 章节，更新接口数量
+- [`../../FEATURE_CHANGES.md`](../../FEATURE_CHANGES.md)
+- 可选重导 [`../../apifox/geo-generate.openapi.json`](../../apifox/geo-generate.openapi.json)
 
 ## 9. 验收清单
 

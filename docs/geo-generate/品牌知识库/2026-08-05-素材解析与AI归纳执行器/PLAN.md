@@ -36,7 +36,7 @@
 | `backend/tests/geo_generate/test_parsers.py` | 解析器纯函数单测 |
 | `backend/tests/geo_generate/test_material_parse_api.py` | 素材解析链路 API 测试 |
 | `backend/tests/geo_generate/test_ai_summary_api.py` | AI 归纳同步执行测试 |
-| `docs/geo-generate/2026-08-05-素材解析与AI归纳执行器/` | 本目录 `SPEC.md` / `PLAN.md` |
+| `docs/geo-generate/品牌知识库/2026-08-05-素材解析与AI归纳执行器/` | 本目录 `SPEC.md` / `PLAN.md` |
 | `docs/geo-generate/FEATURE_CHANGES.md` | 功能变更记录 |
 
 ## Tasks

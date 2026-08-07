@@ -176,7 +176,7 @@
 ## 8. 文档交付（实现时）
 
 - 本目录 `SPEC.md` / `PLAN.md`（本文件）
-- 更新 `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`：§2.2 移除「同步关注竞品」排除；§6.5 / §11 增加 sync 路由
+- 更新 `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md`：§2.2 移除「同步关注竞品」排除；§6.5 / §11 增加 sync 路由
 - 更新 `docs/geo-generate/API接口文档.md` 竞品章节
 - 更新 `docs/geo-generate/FEATURE_CHANGES.md`
 - 实现后按需重导 `docs/geo-generate/apifox/geo-generate.openapi.json`

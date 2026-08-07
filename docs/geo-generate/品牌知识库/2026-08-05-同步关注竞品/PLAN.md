@@ -28,7 +28,7 @@
 | `backend/app/geo_generate/api/competitors.py` | `POST .../competitors/sync` |
 | `backend/app/geo_monitoring/repositories/brands.py` | 可选：无截断列举项目下活动竞品 Brand（若 service 内 select 更短则不必改） |
 | `backend/tests/geo_generate/test_competitor_api.py` | sync 行为测试 |
-| `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md` | 移出排除项、登记路由 |
+| `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md` | 移出排除项、登记路由 |
 | `docs/geo-generate/API接口文档.md` | 竞品章节补充 sync |
 | `docs/geo-generate/FEATURE_CHANGES.md` | 面向用户变更记录 |
 
@@ -215,7 +215,7 @@ Expected: 全文件 PASS
 ### Task 3: 文档与契约收口
 
 **Files:**
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md`
 - Modify: `docs/geo-generate/API接口文档.md`
 - Modify: `docs/geo-generate/FEATURE_CHANGES.md`
 - Optional: 重导 `docs/geo-generate/apifox/geo-generate.openapi.json`

@@ -29,7 +29,7 @@
 | `backend/app/geo_generate/services/competitors.py` | `parse_alias_json_list` / `normalize_generated_aliases` / `generate_competitor_aliases` |
 | `backend/app/geo_generate/api/competitors.py` | `POST .../generate-aliases`（注入 `get_generate_llm`） |
 | `backend/tests/geo_generate/test_competitor_api.py` | 接口与规范化行为测试（或同目录新增 `test_competitor_alias_generate.py` 若单文件过大） |
-| `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md` | 移出排除项、登记路由 |
+| `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md` | 移出排除项、登记路由 |
 | `docs/geo-generate/API接口文档.md` | 竞品章补充 + 接口计数 |
 | `docs/geo-generate/FEATURE_CHANGES.md` | 面向用户变更 |
 | 可选 `docs/geo-generate/apifox/geo-generate.openapi.json` | 重导 |
@@ -368,10 +368,10 @@ EOF
 ### Task 3: 文档收口
 
 **Files:**
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md`
 - Modify: `docs/geo-generate/API接口文档.md`
 - Modify: `docs/geo-generate/FEATURE_CHANGES.md`
-- Optional: `docs/geo-generate/目标品牌素材与知识库管理/品牌知识库页面功能说明.md`（§9.4 / §12.11 链到本 SPEC）
+- Optional: `docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/品牌知识库页面功能说明.md`（§9.4 / §12.11 链到本 SPEC）
 - Optional: 重导 `docs/geo-generate/apifox/geo-generate.openapi.json`
 
 - [ ] **Step 1: 主 SPEC**

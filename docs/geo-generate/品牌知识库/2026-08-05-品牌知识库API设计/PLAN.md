@@ -10,9 +10,9 @@
 
 ## Global Constraints
 
-- API 契约真源：`docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`
-- 数据库字段真源：`docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md`
-- 前置条件：`docs/geo-generate/2026-08-05-品牌知识库实体与数据访问层/PLAN.md` 已完成且测试通过
+- API 契约真源：`docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md`
+- 数据库字段真源：`docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md`
+- 前置条件：`docs/geo-generate/品牌知识库/2026-08-05-品牌知识库实体与数据访问层/PLAN.md` 已完成且测试通过
 - API 前缀固定为 `/api/geo-generate`
 - `geo_generate → geo_monitoring` 允许；反向依赖禁止
 - 新增表关联由应用层维护，不新增数据库外键

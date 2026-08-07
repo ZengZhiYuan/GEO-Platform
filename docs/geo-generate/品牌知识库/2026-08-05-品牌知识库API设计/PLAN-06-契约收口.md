@@ -102,17 +102,17 @@ Expected: PASS。
 - [x] **Step 6: 文档局部检查**
 
 ```bash
-test -f docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md
-test -f docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN.md
-test -f docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-00-基础设施.md
-test -f docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-01-素材库.md
-test -f docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-02-品牌知识.md
-test -f docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-03-图片库.md
-test -f docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-04-链接.md
-test -f docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-05-竞品.md
-test -f docs/geo-generate/2026-08-05-品牌知识库API设计/PLAN-06-契约收口.md
-rg -n '\\]\\([^)]*\\.md\\)' docs/geo-generate/2026-08-05-品牌知识库API设计
-rg -n '模拟成功|伪造成功|静默降级' docs/geo-generate/2026-08-05-品牌知识库API设计
+test -f docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md
+test -f docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN.md
+test -f docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-00-基础设施.md
+test -f docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-01-素材库.md
+test -f docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-02-品牌知识.md
+test -f docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-03-图片库.md
+test -f docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-04-链接.md
+test -f docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-05-竞品.md
+test -f docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/PLAN-06-契约收口.md
+rg -n '\\]\\([^)]*\\.md\\)' docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计
+rg -n '模拟成功|伪造成功|静默降级' docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计
 git diff --check
 ```
 
@@ -148,6 +148,6 @@ git diff -- backend/app/geo_generate backend/app/api/router.py backend/tests/geo
 - [ ] **Step 9: 提交检查点（仅获授权时）**
 
 ```bash
-git add backend/app/geo_generate backend/app/api/router.py backend/tests/geo_generate docs/geo-generate/2026-08-05-品牌知识库API设计 docs/geo-generate/FEATURE_CHANGES.md
+git add backend/app/geo_generate backend/app/api/router.py backend/tests/geo_generate docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计 docs/geo-generate/FEATURE_CHANGES.md
 git commit -m "feat(geo-generate): add brand knowledge base APIs"
 ```

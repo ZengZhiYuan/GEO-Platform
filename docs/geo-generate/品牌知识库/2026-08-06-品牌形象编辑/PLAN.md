@@ -29,7 +29,7 @@
 | `backend/app/geo_generate/api/profile.py` | GET/PUT 路由 |
 | `backend/app/geo_generate/api/__init__.py` | 注册 `profile_router` |
 | `backend/tests/geo_generate/test_profile_api.py` | 契约与编排测试 |
-| `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md` | 移出排除项、登记路由 |
+| `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md` | 移出排除项、登记路由 |
 | `docs/geo-generate/API接口文档.md` | 新增 profile 章节、接口计数 |
 | `docs/geo-generate/FEATURE_CHANGES.md` | 面向用户变更 |
 | 可选 `docs/geo-generate/apifox/geo-generate.openapi.json` | 重导 OpenAPI |
@@ -221,7 +221,7 @@ Expected: PASS
 ### Task 3: 文档与契约收口
 
 **Files:**
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md`
 - Modify: `docs/geo-generate/API接口文档.md`
 - Modify: `docs/geo-generate/FEATURE_CHANGES.md`
 - Optional: `docs/geo-generate/apifox/geo-generate.openapi.json`

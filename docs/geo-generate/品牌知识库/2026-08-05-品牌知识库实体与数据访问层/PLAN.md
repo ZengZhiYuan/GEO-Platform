@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- 字段与约束真源：`docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md`
+- 字段与约束真源：`docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md`
 - 行为规格：同目录 `SPEC.md`
 - 后端命令必须使用 `backend/.venv` 可执行文件
 - 新表禁止 `ForeignKey` / `relationship` / 迁移外键
@@ -718,8 +718,8 @@ EOF
 - [ ] **Step 2: 局部目录检查**
 
 ```bash
-test -f "docs/geo-generate/2026-08-05-品牌知识库实体与数据访问层/SPEC.md"
-test -f "docs/geo-generate/2026-08-05-品牌知识库实体与数据访问层/PLAN.md"
+test -f "docs/geo-generate/品牌知识库/2026-08-05-品牌知识库实体与数据访问层/SPEC.md"
+test -f "docs/geo-generate/品牌知识库/2026-08-05-品牌知识库实体与数据访问层/PLAN.md"
 rg -n "geo_generate|logo_oss_id|无外键" docs/geo-generate/FEATURE_CHANGES.md
 git diff --check
 ```
@@ -733,7 +733,7 @@ test -d .codegraph && codegraph sync || true
 - [ ] **Step 4: Commit**（仅当用户要求提交时执行）
 
 ```bash
-git add docs/geo-generate/FEATURE_CHANGES.md docs/geo-generate/2026-08-05-品牌知识库实体与数据访问层
+git add docs/geo-generate/FEATURE_CHANGES.md docs/geo-generate/品牌知识库/2026-08-05-品牌知识库实体与数据访问层
 git commit -m "$(cat <<'EOF'
 docs(geo-generate): record brand KB entity and DAL delivery
 

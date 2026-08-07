@@ -185,7 +185,7 @@ POST .../generate-aliases
 
 - 本目录 `SPEC.md` / `PLAN.md`
 - 更新 [`../2026-08-05-品牌知识库API设计/SPEC.md`](../2026-08-05-品牌知识库API设计/SPEC.md)：§2.2 移除「竞品智能生成」排除；竞品路由表登记本接口
-- 更新 [`../API接口文档.md`](../API接口文档.md) 竞品章与接口计数
-- 更新 [`../FEATURE_CHANGES.md`](../FEATURE_CHANGES.md)
+- 更新 [`../../API接口文档.md`](../../API接口文档.md) 竞品章与接口计数
+- 更新 [`../../FEATURE_CHANGES.md`](../../FEATURE_CHANGES.md)
 - 按需重导 `docs/geo-generate/apifox/geo-generate.openapi.json`
 - 可选：页面功能说明 §9.4 / §12.11 标注已收敛规则并链到本 SPEC

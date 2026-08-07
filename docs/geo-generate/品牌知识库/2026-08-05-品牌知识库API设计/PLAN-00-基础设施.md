@@ -15,7 +15,7 @@
 
 **Architecture:** Router 聚合鉴权；`kb_tasks` 提供真实列表查询并用 Schema 投影出站；`scope` / `task_inputs` / `oss_confirmation` 供后续页面 API 复用。不实现 AI/向量/解析执行器。任务详情与完整业务侧去重演示在 [`PLAN-02-品牌知识.md`](./PLAN-02-品牌知识.md)；本计划提供可复用的非终态查重 helper，供素材删除等路径立即使用。
 
-**Depends on:** `docs/geo-generate/2026-08-05-品牌知识库实体与数据访问层/PLAN.md` 已完成且测试通过。
+**Depends on:** `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库实体与数据访问层/PLAN.md` 已完成且测试通过。
 
 **Unblocks:** 素材库、品牌知识、图片库、链接、竞品、契约收口各子计划。
 

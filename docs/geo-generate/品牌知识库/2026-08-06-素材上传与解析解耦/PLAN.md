@@ -31,8 +31,8 @@
 | `backend/tests/geo_generate/test_material_parse_api.py` | multipart 用例；去掉 download fake / retry 专属语义 |
 | `backend/tests/geo_generate/test_material_api.py` | 删除或改写 `parse-retry` 相关用例 |
 | `backend/tests/geo_generate/test_oss_download.py` | **删除文件** |
-| `docs/geo-generate/2026-08-05-素材解析与AI归纳执行器/SPEC.md` | 字节来源改为 multipart；删 parse-retry / OSS 下载 |
-| `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md` | §7.1 / §7.4 / §7.5 / §14 `40941` |
+| `docs/geo-generate/品牌知识库/2026-08-05-素材解析与AI归纳执行器/SPEC.md` | 字节来源改为 multipart；删 parse-retry / OSS 下载 |
+| `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md` | §7.1 / §7.4 / §7.5 / §14 `40941` |
 | `docs/geo-generate/API接口文档.md` | §4.4 multipart；删 §4.5；接口规模 29→28 |
 | `docs/geo-generate/apifox/geo-generate.openapi.json` | 重导或手改 `/parse` + 移除 retry |
 | `docs/geo-generate/FEATURE_CHANGES.md` | 面向用户变更 |
@@ -239,8 +239,8 @@ Expected: 全绿；且无 `test_oss_download` / `parse-retry` 残留引用（可
 ### Task 4: 回写规格与联调文档
 
 **Files:**
-- Modify: `docs/geo-generate/2026-08-05-素材解析与AI归纳执行器/SPEC.md`
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-素材解析与AI归纳执行器/SPEC.md`
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md`
 - Modify: `docs/geo-generate/API接口文档.md`
 - Modify: `docs/geo-generate/apifox/geo-generate.openapi.json`（或按 `apifox/README.md` 重导）
 - Modify: `docs/geo-generate/FEATURE_CHANGES.md`

@@ -33,7 +33,7 @@
 | `backend/tests/geo_generate/test_asset_api.py` | 行为保持（可选加固） |
 | `docs/geo-generate/2026-08-06-生成域OSS确认统一confirm-batch/*` | 本主题 |
 | `docs/geo-generate/2026-08-05-生成域OSS确认与删除/SPEC.md` | 废止素材单对象 confirm 表述 |
-| `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md` | 统一 confirm_batch 表述 |
+| `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md` | 统一 confirm_batch 表述 |
 | `docs/geo-generate/FEATURE_CHANGES.md` | 用户可见变更 |
 | `docs/geo-generate/API接口文档.md` | 若仍写「单对象 confirm」则改 |
 
@@ -327,7 +327,7 @@ Expected: 全部 PASS。若失败，只修本主题引入的回归。
 
 **Files:**
 - Modify: `docs/geo-generate/2026-08-05-生成域OSS确认与删除/SPEC.md`（§2.1 素材、§6.2、§8.4）
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`（素材 confirm / 图片对照句）
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md`（素材 confirm / 图片对照句）
 - Modify: `docs/geo-generate/FEATURE_CHANGES.md`（文首新增本节）
 - Modify: `docs/geo-generate/API接口文档.md`（若仍写单对象 confirm）
 - Verify: `docs/geo-generate/2026-08-06-生成域OSS确认统一confirm-batch/SPEC.md`、`PLAN.md`
