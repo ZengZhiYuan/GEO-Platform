@@ -63,6 +63,30 @@ def get_by_id_for_update(db: Session, material_id: int) -> BrandMaterial | None:
     ).scalar_one_or_none()
 
 
+# 按状态查询当前项目目标品牌下未删除素材（按 id 升序，供 used/ready 重算）
+def list_by_status_for_brand(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    status: str,
+    for_update: bool = False,
+) -> list[BrandMaterial]:
+    stmt = (
+        select(BrandMaterial)
+        .where(
+            BrandMaterial.project_id == project_id,
+            BrandMaterial.brand_id == brand_id,
+            BrandMaterial.status == status,
+            BrandMaterial.is_deleted.is_(False),
+        )
+        .order_by(BrandMaterial.id)
+    )
+    if for_update:
+        stmt = stmt.with_for_update()
+    return list(db.execute(stmt).scalars().all())
+
+
 # 同品牌其余 ready 素材（用于删除后重建 input_hash）
 def list_ready_materials_excluding(
     db: Session,

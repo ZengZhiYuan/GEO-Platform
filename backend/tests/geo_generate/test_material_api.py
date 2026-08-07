@@ -450,6 +450,39 @@ def test_delete_material_rejects_non_ready(client, pending_material):
     assert body["code"] == 40941
 
 
+def test_delete_material_used_enters_deleting_like_ready(
+    client, db, target_brand, fake_oss
+):
+    """used 删除受理与 ready 同路径：OSS 删除 → deleting → deleted。"""
+    material = BrandMaterial(
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        name="used.txt",
+        material_type="txt",
+        file_size_bytes=10,
+        oss_id="OSS-USED",
+        status="used",
+        content_hash="u" * 64,
+        parsed_content="已使用素材",
+    )
+    db.add(material)
+    db.commit()
+    db.refresh(material)
+
+    body = client.delete(
+        f"/api/geo-generate/projects/{material.project_id}"
+        f"/brand-kb/materials/{material.id}"
+    ).json()
+    assert body["code"] == 0
+    assert body["data"]["accepted"] is True
+    assert body["data"]["status"] == "deleted"
+    assert body["data"]["task_id"] is None
+    fake_oss.delete.assert_called_once_with(oss_id="OSS-USED")
+    db.refresh(material)
+    assert material.status == "deleted"
+    assert material.is_deleted is True
+
+
 @pytest.mark.skip(
     reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
 )

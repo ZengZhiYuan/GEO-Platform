@@ -274,6 +274,27 @@ def test_parse_ready_rejected(client, ready_material):
     assert body["code"] == 40941
 
 
+def test_parse_used_rejected(client, db, target_brand):
+    """SPEC §4.5：used 不可进入 POST .../parse → 40941。"""
+    row = BrandMaterial(
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        name="used.txt",
+        material_type="txt",
+        file_size_bytes=10,
+        oss_id="OSS-USED-PARSE",
+        status="used",
+        content_hash="u" * 64,
+        parsed_content="已使用素材",
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+
+    body = _parse(client, row.project_id, row.id).json()
+    assert body["code"] == 40941
+
+
 def test_parse_busy_parsing_rejected(client, db, target_brand):
     row = BrandMaterial(
         project_id=target_brand.project_id,

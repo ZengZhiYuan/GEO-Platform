@@ -249,9 +249,9 @@ def _validate_ai_summary_materials(
     )
     if len(rows) != len(material_ids):
         raise BusinessException(message="素材不存在或不属于当前品牌", code=40400)
-    if any(row.status != "ready" for row in rows):
+    if any(row.status not in ("ready", "used") for row in rows):
         raise BusinessException(
-            message="只有待使用素材可以执行 AI 归纳",
+            message="只有待使用或已使用素材可以执行 AI 归纳",
             code=40941,
             status_code=409,
         )
@@ -698,6 +698,46 @@ def execute_material_deleted_rebuild(
     )
 
 
+def _apply_used_material_states(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    used_ids: list[int],
+) -> None:
+    """成功归纳后按勾选集幂等重算素材 used/ready（独立短事务，一次 commit）。
+
+    降级：品牌内既有 used 但不在本次勾选集 → ready。
+    升级：本次勾选集内仍为 ready 的有效行 → used。
+    其它状态（deleting/deleted/deletion_failed/parsing/parse_failed/pending）
+    不触碰，防御性跳过而非报错，保持幂等收敛。
+    """
+    selected = set(used_ids)
+    for material in material_repo.list_by_status_for_brand(
+        db,
+        project_id=project_id,
+        brand_id=brand_id,
+        status="used",
+        for_update=True,
+    ):
+        if material.id not in selected:
+            material.status = "ready"
+            stamp_updated_by(material)
+            db.add(material)
+    rows = material_repo.list_by_ids_for_brand(
+        db,
+        project_id=project_id,
+        brand_id=brand_id,
+        material_ids=sorted(selected),
+    )
+    for material in rows:
+        if material.status == "ready" and material.id in selected:
+            material.status = "used"
+            stamp_updated_by(material)
+            db.add(material)
+    db.commit()
+
+
 def execute_ai_summary(
     db: Session,
     *,
@@ -705,7 +745,7 @@ def execute_ai_summary(
     material_ids: list[int],
     llm: Any,
 ) -> BrandKbTask:
-    """同步 AI 归纳：认领 → 事务外 LLM → 全量覆盖写版本 → 任务终态。"""
+    """同步 AI 归纳：认领 → 事务外 LLM → 全量覆盖写版本 → 任务终态 → used/ready 重算。"""
     brand, rows, source_material_ids, input_hash = _validate_ai_summary_materials(
         db, project_id=project_id, material_ids=material_ids
     )
@@ -716,14 +756,22 @@ def execute_ai_summary(
         source_material_ids=source_material_ids,
         input_hash=input_hash,
     )
-    if not should_execute:
-        return task
-    return _execute_claimed_kb_rebuild(
-        db,
-        project_id=project_id,
-        brand_id=brand.id,
-        task=task,
-        claimed_updated_at=task.updated_at,
-        material_rows=rows,
-        llm=llm,
-    )
+    if should_execute:
+        task = _execute_claimed_kb_rebuild(
+            db,
+            project_id=project_id,
+            brand_id=brand.id,
+            task=task,
+            claimed_updated_at=task.updated_at,
+            material_rows=rows,
+            llm=llm,
+        )
+    # 终态 success（正常执行成功或去重命中既有 success）后按本次勾选集幂等重算
+    if task.status == "success":
+        _apply_used_material_states(
+            db,
+            project_id=project_id,
+            brand_id=brand.id,
+            used_ids=source_material_ids,
+        )
+    return task

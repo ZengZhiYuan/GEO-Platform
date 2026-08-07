@@ -1,5 +1,29 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-07 素材已使用状态
+
+### 变更摘要
+
+素材全生命周期新增 `MaterialStatus.used`（页面「已使用」），表示属于当前生效品牌知识的素材集合（最近一次成功 `ai_summarize` 勾选集）。AI 归纳勾选由仅 `ready` 放宽为 `ready ∪ used`；任务终态 `success`（含命中 `input_hash` 去重的既有成功任务）后幂等重算：勾选集 → `used`，同品牌原 `used` 未勾选者 → `ready`；失败不改素材状态。`used` 删除路径与 `ready` 一致，不可再触发 `/parse`。本交付为后端；前端文案映射 `ready→待使用`、`used→已使用` 已登记为契约。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/schemas/common.py`、`models.py`、`repositories/materials.py`、`services/knowledge.py`、`services/materials.py`
+- 迁移：`geo_generate_0003`（`ck_geo_brand_material_status` 增加 `'used'`；文件 `20260807_0034-geo_generate_0003_material_used_status.py`）
+- 测试：`test_ai_summary_api.py`、`test_material_api.py`、`test_material_parse_api.py`、`test_models.py`
+- 文档：主题 `品牌知识库/2026-08-07-素材已使用状态/`（SPEC/PLAN）；`API接口文档.md`；库设 `status` 枚举/CHECK；`品牌知识库页面功能说明.md` §6.3；本文件
+- 前端：本仓库后端任务不改 `frontend/`；列表展示与勾选放宽待前端对接
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+backend/.venv/bin/alembic -c backend/alembic.ini heads
+backend/.venv/bin/alembic -c backend/alembic.ini upgrade head --sql
+```
+
+- 局部目录检查：`2026-08-07-素材已使用状态/` 含 SPEC/PLAN；本文件已同步；`git diff --check`
+
 ## 2026-08-06 素材列表返回 oss_id
 
 ### 变更摘要

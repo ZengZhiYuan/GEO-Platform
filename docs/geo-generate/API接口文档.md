@@ -1,11 +1,11 @@
 # GEO 生成与分析 API 接口文档
 
 > 文档依据当前后端源码整理（`backend/app/api/router.py`、`backend/app/geo_generate/api/`、`backend/app/geo_generate/schemas/`）。  
-> 更新日期：2026-08-06  
+> 更新日期：2026-08-07
 > 接口规模：`/api/geo-generate` 共 **29** 个接口（含素材同步解析 multipart、品牌形象、同步关注竞品、竞品别名智能生成）
 > 在线 OpenAPI：`http://127.0.0.1:8000/docs`（Tag：`GEO 生成与分析`）  
 > Apifox 导入：`docs/geo-generate/apifox/geo-generate.openapi.json`（说明见同目录 `README.md`；可用 `export_openapi.py` 重导）  
-> 规格与计划：`docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；向量服务见 `docs/geo-generate/品牌知识库/2026-08-06-向量服务接入/SPEC.md`；素材上传与解析解耦见 `docs/geo-generate/品牌知识库/2026-08-06-素材上传与解析解耦/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/品牌知识库/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/品牌知识库/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；同步关注竞品见 `docs/geo-generate/品牌知识库/2026-08-05-同步关注竞品/SPEC.md`；竞品别名智能生成见 `docs/geo-generate/品牌知识库/2026-08-06-竞品别名智能生成/SPEC.md`
+> 规格与计划：`docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；向量服务见 `docs/geo-generate/品牌知识库/2026-08-06-向量服务接入/SPEC.md`；素材上传与解析解耦见 `docs/geo-generate/品牌知识库/2026-08-06-素材上传与解析解耦/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/品牌知识库/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/品牌知识库/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；素材已使用状态见 `docs/geo-generate/品牌知识库/2026-08-07-素材已使用状态/`（`SPEC.md` / `PLAN.md`）；同步关注竞品见 `docs/geo-generate/品牌知识库/2026-08-05-同步关注竞品/SPEC.md`；竞品别名智能生成见 `docs/geo-generate/品牌知识库/2026-08-06-竞品别名智能生成/SPEC.md`
 > 功能变更：`docs/geo-generate/FEATURE_CHANGES.md`  
 > 监测侧接口总文档：`docs/API接口文档.md`（本文件不覆盖监测域）
 
@@ -580,7 +580,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materials/101"
 | `parse_failed` | 认领并重新解析（失败重试与首次解析同一接口） |
 | `parsing` 且已超时 | 回收重入（刷新 `updated_at` 后走同一链路） |
 | `parsing` 未超时 | `40941` |
-| `ready` / `deleting` / `deleted` / `deletion_failed` | `40941` |
+| `ready` / `used` / `deleting` / `deleted` / `deletion_failed` | `40941` |
 
 超时阈值：`GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS`（默认 `300`），时钟为认领时刷新的 `updated_at`。
 
@@ -610,12 +610,12 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/materi
 | **请求方式** | `DELETE` |
 | **接口路径** | `/api/geo-generate/projects/{project_id}/brand-kb/materials/{material_id}` |
 
-首次受理（`ready`）：
+首次受理（`ready` / `used`，路径相同）：
 
 1. OSS 删除该素材 `oss_id`；失败回滚并返回 `50221`。
 2. 素材置为 `deleting`。
 3. **先**向量清理：有 `vector_raw_id` 时调用知识库 Client `delete`；失败则素材 `deletion_failed`（`accepted=true`），不进入 kb_rebuild。
-4. 以同品牌其余 `ready` 素材生成 `source_material_ids` / `input_hash`。
+4. 以同品牌其余 `ready` 素材生成 `source_material_ids` / `input_hash`（删除联动知识重构当前注释停用；`list_ready_materials_excluding` 语义本次不改）。
 5. 创建或复用 `trigger_type=material_deleted` → `task_type=kb_rebuild` 任务，认领为 `rebuilding`。
 6. **同步**执行知识重构到任务终态：有剩余素材则 LLM 全量覆盖；无剩余则跳过 LLM、清空全部知识项。
 7. 成功：素材 `deleted`（软删除）；失败：素材 `deletion_failed`（`accepted=true`，带 `task_id`）。
@@ -735,18 +735,19 @@ curl -X PUT "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/knowled
 
 校验规则：
 
-- 所有素材属于当前项目目标品牌，`status=ready` 且未软删除；否则 `40400` / `40941`。
-- 不自动加入未勾选的 `ready` 素材。
+- 所有素材属于当前项目目标品牌，`status` 为 `ready` 或 `used`（`ready ∪ used`）且未软删除；否则 `40400` / `40941`（文案：「只有待使用或已使用素材可以执行 AI 归纳」）。
+- 不自动加入未勾选的 `ready` / `used` 素材。
 - `trigger_type=ai_summarize` → `task_type=kb_rebuild`。
 
 执行与认领（同 `input_hash`）：
 
 | 命中情况 | 行为 |
 | --- | --- |
-| 终态 `success` / `failed` | 直接返回该任务，不新建、不执行 LLM |
-| 非终态且未超时 | `40943`（执行中），不双跑 |
-| 非终态且已超时 | 回收认领，复用任务同步执行到终态（不递增 `retry_count`） |
-| 未命中 | 创建任务并置 `rebuilding`，同步执行到终态 |
+| 终态 `success` | 不新建、不执行 LLM；仍按本次勾选集幂等重算素材 `used` / `ready` 后返回该任务 |
+| 终态 `failed` | 直接返回该任务，不新建、不执行 LLM，不做素材状态变更 |
+| 非终态且未超时 | `40943`（执行中），不双跑、不做素材状态变更 |
+| 非终态且已超时 | 回收认领，复用任务同步执行到终态（不递增 `retry_count`）；成功后重算 |
+| 未命中 | 创建任务并置 `rebuilding`，同步执行到终态；成功后重算 |
 
 超时阈值：`GEO_GENERATE_AI_SUMMARY_STALE_SECONDS`（默认 `300`，须 `> GEO_GENERATE_LLM_TIMEOUT_SECONDS`）。
 
@@ -755,7 +756,8 @@ curl -X PUT "http://127.0.0.1:8000/api/geo-generate/projects/13/brand-kb/knowled
 知识写入语义：
 
 - 成功：按 LLM 输出的整份 Markdown **全量覆盖**各模板知识项，写 `origin_type=ai` 版本并切换当前指针；含覆盖 `manual_locked` 人工项，覆盖后 `update_mode` 置回 `auto`；空内容项清空为 `empty`；内容未变化跳过。
-- LLM 失败或输出不可解析：任务 `failed` + 受控 `error_message`，**不改动**任何知识项。
+- 成功后素材状态重算（幂等）：本次勾选集内有效素材 → `used`；同品牌原为 `used` 且本次未勾选者 → `ready`；其余状态（`pending` / `parsing` / `parse_failed` / `deleting` / `deleted` / `deletion_failed`）不触碰。
+- LLM 失败或输出不可解析：任务 `failed` + 受控 `error_message`，**不改动**任何知识项与素材状态。
 - 同 `input_hash` 的 `failed` 再次调用直返该失败任务（不原地重跑）；变更勾选或素材重解析导致 `input_hash` 变化后创建新任务。
 - 不写向量知识库；无候选版本 / 人工确认步骤。
 
@@ -1488,7 +1490,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 | `40400` | 200 | 项目/品牌/业务资源不存在；跨租户同等；归属不匹配 |
 | `40012` | 200 | 项目内品牌名称重复（复用监测侧既有码） |
 | `40070` | 200 | 同项目图片分组名称重复 |
-| `40941` | 409 | 素材状态不允许该操作（如非 `ready` 不可删 / 不可 AI 归纳、`ready`/`deleting`/`deleted` 不可再解析、未超时 `parsing` 不可重入） |
+| `40941` | 409 | 素材状态不允许该操作（如非 `ready`/`used` 不可 AI 归纳、非 `ready`/`used` 不可删、`ready`/`used`/`deleting`/`deleted`/`deletion_failed` 不可再解析、未超时 `parsing` 不可重入） |
 | `40942` | 409 | 图片分组仍有图片占用，禁止删除 |
 | `40943` | 409 | AI 归纳任务执行中（同 `input_hash` 未超时非终态；禁止双跑） |
 | `422` | 200 | Pydantic/结构校验失败；含非法 URL、枚举、长度、竞品图片指定分组等 |
@@ -1505,7 +1507,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 
 任务去重键：`project_id` + `brand_id` + `task_type` + `trigger_type` + `input_hash`。
 
-- **AI 归纳（同步）**：终态直返；未超时非终态 → `40943`；超时非终态 → 回收后执行到终态。
+- **AI 归纳（同步）**：勾选允许 `ready ∪ used`；终态 `success` 直返但仍幂等重算素材 `used`/`ready`；终态 `failed` 直返且不改素材状态；未超时非终态 → `40943`；超时非终态 → 回收后执行到终态，成功后重算。
 - **删除联动 kb_rebuild（同步）**：`DELETE .../materials/{id}` 同请求内完成向量清理（若有 `vector_raw_id`）与重建到终态；素材 `deleted` / `deletion_failed`。
 - **竞品向量化（同步）**：create/update/delete 同请求内 `competitor_vectorize` 到终态。
 - **其余仅落库、尚无同步执行器的任务类型**（如 `kb_manual`）：命中非终态时返回已有任务，不抛冲突码。
@@ -1521,10 +1523,13 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 | `pending` | 已创建，待解析 |
 | `parsing` | 解析中 |
 | `ready` | 解析成功（页面「待使用」映射此状态） |
+| `used` | 已使用（属于当前生效品牌知识的素材集合，页面「已使用」映射此状态） |
 | `parse_failed` | 解析最终失败 |
 | `deleting` | 删除受理中（同请求内同步执行向量清理与 kb_rebuild） |
 | `deleted` | 已删除 |
 | `deletion_failed` | 删除联动失败 |
+
+`ready` 与 `used` 均可勾选进入 AI 归纳；任务终态 `success`（含命中 `input_hash` 去重的既有成功任务）后按本次勾选集重算：勾选集 → `used`，同品牌原 `used` 未勾选者 → `ready`。`used` 允许删除（路径同 `ready`），不可再次触发 `/parse`。
 
 ### B.2 任务类型 `task_type`
 

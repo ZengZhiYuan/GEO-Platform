@@ -37,7 +37,7 @@ class BrandMaterial(BaseModel):
     __tablename__ = "geo_brand_material"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending','parsing','ready','parse_failed',"
+            "status IN ('pending','parsing','ready','used','parse_failed',"
             "'deleting','deleted','deletion_failed')",
             name="ck_geo_brand_material_status",
         ),
