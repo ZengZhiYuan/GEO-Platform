@@ -35,7 +35,10 @@ from app.geo_generate.services.prompts import (
     COMPETITOR_ALIAS_SYSTEM_PROMPT,
     build_competitor_alias_user_prompt,
 )
-from app.geo_generate.services.scope import require_brand
+from app.geo_generate.services.scope import (
+    COMPETITOR_KB_BRAND_TYPES,
+    require_competitor_kb_brand,
+)
 from app.geo_generate.services.task_inputs import sha256_text
 from app.geo_generate.services.vectorize import execute_competitor_vectorize
 from app.geo_monitoring.models import Brand, BrandAlias
@@ -384,7 +387,7 @@ def _resurrect_or_create_competitor_brand(
     if soft is not None:
         soft.is_deleted = False
         soft.deleted_at = None
-        soft.brand_type = "competitor"
+        soft.brand_type = "kb_competitor"
         soft.status = "active"
         soft.brand_name = brand_name
         db.add(soft)
@@ -393,7 +396,7 @@ def _resurrect_or_create_competitor_brand(
     brand = Brand(
         project_id=project_id,
         brand_name=brand_name,
-        brand_type="competitor",
+        brand_type="kb_competitor",
         status="active",
     )
     stamp_tenant_fields(brand)
@@ -417,7 +420,7 @@ def create_or_reactivate_competitor(
     active_id = brand_repo.find_duplicate_name(db, project_id, brand_name)
     if active_id is not None:
         brand = brand_repo.get_by_id(db, active_id)
-        if brand is None or brand.brand_type != "competitor":
+        if brand is None or brand.brand_type not in COMPETITOR_KB_BRAND_TYPES:
             raise BusinessException(message="项目内品牌名称不能重复", code=40012)
         existing_kb = competitor_kb_repo.get_by_brand_id_including_deleted(
             db, brand.id
@@ -516,7 +519,7 @@ def update_competitor(
     payload: CompetitorUpdate,
     kb_client: KnowledgeBaseClient,
 ) -> CompetitorMutationResult:
-    brand = require_brand(db, project_id, brand_id, brand_type="competitor")
+    brand = require_competitor_kb_brand(db, project_id, brand_id)
     competitor = competitor_kb_repo.get_by_brand_id_for_update(db, brand_id)
     if competitor is None or competitor.project_id != project_id:
         raise BusinessException(message="竞品信息不存在", code=40400)
@@ -603,7 +606,7 @@ def list_competitors(
         if (
             brand is None
             or brand.project_id != project_id
-            or brand.brand_type != "competitor"
+            or brand.brand_type not in COMPETITOR_KB_BRAND_TYPES
         ):
             continue
         items.append(
@@ -619,7 +622,7 @@ def list_competitors(
 def get_competitor(
     db: Session, *, project_id: int, brand_id: int
 ) -> CompetitorDetail:
-    brand = require_brand(db, project_id, brand_id, brand_type="competitor")
+    brand = require_competitor_kb_brand(db, project_id, brand_id)
     competitor = competitor_kb_repo.get_by_brand_id(db, brand_id)
     if competitor is None or competitor.project_id != project_id:
         raise BusinessException(message="竞品信息不存在", code=40400)
@@ -646,7 +649,7 @@ def delete_competitor_kb(
     oss_deleter,
     kb_client: KnowledgeBaseClient,
 ) -> CompetitorMutationResult:
-    brand = require_brand(db, project_id, brand_id, brand_type="competitor")
+    brand = require_competitor_kb_brand(db, project_id, brand_id)
     competitor = competitor_kb_repo.get_by_brand_id_for_update(db, brand_id)
     if competitor is None or competitor.project_id != project_id:
         raise BusinessException(message="竞品信息不存在", code=40400)

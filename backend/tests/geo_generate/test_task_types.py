@@ -2,6 +2,7 @@ import pytest
 
 from app.geo_generate.task_types import (
     TASK_TYPES,
+    allowed_brand_types,
     required_brand_type,
     resolve_task_type,
 )
@@ -41,8 +42,18 @@ def test_resolve_task_type_rejects_unknown():
         resolve_task_type("material_created")
 
 
-def test_required_brand_type():
+def test_allowed_brand_types():
+    assert allowed_brand_types("material_vectorize") == frozenset({"target"})
+    assert allowed_brand_types("kb_rebuild") == frozenset({"target"})
+    assert allowed_brand_types("kb_manual") == frozenset({"target"})
+    assert allowed_brand_types("competitor_vectorize") == frozenset(
+        {"competitor", "kb_competitor"}
+    )
+
+
+def test_required_brand_type_for_single_type_tasks():
     assert required_brand_type("material_vectorize") == "target"
     assert required_brand_type("kb_rebuild") == "target"
     assert required_brand_type("kb_manual") == "target"
-    assert required_brand_type("competitor_vectorize") == "competitor"
+    with pytest.raises(ValueError):
+        required_brand_type("competitor_vectorize")

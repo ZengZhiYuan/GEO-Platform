@@ -80,7 +80,7 @@ def test_create_competitor_creates_brand_kb_and_vectorize_success(
     ).json()["data"]
     brand = db.get(Brand, body["brand_id"])
     kb = db.get(CompetitorKb, body["competitor_kb_id"])
-    assert brand.brand_type == "competitor"
+    assert brand.brand_type == "kb_competitor"
     assert kb.content_hash
     assert kb.vector_raw_id is not None
     assert len(fake_kb.ingest_calls) == 1
@@ -96,6 +96,24 @@ def test_create_competitor_creates_brand_kb_and_vectorize_success(
     assert task.status == "success"
     assert task.retry_count == 0
     assert task.completed_at is not None
+    assert body["vector_task_status"] == "success"
+
+
+def test_create_competitor_reuses_existing_monitoring_competitor_brand(
+    client, db, project, fake_kb
+):
+    seeded = _seed_configured_competitor_brand(
+        db, project_id=project.id, brand_name="乌镇景区", aliases=["乌镇"]
+    )
+    body = client.post(
+        f"/api/geo-generate/projects/{project.id}/competitors",
+        json=_create_payload(),
+    ).json()["data"]
+    assert body["brand_id"] == seeded.id
+    brand = db.get(Brand, body["brand_id"])
+    assert brand.brand_type == "competitor"
+    kb = db.get(CompetitorKb, body["competitor_kb_id"])
+    assert kb is not None and kb.is_deleted is False
     assert body["vector_task_status"] == "success"
 
 
@@ -188,6 +206,10 @@ def test_create_competitor_resurrects_soft_deleted_brand(client, db, project):
     ).json()["data"]
     assert second["brand_id"] == first["brand_id"]
     assert second["competitor_kb_id"] == first["competitor_kb_id"]
+    db.expire_all()
+    brand = db.get(Brand, second["brand_id"])
+    assert brand.is_deleted is False
+    assert brand.brand_type == "kb_competitor"
 
 
 def test_update_competitor_creates_task_when_hash_changes(

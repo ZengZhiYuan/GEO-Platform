@@ -76,7 +76,7 @@ class Brand(BaseModel):
     __table_args__ = (
         UniqueConstraint("project_id", "brand_name", name="uq_geo_brand_project_name"),
         CheckConstraint(
-            "brand_type IN ('target', 'competitor', 'candidate')",
+            "brand_type IN ('target', 'competitor', 'candidate', 'kb_competitor')",
             name="ck_geo_brand_type",
         ),
         CheckConstraint(

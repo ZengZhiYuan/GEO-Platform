@@ -140,10 +140,10 @@ geo_monitoring ↛ geo_generate（禁止）
 
 ### 4.2.1 图片品牌归属寻址
 
-图片创建、列表、详情和批量删除统一按 `brand_id` 归属：请求必传 `brand_id`，须属于当前项目内**有效品牌**（`geo_brand.brand_type IN (target, competitor)` 且未删除）。跨项目、跨租户或无效品牌一律返回 `40400`，不泄露资源真实存在性。
+图片创建、列表、详情和批量删除统一按 `brand_id` 归属：请求必传 `brand_id`，须属于当前项目内**有效品牌**（`geo_brand.brand_type IN (target, competitor, kb_competitor)` 且未删除）。跨项目、跨租户或无效品牌一律返回 `40400`，不泄露资源真实存在性。
 
 - `brand_type=target`：目标品牌图片，`group_id` 可选。
-- `brand_type=competitor`：竞品图片，`group_id` 固定为空（NULL），传非空 `group_id` 返回 `422`。
+- `brand_type=competitor` 或 `kb_competitor`：竞品图片，`group_id` 固定为空（NULL），传非空 `group_id` 返回 `422`。知识库私有竞品类型见 [`../2026-08-07-知识库私有竞品隔离/SPEC.md`](../2026-08-07-知识库私有竞品隔离/SPEC.md)。
 
 ### 4.3 统一响应
 
@@ -844,10 +844,10 @@ URL 入库前转为字符串（AnyHttpUrl 会小写 scheme/host、去除默认�
 
 处理：
 
-1. 已存在活动竞品品牌且已有活动竞品信息：返回名称重复错误。
-2. 已存在活动竞品品牌但竞品信息已软删除：复用并恢复原 `geo_competitor_kb`。
-3. 同名品牌已整体软删除：复用原品牌 ID 和竞品信息 ID。
-4. 不存在时创建 `brand_type=competitor` 品牌和竞品信息。
+1. 已存在活动竞品品牌（`competitor` / `kb_competitor`）且已有活动竞品信息：返回名称重复错误。
+2. 已存在活动竞品品牌但竞品信息已软删除：复用并恢复原 `geo_competitor_kb`（监测侧 `competitor` 保持原类型；知识库私有保持 `kb_competitor`）。
+3. 同名品牌已整体软删除：复用原品牌 ID 和竞品信息 ID，并将 `brand_type` 写为 `kb_competitor`。
+4. 不存在时创建 `brand_type=kb_competitor` 品牌和竞品信息（不进项目配置；见 [`../2026-08-07-知识库私有竞品隔离/SPEC.md`](../2026-08-07-知识库私有竞品隔离/SPEC.md)）。
 5. 确定性生成 `vector_content` 和 `content_hash`。
 6. 以 `trigger_type=competitor_created` 创建任务，并在写入前执行 `task_type = resolve_task_type(trigger_type)`，得到 `competitor_vectorize`；同请求内同步执行到终态。
 
