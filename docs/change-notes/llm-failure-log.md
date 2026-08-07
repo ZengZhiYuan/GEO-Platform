@@ -21,7 +21,7 @@
 
 ## 行为
 
-- **只记录失败调用**：成功（含 repair 重试后成功）不记录；失败出口（`_report_failure`）采集；
+- **只记录失败调用**：成功（含 repair 重试后成功）不记录；失败出口（`_emit_failure`）采集；
 - **`agent_llm_not_configured` 不进表**（本地占位客户端不走 sink）；`run_id=None` 的失败记录直接跳过；
 - **写失败不影响分析状态机**：sink 独立短会话、内部吞异常仅告警日志；LLM 失败分类与降级判定（`partial_success`）逻辑不变；
 - **同 run 同 request_id 覆盖更新**：重跑或多次失败只保留最新一次；

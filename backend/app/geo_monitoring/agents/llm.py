@@ -148,6 +148,14 @@ _AGENT_FAILURE_CATEGORY_MAP = {
 }
 
 
+@dataclass(frozen=True)
+class _RepairFailure:
+    """repair 调用失败的内部结果；category 为 None 表示修复输出仍非法（非传输层失败）。"""
+
+    message: str
+    category: AgentLLMErrorCategory | None
+
+
 class UnconfiguredAgentLLMClient:
     """Agent LLM 未配置时的本地占位客户端，不访问外部网络。"""
 
@@ -349,8 +357,9 @@ class AgentLLMClient:
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 prompt_version=prompt_version,
-                category=_AGENT_FAILURE_CATEGORY_MAP.get(
-                    failure["error_code"], "provider"
+                category=(
+                    failure.get("error_category")
+                    or _AGENT_FAILURE_CATEGORY_MAP.get(failure["error_code"], "provider")
                 ),
                 error_message=failure["error_message"],
                 raw_text=raw_text,
@@ -586,8 +595,11 @@ class AgentLLMClient:
         )
         return None, {
             "error_code": error_code,
-            "error_message": repaired if isinstance(repaired, str) else error or "structured output parse failed",
+            "error_message": repaired.message,
             "repair_attempted": repair_attempted,
+            "error_category": (
+                repaired.category.value if repaired.category is not None else None
+            ),
         }
 
     # 调用修复 Prompt 让 LLM 修正不符合 Schema 的输出
@@ -597,7 +609,7 @@ class AgentLLMClient:
         validation_errors: str,
         output_schema: type[BaseModel],
         request_id: str,
-    ) -> BaseModel | str:
+    ) -> BaseModel | _RepairFailure:
         repair_user = REPAIR_USER_TEMPLATE.format(
             raw_text=_truncate_text(raw_text, self._config.max_input_chars)[0],
             validation_errors=validation_errors,
@@ -612,7 +624,7 @@ class AgentLLMClient:
                 request_id=f"{request_id}-repair",
             )
         except AgentLLMError as exc:
-            return str(exc)
+            return _RepairFailure(str(exc), exc.category)
 
         repaired_text = _extract_content(completion)
         parsed, error = _parse_structured_output(repaired_text, output_schema)
@@ -623,7 +635,7 @@ class AgentLLMClient:
                 REPAIR_PROMPT_VERSION,
             )
             return parsed
-        return error or "repair failed"
+        return _RepairFailure(error or "repair failed", None)
 
 
 def create_agent_llm_client(

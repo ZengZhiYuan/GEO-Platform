@@ -519,7 +519,8 @@ def test_success_call_does_not_emit_failure_sink():
 
 
 def test_parse_failure_emits_record_with_raw_response_and_repair():
-    # 非法 JSON：首次解析失败，repair 也失败（transport 只有一条响应）
+    # 非法 JSON：首次解析失败，repair 调用自身遇传输失败（transport 只有一条响应，
+    # 第二次调用抛 provider 错误）——落库分类按真实传输分类，error_code 仍为 parse_failed
     transport = FakeTransport([_completion("not-json-at-all")])
     client, sink = _failure_sink_client(transport)
 
@@ -527,13 +528,14 @@ def test_parse_failure_emits_record_with_raw_response_and_repair():
 
     result = asyncio.run(client.generate_structured(_request()))
     assert isinstance(result, AgentLLMFailure)
+    assert result.error_code == "parse_failed"
     assert len(sink) == 1
     record = sink[0]
     assert record.run_id == 1
     assert record.platform_code == "qwen"
     assert record.agent_code == "classify_recommendation"
     assert record.request_id == "req-agent-1"
-    assert record.error_category == "parse"
+    assert record.error_category == "provider"
     assert record.raw_response == "not-json-at-all"
     assert record.repair_attempted is True
     assert record.rendered_prompt is not None
@@ -578,6 +580,38 @@ def test_rendered_prompt_truncated_to_max_failure_log_chars():
     asyncio.run(client.generate_structured(_request(variables={"answer_text": "长" * 500})))
     assert len(sink) == 1
     assert len(sink[0].rendered_prompt) <= 50
+
+
+class _RepairFailingTransport:
+    """首个调用返回非法 JSON completion；后续调用抛传输异常（模拟 repair 阶段失败）。"""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+        self.calls: list[dict[str, Any]] = []
+
+    async def create_chat_completion(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(kwargs)
+        if len(self.calls) == 1:
+            return _completion("not-json")
+        raise self._error
+
+
+def test_repair_transport_failure_emits_real_category():
+    # 首次解析失败触发 repair，repair 调用本身遇到传输层失败（timeout 重试耗尽）
+    transport = _RepairFailingTransport(_timeout_error())
+    client, sink = _failure_sink_client(transport, max_attempts=2)
+
+    import asyncio
+
+    result = asyncio.run(client.generate_structured(_request()))
+    assert isinstance(result, AgentLLMFailure)
+    # 调用点语义不变：error_code 仍按初始解析错误归类
+    assert result.error_code == "parse_failed"
+    assert len(sink) == 1
+    record = sink[0]
+    # 落库分类按真实传输分类，而不是 parse
+    assert record.error_category == "timeout"
+    assert record.repair_attempted is True
 
 
 def test_sink_exception_is_swallowed():
