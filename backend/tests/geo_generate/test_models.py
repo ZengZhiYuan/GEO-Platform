@@ -9,6 +9,7 @@ from sqlalchemy import CHAR, ForeignKeyConstraint, String
 
 from app.core.database import Base
 import app.geo_generate.models as generate_models
+from app.geo_generate.schemas.common import MaterialStatus
 from app.geo_monitoring.models import Brand
 
 
@@ -77,6 +78,14 @@ def test_brand_kb_task_has_no_running_unique_index():
     table = Base.metadata.tables["geo_brand_kb_task"]
     index_names = {index.name for index in table.indexes}
     assert "uq_geo_brand_kb_task_running" not in index_names
+
+
+def test_brand_material_status_check_includes_used():
+    table = Base.metadata.tables["geo_brand_material"]
+    checks = {c.name: str(c.sqltext) for c in table.constraints if hasattr(c, "sqltext")}
+    sql = checks["ck_geo_brand_material_status"]
+    assert "used" in sql
+    assert MaterialStatus.USED == "used"
 
 
 def test_brand_kb_task_type_check_uses_work_kinds():

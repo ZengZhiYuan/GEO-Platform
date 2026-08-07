@@ -3,7 +3,7 @@
   "info": {
     "title": "GEO 生成与分析 API",
     "version": "0.1.0",
-    "description": "从 FastAPI OpenAPI 过滤 `/api/geo-generate` 路径生成，按页面模块拆分 tags（素材库/品牌形象/品牌知识/图片分组/图片库/链接/竞品/处理任务），可直接导入 Apifox（导入数据 → OpenAPI/Swagger，勿选 Apifox 格式）。规格见 docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md；接口说明见 docs/geo-generate/API接口文档.md。"
+    "description": "从 FastAPI OpenAPI 过滤 `/api/geo-generate` 路径生成，按页面模块拆分 tags（素材库/品牌形象/品牌知识/图片分组/图片库/链接/竞品/处理任务），可直接导入 Apifox（导入数据 → OpenAPI/Swagger，勿选 Apifox 格式）。规格见 docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md；接口说明见 docs/geo-generate/API接口文档.md。"
   },
   "servers": [
     {

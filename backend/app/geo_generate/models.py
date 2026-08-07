@@ -3,7 +3,7 @@
 包含品牌知识库八张实体表：素材、知识项、知识版本、统一处理任务、
 竞品信息、图片分组、图片、链接。字段、枚举、索引以数据库设计说明书
 第 6 章为唯一真源：
-docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md
+docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md
 
 本模块所有业务关联均由应用层维护：不声明 ForeignKey，不声明
 relationship，不依赖数据库级联；引用完整性和归属校验由仓储/服务层负责。
@@ -37,7 +37,7 @@ class BrandMaterial(BaseModel):
     __tablename__ = "geo_brand_material"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending','parsing','ready','parse_failed',"
+            "status IN ('pending','parsing','ready','used','parse_failed',"
             "'deleting','deleted','deletion_failed')",
             name="ck_geo_brand_material_status",
         ),

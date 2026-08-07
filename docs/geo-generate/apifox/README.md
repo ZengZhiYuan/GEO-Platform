@@ -45,4 +45,4 @@ backend/.venv/bin/python docs/geo-generate/apifox/export_openapi.py --from-app
 ## 相关文档
 
 - 接口说明：[`../API接口文档.md`](../API接口文档.md)
-- 规格：[`../2026-08-05-品牌知识库API设计/SPEC.md`](../2026-08-05-品牌知识库API设计/SPEC.md)
+- 规格：[`../品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md`](../品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md)

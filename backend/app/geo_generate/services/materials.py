@@ -312,7 +312,7 @@ def accept_material_deletion(
             "accepted": False,
         }
 
-    if material.status == "ready":
+    if material.status in ("ready", "used"):
         if not material.oss_id:
             raise BusinessException(message="素材缺少 OSS 对象", code=40400)
         delete_oss_entity(db, oss_id=material.oss_id, deleter=oss_deleter)

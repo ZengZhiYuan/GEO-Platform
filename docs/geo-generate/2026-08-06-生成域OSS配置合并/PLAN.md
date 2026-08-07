@@ -194,8 +194,8 @@ backend/.venv/bin/python -m pytest -q \
 - Modify: `.env.example`
 - Modify: `README.md`（OSS 配置段）
 - Modify: `docs/geo-generate/2026-08-05-生成域OSS确认与删除/SPEC.md`
-- Modify: `docs/geo-generate/2026-08-05-品牌知识库API设计/SPEC.md`（`get_oss_deleter` 说明）
-- Modify: `docs/geo-generate/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md`（配置段）
+- Modify: `docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md`（`get_oss_deleter` 说明）
+- Modify: `docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理需求规格说明书_V1.0.md`（配置段）
 - Modify: `docs/geo-generate/FEATURE_CHANGES.md`
 - 历史 `PLAN.md` 可不改；当前事实以本主题 SPEC + FEATURE_CHANGES 为准
 
