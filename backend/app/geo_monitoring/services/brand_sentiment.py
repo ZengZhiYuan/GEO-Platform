@@ -476,6 +476,8 @@ async def extract_observation_brand_sentiments_for_run(
                 f"run-{run_id}-obs-{job.observation_id}-brand-"
                 f"{job.observation_brand_id}-{AGENT_CODE}"
             ),
+            run_id=run_id,
+            platform_code=job.platform_code,
             extra_body=_disable_thinking_extra_body(),
         )
         try:

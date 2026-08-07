@@ -102,6 +102,8 @@ def _request(**overrides: Any) -> AgentLLMRequest:
         "output_schema": RecommendationIntentOutput,
         "agent_code": "classify_recommendation",
         "request_id": "req-agent-1",
+        "run_id": 1,
+        "platform_code": "qwen",
     }
     defaults.update(overrides)
     return AgentLLMRequest(**defaults)
@@ -485,3 +487,110 @@ def test_extra_body_not_passed_on_repair_call():
     assert len(transport.calls) == 2
     assert transport.calls[0]["extra_body"] == {"enable_thinking": True}
     assert "extra_body" not in transport.calls[1]
+
+
+def _failure_sink_client(transport: FakeTransport, **config_overrides: Any) -> AgentLLMClient:
+    sink: list[Any] = []
+
+    class CapturingSink:
+        def __init__(self, store: list[Any]) -> None:
+            self._store = store
+
+        def __call__(self, record: Any) -> None:
+            self._store.append(record)
+
+    client = create_agent_llm_client(
+        _config(**config_overrides),
+        transport=transport,
+        failure_sink=CapturingSink(sink),
+    )
+    return client, sink
+
+
+def test_success_call_does_not_emit_failure_sink():
+    transport = FakeTransport([_completion('{"intent": "recommend", "confidence": 0.9, "evidence": "x"}')])
+    client, sink = _failure_sink_client(transport)
+
+    import asyncio
+
+    result = asyncio.run(client.generate_structured(_request()))
+    assert isinstance(result, AgentLLMResult)
+    assert sink == []
+
+
+def test_parse_failure_emits_record_with_raw_response_and_repair():
+    # 非法 JSON：首次解析失败，repair 也失败（transport 只有一条响应）
+    transport = FakeTransport([_completion("not-json-at-all")])
+    client, sink = _failure_sink_client(transport)
+
+    import asyncio
+
+    result = asyncio.run(client.generate_structured(_request()))
+    assert isinstance(result, AgentLLMFailure)
+    assert len(sink) == 1
+    record = sink[0]
+    assert record.run_id == 1
+    assert record.platform_code == "qwen"
+    assert record.agent_code == "classify_recommendation"
+    assert record.request_id == "req-agent-1"
+    assert record.error_category == "parse"
+    assert record.raw_response == "not-json-at-all"
+    assert record.repair_attempted is True
+    assert record.rendered_prompt is not None
+    assert "值得推荐" in record.rendered_prompt
+
+
+def test_provider_error_emits_record_with_category_provider():
+    transport = FakeTransport([RuntimeError("boom")])
+    client, sink = _failure_sink_client(transport)
+
+    import asyncio
+
+    with pytest.raises(AgentLLMError):
+        asyncio.run(client.generate_structured(_request()))
+    assert len(sink) == 1
+    record = sink[0]
+    assert record.error_category == "provider"
+    assert record.attempts == 1
+    assert record.raw_response is None
+    assert record.repair_attempted is False
+
+
+def test_timeout_after_retries_emits_record_with_attempts():
+    transport = FakeTransport([_timeout_error(), _timeout_error()])
+    client, sink = _failure_sink_client(transport, max_attempts=2)
+
+    import asyncio
+
+    with pytest.raises(AgentLLMError):
+        asyncio.run(client.generate_structured(_request()))
+    assert len(sink) == 1
+    assert sink[0].error_category == "timeout"
+    assert sink[0].attempts == 2
+
+
+def test_rendered_prompt_truncated_to_max_failure_log_chars():
+    transport = FakeTransport([_completion("not-json")])
+    client, sink = _failure_sink_client(transport, max_failure_log_chars=50)
+
+    import asyncio
+
+    asyncio.run(client.generate_structured(_request(variables={"answer_text": "长" * 500})))
+    assert len(sink) == 1
+    assert len(sink[0].rendered_prompt) <= 50
+
+
+def test_sink_exception_is_swallowed():
+    def _broken_sink(_record: Any) -> None:
+        raise RuntimeError("sink down")
+
+    client = create_agent_llm_client(
+        _config(),
+        transport=FakeTransport([_completion("not-json")]),
+        failure_sink=_broken_sink,
+    )
+
+    import asyncio
+
+    result = asyncio.run(client.generate_structured(_request()))
+    assert isinstance(result, AgentLLMFailure)  # 日志故障不影响调用方结果
