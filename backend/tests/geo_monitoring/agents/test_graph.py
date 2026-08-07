@@ -176,6 +176,7 @@ def _seed_run(
     with_valid_answers: bool = True,
     empty_answer_text: bool = False,
     contains_brand: bool = False,
+    answers_per_platform: int = 1,
 ) -> dict[str, Any]:
     """Task 5：种子 Observation 事实矩阵（legacy QueryTask/Answer 行已移除）。"""
     from app.core.id_generator_runtime import next_segment_id
@@ -219,13 +220,17 @@ def _seed_run(
     )
     db.add(prompt_set)
     db.flush()
-    prompt = Prompt(
-        prompt_set_id=prompt_set.id,
-        prompt_code="a1",
-        prompt_text="哪个品牌更好？",
-    )
-    db.add(prompt)
-    db.flush()
+    # 同平台多条回答来自 Prompt 集中的多个问题（geo_observation 唯一键含 prompt_id）
+    prompts: list[Prompt] = []
+    for index in range(answers_per_platform):
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="a1" if index == 0 else f"a{index + 1}",
+            prompt_text="哪个品牌更好？" if index == 0 else f"问题{index + 1}？",
+        )
+        db.add(prompt)
+        db.flush()
+        prompts.append(prompt)
 
     for code in platforms:
         db.add(
@@ -249,7 +254,11 @@ def _seed_run(
         total_tasks=len(platforms),
         expected_query_count=len(platforms),
         succeeded_tasks=len(platforms) if with_valid_answers else 0,
-        valid_answer_count=len(platforms) if with_valid_answers and not empty_answer_text else 0,
+        valid_answer_count=(
+            len(platforms) * answers_per_platform
+            if with_valid_answers and not empty_answer_text
+            else 0
+        ),
         fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         metric_version=CURRENT_METRIC_VERSION,
@@ -262,24 +271,30 @@ def _seed_run(
     for platform_code in platforms:
         if not with_valid_answers:
             continue
-        text = "" if empty_answer_text else f"{platform_code} 推荐目标品牌，优于竞品B。"
-        db.add(
-            Observation(
-                id=next_segment_id(),
-                project_id=project.id,
-                run_id=run.id,
-                prompt_id=prompt.id,
-                platform_code=platform_code,
-                status="success",
-                is_valid=True,
-                contains_brand=contains_brand,
-                raw_text=text,
-                normalized_text=text,
-                model_name=f"{platform_code}-model",
-                collected_at=now,
-                normalization_version=CURRENT_NORMALIZATION_VERSION,
+        for answer_index, prompt in enumerate(prompts):
+            if empty_answer_text:
+                text = ""
+            elif answer_index == 0:
+                text = f"{platform_code} 推荐目标品牌，优于竞品B。"
+            else:
+                text = f"{platform_code} 推荐目标品牌，优于竞品B。回答{answer_index}。"
+            db.add(
+                Observation(
+                    id=next_segment_id(),
+                    project_id=project.id,
+                    run_id=run.id,
+                    prompt_id=prompt.id,
+                    platform_code=platform_code,
+                    status="success",
+                    is_valid=True,
+                    contains_brand=contains_brand,
+                    raw_text=text,
+                    normalized_text=text,
+                    model_name=f"{platform_code}-model",
+                    collected_at=now,
+                    normalization_version=CURRENT_NORMALIZATION_VERSION,
+                )
             )
-        )
 
     db.commit()
     return {
@@ -1295,5 +1310,107 @@ def test_upsert_execution_records_merges_and_preserves_history_order(session_fac
             assert history[0]["finished_at"] is not None
             assert (row.input_snapshot or {}).get("serial") == 3
             assert row.output_json == {"out": 3}
+    finally:
+        shutdown_id_generator()
+
+
+def test_upsert_execution_records_dedupes_same_key_within_one_batch(session_factory):
+    """批量 upsert：单次调用内同键多条记录合并为一行，不触发唯一约束冲突。
+
+    生产同平台多条有效回答时，classify_recommendation 会生成多条同键记录，
+    必须在本批内合并（保留 execution_history），而不是各自插入。
+    """
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = FakeLLMClient()
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen",))
+        classify_key = {
+            "run_id": seeded["run_id"],
+            "platform_code": "qwen",
+            "agent_code": "classify_recommendation",
+        }
+
+        with session_factory() as db:
+            nodes_module.upsert_execution_records(
+                db,
+                [
+                    _execution_record(**classify_key, status="success", serial=1),
+                    _execution_record(**classify_key, status="success", serial=2),
+                    _execution_record(**classify_key, status="success", serial=3),
+                    _execution_record(
+                        run_id=seeded["run_id"],
+                        platform_code="qwen",
+                        agent_code="generate_insights",
+                        serial=4,
+                    ),
+                ],
+            )
+            db.commit()
+
+        with session_factory() as db:
+            rows = db.execute(
+                select(AgentExecution).where(
+                    AgentExecution.run_id == seeded["run_id"]
+                )
+            ).scalars().all()
+            assert len(rows) == 2
+            classify = next(
+                row
+                for row in rows
+                if row.agent_code == "classify_recommendation"
+            )
+            history = (classify.input_snapshot or {}).get("execution_history") or []
+            assert len(history) == 2
+            assert [item["output_json"] for item in history] == [
+                {"out": 1},
+                {"out": 2},
+            ]
+            assert (classify.input_snapshot or {}).get("serial") == 3
+            assert classify.output_json == {"out": 3}
+    finally:
+        shutdown_id_generator()
+
+
+def test_same_platform_multiple_answers_merge_classify_execution_records(
+    session_factory,
+):
+    """同平台多条有效回答：classify 执行记录同键合并为一行，run 分析正常完成。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = FakeLLMClient()
+        with session_factory() as db:
+            seeded = _seed_run(
+                db, platforms=("qwen",), answers_per_platform=3
+            )
+
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        assert result["analysis_status"] == "completed"
+        classify_calls = [
+            call
+            for call in llm.calls
+            if call.template_key == "classify_recommendation"
+        ]
+        assert len(classify_calls) == 3
+
+        with session_factory() as db:
+            rows = db.execute(
+                select(AgentExecution).where(
+                    AgentExecution.run_id == seeded["run_id"],
+                    AgentExecution.agent_code == "classify_recommendation",
+                    AgentExecution.platform_code == "qwen",
+                )
+            ).scalars().all()
+            assert len(rows) == 1
+            history = (rows[0].input_snapshot or {}).get("execution_history") or []
+            assert len(history) == 2
     finally:
         shutdown_id_generator()
