@@ -115,15 +115,19 @@ def setup_project(db: Session, payload: ProjectSetupCreate) -> ProjectSetupOut:
     try:
         project_repo.add(db, project)
         db.flush()
-        prompt_set = monitor_setup_service.persist_monitor_setup(
+        setup_result = monitor_setup_service.persist_monitor_setup(
             db, project, payload.monitor_setup
         )
+        prompt_set = setup_result.prompt_set
         if payload.run_after_create:
             _validate_run_after_create_preconditions(
                 payload.monitor_setup, prompt_set
             )
+        # 新项目无 active 集，changed_vs_active 恒为 True；仍保留判定以防御后续复用。
         if (
             payload.monitor_setup.activate_prompt_set
+            and setup_result.changed_vs_active
+            and prompt_set.status == "draft"
             and prompt_set.prompt_count > 0
         ):
             db.flush()
