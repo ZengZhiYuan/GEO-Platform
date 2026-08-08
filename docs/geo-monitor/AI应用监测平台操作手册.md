@@ -277,7 +277,7 @@ curl "http://127.0.0.1:8000/api/geo-monitoring/projects/{project_id}/monitor-set
 | `core_keywords` | 业务核心词，用于组织监测问题 |
 | `ai_questions` | 向 AI 平台提问的问题；可手写 `prompt_text` 或引用词库 `library_prompt_code` |
 | `selected_platform_codes` | 参与监测的平台，如 `qwen`、`deepseek` |
-| `activate_prompt_set` | 设为 `true` 时，保存后自动激活问题集（**创建运行前必须激活**） |
+| `activate_prompt_set` | 设为 `true` 时，保存后自动激活问题集（**创建运行前必须激活**）；若问题集、平台、竞品、目标品牌、核心词均未改变，则不新建版本、不重新激活 |
 
 **完整示例：**
 
@@ -329,6 +329,11 @@ curl -X PUT "http://127.0.0.1:8000/api/geo-monitoring/projects/{project_id}/moni
 - `data.brand.brand_name` 为目标品牌；
 - `data.active_prompt_set_id` 不为空（已激活问题集）；
 - `data.ai_questions` 中每条问题均有 `prompt_type`（系统自动推断）。
+
+**版本行为：** 保存时会比较问题集、平台、竞品、目标品牌、核心词五类配置。若本次只修改采集
+开关（是否思考、是否截图等）而五类配置均未变，则不会新建问题集版本、不触发重新激活，
+`active_prompt_set_id` 保持不变——新旧监测运行同属一个版本，分析数据可合并计算。任一配置
+改变（且 `activate_prompt_set=true`）会创建并激活新版本，旧版本归档，新旧运行数据不可合并。
 
 **常见错误：**
 
