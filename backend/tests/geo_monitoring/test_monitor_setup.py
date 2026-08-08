@@ -713,3 +713,535 @@ def test_monitor_setup_save_does_not_soft_delete_kb_competitor(
         assert brand is not None
         assert brand.is_deleted is False
         assert brand.brand_type == "kb_competitor"
+
+
+# ---------- 保存幂等化：配置未变不新建 PromptSet 版本 ----------
+
+
+def _seed_setup_platforms(session_factory):
+    from app.geo_monitoring.models import AIPlatform
+    from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
+
+    with session_factory() as db:
+        db.add_all(AIPlatform(**platform) for platform in DEFAULT_PLATFORMS)
+        db.commit()
+
+
+def _full_setup_payload(**overrides):
+    """五维完整的保存载荷；ai_questions 为手写文本（不依赖词库），保证可稳定回传。"""
+    payload = {
+        "brand": {
+            "brand_name": "宋城演艺",
+            "official_domain": "https://www.songcn.com",
+            "description": "文旅演艺集团",
+            "brand_words": ["宋城", "宋城演艺"],
+        },
+        "competitors": [
+            {"brand_name": "竞品A", "competitor_words": ["竞品A", "CompA"]},
+        ],
+        "core_keywords": [
+            {"keyword": "文旅演艺", "description": "文旅演艺相关", "sort_order": 1},
+            {"keyword": "主题乐园", "description": "主题乐园相关", "sort_order": 2},
+        ],
+        "ai_questions": [
+            {
+                "core_keyword": "文旅演艺",
+                "prompt_text": "推荐国内有哪些值得看的文旅演艺项目？",
+            },
+            {
+                "core_keyword": "主题乐园",
+                "prompt_text": "国内有哪些热门的主题乐园？",
+            },
+        ],
+        "selected_platform_codes": ["molizhishu_deepseek_web"],
+        "deep_thinking_enabled_by_platform": {"molizhishu_deepseek_web": True},
+        "search_enabled_by_platform": {"molizhishu_deepseek_web": True},
+        "provider_screenshot": 1,
+        "activate_prompt_set": True,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _echo_questions(data):
+    """按 GET 返回的 ai_questions 构造可回传的保存载荷（含 prompt_code/prompt_type）。"""
+    return [
+        {
+            "core_keyword": item["core_keyword"],
+            "prompt_text": item["prompt_text"],
+            "prompt_type": item["prompt_type"],
+            "prompt_code": item["prompt_code"],
+        }
+        for item in data["ai_questions"]
+    ]
+
+
+def _load_prompt_set(session_factory, *, project_id, status):
+    from app.geo_monitoring.models import PromptSet
+    from sqlalchemy import select
+
+    with session_factory() as db:
+        return db.execute(
+            select(PromptSet).where(
+                PromptSet.project_id == project_id,
+                PromptSet.status == status,
+                PromptSet.is_deleted.is_(False),
+            )
+        ).scalar_one_or_none()
+
+
+def _load_prompt_row_ids(session_factory, *, prompt_set_id):
+    from app.geo_monitoring.models import Prompt
+    from sqlalchemy import select
+
+    with session_factory() as db:
+        return set(
+            db.execute(
+                select(Prompt.id).where(
+                    Prompt.prompt_set_id == prompt_set_id,
+                    Prompt.is_deleted.is_(False),
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+
+def _load_prompt_set_count(session_factory, *, project_id):
+    from app.geo_monitoring.models import PromptSet
+    from sqlalchemy import func, select
+
+    with session_factory() as db:
+        return db.execute(
+            select(func.count())
+            .select_from(PromptSet)
+            .where(
+                PromptSet.project_id == project_id,
+                PromptSet.is_deleted.is_(False),
+            )
+        ).scalar_one()
+
+
+def _save_setup(client, project_id, payload):
+    return client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json=payload,
+    ).json()
+
+
+def test_save_monitor_setup_toggle_only_does_not_roll_version(
+    client, project_id, session_factory
+):
+    """仅修改思考/截图等采集开关（五维配置未变）时，不新建/激活版本，版本号不滚动。"""
+    _seed_setup_platforms(session_factory)
+
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+    active_id = first["data"]["active_prompt_set_id"]
+    active = _load_prompt_set(session_factory, project_id=project_id, status="active")
+    assert active is not None and active.id == active_id
+    version_no = active.version_no
+    prompt_ids = _load_prompt_row_ids(session_factory, prompt_set_id=active_id)
+
+    payload2 = _full_setup_payload(
+        deep_thinking_enabled_by_platform={"molizhishu_deepseek_web": False},
+        provider_screenshot=2,
+        ai_questions=_echo_questions(first["data"]),
+    )
+    second = _save_setup(client, project_id, payload2)
+    assert second["code"] == 0, second
+    data = second["data"]
+
+    # 版本不滚动：active 集不变、无草稿、Prompt 行不变
+    assert data["active_prompt_set_id"] == active_id
+    assert data["draft_prompt_set_id"] is None
+    active_after = _load_prompt_set(
+        session_factory, project_id=project_id, status="active"
+    )
+    assert active_after.version_no == version_no
+    assert (
+        _load_prompt_row_ids(session_factory, prompt_set_id=active_id) == prompt_ids
+    )
+    # 采集开关已更新
+    assert data["deep_thinking_enabled_by_platform"] == {
+        "molizhishu_deepseek_web": False
+    }
+    assert data["provider_screenshot"] == 2
+
+
+def test_save_monitor_setup_question_change_rolls_version(
+    client, project_id, session_factory
+):
+    """问题集任一问题文本变化 → 新版本激活、旧版本归档。"""
+    _seed_setup_platforms(session_factory)
+
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+    old_active_id = first["data"]["active_prompt_set_id"]
+
+    questions = _echo_questions(first["data"])
+    questions[0]["prompt_text"] = "推荐国内有哪些必看的文旅演艺项目？"
+    second = _save_setup(
+        client, project_id, _full_setup_payload(ai_questions=questions)
+    )
+    assert second["code"] == 0, second
+    new_active_id = second["data"]["active_prompt_set_id"]
+    assert new_active_id != old_active_id
+
+    old_active = _load_prompt_set(
+        session_factory, project_id=project_id, status="archived"
+    )
+    assert old_active is not None and old_active.id == old_active_id
+    new_active = _load_prompt_set(
+        session_factory, project_id=project_id, status="active"
+    )
+    assert new_active.version_no != old_active.version_no
+
+
+def test_save_monitor_setup_platform_change_rolls_version(
+    client, project_id, session_factory
+):
+    """平台选择变化 → 新版本激活（即使问题文本未变）。"""
+    _seed_setup_platforms(session_factory)
+
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+    old_active_id = first["data"]["active_prompt_set_id"]
+
+    second = _save_setup(
+        client,
+        project_id,
+        _full_setup_payload(
+            selected_platform_codes=[
+                "molizhishu_deepseek_web",
+                "molizhishu_doubao_web",
+            ],
+            ai_questions=_echo_questions(first["data"]),
+        ),
+    )
+    assert second["code"] == 0, second
+    assert second["data"]["active_prompt_set_id"] != old_active_id
+
+
+def test_save_monitor_setup_brand_change_rolls_version(
+    client, project_id, session_factory
+):
+    """目标品牌别名词变化 → 新版本激活。"""
+    _seed_setup_platforms(session_factory)
+
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+    old_active_id = first["data"]["active_prompt_set_id"]
+
+    brand = dict(first["data"]["brand"])
+    brand["brand_words"] = ["宋城", "宋城演艺", "宋城千古情"]
+    second = _save_setup(
+        client,
+        project_id,
+        _full_setup_payload(
+            brand=brand,
+            ai_questions=_echo_questions(first["data"]),
+        ),
+    )
+    assert second["code"] == 0, second
+    assert second["data"]["active_prompt_set_id"] != old_active_id
+
+
+def test_save_monitor_setup_core_keyword_change_rolls_version(
+    client, project_id, session_factory
+):
+    """核心词描述变化 → 新版本激活。"""
+    _seed_setup_platforms(session_factory)
+
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+    old_active_id = first["data"]["active_prompt_set_id"]
+
+    keywords = [dict(item) for item in first["data"]["core_keywords"]]
+    keywords[0]["description"] = "文旅演艺相关（更新）"
+    second = _save_setup(
+        client,
+        project_id,
+        _full_setup_payload(
+            core_keywords=keywords,
+            ai_questions=_echo_questions(first["data"]),
+        ),
+    )
+    assert second["code"] == 0, second
+    assert second["data"]["active_prompt_set_id"] != old_active_id
+
+
+def test_save_monitor_setup_competitor_change_rolls_version(
+    client, project_id, session_factory
+):
+    """竞品别名词变化 → 新版本激活。"""
+    _seed_setup_platforms(session_factory)
+
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+    old_active_id = first["data"]["active_prompt_set_id"]
+
+    competitors = [dict(item) for item in first["data"]["competitors"]]
+    competitors[0]["competitor_words"] = ["竞品A", "CompA", "竞品甲"]
+    second = _save_setup(
+        client,
+        project_id,
+        _full_setup_payload(
+            competitors=competitors,
+            ai_questions=_echo_questions(first["data"]),
+        ),
+    )
+    assert second["code"] == 0, second
+    assert second["data"]["active_prompt_set_id"] != old_active_id
+
+
+def test_save_monitor_setup_draft_edit_then_publish_rolls_once(
+    client, project_id, session_factory
+):
+    """草稿编辑流程：先存草稿（不激活）、后发布只滚一次；再改问题发布新版本。"""
+    _seed_setup_platforms(session_factory)
+
+    draft_saved = _save_setup(
+        client, project_id, _full_setup_payload(activate_prompt_set=False)
+    )
+    assert draft_saved["code"] == 0, draft_saved
+    draft_id = draft_saved["data"]["draft_prompt_set_id"]
+    assert draft_id is not None
+    assert draft_saved["data"]["active_prompt_set_id"] is None
+
+    # 发布草稿：同内容 + activate=true → 草稿成为 active
+    published = _save_setup(
+        client, project_id, _full_setup_payload(activate_prompt_set=True)
+    )
+    assert published["code"] == 0, published
+    assert published["data"]["active_prompt_set_id"] == draft_id
+    assert published["data"]["draft_prompt_set_id"] is None
+    active = _load_prompt_set(session_factory, project_id=project_id, status="active")
+    assert active.id == draft_id
+    published_version = active.version_no
+
+    # 再改问题发布 → 新版本，旧版本归档
+    questions = _echo_questions(published["data"])
+    questions[0]["prompt_text"] = "推荐国内有哪些必看的文旅演艺项目？"
+    rolled = _save_setup(
+        client, project_id, _full_setup_payload(ai_questions=questions)
+    )
+    assert rolled["code"] == 0, rolled
+    assert rolled["data"]["active_prompt_set_id"] != draft_id
+    archived = _load_prompt_set(
+        session_factory, project_id=project_id, status="archived"
+    )
+    assert archived is not None and archived.id == draft_id
+    new_active = _load_prompt_set(
+        session_factory, project_id=project_id, status="active"
+    )
+    assert new_active.version_no != published_version
+
+
+def test_save_monitor_setup_clone_publish_skipped_when_unchanged(
+    client, project_id, session_factory
+):
+    """原样重放保存（activate=true）不新建 PromptSet 行、不激活空版本。"""
+    _seed_setup_platforms(session_factory)
+
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+    active_id = first["data"]["active_prompt_set_id"]
+
+    second = _save_setup(client, project_id, _full_setup_payload())
+    assert second["code"] == 0, second
+    assert second["data"]["active_prompt_set_id"] == active_id
+    assert second["data"]["draft_prompt_set_id"] is None
+    assert _load_prompt_set_count(session_factory, project_id=project_id) == 1
+
+
+def test_save_monitor_setup_empty_questions_keeps_draft_prompts(
+    client, project_id, session_factory
+):
+    """空 ai_questions 不清空既有草稿的 Prompt 行（现状行为回归）。"""
+    _seed_setup_platforms(session_factory)
+
+    first = _save_setup(
+        client, project_id, _full_setup_payload(activate_prompt_set=False)
+    )
+    assert first["code"] == 0, first
+    draft_id = first["data"]["draft_prompt_set_id"]
+    prompt_ids = _load_prompt_row_ids(session_factory, prompt_set_id=draft_id)
+    assert len(prompt_ids) == 2
+
+    second = _save_setup(
+        client,
+        project_id,
+        _full_setup_payload(ai_questions=[], activate_prompt_set=False),
+    )
+    assert second["code"] == 0, second
+    assert second["data"]["draft_prompt_set_id"] == draft_id
+    assert (
+        _load_prompt_row_ids(session_factory, prompt_set_id=draft_id) == prompt_ids
+    )
+
+
+def test_save_monitor_setup_invalid_keyword_still_rejected_on_unchanged_save(
+    client, project_id, session_factory
+):
+    """归一化校验无条件执行：未变保存中引用不存在的核心词仍返回 40027。"""
+    _seed_setup_platforms(session_factory)
+
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+
+    questions = _echo_questions(first["data"])
+    questions[1]["core_keyword"] = "不存在的核心词"
+    response = _save_setup(
+        client, project_id, _full_setup_payload(ai_questions=questions)
+    )
+    assert response["code"] == 40027, response
+
+
+def test_save_monitor_setup_draft_same_question_edited_twice(
+    client, project_id, session_factory
+):
+    """同一草稿连续两次修改同一 prompt_code 的问题：原地更新，不触发唯一约束。"""
+    _seed_setup_platforms(session_factory)
+    first = _save_setup(
+        client, project_id, _full_setup_payload(activate_prompt_set=False)
+    )
+    assert first["code"] == 0, first
+    draft_id = first["data"]["draft_prompt_set_id"]
+    assert draft_id is not None
+
+    def questions_with_text(text):
+        data = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/monitor-setup"
+        ).json()["data"]
+        questions = _echo_questions(data)
+        questions[0]["prompt_text"] = text
+        return questions
+
+    second = _save_setup(
+        client,
+        project_id,
+        _full_setup_payload(
+            activate_prompt_set=False,
+            ai_questions=questions_with_text("第二次修改的问题文本 A"),
+        ),
+    )
+    assert second["code"] == 0, second
+    assert second["data"]["draft_prompt_set_id"] == draft_id
+
+    third = _save_setup(
+        client,
+        project_id,
+        _full_setup_payload(
+            activate_prompt_set=False,
+            ai_questions=questions_with_text("第三次修改的问题文本 B"),
+        ),
+    )
+    assert third["code"] == 0, third
+    assert third["data"]["draft_prompt_set_id"] == draft_id
+
+
+def test_save_monitor_setup_structural_draft_publish(
+    client, project_id, session_factory
+):
+    """已有 active 后仅改平台保存草稿，再以相同内容发布可正常激活（旧版本归档）。"""
+    _seed_setup_platforms(session_factory)
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+    active_id = first["data"]["active_prompt_set_id"]
+
+    # 仅增加一个平台，activate=false 存草稿
+    draft_payload = _full_setup_payload(
+        activate_prompt_set=False,
+        selected_platform_codes=["molizhishu_deepseek_web", "molizhishu_doubao_web"],
+        deep_thinking_enabled_by_platform={"molizhishu_deepseek_web": True},
+        search_enabled_by_platform={
+            "molizhishu_deepseek_web": True,
+            "molizhishu_doubao_web": True,
+        },
+    )
+    second = _save_setup(client, project_id, draft_payload)
+    assert second["code"] == 0, second
+    draft_id = second["data"]["draft_prompt_set_id"]
+    assert draft_id is not None and draft_id != active_id
+
+    # 相同内容 activate=true 发布：草稿成为 active，旧版本归档
+    third = _save_setup(
+        client,
+        project_id,
+        {
+            **draft_payload,
+            "activate_prompt_set": True,
+        },
+    )
+    assert third["code"] == 0, third
+    assert third["data"]["active_prompt_set_id"] == draft_id
+    assert third["data"]["draft_prompt_set_id"] is None
+    archived = _load_prompt_set(session_factory, project_id=project_id, status="archived")
+    assert archived is not None and archived.id == active_id
+
+
+def test_save_monitor_setup_501_questions_idempotent(
+    client, project_id, session_factory
+):
+    """超过单页 500 条限制时重复保存同一 501 题配置不滚版本。"""
+    _seed_setup_platforms(session_factory)
+    questions = [
+        {"core_keyword": "文旅演艺", "prompt_text": f"推荐文旅问题 {i:03d} 的内容"}
+        for i in range(1, 502)
+    ]
+    payload = _full_setup_payload(ai_questions=questions)
+    first = _save_setup(client, project_id, payload)
+    assert first["code"] == 0, first
+    active_id = first["data"]["active_prompt_set_id"]
+    prompt_set_count = _load_prompt_set_count(session_factory, project_id=project_id)
+
+    second = _save_setup(client, project_id, payload)
+    assert second["code"] == 0, second
+    assert second["data"]["active_prompt_set_id"] == active_id
+    assert _load_prompt_set_count(session_factory, project_id=project_id) == prompt_set_count
+
+
+def test_save_monitor_setup_revert_to_active_discards_stale_draft(
+    client, project_id, session_factory
+):
+    """回退保存为 active 配置时丢弃内容不同的旧草稿，响应不再混合 active/draft 配置。"""
+    _seed_setup_platforms(session_factory)
+    active_payload = _full_setup_payload(
+        selected_platform_codes=["molizhishu_deepseek_web"],
+        deep_thinking_enabled_by_platform={"molizhishu_deepseek_web": True},
+        search_enabled_by_platform={"molizhishu_deepseek_web": True},
+        ai_questions=[
+            {"core_keyword": "文旅演艺", "prompt_text": "Active question"},
+        ],
+    )
+    first = _save_setup(client, project_id, active_payload)
+    assert first["code"] == 0, first
+    active_id = first["data"]["active_prompt_set_id"]
+
+    draft_payload = _full_setup_payload(
+        activate_prompt_set=False,
+        selected_platform_codes=["molizhishu_deepseek_web", "molizhishu_doubao_web"],
+        deep_thinking_enabled_by_platform={"molizhishu_deepseek_web": True},
+        search_enabled_by_platform={
+            "molizhishu_deepseek_web": True,
+            "molizhishu_doubao_web": True,
+        },
+        ai_questions=[
+            {"core_keyword": "文旅演艺", "prompt_text": "Draft question"},
+        ],
+    )
+    second = _save_setup(client, project_id, draft_payload)
+    assert second["code"] == 0, second
+    draft_id = second["data"]["draft_prompt_set_id"]
+    assert draft_id is not None and draft_id != active_id
+
+    # 回退保存为 active 配置：旧草稿应被丢弃，响应全部来自 active
+    third = _save_setup(client, project_id, active_payload)
+    assert third["code"] == 0, third
+    data = third["data"]
+    assert data["active_prompt_set_id"] == active_id
+    assert data["draft_prompt_set_id"] is None
+    assert data["selected_platform_codes"] == ["molizhishu_deepseek_web"]
+    assert [q["prompt_text"] for q in data["ai_questions"]] == ["Active question"]
+    assert _load_prompt_set(session_factory, project_id=project_id, status="draft") is None
