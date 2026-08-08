@@ -25,7 +25,8 @@
 - **`agent_llm_not_configured` 不进表**（本地占位客户端不走 sink）；`run_id=None` 的失败记录直接跳过；
 - **写失败不影响分析状态机**：sink 独立短会话、内部吞异常仅告警日志；LLM 失败分类与降级判定（`partial_success`）逻辑不变；
 - **同 run 同 request_id 覆盖更新**：重跑或多次失败只保留最新一次；
-- **脱敏与截断**：`error_message` 复用既有 `sanitize_message`；`rendered_prompt` / `raw_response` 截断至 `LLM_FAILURE_LOG_MAX_CHARS` 后同样经 `sanitize_message` 对已知 secrets 兜底脱敏；
+- **脱敏与截断**：`error_message` 复用既有 `sanitize_message`；`rendered_prompt` / `raw_response` 先对已知 secrets 整体脱敏，再截断至 `LLM_FAILURE_LOG_MAX_CHARS`——截断边界落在密钥内部时不会残留明文片段；
+- **`attempts` 口径**：记录失败链路的总传输尝试次数（含重试）。解析失败未触发 repair 传输调用为 `1`；repair 调用本身遇传输失败时累加内部尝试次数（如主调用 1 次 + repair 内 timeout 重试 2 次 = `3`）；repair 输出仍非法为 `1 + 1 = 2`；
 - `prompt_tokens` / `completion_tokens` 列当前为 `NULL`（失败出口未统计），保留字段以便后续补充。
 
 ## 配置
@@ -38,6 +39,7 @@
 ## 测试
 
 - 单测（`test_llm_call_log.py`）：`test_llm_call_log_round_trip`（模型往返）、`test_db_sink_inserts_then_upserts_same_request_id`（同 request_id 覆盖不新增行）、`test_db_sink_skips_record_without_run_id`（无 run 上下文不落库）、`test_db_sink_swallows_write_errors`（写失败不抛）、`test_resolve_agent_llm_client_wires_sink_when_enabled`（开关接线）；
+- 单测（`test_llm.py`）：`test_repair_transport_failure_emits_real_category`（repair 传输失败按真实分类 + attempts 累加）、`test_repair_output_still_invalid_counts_attempts`（repair 输出仍非法 attempts=2）、`test_failure_log_redacts_api_key_across_truncation_boundary`（截断边界不残留密钥明文）；
 - 端到端：`test_run_analysis_with_failing_llm_writes_llm_call_log`（FailingTransport 全链路 → `partial_success` + `timeout` 分类记录落表，含 `source_domain_classifier`）；
 - API：`test_list_llm_call_logs_paginates_and_filters`（分页 + 筛选 + 字段完整性）、`test_list_llm_call_logs_404_for_missing_run`（run 不存在 → `40400`）；
 - 回归：`backend/tests/geo_monitoring` 全量 PASS。

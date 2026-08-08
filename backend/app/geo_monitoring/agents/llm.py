@@ -150,10 +150,14 @@ _AGENT_FAILURE_CATEGORY_MAP = {
 
 @dataclass(frozen=True)
 class _RepairFailure:
-    """repair 调用失败的内部结果；category 为 None 表示修复输出仍非法（非传输层失败）。"""
+    """repair 调用失败的内部结果；category 为 None 表示修复输出仍非法（非传输层失败）。
+
+    attempts 为 repair 调用内部的传输尝试次数（含重试）；为 None 表示未发生传输调用。
+    """
 
     message: str
     category: AgentLLMErrorCategory | None
+    attempts: int | None = None
 
 
 class UnconfiguredAgentLLMClient:
@@ -364,7 +368,7 @@ class AgentLLMClient:
                 error_message=failure["error_message"],
                 raw_text=raw_text,
                 repair_attempted=failure["repair_attempted"],
-                attempts=1,
+                attempts=failure.get("attempts", 1),
                 started_at=started_at,
                 finished_at=now_store(),
             )
@@ -407,8 +411,12 @@ class AgentLLMClient:
         if self._failure_sink is None:
             return
         try:
+            # 脱敏必须先于截断：截断边界落在密钥内部时，先截断会残留明文片段
             rendered = _truncate_text(
-                system_prompt + "\n\n" + user_prompt,
+                sanitize_message(
+                    system_prompt + "\n\n" + user_prompt,
+                    self._secrets,
+                ),
                 self._config.max_failure_log_chars,
             )[0]
             self._failure_sink(
@@ -421,12 +429,12 @@ class AgentLLMClient:
                     prompt_version=prompt_version,
                     error_category=category,
                     error_message=sanitize_message(error_message, self._secrets),
-                    rendered_prompt=sanitize_message(rendered, self._secrets),
+                    rendered_prompt=rendered,
                     raw_response=(
-                        sanitize_message(
-                            _truncate_text(raw_text, self._config.max_failure_log_chars)[0],
-                            self._secrets,
-                        )
+                        _truncate_text(
+                            sanitize_message(raw_text, self._secrets),
+                            self._config.max_failure_log_chars,
+                        )[0]
                         if raw_text
                         else None
                     ),
@@ -600,6 +608,8 @@ class AgentLLMClient:
             "error_category": (
                 repaired.category.value if repaired.category is not None else None
             ),
+            # 总传输尝试次数：主调用 1 次 + repair 内部尝试次数（未发生传输调用时计 1 次）
+            "attempts": 1 + (repaired.attempts or 1),
         }
 
     # 调用修复 Prompt 让 LLM 修正不符合 Schema 的输出
@@ -624,7 +634,7 @@ class AgentLLMClient:
                 request_id=f"{request_id}-repair",
             )
         except AgentLLMError as exc:
-            return _RepairFailure(str(exc), exc.category)
+            return _RepairFailure(str(exc), exc.category, exc.attempts)
 
         repaired_text = _extract_content(completion)
         parsed, error = _parse_structured_output(repaired_text, output_schema)

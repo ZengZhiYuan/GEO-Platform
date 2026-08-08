@@ -489,7 +489,9 @@ def test_extra_body_not_passed_on_repair_call():
     assert "extra_body" not in transport.calls[1]
 
 
-def _failure_sink_client(transport: FakeTransport, **config_overrides: Any) -> AgentLLMClient:
+def _failure_sink_client(
+    transport: FakeTransport, **config_overrides: Any
+) -> tuple[AgentLLMClient, list[Any]]:
     sink: list[Any] = []
 
     class CapturingSink:
@@ -612,6 +614,60 @@ def test_repair_transport_failure_emits_real_category():
     # 落库分类按真实传输分类，而不是 parse
     assert record.error_category == "timeout"
     assert record.repair_attempted is True
+    # attempts 反映失败链路总传输尝试次数：主调用 1 次 + repair 内 timeout 重试 2 次
+    assert record.attempts == 3
+
+
+def test_repair_output_still_invalid_counts_attempts():
+    # repair 调用本身成功但输出仍非法：attempts = 主调用 1 + repair 1 = 2
+    transport = FakeTransport(
+        [_completion("not-json"), _completion("still-not-json")]
+    )
+    client, sink = _failure_sink_client(transport)
+
+    import asyncio
+
+    result = asyncio.run(client.generate_structured(_request()))
+    assert isinstance(result, AgentLLMFailure)
+    assert len(sink) == 1
+    record = sink[0]
+    assert record.repair_attempted is True
+    assert record.attempts == 2
+
+
+def test_failure_log_redacts_api_key_across_truncation_boundary():
+    # 脱敏必须先于截断：key 跨截断边界时不得以明文片段入库。
+    # answer_text 位于 user prompt 中部（模板其后还有规则后缀），因此直接用同一
+    # 渲染函数算出 key 在原始 prompt 中的位置，把截断窗口精确落在 key 内部
+    # （旧顺序「先截断后脱敏」会残留 key 头部明文片段）。
+    import asyncio
+
+    from app.geo_monitoring.agents.prompts import render_prompt
+
+    answer_text = API_KEY + "x" * 100  # 119 字符 < max_input_chars=200，不会被输入截断
+    system_prompt, user_prompt, _ = render_prompt(
+        "classify_recommendation", {"answer_text": answer_text}
+    )
+    raw = system_prompt + "\n\n" + user_prompt
+    key_pos = raw.index(API_KEY)
+
+    # _truncate_text 截断时尾部替换为 "..."（窗口实际覆盖 max_chars-3 个字符），
+    # 取 max_chars = key_pos + 10 使窗口覆盖 key 前 7 个字符：
+    # 旧顺序残留明文片段 "sk-agen"；新顺序先整体脱敏，截断点落在 [REDACTED] 内。
+    key_head = API_KEY[:7]
+
+    transport = FakeTransport([_completion("not-json")])
+    client, sink = _failure_sink_client(
+        transport, max_failure_log_chars=key_pos + 10, api_key=API_KEY
+    )
+    asyncio.run(
+        client.generate_structured(
+            _request(variables={"answer_text": answer_text})
+        )
+    )
+    record_prompt = sink[0].rendered_prompt
+    assert "..." in record_prompt  # 确认截断确实发生，边界测试非空转
+    assert key_head not in record_prompt
 
 
 def test_sink_exception_is_swallowed():

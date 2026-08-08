@@ -183,9 +183,14 @@ class DbLLMFailureSink:
         # 无 run 上下文的失败不落库：sink 只记录分析链路失败
         if record.run_id is None:
             return
+        # 注意：这里在 async 分析流程中做同步 DB 写入，会阻塞事件循环；
+        # 失败日志频率低、量小，为换取实现简单与写盘确定性而接受该代价。
         try:
             db = self._session_factory()
             try:
+                # upsert 按 (run_id, request_id) 唯一约束幂等；查询过滤 is_deleted，
+                # 但唯一约束不区分逻辑删除，软删行存在时新增会因 IntegrityError
+                # 走下方兜底（日志告警 + 丢弃该记录），不会污染既有行。
                 existing = db.execute(
                     select(LLMCallLog).where(
                         LLMCallLog.run_id == record.run_id,
