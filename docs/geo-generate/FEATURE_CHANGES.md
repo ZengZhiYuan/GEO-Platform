@@ -1,5 +1,73 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-08 文章详情编辑回显瘦身
+
+### 变更摘要
+
+文章详情与保存响应改为仅返回编辑回显字段：`id`、`title`、`content_markdown`、`status`、`updated_at`。发布信源、适配平台等展示信息只在列表接口返回；选题/配置快照继续落库但不经详情外泄。同步修正需求说明书编辑器展示口径。
+
+### 影响范围
+
+- 代码：`geo_generate/schemas/articles.py`（`ArticleDetail` 不再继承列表项）
+- 测试：`test_article_api.py` 详情/保存响应键集断言
+- 文档：`生成文章工作台/2026-08-08-生成文章工作台查询与编辑API/`（SPEC/PLAN/API接口文档/OpenAPI）；`生成文章工作台需求说明书.md` §13.1；本文件
+- 前端 / 迁移：无（本仓库不改 `frontend/`；无 Alembic；库内快照结构不变）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/test_article_api.py
+backend/.venv/bin/python \
+  docs/geo-generate/生成文章工作台/2026-08-08-生成文章工作台查询与编辑API/export_openapi.py \
+  --from-app
+```
+
+- 局部目录检查：主题文档与 OpenAPI 已同步；`git diff --check`
+
+## 2026-08-08 生成文章工作台创作闭环 API 规格
+
+### 变更摘要
+
+完成生成文章工作台剩余 4 个 HTTP API 的规格设计：发布配置候选、批量创建文章、单篇 DOCX 下载和文章删除。候选采用“信源 → 适配平台 + 文章类型”嵌套结构；创建请求只提交稳定标识，服务端复验并构造快照；生成分发在写库后逐篇执行；导出只读取当前已保存内容；删除对外允许全部文章状态。候选事实源、生成分发器、DOCX 图片读取/转换和逻辑或物理删除策略保留为具名 TODO，未接入时必须在副作用前显式失败。
+
+### 影响范围
+
+- 文档：新增主题 `生成文章工作台/2026-08-08-生成文章工作台创作闭环API/SPEC.md`
+- 代码 / 测试 / 迁移 / 前端：无（本次仅规格，不实施 API，不创建 `PLAN.md`）
+- 既有接口：不修改已实现的待优化问题、文章列表、文章详情和文章内容保存接口
+
+### 验证方式
+
+- 局部目录检查：主题目录命名符合规则；`SPEC.md` 存在；`PLAN.md` 按“规格确认后再创建”的流程暂不生成
+- 检查关联文档引用、标题结构、显式 TODO、敏感信息和最终 diff
+- `git diff --check`
+
+## 2026-08-08 生成文章工作台查询与编辑 API
+
+### 变更摘要
+
+落地生成文章工作台 4 个查询/编辑 HTTP API：待优化问题完整列表、文章分页列表、文章详情、`completed` 文章标题/正文覆盖保存。复用已有 ORM/仓储与 `ensure_project_tenant_access` 项目租户隔离；零 DB 迁移。响应不返回 `platform_results` / `reason_prompt`；`optimization_platforms` 由 `needs_optimization=true` 投影；非 `completed` 保存返回 `40944`。文章详情后续已瘦身为编辑回显五字段（见同日「文章详情编辑回显瘦身」条目）。
+
+### 影响范围
+
+- 代码：`geo_generate/schemas/articles.py`；`services/articles.py`；`api/articles.py`、`api/optimization_issues.py`；`api/__init__.py` 注册
+- 测试：`test_article_api.py`；`test_api_contract.py`（鉴权与 OpenAPI 挂载）
+- 文档：主题 `生成文章工作台/2026-08-08-生成文章工作台查询与编辑API/`（SPEC/PLAN；独立 `API接口文档.md`；独立 Apifox OpenAPI `article-workbench.openapi.json` + `export_openapi.py`）；本文件
+- 说明：本主题联调文档与 OpenAPI **不合并**进 `docs/geo-generate/API接口文档.md` / `docs/geo-generate/apifox/geo-generate.openapi.json`
+- 前端 / 迁移：无（本仓库不改 `frontend/`；无 Alembic）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/test_article_api.py
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+backend/.venv/bin/python \
+  docs/geo-generate/生成文章工作台/2026-08-08-生成文章工作台查询与编辑API/export_openapi.py \
+  --from-app
+```
+
+- 局部目录检查：主题含 SPEC/PLAN/API接口文档/`article-workbench.openapi.json`；本文件已同步；`git diff --check`；导出 `operations=4`（待优化问题 1 + 生成文章 3）
+
 ## 2026-08-07 知识库私有竞品隔离
 
 ### 变更摘要

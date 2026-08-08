@@ -1,0 +1,121 @@
+"""生成文章工作台查询与编辑：待优化问题与文章编排。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from app.core.exceptions import BusinessException
+from app.geo_generate.models import GenerateArticle, OptimizationAnalysis, OptimizationIssue
+from app.geo_generate.repositories import articles as article_repo
+from app.geo_generate.repositories import optimization_analyses as analysis_repo
+from app.geo_generate.repositories import optimization_issues as issue_repo
+from app.geo_generate.schemas.articles import OptimizationPlatform
+from app.geo_monitoring.services.tenant_access import (
+    ensure_project_tenant_access,
+    stamp_updated_by,
+)
+
+
+def _derive_optimization_platforms(
+    platform_results: list[Any] | None,
+) -> list[OptimizationPlatform]:
+    """从 platform_results 派生待优化平台（仅 needs_optimization is True）。"""
+    platforms: list[OptimizationPlatform] = []
+    for item in platform_results or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("needs_optimization") is not True:
+            continue
+        code = item.get("platform_code")
+        name = item.get("platform_name")
+        if not isinstance(code, str) or not isinstance(name, str):
+            continue
+        platforms.append(OptimizationPlatform(platform_code=code, platform_name=name))
+    return platforms
+
+
+def _normalize_keyword(keyword: str | None) -> str | None:
+    if keyword is None:
+        return None
+    stripped = keyword.strip()
+    return stripped or None
+
+
+def get_workbench_issues(
+    db: Session,
+    *,
+    project_id: int,
+) -> tuple[OptimizationAnalysis | None, list[OptimizationIssue]]:
+    ensure_project_tenant_access(db, project_id)
+    analysis = analysis_repo.get_latest_succeeded(db, project_id=project_id)
+    if analysis is None:
+        return None, []
+    issues = issue_repo.list_by_analysis(
+        db, project_id=project_id, analysis_id=analysis.id
+    )
+    return analysis, issues
+
+
+def list_articles(
+    db: Session,
+    *,
+    project_id: int,
+    status: str | None,
+    keyword: str | None,
+    page: int,
+    page_size: int,
+) -> tuple[list[GenerateArticle], int]:
+    ensure_project_tenant_access(db, project_id)
+    return article_repo.list_articles(
+        db,
+        project_id=project_id,
+        status=status,
+        keyword=_normalize_keyword(keyword),
+        page=page,
+        page_size=page_size,
+    )
+
+
+def get_article_detail(
+    db: Session,
+    *,
+    project_id: int,
+    article_id: int,
+) -> GenerateArticle:
+    ensure_project_tenant_access(db, project_id)
+    row = article_repo.get_by_id(db, article_id, project_id=project_id)
+    if row is None:
+        raise BusinessException(message="文章不存在", code=40400)
+    return row
+
+
+def update_article_content(
+    db: Session,
+    *,
+    project_id: int,
+    article_id: int,
+    title: str,
+    content_markdown: str,
+) -> GenerateArticle:
+    ensure_project_tenant_access(db, project_id)
+    row = article_repo.get_by_id(db, article_id, project_id=project_id)
+    if row is None:
+        raise BusinessException(message="文章不存在", code=40400)
+    if row.status != "completed":
+        raise BusinessException(
+            message="文章当前状态不可编辑保存",
+            code=40944,
+            status_code=409,
+        )
+    stamp_updated_by(row)
+    article_repo.update_article_fields(
+        db,
+        row,
+        title=title,
+        content_markdown=content_markdown,
+    )
+    db.commit()
+    db.refresh(row)
+    return row
