@@ -22,6 +22,9 @@ EXPECTED_TABLES = {
     "geo_kb_image_group",
     "geo_kb_image",
     "geo_kb_link",
+    "geo_optimization_analysis",
+    "geo_optimization_issue",
+    "geo_generate_article",
 }
 
 
@@ -31,6 +34,44 @@ def test_generate_tables_registered_without_foreign_keys():
         table = Base.metadata.tables[name]
         fks = [c for c in table.constraints if isinstance(c, ForeignKeyConstraint)]
         assert fks == [], name
+
+
+def test_article_workbench_checks_and_unique():
+    analysis = Base.metadata.tables["geo_optimization_analysis"]
+    issue = Base.metadata.tables["geo_optimization_issue"]
+    article = Base.metadata.tables["geo_generate_article"]
+
+    analysis_checks = {
+        c.name: str(c.sqltext) for c in analysis.constraints if hasattr(c, "sqltext")
+    }
+    assert "pending" in analysis_checks["ck_geo_optimization_analysis_status"]
+    assert "period_end" in analysis_checks["ck_geo_optimization_analysis_period"]
+
+    issue_uniques = {
+        c.name for c in issue.constraints if c.__class__.__name__ == "UniqueConstraint"
+    }
+    assert "uq_geo_optimization_issue_analysis_prompt" in issue_uniques
+    issue_checks = {
+        c.name: str(c.sqltext) for c in issue.constraints if hasattr(c, "sqltext")
+    }
+    assert "high" in issue_checks["ck_geo_optimization_issue_priority"]
+
+    article_checks = {
+        c.name: str(c.sqltext) for c in article.constraints if hasattr(c, "sqltext")
+    }
+    assert "generating" in article_checks["ck_geo_generate_article_status"]
+    assert "optimization_snapshot" in article.c
+    assert "optimization" not in article.c
+
+
+def test_article_workbench_indexes_exist():
+    analysis_idx = {i.name for i in Base.metadata.tables["geo_optimization_analysis"].indexes}
+    issue_idx = {i.name for i in Base.metadata.tables["geo_optimization_issue"].indexes}
+    article_idx = {i.name for i in Base.metadata.tables["geo_generate_article"].indexes}
+
+    assert "ix_geo_optimization_analysis_project_status_period" in analysis_idx
+    assert "ix_geo_optimization_issue_analysis" in issue_idx
+    assert "ix_geo_generate_article_project_created" in article_idx
 
 
 def test_brand_has_logo_oss_id():

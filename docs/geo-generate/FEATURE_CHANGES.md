@@ -49,21 +49,27 @@ backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
 
 ### 变更摘要
 
-依据生成文章工作台需求及已确认决策，完成数据库说明书，并确认落地规格与实施计划（方案 B）：三张表 `geo_optimization_analysis` / `geo_optimization_issue` / `geo_generate_article`；交付 ORM、`geo_generate_0005` 迁移与函数式仓储；不包含 service / API / §18 TODO。设计不保存 `analysis_rule_version` 等无消费方冗余字段；未决能力以显式失败 TODO 阻断。当前为文档交付，代码实现按同目录 `PLAN.md` 执行。
+生成文章工作台数据访问层已落地（方案 B）：三张表 `geo_optimization_analysis` / `geo_optimization_issue` / `geo_generate_article` 的 ORM、Alembic 迁移 `geo_generate_0005`（无 DB 级 FOREIGN KEY），以及函数式仓储 `optimization_analyses` / `optimization_issues` / `articles`（含最新成功批次、唯一约束行为、文章分页 / keyword / 软删原语）。不包含 service / API / §18 TODO 实装；不保存 `analysis_rule_version` 等无消费方冗余字段。列名统一 `optimization_snapshot`；revision 链自 `geo_generate_0004`。
 
 ### 影响范围
 
-- 文档：`生成文章工作台/2026-08-07-生成文章工作台数据库设计/SPEC.md`
-- 文档：`生成文章工作台/2026-08-07-生成文章工作台数据库设计/PLAN.md`
-- 文档：`生成文章工作台/2026-08-07-生成文章工作台数据库设计/生成文章工作台数据库设计说明书_V1.0.md`
-- 数据库、后端接口、配置、部署和前端：无运行时变更（待按 PLAN 实施）
+- 代码：`backend/app/geo_generate/models.py`；`repositories/optimization_analyses.py`、`optimization_issues.py`、`articles.py`
+- 迁移：`alembic/versions/20260807_0036-geo_generate_0005_article_workbench.py`（`geo_generate_0005`）
+- 测试：`test_models.py`；`test_article_workbench_repositories.py`
+- 文档：主题 `生成文章工作台/2026-08-07-生成文章工作台数据库设计/`（SPEC/PLAN/说明书）；本文件
+- 前端 / API：无（本期不交付接口）
 
 ### 验证方式
 
-- 检查主题目录命名、`SPEC.md` / `PLAN.md` / 说明书齐全与内部引用
-- 核对交付边界为 ORM + 迁移 + 仓储，且排除 API / TODO 实装
-- 检查文档不含真实凭证或敏感配置值
-- 执行 `git diff --check`
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_models.py \
+  backend/tests/geo_generate/test_article_workbench_repositories.py
+backend/.venv/bin/alembic -c backend/alembic.ini heads
+backend/.venv/bin/alembic -c backend/alembic.ini upgrade head --sql
+```
+
+- 局部目录检查：主题含 SPEC/PLAN/说明书；说明书「对应规格」指向 `./SPEC.md`；本文件已同步；`git diff --check`
 
 ## 2026-08-07 素材已使用状态
 
