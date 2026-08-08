@@ -1402,6 +1402,11 @@ def test_answer_id_round_trips_as_json_integer(client, session_factory, answer_i
         assert payload["search_keywords"]
         assert len(payload["citations"]) >= 1
         assert len(payload["brand_results"]) >= 1
+        first_brand = payload["brand_results"][0]
+        # 品牌名取自 RunBrandScope.display_name_snapshot，名次取 canonical rank_no。
+        assert first_brand["brand_name"] == "杭州宋城"
+        assert first_brand["rank"] == 1
+        assert first_brand["first_position"] == 0
     finally:
         _shutdown_t16_answers()
 
