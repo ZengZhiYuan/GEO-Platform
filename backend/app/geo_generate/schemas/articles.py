@@ -96,3 +96,95 @@ class ArticleContentUpdate(BaseModel):
         if isinstance(value, str):
             return value.strip()
         return value
+
+
+def _validate_id_list(value: list[int], *, field: str) -> list[int]:
+    if len(value) != len(set(value)):
+        raise ValueError(f"{field} 不得重复")
+    if any(v <= 0 for v in value):
+        raise ValueError(f"{field} 必须为正整数")
+    return value
+
+
+class ArticleConfigCandidatesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    optimization_analysis_id: int = Field(gt=0)
+    optimization_issue_ids: list[int] = Field(min_length=1, max_length=5)
+
+    @field_validator("optimization_issue_ids")
+    @classmethod
+    def _check_issue_ids(cls, value: list[int]) -> list[int]:
+        return _validate_id_list(value, field="optimization_issue_ids")
+
+
+class PublicationPlatformCandidate(BaseModel):
+    platform_code: str
+    platform_name: str
+
+
+class PublicationArticleType(BaseModel):
+    article_type_code: str
+    article_type_name: str
+
+
+class PublicationSourceCandidate(BaseModel):
+    source_id: str
+    source_name: str
+    source_category_code: str
+    source_category_name: str
+    adapted_platforms: list[PublicationPlatformCandidate]
+    article_types: list[PublicationArticleType]
+
+
+class ArticleConfigCandidatesResult(BaseModel):
+    optimization_analysis_id: int
+    optimization_issue_ids: list[int]
+    publication_sources: list[PublicationSourceCandidate]
+
+
+class ArticleCreateConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    publication_source_id: str = Field(min_length=1)
+    article_type_code: str = Field(min_length=1)
+    image_ids: list[int] = Field(default_factory=list)
+
+    @field_validator("publication_source_id", "article_type_code", mode="before")
+    @classmethod
+    def _strip(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("image_ids")
+    @classmethod
+    def _check_image_ids(cls, value: list[int]) -> list[int]:
+        return _validate_id_list(value, field="image_ids")
+
+
+class ArticleCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    optimization_analysis_id: int = Field(gt=0)
+    optimization_issue_ids: list[int] = Field(min_length=1, max_length=5)
+    articles: list[ArticleCreateConfig] = Field(min_length=1, max_length=5)
+
+    @field_validator("optimization_issue_ids")
+    @classmethod
+    def _check_issue_ids(cls, value: list[int]) -> list[int]:
+        return _validate_id_list(value, field="optimization_issue_ids")
+
+
+class ArticleCreatedItem(BaseModel):
+    id: int
+    status: ArticleStatus
+    created_at: datetime
+
+
+class ArticleCreateResult(BaseModel):
+    items: list[ArticleCreatedItem]
+    total: int
+
+
+class ArticleDeleted(BaseModel):
+    article_id: int
+    deleted: bool

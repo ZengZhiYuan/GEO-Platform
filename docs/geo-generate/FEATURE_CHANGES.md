@@ -1,5 +1,25 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-08 生成文章工作台创作闭环 API 落地（骨架 + 软删）
+
+### 变更摘要
+
+新增 `POST .../article-config-candidates`（骨架，未接入 → `50342`）、`POST .../generate-articles`（骨架，未接入 → `50343`，零文章）、`DELETE .../articles/{article_id}`（数据库软删，不调 OSS）。原 DOCX 下载接口废弃，不注册路由。
+
+### 影响范围
+
+- 代码：`geo_generate/schemas/articles.py`、`services/articles.py`、`api/article_generation.py`（新增）、`api/articles.py`、`api/__init__.py`
+- 测试：`test_article_closure_api.py`（新增）
+- 文档：`生成文章工作台/2026-08-08-生成文章工作台创作闭环API/`（SPEC/PLAN）；本文件
+- 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/test_article_closure_api.py
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+```
+
 ## 2026-08-08 优化分析执行健壮性修正
 
 ### 变更摘要

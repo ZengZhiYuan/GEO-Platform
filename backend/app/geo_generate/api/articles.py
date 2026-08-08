@@ -9,6 +9,7 @@ from app.core.database import get_db
 from app.core.response import paginate, success
 from app.geo_generate.schemas.articles import (
     ArticleContentUpdate,
+    ArticleDeleted,
     ArticleDetail,
     ArticleListItem,
     ArticleStatus,
@@ -79,3 +80,18 @@ def update_article(
         content_markdown=body.content_markdown,
     )
     return success(ArticleDetail.model_validate(row).model_dump(mode="json"))
+
+
+@router.delete(
+    "/projects/{project_id}/articles/{article_id}",
+    summary="删除文章（软删，任意状态）",
+)
+def delete_article(
+    project_id: int = Path(..., ge=1),
+    article_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+) -> dict:
+    row = article_service.delete_article(
+        db, project_id=project_id, article_id=article_id
+    )
+    return success(ArticleDeleted(article_id=row.id, deleted=True).model_dump(mode="json"))

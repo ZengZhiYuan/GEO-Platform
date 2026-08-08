@@ -11,7 +11,13 @@ from app.geo_generate.models import GenerateArticle, OptimizationAnalysis, Optim
 from app.geo_generate.repositories import articles as article_repo
 from app.geo_generate.repositories import optimization_analyses as analysis_repo
 from app.geo_generate.repositories import optimization_issues as issue_repo
-from app.geo_generate.schemas.articles import OptimizationPlatform
+from app.geo_generate.schemas.articles import (
+    ArticleConfigCandidatesRequest,
+    ArticleConfigCandidatesResult,
+    ArticleCreateRequest,
+    ArticleCreateResult,
+    OptimizationPlatform,
+)
 from app.geo_monitoring.services.tenant_access import (
     ensure_project_tenant_access,
     stamp_updated_by,
@@ -119,3 +125,50 @@ def update_article_content(
     db.commit()
     db.refresh(row)
     return row
+
+
+def delete_article(
+    db: Session,
+    *,
+    project_id: int,
+    article_id: int,
+) -> GenerateArticle:
+    ensure_project_tenant_access(db, project_id)
+    row = article_repo.get_by_id(db, article_id, project_id=project_id)
+    if row is None:
+        raise BusinessException(message="文章不存在", code=40400)
+    # delete_article_todo 已决议：仅数据库软删，不联动 OSS
+    stamp_updated_by(row)
+    article_repo.soft_delete_article(db, row)
+    db.commit()
+    return row
+
+
+def get_publication_config_candidates(
+    db: Session,
+    *,
+    project_id: int,
+    payload: ArticleConfigCandidatesRequest,
+) -> ArticleConfigCandidatesResult:
+    ensure_project_tenant_access(db, project_id)
+    # get_publication_config_candidates_todo：候选事实源未接入，写库前受控失败
+    raise BusinessException(
+        message="发布配置候选能力未接入",
+        code=50342,
+        status_code=503,
+    )
+
+
+def create_generated_articles(
+    db: Session,
+    *,
+    project_id: int,
+    payload: ArticleCreateRequest,
+) -> ArticleCreateResult:
+    ensure_project_tenant_access(db, project_id)
+    # validate_publication_config_todo / dispatch_article_generation_todo：写库前受控失败，零文章
+    raise BusinessException(
+        message="文章生成创建能力未接入",
+        code=50343,
+        status_code=503,
+    )
