@@ -1,13 +1,63 @@
 """优化分析批次仓储。"""
 
-from sqlalchemy import func, select
+from __future__ import annotations
+
+import hashlib
+from datetime import datetime
+
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
 from app.geo_generate.models import OptimizationAnalysis
 
+_NON_FAILED_STATUSES = ("pending", "running", "succeeded")
+
 
 def _not_deleted():
     return OptimizationAnalysis.is_deleted.is_(False)
+
+
+def has_non_failed_analysis_in_week(
+    db: Session,
+    *,
+    project_id: int,
+    week_start: datetime,
+) -> bool:
+    """本周窗口内是否已有 pending/running/succeeded 未删除批次。"""
+    exists = db.execute(
+        select(OptimizationAnalysis.id)
+        .where(
+            OptimizationAnalysis.project_id == project_id,
+            OptimizationAnalysis.period_end >= week_start,
+            OptimizationAnalysis.status.in_(_NON_FAILED_STATUSES),
+            _not_deleted(),
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+    return exists is not None
+
+
+def try_advisory_week_lock(
+    db: Session,
+    *,
+    project_id: int,
+    week_key: str,
+) -> bool:
+    """PG 下对 (project_id, week_key) 尝试事务级 advisory lock；非 PG 恒 True。"""
+    bind = db.get_bind()
+    if bind is None or bind.dialect.name != "postgresql":
+        return True
+    raw = f"opt-analysis:{int(project_id)}:{week_key}"
+    lock_key = int.from_bytes(
+        hashlib.sha256(raw.encode("utf-8")).digest()[:8],
+        "big",
+    ) & 0x7FFFFFFFFFFFFFFF
+    return bool(
+        db.execute(
+            text("SELECT pg_try_advisory_xact_lock(:lock_key)"),
+            {"lock_key": lock_key},
+        ).scalar()
+    )
 
 
 def get_by_id(
@@ -43,6 +93,60 @@ def update_analysis_fields(
     db.add(analysis)
     db.flush()
     return analysis
+
+
+def claim_pending_analysis(
+    db: Session,
+    analysis_id: int,
+    *,
+    started_at: datetime,
+) -> OptimizationAnalysis | None:
+    """条件认领 pending → running；影响 0 行返回 None。"""
+    result = db.execute(
+        update(OptimizationAnalysis)
+        .where(
+            OptimizationAnalysis.id == analysis_id,
+            OptimizationAnalysis.status == "pending",
+            _not_deleted(),
+        )
+        .values(status="running", started_at=started_at)
+    )
+    if int(result.rowcount or 0) == 0:
+        return None
+    db.flush()
+    return get_by_id(db, analysis_id)
+
+
+def fail_pending_analysis(
+    db: Session,
+    analysis_id: int,
+    *,
+    error_summary: str,
+    completed_at: datetime,
+) -> bool:
+    """条件置 failed：仅当 status='pending' 时更新；影响 0 行返回 False。
+
+    用于投递失败收尾：pending 行可能已提交，需撤销为 failed；但消息也可能
+    已入队并被 analyze actor 认领（pending→running），故用 compare-and-set
+    只在仍为 pending 时置 failed，避免踩踏 actor 的处理结果。
+    """
+    result = db.execute(
+        update(OptimizationAnalysis)
+        .where(
+            OptimizationAnalysis.id == analysis_id,
+            OptimizationAnalysis.status == "pending",
+            _not_deleted(),
+        )
+        .values(
+            status="failed",
+            error_summary=error_summary,
+            completed_at=completed_at,
+        )
+    )
+    if int(result.rowcount or 0) == 0:
+        return False
+    db.flush()
+    return True
 
 
 def get_latest_succeeded(

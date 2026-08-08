@@ -50,6 +50,15 @@ class OptimizationIssuesResponse(BaseModel):
     total: int
 
 
+class OptimizationAnalysisRunResponse(BaseModel):
+    """人工重跑 POST 成功响应 data。"""
+
+    id: int
+    status: str
+    period_start: datetime
+    period_end: datetime
+
+
 class ArticleListItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

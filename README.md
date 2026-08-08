@@ -217,6 +217,7 @@ worker 消费三类队列：
 - `collection`：执行单个 Observation 采集（每次真实尝试创建新 Attempt），可按平台失败隔离和重试；模力指数走 ProviderBatch 提交与回调/轮询兜底。
 - `analysis`：生成确定性指标快照和 Agent 洞察。
 - `report`：生成报告文件。
+- `optimization_analysis`：生成文章工作台每周优化分析批次与单项目分析。
 
 本地联调可使用上面的 all-in-one worker；生产建议按队列拆分 worker，避免采集队列积压时阻塞分析或报告任务：
 
@@ -232,6 +233,10 @@ worker 消费三类队列：
 # 报告 worker：异步报告生成/清理任务
 .\.venv\Scripts\dramatiq.exe app.worker.actors.report `
   -Q report --processes 1 --threads 1
+
+# 优化分析 worker：周批次扫描与单项目优化分析
+.\.venv\Scripts\dramatiq.exe app.worker.actors.optimization_analysis `
+  -Q optimization_analysis --processes 1 --threads 1
 ```
 
 推荐的生产环境变量：
@@ -243,6 +248,8 @@ ANALYSIS_WORKER_PROCESSES=1
 ANALYSIS_WORKER_THREADS=1
 REPORT_WORKER_PROCESSES=1
 REPORT_WORKER_THREADS=1
+OPTIMIZATION_ANALYSIS_WORKER_PROCESSES=1
+OPTIMIZATION_ANALYSIS_WORKER_THREADS=1
 ```
 
 ### 5. 启动 scheduler
@@ -369,7 +376,7 @@ GET /api/geo-monitoring/projects/{project_id}/reports?report_type=weekly&status=
 
 ## 后端部署、发布与回滚
 
-`docker-compose.yml` 只编排后端 API、Dramatiq worker 和 APScheduler scheduler，不启动 PostgreSQL、Redis、Nacos。生产建议将 Dramatiq worker 拆分为 `worker-collection`、`worker-analysis`、`worker-report`、`worker-analytics-cache` 四个服务；如部署文件尚未拆分，可继续使用 all-in-one `worker` 服务临时过渡（analytics cache 仍建议单独进程）。所有后端服务启用 Docker `init: true`，由容器 init 进程回收 Playwright/Chromium 等短生命周期子进程，避免业务进程承担 PID 1 reaper 职责。连接信息从根目录 `.env` 读取；现有 `REDIS_URL` 仅服务 Dramatiq / 凭证池，analytics 预热使用独立的 `ANALYTICS_CACHE_REDIS_*`。
+`docker-compose.yml` 只编排后端 API、Dramatiq worker 和 APScheduler scheduler，不启动 PostgreSQL、Redis、Nacos。生产建议将 Dramatiq worker 拆分为 `worker-collection`、`worker-analysis`、`worker-report`、`worker-analytics-cache`、`worker-optimization-analysis` 等服务；如部署文件尚未拆分，可继续使用 all-in-one `worker` 服务临时过渡（analytics cache / optimization_analysis 仍建议单独进程）。所有后端服务启用 Docker `init: true`，由容器 init 进程回收 Playwright/Chromium 等短生命周期子进程，避免业务进程承担 PID 1 reaper 职责。连接信息从根目录 `.env` 读取；现有 `REDIS_URL` 仅服务 Dramatiq / 凭证池，analytics 预热使用独立的 `ANALYTICS_CACHE_REDIS_*`。
 
 **Playwright 本地基础镜像：** 无 Registry 环境必须先在实际 Docker 构建节点准备 `geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1`。该低频基础镜像固化 Playwright、Chromium Headless Shell、系统 Chromium 依赖、中文字体、`gosu` 和 `appuser`；日常业务构建不再访问 Playwright CDN。Jenkins 构建前会检查该镜像，缺失时明确失败，不自动下载或回退。首次构建、仓库外备份、恢复和升级步骤见 [Playwright 本地基础镜像运维手册](./docs/Playwright本地基础镜像运维手册.md)。
 
@@ -385,15 +392,15 @@ docker compose config --quiet
 docker image inspect "${GEO_PLAYWRIGHT_BASE_IMAGE:-geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1}" >/dev/null
 docker compose build api
 
-docker compose stop worker-collection worker-analysis worker-report worker-analytics-cache scheduler
+docker compose stop worker-collection worker-analysis worker-report worker-analytics-cache worker-optimization-analysis scheduler
 docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head
 
-docker compose up -d worker-collection worker-analysis worker-report worker-analytics-cache scheduler
+docker compose up -d worker-collection worker-analysis worker-report worker-analytics-cache worker-optimization-analysis scheduler
 docker compose up -d api
 docker compose ps
 ```
 
-若部署文件仍使用旧的 all-in-one `worker` 服务，发布命令中的 `worker-collection worker-analysis worker-report` 临时替换为 `worker`；生产新部署建议采用拆分服务名。`worker-analytics-cache` 默认 `--processes 1 --threads 1`，避免与 analysis worker 争抢。
+若部署文件仍使用旧的 all-in-one `worker` 服务，发布命令中的 `worker-collection worker-analysis worker-report` 临时替换为 `worker`；生产新部署建议采用拆分服务名。`worker-analytics-cache` / `worker-optimization-analysis` 默认 `--processes 1 --threads 1`，避免与 analysis worker 争抢。
 
 ### 每日最新 Run 指标与独立 analytics cache
 
@@ -434,8 +441,9 @@ docker compose logs -f --tail=100 worker-collection
 docker compose logs -f --tail=100 worker-analysis
 docker compose logs -f --tail=100 worker-report
 docker compose logs -f --tail=100 worker-analytics-cache
+docker compose logs -f --tail=100 worker-optimization-analysis
 docker compose logs -f --tail=100 scheduler
-docker compose restart worker-collection worker-analysis worker-report worker-analytics-cache
+docker compose restart worker-collection worker-analysis worker-report worker-analytics-cache worker-optimization-analysis
 docker compose stop worker-analytics-cache
 docker compose up -d worker-analytics-cache
 docker compose down
@@ -443,7 +451,7 @@ docker compose down
 
 不要轻易执行 `docker compose down -v`，它会删除报告持久卷 `geo_platform_reports_data`。容器访问宿主机中间件时，不要把 `DATABASE_URL` 或 `REDIS_URL` 的 host 写成 `localhost`，优先使用服务器内网 IP 或 `host.docker.internal`。
 
-生产镜像通过 `.dockerignore` 排除 `backend/tests`、`backend/scripts`、`backend/app/test` 与本地 `data/`，仅保留 API / worker / scheduler 运行所需代码。正式 Dramatiq 入口为 `app.worker.actors.*`，生产推荐拆分消费 `collection`、`analysis`、`report`、`analytics_cache` 四个队列；历史 `app.workers` 空包已移除。覆盖率审计与预热脚本在发布机用 `backend/.venv` 对目标库执行，不打进生产镜像。
+生产镜像通过 `.dockerignore` 排除 `backend/tests`、`backend/scripts`、`backend/app/test` 与本地 `data/`，仅保留 API / worker / scheduler 运行所需代码。正式 Dramatiq 入口为 `app.worker.actors.*`，生产推荐拆分消费 `collection`、`analysis`、`report`、`analytics_cache`、`optimization_analysis` 等队列；历史 `app.workers` 空包已移除。覆盖率审计与预热脚本在发布机用 `backend/.venv` 对目标库执行，不打进生产镜像。
 
 **报告存储卷权限初始化：** 镜像内置 `backend/docker/entrypoint.sh` 作为 `ENTRYPOINT`，容器以 root 启动时会先 `chown/chmod` `REPORT_STORAGE_DIR`（named volume `geo_platform_reports_data` 或 bind mount 会覆盖构建期 `chown`），再用 `gosu` 降权到 `appuser` 运行 API / worker / scheduler，避免 `write_report_file()` 写临时文件时 `PermissionError: [Errno 13]`。entrypoint 只授权报告目录、绝不删除已有报告。若部署强制非 root（`user:` 指定 appuser 或只读 root）运行，entrypoint 无法 `chown` 挂载卷，必须在宿主机预先 `chown/chmod` 该目录归属容器用户；否则容器会在启动期报告 `REPORT_STORAGE_DIR is not writable` 并退出。详见 [docs/change-notes/report-storage-volume-permissions.md](./docs/change-notes/report-storage-volume-permissions.md)。
 
@@ -476,7 +484,7 @@ docker compose down
 | `SCHEDULER_POLL_SECONDS` | 调度计划同步周期 |
 | `NACOS_ENABLED` / `NACOS_*` | 可选配置中心连接 |
 | `COLLECTION_*` | 采集超时、重试、并发、模力指数轮询上限、原始响应保存开关 |
-| `COLLECTION_WORKER_*` / `ANALYSIS_WORKER_*` / `REPORT_WORKER_*` / `ANALYTICS_CACHE_WORKER_*` | 生产拆分 worker 的进程数和线程数；analytics-cache 默认 1/1；本地 all-in-one worker 可继续使用 `WORKER_PROCESSES` / `WORKER_THREADS` |
+| `COLLECTION_WORKER_*` / `ANALYSIS_WORKER_*` / `REPORT_WORKER_*` / `ANALYTICS_CACHE_WORKER_*` / `OPTIMIZATION_ANALYSIS_WORKER_*` | 生产拆分 worker 的进程数和线程数；analytics-cache / optimization-analysis 默认 1/1；本地 all-in-one worker 可继续使用 `WORKER_PROCESSES` / `WORKER_THREADS` |
 | `DOUBAO_*` / `QWEN_*` / `YUANBAO_*` / `DEEPSEEK_*` / `KIMI_*` | 官方平台 Adapter 开关、模型、密钥或凭证 |
 | `MOLIZHISHU_*` / `COLLECTION_MOLIZHISHU_*` | 模力指数 API 开关、Token、超时、轮询、截图默认、回调与区域列表 |
 | `AIDSO_*` / `COLLECTION_AIDSO_MAX_POLLS` | **历史兼容**：仅用于续跑历史 pending Aidso 任务；新建 Run 不使用 |

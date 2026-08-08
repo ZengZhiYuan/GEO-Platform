@@ -102,6 +102,17 @@ services:
       --processes ${ANALYTICS_CACHE_WORKER_PROCESSES:-1}
       --threads ${ANALYTICS_CACHE_WORKER_THREADS:-1}
 
+  worker-optimization-analysis:
+    <<: *backend-common
+    init: true
+    image: geo-platform-backend:${APP_IMAGE_TAG:-local}
+    build: *backend-build
+    command: >
+      dramatiq app.worker.actors.optimization_analysis
+      -Q optimization_analysis
+      --processes ${OPTIMIZATION_ANALYSIS_WORKER_PROCESSES:-1}
+      --threads ${OPTIMIZATION_ANALYSIS_WORKER_THREADS:-1}
+
   scheduler:
     <<: *backend-common
     init: true

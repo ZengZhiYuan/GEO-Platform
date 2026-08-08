@@ -1,7 +1,7 @@
 # 生成文章工作台创作闭环 API SPEC
 
 > 日期：2026-08-08  
-> 状态：待评审  
+> 状态：待确认（已按评审决议修订：骨架两接口 + 软删实装；DOCX 废弃）
 > API 前缀：`/api/geo-generate`  
 > 实施计划：本 SPEC 确认后在同目录创建 `PLAN.md`  
 > 关联文档：
@@ -14,76 +14,73 @@
 
 ## 1. 文档目标
 
-本文档定义生成文章工作台剩余四个 HTTP API，使现有“待优化问题查询—文章列表—文章详情—内容保存”能力形成完整创作闭环：
+本文档定义生成文章工作台创作闭环剩余 HTTP 能力的本期交付：
 
-1. 按选题获取正式发布配置候选；
-2. 校验选题与逐篇配置并批量创建文章；
-3. 下载单篇文章当前已保存内容的 DOCX；
-4. 删除任意状态文章。
+1. **发布配置候选**接口：先落 API 骨架（鉴权、租户/项目隔离、请求/响应 Schema），业务逻辑为具名 TODO，后续填充；
+2. **批量生成文章**接口：路径定为 `POST .../generate-articles`，同样先落骨架，写库与分发逻辑为具名 TODO；
+3. **文章删除**接口：实装**仅数据库软删除**（不删 OSS；文章内容不进 OSS）；
+4. **DOCX 下载**：本期明确**废弃**，不注册路由、不实现。
 
-本 SPEC 固化 HTTP 契约、应用服务边界、事务顺序、错误语义和验收要求。候选来源算法、真实生成分发、正文图片解析与文章删除物理策略尚未决定的部分保留为**具名 TODO**；TODO 未接入时必须在产生不可逆副作用前显式失败，不得返回模拟候选、伪文章、缺图 DOCX 或删除成功。
+本 SPEC 固化 HTTP 契约、应用服务边界、错误语义和验收要求。候选事实源与真实生成分发未接入时，必须在产生不可逆副作用前显式失败，不得返回模拟候选或伪文章。
 
 ## 2. 交付边界
 
-### 2.1 纳入（4 个 API）
+### 2.1 纳入
 
-| # | Method | Path | 说明 |
+| # | Method | Path | 本期行为 |
 | --- | --- | --- | --- |
-| 5 | POST | `/projects/{project_id}/article-config-candidates` | 根据当前成功批次的 1–5 个选题，返回发布信源、适配平台及信源可用文章类型 |
-| 6 | POST | `/projects/{project_id}/articles` | 重新校验选题、候选和图片，一次创建 1–5 篇独立文章并分发生成 |
-| 7 | GET | `/projects/{project_id}/articles/{article_id}/download` | 下载当前已保存标题、Markdown 正文及正文图片生成的单篇 DOCX |
-| 8 | DELETE | `/projects/{project_id}/articles/{article_id}` | 删除任意状态文章；产品侧不可恢复 |
+| 5 | POST | `/projects/{project_id}/article-config-candidates` | API 骨架；业务逻辑 `get_publication_config_candidates_todo` 未接入 → `50342` |
+| 6 | POST | `/projects/{project_id}/generate-articles` | API 骨架（原草案 `/articles` 创建路径改名）；业务逻辑未接入 → `50343`，零文章 |
+| 8 | DELETE | `/projects/{project_id}/articles/{article_id}` | 实装软删；任意未软删状态可删；不调用 OSS |
 
-### 2.2 已确认并复用的口径
+### 2.2 明确不做 / 废弃
 
-- 每次选择 1–5 个待优化问题，每次创建 1–5 篇文章。
-- 每篇文章使用同一份完整选题集合，但发布信源、文章类型和配图相互独立。
-- 发布信源、适配平台和文章类型只来自正式候选能力；页面不得硬编码、推导或补默认值。
-- 文章创建请求只提交稳定标识，服务端负责重新读取并保存展示快照。
-- 文章创建无幂等约束；重复合法提交会创建新的独立文章。
-- 编辑和 DOCX 导出只允许 `completed`；删除允许 `pending`、`generating`、`completed`、`failed`。
-- 正文继续使用已实现接口和数据库字段 `content_markdown`；富文本存储格式调整不在本主题内。
-- 配图选择与新增继续复用现有图片分组、图片列表和批量创建 API。
+| 项 | 说明 |
+| --- | --- |
+| DOCX 下载 | 原草案 `GET .../articles/{article_id}/download` **废弃**；不注册、不实现、不保留 TODO 阻塞码 `50344` / `50222` / `50022` |
+| 候选 / 生成真实逻辑 | 本主题只接骨架与失败契约；完整校验、快照构造、写库、分发另开填充或后续修订 |
+| 物理删除 / OSS 联动 | 文章不进 OSS；删除不删品牌图片或其他 OSS 对象 |
+| 优化分析触发、Run 范围、优先级 | 见优化分析执行主题 |
+| 修改既有四查询/编辑接口 | 列表/详情/保存契约不变；删除后既有列表与详情因 `is_deleted` 过滤自然不可见 |
 
-### 2.3 明确不做
+### 2.3 已确认口径
 
-- 不新增创作任务表、创作记录页面或任务级“部分成功”状态。
-- 不新增文章状态查询接口；生成进度轮询优先复用文章列表；详情仅服务编辑回显（瘦身五字段）。
-- 不新增候选校验、创建预检查、删除确认或导出预检查 API。
-- 不实现优化分析触发、Run 范围选择、优先级计算或人工重跑。
-- 不定义文章模板、生成 Prompt、知识检索、失败重试或终止入口。
-- 不修改现有四个查询与编辑接口及其 `content_markdown` 契约。
-- 不修改现有图片 API；图片预览 URL 仍按图片域现有契约处理。
-- 不在候选或文章请求、快照、错误信息中保存凭证。
+- 每次选题 1–5、每次创建配置 1–5 篇的 Schema 边界在骨架中保留（Pydantic 校验仍生效）。
+- 创建请求只接受稳定标识字段；展示快照对象禁止由前端提交（`extra=forbid`）。
+- 文章创建无幂等约束（真实逻辑接入后仍适用）；骨架阶段不写库。
+- 编辑仅 `completed`（既有 PUT）；删除允许 `pending` / `generating` / `completed` / `failed`。
+- `delete_article_todo` 在本主题**已决议**：数据库软删除，无 OSS 步骤（勾销「逻辑或物理未决」）。
 
 ## 3. 通用 API 约定
 
-- 路由前缀为 `/api/geo-generate`，整组依赖 `require_api_auth`。
-- JSON 成功响应为 `{"code":0,"message":"success","data":...}`。
-- Pydantic 参数校验失败使用全局 `code=422`。
-- Service 首先调用 `ensure_project_tenant_access(db, project_id)`；跨租户、跨项目与不存在统一返回 `40400`。
-- 除 DOCX 成功响应外，业务失败均返回统一 JSON；DOCX 成功响应直接返回二进制。
-- 外部候选调用、生成分发、OSS 图片读取不得位于数据库长事务内。
-- 所有外部异常必须转换为受控错误或真实文章失败状态，不回传上游响应、堆栈、密钥或内部 Prompt。
-- 不以缓存、模拟值、旧候选、默认候选或空文件替代本次真实结果。
+- 路由前缀 `/api/geo-generate`；整组依赖 `require_api_auth`。
+- JSON 成功响应 `{"code":0,"message":"success","data":...}`。
+- Pydantic 参数校验失败使用全局 `code=422`（HTTP 200）。
+- Service 首先调用 `ensure_project_tenant_access(db, project_id)`；跨租户、跨项目与不存在统一 `40400`。
+- **与既有查询主题一致**：service 不向仓储额外传 `tenant_id`；隔离以 service 层项目归属校验 + 仓储 `project_id` 过滤为准。
+- 外部候选调用、生成分发不得位于数据库长事务内（真实逻辑接入后仍适用；骨架阶段无外部调用）。
+- 所有错误消息为受控中文；不回传上游响应、堆栈、密钥或内部 Prompt。
+- 生产路径不得使用返回固定成功值的 Fake 伪装候选或伪文章。
 
 ## 4. 显式 TODO 与未接入行为
 
 | TODO | 未决内容 | 本 SPEC 固定的未接入行为 |
 | --- | --- | --- |
-| `get_publication_config_candidates_todo` | 候选事实源、排序、去重及上游协议 | API #5 返回 `50342`；不返回空数组伪装成功 |
-| `validate_publication_config_todo` | 创建时信源和类型的实时有效性复验 | API #6 在写文章前返回 `50342`；不创建文章 |
-| `resolve_article_type_for_source_todo` | 信源与文章类型关联 | 由 API #5 的嵌套响应表达；未接入同样返回 `50342` |
-| `dispatch_article_generation_todo` | 同步/异步分发器和 broker 协议 | 分发器不可用时 API #6 在写库前返回 `50343` |
-| `build_article_generation_prompt_todo` / `generate_article_todo` | 真正文章生成 | 不影响 HTTP 契约；worker 未接入不得把文章写为 `completed` |
-| `resolve_generation_images_todo` | 创建时配图如何参与生成 | 只保存图片快照；生成过程未接入时不得伪造图片正文 |
-| `load_article_image_bytes_todo` | 正文图片稳定引用、OSS 字节读取 | 有正文图片但能力未接入时 API #7 返回 `50344`；不得漏图导出 |
-| `build_article_docx_todo` | Markdown/内嵌 HTML 到 DOCX 的格式映射 | 未接入时 API #7 返回 `50344`；不得返回空 DOCX |
-| `delete_article_todo` | 逻辑删除或物理删除的最终策略 | 未决时 API #8 返回 `50345`；不得仅因已有软删字段而擅自删除 |
+| `get_publication_config_candidates_todo` | 候选事实源、排序、去重及上游协议 | API #5 在 Schema/隔离通过后返回 `50342`；不返回空数组伪装成功 |
+| `validate_publication_config_todo` | 创建时信源和类型的实时有效性复验 | 属 API #6 真实逻辑一部分；骨架未接入时整请求 `50343` |
+| `resolve_article_type_for_source_todo` | 信源与文章类型关联 | 由 API #5 嵌套响应表达；未接入同 `50342` |
+| `dispatch_article_generation_todo` | 同步/异步分发器和 broker 协议 | 属 API #6 真实逻辑；骨架未接入时 `50343`，不写库 |
+| `build_article_generation_prompt_todo` / `generate_article_todo` | 真正文章生成 | 不影响本主题 HTTP 骨架；worker 未接入不得把文章写为 `completed` |
+| `resolve_generation_images_todo` | 创建时配图如何参与生成 | 真实逻辑接入时再定；骨架不写库 |
 
-TODO 是阻塞契约，不是可选降级。实现计划只能在相应依赖有真实实现或可测试适配器后把接口标记为可交付。
+已决议、不再作为阻塞 TODO：
 
-## 5. API #5：获取发布配置候选
+| 原 TODO | 决议 |
+| --- | --- |
+| `delete_article_todo` | 软删文章行；`stamp_updated_by` + `soft_delete_article`；不删 OSS |
+| DOCX 相关（`load_article_image_bytes_todo` / `build_article_docx_todo`） | 本期废弃下载能力，不实现 |
+
+## 5. API #5：获取发布配置候选（骨架）
 
 `POST /projects/{project_id}/article-config-candidates`
 
@@ -98,12 +95,12 @@ TODO 是阻塞契约，不是可选降级。实现计划只能在相应依赖有
 
 | 字段 | 规则 |
 | --- | --- |
-| `optimization_analysis_id` | 必填，正整数；必须是当前项目最新成功分析批次 |
-| `optimization_issue_ids` | 必填，长度 1–5、正整数、不得重复；全部属于上述批次 |
+| `optimization_analysis_id` | 必填，正整数 |
+| `optimization_issue_ids` | 必填，长度 1–5、正整数、不得重复 |
 
-Schema 使用 `extra=forbid`。问题文本、分析指标、发布信源或文章类型展示对象不得由前端提交。
+Schema 使用 `extra=forbid`。问题文本、发布信源或文章类型展示对象不得由前端提交。
 
-### 5.2 响应
+### 5.2 目标响应结构（真实逻辑接入后）
 
 ```json
 {
@@ -132,30 +129,25 @@ Schema 使用 `extra=forbid`。问题文本、分析指标、发布信源或文�
 }
 ```
 
-字段约束：
+字段约束（接入后生效，骨架 Schema 可先定义出站模型）：
 
-- `source_id` 和 `article_type_code` 是提交与复验使用的稳定标识，不使用展示名称作为业务键。
-- `source_category_name` 支撑原型中的“品牌官网”“综合内容平台”等辅助展示。
-- `adapted_platforms` 必须包含稳定 `platform_code`，前端据此显示平台图标。
-- `article_types` 嵌套在所属发布信源下；前端切换信源时直接替换类型集合，不自行推导。
-- 数组顺序以候选事实源返回并经服务端稳定去重后的顺序为准。
-- 响应不包含 `selected`、`default` 或 `recommended`；前端不得自动预选。若产品后续确认推荐配置，必须通过新的行为变更规格增加明确字段和规则。
+- `source_id` / `article_type_code` 为稳定业务键；不以展示名为键。
+- `article_types` 嵌套在所属信源下；响应不含 `selected` / `default` / `recommended`。
+- 事实源真实返回零信源时允许 `publication_sources=[]`；**依赖未接入或调用失败不得伪装为空成功**。
 
-候选事实源真实返回零个发布信源时，接口成功返回 `publication_sources=[]`。事实源未接入、调用失败或响应无法校验时返回 `50342`，不得把依赖失败伪装为空结果。
+### 5.3 本期处理流程（骨架）
 
-### 5.3 处理流程
+1. 校验项目与租户（`ensure_project_tenant_access`）。
+2. 校验请求 Schema（数量、重复、`extra=forbid`）。
+3. 调用业务入口；`get_publication_config_candidates_todo` 未接入 → 返回 `50342`，数据库无写入。
 
-1. 校验项目与租户。
-2. 查询当前最新成功分析；请求 `optimization_analysis_id` 与当前批次不同则返回 `40946`。
-3. 批量加载问题；数量不一致、问题不属于当前批次/项目或已删除则返回 `40400`。
-4. 物化候选上下文后结束数据库读事务。
-5. 在事务外调用 `get_publication_config_candidates_todo`。
-6. 校验稳定标识非空、信源 ID 唯一、同一信源内类型编码唯一、平台编码唯一。
-7. 任一结构非法则整请求 `50342`，不返回部分候选。
+> 真实逻辑填充时应在事务外取候选，并校验：当前最新成功批次、问题归属、稳定标识唯一性等（原完整流程保留为后续实现清单，不在本期强制编码）。
 
-## 6. API #6：批量创建文章
+## 6. API #6：批量生成文章（骨架）
 
-`POST /projects/{project_id}/articles`
+`POST /projects/{project_id}/generate-articles`
+
+> 路径相对原草案 `POST .../articles` **已改名**，避免与文章列表 `GET .../articles` 在「创建语义」上混淆；列表/详情/保存/删除仍使用 `/articles` 资源路径。
 
 ### 6.1 请求
 
@@ -180,54 +172,16 @@ Schema 使用 `extra=forbid`。问题文本、分析指标、发布信源或文�
 
 | 字段 | 规则 |
 | --- | --- |
-| `optimization_analysis_id` | 必填；必须是当前项目最新成功分析批次 |
-| `optimization_issue_ids` | 长度 1–5、不得重复；全部来自同一当前成功批次 |
+| `optimization_analysis_id` | 必填，正整数 |
+| `optimization_issue_ids` | 长度 1–5、不得重复 |
 | `articles` | 长度 1–5 |
 | `articles[].publication_source_id` | 必填、非空稳定标识 |
-| `articles[].article_type_code` | 必填、非空稳定编码，必须属于所选信源 |
-| `articles[].image_ids` | 可空数组；同一篇内不得重复；不同文章可复用同一图片 |
+| `articles[].article_type_code` | 必填、非空稳定编码 |
+| `articles[].image_ids` | 可空数组；同一篇内不得重复 |
 
-Schema 使用 `extra=forbid`。请求不接受 `publication_source`、`adapted_platform`、`article_type`、`image` 或 `optimization_snapshot` 展示对象，防止前端伪造快照。
+Schema 使用 `extra=forbid`。不接受展示快照对象入参。
 
-### 6.2 服务端校验与快照
-
-创建前必须重新校验：
-
-1. 当前用户仍可访问项目；
-2. 分析批次仍是当前最新成功批次，否则 `40946`；
-3. 选题数量、唯一性、归属和批次一致性；
-4. 候选能力可用，并以最新候选结果复验每个“信源 + 文章类型”组合；失效返回 `40947`；
-5. 所有图片未删除，属于当前项目目标品牌；跨项目、竞品图片或不存在统一 `40400`；
-6. 生成分发器已配置且可受理；不可用时写库前返回 `50343`。
-
-服务端为每篇文章构造：
-
-| 持久化字段 | 来源 |
-| --- | --- |
-| `optimization_analysis_id` | 已校验的当前成功分析 ID |
-| `optimization_issue_ids` | 请求中的稳定 ID 列表 |
-| `optimization_snapshot` | 服务端从分析与问题行复制；不含 `reason_prompt` |
-| `publication_source` | 最新候选中的稳定标识与展示信息 |
-| `adapted_platform` | 所选信源候选真实返回的平台快照 |
-| `article_type` | 所选信源下匹配类型的稳定标识与展示信息 |
-| `image` | 服务端加载的图片 ID、`oss_id`、文件名、分组 ID 与名称快照 |
-| `status` | `pending` |
-| 标题、正文、错误和生成时间 | 初始均按数据库设计置空 |
-
-不得根据请求展示文本直接写快照，不得从待优化平台推导适配平台。
-
-### 6.3 事务与分发
-
-1. 短读事务加载并物化当前分析、问题、目标品牌和图片。
-2. 结束读事务后，在事务外获取并复验最新候选。
-3. 在写库前检查生成分发器可用性。
-4. 新短事务重新校验分析、问题和图片仍有效；一次性创建 1–5 篇文章并提交。
-5. 提交成功后逐篇调用 `dispatch_article_generation_todo`，不得在写事务内发送 broker 或调用 LLM。
-6. 单篇分发失败时，以独立短事务将该文章置为 `failed` 并写入受控 `error_message`；不得影响其他文章。
-
-分发前置能力未接入时不创建文章。写库后某篇实际分发失败时，文章记录已经是真实主记录，因此接口仍返回成功，失败项以真实 `status=failed` 暴露；不创建任务级“部分成功”状态。
-
-### 6.4 响应
+### 6.2 目标成功响应（真实逻辑接入后）
 
 ```json
 {
@@ -236,77 +190,55 @@ Schema 使用 `extra=forbid`。请求不接受 `publication_source`、`adapted_p
       "id": 7001,
       "status": "pending",
       "created_at": "2026-08-08T10:00:00"
-    },
-    {
-      "id": 7002,
-      "status": "failed",
-      "created_at": "2026-08-08T10:00:00"
     }
   ],
-  "total": 2
+  "total": 1
 }
 ```
 
-- `items` 顺序与请求中的 `articles` 顺序一致。
-- 响应只表达文章主记录和当前真实状态；标题/正文编辑回显通过既有详情 GET（瘦身字段）；列表展示字段通过列表接口读取。
-- 合法请求重复提交会创建新的文章 ID，不做去重或幂等复用。
+### 6.3 本期处理流程（骨架）
 
-## 7. API #7：下载文章 DOCX
+1. 校验项目与租户。
+2. 校验请求 Schema。
+3. 业务未接入（校验/快照/写库/分发）→ 返回 `50343`，**零文章写入**。
+
+真实逻辑接入后必须遵守（实现清单，本期不编码）：
+
+- 复验当前最新成功批次、选题归属、候选有效性、图片属目标品牌；
+- 服务端构造快照（含 `target_brand_id` 等必填字段）；`optimization_snapshot` 不含 `reason_prompt`；
+- 短写事务一次性创建 1–5 篇；外部候选与分发在事务外；
+- 写库后逐篇分发；单篇分发失败将该篇置 `failed`，不回滚其他篇；写库前分发器不可用仍用 `50343` 且零文章。
+
+## 7. API #7：DOCX 下载（废弃）
+
+原草案：
 
 `GET /projects/{project_id}/articles/{article_id}/download`
 
-### 7.1 状态和内容口径
+**本期废弃。** 不注册路由；不实现 builder / 图片字节加载；不占用错误码段。若产品后续恢复导出，须新开 SPEC 并更新本主题状态。
 
-- 仅 `completed` 文章可下载；其他状态返回 `40945`。
-- 使用数据库当前已保存 `title` 和 `content_markdown`，不读取前端编辑器未保存内容。
-- DOCX 至少包含当前标题、正文结构、正文中的已保存图片。
-- `article.image` 是创建时生成配图快照，不等于正文已插图集合；不得在导出时自动追加未出现在正文中的配置图片。
-- 不支持批量、Markdown、HTML 或 PDF 导出。
-
-### 7.2 处理流程
-
-1. 校验项目与租户并读取未删除文章；不存在或越权返回 `40400`。
-2. 校验 `status=completed`，并校验标题、正文满足完成态一致性。
-3. 解析当前 `content_markdown`，只识别本产品定义的稳定图片引用。
-4. 校验图片属于当前项目目标品牌；禁止服务端请求正文中的任意外部 URL，避免 SSRF。
-5. 在数据库事务外读取 OSS 图片字节并构建 DOCX。
-6. 任一正文图片读取失败则整次导出失败，不生成缺图文件。
-7. 返回二进制，不持久化临时导出记录或文件。
-
-### 7.3 成功响应
-
-- HTTP 200。
-- `Content-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document`。
-- `Content-Disposition: attachment`；文件名使用清洗后的文章标题，无法生成安全文件名时回退 `article-{article_id}.docx`。
-- 响应体必须是非空且可被 DOCX 解析器打开的文件。
-
-### 7.4 TODO 与失败
-
-- `build_article_docx_todo` 必须明确 Markdown 标题、段落、粗体、斜体、列表、对齐、下划线和允许的内嵌 HTML 映射。
-- `load_article_image_bytes_todo` 必须明确稳定图片引用语法与 OSS 读取协议。
-- 任一能力未接入时返回 `50344`，不得用纯文本空壳或忽略图片降级。
-- OSS 图片读取失败返回 `50222`；数据库无变化。
-- DOCX 构建失败返回 `50022`；不返回空文件。
-
-## 8. API #8：删除文章
+## 8. API #8：删除文章（软删实装）
 
 `DELETE /projects/{project_id}/articles/{article_id}`
 
 ### 8.1 对外行为
 
-- `pending`、`generating`、`completed`、`failed` 均允许删除。
-- 删除确认框属于前端交互，API 不接收确认标志或请求体。
-- 删除成功后文章立即从既有列表和详情查询中不可见，产品侧无恢复入口。
-- 删除文章不删除目标品牌图片、图片分组、候选数据、优化分析或优化问题历史。
-- 重复删除已不可见文章返回 `40400`，不伪装为首次删除成功。
+- `pending` / `generating` / `completed` / `failed` 均允许删除。
+- 无请求体；确认框属前端交互。
+- 成功后文章立即从既有列表与详情查询中不可见（仓储默认 `is_deleted=false`）。
+- **仅软删除文章行**；不删除 OSS；不删除目标品牌图片、图片分组、优化分析或优化问题。
+- 重复删除已不可见文章 → `40400`。
 
 ### 8.2 处理流程
 
-1. 校验项目与租户。
-2. 按 `project_id + article_id + is_deleted=false` 读取文章；不存在或越权返回 `40400`。
-3. 若 `delete_article_todo` 未决，返回 `50345`，数据库不变。
-4. 按最终策略执行逻辑删除或物理删除，并写入当前操作者审计信息。
-5. 提交成功后返回删除结果。
+对齐知识库删除接口的「校验 → 审计戳 → 软删 → commit」节奏，**省略 OSS 步骤**：
+
+1. `ensure_project_tenant_access(db, project_id)`。
+2. `articles.get_by_id(db, article_id, project_id=project_id)`；`None` → `40400`。
+3. `stamp_updated_by(article)`。
+4. `articles.soft_delete_article(db, article)`。
+5. `db.commit()`。
+6. 返回：
 
 ```json
 {
@@ -317,127 +249,90 @@ Schema 使用 `extra=forbid`。请求不接受 `publication_source`、`adapted_p
 
 ### 8.3 与生成过程的竞态
 
-删除 `pending` 或 `generating` 文章时，不新增用户侧取消 API，但最终删除策略和生成 worker 必须共同保证：
+删除 `pending` / `generating` 时不新增取消 API。生成 worker（后续主题）必须：
 
-- worker 认领与最终写入都重新校验文章仍未删除；
-- 删除成功后 worker 不得把文章重新暴露到列表；
-- worker 因删除停止时不写伪造的 `completed` 或对用户可见的失败记录；
-- 删除接口不等待长时间 LLM 调用结束。
+- 认领与最终写入前重新校验文章未软删；
+- 删除后不得把文章重新暴露或写为用户可见的 `completed`；
+- 删除接口不等待 LLM 结束。
 
-逻辑删除或物理删除的选择不改变上述对外契约。实现前必须完成 `delete_article_todo` 决策及并发测试。
+本主题删除实现本身只保证软删提交后查询不可见。
 
-## 9. Schema 与依赖边界
+## 9. Schema 与落点
 
-建议在既有 `schemas/articles.py` 复用 `ArticleStatus` 并新增：
+建议扩展既有 `schemas/articles.py`，复用 `ArticleStatus`，新增：
 
 | Schema | 用途 |
 | --- | --- |
 | `ArticleConfigCandidatesRequest` | API #5 请求 |
-| `PublicationPlatform` | 候选适配平台 |
-| `PublicationArticleType` | 信源下文章类型 |
-| `PublicationSourceCandidate` | 发布信源及嵌套映射 |
-| `ArticleConfigCandidatesResult` | API #5 响应 |
-| `ArticleCreateConfig` | API #6 单篇配置 |
-| `ArticleCreateRequest` | API #6 批量请求 |
-| `ArticleCreatedItem` / `ArticleCreateResult` | API #6 响应 |
+| `PublicationPlatform` / `PublicationArticleType` / `PublicationSourceCandidate` | 候选出站嵌套（骨架可先定义） |
+| `ArticleConfigCandidatesResult` | API #5 出站模型 |
+| `ArticleCreateConfig` / `ArticleCreateRequest` | API #6 请求 |
+| `ArticleCreatedItem` / `ArticleCreateResult` | API #6 出站模型 |
 | `ArticleDeleted` | API #8 响应 |
 
-外部与策略依赖必须通过可替换协议注入，测试使用 Fake，不连接真实服务：
+路由建议：
 
-| 依赖 | 职责 |
-| --- | --- |
-| `PublicationConfigProvider` | 获取并校验候选，输出本 SPEC 的稳定结构 |
-| `ArticleGenerationDispatcher` | 写库后逐篇受理真实生成 |
-| `ArticleDocxBuilder` | 将已保存内容转换为 DOCX |
-| `ArticleImageLoader` | 仅按已校验项目图片标识读取字节 |
-| `ArticleDeletionPolicy` | 封装最终逻辑/物理删除策略与并发约束 |
+- 候选与生成骨架：可置于 `api/articles.py` 或新建 `api/article_generation.py`，在 `api/__init__.py` 注册；
+- 删除：与既有文章路由同模块，保持 `/articles/{article_id}` 资源一致性。
 
-不得把 TODO 依赖实现为返回固定值的生产 Fake；依赖未配置必须映射到对应 `5034x` 错误。
+Service：
+
+- 骨架函数可立即返回受控业务错误（或调用未配置的 provider 协议）；
+- `delete_article`：短事务软删，无 OSS / LLM。
 
 ## 10. 错误码
 
 | code | HTTP | 场景 |
 | --- | --- | --- |
-| `40400` | 200 | 项目、批次、问题、图片或文章不存在；跨租户/跨项目/归属不匹配 |
-| `40945` | 409 | 文章当前状态不可导出（非 `completed`） |
-| `40946` | 409 | 选题分析批次已不是当前成功批次，需要重新选择 |
-| `40947` | 409 | 发布信源或文章类型已失效，需要重新获取候选 |
+| `40400` | 200 | 项目或文章不存在；跨租户/跨项目 |
 | `422` | 200 | 请求结构、数量、重复 ID、空稳定标识等参数校验失败 |
-| `50222` | 502 | DOCX 所需 OSS 图片读取失败 |
-| `50022` | 500 | DOCX 构建失败 |
-| `50342` | 503 | 发布配置候选能力未配置、调用失败或响应无效 |
-| `50343` | 503 | 文章生成分发器未配置或写库前不可用 |
-| `50344` | 503 | DOCX 构建或正文图片解析能力未接入 |
-| `50345` | 503 | 文章删除策略尚未配置 |
+| `50342` | 503 | 发布配置候选能力未接入 / 调用失败 / 响应无效 |
+| `50343` | 503 | 文章生成创建能力未接入，或（接入后）写库前分发器不可用 |
 
-写库后单篇生成分发失败不返回 `50343` 覆盖已创建结果，而是把对应文章收尾为 `failed`。所有错误消息必须为受控中文信息，不包含上游响应、正文全文、Prompt、OSS 凭证或堆栈。
+本期不使用：`40945`（导出状态）、`50344` / `50222` / `50022`（DOCX）、`50345`（删除策略未决——已决议软删）。
+
+骨架阶段 #5/#6 在隔离与 Schema 通过后固定返回上表 `50342` / `50343`。真实逻辑接入后可叠加 `40946`（批次非当前成功）、`40947`（信源/类型失效）等，届时修订本表。
 
 ## 11. 安全与隔离
 
-- 候选、选题、文章和图片全部限定当前项目；鉴权启用时限定当前租户。
-- 候选接口不得向上游发送非业务必需的用户身份、凭证、文章正文或知识库全文。
-- 文章创建只接受稳定 ID，所有展示快照由服务端产生。
-- `optimization_snapshot` 不包含 `reason_prompt`。
-- 正文图片导出只允许读取已校验的项目图片，不追踪任意 URL、不访问内网地址。
-- 下载文件名需移除路径分隔符、控制字符和响应头注入字符。
-- 删除不联动删除共享品牌图片或其他文章引用资源。
-- 生产路径不得使用 Fake provider、Fake dispatcher、模拟文章或测试 OSS URL。
+- 候选、选题、文章全部限定当前项目；鉴权启用时经 `ensure_project_tenant_access` 限定租户。
+- 创建骨架与未来真实逻辑均不得在请求中接受展示快照伪造。
+- `optimization_snapshot`（接入后）不含 `reason_prompt`。
+- 删除不联动共享品牌图片或其他文章资源，不调用 OSS。
+- 生产路径不得用 Fake provider 返回伪造成功候选或伪文章。
 
 ## 12. 测试与验收
 
-### 12.1 候选接口
+### 12.1 候选骨架（#5）
 
-- 当前成功批次和 1–5 个问题校验。
-- 返回信源、分类、适配平台及嵌套文章类型；稳定 ID 与编码去重。
-- 不返回默认或推荐选中项。
-- 真实空候选成功；依赖未接入/失败/无效响应返回 `50342`。
-- 外部候选调用发生在数据库事务外。
-- 跨项目、跨租户或无效问题不泄露资源。
+- 非法 Schema（0/6 个 issue、重复 ID、多余字段）→ `422`。
+- 跨租户/跨项目 → `40400`。
+- 合法请求 → `50342`，数据库无副作用。
 
-### 12.2 文章创建
+### 12.2 生成骨架（#6）
 
-- 1/5 问题和 1/5 文章边界成功；0/6、重复 ID 和多余字段返回 `422`。
-- 非当前分析批次返回 `40946`；失效信源/类型返回 `40947`。
-- 图片必须属于当前项目目标品牌；竞品、跨项目、已删除图片返回 `40400`。
-- 所有文章保存相同完整选题快照和独立配置快照；不信任前端展示对象。
-- 1–5 篇在同一写事务创建；任一写入失败不留下部分文章。
-- 分发器写库前不可用时返回 `50343` 且零文章。
-- 写库后逐篇分发；单篇失败只把该文章置为 `failed`。
-- 相同请求重复提交创建新的文章 ID。
-- 测试不调用真实候选、broker、LLM、知识库或 OSS。
+- 路径为 `/generate-articles`（不是 `POST /articles`）。
+- 非法 Schema → `422`；跨租户/项目 → `40400`。
+- 合法请求 → `50343`，文章表零新增。
 
-### 12.3 DOCX 下载
+### 12.3 删除（#8）
 
-- `completed` 返回正确媒体类型、附件文件名及可解析非空 DOCX。
-- `pending` / `generating` / `failed` 返回 `40945`。
-- 使用数据库已保存标题和正文，不包含未保存编辑内容。
-- 正文图片完整写入；任一图片读取失败整次返回 `50222`，不返回缺图文件。
-- 不自动追加仅存在于创建配置快照但未进入正文的图片。
-- 任意外部 URL 不触发服务端网络访问。
-- DOCX 能力未接入返回 `50344`；构建异常返回 `50022`。
+- 四种文章状态均可软删成功；响应 `deleted=true`。
+- 删除后列表与详情不可见；重复删除 → `40400`。
+- 不调用 OSS 客户端（测试可断言无 delete 调用）。
+- 跨项目/跨租户 → `40400`。
+- 不影响共享图片行与分析/问题历史。
 
-### 12.4 删除
+### 12.4 废弃与回归
 
-- 四种文章状态均允许进入删除策略。
-- 删除后列表与详情不可见，重复删除返回 `40400`。
-- 删除不影响共享图片、分析批次和问题历史。
-- 删除策略未配置返回 `50345` 且数据库不变。
-- 删除与生成并发时，删除后的文章不会重新出现或被写为 `completed`。
-- 跨项目、跨租户文章返回 `40400`。
-
-### 12.5 契约与回归
-
-- 4 个路由在 `/api/geo-generate` 下注册并受统一鉴权保护。
-- JSON 接口遵循统一响应；下载成功为二进制，下载失败为统一 JSON。
-- 既有四个查询/编辑接口行为保持不变。
-- 生成域专项测试和 API 鉴权/挂载契约通过。
+- OpenAPI / 路由注册中**不出现** download。
+- 既有四个查询/编辑接口行为不变。
+- 生成域专项测试与 API 鉴权/挂载契约通过。
 
 ## 13. 设计决策摘要
 
-1. 候选采用一个聚合接口并嵌套“信源 → 适配平台 + 文章类型”，避免两个请求产生版本漂移。
-2. 创建请求只传稳定标识，所有快照由服务端构造并在提交前复验。
-3. 不新增用户侧创作任务；生成分发结果直接落到各文章真实状态。
-4. DOCX 按需生成，不创建导出任务或持久化导出文件。
-5. 删除对外统一为不可恢复；底层逻辑/物理策略保留 TODO，但未决时禁止删除。
-6. 不为减少接口数量把候选、创建、导出或删除合并进既有查询/编辑接口。
-
+1. 候选与生成先交骨架，用 `50342` / `50343` 阻塞伪造成功，便于后续填充真实逻辑而不改路由。
+2. 创建路径改为 `/generate-articles`，与 `GET/PUT/DELETE /articles...` 读写资源分离。
+3. DOCX 下载本期废弃，降低未决导出依赖。
+4. 删除已决议为软删且无 OSS，关闭 `delete_article_todo` / `50345` 争议。
+5. 不为骨架伪造部分成功或空候选成功。

@@ -1,0 +1,142 @@
+"""优化分析 P4：Dramatiq actor + 周 Cron 注册。"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from sqlalchemy import select
+
+from app.geo_generate.models import OptimizationAnalysis
+from app.geo_generate.repositories import optimization_analyses, optimization_issues
+from app.scheduler import jobs as scheduler_jobs
+from app.worker.actors import optimization_analysis as opt_actor
+from tests.geo_generate.optimization_analysis_factories import (
+    DEFAULT_PERIOD_END,
+    create_organic_mention_cohort,
+    seed_project_graph,
+)
+
+TENANT_ID = 9
+PERIOD_END = DEFAULT_PERIOD_END
+
+
+def _seed_active_with_runs(db, *, project_name: str, mention_plan=None):
+    graph = seed_project_graph(db, project_name=project_name)
+    graph["project"].tenant_id = TENANT_ID
+    db.flush()
+    prefix = f"P{graph['project_id']}"
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan=mention_plan or {"deepseek": (1, 0)},
+        base_completed_at=PERIOD_END - timedelta(days=2),
+        run_no_prefix=prefix,
+    )
+    return graph
+
+
+def test_analyze_actor_empty_batch_succeeds(db, session_factory):
+    """同步调用 analyze actor：零待优化 → succeeded 空批次。"""
+    opt_actor.configure_session_factory(session_factory)
+    graph = seed_project_graph(db, platform_codes=("deepseek",))
+    graph["project"].tenant_id = TENANT_ID
+    db.flush()
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (6, 4)},
+    )
+    analysis = optimization_analyses.create_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+        period_start=PERIOD_END - timedelta(days=7),
+        period_end=PERIOD_END,
+        monitor_run_ids=[],
+        status="pending",
+        tenant_id=TENANT_ID,
+    )
+    db.commit()
+
+    opt_actor.analyze_optimization_analysis(analysis.id)
+
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis.id)
+    assert row is not None
+    assert row.status == "succeeded"
+    assert row.reason_model is None
+    issues = optimization_issues.list_by_analysis(
+        db, project_id=graph["project_id"], analysis_id=analysis.id
+    )
+    assert issues == []
+
+
+def test_batch_actor_enqueues_pending_for_eligible_project(db, session_factory, monkeypatch):
+    """batch actor 对符合条件项目建 pending 并投递 analyze。"""
+    opt_actor.configure_session_factory(session_factory)
+    graph = _seed_active_with_runs(db, project_name="batch-actor-ok")
+    db.commit()
+
+    sent: list[int] = []
+    monkeypatch.setattr(
+        opt_actor.analyze_optimization_analysis,
+        "send",
+        lambda analysis_id: sent.append(analysis_id),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.optimization_analysis.now_store",
+        lambda: PERIOD_END,
+    )
+
+    result = opt_actor.run_optimization_analysis_batch()
+
+    assert result["enqueued"] == 1
+    assert len(sent) == 1
+    rows = list(
+        db.execute(
+            select(OptimizationAnalysis).where(
+                OptimizationAnalysis.project_id == graph["project_id"],
+                OptimizationAnalysis.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(rows) == 1
+    assert rows[0].status == "pending"
+    assert rows[0].id == sent[0]
+
+
+def test_register_optimization_analysis_job_monday_06_shanghai():
+    scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
+    scheduler.start()
+    try:
+        scheduler_jobs.register_optimization_analysis_job(scheduler)
+        job = scheduler.get_job("optimization_analysis:weekly")
+        assert job is not None
+        nxt = job.next_run_time
+        assert nxt.hour == 6 and nxt.minute == 0
+        assert nxt.weekday() == 0  # Monday
+        assert str(nxt.tzinfo) in {"Asia/Shanghai", "CST"}
+    finally:
+        scheduler.shutdown()
+
+
+def test_optimization_analysis_fire_callback_only_sends_batch(monkeypatch):
+    sent: list[tuple] = []
+    monkeypatch.setattr(
+        scheduler_jobs.run_optimization_analysis_batch,
+        "send",
+        lambda *args, **kwargs: sent.append((args, kwargs)),
+    )
+    scheduler_jobs.optimization_analysis_fire_callback()
+    assert len(sent) == 1
+    assert sent[0][0] == ()
+    assert sent[0][1] == {}

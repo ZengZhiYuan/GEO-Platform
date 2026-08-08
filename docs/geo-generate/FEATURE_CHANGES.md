@@ -1,5 +1,68 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-08 优化分析执行健壮性修正
+
+### 变更摘要
+
+修复周批次编排三处隐患：
+
+- **投递失败不再残留孤儿 pending**：`enqueue_weekly_batch` 建 `pending` 已提交后再投递，投递失败时 `rollback` 无法撤销已提交行，导致该批次永久停留 `pending` 并被周幂等屏蔽。现将投递从建行事务拆出，失败时 **条件置 `failed`**（compare-and-set 仅 `pending→failed`，避免与「消息已入队被 actor 认领」竞态），使下次批次不被幂等屏蔽、可正常重跑。
+- **broker 允许集去除死值 `rabbitmq`**：生产强制 `DRAMATIQ_BROKER=redis`（`config.py` fail-fast）、`broker.py` 仅实现 stub/redis，`rabbitmq` 永不可达且误导，已移除。
+- **anchor 兜底确定化**：cohort 内缺失 anchor 时由未排序的 `runs[-1]` 改为按 `(completed_at, id)` 取窗口内最新 Run。
+
+### 影响范围
+
+- 代码：`geo_generate/services/optimization_analysis.py`（投递收尾、broker 允许集、anchor 兜底）；`geo_generate/repositories/optimization_analyses.py`（新增 `fail_pending_analysis` 条件置终态）
+- 测试：`test_optimization_analysis_batch.py`（改 dispatch 失败断言为置 `failed`，新增重投回归）
+- 文档：本文件
+- 前端 / 迁移：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_optimization_analysis_batch.py
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate backend/tests/worker
+```
+
+- 专项 57 passed；`geo_generate` + `worker` 417 passed, 10 skipped；ruff + `git diff --check` 通过
+
+## 2026-08-08 生成文章工作台优化分析执行
+
+### 变更摘要
+
+落地周期性优化分析执行：每周一 06:00（Asia/Shanghai）Cron + 两级 Dramatiq（`optimization_analysis` 队列）+ 7 天窗口范围选择 + 确定性 platform_results/优先级 + 人工异步重跑 API。情绪规则变更为「仅全部正面不优化」。优化理由 LLM 仍为 TODO（有待优化问题时批次 failed）。
+
+### 影响范围
+
+- 代码：`geo_generate/services/optimization_analysis.py`、`optimization_reason.py`；`api/optimization_analysis.py`；worker actors；scheduler jobs；compose worker
+- 测试：`test_optimization_analysis_*.py`
+- 文档：需求说明书 §9/§21/BR-003/§22；数据库设计 §8.3/§18；本文件；主题 `生成文章工作台/2026-08-08-生成文章工作台优化分析执行/`
+- 前端 / 迁移：无
+
+### 验证方式
+
+```bash
+# 规则纯函数
+backend/.venv/bin/python -m pytest -v backend/tests/geo_generate/test_optimization_analysis_rules.py
+
+# 判定 + 编排 + 批量
+backend/.venv/bin/python -m pytest -v \
+  backend/tests/geo_generate/test_optimization_analysis_evaluate.py \
+  backend/tests/geo_generate/test_optimization_analysis_pipeline.py \
+  backend/tests/geo_generate/test_optimization_analysis_batch.py
+
+# API + 既有工作台回归
+backend/.venv/bin/python -m pytest -v \
+  backend/tests/geo_generate/test_optimization_analysis_api.py \
+  backend/tests/geo_generate/test_article_api.py
+
+# 生成域回归
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+```
+
+- 局部目录检查；`git diff --check`
+
 ## 2026-08-08 文章详情编辑回显瘦身
 
 ### 变更摘要
@@ -24,21 +87,21 @@ backend/.venv/bin/python \
 
 - 局部目录检查：主题文档与 OpenAPI 已同步；`git diff --check`
 
-## 2026-08-08 生成文章工作台创作闭环 API 规格
+## 2026-08-08 生成文章工作台创作闭环 API 规格（修订）
 
 ### 变更摘要
 
-完成生成文章工作台剩余 4 个 HTTP API 的规格设计：发布配置候选、批量创建文章、单篇 DOCX 下载和文章删除。候选采用“信源 → 适配平台 + 文章类型”嵌套结构；创建请求只提交稳定标识，服务端复验并构造快照；生成分发在写库后逐篇执行；导出只读取当前已保存内容；删除对外允许全部文章状态。候选事实源、生成分发器、DOCX 图片读取/转换和逻辑或物理删除策略保留为具名 TODO，未接入时必须在副作用前显式失败。
+修订创作闭环 API 规格：`POST .../article-config-candidates` 与 `POST .../generate-articles`（原草案创建路径 `/articles` 改名）本期只交付 API 骨架，业务未接入时分别返回 `50342` / `50343`；`DELETE .../articles/{article_id}` 实装数据库软删除（不删 OSS，文章不进 OSS）；原 DOCX 下载接口明确废弃。`delete_article_todo` 决议为软删。
 
 ### 影响范围
 
-- 文档：新增主题 `生成文章工作台/2026-08-08-生成文章工作台创作闭环API/SPEC.md`
-- 代码 / 测试 / 迁移 / 前端：无（本次仅规格，不实施 API，不创建 `PLAN.md`）
+- 文档：`生成文章工作台/2026-08-08-生成文章工作台创作闭环API/SPEC.md`；本文件
+- 代码 / 测试 / 迁移 / 前端：无（规格修订；`PLAN.md` 待 SPEC 确认后创建）
 - 既有接口：不修改已实现的待优化问题、文章列表、文章详情和文章内容保存接口
 
 ### 验证方式
 
-- 局部目录检查：主题目录命名符合规则；`SPEC.md` 存在；`PLAN.md` 按“规格确认后再创建”的流程暂不生成
+- 局部目录检查：主题目录命名符合规则；`SPEC.md` 已按修订更新；`PLAN.md` 待确认后创建
 - 检查关联文档引用、标题结构、显式 TODO、敏感信息和最终 diff
 - `git diff --check`
 

@@ -12,6 +12,9 @@ from app.geo_generate.api.kb_tasks import router as kb_tasks_router
 from app.geo_generate.api.knowledge import router as knowledge_router
 from app.geo_generate.api.links import router as links_router
 from app.geo_generate.api.materials import router as materials_router
+from app.geo_generate.api.optimization_analysis import (
+    router as optimization_analysis_router,
+)
 from app.geo_generate.api.optimization_issues import router as optimization_issues_router
 from app.geo_generate.api.profile import router as profile_router
 
@@ -25,6 +28,7 @@ _SUB_ROUTERS = (
     competitors_router,
     profile_router,
     optimization_issues_router,
+    optimization_analysis_router,
     articles_router,
 )
 
