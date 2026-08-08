@@ -184,33 +184,6 @@ def _bump_auto_retry(run: MonitorRun) -> None:
     run.result_json = result_json
 
 
-def _maybe_enqueue_analytics_cache_warm(
-    *,
-    project_id: int,
-    trigger_run_id: int,
-    analysis_status: str,
-) -> None:
-    """分析成功后投递 7/30 天预热；投递失败只记 warning，不影响 Run。"""
-    if analysis_status not in {"completed", "partial_success"}:
-        return
-    try:
-        from app.core.config import get_settings
-
-        if not get_settings().ANALYTICS_CACHE_ENABLED:
-            return
-        # 懒导入避免 analysis ↔ analytics_cache Actor 循环依赖
-        from app.worker.actors.analytics_cache import warm_project_analytics
-
-        warm_project_analytics.send(project_id, trigger_run_id)
-    except Exception:  # noqa: BLE001
-        logger.warning(
-            "analytics cache warm enqueue failed project_id=%s trigger_run_id=%s",
-            project_id,
-            trigger_run_id,
-            exc_info=True,
-        )
-
-
 def _mark_fact_integrity_failed_after_publish_error(db: Session, run_id: int) -> None:
     """publish 失败时只标 integrity failed，不改写采集/分析阶段状态。"""
     try:
@@ -241,7 +214,6 @@ def analyze_run(run_id: int) -> None:
     db = _open_session()
     analysis_status = ""
     is_fact_schema_run = False
-    project_id: int | None = None
     try:
         run = db.execute(
             select(MonitorRun).where(
@@ -253,7 +225,6 @@ def analyze_run(run_id: int) -> None:
             return
 
         is_fact_schema_run = run.fact_schema_version is not None
-        project_id = run.project_id
 
         try:
             begin_run_analysis(db, run_id)
@@ -294,11 +265,5 @@ def analyze_run(run_id: int) -> None:
                     exc_info=True,
                 )
                 _mark_fact_integrity_failed_after_publish_error(db, run_id)
-        if project_id is not None:
-            _maybe_enqueue_analytics_cache_warm(
-                project_id=project_id,
-                trigger_run_id=run_id,
-                analysis_status=analysis_status,
-            )
     finally:
         db.close()

@@ -108,11 +108,6 @@ pipeline {
             defaultValue: false,
             description: '是否运行后端监测域回归测试；临时默认关闭。'
         )
-        booleanParam(
-            name: 'RESTART_WORKER_ANALYTICS_CACHE',
-            defaultValue: true,
-            description: '部署时是否重启 analytics cache Worker（worker-analytics-cache）；默认重启。'
-        )
     }
 
     stages {
@@ -248,11 +243,9 @@ docker build \
                         'worker-collection',
                         'worker-analysis',
                         'worker-report',
+                        'worker-analytics-cache',
                         'scheduler',
                     ]
-                    if (params.RESTART_WORKER_ANALYTICS_CACHE) {
-                        restartServices << 'worker-analytics-cache'
-                    }
                     env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')
                     echo "本次将重启后台服务：${env.RESTART_BACKGROUND_SERVICES}"
                 }
@@ -274,7 +267,6 @@ from sqlalchemy import create_engine, text
 
 engine = create_engine(os.environ["DATABASE_URL"])
 checks = [
-    ("采集 Observation", "SELECT COUNT(*) FROM geo_observation WHERE status = 'running'"),
     ("采集 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE collection_status = 'running' and is_deleted = false"),
     ("分析 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE analysis_status = 'running' and is_deleted = false"),
     ("报告 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE report_status = 'running' and is_deleted = false"),
