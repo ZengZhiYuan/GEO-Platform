@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 
+from app.core.exceptions import BusinessException
 from app.geo_generate.repositories import optimization_analyses, optimization_issues
 from app.geo_generate.services import articles as article_service
 from app.geo_generate.services.optimization_analysis import run_analysis_pipeline
 from app.geo_generate.services.optimization_reason import (
+    LlmOptimizationReasonGenerator,
     UnconfiguredOptimizationReasonGenerator,
 )
+from app.geo_generate.services.optimization_reason_evidence import (
+    ReasonObservationEvidence,
+    load_optimization_reason_evidence,
+)
+from app.geo_monitoring.models import BrandAlias
 from tests.geo_generate.optimization_analysis_factories import (
     DEFAULT_PERIOD_END,
     create_organic_mention_cohort,
@@ -313,6 +321,670 @@ def test_pipeline_monitoring_and_reason_outside_write_transactions(
 
     monkeypatch.setattr(opt_mod, "aggregate_brand_metrics", guarded_brand)
     monkeypatch.setattr(opt_mod, "aggregate_metrics", guarded_metrics)
+
+    fake = FakeReasonGenerator()
+    real_generate = fake.generate
+
+    def guarded_generate(issue_context):
+        if write_active["on"]:
+            violations.append("reason_generator.generate in write")
+        return real_generate(issue_context)
+
+    fake.generate = guarded_generate  # type: ignore[method-assign]
+
+    run_analysis_pipeline(session_factory, analysis.id, reason_generator=fake)
+
+    assert violations == []
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis.id)
+    assert row is not None
+    assert row.status == "succeeded"
+
+
+def test_pipeline_empty_issues_does_not_build_default_reason_generator(
+    db, session_factory, monkeypatch
+):
+    graph = seed_project_graph(db, platform_codes=("deepseek",))
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (6, 4)},
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    import app.geo_generate.services.optimization_analysis as opt_mod
+
+    def boom():
+        raise AssertionError("default reason generator must not be built")
+
+    monkeypatch.setattr(opt_mod, "build_default_optimization_reason_generator", boom)
+
+    run_analysis_pipeline(session_factory, analysis.id)
+
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis.id)
+    assert row is not None
+    assert row.status == "succeeded"
+    assert row.reason_model is None
+    issues = optimization_issues.list_by_analysis(
+        db, project_id=graph["project_id"], analysis_id=analysis.id
+    )
+    assert issues == []
+
+
+def test_pipeline_nonempty_issues_builds_default_generator_after_evaluation(
+    db, session_factory, monkeypatch
+):
+    graph = seed_project_graph(db, platform_codes=("deepseek",))
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    import app.geo_generate.services.optimization_analysis as opt_mod
+
+    factory_calls: list[str] = []
+
+    def factory():
+        factory_calls.append("built")
+        return FakeReasonGenerator()
+
+    monkeypatch.setattr(opt_mod, "build_default_optimization_reason_generator", factory)
+
+    run_analysis_pipeline(session_factory, analysis.id)
+
+    assert factory_calls == ["built"]
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis.id)
+    assert row is not None
+    assert row.status == "succeeded"
+    assert row.reason_model == "fake-reason-model"
+
+
+def test_pipeline_batch_loads_evidence_once_with_full_context(
+    db, session_factory, monkeypatch
+):
+    graph = seed_project_graph(
+        db,
+        platform_codes=("deepseek", "qwen"),
+        platform_names=("DeepSeek", "通义千问"),
+        prompts=(
+            {
+                "prompt_code": "p1",
+                "prompt_text": "文旅景区怎么选？",
+                "contains_brand": False,
+                "prompt_type": "decision",
+            },
+            {
+                "prompt_code": "p2",
+                "prompt_text": "亲子游去哪玩？",
+                "contains_brand": False,
+                "prompt_type": "recommendation",
+            },
+        ),
+    )
+    graph["project"].industry = "文旅演艺"
+    for prompt, scene in zip(graph["prompts"], ("家庭出游", "周末休闲"), strict=True):
+        prompt.scene_tag = scene
+    db.add(
+        BrandAlias(
+            brand_id=graph["target_brand_id"],
+            alias_name="宋城演艺",
+            enabled=True,
+        )
+    )
+    db.flush()
+    run_ids_a = create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5), "qwen": (5, 5)},
+        run_no_prefix="A",
+    )
+    run_ids_b = create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][1],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5), "qwen": (5, 5)},
+        run_no_prefix="B",
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    import app.geo_generate.services.optimization_analysis as opt_mod
+
+    load_calls: list[dict] = []
+    real_load = opt_mod.load_optimization_reason_evidence
+
+    def spy_load(db_session, **kwargs):
+        load_calls.append(kwargs)
+        return real_load(db_session, **kwargs)
+
+    monkeypatch.setattr(opt_mod, "load_optimization_reason_evidence", spy_load)
+
+    captured: list[dict] = []
+
+    class CapturingFake:
+        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+            captured.append(issue_context)
+            return (
+                f"reason-for-{issue_context['prompt_id']}",
+                {"system": "sys", "user": issue_context["prompt_text"]},
+                "fake-reason-model",
+            )
+
+    run_analysis_pipeline(
+        session_factory,
+        analysis.id,
+        reason_generator=CapturingFake(),
+    )
+
+    assert len(load_calls) == 1
+    evaluated_prompt_ids = set(graph["prompt_ids"])
+    assert set(load_calls[0]["prompt_ids"]) == evaluated_prompt_ids
+    assert set(load_calls[0]["monitor_run_ids"]) == set(run_ids_a) | set(run_ids_b)
+    assert load_calls[0]["project_id"] == graph["project_id"]
+    assert load_calls[0]["target_brand_id"] == graph["target_brand_id"]
+
+    assert len(captured) == 2
+    for ctx in captured:
+        assert ctx["target_brand_name"] == "杭州宋城"
+        assert "宋城演艺" in tuple(ctx["target_brand_aliases"])
+        assert ctx["project_industry"] == "文旅演艺"
+        assert ctx["core_keyword"] is None or isinstance(ctx["core_keyword"], str)
+        assert ctx["scene_tag"] in {"家庭出游", "周末休闲"}
+        assert ctx["prompt_id"] in evaluated_prompt_ids
+        assert ctx["prompt_text"]
+        assert ctx["prompt_type"]
+        assert ctx["prompt_type_label"]
+        assert ctx["platform_results"]
+        assert ctx["platform_severities"]
+        assert ctx["period_start"] is not None
+        assert ctx["period_end"] is not None
+        observations = ctx["observations"]
+        assert observations
+        assert all(isinstance(o, ReasonObservationEvidence) for o in observations)
+        assert all(
+            o.observation_id > 0 and o.platform_code in {"deepseek", "qwen"}
+            for o in observations
+        )
+        expected_obs = load_optimization_reason_evidence(
+            db,
+            project_id=graph["project_id"],
+            target_brand_id=graph["target_brand_id"],
+            monitor_run_ids=load_calls[0]["monitor_run_ids"],
+            prompt_ids=[ctx["prompt_id"]],
+        ).observations_by_prompt[ctx["prompt_id"]]
+        assert {o.observation_id for o in observations} == {
+            o.observation_id for o in expected_obs
+        }
+
+
+def _succeeded_reason_json(
+    *,
+    observation_ids: list[int],
+    platform_codes: list[str],
+    optimization_reason: str = "各待优化平台的回答主要推荐其他品牌。",
+) -> str:
+    return json.dumps(
+        {
+            "analysis_status": "succeeded",
+            "candidate_causes": [
+                {
+                    "cause_type": "competitor_focus",
+                    "cause": "回答主要介绍和推荐其他品牌",
+                    "platform_codes": platform_codes,
+                    "evidence_observation_ids": observation_ids,
+                }
+            ],
+            "selected_cause_index": 0,
+            "selection_type": "common",
+            "optimization_reason": optimization_reason,
+        },
+        ensure_ascii=False,
+    )
+
+
+class _FakeGenerateLlm:
+    def __init__(self, outputs: list, *, model: str = "pipeline-reason-model") -> None:
+        self.model = model
+        self.calls: list[dict] = []
+        self._outputs = list(outputs)
+
+    def generate_text(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> str:
+        self.calls.append(
+            {
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+        )
+        if not self._outputs:
+            raise AssertionError("unexpected extra LLM call")
+        return str(self._outputs.pop(0))
+
+
+def test_pipeline_real_reason_success_persists_final_prompt_and_model(
+    db, session_factory
+):
+    from sqlalchemy import select
+
+    from app.geo_monitoring.models import MonitorRun
+
+    graph = seed_project_graph(
+        db,
+        platform_codes=("deepseek",),
+        platform_names=("DeepSeek",),
+    )
+    graph["project"].industry = "文旅演艺"
+    graph["prompts"][0].scene_tag = "家庭出游"
+    db.flush()
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    run_ids = list(
+        db.execute(
+            select(MonitorRun.id).where(MonitorRun.project_id == graph["project_id"])
+        ).scalars()
+    )
+    bundle = load_optimization_reason_evidence(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+        monitor_run_ids=run_ids,
+        prompt_ids=[graph["prompt_ids"][0]],
+    )
+    observations = bundle.observations_by_prompt[graph["prompt_ids"][0]]
+    obs_ids = [o.observation_id for o in observations]
+    assert obs_ids
+
+    invalid_first = "not-a-json{{{"
+    expected_reason = "各待优化平台的回答主要推荐其他品牌。"
+    fake_llm = _FakeGenerateLlm(
+        [
+            invalid_first,
+            _succeeded_reason_json(
+                observation_ids=obs_ids,
+                platform_codes=["deepseek"],
+                optimization_reason=expected_reason,
+            ),
+        ]
+    )
+    generator = LlmOptimizationReasonGenerator(
+        fake_llm,
+        sleep=lambda _s: None,
+        retry_delay_seconds=0,
+    )
+
+    run_analysis_pipeline(
+        session_factory,
+        analysis.id,
+        reason_generator=generator,
+    )
+
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis.id)
+    assert row is not None
+    assert row.status == "succeeded"
+    assert row.reason_model == "pipeline-reason-model"
+    issues = optimization_issues.list_by_analysis(
+        db, project_id=graph["project_id"], analysis_id=analysis.id
+    )
+    assert len(issues) == 1
+    assert issues[0].optimization_reason == expected_reason
+    assert issues[0].reason_prompt["system"]
+    assert invalid_first in issues[0].reason_prompt["user"]
+    assert "【上一次无效输出】" in issues[0].reason_prompt["user"]
+    assert len(fake_llm.calls) == 2
+
+
+def test_pipeline_reason_generation_order_follows_prompt_id_asc(
+    db, session_factory, monkeypatch
+):
+    """理由串行按 prompt_id ASC；评价顺序仍可按 sort_order ASC, id ASC。"""
+    graph = seed_project_graph(
+        db,
+        platform_codes=("deepseek",),
+        prompts=(
+            {
+                "prompt_code": "p1",
+                "prompt_text": "文旅景区怎么选？",
+                "contains_brand": False,
+                "prompt_type": "decision",
+            },
+            {
+                "prompt_code": "p2",
+                "prompt_text": "亲子游去哪玩？",
+                "contains_brand": False,
+                "prompt_type": "recommendation",
+            },
+        ),
+    )
+    # 倒置 sort_order，使评价顺序与 prompt_id ASC 分叉
+    low_id, high_id = graph["prompt_ids"][0], graph["prompt_ids"][1]
+    assert low_id < high_id
+    graph["prompts"][0].sort_order = 10
+    graph["prompts"][1].sort_order = 1
+    db.flush()
+
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=low_id,
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+        run_no_prefix="A",
+    )
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=high_id,
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+        run_no_prefix="B",
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    import app.geo_generate.services.optimization_analysis as opt_mod
+
+    evaluated_order: list[int] = []
+    real_evaluate = opt_mod.evaluate_project_platforms
+
+    def spy_evaluate(db_session, **kwargs):
+        issues = real_evaluate(db_session, **kwargs)
+        evaluated_order.extend(int(item.prompt_id) for item in issues)
+        return issues
+
+    monkeypatch.setattr(opt_mod, "evaluate_project_platforms", spy_evaluate)
+
+    generate_order: list[int] = []
+
+    class OrderCapturingFake:
+        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+            generate_order.append(int(issue_context["prompt_id"]))
+            return (
+                f"reason-for-{issue_context['prompt_id']}",
+                {"system": "sys", "user": issue_context["prompt_text"]},
+                "fake-reason-model",
+            )
+
+    run_analysis_pipeline(
+        session_factory,
+        analysis.id,
+        reason_generator=OrderCapturingFake(),
+    )
+
+    assert evaluated_order == [high_id, low_id]
+    assert generate_order == [low_id, high_id]
+
+
+def test_pipeline_second_issue_failure_writes_no_partial_issues(db, session_factory):
+    graph = seed_project_graph(
+        db,
+        platform_codes=("deepseek",),
+        prompts=(
+            {
+                "prompt_code": "p1",
+                "prompt_text": "文旅景区怎么选？",
+                "contains_brand": False,
+                "prompt_type": "decision",
+            },
+            {
+                "prompt_code": "p2",
+                "prompt_text": "亲子游去哪玩？",
+                "contains_brand": False,
+                "prompt_type": "recommendation",
+            },
+        ),
+    )
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+        run_no_prefix="A",
+    )
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][1],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+        run_no_prefix="B",
+    )
+    prior = _create_prior_succeeded(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    class FailSecondGenerator:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+            self.calls += 1
+            if self.calls >= 2:
+                raise BusinessException(message="第二问题理由失败", code=50346)
+            return (
+                f"reason-for-{issue_context['prompt_id']}",
+                {"system": "sys", "user": issue_context["prompt_text"]},
+                "fake-reason-model",
+            )
+
+    run_analysis_pipeline(
+        session_factory,
+        analysis.id,
+        reason_generator=FailSecondGenerator(),
+    )
+
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis.id)
+    assert row is not None
+    assert row.status == "failed"
+    assert "第二问题理由失败" in (row.error_summary or "")
+    issues = optimization_issues.list_by_analysis(
+        db, project_id=graph["project_id"], analysis_id=analysis.id
+    )
+    assert issues == []
+    latest = optimization_analyses.get_latest_succeeded(
+        db, project_id=graph["project_id"], tenant_id=TENANT_ID
+    )
+    assert latest is not None
+    assert latest.id == prior.id
+
+
+def test_pipeline_mixed_reason_models_fails_batch(db, session_factory):
+    graph = seed_project_graph(
+        db,
+        platform_codes=("deepseek",),
+        prompts=(
+            {
+                "prompt_code": "p1",
+                "prompt_text": "文旅景区怎么选？",
+                "contains_brand": False,
+                "prompt_type": "decision",
+            },
+            {
+                "prompt_code": "p2",
+                "prompt_text": "亲子游去哪玩？",
+                "contains_brand": False,
+                "prompt_type": "recommendation",
+            },
+        ),
+    )
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+        run_no_prefix="A",
+    )
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][1],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+        run_no_prefix="B",
+    )
+    prior = _create_prior_succeeded(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    class MixedModelGenerator:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+            self.calls += 1
+            return (
+                f"reason-for-{issue_context['prompt_id']}",
+                {"system": "sys", "user": issue_context["prompt_text"]},
+                f"model-{self.calls}",
+            )
+
+    run_analysis_pipeline(
+        session_factory,
+        analysis.id,
+        reason_generator=MixedModelGenerator(),
+    )
+
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis.id)
+    assert row is not None
+    assert row.status == "failed"
+    assert "模型不一致" in (row.error_summary or "")
+    issues = optimization_issues.list_by_analysis(
+        db, project_id=graph["project_id"], analysis_id=analysis.id
+    )
+    assert issues == []
+    latest = optimization_analyses.get_latest_succeeded(
+        db, project_id=graph["project_id"], tenant_id=TENANT_ID
+    )
+    assert latest is not None
+    assert latest.id == prior.id
+
+
+def test_pipeline_reason_evidence_and_llm_outside_write_transactions(
+    db, session_factory, monkeypatch
+):
+    graph = seed_project_graph(db, platform_codes=("deepseek",))
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    import app.geo_generate.services.optimization_analysis as opt_mod
+
+    write_active = {"on": False}
+    violations: list[str] = []
+
+    def _wrap_write(name, fn):
+        def wrapped(*args, **kwargs):
+            write_active["on"] = True
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                write_active["on"] = False
+
+        monkeypatch.setattr(opt_mod, name, wrapped)
+
+    _wrap_write("claim_analysis", opt_mod.claim_analysis)
+    _wrap_write("fail_analysis", opt_mod.fail_analysis)
+    _wrap_write("publish_succeeded", opt_mod.publish_succeeded)
+
+    real_load = opt_mod.load_optimization_reason_evidence
+
+    def guarded_load(*args, **kwargs):
+        if write_active["on"]:
+            violations.append("load_optimization_reason_evidence in write")
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(opt_mod, "load_optimization_reason_evidence", guarded_load)
 
     fake = FakeReasonGenerator()
     real_generate = fake.generate

@@ -380,6 +380,7 @@ class Settings(BaseSettings):
     GEO_GENERATE_LLM_API_KEY: str = ""
     GEO_GENERATE_LLM_MODEL: str = ""
     GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=120, gt=0)
+    GEO_GENERATE_OPTIMIZATION_REASON_ENABLED: bool = False
     GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS: int = Field(default=300, gt=0)
     GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=300, gt=0)
 

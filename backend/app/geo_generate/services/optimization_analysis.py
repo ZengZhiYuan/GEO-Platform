@@ -24,7 +24,11 @@ from app.geo_generate.repositories import (
 )
 from app.geo_generate.services.optimization_reason import (
     OptimizationReasonGenerator,
-    UnconfiguredOptimizationReasonGenerator,
+    build_default_optimization_reason_generator,
+)
+from app.geo_generate.services.optimization_reason_evidence import (
+    ReasonEvidenceBundle,
+    load_optimization_reason_evidence,
 )
 from app.geo_monitoring.models import (
     AIPlatform,
@@ -48,6 +52,10 @@ from app.geo_monitoring.services.observation_scope import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class OptimizationReasonGenerationError(Exception):
+    """批次级优化理由失败（如模型标识不一致）。"""
 
 _ERROR_SUMMARY_MAX_LEN = 2000
 _NO_ELIGIBLE_RUN_SUMMARY = "窗口内无合格监测 Run"
@@ -684,20 +692,32 @@ def _build_reason_context(
     target_brand_id: int,
     evaluated: EvaluatedIssue,
     monitor_run_ids: Sequence[int],
+    period_start: datetime,
+    period_end: datetime,
+    evidence_bundle: ReasonEvidenceBundle,
 ) -> dict:
+    prompt_id = int(evaluated.prompt_id)
     return {
         "analysis_id": analysis_id,
         "project_id": project_id,
         "target_brand_id": target_brand_id,
-        "prompt_id": evaluated.prompt_id,
+        "prompt_id": prompt_id,
         "prompt_text": evaluated.prompt_text,
         "prompt_type": evaluated.prompt_type,
         "prompt_type_label": evaluated.prompt_type_label,
+        "core_keyword": evaluated.core_keyword,
+        "scene_tag": evidence_bundle.scene_tag_by_prompt.get(prompt_id),
         "contains_brand": evaluated.contains_brand,
         "priority": evaluated.priority,
         "platform_results": list(evaluated.platform_results),
         "platform_severities": dict(evaluated.platform_severities),
         "monitor_run_ids": list(monitor_run_ids),
+        "period_start": period_start,
+        "period_end": period_end,
+        "target_brand_name": evidence_bundle.target_brand_name,
+        "target_brand_aliases": tuple(evidence_bundle.target_brand_aliases),
+        "project_industry": evidence_bundle.project_industry,
+        "observations": evidence_bundle.observations_by_prompt.get(prompt_id, ()),
     }
 
 
@@ -707,8 +727,8 @@ def run_analysis_pipeline(
     *,
     reason_generator: OptimizationReasonGenerator | None = None,
 ) -> None:
-    """认领 → 事务外范围/判定/理由 → 短事务发布或失败收尾。"""
-    generator = reason_generator or UnconfiguredOptimizationReasonGenerator()
+    """认领 → 事务外范围/判定/证据/理由 → 短事务原子发布或失败收尾。"""
+    generator = reason_generator
 
     db = session_factory()
     try:
@@ -787,20 +807,44 @@ def run_analysis_pipeline(
         finally:
             db.close()
 
+        if generator is None:
+            generator = build_default_optimization_reason_generator()
+
+        db = session_factory()
+        try:
+            evidence_bundle = load_optimization_reason_evidence(
+                db,
+                project_id=meta_project_id,
+                target_brand_id=meta_target_brand_id,
+                monitor_run_ids=scope.monitor_run_ids,
+                prompt_ids=[item.prompt_id for item in evaluated_issues],
+            )
+        finally:
+            db.close()
+
         analyzed_at = now_store()
         issue_rows: list[dict] = []
         reason_model: str | None = None
 
-        for evaluated in evaluated_issues:
+        # SPEC：多问题理由按 prompt_id ASC 串行；评价顺序仍为 sort_order ASC, id ASC。
+        for evaluated in sorted(
+            evaluated_issues, key=lambda item: int(item.prompt_id)
+        ):
             context = _build_reason_context(
                 analysis_id=meta_analysis_id,
                 project_id=meta_project_id,
                 target_brand_id=meta_target_brand_id,
                 evaluated=evaluated,
                 monitor_run_ids=scope.monitor_run_ids,
+                period_start=scope.period_start,
+                period_end=scope.period_end,
+                evidence_bundle=evidence_bundle,
             )
             optimization_reason, reason_prompt, model = generator.generate(context)
-            reason_model = model
+            if reason_model is None:
+                reason_model = model
+            elif model != reason_model:
+                raise OptimizationReasonGenerationError("优化理由批次模型不一致")
             issue_rows.append(
                 _build_issue_row(
                     analysis_id=meta_analysis_id,

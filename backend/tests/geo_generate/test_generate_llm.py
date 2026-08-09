@@ -91,6 +91,134 @@ def test_generate_text_sends_system_user_and_model(monkeypatch: pytest.MonkeyPat
         {"role": "system", "content": "system-rules"},
         {"role": "user", "content": "user-payload"},
     ]
+    assert "temperature" not in call
+    assert "max_tokens" not in call
+
+
+def test_generate_text_supports_reason_generation_options(monkeypatch):
+    created = []
+
+    def _factory(**kwargs):
+        client = FakeOpenAI(**kwargs)
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(llm_module, "OpenAI", _factory)
+    llm = GenerateLlm(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=30.0,
+    )
+
+    llm.generate_text(
+        system_prompt="s",
+        user_prompt="u",
+        temperature=0,
+        max_tokens=1200,
+    )
+
+    assert llm.model == MODEL
+    assert created[0].calls[0]["temperature"] == 0
+    assert created[0].calls[0]["max_tokens"] == 1200
+
+
+class _FakeStatusError(Exception):
+    """具备 status_code 的上游异常，用于锁定 HTTP 状态分类。"""
+
+    def __init__(self, status_code: int, body: str = "SENSITIVE_UPSTREAM_BODY") -> None:
+        self.status_code = status_code
+        self.body = body
+        super().__init__(f"status={status_code} body={body}")
+
+
+def _llm_raising(monkeypatch: pytest.MonkeyPatch, error: Exception) -> GenerateLlm:
+    def _factory(**kwargs: Any) -> FakeOpenAI:
+        client = FakeOpenAI(**kwargs)
+        client.error = error
+        return client
+
+    monkeypatch.setattr(llm_module, "OpenAI", _factory)
+    return GenerateLlm(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=30.0,
+    )
+
+
+@pytest.mark.parametrize("status_code", [429, 500, 502, 503])
+def test_generate_llm_marks_transient_status_retryable(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    llm = _llm_raising(monkeypatch, _FakeStatusError(status_code))
+    with pytest.raises(GenerateLlmError) as exc_info:
+        llm.generate_text(system_prompt="s", user_prompt="u")
+
+    expected_retryable = True
+    assert exc_info.value.retryable is expected_retryable
+    assert exc_info.value.code in {
+        "connection_error",
+        "timeout",
+        "rate_limit",
+        "upstream_5xx",
+        "request_error",
+    }
+    if status_code == 429:
+        assert exc_info.value.code == "rate_limit"
+    else:
+        assert exc_info.value.code == "upstream_5xx"
+    assert "SENSITIVE_UPSTREAM_BODY" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403, 404])
+def test_generate_llm_marks_regular_4xx_non_retryable(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    llm = _llm_raising(monkeypatch, _FakeStatusError(status_code))
+    with pytest.raises(GenerateLlmError) as exc_info:
+        llm.generate_text(system_prompt="s", user_prompt="u")
+
+    expected_retryable = False
+    assert exc_info.value.retryable is expected_retryable
+    assert exc_info.value.code in {
+        "connection_error",
+        "timeout",
+        "rate_limit",
+        "upstream_5xx",
+        "request_error",
+    }
+    assert exc_info.value.code == "request_error"
+    assert "SENSITIVE_UPSTREAM_BODY" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("error_kind", ["timeout", "connection"])
+def test_generate_llm_marks_timeout_and_connection_retryable(
+    monkeypatch: pytest.MonkeyPatch, error_kind: str
+) -> None:
+    from openai import APIConnectionError, APITimeoutError
+
+    if error_kind == "timeout":
+        error: Exception = APITimeoutError(request=object())  # type: ignore[arg-type]
+        expected_code = "timeout"
+    else:
+        error = APIConnectionError(message="conn failed", request=object())  # type: ignore[arg-type]
+        expected_code = "connection_error"
+
+    llm = _llm_raising(monkeypatch, error)
+    with pytest.raises(GenerateLlmError) as exc_info:
+        llm.generate_text(system_prompt="s", user_prompt="u")
+
+    expected_retryable = True
+    assert exc_info.value.retryable is expected_retryable
+    assert exc_info.value.code in {
+        "connection_error",
+        "timeout",
+        "rate_limit",
+        "upstream_5xx",
+        "request_error",
+    }
+    assert exc_info.value.code == expected_code
 
 
 def test_generate_text_wraps_sdk_failure(monkeypatch: pytest.MonkeyPatch) -> None:

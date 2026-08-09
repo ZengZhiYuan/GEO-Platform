@@ -58,7 +58,7 @@ def run_optimization_analysis_batch() -> dict:
 
 @dramatiq.actor(queue_name="optimization_analysis", max_retries=0)
 def analyze_optimization_analysis(analysis_id: int) -> None:
-    """消费单项目分析：默认 Unconfigured 理由生成器（生产路径）。"""
+    """消费单项目分析：流水线内延迟构建默认理由生成器（生产路径）。"""
     from app.geo_generate.services.optimization_analysis import run_analysis_pipeline
 
     try:

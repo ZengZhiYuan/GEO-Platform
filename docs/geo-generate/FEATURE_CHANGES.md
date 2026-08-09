@@ -1,5 +1,44 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-09 优化理由 LLM 生成
+
+### 变更摘要
+
+在确定性平台判定完成后，对非空优化批次使用生成域真实 LLM 生成最多 60 字的证据型优化理由（不含建议），解除 `generate_optimization_reason_todo` 对有待优化问题批次的阻断。开关默认关闭；开启且配置有效、理由全部校验通过时批次可真实发布为 `succeeded`。
+
+### 影响范围
+
+- 代码：`geo_generate/services/optimization_reason.py`、`optimization_reason_prompt.py`、`optimization_reason_evidence.py`、`optimization_analysis.py`、`llm.py`；`worker/actors/optimization_analysis.py`；`core/config.py`（`GEO_GENERATE_OPTIMIZATION_REASON_ENABLED`）
+- 落库字段：非空批次写入 `reason_model` / 每问题 `reason_prompt` / `optimization_reason`
+- 部署：仍由 `worker-optimization-analysis`（队列 `optimization_analysis`）消费，不新增队列；见 `.env.example` / README
+- 测试：`test_optimization_reason_*.py`、`test_optimization_analysis_pipeline.py`、`test_optimization_analysis_actors.py`、`test_evaluate_optimization_reason.py`、`test_config.py`
+- 文档：`生成文章工作台/2026-08-09-优化理由LLM生成/`（SPEC/PLAN）；前置优化分析执行与数据库设计说明书回改指针；本文件
+- 迁移 / 前端 / API Schema：无
+
+### 安全边界
+
+- 输入为该问题全部有效 AI 回答全文；不含品牌知识库、不含引用 `quoted_text`、不含 URL/凭证
+- 输入超 80,000 字符或证据不足时整批失败，不静默裁剪或降质
+- 错误日志与 API 不暴露 Prompt、回答正文、引用原文或凭证
+
+### 失败语义
+
+- 每问题最多两次 LLM 调用（瞬时错误同 Prompt 重试一次；校验失败带首次完整输出做一次修正重试）
+- 任一问题失败 → 整批 `failed`，不写部分问题行；上一成功批次保持可见
+- 功能关闭或 LLM 未配置时保持显式失败（非空批次）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+backend/.venv/bin/python -m pytest -v \
+  backend/tests/scripts/test_evaluate_optimization_reason.py \
+  backend/tests/test_config.py
+```
+
+- 局部目录检查；`git diff --check`
+- **真实模型评测**（`backend/scripts/evaluate_optimization_reason.py --allow-real-llm`）会产生费用，须用户另行明确授权后执行；未授权不得运行
+
 ## 2026-08-08 生成文章工作台创作闭环 API 落地（骨架 + 软删）
 
 ### 变更摘要

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, RateLimitError
 
 from app.core.config import Settings, get_settings
 
@@ -15,9 +15,63 @@ from app.core.config import Settings, get_settings
 class GenerateLlmError(Exception):
     """生成域 LLM 调用失败。"""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = False,
+        code: str = "llm_error",
+    ) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+        self.code = code
+
 
 class GenerateLlmNotConfiguredError(GenerateLlmError):
     """生成域 LLM 配置缺失（base_url / api_key / model）。"""
+
+
+def _map_status_error(status_code: int) -> GenerateLlmError:
+    """按 HTTP 状态码映射受控错误；消息不含上游响应正文。"""
+    if status_code == 429:
+        return GenerateLlmError(
+            "LLM rate limited",
+            retryable=True,
+            code="rate_limit",
+        )
+    if status_code >= 500:
+        return GenerateLlmError(
+            f"LLM upstream error status={status_code}",
+            retryable=True,
+            code="upstream_5xx",
+        )
+    return GenerateLlmError(
+        f"LLM request error status={status_code}",
+        retryable=False,
+        code="request_error",
+    )
+
+
+def _wrap_sdk_exception(exc: Exception) -> GenerateLlmError:
+    """将 OpenAI SDK / 具备 status_code 的异常映射为 GenerateLlmError。"""
+    if isinstance(exc, APITimeoutError):
+        return GenerateLlmError("LLM request timed out", retryable=True, code="timeout")
+    if isinstance(exc, APIConnectionError):
+        return GenerateLlmError(
+            "LLM connection failed",
+            retryable=True,
+            code="connection_error",
+        )
+    if isinstance(exc, RateLimitError):
+        return GenerateLlmError("LLM rate limited", retryable=True, code="rate_limit")
+    if isinstance(exc, APIStatusError):
+        return _map_status_error(int(exc.status_code))
+
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        return _map_status_error(status_code)
+
+    return GenerateLlmError(str(exc) or exc.__class__.__name__)
 
 
 class GenerateLlm:
@@ -40,6 +94,10 @@ class GenerateLlm:
             max_retries=0,
         )
 
+    @property
+    def model(self) -> str:
+        return self._model
+
     @classmethod
     def from_settings(cls, settings: Settings | None = None) -> GenerateLlm:
         cfg = settings or get_settings()
@@ -58,19 +116,32 @@ class GenerateLlm:
             timeout_seconds=float(cfg.GEO_GENERATE_LLM_TIMEOUT_SECONDS),
         )
 
-    def generate_text(self, *, system_prompt: str, user_prompt: str) -> str:
+    def generate_text(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> str:
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+
         try:
-            response = self._client.chat.completions.create(
-                model=self._model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            )
+            response = self._client.chat.completions.create(**kwargs)
         except GenerateLlmError:
             raise
         except Exception as exc:
-            raise GenerateLlmError(str(exc) or exc.__class__.__name__) from exc
+            raise _wrap_sdk_exception(exc) from exc
 
         try:
             content = response.choices[0].message.content

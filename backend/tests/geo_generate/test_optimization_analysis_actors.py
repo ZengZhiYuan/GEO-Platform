@@ -39,8 +39,8 @@ def _seed_active_with_runs(db, *, project_name: str, mention_plan=None):
     return graph
 
 
-def test_analyze_actor_empty_batch_succeeds(db, session_factory):
-    """同步调用 analyze actor：零待优化 → succeeded 空批次。"""
+def test_analyze_actor_empty_batch_succeeds(db, session_factory, monkeypatch):
+    """同步调用 analyze actor：零待优化 → succeeded 空批次，且不构建默认理由生成器。"""
     opt_actor.configure_session_factory(session_factory)
     graph = seed_project_graph(db, platform_codes=("deepseek",))
     graph["project"].tenant_id = TENANT_ID
@@ -65,6 +65,13 @@ def test_analyze_actor_empty_batch_succeeds(db, session_factory):
     )
     db.commit()
 
+    import app.geo_generate.services.optimization_analysis as opt_mod
+
+    def boom():
+        raise AssertionError("default reason generator must not be built for empty batch")
+
+    monkeypatch.setattr(opt_mod, "build_default_optimization_reason_generator", boom)
+
     opt_actor.analyze_optimization_analysis(analysis.id)
 
     db.expire_all()
@@ -76,6 +83,62 @@ def test_analyze_actor_empty_batch_succeeds(db, session_factory):
         db, project_id=graph["project_id"], analysis_id=analysis.id
     )
     assert issues == []
+
+
+def test_analyze_actor_nonempty_builds_default_reason_generator(
+    db, session_factory, monkeypatch
+):
+    """非空批次经 actor 走默认工厂（延迟创建），不在入口写死 Unconfigured。"""
+    opt_actor.configure_session_factory(session_factory)
+    graph = seed_project_graph(db, platform_codes=("deepseek",))
+    graph["project"].tenant_id = TENANT_ID
+    db.flush()
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+    )
+    analysis = optimization_analyses.create_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+        period_start=PERIOD_END - timedelta(days=7),
+        period_end=PERIOD_END,
+        monitor_run_ids=[],
+        status="pending",
+        tenant_id=TENANT_ID,
+    )
+    db.commit()
+
+    import app.geo_generate.services.optimization_analysis as opt_mod
+
+    class FakeReasonGenerator:
+        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+            return (
+                f"reason-for-{issue_context['prompt_id']}",
+                {"system": "sys", "user": issue_context["prompt_text"]},
+                "actor-fake-model",
+            )
+
+    factory_calls: list[str] = []
+
+    def factory():
+        factory_calls.append("built")
+        return FakeReasonGenerator()
+
+    monkeypatch.setattr(opt_mod, "build_default_optimization_reason_generator", factory)
+
+    opt_actor.analyze_optimization_analysis(analysis.id)
+
+    assert factory_calls == ["built"]
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis.id)
+    assert row is not None
+    assert row.status == "succeeded"
+    assert row.reason_model == "actor-fake-model"
 
 
 def test_batch_actor_enqueues_pending_for_eligible_project(db, session_factory, monkeypatch):

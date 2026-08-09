@@ -10,15 +10,16 @@
 > - [生成文章工作台数据库设计说明书_V1.0.md](../2026-08-07-生成文章工作台数据库设计/生成文章工作台数据库设计说明书_V1.0.md)（表、字段、`platform_results`、状态机、TODO 真源；本主题回改 §8.3 并落地 §18 三个 TODO）
 > - [生成文章工作台数据库设计 SPEC](../2026-08-07-生成文章工作台数据库设计/SPEC.md)（ORM 与仓储契约，已实现）
 > - [生成文章工作台查询与编辑 API SPEC](../2026-08-08-生成文章工作台查询与编辑API/SPEC.md)（已实现的 `GET optimization-issues` 读取最新成功批次）
+> - [优化理由 LLM 生成 SPEC](../2026-08-09-优化理由LLM生成/SPEC.md)（后续主题落地 `generate_optimization_reason_todo`）
 > - [GEO 生成与分析 API 接口文档](../../API接口文档.md)（生成域通用响应）
 
 ## 1. 文档目标
 
 本主题实现"周期性生成待优化记录"，即**执行优化分析**并落库 `geo_optimization_analysis`（分析批次）与 `geo_optimization_issue`（待优化问题快照），使已实现的 `GET /projects/{id}/optimization-issues` 能读取到真实批次。
 
-本 SPEC 固化：调度触发、分析范围选择、确定性平台判定、优先级计算、执行编排（事务/幂等/失败隔离）、人工重跑接口的契约与验收。**优化理由 LLM 生成保留为具名 TODO，不在本主题实装。**
+本 SPEC 固化：调度触发、分析范围选择、确定性平台判定、优先级计算、执行编排（事务/幂等/失败隔离）、人工重跑接口的契约与验收。**本主题交付时优化理由 LLM 生成保留为具名 TODO，不在本主题实装**；该 TODO 已由后续主题 [2026-08-09-优化理由LLM生成](../2026-08-09-优化理由LLM生成/SPEC.md) 落地（勿将当时未接入状态回写成已实现）。
 
-落地数据库设计 §18 中的 `schedule_optimization_analysis_todo`、`select_analysis_scope_todo`、`resolve_optimization_priority_todo`；新增并保留 `generate_optimization_reason_todo`。
+落地数据库设计 §18 中的 `schedule_optimization_analysis_todo`、`select_analysis_scope_todo`、`resolve_optimization_priority_todo`；本主题新增并保留 `generate_optimization_reason_todo`（由后续主题解决）。
 
 ## 2. 交付边界
 
@@ -39,7 +40,7 @@
 
 ### 2.2 明确不做
 
-- **优化理由 LLM 生成**（`generate_optimization_reason_todo`）：本主题不调用 LLM、不写 `reason_model` / `reason_prompt` / `optimization_reason` 的真实内容。
+- **优化理由 LLM 生成**（`generate_optimization_reason_todo`）：**本主题边界内**不调用 LLM、不写 `reason_model` / `reason_prompt` / `optimization_reason` 的真实内容；能力由 [2026-08-09-优化理由LLM生成](../2026-08-09-优化理由LLM生成/SPEC.md) 落地。
 - 文章创作闭环（候选、创建、导出、删除）——见创作闭环 API SPEC，不在本主题。
 - 新增数据库表或修改三张已建表结构（含新增唯一约束 / 幂等键）。
 - 待优化问题的业务侧修改 / 删除接口。
@@ -65,15 +66,15 @@
 | D4 | 判定：非品牌导向按提及率、品牌导向按情绪，见 §6 |
 | D5 | 情绪规则变更：**仅"全部正面"不优化**，负面/褒贬不一/中性均纳入待优化（回改需求 §9.4 与 DB §8.3） |
 | D6 | 优先级：平台级三档，问题级取最高档，见 §7 |
-| D7 | 优化理由：本主题设为 `generate_optimization_reason_todo`，未接入时有待优化问题的批次 `failed` |
+| D7 | 优化理由：本主题设为 `generate_optimization_reason_todo`，未接入时有待优化问题的批次 `failed`（后续由 2026-08-09 主题落地真实生成） |
 | D8 | 编排：两级投递 + pre-filter + advisory lock + 批次认领条件更新，单项目失败隔离 |
 | D9 | 人工接口：异步返回新建批次 `id` + `status`；前端复用 `optimization-issues` 轮询（`failed` 不单独感知，接受此折中） |
 
 ## 4. 显式 TODO 与未接入行为
 
-| TODO | 未决内容 | 本 SPEC 固定的未接入行为 |
-| --- | --- | --- |
-| `generate_optimization_reason_todo` | 优化理由 LLM system/user Prompt、模型、脱敏、重试 | 发现待优化问题时无法生成必填 `optimization_reason` → 批次 `failed`；不写伪理由、不写空理由；零待优化问题批次不受影响可 `succeeded` |
+| TODO | 本主题交付时状态 | 本 SPEC 固定的未接入行为（历史边界） | 后续落地 |
+| --- | --- | --- | --- |
+| `generate_optimization_reason_todo` | 本主题未接入 | 发现待优化问题时无法生成必填 `optimization_reason` → 批次 `failed`；不写伪理由、不写空理由；零待优化问题批次不受影响可 `succeeded` | 已由 [2026-08-09-优化理由LLM生成](../2026-08-09-优化理由LLM生成/SPEC.md) 落地 |
 
 本主题**解决**数据库设计 §18 的以下 TODO（不再阻断）：`schedule_optimization_analysis_todo`（§5）、`select_analysis_scope_todo`（§5.4）、`resolve_optimization_priority_todo`（§7）。
 
@@ -109,7 +110,7 @@
 2. **范围解析（事务外）**：`select_analysis_scope`（§5.4）解析精确 `monitor_run_ids` 与实际 `period_start/period_end`。
    - 无 eligible Run → 转 §5.5 失败收尾（`failed`）。
 3. **确定性判定（事务外）**：逐 `prompt × platform` 计算 `platform_results`（§6），派生每问题待优化平台与优先级（§7）。
-4. **优化理由（TODO）**：对存在待优化平台的问题调用 `generate_optimization_reason_todo` —— 未接入 → 抛受控异常 → 转 §5.5 失败收尾。
+4. **优化理由**：对存在待优化平台的问题调用理由生成钩子 —— **本主题交付时**为 `generate_optimization_reason_todo`（未接入 → 抛受控异常 → 转 §5.5 失败收尾）；真实生成由 [2026-08-09-优化理由LLM生成](../2026-08-09-优化理由LLM生成/SPEC.md) 接入同一编排点。
 5. **发布（短事务，原子）**：写入全部 `geo_optimization_issue` 行 + 更新批次 `monitor_run_ids`、`status=succeeded`、`completed_at`；有问题行时 `reason_model` 非空、无问题行时允许 `null`。
 6. 零待优化问题：不写问题行，直接 `succeeded`（空批次），`reason_model=null`。
 
@@ -339,5 +340,5 @@
 1. "每周一次"用标准 Cron 实现，无需奇偶周或项目级 gate；周期与 7 天回看窗口对齐、相邻批次数据不重叠。
 2. 先建 `pending` 再投递，使幂等与重投处理都以数据库批次行为唯一事实源。
 3. 情绪规则扩大待优化范围是业务主动决策（D5），以牺牲"健康平台"排除换取更激进的优化线索；随之回改业务真源。
-4. 优化理由留 TODO 是刻意阻断：宁可有待优化问题的批次 `failed`，也不写伪理由；框架先行，理由能力后续主题接入。
+4. 优化理由在本主题留 TODO 是刻意阻断：宁可有待优化问题的批次 `failed`，也不写伪理由；框架先行，理由能力由后续主题 [2026-08-09-优化理由LLM生成](../2026-08-09-优化理由LLM生成/SPEC.md) 接入。
 5. 不新增幂等唯一约束（数据库设计 §6.4），幂等由"本周窗口存在非 failed 批次"的查询 + advisory lock + 认领条件更新共同保证。

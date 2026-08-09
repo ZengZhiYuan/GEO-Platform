@@ -140,6 +140,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
+        "GEO_GENERATE_OPTIMIZATION_REASON_ENABLED",
         "GEO_GENERATE_KB_BASE_URL",
         "GEO_GENERATE_KB_TENANT_ID",
         "GEO_GENERATE_KB_API_KEY",
@@ -168,6 +169,8 @@ _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS = frozenset(
         "REPORT_WORKER_THREADS",
         "ANALYTICS_CACHE_WORKER_PROCESSES",
         "ANALYTICS_CACHE_WORKER_THREADS",
+        "OPTIMIZATION_ANALYSIS_WORKER_PROCESSES",
+        "OPTIMIZATION_ANALYSIS_WORKER_THREADS",
     }
 )
 
@@ -433,6 +436,11 @@ def test_geo_generate_llm_settings_defaults():
     assert settings.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 120
     assert settings.GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS == 300
     assert settings.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS == 300
+
+
+def test_optimization_reason_llm_disabled_by_default():
+    settings = make_settings()
+    assert settings.GEO_GENERATE_OPTIMIZATION_REASON_ENABLED is False
 
 
 @pytest.mark.parametrize(

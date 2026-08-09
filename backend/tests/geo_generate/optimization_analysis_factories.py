@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any, Sequence
 
 from sqlalchemy import select
@@ -14,9 +15,11 @@ from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
     CURRENT_METRIC_VERSION,
     CURRENT_NORMALIZATION_VERSION,
+    BrandSentimentPhrase,
     Observation,
     ObservationAnalysisState,
     ObservationBrand,
+    ObservationCitation,
 )
 from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
 from tests.geo_monitoring.observation_factories import ensure_fact_tables
@@ -183,12 +186,16 @@ def add_organic_observation(
     is_mentioned: bool,
     collected_at: datetime = DEFAULT_COMPLETED_AT,
     ensure_sentiment_version: bool = False,
+    raw_text: str | None = None,
+    normalized_text: str | None = None,
 ) -> int:
     """写入单条 organic（contains_brand=False）Observation。
 
     默认不写 sentiment state（提及率路径不要求）；情绪兼容用例显式传 True。
+    raw_text / normalized_text 为 None 时使用默认占位正文；传空字符串可模拟正文缺失。
     """
     target_scope_id = _target_scope_id(db, run_id)
+    default_text = f"organic-{platform_code}-{run_id}"
     obs = Observation(
         id=next_segment_id(),
         project_id=project_id,
@@ -198,8 +205,8 @@ def add_organic_observation(
         status="success",
         is_valid=True,
         contains_brand=False,
-        raw_text=f"organic-{platform_code}-{run_id}",
-        normalized_text=f"organic-{platform_code}-{run_id}",
+        raw_text=default_text if raw_text is None else raw_text,
+        normalized_text=default_text if normalized_text is None else normalized_text,
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         collected_at=collected_at,
     )
@@ -251,9 +258,12 @@ def add_sentiment_observation(
     platform_code: str,
     outcome: str,
     collected_at: datetime = DEFAULT_COMPLETED_AT,
+    raw_text: str | None = None,
+    normalized_text: str | None = None,
 ) -> int:
     """写入单条品牌导向情绪 Observation。outcome: positive/neutral/negative/mixed/not_mentioned/unavailable。"""
     target_scope_id = _target_scope_id(db, run_id)
+    default_text = f"sent-{outcome}-{run_id}"
     obs = Observation(
         id=next_segment_id(),
         project_id=project_id,
@@ -263,8 +273,8 @@ def add_sentiment_observation(
         status="success",
         is_valid=True,
         contains_brand=True,
-        raw_text=f"sent-{outcome}-{run_id}",
-        normalized_text=f"sent-{outcome}-{run_id}",
+        raw_text=default_text if raw_text is None else raw_text,
+        normalized_text=default_text if normalized_text is None else normalized_text,
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         collected_at=collected_at,
     )
@@ -444,3 +454,105 @@ def create_sentiment_cohort(
                 collected_at=run.completed_at or base_completed_at,
             )
     return run_ids
+
+
+def add_observation_citation(
+    db: Session,
+    *,
+    observation_id: int,
+    citation_no: int,
+    title: str | None,
+    domain: str | None,
+    normalized_domain: str | None,
+    site_name: str | None,
+    source_type: str | None,
+    quoted_text: str | None,
+    url: str | None,
+) -> int:
+    """写入 is_citation=true 的 ObservationCitation，供理由证据测试使用。"""
+    row = ObservationCitation(
+        id=next_segment_id(),
+        observation_id=observation_id,
+        citation_no=citation_no,
+        title=title,
+        domain=domain,
+        normalized_domain=normalized_domain,
+        site_name=site_name,
+        source_type=source_type,
+        quoted_text=quoted_text,
+        url=url,
+        is_citation=True,
+    )
+    db.add(row)
+    db.flush()
+    return int(row.id)
+
+
+def add_sentiment_phrase(
+    db: Session,
+    *,
+    observation_brand_id: int,
+    sentiment: str,
+    raw_phrase: str,
+    evidence_text: str,
+) -> int:
+    """写入目标 ObservationBrand 的 BrandSentimentPhrase。"""
+    phrase = raw_phrase.strip()
+    row = BrandSentimentPhrase(
+        id=next_segment_id(),
+        observation_brand_id=observation_brand_id,
+        sentiment=sentiment,
+        raw_phrase=phrase,
+        normalized_phrase=phrase,
+        evidence_text=evidence_text,
+        confidence=Decimal("1.0000"),
+    )
+    db.add(row)
+    db.flush()
+    return int(row.id)
+
+
+def add_mentioned_competitor_fact(
+    db: Session,
+    *,
+    run_id: int,
+    observation_id: int,
+    display_name: str,
+    mention_count: int,
+    rank_no: int | None,
+) -> None:
+    """为 Observation 补充一条已提及的其他品牌事实（provider_only scope）。"""
+    run = db.get(MonitorRun, run_id)
+    if run is None:
+        raise ValueError(f"MonitorRun not found: {run_id}")
+    scope = brand_facts_repo.ensure_provider_only_run_brand_scope(
+        db,
+        run,
+        display_name=display_name,
+    )
+    existing = db.execute(
+        select(ObservationBrand).where(
+            ObservationBrand.observation_id == observation_id,
+            ObservationBrand.run_brand_scope_id == scope.id,
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        existing.is_mentioned = True
+        existing.mention_count = mention_count
+        existing.rank_no = rank_no
+        existing.first_position = 0 if mention_count > 0 else None
+        db.flush()
+        return
+    db.add(
+        ObservationBrand(
+            id=next_segment_id(),
+            observation_id=observation_id,
+            run_brand_scope_id=scope.id,
+            is_mentioned=True,
+            mention_count=mention_count,
+            first_position=0 if mention_count > 0 else None,
+            rank_no=rank_no,
+            analysis_version=CURRENT_NORMALIZATION_VERSION,
+        )
+    )
+    db.flush()

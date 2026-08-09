@@ -4,7 +4,7 @@
 > 状态：待确认
 > 关联：同目录 [SPEC.md](./SPEC.md)（契约真源）；数据层见 [../2026-08-07-生成文章工作台数据库设计/](../2026-08-07-生成文章工作台数据库设计/)；查询侧见 [../2026-08-08-生成文章工作台查询与编辑API/](../2026-08-08-生成文章工作台查询与编辑API/)
 
-本 PLAN 落地 SPEC §2.1：每周 Cron + 两级 Dramatiq 编排 + 7 天窗口范围选择 + 确定性 `platform_results` / 优先级 + 人工异步重跑 API。**优化理由 LLM 生成保留 `generate_optimization_reason_todo`，有待优化问题时批次 `failed`。** 零 DB 迁移。采用 Red-Green TDD：每阶段先写失败测试，再最小实现转绿。
+本 PLAN 落地 SPEC §2.1：每周 Cron + 两级 Dramatiq 编排 + 7 天窗口范围选择 + 确定性 `platform_results` / 优先级 + 人工异步重跑 API。**本主题交付时优化理由 LLM 生成保留 `generate_optimization_reason_todo`，有待优化问题时批次 `failed`**；该 TODO 已由后续主题 [2026-08-09-优化理由LLM生成](../2026-08-09-优化理由LLM生成/PLAN.md) 落地（勿回写为本主题当时已实现）。零 DB 迁移。采用 Red-Green TDD：每阶段先写失败测试，再最小实现转绿。
 
 ## 1. 前置确认
 
@@ -24,8 +24,8 @@
 
 | 文件 | 动作 | 内容 |
 | --- | --- | --- |
-| `backend/app/geo_generate/services/optimization_analysis.py` | 新增 | 范围选择、判定、优先级、编排、失败收尾、人工触发、理由 TODO |
-| `backend/app/geo_generate/services/optimization_reason.py` | 新增 | `generate_optimization_reason_todo` 协议与默认未接入实现（显式失败） |
+| `backend/app/geo_generate/services/optimization_analysis.py` | 新增 | 范围选择、判定、优先级、编排、失败收尾、人工触发、理由钩子（本主题注入未接入实现） |
+| `backend/app/geo_generate/services/optimization_reason.py` | 新增 | `generate_optimization_reason_todo` 协议与默认未接入实现（显式失败）；真实生成见后续主题 |
 | `backend/app/geo_generate/schemas/articles.py` | 修改 | 追加人工触发响应 Schema（或同文件旁新增小节 schema） |
 | `backend/app/geo_generate/api/optimization_analysis.py` | 新增 | `POST .../optimization-analysis-runs` |
 | `backend/app/geo_generate/api/__init__.py` | 修改 | 注册新 router |
@@ -61,11 +61,11 @@
 | `claim_analysis` | `(db, analysis_id) -> OptimizationAnalysis \| None` | `UPDATE status='running', started_at=... WHERE id=? AND status='pending'`；0 行 → `None` |
 | `fail_analysis` | `(db, analysis_id, error_summary)` | 新短事务写 `failed` / 脱敏截断 `error_summary` / `completed_at`；不写问题行 |
 | `publish_succeeded` | `(db, analysis, *, monitor_run_ids, issues, reason_model)` | 同短事务 `create_issues` + `status=succeeded`；空问题允许 `reason_model=null` |
-| `run_analysis_pipeline` | `(db, analysis_id, *, reason_generator)` | 认领 → 范围 → 判定 → 理由 TODO → 发布或失败收尾；监测/理由调用在写事务外 |
+| `run_analysis_pipeline` | `(db, analysis_id, *, reason_generator)` | 认领 → 范围 → 判定 → 理由钩子 → 发布或失败收尾；监测/理由调用在写事务外 |
 | `enqueue_weekly_batch` | `(db, *, period_end, dispatch)` | 扫 active 项目；本周非 failed 幂等跳过；无候选 Run pre-filter 跳过；建 `pending` + `dispatch(analysis_id)`；单项目异常隔离 |
 | `trigger_manual_run` | `(db, *, project_id) -> OptimizationAnalysis` | `ensure_project_tenant_access` → broker 可用检查 → 建 `pending` → 投递 analyze actor；绕过幂等与 pre-filter |
 
-### 3.3 理由 TODO
+### 3.3 理由钩子（本主题：未接入 TODO）
 
 ```python
 class OptimizationReasonGenerator(Protocol):
@@ -77,7 +77,7 @@ class UnconfiguredOptimizationReasonGenerator:
         raise BusinessException(message="优化理由生成能力未配置", code=50346)
 ```
 
-生产默认注入 `Unconfigured...`。测试可用 Fake 验证「有问题且理由可用 → succeeded」路径；**生产路径禁止 Fake 写伪理由**。未接入时有待优化问题 → 整批 `failed`（SPEC §4）。
+**本主题交付时**生产默认注入 `Unconfigured...`。测试可用 Fake 验证「有问题且理由可用 → succeeded」路径；**生产路径禁止 Fake 写伪理由**。未接入时有待优化问题 → 整批 `failed`（SPEC §4）。真实 LLM 生成器由后续主题 [2026-08-09-优化理由LLM生成](../2026-08-09-优化理由LLM生成/PLAN.md) 落地并替换默认注入。
 
 ### 3.4 Actor
 
@@ -198,8 +198,8 @@ agg = aggregate_brand_metrics(db, scoped, ["mention_rate"], ()).get("target")
    - §9.4 / §21.1 / BR-003：改为「仅全部正面不优化；负面 / 褒贬不一 / 中性纳入」
    - §9.1：触发方式改为「每周一定时 + 人工重跑」
    - §22：勾销第 1/2/3/4/5；第 6 标注 `excluded` 兜底
-2. 数据库设计说明书 §8.3：同步情绪四档与平台档位；§18 将三个 TODO 标为已由本主题落地，保留 / 新增 `generate_optimization_reason_todo`。
-3. `FEATURE_CHANGES.md`：摘要（每周优化分析执行、情绪规则变更、人工重跑、理由仍 TODO）、影响范围、验证命令。
+2. 数据库设计说明书 §8.3：同步情绪四档与平台档位；§18 将三个 TODO 标为已由本主题落地，保留 / 新增 `generate_optimization_reason_todo`（该理由 TODO 的后续落地见 2026-08-09 主题）。
+3. `FEATURE_CHANGES.md`：摘要（每周优化分析执行、情绪规则变更、人工重跑、理由本主题仍 TODO）、影响范围、验证命令。
 4. 局部目录检查：主题目录含 `SPEC.md` + `PLAN.md`；内部引用有效；`git diff --check`。
 
 ## 5. 测试夹具要点
@@ -245,7 +245,7 @@ backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
 
 | 风险 | 处理 |
 | --- | --- |
-| 理由 TODO 导致有问题项目每周 `failed` | 产品已接受；空批次仍可成功；FEATURE_CHANGES 与错误摘要明确「理由能力未配置」；后续主题优先接理由 |
+| 理由 TODO 导致有问题项目每周 `failed` | 产品已接受；空批次仍可成功；FEATURE_CHANGES 与错误摘要明确「理由能力未配置」；已由后续主题 2026-08-09 接理由 |
 | `prompt×platform` 循环 N+1 聚合 | 本期无性能 SLA；先正确复用 metric_engine；数据量证明瓶颈后再批量 SQL |
 | SQLite 无 advisory lock | 认领条件更新兜底；PG 生产路径加 lock |
 | eligible Run 字段遗漏导致「假无数据」 | 夹具与工厂统一封装；P1 单测锁定字段集合 |

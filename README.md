@@ -217,7 +217,7 @@ worker 消费三类队列：
 - `collection`：执行单个 Observation 采集（每次真实尝试创建新 Attempt），可按平台失败隔离和重试；模力指数走 ProviderBatch 提交与回调/轮询兜底。
 - `analysis`：生成确定性指标快照和 Agent 洞察。
 - `report`：生成报告文件。
-- `optimization_analysis`：生成文章工作台每周优化分析批次与单项目分析。
+- `optimization_analysis`：生成文章工作台每周优化分析批次与单项目分析；优化理由 LLM（`GEO_GENERATE_OPTIMIZATION_REASON_ENABLED`）由同一 `worker-optimization-analysis` 消费，不新增队列。输入超限、证据不足或两次生成失败会使整个优化分析批次失败。生产启用前必须通过匿名化真实模型评测。
 
 本地联调可使用上面的 all-in-one worker；生产建议按队列拆分 worker，避免采集队列积压时阻塞分析或报告任务：
 
@@ -234,7 +234,7 @@ worker 消费三类队列：
 .\.venv\Scripts\dramatiq.exe app.worker.actors.report `
   -Q report --processes 1 --threads 1
 
-# 优化分析 worker：周批次扫描与单项目优化分析
+# 优化分析 worker：周批次扫描、单项目优化分析与（开关开启时）优化理由 LLM
 .\.venv\Scripts\dramatiq.exe app.worker.actors.optimization_analysis `
   -Q optimization_analysis --processes 1 --threads 1
 ```
