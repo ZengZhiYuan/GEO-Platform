@@ -31,6 +31,7 @@ def assert_background_restarts_are_required(jenkinsfile: str, deploy_stage: str)
 
     assert "restartServices" in deploy_stage
     assert "worker-analytics-cache" in deploy_stage
+    assert "worker-geo-generate" in deploy_stage
     assert "RESTART_BACKGROUND_SERVICES" in deploy_stage
     assert "check_no_running_geo_tasks" in deploy_stage
     assert "docker compose stop $RESTART_BACKGROUND_SERVICES" in deploy_stage
