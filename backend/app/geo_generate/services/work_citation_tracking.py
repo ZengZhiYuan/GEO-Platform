@@ -131,6 +131,41 @@ def _alias_conditions(project_id: int, *, work_id: int | None = None) -> list:
     return conditions
 
 
+def _citation_alias_match_condition(
+    alias_version,
+    alias_hash,
+    alias_normalized_url,
+):
+    """构造统一的哈希匹配与历史完整 URL 兜底条件。"""
+    alias_prefix = (
+        alias_normalized_url[:LEGACY_CITATION_URL_INDEX_PREFIX_CHARS]
+        if isinstance(alias_normalized_url, str)
+        else func.substr(
+            alias_normalized_url,
+            1,
+            LEGACY_CITATION_URL_INDEX_PREFIX_CHARS,
+        )
+    )
+    return or_(
+        and_(
+            ObservationCitation.url_match_version == alias_version,
+            ObservationCitation.url_match_hash == alias_hash,
+            ObservationCitation.normalized_url == alias_normalized_url,
+        ),
+        and_(
+            ObservationCitation.url_match_version.is_(None),
+            ObservationCitation.url_match_hash.is_(None),
+            func.substr(
+                ObservationCitation.normalized_url,
+                1,
+                LEGACY_CITATION_URL_INDEX_PREFIX_CHARS,
+            )
+            == alias_prefix,
+            ObservationCitation.normalized_url == alias_normalized_url,
+        ),
+    )
+
+
 def _get_work(db: Session, project_id: int, work_id: int) -> TrackedWork:
     work = db.execute(
         select(TrackedWork).where(
@@ -373,31 +408,10 @@ def _eligible_event_select(
         .join(TrackedWork, TrackedWork.id == TrackedWorkUrlAlias.work_id)
         .join(
             ObservationCitation,
-            or_(
-                and_(
-                    ObservationCitation.url_match_version
-                    == TrackedWorkUrlAlias.url_match_version,
-                    ObservationCitation.url_match_hash
-                    == TrackedWorkUrlAlias.url_match_hash,
-                    ObservationCitation.normalized_url
-                    == TrackedWorkUrlAlias.normalized_url,
-                ),
-                and_(
-                    ObservationCitation.url_match_version.is_(None),
-                    ObservationCitation.url_match_hash.is_(None),
-                    func.substr(
-                        ObservationCitation.normalized_url,
-                        1,
-                        LEGACY_CITATION_URL_INDEX_PREFIX_CHARS,
-                    )
-                    == func.substr(
-                        TrackedWorkUrlAlias.normalized_url,
-                        1,
-                        LEGACY_CITATION_URL_INDEX_PREFIX_CHARS,
-                    ),
-                    ObservationCitation.normalized_url
-                    == TrackedWorkUrlAlias.normalized_url,
-                ),
+            _citation_alias_match_condition(
+                TrackedWorkUrlAlias.url_match_version,
+                TrackedWorkUrlAlias.url_match_hash,
+                TrackedWorkUrlAlias.normalized_url,
             ),
         )
         .join(Observation, Observation.id == ObservationCitation.observation_id)
@@ -1045,23 +1059,10 @@ def list_work_citations(
             )
         ).all()
         key_conditions = [
-            or_(
-                and_(
-                    ObservationCitation.url_match_version == version,
-                    ObservationCitation.url_match_hash == digest,
-                    ObservationCitation.normalized_url == normalized_url,
-                ),
-                and_(
-                    ObservationCitation.url_match_version.is_(None),
-                    ObservationCitation.url_match_hash.is_(None),
-                    func.substr(
-                        ObservationCitation.normalized_url,
-                        1,
-                        LEGACY_CITATION_URL_INDEX_PREFIX_CHARS,
-                    )
-                    == normalized_url[:LEGACY_CITATION_URL_INDEX_PREFIX_CHARS],
-                    ObservationCitation.normalized_url == normalized_url,
-                ),
+            _citation_alias_match_condition(
+                version,
+                digest,
+                normalized_url,
             )
             for version, digest, normalized_url, _alias_type in alias_keys
         ]
@@ -1244,31 +1245,10 @@ def get_export_citation_rows(
             )
             .join(
                 ObservationCitation,
-                or_(
-                    and_(
-                        ObservationCitation.url_match_version
-                        == TrackedWorkUrlAlias.url_match_version,
-                        ObservationCitation.url_match_hash
-                        == TrackedWorkUrlAlias.url_match_hash,
-                        ObservationCitation.normalized_url
-                        == TrackedWorkUrlAlias.normalized_url,
-                    ),
-                    and_(
-                        ObservationCitation.url_match_version.is_(None),
-                        ObservationCitation.url_match_hash.is_(None),
-                        func.substr(
-                            ObservationCitation.normalized_url,
-                            1,
-                            LEGACY_CITATION_URL_INDEX_PREFIX_CHARS,
-                        )
-                        == func.substr(
-                            TrackedWorkUrlAlias.normalized_url,
-                            1,
-                            LEGACY_CITATION_URL_INDEX_PREFIX_CHARS,
-                        ),
-                        ObservationCitation.normalized_url
-                        == TrackedWorkUrlAlias.normalized_url,
-                    ),
+                _citation_alias_match_condition(
+                    TrackedWorkUrlAlias.url_match_version,
+                    TrackedWorkUrlAlias.url_match_hash,
+                    TrackedWorkUrlAlias.normalized_url,
                 ),
             )
             .where(

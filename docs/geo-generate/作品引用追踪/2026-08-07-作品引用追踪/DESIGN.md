@@ -1291,15 +1291,13 @@ sequenceDiagram
 
 ### 20.1 指标
 
-建议暴露：
+当前由 `release_observability.py` 从数据库确定性聚合：
 
-- `work_tracking_query_duration_seconds{endpoint}`。
-- `work_tracking_link_checks_total{result}`。
-- `work_tracking_link_check_queue_lag_seconds`。
-- `work_tracking_link_check_due_total`。
-- `work_tracking_import_rows_total{result}`。
-- `work_tracking_export_events_total`。
-- `work_tracking_citation_hash_backfill_remaining`。
+- 活跃作品数、到期检查数量和最老任务延迟。
+- Citation URL hash 待回填数量。
+- 孤儿别名、项目错配、缺少 submitted 别名三项一致性计数。
+
+不保留无读取入口、无法跨进程聚合的内存指标。后续接入 Prometheus 时，应直接使用多进程安全的正式 exporter，并重新确认 endpoint 耗时和链接检查结果等标签集合。
 
 ### 20.2 日志
 
@@ -1337,7 +1335,6 @@ backend/app/geo_generate/schemas/work_citation_tracking.py
 backend/app/geo_generate/services/work_citation_tracking.py
 backend/app/geo_generate/services/work_citation_files.py
 backend/app/geo_generate/services/work_link_checker.py
-backend/app/geo_generate/services/work_tracking_metrics.py
 backend/app/geo_monitoring/services/citation_urls.py
 backend/app/geo_monitoring/services/collection.py
 backend/app/geo_monitoring/services/fact_normalization.py

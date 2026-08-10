@@ -25,7 +25,6 @@ from app.geo_generate.schemas.work_citation_tracking import (
 )
 from app.geo_generate.services import work_citation_tracking as service
 from app.geo_generate.services import work_citation_files as file_service
-from app.geo_generate.services.work_tracking_metrics import observe_query
 
 
 def require_work_citation_tracking_enabled() -> None:
@@ -55,16 +54,15 @@ def get_citation_tracking_summary(
     platform_codes: list[str] | None = Query(None),
     db: Session = Depends(get_db),
 ) -> dict:
-    with observe_query("summary"):
-        return success(
-            service.get_summary(
-                db,
-                project_id,
-                start_at=start_at,
-                end_at=end_at,
-                platform_codes=platform_codes,
-            )
+    return success(
+        service.get_summary(
+            db,
+            project_id,
+            start_at=start_at,
+            end_at=end_at,
+            platform_codes=platform_codes,
         )
+    )
 
 
 @router.post(
@@ -77,8 +75,7 @@ def create_tracked_works_batch(
     project_id: int = Path(..., ge=1),
     db: Session = Depends(get_db),
 ) -> dict:
-    with observe_query("works_batch_create"):
-        return success(service.create_works_batch(db, project_id, payload))
+    return success(service.create_works_batch(db, project_id, payload))
 
 
 @router.get(
@@ -100,22 +97,21 @@ def list_tracked_works(
     page_size: WorkPageSize = Query(WorkPageSize.TEN),
     db: Session = Depends(get_db),
 ) -> dict:
-    with observe_query("works_list"):
-        items, total = service.list_works(
-            db,
-            project_id,
-            start_at=start_at,
-            end_at=end_at,
-            platform_codes=platform_codes,
-            keyword=keyword,
-            source_name=source_keyword,
-            link_status=link_status,
-            sort_by=sort_by,
-            sort_order=sort_order,
-            page=page,
-            page_size=int(page_size),
-        )
-        return paginate(items, total, page, int(page_size))
+    items, total = service.list_works(
+        db,
+        project_id,
+        start_at=start_at,
+        end_at=end_at,
+        platform_codes=platform_codes,
+        keyword=keyword,
+        source_name=source_keyword,
+        link_status=link_status,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        page=page,
+        page_size=int(page_size),
+    )
+    return paginate(items, total, page, int(page_size))
 
 
 @router.post(
@@ -130,15 +126,14 @@ def import_tracked_works(
 ) -> dict:
     max_bytes = get_settings().WORK_TRACKING_IMPORT_MAX_BYTES
     content = file.file.read(max_bytes + 1)
-    with observe_query("works_import"):
-        return success(
-            file_service.import_works(
-                db,
-                project_id,
-                content=content,
-                filename=file.filename or "",
-            )
+    return success(
+        file_service.import_works(
+            db,
+            project_id,
+            content=content,
+            filename=file.filename or "",
         )
+    )
 
 
 @router.get(
@@ -163,15 +158,14 @@ def download_tracked_work_import_template(
     format: str = Query("xlsx", pattern="^(xls|xlsx)$"),
     db: Session = Depends(get_db),
 ) -> Response:
-    with observe_query("works_import_template"):
-        # 先执行项目/租户校验；模板本身不含项目数据。
-        service.ensure_project_access(db, project_id)
-        content, filename, media_type = file_service.build_import_template(format)
-        return Response(
-            content=content,
-            media_type=media_type,
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-        )
+    # 先执行项目/租户校验；模板本身不含项目数据。
+    service.ensure_project_access(db, project_id)
+    content, filename, media_type = file_service.build_import_template(format)
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get(
@@ -198,22 +192,21 @@ def export_tracked_works(
     link_status: str | None = Query(None, pattern="^(normal|invalid)$"),
     db: Session = Depends(get_db),
 ) -> Response:
-    with observe_query("works_export"):
-        content, filename = file_service.build_export_workbook(
-            db,
-            project_id,
-            start_at=start_at,
-            end_at=end_at,
-            platform_codes=platform_codes,
-            keyword=keyword,
-            source_keyword=source_keyword,
-            link_status=link_status,
-        )
-        return Response(
-            content=content,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-        )
+    content, filename = file_service.build_export_workbook(
+        db,
+        project_id,
+        start_at=start_at,
+        end_at=end_at,
+        platform_codes=platform_codes,
+        keyword=keyword,
+        source_keyword=source_keyword,
+        link_status=link_status,
+    )
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get(
@@ -229,17 +222,16 @@ def get_tracked_work_detail(
     platform_codes: list[str] | None = Query(None),
     db: Session = Depends(get_db),
 ) -> dict:
-    with observe_query("work_detail"):
-        return success(
-            service.get_work_detail(
-                db,
-                project_id,
-                work_id,
-                start_at=start_at,
-                end_at=end_at,
-                platform_codes=platform_codes,
-            )
+    return success(
+        service.get_work_detail(
+            db,
+            project_id,
+            work_id,
+            start_at=start_at,
+            end_at=end_at,
+            platform_codes=platform_codes,
         )
+    )
 
 
 @router.get(
@@ -257,18 +249,17 @@ def list_tracked_work_citations(
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> dict:
-    with observe_query("work_citations"):
-        items, total = service.list_work_citations(
-            db,
-            project_id,
-            work_id,
-            start_at=start_at,
-            end_at=end_at,
-            platform_codes=platform_codes,
-            page=page,
-            page_size=page_size,
-        )
-        return paginate(items, total, page, page_size)
+    items, total = service.list_work_citations(
+        db,
+        project_id,
+        work_id,
+        start_at=start_at,
+        end_at=end_at,
+        platform_codes=platform_codes,
+        page=page,
+        page_size=page_size,
+    )
+    return paginate(items, total, page, page_size)
 
 
 @router.delete(
@@ -281,6 +272,5 @@ def delete_tracked_work(
     work_id: int = Path(..., ge=1),
     db: Session = Depends(get_db),
 ) -> dict:
-    with observe_query("work_delete"):
-        service.delete_work(db, project_id, work_id)
-        return success({"work_id": work_id, "deleted": True})
+    service.delete_work(db, project_id, work_id)
+    return success({"work_id": work_id, "deleted": True})

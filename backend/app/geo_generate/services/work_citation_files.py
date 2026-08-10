@@ -20,10 +20,6 @@ from app.geo_generate.schemas.work_citation_tracking import (
     TrackedWorkCreateInput,
 )
 from app.geo_generate.services import work_citation_tracking as tracking
-from app.geo_generate.services.work_tracking_metrics import (
-    record_export_events,
-    record_import_rows,
-)
 
 
 XLS_SIGNATURE = bytes.fromhex("D0CF11E0A1B11AE1")
@@ -257,14 +253,8 @@ def import_works(
     content: bytes,
     filename: str,
 ) -> dict:
-    items: list[TrackedWorkCreateInput] = []
-    try:
-        items = parse_import_file(content, filename=filename)
-        result = tracking.create_works(db, project_id, items)
-    except Exception:
-        record_import_rows("failed", len(items))
-        raise
-    record_import_rows("success", len(items))
+    items = parse_import_file(content, filename=filename)
+    result = tracking.create_works(db, project_id, items)
     result.update({"file_name": filename, "parsed_row_count": len(items)})
     return result
 
@@ -378,8 +368,6 @@ def build_export_workbook(
         platform_codes=platform_codes,
         max_events=settings.WORK_TRACKING_EXPORT_MAX_EVENTS,
     )
-    record_export_events(len(citation_rows))
-
     workbook = openpyxl.Workbook()
     summary = workbook.active
     summary.title = "作品汇总"

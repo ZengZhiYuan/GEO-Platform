@@ -23,7 +23,6 @@ from app.core.timezone import now_store, to_store
 from app.geo_generate.models import TrackedWork, TrackedWorkUrlAlias
 from app.geo_monitoring.models import DomainSourceType
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
-from app.geo_generate.services.work_tracking_metrics import record_link_check
 
 
 _PUBLISHED_AT_SOURCE_PRIORITY = {
@@ -407,7 +406,6 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
         ).one_or_none()
         db.commit()
         if claimed is None:
-            record_link_check("not_due")
             return
         source_url = str(claimed[0])
         expected_version = int(claimed[1])
@@ -442,7 +440,6 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
             or work.url_match_hash != expected_hash
             or work.next_check_at != lease_until
         ):
-            record_link_check("stale")
             return
         work.last_checked_at = checked_at
         work.check_error_code = error_code
@@ -458,7 +455,6 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
             else:
                 work.link_status = previous_status
             db.commit()
-            record_link_check(error_code or "request_failed")
             return
         work.last_http_status = result.status_code
         work.resolved_url = result.final_url
@@ -540,12 +536,3 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
                     )
                 )
         db.commit()
-        if 200 <= result.status_code < 300:
-            metric_result = "normal"
-        elif result.status_code in {404, 410}:
-            metric_result = "not_found"
-        elif result.status_code in {401, 403, 405, 429}:
-            metric_result = "reachable_restricted"
-        else:
-            metric_result = "http_error"
-        record_link_check(metric_result)
