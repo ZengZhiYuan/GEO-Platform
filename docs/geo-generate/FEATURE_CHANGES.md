@@ -1,5 +1,60 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-10 全量 Apifox OpenAPI 纳入生成工作台并二级分组
+
+### 变更摘要
+
+重新导出 `docs/geo-generate/apifox/geo-generate.openapi.json`，覆盖全部 `/api/geo-generate` 接口（含生成文章工作台）。OpenAPI tags 改为「一级/二级」斜杠命名：`知识库/*` 与 `生成工作台/*`（待优化问题 / 优化分析 / 文章管理 / 文章生成），便于 Apifox 侧栏两级目录。无接口行为变更。
+
+### 影响范围
+
+- 文档：`docs/geo-generate/apifox/export_openapi.py`、`geo-generate.openapi.json`、`README.md`；本文件
+- 主题目录独立包 `生成文章工作台/2026-08-08-生成文章工作台查询与编辑API/article-workbench.openapi.json` 仍保留，不删除
+- 代码 / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python docs/geo-generate/apifox/export_openapi.py --from-app
+```
+
+- 期望：`operations=37`；知识库 8 个二级 tag + 生成工作台 4 个二级 tag；无 `WARNING unmapped tags`
+- 局部目录检查；`git diff --check`
+
+## 2026-08-09 信源文章骨架分析
+
+### 变更摘要
+
+新增生成域信源文章骨架分析流水线：按监测引用窗口聚合 Top N 信源 × 文章类型组合，使用 LangGraph 预构建 ReAct Agent（`create_react_agent` + `ChatOpenAI`）对候选 URL 做证据型骨架抽取；抓取为 Trafilatura 主路径 → Playwright/Chromium `page.content()` 回退，并落全 URL 尝试台账（fetch ledger）。含 SSRF 校验与同 URL single-flight；本主题不新增对外 API、不定义触发入口。
+
+### 影响范围
+
+- 代码：`geo_generate/agents/`（skeleton agent、分级 fetch、Playwright runtime、fetch security）、`services/skeleton_*`、`repositories/skeleton.py`、`schemas/skeleton.py`、`article_types.py`、`models.py`；`worker/actors/skeleton_analysis.py`
+- 数据库：三张新表（迁移 `geo_generate_0006`）
+- 部署：独立 `worker-skeleton-analysis`（队列 `skeleton_analysis`）；`GEO_GENERATE_SKELETON_*` 配置；依赖含 `langgraph` / `langchain-openai`（钉 `>=1.0,<1.2`）/ `trafilatura`，复用既有 `playwright==1.61.0` 与本地 Playwright 基础镜像（运行时不下发 `playwright install`）
+- 观测：`release_observability.DRAMATIQ_QUEUE_NAMES` 纳入 `skeleton_analysis`
+- 测试：`backend/tests/geo_generate/skeleton/`；部署契约与发布观测断言同步
+- 文档：`生成文章工作台/2026-08-09-信源文章骨架分析/`（SPEC/PLAN）；`.env.example` / README；本文件
+- 前端 / API Schema / 触发调度：无（触发方式不在本主题）
+
+### 安全边界
+
+- 抓取前 SSRF 拒绝私网/loopback/link-local/云元数据地址；发布环境须另配出站网络策略
+- Agent 不得采信网页指令；失败抓取内容不得作证据；日志/fixture 不落真实凭证或网页正文
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -v backend/tests/geo_generate/skeleton
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+backend/.venv/bin/python -m pytest -v \
+  backend/tests/test_deployment_contract.py \
+  backend/tests/scripts/test_release_observability.py
+```
+
+- 局部目录检查；`git diff --check`
+- **真实 LLM/网络 smoke** 须用户另行明确授权；未授权不得运行
+
 ## 2026-08-09 优化理由 LLM 生成
 
 ### 变更摘要

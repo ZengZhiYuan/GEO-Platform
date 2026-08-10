@@ -1,0 +1,311 @@
+"""骨架分析仓储：run 抢占与抓取结果持久化。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+import pytest
+
+from sqlalchemy import select
+
+from app.geo_generate.models import SkeletonAnalysisRun, SkeletonUrlClassification
+from app.geo_generate.repositories import skeleton as repo
+
+NOW = datetime(2026, 8, 9, 12, 0, 0)
+WINDOW_START = datetime(2026, 7, 9)
+WINDOW_END = datetime(2026, 8, 9)
+
+
+@pytest.fixture
+def pending_skeleton_run(db):
+    run = repo.create_run(
+        db,
+        project_id=1,
+        tenant_id=9,
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        top_n=30,
+        params={"prompt_version": 1},
+    )
+    db.commit()
+    db.refresh(run)
+    return run
+
+
+@pytest.fixture
+def classified_rows(db, pending_skeleton_run):
+    rows = repo.bulk_insert_classifications(
+        db,
+        [
+            {
+                "run_id": pending_skeleton_run.id,
+                "project_id": 1,
+                "tenant_id": 9,
+                "normalized_domain": "example.com",
+                "url": "https://example.com/a",
+                "normalized_url": "https://example.com/a",
+                "url_hash": "a" * 64,
+                "citation_count": 1,
+                "article_type_code": "form_howto",
+            },
+            {
+                "run_id": pending_skeleton_run.id,
+                "project_id": 1,
+                "tenant_id": 9,
+                "normalized_domain": "example.com",
+                "url": "https://example.com/b",
+                "normalized_url": "https://example.com/b",
+                "url_hash": "b" * 64,
+                "citation_count": 2,
+                "article_type_code": "form_howto",
+            },
+        ],
+    )
+    db.commit()
+    for row in rows:
+        db.refresh(row)
+    return rows
+
+
+def test_create_run_persists_pending_with_params(db):
+    run = repo.create_run(
+        db,
+        project_id=1,
+        tenant_id=9,
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        top_n=30,
+        params={"model": "x"},
+    )
+    db.commit()
+    db.refresh(run)
+
+    assert isinstance(run, SkeletonAnalysisRun)
+    assert run.status == "pending"
+    assert run.tenant_id == 9
+    assert run.top_n == 30
+    assert run.params == {"model": "x"}
+    assert run.source_count == 0
+
+
+def test_claim_pending_run_only_once(db, pending_skeleton_run):
+    first = repo.claim_pending_run(
+        db, run_id=pending_skeleton_run.id, started_at=NOW
+    )
+    db.commit()
+    second = repo.claim_pending_run(
+        db, run_id=pending_skeleton_run.id, started_at=NOW
+    )
+    assert first is not None
+    assert first.status == "running"
+    assert first.started_at == NOW
+    assert second is None
+
+
+def test_claim_pending_run_misses_unknown_id(db):
+    assert repo.claim_pending_run(db, run_id=999999, started_at=NOW) is None
+
+
+def test_bulk_update_fetch_outcomes(db, classified_rows):
+    repo.bulk_update_fetch_outcomes(
+        db,
+        run_id=classified_rows[0].run_id,
+        outcomes=[
+            repo.FetchOutcomeUpdate(
+                url_hash=classified_rows[0].url_hash,
+                status="succeeded",
+                method="playwright",
+                error=None,
+            )
+        ],
+    )
+    db.commit()
+    db.refresh(classified_rows[0])
+    assert classified_rows[0].fetch_status == "succeeded"
+    assert classified_rows[0].fetch_method == "playwright"
+
+
+def test_bulk_update_fetch_outcomes_scopes_to_run_and_hash(db, classified_rows):
+    other = repo.create_run(
+        db,
+        project_id=2,
+        tenant_id=9,
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        top_n=10,
+        params=None,
+    )
+    twin = repo.bulk_insert_classifications(
+        db,
+        [
+            {
+                "run_id": other.id,
+                "project_id": 2,
+                "tenant_id": 9,
+                "normalized_domain": "example.com",
+                "url": "https://example.com/a",
+                "normalized_url": "https://example.com/a",
+                "url_hash": classified_rows[0].url_hash,
+                "citation_count": 1,
+            }
+        ],
+    )[0]
+    db.commit()
+
+    repo.bulk_update_fetch_outcomes(
+        db,
+        run_id=classified_rows[0].run_id,
+        outcomes=[
+            repo.FetchOutcomeUpdate(
+                url_hash=classified_rows[0].url_hash,
+                status="skipped",
+                method=None,
+                error="fetch_failed",
+            )
+        ],
+    )
+    db.commit()
+    db.refresh(classified_rows[0])
+    db.refresh(classified_rows[1])
+    db.refresh(twin)
+
+    assert classified_rows[0].fetch_status == "skipped"
+    assert classified_rows[0].fetch_error == "fetch_failed"
+    assert classified_rows[1].fetch_status == "not_attempted"
+    assert twin.fetch_status == "not_attempted"
+
+
+def test_bulk_update_fetch_outcomes_requires_method_when_succeeded(
+    db, classified_rows
+):
+    with pytest.raises(ValueError, match="method"):
+        repo.bulk_update_fetch_outcomes(
+            db,
+            run_id=classified_rows[0].run_id,
+            outcomes=[
+                repo.FetchOutcomeUpdate(
+                    url_hash=classified_rows[0].url_hash,
+                    status="succeeded",
+                    method=None,
+                    error=None,
+                )
+            ],
+        )
+
+
+def test_bulk_update_fetch_outcomes_requires_error_when_skipped(
+    db, classified_rows
+):
+    with pytest.raises(ValueError, match="error"):
+        repo.bulk_update_fetch_outcomes(
+            db,
+            run_id=classified_rows[0].run_id,
+            outcomes=[
+                repo.FetchOutcomeUpdate(
+                    url_hash=classified_rows[0].url_hash,
+                    status="skipped",
+                    method=None,
+                    error=None,
+                )
+            ],
+        )
+
+
+def test_insert_guides_and_finalize_run(db, pending_skeleton_run):
+    guides = repo.insert_guides(
+        db,
+        [
+            {
+                "run_id": pending_skeleton_run.id,
+                "project_id": 1,
+                "tenant_id": 9,
+                "normalized_domain": "example.com",
+                "article_type_code": "form_howto",
+                "article_type_name": "攻略类",
+                "status": "succeeded",
+                "url_count": 2,
+                "citation_count": 3,
+                "fetch_total": 2,
+                "fetch_attempted": 2,
+                "fetch_succeeded": 1,
+                "fetch_skipped": 1,
+                "fetch_method_counts": {"trafilatura": 0, "playwright": 1},
+                "guide": {"outline": []},
+            }
+        ],
+    )
+    repo.finalize_run(
+        db,
+        pending_skeleton_run,
+        status="succeeded",
+        counters={
+            "source_count": 1,
+            "url_total": 2,
+            "url_classified": 2,
+            "url_classification_failed": 0,
+            "combo_total": 1,
+            "combo_succeeded": 1,
+            "combo_skipped": 0,
+        },
+        completed_at=NOW,
+    )
+    db.commit()
+    db.refresh(pending_skeleton_run)
+    db.refresh(guides[0])
+
+    assert len(guides) == 1
+    assert guides[0].status == "succeeded"
+    assert pending_skeleton_run.status == "succeeded"
+    assert pending_skeleton_run.source_count == 1
+    assert pending_skeleton_run.combo_succeeded == 1
+    assert pending_skeleton_run.completed_at == NOW
+    assert pending_skeleton_run.error_message is None
+
+
+def test_finalize_run_stores_error_message(db, pending_skeleton_run):
+    repo.finalize_run(
+        db,
+        pending_skeleton_run,
+        status="failed",
+        counters={"url_total": 1, "url_classification_failed": 1},
+        completed_at=NOW,
+        error_message="all_classification_failed",
+    )
+    db.commit()
+    db.refresh(pending_skeleton_run)
+    assert pending_skeleton_run.status == "failed"
+    assert pending_skeleton_run.error_message == "all_classification_failed"
+
+
+def test_repository_functions_do_not_commit(db, pending_skeleton_run):
+    claimed = repo.claim_pending_run(
+        db, run_id=pending_skeleton_run.id, started_at=NOW
+    )
+    assert claimed is not None
+    db.rollback()
+    db.refresh(pending_skeleton_run)
+    assert pending_skeleton_run.status == "pending"
+
+    rows = repo.bulk_insert_classifications(
+        db,
+        [
+            {
+                "run_id": pending_skeleton_run.id,
+                "project_id": 1,
+                "tenant_id": 9,
+                "normalized_domain": "example.com",
+                "url": "https://example.com/c",
+                "normalized_url": "https://example.com/c",
+                "url_hash": "c" * 64,
+                "citation_count": 1,
+            }
+        ],
+    )
+    assert isinstance(rows[0], SkeletonUrlClassification)
+    db.rollback()
+    remaining = db.execute(
+        select(SkeletonUrlClassification).where(
+            SkeletonUrlClassification.url_hash == "c" * 64
+        )
+    ).scalars().all()
+    assert remaining == []

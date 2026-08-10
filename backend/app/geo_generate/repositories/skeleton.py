@@ -1,0 +1,167 @@
+"""信源文章骨架分析仓储：run 创建/抢占与分类、抓取、指南持久化。
+
+所有函数仅 flush，不 commit；短事务边界由 pipeline 控制。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import update
+from sqlalchemy.orm import Session
+
+from app.geo_generate.models import (
+    SkeletonAnalysisRun,
+    SkeletonArticleGuide,
+    SkeletonUrlClassification,
+)
+
+_ALLOWED_COUNTER_FIELDS = frozenset(
+    {
+        "source_count",
+        "url_total",
+        "url_classified",
+        "url_classification_failed",
+        "combo_total",
+        "combo_succeeded",
+        "combo_skipped",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class FetchOutcomeUpdate:
+    """单条 URL 抓取结果更新。"""
+
+    url_hash: str
+    status: str
+    method: str | None
+    error: str | None
+
+
+def create_run(
+    db: Session,
+    *,
+    project_id: int,
+    tenant_id: int,
+    window_start: datetime,
+    window_end: datetime,
+    top_n: int,
+    params: dict | None,
+) -> SkeletonAnalysisRun:
+    row = SkeletonAnalysisRun(
+        project_id=project_id,
+        tenant_id=tenant_id,
+        window_start=window_start,
+        window_end=window_end,
+        top_n=top_n,
+        params=params,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def claim_pending_run(
+    db: Session,
+    *,
+    run_id: int,
+    started_at: datetime,
+) -> SkeletonAnalysisRun | None:
+    """条件抢占 pending → running；影响行数不为 1 时返回 None。"""
+    result = db.execute(
+        update(SkeletonAnalysisRun)
+        .where(
+            SkeletonAnalysisRun.id == run_id,
+            SkeletonAnalysisRun.status == "pending",
+        )
+        .values(status="running", started_at=started_at)
+    )
+    if int(result.rowcount or 0) != 1:
+        return None
+    db.flush()
+    run = db.get(SkeletonAnalysisRun, run_id)
+    if run is not None:
+        # Core UPDATE 的 synchronize_session 可能不同步全部列；显式 refresh 保证返回值完整。
+        db.refresh(run)
+    return run
+
+
+def bulk_insert_classifications(
+    db: Session,
+    rows: list[dict[str, Any]],
+) -> list[SkeletonUrlClassification]:
+    created = [SkeletonUrlClassification(**fields) for fields in rows]
+    db.add_all(created)
+    db.flush()
+    return created
+
+
+def bulk_update_fetch_outcomes(
+    db: Session,
+    *,
+    run_id: int,
+    outcomes: list[FetchOutcomeUpdate],
+) -> None:
+    """按 run_id + url_hash 更新抓取台账；succeeded 必须带 method，skipped 必须带 error。"""
+    for outcome in outcomes:
+        _validate_fetch_outcome(outcome)
+        db.execute(
+            update(SkeletonUrlClassification)
+            .where(
+                SkeletonUrlClassification.run_id == run_id,
+                SkeletonUrlClassification.url_hash == outcome.url_hash,
+            )
+            .values(
+                fetch_status=outcome.status,
+                fetch_method=outcome.method,
+                fetch_error=outcome.error,
+            )
+        )
+    db.flush()
+
+
+def insert_guides(
+    db: Session,
+    rows: list[dict[str, Any]],
+) -> list[SkeletonArticleGuide]:
+    created = [SkeletonArticleGuide(**fields) for fields in rows]
+    db.add_all(created)
+    db.flush()
+    return created
+
+
+def finalize_run(
+    db: Session,
+    run: SkeletonAnalysisRun,
+    *,
+    status: str,
+    counters: dict[str, int],
+    completed_at: datetime,
+    error_message: str | None = None,
+) -> SkeletonAnalysisRun:
+    unknown = set(counters) - _ALLOWED_COUNTER_FIELDS
+    if unknown:
+        raise ValueError(f"unsupported finalize counters: {sorted(unknown)}")
+    run.status = status
+    run.completed_at = completed_at
+    run.error_message = error_message
+    for key, value in counters.items():
+        setattr(run, key, value)
+    db.add(run)
+    db.flush()
+    return run
+
+
+def _validate_fetch_outcome(outcome: FetchOutcomeUpdate) -> None:
+    if outcome.status == "succeeded":
+        if not outcome.method:
+            raise ValueError("succeeded fetch outcome requires method")
+        return
+    if outcome.status == "skipped":
+        if not outcome.error:
+            raise ValueError("skipped fetch outcome requires controlled error code")
+        return
+    raise ValueError(f"unsupported fetch outcome status: {outcome.status!r}")

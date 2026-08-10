@@ -1,0 +1,847 @@
+"""信源文章骨架分析编排：run 创建、状态机与短事务边界。"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import socket
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+import httpx
+from sqlalchemy.orm import Session
+
+from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
+from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
+from app.geo_generate.agents.fetch_tool import FetchOutcome, TieredUrlFetcher, extract_with_trafilatura
+from app.geo_generate.agents.playwright_runtime import PlaywrightRuntime
+from app.geo_generate.agents.skeleton_agent import (
+    ComboInput,
+    ComboResult,
+    ComboUrlInput,
+    analyze_combo,
+    build_skeleton_chat_model,
+)
+from app.geo_generate.agents.skeleton_prompts import SKELETON_PROMPT_VERSION
+from app.geo_generate.article_types import get_skeleton_article_type
+from app.geo_generate.models import SkeletonAnalysisRun
+from app.geo_generate.repositories import skeleton as skeleton_repo
+from app.geo_generate.services.llm import GenerateLlm
+from app.geo_generate.services.skeleton_citations import (
+    CitedUrl,
+    SourceGroup,
+    load_top_source_groups,
+)
+from app.geo_generate.services.skeleton_classification import (
+    CLASSIFICATION_PROMPT_VERSION,
+    classify_source_urls,
+)
+from app.geo_monitoring.models import MonitorProject
+
+logger = logging.getLogger(__name__)
+
+FetcherFactory = Callable[..., Any]
+
+
+async def _gather_combos_bounded(
+    items: list[_ComboWork],
+    worker: Callable[[_ComboWork], Any],
+    *,
+    limit: int,
+) -> list[_ComboOutcome]:
+    """受控并发执行 combo worker；等全部结束后再按输入顺序返回或抛出首个异常。
+
+    与 ``gather_bounded`` 不同：使用 ``return_exceptions=True``，避免首个失败
+    使调用方过早进入 finally 并关闭仍被兄弟 worker 使用的共享 runtime/httpx。
+    """
+    if limit <= 0:
+        raise ValueError("limit must be a positive integer")
+    semaphore = asyncio.Semaphore(limit)
+
+    async def run_one(item: _ComboWork) -> _ComboOutcome:
+        async with semaphore:
+            return await worker(item)
+
+    results = await asyncio.gather(
+        *(run_one(item) for item in items),
+        return_exceptions=True,
+    )
+    first_error: BaseException | None = None
+    outcomes: list[_ComboOutcome] = []
+    for item in results:
+        if isinstance(item, BaseException):
+            if first_error is None:
+                first_error = item
+            continue
+        outcomes.append(item)
+    if first_error is not None:
+        raise first_error
+    return outcomes
+
+
+@dataclass(frozen=True, slots=True)
+class _ComboWork:
+    normalized_domain: str
+    site_name: str | None
+    article_type_code: str
+    article_type_name: str
+    urls: list[CitedUrl]
+    classification_by_url: dict[str, str]  # url -> url_hash
+
+
+@dataclass(frozen=True, slots=True)
+class _ComboOutcome:
+    work: _ComboWork
+    result: ComboResult
+    fetch_outcomes: list[FetchOutcome]
+    model_name: str | None
+
+
+def _settings_int(settings: Any, name: str, default: int) -> int:
+    value = getattr(settings, name, default)
+    if value is None:
+        return default
+    return int(value)
+
+
+def _settings_str(settings: Any, name: str, default: str = "") -> str:
+    value = getattr(settings, name, default)
+    if value is None:
+        return default
+    return str(value)
+
+
+def _url_hash(normalized_url: str) -> str:
+    return hashlib.sha256(normalized_url.encode("utf-8")).hexdigest()
+
+
+def _resolve_settings(settings: Any | None) -> Any:
+    if settings is not None:
+        return settings
+    from app.core.config import get_settings
+
+    return get_settings()
+
+
+def create_skeleton_run(
+    db: Session,
+    *,
+    project_id: int,
+    now: datetime | None = None,
+    settings: Any | None = None,
+) -> SkeletonAnalysisRun:
+    """创建 pending run 并快照参数；flush 不 commit。"""
+    project = db.get(MonitorProject, project_id)
+    if project is None or project.is_deleted:
+        raise BusinessException(message="项目不存在", code=40400)
+    if project.tenant_id is None:
+        raise BusinessException(message="项目租户未配置", code=40400)
+
+    cfg = _resolve_settings(settings)
+    moment = now or now_store()
+    window_days = _settings_int(cfg, "GEO_GENERATE_SKELETON_WINDOW_DAYS", 30)
+    top_n = _settings_int(cfg, "GEO_GENERATE_SKELETON_TOP_SOURCES", 30)
+    window_end = moment
+    window_start = moment - timedelta(days=window_days)
+
+    classify_model = _settings_str(cfg, "GEO_GENERATE_LLM_MODEL", "").strip()
+    agent_model = _settings_str(cfg, "GEO_GENERATE_SKELETON_LLM_MODEL", "").strip()
+    if not agent_model:
+        agent_model = classify_model
+
+    params = {
+        "classify_model": classify_model,
+        "agent_model": agent_model,
+        "agent_concurrency": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY", 5
+        ),
+        "classify_batch_size": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE", 20
+        ),
+        "agent_max_steps": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS", 60
+        ),
+        "fetch_timeout_seconds": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS", 20
+        ),
+        "playwright_timeout_seconds": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS", 30
+        ),
+        "playwright_concurrency": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY", 2
+        ),
+        "fetch_max_bytes": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES", 2_000_000
+        ),
+        "fetch_max_chars": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS", 8000
+        ),
+        "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
+        "prompt_version": SKELETON_PROMPT_VERSION,
+        "window_days": window_days,
+        "top_n": top_n,
+    }
+
+    return skeleton_repo.create_run(
+        db,
+        project_id=project_id,
+        tenant_id=int(project.tenant_id),
+        window_start=window_start,
+        window_end=window_end,
+        top_n=top_n,
+        params=params,
+    )
+
+
+def run_skeleton_pipeline(
+    *,
+    session_factory: Callable[[], Session],
+    run_id: int,
+    settings: Any | None = None,
+    classify_llm: Any | None = None,
+    agent_model: Any | None = None,
+    fetcher_factory: FetcherFactory | None = None,
+) -> None:
+    """抢占 → Stage A/B → 组合分析 → 短事务落库；未捕获异常标记 failed 后原样抛出。"""
+    cfg = _resolve_settings(settings)
+
+    claimed = _claim_run(session_factory, run_id=run_id)
+    if claimed is None:
+        return
+
+    # Stage A/B 计数：Stage C+ 失败时回填，避免 finalize 后全 0。
+    known_counters: dict[str, int] | None = None
+    try:
+        sources = _load_stage_a(session_factory, claimed)
+        if not sources:
+            _finalize_empty_success(session_factory, run_id=run_id)
+            return
+
+        batch_size = _settings_int(cfg, "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE", 20)
+        llm = classify_llm or GenerateLlm.from_settings(cfg)
+        classify_model_name = _settings_str(cfg, "GEO_GENERATE_LLM_MODEL", "").strip() or None
+
+        code_by_source: list[tuple[SourceGroup, dict[str, str | None]]] = []
+        for source in sources:
+            codes = classify_source_urls(llm, source=source, batch_size=batch_size)
+            code_by_source.append((source, codes))
+
+        classification_rows, counters, combos = _build_classification_plan(
+            claimed=claimed,
+            code_by_source=code_by_source,
+            classify_model_name=classify_model_name,
+        )
+        known_counters = {
+            **counters,
+            "combo_total": 0,
+            "combo_succeeded": 0,
+            "combo_skipped": 0,
+        }
+
+        if counters["url_total"] > 0 and counters["url_classified"] == 0:
+            _persist_all_classification_failed(
+                session_factory,
+                run_id=run_id,
+                rows=classification_rows,
+                counters=counters,
+            )
+            return
+
+        _persist_classifications(session_factory, rows=classification_rows)
+
+        agent_model_name = _settings_str(
+            cfg, "GEO_GENERATE_SKELETON_LLM_MODEL", ""
+        ).strip() or classify_model_name
+        combo_outcomes = _run_combos(
+            combos=combos,
+            settings=cfg,
+            agent_model=agent_model,
+            agent_model_name=agent_model_name,
+            fetcher_factory=fetcher_factory,
+        )
+        _persist_combo_results(
+            session_factory,
+            run_id=run_id,
+            claimed=claimed,
+            counters=counters,
+            combo_outcomes=combo_outcomes,
+            classification_failed=counters["url_classification_failed"],
+        )
+    except Exception as exc:
+        _mark_run_failed(
+            session_factory,
+            run_id=run_id,
+            error=exc,
+            counters=known_counters,
+        )
+        raise
+
+
+def _claim_run(
+    session_factory: Callable[[], Session],
+    *,
+    run_id: int,
+) -> SkeletonAnalysisRun | None:
+    db = session_factory()
+    try:
+        run = skeleton_repo.claim_pending_run(
+            db, run_id=run_id, started_at=now_store()
+        )
+        if run is None:
+            db.rollback()
+            return None
+        db.commit()
+        db.refresh(run)
+        return run
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _load_stage_a(
+    session_factory: Callable[[], Session],
+    run: SkeletonAnalysisRun,
+) -> list[SourceGroup]:
+    db = session_factory()
+    try:
+        return load_top_source_groups(
+            db,
+            project_id=int(run.project_id),
+            window_start=run.window_start,
+            window_end=run.window_end,
+            top_n=int(run.top_n),
+        )
+    finally:
+        db.close()
+
+
+def _finalize_empty_success(
+    session_factory: Callable[[], Session],
+    *,
+    run_id: int,
+) -> None:
+    db = session_factory()
+    try:
+        run = db.get(SkeletonAnalysisRun, run_id)
+        if run is None:
+            return
+        skeleton_repo.finalize_run(
+            db,
+            run,
+            status="succeeded",
+            counters={
+                "source_count": 0,
+                "url_total": 0,
+                "url_classified": 0,
+                "url_classification_failed": 0,
+                "combo_total": 0,
+                "combo_succeeded": 0,
+                "combo_skipped": 0,
+            },
+            completed_at=now_store(),
+            error_message=None,
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _build_classification_plan(
+    *,
+    claimed: SkeletonAnalysisRun,
+    code_by_source: list[tuple[SourceGroup, dict[str, str | None]]],
+    classify_model_name: str | None,
+) -> tuple[list[dict[str, Any]], dict[str, int], list[_ComboWork]]:
+    rows: list[dict[str, Any]] = []
+    url_total = 0
+    url_classified = 0
+    url_classification_failed = 0
+    combo_bucket: dict[tuple[str, str], list[CitedUrl]] = defaultdict(list)
+    site_by_domain: dict[str, str | None] = {}
+    hash_by_url: dict[str, str] = {}
+
+    for source, codes in code_by_source:
+        site_by_domain[source.normalized_domain] = source.site_name
+        for cited in source.urls:
+            url_total += 1
+            code = codes.get(cited.url)
+            if code:
+                url_classified += 1
+                combo_bucket[(source.normalized_domain, code)].append(cited)
+            else:
+                url_classification_failed += 1
+            url_hash = _url_hash(cited.normalized_url)
+            hash_by_url[cited.url] = url_hash
+            rows.append(
+                {
+                    "run_id": int(claimed.id),
+                    "project_id": int(claimed.project_id),
+                    "tenant_id": claimed.tenant_id,
+                    "normalized_domain": source.normalized_domain,
+                    "site_name": source.site_name,
+                    "url": cited.url,
+                    "normalized_url": cited.normalized_url,
+                    "url_hash": url_hash,
+                    "title": cited.title,
+                    "article_type_code": code,
+                    "citation_count": int(cited.citation_count),
+                    "ai_platform_counts": dict(cited.ai_platform_counts),
+                    "quoted_texts": list(cited.quoted_texts),
+                    "model_name": classify_model_name,
+                    "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
+                }
+            )
+
+    combos: list[_ComboWork] = []
+    for (domain, type_code), urls in sorted(combo_bucket.items()):
+        article_type = get_skeleton_article_type(type_code)
+        if article_type is None:
+            continue
+        combos.append(
+            _ComboWork(
+                normalized_domain=domain,
+                site_name=site_by_domain.get(domain),
+                article_type_code=type_code,
+                article_type_name=article_type.name,
+                urls=urls,
+                classification_by_url={u.url: hash_by_url[u.url] for u in urls},
+            )
+        )
+
+    counters = {
+        "source_count": len(code_by_source),
+        "url_total": url_total,
+        "url_classified": url_classified,
+        "url_classification_failed": url_classification_failed,
+    }
+    return rows, counters, combos
+
+
+def _persist_classifications(
+    session_factory: Callable[[], Session],
+    *,
+    rows: list[dict[str, Any]],
+) -> None:
+    db = session_factory()
+    try:
+        skeleton_repo.bulk_insert_classifications(db, rows)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _persist_all_classification_failed(
+    session_factory: Callable[[], Session],
+    *,
+    run_id: int,
+    rows: list[dict[str, Any]],
+    counters: dict[str, int],
+) -> None:
+    db = session_factory()
+    try:
+        skeleton_repo.bulk_insert_classifications(db, rows)
+        run = db.get(SkeletonAnalysisRun, run_id)
+        if run is None:
+            db.rollback()
+            return
+        skeleton_repo.finalize_run(
+            db,
+            run,
+            status="failed",
+            counters={
+                **counters,
+                "combo_total": 0,
+                "combo_succeeded": 0,
+                "combo_skipped": 0,
+            },
+            completed_at=now_store(),
+            error_message="all_url_classification_failed",
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+class _RecordingFetcher:
+    """包装 fetcher，收集 per-URL 台账供落库。"""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.outcomes: list[FetchOutcome] = []
+
+    async def fetch_once(self, url: str) -> FetchOutcome:
+        outcome = await self._inner.fetch_once(url)
+        self.outcomes.append(outcome)
+        return outcome
+
+
+async def _default_dns_resolver(host: str) -> list[str]:
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    return list({info[4][0] for info in infos})
+
+
+def _run_combos(
+    *,
+    combos: list[_ComboWork],
+    settings: Any,
+    agent_model: Any | None,
+    agent_model_name: str | None,
+    fetcher_factory: FetcherFactory | None,
+) -> list[_ComboOutcome]:
+    if not combos:
+        return []
+    return asyncio.run(
+        _run_combos_async(
+            combos=combos,
+            settings=settings,
+            agent_model=agent_model,
+            agent_model_name=agent_model_name,
+            fetcher_factory=fetcher_factory,
+        )
+    )
+
+
+async def _run_combos_async(
+    *,
+    combos: list[_ComboWork],
+    settings: Any,
+    agent_model: Any | None,
+    agent_model_name: str | None,
+    fetcher_factory: FetcherFactory | None,
+) -> list[_ComboOutcome]:
+    concurrency = _settings_int(settings, "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY", 5)
+    max_steps = _settings_int(settings, "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS", 60)
+    fetch_timeout = float(
+        _settings_int(settings, "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS", 20)
+    )
+    playwright_timeout = float(
+        _settings_int(settings, "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS", 30)
+    )
+    playwright_concurrency = _settings_int(
+        settings, "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY", 2
+    )
+    max_bytes = _settings_int(settings, "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES", 2_000_000)
+    max_chars = _settings_int(settings, "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS", 8000)
+    executable = _settings_str(
+        settings, "GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH", ""
+    ).strip() or None
+
+    model = agent_model or build_skeleton_chat_model(settings)
+
+    # run 级 Chromium：网络 SSRF 策略挂全量 URL；组合白名单仍由各 combo fetcher 强制。
+    run_urls = {item.url for work in combos for item in work.urls}
+    runtime_policy = UrlSecurityPolicy(run_urls, _default_dns_resolver)
+    runtime = PlaywrightRuntime(
+        timeout_seconds=playwright_timeout,
+        concurrency=playwright_concurrency,
+        executable_path=executable,
+        max_html_bytes=max_bytes,
+        security_policy=runtime_policy,
+    )
+
+    timeout = httpx.Timeout(fetch_timeout)
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=False,
+            timeout=timeout,
+        ) as http_client:
+
+            async def worker(work: _ComboWork) -> _ComboOutcome:
+                article_type = get_skeleton_article_type(work.article_type_code)
+                assert article_type is not None
+                allowed = {item.url for item in work.urls}
+                policy = UrlSecurityPolicy(allowed, _default_dns_resolver)
+                if fetcher_factory is not None:
+                    inner = fetcher_factory(
+                        runtime=runtime,
+                        security_policy=policy,
+                        http_client=http_client,
+                        allowed_urls=allowed,
+                    )
+                else:
+                    inner = TieredUrlFetcher(
+                        http_client=http_client,
+                        extractor=extract_with_trafilatura,
+                        playwright_runtime=runtime,
+                        security_policy=policy,
+                        max_bytes=max_bytes,
+                        max_chars=max_chars,
+                    )
+                fetcher = _RecordingFetcher(inner)
+                combo = ComboInput(
+                    normalized_domain=work.normalized_domain,
+                    site_name=work.site_name or work.normalized_domain,
+                    article_type=article_type,
+                    urls=[
+                        ComboUrlInput(
+                            url=item.url,
+                            title=item.title,
+                            citation_count=item.citation_count,
+                            ai_platform_counts=dict(item.ai_platform_counts),
+                            quoted_texts=list(item.quoted_texts),
+                        )
+                        for item in work.urls
+                    ],
+                )
+                result = await analyze_combo(
+                    combo=combo,
+                    model=model,
+                    fetcher=fetcher,
+                    max_steps=max_steps,
+                )
+                return _ComboOutcome(
+                    work=work,
+                    result=result,
+                    fetch_outcomes=list(fetcher.outcomes),
+                    model_name=agent_model_name,
+                )
+
+            return await _gather_combos_bounded(
+                combos, worker, limit=concurrency
+            )
+    finally:
+        await runtime.aclose()
+
+
+def _normalize_method_counts(raw: dict[str, int] | None) -> dict[str, int]:
+    counts = dict(raw or {})
+    return {
+        "trafilatura": int(counts.get("trafilatura", 0)),
+        "playwright": int(counts.get("playwright", 0)),
+    }
+
+
+def _merge_platform_counts(urls: list[CitedUrl]) -> dict[str, int]:
+    merged: dict[str, int] = defaultdict(int)
+    for item in urls:
+        for platform, count in item.ai_platform_counts.items():
+            merged[platform] += int(count)
+    return dict(merged)
+
+
+def _fetch_outcome_updates(
+    work: _ComboWork,
+    outcomes: list[FetchOutcome],
+) -> list[skeleton_repo.FetchOutcomeUpdate]:
+    updates: list[skeleton_repo.FetchOutcomeUpdate] = []
+    for outcome in outcomes:
+        url_hash = work.classification_by_url.get(outcome.url)
+        if not url_hash:
+            continue
+        if outcome.ok and outcome.method:
+            updates.append(
+                skeleton_repo.FetchOutcomeUpdate(
+                    url_hash=url_hash,
+                    status="succeeded",
+                    method=outcome.method,
+                    error=None,
+                )
+            )
+            continue
+        error = outcome.fallback_error or outcome.primary_error or "fetch_failed"
+        updates.append(
+            skeleton_repo.FetchOutcomeUpdate(
+                url_hash=url_hash,
+                status="skipped",
+                method=None,
+                error=error[:64],
+            )
+        )
+    return updates
+
+
+def _guide_row(
+    *,
+    claimed: SkeletonAnalysisRun,
+    outcome: _ComboOutcome,
+) -> dict[str, Any]:
+    work = outcome.work
+    result = outcome.result
+    summary = result.fetch_summary
+    guide_payload = None
+    evidence = None
+    if result.status == "succeeded" and result.output is not None:
+        guide_payload = result.output.skeleton.model_dump()
+        evidence = result.output.evidence_summary
+    return {
+        "run_id": int(claimed.id),
+        "project_id": int(claimed.project_id),
+        "tenant_id": claimed.tenant_id,
+        "normalized_domain": work.normalized_domain,
+        "site_name": work.site_name,
+        "article_type_code": work.article_type_code,
+        "article_type_name": work.article_type_name,
+        "status": result.status,
+        "skip_reason": result.skip_reason,
+        "url_count": len(work.urls),
+        "citation_count": sum(int(u.citation_count) for u in work.urls),
+        "ai_platform_counts": _merge_platform_counts(work.urls),
+        "fetch_total": summary.total,
+        "fetch_attempted": summary.attempted,
+        "fetch_succeeded": summary.succeeded,
+        "fetch_skipped": summary.skipped,
+        "fetch_method_counts": _normalize_method_counts(summary.method_counts),
+        "guide": guide_payload,
+        "evidence_summary": evidence,
+        "model_name": outcome.model_name,
+        "prompt_version": SKELETON_PROMPT_VERSION,
+    }
+
+
+def _resolve_run_status(
+    *,
+    classification_failed: int,
+    combo_succeeded: int,
+    combo_skipped: int,
+    combo_total: int,
+) -> str:
+    if combo_total == 0 or combo_succeeded == 0:
+        return "failed"
+    if classification_failed > 0 or combo_skipped > 0:
+        return "partial_success"
+    return "succeeded"
+
+
+def _persist_combo_results(
+    session_factory: Callable[[], Session],
+    *,
+    run_id: int,
+    claimed: SkeletonAnalysisRun,
+    counters: dict[str, int],
+    combo_outcomes: list[_ComboOutcome],
+    classification_failed: int,
+) -> None:
+    fetch_updates: list[skeleton_repo.FetchOutcomeUpdate] = []
+    guide_rows: list[dict[str, Any]] = []
+    combo_succeeded = 0
+    combo_skipped = 0
+    for item in combo_outcomes:
+        if item.result.status == "succeeded":
+            combo_succeeded += 1
+        else:
+            combo_skipped += 1
+        fetch_updates.extend(_fetch_outcome_updates(item.work, item.fetch_outcomes))
+        guide_rows.append(_guide_row(claimed=claimed, outcome=item))
+
+    combo_total = len(combo_outcomes)
+    status = _resolve_run_status(
+        classification_failed=classification_failed,
+        combo_succeeded=combo_succeeded,
+        combo_skipped=combo_skipped,
+        combo_total=combo_total,
+    )
+
+    db = session_factory()
+    try:
+        if fetch_updates:
+            skeleton_repo.bulk_update_fetch_outcomes(
+                db, run_id=run_id, outcomes=fetch_updates
+            )
+        if guide_rows:
+            skeleton_repo.insert_guides(db, guide_rows)
+        run = db.get(SkeletonAnalysisRun, run_id)
+        if run is None:
+            db.rollback()
+            return
+        skeleton_repo.finalize_run(
+            db,
+            run,
+            status=status,
+            counters={
+                **counters,
+                "combo_total": combo_total,
+                "combo_succeeded": combo_succeeded,
+                "combo_skipped": combo_skipped,
+            },
+            completed_at=now_store(),
+            error_message=None if status != "failed" else "no_combo_succeeded",
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _controlled_error_message(error: BaseException) -> str:
+    name = error.__class__.__name__
+    detail = str(error).strip().replace("\n", " ")
+    if detail:
+        summary = f"{name}: {detail}"
+    else:
+        summary = name
+    return summary[:500]
+
+
+def _mark_run_failed(
+    session_factory: Callable[[], Session],
+    *,
+    run_id: int,
+    error: BaseException,
+    counters: dict[str, int] | None = None,
+) -> None:
+    """标记 run 失败；若 Stage A/B 已算出计数则回填，避免全 0。"""
+    failed_counters = {
+        "source_count": 0,
+        "url_total": 0,
+        "url_classified": 0,
+        "url_classification_failed": 0,
+        "combo_total": 0,
+        "combo_succeeded": 0,
+        "combo_skipped": 0,
+    }
+    if counters:
+        for key in failed_counters:
+            if key in counters:
+                failed_counters[key] = int(counters[key])
+
+    db = session_factory()
+    try:
+        run = db.get(SkeletonAnalysisRun, run_id)
+        if run is None:
+            db.rollback()
+            return
+        skeleton_repo.finalize_run(
+            db,
+            run,
+            status="failed",
+            counters=failed_counters,
+            completed_at=now_store(),
+            error_message=_controlled_error_message(error),
+        )
+        db.commit()
+        logger.info(
+            "skeleton pipeline marked failed run_id=%s status=failed",
+            run_id,
+        )
+    except Exception:
+        db.rollback()
+        logger.exception(
+            "skeleton pipeline failed to mark run failed run_id=%s", run_id
+        )
+    finally:
+        db.close()
+
+
+__all__ = [
+    "create_skeleton_run",
+    "run_skeleton_pipeline",
+]

@@ -29,6 +29,7 @@ DRAMATIQ_QUEUE_NAMES = (
     "report",
     "analytics_cache",
     "optimization_analysis",
+    "skeleton_analysis",
 )
 
 

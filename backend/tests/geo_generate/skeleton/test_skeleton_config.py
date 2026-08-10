@@ -1,0 +1,19 @@
+"""Skeleton analysis Settings defaults (SPEC §9)."""
+
+from app.core.config import Settings
+
+
+def test_skeleton_settings_defaults():
+    settings = Settings(_env_file=None)
+    assert settings.GEO_GENERATE_SKELETON_TOP_SOURCES == 30
+    assert settings.GEO_GENERATE_SKELETON_WINDOW_DAYS == 30
+    assert settings.GEO_GENERATE_SKELETON_AGENT_CONCURRENCY == 5
+    assert settings.GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE == 20
+    assert settings.GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS == 20
+    assert settings.GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS == 30
+    assert settings.GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY == 2
+    assert settings.GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH == ""
+    assert settings.GEO_GENERATE_SKELETON_FETCH_MAX_BYTES == 2_000_000
+    assert settings.GEO_GENERATE_SKELETON_FETCH_MAX_CHARS == 8_000
+    assert settings.GEO_GENERATE_SKELETON_AGENT_MAX_STEPS == 60
+    assert settings.GEO_GENERATE_SKELETON_LLM_MODEL == ""

@@ -3,7 +3,7 @@
   "info": {
     "title": "GEO 生成与分析 API",
     "version": "0.1.0",
-    "description": "从 FastAPI OpenAPI 过滤 `/api/geo-generate` 路径生成，按页面模块拆分 tags（素材库/品牌形象/品牌知识/图片分组/图片库/链接/竞品/处理任务），可直接导入 Apifox（导入数据 → OpenAPI/Swagger，勿选 Apifox 格式）。规格见 docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md；接口说明见 docs/geo-generate/API接口文档.md。"
+    "description": "从 FastAPI OpenAPI 过滤 `/api/geo-generate` 路径生成，按「知识库/*」与「生成工作台/*」两级 tags 分组，可直接导入 Apifox（导入数据 → OpenAPI/Swagger，勿选 Apifox 格式）。说明见 docs/geo-generate/apifox/README.md；接口说明见 docs/geo-generate/API接口文档.md。"
   },
   "servers": [
     {
@@ -13,43 +13,423 @@
   ],
   "tags": [
     {
-      "name": "素材库",
+      "name": "知识库/素材库",
       "description": "目标品牌素材：创建、列表、详情、同步解析（multipart file）、删除受理"
     },
     {
-      "name": "品牌形象",
+      "name": "知识库/品牌形象",
       "description": "目标品牌名称、介绍与 Logo（logo_oss_id）查询与全量保存"
     },
     {
-      "name": "品牌知识",
+      "name": "知识库/品牌知识",
       "description": "整份 Markdown 读写与 AI 归纳同步执行"
     },
     {
-      "name": "图片分组",
+      "name": "知识库/图片分组",
       "description": "项目图片分组：列表、创建、删除空分组"
     },
     {
-      "name": "图片库",
+      "name": "知识库/图片库",
       "description": "统一图片（目标品牌/竞品按 brand_id）：创建、列表、详情、批量删除"
     },
     {
-      "name": "链接",
+      "name": "知识库/链接",
       "description": "目标品牌链接：创建、列表、删除"
     },
     {
-      "name": "竞品",
-      "description": "竞品信息：创建/恢复、列表、详情、编辑、删除、同步关注竞品"
+      "name": "知识库/竞品",
+      "description": "竞品信息：创建/恢复、列表、详情、编辑、删除、同步关注竞品、智能别名"
     },
     {
-      "name": "处理任务",
+      "name": "知识库/处理任务",
       "description": "统一处理任务列表与详情查询"
+    },
+    {
+      "name": "生成工作台/待优化问题",
+      "description": "创作向导第一步：当前成功分析批次的完整待优化问题"
+    },
+    {
+      "name": "生成工作台/优化分析",
+      "description": "人工触发优化分析（异步投递）"
+    },
+    {
+      "name": "生成工作台/文章管理",
+      "description": "文章分页列表、详情回显、completed 保存、软删"
+    },
+    {
+      "name": "生成工作台/文章生成",
+      "description": "发布配置候选与批量生成文章（骨架）"
     }
   ],
   "paths": {
+    "/api/geo-generate/projects/{project_id}/article-config-candidates": {
+      "post": {
+        "tags": [
+          "生成工作台/文章生成"
+        ],
+        "summary": "获取发布配置候选（骨架，未接入返回 50342）",
+        "operationId": "get_article_config_candidates_api_geo_generate_projects__project_id__article_config_candidates_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true,
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArticleConfigCandidatesRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Article Config Candidates Api Geo Generate Projects  Project Id  Article Config Candidates Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/geo-generate/projects/{project_id}/articles": {
+      "get": {
+        "tags": [
+          "生成工作台/文章管理"
+        ],
+        "summary": "文章分页列表",
+        "operationId": "list_articles_api_geo_generate_projects__project_id__articles_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "keyword",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true,
+              "title": "Keyword"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ArticleStatus",
+              "nullable": true,
+              "title": "Status"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 10,
+              "title": "Page Size"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true,
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Articles Api Geo Generate Projects  Project Id  Articles Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/geo-generate/projects/{project_id}/articles/{article_id}": {
+      "get": {
+        "tags": [
+          "生成工作台/文章管理"
+        ],
+        "summary": "文章详情",
+        "operationId": "get_article_api_geo_generate_projects__project_id__articles__article_id__get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "article_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Article Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true,
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Article Api Geo Generate Projects  Project Id  Articles  Article Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "生成工作台/文章管理"
+        ],
+        "summary": "保存文章内容",
+        "operationId": "update_article_api_geo_generate_projects__project_id__articles__article_id__put",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "article_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Article Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true,
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArticleContentUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Article Api Geo Generate Projects  Project Id  Articles  Article Id  Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "生成工作台/文章管理"
+        ],
+        "summary": "删除文章（软删，任意状态）",
+        "operationId": "delete_article_api_geo_generate_projects__project_id__articles__article_id__delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "article_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Article Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true,
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Article Api Geo Generate Projects  Project Id  Articles  Article Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/geo-generate/projects/{project_id}/brand-kb/ai-summaries": {
       "post": {
         "tags": [
-          "品牌知识"
+          "知识库/品牌知识"
         ],
         "summary": "使用勾选素材同步执行 AI 归纳",
         "operationId": "create_ai_summary_api_geo_generate_projects__project_id__brand_kb_ai_summaries_post",
@@ -114,7 +494,7 @@
     "/api/geo-generate/projects/{project_id}/brand-kb/images": {
       "post": {
         "tags": [
-          "图片库"
+          "知识库/图片库"
         ],
         "summary": "批量创建图片并整批确认 OSS",
         "operationId": "create_images_api_geo_generate_projects__project_id__brand_kb_images_post",
@@ -177,7 +557,7 @@
       },
       "get": {
         "tags": [
-          "图片库"
+          "知识库/图片库"
         ],
         "summary": "图片分页列表",
         "operationId": "list_images_api_geo_generate_projects__project_id__brand_kb_images_get",
@@ -276,7 +656,7 @@
     "/api/geo-generate/projects/{project_id}/brand-kb/images/delete": {
       "post": {
         "tags": [
-          "图片库"
+          "知识库/图片库"
         ],
         "summary": "批量软删除图片",
         "operationId": "delete_images_api_geo_generate_projects__project_id__brand_kb_images_delete_post",
@@ -341,7 +721,7 @@
     "/api/geo-generate/projects/{project_id}/brand-kb/images/{image_id}": {
       "get": {
         "tags": [
-          "图片库"
+          "知识库/图片库"
         ],
         "summary": "图片详情",
         "operationId": "get_image_api_geo_generate_projects__project_id__brand_kb_images__image_id__get",
@@ -416,7 +796,7 @@
     "/api/geo-generate/projects/{project_id}/brand-kb/knowledge-items": {
       "get": {
         "tags": [
-          "品牌知识"
+          "知识库/品牌知识"
         ],
         "summary": "查询品牌知识（整份 Markdown）",
         "operationId": "get_knowledge_items_api_geo_generate_projects__project_id__brand_kb_knowledge_items_get",
@@ -469,7 +849,7 @@
       },
       "put": {
         "tags": [
-          "品牌知识"
+          "知识库/品牌知识"
         ],
         "summary": "整体保存品牌知识（整份 Markdown）",
         "operationId": "put_knowledge_items_api_geo_generate_projects__project_id__brand_kb_knowledge_items_put",
@@ -534,7 +914,7 @@
     "/api/geo-generate/projects/{project_id}/brand-kb/links": {
       "post": {
         "tags": [
-          "链接"
+          "知识库/链接"
         ],
         "summary": "创建链接",
         "operationId": "create_link_api_geo_generate_projects__project_id__brand_kb_links_post",
@@ -597,7 +977,7 @@
       },
       "get": {
         "tags": [
-          "链接"
+          "知识库/链接"
         ],
         "summary": "链接分页列表",
         "operationId": "list_links_api_geo_generate_projects__project_id__brand_kb_links_get",
@@ -675,7 +1055,7 @@
     "/api/geo-generate/projects/{project_id}/brand-kb/links/{link_id}": {
       "delete": {
         "tags": [
-          "链接"
+          "知识库/链接"
         ],
         "summary": "删除链接",
         "operationId": "delete_link_api_geo_generate_projects__project_id__brand_kb_links__link_id__delete",
@@ -740,7 +1120,7 @@
     "/api/geo-generate/projects/{project_id}/brand-kb/materials": {
       "post": {
         "tags": [
-          "素材库"
+          "知识库/素材库"
         ],
         "summary": "创建素材并确认 OSS",
         "operationId": "create_material_api_geo_generate_projects__project_id__brand_kb_materials_post",
@@ -803,7 +1183,7 @@
       },
       "get": {
         "tags": [
-          "素材库"
+          "知识库/素材库"
         ],
         "summary": "素材分页列表",
         "operationId": "list_materials_api_geo_generate_projects__project_id__brand_kb_materials_get",
@@ -901,7 +1281,7 @@
     "/api/geo-generate/projects/{project_id}/brand-kb/materials/{material_id}": {
       "get": {
         "tags": [
-          "素材库"
+          "知识库/素材库"
         ],
         "summary": "素材详情",
         "operationId": "get_material_api_geo_generate_projects__project_id__brand_kb_materials__material_id__get",
@@ -964,7 +1344,7 @@
       },
       "delete": {
         "tags": [
-          "素材库"
+          "知识库/素材库"
         ],
         "summary": "受理素材删除",
         "operationId": "delete_material_api_geo_generate_projects__project_id__brand_kb_materials__material_id__delete",
@@ -1029,7 +1409,7 @@
     "/api/geo-generate/projects/{project_id}/brand-kb/materials/{material_id}/parse": {
       "post": {
         "tags": [
-          "素材库"
+          "知识库/素材库"
         ],
         "summary": "同步解析素材",
         "operationId": "parse_material_api_geo_generate_projects__project_id__brand_kb_materials__material_id__parse_post",
@@ -1104,7 +1484,7 @@
     "/api/geo-generate/projects/{project_id}/brand-kb/profile": {
       "get": {
         "tags": [
-          "品牌形象"
+          "知识库/品牌形象"
         ],
         "summary": "查询品牌形象",
         "operationId": "get_profile_api_geo_generate_projects__project_id__brand_kb_profile_get",
@@ -1157,7 +1537,7 @@
       },
       "put": {
         "tags": [
-          "品牌形象"
+          "知识库/品牌形象"
         ],
         "summary": "保存品牌形象",
         "operationId": "put_profile_api_geo_generate_projects__project_id__brand_kb_profile_put",
@@ -1222,7 +1602,7 @@
     "/api/geo-generate/projects/{project_id}/competitors": {
       "get": {
         "tags": [
-          "竞品"
+          "知识库/竞品"
         ],
         "summary": "竞品分页列表",
         "operationId": "list_competitors_api_geo_generate_projects__project_id__competitors_get",
@@ -1308,7 +1688,7 @@
       },
       "post": {
         "tags": [
-          "竞品"
+          "知识库/竞品"
         ],
         "summary": "创建或重新启用竞品信息",
         "operationId": "create_competitor_api_geo_generate_projects__project_id__competitors_post",
@@ -1373,7 +1753,7 @@
     "/api/geo-generate/projects/{project_id}/competitors/generate-aliases": {
       "post": {
         "tags": [
-          "竞品"
+          "知识库/竞品"
         ],
         "summary": "智能生成竞品别名",
         "operationId": "generate_competitor_aliases_api_geo_generate_projects__project_id__competitors_generate_aliases_post",
@@ -1438,7 +1818,7 @@
     "/api/geo-generate/projects/{project_id}/competitors/sync": {
       "post": {
         "tags": [
-          "竞品"
+          "知识库/竞品"
         ],
         "summary": "同步关注竞品",
         "operationId": "sync_watched_competitors_api_geo_generate_projects__project_id__competitors_sync_post",
@@ -1493,7 +1873,7 @@
     "/api/geo-generate/projects/{project_id}/competitors/{competitor_brand_id}": {
       "get": {
         "tags": [
-          "竞品"
+          "知识库/竞品"
         ],
         "summary": "竞品详情",
         "operationId": "get_competitor_api_geo_generate_projects__project_id__competitors__competitor_brand_id__get",
@@ -1556,7 +1936,7 @@
       },
       "put": {
         "tags": [
-          "竞品"
+          "知识库/竞品"
         ],
         "summary": "编辑竞品",
         "operationId": "update_competitor_api_geo_generate_projects__project_id__competitors__competitor_brand_id__put",
@@ -1629,7 +2009,7 @@
       },
       "delete": {
         "tags": [
-          "竞品"
+          "知识库/竞品"
         ],
         "summary": "删除竞品知识信息",
         "operationId": "delete_competitor_api_geo_generate_projects__project_id__competitors__competitor_brand_id__delete",
@@ -1691,10 +2071,75 @@
         }
       }
     },
+    "/api/geo-generate/projects/{project_id}/generate-articles": {
+      "post": {
+        "tags": [
+          "生成工作台/文章生成"
+        ],
+        "summary": "批量生成文章（骨架，未接入返回 50343）",
+        "operationId": "create_generated_articles_api_geo_generate_projects__project_id__generate_articles_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true,
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArticleCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Create Generated Articles Api Geo Generate Projects  Project Id  Generate Articles Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/geo-generate/projects/{project_id}/image-groups": {
       "get": {
         "tags": [
-          "图片分组"
+          "知识库/图片分组"
         ],
         "summary": "图片分组列表",
         "operationId": "list_image_groups_api_geo_generate_projects__project_id__image_groups_get",
@@ -1747,7 +2192,7 @@
       },
       "post": {
         "tags": [
-          "图片分组"
+          "知识库/图片分组"
         ],
         "summary": "创建图片分组",
         "operationId": "create_image_group_api_geo_generate_projects__project_id__image_groups_post",
@@ -1812,7 +2257,7 @@
     "/api/geo-generate/projects/{project_id}/image-groups/{group_id}": {
       "delete": {
         "tags": [
-          "图片分组"
+          "知识库/图片分组"
         ],
         "summary": "删除空图片分组",
         "operationId": "delete_image_group_api_geo_generate_projects__project_id__image_groups__group_id__delete",
@@ -1877,7 +2322,7 @@
     "/api/geo-generate/projects/{project_id}/kb-tasks": {
       "get": {
         "tags": [
-          "处理任务"
+          "知识库/处理任务"
         ],
         "summary": "查询统一处理任务列表",
         "operationId": "list_kb_tasks_api_geo_generate_projects__project_id__kb_tasks_get",
@@ -1986,7 +2431,7 @@
     "/api/geo-generate/projects/{project_id}/kb-tasks/{task_id}": {
       "get": {
         "tags": [
-          "处理任务"
+          "知识库/处理任务"
         ],
         "summary": "查询统一处理任务详情",
         "operationId": "get_kb_task_api_geo_generate_projects__project_id__kb_tasks__task_id__get",
@@ -2047,6 +2492,116 @@
           }
         }
       }
+    },
+    "/api/geo-generate/projects/{project_id}/optimization-analysis-runs": {
+      "post": {
+        "tags": [
+          "生成工作台/优化分析"
+        ],
+        "summary": "人工触发优化分析（异步）",
+        "operationId": "create_optimization_analysis_run_api_geo_generate_projects__project_id__optimization_analysis_runs_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true,
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Create Optimization Analysis Run Api Geo Generate Projects  Project Id  Optimization Analysis Runs Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/geo-generate/projects/{project_id}/optimization-issues": {
+      "get": {
+        "tags": [
+          "生成工作台/待优化问题"
+        ],
+        "summary": "查询待优化问题（创作向导第一步）",
+        "operationId": "list_optimization_issues_api_geo_generate_projects__project_id__optimization_issues_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true,
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Optimization Issues Api Geo Generate Projects  Project Id  Optimization Issues Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2067,6 +2622,126 @@
           "material_ids"
         ],
         "title": "AiSummaryCreate"
+      },
+      "ArticleConfigCandidatesRequest": {
+        "properties": {
+          "optimization_analysis_id": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Optimization Analysis Id"
+          },
+          "optimization_issue_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 5,
+            "minItems": 1,
+            "title": "Optimization Issue Ids"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "optimization_analysis_id",
+          "optimization_issue_ids"
+        ],
+        "title": "ArticleConfigCandidatesRequest"
+      },
+      "ArticleContentUpdate": {
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Title"
+          },
+          "content_markdown": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Content Markdown"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "title",
+          "content_markdown"
+        ],
+        "title": "ArticleContentUpdate"
+      },
+      "ArticleCreateConfig": {
+        "properties": {
+          "publication_source_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Publication Source Id"
+          },
+          "article_type_code": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Article Type Code"
+          },
+          "image_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Image Ids"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "publication_source_id",
+          "article_type_code"
+        ],
+        "title": "ArticleCreateConfig"
+      },
+      "ArticleCreateRequest": {
+        "properties": {
+          "optimization_analysis_id": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Optimization Analysis Id"
+          },
+          "optimization_issue_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 5,
+            "minItems": 1,
+            "title": "Optimization Issue Ids"
+          },
+          "articles": {
+            "items": {
+              "$ref": "#/components/schemas/ArticleCreateConfig"
+            },
+            "type": "array",
+            "maxItems": 5,
+            "minItems": 1,
+            "title": "Articles"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "optimization_analysis_id",
+          "optimization_issue_ids",
+          "articles"
+        ],
+        "title": "ArticleCreateRequest"
+      },
+      "ArticleStatus": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "generating",
+          "completed",
+          "failed"
+        ],
+        "title": "ArticleStatus"
       },
       "Body_parse_material_api_geo_generate_projects__project_id__brand_kb_materials__material_id__parse_post": {
         "properties": {
@@ -2432,6 +3107,7 @@
           "pending",
           "parsing",
           "ready",
+          "used",
           "parse_failed",
           "deleting",
           "deleted",

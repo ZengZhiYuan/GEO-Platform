@@ -113,6 +113,17 @@ services:
       --processes ${OPTIMIZATION_ANALYSIS_WORKER_PROCESSES:-1}
       --threads ${OPTIMIZATION_ANALYSIS_WORKER_THREADS:-1}
 
+  worker-skeleton-analysis:
+    <<: *backend-common
+    init: true
+    image: geo-platform-backend:${APP_IMAGE_TAG:-local}
+    build: *backend-build
+    command: >
+      dramatiq app.worker.actors.skeleton_analysis
+      -Q skeleton_analysis
+      --processes ${SKELETON_ANALYSIS_WORKER_PROCESSES:-1}
+      --threads ${SKELETON_ANALYSIS_WORKER_THREADS:-1}
+
   scheduler:
     <<: *backend-common
     init: true

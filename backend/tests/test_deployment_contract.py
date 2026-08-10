@@ -39,8 +39,8 @@ def assert_background_restarts_are_required(jenkinsfile: str, deploy_stage: str)
 
 
 def assert_running_task_guard_queries_active_work(deploy_stage: str) -> None:
+    # Jenkins 守卫查询活跃 MonitorRun 阶段状态（事实模型下不再查 geo_observation.status）。
     for snippet in (
-        "geo_observation WHERE status = 'running'",
         "geo_monitor_run WHERE collection_status = 'running'",
         "geo_monitor_run WHERE analysis_status = 'running'",
         "geo_monitor_run WHERE report_status = 'running'",
@@ -73,12 +73,14 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
         "worker-analysis:",
         "worker-report:",
         "worker-analytics-cache:",
+        "worker-optimization-analysis:",
+        "worker-skeleton-analysis:",
         "scheduler:",
     ):
         assert service_name in compose
 
     assert "  worker:" not in compose
-    assert compose.count("image: geo-platform-backend") == 6
+    assert compose.count("image: geo-platform-backend") == 8
     assert "postgres:" not in compose
     assert "redis:" not in compose
     assert "env_file:" in compose
@@ -89,10 +91,14 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "dramatiq app.worker.actors.analysis" in compose
     assert "dramatiq app.worker.actors.report" in compose
     assert "dramatiq app.worker.actors.analytics_cache" in compose
+    assert "dramatiq app.worker.actors.optimization_analysis" in compose
+    assert "dramatiq app.worker.actors.skeleton_analysis" in compose
     assert "-Q collection" in compose
     assert "-Q analysis" in compose
     assert "-Q report" in compose
     assert "-Q analytics_cache" in compose
+    assert "-Q optimization_analysis" in compose
+    assert "-Q skeleton_analysis" in compose
     assert "${COLLECTION_WORKER_PROCESSES:-4}" in compose
     assert "${COLLECTION_WORKER_THREADS:-2}" in compose
     assert "${ANALYSIS_WORKER_PROCESSES:-1}" in compose
@@ -101,6 +107,10 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "${REPORT_WORKER_THREADS:-1}" in compose
     assert "${ANALYTICS_CACHE_WORKER_PROCESSES:-1}" in compose
     assert "${ANALYTICS_CACHE_WORKER_THREADS:-1}" in compose
+    assert "${OPTIMIZATION_ANALYSIS_WORKER_PROCESSES:-1}" in compose
+    assert "${OPTIMIZATION_ANALYSIS_WORKER_THREADS:-1}" in compose
+    assert "${SKELETON_ANALYSIS_WORKER_PROCESSES:-1}" in compose
+    assert "${SKELETON_ANALYSIS_WORKER_THREADS:-1}" in compose
     assert "python -m app.scheduler.main" in compose
     assert "REPORT_STORAGE_DIR=/app/backend/data/reports" in compose
     assert "reports_data:/app/backend/data/reports" in compose
@@ -115,6 +125,8 @@ def test_compose_enables_init_reaper_for_backend_services():
         "worker-analysis",
         "worker-report",
         "worker-analytics-cache",
+        "worker-optimization-analysis",
+        "worker-skeleton-analysis",
         "scheduler",
     ):
         pattern = rf"(?ms)^  {service_name}:\n(?:(?!^  [a-zA-Z0-9_-]+:).)*?^    init: true$"
@@ -421,3 +433,17 @@ def test_compose_release_smoke_documents_preflight_and_ready():
     assert "run_production_smoke_test.py" in compose
     assert "mock run" not in compose.lower()
     assert "/api/geo-monitoring/ready" in compose
+
+
+def test_compose_has_skeleton_analysis_worker():
+    compose = read_root_file("docker-compose.yml")
+    assert "worker-skeleton-analysis:" in compose
+    assert "app.worker.actors.skeleton_analysis" in compose
+    assert "-Q skeleton_analysis" in compose
+
+
+def test_runtime_does_not_download_playwright_browser():
+    requirements = (ROOT / "backend" / "requirements.txt").read_text(encoding="utf-8")
+    dockerfile = read_root_file("Dockerfile")
+    assert requirements.count("playwright==1.61.0") == 1
+    assert "playwright install" not in dockerfile
