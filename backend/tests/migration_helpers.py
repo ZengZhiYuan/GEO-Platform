@@ -32,7 +32,7 @@ def postgres_admin_url(database_url: str) -> str:
     database_name = url.database
     if not database_name:
         raise ValueError("migration test database URL must include a database name")
-    return str(url.set(database="postgres"))
+    return url.set(database="postgres").render_as_string(hide_password=False)
 
 
 def postgres_server_reachable(admin_url: str) -> bool:
@@ -53,7 +53,7 @@ def recreate_migration_test_database(database_url: str) -> None:
         raise ValueError("migration test database URL must include a database name")
 
     engine = create_engine(
-        str(url.set(database="postgres")),
+        url.set(database="postgres").render_as_string(hide_password=False),
         isolation_level="AUTOCOMMIT",
     )
     with engine.connect() as connection:

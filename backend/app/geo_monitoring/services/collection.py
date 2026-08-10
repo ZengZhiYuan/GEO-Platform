@@ -54,6 +54,7 @@ from app.geo_monitoring.repositories import provider_batches as batch_repo
 from app.geo_monitoring.services.brand_matcher import (
     normalize_answer_text,
 )
+from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
 from app.geo_monitoring.services.platforms import (
     AIDSO_PLATFORM_MAPPINGS,
     MOLIZHISHU_PLATFORM_MAPPINGS,
@@ -874,6 +875,7 @@ def persist_observation_success(
                     citation_no += 1
                 used_nos.add(citation_no)
                 normalized_url = normalize_citation_url(citation.get("url"))
+                match_key = build_citation_url_match_key(normalized_url)
                 db.add(
                     ObservationCitation(
                         id=citation_id,
@@ -882,8 +884,12 @@ def persist_observation_success(
                         title=citation.get("title"),
                         url=normalized_url,
                         domain=extract_domain(normalized_url),
-                        normalized_url=normalized_url,
+                        normalized_url=(
+                            match_key.normalized_url if match_key else normalized_url
+                        ),
                         normalized_domain=extract_domain(normalized_url),
+                        url_match_version=match_key.version if match_key else None,
+                        url_match_hash=match_key.sha256 if match_key else None,
                         source_type=citation.get("source_type"),
                         quoted_text=citation.get("quoted_text")
                         or citation.get("snippet"),

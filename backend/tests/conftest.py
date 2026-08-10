@@ -43,6 +43,7 @@ for _env_key, _env_value in {
     "AGENT_LLM_API_KEY": "test-agent-key",
     "AGENT_LLM_MODEL": "test-agent-model",
     "API_AUTH_ENABLED": "false",
+    "WORK_CITATION_TRACKING_ENABLED": "true",
     "API_AUTH_TOKEN_MAP_JSON": "[]",
     "NACOS_PASSWORD": "",
     "NACOS_ACCESS_TOKEN": "",

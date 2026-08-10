@@ -41,6 +41,7 @@ TAG_DEFS: list[tuple[str, str]] = [
     ("链接", "目标品牌链接：创建、列表、删除"),
     ("竞品", "竞品信息：创建/恢复、列表、详情、编辑、删除、同步关注竞品"),
     ("处理任务", "统一处理任务列表与详情查询"),
+    ("作品引用追踪", "已发布作品管理、引用统计、证据、导入导出与链接状态"),
 ]
 
 
@@ -61,6 +62,8 @@ def tag_for_path(path: str) -> str:
         return "竞品"
     if "/kb-tasks" in path:
         return "处理任务"
+    if "/citation-tracking" in path:
+        return "作品引用追踪"
     return "GEO 生成与分析"
 
 
@@ -127,9 +130,9 @@ def filter_geo_generate(doc: dict[str, Any]) -> dict[str, Any]:
             "version": "0.1.0",
             "description": (
                 "从 FastAPI OpenAPI 过滤 `/api/geo-generate` 路径生成，"
-                "按页面模块拆分 tags（素材库/品牌形象/品牌知识/图片分组/图片库/链接/竞品/处理任务），"
+                "按页面模块拆分 tags（含作品引用追踪），"
                 "可直接导入 Apifox（导入数据 → OpenAPI/Swagger，勿选 Apifox 格式）。"
-                "规格见 docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md；"
+                "规格见 docs/geo-generate/ 下对应功能主题的 SPEC.md；"
                 "接口说明见 docs/geo-generate/API接口文档.md。"
             ),
         },

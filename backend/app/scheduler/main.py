@@ -53,6 +53,8 @@ def create_scheduler(session_factory: sessionmaker | None = None) -> BlockingSch
     scheduler_jobs.register_periodic_report_jobs(scheduler)
     # 事实完整性周期巡检：最近 24 小时 passed Run 复查
     scheduler_jobs.register_fact_integrity_audit_job(scheduler, factory)
+    # 可选作品链接检查补偿扫描：首次投递失败和到期复查均可恢复。
+    scheduler_jobs.register_work_link_check_job(scheduler, factory)
     return scheduler
 
 

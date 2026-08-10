@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import sessionmaker
 
 from tests.migration_helpers import (
     current_revision,
@@ -25,7 +28,8 @@ def migration_test_database_url():
     admin_url = postgres_admin_url(database_url)
     if not postgres_server_reachable(admin_url):
         pytest.skip(
-            "PostgreSQL unavailable. Start `docker compose up -d postgres` or set "
+            "PostgreSQL unavailable. Start "
+            "`docker compose -f docker-compose.local.yml up -d postgres` or set "
             "MIGRATION_TEST_DATABASE_URL to a reachable database."
         )
     recreate_migration_test_database(database_url)
@@ -106,8 +110,9 @@ def test_schedule_report_migration_roundtrip_on_postgresql(
     migration_test_database_url,
 ):
     database_url = migration_test_database_url
+    recreate_migration_test_database(database_url)
 
-    upgrade_result = run_alembic(database_url, "upgrade", "head")
+    upgrade_result = run_alembic(database_url, "upgrade", "geo_monitoring_0004")
     assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
     assert current_revision(database_url) == "geo_monitoring_0004"
     assert table_exists(database_url, "geo_monitor_schedule")
@@ -121,7 +126,7 @@ def test_schedule_report_migration_roundtrip_on_postgresql(
     assert not table_exists(database_url, "geo_report")
     assert not table_exists(database_url, "geo_monitor_schedule")
 
-    reupgrade_result = run_alembic(database_url, "upgrade", "head")
+    reupgrade_result = run_alembic(database_url, "upgrade", "geo_monitoring_0004")
     assert reupgrade_result.returncode == 0, (
         reupgrade_result.stderr or reupgrade_result.stdout
     )
@@ -227,11 +232,13 @@ MOLIZHISHU_SEED_PLATFORM_CODES = (
     "molizhishu_wenxinyiyan_web",
 )
 
-RUN_PROVIDER_COLUMNS = (
-    "provider_mode_by_platform",
-    "provider_screenshot",
-    "provider_callback_url",
-    "region_code",
+RUN_PROVIDER_COLUMNS = frozenset(
+    {
+        "provider_mode_by_platform",
+        "provider_screenshot",
+        "provider_callback_url",
+        "region_code",
+    }
 )
 
 
@@ -321,8 +328,11 @@ def _column_names(database_url: str, table_name: str) -> set[str]:
         engine.dispose()
 
 
-def test_molizhishu_migration_on_postgresql(migrated_head_database):
-    database_url = migrated_head_database
+def test_molizhishu_migration_on_postgresql(migration_test_database_url):
+    database_url = migration_test_database_url
+    recreate_migration_test_database(database_url)
+    upgrade_result = run_alembic(database_url, "upgrade", "geo_monitoring_0011")
+    assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
     assert current_revision(database_url) == "geo_monitoring_0011"
 
     engine = create_engine(database_url, pool_pre_ping=True)
@@ -363,7 +373,7 @@ def test_molizhishu_downgrade_preserves_extra_platform_on_postgresql(
     database_url = migration_test_database_url
     recreate_migration_test_database(database_url)
     try:
-        upgrade_result = run_alembic(database_url, "upgrade", "head")
+        upgrade_result = run_alembic(database_url, "upgrade", "geo_monitoring_0011")
         assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
 
         engine = create_engine(database_url, pool_pre_ping=True)
@@ -435,8 +445,9 @@ def test_schedule_execution_log_migration_roundtrip_on_postgresql(
     migration_test_database_url,
 ):
     database_url = migration_test_database_url
+    recreate_migration_test_database(database_url)
 
-    upgrade_result = run_alembic(database_url, "upgrade", "head")
+    upgrade_result = run_alembic(database_url, "upgrade", "geo_monitoring_0018")
     assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
     assert current_revision(database_url) == "geo_monitoring_0018"
     assert table_exists(database_url, "geo_monitor_schedule_execution_log")
@@ -448,9 +459,130 @@ def test_schedule_execution_log_migration_roundtrip_on_postgresql(
     assert current_revision(database_url) == "geo_monitoring_0017"
     assert not table_exists(database_url, "geo_monitor_schedule_execution_log")
 
-    reupgrade_result = run_alembic(database_url, "upgrade", "head")
+    reupgrade_result = run_alembic(database_url, "upgrade", "geo_monitoring_0018")
     assert reupgrade_result.returncode == 0, (
         reupgrade_result.stderr or reupgrade_result.stdout
     )
     assert current_revision(database_url) == "geo_monitoring_0018"
     assert table_exists(database_url, "geo_monitor_schedule_execution_log")
+
+
+def test_work_tracking_scheduler_prioritizes_never_checked_rows_on_postgresql(
+    migration_test_database_url,
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from app.scheduler import jobs as scheduler_jobs
+
+    database_url = migration_test_database_url
+    recreate_migration_test_database(database_url)
+    upgrade_result = run_alembic(database_url, "upgrade", "head")
+    assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
+    engine = create_engine(database_url, pool_pre_ping=True)
+    now = datetime(2026, 8, 10, 12, 0, 0)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO geo_tracked_work (
+                        title, project_id, source_url, normalized_url,
+                        url_match_version, url_match_hash, normalized_domain,
+                        source_type, link_status, consecutive_failures,
+                        next_check_at, is_deleted
+                    ) VALUES
+                    ('已到期', 1, 'https://example.com/due',
+                     'https://example.com/due', 1, :due_hash, 'example.com',
+                     'other', 'checking', 0, :due_at, false),
+                    ('首次检查', 1, 'https://example.com/first',
+                     'https://example.com/first', 1, :first_hash, 'example.com',
+                     'other', 'checking', 0, NULL, false)
+                    """
+                ),
+                {
+                    "due_hash": "1" * 64,
+                    "first_hash": "2" * 64,
+                    "due_at": datetime(2026, 8, 1),
+                },
+            )
+        monkeypatch.setattr(scheduler_jobs, "now_store", lambda: now)
+        monkeypatch.setattr(
+            "app.core.config.get_settings",
+            lambda: SimpleNamespace(
+                WORK_CITATION_TRACKING_ENABLED=True,
+                WORK_TRACKING_LINK_CHECK_ENABLED=True,
+                WORK_TRACKING_LINK_CHECK_BATCH_SIZE=1,
+            ),
+        )
+        sent: list[int] = []
+        monkeypatch.setattr(
+            "app.worker.actors.work_tracking.check_tracked_work_link.send",
+            lambda work_id, _token: sent.append(work_id),
+        )
+        factory = sessionmaker(bind=engine, expire_on_commit=False)
+
+        assert scheduler_jobs.work_link_check_scan_callback(
+            session_factory=factory
+        ) == 1
+        with engine.connect() as connection:
+            first_id = connection.execute(
+                text("SELECT id FROM geo_tracked_work WHERE title = '首次检查'")
+            ).scalar_one()
+        assert sent == [first_id]
+    finally:
+        engine.dispose()
+
+
+def test_legacy_citation_index_accepts_multibyte_urls_on_postgresql(
+    migration_test_database_url,
+):
+    database_url = migration_test_database_url
+    recreate_migration_test_database(database_url)
+    upgrade_result = run_alembic(database_url, "upgrade", "geo_monitoring_0038")
+    assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
+    long_url = "https://example.com/" + "".join(
+        chr(0x4E00 + index) for index in range(1000)
+    )
+    engine = create_engine(database_url, pool_pre_ping=True)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO geo_observation_citation (
+                        id, observation_id, citation_no, normalized_url,
+                        is_citation
+                    ) VALUES (990000000001, 990000000002, 1, :url, true)
+                    """
+                ),
+                {"url": long_url},
+            )
+        upgrade_result = run_alembic(database_url, "upgrade", "head")
+        assert upgrade_result.returncode == 0, (
+            upgrade_result.stderr or upgrade_result.stdout
+        )
+        with engine.begin() as connection:
+            index_definition = connection.execute(
+                text(
+                    """
+                    SELECT indexdef FROM pg_indexes
+                    WHERE schemaname = 'public'
+                      AND indexname = 'ix_geo_observation_citation_legacy_url_observation'
+                    """
+                )
+            ).scalar_one()
+            assert "substr(normalized_url, 1, 256)" in index_definition
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO geo_observation_citation (
+                        id, observation_id, citation_no, normalized_url,
+                        is_citation
+                    ) VALUES (990000000003, 990000000004, 1, :url, true)
+                    """
+                ),
+                {"url": long_url + "x"},
+            )
+    finally:
+        engine.dispose()

@@ -73,7 +73,9 @@
 
 ## 数据库迁移
 
-- 新增 `geo_monitoring_0037`：`geo_prompt_set` 增加 `schema_fingerprint VARCHAR(64) NULL`。
+- 新增 `geo_monitoring_0037`（接续 `geo_monitoring_0036`）：`geo_prompt_set` 增加
+  `schema_fingerprint VARCHAR(64) NULL`。该 revision 已进入分支提交历史，分支对齐时予以保留；
+  后续作品引用迁移必须从 `0038` 起追加，禁止重写其身份。
   存量行为不变（NULL 按已变化处理）；应用回滚不默认 downgrade 数据库。
 
 ## 配置与部署

@@ -1,0 +1,28 @@
+# Local-only PostgreSQL for development and integration tests.
+# Production backend services remain in docker-compose.yml.
+
+name: geo-platform-local
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${LOCAL_POSTGRES_USER:-shipu_geo}
+      POSTGRES_PASSWORD: ${LOCAL_POSTGRES_PASSWORD:-shipu_geo_password}
+      POSTGRES_DB: ${LOCAL_POSTGRES_DB:-geo_platform}
+    ports:
+      - "127.0.0.1:${LOCAL_POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init-local-databases.sql:/docker-entrypoint-initdb.d/10-init-local-databases.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+    name: geo_platform_local_postgres_data
