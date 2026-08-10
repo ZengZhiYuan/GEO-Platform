@@ -17,7 +17,9 @@ from app.geo_monitoring.reports.period import (
     compute_previous_period,
 )
 from app.geo_monitoring.services import schedules as schedule_service
+from app.worker.actors.optimization_analysis import run_optimization_analysis_batch
 from app.worker.actors.report import run_periodic_report_batch
+from app.worker.actors.skeleton_analysis import run_skeleton_analysis_batch
 
 if TYPE_CHECKING:
     from apscheduler.schedulers.base import BaseScheduler
@@ -27,6 +29,10 @@ logger = logging.getLogger(__name__)
 
 JOB_ID_PREFIX = "monitor_schedule:"
 PERIODIC_REPORT_JOB_PREFIX = "periodic_report:"
+OPTIMIZATION_ANALYSIS_JOB_ID = "optimization_analysis:weekly"
+OPTIMIZATION_ANALYSIS_TIMEZONE = "Asia/Shanghai"
+SKELETON_ANALYSIS_JOB_ID = "skeleton_analysis:daily_scan"
+SKELETON_ANALYSIS_TIMEZONE = "Asia/Shanghai"
 FACT_INTEGRITY_AUDIT_JOB_ID = "fact_integrity_audit"
 FACT_INTEGRITY_AUDIT_INTERVAL_SECONDS = 15 * 60
 LLM_FAILURE_LOG_PURGE_JOB_ID = "llm_failure_log_purge"
@@ -155,6 +161,53 @@ def register_periodic_report_jobs(scheduler: BaseScheduler) -> None:
             coalesce=True,
             misfire_grace_time=3600,
         )
+
+
+# 优化分析周 Cron：只投递批次 Actor，不建批次、不读监测事实。
+def optimization_analysis_fire_callback() -> None:
+    run_optimization_analysis_batch.send()
+
+
+# 注册每周一 06:00 Asia/Shanghai 优化分析 Cron。
+def register_optimization_analysis_job(scheduler: BaseScheduler) -> None:
+    trigger = CronTrigger(
+        day_of_week="mon",
+        hour=6,
+        minute=0,
+        timezone=OPTIMIZATION_ANALYSIS_TIMEZONE,
+    )
+    scheduler.add_job(
+        optimization_analysis_fire_callback,
+        trigger=trigger,
+        id=OPTIMIZATION_ANALYSIS_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+
+
+# 骨架分析日扫 Cron：只投递批次 Actor；项目级 30 天幂等由批次服务判定。
+def skeleton_analysis_fire_callback() -> None:
+    run_skeleton_analysis_batch.send()
+
+
+# 注册每日 03:00 Asia/Shanghai 骨架分析扫描 Cron。
+def register_skeleton_analysis_job(scheduler: BaseScheduler) -> None:
+    trigger = CronTrigger(
+        hour=3,
+        minute=0,
+        timezone=SKELETON_ANALYSIS_TIMEZONE,
+    )
+    scheduler.add_job(
+        skeleton_analysis_fire_callback,
+        trigger=trigger,
+        id=SKELETON_ANALYSIS_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
 
 
 def fact_integrity_audit_callback(

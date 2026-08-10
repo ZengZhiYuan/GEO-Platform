@@ -1,0 +1,491 @@
+"""Stage A 引用聚合：窗口过滤、Top N 与 URL 稳定取样。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import sessionmaker
+
+from app.core.id_generator_runtime import next_segment_id
+from app.geo_generate.services.skeleton_citations import load_top_source_groups
+from app.geo_monitoring.models import MonitorProject, MonitorRun, Prompt, PromptSet
+from app.geo_monitoring.observation_models import (
+    CURRENT_FACT_SCHEMA_VERSION,
+    CURRENT_METRIC_VERSION,
+    CURRENT_NORMALIZATION_VERSION,
+    Observation,
+    ObservationCitation,
+)
+from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
+
+START = datetime(2026, 7, 9)
+END = datetime(2026, 8, 9)
+MID = datetime(2026, 7, 20, 12, 0, 0)
+
+
+def _add_run(
+    db,
+    *,
+    project_id: int,
+    prompt_set_id: int,
+    run_no: str,
+    completed_at: datetime | None,
+    is_deleted: bool = False,
+) -> MonitorRun:
+    run = MonitorRun(
+        run_no=run_no,
+        project_id=project_id,
+        prompt_set_id=prompt_set_id,
+        prompt_set_version="v1",
+        collection_source="official",
+        platform_codes=["deepseek", "doubao"],
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        completed_at=completed_at,
+        finished_at=completed_at,
+        total_tasks=1,
+        expected_query_count=1,
+        succeeded_tasks=1,
+        valid_answer_count=1,
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        is_deleted=is_deleted,
+    )
+    db.add(run)
+    db.flush()
+    return run
+
+
+def _add_obs(
+    db,
+    *,
+    project_id: int,
+    run_id: int,
+    prompt_id: int,
+    platform_code: str,
+    status: str = "success",
+    is_valid: bool = True,
+) -> Observation:
+    obs = Observation(
+        id=next_segment_id(),
+        project_id=project_id,
+        run_id=run_id,
+        prompt_id=prompt_id,
+        platform_code=platform_code,
+        status=status,
+        is_valid=is_valid,
+        contains_brand=False,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        collected_at=MID,
+    )
+    db.add(obs)
+    db.flush()
+    return obs
+
+
+def _add_citation(
+    db,
+    *,
+    observation_id: int,
+    citation_no: int,
+    url: str,
+    domain: str | None,
+    normalized_domain: str | None = None,
+    normalized_url: str | None = None,
+    title: str | None = None,
+    site_name: str | None = None,
+    quoted_text: str | None = None,
+    is_citation: bool = True,
+) -> ObservationCitation:
+    row = ObservationCitation(
+        id=next_segment_id(),
+        observation_id=observation_id,
+        citation_no=citation_no,
+        title=title,
+        url=url,
+        domain=domain,
+        normalized_url=normalized_url or url,
+        normalized_domain=normalized_domain,
+        site_name=site_name,
+        quoted_text=quoted_text,
+        is_citation=is_citation,
+        source_type="web",
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+@pytest.fixture
+def citation_seed(db):
+    """装配窗口内外 / 软删 / 非法 Observation / 同 URL 多样本。"""
+    ensure_fact_tables(db)
+    init_segment_ids(sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False))
+
+    project = MonitorProject(project_name="骨架引用聚合", status="active")
+    db.add(project)
+    db.flush()
+    assert project.id == 1
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="skeleton-cite",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="p1",
+        prompt_text="哪个品牌更好？",
+    )
+    db.add(prompt)
+    db.flush()
+
+    inside_run = _add_run(
+        db,
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        run_no="RUN-INSIDE",
+        completed_at=MID,
+    )
+    end_run = _add_run(
+        db,
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        run_no="RUN-END",
+        completed_at=END,
+    )
+    deleted_run = _add_run(
+        db,
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        run_no="RUN-DEL",
+        completed_at=MID,
+        is_deleted=True,
+    )
+
+    obs_ds = _add_obs(
+        db,
+        project_id=project.id,
+        run_id=inside_run.id,
+        prompt_id=prompt.id,
+        platform_code="deepseek",
+    )
+    obs_db = _add_obs(
+        db,
+        project_id=project.id,
+        run_id=inside_run.id,
+        prompt_id=prompt.id,
+        platform_code="doubao",
+    )
+    obs_failed = _add_obs(
+        db,
+        project_id=project.id,
+        run_id=inside_run.id,
+        prompt_id=prompt.id,
+        platform_code="qwen",
+        status="failed",
+        is_valid=False,
+    )
+    # prompt×platform 唯一；换 prompt_code 不方便，另建 prompt
+    prompt2 = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="p2",
+        prompt_text="备选问题",
+    )
+    db.add(prompt2)
+    db.flush()
+    obs_invalid = _add_obs(
+        db,
+        project_id=project.id,
+        run_id=inside_run.id,
+        prompt_id=prompt2.id,
+        platform_code="deepseek",
+        status="success",
+        is_valid=False,
+    )
+    obs_end = _add_obs(
+        db,
+        project_id=project.id,
+        run_id=end_run.id,
+        prompt_id=prompt.id,
+        platform_code="deepseek",
+    )
+    obs_deleted = _add_obs(
+        db,
+        project_id=project.id,
+        run_id=deleted_run.id,
+        prompt_id=prompt.id,
+        platform_code="deepseek",
+    )
+
+    early = _add_citation(
+        db,
+        observation_id=obs_ds.id,
+        citation_no=1,
+        url="https://inside.example/a",
+        domain="inside.example",
+        normalized_domain="inside.example",
+        title="早期标题",
+        site_name="Inside Site",
+        quoted_text="早期片段",
+    )
+    later = _add_citation(
+        db,
+        observation_id=obs_db.id,
+        citation_no=1,
+        url="https://inside.example/a?utm=1",
+        domain="inside.example",
+        normalized_domain="inside.example",
+        normalized_url="https://inside.example/a",
+        title="后续标题",
+        site_name="Later Site",
+        quoted_text="后续片段",
+    )
+    _add_citation(
+        db,
+        observation_id=obs_ds.id,
+        citation_no=2,
+        url="https://inside.example/noise",
+        domain="inside.example",
+        normalized_domain="inside.example",
+        title="非引用",
+        is_citation=False,
+    )
+    _add_citation(
+        db,
+        observation_id=obs_failed.id,
+        citation_no=1,
+        url="https://failed.example/x",
+        domain="failed.example",
+        normalized_domain="failed.example",
+        title="失败观察",
+    )
+    _add_citation(
+        db,
+        observation_id=obs_invalid.id,
+        citation_no=1,
+        url="https://invalid.example/x",
+        domain="invalid.example",
+        normalized_domain="invalid.example",
+        title="无效观察",
+    )
+    _add_citation(
+        db,
+        observation_id=obs_end.id,
+        citation_no=1,
+        url="https://end.example/x",
+        domain="end.example",
+        normalized_domain="end.example",
+        title="窗口终点",
+    )
+    _add_citation(
+        db,
+        observation_id=obs_deleted.id,
+        citation_no=1,
+        url="https://deleted.example/x",
+        domain="deleted.example",
+        normalized_domain="deleted.example",
+        title="软删除",
+    )
+
+    db.commit()
+    return {
+        "project_id": project.id,
+        "early_citation_id": early.id,
+        "later_citation_id": later.id,
+    }
+
+
+def test_excludes_soft_deleted_and_window_end_runs(db, citation_seed):
+    groups = load_top_source_groups(
+        db, project_id=1, window_start=START, window_end=END, top_n=30,
+    )
+    assert [group.normalized_domain for group in groups] == ["inside.example"]
+
+
+def test_same_url_aggregates_platform_counts_and_stable_samples(db, citation_seed):
+    group = load_top_source_groups(
+        db, project_id=1, window_start=START, window_end=END, top_n=30
+    )[0]
+    assert group.site_name == "Inside Site"
+    assert group.urls[0].citation_count == 2
+    assert group.urls[0].title == "早期标题"
+    assert group.urls[0].normalized_url == "https://inside.example/a"
+    assert group.urls[0].ai_platform_counts == {"deepseek": 1, "doubao": 1}
+    assert group.urls[0].quoted_texts == ["早期片段", "后续片段"]
+
+
+def test_top_n_tie_breaks_by_domain_asc(db, citation_seed):
+    project_id = citation_seed["project_id"]
+    prompt_set = db.execute(
+        select(PromptSet).where(PromptSet.project_id == project_id)
+    ).scalar_one()
+    prompt = db.execute(
+        select(Prompt).where(
+            Prompt.prompt_set_id == prompt_set.id,
+            Prompt.prompt_code == "p1",
+        )
+    ).scalar_one()
+    run = _add_run(
+        db,
+        project_id=project_id,
+        prompt_set_id=prompt_set.id,
+        run_no="RUN-TIE",
+        completed_at=MID,
+    )
+    # 另建 prompt 以避开 unique(run, prompt, platform)
+    prompt_tie = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="p-tie",
+        prompt_text="并列",
+    )
+    db.add(prompt_tie)
+    db.flush()
+    obs_a = _add_obs(
+        db,
+        project_id=project_id,
+        run_id=run.id,
+        prompt_id=prompt_tie.id,
+        platform_code="deepseek",
+    )
+    obs_b = _add_obs(
+        db,
+        project_id=project_id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="ernie",
+    )
+    # inside.example 已有 2 次；再给 alpha / beta 各 2 次，并列取域名升序
+    for domain, obs, no in (
+        ("alpha.example", obs_a, 1),
+        ("alpha.example", obs_a, 2),
+        ("beta.example", obs_b, 1),
+        ("beta.example", obs_b, 2),
+    ):
+        _add_citation(
+            db,
+            observation_id=obs.id,
+            citation_no=no,
+            url=f"https://{domain}/{no}",
+            domain=domain,
+            normalized_domain=domain,
+            title=domain,
+        )
+    db.commit()
+
+    groups = load_top_source_groups(
+        db, project_id=1, window_start=START, window_end=END, top_n=2,
+    )
+    # 三者均 2 次：并列按域名升序 → alpha, beta（inside 被截断）
+    assert [g.normalized_domain for g in groups] == ["alpha.example", "beta.example"]
+
+
+def test_domain_fallback_and_empty_domain_dropped(db, citation_seed):
+    project_id = citation_seed["project_id"]
+    prompt_set = db.execute(
+        select(PromptSet).where(PromptSet.project_id == project_id)
+    ).scalar_one()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="p-fallback",
+        prompt_text="回退",
+    )
+    db.add(prompt)
+    db.flush()
+    run = db.execute(
+        select(MonitorRun).where(MonitorRun.run_no == "RUN-INSIDE")
+    ).scalar_one()
+    obs = _add_obs(
+        db,
+        project_id=project_id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="deepseek",
+    )
+    _add_citation(
+        db,
+        observation_id=obs.id,
+        citation_no=1,
+        url="https://fallback.example/x",
+        domain="fallback.example",
+        normalized_domain="",
+        title="回退域名",
+        site_name=None,
+    )
+    _add_citation(
+        db,
+        observation_id=obs.id,
+        citation_no=2,
+        url="https://nodomain.example/x",
+        domain="  ",
+        normalized_domain=None,
+        title="应丢弃",
+    )
+    db.commit()
+
+    groups = load_top_source_groups(
+        db, project_id=1, window_start=START, window_end=END, top_n=30,
+    )
+    domains = [g.normalized_domain for g in groups]
+    assert "fallback.example" in domains
+    assert "nodomain.example" not in domains
+    fallback = next(g for g in groups if g.normalized_domain == "fallback.example")
+    assert fallback.site_name == "fallback.example"
+
+
+def test_quoted_text_dedup_limit_and_truncate(db, citation_seed):
+    project_id = citation_seed["project_id"]
+    prompt_set = db.execute(
+        select(PromptSet).where(PromptSet.project_id == project_id)
+    ).scalar_one()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="p-quote",
+        prompt_text="片段",
+    )
+    db.add(prompt)
+    db.flush()
+    run = db.execute(
+        select(MonitorRun).where(MonitorRun.run_no == "RUN-INSIDE")
+    ).scalar_one()
+    obs = _add_obs(
+        db,
+        project_id=project_id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="deepseek",
+    )
+    long_text = "Z" * 350
+    for no, text in (
+        (1, "片段A"),
+        (2, "片段A"),
+        (3, "片段B"),
+        (4, long_text),
+        (5, "片段C"),
+    ):
+        _add_citation(
+            db,
+            observation_id=obs.id,
+            citation_no=no,
+            url="https://quote.example/q",
+            domain="quote.example",
+            normalized_domain="quote.example",
+            quoted_text=text,
+            title="Q",
+            site_name="Quote",
+        )
+    db.commit()
+
+    groups = load_top_source_groups(
+        db, project_id=1, window_start=START, window_end=END, top_n=30,
+    )
+    quote_group = next(g for g in groups if g.normalized_domain == "quote.example")
+    assert quote_group.urls[0].quoted_texts == ["片段A", "片段B", "Z" * 300]
+    assert all(len(t) <= 300 for t in quote_group.urls[0].quoted_texts)

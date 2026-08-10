@@ -14,7 +14,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "geo_monitoring_0038"
-down_revision = "geo_monitoring_0037"
+down_revision = "geo_generate_0005"  # 合并 origin/test 后顺延：!107 已把 0005 改接 0037，维持单链
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

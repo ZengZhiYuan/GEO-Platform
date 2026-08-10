@@ -1,16 +1,25 @@
 """生成域自有 LLM 封装（openai-compatible 同步 chat completion）。
 
-不依赖 geo_monitoring.agents.llm。配置 / 初始化 / 调用 / 空内容失败
+不依赖 geo_monitoring.agents.llm。配置 / 初始化 / 调用 / 空内容 / 解析失败
 统一写入共享 LLM 失败审计日志（先脱敏后截断，写入失败不影响业务）。
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypeVar
 
-from openai import APIConnectionError, APIError, APITimeoutError, OpenAI, RateLimitError
+from openai import (
+    APIConnectionError,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+    OpenAI,
+    RateLimitError,
+)
+from pydantic import BaseModel, ValidationError
 
 from app.core.config import Settings, get_settings
 from app.core.llm_failure_log import LLMCallContext, LLMCallFailureRecord
@@ -18,13 +27,69 @@ from app.core.timezone import now_store
 
 logger = logging.getLogger(__name__)
 
+TModel = TypeVar("TModel", bound=BaseModel)
+
 
 class GenerateLlmError(Exception):
     """生成域 LLM 调用失败。"""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = False,
+        code: str = "llm_error",
+    ) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+        self.code = code
+
 
 class GenerateLlmNotConfiguredError(GenerateLlmError):
     """生成域 LLM 配置缺失（base_url / api_key / model）。"""
+
+
+def _map_status_error(status_code: int) -> GenerateLlmError:
+    """按 HTTP 状态码映射受控错误；消息不含上游响应正文。"""
+    if status_code == 429:
+        return GenerateLlmError(
+            "LLM rate limited",
+            retryable=True,
+            code="rate_limit",
+        )
+    if status_code >= 500:
+        return GenerateLlmError(
+            f"LLM upstream error status={status_code}",
+            retryable=True,
+            code="upstream_5xx",
+        )
+    return GenerateLlmError(
+        f"LLM request error status={status_code}",
+        retryable=False,
+        code="request_error",
+    )
+
+
+def _wrap_sdk_exception(exc: Exception) -> GenerateLlmError:
+    """将 OpenAI SDK / 具备 status_code 的异常映射为 GenerateLlmError。"""
+    if isinstance(exc, APITimeoutError):
+        return GenerateLlmError("LLM request timed out", retryable=True, code="timeout")
+    if isinstance(exc, APIConnectionError):
+        return GenerateLlmError(
+            "LLM connection failed",
+            retryable=True,
+            code="connection_error",
+        )
+    if isinstance(exc, RateLimitError):
+        return GenerateLlmError("LLM rate limited", retryable=True, code="rate_limit")
+    if isinstance(exc, APIStatusError):
+        return _map_status_error(int(exc.status_code))
+
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        return _map_status_error(status_code)
+
+    return GenerateLlmError(str(exc) or exc.__class__.__name__)
 
 
 class GenerateLlm:
@@ -63,6 +128,10 @@ class GenerateLlm:
                 )
                 raise GenerateLlmError("初始化生成 LLM 客户端失败") from exc
         self._client = client
+
+    @property
+    def model(self) -> str:
+        return self._model
 
     @classmethod
     def from_settings(
@@ -108,19 +177,27 @@ class GenerateLlm:
         system_prompt: str,
         user_prompt: str,
         failure_context: LLMCallContext | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
     ) -> str:
         context = failure_context or self._failure_context
         # 记住本次调用上下文：供调用方在 generate_text 成功后补记业务解析失败（同 call_id）
         self._last_context = context
         started_at = now_store()
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+
         try:
-            response = self._client.chat.completions.create(
-                model=self._model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            )
+            response = self._client.chat.completions.create(**kwargs)
         except GenerateLlmError:
             raise
         except Exception as exc:  # noqa: BLE001 — SDK 异常统一分类上报
@@ -134,7 +211,7 @@ class GenerateLlm:
                 started_at=started_at,
                 finished_at=now_store(),
             )
-            raise GenerateLlmError(str(exc) or exc.__class__.__name__) from exc
+            raise _wrap_sdk_exception(exc) from exc
 
         try:
             content = response.choices[0].message.content
@@ -198,6 +275,111 @@ class GenerateLlm:
             return "provider"
         return "unknown"
 
+    def generate_parsed(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_format: type[TModel],
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> TModel:
+        """json_object + 系统提示注入 JSON Schema，再用 Pydantic 校验。
+
+        兼容不支持 json_schema / ``chat.completions.parse`` 的模型；
+        messages 中保证含 ``json``，满足部分网关对 json_object 的硬性要求。
+        """
+        system_with_schema = _system_prompt_with_json_schema(
+            system_prompt, response_format
+        )
+        context = self._last_context or self._failure_context
+        started_at = now_store()
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": system_with_schema},
+                {"role": "user", "content": user_prompt},
+            ],
+            "response_format": {"type": "json_object"},
+        }
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+
+        try:
+            completion = self._client.chat.completions.create(**kwargs)
+        except GenerateLlmError:
+            raise
+        except Exception as exc:
+            self._emit(
+                stage="invoke",
+                category=self._classify_exception(exc),
+                code=type(exc).__name__,
+                message=str(exc) or type(exc).__name__,
+                attempts=1,
+                context=context,
+                started_at=started_at,
+                finished_at=now_store(),
+            )
+            raise _wrap_sdk_exception(exc) from exc
+
+        try:
+            content = completion.choices[0].message.content
+        except (AttributeError, IndexError, TypeError) as exc:
+            self._emit(
+                stage="parse",
+                category="parse",
+                code="missing_message_content",
+                message="LLM response missing message content",
+                attempts=1,
+                context=context,
+                started_at=started_at,
+                finished_at=now_store(),
+            )
+            raise GenerateLlmError(
+                "LLM response missing message content",
+                retryable=False,
+                code="parse_error",
+            ) from exc
+
+        if content is None or not str(content).strip():
+            self._emit(
+                stage="parse",
+                category="parse",
+                code="empty_content",
+                message="LLM response content is empty",
+                attempts=1,
+                context=context,
+                started_at=started_at,
+                finished_at=now_store(),
+            )
+            raise GenerateLlmError(
+                "LLM response content is empty",
+                retryable=False,
+                code="parse_error",
+            )
+
+        try:
+            return response_format.model_validate_json(str(content))
+        except (ValidationError, ValueError, TypeError) as exc:
+            self._emit(
+                stage="parse",
+                category="parse",
+                code="schema_validation_failed",
+                message="LLM json_object failed schema validation",
+                attempts=1,
+                context=context,
+                started_at=started_at,
+                finished_at=now_store(),
+                raw_response=str(content),
+            )
+            raise GenerateLlmError(
+                "LLM json_object failed schema validation",
+                retryable=False,
+                code="parse_error",
+            ) from exc
+
     def _emit(
         self,
         *,
@@ -237,3 +419,21 @@ class GenerateLlm:
                 ctx.operation,
                 exc_info=True,
             )
+
+
+def _system_prompt_with_json_schema(
+    system_prompt: str,
+    response_format: type[BaseModel],
+) -> str:
+    """在系统提示词末尾附加 JSON Schema，并要求仅输出符合该 schema 的 JSON 对象。"""
+    schema_text = json.dumps(
+        response_format.model_json_schema(),
+        ensure_ascii=False,
+        indent=2,
+    )
+    return (
+        f"{system_prompt.rstrip()}\n\n"
+        "必须只输出一个 JSON 对象（不要 Markdown 代码块或其他文字）。\n"
+        "JSON 对象必须符合以下 JSON Schema：\n"
+        f"{schema_text}"
+    )

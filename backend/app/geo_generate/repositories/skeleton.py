@@ -1,0 +1,301 @@
+"""信源文章骨架分析仓储：run 创建/抢占与分类、抓取、指南持久化。
+
+所有函数仅 flush，不 commit；短事务边界由 pipeline 控制。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
+
+from app.geo_generate.models import (
+    SkeletonAnalysisRun,
+    SkeletonArticleGuide,
+    SkeletonUrlClassification,
+)
+
+_ALLOWED_COUNTER_FIELDS = frozenset(
+    {
+        "source_count",
+        "url_total",
+        "url_classified",
+        "url_classification_failed",
+        "combo_total",
+        "combo_succeeded",
+        "combo_skipped",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class FetchOutcomeUpdate:
+    """单条 URL 抓取结果更新。"""
+
+    url_hash: str
+    status: str
+    method: str | None
+    error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ClassificationReuseHit:
+    """同 project 下可复用的历史成功 URL 分类。"""
+
+    article_type_code: str
+    model_name: str | None
+    source_run_id: int
+
+
+def lookup_latest_successful_classifications(
+    db: Session,
+    *,
+    project_id: int,
+    url_hashes: Collection[str],
+    prompt_version: int,
+    exclude_run_id: int | None = None,
+) -> dict[str, ClassificationReuseHit]:
+    """按 url_hash 返回可复用命中；同一 hash 取最大 run_id。空 hashes 返回 {}。"""
+    if not url_hashes:
+        return {}
+
+    stmt = (
+        select(SkeletonUrlClassification)
+        .where(
+            SkeletonUrlClassification.project_id == project_id,
+            SkeletonUrlClassification.url_hash.in_(list(url_hashes)),
+            SkeletonUrlClassification.article_type_code.is_not(None),
+            SkeletonUrlClassification.classification_prompt_version == prompt_version,
+            SkeletonUrlClassification.is_deleted.is_(False),
+        )
+        .order_by(SkeletonUrlClassification.run_id.desc())
+    )
+    if exclude_run_id is not None:
+        stmt = stmt.where(SkeletonUrlClassification.run_id != exclude_run_id)
+
+    out: dict[str, ClassificationReuseHit] = {}
+    for row in db.scalars(stmt).all():
+        if row.url_hash in out:
+            continue
+        out[row.url_hash] = ClassificationReuseHit(
+            article_type_code=str(row.article_type_code),
+            model_name=row.model_name,
+            source_run_id=int(row.run_id),
+        )
+    return out
+
+
+def create_run(
+    db: Session,
+    *,
+    project_id: int,
+    tenant_id: int | None,
+    window_start: datetime,
+    window_end: datetime,
+    top_n: int,
+    params: dict | None,
+) -> SkeletonAnalysisRun:
+    row = SkeletonAnalysisRun(
+        project_id=project_id,
+        tenant_id=tenant_id,
+        window_start=window_start,
+        window_end=window_end,
+        top_n=top_n,
+        params=params,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def claim_pending_run(
+    db: Session,
+    *,
+    run_id: int,
+    started_at: datetime,
+) -> SkeletonAnalysisRun | None:
+    """条件抢占 pending → running；影响行数不为 1 时返回 None。"""
+    result = db.execute(
+        update(SkeletonAnalysisRun)
+        .where(
+            SkeletonAnalysisRun.id == run_id,
+            SkeletonAnalysisRun.status == "pending",
+        )
+        .values(status="running", started_at=started_at)
+    )
+    if int(result.rowcount or 0) != 1:
+        return None
+    db.flush()
+    run = db.get(SkeletonAnalysisRun, run_id)
+    if run is not None:
+        # Core UPDATE 的 synchronize_session 可能不同步全部列；显式 refresh 保证返回值完整。
+        db.refresh(run)
+    return run
+
+
+def has_recent_non_failed_run(
+    db: Session,
+    *,
+    project_id: int,
+    since: datetime,
+) -> bool:
+    """项目在 since 之后是否存在非 failed run（pending/running/succeeded/partial_success）。"""
+    stmt = (
+        select(SkeletonAnalysisRun.id)
+        .where(
+            SkeletonAnalysisRun.project_id == project_id,
+            SkeletonAnalysisRun.status != "failed",
+            SkeletonAnalysisRun.created_at >= since,
+        )
+        .limit(1)
+    )
+    return db.execute(stmt).scalar_one_or_none() is not None
+
+
+def fail_pending_run(
+    db: Session,
+    *,
+    run_id: int,
+    error_message: str,
+    completed_at: datetime,
+) -> bool:
+    """条件置 pending → failed（用于投递失败清理孤儿 pending）；命中返回 True。"""
+    result = db.execute(
+        update(SkeletonAnalysisRun)
+        .where(
+            SkeletonAnalysisRun.id == run_id,
+            SkeletonAnalysisRun.status == "pending",
+        )
+        .values(
+            status="failed",
+            error_message=error_message,
+            completed_at=completed_at,
+        )
+    )
+    db.flush()
+    return int(result.rowcount or 0) == 1
+
+
+def bulk_insert_classifications(
+    db: Session,
+    rows: list[dict[str, Any]],
+) -> list[SkeletonUrlClassification]:
+    created = [SkeletonUrlClassification(**fields) for fields in rows]
+    db.add_all(created)
+    db.flush()
+    return created
+
+
+def bulk_update_fetch_outcomes(
+    db: Session,
+    *,
+    run_id: int,
+    outcomes: list[FetchOutcomeUpdate],
+) -> None:
+    """按 run_id + url_hash 更新抓取台账；succeeded 必须带 method，skipped 必须带 error。"""
+    for outcome in outcomes:
+        _validate_fetch_outcome(outcome)
+        db.execute(
+            update(SkeletonUrlClassification)
+            .where(
+                SkeletonUrlClassification.run_id == run_id,
+                SkeletonUrlClassification.url_hash == outcome.url_hash,
+            )
+            .values(
+                fetch_status=outcome.status,
+                fetch_method=outcome.method,
+                fetch_error=outcome.error,
+            )
+        )
+    db.flush()
+
+
+def insert_guides(
+    db: Session,
+    rows: list[dict[str, Any]],
+) -> list[SkeletonArticleGuide]:
+    created = [SkeletonArticleGuide(**fields) for fields in rows]
+    db.add_all(created)
+    db.flush()
+    return created
+
+
+def finalize_run(
+    db: Session,
+    run: SkeletonAnalysisRun,
+    *,
+    status: str,
+    counters: dict[str, int],
+    completed_at: datetime,
+    error_message: str | None = None,
+) -> SkeletonAnalysisRun:
+    unknown = set(counters) - _ALLOWED_COUNTER_FIELDS
+    if unknown:
+        raise ValueError(f"unsupported finalize counters: {sorted(unknown)}")
+    run.status = status
+    run.completed_at = completed_at
+    run.error_message = error_message
+    for key, value in counters.items():
+        setattr(run, key, value)
+    db.add(run)
+    db.flush()
+    return run
+
+
+def _validate_fetch_outcome(outcome: FetchOutcomeUpdate) -> None:
+    if outcome.status == "succeeded":
+        if not outcome.method:
+            raise ValueError("succeeded fetch outcome requires method")
+        return
+    if outcome.status == "skipped":
+        if not outcome.error:
+            raise ValueError("skipped fetch outcome requires controlled error code")
+        return
+    raise ValueError(f"unsupported fetch outcome status: {outcome.status!r}")
+
+
+def get_latest_usable_run(
+    db: Session,
+    *,
+    project_id: int,
+) -> SkeletonAnalysisRun | None:
+    stmt = (
+        select(SkeletonAnalysisRun)
+        .where(
+            SkeletonAnalysisRun.project_id == project_id,
+            SkeletonAnalysisRun.status.in_(("succeeded", "partial_success")),
+            SkeletonAnalysisRun.completed_at.is_not(None),
+        )
+        .order_by(
+            SkeletonAnalysisRun.completed_at.desc(),
+            SkeletonAnalysisRun.id.desc(),
+        )
+        .limit(1)
+    )
+    return db.execute(stmt).scalar_one_or_none()
+
+
+def list_succeeded_guides(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int,
+) -> list[SkeletonArticleGuide]:
+    stmt = (
+        select(SkeletonArticleGuide)
+        .where(
+            SkeletonArticleGuide.project_id == project_id,
+            SkeletonArticleGuide.run_id == run_id,
+            SkeletonArticleGuide.status == "succeeded",
+        )
+        .order_by(
+            SkeletonArticleGuide.citation_count.desc(),
+            SkeletonArticleGuide.normalized_domain.asc(),
+            SkeletonArticleGuide.article_type_code.asc(),
+        )
+    )
+    return list(db.execute(stmt).scalars().all())

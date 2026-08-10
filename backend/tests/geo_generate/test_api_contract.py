@@ -13,6 +13,41 @@ def test_geo_generate_route_requires_auth(auth_enabled_client):
     assert response.json()["code"] == 401
 
 
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("get", "/api/geo-generate/projects/1/optimization-issues"),
+        ("get", "/api/geo-generate/projects/1/articles"),
+        ("get", "/api/geo-generate/projects/1/articles/1"),
+        ("put", "/api/geo-generate/projects/1/articles/1"),
+    ],
+)
+def test_article_workbench_routes_require_auth(
+    auth_enabled_client, method, path
+):
+    """生成文章工作台 4 接口挂载于 /api/geo-generate 且受鉴权保护。"""
+    kwargs = {}
+    if method == "put":
+        kwargs["json"] = {"title": "t", "content_markdown": "# body"}
+    response = getattr(auth_enabled_client, method)(path, **kwargs)
+    assert response.status_code == 401
+    assert response.json()["code"] == 401
+
+
+def test_article_workbench_routes_mounted_in_openapi(client):
+    paths = client.get("/openapi.json").json()["paths"]
+    assert "/api/geo-generate/projects/{project_id}/optimization-issues" in paths
+    assert "/api/geo-generate/projects/{project_id}/articles" in paths
+    assert (
+        "/api/geo-generate/projects/{project_id}/articles/{article_id}" in paths
+    )
+    article_path = paths[
+        "/api/geo-generate/projects/{project_id}/articles/{article_id}"
+    ]
+    assert "get" in article_path
+    assert "put" in article_path
+
+
 def test_kb_task_list_omits_input_snapshot_fields(client, db, sample_kb_task):
     body = client.get(
         f"/api/geo-generate/projects/{sample_kb_task.project_id}/kb-tasks"
