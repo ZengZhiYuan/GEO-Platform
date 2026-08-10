@@ -57,6 +57,8 @@ def create_scheduler(session_factory: sessionmaker | None = None) -> BlockingSch
     scheduler_jobs.register_skeleton_analysis_job(scheduler)
     # 事实完整性周期巡检：最近 24 小时 passed Run 复查
     scheduler_jobs.register_fact_integrity_audit_job(scheduler, factory)
+    # LLM 失败审计日志保留清理：每日 03:15 物理删除过期行
+    scheduler_jobs.register_llm_failure_log_purge_job(scheduler, factory)
     return scheduler
 
 

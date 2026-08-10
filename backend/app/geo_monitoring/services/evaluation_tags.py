@@ -14,8 +14,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.core.sync_async import run_coroutine_sync
 from app.core.exceptions import BusinessException
+from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
+from app.core.sync_async import run_coroutine_sync
 from app.geo_monitoring.agents.llm import (
     AgentLLMClient,
     AgentLLMConfig,
@@ -261,7 +262,12 @@ def _build_evaluation_tags_llm_client(
         max_input_chars=cfg.EVALUATION_TAGS_LLM_MAX_INPUT_CHARS,
         temperature=base_config.temperature,
     )
-    return create_agent_llm_client(generation_config)
+    # 默认客户端接共享失败 sink：生产失败同样落统一审计日志
+    from app.core.llm_failure_log import build_llm_failure_sink
+
+    return create_agent_llm_client(
+        generation_config, failure_sink=build_llm_failure_sink(settings)
+    )
 
 
 def _truncate_answer_text(text: str, max_chars: int) -> str:
@@ -334,7 +340,17 @@ async def _call_llm_cluster(
     observations: list[Observation],
     limit: int,
     max_answers: int,
+    run: MonitorRun,
 ) -> AgentLLMResult | AgentLLMFailure:
+    context = LLMCallContext.new(
+        source=LLMFailureSource.GEO_MONITORING_EVALUATION_TAGS,
+        operation="cluster_evaluation_tags",
+        biz_type="monitor_run",
+        biz_id=str(run.id),
+        project_id=run.project_id,
+        run_id=run.id,
+        tenant_id=run.tenant_id,
+    )
     request = AgentLLMRequest(
         template_key="cluster_evaluation_tags",
         variables={
@@ -348,6 +364,7 @@ async def _call_llm_cluster(
         output_schema=EvaluationTagsLLMOutput,
         agent_code="cluster_evaluation_tags",
         request_id=f"eval-tags-{uuid.uuid4().hex[:12]}",
+        failure_context=context,
     )
     return await client.generate_structured(request)
 
@@ -398,6 +415,7 @@ def _cluster_by_llm(
                 observations=observations,
                 limit=limit,
                 max_answers=cfg.EVALUATION_TAGS_LLM_MAX_ANSWERS,
+                run=run,
             )
         )
     except Exception as exc:

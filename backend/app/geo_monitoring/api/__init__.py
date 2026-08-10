@@ -33,6 +33,7 @@ from app.geo_monitoring.api.source_analysis import router as source_analysis_rou
 from app.geo_monitoring.api.analysis_filter_options import (
     router as analysis_filter_options_router,
 )
+from app.geo_monitoring.api.llm_call_logs import router as llm_call_logs_router
 
 _SUB_ROUTERS = (
     ai_generation_router,
@@ -56,6 +57,7 @@ _SUB_ROUTERS = (
     source_analysis_router,
     analysis_filter_options_router,
     analysis_router,
+    llm_call_logs_router,
     dashboard_router,
     reports_router,
     provider_brand_analysis_router,

@@ -49,6 +49,7 @@ from app.geo_monitoring.observation_models import CURRENT_NORMALIZATION_VERSION
 from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.services.analysis import (
     AgentExecution,
+    build_run_analysis_failure_context,
     load_run_context,
     read_analysis_runtime,
     serialize_state,
@@ -259,6 +260,7 @@ def load_run_data(state: AnalysisState, *, db: Session) -> AnalysisState:
     next_state: AnalysisState = {
         "run_id": run_id,
         "project_id": context["run"].project_id,
+        "tenant_id": context["run"].tenant_id,
         "prompt_set_version": context["prompt_set_version"],
         "platform_codes": list(context["platform_codes"]),
         "target_brand_id": context["target_brand_id"],
@@ -404,6 +406,13 @@ def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> 
                         output_schema=schema,
                         agent_code=agent_code,
                         request_id=f"run-{state['run_id']}-{platform_code}-{answer.answer_id}-{agent_code}",
+                        failure_context=build_run_analysis_failure_context(
+                            operation=agent_code,
+                            run_id=state["run_id"],
+                            project_id=state.get("project_id"),
+                            tenant_id=state.get("tenant_id"),
+                            platform_code=platform_code,
+                        ),
                         run_id=state["run_id"],
                         platform_code=platform_code,
                         extra_body=_disable_thinking_extra_body(),
@@ -529,6 +538,13 @@ def generate_insights(state: AnalysisState, *, llm_client: LLMClientProtocol) ->
                     output_schema=schema,
                     agent_code=agent_code,
                     request_id=f"run-{state['run_id']}-{platform_code}-{agent_code}",
+                    failure_context=build_run_analysis_failure_context(
+                        operation=agent_code,
+                        run_id=state["run_id"],
+                        project_id=state.get("project_id"),
+                        tenant_id=state.get("tenant_id"),
+                        platform_code=platform_code,
+                    ),
                     run_id=state["run_id"],
                     platform_code=platform_code,
                     extra_body=_disable_thinking_extra_body(),

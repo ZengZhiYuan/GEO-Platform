@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.response import success
-from app.geo_generate.api.deps import get_generate_llm
+from app.geo_generate.api.deps import get_generate_llm_factory
 from app.geo_generate.schemas.knowledge import KnowledgeMarkdownUpdate
 from app.geo_generate.schemas.tasks import AiSummaryAccepted, AiSummaryCreate
 from app.geo_generate.services import knowledge as knowledge_service
@@ -57,13 +57,13 @@ def create_ai_summary(
     project_id: int = Path(..., ge=1),
     payload: AiSummaryCreate = Body(...),
     db: Session = Depends(get_db),
-    llm=Depends(get_generate_llm),
+    llm_factory=Depends(get_generate_llm_factory),
 ) -> dict:
     task = knowledge_service.execute_ai_summary(
         db,
         project_id=project_id,
         material_ids=payload.material_ids,
-        llm=llm,
+        llm_factory=llm_factory,
     )
     db.refresh(task)
     return success(

@@ -315,9 +315,11 @@ class Settings(BaseSettings):
     AGENT_LLM_TIMEOUT_SECONDS: int = 90
     AGENT_LLM_MAX_ATTEMPTS: int = 2
 
-    # 分析阶段 LLM 失败调用日志（geo_llm_call_log）
+    # 全域 LLM 失败审计日志（geo_llm_call_log）
     LLM_FAILURE_LOG_ENABLED: bool = True
     LLM_FAILURE_LOG_MAX_CHARS: int = 20000
+    # 失败日志物理保留天数；0 表示禁用自动清理
+    LLM_FAILURE_LOG_RETENTION_DAYS: int = Field(default=90, ge=0)
 
     # 分析可靠性：running 卡死的 stale 判定与自动重试上限
     ANALYSIS_STALE_SECONDS: int = 900
@@ -386,7 +388,7 @@ class Settings(BaseSettings):
     GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=300, gt=0)
     GEO_GENERATE_OPTIMIZATION_REASON_ENABLED: bool = True
     GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS: int = Field(default=300, gt=0)
-    GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=300, gt=0)
+    GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=600, gt=0)
 
     # 生成域知识库向量服务（素材/竞品向量化；独立于 GEO_GENERATE_LLM_*）
     GEO_GENERATE_KB_BASE_URL: str = ""
