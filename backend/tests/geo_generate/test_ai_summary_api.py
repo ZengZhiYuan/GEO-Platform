@@ -312,12 +312,102 @@ def test_ai_summary_llm_runs_outside_db_transaction(db, ready_material):
         db,
         project_id=ready_material.project_id,
         material_ids=[ready_material.id],
-        llm=llm,
+        llm_factory=lambda context: llm,
     )
 
     assert task.status == "success"
     llm.generate_text.assert_called_once()
     assert saw_open_txn["value"] is False
+
+
+def test_ai_summary_failure_records_brand_kb_task_context(db, ready_material):
+    from unittest.mock import Mock
+
+    from app.core.llm_failure_log import LLMFailureSource
+    from app.geo_generate.services.knowledge import execute_ai_summary
+    from app.geo_generate.services.llm import GenerateLlmError
+
+    captured_contexts = []
+
+    def _failing_factory(context):
+        captured_contexts.append(context)
+        llm = Mock()
+        llm.generate_text.side_effect = GenerateLlmError("boom")
+        return llm
+
+    task = execute_ai_summary(
+        db,
+        project_id=ready_material.project_id,
+        material_ids=[ready_material.id],
+        llm_factory=_failing_factory,
+    )
+
+    assert task.status == "failed"
+    assert len(captured_contexts) == 1
+    context = captured_contexts[0]
+    assert context.source is LLMFailureSource.GEO_GENERATE_KNOWLEDGE_SUMMARY
+    assert context.biz_type == "brand_kb_task"
+    assert context.biz_id == str(task.id)
+    assert context.project_id == ready_material.project_id
+    assert context.tenant_id == task.tenant_id
+
+
+def test_ai_summary_missing_template_title_records_validation_failure(
+    db, ready_material
+):
+    """Codex P1：LLM 成功但缺模板标题（校验失败）必须同 call_id 补记 validation 记录。"""
+    from types import SimpleNamespace
+
+    from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
+    from app.geo_generate.services.knowledge import execute_ai_summary
+    from app.geo_generate.services.llm import GenerateLlm
+
+    captured = []
+    # 只含前两个模板标题，其余整块缺失 → _parse_complete_ai_knowledge_md 不可解析
+    incomplete_md = "\n".join(
+        f"# {leaf.title}" for leaf in KNOWLEDGE_TEMPLATE[:2]
+    ) + "\n"
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(message=SimpleNamespace(content=incomplete_md))
+                ]
+            )
+
+    class _FakeChat:
+        chat = SimpleNamespace(completions=_FakeCompletions())
+
+    factory_contexts = []
+
+    def _factory(context):
+        factory_contexts.append(context)
+        return GenerateLlm(
+            base_url="https://llm.test/v1",
+            api_key="sk-test",
+            model="gpt-test",
+            timeout_seconds=5,
+            client=_FakeChat(),
+            failure_sink=captured.append,
+        )
+
+    task = execute_ai_summary(
+        db,
+        project_id=ready_material.project_id,
+        material_ids=[ready_material.id],
+        llm_factory=_factory,
+    )
+
+    assert task.status == "failed"
+    assert len(factory_contexts) == 1
+    context = factory_contexts[0]
+    assert len(captured) == 1
+    assert captured[0].call_id == context.call_id
+    assert captured[0].failure_stage == "parse"
+    assert captured[0].error_category == "validation"
+    assert captured[0].error_code == "missing_template_title"
+    assert captured[0].raw_response == incomplete_md
 
 
 def test_ai_summary_unchanged_content_still_unlocks_manual_locked(

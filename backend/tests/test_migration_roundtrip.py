@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import sessionmaker
+
+from app.geo_monitoring.models import MonitorProject, MonitorSchedule
+from app.geo_monitoring.schemas import ScheduleCreate
+from app.geo_monitoring.services.schedules import reconcile_project_schedules
 
 from tests.migration_helpers import (
     current_revision,
@@ -209,6 +217,79 @@ def test_geo_monitor_schedule_name_unique_per_project_on_postgresql(
                     ),
                     {"project_id": project_id},
                 )
+    finally:
+        engine.dispose()
+
+
+def test_concurrent_schedule_reconcile_blocks_on_project_lock_on_postgresql(
+    migrated_head_database,
+):
+    """第二事务必须被项目行锁阻塞至先到者提交，且锁后重读做整体替换。
+
+    同步点改为可观测的锁等待断言：A 会话持有 reconcile 的项目行锁（不提交），
+    B 线程启动同样的协调——若行锁缺失，B 会立即基于同一旧快照完成并提交
+    （确定性失败）；有锁时 B 阻塞，A 提交后 B 锁后重读并整体替换为 B 的完整集合，
+    最终不可能出现并集。
+    """
+    database_url = migrated_head_database
+    engine = create_engine(database_url, pool_pre_ping=True)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    try:
+        with Session() as db:
+            project = MonitorProject(
+                project_name="并发调度测试",
+                industry="文旅",
+                timezone="Asia/Shanghai",
+                status="active",
+            )
+            db.add(project)
+            db.commit()
+            project_id = project.id
+
+        outcomes: list[str] = []
+        worker_payload = [ScheduleCreate(name="周四上午", cron_expr="0 9 * * mon")]
+
+        def worker() -> None:
+            with Session() as db:
+                try:
+                    reconcile_project_schedules(db, project_id, worker_payload)
+                    db.commit()
+                    outcomes.append("ok")
+                except Exception:
+                    db.rollback()
+                    outcomes.append("failed")
+
+        # A 会话先协调并持有项目行锁（不提交）；B 线程随后协调必被阻塞。
+        with Session() as db_a:
+            reconcile_project_schedules(
+                db_a,
+                project_id,
+                [ScheduleCreate(name="周一上午", cron_expr="0 9 * * mon")],
+            )
+            thread = threading.Thread(target=worker)
+            thread.start()
+            # 锁等待断言：A 提交前 B 必须仍在等待（缺失行锁时 B 已完成提交）。
+            time.sleep(1.0)
+            assert thread.is_alive(), (
+                "第二事务未被项目行锁阻塞，集合协调缺少串行化（可能产生并集）"
+            )
+            db_a.commit()
+
+        thread.join(timeout=15)
+        assert not thread.is_alive()
+        assert outcomes == ["ok"]
+
+        with Session() as db:
+            active_names = set(
+                db.execute(
+                    select(MonitorSchedule.name).where(
+                        MonitorSchedule.project_id == project_id,
+                        MonitorSchedule.is_deleted.is_(False),
+                    )
+                ).scalars().all()
+            )
+        # 后到者（B）锁后重读并整体替换：最终为 B 的完整集合，而非 A+B 并集。
+        assert active_names == {"周四上午"}
     finally:
         engine.dispose()
 

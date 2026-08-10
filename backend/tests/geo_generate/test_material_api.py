@@ -850,3 +850,38 @@ def test_delete_material_vector_delete_failure_skips_rebuild(
         )
         == 0
     )
+
+
+def test_material_deleted_rebuild_failure_records_task_context(db, ready_material):
+    from unittest.mock import Mock
+
+    from app.core.llm_failure_log import LLMFailureSource
+    from app.geo_generate.services.knowledge import execute_material_deleted_rebuild
+    from app.geo_generate.services.llm import GenerateLlmError
+
+    captured_contexts = []
+
+    def _failing_factory(context):
+        captured_contexts.append(context)
+        llm = Mock()
+        llm.generate_text.side_effect = GenerateLlmError("boom")
+        return llm
+
+    task = execute_material_deleted_rebuild(
+        db,
+        project_id=ready_material.project_id,
+        brand_id=ready_material.brand_id,
+        trigger_id=ready_material.id,
+        source_material_ids=[ready_material.id],
+        input_hash="d" * 64,
+        llm_factory=_failing_factory,
+    )
+
+    assert task.status == "failed"
+    assert len(captured_contexts) == 1
+    context = captured_contexts[0]
+    assert context.source is LLMFailureSource.GEO_GENERATE_MATERIAL_DELETE_REBUILD
+    assert context.biz_type == "brand_kb_task"
+    assert context.biz_id == str(task.id)
+    assert context.project_id == ready_material.project_id
+    assert context.tenant_id == task.tenant_id

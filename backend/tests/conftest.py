@@ -121,15 +121,18 @@ def session_factory():
     )
     from app.worker.actors import analysis as analysis_actor
     from app.worker.actors import analytics_cache as analytics_cache_actor
+    from app.worker.actors import optimization_analysis as optimization_analysis_actor
     from app.worker.actors import report as report_actor
 
     analysis_actor.configure_session_factory(factory)
     analytics_cache_actor.configure_session_factory(factory)
+    optimization_analysis_actor.configure_session_factory(factory)
     report_actor.configure_session_factory(factory)
     try:
         yield factory
     finally:
         report_actor.reset_session_factory()
+        optimization_analysis_actor.reset_session_factory()
         analytics_cache_actor.reset_session_factory()
         analysis_actor.reset_session_factory()
         Base.metadata.drop_all(engine)
@@ -217,13 +220,15 @@ def molizhishu_client(client, session_factory, monkeypatch):
 
 
 @pytest.fixture
-def project_id(client) -> int:
-    response = client.post(
-        "/api/geo-monitoring/projects",
-        json={"project_name": "测试监测项目", "industry": "文旅"},
-    )
-    assert response.json()["code"] == 0
-    return response.json()["data"]["id"]
+def project_id(session_factory) -> int:
+    # 直接构造测试项目，避免依赖已禁用的 POST /projects 建立测试前置数据
+    from app.geo_monitoring.models import MonitorProject
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="测试监测项目", status="active")
+        db.add(project)
+        db.commit()
+        return project.id
 
 
 @pytest.fixture

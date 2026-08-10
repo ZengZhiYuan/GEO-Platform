@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 import pytest
 from freezegun import freeze_time
+from sqlalchemy import select
 
 from app.core.exceptions import BusinessException
 from app.geo_monitoring.models import (
@@ -24,6 +25,184 @@ def _create_schedule(db, project_id: int, **overrides) -> MonitorSchedule:
         enabled=overrides.pop("enabled", True),
     )
     return schedule_service.create_schedule(db, project_id, payload)
+
+
+def _frequency(name: str, cron_expr: str = "0 9 * * *") -> ScheduleCreate:
+    return ScheduleCreate(name=name, cron_expr=cron_expr)
+
+
+def test_reconcile_same_unordered_collection_does_not_write(db, project_id):
+    first = _create_schedule(db, project_id, name="mon", cron_expr="0 9 * * mon")
+    second = _create_schedule(db, project_id, name="thu", cron_expr="0 9 * * thu")
+    before = [(item.id, item.next_run_at, item.updated_at) for item in (first, second)]
+
+    changed = schedule_service.reconcile_project_schedules(
+        db,
+        project_id,
+        [_frequency("thu", "0 9 * * thu"), _frequency("mon", "0 9 * * mon")],
+    )
+
+    db.refresh(first)
+    db.refresh(second)
+    assert changed is False
+    assert [(item.id, item.next_run_at, item.updated_at) for item in (first, second)] == before
+
+
+def test_reconcile_changed_collection_soft_deletes_old_and_creates_new(db, project_id):
+    old = _create_schedule(db, project_id, name="mon", cron_expr="0 9 * * mon")
+
+    changed = schedule_service.reconcile_project_schedules(
+        db,
+        project_id,
+        [_frequency("mon", "0 9 * * thu")],
+    )
+
+    db.refresh(old)
+    assert changed is True
+    assert old.is_deleted is True
+    assert old.enabled is False
+    assert old.deleted_at is not None
+    active = db.execute(
+        select(MonitorSchedule).where(
+            MonitorSchedule.project_id == project_id,
+            MonitorSchedule.is_deleted.is_(False),
+        )
+    ).scalar_one()
+    assert active.id != old.id
+    assert active.name == "mon"
+    assert active.cron_expr == "0 9 * * thu"
+    assert active.enabled is True
+    assert active.next_run_at is not None
+
+
+def test_reconcile_unique_conflict_raises_40904_without_internal_rollback(
+    db, project_id
+):
+    """唯一键竞争：转抛 40904 且不内部 rollback，事务边界归外层统一持有。
+
+    会话 autoflush=False，reconcile 读不到本会话未提交的 phantom 行，插入同名新行
+    时撞部分唯一索引触发 IntegrityError；修复点是不在服务内部 rollback，否则
+    phantom 代表的"外层无关写入"会在外层捕获异常前被静默清除。
+    """
+    phantom = MonitorSchedule(
+        project_id=project_id,
+        name="冲突调度",
+        cron_expr="0 9 * * *",
+        timezone="Asia/Shanghai",
+        enabled=True,
+        misfire_policy="fire_once",
+    )
+    db.add(phantom)
+
+    with pytest.raises(BusinessException) as exc:
+        schedule_service.reconcile_project_schedules(
+            db,
+            project_id,
+            [_frequency("冲突调度", "0 18 * * *")],
+        )
+
+    assert exc.value.code == 40904
+    # 修复点：内部未回滚——phantom 行仍附着在会话中（内部 rollback 会使属性
+    # 访问触发刷新并抛 ObjectDeletedError）
+    assert phantom.cron_expr == "0 9 * * *"
+    # 外层统一回滚：phantom 与本次协调写入全部撤销，会话可复用
+    db.rollback()
+    remaining = db.execute(
+        select(MonitorSchedule.id).where(MonitorSchedule.project_id == project_id)
+    ).scalars().all()
+    assert remaining == []
+
+
+def test_reconcile_validates_all_payloads_before_any_write(db, project_id):
+    old = _create_schedule(db, project_id, name="mon", cron_expr="0 9 * * mon")
+
+    with pytest.raises(BusinessException) as exc:
+        schedule_service.reconcile_project_schedules(
+            db,
+            project_id,
+            [_frequency("new", "0 9 * * thu"), _frequency("bad", "not-a-cron")],
+        )
+
+    assert exc.value.code == 40050
+    db.refresh(old)
+    assert old.is_deleted is False
+    assert old.enabled is True
+
+
+def test_reconcile_same_name_rebuild_after_soft_delete(db, project_id):
+    """软删除旧行后同名新建必须成功：部分唯一索引只约束有效行。"""
+    first = _create_schedule(db, project_id, name="nightly", cron_expr="0 9 * * *")
+
+    changed = schedule_service.reconcile_project_schedules(
+        db,
+        project_id,
+        [_frequency("nightly", "0 10 * * *")],
+    )
+
+    assert changed is True
+    db.refresh(first)
+    assert first.is_deleted is True
+
+    second_pass = schedule_service.reconcile_project_schedules(
+        db,
+        project_id,
+        [_frequency("nightly", "0 11 * * *")],
+    )
+    assert second_pass is True
+    active = db.execute(
+        select(MonitorSchedule).where(
+            MonitorSchedule.project_id == project_id,
+            MonitorSchedule.is_deleted.is_(False),
+        )
+    ).scalar_one()
+    assert active.cron_expr == "0 11 * * *"
+
+
+def test_list_project_monitor_frequencies_returns_static_fields_sorted_by_name(
+    db, project_id
+):
+    _create_schedule(
+        db,
+        project_id,
+        name="thu",
+        cron_expr="0 9 * * thu",
+        enabled=False,
+        misfire_policy="ignore",
+    )
+    _create_schedule(db, project_id, name="mon", cron_expr="0 9 * * mon")
+
+    items = schedule_service.list_project_monitor_frequencies(db, project_id)
+
+    assert items == [
+        {
+            "name": "mon",
+            "cron_expr": "0 9 * * mon",
+            "timezone": "Asia/Shanghai",
+            "enabled": True,
+            "misfire_policy": "fire_once",
+        },
+        {
+            "name": "thu",
+            "cron_expr": "0 9 * * thu",
+            "timezone": "Asia/Shanghai",
+            "enabled": False,
+            "misfire_policy": "ignore",
+        },
+    ]
+
+
+def test_list_project_monitor_frequencies_excludes_soft_deleted(db, project_id):
+    _create_schedule(db, project_id, name="mon", cron_expr="0 9 * * mon")
+    _create_schedule(db, project_id, name="thu", cron_expr="0 9 * * thu")
+    schedule_service.reconcile_project_schedules(
+        db,
+        project_id,
+        [_frequency("mon", "0 9 * * fri")],
+    )
+
+    items = schedule_service.list_project_monitor_frequencies(db, project_id)
+
+    assert [item["name"] for item in items] == ["mon"]
 
 
 def test_create_schedule_stores_next_run_at_as_shanghai_wall_clock(

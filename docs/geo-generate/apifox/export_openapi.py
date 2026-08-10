@@ -31,36 +31,48 @@ DEFAULT_OUT = Path(__file__).resolve().parent / "geo-generate.openapi.json"
 REF_RE = re.compile(r"#/components/([^/]+)/([^\"']+)")
 HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete"})
 
-# Apifox 按 OpenAPI tags 生成目录；按页面/模块拆分，避免全部落在同一文件夹。
+# Apifox 按 OpenAPI tags 生成目录；用「一级/二级」斜杠命名表达两级分组。
 TAG_DEFS: list[tuple[str, str]] = [
-    ("素材库", "目标品牌素材：创建、列表、详情、同步解析（multipart file）、删除受理"),
-    ("品牌形象", "目标品牌名称、介绍与 Logo（logo_oss_id）查询与全量保存"),
-    ("品牌知识", "整份 Markdown 读写与 AI 归纳同步执行"),
-    ("图片分组", "项目图片分组：列表、创建、删除空分组"),
-    ("图片库", "统一图片（目标品牌/竞品按 brand_id）：创建、列表、详情、批量删除"),
-    ("链接", "目标品牌链接：创建、列表、删除"),
-    ("竞品", "竞品信息：创建/恢复、列表、详情、编辑、删除、同步关注竞品"),
-    ("处理任务", "统一处理任务列表与详情查询"),
+    ("知识库/素材库", "目标品牌素材：创建、列表、详情、同步解析（multipart file）、删除受理"),
+    ("知识库/品牌形象", "目标品牌名称、介绍与 Logo（logo_oss_id）查询与全量保存"),
+    ("知识库/品牌知识", "整份 Markdown 读写与 AI 归纳同步执行"),
+    ("知识库/图片分组", "项目图片分组：列表、创建、删除空分组"),
+    ("知识库/图片库", "统一图片（目标品牌/竞品按 brand_id）：创建、列表、详情、批量删除"),
+    ("知识库/链接", "目标品牌链接：创建、列表、删除"),
+    ("知识库/竞品", "竞品信息：创建/恢复、列表、详情、编辑、删除、同步关注竞品、智能别名"),
+    ("知识库/处理任务", "统一处理任务列表与详情查询"),
+    ("生成工作台/待优化问题", "创作向导第一步：当前成功分析批次的完整待优化问题"),
+    ("生成工作台/优化分析", "人工触发优化分析（异步投递）"),
+    ("生成工作台/文章管理", "文章分页列表、详情回显、completed 保存、软删"),
+    ("生成工作台/文章生成", "发布配置候选与批量生成文章（骨架）"),
 ]
 
 
 def tag_for_path(path: str) -> str:
     if "/brand-kb/materials" in path:
-        return "素材库"
+        return "知识库/素材库"
     if "/brand-kb/profile" in path:
-        return "品牌形象"
+        return "知识库/品牌形象"
     if "/brand-kb/knowledge-items" in path or "/brand-kb/ai-summaries" in path:
-        return "品牌知识"
+        return "知识库/品牌知识"
     if "/image-groups" in path:
-        return "图片分组"
+        return "知识库/图片分组"
     if "/brand-kb/images" in path:
-        return "图片库"
+        return "知识库/图片库"
     if "/brand-kb/links" in path:
-        return "链接"
+        return "知识库/链接"
     if "/competitors" in path:
-        return "竞品"
+        return "知识库/竞品"
     if "/kb-tasks" in path:
-        return "处理任务"
+        return "知识库/处理任务"
+    if "/optimization-issues" in path:
+        return "生成工作台/待优化问题"
+    if "/optimization-analysis-runs" in path:
+        return "生成工作台/优化分析"
+    if "/article-config-candidates" in path or "/generate-articles" in path:
+        return "生成工作台/文章生成"
+    if "/articles" in path:
+        return "生成工作台/文章管理"
     return "GEO 生成与分析"
 
 
@@ -127,9 +139,9 @@ def filter_geo_generate(doc: dict[str, Any]) -> dict[str, Any]:
             "version": "0.1.0",
             "description": (
                 "从 FastAPI OpenAPI 过滤 `/api/geo-generate` 路径生成，"
-                "按页面模块拆分 tags（素材库/品牌形象/品牌知识/图片分组/图片库/链接/竞品/处理任务），"
+                "按「知识库/*」与「生成工作台/*」两级 tags 分组，"
                 "可直接导入 Apifox（导入数据 → OpenAPI/Swagger，勿选 Apifox 格式）。"
-                "规格见 docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md；"
+                "说明见 docs/geo-generate/apifox/README.md；"
                 "接口说明见 docs/geo-generate/API接口文档.md。"
             ),
         },
@@ -248,6 +260,9 @@ def main() -> None:
     for name, _desc in TAG_DEFS:
         if name in tag_counts:
             print(f"  {name}: {tag_counts[name]}")
+    unknown = sorted(name for name in tag_counts if name not in {n for n, _ in TAG_DEFS})
+    if unknown:
+        print(f"WARNING unmapped tags: {', '.join(unknown)}", file=sys.stderr)
 
 
 if __name__ == "__main__":

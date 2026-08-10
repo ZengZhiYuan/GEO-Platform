@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.core.exceptions import BusinessException
 from app.core.timezone import as_utc, get_store_timezone, now_store, to_store
 from app.geo_monitoring.models import (
+    MonitorProject,
     MonitorRun,
     MonitorSchedule,
     MonitorScheduleExecutionLog,
@@ -26,13 +27,6 @@ from app.geo_monitoring.services.projects import (
 )
 from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
 
-
-# 项目创建时默认生成的周度监测调度（周一、周四零点）
-DEFAULT_PROJECT_SCHEDULES = (
-    ("默认周一零点监测", "0 0 * * mon"),
-    ("默认周四零点监测", "0 0 * * thu"),
-)
-DEFAULT_PROJECT_SCHEDULE_TIMEZONE = "Asia/Shanghai"
 
 # 视为“运行中”的 Run 状态；同项目存在这些状态的 Run 时，调度触发将被跳过
 RUNNING_RUN_STATUSES = ("pending", "collecting", "analyzing", "reporting")
@@ -82,18 +76,64 @@ def compute_next_fire_time(
     return as_utc(next_fire)
 
 
-# 为项目补建默认周度调度；commit=False 时仅 flush，交由调用方统一提交
-def ensure_default_project_schedules(
-    db: Session,
-    project_id: int,
-    *,
-    commit: bool = True,
-) -> list[MonitorSchedule]:
-    require_active_project(db, project_id)
-    created: list[MonitorSchedule] = []
-    existing_names = set(
+# 调度静态配置五元组；集合比对忽略数组顺序、ID、运行态与审计字段
+def _schedule_static_key(schedule: MonitorSchedule) -> tuple[str, str, str, bool, str]:
+    return (
+        schedule.name,
+        schedule.cron_expr,
+        schedule.timezone,
+        schedule.enabled,
+        schedule.misfire_policy,
+    )
+
+
+def _payload_static_key(payload: ScheduleCreate) -> tuple[str, str, str, bool, str]:
+    return (
+        payload.name,
+        payload.cron_expr,
+        payload.timezone,
+        payload.enabled,
+        payload.misfire_policy.value,
+    )
+
+
+# 校验频次项的 cron 语法与时区有效性
+def _validate_frequency_payload(payload: ScheduleCreate) -> None:
+    validate_cron_expr(payload.cron_expr)
+    get_zoneinfo(payload.timezone)
+
+
+# 根据频次项构建 MonitorSchedule 并加入会话（不提交），首次触发时间已计算
+def _build_schedule_row(
+    db: Session, project_id: int, payload: ScheduleCreate
+) -> MonitorSchedule:
+    schedule = MonitorSchedule(
+        project_id=project_id,
+        name=payload.name,
+        cron_expr=payload.cron_expr,
+        timezone=payload.timezone,
+        enabled=payload.enabled,
+        misfire_policy=payload.misfire_policy.value,
+        next_run_at=to_store(
+            compute_next_fire_time(payload.cron_expr, payload.timezone)
+        ),
+    )
+    db.add(schedule)
+    return schedule
+
+
+# 软删除并禁用一条调度；旧行保留执行日志，不物理删除
+def _soft_delete_schedule(schedule: MonitorSchedule) -> None:
+    schedule.is_deleted = True
+    schedule.deleted_at = now_store()
+    schedule.enabled = False
+
+
+# 无分页读取项目全部有效调度行
+def _list_active_schedules(db: Session, project_id: int) -> list[MonitorSchedule]:
+    return list(
         db.execute(
-            select(MonitorSchedule.name).where(
+            select(MonitorSchedule).where(
                 MonitorSchedule.project_id == project_id,
                 MonitorSchedule.is_deleted.is_(False),
             )
@@ -101,42 +141,76 @@ def ensure_default_project_schedules(
         .scalars()
         .all()
     )
-    for name, cron_expr in DEFAULT_PROJECT_SCHEDULES:
-        if name in existing_names:
-            continue
-        validate_cron_expr(cron_expr)
-        get_zoneinfo(DEFAULT_PROJECT_SCHEDULE_TIMEZONE)
-        schedule = MonitorSchedule(
-            project_id=project_id,
-            name=name,
-            cron_expr=cron_expr,
-            timezone=DEFAULT_PROJECT_SCHEDULE_TIMEZONE,
-            enabled=True,
-            misfire_policy="fire_once",
-            next_run_at=to_store(
-                compute_next_fire_time(
-                    cron_expr,
-                    DEFAULT_PROJECT_SCHEDULE_TIMEZONE,
-                )
-            ),
+
+
+# 按 name ASC、id ASC 返回项目全部有效调度的五个静态配置字段
+def list_project_monitor_frequencies(
+    db: Session, project_id: int
+) -> list[dict[str, str | bool]]:
+    rows = db.execute(
+        select(MonitorSchedule)
+        .where(
+            MonitorSchedule.project_id == project_id,
+            MonitorSchedule.is_deleted.is_(False),
         )
-        db.add(schedule)
-        created.append(schedule)
-    if commit:
-        try:
-            db.commit()
-        except IntegrityError as exc:
-            db.rollback()
-            raise BusinessException(
-                message="同一项目下调度名称已存在",
-                code=40904,
-                status_code=409,
-            ) from exc
-        for schedule in created:
-            db.refresh(schedule)
-    else:
+        .order_by(MonitorSchedule.name.asc(), MonitorSchedule.id.asc())
+    ).scalars().all()
+    return [
+        {
+            "name": row.name,
+            "cron_expr": row.cron_expr,
+            "timezone": row.timezone,
+            "enabled": row.enabled,
+            "misfire_policy": row.misfire_policy,
+        }
+        for row in rows
+    ]
+
+
+# 以非空完整集合协调项目调度：静态配置相同返回 False（零写入）；
+# 不同则在当前事务内软删除全部旧有效行后创建全部新行并返回 True
+def reconcile_project_schedules(
+    db: Session,
+    project_id: int,
+    payloads: list[ScheduleCreate],
+) -> bool:
+    require_active_project(db, project_id)
+    # 先完整校验所有项，再锁定；任一项失败都不触碰现有行
+    for payload in payloads:
+        _validate_frequency_payload(payload)
+    # 并发串行化：锁定项目行后再读取现状，避免两个事务基于同一旧快照
+    # 软删除后各自插入新项形成并集（PostgreSQL FOR UPDATE；SQLite 忽略）。
+    locked_project = db.execute(
+        select(MonitorProject)
+        .where(
+            MonitorProject.id == project_id,
+            MonitorProject.is_deleted.is_(False),
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if locked_project is None:
+        raise BusinessException(message="监测项目未启用", code=40001)
+    current = _list_active_schedules(db, project_id)
+    incoming = sorted(_payload_static_key(payload) for payload in payloads)
+    existing = sorted(_schedule_static_key(schedule) for schedule in current)
+    if incoming == existing:
+        return False
+    for schedule in current:
+        _soft_delete_schedule(schedule)
+    db.flush()
+    for payload in payloads:
+        _build_schedule_row(db, project_id, payload)
+    try:
         db.flush()
-    return created
+    except IntegrityError as exc:
+        # 唯一键竞争：转换为既有同名调度错误；不回滚——事务归编排方
+        # （monitor-setup / setup-project）统一持有，内部 rollback 会误撤无关写入。
+        raise BusinessException(
+            message="同一项目下调度名称已存在",
+            code=40904,
+            status_code=409,
+        ) from exc
+    return True
 
 
 # 枚举时间窗口内所有 cron 触发时刻（UTC）
@@ -336,22 +410,8 @@ def create_schedule(
     db: Session, project_id: int, payload: ScheduleCreate
 ) -> MonitorSchedule:
     require_active_project(db, project_id)
-    validate_cron_expr(payload.cron_expr)
-    get_zoneinfo(payload.timezone)
-    schedule = MonitorSchedule(
-        project_id=project_id,
-        name=payload.name,
-        cron_expr=payload.cron_expr,
-        timezone=payload.timezone,
-        enabled=payload.enabled,
-        misfire_policy=payload.misfire_policy.value,
-        next_run_at=to_store(
-            compute_next_fire_time(
-                payload.cron_expr, payload.timezone
-            )
-        ),
-    )
-    db.add(schedule)
+    _validate_frequency_payload(payload)
+    schedule = _build_schedule_row(db, project_id, payload)
     try:
         db.commit()
     except IntegrityError as exc:
@@ -399,10 +459,7 @@ def update_schedule(
 # 软删除调度并禁用
 def delete_schedule(db: Session, schedule_id: int) -> None:
     schedule = get_schedule(db, schedule_id)
-    now = now_store()
-    schedule.is_deleted = True
-    schedule.deleted_at = now
-    schedule.enabled = False
+    _soft_delete_schedule(schedule)
     db.commit()
 
 

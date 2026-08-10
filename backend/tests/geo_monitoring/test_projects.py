@@ -16,15 +16,13 @@ from app.geo_monitoring.models import (
 from app.geo_monitoring.services import projects as project_service
 
 
-def _create_project(client, name: str = "景区监测") -> dict:
-    response = client.post(
-        "/api/geo-monitoring/projects",
-        json={"project_name": name, "industry": "文旅"},
-    )
-    assert response.status_code == 200
-    body = response.json()
-    assert body["code"] == 0
-    return body["data"]
+def _seed_project(session_factory, name: str = "景区监测") -> int:
+    # 直接构造测试项目；普通 POST /projects 已封闭，不再作为测试前置数据入口
+    with session_factory() as db:
+        project = MonitorProject(project_name=name, status="active")
+        db.add(project)
+        db.commit()
+        return project.id
 
 
 def _seed_prompt_set(db, project_id: int, version_no: str = "v1") -> PromptSet:
@@ -77,37 +75,32 @@ def _seed_schedule(db, *, project_id: int, name: str = "每日监测") -> Monito
     return schedule
 
 
-def test_project_crud_and_soft_delete(client):
-    created = _create_project(client)
-    assert created["status"] == "active"
+def test_project_crud_and_soft_delete(client, session_factory):
+    created_id = _seed_project(session_factory)
 
     listed = client.get("/api/geo-monitoring/projects").json()["data"]
     assert listed["total"] == 1
+    created = listed["items"][0]
+    assert created["status"] == "active"
 
     updated = client.put(
-        f"/api/geo-monitoring/projects/{created['id']}",
+        f"/api/geo-monitoring/projects/{created_id}",
         json={"report_title": "AI 可见度监测报告"},
     ).json()["data"]
     assert updated["report_title"] == "AI 可见度监测报告"
 
-    deleted = client.delete(f"/api/geo-monitoring/projects/{created['id']}").json()
+    deleted = client.delete(f"/api/geo-monitoring/projects/{created_id}").json()
     assert deleted["code"] == 0
 
-    missing = client.get(f"/api/geo-monitoring/projects/{created['id']}").json()
+    missing = client.get(f"/api/geo-monitoring/projects/{created_id}").json()
     assert missing["code"] == 40400
 
 
-def test_project_list_supports_name_and_status_filters(client):
-    client.post(
-        "/api/geo-monitoring/projects",
-        json={"project_name": "华东景区", "industry": "文旅"},
-    )
-    second = client.post(
-        "/api/geo-monitoring/projects",
-        json={"project_name": "华南景区", "industry": "文旅"},
-    ).json()["data"]
+def test_project_list_supports_name_and_status_filters(client, session_factory):
+    _seed_project(session_factory, "华东景区")
+    second_id = _seed_project(session_factory, "华南景区")
     client.put(
-        f"/api/geo-monitoring/projects/{second['id']}",
+        f"/api/geo-monitoring/projects/{second_id}",
         json={"status": "disabled"},
     )
 
@@ -119,85 +112,70 @@ def test_project_list_supports_name_and_status_filters(client):
     ).json()["data"]
 
     assert [item["project_name"] for item in by_name["items"]] == ["华东景区"]
-    assert [item["id"] for item in by_status["items"]] == [second["id"]]
+    assert [item["id"] for item in by_status["items"]] == [second_id]
 
 
-def test_create_project_creates_default_weekly_schedules(client, session_factory):
-    response = client.post(
+def test_create_project_requires_setup_frequency(client):
+    before = client.get("/api/geo-monitoring/projects").json()["data"]["total"]
+
+    body = client.post(
         "/api/geo-monitoring/projects",
-        json={"project_name": "默认调度项目", "industry": "文旅"},
-    )
+        json={"project_name": "不允许直接创建", "industry": "文旅"},
+    ).json()
 
-    assert response.status_code == 200
-    body = response.json()
-    assert body["code"] == 0
-    project_id = body["data"]["id"]
-
-    with session_factory() as db:
-        schedules = list(
-            db.execute(
-                select(MonitorSchedule)
-                .where(
-                    MonitorSchedule.project_id == project_id,
-                    MonitorSchedule.is_deleted.is_(False),
-                )
-                .order_by(MonitorSchedule.name)
-            )
-            .scalars()
-            .all()
-        )
-
-    assert [(item.name, item.cron_expr, item.timezone, item.enabled) for item in schedules] == [
-        ("默认周一零点监测", "0 0 * * mon", "Asia/Shanghai", True),
-        ("默认周四零点监测", "0 0 * * thu", "Asia/Shanghai", True),
-    ]
-    assert all(item.next_run_at is not None for item in schedules)
+    after = client.get("/api/geo-monitoring/projects").json()["data"]["total"]
+    assert body == {
+        "code": 40058,
+        "message": "创建项目请使用 POST /projects:setup 并提供 monitor_setup.monitor_frequency",
+        "data": {},
+    }
+    assert after == before
 
 
 def test_delete_project_with_runs_and_schedules_cascades_soft_delete(
     client, session_factory
 ):
-    target = _create_project(client, "待删项目")
-    other = _create_project(client, "保留项目")
+    target_id = _seed_project(session_factory, "待删项目")
+    other_id = _seed_project(session_factory, "保留项目")
 
     with session_factory() as db:
-        target_set = _seed_prompt_set(db, target["id"])
-        other_set = _seed_prompt_set(db, other["id"], version_no="v-other")
+        target_set = _seed_prompt_set(db, target_id)
+        other_set = _seed_prompt_set(db, other_id, version_no="v-other")
         target_run = _seed_run(
             db,
-            project_id=target["id"],
+            project_id=target_id,
             prompt_set_id=target_set.id,
-            run_no=f"RUN-DEL-{target['id']}",
+            run_no=f"RUN-DEL-{target_id}",
         )
         other_run = _seed_run(
             db,
-            project_id=other["id"],
+            project_id=other_id,
             prompt_set_id=other_set.id,
-            run_no=f"RUN-KEEP-{other['id']}",
+            run_no=f"RUN-KEEP-{other_id}",
         )
-        target_schedule = _seed_schedule(db, project_id=target["id"], name="待删调度")
-        other_schedule = _seed_schedule(db, project_id=other["id"], name="保留调度")
+        target_schedule = _seed_schedule(db, project_id=target_id, name="待删调度")
+        other_schedule = _seed_schedule(db, project_id=other_id, name="保留调度")
         db.commit()
         target_run_id = target_run.id
         other_run_id = other_run.id
         target_schedule_id = target_schedule.id
         other_schedule_id = other_schedule.id
 
-    deleted = client.delete(f"/api/geo-monitoring/projects/{target['id']}").json()
+    deleted = client.delete(f"/api/geo-monitoring/projects/{target_id}").json()
     assert deleted["code"] == 0
-    assert deleted["data"]["id"] == target["id"]
+    assert deleted["data"]["id"] == target_id
 
     assert (
-        client.get(f"/api/geo-monitoring/projects/{target['id']}").json()["code"]
+        client.get(f"/api/geo-monitoring/projects/{target_id}").json()["code"]
         == 40400
     )
     assert (
-        client.get(f"/api/geo-monitoring/projects/{other['id']}").json()["code"] == 0
+        client.get(f"/api/geo-monitoring/projects/{other_id}").json()["code"] == 0
     )
 
     # 已删除项目上的运行列表按现有约定返回项目不存在
     runs_by_deleted_project = client.get(
-        "/api/geo-monitoring/runs", params={"project_id": target["id"]}
+        "/api/geo-monitoring/runs", params={"project_id": target_id}
     ).json()
     assert runs_by_deleted_project["code"] == 40400
 
@@ -206,26 +184,26 @@ def test_delete_project_with_runs_and_schedules_cascades_soft_delete(
     assert any(item["id"] == other_run_id for item in all_runs["items"])
 
     other_runs = client.get(
-        "/api/geo-monitoring/runs", params={"project_id": other["id"]}
+        "/api/geo-monitoring/runs", params={"project_id": other_id}
     ).json()["data"]
     assert other_runs["total"] == 1
     assert other_runs["items"][0]["id"] == other_run_id
 
     target_schedules = client.get(
-        f"/api/geo-monitoring/projects/{target['id']}/schedules"
+        f"/api/geo-monitoring/projects/{target_id}/schedules"
     ).json()
     assert target_schedules["code"] == 40400
 
     other_schedules = client.get(
-        f"/api/geo-monitoring/projects/{other['id']}/schedules"
+        f"/api/geo-monitoring/projects/{other_id}/schedules"
     ).json()["data"]
-    # create_project 会生成默认周一/周四调度，外加本用例手工种子调度
-    assert other_schedules["total"] == 3
+    # 项目不再自动生成默认调度；列表只包含本用例手工种子调度
+    assert other_schedules["total"] == 1
     assert any(item["id"] == other_schedule_id for item in other_schedules["items"])
     assert all(item.get("enabled") is True for item in other_schedules["items"])
 
     with session_factory() as db:
-        deleted_project = db.get(MonitorProject, target["id"])
+        deleted_project = db.get(MonitorProject, target_id)
         assert deleted_project is not None
         assert deleted_project.is_deleted is True
         assert deleted_project.deleted_at is not None
@@ -242,17 +220,17 @@ def test_delete_project_with_runs_and_schedules_cascades_soft_delete(
         target_default_schedules = list(
             db.execute(
                 select(MonitorSchedule).where(
-                    MonitorSchedule.project_id == target["id"]
+                    MonitorSchedule.project_id == target_id
                 )
             )
             .scalars()
             .all()
         )
-        assert len(target_default_schedules) >= 3
+        assert len(target_default_schedules) == 1
         assert all(item.is_deleted is True for item in target_default_schedules)
         assert all(item.enabled is False for item in target_default_schedules)
 
-        kept_project = db.get(MonitorProject, other["id"])
+        kept_project = db.get(MonitorProject, other_id)
         assert kept_project.is_deleted is False
         kept_run = db.get(MonitorRun, other_run_id)
         assert kept_run.is_deleted is False
@@ -308,10 +286,10 @@ def test_delete_project_cancels_run_and_leaves_observations_untouched(
     from app.core.id_generator_runtime import next_segment_ids
     from app.geo_monitoring.observation_models import Observation
 
-    target = _create_project(client, "取消中任务项目")
+    target_id = _seed_project(session_factory, "取消中任务项目")
 
     with session_factory() as db:
-        prompt_set = _seed_prompt_set(db, target["id"])
+        prompt_set = _seed_prompt_set(db, target_id)
         prompts = []
         for index in range(3):
             prompt = Prompt(
@@ -323,8 +301,8 @@ def test_delete_project_cancels_run_and_leaves_observations_untouched(
             prompts.append(prompt)
         db.flush()
         run = MonitorRun(
-            run_no=f"RUN-CANCEL-{target['id']}",
-            project_id=target["id"],
+            run_no=f"RUN-CANCEL-{target_id}",
+            project_id=target_id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
             platform_codes=["doubao"],
@@ -341,7 +319,7 @@ def test_delete_project_cancels_run_and_leaves_observations_untouched(
         pending, running, success = [
             Observation(
                 id=observation_ids[index],
-                project_id=target["id"],
+                project_id=target_id,
                 run_id=run.id,
                 prompt_id=prompts[index].id,
                 platform_code="doubao",
@@ -358,7 +336,7 @@ def test_delete_project_cancels_run_and_leaves_observations_untouched(
         running_id = running.id
         success_id = success.id
 
-    deleted = client.delete(f"/api/geo-monitoring/projects/{target['id']}").json()
+    deleted = client.delete(f"/api/geo-monitoring/projects/{target_id}").json()
     assert deleted["code"] == 0
 
     with session_factory() as db:
@@ -387,9 +365,9 @@ def test_delete_project_cancels_provider_batch_and_schedules_batch_stop(
         _capture_stop,
     )
 
-    target = _create_project(client, "取消批任务项目")
+    target_id = _seed_project(session_factory, "取消批任务项目")
     with session_factory() as db:
-        prompt_set = _seed_prompt_set(db, target["id"])
+        prompt_set = _seed_prompt_set(db, target_id)
         prompt = Prompt(
             prompt_set_id=prompt_set.id,
             prompt_code="batch-q1",
@@ -398,8 +376,8 @@ def test_delete_project_cancels_provider_batch_and_schedules_batch_stop(
         db.add(prompt)
         db.flush()
         run = MonitorRun(
-            run_no=f"RUN-BATCH-{target['id']}",
-            project_id=target["id"],
+            run_no=f"RUN-BATCH-{target_id}",
+            project_id=target_id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
             platform_codes=["molizhishu_doubao_web"],
@@ -422,7 +400,7 @@ def test_delete_project_cancels_provider_batch_and_schedules_batch_stop(
         observation_id, attempt_id = next_segment_ids(2)
         observation = Observation(
             id=observation_id,
-            project_id=target["id"],
+            project_id=target_id,
             run_id=run.id,
             prompt_id=prompt.id,
             platform_code="molizhishu_doubao_web",
@@ -457,7 +435,7 @@ def test_delete_project_cancels_provider_batch_and_schedules_batch_stop(
         attempt_id = attempt.id
         batch_id = batch.id
 
-    deleted = client.delete(f"/api/geo-monitoring/projects/{target['id']}").json()
+    deleted = client.delete(f"/api/geo-monitoring/projects/{target_id}").json()
     assert deleted["code"] == 0
 
     with session_factory() as db:

@@ -41,6 +41,7 @@ from app.geo_monitoring.observation_models import (
 from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.repositories.observations import ANALYSIS_STATE_UNSEEN
 from app.geo_monitoring.schemas import SentimentLabel
+from app.geo_monitoring.services.analysis import build_run_analysis_failure_context
 from app.geo_monitoring.services.metric_engine import aggregate_metrics
 from app.geo_monitoring.services.observation_readers import (
     decimal_str,
@@ -356,6 +357,10 @@ async def extract_observation_brand_sentiments_for_run(
     完成后串行落库，每个品牌短事务 commit。
     """
     del competitor_brand_ids  # 预留；当前仅依赖 is_mentioned
+    # 事务 rollback 前物化 Run 上下文值，供 LLM 失败审计闭包使用
+    run = db.get(MonitorRun, run_id)
+    run_project_id = run.project_id if run is not None else None
+    run_tenant_id = run.tenant_id if run is not None else None
     jobs: list[_ObservationSentimentJob] = []
     deferred_skips: list[_ObservationSentimentSkip] = []
     skipped_count = 0
@@ -476,6 +481,13 @@ async def extract_observation_brand_sentiments_for_run(
             request_id=(
                 f"run-{run_id}-obs-{job.observation_id}-brand-"
                 f"{job.observation_brand_id}-{AGENT_CODE}"
+            ),
+            failure_context=build_run_analysis_failure_context(
+                operation=AGENT_CODE,
+                run_id=run_id,
+                project_id=run_project_id,
+                tenant_id=run_tenant_id,
+                platform_code=job.platform_code,
             ),
             run_id=run_id,
             platform_code=job.platform_code,
