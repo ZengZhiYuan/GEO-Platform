@@ -17,9 +17,14 @@ from app.geo_generate.models import (
     SkeletonUrlClassification,
 )
 from app.geo_generate.schemas.skeleton import SkeletonAgentOutput
+from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.services import skeleton_pipeline as pipeline_mod
 from app.geo_generate.services.skeleton_citations import CitedUrl, SourceGroup
+from app.geo_generate.services.skeleton_classification import (
+    CLASSIFICATION_PROMPT_VERSION,
+)
 from app.geo_generate.services.skeleton_pipeline import (
+    _url_hash,
     create_skeleton_run,
     run_skeleton_pipeline,
 )
@@ -525,3 +530,265 @@ def test_shared_runtime_closes_only_after_all_combo_workers_finish(
     assert finished_at_close == {"form_howto": True, "form_explainer": True}
     assert runtime.closed is True
     assert _load_run(db, pending_run.id).status == "failed"
+
+
+def _insert_prior_classification(
+    db,
+    *,
+    project_id: int,
+    tenant_id: int | None,
+    url: str,
+    article_type_code: str | None,
+    model_name: str | None,
+    prompt_version: int = CLASSIFICATION_PROMPT_VERSION,
+) -> SkeletonAnalysisRun:
+    prior = create_skeleton_run(
+        db,
+        project_id=project_id,
+        now=NOW,
+        settings=_settings(),
+    )
+    db.flush()
+    skeleton_repo.bulk_insert_classifications(
+        db,
+        [
+            {
+                "run_id": prior.id,
+                "project_id": project_id,
+                "tenant_id": tenant_id,
+                "normalized_domain": "example.com",
+                "site_name": "示例站",
+                "url": url,
+                "normalized_url": url,
+                "url_hash": _url_hash(url),
+                "citation_count": 1,
+                "article_type_code": article_type_code,
+                "model_name": model_name,
+                "classification_prompt_version": prompt_version,
+            }
+        ],
+    )
+    db.commit()
+    db.refresh(prior)
+    return prior
+
+
+def _install_classify_tracking(
+    monkeypatch,
+    *,
+    code_by_url: dict[str, str | None],
+    seen_urls: list[str],
+    counter: dict[str, int] | None = None,
+) -> None:
+    def _fake_classify(llm, *, source, batch_size):
+        if counter is not None:
+            counter["classify"] += 1
+        for item in source.urls:
+            seen_urls.append(item.url)
+        return {item.url: code_by_url.get(item.url) for item in source.urls}
+
+    monkeypatch.setattr(pipeline_mod, "classify_source_urls", _fake_classify)
+
+
+def test_stage_b_reuses_prior_successful_classification_skips_llm(
+    db, session_factory, project, pending_run, monkeypatch, external_call_counter
+):
+    _insert_prior_classification(
+        db,
+        project_id=project.id,
+        tenant_id=TENANT_ID,
+        url=URL_A,
+        article_type_code="form_howto",
+        model_name="history-model",
+    )
+    _install_sources(monkeypatch, _two_url_source())
+    seen_urls: list[str] = []
+    _install_classify_tracking(
+        monkeypatch,
+        code_by_url={URL_A: "form_list", URL_B: "form_howto"},
+        seen_urls=seen_urls,
+        counter=external_call_counter,
+    )
+    _install_runtime(monkeypatch)
+    _install_analyze(
+        monkeypatch,
+        result=_success_combo_result(),
+        counter=external_call_counter,
+    )
+
+    run_skeleton_pipeline(
+        session_factory=session_factory,
+        run_id=pending_run.id,
+        settings=_settings(),
+        classify_llm=CountingLlm({}),
+        agent_model=object(),
+    )
+
+    assert URL_A not in seen_urls
+    assert URL_B in seen_urls
+    rows = {
+        row.url: row
+        for row in db.execute(
+            select(SkeletonUrlClassification).where(
+                SkeletonUrlClassification.run_id == pending_run.id
+            )
+        )
+        .scalars()
+        .all()
+    }
+    assert rows[URL_A].article_type_code == "form_howto"
+    assert rows[URL_A].model_name == "history-model"
+    assert rows[URL_B].article_type_code == "form_howto"
+    assert rows[URL_B].model_name == "classify-model"
+    assert _load_run(db, pending_run.id).status == "succeeded"
+
+
+def test_stage_b_does_not_reuse_null_or_other_project_or_old_prompt_version(
+    db, session_factory, project, pending_run, monkeypatch, external_call_counter
+):
+    other = MonitorProject(
+        project_name="其他项目",
+        status="active",
+        tenant_id=TENANT_ID,
+    )
+    db.add(other)
+    db.commit()
+    db.refresh(other)
+
+    _insert_prior_classification(
+        db,
+        project_id=project.id,
+        tenant_id=TENANT_ID,
+        url=URL_A,
+        article_type_code=None,
+        model_name="null-model",
+    )
+    _insert_prior_classification(
+        db,
+        project_id=other.id,
+        tenant_id=TENANT_ID,
+        url=URL_B,
+        article_type_code="form_news",
+        model_name="other-project-model",
+    )
+    # 另建旧 version 成功行（同 project、同 URL_A）
+    prior_old = create_skeleton_run(
+        db,
+        project_id=project.id,
+        now=NOW,
+        settings=_settings(),
+    )
+    db.flush()
+    skeleton_repo.bulk_insert_classifications(
+        db,
+        [
+            {
+                "run_id": prior_old.id,
+                "project_id": project.id,
+                "tenant_id": TENANT_ID,
+                "normalized_domain": "example.com",
+                "site_name": "示例站",
+                "url": URL_A,
+                "normalized_url": URL_A,
+                "url_hash": _url_hash(URL_A),
+                "citation_count": 1,
+                "article_type_code": "form_qa",
+                "model_name": "old-ver-model",
+                "classification_prompt_version": 0,
+            }
+        ],
+    )
+    db.commit()
+
+    _install_sources(monkeypatch, _two_url_source())
+    seen_urls: list[str] = []
+    _install_classify_tracking(
+        monkeypatch,
+        code_by_url={URL_A: "form_howto", URL_B: "form_howto"},
+        seen_urls=seen_urls,
+        counter=external_call_counter,
+    )
+    _install_runtime(monkeypatch)
+    _install_analyze(
+        monkeypatch,
+        result=_success_combo_result(),
+        counter=external_call_counter,
+    )
+
+    run_skeleton_pipeline(
+        session_factory=session_factory,
+        run_id=pending_run.id,
+        settings=_settings(),
+        classify_llm=CountingLlm({}),
+        agent_model=object(),
+    )
+
+    assert set(seen_urls) == {URL_A, URL_B}
+    rows = {
+        row.url: row
+        for row in db.execute(
+            select(SkeletonUrlClassification).where(
+                SkeletonUrlClassification.run_id == pending_run.id
+            )
+        )
+        .scalars()
+        .all()
+    }
+    assert rows[URL_A].article_type_code == "form_howto"
+    assert rows[URL_A].model_name == "classify-model"
+    assert rows[URL_B].article_type_code == "form_howto"
+    assert rows[URL_B].model_name == "classify-model"
+
+
+def test_stage_b_all_reused_still_reaches_stage_c(
+    db, session_factory, project, pending_run, monkeypatch, external_call_counter
+):
+    for url in (URL_A, URL_B):
+        _insert_prior_classification(
+            db,
+            project_id=project.id,
+            tenant_id=TENANT_ID,
+            url=url,
+            article_type_code="form_howto",
+            model_name="history-model",
+        )
+
+    _install_sources(monkeypatch, _two_url_source())
+    seen_urls: list[str] = []
+    _install_classify_tracking(
+        monkeypatch,
+        code_by_url={URL_A: "form_list", URL_B: "form_list"},
+        seen_urls=seen_urls,
+        counter=external_call_counter,
+    )
+    _install_runtime(monkeypatch)
+    _install_analyze(
+        monkeypatch,
+        result=_success_combo_result(),
+        counter=external_call_counter,
+    )
+
+    run_skeleton_pipeline(
+        session_factory=session_factory,
+        run_id=pending_run.id,
+        settings=_settings(),
+        classify_llm=CountingLlm({}),
+        agent_model=object(),
+    )
+
+    assert seen_urls == []
+    assert external_call_counter["classify"] == 0
+    assert external_call_counter["analyze"] == 1
+    assert _load_run(db, pending_run.id).status == "succeeded"
+    rows = list(
+        db.execute(
+            select(SkeletonUrlClassification).where(
+                SkeletonUrlClassification.run_id == pending_run.id
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(rows) == 2
+    assert all(row.model_name == "history-model" for row in rows)
+    assert all(row.article_type_code == "form_howto" for row in rows)

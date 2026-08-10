@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -39,6 +40,53 @@ class FetchOutcomeUpdate:
     status: str
     method: str | None
     error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ClassificationReuseHit:
+    """同 project 下可复用的历史成功 URL 分类。"""
+
+    article_type_code: str
+    model_name: str | None
+    source_run_id: int
+
+
+def lookup_latest_successful_classifications(
+    db: Session,
+    *,
+    project_id: int,
+    url_hashes: Collection[str],
+    prompt_version: int,
+    exclude_run_id: int | None = None,
+) -> dict[str, ClassificationReuseHit]:
+    """按 url_hash 返回可复用命中；同一 hash 取最大 run_id。空 hashes 返回 {}。"""
+    if not url_hashes:
+        return {}
+
+    stmt = (
+        select(SkeletonUrlClassification)
+        .where(
+            SkeletonUrlClassification.project_id == project_id,
+            SkeletonUrlClassification.url_hash.in_(list(url_hashes)),
+            SkeletonUrlClassification.article_type_code.is_not(None),
+            SkeletonUrlClassification.classification_prompt_version == prompt_version,
+            SkeletonUrlClassification.is_deleted.is_(False),
+        )
+        .order_by(SkeletonUrlClassification.run_id.desc())
+    )
+    if exclude_run_id is not None:
+        stmt = stmt.where(SkeletonUrlClassification.run_id != exclude_run_id)
+
+    out: dict[str, ClassificationReuseHit] = {}
+    for row in db.scalars(stmt).all():
+        if row.url_hash in out:
+            continue
+        out[row.url_hash] = ClassificationReuseHit(
+            article_type_code=str(row.article_type_code),
+            model_name=row.model_name,
+            source_run_id=int(row.run_id),
+        )
+    return out
 
 
 def create_run(

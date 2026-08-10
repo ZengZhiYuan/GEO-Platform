@@ -495,6 +495,11 @@ class SkeletonUrlClassification(BaseModel):
             "project_id",
             "normalized_domain",
         ),
+        Index(
+            "ix_geo_skeleton_url_classification_project_url_hash",
+            "project_id",
+            "url_hash",
+        ),
     )
 
     run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)

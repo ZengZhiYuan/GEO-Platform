@@ -347,7 +347,27 @@ def run_skeleton_pipeline(
             classify_model_name or "",
         )
 
+        all_hashes = {
+            _url_hash(cited.normalized_url)
+            for source in sources
+            for cited in source.urls
+        }
+        reuse_db = session_factory()
+        try:
+            reuse_by_hash = skeleton_repo.lookup_latest_successful_classifications(
+                reuse_db,
+                project_id=int(claimed.project_id),
+                url_hashes=all_hashes,
+                prompt_version=CLASSIFICATION_PROMPT_VERSION,
+                exclude_run_id=int(claimed.id),
+            )
+        finally:
+            reuse_db.close()
+
         code_by_source: list[tuple[SourceGroup, dict[str, str | None]]] = []
+        model_name_by_url: dict[str, str | None] = {}
+        reuse_hit = 0
+        classify_requested = 0
         for index, source in enumerate(sources, start=1):
             logger.info(
                 "骨架阶段B分类中 run_id=%s 进度=%s/%s 域名=%s URL数=%s",
@@ -357,7 +377,30 @@ def run_skeleton_pipeline(
                 source.normalized_domain,
                 len(source.urls),
             )
-            codes = classify_source_urls(llm, source=source, batch_size=batch_size)
+            codes: dict[str, str | None] = {}
+            pending: list[CitedUrl] = []
+            for cited in source.urls:
+                hit = reuse_by_hash.get(_url_hash(cited.normalized_url))
+                if hit is not None:
+                    codes[cited.url] = hit.article_type_code
+                    model_name_by_url[cited.url] = hit.model_name
+                    reuse_hit += 1
+                else:
+                    pending.append(cited)
+            if pending:
+                pending_source = SourceGroup(
+                    normalized_domain=source.normalized_domain,
+                    site_name=source.site_name,
+                    citation_count=source.citation_count,
+                    urls=pending,
+                )
+                new_codes = classify_source_urls(
+                    llm, source=pending_source, batch_size=batch_size
+                )
+                classify_requested += len(pending)
+                codes.update(new_codes)
+                for cited in pending:
+                    model_name_by_url.setdefault(cited.url, classify_model_name)
             code_by_source.append((source, codes))
             classified = sum(1 for code in codes.values() if code)
             logger.info(
@@ -375,6 +418,7 @@ def run_skeleton_pipeline(
             claimed=claimed,
             code_by_source=code_by_source,
             classify_model_name=classify_model_name,
+            model_name_by_url=model_name_by_url,
         )
         known_counters = {
             **counters,
@@ -384,12 +428,14 @@ def run_skeleton_pipeline(
         }
         logger.info(
             "骨架阶段B汇总 run_id=%s URL总数=%s 分类成功=%s "
-            "分类失败=%s 组合数=%s",
+            "分类失败=%s 组合数=%s 复用命中=%s 送入LLM=%s",
             run_id,
             counters["url_total"],
             counters["url_classified"],
             counters["url_classification_failed"],
             len(combos),
+            reuse_hit,
+            classify_requested,
         )
 
         if counters["url_total"] > 0 and counters["url_classified"] == 0:
@@ -526,6 +572,7 @@ def _build_classification_plan(
     claimed: SkeletonAnalysisRun,
     code_by_source: list[tuple[SourceGroup, dict[str, str | None]]],
     classify_model_name: str | None,
+    model_name_by_url: dict[str, str | None] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int], list[_ComboWork]]:
     rows: list[dict[str, Any]] = []
     url_total = 0
@@ -534,6 +581,7 @@ def _build_classification_plan(
     combo_bucket: dict[tuple[str, str], list[CitedUrl]] = defaultdict(list)
     site_by_domain: dict[str, str | None] = {}
     hash_by_url: dict[str, str] = {}
+    model_map = model_name_by_url or {}
 
     for source, codes in code_by_source:
         site_by_domain[source.normalized_domain] = source.site_name
@@ -562,7 +610,7 @@ def _build_classification_plan(
                     "citation_count": int(cited.citation_count),
                     "ai_platform_counts": dict(cited.ai_platform_counts),
                     "quoted_texts": list(cited.quoted_texts),
-                    "model_name": classify_model_name,
+                    "model_name": model_map.get(cited.url, classify_model_name),
                     "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
                 }
             )

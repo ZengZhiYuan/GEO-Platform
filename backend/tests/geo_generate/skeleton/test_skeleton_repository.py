@@ -397,3 +397,264 @@ def test_list_succeeded_guides_excludes_skipped(db):
 
     rows = repo.list_succeeded_guides(db, project_id=1, run_id=run.id)
     assert [r.article_type_code for r in rows] == ["form_howto"]
+
+
+def _classification_row(
+    *,
+    run_id: int,
+    project_id: int,
+    url_hash: str,
+    article_type_code: str | None,
+    model_name: str | None = None,
+    classification_prompt_version: int = 1,
+    url_suffix: str = "x",
+) -> dict:
+    return {
+        "run_id": run_id,
+        "project_id": project_id,
+        "tenant_id": 9,
+        "normalized_domain": "example.com",
+        "url": f"https://example.com/{url_suffix}",
+        "normalized_url": f"https://example.com/{url_suffix}",
+        "url_hash": url_hash,
+        "citation_count": 1,
+        "article_type_code": article_type_code,
+        "model_name": model_name,
+        "classification_prompt_version": classification_prompt_version,
+    }
+
+
+def test_lookup_latest_successful_classifications_picks_max_run_id(db):
+    url_hash = "d" * 64
+    run1 = repo.create_run(
+        db,
+        project_id=1,
+        tenant_id=9,
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        top_n=30,
+        params={},
+    )
+    run2 = repo.create_run(
+        db,
+        project_id=1,
+        tenant_id=9,
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        top_n=30,
+        params={},
+    )
+    run_old = repo.create_run(
+        db,
+        project_id=1,
+        tenant_id=9,
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        top_n=30,
+        params={},
+    )
+    run_other = repo.create_run(
+        db,
+        project_id=99,
+        tenant_id=9,
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        top_n=30,
+        params={},
+    )
+    db.flush()
+    repo.bulk_insert_classifications(
+        db,
+        [
+            _classification_row(
+                run_id=run1.id,
+                project_id=1,
+                url_hash=url_hash,
+                article_type_code="form_howto",
+                model_name="m1",
+                url_suffix="reuse-a",
+            ),
+            _classification_row(
+                run_id=run2.id,
+                project_id=1,
+                url_hash=url_hash,
+                article_type_code="form_news",
+                model_name="m2",
+                url_suffix="reuse-a",
+            ),
+            _classification_row(
+                run_id=run2.id,
+                project_id=1,
+                url_hash="e" * 64,
+                article_type_code=None,
+                model_name="m-null",
+                url_suffix="null-code",
+            ),
+            _classification_row(
+                run_id=run_old.id,
+                project_id=1,
+                url_hash=url_hash,
+                article_type_code="form_qa",
+                model_name="old-ver",
+                classification_prompt_version=0,
+                url_suffix="reuse-a",
+            ),
+            _classification_row(
+                run_id=run_other.id,
+                project_id=99,
+                url_hash=url_hash,
+                article_type_code="form_list",
+                model_name="other-project",
+                url_suffix="reuse-a",
+            ),
+        ],
+    )
+    db.flush()
+
+    hits = repo.lookup_latest_successful_classifications(
+        db,
+        project_id=1,
+        url_hashes=[url_hash],
+        prompt_version=1,
+        exclude_run_id=None,
+    )
+    assert hits[url_hash].article_type_code == "form_news"
+    assert hits[url_hash].model_name == "m2"
+    assert hits[url_hash].source_run_id == run2.id
+
+
+def test_lookup_skips_null_wrong_version_other_project_and_exclude_run(db):
+    url_hash = "f" * 64
+    run_ok = repo.create_run(
+        db,
+        project_id=1,
+        tenant_id=9,
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        top_n=30,
+        params={},
+    )
+    run_null = repo.create_run(
+        db,
+        project_id=1,
+        tenant_id=9,
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        top_n=30,
+        params={},
+    )
+    run_exclude = repo.create_run(
+        db,
+        project_id=1,
+        tenant_id=9,
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        top_n=30,
+        params={},
+    )
+    run_other = repo.create_run(
+        db,
+        project_id=2,
+        tenant_id=9,
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        top_n=30,
+        params={},
+    )
+    db.flush()
+    repo.bulk_insert_classifications(
+        db,
+        [
+            _classification_row(
+                run_id=run_ok.id,
+                project_id=1,
+                url_hash=url_hash,
+                article_type_code="form_howto",
+                model_name="keep",
+                classification_prompt_version=1,
+                url_suffix="keep",
+            ),
+            _classification_row(
+                run_id=run_null.id,
+                project_id=1,
+                url_hash=url_hash,
+                article_type_code=None,
+                model_name="null",
+                url_suffix="null",
+            ),
+            _classification_row(
+                run_id=run_exclude.id,
+                project_id=1,
+                url_hash=url_hash,
+                article_type_code="form_news",
+                model_name="exclude-me",
+                url_suffix="exclude",
+            ),
+            _classification_row(
+                run_id=run_other.id,
+                project_id=2,
+                url_hash=url_hash,
+                article_type_code="form_list",
+                model_name="other",
+                url_suffix="other",
+            ),
+            _classification_row(
+                run_id=run_ok.id,
+                project_id=1,
+                url_hash="g" * 64,
+                article_type_code="form_qa",
+                model_name="old",
+                classification_prompt_version=0,
+                url_suffix="old-ver",
+            ),
+        ],
+    )
+    db.flush()
+
+    hits_without_ok = repo.lookup_latest_successful_classifications(
+        db,
+        project_id=1,
+        url_hashes=[url_hash],
+        prompt_version=1,
+        exclude_run_id=run_ok.id,
+    )
+    assert hits_without_ok[url_hash].source_run_id == run_exclude.id
+    assert hits_without_ok[url_hash].article_type_code == "form_news"
+
+    hits_without_latest = repo.lookup_latest_successful_classifications(
+        db,
+        project_id=1,
+        url_hashes=[url_hash],
+        prompt_version=1,
+        exclude_run_id=run_exclude.id,
+    )
+    assert hits_without_latest[url_hash].source_run_id == run_ok.id
+
+    assert (
+        repo.lookup_latest_successful_classifications(
+            db,
+            project_id=1,
+            url_hashes=["g" * 64],
+            prompt_version=1,
+        )
+        == {}
+    )
+    assert (
+        repo.lookup_latest_successful_classifications(
+            db,
+            project_id=2,
+            url_hashes=[url_hash],
+            prompt_version=1,
+            exclude_run_id=run_other.id,
+        )
+        == {}
+    )
+
+
+def test_lookup_empty_hashes_returns_empty_without_error(db):
+    assert (
+        repo.lookup_latest_successful_classifications(
+            db, project_id=1, url_hashes=[], prompt_version=1
+        )
+        == {}
+    )

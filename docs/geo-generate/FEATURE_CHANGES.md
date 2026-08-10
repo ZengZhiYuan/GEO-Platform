@@ -1,5 +1,26 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-10 骨架 URL 分类复用
+
+### 变更摘要
+
+骨架分析 Stage B 在调用 LLM 前，复用同 project、同 classification_prompt_version 下历史成功的 URL 分类结果；未命中或历史失败仍走 LLM。当前 run 仍全量落分类明细。
+
+### 影响范围
+
+- 代码：`repositories/skeleton.py`、`services/skeleton_pipeline.py`、`models.py`、Alembic `geo_generate_0007`
+- 测试：`skeleton/test_skeleton_repository.py`、`skeleton/test_skeleton_pipeline.py`
+- 文档：`生成文章工作台/2026-08-10-骨架URL分类复用/`；骨架分析 SPEC D19；本文件
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/skeleton/test_skeleton_repository.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_pipeline.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_classification.py
+```
+
 ## 2026-08-10 优化理由内容下钻（Prompt v2）
 
 ### 变更摘要
