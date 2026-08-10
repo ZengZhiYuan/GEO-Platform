@@ -8,6 +8,7 @@ __pycache__/
 .pytest-tmp*/
 .mypy_cache/
 .ruff_cache/
+docs/other_docs
 
 # ---- Node / Frontend ----
 node_modules/
@@ -37,6 +38,7 @@ Thumbs.db
 .idea/
 .vscode/
 .cursor/
+.zcode/
 
 .claude/settings.local.json
 .worktrees/

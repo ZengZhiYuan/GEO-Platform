@@ -474,80 +474,46 @@ def test_brand_ranking_degrades_rank_score_when_decay_factor_mismatched():
 def test_official_run_report_comprehensive_rank_matches_competitor_analysis(
     session_factory,
 ):
-    """Fix 1 + Fix 3：OFFICIAL Run 报告路径的 ``comprehensive_rank`` 必须与竞品分析 API 同源。
-
-    官方采集没有 provider 全品牌排名数据，Task 2 直接聚合为空；Fix 1 让报告路径回退到
-    ``get_competitor_analysis``（按配置集分配 competition ranking），与 API 返回值一致。
-    断言：
-      1. API 对所有配置品牌返回非空 ``comprehensive_rank``；
-      2. 报告 helper ``_load_comprehensive_rank_by_brand_id`` 返回的映射与 API 同值。
-    """
-    from app.geo_monitoring.reports.renderer import _load_comprehensive_rank_by_brand_id
+    """OFFICIAL Observation Run：报告 comprehensive_rank 与竞品分析 API 同源。"""
+    from app.geo_monitoring.reports.renderer import build_report_context
     from app.geo_monitoring.services.competitor_analysis import get_competitor_analysis
-    from tests.geo_monitoring.test_competitor_analysis_api import _seed_board_run
-
-    seeded = _seed_board_run(
-        session_factory,
-        brands=[
-            {
-                "name": "目标品牌",
-                "type": "target",
-                "rank": "1.0",
-                "rank_sum": "1.000000",
-                "rank_observation_count": 1,
-                "rank_denominator": 1,
-                "mention_denominator": 1,
-                "conversation_count": 1,
-                "mention_count": 1,
-            },
-            {
-                "name": "竞品A",
-                "type": "competitor",
-                "rank": "2.0",
-                "rank_sum": "0.650000",
-                "rank_observation_count": 1,
-                "rank_denominator": 1,
-                "mention_denominator": 1,
-                "conversation_count": 1,
-                "mention_count": 1,
-            },
-        ],
-        # 默认 collection_source="official"，走配置集口径
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
     )
-    project_id = seeded["project_id"]
-    run_id = seeded["run_id"]
-    target_id = seeded["brand_ids"]["目标品牌"]
-    competitor_id = seeded["brand_ids"]["竞品A"]
 
-    with session_factory() as db:
-        analysis = get_competitor_analysis(db, project_id, run_id=run_id)
-        # API: 配置榜所有行均带非空 comprehensive_rank
-        api_ranks: dict[int, int] = {}
-        for board_rows in analysis["boards"].values():
-            for row in board_rows:
-                brand_id = row.get("brand_id")
-                rank = row.get("comprehensive_rank")
-                if brand_id is None or rank is None:
-                    continue
-                api_ranks[int(brand_id)] = int(rank)
-        assert target_id in api_ranks, "API 必须为目标品牌返回非空 comprehensive_rank"
-        assert competitor_id in api_ranks, "API 必须为竞品返回非空 comprehensive_rank"
+    seeded = seed_observation_report_project(
+        session_factory, platform_codes=("qwen",)
+    )
+    try:
+        project_id = seeded["project_id"]
+        run_id = seeded["run_id"]
+        target_id = seeded["target_brand_id"]
+        competitor_id = seeded["competitor_brand_id"]
+        assert competitor_id is not None
 
-        # 报告 helper：Fix 1 之后，回退路径走 get_competitor_analysis，与 API 同源
-        report_ranks = _load_comprehensive_rank_by_brand_id(
-            db,
-            project_id=project_id,
-            run_id=run_id,
-            target_brand_id=target_id,
-            competitor_brand_ids=[competitor_id],
-        )
+        with session_factory() as db:
+            analysis = get_competitor_analysis(db, project_id, run_id=run_id)
+            api_ranks: dict[int, int] = {}
+            for board_rows in analysis["boards"].values():
+                for row in board_rows:
+                    brand_id = row.get("brand_id")
+                    rank = row.get("comprehensive_rank")
+                    if brand_id is None or rank is None:
+                        continue
+                    api_ranks[int(brand_id)] = int(rank)
+            assert target_id in api_ranks
+            assert competitor_id in api_ranks
 
-    # 跨表面一致性：报告值必须等于 API 值
-    assert report_ranks.get(target_id) == api_ranks[target_id]
-    assert report_ranks.get(competitor_id) == api_ranks[competitor_id]
-    # 且配置品牌均非空（旧 bug：Task 2 直接聚合返回 {} → None → 渲染为 "—"）
-    assert report_ranks.get(target_id) is not None
-    assert report_ranks.get(competitor_id) is not None
+            ctx = build_report_context(db, run_id)
+            report_ranks = ctx["comprehensive_rank_by_brand_id"]
+
+        assert report_ranks.get(target_id) == api_ranks[target_id]
+        assert report_ranks.get(competitor_id) == api_ranks[competitor_id]
+        assert report_ranks.get(target_id) is not None
+        assert report_ranks.get(competitor_id) is not None
+    finally:
+        shutdown_id_generator()
 
 
 # ---- Fix 5: Markdown 品牌排名表同步为 5 列契约 ------------------------------
@@ -662,3 +628,158 @@ def test_markdown_brand_ranking_empty_state_omitted():
     assert "暂无品牌/竞品综合排名数据" not in markdown
     # 空状态下不应渲染任何数据行（目标品牌表行不出现）
     assert "目标品牌（目标品牌）" not in markdown
+
+
+# ---- Task 17：comprehensive_rank 与竞品 API / 同 metric_version cohort 同源 ---
+
+
+def test_report_comprehensive_rank_matches_competitor_api(session_factory):
+    from app.geo_monitoring.reports.renderer import build_report_context
+    from app.geo_monitoring.services import competitor_analysis as competitor_svc
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
+    )
+
+    seeded = seed_observation_report_project(session_factory)
+    try:
+        with session_factory() as db:
+            ctx = build_report_context(db, seeded["run_id"])
+            competitor = competitor_svc.get_competitor_analysis(
+                db, seeded["project_id"], run_id=seeded["run_id"]
+            )
+        report_rank = ctx["comprehensive_rank_by_brand_id"].get(
+            seeded["target_brand_id"]
+        )
+        assert report_rank is not None
+        assert report_rank == competitor["kpis"]["comprehensive_rank"]
+        assert report_rank == competitor["boards"]["mention_rate"][0][
+            "comprehensive_rank"
+        ]
+        # Observation cutover: brand_metrics must be present (metrics come from Observation facts)
+        assert ctx["platforms"], "report platforms must come from Observation metrics"
+        assert any(
+            ((p.get("summary_json") or {}).get("metrics") or {}).get("brand_metrics")
+            for p in ctx["platforms"]
+        )
+        assert ctx["brand_ranking_rows"]
+    finally:
+        shutdown_id_generator()
+
+
+def test_report_period_excludes_mismatched_metric_version_cohort(session_factory):
+    """Different metric_version must not mix into the same report cohort."""
+    from datetime import datetime
+
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.models import MonitorRun, Prompt
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+        ObservationAnalysisState,
+        ObservationBrand,
+    )
+    from app.geo_monitoring.reports.renderer import build_periodic_report_context
+    from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
+    )
+
+    seeded = seed_observation_report_project(session_factory, metric_version=1)
+    try:
+        with session_factory() as db:
+            project_id = seeded["project_id"]
+            prompt = db.get(Prompt, seeded["prompt_id"])
+            prompt_set_id = prompt.prompt_set_id
+            # Earlier day + mismatched metric_version: must not enter the v1 cohort
+            # anchored by the later eligible run (seeded on 2026-07-20).
+            day = datetime(2026, 7, 19, 12, 0, 0)
+            foreign = MonitorRun(
+                run_no="T17-RPT-MV2",
+                project_id=project_id,
+                prompt_set_id=prompt_set_id,
+                prompt_set_version="v1",
+                brand_scope_version="bs-v1",
+                collection_source="official",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+                metric_version=2,
+                fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                fact_integrity_status="passed",
+                platform_codes=["qwen"],
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                completed_at=day,
+                finished_at=day,
+                total_tasks=1,
+                expected_query_count=1,
+                succeeded_tasks=1,
+                valid_answer_count=1,
+            )
+            db.add(foreign)
+            db.flush()
+            scopes = brand_facts_repo.freeze_run_brand_scope(db, foreign)
+            target_scope = next(s for s in scopes if s.brand_role == "target")
+            obs = Observation(
+                id=next_segment_id(),
+                project_id=project_id,
+                run_id=foreign.id,
+                prompt_id=seeded["prompt_id"],
+                platform_code="qwen",
+                status="success",
+                is_valid=True,
+                contains_brand=False,
+                raw_text="异版本不应混入",
+                normalized_text="异版本不应混入",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+                collected_at=day,
+            )
+            db.add(obs)
+            db.flush()
+            db.add(
+                ObservationAnalysisState(
+                    id=next_segment_id(),
+                    observation_id=obs.id,
+                    observation_brand_id=None,
+                    analyzer_code="brand",
+                    status="success",
+                    analysis_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+            db.add(
+                ObservationBrand(
+                    id=next_segment_id(),
+                    observation_id=obs.id,
+                    run_brand_scope_id=target_scope.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=0,
+                    rank_no=1,
+                    analysis_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+            foreign_run_id = foreign.id
+            db.commit()
+
+        with session_factory() as db:
+            ctx = build_periodic_report_context(
+                db,
+                seeded["project_id"],
+                datetime(2026, 7, 20, 0, 0, 0),
+                datetime(2026, 7, 22, 0, 0, 0),
+            )
+        answer_texts = " ".join(row.get("raw_text") or "" for row in ctx["answers"])
+        assert ctx["answers"], "period report must include eligible-run Observation answers"
+        assert any("优于竞品" in (row.get("raw_text") or "") for row in ctx["answers"])
+        assert "异版本不应混入" not in answer_texts
+        # Foreign metric_version run must not contribute answers
+        assert all(
+            row.get("answer_id") in set(seeded["observation_ids"])
+            or "异版本" not in (row.get("raw_text") or "")
+            for row in ctx["answers"]
+        )
+        _ = foreign_run_id  # seeded for isolation assertion above
+    finally:
+        shutdown_id_generator()

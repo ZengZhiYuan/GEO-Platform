@@ -24,13 +24,19 @@ from app.geo_monitoring.services.projects import require_active_project
 
 
 def normalize_id_list(values: Collection[int] | None) -> list[int] | None:
-    """空列表 / None → None（该维不过滤）；否则去重保序，忽略 ``<=0``。"""
+    """``None`` → 不过滤；显式空 / 全非法 → ``[]``（禁止回退全量）；否则去重保序。"""
     if values is None:
         return None
-    normalized = list(
-        dict.fromkeys(int(value) for value in values if int(value) >= 1)
+    return list(dict.fromkeys(int(value) for value in values if int(value) >= 1))
+
+
+def normalize_string_list(values: Collection[str] | None) -> list[str] | None:
+    """``None`` → 不过滤；显式空 → ``[]``；否则去重保序并去掉空白。"""
+    if values is None:
+        return None
+    return list(
+        dict.fromkeys(str(value).strip() for value in values if str(value).strip())
     )
-    return normalized or None
 
 
 def prompt_ids_condition(prompt_ids: Collection[int] | None) -> list[Any]:
@@ -47,17 +53,6 @@ def prompt_ids_condition(prompt_ids: Collection[int] | None) -> list[Any]:
         return [Prompt.id.in_(())]
     return [Prompt.id.in_(ids)]
 
-
-def answer_prompt_ids_condition(prompt_ids: Collection[int] | None) -> list[Any]:
-    """按 Answer.prompt_id 过滤（信源 / 大盘 Answer 路径）。语义同 ``prompt_ids_condition``。"""
-    from app.geo_monitoring.models import Answer
-
-    if prompt_ids is None:
-        return []
-    ids = list(prompt_ids)
-    if not ids:
-        return [Answer.prompt_id.in_(())]
-    return [Answer.prompt_id.in_(ids)]
 
 
 def taxonomy_cache_params(*, prompt_ids: Sequence[int] | None = None) -> dict[str, Any]:
@@ -76,7 +71,7 @@ def resolve_filtered_prompt_ids(
     """解析页面级 ``prompt_ids`` 筛选，并限制在当前项目 Prompt 域内。
 
     约定：
-    - ``None``：不过滤（调用方应先把 HTTP 空数组经 ``normalize_id_list`` 转为 None）
+    - ``None``：不过滤
     - ``[]``：显式空范围（保持空，禁止回退全量；供二次调用透传）
     - 非空：投影到本项目未删除 Prompt，全部非法则 ``[]``
     """

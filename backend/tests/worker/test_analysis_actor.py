@@ -19,30 +19,18 @@ from app.geo_monitoring.models import (
     MonitorRun,
     Prompt,
     PromptSet,
-    QueryTask,
 )
 from app.geo_monitoring.services import collection as collection_service
-from app.geo_monitoring.services.analysis import PlatformAnalysis
-from app.geo_monitoring.services.runs import on_query_task_terminal
+from app.geo_monitoring.services.runs import on_observation_terminal
 from app.worker.actors.analysis import analyze_run, maybe_enqueue_run_analysis
-from app.worker.actors.collection import collect_query_task
+from app.worker.actors.collection import collect_observation
 from tests.geo_monitoring.agents.test_graph import FakeLLMClient, _seed_run
 
 
-def dispatch_task(task_id: int) -> None:
-    pending: list[int] = []
+def dispatch_observation(observation_id: int) -> None:
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
 
-    def defer_send(next_task_id: int) -> None:
-        pending.append(next_task_id)
-
-    original_send = collect_query_task.send
-    collect_query_task.send = defer_send
-    try:
-        collect_query_task.fn(task_id)
-        while pending:
-            collect_query_task.fn(pending.pop(0))
-    finally:
-        collect_query_task.send = original_send
+    collect_observation.fn(observation_id, CURRENT_FACT_SCHEMA_VERSION)
 
 
 class MockAdapter:
@@ -139,7 +127,21 @@ def collection_env(session_factory, stub_broker, tmp_path, monkeypatch):
 
 
 def _seed_collection_run(session_factory) -> dict:
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import (
+        ensure_fact_tables,
+        init_segment_ids,
+    )
+
     with session_factory() as db:
+        ensure_fact_tables(db)
+        init_segment_ids(session_factory)
         project = MonitorProject(project_name="Actor测试", status="active")
         db.add(project)
         db.flush()
@@ -185,21 +187,31 @@ def _seed_collection_run(session_factory) -> dict:
             analysis_status="skipped",
             total_tasks=1,
             expected_query_count=1,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="pending",
         )
         db.add(run)
         db.flush()
-        task = QueryTask(
+        observation = Observation(
+            id=next_segment_id(),
+            project_id=project.id,
             run_id=run.id,
             prompt_id=prompt.id,
             platform_code="qwen",
-            idempotency_key="actor-task-1",
-            status="queued",
-            max_attempts=3,
-            request_json={"contains_brand": False},  # Task 5：严格快照
+            status="pending",
+            is_valid=False,
+            contains_brand=False,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
         )
-        db.add(task)
+        db.add(observation)
         db.commit()
-        return {"run_id": run.id, "task_id": task.id, "project_id": project.id}
+        return {
+            "run_id": run.id,
+            "observation_id": observation.id,
+            "project_id": project.id,
+        }
 
 
 def test_collection_terminal_auto_enqueues_analysis_once(
@@ -215,7 +227,7 @@ def test_collection_terminal_auto_enqueues_analysis_once(
 
     monkeypatch.setattr(analyze_run, "send", spy_send)
 
-    dispatch_task(seeded["task_id"])
+    dispatch_observation(seeded["observation_id"])
 
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
@@ -226,7 +238,11 @@ def test_collection_terminal_auto_enqueues_analysis_once(
     assert maybe_enqueue_run_analysis(seeded["run_id"]) is False
 
 
-def test_analyze_run_persists_platform_analysis(collection_env, session_factory):
+def test_analyze_run_persists_fact_insight(collection_env, session_factory):
+    from app.geo_monitoring.observation_models import PlatformInsight
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",))
 
@@ -235,22 +251,26 @@ def test_analyze_run_persists_platform_analysis(collection_env, session_factory)
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
         rows = db.execute(
-            select(PlatformAnalysis).where(PlatformAnalysis.run_id == seeded["run_id"])
+            select(PlatformInsight).where(PlatformInsight.run_id == seeded["run_id"])
         ).scalars().all()
         assert run.analysis_status == "completed"
         assert len(rows) == 1
         assert rows[0].platform_code == "qwen"
+        assert rows[0].status == "success"
 
 
-def test_analyze_run_persists_metrics_when_agent_llm_not_configured(
+def test_analyze_run_records_fact_insight_when_agent_llm_not_configured(
     session_factory, stub_broker, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("AGENT_LLM_BASE_URL", "")
     monkeypatch.setenv("AGENT_LLM_API_KEY", "")
     monkeypatch.setenv("AGENT_LLM_MODEL", "")
     from app.core.config import get_settings
+    from app.geo_monitoring.observation_models import PlatformInsight
+    from tests.geo_monitoring.observation_factories import init_segment_ids
 
     get_settings.cache_clear()
+    init_segment_ids(session_factory)
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",))
         run = db.get(MonitorRun, seeded["run_id"])
@@ -266,10 +286,10 @@ def test_analyze_run_persists_metrics_when_agent_llm_not_configured(
         assert (run.result_json or {}).get("analysis_error")
 
         rows = db.execute(
-            select(PlatformAnalysis).where(PlatformAnalysis.run_id == seeded["run_id"])
+            select(PlatformInsight).where(PlatformInsight.run_id == seeded["run_id"])
         ).scalars().all()
         assert len(rows) == 1
-        assert rows[0].valid_answer_count == 1
+        assert rows[0].status == "failed"
 
         from app.geo_monitoring.services.analysis import AgentExecution
 
@@ -356,7 +376,7 @@ def test_trigger_run_analysis_enqueues_worker(client, session_factory, monkeypat
     assert sent == [run_id]
 
 
-def test_on_query_task_terminal_triggers_enqueue_when_run_becomes_terminal(
+def test_on_observation_terminal_triggers_enqueue_when_run_becomes_terminal(
     collection_env, session_factory, monkeypatch
 ):
     seeded = _seed_collection_run(session_factory)
@@ -368,10 +388,13 @@ def test_on_query_task_terminal_triggers_enqueue_when_run_becomes_terminal(
     )
 
     with session_factory() as db:
-        task = db.get(QueryTask, seeded["task_id"])
-        task.status = "success"
+        from app.geo_monitoring.observation_models import Observation
+
+        observation = db.get(Observation, seeded["observation_id"])
+        observation.status = "success"
+        observation.is_valid = True
         db.flush()
-        on_query_task_terminal(db, seeded["run_id"])
+        on_observation_terminal(db, seeded["run_id"])
 
     assert sent == [seeded["run_id"]]
 
@@ -672,10 +695,13 @@ def _enable_analytics_cache_settings(monkeypatch, tmp_path, **overrides):
     return settings
 
 
-def test_analyze_run_sends_warm_when_completed_and_cache_enabled(
+def test_analyze_run_no_longer_sends_warm(
     collection_env, session_factory, monkeypatch, tmp_path
 ):
-    """completed + ANALYTICS_CACHE_ENABLED → warm_project_analytics.send."""
+    """分析成功后不再自动投递 analytics 7/30 天缓存预热。"""
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
     sent: list[tuple[int, int]] = []
     _enable_analytics_cache_settings(monkeypatch, tmp_path)
 
@@ -692,149 +718,176 @@ def test_analyze_run_sends_warm_when_completed_and_cache_enabled(
 
     analyze_run.fn(seeded["run_id"])
 
-    assert sent == [(seeded["project_id"], seeded["run_id"])]
+    assert sent == []
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
         assert run.analysis_status == "completed"
 
 
-def test_analyze_run_sends_warm_on_partial_success_when_cache_enabled(
-    session_factory, stub_broker, tmp_path, monkeypatch
+def test_analyze_run_publishes_integrity_after_completed_analysis(
+    collection_env, session_factory, monkeypatch
 ):
-    """partial_success + cache enabled → still enqueue warm."""
-    monkeypatch.setenv("AGENT_LLM_BASE_URL", "")
-    monkeypatch.setenv("AGENT_LLM_API_KEY", "")
-    monkeypatch.setenv("AGENT_LLM_MODEL", "")
-    sent: list[tuple[int, int]] = []
-    _enable_analytics_cache_settings(
-        monkeypatch,
-        tmp_path,
-        AGENT_LLM_BASE_URL="",
-        AGENT_LLM_API_KEY="",
-        AGENT_LLM_MODEL="",
-    )
+    """分析终态后必须调用完整性发布门禁。"""
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
 
-    import app.worker.actors.analytics_cache as warm_mod
+    published: list[int] = []
 
-    monkeypatch.setattr(
-        warm_mod.warm_project_analytics,
-        "send",
-        lambda project_id, trigger_run_id: sent.append((project_id, trigger_run_id)),
-    )
-
-    with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen",))
-        run = db.get(MonitorRun, seeded["run_id"])
-        run.status = "completed"
-        run.analysis_status = "skipped"
+    def fake_publish(db, run_id: int):
+        published.append(run_id)
+        run = db.get(MonitorRun, run_id)
+        run.fact_integrity_status = "passed"
         db.commit()
-
-    analyze_run.fn(seeded["run_id"])
-
-    assert sent == [(seeded["project_id"], seeded["run_id"])]
-    with session_factory() as db:
-        run = db.get(MonitorRun, seeded["run_id"])
-        assert run.analysis_status == "partial_success"
-
-
-def test_analyze_run_does_not_send_warm_when_cache_disabled(
-    collection_env, session_factory, monkeypatch, tmp_path
-):
-    sent: list[tuple[int, int]] = []
-    _enable_analytics_cache_settings(
-        monkeypatch, tmp_path, ANALYTICS_CACHE_ENABLED=False
-    )
-    import app.worker.actors.analytics_cache as warm_mod
+        return run
 
     monkeypatch.setattr(
-        warm_mod.warm_project_analytics,
-        "send",
-        lambda project_id, trigger_run_id: sent.append((project_id, trigger_run_id)),
-    )
-
-    with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen",))
-
-    analyze_run.fn(seeded["run_id"])
-
-    assert sent == []
-
-
-def test_analyze_run_does_not_send_warm_on_failed_status(
-    session_factory, stub_broker, tmp_path, monkeypatch
-):
-    sent: list[tuple[int, int]] = []
-    _enable_analytics_cache_settings(monkeypatch, tmp_path)
-    import app.worker.actors.analytics_cache as warm_mod
-
-    monkeypatch.setattr(
-        warm_mod.warm_project_analytics,
-        "send",
-        lambda project_id, trigger_run_id: sent.append((project_id, trigger_run_id)),
-    )
-
-    with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen",))
-        run = db.get(MonitorRun, seeded["run_id"])
-        run.status = "completed"
-        run.analysis_status = "skipped"
-        db.commit()
-
-    monkeypatch.setattr(
-        "app.worker.actors.analysis.run_analysis",
-        lambda *_a, **_k: {"analysis_status": "failed"},
-    )
-    analyze_run.fn(seeded["run_id"])
-    assert sent == []
-
-
-def test_analyze_run_does_not_send_warm_on_skipped_status(
-    session_factory, stub_broker, tmp_path, monkeypatch
-):
-    sent: list[tuple[int, int]] = []
-    _enable_analytics_cache_settings(monkeypatch, tmp_path)
-    import app.worker.actors.analytics_cache as warm_mod
-
-    monkeypatch.setattr(
-        warm_mod.warm_project_analytics,
-        "send",
-        lambda project_id, trigger_run_id: sent.append((project_id, trigger_run_id)),
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        fake_publish,
     )
     monkeypatch.setattr(
         "app.worker.actors.analysis.run_analysis",
-        lambda *_a, **_k: {
-            "analysis_status": "skipped",
-            "skip_reason": "no_valid_answers",
-        },
+        lambda *_a, **_k: {"analysis_status": "completed", "skip_reason": None},
     )
 
     with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen",), with_valid_answers=False)
+        seeded = _seed_run(db, platforms=("qwen",))
         run = db.get(MonitorRun, seeded["run_id"])
         run.status = "completed"
         run.analysis_status = "skipped"
+        run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
+        run.fact_integrity_status = "pending"
         db.commit()
 
     analyze_run.fn(seeded["run_id"])
-    assert sent == []
-
-
-def test_analyze_run_warm_send_failure_does_not_fail_completed_run(
-    collection_env, session_factory, monkeypatch, tmp_path
-):
-    _enable_analytics_cache_settings(monkeypatch, tmp_path)
-    import app.worker.actors.analytics_cache as warm_mod
-
-    def boom_send(project_id: int, trigger_run_id: int):
-        raise RuntimeError("broker unavailable")
-
-    monkeypatch.setattr(warm_mod.warm_project_analytics, "send", boom_send)
-
-    with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen",))
-
-    analyze_run.fn(seeded["run_id"])
-
+    assert published == [seeded["run_id"]]
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
-        assert run.analysis_status == "completed"
+        assert run.fact_integrity_status == "passed"
+
+
+def test_analyze_run_skips_integrity_publish_for_legacy_schema(
+    collection_env, session_factory, monkeypatch
+):
+    published: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        lambda db, run_id: published.append(run_id),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis",
+        lambda *_a, **_k: {"analysis_status": "completed", "skip_reason": None},
+    )
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen",))
+            run = db.get(MonitorRun, seeded["run_id"])
+            run.status = "completed"
+            run.analysis_status = "skipped"
+            # Task 5：模拟 legacy schema Run（fact 版本字段冻结为 None）
+            run.fact_schema_version = None
+            run.normalization_version = None
+            run.metric_version = None
+            run.fact_integrity_status = None
+            assert run.fact_schema_version is None
+            db.commit()
+
+        analyze_run.fn(seeded["run_id"])
+        assert published == []
+    finally:
+        shutdown_id_generator()
+
+
+def test_analyze_run_skips_integrity_publish_when_analysis_failed(
+    session_factory, stub_broker, tmp_path, monkeypatch
+):
+    published: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        lambda db, run_id: published.append(run_id),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis",
+        lambda *_a, **_k: {"analysis_status": "failed", "skip_reason": None},
+    )
+    monkeypatch.setenv("AGENT_LLM_BASE_URL", "https://agent.example.test/v1")
+    monkeypatch.setenv("AGENT_LLM_API_KEY", "test-agent-key")
+    monkeypatch.setenv("AGENT_LLM_MODEL", "agent-model")
+
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen",))
+            run = db.get(MonitorRun, seeded["run_id"])
+            run.status = "completed"
+            run.analysis_status = "skipped"
+            db.commit()
+
+        analyze_run.fn(seeded["run_id"])
+        assert published == []
+    finally:
+        shutdown_id_generator()
+
+
+def test_publish_exception_does_not_rewrite_analysis_or_collection_status(
+    collection_env, session_factory, monkeypatch
+):
+    """P1-1：publish 异常不得经 record_run_analysis_error 改写已完成分析状态。"""
+    from datetime import datetime, timezone
+
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+
+    completed_at = datetime(2026, 7, 30, 15, 0, 0, tzinfo=timezone.utc)
+
+    def fake_run_analysis(db, run_id, **_kwargs):
+        run = db.get(MonitorRun, run_id)
+        run.analysis_status = "completed"
+        db.commit()
+        return {"analysis_status": "completed", "skip_reason": None}
+
+    def boom_publish(db, run_id):
+        raise RuntimeError("integrity publish boom")
+
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis", fake_run_analysis
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        boom_publish,
+    )
+
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen",))
+            run = db.get(MonitorRun, seeded["run_id"])
+            run.status = "partial_success"
+            run.collection_status = "partial_success"
+            run.analysis_status = "skipped"
+            run.completed_at = completed_at
+            run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
+            run.fact_integrity_status = "pending"
+            db.commit()
+
+        # publish 失败不得向外抛出导致 Actor 重试/误标分析失败
+        analyze_run.fn(seeded["run_id"])
+
+        with session_factory() as db:
+            run = db.get(MonitorRun, seeded["run_id"])
+            assert run.analysis_status == "completed"
+            assert run.collection_status == "partial_success"
+            assert run.status == "partial_success"
+            assert run.completed_at.replace(tzinfo=None) == completed_at.replace(
+                tzinfo=None
+            )
+            assert run.fact_integrity_status == "failed"
+    finally:
+        shutdown_id_generator()

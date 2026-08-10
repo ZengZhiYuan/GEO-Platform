@@ -78,11 +78,6 @@ pipeline {
             trim: true,
             description: '生产服务器部署目录，必须包含 docker-compose.yml 与 .env。'
         )
-        booleanParam(
-            name: 'RESTART_WORKER_ANALYTICS_CACHE',
-            defaultValue: true,
-            description: '部署时是否重启 analytics cache Worker（worker-analytics-cache）；默认重启。'
-        )
     }
 
     stages {
@@ -239,11 +234,9 @@ sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
                         'worker-collection',
                         'worker-analysis',
                         'worker-report',
+                        'worker-analytics-cache',
                         'scheduler',
                     ]
-                    if (params.RESTART_WORKER_ANALYTICS_CACHE) {
-                        restartServices << 'worker-analytics-cache'
-                    }
                     env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')
                     echo "本次生产部署将重启后台服务：${env.RESTART_BACKGROUND_SERVICES}"
                 }
@@ -345,7 +338,6 @@ from sqlalchemy import create_engine, text
 
 engine = create_engine(os.environ["DATABASE_URL"])
 checks = [
-    ("采集 QueryTask", "SELECT COUNT(*) FROM geo_query_task WHERE status = 'running' and is_deleted = false"),
     ("采集 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE collection_status = 'running' and is_deleted = false"),
     ("分析 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE analysis_status = 'running' and is_deleted = false"),
     ("报告 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE report_status = 'running' and is_deleted = false"),

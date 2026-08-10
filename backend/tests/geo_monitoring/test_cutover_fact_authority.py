@@ -1,0 +1,582 @@
+"""Task 18：新事实权威性与在途兼容 Cutover 契约测试。
+
+新 schema Run 的采集与分析终态必须只读写新事实（Observation 及其子事实、
+PlatformInsight），不得再创建 legacy QueryTask / Answer / PlatformAnalysis /
+SourceStat / PromptCompetitiveness / MetricSnapshot / AnswerProviderBrandRanking。
+旧 schema 在途 Run 的 ProviderBatch、回调和停止监测在 Stabilize 期仍可结束；
+Run 版本由创建时冻结，不能中途改变。
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import func, select
+
+import app.geo_monitoring.models as models_module  # noqa: F401 — legacy 符号存在性断言
+import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401 — register ORM
+from app.geo_monitoring.agents.llm import (
+    AgentLLMFailure,
+    AgentLLMRequest,
+    AgentLLMResult,
+)
+from app.geo_monitoring.agents.schemas import (
+    DomainSourceTypeLLMItem,
+    DomainSourceTypeLLMOutput,
+    InsightSummaryOutput,
+    RecommendationIntent,
+    RecommendationIntentOutput,
+    RiskAssessmentOutput,
+)
+from app.geo_monitoring.models import (
+    AIPlatform,
+    Brand,
+    MonitorProject,
+    MonitorRun,
+    Prompt,
+    PromptSet,
+)
+from app.geo_monitoring.observation_models import (
+    CURRENT_FACT_SCHEMA_VERSION,
+    CURRENT_NORMALIZATION_VERSION,
+)
+from app.geo_monitoring.services.analysis import run_analysis
+from tests.geo_monitoring.observation_factories import (
+    ensure_fact_tables,
+    init_segment_ids,
+)
+from tests.geo_monitoring.test_collection_contract import (
+    _observation_collection_env,
+    _seed_observation_graph,
+)
+
+
+def _insight_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "platform_summary": "平台表现稳定。",
+        "key_gaps": ["竞品提及更高"],
+        "suggestions": [
+            {"priority": "P1", "title": "加强引用", "detail": "增加官方来源曝光。"}
+        ],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _risk_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "level": "low",
+        "topics": ["可见度"],
+        "summary": "整体风险可控。",
+    }
+    payload.update(overrides)
+    return payload
+
+
+class _FakeLLMClient:
+    """Task 18 约束：Fake Agent LLM，不产生任何付费调用，不连接真实平台。"""
+
+    def __init__(self, *, fail_platforms: set[str] | None = None) -> None:
+        self.calls: list[AgentLLMRequest] = []
+        self.fail_platforms = fail_platforms or set()
+
+    async def generate_structured(
+        self, request: AgentLLMRequest
+    ) -> AgentLLMResult | AgentLLMFailure:
+        self.calls.append(request)
+        platform_code = request.variables.get("platform_code") or ""
+        if platform_code in self.fail_platforms:
+            return AgentLLMFailure(
+                error_code="provider_error",
+                error_message="platform llm failed",
+                prompt_version="1.0.0",
+                input_metadata={"platform_code": platform_code},
+                raw_text=None,
+                repair_attempted=False,
+            )
+
+        if request.template_key == "classify_recommendation":
+            parsed = RecommendationIntentOutput(
+                intent=RecommendationIntent.RECOMMEND,
+                confidence=0.85,
+                evidence="明确推荐目标品牌。",
+            )
+        elif request.template_key == "assess_risk":
+            parsed = RiskAssessmentOutput.model_validate(_risk_payload())
+        elif request.template_key == "generate_insights":
+            parsed = InsightSummaryOutput.model_validate(_insight_payload())
+        elif request.template_key == "classify_domain_source_types":
+            parsed = DomainSourceTypeLLMOutput(
+                items=[
+                    DomainSourceTypeLLMItem(
+                        domain=item["domain"],
+                        source_type=(
+                            "enterprise_official"
+                            if item["domain"] == "example.com"
+                            else "news_media"
+                        ),
+                    )
+                    for item in json.loads(request.variables.get("items_json") or "[]")
+                ]
+            )
+        elif request.template_key == "extract_brand_sentiment_phrases":
+            from app.geo_monitoring.agents.schemas import (
+                BrandSentimentPhrasesLLMOutput,
+            )
+
+            parsed = BrandSentimentPhrasesLLMOutput(items=[])
+        else:
+            raise AssertionError(f"unexpected template: {request.template_key}")
+
+        return AgentLLMResult(
+            parsed=parsed,
+            prompt_version="1.0.0",
+            input_metadata={
+                "agent_code": request.agent_code,
+                "template_key": request.template_key,
+                "platform_code": platform_code,
+            },
+            model="fake-agent-model",
+            prompt_tokens=12,
+            completion_tokens=8,
+            raw_text="{}",
+        )
+
+
+def _seed_fact_schema_run_with_answers(db, *, platforms: tuple[str, ...] = ("qwen",)) -> dict[str, Any]:
+    """Task 5：新 schema Run 直接种子 Observation 事实矩阵（分析输入唯一读取路径），
+    断言分析终态只产出新事实，不再写 legacy 确定性快照。"""
+    project = MonitorProject(
+        project_name="Task18 事实权威",
+        status="active",
+        official_domain="example.com",
+    )
+    db.add(project)
+    db.flush()
+
+    target = Brand(
+        project_id=project.id,
+        brand_name="目标品牌",
+        brand_type="target",
+        status="active",
+    )
+    competitor = Brand(
+        project_id=project.id,
+        brand_name="竞品B",
+        brand_type="competitor",
+        status="active",
+    )
+    db.add_all([target, competitor])
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="task18",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="a1",
+        prompt_text="哪个品牌更好？",
+    )
+    db.add(prompt)
+    db.flush()
+
+    for code in platforms:
+        db.add(
+            AIPlatform(
+                platform_code=code,
+                platform_name=code,
+                model_name=f"{code}-model",
+                enabled=True,
+            )
+        )
+
+    run = MonitorRun(
+        run_no="RUN-TASK18-1",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=list(platforms),
+        status="completed",
+        collection_status="completed",
+        analysis_status="pending",
+        total_tasks=len(platforms),
+        expected_query_count=len(platforms),
+        succeeded_tasks=len(platforms),
+        valid_answer_count=len(platforms),
+        collection_source="official",
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=1,
+        fact_integrity_status="pending",
+    )
+    db.add(run)
+    db.flush()
+
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.observation_models import Observation
+
+    now = datetime.now(timezone.utc)
+    for platform_code in platforms:
+        text = f"{platform_code} 推荐目标品牌，优于竞品B。"
+        db.add(
+            Observation(
+                id=next_segment_id(),
+                project_id=project.id,
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code=platform_code,
+                status="success",
+                is_valid=True,
+                contains_brand=True,
+                raw_text=text,
+                normalized_text=text,
+                model_name=f"{platform_code}-model",
+                collected_at=now,
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+            )
+        )
+    db.commit()
+    return {
+        "project_id": project.id,
+        "run_id": run.id,
+        "target_brand_id": target.id,
+        "competitor_brand_id": competitor.id,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Must 1：新 schema Run 分析终态不写任何 legacy 确定性事实
+# --------------------------------------------------------------------------- #
+
+
+def test_new_schema_analysis_writes_no_legacy_deterministic_facts(session_factory):
+    """新 schema Run 经 run_analysis 后不得新增任何 legacy 确定性快照。
+
+    Task 6 已删除 PlatformAnalysis / SourceStat / PromptCompetitiveness /
+    MetricSnapshot / AnswerProviderBrandRanking 模型；断言这些类不再存在，
+    从结构上保证分析阶段不可能再写 legacy 快照。
+    """
+    from app.core.id_generator_runtime import shutdown_id_generator
+
+    init_segment_ids(session_factory)
+    try:
+        llm = _FakeLLMClient()
+        with session_factory() as db:
+            ensure_fact_tables(db)
+            seeded = _seed_fact_schema_run_with_answers(db)
+
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        assert result["analysis_status"] in {"completed", "partial_success"}
+
+        with session_factory() as db:
+            run = db.get(MonitorRun, seeded["run_id"])
+            assert run is not None
+            assert run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION
+            assert run.analysis_status in {"completed", "partial_success"}
+
+        # legacy 确定性快照模型已从代码库删除：analysis 与 models 模块不得再暴露任何快照类。
+        for legacy_name in (
+            "PlatformAnalysis",
+            "SourceStat",
+            "PromptCompetitiveness",
+            "MetricSnapshot",
+            "AnswerProviderBrandRanking",
+            "QueryTask",
+            "Answer",
+        ):
+            assert not hasattr(analysis_module, legacy_name), legacy_name
+            assert not hasattr(models_module, legacy_name), legacy_name
+    finally:
+        shutdown_id_generator()
+
+
+def test_new_schema_molizhishu_analysis_writes_no_comprehensive_rank_snapshots(
+    session_factory,
+):
+    """新 schema molizhishu Run 分析终态不写任何 legacy 综合排名快照。
+
+    旧实现里 `_upsert_run_comprehensive_rank_snapshots` 仅为 molizhishu 写全品牌综合排名快照；
+    新 schema Run 的综合排名由 Metric Engine 在读取期即时计算。Task 6 已删除
+    MetricSnapshot 模型，从结构上保证分析阶段不可能再写 legacy 快照。
+    """
+    from app.core.id_generator_runtime import shutdown_id_generator
+
+    init_segment_ids(session_factory)
+    try:
+        llm = _FakeLLMClient()
+        with session_factory() as db:
+            ensure_fact_tables(db)
+            seeded = _seed_fact_schema_run_with_answers(db, platforms=("qwen",))
+            # 强制 collection_source=molizhishu，触发 _upsert_run_comprehensive_rank_snapshots
+            run = db.get(MonitorRun, seeded["run_id"])
+            assert run is not None
+            run.collection_source = "molizhishu"
+            db.commit()
+
+        with session_factory() as db:
+            run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        with session_factory() as db:
+            # legacy MetricSnapshot 模型已删除：综合排名由 Metric Engine 读取期即时计算。
+            assert not hasattr(analysis_module, "MetricSnapshot")
+            assert not hasattr(models_module, "MetricSnapshot")
+    finally:
+        shutdown_id_generator()
+
+
+# --------------------------------------------------------------------------- #
+# Must 2：legacy 在途 Run 在采集路径权威化后不可被新 observation actor 采集
+# --------------------------------------------------------------------------- #
+
+
+class _LegacyMockAdapter:
+    """legacy 采集路径 mock：official 平台，返回固定成功答案。"""
+
+    code = "qwen"
+
+    def __init__(self) -> None:
+        self.calls: list = []
+
+    async def query(self, request, *, credential):
+        from app.geo_monitoring.adapters.base import PlatformAnswer
+
+        self.calls.append((request, credential))
+        return PlatformAnswer(
+            text="旧在途 Run 推荐目标品牌。",
+            citations=[],
+            model="mock-qwen",
+            usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            latency_ms=5,
+            provider_request_id="legacy-req-1",
+            raw_response=None,
+        )
+
+
+def _configure_legacy_collection_env(session_factory, tmp_path, monkeypatch, adapter):
+    from app.core.config import Settings, get_settings
+    from app.core.id_generator_runtime import (
+        initialize_id_generator,
+        shutdown_id_generator,
+    )
+    from app.geo_monitoring.adapters.key_pool import ApiKeyCredential, CredentialKeyPool
+    from app.geo_monitoring.adapters.registry import AdapterRegistry
+    from app.geo_monitoring.observation_models import NEW_FACT_TABLES
+    from app.geo_monitoring.services import collection as collection_service
+    from app.models.id_segment import IdSegmentAllocation
+
+    settings = Settings(
+        _env_file=None,
+        APP_ENV="test",
+        DATABASE_URL="sqlite+pysqlite:///:memory:",
+        REDIS_URL="redis://test-redis.invalid:6379/15",
+        DRAMATIQ_BROKER="stub",
+        NACOS_ENABLED=False,
+        REPORT_STORAGE_DIR=str(tmp_path),
+        QWEN_ENABLED=True,
+        QWEN_MODEL="qwen-test",
+        QWEN_API_KEYS="test-key",
+    )
+    get_settings.cache_clear()
+
+    registry = AdapterRegistry()
+    registry.register(adapter)
+    key_pool = CredentialKeyPool(None)
+    key_pool.register_platform_credentials(
+        "qwen",
+        [ApiKeyCredential(platform_code="qwen", api_key="test-key")],
+    )
+    runtime = collection_service.CollectionRuntime(
+        session_factory=session_factory,
+        settings=settings,
+        adapter_registry=registry,
+        key_pool=key_pool,
+        stale_running_seconds=1,
+    )
+    collection_service.configure_runtime(runtime)
+
+    with session_factory() as db:
+        bind = db.get_bind()
+        IdSegmentAllocation.__table__.create(bind, checkfirst=True)
+        for table in NEW_FACT_TABLES:
+            table.create(bind, checkfirst=True)
+    shutdown_id_generator()
+    initialize_id_generator(session_factory, namespace=12)
+
+
+def _seed_legacy_run(db) -> dict[str, int]:
+    """旧 schema 在途 Run：fact_schema_version 冻结为 None（cutover 前创建）。
+
+    Task 3 后 legacy QueryTask 采集路径已删除，在途 Run 不再有任何 actor 能执行
+    其 QueryTask；此处额外挂一条 pending Observation，验证新 observation actor
+    对版本不匹配的 Run 直接拒绝采集（claim 阶段即失败）。
+    """
+    from app.core.id_generator_runtime import next_segment_ids
+    from app.geo_monitoring.observation_models import Observation
+
+    project = MonitorProject(project_name="Legacy在途", status="active")
+    db.add(project)
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="legacy-inflight",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="lg-cb",
+        prompt_text="旧在途问题",
+        enabled=True,
+    )
+    db.add(prompt)
+    db.add(
+        AIPlatform(
+            platform_code="qwen",
+            platform_name="通义",
+            model_name="qwen-test",
+            enabled=True,
+        )
+    )
+    db.flush()
+    run = MonitorRun(
+        run_no="RUN-LEGACY-INFLIGHT",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=["qwen"],
+        total_tasks=1,
+        expected_query_count=1,
+        status="collecting",
+        collection_status="running",
+        collection_source="official",
+        # legacy Run：版本冻结为 None
+        fact_schema_version=None,
+    )
+    db.add(run)
+    db.flush()
+    observation = Observation(
+        id=next_segment_ids(1)[0],
+        project_id=project.id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="qwen",
+        status="pending",
+        is_valid=False,
+        contains_brand=False,
+    )
+    db.add(observation)
+    db.commit()
+    return {
+        "run_id": run.id,
+        "observation_id": observation.id,
+        "project_id": project.id,
+    }
+
+
+def test_legacy_inflight_run_is_not_collected_by_observation_path(
+    session_factory, tmp_path, monkeypatch
+):
+    """旧 schema 在途 Run 不再有 legacy 采集路径，新 observation actor 直接拒绝。
+
+    Task 3 删除 collect_query_task 后，cutover 不变式从「legacy 路径仍能完成」转为
+    「legacy Run 不可被新路径采集」：版本冻结为 None 的 Run 在 claim_observation
+    阶段即标记 observation failed（fact_schema_version_mismatch），不调用外部平台、
+    不写任何 legacy 数据（Answer 模型已删除，结构上不可能写入）；Run 聚合
+    （legacy 计数 0 任务）收敛为 failed，版本保持冻结 None。
+    """
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        Observation,
+    )
+    from app.geo_monitoring.services import collection as collection_service
+    from app.worker.actors.collection import collect_observation
+
+    adapter = _LegacyMockAdapter()
+    _configure_legacy_collection_env(session_factory, tmp_path, monkeypatch, adapter)
+    try:
+        with session_factory() as db:
+            seeded = _seed_legacy_run(db)
+        run_id = seeded["run_id"]
+        observation_id = seeded["observation_id"]
+
+        # 驱动真实 observation actor：版本不匹配 → 认领即失败，绝不调用平台。
+        collect_observation.fn(observation_id, CURRENT_FACT_SCHEMA_VERSION)
+        assert len(adapter.calls) == 0
+
+        with session_factory() as db:
+            observation = db.get(Observation, observation_id)
+            assert observation is not None
+            assert observation.status == "failed"
+            assert observation.is_valid is False
+            assert observation.invalid_reason == "fact_schema_version_mismatch"
+
+            # legacy Answer / QueryTask 模型已删除：新观察 actor 不可能写任何 legacy 行。
+            assert not hasattr(models_module, "Answer")
+            assert not hasattr(models_module, "QueryTask")
+
+            run = db.get(MonitorRun, run_id)
+            assert run is not None
+            # legacy 聚合路径按 0 QueryTask 计数收敛为 failed，不再出现旧路径的 completed。
+            assert run.status == "failed"
+            assert run.collection_status == "failed"
+            # 版本由创建时冻结，cutover 不会改写。
+            assert run.fact_schema_version is None
+    finally:
+        collection_service.reset_runtime()
+        shutdown_id_generator()
+
+
+def test_new_schema_collection_writes_no_legacy_query_task_answer_or_rankings(
+    session_factory, tmp_path, monkeypatch
+):
+    """新 schema Run 采集路径（official Observation actor）保持 Observation-only：
+    不得创建 legacy QueryTask / Answer / AnswerProviderBrandRanking 行。
+
+    Task 6 已删除上述 legacy 模型，断言这些类不再存在，从结构上保证采集路径
+    不可能写 legacy 行；新 schema 的 Provider 综合排名由读取期 brand ranking
+    engine 即时计算，采集与分析阶段都不写 legacy 快照。
+    """
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        Observation,
+    )
+    from app.geo_monitoring.services import collection as collection_service
+    from app.worker.actors.collection import collect_observation
+
+    # 复用 test_collection_contract 的 Observation mock 采集环境（new schema，写 fact）。
+    adapter, _runtime = _observation_collection_env(
+        session_factory, tmp_path, monkeypatch
+    )
+    try:
+        with session_factory() as db:
+            seeded = _seed_observation_graph(db)
+        observation_id = seeded["observation_id"]
+        run_id = seeded["run_id"]
+
+        collect_observation.fn(observation_id, CURRENT_FACT_SCHEMA_VERSION)
+
+        with session_factory() as db:
+            observation = db.get(Observation, observation_id)
+            assert observation is not None
+            assert observation.status == "success"
+            # legacy QueryTask / Answer / AnswerProviderBrandRanking 模型已删除：
+            # 新 schema Run 采集路径不可能创建任何 legacy 行（采集真值由 Observation 承担）。
+            assert not hasattr(models_module, "QueryTask")
+            assert not hasattr(models_module, "Answer")
+            assert not hasattr(models_module, "AnswerProviderBrandRanking")
+    finally:
+        collection_service.reset_runtime()
+        shutdown_id_generator()

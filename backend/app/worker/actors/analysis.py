@@ -14,19 +14,21 @@ import dramatiq
 from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store, to_store
-from app.geo_monitoring.models import MonitorRun, QueryTask
+from app.geo_monitoring.models import MonitorRun
+from app.geo_monitoring.observation_models import CollectionAttempt, Observation
 from app.geo_monitoring.services.analysis import (
     begin_run_analysis,
     record_run_analysis_error,
     resolve_agent_llm_client,
     run_analysis,
 )
+from app.geo_monitoring.services.fact_integrity import publish_run_after_integrity_check
 from app.geo_monitoring.services.runs import RUN_TERMINAL_STATUSES
 from app.worker import broker as _broker  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
-_TASK_IN_PROGRESS = frozenset({"pending", "queued", "running"})
+_ATTEMPT_IN_PROGRESS = frozenset({"running", "submitted"})
 
 _session_factory: Callable[[], Session] | None = None
 
@@ -56,7 +58,7 @@ def maybe_enqueue_run_analysis(
 ) -> bool:
     """采集进入终态后自动入队一次分析（幂等；stale 可自动重试）。
 
-    - 终态且仍有 pending/queued/running QueryTask：不入队（采集未真正结束）。
+    - 终态且仍有 running/submitted CollectionAttempt：不入队（采集未真正结束）。
     - 终态且有效答案为 0：直接标记 analysis_status=skipped，不入队。
     - analysis_status=skipped：首次入队。
     - analysis_status=running 且超过 stale 阈值：重置为 pending 重新入队（受最大
@@ -80,15 +82,15 @@ def maybe_enqueue_run_analysis(
         if run is None or run.status not in RUN_TERMINAL_STATUSES:
             return False
 
-        # 仍有进行中的查询任务时不触发分析
+        # 仍有已开始未结束的采集尝试时不触发分析（pending 视为未开始，不阻塞）
         in_progress = (
             db.scalar(
                 select(func.count())
-                .select_from(QueryTask)
+                .select_from(CollectionAttempt)
+                .join(Observation, Observation.id == CollectionAttempt.observation_id)
                 .where(
-                    QueryTask.run_id == run_id,
-                    QueryTask.status.in_(_TASK_IN_PROGRESS),
-                    QueryTask.is_deleted.is_(False),
+                    Observation.run_id == run_id,
+                    CollectionAttempt.provider_status.in_(_ATTEMPT_IN_PROGRESS),
                 )
             )
             or 0
@@ -163,8 +165,8 @@ def _analysis_auto_retries(run: MonitorRun) -> int:
 
 def _is_analysis_stale(run: MonitorRun, stale_seconds: int) -> bool:
     # 注意：stale 判断仅在 maybe_enqueue_run_analysis 被调用时执行，触发方为
-    # on_query_task_terminal、手工重跑或调度分支的周期扫描。采集已全部终态且
-    # 无后续 QueryTask 事件时不会自动触发，需调度分支（feat/geo-scheduler-runflow）
+    # Observation 终态事件、手工重跑或调度分支的周期扫描。
+    # 采集已全部终态且无后续事件时不会自动触发，需调度分支（feat/geo-scheduler-runflow）
     # 周期扫描 analysis_status=running 的终态 run 作为最终兜底。
     started = _analysis_started_at(run)
     if started is None:
@@ -182,29 +184,25 @@ def _bump_auto_retry(run: MonitorRun) -> None:
     run.result_json = result_json
 
 
-def _maybe_enqueue_analytics_cache_warm(
-    *,
-    project_id: int,
-    trigger_run_id: int,
-    analysis_status: str,
-) -> None:
-    """分析成功后投递 7/30 天预热；投递失败只记 warning，不影响 Run。"""
-    if analysis_status not in {"completed", "partial_success"}:
-        return
+def _mark_fact_integrity_failed_after_publish_error(db: Session, run_id: int) -> None:
+    """publish 失败时只标 integrity failed，不改写采集/分析阶段状态。"""
     try:
-        from app.core.config import get_settings
-
-        if not get_settings().ANALYTICS_CACHE_ENABLED:
+        db.rollback()
+        run = db.execute(
+            select(MonitorRun).where(
+                MonitorRun.id == run_id,
+                MonitorRun.is_deleted.is_(False),
+            )
+        ).scalar_one_or_none()
+        if run is None:
             return
-        # 懒导入避免 analysis ↔ analytics_cache Actor 循环依赖
-        from app.worker.actors.analytics_cache import warm_project_analytics
-
-        warm_project_analytics.send(project_id, trigger_run_id)
+        run.fact_integrity_status = "failed"
+        db.commit()
     except Exception:  # noqa: BLE001
+        db.rollback()
         logger.warning(
-            "analytics cache warm enqueue failed project_id=%s trigger_run_id=%s",
-            project_id,
-            trigger_run_id,
+            "fact integrity failed-mark after publish error also failed run_id=%s",
+            run_id,
             exc_info=True,
         )
 
@@ -214,6 +212,8 @@ def _maybe_enqueue_analytics_cache_warm(
 def analyze_run(run_id: int) -> None:
     """消费 run_id 消息，执行 LangGraph 分析。"""
     db = _open_session()
+    analysis_status = ""
+    is_fact_schema_run = False
     try:
         run = db.execute(
             select(MonitorRun).where(
@@ -223,6 +223,8 @@ def analyze_run(run_id: int) -> None:
         ).scalar_one_or_none()
         if run is None:
             return
+
+        is_fact_schema_run = run.fact_schema_version is not None
 
         try:
             begin_run_analysis(db, run_id)
@@ -234,16 +236,12 @@ def analyze_run(run_id: int) -> None:
 
         llm_client = resolve_agent_llm_client()
         result = run_analysis(db, run_id, llm_client=llm_client)
+        analysis_status = str(result.get("analysis_status") or "")
         logger.info(
             "analysis finished run_id=%s status=%s skip_reason=%s",
             run_id,
-            result.get("analysis_status"),
+            analysis_status,
             result.get("skip_reason"),
-        )
-        _maybe_enqueue_analytics_cache_warm(
-            project_id=run.project_id,
-            trigger_run_id=run_id,
-            analysis_status=str(result.get("analysis_status") or ""),
         )
     except Exception as exc:
         db.rollback()
@@ -252,5 +250,20 @@ def analyze_run(run_id: int) -> None:
             record_run_analysis_error(db, run, str(exc), status="failed")
         logger.exception("analysis failed run_id=%s", run_id)
         raise
+    else:
+        # 完整性门禁与分析阶段隔离：publish 失败不得改写 analysis_status
+        if (
+            is_fact_schema_run
+            and analysis_status in {"completed", "partial_success"}
+        ):
+            try:
+                publish_run_after_integrity_check(db, run_id)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "fact integrity publish failed run_id=%s",
+                    run_id,
+                    exc_info=True,
+                )
+                _mark_fact_integrity_failed_after_publish_error(db, run_id)
     finally:
         db.close()

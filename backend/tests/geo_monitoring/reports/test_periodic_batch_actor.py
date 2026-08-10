@@ -20,7 +20,8 @@ def _put_run_in_period(db, run_id, when):
 
 
 def test_no_data_project_skipped_not_created(db, analyzed_run, monkeypatch):
-    # analyzed_run 的 run.completed_at 为 None → 周期内无可用数据
+    # 将 run 移出本周周期 → 周期内无可用数据
+    _put_run_in_period(db, analyzed_run["run_id"], datetime(2020, 1, 1, 0, 0, 0))
     sent = []
     monkeypatch.setattr(report_actor.generate_report_task, "send", lambda rid: sent.append(rid))
     result = report_actor.run_periodic_report_batch.fn(

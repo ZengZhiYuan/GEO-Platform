@@ -24,6 +24,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "DATABASE_URL",
         "REDIS_URL",
         "DRAMATIQ_BROKER",
+        "ID_SEGMENT_NAMESPACE",
         "ANALYTICS_CACHE_ENABLED",
         "ANALYTICS_CACHE_REDIS_HOST",
         "ANALYTICS_CACHE_REDIS_PORT",
@@ -51,6 +52,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "COLLECTION_RAW_RESPONSE_ENABLED",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
+        "ANALYSIS_LLM_MAX_CONCURRENCY",
         "DOUBAO_ENABLED",
         "DOUBAO_BASE_URL",
         "DOUBAO_MODEL",
@@ -96,6 +98,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "AGENT_LLM_MAX_ATTEMPTS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
+        "ANALYSIS_LLM_MAX_CONCURRENCY",
         "RANK_COMPETITIVENESS_DECAY_FACTOR",
         "AI_GENERATION_LLM_ENABLED",
         "AI_GENERATION_TIMEOUT_SECONDS",
@@ -131,6 +134,17 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "OSS_READ_TIMEOUT_SECONDS",
         "OSS_TOKEN_SAFETY_WINDOW_SECONDS",
         "OSS_UPLOAD_PURPOSE_CODE",
+        "GEO_GENERATE_LLM_BASE_URL",
+        "GEO_GENERATE_LLM_API_KEY",
+        "GEO_GENERATE_LLM_MODEL",
+        "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
+        "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
+        "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
+        "GEO_GENERATE_KB_BASE_URL",
+        "GEO_GENERATE_KB_TENANT_ID",
+        "GEO_GENERATE_KB_API_KEY",
+        "GEO_GENERATE_KB_TIMEOUT_SECONDS",
+        "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
         "ANALYSIS_WORKER_PROCESSES",
@@ -197,6 +211,7 @@ def make_settings(**overrides) -> Settings:
         "REDIS_URL": "redis://test-redis.invalid:6379/15",
         "DRAMATIQ_BROKER": "stub",
         "NACOS_ENABLED": False,
+        "ID_SEGMENT_NAMESPACE": 12,
         "REPORT_STORAGE_DIR": overrides.pop(
             "REPORT_STORAGE_DIR",
             str(Path(__file__).parent / "_tmp_reports"),
@@ -219,6 +234,12 @@ def _valid_oss_rsa_public_key() -> str:
     ]
 
 
+def test_settings_no_longer_expose_fact_write_switch():
+    """Contract：GEO_FACT_WRITE_ENABLED 开关已删除，配置模型不存在该字段。"""
+    assert "GEO_FACT_WRITE_ENABLED" not in Settings.model_fields
+    assert not hasattr(make_settings(), "GEO_FACT_WRITE_ENABLED")
+
+
 def test_fresh_process_imports_config_with_valid_oss_rsa_public_key(tmp_path):
     """配置模块初始化不得因 OSS 公钥校验触发报告包的循环导入。"""
     env = os.environ.copy()
@@ -229,6 +250,7 @@ def test_fresh_process_imports_config_with_valid_oss_rsa_public_key(tmp_path):
             "REDIS_URL": "redis://test-redis.invalid:6379/15",
             "DRAMATIQ_BROKER": "stub",
             "NACOS_ENABLED": "false",
+            "ID_SEGMENT_NAMESPACE": "12",
             "REPORT_STORAGE_DIR": str(tmp_path / "reports"),
             "OSS_RSA_PUBLIC_KEY": _valid_oss_rsa_public_key(),
         }
@@ -253,6 +275,11 @@ def _prod_required_overrides() -> dict[str, object]:
         "AGENT_LLM_BASE_URL": "https://agent.example.test/v1",
         "AGENT_LLM_API_KEY": "agent-key",
         "AGENT_LLM_MODEL": "agent-model",
+        "GEO_GENERATE_LLM_BASE_URL": "https://geo-generate-llm.example.test/v1",
+        "GEO_GENERATE_LLM_API_KEY": "geo-generate-key",
+        "GEO_GENERATE_LLM_MODEL": "geo-generate-model",
+        "GEO_GENERATE_KB_BASE_URL": "https://kb.example.test",
+        "GEO_GENERATE_KB_TENANT_ID": "00000000-0000-4000-8000-000000000001",
         "API_AUTH_ENABLED": True,
         "API_AUTH_TOKEN_MAP_JSON": (
             '[{"token":"prod-token","tenant_id":1,"actor_id":1}]'
@@ -324,6 +351,11 @@ def test_prod_accepts_bearer_tokens_without_token_map_json(tmp_path, monkeypatch
         AGENT_LLM_BASE_URL="https://agent.example.test/v1",
         AGENT_LLM_API_KEY="agent-key",
         AGENT_LLM_MODEL="agent-model",
+        GEO_GENERATE_LLM_BASE_URL="https://geo-generate-llm.example.test/v1",
+        GEO_GENERATE_LLM_API_KEY="geo-generate-key",
+        GEO_GENERATE_LLM_MODEL="geo-generate-model",
+        GEO_GENERATE_KB_BASE_URL="https://kb.example.test",
+        GEO_GENERATE_KB_TENANT_ID="00000000-0000-4000-8000-000000000001",
         API_AUTH_ENABLED=True,
         API_AUTH_BEARER_TOKENS="prod-bearer-token",
         API_AUTH_TOKEN_MAP_JSON="[]",
@@ -369,6 +401,117 @@ def test_prod_molizhishu_accepts_explicit_env_vars(tmp_path, monkeypatch):
 
     assert settings.MOLIZHISHU_ENABLED is True
     assert settings.MOLIZHISHU_PROVIDER_BATCH_ENABLED is True
+
+
+def test_prod_without_geo_generate_oss_keys_still_loads(tmp_path, monkeypatch):
+    """生成域不再要求独立 OSS 账号；仅 OSS_* 即可。"""
+    _apply_prod_baseline_env(monkeypatch)
+    overrides = _prod_required_overrides()
+    assert "GEO_GENERATE_OSS_CLIENT_ID" not in overrides
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+    assert settings.OSS_CLIENT_ID == "prod-client-id"
+    assert not hasattr(settings, "GEO_GENERATE_OSS_CLIENT_ID")
+
+
+def test_runtime_summary_geo_generate_oss_reuses_report_credentials():
+    settings = make_settings(
+        OSS_CLIENT_ID="cid",
+        OSS_USERNAME="u",
+        OSS_PASSWORD="p",
+        OSS_RSA_PUBLIC_KEY=_valid_oss_rsa_public_key(),
+    )
+    summary = settings.runtime_summary()
+    assert summary["geo_generate"]["oss"]["has_credentials"] is True
+    assert summary["report"]["oss"]["has_credentials"] is True
+
+
+def test_geo_generate_llm_settings_defaults():
+    settings = make_settings()
+    assert settings.GEO_GENERATE_LLM_BASE_URL == ""
+    assert settings.GEO_GENERATE_LLM_API_KEY == ""
+    assert settings.GEO_GENERATE_LLM_MODEL == ""
+    assert settings.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 120
+    assert settings.GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS == 300
+    assert settings.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS == 300
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "GEO_GENERATE_LLM_BASE_URL",
+        "GEO_GENERATE_LLM_API_KEY",
+        "GEO_GENERATE_LLM_MODEL",
+    ],
+)
+def test_prod_requires_geo_generate_llm_configuration(tmp_path, field_name, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    overrides = _prod_required_overrides()
+    overrides[field_name] = ""
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("GEO_GENERATE_LLM_TIMEOUT_SECONDS", 0),
+        ("GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS", 0),
+        ("GEO_GENERATE_AI_SUMMARY_STALE_SECONDS", 0),
+        ("ANALYSIS_LLM_MAX_CONCURRENCY", 0),
+    ],
+)
+def test_geo_generate_positive_int_settings_reject_non_positive(
+    tmp_path, field_name, value
+):
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: value})
+
+
+def test_geo_generate_ai_summary_stale_must_exceed_llm_timeout(tmp_path):
+    with pytest.raises(ValidationError, match="GEO_GENERATE_AI_SUMMARY_STALE_SECONDS"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            GEO_GENERATE_LLM_TIMEOUT_SECONDS=120,
+            GEO_GENERATE_AI_SUMMARY_STALE_SECONDS=120,
+        )
+
+
+def test_geo_generate_kb_settings_defaults():
+    settings = make_settings()
+    assert settings.GEO_GENERATE_KB_BASE_URL == ""
+    assert settings.GEO_GENERATE_KB_TENANT_ID == ""
+    assert settings.GEO_GENERATE_KB_API_KEY == ""
+    assert settings.GEO_GENERATE_KB_TIMEOUT_SECONDS == 60
+    assert settings.GEO_GENERATE_VECTORIZE_STALE_SECONDS == 300
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "GEO_GENERATE_KB_BASE_URL",
+        "GEO_GENERATE_KB_TENANT_ID",
+    ],
+)
+def test_prod_requires_geo_generate_kb_configuration(tmp_path, field_name, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    overrides = _prod_required_overrides()
+    overrides[field_name] = ""
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("GEO_GENERATE_KB_TIMEOUT_SECONDS", 0),
+        ("GEO_GENERATE_VECTORIZE_STALE_SECONDS", 0),
+    ],
+)
+def test_geo_generate_kb_positive_int_settings_reject_non_positive(
+    tmp_path, field_name, value
+):
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: value})
 
 
 def test_oss_settings_defaults_optional():
@@ -513,11 +656,45 @@ def test_database_and_redis_urls_are_required_without_env_file(monkeypatch, tmp_
             _env_file=None,
             APP_ENV="test",
             DRAMATIQ_BROKER="stub",
+            ID_SEGMENT_NAMESPACE=12,
             REPORT_STORAGE_DIR=str(tmp_path),
         )
 
     errors = {error["loc"][0] for error in exc_info.value.errors()}
     assert {"DATABASE_URL", "REDIS_URL"} <= errors
+
+
+@pytest.mark.parametrize("namespace", [10, 12, 99])
+def test_id_segment_namespace_accepts_registered_bounds(tmp_path, namespace):
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        ID_SEGMENT_NAMESPACE=namespace,
+    )
+    assert settings.ID_SEGMENT_NAMESPACE == namespace
+
+
+@pytest.mark.parametrize("namespace", [9, 100, 0, -1])
+def test_id_segment_namespace_rejects_out_of_range(tmp_path, namespace):
+    with pytest.raises(ValidationError, match="ID_SEGMENT_NAMESPACE"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            ID_SEGMENT_NAMESPACE=namespace,
+        )
+
+
+def test_id_segment_namespace_is_required(tmp_path, monkeypatch):
+    monkeypatch.delenv("ID_SEGMENT_NAMESPACE", raising=False)
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            APP_ENV="test",
+            DATABASE_URL="sqlite+pysqlite:///:memory:",
+            REDIS_URL="redis://test-redis.invalid:6379/15",
+            DRAMATIQ_BROKER="stub",
+            REPORT_STORAGE_DIR=str(tmp_path),
+        )
+    errors = {error["loc"][0] for error in exc_info.value.errors()}
+    assert "ID_SEGMENT_NAMESPACE" in errors
 
 
 @pytest.mark.parametrize(
@@ -882,6 +1059,12 @@ def test_env_example_uses_placeholders_without_real_connection_values():
     assert "MOLIZHISHU_REGIONS_URL=" in text
     assert "MOLIZHISHU_REGIONS_CACHE_SECONDS=300" in text
     assert "COLLECTION_AIDSO_MAX_POLLS=120" in text
+
+
+def test_env_example_is_utf8_without_bom():
+    content = (Path(__file__).parents[2] / ".env.example").read_bytes()
+
+    assert not content.startswith(b"\xef\xbb\xbf")
 
 
 def test_env_example_keys_match_settings_deployment_whitelist():

@@ -263,3 +263,103 @@ def test_brand_mention_rate_pools_organic_returns_none_when_all_null():
     platforms = [{"summary_json": {"metrics": {}}}]
     rate = _pooled_brand_mention_rate(platforms)
     assert rate is None
+
+
+# ---- Task 17：报告 KPI 与页面 Overview 同源（Observation）-------------------
+
+
+def test_report_kpis_match_overview_observation_services(session_factory):
+    """Report mention_rate / comprehensive_rank match Observation overview services."""
+    from app.geo_monitoring.reports.renderer import build_report_context
+    from app.geo_monitoring.reports.template_builder import build_structured_report
+    from app.geo_monitoring.services.observation_readers import (
+        build_overview_metrics_payload,
+        resolve_reader_scope,
+    )
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
+    )
+
+    seeded = seed_observation_report_project(session_factory)
+    try:
+        with session_factory() as db:
+            ctx = build_report_context(db, seeded["run_id"])
+            _project, scope, _ = resolve_reader_scope(
+                db, project_id=seeded["project_id"], run_id=seeded["run_id"]
+            )
+            overview_kpis, _platforms = build_overview_metrics_payload(db, scope)
+
+        doc = build_structured_report(ctx)
+        report_kpis = {
+            item.label: item.value
+            for item in doc.get_section("overall_kpis").data["items"]
+        }
+        # Overview brand_mention_rate is decimal string; report formats percent
+        overview_rate = overview_kpis.get("brand_mention_rate")
+        assert overview_rate is not None
+        expected_percent = f"{int(round(float(overview_rate) * 100))}%"
+        assert report_kpis["品牌提及率"] == expected_percent
+        assert overview_kpis.get("comprehensive_rank") is not None
+        assert ctx["comprehensive_rank_by_brand_id"].get(seeded["target_brand_id"]) == (
+            overview_kpis["comprehensive_rank"]
+        )
+    finally:
+        shutdown_id_generator()
+
+
+def test_failed_run_never_enters_report_context(session_factory):
+    from app.geo_monitoring.reports.observation_context import ReportIneligibleRun
+    from app.geo_monitoring.reports.renderer import build_report_context
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
+    )
+
+    seeded = seed_observation_report_project(
+        session_factory, run_status="failed", analysis_status="failed"
+    )
+    try:
+        with session_factory() as db:
+            try:
+                build_report_context(db, seeded["run_id"])
+                raised = False
+            except ReportIneligibleRun:
+                raised = True
+        assert raised
+    finally:
+        shutdown_id_generator()
+
+
+def test_report_insights_readable_but_numeric_kpis_not_from_insight(session_factory):
+    """PlatformInsight text is available; invented mention_rate in insight is ignored."""
+    from app.geo_monitoring.reports.renderer import build_report_context
+    from app.geo_monitoring.reports.template_builder import build_structured_report
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
+    )
+
+    seeded = seed_observation_report_project(
+        session_factory, insight_fake_mention_rate="0.99"
+    )
+    try:
+        with session_factory() as db:
+            ctx = build_report_context(db, seeded["run_id"])
+        assert any(
+            (row.get("output_json") or {}).get("insights", {}).get("summary") == "洞察文案"
+            or (row.get("output_json") or {}).get("summary") == "洞察文案"
+            or "洞察文案"
+            in str(row.get("output_json") or {})
+            for row in ctx.get("agent_insights") or []
+        )
+        doc = build_structured_report(ctx)
+        by_label = {
+            item.label: item.value
+            for item in doc.get_section("overall_kpis").data["items"]
+        }
+        # Seed has 2/2 mentions → 100%, not the fake 99% from PlatformInsight
+        assert by_label["品牌提及率"] != "99%"
+        assert by_label["品牌提及率"] == "100%"
+    finally:
+        shutdown_id_generator()

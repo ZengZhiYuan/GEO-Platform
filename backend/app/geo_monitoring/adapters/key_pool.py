@@ -32,8 +32,6 @@ class RedisClient(Protocol):
 
     def hgetall(self, name: str) -> dict[str, str]: ...
 
-    def expire(self, name: str, seconds: int) -> bool: ...
-
 
 @dataclass(frozen=True)
 class ApiKeyCredential:

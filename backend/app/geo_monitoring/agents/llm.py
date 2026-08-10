@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
@@ -13,6 +14,7 @@ from dashscope import Generation
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, RateLimitError
 from pydantic import BaseModel, ValidationError
 
+from app.core.timezone import now_store
 from app.geo_monitoring.adapters.errors import sanitize_message
 from app.geo_monitoring.agents.prompts import (
     REPAIR_PROMPT_VERSION,
@@ -49,8 +51,10 @@ class AgentLLMError(Exception):
         *,
         category: AgentLLMErrorCategory,
         secrets: tuple[str, ...] = (),
+        attempts: int = 1,
     ) -> None:
         self.category = category
+        self.attempts = attempts
         self._secrets = secrets
         super().__init__(sanitize_message(message, self._secrets))
 
@@ -76,6 +80,7 @@ class AgentLLMConfig:
     timeout_seconds: float = 90.0
     max_attempts: int = 2
     max_input_chars: int = DEFAULT_MAX_INPUT_CHARS
+    max_failure_log_chars: int = 20000
     temperature: float = 0.0
 
 @dataclass(frozen=True)
@@ -85,6 +90,8 @@ class AgentLLMRequest:
     output_schema: type[BaseModel]
     agent_code: str
     request_id: str
+    run_id: int | None = None
+    platform_code: str | None = None
     extra_body: dict[str, Any] | None = None
 
 
@@ -107,6 +114,50 @@ class AgentLLMFailure:
     input_metadata: dict[str, Any]
     raw_text: str | None
     repair_attempted: bool
+
+
+@dataclass(frozen=True)
+class LLMCallFailureRecord:
+    run_id: int | None
+    agent_code: str
+    platform_code: str | None
+    template_key: str
+    request_id: str
+    prompt_version: str
+    error_category: str
+    error_message: str
+    rendered_prompt: str | None
+    raw_response: str | None
+    repair_attempted: bool
+    attempts: int
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    started_at: Any
+    finished_at: Any
+
+
+# AgentLLMFailure.error_code -> error_category（spec §5.2；agent_llm_not_configured 不进新表）
+_AGENT_FAILURE_CATEGORY_MAP = {
+    "timeout": "timeout",
+    "rate_limited": "rate_limited",
+    "network": "network",
+    "provider": "provider",
+    "provider_error": "provider",
+    "parse_failed": "parse",
+    "validation_failed": "validation",
+}
+
+
+@dataclass(frozen=True)
+class _RepairFailure:
+    """repair 调用失败的内部结果；category 为 None 表示修复输出仍非法（非传输层失败）。
+
+    attempts 为 repair 调用内部的传输尝试次数（含重试）；为 None 表示未发生传输调用。
+    """
+
+    message: str
+    category: AgentLLMErrorCategory | None
+    attempts: int | None = None
 
 
 class UnconfiguredAgentLLMClient:
@@ -250,10 +301,13 @@ class AgentLLMClient:
         config: AgentLLMConfig,
         *,
         transport: ChatCompletionsTransport | None = None,
+        failure_sink: Callable[[LLMCallFailureRecord], None] | None = None,
     ) -> None:
         self._config = config
         self._transport = transport or build_agent_llm_transport(config)
         self._secrets = (config.api_key,)
+        self._failure_sink = failure_sink
+
     # 渲染 Prompt、调用 LLM 并解析/修复结构化 JSON 输出
     async def generate_structured(
         self, request: AgentLLMRequest
@@ -264,21 +318,37 @@ class AgentLLMClient:
             prepared["render_variables"],
         )
         input_metadata = self._build_input_metadata(request, prepared, prompt_version)
-
         self._log_request(
             request=request,
             input_metadata=input_metadata,
             user_prompt=user_prompt,
         )
+        started_at = now_store()
+        try:
+            completion = await self._call_with_retries(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                request_id=request.request_id,
+                extra_body=request.extra_body,
+            )
+        except AgentLLMError as exc:
+            self._emit_failure(
+                request,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                prompt_version=prompt_version,
+                category=exc.category.value,
+                error_message=str(exc),
+                raw_text=None,
+                repair_attempted=False,
+                attempts=exc.attempts,
+                started_at=started_at,
+                finished_at=now_store(),
+            )
+            raise
 
-        completion = await self._call_with_retries(
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            request_id=request.request_id,
-            extra_body=request.extra_body,
-        )
         raw_text = _extract_content(completion)
         parsed, failure = await self._parse_or_repair(
             raw_text=raw_text,
@@ -286,6 +356,22 @@ class AgentLLMClient:
             request_id=request.request_id,
         )
         if failure is not None:
+            self._emit_failure(
+                request,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                prompt_version=prompt_version,
+                category=(
+                    failure.get("error_category")
+                    or _AGENT_FAILURE_CATEGORY_MAP.get(failure["error_code"], "provider")
+                ),
+                error_message=failure["error_message"],
+                raw_text=raw_text,
+                repair_attempted=failure["repair_attempted"],
+                attempts=failure.get("attempts", 1),
+                started_at=started_at,
+                finished_at=now_store(),
+            )
             return AgentLLMFailure(
                 error_code=failure["error_code"],
                 error_message=failure["error_message"],
@@ -305,6 +391,67 @@ class AgentLLMClient:
             completion_tokens=_usage_int(usage, "completion_tokens"),
             raw_text=raw_text,
         )
+
+    # 发射 LLM 失败记录（截断 + 脱敏；sink 异常不影响调用方结果）
+    def _emit_failure(
+        self,
+        request: AgentLLMRequest,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        prompt_version: str,
+        category: str,
+        error_message: str,
+        raw_text: str | None,
+        repair_attempted: bool,
+        attempts: int,
+        started_at: Any,
+        finished_at: Any,
+    ) -> None:
+        if self._failure_sink is None:
+            return
+        try:
+            # 脱敏必须先于截断：截断边界落在密钥内部时，先截断会残留明文片段
+            rendered = _truncate_text(
+                sanitize_message(
+                    system_prompt + "\n\n" + user_prompt,
+                    self._secrets,
+                ),
+                self._config.max_failure_log_chars,
+            )[0]
+            self._failure_sink(
+                LLMCallFailureRecord(
+                    run_id=request.run_id,
+                    agent_code=request.agent_code,
+                    platform_code=request.platform_code,
+                    template_key=request.template_key,
+                    request_id=request.request_id,
+                    prompt_version=prompt_version,
+                    error_category=category,
+                    error_message=sanitize_message(error_message, self._secrets),
+                    rendered_prompt=rendered,
+                    raw_response=(
+                        _truncate_text(
+                            sanitize_message(raw_text, self._secrets),
+                            self._config.max_failure_log_chars,
+                        )[0]
+                        if raw_text
+                        else None
+                    ),
+                    repair_attempted=repair_attempted,
+                    attempts=attempts,
+                    prompt_tokens=None,
+                    completion_tokens=None,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "agent llm failure sink error request_id=%s",
+                request.request_id,
+                exc_info=True,
+            )
 
     # 截断过长输入变量并记录截断元数据
     def _prepare_input(self, request: AgentLLMRequest) -> dict[str, Any]:
@@ -418,11 +565,13 @@ class AgentLLMClient:
                     f"request_id={request_id}: {last_error}",
                     category=category,
                     secrets=self._secrets,
+                    attempts=attempt,
                 ) from last_error
         raise AgentLLMError(
             f"agent llm failed request_id={request_id}",
             category=AgentLLMErrorCategory.PROVIDER,
             secrets=self._secrets,
+            attempts=self._config.max_attempts,
         )
 
     # 解析 JSON 输出，失败时尝试 LLM 修复
@@ -454,8 +603,13 @@ class AgentLLMClient:
         )
         return None, {
             "error_code": error_code,
-            "error_message": repaired if isinstance(repaired, str) else error or "structured output parse failed",
+            "error_message": repaired.message,
             "repair_attempted": repair_attempted,
+            "error_category": (
+                repaired.category.value if repaired.category is not None else None
+            ),
+            # 总传输尝试次数：主调用 1 次 + repair 内部尝试次数（未发生传输调用时计 1 次）
+            "attempts": 1 + (repaired.attempts or 1),
         }
 
     # 调用修复 Prompt 让 LLM 修正不符合 Schema 的输出
@@ -465,7 +619,7 @@ class AgentLLMClient:
         validation_errors: str,
         output_schema: type[BaseModel],
         request_id: str,
-    ) -> BaseModel | str:
+    ) -> BaseModel | _RepairFailure:
         repair_user = REPAIR_USER_TEMPLATE.format(
             raw_text=_truncate_text(raw_text, self._config.max_input_chars)[0],
             validation_errors=validation_errors,
@@ -480,7 +634,7 @@ class AgentLLMClient:
                 request_id=f"{request_id}-repair",
             )
         except AgentLLMError as exc:
-            return str(exc)
+            return _RepairFailure(str(exc), exc.category, exc.attempts)
 
         repaired_text = _extract_content(completion)
         parsed, error = _parse_structured_output(repaired_text, output_schema)
@@ -491,16 +645,17 @@ class AgentLLMClient:
                 REPAIR_PROMPT_VERSION,
             )
             return parsed
-        return error or "repair failed"
+        return _RepairFailure(error or "repair failed", None)
 
 
 def create_agent_llm_client(
     config: AgentLLMConfig,
     *,
     transport: ChatCompletionsTransport | None = None,
+    failure_sink: Callable[[LLMCallFailureRecord], None] | None = None,
 ) -> AgentLLMClient:
     """工厂方法：业务代码通过此函数获取客户端，不直接实例化 SDK。"""
-    return AgentLLMClient(config, transport=transport)
+    return AgentLLMClient(config, transport=transport, failure_sink=failure_sink)
 
 
 def _dashscope_response_to_completion(response: Any, *, model: str) -> dict[str, Any]:

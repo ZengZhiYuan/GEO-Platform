@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal
-from html import escape
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -16,33 +15,12 @@ from sqlalchemy.orm import Session
 
 from app.geo_monitoring.models import (
     AIPlatform,
-    Answer,
-    AnswerCitation,
-    CoreKeyword,
-    MonitorProject,
-    MonitorRun,
-    Prompt,
-    QueryTask,
 )
 from app.geo_monitoring.reports.html_renderer import render_html_from_context
 from app.geo_monitoring.reports.template_builder import (
-    build_appendix_rows,
-    build_platform_source_top_tables,
-    compute_overall_kpis,
     target_brand_score,
-    tier_explanation,
-)
-from app.geo_monitoring.reports.template_builder import _extract_brand_metrics
-from app.geo_monitoring.reports.template_builder import _pooled_brand_metric_counts
-from app.geo_monitoring.services.analysis import (
-    AgentExecution,
-    MetricSnapshot,
-    PlatformAnalysis,
-    SourceStat,
-    load_run_context,
 )
 from app.geo_monitoring.services.metadata import resolve_display_source_type
-from app.geo_monitoring.services.competitor_analysis import get_competitor_analysis
 from app.geo_monitoring.services.platforms import (
     AIDSO_PLATFORM_MAPPINGS,
     MOLIZHISHU_PLATFORM_MAPPINGS,
@@ -54,11 +32,6 @@ _jinja_env = Environment(
     loader=FileSystemLoader(str(_TEMPLATE_DIR)),
     autoescape=select_autoescape(enabled_extensions=("html", "j2")),
 )
-
-
-# 对文本进行 HTML 转义，供模板安全输出。
-def html_escape(text: str | None) -> str:
-    return escape(text or "", quote=True)
 
 
 # 将 Decimal 指标格式化为字符串，空值输出 "0"。
@@ -108,14 +81,6 @@ def _domain_from_url(url: str | None) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
-def _summary_metric_rate(row: PlatformAnalysis, metric_code: str) -> str:
-    metrics = ((row.summary_json or {}).get("metrics") or {})
-    metric = metrics.get(metric_code) or {}
-    value = metric.get("rate")
-    if value is None:
-        return "0.0000"
-    return str(Decimal(str(value)).quantize(Decimal("0.0001")))
-
 
 # ---- 平台展示名 / 站点名称 -------------------------------------------------
 #
@@ -146,38 +111,6 @@ def _load_platform_name_map(db: Session) -> dict[str, str]:
         select(AIPlatform.platform_code, AIPlatform.platform_name)
     ).all()
     return {code: _display_platform_name(code, name) for code, name in rows}
-
-
-def _load_domain_site_name_map(db: Session, run_id: int) -> dict[str, str]:
-    """从 AnswerCitation 按 domain 聚合最常见的非空 site_name。
-
-    SourceStat 只有 source_name、没有 site_name；站点名称以采集期写入
-    ``geo_answer_citation.site_name`` 为准，按 domain 取众数回退到任意非空值。
-    """
-    rows = db.execute(
-        select(AnswerCitation.domain, AnswerCitation.site_name)
-        .join(Answer, Answer.id == AnswerCitation.answer_id)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .where(
-            QueryTask.run_id == run_id,
-            QueryTask.is_deleted.is_(False),
-            Answer.is_deleted.is_(False),
-            AnswerCitation.is_deleted.is_(False),
-            AnswerCitation.is_citation.is_(True),
-            AnswerCitation.site_name.is_not(None),
-            AnswerCitation.site_name != "",
-        )
-    ).all()
-    counts: dict[str, dict[str, int]] = {}
-    for domain, site_name in rows:
-        if not domain:
-            continue
-        counts.setdefault(domain, {})
-        counts[domain][site_name] = counts[domain].get(site_name, 0) + 1
-    result: dict[str, str] = {}
-    for domain, bucket in counts.items():
-        result[domain] = max(bucket.items(), key=lambda item: item[1])[0]
-    return result
 
 
 
@@ -520,631 +453,33 @@ def _build_diagnosis(
     }
 
 
-def _load_comprehensive_rank_by_brand_id(
-    db: Session,
-    *,
-    project_id: int,
-    run_id: int,
-    target_brand_id: int,
-    competitor_brand_ids: list[int],
-) -> dict[int, int]:
-    """读取配置品牌的全局综合名次映射：brand_id -> comprehensive_rank。
-
-    优先读 Task 4 写入的 ``geo_metric_snapshot`` 规范快照（``metric_code=
-    'brand_comprehensive_rank'``、``platform_code=NULL``、``prompt_id=NULL``、
-    ``brand_id`` 限定 target+competitor）；缺快照时（历史 Run / 非 molizhishu 采集）
-    回退到 ``get_competitor_analysis``：molizhishu Run 取其 Task 2 全品牌聚合口径
-    （all_observed），OFFICIAL Run 取其配置集 competition ranking（configured），
-    与竞品分析 API 同源同值。
-
-    返回的 dict 只包含配置品牌（target+competitor），且 ``comprehensive_rank`` 不为
-    None。缺值品牌直接缺省（由 template_builder 把 ``comprehensive_rank_label`` 渲染
-    为 ``—``）。
-    """
-    configured_ids = {target_brand_id, *competitor_brand_ids}
-    if not configured_ids:
-        return {}
-
-    # 优先：Task 4 快照（规范口径，仅 molizhishu 完整 Run 才有）
-    snapshot_rows = (
-        db.execute(
-            select(MetricSnapshot).where(
-                MetricSnapshot.project_id == project_id,
-                MetricSnapshot.run_id == run_id,
-                MetricSnapshot.metric_code == "brand_comprehensive_rank",
-                MetricSnapshot.platform_code.is_(None),
-                MetricSnapshot.prompt_id.is_(None),
-                MetricSnapshot.brand_id.in_(configured_ids),
-                MetricSnapshot.is_deleted.is_(False),
-            )
-        )
-        .scalars()
-        .all()
-    )
-    if snapshot_rows:
-        result: dict[int, int] = {}
-        for row in snapshot_rows:
-            if row.brand_id is None or row.metric_value is None:
-                continue
-            result[int(row.brand_id)] = int(row.metric_value)
-        return result
-
-    # 回退：委托竞品分析 API 同源计算（molizhishu→all_observed；official→configured）。
-    # 4 个 boards 对同一 brand_id 的 comprehensive_rank 一致，按 board 并集是安全的。
-    analysis = get_competitor_analysis(db, project_id, run_id=run_id)
-    result: dict[int, int] = {}
-    for board_rows in (analysis.get("boards") or {}).values():
-        for row in board_rows:
-            brand_id = row.get("brand_id")
-            rank = row.get("comprehensive_rank")
-            if brand_id is None or rank is None:
-                continue
-            if int(brand_id) not in configured_ids:
-                continue
-            result[int(brand_id)] = int(rank)
-    return result
-
 
 class PeriodicReportNoData(Exception):
     """周期范围内无可用分析数据。"""
 
 
-# 加载 Prompt 文本与核心词文本映射，供回答摘录展示使用。
-def _load_prompt_and_keyword_maps(
-    db: Session, *, run_id: int, project_id: int
-) -> tuple[dict[int, str], dict[int, int | None], dict[int, str]]:
-    prompt_rows = list(
-        db.execute(
-            select(Prompt, QueryTask)
-            .join(QueryTask, QueryTask.prompt_id == Prompt.id)
-            .where(
-                QueryTask.run_id == run_id,
-                QueryTask.is_deleted.is_(False),
-                Prompt.is_deleted.is_(False),
-            )
-        )
-        .all()
-    )
-    prompt_map: dict[int, str] = {}
-    prompt_core_keyword_map: dict[int, int | None] = {}
-    for prompt, _task in prompt_rows:
-        prompt_map[prompt.id] = prompt.prompt_text
-        prompt_core_keyword_map[prompt.id] = prompt.core_keyword_id
-    core_keyword_text_map = {
-        row.id: row.keyword
-        for row in db.execute(
-            select(CoreKeyword).where(CoreKeyword.project_id == project_id)
-        ).scalars().all()
-    }
-    return prompt_map, prompt_core_keyword_map, core_keyword_text_map
 
 
-# 将 ORM Answer 列表组装为报告上下文使用的回答结构（含引用、平台名、核心词）。
-def _build_answer_payload(
-    answers,
-    platform_name_map: dict[str, str],
-    prompt_map: dict[int, str],
-    prompt_core_keyword_map: dict[int, int | None],
-    core_keyword_text_map: dict[int, str],
-) -> list[dict[str, Any]]:
-    payload = []
-    for answer in answers:
-        core_keyword_id = prompt_core_keyword_map.get(answer.prompt_id)
-        payload.append(
-            {
-                "platform_code": answer.platform_code,
-                "platform_name": platform_name_map.get(
-                    answer.platform_code,
-                    _display_platform_name(answer.platform_code, None),
-                ),
-                "prompt_id": answer.prompt_id,
-                "prompt_text": prompt_map.get(answer.prompt_id, ""),
-                "core_keyword_id": core_keyword_id,
-                "core_keyword": core_keyword_text_map.get(core_keyword_id, "")
-                if core_keyword_id is not None
-                else "",
-                "raw_text": answer.raw_text,
-                "raw_text_html": html_escape(answer.raw_text),
-                "model_name": answer.model_name,
-                "latency_ms": answer.latency_ms,
-                "collected_at": answer.collected_at.isoformat()
-                if answer.collected_at
-                else None,
-                "citations": [
-                    {
-                        "title": citation.title,
-                        "url": citation.url,
-                        "domain": citation.domain,
-                        "site_name": citation.site_name or "",
-                        "source_type": citation.source_type,
-                    }
-                    for citation in answer.citations
-                    if citation.is_citation
-                ],
-            }
-        )
-    return payload
-
-
-# 跨 Run 聚合 SourceStat：同 domain 引用次数加总后重算占比与排名。
-def _aggregate_source_stats_for_runs(
-    db: Session, run_ids: list[int]
-) -> list[dict[str, Any]]:
-    if not run_ids:
-        return []
-    rows = list(
-        db.execute(
-            select(SourceStat).where(
-                SourceStat.run_id.in_(tuple(run_ids)),
-                SourceStat.is_deleted.is_(False),
-            )
-        ).scalars().all()
-    )
-    bucket: dict[tuple[str, str], dict[str, Any]] = {}
-    for row in rows:
-        key = (row.platform_code, row.domain)
-        b = bucket.setdefault(
-            key,
-            {
-                "platform_code": row.platform_code,
-                "domain": row.domain,
-                "source_name": row.source_name,
-                "site_name": row.source_name or row.domain or "",
-                "source_type": row.source_type,
-                "citation_count": 0,
-                "brand_related_count": 0,
-                "share_rate": Decimal("0"),
-                "rank_no": None,
-            },
-        )
-        b["citation_count"] += int(row.citation_count or 0)
-        b["brand_related_count"] += int(row.brand_related_count or 0)
-    total = sum(b["citation_count"] for b in bucket.values()) or Decimal(1)
-    ordered = sorted(
-        bucket.values(), key=lambda b: (-b["citation_count"], b["domain"])
-    )
-    for index, b in enumerate(ordered, start=1):
-        b["share_rate"] = _decimal(Decimal(b["citation_count"]) / Decimal(total))
-        b["rank_no"] = index
-    return ordered
-
-
-# 按 valid_answer_count 加权计算周期平台数据完整度，无平台返回 "0"。
-def _weighted_completeness(platforms: list[dict[str, Any]]) -> str:
-    total_valid = Decimal(sum(int(p.get("valid_answer_count") or 0) for p in platforms))
-    if total_valid == 0:
-        return "0"
-    weighted = sum(
-        _to_decimal(p["data_completeness_rate"]) * Decimal(int(p.get("valid_answer_count") or 0))
-        for p in platforms
-    )
-    return str(weighted / total_valid)
-
-
-# 按项目与周期构建周期报告上下文：复用 daily_latest scope 与 dashboard 跨 Run 聚合，
-# 不另写选 Run 逻辑；不可加总洞察（answers/agent_insights）取 anchor run。
+# 按项目与周期构建周期报告上下文：ObservationScope 兼容 cohort + Metric Engine。
 def build_periodic_report_context(
     db: Session, project_id: int, period_start: datetime, period_end: datetime
 ) -> dict[str, Any]:
-    from app.geo_monitoring.services.analysis_scope import resolve_metric_scope
-    from app.geo_monitoring.services.dashboard import (
-        _aggregated_platform_analysis_payload,
-        _load_platform_analyses_for_runs,
+    from app.geo_monitoring.reports.observation_context import (
+        build_observation_periodic_report_context,
     )
 
-    scope = resolve_metric_scope(
-        db,
-        project_id,
-        run_id=None,
-        start_at=period_start,
-        end_at=period_end,
-        end_exclusive=True,  # 周期报告左闭右开 [start, end)
+    return build_observation_periodic_report_context(
+        db, project_id, period_start, period_end
     )
-    if not scope.run_ids or scope.anchor_run_id is None:
-        raise PeriodicReportNoData(
-            f"project_id={project_id} no eligible runs in period"
-        )
-
-    anchor_base = load_run_context(db, scope.anchor_run_id)
-    project: MonitorProject = anchor_base["project"]
-    anchor_run: MonitorRun = anchor_base["run"]
-    target_brand_id = anchor_base["target_brand_id"]
-    target_brand_name = anchor_base["target_brand_name"]
-
-    platform_name_map = _load_platform_name_map(db)
-    site_name_map = _load_domain_site_name_map(db, scope.anchor_run_id)
-
-    # 确定性指标跨 Run 聚合（与 dashboard build_dashboard_overview 同源同口径）
-    analysis_rows = _load_platform_analyses_for_runs(
-        db, run_ids=list(scope.run_ids), platform_codes=None
-    )
-    rows_by_code: dict[str, list[Any]] = defaultdict(list)
-    for row in analysis_rows:
-        rows_by_code[row.platform_code].append(row)
-
-    platforms: list[dict[str, Any]] = []
-    for code, rows in rows_by_code.items():
-        agg = _aggregated_platform_analysis_payload(
-            rows, anchor_run_id=scope.anchor_run_id, target_brand_id=target_brand_id
-        )
-        if agg is None:
-            continue
-        platforms.append(
-            {
-                "platform_code": code,
-                "platform_name": platform_name_map.get(
-                    code, _display_platform_name(code, None)
-                ),
-                "status": agg.get("status"),
-                "valid_answer_count": agg.get("valid_answer_count") or 0,
-                "data_completeness_rate": _decimal(agg.get("data_completeness_rate")),
-                "brand_mention_rate": _decimal(agg.get("brand_mention_rate")),
-                "brand_first_rate": _decimal(agg.get("brand_top1_mention_rate")),
-                "brand_first_among_mentions_rate": _decimal(
-                    agg.get("brand_first_among_mentions_rate")
-                ),
-                "brand_top1_mention_rate": _decimal(agg.get("brand_top1_mention_rate")),
-                "brand_top3_mention_rate": _decimal(agg.get("brand_top3_mention_rate")),
-                "top_competitors": agg.get("top_competitors") or [],
-                "top_sources": agg.get("top_sources") or [],
-                "prompt_competitiveness_summary": agg.get(
-                    "prompt_competitiveness_summary"
-                )
-                or [],
-                "improvement_json": agg.get("improvement_json") or {},
-                "summary_json": agg.get("summary_json") or {},
-            }
-        )
-
-    sources = _aggregate_source_stats_for_runs(db, list(scope.run_ids))
-    # 不可加总洞察：answers / prompt 映射 / agent_insights 取 anchor run
-    prompt_map, prompt_core_keyword_map, core_keyword_text_map = (
-        _load_prompt_and_keyword_maps(
-            db, run_id=scope.anchor_run_id, project_id=project.id
-        )
-    )
-    answers = _build_answer_payload(
-        anchor_base["answers"], platform_name_map, prompt_map,
-        prompt_core_keyword_map, core_keyword_text_map,
-    )
-    # 补齐 sources 的站点名映射
-    for source in sources:
-        if site_name_map.get(source["domain"]):
-            source["site_name"] = site_name_map[source["domain"]]
-
-    agent_rows = list(
-        db.execute(
-            select(AgentExecution).where(
-                AgentExecution.run_id == scope.anchor_run_id,
-                AgentExecution.is_deleted.is_(False),
-                AgentExecution.status == "success",
-            )
-        ).scalars().all()
-    )
-    agent_insights = [
-        {
-            "platform_code": row.platform_code,
-            "platform_name": platform_name_map.get(
-                row.platform_code, _display_platform_name(row.platform_code, None)
-            ),
-            "agent_code": row.agent_code,
-            "output_json": row.output_json or {},
-            "model_name": row.model_name,
-        }
-        for row in agent_rows
-    ]
-
-    platform_scoreboard = _build_platform_scoreboard(platforms)
-    prompt_scene_cards = _build_prompt_scene_cards(platforms, prompt_map)
-    source_type_distribution = _build_source_type_distribution(sources)
-    top_source_cards = _build_top_source_cards(sources, answers)
-    action_recommendations = _build_recommendations(
-        platforms, prompt_scene_cards, top_source_cards
-    )
-    diagnosis = _build_diagnosis(
-        target_brand_name=target_brand_name,
-        platforms=platforms,
-        scoreboard=platform_scoreboard,
-        prompt_cards=prompt_scene_cards,
-        source_cards=top_source_cards,
-        recommendations=action_recommendations,
-    )
-    pooled_sample_counts = _pooled_brand_metric_counts(platforms)
-
-    context = {
-        "project": {
-            "id": project.id,
-            "name": project.project_name,
-            "industry": project.industry,
-            "report_title": project.report_title or project.project_name,
-            "report_subtitle": project.report_subtitle or "",
-            "official_domain": project.official_domain or "",
-        },
-        "run": {
-            "id": anchor_run.id,
-            "run_no": anchor_run.run_no,
-            "status": anchor_run.status,
-            "analysis_status": anchor_run.analysis_status,
-            "prompt_set_version": scope.prompt_set_version,
-            "valid_answer_count": sum(
-                int(p["valid_answer_count"] or 0) for p in platforms
-            ),
-            "brand_metric_answer_count": pooled_sample_counts[
-                "brand_metric_answer_count"
-            ],
-            "excluded_brand_answer_count": pooled_sample_counts[
-                "excluded_brand_answer_count"
-            ],
-            "data_completeness_rate": _decimal(_weighted_completeness(platforms)),
-            "completed_at": anchor_run.completed_at.isoformat()
-            if anchor_run.completed_at
-            else None,
-            "period_start": period_start.isoformat(),
-            "period_end": period_end.isoformat(),
-            "report_type": "periodic",
-        },
-        "target_brand_name": target_brand_name,
-        "platforms": platforms,
-        "sources": sources,
-        "answers": answers,
-        "agent_insights": agent_insights,
-        "diagnosis": diagnosis,
-        "platform_scoreboard": platform_scoreboard,
-        "prompt_scene_cards": prompt_scene_cards,
-        "source_type_distribution": source_type_distribution,
-        "top_source_cards": top_source_cards,
-        "action_recommendations": action_recommendations,
-    }
-    context["overall_kpi_items"] = compute_overall_kpis(context)
-    context["tier_note"] = tier_explanation()
-    context["appendix_rows"] = build_appendix_rows(answers)
-    context["platform_source_top5_tables"] = build_platform_source_top_tables(sources)
-    # 与单 Run 报告同源：注入配置品牌映射 + anchor Run 综合名次。
-    # 禁止传空 dict——_extract_brand_metrics 对非 None 映射启用过滤，空 dict 会清空排名。
-    competitor_brand_ids = list(anchor_base.get("competitor_brand_ids") or [])
-    brand_id_by_brand_name = {
-        name: bid
-        for bid, name in (anchor_base.get("brand_names") or {}).items()
-        if bid in {target_brand_id, *competitor_brand_ids}
-    }
-    comprehensive_rank_by_brand_id = _load_comprehensive_rank_by_brand_id(
-        db,
-        project_id=project.id,
-        run_id=anchor_run.id,
-        target_brand_id=target_brand_id,
-        competitor_brand_ids=competitor_brand_ids,
-    )
-    context["brand_id_by_brand_name"] = brand_id_by_brand_name
-    context["comprehensive_rank_by_brand_id"] = comprehensive_rank_by_brand_id
-    context["brand_ranking_rows"] = _extract_brand_metrics(
-        platforms,
-        target_brand_name,
-        comprehensive_rank_by_brand_id=comprehensive_rank_by_brand_id,
-        brand_id_by_brand_name=brand_id_by_brand_name,
-    )
-    return context
 
 
-# 聚合运行、平台分析、来源统计与回答数据，构建报告渲染上下文。
+# 聚合 Observation 事实，构建报告渲染上下文（Markdown/HTML/PDF 同源）。
 def build_report_context(db: Session, run_id: int) -> dict[str, Any]:
-    base = load_run_context(db, run_id)
-    run: MonitorRun = base["run"]
-    project: MonitorProject = base["project"]
-
-    # 平台展示名 / 站点名称映射，供所有模块对外展示时使用
-    platform_name_map = _load_platform_name_map(db)
-    site_name_map = _load_domain_site_name_map(db, run_id)
-
-    # 加载各平台分析结果
-    platform_rows = list(
-        db.execute(
-            select(PlatformAnalysis).where(
-                PlatformAnalysis.run_id == run_id,
-                PlatformAnalysis.is_deleted.is_(False),
-            )
-        )
-        .scalars()
-        .all()
-    )
-    # 加载引用来源统计
-    source_rows = list(
-        db.execute(
-            select(SourceStat).where(
-                SourceStat.run_id == run_id,
-                SourceStat.is_deleted.is_(False),
-            )
-        )
-        .scalars()
-        .all()
-    )
-    # 加载成功的 Agent 语义分析输出
-    agent_rows = list(
-        db.execute(
-            select(AgentExecution).where(
-                AgentExecution.run_id == run_id,
-                AgentExecution.is_deleted.is_(False),
-                AgentExecution.status == "success",
-            )
-        )
-        .scalars()
-        .all()
+    from app.geo_monitoring.reports.observation_context import (
+        build_observation_report_context,
     )
 
-    # 关联 Prompt 文本与核心词映射，组装回答及其引用列表
-    prompt_map, prompt_core_keyword_map, core_keyword_text_map = (
-        _load_prompt_and_keyword_maps(db, run_id=run.id, project_id=project.id)
-    )
-    answers = _build_answer_payload(
-        base["answers"], platform_name_map, prompt_map,
-        prompt_core_keyword_map, core_keyword_text_map,
-    )
-
-    platforms = []
-    for row in platform_rows:
-        platforms.append(
-            {
-                "platform_code": row.platform_code,
-                "platform_name": platform_name_map.get(
-                    row.platform_code,
-                    _display_platform_name(row.platform_code, None),
-                ),
-                "status": row.status,
-                "valid_answer_count": row.valid_answer_count,
-                "data_completeness_rate": _decimal(row.data_completeness_rate),
-                "brand_mention_rate": _decimal(row.brand_mention_rate),
-                "brand_first_rate": _decimal(row.brand_first_rate),
-                "brand_first_among_mentions_rate": _decimal(
-                    row.brand_first_among_mentions_rate
-                ),
-                "brand_top1_mention_rate": _summary_metric_rate(
-                    row,
-                    "brand_top1_mention_rate",
-                )
-                if row.summary_json
-                else _decimal(row.brand_first_rate),
-                "brand_top3_mention_rate": _summary_metric_rate(
-                    row,
-                    "brand_top3_mention_rate",
-                ),
-                "top_competitors": row.top_competitors or [],
-                "top_sources": row.top_sources or [],
-                "prompt_competitiveness_summary": row.prompt_competitiveness_summary
-                or [],
-                "improvement_json": row.improvement_json or {},
-                "summary_json": row.summary_json or {},
-            }
-        )
-
-    sources = [
-        {
-            "platform_code": row.platform_code,
-            "platform_name": platform_name_map.get(
-                row.platform_code,
-                _display_platform_name(row.platform_code, None),
-            ),
-            "domain": row.domain,
-            "source_name": row.source_name,
-            "site_name": site_name_map.get(row.domain)
-            or row.source_name
-            or row.domain
-            or "",
-            "source_type": row.source_type,
-            "citation_count": row.citation_count,
-            "brand_related_count": row.brand_related_count,
-            "share_rate": _decimal(row.share_rate),
-            "rank_no": row.rank_no,
-        }
-        for row in source_rows
-    ]
-
-    agent_insights = [
-        {
-            "platform_code": row.platform_code,
-            "platform_name": platform_name_map.get(
-                row.platform_code,
-                _display_platform_name(row.platform_code, None),
-            ),
-            "agent_code": row.agent_code,
-            "output_json": row.output_json or {},
-            "model_name": row.model_name,
-        }
-        for row in agent_rows
-    ]
-
-    platform_scoreboard = _build_platform_scoreboard(platforms)
-    prompt_scene_cards = _build_prompt_scene_cards(platforms, prompt_map)
-    source_type_distribution = _build_source_type_distribution(sources)
-    top_source_cards = _build_top_source_cards(sources, answers)
-    action_recommendations = _build_recommendations(
-        platforms,
-        prompt_scene_cards,
-        top_source_cards,
-    )
-    diagnosis = _build_diagnosis(
-        target_brand_name=base["target_brand_name"],
-        platforms=platforms,
-        scoreboard=platform_scoreboard,
-        prompt_cards=prompt_scene_cards,
-        source_cards=top_source_cards,
-        recommendations=action_recommendations,
-    )
-
-    # Task 10：从各平台 summary_json.metrics 池化样本池计数。
-    # 项目级自然样本数和排除数通过平台求和，禁止使用 Run 总任务数推导；
-    # 此处先按 platforms 池化，再写入 context["run"] 供 Markdown 模板使用
-    # （HTML/PDF 路径在 template_builder.build_structured_report 中再独立池化一次，
-    # 二者读取相同 summary_json 来源，结果一致）。
-    pooled_sample_counts = _pooled_brand_metric_counts(platforms)
-
-    context = {
-        "project": {
-            "id": project.id,
-            "name": project.project_name,
-            "industry": project.industry,
-            "report_title": project.report_title or project.project_name,
-            "report_subtitle": project.report_subtitle or "",
-            "official_domain": project.official_domain or "",
-        },
-        "run": {
-            "id": run.id,
-            "run_no": run.run_no,
-            "status": run.status,
-            "analysis_status": run.analysis_status,
-            "prompt_set_version": run.prompt_set_version,
-            "valid_answer_count": run.valid_answer_count,
-            # Task 10：自然品牌指标样本池计数 + 排除品牌导向回答数。
-            # 与 valid_answer_count（Run 总有效回答数）并列展示，便于读者核对口径。
-            "brand_metric_answer_count": pooled_sample_counts["brand_metric_answer_count"],
-            "excluded_brand_answer_count": pooled_sample_counts["excluded_brand_answer_count"],
-            "data_completeness_rate": _decimal(run.data_completeness_rate),
-            "completed_at": run.completed_at.isoformat() if run.completed_at else None,
-        },
-        "target_brand_name": base["target_brand_name"],
-        "platforms": platforms,
-        "sources": sources,
-        "answers": answers,
-        "agent_insights": agent_insights,
-        "diagnosis": diagnosis,
-        "platform_scoreboard": platform_scoreboard,
-        "prompt_scene_cards": prompt_scene_cards,
-        "source_type_distribution": source_type_distribution,
-        "top_source_cards": top_source_cards,
-        "action_recommendations": action_recommendations,
-    }
-    # 9 个整体 KPI、梯队说明、每核心词摘录、各平台引用 Top5 表，供 Markdown 与结构化 ReportDocument 共用
-    context["overall_kpi_items"] = compute_overall_kpis(context)
-    context["tier_note"] = tier_explanation()
-    context["appendix_rows"] = build_appendix_rows(answers)
-    context["platform_source_top5_tables"] = build_platform_source_top_tables(sources)
-    # Task 7 + Fix 5: 先解析配置品牌的全局综合名次 + brand_name 反查 brand_id 的映射，
-    # 再交给 _extract_brand_metrics 让 Markdown 表格与 HTML/PDF 同源（5 列契约）。
-    # 综合名次优先取 Task 4 写入的 ``brand_comprehensive_rank`` 快照（规范口径），
-    # 历史 Run / 非 molizhishu 采集缺快照时回退到竞品分析 API 同源口径（all_observed /
-    # configured）；renderer 一次性解析，template_builder 只消费 dict。
-    target_brand_id = base["target_brand_id"]
-    competitor_brand_ids = list(base.get("competitor_brand_ids") or [])
-    brand_id_by_brand_name = {
-        name: bid
-        for bid, name in (base.get("brand_names") or {}).items()
-        if bid in {target_brand_id, *competitor_brand_ids}
-    }
-    comprehensive_rank_by_brand_id = _load_comprehensive_rank_by_brand_id(
-        db,
-        project_id=project.id,
-        run_id=run.id,
-        target_brand_id=target_brand_id,
-        competitor_brand_ids=competitor_brand_ids,
-    )
-    context["brand_id_by_brand_name"] = brand_id_by_brand_name
-    context["comprehensive_rank_by_brand_id"] = comprehensive_rank_by_brand_id
-    # 品牌/竞品综合排名行：注入 brand_id/comprehensive_rank 过滤未知品牌，与 HTML/PDF 同源
-    context["brand_ranking_rows"] = _extract_brand_metrics(
-        platforms,
-        base["target_brand_name"],
-        comprehensive_rank_by_brand_id=comprehensive_rank_by_brand_id,
-        brand_id_by_brand_name=brand_id_by_brand_name,
-    )
-    return context
+    return build_observation_report_context(db, run_id)
 
 
 # 使用 Jinja2 模板将上下文渲染为 Markdown 报告。

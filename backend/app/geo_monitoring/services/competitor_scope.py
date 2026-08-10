@@ -10,10 +10,6 @@ class _BrandLike(Protocol):
     brand_type: str
 
 
-class _MentionLike(Protocol):
-    brand_id: int
-    is_mentioned: bool
-
 
 class _AnswerLike(Protocol):
     brand_results: list[Any]
@@ -33,6 +29,8 @@ def resolve_competitor_brand_ids(
     if configured:
         return tuple(sorted(configured))
 
+    # 无配置品牌时 brand_results 恒空（仅记录 run-brand-scope 内的品牌提及），
+    # 故 discovered 分支在当前采集/分析数据模型下不可达，保留以兼容历史 Answer 模型。
     discovered: set[int] = set()
     for answer in answers:
         for mention in answer.brand_results:

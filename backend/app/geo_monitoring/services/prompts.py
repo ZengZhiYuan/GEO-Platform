@@ -1,7 +1,8 @@
 """提示词集与提示词服务。"""
 
-from datetime import datetime
+from dataclasses import dataclass
 from hashlib import sha256
+from typing import Any, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -21,6 +22,53 @@ from app.geo_monitoring.schemas import (
 from app.geo_monitoring.services.brand_matcher import match_brand_text
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
+
+
+@dataclass(frozen=True)
+class PromptBrandMatch:
+    """Run 创建时冻结的 Prompt 目标品牌导向标记与证据。"""
+
+    contains_brand: bool
+    evidence: dict[str, Any] | None
+
+
+def freeze_prompt_target_brand_match(
+    prompt_text: str,
+    *,
+    manual_contains_brand: bool,
+    canonical_name: str | None,
+    aliases: Sequence[BrandAlias] = (),
+    normalization_version: int,
+) -> PromptBrandMatch:
+    """按冻结目标品牌范围计算 contains_brand 与审计证据。
+
+    规则：``manual OR auto_match``；自动匹配只能提升，不能覆盖人工 true。
+    """
+    enabled_aliases = tuple(
+        alias
+        for alias in aliases
+        if getattr(alias, "enabled", True) and not getattr(alias, "is_deleted", False)
+    )
+    auto = None
+    if canonical_name:
+        auto = match_brand_text(
+            prompt_text,
+            canonical_name=canonical_name,
+            aliases=enabled_aliases,
+        )
+    auto_hit = bool(auto and auto.matched)
+    contains_brand = bool(manual_contains_brand or auto_hit)
+    if not contains_brand:
+        return PromptBrandMatch(contains_brand=False, evidence=None)
+
+    evidence: dict[str, Any] = {
+        "manual_flag": bool(manual_contains_brand),
+        "normalization_version": normalization_version,
+        "raw_term": auto.hit_raw_term if auto_hit and auto else None,
+        "normalized_term": auto.hit_normalized_term if auto_hit and auto else None,
+        "match_type": auto.hit_match_type if auto_hit and auto else None,
+    }
+    return PromptBrandMatch(contains_brand=True, evidence=evidence)
 
 
 # 计算提示词文本的 SHA256 内容哈希
@@ -296,12 +344,6 @@ def delete_prompt(db: Session, prompt_id: int) -> None:
     prompt = get_prompt(db, prompt_id)
     prompt_set = get_prompt_set(db, prompt.prompt_set_id)
     _require_draft(prompt_set)
-    if prompt_repo.has_query_tasks(db, prompt_id):
-        raise BusinessException(
-            message="提示词已被监测任务引用，无法删除",
-            code=40907,
-            status_code=409,
-        )
     prompt.is_deleted = True
     prompt.deleted_at = now_store()
     prompt_set.prompt_count = max(0, prompt_set.prompt_count - 1)

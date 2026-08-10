@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import uuid
 from typing import Any, Literal
@@ -24,7 +23,6 @@ from app.geo_monitoring.agents.schemas import (
     AiBrandWordsLLMOutput,
     AiCompetitorsLLMOutput,
     AiQuestionsLLMOutput,
-    VALID_AI_QUESTION_PROMPT_TYPES,
 )
 from app.geo_monitoring.models import PromptLibrary
 from app.geo_monitoring.repositories import prompt_library as prompt_library_repo

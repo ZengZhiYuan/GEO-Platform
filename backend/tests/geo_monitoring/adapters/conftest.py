@@ -49,12 +49,6 @@ class FakeRedis:
         self._purge_expired(name)
         return dict(self._hashes.get(name, {}))
 
-    def expire(self, name: str, seconds: int) -> bool:
-        if not self.available:
-            raise ConnectionError("redis unavailable")
-        self._expiry[name] = time.time() + seconds
-        return True
-
 
 @pytest.fixture
 def fake_redis() -> FakeRedis:

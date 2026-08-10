@@ -243,3 +243,32 @@ def test_match_brand_text_overlap_keeps_spans_and_dedupes():
     assert match.deduped_spans == ((0, 4),)
     # 原始区间需同时包含两个命中：长词区间 (0,4) 与短词区间 (2,4)
     assert sorted(match.spans) == [(0, 4), (2, 4)]
+
+
+def test_match_brand_text_latin_contains_uses_ascii_word_boundary():
+    # 拉丁 contains 采用 ASCII 词边界，避免短别名误判（AI ⊂ SAID）
+    alias = _alias(SONG_BRAND_ID, "AI", match_mode="contains")
+    embedded = match_brand_text("SAID nothing", canonical_name="杭州宋城", aliases=(alias,))
+    isolated = match_brand_text("try AI travel", canonical_name="杭州宋城", aliases=(alias,))
+
+    assert embedded.matched is False
+    assert isolated.matched is True
+    assert isolated.hit_match_type == "alias"
+    assert isolated.hit_raw_term == "AI"
+
+
+def test_match_brand_text_rejects_single_char_cjk_alias():
+    # 单字中文别名过短，禁止无边界子串误判（城 ⊂ 城市）
+    alias = _alias(SONG_BRAND_ID, "城", match_mode="contains")
+    match = match_brand_text("城市文旅推荐", canonical_name="杭州宋城", aliases=(alias,))
+
+    assert match.matched is False
+
+
+def test_match_brand_text_exposes_canonical_hit_evidence_fields():
+    match = match_brand_text("推荐杭州宋城", canonical_name="杭州宋城")
+
+    assert match.matched is True
+    assert match.hit_match_type == "canonical_name"
+    assert match.hit_raw_term == "杭州宋城"
+    assert match.hit_normalized_term == normalize_brand_match_text("杭州宋城")

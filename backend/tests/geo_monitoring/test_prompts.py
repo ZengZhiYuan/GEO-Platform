@@ -387,3 +387,124 @@ def test_target_alias_name_and_match_mode_update_refreshes_contains_brand(
     assert (
         _get_prompt(client, prompt_set["id"], prompt["id"])["contains_brand"] is False
     )
+
+
+# ---------------------------------------------------------------------------
+# Task 4：freeze_prompt_target_brand_match 冻结证据
+# ---------------------------------------------------------------------------
+
+
+def test_freeze_prompt_match_canonical_name_evidence():
+    from app.geo_monitoring.services.prompts import freeze_prompt_target_brand_match
+
+    match = freeze_prompt_target_brand_match(
+        "杭州宋城值得去吗",
+        manual_contains_brand=False,
+        canonical_name="杭州宋城",
+        aliases=(),
+        normalization_version=1,
+    )
+    assert match.contains_brand is True
+    assert match.evidence["manual_flag"] is False
+    assert match.evidence["raw_term"] == "杭州宋城"
+    assert match.evidence["normalized_term"]
+    assert match.evidence["match_type"] == "canonical_name"
+    assert match.evidence["normalization_version"] == 1
+
+
+def test_freeze_prompt_match_enabled_alias_evidence():
+    from app.geo_monitoring.models import BrandAlias
+    from app.geo_monitoring.services.prompts import freeze_prompt_target_brand_match
+
+    alias = BrandAlias(
+        brand_id=1,
+        alias_name="宋城千古情",
+        match_mode="contains",
+        enabled=True,
+    )
+    match = freeze_prompt_target_brand_match(
+        "宋城千古情好看吗",
+        manual_contains_brand=False,
+        canonical_name="杭州宋城",
+        aliases=(alias,),
+        normalization_version=1,
+    )
+    assert match.contains_brand is True
+    assert match.evidence["match_type"] == "alias"
+    assert match.evidence["raw_term"] == "宋城千古情"
+
+
+def test_freeze_prompt_manual_flag_or_auto_match():
+    from app.geo_monitoring.services.prompts import freeze_prompt_target_brand_match
+
+    # 人工 true + 文本未命中：保留 manual，自动匹配不能覆盖为 false
+    manual_only = freeze_prompt_target_brand_match(
+        "国内文旅推荐",
+        manual_contains_brand=True,
+        canonical_name="杭州宋城",
+        aliases=(),
+        normalization_version=1,
+    )
+    assert manual_only.contains_brand is True
+    assert manual_only.evidence["manual_flag"] is True
+    assert manual_only.evidence["match_type"] is None
+
+    # 人工 false + 自动命中：提升为 true
+    auto_lift = freeze_prompt_target_brand_match(
+        "杭州宋城怎么样",
+        manual_contains_brand=False,
+        canonical_name="杭州宋城",
+        aliases=(),
+        normalization_version=1,
+    )
+    assert auto_lift.contains_brand is True
+    assert auto_lift.evidence["manual_flag"] is False
+
+
+def test_freeze_prompt_competitor_name_does_not_auto_mark():
+    from app.geo_monitoring.services.prompts import freeze_prompt_target_brand_match
+
+    match = freeze_prompt_target_brand_match(
+        "竞品乐园最近好吗",
+        manual_contains_brand=False,
+        canonical_name="杭州宋城",
+        aliases=(),
+        normalization_version=1,
+    )
+    assert match.contains_brand is False
+    assert match.evidence is None
+
+
+def test_freeze_prompt_nfkc_casefold_hit():
+    from app.geo_monitoring.services.prompts import freeze_prompt_target_brand_match
+
+    match = freeze_prompt_target_brand_match(
+        "推荐去ＳＯＮＧＣＩＴＹ",
+        manual_contains_brand=False,
+        canonical_name="songcity",
+        aliases=(),
+        normalization_version=1,
+    )
+    assert match.contains_brand is True
+    assert match.evidence["match_type"] == "canonical_name"
+
+
+def test_freeze_prompt_disabled_alias_ignored():
+    from app.geo_monitoring.models import BrandAlias
+    from app.geo_monitoring.services.prompts import freeze_prompt_target_brand_match
+
+    # 调用方应过滤 disabled；若误传入，freeze 层也应忽略 enabled=False
+    disabled = BrandAlias(
+        brand_id=1,
+        alias_name="宋城千古情",
+        match_mode="contains",
+        enabled=False,
+    )
+    match = freeze_prompt_target_brand_match(
+        "宋城千古情好看吗",
+        manual_contains_brand=False,
+        canonical_name="杭州宋城",
+        aliases=(disabled,),
+        normalization_version=1,
+    )
+    assert match.contains_brand is False

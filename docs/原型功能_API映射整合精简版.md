@@ -1,6 +1,6 @@
 # 原型功能 API 映射调用手册
 
-> 更新日期：2026-07-30
+> 更新日期：2026-08-07
 > 本文定位：说明原型 6 个页面中每个入口、按钮、筛选和弹窗应该调用哪些后端接口，以及推荐调用顺序。
 > 互补文档：接口字段、入参、出参、错误码以 `docs/API接口文档.md` 为准；采集生命周期以 `docs/采集任务生命周期说明.md` 为准；自动化联调入口见 `backend/scripts/run_api_full_test.py` 与 `backend/scripts/run_e2e_pipeline_test.py`。
 
@@ -11,15 +11,15 @@
 - 项目管理：首页直接展示所有项目；`GET /projects/overview` 已聚合品牌词/竞品/平台端图标/状态标签/更新时间，并支撑进入监测详情、编辑配置、暂停/恢复、删除前检查等动作。
 - 创建监测项目：向导草稿、平台端字典、Prompt 类型字典、AI 生成品牌词/竞品/问题、一步创建与完整配置保存均已覆盖；AI 生成监测问题返回按意图分类、核心词和问题三层组织的 `groups`，前端按该结构渲染，保存时遍历树写入 `ai_questions[]`。
 - 数据大盘：页面级总览（预览区已精简）、平台/时间/`prompt_ids` 筛选、趋势、综合排名 KPI、报告生成与项目报告中心均已覆盖；分析范围下拉用 `GET /analysis-filter-options` 整树。
-- 竞品分析：按问题单指标批量表格、行业基准、品牌维度趋势、全部提及品牌排名（`allRankings` + `prompt_ids` 必填）均已覆盖。
-- AI 对话记录：主表为回答粒度、答案详情/批量详情、同问题多平台回答、高频评价标签、CSV/XLSX 导出均已覆盖。
+- 竞品分析：按问题单指标批量表格、行业基准、品牌维度趋势、全部提及品牌排名（`allRankings` + `prompt_ids` 必填，支持 `scope=all|followed` 切换关注品牌视图）均已覆盖。
+- AI 对话记录：主表为回答粒度、答案详情/批量详情、同问题多平台回答、高频评价标签、CSV/XLSX 导出均已覆盖（`answer_id` 为 12 位 Observation ID）。
 - 信源引用分析：页面级聚合、`prompt_ids` 过滤、信源类型字典、站点矩阵、类型分布趋势、CSV 导出均已覆盖。
-- 品牌情绪分析：趋势（按天全平台）、词云分页、评价词下钻与筛选项均已覆盖（后端读接口）。
+- 品牌情绪分析：品牌导向情感六类结果分布（overview）、趋势（按天全平台）、词云分页、评价词下钻与筛选项均已覆盖（后端读接口）。
 
 需要前端注意的现实差异：
 
 - 对话记录导出支持 `format=csv|xlsx`（默认 CSV，XLSX 带表头样式/冻结首行/自动筛选）；信源导出当前仍是 CSV 文件流。
-- 业务接口在 `API_AUTH_ENABLED=true` 时必须带 `Authorization: Bearer <token>`；生产环境必须开启鉴权。Provider 回调使用独立 `X-Callback-Token`，不要复用普通 Bearer。
+- 业务接口在 `API_AUTH_ENABLED=true` 时必须带 `Authorization: Bearer <token>`；生产环境自 2026-08-03 起不再强制应用内开启鉴权（可由外部网关等层承接）。Provider 回调使用独立 `X-Callback-Token`，不要复用普通 Bearer。
 - 第三方采集：新建 Run 使用 `collection_source=molizhishu` 与 `molizhishu_*` 平台码（见 `GET /platform-endpoints`）；**不得**再传 `collection_source=aidso` 或 `aidso_thinking_enabled_by_platform`（返回 422）。历史 Aidso Run 详情仍可只读展示。
 - `POST /runs` 已前置校验平台 DB 启用状态、adapter 注册与凭证；若返回 HTTP `409` + `40908`，前端应提示运维检查 `/api/geo-monitoring/ready` 的 `platform_runtime` 或关闭不可采集平台。
 - `/competitor-analysis` 只返回当前核心词或单问题的单项横向指标，不返回 `trends`；竞品趋势图统一调用 `/projects/{project_id}/trends`，并传 `brand_id`（多竞品对比可用 `brand_ids=1&brand_ids=2`）。
@@ -28,6 +28,8 @@
 - AI 生成提供无 `project_id` 的全局路径 `/ai/*:generate`，**创建向导中途 AI 生成应优先使用该路径**，无需先 `POST /projects`；项目域路径 `/projects/{project_id}/ai/*:generate` 保留供已创建项目的编辑配置场景。
 - 新建项目默认生成周一/周四 00:00 两个启用调度；若调度触发时同项目已有运行中 Run，后端会跳过本次触发并写入调度执行日志，前端可在后续设置页展示。
 - 删除项目不再因已有运行阻断；前端展示 `delete-check` 返回的运行/报告/调度计数供确认，确认后调用 `DELETE /projects/{project_id}`，后端会软删除项目、运行和调度并取消未终态运行。
+- 旧查询任务模型已由 Observation 事实矩阵取代（2026-08）：`GET /runs/{run_id}/query-tasks`（及别名 `/tasks`）恒返回空分页，仅保留 run 存在性校验；`POST /runs/{run_id}/retry-failed` 恒返回 `retried_count=0`。任务明细请改用 `GET /runs/{run_id}/answers` 的 Observation 粒度数据。
+- 答案 ID 自 2026-08 起为 12 位 Observation ID（100000000000 起）；对话记录行内 `answer_id` 与 `answers/{id}` / `answers?answer_ids=` 入参均按该口径，传非法位数返回 `422`。
 
 ## 2. 全局页面初始化
 
@@ -401,7 +403,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 3. 展开某核心词时调用 `GET /competitor-analysis?...&result_level=prompt`，`prompt_ids` 只传该核心词下当前选中的问题 ID；前端直接用响应 `items[]` 渲染该核心词下的 Prompt 明细子行。
 4. 两次调用都透传 `metric`、`platform_codes`、`start_at`、`end_at`。
 5. 如页面展示历史趋势，使用 `competitor-analysis` 响应 `items[].brands[]` 中的 `brand_id` 继续调用 `/trends`。
-6. 如页面展示「全部提及品牌」排名，调用 `GET /projects/{project_id}/competitor-analysis/global-rank-competitiveness`，**必须**带当前选中的 `prompt_ids`（有 Run 时不传返回 422），并可带 `run_id` / `platform_codes` / `start_at` / `end_at` 与分页。
+6. 如页面展示「全部提及品牌」排名，调用 `GET /projects/{project_id}/competitor-analysis/global-rank-competitiveness`，**必须**带当前选中的 `prompt_ids`（有 Run 时不传返回 422），并可带 `run_id` / `platform_codes` / `start_at` / `end_at` / `scope` 与分页。「全部 / 关注品牌」切换：`scope=all`（默认，全部提及品牌）与 `scope=followed`（仅目标品牌与当前 active 竞品，名次保持全池名次、可能跳号）；`scope` 枚举外值返回 `422`。
 
 ### 7.2 平台、时间、范围筛选
 
@@ -411,7 +413,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 | 时间范围筛选 | 保留必传参数，追加 `start_at=...&end_at=...` |
 | 指标 Tab | `metric=mention_rate|top1_rate|top3_rate|top10_rate|comprehensive_rank`；切换指标后按当前 `result_level` 重新请求核心词表格或展开明细 |
 | 响应层级切换 | `result_level=core_keyword`（核心词父行）/ `result_level=prompt`（某核心词下选中 Prompt 明细子行）；两个层级互斥，一次请求只渲染一个层级 |
-| 全部提及品牌翻页 | `GET /competitor-analysis/global-rank-competitiveness?prompt_ids=...&page={page}&page_size={page_size}`，同时带上当前平台/时间筛选 |
+| 全部提及品牌翻页 | `GET /competitor-analysis/global-rank-competitiveness?prompt_ids=...&page={page}&page_size={page_size}`，同时带上当前平台/时间筛选；「全部/关注品牌」切换追加 `scope=all` 或 `scope=followed`（默认 `all`） |
 | 刷新 | 保留 `projectId`、问题、指标、`result_level`、平台和时间条件重新请求；如有趋势图，也重新请求 `/trends` |
 
 ### 7.3 横向表现表格
@@ -422,7 +424,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 | 展开问题子行 | `result_level=prompt` 响应 `items[]`，每行对应一个 `prompt_id`，标题用 `prompt_text` |
 | 有效回答列 | 每行的 `valid_answer_count`（核心词行与 Prompt 行各自独立分母） |
 | 目标品牌与竞品列 | 各行 `brands[]`；按 `brand_id` 映射稳定列，单元格使用 `value` |
-| 全部提及品牌排名 | `GET /competitor-analysis/global-rank-competitiveness` 的 `items[]`：`mention_rank`（稠密）、`mention_answer_count`/`mention_rate`、`is_target`/`is_followed_competitor`、`average_rank`/`rank_score`/`comprehensive_rank`；顶层含 `valid_answer_count`，`ranking_scope=all_rankings` |
+| 全部提及品牌排名 | `GET /competitor-analysis/global-rank-competitiveness` 的 `items[]`：`mention_rank`（稠密）、`mention_answer_count`/`mention_rate`、`is_target`/`is_followed_competitor`、`average_rank`/`rank_score`/`comprehensive_rank`、`brand_identity_id`（Provider-only 品牌返回，配置品牌为 `null`）；顶层含 `valid_answer_count`，`ranking_scope=all_rankings` |
 | 行业平均 | `GET /benchmarks?industry={industry}` |
 
 `brands[].brand_type=target` 用于高亮目标品牌。比率值为四位 decimal 字符串，综合排名为整数，无有效分母时为 `null`。跨响应匹配品牌列必须使用 `brand_id`，不得依赖数组下标。配置表只展示目标品牌与当前项目竞品；未配置品牌在全品牌综合排名榜或 §7.6 provider 排名榜查看。
@@ -458,7 +460,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 1. `GET /projects/{project_id}/provider-brand-rankings`
    - 支持 `run_id`、`platform_codes`、`start_at` / `end_at`、`brand_key`、`keyword`、分页。
-   - 行字段包含 `provider_brand_name`、`brand_key`、`is_configured`、`is_target`、`average_rank`、`rank_score`、`rank_observation_count`、`rank_coverage_rate`、`comprehensive_rank`、Top1/Top3/Top10 和 `observation_count`。
+   - 行字段包含 `provider_brand_name`、`brand_key`、`is_configured`、`is_target`、`brand_identity_id`（12 位 Identity ID，Provider-only 品牌返回、配置品牌为 `null`）、`average_rank`、`rank_score`、`rank_observation_count`、`rank_coverage_rate`、`comprehensive_rank`、Top1/Top3/Top10 和 `observation_count`。
 2. 点击某个 provider 品牌做原始排名诊断时调用 `GET /projects/{project_id}/provider-brand-rankings/trends?brand_key={brand_key}`。该接口仅用于追溯 provider 原始 `effective_rank` 观测；业务指标趋势继续使用 `/trends`。此处的 `run_id` 只锚定 Prompt 集版本与采集来源，查询仍返回同版本多日序列，**不会**缩减为单 Run。
 
 该能力仅用于模力指数结构化排名；普通竞品榜仍以 `GET /competitor-analysis` 为主。配置品牌的 `brand_key` 过滤会按品牌 ID 合并 canonical 名称与 observed alias；未知品牌仍按精确品牌键查询。
@@ -493,7 +495,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 ### 8.3 主表行字段
 
-主表已是回答粒度，无需再展开问题聚合指标。行内关键字段：`answer_id`、`run_id`/`run_no`、`platform_*`、`prompt_*`/`prompt_type_label`、`core_keyword*`、`collected_at`、`is_brand_mentioned`、`sentiment`。
+主表已是回答粒度，无需再展开问题聚合指标。行内关键字段：`answer_id`（12 位 Observation ID，2026-08 起）、`run_id`/`run_no`、`platform_*`、`prompt_*`/`prompt_type_label`、`core_keyword*`、`collected_at`、`is_brand_mentioned`、`sentiment`。
 
 若仍需「同一问题下各平台回答」列表，带行内 `run_id` 调 `GET /conversation-questions/{prompt_id}/answers`。
 
@@ -501,7 +503,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 点击“查看回答”：
 
-1. 取主表行 `answer_id`（可预取相邻行）调用 `GET /answers/{answer_id}`，或 `GET /answers?answer_ids=...` 批量预取。
+1. 取主表行 `answer_id`（12 位 Observation ID，可预取相邻行）调用 `GET /answers/{answer_id}`，或 `GET /answers?answer_ids=...` 批量预取。
 2. 需要同问题多平台列表时：`GET /conversation-questions/{prompt_id}/answers`（带 `run_id`）；侧栏意图绑 `prompt_type_label`。
 3. 可选：`GET /conversation-questions/{prompt_id}/evaluation-tags?run_id=...`
 
@@ -545,7 +547,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 | --- | --- |
 | 平台端筛选 | `GET /source-analysis?platform_codes=...` |
 | 意图/核心词/问题 | 本地级联后追加 `prompt_ids=...` |
-| 时间范围筛选 | `GET /source-analysis?start_at=...&end_at=...`（传入后按项目本地自然日选每日最新可用 Run，KPI/类型分布/矩阵改按 `AnswerCitation` 重聚合，`data_scope` 描述命中集合） |
+| 时间范围筛选 | `GET /source-analysis?start_at=...&end_at=...`（传入后按项目本地自然日选每日最新可用 Run，KPI/类型分布/矩阵改按 `ObservationCitation` 重聚合，`data_scope` 描述命中集合） |
 | 信源类型下拉 | `GET /source-analysis?source_type={source_type}` |
 | 搜索站点 | `GET /source-analysis?keyword={domain_or_name}` |
 | 链接数 / 引用率切换 | `GET /source-analysis?metric=links|rate` |
@@ -610,16 +612,17 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
    - 占比口径：`display_value` 恒等于 `citation_rate`；当天某类型引用数为 0 时不返回该点（稀疏），前端折线自行处理缺日。
 2. 如需分平台线条，按 `platform_code` 分别请求。
 
-> 该接口走 `AnswerCitation` 实时聚合（按 `Answer.collected_at` 日期分桶），与 §9.1 页面级聚合的 run 口径一致；字段契约见 API 文档 §17.2。
+> 该接口走 `ObservationCitation` 实时聚合（按 `Observation.collected_at` 日期分桶），与 §9.1 页面级聚合的 run 口径一致；字段契约见 API 文档 §17.2。
 
 ## 9.8 品牌情绪分析（若原型有独立页）
 
 | 原型动作 | 接口 |
 | --- | --- |
-| 正负向趋势（按天、全平台单序列） | `GET /brand-sentiment/trend?project_id=...` |
-| 词云分页 | `GET /brand-sentiment/phrases?project_id=...&page=...` |
-| 评价词下钻 | `GET /brand-sentiment/phrases/{normalized_phrase}/answers` |
-| 跳转回答详情 | `GET /answers/{answer_id}` 或批量 `GET /answers?answer_ids=...`（可用词云项 `answer_ids`） |
+| 品牌导向情感六类结果分布（正面/中性/负面/褒贬不一/未提及/不可用） | `GET /brand-sentiment/overview?project_id=...`，可带 `run_id` / `start_at` / `end_at` / `platform_codes` / `prompt_ids`；出参各类含 `numerator`/`denominator`/`rate` 及 `brand_directed_answer_count`、`sentiment_unavailable_rate` / `sentiment_positive_presence_rate` / `sentiment_negative_presence_rate` / `sentiment_coverage_rate`、`data_status` / `data_scope`。失败进入 `unavailable`，**不得**改写为 `neutral` |
+| 正负向趋势（按天、全平台单序列） | `GET /brand-sentiment/trend?project_id=...`，可带 `run_id` |
+| 词云分页 | `GET /brand-sentiment/phrases?project_id=...&page=...`，可带 `run_id`；`items[]` 含 `latest_seen_at`（短语最近出现时间） |
+| 评价词下钻 | `GET /brand-sentiment/phrases/{normalized_phrase}/answers`，可带 `run_id` |
+| 跳转回答详情 | `GET /answers/{answer_id}` 或批量 `GET /answers?answer_ids=...`（可用词云项 `answer_ids`，12 位 Observation ID） |
 | 情绪方向枚举 | `GET /brand-sentiment/filters?project_id=...` |
 
 项目/平台/Prompt 筛选复用 `analysis-filter-options` 与页面级 `prompt_ids`/`platform_codes`/`start_at`/`end_at`；趋势与词云已移除 `prompt_type` 入参。
@@ -638,10 +641,9 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
    - 默认 `collection_source=official`，`platform_codes` 为官方码或项目默认。
    - 第三方模力指数：传 `collection_source=molizhishu` 与 `molizhishu_*` 平台；勿混用官方码。
 3. 高频进度轮询优先 `GET /runs/{run_id}/progress`；需要完整运行详情时调用 `GET /runs/{run_id}`。
-4. `GET /runs/{run_id}/query-tasks` 查看任务明细。
-5. `GET /runs/{run_id}/answers` 查看答案粒度数据。
-6. 如果运行终态后需要手工重跑分析：`POST /runs/{run_id}/analyze`，接口返回 `queued=true` 后轮询 `GET /runs/{run_id}`，等待 `analysis_status=completed`。
-7. `GET /projects/{project_id}/dashboard/overview?run_id={run_id}` 刷新数据页。
+4. `GET /runs/{run_id}/answers` 查看答案粒度数据（Observation 事实粒度）；旧 `GET /runs/{run_id}/query-tasks` 自 2026-08 起为兼容存根，恒返回空分页，**不要**依赖其任务明细。
+5. 如果运行终态后需要手工重跑分析：`POST /runs/{run_id}/analyze`，接口返回 `queued=true` 后轮询 `GET /runs/{run_id}`，等待 `analysis_status=completed`。
+6. `GET /projects/{project_id}/dashboard/overview?run_id={run_id}` 刷新数据页。
 
 ### 10.2 取消与重试
 
@@ -649,8 +651,8 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 | --- | --- |
 | 取消运行 | `POST /runs/{run_id}/cancel`（模力指数 Run 可能产生 provider 侧计费，见 API 文档 §11.4） |
 | 停止模力指数采集并归档 | 仅采集阶段模力指数 Run 使用 `POST /runs/{run_id}/stop-monitoring`；成功后该 Run 及关联数据软删除，刷新项目/运行列表 |
-| 重试失败任务 | `POST /runs/{run_id}/retry-failed` |
-| 查看任务 | `GET /runs/{run_id}/query-tasks` 或 `GET /runs/{run_id}/tasks` |
+| 重试失败任务 | `POST /runs/{run_id}/retry-failed`（2026-08 起为兼容存根，恒返回 `retried_count=0`） |
+| 查看任务 | `GET /runs/{run_id}/query-tasks` 或 `GET /runs/{run_id}/tasks`（兼容存根，恒返回空分页；任务明细请用 `GET /runs/{run_id}/answers`） |
 
 ### 10.3 报告
 

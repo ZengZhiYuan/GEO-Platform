@@ -21,7 +21,8 @@ from app.geo_monitoring.services import evaluation_tags as evaluation_tags_servi
 from app.geo_monitoring.services.analysis_scope import resolve_metric_scope, scope_payload
 from app.geo_monitoring.services.analytics_cache import cache_aside_get_or_build
 from app.geo_monitoring.services.exports import csv_file_response, xlsx_file_response
-from app.geo_monitoring.services.projects import require_active_project
+from app.geo_monitoring.services.observation_readers import resolve_reader_scope
+from app.geo_monitoring.services.observation_scope import ObservationScope
 from app.geo_monitoring.services.prompt_taxonomy_filter import (
     normalize_id_list,
     taxonomy_cache_params,
@@ -36,7 +37,21 @@ def _scope_query_kwargs(
     start_at: datetime | None,
     end_at: datetime | None,
 ) -> dict:
-    """daily_latest / latest_run 按 run_ids；single_run 才应用 Answer 时间窗。"""
+    """ObservationScope / AnalysisScope → list_conversation_* kwargs."""
+    if isinstance(scope, ObservationScope):
+        period_run_ids = (
+            tuple(scope.eligible.run_ids)
+            if len(scope.eligible.run_ids) != 1
+            else None
+        )
+        return {
+            "run_id": scope.eligible.anchor_run_id,
+            "run_ids": period_run_ids,
+            "start_at": start_at,
+            "end_at": end_at,
+            "selection_fingerprint": scope.data_fingerprint,
+        }
+
     use_answer_time_filter = scope.mode == "single_run" and (
         scope.answer_start_at is not None or scope.answer_end_at is not None
     )
@@ -44,7 +59,6 @@ def _scope_query_kwargs(
     return {
         "run_id": scope.anchor_run_id,
         "run_ids": period_run_ids,
-        # 与竞品 API 一致：透传请求原始时间，避免归一化后与 Answer.collected_at 错位
         "start_at": start_at if use_answer_time_filter else None,
         "end_at": end_at if use_answer_time_filter else None,
         "selection_fingerprint": scope.selection_fingerprint,
@@ -64,7 +78,6 @@ def list_conversation_questions(
         description="指定运行 ID；不传且无时间范围时返回项目全部历史回答",
     ),
     platform_codes: list[str] | None = Query(None),
-    platformCodes: list[str] | None = Query(None),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
     keyword: str | None = Query(None, max_length=200),
@@ -75,17 +88,14 @@ def list_conversation_questions(
     page_size: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> dict:
-    resolved_platforms = (
-        platform_codes if platform_codes is not None else platformCodes
-    )
     prompt_ids = normalize_id_list(prompt_ids)
-    # 无 run_id、无时间：全历史（不走 latest_run scope）
+    # 无 run_id、无时间：全历史（compatible cohort，不强制 latest_snapshot）
     if run_id is None and start_at is None and end_at is None:
         data = conversations_service._build_conversation_questions_from_scope(
             db,
             project_id,
             None,
-            platform_codes=resolved_platforms,
+            platform_codes=platform_codes,
             keyword=keyword,
             prompt_ids=prompt_ids,
             page=page,
@@ -93,25 +103,26 @@ def list_conversation_questions(
         )
         return success(data)
 
-    project = require_active_project(db, project_id)
-    scope = resolve_metric_scope(
+    project, scope, _data_scope = resolve_reader_scope(
         db,
-        project_id,
+        project_id=project_id,
         run_id=run_id,
         start_at=start_at,
         end_at=end_at,
+        prompt_ids=prompt_ids,
+        platform_codes=platform_codes,
+        latest_snapshot=False,
     )
-    # shape 变更使旧缓存失效（回答粒度 vs 问题聚合）
     params: dict = {
         "page": page,
         "page_size": page_size,
         "shape": "answer_row_v1",
     }
-    if keyword or resolved_platforms or prompt_ids is not None:
+    if keyword or platform_codes or prompt_ids is not None:
         params = {
             **params,
             "keyword": keyword or "",
-            "platform_codes": sorted(resolved_platforms or []),
+            "platform_codes": sorted(platform_codes or []),
             **taxonomy_cache_params(prompt_ids=prompt_ids),
         }
     data = cache_aside_get_or_build(
@@ -124,7 +135,7 @@ def list_conversation_questions(
             db,
             project_id,
             scope,
-            platform_codes=resolved_platforms,
+            platform_codes=platform_codes,
             keyword=keyword,
             prompt_ids=prompt_ids,
             page=page,
@@ -132,6 +143,8 @@ def list_conversation_questions(
             request_start_at=start_at,
             request_end_at=end_at,
         ),
+        request_start_at=start_at,
+        request_end_at=end_at,
     )
     return success(data)
 
@@ -175,12 +188,15 @@ def list_conversation_question_answers(
         )
         return success(data)
 
-    scope = resolve_metric_scope(
+    _project, scope, data_scope = resolve_reader_scope(
         db,
-        project_id,
+        project_id=project_id,
         run_id=run_id,
         start_at=start_at,
         end_at=end_at,
+        prompt_ids=[prompt_id],
+        platform_codes=resolved_platforms,
+        latest_snapshot=False,
     )
     scope_kwargs = _scope_query_kwargs(scope, start_at=start_at, end_at=end_at)
     data = conversations_service.list_conversation_question_answers(
@@ -195,9 +211,9 @@ def list_conversation_question_answers(
         page=page,
         page_size=page_size,
     )
-    data["data_scope"] = scope_payload(scope)
-    if scope.anchor_run_id is not None:
-        data["run_id"] = scope.anchor_run_id
+    data["data_scope"] = data_scope
+    if scope.eligible.anchor_run_id is not None:
+        data["run_id"] = scope.eligible.anchor_run_id
     return success(data)
 
 
@@ -221,6 +237,7 @@ def list_evaluation_tags(
     ),
     db: Session = Depends(get_db),
 ) -> dict:
+    # evaluation-tags 已切换 Observation 数据源；scope 经 analysis_scope 收敛委托 ObservationScope。
     scope = resolve_metric_scope(
         db,
         project_id,
@@ -286,12 +303,15 @@ def export_conversation_questions(
             prompt_ids=prompt_ids,
         )
     else:
-        scope = resolve_metric_scope(
+        _project, scope, _data_scope = resolve_reader_scope(
             db,
-            project_id,
+            project_id=project_id,
             run_id=run_id,
             start_at=start_at,
             end_at=end_at,
+            prompt_ids=prompt_ids,
+            platform_codes=resolved_platforms,
+            latest_snapshot=False,
         )
         scope_kwargs = _scope_query_kwargs(scope, start_at=start_at, end_at=end_at)
         headers, rows = conversations_service.export_conversation_questions_rows(
@@ -305,7 +325,6 @@ def export_conversation_questions(
             keyword=keyword,
             prompt_ids=prompt_ids,
         )
-    # 文件流不加 JSON data_scope envelope；口径与列表相同 scope。
     if format == "xlsx":
         return xlsx_file_response(
             filename=f"conversation-questions-{project_id}.xlsx",

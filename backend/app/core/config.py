@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import threading
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
@@ -184,17 +186,6 @@ _PRODUCTION_MOLIZHISHU_EXPLICIT_ENV_VARS = (
     "MOLIZHISHU_PROVIDER_BATCH_ENABLED",
 )
 
-def _require_production_api_auth_env_vars() -> None:
-    _require_explicit_env_var("API_AUTH_ENABLED")
-    if (
-        "API_AUTH_TOKEN_MAP_JSON" not in os.environ
-        and "API_AUTH_BEARER_TOKENS" not in os.environ
-    ):
-        raise ValueError(
-            "API_AUTH_TOKEN_MAP_JSON or API_AUTH_BEARER_TOKENS must be "
-            "explicitly set when APP_ENV=prod"
-        )
-
 
 class Settings(BaseSettings):
     # 同时兼容从项目根目录或 backend/ 目录启动的两种情况
@@ -228,6 +219,9 @@ class Settings(BaseSettings):
     # Redis / 异步任务基础设施
     REDIS_URL: str = Field(...)
     DRAMATIQ_BROKER: str = "redis"
+
+    # 12 位事实 ID 号段命名空间（全局登记唯一，范围 10..99；禁止互迁环境复用）
+    ID_SEGMENT_NAMESPACE: int = Field(...)
 
     # 独立 analytics 页面缓存 Redis（禁止回退/复用 REDIS_URL 或 Dramatiq 连接池）
     ANALYTICS_CACHE_ENABLED: bool = False
@@ -321,13 +315,22 @@ class Settings(BaseSettings):
     AGENT_LLM_TIMEOUT_SECONDS: int = 90
     AGENT_LLM_MAX_ATTEMPTS: int = 2
 
+    # 分析阶段 LLM 失败调用日志（geo_llm_call_log）
+    LLM_FAILURE_LOG_ENABLED: bool = True
+    LLM_FAILURE_LOG_MAX_CHARS: int = 20000
+
     # 分析可靠性：running 卡死的 stale 判定与自动重试上限
     ANALYSIS_STALE_SECONDS: int = 900
     ANALYSIS_MAX_AUTO_RETRIES: int = 3
+    # 分析 Agent LLM 最大并发数：仅作用于推荐分类 / 平台洞察 / 品牌情绪的
+    # 平台级与品牌级并发；配置为 1 时严格恢复串行执行。
+    ANALYSIS_LLM_MAX_CONCURRENCY: int = 4
 
     # 排名竞争力得分衰减因子 p：指数排名价值 u(r) = p ** (r - 1)。
     # 合法范围 0.5 < p < 1；默认 0.65。配置来源优先级与其它业务键一致：
-    # Nacos > 进程环境变量 > .env > 默认值。修改后需重启 API/worker/scheduler（无热更新）。
+    # Nacos > 进程环境变量 > .env > 默认值。
+    # 热更新：API 进程中行内 settings 读取随 Nacos 热更新即时生效；
+    # CollectionRuntime / 适配器启动期捕获的旧值需重启才能切换。
     RANK_COMPETITIVENESS_DECAY_FACTOR: Decimal = Field(
         default=Decimal("0.65"),
         gt=Decimal("0.5"),
@@ -375,6 +378,21 @@ class Settings(BaseSettings):
     OSS_READ_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
     OSS_TOKEN_SAFETY_WINDOW_SECONDS: int = Field(default=60, ge=0)
     OSS_UPLOAD_PURPOSE_CODE: str = "geo-document"
+
+    # 生成域 LLM（素材解析后的 AI 归纳等；独立于监测域 AGENT_LLM_*）
+    GEO_GENERATE_LLM_BASE_URL: str = ""
+    GEO_GENERATE_LLM_API_KEY: str = ""
+    GEO_GENERATE_LLM_MODEL: str = ""
+    GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=120, gt=0)
+    GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS: int = Field(default=300, gt=0)
+    GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=300, gt=0)
+
+    # 生成域知识库向量服务（素材/竞品向量化；独立于 GEO_GENERATE_LLM_*）
+    GEO_GENERATE_KB_BASE_URL: str = ""
+    GEO_GENERATE_KB_TENANT_ID: str = ""
+    GEO_GENERATE_KB_API_KEY: str = ""
+    GEO_GENERATE_KB_TIMEOUT_SECONDS: int = Field(default=60, gt=0)
+    GEO_GENERATE_VECTORIZE_STALE_SECONDS: int = Field(default=300, gt=0)
 
     # 业务 API 鉴权（O7）
     API_AUTH_ENABLED: bool = False
@@ -457,6 +475,13 @@ class Settings(BaseSettings):
     def validate_redis_url(cls, value: str) -> str:
         return _validate_url_scheme(value, "REDIS_URL", ("redis", "rediss"))
 
+    @field_validator("ID_SEGMENT_NAMESPACE")
+    @classmethod
+    def validate_id_segment_namespace(cls, value: int) -> int:
+        if not 10 <= value <= 99:
+            raise ValueError("ID_SEGMENT_NAMESPACE must be between 10 and 99")
+        return value
+
     @field_validator(
         "DOUBAO_API_KEYS",
         "QWEN_API_KEYS",
@@ -534,8 +559,15 @@ class Settings(BaseSettings):
         "COLLECTION_MAX_CONCURRENCY",
         "AGENT_LLM_TIMEOUT_SECONDS",
         "AGENT_LLM_MAX_ATTEMPTS",
+        "LLM_FAILURE_LOG_MAX_CHARS",
+        "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
+        "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
+        "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
+        "GEO_GENERATE_KB_TIMEOUT_SECONDS",
+        "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
+        "ANALYSIS_LLM_MAX_CONCURRENCY",
         "AI_GENERATION_MAX_ATTEMPTS",
         "SCHEDULER_POLL_SECONDS",
         "REPORT_RETENTION_DAYS",
@@ -642,29 +674,23 @@ class Settings(BaseSettings):
                 "MOLIZHISHU_API_TOKEN is required when MOLIZHISHU_ENABLED=true"
             )
 
+        if (
+            self.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS
+            <= self.GEO_GENERATE_LLM_TIMEOUT_SECONDS
+        ):
+            raise ValueError(
+                "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS must be greater than "
+                "GEO_GENERATE_LLM_TIMEOUT_SECONDS"
+            )
+
         if self.ANALYTICS_CACHE_ENABLED:
             host = (self.ANALYTICS_CACHE_REDIS_HOST or "").strip()
-            username = (self.ANALYTICS_CACHE_REDIS_USERNAME or "").strip()
-            password = (
-                self.ANALYTICS_CACHE_REDIS_PASSWORD.get_secret_value()
-                if self.ANALYTICS_CACHE_REDIS_PASSWORD is not None
-                else ""
-            )
             if not host:
                 raise ValueError(
                     "ANALYTICS_CACHE_REDIS_HOST is required when "
                     "ANALYTICS_CACHE_ENABLED=true"
                 )
-            if not username:
-                raise ValueError(
-                    "ANALYTICS_CACHE_REDIS_USERNAME is required when "
-                    "ANALYTICS_CACHE_ENABLED=true"
-                )
-            if not password:
-                raise ValueError(
-                    "ANALYTICS_CACHE_REDIS_PASSWORD is required when "
-                    "ANALYTICS_CACHE_ENABLED=true"
-                )
+            # 非生产允许免密直连（username/password 缺省）；生产必填见下方 prod 块
 
         if _is_production_env(self.APP_ENV):
             if self.DRAMATIQ_BROKER.strip().lower() != "redis":
@@ -675,24 +701,42 @@ class Settings(BaseSettings):
                 raise ValueError("AGENT_LLM_API_KEY is required when APP_ENV=prod")
             if not self.AGENT_LLM_MODEL.strip():
                 raise ValueError("AGENT_LLM_MODEL is required when APP_ENV=prod")
-            if not self.API_AUTH_ENABLED:
-                raise ValueError("API_AUTH_ENABLED must be true when APP_ENV=prod")
-            if not self.parsed_api_auth_token_entries():
+            if not self.GEO_GENERATE_LLM_BASE_URL.strip():
                 raise ValueError(
-                    "API_AUTH_TOKEN_MAP_JSON or API_AUTH_BEARER_TOKENS is required "
-                    "when APP_ENV=prod"
+                    "GEO_GENERATE_LLM_BASE_URL is required when APP_ENV=prod"
                 )
-            _require_production_api_auth_env_vars()
+            if not self.GEO_GENERATE_LLM_API_KEY.strip():
+                raise ValueError(
+                    "GEO_GENERATE_LLM_API_KEY is required when APP_ENV=prod"
+                )
+            if not self.GEO_GENERATE_LLM_MODEL.strip():
+                raise ValueError(
+                    "GEO_GENERATE_LLM_MODEL is required when APP_ENV=prod"
+                )
+            if not self.GEO_GENERATE_KB_BASE_URL.strip():
+                raise ValueError(
+                    "GEO_GENERATE_KB_BASE_URL is required when APP_ENV=prod"
+                )
+            if not self.GEO_GENERATE_KB_TENANT_ID.strip():
+                raise ValueError(
+                    "GEO_GENERATE_KB_TENANT_ID is required when APP_ENV=prod"
+                )
             if self.MOLIZHISHU_ENABLED:
                 for env_name in _PRODUCTION_MOLIZHISHU_EXPLICIT_ENV_VARS:
                     _require_explicit_env_var(env_name)
             if self.ANALYTICS_CACHE_ENABLED:
                 host = (self.ANALYTICS_CACHE_REDIS_HOST or "").strip()
+                username = (self.ANALYTICS_CACHE_REDIS_USERNAME or "").strip()
                 password = (
                     self.ANALYTICS_CACHE_REDIS_PASSWORD.get_secret_value()
                     if self.ANALYTICS_CACHE_REDIS_PASSWORD is not None
                     else ""
                 )
+                if not username:
+                    raise ValueError(
+                        "ANALYTICS_CACHE_REDIS_USERNAME must be non-empty "
+                        "when APP_ENV=prod and ANALYTICS_CACHE_ENABLED=true"
+                    )
                 if not password:
                     raise ValueError(
                         "ANALYTICS_CACHE_REDIS_PASSWORD must be non-empty "
@@ -854,6 +898,28 @@ class Settings(BaseSettings):
                     ),
                 },
             },
+            "geo_generate": {
+                "oss": {
+                    "has_credentials": bool(
+                        self.OSS_CLIENT_ID.strip()
+                        and self.OSS_USERNAME.strip()
+                        and self.OSS_PASSWORD.get_secret_value().strip()
+                        and self.OSS_RSA_PUBLIC_KEY.strip()
+                    ),
+                },
+                "llm": {
+                    "base_url": self.GEO_GENERATE_LLM_BASE_URL or None,
+                    "model": self.GEO_GENERATE_LLM_MODEL or None,
+                    "timeout_seconds": self.GEO_GENERATE_LLM_TIMEOUT_SECONDS,
+                    "material_parse_stale_seconds": (
+                        self.GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS
+                    ),
+                    "ai_summary_stale_seconds": (
+                        self.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS
+                    ),
+                    "has_api_key": bool(self.GEO_GENERATE_LLM_API_KEY.strip()),
+                },
+            },
             "api_auth": {
                 "enabled": self.API_AUTH_ENABLED,
                 "token_count": len(self.parsed_api_auth_token_entries()),
@@ -882,6 +948,123 @@ class Settings(BaseSettings):
 # 可注入的 Nacos 配置提供者；默认指向真实实现，测试可替换为 stub。
 _nacos_config_provider = fetch_nacos_config
 
+logger = logging.getLogger(__name__)
+
+
+class SettingsProxy:
+    """线程安全的 Settings 快照代理：reload() 原子替换快照。
+
+    属性读取通过 __getattr__ 委托给当前快照；_snapshot 和 current
+    由实例属性/类属性直接解析，不触发 __getattr__ 递归。
+    CPython 下对 _snapshot 的赋值是原子操作，读线程要么看到旧快照
+    要么看到新快照，不会出现撕裂读取。
+    """
+
+    def __init__(self, snapshot: Settings) -> None:
+        self._snapshot = snapshot
+
+    def reload(self, snapshot: Settings) -> None:
+        """原子替换当前快照（线程安全）。"""
+        self._snapshot = snapshot
+
+    @property
+    def current(self) -> Settings:
+        """返回当前快照引用。"""
+        return self._snapshot
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._snapshot, name)
+
+
+# 热更新基础设施：重载锁、已应用 Nacos 值快照、reload 成功回调注册表
+_settings_reload_lock = threading.RLock()
+_last_applied_nacos_values: dict[str, str] = {}
+_settings_reload_hooks: list[Callable[[Settings, Settings], None]] = []
+
+
+def register_settings_reload_hook(
+    hook: Callable[[Settings, Settings], None],
+) -> None:
+    """注册 reload 成功后的回调 ``hook(old_settings, new_settings)``。
+
+    回调中抛出的异常被捕获并记录，不会中断其他 hook 或重载流程。
+    """
+    _settings_reload_hooks.append(hook)
+
+
+def _apply_nacos_values_to_environ(
+    values: dict[str, str],
+) -> dict[str, str | None]:
+    """把 Nacos 下发的值写入 ``os.environ``（跳过 NACOS_* bootstrap 键）。
+
+    返回 ``{key: 原值或 None}`` 的变更清单，供失败回滚。
+    """
+    previous: dict[str, str | None] = {}
+    for key, value in values.items():
+        if key in _NACOS_BOOTSTRAP_KEYS:
+            continue
+        previous[key] = os.environ.get(key)
+        os.environ[key] = value
+    return previous
+
+
+def _rollback_environ(previous: dict[str, str | None]) -> None:
+    """按变更清单回滚 ``os.environ`` 至写入前状态。"""
+    for key, old in previous.items():
+        if old is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = old
+
+
+def handle_nacos_config_change(nacos_values: dict[str, str]) -> bool:
+    """应用 Nacos 下发的新值并原子重载 settings 代理。
+
+    任何失败（空配置 / Settings 校验失败）都保持旧状态不变并返回 ``False``。
+    可在 Nacos SDK 回调线程中安全调用。
+    """
+    if not nacos_values:
+        logger.warning("Nacos config change rejected: empty config")
+        return False
+    with _settings_reload_lock:
+        old_settings = settings.current
+        previous_env: dict[str, str | None] = {}
+        # 1) 删除：上次 Nacos 下发、本次消失的键；仅当 env 当前值仍是上次
+        #    Nacos 值时才删除（避免覆盖人工手动覆盖），使该键回退到
+        #    进程环境变量 > .env > 默认值 的既有优先级。
+        for key, old_value in _last_applied_nacos_values.items():
+            if key in _NACOS_BOOTSTRAP_KEYS:
+                continue
+            if key not in nacos_values and os.environ.get(key) == old_value:
+                previous_env[key] = os.environ.pop(key)
+        # 2) 新增 / 修改（跳过 bootstrap 键）
+        for key, value in nacos_values.items():
+            if key in _NACOS_BOOTSTRAP_KEYS:
+                continue
+            previous_env[key] = os.environ.get(key)
+            os.environ[key] = value
+        try:
+            new_settings = Settings()
+        except Exception as exc:  # noqa: BLE001
+            _rollback_environ(previous_env)
+            logger.warning(
+                "Nacos config change rejected (invalid settings): %s",
+                type(exc).__name__,
+            )
+            return False
+        # 成功后才清缓存 —— 失败时 get_settings() 仍返回旧快照
+        get_settings.cache_clear()
+        _last_applied_nacos_values.clear()
+        _last_applied_nacos_values.update(nacos_values)
+        settings.reload(new_settings)
+        for hook in _settings_reload_hooks:
+            try:
+                hook(old_settings, new_settings)
+            except Exception:  # noqa: BLE001
+                logger.exception("settings reload hook failed")
+        logger.info("Nacos config change applied (%d keys)", len(nacos_values))
+        return True
+
 
 # 单例获取应用配置（带 LRU 缓存）
 @lru_cache
@@ -891,16 +1074,13 @@ def get_settings() -> Settings:
     # 失败时 fetch_nacos_config 抛错 → 应用拒绝启动（fail-fast）。
     nacos_values = _nacos_config_provider()
     if nacos_values:
-        for key, value in nacos_values.items():
-            # 拒绝 Nacos 下发覆盖 bootstrap 连接参数（NACOS_*），避免污染后续 /ready
-            # 探测目标与 settings.NACOS_*；bootstrap 只能由 .env / 进程环境变量提供。
-            if key in _NACOS_BOOTSTRAP_KEYS:
-                continue
-            os.environ[key] = value
+        _apply_nacos_values_to_environ(nacos_values)
+        _last_applied_nacos_values.clear()
+        _last_applied_nacos_values.update(nacos_values)
     return Settings()
 
 
-settings = get_settings()
+settings = SettingsProxy(get_settings())
 
 from app.core.timezone import configure_process_timezone  # noqa: E402
 

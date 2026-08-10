@@ -213,3 +213,60 @@ def test_appendix_groups_by_core_keyword():
     assert ck_rows[0]["prompt_id"] == 1
     assert ck_rows[0]["core_keyword"] == "核心词X"
 
+
+# ---- Task 17：报告信源 / 摘录与 Observation 页面服务同源 --------------------
+
+
+def test_report_sources_match_page_source_analysis(session_factory):
+    from app.geo_monitoring.reports.renderer import build_report_context
+    from app.geo_monitoring.services import source_analysis as source_svc
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
+    )
+
+    seeded = seed_observation_report_project(session_factory)
+    try:
+        with session_factory() as db:
+            ctx = build_report_context(db, seeded["run_id"])
+            page = source_svc.get_source_analysis(
+                db, seeded["project_id"], run_id=seeded["run_id"], page_size=100
+            )
+        report_domains = {row["domain"] for row in ctx["sources"]}
+        page_domains = {row["domain"] for row in page["sites"]["items"]}
+        assert report_domains == page_domains
+        assert "news.example.com" in report_domains
+        assert "example.com" in report_domains
+        report_counts: dict[str, int] = {}
+        for row in ctx["sources"]:
+            domain = row["domain"]
+            report_counts[domain] = report_counts.get(domain, 0) + int(
+                row["citation_count"]
+            )
+        page_counts = {
+            row["domain"]: int(row["link_count"]) for row in page["sites"]["items"]
+        }
+        assert report_counts == page_counts
+    finally:
+        shutdown_id_generator()
+
+
+def test_report_answers_come_from_observations_not_answers_table(session_factory):
+    from app.geo_monitoring.reports.renderer import build_report_context
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
+    )
+
+    seeded = seed_observation_report_project(session_factory)
+    try:
+        with session_factory() as db:
+            ctx = build_report_context(db, seeded["run_id"])
+        texts = {row.get("raw_text") for row in ctx["answers"]}
+        assert any("优于竞品" in (text or "") for text in texts)
+        assert {row["answer_id"] for row in ctx["answers"]} == set(
+            seeded["observation_ids"]
+        )
+    finally:
+        shutdown_id_generator()
+

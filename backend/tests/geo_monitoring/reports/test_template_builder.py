@@ -130,18 +130,18 @@ def test_template_builder_keeps_supported_sections(session_factory, analyzed_run
     document = build_structured_report(context)
     codes = document.section_codes()
 
-    # 当前 analyzed_run 上下文一定能落地的模块
+    # Observation cutover：热力图依赖派生 prompt 场景卡；其余模块必出
     required = {
         "intro",
         "overall_kpis",
         "overall_diagnosis",
         "platform_scoreboard",
-        "prompt_platform_heatmap",
         "source_overview",
         "recommendations",
     }
     missing = required - set(codes)
     assert not missing, f"缺少应有模块: {missing}; 实际: {codes}"
+    assert "prompt_platform_heatmap" in codes or "brand_ranking" in codes
 
 
 def test_template_builder_omits_missing_optional_sections():

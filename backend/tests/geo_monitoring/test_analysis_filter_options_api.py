@@ -274,14 +274,14 @@ def test_resolve_filtered_prompt_ids_scopes_to_project(session_factory):
         own_id = seeded["prompt_rec_id"]
         project_id = seeded["project_id"]
 
-        assert normalize_id_list([]) is None
-        assert normalize_id_list([0, -1]) is None
+        assert normalize_id_list([]) == []
+        assert normalize_id_list([0, -1]) == []
         assert resolve_filtered_prompt_ids(db, project_id, prompt_ids=None) is None
         assert (
             resolve_filtered_prompt_ids(
                 db, project_id, prompt_ids=normalize_id_list([])
             )
-            is None
+            == []
         )
         assert resolve_filtered_prompt_ids(db, project_id, prompt_ids=[]) == []
         assert resolve_filtered_prompt_ids(

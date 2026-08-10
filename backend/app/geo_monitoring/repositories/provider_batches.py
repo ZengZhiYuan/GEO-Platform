@@ -3,7 +3,7 @@
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.geo_monitoring.models import ProviderBatch, QueryTask
+from app.geo_monitoring.models import ProviderBatch
 
 
 def add_batch(db: Session, batch: ProviderBatch) -> None:
@@ -28,21 +28,6 @@ def list_by_run_id(db: Session, run_id: int) -> list[ProviderBatch]:
                 ProviderBatch.is_deleted.is_(False),
             )
             .order_by(ProviderBatch.batch_no)
-        )
-        .scalars()
-        .all()
-    )
-
-
-def list_tasks_for_batch(db: Session, batch_id: int) -> list[QueryTask]:
-    return list(
-        db.execute(
-            select(QueryTask)
-            .where(
-                QueryTask.provider_batch_id == batch_id,
-                QueryTask.is_deleted.is_(False),
-            )
-            .order_by(QueryTask.id)
         )
         .scalars()
         .all()

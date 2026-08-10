@@ -13,7 +13,7 @@ from app.geo_monitoring.analysis.scopes import (
 
 def test_module_exposes_version_and_scope_constants():
     # 版本号与品牌指标样本池标识由下游任务稳定引用
-    assert CALCULATION_VERSION == 2
+    assert CALCULATION_VERSION == 3
     assert BRAND_METRIC_SCOPE == "organic_brand"
 
 

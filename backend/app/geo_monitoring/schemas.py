@@ -3,18 +3,17 @@
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, Generic, Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 from app.geo_monitoring.agents.schemas import VALID_AI_QUESTION_PROMPT_TYPES
-from app.geo_monitoring.analysis.public_metrics import (
-    CompetitorMetricCode,
-    PublicMetricCode,
-)
 
 T = TypeVar("T")
+
+# 品牌级情感汇总标签（ObservationBrand.sentiment_label；不可用时为 NULL）
+SentimentLabel = Literal["positive", "neutral", "negative", "mixed"]
 
 
 # 去除首尾空白并校验非空字符串。
@@ -81,11 +80,6 @@ class QueryTaskStatus(StrEnum):
     FAILED = "failed"
     CANCELLED = "cancelled"
 
-
-class CollectionSource(StrEnum):
-    OFFICIAL = "official"
-    AIDSO = "aidso"
-    MOLIZHISHU = "molizhishu"
 
 
 class PlatformEndpointType(StrEnum):
@@ -632,12 +626,6 @@ class AiBrandWordsGenerateIn(BaseModel):
         return _strip_optional(value)
 
 
-class AiBrandWordsGenerateOut(BaseModel):
-    brand_words: list[str]
-    generation_method: str = Field(
-        description="llm 表示 Agent LLM 生成；rule_fallback 表示规则兜底"
-    )
-
 
 class AiCompetitorsGenerateIn(BaseModel):
     brand_name: str = Field(min_length=1, max_length=255)
@@ -661,18 +649,6 @@ class AiCompetitorsGenerateIn(BaseModel):
     def strip_optional_fields(cls, value: str | None) -> str | None:
         return _strip_optional(value)
 
-
-class AiCompetitorCandidateOut(BaseModel):
-    brand_name: str
-    competitor_words: list[str]
-    official_domain: str | None = None
-
-
-class AiCompetitorsGenerateOut(BaseModel):
-    competitors: list[AiCompetitorCandidateOut]
-    generation_method: str = Field(
-        description="固定为 llm，竞品生成不再提供规则兜底"
-    )
 
 
 class AiQuestionsGenerateIn(BaseModel):
@@ -788,12 +764,6 @@ class AiQuestionGroupOut(BaseModel):
     prompt_type_label: str
     core_keywords: list[AiCoreKeywordGroupOut] = Field(default_factory=list)
 
-
-class AiQuestionsGenerateOut(BaseModel):
-    groups: list[AiQuestionGroupOut] = Field(default_factory=list)
-    generation_method: str = Field(
-        description="llm 表示 Agent LLM 生成；rule_fallback 表示规则兜底"
-    )
 
 
 class RunCreate(BaseModel):
@@ -974,43 +944,6 @@ class RunProgressOut(BaseModel):
     progress_rate: Decimal = Decimal("0")
 
 
-class QueryTaskOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: int
-    run_id: int
-    prompt_id: int
-    platform_code: str
-    idempotency_key: str
-    status: str
-    key_slot: int | None
-    retry_count: int
-    attempt_count: int = 0
-    max_attempts: int = 3
-    request_json: dict | None
-    response_http_status: int | None
-    error_code: str | None
-    error_message: str | None
-    last_error_code: str | None = None
-    last_error_message: str | None = None
-    provider_request_id: str | None = None
-    provider_name: str | None = None
-    provider_task_id: str | None = None
-    provider_subtask_id: str | None = None
-    provider_platform_code: str | None = None
-    provider_mode: str | None = None
-    provider_status: str | None = None
-    provider_error_message: str | None = None
-    provider_batch_id: int | None = None
-    latency_ms: int | None
-    queued_at: datetime | None = None
-    started_at: datetime | None
-    completed_at: datetime | None = None
-    finished_at: datetime | None
-    created_at: datetime
-    updated_at: datetime
-
-
 class CitationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -1045,19 +978,28 @@ class BrandResultRead(BaseModel):
 
     id: int
     answer_id: int
-    brand_id: int
+    brand_id: int | None = None
+    # Provider-only 品牌才返回；配置品牌保持 null，避免与 brand_id 双写。
+    brand_identity_id: int | None = None
     is_mentioned: bool
     mention_count: int
     first_position: int | None
     sentiment: str | None
     context_json: dict[str, Any]
+    # Run 冻结的品牌展示名（RunBrandScope.display_name_snapshot）。
+    brand_name: str | None = None
+    # 该品牌在该回答中的名次（canonical ObservationBrand.rank_no）。
+    rank: int | None = None
 
 
 class AnswerRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    task_id: int
+    # 兼容字段：Cutover 后等于 Observation 12 位 ID（与 id 同值）。
+    answer_id: int | None = None
+    # Observation 读路径无旧查询任务；历史数据兼容字段，恒为 None。
+    task_id: int | None = None
     platform_code: str
     prompt_id: int
     raw_text: str
@@ -1074,6 +1016,12 @@ class AnswerRead(BaseModel):
     created_at: datetime
     updated_at: datetime
 
+    @model_validator(mode="after")
+    def fill_answer_id(self) -> "AnswerRead":
+        if self.answer_id is None:
+            self.answer_id = self.id
+        return self
+
 
 class AnswerDetailRead(AnswerRead):
     prompt_text: str
@@ -1085,26 +1033,6 @@ class AnswerDetailRead(AnswerRead):
     search_keywords: list[str] = Field(default_factory=list)
     raw_response_safe: dict[str, Any] | None = None
     brand_results: list[BrandResultRead] = Field(default_factory=list)
-
-
-class AnswerCreate(BaseModel):
-    task_id: int = Field(ge=1)
-    platform_code: str = Field(min_length=1, max_length=32)
-    prompt_id: int = Field(ge=1)
-    raw_text: str
-    normalized_text: str | None = None
-    model_name: str | None = Field(default=None, max_length=255)
-    prompt_tokens: int = Field(default=0, ge=0)
-    completion_tokens: int = Field(default=0, ge=0)
-    total_tokens: int = Field(default=0, ge=0)
-    latency_ms: int | None = Field(default=None, ge=0)
-    raw_response_json: dict[str, Any] | None = None
-
-    @field_validator("raw_text")
-    @classmethod
-    # 校验并规范化回答原始文本非空。
-    def strip_raw_text(cls, value: str) -> str:
-        return _strip_required(value)
 
 
 class MisfirePolicy(StrEnum):
@@ -1176,12 +1104,6 @@ class ScheduleExecutionLogOut(BaseModel):
     created_at: datetime
     updated_at: datetime
 
-
-class PaginatedResponse(BaseModel, Generic[T]):
-    items: list[T]
-    total: int
-    page: int
-    page_size: int
 
 
 class CoreKeywordCreate(BaseModel):
@@ -1397,54 +1319,6 @@ class ProjectSetupOut(BaseModel):
     run: MonitorRunOut | None = None
 
 
-class ConversationSentimentSummary(BaseModel):
-    positive: int = 0
-    neutral: int = 0
-    negative: int = 0
-
-
-class ConversationPlatformMetricsRead(BaseModel):
-    platform_code: str
-    valid_answer_count: int
-    visibility_rate: str | None = None
-    mention_count: int
-    brand_mention_total_count: int | None = None
-    average_rank: str | None = None
-    top1_rate: str | None = None
-    top3_rate: str | None = None
-    top10_rate: str | None = None
-    share_of_voice: str | None = None
-    positive_rate: str | None = None
-    neutral_rate: str | None = None
-    negative_rate: str | None = None
-    sentiment: ConversationSentimentSummary
-
-
-class ConversationQuestionRead(BaseModel):
-    """问题聚合行（Dashboard recent_questions 等内部复用）。"""
-
-    prompt_id: int
-    prompt_text: str
-    prompt_type: str
-    run_id: int
-    # Task 7：来自 Run 的 QueryTask.request_json.contains_brand 严格快照
-    contains_brand: bool
-    conversation_at: str | None = None
-    valid_answer_count: int
-    visibility_rate: str | None = None
-    mention_count: int
-    brand_mention_total_count: int | None = None
-    average_rank: str | None = None
-    top1_rate: str | None = None
-    top3_rate: str | None = None
-    top10_rate: str | None = None
-    share_of_voice: str | None = None
-    positive_rate: str | None = None
-    neutral_rate: str | None = None
-    negative_rate: str | None = None
-    sentiment: ConversationSentimentSummary
-    platform_metrics: list[ConversationPlatformMetricsRead] = Field(default_factory=list)
-
 
 class ConversationRecordRead(BaseModel):
     """AI 对话记录主表行：一行 = 一条平台回答（对齐原型列）。"""
@@ -1496,7 +1370,7 @@ class AnalysisFilterOptionsOut(BaseModel):
 
 
 class AnalysisDataScopeRead(BaseModel):
-    mode: Literal["single_run", "latest_run", "daily_latest"]
+    mode: Literal["single_run", "latest_run", "daily_latest", "compatible_cohort"]
     anchor_run_id: int | None = None
     run_ids: list[int] = Field(default_factory=list)
     run_count: int = 0
@@ -1504,7 +1378,14 @@ class AnalysisDataScopeRead(BaseModel):
     end_at: datetime | None = None
     timezone: str
     prompt_set_version: str | None = None
+    brand_scope_version: str | None = None
     collection_source: str | None = None
+    normalization_version: int | None = None
+    metric_version: int | None = None
+    fact_schema_version: int | None = None
+    excluded_in_progress_run_count: int = 0
+    excluded_incompatible_run_count: int = 0
+    excluded_integrity_failed_run_count: int = 0
 
 
 class ConversationQuestionsOut(BaseModel):
@@ -1517,7 +1398,9 @@ class ConversationQuestionsOut(BaseModel):
 
 
 class ConversationAnswerBrandResultRead(BaseModel):
-    brand_id: int
+    brand_id: int | None = None
+    # Provider-only 品牌才返回；配置品牌保持 null。
+    brand_identity_id: int | None = None
     brand_name: str
     is_mentioned: bool
     mention_count: int
@@ -1565,86 +1448,7 @@ class ConversationAnswersOut(BaseModel):
     data_scope: AnalysisDataScopeRead | None = None
 
 
-class SourceAnalysisKpiRead(BaseModel):
-    citation_count: int
-    site_count: int
-    article_count: int
-    citation_rate: str | None = None
 
-
-class SourceAnalysisTypeDistributionRead(BaseModel):
-    source_type: str
-    source_type_label: str
-    link_count: int
-    citation_rate: str | None = None
-    display_value: str
-
-
-class SourceAnalysisPlatformColumnRead(BaseModel):
-    platform_code: str
-    has_citation_data: bool
-
-
-class SourceAnalysisPlatformValueRead(BaseModel):
-    platform_code: str
-    link_count: int
-    citation_rate: str | None = None
-    has_citation_data: bool
-    display_value: str
-
-
-class SourceAnalysisSiteRead(BaseModel):
-    domain: str
-    source_name: str | None = None
-    source_type: str
-    source_type_label: str
-    link_count: int
-    citation_rate: str | None = None
-    display_value: str
-    platform_values: list[SourceAnalysisPlatformValueRead] = Field(default_factory=list)
-
-
-class SourceAnalysisOut(BaseModel):
-    run_id: int | None = None
-    metric: str
-    has_citation_data: bool
-    kpi: SourceAnalysisKpiRead
-    type_distribution: list[SourceAnalysisTypeDistributionRead] = Field(default_factory=list)
-    platform_columns: list[SourceAnalysisPlatformColumnRead] = Field(default_factory=list)
-    sites: PaginatedResponse[SourceAnalysisSiteRead]
-    data_scope: AnalysisDataScopeRead | None = None
-
-
-class SourceUrlPlatformColumnRead(BaseModel):
-    platform_code: str
-
-
-class SourceUrlPlatformValueRead(BaseModel):
-    platform_code: str
-    citation_count: int
-
-
-class SourceUrlItemRead(BaseModel):
-    url: str
-    title: str | None = None
-    citation_count: int
-    platform_values: list[SourceUrlPlatformValueRead] = Field(default_factory=list)
-
-
-class SourceUrlPageRead(BaseModel):
-    items: list[SourceUrlItemRead] = Field(default_factory=list)
-    total: int
-    page: int
-    page_size: int
-
-
-class SourceUrlAnalysisRead(BaseModel):
-    run_id: int | None = None
-    domain: str
-    has_citation_data: bool
-    platform_columns: list[SourceUrlPlatformColumnRead] = Field(default_factory=list)
-    urls: SourceUrlPageRead
-    data_scope: AnalysisDataScopeRead | None = None
 
 
 class CompetitorAnalysisTargetBrandRead(BaseModel):
@@ -1690,6 +1494,7 @@ class CompetitorAnalysisBoardsRead(BaseModel):
 class GlobalBrandRankingItemRead(BaseModel):
     mention_rank: int
     brand_id: int | None = None
+    brand_identity_id: int | None = None
     brand_name: str
     is_target: bool
     is_followed_competitor: bool

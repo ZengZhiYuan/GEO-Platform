@@ -391,19 +391,35 @@ def test_provider_brand_rankings_isolated_by_tenant(
     """新排名接口必须按 project_id 做租户归属校验，禁止跨租户读取。"""
     from datetime import datetime, timezone
 
+    from app.core.id_generator_runtime import next_segment_id
     from app.geo_monitoring.models import (
         AIPlatform,
-        Answer,
-        AnswerProviderBrandRanking,
         Brand,
         MonitorProject,
         MonitorRun,
         Prompt,
         PromptSet,
-        QueryTask,
+    )
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+        ObservationAnalysisState,
+        ObservationBrand,
+    )
+    from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
+    from tests.geo_monitoring.observation_factories import (
+        ensure_fact_tables,
+        init_segment_ids,
     )
 
     with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+    with session_factory() as db:
+        ensure_fact_tables(db)
         project = MonitorProject(
             project_name="租户A排名项目", status="active", tenant_id=100
         )
@@ -440,16 +456,25 @@ def test_provider_brand_rankings_isolated_by_tenant(
                     enabled=True,
                 )
             )
+        now = datetime.now(timezone.utc)
+        # Cutover 后排名榜读 eligible Observation 事实；seed 需满足就绪条件
         run = MonitorRun(
             run_no="RUN-TENANT-A",
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
+            brand_scope_version="bs-v1",
             collection_source="molizhishu",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
             platform_codes=["molizhishu_doubao_web"],
             status="completed",
             collection_status="completed",
             analysis_status="completed",
+            completed_at=now,
+            finished_at=now,
             total_tasks=1,
             expected_query_count=1,
             succeeded_tasks=1,
@@ -458,43 +483,48 @@ def test_provider_brand_rankings_isolated_by_tenant(
         )
         db.add(run)
         db.flush()
-        now = datetime.now(timezone.utc)
-        task = QueryTask(
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        target_scope = next(s for s in scopes if s.brand_role == "target")
+        obs = Observation(
+            id=next_segment_id(),
+            project_id=project.id,
             run_id=run.id,
             prompt_id=prompt.id,
             platform_code="molizhishu_doubao_web",
-            idempotency_key="RUN-TENANT-A",
             status="success",
-            tenant_id=100,
-            request_json={"contains_brand": False},  # Task 5：严格快照
-        )
-        db.add(task)
-        db.flush()
-        answer = Answer(
-            task_id=task.id,
-            platform_code="molizhishu_doubao_web",
-            prompt_id=prompt.id,
-            raw_text="回答",
-            normalized_text="回答",
+            is_valid=True,
+            contains_brand=False,  # Task 5：自然结果快照
+            raw_text="目标品牌",
+            normalized_text="目标品牌",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
             collected_at=now,
-            tenant_id=100,
         )
-        db.add(answer)
+        db.add(obs)
         db.flush()
         db.add(
-            AnswerProviderBrandRanking(
-                answer_id=answer.id,
-                provider_name="molizhishu",
-                brand_id=target.id,
-                provider_brand_name="目标品牌",
-                normalized_brand_name="目标品牌",
-                is_target=True,
-                in_all_rankings=True,
-                in_competitor_rankings=False,
-                all_rank=1,
-                effective_rank=1,
-                effective_rank_source="all_rankings",
-                tenant_id=100,
+            ObservationAnalysisState(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                observation_brand_id=None,
+                analyzer_code="brand",
+                status="success",
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
+            )
+        )
+        db.add(
+            ObservationBrand(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                run_brand_scope_id=target_scope.id,
+                is_mentioned=True,
+                mention_count=1,
+                first_position=0,
+                rank_no=1,
+                rank_source="provider",
+                rank_source_detail="all_rankings",
+                in_provider_global_ranking=True,
+                source_rank_json={"all_rank": 1},
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
             )
         )
         db.commit()
@@ -617,18 +647,20 @@ def test_provider_callback_does_not_require_bearer_auth(
     assert response.json()["code"] != 401
 
 
-def test_prod_requires_api_auth_enabled(monkeypatch):
-    monkeypatch.setenv("APP_ENV", "prod")
-    monkeypatch.setenv("DRAMATIQ_BROKER", "redis")
-    monkeypatch.setenv("AGENT_LLM_BASE_URL", "https://llm.example.test/v1")
-    monkeypatch.setenv("AGENT_LLM_API_KEY", "prod-key")
-    monkeypatch.setenv("AGENT_LLM_MODEL", "prod-model")
-    monkeypatch.setenv("API_AUTH_ENABLED", "false")
-    monkeypatch.setenv("API_AUTH_TOKEN_MAP_JSON", "[]")
-    from app.core.config import Settings
+def test_prod_allows_api_auth_disabled(monkeypatch, tmp_path):
+    from tests.test_config import (
+        _apply_prod_baseline_env,
+        _prod_required_overrides,
+        make_settings,
+    )
 
-    with pytest.raises(ValueError, match="API_AUTH_ENABLED"):
-        Settings(
-            DATABASE_URL="postgresql+psycopg2://u:p@localhost:5432/geo",
-            REDIS_URL="redis://localhost:6379/0",
-        )
+    _apply_prod_baseline_env(monkeypatch)
+    overrides = _prod_required_overrides()
+    overrides["API_AUTH_ENABLED"] = False
+    overrides["API_AUTH_BEARER_TOKENS"] = ""
+    overrides["API_AUTH_TOKEN_MAP_JSON"] = "[]"
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+
+    assert settings.APP_ENV == "prod"
+    assert settings.API_AUTH_ENABLED is False
+    assert settings.parsed_api_auth_token_entries() == []

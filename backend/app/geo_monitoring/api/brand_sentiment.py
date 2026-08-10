@@ -21,6 +21,28 @@ def get_brand_sentiment_filters(
     return success(data)
 
 
+@router.get("/overview", summary="品牌导向情感六类结果分布")
+def get_brand_sentiment_overview(
+    project_id: int = Query(..., ge=1),
+    run_id: int | None = Query(None, ge=1),
+    start_at: datetime | None = Query(None),
+    end_at: datetime | None = Query(None),
+    platform_codes: list[str] | None = Query(None),
+    prompt_ids: list[int] | None = Query(None),
+    db: Session = Depends(get_db),
+) -> dict:
+    data = brand_sentiment_service.get_brand_sentiment_overview(
+        db,
+        project_id=project_id,
+        run_id=run_id,
+        start_at=start_at,
+        end_at=end_at,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
+    )
+    return success(data)
+
+
 @router.get("/trend", summary="品牌正负向情绪占比趋势")
 def get_brand_sentiment_trend(
     project_id: int = Query(..., ge=1),
@@ -28,6 +50,7 @@ def get_brand_sentiment_trend(
     end_at: datetime | None = Query(None),
     platform_codes: list[str] | None = Query(None),
     prompt_ids: list[int] | None = Query(None),
+    run_id: int | None = Query(None, ge=1),
     db: Session = Depends(get_db),
 ) -> dict:
     data = brand_sentiment_service.get_brand_sentiment_trend(
@@ -37,6 +60,7 @@ def get_brand_sentiment_trend(
         end_at=end_at,
         platform_codes=platform_codes,
         prompt_ids=prompt_ids,
+        run_id=run_id,
     )
     return success(data)
 
@@ -52,6 +76,7 @@ def list_brand_sentiment_phrases(
     keyword: str | None = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    run_id: int | None = Query(None, ge=1),
     db: Session = Depends(get_db),
 ) -> dict:
     data = brand_sentiment_service.list_brand_sentiment_phrases(
@@ -65,6 +90,7 @@ def list_brand_sentiment_phrases(
         keyword=keyword,
         page=page,
         page_size=page_size,
+        run_id=run_id,
     )
     return success(
         {
@@ -93,6 +119,7 @@ def list_brand_sentiment_phrase_answers(
     keyword: str | None = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    run_id: int | None = Query(None, ge=1),
     db: Session = Depends(get_db),
 ) -> dict:
     data = brand_sentiment_service.list_brand_sentiment_phrase_answers(
@@ -108,6 +135,7 @@ def list_brand_sentiment_phrase_answers(
         keyword=keyword,
         page=page,
         page_size=page_size,
+        run_id=run_id,
     )
     return success(
         {

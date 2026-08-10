@@ -16,24 +16,30 @@ from app.geo_monitoring.agents.llm import (
     AgentLLMResult,
 )
 from app.geo_monitoring.agents.schemas import (
+    BrandSentimentPhrasesLLMOutput,
     InsightSummaryOutput,
     RecommendationIntent,
     RecommendationIntentOutput,
     RiskAssessmentOutput,
 )
+from app.core.id_generator_runtime import next_segment_ids, shutdown_id_generator
 from app.geo_monitoring.models import (
     AIPlatform,
-    Answer,
-    AnswerCitation,
     Brand,
     DomainSourceType,
     MonitorProject,
     MonitorRun,
     Prompt,
     PromptSet,
-    QueryTask,
 )
-from app.geo_monitoring.services.analysis import AgentExecution, SourceStat, run_analysis
+from app.geo_monitoring.observation_models import (
+    CURRENT_FACT_SCHEMA_VERSION,
+    CURRENT_METRIC_VERSION,
+    CURRENT_NORMALIZATION_VERSION,
+    Observation,
+    ObservationCitation,
+)
+from app.geo_monitoring.services.analysis import AgentExecution, run_analysis
 from app.geo_monitoring.agents.schemas import (
     DomainSourceTypeLLMItem,
     DomainSourceTypeLLMOutput,
@@ -53,6 +59,16 @@ class _CitationSpec:
     source_type: str | None = None
     is_citation: bool = True
     deleted: bool = False
+
+
+@pytest.fixture(autouse=True)
+def _init_segment_ids(session_factory):
+    """Task 5：Observation 事实 id 依赖分段 id 生成器（测试命名空间）。"""
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    yield
+    shutdown_id_generator()
 
 
 class FakeDomainClassifierLLM:
@@ -102,6 +118,8 @@ class FakeDomainClassifierLLM:
                 key_gaps=[],
                 suggestions=[],
             )
+        elif request.template_key == "extract_brand_sentiment_phrases":
+            parsed = BrandSentimentPhrasesLLMOutput(items=[])
         else:
             parsed = DomainSourceTypeLLMOutput(
                 items=[
@@ -130,9 +148,8 @@ def _seed_classifier_run(
     project_domain: str | None = "brand.example.com",
     brand_domain: str | None = None,
     citations: list[_CitationSpec] | None = None,
-    soft_deleted_task: bool = False,
-    soft_deleted_answer: bool = False,
 ) -> dict[str, Any]:
+    """Task 5：直接种子 Observation 事实矩阵（采集期冻结，无 is_deleted 语义）。"""
     project = MonitorProject(
         project_name=f"域名分类测试-{run_no}",
         status="active",
@@ -189,39 +206,39 @@ def _seed_classifier_run(
         expected_query_count=1,
         succeeded_tasks=1,
         valid_answer_count=1,
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="passed",
     )
     db.add(run)
     db.flush()
     now = datetime.now(timezone.utc)
-    task = QueryTask(
+    observation = Observation(
+        id=next_segment_ids(1)[0],
+        project_id=project.id,
         run_id=run.id,
         prompt_id=prompt.id,
         platform_code="qwen",
-        idempotency_key=f"domain-{run.id}",
         status="success",
-        completed_at=now,
-        finished_at=now,
-        is_deleted=soft_deleted_task,
-        request_json={"contains_brand": False},  # Task 5：严格快照
-    )
-    db.add(task)
-    db.flush()
-    answer = Answer(
-        task_id=task.id,
-        platform_code="qwen",
-        prompt_id=prompt.id,
+        is_valid=True,
+        contains_brand=False,
         raw_text="推荐目标品牌。",
         normalized_text="推荐目标品牌。",
         model_name="qwen-test",
         collected_at=now,
-        is_deleted=soft_deleted_answer,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
     )
-    db.add(answer)
+    db.add(observation)
     db.flush()
     for index, spec in enumerate(citations or [], start=1):
+        if spec.deleted:
+            # ObservationCitation 无 is_deleted：已删除引用在事实模型中被采集期冻结为不存在
+            continue
         db.add(
-            AnswerCitation(
-                answer_id=answer.id,
+            ObservationCitation(
+                id=next_segment_ids(1)[0],
+                observation_id=observation.id,
                 citation_no=index,
                 title=spec.title,
                 url=spec.url,
@@ -229,20 +246,22 @@ def _seed_classifier_run(
                 source_type=spec.source_type,
                 site_name=spec.site_name,
                 is_citation=spec.is_citation,
-                is_deleted=spec.deleted,
             )
         )
     db.commit()
-    return {"project_id": project.id, "run_id": run.id, "answer_id": answer.id}
+    return {
+        "project_id": project.id,
+        "run_id": run.id,
+        "observation_id": observation.id,
+    }
 
 
 def _source_types_by_domain(db, run_id: int) -> dict[str | None, str | None]:
     rows = (
-        db.query(AnswerCitation)
-        .join(Answer, Answer.id == AnswerCitation.answer_id)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .filter(QueryTask.run_id == run_id)
-        .order_by(AnswerCitation.citation_no)
+        db.query(ObservationCitation)
+        .join(Observation, Observation.id == ObservationCitation.observation_id)
+        .filter(Observation.run_id == run_id)
+        .order_by(ObservationCitation.citation_no)
         .all()
     )
     return {row.domain: row.source_type for row in rows}
@@ -300,10 +319,9 @@ def test_backfills_source_type_for_is_citation_false_references(session_factory)
     assert summary.llm_call_count == 0
     with session_factory() as db:
         rows = (
-            db.query(AnswerCitation)
-            .join(Answer, Answer.id == AnswerCitation.answer_id)
-            .join(QueryTask, QueryTask.id == Answer.task_id)
-            .filter(QueryTask.run_id == seeded["run_id"])
+            db.query(ObservationCitation)
+            .join(Observation, Observation.id == ObservationCitation.observation_id)
+            .filter(Observation.run_id == seeded["run_id"])
             .all()
         )
         assert len(rows) == 1
@@ -1045,7 +1063,8 @@ def test_classifier_version_change_expires_cache(session_factory, monkeypatch):
         assert row.classifier_version == CLASSIFIER_VERSION
 
 
-def test_only_current_run_is_updated_and_soft_deleted_rows_are_ignored(session_factory):
+def test_only_current_run_is_updated_and_deleted_citations_excluded(session_factory):
+    """回写只作用于当前 Run；已删除引用在事实模型中冻结为不存在（无 is_deleted）。"""
     with session_factory() as db:
         old_seed = _seed_classifier_run(
             db,
@@ -1071,7 +1090,7 @@ def test_only_current_run_is_updated_and_soft_deleted_rows_are_ignored(session_f
     with session_factory() as db:
         assert _source_types_by_domain(db, new_seed["run_id"])["same.example.com"] == "news_media"
         assert _source_types_by_domain(db, old_seed["run_id"])["same.example.com"] is None
-        assert _source_types_by_domain(db, new_seed["run_id"])["deleted.example.com"] is None
+        assert _source_types_by_domain(db, new_seed["run_id"]).get("deleted.example.com") is None
 
 
 def test_repeated_execution_is_idempotent_and_no_citation_run_skips_llm(session_factory):
@@ -1100,9 +1119,7 @@ def test_repeated_execution_is_idempotent_and_no_citation_run_skips_llm(session_
         assert len(db.execute(select(DomainSourceType)).scalars().all()) == 1
 
 
-def test_run_analysis_classifies_before_source_stats_and_records_degradation(
-    session_factory,
-):
+def test_run_analysis_classifies_and_records_degradation(session_factory):
     llm = FakeDomainClassifierLLM(failure=True)
     with session_factory() as db:
         seeded = _seed_classifier_run(
@@ -1117,8 +1134,7 @@ def test_run_analysis_classifies_before_source_stats_and_records_degradation(
 
     assert result["analysis_status"] == "partial_success"
     with session_factory() as db:
-        citation = db.execute(select(AnswerCitation)).scalar_one()
-        stat = db.execute(select(SourceStat)).scalar_one()
+        citation = db.execute(select(ObservationCitation)).scalar_one()
         execution = db.execute(
             select(AgentExecution).where(
                 AgentExecution.run_id == seeded["run_id"],
@@ -1126,11 +1142,11 @@ def test_run_analysis_classifies_before_source_stats_and_records_degradation(
             )
         ).scalar_one()
         assert citation.source_type == "other"
-        assert stat.source_type == "other"
         assert execution.status == "failed"
         assert execution.output_json["degraded_count"] == 1
 
 
+@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
 def test_run_analysis_uses_classified_types_in_source_analysis_api(
     client, session_factory, monkeypatch
 ):
@@ -1193,7 +1209,7 @@ def test_source_only_classifier_degradation_keeps_partial_success(session_factor
 
     assert result["analysis_status"] == "partial_success"
     with session_factory() as db:
-        citation = db.execute(select(AnswerCitation)).scalar_one()
+        citation = db.execute(select(ObservationCitation)).scalar_one()
         assert citation.source_type == "other"
         execution = db.execute(
             select(AgentExecution).where(
