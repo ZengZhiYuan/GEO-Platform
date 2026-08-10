@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
+from pydantic import BaseModel, ConfigDict
 
 from app.geo_generate.services import llm as llm_module
 from app.geo_generate.services.llm import (
@@ -24,6 +25,12 @@ from tests.test_config import make_settings
 BASE_URL = "https://geo-generate-llm.test/v1"
 API_KEY = "geo-generate-test-key"
 MODEL = "geo-generate-model"
+
+
+class _ProbeOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["ok"]
+    value: int
 
 
 class FakeCompletions:
@@ -91,6 +98,227 @@ def test_generate_text_sends_system_user_and_model(monkeypatch: pytest.MonkeyPat
         {"role": "system", "content": "system-rules"},
         {"role": "user", "content": "user-payload"},
     ]
+    assert "temperature" not in call
+    assert "max_tokens" not in call
+
+
+def test_generate_text_supports_reason_generation_options(monkeypatch):
+    created = []
+
+    def _factory(**kwargs):
+        client = FakeOpenAI(**kwargs)
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(llm_module, "OpenAI", _factory)
+    llm = GenerateLlm(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=30.0,
+    )
+
+    llm.generate_text(
+        system_prompt="s",
+        user_prompt="u",
+        temperature=0,
+        max_tokens=1200,
+    )
+
+    assert llm.model == MODEL
+    assert created[0].calls[0]["temperature"] == 0
+    assert created[0].calls[0]["max_tokens"] == 1200
+
+
+def test_generate_parsed_uses_json_object_and_returns_pydantic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[FakeOpenAI] = []
+
+    def _factory(**kwargs: Any) -> FakeOpenAI:
+        client = FakeOpenAI(**kwargs)
+        client.response_text = _ProbeOutput(status="ok", value=7).model_dump_json()
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(llm_module, "OpenAI", _factory)
+    llm = GenerateLlm(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=30.0,
+    )
+
+    result = llm.generate_parsed(
+        system_prompt="system-rules",
+        user_prompt="user-payload",
+        response_format=_ProbeOutput,
+        temperature=0,
+        max_tokens=300,
+    )
+
+    assert isinstance(result, _ProbeOutput)
+    assert result.status == "ok"
+    assert result.value == 7
+    call = created[0].calls[0]
+    assert call["model"] == MODEL
+    assert call["response_format"] == {"type": "json_object"}
+    system_content = call["messages"][0]["content"]
+    assert system_content.startswith("system-rules")
+    assert "json" in system_content.lower()
+    assert '"status"' in system_content
+    assert '"value"' in system_content
+    assert call["messages"][1] == {"role": "user", "content": "user-payload"}
+    assert call["temperature"] == 0
+    assert call["max_tokens"] == 300
+
+
+def test_generate_parsed_invalid_json_raises_non_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _factory(**kwargs: Any) -> FakeOpenAI:
+        client = FakeOpenAI(**kwargs)
+        client.response_text = "not-json"
+        return client
+
+    monkeypatch.setattr(llm_module, "OpenAI", _factory)
+    llm = GenerateLlm(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=30.0,
+    )
+    with pytest.raises(GenerateLlmError) as exc_info:
+        llm.generate_parsed(
+            system_prompt="s",
+            user_prompt="u",
+            response_format=_ProbeOutput,
+        )
+    assert exc_info.value.retryable is False
+    assert exc_info.value.code == "parse_error"
+
+
+def test_generate_parsed_schema_mismatch_raises_non_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _factory(**kwargs: Any) -> FakeOpenAI:
+        client = FakeOpenAI(**kwargs)
+        client.response_text = '{"status":"ok"}'
+        return client
+
+    monkeypatch.setattr(llm_module, "OpenAI", _factory)
+    llm = GenerateLlm(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=30.0,
+    )
+    with pytest.raises(GenerateLlmError) as exc_info:
+        llm.generate_parsed(
+            system_prompt="s",
+            user_prompt="u",
+            response_format=_ProbeOutput,
+        )
+    assert exc_info.value.retryable is False
+    assert exc_info.value.code == "parse_error"
+
+
+class _FakeStatusError(Exception):
+    """具备 status_code 的上游异常，用于锁定 HTTP 状态分类。"""
+
+    def __init__(self, status_code: int, body: str = "SENSITIVE_UPSTREAM_BODY") -> None:
+        self.status_code = status_code
+        self.body = body
+        super().__init__(f"status={status_code} body={body}")
+
+
+def _llm_raising(monkeypatch: pytest.MonkeyPatch, error: Exception) -> GenerateLlm:
+    def _factory(**kwargs: Any) -> FakeOpenAI:
+        client = FakeOpenAI(**kwargs)
+        client.error = error
+        return client
+
+    monkeypatch.setattr(llm_module, "OpenAI", _factory)
+    return GenerateLlm(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=30.0,
+    )
+
+
+@pytest.mark.parametrize("status_code", [429, 500, 502, 503])
+def test_generate_llm_marks_transient_status_retryable(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    llm = _llm_raising(monkeypatch, _FakeStatusError(status_code))
+    with pytest.raises(GenerateLlmError) as exc_info:
+        llm.generate_text(system_prompt="s", user_prompt="u")
+
+    expected_retryable = True
+    assert exc_info.value.retryable is expected_retryable
+    assert exc_info.value.code in {
+        "connection_error",
+        "timeout",
+        "rate_limit",
+        "upstream_5xx",
+        "request_error",
+    }
+    if status_code == 429:
+        assert exc_info.value.code == "rate_limit"
+    else:
+        assert exc_info.value.code == "upstream_5xx"
+    assert "SENSITIVE_UPSTREAM_BODY" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403, 404])
+def test_generate_llm_marks_regular_4xx_non_retryable(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    llm = _llm_raising(monkeypatch, _FakeStatusError(status_code))
+    with pytest.raises(GenerateLlmError) as exc_info:
+        llm.generate_text(system_prompt="s", user_prompt="u")
+
+    expected_retryable = False
+    assert exc_info.value.retryable is expected_retryable
+    assert exc_info.value.code in {
+        "connection_error",
+        "timeout",
+        "rate_limit",
+        "upstream_5xx",
+        "request_error",
+    }
+    assert exc_info.value.code == "request_error"
+    assert "SENSITIVE_UPSTREAM_BODY" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("error_kind", ["timeout", "connection"])
+def test_generate_llm_marks_timeout_and_connection_retryable(
+    monkeypatch: pytest.MonkeyPatch, error_kind: str
+) -> None:
+    from openai import APIConnectionError, APITimeoutError
+
+    if error_kind == "timeout":
+        error: Exception = APITimeoutError(request=object())  # type: ignore[arg-type]
+        expected_code = "timeout"
+    else:
+        error = APIConnectionError(message="conn failed", request=object())  # type: ignore[arg-type]
+        expected_code = "connection_error"
+
+    llm = _llm_raising(monkeypatch, error)
+    with pytest.raises(GenerateLlmError) as exc_info:
+        llm.generate_text(system_prompt="s", user_prompt="u")
+
+    expected_retryable = True
+    assert exc_info.value.retryable is expected_retryable
+    assert exc_info.value.code in {
+        "connection_error",
+        "timeout",
+        "rate_limit",
+        "upstream_5xx",
+        "request_error",
+    }
+    assert exc_info.value.code == expected_code
 
 
 def test_generate_text_wraps_sdk_failure(monkeypatch: pytest.MonkeyPatch) -> None:

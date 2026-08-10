@@ -44,12 +44,19 @@ def test_build_local_preflight_summary_includes_adapter_registry(monkeypatch):
 
 def test_dramatiq_queue_names_include_analytics_cache():
     assert "analytics_cache" in DRAMATIQ_QUEUE_NAMES
+    assert "optimization_analysis" in DRAMATIQ_QUEUE_NAMES
     assert DRAMATIQ_QUEUE_NAMES == (
         "collection",
         "analysis",
         "report",
         "analytics_cache",
+        "optimization_analysis",
+        "skeleton_analysis",
     )
+
+
+def test_release_observability_checks_skeleton_queue():
+    assert "skeleton_analysis" in DRAMATIQ_QUEUE_NAMES
 
 
 def test_inspect_worker_queues_skips_stub_broker():
@@ -60,7 +67,7 @@ def test_inspect_worker_queues_skips_stub_broker():
 
 def test_inspect_worker_queues_reads_redis_depths(monkeypatch):
     client = MagicMock()
-    client.llen.side_effect = [3, 1, 0, 0, 2, 0, 4, 1]
+    client.llen.side_effect = [3, 1, 0, 0, 2, 0, 4, 1, 5, 2, 6, 3]
     monkeypatch.setattr(
         "release_observability._redis_client_from_url",
         lambda _url: client,
@@ -73,6 +80,8 @@ def test_inspect_worker_queues_reads_redis_depths(monkeypatch):
     assert report["queues"]["analysis"] == {"pending": 0, "delayed": 0}
     assert report["queues"]["report"] == {"pending": 2, "delayed": 0}
     assert report["queues"]["analytics_cache"] == {"pending": 4, "delayed": 1}
+    assert report["queues"]["optimization_analysis"] == {"pending": 5, "delayed": 2}
+    assert report["queues"]["skeleton_analysis"] == {"pending": 6, "delayed": 3}
     client.close.assert_called_once()
 
 
