@@ -330,6 +330,12 @@ class Settings(BaseSettings):
     # 分析 Agent LLM 最大并发数：仅作用于推荐分类 / 平台洞察 / 品牌情绪的
     # 平台级与品牌级并发；配置为 1 时严格恢复串行执行。
     ANALYSIS_LLM_MAX_CONCURRENCY: int = 4
+    # 品牌情感短语本地校验的最低 LLM 置信度。
+    MIN_SENTIMENT_PHRASE_CONFIDENCE: Decimal = Field(
+        default=Decimal("0.40"),
+        ge=Decimal("0"),
+        le=Decimal("1"),
+    )
 
     # 排名竞争力得分衰减因子 p：指数排名价值 u(r) = p ** (r - 1)。
     # 合法范围 0.5 < p < 1；默认 0.65。配置来源优先级与其它业务键一致：
