@@ -1,8 +1,8 @@
 """geo_generate: article workbench + skeleton analysis final schema.
 
 Revision ID: geo_generate_0005
-Revises: geo_generate_0004
-Create Date: 2026-08-07
+Revises: geo_monitoring_0037
+Create Date: 2026-08-10
 
 合并原 geo_generate_0005～0008 为终态单迁移（未合入 test 前压平）：
 - 工作台三表：geo_optimization_analysis / geo_optimization_issue / geo_generate_article
@@ -10,6 +10,8 @@ Create Date: 2026-08-07
   geo_skeleton_article_guide（直接含 guide_markdown，无 guide / evidence_summary）
 - URL 分类复用索引：ix_geo_skeleton_url_classification_project_url_hash
 - 全部关联 ID 为普通 BIGINT，不创建数据库外键
+
+接在 geo_monitoring_0037 之后，避免与监测侧 0036/0037 形成双 head。
 """
 
 from collections.abc import Sequence
@@ -19,7 +21,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision = "geo_generate_0005"
-down_revision = "geo_generate_0004"
+down_revision = "geo_monitoring_0037"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
