@@ -85,7 +85,7 @@ Expected: 无包时 FAIL `ModuleNotFoundError`；建包后 PASS。
 `backend/app/geo_generate/__init__.py`:
 
 ```python
-"""GEO 生成与分析领域（品牌知识库、生成文章、作品引用追踪等）。"""
+"""GEO 生成与分析领域（品牌知识库、生成文章等）。"""
 ```
 
 `models.py` 起步：
