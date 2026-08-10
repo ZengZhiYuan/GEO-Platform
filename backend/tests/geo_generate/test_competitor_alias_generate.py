@@ -141,6 +141,62 @@ def test_generate_aliases_invalid_llm_json_50341(client, db, project, fake_llm):
     assert body["code"] == 50341
 
 
+def test_generate_aliases_invalid_json_records_parse_failure(db, project):
+    """Codex P1：LLM 成功但 JSON 解析失败必须同 call_id 补记 parse 记录。"""
+    from types import SimpleNamespace
+
+    from app.core.llm_failure_log import (
+        LLMCallContext,
+        LLMFailureSource,
+    )
+    from app.geo_generate.schemas.competitors import CompetitorAliasGenerateRequest
+    from app.geo_generate.services.competitors import generate_competitor_aliases
+    from app.geo_generate.services.llm import GenerateLlm
+
+    captured = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(message=SimpleNamespace(content="not-json"))
+                ]
+            )
+
+    class _FakeChat:
+        chat = SimpleNamespace(completions=_FakeCompletions())
+
+    factory_contexts = []
+
+    def _factory(context):
+        factory_contexts.append(context)
+        return GenerateLlm(
+            base_url="https://llm.test/v1",
+            api_key="sk-test",
+            model="gpt-test",
+            timeout_seconds=5,
+            client=_FakeChat(),
+            failure_sink=captured.append,
+        )
+
+    with pytest.raises(BusinessException) as exc:
+        generate_competitor_aliases(
+            db,
+            project_id=project.id,
+            payload=CompetitorAliasGenerateRequest(brand_name="乌镇景区"),
+            llm_factory=_factory,
+        )
+    assert exc.value.code == 50341
+    assert len(factory_contexts) == 1
+    context = factory_contexts[0]
+    assert len(captured) == 1
+    assert captured[0].call_id == context.call_id
+    assert captured[0].failure_stage == "parse"
+    assert captured[0].error_category == "parse"
+    assert captured[0].error_code == "invalid_json"
+    assert captured[0].raw_response == "not-json"
+
+
 def test_generate_aliases_non_list_root_50341(client, db, project, fake_llm):
     fake_llm.generate_text.return_value = '{"aliases":["乌镇"]}'
     response = client.post(
@@ -175,17 +231,50 @@ def test_generate_aliases_rejects_cross_tenant(db, auth_context, project):
             db,
             project_id=project.id,
             payload=CompetitorAliasGenerateRequest(brand_name="乌镇景区"),
-            llm=Mock(),
+            llm_factory=lambda context: Mock(),
         )
     assert exc.value.code == 40400
 
 
+def test_generate_aliases_failure_records_project_context(db, project):
+    from unittest.mock import Mock
+
+    from app.core.llm_failure_log import LLMFailureSource
+    from app.geo_generate.schemas.competitors import CompetitorAliasGenerateRequest
+    from app.geo_generate.services.competitors import generate_competitor_aliases
+    from app.geo_generate.services.llm import GenerateLlmError
+
+    captured_contexts = []
+
+    def _failing_factory(context):
+        captured_contexts.append(context)
+        llm = Mock()
+        llm.generate_text.side_effect = GenerateLlmError("boom")
+        return llm
+
+    with pytest.raises(BusinessException) as exc:
+        generate_competitor_aliases(
+            db,
+            project_id=project.id,
+            payload=CompetitorAliasGenerateRequest(brand_name="乌镇景区"),
+            llm_factory=_failing_factory,
+        )
+    assert exc.value.code == 50341
+    assert len(captured_contexts) == 1
+    context = captured_contexts[0]
+    assert context.source is LLMFailureSource.GEO_GENERATE_COMPETITOR_ALIAS
+    assert context.biz_type == "project"
+    assert context.biz_id == str(project.id)
+    assert context.project_id == project.id
+    assert context.tenant_id == project.tenant_id
+
+
 def test_generate_aliases_llm_not_configured_50340(client, project, monkeypatch):
     from app.core.config import get_settings
-    from app.geo_generate.api.deps import get_generate_llm
+    from app.geo_generate.api.deps import get_generate_llm_factory
     from app.main import app
 
-    app.dependency_overrides.pop(get_generate_llm, None)
+    app.dependency_overrides.pop(get_generate_llm_factory, None)
     monkeypatch.setenv("GEO_GENERATE_LLM_BASE_URL", "")
     monkeypatch.setenv("GEO_GENERATE_LLM_API_KEY", "")
     monkeypatch.setenv("GEO_GENERATE_LLM_MODEL", "")

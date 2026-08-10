@@ -92,6 +92,9 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "MOLIZHISHU_REGIONS_CACHE_SECONDS",
         "AGENT_LLM_BASE_URL",
         "AGENT_LLM_API_KEY",
+        "LLM_FAILURE_LOG_ENABLED",
+        "LLM_FAILURE_LOG_MAX_CHARS",
+        "LLM_FAILURE_LOG_RETENTION_DAYS",
         "AGENT_LLM_MODEL",
         "AGENT_LLM_PROVIDER",
         "AGENT_LLM_TIMEOUT_SECONDS",
@@ -99,8 +102,6 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "AGENT_LLM_RETRY_BASE_SECONDS",
         "AGENT_LLM_RETRY_MAX_DELAY_SECONDS",
         "AGENT_LLM_RETRY_JITTER_SECONDS",
-        "LLM_FAILURE_LOG_ENABLED",
-        "LLM_FAILURE_LOG_MAX_CHARS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
@@ -145,11 +146,25 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
+        "GEO_GENERATE_OPTIMIZATION_REASON_ENABLED",
         "GEO_GENERATE_KB_BASE_URL",
         "GEO_GENERATE_KB_TENANT_ID",
         "GEO_GENERATE_KB_API_KEY",
         "GEO_GENERATE_KB_TIMEOUT_SECONDS",
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
+        "GEO_GENERATE_SKELETON_TOP_SOURCES",
+        "GEO_GENERATE_SKELETON_WINDOW_DAYS",
+        "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY",
+        "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS",
+        "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS",
+        "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY",
+        "GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH",
+        "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES",
+        "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS",
+        "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
+        "GEO_GENERATE_SKELETON_LLM_MODEL",
+        "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
         "ANALYSIS_WORKER_PROCESSES",
@@ -173,6 +188,8 @@ _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS = frozenset(
         "REPORT_WORKER_THREADS",
         "ANALYTICS_CACHE_WORKER_PROCESSES",
         "ANALYTICS_CACHE_WORKER_THREADS",
+        "GEO_GENERATE_WORKER_PROCESSES",
+        "GEO_GENERATE_WORKER_THREADS",
     }
 )
 
@@ -430,14 +447,31 @@ def test_runtime_summary_geo_generate_oss_reuses_report_credentials():
     assert summary["report"]["oss"]["has_credentials"] is True
 
 
+def test_llm_failure_log_retention_days_defaults_and_allows_zero():
+    assert make_settings().LLM_FAILURE_LOG_RETENTION_DAYS == 90
+    assert make_settings(LLM_FAILURE_LOG_RETENTION_DAYS=0).LLM_FAILURE_LOG_RETENTION_DAYS == 0
+
+
+def test_llm_failure_log_retention_days_rejects_negative(tmp_path):
+    with pytest.raises(ValidationError, match="LLM_FAILURE_LOG_RETENTION_DAYS"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path), LLM_FAILURE_LOG_RETENTION_DAYS=-1
+        )
+
+
 def test_geo_generate_llm_settings_defaults():
     settings = make_settings()
     assert settings.GEO_GENERATE_LLM_BASE_URL == ""
     assert settings.GEO_GENERATE_LLM_API_KEY == ""
     assert settings.GEO_GENERATE_LLM_MODEL == ""
-    assert settings.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 120
+    assert settings.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 300
     assert settings.GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS == 300
-    assert settings.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS == 300
+    assert settings.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS == 600
+
+
+def test_optimization_reason_llm_enabled_by_default():
+    settings = make_settings()
+    assert settings.GEO_GENERATE_OPTIMIZATION_REASON_ENABLED is True
 
 
 @pytest.mark.parametrize(

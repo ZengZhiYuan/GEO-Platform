@@ -90,6 +90,27 @@ CONTRACT_0031_NAME = (
 BRAND_KB_NAME = (
     "20260805_0032-geo_generate_0001_brand_kb.py"
 )
+GEO_GENERATE_0002_VECTOR_RAW_ID_NAME = (
+    "20260806_0033-geo_generate_0002_vector_raw_id.py"
+)
+GEO_GENERATE_0003_MATERIAL_USED_STATUS_NAME = (
+    "20260807_0034-geo_generate_0003_material_used_status.py"
+)
+GEO_GENERATE_0004_BRAND_TYPE_KB_COMPETITOR_NAME = (
+    "20260807_0035-geo_generate_0004_brand_type_kb_competitor.py"
+)
+LLM_CALL_LOG_NAME = (
+    "20260807_0036-geo_monitoring_0036_llm_call_log.py"
+)
+PROMPT_SET_SCHEMA_FINGERPRINT_NAME = (
+    "20260808_0037-geo_monitoring_0037_prompt_set_schema_fingerprint.py"
+)
+GEO_GENERATE_0005_ARTICLE_WORKBENCH_NAME = (
+    "20260810_0038-geo_generate_0005_article_workbench.py"
+)
+UNIFIED_LLM_CALL_LOG_NAME = (
+    "20260810_0038-geo_monitoring_0038_unified_llm_call_log.py"
+)
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -124,6 +145,13 @@ EXPECTED_MIGRATIONS = [
     COVERING_INDEXES_NAME,
     CONTRACT_0031_NAME,
     BRAND_KB_NAME,
+    GEO_GENERATE_0002_VECTOR_RAW_ID_NAME,
+    GEO_GENERATE_0003_MATERIAL_USED_STATUS_NAME,
+    GEO_GENERATE_0004_BRAND_TYPE_KB_COMPETITOR_NAME,
+    LLM_CALL_LOG_NAME,
+    PROMPT_SET_SCHEMA_FINGERPRINT_NAME,
+    GEO_GENERATE_0005_ARTICLE_WORKBENCH_NAME,
+    UNIFIED_LLM_CALL_LOG_NAME,
 ]
 
 
@@ -140,7 +168,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_generate_0001"]
+    assert script_directory.get_heads() == ["geo_monitoring_0038"]
 
 
 def test_baseline_contains_only_monitoring_business_tables():

@@ -318,9 +318,11 @@ class Settings(BaseSettings):
     AGENT_LLM_RETRY_MAX_DELAY_SECONDS: float = Field(default=2.0, gt=0)
     AGENT_LLM_RETRY_JITTER_SECONDS: float = Field(default=0.25, ge=0)
 
-    # 分析阶段 LLM 失败调用日志（geo_llm_call_log）
+    # 全域 LLM 失败审计日志（geo_llm_call_log）
     LLM_FAILURE_LOG_ENABLED: bool = True
     LLM_FAILURE_LOG_MAX_CHARS: int = 20000
+    # 失败日志物理保留天数；0 表示禁用自动清理
+    LLM_FAILURE_LOG_RETENTION_DAYS: int = Field(default=90, ge=0)
 
     # 分析可靠性：running 卡死的 stale 判定与自动重试上限
     ANALYSIS_STALE_SECONDS: int = 900
@@ -386,9 +388,10 @@ class Settings(BaseSettings):
     GEO_GENERATE_LLM_BASE_URL: str = ""
     GEO_GENERATE_LLM_API_KEY: str = ""
     GEO_GENERATE_LLM_MODEL: str = ""
-    GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=120, gt=0)
+    GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=300, gt=0)
+    GEO_GENERATE_OPTIMIZATION_REASON_ENABLED: bool = True
     GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS: int = Field(default=300, gt=0)
-    GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=300, gt=0)
+    GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=600, gt=0)
 
     # 生成域知识库向量服务（素材/竞品向量化；独立于 GEO_GENERATE_LLM_*）
     GEO_GENERATE_KB_BASE_URL: str = ""
@@ -396,6 +399,22 @@ class Settings(BaseSettings):
     GEO_GENERATE_KB_API_KEY: str = ""
     GEO_GENERATE_KB_TIMEOUT_SECONDS: int = Field(default=60, gt=0)
     GEO_GENERATE_VECTORIZE_STALE_SECONDS: int = Field(default=300, gt=0)
+
+    # 生成域信源文章骨架分析（LangGraph ReAct；凭证复用 GEO_GENERATE_LLM_*）
+    GEO_GENERATE_SKELETON_TOP_SOURCES: int = Field(default=1, gt=0)
+    GEO_GENERATE_SKELETON_WINDOW_DAYS: int = Field(default=30, gt=0)
+    GEO_GENERATE_SKELETON_AGENT_CONCURRENCY: int = Field(default=5, gt=0)
+    GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE: int = Field(default=200, gt=0)
+    GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS: int = Field(default=20, gt=0)
+    GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
+    GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY: int = Field(default=2, gt=0)
+    GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH: str = ""
+    GEO_GENERATE_SKELETON_FETCH_MAX_BYTES: int = Field(default=2_000_000, gt=0)
+    GEO_GENERATE_SKELETON_FETCH_MAX_CHARS: int = Field(default=8_000, gt=0)
+    GEO_GENERATE_SKELETON_AGENT_MAX_STEPS: int = Field(default=60, gt=0)
+    GEO_GENERATE_SKELETON_LLM_MODEL: str = ""
+    # 骨架分析定时批次的项目级触发间隔（天）
+    GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS: int = Field(default=30, gt=0)
 
     # 业务 API 鉴权（O7）
     API_AUTH_ENABLED: bool = False
@@ -568,6 +587,17 @@ class Settings(BaseSettings):
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
         "GEO_GENERATE_KB_TIMEOUT_SECONDS",
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
+        "GEO_GENERATE_SKELETON_TOP_SOURCES",
+        "GEO_GENERATE_SKELETON_WINDOW_DAYS",
+        "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY",
+        "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS",
+        "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS",
+        "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY",
+        "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES",
+        "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS",
+        "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
+        "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",

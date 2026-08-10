@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
+from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
 from app.geo_generate.models import BrandKbTask, CompetitorKb
 from app.geo_generate.repositories import competitor_kb as competitor_kb_repo
 from app.geo_generate.repositories import images as image_repo
@@ -43,6 +45,7 @@ from app.geo_generate.services.task_inputs import sha256_text
 from app.geo_generate.services.vectorize import execute_competitor_vectorize
 from app.geo_monitoring.models import Brand, BrandAlias
 from app.geo_monitoring.repositories import brands as brand_repo
+from app.geo_monitoring.repositories import projects as project_repo
 from app.geo_monitoring.services.tenant_access import (
     ensure_project_tenant_access,
     stamp_tenant_fields,
@@ -136,15 +139,25 @@ def generate_competitor_aliases(
     *,
     project_id: int,
     payload: CompetitorAliasGenerateRequest,
-    llm: GenerateLlm,
+    llm_factory: Callable[[LLMCallContext], GenerateLlm],
 ) -> CompetitorAliasGenerateResult:
     """租户校验后结束读事务，再同步调用 LLM 生成别名建议（不写库）。"""
     ensure_project_tenant_access(db, project_id)
+    project = project_repo.get_by_id(db, project_id)
     # 读侧校验完毕：显式结束事务后再调 LLM（对齐 AI 归纳事务外工作）
     db.commit()
 
+    context = LLMCallContext.new(
+        source=LLMFailureSource.GEO_GENERATE_COMPETITOR_ALIAS,
+        operation="generate_competitor_aliases",
+        biz_type="project",
+        biz_id=str(project_id),
+        project_id=project_id,
+        tenant_id=project.tenant_id if project is not None else None,
+    )
     url_str = str(payload.url) if payload.url is not None else None
     try:
+        llm = llm_factory(context)
         raw = llm.generate_text(
             system_prompt=COMPETITOR_ALIAS_SYSTEM_PROMPT,
             user_prompt=build_competitor_alias_user_prompt(
@@ -152,6 +165,7 @@ def generate_competitor_aliases(
                 description=payload.description,
                 url=url_str,
             ),
+            failure_context=context,
         )
         values = parse_alias_json_list(raw)
     except GenerateLlmNotConfiguredError as exc:
@@ -159,6 +173,14 @@ def generate_competitor_aliases(
             message="生成服务未配置", code=50340, status_code=503
         ) from exc
     except (GenerateLlmError, ValueError) as exc:
+        if isinstance(exc, ValueError):
+            # LLM 调用成功但业务格式解析失败：同 call_id 补记 parse 失败
+            llm.report_business_failure(
+                error_category="parse",
+                code="invalid_json",
+                message="LLM alias output is not valid JSON",
+                raw_response=raw,
+            )
         raise BusinessException(
             message="别名生成失败", code=50341, status_code=503
         ) from exc

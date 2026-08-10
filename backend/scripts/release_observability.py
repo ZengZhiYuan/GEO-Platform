@@ -23,7 +23,14 @@ from app.geo_monitoring.services.platforms import MOLIZHISHU_PLATFORM_MAPPINGS
 from smoke_preflight import build_preflight_report
 
 DRAMATIQ_NAMESPACE = "dramatiq"
-DRAMATIQ_QUEUE_NAMES = ("collection", "analysis", "report", "analytics_cache")
+DRAMATIQ_QUEUE_NAMES = (
+    "collection",
+    "analysis",
+    "report",
+    "analytics_cache",
+    "optimization_analysis",
+    "skeleton_analysis",
+)
 
 
 def _redis_client_from_url(redis_url: str):
