@@ -844,9 +844,11 @@ async def _run_combos_async(
                 async with progress_lock:
                     completed += 1
                     progress = completed
+                summary = result.fetch_summary
                 logger.info(
                     "骨架阶段C组合完成 run_id=%s 进度=%s/%s "
-                    "域名=%s 类型=%s 状态=%s URL数=%s",
+                    "域名=%s 类型=%s 状态=%s URL数=%s "
+                    "skip_reason=%s fetch_ok=%s/%s/%s",
                     run_id,
                     progress,
                     combo_total,
@@ -854,6 +856,10 @@ async def _run_combos_async(
                     work.article_type_code,
                     result.status,
                     len(work.urls),
+                    result.skip_reason or "-",
+                    summary.succeeded,
+                    summary.attempted,
+                    summary.total,
                 )
                 return _ComboOutcome(
                     work=work,
@@ -930,11 +936,7 @@ def _guide_row(
     work = outcome.work
     result = outcome.result
     summary = result.fetch_summary
-    guide_payload = None
-    evidence = None
-    if result.status == "succeeded" and result.output is not None:
-        guide_payload = result.output.skeleton.model_dump()
-        evidence = result.output.evidence_summary
+    guide_markdown = result.markdown if result.status == "succeeded" else None
     return {
         "run_id": int(claimed.id),
         "project_id": int(claimed.project_id),
@@ -953,8 +955,7 @@ def _guide_row(
         "fetch_succeeded": summary.succeeded,
         "fetch_skipped": summary.skipped,
         "fetch_method_counts": _normalize_method_counts(summary.method_counts),
-        "guide": guide_payload,
-        "evidence_summary": evidence,
+        "guide_markdown": guide_markdown,
         "model_name": outcome.model_name,
         "prompt_version": SKELETON_PROMPT_VERSION,
     }

@@ -1,4 +1,4 @@
-"""LangGraph ReAct 骨架 Agent：累计步数预算与全 URL 完整性续跑。"""
+"""LangGraph ReAct 骨架 Agent：累计步数预算、全 URL 完整性续跑与 Markdown 终稿抽取。"""
 
 from __future__ import annotations
 
@@ -8,10 +8,9 @@ from typing import Any
 from uuid import UUID
 
 from langchain_core.callbacks import AsyncCallbackHandler
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
-from pydantic import ValidationError
 
 from app.geo_generate.agents.fetch_tool import (
     FetchLedger,
@@ -25,7 +24,6 @@ from app.geo_generate.agents.skeleton_prompts import (
     build_user_prompt,
 )
 from app.geo_generate.article_types import SkeletonArticleType
-from app.geo_generate.schemas.skeleton import SkeletonAgentOutput
 
 
 class AgentStepBudgetExceeded(RuntimeError):
@@ -98,7 +96,7 @@ class FetchSummary:
 class ComboResult:
     status: str
     skip_reason: str | None
-    output: SkeletonAgentOutput | None
+    markdown: str | None
     fetch_summary: FetchSummary
 
 
@@ -137,23 +135,49 @@ def _skipped(ledger: FetchLedger, reason: str) -> ComboResult:
     return ComboResult(
         status="skipped",
         skip_reason=reason,
-        output=None,
+        markdown=None,
         fetch_summary=_fetch_summary(ledger),
     )
 
 
-def _parse_structured(value: Any) -> SkeletonAgentOutput | None:
-    if value is None:
-        return None
-    if isinstance(value, SkeletonAgentOutput):
-        return value
-    try:
-        if isinstance(value, dict):
-            return SkeletonAgentOutput.model_validate(value)
-        if hasattr(value, "model_dump"):
-            return SkeletonAgentOutput.model_validate(value.model_dump())
-    except ValidationError:
-        return None
+def _message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text") or ""))
+            elif hasattr(block, "type") and getattr(block, "type", None) == "text":
+                parts.append(str(getattr(block, "text", "") or ""))
+        return "".join(parts).strip()
+    return ""
+
+
+def _is_assistant_message(message: Any) -> bool:
+    if isinstance(message, AIMessage):
+        return True
+    msg_type = getattr(message, "type", None)
+    if msg_type == "ai":
+        return True
+    if isinstance(message, dict) and message.get("type") == "ai":
+        return True
+    return False
+
+
+def _extract_assistant_markdown(messages: list[Any]) -> str | None:
+    """自后向前取最后非空助手文本；无则 None。"""
+    for message in reversed(messages):
+        if not _is_assistant_message(message):
+            continue
+        content = getattr(message, "content", None)
+        if content is None and isinstance(message, dict):
+            content = message.get("content")
+        text = _message_text(content)
+        if text:
+            return text
     return None
 
 
@@ -175,7 +199,7 @@ def _agent_error_reason(detail: str) -> str:
 
 
 def _skip_for_step_budget(ledger: FetchLedger, *, detail: str) -> ComboResult:
-    """SPEC §7.5：超步数后按台账映射 skip_reason。"""
+    """超步数后按台账映射 skip_reason。"""
     if ledger.missing_urls():
         return _skipped(ledger, "incomplete_fetch_attempts")
     if ledger.summary().succeeded == 0:
@@ -206,7 +230,6 @@ async def analyze_combo(
             domain=combo.normalized_domain,
             article_type_name=combo.article_type.name,
         ),
-        response_format=SkeletonAgentOutput,
     )
 
     state: dict[str, Any] = {
@@ -243,16 +266,16 @@ async def analyze_combo(
             if summary.succeeded == 0:
                 return _skipped(ledger, "all_urls_fetch_failed")
 
-            output = _parse_structured(last_result.get("structured_response"))
-            if output is not None:
+            markdown = _extract_assistant_markdown(list(last_result.get("messages") or []))
+            if markdown:
                 return ComboResult(
                     status="succeeded",
                     skip_reason=None,
-                    output=output,
+                    markdown=markdown,
                     fetch_summary=_fetch_summary(ledger),
                 )
 
-            # invalid_output：仅「仍有剩余步数时走完一次结构修正」后仍失败
+            # 空文：仅「仍有剩余步数时走完一次修正」后仍失败 → invalid_output
             if not correction_used and step_budget.remaining > 0:
                 correction_used = True
                 state = {

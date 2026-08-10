@@ -572,8 +572,7 @@ class SkeletonArticleGuide(BaseModel):
     fetch_succeeded: Mapped[int | None] = mapped_column(Integer)
     fetch_skipped: Mapped[int | None] = mapped_column(Integer)
     fetch_method_counts: Mapped[dict | None] = mapped_column(JSON_VALUE)
-    guide: Mapped[dict | None] = mapped_column(JSON_VALUE)
-    evidence_summary: Mapped[str | None] = mapped_column(Text)
+    guide_markdown: Mapped[str | None] = mapped_column(Text)
     model_name: Mapped[str | None] = mapped_column(String(128))
     prompt_version: Mapped[int] = mapped_column(
         Integer, default=1, server_default="1", nullable=False

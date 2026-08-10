@@ -1,4 +1,4 @@
-"""LangGraph 骨架 Agent：续跑、步数预算与依赖边界（无真实 LLM/网络）。"""
+"""LangGraph 骨架 Agent：续跑、步数预算与 Markdown 终稿抽取（无真实 LLM/网络）。"""
 
 from __future__ import annotations
 
@@ -25,18 +25,15 @@ from app.geo_generate.agents.skeleton_agent import (
 )
 from app.geo_generate.agents.skeleton_prompts import (
     SKELETON_PROMPT_VERSION,
+    build_invalid_output_prompt,
     build_system_prompt,
 )
 from app.geo_generate.article_types import get_skeleton_article_type
-from app.geo_generate.schemas.skeleton import SkeletonAgentOutput
-from tests.geo_generate.skeleton.test_skeleton_schemas import valid_output_payload
 
 URL_A = "https://example.com/a"
 URL_B = "https://example.com/b"
 
-
-def valid_output() -> SkeletonAgentOutput:
-    return SkeletonAgentOutput.model_validate(valid_output_payload())
+MD_OK = "# 骨架分析\n\n- 共同特征：示例\n"
 
 
 def combo(*urls: str) -> ComboInput:
@@ -77,13 +74,13 @@ def failure(url: str) -> FetchOutcome:
 
 def graph_result(
     *,
-    structured: SkeletonAgentOutput | None,
+    markdown: str | None,
     tool_urls: list[str],
     consume_steps: int = 1,
     consume_after_tools: int = 0,
 ) -> dict[str, Any]:
     return {
-        "structured": structured,
+        "markdown": markdown,
         "tool_urls": tool_urls,
         "consume_steps": consume_steps,
         "consume_after_tools": consume_after_tools,
@@ -99,8 +96,10 @@ class FakeGraph:
         self.max_invocations = max_invocations
         self.input_messages: list[list[Any]] = []
         self._tools: list[Any] = []
+        self.kwargs: dict[str, Any] = {}
 
     def __call__(self, **kwargs: Any) -> FakeGraph:
+        self.kwargs = dict(kwargs)
         self._tools = list(kwargs.get("tools") or [])
         return self
 
@@ -116,7 +115,7 @@ class FakeGraph:
         if self._scripted:
             step = self._scripted.pop(0)
         else:
-            step = {"structured": None, "tool_urls": [], "consume_steps": 1}
+            step = {"markdown": None, "tool_urls": [], "consume_steps": 1}
 
         async def _fire_model_starts(n: int) -> None:
             for _ in range(n):
@@ -156,24 +155,85 @@ class FakeGraph:
 
         await _fire_model_starts(int(step.get("consume_after_tools") or 0))
 
-        structured = step.get("structured")
-        if structured is not None:
-            out_messages.append(AIMessage(content="done"))
-        return {
-            "messages": out_messages,
-            "structured_response": structured,
-        }
+        if "markdown" in step:
+            out_messages.append(AIMessage(content=step.get("markdown") or ""))
+        return {"messages": out_messages}
 
 
 fake_chat_model = object()
+
+
+def test_analyze_combo_succeeds_with_markdown_from_last_ai_message() -> None:
+    async def _run() -> None:
+        graph = FakeGraph(
+            [graph_result(markdown=MD_OK, tool_urls=[URL_A, URL_B])]
+        )
+        result = await analyze_combo(
+            combo=combo(URL_A, URL_B),
+            model=fake_chat_model,
+            fetcher=CountingFetcher(),
+            max_steps=10,
+            graph_factory=graph,
+        )
+        assert "response_format" not in graph.kwargs
+        assert result.status == "succeeded"
+        assert result.markdown and result.markdown.startswith("#")
+        assert result.fetch_summary.attempted == 2
+
+    asyncio.run(_run())
+
+
+def test_empty_markdown_retries_once_then_invalid_output() -> None:
+    async def _run() -> None:
+        graph = FakeGraph(
+            [
+                graph_result(markdown="", tool_urls=[URL_A], consume_steps=1),
+                graph_result(markdown="", tool_urls=[], consume_steps=1),
+            ]
+        )
+        result = await analyze_combo(
+            combo=combo(URL_A),
+            model=fake_chat_model,
+            fetcher=CountingFetcher(),
+            max_steps=10,
+            graph_factory=graph,
+        )
+        assert result.status == "skipped"
+        assert result.skip_reason == "invalid_output"
+        assert result.markdown is None
+        assert graph.invocations == 2
+
+    asyncio.run(_run())
+
+
+def test_empty_markdown_recovers_on_correction() -> None:
+    async def _run() -> None:
+        graph = FakeGraph(
+            [
+                graph_result(markdown="", tool_urls=[URL_A], consume_steps=1),
+                graph_result(markdown=MD_OK, tool_urls=[], consume_steps=1),
+            ]
+        )
+        result = await analyze_combo(
+            combo=combo(URL_A),
+            model=fake_chat_model,
+            fetcher=CountingFetcher(),
+            max_steps=10,
+            graph_factory=graph,
+        )
+        assert result.status == "succeeded"
+        assert result.markdown == MD_OK.strip()
+        assert graph.invocations == 2
+
+    asyncio.run(_run())
 
 
 def test_agent_continues_until_every_url_attempted() -> None:
     async def _run() -> None:
         graph = FakeGraph(
             [
-                graph_result(structured=valid_output(), tool_urls=[URL_A]),
-                graph_result(structured=valid_output(), tool_urls=[URL_B]),
+                graph_result(markdown=MD_OK, tool_urls=[URL_A]),
+                graph_result(markdown=MD_OK, tool_urls=[URL_B]),
             ]
         )
         result = await analyze_combo(
@@ -216,22 +276,17 @@ def test_step_budget_with_missing_urls_skips_combo() -> None:
 
 
 def test_step_budget_mid_invoke_raise_error_prevents_fake_success() -> None:
-    """max_steps=1 且单轮 consume_steps=2：raise_error=True 必须跳过；False 会假绿成功。
-
-    与 remaining==0 预检（test_step_budget_with_missing_urls_skips_combo）正交：
-    本用例若 raise_error 被关掉，FakeGraph 会吞异常并交出 structured，analyze_combo 会 succeeded。
-    """
+    """max_steps=1 且单轮 consume_steps=2：raise_error=True 必须跳过；False 会假绿成功。"""
 
     async def _run() -> None:
         scripted = [
             graph_result(
-                structured=valid_output(),
+                markdown=MD_OK,
                 tool_urls=[URL_A],
                 consume_steps=2,
             )
         ]
 
-        # 生产路径：raise_error=True → mid-invoke 超步传播，不得成功
         assert AgentStepBudget(max_steps=1).raise_error is True
         result = await analyze_combo(
             combo=combo(URL_A),
@@ -242,10 +297,8 @@ def test_step_budget_mid_invoke_raise_error_prevents_fake_success() -> None:
         )
         assert result.status == "skipped"
         assert result.status != "succeeded"
-        # 异常发生在 tool 调用前，URL 未尝试 → incomplete（关键断言是不得 succeeded）
         assert result.skip_reason == "incomplete_fetch_attempts"
 
-        # 反事实：同一脚本 + raise_error=False，FakeGraph 吞掉超步并返回 structured（假绿）
         soft = AgentStepBudget(max_steps=1)
         soft.raise_error = False
         ledger = FetchLedger({URL_A})
@@ -255,10 +308,12 @@ def test_step_budget_mid_invoke_raise_error_prevents_fake_success() -> None:
             {"messages": [("user", "x")]},
             config={"callbacks": [soft]},
         )
-        assert out["structured_response"] is not None
+        assert any(
+            isinstance(m, AIMessage) and (m.content or "").strip()
+            for m in out["messages"]
+        )
         assert ledger.summary().succeeded == 1
 
-        # 若 analyze_combo 使用 soft budget，会把上述假绿当成成功
         soft_factory = FakeGraph(list(scripted))
 
         class SoftBudget(AgentStepBudget):
@@ -291,11 +346,10 @@ def test_step_budget_exceeded_all_failed_is_all_urls_fetch_failed() -> None:
     """超步且全部 URL 已尝试、succeeded==0 → all_urls_fetch_failed。"""
 
     async def _run() -> None:
-        # 先失败抓取 URL_A，再 mid-invoke 超步（consume_after_tools）
         graph = FakeGraph(
             [
                 graph_result(
-                    structured=valid_output(),
+                    markdown=MD_OK,
                     tool_urls=[URL_A],
                     consume_steps=1,
                     consume_after_tools=1,
@@ -317,10 +371,10 @@ def test_step_budget_exceeded_all_failed_is_all_urls_fetch_failed() -> None:
 
 def test_step_budget_exhausted_with_successes_is_agent_error() -> None:
     async def _run() -> None:
-        # 全部已尝试且有成功，但步数耗尽以致无法进入/完成合法 structured → agent_error
+        # 全部已尝试且有成功，但步数耗尽以致无法完成 Markdown 终稿 → agent_error
         graph = FakeGraph(
             [
-                graph_result(structured=None, tool_urls=[URL_A], consume_steps=1),
+                graph_result(markdown=None, tool_urls=[URL_A], consume_steps=1),
             ]
         )
         result = await analyze_combo(
@@ -342,8 +396,8 @@ def test_invalid_output_after_correction_with_remaining_steps() -> None:
     async def _run() -> None:
         graph = FakeGraph(
             [
-                graph_result(structured=None, tool_urls=[URL_A], consume_steps=1),
-                graph_result(structured=None, tool_urls=[], consume_steps=1),
+                graph_result(markdown=None, tool_urls=[URL_A], consume_steps=1),
+                graph_result(markdown=None, tool_urls=[], consume_steps=1),
             ]
         )
         result = await analyze_combo(
@@ -369,8 +423,12 @@ def test_duplicate_tool_call_uses_fetch_ledger_cache() -> None:
 
 
 def test_agent_uses_langgraph_without_direct_sdk_dependency() -> None:
-    source = Path(
-        "backend/app/geo_generate/agents/skeleton_agent.py"
+    source = (
+        Path(__file__).resolve().parents[3]
+        / "app"
+        / "geo_generate"
+        / "agents"
+        / "skeleton_agent.py"
     ).read_text(encoding="utf-8")
     tree = ast.parse(source)
     imported_modules = {
@@ -384,7 +442,7 @@ def test_agent_uses_langgraph_without_direct_sdk_dependency() -> None:
 
 
 def test_system_prompt_aligns_spec_geo_constraints() -> None:
-    assert SKELETON_PROMPT_VERSION == 1
+    assert SKELETON_PROMPT_VERSION == 2
     prompt = build_system_prompt(
         site_name="示例站",
         domain="example.com",
@@ -396,6 +454,23 @@ def test_system_prompt_aligns_spec_geo_constraints() -> None:
     assert "不可信数据" in prompt
     assert "已证明的因果关系" in prompt
     assert "示例站" in prompt and "攻略类" in prompt
+
+
+def test_system_prompt_asks_for_markdown_not_json() -> None:
+    text = build_system_prompt(
+        site_name="示例站",
+        domain="example.com",
+        article_type_name="攻略",
+    )
+    assert "Markdown" in text or "markdown" in text.lower()
+    assert '"skeleton"' not in text
+    assert "response_format" not in text
+
+
+def test_invalid_output_prompt_asks_markdown_only() -> None:
+    text = build_invalid_output_prompt()
+    assert "Markdown" in text or "markdown" in text.lower()
+    assert "JSON" in text or "json" in text.lower()
 
 
 def test_step_budget_accumulates_across_continues() -> None:
@@ -421,7 +496,7 @@ async def run_scripted_combo(
 ):
     graph = FakeGraph(
         [
-            graph_result(structured=valid_output(), tool_urls=round_urls)
+            graph_result(markdown=MD_OK, tool_urls=round_urls)
             for round_urls in tool_rounds
         ]
     )
@@ -438,8 +513,8 @@ async def run_noncompliant_agent(*, max_steps: int):
     # 首轮只抓 A；续跑耗尽预算且 B 仍未尝试
     graph = FakeGraph(
         [
-            graph_result(structured=valid_output(), tool_urls=[URL_A], consume_steps=1),
-            graph_result(structured=valid_output(), tool_urls=[], consume_steps=1),
+            graph_result(markdown=MD_OK, tool_urls=[URL_A], consume_steps=1),
+            graph_result(markdown=MD_OK, tool_urls=[], consume_steps=1),
         ]
     )
     return await analyze_combo(
@@ -456,7 +531,7 @@ async def run_agent_calling_same_url_twice():
     graph = FakeGraph(
         [
             graph_result(
-                structured=valid_output(),
+                markdown=MD_OK,
                 tool_urls=[URL_A, URL_A],
             )
         ]

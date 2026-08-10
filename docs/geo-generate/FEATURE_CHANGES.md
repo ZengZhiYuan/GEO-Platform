@@ -1,5 +1,47 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-10 骨架 Agent 输出 Markdown
+
+### 变更摘要
+
+Stage C 骨架 Agent 终稿改为单份 Markdown：去掉 LangGraph `response_format` 与 JSON `guide` / `evidence_summary` 列，新增 `guide_markdown`；`SKELETON_PROMPT_VERSION` 升为 `2`。空助手文本在剩余步数内允许一次修正续跑，仍空则 `invalid_output`。抓取台账与 skip_reason 语义不变。
+
+### 影响范围
+
+- 代码：`agents/skeleton_prompts.py`、`agents/skeleton_agent.py`、`services/skeleton_pipeline.py`、`models.py`；删除 `schemas/skeleton.py`；Alembic `geo_generate_0008`
+- 测试：`skeleton/test_skeleton_agent.py`、`skeleton/test_skeleton_pipeline.py`、`skeleton/test_skeleton_repository.py`；删除 `test_skeleton_schemas.py`
+- 文档：`生成文章工作台/2026-08-10-骨架Agent输出Markdown/`；骨架分析 SPEC D20 / §7 / §8.3；本文件
+- API / 前端：无（发布候选不读 guide 正文）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/skeleton
+backend/.venv/bin/python -m alembic -c backend/alembic.ini heads
+```
+
+手工联调：跑 `run_skeleton_analysis_project.py` 后确认成功组合行的 `guide_markdown` 非空。
+
+## 2026-08-10 优化分析失败诊断摘要
+
+### 变更摘要
+
+优化分析批次在串行生成理由时若中途失败，仍不落库部分 issue（原子发布不变），但 `error_summary` 扩充为诊断格式：`{基础摘要}：已通过 {k}/{n}；失败 prompt_id={id}（校验码…）`，便于定位失败题与校验原因。
+
+### 影响范围
+
+- 代码：`services/optimization_analysis.py`（`format_reason_batch_failure_summary`）
+- 测试：`test_optimization_analysis_pipeline.py`
+- 文档：`生成文章工作台/2026-08-10-优化分析失败诊断摘要/SPEC.md`；本文件
+- API / 迁移 / 前端：无（仍读既有 `error_summary`）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_optimization_analysis_pipeline.py
+```
+
 ## 2026-08-10 骨架 URL 分类复用
 
 ### 变更摘要

@@ -235,7 +235,7 @@ def test_insert_guides_and_finalize_run(db, pending_skeleton_run):
                 "fetch_succeeded": 1,
                 "fetch_skipped": 1,
                 "fetch_method_counts": {"trafilatura": 0, "playwright": 1},
-                "guide": {"outline": []},
+                "guide_markdown": "# 骨架\n\n内容",
             }
         ],
     )

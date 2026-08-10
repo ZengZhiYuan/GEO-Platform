@@ -16,7 +16,6 @@ from app.geo_generate.models import (
     SkeletonArticleGuide,
     SkeletonUrlClassification,
 )
-from app.geo_generate.schemas.skeleton import SkeletonAgentOutput
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.services import skeleton_pipeline as pipeline_mod
 from app.geo_generate.services.skeleton_citations import CitedUrl, SourceGroup
@@ -29,7 +28,8 @@ from app.geo_generate.services.skeleton_pipeline import (
     run_skeleton_pipeline,
 )
 from app.geo_monitoring.models import MonitorProject
-from tests.geo_generate.skeleton.test_skeleton_schemas import valid_output_payload
+
+MD_OK = "# 骨架\n\n内容"
 
 NOW = datetime(2026, 8, 9, 12, 0, 0)
 URL_A = "https://example.com/a"
@@ -206,7 +206,7 @@ def _success_combo_result() -> ComboResult:
     return ComboResult(
         status="succeeded",
         skip_reason=None,
-        output=SkeletonAgentOutput.model_validate(valid_output_payload()),
+        markdown=MD_OK,
         fetch_summary=FetchSummary(
             total=2,
             attempted=2,
@@ -283,6 +283,12 @@ def test_happy_path_persists_authoritative_fetch_counts(
     assert guide.fetch_total == guide.fetch_attempted == 2
     assert guide.fetch_succeeded == 1 and guide.fetch_skipped == 1
     assert guide.fetch_method_counts == {"trafilatura": 0, "playwright": 1}
+    assert guide.guide_markdown is not None
+    assert guide.guide_markdown.startswith("# 骨架")
+    assert guide.status == "succeeded"
+    assert "guide" not in SkeletonArticleGuide.__table__.c
+    assert "evidence_summary" not in SkeletonArticleGuide.__table__.c
+    assert "guide_markdown" in SkeletonArticleGuide.__table__.c
     assert _load_run(db, pending_run.id).status == "succeeded"
 
 
@@ -318,6 +324,8 @@ def test_pipeline_emits_stage_progress_logs(
     assert "骨架阶段B分类中" in text
     assert "骨架阶段C开始" in text
     assert "骨架阶段C组合完成" in text
+    assert "skip_reason=-" in text
+    assert "fetch_ok=1/2/2" in text
     assert "骨架分析结束" in text
     assert "状态=succeeded" in text
 
@@ -368,7 +376,7 @@ def test_partial_classification_failure_marks_partial_success(
         result=ComboResult(
             status="succeeded",
             skip_reason=None,
-            output=SkeletonAgentOutput.model_validate(valid_output_payload()),
+            markdown=MD_OK,
             fetch_summary=FetchSummary(
                 total=1,
                 attempted=1,
