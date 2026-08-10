@@ -106,7 +106,7 @@ pipeline {
         booleanParam(
             name: 'RUN_TESTS',
             defaultValue: false,
-            description: '是否运行后端监测域回归测试；临时默认关闭。'
+            description: '是否运行完整后端回归测试；临时默认关闭。'
         )
     }
 
@@ -150,7 +150,7 @@ pipeline {
         }
 
         // ──────────────────────────────────────────────────────────────
-        // 测试：构建 CI 镜像运行后端监测域回归测试
+        // 测试：构建 CI 镜像运行完整后端回归测试
         // ──────────────────────────────────────────────────────────────
         stage('Test') {
             when {
@@ -170,7 +170,7 @@ COPY backend/requirements.txt backend/requirements-dev.txt ./backend/
 RUN pip install -r backend/requirements.txt -r backend/requirements-dev.txt
 COPY backend ./backend
 WORKDIR /app/backend
-CMD ["python", "-m", "pytest", "-q", "tests/geo_monitoring"]
+CMD ["python", "-m", "pytest", "-q", "tests"]
 """
                 // Dockerfile 专属 ignore 仅供 CI 使用：包含自动化测试，继续排除
                 // 手工脚本、开发环境和其他生产无关文件。
@@ -241,6 +241,7 @@ docker build \
                 script {
                     def restartServices = [
                         'worker-collection',
+                        'worker-work-tracking',
                         'worker-analysis',
                         'worker-report',
                         'worker-analytics-cache',

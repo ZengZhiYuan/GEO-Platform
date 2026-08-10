@@ -18,6 +18,11 @@ os.environ["NACOS_ENABLED"] = "false"
 # 隔离测试命名空间；不得依赖开发机隐式 ID_SEGMENT_NAMESPACE。
 os.environ["ID_SEGMENT_NAMESPACE"] = "12"
 
+_AUTH_TOKEN_MAP = (
+    '[{"token":"tenant-a-token","tenant_id":100,"actor_id":1001},'
+    '{"token":"tenant-b-token","tenant_id":200,"actor_id":2001}]'
+)
+
 # 官方平台默认启用测试凭证；模力指数默认关闭，需 molizhishu_client fixture 覆盖启用路径。
 for _env_key, _env_value in {
     "DOUBAO_ENABLED": "true",
@@ -43,6 +48,7 @@ for _env_key, _env_value in {
     "AGENT_LLM_API_KEY": "test-agent-key",
     "AGENT_LLM_MODEL": "test-agent-model",
     "API_AUTH_ENABLED": "false",
+    "WORK_CITATION_TRACKING_ENABLED": "true",
     "API_AUTH_TOKEN_MAP_JSON": "[]",
     "NACOS_PASSWORD": "",
     "NACOS_ACCESS_TOKEN": "",
@@ -194,6 +200,46 @@ def client(session_factory) -> Generator[TestClient, None, None]:
         app.dependency_overrides.clear()
         collection_service.reset_runtime()
         shutdown_id_generator()
+
+
+@pytest.fixture
+def auth_enabled_client(session_factory, monkeypatch):
+    """启用 API 鉴权并提供隔离租户的公共测试客户端。"""
+    monkeypatch.setenv("APP_DEBUG", "false")
+    monkeypatch.setenv("API_AUTH_ENABLED", "true")
+    monkeypatch.setenv("API_AUTH_TOKEN_MAP_JSON", _AUTH_TOKEN_MAP)
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+    from app.core.database import get_db
+    from app.geo_generate.api.deps import get_knowledge_base_client
+    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+    from app.geo_monitoring.services import collection as collection_service
+    from app.main import create_app
+
+    app = create_app()
+    collection_service.configure_runtime(
+        collection_service.build_default_runtime(session_factory=session_factory)
+    )
+
+    def override_get_db():
+        session = session_factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_knowledge_base_client] = (
+        lambda: FakeKnowledgeBaseClient()
+    )
+    try:
+        with TestClient(app, raise_server_exceptions=False) as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.clear()
+        collection_service.reset_runtime()
+        get_settings.cache_clear()
 
 
 @pytest.fixture

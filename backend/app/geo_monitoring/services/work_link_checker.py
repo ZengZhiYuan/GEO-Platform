@@ -1,0 +1,556 @@
+"""受控作品链接检查、逐跳 SSRF 防护与网页元数据提取。"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import socket
+from functools import lru_cache
+from threading import BoundedSemaphore
+from time import monotonic
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from html.parser import HTMLParser
+from typing import Callable
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
+
+from app.core.config import get_settings
+from app.core.database import SessionLocal
+from app.core.timezone import now_store, to_store
+from app.geo_monitoring.models import TrackedWork, TrackedWorkUrlAlias
+from app.geo_monitoring.models import DomainSourceType
+from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
+
+
+_PUBLISHED_AT_SOURCE_PRIORITY = {
+    "html_meta": 1,
+    "open_graph": 2,
+    "json_ld": 3,
+    "article_record": 4,
+}
+_MIN_PUBLISHED_AT = datetime(1990, 1, 1)
+_PUBLISHED_AT_FUTURE_TOLERANCE = timedelta(hours=24)
+
+
+class UnsafeWorkUrlError(ValueError):
+    """链接不满足公网 HTTP(S) 安全边界。"""
+
+
+@dataclass(frozen=True, slots=True)
+class WorkPageMetadata:
+    site_name: str | None = None
+    canonical_url: str | None = None
+    published_at: datetime | None = None
+    published_at_source: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkLinkFetchResult:
+    status_code: int
+    final_url: str
+    redirect_urls: tuple[str, ...]
+    metadata: WorkPageMetadata
+
+
+Resolver = Callable[..., list]
+
+
+@lru_cache(maxsize=8)
+def _link_check_semaphore(max_concurrency: int) -> BoundedSemaphore:
+    """限制单个 Worker 进程的外部链接检查并发。"""
+    return BoundedSemaphore(max_concurrency)
+
+
+def _require_global_address(raw_address: str) -> None:
+    try:
+        address = ipaddress.ip_address(raw_address.split("%", 1)[0])
+    except ValueError as exc:
+        raise UnsafeWorkUrlError("DNS 返回了无效 IP 地址") from exc
+    if not address.is_global:
+        raise UnsafeWorkUrlError("链接解析到非公网地址")
+
+
+def validate_public_http_url(
+    url: str,
+    *,
+    resolver: Resolver = socket.getaddrinfo,
+    resolve_dns: bool = True,
+) -> str:
+    """验证 URL 安全边界；可将 DNS 与 rebinding 校验委托给受控代理。"""
+    key = build_citation_url_match_key(url)
+    if key is None:
+        raise UnsafeWorkUrlError("链接必须是合法 HTTP(S) URL")
+    parsed = urlsplit(key.normalized_url)
+    if parsed.username is not None or parsed.password is not None:
+        raise UnsafeWorkUrlError("链接不能包含用户凭证")
+    hostname = parsed.hostname
+    if not hostname:
+        raise UnsafeWorkUrlError("链接缺少域名")
+    normalized_hostname = hostname.rstrip(".").lower()
+    if normalized_hostname == "localhost" or normalized_hostname.endswith(
+        (".local", ".internal", ".localhost")
+    ):
+        raise UnsafeWorkUrlError("链接域名属于内部地址")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if port not in {80, 443}:
+        raise UnsafeWorkUrlError("链接端口不在安全允许列表")
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        if not resolve_dns:
+            return url
+        try:
+            answers = resolver(hostname, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise UnsafeWorkUrlError("域名解析失败") from exc
+        addresses = {str(answer[4][0]) for answer in answers if len(answer) >= 5}
+        if not addresses:
+            raise UnsafeWorkUrlError("域名没有可用地址")
+        for address in addresses:
+            _require_global_address(address)
+    else:
+        raise UnsafeWorkUrlError("链接不能使用 IP 字面量")
+    return url
+
+
+class _MetadataParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.meta: dict[str, str] = {}
+        self.canonical_url: str | None = None
+        self.json_ld: list[str] = []
+        self._inside_json_ld = False
+        self._script_chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {str(name).lower(): value for name, value in attrs}
+        if tag.lower() == "meta":
+            key = (values.get("property") or values.get("name") or "").strip().lower()
+            content = (values.get("content") or "").strip()
+            if key and content and key not in self.meta:
+                self.meta[key] = content
+        elif tag.lower() == "link":
+            rel = (values.get("rel") or "").lower().split()
+            href = (values.get("href") or "").strip()
+            if "canonical" in rel and href and self.canonical_url is None:
+                self.canonical_url = href
+        elif tag.lower() == "script":
+            script_type = (values.get("type") or "").lower().split(";", 1)[0].strip()
+            if script_type == "application/ld+json":
+                self._inside_json_ld = True
+                self._script_chunks = []
+
+    def handle_data(self, data: str) -> None:
+        if self._inside_json_ld:
+            self._script_chunks.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._inside_json_ld:
+            self.json_ld.append("".join(self._script_chunks))
+            self._inside_json_ld = False
+            self._script_chunks = []
+
+
+def _parse_datetime(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    normalized = value.strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _same_normalized_domain(left_url: str, right_url: str) -> bool:
+    left = build_citation_url_match_key(left_url)
+    right = build_citation_url_match_key(right_url)
+    if left is None or right is None:
+        return False
+    return (
+        urlsplit(left.normalized_url).hostname
+        == urlsplit(right.normalized_url).hostname
+    )
+
+
+def _should_update_published_at(
+    work: TrackedWork,
+    metadata: WorkPageMetadata,
+    *,
+    checked_at: datetime,
+) -> bool:
+    value = metadata.published_at
+    source = metadata.published_at_source
+    if value is None or source not in _PUBLISHED_AT_SOURCE_PRIORITY:
+        return False
+    stored_value = to_store(value)
+    if stored_value < _MIN_PUBLISHED_AT:
+        return False
+    if stored_value > checked_at + _PUBLISHED_AT_FUTURE_TOLERANCE:
+        return False
+    if work.published_at is None:
+        return True
+    return _PUBLISHED_AT_SOURCE_PRIORITY[source] > _PUBLISHED_AT_SOURCE_PRIORITY.get(
+        work.published_at_source or "", 0
+    )
+
+
+def _json_ld_objects(value: object):
+    """迭代遍历不可信 JSON-LD，避免深层输入耗尽 Python 调用栈。"""
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, dict):
+            yield current
+            graph = current.get("@graph")
+            if isinstance(graph, list):
+                pending.extend(reversed(graph))
+        elif isinstance(current, list):
+            pending.extend(reversed(current))
+
+
+def extract_html_metadata(
+    content: bytes, *, content_type: str | None
+) -> WorkPageMetadata:
+    """只做确定性元数据提取：JSON-LD > OpenGraph/article meta。"""
+    media_type = (content_type or "").lower()
+    if "html" not in media_type:
+        return WorkPageMetadata()
+    charset = "utf-8"
+    if "charset=" in media_type:
+        charset = media_type.split("charset=", 1)[1].split(";", 1)[0].strip()
+    try:
+        html = content.decode(charset, errors="replace")
+    except LookupError:
+        html = content.decode("utf-8", errors="replace")
+    parser = _MetadataParser()
+    parser.feed(html)
+
+    for block in parser.json_ld:
+        try:
+            value = json.loads(block)
+        except (json.JSONDecodeError, TypeError, RecursionError):
+            continue
+        for item in _json_ld_objects(value):
+            published = _parse_datetime(item.get("datePublished"))
+            if published is not None:
+                publisher = item.get("publisher")
+                publisher_name = (
+                    publisher.get("name") if isinstance(publisher, dict) else None
+                )
+                return WorkPageMetadata(
+                    site_name=(
+                        str(publisher_name).strip()
+                        if publisher_name
+                        else parser.meta.get("og:site_name")
+                    ),
+                    canonical_url=parser.canonical_url,
+                    published_at=published,
+                    published_at_source="json_ld",
+                )
+    published = _parse_datetime(
+        parser.meta.get("article:published_time")
+        or parser.meta.get("og:published_time")
+    )
+    published_at_source = "open_graph" if published else None
+    if published is None:
+        published = _parse_datetime(parser.meta.get("date"))
+        published_at_source = "html_meta" if published else None
+    return WorkPageMetadata(
+        site_name=parser.meta.get("og:site_name"),
+        canonical_url=parser.canonical_url,
+        published_at=published,
+        published_at_source=published_at_source,
+    )
+
+
+def fetch_work_page(url: str) -> WorkLinkFetchResult:
+    """通过受控代理抓取，禁止自动跳转并逐跳重新校验 URL/DNS。"""
+    settings = get_settings()
+    if not settings.WORK_TRACKING_LINK_CHECK_PROXY_URL:
+        raise RuntimeError("作品链接检查未配置受控出网代理")
+    if not settings.WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF:
+        raise RuntimeError("作品链接检查代理未声明具备 SSRF 与 DNS rebinding 防护")
+    current = url
+    redirects: list[str] = []
+    timeout_seconds = settings.WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS
+    deadline = monotonic() + timeout_seconds
+    timeout = httpx.Timeout(timeout_seconds)
+    with httpx.Client(
+        proxy=settings.WORK_TRACKING_LINK_CHECK_PROXY_URL,
+        timeout=timeout,
+        follow_redirects=False,
+        headers={"User-Agent": "GEO-Platform-WorkLinkChecker/1.0"},
+    ) as client:
+        for _ in range(settings.WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS + 1):
+            _raise_if_total_deadline_exceeded(deadline)
+            validate_public_http_url(current, resolve_dns=False)
+            with client.stream("GET", current) as response:
+                _raise_if_total_deadline_exceeded(deadline)
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    location = response.headers.get("location")
+                    if not location:
+                        return WorkLinkFetchResult(
+                            response.status_code,
+                            current,
+                            tuple(redirects),
+                            WorkPageMetadata(),
+                        )
+                    current = urljoin(current, location)
+                    validate_public_http_url(current, resolve_dns=False)
+                    redirects.append(current)
+                    continue
+                chunks: list[bytes] = []
+                size = 0
+                for chunk in response.iter_bytes():
+                    _raise_if_total_deadline_exceeded(deadline)
+                    size += len(chunk)
+                    if size > settings.WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES:
+                        raise ValueError("网页响应超过大小限制")
+                    chunks.append(chunk)
+                metadata = extract_html_metadata(
+                    b"".join(chunks),
+                    content_type=response.headers.get("content-type"),
+                )
+                return WorkLinkFetchResult(
+                    response.status_code,
+                    current,
+                    tuple(redirects),
+                    metadata,
+                )
+    raise ValueError("网页跳转次数超过限制")
+
+
+def _raise_if_total_deadline_exceeded(deadline: float) -> None:
+    if monotonic() >= deadline:
+        raise TimeoutError("作品链接检查超过总时限")
+
+
+def _add_alias_if_available(db, work: TrackedWork, url: str, alias_type: str) -> None:
+    key = build_citation_url_match_key(url)
+    if key is None:
+        return
+    existing = db.execute(
+        select(TrackedWorkUrlAlias).where(
+            TrackedWorkUrlAlias.project_id == work.project_id,
+            TrackedWorkUrlAlias.url_match_version == key.version,
+            TrackedWorkUrlAlias.url_match_hash == key.sha256,
+            TrackedWorkUrlAlias.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return
+    alias = TrackedWorkUrlAlias(
+        project_id=work.project_id,
+        work_id=work.id,
+        alias_type=alias_type,
+        url=url,
+        normalized_url=key.normalized_url,
+        url_match_version=key.version,
+        url_match_hash=key.sha256,
+        discovered_at=now_store(),
+        tenant_id=work.tenant_id,
+        created_by=work.created_by,
+        updated_by=work.updated_by,
+    )
+    try:
+        with db.begin_nested():
+            db.add(alias)
+            db.flush()
+    except IntegrityError:
+        # 并发检查可能同时发现同一 URL。唯一索引是最终裁决者；保存点只
+        # 回滚冲突别名，不得让作品状态、检查时间等同一任务结果整体丢失。
+        existing = db.execute(
+            select(TrackedWorkUrlAlias).where(
+                TrackedWorkUrlAlias.project_id == work.project_id,
+                TrackedWorkUrlAlias.url_match_version == key.version,
+                TrackedWorkUrlAlias.url_match_hash == key.sha256,
+                TrackedWorkUrlAlias.is_deleted.is_(False),
+            )
+        ).scalar_one_or_none()
+        if existing is None:
+            raise
+
+
+def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> None:
+    """Actor 服务入口；外部请求结束后以短事务幂等写回。"""
+    settings = get_settings()
+    if not (
+        settings.WORK_CITATION_TRACKING_ENABLED
+        and settings.WORK_TRACKING_LINK_CHECK_ENABLED
+    ):
+        return
+    claim_at = now_store()
+    lease_seconds = max(
+        300,
+        settings.WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS
+        * (settings.WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS + 1)
+        * 4
+        + 60,
+    )
+    lease_until = claim_at + timedelta(seconds=lease_seconds)
+    claim_conditions = [
+        TrackedWork.id == work_id,
+        TrackedWork.is_deleted.is_(False),
+    ]
+    if dispatch_token is None:
+        claim_conditions.extend(
+            [
+                TrackedWork.link_check_dispatch_token.is_(None),
+                or_(
+                    TrackedWork.next_check_at.is_(None),
+                    TrackedWork.next_check_at <= claim_at,
+                ),
+            ]
+        )
+    else:
+        claim_conditions.append(TrackedWork.link_check_dispatch_token == dispatch_token)
+    with SessionLocal() as db:
+        claimed = db.execute(
+            update(TrackedWork)
+            .where(*claim_conditions)
+            .values(next_check_at=lease_until, link_check_dispatch_token=None)
+            .returning(
+                TrackedWork.source_url,
+                TrackedWork.url_match_version,
+                TrackedWork.url_match_hash,
+                TrackedWork.link_status,
+                TrackedWork.consecutive_failures,
+            )
+        ).one_or_none()
+        db.commit()
+        if claimed is None:
+            return
+        source_url = str(claimed[0])
+        expected_version = int(claimed[1])
+        expected_hash = str(claimed[2])
+        previous_status = str(claimed[3])
+        previous_failures = int(claimed[4])
+
+    checked_at = now_store()
+    try:
+        with _link_check_semaphore(settings.WORK_TRACKING_LINK_CHECK_MAX_CONCURRENCY):
+            result = fetch_work_page(source_url)
+        error_code = None
+    except UnsafeWorkUrlError:
+        result = None
+        error_code = "unsafe_url"
+    except (httpx.HTTPError, OSError, ValueError, RuntimeError):
+        result = None
+        error_code = "request_failed"
+
+    with SessionLocal() as db:
+        work = db.execute(
+            select(TrackedWork).where(
+                TrackedWork.id == work_id,
+                TrackedWork.is_deleted.is_(False),
+            )
+        ).scalar_one_or_none()
+        if (
+            work is None
+            or work.url_match_version != expected_version
+            or work.url_match_hash != expected_hash
+            or work.next_check_at != lease_until
+        ):
+            return
+        work.last_checked_at = checked_at
+        work.check_error_code = error_code
+        work.next_check_at = checked_at + timedelta(
+            hours=settings.WORK_TRACKING_LINK_CHECK_RECHECK_HOURS
+        )
+        if result is None:
+            work.consecutive_failures = previous_failures + 1
+            if error_code == "unsafe_url":
+                work.link_status = "invalid"
+            elif work.consecutive_failures >= 3:
+                work.link_status = "unknown"
+            else:
+                work.link_status = previous_status
+            db.commit()
+            return
+        work.last_http_status = result.status_code
+        work.resolved_url = result.final_url
+        if result.status_code in {404, 410}:
+            work.consecutive_failures = previous_failures + 1
+            if previous_status == "normal" and work.consecutive_failures < 2:
+                work.link_status = "normal"
+            else:
+                work.link_status = "invalid"
+        elif 200 <= result.status_code < 300 or result.status_code in {
+            401,
+            403,
+            405,
+            429,
+        }:
+            work.link_status = "normal"
+            work.consecutive_failures = 0
+        else:
+            work.consecutive_failures = previous_failures + 1
+            work.link_status = (
+                "unknown" if work.consecutive_failures >= 3 else previous_status
+            )
+
+        if 200 <= result.status_code < 300:
+            final_is_same_site = _same_normalized_domain(source_url, result.final_url)
+            accepted_canonical: str | None = None
+            if final_is_same_site and result.metadata.canonical_url:
+                canonical = urljoin(result.final_url, result.metadata.canonical_url)
+                if _same_normalized_domain(source_url, canonical):
+                    try:
+                        validate_public_http_url(canonical, resolve_dns=False)
+                    except UnsafeWorkUrlError:
+                        pass
+                    else:
+                        accepted_canonical = canonical
+                        _add_alias_if_available(db, work, canonical, "canonical")
+            work.canonical_url = accepted_canonical
+            if final_is_same_site and result.metadata.site_name:
+                work.source_name = result.metadata.site_name[:255]
+            if final_is_same_site and _should_update_published_at(
+                work, result.metadata, checked_at=checked_at
+            ):
+                work.published_at = to_store(result.metadata.published_at)
+                work.published_at_source = result.metadata.published_at_source
+            for redirect_url in result.redirect_urls:
+                if _same_normalized_domain(source_url, redirect_url):
+                    _add_alias_if_available(db, work, redirect_url, "redirect")
+            effective_key = build_citation_url_match_key(
+                accepted_canonical
+                or (result.final_url if final_is_same_site else source_url)
+            )
+            if effective_key is not None:
+                effective_domain = urlsplit(effective_key.normalized_url).hostname
+                if effective_domain:
+                    work.normalized_domain = effective_domain.lower()
+            domain_row = db.execute(
+                select(DomainSourceType).where(
+                    DomainSourceType.domain == work.normalized_domain,
+                    DomainSourceType.is_deleted.is_(False),
+                )
+            ).scalar_one_or_none()
+            if domain_row is not None:
+                work.source_type = domain_row.source_type
+                work.source_classifier_version = domain_row.classifier_version
+                # SessionLocal 关闭 autoflush；先持久化当前作品的新域名/分类，避免后续
+                # bulk UPDATE 的会话同步用数据库旧值覆盖当前对象。
+                db.flush()
+                db.execute(
+                    update(TrackedWork)
+                    .where(
+                        TrackedWork.project_id == work.project_id,
+                        TrackedWork.normalized_domain == work.normalized_domain,
+                        TrackedWork.tenant_id.is_not_distinct_from(work.tenant_id),
+                        TrackedWork.is_deleted.is_(False),
+                    )
+                    .values(
+                        source_type=domain_row.source_type,
+                        source_classifier_version=domain_row.classifier_version,
+                    )
+                )
+        db.commit()

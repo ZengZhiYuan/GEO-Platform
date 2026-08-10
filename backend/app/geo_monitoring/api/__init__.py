@@ -30,6 +30,9 @@ from app.geo_monitoring.api.reports import router as reports_router
 from app.geo_monitoring.api.runs import router as runs_router
 from app.geo_monitoring.api.schedules import router as schedules_router
 from app.geo_monitoring.api.source_analysis import router as source_analysis_router
+from app.geo_monitoring.api.work_citation_tracking import (
+    router as work_citation_tracking_router,
+)
 from app.geo_monitoring.api.analysis_filter_options import (
     router as analysis_filter_options_router,
 )
@@ -61,6 +64,7 @@ _SUB_ROUTERS = (
     dashboard_router,
     reports_router,
     provider_brand_analysis_router,
+    work_citation_tracking_router,
 )
 
 _PUBLIC_SUB_ROUTERS = (provider_callbacks_router,)

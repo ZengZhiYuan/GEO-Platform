@@ -1,7 +1,7 @@
 # AI 应用监测 API 接口文档
 
 > 文档依据当前后端源码整理（`backend/app/api/router.py`、`backend/app/main.py`、`backend/app/geo_monitoring/api/`）。  
-> 更新日期：2026-07-30
+> 更新日期：2026-08-10
 > 在线 OpenAPI：`http://127.0.0.1:8000/docs`
 > 原型页面按钮与调用顺序见：`docs/原型功能_API映射整合精简版.md`
 
@@ -29,6 +29,7 @@
 - [18. 竞品分析](#18-竞品分析)
 - [19. 报告](#19-报告)
 - [20. 品牌情绪分析](#20-品牌情绪分析)
+- [21. 作品引用追踪](#21-作品引用追踪)
 - [附录 A：错误码](#附录-a错误码)
 - [附录 B：状态枚举](#附录-b状态枚举)
 
@@ -4733,6 +4734,49 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports" \
 
 ---
 
+## 21. 作品引用追踪
+
+作品引用追踪属于监测域，复用已通过完整性门禁的 `ObservationCitation` 事实，
+不创建新的 AI 采集任务。标准前缀为 `/api/geo-monitoring`，兼容前缀为
+`/api/v1/geo-monitoring`；旧 `/api/geo-generate/.../citation-tracking` 已删除并返回 HTTP 404。
+整组接口受普通 Bearer 鉴权、租户隔离和 `WORK_CITATION_TRACKING_ENABLED` 开关保护；开关关闭时返回 `40400`。
+
+### 21.1 接口矩阵
+
+以下路径均位于 `/projects/{project_id}/citation-tracking` 下：
+
+| 方法 | 相对路径 | 用途与主要返回 |
+| --- | --- | --- |
+| GET | `/summary` | 概览 KPI、信源排行、平台分布和实际数据范围 |
+| POST | `/works/batch` | 原子批量添加 1–100 个作品；任一行失败则整批不写入 |
+| GET | `/works` | 作品筛选、排序和分页，`page_size` 仅支持 10/20/50 |
+| POST | `/works/import` | 上传真实格式 `.xls`/`.xlsx` 并原子导入 |
+| GET | `/works/import-template?format=xls|xlsx` | 下载两列表头导入模板 |
+| GET | `/works/export` | 下载含作品汇总和引用明细两个工作表的 XLSX |
+| GET | `/works/{work_id}` | 作品指标、趋势、信源与平台明细 |
+| GET | `/works/{work_id}/citations` | 引用证据分页，`page_size` 1–100 |
+| DELETE | `/works/{work_id}` | 软删除作品及其 URL 别名 |
+
+### 21.2 查询、统计与状态口径
+
+- `summary`、`works`、`export`、详情和引用证据支持 `start_at` / `end_at`、`platform_codes`；两个时间边界必须同时提供、必须含时区，范围不超过 366 天。不传时按项目时区查询最近 7 个自然日。
+- 列表/导出另支持 `keyword`、`source_keyword`、`link_status=normal|invalid`；列表支持 `sort_by=created_at|first_cited_at` 与 `sort_order=asc|desc`。
+- 一次引用事件按“一个 eligible Observation 对一个作品”确定性去重；同一回答中 submitted、redirect、canonical 多个 URL 命中同一作品仍只计一次。统计由 SQL/Python 计算，LLM 不参与引用次数。
+- URL 通过版本化规范化键 `url_match_version + url_match_hash` 精确匹配；存量引用哈希未完成回填前不得启用功能。
+- 作品链接状态为 `checking`、`normal`、`invalid`、`unknown`。链接检查由独立 `work_tracking` 队列异步执行；业务接口不等待公网请求。
+
+### 21.3 批量、文件与安全限制
+
+- 批量和导入在当前项目内按规范化 URL 去重；冲突返回 HTTP 409 + `40944`，格式/字段问题返回 `42215` 并附首个错误的 `row_no`、`field`、`reason/message`。
+- 导入限制由 `WORK_TRACKING_IMPORT_MAX_*` 配置控制；拒绝宏、公式、外链、加密、合并单元格、嵌入对象及压缩炸弹特征。
+- 导出受作品数和引用事件数上限保护，超限返回 HTTP 409 + `40945`。
+- 链接检查仅经声明具备 SSRF、DNS rebinding 和不可续期硬墙钟超时能力的受控代理出网；Worker 本地校验协议、凭证、端口和内部域名。
+
+完整字段、TypeScript 类型、文件处理和页面刷新顺序见
+[作品引用追踪前端对接接口文档](./geo-monitor/作品引用追踪前端对接接口文档.md)。
+
+---
+
 ## 附录 A：错误码
 
 | code | HTTP | 说明 |
@@ -4768,7 +4812,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports" \
 | `40067` | 200 | trends：`brand_comprehensive_rank` 必须指定 `brand_id` 或 `brand_ids` |
 | `40068` | 200 | **已废止**：原「trends：`brand_comprehensive_rank` 不支持 `platform_code` 或 `platform_codes` 过滤」。综合排名现支持单平台/多平台组合查询，合法的平台过滤不再触发该错误码（详见 §15.3） |
 | `40320` | 403 | 报告预览已关闭（`REPORT_PREVIEW_ENABLED=false`） |
-| `40400` | 200 | 资源不存在（项目/品牌/运行等） |
+| `40400` | 200 | 资源不存在（项目/品牌/运行/追踪作品等），或作品引用追踪功能未启用 |
 | `40420` | 404 | 报告不存在 |
 | `40901` | 409 | 无可用提示词 |
 | `40902` | 409 | 无可用平台 |
@@ -4784,9 +4828,12 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports" \
 | `40921` | 409 | 报告未生成完成，不可下载 |
 | `40922` | 409 | OSS 报告下载暂未支持（新 OSS-only 报告；历史本地报告仍可下载） |
 | `40930` | 200 | 历史分析事实不可恢复（持久化与原始事实皆缺失，缺失 `run_id` 在 message 中列出）；dashboard / competitor-analysis / conversation-questions / source-analysis 在 daily-latest 聚合时遇到不可恢复 Run 抛出 |
+| `40944` | 409 | 作品 URL 在本批次或当前项目内重复，或被并发请求先行添加 |
+| `40945` | 409 | 作品引用追踪导出超过作品数或引用事件数上限 |
 | `40401` | 200 | Provider 回调找不到对应 QueryTask |
 | `42200` | 422 | 对话记录：`contains_brand` 快照跨平台不一致，无法判定该问题是否为品牌导向（需历史修复） |
 | `42201` | 200 | Provider 回调 payload 非法 |
+| `42215` | 200 | 作品批次或 XLS/XLSX 导入校验失败；`data.errors[]` 返回行号与字段信息 |
 | `50210` | 200 | 模力指数区域列表上游不可用 |
 | `50301` | 503 | Agent LLM 配置不完整 |
 | `50302` | 503 | AI 竞品生成失败或未启用 |
@@ -4810,6 +4857,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports" \
 | 报告类型 | `single_run`、`weekly`、`monthly`、`quarterly`、`yearly` |
 | 报告状态 | `pending`、`generating`、`completed`、`failed` |
 | 模力指数截图策略 | `0` 不截、`1` 截图、`2` 提及截图（项目级可 `null` 继承全局默认） |
+| 作品链接状态 | `checking`、`normal`、`invalid`、`unknown` |
 
 ---
 

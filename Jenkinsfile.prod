@@ -58,7 +58,7 @@ pipeline {
         booleanParam(
             name: 'RUN_TESTS',
             defaultValue: false,
-            description: '是否在构建生产镜像前运行后端监测域回归测试。'
+            description: '是否在构建生产镜像前运行完整后端回归测试。'
         )
         string(
             name: 'PROD_HOST',
@@ -160,7 +160,7 @@ COPY backend/requirements.txt backend/requirements-dev.txt ./backend/
 RUN pip install -r backend/requirements.txt -r backend/requirements-dev.txt
 COPY backend ./backend
 WORKDIR /app/backend
-CMD ["python", "-m", "pytest", "-q", "tests/geo_monitoring"]
+CMD ["python", "-m", "pytest", "-q", "tests"]
 """
                 writeFile file: 'Dockerfile.ci.dockerignore', text: """.git
 .agents
@@ -232,6 +232,7 @@ sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
                 script {
                     def restartServices = [
                         'worker-collection',
+                        'worker-work-tracking',
                         'worker-analysis',
                         'worker-report',
                         'worker-analytics-cache',
