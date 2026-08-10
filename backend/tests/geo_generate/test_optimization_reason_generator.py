@@ -18,6 +18,7 @@ from app.geo_generate.services.optimization_reason_evidence import (
 )
 from app.geo_generate.services.optimization_reason_prompt import (
     OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
+    ReasonModelOutput,
     ReasonValidationError,
     build_reason_prompts,
     build_reason_retry_user_prompt,
@@ -168,20 +169,22 @@ class FakeGenerateLlm:
         self.calls: list[dict[str, Any]] = []
         self._outputs = list(outputs)
 
-    def generate_text(
+    def generate_parsed(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
+        response_format: type[ReasonModelOutput],
         temperature: float | None = None,
         max_tokens: int | None = None,
-    ) -> str:
+    ) -> ReasonModelOutput:
         self.calls.append(
             {
                 "system_prompt": system_prompt,
                 "user_prompt": user_prompt,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
+                "response_format": response_format,
             }
         )
         if not self._outputs:
@@ -189,7 +192,20 @@ class FakeGenerateLlm:
         item = self._outputs.pop(0)
         if isinstance(item, BaseException):
             raise item
-        return str(item)
+        if isinstance(item, response_format):
+            return item
+        if isinstance(item, dict):
+            return response_format.model_validate(item)
+        if isinstance(item, str):
+            try:
+                return response_format.model_validate(json.loads(item))
+            except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                raise GenerateLlmError(
+                    "structured output parse failed",
+                    retryable=False,
+                    code="parse_error",
+                ) from exc
+        raise AssertionError(f"FakeGenerateLlm: unsupported output type {type(item)}")
 
 
 def _assert_sanitized(exc: BusinessException, *, forbidden: list[str]) -> None:
@@ -272,11 +288,10 @@ def test_generator_retries_same_prompt_after_transient_error():
 @pytest.mark.parametrize(
     "invalid_first",
     [
-        "not-a-json{{{",
         _succeeded_raw(evidence_observation_ids=[99999, 90002]),
-        _succeeded_raw(optimization_reason=("啊" * 60) + "。"),
+        _succeeded_raw(optimization_reason=("啊" * 120) + "。"),
     ],
-    ids=["invalid_json", "unknown_evidence", "reason_61_chars"],
+    ids=["unknown_evidence", "reason_121_chars"],
 )
 def test_generator_correction_retry_includes_full_first_output(invalid_first: str):
     from app.geo_generate.services.optimization_reason import (
@@ -305,12 +320,32 @@ def test_generator_correction_retry_includes_full_first_output(invalid_first: st
     assert model == "fake-model"
     assert len(fake_llm.calls) == 2
     assert sleeps == []
-    assert invalid_first in fake_llm.calls[1]["user_prompt"]
+    # 修正重试携带首次结构化输出的 JSON 文本
+    assert "candidate_causes" in fake_llm.calls[1]["user_prompt"]
     assert fake_llm.calls[1]["system_prompt"] == first_prompt.system
     assert prompt["system"] == first_prompt.system
     assert prompt["user"] == fake_llm.calls[1]["user_prompt"]
     assert prompt["user"] != first_prompt.user
     assert "【上一次无效输出】" in prompt["user"]
+    assert fake_llm.calls[0]["response_format"] is ReasonModelOutput
+
+
+def test_generator_parse_error_does_not_use_correction_retry():
+    from app.geo_generate.services.optimization_reason import (
+        LlmOptimizationReasonGenerator,
+    )
+
+    ctx = _base_issue_context()
+    fake_llm = FakeGenerateLlm(["not-a-json{{{", _succeeded_raw()])
+    generator = LlmOptimizationReasonGenerator(
+        fake_llm,
+        sleep=lambda _: None,
+        retry_delay_seconds=0,
+    )
+    with pytest.raises(BusinessException) as exc_info:
+        generator.generate(ctx)
+    assert len(fake_llm.calls) == 1
+    assert exc_info.value.message == "优化理由生成服务不可用"
 
 
 # --- Step 4: 最大两次与不可重试 ---
@@ -323,10 +358,11 @@ def test_generator_never_calls_more_than_twice():
 
     ctx = _base_issue_context()
     answer_a = ctx["observations"][0].answer_text
+    second_bad = _succeeded_raw(evidence_observation_ids=[99999, 90002])
     fake_llm = FakeGenerateLlm(
         [
             GenerateLlmError("timeout", retryable=True, code="timeout"),
-            "still-not-json",
+            second_bad,
             _succeeded_raw(),  # 若第三次被调用会成功，测试应失败
         ]
     )
@@ -344,7 +380,7 @@ def test_generator_never_calls_more_than_twice():
     assert len(fake_llm._outputs) == 1  # 第三次从未消费
     _assert_sanitized(
         exc_info.value,
-        forbidden=[answer_a, "still-not-json", "https://", "sk-fake"],
+        forbidden=[answer_a, "99999", "https://", "sk-fake"],
     )
 
 
@@ -431,23 +467,45 @@ def test_retry_prompt_over_limit_does_not_call_second_time(monkeypatch):
 
     ctx = _base_issue_context()
     first_prompt = build_reason_prompts(ctx)
-    # 使修正 Prompt 必然超限
-    invalid_output = "X" * 2_000
+    # 业务校验失败后的修正 Prompt 因巨大 cause 字段必然超限
+    invalid_first = json.dumps(
+        {
+            "analysis_status": "succeeded",
+            "candidate_causes": [
+                {
+                    "cause_type": "competitor_focus",
+                    "cause": "X" * 2_000,
+                    "platform_codes": ["deepseek", "doubao"],
+                    "evidence_observation_ids": [99999, 90002],
+                }
+            ],
+            "selected_cause_index": 0,
+            "selection_type": "common",
+            "optimization_reason": "各待优化平台的回答主要推荐其他品牌。",
+        },
+        ensure_ascii=False,
+    )
+    invalid_dump = ReasonModelOutput.model_validate(
+        json.loads(invalid_first)
+    ).model_dump_json(ensure_ascii=False)
     assert (
         len(first_prompt.system)
         + len(
             build_reason_retry_user_prompt(
                 base_user_prompt=first_prompt.user,
-                invalid_output=invalid_output,
+                invalid_output=invalid_dump,
                 errors=(
-                    ReasonValidationError(code="invalid_json", message="不是合法 JSON"),
+                    ReasonValidationError(
+                        code="unknown_observation",
+                        message="未知回答证据编号：99999",
+                    ),
                 ),
             )
         )
         > limit
     )
 
-    fake_llm = FakeGenerateLlm([invalid_output, _succeeded_raw()])
+    fake_llm = FakeGenerateLlm([invalid_first, _succeeded_raw()])
     sleeps: list[float] = []
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
@@ -461,7 +519,7 @@ def test_retry_prompt_over_limit_does_not_call_second_time(monkeypatch):
     assert sleeps == []
     _assert_sanitized(
         exc_info.value,
-        forbidden=[invalid_output, ctx["observations"][0].answer_text],
+        forbidden=["X" * 50, ctx["observations"][0].answer_text],
     )
 
 
@@ -471,8 +529,8 @@ def test_two_failures_raise_sanitized_business_error():
     )
 
     secret_answer = "SECRET_ANSWER_BODY_DO_NOT_LEAK"
-    first_bad = "FIRST_BAD_OUTPUT_DO_NOT_LEAK{{{ "
-    second_bad = "SECOND_BAD_OUTPUT_DO_NOT_LEAK"
+    first_bad = _succeeded_raw(evidence_observation_ids=[99991, 90002])
+    second_bad = _succeeded_raw(evidence_observation_ids=[99992, 90002])
     fake_url = "https://evil.example/path"
     fake_key = "sk-fake-leak-key"
 
@@ -491,7 +549,7 @@ def test_two_failures_raise_sanitized_business_error():
     assert len(fake_llm.calls) == 2
     _assert_sanitized(
         exc_info.value,
-        forbidden=[secret_answer, first_bad, second_bad, fake_url, fake_key],
+        forbidden=[secret_answer, "99991", "99992", fake_url, fake_key],
     )
 
 

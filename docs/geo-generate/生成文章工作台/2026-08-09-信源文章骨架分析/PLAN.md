@@ -903,7 +903,7 @@ Run: `backend/.venv/bin/python -m pytest backend/tests/geo_generate/skeleton/tes
 
 - [ ] **Step 3: 实现 run 创建**
 
-`create_skeleton_run` 先加载 `MonitorProject` 并校验未软删除，将 `project.tenant_id` 写入 run；窗口为 `[now-window_days, now)`；params 快照包含分类/Agent 模型、并发、步数、httpx/Playwright 超时、HTML/正文上限与 prompt version。函数 flush 不 commit。
+`create_skeleton_run` 先加载 `MonitorProject` 并校验未软删除，将 `project.tenant_id` 快照写入 run（允许 `NULL`，不因租户未配置拒绝）；窗口为 `[now-window_days, now)`；params 快照包含分类/Agent 模型、并发、步数、httpx/Playwright 超时、HTML/正文上限与 prompt version。函数 flush 不 commit。
 
 - [ ] **Step 4: 实现 pipeline 事务与资源边界**
 

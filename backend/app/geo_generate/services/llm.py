@@ -5,11 +5,15 @@
 
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Any, TypeVar
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, RateLimitError
+from pydantic import BaseModel, ValidationError
 
 from app.core.config import Settings, get_settings
+
+TModel = TypeVar("TModel", bound=BaseModel)
 
 
 class GenerateLlmError(Exception):
@@ -151,3 +155,83 @@ class GenerateLlm:
         if content is None:
             raise GenerateLlmError("LLM response content is empty")
         return str(content)
+
+    def generate_parsed(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_format: type[TModel],
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> TModel:
+        """json_object + 系统提示注入 JSON Schema，再用 Pydantic 校验。
+
+        兼容不支持 json_schema / ``chat.completions.parse`` 的模型；
+        messages 中保证含 ``json``，满足部分网关对 json_object 的硬性要求。
+        """
+        system_with_schema = _system_prompt_with_json_schema(
+            system_prompt, response_format
+        )
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": system_with_schema},
+                {"role": "user", "content": user_prompt},
+            ],
+            "response_format": {"type": "json_object"},
+        }
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+
+        try:
+            completion = self._client.chat.completions.create(**kwargs)
+        except GenerateLlmError:
+            raise
+        except Exception as exc:
+            raise _wrap_sdk_exception(exc) from exc
+
+        try:
+            content = completion.choices[0].message.content
+        except (AttributeError, IndexError, TypeError) as exc:
+            raise GenerateLlmError(
+                "LLM response missing message content",
+                retryable=False,
+                code="parse_error",
+            ) from exc
+
+        if content is None or not str(content).strip():
+            raise GenerateLlmError(
+                "LLM response content is empty",
+                retryable=False,
+                code="parse_error",
+            )
+
+        try:
+            return response_format.model_validate_json(str(content))
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise GenerateLlmError(
+                "LLM json_object failed schema validation",
+                retryable=False,
+                code="parse_error",
+            ) from exc
+
+
+def _system_prompt_with_json_schema(
+    system_prompt: str,
+    response_format: type[BaseModel],
+) -> str:
+    """在系统提示词末尾附加 JSON Schema，并要求仅输出符合该 schema 的 JSON 对象。"""
+    schema_text = json.dumps(
+        response_format.model_json_schema(),
+        ensure_ascii=False,
+        indent=2,
+    )
+    return (
+        f"{system_prompt.rstrip()}\n\n"
+        "必须只输出一个 JSON 对象（不要 Markdown 代码块或其他文字）。\n"
+        "JSON 对象必须符合以下 JSON Schema：\n"
+        f"{schema_text}"
+    )

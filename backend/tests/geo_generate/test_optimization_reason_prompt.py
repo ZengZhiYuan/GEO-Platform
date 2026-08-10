@@ -217,10 +217,12 @@ def _succeeded_output(
 def test_prompt_uses_natural_language_sections_not_json_input():
     ctx = _base_issue_context()
     prompt = build_reason_prompts(ctx)
-    assert OPTIMIZATION_REASON_PROMPT_VERSION == "optimization_reason_v1"
+    assert OPTIMIZATION_REASON_PROMPT_VERSION == "optimization_reason_v2"
     assert OPTIMIZATION_REASON_MAX_INPUT_CHARS == 80_000
     assert OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS == 1_200
-    assert prompt.system.startswith("Prompt-Version: optimization_reason_v1")
+    assert prompt.system.startswith("Prompt-Version: optimization_reason_v2")
+    assert "最多 120 个字符" in prompt.system
+    assert "下钻优先" in prompt.system
     assert "【分析对象】" in prompt.user
     assert "【确定性平台结果】" in prompt.user
     assert "【AI 回答证据】" in prompt.user
@@ -578,6 +580,140 @@ def test_parse_rejects_dominant_when_common_candidate_exists():
     assert any(err.code == "selection_invalid" for err in exc_info.value.errors)
 
 
+def test_parse_rejects_brand_absence_when_specific_common_exists():
+    """有共同具体原因时不得选 brand_absence。"""
+    ctx = _base_issue_context()
+    raw = _succeeded_output(
+        cause_type="brand_absence",
+        cause="回答未提及目标品牌",
+        optimization_reason="各待优化平台的回答均未提及目标品牌。",
+        selected_cause_index=0,
+        extra_candidates=[
+            {
+                "cause_type": "competitor_focus",
+                "cause": "回答主要推荐竞品甲",
+                "platform_codes": ["deepseek", "doubao"],
+                "evidence_observation_ids": [90001, 90002],
+            }
+        ],
+    )
+    with pytest.raises(ReasonOutputValidationError) as exc_info:
+        parse_and_validate_reason_output(raw, issue_context=ctx)
+    assert any(err.code == "selection_invalid" for err in exc_info.value.errors)
+
+    ok = _succeeded_output(
+        cause_type="brand_absence",
+        cause="回答未提及目标品牌",
+        optimization_reason="各待优化平台的回答主要推荐竞品甲，目标品牌曝光不足。",
+        selected_cause_index=1,
+        extra_candidates=[
+            {
+                "cause_type": "competitor_focus",
+                "cause": "回答主要推荐竞品甲",
+                "platform_codes": ["deepseek", "doubao"],
+                "evidence_observation_ids": [90001, 90002],
+            }
+        ],
+    )
+    result = parse_and_validate_reason_output(ok, issue_context=ctx)
+    assert result.selected_cause_type == "competitor_focus"
+    assert result.selection_type == "common"
+
+
+def test_parse_prefers_specific_dominant_over_absence_common():
+    """具体候选仅 dominant 时，不得因 absence 全覆盖而锁死选 absence。"""
+    ctx = _base_issue_context()
+    # index0: absence common；index1: competitor 仅 deepseek
+    raw_bad = _succeeded_output(
+        cause_type="brand_absence",
+        cause="回答未提及目标品牌",
+        platform_codes=["deepseek", "doubao"],
+        evidence_observation_ids=[90001, 90002],
+        selection_type="common",
+        optimization_reason="各待优化平台的回答均未提及目标品牌。",
+        selected_cause_index=0,
+        extra_candidates=[
+            {
+                "cause_type": "competitor_focus",
+                "cause": "deepseek 回答主要推荐竞品甲",
+                "platform_codes": ["deepseek"],
+                "evidence_observation_ids": [90001],
+            }
+        ],
+    )
+    with pytest.raises(ReasonOutputValidationError) as exc_info:
+        parse_and_validate_reason_output(raw_bad, issue_context=ctx)
+    assert any(err.code == "selection_invalid" for err in exc_info.value.errors)
+
+    raw_ok = _succeeded_output(
+        cause_type="brand_absence",
+        cause="回答未提及目标品牌",
+        platform_codes=["deepseek", "doubao"],
+        evidence_observation_ids=[90001, 90002],
+        selection_type="dominant",
+        optimization_reason="部分待优化平台的回答主要推荐竞品甲。",
+        selected_cause_index=1,
+        extra_candidates=[
+            {
+                "cause_type": "competitor_focus",
+                "cause": "deepseek 回答主要推荐竞品甲",
+                "platform_codes": ["deepseek"],
+                "evidence_observation_ids": [90001],
+            }
+        ],
+    )
+    result = parse_and_validate_reason_output(raw_ok, issue_context=ctx)
+    assert result.selected_cause_type == "competitor_focus"
+    assert result.selection_type == "dominant"
+
+
+def test_parse_allows_brand_absence_when_only_absence_candidates():
+    """无下钻候选时允许兜底未提及。"""
+    ctx = _base_issue_context()
+    raw = _succeeded_output(
+        cause_type="brand_absence",
+        cause="回答未提及目标品牌",
+        optimization_reason="各待优化平台的回答均未提及目标品牌。",
+    )
+    result = parse_and_validate_reason_output(raw, issue_context=ctx)
+    assert result.selected_cause_type == "brand_absence"
+    assert result.selection_type == "common"
+
+
+def test_parse_rejects_generic_absence_reason_when_specific_selected():
+    ctx = _base_issue_context()
+    raw = _succeeded_output(
+        optimization_reason="各待优化平台的回答均未提及目标品牌。",
+    )
+    with pytest.raises(ReasonOutputValidationError) as exc_info:
+        parse_and_validate_reason_output(raw, issue_context=ctx)
+    assert any(err.code == "reason_too_generic" for err in exc_info.value.errors)
+    assert exc_info.value.terminal is False
+
+
+def test_parse_rejects_generic_sentiment_only_reason():
+    ctx = _base_issue_context()
+    raw = _succeeded_output(
+        cause_type="mixed_sentiment",
+        cause="回答对目标品牌褒贬不一",
+        optimization_reason="待优化平台的回答对目标品牌呈现明显褒贬不一。",
+    )
+    with pytest.raises(ReasonOutputValidationError) as exc_info:
+        parse_and_validate_reason_output(raw, issue_context=ctx)
+    assert any(err.code == "reason_too_generic" for err in exc_info.value.errors)
+
+
+def test_parse_allows_generic_absence_when_fallback_only():
+    ctx = _base_issue_context()
+    raw = _succeeded_output(
+        cause_type="brand_absence",
+        cause="回答未提及目标品牌",
+        optimization_reason="各待优化平台的回答均未提及目标品牌。",
+    )
+    result = parse_and_validate_reason_output(raw, issue_context=ctx)
+    assert result.optimization_reason == "各待优化平台的回答均未提及目标品牌。"
+
+
 def test_parse_applies_coverage_severity_evidence_tie_break():
     # 三平台待优化；两个候选覆盖数相同，应按最高严重度再按证据数决胜
     platform_results = [
@@ -713,25 +849,25 @@ def test_parse_insufficient_evidence_is_terminal():
     assert exc_info.value.terminal is True
 
 
-# --- Step 4: 60 字 / 单句 / 建议词 / 数值 ---
+# --- Step 4: 120 字 / 单句 / 建议词 / 数值 ---
 
 
-def test_reason_accepts_exactly_60_unicode_characters():
+def test_reason_accepts_exactly_120_unicode_characters():
     ctx = _base_issue_context()
-    # 固定前缀 + 填充至恰好 60（含句号）
-    prefix = "各待优化平台的回答主要推荐其他品牌，目标品牌曝光不足"
-    body = prefix + ("啊" * (59 - len(prefix))) + "。"
-    assert len(body) == 60
+    # 固定前缀 + 填充至恰好 120（含句号）
+    prefix = "各待优化平台的回答主要推荐竞品甲与竞品乙并缺少场景关联"
+    body = prefix + ("啊" * (119 - len(prefix))) + "。"
+    assert len(body) == 120
     raw = _succeeded_output(optimization_reason=body)
     result = parse_and_validate_reason_output(raw, issue_context=ctx)
-    assert len(result.optimization_reason) == 60
+    assert len(result.optimization_reason) == 120
 
 
-def test_reason_rejects_61_characters():
+def test_reason_rejects_over_120_unicode_characters():
     ctx = _base_issue_context()
-    prefix = "各待优化平台的回答主要推荐其他品牌，目标品牌曝光不足"
-    body = prefix + ("啊" * (60 - len(prefix))) + "。"
-    assert len(body) == 61
+    prefix = "各待优化平台的回答主要推荐竞品甲与竞品乙并缺少场景关联"
+    body = prefix + ("啊" * (120 - len(prefix))) + "。"
+    assert len(body) == 121
     raw = _succeeded_output(optimization_reason=body)
     with pytest.raises(ReasonOutputValidationError) as exc_info:
         parse_and_validate_reason_output(raw, issue_context=ctx)

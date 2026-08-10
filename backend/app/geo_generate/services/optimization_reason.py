@@ -11,12 +11,13 @@ from app.core.exceptions import BusinessException
 from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
 from app.geo_generate.services.optimization_reason_prompt import (
     OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
+    ReasonModelOutput,
     ReasonOutputValidationError,
     ReasonPromptBuildError,
     build_reason_prompts,
     build_reason_retry_user_prompt,
     check_reason_prompt_length,
-    parse_and_validate_reason_output,
+    validate_reason_model_output,
 )
 
 _REASON_ERROR_SUMMARIES: dict[str, str] = {
@@ -73,12 +74,13 @@ class LlmOptimizationReasonGenerator:
 
         system = first_prompt.system
         user = first_prompt.user
-        # 最多两次调用：瞬时错误同 Prompt 重试；无效输出修正重试；互不叠加第三次。
+        # 最多两次调用：瞬时错误同 Prompt 重试；业务校验失败修正重试；互不叠加第三次。
         for attempt in range(2):
             try:
-                raw = self._llm.generate_text(
+                model = self._llm.generate_parsed(
                     system_prompt=system,
                     user_prompt=user,
+                    response_format=ReasonModelOutput,
                     temperature=0,
                     max_tokens=OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
                 )
@@ -88,9 +90,10 @@ class LlmOptimizationReasonGenerator:
                     continue
                 raise _business_failure("reason_llm_unavailable") from exc
 
+            raw_for_retry = model.model_dump_json(ensure_ascii=False)
             try:
-                validated = parse_and_validate_reason_output(
-                    raw,
+                validated = validate_reason_model_output(
+                    model,
                     issue_context=issue_context,
                 )
             except ReasonOutputValidationError as exc:
@@ -99,7 +102,7 @@ class LlmOptimizationReasonGenerator:
                 if attempt == 0:
                     retry_user = build_reason_retry_user_prompt(
                         base_user_prompt=first_prompt.user,
-                        invalid_output=raw,
+                        invalid_output=raw_for_retry,
                         errors=exc.errors,
                     )
                     try:

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import json
-from typing import Protocol
+from typing import Protocol, TypeVar
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.geo_generate.article_types import (
     SKELETON_ARTICLE_TYPE_CODES,
@@ -15,20 +16,36 @@ from app.geo_generate.services.skeleton_citations import CitedUrl, SourceGroup
 CLASSIFICATION_PROMPT_VERSION = 1
 _QUOTED_TEXT_PROMPT_SAMPLES = 2
 
+TModel = TypeVar("TModel", bound=BaseModel)
 
-class _GenerateTextLlm(Protocol):
-    def generate_text(
+
+class ClassificationItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    index: int = Field(ge=0)
+    article_type_code: str
+
+
+class ClassificationBatchOutput(BaseModel):
+    """骨架 URL 分类批次结构化输出（OpenAI parse 目标）。"""
+
+    model_config = ConfigDict(extra="forbid")
+    classifications: list[ClassificationItem]
+
+
+class _GenerateParsedLlm(Protocol):
+    def generate_parsed(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
+        response_format: type[TModel],
         temperature: float | None = None,
         max_tokens: int | None = None,
-    ) -> str: ...
+    ) -> TModel: ...
 
 
 def classify_source_urls(
-    llm: _GenerateTextLlm,
+    llm: _GenerateParsedLlm,
     *,
     source: SourceGroup,
     batch_size: int,
@@ -48,7 +65,7 @@ def classify_source_urls(
 
 
 def _classify_batch(
-    llm: _GenerateTextLlm,
+    llm: _GenerateParsedLlm,
     *,
     source: SourceGroup,
     batch: list[CitedUrl],
@@ -57,12 +74,13 @@ def _classify_batch(
     user_prompt = _build_user_prompt(source=source, batch=batch)
     expected_n = len(batch)
 
-    # 最多两次：retryable 同 Prompt；非法输出携带首次完整输出修正；互不叠加第三次。
+    # 最多两次：retryable 同 Prompt；业务校验失败携带首次结构化输出修正；互不叠加第三次。
     for attempt in range(2):
         try:
-            raw = llm.generate_text(
+            model = llm.generate_parsed(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
+                response_format=ClassificationBatchOutput,
                 temperature=0,
             )
         except GenerateLlmError as exc:
@@ -70,14 +88,14 @@ def _classify_batch(
                 continue
             return [None] * expected_n
 
-        parsed = _parse_and_validate(raw, expected_n=expected_n)
+        parsed = _validate_classification_model(model, expected_n=expected_n)
         if parsed is not None:
             return parsed
 
         if attempt == 0:
             user_prompt = _build_correction_user_prompt(
-                base_user_prompt=user_prompt,
-                invalid_output=raw,
+                base_user_prompt=_build_user_prompt(source=source, batch=batch),
+                invalid_output=model.model_dump_json(ensure_ascii=False),
                 expected_n=expected_n,
             )
             continue
@@ -90,10 +108,8 @@ def _build_system_prompt() -> str:
     lines = [
         "你是 GEO 信源文章类型分类器。",
         "请根据每个 URL 的 url / title / quoted_text，从下列 12 类中选择唯一 article_type_code。",
-        "必须只从清单选择 code，禁止自造类型；输出严格 JSON，不要 Markdown。",
-        "输出格式：",
-        '{"classifications": [{"index": <int>, "article_type_code": "<code>"}, ...]}',
-        "index 为 User Prompt 中的 0-based 编号，必须齐全且不重复。",
+        "必须只从清单选择 code，禁止自造类型；按约定 schema 输出结构化结果。",
+        "classifications 必须恰好覆盖 User Prompt 中全部 0-based index，且不重复。",
         "",
         "文章类型清单：",
     ]
@@ -131,39 +147,30 @@ def _build_correction_user_prompt(
 ) -> str:
     return (
         f"{base_user_prompt}\n"
-        "上次输出无效。请只输出修正后的严格 JSON："
-        f'{{"classifications":[{{"index":0,"article_type_code":"<code>"}},...]}}；'
-        f"index 必须恰好覆盖 0..{expected_n - 1} 且不重复，"
+        "上次输出未通过业务校验。请重新输出完整结构化结果："
+        f"classifications 必须恰好覆盖 index 0..{expected_n - 1} 且不重复，"
         "article_type_code 必须属于系统提示中的 12 类白名单。\n"
         "上次完整输出：\n"
         f"{invalid_output}\n"
     )
 
 
-def _parse_and_validate(raw: str, *, expected_n: int) -> list[str | None] | None:
-    try:
-        data = json.loads(raw)
-    except (TypeError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    items = data.get("classifications")
-    if not isinstance(items, list) or len(items) != expected_n:
+def _validate_classification_model(
+    model: ClassificationBatchOutput,
+    *,
+    expected_n: int,
+) -> list[str | None] | None:
+    items = model.classifications
+    if len(items) != expected_n:
         return None
 
     by_index: dict[int, str] = {}
     for item in items:
-        if not isinstance(item, dict):
+        if item.article_type_code not in SKELETON_ARTICLE_TYPE_CODES:
             return None
-        index = item.get("index")
-        code = item.get("article_type_code")
-        if not isinstance(index, int) or isinstance(index, bool):
+        if item.index in by_index:
             return None
-        if not isinstance(code, str) or code not in SKELETON_ARTICLE_TYPE_CODES:
-            return None
-        if index in by_index:
-            return None
-        by_index[index] = code
+        by_index[item.index] = item.article_type_code
 
     expected_indexes = set(range(expected_n))
     if set(by_index) != expected_indexes:

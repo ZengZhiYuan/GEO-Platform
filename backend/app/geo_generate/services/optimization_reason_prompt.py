@@ -19,7 +19,8 @@ from app.geo_generate.services.optimization_reason_evidence import (
     ReasonSentimentEvidence,
 )
 
-OPTIMIZATION_REASON_PROMPT_VERSION = "optimization_reason_v1"
+OPTIMIZATION_REASON_PROMPT_VERSION = "optimization_reason_v2"
+OPTIMIZATION_REASON_MAX_CHARS = 120
 OPTIMIZATION_REASON_MAX_INPUT_CHARS = 80_000
 OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS = 1_200
 
@@ -39,15 +40,26 @@ _ADVICE_PHRASES = (
 )
 _SENTENCE_BREAKS = ("。", "！", "？", "!", "?", "；", ";")
 _SEVERITY_RANK = {"high": 3, "medium": 2, "low": 1}
+_GENERIC_REASON_PATTERNS = (
+    re.compile(
+        r"^(各|所有|多数|部分)?待优化平台的回答均?(未|没有|很少)提及目标品牌。$"
+    ),
+    re.compile(
+        r"^(各|所有|多数|部分)?待优化平台的回答对目标品牌仅进行中性描述，未形成正向表达。$"
+    ),
+    re.compile(
+        r"^(各|所有|多数|部分)?待优化平台的回答对目标品牌呈现明显褒贬不一。$"
+    ),
+)
 
 OPTIMIZATION_REASON_SYSTEM_PROMPT = """\
-Prompt-Version: optimization_reason_v1
+Prompt-Version: optimization_reason_v2
 
 你是 GEO 监测回答证据分析助手。
 
 【唯一任务】
 
-根据系统提供的确定性平台指标、AI 回答原文、已校验的品牌情绪证据和引用来源元数据，识别待优化平台在回答内容中呈现的共同原因或主导原因，并生成一句简洁的优化理由。
+根据系统提供的确定性平台指标、AI 回答原文、已校验的品牌情绪证据和引用来源元数据，识别待优化平台在回答内容中呈现的共同原因或主导原因，并生成一句简洁、可区分的内容诊断型优化理由。
 
 “原因”仅指监测回答中可直接观察和引用的内容模式，不代表对 AI 模型内部机制、训练数据、搜索排序机制或真实因果关系的判断。
 
@@ -64,7 +76,7 @@ Prompt-Version: optimization_reason_v1
 
 【候选原因】
 
-识别 1 至 5 个有直接证据支撑的候选原因。候选原因类型可使用：
+识别 1 至 5 个有直接证据支撑的候选原因。下列类型仅为示例，不限制你的分析维度；原文可证但未列举的模式必须使用 other_observed_pattern，并在 cause 中写清具体观察：
 
 - brand_absence：回答未提及或很少提及目标品牌；
 - competitor_focus：回答主要介绍或推荐其他品牌；
@@ -75,27 +87,35 @@ Prompt-Version: optimization_reason_v1
 - source_structure：引用来源结构中缺少目标品牌官方来源，或来源高度集中；
 - other_observed_pattern：其他可由回答原文直接证明的内容模式。
 
-每个候选原因必须给出原因类型、简短原因描述、支持该原因的待优化平台编码和回答证据编号。同一原因在一个待优化平台中至少有一条回答证据，才能将该平台计入原因覆盖范围。
+每个候选原因必须给出原因类型、简短原因描述、支持该原因的待优化平台编码和回答证据编号。同一原因在一个待优化平台中至少有一条回答证据，才能将该平台计入原因覆盖范围。cause 须写具体观察（如点名的竞品、缺失的场景词、来源类型），禁止只写空泛标签。
+
+【下钻优先】
+
+1. 若回答中能观察到竞品点名、场景/需求词缺失、信源结构、具体褒贬模式或其他可区分内容模式，必须把这些具体模式写入候选原因。
+2. 存在上述具体模式时，不得只选 brand_absence，也不得只输出“未提及/很少提及目标品牌”这类无可区分细节的理由。
+3. 纯 brand_absence / “未提及”仅在没有任何可下钻证据时作为兜底。
 
 【原因选择】
 
-1. 如果某个候选原因覆盖全部待优化平台，选择覆盖全部平台且证据最充分的原因，selection_type 使用 common。
-2. 如果不存在覆盖全部待优化平台的原因，选择覆盖待优化平台数量最多的原因，selection_type 使用 dominant。
-3. 覆盖平台数量相同时，依次选择覆盖平台中最高严重程度更高、然后不重复回答证据数量更多的原因。
-4. 不得为了形成共同原因而合并语义不同的内容模式。
-5. 如果没有任何可由回答原文或允许使用的引用元数据证明的原因，返回 insufficient_evidence，不生成优化理由。
+1. 先在「具体模式」候选中按下列规则选择；仅当不存在具体模式候选时，才可在纯未提及类中选择。
+2. 如果某个候选原因覆盖全部待优化平台，选择覆盖全部平台且证据最充分的原因，selection_type 使用 common。
+3. 如果不存在覆盖全部待优化平台的原因，选择覆盖待优化平台数量最多的原因，selection_type 使用 dominant。
+4. 覆盖平台数量相同时，依次选择覆盖平台中最高严重程度更高、然后不重复回答证据数量更多的原因。
+5. 不得为了形成共同原因而合并语义不同的内容模式。
+6. 如果没有任何可由回答原文或允许使用的引用元数据证明的原因，返回 insufficient_evidence，不生成优化理由。
 
 【优化理由】
 
 1. 只描述选中原因，不提供优化方法、行动建议或内容创作建议。
-2. 只输出一个自然语言句子，最多 60 个字符，以中文句号结束。
+2. 只输出一个自然语言句子，最多 120 个字符，以中文句号结束。
 3. 禁止换行、列表、Markdown、标题和解释性前缀。
 4. common 可以使用“各待优化平台”“所有待优化平台”等准确表述。
 5. dominant 覆盖超过半数待优化平台时使用“多数待优化平台”；覆盖未超过半数时使用“部分待优化平台”，不得夸大覆盖范围。
 6. 可以按需引用准确指标，但指标不能挤占主要原因描述，也不得修改输入数值。
 7. 不得出现“建议、应当、应该、可通过、需补充、需加强、优化方向”等建议性措辞。
 8. 优先使用“回答主要……”“回答集中……”“回答未……”等可观察表述，避免声称模型内部因果。
-9. 不得输出没有输入证据支持的品牌优势、用户需求、市场结论或引用内容。
+9. 有下钻证据时，句子必须包含至少一类可区分细节（来自输入的专名、场景/需求词、来源类型、具体评价模式等）；不得只复述提及率或情绪指标结论。
+10. 不得输出没有输入证据支持的品牌优势、用户需求、市场结论或引用内容。专名必须出现在输入证据中。
 
 【输出格式】
 
@@ -108,14 +128,14 @@ Prompt-Version: optimization_reason_v1
   "candidate_causes": [
     {
       "cause_type": "competitor_focus",
-      "cause": "回答主要介绍和推荐其他品牌",
+      "cause": "回答主要介绍和推荐其他品牌（如品牌A、品牌B）",
       "platform_codes": ["deepseek", "doubao"],
       "evidence_observation_ids": [90001, 90002]
     }
   ],
   "selected_cause_index": 0,
   "selection_type": "common",
-  "optimization_reason": "各待优化平台的回答主要推荐其他品牌，目标品牌曝光不足。"
+  "optimization_reason": "各待优化平台的回答主要推荐品牌A与品牌B，未将目标品牌与问题场景建立关联。"
 }
 
 证据不足时：
@@ -254,6 +274,26 @@ def build_reason_retry_user_prompt(
     return base_user_prompt + suffix
 
 
+def validate_reason_model_output(
+    model: ReasonModelOutput,
+    *,
+    issue_context: Mapping[str, Any],
+) -> ValidatedReasonOutput:
+    """对已结构化的 ReasonModelOutput 做业务校验（选因/理由句等）。"""
+    if model.analysis_status == "insufficient_evidence":
+        raise ReasonOutputValidationError(
+            [
+                ReasonValidationError(
+                    "insufficient_evidence",
+                    "模型返回证据不足，无法生成优化理由",
+                )
+            ],
+            terminal=True,
+        )
+
+    return _validate_succeeded_output(model, issue_context=issue_context)
+
+
 def parse_and_validate_reason_output(
     raw_output: str,
     *,
@@ -281,18 +321,7 @@ def parse_and_validate_reason_output(
             terminal=False,
         ) from exc
 
-    if model.analysis_status == "insufficient_evidence":
-        raise ReasonOutputValidationError(
-            [
-                ReasonValidationError(
-                    "insufficient_evidence",
-                    "模型返回证据不足，无法生成优化理由",
-                )
-            ],
-            terminal=True,
-        )
-
-    return _validate_succeeded_output(model, issue_context=issue_context)
+    return validate_reason_model_output(model, issue_context=issue_context)
 
 
 def _validate_succeeded_output(
@@ -375,10 +404,27 @@ def _validate_succeeded_output(
     selected_platforms = tuple(dict.fromkeys(selected.platform_codes))
     selected_coverage = set(selected_platforms)
 
-    common_indexes = [
+    # 下钻优先：存在具体模式候选时，选因池排除纯未提及；不得选中纯未提及
+    specific_indexes = [
         idx
         for idx, cand in enumerate(candidates)
-        if set(cand.platform_codes) == needs_codes and needs_codes
+        if not _is_pure_absence_cause(cand)
+    ]
+    pool_indexes = (
+        specific_indexes if specific_indexes else list(range(len(candidates)))
+    )
+    if specific_indexes and _is_pure_absence_cause(selected):
+        errors.append(
+            ReasonValidationError(
+                "selection_invalid",
+                "存在具体原因候选时不得选择纯未提及",
+            )
+        )
+
+    common_indexes = [
+        idx
+        for idx in pool_indexes
+        if set(candidates[idx].platform_codes) == needs_codes and needs_codes
     ]
     if common_indexes:
         if model.selection_type != "common":
@@ -425,13 +471,16 @@ def _validate_succeeded_output(
             )
         else:
             max_cov = max(
-                (len(set(c.platform_codes)) for c in candidates),
+                (
+                    len(set(candidates[idx].platform_codes))
+                    for idx in pool_indexes
+                ),
                 default=0,
             )
             dominant_indexes = [
                 idx
-                for idx, cand in enumerate(candidates)
-                if len(set(cand.platform_codes)) == max_cov
+                for idx in pool_indexes
+                if len(set(candidates[idx].platform_codes)) == max_cov
             ]
             allowed = _best_indexes(dominant_indexes, candidates, severities)
             if (
@@ -458,6 +507,13 @@ def _validate_succeeded_output(
     errors.extend(
         _validate_reason_metrics(reason, issue_context=issue_context, covered_count=len(selected_coverage))
     )
+    errors.extend(
+        _validate_reason_generic(
+            reason,
+            selected=selected,
+            candidates=candidates,
+        )
+    )
 
     if errors:
         raise ReasonOutputValidationError(errors, terminal=False)
@@ -469,6 +525,60 @@ def _validate_succeeded_output(
         selection_type=model.selection_type,
         optimization_reason=reason,
     )
+
+
+def _is_generic_reason_text(reason: str) -> bool:
+    text = reason.strip()
+    return any(pattern.fullmatch(text) for pattern in _GENERIC_REASON_PATTERNS)
+
+
+def _validate_reason_generic(
+    reason: str,
+    *,
+    selected: CandidateCause,
+    candidates: Sequence[CandidateCause],
+) -> list[ReasonValidationError]:
+    """有具体候选或选中具体原因时，拒绝仅复述指标的空话模板。"""
+    has_specific = any(not _is_pure_absence_cause(c) for c in candidates)
+    allow_absence_fallback = (
+        not has_specific and _is_pure_absence_cause(selected)
+    )
+    if allow_absence_fallback:
+        return []
+    if _is_generic_reason_text(reason):
+        return [
+            ReasonValidationError(
+                "reason_too_generic",
+                "优化理由缺少可区分的内容细节，不得只复述未提及或情绪结论",
+            )
+        ]
+    return []
+
+
+def _is_pure_absence_cause(cand: CandidateCause) -> bool:
+    """纯未提及类：brand_absence，或仅表达未提及/很少提及且无下钻细节的 other。"""
+    if cand.cause_type == "brand_absence":
+        return True
+    if cand.cause_type != "other_observed_pattern":
+        return False
+    cause = (cand.cause or "").strip()
+    if not cause:
+        return False
+    if not re.search(r"未提及|很少提及|没有提及", cause):
+        return False
+    detail_markers = (
+        "推荐",
+        "竞品",
+        "场景",
+        "信源",
+        "官方",
+        "负面",
+        "正面",
+        "褒贬",
+        "中性",
+        "关联",
+    )
+    return not any(marker in cause for marker in detail_markers)
 
 
 def _best_indexes(
@@ -498,9 +608,12 @@ def _validate_reason_text(reason: str) -> list[ReasonValidationError]:
             ReasonValidationError("reason_not_single_sentence", "优化理由为空")
         )
         return errors
-    if len(reason) > 60:
+    if len(reason) > OPTIMIZATION_REASON_MAX_CHARS:
         errors.append(
-            ReasonValidationError("reason_too_long", "优化理由超过 60 个字符")
+            ReasonValidationError(
+                "reason_too_long",
+                f"优化理由超过 {OPTIMIZATION_REASON_MAX_CHARS} 个字符",
+            )
         )
     if "\n" in reason:
         errors.append(

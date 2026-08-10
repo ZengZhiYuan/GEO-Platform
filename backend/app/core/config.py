@@ -383,8 +383,8 @@ class Settings(BaseSettings):
     GEO_GENERATE_LLM_BASE_URL: str = ""
     GEO_GENERATE_LLM_API_KEY: str = ""
     GEO_GENERATE_LLM_MODEL: str = ""
-    GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=120, gt=0)
-    GEO_GENERATE_OPTIMIZATION_REASON_ENABLED: bool = False
+    GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=300, gt=0)
+    GEO_GENERATE_OPTIMIZATION_REASON_ENABLED: bool = True
     GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS: int = Field(default=300, gt=0)
     GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=300, gt=0)
 
@@ -396,10 +396,10 @@ class Settings(BaseSettings):
     GEO_GENERATE_VECTORIZE_STALE_SECONDS: int = Field(default=300, gt=0)
 
     # 生成域信源文章骨架分析（LangGraph ReAct；凭证复用 GEO_GENERATE_LLM_*）
-    GEO_GENERATE_SKELETON_TOP_SOURCES: int = Field(default=30, gt=0)
+    GEO_GENERATE_SKELETON_TOP_SOURCES: int = Field(default=1, gt=0)
     GEO_GENERATE_SKELETON_WINDOW_DAYS: int = Field(default=30, gt=0)
     GEO_GENERATE_SKELETON_AGENT_CONCURRENCY: int = Field(default=5, gt=0)
-    GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE: int = Field(default=20, gt=0)
+    GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE: int = Field(default=200, gt=0)
     GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS: int = Field(default=20, gt=0)
     GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
     GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY: int = Field(default=2, gt=0)

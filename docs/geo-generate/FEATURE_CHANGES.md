@@ -1,5 +1,70 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-10 优化理由内容下钻（Prompt v2）
+
+### 变更摘要
+
+优化理由从「复述提及率/情绪结论」升级为内容下钻诊断：Prompt 升为 `optimization_reason_v2`，理由上限 120 字；选因在存在具体模式候选时禁止只选纯「未提及」；服务端新增 `reason_too_generic` 拦截空话模板（无下钻证据时仍允许 `brand_absence` 兜底）。落库与 API 形状不变；历史批次不自动重算。
+
+### 影响范围
+
+- 代码：`services/optimization_reason_prompt.py`
+- 测试：`test_optimization_reason_prompt.py`、`test_optimization_reason_generator.py`
+- 文档：`生成文章工作台/2026-08-10-优化理由内容下钻/`（SPEC/PLAN）；`2026-08-09-优化理由LLM生成/SPEC.md` 回改指针；本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_optimization_reason_prompt.py \
+  backend/tests/geo_generate/test_optimization_reason_generator.py
+```
+
+真实 LLM 复跑需显式 `--allow-real-llm` 授权，不作为默认验证。
+
+## 2026-08-10 骨架分析 Pipeline 增加阶段进度日志
+
+### 变更摘要
+
+`run_skeleton_pipeline` 补充 INFO 阶段进度日志（中文文案）：抢占、阶段 A/B/C、按信源/组合进度、finalize 计数摘要；异常只记异常类型。不记录 URL 正文、quoted_text、LLM key 或上游完整异常。同步联调脚本 `run_skeleton_analysis_project.py` 默认配置 INFO 日志输出。
+
+### 影响范围
+
+- 代码：`services/skeleton_pipeline.py`、`scripts/run_skeleton_analysis_project.py`
+- 测试：`skeleton/test_skeleton_pipeline.py`
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/skeleton/test_skeleton_pipeline.py
+```
+
+## 2026-08-10 GenerateLlm.generate_parsed 改为 json_object + Schema 提示
+
+### 变更摘要
+
+`GenerateLlm.generate_parsed` 不再调用 `chat.completions.parse` / json_schema；改为 `chat.completions.create` + `response_format={"type":"json_object"}`，并在系统提示词末尾注入目标 Pydantic 的 JSON Schema，要求模型只输出符合该 schema 的 JSON 对象；响应正文再用 `model_validate_json` 校验。兼容不支持 json_schema 的网关（如部分阿里云 compatible-mode），并满足 messages 须含 `json` 的硬性要求。Stage B 骨架分类与优化理由生成共用此路径；LangGraph 骨架 Agent 不变。
+
+### 影响范围
+
+- 代码：`services/llm.py`
+- 测试：`test_generate_llm.py`
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_generate_llm.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_classification.py \
+  backend/tests/geo_generate/test_optimization_reason_generator.py
+```
+
 ## 2026-08-10 待优化问题列表冷启动 ensure
 
 ### 变更摘要
@@ -20,6 +85,69 @@ backend/.venv/bin/python -m pytest -q \
   backend/tests/geo_generate/test_optimization_issues_ensure.py \
   backend/tests/geo_generate/test_article_api.py \
   backend/tests/geo_generate/test_article_workbench_repositories.py
+```
+
+## 2026-08-10 骨架 URL 分类 LLM 改用 generate_parsed + Pydantic
+
+### 变更摘要
+
+信源骨架 Stage B（URL 文章类型分类）从 `generate_text` + `json.loads` 改为 `GenerateLlm.generate_parsed` + `ClassificationBatchOutput`（底层为 json_object + Schema 提示，见同日条目）；白名单 code、index 齐全不重复等业务校验仍在服务端执行。骨架 Agent（Stage C）本身已通过 LangGraph `response_format=SkeletonAgentOutput` 结构化输出，本次不改。
+
+### 影响范围
+
+- 代码：`services/skeleton_classification.py`
+- 测试：`skeleton/test_skeleton_classification.py`、`skeleton/test_skeleton_pipeline.py`（Fake LLM 协议）
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/skeleton/test_skeleton_classification.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_pipeline.py
+```
+
+## 2026-08-10 优化理由 LLM 改用 generate_parsed + Pydantic
+
+### 变更摘要
+
+优化理由生成从 `generate_text` + `json.loads` 改为 `GenerateLlm.generate_parsed` + 既有 `ReasonModelOutput` Pydantic 结构化输出（底层为 json_object + Schema 提示，见同日条目）；业务校验（选因规则、60 字理由句等）仍在服务端执行。瞬时错误同 Prompt 重试、业务校验失败修正重试（最多 2 次）语义不变。结构化校验失败映射为 `reason_llm_unavailable`，不再走「非法 JSON 文本」修正路径。
+
+### 影响范围
+
+- 代码：`services/llm.py`（`generate_parsed`）、`services/optimization_reason.py`、`services/optimization_reason_prompt.py`（`validate_reason_model_output`）
+- 测试：`test_generate_llm.py`、`test_optimization_reason_generator.py`
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_generate_llm.py \
+  backend/tests/geo_generate/test_optimization_reason_generator.py \
+  backend/tests/geo_generate/test_optimization_reason_prompt.py
+```
+
+## 2026-08-10 骨架分析创建允许项目 tenant_id 为空
+
+### 变更摘要
+
+`create_skeleton_run` 不再因 `MonitorProject.tenant_id` 为空拒绝建 run；服务层仍从项目快照写入 `tenant_id`，未配置时落库为 `NULL`。与优化分析批次、骨架表可空列一致，便于本地关鉴权联调。
+
+### 影响范围
+
+- 代码：`services/skeleton_pipeline.py`、`repositories/skeleton.py`
+- 测试：`test_skeleton_pipeline.py`、`test_skeleton_batch.py`
+- 文档：`2026-08-09-信源文章骨架分析/SPEC.md` §8；本文件
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/skeleton/test_skeleton_pipeline.py::test_create_skeleton_run_allows_null_tenant_id \
+  backend/tests/geo_generate/skeleton/test_skeleton_batch.py::test_enqueue_project_without_tenant_still_enqueues
 ```
 
 ## 2026-08-10 骨架分析定时调度与 GEO 生成 Worker 合并

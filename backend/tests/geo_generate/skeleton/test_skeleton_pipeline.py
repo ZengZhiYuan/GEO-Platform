@@ -53,7 +53,7 @@ class CountingLlm:
         self.mapping = mapping
         self.calls = 0
 
-    def generate_text(self, **kwargs: Any) -> str:
+    def generate_parsed(self, **kwargs: Any) -> Any:
         self.calls += 1
         # classify_source_urls 会按批调用；本测试用 monkeypatch 覆盖 classify，不依赖本方法。
         raise AssertionError("classify_source_urls should be monkeypatched in these tests")
@@ -119,6 +119,31 @@ def project(db) -> MonitorProject:
     db.commit()
     db.refresh(row)
     return row
+
+
+def test_create_skeleton_run_allows_null_tenant_id(db):
+    """项目未配置 tenant_id 时可创建 run，快照为 None。"""
+    row = MonitorProject(
+        project_name="骨架无租户",
+        status="active",
+        tenant_id=None,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+
+    run = create_skeleton_run(
+        db,
+        project_id=row.id,
+        now=NOW,
+        settings=_settings(),
+    )
+    db.commit()
+    db.refresh(run)
+
+    assert run.project_id == row.id
+    assert run.tenant_id is None
+    assert run.status == "pending"
 
 
 @pytest.fixture
@@ -254,6 +279,42 @@ def test_happy_path_persists_authoritative_fetch_counts(
     assert guide.fetch_succeeded == 1 and guide.fetch_skipped == 1
     assert guide.fetch_method_counts == {"trafilatura": 0, "playwright": 1}
     assert _load_run(db, pending_run.id).status == "succeeded"
+
+
+def test_pipeline_emits_stage_progress_logs(
+    db, session_factory, pending_run, monkeypatch, external_call_counter, caplog
+):
+    _install_sources(monkeypatch, _two_url_source())
+    _install_classify(
+        monkeypatch,
+        code_by_url={URL_A: "form_howto", URL_B: "form_howto"},
+        counter=external_call_counter,
+    )
+    _install_runtime(monkeypatch)
+    _install_analyze(
+        monkeypatch,
+        result=_success_combo_result(),
+        counter=external_call_counter,
+    )
+
+    with caplog.at_level("INFO", logger="app.geo_generate.services.skeleton_pipeline"):
+        run_skeleton_pipeline(
+            session_factory=session_factory,
+            run_id=pending_run.id,
+            settings=_settings(),
+            classify_llm=CountingLlm({}),
+            agent_model=object(),
+        )
+
+    text = "\n".join(caplog.messages)
+    assert f"骨架分析开始 run_id={pending_run.id}" in text
+    assert "骨架阶段A完成" in text
+    assert "骨架阶段B开始" in text
+    assert "骨架阶段B分类中" in text
+    assert "骨架阶段C开始" in text
+    assert "骨架阶段C组合完成" in text
+    assert "骨架分析结束" in text
+    assert "状态=succeeded" in text
 
 
 def test_all_classification_failed_marks_run_failed(

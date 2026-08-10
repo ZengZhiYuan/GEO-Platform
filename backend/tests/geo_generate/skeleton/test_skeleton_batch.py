@@ -193,9 +193,9 @@ def test_dispatch_failure_marks_run_failed_and_isolates_projects(db):
     assert sent == [good_runs[0].id]
 
 
-def test_enqueue_project_without_tenant_counts_failed(db):
-    """租户缺失（create_skeleton_run 抛业务异常）：计 failed，不中断批次。"""
-    _create_project(db, name="骨架批次-无租户", tenant_id=None)
+def test_enqueue_project_without_tenant_still_enqueues(db):
+    """项目 tenant_id 为空仍可建 run：快照为 None，计入 enqueued。"""
+    no_tenant = _create_project(db, name="骨架批次-无租户", tenant_id=None)
     ok = _create_project(db, name="骨架批次-有租户")
 
     sent: list[int] = []
@@ -203,6 +203,9 @@ def test_enqueue_project_without_tenant_counts_failed(db):
         db, dispatch=sent.append, now=NOW, settings=_settings()
     )
 
-    assert result.failed == 1
-    assert result.enqueued == 1
+    assert result.failed == 0
+    assert result.enqueued == 2
+    runs_no_tenant = _project_runs(db, no_tenant.id)
+    assert len(runs_no_tenant) == 1
+    assert runs_no_tenant[0].tenant_id is None
     assert len(_project_runs(db, ok.id)) == 1

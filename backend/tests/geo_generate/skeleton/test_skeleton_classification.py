@@ -8,7 +8,10 @@ from typing import Any
 from app.geo_generate.article_types import SKELETON_ARTICLE_TYPES
 from app.geo_generate.services.llm import GenerateLlmError
 from app.geo_generate.services.skeleton_citations import CitedUrl, SourceGroup
-from app.geo_generate.services.skeleton_classification import classify_source_urls
+from app.geo_generate.services.skeleton_classification import (
+    ClassificationBatchOutput,
+    classify_source_urls,
+)
 
 CODE_A = SKELETON_ARTICLE_TYPES[0].code
 CODE_B = SKELETON_ARTICLE_TYPES[1].code
@@ -20,20 +23,22 @@ class FakeLlm:
         self.calls: list[dict[str, Any]] = []
         self._outputs = list(outputs)
 
-    def generate_text(
+    def generate_parsed(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
+        response_format: type[ClassificationBatchOutput],
         temperature: float | None = None,
         max_tokens: int | None = None,
-    ) -> str:
+    ) -> ClassificationBatchOutput:
         self.calls.append(
             {
                 "system_prompt": system_prompt,
                 "user_prompt": user_prompt,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
+                "response_format": response_format,
             }
         )
         if not self._outputs:
@@ -41,7 +46,20 @@ class FakeLlm:
         item = self._outputs.pop(0)
         if isinstance(item, BaseException):
             raise item
-        return str(item)
+        if isinstance(item, response_format):
+            return item
+        if isinstance(item, dict):
+            return response_format.model_validate(item)
+        if isinstance(item, str):
+            try:
+                return response_format.model_validate(json.loads(item))
+            except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                raise GenerateLlmError(
+                    "structured output parse failed",
+                    retryable=False,
+                    code="parse_error",
+                ) from exc
+        raise AssertionError(f"FakeLlm: unsupported output type {type(item)}")
 
 
 def valid_response_for(codes: list[str]) -> str:
@@ -94,6 +112,8 @@ def test_classifies_in_batches_with_exact_indexes():
     result = classify_source_urls(llm, source=source_with_three_urls(), batch_size=2)
     assert len(llm.calls) == 2
     assert list(result.values()) == [CODE_A, CODE_B, CODE_A]
+    assert llm.calls[0]["response_format"] is ClassificationBatchOutput
+    assert llm.calls[0]["temperature"] == 0
 
 
 def test_invalid_output_corrects_once_then_returns_none():
@@ -101,7 +121,7 @@ def test_invalid_output_corrects_once_then_returns_none():
     result = classify_source_urls(llm, source=source_with_one_url(), batch_size=20)
     assert list(result.values()) == [None]
     assert len(llm.calls) == 2
-    assert '{"classifications": []}' in llm.calls[1]["user_prompt"]
+    assert '"classifications":[]' in llm.calls[1]["user_prompt"].replace(" ", "")
 
 
 def test_retryable_transport_error_retries_once():
@@ -112,3 +132,10 @@ def test_retryable_transport_error_retries_once():
     assert len(llm.calls) == 2
     assert llm.calls[0]["system_prompt"] == llm.calls[1]["system_prompt"]
     assert llm.calls[0]["user_prompt"] == llm.calls[1]["user_prompt"]
+
+
+def test_parse_error_returns_none_without_correction_retry():
+    llm = FakeLlm(["not-a-json{{{", valid_response_for([CODE_A])])
+    result = classify_source_urls(llm, source=source_with_one_url(), batch_size=20)
+    assert list(result.values()) == [None]
+    assert len(llm.calls) == 1

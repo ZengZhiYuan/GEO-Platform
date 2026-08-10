@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import socket
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -18,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
+from app.geo_generate.agents.doh_resolver import DohDnsResolver
 from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
 from app.geo_generate.agents.fetch_tool import FetchOutcome, TieredUrlFetcher, extract_with_trafilatura
 from app.geo_generate.agents.playwright_runtime import PlaywrightRuntime
@@ -140,8 +140,6 @@ def create_skeleton_run(
     project = db.get(MonitorProject, project_id)
     if project is None or project.is_deleted:
         raise BusinessException(message="项目不存在", code=40400)
-    if project.tenant_id is None:
-        raise BusinessException(message="项目租户未配置", code=40400)
 
     cfg = _resolve_settings(settings)
     moment = now or now_store()
@@ -191,7 +189,7 @@ def create_skeleton_run(
     return skeleton_repo.create_run(
         db,
         project_id=project_id,
-        tenant_id=int(project.tenant_id),
+        tenant_id=project.tenant_id,
         window_start=window_start,
         window_end=window_end,
         top_n=top_n,
@@ -255,7 +253,7 @@ def enqueue_skeleton_batch(
             db.rollback()
             result.failed += 1
             logger.exception(
-                "skeleton batch failed to create run project_id=%s", project_id
+                "骨架批次创建 run 失败 project_id=%s", project_id
             )
             continue
 
@@ -266,7 +264,7 @@ def enqueue_skeleton_batch(
         except Exception:
             result.failed += 1
             logger.exception(
-                "skeleton batch dispatch failed project_id=%s run_id=%s",
+                "骨架批次投递失败 project_id=%s run_id=%s",
                 project_id,
                 run_id,
             )
@@ -281,7 +279,7 @@ def enqueue_skeleton_batch(
             except Exception:
                 db.rollback()
                 logger.exception(
-                    "skeleton batch failed to mark dispatch-failed run_id=%s",
+                    "骨架批次标记投递失败状态出错 run_id=%s",
                     run_id,
                 )
             continue
@@ -302,26 +300,76 @@ def run_skeleton_pipeline(
     """抢占 → Stage A/B → 组合分析 → 短事务落库；未捕获异常标记 failed 后原样抛出。"""
     cfg = _resolve_settings(settings)
 
+    logger.info("骨架分析开始 run_id=%s", run_id)
     claimed = _claim_run(session_factory, run_id=run_id)
     if claimed is None:
+        logger.info(
+            "骨架分析跳过 run_id=%s 原因=无法抢占(非pending或已处理)",
+            run_id,
+        )
         return
+
+    logger.info(
+        "骨架分析抢占成功 run_id=%s project_id=%s",
+        run_id,
+        int(claimed.project_id),
+    )
 
     # Stage A/B 计数：Stage C+ 失败时回填，避免 finalize 后全 0。
     known_counters: dict[str, int] | None = None
     try:
+        logger.info("骨架阶段A开始(聚合Top信源) run_id=%s", run_id)
         sources = _load_stage_a(session_factory, claimed)
+        url_total_preview = sum(len(item.urls) for item in sources)
+        logger.info(
+            "骨架阶段A完成 run_id=%s 信源数=%s URL总数=%s",
+            run_id,
+            len(sources),
+            url_total_preview,
+        )
         if not sources:
             _finalize_empty_success(session_factory, run_id=run_id)
+            logger.info(
+                "骨架分析结束 run_id=%s 状态=succeeded 原因=窗口内无信源",
+                run_id,
+            )
             return
 
         batch_size = _settings_int(cfg, "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE", 20)
         llm = classify_llm or GenerateLlm.from_settings(cfg)
         classify_model_name = _settings_str(cfg, "GEO_GENERATE_LLM_MODEL", "").strip() or None
+        source_total = len(sources)
+        logger.info(
+            "骨架阶段B开始(URL分类) run_id=%s 信源总数=%s 批大小=%s 模型=%s",
+            run_id,
+            source_total,
+            batch_size,
+            classify_model_name or "",
+        )
 
         code_by_source: list[tuple[SourceGroup, dict[str, str | None]]] = []
-        for source in sources:
+        for index, source in enumerate(sources, start=1):
+            logger.info(
+                "骨架阶段B分类中 run_id=%s 进度=%s/%s 域名=%s URL数=%s",
+                run_id,
+                index,
+                source_total,
+                source.normalized_domain,
+                len(source.urls),
+            )
             codes = classify_source_urls(llm, source=source, batch_size=batch_size)
             code_by_source.append((source, codes))
+            classified = sum(1 for code in codes.values() if code)
+            logger.info(
+                "骨架阶段B分类完成 run_id=%s 进度=%s/%s 域名=%s "
+                "成功=%s 失败=%s",
+                run_id,
+                index,
+                source_total,
+                source.normalized_domain,
+                classified,
+                len(codes) - classified,
+            )
 
         classification_rows, counters, combos = _build_classification_plan(
             claimed=claimed,
@@ -334,6 +382,15 @@ def run_skeleton_pipeline(
             "combo_succeeded": 0,
             "combo_skipped": 0,
         }
+        logger.info(
+            "骨架阶段B汇总 run_id=%s URL总数=%s 分类成功=%s "
+            "分类失败=%s 组合数=%s",
+            run_id,
+            counters["url_total"],
+            counters["url_classified"],
+            counters["url_classification_failed"],
+            len(combos),
+        )
 
         if counters["url_total"] > 0 and counters["url_classified"] == 0:
             _persist_all_classification_failed(
@@ -342,9 +399,19 @@ def run_skeleton_pipeline(
                 rows=classification_rows,
                 counters=counters,
             )
+            logger.info(
+                "骨架分析结束 run_id=%s 状态=failed "
+                "错误=all_url_classification_failed",
+                run_id,
+            )
             return
 
         _persist_classifications(session_factory, rows=classification_rows)
+        logger.info(
+            "骨架分类结果已落库 run_id=%s 行数=%s",
+            run_id,
+            len(classification_rows),
+        )
 
         agent_model_name = _settings_str(
             cfg, "GEO_GENERATE_SKELETON_LLM_MODEL", ""
@@ -355,6 +422,7 @@ def run_skeleton_pipeline(
             agent_model=agent_model,
             agent_model_name=agent_model_name,
             fetcher_factory=fetcher_factory,
+            run_id=run_id,
         )
         _persist_combo_results(
             session_factory,
@@ -365,6 +433,11 @@ def run_skeleton_pipeline(
             classification_failed=counters["url_classification_failed"],
         )
     except Exception as exc:
+        logger.error(
+            "骨架分析异常 run_id=%s 异常类型=%s",
+            run_id,
+            type(exc).__name__,
+        )
         _mark_run_failed(
             session_factory,
             run_id=run_id,
@@ -583,10 +656,14 @@ class _RecordingFetcher:
         return outcome
 
 
+# 模块级 DoH 解析器单例：跨 run 共享 TTL 缓存；解析经 HTTPS 直连
+# AliDNS，不受本机代理 fake-ip DNS 劫持影响（失败回退系统 getaddrinfo）。
+_DNS_RESOLVER = DohDnsResolver()
+
+
 async def _default_dns_resolver(host: str) -> list[str]:
-    loop = asyncio.get_running_loop()
-    infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    return list({info[4][0] for info in infos})
+    """默认 DoH 解析：绕开系统 DNS 的 fake-ip 劫持，失败自动回退 getaddrinfo。"""
+    return await _DNS_RESOLVER.resolve(host)
 
 
 def _run_combos(
@@ -596,8 +673,13 @@ def _run_combos(
     agent_model: Any | None,
     agent_model_name: str | None,
     fetcher_factory: FetcherFactory | None,
+    run_id: int,
 ) -> list[_ComboOutcome]:
     if not combos:
+        logger.info(
+            "骨架阶段C跳过 run_id=%s 原因=无有效组合",
+            run_id,
+        )
         return []
     return asyncio.run(
         _run_combos_async(
@@ -606,6 +688,7 @@ def _run_combos(
             agent_model=agent_model,
             agent_model_name=agent_model_name,
             fetcher_factory=fetcher_factory,
+            run_id=run_id,
         )
     )
 
@@ -617,6 +700,7 @@ async def _run_combos_async(
     agent_model: Any | None,
     agent_model_name: str | None,
     fetcher_factory: FetcherFactory | None,
+    run_id: int,
 ) -> list[_ComboOutcome]:
     concurrency = _settings_int(settings, "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY", 5)
     max_steps = _settings_int(settings, "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS", 60)
@@ -636,6 +720,14 @@ async def _run_combos_async(
     ).strip() or None
 
     model = agent_model or build_skeleton_chat_model(settings)
+    combo_total = len(combos)
+    logger.info(
+        "骨架阶段C开始(组合骨架抽取) run_id=%s 组合数=%s 并发=%s 模型=%s",
+        run_id,
+        combo_total,
+        concurrency,
+        agent_model_name or "",
+    )
 
     # run 级 Chromium：网络 SSRF 策略挂全量 URL；组合白名单仍由各 combo fetcher 强制。
     run_urls = {item.url for work in combos for item in work.urls}
@@ -649,6 +741,8 @@ async def _run_combos_async(
     )
 
     timeout = httpx.Timeout(fetch_timeout)
+    completed = 0
+    progress_lock = asyncio.Lock()
     try:
         async with httpx.AsyncClient(
             follow_redirects=False,
@@ -656,6 +750,7 @@ async def _run_combos_async(
         ) as http_client:
 
             async def worker(work: _ComboWork) -> _ComboOutcome:
+                nonlocal completed
                 article_type = get_skeleton_article_type(work.article_type_code)
                 assert article_type is not None
                 allowed = {item.url for item in work.urls}
@@ -698,6 +793,20 @@ async def _run_combos_async(
                     fetcher=fetcher,
                     max_steps=max_steps,
                 )
+                async with progress_lock:
+                    completed += 1
+                    progress = completed
+                logger.info(
+                    "骨架阶段C组合完成 run_id=%s 进度=%s/%s "
+                    "域名=%s 类型=%s 状态=%s URL数=%s",
+                    run_id,
+                    progress,
+                    combo_total,
+                    work.normalized_domain,
+                    work.article_type_code,
+                    result.status,
+                    len(work.urls),
+                )
                 return _ComboOutcome(
                     work=work,
                     result=result,
@@ -705,9 +814,15 @@ async def _run_combos_async(
                     model_name=agent_model_name,
                 )
 
-            return await _gather_combos_bounded(
+            outcomes = await _gather_combos_bounded(
                 combos, worker, limit=concurrency
             )
+            logger.info(
+                "骨架阶段C完成 run_id=%s 组合数=%s",
+                run_id,
+                combo_total,
+            )
+            return outcomes
     finally:
         await runtime.aclose()
 
@@ -852,6 +967,7 @@ def _persist_combo_results(
         if run is None:
             db.rollback()
             return
+        error_message = None if status != "failed" else "no_combo_succeeded"
         skeleton_repo.finalize_run(
             db,
             run,
@@ -863,9 +979,22 @@ def _persist_combo_results(
                 "combo_skipped": combo_skipped,
             },
             completed_at=now_store(),
-            error_message=None if status != "failed" else "no_combo_succeeded",
+            error_message=error_message,
         )
         db.commit()
+        logger.info(
+            "骨架分析结束 run_id=%s 状态=%s "
+            "分类成功=%s 分类失败=%s "
+            "组合总数=%s 组合成功=%s 组合跳过=%s 错误=%s",
+            run_id,
+            status,
+            counters.get("url_classified", 0),
+            classification_failed,
+            combo_total,
+            combo_succeeded,
+            combo_skipped,
+            error_message or "",
+        )
     except Exception:
         db.rollback()
         raise
@@ -921,13 +1050,13 @@ def _mark_run_failed(
         )
         db.commit()
         logger.info(
-            "skeleton pipeline marked failed run_id=%s status=failed",
+            "骨架分析已标记失败 run_id=%s 状态=failed",
             run_id,
         )
     except Exception:
         db.rollback()
         logger.exception(
-            "skeleton pipeline failed to mark run failed run_id=%s", run_id
+            "骨架分析标记失败状态出错 run_id=%s", run_id
         )
     finally:
         db.close()

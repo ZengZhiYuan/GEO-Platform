@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
+from pydantic import BaseModel, ConfigDict
 
 from app.geo_generate.services import llm as llm_module
 from app.geo_generate.services.llm import (
@@ -24,6 +25,12 @@ from tests.test_config import make_settings
 BASE_URL = "https://geo-generate-llm.test/v1"
 API_KEY = "geo-generate-test-key"
 MODEL = "geo-generate-model"
+
+
+class _ProbeOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["ok"]
+    value: int
 
 
 class FakeCompletions:
@@ -121,6 +128,99 @@ def test_generate_text_supports_reason_generation_options(monkeypatch):
     assert llm.model == MODEL
     assert created[0].calls[0]["temperature"] == 0
     assert created[0].calls[0]["max_tokens"] == 1200
+
+
+def test_generate_parsed_uses_json_object_and_returns_pydantic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[FakeOpenAI] = []
+
+    def _factory(**kwargs: Any) -> FakeOpenAI:
+        client = FakeOpenAI(**kwargs)
+        client.response_text = _ProbeOutput(status="ok", value=7).model_dump_json()
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(llm_module, "OpenAI", _factory)
+    llm = GenerateLlm(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=30.0,
+    )
+
+    result = llm.generate_parsed(
+        system_prompt="system-rules",
+        user_prompt="user-payload",
+        response_format=_ProbeOutput,
+        temperature=0,
+        max_tokens=300,
+    )
+
+    assert isinstance(result, _ProbeOutput)
+    assert result.status == "ok"
+    assert result.value == 7
+    call = created[0].calls[0]
+    assert call["model"] == MODEL
+    assert call["response_format"] == {"type": "json_object"}
+    system_content = call["messages"][0]["content"]
+    assert system_content.startswith("system-rules")
+    assert "json" in system_content.lower()
+    assert '"status"' in system_content
+    assert '"value"' in system_content
+    assert call["messages"][1] == {"role": "user", "content": "user-payload"}
+    assert call["temperature"] == 0
+    assert call["max_tokens"] == 300
+
+
+def test_generate_parsed_invalid_json_raises_non_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _factory(**kwargs: Any) -> FakeOpenAI:
+        client = FakeOpenAI(**kwargs)
+        client.response_text = "not-json"
+        return client
+
+    monkeypatch.setattr(llm_module, "OpenAI", _factory)
+    llm = GenerateLlm(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=30.0,
+    )
+    with pytest.raises(GenerateLlmError) as exc_info:
+        llm.generate_parsed(
+            system_prompt="s",
+            user_prompt="u",
+            response_format=_ProbeOutput,
+        )
+    assert exc_info.value.retryable is False
+    assert exc_info.value.code == "parse_error"
+
+
+def test_generate_parsed_schema_mismatch_raises_non_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _factory(**kwargs: Any) -> FakeOpenAI:
+        client = FakeOpenAI(**kwargs)
+        client.response_text = '{"status":"ok"}'
+        return client
+
+    monkeypatch.setattr(llm_module, "OpenAI", _factory)
+    llm = GenerateLlm(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=30.0,
+    )
+    with pytest.raises(GenerateLlmError) as exc_info:
+        llm.generate_parsed(
+            system_prompt="s",
+            user_prompt="u",
+            response_format=_ProbeOutput,
+        )
+    assert exc_info.value.retryable is False
+    assert exc_info.value.code == "parse_error"
 
 
 class _FakeStatusError(Exception):

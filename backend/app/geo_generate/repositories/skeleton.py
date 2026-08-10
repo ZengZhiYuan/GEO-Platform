@@ -45,7 +45,7 @@ def create_run(
     db: Session,
     *,
     project_id: int,
-    tenant_id: int,
+    tenant_id: int | None,
     window_start: datetime,
     window_end: datetime,
     top_n: int,

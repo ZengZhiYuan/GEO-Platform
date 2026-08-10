@@ -73,6 +73,7 @@
 | D16 | 同一组合内重复调用同一 URL 使用 single-flight + 台账缓存，并发重复调用等待首个请求并共享结果，不重复触网；Playwright 在单 run 内复用一个 Chromium 进程，每次抓取使用独立非持久化 BrowserContext，并受单独信号量限制 |
 | D17 | run 执行使用 `pending → running` 条件更新抢占执行权；重复消息不重复调用 LLM/抓取或写入明细。阶段性提交后失败的 run 不在原 run 上盲目重放，后续重跑新建 run 并保留旧 run 审计 |
 | D18 | Agent 产出是基于被引正样本的「候选骨架假设」，不声称已证明骨架与引用率存在因果关系；后续发布效果必须在同一 Prompt 集版本下通过对照监测验证 |
+| D19 | Stage B 在 LLM 分类前，按同 project + 当前 `classification_prompt_version` 复用历史成功分类；细节见 [骨架 URL 分类复用 SPEC](../2026-08-10-骨架URL分类复用/SPEC.md) |
 
 ## 4. 总体架构与数据流
 
@@ -86,7 +87,7 @@
         → 按 normalized_domain 聚合 → Top N 信源
         → 每信源内按 normalized_url 去重，聚合 citation_count、AI 平台分布、quoted_text 样本
   → Stage B URL 分类（LLM，事务外）：
-      每信源分批送 LLM → 12 类 code → 写 geo_skeleton_url_classification
+      短会话预取同 project 可复用成功分类 → 仅未命中 URL 分批送 LLM → 写 geo_skeleton_url_classification
   → Stage C 骨架 Agent（事务外，gather_bounded 并发）：
       每「信源 × 类型」组合 → LangGraph ReAct Agent + 受控 fetch_url 工具
         → Agent 逐条调用工具，服务端台账记录 attempted/succeeded/skipped
@@ -271,7 +272,7 @@ AI 助手（如 DeepSeek、豆包、Kimi 等）回答用户问题时，会调用
 
 三张新表，遵循生成域约定：继承 `app.models.base.BaseModel`，无 ForeignKey / relationship，引用完整性由服务层维护，JSON 用 `JSON_VALUE`。
 
-三张表的 `tenant_id` 由服务层从 `MonitorProject` 快照写入，不得因只有内部 actor 而留空；创建 run 前必须确认项目存在且未软删除。
+三张表的 `tenant_id` 由服务层从 `MonitorProject` 快照写入（项目未配置时允许为 `NULL`）；创建 run 前必须确认项目存在且未软删除，不因 `tenant_id` 为空拒绝创建。
 
 ### 8.1 `geo_skeleton_analysis_run`（分析任务运行表）
 
