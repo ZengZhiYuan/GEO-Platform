@@ -114,6 +114,30 @@ def list_active_by_brand(
     )
 
 
+# 按业务 ID 批量查项目+品牌下未删除图片（文章详情 oss_ids 回显；只读无行锁）
+def list_active_by_ids(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    image_ids: list[int],
+) -> list[KbImage]:
+    if not image_ids:
+        return []
+    return list(
+        db.execute(
+            select(KbImage).where(
+                KbImage.id.in_(image_ids),
+                KbImage.project_id == project_id,
+                KbImage.brand_id == brand_id,
+                KbImage.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
 # 软删除图片
 def soft_delete_image(db: Session, image: KbImage) -> KbImage:
     image.is_deleted = True

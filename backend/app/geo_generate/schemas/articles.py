@@ -77,7 +77,7 @@ class ArticleListItem(BaseModel):
 
 
 class ArticleDetail(BaseModel):
-    """编辑回显专用：仅标题与正文；列表展示字段与选题/配置快照不在此暴露。"""
+    """编辑回显：标题/正文 + 当前有效配图 oss_ids；完整 image 快照不暴露。"""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -86,6 +86,7 @@ class ArticleDetail(BaseModel):
     content_markdown: str | None
     status: ArticleStatus
     updated_at: datetime
+    oss_ids: list[str]
 
 
 class ArticleContentUpdate(BaseModel):

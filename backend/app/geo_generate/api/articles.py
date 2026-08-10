@@ -10,7 +10,6 @@ from app.core.response import paginate, success
 from app.geo_generate.schemas.articles import (
     ArticleContentUpdate,
     ArticleDeleted,
-    ArticleDetail,
     ArticleListItem,
     ArticleStatus,
 )
@@ -59,7 +58,9 @@ def get_article(
         project_id=project_id,
         article_id=article_id,
     )
-    return success(ArticleDetail.model_validate(row).model_dump(mode="json"))
+    return success(
+        article_service.build_article_detail(db, row).model_dump(mode="json")
+    )
 
 
 @router.put(
@@ -79,7 +80,9 @@ def update_article(
         title=body.title,
         content_markdown=body.content_markdown,
     )
-    return success(ArticleDetail.model_validate(row).model_dump(mode="json"))
+    return success(
+        article_service.build_article_detail(db, row).model_dump(mode="json")
+    )
 
 
 @router.delete(

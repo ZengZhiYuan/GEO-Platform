@@ -7,8 +7,14 @@ from datetime import datetime, timedelta
 import pytest
 
 from app.core.timezone import now_store
-from app.geo_generate.models import GenerateArticle, OptimizationAnalysis, OptimizationIssue
+from app.geo_generate.models import (
+    GenerateArticle,
+    KbImage,
+    OptimizationAnalysis,
+    OptimizationIssue,
+)
 from app.geo_generate.repositories import articles as article_repo
+from app.geo_generate.repositories import images as image_repo
 
 
 def _issues_url(project_id: int) -> str:
@@ -442,6 +448,20 @@ def test_get_article_detail_returns_edit_fields_only(
             }
         ],
     }
+    img1 = KbImage(
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        file_name="one.webp",
+        oss_id="OSS-ONE",
+    )
+    img2 = KbImage(
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        file_name="two.webp",
+        oss_id="OSS-TWO",
+    )
+    db.add_all([img1, img2])
+    db.flush()
     article = _create_article(
         db,
         project_id=target_brand.project_id,
@@ -454,7 +474,7 @@ def test_get_article_detail_returns_edit_fields_only(
         optimization_snapshot=snapshot,
         publication_source={"id": "src-1", "name": "示例信源"},
         article_type={"code": "guide", "name": "攻略"},
-        image=[{"url": "https://img.test/a.webp", "alt": "封面"}],
+        image=[{"id": img2.id}, {"id": img1.id}],
         generation_started_at=started,
         generation_completed_at=completed,
     )
@@ -471,7 +491,8 @@ def test_get_article_detail_returns_edit_fields_only(
     assert data["status"] == "completed"
     assert data["content_markdown"] == "# 杭州亲子游\n\n正文内容"
     assert data["updated_at"] is not None
-    # 详情仅服务编辑回显；列表字段与选题/配置快照不在此暴露
+    assert data["oss_ids"] == ["OSS-TWO", "OSS-ONE"]
+    # 详情仅服务编辑回显；完整 image 与选题/配置快照不在此暴露
     for absent in (
         "publication_source",
         "adapted_platform",
@@ -487,6 +508,89 @@ def test_get_article_detail_returns_edit_fields_only(
         "reason_prompt",
     ):
         assert absent not in data
+
+
+def test_get_article_detail_oss_ids_skips_soft_deleted(client, db, target_brand):
+    alive = KbImage(
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        file_name="alive.webp",
+        oss_id="OSS-ALIVE",
+    )
+    doomed = KbImage(
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        file_name="doomed.webp",
+        oss_id="OSS-DOOMED",
+    )
+    db.add_all([alive, doomed])
+    db.flush()
+    image_repo.soft_delete_image(db, doomed)
+    article = _create_article(
+        db,
+        project_id=target_brand.project_id,
+        target_brand_id=target_brand.id,
+        title="部分失效配图",
+        status="completed",
+        content_markdown="# body",
+        image=[{"id": doomed.id}, {"id": alive.id}],
+    )
+    db.commit()
+    db.refresh(article)
+
+    data = client.get(_article_url(target_brand.project_id, article.id)).json()["data"]
+    assert data["oss_ids"] == ["OSS-ALIVE"]
+
+
+def test_put_article_content_echoes_oss_ids(client, db, target_brand):
+    image = KbImage(
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        file_name="echo.webp",
+        oss_id="OSS-ECHO",
+    )
+    db.add(image)
+    db.flush()
+    article = _create_article(
+        db,
+        project_id=target_brand.project_id,
+        target_brand_id=target_brand.id,
+        title="旧标题",
+        status="completed",
+        content_markdown="# 旧",
+        image=[{"id": image.id}],
+    )
+    db.commit()
+    db.refresh(article)
+
+    data = client.put(
+        _article_url(target_brand.project_id, article.id),
+        json={"title": "新标题", "content_markdown": "# 新正文"},
+    ).json()["data"]
+    assert data["oss_ids"] == ["OSS-ECHO"]
+
+
+def test_put_article_rejects_oss_ids_in_body(client, db, target_brand):
+    article = _create_article(
+        db,
+        project_id=target_brand.project_id,
+        target_brand_id=target_brand.id,
+        title="forbid",
+        status="completed",
+        content_markdown="# body",
+    )
+    db.commit()
+    db.refresh(article)
+
+    body = client.put(
+        _article_url(target_brand.project_id, article.id),
+        json={
+            "title": "标题",
+            "content_markdown": "# ok",
+            "oss_ids": ["OSS-SHOULD-FAIL"],
+        },
+    ).json()
+    assert body["code"] == 422
 
 
 def test_get_article_detail_rejects_unknown_or_cross_project(
@@ -552,7 +656,9 @@ def test_put_article_content_updates_completed_and_keeps_status(
         "content_markdown",
         "status",
         "updated_at",
+        "oss_ids",
     }
+    assert data["oss_ids"] == []
 
     db.refresh(article)
     assert article.title == "杭州亲子游全攻略"
@@ -721,9 +827,11 @@ def test_put_article_content_does_not_mutate_snapshots(
         "content_markdown",
         "status",
         "updated_at",
+        "oss_ids",
     }
     assert "optimization_snapshot" not in body["data"]
     assert "publication_source" not in body["data"]
+    assert "image" not in body["data"]
 
     db.refresh(article)
     assert article.optimization_snapshot == snapshot

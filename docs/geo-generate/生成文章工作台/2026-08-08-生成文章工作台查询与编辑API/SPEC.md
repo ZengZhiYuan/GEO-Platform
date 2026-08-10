@@ -221,8 +221,9 @@
 | `content_markdown` | 当前已保存 Markdown 正文；未完成时可能为 `null` |
 | `status` | 文章状态（前端门禁参考；保存仍以后端 `40944` 为准） |
 | `updated_at` | 最近更新时间 |
+| `oss_ids` | 当前仍有效的配图 OSS 对象 ID（`string[]`，可空）；按 `image` 快照业务 ID 实时查目标品牌未软删图片，保序投影。完整契约见 [`../2026-08-10-文章详情返回配图oss_ids/SPEC.md`](../2026-08-10-文章详情返回配图oss_ids/SPEC.md) |
 
-**不返回**：`publication_source`、`adapted_platform`、`article_type`、`image`、`optimization_analysis_id`、`optimization_issue_ids`、`optimization_snapshot`、`error_message`、`generation_started_at`、`generation_completed_at`、`created_at`。选题与配置快照仍按数据库设计持久化（创建与审计不变），本接口不外泄；若后续需要审计/回看快照，另开专项接口。
+**不返回**：`publication_source`、`adapted_platform`、`article_type`、完整 `image` 快照、`optimization_analysis_id`、`optimization_issue_ids`、`optimization_snapshot`、`error_message`、`generation_started_at`、`generation_completed_at`、`created_at`。选题与配置快照仍按数据库设计持久化（创建与审计不变），本接口不外泄完整快照；配图仅投影为 `oss_ids`。
 
 ## 8. API #4：保存文章内容
 
@@ -327,8 +328,8 @@
 
 ### 12.4 文章详情（#3）
 
-- 仅返回 `id` / `title` / `content_markdown` / `status` / `updated_at`。
-- 不返回列表展示字段、选题/配置快照、生成时间与 `error_message`。
+- 返回 `id` / `title` / `content_markdown` / `status` / `updated_at` / `oss_ids`。
+- 不返回列表展示字段、完整选题/配置/`image` 快照、生成时间与 `error_message`。
 - 不存在 / 跨项目 / 跨租户 → `40400`。
 
 ### 12.5 保存内容（#4）

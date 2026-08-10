@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.exceptions import BusinessException
 from app.geo_generate.models import GenerateArticle, OptimizationAnalysis, OptimizationIssue
 from app.geo_generate.repositories import articles as article_repo
+from app.geo_generate.repositories import images as image_repo
 from app.geo_generate.repositories import optimization_analyses as analysis_repo
 from app.geo_generate.repositories import optimization_issues as issue_repo
 from app.geo_generate.schemas.articles import (
@@ -17,6 +18,7 @@ from app.geo_generate.schemas.articles import (
     ArticleConfigCandidatesResult,
     ArticleCreateRequest,
     ArticleCreateResult,
+    ArticleDetail,
     OptimizationPlatform,
 )
 from app.geo_generate.services.optimization_analysis import (
@@ -96,6 +98,70 @@ def list_articles(
         keyword=_normalize_keyword(keyword),
         page=page,
         page_size=page_size,
+    )
+
+
+def extract_image_ids(image_snapshot: object) -> list[int]:
+    """从文章 image 快照保序抽出正整数业务 ID；``id`` 优先，兼容 ``image_id``。"""
+    if not isinstance(image_snapshot, list):
+        return []
+    ids: list[int] = []
+    seen: set[int] = set()
+    for item in image_snapshot:
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("id", item.get("image_id"))
+        parsed: int | None = None
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, int):
+            parsed = raw
+        elif isinstance(raw, str):
+            stripped = raw.strip()
+            if stripped.isdigit():
+                parsed = int(stripped)
+        if parsed is None or parsed <= 0 or parsed in seen:
+            continue
+        seen.add(parsed)
+        ids.append(parsed)
+    return ids
+
+
+def resolve_article_oss_ids(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    image_snapshot: object,
+) -> list[str]:
+    """按快照业务 ID 实时查未软删目标品牌图片，返回保序 oss_id 列表。"""
+    image_ids = extract_image_ids(image_snapshot)
+    if not image_ids:
+        return []
+    rows = image_repo.list_active_by_ids(
+        db,
+        project_id=project_id,
+        brand_id=brand_id,
+        image_ids=image_ids,
+    )
+    oss_by_id = {row.id: row.oss_id for row in rows}
+    return [oss_by_id[image_id] for image_id in image_ids if image_id in oss_by_id]
+
+
+def build_article_detail(db: Session, row: GenerateArticle) -> ArticleDetail:
+    """组装详情出站对象（含实时投影的 oss_ids）。"""
+    return ArticleDetail(
+        id=row.id,
+        title=row.title,
+        content_markdown=row.content_markdown,
+        status=row.status,
+        updated_at=row.updated_at,
+        oss_ids=resolve_article_oss_ids(
+            db,
+            project_id=row.project_id,
+            brand_id=row.target_brand_id,
+            image_snapshot=row.image,
+        ),
     )
 
 

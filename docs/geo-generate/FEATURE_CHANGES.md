@@ -1,5 +1,42 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-10 文章详情返回配图 oss_ids
+
+### 变更摘要
+
+`GET/PUT .../articles/{article_id}` 的 `ArticleDetail` 新增 `oss_ids: string[]`：按文章 `image` 快照业务 ID 实时查询目标品牌未软删图片，按快照顺序返回当前 `oss_id`；完整 `image` 快照仍不返回；PUT 不接受配图入参。
+
+### 影响范围
+
+- 代码：`schemas/articles.py`、`services/articles.py`、`repositories/images.py`、`api/articles.py`
+- 测试：`test_article_api.py`、`test_article_oss_ids.py`
+- 文档：`生成文章工作台/2026-08-10-文章详情返回配图oss_ids/`；查询与编辑 SPEC；工作台/根 API 文档；本文件
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/test_article_api.py backend/tests/geo_generate/test_article_oss_ids.py
+```
+
+## 2026-08-10 文章工作台迁移压平为 geo_generate_0005
+
+### 变更摘要
+
+将未合入 `test` 的文章工作台相关迁移 `geo_generate_0005`～`0008` 压成终态单迁移 `geo_generate_0005`：工作台三表 + 骨架三表 + URL 分类复用索引；`geo_skeleton_article_guide` 直接含 `guide_markdown`，不再经 `guide` / `evidence_summary` 中间态。
+
+### 影响范围
+
+- 迁移：重写 `alembic/versions/20260807_0036-geo_generate_0005_article_workbench.py`；删除原 `0006` / `0007` / `0008` 文件
+- 行为 / API / 前端：无（仅 revision 链整理）
+- 已执行过旧 `0005`～`0008` 的本地库需降级到 `geo_generate_0004` 后重跑，或等价 stamp
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m alembic -c backend/alembic.ini heads
+backend/.venv/bin/python -m alembic -c backend/alembic.ini upgrade head --sql
+```
+
 ## 2026-08-10 骨架 Agent 输出 Markdown
 
 ### 变更摘要
@@ -8,7 +45,7 @@ Stage C 骨架 Agent 终稿改为单份 Markdown：去掉 LangGraph `response_fo
 
 ### 影响范围
 
-- 代码：`agents/skeleton_prompts.py`、`agents/skeleton_agent.py`、`services/skeleton_pipeline.py`、`models.py`；删除 `schemas/skeleton.py`；Alembic `geo_generate_0008`
+- 代码：`agents/skeleton_prompts.py`、`agents/skeleton_agent.py`、`services/skeleton_pipeline.py`、`models.py`；删除 `schemas/skeleton.py`；Alembic 终态已并入 `geo_generate_0005`
 - 测试：`skeleton/test_skeleton_agent.py`、`skeleton/test_skeleton_pipeline.py`、`skeleton/test_skeleton_repository.py`；删除 `test_skeleton_schemas.py`
 - 文档：`生成文章工作台/2026-08-10-骨架Agent输出Markdown/`；骨架分析 SPEC D20 / §7 / §8.3；本文件
 - API / 前端：无（发布候选不读 guide 正文）
@@ -50,7 +87,7 @@ backend/.venv/bin/python -m pytest -q \
 
 ### 影响范围
 
-- 代码：`repositories/skeleton.py`、`services/skeleton_pipeline.py`、`models.py`、Alembic `geo_generate_0007`
+- 代码：`repositories/skeleton.py`、`services/skeleton_pipeline.py`、`models.py`；索引终态已并入 Alembic `geo_generate_0005`
 - 测试：`skeleton/test_skeleton_repository.py`、`skeleton/test_skeleton_pipeline.py`
 - 文档：`生成文章工作台/2026-08-10-骨架URL分类复用/`；骨架分析 SPEC D19；本文件
 
