@@ -1,5 +1,27 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-10 待优化问题列表冷启动 ensure
+
+### 变更摘要
+
+`GET /projects/{project_id}/optimization-issues`：当项目尚无任何未软删优化分析记录时，异步 ensure 一次（复用 `trigger_manual_run`），当次仍返回空列表；响应新增 `analysis_run_status`（`none|pending|running|succeeded|failed`）。有 pending/running 或仅有 failed 时不自动再建；failed 后走既有人工重跑 POST。GET 遇 broker 不可用降级为 `none`，不抛 503。
+
+### 影响范围
+
+- 代码：`repositories/optimization_analyses.py`、`services/articles.py`、`services/optimization_analysis.py`、`schemas/articles.py`、`api/optimization_issues.py`
+- 测试：`test_optimization_issues_ensure.py`、`test_article_api.py`、`test_article_workbench_repositories.py`
+- 文档：`2026-08-10-待优化问题列表冷启动ensure/`、本文件；交叉修订查询与编辑 / 优化分析执行 SPEC
+- 前端：需按 `analysis_run_status` 区分「分析中」与真·空态（本仓库本期可不改）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_optimization_issues_ensure.py \
+  backend/tests/geo_generate/test_article_api.py \
+  backend/tests/geo_generate/test_article_workbench_repositories.py
+```
+
 ## 2026-08-10 骨架分析定时调度与 GEO 生成 Worker 合并
 
 ### 变更摘要

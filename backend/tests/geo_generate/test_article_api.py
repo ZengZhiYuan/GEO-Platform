@@ -193,7 +193,12 @@ def succeeded_analysis_with_issues(db, target_brand):
     return analysis, [issue_a, issue_b]
 
 
-def test_optimization_issues_empty_without_succeeded_batch(client, target_brand):
+def test_optimization_issues_cold_start_returns_pending(client, target_brand, monkeypatch):
+    sent: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.optimization_analysis.analyze_optimization_analysis.send",
+        lambda analysis_id: sent.append(analysis_id),
+    )
     response = client.get(_issues_url(target_brand.project_id))
     body = response.json()
     assert body["code"] == 0
@@ -201,6 +206,13 @@ def test_optimization_issues_empty_without_succeeded_batch(client, target_brand)
     assert data["analysis"] is None
     assert data["issues"] == []
     assert data["total"] == 0
+    assert data["analysis_run_status"] == "pending"
+    assert len(sent) == 1
+
+    response2 = client.get(_issues_url(target_brand.project_id))
+    data2 = response2.json()["data"]
+    assert data2["analysis_run_status"] == "pending"
+    assert len(sent) == 1
 
 
 def test_optimization_issues_returns_latest_batch_and_derives_platforms(
@@ -215,6 +227,7 @@ def test_optimization_issues_returns_latest_batch_and_derives_platforms(
     assert data["analysis"]["id"] == analysis.id
     assert data["analysis"]["monitor_run_ids"] == [1001, 1002]
     assert data["analysis"]["analyzed_range_count"] == 2
+    assert data["analysis_run_status"] == "succeeded"
     assert data["total"] == 2
     assert len(data["issues"]) == 2
     assert [item["id"] for item in data["issues"]] == [issues[0].id, issues[1].id]
@@ -282,6 +295,7 @@ def test_optimization_issues_prefers_newer_succeeded_batch(client, db, target_br
     data = body["data"]
     assert data["analysis"]["id"] == newer.id
     assert data["analysis"]["analyzed_range_count"] == 2
+    assert data["analysis_run_status"] == "succeeded"
     assert data["total"] == 1
     assert len(data["issues"]) == 1
     assert data["issues"][0]["id"] == newer_issue.id

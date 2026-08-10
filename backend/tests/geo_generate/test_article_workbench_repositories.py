@@ -169,6 +169,46 @@ def test_get_latest_succeeded_returns_none_without_succeeded(db):
     assert latest is None
 
 
+def test_get_latest_analysis_returns_newest_any_status(db):
+    end = now_store()
+    start, _ = _period(end)
+    optimization_analyses.create_analysis(
+        db,
+        project_id=1,
+        target_brand_id=2,
+        period_start=start,
+        period_end=end,
+        monitor_run_ids=[1],
+        status="failed",
+        error_summary="boom",
+        completed_at=end,
+        tenant_id=9,
+    )
+    newer = optimization_analyses.create_analysis(
+        db,
+        project_id=1,
+        target_brand_id=2,
+        period_start=start,
+        period_end=end,
+        monitor_run_ids=[],
+        status="pending",
+        tenant_id=9,
+    )
+    db.commit()
+
+    got = optimization_analyses.get_latest_analysis(db, project_id=1, tenant_id=9)
+    assert got is not None
+    assert got.id == newer.id
+    assert got.status == "pending"
+
+
+def test_get_latest_analysis_returns_none_without_rows(db):
+    assert (
+        optimization_analyses.get_latest_analysis(db, project_id=1, tenant_id=9)
+        is None
+    )
+
+
 def test_update_analysis_fields_pending_to_running(db):
     end = now_store()
     start, _ = _period(end)

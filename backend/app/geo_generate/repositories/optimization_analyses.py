@@ -174,6 +174,30 @@ def get_latest_succeeded(
     return db.execute(stmt).scalar_one_or_none()
 
 
+def get_latest_analysis(
+    db: Session,
+    *,
+    project_id: int,
+    tenant_id: int | None = None,
+) -> OptimizationAnalysis | None:
+    """项目最新未软删批次（任意状态），按创建时间与 id 取最新。"""
+    stmt = (
+        select(OptimizationAnalysis)
+        .where(
+            OptimizationAnalysis.project_id == project_id,
+            _not_deleted(),
+        )
+        .order_by(
+            OptimizationAnalysis.created_at.desc(),
+            OptimizationAnalysis.id.desc(),
+        )
+        .limit(1)
+    )
+    if tenant_id is not None:
+        stmt = stmt.where(OptimizationAnalysis.tenant_id == tenant_id)
+    return db.execute(stmt).scalar_one_or_none()
+
+
 def list_analyses(
     db: Session,
     *,

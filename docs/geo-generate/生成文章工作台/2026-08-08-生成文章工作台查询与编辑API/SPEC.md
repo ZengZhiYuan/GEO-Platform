@@ -94,8 +94,13 @@
 
 1. `ensure_project_tenant_access(db, project_id)`。
 2. `get_latest_succeeded(db, project_id=project_id)`。
-3. 无成功批次：返回 `analysis=null`、`issues=[]`（对应需求空状态 EX-001，前端展示“暂无待优化问题”）。
-4. 有成功批次：`list_by_analysis(db, project_id=project_id, analysis_id=analysis.id)`，逐条投影为出站结构，并派生 `optimization_platforms`。
+3. 有成功批次：`list_by_analysis`，投影出站结构与 `optimization_platforms`；`analysis_run_status=succeeded`。
+4. 无成功批次：按冷启动规则投影 / ensure（详见 [待优化问题列表冷启动 ensure SPEC](../2026-08-10-待优化问题列表冷启动ensure/SPEC.md)）：
+   - 零分析记录 → 异步 `trigger_manual_run` 一次，当次仍 `analysis=null`、`issues=[]`、`analysis_run_status=pending`；
+   - 已有 pending/running → 不新建，回报对应状态；
+   - 最新为 failed → 不新建，`analysis_run_status=failed`（引导人工重跑）；
+   - broker 不可用且零记录 → `analysis_run_status=none`（不抛 503）。
+5. 前端须用 `analysis_run_status` 区分「分析中 / 失败 / 真·空态」；仅当 `succeeded` 且 `issues=[]` 时展示「暂无待优化问题」。
 
 ### 5.2 响应 `data`
 
@@ -126,7 +131,8 @@
       ]
     }
   ],
-  "total": 1
+  "total": 1,
+  "analysis_run_status": "succeeded"
 }
 ```
 
@@ -134,10 +140,11 @@
 
 | 字段 | 说明 |
 | --- | --- |
-| `analysis` | 当前成功批次元信息；无批次时为 `null`。`analyzed_range_count` = `len(monitor_run_ids)`，便于前端展示统计范围 |
+| `analysis` | 当前成功批次元信息；无成功批次时为 `null`。`analyzed_range_count` = `len(monitor_run_ids)`，便于前端展示统计范围 |
 | `issues[]` | 完整待优化问题；顺序即 `id ASC` |
 | `issues[].optimization_platforms` | 由 `platform_results` 派生的待优化平台（仅 `needs_optimization=true`），供问题卡片展示 |
 | `total` | `len(issues)`，与 `issues` 数量一致 |
+| `analysis_run_status` | `none` / `pending` / `running` / `succeeded` / `failed`；冷启动与轮询信号 |
 
 不返回字段与原因：
 
@@ -305,10 +312,12 @@
 
 ### 12.2 待优化问题（#1）
 
-- 无成功批次 → `analysis=null`、`issues=[]`、`total=0`。
-- 有成功批次 → 返回该批次全部未软删问题，按 `id ASC`；`optimization_platforms` 仅含 `needs_optimization=true` 平台。
+- 响应必含 `analysis_run_status`。
+- 零分析记录首次 GET → 异步 ensure，`analysis_run_status=pending`，列表为空。
+- 无成功但有 pending/running/failed → 对应 status，不重复 ensure（failed 不自动重试）。
+- 有成功批次 → `analysis_run_status=succeeded`，返回该批次全部未软删问题，按 `id ASC`；`optimization_platforms` 仅含 `needs_optimization=true` 平台。
 - 不返回 `platform_results` / `reason_prompt`。
-- 存在更旧成功批次与更新成功批次时，只返回 `period_end` 最新批次的问题；失败批次问题不可见。
+- 存在更旧成功批次与更新成功批次时，只返回 `period_end` 最新批次的问题。
 
 ### 12.3 文章列表（#2）
 

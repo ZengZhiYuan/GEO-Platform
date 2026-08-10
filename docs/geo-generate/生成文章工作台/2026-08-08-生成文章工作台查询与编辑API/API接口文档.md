@@ -135,9 +135,10 @@
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `analysis` | OptimizationAnalysisMeta/null | 当前成功批次；无批次为 `null` |
+| `analysis` | OptimizationAnalysisMeta/null | 当前成功批次；无成功批次为 `null` |
 | `issues` | OptimizationIssueItem[] | 完整问题列表，`id ASC` |
 | `total` | integer | `len(issues)` |
+| `analysis_run_status` | string | `none` / `pending` / `running` / `succeeded` / `failed`；冷启动与轮询信号 |
 
 ### 2.5 ArticleListItem（文章列表项）
 
@@ -210,7 +211,7 @@
 
 一次性返回当前项目**最新成功分析批次**的完整待优化问题，不分页、不按筛选裁剪；意图 / 核心词 / 优先级 / 问题文本筛选由前端本地执行（需求 §10.2.2、BR-009 / BR-010）。
 
-数据层：`get_latest_succeeded` + `list_by_analysis`；`optimization_platforms` 由 `platform_results` 派生。
+数据层：`get_latest_succeeded` + `list_by_analysis`；无成功且零记录时异步 ensure；`optimization_platforms` 由 `platform_results` 派生。
 
 **Path 入参：**
 
@@ -222,8 +223,9 @@
 
 **出参 `data`：** [OptimizationIssuesResponse](#24-optimizationissuesresponse)
 
-- 无成功批次：`analysis=null`、`issues=[]`、`total=0`（空状态，前端展示「暂无待优化问题」）。
-- 有成功批次：返回该批次全部未软删问题，按 `id ASC`；存在多个成功批次时只取 `period_end` 最新一批；失败批次不可见。
+- 零分析记录：异步 ensure，`analysis=null`、`issues=[]`、`total=0`、`analysis_run_status=pending`（前端应展示「分析中」并轮询）。
+- 无成功但有 pending/running/failed：列表为空，回报对应 `analysis_run_status`；failed 不自动重试。
+- 有成功批次：`analysis_run_status=succeeded`，返回该批次全部未软删问题，按 `id ASC`；`issues=[]` 时才是真·「暂无待优化问题」。
 
 **调用示例：**
 

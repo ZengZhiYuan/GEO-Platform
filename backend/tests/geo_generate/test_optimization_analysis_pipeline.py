@@ -103,9 +103,10 @@ def test_pipeline_all_ok_publishes_empty_succeeded_batch(db, session_factory):
     )
     assert latest is not None
     assert latest.id == analysis.id
-    wb_analysis, wb_issues = article_service.get_workbench_issues(
+    wb_analysis, wb_issues, wb_status = article_service.get_workbench_issues(
         db, project_id=graph["project_id"]
     )
+    assert wb_status == "succeeded"
     assert wb_analysis is not None
     assert wb_analysis.id == analysis.id
     assert wb_issues == []

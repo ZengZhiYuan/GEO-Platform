@@ -68,7 +68,7 @@
 | D6 | 优先级：平台级三档，问题级取最高档，见 §7 |
 | D7 | 优化理由：本主题设为 `generate_optimization_reason_todo`，未接入时有待优化问题的批次 `failed`（后续由 2026-08-09 主题落地真实生成） |
 | D8 | 编排：两级投递 + pre-filter + advisory lock + 批次认领条件更新，单项目失败隔离 |
-| D9 | 人工接口：异步返回新建批次 `id` + `status`；前端复用 `optimization-issues` 轮询（`failed` 不单独感知，接受此折中） |
+| D9 | 人工接口：异步返回新建批次 `id` + `status`；前端复用 `optimization-issues` 轮询；失败经该接口 `analysis_run_status=failed` 感知（见冷启动 ensure 主题） |
 
 ## 4. 显式 TODO 与未接入行为
 
@@ -234,7 +234,7 @@
 }
 ```
 
-前端复用 `GET /projects/{id}/optimization-issues` 轮询：批次转 `succeeded` 后可见新待优化问题；`failed` 不通过该接口单独暴露（本期折中）。
+前端复用 `GET /projects/{id}/optimization-issues` 轮询：按 `analysis_run_status` 感知 `pending` / `running` / `failed` / `succeeded`；批次转 `succeeded` 后可见新待优化问题（`error_summary` 仍不经该接口返回）。
 
 ### 8.5 注册
 

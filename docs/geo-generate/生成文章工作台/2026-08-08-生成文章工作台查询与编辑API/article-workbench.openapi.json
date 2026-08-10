@@ -326,8 +326,9 @@
         "tags": [
           "待优化问题"
         ],
-        "summary": "查询待优化问题（创作向导第一步）",
+        "summary": "查询待优化问题（创作向导第一步；无分析记录时异步冷启动 ensure）",
         "operationId": "list_optimization_issues_api_geo_generate_projects__project_id__optimization_issues_get",
+        "description": "data 含 analysis_run_status: none|pending|running|succeeded|failed。零记录时异步 ensure，当次 issues 仍为空。",
         "parameters": [
           {
             "name": "project_id",

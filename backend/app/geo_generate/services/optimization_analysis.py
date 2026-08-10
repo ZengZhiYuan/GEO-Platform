@@ -983,6 +983,29 @@ def trigger_manual_run(
     return analysis
 
 
+def ensure_initial_optimization_analysis(
+    db: Session,
+    *,
+    project_id: int,
+    dispatch: Callable[[int], None] | None = None,
+) -> str:
+    """冷启动：无任何分析记录时异步建批；返回 analysis_run_status。
+
+    调用方须已确认无成功批次。有 pending/running/failed 时只投影状态，不新建。
+    broker 不可用时返回 ``none``（不抛 503），避免工作台 GET 不可读。
+    """
+    latest = analysis_repo.get_latest_analysis(db, project_id=project_id)
+    if latest is not None:
+        return str(latest.status)
+    try:
+        trigger_manual_run(db, project_id=project_id, dispatch=dispatch)
+    except BusinessException as exc:
+        if int(exc.code) == 50343:
+            return "none"
+        raise
+    return "pending"
+
+
 def enqueue_weekly_batch(
     db: Session,
     *,

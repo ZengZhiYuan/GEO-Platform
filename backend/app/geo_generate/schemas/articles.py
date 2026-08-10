@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -14,6 +14,9 @@ class ArticleStatus(StrEnum):
     GENERATING = "generating"
     COMPLETED = "completed"
     FAILED = "failed"
+
+
+AnalysisRunStatus = Literal["none", "pending", "running", "succeeded", "failed"]
 
 
 class OptimizationPlatform(BaseModel):
@@ -48,6 +51,7 @@ class OptimizationIssuesResponse(BaseModel):
     analysis: OptimizationAnalysisMeta | None
     issues: list[OptimizationIssueItem]
     total: int
+    analysis_run_status: AnalysisRunStatus
 
 
 class OptimizationAnalysisRunResponse(BaseModel):

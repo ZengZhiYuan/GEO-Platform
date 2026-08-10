@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -17,6 +18,9 @@ from app.geo_generate.schemas.articles import (
     ArticleCreateRequest,
     ArticleCreateResult,
     OptimizationPlatform,
+)
+from app.geo_generate.services.optimization_analysis import (
+    ensure_initial_optimization_analysis,
 )
 from app.geo_generate.services.publication_candidates import (
     build_publication_config_candidates,
@@ -56,15 +60,23 @@ def get_workbench_issues(
     db: Session,
     *,
     project_id: int,
-) -> tuple[OptimizationAnalysis | None, list[OptimizationIssue]]:
+    dispatch: Callable[[int], None] | None = None,
+) -> tuple[OptimizationAnalysis | None, list[OptimizationIssue], str]:
+    """返回最新成功批次问题列表，以及 ``analysis_run_status``。
+
+    无成功批次且零分析记录时异步 ensure 一次（见 ensure_initial_optimization_analysis）。
+    """
     ensure_project_tenant_access(db, project_id)
     analysis = analysis_repo.get_latest_succeeded(db, project_id=project_id)
-    if analysis is None:
-        return None, []
-    issues = issue_repo.list_by_analysis(
-        db, project_id=project_id, analysis_id=analysis.id
+    if analysis is not None:
+        issues = issue_repo.list_by_analysis(
+            db, project_id=project_id, analysis_id=analysis.id
+        )
+        return analysis, issues, "succeeded"
+    status = ensure_initial_optimization_analysis(
+        db, project_id=project_id, dispatch=dispatch
     )
-    return analysis, issues
+    return None, [], status
 
 
 def list_articles(
