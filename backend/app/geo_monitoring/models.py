@@ -552,8 +552,14 @@ class DomainSourceType(BaseModel):
 class MonitorSchedule(BaseModel):
     __tablename__ = "geo_monitor_schedule"
     __table_args__ = (
-        UniqueConstraint(
-            "project_id", "name", name="uq_geo_monitor_schedule_project_name"
+        # 仅对有效行唯一：频次替换软删除旧行后允许同名新行插入，旧行保留执行日志
+        Index(
+            "uq_geo_monitor_schedule_project_name",
+            "project_id",
+            "name",
+            unique=True,
+            postgresql_where=text("is_deleted = false"),
+            sqlite_where=text("is_deleted = 0"),
         ),
         CheckConstraint(
             "misfire_policy IN ('fire_once', 'ignore')",

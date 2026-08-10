@@ -636,12 +636,15 @@ def test_link_create_without_target_brand_is_404(client, project_id):
     assert response.json()["code"] == 40400
 
 
-def test_delete_link_of_other_project_is_404(client, db, link):
+def test_delete_link_of_other_project_is_404(client, db, link, session_factory):
     # 其他项目存在目标品牌，但链接不属于该项目：归属校验必须拒绝且不软删
-    other_project_id = client.post(
-        "/api/geo-monitoring/projects",
-        json={"project_name": "其他项目", "industry": "文旅"},
-    ).json()["data"]["id"]
+    from app.geo_monitoring.models import MonitorProject
+
+    with session_factory() as db_session:
+        other_project = MonitorProject(project_name="其他项目", status="active")
+        db_session.add(other_project)
+        db_session.commit()
+        other_project_id = other_project.id
     resp = client.post(
         f"/api/geo-monitoring/projects/{other_project_id}/brands",
         json={"brand_name": "其他目标品牌", "brand_type": "target"},

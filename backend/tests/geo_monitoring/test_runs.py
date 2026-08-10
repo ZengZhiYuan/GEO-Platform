@@ -678,15 +678,18 @@ def test_run_rejects_cross_project_prompt_set_and_unavailable_platforms(
 ):
     setup = _active_prompt_setup(client, project_id, prompt_count=1)
     _seed_platforms(session_factory, disabled={"kimi"})
-    other_project = client.post(
-        "/api/geo-monitoring/projects",
-        json={"project_name": "另一个项目"},
-    ).json()["data"]
+    from app.geo_monitoring.models import MonitorProject
+
+    with session_factory() as db:
+        other_project = MonitorProject(project_name="另一个项目", status="active")
+        db.add(other_project)
+        db.commit()
+        other_project_id = other_project.id
 
     cross_project = client.post(
         "/api/geo-monitoring/runs",
         json={
-            "project_id": other_project["id"],
+            "project_id": other_project_id,
             "prompt_set_id": setup["prompt_set"]["id"],
         },
     ).json()
