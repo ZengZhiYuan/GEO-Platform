@@ -19,6 +19,9 @@ from app.geo_monitoring.agents.llm import (
     AgentLLMFailure,
     AgentLLMRequest,
     AgentLLMResult,
+    TransportNetworkError,
+    TransportRateLimitError,
+    TransportTimeoutError,
     create_agent_llm_client,
 )
 from app.geo_monitoring.agents import llm as llm_module
@@ -43,7 +46,10 @@ def _config(**overrides: Any) -> AgentLLMConfig:
         "api_key": API_KEY,
         "model": MODEL,
         "timeout_seconds": 5.0,
-        "max_attempts": 2,
+        "max_attempts": 3,
+        "retry_base_seconds": 0.5,
+        "retry_max_delay_seconds": 2.0,
+        "retry_jitter_seconds": 0.25,
         "max_input_chars": 200,
     }
     defaults.update(overrides)
@@ -74,9 +80,10 @@ def _timeout_error() -> APITimeoutError:
     return APITimeoutError(request)
 
 
-def _rate_limit_error() -> RateLimitError:
+def _rate_limit_error(retry_after: str | None = None) -> RateLimitError:
     request = httpx.Request("POST", f"{BASE_URL}/chat/completions")
-    response = httpx.Response(429, request=request)
+    headers = {} if retry_after is None else {"retry-after": retry_after}
+    response = httpx.Response(429, request=request, headers=headers)
     return RateLimitError("rate limited", response=response, body=None)
 
 
@@ -109,8 +116,21 @@ def _request(**overrides: Any) -> AgentLLMRequest:
     return AgentLLMRequest(**defaults)
 
 
+async def _no_sleep(_delay_seconds: float) -> None:
+    return None
+
+
+def _zero_jitter(_lower: float, _upper: float) -> float:
+    return 0.0
+
+
 def _client(transport: FakeTransport, **config_overrides: Any) -> AgentLLMClient:
-    return create_agent_llm_client(_config(**config_overrides), transport=transport)
+    return create_agent_llm_client(
+        _config(**config_overrides),
+        transport=transport,
+        sleep=_no_sleep,
+        random_uniform=_zero_jitter,
+    )
 
 
 def test_openai_chat_transport_disables_sdk_retries(monkeypatch):
@@ -156,14 +176,15 @@ def test_success_structured_output():
 
 
 def test_timeout_retries_then_fails():
-    transport = FakeTransport([_timeout_error(), _timeout_error()])
+    transport = FakeTransport([_timeout_error(), _timeout_error(), _timeout_error()])
     client = _client(transport)
 
     with pytest.raises(AgentLLMError) as exc_info:
         asyncio.run(client.generate_structured(_request()))
 
     assert exc_info.value.category == AgentLLMErrorCategory.TIMEOUT
-    assert len(transport.calls) == 2
+    assert exc_info.value.attempts == 3
+    assert len(transport.calls) == 3
 
 
 def test_rate_limit_retry_then_success():
@@ -179,6 +200,222 @@ def test_rate_limit_retry_then_success():
 
     assert isinstance(result, AgentLLMResult)
     assert len(transport.calls) == 2
+
+
+def test_retry_waits_with_exponential_backoff_before_next_call():
+    transport = FakeTransport(
+        [
+            TransportTimeoutError("connection reset"),
+            TransportNetworkError("network reset"),
+            _completion(json.dumps(_recommendation_payload(), ensure_ascii=False)),
+        ]
+    )
+    sleeps: list[float] = []
+    calls_at_sleep: list[int] = []
+    jitters = iter([0.1, 0.2])
+
+    async def record_sleep(delay_seconds: float) -> None:
+        calls_at_sleep.append(len(transport.calls))
+        sleeps.append(delay_seconds)
+
+    client = create_agent_llm_client(
+        _config(max_attempts=3),
+        transport=transport,
+        sleep=record_sleep,
+        random_uniform=lambda _lower, _upper: next(jitters),
+    )
+
+    result = asyncio.run(client.generate_structured(_request()))
+
+    assert isinstance(result, AgentLLMResult)
+    assert len(transport.calls) == 3
+    assert calls_at_sleep == [1, 2]
+    assert sleeps == pytest.approx([0.6, 1.2])
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "expected_delay"),
+    [("3", 3.1), (None, 0.6), ("invalid", 0.6)],
+)
+def test_rate_limit_uses_usable_retry_after_then_jitter(retry_after, expected_delay):
+    transport = FakeTransport(
+        [
+            _rate_limit_error(retry_after),
+            _completion(json.dumps(_recommendation_payload(), ensure_ascii=False)),
+        ]
+    )
+    sleeps: list[float] = []
+
+    async def record_sleep(delay_seconds: float) -> None:
+        sleeps.append(delay_seconds)
+
+    client = create_agent_llm_client(
+        _config(max_attempts=2),
+        transport=transport,
+        sleep=record_sleep,
+        random_uniform=lambda _lower, _upper: 0.1,
+    )
+
+    result = asyncio.run(client.generate_structured(_request()))
+
+    assert isinstance(result, AgentLLMResult)
+    assert sleeps == pytest.approx([expected_delay])
+
+
+def test_provider_error_is_not_retried():
+    transport = FakeTransport([RuntimeError("provider rejected request")])
+    sleeps: list[float] = []
+
+    async def record_sleep(delay_seconds: float) -> None:
+        sleeps.append(delay_seconds)
+
+    client = create_agent_llm_client(
+        _config(),
+        transport=transport,
+        sleep=record_sleep,
+        random_uniform=_zero_jitter,
+    )
+
+    with pytest.raises(AgentLLMError) as exc_info:
+        asyncio.run(client.generate_structured(_request()))
+
+    assert exc_info.value.category == AgentLLMErrorCategory.PROVIDER
+    assert exc_info.value.attempts == 1
+    assert len(transport.calls) == 1
+    assert sleeps == []
+
+
+def test_network_retry_exhaustion_preserves_category_and_actual_attempts():
+    transport = FakeTransport([TransportNetworkError("reset")] * 3)
+    sleeps: list[float] = []
+
+    async def record_sleep(delay_seconds: float) -> None:
+        sleeps.append(delay_seconds)
+
+    client = create_agent_llm_client(
+        _config(),
+        transport=transport,
+        sleep=record_sleep,
+        random_uniform=_zero_jitter,
+    )
+
+    with pytest.raises(AgentLLMError) as exc_info:
+        asyncio.run(client.generate_structured(_request()))
+
+    assert exc_info.value.category == AgentLLMErrorCategory.NETWORK
+    assert exc_info.value.attempts == 3
+    assert len(transport.calls) == 3
+    assert sleeps == pytest.approx([0.5, 1.0])
+
+
+def test_retry_warning_records_delay_and_exception_type_without_secret(caplog):
+    transport = FakeTransport(
+        [
+            TransportNetworkError(f"connection failed for {API_KEY}"),
+            _completion(json.dumps(_recommendation_payload(), ensure_ascii=False)),
+        ]
+    )
+    client = create_agent_llm_client(
+        _config(max_attempts=2),
+        transport=transport,
+        sleep=_no_sleep,
+        random_uniform=lambda _lower, _upper: 0.125,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.geo_monitoring.agents.llm"):
+        asyncio.run(client.generate_structured(_request()))
+
+    retries = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("agent llm retry scheduled")
+    ]
+    assert len(retries) == 1
+    assert retries[0].attempt == 1
+    assert retries[0].next_delay_ms == 625
+    assert retries[0].exception_type == "TransportNetworkError"
+    assert retries[0].exc_info is None
+    assert API_KEY not in caplog.text
+
+
+def test_transport_rate_limit_uses_retry_after_seconds():
+    transport = FakeTransport(
+        [
+            TransportRateLimitError("rate limited", retry_after_seconds=4),
+            _completion(json.dumps(_recommendation_payload(), ensure_ascii=False)),
+        ]
+    )
+    sleeps: list[float] = []
+
+    async def record_sleep(delay_seconds: float) -> None:
+        sleeps.append(delay_seconds)
+
+    client = create_agent_llm_client(
+        _config(max_attempts=2),
+        transport=transport,
+        sleep=record_sleep,
+        random_uniform=lambda _lower, _upper: 0.2,
+    )
+
+    result = asyncio.run(client.generate_structured(_request()))
+
+    assert isinstance(result, AgentLLMResult)
+    assert sleeps == pytest.approx([4.2])
+
+
+@pytest.mark.parametrize(
+    "retry_after",
+    ["-1", "nan", "inf", "Infinity", "-Infinity"],
+)
+def test_rate_limit_invalid_retry_after_falls_back_to_backoff(retry_after):
+    transport = FakeTransport(
+        [
+            _rate_limit_error(retry_after),
+            _completion(json.dumps(_recommendation_payload(), ensure_ascii=False)),
+        ]
+    )
+    sleeps: list[float] = []
+
+    async def record_sleep(delay_seconds: float) -> None:
+        sleeps.append(delay_seconds)
+
+    client = create_agent_llm_client(
+        _config(max_attempts=2),
+        transport=transport,
+        sleep=record_sleep,
+        random_uniform=_zero_jitter,
+    )
+
+    result = asyncio.run(client.generate_structured(_request()))
+
+    assert isinstance(result, AgentLLMResult)
+    assert sleeps == pytest.approx([0.5])
+
+
+def test_parse_failure_after_retried_main_call_counts_all_transport_calls():
+    # 主调用 network 失败 1 次后成功返回非法 JSON，repair 内 timeout 重试耗尽：
+    # 实际 transport 调用 = 主 2 + repair 2 = 4；审计 attempts 必须反映真实总数
+    transport = FakeTransport(
+        [
+            TransportNetworkError("reset"),
+            _completion("not-json"),
+            _timeout_error(),
+            _timeout_error(),
+        ]
+    )
+    client, sink = _failure_sink_client(transport, max_attempts=2)
+
+    import asyncio
+
+    result = asyncio.run(client.generate_structured(_request()))
+
+    assert isinstance(result, AgentLLMFailure)
+    assert result.error_code == "parse_failed"
+    assert len(sink) == 1
+    record = sink[0]
+    assert record.error_category == "timeout"
+    assert record.repair_attempted is True
+    assert record.attempts == 4
 
 
 def test_invalid_json_repair_once_success():
@@ -411,6 +648,10 @@ def test_build_agent_llm_config_returns_explicit_settings(tmp_path):
         AGENT_LLM_API_KEY=API_KEY,
         AGENT_LLM_MODEL=MODEL,
         AGENT_LLM_PROVIDER="openai_compatible",
+        AGENT_LLM_MAX_ATTEMPTS=4,
+        AGENT_LLM_RETRY_BASE_SECONDS=0.25,
+        AGENT_LLM_RETRY_MAX_DELAY_SECONDS=1.5,
+        AGENT_LLM_RETRY_JITTER_SECONDS=0.1,
     )
 
     config = build_agent_llm_config(settings)
@@ -419,6 +660,10 @@ def test_build_agent_llm_config_returns_explicit_settings(tmp_path):
     assert config.api_key == API_KEY
     assert config.model == MODEL
     assert config.provider == "openai_compatible"
+    assert config.max_attempts == 4
+    assert config.retry_base_seconds == pytest.approx(0.25)
+    assert config.retry_max_delay_seconds == pytest.approx(1.5)
+    assert config.retry_jitter_seconds == pytest.approx(0.1)
 
 
 def test_run_analysis_accepts_explicit_fake_llm_client(session_factory, monkeypatch):
@@ -505,6 +750,8 @@ def _failure_sink_client(
         _config(**config_overrides),
         transport=transport,
         failure_sink=CapturingSink(sink),
+        sleep=_no_sleep,
+        random_uniform=_zero_jitter,
     )
     return client, sink
 

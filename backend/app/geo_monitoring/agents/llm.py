@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+import math
+import random
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
@@ -66,6 +68,15 @@ class TransportTimeoutError(Exception):
 class TransportRateLimitError(Exception):
     """传输层限流，供 AgentLLMClient 重试。"""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        self.retry_after_seconds = retry_after_seconds
+        super().__init__(message)
+
 
 class TransportNetworkError(Exception):
     """传输层网络/服务端异常，供 AgentLLMClient 重试。"""
@@ -78,7 +89,10 @@ class AgentLLMConfig:
     model: str
     provider: str = AGENT_LLM_PROVIDER_OPENAI
     timeout_seconds: float = 90.0
-    max_attempts: int = 2
+    max_attempts: int = 3
+    retry_base_seconds: float = 0.5
+    retry_max_delay_seconds: float = 2.0
+    retry_jitter_seconds: float = 0.25
     max_input_chars: int = DEFAULT_MAX_INPUT_CHARS
     max_failure_log_chars: int = 20000
     temperature: float = 0.0
@@ -302,11 +316,15 @@ class AgentLLMClient:
         *,
         transport: ChatCompletionsTransport | None = None,
         failure_sink: Callable[[LLMCallFailureRecord], None] | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+        random_uniform: Callable[[float, float], float] | None = None,
     ) -> None:
         self._config = config
         self._transport = transport or build_agent_llm_transport(config)
         self._secrets = (config.api_key,)
         self._failure_sink = failure_sink
+        self._sleep = sleep or asyncio.sleep
+        self._random_uniform = random_uniform or random.uniform
 
     # 渲染 Prompt、调用 LLM 并解析/修复结构化 JSON 输出
     async def generate_structured(
@@ -325,7 +343,7 @@ class AgentLLMClient:
         )
         started_at = now_store()
         try:
-            completion = await self._call_with_retries(
+            completion, main_attempts = await self._call_with_retries(
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
@@ -354,6 +372,7 @@ class AgentLLMClient:
             raw_text=raw_text,
             output_schema=request.output_schema,
             request_id=request.request_id,
+            main_attempts=main_attempts,
         )
         if failure is not None:
             self._emit_failure(
@@ -507,14 +526,35 @@ class AgentLLMClient:
             sanitize_message(preview, self._secrets),
         )
 
-    # 带指数退避重试的 Chat Completions 调用
+    # 计算下一次重试前的等待秒数（指数退避 + 均匀抖动；限流优先 Retry-After）
+    def _retry_delay_seconds(
+        self,
+        *,
+        attempt: int,
+        error: Exception,
+        category: AgentLLMErrorCategory,
+    ) -> float:
+        delay_before_jitter = min(
+            self._config.retry_base_seconds * (2 ** (attempt - 1)),
+            self._config.retry_max_delay_seconds,
+        )
+        if category == AgentLLMErrorCategory.RATE_LIMITED:
+            retry_after = _retry_after_seconds(error)
+            if retry_after is not None:
+                delay_before_jitter = retry_after
+        return delay_before_jitter + self._random_uniform(
+            0.0,
+            self._config.retry_jitter_seconds,
+        )
+
+    # 带指数退避重试的 Chat Completions 调用；成功返回 (completion, 实际传输次数)
     async def _call_with_retries(
         self,
         *,
         messages: list[dict[str, str]],
         request_id: str,
         extra_body: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], int]:
         last_error: Exception | None = None
         category = AgentLLMErrorCategory.PROVIDER
         for attempt in range(1, self._config.max_attempts + 1):
@@ -526,7 +566,8 @@ class AgentLLMClient:
                 }
                 if extra_body:
                     call_kwargs["extra_body"] = extra_body
-                return await self._transport.create_chat_completion(**call_kwargs)
+                completion = await self._transport.create_chat_completion(**call_kwargs)
+                return completion, attempt
             except APITimeoutError as exc:
                 last_error = exc
                 category = AgentLLMErrorCategory.TIMEOUT
@@ -550,16 +591,26 @@ class AgentLLMClient:
                     f"agent llm provider error request_id={request_id}: {exc}",
                     category=AgentLLMErrorCategory.PROVIDER,
                     secrets=self._secrets,
+                    attempts=attempt,
                 ) from exc
 
-            logger.warning(
-                "agent llm retry request_id=%s attempt=%s category=%s message=%s",
-                request_id,
-                attempt,
-                category.value,
-                sanitize_message(str(last_error), self._secrets),
-            )
+            exception_type = type(last_error).__name__
+            sanitized_message = sanitize_message(str(last_error), self._secrets)
             if attempt >= self._config.max_attempts:
+                logger.warning(
+                    "agent llm retry exhausted request_id=%s attempt=%s category=%s "
+                    "exception_type=%s message=%s",
+                    request_id,
+                    attempt,
+                    category.value,
+                    exception_type,
+                    sanitized_message,
+                    extra={
+                        "attempt": attempt,
+                        "error_category": category.value,
+                        "exception_type": exception_type,
+                    },
+                )
                 raise AgentLLMError(
                     f"agent llm failed after {self._config.max_attempts} attempts "
                     f"request_id={request_id}: {last_error}",
@@ -567,6 +618,30 @@ class AgentLLMClient:
                     secrets=self._secrets,
                     attempts=attempt,
                 ) from last_error
+
+            next_delay_seconds = self._retry_delay_seconds(
+                attempt=attempt,
+                error=last_error,
+                category=category,
+            )
+            next_delay_ms = round(next_delay_seconds * 1000)
+            logger.warning(
+                "agent llm retry scheduled request_id=%s attempt=%s category=%s "
+                "exception_type=%s next_delay_ms=%s message=%s",
+                request_id,
+                attempt,
+                category.value,
+                exception_type,
+                next_delay_ms,
+                sanitized_message,
+                extra={
+                    "attempt": attempt,
+                    "error_category": category.value,
+                    "exception_type": exception_type,
+                    "next_delay_ms": next_delay_ms,
+                },
+            )
+            await self._sleep(next_delay_seconds)
         raise AgentLLMError(
             f"agent llm failed request_id={request_id}",
             category=AgentLLMErrorCategory.PROVIDER,
@@ -581,6 +656,7 @@ class AgentLLMClient:
         raw_text: str,
         output_schema: type[BaseModel],
         request_id: str,
+        main_attempts: int,
     ) -> tuple[BaseModel | None, dict[str, Any] | None]:
         parsed, error = _parse_structured_output(raw_text, output_schema)
         if parsed is not None:
@@ -608,8 +684,8 @@ class AgentLLMClient:
             "error_category": (
                 repaired.category.value if repaired.category is not None else None
             ),
-            # 总传输尝试次数：主调用 1 次 + repair 内部尝试次数（未发生传输调用时计 1 次）
-            "attempts": 1 + (repaired.attempts or 1),
+            # 总传输尝试次数：主调用实际次数 + repair 内部实际次数（未发生传输调用时计 1 次）
+            "attempts": main_attempts + (repaired.attempts or 1),
         }
 
     # 调用修复 Prompt 让 LLM 修正不符合 Schema 的输出
@@ -626,7 +702,7 @@ class AgentLLMClient:
             schema_hint=json.dumps(output_schema.model_json_schema(), ensure_ascii=False),
         )
         try:
-            completion = await self._call_with_retries(
+            completion, repair_attempts = await self._call_with_retries(
                 messages=[
                     {"role": "system", "content": REPAIR_SYSTEM_PROMPT},
                     {"role": "user", "content": repair_user},
@@ -645,7 +721,7 @@ class AgentLLMClient:
                 REPAIR_PROMPT_VERSION,
             )
             return parsed
-        return _RepairFailure(error or "repair failed", None)
+        return _RepairFailure(error or "repair failed", None, repair_attempts)
 
 
 def create_agent_llm_client(
@@ -653,9 +729,36 @@ def create_agent_llm_client(
     *,
     transport: ChatCompletionsTransport | None = None,
     failure_sink: Callable[[LLMCallFailureRecord], None] | None = None,
+    sleep: Callable[[float], Awaitable[None]] | None = None,
+    random_uniform: Callable[[float, float], float] | None = None,
 ) -> AgentLLMClient:
     """工厂方法：业务代码通过此函数获取客户端，不直接实例化 SDK。"""
-    return AgentLLMClient(config, transport=transport, failure_sink=failure_sink)
+    return AgentLLMClient(
+        config,
+        transport=transport,
+        failure_sink=failure_sink,
+        sleep=sleep,
+        random_uniform=random_uniform,
+    )
+
+
+# 从限流异常中提取有效的 Retry-After 秒数；无值或无效（负数、NaN、无穷大、不可解析）时返回 None
+def _retry_after_seconds(error: Exception) -> float | None:
+    raw_value: Any = None
+    if isinstance(error, TransportRateLimitError):
+        raw_value = error.retry_after_seconds
+    elif isinstance(error, RateLimitError):
+        response = getattr(error, "response", None)
+        headers = getattr(response, "headers", None)
+        if headers is not None:
+            raw_value = headers.get("retry-after")
+    if raw_value is None:
+        return None
+    try:
+        seconds = float(raw_value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 def _dashscope_response_to_completion(response: Any, *, model: str) -> dict[str, Any]:

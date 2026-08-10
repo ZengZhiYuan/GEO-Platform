@@ -313,7 +313,10 @@ class Settings(BaseSettings):
     AGENT_LLM_MODEL: str = ""
     AGENT_LLM_PROVIDER: str = "openai_compatible"
     AGENT_LLM_TIMEOUT_SECONDS: int = 90
-    AGENT_LLM_MAX_ATTEMPTS: int = 2
+    AGENT_LLM_MAX_ATTEMPTS: int = 3
+    AGENT_LLM_RETRY_BASE_SECONDS: float = Field(default=0.5, gt=0)
+    AGENT_LLM_RETRY_MAX_DELAY_SECONDS: float = Field(default=2.0, gt=0)
+    AGENT_LLM_RETRY_JITTER_SECONDS: float = Field(default=0.25, ge=0)
 
     # 分析阶段 LLM 失败调用日志（geo_llm_call_log）
     LLM_FAILURE_LOG_ENABLED: bool = True
@@ -873,6 +876,9 @@ class Settings(BaseSettings):
                 "model": self.AGENT_LLM_MODEL or None,
                 "timeout_seconds": self.AGENT_LLM_TIMEOUT_SECONDS,
                 "max_attempts": self.AGENT_LLM_MAX_ATTEMPTS,
+                "retry_base_seconds": self.AGENT_LLM_RETRY_BASE_SECONDS,
+                "retry_max_delay_seconds": self.AGENT_LLM_RETRY_MAX_DELAY_SECONDS,
+                "retry_jitter_seconds": self.AGENT_LLM_RETRY_JITTER_SECONDS,
                 "has_api_key": bool(self.AGENT_LLM_API_KEY.strip()),
             },
             "scheduler": {

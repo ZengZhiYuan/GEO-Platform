@@ -513,6 +513,37 @@ def test_evaluation_tags_llm_success(client, session_factory, monkeypatch):
     assert tags["服务态度"]["count"] == 1
 
 
+def test_evaluation_tags_llm_client_preserves_agent_llm_retry_policy(monkeypatch):
+    captured: dict[str, AgentLLMConfig] = {}
+    sentinel = object()
+
+    def fake_create_agent_llm_client(config: AgentLLMConfig):
+        captured["config"] = config
+        return sentinel
+
+    monkeypatch.setattr(
+        evaluation_tags_service,
+        "create_agent_llm_client",
+        fake_create_agent_llm_client,
+    )
+
+    client = evaluation_tags_service._build_evaluation_tags_llm_client(
+        _llm_settings(
+            AGENT_LLM_MAX_ATTEMPTS=4,
+            AGENT_LLM_RETRY_BASE_SECONDS=0.1,
+            AGENT_LLM_RETRY_MAX_DELAY_SECONDS=0.2,
+            AGENT_LLM_RETRY_JITTER_SECONDS=0.03,
+        )
+    )
+
+    assert client is sentinel
+    config = captured["config"]
+    assert config.max_attempts == 4
+    assert config.retry_base_seconds == pytest.approx(0.1)
+    assert config.retry_max_delay_seconds == pytest.approx(0.2)
+    assert config.retry_jitter_seconds == pytest.approx(0.03)
+
+
 def test_evaluation_tags_llm_failure_falls_back_to_rule(client, session_factory, monkeypatch):
     seeded = _seed_prompt_with_tagged_answers(session_factory())
     request = httpx.Request("POST", f"{_LLM_BASE_URL}/chat/completions")

@@ -568,11 +568,18 @@ def test_competitors_llm_client_uses_ai_generation_max_attempts(monkeypatch):
         _llm_settings(
             AGENT_LLM_MAX_ATTEMPTS=4,
             AI_GENERATION_MAX_ATTEMPTS=1,
+            AGENT_LLM_RETRY_BASE_SECONDS=0.1,
+            AGENT_LLM_RETRY_MAX_DELAY_SECONDS=0.2,
+            AGENT_LLM_RETRY_JITTER_SECONDS=0.03,
         )
     )
 
     assert client is sentinel
-    assert captured["config"].max_attempts == 1
+    config = captured["config"]
+    assert config.max_attempts == 1
+    assert config.retry_base_seconds == pytest.approx(0.1)
+    assert config.retry_max_delay_seconds == pytest.approx(0.2)
+    assert config.retry_jitter_seconds == pytest.approx(0.03)
 
 
 def test_competitors_llm_success(client, project_id, monkeypatch):

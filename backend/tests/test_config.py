@@ -96,6 +96,11 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "AGENT_LLM_PROVIDER",
         "AGENT_LLM_TIMEOUT_SECONDS",
         "AGENT_LLM_MAX_ATTEMPTS",
+        "AGENT_LLM_RETRY_BASE_SECONDS",
+        "AGENT_LLM_RETRY_MAX_DELAY_SECONDS",
+        "AGENT_LLM_RETRY_JITTER_SECONDS",
+        "LLM_FAILURE_LOG_ENABLED",
+        "LLM_FAILURE_LOG_MAX_CHARS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
@@ -1006,6 +1011,38 @@ def test_agent_llm_provider_accepts_supported_values():
 def test_agent_llm_provider_rejects_unknown_value():
     with pytest.raises(ValidationError):
         make_settings(AGENT_LLM_PROVIDER="unknown")
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("AGENT_LLM_RETRY_BASE_SECONDS", 0),
+        ("AGENT_LLM_RETRY_MAX_DELAY_SECONDS", -0.1),
+        ("AGENT_LLM_RETRY_JITTER_SECONDS", -0.1),
+    ],
+)
+def test_agent_llm_retry_delay_settings_validate_bounds(tmp_path, field_name, value):
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: value})
+
+
+def test_agent_llm_retry_settings_defaults_and_runtime_summary(tmp_path):
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        AGENT_LLM_API_KEY="sk-agent-summary-secret",
+        AGENT_LLM_RETRY_JITTER_SECONDS=0,
+    )
+
+    assert settings.AGENT_LLM_MAX_ATTEMPTS == 3
+    assert settings.AGENT_LLM_RETRY_BASE_SECONDS == pytest.approx(0.5)
+    assert settings.AGENT_LLM_RETRY_MAX_DELAY_SECONDS == pytest.approx(2.0)
+    assert settings.AGENT_LLM_RETRY_JITTER_SECONDS == pytest.approx(0)
+    summary = settings.runtime_summary()["agent_llm"]
+    assert summary["max_attempts"] == 3
+    assert summary["retry_base_seconds"] == pytest.approx(0.5)
+    assert summary["retry_max_delay_seconds"] == pytest.approx(2.0)
+    assert summary["retry_jitter_seconds"] == pytest.approx(0)
+    assert "sk-agent-summary-secret" not in str(summary)
 
 
 def test_app_timezone_defaults_to_asia_shanghai(tmp_path):

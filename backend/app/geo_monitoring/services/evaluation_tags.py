@@ -258,6 +258,9 @@ def _build_evaluation_tags_llm_client(
         provider=base_config.provider,
         timeout_seconds=float(cfg.EVALUATION_TAGS_LLM_TIMEOUT_SECONDS),
         max_attempts=base_config.max_attempts,
+        retry_base_seconds=base_config.retry_base_seconds,
+        retry_max_delay_seconds=base_config.retry_max_delay_seconds,
+        retry_jitter_seconds=base_config.retry_jitter_seconds,
         max_input_chars=cfg.EVALUATION_TAGS_LLM_MAX_INPUT_CHARS,
         temperature=base_config.temperature,
     )

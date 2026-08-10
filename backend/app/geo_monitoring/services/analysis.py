@@ -263,6 +263,9 @@ def build_agent_llm_config(settings: Settings | None = None) -> AgentLLMConfig:
         provider=cfg.AGENT_LLM_PROVIDER,
         timeout_seconds=float(cfg.AGENT_LLM_TIMEOUT_SECONDS),
         max_attempts=cfg.AGENT_LLM_MAX_ATTEMPTS,
+        retry_base_seconds=float(cfg.AGENT_LLM_RETRY_BASE_SECONDS),
+        retry_max_delay_seconds=float(cfg.AGENT_LLM_RETRY_MAX_DELAY_SECONDS),
+        retry_jitter_seconds=float(cfg.AGENT_LLM_RETRY_JITTER_SECONDS),
         max_failure_log_chars=cfg.LLM_FAILURE_LOG_MAX_CHARS,
     )
 
