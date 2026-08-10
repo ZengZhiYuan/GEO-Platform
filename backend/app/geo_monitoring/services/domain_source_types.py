@@ -32,7 +32,10 @@ from app.geo_monitoring.models import (
     MonitorProject,
 )
 from app.geo_monitoring.observation_models import Observation, ObservationCitation
-from app.geo_monitoring.services.analysis import AgentExecution
+from app.geo_monitoring.services.analysis import (
+    AgentExecution,
+    build_run_analysis_failure_context,
+)
 from app.geo_monitoring.services.metadata import resolve_display_source_type
 
 SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE = "source_domain_classifier"
@@ -502,6 +505,8 @@ async def _classify_unknown_domains_with_llm(
     samples: list[_DomainSample],
     *,
     run_id: int,
+    project_id: int | None = None,
+    tenant_id: int | None = None,
     max_batch_domains: int,
     max_batch_chars: int,
 ) -> tuple[dict[str, str], set[str], int, str | None, list[dict[str, Any]]]:
@@ -527,6 +532,12 @@ async def _classify_unknown_domains_with_llm(
             output_schema=DomainSourceTypeLLMOutput,
             agent_code=SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE,
             request_id=f"run-{run_id}-source-domain-classifier-{batch_index}",
+            failure_context=build_run_analysis_failure_context(
+                operation=SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE,
+                run_id=run_id,
+                project_id=project_id,
+                tenant_id=tenant_id,
+            ),
             run_id=run_id,
             platform_code=None,
             extra_body={"enable_thinking": False},
@@ -765,6 +776,7 @@ def classify_run_source_types(
     started_at = now_store()
     samples = _load_domain_samples(db, run_id)
     domains = set(samples)
+    run = db.get(MonitorRun, run_id)
     cache = _load_valid_cache(db, domains)
     official_domains = _load_official_domains(db, run_id)
     db.commit()
@@ -810,6 +822,8 @@ def classify_run_source_types(
                 llm_client,
                 unknown_samples,
                 run_id=run_id,
+                project_id=run.project_id if run is not None else None,
+                tenant_id=run.tenant_id if run is not None else None,
                 max_batch_domains=max_batch_domains,
                 max_batch_chars=max_batch_chars,
             )

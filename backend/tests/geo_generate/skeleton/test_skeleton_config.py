@@ -5,10 +5,10 @@ from app.core.config import Settings
 
 def test_skeleton_settings_defaults():
     settings = Settings(_env_file=None)
-    assert settings.GEO_GENERATE_SKELETON_TOP_SOURCES == 30
+    assert settings.GEO_GENERATE_SKELETON_TOP_SOURCES == 1
     assert settings.GEO_GENERATE_SKELETON_WINDOW_DAYS == 30
     assert settings.GEO_GENERATE_SKELETON_AGENT_CONCURRENCY == 5
-    assert settings.GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE == 20
+    assert settings.GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE == 200
     assert settings.GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS == 20
     assert settings.GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS == 30
     assert settings.GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY == 2

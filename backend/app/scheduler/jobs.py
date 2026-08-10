@@ -35,6 +35,7 @@ SKELETON_ANALYSIS_JOB_ID = "skeleton_analysis:daily_scan"
 SKELETON_ANALYSIS_TIMEZONE = "Asia/Shanghai"
 FACT_INTEGRITY_AUDIT_JOB_ID = "fact_integrity_audit"
 FACT_INTEGRITY_AUDIT_INTERVAL_SECONDS = 15 * 60
+LLM_FAILURE_LOG_PURGE_JOB_ID = "llm_failure_log_purge"
 
 
 # 根据调度 ID 生成 APScheduler 任务唯一标识。
@@ -245,6 +246,56 @@ def register_fact_integrity_audit_job(
         trigger="interval",
         seconds=FACT_INTEGRITY_AUDIT_INTERVAL_SECONDS,
         id=FACT_INTEGRITY_AUDIT_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+
+
+def llm_failure_log_purge_callback(
+    *,
+    session_factory: sessionmaker,
+) -> None:
+    """按保留期物理清理过期的 LLM 失败审计日志（保留期 0 表示禁用）。"""
+    from app.core.config import get_settings
+    from app.core.llm_failure_log import purge_expired_llm_failure_logs
+
+    retention_days = get_settings().LLM_FAILURE_LOG_RETENTION_DAYS
+    if retention_days <= 0:
+        return
+    try:
+        with session_factory() as db:
+            deleted = purge_expired_llm_failure_logs(
+                db, retention_days=retention_days
+            )
+    except Exception:
+        # 清理异常只记录 warning，不影响其它系统 Job
+        logger.warning("LLM failure log purge failed", exc_info=True)
+        return
+    if deleted:
+        logger.info("llm failure log purge deleted=%s rows", deleted)
+
+
+def register_llm_failure_log_purge_job(
+    scheduler: BaseScheduler,
+    session_factory: sessionmaker | None = None,
+) -> None:
+    """注册每日一次（03:15）的 LLM 失败日志保留清理 Job。"""
+    from app.core.config import settings
+    from app.core.database import SessionLocal
+
+    factory = session_factory or SessionLocal
+
+    def _fire() -> None:
+        llm_failure_log_purge_callback(session_factory=factory)
+
+    scheduler.add_job(
+        _fire,
+        trigger=CronTrigger(
+            hour=3, minute=15, timezone=settings.SCHEDULER_TIMEZONE
+        ),
+        id=LLM_FAILURE_LOG_PURGE_JOB_ID,
         replace_existing=True,
         max_instances=1,
         coalesce=True,

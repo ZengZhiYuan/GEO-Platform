@@ -81,6 +81,22 @@ def test_sanitize_message_redacts_known_secrets():
     assert "[REDACTED]" in sanitized
 
 
+def test_sanitize_message_redacts_authorization_header_without_secret():
+    # Codex P0：未知 Bearer token 不在 secrets 中也必须整体脱敏，不能残留 token
+    message = "request failed: Authorization: Bearer sk-unknown-token-abc"
+    sanitized = sanitize_message(message, [])
+    assert "sk-unknown-token-abc" not in sanitized
+    assert "Authorization: [REDACTED]" in sanitized
+
+
+def test_sanitize_message_redacts_cookie_header_without_secret():
+    message = "request failed: Cookie: session=abc123secret; theme=dark"
+    sanitized = sanitize_message(message, [])
+    assert "abc123secret" not in sanitized
+    assert "theme" not in sanitized
+    assert "[REDACTED]" in sanitized
+
+
 def test_adapter_error_does_not_embed_secret_in_str():
     secret = "sk-live-super-secret-key"
     error = AdapterError(

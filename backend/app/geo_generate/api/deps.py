@@ -17,29 +17,28 @@ def get_oss_deleter():
     return get_oss_client()
 
 
-def get_generate_llm():
-    """返回生成域 GenerateLlm；测试可覆盖为 Fake。
+def get_generate_llm_factory():
+    """返回懒工厂：按调用上下文构建 GenerateLlm；测试可覆盖为 Fake。
 
-    配置缺失时映射为 BusinessException(50340)，避免 Depends 阶段未处理异常变成 500。
+    不在 Depends 阶段调用 from_settings，配置缺失在服务内记录失败并映射
+    50340 / 任务 failed，避免未配置时无关接口（如素材删除）不可用。
     """
-    from app.core.exceptions import BusinessException
-    from app.geo_generate.services.llm import (
-        GenerateLlm,
-        GenerateLlmNotConfiguredError,
-    )
+    from app.core.llm_failure_log import LLMCallContext, build_llm_failure_sink
+    from app.geo_generate.services.llm import GenerateLlm
 
-    try:
-        return GenerateLlm.from_settings()
-    except GenerateLlmNotConfiguredError as exc:
-        raise BusinessException(
-            message="生成服务未配置", code=50340, status_code=503
-        ) from exc
+    def _build(context: LLMCallContext) -> GenerateLlm:
+        return GenerateLlm.from_settings(
+            failure_context=context,
+            failure_sink=build_llm_failure_sink(),
+        )
+
+    return _build
 
 
 def get_knowledge_base_client():
     """返回 KnowledgeBaseClient（Http）；测试可 dependency_overrides 为 Fake。
 
-    配置缺失时映射为 BusinessException(50340)，与 get_generate_llm 一致。
+    配置缺失时映射为 BusinessException(50340)，与生成域 LLM 懒工厂一致。
     业务服务优先显式注入 ``kb_client=``，不必强制经 Depends。
     """
     from app.core.exceptions import BusinessException

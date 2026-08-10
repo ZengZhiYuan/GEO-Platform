@@ -92,6 +92,9 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "MOLIZHISHU_REGIONS_CACHE_SECONDS",
         "AGENT_LLM_BASE_URL",
         "AGENT_LLM_API_KEY",
+        "LLM_FAILURE_LOG_ENABLED",
+        "LLM_FAILURE_LOG_MAX_CHARS",
+        "LLM_FAILURE_LOG_RETENTION_DAYS",
         "AGENT_LLM_MODEL",
         "AGENT_LLM_PROVIDER",
         "AGENT_LLM_TIMEOUT_SECONDS",
@@ -441,19 +444,31 @@ def test_runtime_summary_geo_generate_oss_reuses_report_credentials():
     assert summary["report"]["oss"]["has_credentials"] is True
 
 
+def test_llm_failure_log_retention_days_defaults_and_allows_zero():
+    assert make_settings().LLM_FAILURE_LOG_RETENTION_DAYS == 90
+    assert make_settings(LLM_FAILURE_LOG_RETENTION_DAYS=0).LLM_FAILURE_LOG_RETENTION_DAYS == 0
+
+
+def test_llm_failure_log_retention_days_rejects_negative(tmp_path):
+    with pytest.raises(ValidationError, match="LLM_FAILURE_LOG_RETENTION_DAYS"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path), LLM_FAILURE_LOG_RETENTION_DAYS=-1
+        )
+
+
 def test_geo_generate_llm_settings_defaults():
     settings = make_settings()
     assert settings.GEO_GENERATE_LLM_BASE_URL == ""
     assert settings.GEO_GENERATE_LLM_API_KEY == ""
     assert settings.GEO_GENERATE_LLM_MODEL == ""
-    assert settings.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 120
+    assert settings.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 300
     assert settings.GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS == 300
-    assert settings.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS == 300
+    assert settings.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS == 600
 
 
-def test_optimization_reason_llm_disabled_by_default():
+def test_optimization_reason_llm_enabled_by_default():
     settings = make_settings()
-    assert settings.GEO_GENERATE_OPTIMIZATION_REASON_ENABLED is False
+    assert settings.GEO_GENERATE_OPTIMIZATION_REASON_ENABLED is True
 
 
 @pytest.mark.parametrize(

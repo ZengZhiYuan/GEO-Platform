@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.response import paginate, success
 from app.geo_generate.api.deps import (
-    get_generate_llm,
+    get_generate_llm_factory,
     get_knowledge_base_client,
     get_oss_deleter,
 )
@@ -103,10 +103,10 @@ def generate_competitor_aliases(
     project_id: int = Path(..., ge=1),
     payload: CompetitorAliasGenerateRequest = Body(...),
     db: Session = Depends(get_db),
-    llm=Depends(get_generate_llm),
+    llm_factory=Depends(get_generate_llm_factory),
 ) -> dict:
     result = competitor_service.generate_competitor_aliases(
-        db, project_id=project_id, payload=payload, llm=llm
+        db, project_id=project_id, payload=payload, llm_factory=llm_factory
     )
     return success(result.model_dump(mode="json"))
 
