@@ -15,7 +15,6 @@ from app.geo_monitoring.services.tenant_access import (
 )
 from app.geo_monitoring.schemas import (
     MonitorSetupSave,
-    ProjectCreate,
     ProjectOut,
     ProjectSetupCreate,
     ProjectSetupOut,
@@ -66,28 +65,6 @@ def list_projects(
     )
 
 
-# 创建新的监测项目并设为 active
-def create_project(db: Session, payload: ProjectCreate) -> MonitorProject:
-    from app.geo_monitoring.services import schedules as schedule_service
-
-    project = MonitorProject(**payload.model_dump(), status="active")
-    stamp_tenant_fields(project)
-    try:
-        project_repo.add(db, project)
-        db.flush()
-        schedule_service.ensure_default_project_schedules(
-            db,
-            project.id,
-            commit=False,
-        )
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
-    db.refresh(project)
-    return project
-
-
 def _validate_run_after_create_preconditions(
     monitor_setup: MonitorSetupSave,
     prompt_set,
@@ -106,7 +83,6 @@ def _validate_run_after_create_preconditions(
 def setup_project(db: Session, payload: ProjectSetupCreate) -> ProjectSetupOut:
     from app.geo_monitoring.services import monitor_setup as monitor_setup_service
     from app.geo_monitoring.services import runs as run_service
-    from app.geo_monitoring.services import schedules as schedule_service
     from app.geo_monitoring.services.prompts import activate_prompt_set
     from app.geo_monitoring.schemas import MonitorRunOut
 
@@ -137,11 +113,6 @@ def setup_project(db: Session, payload: ProjectSetupCreate) -> ProjectSetupOut:
             run_service.prepare_run_create(
                 db, RunCreate(project_id=project.id)
             )
-        schedule_service.ensure_default_project_schedules(
-            db,
-            project.id,
-            commit=False,
-        )
         db.commit()
         db.refresh(project)
     except BusinessException:
