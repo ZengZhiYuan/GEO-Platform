@@ -578,25 +578,41 @@ class _FakeGenerateLlm:
         self.calls: list[dict] = []
         self._outputs = list(outputs)
 
-    def generate_text(
+    def generate_parsed(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
+        response_format: type,
         temperature: float | None = None,
         max_tokens: int | None = None,
-    ) -> str:
+    ):
+        from app.geo_generate.services.llm import GenerateLlmError
+
         self.calls.append(
             {
                 "system_prompt": system_prompt,
                 "user_prompt": user_prompt,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
+                "response_format": response_format,
             }
         )
         if not self._outputs:
             raise AssertionError("unexpected extra LLM call")
-        return str(self._outputs.pop(0))
+        item = self._outputs.pop(0)
+        if isinstance(item, response_format):
+            return item
+        if isinstance(item, dict):
+            return response_format.model_validate(item)
+        try:
+            return response_format.model_validate(json.loads(str(item)))
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            raise GenerateLlmError(
+                "structured output parse failed",
+                retryable=False,
+                code="parse_error",
+            ) from exc
 
 
 def test_pipeline_real_reason_success_persists_final_prompt_and_model(
@@ -645,7 +661,12 @@ def test_pipeline_real_reason_success_persists_final_prompt_and_model(
     obs_ids = [o.observation_id for o in observations]
     assert obs_ids
 
-    invalid_first = "not-a-json{{{"
+    # 业务校验失败走修正重试（非法 JSON 的 parse_error 不会进入修正路径）
+    invalid_first = _succeeded_reason_json(
+        observation_ids=[999999],
+        platform_codes=["deepseek"],
+        optimization_reason="各待优化平台的回答主要推荐其他品牌。",
+    )
     expected_reason = "各待优化平台的回答主要推荐其他品牌。"
     fake_llm = _FakeGenerateLlm(
         [
@@ -680,7 +701,7 @@ def test_pipeline_real_reason_success_persists_final_prompt_and_model(
     assert len(issues) == 1
     assert issues[0].optimization_reason == expected_reason
     assert issues[0].reason_prompt["system"]
-    assert invalid_first in issues[0].reason_prompt["user"]
+    assert "999999" in issues[0].reason_prompt["user"]
     assert "【上一次无效输出】" in issues[0].reason_prompt["user"]
     assert len(fake_llm.calls) == 2
 
@@ -845,7 +866,10 @@ def test_pipeline_second_issue_failure_writes_no_partial_issues(db, session_fact
     row = optimization_analyses.get_by_id(db, analysis.id)
     assert row is not None
     assert row.status == "failed"
-    assert "第二问题理由失败" in (row.error_summary or "")
+    summary = row.error_summary or ""
+    assert "第二问题理由失败" in summary
+    assert "已通过 1/2" in summary
+    assert f"失败 prompt_id={graph['prompt_ids'][1]}" in summary
     issues = optimization_issues.list_by_analysis(
         db, project_id=graph["project_id"], analysis_id=analysis.id
     )
@@ -855,6 +879,102 @@ def test_pipeline_second_issue_failure_writes_no_partial_issues(db, session_fact
     )
     assert latest is not None
     assert latest.id == prior.id
+
+
+def test_pipeline_reason_validation_failure_includes_codes_in_error_summary(
+    db, session_factory
+):
+    """理由校验失败时 error_summary 带已通过计数、失败 prompt_id 与校验码。"""
+    from app.geo_generate.services.optimization_reason_prompt import (
+        ReasonOutputValidationError,
+        ReasonValidationError,
+    )
+
+    graph = seed_project_graph(
+        db,
+        platform_codes=("deepseek",),
+        prompts=(
+            {
+                "prompt_code": "p1",
+                "prompt_text": "文旅景区怎么选？",
+                "contains_brand": False,
+                "prompt_type": "decision",
+            },
+            {
+                "prompt_code": "p2",
+                "prompt_text": "亲子游去哪玩？",
+                "contains_brand": False,
+                "prompt_type": "recommendation",
+            },
+        ),
+    )
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+        run_no_prefix="A",
+    )
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][1],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+        run_no_prefix="B",
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    class ValidationFailSecond:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+            self.calls += 1
+            if self.calls >= 2:
+                raise BusinessException(
+                    message="优化理由输出无效",
+                    code=50346,
+                ) from ReasonOutputValidationError(
+                    [
+                        ReasonValidationError(
+                            "reason_too_generic",
+                            "优化理由缺少可区分的内容细节",
+                        )
+                    ],
+                    terminal=False,
+                )
+            return (
+                f"reason-for-{issue_context['prompt_id']}",
+                {"system": "sys", "user": issue_context["prompt_text"]},
+                "fake-reason-model",
+            )
+
+    run_analysis_pipeline(
+        session_factory,
+        analysis.id,
+        reason_generator=ValidationFailSecond(),
+    )
+
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis.id)
+    assert row is not None
+    assert row.status == "failed"
+    summary = row.error_summary or ""
+    assert "已通过 1/2" in summary
+    assert f"失败 prompt_id={graph['prompt_ids'][1]}" in summary
+    assert "reason_too_generic" in summary
+    assert optimization_issues.list_by_analysis(
+        db, project_id=graph["project_id"], analysis_id=analysis.id
+    ) == []
 
 
 def test_pipeline_mixed_reason_models_fails_batch(db, session_factory):

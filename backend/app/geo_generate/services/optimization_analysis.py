@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -656,6 +657,47 @@ def _sanitize_error_summary(exc: BaseException) -> str:
     return str(exc) or exc.__class__.__name__
 
 
+def _validation_codes_from_exc(exc: BaseException) -> list[str]:
+    """从异常链提取优化理由校验码（不去重顺序外的噪声）。"""
+    from app.geo_generate.services.optimization_reason_prompt import (
+        ReasonOutputValidationError,
+    )
+
+    seen: list[str] = []
+    current: BaseException | None = exc
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if isinstance(current, ReasonOutputValidationError):
+            for err in current.errors:
+                code = str(getattr(err, "code", "") or "").strip()
+                if code and code not in seen:
+                    seen.append(code)
+        current = current.__cause__ or current.__context__
+    return sorted(seen)
+
+
+def format_reason_batch_failure_summary(
+    exc: BaseException,
+    *,
+    passed: int,
+    total: int,
+    failed_prompt_id: int,
+) -> str:
+    """组装失败诊断摘要；成功理由仍不落库，仅写入 error_summary。"""
+    base = _sanitize_error_summary(exc).strip()
+    # 若基础摘要已带尾部（codes），先去掉，统一放到进度段之后
+    base = re.sub(r"（[^）]*）\s*$", "", base).rstrip("：:").strip() or "优化理由生成失败"
+    codes = _validation_codes_from_exc(exc)
+    summary = (
+        f"{base}：已通过 {int(passed)}/{int(total)}；"
+        f"失败 prompt_id={int(failed_prompt_id)}"
+    )
+    if codes:
+        summary += f"（{','.join(codes)}）"
+    return summary
+
+
 def _build_issue_row(
     *,
     analysis_id: int,
@@ -825,37 +867,54 @@ def run_analysis_pipeline(
         analyzed_at = now_store()
         issue_rows: list[dict] = []
         reason_model: str | None = None
+        reason_total = len(evaluated_issues)
+        reason_passed = 0
 
         # SPEC：多问题理由按 prompt_id ASC 串行；评价顺序仍为 sort_order ASC, id ASC。
         for evaluated in sorted(
             evaluated_issues, key=lambda item: int(item.prompt_id)
         ):
-            context = _build_reason_context(
-                analysis_id=meta_analysis_id,
-                project_id=meta_project_id,
-                target_brand_id=meta_target_brand_id,
-                evaluated=evaluated,
-                monitor_run_ids=scope.monitor_run_ids,
-                period_start=scope.period_start,
-                period_end=scope.period_end,
-                evidence_bundle=evidence_bundle,
-            )
-            optimization_reason, reason_prompt, model = generator.generate(context)
-            if reason_model is None:
-                reason_model = model
-            elif model != reason_model:
-                raise OptimizationReasonGenerationError("优化理由批次模型不一致")
-            issue_rows.append(
-                _build_issue_row(
+            try:
+                context = _build_reason_context(
                     analysis_id=meta_analysis_id,
                     project_id=meta_project_id,
-                    tenant_id=meta_tenant_id,
+                    target_brand_id=meta_target_brand_id,
                     evaluated=evaluated,
-                    optimization_reason=optimization_reason,
-                    reason_prompt=reason_prompt,
-                    analyzed_at=analyzed_at,
+                    monitor_run_ids=scope.monitor_run_ids,
+                    period_start=scope.period_start,
+                    period_end=scope.period_end,
+                    evidence_bundle=evidence_bundle,
                 )
-            )
+                optimization_reason, reason_prompt, model = generator.generate(
+                    context
+                )
+                if reason_model is None:
+                    reason_model = model
+                elif model != reason_model:
+                    raise OptimizationReasonGenerationError(
+                        "优化理由批次模型不一致"
+                    )
+                issue_rows.append(
+                    _build_issue_row(
+                        analysis_id=meta_analysis_id,
+                        project_id=meta_project_id,
+                        tenant_id=meta_tenant_id,
+                        evaluated=evaluated,
+                        optimization_reason=optimization_reason,
+                        reason_prompt=reason_prompt,
+                        analyzed_at=analyzed_at,
+                    )
+                )
+                reason_passed += 1
+            except Exception as exc:
+                raise OptimizationReasonGenerationError(
+                    format_reason_batch_failure_summary(
+                        exc,
+                        passed=reason_passed,
+                        total=reason_total,
+                        failed_prompt_id=int(evaluated.prompt_id),
+                    )
+                ) from exc
 
         db = session_factory()
         try:
