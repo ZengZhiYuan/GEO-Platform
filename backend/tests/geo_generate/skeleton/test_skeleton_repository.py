@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
 from sqlalchemy import select
 
-from app.geo_generate.models import SkeletonAnalysisRun, SkeletonUrlClassification
+from app.core.timezone import now_store
+from app.geo_generate.models import (
+    SkeletonAnalysisRun,
+    SkeletonArticleGuide,
+    SkeletonUrlClassification,
+)
 from app.geo_generate.repositories import skeleton as repo
 
 NOW = datetime(2026, 8, 9, 12, 0, 0)
@@ -309,3 +314,86 @@ def test_repository_functions_do_not_commit(db, pending_skeleton_run):
         )
     ).scalars().all()
     assert remaining == []
+
+
+def test_get_latest_usable_run_prefers_newest_completed(db):
+    now = now_store()
+    older = SkeletonAnalysisRun(
+        project_id=1,
+        tenant_id=1,
+        status="succeeded",
+        window_start=now - timedelta(days=60),
+        window_end=now - timedelta(days=30),
+        top_n=30,
+        completed_at=now - timedelta(days=1),
+    )
+    newer = SkeletonAnalysisRun(
+        project_id=1,
+        tenant_id=1,
+        status="partial_success",
+        window_start=now - timedelta(days=30),
+        window_end=now,
+        top_n=30,
+        completed_at=now,
+    )
+    failed = SkeletonAnalysisRun(
+        project_id=1,
+        tenant_id=1,
+        status="failed",
+        window_start=now - timedelta(days=30),
+        window_end=now,
+        top_n=30,
+        completed_at=now + timedelta(seconds=1),
+    )
+    db.add_all([older, newer, failed])
+    db.flush()
+
+    got = repo.get_latest_usable_run(db, project_id=1)
+    assert got is not None
+    assert got.id == newer.id
+
+
+def test_list_succeeded_guides_excludes_skipped(db):
+    now = now_store()
+    run = SkeletonAnalysisRun(
+        project_id=1,
+        tenant_id=1,
+        status="succeeded",
+        window_start=now - timedelta(days=30),
+        window_end=now,
+        top_n=30,
+        completed_at=now,
+    )
+    db.add(run)
+    db.flush()
+    db.add_all(
+        [
+            SkeletonArticleGuide(
+                run_id=run.id,
+                project_id=1,
+                tenant_id=1,
+                normalized_domain="a.example",
+                site_name="A",
+                article_type_code="form_howto",
+                article_type_name="攻略类",
+                status="succeeded",
+                citation_count=3,
+            ),
+            SkeletonArticleGuide(
+                run_id=run.id,
+                project_id=1,
+                tenant_id=1,
+                normalized_domain="a.example",
+                site_name="A",
+                article_type_code="form_news",
+                article_type_name="资讯报道类",
+                status="skipped",
+                skip_reason="all_fetch_failed",
+                citation_count=9,
+            ),
+        ]
+    )
+    db.flush()
+
+    rows = repo.list_succeeded_guides(db, project_id=1, run_id=run.id)
+    assert [r.article_type_code for r in rows] == ["form_howto"]

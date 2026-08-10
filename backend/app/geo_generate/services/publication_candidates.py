@@ -1,0 +1,164 @@
+"""发布配置候选：从骨架 succeeded guides 投影。"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from app.core.exceptions import BusinessException
+from app.geo_generate.repositories import optimization_analyses as analysis_repo
+from app.geo_generate.repositories import optimization_issues as issue_repo
+from app.geo_generate.repositories import skeleton as skeleton_repo
+from app.geo_generate.schemas.articles import (
+    ArticleConfigCandidatesRequest,
+    ArticleConfigCandidatesResult,
+    PublicationArticleType,
+    PublicationPlatformCandidate,
+    PublicationSourceCandidate,
+)
+
+_SOURCE_CATEGORY_CODE = "cited_web"
+_SOURCE_CATEGORY_NAME = "被引网页信源"
+
+
+def build_publication_config_candidates(
+    db: Session,
+    *,
+    project_id: int,
+    payload: ArticleConfigCandidatesRequest,
+) -> ArticleConfigCandidatesResult:
+    analysis = analysis_repo.get_by_id(
+        db, payload.optimization_analysis_id, project_id=project_id
+    )
+    if analysis is None:
+        raise BusinessException(message="资源不存在", code=40400)
+    if analysis.status != "succeeded":
+        raise BusinessException(
+            message="优化分析批次不可用",
+            code=40946,
+            status_code=409,
+        )
+
+    issues = issue_repo.list_by_ids(
+        db, project_id=project_id, issue_ids=list(payload.optimization_issue_ids)
+    )
+    if len(issues) != len(set(payload.optimization_issue_ids)):
+        raise BusinessException(message="资源不存在", code=40400)
+    if any(issue.analysis_id != analysis.id for issue in issues):
+        raise BusinessException(message="资源不存在", code=40400)
+
+    need_platforms, platform_names = _merge_need_platforms(issues)
+    # SPEC §5.3：无待优化平台时防御性返回空候选，不依赖骨架 run
+    if not need_platforms:
+        return ArticleConfigCandidatesResult(
+            optimization_analysis_id=payload.optimization_analysis_id,
+            optimization_issue_ids=list(payload.optimization_issue_ids),
+            publication_sources=[],
+        )
+
+    run = skeleton_repo.get_latest_usable_run(db, project_id=project_id)
+    if run is None:
+        raise BusinessException(
+            message="暂无可用的信源骨架分析结果",
+            code=50346,
+            status_code=503,
+        )
+
+    guides = skeleton_repo.list_succeeded_guides(
+        db, project_id=project_id, run_id=run.id
+    )
+    sources = _project_sources(guides, need_platforms, platform_names)
+    return ArticleConfigCandidatesResult(
+        optimization_analysis_id=payload.optimization_analysis_id,
+        optimization_issue_ids=list(payload.optimization_issue_ids),
+        publication_sources=sources,
+    )
+
+
+def _merge_need_platforms(issues: list[Any]) -> tuple[set[str], dict[str, str]]:
+    codes: set[str] = set()
+    names: dict[str, str] = {}
+    for issue in issues:
+        for item in issue.platform_results or []:
+            if not isinstance(item, dict) or item.get("needs_optimization") is not True:
+                continue
+            code = item.get("platform_code")
+            name = item.get("platform_name")
+            if not isinstance(code, str):
+                continue
+            codes.add(code)
+            if isinstance(name, str) and name:
+                names[code] = name
+    return codes, names
+
+
+def _project_sources(
+    guides: list[Any],
+    need_platforms: set[str],
+    platform_names: dict[str, str],
+) -> list[PublicationSourceCandidate]:
+    if not need_platforms:
+        return []
+
+    grouped: dict[str, list[Any]] = defaultdict(list)
+    for guide in guides:
+        counts = guide.ai_platform_counts or {}
+        if not isinstance(counts, dict):
+            continue
+        if not (set(counts) & need_platforms):
+            continue
+        grouped[guide.normalized_domain].append(guide)
+
+    result: list[tuple[int, str, PublicationSourceCandidate]] = []
+    for domain, rows in grouped.items():
+        site_name = next((r.site_name for r in rows if r.site_name), None) or domain
+        total_citations = sum(int(r.citation_count or 0) for r in rows)
+        adapted_codes = sorted(
+            {
+                code
+                for r in rows
+                for code, count in (r.ai_platform_counts or {}).items()
+                if code in need_platforms and int(count or 0) > 0
+            }
+        )
+        # 类型：按 citation_count 降序去重
+        type_best: dict[str, Any] = {}
+        for r in rows:
+            prev = type_best.get(r.article_type_code)
+            if prev is None or int(r.citation_count or 0) > int(prev.citation_count or 0):
+                type_best[r.article_type_code] = r
+        article_types = [
+            PublicationArticleType(
+                article_type_code=code,
+                article_type_name=row.article_type_name,
+            )
+            for code, row in sorted(
+                type_best.items(),
+                key=lambda item: (-int(item[1].citation_count or 0), item[0]),
+            )
+        ]
+        result.append(
+            (
+                total_citations,
+                domain,
+                PublicationSourceCandidate(
+                    source_id=domain,
+                    source_name=site_name,
+                    source_category_code=_SOURCE_CATEGORY_CODE,
+                    source_category_name=_SOURCE_CATEGORY_NAME,
+                    adapted_platforms=[
+                        PublicationPlatformCandidate(
+                            platform_code=code,
+                            platform_name=platform_names.get(code, code),
+                        )
+                        for code in adapted_codes
+                    ],
+                    article_types=article_types,
+                ),
+            )
+        )
+
+    result.sort(key=lambda item: (-item[0], item[1]))
+    return [item[2] for item in result]

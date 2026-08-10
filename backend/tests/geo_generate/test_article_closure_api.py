@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 from pydantic import ValidationError
 
 from app.core.timezone import now_store
-from app.geo_generate.models import GenerateArticle
+from app.geo_generate.models import (
+    GenerateArticle,
+    OptimizationAnalysis,
+    OptimizationIssue,
+    SkeletonAnalysisRun,
+    SkeletonArticleGuide,
+)
 from app.geo_generate.repositories import articles as article_repo
 from app.geo_generate.schemas.articles import (
     ArticleConfigCandidatesRequest,
@@ -58,13 +66,156 @@ def _candidates_url(project_id: int) -> str:
     return f"/api/geo-generate/projects/{project_id}/article-config-candidates"
 
 
-def test_candidates_skeleton_returns_50342(client, target_brand):
+def _seed_analysis_with_issue(
+    db,
+    *,
+    project_id: int,
+    tenant_id: int,
+    platforms: list[dict],
+    status: str = "succeeded",
+    prompt_id: int = 1,
+):
+    now = now_store()
+    analysis = OptimizationAnalysis(
+        project_id=project_id,
+        tenant_id=tenant_id,
+        target_brand_id=1,
+        period_start=now - timedelta(days=7),
+        period_end=now,
+        monitor_run_ids=[],
+        status=status,
+        completed_at=now if status == "succeeded" else None,
+    )
+    db.add(analysis)
+    db.flush()
+    issue = OptimizationIssue(
+        analysis_id=analysis.id,
+        project_id=project_id,
+        tenant_id=tenant_id,
+        prompt_id=prompt_id,
+        prompt_text="q",
+        prompt_type="ask",
+        prompt_type_label="询问",
+        contains_brand=True,
+        platform_results=platforms,
+        reason_prompt={},
+        optimization_reason="r",
+        priority="high",
+        analyzed_at=now,
+    )
+    db.add(issue)
+    db.flush()
+    return analysis, issue
+
+
+def _seed_skeleton_run_with_guides(db, *, project_id: int, tenant_id: int, guides: list[dict]):
+    now = now_store()
+    run = SkeletonAnalysisRun(
+        project_id=project_id,
+        tenant_id=tenant_id,
+        status="succeeded",
+        window_start=now - timedelta(days=30),
+        window_end=now,
+        top_n=30,
+        completed_at=now,
+    )
+    db.add(run)
+    db.flush()
+    db.add_all(
+        [
+            SkeletonArticleGuide(
+                run_id=run.id,
+                project_id=project_id,
+                tenant_id=tenant_id,
+                **guide,
+            )
+            for guide in guides
+        ]
+    )
+    db.flush()
+    return run
+
+
+def test_candidates_without_skeleton_run_returns_50346(client, target_brand, db):
+    analysis, issue = _seed_analysis_with_issue(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        platforms=[
+            {
+                "platform_code": "deepseek",
+                "platform_name": "DeepSeek",
+                "needs_optimization": True,
+            }
+        ],
+    )
+    db.commit()
     resp = client.post(
         _candidates_url(target_brand.project_id),
-        json={"optimization_analysis_id": 9001, "optimization_issue_ids": [9101]},
+        json={
+            "optimization_analysis_id": analysis.id,
+            "optimization_issue_ids": [issue.id],
+        },
     )
     assert resp.status_code == 503
-    assert resp.json()["code"] == 50342
+    assert resp.json()["code"] == 50346
+
+
+def test_candidates_success_projects_skeleton_guides(client, target_brand, db):
+    analysis, issue = _seed_analysis_with_issue(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        platforms=[
+            {
+                "platform_code": "deepseek",
+                "platform_name": "DeepSeek",
+                "needs_optimization": True,
+            }
+        ],
+    )
+    _seed_skeleton_run_with_guides(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        guides=[
+            {
+                "normalized_domain": "keep.example",
+                "site_name": "Keep",
+                "article_type_code": "form_howto",
+                "article_type_name": "攻略类",
+                "status": "succeeded",
+                "citation_count": 5,
+                "ai_platform_counts": {"deepseek": 2, "doubao": 1},
+            },
+            {
+                "normalized_domain": "keep.example",
+                "site_name": "Keep",
+                "article_type_code": "form_news",
+                "article_type_name": "资讯报道类",
+                "status": "skipped",
+                "skip_reason": "all_fetch_failed",
+                "citation_count": 9,
+                "ai_platform_counts": {"deepseek": 4},
+            },
+        ],
+    )
+    db.commit()
+    resp = client.post(
+        _candidates_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": analysis.id,
+            "optimization_issue_ids": [issue.id],
+        },
+    )
+    body = resp.json()
+    assert body["code"] == 0
+    sources = body["data"]["publication_sources"]
+    assert sources[0]["source_id"] == "keep.example"
+    assert sources[0]["source_category_code"] == "cited_web"
+    assert "form_news" not in {
+        t["article_type_code"] for t in sources[0]["article_types"]
+    }
 
 
 def test_candidates_invalid_schema_returns_422(client, target_brand):

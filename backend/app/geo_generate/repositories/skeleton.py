@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.geo_generate.models import (
@@ -165,3 +165,46 @@ def _validate_fetch_outcome(outcome: FetchOutcomeUpdate) -> None:
             raise ValueError("skipped fetch outcome requires controlled error code")
         return
     raise ValueError(f"unsupported fetch outcome status: {outcome.status!r}")
+
+
+def get_latest_usable_run(
+    db: Session,
+    *,
+    project_id: int,
+) -> SkeletonAnalysisRun | None:
+    stmt = (
+        select(SkeletonAnalysisRun)
+        .where(
+            SkeletonAnalysisRun.project_id == project_id,
+            SkeletonAnalysisRun.status.in_(("succeeded", "partial_success")),
+            SkeletonAnalysisRun.completed_at.is_not(None),
+        )
+        .order_by(
+            SkeletonAnalysisRun.completed_at.desc(),
+            SkeletonAnalysisRun.id.desc(),
+        )
+        .limit(1)
+    )
+    return db.execute(stmt).scalar_one_or_none()
+
+
+def list_succeeded_guides(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int,
+) -> list[SkeletonArticleGuide]:
+    stmt = (
+        select(SkeletonArticleGuide)
+        .where(
+            SkeletonArticleGuide.project_id == project_id,
+            SkeletonArticleGuide.run_id == run_id,
+            SkeletonArticleGuide.status == "succeeded",
+        )
+        .order_by(
+            SkeletonArticleGuide.citation_count.desc(),
+            SkeletonArticleGuide.normalized_domain.asc(),
+            SkeletonArticleGuide.article_type_code.asc(),
+        )
+    )
+    return list(db.execute(stmt).scalars().all())

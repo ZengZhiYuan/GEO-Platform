@@ -1,7 +1,7 @@
 # 生成文章工作台创作闭环 API SPEC
 
 > 日期：2026-08-08  
-> 状态：待确认（已按评审决议修订：骨架两接口 + 软删实装；DOCX 废弃）
+> 状态：待确认（已按评审决议修订：骨架两接口 + 软删实装；DOCX 废弃；#5 已由 2026-08-10 主题填充）
 > API 前缀：`/api/geo-generate`  
 > 实施计划：本 SPEC 确认后在同目录创建 `PLAN.md`  
 > 关联文档：
@@ -10,18 +10,19 @@
 > - [生成文章工作台数据库设计说明书_V1.0.md](../2026-08-07-生成文章工作台数据库设计/生成文章工作台数据库设计说明书_V1.0.md)（字段、快照、状态与 TODO 真源）
 > - [生成文章工作台数据库设计 SPEC](../2026-08-07-生成文章工作台数据库设计/SPEC.md)（ORM 与仓储契约）
 > - [生成文章工作台查询与编辑 API SPEC](../2026-08-08-生成文章工作台查询与编辑API/SPEC.md)（已实现四接口、Schema、隔离与操作可用性）
+> - [发布配置候选骨架接入 SPEC](../2026-08-10-发布配置候选骨架接入/SPEC.md)（API #5 真实投影行为真源）
 > - [GEO 生成与分析 API 接口文档](../../API接口文档.md)（生成域通用响应与既有图片 API）
 
 ## 1. 文档目标
 
 本文档定义生成文章工作台创作闭环剩余 HTTP 能力的本期交付：
 
-1. **发布配置候选**接口：先落 API 骨架（鉴权、租户/项目隔离、请求/响应 Schema），业务逻辑为具名 TODO，后续填充；
-2. **批量生成文章**接口：路径定为 `POST .../generate-articles`，同样先落骨架，写库与分发逻辑为具名 TODO；
+1. **发布配置候选**接口：路由与 Schema 由本主题落地；**真实只读投影**已由 [发布配置候选骨架接入](../2026-08-10-发布配置候选骨架接入/SPEC.md) 填充（不再恒返 `50342`）；
+2. **批量生成文章**接口：路径定为 `POST .../generate-articles`，仍先落骨架，写库与分发逻辑为具名 TODO；
 3. **文章删除**接口：实装**仅数据库软删除**（不删 OSS；文章内容不进 OSS）；
 4. **DOCX 下载**：本期明确**废弃**，不注册路由、不实现。
 
-本 SPEC 固化 HTTP 契约、应用服务边界、错误语义和验收要求。候选事实源与真实生成分发未接入时，必须在产生不可逆副作用前显式失败，不得返回模拟候选或伪文章。
+本 SPEC 固化 HTTP 契约、应用服务边界、错误语义和验收要求。真实生成分发未接入时，必须在产生不可逆副作用前显式失败，不得返回伪文章。候选接口不得返回模拟/伪造候选。
 
 ## 2. 交付边界
 
@@ -29,7 +30,7 @@
 
 | # | Method | Path | 本期行为 |
 | --- | --- | --- | --- |
-| 5 | POST | `/projects/{project_id}/article-config-candidates` | API 骨架；业务逻辑 `get_publication_config_candidates_todo` 未接入 → `50342` |
+| 5 | POST | `/projects/{project_id}/article-config-candidates` | 真实投影骨架结果（见 [2026-08-10 主题 SPEC](../2026-08-10-发布配置候选骨架接入/SPEC.md)）；无可用骨架 run → `50346`；分析非成功 → `40946`；不再返回 `50342` |
 | 6 | POST | `/projects/{project_id}/generate-articles` | API 骨架（原草案 `/articles` 创建路径改名）；业务逻辑未接入 → `50343`，零文章 |
 | 8 | DELETE | `/projects/{project_id}/articles/{article_id}` | 实装软删；任意未软删状态可删；不调用 OSS |
 
@@ -38,7 +39,7 @@
 | 项 | 说明 |
 | --- | --- |
 | DOCX 下载 | 原草案 `GET .../articles/{article_id}/download` **废弃**；不注册、不实现、不保留 TODO 阻塞码 `50344` / `50222` / `50022` |
-| 候选 / 生成真实逻辑 | 本主题只接骨架与失败契约；完整校验、快照构造、写库、分发另开填充或后续修订 |
+| 生成真实逻辑 | API #6 本主题只接骨架与失败契约；完整校验、快照构造、写库、分发另开填充或后续修订。API #5 真实投影已另主题交付 |
 | 物理删除 / OSS 联动 | 文章不进 OSS；删除不删品牌图片或其他 OSS 对象 |
 | 优化分析触发、Run 范围、优先级 | 见优化分析执行主题 |
 | 修改既有四查询/编辑接口 | 列表/详情/保存契约不变；删除后既有列表与详情因 `is_deleted` 过滤自然不可见 |
@@ -66,9 +67,9 @@
 
 | TODO | 未决内容 | 本 SPEC 固定的未接入行为 |
 | --- | --- | --- |
-| `get_publication_config_candidates_todo` | 候选事实源、排序、去重及上游协议 | API #5 在 Schema/隔离通过后返回 `50342`；不返回空数组伪装成功 |
+| ~~`get_publication_config_candidates_todo`~~ | ~~候选事实源、排序、去重及上游协议~~ | **已勾销**：由 [2026-08-10-发布配置候选骨架接入](../2026-08-10-发布配置候选骨架接入/SPEC.md) 实装只读投影；不再返回 `50342` |
 | `validate_publication_config_todo` | 创建时信源和类型的实时有效性复验 | 属 API #6 真实逻辑一部分；骨架未接入时整请求 `50343` |
-| `resolve_article_type_for_source_todo` | 信源与文章类型关联 | 由 API #5 嵌套响应表达；未接入同 `50342` |
+| ~~`resolve_article_type_for_source_todo`~~ | ~~信源与文章类型关联~~ | **已勾销**：同主题由 succeeded guides 嵌套在信源下表达 |
 | `dispatch_article_generation_todo` | 同步/异步分发器和 broker 协议 | 属 API #6 真实逻辑；骨架未接入时 `50343`，不写库 |
 | `build_article_generation_prompt_todo` / `generate_article_todo` | 真正文章生成 | 不影响本主题 HTTP 骨架；worker 未接入不得把文章写为 `completed` |
 | `resolve_generation_images_todo` | 创建时配图如何参与生成 | 真实逻辑接入时再定；骨架不写库 |
@@ -79,10 +80,13 @@
 | --- | --- |
 | `delete_article_todo` | 软删文章行；`stamp_updated_by` + `soft_delete_article`；不删 OSS |
 | DOCX 相关（`load_article_image_bytes_todo` / `build_article_docx_todo`） | 本期废弃下载能力，不实现 |
+| `get_publication_config_candidates_todo` / `resolve_article_type_for_source_todo` | 已由 [2026-08-10-发布配置候选骨架接入](../2026-08-10-发布配置候选骨架接入/SPEC.md) 勾销并实装 |
 
-## 5. API #5：获取发布配置候选（骨架）
+## 5. API #5：获取发布配置候选（真实投影）
 
 `POST /projects/{project_id}/article-config-candidates`
+
+> 行为真源见 [发布配置候选骨架接入 SPEC](../2026-08-10-发布配置候选骨架接入/SPEC.md)。本节保留路由与 Schema 边界；投影规则、过滤与错误语义以该主题为准。
 
 ### 5.1 请求
 
@@ -95,12 +99,12 @@
 
 | 字段 | 规则 |
 | --- | --- |
-| `optimization_analysis_id` | 必填，正整数 |
-| `optimization_issue_ids` | 必填，长度 1–5、正整数、不得重复 |
+| `optimization_analysis_id` | 必填，正整数；须为本项目未软删且 `status=succeeded` 的分析批次 |
+| `optimization_issue_ids` | 必填，长度 1–5、正整数、不得重复；须全部属于该批次且未软删 |
 
 Schema 使用 `extra=forbid`。问题文本、发布信源或文章类型展示对象不得由前端提交。
 
-### 5.2 目标响应结构（真实逻辑接入后）
+### 5.2 成功响应结构
 
 ```json
 {
@@ -108,10 +112,10 @@ Schema 使用 `extra=forbid`。问题文本、发布信源或文章类型展示�
   "optimization_issue_ids": [9101, 9102],
   "publication_sources": [
     {
-      "source_id": "official-website",
-      "source_name": "宋城演艺官网",
-      "source_category_code": "brand_official",
-      "source_category_name": "品牌官网",
+      "source_id": "example.com",
+      "source_name": "示例站",
+      "source_category_code": "cited_web",
+      "source_category_name": "被引网页信源",
       "adapted_platforms": [
         {
           "platform_code": "deepseek",
@@ -120,8 +124,8 @@ Schema 使用 `extra=forbid`。问题文本、发布信源或文章类型展示�
       ],
       "article_types": [
         {
-          "article_type_code": "brand_recommendation",
-          "article_type_name": "品牌推荐"
+          "article_type_code": "form_howto",
+          "article_type_name": "攻略类"
         }
       ]
     }
@@ -129,19 +133,19 @@ Schema 使用 `extra=forbid`。问题文本、发布信源或文章类型展示�
 }
 ```
 
-字段约束（接入后生效，骨架 Schema 可先定义出站模型）：
+字段约束（详见 2026-08-10 主题）：
 
-- `source_id` / `article_type_code` 为稳定业务键；不以展示名为键。
-- `article_types` 嵌套在所属信源下；响应不含 `selected` / `default` / `recommended`。
-- 事实源真实返回零信源时允许 `publication_sources=[]`；**依赖未接入或调用失败不得伪装为空成功**。
+- `source_id` = `normalized_domain`；`article_type_code` 为稳定业务键；不以展示名为键。
+- `source_category_code` / `source_category_name` 固定为 `cited_web` / `被引网页信源`。
+- `article_types` 嵌套在所属信源下，仅 succeeded guides；响应不含 `selected` / `default` / `recommended`。
+- 平台交集过滤后零信源时允许 `publication_sources=[]`（合法成功）；**无可用骨架 run 不得伪装为空成功**（应 `50346`）。
 
-### 5.3 本期处理流程（骨架）
+### 5.3 处理流程
 
 1. 校验项目与租户（`ensure_project_tenant_access`）。
 2. 校验请求 Schema（数量、重复、`extra=forbid`）。
-3. 调用业务入口；`get_publication_config_candidates_todo` 未接入 → 返回 `50342`，数据库无写入。
-
-> 真实逻辑填充时应在事务外取候选，并校验：当前最新成功批次、问题归属、稳定标识唯一性等（原完整流程保留为后续实现清单，不在本期强制编码）。
+3. 只读投影最新可用骨架分析 succeeded guides（规范步骤与错误码见 [2026-08-10 主题 §5.3 / §6](../2026-08-10-发布配置候选骨架接入/SPEC.md)）：分析非 `succeeded` → `40946`；无可用骨架 run → `50346`；过滤后可返回空信源列表。
+4. 全程只读，数据库无写入；**不再**返回 `50342`。
 
 ## 6. API #6：批量生成文章（骨架）
 
@@ -264,7 +268,7 @@ Schema 使用 `extra=forbid`。不接受展示快照对象入参。
 | Schema | 用途 |
 | --- | --- |
 | `ArticleConfigCandidatesRequest` | API #5 请求 |
-| `PublicationPlatform` / `PublicationArticleType` / `PublicationSourceCandidate` | 候选出站嵌套（骨架可先定义） |
+| `PublicationPlatformCandidate` / `PublicationArticleType` / `PublicationSourceCandidate` | 候选出站嵌套 |
 | `ArticleConfigCandidatesResult` | API #5 出站模型 |
 | `ArticleCreateConfig` / `ArticleCreateRequest` | API #6 请求 |
 | `ArticleCreatedItem` / `ArticleCreateResult` | API #6 出站模型 |
@@ -277,21 +281,25 @@ Schema 使用 `extra=forbid`。不接受展示快照对象入参。
 
 Service：
 
-- 骨架函数可立即返回受控业务错误（或调用未配置的 provider 协议）；
+- API #5：`get_publication_config_candidates` 委托只读投影（见 2026-08-10 主题）；
+- API #6：骨架函数可立即返回受控业务错误；
 - `delete_article`：短事务软删，无 OSS / LLM。
 
 ## 10. 错误码
 
 | code | HTTP | 场景 |
 | --- | --- | --- |
-| `40400` | 200 | 项目或文章不存在；跨租户/跨项目 |
+| `40400` | 200 | 项目、文章或不属于本批次的优化问题不存在；跨租户/跨项目 |
+| `40946` | 409 | API #5：优化分析批次存在但非 `succeeded`（不可用于创作候选） |
 | `422` | 200 | 请求结构、数量、重复 ID、空稳定标识等参数校验失败 |
-| `50342` | 503 | 发布配置候选能力未接入 / 调用失败 / 响应无效 |
 | `50343` | 503 | 文章生成创建能力未接入，或（接入后）写库前分发器不可用 |
+| `50346` | 503 | API #5：项目无可用骨架分析 run（尚无 `succeeded`/`partial_success` 完成结果） |
 
-本期不使用：`40945`（导出状态）、`50344` / `50222` / `50022`（DOCX）、`50345`（删除策略未决——已决议软删）。
+`50342` **不再用于**发布配置候选接口（API #5）；历史骨架「未接入恒返 `50342`」已由 [2026-08-10 主题](../2026-08-10-发布配置候选骨架接入/SPEC.md) 废止。
 
-骨架阶段 #5/#6 在隔离与 Schema 通过后固定返回上表 `50342` / `50343`。真实逻辑接入后可叠加 `40946`（批次非当前成功）、`40947`（信源/类型失效）等，届时修订本表。
+本期不使用：`40945`（导出状态）、`50344` / `50222` / `50022`（DOCX）、`50345`（删除策略未决——已决议软删）。API #6 真实逻辑接入后可叠加 `40947`（信源/类型失效）等，届时修订本表。
+
+骨架阶段 #6 在隔离与 Schema 通过后固定返回 `50343`。
 
 ## 11. 安全与隔离
 
@@ -303,11 +311,13 @@ Service：
 
 ## 12. 测试与验收
 
-### 12.1 候选骨架（#5）
+### 12.1 发布配置候选（#5）
 
 - 非法 Schema（0/6 个 issue、重复 ID、多余字段）→ `422`。
-- 跨租户/跨项目 → `40400`。
-- 合法请求 → `50342`，数据库无副作用。
+- 跨租户/跨项目 / 分析或问题不存在 → `40400`。
+- 分析非 `succeeded` → `40946`；无可用骨架 run → `50346`。
+- 合法请求且有可用骨架 → 只读投影成功（可为空信源列表）；数据库无写入；**不得**再返回 `50342`。
+- 验收细则见 [2026-08-10 主题](../2026-08-10-发布配置候选骨架接入/SPEC.md)。
 
 ### 12.2 生成骨架（#6）
 
@@ -331,8 +341,8 @@ Service：
 
 ## 13. 设计决策摘要
 
-1. 候选与生成先交骨架，用 `50342` / `50343` 阻塞伪造成功，便于后续填充真实逻辑而不改路由。
+1. 候选与生成先交骨架；#5 已由 2026-08-10 主题填充为骨架分析结果投影；#6 仍用 `50343` 阻塞伪造成功。
 2. 创建路径改为 `/generate-articles`，与 `GET/PUT/DELETE /articles...` 读写资源分离。
 3. DOCX 下载本期废弃，降低未决导出依赖。
 4. 删除已决议为软删且无 OSS，关闭 `delete_article_todo` / `50345` 争议。
-5. 不为骨架伪造部分成功或空候选成功。
+5. 候选接口：无可用骨架 run 用 `50346`，不得伪装空成功；平台交集过滤后的空信源列表为合法成功。

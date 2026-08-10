@@ -1,5 +1,27 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-10 发布配置候选接入骨架分析
+
+### 变更摘要
+
+`POST .../article-config-candidates` 改为只读投影最新可用骨架分析的 succeeded guides：按所选优化问题待优化 AI 平台过滤信源，信源下返回文章类型；`source_id` 使用 `normalized_domain`，分类固定 `cited_web`。无可用骨架 run 返回 `50346`；分析非成功返回 `40946`。不再对候选接口返回 `50342`。文章生成接口仍为 `50343`。
+
+### 影响范围
+
+- 代码：`services/publication_candidates.py`、`services/articles.py`、`repositories/skeleton.py`、`api/article_generation.py`
+- 测试：`test_publication_candidates.py`、`test_article_closure_api.py`、骨架仓储测试
+- 文档：本主题 SPEC/PLAN；创作闭环 SPEC 交叉修订；本文件
+- 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -v \
+  backend/tests/geo_generate/test_publication_candidates.py \
+  backend/tests/geo_generate/test_article_closure_api.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_repository.py
+```
+
 ## 2026-08-10 全量 Apifox OpenAPI 纳入生成工作台并二级分组
 
 ### 变更摘要

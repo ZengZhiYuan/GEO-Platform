@@ -18,6 +18,9 @@ from app.geo_generate.schemas.articles import (
     ArticleCreateResult,
     OptimizationPlatform,
 )
+from app.geo_generate.services.publication_candidates import (
+    build_publication_config_candidates,
+)
 from app.geo_monitoring.services.tenant_access import (
     ensure_project_tenant_access,
     stamp_updated_by,
@@ -151,11 +154,8 @@ def get_publication_config_candidates(
     payload: ArticleConfigCandidatesRequest,
 ) -> ArticleConfigCandidatesResult:
     ensure_project_tenant_access(db, project_id)
-    # get_publication_config_candidates_todo：候选事实源未接入，写库前受控失败
-    raise BusinessException(
-        message="发布配置候选能力未接入",
-        code=50342,
-        status_code=503,
+    return build_publication_config_candidates(
+        db, project_id=project_id, payload=payload
     )
 
 

@@ -18,7 +18,7 @@ router = APIRouter()
 
 @router.post(
     "/projects/{project_id}/article-config-candidates",
-    summary="获取发布配置候选（骨架，未接入返回 50342）",
+    summary="获取发布配置候选（骨架分析结果投影）",
 )
 def get_article_config_candidates(
     body: ArticleConfigCandidatesRequest,
