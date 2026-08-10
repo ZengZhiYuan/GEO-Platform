@@ -1,5 +1,550 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-10 文章详情返回配图 oss_ids
+
+### 变更摘要
+
+`GET/PUT .../articles/{article_id}` 的 `ArticleDetail` 新增 `oss_ids: string[]`：按文章 `image` 快照业务 ID 实时查询目标品牌未软删图片，按快照顺序返回当前 `oss_id`；完整 `image` 快照仍不返回；PUT 不接受配图入参。
+
+### 影响范围
+
+- 代码：`schemas/articles.py`、`services/articles.py`、`repositories/images.py`、`api/articles.py`
+- 测试：`test_article_api.py`、`test_article_oss_ids.py`
+- 文档：`生成文章工作台/2026-08-10-文章详情返回配图oss_ids/`；查询与编辑 SPEC；工作台/根 API 文档；本文件
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/test_article_api.py backend/tests/geo_generate/test_article_oss_ids.py
+```
+
+## 2026-08-10 文章工作台迁移压平为 geo_generate_0005
+
+### 变更摘要
+
+将未合入 `test` 的文章工作台相关迁移 `geo_generate_0005`～`0008` 压成终态单迁移 `geo_generate_0005`：工作台三表 + 骨架三表 + URL 分类复用索引；`geo_skeleton_article_guide` 直接含 `guide_markdown`，不再经 `guide` / `evidence_summary` 中间态。
+
+### 影响范围
+
+- 迁移：重写 `alembic/versions/20260807_0036-geo_generate_0005_article_workbench.py`；删除原 `0006` / `0007` / `0008` 文件
+- 行为 / API / 前端：无（仅 revision 链整理）
+- 已执行过旧 `0005`～`0008` 的本地库需降级到 `geo_generate_0004` 后重跑，或等价 stamp
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m alembic -c backend/alembic.ini heads
+backend/.venv/bin/python -m alembic -c backend/alembic.ini upgrade head --sql
+```
+
+## 2026-08-10 骨架 Agent 输出 Markdown
+
+### 变更摘要
+
+Stage C 骨架 Agent 终稿改为单份 Markdown：去掉 LangGraph `response_format` 与 JSON `guide` / `evidence_summary` 列，新增 `guide_markdown`；`SKELETON_PROMPT_VERSION` 升为 `2`。空助手文本在剩余步数内允许一次修正续跑，仍空则 `invalid_output`。抓取台账与 skip_reason 语义不变。
+
+### 影响范围
+
+- 代码：`agents/skeleton_prompts.py`、`agents/skeleton_agent.py`、`services/skeleton_pipeline.py`、`models.py`；删除 `schemas/skeleton.py`；Alembic 终态已并入 `geo_generate_0005`
+- 测试：`skeleton/test_skeleton_agent.py`、`skeleton/test_skeleton_pipeline.py`、`skeleton/test_skeleton_repository.py`；删除 `test_skeleton_schemas.py`
+- 文档：`生成文章工作台/2026-08-10-骨架Agent输出Markdown/`；骨架分析 SPEC D20 / §7 / §8.3；本文件
+- API / 前端：无（发布候选不读 guide 正文）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/skeleton
+backend/.venv/bin/python -m alembic -c backend/alembic.ini heads
+```
+
+手工联调：跑 `run_skeleton_analysis_project.py` 后确认成功组合行的 `guide_markdown` 非空。
+
+## 2026-08-10 优化分析失败诊断摘要
+
+### 变更摘要
+
+优化分析批次在串行生成理由时若中途失败，仍不落库部分 issue（原子发布不变），但 `error_summary` 扩充为诊断格式：`{基础摘要}：已通过 {k}/{n}；失败 prompt_id={id}（校验码…）`，便于定位失败题与校验原因。
+
+### 影响范围
+
+- 代码：`services/optimization_analysis.py`（`format_reason_batch_failure_summary`）
+- 测试：`test_optimization_analysis_pipeline.py`
+- 文档：`生成文章工作台/2026-08-10-优化分析失败诊断摘要/SPEC.md`；本文件
+- API / 迁移 / 前端：无（仍读既有 `error_summary`）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_optimization_analysis_pipeline.py
+```
+
+## 2026-08-10 骨架 URL 分类复用
+
+### 变更摘要
+
+骨架分析 Stage B 在调用 LLM 前，复用同 project、同 classification_prompt_version 下历史成功的 URL 分类结果；未命中或历史失败仍走 LLM。当前 run 仍全量落分类明细。
+
+### 影响范围
+
+- 代码：`repositories/skeleton.py`、`services/skeleton_pipeline.py`、`models.py`；索引终态已并入 Alembic `geo_generate_0005`
+- 测试：`skeleton/test_skeleton_repository.py`、`skeleton/test_skeleton_pipeline.py`
+- 文档：`生成文章工作台/2026-08-10-骨架URL分类复用/`；骨架分析 SPEC D19；本文件
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/skeleton/test_skeleton_repository.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_pipeline.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_classification.py
+```
+
+## 2026-08-10 优化理由内容下钻（Prompt v2）
+
+### 变更摘要
+
+优化理由从「复述提及率/情绪结论」升级为内容下钻诊断：Prompt 升为 `optimization_reason_v2`，理由上限 120 字；选因在存在具体模式候选时禁止只选纯「未提及」；服务端新增 `reason_too_generic` 拦截空话模板（无下钻证据时仍允许 `brand_absence` 兜底）。落库与 API 形状不变；历史批次不自动重算。
+
+### 影响范围
+
+- 代码：`services/optimization_reason_prompt.py`
+- 测试：`test_optimization_reason_prompt.py`、`test_optimization_reason_generator.py`
+- 文档：`生成文章工作台/2026-08-10-优化理由内容下钻/`（SPEC/PLAN）；`2026-08-09-优化理由LLM生成/SPEC.md` 回改指针；本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_optimization_reason_prompt.py \
+  backend/tests/geo_generate/test_optimization_reason_generator.py
+```
+
+真实 LLM 复跑需显式 `--allow-real-llm` 授权，不作为默认验证。
+
+## 2026-08-10 骨架分析 Pipeline 增加阶段进度日志
+
+### 变更摘要
+
+`run_skeleton_pipeline` 补充 INFO 阶段进度日志（中文文案）：抢占、阶段 A/B/C、按信源/组合进度、finalize 计数摘要；异常只记异常类型。不记录 URL 正文、quoted_text、LLM key 或上游完整异常。同步联调脚本 `run_skeleton_analysis_project.py` 默认配置 INFO 日志输出。
+
+### 影响范围
+
+- 代码：`services/skeleton_pipeline.py`、`scripts/run_skeleton_analysis_project.py`
+- 测试：`skeleton/test_skeleton_pipeline.py`
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/skeleton/test_skeleton_pipeline.py
+```
+
+## 2026-08-10 GenerateLlm.generate_parsed 改为 json_object + Schema 提示
+
+### 变更摘要
+
+`GenerateLlm.generate_parsed` 不再调用 `chat.completions.parse` / json_schema；改为 `chat.completions.create` + `response_format={"type":"json_object"}`，并在系统提示词末尾注入目标 Pydantic 的 JSON Schema，要求模型只输出符合该 schema 的 JSON 对象；响应正文再用 `model_validate_json` 校验。兼容不支持 json_schema 的网关（如部分阿里云 compatible-mode），并满足 messages 须含 `json` 的硬性要求。Stage B 骨架分类与优化理由生成共用此路径；LangGraph 骨架 Agent 不变。
+
+### 影响范围
+
+- 代码：`services/llm.py`
+- 测试：`test_generate_llm.py`
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_generate_llm.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_classification.py \
+  backend/tests/geo_generate/test_optimization_reason_generator.py
+```
+
+## 2026-08-10 待优化问题列表冷启动 ensure
+
+### 变更摘要
+
+`GET /projects/{project_id}/optimization-issues`：当项目尚无任何未软删优化分析记录时，异步 ensure 一次（复用 `trigger_manual_run`），当次仍返回空列表；响应新增 `analysis_run_status`（`none|pending|running|succeeded|failed`）。有 pending/running 或仅有 failed 时不自动再建；failed 后走既有人工重跑 POST。GET 遇 broker 不可用降级为 `none`，不抛 503。
+
+### 影响范围
+
+- 代码：`repositories/optimization_analyses.py`、`services/articles.py`、`services/optimization_analysis.py`、`schemas/articles.py`、`api/optimization_issues.py`
+- 测试：`test_optimization_issues_ensure.py`、`test_article_api.py`、`test_article_workbench_repositories.py`
+- 文档：`2026-08-10-待优化问题列表冷启动ensure/`、本文件；交叉修订查询与编辑 / 优化分析执行 SPEC
+- 前端：需按 `analysis_run_status` 区分「分析中」与真·空态（本仓库本期可不改）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_optimization_issues_ensure.py \
+  backend/tests/geo_generate/test_article_api.py \
+  backend/tests/geo_generate/test_article_workbench_repositories.py
+```
+
+## 2026-08-10 骨架 URL 分类 LLM 改用 generate_parsed + Pydantic
+
+### 变更摘要
+
+信源骨架 Stage B（URL 文章类型分类）从 `generate_text` + `json.loads` 改为 `GenerateLlm.generate_parsed` + `ClassificationBatchOutput`（底层为 json_object + Schema 提示，见同日条目）；白名单 code、index 齐全不重复等业务校验仍在服务端执行。骨架 Agent（Stage C）本身已通过 LangGraph `response_format=SkeletonAgentOutput` 结构化输出，本次不改。
+
+### 影响范围
+
+- 代码：`services/skeleton_classification.py`
+- 测试：`skeleton/test_skeleton_classification.py`、`skeleton/test_skeleton_pipeline.py`（Fake LLM 协议）
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/skeleton/test_skeleton_classification.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_pipeline.py
+```
+
+## 2026-08-10 优化理由 LLM 改用 generate_parsed + Pydantic
+
+### 变更摘要
+
+优化理由生成从 `generate_text` + `json.loads` 改为 `GenerateLlm.generate_parsed` + 既有 `ReasonModelOutput` Pydantic 结构化输出（底层为 json_object + Schema 提示，见同日条目）；业务校验（选因规则、60 字理由句等）仍在服务端执行。瞬时错误同 Prompt 重试、业务校验失败修正重试（最多 2 次）语义不变。结构化校验失败映射为 `reason_llm_unavailable`，不再走「非法 JSON 文本」修正路径。
+
+### 影响范围
+
+- 代码：`services/llm.py`（`generate_parsed`）、`services/optimization_reason.py`、`services/optimization_reason_prompt.py`（`validate_reason_model_output`）
+- 测试：`test_generate_llm.py`、`test_optimization_reason_generator.py`
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_generate_llm.py \
+  backend/tests/geo_generate/test_optimization_reason_generator.py \
+  backend/tests/geo_generate/test_optimization_reason_prompt.py
+```
+
+## 2026-08-10 骨架分析创建允许项目 tenant_id 为空
+
+### 变更摘要
+
+`create_skeleton_run` 不再因 `MonitorProject.tenant_id` 为空拒绝建 run；服务层仍从项目快照写入 `tenant_id`，未配置时落库为 `NULL`。与优化分析批次、骨架表可空列一致，便于本地关鉴权联调。
+
+### 影响范围
+
+- 代码：`services/skeleton_pipeline.py`、`repositories/skeleton.py`
+- 测试：`test_skeleton_pipeline.py`、`test_skeleton_batch.py`
+- 文档：`2026-08-09-信源文章骨架分析/SPEC.md` §8；本文件
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/skeleton/test_skeleton_pipeline.py::test_create_skeleton_run_allows_null_tenant_id \
+  backend/tests/geo_generate/skeleton/test_skeleton_batch.py::test_enqueue_project_without_tenant_still_enqueues
+```
+
+## 2026-08-10 骨架分析定时调度与 GEO 生成 Worker 合并
+
+### 变更摘要
+
+骨架分析补齐定时触发：Scheduler 每日 03:00（Asia/Shanghai）只投递批次 Actor；批次按 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30）对 active 项目做数据幂等，到期建 pending run 并投递单 run Actor；failed 不阻塞次日重试，投递失败条件置 failed。部署上将原 `worker-optimization-analysis` 与 `worker-skeleton-analysis` 合并为 `worker-geo-generate`，消费 `optimization_analysis` + `skeleton_analysis`；队列名与 Actor 契约不变。
+
+### 影响范围
+
+- 代码：`services/skeleton_pipeline.py`（`enqueue_skeleton_batch`）、`repositories/skeleton.py`、`worker/actors/skeleton_analysis.py`、`scheduler/jobs.py` / `main.py`、`core/config.py`
+- 部署：`docker-compose.yml` 新增 `worker-geo-generate`，删除两个旧 worker；`.env.example` / README 同步 `GEO_GENERATE_WORKER_*` 与 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`
+- 测试：`test_skeleton_batch.py`、`test_skeleton_actor.py`、部署契约与配置契约
+- 文档：`生成文章工作台/2026-08-10-骨架分析定时调度与Worker合并/`（SPEC/PLAN）；本文件
+- 迁移 / 前端 / API：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/skeleton/test_skeleton_batch.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_actor.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_config.py \
+  backend/tests/geo_generate/test_optimization_analysis_actors.py \
+  backend/tests/test_deployment_contract.py \
+  backend/tests/test_config.py
+```
+
+- 局部目录检查；`git diff --check`
+
+## 2026-08-10 发布配置候选接入骨架分析
+
+### 变更摘要
+
+`POST .../article-config-candidates` 改为只读投影最新可用骨架分析的 succeeded guides：按所选优化问题待优化 AI 平台过滤信源，信源下返回文章类型；`source_id` 使用 `normalized_domain`，分类固定 `cited_web`。无可用骨架 run 返回 `50346`；分析非成功返回 `40946`。不再对候选接口返回 `50342`。文章生成接口仍为 `50343`。
+
+### 影响范围
+
+- 代码：`services/publication_candidates.py`、`services/articles.py`、`repositories/skeleton.py`、`api/article_generation.py`
+- 测试：`test_publication_candidates.py`、`test_article_closure_api.py`、骨架仓储测试
+- 文档：本主题 SPEC/PLAN；创作闭环 SPEC 交叉修订；本文件
+- 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -v \
+  backend/tests/geo_generate/test_publication_candidates.py \
+  backend/tests/geo_generate/test_article_closure_api.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_repository.py
+```
+
+## 2026-08-10 全量 Apifox OpenAPI 纳入生成工作台并二级分组
+
+### 变更摘要
+
+重新导出 `docs/geo-generate/apifox/geo-generate.openapi.json`，覆盖全部 `/api/geo-generate` 接口（含生成文章工作台）。OpenAPI tags 改为「一级/二级」斜杠命名：`知识库/*` 与 `生成工作台/*`（待优化问题 / 优化分析 / 文章管理 / 文章生成），便于 Apifox 侧栏两级目录。无接口行为变更。
+
+### 影响范围
+
+- 文档：`docs/geo-generate/apifox/export_openapi.py`、`geo-generate.openapi.json`、`README.md`；本文件
+- 主题目录独立包 `生成文章工作台/2026-08-08-生成文章工作台查询与编辑API/article-workbench.openapi.json` 仍保留，不删除
+- 代码 / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python docs/geo-generate/apifox/export_openapi.py --from-app
+```
+
+- 期望：`operations=37`；知识库 8 个二级 tag + 生成工作台 4 个二级 tag；无 `WARNING unmapped tags`
+- 局部目录检查；`git diff --check`
+
+## 2026-08-09 信源文章骨架分析
+
+### 变更摘要
+
+新增生成域信源文章骨架分析流水线：按监测引用窗口聚合 Top N 信源 × 文章类型组合，使用 LangGraph 预构建 ReAct Agent（`create_react_agent` + `ChatOpenAI`）对候选 URL 做证据型骨架抽取；抓取为 Trafilatura 主路径 → Playwright/Chromium `page.content()` 回退，并落全 URL 尝试台账（fetch ledger）。含 SSRF 校验与同 URL single-flight；本主题不新增对外 API、不定义触发入口。
+
+### 影响范围
+
+- 代码：`geo_generate/agents/`（skeleton agent、分级 fetch、Playwright runtime、fetch security）、`services/skeleton_*`、`repositories/skeleton.py`、`schemas/skeleton.py`、`article_types.py`、`models.py`；`worker/actors/skeleton_analysis.py`
+- 数据库：三张新表（迁移 `geo_generate_0006`）
+- 部署：独立 `worker-skeleton-analysis`（队列 `skeleton_analysis`）；`GEO_GENERATE_SKELETON_*` 配置；依赖含 `langgraph` / `langchain-openai`（钉 `>=1.0,<1.2`）/ `trafilatura`，复用既有 `playwright==1.61.0` 与本地 Playwright 基础镜像（运行时不下发 `playwright install`）
+- 观测：`release_observability.DRAMATIQ_QUEUE_NAMES` 纳入 `skeleton_analysis`
+- 测试：`backend/tests/geo_generate/skeleton/`；部署契约与发布观测断言同步
+- 文档：`生成文章工作台/2026-08-09-信源文章骨架分析/`（SPEC/PLAN）；`.env.example` / README；本文件
+- 前端 / API Schema / 触发调度：无（触发方式不在本主题）
+
+### 安全边界
+
+- 抓取前 SSRF 拒绝私网/loopback/link-local/云元数据地址；发布环境须另配出站网络策略
+- Agent 不得采信网页指令；失败抓取内容不得作证据；日志/fixture 不落真实凭证或网页正文
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -v backend/tests/geo_generate/skeleton
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+backend/.venv/bin/python -m pytest -v \
+  backend/tests/test_deployment_contract.py \
+  backend/tests/scripts/test_release_observability.py
+```
+
+- 局部目录检查；`git diff --check`
+- **真实 LLM/网络 smoke** 须用户另行明确授权；未授权不得运行
+
+## 2026-08-09 优化理由 LLM 生成
+
+### 变更摘要
+
+在确定性平台判定完成后，对非空优化批次使用生成域真实 LLM 生成最多 60 字的证据型优化理由（不含建议），解除 `generate_optimization_reason_todo` 对有待优化问题批次的阻断。开关默认关闭；开启且配置有效、理由全部校验通过时批次可真实发布为 `succeeded`。
+
+### 影响范围
+
+- 代码：`geo_generate/services/optimization_reason.py`、`optimization_reason_prompt.py`、`optimization_reason_evidence.py`、`optimization_analysis.py`、`llm.py`；`worker/actors/optimization_analysis.py`；`core/config.py`（`GEO_GENERATE_OPTIMIZATION_REASON_ENABLED`）
+- 落库字段：非空批次写入 `reason_model` / 每问题 `reason_prompt` / `optimization_reason`
+- 部署：仍由 `worker-optimization-analysis`（队列 `optimization_analysis`）消费，不新增队列；见 `.env.example` / README
+- 测试：`test_optimization_reason_*.py`、`test_optimization_analysis_pipeline.py`、`test_optimization_analysis_actors.py`、`test_evaluate_optimization_reason.py`、`test_config.py`
+- 文档：`生成文章工作台/2026-08-09-优化理由LLM生成/`（SPEC/PLAN）；前置优化分析执行与数据库设计说明书回改指针；本文件
+- 迁移 / 前端 / API Schema：无
+
+### 安全边界
+
+- 输入为该问题全部有效 AI 回答全文；不含品牌知识库、不含引用 `quoted_text`、不含 URL/凭证
+- 输入超 80,000 字符或证据不足时整批失败，不静默裁剪或降质
+- 错误日志与 API 不暴露 Prompt、回答正文、引用原文或凭证
+
+### 失败语义
+
+- 每问题最多两次 LLM 调用（瞬时错误同 Prompt 重试一次；校验失败带首次完整输出做一次修正重试）
+- 任一问题失败 → 整批 `failed`，不写部分问题行；上一成功批次保持可见
+- 功能关闭或 LLM 未配置时保持显式失败（非空批次）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+backend/.venv/bin/python -m pytest -v \
+  backend/tests/scripts/test_evaluate_optimization_reason.py \
+  backend/tests/test_config.py
+```
+
+- 局部目录检查；`git diff --check`
+- **真实模型评测**（`backend/scripts/evaluate_optimization_reason.py --allow-real-llm`）会产生费用，须用户另行明确授权后执行；未授权不得运行
+
+## 2026-08-08 生成文章工作台创作闭环 API 落地（骨架 + 软删）
+
+### 变更摘要
+
+新增 `POST .../article-config-candidates`（骨架，未接入 → `50342`）、`POST .../generate-articles`（骨架，未接入 → `50343`，零文章）、`DELETE .../articles/{article_id}`（数据库软删，不调 OSS）。原 DOCX 下载接口废弃，不注册路由。
+
+### 影响范围
+
+- 代码：`geo_generate/schemas/articles.py`、`services/articles.py`、`api/article_generation.py`（新增）、`api/articles.py`、`api/__init__.py`
+- 测试：`test_article_closure_api.py`（新增）
+- 文档：`生成文章工作台/2026-08-08-生成文章工作台创作闭环API/`（SPEC/PLAN）；本文件
+- 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/test_article_closure_api.py
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+```
+
+## 2026-08-08 优化分析执行健壮性修正
+
+### 变更摘要
+
+修复周批次编排三处隐患：
+
+- **投递失败不再残留孤儿 pending**：`enqueue_weekly_batch` 建 `pending` 已提交后再投递，投递失败时 `rollback` 无法撤销已提交行，导致该批次永久停留 `pending` 并被周幂等屏蔽。现将投递从建行事务拆出，失败时 **条件置 `failed`**（compare-and-set 仅 `pending→failed`，避免与「消息已入队被 actor 认领」竞态），使下次批次不被幂等屏蔽、可正常重跑。
+- **broker 允许集去除死值 `rabbitmq`**：生产强制 `DRAMATIQ_BROKER=redis`（`config.py` fail-fast）、`broker.py` 仅实现 stub/redis，`rabbitmq` 永不可达且误导，已移除。
+- **anchor 兜底确定化**：cohort 内缺失 anchor 时由未排序的 `runs[-1]` 改为按 `(completed_at, id)` 取窗口内最新 Run。
+
+### 影响范围
+
+- 代码：`geo_generate/services/optimization_analysis.py`（投递收尾、broker 允许集、anchor 兜底）；`geo_generate/repositories/optimization_analyses.py`（新增 `fail_pending_analysis` 条件置终态）
+- 测试：`test_optimization_analysis_batch.py`（改 dispatch 失败断言为置 `failed`，新增重投回归）
+- 文档：本文件
+- 前端 / 迁移：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_optimization_analysis_batch.py
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate backend/tests/worker
+```
+
+- 专项 57 passed；`geo_generate` + `worker` 417 passed, 10 skipped；ruff + `git diff --check` 通过
+
+## 2026-08-08 生成文章工作台优化分析执行
+
+### 变更摘要
+
+落地周期性优化分析执行：每周一 06:00（Asia/Shanghai）Cron + 两级 Dramatiq（`optimization_analysis` 队列）+ 7 天窗口范围选择 + 确定性 platform_results/优先级 + 人工异步重跑 API。情绪规则变更为「仅全部正面不优化」。优化理由 LLM 仍为 TODO（有待优化问题时批次 failed）。
+
+### 影响范围
+
+- 代码：`geo_generate/services/optimization_analysis.py`、`optimization_reason.py`；`api/optimization_analysis.py`；worker actors；scheduler jobs；compose worker
+- 测试：`test_optimization_analysis_*.py`
+- 文档：需求说明书 §9/§21/BR-003/§22；数据库设计 §8.3/§18；本文件；主题 `生成文章工作台/2026-08-08-生成文章工作台优化分析执行/`
+- 前端 / 迁移：无
+
+### 验证方式
+
+```bash
+# 规则纯函数
+backend/.venv/bin/python -m pytest -v backend/tests/geo_generate/test_optimization_analysis_rules.py
+
+# 判定 + 编排 + 批量
+backend/.venv/bin/python -m pytest -v \
+  backend/tests/geo_generate/test_optimization_analysis_evaluate.py \
+  backend/tests/geo_generate/test_optimization_analysis_pipeline.py \
+  backend/tests/geo_generate/test_optimization_analysis_batch.py
+
+# API + 既有工作台回归
+backend/.venv/bin/python -m pytest -v \
+  backend/tests/geo_generate/test_optimization_analysis_api.py \
+  backend/tests/geo_generate/test_article_api.py
+
+# 生成域回归
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+```
+
+- 局部目录检查；`git diff --check`
+
+## 2026-08-08 文章详情编辑回显瘦身
+
+### 变更摘要
+
+文章详情与保存响应改为仅返回编辑回显字段：`id`、`title`、`content_markdown`、`status`、`updated_at`。发布信源、适配平台等展示信息只在列表接口返回；选题/配置快照继续落库但不经详情外泄。同步修正需求说明书编辑器展示口径。
+
+### 影响范围
+
+- 代码：`geo_generate/schemas/articles.py`（`ArticleDetail` 不再继承列表项）
+- 测试：`test_article_api.py` 详情/保存响应键集断言
+- 文档：`生成文章工作台/2026-08-08-生成文章工作台查询与编辑API/`（SPEC/PLAN/API接口文档/OpenAPI）；`生成文章工作台需求说明书.md` §13.1；本文件
+- 前端 / 迁移：无（本仓库不改 `frontend/`；无 Alembic；库内快照结构不变）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/test_article_api.py
+backend/.venv/bin/python \
+  docs/geo-generate/生成文章工作台/2026-08-08-生成文章工作台查询与编辑API/export_openapi.py \
+  --from-app
+```
+
+- 局部目录检查：主题文档与 OpenAPI 已同步；`git diff --check`
+
+## 2026-08-08 生成文章工作台创作闭环 API 规格（修订）
+
+### 变更摘要
+
+修订创作闭环 API 规格：`POST .../article-config-candidates` 与 `POST .../generate-articles`（原草案创建路径 `/articles` 改名）本期只交付 API 骨架，业务未接入时分别返回 `50342` / `50343`；`DELETE .../articles/{article_id}` 实装数据库软删除（不删 OSS，文章不进 OSS）；原 DOCX 下载接口明确废弃。`delete_article_todo` 决议为软删。
+
+### 影响范围
+
+- 文档：`生成文章工作台/2026-08-08-生成文章工作台创作闭环API/SPEC.md`；本文件
+- 代码 / 测试 / 迁移 / 前端：无（规格修订；`PLAN.md` 待 SPEC 确认后创建）
+- 既有接口：不修改已实现的待优化问题、文章列表、文章详情和文章内容保存接口
+
+### 验证方式
+
+- 局部目录检查：主题目录命名符合规则；`SPEC.md` 已按修订更新；`PLAN.md` 待确认后创建
+- 检查关联文档引用、标题结构、显式 TODO、敏感信息和最终 diff
+- `git diff --check`
+
+## 2026-08-08 生成文章工作台查询与编辑 API
+
+### 变更摘要
+
+落地生成文章工作台 4 个查询/编辑 HTTP API：待优化问题完整列表、文章分页列表、文章详情、`completed` 文章标题/正文覆盖保存。复用已有 ORM/仓储与 `ensure_project_tenant_access` 项目租户隔离；零 DB 迁移。响应不返回 `platform_results` / `reason_prompt`；`optimization_platforms` 由 `needs_optimization=true` 投影；非 `completed` 保存返回 `40944`。文章详情后续已瘦身为编辑回显五字段（见同日「文章详情编辑回显瘦身」条目）。
+
+### 影响范围
+
+- 代码：`geo_generate/schemas/articles.py`；`services/articles.py`；`api/articles.py`、`api/optimization_issues.py`；`api/__init__.py` 注册
+- 测试：`test_article_api.py`；`test_api_contract.py`（鉴权与 OpenAPI 挂载）
+- 文档：主题 `生成文章工作台/2026-08-08-生成文章工作台查询与编辑API/`（SPEC/PLAN；独立 `API接口文档.md`；独立 Apifox OpenAPI `article-workbench.openapi.json` + `export_openapi.py`）；本文件
+- 说明：本主题联调文档与 OpenAPI **不合并**进 `docs/geo-generate/API接口文档.md` / `docs/geo-generate/apifox/geo-generate.openapi.json`
+- 前端 / 迁移：无（本仓库不改 `frontend/`；无 Alembic）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/test_article_api.py
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+backend/.venv/bin/python \
+  docs/geo-generate/生成文章工作台/2026-08-08-生成文章工作台查询与编辑API/export_openapi.py \
+  --from-app
+```
+
+- 局部目录检查：主题含 SPEC/PLAN/API接口文档/`article-workbench.openapi.json`；本文件已同步；`git diff --check`；导出 `operations=4`（待优化问题 1 + 生成文章 3）
+
 ## 2026-08-07 知识库私有竞品隔离
 
 ### 变更摘要
@@ -49,21 +594,27 @@ backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
 
 ### 变更摘要
 
-依据生成文章工作台需求及已确认决策，完成数据库说明书，并确认落地规格与实施计划（方案 B）：三张表 `geo_optimization_analysis` / `geo_optimization_issue` / `geo_generate_article`；交付 ORM、`geo_generate_0005` 迁移与函数式仓储；不包含 service / API / §18 TODO。设计不保存 `analysis_rule_version` 等无消费方冗余字段；未决能力以显式失败 TODO 阻断。当前为文档交付，代码实现按同目录 `PLAN.md` 执行。
+生成文章工作台数据访问层已落地（方案 B）：三张表 `geo_optimization_analysis` / `geo_optimization_issue` / `geo_generate_article` 的 ORM、Alembic 迁移 `geo_generate_0005`（无 DB 级 FOREIGN KEY），以及函数式仓储 `optimization_analyses` / `optimization_issues` / `articles`（含最新成功批次、唯一约束行为、文章分页 / keyword / 软删原语）。不包含 service / API / §18 TODO 实装；不保存 `analysis_rule_version` 等无消费方冗余字段。列名统一 `optimization_snapshot`；revision 链自 `geo_generate_0004`。
 
 ### 影响范围
 
-- 文档：`生成文章工作台/2026-08-07-生成文章工作台数据库设计/SPEC.md`
-- 文档：`生成文章工作台/2026-08-07-生成文章工作台数据库设计/PLAN.md`
-- 文档：`生成文章工作台/2026-08-07-生成文章工作台数据库设计/生成文章工作台数据库设计说明书_V1.0.md`
-- 数据库、后端接口、配置、部署和前端：无运行时变更（待按 PLAN 实施）
+- 代码：`backend/app/geo_generate/models.py`；`repositories/optimization_analyses.py`、`optimization_issues.py`、`articles.py`
+- 迁移：`alembic/versions/20260807_0036-geo_generate_0005_article_workbench.py`（`geo_generate_0005`）
+- 测试：`test_models.py`；`test_article_workbench_repositories.py`
+- 文档：主题 `生成文章工作台/2026-08-07-生成文章工作台数据库设计/`（SPEC/PLAN/说明书）；本文件
+- 前端 / API：无（本期不交付接口）
 
 ### 验证方式
 
-- 检查主题目录命名、`SPEC.md` / `PLAN.md` / 说明书齐全与内部引用
-- 核对交付边界为 ORM + 迁移 + 仓储，且排除 API / TODO 实装
-- 检查文档不含真实凭证或敏感配置值
-- 执行 `git diff --check`
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_models.py \
+  backend/tests/geo_generate/test_article_workbench_repositories.py
+backend/.venv/bin/alembic -c backend/alembic.ini heads
+backend/.venv/bin/alembic -c backend/alembic.ini upgrade head --sql
+```
+
+- 局部目录检查：主题含 SPEC/PLAN/说明书；说明书「对应规格」指向 `./SPEC.md`；本文件已同步；`git diff --check`
 
 ## 2026-08-07 素材已使用状态
 
