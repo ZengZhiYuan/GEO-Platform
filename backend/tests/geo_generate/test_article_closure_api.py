@@ -254,12 +254,570 @@ def _valid_generate_body() -> dict:
     }
 
 
-def test_generate_skeleton_returns_50343_and_writes_no_article(client, target_brand, db):
-    before = db.query(GenerateArticle).count()
-    resp = client.post(_generate_url(target_brand.project_id), json=_valid_generate_body())
+def _seed_valid_generation_selection(db, target_brand):
+    analysis, issue = _seed_analysis_with_issue(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        platforms=[
+            {
+                "platform_code": "deepseek",
+                "platform_name": "DeepSeek",
+                "needs_optimization": True,
+            }
+        ],
+    )
+    _seed_skeleton_run_with_guides(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        guides=[
+            {
+                "normalized_domain": "keep.example",
+                "site_name": "Keep",
+                "article_type_code": "form_howto",
+                "article_type_name": "攻略类",
+                "status": "succeeded",
+                "citation_count": 5,
+                "ai_platform_counts": {"deepseek": 2, "doubao": 1},
+            }
+        ],
+    )
+    return analysis, issue
+
+
+def _article_count(db) -> int:
+    db.expire_all()
+    return db.query(GenerateArticle).count()
+
+
+def test_generate_creates_pending_articles_and_dispatches(
+    client, target_brand, db, monkeypatch
+):
+    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    sent: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.article_generation.generate_article.send",
+        lambda article_id: sent.append(article_id),
+    )
+    db.commit()
+
+    response = client.post(
+        _generate_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": analysis.id,
+            "optimization_issue_ids": [issue.id],
+            "articles": [
+                {
+                    "publication_source_id": "keep.example",
+                    "article_type_code": "form_howto",
+                    "image_ids": [],
+                }
+            ],
+        },
+    )
+
+    assert response.json()["code"] == 0
+    item = response.json()["data"]["items"][0]
+    assert item["status"] == "pending"
+    assert sent == [item["id"]]
+    row = article_repo.get_by_id(db, item["id"])
+    assert row is not None
+    assert row.optimization_snapshot["analysis"]["id"] == analysis.id
+    assert "reason_prompt" not in str(row.optimization_snapshot)
+    assert row.publication_source["source_id"] == "keep.example"
+    assert row.article_type["article_type_code"] == "form_howto"
+
+
+def test_generate_rejects_stale_succeeded_analysis(client, target_brand, db, monkeypatch):
+    stale, issue = _seed_valid_generation_selection(db, target_brand)
+    _seed_analysis_with_issue(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        platforms=[
+            {
+                "platform_code": "deepseek",
+                "platform_name": "DeepSeek",
+                "needs_optimization": True,
+            }
+        ],
+        prompt_id=99,
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.article_generation.generate_article.send",
+        lambda article_id: None,
+    )
+    db.commit()
+    before = _article_count(db)
+
+    resp = client.post(
+        _generate_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": stale.id,
+            "optimization_issue_ids": [issue.id],
+            "articles": [
+                {
+                    "publication_source_id": "keep.example",
+                    "article_type_code": "form_howto",
+                    "image_ids": [],
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 409
+    assert resp.json()["code"] == 40946
+    assert _article_count(db) == before
+
+
+def test_generate_rejects_issue_from_other_analysis(client, target_brand, db, monkeypatch):
+    analysis_a, _issue_a = _seed_valid_generation_selection(db, target_brand)
+    _analysis_b, issue_b = _seed_analysis_with_issue(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        platforms=[
+            {
+                "platform_code": "deepseek",
+                "platform_name": "DeepSeek",
+                "needs_optimization": True,
+            }
+        ],
+        prompt_id=2,
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.article_generation.generate_article.send",
+        lambda article_id: None,
+    )
+    db.commit()
+    before = _article_count(db)
+
+    resp = client.post(
+        _generate_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": analysis_a.id,
+            "optimization_issue_ids": [issue_b.id],
+            "articles": [
+                {
+                    "publication_source_id": "keep.example",
+                    "article_type_code": "form_howto",
+                    "image_ids": [],
+                }
+            ],
+        },
+    )
+    assert resp.json()["code"] == 40400
+    assert _article_count(db) == before
+
+
+def test_generate_rejects_unknown_source(client, target_brand, db, monkeypatch):
+    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    monkeypatch.setattr(
+        "app.worker.actors.article_generation.generate_article.send",
+        lambda article_id: None,
+    )
+    db.commit()
+    before = _article_count(db)
+
+    resp = client.post(
+        _generate_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": analysis.id,
+            "optimization_issue_ids": [issue.id],
+            "articles": [
+                {
+                    "publication_source_id": "missing.example",
+                    "article_type_code": "form_howto",
+                    "image_ids": [],
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 409
+    assert resp.json()["code"] == 40947
+    assert _article_count(db) == before
+
+
+def test_generate_rejects_type_not_on_source(client, target_brand, db, monkeypatch):
+    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    monkeypatch.setattr(
+        "app.worker.actors.article_generation.generate_article.send",
+        lambda article_id: None,
+    )
+    db.commit()
+    before = _article_count(db)
+
+    resp = client.post(
+        _generate_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": analysis.id,
+            "optimization_issue_ids": [issue.id],
+            "articles": [
+                {
+                    "publication_source_id": "keep.example",
+                    "article_type_code": "form_news",
+                    "image_ids": [],
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 409
+    assert resp.json()["code"] == 40947
+    assert _article_count(db) == before
+
+
+def test_generate_rejects_missing_image(client, target_brand, db, monkeypatch):
+    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    monkeypatch.setattr(
+        "app.worker.actors.article_generation.generate_article.send",
+        lambda article_id: None,
+    )
+    db.commit()
+    before = _article_count(db)
+
+    resp = client.post(
+        _generate_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": analysis.id,
+            "optimization_issue_ids": [issue.id],
+            "articles": [
+                {
+                    "publication_source_id": "keep.example",
+                    "article_type_code": "form_howto",
+                    "image_ids": [999999],
+                }
+            ],
+        },
+    )
+    assert resp.json()["code"] == 40400
+    assert _article_count(db) == before
+
+
+def test_generate_rejects_soft_deleted_image(client, target_brand, db, monkeypatch):
+    from app.geo_generate.repositories import images as image_repo
+
+    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    image = image_repo.create_image(
+        db,
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        group_id=None,
+        file_name="gone.png",
+        oss_id="oss-gone",
+    )
+    image_repo.soft_delete_image(db, image)
+    monkeypatch.setattr(
+        "app.worker.actors.article_generation.generate_article.send",
+        lambda article_id: None,
+    )
+    db.commit()
+    before = _article_count(db)
+
+    resp = client.post(
+        _generate_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": analysis.id,
+            "optimization_issue_ids": [issue.id],
+            "articles": [
+                {
+                    "publication_source_id": "keep.example",
+                    "article_type_code": "form_howto",
+                    "image_ids": [image.id],
+                }
+            ],
+        },
+    )
+    assert resp.json()["code"] == 40400
+    assert _article_count(db) == before
+
+
+def test_generate_rejects_cross_brand_image(client, target_brand, db, monkeypatch):
+    from app.geo_generate.repositories import images as image_repo
+    from app.geo_monitoring.models import Brand
+
+    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    competitor = Brand(
+        project_id=target_brand.project_id,
+        brand_name="竞品",
+        brand_type="competitor",
+        status="active",
+        tenant_id=target_brand.tenant_id,
+    )
+    db.add(competitor)
+    db.flush()
+    image = image_repo.create_image(
+        db,
+        project_id=target_brand.project_id,
+        brand_id=competitor.id,
+        group_id=None,
+        file_name="comp.png",
+        oss_id="oss-comp",
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.article_generation.generate_article.send",
+        lambda article_id: None,
+    )
+    db.commit()
+    before = _article_count(db)
+
+    resp = client.post(
+        _generate_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": analysis.id,
+            "optimization_issue_ids": [issue.id],
+            "articles": [
+                {
+                    "publication_source_id": "keep.example",
+                    "article_type_code": "form_howto",
+                    "image_ids": [image.id],
+                }
+            ],
+        },
+    )
+    assert resp.json()["code"] == 40400
+    assert _article_count(db) == before
+
+
+def test_generate_broker_unavailable_writes_no_article(
+    client, target_brand, db, monkeypatch
+):
+    from app.core.exceptions import BusinessException
+
+    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+
+    def _raise_unavailable() -> None:
+        raise BusinessException(
+            message="生成分发器不可用", code=50343, status_code=503
+        )
+
+    monkeypatch.setattr(
+        "app.geo_generate.services.articles.ensure_generation_broker_available",
+        _raise_unavailable,
+    )
+    db.commit()
+    before = _article_count(db)
+
+    resp = client.post(
+        _generate_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": analysis.id,
+            "optimization_issue_ids": [issue.id],
+            "articles": [
+                {
+                    "publication_source_id": "keep.example",
+                    "article_type_code": "form_howto",
+                    "image_ids": [],
+                }
+            ],
+        },
+    )
     assert resp.status_code == 503
     assert resp.json()["code"] == 50343
-    assert db.query(GenerateArticle).count() == before
+    assert _article_count(db) == before
+
+
+def test_generate_rejects_when_no_need_platforms(client, target_brand, db, monkeypatch):
+    analysis, issue = _seed_analysis_with_issue(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        platforms=[
+            {
+                "platform_code": "deepseek",
+                "platform_name": "DeepSeek",
+                "needs_optimization": False,
+            }
+        ],
+    )
+    _seed_skeleton_run_with_guides(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        guides=[
+            {
+                "normalized_domain": "keep.example",
+                "site_name": "Keep",
+                "article_type_code": "form_howto",
+                "article_type_name": "攻略类",
+                "status": "succeeded",
+                "citation_count": 5,
+                "ai_platform_counts": {"deepseek": 2},
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.article_generation.generate_article.send",
+        lambda article_id: None,
+    )
+    db.commit()
+    before = _article_count(db)
+
+    resp = client.post(
+        _generate_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": analysis.id,
+            "optimization_issue_ids": [issue.id],
+            "articles": [
+                {
+                    "publication_source_id": "keep.example",
+                    "article_type_code": "form_howto",
+                    "image_ids": [],
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 409
+    assert resp.json()["code"] == 40947
+    assert _article_count(db) == before
+
+
+def test_generate_duplicate_configs_create_two_articles(
+    client, target_brand, db, monkeypatch
+):
+    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    sent: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.article_generation.generate_article.send",
+        lambda article_id: sent.append(article_id),
+    )
+    db.commit()
+    before = _article_count(db)
+    config = {
+        "publication_source_id": "keep.example",
+        "article_type_code": "form_howto",
+        "image_ids": [],
+    }
+
+    resp = client.post(
+        _generate_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": analysis.id,
+            "optimization_issue_ids": [issue.id],
+            "articles": [config, config],
+        },
+    )
+    body = resp.json()
+    assert body["code"] == 0
+    assert body["data"]["total"] == 2
+    assert len({item["id"] for item in body["data"]["items"]}) == 2
+    assert _article_count(db) == before + 2
+    assert sent == [item["id"] for item in body["data"]["items"]]
+
+
+def test_generate_image_snapshot_preserves_request_order(
+    client, target_brand, db, monkeypatch
+):
+    from app.geo_generate.repositories import image_groups as image_group_repo
+    from app.geo_generate.repositories import images as image_repo
+
+    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    group = image_group_repo.create_group(
+        db, project_id=target_brand.project_id, name="产品图"
+    )
+    image_b = image_repo.create_image(
+        db,
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        group_id=group.id,
+        file_name="b.png",
+        oss_id="oss-b",
+    )
+    image_a = image_repo.create_image(
+        db,
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        group_id=group.id,
+        file_name="a.png",
+        oss_id="oss-a",
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.article_generation.generate_article.send",
+        lambda article_id: None,
+    )
+    db.commit()
+
+    resp = client.post(
+        _generate_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": analysis.id,
+            "optimization_issue_ids": [issue.id],
+            "articles": [
+                {
+                    "publication_source_id": "keep.example",
+                    "article_type_code": "form_howto",
+                    "image_ids": [image_a.id, image_b.id],
+                }
+            ],
+        },
+    )
+    assert resp.json()["code"] == 0
+    row = article_repo.get_by_id(db, resp.json()["data"]["items"][0]["id"])
+    assert row is not None
+    assert row.image == [
+        {
+            "id": image_a.id,
+            "oss_id": image_a.oss_id,
+            "file_name": image_a.file_name,
+            "group_id": group.id,
+            "group_name": group.name,
+        },
+        {
+            "id": image_b.id,
+            "oss_id": image_b.oss_id,
+            "file_name": image_b.file_name,
+            "group_id": group.id,
+            "group_name": group.name,
+        },
+    ]
+
+
+def test_generate_marks_only_failed_dispatch_item_failed(db, target_brand):
+    from app.geo_generate.schemas.articles import ArticleCreateRequest
+    from app.geo_generate.services import articles as article_service
+
+    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    db.commit()
+    calls = 0
+
+    def dispatch(article_id: int) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("SENSITIVE_BROKER_DETAIL")
+
+    result = article_service.create_generated_articles(
+        db,
+        project_id=target_brand.project_id,
+        payload=ArticleCreateRequest(
+            optimization_analysis_id=analysis.id,
+            optimization_issue_ids=[issue.id],
+            articles=[
+                {
+                    "publication_source_id": "keep.example",
+                    "article_type_code": "form_howto",
+                    "image_ids": [],
+                },
+                {
+                    "publication_source_id": "keep.example",
+                    "article_type_code": "form_howto",
+                    "image_ids": [],
+                },
+            ],
+        ),
+        dispatch=dispatch,
+    )
+    assert [item.status for item in result.items] == ["pending", "failed"]
+    db.expire_all()
+    rows = (
+        db.query(GenerateArticle)
+        .filter(GenerateArticle.id.in_([item.id for item in result.items]))
+        .order_by(GenerateArticle.id.asc())
+        .all()
+    )
+    assert rows[0].status == "pending"
+    assert rows[1].status == "failed"
+    assert rows[1].error_message == "文章生成任务投递失败"
+    assert "SENSITIVE_BROKER_DETAIL" not in (rows[1].error_message or "")
 
 
 def test_generate_invalid_schema_returns_422(client, target_brand):

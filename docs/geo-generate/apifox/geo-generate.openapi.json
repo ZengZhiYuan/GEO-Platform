@@ -58,7 +58,7 @@
     },
     {
       "name": "生成工作台/文章生成",
-      "description": "发布配置候选与批量生成文章（骨架）"
+      "description": "发布配置候选与批量生成文章（异步）"
     }
   ],
   "paths": {
@@ -67,7 +67,7 @@
         "tags": [
           "生成工作台/文章生成"
         ],
-        "summary": "获取发布配置候选（骨架，未接入返回 50342）",
+        "summary": "获取发布配置候选（骨架分析结果投影）",
         "operationId": "get_article_config_candidates_api_geo_generate_projects__project_id__article_config_candidates_post",
         "parameters": [
           {
@@ -2076,7 +2076,7 @@
         "tags": [
           "生成工作台/文章生成"
         ],
-        "summary": "批量生成文章（骨架，未接入返回 50343）",
+        "summary": "批量生成文章（异步）",
         "operationId": "create_generated_articles_api_geo_generate_projects__project_id__generate_articles_post",
         "parameters": [
           {
@@ -2553,9 +2553,8 @@
         "tags": [
           "生成工作台/待优化问题"
         ],
-        "summary": "查询待优化问题（创作向导第一步；无分析记录时异步冷启动 ensure）",
+        "summary": "查询待优化问题（创作向导第一步）",
         "operationId": "list_optimization_issues_api_geo_generate_projects__project_id__optimization_issues_get",
-        "description": "data 含 analysis_run_status: none|pending|running|succeeded|failed。零记录时异步 ensure，当次 issues 仍为空。",
         "parameters": [
           {
             "name": "project_id",

@@ -977,28 +977,13 @@ def _resolve_active_target_brand_id(db: Session, project_id: int) -> int | None:
     return int(brand.id)
 
 
-_ALLOWED_OPT_ANALYSIS_BROKERS = frozenset({"stub", "redis"})
-
-
 def ensure_optimization_analysis_broker_available() -> None:
-    """生成分发器不可用时抛 50343。
+    """生成分发器不可用时抛 50343；委托公共预检。"""
+    from app.geo_generate.services.generation_dispatch import (
+        ensure_generation_broker_available,
+    )
 
-    判定：settings.DRAMATIQ_BROKER 已配置且属于 stub|redis（生产强制 redis）；
-    再检查 dramatiq.get_broker() 非 None。测试可通过 monkeypatch 本函数模拟不可用。
-    """
-    import dramatiq
-
-    from app.core.config import get_settings
-
-    broker_name = (get_settings().DRAMATIQ_BROKER or "").strip().lower()
-    if broker_name not in _ALLOWED_OPT_ANALYSIS_BROKERS:
-        raise BusinessException(
-            message="生成分发器不可用", code=50343, status_code=503
-        )
-    if dramatiq.get_broker() is None:
-        raise BusinessException(
-            message="生成分发器不可用", code=50343, status_code=503
-        )
+    ensure_generation_broker_available()
 
 
 def trigger_manual_run(

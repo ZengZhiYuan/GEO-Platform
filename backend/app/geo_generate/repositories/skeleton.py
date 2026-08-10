@@ -299,3 +299,28 @@ def list_succeeded_guides(
         )
     )
     return list(db.execute(stmt).scalars().all())
+
+
+def get_current_succeeded_guide(
+    db: Session,
+    *,
+    project_id: int,
+    source_id: str,
+    article_type_code: str,
+) -> tuple[SkeletonAnalysisRun, SkeletonArticleGuide] | None:
+    """先固定最新可用 run，再仅在该 run 内精确匹配 guide；无旧 run 回退。"""
+    run = get_latest_usable_run(db, project_id=project_id)
+    if run is None:
+        return None
+    guide = db.execute(
+        select(SkeletonArticleGuide).where(
+            SkeletonArticleGuide.project_id == project_id,
+            SkeletonArticleGuide.run_id == run.id,
+            SkeletonArticleGuide.normalized_domain == source_id,
+            SkeletonArticleGuide.article_type_code == article_type_code,
+            SkeletonArticleGuide.status == "succeeded",
+        )
+    ).scalar_one_or_none()
+    if guide is None or not (guide.guide_markdown or "").strip():
+        return None
+    return run, guide

@@ -106,7 +106,7 @@
 | 待优化问题列表 | `GET .../optimization-issues`：有最新 `succeeded` 批次则返回其 issues；否则冷启动 `ensure`（零记录时异步建批）；broker 不可用时投影 `analysis_run_status=none`，**不抛** `50343` |
 | 人工优化分析 | `POST .../optimization-analysis-runs`：异步入队；broker 不可用 **抛** `50343` |
 | 发布配置候选 | `POST .../article-config-candidates`：从骨架分析结果只读投影；无可用骨架 → `50346`；分析非成功 → `40946` |
-| 批量生成文章 | `POST .../generate-articles`：骨架未接入，固定 `50343`（`文章生成创建能力未接入`），零写库 |
+| 批量生成文章 | `POST .../generate-articles`：创建前复验后写 `pending` 文章并异步投递；写库前 broker 不可用 → `50343`；信源/类型失效 → `40947` |
 | 文章查询/编辑 | 列表/详情/保存已实装；仅 `completed` 可保存（否则 `40944`） |
 | 文章删除 | 任意未软删状态可软删；仅数据库，不联动 OSS |
 
@@ -252,11 +252,11 @@
 | `article_type_code` | string | strip；min_length=1 |
 | `image_ids` | integer[] | 默认 `[]`；正整数；不重复 |
 
-**成功响应契约（当前实现不会返回成功）：**
+**成功响应 `ArticleCreateResult`：**
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `items` | `{id, status, created_at}[]` | 创建项 |
+| `items` | `{id, status, created_at}[]` | 已创建文章；`status` 多为 `pending`，个别投递失败可为 `failed` |
 | `total` | integer | 条数 |
 
 ### 2.12 ArticleDeleted（删除结果）
@@ -284,7 +284,7 @@
 | Method | Path | 说明 |
 | --- | --- | --- |
 | POST | `/projects/{project_id}/article-config-candidates` | 发布配置候选（骨架投影） |
-| POST | `/projects/{project_id}/generate-articles` | 批量生成文章（骨架，当前恒 `50343`） |
+| POST | `/projects/{project_id}/generate-articles` | 批量生成文章（异步创建与投递） |
 
 ### 3.3 文章
 
@@ -464,15 +464,36 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/article-config-
 
 | 项目 | 说明 |
 | --- | --- |
-| **接口名称** | 批量生成文章（骨架） |
+| **接口名称** | 批量生成文章（异步） |
 | **请求方式** | `POST` |
 | **接口路径** | `/api/geo-generate/projects/{project_id}/generate-articles` |
 
 **Body：** [ArticleCreateRequest](#211-articlecreaterequest--articlecreateresult)
 
-**当前实现：** 通过项目闸门后**固定**抛出 `50343`（`文章生成创建能力未接入`），**不写库**。成功响应 Schema（`ArticleCreateResult`）为未来契约，当前不会返回。
+**当前实现：**
 
-**错误码：** `40400`（项目）、`50343`、`422`、`40101`。
+1. 创建前校验：项目闸门 → broker 可用（`stub|redis` 且已注册）→ 最新成功优化分析与选题归属 → 按发布候选规则复验信源/类型 → 图片属当前目标品牌。
+2. 短事务写入 1–5 篇 `pending` 文章，保存既有选题/配置快照（`optimization_snapshot` / `publication_source` / `adapted_platform` / `article_type` / `image`）；**不**快照品牌知识与骨架正文。
+3. 提交后逐篇投递 `article_generation` 队列；单篇投递失败将该篇置 `failed`，不回滚其他篇。
+4. Worker 执行时**实时**读取全部有效品牌文本知识与当前最新可用骨架 run 中对应 guide，调用生成域 LLM，条件流转 `pending → generating → completed/failed`。Worker 不触网、不读图片字节、不自动插入 Markdown 配图。
+5. 写库前 broker 不可用 → `50343`，零写入；预检通过后个别投递失败仍 HTTP `code=0`，对应 item 可为 `failed`。
+
+**出参 `data`：** [ArticleCreateResult](#211-articlecreaterequest--articlecreateresult)
+
+```json
+{
+  "items": [
+    {
+      "id": 7001,
+      "status": "pending",
+      "created_at": "2026-08-10T10:00:00"
+    }
+  ],
+  "total": 1
+}
+```
+
+**错误码：** `40400`（项目/分析/issue/图片）、`40946`（分析非最新成功）、`40947`（信源/类型失效）、`50343`（写库前分发器不可用）、`422`、`40101`。
 
 **调用示例：**
 
@@ -597,15 +618,17 @@ curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/articles/9"
 | `40101` | 401 | 鉴权开启但租户上下文无效 |
 | `40400` | 200 | 项目不存在/跨租户；目标品牌不存在；分析/issue 资源不存在；文章不存在（含已软删） |
 | `40944` | 409 | 文章非 `completed`，禁止编辑保存 |
-| `40946` | 409 | 优化分析批次存在但非 `succeeded`，不可用于创作候选 |
+| `40946` | 409 | 优化分析批次存在但非 `succeeded` / 非当前最新成功批次，不可用于创作或候选 |
+| `40947` | 409 | 发布配置已失效（信源或文章类型不再是当前候选），请重新选择 |
 | `422` | 200 | Pydantic/结构校验失败（含 ID 列表重复、非法枚举、长度等） |
-| `50343` | 503 | 生成分发器不可用（人工触发分析）；或文章生成创建能力未接入（批量生成骨架）——靠 `message` 区分 |
+| `50343` | 503 | 生成分发器不可用：人工触发分析，或批量生成写库前 broker 预检失败（零写入）——靠 `message` 区分 |
 | `50346` | 503 | 暂无可用的信源骨架分析结果（候选投影） |
 
 说明：
 
 - `GET .../optimization-issues` 冷启动遇到 broker 不可用时**不抛** `50343`，改为 `analysis_run_status=none`。
-- `POST .../generate-articles` 当前恒失败于写库前，不产生文章行。
+- `POST .../generate-articles` 仅在写库前 broker 不可用时返回 `50343` 且零写入；创建成功后文章由 Worker 异步生成。
+- 本期未提供失败文章人工重试、取消/终止、发布到信源平台等能力。
 
 ---
 
