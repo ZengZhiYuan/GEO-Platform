@@ -1,5 +1,33 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-10 骨架分析定时调度与 GEO 生成 Worker 合并
+
+### 变更摘要
+
+骨架分析补齐定时触发：Scheduler 每日 03:00（Asia/Shanghai）只投递批次 Actor；批次按 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30）对 active 项目做数据幂等，到期建 pending run 并投递单 run Actor；failed 不阻塞次日重试，投递失败条件置 failed。部署上将原 `worker-optimization-analysis` 与 `worker-skeleton-analysis` 合并为 `worker-geo-generate`，消费 `optimization_analysis` + `skeleton_analysis`；队列名与 Actor 契约不变。
+
+### 影响范围
+
+- 代码：`services/skeleton_pipeline.py`（`enqueue_skeleton_batch`）、`repositories/skeleton.py`、`worker/actors/skeleton_analysis.py`、`scheduler/jobs.py` / `main.py`、`core/config.py`
+- 部署：`docker-compose.yml` 新增 `worker-geo-generate`，删除两个旧 worker；`.env.example` / README 同步 `GEO_GENERATE_WORKER_*` 与 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`
+- 测试：`test_skeleton_batch.py`、`test_skeleton_actor.py`、部署契约与配置契约
+- 文档：`生成文章工作台/2026-08-10-骨架分析定时调度与Worker合并/`（SPEC/PLAN）；本文件
+- 迁移 / 前端 / API：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/skeleton/test_skeleton_batch.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_actor.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_config.py \
+  backend/tests/geo_generate/test_optimization_analysis_actors.py \
+  backend/tests/test_deployment_contract.py \
+  backend/tests/test_config.py
+```
+
+- 局部目录检查；`git diff --check`
+
 ## 2026-08-10 发布配置候选接入骨架分析
 
 ### 变更摘要

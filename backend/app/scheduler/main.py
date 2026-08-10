@@ -53,6 +53,8 @@ def create_scheduler(session_factory: sessionmaker | None = None) -> BlockingSch
     scheduler_jobs.register_periodic_report_jobs(scheduler)
     # 每周一 06:00 Asia/Shanghai 优化分析批次
     scheduler_jobs.register_optimization_analysis_job(scheduler)
+    # 每日 03:00 Asia/Shanghai 骨架分析扫描（项目级间隔由配置判定）
+    scheduler_jobs.register_skeleton_analysis_job(scheduler)
     # 事实完整性周期巡检：最近 24 小时 passed Run 复查
     scheduler_jobs.register_fact_integrity_audit_job(scheduler, factory)
     return scheduler

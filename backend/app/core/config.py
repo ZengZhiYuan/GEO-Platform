@@ -404,6 +404,8 @@ class Settings(BaseSettings):
     GEO_GENERATE_SKELETON_FETCH_MAX_CHARS: int = Field(default=8_000, gt=0)
     GEO_GENERATE_SKELETON_AGENT_MAX_STEPS: int = Field(default=60, gt=0)
     GEO_GENERATE_SKELETON_LLM_MODEL: str = ""
+    # 骨架分析定时批次的项目级触发间隔（天）
+    GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS: int = Field(default=30, gt=0)
 
     # 业务 API 鉴权（O7）
     API_AUTH_ENABLED: bool = False
@@ -585,6 +587,7 @@ class Settings(BaseSettings):
         "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES",
         "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS",
         "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
+        "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",

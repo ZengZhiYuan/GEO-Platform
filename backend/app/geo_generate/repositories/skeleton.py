@@ -89,6 +89,49 @@ def claim_pending_run(
     return run
 
 
+def has_recent_non_failed_run(
+    db: Session,
+    *,
+    project_id: int,
+    since: datetime,
+) -> bool:
+    """项目在 since 之后是否存在非 failed run（pending/running/succeeded/partial_success）。"""
+    stmt = (
+        select(SkeletonAnalysisRun.id)
+        .where(
+            SkeletonAnalysisRun.project_id == project_id,
+            SkeletonAnalysisRun.status != "failed",
+            SkeletonAnalysisRun.created_at >= since,
+        )
+        .limit(1)
+    )
+    return db.execute(stmt).scalar_one_or_none() is not None
+
+
+def fail_pending_run(
+    db: Session,
+    *,
+    run_id: int,
+    error_message: str,
+    completed_at: datetime,
+) -> bool:
+    """条件置 pending → failed（用于投递失败清理孤儿 pending）；命中返回 True。"""
+    result = db.execute(
+        update(SkeletonAnalysisRun)
+        .where(
+            SkeletonAnalysisRun.id == run_id,
+            SkeletonAnalysisRun.status == "pending",
+        )
+        .values(
+            status="failed",
+            error_message=error_message,
+            completed_at=completed_at,
+        )
+    )
+    db.flush()
+    return int(result.rowcount or 0) == 1
+
+
 def bulk_insert_classifications(
     db: Session,
     rows: list[dict[str, Any]],

@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
@@ -196,6 +197,97 @@ def create_skeleton_run(
         top_n=top_n,
         params=params,
     )
+
+
+@dataclass
+class SkeletonBatchEnqueueResult:
+    """批次投递计数：入队 / 近期已有跳过 / 失败。"""
+
+    enqueued: int = 0
+    skipped_recent: int = 0
+    failed: int = 0
+
+
+def enqueue_skeleton_batch(
+    db: Session,
+    *,
+    dispatch: Callable[[int], None],
+    now: datetime | None = None,
+    settings: Any | None = None,
+) -> SkeletonBatchEnqueueResult:
+    """扫 active 项目：间隔天数内存在非 failed run 则跳过，否则建 pending 并 dispatch。
+
+    幂等以数据判定（created_at + status），调度器重启安全；单项目失败相互隔离。
+    """
+    cfg = _resolve_settings(settings)
+    moment = now or now_store()
+    interval_days = _settings_int(
+        cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 30
+    )
+    since = moment - timedelta(days=interval_days)
+    result = SkeletonBatchEnqueueResult()
+
+    projects = list(
+        db.execute(
+            select(MonitorProject).where(
+                MonitorProject.status == "active",
+                MonitorProject.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    for project in projects:
+        project_id = int(project.id)
+        try:
+            if skeleton_repo.has_recent_non_failed_run(
+                db, project_id=project_id, since=since
+            ):
+                result.skipped_recent += 1
+                continue
+            run = create_skeleton_run(
+                db, project_id=project_id, now=moment, settings=cfg
+            )
+            db.commit()
+            run_id = int(run.id)
+        except Exception:
+            db.rollback()
+            result.failed += 1
+            logger.exception(
+                "skeleton batch failed to create run project_id=%s", project_id
+            )
+            continue
+
+        # 投递独立于建行事务：pending 已提交，rollback 无法撤销；
+        # 投递失败时条件置 failed，避免孤儿 pending 屏蔽后续批次。
+        try:
+            dispatch(run_id)
+        except Exception:
+            result.failed += 1
+            logger.exception(
+                "skeleton batch dispatch failed project_id=%s run_id=%s",
+                project_id,
+                run_id,
+            )
+            try:
+                skeleton_repo.fail_pending_run(
+                    db,
+                    run_id=run_id,
+                    error_message="dispatch_failed",
+                    completed_at=now_store(),
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+                logger.exception(
+                    "skeleton batch failed to mark dispatch-failed run_id=%s",
+                    run_id,
+                )
+            continue
+        result.enqueued += 1
+
+    return result
 
 
 def run_skeleton_pipeline(
@@ -842,6 +934,8 @@ def _mark_run_failed(
 
 
 __all__ = [
+    "SkeletonBatchEnqueueResult",
     "create_skeleton_run",
+    "enqueue_skeleton_batch",
     "run_skeleton_pipeline",
 ]

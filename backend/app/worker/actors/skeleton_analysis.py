@@ -1,16 +1,20 @@
-"""信源文章骨架分析 Dramatiq Actor。"""
+"""信源文章骨架分析 Dramatiq Actor（批次扫描 + 单 run）。"""
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import asdict
 
 from sqlalchemy.orm import Session
 
 import dramatiq
 
 from app.core.database import SessionLocal
-from app.geo_generate.services.skeleton_pipeline import run_skeleton_pipeline
+from app.geo_generate.services.skeleton_pipeline import (
+    enqueue_skeleton_batch,
+    run_skeleton_pipeline,
+)
 from app.worker import broker as _broker  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -32,6 +36,23 @@ def _open_session() -> Session:
     if _session_factory is not None:
         return _session_factory()
     return SessionLocal()
+
+
+def _dispatch_analyze(run_id: int) -> None:
+    analyze_skeleton_run.send(run_id)
+
+
+@dramatiq.actor(queue_name="skeleton_analysis", max_retries=0)
+def run_skeleton_analysis_batch() -> dict:
+    """扫 active 项目：按间隔天数幂等建 pending run 并投递 analyze actor。"""
+    db = _open_session()
+    try:
+        counts = enqueue_skeleton_batch(db, dispatch=_dispatch_analyze)
+        payload = asdict(counts)
+        logger.info("skeleton analysis batch counts=%s", payload)
+        return payload
+    finally:
+        db.close()
 
 
 @dramatiq.actor(queue_name="skeleton_analysis", max_retries=0)
