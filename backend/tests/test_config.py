@@ -96,10 +96,13 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "AGENT_LLM_PROVIDER",
         "AGENT_LLM_TIMEOUT_SECONDS",
         "AGENT_LLM_MAX_ATTEMPTS",
+        "LLM_FAILURE_LOG_ENABLED",
+        "LLM_FAILURE_LOG_MAX_CHARS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
         "RANK_COMPETITIVENESS_DECAY_FACTOR",
+        "MIN_SENTIMENT_PHRASE_CONFIDENCE",
         "AI_GENERATION_LLM_ENABLED",
         "AI_GENERATION_TIMEOUT_SECONDS",
         "AI_GENERATION_MAX_ATTEMPTS",
@@ -219,6 +222,39 @@ def make_settings(**overrides) -> Settings:
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)
+
+
+def test_sentiment_phrase_confidence_threshold_default_and_override(tmp_path):
+    default_settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+    override_settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        MIN_SENTIMENT_PHRASE_CONFIDENCE="0.45",
+    )
+
+    assert default_settings.MIN_SENTIMENT_PHRASE_CONFIDENCE == Decimal("0.40")
+    assert override_settings.MIN_SENTIMENT_PHRASE_CONFIDENCE == Decimal("0.45")
+
+
+@pytest.mark.parametrize("value", ["0", "1"])
+def test_sentiment_phrase_confidence_accepts_interval_boundaries(value, tmp_path):
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        MIN_SENTIMENT_PHRASE_CONFIDENCE=value,
+    )
+
+    assert settings.MIN_SENTIMENT_PHRASE_CONFIDENCE == Decimal(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["-0.01", "1.01", "-0.1", "1.5", "not-a-number", ""],
+)
+def test_sentiment_phrase_confidence_rejects_out_of_range_or_invalid(value, tmp_path):
+    with pytest.raises(ValidationError):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            MIN_SENTIMENT_PHRASE_CONFIDENCE=value,
+        )
 
 
 def _valid_oss_rsa_public_key() -> str:

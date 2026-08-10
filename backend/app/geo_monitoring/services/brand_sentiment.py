@@ -58,7 +58,6 @@ logger = logging.getLogger(__name__)
 
 AGENT_CODE = "extract_brand_sentiment_phrases"
 TEMPLATE_KEY = "extract_brand_sentiment_phrases"
-MIN_SENTIMENT_PHRASE_CONFIDENCE = Decimal("0.50")
 CURRENT_SENTIMENT_ANALYSIS_VERSION = 1
 
 
@@ -108,6 +107,7 @@ def filter_valid_sentiment_phrase_payloads(
     """过滤低置信度、品牌指向不明、证据不在回答中的短语。"""
     valid: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
+    minimum_confidence = get_settings().MIN_SENTIMENT_PHRASE_CONFIDENCE
     for item in items:
         payload = dict(item)
         sentiment = str(payload.get("sentiment") or "").strip()
@@ -117,7 +117,7 @@ def filter_valid_sentiment_phrase_payloads(
             confidence = Decimal(str(payload.get("confidence")))
         except Exception:  # noqa: BLE001
             continue
-        if confidence < MIN_SENTIMENT_PHRASE_CONFIDENCE:
+        if confidence < minimum_confidence:
             continue
         evidence = str(payload.get("evidence_text") or "")
         if answer_text is not None and not _evidence_in_answer(evidence, answer_text):
@@ -180,12 +180,13 @@ def persist_observation_brand_sentiment_success(
         # 调用方已完成品牌指向过滤时直接落库
         filtered = []
         seen: set[tuple[str, str]] = set()
+        minimum_confidence = get_settings().MIN_SENTIMENT_PHRASE_CONFIDENCE
         for item in phrase_payloads:
             sentiment = str(item.get("sentiment") or "")
             if sentiment not in {"positive", "negative", "neutral"}:
                 continue
             confidence = Decimal(str(item["confidence"]))
-            if confidence < MIN_SENTIMENT_PHRASE_CONFIDENCE:
+            if confidence < minimum_confidence:
                 continue
             normalized = _normalize_phrase(str(item.get("normalized_phrase") or ""))
             raw_phrase = _normalize_phrase(str(item.get("raw_phrase") or ""))

@@ -137,7 +137,7 @@ REPORT_STORAGE_DIR=./data/reports
 
 - **bootstrap 连接参数**：`NACOS_SERVER_ADDRESSES`（`host:port`，`/nacos` 由 SDK 补齐）、`NACOS_NAMESPACE`、`NACOS_GROUP`、`NACOS_CONFIG_DATA_ID`、`NACOS_USERNAME`、`NACOS_PASSWORD` 只能来自 `.env` / 进程环境变量，**不会从 Nacos 获取**，也**不会被 Nacos 下发的同名键覆盖**。
 - **优先级**：Nacos > 进程环境变量 > `.env`。
-- **加载时机**：业务配置只在应用启动时拉取一次并由 Settings 缓存；修改 Nacos 后需要**重启 API、worker 和 scheduler**，不实现热更新或 listener。
+- **加载时机**：业务配置在启动时由 Settings 缓存；通过进程环境变量 / `.env` 修改需**重启 API、worker 和 scheduler**。启用 Nacos 后支持运行期热更新（watcher 长轮询回调会清理 `get_settings()` 缓存并原子重载 Settings 代理），Nacos 下发变更无需重启。
 - **故障行为**：启用后若 Nacos 连不上 / 鉴权失败 / 配置为空，应用启动 **fail-fast**；运行期 `/ready` 同样会把空配置或探测失败判为 `not_ready`。
 - **安全**：真实凭据与业务密钥只写本地 `.env`；拉取使用 `no_snapshot=True`，不在本地落盘含密钥的配置快照。
 - 禁用：保持 `NACOS_ENABLED=false`，行为与未接入时完全一致。
@@ -482,6 +482,7 @@ docker compose down
 | `AIDSO_*` / `COLLECTION_AIDSO_MAX_POLLS` | **历史兼容**：仅用于续跑历史 pending Aidso 任务；新建 Run 不使用 |
 | `AGENT_LLM_*` | Agent 语义分析使用的 OpenAI-compatible 或 DashScope LLM 配置；`APP_ENV=prod` 时三项必填 |
 | `ANALYSIS_LLM_MAX_CONCURRENCY` | 单 Run 分析链路内 Agent LLM 受控并发上限（默认 `4`，正整数；设为 `1` 严格串行，推荐发布先 `1` 再 `2` 稳定后 `4`） |
+| `MIN_SENTIMENT_PHRASE_CONFIDENCE` | 品牌情感短语本地校验的最低 LLM 置信度（默认 `0.40`，范围 `0..1`）；低于该值的短语不落库。可由 Nacos / 进程环境变量 / `.env` 配置：Nacos 下发变更热生效（无需重启），进程环境变量 / `.env` 变更需重启 API、worker 和 scheduler。 |
 | `GEO_GENERATE_KB_BASE_URL` / `GEO_GENERATE_KB_TENANT_ID` / `GEO_GENERATE_KB_API_KEY` / `GEO_GENERATE_KB_TIMEOUT_SECONDS` | 生成域知识库向量服务（素材/竞品向量化）；`APP_ENV=prod` 时 `GEO_GENERATE_KB_BASE_URL` 与 `GEO_GENERATE_KB_TENANT_ID` 必填 |
 | `GEO_GENERATE_VECTORIZE_STALE_SECONDS` | `vectorizing` 超时回收阈值，默认 `300` |
 | `ID_SEGMENT_NAMESPACE` | Observation 统一事实模型 12 位 ID 环境命名空间（`10..99`）。`.env.example` 示例值非生产；上线前必须全局登记且互迁环境互不重复。号段耗尽时 readiness 报 `not_ready` 并停止新事实写入；停止写入后只能经变更评审切换到已登记、未使用且全局不冲突的新 namespace，保留旧 namespace 数据，禁止重置既有分配行 |
