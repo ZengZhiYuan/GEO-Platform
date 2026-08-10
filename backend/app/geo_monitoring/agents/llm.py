@@ -14,6 +14,7 @@ from dashscope import Generation
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, RateLimitError
 from pydantic import BaseModel, ValidationError
 
+from app.core.llm_failure_log import LLMCallContext, LLMCallFailureRecord
 from app.core.timezone import now_store
 from app.geo_monitoring.adapters.errors import sanitize_message
 from app.geo_monitoring.agents.prompts import (
@@ -90,6 +91,8 @@ class AgentLLMRequest:
     output_schema: type[BaseModel]
     agent_code: str
     request_id: str
+    # 统一失败审计的来源与业务上下文（必填）
+    failure_context: LLMCallContext
     run_id: int | None = None
     platform_code: str | None = None
     extra_body: dict[str, Any] | None = None
@@ -114,26 +117,6 @@ class AgentLLMFailure:
     input_metadata: dict[str, Any]
     raw_text: str | None
     repair_attempted: bool
-
-
-@dataclass(frozen=True)
-class LLMCallFailureRecord:
-    run_id: int | None
-    agent_code: str
-    platform_code: str | None
-    template_key: str
-    request_id: str
-    prompt_version: str
-    error_category: str
-    error_message: str
-    rendered_prompt: str | None
-    raw_response: str | None
-    repair_attempted: bool
-    attempts: int
-    prompt_tokens: int | None
-    completion_tokens: int | None
-    started_at: Any
-    finished_at: Any
 
 
 # AgentLLMFailure.error_code -> error_category（spec §5.2；agent_llm_not_configured 不进新表）
@@ -163,16 +146,25 @@ class _RepairFailure:
 class UnconfiguredAgentLLMClient:
     """Agent LLM 未配置时的本地占位客户端，不访问外部网络。"""
 
-    def __init__(self, *, missing_fields: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        *,
+        missing_fields: tuple[str, ...],
+        failure_sink: Callable[[LLMCallFailureRecord], None] | None = None,
+    ) -> None:
         self._missing_fields = missing_fields
+        self._failure_sink = failure_sink
 
     async def generate_structured(
         self, request: AgentLLMRequest
     ) -> AgentLLMFailure:
         missing = ", ".join(self._missing_fields)
+        message = f"Agent LLM 配置不完整，请设置: {missing}"
+        if self._failure_sink is not None:
+            self._emit_config_failure(request, message)
         return AgentLLMFailure(
             error_code="agent_llm_not_configured",
-            error_message=f"Agent LLM 配置不完整，请设置: {missing}",
+            error_message=message,
             prompt_version="0.0.0",
             input_metadata={
                 "agent_code": request.agent_code,
@@ -183,6 +175,41 @@ class UnconfiguredAgentLLMClient:
             raw_text=None,
             repair_attempted=False,
         )
+
+    # 发射 setup 阶段配置缺失记录（sink 异常不影响调用方结果）
+    def _emit_config_failure(
+        self, request: AgentLLMRequest, message: str
+    ) -> None:
+        try:
+            context = request.failure_context
+            self._failure_sink(
+                LLMCallFailureRecord(
+                    call_id=context.call_id,
+                    request_id=context.request_id,
+                    source=context.source.value,
+                    operation=context.operation,
+                    biz_type=context.biz_type,
+                    biz_id=context.biz_id,
+                    project_id=context.project_id,
+                    run_id=context.run_id,
+                    tenant_id=context.tenant_id,
+                    platform_code=context.platform_code,
+                    failure_stage="setup",
+                    error_category="config",
+                    error_code="agent_llm_not_configured",
+                    error_message=message,
+                    attempts=0,
+                    repair_attempted=False,
+                    started_at=now_store(),
+                    finished_at=now_store(),
+                )
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "agent llm config failure sink error request_id=%s",
+                request.request_id,
+                exc_info=True,
+            )
 
 
 @runtime_checkable
@@ -350,6 +377,7 @@ class AgentLLMClient:
             raise
 
         raw_text = _extract_content(completion)
+        usage = completion.get("usage") or {}
         parsed, failure = await self._parse_or_repair(
             raw_text=raw_text,
             output_schema=request.output_schema,
@@ -371,6 +399,10 @@ class AgentLLMClient:
                 attempts=failure.get("attempts", 1),
                 started_at=started_at,
                 finished_at=now_store(),
+                error_code=failure["error_code"],
+                prompt_tokens=_usage_int(usage, "prompt_tokens"),
+                completion_tokens=_usage_int(usage, "completion_tokens"),
+                failure_stage="parse",
             )
             return AgentLLMFailure(
                 error_code=failure["error_code"],
@@ -381,7 +413,6 @@ class AgentLLMClient:
                 repair_attempted=failure["repair_attempted"],
             )
 
-        usage = completion.get("usage") or {}
         return AgentLLMResult(
             parsed=parsed,
             prompt_version=prompt_version,
@@ -407,10 +438,15 @@ class AgentLLMClient:
         attempts: int,
         started_at: Any,
         finished_at: Any,
+        error_code: str | None = None,
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+        failure_stage: str = "invoke",
     ) -> None:
         if self._failure_sink is None:
             return
         try:
+            context = request.failure_context
             # 脱敏必须先于截断：截断边界落在密钥内部时，先截断会残留明文片段
             rendered = _truncate_text(
                 sanitize_message(
@@ -421,13 +457,23 @@ class AgentLLMClient:
             )[0]
             self._failure_sink(
                 LLMCallFailureRecord(
-                    run_id=request.run_id,
-                    agent_code=request.agent_code,
-                    platform_code=request.platform_code,
+                    call_id=context.call_id,
+                    request_id=context.request_id,
+                    source=context.source.value,
+                    operation=context.operation,
+                    biz_type=context.biz_type,
+                    biz_id=context.biz_id,
+                    project_id=context.project_id,
+                    run_id=context.run_id,
+                    tenant_id=context.tenant_id,
+                    platform_code=context.platform_code,
+                    provider=self._config.provider,
+                    model=self._config.model,
                     template_key=request.template_key,
-                    request_id=request.request_id,
                     prompt_version=prompt_version,
+                    failure_stage=failure_stage,
                     error_category=category,
+                    error_code=error_code,
                     error_message=sanitize_message(error_message, self._secrets),
                     rendered_prompt=rendered,
                     raw_response=(
@@ -440,8 +486,8 @@ class AgentLLMClient:
                     ),
                     repair_attempted=repair_attempted,
                     attempts=attempts,
-                    prompt_tokens=None,
-                    completion_tokens=None,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
                     started_at=started_at,
                     finished_at=finished_at,
                 )

@@ -1,5 +1,27 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-10 LLM 失败日志统一审计（生成域可观测性）
+
+### 变更摘要
+
+生成域三类 LLM 调用（竞品别名智能生成、AI 归纳、素材删除品牌知识重建）统一接入全域 LLM 失败审计日志 `geo_llm_call_log`（监测域同表，共享 `app/core/llm_failure_log.py`）。调用按 `LLMCallContext` 携带来源与业务上下文（竞品别名 → `project`；AI 归纳 / 素材删除重建 → `brand_kb_task` 及其 `tenant_id`）；配置缺失、客户端初始化、同步调用、空内容与格式解析失败均在失败出口记录（先脱敏后截断），**日志写入失败不影响业务**。生成域 LLM 改为延迟工厂 `get_generate_llm_factory()`：配置未配置时不再影响无关接口（如素材删除），失败映射 `50340` / 任务 `failed` 语义不变。
+
+### 影响范围
+
+- 代码：`geo_generate/services/llm.py`（新建，openai-compatible 同步封装）、`geo_generate/api/deps.py`（`get_generate_llm` → 懒工厂）、`geo_generate/api/{competitors,knowledge,materials}.py`、`geo_generate/services/{competitors,knowledge,materials}.py`、`geo_monitoring/api/llm_call_logs.py`（全域查询 API）
+- 测试：`test_generate_llm.py`、`test_competitor_alias_generate.py`、`test_ai_summary_api.py`、`test_material_api.py`、`test_llm_call_log.py`
+- 文档：`品牌知识库/2026-08-10-LLM失败日志统一审计/`（SPEC/PLAN）；监测侧 `docs/change-notes/llm-failure-log-generalization.md`；`docs/geo-monitor/分析任务生命周期说明.md`；本文件
+- 前端：无（本仓库不改 `frontend/`）
+
+### 验证方式
+
+```bash
+backend/.venv/Scripts/python.exe -m pytest -q backend/tests/geo_generate
+```
+
+- 生成域专项：`test_generate_llm.py`（配置 / 初始化 / SDK 异常分类 / 空内容）、来源与租户上下文断言（竞品别名 `project`、归纳与素材删除重建 `brand_kb_task`）
+- 局部目录检查：主题含 SPEC/PLAN；本文件已同步；`git diff --check`
+
 ## 2026-08-07 知识库私有竞品隔离
 
 ### 变更摘要

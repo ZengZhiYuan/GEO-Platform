@@ -525,6 +525,43 @@ def test_brand_words_llm_invalid_output_falls_back_to_rules():
     assert "宋城千古情" in result["brand_words"]
 
 
+def test_ai_generation_failure_records_unscoped_request_source():
+    import httpx
+    from openai import APITimeoutError
+
+    from app.core.llm_failure_log import LLMFailureSource
+
+    captured = []
+    request = httpx.Request("POST", f"{_LLM_BASE_URL}/chat/completions")
+    config = AgentLLMConfig(
+        base_url=_LLM_BASE_URL,
+        api_key=_LLM_API_KEY,
+        model=_LLM_MODEL,
+        timeout_seconds=5.0,
+        max_attempts=1,
+        max_input_chars=500,
+    )
+    client = create_agent_llm_client(
+        config,
+        transport=FakeTransport([APITimeoutError(request)]),
+        failure_sink=captured.append,
+    )
+    payload = AiBrandWordsGenerateIn(brand_name="杭州宋城", category="文旅演艺", limit=5)
+
+    result = ai_generation_service.generate_brand_words(
+        payload,
+        settings=_llm_settings(),
+        llm_client=client,
+    )
+
+    assert result["generation_method"] == "rule_fallback"
+    assert len(captured) == 1
+    assert captured[0].source == LLMFailureSource.GEO_MONITORING_AI_GENERATION.value
+    assert captured[0].operation == "generate_brand_words"
+    assert captured[0].biz_type == "ai_generation_request"
+    assert captured[0].biz_id == captured[0].call_id
+
+
 def test_ai_generation_llm_error_does_not_leak_api_key(caplog):
     payload = AiBrandWordsGenerateIn(
         brand_name="杭州宋城",
@@ -554,7 +591,7 @@ def test_competitors_llm_client_uses_ai_generation_max_attempts(monkeypatch):
     captured: dict[str, AgentLLMConfig] = {}
     sentinel = object()
 
-    def fake_create_agent_llm_client(config: AgentLLMConfig):
+    def fake_create_agent_llm_client(config: AgentLLMConfig, **kwargs: Any):
         captured["config"] = config
         return sentinel
 
@@ -671,7 +708,9 @@ def test_competitors_llm_invalid_output_raises_error():
 def test_questions_llm_success(client, project_id, monkeypatch):
     captured: dict[str, str] = {}
 
-    async def _capture_generate_structured(*, client, template_key, variables, output_schema, agent_code, extra_body=None):
+    async def _capture_generate_structured(
+        *, client, template_key, variables, output_schema, agent_code, extra_body=None, project_id=None, tenant_id=None
+    ):
         captured.update(variables)
         from app.geo_monitoring.agents.llm import AgentLLMResult
         from app.geo_monitoring.agents.schemas import (
@@ -796,7 +835,9 @@ def test_questions_llm_success(client, project_id, monkeypatch):
 def test_questions_llm_success_merges_same_prompt_type_core_keywords(
     client, project_id, monkeypatch
 ):
-    async def _generate_same_intent(*, client, template_key, variables, output_schema, agent_code, extra_body=None):
+    async def _generate_same_intent(
+        *, client, template_key, variables, output_schema, agent_code, extra_body=None, project_id=None, tenant_id=None
+    ):
         from app.geo_monitoring.agents.llm import AgentLLMResult
         from app.geo_monitoring.agents.schemas import (
             AiGeneratedQuestionLLMItem,
@@ -1150,7 +1191,7 @@ def _mock_questions_llm_mixed_intents(monkeypatch) -> dict[str, str]:
     captured: dict[str, str] = {}
 
     async def _generate_structured(
-        *, client, template_key, variables, output_schema, agent_code, extra_body=None
+        *, client, template_key, variables, output_schema, agent_code, extra_body=None, project_id=None, tenant_id=None
     ):
         captured.update(variables)
         from app.geo_monitoring.agents.llm import AgentLLMResult
@@ -1285,7 +1326,7 @@ def test_questions_prompt_type_filter_applies_before_limit_slice(
     """
 
     async def _generate_structured(
-        *, client, template_key, variables, output_schema, agent_code, extra_body=None
+        *, client, template_key, variables, output_schema, agent_code, extra_body=None, project_id=None, tenant_id=None
     ):
         from app.geo_monitoring.agents.llm import AgentLLMResult
         from app.geo_monitoring.agents.schemas import (
@@ -1382,3 +1423,101 @@ def test_questions_core_keywords_without_prompt_type_returns_422(
     ).json()
 
     assert response["code"] == 422
+
+
+def test_default_ai_generation_client_wires_failure_sink(monkeypatch):
+    """默认 AI 生成客户端必须接共享失败 sink（Codex P0：此前直接 create，失败不落库）。"""
+    captured: dict[str, Any] = {}
+
+    def fake_create(config: AgentLLMConfig, **kwargs: Any) -> Any:
+        captured["config"] = config
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(ai_generation_service, "create_agent_llm_client", fake_create)
+    client = ai_generation_service._build_ai_generation_llm_client(
+        settings=_llm_settings()
+    )
+    assert client is not None
+    assert captured["failure_sink"] is not None
+
+
+def test_default_ai_generation_client_disables_sink_when_log_disabled(monkeypatch):
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        ai_generation_service,
+        "create_agent_llm_client",
+        lambda config, **kwargs: captured.update(kwargs) or object(),
+    )
+    ai_generation_service._build_ai_generation_llm_client(
+        settings=_llm_settings(LLM_FAILURE_LOG_ENABLED=False)
+    )
+    assert captured["failure_sink"] is None
+
+
+def test_default_competitors_client_wires_failure_sink(monkeypatch):
+    """竞品必选客户端（_require_competitors_llm_client）同样接共享失败 sink。"""
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        ai_generation_service,
+        "create_agent_llm_client",
+        lambda config, **kwargs: captured.update(kwargs) or object(),
+    )
+    client = ai_generation_service._require_competitors_llm_client(
+        settings=_llm_settings()
+    )
+    assert client is not None
+    assert captured["failure_sink"] is not None
+
+
+def test_default_ai_generation_client_persists_failure_to_db(
+    session_factory, monkeypatch
+):
+    """真实默认工厂 + SQLite sink 的落库回归：默认客户端失败必须写入审计表。"""
+    import asyncio
+
+    import httpx
+    from openai import APITimeoutError
+    from sqlalchemy import select
+
+    from app.core import llm_failure_log as core_llm_failure_log
+    from app.core.llm_failure_log import DbLLMFailureSink
+    from app.geo_monitoring.agents.llm import AgentLLMError
+    from app.geo_monitoring.agents.schemas import AiBrandWordsLLMOutput
+    from app.models.llm_call_log import LLMCallLog
+
+    monkeypatch.setattr(
+        core_llm_failure_log,
+        "build_llm_failure_sink",
+        lambda settings: DbLLMFailureSink(session_factory),
+    )
+    client = ai_generation_service._build_ai_generation_llm_client(
+        settings=_llm_settings()
+    )
+    assert client is not None
+    request_obj = httpx.Request("POST", f"{_LLM_BASE_URL}/chat/completions")
+    client._transport = FakeTransport([APITimeoutError(request_obj)])
+
+    with pytest.raises(AgentLLMError):
+        asyncio.run(
+            ai_generation_service._generate_structured(
+                client=client,
+                template_key="generate_brand_words",
+                variables={
+                    "brand_name": "杭州宋城",
+                    "category": "文旅演艺",
+                    "official_domain": "https://www.hzsongcheng.com",
+                    "limit": 5,
+                },
+                output_schema=AiBrandWordsLLMOutput,
+                agent_code="generate_brand_words",
+            )
+        )
+
+    with session_factory() as db:
+        rows = db.execute(
+            select(LLMCallLog).order_by(LLMCallLog.id.desc()).limit(1)
+        ).scalars().all()
+        assert rows, "默认 AI 生成客户端失败必须落审计日志"
+        assert rows[0].source == "geo_monitoring.ai_generation"
+        assert rows[0].failure_stage == "invoke"

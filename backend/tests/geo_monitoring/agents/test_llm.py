@@ -28,6 +28,7 @@ from app.geo_monitoring.agents.schemas import (
     RiskAssessmentOutput,
 )
 from app.core.exceptions import BusinessException
+from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
 from app.geo_monitoring.services.analysis import build_agent_llm_config, run_analysis
 from tests.test_config import make_settings
 
@@ -104,6 +105,16 @@ def _request(**overrides: Any) -> AgentLLMRequest:
         "request_id": "req-agent-1",
         "run_id": 1,
         "platform_code": "qwen",
+        "failure_context": LLMCallContext.new(
+            source=LLMFailureSource.GEO_MONITORING_ANALYSIS,
+            operation="classify_recommendation",
+            request_id="req-agent-1",
+            biz_type="monitor_run",
+            biz_id="1",
+            project_id=3,
+            run_id=1,
+            platform_code="qwen",
+        ),
     }
     defaults.update(overrides)
     return AgentLLMRequest(**defaults)
@@ -509,6 +520,37 @@ def _failure_sink_client(
     return client, sink
 
 
+def test_unconfigured_client_emits_config_failure_with_zero_attempts():
+    from app.geo_monitoring.agents.llm import UnconfiguredAgentLLMClient
+
+    captured = []
+    client = UnconfiguredAgentLLMClient(
+        missing_fields=("AGENT_LLM_MODEL",), failure_sink=captured.append
+    )
+    result = asyncio.run(
+        client.generate_structured(
+            _request(
+                failure_context=LLMCallContext.new(
+                    source=LLMFailureSource.GEO_MONITORING_ANALYSIS,
+                    operation="assess_risk",
+                    biz_type="monitor_run",
+                    biz_id="7",
+                    run_id=7,
+                )
+            )
+        )
+    )
+    assert result.error_code == "agent_llm_not_configured"
+    assert len(captured) == 1
+    record = captured[0]
+    assert record.error_category == "config"
+    assert record.failure_stage == "setup"
+    assert record.error_code == "agent_llm_not_configured"
+    assert record.attempts == 0
+    assert record.run_id == 7
+    assert record.operation == "assess_risk"
+
+
 def test_success_call_does_not_emit_failure_sink():
     transport = FakeTransport([_completion('{"intent": "recommend", "confidence": 0.9, "evidence": "x"}')])
     client, sink = _failure_sink_client(transport)
@@ -535,8 +577,10 @@ def test_parse_failure_emits_record_with_raw_response_and_repair():
     record = sink[0]
     assert record.run_id == 1
     assert record.platform_code == "qwen"
-    assert record.agent_code == "classify_recommendation"
+    assert record.operation == "classify_recommendation"
     assert record.request_id == "req-agent-1"
+    # Codex P1：解析/修复最终失败属 parse 阶段，非传输 invoke
+    assert record.failure_stage == "parse"
     assert record.error_category == "provider"
     assert record.raw_response == "not-json-at-all"
     assert record.repair_attempted is True
@@ -554,6 +598,7 @@ def test_provider_error_emits_record_with_category_provider():
         asyncio.run(client.generate_structured(_request()))
     assert len(sink) == 1
     record = sink[0]
+    assert record.failure_stage == "invoke"
     assert record.error_category == "provider"
     assert record.attempts == 1
     assert record.raw_response is None

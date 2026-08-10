@@ -1142,3 +1142,31 @@ def test_legacy_only_window_returns_unavailable(client, session_factory):
     assert payload["code"] == 0, payload
     assert payload["data"]["data_status"] == "unavailable"
 
+
+def test_default_evaluation_tags_client_wires_failure_sink(monkeypatch):
+    """默认评价标签客户端必须接共享失败 sink（Codex P0：此前直接 create，失败不落库）。"""
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        evaluation_tags_service,
+        "create_agent_llm_client",
+        lambda config, **kwargs: captured.update(kwargs) or object(),
+    )
+    client = evaluation_tags_service._build_evaluation_tags_llm_client(
+        settings=_llm_settings()
+    )
+    assert client is not None
+    assert captured["failure_sink"] is not None
+
+
+def test_default_evaluation_tags_client_disables_sink_when_log_disabled(monkeypatch):
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        evaluation_tags_service,
+        "create_agent_llm_client",
+        lambda config, **kwargs: captured.update(kwargs) or object(),
+    )
+    evaluation_tags_service._build_evaluation_tags_llm_client(
+        settings=_llm_settings(LLM_FAILURE_LOG_ENABLED=False)
+    )
+    assert captured["failure_sink"] is None
+

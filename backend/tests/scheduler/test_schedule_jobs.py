@@ -136,6 +136,69 @@ def test_register_fact_integrity_audit_job_every_15_minutes():
     assert trigger.interval.total_seconds() == 15 * 60
 
 
+def test_register_llm_failure_log_purge_job_daily():
+    scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
+    scheduler_jobs.register_llm_failure_log_purge_job(scheduler)
+    assert scheduler.get_job(scheduler_jobs.LLM_FAILURE_LOG_PURGE_JOB_ID) is not None
+
+
+def test_llm_failure_log_purge_callback_retention_zero_skips(
+    monkeypatch, session_factory
+):
+    from types import SimpleNamespace
+
+    calls: list[object] = []
+
+    def fake_purge(db, *, retention_days):
+        calls.append((db, retention_days))
+        return 0
+
+    monkeypatch.setattr(
+        "app.core.llm_failure_log.purge_expired_llm_failure_logs", fake_purge
+    )
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(LLM_FAILURE_LOG_RETENTION_DAYS=0),
+    )
+    scheduler_jobs.llm_failure_log_purge_callback(session_factory=session_factory)
+    assert calls == []
+
+
+def test_llm_failure_log_purge_callback_uses_current_settings(
+    monkeypatch, session_factory
+):
+    from types import SimpleNamespace
+
+    calls: list[int] = []
+
+    def fake_purge(db, *, retention_days):
+        calls.append(retention_days)
+        return 0
+
+    monkeypatch.setattr(
+        "app.core.llm_failure_log.purge_expired_llm_failure_logs", fake_purge
+    )
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(LLM_FAILURE_LOG_RETENTION_DAYS=90),
+    )
+    scheduler_jobs.llm_failure_log_purge_callback(session_factory=session_factory)
+    assert calls == [90]
+
+
+def test_llm_failure_log_purge_callback_swallows_purge_exceptions(
+    monkeypatch, session_factory
+):
+    def boom(db, *, retention_days):
+        raise RuntimeError("purge failed")
+
+    monkeypatch.setattr(
+        "app.core.llm_failure_log.purge_expired_llm_failure_logs", boom
+    )
+    # 清理异常只记 warning，不向调度器抛出
+    scheduler_jobs.llm_failure_log_purge_callback(session_factory=session_factory)
+
+
 def test_fact_integrity_audit_callback_invokes_audit(monkeypatch, session_factory):
     from types import SimpleNamespace
 

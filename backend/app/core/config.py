@@ -315,9 +315,11 @@ class Settings(BaseSettings):
     AGENT_LLM_TIMEOUT_SECONDS: int = 90
     AGENT_LLM_MAX_ATTEMPTS: int = 2
 
-    # 分析阶段 LLM 失败调用日志（geo_llm_call_log）
+    # 全域 LLM 失败审计日志（geo_llm_call_log）
     LLM_FAILURE_LOG_ENABLED: bool = True
     LLM_FAILURE_LOG_MAX_CHARS: int = 20000
+    # 失败日志物理保留天数；0 表示禁用自动清理
+    LLM_FAILURE_LOG_RETENTION_DAYS: int = Field(default=90, ge=0)
 
     # 分析可靠性：running 卡死的 stale 判定与自动重试上限
     ANALYSIS_STALE_SECONDS: int = 900
