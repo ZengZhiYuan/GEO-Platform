@@ -1,4 +1,4 @@
-"""Task P1-3：回答详情扩展与导出接口测试。"""
+"""Task P1-3：回答详情扩展与导出接口测试（Cutover 后：eligible Observation 事实）。"""
 
 from __future__ import annotations
 
@@ -9,30 +9,209 @@ from datetime import datetime, timezone
 from typing import Any
 
 import pytest
+from sqlalchemy import select
 
-import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
+from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
 from app.geo_monitoring.models import (
     AIPlatform,
-    Answer,
-    AnswerBrandResult,
-    AnswerCitation,
-    AnswerReasoning,
     Brand,
     MonitorProject,
     MonitorRun,
     Prompt,
     PromptSet,
-    QueryTask,
 )
-from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
-from tests.geo_monitoring.agents.test_graph import FakeLLMClient
-from tests.geo_monitoring.test_conversations_api import _seed_multi_prompt_run
-from tests.geo_monitoring.test_source_analysis_api import _seed_source_analysis_run
+from app.geo_monitoring.observation_models import (
+    CURRENT_FACT_SCHEMA_VERSION,
+    CURRENT_METRIC_VERSION,
+    CURRENT_NORMALIZATION_VERSION,
+    Observation,
+    ObservationBrand,
+    ObservationCitation,
+)
+from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
+from tests.geo_monitoring.observation_factories import (
+    ensure_fact_tables,
+    init_segment_ids,
+)
 
 
 def _decode_csv(content: bytes) -> list[list[str]]:
     text = content.decode("utf-8-sig")
     return list(csv.reader(io.StringIO(text)))
+
+
+def _seed_observation_conversation_project(session_factory) -> dict[str, Any]:
+    """Eligible run + 2 prompts × 2 platforms Observations（本地 Task 16 事实 seed）。"""
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        project = MonitorProject(
+            project_name="export-conv-obs",
+            status="active",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="杭州宋城",
+            brand_type="target",
+            status="active",
+        )
+        db.add(target)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="export-conv",
+            version_no="v1",
+            status="active",
+            prompt_count=2,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt_a = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="p1",
+            prompt_text="哪个文旅品牌更值得推荐？",
+            prompt_type="brand_recommendation",
+            contains_brand=False,
+            enabled=True,
+            sort_order=0,
+        )
+        prompt_b = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="p2",
+            prompt_text="杭州宋城怎么样？",
+            prompt_type="category_explore",
+            contains_brand=True,
+            enabled=True,
+            sort_order=1,
+        )
+        db.add_all([prompt_a, prompt_b])
+        db.flush()
+        for code, name in (("qwen", "通义千问"), ("deepseek", "DeepSeek")):
+            existing = db.execute(
+                select(AIPlatform).where(AIPlatform.platform_code == code)
+            ).scalar_one_or_none()
+            if existing is None:
+                db.add(
+                    AIPlatform(
+                        platform_code=code,
+                        platform_name=name,
+                        adapter_type="openai_compatible",
+                        enabled=True,
+                    )
+                )
+        db.flush()
+
+        day = datetime(2026, 7, 16, 10, 0, 0)
+        run = MonitorRun(
+            run_no="EXPORT-CONV-1",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            brand_scope_version="bs-v1",
+            collection_source="official",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
+            platform_codes=["qwen", "deepseek"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=day,
+            finished_at=day,
+            total_tasks=4,
+            expected_query_count=4,
+            succeeded_tasks=4,
+            valid_answer_count=4,
+        )
+        db.add(run)
+        db.flush()
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        target_scope = next(s for s in scopes if s.brand_role == "target")
+
+        pairs = (
+            (prompt_a.id, "qwen"),
+            (prompt_a.id, "deepseek"),
+            (prompt_b.id, "qwen"),
+            (prompt_b.id, "deepseek"),
+        )
+        all_valid_ids: list[int] = []
+        detail_obs_id: int | None = None
+        for index, (prompt_id, platform_code) in enumerate(pairs):
+            obs_id = next_segment_id()
+            db.add(
+                Observation(
+                    id=obs_id,
+                    project_id=project.id,
+                    run_id=run.id,
+                    prompt_id=prompt_id,
+                    platform_code=platform_code,
+                    status="success",
+                    is_valid=True,
+                    contains_brand=(prompt_id == prompt_b.id),
+                    raw_text=f"回答正文-{index}",
+                    normalized_text=f"回答正文-{index}",
+                    model_name=f"{platform_code}-model",
+                    prompt_tokens=10,
+                    completion_tokens=20,
+                    total_tokens=30,
+                    latency_ms=100,
+                    collected_at=datetime(2026, 7, 16, 10, index, 0),
+                    provider_sentiment="positive",
+                    # 元数据（reasoning_text / search_keywords / raw_response_safe）
+                    # 由 raw_response_json 提取，seed 默认留空、测试按需填充
+                    normalization_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+            db.flush()
+            all_valid_ids.append(obs_id)
+            if index == 0:
+                detail_obs_id = obs_id
+            db.add(
+                ObservationCitation(
+                    id=next_segment_id(),
+                    observation_id=obs_id,
+                    citation_no=1,
+                    title=f"引用-{index}",
+                    url=f"https://example.com/{index}",
+                    domain="example.com",
+                    normalized_domain="example.com",
+                    source_type="official",
+                    is_citation=True,
+                )
+            )
+            db.add(
+                ObservationBrand(
+                    id=next_segment_id(),
+                    observation_id=obs_id,
+                    run_brand_scope_id=target_scope.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=index,
+                    rank_no=1,
+                    rank_source="local",
+                    rank_source_detail="first_position",
+                    sentiment_label="positive",
+                    analysis_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+        db.commit()
+        return {
+            "project_id": project.id,
+            "run_id": run.id,
+            "prompt_a_id": prompt_a.id,
+            "prompt_b_id": prompt_b.id,
+            "target_brand_id": target.id,
+            "all_valid_observation_ids": all_valid_ids,
+            "detail_observation_id": detail_obs_id,
+        }
 
 
 def test_format_export_rate_percent():
@@ -61,63 +240,13 @@ def test_format_export_datetime():
 
 
 def test_answer_detail_includes_prompt_and_metadata(client, session_factory):
-    with session_factory() as db:
-        project = MonitorProject(project_name="答案扩展", status="active")
-        db.add(project)
-        db.flush()
-        prompt_set = PromptSet(
-            project_id=project.id,
-            set_name="集",
-            version_no="v1",
-            status="active",
-        )
-        db.add(prompt_set)
-        db.flush()
-        prompt = Prompt(
-            prompt_set_id=prompt_set.id,
-            prompt_code="q1",
-            prompt_text="哪个文旅品牌更值得推荐？",
-            prompt_type="brand_recommendation",
-        )
-        db.add(prompt)
-        db.flush()
-        db.add(
-            AIPlatform(
-                platform_code="qwen",
-                platform_name="qwen",
-                model_name="qwen-model",
-                enabled=True,
-            )
-        )
-        run = MonitorRun(
-            run_no="RUN-DETAIL",
-            project_id=project.id,
-            prompt_set_id=prompt_set.id,
-            prompt_set_version="v1",
-            platform_codes=["qwen"],
-            status="completed",
-            total_tasks=1,
-            expected_query_count=1,
-        )
-        db.add(run)
-        db.flush()
-        task = QueryTask(
-            run_id=run.id,
-            prompt_id=prompt.id,
-            platform_code="qwen",
-            idempotency_key="detail-task",
-            status="success",
-            request_json={"contains_brand": False},  # Task 5：严格快照
-        )
-        db.add(task)
-        db.flush()
-        answer = Answer(
-            task_id=task.id,
-            platform_code="qwen",
-            prompt_id=prompt.id,
-            raw_text="推荐目标品牌。",
-            normalized_text="推荐目标品牌。",
-            raw_response_json={
+    seeded = _seed_observation_conversation_project(session_factory)
+    try:
+        obs_id = seeded["detail_observation_id"]
+        with session_factory() as db:
+            obs = db.get(Observation, obs_id)
+            assert obs is not None
+            obs.raw_response_json = {
                 "result": {
                     "data": {
                         "result": [
@@ -126,136 +255,69 @@ def test_answer_detail_includes_prompt_and_metadata(client, session_factory):
                         ]
                     }
                 }
-            },
-        )
-        db.add(answer)
-        db.flush()
-        db.add(
-            AnswerCitation(
-                answer_id=answer.id,
-                citation_no=1,
-                title="官方介绍",
-                url="https://example.com",
-                domain="example.com",
-            )
-        )
-        answer_id = answer.id
-        db.commit()
+            }
+            db.commit()
 
-    response = client.get(f"/api/geo-monitoring/answers/{answer_id}")
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["prompt_text"] == "哪个文旅品牌更值得推荐？"
-    assert data["prompt_type"] == "brand_recommendation"
-    assert data["prompt_type_label"] == "品牌推荐"
-    assert data["reasoning_text"] == "比较各品牌优势。"
-    assert data["search_keywords"] == ["杭州文旅", "宋城"]
-    assert data["raw_response_safe"] is not None
-    assert len(data["citations"]) == 1
+        response = client.get(f"/api/geo-monitoring/answers/{obs_id}")
+        body = response.json()
+        assert body["code"] == 0
+        data = body["data"]
+        assert data["prompt_text"] == "哪个文旅品牌更值得推荐？"
+        assert data["prompt_type"] == "brand_recommendation"
+        assert data["prompt_type_label"] == "品牌推荐"
+        assert data["reasoning_text"] == "比较各品牌优势。"
+        assert data["search_keywords"] == ["杭州文旅", "宋城"]
+        assert data["raw_response_safe"] is not None
+        assert len(data["citations"]) == 1
+    finally:
+        shutdown_id_generator()
 
 
 def test_answer_detail_exposes_full_reasoning_from_dedicated_table(
     client, session_factory
 ):
     reasoning_content = "逐步推理内容。" * 5000  # 远超展示截断阈值
-    with session_factory() as db:
-        project = MonitorProject(project_name="推理详情", status="active")
-        db.add(project)
-        db.flush()
-        prompt_set = PromptSet(
-            project_id=project.id, set_name="集", version_no="v1", status="active"
-        )
-        db.add(prompt_set)
-        db.flush()
-        prompt = Prompt(
-            prompt_set_id=prompt_set.id,
-            prompt_code="q1",
-            prompt_text="哪个品牌更好？",
-            prompt_type="brand_recommendation",
-        )
-        db.add(prompt)
-        db.flush()
-        db.add(
-            AIPlatform(
-                platform_code="qwen",
-                platform_name="qwen",
-                model_name="qwen-model",
-                enabled=True,
-            )
-        )
-        run = MonitorRun(
-            run_no="RUN-REASONING",
-            project_id=project.id,
-            prompt_set_id=prompt_set.id,
-            prompt_set_version="v1",
-            platform_codes=["qwen"],
-            status="completed",
-            total_tasks=1,
-            expected_query_count=1,
-        )
-        db.add(run)
-        db.flush()
-        task = QueryTask(
-            run_id=run.id,
-            prompt_id=prompt.id,
-            platform_code="qwen",
-            idempotency_key="reasoning-task",
-            status="success",
-            request_json={"contains_brand": False},  # Task 5：严格快照
-        )
-        db.add(task)
-        db.flush()
-        answer = Answer(
-            task_id=task.id,
-            platform_code="qwen",
-            prompt_id=prompt.id,
-            raw_text="推荐目标品牌。",
-            normalized_text="推荐目标品牌。",
-            raw_response_json=None,
-        )
-        db.add(answer)
-        db.flush()
-        db.add(
-            AnswerReasoning(
-                answer_id=answer.id,
-                provider_name="molizhishu",
-                reasoning_summary="先比较各品牌口碑。",
-                reasoning_content=reasoning_content,
-            )
-        )
-        answer_id = answer.id
-        db.commit()
+    seeded = _seed_observation_conversation_project(session_factory)
+    try:
+        obs_id = seeded["detail_observation_id"]
+        with session_factory() as db:
+            obs = db.get(Observation, obs_id)
+            assert obs is not None
+            obs.reasoning_content = reasoning_content
+            obs.reasoning_summary = "先比较各品牌口碑。"
+            db.commit()
 
-    response = client.get(f"/api/geo-monitoring/answers/{answer_id}")
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    # reasoning_content 完整返回，不截断
-    assert data["reasoning_content"] == reasoning_content
-    assert len(data["reasoning_content"]) > 20_000
-    assert data["reasoning_summary"] == "先比较各品牌口碑。"
-    # reasoning_text 优先取记录内容并按展示策略截断
-    assert data["reasoning_text"] == reasoning_content[:20_000]
+        response = client.get(f"/api/geo-monitoring/answers/{obs_id}")
+        body = response.json()
+        assert body["code"] == 0
+        data = body["data"]
+        # reasoning_content 完整返回，不截断
+        assert data["reasoning_content"] == reasoning_content
+        assert len(data["reasoning_content"]) > 20_000
+        assert data["reasoning_summary"] == "先比较各品牌口碑。"
+        # reasoning_text 优先取记录内容并按展示策略截断
+        assert data["reasoning_text"] == reasoning_content[:20_000]
+    finally:
+        shutdown_id_generator()
 
 
 @pytest.fixture
-def conversation_run(client, session_factory, monkeypatch):
-    llm = patch_fake_llm_for_analyze(monkeypatch)
-    with session_factory() as db:
-        seeded = _seed_multi_prompt_run(db)
-    response = client.post(f"/api/geo-monitoring/runs/{seeded['run_id']}/analyze")
-    assert response.json()["code"] == 0
-    return seeded
+def conversation_run(session_factory):
+    seeded = _seed_observation_conversation_project(session_factory)
+    try:
+        yield seeded
+    finally:
+        shutdown_id_generator()
 
 
 def test_conversation_question_answers_exposes_metadata_from_raw_response(
-    client, session_factory, conversation_run, monkeypatch
+    client, session_factory, conversation_run
 ):
-    llm = patch_fake_llm_for_analyze(monkeypatch)
+    obs_id = conversation_run["detail_observation_id"]
     with session_factory() as db:
-        answer = db.get(Answer, conversation_run["answer_ids"]["1-qwen"])
-        answer.raw_response_json = {
+        obs = db.get(Observation, obs_id)
+        assert obs is not None
+        obs.raw_response_json = {
             "result": {
                 "data": {
                     "result": [
@@ -352,23 +414,19 @@ def test_conversation_questions_export_xlsx(client, conversation_run):
 
 
 @pytest.fixture
-def brand_directed_conversation_run(client, session_factory, monkeypatch):
-    """复用品牌导向场景：一个品牌导向 Prompt + 一个自然 Prompt。"""
-    from tests.geo_monitoring.test_conversations_api import _seed_brand_directed_run
-    from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
-
-    patch_fake_llm_for_analyze(monkeypatch)
-    with session_factory() as db:
-        seeded = _seed_brand_directed_run(db)
-    response = client.post(f"/api/geo-monitoring/runs/{seeded['run_id']}/analyze")
-    assert response.json()["code"] == 0
-    return seeded
+def brand_directed_conversation_run(session_factory):
+    """Observation 对话 seed：品牌推荐 + 品类探索两条 Prompt 的回答均提及目标品牌。"""
+    seeded = _seed_observation_conversation_project(session_factory)
+    try:
+        yield seeded
+    finally:
+        shutdown_id_generator()
 
 
 def test_conversation_questions_export_csv_brand_mention_column(
     client, brand_directed_conversation_run
 ):
-    """CSV「是否提及品牌」按目标品牌 AnswerBrandResult 输出是/否。"""
+    """CSV「是否提及品牌」按目标品牌 ObservationBrand 输出是/否。"""
     project_id = brand_directed_conversation_run["project_id"]
     response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/conversation-questions/export",
@@ -380,12 +438,12 @@ def test_conversation_questions_export_csv_brand_mention_column(
     assert headers[7] == "情绪倾向"
     assert headers[4] == "问题内容"
 
-    # 品牌导向与自然问题的回答均提及目标品牌（fixture 全部 is_mentioned=True）
+    # seed 全部 Observation 均提及目标品牌
     assert all(row[6] == "是" for row in rows[1:])
     assert all(row[7] == "正面" for row in rows[1:])
     texts = {row[4] for row in rows[1:]}
-    assert "目标品牌最新推出的产品怎么样？" in texts
-    assert "文旅行业有哪些品牌？" in texts
+    assert "哪个文旅品牌更值得推荐？" in texts
+    assert "杭州宋城怎么样？" in texts
 
 
 def test_conversation_questions_export_xlsx_brand_mention_column(
@@ -410,10 +468,126 @@ def test_conversation_questions_export_xlsx_brand_mention_column(
     assert ws["G2"].alignment.horizontal == "left"
 
 
-@pytest.fixture
-def source_analysis_run(client, session_factory):
+def _seed_observation_source_project(session_factory) -> dict[str, Any]:
+    """Eligible run + 1 Observation + example.com 官方引用（source-analysis 导出）。"""
     with session_factory() as db:
-        return _seed_source_analysis_run(db)
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        project = MonitorProject(
+            project_name="export-source-obs",
+            status="active",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="export-src",
+            version_no="v1",
+            status="active",
+            prompt_count=1,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="src-q1",
+            prompt_text="哪些文旅项目值得关注？",
+            prompt_type="category_recommendation",
+            contains_brand=False,
+            enabled=True,
+            sort_order=0,
+        )
+        db.add(prompt)
+        db.flush()
+        existing = db.execute(
+            select(AIPlatform).where(AIPlatform.platform_code == "qwen")
+        ).scalar_one_or_none()
+        if existing is None:
+            db.add(
+                AIPlatform(
+                    platform_code="qwen",
+                    platform_name="通义千问",
+                    adapter_type="openai_compatible",
+                    enabled=True,
+                )
+            )
+        db.flush()
+
+        day = datetime(2026, 7, 15, 12, 0, 0)
+        run = MonitorRun(
+            run_no="EXPORT-SRC-1",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            brand_scope_version="bs-v1",
+            collection_source="official",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=day,
+            finished_at=day,
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run)
+        db.flush()
+        brand_facts_repo.freeze_run_brand_scope(db, run)
+        obs_id = next_segment_id()
+        db.add(
+            Observation(
+                id=obs_id,
+                project_id=project.id,
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code="qwen",
+                status="success",
+                is_valid=True,
+                contains_brand=False,
+                raw_text="来源分析回答",
+                normalized_text="来源分析回答",
+                model_name="qwen-model",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+                collected_at=day,
+            )
+        )
+        db.flush()
+        db.add(
+            ObservationCitation(
+                id=next_segment_id(),
+                observation_id=obs_id,
+                citation_no=1,
+                title="官方介绍",
+                url="https://example.com/official",
+                domain="example.com",
+                normalized_domain="example.com",
+                source_type="official",
+                site_name="景区官网",
+                is_citation=True,
+            )
+        )
+        db.commit()
+        return {"project_id": project.id, "run_id": run.id, "observation_id": obs_id}
+
+
+@pytest.fixture
+def source_analysis_run(session_factory):
+    seeded = _seed_observation_source_project(session_factory)
+    try:
+        yield seeded
+    finally:
+        shutdown_id_generator()
 
 
 def test_source_analysis_export_csv(client, source_analysis_run):
@@ -587,9 +761,18 @@ def test_export_source_analysis_fetches_all_pages(monkeypatch):
     assert calls == [1, 2]
 
 
-def _seed_two_answers(session_factory):
+def _seed_two_observations(session_factory) -> tuple[int, int]:
+    """Eligible run + 2 Observations（qwen/deepseek），返回 (id_a, id_b)。"""
     with session_factory() as db:
-        project = MonitorProject(project_name="批量详情", status="active")
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        project = MonitorProject(
+            project_name="批量详情", status="active", timezone="Asia/Shanghai"
+        )
         db.add(project)
         db.flush()
         prompt_set = PromptSet(
@@ -605,109 +788,141 @@ def _seed_two_answers(session_factory):
             prompt_code="batch-q1",
             prompt_text="批量详情问题",
             prompt_type="category_recommendation",
+            contains_brand=False,
+            enabled=True,
+            sort_order=0,
         )
         db.add(prompt)
         db.flush()
-        for code in ("qwen", "deepseek"):
-            db.add(
-                AIPlatform(
-                    platform_code=code,
-                    platform_name=code,
-                    model_name=f"{code}-model",
-                    enabled=True,
+        for code, name in (("qwen", "通义千问"), ("deepseek", "DeepSeek")):
+            existing = db.execute(
+                select(AIPlatform).where(AIPlatform.platform_code == code)
+            ).scalar_one_or_none()
+            if existing is None:
+                db.add(
+                    AIPlatform(
+                        platform_code=code,
+                        platform_name=name,
+                        adapter_type="openai_compatible",
+                        enabled=True,
+                    )
                 )
-            )
+        db.flush()
         run = MonitorRun(
             run_no="RUN-BATCH-DETAIL",
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
+            brand_scope_version="bs-v1",
+            collection_source="official",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
             platform_codes=["qwen", "deepseek"],
             status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=datetime(2026, 7, 16, 8, 0, 0),
+            finished_at=datetime(2026, 7, 16, 8, 0, 0),
             total_tasks=2,
             expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
         )
         db.add(run)
         db.flush()
-        ids = []
+        ids: list[int] = []
         for idx, (platform_code, text) in enumerate(
-            (("qwen", "回答甲"), ("deepseek", "回答乙")), start=1
+            (("qwen", "回答甲"), ("deepseek", "回答乙"))
         ):
-            task = QueryTask(
-                run_id=run.id,
-                prompt_id=prompt.id,
-                platform_code=platform_code,
-                idempotency_key=f"batch-detail-task-{idx}",
-                status="success",
-                request_json={"contains_brand": False},
+            obs_id = next_segment_id()
+            db.add(
+                Observation(
+                    id=obs_id,
+                    project_id=project.id,
+                    run_id=run.id,
+                    prompt_id=prompt.id,
+                    platform_code=platform_code,
+                    status="success",
+                    is_valid=True,
+                    contains_brand=False,
+                    raw_text=text,
+                    normalized_text=text,
+                    model_name=f"{platform_code}-model",
+                    collected_at=datetime(2026, 7, 16, 8, idx, 0),
+                    normalization_version=CURRENT_NORMALIZATION_VERSION,
+                )
             )
-            db.add(task)
             db.flush()
-            answer = Answer(
-                task_id=task.id,
-                platform_code=platform_code,
-                prompt_id=prompt.id,
-                raw_text=text,
-                normalized_text=text,
-            )
-            db.add(answer)
-            db.flush()
-            ids.append(answer.id)
+            ids.append(obs_id)
         db.commit()
         return ids[0], ids[1]
 
 
 def test_batch_answer_detail_returns_items_in_request_order(client, session_factory):
-    id_a, id_b = _seed_two_answers(session_factory)
-    response = client.get(
-        "/api/geo-monitoring/answers",
-        params=[("answer_ids", id_b), ("answer_ids", id_a)],
-    )
-    body = response.json()
-    assert response.status_code == 200
-    assert body["code"] == 0
-    items = body["data"]["items"]
-    assert [item["id"] for item in items] == [id_b, id_a]
-    assert items[0]["raw_text"] == "回答乙"
-    assert items[0]["prompt_text"] == "批量详情问题"
-    assert items[0]["prompt_type"] == "category_recommendation"
-    assert items[0]["prompt_type_label"] == "品类推荐"
-    assert items[1]["raw_text"] == "回答甲"
-    assert items[1]["prompt_type_label"] == "品类推荐"
+    id_a, id_b = _seed_two_observations(session_factory)
+    try:
+        response = client.get(
+            "/api/geo-monitoring/answers",
+            params=[("answer_ids", id_b), ("answer_ids", id_a)],
+        )
+        body = response.json()
+        assert response.status_code == 200
+        assert body["code"] == 0
+        items = body["data"]["items"]
+        assert [item["id"] for item in items] == [id_b, id_a]
+        assert items[0]["raw_text"] == "回答乙"
+        assert items[0]["prompt_text"] == "批量详情问题"
+        assert items[0]["prompt_type"] == "category_recommendation"
+        assert items[0]["prompt_type_label"] == "品类推荐"
+        assert items[1]["raw_text"] == "回答甲"
+        assert items[1]["prompt_type_label"] == "品类推荐"
+    finally:
+        shutdown_id_generator()
 
 
 def test_batch_answer_detail_dedupes_preserving_first_order(client, session_factory):
-    id_a, id_b = _seed_two_answers(session_factory)
-    response = client.get(
-        "/api/geo-monitoring/answers",
-        params=[
-            ("answer_ids", id_b),
-            ("answer_ids", id_a),
-            ("answer_ids", id_b),
-        ],
-    )
-    items = response.json()["data"]["items"]
-    assert [item["id"] for item in items] == [id_b, id_a]
+    id_a, id_b = _seed_two_observations(session_factory)
+    try:
+        response = client.get(
+            "/api/geo-monitoring/answers",
+            params=[
+                ("answer_ids", id_b),
+                ("answer_ids", id_a),
+                ("answer_ids", id_b),
+            ],
+        )
+        items = response.json()["data"]["items"]
+        assert [item["id"] for item in items] == [id_b, id_a]
+    finally:
+        shutdown_id_generator()
 
 
 def test_batch_answer_detail_partial_miss_returns_found_only(client, session_factory):
-    id_a, _id_b = _seed_two_answers(session_factory)
-    missing = 9_999_999
-    response = client.get(
-        "/api/geo-monitoring/answers",
-        params=[("answer_ids", missing), ("answer_ids", id_a)],
-    )
-    body = response.json()
-    assert response.status_code == 200
-    assert body["code"] == 0
-    items = body["data"]["items"]
-    assert [item["id"] for item in items] == [id_a]
+    id_a, _id_b = _seed_two_observations(session_factory)
+    try:
+        missing = 555_555_555_555  # 12 位合法但不存在的 Observation ID
+        response = client.get(
+            "/api/geo-monitoring/answers",
+            params=[("answer_ids", missing), ("answer_ids", id_a)],
+        )
+        body = response.json()
+        assert response.status_code == 200
+        assert body["code"] == 0
+        items = body["data"]["items"]
+        assert [item["id"] for item in items] == [id_a]
+    finally:
+        shutdown_id_generator()
 
 
 def test_batch_answer_detail_all_missing_returns_40400(client, session_factory):
     response = client.get(
         "/api/geo-monitoring/answers",
-        params=[("answer_ids", 9_999_998), ("answer_ids", 9_999_999)],
+        params=[
+            ("answer_ids", 555_555_555_554),
+            ("answer_ids", 555_555_555_555),
+        ],
     )
     body = response.json()
     assert body["code"] == 40400
@@ -731,86 +946,103 @@ def test_batch_answer_detail_invalid_id_returns_422(client):
     assert "参数校验失败" in body["message"]
 
 
-def test_batch_answer_detail_skips_soft_deleted_answer(client, session_factory):
-    id_a, id_b = _seed_two_answers(session_factory)
-    with session_factory() as db:
-        answer_a = db.get(Answer, id_a)
-        assert answer_a is not None
-        answer_a.is_deleted = True
-        db.commit()
+def test_batch_answer_detail_skips_invalid_observation(client, session_factory):
+    """无效 Observation（is_valid=False）在批量详情中跳过。"""
+    id_a, id_b = _seed_two_observations(session_factory)
+    try:
+        with session_factory() as db:
+            obs_a = db.get(Observation, id_a)
+            assert obs_a is not None
+            obs_a.is_valid = False
+            db.commit()
 
-    response = client.get(
-        "/api/geo-monitoring/answers",
-        params=[("answer_ids", id_a), ("answer_ids", id_b)],
-    )
-    body = response.json()
-    assert body["code"] == 0
-    items = body["data"]["items"]
-    assert [item["id"] for item in items] == [id_b]
+        response = client.get(
+            "/api/geo-monitoring/answers",
+            params=[("answer_ids", id_a), ("answer_ids", id_b)],
+        )
+        body = response.json()
+        assert body["code"] == 0
+        items = body["data"]["items"]
+        assert [item["id"] for item in items] == [id_b]
+    finally:
+        shutdown_id_generator()
 
 
 def test_batch_answer_detail_skips_answer_when_prompt_missing(
     client, session_factory
 ):
-    id_a, id_b = _seed_two_answers(session_factory)
-    with session_factory() as db:
-        answer_a = db.get(Answer, id_a)
-        assert answer_a is not None
-        # 换到一个不存在的 prompt，模拟问题被删除后的脏引用
-        answer_a.prompt_id = 9_999_999
-        db.commit()
+    id_a, id_b = _seed_two_observations(session_factory)
+    try:
+        with session_factory() as db:
+            obs_a = db.get(Observation, id_a)
+            assert obs_a is not None
+            # 换到一个不存在的 prompt，模拟问题被删除后的脏引用
+            obs_a.prompt_id = 555_555_555_555
+            db.commit()
 
-    response = client.get(
-        "/api/geo-monitoring/answers",
-        params=[("answer_ids", id_a), ("answer_ids", id_b)],
-    )
-    body = response.json()
-    assert body["code"] == 0
-    items = body["data"]["items"]
-    assert [item["id"] for item in items] == [id_b]
+        response = client.get(
+            "/api/geo-monitoring/answers",
+            params=[("answer_ids", id_a), ("answer_ids", id_b)],
+        )
+        body = response.json()
+        assert body["code"] == 0
+        items = body["data"]["items"]
+        assert [item["id"] for item in items] == [id_b]
+    finally:
+        shutdown_id_generator()
 
 
 def test_batch_answer_detail_all_prompt_unusable_returns_40400(
     client, session_factory
 ):
-    id_a, id_b = _seed_two_answers(session_factory)
-    with session_factory() as db:
-        answer_a = db.get(Answer, id_a)
-        answer_b = db.get(Answer, id_b)
-        assert answer_a is not None and answer_b is not None
-        prompt = db.get(Prompt, answer_a.prompt_id)
-        assert prompt is not None
-        prompt.is_deleted = True
-        db.commit()
+    id_a, id_b = _seed_two_observations(session_factory)
+    try:
+        with session_factory() as db:
+            obs_a = db.get(Observation, id_a)
+            obs_b = db.get(Observation, id_b)
+            assert obs_a is not None and obs_b is not None
+            prompt = db.get(Prompt, obs_a.prompt_id)
+            assert prompt is not None
+            prompt.is_deleted = True
+            db.commit()
 
-    response = client.get(
-        "/api/geo-monitoring/answers",
-        params=[("answer_ids", id_a), ("answer_ids", id_b)],
-    )
-    body = response.json()
-    assert body["code"] == 40400
-    assert "答案不存在" in body["message"]
+        response = client.get(
+            "/api/geo-monitoring/answers",
+            params=[("answer_ids", id_a), ("answer_ids", id_b)],
+        )
+        body = response.json()
+        assert body["code"] == 40400
+        assert "答案不存在" in body["message"]
+    finally:
+        shutdown_id_generator()
 
 
 def test_batch_answer_detail_includes_citations(client, session_factory):
-    id_a, id_b = _seed_two_answers(session_factory)
-    with session_factory() as db:
-        db.add(
-            AnswerCitation(
-                answer_id=id_a,
-                citation_no=1,
-                title="引用甲",
-                url="https://a.example.com",
-                domain="a.example.com",
+    id_a, id_b = _seed_two_observations(session_factory)
+    try:
+        with session_factory() as db:
+            db.add(
+                ObservationCitation(
+                    id=next_segment_id(),
+                    observation_id=id_a,
+                    citation_no=1,
+                    title="引用甲",
+                    url="https://a.example.com",
+                    domain="a.example.com",
+                    normalized_domain="a.example.com",
+                    source_type="official",
+                    is_citation=True,
+                )
             )
-        )
-        db.commit()
+            db.commit()
 
-    response = client.get(
-        "/api/geo-monitoring/answers",
-        params=[("answer_ids", id_a), ("answer_ids", id_b)],
-    )
-    items = response.json()["data"]["items"]
-    assert len(items[0]["citations"]) == 1
-    assert items[0]["citations"][0]["title"] == "引用甲"
-    assert items[1]["citations"] == []
+        response = client.get(
+            "/api/geo-monitoring/answers",
+            params=[("answer_ids", id_a), ("answer_ids", id_b)],
+        )
+        items = response.json()["data"]["items"]
+        assert len(items[0]["citations"]) == 1
+        assert items[0]["citations"][0]["title"] == "引用甲"
+        assert items[1]["citations"] == []
+    finally:
+        shutdown_id_generator()

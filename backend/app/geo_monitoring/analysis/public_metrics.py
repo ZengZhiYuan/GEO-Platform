@@ -36,18 +36,9 @@ SNAPSHOT_METRIC_CODE: Mapping[str, str] = _SNAPSHOT_BY_PUBLIC
 
 
 def to_snapshot_metric_code(metric_code: str | PublicMetricCode) -> str:
-    """公开短码 → MetricSnapshot.metric_code。非法或旧长码 raise ValueError。"""
+    """公开短码 → 快照 metric_code。非法或旧长码 raise ValueError。"""
     key = metric_code.value if isinstance(metric_code, PublicMetricCode) else str(metric_code)
     try:
         return _SNAPSHOT_BY_PUBLIC[key]
     except KeyError as exc:
         raise ValueError(f"unsupported public metric_code: {key}") from exc
-
-
-def is_competitor_metric_code(metric_code: str) -> bool:
-    """是否为 competitor-analysis 允许的公开短码。"""
-    try:
-        CompetitorMetricCode(metric_code)
-    except ValueError:
-        return False
-    return True

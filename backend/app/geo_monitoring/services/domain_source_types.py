@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
@@ -25,19 +26,19 @@ from app.geo_monitoring.agents.llm import (
 from app.geo_monitoring.agents.schemas import DomainSourceTypeLLMOutput
 from app.geo_monitoring.analysis.sources import normalize_domain
 from app.geo_monitoring.models import (
-    Answer,
-    AnswerCitation,
     Brand,
     DomainSourceType,
     MonitorRun,
     MonitorProject,
-    QueryTask,
 )
+from app.geo_monitoring.observation_models import Observation, ObservationCitation
 from app.geo_monitoring.services.analysis import AgentExecution
 from app.geo_monitoring.services.metadata import resolve_display_source_type
 
 SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE = "source_domain_classifier"
 CLASSIFIER_VERSION = "domain-source-type-v1.1.0"
+# ObservationCitation.classifier_version（整数冻结版本；字符串 CLASSIFIER_VERSION 供执行审计）
+CURRENT_CITATION_CLASSIFIER_VERSION = 1
 VALID_SOURCE_TYPES = frozenset(
     {
         "ota_travel",
@@ -209,21 +210,15 @@ def _trusted_existing_source_type(value: str | None) -> str | None:
 def _load_domain_samples(db: Session, run_id: int) -> dict[str, _DomainSample]:
     rows = db.execute(
         select(
-            AnswerCitation.domain,
-            AnswerCitation.url,
-            AnswerCitation.title,
-            AnswerCitation.site_name,
-            AnswerCitation.source_type,
-            Answer.platform_code,
+            ObservationCitation.domain,
+            ObservationCitation.url,
+            ObservationCitation.title,
+            ObservationCitation.site_name,
+            ObservationCitation.source_type,
+            Observation.platform_code,
         )
-        .join(Answer, Answer.id == AnswerCitation.answer_id)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .where(
-            QueryTask.run_id == run_id,
-            QueryTask.is_deleted.is_(False),
-            Answer.is_deleted.is_(False),
-            AnswerCitation.is_deleted.is_(False),
-        )
+        .join(Observation, Observation.id == ObservationCitation.observation_id)
+        .where(Observation.run_id == run_id)
     ).all()
     samples: dict[str, _DomainSample] = {}
     for domain, url, title, site_name, source_type, platform_code in rows:
@@ -532,6 +527,8 @@ async def _classify_unknown_domains_with_llm(
             output_schema=DomainSourceTypeLLMOutput,
             agent_code=SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE,
             request_id=f"run-{run_id}-source-domain-classifier-{batch_index}",
+            run_id=run_id,
+            platform_code=None,
             extra_body={"enable_thinking": False},
         )
         recon: _ReconcileResult | None = None
@@ -661,18 +658,17 @@ def _backfill_current_run(
     run_id: int,
     classifications: dict[str, str],
 ) -> None:
+    """将分类结果回写当前 Run 的 ObservationCitation.source_type（读取回退单一化）。"""
     if not classifications:
         return
     rows = db.execute(
-        select(AnswerCitation.id, AnswerCitation.domain, AnswerCitation.url)
-        .join(Answer, Answer.id == AnswerCitation.answer_id)
-        .join(QueryTask, QueryTask.id == Answer.task_id)
-        .where(
-            QueryTask.run_id == run_id,
-            QueryTask.is_deleted.is_(False),
-            Answer.is_deleted.is_(False),
-            AnswerCitation.is_deleted.is_(False),
+        select(
+            ObservationCitation.id,
+            ObservationCitation.domain,
+            ObservationCitation.url,
         )
+        .join(Observation, Observation.id == ObservationCitation.observation_id)
+        .where(Observation.run_id == run_id)
     ).all()
     ids_by_source_type: dict[str, list[int]] = defaultdict(list)
     for citation_id, domain, url in rows:
@@ -681,8 +677,8 @@ def _backfill_current_run(
             ids_by_source_type[classifications[resolved]].append(citation_id)
     for source_type, citation_ids in ids_by_source_type.items():
         db.execute(
-            update(AnswerCitation)
-            .where(AnswerCitation.id.in_(citation_ids))
+            update(ObservationCitation)
+            .where(ObservationCitation.id.in_(citation_ids))
             .values(source_type=source_type)
         )
 
@@ -713,7 +709,7 @@ def _build_classifier_error_message(summary: DomainSourceTypeSummary) -> str | N
         parts.append(f"conflict={conflict_total}")
     if summary.repaired_or_reconciled_count:
         parts.append(f"repaired={summary.repaired_or_reconciled_count}")
-    return f"source_domain_classifier " + ", ".join(parts)
+    return "source_domain_classifier " + ", ".join(parts)
 
 
 def _upsert_classifier_execution(
@@ -873,3 +869,85 @@ def classify_run_source_types(
     )
     db.commit()
     return summary
+
+
+def build_classified_observation_citations(
+    citations: Sequence[Any],
+    *,
+    official_domains: set[str] | None = None,
+    source_type_by_domain: Mapping[str, str] | None = None,
+) -> list[Any]:
+    """将已采集的引用骨架转为冻结分类输入（无 LLM；事务外可调用）。
+
+    返回 ``fact_normalization.ClassifiedCitation`` 列表；此处用延迟导入避免循环依赖。
+    """
+    from app.geo_monitoring.services.collection import (
+        extract_domain,
+        normalize_citation_url,
+    )
+    from app.geo_monitoring.services.fact_normalization import ClassifiedCitation
+
+    official = official_domains or set()
+    overrides = source_type_by_domain or {}
+    classified: list[ClassifiedCitation] = []
+    for citation in citations:
+        url = getattr(citation, "url", None) or (
+            citation.get("url") if isinstance(citation, Mapping) else None
+        )
+        domain = getattr(citation, "domain", None) or (
+            citation.get("domain") if isinstance(citation, Mapping) else None
+        )
+        title = getattr(citation, "title", None) or (
+            citation.get("title") if isinstance(citation, Mapping) else None
+        )
+        citation_no = getattr(citation, "citation_no", None) or (
+            citation.get("citation_no") if isinstance(citation, Mapping) else None
+        )
+        site_name = getattr(citation, "site_name", None) or (
+            citation.get("site_name") if isinstance(citation, Mapping) else None
+        )
+        icon_url = getattr(citation, "icon_url", None) or (
+            citation.get("icon_url") if isinstance(citation, Mapping) else None
+        )
+        quoted_text = getattr(citation, "quoted_text", None) or (
+            citation.get("quoted_text") if isinstance(citation, Mapping) else None
+        )
+        is_citation = getattr(citation, "is_citation", True)
+        if isinstance(citation, Mapping):
+            is_citation = citation.get("is_citation", True)
+        existing_type = getattr(citation, "source_type", None) or (
+            citation.get("source_type") if isinstance(citation, Mapping) else None
+        )
+
+        normalized_url = normalize_citation_url(url if isinstance(url, str) else None)
+        normalized_domain = domain_from_citation(
+            domain if isinstance(domain, str) else None,
+            normalized_url,
+        ) or extract_domain(normalized_url)
+
+        source_type = None
+        if normalized_domain and normalized_domain in overrides:
+            source_type = overrides[normalized_domain]
+        elif existing_type and str(existing_type).strip().lower() in VALID_SOURCE_TYPES:
+            source_type = str(existing_type).strip().lower()
+        elif normalized_domain:
+            source_type = classify_domain_by_rule(normalized_domain, official) or "other"
+        else:
+            source_type = "other"
+
+        classified.append(
+            ClassifiedCitation(
+                citation_no=int(citation_no or len(classified) + 1),
+                title=title if isinstance(title, str) else None,
+                url=url if isinstance(url, str) else None,
+                domain=domain if isinstance(domain, str) else None,
+                normalized_url=normalized_url,
+                normalized_domain=normalized_domain,
+                source_type=source_type,
+                quoted_text=quoted_text if isinstance(quoted_text, str) else None,
+                site_name=site_name if isinstance(site_name, str) else None,
+                icon_url=icon_url if isinstance(icon_url, str) else None,
+                is_citation=bool(is_citation),
+            )
+        )
+    return classified

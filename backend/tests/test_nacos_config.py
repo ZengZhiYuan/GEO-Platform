@@ -355,3 +355,282 @@ def test_ready_nacos_failure_response_is_redacted(client, monkeypatch):
     assert "supersecret" not in resp.text
     assert "token=xyz" not in resp.text
     assert "internal-host" not in resp.text
+
+
+# ——— SettingsProxy ———
+
+
+def test_settings_proxy_delegates_attributes():
+    """SettingsProxy.__getattr__ 透明委托给当前快照。"""
+    import app.core.config as config
+
+    snapshot = config.get_settings()
+    proxy = config.SettingsProxy(snapshot)
+    # 字段访问
+    assert proxy.APP_ENV == snapshot.APP_ENV
+    # property 访问
+    assert proxy.APP_DEBUG == snapshot.APP_DEBUG
+    # 方法访问
+    assert proxy.parsed_api_keys("a,b") == snapshot.parsed_api_keys("a,b")
+
+
+def test_settings_proxy_current_returns_snapshot():
+    """current property 返回当前快照引用。"""
+    import app.core.config as config
+
+    snapshot = config.get_settings()
+    proxy = config.SettingsProxy(snapshot)
+    assert proxy.current is snapshot
+
+
+def test_settings_proxy_reload_swaps_snapshot():
+    """reload() 替换快照后 __getattr__ 读取新值。"""
+    import app.core.config as config
+
+    old = config.get_settings()
+    proxy = config.SettingsProxy(old)
+
+    # 修改 env → 重建 Settings → reload
+    original = os.environ.get("REPORT_RETENTION_DAYS")
+    try:
+        os.environ["REPORT_RETENTION_DAYS"] = "999"
+        new = config.Settings()
+        proxy.reload(new)
+        assert proxy.current is new
+        assert proxy.REPORT_RETENTION_DAYS == 999
+    finally:
+        if original is None:
+            os.environ.pop("REPORT_RETENTION_DAYS", None)
+        else:
+            os.environ["REPORT_RETENTION_DAYS"] = original
+
+
+# ——— handle_nacos_config_change ———
+
+
+def test_reload_updates_proxy_and_env(monkeypatch, tmp_path):
+    """handle_nacos_config_change 更新 env 与 proxy 快照。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+    original = os.environ.get("REPORT_RETENTION_DAYS")
+    try:
+        assert config.handle_nacos_config_change(
+            {"REPORT_RETENTION_DAYS": "42"}
+        ) is True
+        assert os.environ.get("REPORT_RETENTION_DAYS") == "42"
+        assert config.settings.REPORT_RETENTION_DAYS == 42
+    finally:
+        if original is None:
+            os.environ.pop("REPORT_RETENTION_DAYS", None)
+        else:
+            os.environ["REPORT_RETENTION_DAYS"] = original
+        config.get_settings.cache_clear()
+
+
+def test_reload_clears_get_settings_cache(monkeypatch, tmp_path):
+    """handle_nacos_config_change 成功后 get_settings() 返回新值。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+    original = os.environ.get("REPORT_RETENTION_DAYS")
+    try:
+        config.get_settings.cache_clear()
+        config.handle_nacos_config_change({"REPORT_RETENTION_DAYS": "77"})
+        # cache_clear 后 get_settings() 重建，使用当前 env（含 Nacos 值）
+        assert config.get_settings().REPORT_RETENTION_DAYS == 77
+    finally:
+        if original is None:
+            os.environ.pop("REPORT_RETENTION_DAYS", None)
+        else:
+            os.environ["REPORT_RETENTION_DAYS"] = original
+        config.get_settings.cache_clear()
+
+
+def test_reload_does_not_override_bootstrap_keys(monkeypatch, tmp_path):
+    """handle_nacos_config_change 不覆盖 NACOS_* bootstrap 键。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NACOS_SERVER_ADDRESSES", "real:8848")
+    try:
+        config.handle_nacos_config_change(
+            {"NACOS_SERVER_ADDRESSES": "evil:8848", "REPORT_RETENTION_DAYS": "33"}
+        )
+        # bootstrap 键不被注入
+        assert os.environ.get("NACOS_SERVER_ADDRESSES") == "real:8848"
+        # 非 bootstrap 键正常注入
+        assert os.environ.get("REPORT_RETENTION_DAYS") == "33"
+    finally:
+        os.environ.pop("REPORT_RETENTION_DAYS", None)
+        config.get_settings.cache_clear()
+
+
+def test_reload_removes_deleted_keys(monkeypatch, tmp_path):
+    """上次下发、本次消失的键被从 env 删除（回退到进程 env > .env > 默认值）。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+    original = os.environ.get("REPORT_RETENTION_DAYS")
+    try:
+        # 第一次下发
+        config.handle_nacos_config_change({"REPORT_RETENTION_DAYS": "88"})
+        assert os.environ.get("REPORT_RETENTION_DAYS") == "88"
+
+        # 第二次下发：该键消失 → 应删除
+        config.handle_nacos_config_change({"OTHER_KEY": "x"})
+        assert "REPORT_RETENTION_DAYS" not in os.environ
+        assert os.environ.get("OTHER_KEY") == "x"
+    finally:
+        if original is not None:
+            os.environ["REPORT_RETENTION_DAYS"] = original
+        os.environ.pop("OTHER_KEY", None)
+        config.get_settings.cache_clear()
+
+
+def test_reload_deletion_respects_manual_override(monkeypatch, tmp_path):
+    """env 值被人工修改后，Nacos 下发删除不再回退该键。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+    original = os.environ.get("REPORT_RETENTION_DAYS")
+    try:
+        # Nacos 下发
+        config.handle_nacos_config_change({"REPORT_RETENTION_DAYS": "88"})
+        assert os.environ.get("REPORT_RETENTION_DAYS") == "88"
+
+        # 人工覆盖
+        os.environ["REPORT_RETENTION_DAYS"] = "manual"
+
+        # Nacos 下发删除 → 人工覆盖应保留
+        config.handle_nacos_config_change({"OTHER_KEY": "x"})
+        assert os.environ.get("REPORT_RETENTION_DAYS") == "manual"
+
+        # Nacos 再次下发同一键 → 覆盖人工值
+        config.handle_nacos_config_change(
+            {"REPORT_RETENTION_DAYS": "99", "OTHER_KEY": "x"}
+        )
+        assert os.environ.get("REPORT_RETENTION_DAYS") == "99"
+    finally:
+        if original is not None:
+            os.environ["REPORT_RETENTION_DAYS"] = original
+        else:
+            os.environ.pop("REPORT_RETENTION_DAYS", None)
+        os.environ.pop("OTHER_KEY", None)
+        config.get_settings.cache_clear()
+
+
+def test_reload_invalid_settings_rolls_back(monkeypatch, tmp_path):
+    """Settings() 校验失败时 env 回滚，proxy 不变，返回 False。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+    original_db = os.environ.get("DATABASE_URL")
+
+    # 确保初始设置合法
+    if original_db is None:
+        monkeypatch.setenv("DATABASE_URL", "sqlite:///test.db")
+
+    old_snapshot = config.settings.current
+    try:
+        result = config.handle_nacos_config_change(
+            {"DATABASE_URL": "not-a-valid-url"}  # 不含 scheme
+        )
+        assert result is False
+        # env 未变更（DATABASE_URL 未被覆盖）
+        assert os.environ.get("DATABASE_URL") != "not-a-valid-url"
+        # proxy 快照不变
+        assert config.settings.current is old_snapshot
+    finally:
+        config.get_settings.cache_clear()
+
+
+def test_reload_empty_values_rejected(monkeypatch, tmp_path):
+    """空字典被拒绝，返回 False。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+    old_snapshot = config.settings.current
+    assert config.handle_nacos_config_change({}) is False
+    assert config.settings.current is old_snapshot
+
+
+def test_reload_invokes_hooks(monkeypatch, tmp_path):
+    """reload 成功后调用所有注册的 hook，hook 抛异常不中断流程。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+    original = os.environ.get("REPORT_RETENTION_DAYS")
+    called: list = []
+    called_boom: list = []
+
+    def good_hook(old, new):
+        called.append((old, new))
+
+    def boom_hook(old, new):
+        called_boom.append(1)
+        raise RuntimeError("boom")
+
+    config.register_settings_reload_hook(good_hook)
+    config.register_settings_reload_hook(boom_hook)
+
+    try:
+        config.handle_nacos_config_change({"REPORT_RETENTION_DAYS": "55"})
+        assert len(called) == 1
+        assert called[0][0] is not called[0][1]  # old != new
+        assert called[0][1].REPORT_RETENTION_DAYS == 55
+        assert len(called_boom) == 1  # boom hook 也被调用了
+    finally:
+        if original is None:
+            os.environ.pop("REPORT_RETENTION_DAYS", None)
+        else:
+            os.environ["REPORT_RETENTION_DAYS"] = original
+        config._settings_reload_hooks[:] = [
+            h for h in config._settings_reload_hooks
+            if h not in (good_hook, boom_hook)
+        ]
+        config.get_settings.cache_clear()
+
+
+def test_reload_sequential_changes(monkeypatch, tmp_path):
+    """连续两次 reload：后一次胜出；删除后添加。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+    results = set()
+    try:
+        # 首次
+        results.add(config.handle_nacos_config_change({"K1": "v1", "K2": "v2"}))
+        assert os.environ.get("K1") == "v1"
+        assert os.environ.get("K2") == "v2"
+
+        # 二次：修改 K1、删除 K2、新增 K3
+        results.add(config.handle_nacos_config_change({"K1": "v1-new", "K3": "v3"}))
+        assert os.environ.get("K1") == "v1-new"
+        assert "K2" not in os.environ
+        assert os.environ.get("K3") == "v3"
+
+        # 所有调用均成功
+        assert results == {True}
+    finally:
+        for k in ("K1", "K2", "K3"):
+            os.environ.pop(k, None)
+        config.get_settings.cache_clear()
+
+
+def test_register_settings_reload_hook_appends():
+    """register_settings_reload_hook 追加回调到列表末尾。"""
+    import app.core.config as config
+
+    hooks_before = len(config._settings_reload_hooks)
+
+    def dummy(old, new):
+        pass
+
+    config.register_settings_reload_hook(dummy)
+    try:
+        assert len(config._settings_reload_hooks) == hooks_before + 1
+        assert config._settings_reload_hooks[-1] is dummy
+    finally:
+        config._settings_reload_hooks.remove(dummy)
+

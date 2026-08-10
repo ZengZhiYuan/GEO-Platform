@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 JOB_ID_PREFIX = "monitor_schedule:"
 PERIODIC_REPORT_JOB_PREFIX = "periodic_report:"
+FACT_INTEGRITY_AUDIT_JOB_ID = "fact_integrity_audit"
+FACT_INTEGRITY_AUDIT_INTERVAL_SECONDS = 15 * 60
 
 
 # 根据调度 ID 生成 APScheduler 任务唯一标识。
@@ -152,3 +154,46 @@ def register_periodic_report_jobs(scheduler: BaseScheduler) -> None:
             coalesce=True,
             misfire_grace_time=3600,
         )
+
+
+def fact_integrity_audit_callback(
+    *,
+    session_factory: sessionmaker,
+) -> None:
+    """每 15 分钟复查最近 24 小时已通过完整性门禁的 Run。"""
+    from app.geo_monitoring.services.fact_integrity import (
+        audit_recent_eligible_run_integrity,
+    )
+
+    with session_factory() as db:
+        result = audit_recent_eligible_run_integrity(db, within_hours=24)
+        if result.failed_run_count:
+            logger.warning(
+                "fact integrity audit marked failed_run_count=%s run_ids=%s",
+                result.failed_run_count,
+                result.failed_run_ids,
+            )
+
+
+def register_fact_integrity_audit_job(
+    scheduler: BaseScheduler,
+    session_factory: sessionmaker | None = None,
+) -> None:
+    """注册事实完整性周期巡检（15 分钟）。"""
+    from app.core.database import SessionLocal
+
+    factory = session_factory or SessionLocal
+
+    def _fire() -> None:
+        fact_integrity_audit_callback(session_factory=factory)
+
+    scheduler.add_job(
+        _fire,
+        trigger="interval",
+        seconds=FACT_INTEGRITY_AUDIT_INTERVAL_SECONDS,
+        id=FACT_INTEGRITY_AUDIT_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )

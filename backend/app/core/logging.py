@@ -5,11 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import re
-import time
-from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Any, Iterator
+from typing import Any
 from uuid import uuid4
 
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
@@ -47,48 +45,6 @@ def redact_sensitive_text(value: str) -> str:
     for pattern in _SECRET_PATTERNS:
         sanitized = pattern.sub("[REDACTED]", sanitized)
     return sanitized
-
-
-# 将 request_id / run_id 等上下文绑定到当前协程
-def bind_log_context(
-    *,
-    request_id: str | None = None,
-    run_id: int | None = None,
-    task_id: int | None = None,
-    platform_code: str | None = None,
-) -> dict[str, Any]:
-    tokens: dict[str, Any] = {}
-    if request_id is not None:
-        tokens["request_id"] = request_id_var.set(request_id)
-    if run_id is not None:
-        tokens["run_id"] = run_id_var.set(run_id)
-    if task_id is not None:
-        tokens["task_id"] = task_id_var.set(task_id)
-    if platform_code is not None:
-        tokens["platform_code"] = platform_code_var.set(platform_code)
-    return tokens
-
-
-# 恢复日志上下文到绑定前的状态
-def reset_log_context(tokens: dict[str, Any]) -> None:
-    if "request_id" in tokens:
-        request_id_var.reset(tokens["request_id"])
-    if "run_id" in tokens:
-        run_id_var.reset(tokens["run_id"])
-    if "task_id" in tokens:
-        task_id_var.reset(tokens["task_id"])
-    if "platform_code" in tokens:
-        platform_code_var.reset(tokens["platform_code"])
-
-
-# 上下文管理器：临时设置日志上下文并在退出时自动恢复
-@contextmanager
-def log_context(**kwargs: Any) -> Iterator[None]:
-    tokens = bind_log_context(**kwargs)
-    try:
-        yield
-    finally:
-        reset_log_context(tokens)
 
 
 _STANDARD_LOGRECORD_ATTRS = frozenset(
@@ -212,18 +168,3 @@ def log_scheduler_startup(*, job_count: int, poll_seconds: int, timezone_name: s
             "timezone": timezone_name,
         },
     )
-
-
-# 上下文管理器：自动记录代码块执行耗时
-@contextmanager
-def timed_log(
-    logger: logging.Logger,
-    message: str,
-    **extra: Any,
-) -> Iterator[None]:
-    started = time.perf_counter()
-    try:
-        yield
-    finally:
-        duration_ms = int((time.perf_counter() - started) * 1000)
-        logger.info(message, extra={"duration_ms": duration_ms, **extra})

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import re
-from dataclasses import asdict, is_dataclass
-from datetime import datetime, timezone
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, is_dataclass
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -16,7 +19,6 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
-    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -24,37 +26,43 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import Mapped, Session, mapped_column, selectinload
+from sqlalchemy.orm import Mapped, Session, mapped_column
 
-from app.core.config import Settings, settings as default_settings
+from app.core.config import Settings
+from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
 from app.geo_monitoring.adapters.errors import REDACTED, sanitize_message
 from app.geo_monitoring.agents.llm import (
     AgentLLMClient,
     AgentLLMConfig,
+    LLMCallFailureRecord,
     UnconfiguredAgentLLMClient,
     create_agent_llm_client,
 )
 from app.geo_monitoring.agents.schemas import SCHEMA_VERSION
 from app.geo_monitoring.models import (
-    Answer,
     Brand,
     BrandAlias,
     MonitorProject,
     MonitorRun,
-    QueryTask,
+)
+from app.geo_monitoring.observation_models import (
+    Observation,
+    ObservationBrand,
+    ObservationCitation,
+    RunBrandScope,
 )
 from app.geo_monitoring.services.competitor_scope import resolve_competitor_brand_ids
 from app.geo_monitoring.services.runs import RUN_TERMINAL_STATUSES
 
-if False:  # type checking only
-    from app.geo_monitoring.agents.graph import AnalysisState
-from app.models.base import BaseModel, _now_store_default
+from app.models.base import BaseModel
 
 JSON_VALUE = JSONB().with_variant(
     __import__("sqlalchemy", fromlist=["JSON"]).JSON(), "sqlite"
 )
+
+logger = logging.getLogger(__name__)
 
 _ANALYSIS_ERROR_SECRET_PATTERNS = (
     re.compile(r"sk-[A-Za-z0-9_-]+"),
@@ -128,212 +136,83 @@ class AgentExecution(BaseModel):
     )
 
 
-class PlatformAnalysis(BaseModel):
-    __tablename__ = "geo_platform_analysis"
+class LLMCallLog(BaseModel):
+    __tablename__ = "geo_llm_call_log"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending', 'running', 'completed', 'partial_success', 'failed')",
-            name="ck_geo_platform_analysis_status",
+            "error_category IN "
+            "('timeout', 'rate_limited', 'network', 'provider', 'parse', 'validation')",
+            name="ck_geo_llm_call_log_category",
         ),
-        UniqueConstraint("run_id", "platform_code", name="uq_geo_platform_analysis"),
+        UniqueConstraint("run_id", "request_id", name="uq_geo_llm_call_log_run_request"),
+        Index("ix_geo_llm_call_log_run", "run_id"),
     )
 
-    run_id: Mapped[int] = mapped_column(
-        BigInteger,
-        ForeignKey("geo_monitor_run.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    platform_code: Mapped[str] = mapped_column(
-        String(32),
-        ForeignKey("geo_ai_platform.platform_code"),
-        nullable=False,
-    )
-    valid_answer_count: Mapped[int] = mapped_column(
-        Integer, default=0, server_default="0", nullable=False
-    )
-    data_completeness_rate: Mapped[Decimal] = mapped_column(
-        Numeric(8, 4), default=Decimal("0"), server_default="0", nullable=False
-    )
-    brand_mention_count: Mapped[int] = mapped_column(
-        Integer, default=0, server_default="0", nullable=False
-    )
-    brand_mention_rate: Mapped[Decimal] = mapped_column(
-        Numeric(8, 4), default=Decimal("0"), server_default="0", nullable=False
-    )
-    brand_first_count: Mapped[int] = mapped_column(
-        Integer, default=0, server_default="0", nullable=False
-    )
-    brand_first_rate: Mapped[Decimal] = mapped_column(
-        Numeric(8, 4), default=Decimal("0"), server_default="0", nullable=False
-    )
-    brand_first_among_mentions_rate: Mapped[Decimal] = mapped_column(
-        Numeric(8, 4), default=Decimal("0"), server_default="0", nullable=False
-    )
-    top_competitors: Mapped[list] = mapped_column(
-        JSON_VALUE, default=list, server_default=text("'[]'"), nullable=False
-    )
-    top_sources: Mapped[list] = mapped_column(
-        JSON_VALUE, default=list, server_default=text("'[]'"), nullable=False
-    )
-    prompt_competitiveness_summary: Mapped[list] = mapped_column(
-        JSON_VALUE, default=list, server_default=text("'[]'"), nullable=False
-    )
-    improvement_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
-    summary_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
-    status: Mapped[str] = mapped_column(
-        String(20), default="pending", server_default="pending", nullable=False
-    )
-
-
-class MetricSnapshot(BaseModel):
-    __tablename__ = "geo_metric_snapshot"
-    __table_args__ = (
-        Index(
-            "uq_geo_metric_snapshot_dimension",
-            "project_id",
-            "run_id",
-            "metric_code",
-            text("coalesce(platform_code, '')"),
-            text("coalesce(prompt_id, -1)"),
-            text("coalesce(brand_id, -1)"),
-            unique=True,
-        ),
-        Index(
-            "ix_geo_metric_snapshot_trend",
-            "project_id",
-            "metric_code",
-            "platform_code",
-            "snapshot_at",
-        ),
-        Index(
-            "ix_geo_metric_snapshot_brand_trend",
-            "project_id",
-            "brand_id",
-            "metric_code",
-            "platform_code",
-            "snapshot_at",
-        ),
-    )
-
-    project_id: Mapped[int] = mapped_column(
-        BigInteger,
-        ForeignKey("geo_monitor_project.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    run_id: Mapped[int] = mapped_column(
-        BigInteger,
-        ForeignKey("geo_monitor_run.id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    # 按 spec：run_id 不加外键，仅普通索引列
+    run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    agent_code: Mapped[str] = mapped_column(String(64), nullable=False)
     platform_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    brand_id: Mapped[int | None] = mapped_column(
-        BigInteger,
-        ForeignKey("geo_brand.id", ondelete="SET NULL"),
-        nullable=True,
+    template_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    prompt_version: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    error_category: Mapped[str] = mapped_column(String(20), nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rendered_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    repair_attempted: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
     )
-    prompt_id: Mapped[int | None] = mapped_column(
-        BigInteger, ForeignKey("geo_prompt.id", ondelete="SET NULL"), nullable=True
+    attempts: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
     )
-    metric_code: Mapped[str] = mapped_column(String(100), nullable=False)
-    numerator: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
-    denominator: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
-    metric_value: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
-    metric_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
-    snapshot_at: Mapped[datetime] = mapped_column(
-        DateTime(),
-        default=_now_store_default,
-        nullable=False,
-    )
-    prompt_set_version: Mapped[str] = mapped_column(String(50), nullable=False)
-    is_comparable: Mapped[bool] = mapped_column(
-        Boolean, default=True, server_default=text("true"), nullable=False
-    )
-    completeness_rate: Mapped[Decimal] = mapped_column(
-        Numeric(8, 4), default=Decimal("0"), server_default="0", nullable=False
-    )
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
 
 
-class PromptCompetitiveness(BaseModel):
-    __tablename__ = "geo_prompt_competitiveness"
-    __table_args__ = (
-        UniqueConstraint(
-            "run_id",
-            "prompt_id",
-            "platform_code",
-            name="uq_geo_prompt_competitiveness",
-        ),
-        Index(
-            "ix_geo_prompt_competitiveness_run_prompt",
-            "run_id",
-            "prompt_id",
-        ),
-    )
+class DbLLMFailureSink:
+    """把 LLM 失败调用记录写入 geo_llm_call_log（独立短会话、失败不抛）。"""
 
-    run_id: Mapped[int] = mapped_column(
-        BigInteger,
-        ForeignKey("geo_monitor_run.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    prompt_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("geo_prompt.id"), nullable=False
-    )
-    platform_code: Mapped[str] = mapped_column(
-        String(32),
-        ForeignKey("geo_ai_platform.platform_code"),
-        nullable=False,
-    )
-    target_mentioned: Mapped[bool] = mapped_column(
-        Boolean, default=False, server_default=text("false"), nullable=False
-    )
-    target_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    target_first: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    competitors_json: Mapped[list] = mapped_column(
-        JSON_VALUE, default=list, server_default=text("'[]'"), nullable=False
-    )
-    position_label: Mapped[str | None] = mapped_column(String(30), nullable=True)
-    competitiveness_score: Mapped[Decimal | None] = mapped_column(
-        Numeric(8, 4), nullable=True
-    )
-    evidence_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
+    def __init__(
+        self, session_factory: Callable[[], Session] | None = None
+    ) -> None:
+        self._session_factory = session_factory or SessionLocal
 
-
-class SourceStat(BaseModel):
-    __tablename__ = "geo_source_stat"
-    __table_args__ = (
-        Index(
-            "uq_geo_source_stat_run_platform_domain",
-            "run_id",
-            "domain",
-            text("coalesce(platform_code, '')"),
-            unique=True,
-        ),
-        Index(
-            "ix_geo_source_stat_run_platform_rank",
-            "run_id",
-            "platform_code",
-            "rank_no",
-        ),
-    )
-
-    run_id: Mapped[int] = mapped_column(
-        BigInteger,
-        ForeignKey("geo_monitor_run.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    platform_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    domain: Mapped[str] = mapped_column(String(255), nullable=False)
-    source_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    source_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
-    citation_count: Mapped[int] = mapped_column(
-        Integer, default=0, server_default="0", nullable=False
-    )
-    brand_related_count: Mapped[int] = mapped_column(
-        Integer, default=0, server_default="0", nullable=False
-    )
-    share_rate: Mapped[Decimal] = mapped_column(
-        Numeric(8, 4), default=Decimal("0"), server_default="0", nullable=False
-    )
-    rank_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    def __call__(self, record: LLMCallFailureRecord) -> None:
+        # 无 run 上下文的失败不落库：sink 只记录分析链路失败
+        if record.run_id is None:
+            return
+        # 注意：这里在 async 分析流程中做同步 DB 写入，会阻塞事件循环；
+        # 失败日志频率低、量小，为换取实现简单与写盘确定性而接受该代价。
+        try:
+            db = self._session_factory()
+            try:
+                # upsert 按 (run_id, request_id) 唯一约束幂等；查询过滤 is_deleted，
+                # 但唯一约束不区分逻辑删除，软删行存在时新增会因 IntegrityError
+                # 走下方兜底（日志告警 + 丢弃该记录），不会污染既有行。
+                existing = db.execute(
+                    select(LLMCallLog).where(
+                        LLMCallLog.run_id == record.run_id,
+                        LLMCallLog.request_id == record.request_id,
+                        LLMCallLog.is_deleted.is_(False),
+                    )
+                ).scalar_one_or_none()
+                if existing is None:
+                    db.add(LLMCallLog(**asdict(record)))
+                else:
+                    for key, value in asdict(record).items():
+                        setattr(existing, key, value)
+                db.commit()
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "llm failure log write failed run_id=%s request_id=%s",
+                record.run_id,
+                record.request_id,
+                exc_info=True,
+            )
 
 
 # 递归将 Decimal、datetime 等转为 JSON 可序列化值
@@ -384,6 +263,7 @@ def build_agent_llm_config(settings: Settings | None = None) -> AgentLLMConfig:
         provider=cfg.AGENT_LLM_PROVIDER,
         timeout_seconds=float(cfg.AGENT_LLM_TIMEOUT_SECONDS),
         max_attempts=cfg.AGENT_LLM_MAX_ATTEMPTS,
+        max_failure_log_chars=cfg.LLM_FAILURE_LOG_MAX_CHARS,
     )
 
 
@@ -406,7 +286,10 @@ def resolve_agent_llm_client(
         missing.append("AGENT_LLM_MODEL")
     if missing:
         return UnconfiguredAgentLLMClient(missing_fields=tuple(missing))
-    return create_agent_llm_client(build_agent_llm_config(settings))
+    sink: Callable[[LLMCallFailureRecord], None] | None = None
+    if cfg.LLM_FAILURE_LOG_ENABLED:
+        sink = DbLLMFailureSink()
+    return create_agent_llm_client(build_agent_llm_config(settings), failure_sink=sink)
 
 
 def summarize_analysis_llm_failures(
@@ -474,6 +357,79 @@ def record_run_analysis_error(
 
 
 # 根据运行 ID 加载分析所需的运行、品牌与成功答案上下文
+@dataclass(frozen=True)
+class _ObservationBrandView:
+    """Observation 配置品牌事实视图（配置品牌 + provider 有效排名合并语义）。"""
+
+    brand_id: int
+    is_mentioned: bool
+    mention_count: int
+    first_position: int | None
+    sentiment: str | None
+    effective_rank: int | None
+
+
+def _attach_observation_facts(
+    db: Session,
+    observations: list[Any],
+) -> None:
+    """批量挂载 Observation 的引用事实与配置品牌事实视图。
+
+    - ``observation.citations``：ObservationCitation 行；
+    - ``observation.brand_results``：``_ObservationBrandView`` 列表，molizhishu 下
+      ``effective_rank`` 取 ObservationBrand.rank_no（provider 有效名次），
+      其它来源为 None，由本地 first_position 相对排名口径计算。
+    """
+    if not observations:
+        return
+    observation_ids = [obs.id for obs in observations]
+
+    citations_by_obs: dict[int, list[ObservationCitation]] = defaultdict(list)
+    for citation in db.execute(
+        select(ObservationCitation)
+        .where(ObservationCitation.observation_id.in_(observation_ids))
+        .order_by(
+            ObservationCitation.observation_id,
+            ObservationCitation.citation_no,
+        )
+    ).scalars():
+        citations_by_obs[citation.observation_id].append(citation)
+
+    brand_views_by_obs: dict[int, list[_ObservationBrandView]] = defaultdict(list)
+    rows = db.execute(
+        select(ObservationBrand, RunBrandScope)
+        .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
+        .where(
+            ObservationBrand.observation_id.in_(observation_ids),
+            RunBrandScope.is_configured.is_(True),
+            RunBrandScope.configured_brand_id_snapshot.is_not(None),
+        )
+        .order_by(
+            ObservationBrand.observation_id,
+            RunBrandScope.configured_brand_id_snapshot,
+        )
+    ).all()
+    for brand, scope in rows:
+        brand_views_by_obs[brand.observation_id].append(
+            _ObservationBrandView(
+                brand_id=int(scope.configured_brand_id_snapshot),
+                is_mentioned=brand.is_mentioned,
+                mention_count=brand.mention_count,
+                first_position=brand.first_position,
+                sentiment=brand.sentiment_label,
+                effective_rank=(
+                    brand.rank_no
+                    if (brand.rank_source or "") == "molizhishu"
+                    else None
+                ),
+            )
+        )
+
+    for observation in observations:
+        observation.citations = citations_by_obs.get(observation.id, [])
+        observation.brand_results = brand_views_by_obs.get(observation.id, [])
+
+
 def load_run_context(db: Session, run_id: int) -> dict[str, Any]:
     # 查询运行记录
     run = db.execute(
@@ -525,29 +481,21 @@ def load_run_context(db: Session, run_id: int) -> dict[str, Any]:
     ]
     brand_names = {brand.id: brand.brand_name for brand in brands}
 
-    # 加载本次运行下成功任务的答案及关联数据
-    # Task 5：必须 selectinload(Answer.task) 以读取 request_json.contains_brand 快照
+    # 加载本次运行下成功采集的 Observation 事实及关联引用/配置品牌事实
+    # （品牌/引用事实由 load_run_data 前置的 normalize_run_observation_facts 写入）
     answers = list(
         db.execute(
-            select(Answer)
-            .join(QueryTask, QueryTask.id == Answer.task_id)
-            .options(
-                selectinload(Answer.citations),
-                selectinload(Answer.brand_results),
-                selectinload(Answer.provider_brand_rankings),
-                selectinload(Answer.task),
-            )
+            select(Observation)
             .where(
-                QueryTask.run_id == run_id,
-                QueryTask.status == "success",
-                QueryTask.is_deleted.is_(False),
-                Answer.is_deleted.is_(False),
+                Observation.run_id == run_id,
+                Observation.status == "success",
             )
-            .order_by(Answer.id)
+            .order_by(Observation.id)
         )
         .scalars()
         .all()
     )
+    _attach_observation_facts(db, answers)
 
     resolved_competitor_ids = resolve_competitor_brand_ids(
         brands=brands,
@@ -631,6 +579,16 @@ def _write_analysis_runtime(run: MonitorRun, runtime: dict[str, Any]) -> None:
     result_json = dict(run.result_json or {})
     result_json["analysis_runtime"] = runtime
     run.result_json = result_json
+
+
+def read_analysis_runtime(run: MonitorRun) -> dict[str, Any]:
+    """读取 result_json 中的分析运行时信息（缺失则返回空 dict）。"""
+    return _analysis_runtime(run)
+
+
+def write_analysis_runtime(run: MonitorRun, runtime: dict[str, Any]) -> None:
+    """将分析运行时信息写回 result_json.analysis_runtime。"""
+    _write_analysis_runtime(run, runtime)
 
 
 def begin_run_analysis(db: Session, run_id: int) -> MonitorRun:

@@ -12,7 +12,6 @@ from app.geo_monitoring.models import (
     Prompt,
     PromptSet,
     ProviderBatch,
-    QueryTask,
 )
 from app.geo_monitoring.services import projects as project_service
 
@@ -302,9 +301,13 @@ def test_delete_project_rolls_back_when_commit_fails(db, monkeypatch):
     assert schedule_row.enabled is True
 
 
-def test_delete_project_cancels_active_query_tasks_before_soft_delete(
+def test_delete_project_cancels_run_and_leaves_observations_untouched(
     client, session_factory
 ):
+    """删除项目：cancel 只置 Run/ProviderBatch 终态，Observation 事实行不改写。"""
+    from app.core.id_generator_runtime import next_segment_ids
+    from app.geo_monitoring.observation_models import Observation
+
     target = _create_project(client, "取消中任务项目")
 
     with session_factory() as db:
@@ -334,30 +337,20 @@ def test_delete_project_cancels_active_query_tasks_before_soft_delete(
         )
         db.add(run)
         db.flush()
-        pending = QueryTask(
-            run_id=run.id,
-            prompt_id=prompts[0].id,
-            platform_code="doubao",
-            idempotency_key=f"cancel-pending-{run.id}",
-            status="pending",
-            request_json={"contains_brand": False},  # Task 5：严格快照
-        )
-        running = QueryTask(
-            run_id=run.id,
-            prompt_id=prompts[1].id,
-            platform_code="doubao",
-            idempotency_key=f"cancel-running-{run.id}",
-            status="running",
-            request_json={"contains_brand": False},  # Task 5：严格快照
-        )
-        success = QueryTask(
-            run_id=run.id,
-            prompt_id=prompts[2].id,
-            platform_code="doubao",
-            idempotency_key=f"cancel-success-{run.id}",
-            status="success",
-            request_json={"contains_brand": False},  # Task 5：严格快照
-        )
+        observation_ids = next_segment_ids(3)
+        pending, running, success = [
+            Observation(
+                id=observation_ids[index],
+                project_id=target["id"],
+                run_id=run.id,
+                prompt_id=prompts[index].id,
+                platform_code="doubao",
+                status=status,
+                is_valid=False,
+                contains_brand=False,
+            )
+            for index, status in enumerate(["pending", "running", "success"])
+        ]
         db.add_all([pending, running, success])
         db.commit()
         run_id = run.id
@@ -374,9 +367,10 @@ def test_delete_project_cancels_active_query_tasks_before_soft_delete(
         assert deleted_run.status == "cancelled"
         assert deleted_run.collection_status == "cancelled"
 
-        assert db.get(QueryTask, pending_id).status == "cancelled"
-        assert db.get(QueryTask, running_id).status == "cancelled"
-        assert db.get(QueryTask, success_id).status == "success"
+        # Task 5/6 语义：cancel 只置 Run/ProviderBatch 终态，Observation 事实行不改写
+        assert db.get(Observation, pending_id).status == "pending"
+        assert db.get(Observation, running_id).status == "running"
+        assert db.get(Observation, success_id).status == "success"
 
 
 def test_delete_project_cancels_provider_batch_and_schedules_batch_stop(
@@ -418,15 +412,33 @@ def test_delete_project_cancels_provider_batch_and_schedules_batch_stop(
         )
         db.add(run)
         db.flush()
-        # QueryTask 无 provider_task_id，仅 ProviderBatch 持有主 taskId
-        task = QueryTask(
+        # 采集事实归属 Observation + CollectionAttempt；provider 主 taskId 仅 ProviderBatch 持有
+        from app.core.id_generator_runtime import next_segment_ids
+        from app.geo_monitoring.observation_models import (
+            CollectionAttempt,
+            Observation,
+        )
+
+        observation_id, attempt_id = next_segment_ids(2)
+        observation = Observation(
+            id=observation_id,
+            project_id=target["id"],
             run_id=run.id,
             prompt_id=prompt.id,
             platform_code="molizhishu_doubao_web",
-            idempotency_key=f"batch-task-{run.id}",
             status="running",
-            provider_name="molizhishu",
-            request_json={"contains_brand": False},  # Task 5：严格快照
+            is_valid=False,
+            contains_brand=False,
+        )
+        attempt = CollectionAttempt(
+            id=attempt_id,
+            observation_id=observation_id,
+            attempt_no=1,
+            provider_mode="reasoning_search",
+            provider_task_id="task-1",
+            provider_platform_code="molizhishu_doubao_web",
+            provider_status="running",
+            request_json={"molizhishu_task_id": "task-1"},
         )
         batch = ProviderBatch(
             run_id=run.id,
@@ -438,10 +450,11 @@ def test_delete_project_cancels_provider_batch_and_schedules_batch_stop(
             completed_items=0,
             failed_items=0,
         )
-        db.add_all([task, batch])
+        db.add_all([observation, attempt, batch])
         db.commit()
         run_id = run.id
-        task_id = task.id
+        observation_id = observation.id
+        attempt_id = attempt.id
         batch_id = batch.id
 
     deleted = client.delete(f"/api/geo-monitoring/projects/{target['id']}").json()
@@ -449,7 +462,9 @@ def test_delete_project_cancels_provider_batch_and_schedules_batch_stop(
 
     with session_factory() as db:
         assert db.get(MonitorRun, run_id).status == "cancelled"
-        assert db.get(QueryTask, task_id).status == "cancelled"
+        # 事实行（Observation / CollectionAttempt）不随项目删除改写
+        assert db.get(Observation, observation_id).status == "running"
+        assert db.get(CollectionAttempt, attempt_id).provider_status == "running"
         cancelled_batch = db.get(ProviderBatch, batch_id)
         assert cancelled_batch.status == "cancelled"
         assert cancelled_batch.completed_at is not None

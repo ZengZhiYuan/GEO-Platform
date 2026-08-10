@@ -7,8 +7,9 @@
 - 品牌导向样本池（brand-directed）：在 *显式包含* 品牌名的 prompt 下采集到的
   成功回答，用于评估给定品牌名后的引用率、推荐率等。
 
-`contains_brand` 标记在 QueryTask 创建时（Task 2）被服务端计算并冻结进
-`request_json.contains_brand`。本模块负责 *读取* 该冻结快照，并提供基于快照
+`contains_brand` 标记由采集期冻结为 Observation.contains_brand 事实列
+（品牌导向判定在采集写入路径计算）。本模块负责 *读取* 该冻结快照
+（通过 `read_contains_brand_snapshot` 解析快照结构），并提供基于快照
 + 有效回答过滤的双样本池视图。
 
 为何使用严格 `type(value) is bool`：旧版本数据中 `request_json` 可能写入
@@ -25,8 +26,9 @@ from app.geo_monitoring.analysis.dto import AnswerInput
 from app.geo_monitoring.analysis.metrics import filter_valid_answers
 
 # 指标计算口径版本号：当样本池/算法发生破坏性变更时递增，便于结果缓存失效
-# 与跨周期对比。Task 3 起从 1 升到 2（引入 contains_brand 快照分池）。
-CALCULATION_VERSION = 2
+# 与跨周期对比。Task 3 起从 1 升到 2（引入 contains_brand 快照分池）；
+# 3 = 排名类指标要求品牌被提及（严格文本口径）。
+CALCULATION_VERSION = 3
 
 # 品牌指标样本池标识：表示“自然样本池”（contains_brand is False）。
 # 用于 PlatformMetricsOutput / BrandMetricsRow 的样本池标记与下游对比。
@@ -47,7 +49,7 @@ class ProviderAnswerScope(StrEnum):
       ``GET /provider-brand-rankings/trends``）。
     - ``ORGANIC_BRAND``：业务综合排名（竞品分析全品牌榜、Dashboard 业务排名趋势、
       快照写入 ``brand_comprehensive_rank``）只在自然样本池上聚合，等价于在
-      ``QueryTask.request_json["contains_brand"] == False`` 上加 SQL 过滤。
+      ``Observation.contains_brand == False`` 上加 SQL 过滤。
 
     设为 StrEnum（不是 bool）以便未来扩展更多作用域（例如品牌导向专用榜）。
     作为 ``aggregate_all_observed_brand_rankings`` / ``_valid_answer_scope_conditions``
@@ -65,7 +67,7 @@ def read_contains_brand_snapshot(request_json: object) -> bool:
     """严格读取 `request_json.contains_brand` 冻结快照。
 
     Args:
-        request_json: QueryTask.request_json 字段值。
+        request_json: 冻结快照字段值。
 
     Returns:
         原样的 True / False。
@@ -117,7 +119,7 @@ def metric_snapshot_json(
     metric_scope: str,
     counts: dict[str, int],
 ) -> dict[str, Any]:
-    """统一构造 MetricSnapshot.metric_json 载荷。
+    """统一构造 metric_json 载荷。
 
     - 通过 serialize_state 把 dataclass / Decimal 等结构序列化为 JSON 兼容字典；
     - 在原字段基础上注入 `calculation_version`、`metric_scope` 与三个样本池计数，

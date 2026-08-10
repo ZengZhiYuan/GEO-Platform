@@ -8,13 +8,13 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.response import paginate, success
-from app.geo_monitoring.schemas import AnswerRead
+from app.geo_monitoring.observation_models import MAX_FACT_ID, MIN_FACT_ID
 from app.geo_monitoring.services import answers as answer_service
 
 router = APIRouter()
 
-# 答案 ID：路由层强制 ge=1，非法值（0、负数）返回 422，不在服务层静默丢弃。
-AnswerId = Annotated[int, Field(ge=1)]
+# 答案 ID：Cutover 后为 12 位 Observation ID；非法位数返回 422。
+AnswerId = Annotated[int, Field(ge=MIN_FACT_ID, le=MAX_FACT_ID)]
 
 
 @router.get("/runs/{run_id}/answers", summary="分页查询运行答案")
@@ -28,7 +28,7 @@ def list_run_answers(
     items, total = answer_service.list_run_answers(
         db, run_id=run_id, page=page, page_size=page_size
     )
-    data = [AnswerRead.model_validate(item).model_dump(mode="json") for item in items]
+    data = [item.model_dump(mode="json") for item in items]
     return paginate(data, total=total, page=page, page_size=page_size)
 
 
@@ -47,7 +47,8 @@ def list_answers_by_ids(
 @router.get("/answers/{answer_id}", summary="获取答案详情")
 # 按 ID 获取答案详情（含引用与品牌识别）
 def get_answer(
-    answer_id: int = Path(..., ge=1), db: Session = Depends(get_db)
+    answer_id: Annotated[int, Path(ge=MIN_FACT_ID, le=MAX_FACT_ID)],
+    db: Session = Depends(get_db),
 ) -> dict:
     answer = answer_service.get_answer_detail(db, answer_id)
     return success(answer.model_dump(mode="json"))

@@ -57,12 +57,22 @@ def _add_run(
     collection_source: str = "official",
     is_deleted: bool = False,
     updated_at: datetime | None = None,
+    brand_scope_version: str | None = "bs-v1",
+    fact_schema_version: int | None = 1,
+    normalization_version: int | None = 1,
+    metric_version: int | None = 1,
+    fact_integrity_status: str | None = "passed",
 ) -> MonitorRun:
     run = MonitorRun(
         run_no=run_no,
         project_id=project.id,
         prompt_set_id=prompt_set.id,
         prompt_set_version=prompt_set_version,
+        brand_scope_version=brand_scope_version,
+        fact_schema_version=fact_schema_version,
+        normalization_version=normalization_version,
+        metric_version=metric_version,
+        fact_integrity_status=fact_integrity_status,
         collection_source=collection_source,
         platform_codes=["qwen"],
         status=status,
@@ -84,7 +94,7 @@ def _add_run(
     return run
 
 
-def test_metric_scope_daily_latest_picks_late_runs_and_filters_ineligible(db):
+def test_metric_scope_includes_all_compatible_same_day_runs(db):
     project, prompt_set = _seed_project(db)
 
     day1_early = _add_run(
@@ -149,14 +159,17 @@ def test_metric_scope_daily_latest_picks_late_runs_and_filters_ineligible(db):
         start_at=datetime(2026, 7, 1, 0, 0, 0),
         end_at=datetime(2026, 7, 2, 23, 59, 59),
     )
-    assert metric_scope.mode == "daily_latest"
-    assert metric_scope.run_ids == (day1_late.id, day2_late.id)
+    assert metric_scope.mode == "compatible_cohort"
+    assert metric_scope.run_ids == (
+        day1_early.id,
+        day1_late.id,
+        day2_early.id,
+        day2_late.id,
+    )
     assert metric_scope.anchor_run_id == day2_late.id
     assert failed_run.id not in metric_scope.run_ids
     assert other_version.id not in metric_scope.run_ids
     assert soft_deleted.id not in metric_scope.run_ids
-    assert day1_early.id not in metric_scope.run_ids
-    assert day2_early.id not in metric_scope.run_ids
     assert metric_scope.prompt_set_version == "v1"
     assert metric_scope.collection_source == "official"
     assert metric_scope.answer_start_at is None
@@ -168,8 +181,13 @@ def test_metric_scope_daily_latest_picks_late_runs_and_filters_ineligible(db):
         start_at=datetime(2026, 7, 1, 0, 0, 0),
         end_at=datetime(2026, 7, 2, 23, 59, 59),
     )
-    assert history_scope.mode == "daily_latest"
-    assert history_scope.run_ids == (day1_late.id, day2_late.id)
+    assert history_scope.mode == "compatible_cohort"
+    assert history_scope.run_ids == (
+        day1_early.id,
+        day1_late.id,
+        day2_early.id,
+        day2_late.id,
+    )
     assert history_scope.anchor_run_id == day2_late.id
 
 
@@ -218,6 +236,7 @@ def test_history_scope_provider_anchor_outside_range_keeps_version(db):
     assert provider_scope.run_ids == (in_range_same.id,)
     assert in_range_other_version.id not in provider_scope.run_ids
     assert anchor_run.id not in provider_scope.run_ids
+    assert provider_scope.mode == "compatible_cohort"
 
 
 def test_metric_scope_one_sided_start_and_end(db):
@@ -252,7 +271,7 @@ def test_metric_scope_one_sided_start_and_end(db):
         start_at=datetime(2026, 7, 3, 0, 0, 0),
         end_at=None,
     )
-    assert from_start.mode == "daily_latest"
+    assert from_start.mode == "compatible_cohort"
     assert from_start.run_ids == (mid.id, late.id)
     assert early.id not in from_start.run_ids
 
@@ -263,7 +282,7 @@ def test_metric_scope_one_sided_start_and_end(db):
         start_at=None,
         end_at=datetime(2026, 7, 3, 23, 59, 59),
     )
-    assert until_end.mode == "daily_latest"
+    assert until_end.mode == "compatible_cohort"
     assert until_end.run_ids == (early.id, mid.id)
     assert late.id not in until_end.run_ids
 
@@ -326,7 +345,7 @@ def test_project_timezone_cross_day_boundary(db):
     assert ny_day2.id not in scope.run_ids
 
 
-def test_same_completed_at_breaks_ties_by_id_desc(db):
+def test_same_completed_at_includes_all_compatible_runs(db):
     project, prompt_set = _seed_project(db)
     stamp = datetime(2026, 7, 4, 12, 0, 0)
     first = _add_run(
@@ -353,7 +372,7 @@ def test_same_completed_at_breaks_ties_by_id_desc(db):
         start_at=datetime(2026, 7, 4, 0, 0, 0),
         end_at=datetime(2026, 7, 4, 23, 59, 59),
     )
-    assert scope.run_ids == (second.id,)
+    assert scope.run_ids == (first.id, second.id)
     assert scope.anchor_run_id == second.id
 
 
@@ -442,10 +461,16 @@ def test_single_run_keeps_answer_time_filters(db):
     assert scope.answer_end_at == end
 
 
-def test_latest_run_fallback_without_time_bounds(db):
+def test_latest_run_without_bounds_picks_eligible_current_schema(db):
     project, prompt_set = _seed_project(db)
-    # No analyzed run; terminal failed should still be selectable as latest fallback.
-    failed = _add_run(
+    eligible = _add_run(
+        db,
+        project=project,
+        prompt_set=prompt_set,
+        run_no="ELIGIBLE",
+        completed_at=datetime(2026, 7, 9, 10, 0, 0),
+    )
+    _add_run(
         db,
         project=project,
         prompt_set=prompt_set,
@@ -463,12 +488,12 @@ def test_latest_run_fallback_without_time_bounds(db):
         start_at=None,
         end_at=None,
     )
-    assert scope.mode == "latest_run"
-    assert scope.run_ids == (failed.id,)
-    assert scope.anchor_run_id == failed.id
+    assert scope.mode == "compatible_cohort"
+    assert scope.run_ids == (eligible.id,)
+    assert scope.anchor_run_id == eligible.id
 
 
-def test_history_scope_without_time_still_daily_latest_same_version(db):
+def test_history_scope_without_time_still_compatible_cohort(db):
     project, prompt_set = _seed_project(db)
     day1 = _add_run(
         db,
@@ -502,7 +527,7 @@ def test_history_scope_without_time_still_daily_latest_same_version(db):
         start_at=None,
         end_at=None,
     )
-    assert scope.mode == "daily_latest"
+    assert scope.mode == "compatible_cohort"
     assert scope.anchor_run_id == day2.id
     assert scope.run_ids == (day1.id, day2.id)
     assert day1_old_version.id not in scope.run_ids
@@ -539,7 +564,7 @@ def test_scope_payload_and_typed_response_schemas():
     from datetime import date
 
     scope = AnalysisScope(
-        mode="daily_latest",
+        mode="compatible_cohort",
         project_id=1,
         tenant_id=9,
         anchor_run_id=22,
@@ -553,10 +578,13 @@ def test_scope_payload_and_typed_response_schemas():
         prompt_set_version="v1",
         collection_source="official",
         selection_fingerprint="abc",
+        excluded_in_progress_run_count=0,
+        excluded_incompatible_run_count=1,
+        excluded_integrity_failed_run_count=0,
     )
     payload = scope_payload(scope)
     assert payload == {
-        "mode": "daily_latest",
+        "mode": "compatible_cohort",
         "anchor_run_id": 22,
         "run_ids": [11, 22],
         "run_count": 2,
@@ -565,10 +593,13 @@ def test_scope_payload_and_typed_response_schemas():
         "timezone": "Asia/Shanghai",
         "prompt_set_version": "v1",
         "collection_source": "official",
+        "excluded_in_progress_run_count": 0,
+        "excluded_incompatible_run_count": 1,
+        "excluded_integrity_failed_run_count": 0,
     }
     parsed = AnalysisDataScopeRead.model_validate(payload)
     assert parsed.run_count == 2
-    assert parsed.mode == "daily_latest"
+    assert parsed.mode == "compatible_cohort"
 
     overview = DashboardOverviewOut.model_validate(
         {
@@ -605,11 +636,9 @@ def test_scope_payload_and_typed_response_schemas():
     assert questions.data_scope.run_ids == [11, 22]
 
 
-def test_selection_fingerprint_stable_sha_input(db):
-    import hashlib
-
+def test_selection_fingerprint_stable_across_resolution(db):
     project, prompt_set = _seed_project(db)
-    run_a = _add_run(
+    _add_run(
         db,
         project=project,
         prompt_set=prompt_set,
@@ -617,7 +646,7 @@ def test_selection_fingerprint_stable_sha_input(db):
         completed_at=datetime(2026, 7, 13, 10, 0, 0),
         updated_at=datetime(2026, 7, 13, 11, 0, 0),
     )
-    run_b = _add_run(
+    _add_run(
         db,
         project=project,
         prompt_set=prompt_set,
@@ -629,40 +658,161 @@ def test_selection_fingerprint_stable_sha_input(db):
 
     start = datetime(2026, 7, 13, 0, 0, 0)
     end = datetime(2026, 7, 14, 23, 59, 59)
-    scope = resolve_metric_scope(
+    first = resolve_metric_scope(
         db,
         project.id,
         run_id=None,
         start_at=start,
         end_at=end,
     )
-    tuples = sorted(
-        [
-            (
-                run_a.id,
-                run_a.completed_at.isoformat(sep="T", timespec="seconds"),
-                run_a.analysis_status,
-                run_a.updated_at.isoformat(sep="T", timespec="seconds"),
-            ),
-            (
-                run_b.id,
-                run_b.completed_at.isoformat(sep="T", timespec="seconds"),
-                run_b.analysis_status,
-                run_b.updated_at.isoformat(sep="T", timespec="seconds"),
-            ),
-        ],
-        key=lambda item: item[0],
+    second = resolve_metric_scope(
+        db,
+        project.id,
+        run_id=None,
+        start_at=start,
+        end_at=end,
     )
-    runs_part = "|".join(
-        f"{run_id}:{completed}:{status}:{updated}"
-        for run_id, completed, status, updated in tuples
+    assert first.selection_fingerprint
+    assert first.selection_fingerprint == second.selection_fingerprint
+    assert len(first.selection_fingerprint) == 64
+
+
+def test_legacy_null_version_window_returns_empty_compatible_cohort(db):
+    """读取回退单一化后：仅有 NULL fact_schema_version 的旧 Run 窗口返回空 cohort。"""
+    project, prompt_set = _seed_project(db, name="legacy-only")
+    _add_run(
+        db,
+        project=project,
+        prompt_set=prompt_set,
+        run_no="LEGACY-D1",
+        completed_at=datetime(2026, 6, 1, 12, 0, 0),
+        brand_scope_version=None,
+        fact_schema_version=None,
+        normalization_version=None,
+        metric_version=None,
+        fact_integrity_status=None,
     )
-    expected_input = (
-        f"{project.id}|daily_latest|"
-        f"{start.isoformat(sep='T', timespec='seconds')}|"
-        f"{end.isoformat(sep='T', timespec='seconds')}|"
-        f"Asia/Shanghai|v1|official|{runs_part}"
+    _add_run(
+        db,
+        project=project,
+        prompt_set=prompt_set,
+        run_no="LEGACY-D2",
+        completed_at=datetime(2026, 6, 2, 12, 0, 0),
+        brand_scope_version=None,
+        fact_schema_version=None,
+        normalization_version=None,
+        metric_version=None,
+        fact_integrity_status=None,
     )
-    assert scope.selection_fingerprint == hashlib.sha256(
-        expected_input.encode("utf-8")
-    ).hexdigest()
+    db.commit()
+
+    metric_scope = resolve_metric_scope(
+        db,
+        project.id,
+        run_id=None,
+        start_at=datetime(2026, 6, 1, 0, 0, 0),
+        end_at=datetime(2026, 6, 2, 23, 59, 59),
+    )
+    assert metric_scope.mode == "compatible_cohort"
+    assert metric_scope.run_ids == ()
+    assert metric_scope.anchor_run_id is None
+
+    history_scope = resolve_history_scope(
+        db,
+        project.id,
+        start_at=datetime(2026, 6, 1, 0, 0, 0),
+        end_at=datetime(2026, 6, 2, 23, 59, 59),
+    )
+    assert history_scope.mode == "compatible_cohort"
+    assert history_scope.run_ids == ()
+
+
+def test_legacy_only_window_returns_empty_cohort_even_with_new_schema_outside(db):
+    """查询窗内仅有 legacy 时，即使项目别处有新 schema Run，也不回退旧表读取。"""
+    project, prompt_set = _seed_project(db, name="mixed-window")
+    _add_run(
+        db,
+        project=project,
+        prompt_set=prompt_set,
+        run_no="MIX-LEGACY-JUN",
+        completed_at=datetime(2026, 6, 15, 12, 0, 0),
+        brand_scope_version=None,
+        fact_schema_version=None,
+        normalization_version=None,
+        metric_version=None,
+        fact_integrity_status=None,
+    )
+    _add_run(
+        db,
+        project=project,
+        prompt_set=prompt_set,
+        run_no="MIX-NEW-JUL",
+        completed_at=datetime(2026, 7, 20, 12, 0, 0),
+        fact_schema_version=1,
+        fact_integrity_status="passed",
+        metric_version=1,
+        normalization_version=1,
+        brand_scope_version="bs-v1",
+    )
+    db.commit()
+
+    june_start = datetime(2026, 6, 1, 0, 0, 0)
+    june_end = datetime(2026, 6, 30, 23, 59, 59)
+
+    metric_scope = resolve_metric_scope(
+        db,
+        project.id,
+        run_id=None,
+        start_at=june_start,
+        end_at=june_end,
+    )
+    assert metric_scope.mode == "compatible_cohort"
+    assert metric_scope.run_ids == ()
+    assert metric_scope.anchor_run_id is None
+
+    history_scope = resolve_history_scope(
+        db,
+        project.id,
+        start_at=june_start,
+        end_at=june_end,
+    )
+    assert history_scope.mode == "compatible_cohort"
+    assert history_scope.run_ids == ()
+
+
+def test_scope_payload_exposes_excluded_incompatible_run_count(db):
+    project, prompt_set = _seed_project(db, name="excl-payload")
+    _add_run(
+        db,
+        project=project,
+        prompt_set=prompt_set,
+        run_no="EXCL-V2",
+        completed_at=datetime(2026, 7, 1, 10, 0, 0),
+        metric_version=2,
+        prompt_set_version="v2",
+    )
+    keep = _add_run(
+        db,
+        project=project,
+        prompt_set=prompt_set,
+        run_no="EXCL-V1",
+        completed_at=datetime(2026, 7, 2, 10, 0, 0),
+        metric_version=1,
+        prompt_set_version="v1",
+    )
+    db.commit()
+
+    scope = resolve_history_scope(
+        db,
+        project.id,
+        start_at=datetime(2026, 7, 1, 0, 0, 0),
+        end_at=datetime(2026, 7, 2, 23, 59, 59),
+    )
+    assert scope.run_ids == (keep.id,)
+    assert scope.excluded_incompatible_run_count == 1
+    payload = scope_payload(scope)
+    assert payload["excluded_incompatible_run_count"] == 1
+    assert payload["excluded_in_progress_run_count"] == 0
+    assert payload["excluded_integrity_failed_run_count"] == 0
+    parsed = AnalysisDataScopeRead.model_validate(payload)
+    assert parsed.excluded_incompatible_run_count == 1

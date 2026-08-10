@@ -38,8 +38,8 @@ class AnswerInput:
     task_status: str
     normalized_text: str
     # 样本池标记：True=品牌导向 prompt（显式含品牌名）；False=自然 prompt。
-    # 由 Task 2 在 QueryTask 创建时冻结进 request_json.contains_brand，
-    # Task 5+ 读取快照后在构造 AnswerInput 时显式传入，运行期不依赖默认值。
+    # 由采集期冻结进 Observation.contains_brand 事实列，
+    # 读取快照后在构造 AnswerInput 时显式传入，运行期不依赖默认值。
     contains_brand: bool
     brand_mentions: tuple[BrandMentionInput, ...] = ()
     citations: tuple[CitationInput, ...] = ()

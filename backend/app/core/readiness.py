@@ -118,18 +118,31 @@ def check_analytics_cache_ready(
                 pass
 
 
-# 聚合数据库与 Redis 就绪状态，返回整体 ready / not_ready
+# 聚合数据库、Redis 与号段生成器就绪状态，返回 ready / degraded / not_ready
 def check_readiness() -> dict[str, Any]:
     from app.core.database import engine
+    from app.core.id_generator_runtime import id_generator_health
 
     database = check_database_ready(engine=engine)
     redis = check_redis_ready()
     analytics_cache = check_analytics_cache_ready()
+    id_generator = id_generator_health()
+
+    if not (database["ok"] and redis["ok"]):
+        status = "not_ready"
+    elif id_generator.get("status") == "not_ready":
+        status = "not_ready"
+    elif id_generator.get("status") == "degraded":
+        status = "degraded"
+    else:
+        status = "ready"
+
     return {
-        "status": "ready" if database["ok"] and redis["ok"] else "not_ready",
+        "status": status,
         "database": database,
         "redis": redis,
         "analytics_cache": analytics_cache,
+        "id_generator": id_generator,
     }
 
 

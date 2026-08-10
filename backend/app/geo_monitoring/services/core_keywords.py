@@ -1,6 +1,5 @@
 """核心词服务。"""
 
-from datetime import datetime
 from enum import StrEnum
 
 from sqlalchemy.exc import IntegrityError

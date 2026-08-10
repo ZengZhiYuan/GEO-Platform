@@ -29,6 +29,24 @@ class BrandProfile:
     category: str
 
 
+def assign_local_rank_nos(
+    items: list[tuple[int, int | None, bool]],
+) -> dict[int, int | None]:
+    """按 first_position 相对排序生成统一 rank_no。
+
+    ``items`` 为 ``(key, first_position, is_mentioned)``；仅提及且有位置的参与排名。
+    返回每个 key 的 rank_no（未提及为 None）。
+    """
+    mentioned = [
+        (key, position)
+        for key, position, is_mentioned in items
+        if is_mentioned and position is not None
+    ]
+    mentioned.sort(key=lambda item: (item[1], item[0]))
+    ranks = {key: index for index, (key, _) in enumerate(mentioned, start=1)}
+    return {key: ranks.get(key) for key, _, _ in items}
+
+
 # 指数排名价值：第 1 名贡献 p**0=1，第 r 名贡献 p**(r-1)
 def rank_value_for_position(rank: int, *, decay_factor: Decimal) -> Decimal:
     if rank <= 0:

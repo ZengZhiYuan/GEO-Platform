@@ -879,6 +879,24 @@ def molizhishu_callback_result_status(result_data: dict[str, Any]) -> str | None
     return status.strip() if isinstance(status, str) and status.strip() else None
 
 
+def molizhishu_provider_lookup_filters(
+    *,
+    provider_task_id: str,
+    provider_subtask_id: str,
+    provider_mode: str | None = None,
+) -> tuple:
+    """构建 CollectionAttempt Provider 唯一键查询条件（供 find_attempt 复用）。"""
+    from app.geo_monitoring.observation_models import CollectionAttempt
+
+    filters = [
+        CollectionAttempt.provider_task_id == provider_task_id,
+        CollectionAttempt.provider_subtask_id == provider_subtask_id,
+    ]
+    if provider_mode is not None:
+        filters.append(CollectionAttempt.provider_mode == provider_mode)
+    return tuple(filters)
+
+
 def get_available_models(
     *,
     url: str | None = None,

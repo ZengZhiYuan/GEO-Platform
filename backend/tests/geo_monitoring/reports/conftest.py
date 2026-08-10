@@ -8,17 +8,7 @@ import pytest
 from sqlalchemy import select
 
 import app.geo_monitoring.reports.storage  # noqa: F401 — register GeoReport ORM
-import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
-from app.geo_monitoring.models import (
-    AIPlatform,
-    Answer,
-    AnswerBrandResult,
-    AnswerCitation,
-    QueryTask,
-)
 from app.geo_monitoring.reports.storage import GeoReport, ReportStorage, RETAIN_MARKER
-from app.geo_monitoring.services.analysis import run_analysis
-from tests.geo_monitoring.agents.test_graph import FakeLLMClient, _seed_run
 
 
 @pytest.fixture
@@ -27,241 +17,204 @@ def report_storage(tmp_path) -> ReportStorage:
 
 
 @pytest.fixture
-def analyzed_run(session_factory, monkeypatch):
-    llm = FakeLLMClient()
-    with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen",))
-    with session_factory() as db:
-        run_analysis(db, seeded["run_id"], llm_client=llm)
-    return seeded
+def analyzed_run(session_factory):
+    """Observation-eligible analyzed run for report / periodic context tests."""
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
+    )
+
+    seeded = seed_observation_report_project(
+        session_factory,
+        platform_codes=("qwen",),
+        completed_at=datetime(2026, 7, 22, 12, 0, 0),
+    )
+    try:
+        yield seeded
+    finally:
+        shutdown_id_generator()
 
 
 @pytest.fixture
 def xss_analyzed_run(session_factory):
-    llm = FakeLLMClient()
+    from app.geo_monitoring.observation_models import Observation
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
+    )
+
+    seeded = seed_observation_report_project(
+        session_factory, platform_codes=("qwen",)
+    )
+    malicious = '<script>alert("xss")</script> 推荐目标品牌'
     with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen",))
-        answer = db.execute(
-            __import__("sqlalchemy", fromlist=["select"]).select(Answer)
-            .join(QueryTask, QueryTask.id == Answer.task_id)
-            .where(QueryTask.run_id == seeded["run_id"])
-        ).scalar_one()
-        malicious = '<script>alert("xss")</script> 推荐目标品牌'
-        answer.raw_text = malicious
-        answer.normalized_text = malicious
+        for obs_id in seeded["observation_ids"]:
+            obs = db.get(Observation, obs_id)
+            obs.raw_text = malicious
+            obs.normalized_text = malicious
         db.commit()
-    with session_factory() as db:
-        run_analysis(db, seeded["run_id"], llm_client=llm)
-    return seeded
+    try:
+        yield seeded
+    finally:
+        shutdown_id_generator()
 
 
-# Task 10：所有回答均为品牌导向（contains_brand=True）→ 自然样本池为空，
-# 用于校验报告的空模块语义：品牌 KPI / 品牌榜 / 热力图 / 表现场景全部缺失，
-# 引用 / 来源 / 情感模块仍可生成。
 @pytest.fixture
 def brand_directed_only_run(session_factory):
-    """单平台、单 prompt、contains_brand=True 的 run。"""
-    llm = FakeLLMClient()
+    """单平台、单 prompt、contains_brand=True 的 Observation run。"""
+    from app.geo_monitoring.observation_models import Observation
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
+    )
+
+    seeded = seed_observation_report_project(
+        session_factory, platform_codes=("qwen",)
+    )
     with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen",), contains_brand=True)
-    with session_factory() as db:
-        run_analysis(db, seeded["run_id"], llm_client=llm)
-    return seeded
+        for obs_id in seeded["observation_ids"]:
+            obs = db.get(Observation, obs_id)
+            obs.contains_brand = True
+        db.commit()
+    try:
+        yield seeded
+    finally:
+        shutdown_id_generator()
 
 
-# Task 10：混合池夹具——同一 run 内含一条自然 prompt + 一条品牌导向 prompt，
-# 用于验证热力图 / 高低表现卡只读取自然样本（已由分析侧过滤），
-# 同时 brand_metric_answer_count / excluded_brand_answer_count 都 > 0。
 @pytest.fixture
 def mixed_pool_run(session_factory):
-    """两 prompt：第一条自然、第二条品牌导向；目标品牌在两个 prompt 中都被提及。"""
-    from app.geo_monitoring.models import (
-        Brand,
-        MonitorProject,
-        MonitorRun,
-        Prompt,
-        PromptSet,
+    """自然 + 品牌导向 Observation：organic=1 / excluded=1。"""
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.models import MonitorRun, Prompt
+    from app.geo_monitoring.observation_models import (
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+        ObservationAnalysisState,
+        ObservationBrand,
+        ObservationCitation,
     )
-    from datetime import datetime, timezone
+    from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
+    )
 
-    llm = FakeLLMClient()
+    seeded = seed_observation_report_project(
+        session_factory, platform_codes=("qwen",)
+    )
     with session_factory() as db:
-        project = MonitorProject(
-            project_name="混合池测试",
-            status="active",
-            official_domain="example.com",
-        )
-        db.add(project)
-        db.flush()
-        target = Brand(
-            project_id=project.id,
-            brand_name="目标品牌",
-            brand_type="target",
-            status="active",
-        )
-        competitor = Brand(
-            project_id=project.id,
-            brand_name="竞品B",
-            brand_type="competitor",
-            status="active",
-        )
-        db.add_all([target, competitor])
-        db.flush()
-        prompt_set = PromptSet(
-            project_id=project.id,
-            set_name="混合集",
-            version_no="v1",
-            status="active",
-        )
-        db.add(prompt_set)
-        db.flush()
-        natural_prompt = Prompt(
-            prompt_set_id=prompt_set.id,
-            prompt_code="n1",
-            prompt_text="推荐一款产品",
-        )
+        run = db.get(MonitorRun, seeded["run_id"])
+        prompt_set_id = run.prompt_set_id
         brand_prompt = Prompt(
-            prompt_set_id=prompt_set.id,
+            prompt_set_id=prompt_set_id,
             prompt_code="b1",
             prompt_text="目标品牌怎么样",
+            contains_brand=True,
+            enabled=True,
+            sort_order=1,
         )
-        db.add_all([natural_prompt, brand_prompt])
+        db.add(brand_prompt)
+        db.flush()
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        target_scope = next(s for s in scopes if s.brand_role == "target")
+        obs = Observation(
+            id=next_segment_id(),
+            project_id=run.project_id,
+            run_id=run.id,
+            prompt_id=brand_prompt.id,
+            platform_code="qwen",
+            status="success",
+            is_valid=True,
+            contains_brand=True,
+            raw_text="目标品牌怎么样 回答",
+            normalized_text="目标品牌怎么样 回答",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            collected_at=run.completed_at,
+        )
+        db.add(obs)
         db.flush()
         db.add(
-            AIPlatform(
-                platform_code="qwen",
-                platform_name="qwen",
-                model_name="qwen-model",
-                enabled=True,
-            )
-        )
-        run = MonitorRun(
-            run_no="RUN-MIXED-1",
-            project_id=project.id,
-            prompt_set_id=prompt_set.id,
-            prompt_set_version="v1",
-            platform_codes=["qwen"],
-            status="completed",
-            collection_status="completed",
-            analysis_status="pending",
-            total_tasks=2,
-            expected_query_count=2,
-            succeeded_tasks=2,
-            valid_answer_count=2,
-        )
-        db.add(run)
-        db.flush()
-        now = datetime.now(timezone.utc)
-        # 两个 prompt 的 task：一个自然、一个品牌导向
-        for prompt_obj, contains_brand in (
-            (natural_prompt, False),
-            (brand_prompt, True),
-        ):
-            task = QueryTask(
-                run_id=run.id,
-                prompt_id=prompt_obj.id,
-                platform_code="qwen",
-                idempotency_key=f"mixed-{run.id}-{prompt_obj.id}",
+            ObservationAnalysisState(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                observation_brand_id=None,
+                analyzer_code="brand",
                 status="success",
-                request_json={"contains_brand": contains_brand},
-                completed_at=now,
-                finished_at=now,
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
             )
-            db.add(task)
-            db.flush()
-            text = "qwen 推荐目标品牌，优于竞品B。"
-            answer = Answer(
-                task_id=task.id,
-                platform_code="qwen",
-                prompt_id=prompt_obj.id,
-                raw_text=text,
-                normalized_text=text,
-                model_name="qwen-model",
+        )
+        db.add(
+            ObservationBrand(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                run_brand_scope_id=target_scope.id,
+                is_mentioned=True,
+                mention_count=1,
+                first_position=0,
+                rank_no=1,
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
             )
-            db.add(answer)
-            db.flush()
-            db.add_all(
-                [
-                    AnswerBrandResult(
-                        answer_id=answer.id,
-                        brand_id=target.id,
-                        is_mentioned=True,
-                        mention_count=1,
-                        first_position=0,
-                    ),
-                    AnswerBrandResult(
-                        answer_id=answer.id,
-                        brand_id=competitor.id,
-                        is_mentioned=True,
-                        mention_count=1,
-                        first_position=10,
-                    ),
-                ]
+        )
+        db.add(
+            ObservationAnalysisState(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                observation_brand_id=None,
+                analyzer_code="citation",
+                status="success",
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
             )
-            db.add(
-                AnswerCitation(
-                    answer_id=answer.id,
-                    citation_no=1,
-                    title="引用",
-                    url="https://example.com/article",
-                    domain="example.com",
-                    source_type="web",
-                )
+        )
+        db.add(
+            ObservationCitation(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                citation_no=1,
+                title="引用",
+                url="https://example.com/article",
+                domain="example.com",
+                normalized_url="https://example.com/article",
+                normalized_domain="example.com",
+                source_type="web",
+                site_name="示例站点",
+                is_citation=True,
             )
+        )
+        # Natural prompt text for heatmap assertions
+        natural = db.get(Prompt, seeded["prompt_id"])
+        natural.prompt_text = "推荐一款产品"
+        run.valid_answer_count = 2
+        run.total_tasks = 2
+        run.expected_query_count = 2
+        run.succeeded_tasks = 2
         db.commit()
         seeded = {
-            "run_id": run.id,
-            "project_id": project.id,
-            "target_brand_id": target.id,
+            **seeded,
+            "brand_prompt_id": brand_prompt.id,
             "platforms": ("qwen",),
         }
-    with session_factory() as db:
-        run_analysis(db, seeded["run_id"], llm_client=llm)
-    return seeded
-
-
-# 平台展示名（platform_name != platform_code）、引用 site_name、目标品牌情感
-# 均被显式种子化的富夹具，用于校验报告对外展示口径与端到端渲染。
-_RICH_PLATFORM_DISPLAY = {
-    "qwen": "通义千问",
-    "deepseek": "DeepSeek",
-    "doubao": "豆包",
-    "kimi": "Kimi",
-    "yuanbao": "腾讯元宝",
-}
+    try:
+        yield seeded
+    finally:
+        shutdown_id_generator()
 
 
 @pytest.fixture
 def rich_analyzed_run(session_factory):
-    llm = FakeLLMClient()
-    with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen", "deepseek"))
-        # 1) 平台展示名 != platform_code，校验 platform_name 替换
-        platforms = db.execute(select(AIPlatform)).scalars().all()
-        for plat in platforms:
-            plat.platform_name = _RICH_PLATFORM_DISPLAY.get(
-                plat.platform_code, plat.platform_code
-            )
-        # 2) 引用 site_name，校验站点名称展示
-        citations = db.execute(select(AnswerCitation)).scalars().all()
-        for cit in citations:
-            cit.site_name = "示例站点"
-        # 3) 目标品牌 AnswerBrandResult.sentiment，让情感率非零（qwen 正面 / deepseek 中性）
-        brand_results = (
-            db.execute(
-                select(AnswerBrandResult)
-                .join(Answer, Answer.id == AnswerBrandResult.answer_id)
-                .where(AnswerBrandResult.brand_id == seeded["target_brand_id"])
-            )
-            .scalars()
-            .all()
-        )
-        for index, br in enumerate(brand_results):
-            br.sentiment = "positive" if index % 2 == 0 else "neutral"
-        db.commit()
-    with session_factory() as db:
-        run_analysis(db, seeded["run_id"], llm_client=llm)
-    return seeded
+    from tests.geo_monitoring.reports._task17_observation_seeds import (
+        seed_observation_report_project,
+        shutdown_id_generator,
+    )
+
+    seeded = seed_observation_report_project(
+        session_factory,
+        platform_codes=("qwen", "deepseek"),
+    )
+    try:
+        yield seeded
+    finally:
+        shutdown_id_generator()
 
 
 def _insert_report(

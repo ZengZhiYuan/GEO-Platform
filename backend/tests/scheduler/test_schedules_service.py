@@ -118,6 +118,25 @@ def test_fire_schedule_creates_run_with_schedule_trigger(db, schedule_setup):
 
 
 @freeze_time("2026-06-17 09:00:00")
+def test_fire_schedule_creates_fact_run_with_observation_matrix(
+    db, schedule_setup
+):
+    """调度 Run 事实化：冻结版本、观察矩阵 prompts × platforms。"""
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+    from app.geo_monitoring.repositories.observations import list_observations
+
+    schedule = _create_schedule(db, schedule_setup["project_id"])
+    planned = datetime(2026, 6, 17, 1, 0, tzinfo=timezone.utc)
+
+    run = schedule_service.fire_schedule(db, schedule.id, planned)
+
+    assert run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION
+    assert run.fact_integrity_status == "pending"
+    # schedule_setup 装配 1 prompt × 1 平台（molizhishu_doubao_web）
+    assert len(list_observations(db, run.id)) == 1
+
+
+@freeze_time("2026-06-17 09:00:00")
 def test_fire_schedule_is_idempotent_for_same_planned_time(db, schedule_setup):
     schedule = _create_schedule(db, schedule_setup["project_id"])
     planned = datetime(2026, 6, 17, 1, 0, tzinfo=timezone.utc)
@@ -329,7 +348,12 @@ def test_fire_schedule_pre_commit_failure_leaves_no_orphan_run(
     def boom(*args, **kwargs):
         raise RuntimeError("simulated run-creation failure")
 
-    monkeypatch.setattr(schedule_service, "compute_next_fire_time", boom)
+    # 在观察矩阵创建阶段注入失败：此时 Run 已 flush 但未提交，事务回滚应清除孤儿 Run。
+    # 不能在更晚的 compute_next_fire_time 处注入——矩阵创建会经号段生成器在共享连接上
+    # 隐式提交外层事务（SQLite StaticPool 单连接制品），回滚无法再清除 Run。
+    monkeypatch.setattr(
+        "app.geo_monitoring.repositories.observations.create_observation_matrix", boom
+    )
 
     with pytest.raises(RuntimeError):
         schedule_service.fire_schedule(db, schedule.id, planned)
@@ -365,17 +389,17 @@ def test_fire_schedule_post_commit_enqueue_failure_keeps_run_collecting(
     db, schedule_setup, monkeypatch
 ):
     """Post-commit enqueue failure must NOT mark the Run 'failed'. By the time
-    _start_collection raises, it has already committed the Run as 'collecting'
-    and some query tasks may already be in the broker; the worker may still
-    consume them and write results. Marking the Run 'failed' would create the
-    inconsistent "failed Run keeps producing collection results" state. Keep the
-    Run 'collecting' (its true state) and record the enqueue failure on the
-    execution log for audit."""
+    _start_observation_collection raises, it has already committed the Run as
+    'collecting' and some observations may already be in the broker; the worker
+    may still consume them and write results. Marking the Run 'failed' would
+    create the inconsistent "failed Run keeps producing collection results"
+    state. Keep the Run 'collecting' (its true state) and record the enqueue
+    failure on the execution log for audit."""
     schedule = _create_schedule(db, schedule_setup["project_id"])
     planned = schedule_service.as_utc(schedule.next_run_at)
 
     def simulated_partial_enqueue_failure(db_arg, run_id):
-        # 模拟真实 _start_collection：先把 Run 提交为 collecting，再在入队阶段失败
+        # 模拟真实 _start_observation_collection：先把 Run 提交为 collecting，再在入队阶段失败
         # （部分消息可能已进入 broker）。
         from app.geo_monitoring.services.runs import get_run
 
@@ -386,7 +410,7 @@ def test_fire_schedule_post_commit_enqueue_failure_keeps_run_collecting(
         raise RuntimeError("simulated broker failure mid-enqueue")
 
     monkeypatch.setattr(
-        "app.geo_monitoring.services.runs._start_collection",
+        "app.geo_monitoring.services.runs._start_observation_collection",
         simulated_partial_enqueue_failure,
     )
 
@@ -424,7 +448,9 @@ def test_fire_schedule_repeated_pre_commit_failure_reuses_failed_log(
     def boom(*args, **kwargs):
         raise RuntimeError("simulated persistent failure")
 
-    monkeypatch.setattr(schedule_service, "compute_next_fire_time", boom)
+    monkeypatch.setattr(
+        "app.geo_monitoring.repositories.observations.create_observation_matrix", boom
+    )
 
     with pytest.raises(RuntimeError):
         schedule_service.fire_schedule(db, schedule.id, planned)

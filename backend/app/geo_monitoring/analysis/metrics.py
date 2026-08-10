@@ -10,8 +10,6 @@ from typing import Any
 from app.geo_monitoring.analysis.dto import (
     RANK_SOURCE_MOLIZHISHU,
     AnswerInput,
-    BrandMentionInput,
-    CitationInput,
     PlatformMetricsOutput,
     RateMetric,
     RecommendationMetric,
@@ -34,6 +32,8 @@ def resolve_brand_rank(answer: AnswerInput, brand_id: int) -> int | None:
     if answer.rank_source == RANK_SOURCE_MOLIZHISHU:
         for mention in answer.brand_mentions:
             if mention.brand_id == brand_id:
+                if not mention.is_mentioned:
+                    return None  # 未提及无排名（严格文本口径）
                 return mention.effective_rank
         return None
     return _local_relative_rank(answer, brand_id)
@@ -310,7 +310,11 @@ def compute_platform_metrics(
     brands: tuple["BrandProfile", ...] | None = None,
     decay_factor: Decimal,
 ) -> PlatformMetricsOutput:
-    from app.geo_monitoring.analysis.brands import BrandProfile, compute_brand_metrics_rows
+    # BrandProfile 仅用于签名字符串注解（forward reference），函数体内 import 不构成 F401 可见引用
+    from app.geo_monitoring.analysis.brands import (  # noqa: F401
+        BrandProfile,
+        compute_brand_metrics_rows,
+    )
     from app.geo_monitoring.analysis.competitors import (
         compute_brand_visibility_for_brand,
         compute_competitor_advantage_gap,

@@ -232,11 +232,6 @@ def is_report_retained(report: GeoReport) -> bool:
     return report.created_by == RETAIN_MARKER
 
 
-# 将报告标记为永久保留。
-def mark_report_retained(report: GeoReport) -> None:
-    report.created_by = RETAIN_MARKER
-
-
 # 使用全局配置创建默认报告存储实例。
 def _default_storage() -> ReportStorage:
     return ReportStorage(get_settings().REPORT_STORAGE_DIR)

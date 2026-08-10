@@ -15,6 +15,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
 from app.core.database import SessionLocal
+from app.core.id_generator_runtime import initialize_id_generator, shutdown_id_generator
 from app.scheduler import jobs as scheduler_jobs
 
 logger = logging.getLogger(__name__)
@@ -50,16 +51,25 @@ def create_scheduler(session_factory: sessionmaker | None = None) -> BlockingSch
 
     # 注册四个固定系统周期报告 Cron（周/月/季/年），不写入 geo_monitor_schedule
     scheduler_jobs.register_periodic_report_jobs(scheduler)
+    # 事实完整性周期巡检：最近 24 小时 passed Run 复查
+    scheduler_jobs.register_fact_integrity_audit_job(scheduler, factory)
     return scheduler
 
 
-# 调度进程主入口：校验开关、注册信号处理并启动调度器。
+# 调度进程主入口：校验开关、初始化号段、注册信号处理并启动调度器。
 def main() -> int:
     if not settings.SCHEDULER_ENABLED:
         logger.error("SCHEDULER_ENABLED=false，拒绝启动调度进程")
         return 1
 
     _configure_logging()
+    try:
+        initialize_id_generator(SessionLocal)
+    except Exception:
+        logger.exception("id generator initialization failed; refusing scheduler start")
+        shutdown_id_generator()
+        return 1
+
     scheduler = create_scheduler()
     stop_requested = False
 
@@ -81,6 +91,8 @@ def main() -> int:
         scheduler.start()
     except (KeyboardInterrupt, SystemExit):
         stop_requested = True
+    finally:
+        shutdown_id_generator()
     if stop_requested:
         logger.info("monitor scheduler stopped")
     return 0

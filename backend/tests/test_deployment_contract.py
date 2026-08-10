@@ -19,16 +19,16 @@ BACKGROUND_SERVICES = " ".join(CORE_BACKGROUND_SERVICES)
 
 
 def assert_background_restarts_are_required(jenkinsfile: str, deploy_stage: str) -> None:
-    # 核心 worker/scheduler 必须始终重启，不允许可选跳过。
+    # 所有 worker 与 scheduler 必须始终重启，不允许可选跳过。
     for param_name in (
         "RESTART_WORKER_COLLECTION",
         "RESTART_WORKER_ANALYSIS",
         "RESTART_WORKER_REPORT",
+        "RESTART_WORKER_ANALYTICS_CACHE",
         "RESTART_SCHEDULER",
     ):
         assert param_name not in jenkinsfile
 
-    assert "RESTART_WORKER_ANALYTICS_CACHE" in jenkinsfile
     assert "restartServices" in deploy_stage
     assert "worker-analytics-cache" in deploy_stage
     assert "RESTART_BACKGROUND_SERVICES" in deploy_stage
@@ -40,7 +40,7 @@ def assert_background_restarts_are_required(jenkinsfile: str, deploy_stage: str)
 
 def assert_running_task_guard_queries_active_work(deploy_stage: str) -> None:
     for snippet in (
-        "geo_query_task WHERE status = 'running'",
+        "geo_observation WHERE status = 'running'",
         "geo_monitor_run WHERE collection_status = 'running'",
         "geo_monitor_run WHERE analysis_status = 'running'",
         "geo_monitor_run WHERE report_status = 'running'",

@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
+import weakref
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -15,16 +17,62 @@ from redis import Redis
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings, settings as global_settings
+from app.core.config import Settings, register_settings_reload_hook, settings as global_settings
 from app.core.timezone import to_store
 from app.geo_monitoring.models import Brand, MonitorProject
 from app.geo_monitoring.services.analysis_scope import AnalysisScope
+from app.geo_monitoring.services.observation_scope import ObservationScope
 
 logger = logging.getLogger(__name__)
 
-_CACHE_KEY_PREFIX = "geo:analytics:v1"
+_CACHE_KEY_PREFIX = "geo:analytics:v2"
 _LOCK_KEY_PREFIX = f"{_CACHE_KEY_PREFIX}:lock"
 _LOCK_VALUE = "1"
+
+# Nacos 热更新：活跃 AnalyticsCache 实例 weak 集合 + hook 幂等注册
+_active_cache_instances: weakref.WeakSet = weakref.WeakSet()
+_reload_hook_registered = False
+
+
+def _register_reload_hook_once() -> None:
+    """幂等注册 settings reload hook（模块加载时仅注册一次）。"""
+    global _reload_hook_registered
+    if _reload_hook_registered:
+        return
+    register_settings_reload_hook(_on_settings_reloaded)
+    _reload_hook_registered = True
+
+
+def _analytics_cache_fingerprint(cfg: Any) -> tuple | None:
+    """提取 analytics cache Redis 连接特征指纹；仅用于变更检测。"""
+    if not cfg.ANALYTICS_CACHE_ENABLED:
+        return None
+    password_val = (
+        cfg.ANALYTICS_CACHE_REDIS_PASSWORD.get_secret_value()
+        if cfg.ANALYTICS_CACHE_REDIS_PASSWORD is not None
+        else None
+    )
+    return (
+        cfg.ANALYTICS_CACHE_REDIS_HOST,
+        cfg.ANALYTICS_CACHE_REDIS_PORT,
+        cfg.ANALYTICS_CACHE_REDIS_DATABASE,
+        cfg.ANALYTICS_CACHE_REDIS_USERNAME,
+        password_val,
+        cfg.ANALYTICS_CACHE_REDIS_SSL_ENABLED,
+    )
+
+
+def _on_settings_reloaded(old: Settings, new: Settings) -> None:
+    """Settings reload hook：Redis 连接目标变化时失效所有活跃 AnalyticsCache 客户端。"""
+    if _analytics_cache_fingerprint(old) == _analytics_cache_fingerprint(new):
+        return
+    for cache in list(_active_cache_instances):
+        try:
+            cache.reset_client()
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "analytics cache reset failed: %s", type(exc).__name__
+            )
 
 
 def build_analytics_warm_lock_key(
@@ -118,11 +166,26 @@ def standard_window_bounds(
 
 
 def canonical_window_days(
-    scope: AnalysisScope,
+    scope: AnalysisScope | ObservationScope,
     *,
     now: datetime,
+    request_start_at: datetime | None = None,
+    request_end_at: datetime | None = None,
 ) -> CanonicalWindowDays | None:
-    if scope.mode != "daily_latest":
+    if isinstance(scope, ObservationScope):
+        timezone_name = None
+        # ObservationScope has no timezone; caller should pass bounds for canonicity.
+        start = request_start_at
+        end = request_end_at
+        if start is None or end is None:
+            return None
+        # Resolve timezone via project id is not available here; use Asia/Shanghai only for
+        # bound comparison when project timezone unknown — prefer request_start/end already
+        # matching standard_window_bounds output from caller.
+        # Without timezone on ObservationScope, require exact match against both 7/30 windows
+        # in a caller-provided timezone via comparing normalized ISO-less wall times.
+        return None  # Observation path: canonicity decided in cache_aside via request bounds
+    if scope.mode not in {"daily_latest", "compatible_cohort"}:
         return None
     if scope.requested_start_at is None or scope.requested_end_at is None:
         return None
@@ -134,12 +197,33 @@ def canonical_window_days(
         expected_start, expected_end = standard_window_bounds(
             scope.timezone, days, now=now  # type: ignore[arg-type]
         )
-        # 请求边界与标准窗口均规范到存储时区后再比较，兼容 aware/naive 入参。
         if actual_start == _normalize_bound_for_compare(
             expected_start, scope.timezone
         ) and actual_end == _normalize_bound_for_compare(
             expected_end, scope.timezone
         ):
+            return days  # type: ignore[return-value]
+    return None
+
+
+def _observation_canonical_window_days(
+    *,
+    timezone_name: str,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    now: datetime,
+) -> CanonicalWindowDays | None:
+    if start_at is None or end_at is None:
+        return None
+    actual_start = _normalize_bound_for_compare(start_at, timezone_name)
+    actual_end = _normalize_bound_for_compare(end_at, timezone_name)
+    for days in (7, 30):
+        expected_start, expected_end = standard_window_bounds(
+            timezone_name, days, now=now  # type: ignore[arg-type]
+        )
+        if actual_start == _normalize_bound_for_compare(
+            expected_start, timezone_name
+        ) and actual_end == _normalize_bound_for_compare(expected_end, timezone_name):
             return days  # type: ignore[return-value]
     return None
 
@@ -163,9 +247,16 @@ def build_analytics_cache_key(
     revision: str,
     endpoint: str,
     params: dict[str, Any],
+    data_fingerprint: str | None = None,
+    scope_meta_fingerprint: str | None = None,
 ) -> str:
     tenant_id = project.tenant_id if project.tenant_id is not None else 0
     digest = _params_hash(params)
+    if data_fingerprint is not None and scope_meta_fingerprint is not None:
+        return (
+            f"{_CACHE_KEY_PREFIX}:{tenant_id}:{project.id}:{window_days}:"
+            f"{data_fingerprint}:{scope_meta_fingerprint}:{endpoint}:{digest}"
+        )
     return (
         f"{_CACHE_KEY_PREFIX}:{tenant_id}:{project.id}:{window_days}:"
         f"{revision}:{endpoint}:{digest}"
@@ -224,12 +315,16 @@ class AnalyticsCache:
         self._settings = settings or global_settings
         self._client = client
         self._owns_client = client is None
+        self._lock = threading.RLock()
+        _active_cache_instances.add(self)
+        _register_reload_hook_once()
 
     @property
     def client(self) -> Any:
-        if self._client is None:
-            self._client = self._build_client()
-        return self._client
+        with self._lock:
+            if self._client is None:
+                self._client = self._build_client()
+            return self._client
 
     def _build_client(self) -> Redis:
         cfg = self._settings
@@ -322,52 +417,129 @@ class AnalyticsCache:
         except Exception as exc:  # noqa: BLE001
             self._warn("unlock", exc)
 
-    def close(self) -> None:
-        if self._client is not None and self._owns_client:
+    def reset_client(self) -> None:
+        """丢弃当前 Redis 连接，下次使用时按最新 settings 重建（热更新入口）。"""
+        old = None
+        with self._lock:
+            old, self._client = self._client, None
+        if old is not None and self._owns_client:
             try:
-                self._client.close()
+                old.close()
             except Exception as exc:  # noqa: BLE001
                 self._warn("close", exc)
-            finally:
-                self._client = None
+
+    def close(self) -> None:
+        if self._owns_client:
+            with self._lock:
+                if self._client is None:
+                    return
+                old, self._client = self._client, None
+            try:
+                old.close()
+            except Exception as exc:  # noqa: BLE001
+                self._warn("close", exc)
 
 
 def get_analytics_cache(settings: Settings | None = None) -> AnalyticsCache:
     return AnalyticsCache(settings=settings or global_settings)
 
 
+def invalidate_project_scope_cache(project_id: int) -> None:
+    """失效项目维度 analytics 缓存键；失败只 warning，不影响门禁提交。"""
+    cfg = global_settings
+    if not cfg.ANALYTICS_CACHE_ENABLED:
+        return
+    pattern = f"{_CACHE_KEY_PREFIX}:*:{int(project_id)}:*"
+    client: AnalyticsCache | None = None
+    try:
+        client = get_analytics_cache(cfg)
+        redis_client = client.client
+        cursor = 0
+        while True:
+            cursor, keys = redis_client.scan(cursor=cursor, match=pattern, count=200)
+            if keys:
+                redis_client.delete(*keys)
+            if cursor == 0:
+                break
+    except Exception as exc:  # noqa: BLE001
+        target = redacted_analytics_cache_target(cfg)
+        logger.warning(
+            "analytics cache invalidate failed project_id=%s (%s): %s",
+            project_id,
+            target,
+            type(exc).__name__,
+        )
+    finally:
+        if client is not None:
+            client.close()
+
+
 def cache_aside_get_or_build(
     db: Session,
     *,
     project: MonitorProject,
-    scope: AnalysisScope,
+    scope: AnalysisScope | ObservationScope,
     endpoint: str,
     params: dict[str, Any],
     builder: Callable[[], dict[str, Any]],
     cache: AnalyticsCache | None = None,
     settings: Settings | None = None,
     now: datetime | None = None,
+    request_start_at: datetime | None = None,
+    request_end_at: datetime | None = None,
 ) -> dict[str, Any]:
-    """Canonical 窗口 + 默认参数才走 Redis；否则直接 builder。"""
+    """Canonical 窗口 + 默认参数才走 Redis；否则直接 builder。
+
+    ObservationScope 路径：缓存键同时包含 ``data_fingerprint`` 与
+    ``scope_meta_fingerprint``，避免 eligible-only key 返回陈旧 excluded_*。
+    """
     cfg = settings or global_settings
     if not cfg.ANALYTICS_CACHE_ENABLED:
         return builder()
     if not is_canonical_endpoint_params(endpoint, params):
         return builder()
-    clock = now or datetime.now(ZoneInfo(scope.timezone))
-    window = canonical_window_days(scope, now=clock)
+
+    timezone_name = (
+        scope.timezone
+        if isinstance(scope, AnalysisScope)
+        else project.timezone
+    )
+    clock = now or datetime.now(ZoneInfo(timezone_name))
+    if isinstance(scope, ObservationScope):
+        window = _observation_canonical_window_days(
+            timezone_name=timezone_name,
+            start_at=request_start_at,
+            end_at=request_end_at,
+            now=clock,
+        )
+    else:
+        window = canonical_window_days(scope, now=clock)
     if window is None:
         return builder()
 
     client = cache or get_analytics_cache(cfg)
-    revision = build_analytics_revision(db, project, scope, settings=cfg)
-    key = build_analytics_cache_key(
-        project=project,
-        window_days=window,
-        revision=revision,
-        endpoint=endpoint,
-        params=params,
-    )
+    if isinstance(scope, ObservationScope):
+        data_fp = scope.data_fingerprint
+        meta_fp = scope.scope_meta_fingerprint
+        revision = f"{data_fp}:{meta_fp}"
+        key = build_analytics_cache_key(
+            project=project,
+            window_days=window,
+            revision=revision,
+            endpoint=endpoint,
+            params=params,
+            data_fingerprint=data_fp,
+            scope_meta_fingerprint=meta_fp,
+        )
+    else:
+        revision = build_analytics_revision(db, project, scope, settings=cfg)
+        key = build_analytics_cache_key(
+            project=project,
+            window_days=window,
+            revision=revision,
+            endpoint=endpoint,
+            params=params,
+        )
     cached = client.get_json(key)
     if cached is not None:
         return cached

@@ -1,4 +1,4 @@
-"""分析链路在 Agent LLM 失败/未配置时仍落库确定性指标的测试。"""
+"""分析链路在 Agent LLM 失败/未配置时仍落库事实洞察与执行记录的测试。"""
 
 from __future__ import annotations
 
@@ -18,21 +18,14 @@ from app.geo_monitoring.agents.llm import (
 )
 from app.geo_monitoring.models import (
     AIPlatform,
-    Answer,
-    AnswerBrandResult,
     Brand,
     MonitorProject,
     MonitorRun,
     Prompt,
     PromptSet,
-    QueryTask,
 )
 from app.geo_monitoring.services.analysis import (
     AgentExecution,
-    MetricSnapshot,
-    PlatformAnalysis,
-    PromptCompetitiveness,
-    SourceStat,
     run_analysis,
     summarize_analysis_llm_failures,
 )
@@ -79,6 +72,17 @@ def _seed_run_with_many_answers(
     platform_code: str = "qwen",
     answer_count: int = 5,
 ) -> dict:
+    """Task 5：种子多 Prompt Observation 事实矩阵（legacy QueryTask/Answer 已移除）。"""
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables
+
+    ensure_fact_tables(db)
     project = MonitorProject(
         project_name="多答案分析测试",
         status="active",
@@ -127,6 +131,10 @@ def _seed_run_with_many_answers(
         expected_query_count=answer_count,
         succeeded_tasks=answer_count,
         valid_answer_count=answer_count,
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="pending",
     )
     db.add(run)
     db.flush()
@@ -140,36 +148,22 @@ def _seed_run_with_many_answers(
         )
         db.add(prompt)
         db.flush()
-        task = QueryTask(
-            run_id=run.id,
-            prompt_id=prompt.id,
-            platform_code=platform_code,
-            idempotency_key=f"multi-{run.id}-{index}",
-            status="success",
-            completed_at=now,
-            finished_at=now,
-            request_json={"contains_brand": False},  # Task 5：严格快照
-        )
-        db.add(task)
-        db.flush()
         text = f"{platform_code} 推荐目标品牌，问题 {index}。"
-        answer = Answer(
-            task_id=task.id,
-            platform_code=platform_code,
-            prompt_id=prompt.id,
-            raw_text=text,
-            normalized_text=text,
-            model_name=f"{platform_code}-model",
-        )
-        db.add(answer)
-        db.flush()
         db.add(
-            AnswerBrandResult(
-                answer_id=answer.id,
-                brand_id=target.id,
-                is_mentioned=True,
-                mention_count=1,
-                first_position=0,
+            Observation(
+                id=next_segment_id(),
+                project_id=project.id,
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code=platform_code,
+                status="success",
+                is_valid=True,
+                contains_brand=False,
+                raw_text=text,
+                normalized_text=text,
+                model_name=f"{platform_code}-model",
+                collected_at=now,
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
             )
         )
 
@@ -187,6 +181,8 @@ def test_unconfigured_agent_llm_client_returns_failure_without_network():
         output_schema=RecommendationIntentOutput,
         agent_code="classify_recommendation",
         request_id="req-unconfigured",
+        run_id=1,
+        platform_code="qwen",
     )
     import asyncio
 
@@ -196,114 +192,122 @@ def test_unconfigured_agent_llm_client_returns_failure_without_network():
     assert "AGENT_LLM_API_KEY" in result.error_message
 
 
-def test_agent_llm_error_still_persists_deterministic_metrics(session_factory):
-    llm = ThrowingLLMClient()
-    with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen",))
+def test_agent_llm_error_still_records_fact_insight_and_execution(session_factory):
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.observation_models import PlatformInsight
+    from tests.geo_monitoring.observation_factories import init_segment_ids
 
-    with session_factory() as db:
-        result = run_analysis(db, seeded["run_id"], llm_client=llm)
+    init_segment_ids(session_factory)
+    try:
+        llm = ThrowingLLMClient()
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen",))
 
-    assert result["analysis_status"] == "partial_success"
-    assert llm.calls
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
 
-    with session_factory() as db:
-        run = db.get(MonitorRun, seeded["run_id"])
-        assert run.analysis_status == "partial_success"
-        assert (run.result_json or {}).get("analysis_error")
+        assert result["analysis_status"] == "partial_success"
+        assert llm.calls
 
-        platform_rows = db.execute(
-            select(PlatformAnalysis).where(
-                PlatformAnalysis.run_id == seeded["run_id"]
-            )
-        ).scalars().all()
-        assert len(platform_rows) == 1
-        assert platform_rows[0].status == "partial_success"
-        assert platform_rows[0].valid_answer_count == 1
+        with session_factory() as db:
+            run = db.get(MonitorRun, seeded["run_id"])
+            assert run.analysis_status == "partial_success"
+            assert (run.result_json or {}).get("analysis_error")
 
-        metric_rows = db.execute(
-            select(MetricSnapshot).where(
-                MetricSnapshot.run_id == seeded["run_id"],
-                MetricSnapshot.is_deleted.is_(False),
-            )
-        ).scalars().all()
-        assert metric_rows
+            insight = db.execute(
+                select(PlatformInsight).where(
+                    PlatformInsight.run_id == seeded["run_id"],
+                    PlatformInsight.platform_code == "qwen",
+                )
+            ).scalar_one()
+            assert insight.status == "failed"
+            assert insight.error_code == "llm_partial_failure"
 
-        source_rows = db.execute(
-            select(SourceStat).where(SourceStat.run_id == seeded["run_id"])
-        ).scalars().all()
-        assert source_rows
-
-        prompt_rows = db.execute(
-            select(PromptCompetitiveness).where(
-                PromptCompetitiveness.run_id == seeded["run_id"]
-            )
-        ).scalars().all()
-        assert prompt_rows
-
-        failed_exec = db.execute(
-            select(AgentExecution).where(
-                AgentExecution.run_id == seeded["run_id"],
-                AgentExecution.status == "failed",
-            )
-        ).scalars().all()
-        assert failed_exec
-        assert any(row.error_message for row in failed_exec)
+            failed_exec = db.execute(
+                select(AgentExecution).where(
+                    AgentExecution.run_id == seeded["run_id"],
+                    AgentExecution.status == "failed",
+                )
+            ).scalars().all()
+            assert failed_exec
+            assert any(row.error_message for row in failed_exec)
+    finally:
+        shutdown_id_generator()
 
 
-def test_unconfigured_llm_client_yields_partial_success_with_metrics(session_factory):
-    llm = UnconfiguredAgentLLMClient(
-        missing_fields=("AGENT_LLM_BASE_URL", "AGENT_LLM_API_KEY", "AGENT_LLM_MODEL")
-    )
-    with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen",))
+def test_unconfigured_llm_client_yields_partial_success_with_fact_insight(session_factory):
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.observation_models import PlatformInsight
+    from tests.geo_monitoring.observation_factories import init_segment_ids
 
-    with session_factory() as db:
-        result = run_analysis(db, seeded["run_id"], llm_client=llm)
+    init_segment_ids(session_factory)
+    try:
+        llm = UnconfiguredAgentLLMClient(
+            missing_fields=("AGENT_LLM_BASE_URL", "AGENT_LLM_API_KEY", "AGENT_LLM_MODEL")
+        )
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen",))
 
-    assert result["analysis_status"] == "partial_success"
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
 
-    with session_factory() as db:
-        rows = db.execute(
-            select(PlatformAnalysis).where(
-                PlatformAnalysis.run_id == seeded["run_id"]
-            )
-        ).scalars().all()
-        assert len(rows) == 1
+        assert result["analysis_status"] == "partial_success"
 
-        orchestrator = db.execute(
-            select(AgentExecution).where(
-                AgentExecution.run_id == seeded["run_id"],
-                AgentExecution.agent_code == "analysis_orchestrator",
-            )
-        ).scalar_one_or_none()
-        assert orchestrator is not None
-        assert orchestrator.status == "failed"
-        assert orchestrator.error_message
+        with session_factory() as db:
+            rows = db.execute(
+                select(PlatformInsight).where(
+                    PlatformInsight.run_id == seeded["run_id"]
+                )
+            ).scalars().all()
+            assert len(rows) == 1
+            assert rows[0].status == "failed"
+
+            orchestrator = db.execute(
+                select(AgentExecution).where(
+                    AgentExecution.run_id == seeded["run_id"],
+                    AgentExecution.agent_code == "analysis_orchestrator",
+                )
+            ).scalar_one_or_none()
+            assert orchestrator is not None
+            assert orchestrator.status == "failed"
+            assert orchestrator.error_message
+    finally:
+        shutdown_id_generator()
 
 
-def test_classify_answers_fast_fails_per_platform_after_degradable_llm_error(
-    session_factory,
-):
-    llm = SlowFailingLLMClient(delay_seconds=0.05)
-    with session_factory() as db:
-        seeded = _seed_run_with_many_answers(db, answer_count=5)
+def test_classify_answers_fast_fails_per_platform_after_llm_error(session_factory):
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from app.geo_monitoring.observation_models import PlatformInsight
+    from tests.geo_monitoring.observation_factories import init_segment_ids
 
-    with session_factory() as db:
-        result = run_analysis(db, seeded["run_id"], llm_client=llm)
+    init_segment_ids(session_factory)
+    try:
+        llm = SlowFailingLLMClient(delay_seconds=0.05)
+        with session_factory() as db:
+            seeded = _seed_run_with_many_answers(db, answer_count=5)
 
-    assert result["analysis_status"] == "partial_success"
-    # 单平台首次可降级失败后应熔断，不再对剩余答案逐条调用
-    assert len(llm.calls) == 1
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
 
-    with session_factory() as db:
-        rows = db.execute(
-            select(PlatformAnalysis).where(
-                PlatformAnalysis.run_id == seeded["run_id"]
-            )
-        ).scalars().all()
-        assert len(rows) == 1
-        assert rows[0].valid_answer_count == 5
+        assert result["analysis_status"] == "partial_success"
+        # 单平台首次可降级失败后应熔断，不再对剩余答案逐条调用
+        # （情绪节点独立逐品牌调用，不计入平台熔断断言）
+        classify_calls = [
+            c for c in llm.calls if c.template_key == "classify_recommendation"
+        ]
+        assert len(classify_calls) == 1
+
+        with session_factory() as db:
+            rows = db.execute(
+                select(PlatformInsight).where(
+                    PlatformInsight.run_id == seeded["run_id"],
+                    PlatformInsight.platform_code == "qwen",
+                )
+            ).scalars().all()
+            assert len(rows) == 1
+            assert rows[0].status == "failed"
+    finally:
+        shutdown_id_generator()
 
 
 def test_unconfigured_llm_skips_remaining_answer_classifications(session_factory):
@@ -316,17 +320,27 @@ def test_unconfigured_llm_skips_remaining_answer_classifications(session_factory
             self.calls.append(request)
             return await super().generate_structured(request)
 
-    llm = TrackingUnconfiguredClient(
-        missing_fields=("AGENT_LLM_BASE_URL", "AGENT_LLM_API_KEY", "AGENT_LLM_MODEL")
-    )
-    with session_factory() as db:
-        seeded = _seed_run_with_many_answers(db, answer_count=5)
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
 
-    with session_factory() as db:
-        result = run_analysis(db, seeded["run_id"], llm_client=llm)
+    init_segment_ids(session_factory)
+    try:
+        llm = TrackingUnconfiguredClient(
+            missing_fields=("AGENT_LLM_BASE_URL", "AGENT_LLM_API_KEY", "AGENT_LLM_MODEL")
+        )
+        with session_factory() as db:
+            seeded = _seed_run_with_many_answers(db, answer_count=5)
 
-    assert result["analysis_status"] == "partial_success"
-    assert len(llm.calls) == 1
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        assert result["analysis_status"] == "partial_success"
+        classify_calls = [
+            c for c in llm.calls if c.template_key == "classify_recommendation"
+        ]
+        assert len(classify_calls) == 1
+    finally:
+        shutdown_id_generator()
 
 
 def test_summarize_analysis_llm_failures_dedupes_platform_agent_codes():
@@ -351,11 +365,18 @@ def test_summarize_analysis_llm_failures_dedupes_platform_agent_codes():
 
 
 def test_fake_llm_success_path_still_passes(session_factory):
-    llm = FakeLLMClient()
-    with session_factory() as db:
-        seeded = _seed_run(db, platforms=("qwen",))
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
 
-    with session_factory() as db:
-        result = run_analysis(db, seeded["run_id"], llm_client=llm)
+    init_segment_ids(session_factory)
+    try:
+        llm = FakeLLMClient()
+        with session_factory() as db:
+            seeded = _seed_run(db, platforms=("qwen",))
 
-    assert result["analysis_status"] == "completed"
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        assert result["analysis_status"] == "completed"
+    finally:
+        shutdown_id_generator()

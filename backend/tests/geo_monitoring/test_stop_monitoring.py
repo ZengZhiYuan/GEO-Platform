@@ -5,27 +5,25 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 
 from app.geo_monitoring.models import (
-    Answer,
-    AnswerBrandResult,
-    AnswerCitation,
-    AnswerReasoning,
     MonitorProject,
     MonitorRun,
     ProviderBatch,
-    QueryTask,
 )
-from app.geo_monitoring.services import runs as run_service
+from app.geo_monitoring.observation_models import (
+    CollectionAttempt,
+    Observation,
+    ObservationCitation,
+)
 from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
 
 
-def _enable_molizhishu_runtime(session_factory) -> None:
-    import os
-
+def _enable_molizhishu_runtime(session_factory, monkeypatch) -> None:
     from app.core.config import get_settings
     from app.geo_monitoring.services import collection as collection_service
 
-    os.environ["MOLIZHISHU_ENABLED"] = "true"
-    os.environ["MOLIZHISHU_API_TOKEN"] = "test-molizhishu-token"
+    # monkeypatch 负责在测试结束后还原 MOLIZHISHU 环境变量，避免污染后续测试。
+    monkeypatch.setenv("MOLIZHISHU_ENABLED", "true")
+    monkeypatch.setenv("MOLIZHISHU_API_TOKEN", "test-molizhishu-token")
     get_settings.cache_clear()
     collection_service.configure_runtime(
         collection_service.build_default_runtime(
@@ -73,16 +71,18 @@ def _seed_collecting_molizhishu_run(
     client,
     session_factory,
     project_id: int,
+    monkeypatch,
     *,
     statuses: list[str],
     provider_task_ids: list[str | None],
 ) -> dict:
-    """创建一个处于采集中的模力指数 run，并手动设置任务状态与 provider taskId。
+    """创建一个处于采集中的模力指数 run，并手动设置 Observation 状态与 Attempt provider taskId。
 
     注意：MOLIZHISHU_PROVIDER_BATCH_ENABLED 默认开启，run 创建会自动建 ProviderBatch
-    并给任务写 provider_batch_id，因此测试中 batch 数量需动态计算、不可硬编码。
+    并给每个 Observation 预创建 CollectionAttempt，因此测试中 batch 数量需动态计算、
+    不可硬编码；Observation 与 Attempt 一一对应（同 id 升序）。
     """
-    _enable_molizhishu_runtime(session_factory)
+    _enable_molizhishu_runtime(session_factory, monkeypatch)
     _active_prompt_setup(client, project_id, prompt_count=len(statuses))
     _seed_platforms(session_factory)
     with session_factory() as db:
@@ -100,31 +100,46 @@ def _seed_collecting_molizhishu_run(
     ).json()["data"]
 
     with session_factory() as db:
-        tasks = list(
+        observations = list(
             db.execute(
-                select(QueryTask)
-                .where(QueryTask.run_id == run["id"], QueryTask.is_deleted.is_(False))
-                .order_by(QueryTask.id)
+                select(Observation)
+                .where(Observation.run_id == run["id"])
+                .order_by(Observation.id)
             )
             .scalars()
             .all()
         )
-        assert len(tasks) == len(statuses)
+        assert len(observations) == len(statuses)
+        attempts = list(
+            db.execute(
+                select(CollectionAttempt)
+                .join(
+                    Observation,
+                    Observation.id == CollectionAttempt.observation_id,
+                )
+                .where(Observation.run_id == run["id"])
+                .order_by(CollectionAttempt.observation_id, CollectionAttempt.id)
+            )
+            .scalars()
+            .all()
+        )
+        assert len(attempts) == len(statuses)
         now = datetime.now(timezone.utc)
-        for task, status, provider_task_id in zip(
-            tasks, statuses, provider_task_ids, strict=True
+        for observation, status, provider_task_id, attempt in zip(
+            observations, statuses, provider_task_ids, attempts, strict=True
         ):
-            task.status = status
+            observation.status = status
             if provider_task_id:
-                task.provider_task_id = provider_task_id
-                task.provider_subtask_id = f"sub-{task.id}"
-                task.provider_name = "molizhishu"
+                attempt.provider_task_id = provider_task_id
+                attempt.provider_subtask_id = f"sub-{observation.id}"
+                attempt.provider_status = "running"
             if status == "success":
-                task.completed_at = now
-                task.finished_at = now
+                observation.collected_at = now
+                observation.is_valid = True
+                observation.raw_text = "已采集回答"
+                attempt.provider_status = "success"
             elif status in {"failed", "cancelled"}:
-                task.completed_at = now
-                task.finished_at = now
+                observation.collected_at = now
         # 强制回到采集中进行停止监测测试
         stored = db.get(MonitorRun, run["id"])
         stored.status = "collecting"
@@ -148,60 +163,35 @@ def _count_batches(session_factory, run_id: int) -> int:
         )
 
 
-def _attach_answer(session_factory, *, run_id: int, task_id: int) -> int:
-    """为指定任务附加 Answer（含引用/品牌/推理），返回 answer_id。"""
-    from app.geo_monitoring.models import Brand
+def _attach_observation_facts(
+    session_factory, *, run_id: int, observation_id: int
+) -> int:
+    """为指定 Observation 附加成功事实（含引用），返回 observation_id。"""
+    from app.core.id_generator_runtime import next_segment_ids
 
     with session_factory() as db:
-        run = db.get(MonitorRun, run_id)
-        brand = Brand(
-            project_id=run.project_id,
-            brand_name="停止监测目标品牌",
-            brand_type="target",
-            status="active",
-        )
-        db.add(brand)
-        db.flush()
-        task = db.get(QueryTask, task_id)
-        answer = Answer(
-            task_id=task.id,
-            platform_code=task.platform_code,
-            prompt_id=task.prompt_id,
-            raw_text="采集到的回答",
-            normalized_text="采集到的回答",
-            collected_at=datetime.now(timezone.utc),
-        )
-        db.add(answer)
+        observation = db.get(Observation, observation_id)
+        observation.raw_text = "采集到的回答"
+        observation.normalized_text = "采集到的回答"
+        observation.model_name = "molizhishu:doubao"
+        observation.status = "success"
+        observation.is_valid = True
+        observation.collected_at = datetime.now(timezone.utc)
         db.flush()
         db.add(
-            AnswerCitation(
-                answer_id=answer.id,
+            ObservationCitation(
+                id=next_segment_ids(1)[0],
+                observation_id=observation.id,
                 citation_no=1,
                 title="引用标题",
                 url="https://example.com/source",
                 domain="example.com",
-            )
-        )
-        db.add(
-            AnswerBrandResult(
-                answer_id=answer.id,
-                brand_id=brand.id,
-                is_mentioned=True,
-                mention_count=1,
-                first_position=1,
-                context_json={},
-            )
-        )
-        db.add(
-            AnswerReasoning(
-                answer_id=answer.id,
-                provider_name="molizhishu",
-                reasoning_summary="摘要",
-                reasoning_content="完整推理内容",
+                normalized_url="https://example.com/source",
+                normalized_domain="example.com",
             )
         )
         db.commit()
-        return answer.id
+        return observation.id
 
 
 def _patch_scheduler(monkeypatch) -> list[tuple[int, dict]]:
@@ -214,11 +204,6 @@ def _patch_scheduler(monkeypatch) -> list[tuple[int, dict]]:
         "schedule_molizhishu_provider_stop",
         lambda run_id, targets: scheduled.append((run_id, dict(targets))) or True,
     )
-    monkeypatch.setattr(
-        collection_service,
-        "stop_molizhishu_provider_tasks_for_run",
-        lambda db, run_id: 0,
-    )
     return scheduled
 
 
@@ -230,6 +215,7 @@ def test_stop_monitoring_soft_deletes_run_and_blocks_downstream(
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["success", "running"],
         provider_task_ids=[None, "provider-task-1"],
     )
@@ -245,7 +231,7 @@ def test_stop_monitoring_soft_deletes_run_and_blocks_downstream(
     assert data["soft_deleted"] is True
     assert data["provider_stop_scheduled"] is True
     assert data["provider_task_ids"] == ["provider-task-1"]
-    assert data["affected_query_task_count"] == 2
+    assert data["affected_observation_count"] == 2
     assert data["affected_provider_batch_count"] == expected_batches
 
     with session_factory() as db:
@@ -263,55 +249,56 @@ def test_stop_monitoring_soft_deletes_run_and_blocks_downstream(
     assert set(scheduled[0][1]) == {"provider-task-1"}
 
 
-def test_stop_monitoring_soft_deletes_related_data_including_successful_answers(
+def test_stop_monitoring_soft_deletes_related_data_preserves_observation_facts(
     client, session_factory, project_id, monkeypatch
 ):
+    """停止监测软删除 ProviderBatch 等关联数据，但保留 Observation 成功事实。
+
+    Observation/CollectionAttempt/ObservationCitation 无 is_deleted 列，不参与级联
+    软删除；run 软删除即停止门禁（事实矩阵在停止后原样保留，不再改写状态）。
+    """
     _patch_scheduler(monkeypatch)
     run = _seed_collecting_molizhishu_run(
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["success"],
         provider_task_ids=["provider-task-done"],
     )
     with session_factory() as db:
-        task = db.execute(
-            select(QueryTask).where(QueryTask.run_id == run["id"])
+        observation = db.execute(
+            select(Observation).where(Observation.run_id == run["id"])
         ).scalar_one()
-        task_id = task.id
-    answer_id = _attach_answer(session_factory, run_id=run["id"], task_id=task_id)
+        observation_id = observation.id
+    _attach_observation_facts(
+        session_factory, run_id=run["id"], observation_id=observation_id
+    )
 
     response = client.post(f"/api/geo-monitoring/runs/{run['id']}/stop-monitoring")
     assert response.json()["code"] == 0
 
     with session_factory() as db:
-        task_row = db.get(QueryTask, task_id)
-        assert task_row.is_deleted is True
-        # 已成功任务保留 success 语义，仅软删除
-        assert task_row.status == "success"
+        observation = db.get(Observation, observation_id)
+        # 已成功 Observation 保留 success 语义与事实数据，不做软删除/改写
+        assert observation.status == "success"
+        assert observation.raw_text == "采集到的回答"
+        assert observation.is_valid is True
+        assert observation.collected_at is not None
 
         batch = db.execute(
             select(ProviderBatch).where(ProviderBatch.run_id == run["id"])
         ).scalar_one()
         assert batch.is_deleted is True
 
-        answer = db.get(Answer, answer_id)
-        assert answer.is_deleted is True
-
         citation = db.execute(
-            select(AnswerCitation).where(AnswerCitation.answer_id == answer_id)
+            select(ObservationCitation).where(
+                ObservationCitation.observation_id == observation_id
+            )
         ).scalar_one()
-        assert citation.is_deleted is True
-
-        brand_result = db.execute(
-            select(AnswerBrandResult).where(AnswerBrandResult.answer_id == answer_id)
-        ).scalar_one()
-        assert brand_result.is_deleted is True
-
-        reasoning = db.execute(
-            select(AnswerReasoning).where(AnswerReasoning.answer_id == answer_id)
-        ).scalar_one()
-        assert reasoning.is_deleted is True
+        assert citation.citation_no == 1
+        assert citation.title == "引用标题"
+        assert citation.url == "https://example.com/source"
 
 
 def test_stop_monitoring_rejects_non_collecting_phase(
@@ -322,6 +309,7 @@ def test_stop_monitoring_rejects_non_collecting_phase(
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["running"],
         provider_task_ids=["provider-task-1"],
     )
@@ -374,6 +362,7 @@ def test_stop_monitoring_dedupes_shared_provider_task_id_across_tasks_and_batche
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["running", "running"],
         provider_task_ids=["shared-task-1", "shared-task-1"],
     )
@@ -403,6 +392,7 @@ def test_stop_monitoring_collects_provider_task_id_from_batch(
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["running"],
         provider_task_ids=[None],
     )
@@ -423,16 +413,19 @@ def test_stop_monitoring_collects_provider_task_id_from_batch(
 def test_provider_batch_write_blocked_after_stop_monitoring(
     client, session_factory, project_id, monkeypatch
 ):
-    """停止监测后，worker / callback / 轮询即使再次拿到结果调用 _write_platform_answer_to_session，
-    也不得在已软删除的任务上新建活跃 Answer。
+    """停止监测后，worker / 轮询即使再次拿到结果调用 persist_observation_success /
+    persist_observation_failure，也不得在已软删除 run 下改写 Observation。
 
-    选用 success 任务 + 已软删除 Answer 的场景可靠复现：success 状态会绕过终态早退分支，
-    且 stop-monitoring 把原 Answer 软删除后 answer_repo.get_by_task_id 返回 None，
-    若不校验 is_deleted 会新建一条活跃 Answer（核心 P0）。"""
+    Observation/CollectionAttempt 无 is_deleted 列，停止后状态保持 running 不变；
+    以 run 软删除为唯一停止门禁，persist_* 写入路径必须再次校验 run 未软删除
+    （核心 P0：停止后不得再落盘任何新写入 / 新建活跃事实）。"""
     from app.geo_monitoring.adapters.base import PlatformAnswer
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
     from app.geo_monitoring.services.collection import (
-        TaskSnapshot,
-        _write_platform_answer_to_session,
+        ObservationSnapshot,
+        normalize_collection_error,
+        persist_observation_failure,
+        persist_observation_success,
     )
 
     _patch_scheduler(monkeypatch)
@@ -440,20 +433,25 @@ def test_provider_batch_write_blocked_after_stop_monitoring(
         client,
         session_factory,
         project_id,
-        statuses=["success"],
+        monkeypatch,
+        statuses=["running"],
         provider_task_ids=["done-task-1"],
     )
     with session_factory() as db:
-        task = db.execute(
-            select(QueryTask).where(QueryTask.run_id == run["id"])
+        observation = db.execute(
+            select(Observation).where(Observation.run_id == run["id"])
+        ).scalar_one()
+        attempt = db.execute(
+            select(CollectionAttempt).where(
+                CollectionAttempt.observation_id == observation.id
+            )
         ).scalar_one()
         run_row = db.get(MonitorRun, run["id"])
-        snapshot = TaskSnapshot(
-            task_id=task.id,
+        snapshot = ObservationSnapshot(
+            observation_id=observation.id,
             run_id=run["id"],
-            prompt_id=task.prompt_id,
-            platform_code=task.platform_code,
-            idempotency_key=task.idempotency_key,
+            prompt_id=observation.prompt_id,
+            platform_code=observation.platform_code,
             prompt_text="问题 1",
             model_name="molizhishu:doubao",
             project_id=run_row.project_id,
@@ -461,13 +459,15 @@ def test_provider_batch_write_blocked_after_stop_monitoring(
             provider_mode="search",
             provider_screenshot=0,
             region_code=None,
-            aidso_thinking_enabled=False,
-            request_json=task.request_json,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            request_id=f"observation-{observation.id}",
             reclaim=False,
+            attempt_id=attempt.id,
         )
-    _attach_answer(session_factory, run_id=run["id"], task_id=task.id)
+        observation_id = observation.id
+        attempt_id = attempt.id
 
-    # 停止监测：软删除 run + task(success) + Answer + batch
+    # 停止监测：软删除 run + batch；Observation 保持 running
     stop_response = client.post(f"/api/geo-monitoring/runs/{run['id']}/stop-monitoring")
     assert stop_response.json()["code"] == 0
 
@@ -480,24 +480,28 @@ def test_provider_batch_write_blocked_after_stop_monitoring(
         provider_request_id="done-sub-1",
         raw_response=None,
     )
-    # 模拟 worker 恢复后回写
+    # 模拟 worker 恢复后成功回写：必须被 run 软删除守卫拦截
     with session_factory() as db:
-        created = _write_platform_answer_to_session(
-            db, snapshot, platform_answer, require_running=False
+        persist_observation_success(snapshot, platform_answer)
+        db.commit()
+    with session_factory() as db:
+        observation = db.get(Observation, observation_id)
+        assert observation.status == "running"  # 未被改写成 success
+        assert observation.raw_text is None  # 不得落盘答案
+        attempt = db.get(CollectionAttempt, attempt_id)
+        assert attempt.provider_status == "running"  # 不得改写 Attempt
+        assert attempt.finished_at is None
+
+    # 失败回写同样被拦截
+    with session_factory() as db:
+        persist_observation_failure(
+            snapshot, normalize_collection_error(Exception("late failure"))
         )
         db.commit()
-
-    assert created is False
     with session_factory() as db:
-        active_answer = db.execute(
-            select(Answer).where(
-                Answer.task_id == snapshot.task_id,
-                Answer.is_deleted.is_(False),
-            )
-        ).scalar_one_or_none()
-        assert active_answer is None  # 不得新增活跃 Answer
-        task_row = db.get(QueryTask, snapshot.task_id)
-        assert task_row.is_deleted is True  # 任务仍处于软删除
+        observation = db.get(Observation, observation_id)
+        assert observation.status == "running"  # 未被改写成 failed
+        assert observation.invalid_reason is None
 
 
 def test_refresh_run_compensates_provider_stop_when_soft_deleted(
@@ -622,9 +626,8 @@ def test_soft_deleted_run_is_not_enqueued_for_analysis(session_factory, monkeypa
 def test_late_callback_does_not_recover_stopped_run(
     client, session_factory, project_id, monkeypatch
 ):
-    """已停止 run 收到第三方回调时，不得恢复任务、不得写答案、不得入队分析。"""
+    """已停止 run 收到第三方回调时，不得恢复 Observation、不得写答案、不得入队分析。"""
     from app.geo_monitoring.services import collection as collection_service
-    from app.worker.actors.analysis import maybe_enqueue_run_analysis  # noqa: F401
 
     scheduled_analysis: list[int] = []
     monkeypatch.setattr(
@@ -636,6 +639,7 @@ def test_late_callback_does_not_recover_stopped_run(
         client,
         session_factory,
         project_id,
+        monkeypatch,
         statuses=["running"],
         provider_task_ids=["cb-task-1"],
     )
@@ -648,12 +652,14 @@ def test_late_callback_does_not_recover_stopped_run(
         stored.collection_status = "cancelled"
         stored.analysis_status = "skipped"
         stored.report_status = "skipped"
-        task = db.execute(
-            select(QueryTask).where(QueryTask.run_id == run["id"])
+        attempt = db.execute(
+            select(CollectionAttempt)
+            .join(Observation, Observation.id == CollectionAttempt.observation_id)
+            .where(Observation.run_id == run["id"])
         ).scalar_one()
-        provider_task_id = task.provider_task_id
-        subtask_id = task.provider_subtask_id
-        task_id = task.id
+        provider_task_id = attempt.provider_task_id
+        subtask_id = attempt.provider_subtask_id
+        observation_id = attempt.observation_id
         db.commit()
 
     payload = {
@@ -668,30 +674,28 @@ def test_late_callback_does_not_recover_stopped_run(
         },
     }
     with session_factory() as db:
-        collection_service.handle_molizhishu_callback(db, payload)
+        result = collection_service.handle_molizhishu_callback(db, payload)
         db.commit()
 
+    assert result.outcome == "ignored"
     with session_factory() as db:
         run_row = db.get(MonitorRun, run["id"])
         assert run_row.is_deleted is True
         assert run_row.status == "cancelled"
         assert run_row.analysis_status == "skipped"
-        task_row = db.get(QueryTask, task_id)
-        # 任务未被回调恢复或改写（含 provider_status 等业务字段）
-        assert task_row.status == "running"
-        assert task_row.provider_status is None
-        answer = db.execute(
-            select(Answer).where(Answer.task_id == task_id)
-        ).scalar_one_or_none()
-        assert answer is None
+        observation = db.get(Observation, observation_id)
+        # Observation 未被回调恢复或改写（含 raw_text 等业务字段）
+        assert observation.status == "running"
+        assert observation.raw_text is None
+        assert observation.invalid_reason is None
 
     assert scheduled_analysis == []
 
 
-def test_claim_skips_task_when_run_soft_deleted(
+def test_claim_skips_observation_when_run_soft_deleted(
     client, session_factory, project_id, monkeypatch
 ):
-    """worker 认领任务前必须跳过已软删除 run 下的任务。"""
+    """worker 认领 Observation 前必须跳过已软删除 run 下的观察。"""
     from app.geo_monitoring.services import collection as collection_service
 
     _active_prompt_setup(client, project_id, prompt_count=1)
@@ -711,19 +715,16 @@ def test_claim_skips_task_when_run_soft_deleted(
     ).json()["data"]
 
     with session_factory() as db:
-        task = db.execute(
-            select(QueryTask).where(QueryTask.run_id == run["id"])
+        observation = db.execute(
+            select(Observation).where(Observation.run_id == run["id"])
         ).scalar_one()
-        task_id = task.id
-        task.status = "pending"
-        task.provider_batch_id = None
+        observation_id = observation.id
         stored = db.get(MonitorRun, run["id"])
         stored.is_deleted = True
         stored.deleted_at = datetime.now(timezone.utc)
         db.commit()
 
-    runtime = collection_service.get_runtime()
-    snapshot = collection_service._claim_task_for_execution(runtime, task_id)
+    snapshot = collection_service.claim_observation(observation_id)
 
     assert snapshot is None
 
@@ -735,8 +736,19 @@ def test_claim_skips_task_when_run_soft_deleted(
 
 def _seed_soft_deleted_terminal_run(session_factory) -> int:
     from app.geo_monitoring.models import AIPlatform, Prompt, PromptSet
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+    )
+    from tests.geo_monitoring.observation_factories import (
+        ensure_fact_tables,
+        init_segment_ids,
+    )
 
     with session_factory() as db:
+        ensure_fact_tables(db)
+        init_segment_ids(session_factory)
         project = MonitorProject(project_name="stop-monitoring-block", status="active")
         db.add(project)
         db.flush()
@@ -774,22 +786,159 @@ def _seed_soft_deleted_terminal_run(session_factory) -> int:
             platform_codes=["molizhishu_doubao_web"],
             expected_query_count=1,
             total_tasks=1,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="pending",
             is_deleted=True,
             deleted_at=datetime.now(timezone.utc),
         )
         db.add(run)
         db.flush()
+        from app.core.id_generator_runtime import next_segment_ids
+
         db.add(
-            QueryTask(
+            Observation(
+                id=next_segment_ids(1)[0],
+                project_id=project.id,
                 run_id=run.id,
                 prompt_id=prompt.id,
                 platform_code=DEFAULT_PLATFORMS[0]["platform_code"],
-                idempotency_key=f"block-{run.id}",
                 status="cancelled",
-                is_deleted=True,
-                deleted_at=datetime.now(timezone.utc),
-                request_json={"contains_brand": False},  # Task 5：严格快照
+                is_valid=False,
+                contains_brand=False,
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
             )
         )
         db.commit()
         return run.id
+
+
+def test_stop_monitoring_collects_observation_attempt_provider_task_ids(
+    client, session_factory, project_id, monkeypatch
+):
+    """停止监测应从 Observation Attempt / ProviderBatch 收集 provider taskId。"""
+    from app.core.id_generator_runtime import next_segment_ids
+    from app.geo_monitoring.models import Prompt, PromptSet
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        CollectionAttempt,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
+
+    scheduled = _patch_scheduler(monkeypatch)
+    _enable_molizhishu_runtime(session_factory, monkeypatch)
+    _seed_platforms(session_factory)
+
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        init_segment_ids(session_factory)
+        project = db.get(MonitorProject, project_id)
+        project.default_platform_codes = ["molizhishu_doubao_web"]
+        prompt_set = PromptSet(
+            project_id=project_id,
+            set_name="ObsStop",
+            version_no="v1",
+            status="active",
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="p1",
+            prompt_text="停止观测",
+        )
+        db.add(prompt)
+        db.flush()
+        run = MonitorRun(
+            run_no="RUN-OBS-STOP",
+            project_id=project_id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            status="collecting",
+            collection_status="running",
+            collection_source="molizhishu",
+            platform_codes=["molizhishu_doubao_web"],
+            expected_query_count=1,
+            total_tasks=1,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="pending",
+        )
+        db.add(run)
+        db.flush()
+        obs_id, attempt_id = next_segment_ids(2)
+        observation = Observation(
+            id=obs_id,
+            project_id=project_id,
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="molizhishu_doubao_web",
+            status="running",
+            is_valid=False,
+            contains_brand=False,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+        )
+        db.add(observation)
+        batch = ProviderBatch(
+            run_id=run.id,
+            provider_name="molizhishu",
+            batch_no=1,
+            status="processing",
+            total_items=1,
+            provider_task_id="task-obs-stop-1",
+        )
+        db.add(batch)
+        db.flush()
+        db.add(
+            CollectionAttempt(
+                id=attempt_id,
+                observation_id=observation.id,
+                attempt_no=1,
+                provider_batch_id=batch.id,
+                provider_mode="search",
+                provider_task_id="task-obs-stop-1",
+                provider_subtask_id="sub-obs-stop-1",
+                provider_status="running",
+            )
+        )
+        db.commit()
+        run_id = run.id
+        observation_id = observation.id
+
+    response = client.post(f"/api/geo-monitoring/runs/{run_id}/stop-monitoring")
+    assert response.status_code == 200
+    body = response.json()["data"]
+    assert body["stopped"] is True
+    assert body["soft_deleted"] is True
+    assert "task-obs-stop-1" in body["provider_task_ids"]
+    assert scheduled
+    assert "task-obs-stop-1" in scheduled[0][1]
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, run_id)
+        assert run.is_deleted is True
+        observation = db.get(Observation, observation_id)
+        assert observation is not None
+        # soft-deleted run 下 late callback / poll 不得再写 Observation
+        from app.geo_monitoring.services import collection as collection_service
+
+        result = collection_service.handle_molizhishu_callback(
+            db,
+            {
+                "taskId": "task-obs-stop-1",
+                "subTaskId": "sub-obs-stop-1",
+                "status": "completed",
+                "answerContent": "晚到结果",
+                "citationList": [],
+                "referenceList": [],
+            },
+        )
+        assert result.outcome == "ignored"
+        db.refresh(observation)
+        assert observation.status == "running"
+        assert observation.raw_text is None

@@ -8,12 +8,15 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+
 os.environ["APP_DEBUG"] = "false"
 os.environ["APP_ENV"] = "test"
 os.environ["DATABASE_URL"] = "sqlite+pysqlite:///:memory:"
 os.environ["REDIS_URL"] = "redis://test-redis.invalid:6379/15"
 os.environ["DRAMATIQ_BROKER"] = "stub"
 os.environ["NACOS_ENABLED"] = "false"
+# 隔离测试命名空间；不得依赖开发机隐式 ID_SEGMENT_NAMESPACE。
+os.environ["ID_SEGMENT_NAMESPACE"] = "12"
 
 # 官方平台默认启用测试凭证；模力指数默认关闭，需 molizhishu_client fixture 覆盖启用路径。
 for _env_key, _env_value in {
@@ -63,14 +66,47 @@ def compile_big_integer_for_sqlite(type_, compiler, **kw):
 def session_factory():
     from app.core.database import Base
     from app.geo_monitoring import models  # noqa: F401
+    import app.geo_generate.models  # noqa: F401
     import app.geo_monitoring.reports.storage  # noqa: F401
+    # 分析阶段实体（AgentExecution/PlatformAnalysis/...）注册在 Base.metadata，
+    # 需随 create_all 建表，否则 stop-monitoring 级联软删除在单文件运行时缺表
+    from app.geo_monitoring.services import analysis  # noqa: F401
 
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
+
+    from sqlalchemy import event
+
+    @event.listens_for(engine, "connect")
+    def _do_connect(dbapi_connection, connection_record):
+        # 禁用 sqlite3 自动 BEGIN，改由 do_begin 事件显式控制（官方
+        # sqlite_enabling_transactions 模式），对齐 PostgreSQL 事务语义：
+        # 默认隐式事务下 SAVEPOINT 会隐式 BEGIN、RELEASE SAVEPOINT 会把
+        # 该隐式事务提交掉，此后 rollback 变 no-op——依赖回滚语义的代码
+        # （如 sentiment 节点回滚 normalize 未提交写入）在测试中假绿。
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(engine, "begin")
+    def _do_begin(conn):
+        # 官方 sqlite_enabling_transactions 模式：显式发送 BEGIN。
+        # 嵌套事务（SAVEPOINT）直接执行 SAVEPOINT SQL，不触发 begin 事件。
+        # 守卫检查 DBAPI 层状态：StaticPool 单连接被多 session 共享时，
+        # 后续 session 复用已有事务，不重复 BEGIN（对齐旧隐式事务行为）。
+        dbapi = conn.connection.dbapi_connection
+        if not dbapi.in_transaction:
+            conn.exec_driver_sql("BEGIN")
     Base.metadata.create_all(engine)
+    # Observation 事实表不注册在 Base.metadata（观察模型未随 models/__init__ 导入），
+    # 需显式建表；IdSegmentAllocation 与 NEW_FACT_TABLES 供事实 ID 号段生成使用。
+    from app.geo_monitoring.observation_models import NEW_FACT_TABLES
+    from app.models.id_segment import IdSegmentAllocation
+
+    IdSegmentAllocation.__table__.create(engine, checkfirst=True)
+    for table in NEW_FACT_TABLES:
+        table.create(engine, checkfirst=True)
     from prompt_library_seed import seed_prompt_library
 
     with sessionmaker(bind=engine)() as seed_session:
@@ -102,11 +138,20 @@ def session_factory():
 
 @pytest.fixture
 def db(session_factory) -> Generator[Session, None, None]:
+    # 事实 ID 号段生成器绑定测试引擎（app.main lifespan 绑定的是 SessionLocal，
+    # 对 :memory: 引擎失效）；调度等创建 Observation 矩阵的路径依赖进程级生成器。
+    from app.core.id_generator_runtime import (
+        initialize_id_generator,
+        shutdown_id_generator,
+    )
+
+    initialize_id_generator(session_factory)
     session = session_factory()
     try:
         yield session
     finally:
         session.close()
+        shutdown_id_generator()
 
 
 @pytest.fixture
@@ -134,20 +179,29 @@ def client(session_factory) -> Generator[TestClient, None, None]:
     app.dependency_overrides[get_db] = override_get_db
     try:
         with TestClient(app) as test_client:
+            # lifespan 用 SessionLocal 初始化号段生成器，对 :memory: 测试引擎失效；
+            # 进入应用上下文后以测试 session_factory 重绑，供 API 创建 Observation 矩阵使用。
+            from app.core.id_generator_runtime import initialize_id_generator
+
+            initialize_id_generator(session_factory)
             yield test_client
     finally:
+        from app.core.id_generator_runtime import shutdown_id_generator
+
         app.dependency_overrides.clear()
         collection_service.reset_runtime()
+        shutdown_id_generator()
 
 
 @pytest.fixture
-def molizhishu_client(client, session_factory):
+def molizhishu_client(client, session_factory, monkeypatch):
     """启用模力指数运行时配置，供默认 molizhishu Run 创建成功路径测试。"""
     from app.core.config import get_settings
     from app.geo_monitoring.services import collection as collection_service
 
-    os.environ["MOLIZHISHU_ENABLED"] = "true"
-    os.environ["MOLIZHISHU_API_TOKEN"] = "test-molizhishu-token"
+    # monkeypatch 负责在测试结束后还原 MOLIZHISHU 环境变量，避免污染后续测试。
+    monkeypatch.setenv("MOLIZHISHU_ENABLED", "true")
+    monkeypatch.setenv("MOLIZHISHU_API_TOKEN", "test-molizhishu-token")
     get_settings.cache_clear()
     runtime_settings = get_settings()
     collection_service.configure_runtime(
@@ -157,15 +211,9 @@ def molizhishu_client(client, session_factory):
         )
     )
     yield client
-    os.environ["MOLIZHISHU_ENABLED"] = "false"
-    os.environ["MOLIZHISHU_API_TOKEN"] = ""
+    # 清空 Settings 缓存，避免残留「启用态」快照在环境变量还原后被读到；
+    # 运行时由 client fixture 的 teardown reset_runtime() 复位。
     get_settings.cache_clear()
-    collection_service.configure_runtime(
-        collection_service.build_default_runtime(
-            session_factory=session_factory,
-            runtime_settings=get_settings(),
-        )
-    )
 
 
 @pytest.fixture

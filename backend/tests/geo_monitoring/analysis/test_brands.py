@@ -25,27 +25,39 @@ from tests.geo_monitoring.analysis.conftest import (
 )
 
 
-def test_average_mention_rank_uses_effective_rank_for_molizhishu():
-    # molizhishu：平均排名取 effective_rank；null 不进分子也不进分母
+def test_average_mention_rank_requires_mention_for_molizhishu():
+    # molizhishu：文本未提及（is_mentioned=False）的品牌不参与平均排名；
+    # provider 排名仅在文本提及时生效
     answers = [
         make_answer(
             answer_id=1,
             rank_source="molizhishu",
-            brand_mentions=(mention(TARGET_BRAND_ID, mentioned=False, effective_rank=2),),
+            brand_mentions=(
+                mention(TARGET_BRAND_ID, mentioned=False, effective_rank=2),
+            ),
         ),
         make_answer(
             answer_id=2,
             rank_source="molizhishu",
-            brand_mentions=(mention(TARGET_BRAND_ID, mentioned=False, effective_rank=4),),
+            brand_mentions=(
+                mention(
+                    TARGET_BRAND_ID,
+                    mentioned=True,
+                    first_position=0,
+                    effective_rank=4,
+                ),
+            ),
         ),
         make_answer(
             answer_id=3,
             rank_source="molizhishu",
-            brand_mentions=(mention(TARGET_BRAND_ID, mentioned=False, effective_rank=None),),
+            brand_mentions=(
+                mention(TARGET_BRAND_ID, mentioned=False, effective_rank=None),
+            ),
         ),
     ]
     average = compute_average_mention_rank(answers, TARGET_BRAND_ID)
-    assert average == Decimal("3")  # (2 + 4) / 2
+    assert average == Decimal("4")  # 仅 answer2（提及+排名 4）参与
 
 
 def test_average_mention_rank_local_still_uses_relative_first_position():
@@ -446,7 +458,8 @@ def test_rank_competitiveness_distinguishes_zero_from_no_denominator():
     assert missing.decay_factor == Decimal("0.65")
 
 
-def test_rank_competitiveness_uses_molizhishu_effective_rank_without_local_fallback():
+def test_rank_competitiveness_requires_mention_for_molizhishu():
+    # molizhishu：未提及品牌即使有 effective_rank 也不贡献排名价值
     answers = [
         make_answer(
             answer_id=1,
@@ -463,13 +476,13 @@ def test_rank_competitiveness_uses_molizhishu_effective_rank_without_local_fallb
                     TARGET_BRAND_ID,
                     mentioned=True,
                     first_position=0,
-                    effective_rank=None,
+                    effective_rank=2,
                 ),
             ),
         ),
     ]
 
-    # p=0.65：effective_rank=2 → 0.65^1 = 0.65，缺失贡献 0；score = 0.65/2 = 0.325
+    # p=0.65：仅 answer2 的 effective_rank=2 → 0.65^1 = 0.65；score = 0.65/2 = 0.325
     metric = compute_rank_competitiveness(
         answers, TARGET_BRAND_ID, decay_factor=Decimal("0.65")
     )
