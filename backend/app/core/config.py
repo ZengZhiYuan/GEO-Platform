@@ -315,6 +315,10 @@ class Settings(BaseSettings):
     AGENT_LLM_TIMEOUT_SECONDS: int = 90
     AGENT_LLM_MAX_ATTEMPTS: int = 2
 
+    # 分析阶段 LLM 失败调用日志（geo_llm_call_log）
+    LLM_FAILURE_LOG_ENABLED: bool = True
+    LLM_FAILURE_LOG_MAX_CHARS: int = 20000
+
     # 分析可靠性：running 卡死的 stale 判定与自动重试上限
     ANALYSIS_STALE_SECONDS: int = 900
     ANALYSIS_MAX_AUTO_RETRIES: int = 3
@@ -572,6 +576,7 @@ class Settings(BaseSettings):
         "COLLECTION_MAX_CONCURRENCY",
         "AGENT_LLM_TIMEOUT_SECONDS",
         "AGENT_LLM_MAX_ATTEMPTS",
+        "LLM_FAILURE_LOG_MAX_CHARS",
         "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",

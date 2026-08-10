@@ -404,6 +404,8 @@ def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> 
                         output_schema=schema,
                         agent_code=agent_code,
                         request_id=f"run-{state['run_id']}-{platform_code}-{answer.answer_id}-{agent_code}",
+                        run_id=state["run_id"],
+                        platform_code=platform_code,
                         extra_body=_disable_thinking_extra_body(),
                     )
                     started_at = _store_now()
@@ -527,6 +529,8 @@ def generate_insights(state: AnalysisState, *, llm_client: LLMClientProtocol) ->
                     output_schema=schema,
                     agent_code=agent_code,
                     request_id=f"run-{state['run_id']}-{platform_code}-{agent_code}",
+                    run_id=state["run_id"],
+                    platform_code=platform_code,
                     extra_body=_disable_thinking_extra_body(),
                 )
                 started_at = _store_now()

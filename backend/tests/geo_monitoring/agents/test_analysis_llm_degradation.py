@@ -181,6 +181,8 @@ def test_unconfigured_agent_llm_client_returns_failure_without_network():
         output_schema=RecommendationIntentOutput,
         agent_code="classify_recommendation",
         request_id="req-unconfigured",
+        run_id=1,
+        platform_code="qwen",
     )
     import asyncio
 

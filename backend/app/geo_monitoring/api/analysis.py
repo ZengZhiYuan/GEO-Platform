@@ -27,6 +27,8 @@ from app.geo_monitoring.services.analysis import (
 
     AgentExecution,
 
+    LLMCallLog,
+
     build_agent_llm_config,
 
 )
@@ -246,6 +248,72 @@ def list_agent_executions(
 
     data = [_agent_execution_payload(item) for item in items]
 
+    return paginate(data, total=total, page=page, page_size=page_size)
+
+
+def _llm_call_log_payload(row: LLMCallLog) -> dict:
+    return {
+        "id": row.id,
+        "run_id": row.run_id,
+        "platform_code": row.platform_code,
+        "agent_code": row.agent_code,
+        "template_key": row.template_key,
+        "request_id": row.request_id,
+        "prompt_version": row.prompt_version,
+        "error_category": row.error_category,
+        "error_message": row.error_message,
+        "rendered_prompt": row.rendered_prompt,
+        "raw_response": row.raw_response,
+        "repair_attempted": row.repair_attempted,
+        "attempts": row.attempts,
+        "prompt_tokens": row.prompt_tokens,
+        "completion_tokens": row.completion_tokens,
+        "started_at": row.started_at.isoformat() if row.started_at else None,
+        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+    }
+
+
+@router.get(
+    "/runs/{run_id}/llm-call-logs",
+    summary="分页查询 LLM 失败调用日志",
+)
+def list_llm_call_logs(
+    run_id: int = Path(..., ge=1),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    platform_code: str | None = Query(None, max_length=32),
+    agent_code: str | None = Query(None, max_length=64),
+    error_category: str | None = Query(None, max_length=20),
+    db: Session = Depends(get_db),
+) -> dict:
+    get_run(db, run_id)
+    conditions = [
+        LLMCallLog.run_id == run_id,
+        LLMCallLog.is_deleted.is_(False),
+    ]
+    if platform_code:
+        conditions.append(LLMCallLog.platform_code == platform_code)
+    if agent_code:
+        conditions.append(LLMCallLog.agent_code == agent_code)
+    if error_category:
+        conditions.append(LLMCallLog.error_category == error_category)
+
+    total = (
+        db.scalar(select(func.count()).select_from(LLMCallLog).where(*conditions))
+        or 0
+    )
+    items = list(
+        db.execute(
+            select(LLMCallLog)
+            .where(*conditions)
+            .order_by(LLMCallLog.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        .scalars()
+        .all()
+    )
+    data = [_llm_call_log_payload(item) for item in items]
     return paginate(data, total=total, page=page, page_size=page_size)
 
 

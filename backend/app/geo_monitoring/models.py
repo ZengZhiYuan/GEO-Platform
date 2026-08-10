@@ -177,6 +177,9 @@ class PromptSet(BaseModel):
         Integer, default=0, server_default="0", nullable=False
     )
     checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # monitor-setup 保存幂等化：该版本冻结的五维结构配置指纹（平台/目标品牌/竞品/
+    # 核心词）。NULL 表示未记录（存量版本），判定时按"已变化"处理，保持旧行为。
+    schema_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     activated_at: Mapped[datetime | None] = mapped_column(
         DateTime(), nullable=True
     )

@@ -3281,6 +3281,52 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/1/analyze"
 
 ---
 
+### 14.4 分页查询 LLM 失败调用日志
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 分页查询 LLM 失败调用日志 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/runs/{run_id}/llm-call-logs` |
+
+记录分析阶段失败 LLM 调用的输入输出证据（渲染后 prompt、原始响应、错误分类）。只记录失败调用：成功（含 repair 重试后成功）不记录；`agent_llm_not_configured` 不进表；同一 run 同一 `request_id` 只保留最新一次。`error_message`、`rendered_prompt`、`raw_response` 均已脱敏，prompt / 原始响应按 `LLM_FAILURE_LOG_MAX_CHARS`（默认 20000）截断。`LLM_FAILURE_LOG_ENABLED=false` 时不再采集新记录（存量记录仍可查询）。
+
+**Query 入参：**
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `page` | integer | `1` | 页码 |
+| `page_size` | integer | `50` | 1–200 |
+| `platform_code` | string | — | 平台筛选 |
+| `agent_code` | string | — | Agent 编码筛选 |
+| `error_category` | string | — | 错误分类筛选，取值：`timeout` / `rate_limited` / `network` / `provider` / `parse` / `validation` |
+
+**出参 `items[]` 字段：**
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | integer | 记录 ID |
+| `run_id` | integer | 所属运行 ID |
+| `platform_code` | string/null | 平台编码 |
+| `agent_code` | string | Agent 编码 |
+| `template_key` | string | Prompt 模板键 |
+| `request_id` | string | 请求 ID（同 run 内唯一） |
+| `prompt_version` | string | Prompt 版本 |
+| `error_category` | string | 错误分类：`timeout` / `rate_limited` / `network` / `provider` / `parse` / `validation` |
+| `error_message` | string/null | 脱敏后的错误消息 |
+| `rendered_prompt` | string/null | 渲染后 prompt（截断并脱敏） |
+| `raw_response` | string/null | 原始响应文本（截断并脱敏） |
+| `repair_attempted` | boolean | 是否尝试过 repair 重试 |
+| `attempts` | integer | 重试后的总尝试次数 |
+| `prompt_tokens` | integer/null | prompt token 数（当前失败出口为 `null`） |
+| `completion_tokens` | integer/null | 响应 token 数（当前失败出口为 `null`） |
+| `started_at` | string/null | 调用开始时间（ISO 8601） |
+| `finished_at` | string/null | 调用结束时间（ISO 8601） |
+
+分页响应 `data` 包含 `items`、`total`、`page`、`page_size`；run 不存在返回业务错误码 `40400`。
+
+---
+
 ## 15. 看板与趋势
 
 ### 15.1 获取项目最新分析汇总

@@ -102,6 +102,8 @@ def _request(**overrides: Any) -> AgentLLMRequest:
         "output_schema": RecommendationIntentOutput,
         "agent_code": "classify_recommendation",
         "request_id": "req-agent-1",
+        "run_id": 1,
+        "platform_code": "qwen",
     }
     defaults.update(overrides)
     return AgentLLMRequest(**defaults)
@@ -485,3 +487,200 @@ def test_extra_body_not_passed_on_repair_call():
     assert len(transport.calls) == 2
     assert transport.calls[0]["extra_body"] == {"enable_thinking": True}
     assert "extra_body" not in transport.calls[1]
+
+
+def _failure_sink_client(
+    transport: FakeTransport, **config_overrides: Any
+) -> tuple[AgentLLMClient, list[Any]]:
+    sink: list[Any] = []
+
+    class CapturingSink:
+        def __init__(self, store: list[Any]) -> None:
+            self._store = store
+
+        def __call__(self, record: Any) -> None:
+            self._store.append(record)
+
+    client = create_agent_llm_client(
+        _config(**config_overrides),
+        transport=transport,
+        failure_sink=CapturingSink(sink),
+    )
+    return client, sink
+
+
+def test_success_call_does_not_emit_failure_sink():
+    transport = FakeTransport([_completion('{"intent": "recommend", "confidence": 0.9, "evidence": "x"}')])
+    client, sink = _failure_sink_client(transport)
+
+    import asyncio
+
+    result = asyncio.run(client.generate_structured(_request()))
+    assert isinstance(result, AgentLLMResult)
+    assert sink == []
+
+
+def test_parse_failure_emits_record_with_raw_response_and_repair():
+    # 非法 JSON：首次解析失败，repair 调用自身遇传输失败（transport 只有一条响应，
+    # 第二次调用抛 provider 错误）——落库分类按真实传输分类，error_code 仍为 parse_failed
+    transport = FakeTransport([_completion("not-json-at-all")])
+    client, sink = _failure_sink_client(transport)
+
+    import asyncio
+
+    result = asyncio.run(client.generate_structured(_request()))
+    assert isinstance(result, AgentLLMFailure)
+    assert result.error_code == "parse_failed"
+    assert len(sink) == 1
+    record = sink[0]
+    assert record.run_id == 1
+    assert record.platform_code == "qwen"
+    assert record.agent_code == "classify_recommendation"
+    assert record.request_id == "req-agent-1"
+    assert record.error_category == "provider"
+    assert record.raw_response == "not-json-at-all"
+    assert record.repair_attempted is True
+    assert record.rendered_prompt is not None
+    assert "值得推荐" in record.rendered_prompt
+
+
+def test_provider_error_emits_record_with_category_provider():
+    transport = FakeTransport([RuntimeError("boom")])
+    client, sink = _failure_sink_client(transport)
+
+    import asyncio
+
+    with pytest.raises(AgentLLMError):
+        asyncio.run(client.generate_structured(_request()))
+    assert len(sink) == 1
+    record = sink[0]
+    assert record.error_category == "provider"
+    assert record.attempts == 1
+    assert record.raw_response is None
+    assert record.repair_attempted is False
+
+
+def test_timeout_after_retries_emits_record_with_attempts():
+    transport = FakeTransport([_timeout_error(), _timeout_error()])
+    client, sink = _failure_sink_client(transport, max_attempts=2)
+
+    import asyncio
+
+    with pytest.raises(AgentLLMError):
+        asyncio.run(client.generate_structured(_request()))
+    assert len(sink) == 1
+    assert sink[0].error_category == "timeout"
+    assert sink[0].attempts == 2
+
+
+def test_rendered_prompt_truncated_to_max_failure_log_chars():
+    transport = FakeTransport([_completion("not-json")])
+    client, sink = _failure_sink_client(transport, max_failure_log_chars=50)
+
+    import asyncio
+
+    asyncio.run(client.generate_structured(_request(variables={"answer_text": "长" * 500})))
+    assert len(sink) == 1
+    assert len(sink[0].rendered_prompt) <= 50
+
+
+class _RepairFailingTransport:
+    """首个调用返回非法 JSON completion；后续调用抛传输异常（模拟 repair 阶段失败）。"""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+        self.calls: list[dict[str, Any]] = []
+
+    async def create_chat_completion(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(kwargs)
+        if len(self.calls) == 1:
+            return _completion("not-json")
+        raise self._error
+
+
+def test_repair_transport_failure_emits_real_category():
+    # 首次解析失败触发 repair，repair 调用本身遇到传输层失败（timeout 重试耗尽）
+    transport = _RepairFailingTransport(_timeout_error())
+    client, sink = _failure_sink_client(transport, max_attempts=2)
+
+    import asyncio
+
+    result = asyncio.run(client.generate_structured(_request()))
+    assert isinstance(result, AgentLLMFailure)
+    # 调用点语义不变：error_code 仍按初始解析错误归类
+    assert result.error_code == "parse_failed"
+    assert len(sink) == 1
+    record = sink[0]
+    # 落库分类按真实传输分类，而不是 parse
+    assert record.error_category == "timeout"
+    assert record.repair_attempted is True
+    # attempts 反映失败链路总传输尝试次数：主调用 1 次 + repair 内 timeout 重试 2 次
+    assert record.attempts == 3
+
+
+def test_repair_output_still_invalid_counts_attempts():
+    # repair 调用本身成功但输出仍非法：attempts = 主调用 1 + repair 1 = 2
+    transport = FakeTransport(
+        [_completion("not-json"), _completion("still-not-json")]
+    )
+    client, sink = _failure_sink_client(transport)
+
+    import asyncio
+
+    result = asyncio.run(client.generate_structured(_request()))
+    assert isinstance(result, AgentLLMFailure)
+    assert len(sink) == 1
+    record = sink[0]
+    assert record.repair_attempted is True
+    assert record.attempts == 2
+
+
+def test_failure_log_redacts_api_key_across_truncation_boundary():
+    # 脱敏必须先于截断：key 跨截断边界时不得以明文片段入库。
+    # answer_text 位于 user prompt 中部（模板其后还有规则后缀），因此直接用同一
+    # 渲染函数算出 key 在原始 prompt 中的位置，把截断窗口精确落在 key 内部
+    # （旧顺序「先截断后脱敏」会残留 key 头部明文片段）。
+    import asyncio
+
+    from app.geo_monitoring.agents.prompts import render_prompt
+
+    answer_text = API_KEY + "x" * 100  # 119 字符 < max_input_chars=200，不会被输入截断
+    system_prompt, user_prompt, _ = render_prompt(
+        "classify_recommendation", {"answer_text": answer_text}
+    )
+    raw = system_prompt + "\n\n" + user_prompt
+    key_pos = raw.index(API_KEY)
+
+    # _truncate_text 截断时尾部替换为 "..."（窗口实际覆盖 max_chars-3 个字符），
+    # 取 max_chars = key_pos + 10 使窗口覆盖 key 前 7 个字符：
+    # 旧顺序残留明文片段 "sk-agen"；新顺序先整体脱敏，截断点落在 [REDACTED] 内。
+    key_head = API_KEY[:7]
+
+    transport = FakeTransport([_completion("not-json")])
+    client, sink = _failure_sink_client(
+        transport, max_failure_log_chars=key_pos + 10, api_key=API_KEY
+    )
+    asyncio.run(
+        client.generate_structured(
+            _request(variables={"answer_text": answer_text})
+        )
+    )
+    record_prompt = sink[0].rendered_prompt
+    assert "..." in record_prompt  # 确认截断确实发生，边界测试非空转
+    assert key_head not in record_prompt
+
+
+def test_sink_exception_is_swallowed():
+    def _broken_sink(_record: Any) -> None:
+        raise RuntimeError("sink down")
+
+    client = create_agent_llm_client(
+        _config(),
+        transport=FakeTransport([_completion("not-json")]),
+        failure_sink=_broken_sink,
+    )
+
+    import asyncio
+
+    result = asyncio.run(client.generate_structured(_request()))
+    assert isinstance(result, AgentLLMFailure)  # 日志故障不影响调用方结果

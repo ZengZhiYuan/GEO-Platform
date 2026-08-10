@@ -527,6 +527,8 @@ async def _classify_unknown_domains_with_llm(
             output_schema=DomainSourceTypeLLMOutput,
             agent_code=SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE,
             request_id=f"run-{run_id}-source-domain-classifier-{batch_index}",
+            run_id=run_id,
+            platform_code=None,
             extra_body={"enable_thinking": False},
         )
         recon: _ReconcileResult | None = None
