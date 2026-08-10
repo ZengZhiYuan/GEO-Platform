@@ -1,16 +1,14 @@
-def test_geo_generate_package_importable():
-    import app.geo_generate  # noqa: F401
-    import app.geo_generate.models as generate_models
-
-    assert generate_models is not None
-
-
 from sqlalchemy import CHAR, ForeignKeyConstraint, String
 
-from app.core.database import Base
 import app.geo_generate.models as generate_models
+from app.core.database import Base
 from app.geo_generate.schemas.common import MaterialStatus
 from app.geo_monitoring.models import Brand
+from app.geo_monitoring.observation_models import ObservationCitation
+
+
+def test_geo_generate_package_importable():
+    assert generate_models is not None
 
 
 EXPECTED_TABLES = {
@@ -22,6 +20,8 @@ EXPECTED_TABLES = {
     "geo_kb_image_group",
     "geo_kb_image",
     "geo_kb_link",
+    "geo_tracked_work",
+    "geo_tracked_work_url_alias",
 }
 
 
@@ -121,3 +121,38 @@ def test_partial_unique_indexes_have_both_dialect_where_clauses():
         assert sqlite_where is not None, (table_name, index_name)
         assert str(pg_where) == expected_pg_where, (table_name, index_name)
         assert str(sqlite_where) == expected_sqlite_where, (table_name, index_name)
+
+
+def test_tracked_work_recheck_index_matches_scheduler_due_scan():
+    table = Base.metadata.tables["geo_tracked_work"]
+    indexes = {index.name: index for index in table.indexes}
+    index = indexes["ix_geo_tracked_work_recheck"]
+
+    assert str(index.expressions[0]) == "next_check_at ASC NULLS FIRST"
+    assert index.expressions[1].name == "id"
+    assert str(index.dialect_options["postgresql"]["where"]) == (
+        "is_deleted = false"
+    )
+
+    sqlite_index = indexes["ix_geo_tracked_work_recheck_sqlite"]
+    assert [column.name for column in sqlite_index.expressions] == [
+        "next_check_at",
+        "id",
+    ]
+    assert str(sqlite_index.dialect_options["sqlite"]["where"]) == (
+        "is_deleted = 0"
+    )
+
+
+def test_tracked_work_has_dispatch_token_and_citation_has_legacy_lookup_index():
+    work_table = Base.metadata.tables["geo_tracked_work"]
+    assert "link_check_dispatch_token" in work_table.c
+
+    citation_table = ObservationCitation.__table__
+    indexes = {index.name: index for index in citation_table.indexes}
+    index = indexes["ix_geo_observation_citation_legacy_url_observation"]
+    assert str(index.expressions[0]) == "substr(normalized_url, 1, 256)"
+    assert index.expressions[1].name == "observation_id"
+    assert "url_match_version IS NULL" in str(
+        index.dialect_options["postgresql"]["where"]
+    )

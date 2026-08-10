@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Callable
+from uuid import uuid4
 
 from apscheduler.triggers.cron import CronTrigger
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 
 from app.core.timezone import from_store, now_store
+from app.geo_generate.models import TrackedWork
 from app.geo_monitoring.models import MonitorSchedule
 from app.geo_monitoring.reports.period import (
     PERIODIC_REPORT_JOB_SPECS,
@@ -29,6 +31,8 @@ JOB_ID_PREFIX = "monitor_schedule:"
 PERIODIC_REPORT_JOB_PREFIX = "periodic_report:"
 FACT_INTEGRITY_AUDIT_JOB_ID = "fact_integrity_audit"
 FACT_INTEGRITY_AUDIT_INTERVAL_SECONDS = 15 * 60
+WORK_LINK_CHECK_JOB_ID = "work_link_check_scan"
+WORK_LINK_DISPATCH_LEASE_SECONDS = 5 * 60
 
 
 # 根据调度 ID 生成 APScheduler 任务唯一标识。
@@ -192,6 +196,112 @@ def register_fact_integrity_audit_job(
         trigger="interval",
         seconds=FACT_INTEGRITY_AUDIT_INTERVAL_SECONDS,
         id=FACT_INTEGRITY_AUDIT_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+
+
+def work_link_check_scan_callback(*, session_factory: sessionmaker) -> int:
+    """补偿投递首次检查与到期复查；扫描事务内不访问外部 URL。"""
+    from app.core.config import get_settings
+    from app.worker.actors.work_tracking import check_tracked_work_link
+
+    runtime_settings = get_settings()
+    if not (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_TRACKING_LINK_CHECK_ENABLED
+    ):
+        return 0
+    now = now_store()
+    dispatch_until = now + timedelta(seconds=WORK_LINK_DISPATCH_LEASE_SECONDS)
+    reservations: list[tuple[int, str]] = []
+    with session_factory() as db:
+        candidate_ids = list(
+            db.execute(
+                select(TrackedWork.id)
+                .where(
+                    TrackedWork.is_deleted.is_(False),
+                    or_(
+                        TrackedWork.next_check_at.is_(None),
+                        TrackedWork.next_check_at <= now,
+                    ),
+                )
+                .order_by(
+                    TrackedWork.next_check_at.asc().nullsfirst(),
+                    TrackedWork.id,
+                )
+                .limit(runtime_settings.WORK_TRACKING_LINK_CHECK_BATCH_SIZE)
+            ).scalars()
+        )
+        for work_id in candidate_ids:
+            dispatch_token = uuid4().hex
+            reserved_id = db.execute(
+                update(TrackedWork)
+                .where(
+                    TrackedWork.id == work_id,
+                    TrackedWork.is_deleted.is_(False),
+                    or_(
+                        TrackedWork.next_check_at.is_(None),
+                        TrackedWork.next_check_at <= now,
+                    ),
+                )
+                .values(
+                    next_check_at=dispatch_until,
+                    link_check_dispatch_token=dispatch_token,
+                )
+                .returning(TrackedWork.id)
+            ).scalar_one_or_none()
+            if reserved_id is not None:
+                reservations.append((int(reserved_id), dispatch_token))
+        db.commit()
+
+    for index, (work_id, dispatch_token) in enumerate(reservations):
+        try:
+            check_tracked_work_link.send(work_id, dispatch_token)
+        except Exception:
+            with session_factory() as db:
+                for pending_id, pending_token in reservations[index:]:
+                    db.execute(
+                        update(TrackedWork)
+                        .where(
+                            TrackedWork.id == pending_id,
+                            TrackedWork.link_check_dispatch_token == pending_token,
+                        )
+                        .values(
+                            next_check_at=now,
+                            link_check_dispatch_token=None,
+                        )
+                    )
+                db.commit()
+            raise
+    return len(reservations)
+
+
+def register_work_link_check_job(
+    scheduler: BaseScheduler,
+    session_factory: sessionmaker | None = None,
+) -> None:
+    from app.core.config import get_settings
+    from app.core.database import SessionLocal
+
+    runtime_settings = get_settings()
+    if not (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_TRACKING_LINK_CHECK_ENABLED
+    ):
+        return
+    factory = session_factory or SessionLocal
+
+    def _fire() -> None:
+        work_link_check_scan_callback(session_factory=factory)
+
+    scheduler.add_job(
+        _fire,
+        trigger="interval",
+        seconds=runtime_settings.WORK_TRACKING_LINK_CHECK_SCAN_SECONDS,
+        id=WORK_LINK_CHECK_JOB_ID,
         replace_existing=True,
         max_instances=1,
         coalesce=True,

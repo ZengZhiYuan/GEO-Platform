@@ -1,7 +1,11 @@
+from io import StringIO
 from pathlib import Path
 
+from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+
+from app.core.config import settings
 
 
 VERSIONS_DIR = Path(__file__).parents[1] / "alembic" / "versions"
@@ -90,6 +94,23 @@ CONTRACT_0031_NAME = (
 BRAND_KB_NAME = (
     "20260805_0032-geo_generate_0001_brand_kb.py"
 )
+VECTOR_RAW_ID_NAME = "20260806_0033-geo_generate_0002_vector_raw_id.py"
+MATERIAL_USED_STATUS_NAME = (
+    "20260807_0034-geo_generate_0003_material_used_status.py"
+)
+KB_COMPETITOR_BRAND_TYPE_NAME = (
+    "20260807_0035-geo_generate_0004_brand_type_kb_competitor.py"
+)
+LLM_CALL_LOG_NAME = "20260807_0036-geo_monitoring_0036_llm_call_log.py"
+PROMPT_SET_SCHEMA_FINGERPRINT_NAME = (
+    "20260808_0037-geo_monitoring_0037_prompt_set_schema_fingerprint.py"
+)
+WORK_CITATION_TRACKING_NAME = (
+    "20260810_0038-geo_monitoring_0038_work_citation_tracking.py"
+)
+WORK_CITATION_MATCH_INDEX_NAME = (
+    "20260810_0039-geo_monitoring_0039_work_citation_match_index.py"
+)
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -124,6 +145,13 @@ EXPECTED_MIGRATIONS = [
     COVERING_INDEXES_NAME,
     CONTRACT_0031_NAME,
     BRAND_KB_NAME,
+    VECTOR_RAW_ID_NAME,
+    MATERIAL_USED_STATUS_NAME,
+    KB_COMPETITOR_BRAND_TYPE_NAME,
+    LLM_CALL_LOG_NAME,
+    PROMPT_SET_SCHEMA_FINGERPRINT_NAME,
+    WORK_CITATION_TRACKING_NAME,
+    WORK_CITATION_MATCH_INDEX_NAME,
 ]
 
 
@@ -140,7 +168,75 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_generate_0001"]
+    assert script_directory.get_heads() == ["geo_monitoring_0039"]
+
+
+def test_work_tracking_migration_extends_monitoring_revision_chain():
+    migration = (VERSIONS_DIR / WORK_CITATION_TRACKING_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert 'revision = "geo_monitoring_0038"' in migration
+    assert 'down_revision = "geo_monitoring_0037"' in migration
+
+
+def test_work_tracking_existing_table_index_uses_separate_concurrent_revision(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        settings,
+        "DATABASE_URL",
+        "postgresql+psycopg2://migration-test.invalid/geo_platform",
+    )
+    config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
+    output = StringIO()
+    config.output_buffer = output
+
+    command.upgrade(config, "head", sql=True)
+
+    sql = output.getvalue()
+    assert "Running upgrade geo_monitoring_0038 -> geo_monitoring_0039" in sql
+    assert (
+        "ALTER TABLE geo_prompt_set ADD COLUMN IF NOT EXISTS "
+        "schema_fingerprint VARCHAR(64)"
+    ) in sql
+    assert (
+        "ALTER TABLE geo_tracked_work ADD COLUMN IF NOT EXISTS "
+        "link_check_dispatch_token VARCHAR(32)"
+    ) in sql
+    assert (
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS "
+        "ix_geo_observation_citation_match_hash_observation"
+    ) in sql
+    assert (
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS "
+        "ix_geo_observation_citation_legacy_url_observation"
+    ) in sql
+    assert "substr(normalized_url, 1, 256)" in sql
+    assert (
+        "url_match_version IS NULL AND url_match_hash IS NULL "
+        "AND normalized_url IS NOT NULL"
+    ) in sql
+
+
+def test_prompt_set_schema_fingerprint_preserves_published_revision_identity():
+    migration = (VERSIONS_DIR / PROMPT_SET_SCHEMA_FINGERPRINT_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert 'revision = "geo_monitoring_0037"' in migration
+    assert 'down_revision = "geo_monitoring_0036"' in migration
+    assert '"schema_fingerprint"' in migration
+
+
+def test_work_tracking_migration_recheck_index_matches_scheduler_due_scan():
+    migration = (VERSIONS_DIR / WORK_CITATION_MATCH_INDEX_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert '"next_check_at ASC NULLS FIRST"' in migration
+    assert "_replace_recheck_index(nulls_first=True)" in migration
+    assert "_replace_recheck_index(nulls_first=False)" in migration
 
 
 def test_baseline_contains_only_monitoring_business_tables():

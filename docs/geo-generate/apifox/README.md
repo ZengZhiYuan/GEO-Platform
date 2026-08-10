@@ -2,7 +2,7 @@
 
 ## 导入文件
 
-- [`geo-generate.openapi.json`](./geo-generate.openapi.json)：OpenAPI 3.x，仅含 `/api/geo-generate` 共 **28** 个接口。
+- [`geo-generate.openapi.json`](./geo-generate.openapi.json)：OpenAPI 3.x，仅含 `/api/geo-generate` 共 **38** 个接口。
 
 ## 导入步骤
 
@@ -21,8 +21,9 @@
 | 图片分组 | 3 | image-groups |
 | 图片库 | 4 | images |
 | 链接 | 3 | links |
-| 竞品 | 6 | competitors |
+| 竞品 | 7 | competitors |
 | 处理任务 | 2 | kb-tasks |
+| 作品引用追踪 | 9 | citation-tracking |
 
 本地鉴权默认关闭（`API_AUTH_ENABLED=false`）时可直接调试；开启鉴权后在 Apifox 环境变量配置 `Authorization: Bearer <token>`。
 
@@ -46,3 +47,4 @@ backend/.venv/bin/python docs/geo-generate/apifox/export_openapi.py --from-app
 
 - 接口说明：[`../API接口文档.md`](../API接口文档.md)
 - 规格：[`../品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md`](../品牌知识库/2026-08-05-品牌知识库API设计/SPEC.md)
+- 作品引用追踪规格：[`../作品引用追踪/2026-08-07-作品引用追踪/SPEC.md`](../作品引用追踪/2026-08-07-作品引用追踪/SPEC.md)

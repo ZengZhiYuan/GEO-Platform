@@ -6,7 +6,7 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 
 - 当前业务 API 前缀：`/api/geo-monitoring`
 - 兼容业务 API 前缀：`/api/v1/geo-monitoring`
-- 当前 Alembic head：`geo_monitoring_0030_covering`
+- 当前 Alembic head：`geo_monitoring_0039`
 - 默认配置文件：仓库根目录 `.env`
 - 报告默认目录：本地 `./data/reports`，容器内 `/app/backend/data/reports`
 
@@ -16,7 +16,7 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 - 监测配置：目标品牌、竞品、品牌别名、核心词、Prompt 词库、Prompt 集版本、监测设置、平台端元数据与展示字典。
 - AI 生成辅助：优先 Agent LLM 结构化生成品牌词、竞品和监测问题候选，支持按请求开启 `enable_thinking`；失败或未配置时规则兜底，候选结果不自动落库。
 - 平台采集：支持豆包、通义千问、腾讯元宝、DeepSeek、Kimi 官方 Adapter，以及 `collection_source=molizhishu` 的模力指数第三方采集（11 个 `molizhishu_*` 平台端、ProviderBatch、回调与轮询兜底）。历史 Aidso 数据只读兼容，新建 Run 不再接受 `collection_source=aidso`。
-- 异步运行：创建监测运行时预创建 Observation 事实矩阵（`Run × Prompt × Platform`，冻结 `fact_schema_version`），由 Dramatiq worker 消费 `collection`、`analysis`、`report`、`analytics_cache` 队列；支持轻量进度轮询、普通取消和模力指数采集阶段停止监测，手工触发分析会入队并返回 `queued=true`。确定性页面读取通过 EligibleRunScope 排除未就绪 Run，并只在事实/指标/Prompt 集版本兼容的 cohort 内按项目本地日选择符合条件的 Run；可选独立 Redis 预热近 7/30 天标准页面结果（默认关闭）。
+- 异步运行：创建监测运行时预创建 Observation 事实矩阵（`Run × Prompt × Platform`，冻结 `fact_schema_version`），由 Dramatiq worker 消费 `collection`、`work_tracking`、`analysis`、`report`、`analytics_cache` 队列；支持轻量进度轮询、普通取消和模力指数采集阶段停止监测，手工触发分析会入队并返回 `queued=true`。确定性页面读取通过 EligibleRunScope 排除未就绪 Run，并只在事实/指标/Prompt 集版本兼容的 cohort 内按项目本地日选择符合条件的 Run；可选独立 Redis 预热近 7/30 天标准页面结果（默认关闭）。
 - 分析指标：品牌可见度、提及率、首位率、平均排名、平台表现、Prompt 竞争力、引用来源、竞品表现、趋势快照等确定性指标。
 - Agent 洞察：采集/分析完成后可通过 LangGraph + OpenAI-compatible LLM 生成诊断和建议，并保留 Agent 执行审计。
 - 页面级聚合：数据大盘、AI 对话记录、竞品分析、信源引用分析等原型页面所需聚合接口。
@@ -129,7 +129,41 @@ NACOS_ENABLED=false
 REPORT_STORAGE_DIR=./data/reports
 ```
 
-本地开发默认连接外部 PostgreSQL / Redis / Nacos，不要求在 compose 中启动这些中间件。
+Redis / Nacos 仍使用 `.env` 指定的服务；PostgreSQL 可按下节在本机独立启动，避免开发和测试访问远程数据库。
+
+#### 本地 PostgreSQL 与测试数据库
+
+本地 Compose 只启动 PostgreSQL，不会启动 API、worker、scheduler、Redis 或 Nacos。开发数据保存在
+`geo_platform`，PostgreSQL 集成测试只允许重建隔离的 `geo_migration_test`。
+
+将本地 `.env` 中的连接设置为：
+
+```env
+DATABASE_URL=postgresql+psycopg2://shipu_geo:shipu_geo_password@localhost:5432/geo_platform
+MIGRATION_TEST_DATABASE_URL=postgresql+psycopg2://shipu_geo:shipu_geo_password@localhost:5432/geo_migration_test
+```
+
+在仓库根目录执行：
+
+```powershell
+docker compose -f docker-compose.local.yml up -d postgres
+docker compose -f docker-compose.local.yml ps
+backend\.venv\Scripts\alembic.exe -c backend\alembic.ini upgrade head
+
+# 普通测试仍使用内存 SQLite
+backend\.venv\Scripts\python.exe -m pytest -q backend\tests
+
+# PostgreSQL 专项测试会删除并重建 geo_migration_test，不影响 geo_platform
+$env:MIGRATION_TEST_DATABASE_URL = "postgresql+psycopg2://shipu_geo:shipu_geo_password@localhost:5432/geo_migration_test"
+backend\.venv\Scripts\python.exe -m pytest -v -m integration backend\tests
+
+# 停止容器但保留本地数据
+docker compose -f docker-compose.local.yml stop postgres
+```
+
+PostgreSQL 仅绑定 `127.0.0.1:5432`。若端口被占用，同时修改 `LOCAL_POSTGRES_PORT` 和两个连接
+URL。初始化脚本只在空数据卷首次运行；不要执行 `docker compose -f docker-compose.local.yml down -v`，
+除非明确要删除全部本地开发数据。
 
 #### Nacos 配置中心（可选）
 
@@ -208,13 +242,14 @@ cd backend
 
 ```powershell
 cd backend
-.\.venv\Scripts\dramatiq.exe app.worker.actors.collection app.worker.actors.analysis app.worker.actors.report `
-  -Q collection analysis report --processes 2 --threads 1
+.\.venv\Scripts\dramatiq.exe app.worker.actors.collection app.worker.actors.work_tracking app.worker.actors.analysis app.worker.actors.report `
+  -Q collection work_tracking analysis report --processes 2 --threads 1
 ```
 
-worker 消费三类队列：
+worker 消费以下业务队列：
 
 - `collection`：执行单个 Observation 采集（每次真实尝试创建新 Attempt），可按平台失败隔离和重试；模力指数走 ProviderBatch 提交与回调/轮询兜底。
+- `work_tracking`：受控检查作品链接并写回链接状态、Canonical 和确定性网页元数据；与 AI 采集队列隔离。
 - `analysis`：生成确定性指标快照和 Agent 洞察。
 - `report`：生成报告文件。
 
@@ -369,7 +404,7 @@ GET /api/geo-monitoring/projects/{project_id}/reports?report_type=weekly&status=
 
 ## 后端部署、发布与回滚
 
-`docker-compose.yml` 只编排后端 API、Dramatiq worker 和 APScheduler scheduler，不启动 PostgreSQL、Redis、Nacos。生产建议将 Dramatiq worker 拆分为 `worker-collection`、`worker-analysis`、`worker-report`、`worker-analytics-cache` 四个服务；如部署文件尚未拆分，可继续使用 all-in-one `worker` 服务临时过渡（analytics cache 仍建议单独进程）。所有后端服务启用 Docker `init: true`，由容器 init 进程回收 Playwright/Chromium 等短生命周期子进程，避免业务进程承担 PID 1 reaper 职责。连接信息从根目录 `.env` 读取；现有 `REDIS_URL` 仅服务 Dramatiq / 凭证池，analytics 预热使用独立的 `ANALYTICS_CACHE_REDIS_*`。
+`docker-compose.yml` 只编排后端 API、Dramatiq worker 和 APScheduler scheduler，不启动 PostgreSQL、Redis、Nacos。生产按 `worker-collection`、`worker-work-tracking`、`worker-analysis`、`worker-report`、`worker-analytics-cache` 拆分队列，避免外部链接检查挤占 AI 采集；如部署文件尚未拆分，可继续使用 all-in-one `worker` 服务临时过渡（analytics cache 仍建议单独进程）。所有后端服务启用 Docker `init: true`，由容器 init 进程回收 Playwright/Chromium 等短生命周期子进程，避免业务进程承担 PID 1 reaper 职责。连接信息从根目录 `.env` 读取；现有 `REDIS_URL` 仅服务 Dramatiq / 凭证池，analytics 预热使用独立的 `ANALYTICS_CACHE_REDIS_*`。
 
 **Playwright 本地基础镜像：** 无 Registry 环境必须先在实际 Docker 构建节点准备 `geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1`。该低频基础镜像固化 Playwright、Chromium Headless Shell、系统 Chromium 依赖、中文字体、`gosu` 和 `appuser`；日常业务构建不再访问 Playwright CDN。Jenkins 构建前会检查该镜像，缺失时明确失败，不自动下载或回退。首次构建、仓库外备份、恢复和升级步骤见 [Playwright 本地基础镜像运维手册](./docs/Playwright本地基础镜像运维手册.md)。
 
@@ -385,15 +420,29 @@ docker compose config --quiet
 docker image inspect "${GEO_PLAYWRIGHT_BASE_IMAGE:-geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1}" >/dev/null
 docker compose build api
 
-docker compose stop worker-collection worker-analysis worker-report worker-analytics-cache scheduler
+docker compose stop worker-collection worker-work-tracking worker-analysis worker-report worker-analytics-cache scheduler
 docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head
 
-docker compose up -d worker-collection worker-analysis worker-report worker-analytics-cache scheduler
+docker compose up -d worker-collection worker-work-tracking worker-analysis worker-report worker-analytics-cache scheduler
 docker compose up -d api
 docker compose ps
 ```
 
-若部署文件仍使用旧的 all-in-one `worker` 服务，发布命令中的 `worker-collection worker-analysis worker-report` 临时替换为 `worker`；生产新部署建议采用拆分服务名。`worker-analytics-cache` 默认 `--processes 1 --threads 1`，避免与 analysis worker 争抢。
+若部署文件仍使用旧的 all-in-one `worker` 服务，发布命令中的 `worker-collection worker-work-tracking worker-analysis worker-report` 临时替换为 `worker`；生产新部署建议采用拆分服务名。`worker-work-tracking` 默认 `--processes 1 --threads 4`，并由应用内并发门禁二次限制；`worker-analytics-cache` 默认 `--processes 1 --threads 1`。
+
+### 作品引用追踪安全启用时序
+
+作品引用追踪必须采用 Expand → 回填 → 验收 → Enable，禁止迁移后直接开启：
+
+1. 保持 `WORK_CITATION_TRACKING_ENABLED=false`，保留已发布的 `geo_monitoring_0037`（PromptSet 结构指纹）不变，由负责人部署 `geo_monitoring_0038` 作品结构迁移和 `geo_monitoring_0039` 哈希/历史 URL/复检排序并发索引迁移；审核完整迁移链后再部署 Citation URL 哈希双写代码。
+2. 使用生产 `DATABASE_URL` 执行只读预检：`backend\.venv\Scripts\python.exe backend\scripts\backfill_observation_citation_url_hash.py`。
+3. 备份数据库后显式回填：`backend\.venv\Scripts\python.exe backend\scripts\backfill_observation_citation_url_hash.py --apply`；脚本按 ID 游标分批提交，可重复执行。
+4. 再次执行 dry-run；要求 `updated_or_updatable=0`，并核对 `invalid` 仅为确实无法规范化的 URL，再完成随机抽样重算和查询压测。
+5. 检查发布观测中的 `orphan_alias_count`、`alias_project_mismatch_count`、`missing_submitted_alias_count`，三项必须均为 `0`；非零时先修复数据一致性，禁止开启功能。
+6. 确认 API、`worker-work-tracking` 与 scheduler 已部署后，设置 `WORK_CITATION_TRACKING_ENABLED=true`。
+7. 链接检查可继续保持关闭。若启用，代理必须自身逐跳阻断非公网地址、防止 DNS rebinding，并为每次请求强制不可续期的墙钟总时限；完成验证后同时设置 `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=true` 与 `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=true`。普通转发代理不得使用。
+
+回滚时先关闭总开关和链接检查开关；追踪表、哈希字段和已回填数据可保留，不默认执行数据库 downgrade。
 
 ### 每日最新 Run 指标与独立 analytics cache
 
@@ -430,12 +479,12 @@ backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py --
 
 ```bash
 docker compose logs -f --tail=100 api
-docker compose logs -f --tail=100 worker-collection
+docker compose logs -f --tail=100 worker-collection worker-work-tracking
 docker compose logs -f --tail=100 worker-analysis
 docker compose logs -f --tail=100 worker-report
 docker compose logs -f --tail=100 worker-analytics-cache
 docker compose logs -f --tail=100 scheduler
-docker compose restart worker-collection worker-analysis worker-report worker-analytics-cache
+docker compose restart worker-collection worker-work-tracking worker-analysis worker-report worker-analytics-cache
 docker compose stop worker-analytics-cache
 docker compose up -d worker-analytics-cache
 docker compose down
@@ -443,7 +492,7 @@ docker compose down
 
 不要轻易执行 `docker compose down -v`，它会删除报告持久卷 `geo_platform_reports_data`。容器访问宿主机中间件时，不要把 `DATABASE_URL` 或 `REDIS_URL` 的 host 写成 `localhost`，优先使用服务器内网 IP 或 `host.docker.internal`。
 
-生产镜像通过 `.dockerignore` 排除 `backend/tests`、`backend/scripts`、`backend/app/test` 与本地 `data/`，仅保留 API / worker / scheduler 运行所需代码。正式 Dramatiq 入口为 `app.worker.actors.*`，生产推荐拆分消费 `collection`、`analysis`、`report`、`analytics_cache` 四个队列；历史 `app.workers` 空包已移除。覆盖率审计与预热脚本在发布机用 `backend/.venv` 对目标库执行，不打进生产镜像。
+生产镜像通过 `.dockerignore` 排除 `backend/tests`、`backend/scripts`、`backend/app/test` 与本地 `data/`，仅保留 API / worker / scheduler 运行所需代码。正式 Dramatiq 入口为 `app.worker.actors.*`，生产推荐拆分消费 `collection`、`work_tracking`、`analysis`、`report`、`analytics_cache` 五个队列；历史 `app.workers` 空包已移除。覆盖率审计与预热脚本在发布机用 `backend/.venv` 对目标库执行，不打进生产镜像。
 
 **报告存储卷权限初始化：** 镜像内置 `backend/docker/entrypoint.sh` 作为 `ENTRYPOINT`，容器以 root 启动时会先 `chown/chmod` `REPORT_STORAGE_DIR`（named volume `geo_platform_reports_data` 或 bind mount 会覆盖构建期 `chown`），再用 `gosu` 降权到 `appuser` 运行 API / worker / scheduler，避免 `write_report_file()` 写临时文件时 `PermissionError: [Errno 13]`。entrypoint 只授权报告目录、绝不删除已有报告。若部署强制非 root（`user:` 指定 appuser 或只读 root）运行，entrypoint 无法 `chown` 挂载卷，必须在宿主机预先 `chown/chmod` 该目录归属容器用户；否则容器会在启动期报告 `REPORT_STORAGE_DIR is not writable` 并退出。详见 [docs/change-notes/report-storage-volume-permissions.md](./docs/change-notes/report-storage-volume-permissions.md)。
 
@@ -567,7 +616,7 @@ backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py --
 
 ### 上线验收观测（Task O10）
 
-`run_api_full_test.py` 默认在 API 全量联调前输出 release checklist：配置摘要、/ready、Dramatiq 三队列深度、ProviderBatch 与 Agent LLM 聚合指标。
+`run_api_full_test.py` 默认在 API 全量联调前输出 release checklist：配置摘要、/ready、Dramatiq 五队列深度、ProviderBatch 与 Agent LLM 聚合指标。
 
 ```powershell
 backend\.venv\Scripts\python.exe backend\scripts\run_api_full_test.py --base-url http://127.0.0.1:8000
@@ -595,6 +644,7 @@ backend\.venv\Scripts\python.exe backend\scripts\run_api_full_test.py --release-
 cd frontend
 npm test
 npm run build
+npm run lint
 ```
 
 ## 当前文档入口
@@ -607,6 +657,7 @@ npm run build
 - 线上整改计划：[docs/superpowers/plans/2026-06-30-production-readiness-remediation.md](./docs/superpowers/plans/2026-06-30-production-readiness-remediation.md)
 - 原型/API 映射：[docs/原型功能_API映射整合精简版.md](./docs/原型功能_API映射整合精简版.md)
 - 增量变更记录：[docs/change-notes/_integration-log.md](./docs/change-notes/_integration-log.md)
+- 作品引用追踪：[功能说明](./docs/geo-generate/作品引用追踪/2026-08-07-作品引用追踪/功能说明.md)、[前端交接说明](./docs/geo-generate/作品引用追踪/2026-08-07-作品引用追踪/前端交接说明.md)
 - 远程空库建表指南：[docs/PostgreSQL远程建表操作文档_无需部署代码.md](./docs/PostgreSQL远程建表操作文档_无需部署代码.md)
 - 数据库 SQL 快照：[docs/geo-platform_schema.sql](./docs/geo-platform_schema.sql)
 - ER 图：[docs/ER图.md](./docs/ER图.md)

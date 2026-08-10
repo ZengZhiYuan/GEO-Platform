@@ -120,7 +120,15 @@ def test_log_scheduler_startup_reports_job_count(log_capture):
 
 
 def test_configure_logging_installs_json_formatter():
-    configure_logging(level=logging.WARNING)
     root = logging.getLogger()
-    assert root.handlers
-    assert isinstance(root.handlers[0].formatter, StructuredJsonFormatter)
+    original_handlers = list(root.handlers)
+    original_level = root.level
+    warnings_were_captured = logging._warnings_showwarning is not None
+    try:
+        configure_logging(level=logging.WARNING)
+        assert root.handlers
+        assert isinstance(root.handlers[0].formatter, StructuredJsonFormatter)
+    finally:
+        root.handlers[:] = original_handlers
+        root.setLevel(original_level)
+        logging.captureWarnings(warnings_were_captured)

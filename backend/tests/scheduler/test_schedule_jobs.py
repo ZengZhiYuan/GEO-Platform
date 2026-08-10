@@ -1,14 +1,14 @@
 """APScheduler job 同步与触发测试。"""
 
-from datetime import datetime, timezone
-from unittest.mock import MagicMock
-
+from datetime import datetime, timedelta, timezone
 from apscheduler.schedulers.background import BackgroundScheduler
 from freezegun import freeze_time
+import pytest
 
 from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.schemas import ScheduleCreate
 from app.geo_monitoring.services import schedules as schedule_service
+from app.geo_generate.models import TrackedWork
 from app.scheduler import jobs as scheduler_jobs
 
 
@@ -152,3 +152,170 @@ def test_fact_integrity_audit_callback_invokes_audit(monkeypatch, session_factor
     scheduler_jobs.fact_integrity_audit_callback(session_factory=session_factory)
     assert len(called) == 1
     assert called[0]["within_hours"] == 24
+
+
+def test_register_work_link_check_job_only_when_enabled(monkeypatch, session_factory):
+    from types import SimpleNamespace
+
+    scheduler = BackgroundScheduler(timezone="UTC")
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_SCAN_SECONDS=600,
+        ),
+    )
+    scheduler_jobs.register_work_link_check_job(scheduler, session_factory)
+    job = scheduler.get_job(scheduler_jobs.WORK_LINK_CHECK_JOB_ID)
+    assert job is not None
+    assert job.trigger.interval.total_seconds() == 600
+
+    disabled_scheduler = BackgroundScheduler(timezone="UTC")
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=False,
+        ),
+    )
+    scheduler_jobs.register_work_link_check_job(disabled_scheduler, session_factory)
+    assert disabled_scheduler.get_job(scheduler_jobs.WORK_LINK_CHECK_JOB_ID) is None
+
+
+@freeze_time("2026-06-17 09:00:00")
+def test_work_link_check_scan_selects_due_works_in_index_order(
+    monkeypatch,
+    session_factory,
+):
+    from types import SimpleNamespace
+
+    now = scheduler_jobs.now_store()
+    rows = [
+        TrackedWork(
+            project_id=1,
+            title="首次检查",
+            source_url="https://example.com/first",
+            normalized_url="https://example.com/first",
+            url_match_hash="1" * 64,
+            normalized_domain="example.com",
+            next_check_at=None,
+        ),
+        TrackedWork(
+            project_id=1,
+            title="较早到期",
+            source_url="https://example.com/older-due",
+            normalized_url="https://example.com/older-due",
+            url_match_hash="2" * 64,
+            normalized_domain="example.com",
+            next_check_at=now - timedelta(hours=2),
+        ),
+        TrackedWork(
+            project_id=1,
+            title="刚刚到期",
+            source_url="https://example.com/due",
+            normalized_url="https://example.com/due",
+            url_match_hash="3" * 64,
+            normalized_domain="example.com",
+            next_check_at=now,
+        ),
+        TrackedWork(
+            project_id=1,
+            title="尚未到期",
+            source_url="https://example.com/future",
+            normalized_url="https://example.com/future",
+            url_match_hash="4" * 64,
+            normalized_domain="example.com",
+            next_check_at=now + timedelta(hours=1),
+        ),
+        TrackedWork(
+            project_id=1,
+            title="已删除",
+            source_url="https://example.com/deleted",
+            normalized_url="https://example.com/deleted",
+            url_match_hash="5" * 64,
+            normalized_domain="example.com",
+            next_check_at=now - timedelta(hours=3),
+            is_deleted=True,
+            deleted_at=now - timedelta(days=1),
+        ),
+    ]
+    with session_factory() as db:
+        db.add_all(rows)
+        db.commit()
+        first_id, older_due_id, due_id = rows[0].id, rows[1].id, rows[2].id
+
+    sent: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_BATCH_SIZE=100,
+        ),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.check_tracked_work_link.send",
+        lambda work_id, dispatch_token: sent.append((work_id, dispatch_token)),
+    )
+
+    first_selected = scheduler_jobs.work_link_check_scan_callback(
+        session_factory=session_factory
+    )
+    second_selected = scheduler_jobs.work_link_check_scan_callback(
+        session_factory=session_factory
+    )
+
+    assert first_selected == 3
+    assert second_selected == 0
+    assert {work_id for work_id, _token in sent} == {
+        first_id,
+        older_due_id,
+        due_id,
+    }
+    sent_ids = [work_id for work_id, _token in sent]
+    assert sent_ids.index(older_due_id) < sent_ids.index(due_id)
+    assert all(dispatch_token for _work_id, dispatch_token in sent)
+
+
+@freeze_time("2026-06-17 09:00:00")
+def test_work_link_check_scan_releases_reservation_when_send_fails(
+    monkeypatch,
+    session_factory,
+):
+    from types import SimpleNamespace
+
+    work = TrackedWork(
+        project_id=1,
+        title="投递失败",
+        source_url="https://example.com/send-failed",
+        normalized_url="https://example.com/send-failed",
+        url_match_hash="6" * 64,
+        normalized_domain="example.com",
+    )
+    with session_factory() as db:
+        db.add(work)
+        db.commit()
+        work_id = work.id
+
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_BATCH_SIZE=100,
+        ),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.check_tracked_work_link.send",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError("broker unavailable")),
+    )
+
+    with pytest.raises(RuntimeError, match="broker unavailable"):
+        scheduler_jobs.work_link_check_scan_callback(session_factory=session_factory)
+
+    with session_factory() as db:
+        stored = db.get(TrackedWork, work_id)
+        assert stored is not None
+        assert stored.link_check_dispatch_token is None
+        assert stored.next_check_at == scheduler_jobs.now_store()

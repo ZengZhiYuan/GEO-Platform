@@ -11,6 +11,7 @@ def read_root_file(name: str) -> str:
 
 CORE_BACKGROUND_SERVICES = (
     "worker-collection",
+    "worker-work-tracking",
     "worker-analysis",
     "worker-report",
     "scheduler",
@@ -70,6 +71,7 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     for service_name in (
         "api:",
         "worker-collection:",
+        "worker-work-tracking:",
         "worker-analysis:",
         "worker-report:",
         "worker-analytics-cache:",
@@ -78,7 +80,7 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
         assert service_name in compose
 
     assert "  worker:" not in compose
-    assert compose.count("image: geo-platform-backend") == 6
+    assert compose.count("image: geo-platform-backend") == 7
     assert "postgres:" not in compose
     assert "redis:" not in compose
     assert "env_file:" in compose
@@ -86,15 +88,19 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "alembic -c backend/alembic.ini upgrade head" in compose
     assert "uvicorn app.main:app" in compose
     assert "dramatiq app.worker.actors.collection" in compose
+    assert "dramatiq app.worker.actors.work_tracking" in compose
     assert "dramatiq app.worker.actors.analysis" in compose
     assert "dramatiq app.worker.actors.report" in compose
     assert "dramatiq app.worker.actors.analytics_cache" in compose
     assert "-Q collection" in compose
+    assert "-Q work_tracking" in compose
     assert "-Q analysis" in compose
     assert "-Q report" in compose
     assert "-Q analytics_cache" in compose
     assert "${COLLECTION_WORKER_PROCESSES:-4}" in compose
     assert "${COLLECTION_WORKER_THREADS:-2}" in compose
+    assert "${WORK_TRACKING_WORKER_PROCESSES:-1}" in compose
+    assert "${WORK_TRACKING_WORKER_THREADS:-4}" in compose
     assert "${ANALYSIS_WORKER_PROCESSES:-1}" in compose
     assert "${ANALYSIS_WORKER_THREADS:-1}" in compose
     assert "${REPORT_WORKER_PROCESSES:-1}" in compose
@@ -112,6 +118,7 @@ def test_compose_enables_init_reaper_for_backend_services():
     for service_name in (
         "api",
         "worker-collection",
+        "worker-work-tracking",
         "worker-analysis",
         "worker-report",
         "worker-analytics-cache",

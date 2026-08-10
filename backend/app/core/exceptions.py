@@ -28,10 +28,12 @@ class BusinessException(Exception):
         message: str = "business error",
         code: int = 1,
         status_code: int = 200,
+        data: Any = None,
     ) -> None:
         self.message = message
         self.code = code
         self.status_code = status_code
+        self.data = data
         super().__init__(message)
 
 
@@ -56,7 +58,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     ) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status_code,
-            content=fail(code=exc.code, message=exc.message),
+            content=fail(code=exc.code, message=exc.message, data=exc.data),
         )
 
     # 将 Pydantic 参数校验错误转为 code=422 响应

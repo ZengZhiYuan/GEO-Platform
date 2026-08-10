@@ -305,6 +305,63 @@ def test_api_auth_tenant_isolation_hides_other_tenant_project(auth_enabled_clien
     assert allowed.json()["code"] == 0
 
 
+def test_citation_tracking_hides_other_tenant_project(auth_enabled_client):
+    created = auth_enabled_client.post(
+        "/api/geo-monitoring/projects",
+        headers={"Authorization": "Bearer tenant-a-token"},
+        json={"project_name": "租户A作品追踪", "industry": "文旅"},
+    )
+    assert created.json()["code"] == 0
+    project_id = created.json()["data"]["id"]
+
+    forbidden = auth_enabled_client.get(
+        f"/api/geo-generate/projects/{project_id}/citation-tracking/summary",
+        headers={"Authorization": "Bearer tenant-b-token"},
+    )
+    assert forbidden.status_code == 200
+    assert forbidden.json()["code"] == 40400
+
+
+def test_citation_tracking_delete_hides_other_tenant_work(auth_enabled_client):
+    headers_a = {"Authorization": "Bearer tenant-a-token"}
+    headers_b = {"Authorization": "Bearer tenant-b-token"}
+    created_project = auth_enabled_client.post(
+        "/api/geo-monitoring/projects",
+        headers=headers_a,
+        json={"project_name": "租户A删除隔离", "industry": "文旅"},
+    ).json()
+    assert created_project["code"] == 0
+    project_id = created_project["data"]["id"]
+
+    created_work = auth_enabled_client.post(
+        f"/api/geo-generate/projects/{project_id}/citation-tracking/works/batch",
+        headers=headers_a,
+        json={
+            "items": [
+                {
+                    "title": "租户A作品",
+                    "url": "https://example.com/tenant-a/delete-protected",
+                }
+            ]
+        },
+    ).json()
+    assert created_work["code"] == 0
+    work_id = created_work["data"]["items"][0]["id"]
+
+    forbidden = auth_enabled_client.delete(
+        f"/api/geo-generate/projects/{project_id}/citation-tracking/works/{work_id}",
+        headers=headers_b,
+    )
+    assert forbidden.status_code == 200
+    assert forbidden.json()["code"] == 40400
+
+    visible = auth_enabled_client.get(
+        f"/api/geo-generate/projects/{project_id}/citation-tracking/works/{work_id}",
+        headers=headers_a,
+    ).json()
+    assert visible["code"] == 0
+
+
 def test_api_auth_setup_project_stamps_tenant_and_is_readable(auth_enabled_client):
     response = auth_enabled_client.post(
         "/api/geo-monitoring/projects:setup",

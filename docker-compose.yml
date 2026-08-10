@@ -69,6 +69,17 @@ services:
       --processes ${COLLECTION_WORKER_PROCESSES:-4}
       --threads ${COLLECTION_WORKER_THREADS:-2}
 
+  worker-work-tracking:
+    <<: *backend-common
+    init: true
+    image: geo-platform-backend:${APP_IMAGE_TAG:-local}
+    build: *backend-build
+    command: >
+      dramatiq app.worker.actors.work_tracking
+      -Q work_tracking
+      --processes ${WORK_TRACKING_WORKER_PROCESSES:-1}
+      --threads ${WORK_TRACKING_WORKER_THREADS:-4}
+
   worker-analysis:
     <<: *backend-common
     init: true

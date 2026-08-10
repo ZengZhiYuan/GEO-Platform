@@ -7,24 +7,184 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import pytest
-
 _SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from app.geo_monitoring.models import MonitorProject, MonitorRun, PromptSet, ProviderBatch
-from app.geo_monitoring.services import analysis as analysis_models  # noqa: F401
-from app.geo_monitoring.services.analysis import AgentExecution
-from release_observability import (
+from app.geo_monitoring.models import (  # noqa: E402
+    MonitorProject,
+    MonitorRun,
+    PromptSet,
+    ProviderBatch,
+)
+from app.geo_generate.models import TrackedWork, TrackedWorkUrlAlias  # noqa: E402
+from app.geo_monitoring.observation_models import ObservationCitation  # noqa: E402
+from app.geo_monitoring.services import analysis as analysis_models  # noqa: E402, F401
+from app.geo_monitoring.services.analysis import AgentExecution  # noqa: E402
+from release_observability import (  # noqa: E402
     DRAMATIQ_QUEUE_NAMES,
     aggregate_agent_llm_metrics,
     aggregate_provider_batch_metrics,
+    aggregate_work_tracking_metrics,
     build_local_preflight_summary,
     inspect_analytics_cache,
     inspect_worker_queues,
+    print_release_checklist,
     summarize_duration_ms,
 )
+
+
+def test_aggregate_work_tracking_metrics_reports_due_and_backfill(session_factory):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    with session_factory() as db:
+        db.add_all(
+            [
+                TrackedWork(
+                    project_id=1,
+                    title="到期作品",
+                    source_url="https://example.com/due",
+                    normalized_url="https://example.com/due",
+                    url_match_hash="a" * 64,
+                    normalized_domain="example.com",
+                    next_check_at=now - timedelta(seconds=30),
+                ),
+                TrackedWork(
+                    project_id=1,
+                    title="未来作品",
+                    source_url="https://example.com/future",
+                    normalized_url="https://example.com/future",
+                    url_match_hash="b" * 64,
+                    normalized_domain="example.com",
+                    next_check_at=now + timedelta(hours=1),
+                ),
+                ObservationCitation(
+                    id=120000000001,
+                    observation_id=120000000002,
+                    citation_no=1,
+                    url="https://example.com/due",
+                    is_citation=True,
+                ),
+                ObservationCitation(
+                    id=120000000003,
+                    observation_id=120000000004,
+                    citation_no=1,
+                    url=None,
+                    normalized_url="https://example.com/normalized-only",
+                    is_citation=True,
+                ),
+            ]
+        )
+        db.commit()
+
+        metrics = aggregate_work_tracking_metrics(db, now=now)
+
+    assert metrics["active_work_count"] == 2
+    assert metrics["due_total"] == 1
+    assert metrics["oldest_due_lag_seconds"] >= 30
+    assert metrics["citation_hash_backfill_remaining"] == 2
+    assert metrics["orphan_alias_count"] == 0
+    assert metrics["alias_project_mismatch_count"] == 0
+    assert metrics["missing_submitted_alias_count"] == 2
+
+
+def test_aggregate_work_tracking_metrics_reports_integrity_violations(
+    session_factory,
+):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    with session_factory() as db:
+        work = TrackedWork(
+            project_id=1,
+            title="缺少提交别名",
+            source_url="https://example.com/missing",
+            normalized_url="https://example.com/missing",
+            url_match_hash="c" * 64,
+            normalized_domain="example.com",
+        )
+        db.add(work)
+        db.flush()
+        db.add_all(
+            [
+                TrackedWorkUrlAlias(
+                    project_id=1,
+                    work_id=999999,
+                    alias_type="submitted",
+                    url="https://example.com/orphan",
+                    normalized_url="https://example.com/orphan",
+                    url_match_hash="d" * 64,
+                    discovered_at=now,
+                ),
+                TrackedWorkUrlAlias(
+                    project_id=2,
+                    work_id=work.id,
+                    alias_type="redirect",
+                    url="https://example.com/mismatch",
+                    normalized_url="https://example.com/mismatch",
+                    url_match_hash="e" * 64,
+                    discovered_at=now,
+                ),
+            ]
+        )
+        db.commit()
+
+        metrics = aggregate_work_tracking_metrics(db, now=now)
+
+    assert metrics["orphan_alias_count"] == 1
+    assert metrics["alias_project_mismatch_count"] == 1
+    assert metrics["missing_submitted_alias_count"] == 1
+
+
+def test_print_release_checklist_includes_work_tracking_integrity_metrics(capsys):
+    report = {
+        "base_url": "http://test.invalid",
+        "local_preflight": {
+            "runtime_summary": {"app_env": "test"},
+            "adapter_registry": {
+                "registered_count": 0,
+                "registered_codes": [],
+                "credential_count_by_platform": {},
+            },
+            "preflight": {"infrastructure": {"dramatiq_broker": "stub"}},
+        },
+        "api_ready": None,
+        "api_ready_error": None,
+        "worker_queues": {"skipped": True, "reason": "test"},
+        "analytics_cache": {},
+        "work_tracking_metrics": {
+            "active_work_count": 2,
+            "due_total": 1,
+            "oldest_due_lag_seconds": 30,
+            "citation_hash_backfill_remaining": 4,
+            "orphan_alias_count": 5,
+            "alias_project_mismatch_count": 6,
+            "missing_submitted_alias_count": 7,
+        },
+        "provider_batch_metrics": {
+            "submitted": 0,
+            "processing": 0,
+            "completed": 0,
+            "failed": 0,
+            "poll_count_total": 0,
+            "poll_count_max": 0,
+        },
+        "agent_llm_metrics": {
+            "call_count": 0,
+            "by_status": {},
+            "failure_categories": {},
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0,
+            "duration_ms": summarize_duration_ms([]),
+        },
+        "blockers": [],
+        "warnings": [],
+    }
+
+    print_release_checklist(report)
+
+    output = capsys.readouterr().out
+    assert "[Work Citation Tracking]" in output
+    assert "orphan_alias_count: 5" in output
+    assert "alias_project_mismatch_count: 6" in output
+    assert "missing_submitted_alias_count: 7" in output
 
 
 def test_build_local_preflight_summary_includes_adapter_registry(monkeypatch):
@@ -46,6 +206,7 @@ def test_dramatiq_queue_names_include_analytics_cache():
     assert "analytics_cache" in DRAMATIQ_QUEUE_NAMES
     assert DRAMATIQ_QUEUE_NAMES == (
         "collection",
+        "work_tracking",
         "analysis",
         "report",
         "analytics_cache",
@@ -60,7 +221,7 @@ def test_inspect_worker_queues_skips_stub_broker():
 
 def test_inspect_worker_queues_reads_redis_depths(monkeypatch):
     client = MagicMock()
-    client.llen.side_effect = [3, 1, 0, 0, 2, 0, 4, 1]
+    client.llen.side_effect = [3, 1, 0, 0, 0, 0, 2, 0, 4, 1]
     monkeypatch.setattr(
         "release_observability._redis_client_from_url",
         lambda _url: client,
@@ -70,6 +231,7 @@ def test_inspect_worker_queues_reads_redis_depths(monkeypatch):
 
     assert report["skipped"] is False
     assert report["queues"]["collection"] == {"pending": 3, "delayed": 1}
+    assert report["queues"]["work_tracking"] == {"pending": 0, "delayed": 0}
     assert report["queues"]["analysis"] == {"pending": 0, "delayed": 0}
     assert report["queues"]["report"] == {"pending": 2, "delayed": 0}
     assert report["queues"]["analytics_cache"] == {"pending": 4, "delayed": 1}

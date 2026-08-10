@@ -50,6 +50,23 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "COLLECTION_AIDSO_MAX_POLLS",
         "COLLECTION_MAX_CONCURRENCY",
         "COLLECTION_RAW_RESPONSE_ENABLED",
+        "WORK_CITATION_TRACKING_ENABLED",
+        "WORK_TRACKING_IMPORT_MAX_BYTES",
+        "WORK_TRACKING_IMPORT_MAX_UNCOMPRESSED_BYTES",
+        "WORK_TRACKING_IMPORT_MAX_ROWS",
+        "WORK_TRACKING_EXPORT_MAX_WORKS",
+        "WORK_TRACKING_EXPORT_MAX_EVENTS",
+        "WORK_TRACKING_LINK_CHECK_ENABLED",
+        "WORK_TRACKING_LINK_CHECK_PROXY_URL",
+        "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF",
+        "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT",
+        "WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS",
+        "WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS",
+        "WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES",
+        "WORK_TRACKING_LINK_CHECK_MAX_CONCURRENCY",
+        "WORK_TRACKING_LINK_CHECK_BATCH_SIZE",
+        "WORK_TRACKING_LINK_CHECK_RECHECK_HOURS",
+        "WORK_TRACKING_LINK_CHECK_SCAN_SECONDS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
@@ -96,6 +113,8 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "AGENT_LLM_PROVIDER",
         "AGENT_LLM_TIMEOUT_SECONDS",
         "AGENT_LLM_MAX_ATTEMPTS",
+        "LLM_FAILURE_LOG_ENABLED",
+        "LLM_FAILURE_LOG_MAX_CHARS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
@@ -160,6 +179,10 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
 _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS = frozenset(
     {
         "GEO_PLAYWRIGHT_BASE_IMAGE",
+        "LOCAL_POSTGRES_PORT",
+        "LOCAL_POSTGRES_USER",
+        "LOCAL_POSTGRES_PASSWORD",
+        "LOCAL_POSTGRES_DB",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
         "ANALYSIS_WORKER_PROCESSES",
@@ -337,6 +360,70 @@ def test_prod_accepts_valid_minimal_configuration(tmp_path, monkeypatch):
     assert settings.DRAMATIQ_BROKER == "redis"
     assert settings.AGENT_LLM_MODEL == "agent-model"
     assert settings.API_AUTH_ENABLED is True
+
+
+def test_prod_link_checker_requires_controlled_proxy(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    with pytest.raises(ValidationError, match="WORK_TRACKING_LINK_CHECK_PROXY_URL"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            **_prod_required_overrides(),
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+        )
+
+
+def test_prod_link_checker_accepts_controlled_proxy(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        **_prod_required_overrides(),
+        WORK_CITATION_TRACKING_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_URL="https://egress-proxy.example.test",
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=True,
+    )
+    assert settings.WORK_TRACKING_LINK_CHECK_ENABLED is True
+
+
+def test_prod_link_checker_rejects_proxy_without_ssrf_guarantee(
+    tmp_path, monkeypatch
+):
+    _apply_prod_baseline_env(monkeypatch)
+    with pytest.raises(
+        ValidationError, match="WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF"
+    ):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            **_prod_required_overrides(),
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_PROXY_URL="https://generic-proxy.example.test",
+        )
+
+
+def test_prod_link_checker_rejects_proxy_without_hard_timeout_guarantee(
+    tmp_path, monkeypatch
+):
+    _apply_prod_baseline_env(monkeypatch)
+    with pytest.raises(
+        ValidationError,
+        match="WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT",
+    ):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            **_prod_required_overrides(),
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_PROXY_URL="https://generic-proxy.example.test",
+            WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        )
+
+
+def test_work_tracking_import_rows_cannot_exceed_parser_safety_limit():
+    with pytest.raises(ValidationError, match="WORK_TRACKING_IMPORT_MAX_ROWS"):
+        make_settings(WORK_TRACKING_IMPORT_MAX_ROWS=1001)
 
 
 def test_prod_accepts_bearer_tokens_without_token_map_json(tmp_path, monkeypatch):

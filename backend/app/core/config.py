@@ -256,6 +256,29 @@ class Settings(BaseSettings):
     COLLECTION_MAX_CONCURRENCY: int = 10
     COLLECTION_RAW_RESPONSE_ENABLED: bool = True
 
+    # 作品引用追踪（完成历史回填验收后显式开启）
+    WORK_CITATION_TRACKING_ENABLED: bool = False
+    WORK_TRACKING_IMPORT_MAX_BYTES: int = Field(default=5 * 1024 * 1024, gt=0)
+    WORK_TRACKING_IMPORT_MAX_UNCOMPRESSED_BYTES: int = Field(
+        default=20 * 1024 * 1024, gt=0
+    )
+    WORK_TRACKING_IMPORT_MAX_ROWS: int = Field(default=1000, ge=1, le=1000)
+    WORK_TRACKING_EXPORT_MAX_WORKS: int = Field(default=10000, ge=1)
+    WORK_TRACKING_EXPORT_MAX_EVENTS: int = Field(default=50000, ge=1)
+    WORK_TRACKING_LINK_CHECK_ENABLED: bool = False
+    WORK_TRACKING_LINK_CHECK_PROXY_URL: str | None = None
+    WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF: bool = False
+    WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT: bool = False
+    WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS: int = Field(default=10, gt=0, le=120)
+    WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS: int = Field(default=5, ge=0, le=10)
+    WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES: int = Field(
+        default=1024 * 1024, gt=0
+    )
+    WORK_TRACKING_LINK_CHECK_MAX_CONCURRENCY: int = Field(default=4, ge=1, le=64)
+    WORK_TRACKING_LINK_CHECK_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
+    WORK_TRACKING_LINK_CHECK_RECHECK_HOURS: int = Field(default=24, ge=1, le=720)
+    WORK_TRACKING_LINK_CHECK_SCAN_SECONDS: int = Field(default=3600, ge=60, le=86400)
+
     # 平台适配器
     DOUBAO_ENABLED: bool = False
     DOUBAO_BASE_URL: str = "https://ark.cn-beijing.volces.com/api/v3"
@@ -520,7 +543,12 @@ class Settings(BaseSettings):
         if not isinstance(parsed, list):
             raise ValueError("YUANBAO_CREDENTIALS_JSON must be a JSON array")
 
-    @field_validator("NACOS_SERVER_ADDRESSES", "NACOS_NAMESPACE", mode="before")
+    @field_validator(
+        "NACOS_SERVER_ADDRESSES",
+        "NACOS_NAMESPACE",
+        "WORK_TRACKING_LINK_CHECK_PROXY_URL",
+        mode="before",
+    )
     @classmethod
     def normalize_optional_text(cls, value: str | None) -> str | None:
         if value is None or not isinstance(value, str):
@@ -692,6 +720,13 @@ class Settings(BaseSettings):
                 )
             # 非生产允许免密直连（username/password 缺省）；生产必填见下方 prod 块
 
+        if self.WORK_TRACKING_LINK_CHECK_PROXY_URL:
+            _validate_url_scheme(
+                self.WORK_TRACKING_LINK_CHECK_PROXY_URL,
+                "WORK_TRACKING_LINK_CHECK_PROXY_URL",
+                ("http", "https"),
+            )
+
         if _is_production_env(self.APP_ENV):
             if self.DRAMATIQ_BROKER.strip().lower() != "redis":
                 raise ValueError("DRAMATIQ_BROKER must be redis when APP_ENV=prod")
@@ -724,6 +759,39 @@ class Settings(BaseSettings):
             if self.MOLIZHISHU_ENABLED:
                 for env_name in _PRODUCTION_MOLIZHISHU_EXPLICIT_ENV_VARS:
                     _require_explicit_env_var(env_name)
+            if (
+                self.WORK_TRACKING_LINK_CHECK_ENABLED
+                and not self.WORK_TRACKING_LINK_CHECK_PROXY_URL
+            ):
+                raise ValueError(
+                    "WORK_TRACKING_LINK_CHECK_PROXY_URL is required when "
+                    "APP_ENV=prod and WORK_TRACKING_LINK_CHECK_ENABLED=true"
+                )
+            if (
+                self.WORK_TRACKING_LINK_CHECK_ENABLED
+                and not self.WORK_CITATION_TRACKING_ENABLED
+            ):
+                raise ValueError(
+                    "WORK_CITATION_TRACKING_ENABLED=true is required when "
+                    "APP_ENV=prod and WORK_TRACKING_LINK_CHECK_ENABLED=true"
+                )
+            if (
+                self.WORK_TRACKING_LINK_CHECK_ENABLED
+                and not self.WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF
+            ):
+                raise ValueError(
+                    "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=true is required "
+                    "when APP_ENV=prod and WORK_TRACKING_LINK_CHECK_ENABLED=true"
+                )
+            if (
+                self.WORK_TRACKING_LINK_CHECK_ENABLED
+                and not self.WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT
+            ):
+                raise ValueError(
+                    "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=true "
+                    "is required when APP_ENV=prod and "
+                    "WORK_TRACKING_LINK_CHECK_ENABLED=true"
+                )
             if self.ANALYTICS_CACHE_ENABLED:
                 host = (self.ANALYTICS_CACHE_REDIS_HOST or "").strip()
                 username = (self.ANALYTICS_CACHE_REDIS_USERNAME or "").strip()

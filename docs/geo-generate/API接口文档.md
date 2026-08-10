@@ -1,11 +1,11 @@
 # GEO 生成与分析 API 接口文档
 
 > 文档依据当前后端源码整理（`backend/app/api/router.py`、`backend/app/geo_generate/api/`、`backend/app/geo_generate/schemas/`）。  
-> 更新日期：2026-08-07
-> 接口规模：`/api/geo-generate` 共 **29** 个接口（含素材同步解析 multipart、品牌形象、同步关注竞品、竞品别名智能生成）
+> 更新日期：2026-08-08
+> 接口规模：`/api/geo-generate` 共 **38** 个接口（含作品引用追踪 9 个接口）
 > 在线 OpenAPI：`http://127.0.0.1:8000/docs`（Tag：`GEO 生成与分析`）  
 > Apifox 导入：`docs/geo-generate/apifox/geo-generate.openapi.json`（说明见同目录 `README.md`；可用 `export_openapi.py` 重导）  
-> 规格与计划：`docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；向量服务见 `docs/geo-generate/品牌知识库/2026-08-06-向量服务接入/SPEC.md`；素材上传与解析解耦见 `docs/geo-generate/品牌知识库/2026-08-06-素材上传与解析解耦/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/品牌知识库/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/品牌知识库/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；素材已使用状态见 `docs/geo-generate/品牌知识库/2026-08-07-素材已使用状态/`（`SPEC.md` / `PLAN.md`）；同步关注竞品见 `docs/geo-generate/品牌知识库/2026-08-05-同步关注竞品/SPEC.md`；知识库私有竞品隔离见 `docs/geo-generate/品牌知识库/2026-08-07-知识库私有竞品隔离/SPEC.md`；竞品别名智能生成见 `docs/geo-generate/品牌知识库/2026-08-06-竞品别名智能生成/SPEC.md`
+> 规格与计划：`docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；向量服务见 `docs/geo-generate/品牌知识库/2026-08-06-向量服务接入/SPEC.md`；素材上传与解析解耦见 `docs/geo-generate/品牌知识库/2026-08-06-素材上传与解析解耦/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/品牌知识库/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/品牌知识库/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；素材已使用状态见 `docs/geo-generate/品牌知识库/2026-08-07-素材已使用状态/`（`SPEC.md` / `PLAN.md`）；同步关注竞品见 `docs/geo-generate/品牌知识库/2026-08-05-同步关注竞品/SPEC.md`；知识库私有竞品隔离见 `docs/geo-generate/品牌知识库/2026-08-07-知识库私有竞品隔离/SPEC.md`；竞品别名智能生成见 `docs/geo-generate/品牌知识库/2026-08-06-竞品别名智能生成/SPEC.md`；作品引用追踪见 `docs/geo-generate/作品引用追踪/2026-08-07-作品引用追踪/`（`SPEC.md` / `PLAN.md`）
 > 功能变更：`docs/geo-generate/FEATURE_CHANGES.md`  
 > 监测侧接口总文档：`docs/API接口文档.md`（本文件不覆盖监测域）
 
@@ -24,6 +24,7 @@
 - [9. 链接](#9-链接)
 - [10. 竞品](#10-竞品)
 - [11. 统一处理任务](#11-统一处理任务)
+- [12. 作品引用追踪](#12-作品引用追踪)
 - [附录 A：错误码](#附录-a错误码)
 - [附录 B：状态与任务枚举](#附录-b状态与任务枚举)
 - [附录 C：OSS 与异步边界](#附录-coss-与异步边界)
@@ -1479,6 +1480,46 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 
 ---
 
+## 12. 作品引用追踪
+
+基础路径：`/api/geo-generate/projects/{project_id}/citation-tracking`。整组接口受 `WORK_CITATION_TRACKING_ENABLED` 控制且默认关闭；关闭时返回业务码 `40400`。本模块读取监测域已经持久化的引用事实，不创建新的 AI 采集任务。
+
+### 12.1 接口清单
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/summary` | 返回数据范围、四项概览和发布信源排行 |
+| POST | `/works/batch` | 原子添加 1～100 条作品 |
+| GET | `/works` | 作品筛选、排序和标准分页 |
+| POST | `/works/import` | `multipart/form-data` 的 `file` 字段，原子导入 XLS/XLSX |
+| GET | `/works/import-template?format=xls\|xlsx` | 下载真实格式模板 |
+| GET | `/works/export` | 导出“作品汇总”“引用明细”XLSX |
+| GET | `/works/{work_id}` | 作品、别名、链接检查和引用汇总详情 |
+| GET | `/works/{work_id}/citations` | 引用证据标准分页 |
+| DELETE | `/works/{work_id}` | 软删除作品和 URL 别名，不删除监测事实 |
+
+### 12.2 筛选与统计口径
+
+`start_at/end_at` 必须同传、包含时区、采用左闭右开区间且最长 366 天；不传时按项目时区取近 7 个自然日。`platform_codes` 可重复传入。作品列表另支持 `keyword`、`source_keyword`、`link_status=normal|invalid`、`sort_by=created_at|first_cited_at`、`sort_order=asc|desc` 和 `page_size=10|20|50`。
+
+引用只统计成功、有效、完整性门禁通过且事实版本兼容的 Observation 中 `is_citation=true` 的 Citation。URL 使用版本化哈希精确匹配，同一 `work_id + observation_id` 只计一次；历史哈希为空时仅按规范化 URL 精确兜底。追踪作品数与发布作品数是当前活跃库存，不受时间和平台筛选影响。
+
+### 12.3 添加、导入和导出
+
+批量添加请求示例：
+
+```json
+{"items":[{"url":"https://example.com/article","title":"文章标题"}]}
+```
+
+项目内或批次内 URL 重复返回 `40944`。XLS/XLSX 第一张数据表使用 `文章链接`、`文章标题` 两列表头；导入限制上传/解压大小、ZIP 成员、压缩比、工作表、行列并拒绝宏、外链、公式和合并单元格，任一错误整批回滚并返回 `42215.data.errors[]`。同步导出超过 10,000 个作品或 50,000 个引用事件返回 `40945`，不截断。
+
+### 12.4 链接检查
+
+链接状态为 `checking/normal/invalid/unknown`；页面筛选只暴露 `normal/invalid`，另外两种展示为“待检查”。链接检查默认关闭，开启后由独立 `work_tracking` 队列消费并使用到期租约去重。应用拒绝 IP 字面量、内部域名和非 80/443 端口；生产代理必须逐跳阻断非公网地址与 DNS rebinding，并为每次请求强制不可续期的墙钟总时限，显式设置 `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=true` 与 `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=true`。
+
+---
+
 ## 附录 A：错误码
 
 本模块错误码与监测侧共用全局 `code` 空间，**禁止复用**已占用的 `40930`、`42200`。生成域号段：`40070`、`40940+`、`42210+`、`50220+` / `50020+`、`50340+`（LLM / 知识库向量服务未配置；`50340` 与 LLM、KB 共用，靠 `message` 区分）。
@@ -1493,11 +1534,14 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 | `40941` | 409 | 素材状态不允许该操作（如非 `ready`/`used` 不可 AI 归纳、非 `ready`/`used` 不可删、`ready`/`used`/`deleting`/`deleted`/`deletion_failed` 不可再解析、未超时 `parsing` 不可重入） |
 | `40942` | 409 | 图片分组仍有图片占用，禁止删除 |
 | `40943` | 409 | AI 归纳任务执行中（同 `input_hash` 未超时非终态；禁止双跑） |
+| `40944` | 409 | 作品 URL 在批次内或当前项目活跃作品中重复 |
+| `40945` | 409 | 作品引用追踪同步导出超过作品/引用事件上限 |
 | `422` | 200 | Pydantic/结构校验失败；含非法 URL、枚举、长度、竞品图片指定分组等 |
 | `42210` | 200 | 知识内容不能为空 |
 | `42211` | 200 | 素材 ID 列表存在重复 |
 | `42212` | 200 | 竞品别名格式错误（含逗号等） |
 | `42213` | 200 | 服务层不支持的素材/文件类型（Schema 兜底；优先走全局 `422`） |
+| `42215` | 200 | 作品手工批量或 XLS/XLSX 导入校验失败，整批未写入 |
 | `50220` | 502 | OSS 业务确认失败，数据库已回滚 |
 | `50020` | 500 | OSS 已确认但数据库提交失败，需运维对账 |
 | `50221` | 502 | OSS 对象删除失败，数据库已回滚 |
@@ -1515,6 +1559,8 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/kb-tasks/9002"
 ---
 
 ## 附录 B：状态与任务枚举
+
+作品链接状态：`checking`、`normal`、`invalid`、`unknown`。
 
 ### B.1 素材状态 `MaterialStatus`
 
