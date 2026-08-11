@@ -23,10 +23,10 @@ from app.geo_generate.agents.skeleton_agent import (
     ComboUrlInput,
     analyze_combo,
 )
-from app.geo_generate.agents.skeleton_prompts import (
+from app.geo_generate.services.prompts import (
     SKELETON_PROMPT_VERSION,
-    build_invalid_output_prompt,
-    build_system_prompt,
+    build_skeleton_invalid_output_prompt,
+    build_skeleton_system_prompt,
 )
 from app.geo_generate.article_types import get_skeleton_article_type
 
@@ -443,7 +443,7 @@ def test_agent_uses_langgraph_without_direct_sdk_dependency() -> None:
 
 def test_system_prompt_aligns_spec_geo_constraints() -> None:
     assert SKELETON_PROMPT_VERSION == 2
-    prompt = build_system_prompt(
+    prompt = build_skeleton_system_prompt(
         site_name="示例站",
         domain="example.com",
         article_type_name="攻略类",
@@ -457,7 +457,7 @@ def test_system_prompt_aligns_spec_geo_constraints() -> None:
 
 
 def test_system_prompt_asks_for_markdown_not_json() -> None:
-    text = build_system_prompt(
+    text = build_skeleton_system_prompt(
         site_name="示例站",
         domain="example.com",
         article_type_name="攻略",
@@ -468,7 +468,7 @@ def test_system_prompt_asks_for_markdown_not_json() -> None:
 
 
 def test_invalid_output_prompt_asks_markdown_only() -> None:
-    text = build_invalid_output_prompt()
+    text = build_skeleton_invalid_output_prompt()
     assert "Markdown" in text or "markdown" in text.lower()
     assert "JSON" in text or "json" in text.lower()
 

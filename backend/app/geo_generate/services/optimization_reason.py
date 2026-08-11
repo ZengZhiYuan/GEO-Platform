@@ -10,14 +10,16 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import BusinessException
 from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
 from app.geo_generate.services.optimization_reason_prompt import (
-    OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
     ReasonModelOutput,
     ReasonOutputValidationError,
+    validate_reason_model_output,
+)
+from app.geo_generate.services.prompts import (
+    OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
     ReasonPromptBuildError,
     build_reason_prompts,
     build_reason_retry_user_prompt,
     check_reason_prompt_length,
-    validate_reason_model_output,
 )
 
 _REASON_ERROR_SUMMARIES: dict[str, str] = {

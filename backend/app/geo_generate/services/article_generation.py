@@ -22,9 +22,9 @@ from app.geo_generate.services.article_generation_context import (
     ArticleGenerationContextError,
     load_live_article_generation_context,
 )
-from app.geo_generate.services.article_generation_prompt import (
+from app.geo_generate.services.article_generation_prompt import GeneratedArticleOutput
+from app.geo_generate.services.prompts import (
     ArticleGenerationPrompts,
-    GeneratedArticleOutput,
     build_article_generation_prompts,
 )
 from app.geo_generate.services.error_summary import build_error_summary
