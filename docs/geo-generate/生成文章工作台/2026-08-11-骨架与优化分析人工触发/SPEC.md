@@ -80,7 +80,7 @@
 2. broker 预检（复用 `ensure_generation_broker_available` / 与优化分析相同的 `50343` 语义）；不可用 → **不建 run**。
 3. 查询该项目是否存在未删除且 `status ∈ {pending, running}` 的骨架 run；若有 → `40948`，`data={"id","status"}`（取最新一条：`created_at desc, id desc`）。
 4. 短事务：`create_skeleton_run` → `commit`。
-5. `analyze_skeleton_run.send(run_id)`；投递异常时：先 `fail_pending_run`（`error_message=dispatch_failed`），再抛 `BusinessException(message="生成分发器不可用", code=50343, status_code=503)`（与预检共用码，靠上下文区分；**不得留下永久孤儿 pending**）。
+5. `analyze_skeleton_run.send(run_id)`；投递异常时：先 `fail_pending_run`（`error_summary.message=dispatch_failed`），再抛 `BusinessException(message="生成分发器不可用", code=50343, status_code=503)`（与预检共用码，靠上下文区分；**不得留下永久孤儿 pending**）。
 6. 仅投递成功后返回新建 run 的 `id/status/window_*`。
 7. API 进程打中文 INFO：触发受理、project_id、run_id、status。
 
@@ -149,7 +149,7 @@
 
 - 开始 / 抢占成功或跳过
 - 阶段 A/B/C（或现有阶段名）开始与完成，附计数（信源数、URL、组合成功/失败等）
-- 终态：`succeeded` / `partial_success` / `failed` + 关键计数；失败附脱敏 `error_message` 摘要
+- 终态：`succeeded` / `partial_success` / `failed` + 关键计数；失败附脱敏 `error_summary.message`（库内 JSON）
 
 **优化分析 pipeline（当前英文偏多，本主题补齐）：**
 
@@ -158,7 +158,7 @@
 - 范围选择完成：`monitor_run_ids` 数量、`period_start/end`（不要打印完整 ID 列表过长时可只打 count）
 - 平台评价完成：待优化问题数
 - 理由生成进度：可选「第 i/n」或仅起止 + 成功数
-- 终态：`succeeded`/`failed` + 问题数；失败附脱敏 `error_summary`
+- 终态：`succeeded`/`failed` + 问题数；失败附脱敏 `error_summary`（库内 JSON，API 仅投影 `message`）
 
 ### 6.2 禁止
 

@@ -264,22 +264,53 @@ def test_insert_guides_and_finalize_run(db, pending_skeleton_run):
     assert pending_skeleton_run.source_count == 1
     assert pending_skeleton_run.combo_succeeded == 1
     assert pending_skeleton_run.completed_at == NOW
-    assert pending_skeleton_run.error_message is None
+    assert pending_skeleton_run.error_summary is None
 
 
-def test_finalize_run_stores_error_message(db, pending_skeleton_run):
+def test_finalize_run_stores_error_summary(db, pending_skeleton_run):
+    from app.geo_generate.services.error_summary import build_error_summary
+
+    summary = build_error_summary(
+        message="all_url_classification_failed",
+        stage="pipeline",
+    )
     repo.finalize_run(
         db,
         pending_skeleton_run,
         status="failed",
         counters={"url_total": 1, "url_classification_failed": 1},
         completed_at=NOW,
-        error_message="all_classification_failed",
+        error_summary=summary,
     )
     db.commit()
     db.refresh(pending_skeleton_run)
     assert pending_skeleton_run.status == "failed"
-    assert pending_skeleton_run.error_message == "all_classification_failed"
+    assert pending_skeleton_run.error_summary == summary
+    assert pending_skeleton_run.error_summary["message"] == (
+        "all_url_classification_failed"
+    )
+    assert pending_skeleton_run.error_summary["stage"] == "pipeline"
+
+
+def test_fail_pending_run_stores_error_summary_json(db, pending_skeleton_run):
+    from app.geo_generate.services.error_summary import build_error_summary
+
+    summary = build_error_summary(message="dispatch_failed", stage="dispatch")
+    ok = repo.fail_pending_run(
+        db,
+        run_id=pending_skeleton_run.id,
+        error_summary=summary,
+        completed_at=NOW,
+    )
+    db.commit()
+    db.refresh(pending_skeleton_run)
+    assert ok is True
+    assert pending_skeleton_run.status == "failed"
+    assert pending_skeleton_run.error_summary == summary
+    assert pending_skeleton_run.error_summary["message"] == "dispatch_failed"
+    assert pending_skeleton_run.error_summary["stage"] == "dispatch"
+    assert pending_skeleton_run.error_summary["detail"] is None
+    assert pending_skeleton_run.error_summary["exc_type"] is None
 
 
 def test_repository_functions_do_not_commit(db, pending_skeleton_run):

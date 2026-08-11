@@ -12,6 +12,10 @@ import dramatiq
 
 from app.core.database import SessionLocal
 from app.core.timezone import now_store
+from app.geo_generate.services.optimization_analysis import (
+    enqueue_weekly_batch,
+    run_analysis_pipeline,
+)
 from app.worker import broker as _broker  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -42,8 +46,6 @@ def _dispatch_analyze(analysis_id: int) -> None:
 @dramatiq.actor(queue_name="optimization_analysis", max_retries=0)
 def run_optimization_analysis_batch() -> dict:
     """扫 active 项目建 pending 批次并投递 analyze actor。"""
-    from app.geo_generate.services.optimization_analysis import enqueue_weekly_batch
-
     db = _open_session()
     try:
         counts = enqueue_weekly_batch(
@@ -59,13 +61,28 @@ def run_optimization_analysis_batch() -> dict:
 @dramatiq.actor(queue_name="optimization_analysis", max_retries=0)
 def analyze_optimization_analysis(analysis_id: int) -> None:
     """消费单项目分析：流水线内延迟构建默认理由生成器（生产路径）。"""
-    from app.geo_generate.services.optimization_analysis import run_analysis_pipeline
-
     try:
-        run_analysis_pipeline(session_factory=_open_session, analysis_id=analysis_id)
-        logger.info("[优化分析] Actor 完成 analysis_id=%s", analysis_id)
-    except Exception:
-        logger.exception(
-            "[优化分析] Actor 失败 analysis_id=%s", analysis_id
+        outcome = run_analysis_pipeline(
+            session_factory=_open_session, analysis_id=analysis_id
+        )
+        if outcome == "failed":
+            # 业务失败已由流水线落库；勿误报 succeeded（对齐 FEATURE 2026-08-11）
+            logger.error(
+                "[geo-generate] queue=optimization_analysis biz_id=%s stage=- "
+                "status=failed exc_type=-",
+                analysis_id,
+            )
+            return
+        logger.info(
+            "[geo-generate] queue=optimization_analysis biz_id=%s stage=- "
+            "status=succeeded exc_type=-",
+            analysis_id,
+        )
+    except Exception as exc:
+        logger.error(
+            "[geo-generate] queue=optimization_analysis biz_id=%s stage=- "
+            "status=failed exc_type=%s",
+            analysis_id,
+            type(exc).__name__,
         )
         raise

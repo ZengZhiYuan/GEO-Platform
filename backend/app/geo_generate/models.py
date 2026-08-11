@@ -320,7 +320,7 @@ class OptimizationAnalysis(BaseModel):
         String(16), nullable=False, default="pending", server_default="pending"
     )
     reason_model: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_summary: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
@@ -416,7 +416,7 @@ class GenerateArticle(BaseModel):
     )
     title: Mapped[str | None] = mapped_column(String(500), nullable=True)
     content_markdown: Mapped[str | None] = mapped_column(Text, nullable=True)
-    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_summary: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     generation_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     generation_completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
@@ -462,7 +462,7 @@ class SkeletonAnalysisRun(BaseModel):
     combo_skipped: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
-    error_message: Mapped[str | None] = mapped_column(Text)
+    error_summary: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime)
 

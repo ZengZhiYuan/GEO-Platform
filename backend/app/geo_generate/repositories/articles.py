@@ -147,7 +147,7 @@ def claim_pending_article(
         )
         .values(
             status="generating",
-            error_message=None,
+            error_summary=None,
             generation_started_at=started_at,
             generation_completed_at=None,
         )
@@ -162,7 +162,7 @@ def fail_pending_article(
     db: Session,
     article_id: int,
     *,
-    error_message: str,
+    error_summary: dict,
     completed_at: datetime,
 ) -> bool:
     """投递失败条件收尾：仅 pending → failed；影响 0 行返回 False。"""
@@ -175,7 +175,7 @@ def fail_pending_article(
         )
         .values(
             status="failed",
-            error_message=error_message,
+            error_summary=error_summary,
             generation_completed_at=completed_at,
         )
     )
@@ -205,7 +205,7 @@ def complete_generating_article(
             status="completed",
             title=title,
             content_markdown=content_markdown,
-            error_message=None,
+            error_summary=None,
             generation_completed_at=completed_at,
         )
     )
@@ -219,7 +219,7 @@ def fail_generating_article(
     db: Session,
     article_id: int,
     *,
-    error_message: str,
+    error_summary: dict,
     completed_at: datetime,
 ) -> bool:
     """条件失败：仅 generating → failed；影响 0 行返回 False。"""
@@ -232,7 +232,7 @@ def fail_generating_article(
         )
         .values(
             status="failed",
-            error_message=error_message,
+            error_summary=error_summary,
             generation_completed_at=completed_at,
         )
     )

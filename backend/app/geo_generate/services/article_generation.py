@@ -7,9 +7,15 @@ LLM 调用必须在数据库短事务之外；预期生成失败收尾后不抛�
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Literal
 
 from sqlalchemy.orm import Session
 
+from app.core.llm_failure_log import (
+    LLMCallContext,
+    LLMFailureSource,
+    build_llm_failure_sink,
+)
 from app.core.timezone import now_store
 from app.geo_generate.repositories import articles as article_repo
 from app.geo_generate.services.article_generation_context import (
@@ -21,11 +27,14 @@ from app.geo_generate.services.article_generation_prompt import (
     GeneratedArticleOutput,
     build_article_generation_prompts,
 )
+from app.geo_generate.services.error_summary import build_error_summary
 from app.geo_generate.services.llm import (
     GenerateLlm,
     GenerateLlmError,
     GenerateLlmNotConfiguredError,
 )
+
+ArticleGenerationOutcome = Literal["succeeded", "failed", "skipped"]
 
 
 def _sanitize_article_generation_error(exc: Exception) -> str:
@@ -39,6 +48,15 @@ def _sanitize_article_generation_error(exc: Exception) -> str:
     if isinstance(exc, GenerateLlmError):
         return "文章生成模型调用失败"
     return "文章生成失败"
+
+
+def _article_generation_error_stage(exc: Exception) -> str:
+    """按异常类型映射 SPEC §5.2 stage。"""
+    if isinstance(exc, ArticleGenerationContextError):
+        return "context"
+    if isinstance(exc, GenerateLlmError):
+        return "llm"
+    return "pipeline"
 
 
 def _generate_with_one_retry(
@@ -90,14 +108,14 @@ def _complete_article(
 def _fail_article(
     session_factory: Callable[[], Session],
     article_id: int,
-    error_message: str,
+    error_summary: dict,
 ) -> None:
     db = session_factory()
     try:
         article_repo.fail_generating_article(
             db,
             article_id,
-            error_message=error_message[:500],
+            error_summary=error_summary,
             completed_at=now_store(),
         )
         db.commit()
@@ -108,13 +126,32 @@ def _fail_article(
         db.close()
 
 
+def _build_default_article_llm(*, article_id: int, project_id: int, tenant_id: int | None) -> GenerateLlm:
+    """默认工厂：携带文章上下文与失败审计 sink，避免无参 from_settings TypeError。"""
+    context = LLMCallContext.new(
+        source=LLMFailureSource.GEO_GENERATE_ARTICLE_GENERATION,
+        operation="generate_article",
+        biz_type="article",
+        biz_id=str(article_id),
+        project_id=project_id,
+        tenant_id=tenant_id,
+    )
+    return GenerateLlm.from_settings(
+        failure_context=context,
+        failure_sink=build_llm_failure_sink(),
+    )
+
+
 def run_article_generation(
     *,
     session_factory: Callable[[], Session],
     article_id: int,
-    llm_factory: Callable[[], GenerateLlm] = GenerateLlm.from_settings,
-) -> None:
-    """认领 pending → 短会话加载实时上下文 → 事务外 LLM → 条件 completed/failed。"""
+    llm_factory: Callable[[], GenerateLlm] | None = None,
+) -> ArticleGenerationOutcome:
+    """认领 pending → 短会话加载实时上下文 → 事务外 LLM → 条件 completed/failed。
+
+    返回值供 Actor 区分：业务失败已收尾为 failed；未认领为 skipped；成功为 succeeded。
+    """
     db = session_factory()
     try:
         claimed = article_repo.claim_pending_article(
@@ -128,7 +165,7 @@ def run_article_generation(
         db.close()
 
     if claimed is None:
-        return
+        return "skipped"
 
     try:
         db = session_factory()
@@ -140,14 +177,27 @@ def run_article_generation(
             db.close()
 
         prompts = build_article_generation_prompts(context)
-        llm = llm_factory()
+        llm = (
+            llm_factory()
+            if llm_factory is not None
+            else _build_default_article_llm(
+                article_id=article_id,
+                project_id=int(claimed.project_id),
+                tenant_id=claimed.tenant_id,
+            )
+        )
         output = _generate_with_one_retry(llm, prompts)
     except Exception as exc:
         _fail_article(
             session_factory,
             article_id,
-            _sanitize_article_generation_error(exc),
+            build_error_summary(
+                message=_sanitize_article_generation_error(exc),
+                stage=_article_generation_error_stage(exc),
+                exc=exc,
+            ),
         )
-        return
+        return "failed"
 
     _complete_article(session_factory, article_id, output)
+    return "succeeded"

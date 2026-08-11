@@ -27,6 +27,7 @@ if str(_BACKEND_ROOT) not in sys.path:
 from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
 from app.geo_generate.models import SkeletonAnalysisRun
+from app.geo_generate.services.error_summary import project_error_summary_message
 from app.geo_generate.services.skeleton_pipeline import (
     create_skeleton_run,
     run_skeleton_pipeline,
@@ -68,7 +69,7 @@ def _run_result_payload(run: SkeletonAnalysisRun) -> dict:
         "run_id": int(run.id),
         "project_id": int(run.project_id),
         "status": str(run.status),
-        "error_message": run.error_message,
+        "error_summary": project_error_summary_message(run.error_summary),
         "source_count": int(run.source_count),
         "url_total": int(run.url_total),
         "url_classified": int(run.url_classified),
