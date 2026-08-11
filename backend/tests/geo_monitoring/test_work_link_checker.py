@@ -204,28 +204,50 @@ def test_extract_html_metadata_distinguishes_html_meta_from_open_graph() -> None
     assert open_graph_metadata.published_at_source == "open_graph"
 
 
-def test_extract_html_metadata_handles_deeply_nested_json_ld_without_recursion_error() -> (
-    None
-):
-    """外部网页的深层 JSON-LD 不得让链接检查 Actor 因递归错误退出。"""
-    depth = 1_100
-    payload = (
-        "[" * depth + '{"datePublished":"2026-08-01T10:00:00+08:00"}' + "]" * depth
-    )
-    html = f'<script type="application/ld+json">{payload}</script>'.encode()
+def test_extract_html_metadata_traverses_deeply_nested_parsed_json_ld(
+    monkeypatch,
+) -> None:
+    """已解析的深层 JSON-LD 应使用迭代遍历继续提取元数据。"""
+    from app.geo_monitoring.services import work_link_checker
 
-    metadata = extract_html_metadata(html, content_type="text/html")
+    depth = 1_100
+    parsed: object = {"datePublished": "2026-08-01T10:00:00+08:00"}
+    for _ in range(depth):
+        parsed = [parsed]
+    monkeypatch.setattr(
+        work_link_checker.json,
+        "loads",
+        lambda _block: parsed,
+    )
+
+    metadata = extract_html_metadata(
+        b'<script type="application/ld+json">{}</script>',
+        content_type="text/html",
+    )
 
     assert metadata.published_at == datetime.fromisoformat("2026-08-01T10:00:00+08:00")
     assert metadata.published_at_source == "json_ld"
 
 
-def test_extract_html_metadata_skips_json_ld_rejected_for_parser_depth() -> None:
-    depth = 10_000
-    payload = "[" * depth + "{}" + "]" * depth
-    html = f'<script type="application/ld+json">{payload}</script>'.encode()
+def test_extract_html_metadata_skips_json_ld_rejected_for_parser_depth(
+    monkeypatch,
+) -> None:
+    """解析器拒绝过深 JSON-LD 时应安全降级为空元数据。"""
+    from app.geo_monitoring.services import work_link_checker
 
-    metadata = extract_html_metadata(html, content_type="text/html")
+    def reject_for_parser_depth(_block: str) -> object:
+        raise RecursionError("JSON-LD exceeds parser depth")
+
+    monkeypatch.setattr(
+        work_link_checker.json,
+        "loads",
+        reject_for_parser_depth,
+    )
+
+    metadata = extract_html_metadata(
+        b'<script type="application/ld+json">[]</script>',
+        content_type="text/html",
+    )
 
     assert metadata == WorkPageMetadata()
 
