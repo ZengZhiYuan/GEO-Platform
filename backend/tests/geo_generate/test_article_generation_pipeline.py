@@ -493,3 +493,60 @@ def test_expected_failures_do_not_raise(
         _load_article(session_factory, pending_article_with_live_context).status
         == "failed"
     )
+
+
+def test_default_llm_factory_passes_failure_context(
+    session_factory, pending_article_with_live_context, monkeypatch
+):
+    """回归：默认路径必须带 failure_context 调用 from_settings，不能 TypeError 成兜底失败。"""
+    from app.core.llm_failure_log import LLMFailureSource
+    from app.geo_generate.services import article_generation as pipeline
+    from app.geo_generate.services.llm import GenerateLlm
+
+    captured: dict[str, Any] = {}
+
+    class OkLlm:
+        def generate_parsed(self, **kwargs: Any) -> GeneratedArticleOutput:
+            return GeneratedArticleOutput(
+                title="默认工厂标题",
+                content_markdown="默认工厂正文",
+            )
+
+    def fake_from_settings(
+        cls,
+        settings=None,
+        *,
+        failure_context,
+        failure_sink=None,
+    ):
+        captured["failure_context"] = failure_context
+        captured["failure_sink"] = failure_sink
+        return OkLlm()
+
+    monkeypatch.setattr(
+        GenerateLlm,
+        "from_settings",
+        classmethod(fake_from_settings),
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "build_llm_failure_sink",
+        lambda settings=None: "sink-marker",
+        raising=False,
+    )
+
+    run_article_generation(
+        session_factory=session_factory,
+        article_id=pending_article_with_live_context,
+    )
+
+    article = _load_article(session_factory, pending_article_with_live_context)
+    assert article.status == "completed"
+    assert article.error_message is None
+    ctx = captured["failure_context"]
+    assert ctx.source is LLMFailureSource.GEO_GENERATE_ARTICLE_GENERATION
+    assert ctx.operation == "generate_article"
+    assert ctx.biz_type == "article"
+    assert ctx.biz_id == str(pending_article_with_live_context)
+    assert ctx.project_id == article.project_id
+    assert captured["failure_sink"] == "sink-marker"

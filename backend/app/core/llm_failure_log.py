@@ -35,6 +35,9 @@ class LLMFailureSource(StrEnum):
     GEO_GENERATE_COMPETITOR_ALIAS = "geo_generate.competitor_alias"
     GEO_GENERATE_KNOWLEDGE_SUMMARY = "geo_generate.knowledge_summary"
     GEO_GENERATE_MATERIAL_DELETE_REBUILD = "geo_generate.material_delete_rebuild"
+    GEO_GENERATE_ARTICLE_GENERATION = "geo_generate.article_generation"
+    GEO_GENERATE_OPTIMIZATION_REASON = "geo_generate.optimization_reason"
+    GEO_GENERATE_SKELETON_CLASSIFY = "geo_generate.skeleton_classify"
 
 
 @dataclass(frozen=True)

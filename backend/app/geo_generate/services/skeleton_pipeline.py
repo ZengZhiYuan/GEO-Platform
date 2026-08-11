@@ -375,6 +375,36 @@ def enqueue_skeleton_batch(
     return result
 
 
+def _build_default_skeleton_classify_llm(
+    cfg: Any,
+    *,
+    run_id: int,
+    project_id: int,
+    tenant_id: int | None,
+) -> GenerateLlm:
+    """骨架 URL 分类默认 LLM：必须携带 failure_context，避免无参 from_settings TypeError。"""
+    from app.core.llm_failure_log import (
+        LLMCallContext,
+        LLMFailureSource,
+        build_llm_failure_sink,
+    )
+
+    classify_context = LLMCallContext.new(
+        source=LLMFailureSource.GEO_GENERATE_SKELETON_CLASSIFY,
+        operation="classify_skeleton_urls",
+        biz_type="skeleton_analysis_run",
+        biz_id=str(run_id),
+        project_id=project_id,
+        run_id=run_id,
+        tenant_id=tenant_id,
+    )
+    return GenerateLlm.from_settings(
+        cfg,
+        failure_context=classify_context,
+        failure_sink=build_llm_failure_sink(),
+    )
+
+
 def run_skeleton_pipeline(
     *,
     session_factory: Callable[[], Session],
@@ -423,7 +453,12 @@ def run_skeleton_pipeline(
             return
 
         batch_size = _settings_int(cfg, "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE", 20)
-        llm = classify_llm or GenerateLlm.from_settings(cfg)
+        llm = classify_llm or _build_default_skeleton_classify_llm(
+            cfg,
+            run_id=int(run_id),
+            project_id=int(claimed.project_id),
+            tenant_id=getattr(claimed, "tenant_id", None),
+        )
         classify_model_name = _settings_str(cfg, "GEO_GENERATE_LLM_MODEL", "").strip() or None
         source_total = len(sources)
         logger.info(

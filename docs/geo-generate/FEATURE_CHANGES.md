@@ -1,5 +1,26 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-11 生成域 Worker LLM 调用补齐 failure_context
+
+### 变更摘要
+
+修复文章生成 Worker 默认路径因 `GenerateLlm.from_settings` 缺少必填 `failure_context` 而在约数十毫秒内落库 `failed`（兜底文案「文章生成失败」）、Actor 仍打印「完成」的问题。同步检查并修复优化理由默认工厂、骨架 URL 分类默认工厂与评测脚本同类调用；新增 `LLMFailureSource`：`geo_generate.article_generation` / `optimization_reason` / `skeleton_classify`，失败可写入统一 LLM 审计表。API 侧已通过 `get_generate_llm_factory` 注入的路径不变。
+
+### 影响范围
+
+- 代码：`core/llm_failure_log.py`；`services/article_generation.py`、`optimization_reason.py`、`skeleton_pipeline.py`；`scripts/evaluate_optimization_reason.py`
+- 测试：`test_article_generation_pipeline.py`、`test_optimization_reason_generator.py`、`skeleton/test_skeleton_classify_llm_factory.py`
+- 文档：本文件
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_article_generation_pipeline.py \
+  backend/tests/geo_generate/test_optimization_reason_generator.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_classify_llm_factory.py
+```
+
 ## 2026-08-11 骨架与优化分析人工触发
 
 ### 变更摘要
