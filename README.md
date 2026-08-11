@@ -386,6 +386,29 @@ GET /api/geo-monitoring/projects/{project_id}/reports?report_type=weekly&status=
 
 **发布前：** 备份数据库和报告目录；确认 `.env` 中 `APP_ENV=prod`、`DRAMATIQ_BROKER=redis`、Agent LLM 与需启用的平台开关已显式配置（未启用的官方平台保持 `*_ENABLED=false`；Nacos 不可用时设 `NACOS_ENABLED=false` 使用本地 `.env` 兜底）。生产还必须显式配置 `OSS_BASE_URL` 与 `OSS_CLIENT_ID` / `USERNAME` / `PASSWORD` / `RSA_PUBLIC_KEY`（`OSS_TENANT_ID` 默认 `000000`），否则新报告上链与生成域素材/图片 OSS 确认删除均无法工作，应用启动 fail-fast。
 
+### Jenkins 生产发布的 Tag 版本对齐
+
+生产镜像、服务器部署目录中的 `docker-compose.yml`、迁移脚本必须来自同一个发布 Tag。不得用选定 Tag 构建镜像，却在服务器上保留较早的 `test`、`main` 或手工修改后的工作树；否则新镜像要求重启的服务可能不在旧 Compose 中，发布会在 `docker compose stop` 阶段失败。
+
+`Jenkinsfile.prod` 的远端 `REMOTE_DEPLOY` 脚本会在执行 `docker compose config --quiet` 前完成以下动作：校验 `${SELECTED_TAG}` 格式、确认部署目录是 Git 工作树且没有已跟踪文件的未提交修改、从 Gitee 获取该 Tag、以 detached HEAD 检出该 Tag，并比较 `HEAD` 与 `${SELECTED_TAG}^{commit}`。禁止在生产目录使用 `git clean`；`.env`、报告目录和其他运维文件不应被发布流程删除。
+
+生产流水线会自动完成上述对齐。仅在直接登录服务器排障或需要预先验证时，由服务器管理员手工执行同样的操作（将 Tag 替换为 Jenkins 本次选择的值）：
+
+```bash
+cd /home/admin/project/GEO-Platform
+TAG='v1.0.5-prod.2026081101'
+
+# 此命令必须无输出；有输出时先处理已跟踪文件的人工改动，不能直接覆盖。
+git status --porcelain --untracked-files=no
+git fetch --no-tags origin "refs/tags/${TAG}:refs/tags/${TAG}"
+git checkout --detach "refs/tags/${TAG}"
+test "$(git rev-parse HEAD)" = "$(git rev-parse "${TAG}^{commit}")"
+git rev-parse --short HEAD
+docker compose config --quiet
+```
+
+远端 SSH 登录用户必须具备 Gitee `origin` 的只读取 Tag 权限（SSH deploy key 或受控 token）；Jenkins 用于登录服务器的 SSH 凭证并不会自动授予 Gitee 访问权限。Tag 校验或 Gitee 拉取失败时应立即终止发布，不能回退到 `origin/test`。
+
 **发布顺序（固定）：** 构建镜像 → 暂停 worker/scheduler → 执行迁移 → 启动拆分 worker/scheduler，最后切换 API。
 
 ```bash
