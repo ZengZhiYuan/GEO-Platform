@@ -50,7 +50,7 @@ def run_optimization_analysis_batch() -> dict:
             db, period_end=now_store(), dispatch=_dispatch_analyze
         )
         payload = asdict(counts)
-        logger.info("optimization analysis weekly batch counts=%s", payload)
+        logger.info("[优化分析] 周批次调度完成 counts=%s", payload)
         return payload
     finally:
         db.close()
@@ -63,9 +63,9 @@ def analyze_optimization_analysis(analysis_id: int) -> None:
 
     try:
         run_analysis_pipeline(session_factory=_open_session, analysis_id=analysis_id)
-        logger.info("optimization analysis done analysis_id=%s", analysis_id)
+        logger.info("[优化分析] Actor 完成 analysis_id=%s", analysis_id)
     except Exception:
         logger.exception(
-            "optimization analysis failed analysis_id=%s", analysis_id
+            "[优化分析] Actor 失败 analysis_id=%s", analysis_id
         )
         raise

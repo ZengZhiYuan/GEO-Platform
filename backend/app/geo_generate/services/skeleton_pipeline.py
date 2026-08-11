@@ -206,6 +206,93 @@ class SkeletonBatchEnqueueResult:
     failed: int = 0
 
 
+def trigger_manual_skeleton_run(
+    db: Session,
+    *,
+    project_id: int,
+    dispatch: Callable[[int], None] | None = None,
+    settings: Any | None = None,
+    now: datetime | None = None,
+) -> SkeletonAnalysisRun:
+    """人工触发：建 pending run 并投递 analyze；绕过间隔天数幂等。
+
+    同项目存在 pending/running 时拒绝新建（40948）。
+    投递失败时 fail_pending_run 后抛 50343，避免孤儿 pending。
+    """
+    from app.geo_generate.services.generation_dispatch import (
+        ensure_generation_broker_available,
+    )
+    from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
+
+    ensure_project_tenant_access(db, project_id)
+    ensure_generation_broker_available()
+
+    in_progress = skeleton_repo.get_in_progress_run(db, project_id=project_id)
+    if in_progress is not None:
+        logger.warning(
+            "[骨架分析] 人工触发冲突 project_id=%s 进行中 id=%s status=%s",
+            project_id,
+            in_progress.id,
+            in_progress.status,
+        )
+        raise BusinessException(
+            message="骨架分析任务执行中",
+            code=40948,
+            status_code=409,
+            data={"id": int(in_progress.id), "status": str(in_progress.status)},
+        )
+
+    if dispatch is None:
+        from app.worker.actors.skeleton_analysis import analyze_skeleton_run
+
+        dispatch = analyze_skeleton_run.send
+
+    logger.info(
+        "[骨架分析] 人工触发受理 project_id=%s 将创建 pending run",
+        project_id,
+    )
+    run = create_skeleton_run(
+        db, project_id=project_id, now=now, settings=settings
+    )
+    db.commit()
+    run_id = int(run.id)
+
+    try:
+        dispatch(run_id)
+    except Exception:
+        logger.exception(
+            "[骨架分析] 投递失败 project_id=%s run_id=%s",
+            project_id,
+            run_id,
+        )
+        try:
+            skeleton_repo.fail_pending_run(
+                db,
+                run_id=run_id,
+                error_message="dispatch_failed",
+                completed_at=now_store(),
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "[骨架分析] 标记投递失败状态出错 run_id=%s",
+                run_id,
+            )
+        raise BusinessException(
+            message="生成分发器不可用",
+            code=50343,
+            status_code=503,
+        ) from None
+
+    logger.info(
+        "[骨架分析] 投递成功 run_id=%s project_id=%s 队列=skeleton_analysis",
+        run_id,
+        project_id,
+    )
+    return run
+
+
 def enqueue_skeleton_batch(
     db: Session,
     *,
@@ -300,17 +387,17 @@ def run_skeleton_pipeline(
     """抢占 → Stage A/B → 组合分析 → 短事务落库；未捕获异常标记 failed 后原样抛出。"""
     cfg = _resolve_settings(settings)
 
-    logger.info("骨架分析开始 run_id=%s", run_id)
+    logger.info("[骨架分析] 开始执行 run_id=%s", run_id)
     claimed = _claim_run(session_factory, run_id=run_id)
     if claimed is None:
         logger.info(
-            "骨架分析跳过 run_id=%s 原因=无法抢占(非pending或已处理)",
+            "[骨架分析] 认领跳过 run_id=%s 原因=无法抢占(非pending或已处理)",
             run_id,
         )
         return
 
     logger.info(
-        "骨架分析抢占成功 run_id=%s project_id=%s",
+        "[骨架分析] 认领成功 run_id=%s project_id=%s",
         run_id,
         int(claimed.project_id),
     )
@@ -1116,4 +1203,5 @@ __all__ = [
     "create_skeleton_run",
     "enqueue_skeleton_batch",
     "run_skeleton_pipeline",
+    "trigger_manual_skeleton_run",
 ]

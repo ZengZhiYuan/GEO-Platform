@@ -59,9 +59,36 @@ def test_manual_run_creates_pending_and_dispatches(client, db, monkeypatch):
     assert sent == [data["id"]]
 
 
-def test_manual_run_repeat_creates_distinct_batches(client, db, monkeypatch):
-    """重复 POST 绕过周幂等，创建两个不同 id。"""
-    graph = seed_project_graph(db, project_name="manual-run-repeat")
+def test_manual_run_rejects_when_pending_in_progress(client, db, monkeypatch):
+    """同项目已有 pending → HTTP 409 / code 40948，data 带回进行中任务。"""
+    graph = seed_project_graph(db, project_name="manual-run-conflict")
+    graph["project"].tenant_id = 100
+    db.commit()
+    project_id = graph["project_id"]
+
+    monkeypatch.setattr(
+        "app.worker.actors.optimization_analysis.analyze_optimization_analysis.send",
+        lambda analysis_id: None,
+    )
+
+    first = client.post(_runs_url(project_id))
+    assert first.status_code == 200
+    first_body = first.json()
+    assert first_body["code"] == 0
+    pending_id = first_body["data"]["id"]
+
+    second = client.post(_runs_url(project_id))
+    assert second.status_code == 409
+    body = second.json()
+    assert body["code"] == 40948
+    assert body["message"] == "优化分析任务执行中"
+    assert body["data"] == {"id": pending_id, "status": "pending"}
+    assert _count_analyses(db, project_id=project_id) == 1
+
+
+def test_manual_run_allows_after_terminal_status(client, db, monkeypatch):
+    """先前批次已终态时，人工触发仍可新建（绕过周幂等）。"""
+    graph = seed_project_graph(db, project_name="manual-run-after-done")
     graph["project"].tenant_id = 100
     db.commit()
     project_id = graph["project_id"]
@@ -72,10 +99,15 @@ def test_manual_run_repeat_creates_distinct_batches(client, db, monkeypatch):
     )
 
     first = client.post(_runs_url(project_id)).json()
-    second = client.post(_runs_url(project_id)).json()
     assert first["code"] == 0
+    row = db.get(OptimizationAnalysis, first["data"]["id"])
+    assert row is not None
+    row.status = "succeeded"
+    db.commit()
+
+    second = client.post(_runs_url(project_id)).json()
     assert second["code"] == 0
-    assert first["data"]["id"] != second["data"]["id"]
+    assert second["data"]["id"] != first["data"]["id"]
     assert _count_analyses(db, project_id=project_id) == 2
 
 

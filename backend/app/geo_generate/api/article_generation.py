@@ -1,4 +1,4 @@
-"""生成文章工作台创作闭环：发布配置候选与批量生成骨架 API。"""
+"""生成文章工作台创作闭环：发布配置候选与批量异步生成文章 API。"""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ def get_article_config_candidates(
 
 @router.post(
     "/projects/{project_id}/generate-articles",
-    summary="批量生成文章（骨架，未接入返回 50343）",
+    summary="批量生成文章（异步）",
 )
 def create_generated_articles(
     body: ArticleCreateRequest,

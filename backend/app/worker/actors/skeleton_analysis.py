@@ -49,7 +49,7 @@ def run_skeleton_analysis_batch() -> dict:
     try:
         counts = enqueue_skeleton_batch(db, dispatch=_dispatch_analyze)
         payload = asdict(counts)
-        logger.info("骨架分析批次计数=%s", payload)
+        logger.info("[骨架分析] 批次调度完成 counts=%s", payload)
         return payload
     finally:
         db.close()
@@ -60,7 +60,7 @@ def analyze_skeleton_run(run_id: int) -> None:
     """消费单次骨架分析 run；不重试，由 pipeline 负责状态收尾。"""
     try:
         run_skeleton_pipeline(session_factory=_open_session, run_id=int(run_id))
-        logger.info("骨架分析 Actor 完成 run_id=%s", run_id)
+        logger.info("[骨架分析] Actor 完成 run_id=%s", run_id)
     except Exception:
-        logger.error("骨架分析 Actor 失败 run_id=%s", run_id)
+        logger.exception("[骨架分析] Actor 失败 run_id=%s", run_id)
         raise
