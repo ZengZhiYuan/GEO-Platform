@@ -2717,6 +2717,138 @@ def test_conversation_observation_period_data_scope_and_export(
         _shutdown_t16_conv()
 
 
+def test_conversation_observation_default_uses_latest_eligible_run(
+    client, session_factory
+):
+    from tests.geo_monitoring._task16_observation_seeds import (
+        seed_observation_period_project as _seed_t16_period,
+    )
+
+    seeded = _seed_t16_period(session_factory)
+    try:
+        data = _get_conversation_rows(
+            client, seeded["project_id"], page_size=50
+        )
+
+        assert data["run_id"] == seeded["run2_id"]
+        assert data["data_scope"]["mode"] == "latest_run"
+        assert data["data_scope"]["run_ids"] == [seeded["run2_id"]]
+        assert data["total"] == 1
+        assert [row["answer_id"] for row in data["items"]] == [
+            seeded["run2_observation_id"]
+        ]
+        assert seeded["run1_observation_id"] not in {
+            row["answer_id"] for row in data["items"]
+        }
+    finally:
+        _shutdown_t16_conv()
+
+
+def test_conversation_observation_default_skips_ineligible_latest_run(
+    client, session_factory
+):
+    """最新 Run 运行中 / 完整性失败时被跳过，默认返回最近合格 Run。"""
+    seeded = _seed_t16_conv(session_factory)
+    try:
+        data = _get_conversation_rows(
+            client, seeded["project_id"], page_size=50
+        )
+
+        assert data["run_id"] == seeded["run_id"]
+        assert data["data_scope"]["mode"] == "latest_run"
+        assert data["data_scope"]["run_ids"] == [seeded["run_id"]]
+        assert data["total"] == 4
+        assert {row["answer_id"] for row in data["items"]} == set(
+            seeded["all_valid_observation_ids"]
+        )
+        assert seeded["running_observation_id"] not in {
+            row["answer_id"] for row in data["items"]
+        }
+        assert seeded["invalid_observation_id"] not in {
+            row["answer_id"] for row in data["items"]
+        }
+    finally:
+        _shutdown_t16_conv()
+
+
+def test_conversation_observation_default_empty_when_no_eligible_run(
+    client, session_factory
+):
+    """无任何合格 Run：空 latest_run scope，不回退到历史脏数据。"""
+    from tests.geo_monitoring._task16_observation_seeds import (
+        seed_observation_no_eligible_project as _seed_t16_no_eligible,
+    )
+
+    seeded = _seed_t16_no_eligible(session_factory)
+    try:
+        data = _get_conversation_rows(
+            client, seeded["project_id"], page_size=50
+        )
+
+        assert data["run_id"] is None
+        assert data["data_scope"]["mode"] == "latest_run"
+        assert data["data_scope"]["run_ids"] == []
+        assert data["items"] == []
+        assert data["total"] == 0
+        # 唯一 Run 因完整性未通过被排除，而非缺失
+        assert data["data_scope"]["excluded_integrity_failed_run_count"] == 1
+    finally:
+        _shutdown_t16_conv()
+
+
+def test_conversation_observation_single_run_filters_collected_at(
+    client, session_factory
+):
+    from tests.geo_monitoring._task16_observation_seeds import (
+        seed_observation_period_project as _seed_t16_period,
+    )
+
+    seeded = _seed_t16_period(session_factory)
+    try:
+        data = _get_conversation_rows(
+            client,
+            seeded["project_id"],
+            run_id=seeded["run1_id"],
+            start_at="2026-07-01T00:00:00",
+            end_at="2026-07-02T23:59:59",
+            page_size=50,
+        )
+
+        assert data["run_id"] == seeded["run1_id"]
+        assert data["data_scope"]["mode"] == "single_run"
+        assert data["data_scope"]["run_ids"] == [seeded["run1_id"]]
+        assert data["items"] == []
+        assert data["total"] == 0
+    finally:
+        _shutdown_t16_conv()
+
+
+def test_conversation_observation_empty_period_does_not_fall_back(
+    client, session_factory
+):
+    from tests.geo_monitoring._task16_observation_seeds import (
+        seed_observation_period_project as _seed_t16_period,
+    )
+
+    seeded = _seed_t16_period(session_factory)
+    try:
+        data = _get_conversation_rows(
+            client,
+            seeded["project_id"],
+            start_at="2026-08-01T00:00:00",
+            end_at="2026-08-31T23:59:59",
+            page_size=50,
+        )
+
+        assert data["run_id"] is None
+        assert data["data_scope"]["mode"] == "compatible_cohort"
+        assert data["data_scope"]["run_ids"] == []
+        assert data["items"] == []
+        assert data["total"] == 0
+    finally:
+        _shutdown_t16_conv()
+
+
 def test_conversation_observation_contains_brand_envelope(client, session_factory):
     """Detail envelope contains_brand from Observation snapshot; items omit field."""
     seeded = _seed_t16_conv(session_factory, with_running=False, with_invalid=False)
