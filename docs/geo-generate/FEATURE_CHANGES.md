@@ -1,5 +1,24 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-11 geo_generate 中文运维日志补齐
+
+### 变更摘要
+
+按骨架/优化分析标杆，为文章生成、品牌知识、素材/向量化、竞品写路径与骨架 Agent 等补齐全中文运维日志；读接口与 API 层不加；不改变 API/落库语义。存量英文运维句（知识库客户端、向量化、OSS、品牌形象、LLM 审计）一并中文化。
+
+### 影响范围
+
+- 代码：`geo_generate/services/*`、`geo_generate/agents/*`（见主题 SPEC）
+- 测试：caplog 表征测试（`test_article_generation_logging.py`、`test_knowledge_ops_logging.py`、`test_competitor_ops_logging.py`、`test_skeleton_agent_logging.py`）
+- 文档：本文件；`docs/geo-generate/2026-08-11-中文运维日志补齐/`
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 backend/tests/geo_generate
+```
+
 ## 2026-08-11 骨架分析 Actor 时限可配置
 
 ### 变更摘要

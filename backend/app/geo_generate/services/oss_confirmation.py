@@ -41,7 +41,7 @@ def commit_after_oss_confirm(db: Session, *, biz_id: int, oss_id: str) -> None:
     except Exception as exc:
         db.rollback()
         logger.exception(
-            "oss confirmed but database commit failed biz_id=%s oss_id=%s",
+            "[OSS] 已确认但数据库提交失败 biz_id=%s oss_id=%s",
             biz_id,
             oss_id,
         )
@@ -70,7 +70,7 @@ def commit_after_oss_delete(db: Session, *, biz_id: int, oss_id: str) -> None:
     except Exception as exc:
         db.rollback()
         logger.exception(
-            "oss deleted but database commit failed biz_id=%s oss_id=%s",
+            "[OSS] 已删除但数据库提交失败 biz_id=%s oss_id=%s",
             biz_id,
             oss_id,
         )

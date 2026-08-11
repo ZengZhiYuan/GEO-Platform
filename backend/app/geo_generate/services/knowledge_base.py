@@ -181,7 +181,7 @@ class HttpKnowledgeBaseClient:
             )
         except httpx.HTTPError as exc:
             logger.warning(
-                "kb_http_error step=%s error_type=%s",
+                "[知识库客户端] 传输错误 step=%s exc_type=%s",
                 step,
                 type(exc).__name__,
             )
@@ -193,7 +193,7 @@ class HttpKnowledgeBaseClient:
             body = response.json()
         except ValueError as exc:
             logger.warning(
-                "kb_invalid_json step=%s status=%s",
+                "[知识库客户端] 响应非 JSON step=%s status=%s",
                 step,
                 response.status_code,
             )
@@ -208,7 +208,7 @@ class HttpKnowledgeBaseClient:
         if response.status_code >= 400 or code != 0:
             message = body.get("message") or body.get("msg") or ""
             logger.warning(
-                "kb_api_error step=%s status=%s code=%s",
+                "[知识库客户端] 接口错误 step=%s status=%s code=%s",
                 step,
                 response.status_code,
                 code,
@@ -249,7 +249,7 @@ class HttpKnowledgeBaseClient:
             step="slice",
         )
         logger.info(
-            "kb_ingest_ok raw_id=%s resource_type=%s",
+            "[知识库客户端] 上传成功 raw_id=%s resource_type=%s",
             raw_id,
             doc.resource_type,
         )
@@ -264,7 +264,7 @@ class HttpKnowledgeBaseClient:
             step="delete",
         )
         logger.info(
-            "kb_delete_ok raw_id=%s resource_type=%s",
+            "[知识库客户端] 删除成功 raw_id=%s resource_type=%s",
             ref.raw_id,
             ref.resource_type,
         )

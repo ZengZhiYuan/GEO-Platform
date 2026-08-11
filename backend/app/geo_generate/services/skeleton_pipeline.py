@@ -995,6 +995,7 @@ async def _run_combos_async(
                     model=model,
                     fetcher=fetcher,
                     max_steps=max_steps,
+                    run_id=run_id,
                 )
                 async with progress_lock:
                     completed += 1
