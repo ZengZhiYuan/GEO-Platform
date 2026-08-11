@@ -209,7 +209,7 @@
 
 - 立即对**单个项目**发起一次优化分析，**异步**执行。
 - 允许绕过 §5.2 的自然周幂等门槛与 pre-filter（用户主动重跑）；窗口内无 eligible Run 时批次 `failed`（不 pre-filter 跳过）。
-- 不做请求级幂等；重复调用创建新的独立批次。
+- 同项目已存在未删除且 `status ∈ {pending, running}` 的批次时**拒绝新建**：HTTP `409` / `code=40948`，`message=优化分析任务执行中`，`data={"id","status"}`（取最新一条）。终态（含 `failed`/`succeeded`）不阻塞再次触发。详见 [骨架与优化分析人工触发](../2026-08-11-骨架与优化分析人工触发/SPEC.md)。
 
 ### 8.2 请求
 
@@ -219,9 +219,10 @@
 
 1. `ensure_project_tenant_access(db, project_id)`；跨租户/项目/不存在 → `40400`。
 2. 校验生成分发器（broker）可用；不可用 → `50343`，不建批次。
-3. 短事务创建 `pending` 批次（声明 `period_start/period_end`）。
-4. `analyze_optimization_analysis.send(analysis_id)`。
-5. 返回批次 `id` 与 `status`。
+3. 查询进行中批次；若有 → `40948` + `data`，不建批次。
+4. 短事务创建 `pending` 批次（声明 `period_start/period_end`）。
+5. `analyze_optimization_analysis.send(analysis_id)`。
+6. 返回批次 `id` 与 `status`。
 
 ### 8.4 响应
 
@@ -260,6 +261,7 @@
 | --- | --- | --- |
 | `40400` | 200 | 项目不存在 / 跨租户 / 跨项目 |
 | `422` | 200 | 路径参数校验失败 |
+| `40948` | 409 | 同项目已有 `pending`/`running` 优化分析批次，拒绝新建；`data={"id","status"}` |
 | `50343` | 503 | 生成分发器（broker）未配置或不可用，人工触发不建批次 |
 
 异步分析内部失败不经 HTTP 暴露，落批次 `status=failed` 与脱敏 `error_summary`。所有错误信息经现有敏感信息脱敏并截断，不含上游响应、堆栈、Prompt 或凭证。

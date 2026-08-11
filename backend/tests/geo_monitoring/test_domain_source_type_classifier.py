@@ -7,13 +7,16 @@ from datetime import datetime, timezone
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import select
 
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
 from app.geo_monitoring.agents.llm import (
+    AgentLLMConfig,
     AgentLLMFailure,
     AgentLLMRequest,
     AgentLLMResult,
+    create_agent_llm_client,
 )
 from app.geo_monitoring.agents.schemas import (
     BrandSentimentPhrasesLLMOutput,
@@ -69,6 +72,51 @@ def _init_segment_ids(session_factory):
     init_segment_ids(session_factory)
     yield
     shutdown_id_generator()
+
+
+def test_domain_source_type_schema_wraps_only_root_list():
+    parsed = DomainSourceTypeLLMOutput.model_validate(
+        [
+            {"domain": "gsb.qybk.cn", "source_type": "news_media"},
+        ]
+    )
+    assert parsed.items[0].domain == "gsb.qybk.cn"
+
+    object_value = {"items": [{"domain": "a.example", "source_type": "other"}]}
+    assert (
+        DomainSourceTypeLLMOutput.model_validate(object_value).items[0].domain
+        == "a.example"
+    )
+
+    with pytest.raises(ValidationError):
+        DomainSourceTypeLLMOutput.model_validate([{"domain": "a.example"}])
+
+
+def _domain_classifier_config() -> AgentLLMConfig:
+    return AgentLLMConfig(
+        base_url="https://agent-llm.test/v1",
+        api_key="sk-domain-test-secret",
+        model="qwen-plus",
+        provider="openai_compatible",
+        timeout_seconds=5.0,
+    )
+
+
+class RecordingTransport:
+    """记录每次调用并返回固定 content 的假传输层（用于真实 AgentLLMClient）。"""
+
+    def __init__(self, content: str) -> None:
+        self._content = content
+        self.calls: list[dict[str, Any]] = []
+
+    async def create_chat_completion(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(kwargs)
+        return {
+            "id": "chatcmpl-recording-1",
+            "model": "qwen-plus",
+            "choices": [{"message": {"content": self._content}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        }
 
 
 class FakeDomainClassifierLLM:
@@ -286,6 +334,8 @@ def test_run_dedupes_domains_and_uses_single_llm_batch(session_factory):
     assert summary.unique_domain_count == 1
     assert summary.llm_call_count == 1
     assert len(llm.calls) == 1
+    assert llm.calls[0].enable_json_mode is True
+    assert llm.calls[0].extra_body == {"enable_thinking": False}
     with session_factory() as db:
         assert set(_source_types_by_domain(db, seeded["run_id"]).values()) == {
             "news_media"
@@ -293,6 +343,33 @@ def test_run_dedupes_domains_and_uses_single_llm_batch(session_factory):
         cache = db.execute(select(DomainSourceType)).scalar_one()
         assert cache.domain == "example.com"
         assert cache.source_type == "news_media"
+
+
+def test_bare_array_llm_response_classifies_without_repair(session_factory):
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec("example.com", "https://example.com/a", title="标题1"),
+            ],
+        )
+    transport = RecordingTransport(
+        '[{"domain":"example.com","source_type":"news_media"}]'
+    )
+    client = create_agent_llm_client(
+        _domain_classifier_config(), transport=transport
+    )
+
+    with session_factory() as db:
+        summary = classify_run_source_types(db, seeded["run_id"], llm_client=client)
+
+    assert summary.llm_call_count == 1
+    assert len(transport.calls) == 1  # 根数组已在本地兼容，未调用 repair
+    with session_factory() as db:
+        assert (
+            _source_types_by_domain(db, seeded["run_id"])["example.com"]
+            == "news_media"
+        )
 
 
 def test_backfills_source_type_for_is_citation_false_references(session_factory):

@@ -108,6 +108,9 @@ class LLMCallFailureRecord:
     error_message: str | None = None
     rendered_prompt: str | None = None
     raw_response: str | None = None
+    initial_parse_error: str | None = None
+    repair_raw_response: str | None = None
+    repair_parse_error: str | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     started_at: datetime | None = None
@@ -124,6 +127,9 @@ class LLMCallFailureRecord:
         error_message: str | None = None,
         rendered_prompt: str | None = None,
         raw_response: str | None = None,
+        initial_parse_error: str | None = None,
+        repair_raw_response: str | None = None,
+        repair_parse_error: str | None = None,
         attempts: int = 0,
         repair_attempted: bool = False,
         provider: str | None = None,
@@ -156,6 +162,9 @@ class LLMCallFailureRecord:
             error_message=error_message,
             rendered_prompt=rendered_prompt,
             raw_response=raw_response,
+            initial_parse_error=initial_parse_error,
+            repair_raw_response=repair_raw_response,
+            repair_parse_error=repair_parse_error,
             attempts=attempts,
             repair_attempted=repair_attempted,
             prompt_tokens=prompt_tokens,
@@ -234,6 +243,21 @@ class DbLLMFailureSink:
             ),
             "raw_response": _sanitize_then_truncate(
                 record.raw_response, secrets=self._secrets, max_chars=self._max_chars
+            ),
+            "initial_parse_error": _sanitize_then_truncate(
+                record.initial_parse_error,
+                secrets=self._secrets,
+                max_chars=self._max_chars,
+            ),
+            "repair_raw_response": _sanitize_then_truncate(
+                record.repair_raw_response,
+                secrets=self._secrets,
+                max_chars=self._max_chars,
+            ),
+            "repair_parse_error": _sanitize_then_truncate(
+                record.repair_parse_error,
+                secrets=self._secrets,
+                max_chars=self._max_chars,
             ),
             "repair_attempted": record.repair_attempted,
             "attempts": record.attempts,

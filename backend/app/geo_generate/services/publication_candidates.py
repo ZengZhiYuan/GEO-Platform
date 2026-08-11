@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
+from app.geo_generate.models import OptimizationAnalysis, OptimizationIssue
 from app.geo_generate.repositories import optimization_analyses as analysis_repo
 from app.geo_generate.repositories import optimization_issues as issue_repo
 from app.geo_generate.repositories import skeleton as skeleton_repo
@@ -23,12 +25,19 @@ _SOURCE_CATEGORY_CODE = "cited_web"
 _SOURCE_CATEGORY_NAME = "被引网页信源"
 
 
-def build_publication_config_candidates(
+@dataclass(frozen=True, slots=True)
+class PublicationCandidateResolution:
+    analysis: OptimizationAnalysis
+    issues: tuple[OptimizationIssue, ...]
+    result: ArticleConfigCandidatesResult
+
+
+def resolve_publication_config_candidates(
     db: Session,
     *,
     project_id: int,
     payload: ArticleConfigCandidatesRequest,
-) -> ArticleConfigCandidatesResult:
+) -> PublicationCandidateResolution:
     analysis = analysis_repo.get_by_id(
         db, payload.optimization_analysis_id, project_id=project_id
     )
@@ -49,13 +58,19 @@ def build_publication_config_candidates(
     if any(issue.analysis_id != analysis.id for issue in issues):
         raise BusinessException(message="资源不存在", code=40400)
 
-    need_platforms, platform_names = _merge_need_platforms(issues)
+    by_id = {issue.id: issue for issue in issues}
+    ordered_issues = tuple(by_id[issue_id] for issue_id in payload.optimization_issue_ids)
+
+    need_platforms, platform_names = _merge_need_platforms(list(ordered_issues))
     # SPEC §5.3：无待优化平台时防御性返回空候选，不依赖骨架 run
     if not need_platforms:
-        return ArticleConfigCandidatesResult(
+        result = ArticleConfigCandidatesResult(
             optimization_analysis_id=payload.optimization_analysis_id,
             optimization_issue_ids=list(payload.optimization_issue_ids),
             publication_sources=[],
+        )
+        return PublicationCandidateResolution(
+            analysis=analysis, issues=ordered_issues, result=result
         )
 
     run = skeleton_repo.get_latest_usable_run(db, project_id=project_id)
@@ -70,11 +85,25 @@ def build_publication_config_candidates(
         db, project_id=project_id, run_id=run.id
     )
     sources = _project_sources(guides, need_platforms, platform_names)
-    return ArticleConfigCandidatesResult(
+    result = ArticleConfigCandidatesResult(
         optimization_analysis_id=payload.optimization_analysis_id,
         optimization_issue_ids=list(payload.optimization_issue_ids),
         publication_sources=sources,
     )
+    return PublicationCandidateResolution(
+        analysis=analysis, issues=ordered_issues, result=result
+    )
+
+
+def build_publication_config_candidates(
+    db: Session,
+    *,
+    project_id: int,
+    payload: ArticleConfigCandidatesRequest,
+) -> ArticleConfigCandidatesResult:
+    return resolve_publication_config_candidates(
+        db, project_id=project_id, payload=payload
+    ).result
 
 
 def _merge_need_platforms(issues: list[Any]) -> tuple[set[str], dict[str, str]]:

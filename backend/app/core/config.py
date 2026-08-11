@@ -317,6 +317,10 @@ class Settings(BaseSettings):
     AGENT_LLM_RETRY_BASE_SECONDS: float = Field(default=0.5, gt=0)
     AGENT_LLM_RETRY_MAX_DELAY_SECONDS: float = Field(default=2.0, gt=0)
     AGENT_LLM_RETRY_JITTER_SECONDS: float = Field(default=0.25, ge=0)
+    # 域名分类器 JSON Mode 开关（默认关闭）：仅当该开关与请求级 enable_json_mode
+    # 同时开启时，才对 source_domain_classifier 发送
+    # response_format={"type": "json_object"}；其它 Agent 调用不受影响。
+    AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED: bool = False
 
     # 全域 LLM 失败审计日志（geo_llm_call_log）
     LLM_FAILURE_LOG_ENABLED: bool = True
@@ -407,17 +411,17 @@ class Settings(BaseSettings):
     GEO_GENERATE_VECTORIZE_STALE_SECONDS: int = Field(default=300, gt=0)
 
     # 生成域信源文章骨架分析（LangGraph ReAct；凭证复用 GEO_GENERATE_LLM_*）
-    GEO_GENERATE_SKELETON_TOP_SOURCES: int = Field(default=1, gt=0)
+    GEO_GENERATE_SKELETON_TOP_SOURCES: int = Field(default=20, gt=0)
     GEO_GENERATE_SKELETON_WINDOW_DAYS: int = Field(default=30, gt=0)
     GEO_GENERATE_SKELETON_AGENT_CONCURRENCY: int = Field(default=5, gt=0)
     GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE: int = Field(default=200, gt=0)
     GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS: int = Field(default=20, gt=0)
     GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
-    GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY: int = Field(default=2, gt=0)
+    GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY: int = Field(default=3, gt=0)
     GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH: str = ""
     GEO_GENERATE_SKELETON_FETCH_MAX_BYTES: int = Field(default=2_000_000, gt=0)
     GEO_GENERATE_SKELETON_FETCH_MAX_CHARS: int = Field(default=8_000, gt=0)
-    GEO_GENERATE_SKELETON_AGENT_MAX_STEPS: int = Field(default=60, gt=0)
+    GEO_GENERATE_SKELETON_AGENT_MAX_STEPS: int = Field(default=100, gt=0)
     GEO_GENERATE_SKELETON_LLM_MODEL: str = ""
     # 骨架分析定时批次的项目级触发间隔（天）
     GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS: int = Field(default=30, gt=0)
@@ -915,6 +919,9 @@ class Settings(BaseSettings):
                 "retry_base_seconds": self.AGENT_LLM_RETRY_BASE_SECONDS,
                 "retry_max_delay_seconds": self.AGENT_LLM_RETRY_MAX_DELAY_SECONDS,
                 "retry_jitter_seconds": self.AGENT_LLM_RETRY_JITTER_SECONDS,
+                "domain_classifier_json_mode_enabled": (
+                    self.AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED
+                ),
                 "has_api_key": bool(self.AGENT_LLM_API_KEY.strip()),
             },
             "scheduler": {

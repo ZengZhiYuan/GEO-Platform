@@ -95,11 +95,12 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "dramatiq app.worker.actors.analytics_cache" in compose
     assert "dramatiq app.worker.actors.optimization_analysis" in compose
     assert "app.worker.actors.skeleton_analysis" in compose
+    assert "app.worker.actors.article_generation" in compose
     assert "-Q collection" in compose
     assert "-Q analysis" in compose
     assert "-Q report" in compose
     assert "-Q analytics_cache" in compose
-    assert "-Q optimization_analysis skeleton_analysis" in compose
+    assert "-Q optimization_analysis skeleton_analysis article_generation" in compose
     assert "${COLLECTION_WORKER_PROCESSES:-4}" in compose
     assert "${COLLECTION_WORKER_THREADS:-2}" in compose
     assert "${ANALYSIS_WORKER_PROCESSES:-1}" in compose
@@ -438,7 +439,8 @@ def test_compose_has_geo_generate_worker():
     assert "worker-geo-generate:" in compose
     assert "app.worker.actors.optimization_analysis" in compose
     assert "app.worker.actors.skeleton_analysis" in compose
-    assert "-Q optimization_analysis skeleton_analysis" in compose
+    assert "app.worker.actors.article_generation" in compose
+    assert "-Q optimization_analysis skeleton_analysis article_generation" in compose
 
 
 def test_runtime_does_not_download_playwright_browser():

@@ -17,6 +17,7 @@ from app.geo_generate.models import (
 from app.geo_generate.schemas.articles import ArticleConfigCandidatesRequest
 from app.geo_generate.services.publication_candidates import (
     build_publication_config_candidates,
+    resolve_publication_config_candidates,
 )
 
 
@@ -275,3 +276,79 @@ def test_build_candidates_empty_intersection_returns_empty_sources(db, target_br
     assert result.publication_sources == []
     assert result.optimization_analysis_id == analysis.id
     assert result.optimization_issue_ids == [issue.id]
+
+
+def test_resolve_candidates_returns_issues_in_request_order(db, target_brand):
+    analysis, issue_a = _seed_analysis_with_issue(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        platforms=[
+            {
+                "platform_code": "deepseek",
+                "platform_name": "DeepSeek",
+                "needs_optimization": True,
+            }
+        ],
+        prompt_id=1,
+    )
+    issue_b = OptimizationIssue(
+        analysis_id=analysis.id,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        prompt_id=2,
+        prompt_text="q2",
+        prompt_type="ask",
+        prompt_type_label="询问",
+        contains_brand=True,
+        platform_results=[
+            {
+                "platform_code": "deepseek",
+                "platform_name": "DeepSeek",
+                "needs_optimization": True,
+            }
+        ],
+        reason_prompt={},
+        optimization_reason="r2",
+        priority="high",
+        analyzed_at=now_store(),
+    )
+    db.add(issue_b)
+    db.flush()
+    _seed_skeleton_run_with_guides(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        guides=[
+            {
+                "normalized_domain": "keep.example",
+                "site_name": "Keep",
+                "article_type_code": "form_howto",
+                "article_type_name": "攻略类",
+                "status": "succeeded",
+                "citation_count": 5,
+                "ai_platform_counts": {"deepseek": 2},
+            }
+        ],
+    )
+
+    resolution = resolve_publication_config_candidates(
+        db,
+        project_id=target_brand.project_id,
+        payload=ArticleConfigCandidatesRequest(
+            optimization_analysis_id=analysis.id,
+            optimization_issue_ids=[issue_b.id, issue_a.id],
+        ),
+    )
+    assert [issue.id for issue in resolution.issues] == [issue_b.id, issue_a.id]
+    assert resolution.result.optimization_issue_ids == [issue_b.id, issue_a.id]
+    assert resolution.analysis.id == analysis.id
+    via_build = build_publication_config_candidates(
+        db,
+        project_id=target_brand.project_id,
+        payload=ArticleConfigCandidatesRequest(
+            optimization_analysis_id=analysis.id,
+            optimization_issue_ids=[issue_b.id, issue_a.id],
+        ),
+    )
+    assert via_build == resolution.result

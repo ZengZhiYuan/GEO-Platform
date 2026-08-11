@@ -50,6 +50,47 @@ def test_unified_llm_call_log_round_trip(session_factory):
     assert loaded.attempts == 2
 
 
+def test_repair_diagnostics_round_trip_keeps_empty_string_and_none(session_factory):
+    context = LLMCallContext.new(
+        source=LLMFailureSource.GEO_MONITORING_ANALYSIS,
+        operation="source_domain_classifier",
+    )
+    record = LLMCallFailureRecord.from_context(
+        context,
+        failure_stage="parse",
+        error_category="validation",
+        initial_parse_error="validation error: items",
+        repair_raw_response="",
+        repair_parse_error="json decode error",
+    )
+    DbLLMFailureSink(session_factory)(record)
+    with session_factory() as db:
+        loaded = db.scalar(
+            select(LLMCallLog).where(LLMCallLog.call_id == context.call_id)
+        )
+    assert loaded.initial_parse_error == "validation error: items"
+    assert loaded.repair_raw_response == ""
+    assert loaded.repair_parse_error == "json decode error"
+
+    # 未调用 repair 时三个字段保持 NULL，与空字符串可区分
+    plain = LLMCallFailureRecord.from_context(
+        LLMCallContext.new(
+            source=LLMFailureSource.GEO_MONITORING_ANALYSIS,
+            operation="assess_risk",
+        ),
+        failure_stage="invoke",
+        error_category="timeout",
+    )
+    DbLLMFailureSink(session_factory)(plain)
+    with session_factory() as db:
+        loaded_plain = db.scalar(
+            select(LLMCallLog).where(LLMCallLog.call_id == plain.call_id)
+        )
+    assert loaded_plain.initial_parse_error is None
+    assert loaded_plain.repair_raw_response is None
+    assert loaded_plain.repair_parse_error is None
+
+
 def test_sink_keeps_one_row_per_call_id_and_allows_no_run(session_factory):
     context = LLMCallContext.new(
         source=LLMFailureSource.GEO_GENERATE_COMPETITOR_ALIAS,
@@ -94,6 +135,9 @@ def test_sink_redacts_before_truncation(session_factory):
         failure_stage="invoke",
         error_category="network",
         error_message=message,
+        initial_parse_error=f"parse error with {secret}",
+        repair_raw_response=f"raw with {secret}",
+        repair_parse_error=f"repair error with {secret}",
     )
     sink = DbLLMFailureSink(session_factory, max_chars=200, secrets=[secret])
     sink(record)
@@ -104,6 +148,9 @@ def test_sink_redacts_before_truncation(session_factory):
     assert "[REDACTED]" in stored.error_message
     assert secret not in stored.error_message
     assert len(stored.error_message) <= 200
+    assert secret not in stored.initial_parse_error
+    assert secret not in stored.repair_raw_response
+    assert secret not in stored.repair_parse_error
 
 
 def test_sink_default_secrets_include_generate_llm_api_key(
@@ -333,6 +380,10 @@ def _seed_unified_log(
     error_category="timeout",
     started_at=None,
     finished_at=None,
+    raw_response="raw-response-1",
+    initial_parse_error=None,
+    repair_raw_response=None,
+    repair_parse_error=None,
 ) -> str:
     """经共享 sink 写入一条泛化失败日志，返回 call_id。"""
     context = LLMCallContext.new(
@@ -352,10 +403,13 @@ def _seed_unified_log(
         error_code="sdk_timeout",
         error_message="request timed out",
         rendered_prompt="prompt-1",
-        raw_response="raw-response-1",
+        raw_response=raw_response,
         attempts=2,
         started_at=started_at,
         finished_at=finished_at,
+        initial_parse_error=initial_parse_error,
+        repair_raw_response=repair_raw_response,
+        repair_parse_error=repair_parse_error,
     )
     DbLLMFailureSink(session_factory)(record)
     return context.call_id
@@ -363,7 +417,12 @@ def _seed_unified_log(
 
 def test_global_llm_call_logs_list_is_summary_only_and_filters(client, session_factory):
     _seed_unified_log(
-        session_factory, source="geo_generate.competitor_alias", biz_id="41"
+        session_factory,
+        source="geo_generate.competitor_alias",
+        biz_id="41",
+        initial_parse_error="validation error: items",
+        repair_raw_response="",
+        repair_parse_error="json decode error",
     )
     response = client.get(
         "/api/geo-monitoring/llm-call-logs",
@@ -376,10 +435,21 @@ def test_global_llm_call_logs_list_is_summary_only_and_filters(client, session_f
     assert item["source"] == "geo_generate.competitor_alias"
     assert item["has_rendered_prompt"] is True
     assert "rendered_prompt" not in item
+    # repair 诊断：列表只输出存在标记，不返回正文
+    assert item["has_initial_parse_error"] is True
+    assert item["has_repair_raw_response"] is True
+    assert item["has_repair_parse_error"] is True
+    assert "initial_parse_error" not in item
+    assert "repair_raw_response" not in item
+    assert "repair_parse_error" not in item
 
     detail = client.get(f"/api/geo-monitoring/llm-call-logs/{item['call_id']}")
     assert detail.status_code == 200
     assert detail.json()["data"]["rendered_prompt"] == "prompt-1"
+    assert detail.json()["data"]["initial_parse_error"] == "validation error: items"
+    assert detail.json()["data"]["repair_raw_response"] == ""
+    assert detail.json()["data"]["repair_parse_error"] == "json decode error"
+    assert "has_initial_parse_error" not in detail.json()["data"]
 
     # 标准与 /v1 兼容前缀均可访问
     legacy = client.get(
@@ -388,6 +458,40 @@ def test_global_llm_call_logs_list_is_summary_only_and_filters(client, session_f
     )
     assert legacy.json()["code"] == 0
     assert legacy.json()["data"]["items"][0]["call_id"] == item["call_id"]
+
+
+def test_empty_raw_response_kept_not_none_in_list_and_detail(client, session_factory):
+    # 主调用成功但返回空文本：raw_response 必须持久化为 "" 而非 NULL，
+    # 列表存在标记为 True，详情返回空字符串正文（与「传输失败无响应」区分）
+    call_id = _seed_unified_log(
+        session_factory,
+        source="geo_monitoring.analysis",
+        operation="source_domain_classifier",
+        raw_response="",
+        initial_parse_error="json decode error: Expecting value",
+        repair_raw_response="",
+        repair_parse_error="json decode error: Expecting value",
+    )
+
+    response = client.get(
+        "/api/geo-monitoring/llm-call-logs",
+        params={"operation": "source_domain_classifier"},
+    )
+    assert response.status_code == 200
+    item = response.json()["data"]["items"][0]
+    assert item["call_id"] == call_id
+    assert item["has_raw_response"] is True
+    assert item["has_initial_parse_error"] is True
+    assert item["has_repair_raw_response"] is True
+    assert "raw_response" not in item
+
+    detail = client.get(f"/api/geo-monitoring/llm-call-logs/{call_id}")
+    assert detail.status_code == 200
+    data = detail.json()["data"]
+    assert data["raw_response"] == ""
+    assert data["initial_parse_error"] == "json decode error: Expecting value"
+    assert data["repair_raw_response"] == ""
+    assert "has_raw_response" not in data
 
 
 def test_global_llm_call_logs_combined_filters_order_and_pagination(
@@ -549,7 +653,14 @@ def auth_enabled_client(session_factory, monkeypatch):
 def test_llm_call_log_detail_and_list_are_tenant_scoped(
     auth_enabled_client, session_factory
 ):
-    call_id = _seed_unified_log(session_factory, tenant_id=100, biz_id="41")
+    call_id = _seed_unified_log(
+        session_factory,
+        tenant_id=100,
+        biz_id="41",
+        initial_parse_error="validation error: items",
+        repair_raw_response="",
+        repair_parse_error="json decode error",
+    )
 
     cross = auth_enabled_client.get(
         f"/api/geo-monitoring/llm-call-logs/{call_id}",
@@ -563,6 +674,7 @@ def test_llm_call_log_detail_and_list_are_tenant_scoped(
     )
     assert own.json()["code"] == 0
     assert own.json()["data"]["rendered_prompt"] == "prompt-1"
+    assert own.json()["data"]["repair_raw_response"] == ""
 
     other_list = auth_enabled_client.get(
         "/api/geo-monitoring/llm-call-logs",

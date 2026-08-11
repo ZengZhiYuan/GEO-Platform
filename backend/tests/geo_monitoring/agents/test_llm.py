@@ -487,13 +487,19 @@ def test_missing_fields_repair_still_fails():
             _completion(json.dumps({"intent": "recommend"}, ensure_ascii=False)),
         ]
     )
-    client = _client(transport)
+    client, sink = _failure_sink_client(transport)
 
     result = asyncio.run(client.generate_structured(_request()))
 
     assert isinstance(result, AgentLLMFailure)
     assert result.repair_attempted is True
     assert result.error_code == "validation_failed"
+    # Schema 校验失败：首次与 repair 的校验错误必须分别记录在诊断字段
+    assert len(sink) == 1
+    record = sink[0]
+    assert "validation" in record.initial_parse_error.lower()
+    assert record.repair_raw_response is not None
+    assert "validation" in record.repair_parse_error.lower()
 
 
 def test_logs_redact_api_key_and_truncates_input(caplog: pytest.LogCaptureFixture):
@@ -723,8 +729,87 @@ def test_extra_body_absent_when_not_provided():
     assert "extra_body" not in transport.calls[0]
 
 
-def test_extra_body_not_passed_on_repair_call():
-    # 首次返回非法 JSON 触发 repair；repair 调用不应携带主请求的 extra_body
+def test_agent_llm_config_defaults_domain_classifier_json_mode_off():
+    assert _config().domain_classifier_json_mode_enabled is False
+
+
+def test_build_agent_llm_config_reads_json_mode_switch(tmp_path):
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        AGENT_LLM_BASE_URL=BASE_URL,
+        AGENT_LLM_API_KEY=API_KEY,
+        AGENT_LLM_MODEL=MODEL,
+        AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED=True,
+    )
+
+    config = build_agent_llm_config(settings)
+
+    assert config.domain_classifier_json_mode_enabled is True
+
+
+@pytest.mark.parametrize(
+    ("global_enabled", "request_enabled", "expected"),
+    [
+        (False, False, {"enable_thinking": False}),
+        (True, False, {"enable_thinking": False}),
+        (False, True, {"enable_thinking": False}),
+        (
+            True,
+            True,
+            {
+                "enable_thinking": False,
+                "response_format": {"type": "json_object"},
+            },
+        ),
+    ],
+)
+def test_json_mode_requires_global_and_request_switches(
+    global_enabled, request_enabled, expected
+):
+    transport = FakeTransport([_completion(json.dumps(_recommendation_payload()))])
+    client = _client(
+        transport, domain_classifier_json_mode_enabled=global_enabled
+    )
+    original = {"enable_thinking": False}
+    asyncio.run(
+        client.generate_structured(
+            _request(extra_body=original, enable_json_mode=request_enabled)
+        )
+    )
+    assert transport.calls[0]["extra_body"] == expected
+    assert original == {"enable_thinking": False}
+
+
+def test_extra_body_inherited_on_repair_call_with_json_mode():
+    # 双开关开启时：repair 调用必须携带与主调用相同的有效 extra_body
+    transport = FakeTransport(
+        [
+            _completion("not-json"),
+            _completion(json.dumps(_recommendation_payload(), ensure_ascii=False)),
+        ]
+    )
+    client = _client(transport, domain_classifier_json_mode_enabled=True)
+
+    result = asyncio.run(
+        client.generate_structured(
+            _request(
+                extra_body={"enable_thinking": False},
+                enable_json_mode=True,
+            )
+        )
+    )
+
+    assert isinstance(result, AgentLLMResult)
+    assert len(transport.calls) == 2
+    assert transport.calls[0]["extra_body"] == {
+        "enable_thinking": False,
+        "response_format": {"type": "json_object"},
+    }
+    assert transport.calls[1]["extra_body"] == transport.calls[0]["extra_body"]
+
+
+def test_extra_body_absent_on_repair_when_plain_request():
+    # 普通请求没有 extra_body：主调用与 repair 调用都不携带该参数
     transport = FakeTransport(
         [
             _completion("not-json"),
@@ -733,15 +818,11 @@ def test_extra_body_not_passed_on_repair_call():
     )
     client = _client(transport)
 
-    result = asyncio.run(
-        client.generate_structured(
-            _request(extra_body={"enable_thinking": True})
-        )
-    )
+    result = asyncio.run(client.generate_structured(_request()))
 
     assert isinstance(result, AgentLLMResult)
     assert len(transport.calls) == 2
-    assert transport.calls[0]["extra_body"] == {"enable_thinking": True}
+    assert "extra_body" not in transport.calls[0]
     assert "extra_body" not in transport.calls[1]
 
 
@@ -833,6 +914,11 @@ def test_parse_failure_emits_record_with_raw_response_and_repair():
     assert record.repair_attempted is True
     assert record.rendered_prompt is not None
     assert "值得推荐" in record.rendered_prompt
+    # 首次解析错误必须记录；repair 未得到响应时对应字段保持 NULL
+    assert record.initial_parse_error is not None
+    assert "json" in record.initial_parse_error.lower()
+    assert record.repair_raw_response is None
+    assert record.repair_parse_error is None
 
 
 def test_provider_error_emits_record_with_category_provider():
@@ -908,6 +994,10 @@ def test_repair_transport_failure_emits_real_category():
     assert record.repair_attempted is True
     # attempts 反映失败链路总传输尝试次数：主调用 1 次 + repair 内 timeout 重试 2 次
     assert record.attempts == 3
+    # repair 未得到任何响应：repair 诊断字段保持 NULL，只有首次解析错误被记录
+    assert record.initial_parse_error is not None
+    assert record.repair_raw_response is None
+    assert record.repair_parse_error is None
 
 
 def test_repair_output_still_invalid_counts_attempts():
@@ -925,6 +1015,30 @@ def test_repair_output_still_invalid_counts_attempts():
     record = sink[0]
     assert record.repair_attempted is True
     assert record.attempts == 2
+    # 初始解析错误与 repair 原文/解析错误逐条可区分
+    assert record.raw_response == "not-json"
+    assert "json" in record.initial_parse_error.lower()
+    assert record.repair_raw_response == "still-not-json"
+    assert "json" in record.repair_parse_error.lower()
+    assert record.error_message == record.repair_parse_error
+
+
+def test_empty_main_response_keeps_raw_response_empty():
+    # 主调用成功取得响应但内容为空字符串（HTTP 200 空内容），repair 也失败：
+    # raw_response 必须保留 ""（主调用有响应），与传输层失败无响应（NULL）区分
+    transport = FakeTransport([_completion(""), _completion("")])
+    client, sink = _failure_sink_client(transport)
+
+    import asyncio
+
+    result = asyncio.run(client.generate_structured(_request()))
+    assert isinstance(result, AgentLLMFailure)
+    assert len(sink) == 1
+    record = sink[0]
+    assert record.raw_response == ""
+    assert record.initial_parse_error is not None
+    assert record.repair_raw_response == ""
+    assert record.repair_parse_error is not None
 
 
 def test_failure_log_redacts_api_key_across_truncation_boundary():
