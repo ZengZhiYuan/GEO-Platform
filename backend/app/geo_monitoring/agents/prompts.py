@@ -207,7 +207,7 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
     ),
     "classify_domain_source_types": PromptTemplate(
         key="classify_domain_source_types",
-        version="1.1.0",
+        version="1.2.0",
         system=(
             "你是网站域名类型分类器。只根据输入 domain、站点名和标题样本进行互斥分类，"
             "不访问外部网站，不输出解释。只输出符合 JSON Schema 的 JSON。"
@@ -231,7 +231,11 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "输入 news.brand.com 不得写成 brand.com）；\n"
             "2. 不得省略任何输入 domain，也不得新增输入中不存在的 domain；\n"
             "3. 每个 domain 在输出中最多出现一次；\n"
-            "4. 只输出符合 JSON Schema 的 JSON，不要输出解释、Markdown 或其它内容。"
+            "4. 只输出符合 JSON Schema 的 JSON，不要输出解释、Markdown 或其它内容；\n"
+            "5. 只输出一个 JSON 对象；根节点必须且只能包含 items，禁止直接输出数组：\n"
+            '{{"items":[{{"domain":"输入中的完整 hostname","source_type":"8 种 code 之一"}}]}}\n\n'
+            "items 中必须逐字覆盖每一个输入 domain，且每个 domain 恰好一次。\n"
+            "不得输出 Markdown、代码块、解释或 items 之外的根节点字段。"
         ),
     ),
     "extract_brand_sentiment_phrases": PromptTemplate(

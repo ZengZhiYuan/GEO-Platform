@@ -97,6 +97,8 @@ class AgentLLMConfig:
     max_input_chars: int = DEFAULT_MAX_INPUT_CHARS
     max_failure_log_chars: int = 20000
     temperature: float = 0.0
+    # 全局域名分类器 JSON Mode 开关；必须与请求级 enable_json_mode 同时开启才生效
+    domain_classifier_json_mode_enabled: bool = False
 
 @dataclass(frozen=True)
 class AgentLLMRequest:
@@ -110,6 +112,8 @@ class AgentLLMRequest:
     run_id: int | None = None
     platform_code: str | None = None
     extra_body: dict[str, Any] | None = None
+    # 请求级 JSON Mode 意图（默认关闭）；仅与全局开关同时开启时生效
+    enable_json_mode: bool = False
 
 
 @dataclass(frozen=True)
@@ -150,11 +154,15 @@ class _RepairFailure:
     """repair 调用失败的内部结果；category 为 None 表示修复输出仍非法（非传输层失败）。
 
     attempts 为 repair 调用内部的传输尝试次数（含重试）；为 None 表示未发生传输调用。
+    raw_text / parse_error 为 repair 阶段证据：传输层失败（未得到响应）时两者为
+    None；得到响应但解析仍失败时携带该响应原文与该次解析错误。
     """
 
     message: str
     category: AgentLLMErrorCategory | None
     attempts: int | None = None
+    raw_text: str | None = None
+    parse_error: str | None = None
 
 
 class UnconfiguredAgentLLMClient:
@@ -272,6 +280,7 @@ class DashScopeGenerationTransport:
         temperature = kwargs.get("temperature", 0.0)
         extra_body = kwargs.get("extra_body") or {}
         enable_thinking = extra_body.get("enable_thinking")
+        response_format = extra_body.get("response_format")
 
         def _call() -> Any:
             import dashscope
@@ -286,6 +295,8 @@ class DashScopeGenerationTransport:
             }
             if enable_thinking is not None:
                 call_kwargs["enable_thinking"] = enable_thinking
+            if response_format is not None:
+                call_kwargs["response_format"] = response_format
             return Generation.call(**call_kwargs)
 
         try:
@@ -369,6 +380,8 @@ class AgentLLMClient:
             user_prompt=user_prompt,
         )
         started_at = now_store()
+        # 主调用与 repair 共用同一份不可变有效 extra_body（不修改调用方字典）
+        effective_extra_body = self._effective_extra_body(request)
         try:
             completion, main_attempts = await self._call_with_retries(
                 messages=[
@@ -376,7 +389,7 @@ class AgentLLMClient:
                     {"role": "user", "content": user_prompt},
                 ],
                 request_id=request.request_id,
-                extra_body=request.extra_body,
+                extra_body=effective_extra_body,
             )
         except AgentLLMError as exc:
             self._emit_failure(
@@ -401,6 +414,7 @@ class AgentLLMClient:
             output_schema=request.output_schema,
             request_id=request.request_id,
             main_attempts=main_attempts,
+            effective_extra_body=effective_extra_body,
         )
         if failure is not None:
             self._emit_failure(
@@ -422,6 +436,9 @@ class AgentLLMClient:
                 prompt_tokens=_usage_int(usage, "prompt_tokens"),
                 completion_tokens=_usage_int(usage, "completion_tokens"),
                 failure_stage="parse",
+                initial_parse_error=failure.get("initial_parse_error"),
+                repair_raw_response=failure.get("repair_raw_response"),
+                repair_parse_error=failure.get("repair_parse_error"),
             )
             return AgentLLMFailure(
                 error_code=failure["error_code"],
@@ -461,11 +478,24 @@ class AgentLLMClient:
         prompt_tokens: int | None = None,
         completion_tokens: int | None = None,
         failure_stage: str = "invoke",
+        initial_parse_error: str | None = None,
+        repair_raw_response: str | None = None,
+        repair_parse_error: str | None = None,
     ) -> None:
         if self._failure_sink is None:
             return
         try:
             context = request.failure_context
+
+            def _sanitize_failure_body(value: str | None) -> str | None:
+                # 脱敏先于截断；None 保持 NULL，空字符串原样保留（与 NULL 语义可区分）
+                if value is None:
+                    return None
+                return _truncate_text(
+                    sanitize_message(value, self._secrets),
+                    self._config.max_failure_log_chars,
+                )[0]
+
             # 脱敏必须先于截断：截断边界落在密钥内部时，先截断会残留明文片段
             rendered = _truncate_text(
                 sanitize_message(
@@ -495,14 +525,19 @@ class AgentLLMClient:
                     error_code=error_code,
                     error_message=sanitize_message(error_message, self._secrets),
                     rendered_prompt=rendered,
+                    # raw_response 始终表示主调用的首次响应：主调用成功取得
+                    # 响应但内容为空字符串时也保存 ""，仅传输层失败（无响应）为 NULL
                     raw_response=(
                         _truncate_text(
                             sanitize_message(raw_text, self._secrets),
                             self._config.max_failure_log_chars,
                         )[0]
-                        if raw_text
+                        if raw_text is not None
                         else None
                     ),
+                    initial_parse_error=_sanitize_failure_body(initial_parse_error),
+                    repair_raw_response=_sanitize_failure_body(repair_raw_response),
+                    repair_parse_error=_sanitize_failure_body(repair_parse_error),
                     repair_attempted=repair_attempted,
                     attempts=attempts,
                     prompt_tokens=prompt_tokens,
@@ -571,6 +606,17 @@ class AgentLLMClient:
             input_metadata["input_truncated"],
             sanitize_message(preview, self._secrets),
         )
+
+    # 计算不可变的有效 extra_body：双开关同时开启才加入 JSON Mode，
+    # 返回新字典且永不修改请求对象
+    def _effective_extra_body(self, request: AgentLLMRequest) -> dict[str, Any] | None:
+        effective = dict(request.extra_body or {})
+        if (
+            self._config.domain_classifier_json_mode_enabled
+            and request.enable_json_mode
+        ):
+            effective["response_format"] = {"type": "json_object"}
+        return effective or None
 
     # 计算下一次重试前的等待秒数（指数退避 + 均匀抖动；限流优先 Retry-After）
     def _retry_delay_seconds(
@@ -703,6 +749,7 @@ class AgentLLMClient:
         output_schema: type[BaseModel],
         request_id: str,
         main_attempts: int,
+        effective_extra_body: dict[str, Any] | None = None,
     ) -> tuple[BaseModel | None, dict[str, Any] | None]:
         parsed, error = _parse_structured_output(raw_text, output_schema)
         if parsed is not None:
@@ -714,6 +761,7 @@ class AgentLLMClient:
             error or "invalid output",
             output_schema,
             request_id,
+            extra_body=effective_extra_body,
         )
         if isinstance(repaired, BaseModel):
             return repaired, None
@@ -732,6 +780,11 @@ class AgentLLMClient:
             ),
             # 总传输尝试次数：主调用实际次数 + repair 内部实际次数（未发生传输调用时计 1 次）
             "attempts": main_attempts + (repaired.attempts or 1),
+            # repair 诊断证据：首次解析错误、repair 原文与 repair 解析错误
+            # （repair 传输失败未得到响应时为 None；空字符串与 None 语义可区分）
+            "initial_parse_error": error,
+            "repair_raw_response": repaired.raw_text,
+            "repair_parse_error": repaired.parse_error,
         }
 
     # 调用修复 Prompt 让 LLM 修正不符合 Schema 的输出
@@ -741,6 +794,7 @@ class AgentLLMClient:
         validation_errors: str,
         output_schema: type[BaseModel],
         request_id: str,
+        extra_body: dict[str, Any] | None = None,
     ) -> BaseModel | _RepairFailure:
         repair_user = REPAIR_USER_TEMPLATE.format(
             raw_text=_truncate_text(raw_text, self._config.max_input_chars)[0],
@@ -754,8 +808,10 @@ class AgentLLMClient:
                     {"role": "user", "content": repair_user},
                 ],
                 request_id=f"{request_id}-repair",
+                extra_body=extra_body,
             )
         except AgentLLMError as exc:
+            # 传输层失败（未得到任何响应）：repair 证据字段保持 None
             return _RepairFailure(str(exc), exc.category, exc.attempts)
 
         repaired_text = _extract_content(completion)
@@ -767,7 +823,10 @@ class AgentLLMClient:
                 REPAIR_PROMPT_VERSION,
             )
             return parsed
-        return _RepairFailure(error or "repair failed", None, repair_attempts)
+        # 得到响应但解析仍失败：携带 repair 原文与该次解析错误
+        return _RepairFailure(
+            error or "repair failed", None, repair_attempts, repaired_text, error
+        )
 
 
 def create_agent_llm_client(
