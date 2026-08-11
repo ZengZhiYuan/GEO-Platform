@@ -182,7 +182,10 @@ def test_enqueue_isolates_dispatch_failure(db):
     fail_rows = _pending_for_project(db, fail_project_id)
     assert len(fail_rows) == 1
     assert fail_rows[0].status == "failed"
-    assert fail_rows[0].error_summary
+    assert fail_rows[0].error_summary is not None
+    assert fail_rows[0].error_summary["message"] == "投递优化分析任务失败"
+    assert fail_rows[0].error_summary["stage"] == "dispatch"
+    assert fail_rows[0].error_summary["exc_type"] == "RuntimeError"
 
 
 def test_enqueue_marks_failed_and_allows_retry_after_dispatch_failure(db):
@@ -199,7 +202,9 @@ def test_enqueue_marks_failed_and_allows_retry_after_dispatch_failure(db):
     first_rows = _pending_for_project(db, project_id)
     assert len(first_rows) == 1
     assert first_rows[0].status == "failed"
-    assert first_rows[0].error_summary
+    assert first_rows[0].error_summary is not None
+    assert first_rows[0].error_summary["message"] == "投递优化分析任务失败"
+    assert first_rows[0].error_summary["stage"] == "dispatch"
 
     # 仅剩 failed → 周幂等不屏蔽，可重新建 pending 并投递成功
     dispatched: list[int] = []

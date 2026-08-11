@@ -20,7 +20,7 @@
   - 项目存在 `status != 'failed'` 且 `created_at >= now - interval_days` 的骨架 run 时跳过(`skipped_recent`);
   - 否则创建 run 并投递。pending/running/succeeded/partial_success 均计入「近期已有」;failed 不阻塞,次日批次自动重试。
 - 周期通过配置 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`(默认 30,>0)控制。
-- 单项目隔离:任一项目建 run 或投递失败不影响其他项目;投递失败时将该 pending run 条件置为 `failed`(`error_message="dispatch_failed"`),避免孤儿 pending 永久屏蔽后续批次。
+- 单项目隔离:任一项目建 run 或投递失败不影响其他项目;投递失败时将该 pending run 条件置为 `failed`（库内 `error_summary.message="dispatch_failed"`，JSON 四键；见 [Worker 错误摘要 JSON 化 SPEC](../2026-08-11-Worker错误摘要JSON化/SPEC.md)）,避免孤儿 pending 永久屏蔽后续批次。
 - 批次结果返回计数 `{enqueued, skipped_recent, failed}` 并记 INFO 日志。
 
 ### 2.2 Worker 合并

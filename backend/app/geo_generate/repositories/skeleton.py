@@ -185,7 +185,7 @@ def fail_pending_run(
     db: Session,
     *,
     run_id: int,
-    error_message: str,
+    error_summary: dict,
     completed_at: datetime,
 ) -> bool:
     """条件置 pending → failed（用于投递失败清理孤儿 pending）；命中返回 True。"""
@@ -197,7 +197,7 @@ def fail_pending_run(
         )
         .values(
             status="failed",
-            error_message=error_message,
+            error_summary=error_summary,
             completed_at=completed_at,
         )
     )
@@ -256,14 +256,14 @@ def finalize_run(
     status: str,
     counters: dict[str, int],
     completed_at: datetime,
-    error_message: str | None = None,
+    error_summary: dict | None = None,
 ) -> SkeletonAnalysisRun:
     unknown = set(counters) - _ALLOWED_COUNTER_FIELDS
     if unknown:
         raise ValueError(f"unsupported finalize counters: {sorted(unknown)}")
     run.status = status
     run.completed_at = completed_at
-    run.error_message = error_message
+    run.error_summary = error_summary
     for key, value in counters.items():
         setattr(run, key, value)
     db.add(run)

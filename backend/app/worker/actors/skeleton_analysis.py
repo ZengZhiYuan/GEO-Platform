@@ -59,8 +59,27 @@ def run_skeleton_analysis_batch() -> dict:
 def analyze_skeleton_run(run_id: int) -> None:
     """消费单次骨架分析 run；不重试，由 pipeline 负责状态收尾。"""
     try:
-        run_skeleton_pipeline(session_factory=_open_session, run_id=int(run_id))
-        logger.info("[骨架分析] Actor 完成 run_id=%s", run_id)
-    except Exception:
-        logger.exception("[骨架分析] Actor 失败 run_id=%s", run_id)
+        outcome = run_skeleton_pipeline(
+            session_factory=_open_session, run_id=int(run_id)
+        )
+        if outcome == "failed":
+            # 业务失败已由流水线落库；勿误报 succeeded（对齐 FEATURE 2026-08-11）
+            logger.error(
+                "[geo-generate] queue=skeleton_analysis biz_id=%s stage=- "
+                "status=failed exc_type=-",
+                run_id,
+            )
+            return
+        logger.info(
+            "[geo-generate] queue=skeleton_analysis biz_id=%s stage=- "
+            "status=succeeded exc_type=-",
+            run_id,
+        )
+    except Exception as exc:
+        logger.error(
+            "[geo-generate] queue=skeleton_analysis biz_id=%s stage=- "
+            "status=failed exc_type=%s",
+            run_id,
+            type(exc).__name__,
+        )
         raise

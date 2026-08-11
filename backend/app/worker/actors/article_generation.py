@@ -38,11 +38,25 @@ def _open_session() -> Session:
 def generate_article(article_id: int) -> None:
     """消费单篇文章生成；不重试，由流水线负责状态收尾。"""
     try:
-        run_article_generation(
+        outcome = run_article_generation(
             session_factory=_open_session,
             article_id=int(article_id),
         )
-        logger.info("文章生成 Actor 完成 article_id=%s", article_id)
-    except Exception:
-        logger.error("文章生成 Actor 失败 article_id=%s", article_id)
+        if outcome == "failed":
+            # 业务失败已由流水线落库；勿误报 succeeded（对齐 FEATURE 2026-08-11）
+            logger.error(
+                "[geo-generate] queue=article_generation biz_id=%s stage=- status=failed exc_type=-",
+                article_id,
+            )
+            return
+        logger.info(
+            "[geo-generate] queue=article_generation biz_id=%s stage=- status=succeeded exc_type=-",
+            article_id,
+        )
+    except Exception as exc:
+        logger.error(
+            "[geo-generate] queue=article_generation biz_id=%s stage=- status=failed exc_type=%s",
+            article_id,
+            type(exc).__name__,
+        )
         raise

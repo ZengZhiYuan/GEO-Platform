@@ -262,7 +262,7 @@ def test_pipeline_claims_generates_and_completes(
     assert row.content_markdown.startswith("## 直接回答")
     assert row.generation_started_at is not None
     assert row.generation_completed_at is not None
-    assert row.error_message is None
+    assert row.error_summary is None
 
     assert len(fake.calls) == 1
     assert fake.calls[0]["response_format"] is GeneratedArticleOutput
@@ -311,7 +311,11 @@ def test_non_retryable_parse_error_does_not_retry(
     article = _load_article(session_factory, pending_article_with_live_context)
     assert fake.call_count == 1
     assert article.status == "failed"
-    assert article.error_message == "文章生成结果格式无效"
+    assert article.error_summary is not None
+    assert article.error_summary["message"] == "文章生成结果格式无效"
+    assert article.error_summary["stage"] == "llm"
+    assert article.error_summary["exc_type"] == "GenerateLlmError"
+    assert article.error_summary["detail"] is not None
     assert article.generation_completed_at is not None
 
 
@@ -332,7 +336,10 @@ def test_retryable_llm_error_fails_after_one_retry(
     article = _load_article(session_factory, pending_article_with_live_context)
     assert fake.call_count == 2
     assert article.status == "failed"
-    assert article.error_message == "文章生成模型调用失败"
+    assert article.error_summary is not None
+    assert article.error_summary["message"] == "文章生成模型调用失败"
+    assert article.error_summary["stage"] == "llm"
+    assert article.error_summary["exc_type"] == "GenerateLlmError"
 
 
 def test_llm_not_configured_fails_without_retry(
@@ -350,9 +357,13 @@ def test_llm_not_configured_fails_without_retry(
     )
     article = _load_article(session_factory, pending_article_with_live_context)
     assert article.status == "failed"
-    assert article.error_message == "文章生成模型未配置"
-    assert SENSITIVE_KEY not in (article.error_message or "")
-    assert SENSITIVE_PROMPT not in (article.error_message or "")
+    assert article.error_summary is not None
+    assert article.error_summary["message"] == "文章生成模型未配置"
+    assert article.error_summary["stage"] == "llm"
+    assert article.error_summary["exc_type"] == "GenerateLlmNotConfiguredError"
+    assert SENSITIVE_KEY not in article.error_summary["message"]
+    assert SENSITIVE_PROMPT not in article.error_summary["message"]
+    assert SENSITIVE_KEY not in (article.error_summary.get("detail") or "")
 
 
 def test_missing_live_guide_fails_with_public_message(
@@ -367,7 +378,10 @@ def test_missing_live_guide_fails_with_public_message(
     article = _load_article(session_factory, pending_article_without_guide)
     assert fake.calls == []
     assert article.status == "failed"
-    assert article.error_message == "当前发布配置缺少可用文章骨架"
+    assert article.error_summary is not None
+    assert article.error_summary["message"] == "当前发布配置缺少可用文章骨架"
+    assert article.error_summary["stage"] == "context"
+    assert article.error_summary["exc_type"] == "ArticleGenerationContextError"
 
 
 def test_unknown_exception_uses_generic_message_without_secrets(
@@ -390,10 +404,15 @@ def test_unknown_exception_uses_generic_message_without_secrets(
     )
     article = _load_article(session_factory, pending_article_with_live_context)
     assert article.status == "failed"
-    assert article.error_message == "文章生成失败"
-    assert SENSITIVE_PROMPT not in (article.error_message or "")
-    assert SENSITIVE_KEY not in (article.error_message or "")
-    assert SENSITIVE_UPSTREAM not in (article.error_message or "")
+    assert article.error_summary is not None
+    assert article.error_summary["message"] == "文章生成失败"
+    assert article.error_summary["stage"] == "pipeline"
+    assert article.error_summary["exc_type"] == "RuntimeError"
+    assert SENSITIVE_PROMPT not in article.error_summary["message"]
+    assert SENSITIVE_KEY not in article.error_summary["message"]
+    assert SENSITIVE_UPSTREAM not in article.error_summary["message"]
+    # detail 经脱敏；API Key 形态不得残留
+    assert SENSITIVE_KEY not in (article.error_summary.get("detail") or "")
 
 
 def test_soft_delete_during_generation_leaves_cas_false(
@@ -542,7 +561,7 @@ def test_default_llm_factory_passes_failure_context(
 
     article = _load_article(session_factory, pending_article_with_live_context)
     assert article.status == "completed"
-    assert article.error_message is None
+    assert article.error_summary is None
     ctx = captured["failure_context"]
     assert ctx.source is LLMFailureSource.GEO_GENERATE_ARTICLE_GENERATION
     assert ctx.operation == "generate_article"

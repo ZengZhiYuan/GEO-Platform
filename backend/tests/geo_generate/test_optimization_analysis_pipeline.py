@@ -127,7 +127,11 @@ def test_pipeline_no_eligible_run_fails_without_issues(db, session_factory):
     row = optimization_analyses.get_by_id(db, analysis.id)
     assert row is not None
     assert row.status == "failed"
-    assert row.error_summary
+    assert row.error_summary is not None
+    assert row.error_summary["message"] == "窗口内无合格监测 Run"
+    assert row.error_summary["stage"] == "pipeline"
+    assert row.error_summary["detail"] is None
+    assert row.error_summary["exc_type"] is None
     assert row.completed_at is not None
     issues = optimization_issues.list_by_analysis(
         db, project_id=graph["project_id"], analysis_id=analysis.id
@@ -169,8 +173,10 @@ def test_pipeline_unconfigured_reason_fails_preserves_prior_succeeded(
     row = optimization_analyses.get_by_id(db, analysis.id)
     assert row is not None
     assert row.status == "failed"
-    assert row.error_summary
-    assert "未配置" in row.error_summary
+    assert row.error_summary is not None
+    assert "未配置" in row.error_summary["message"]
+    assert row.error_summary["stage"] == "llm"
+    assert row.error_summary["exc_type"] is not None
     issues = optimization_issues.list_by_analysis(
         db, project_id=graph["project_id"], analysis_id=analysis.id
     )
@@ -866,10 +872,13 @@ def test_pipeline_second_issue_failure_writes_no_partial_issues(db, session_fact
     row = optimization_analyses.get_by_id(db, analysis.id)
     assert row is not None
     assert row.status == "failed"
-    summary = row.error_summary or ""
+    assert row.error_summary is not None
+    summary = row.error_summary["message"]
     assert "第二问题理由失败" in summary
     assert "已通过 1/2" in summary
     assert f"失败 prompt_id={graph['prompt_ids'][1]}" in summary
+    assert row.error_summary["stage"] == "pipeline"
+    assert row.error_summary["exc_type"] is not None
     issues = optimization_issues.list_by_analysis(
         db, project_id=graph["project_id"], analysis_id=analysis.id
     )
@@ -968,10 +977,12 @@ def test_pipeline_reason_validation_failure_includes_codes_in_error_summary(
     row = optimization_analyses.get_by_id(db, analysis.id)
     assert row is not None
     assert row.status == "failed"
-    summary = row.error_summary or ""
+    assert row.error_summary is not None
+    summary = row.error_summary["message"]
     assert "已通过 1/2" in summary
     assert f"失败 prompt_id={graph['prompt_ids'][1]}" in summary
     assert "reason_too_generic" in summary
+    assert row.error_summary["stage"] == "pipeline"
     assert optimization_issues.list_by_analysis(
         db, project_id=graph["project_id"], analysis_id=analysis.id
     ) == []
@@ -1048,7 +1059,9 @@ def test_pipeline_mixed_reason_models_fails_batch(db, session_factory):
     row = optimization_analyses.get_by_id(db, analysis.id)
     assert row is not None
     assert row.status == "failed"
-    assert "模型不一致" in (row.error_summary or "")
+    assert row.error_summary is not None
+    assert "模型不一致" in row.error_summary["message"]
+    assert row.error_summary["stage"] == "pipeline"
     issues = optimization_issues.list_by_analysis(
         db, project_id=graph["project_id"], analysis_id=analysis.id
     )
@@ -1058,6 +1071,74 @@ def test_pipeline_mixed_reason_models_fails_batch(db, session_factory):
     )
     assert latest is not None
     assert latest.id == prior.id
+
+
+def test_pipeline_long_diagnostic_truncates_message_keeps_full_prefix_in_detail(
+    db, session_factory
+):
+    """诊断 >500：message 截断 500，detail 至少保留脱敏全文前缀（≤1000）。"""
+    from app.geo_generate.services.error_summary import (
+        ERROR_SUMMARY_DETAIL_MAX,
+        ERROR_SUMMARY_MESSAGE_MAX,
+    )
+    from app.geo_generate.services.optimization_analysis import (
+        build_diagnostic_error_summary,
+    )
+
+    graph = seed_project_graph(db, platform_codes=("deepseek",))
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    # 诊断全文 >500 且 ≤1000：验证 message 截断，detail 保留含进度后缀的全文
+    long_base = "诊断前缀" + ("X" * 520)
+
+    class LongFailGenerator:
+        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+            raise BusinessException(message=long_base, code=50346)
+
+    run_analysis_pipeline(
+        session_factory,
+        analysis.id,
+        reason_generator=LongFailGenerator(),
+    )
+
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis.id)
+    assert row is not None
+    assert row.status == "failed"
+    assert row.error_summary is not None
+    message = row.error_summary["message"]
+    detail = row.error_summary["detail"]
+    assert len(message) == ERROR_SUMMARY_MESSAGE_MAX
+    assert message.startswith("诊断前缀")
+    assert detail is not None
+    assert ERROR_SUMMARY_MESSAGE_MAX < len(detail) <= ERROR_SUMMARY_DETAIL_MAX
+    assert detail.startswith(message)
+    assert "已通过 0/1" in detail
+    assert f"失败 prompt_id={graph['prompt_ids'][0]}" in detail
+    assert row.error_summary["stage"] == "pipeline"
+    assert row.error_summary["exc_type"] is not None
+
+    # >1000 时 detail 截断到 DETAIL_MAX，且仍覆盖 message 前缀
+    overlong = "诊断前缀" + ("Y" * 1500)
+    capped = build_diagnostic_error_summary(
+        overlong, stage="pipeline", exc=RuntimeError("boom")
+    )
+    assert len(capped["message"]) == ERROR_SUMMARY_MESSAGE_MAX
+    assert len(capped["detail"]) == ERROR_SUMMARY_DETAIL_MAX
+    assert capped["detail"].startswith(capped["message"])
 
 
 def test_pipeline_reason_evidence_and_llm_outside_write_transactions(

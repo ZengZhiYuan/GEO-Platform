@@ -11,6 +11,7 @@ from app.core.timezone import now_store
 from app.geo_generate.repositories import optimization_analyses
 from app.geo_generate.services import articles as article_service
 from app.geo_generate.services import optimization_analysis as opt_service
+from app.geo_generate.services.error_summary import build_error_summary
 
 
 def _create_row(db, *, project_id: int, status: str, target_brand_id: int, tenant_id: int = 100):
@@ -25,7 +26,11 @@ def _create_row(db, *, project_id: int, status: str, target_brand_id: int, tenan
         status=status,
         started_at=end if status != "pending" else None,
         completed_at=end if status in ("succeeded", "failed") else None,
-        error_summary="boom" if status == "failed" else None,
+        error_summary=(
+            build_error_summary(message="boom", stage="pipeline")
+            if status == "failed"
+            else None
+        ),
         tenant_id=tenant_id,
     )
 

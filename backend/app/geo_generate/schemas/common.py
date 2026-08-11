@@ -3,8 +3,19 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Annotated
 
+from pydantic import BeforeValidator
+
+from app.geo_generate.services.error_summary import project_error_summary_message
 from app.geo_generate.task_types import TASK_TYPES
+
+# 三表 error_summary（库内 JSON）→ API 响应 str|None 的唯一投影类型。
+# 凡对外暴露失败摘要字段，必须使用本类型，禁止直接塞入原始 dict。
+ErrorSummaryApi = Annotated[
+    str | None,
+    BeforeValidator(project_error_summary_message),
+]
 
 
 class MaterialStatus(StrEnum):

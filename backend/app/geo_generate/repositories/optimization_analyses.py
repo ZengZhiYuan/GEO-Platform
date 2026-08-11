@@ -121,7 +121,7 @@ def fail_pending_analysis(
     db: Session,
     analysis_id: int,
     *,
-    error_summary: str,
+    error_summary: dict,
     completed_at: datetime,
 ) -> bool:
     """条件置 failed：仅当 status='pending' 时更新；影响 0 行返回 False。

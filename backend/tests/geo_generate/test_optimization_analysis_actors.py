@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -203,3 +204,30 @@ def test_optimization_analysis_fire_callback_only_sends_batch(monkeypatch):
     assert len(sent) == 1
     assert sent[0][0] == ()
     assert sent[0][1] == {}
+
+
+def test_actor_does_not_log_succeeded_when_pipeline_records_business_failure(
+    monkeypatch, session_factory, caplog
+):
+    """流水线已吞掉业务失败并 return failed 时，Actor 不得误报 succeeded。"""
+
+    monkeypatch.setattr(
+        opt_actor,
+        "run_analysis_pipeline",
+        lambda **kwargs: "failed",
+    )
+    opt_actor.configure_session_factory(session_factory)
+    try:
+        with caplog.at_level(logging.INFO, logger=opt_actor.logger.name):
+            with caplog.at_level(logging.ERROR, logger=opt_actor.logger.name):
+                opt_actor.analyze_optimization_analysis.fn(555)
+    finally:
+        opt_actor.reset_session_factory()
+
+    records = [r for r in caplog.records if r.name == opt_actor.logger.name]
+    assert len(records) == 1
+    assert records[0].levelno == logging.ERROR
+    msg = records[0].getMessage()
+    assert "[geo-generate] queue=optimization_analysis biz_id=555" in msg
+    assert "status=failed" in msg
+    assert "status=succeeded" not in msg

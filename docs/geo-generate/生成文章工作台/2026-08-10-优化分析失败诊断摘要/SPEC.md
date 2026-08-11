@@ -18,11 +18,11 @@
 | # | 决策 |
 | --- | --- |
 | D1 | 仍原子发布：成功理由不落库；不引入 `partial` 状态 |
-| D2 | 只扩充现有 `error_summary`（TEXT）；无 migration / 无新 API 字段 |
+| D2 | 只扩充现有 `error_summary` 的展示文案（诊断模板）；本主题实施时列为 TEXT，无独立 migration / 无新 API 字段。**后续覆盖：** 列形态改为 JSON（`message`/`detail`/`stage`/`exc_type`），诊断模板整体写入 `message`，API 仅投影字符串，见 [Worker 错误摘要 JSON 化 SPEC](../2026-08-11-Worker错误摘要JSON化/SPEC.md) |
 | D3 | 成功侧只写数量：`已通过 {passed}/{total}`，不列成功 prompt_id 列表 |
 | D4 | 失败侧写 `失败 prompt_id={id}`；校验码来自最终 `ReasonOutputValidationError`，去重字母序 |
 | D5 | 模板：`{基础中文摘要}：已通过 {passed}/{total}；失败 prompt_id={id}（{codes}）`；无码则省略括号段 |
-| D6 | 仍脱敏并截断至既有 2000 字上限；不写回答正文 / Prompt / 模型原始 JSON |
+| D6 | 仍脱敏；落库后 `message` ≤500、`detail` ≤1000（均先脱敏再截断）。诊断模板整体写入 `message`；若截断，可把更长的脱敏诊断文本放入 `detail`。不写回答正文 / Prompt / 模型原始 JSON。截断与 JSON 形态见 [Worker 错误摘要 JSON 化 SPEC](../2026-08-11-Worker错误摘要JSON化/SPEC.md) |
 | D7 | 无法定位当前 prompt（如进入串行循环前失败）时保持短摘要，不强行编造进度 |
 
 ## 3. 交付边界
@@ -39,6 +39,6 @@
 
 ## 4. 成功标准
 
-1. 第 k+1 题理由失败时，`error_summary` 含 `已通过 k/n` 与该题 `prompt_id`。
+1. 第 k+1 题理由失败时，`error_summary`（后续为 JSON 的 `message`）含 `已通过 k/n` 与该题 `prompt_id`。
 2. 校验失败时括号内含至少一个业务校验码（如 `reason_too_generic`）。
 3. 全成功路径与「不写部分 issue」语义不变。
