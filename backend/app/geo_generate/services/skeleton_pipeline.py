@@ -28,7 +28,7 @@ from app.geo_generate.agents.skeleton_agent import (
     analyze_combo,
     build_skeleton_chat_model,
 )
-from app.geo_generate.agents.skeleton_prompts import SKELETON_PROMPT_VERSION
+from app.geo_generate.services.prompts import SKELETON_PROMPT_VERSION
 from app.geo_generate.article_types import get_skeleton_article_type
 from app.geo_generate.models import SkeletonAnalysisRun
 from app.geo_generate.repositories import skeleton as skeleton_repo
