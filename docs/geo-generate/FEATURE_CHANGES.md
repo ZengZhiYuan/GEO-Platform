@@ -1,5 +1,27 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-11 文章 MD 图片占位符保存
+
+### 变更摘要
+
+`PUT` 保存文章时从 `content_markdown` 解析固定 OSS 图片占位符 `![OssImage](oss://<oss_id>)`，将有效 `oss_id` 实时反查（同项目、同目标品牌、未软删）并合并进文章 `image` 快照：MD 有效占位符图片（按 MD 首次出现顺序、去重）在前，既有快照中未出现在 MD 的项按原相对顺序追加；同一图片以业务 ID 去重。越权 / 已软删 / 不存在 `oss_id` 静默跳过（接口仍 `code=0`）；MD 无占位符时 `image` 列不写回，既有配图不回退。`oss_ids` 出参机制不变，仍从合并后快照实时投影。
+
+### 影响范围
+
+- 代码：`services/articles.py`（新增 `extract_oss_ids_from_markdown` / `merge_image_snapshot_with_markdown`，`update_article_content` 写回 `image`）；`repositories/images.py`（新增 `list_active_by_oss_ids`）
+- 测试：新增 `test_article_md_images.py`（解析 / 反查 / 合并单测）；`test_article_api.py`（PUT 契约：MD 图并入 oss_ids / 快照落库 / 非法 oss_id 静默跳过 / 无占位符快照不变 / forbid 回归）
+- 文档：`生成文章工作台/2026-08-11-文章MD图片占位符保存/`；交叉修订查询与编辑 API SPEC §8 / 文章详情 oss_ids SPEC §5.3；工作台 API 文档 §6.3；本文件
+- 前端：无；无新表、无新字段、无 Alembic、无新错误码
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_article_md_images.py \
+  backend/tests/geo_generate/test_article_api.py \
+  backend/tests/geo_generate/test_article_oss_ids.py
+```
+
 ## 2026-08-11 Worker 错误摘要 JSON 化
 
 ### 变更摘要

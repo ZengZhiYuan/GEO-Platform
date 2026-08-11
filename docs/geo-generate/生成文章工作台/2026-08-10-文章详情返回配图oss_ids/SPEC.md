@@ -120,6 +120,8 @@ GET|PUT /projects/{project_id}/articles/{article_id}
 
 `ArticleContentUpdate`：`title`、`content_markdown`；`extra=forbid`。不得新增 `oss_ids` / `image_ids` 入参。
 
+> 交叉修订（2026-08-11 文章 MD 图片占位符保存）：`PUT` 保存会从 `content_markdown` 解析 `![OssImage](oss://<oss_id>)` 占位符并将有效图片合并进 `image` 快照（见 [文章 MD 图片占位符保存 SPEC](../2026-08-11-文章MD图片占位符保存/SPEC.md)）；请求体仍不含 `oss_ids`，本主题 D5 只出参语义不变，`oss_ids` 从合并后快照实时投影。
+
 ## 6. 实现要点
 
 | 层 | 要求 |

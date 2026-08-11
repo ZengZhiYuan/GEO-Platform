@@ -10,11 +10,13 @@ from app.core.timezone import now_store
 from app.geo_generate.models import (
     GenerateArticle,
     KbImage,
+    KbImageGroup,
     OptimizationAnalysis,
     OptimizationIssue,
 )
 from app.geo_generate.repositories import articles as article_repo
 from app.geo_generate.repositories import images as image_repo
+from app.geo_monitoring.models import Brand
 
 
 def _issues_url(project_id: int) -> str:
@@ -837,3 +839,183 @@ def test_put_article_content_does_not_mutate_snapshots(
     db.refresh(article)
     assert article.optimization_snapshot == snapshot
     assert article.publication_source == publication
+
+
+def test_put_saves_md_placeholders_into_oss_ids(client, db, target_brand):
+    group = KbImageGroup(
+        project_id=target_brand.project_id,
+        name="正文插图组",
+        sort_order=0,
+    )
+    db.add(group)
+    db.flush()
+    legacy = KbImage(
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        file_name="legacy.webp",
+        oss_id="OSS-MD-LEGACY",
+    )
+    inserted = KbImage(
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        group_id=group.id,
+        file_name="inserted.webp",
+        oss_id="OSS-MD-INSERTED",
+    )
+    db.add_all([legacy, inserted])
+    db.flush()
+    article = _create_article(
+        db,
+        project_id=target_brand.project_id,
+        target_brand_id=target_brand.id,
+        title="旧标题",
+        status="completed",
+        content_markdown="# 旧正文",
+        image=[{"id": legacy.id}],
+    )
+    db.commit()
+    db.refresh(article)
+    db.refresh(inserted)
+
+    data = client.put(
+        _article_url(target_brand.project_id, article.id),
+        json={
+            "title": "新标题",
+            "content_markdown": f"正文 ![OssImage](oss://{inserted.oss_id}) 结尾",
+        },
+    ).json()["data"]
+    assert data["oss_ids"] == [inserted.oss_id, legacy.oss_id]
+
+    db.refresh(article)
+    assert [item["id"] for item in article.image] == [inserted.id, legacy.id]
+    first = article.image[0]
+    assert set(first.keys()) == {"id", "oss_id", "file_name", "group_id", "group_name"}
+    assert first["id"] == inserted.id
+    assert first["oss_id"] == inserted.oss_id
+    assert first["file_name"] == "inserted.webp"
+    assert first["group_id"] == group.id
+    assert first["group_name"] == group.name
+
+
+def test_put_skips_illegal_oss_id_in_markdown(client, db, target_brand):
+    competitor = Brand(
+        project_id=target_brand.project_id,
+        brand_name="竞品越权用",
+        brand_type="competitor",
+        status="active",
+        tenant_id=target_brand.tenant_id,
+    )
+    db.add(competitor)
+    db.flush()
+    alive = KbImage(
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        file_name="alive.webp",
+        oss_id="OSS-MD-ALIVE",
+    )
+    deleted = KbImage(
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        file_name="deleted.webp",
+        oss_id="OSS-MD-DELETED",
+    )
+    cross_brand = KbImage(
+        project_id=target_brand.project_id,
+        brand_id=competitor.id,
+        file_name="cross.webp",
+        oss_id="OSS-MD-CROSS",
+    )
+    db.add_all([alive, deleted, cross_brand])
+    db.flush()
+    image_repo.soft_delete_image(db, deleted)
+    article = _create_article(
+        db,
+        project_id=target_brand.project_id,
+        target_brand_id=target_brand.id,
+        title="标题",
+        status="completed",
+        content_markdown="# 旧正文",
+        image=[{"id": alive.id}],
+    )
+    db.commit()
+    db.refresh(article)
+
+    md = (
+        f"![OssImage](oss://{deleted.oss_id}) "
+        f"![OssImage](oss://{cross_brand.oss_id}) "
+        f"![OssImage](oss://NOT-EXIST) "
+        f"![OssImage](oss://{alive.oss_id})"
+    )
+    body = client.put(
+        _article_url(target_brand.project_id, article.id),
+        json={"title": "新标题", "content_markdown": md},
+    ).json()
+    assert body["code"] == 0
+    assert body["data"]["oss_ids"] == [alive.oss_id]
+
+    db.refresh(article)
+    assert [item["id"] for item in article.image] == [alive.id]
+
+
+def test_put_without_placeholder_keeps_snapshot(client, db, target_brand):
+    image = KbImage(
+        project_id=target_brand.project_id,
+        brand_id=target_brand.id,
+        file_name="keep.webp",
+        oss_id="OSS-MD-KEEP",
+    )
+    db.add(image)
+    db.flush()
+    snapshot = [
+        {
+            "id": image.id,
+            "oss_id": image.oss_id,
+            "file_name": "keep.webp",
+            "group_id": None,
+            "group_name": None,
+        }
+    ]
+    article = _create_article(
+        db,
+        project_id=target_brand.project_id,
+        target_brand_id=target_brand.id,
+        title="旧标题",
+        status="completed",
+        content_markdown="# 旧正文",
+        image=snapshot,
+    )
+    db.commit()
+    db.refresh(article)
+    before_snapshot = list(article.image)
+
+    data = client.put(
+        _article_url(target_brand.project_id, article.id),
+        json={"title": "新标题", "content_markdown": "# 纯文本正文"},
+    ).json()["data"]
+    assert data["oss_ids"] == [image.oss_id]
+
+    db.refresh(article)
+    assert article.image == before_snapshot
+
+
+def test_put_rejects_oss_ids_in_body(client, db, target_brand):
+    article = _create_article(
+        db,
+        project_id=target_brand.project_id,
+        target_brand_id=target_brand.id,
+        title="forbid",
+        status="completed",
+        content_markdown="# body",
+    )
+    db.commit()
+    db.refresh(article)
+
+    body = client.put(
+        _article_url(target_brand.project_id, article.id),
+        json={
+            "title": "标题",
+            "content_markdown": "# ok",
+            "oss_ids": ["OSS-SHOULD-FAIL"],
+        },
+    ).json()
+    assert body["code"] == 422

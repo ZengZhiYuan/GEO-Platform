@@ -206,7 +206,7 @@
 | `updated_at` | string | 更新时间 |
 | `oss_ids` | string[] | 当前仍有效的配图 OSS 对象 ID；按文章 `image` 快照业务 ID 实时查目标品牌未软删图片，保序去重；可空 |
 
-仅编辑回显字段；完整 `image` 与列表展示用的选题/配置快照不在此暴露。`PUT` 不接受 `oss_ids` 入参。
+仅编辑回显字段；完整 `image` 与列表展示用的选题/配置快照不在此暴露。`PUT` 不接受 `oss_ids` 入参；`PUT` 保存时正文中的 `![OssImage](oss://...)` 占位符图片会合并进 `image` 快照并反映到 `oss_ids`（见 §6.3）。
 
 ### 2.8 ArticleContentUpdate（保存请求）
 
@@ -619,12 +619,14 @@ curl -G "http://127.0.0.1:8000/api/geo-generate/projects/13/articles" \
 
 仅 `status=completed` 可保存；否则 `40944`（`文章当前状态不可编辑保存`）。
 
+**正文图片占位符与配图快照合并：** 保存时从 `content_markdown` 精确匹配 `![OssImage](oss://<oss_id>)` 占位符（其它 Markdown 图片语法不解析），将有效 `oss_id` 实时反查（同项目、同目标品牌、未软删）合并进文章 `image` 快照：MD 有效占位符图片按 MD 首次出现顺序在前（去重），既有快照中未出现在 MD 的项按原相对顺序追加；同一图片以业务 ID 去重。越权 / 已软删 / 不存在 `oss_id` 静默跳过，接口仍 `code=0`；MD 无占位符时 `image` 列不写回，既有配图不回退。`oss_ids` 出参仍为合并后快照实时投影。
+
 **调用示例：**
 
 ```bash
 curl -X PUT "http://127.0.0.1:8000/api/geo-generate/projects/13/articles/9" \
   -H "Content-Type: application/json" \
-  -d '{"title":"示例标题","content_markdown":"# 正文"}'
+  -d '{"title":"示例标题","content_markdown":"正文 ![OssImage](oss://oss-abc) 结尾"}'
 ```
 
 ---
