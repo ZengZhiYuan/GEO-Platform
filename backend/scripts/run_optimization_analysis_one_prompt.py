@@ -28,6 +28,7 @@ from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
 from app.geo_generate.repositories import optimization_analyses as analysis_repo
+from app.geo_generate.services.error_summary import build_error_summary
 from app.geo_generate.services.optimization_analysis import (
     OptimizationReasonGenerationError,
     _build_issue_row,
@@ -223,13 +224,19 @@ def run_one_prompt(
     except Exception as exc:
         db = SessionLocal()
         try:
-            summary = (
+            message = (
                 str(exc.message)
                 if isinstance(exc, BusinessException)
                 else _sanitize_error_summary(exc)
             )
             if isinstance(exc, OptimizationReasonGenerationError):
-                summary = str(exc) or summary
+                message = str(exc) or message
+            stage = (
+                "llm"
+                if isinstance(exc, OptimizationReasonGenerationError)
+                else "pipeline"
+            )
+            summary = build_error_summary(message=message, stage=stage, exc=exc)
             fail_analysis(db, analysis_id, summary)
             db.commit()
         except Exception:

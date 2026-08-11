@@ -12,6 +12,7 @@
 > - [信源文章骨架分析 SPEC](../2026-08-09-信源文章骨架分析/SPEC.md)
 > - [生成文章工作台数据库设计说明书](../2026-08-07-生成文章工作台数据库设计/生成文章工作台数据库设计说明书_V1.0.md)
 > - [GEO 生成与分析 API 接口文档](../../API接口文档.md)
+> - **后续覆盖（失败摘要落库）：** [Worker 错误摘要 JSON 化 SPEC](../2026-08-11-Worker错误摘要JSON化/SPEC.md)
 
 ## 1. 文档目标
 
@@ -189,7 +190,7 @@ Worker 首个短事务执行条件更新：
 ```text
 status='pending' AND is_deleted=false
     → status='generating', generation_started_at=now,
-      error_message=null, generation_completed_at=null
+      error_summary=null, generation_completed_at=null
 ```
 
 影响 0 行时直接幂等返回，不调用 LLM。可能原因包括：
@@ -227,7 +228,7 @@ status='pending' AND is_deleted=false
 ```text
 status='generating' AND is_deleted=false
     → status='completed', title=<title>,
-      content_markdown=<markdown>, error_message=null,
+      content_markdown=<markdown>, error_summary=null,
       generation_completed_at=now
 ```
 
@@ -235,7 +236,7 @@ status='generating' AND is_deleted=false
 
 ```text
 status='generating' AND is_deleted=false
-    → status='failed', error_message=<受控摘要>,
+    → status='failed', error_summary=<JSON：message/detail/stage/exc_type>,
       generation_completed_at=now
 ```
 
@@ -384,7 +385,9 @@ Prompt builder 是纯函数，只负责把已物化上下文渲染为系统 Prom
 
 ### 10.3 错误信息安全
 
-`error_message` 只保存用户可理解的受控摘要，长度上限 500 字符。不得保存：
+> **后续覆盖：** 失败摘要落库以 [Worker 错误摘要 JSON 化 SPEC](../2026-08-11-Worker错误摘要JSON化/SPEC.md) 为准。库内列名为 `error_summary`（JSON：`message` / `detail` / `stage` / `exc_type`）；HTTP/对外若返回该字段，仅投影 `message` 字符串。
+
+`error_summary.message` 只保存用户可理解的受控摘要，长度上限 500 字符；`detail`（若有）≤1000 且同样脱敏。不得在 `message`/`detail` 中保存：
 
 - API Key、Authorization 头或连接凭证；
 - 完整系统/用户 Prompt；
@@ -392,7 +395,7 @@ Prompt builder 是纯函数，只负责把已物化上下文渲染为系统 Prom
 - 上游原始响应体；
 - Python 堆栈。
 
-日志记录 `article_id`、错误分类、attempt 次数和异常类型；不记录上述敏感内容。
+日志记录 `article_id`、错误分类、attempt 次数和异常类型（与 JSON 的 `stage`/`exc_type` 对齐）；不记录上述敏感内容。
 
 ## 11. 仓储与服务边界
 
@@ -447,7 +450,7 @@ Prompt builder 是纯函数，只负责把已物化上下文渲染为系统 Prom
 | `422` | 200 | 请求结构、数量、重复 ID、空稳定标识等 Schema 校验失败 |
 | `50343` | 503 | 写库前文章生成分发器不可用；零文章写入 |
 
-Worker 执行失败不通过原 HTTP 请求补发业务错误；文章列表/详情通过 `status=failed` 和受控 `error_message` 表达真实结果。现有详情出参未暴露 `error_message`，本期不改变该 HTTP Schema；前端失败详情展示若需要错误文案，另开契约主题。
+Worker 执行失败不通过原 HTTP 请求补发业务错误；文章列表/详情通过 `status=failed` 表达真实结果。现有详情出参未暴露 `error_summary`，本期不改变该 HTTP Schema；若后续暴露失败文案，仅投影 `message` 字符串（见 Worker 错误摘要 JSON 化 SPEC）。
 
 ## 14. 部署与运行
 

@@ -318,7 +318,7 @@ def test_pipeline_emits_stage_progress_logs(
         )
 
     text = "\n".join(caplog.messages)
-    assert f"骨架分析开始 run_id={pending_run.id}" in text
+    assert f"[骨架分析] 开始执行 run_id={pending_run.id}" in text
     assert "骨架阶段A完成" in text
     assert "骨架阶段B开始" in text
     assert "骨架阶段B分类中" in text
@@ -346,7 +346,7 @@ def test_all_classification_failed_marks_run_failed(
         counter=external_call_counter,
     )
 
-    run_skeleton_pipeline(
+    outcome = run_skeleton_pipeline(
         session_factory=session_factory,
         run_id=pending_run.id,
         settings=_settings(),
@@ -354,11 +354,62 @@ def test_all_classification_failed_marks_run_failed(
         agent_model=object(),
     )
 
+    assert outcome == "failed"
     run = _load_run(db, pending_run.id)
     assert run.status == "failed"
     assert run.url_classification_failed == run.url_total == 2
+    assert run.error_summary is not None
+    assert run.error_summary["message"] == "all_url_classification_failed"
+    assert run.error_summary["stage"] == "pipeline"
+    assert run.error_summary["exc_type"] is None
     assert external_call_counter["analyze"] == 0
     assert runtime.closed is False  # 未进入 combo 阶段，不应创建 runtime
+
+
+def test_no_combo_succeeded_writes_json_error_summary(
+    db, session_factory, pending_run, monkeypatch, external_call_counter
+):
+    _install_sources(monkeypatch, _two_url_source())
+    _install_classify(
+        monkeypatch,
+        code_by_url={URL_A: "form_howto", URL_B: "form_howto"},
+        counter=external_call_counter,
+    )
+    _install_runtime(monkeypatch)
+    _install_analyze(
+        monkeypatch,
+        result=ComboResult(
+            status="skipped",
+            skip_reason="all_urls_fetch_failed",
+            markdown=None,
+            fetch_summary=FetchSummary(
+                total=2,
+                attempted=2,
+                succeeded=0,
+                skipped=2,
+                method_counts={"trafilatura": 0, "playwright": 0},
+            ),
+        ),
+        counter=external_call_counter,
+    )
+
+    outcome = run_skeleton_pipeline(
+        session_factory=session_factory,
+        run_id=pending_run.id,
+        settings=_settings(),
+        classify_llm=CountingLlm({}),
+        agent_model=object(),
+    )
+
+    assert outcome == "failed"
+    run = _load_run(db, pending_run.id)
+    assert run.status == "failed"
+    assert run.combo_total == 1
+    assert run.combo_succeeded == 0
+    assert run.error_summary is not None
+    assert run.error_summary["message"] == "no_combo_succeeded"
+    assert run.error_summary["stage"] == "pipeline"
+    assert run.error_summary["exc_type"] is None
 
 
 def test_partial_classification_failure_marks_partial_success(
@@ -465,6 +516,11 @@ def test_playwright_runtime_closes_when_agent_raises(
     run = _load_run(db, pending_run.id)
     assert run.status == "failed"
     assert run.completed_at is not None
+    assert run.error_summary is not None
+    assert run.error_summary["message"].startswith("ExpectedPipelineError")
+    assert run.error_summary["stage"] == "pipeline"
+    assert run.error_summary["exc_type"] == "ExpectedPipelineError"
+    assert "boom" in (run.error_summary["detail"] or "")
     classified_rows = list(
         db.execute(
             select(SkeletonUrlClassification).where(

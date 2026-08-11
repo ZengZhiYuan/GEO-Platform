@@ -816,8 +816,11 @@ def test_generate_marks_only_failed_dispatch_item_failed(db, target_brand):
     )
     assert rows[0].status == "pending"
     assert rows[1].status == "failed"
-    assert rows[1].error_message == "文章生成任务投递失败"
-    assert "SENSITIVE_BROKER_DETAIL" not in (rows[1].error_message or "")
+    assert rows[1].error_summary is not None
+    assert rows[1].error_summary["message"] == "文章生成任务投递失败"
+    assert rows[1].error_summary["stage"] == "dispatch"
+    assert rows[1].error_summary["exc_type"] == "RuntimeError"
+    assert "SENSITIVE_BROKER_DETAIL" not in rows[1].error_summary["message"]
 
 
 def test_generate_invalid_schema_returns_422(client, target_brand):

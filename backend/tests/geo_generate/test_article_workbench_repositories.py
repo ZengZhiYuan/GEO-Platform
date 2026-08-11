@@ -5,6 +5,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.timezone import now_store
 from app.geo_generate.repositories import articles, optimization_analyses, optimization_issues
+from app.geo_generate.services.error_summary import build_error_summary
 
 
 def _period(end: datetime) -> tuple[datetime, datetime]:
@@ -98,7 +99,7 @@ def test_get_latest_succeeded_prefers_period_end_then_completed_at(db):
         period_end=newer_end + timedelta(days=7),
         monitor_run_ids=[],
         status="failed",
-        error_summary="boom",
+        error_summary=build_error_summary(message="boom", stage="pipeline"),
         completed_at=newer_end + timedelta(days=7),
         tenant_id=9,
     )
@@ -146,7 +147,7 @@ def test_get_latest_succeeded_returns_none_without_succeeded(db):
         period_end=end,
         monitor_run_ids=[1],
         status="failed",
-        error_summary="boom",
+        error_summary=build_error_summary(message="boom", stage="pipeline"),
         completed_at=end,
         tenant_id=9,
     )
@@ -180,7 +181,7 @@ def test_get_latest_analysis_returns_newest_any_status(db):
         period_end=end,
         monitor_run_ids=[1],
         status="failed",
-        error_summary="boom",
+        error_summary=build_error_summary(message="boom", stage="pipeline"),
         completed_at=end,
         tenant_id=9,
     )

@@ -32,6 +32,7 @@ from app.geo_generate.schemas.articles import (
     OptimizationPlatform,
     PublicationSourceCandidate,
 )
+from app.geo_generate.services.error_summary import build_error_summary
 from app.geo_generate.services.generation_dispatch import (
     ensure_generation_broker_available,
 )
@@ -440,7 +441,7 @@ def _build_article_rows(
                 "status": "pending",
                 "title": None,
                 "content_markdown": None,
-                "error_message": None,
+                "error_summary": None,
             }
         )
     return rows
@@ -501,11 +502,15 @@ def create_generated_articles(
     for row in rows:
         try:
             dispatch(int(row.id))
-        except Exception:
+        except Exception as exc:
             article_repo.fail_pending_article(
                 db,
                 row.id,
-                error_message="文章生成任务投递失败",
+                error_summary=build_error_summary(
+                    message="文章生成任务投递失败",
+                    stage="dispatch",
+                    exc=exc,
+                ),
                 completed_at=now_store(),
             )
             db.commit()

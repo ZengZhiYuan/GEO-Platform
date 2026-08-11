@@ -19,6 +19,7 @@ def test_actor_invokes_pipeline_once(monkeypatch, session_factory):
     def _fake_pipeline(*, session_factory, run_id, settings=None, **kwargs):
         called_run_ids.append(run_id)
         seen_factories.append(session_factory)
+        return "succeeded"
 
     monkeypatch.setattr(actor_module, "run_skeleton_pipeline", _fake_pipeline)
     actor_module.configure_session_factory(session_factory)
@@ -29,6 +30,27 @@ def test_actor_invokes_pipeline_once(monkeypatch, session_factory):
 
     assert called_run_ids == [123]
     assert seen_factories == [actor_module._open_session]
+
+
+def test_actor_success_logs_structured_status(monkeypatch, session_factory, caplog):
+    monkeypatch.setattr(
+        actor_module,
+        "run_skeleton_pipeline",
+        lambda **kwargs: "succeeded",
+    )
+    actor_module.configure_session_factory(session_factory)
+    try:
+        with caplog.at_level(logging.INFO, logger=actor_module.logger.name):
+            actor_module.analyze_skeleton_run.fn(321)
+    finally:
+        actor_module.reset_session_factory()
+
+    records = [r for r in caplog.records if r.name == actor_module.logger.name]
+    assert len(records) == 1
+    assert records[0].levelno == logging.INFO
+    msg = records[0].getMessage()
+    assert "[geo-generate] queue=skeleton_analysis biz_id=321" in msg
+    assert "status=succeeded" in msg
 
 
 def test_actor_declares_dedicated_queue():
@@ -113,7 +135,37 @@ def test_actor_failure_logs_controlled_error_without_exception_traceback(
     records = [r for r in caplog.records if r.name == actor_module.logger.name]
     assert len(records) == 1
     assert records[0].levelno == logging.ERROR
-    assert records[0].getMessage() == "骨架分析 Actor 失败 run_id=456"
+    msg = records[0].getMessage()
+    assert "[geo-generate] queue=skeleton_analysis biz_id=456" in msg
+    assert "status=failed" in msg
+    assert "exc_type=RuntimeError" in msg
     assert records[0].exc_info is None
     assert "example.com" not in caplog.text
     assert "token=abc" not in caplog.text
+
+
+def test_actor_does_not_log_succeeded_when_pipeline_records_business_failure(
+    monkeypatch, session_factory, caplog
+):
+    """流水线已吞掉业务失败并 return failed 时，Actor 不得误报 succeeded。"""
+
+    monkeypatch.setattr(
+        actor_module,
+        "run_skeleton_pipeline",
+        lambda **kwargs: "failed",
+    )
+    actor_module.configure_session_factory(session_factory)
+    try:
+        with caplog.at_level(logging.INFO, logger=actor_module.logger.name):
+            with caplog.at_level(logging.ERROR, logger=actor_module.logger.name):
+                actor_module.analyze_skeleton_run.fn(555)
+    finally:
+        actor_module.reset_session_factory()
+
+    records = [r for r in caplog.records if r.name == actor_module.logger.name]
+    assert len(records) == 1
+    assert records[0].levelno == logging.ERROR
+    msg = records[0].getMessage()
+    assert "[geo-generate] queue=skeleton_analysis biz_id=555" in msg
+    assert "status=failed" in msg
+    assert "status=succeeded" not in msg
