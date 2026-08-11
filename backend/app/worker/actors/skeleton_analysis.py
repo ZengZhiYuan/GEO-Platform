@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 import dramatiq
 
+from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.geo_generate.services.skeleton_pipeline import (
     enqueue_skeleton_batch,
@@ -38,6 +39,13 @@ def _open_session() -> Session:
     return SessionLocal()
 
 
+def skeleton_actor_time_limit_ms(settings: object | None = None) -> int:
+    """将秒级配置转为 Dramatiq time_limit（毫秒）。"""
+    cfg = settings if settings is not None else get_settings()
+    seconds = int(getattr(cfg, "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS"))
+    return seconds * 1000
+
+
 def _dispatch_analyze(run_id: int) -> None:
     analyze_skeleton_run.send(run_id)
 
@@ -55,7 +63,11 @@ def run_skeleton_analysis_batch() -> dict:
         db.close()
 
 
-@dramatiq.actor(queue_name="skeleton_analysis", max_retries=0)
+@dramatiq.actor(
+    queue_name="skeleton_analysis",
+    max_retries=0,
+    time_limit=skeleton_actor_time_limit_ms(),
+)
 def analyze_skeleton_run(run_id: int) -> None:
     """消费单次骨架分析 run；不重试，由 pipeline 负责状态收尾。"""
     try:

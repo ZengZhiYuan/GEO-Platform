@@ -78,7 +78,7 @@
 | --- | --- | --- |
 | 当前成功分析批次 | `optimization_analyses.get_latest_succeeded(db, project_id=...)` | 数据库设计说明书 §6.5：`status=succeeded` 按 `period_end DESC, completed_at DESC, id DESC` 取 1 |
 | 批次待优化问题 | `optimization_issues.list_by_analysis(db, project_id=..., analysis_id=...)` | 按 `id ASC`；仅未软删除行 |
-| 文章分页 | `articles.list_articles(db, project_id=..., status=, keyword=, page=, page_size=)` | `title ilike %keyword%`；默认 `created_at DESC, id DESC` |
+| 文章分页 | `articles.list_articles(db, project_id=..., status=, keyword=, page=, page_size=)` | `title ilike %keyword%`；默认 `updated_at DESC, id DESC` |
 | 文章单行 | `articles.get_by_id(db, article_id, project_id=...)` | 仅未软删除行 |
 | 文章内容更新 | `articles.update_article_fields(db, article, **fields)` | service 负责状态门禁与 `stamp_updated_by` |
 
@@ -324,7 +324,7 @@
 
 ### 12.3 文章列表（#2）
 
-- 分页、`status` 过滤、`title` `keyword` 包含匹配生效；默认 `created_at DESC, id DESC`。
+- 分页、`status` 过滤、`title` `keyword` 包含匹配生效；默认 `updated_at DESC, id DESC`（最近编辑的文章置顶）。
 - 软删除文章不出现在列表。
 - 列表项不含 `content_markdown` / `optimization_snapshot`。
 

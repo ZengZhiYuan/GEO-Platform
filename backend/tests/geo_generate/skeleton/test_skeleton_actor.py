@@ -58,6 +58,17 @@ def test_actor_declares_dedicated_queue():
     assert actor_module.analyze_skeleton_run.options["max_retries"] == 0
 
 
+def test_analyze_actor_time_limit_defaults_to_30_minutes():
+    """单 run actor 的 Dramatiq time_limit 默认 30 分钟（秒配置 ×1000）。"""
+    assert actor_module.analyze_skeleton_run.options["time_limit"] == 1_800_000
+
+
+def test_skeleton_actor_time_limit_ms_from_settings():
+    assert actor_module.skeleton_actor_time_limit_ms(
+        type("S", (), {"GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS": 900})()
+    ) == 900_000
+
+
 def test_batch_actor_declares_same_queue():
     assert actor_module.run_skeleton_analysis_batch.queue_name == "skeleton_analysis"
     assert actor_module.run_skeleton_analysis_batch.options["max_retries"] == 0

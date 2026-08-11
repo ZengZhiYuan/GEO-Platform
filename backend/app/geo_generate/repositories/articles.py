@@ -56,7 +56,7 @@ def list_articles(
         db.execute(
             select(GenerateArticle)
             .where(*filters)
-            .order_by(GenerateArticle.created_at.desc(), GenerateArticle.id.desc())
+            .order_by(GenerateArticle.updated_at.desc(), GenerateArticle.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -89,7 +89,7 @@ def list_by_analysis(
         db.execute(
             select(GenerateArticle)
             .where(*filters)
-            .order_by(GenerateArticle.created_at.desc(), GenerateArticle.id.desc())
+            .order_by(GenerateArticle.updated_at.desc(), GenerateArticle.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )

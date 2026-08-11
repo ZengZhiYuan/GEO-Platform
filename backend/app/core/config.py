@@ -448,6 +448,8 @@ class Settings(BaseSettings):
     GEO_GENERATE_SKELETON_LLM_MODEL: str = ""
     # 骨架分析定时批次的项目级触发间隔（天）
     GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS: int = Field(default=30, gt=0)
+    # 单 run 骨架分析 Dramatiq actor 墙钟时限（秒）；传给 time_limit 时 ×1000
+    GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS: int = Field(default=1800, gt=0)
 
     # 业务 API 鉴权（O7）
     API_AUTH_ENABLED: bool = False
@@ -636,6 +638,7 @@ class Settings(BaseSettings):
         "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS",
         "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
         "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
+        "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",

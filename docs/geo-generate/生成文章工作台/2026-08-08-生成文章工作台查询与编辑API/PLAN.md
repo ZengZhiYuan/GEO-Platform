@@ -76,7 +76,7 @@
 ### P2 API #2 文章列表
 
 - Red：
-  - 预置多篇文章（不同 `status` / `title` / 一条软删）→ 默认分页返回未软删项，按 `created_at DESC`。
+  - 预置多篇文章（不同 `status` / `title` / 一条软删）→ 默认分页返回未软删项，按 `updated_at DESC`。
   - `status=completed` 过滤生效。
   - `keyword` 包含匹配生效；空 `keyword` 不过滤。
   - 列表项不含 `content_markdown` / `optimization_snapshot`。

@@ -260,7 +260,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/optimization-issues"
 | `page` | integer | 否 | `1` | 页码，≥ 1 |
 | `page_size` | integer | 否 | `10` | 每页条数，1–100 |
 
-默认排序：`created_at DESC, id DESC`。软删除文章不出现。
+默认排序：`updated_at DESC, id DESC`。软删除文章不出现。
 
 **出参：** 分页结构，`items` 为 [ArticleListItem](#25-articlelistitem文章列表项) 数组。
 
