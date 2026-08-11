@@ -396,17 +396,17 @@ class Settings(BaseSettings):
     GEO_GENERATE_VECTORIZE_STALE_SECONDS: int = Field(default=300, gt=0)
 
     # 生成域信源文章骨架分析（LangGraph ReAct；凭证复用 GEO_GENERATE_LLM_*）
-    GEO_GENERATE_SKELETON_TOP_SOURCES: int = Field(default=1, gt=0)
+    GEO_GENERATE_SKELETON_TOP_SOURCES: int = Field(default=20, gt=0)
     GEO_GENERATE_SKELETON_WINDOW_DAYS: int = Field(default=30, gt=0)
     GEO_GENERATE_SKELETON_AGENT_CONCURRENCY: int = Field(default=5, gt=0)
     GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE: int = Field(default=200, gt=0)
     GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS: int = Field(default=20, gt=0)
     GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
-    GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY: int = Field(default=2, gt=0)
+    GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY: int = Field(default=3, gt=0)
     GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH: str = ""
     GEO_GENERATE_SKELETON_FETCH_MAX_BYTES: int = Field(default=2_000_000, gt=0)
     GEO_GENERATE_SKELETON_FETCH_MAX_CHARS: int = Field(default=8_000, gt=0)
-    GEO_GENERATE_SKELETON_AGENT_MAX_STEPS: int = Field(default=60, gt=0)
+    GEO_GENERATE_SKELETON_AGENT_MAX_STEPS: int = Field(default=100, gt=0)
     GEO_GENERATE_SKELETON_LLM_MODEL: str = ""
     # 骨架分析定时批次的项目级触发间隔（天）
     GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS: int = Field(default=30, gt=0)
