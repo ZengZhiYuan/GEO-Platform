@@ -26,6 +26,7 @@ from app.geo_monitoring.repositories import prompts as prompt_repo
 from app.geo_monitoring.schemas import MonitorSetupSave
 from app.geo_monitoring.services import platforms as platform_service
 from app.geo_monitoring.services import prompt_library as prompt_library_service
+from app.geo_monitoring.services import schedules as schedule_service
 from app.geo_monitoring.services.analytics_cache import invalidate_project_scope_cache
 from app.geo_monitoring.services.platform_collection_options import (
     normalize_platform_toggle_maps,
@@ -287,6 +288,9 @@ def get_monitor_setup(db: Session, project_id: int) -> dict:
         "provider_screenshot": project.provider_screenshot,
         "draft_prompt_set_id": draft_prompt_set.id if draft_prompt_set else None,
         "active_prompt_set_id": active_prompt_set.id if active_prompt_set else None,
+        "monitor_frequency": schedule_service.list_project_monitor_frequencies(
+            db, project_id
+        ),
     }
 
 
@@ -734,6 +738,14 @@ def persist_monitor_setup(
     project.provider_screenshot = payload.provider_screenshot
     if payload.brand.official_domain:
         project.official_domain = payload.brand.official_domain
+    # 多频次调度：非空数组 = 项目完整调度集合，事务式协调（相同集合零写入）。
+    # 缺省/空数组表示不修改调度，与 PUT 契约一致；频率变化不进 PromptSet 指纹。
+    if payload.monitor_frequency:
+        schedule_service.reconcile_project_schedules(
+            db,
+            project.id,
+            payload.monitor_frequency,
+        )
     return PersistMonitorSetupResult(
         prompt_set=prompt_set, changed_vs_active=changed_vs_active
     )

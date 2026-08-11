@@ -290,7 +290,7 @@ def accept_material_deletion(
     project_id: int,
     material_id: int,
     oss_deleter,
-    llm: Any,
+    llm_factory: Any,
     kb_client: KnowledgeBaseClient,
 ) -> dict:
     brand = require_target_brand(db, project_id)
@@ -364,7 +364,7 @@ def accept_material_deletion(
     #     trigger_id=material_id,
     #     source_material_ids=source_ids,
     #     input_hash=input_hash,
-    #     llm=llm,
+    #     llm_factory=llm_factory,
     # )
     return _finalize_deleted_material(
         db,

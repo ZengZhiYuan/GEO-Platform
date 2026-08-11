@@ -29,13 +29,9 @@ RUN python -m pip install --prefer-binary -r backend/requirements.txt
 
 # Respect .dockerignore: excludes backend/tests, backend/scripts, backend/app/test, data/, etc.
 COPY backend backend
-RUN mkdir -p /app/backend/data/reports \
-    && chown -R appuser:appuser /app/backend/data
 
-# 容器入口：镜像以 root 启动，由 entrypoint 修复运行时挂载卷（REPORT_STORAGE_DIR）属主后，
-# 再用 gosu 降权到 appuser 运行原 CMD。运行时 named volume / bind mount 会覆盖构建期 chown，
-# 若仍以 appuser 启动则 write_report_file() 写临时文件会 PermissionError。backend/docker 未被
-# .dockerignore 排除，可安全 COPY 进镜像。
+# 容器入口：报告文件直接上传 OSS，不再初始化或授权本地报告挂载目录；
+# 入口仅在 root 启动时降权到 appuser。backend/docker 未被 .dockerignore 排除，可安全 COPY 进镜像。
 COPY backend/docker/entrypoint.sh /usr/local/bin/geo-entrypoint.sh
 # Windows checkout 可能带入 CRLF（容器内 /bin/sh 无法执行 \r），剥离后再授权可执行
 RUN sed -i 's/\r$//' /usr/local/bin/geo-entrypoint.sh \

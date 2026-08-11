@@ -92,14 +92,21 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "MOLIZHISHU_REGIONS_CACHE_SECONDS",
         "AGENT_LLM_BASE_URL",
         "AGENT_LLM_API_KEY",
+        "LLM_FAILURE_LOG_ENABLED",
+        "LLM_FAILURE_LOG_MAX_CHARS",
+        "LLM_FAILURE_LOG_RETENTION_DAYS",
         "AGENT_LLM_MODEL",
         "AGENT_LLM_PROVIDER",
         "AGENT_LLM_TIMEOUT_SECONDS",
         "AGENT_LLM_MAX_ATTEMPTS",
+        "AGENT_LLM_RETRY_BASE_SECONDS",
+        "AGENT_LLM_RETRY_MAX_DELAY_SECONDS",
+        "AGENT_LLM_RETRY_JITTER_SECONDS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
         "RANK_COMPETITIVENESS_DECAY_FACTOR",
+        "MIN_SENTIMENT_PHRASE_CONFIDENCE",
         "AI_GENERATION_LLM_ENABLED",
         "AI_GENERATION_TIMEOUT_SECONDS",
         "AI_GENERATION_MAX_ATTEMPTS",
@@ -235,6 +242,39 @@ def make_settings(**overrides) -> Settings:
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)
+
+
+def test_sentiment_phrase_confidence_threshold_default_and_override(tmp_path):
+    default_settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+    override_settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        MIN_SENTIMENT_PHRASE_CONFIDENCE="0.45",
+    )
+
+    assert default_settings.MIN_SENTIMENT_PHRASE_CONFIDENCE == Decimal("0.40")
+    assert override_settings.MIN_SENTIMENT_PHRASE_CONFIDENCE == Decimal("0.45")
+
+
+@pytest.mark.parametrize("value", ["0", "1"])
+def test_sentiment_phrase_confidence_accepts_interval_boundaries(value, tmp_path):
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        MIN_SENTIMENT_PHRASE_CONFIDENCE=value,
+    )
+
+    assert settings.MIN_SENTIMENT_PHRASE_CONFIDENCE == Decimal(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["-0.01", "1.01", "-0.1", "1.5", "not-a-number", ""],
+)
+def test_sentiment_phrase_confidence_rejects_out_of_range_or_invalid(value, tmp_path):
+    with pytest.raises(ValidationError):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            MIN_SENTIMENT_PHRASE_CONFIDENCE=value,
+        )
 
 
 def _valid_oss_rsa_public_key() -> str:
@@ -441,19 +481,31 @@ def test_runtime_summary_geo_generate_oss_reuses_report_credentials():
     assert summary["report"]["oss"]["has_credentials"] is True
 
 
+def test_llm_failure_log_retention_days_defaults_and_allows_zero():
+    assert make_settings().LLM_FAILURE_LOG_RETENTION_DAYS == 90
+    assert make_settings(LLM_FAILURE_LOG_RETENTION_DAYS=0).LLM_FAILURE_LOG_RETENTION_DAYS == 0
+
+
+def test_llm_failure_log_retention_days_rejects_negative(tmp_path):
+    with pytest.raises(ValidationError, match="LLM_FAILURE_LOG_RETENTION_DAYS"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path), LLM_FAILURE_LOG_RETENTION_DAYS=-1
+        )
+
+
 def test_geo_generate_llm_settings_defaults():
     settings = make_settings()
     assert settings.GEO_GENERATE_LLM_BASE_URL == ""
     assert settings.GEO_GENERATE_LLM_API_KEY == ""
     assert settings.GEO_GENERATE_LLM_MODEL == ""
-    assert settings.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 120
+    assert settings.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 300
     assert settings.GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS == 300
-    assert settings.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS == 300
+    assert settings.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS == 600
 
 
-def test_optimization_reason_llm_disabled_by_default():
+def test_optimization_reason_llm_enabled_by_default():
     settings = make_settings()
-    assert settings.GEO_GENERATE_OPTIMIZATION_REASON_ENABLED is False
+    assert settings.GEO_GENERATE_OPTIMIZATION_REASON_ENABLED is True
 
 
 @pytest.mark.parametrize(
@@ -1027,6 +1079,38 @@ def test_agent_llm_provider_accepts_supported_values():
 def test_agent_llm_provider_rejects_unknown_value():
     with pytest.raises(ValidationError):
         make_settings(AGENT_LLM_PROVIDER="unknown")
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("AGENT_LLM_RETRY_BASE_SECONDS", 0),
+        ("AGENT_LLM_RETRY_MAX_DELAY_SECONDS", -0.1),
+        ("AGENT_LLM_RETRY_JITTER_SECONDS", -0.1),
+    ],
+)
+def test_agent_llm_retry_delay_settings_validate_bounds(tmp_path, field_name, value):
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: value})
+
+
+def test_agent_llm_retry_settings_defaults_and_runtime_summary(tmp_path):
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        AGENT_LLM_API_KEY="sk-agent-summary-secret",
+        AGENT_LLM_RETRY_JITTER_SECONDS=0,
+    )
+
+    assert settings.AGENT_LLM_MAX_ATTEMPTS == 3
+    assert settings.AGENT_LLM_RETRY_BASE_SECONDS == pytest.approx(0.5)
+    assert settings.AGENT_LLM_RETRY_MAX_DELAY_SECONDS == pytest.approx(2.0)
+    assert settings.AGENT_LLM_RETRY_JITTER_SECONDS == pytest.approx(0)
+    summary = settings.runtime_summary()["agent_llm"]
+    assert summary["max_attempts"] == 3
+    assert summary["retry_base_seconds"] == pytest.approx(0.5)
+    assert summary["retry_max_delay_seconds"] == pytest.approx(2.0)
+    assert summary["retry_jitter_seconds"] == pytest.approx(0)
+    assert "sk-agent-summary-secret" not in str(summary)
 
 
 def test_app_timezone_defaults_to_asia_shanghai(tmp_path):

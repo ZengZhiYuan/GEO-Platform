@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from enum import StrEnum
 from typing import Any, Iterable
 
@@ -84,12 +85,21 @@ def is_retryable(category: ErrorCategory) -> bool:
     }
 
 
+# 未在 secrets 名单中的 Authorization / Cookie 头值也整体脱敏（token 无法穷举）
+_AUTHORIZATION_HEADER = re.compile(
+    r"(?i)(authorization\s*:\s*)(bearer|basic|digest)\s+[^\s,;]+"
+)
+_COOKIE_HEADER = re.compile(r"(?i)(cookie\s*:\s*)[^\r\n]*")
+
+
 # 从错误消息中替换敏感密钥为占位符
 def sanitize_message(message: str, secrets: Iterable[str] = ()) -> str:
     sanitized = message
     for secret in secrets:
         if secret:
             sanitized = sanitized.replace(secret, REDACTED)
+    sanitized = _AUTHORIZATION_HEADER.sub(r"\1" + REDACTED, sanitized)
+    sanitized = _COOKIE_HEADER.sub(r"\1" + REDACTED, sanitized)
     return sanitized
 
 

@@ -513,6 +513,37 @@ def test_evaluation_tags_llm_success(client, session_factory, monkeypatch):
     assert tags["服务态度"]["count"] == 1
 
 
+def test_evaluation_tags_llm_client_preserves_agent_llm_retry_policy(monkeypatch):
+    captured: dict[str, AgentLLMConfig] = {}
+    sentinel = object()
+
+    def fake_create_agent_llm_client(config: AgentLLMConfig, **kwargs):
+        captured["config"] = config
+        return sentinel
+
+    monkeypatch.setattr(
+        evaluation_tags_service,
+        "create_agent_llm_client",
+        fake_create_agent_llm_client,
+    )
+
+    client = evaluation_tags_service._build_evaluation_tags_llm_client(
+        _llm_settings(
+            AGENT_LLM_MAX_ATTEMPTS=4,
+            AGENT_LLM_RETRY_BASE_SECONDS=0.1,
+            AGENT_LLM_RETRY_MAX_DELAY_SECONDS=0.2,
+            AGENT_LLM_RETRY_JITTER_SECONDS=0.03,
+        )
+    )
+
+    assert client is sentinel
+    config = captured["config"]
+    assert config.max_attempts == 4
+    assert config.retry_base_seconds == pytest.approx(0.1)
+    assert config.retry_max_delay_seconds == pytest.approx(0.2)
+    assert config.retry_jitter_seconds == pytest.approx(0.03)
+
+
 def test_evaluation_tags_llm_failure_falls_back_to_rule(client, session_factory, monkeypatch):
     seeded = _seed_prompt_with_tagged_answers(session_factory())
     request = httpx.Request("POST", f"{_LLM_BASE_URL}/chat/completions")
@@ -1141,4 +1172,32 @@ def test_legacy_only_window_returns_unavailable(client, session_factory):
     ).json()
     assert payload["code"] == 0, payload
     assert payload["data"]["data_status"] == "unavailable"
+
+
+def test_default_evaluation_tags_client_wires_failure_sink(monkeypatch):
+    """默认评价标签客户端必须接共享失败 sink（Codex P0：此前直接 create，失败不落库）。"""
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        evaluation_tags_service,
+        "create_agent_llm_client",
+        lambda config, **kwargs: captured.update(kwargs) or object(),
+    )
+    client = evaluation_tags_service._build_evaluation_tags_llm_client(
+        settings=_llm_settings()
+    )
+    assert client is not None
+    assert captured["failure_sink"] is not None
+
+
+def test_default_evaluation_tags_client_disables_sink_when_log_disabled(monkeypatch):
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        evaluation_tags_service,
+        "create_agent_llm_client",
+        lambda config, **kwargs: captured.update(kwargs) or object(),
+    )
+    evaluation_tags_service._build_evaluation_tags_llm_client(
+        settings=_llm_settings(LLM_FAILURE_LOG_ENABLED=False)
+    )
+    assert captured["failure_sink"] is None
 

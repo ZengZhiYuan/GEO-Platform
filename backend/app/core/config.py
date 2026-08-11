@@ -313,11 +313,16 @@ class Settings(BaseSettings):
     AGENT_LLM_MODEL: str = ""
     AGENT_LLM_PROVIDER: str = "openai_compatible"
     AGENT_LLM_TIMEOUT_SECONDS: int = 90
-    AGENT_LLM_MAX_ATTEMPTS: int = 2
+    AGENT_LLM_MAX_ATTEMPTS: int = 3
+    AGENT_LLM_RETRY_BASE_SECONDS: float = Field(default=0.5, gt=0)
+    AGENT_LLM_RETRY_MAX_DELAY_SECONDS: float = Field(default=2.0, gt=0)
+    AGENT_LLM_RETRY_JITTER_SECONDS: float = Field(default=0.25, ge=0)
 
-    # 分析阶段 LLM 失败调用日志（geo_llm_call_log）
+    # 全域 LLM 失败审计日志（geo_llm_call_log）
     LLM_FAILURE_LOG_ENABLED: bool = True
     LLM_FAILURE_LOG_MAX_CHARS: int = 20000
+    # 失败日志物理保留天数；0 表示禁用自动清理
+    LLM_FAILURE_LOG_RETENTION_DAYS: int = Field(default=90, ge=0)
 
     # 分析可靠性：running 卡死的 stale 判定与自动重试上限
     ANALYSIS_STALE_SECONDS: int = 900
@@ -325,6 +330,12 @@ class Settings(BaseSettings):
     # 分析 Agent LLM 最大并发数：仅作用于推荐分类 / 平台洞察 / 品牌情绪的
     # 平台级与品牌级并发；配置为 1 时严格恢复串行执行。
     ANALYSIS_LLM_MAX_CONCURRENCY: int = 4
+    # 品牌情感短语本地校验的最低 LLM 置信度。
+    MIN_SENTIMENT_PHRASE_CONFIDENCE: Decimal = Field(
+        default=Decimal("0.40"),
+        ge=Decimal("0"),
+        le=Decimal("1"),
+    )
 
     # 排名竞争力得分衰减因子 p：指数排名价值 u(r) = p ** (r - 1)。
     # 合法范围 0.5 < p < 1；默认 0.65。配置来源优先级与其它业务键一致：
@@ -386,7 +397,7 @@ class Settings(BaseSettings):
     GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=300, gt=0)
     GEO_GENERATE_OPTIMIZATION_REASON_ENABLED: bool = True
     GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS: int = Field(default=300, gt=0)
-    GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=300, gt=0)
+    GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=600, gt=0)
 
     # 生成域知识库向量服务（素材/竞品向量化；独立于 GEO_GENERATE_LLM_*）
     GEO_GENERATE_KB_BASE_URL: str = ""
@@ -901,6 +912,9 @@ class Settings(BaseSettings):
                 "model": self.AGENT_LLM_MODEL or None,
                 "timeout_seconds": self.AGENT_LLM_TIMEOUT_SECONDS,
                 "max_attempts": self.AGENT_LLM_MAX_ATTEMPTS,
+                "retry_base_seconds": self.AGENT_LLM_RETRY_BASE_SECONDS,
+                "retry_max_delay_seconds": self.AGENT_LLM_RETRY_MAX_DELAY_SECONDS,
+                "retry_jitter_seconds": self.AGENT_LLM_RETRY_JITTER_SECONDS,
                 "has_api_key": bool(self.AGENT_LLM_API_KEY.strip()),
             },
             "scheduler": {

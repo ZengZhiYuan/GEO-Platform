@@ -5,9 +5,12 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, Literal
 
+import httpx
 import pytest
+from openai import APIConnectionError, APIError, APITimeoutError, RateLimitError
 from pydantic import BaseModel, ConfigDict
 
+from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
 from app.geo_generate.services import llm as llm_module
 from app.geo_generate.services.llm import (
     GenerateLlm,
@@ -339,6 +342,158 @@ def test_generate_text_wraps_sdk_failure(monkeypatch: pytest.MonkeyPatch) -> Non
         llm.generate_text(system_prompt="s", user_prompt="u")
 
 
+def _llm_context(**overrides: Any) -> LLMCallContext:
+    values = dict(
+        source=LLMFailureSource.GEO_GENERATE_COMPETITOR_ALIAS,
+        operation="generate_competitor_aliases",
+        biz_type="project",
+        biz_id="5",
+        project_id=5,
+    )
+    values.update(overrides)
+    return LLMCallContext.new(**values)
+
+
+def test_from_settings_records_missing_configuration() -> None:
+    captured = []
+    with pytest.raises(GenerateLlmNotConfiguredError):
+        GenerateLlm.from_settings(
+            make_settings(GEO_GENERATE_LLM_MODEL=""),
+            failure_context=_llm_context(),
+            failure_sink=captured.append,
+        )
+    assert len(captured) == 1
+    assert captured[0].failure_stage == "setup"
+    assert captured[0].error_category == "config"
+    assert captured[0].attempts == 0
+    assert captured[0].source == LLMFailureSource.GEO_GENERATE_COMPETITOR_ALIAS.value
+
+
+def test_from_settings_records_openai_construction_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom(**kwargs: Any) -> None:
+        raise RuntimeError("openai init failed")
+
+    monkeypatch.setattr(llm_module, "OpenAI", _boom)
+    captured = []
+    with pytest.raises(GenerateLlmError):
+        GenerateLlm.from_settings(
+            make_settings(
+                GEO_GENERATE_LLM_BASE_URL=BASE_URL,
+                GEO_GENERATE_LLM_API_KEY=API_KEY,
+                GEO_GENERATE_LLM_MODEL=MODEL,
+            ),
+            failure_context=_llm_context(),
+            failure_sink=captured.append,
+        )
+    assert len(captured) == 1
+    # DB CheckConstraint 只允许 setup / invoke / parse；category 保留 initialization
+    assert captured[0].failure_stage == "setup"
+    assert captured[0].error_category == "initialization"
+    assert captured[0].attempts == 0
+    assert "openai init failed" in captured[0].error_message
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_category"),
+    [
+        (
+            APITimeoutError(httpx.Request("POST", f"{BASE_URL}/chat/completions")),
+            "timeout",
+        ),
+        (
+            RateLimitError(
+                "rate limited",
+                response=httpx.Response(
+                    429, request=httpx.Request("POST", f"{BASE_URL}/chat/completions")
+                ),
+                body=None,
+            ),
+            "rate_limited",
+        ),
+        (
+            APIConnectionError(
+                message="conn", request=httpx.Request("POST", f"{BASE_URL}/chat/completions")
+            ),
+            "network",
+        ),
+        (
+            APIError(
+                message="provider error",
+                request=httpx.Request("POST", f"{BASE_URL}/chat/completions"),
+                body=None,
+            ),
+            "provider",
+        ),
+        (RuntimeError("boom"), "unknown"),
+    ],
+    ids=["timeout", "rate_limited", "network", "provider", "unknown"],
+)
+def test_generate_text_classifies_and_records_sdk_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    expected_category: str,
+) -> None:
+    def _factory(**kwargs: Any) -> FakeOpenAI:
+        client = FakeOpenAI(**kwargs)
+        client.error = error
+        return client
+
+    monkeypatch.setattr(llm_module, "OpenAI", _factory)
+    captured = []
+    llm = GenerateLlm(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=30.0,
+        failure_context=_llm_context(),
+        failure_sink=captured.append,
+    )
+    with pytest.raises(GenerateLlmError):
+        llm.generate_text(system_prompt="s", user_prompt="u")
+    assert len(captured) == 1
+    assert captured[0].failure_stage == "invoke"
+    assert captured[0].error_category == expected_category
+    assert captured[0].attempts == 1
+    # Codex P2：记录 provider / model 与调用起止时间
+    assert captured[0].provider == "openai_compatible"
+    assert captured[0].model == MODEL
+    assert captured[0].started_at is not None
+    assert captured[0].finished_at is not None
+    assert captured[0].started_at <= captured[0].finished_at
+
+
+def test_generate_text_records_empty_content_as_parse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _factory(**kwargs: Any) -> FakeOpenAI:
+        client = FakeOpenAI(**kwargs)
+        client.response_text = "   "
+        return client
+
+    monkeypatch.setattr(llm_module, "OpenAI", _factory)
+    captured = []
+    llm = GenerateLlm(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=30.0,
+        failure_context=_llm_context(),
+        failure_sink=captured.append,
+    )
+    with pytest.raises(GenerateLlmError, match="empty"):
+        llm.generate_text(system_prompt="s", user_prompt="u")
+    assert len(captured) == 1
+    assert captured[0].failure_stage == "parse"
+    assert captured[0].error_category == "parse"
+    assert captured[0].attempts == 1
+    assert captured[0].provider == "openai_compatible"
+    assert captured[0].model == MODEL
+    assert captured[0].started_at is not None
+    assert captured[0].finished_at is not None
+
+
 def test_from_settings_raises_when_unconfigured() -> None:
     settings = make_settings(
         GEO_GENERATE_LLM_BASE_URL="",
@@ -346,7 +501,7 @@ def test_from_settings_raises_when_unconfigured() -> None:
         GEO_GENERATE_LLM_MODEL="",
     )
     with pytest.raises(GenerateLlmNotConfiguredError):
-        GenerateLlm.from_settings(settings)
+        GenerateLlm.from_settings(settings, failure_context=_llm_context())
 
 
 def test_from_settings_builds_client(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -365,7 +520,7 @@ def test_from_settings_builds_client(monkeypatch: pytest.MonkeyPatch) -> None:
         GEO_GENERATE_LLM_MODEL=MODEL,
         GEO_GENERATE_LLM_TIMEOUT_SECONDS=45,
     )
-    llm = GenerateLlm.from_settings(settings)
+    llm = GenerateLlm.from_settings(settings, failure_context=_llm_context())
     text = llm.generate_text(system_prompt="s", user_prompt="u")
 
     assert text == "# 品牌知识\n\n内容"

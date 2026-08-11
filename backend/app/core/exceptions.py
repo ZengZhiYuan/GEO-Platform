@@ -38,13 +38,16 @@ class BusinessException(Exception):
 
 
 def _json_safe(value: Any) -> Any:
-    """将校验错误细节转为可 JSON 序列化结构（处理 bytes 等）。"""
+    """将校验错误细节转为可 JSON 序列化结构（处理 bytes、异常对象等）。"""
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     if isinstance(value, dict):
         return {str(key): _json_safe(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_json_safe(item) for item in value]
+    if isinstance(value, Exception):
+        # Pydantic 校验器抛出的 ValueError 会出现在 ctx.error 中
+        return str(value)
     return value
 
 

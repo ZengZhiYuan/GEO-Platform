@@ -35,10 +35,10 @@ def fake_oss(client):
 
 @pytest.fixture
 def fake_llm(client):
-    """注入 Fake GenerateLlm；默认返回含全部模板标题的整份 md。"""
+    """注入 Fake GenerateLlm 懒工厂；默认返回含全部模板标题的整份 md。"""
     from unittest.mock import Mock
 
-    from app.geo_generate.api.deps import get_generate_llm
+    from app.geo_generate.api.deps import get_generate_llm_factory
     from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
     from app.geo_generate.services.knowledge_md import render_knowledge_markdown
     from app.main import app
@@ -50,7 +50,10 @@ def fake_llm(client):
     llm.generate_text = Mock(
         return_value=render_knowledge_markdown(KNOWLEDGE_TEMPLATE, content_by_key)
     )
-    app.dependency_overrides[get_generate_llm] = lambda: llm
+    # 覆盖返回懒工厂（外层无参），避免 FastAPI 把 factory 的 context 参数分析成 query 参数
+    app.dependency_overrides[get_generate_llm_factory] = lambda: (
+        lambda context: llm
+    )
     return llm
 
 

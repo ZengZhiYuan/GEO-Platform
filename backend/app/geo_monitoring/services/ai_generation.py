@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.exceptions import BusinessException
+from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
 from app.core.sync_async import run_coroutine_sync
 from app.geo_monitoring.agents.llm import (
     AgentLLMClient,
@@ -121,10 +122,18 @@ def _build_ai_generation_llm_client(
         provider=base_config.provider,
         timeout_seconds=float(cfg.AI_GENERATION_TIMEOUT_SECONDS),
         max_attempts=cfg.AI_GENERATION_MAX_ATTEMPTS,
+        retry_base_seconds=base_config.retry_base_seconds,
+        retry_max_delay_seconds=base_config.retry_max_delay_seconds,
+        retry_jitter_seconds=base_config.retry_jitter_seconds,
         max_input_chars=cfg.AI_GENERATION_MAX_INPUT_CHARS,
         temperature=base_config.temperature,
     )
-    return create_agent_llm_client(generation_config)
+    # 默认客户端接共享失败 sink：生产失败同样落统一审计日志
+    from app.core.llm_failure_log import build_llm_failure_sink
+
+    return create_agent_llm_client(
+        generation_config, failure_sink=build_llm_failure_sink(settings)
+    )
 
 
 def _with_generation_method(
@@ -154,13 +163,28 @@ async def _generate_structured(
     output_schema: type,
     agent_code: str,
     extra_body: dict[str, Any] | None = None,
+    project_id: int | None = None,
+    tenant_id: int | None = None,
 ) -> AgentLLMResult | AgentLLMFailure:
+    # 无持久业务实体时以调用自身的 call_id 作为 biz_id
+    call_id = str(uuid.uuid4())
+    context = LLMCallContext(
+        call_id=call_id,
+        request_id=f"ai-gen-{uuid.uuid4().hex[:12]}",
+        source=LLMFailureSource.GEO_MONITORING_AI_GENERATION,
+        operation=agent_code,
+        biz_type="project" if project_id is not None else "ai_generation_request",
+        biz_id=str(project_id) if project_id is not None else call_id,
+        project_id=project_id,
+        tenant_id=tenant_id,
+    )
     request = AgentLLMRequest(
         template_key=template_key,
         variables=variables,
         output_schema=output_schema,
         agent_code=agent_code,
-        request_id=f"ai-gen-{uuid.uuid4().hex[:12]}",
+        request_id=context.request_id,
+        failure_context=context,
         extra_body=extra_body,
     )
     return await client.generate_structured(request)
@@ -205,10 +229,18 @@ def _require_competitors_llm_client(
         provider=base_config.provider,
         timeout_seconds=float(cfg.AI_GENERATION_TIMEOUT_SECONDS),
         max_attempts=cfg.AI_GENERATION_MAX_ATTEMPTS,
+        retry_base_seconds=base_config.retry_base_seconds,
+        retry_max_delay_seconds=base_config.retry_max_delay_seconds,
+        retry_jitter_seconds=base_config.retry_jitter_seconds,
         max_input_chars=cfg.AI_GENERATION_MAX_INPUT_CHARS,
         temperature=base_config.temperature,
     )
-    return create_agent_llm_client(generation_config)
+    # 默认客户端接共享失败 sink：生产失败同样落统一审计日志
+    from app.core.llm_failure_log import build_llm_failure_sink
+
+    return create_agent_llm_client(
+        generation_config, failure_sink=build_llm_failure_sink(settings)
+    )
 
 
 def _normalize_key(value: str | None) -> str | None:
@@ -276,6 +308,8 @@ def generate_brand_words(
     *,
     settings: Settings | None = None,
     llm_client: AgentLLMClient | None = None,
+    project_id: int | None = None,
+    tenant_id: int | None = None,
 ) -> dict[str, Any]:
     client = _build_ai_generation_llm_client(settings, llm_client=llm_client)
     if client is not None:
@@ -293,6 +327,8 @@ def generate_brand_words(
                     output_schema=AiBrandWordsLLMOutput,
                     agent_code="generate_brand_words",
                     extra_body=_enable_thinking_extra_body(payload.enable_thinking),
+                    project_id=project_id,
+                    tenant_id=tenant_id,
                 )
             )
         except Exception as exc:
@@ -370,6 +406,8 @@ def generate_competitors(
     *,
     settings: Settings | None = None,
     llm_client: AgentLLMClient | None = None,
+    project_id: int | None = None,
+    tenant_id: int | None = None,
 ) -> dict[str, Any]:
     client = _require_competitors_llm_client(settings, llm_client=llm_client)
     try:
@@ -386,6 +424,8 @@ def generate_competitors(
                 output_schema=AiCompetitorsLLMOutput,
                 agent_code="generate_competitors",
                 extra_body=_enable_thinking_extra_body(payload.enable_thinking),
+                project_id=project_id,
+                tenant_id=tenant_id,
             )
         )
     except BusinessException:
@@ -562,6 +602,8 @@ def generate_questions(
     *,
     settings: Settings | None = None,
     llm_client: AgentLLMClient | None = None,
+    project_id: int | None = None,
+    tenant_id: int | None = None,
 ) -> dict[str, Any]:
     templates: list[PromptLibrary] = []
     if payload.is_use_model:
@@ -592,6 +634,8 @@ def generate_questions(
                     output_schema=AiQuestionsLLMOutput,
                     agent_code="generate_questions",
                     extra_body=_enable_thinking_extra_body(payload.enable_thinking),
+                    project_id=project_id,
+                    tenant_id=tenant_id,
                 )
             )
         except Exception as exc:
@@ -623,8 +667,14 @@ def generate_brand_words_for_project(
     settings: Settings | None = None,
     llm_client: AgentLLMClient | None = None,
 ) -> dict[str, Any]:
-    project_service.get_project(db, project_id)
-    return generate_brand_words(payload, settings=settings, llm_client=llm_client)
+    project = project_service.get_project(db, project_id)
+    return generate_brand_words(
+        payload,
+        settings=settings,
+        llm_client=llm_client,
+        project_id=project.id,
+        tenant_id=project.tenant_id,
+    )
 
 
 def generate_competitors_for_project(
@@ -635,8 +685,14 @@ def generate_competitors_for_project(
     settings: Settings | None = None,
     llm_client: AgentLLMClient | None = None,
 ) -> dict[str, Any]:
-    project_service.get_project(db, project_id)
-    return generate_competitors(payload, settings=settings, llm_client=llm_client)
+    project = project_service.get_project(db, project_id)
+    return generate_competitors(
+        payload,
+        settings=settings,
+        llm_client=llm_client,
+        project_id=project.id,
+        tenant_id=project.tenant_id,
+    )
 
 
 def generate_questions_for_project(
@@ -647,5 +703,12 @@ def generate_questions_for_project(
     settings: Settings | None = None,
     llm_client: AgentLLMClient | None = None,
 ) -> dict[str, Any]:
-    project_service.get_project(db, project_id)
-    return generate_questions(db, payload, settings=settings, llm_client=llm_client)
+    project = project_service.get_project(db, project_id)
+    return generate_questions(
+        db,
+        payload,
+        settings=settings,
+        llm_client=llm_client,
+        project_id=project.id,
+        tenant_id=project.tenant_id,
+    )
