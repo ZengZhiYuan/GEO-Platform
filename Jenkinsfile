@@ -244,7 +244,6 @@ docker build \
                         'worker-analysis',
                         'worker-report',
                         'worker-analytics-cache',
-                        'worker-geo-generate',
                         'scheduler',
                     ]
                     env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')
