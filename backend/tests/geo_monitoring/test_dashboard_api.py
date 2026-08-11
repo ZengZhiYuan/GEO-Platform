@@ -5727,6 +5727,653 @@ def observation_golden_project(client, session_factory):
     shutdown_id_generator()
 
 
+def _add_competitor_preview_observation(
+    db,
+    *,
+    run,
+    prompt,
+    collected_at,
+    mentioned_scopes,
+    platform_code: str = "qwen",
+) -> None:
+    """写入一条成功有效 Observation 及其品牌提及事实与成功分析状态。"""
+    obs = Observation(
+        id=next_segment_id(),
+        project_id=run.project_id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code=platform_code,
+        status="success",
+        is_valid=True,
+        contains_brand=False,
+        raw_text="竞品预览回答",
+        normalized_text="竞品预览回答",
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        collected_at=collected_at,
+    )
+    db.add(obs)
+    db.flush()
+    db.add(
+        ObservationAnalysisState(
+            id=next_segment_id(),
+            observation_id=obs.id,
+            observation_brand_id=None,
+            analyzer_code="brand",
+            status="success",
+            analysis_version=CURRENT_NORMALIZATION_VERSION,
+        )
+    )
+    for scope in mentioned_scopes:
+        db.add(
+            ObservationBrand(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                run_brand_scope_id=scope.id,
+                is_mentioned=True,
+                mention_count=1,
+                first_position=0,
+                rank_no=1,
+                sentiment_label="positive",
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
+            )
+        )
+
+
+def _seed_dashboard_competitor_preview_prompt_filter_scope(
+    session_factory, *, run_day: datetime | None = None
+) -> dict[str, Any]:
+    """目标 + 六个 active 竞品、两问题 A/B、单个 official Run 的竞品预览筛选夹具。
+
+    事实分布：Prompt A 一条成功 Observation（提及目标 + 竞品 A），Prompt B 一条成功
+    Observation（提及目标 + 竞品 B）；其余竞品不写提及事实，验证有样本时返回零提及行。
+    run_day 用于缓存契约测试构造标准时间窗内的 Run，默认固定 2026-07-20。
+    """
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        project = MonitorProject(
+            project_name="cp-prompt-filter",
+            status="active",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌CP",
+            brand_type="target",
+            status="active",
+        )
+        db.add(target)
+        db.flush()
+        competitors = [
+            Brand(
+                project_id=project.id,
+                brand_name=f"竞品CP{index}",
+                brand_type="competitor",
+                status="active",
+            )
+            for index in range(1, 7)
+        ]
+        db.add_all(competitors)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="cp-filter",
+            version_no="v1",
+            status="active",
+            prompt_count=2,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompts = [
+            Prompt(
+                prompt_set_id=prompt_set.id,
+                prompt_code=f"cpf{index}",
+                prompt_text="竞品预览问题",
+                contains_brand=False,
+                enabled=True,
+                sort_order=index,
+            )
+            for index in range(2)
+        ]
+        db.add_all(prompts)
+        db.flush()
+        db.add(
+            AIPlatform(
+                platform_code="qwen",
+                platform_name="通义",
+                adapter_type="openai_compatible",
+                enabled=True,
+            )
+        )
+        db.flush()
+        day = run_day or datetime(2026, 7, 20, 10, 0, 0)
+        run = MonitorRun(
+            run_no="CPF-1",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            brand_scope_version="bs-v1",
+            collection_source="official",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=day,
+            finished_at=day,
+            total_tasks=2,
+            expected_query_count=2,
+            succeeded_tasks=2,
+            valid_answer_count=2,
+        )
+        db.add(run)
+        db.flush()
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        scope_by_brand_id = {
+            scope.configured_brand_id_snapshot: scope for scope in scopes
+        }
+        _add_competitor_preview_observation(
+            db,
+            run=run,
+            prompt=prompts[0],
+            collected_at=day,
+            mentioned_scopes=[
+                scope_by_brand_id[target.id],
+                scope_by_brand_id[competitors[0].id],
+            ],
+        )
+        _add_competitor_preview_observation(
+            db,
+            run=run,
+            prompt=prompts[1],
+            collected_at=day,
+            mentioned_scopes=[
+                scope_by_brand_id[target.id],
+                scope_by_brand_id[competitors[1].id],
+            ],
+        )
+        db.add(
+            PlatformInsight(
+                id=next_segment_id(),
+                run_id=run.id,
+                platform_code="qwen",
+                insight_code="platform_summary",
+                analysis_version=1,
+                status="success",
+                content_json={"risk": "low", "insights": {"summary": "ok"}},
+            )
+        )
+        db.commit()
+        return {
+            "project_id": project.id,
+            "run_id": run.id,
+            "prompt_a_id": prompts[0].id,
+            "prompt_b_id": prompts[1].id,
+            "target_brand_id": target.id,
+            "competitor_a_id": competitors[0].id,
+            "competitor_b_id": competitors[1].id,
+            "configured_brand_ids": [target.id, *(c.id for c in competitors)],
+        }
+
+
+def _mention_rate_by_brand(overview: dict[str, Any]) -> dict[int, tuple[str | None, int | None]]:
+    rows = overview["competitor_preview"]["boards"]["mention_rate"]
+    return {
+        row["brand_id"]: (row["mention_rate"], row["mention_count"])
+        for row in rows
+    }
+
+
+def test_dashboard_overview_competitor_preview_filters_prompt_ids_and_returns_all_configured_brands(
+    client, session_factory
+):
+    """竞品预览随 prompt_ids 并集重聚合，并返回目标 + 全部 active 竞品（不截断 Top 5）。"""
+    seeded = _seed_dashboard_competitor_preview_prompt_filter_scope(session_factory)
+    base = f"/api/geo-monitoring/projects/{seeded['project_id']}/dashboard/overview"
+    a = client.get(
+        base,
+        params=[("run_id", seeded["run_id"]), ("prompt_ids", seeded["prompt_a_id"])],
+    ).json()["data"]
+    b = client.get(
+        base,
+        params=[("run_id", seeded["run_id"]), ("prompt_ids", seeded["prompt_b_id"])],
+    ).json()["data"]
+    both = client.get(
+        base,
+        params=[
+            ("run_id", seeded["run_id"]),
+            ("prompt_ids", seeded["prompt_a_id"]),
+            ("prompt_ids", seeded["prompt_b_id"]),
+        ],
+    ).json()["data"]
+
+    a_rates = _mention_rate_by_brand(a)
+    b_rates = _mention_rate_by_brand(b)
+    both_rates = _mention_rate_by_brand(both)
+    assert a_rates[seeded["competitor_a_id"]] == ("1.0000", 1)
+    assert a_rates[seeded["competitor_b_id"]] == ("0.0000", 0)
+    assert b_rates[seeded["competitor_a_id"]] == ("0.0000", 0)
+    assert b_rates[seeded["competitor_b_id"]] == ("1.0000", 1)
+    assert both_rates[seeded["competitor_a_id"]] == ("0.5000", 1)
+    assert both_rates[seeded["competitor_b_id"]] == ("0.5000", 1)
+    assert set(both_rates) == set(seeded["configured_brand_ids"])
+    assert len(both_rates) == 7
+
+    # 未传 prompt_ids：保持全问题聚合基线（与 A+B 并集同值，但走无筛选路径）。
+    no_filter = client.get(
+        base, params=[("run_id", seeded["run_id"])]
+    ).json()["data"]
+    no_filter_rates = _mention_rate_by_brand(no_filter)
+    assert no_filter_rates[seeded["competitor_a_id"]] == ("0.5000", 1)
+    assert no_filter_rates[seeded["competitor_b_id"]] == ("0.5000", 1)
+
+    # B+A 与 A+B 共享规范化缓存键，返回字典一致。
+    both_reversed = client.get(
+        base,
+        params=[
+            ("run_id", seeded["run_id"]),
+            ("prompt_ids", seeded["prompt_b_id"]),
+            ("prompt_ids", seeded["prompt_a_id"]),
+        ],
+    ).json()["data"]
+    assert _mention_rate_by_brand(both_reversed) == both_rates
+
+    # 无效 Prompt 归一为空问题范围，不回退全量：配置品牌行保留且提及率为 None。
+    invalid = client.get(
+        base,
+        params=[("run_id", seeded["run_id"]), ("prompt_ids", 999999)],
+    ).json()["data"]
+    invalid_rates = _mention_rate_by_brand(invalid)
+    assert set(invalid_rates) == set(seeded["configured_brand_ids"])
+    assert all(rate is None for rate, _ in invalid_rates.values())
+
+    # is_target 只标记目标品牌。
+    rows = both["competitor_preview"]["boards"]["mention_rate"]
+    by_brand_id = {row["brand_id"]: row for row in rows}
+    assert by_brand_id[seeded["target_brand_id"]]["is_target"] is True
+    assert all(
+        row["is_target"] is False
+        for row in rows
+        if row["brand_id"] != seeded["target_brand_id"]
+    )
+
+    # 三层稳定排序：mention_rate 降序 → mention_count 降序 → brand_id 升序。
+    sort_keys = [
+        (
+            -(Decimal(row["mention_rate"] or "0")),
+            -int(row["mention_count"]),
+            int(row["brand_id"]),
+        )
+        for row in rows
+    ]
+    assert sort_keys == sorted(sort_keys)
+
+
+def _seed_dashboard_competitor_preview_daily_latest_scope(session_factory) -> dict[str, Any]:
+    """daily_latest 组合夹具：qwen + deepseek 两平台、问题 A/B、两日两 Run。
+
+    - Run1（07-20）：qwen × Prompt A（提及目标 + 竞品 A）、deepseek × Prompt B（提及目标 + 竞品 B）
+    - Run2（07-21）：qwen × Prompt B（提及目标 + 竞品 B）
+    """
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        project = MonitorProject(
+            project_name="cp-daily-latest",
+            status="active",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌DL",
+            brand_type="target",
+            status="active",
+        )
+        db.add(target)
+        db.flush()
+        competitors = [
+            Brand(
+                project_id=project.id,
+                brand_name=f"竞品DL{index}",
+                brand_type="competitor",
+                status="active",
+            )
+            for index in range(1, 3)
+        ]
+        db.add_all(competitors)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="cp-dl-set",
+            version_no="v1",
+            status="active",
+            prompt_count=2,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompts = [
+            Prompt(
+                prompt_set_id=prompt_set.id,
+                prompt_code=f"cpdl{index}",
+                prompt_text="竞品预览问题",
+                contains_brand=False,
+                enabled=True,
+                sort_order=index,
+            )
+            for index in range(2)
+        ]
+        db.add_all(prompts)
+        db.flush()
+        for code in ("qwen", "deepseek"):
+            db.add(
+                AIPlatform(
+                    platform_code=code,
+                    platform_name=code,
+                    adapter_type="openai_compatible",
+                    enabled=True,
+                )
+            )
+        db.flush()
+        day1 = datetime(2026, 7, 20, 10, 0, 0)
+        day2 = datetime(2026, 7, 21, 10, 0, 0)
+
+        def _make_run(run_no, day, total_tasks, valid_count):
+            run = MonitorRun(
+                run_no=run_no,
+                project_id=project.id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                brand_scope_version="bs-v1",
+                collection_source="official",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+                metric_version=CURRENT_METRIC_VERSION,
+                fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                fact_integrity_status="passed",
+                platform_codes=["qwen", "deepseek"],
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                completed_at=day,
+                finished_at=day,
+                total_tasks=total_tasks,
+                expected_query_count=total_tasks,
+                succeeded_tasks=total_tasks,
+                valid_answer_count=valid_count,
+            )
+            db.add(run)
+            db.flush()
+            return run
+
+        run1 = _make_run("CPDL-1", day1, total_tasks=2, valid_count=2)
+        run2 = _make_run("CPDL-2", day2, total_tasks=1, valid_count=1)
+        for run in (run1, run2):
+            scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+            scope_by_brand_id = {
+                scope.configured_brand_id_snapshot: scope for scope in scopes
+            }
+            db.add(
+                PlatformInsight(
+                    id=next_segment_id(),
+                    run_id=run.id,
+                    platform_code="qwen",
+                    insight_code="platform_summary",
+                    analysis_version=1,
+                    status="success",
+                    content_json={"risk": "low", "insights": {"summary": "ok"}},
+                )
+            )
+            if run.id == run1.id:
+                _add_competitor_preview_observation(
+                    db,
+                    run=run,
+                    prompt=prompts[0],
+                    collected_at=day1,
+                    platform_code="qwen",
+                    mentioned_scopes=[
+                        scope_by_brand_id[target.id],
+                        scope_by_brand_id[competitors[0].id],
+                    ],
+                )
+                _add_competitor_preview_observation(
+                    db,
+                    run=run,
+                    prompt=prompts[1],
+                    collected_at=day1,
+                    platform_code="deepseek",
+                    mentioned_scopes=[
+                        scope_by_brand_id[target.id],
+                        scope_by_brand_id[competitors[1].id],
+                    ],
+                )
+            else:
+                _add_competitor_preview_observation(
+                    db,
+                    run=run,
+                    prompt=prompts[1],
+                    collected_at=day2,
+                    platform_code="qwen",
+                    mentioned_scopes=[
+                        scope_by_brand_id[target.id],
+                        scope_by_brand_id[competitors[1].id],
+                    ],
+                )
+        db.commit()
+        return {
+            "project_id": project.id,
+            "prompt_a_id": prompts[0].id,
+            "prompt_b_id": prompts[1].id,
+            "competitor_a_id": competitors[0].id,
+            "competitor_b_id": competitors[1].id,
+        }
+
+
+def test_dashboard_overview_competitor_preview_daily_latest_with_platform_and_prompt_filters(
+    client, session_factory
+):
+    """竞品榜同时服从 daily_latest 时间范围、platform_codes 与 prompt_ids 的交集。"""
+    seeded = _seed_dashboard_competitor_preview_daily_latest_scope(session_factory)
+    base = f"/api/geo-monitoring/projects/{seeded['project_id']}/dashboard/overview"
+    period = {"start_at": "2026-07-20T00:00:00", "end_at": "2026-07-21T23:59:59"}
+
+    # 两日两 Run、全平台、无问题筛选：分母为 3 条自然样本。
+    full = client.get(base, params=period).json()["data"]
+    full_rates = _mention_rate_by_brand(full)
+    assert full_rates[seeded["competitor_a_id"]] == ("0.3333", 1)
+    assert full_rates[seeded["competitor_b_id"]] == ("0.6667", 2)
+
+    # 平台交集：仅 qwen 两日样本（分母 2）。
+    qwen = client.get(
+        base, params={**period, "platform_codes": "qwen"}
+    ).json()["data"]
+    qwen_rates = _mention_rate_by_brand(qwen)
+    assert qwen_rates[seeded["competitor_a_id"]] == ("0.5000", 1)
+    assert qwen_rates[seeded["competitor_b_id"]] == ("0.5000", 1)
+
+    # 平台 ∩ Prompt 交集：仅 Run1 的 qwen × Prompt A 样本（分母 1）。
+    qwen_a = client.get(
+        base,
+        params=[
+            ("start_at", "2026-07-20T00:00:00"),
+            ("end_at", "2026-07-21T23:59:59"),
+            ("platform_codes", "qwen"),
+            ("prompt_ids", seeded["prompt_a_id"]),
+        ],
+    ).json()["data"]
+    qwen_a_rates = _mention_rate_by_brand(qwen_a)
+    assert qwen_a_rates[seeded["competitor_a_id"]] == ("1.0000", 1)
+    assert qwen_a_rates[seeded["competitor_b_id"]] == ("0.0000", 0)
+
+
+def test_dashboard_overview_competitor_preview_cross_project_prompt_is_empty_scope(
+    client, session_factory
+):
+    """跨项目 Prompt 归一为空问题范围：保留配置品牌行且 mention_rate=None，不回退全量。"""
+    seeded = _seed_dashboard_competitor_preview_prompt_filter_scope(session_factory)
+    with session_factory() as db:
+        other = MonitorProject(
+            project_name="cp-other",
+            status="active",
+            timezone="Asia/Shanghai",
+        )
+        db.add(other)
+        db.flush()
+        other_set = PromptSet(
+            project_id=other.id,
+            set_name="cp-other-set",
+            version_no="v1",
+            status="active",
+            prompt_count=1,
+        )
+        db.add(other_set)
+        db.flush()
+        other_prompt = Prompt(
+            prompt_set_id=other_set.id,
+            prompt_code="other1",
+            prompt_text="其他项目问题",
+            contains_brand=False,
+            enabled=True,
+            sort_order=0,
+        )
+        db.add(other_prompt)
+        db.commit()
+        other_prompt_id = other_prompt.id
+
+    data = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/dashboard/overview",
+        params=[("run_id", seeded["run_id"]), ("prompt_ids", other_prompt_id)],
+    ).json()["data"]
+    rates = _mention_rate_by_brand(data)
+    assert set(rates) == set(seeded["configured_brand_ids"])
+    assert all(rate is None for rate, _ in rates.values())
+    # KPI 与竞品榜使用同一空问题范围。
+    assert data["kpis"]["brand_mention_rate"] is None
+
+
+class _FakeCacheRedis:
+    """Analytics cache 内存替身：仅记录 get/set 调用与键。"""
+
+    def __init__(self) -> None:
+        self._strings: dict[str, str] = {}
+        self.get_calls: list[str] = []
+        self.set_calls: list[dict[str, Any]] = []
+
+    def get(self, key: str) -> str | None:
+        self.get_calls.append(key)
+        return self._strings.get(key)
+
+    def set(self, key: str, value: str, *, ex: int | None = None, nx: bool = False) -> bool:
+        self.set_calls.append({"key": key, "value": value, "ex": ex, "nx": nx})
+        self._strings[key] = value
+        return True
+
+
+def test_dashboard_overview_competitor_preview_filtered_requests_share_normalized_cache_keys(
+    client, session_factory, monkeypatch
+):
+    """标准时间窗下带 prompt_ids 的 Overview 请求参与 cache-aside 且按规范化键隔离：
+
+    - 相同 Prompt 集（参数顺序不同）复用同一规范化缓存键：A+B 与 B+A 命中同一键；
+    - 不同 Prompt 集使用不同缓存键：A 与 B 互不命中；
+    - 未筛选请求与筛选请求不共享缓存键。
+    """
+    from datetime import datetime as _datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from app.geo_monitoring.services import analytics_cache as analytics_cache_module
+    from app.geo_monitoring.services.analytics_cache import (
+        AnalyticsCache,
+        standard_window_bounds,
+    )
+    from tests.test_config import make_settings
+
+    run_day = _datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None) - timedelta(
+        days=1
+    )
+    seeded = _seed_dashboard_competitor_preview_prompt_filter_scope(
+        session_factory, run_day=run_day
+    )
+    fake = _FakeCacheRedis()
+    enabled = make_settings(
+        ANALYTICS_CACHE_ENABLED=True,
+        ANALYTICS_CACHE_REDIS_HOST="cache.example.test",
+        ANALYTICS_CACHE_REDIS_PORT=6379,
+        ANALYTICS_CACHE_REDIS_DATABASE=0,
+        ANALYTICS_CACHE_REDIS_USERNAME="cache-user",
+        ANALYTICS_CACHE_REDIS_PASSWORD="cache-secret",
+        ANALYTICS_CACHE_REDIS_TIMEOUT_MS=10000,
+        ANALYTICS_CACHE_REDIS_SSL_ENABLED=False,
+        ANALYTICS_CACHE_TTL_SECONDS=604800,
+        ANALYTICS_CACHE_LOCK_SECONDS=300,
+    )
+    monkeypatch.setattr(analytics_cache_module, "global_settings", enabled)
+    monkeypatch.setattr(
+        analytics_cache_module,
+        "get_analytics_cache",
+        lambda settings=None: AnalyticsCache(client=fake, settings=settings or enabled),
+    )
+    base = f"/api/geo-monitoring/projects/{seeded['project_id']}/dashboard/overview"
+    start, end = standard_window_bounds(
+        "Asia/Shanghai", 30, now=_datetime.now(ZoneInfo("Asia/Shanghai"))
+    )
+    window = [("start_at", start.isoformat()), ("end_at", end.isoformat())]
+
+    # 未筛选：第一次 miss 并 set，第二次命中 —— 普通 cache-aside 行为不变。
+    assert client.get(base, params=window).json()["code"] == 0
+    assert client.get(base, params=window).json()["code"] == 0
+    assert len(fake.get_calls) == 2
+    assert len(fake.set_calls) == 1
+
+    # Prompt A 重复两次：miss + set 后命中。
+    prompt_a = [("prompt_ids", seeded["prompt_a_id"])]
+    assert client.get(base, params=[*window, *prompt_a]).json()["code"] == 0
+    assert client.get(base, params=[*window, *prompt_a]).json()["code"] == 0
+    assert len(fake.get_calls) == 4
+    assert len(fake.set_calls) == 2
+
+    # Prompt B：与 A 使用不同缓存键（新 miss 并 set）。
+    prompt_b = [("prompt_ids", seeded["prompt_b_id"])]
+    assert client.get(base, params=[*window, *prompt_b]).json()["code"] == 0
+    assert len(fake.get_calls) == 5
+    assert len(fake.set_calls) == 3
+    assert fake.get_calls[4] != fake.get_calls[2]  # B 与 A 不共享键
+    assert fake.get_calls[0] != fake.get_calls[2]  # 未筛选与筛选不共享键
+
+    # A+B 与 B+A（参数顺序不同）：共享同一规范化缓存键，第二次直接命中。
+    both_ab = [
+        ("prompt_ids", seeded["prompt_a_id"]),
+        ("prompt_ids", seeded["prompt_b_id"]),
+    ]
+    first_both = client.get(base, params=[*window, *both_ab]).json()["data"]
+    assert len(fake.get_calls) == 6
+    assert len(fake.set_calls) == 4
+    both_ba = [
+        ("prompt_ids", seeded["prompt_b_id"]),
+        ("prompt_ids", seeded["prompt_a_id"]),
+    ]
+    second_both = client.get(base, params=[*window, *both_ba]).json()["data"]
+    assert len(fake.get_calls) == 7
+    assert len(fake.set_calls) == 4
+    assert fake.get_calls[6] == fake.get_calls[5]  # B+A 命中 A+B 的键
+    # 命中返回同一业务载荷（数据层 datetime 经缓存序列化会丢失微秒，
+    # 因此比较不含时间字段的业务部分：run_id / KPI / 竞品榜）。
+    assert first_both["run_id"] == second_both["run_id"]
+    assert first_both["kpis"] == second_both["kpis"]
+    assert first_both["competitor_preview"] == second_both["competitor_preview"]
+
+
 def test_dashboard_analysis_and_daily_trend_share_metric_triplet(
     client, session_factory
 ):
