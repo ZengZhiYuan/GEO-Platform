@@ -18,3 +18,4 @@ def test_skeleton_settings_defaults():
     assert settings.GEO_GENERATE_SKELETON_AGENT_MAX_STEPS == 100
     assert settings.GEO_GENERATE_SKELETON_LLM_MODEL == ""
     assert settings.GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS == 30
+    assert settings.GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS == 1800
