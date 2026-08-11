@@ -25,7 +25,7 @@
 | 文件 | 动作 | 职责 |
 | --- | --- | --- |
 | `backend/app/geo_generate/services/error_summary.py` | Create | 构造 / 投影 / 旧文本兼容 |
-| `backend/alembic/versions/20260811_0040-geo_generate_0006_error_summary_json.py` | Create | 三表列迁移（文件名以当时 heads 为准微调） |
+| `backend/alembic/versions/20260811_0041-geo_generate_0006_error_summary_json.py` | Create | 三表列迁移（合并 test 后顺延 0041，接 `geo_monitoring_0040`） |
 | `backend/app/geo_generate/models.py` | Modify | 三模型字段 |
 | `backend/app/geo_generate/repositories/articles.py` | Modify | `error_summary: dict` |
 | `backend/app/geo_generate/repositories/optimization_analyses.py` | Modify | fail 写 JSON |
@@ -120,7 +120,7 @@ EOF
 ### Task 2: Alembic migration
 
 **Files:**
-- Create: `backend/alembic/versions/20260811_0040-geo_generate_0006_error_summary_json.py`（revision id / down_revision 以 `alembic heads` 为准）
+- Create: `backend/alembic/versions/20260811_0041-geo_generate_0006_error_summary_json.py`（revision id / down_revision 以 `alembic heads` 为准）
 - Modify: 无业务代码（本任务只 migration）
 
 **Interfaces:**
@@ -148,7 +148,7 @@ backend/.venv/bin/alembic -c backend/alembic.ini upgrade head --sql | head -n 20
 - [ ] **Step 3: Commit**（仅用户要求时）
 
 ```bash
-git add backend/alembic/versions/20260811_0040-geo_generate_0006_error_summary_json.py
+git add backend/alembic/versions/20260811_0041-geo_generate_0006_error_summary_json.py
 git commit -m "$(cat <<'EOF'
 feat(geo-generate): migrate worker error_summary to JSON
 
