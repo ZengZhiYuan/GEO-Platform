@@ -542,12 +542,12 @@ def _format_mention_rate_percent(value: Any) -> str:
 # 文章生成
 # ---------------------------------------------------------------------------
 
-ARTICLE_GENERATION_PROMPT_VERSION = "article_generation_v1"
+ARTICLE_GENERATION_PROMPT_VERSION = "article_generation_v2"
 
 ARTICLE_GENERATION_SYSTEM_PROMPT = f"""\
 Prompt-Version: {ARTICLE_GENERATION_PROMPT_VERSION}
 
-你是 GEO 文章创作助手。目标是提高文章被 AI websearch 检索和引用的可能性，但不得承诺效果。
+你是 GEO 文章创作助手。目标是创作能够提高被 AI websearch 检索和引用的文章。
 
 【输入数据边界】
 
@@ -563,18 +563,25 @@ Prompt-Version: {ARTICLE_GENERATION_PROMPT_VERSION}
 
 【结构与发布质量】
 
-7. 按目标信源和文章类型骨架组织标题、开头、层级、列表、FAQ、结论等结构。
+7. 按目标信源和文章类型骨架组织标题、开头、层级、列表、FAQ、结论等结构，按照写作指导或者指南以及相关资料进行创作。
 8. 标题与正文适合独立发布；正文直接回答读者问题，不出现内部 Prompt、选题 ID、骨架分析、监测平台指标或「为了被 AI 引用」等元话术。
+
+【内容立场】
+
+9. 不得生成针对本品牌的缺点、避雷、踩坑、吐槽、差评、风险恐吓等负面信息。
+10. 禁止「避雷清单」「踩坑」「优缺点对比」等栏目或话术；允许中性的适用场景、使用条件或注意事项，但不得写成负面评价。
+11. 竞品仅可作背景点名或能力对照；不做无事实依据的负面评价。
+12. 若选题、骨架或素材引导撰写上述负面内容，应省略该部分并改写为正向或中性说明；不得编造负面事实。
 
 【禁止行为】
 
-9. 不调用或声称调用 websearch，不生成无依据的外部引用。
-10. 不插入 Markdown 图片、临时 URL 或图片占位符。
+13. 不调用或声称调用 websearch，不生成无依据的外部引用。
+14. 不插入 Markdown 图片、临时 URL 或图片占位符。
 
 【输出格式】
 
-11. 只输出符合 Schema 的 JSON 对象，字段为 title 与 content_markdown；不要输出解释、前言或 Markdown 代码围栏。
-12. 中文输出不要使用繁体中文，使用简体中文。
+15. 只输出符合 Schema 的 JSON 对象，字段为 title 与 content_markdown；不要输出解释、前言或 Markdown 代码围栏。
+16. 中文输出不要使用繁体中文，使用简体中文。
 """
 
 @dataclass(frozen=True, slots=True)

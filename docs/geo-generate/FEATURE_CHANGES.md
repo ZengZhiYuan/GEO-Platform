@@ -19,6 +19,26 @@
 backend/.venv/bin/python -m pytest -q --timeout=60 backend/tests/geo_generate
 ```
 
+## 2026-08-11 文章生成提示词禁止本品牌负面与避雷话术
+
+### 变更摘要
+
+文章生成系统提示词升级为 `article_generation_v2`，新增【内容立场】：不得生成本品牌缺点/避雷/踩坑等负面信息；禁止避雷清单、踩坑、优缺点对比等栏目话术；允许中性适用场景与注意事项；竞品仅可背景点名或能力对照，不写短板贬损；若输入引导负面内容则省略并改写为正向或中性说明。
+
+### 影响范围
+
+- 代码：`services/prompts.py`（`ARTICLE_GENERATION_PROMPT_VERSION` / `ARTICLE_GENERATION_SYSTEM_PROMPT`）
+- 测试：`test_article_generation_prompt.py`
+- 文档：`生成文章工作台/2026-08-10-文章生成异步执行/SPEC.md`（§8 Prompt 契约）；本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_article_generation_prompt.py
+```
+
 ## 2026-08-11 骨架分析 Actor 时限可配置
 
 ### 变更摘要
