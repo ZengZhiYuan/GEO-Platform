@@ -1,6 +1,6 @@
 # GEO-Platform 数据库 ER 图
 
-> 基线 schema 参考 `docs/geo-platform_schema.sql`；当前迁移 head 为 `geo_monitoring_0041`（2026-08-10），本图以当前模型和迁移为准。
+> 基线 schema 参考 `docs/geo-platform_schema.sql`；当前迁移 head 为 `geo_monitoring_0042`（2026-08-11），本图以当前模型和迁移为准。
 > Observation 事实矩阵（`geo_observation` 及其子表）为 SegmentIdBaseModel：ID 由 `geo_id_segment` 分配段号，表间**逻辑关联（无外键）**，图中以 `logical only` 标注。作品引用追踪两表继承通用 BaseModel，当前同样以逻辑 ID 关系关联，不声明数据库外键。
 
 ```mermaid
@@ -198,6 +198,6 @@ erDiagram
   GEO_MONITOR_RUN ||--o{ GEO_PLATFORM_INSIGHT : "逻辑关系（无外键）：geo_platform_insight.run_id"
 ```
 
-作品与引用事实之间没有持久化关联表：读取时按相同的 `url_match_version` 和 `url_match_hash` 精确匹配，别名类型标识 submitted、redirect 或 canonical 命中来源。`geo_monitoring_0040` 创建 `geo_tracked_work` 与 `geo_tracked_work_url_alias`，`geo_monitoring_0041` 调整链接复查索引以兼容 PostgreSQL 与 SQLite。
+作品与引用事实之间没有持久化关联表：读取时按相同的 `url_match_version` 和 `url_match_hash` 精确匹配，别名类型标识 submitted、redirect 或 canonical 命中来源。`geo_monitoring_0041` 创建 `geo_tracked_work` 与 `geo_tracked_work_url_alias`，`geo_monitoring_0042` 调整链接复查索引以兼容 PostgreSQL 与 SQLite。
 
 接口与读取口径见 [作品引用追踪前端对接接口文档.md](作品引用追踪前端对接接口文档.md) 和 [数据流转说明.md](数据流转说明.md)。

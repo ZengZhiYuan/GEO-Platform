@@ -12,7 +12,7 @@
 
 - 保护当前未提交改动，不执行提交、合并、重置、推送或远程数据库操作。
 - 只保留 `/api/geo-monitoring` 与 `/api/v1/geo-monitoring` 两组公开入口；生成域旧入口必须为 HTTP 404。
-- 保留数据库表名、字段、索引、约束和 `geo_monitoring_0040` / `geo_monitoring_0041` revision 内容。
+- 保留数据库表名、字段、索引、约束和 `geo_monitoring_0041` / `geo_monitoring_0042` revision 内容。
 - 确认缺陷后先写能复现真实行为的失败测试，再实施单一最小修复。
 - 不修改前端；前端联调需求只作为人工确认项报告。
 
@@ -25,8 +25,8 @@
 - Read: `docs/代码审核要求.md`
 - Read: `docs/superpowers/specs/2026-08-10-work-citation-tracking-monitoring-domain-migration-design.md`
 - Read: `docs/change-notes/work-citation-tracking-monitoring-domain.md`
-- Read: `backend/alembic/versions/20260810_0040-geo_monitoring_0040_work_citation_tracking.py`
-- Read: `backend/alembic/versions/20260810_0041-geo_monitoring_0041_work_citation_match_index.py`
+- Read: `backend/alembic/versions/20260811_0041-geo_monitoring_0041_work_citation_tracking.py`
+- Read: `backend/alembic/versions/20260811_0042-geo_monitoring_0042_work_citation_match_index.py`
 
 - [x] 核对当前分支、工作树、相对 `origin/main` 的提交基线与未提交 diff。
 - [x] 将需求和验收标准映射到 API、Schema、Service、ORM、异步任务、配置、测试和文档。

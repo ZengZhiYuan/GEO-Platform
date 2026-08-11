@@ -267,6 +267,34 @@ def test_dashscope_transport_translates_enable_thinking_to_top_level():
     assert call_kwargs["enable_thinking"] is True
 
 
+def test_dashscope_transport_translates_response_format_to_top_level():
+    transport = DashScopeGenerationTransport(
+        api_key=API_KEY,
+        model=MODEL,
+        timeout_seconds=5.0,
+    )
+    payload = '{"items": []}'
+
+    with patch(
+        "app.geo_monitoring.agents.llm.Generation.call",
+        return_value=_dashscope_success_response(payload),
+    ) as mocked_call:
+        asyncio.run(
+            transport.create_chat_completion(
+                model=MODEL,
+                messages=[{"role": "user", "content": "hi"}],
+                extra_body={
+                    "enable_thinking": False,
+                    "response_format": {"type": "json_object"},
+                },
+            )
+        )
+
+    call_kwargs = mocked_call.call_args.kwargs
+    assert call_kwargs["enable_thinking"] is False
+    assert call_kwargs["response_format"] == {"type": "json_object"}
+
+
 def test_dashscope_transport_omits_enable_thinking_when_absent():
     transport = DashScopeGenerationTransport(
         api_key=API_KEY,
@@ -288,3 +316,4 @@ def test_dashscope_transport_omits_enable_thinking_when_absent():
 
     call_kwargs = mocked_call.call_args.kwargs
     assert "enable_thinking" not in call_kwargs
+    assert "response_format" not in call_kwargs

@@ -15,7 +15,7 @@
 - 聚合数据依赖监测项目、Prompt、Run、Observation、平台与品牌事实。
 - URL 规范化和哈希在监测采集链路写入，作品匹配是对该监测事实的确定性分析。
 - 作品库存与匹配索引需要在远程基线 `geo_monitoring_0039` 之后新增
-  `geo_monitoring_0040` / `geo_monitoring_0041`。
+  `geo_monitoring_0041` / `geo_monitoring_0042`。
 - 前端产品路由处于 `/monitoring/projects/:projectId/citation-tracking`。
 - 生成域实现需要大量单向读取监测域，却没有独立的生成行为。
 
@@ -29,7 +29,7 @@
 3. 新契约同时挂载到：
    - `/api/geo-monitoring/projects/{project_id}/citation-tracking`
    - `/api/v1/geo-monitoring/projects/{project_id}/citation-tracking`
-4. 使用 `geo_monitoring_0040` / `geo_monitoring_0041` 扩展数据库结构，不复制、重命名或删除存量业务数据。
+4. 使用 `geo_monitoring_0041` / `geo_monitoring_0042` 扩展数据库结构，不复制、重命名或删除存量业务数据。
 5. 统计口径、安全边界、功能开关、导入导出与链接检查行为保持不变。
 6. 生成域不得再包含或导入作品引用追踪实现。
 
@@ -98,9 +98,9 @@
 
 ## 6. 数据库与发布安全
 
-- 新增 `geo_monitoring_0040`，创建 `geo_tracked_work`、`geo_tracked_work_url_alias`，并为
+- 新增 `geo_monitoring_0041`，创建 `geo_tracked_work`、`geo_tracked_work_url_alias`，并为
   `geo_observation_citation` 增加 `url_match_version` 与 `url_match_hash`。
-- 新增 `geo_monitoring_0041`，创建作品引用匹配和作品到期复查索引。
+- 新增 `geo_monitoring_0042`，创建作品引用匹配和作品到期复查索引。
 - 两个 revision 依次衔接远程现有 head `geo_monitoring_0039`，不改写已发布迁移。
 - 不执行数据复制、重命名、表重建或存量数据删除。
 - Alembic `env.py` 必须导入迁移后的 ORM 模型，保证 metadata 可见性不变。

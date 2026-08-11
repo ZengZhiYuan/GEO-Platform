@@ -114,11 +114,14 @@ UNIFIED_LLM_CALL_LOG_NAME = (
 SCHEDULE_ACTIVE_NAME_INDEX_NAME = (
     "20260810_0039-geo_monitoring_0039_schedule_active_name_index.py"
 )
+LLM_REPAIR_DIAGNOSTICS_NAME = (
+    "20260811_0040-geo_monitoring_0040_llm_repair_diagnostics.py"
+)
 WORK_CITATION_TRACKING_NAME = (
-    "20260810_0040-geo_monitoring_0040_work_citation_tracking.py"
+    "20260811_0041-geo_monitoring_0041_work_citation_tracking.py"
 )
 WORK_CITATION_MATCH_INDEX_NAME = (
-    "20260810_0041-geo_monitoring_0041_work_citation_match_index.py"
+    "20260811_0042-geo_monitoring_0042_work_citation_match_index.py"
 )
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
@@ -162,6 +165,7 @@ EXPECTED_MIGRATIONS = [
     GEO_GENERATE_0005_ARTICLE_WORKBENCH_NAME,
     UNIFIED_LLM_CALL_LOG_NAME,
     SCHEDULE_ACTIVE_NAME_INDEX_NAME,
+    LLM_REPAIR_DIAGNOSTICS_NAME,
     WORK_CITATION_TRACKING_NAME,
     WORK_CITATION_MATCH_INDEX_NAME,
 ]
@@ -180,7 +184,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0041"]
+    assert script_directory.get_heads() == ["geo_monitoring_0042"]
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
@@ -191,10 +195,10 @@ def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
         encoding="utf-8"
     )
 
-    assert 'revision = "geo_monitoring_0040"' in create_migration
-    assert 'down_revision = "geo_monitoring_0039"' in create_migration
-    assert 'revision = "geo_monitoring_0041"' in index_migration
-    assert 'down_revision = "geo_monitoring_0040"' in index_migration
+    assert 'revision = "geo_monitoring_0041"' in create_migration
+    assert 'down_revision = "geo_monitoring_0040"' in create_migration
+    assert 'revision = "geo_monitoring_0042"' in index_migration
+    assert 'down_revision = "geo_monitoring_0041"' in index_migration
 
 
 def test_work_tracking_match_indexes_cover_hash_legacy_and_due_scan():
@@ -270,6 +274,23 @@ def test_project_platform_toggles_migration_adds_project_columns():
     assert '"search_enabled_by_platform"' in migration
     assert 'op.drop_column("geo_monitor_project", "search_enabled_by_platform")' in migration
     assert 'op.drop_column("geo_monitor_project", "deep_thinking_enabled_by_platform")' in migration
+
+
+def test_llm_repair_diagnostics_migration_adds_three_nullable_columns():
+    migration = (VERSIONS_DIR / LLM_REPAIR_DIAGNOSTICS_NAME).read_text(encoding="utf-8")
+
+    assert 'revision = "geo_monitoring_0040"' in migration
+    assert 'down_revision = "geo_monitoring_0039"' in migration
+    # 仅向 geo_llm_call_log 增加三列 nullable TEXT：无回填、无索引、无约束变更
+    for column in ("initial_parse_error", "repair_raw_response", "repair_parse_error"):
+        assert f'op.add_column(\n        "geo_llm_call_log",\n        sa.Column("{column}", sa.Text(), nullable=True)' in migration
+        assert f'op.drop_column("geo_llm_call_log", "{column}")' in migration
+    assert migration.count("op.add_column") == 3
+    assert migration.count("op.drop_column") == 3
+    assert "server_default" not in migration
+    assert "op.create_index" not in migration
+    assert "op.create_table" not in migration
+    assert "op.drop_table" not in migration
 
 
 def test_migrations_do_not_create_timestamptz_columns():

@@ -753,7 +753,7 @@ Invoke-WebRequest `
 
 必须按 **Expand → 回填 → 验收 → Enable** 顺序启用：
 
-1. 保持 `WORK_CITATION_TRACKING_ENABLED=false`，部署 `geo_monitoring_0040`、`geo_monitoring_0041` 和当前应用代码。
+1. 保持 `WORK_CITATION_TRACKING_ENABLED=false`，部署 `geo_monitoring_0041`、`geo_monitoring_0042` 和当前应用代码。
 2. 在明确授权的目标环境完成引用 URL 哈希 dry-run、备份、回填、复查和查询容量验收；应用库、迁移测试库与远程测试只读库不得混用。
 3. 验证孤立别名、项目错配、缺失 submitted 别名均为 0，并确认 API、`worker-work-tracking`、Scheduler 已部署。
 4. 设置 `WORK_CITATION_TRACKING_ENABLED=true` 后重启服务，再执行本节只读接口验收。

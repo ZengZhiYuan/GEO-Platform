@@ -43,11 +43,11 @@
 
 ## 数据与迁移影响
 
-目标远程分支的迁移链当前止于 `geo_monitoring_0039`。本功能分支因此新增两个顺序迁移：
+目标远程分支的迁移链当前止于 `geo_monitoring_0040`。本功能分支因此新增两个顺序迁移：
 
-- `geo_monitoring_0040`：新增 `geo_tracked_work`、`geo_tracked_work_url_alias`，并为
+- `geo_monitoring_0041`：新增 `geo_tracked_work`、`geo_tracked_work_url_alias`，并为
   `geo_observation_citation` 增加版本化 URL 匹配字段。
-- `geo_monitoring_0041`：增加作品引用匹配与到期复查索引。
+- `geo_monitoring_0042`：增加作品引用匹配与到期复查索引。
 - 迁移只做结构扩展，不复制、重命名或删除存量业务数据。
 - 本次实施与验证只检查 revision 图和 PostgreSQL 方言离线 SQL；未执行 `alembic upgrade`、
   回填脚本或任何远程数据库操作。
@@ -91,7 +91,7 @@ Alembic upgrade、回填脚本或真实 API/Provider 调用。
 - 与远程分支对齐后的领域、API、链接检查、Scheduler、发布观测、回填、配置、部署、迁移和安全专项：`337 passed`。
 - 完整后端回归：`2728 passed, 255 skipped`；跳过项为仓库既有的可选集成/环境测试。
 - 审核新增回归覆盖：canonical/redirect 同 URL 别名幂等、代理抓取不执行本地 DNS、并发索引失败重试安全、默认复查调度容量和 Jenkins 完整后端回归范围。
-- Alembic revision 图：单 head `geo_monitoring_0041`；PostgreSQL 方言离线 SQL 从基线生成至 0041 成功。
+- Alembic revision 图：单 head `geo_monitoring_0042`；PostgreSQL 方言离线 SQL 从基线生成至 0042 成功。
 - OpenAPI 路由矩阵：监测标准入口 `9`、监测 v1 入口 `9`、生成旧域入口 `0`。
 - 所有候选 Python 文件通过 Ruff lint；仓库无 `.codegraph/`，因此未执行索引同步。
 - 所有数据库相关测试强制使用 `sqlite+pysqlite:///:memory:`，并清除远程/迁移测试数据库环境变量；未连接或修改远程数据库。

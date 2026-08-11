@@ -12,7 +12,7 @@
 
 - 只暴露 `/api/geo-monitoring` 与 `/api/v1/geo-monitoring` 两组引用追踪路由。
 - `/api/geo-generate/**/citation-tracking` 必须返回 HTTP 404，不保留兼容别名。
-- 保留 `geo_tracked_work`、`geo_tracked_work_url_alias`、`geo_monitoring_0040` 和 `geo_monitoring_0041`。
+- 保留 `geo_tracked_work`、`geo_tracked_work_url_alias`、`geo_monitoring_0041` 和 `geo_monitoring_0042`。
 - 不改变确定性统计口径、租户隔离、文件安全、SSRF 防护、租约或功能开关默认值。
 - 所有后端 Python、pytest 和 Alembic 命令显式使用 `backend/.venv/Scripts/` 下的可执行文件。
 - 不修改前端；不修改监测总 API 文档或原型映射，以 change-note 交由集成分支同步。
@@ -307,8 +307,8 @@
 ### Task 5: 验证数据库、运行链路与完整回归
 
 **Files:**
-- Verify: `backend/alembic/versions/20260810_0040-geo_monitoring_0040_work_citation_tracking.py`
-- Verify: `backend/alembic/versions/20260810_0041-geo_monitoring_0041_work_citation_match_index.py`
+- Verify: `backend/alembic/versions/20260811_0041-geo_monitoring_0041_work_citation_tracking.py`
+- Verify: `backend/alembic/versions/20260811_0042-geo_monitoring_0042_work_citation_match_index.py`
 - Verify: all changed backend and test files
 
 **Interfaces:**

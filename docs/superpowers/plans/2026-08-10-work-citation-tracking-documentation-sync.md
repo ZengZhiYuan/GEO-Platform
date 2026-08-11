@@ -156,7 +156,7 @@ Add `GEO_TRACKED_WORK` and `GEO_TRACKED_WORK_URL_ALIAS`, their project/work owne
 
 - [x] **Step 4: Verify table and relation names**
 
-Compare all added table/column names with `backend/app/geo_monitoring/models.py` and migrations `geo_monitoring_0040/0041`. Expected: no invented table, column, foreign key, or migration.
+Compare all added table/column names with `backend/app/geo_monitoring/models.py` and migrations `geo_monitoring_0041/0042`. Expected: no invented table, column, foreign key, or migration.
 
 ### Task 4: Synchronize operations, navigation, change-note, and integration records
 

@@ -804,7 +804,7 @@ def test_schedule_active_name_index_downgrade_succeeds_without_duplicate_groups(
 def test_work_citation_concurrent_indexes_are_retry_safe() -> None:
     """并发建索引前先清理同名残留，避免 PostgreSQL 无效索引阻断重试。"""
     sql = _run_alembic_sql(
-        "upgrade", "geo_monitoring_0040:geo_monitoring_0041"
+        "upgrade", "geo_monitoring_0041:geo_monitoring_0042"
     )
     index_names = (
         "ix_geo_tracked_work_recheck_nulls_first",

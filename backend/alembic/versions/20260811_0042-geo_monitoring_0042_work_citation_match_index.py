@@ -1,7 +1,7 @@
 """geo_monitoring: build the citation match index without blocking writes.
 
-Revision ID: geo_monitoring_0041
-Revises: geo_monitoring_0040
+Revision ID: geo_monitoring_0042
+Revises: geo_monitoring_0041
 Create Date: 2026-08-08
 """
 
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision = "geo_monitoring_0041"
-down_revision = "geo_monitoring_0040"
+revision = "geo_monitoring_0042"
+down_revision = "geo_monitoring_0041"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

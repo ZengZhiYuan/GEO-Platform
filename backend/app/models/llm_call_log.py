@@ -84,6 +84,11 @@ class LLMCallLog(BaseModel):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     rendered_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # repair 诊断详情：首次解析错误、repair 原文与 repair 解析错误；
+    # 空字符串与未调用/无响应（NULL）语义可区分
+    initial_parse_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    repair_raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    repair_parse_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 实际传输尝试总数；setup 失败为 0
     attempts: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False

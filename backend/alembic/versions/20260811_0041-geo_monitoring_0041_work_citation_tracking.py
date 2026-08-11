@@ -1,7 +1,7 @@
 """geo_monitoring: tracked works and versioned citation URL keys.
 
-Revision ID: geo_monitoring_0040
-Revises: geo_monitoring_0039
+Revision ID: geo_monitoring_0041
+Revises: geo_monitoring_0040
 Create Date: 2026-08-08
 """
 
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision = "geo_monitoring_0040"
-down_revision = "geo_monitoring_0039"
+revision = "geo_monitoring_0041"
+down_revision = "geo_monitoring_0040"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

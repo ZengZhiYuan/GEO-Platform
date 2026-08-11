@@ -86,7 +86,7 @@
 - 引用事件按 `work_id + observation_id` 去重，引用问题按 `prompt_id` 去重。
 - 作品及别名与 Citation 是查询时的逻辑匹配关系，不新增数据库外键或第二套引用表。
 - 链接检查通过独立 `work_tracking` 队列、Scheduler 到期领取和受控 HTTP 链路运行。
-- 数据表和 `geo_monitoring_0040` / `geo_monitoring_0041` 不因本次文档同步发生变化。
+- 数据表和 `geo_monitoring_0041` / `geo_monitoring_0042` 不因本次文档同步发生变化。
 
 ## 7. 文档更新策略
 

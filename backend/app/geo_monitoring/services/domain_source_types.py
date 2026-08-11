@@ -541,6 +541,7 @@ async def _classify_unknown_domains_with_llm(
             run_id=run_id,
             platform_code=None,
             extra_body={"enable_thinking": False},
+            enable_json_mode=True,
         )
         recon: _ReconcileResult | None = None
         try:
