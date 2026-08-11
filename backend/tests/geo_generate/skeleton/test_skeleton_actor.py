@@ -113,7 +113,7 @@ def test_actor_failure_logs_controlled_error_without_exception_traceback(
     records = [r for r in caplog.records if r.name == actor_module.logger.name]
     assert len(records) == 1
     assert records[0].levelno == logging.ERROR
-    assert records[0].getMessage() == "骨架分析 Actor 失败 run_id=456"
+    assert records[0].getMessage() == "[骨架分析] Actor 失败 run_id=456"
     assert records[0].exc_info is None
     assert "example.com" not in caplog.text
     assert "token=abc" not in caplog.text

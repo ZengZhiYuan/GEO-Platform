@@ -151,6 +151,19 @@ def test_create_skeleton_run_allows_null_tenant_id(db):
     assert run.status == "pending"
 
 
+def test_create_skeleton_run_uses_current_defaults_for_incomplete_settings(db, project):
+    run = create_skeleton_run(
+        db,
+        project_id=project.id,
+        now=NOW,
+        settings=SimpleNamespace(),
+    )
+
+    assert run.top_n == 20
+    assert run.params["agent_max_steps"] == 100
+    assert run.params["playwright_concurrency"] == 3
+
+
 @pytest.fixture
 def pending_run(db, project) -> SkeletonAnalysisRun:
     run = create_skeleton_run(
@@ -318,7 +331,7 @@ def test_pipeline_emits_stage_progress_logs(
         )
 
     text = "\n".join(caplog.messages)
-    assert f"骨架分析开始 run_id={pending_run.id}" in text
+    assert f"[骨架分析] 开始执行 run_id={pending_run.id}" in text
     assert "骨架阶段A完成" in text
     assert "骨架阶段B开始" in text
     assert "骨架阶段B分类中" in text

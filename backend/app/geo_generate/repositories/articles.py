@@ -1,6 +1,8 @@
 """生成文章仓储。"""
 
-from sqlalchemy import func, select
+from datetime import datetime
+
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.timezone import now_store
@@ -127,3 +129,114 @@ def soft_delete_article(db: Session, article: GenerateArticle) -> GenerateArticl
     db.add(article)
     db.flush()
     return article
+
+
+def claim_pending_article(
+    db: Session,
+    article_id: int,
+    *,
+    started_at: datetime,
+) -> GenerateArticle | None:
+    """条件认领 pending → generating；影响 0 行返回 None。"""
+    result = db.execute(
+        update(GenerateArticle)
+        .where(
+            GenerateArticle.id == article_id,
+            GenerateArticle.status == "pending",
+            _not_deleted(),
+        )
+        .values(
+            status="generating",
+            error_message=None,
+            generation_started_at=started_at,
+            generation_completed_at=None,
+        )
+    )
+    if int(result.rowcount or 0) == 0:
+        return None
+    db.flush()
+    return get_by_id(db, article_id)
+
+
+def fail_pending_article(
+    db: Session,
+    article_id: int,
+    *,
+    error_message: str,
+    completed_at: datetime,
+) -> bool:
+    """投递失败条件收尾：仅 pending → failed；影响 0 行返回 False。"""
+    result = db.execute(
+        update(GenerateArticle)
+        .where(
+            GenerateArticle.id == article_id,
+            GenerateArticle.status == "pending",
+            _not_deleted(),
+        )
+        .values(
+            status="failed",
+            error_message=error_message,
+            generation_completed_at=completed_at,
+        )
+    )
+    if int(result.rowcount or 0) == 0:
+        return False
+    db.flush()
+    return True
+
+
+def complete_generating_article(
+    db: Session,
+    article_id: int,
+    *,
+    title: str,
+    content_markdown: str,
+    completed_at: datetime,
+) -> bool:
+    """条件完成：仅 generating → completed；影响 0 行返回 False。"""
+    result = db.execute(
+        update(GenerateArticle)
+        .where(
+            GenerateArticle.id == article_id,
+            GenerateArticle.status == "generating",
+            _not_deleted(),
+        )
+        .values(
+            status="completed",
+            title=title,
+            content_markdown=content_markdown,
+            error_message=None,
+            generation_completed_at=completed_at,
+        )
+    )
+    if int(result.rowcount or 0) == 0:
+        return False
+    db.flush()
+    return True
+
+
+def fail_generating_article(
+    db: Session,
+    article_id: int,
+    *,
+    error_message: str,
+    completed_at: datetime,
+) -> bool:
+    """条件失败：仅 generating → failed；影响 0 行返回 False。"""
+    result = db.execute(
+        update(GenerateArticle)
+        .where(
+            GenerateArticle.id == article_id,
+            GenerateArticle.status == "generating",
+            _not_deleted(),
+        )
+        .values(
+            status="failed",
+            error_message=error_message,
+            generation_completed_at=completed_at,
+        )
+    )
+    if int(result.rowcount or 0) == 0:
+        return False
+    db.flush()
+    return True

@@ -127,6 +127,7 @@ def session_factory():
     )
     from app.worker.actors import analysis as analysis_actor
     from app.worker.actors import analytics_cache as analytics_cache_actor
+    from app.worker.actors import article_generation as article_generation_actor
     from app.worker.actors import optimization_analysis as optimization_analysis_actor
     from app.worker.actors import report as report_actor
 
@@ -134,9 +135,11 @@ def session_factory():
     analytics_cache_actor.configure_session_factory(factory)
     optimization_analysis_actor.configure_session_factory(factory)
     report_actor.configure_session_factory(factory)
+    article_generation_actor.configure_session_factory(factory)
     try:
         yield factory
     finally:
+        article_generation_actor.reset_session_factory()
         report_actor.reset_session_factory()
         optimization_analysis_actor.reset_session_factory()
         analytics_cache_actor.reset_session_factory()

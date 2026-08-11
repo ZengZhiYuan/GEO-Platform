@@ -125,6 +125,31 @@ def list_aliases(
     return items, total
 
 
+# 批量加载启用且未软删别名，按 brand_id,id 升序；返回 brand_id -> alias_name 列表
+def list_enabled_alias_names_by_brand_ids(
+    db: Session, *, brand_ids: list[int]
+) -> dict[int, list[str]]:
+    if not brand_ids:
+        return {}
+    rows = list(
+        db.execute(
+            select(BrandAlias)
+            .where(
+                BrandAlias.brand_id.in_(brand_ids),
+                BrandAlias.enabled.is_(True),
+                BrandAlias.is_deleted.is_(False),
+            )
+            .order_by(BrandAlias.brand_id.asc(), BrandAlias.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    result: dict[int, list[str]] = {brand_id: [] for brand_id in brand_ids}
+    for row in rows:
+        result.setdefault(row.brand_id, []).append(row.alias_name)
+    return result
+
+
 # 查找品牌下同名的别名 ID，用于重复校验
 def find_duplicate_alias(
     db: Session, brand_id: int, alias_name: str

@@ -1,5 +1,55 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-11 骨架与优化分析人工触发
+
+### 变更摘要
+
+新增按项目人工触发信源骨架分析：`POST .../skeleton-analysis-runs`（异步建 pending run 并投递 `skeleton_analysis` 队列，绕过间隔天数幂等）。优化分析既有 `POST .../optimization-analysis-runs` 新增进行中冲突：同项目存在 `pending`/`running` 时拒绝新建，HTTP `409` / `code=40948`，`data` 带回进行中任务 `id`/`status`（骨架同规则）。`BusinessException` 支持可选 `data` 透传失败响应。Worker/pipeline 补齐 `[骨架分析]` / `[优化分析]` 中文审计日志；Actor 失败只记录任务标识，不附带可能含 URL/token 的异常堆栈。骨架分析默认信源数、Playwright 并发和 Agent 最大步数分别调整为 `20`、`3`、`100`。无 migration、无前端改动。
+
+### 影响范围
+
+- 代码：`core/exceptions.py`；`repositories/skeleton.py`、`optimization_analyses.py`；`services/skeleton_pipeline.py`、`optimization_analysis.py`；`api/skeleton_analysis.py` 及路由注册；`schemas/articles.py`；相关 actors
+- 测试：`test_business_exception_data.py`、`test_skeleton_repo_in_progress.py`、`test_optimization_analyses_repo_in_progress.py`、`test_optimization_analysis_manual_trigger.py`、`test_skeleton_manual_trigger_api.py`、`test_optimization_analysis_api.py` 等
+- 文档：`生成文章工作台/2026-08-11-骨架与优化分析人工触发/`；交叉修订骨架调度 / 优化分析执行 SPEC；工作台/根 API 文档；`apifox/geo-generate.openapi.json`；本文件
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_business_exception_data.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_repo_in_progress.py \
+  backend/tests/geo_generate/test_optimization_analyses_repo_in_progress.py \
+  backend/tests/geo_generate/test_optimization_analysis_manual_trigger.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_manual_trigger_api.py \
+  backend/tests/geo_generate/test_optimization_analysis_api.py \
+  backend/tests/geo_generate/test_optimization_issues_ensure.py
+```
+
+## 2026-08-10 文章生成异步执行
+
+### 变更摘要
+
+`POST .../generate-articles` 从固定返回 `50343`（文章生成创建能力未接入）改为真实创建：创建前复验最新成功优化分析、选题、发布候选、图片归属；短事务写入 1–5 篇 `pending` 文章及既有选题/配置快照后，逐篇投递 `article_generation` 队列。响应为 `ArticleCreateResult`（通常 `pending`；个别投递失败可为 `failed`，HTTP 仍 `code=0`）。Worker 认领后使用执行时实时的全部有效品牌文本知识与当前最新可用骨架 run 中对应 guide 调用生成域 LLM，条件写入 `completed` / `failed`。不触网（无 websearch/抓取）、不自动配图、不新增表/字段/migration；品牌知识与骨架不写入文章快照。
+
+### 影响范围
+
+- 代码：`services/article_generation*.py`、`services/articles.py`、`services/generation_dispatch.py`、`services/publication_candidates.py`、`services/knowledge.py`、相关仓储、`worker/actors/article_generation.py`、Compose/README/`.env.example`/发布观测
+- 测试：`test_article_generation_*`、`test_article_closure_api.py`、`test_publication_candidates.py`、部署与观测契约
+- 文档：`生成文章工作台/2026-08-10-文章生成异步执行/`；工作台/根 API 文档；创作闭环 SPEC；数据库设计说明书；本文件
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_article_generation_repository.py \
+  backend/tests/geo_generate/test_article_generation_context.py \
+  backend/tests/geo_generate/test_article_generation_prompt.py \
+  backend/tests/geo_generate/test_article_generation_pipeline.py \
+  backend/tests/geo_generate/test_article_generation_actor.py \
+  backend/tests/geo_generate/test_article_closure_api.py \
+  backend/tests/geo_generate/test_publication_candidates.py
+```
+
 ## 2026-08-10 LLM 失败日志统一审计（生成域可观测性）
 
 ### 变更摘要

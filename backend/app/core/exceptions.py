@@ -22,7 +22,7 @@ logger = logging.getLogger("app")
 class BusinessException(Exception):
     """业务异常。在 service / router 中主动抛出。"""
 
-    # 构造业务异常，默认 HTTP 200 + 非零 code
+    # 构造业务异常，默认 HTTP 200 + 非零 code；可选 data 透传到统一失败响应
     def __init__(
         self,
         message: str = "business error",

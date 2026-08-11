@@ -103,7 +103,7 @@ services:
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     command: >
-      dramatiq app.worker.actors.optimization_analysis app.worker.actors.skeleton_analysis -Q optimization_analysis skeleton_analysis --processes ${GEO_GENERATE_WORKER_PROCESSES:-1} --threads ${GEO_GENERATE_WORKER_THREADS:-1}
+      dramatiq app.worker.actors.optimization_analysis app.worker.actors.skeleton_analysis app.worker.actors.article_generation -Q optimization_analysis skeleton_analysis article_generation --processes ${GEO_GENERATE_WORKER_PROCESSES:-1} --threads ${GEO_GENERATE_WORKER_THREADS:-1}
 
   scheduler:
     <<: *backend-common
