@@ -18,6 +18,7 @@ from app.geo_generate.api.optimization_analysis import (
 )
 from app.geo_generate.api.optimization_issues import router as optimization_issues_router
 from app.geo_generate.api.profile import router as profile_router
+from app.geo_generate.api.skeleton_analysis import router as skeleton_analysis_router
 
 _SUB_ROUTERS = (
     knowledge_router,
@@ -30,6 +31,7 @@ _SUB_ROUTERS = (
     profile_router,
     optimization_issues_router,
     optimization_analysis_router,
+    skeleton_analysis_router,
     articles_router,
     article_generation_router,
 )

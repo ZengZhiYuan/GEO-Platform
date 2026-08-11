@@ -7,6 +7,8 @@ from app.core.timezone import now_store
 from app.geo_generate.models import CompetitorKb
 from app.geo_monitoring.models import Brand
 
+_GENERATION_COMPETITOR_TYPES = ("competitor", "kb_competitor")
+
 
 # 按 ID 查询未删除的竞品信息
 def get_by_id(db: Session, competitor_kb_id: int) -> CompetitorKb | None:
@@ -93,6 +95,28 @@ def list_competitors(
         .all()
     )
     return items, total
+
+
+# 文章生成：active 且未软删的竞品品牌 + 其未软删 CompetitorKb（按 Brand.id 升序）
+def list_generation_competitors(
+    db: Session, *, project_id: int
+) -> list[tuple[Brand, CompetitorKb | None]]:
+    rows = db.execute(
+        select(Brand, CompetitorKb)
+        .outerjoin(
+            CompetitorKb,
+            (CompetitorKb.brand_id == Brand.id)
+            & (CompetitorKb.is_deleted.is_(False)),
+        )
+        .where(
+            Brand.project_id == project_id,
+            Brand.brand_type.in_(_GENERATION_COMPETITOR_TYPES),
+            Brand.status == "active",
+            Brand.is_deleted.is_(False),
+        )
+        .order_by(Brand.id.asc())
+    ).all()
+    return [(brand, kb) for brand, kb in rows]
 
 
 # 创建竞品信息记录

@@ -114,6 +114,19 @@ def get_knowledge_markdown(db: Session, *, project_id: int) -> str:
     return render_knowledge_markdown(KNOWLEDGE_TEMPLATE, content_by_key)
 
 
+# 文章生成只读：仅渲染已有 items/revisions，不补建模板项、不写库。
+def get_current_knowledge_markdown_readonly(
+    db: Session, *, project_id: int, brand_id: int
+) -> str:
+    items = kb_item_repo.list_items(
+        db, project_id=project_id, brand_id=brand_id
+    )
+    return render_knowledge_markdown(
+        KNOWLEDGE_TEMPLATE,
+        _current_content_by_key(db, items),
+    )
+
+
 # 人工编辑原子写入：kb_manual 任务 + 不可变 manual 版本 + 切换指针。
 def _apply_manual_edit(
     db: Session, item: BrandKbItem, content: str, content_hash: str

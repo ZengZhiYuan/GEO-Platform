@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
-from app.geo_generate.models import GenerateArticle, OptimizationAnalysis, OptimizationIssue
+from app.core.timezone import now_store
+from app.geo_generate.models import (
+    GenerateArticle,
+    KbImage,
+    KbImageGroup,
+    OptimizationAnalysis,
+    OptimizationIssue,
+)
 from app.geo_generate.repositories import articles as article_repo
 from app.geo_generate.repositories import images as image_repo
 from app.geo_generate.repositories import optimization_analyses as analysis_repo
@@ -16,19 +24,29 @@ from app.geo_generate.repositories import optimization_issues as issue_repo
 from app.geo_generate.schemas.articles import (
     ArticleConfigCandidatesRequest,
     ArticleConfigCandidatesResult,
+    ArticleCreateConfig,
     ArticleCreateRequest,
     ArticleCreateResult,
+    ArticleCreatedItem,
     ArticleDetail,
     OptimizationPlatform,
+    PublicationSourceCandidate,
+)
+from app.geo_generate.services.generation_dispatch import (
+    ensure_generation_broker_available,
 )
 from app.geo_generate.services.optimization_analysis import (
     ensure_initial_optimization_analysis,
 )
 from app.geo_generate.services.publication_candidates import (
+    PublicationCandidateResolution,
     build_publication_config_candidates,
+    resolve_publication_config_candidates,
 )
+from app.geo_generate.services.scope import require_target_brand
 from app.geo_monitoring.services.tenant_access import (
     ensure_project_tenant_access,
+    stamp_tenant_fields,
     stamp_updated_by,
 )
 
@@ -237,16 +255,269 @@ def get_publication_config_candidates(
     )
 
 
+def _build_optimization_snapshot(
+    analysis: OptimizationAnalysis,
+    issues: Sequence[OptimizationIssue],
+) -> dict[str, Any]:
+    return {
+        "analysis": {
+            "id": analysis.id,
+            "project_id": analysis.project_id,
+            "target_brand_id": analysis.target_brand_id,
+            "period_start": analysis.period_start.isoformat(),
+            "period_end": analysis.period_end.isoformat(),
+            "monitor_run_ids": list(analysis.monitor_run_ids or []),
+        },
+        "issues": [
+            {
+                "id": issue.id,
+                "prompt_id": issue.prompt_id,
+                "prompt_text": issue.prompt_text,
+                "prompt_type": issue.prompt_type,
+                "prompt_type_label": issue.prompt_type_label,
+                "core_keyword_id": issue.core_keyword_id,
+                "core_keyword": issue.core_keyword,
+                "contains_brand": issue.contains_brand,
+                "platform_results": list(issue.platform_results or []),
+                "optimization_reason": issue.optimization_reason,
+                "priority": issue.priority,
+                "analyzed_at": issue.analyzed_at.isoformat(),
+            }
+            for issue in issues
+        ],
+    }
+
+
+def _source_by_id(
+    sources: Sequence[PublicationSourceCandidate],
+) -> dict[str, PublicationSourceCandidate]:
+    return {source.source_id: source for source in sources}
+
+
+def _load_image_snapshots(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    articles: Sequence[ArticleCreateConfig],
+) -> list[list[dict[str, Any]]]:
+    all_ids: list[int] = []
+    seen: set[int] = set()
+    for config in articles:
+        for image_id in config.image_ids:
+            if image_id not in seen:
+                seen.add(image_id)
+                all_ids.append(image_id)
+
+    if not all_ids:
+        return [[] for _ in articles]
+
+    rows = image_repo.list_active_by_ids(
+        db,
+        project_id=project_id,
+        brand_id=brand_id,
+        image_ids=all_ids,
+    )
+    by_id: dict[int, KbImage] = {row.id: row for row in rows}
+    if len(by_id) != len(all_ids):
+        raise BusinessException(message="图片不存在", code=40400)
+
+    group_ids = {row.group_id for row in rows if row.group_id is not None}
+    group_names: dict[int, str] = {}
+    if group_ids:
+        groups = list(
+            db.execute(
+                select(KbImageGroup).where(
+                    KbImageGroup.id.in_(group_ids),
+                    KbImageGroup.is_deleted.is_(False),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        group_names = {group.id: group.name for group in groups}
+
+    snapshots: list[list[dict[str, Any]]] = []
+    for config in articles:
+        item_snapshots: list[dict[str, Any]] = []
+        for image_id in config.image_ids:
+            image = by_id[image_id]
+            item_snapshots.append(
+                {
+                    "id": image.id,
+                    "oss_id": image.oss_id,
+                    "file_name": image.file_name,
+                    "group_id": image.group_id,
+                    "group_name": (
+                        group_names.get(image.group_id)
+                        if image.group_id is not None
+                        else None
+                    ),
+                }
+            )
+        snapshots.append(item_snapshots)
+    return snapshots
+
+
+def _resolve_configs_and_images(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    resolution: PublicationCandidateResolution,
+    articles: Sequence[ArticleCreateConfig],
+) -> list[dict[str, Any]]:
+    sources = _source_by_id(resolution.result.publication_sources)
+    image_snapshots = _load_image_snapshots(
+        db, project_id=project_id, brand_id=brand_id, articles=articles
+    )
+    resolved: list[dict[str, Any]] = []
+    for config, images in zip(articles, image_snapshots, strict=True):
+        source = sources.get(config.publication_source_id)
+        if source is None:
+            raise BusinessException(
+                message="发布配置已失效，请重新选择",
+                code=40947,
+                status_code=409,
+            )
+        type_by_code = {
+            item.article_type_code: item for item in source.article_types
+        }
+        article_type = type_by_code.get(config.article_type_code)
+        if article_type is None:
+            raise BusinessException(
+                message="发布配置已失效，请重新选择",
+                code=40947,
+                status_code=409,
+            )
+        resolved.append(
+            {
+                "publication_source": {
+                    "source_id": source.source_id,
+                    "source_name": source.source_name,
+                    "source_category_code": source.source_category_code,
+                    "source_category_name": source.source_category_name,
+                },
+                "adapted_platform": [
+                    {
+                        "platform_code": platform.platform_code,
+                        "platform_name": platform.platform_name,
+                    }
+                    for platform in source.adapted_platforms
+                ],
+                "article_type": {
+                    "article_type_code": article_type.article_type_code,
+                    "article_type_name": article_type.article_type_name,
+                },
+                "image": images,
+            }
+        )
+    return resolved
+
+
+def _build_article_rows(
+    *,
+    project_id: int,
+    brand_id: int,
+    payload: ArticleCreateRequest,
+    resolution: PublicationCandidateResolution,
+    resolved_configs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    snapshot = _build_optimization_snapshot(resolution.analysis, resolution.issues)
+    rows: list[dict[str, Any]] = []
+    for config in resolved_configs:
+        rows.append(
+            {
+                "project_id": project_id,
+                "target_brand_id": brand_id,
+                "optimization_analysis_id": payload.optimization_analysis_id,
+                "optimization_issue_ids": list(payload.optimization_issue_ids),
+                "optimization_snapshot": snapshot,
+                "publication_source": config["publication_source"],
+                "adapted_platform": config["adapted_platform"],
+                "article_type": config["article_type"],
+                "image": config["image"],
+                "status": "pending",
+                "title": None,
+                "content_markdown": None,
+                "error_message": None,
+            }
+        )
+    return rows
+
+
 def create_generated_articles(
     db: Session,
     *,
     project_id: int,
     payload: ArticleCreateRequest,
+    dispatch: Callable[[int], None] | None = None,
 ) -> ArticleCreateResult:
     ensure_project_tenant_access(db, project_id)
-    # validate_publication_config_todo / dispatch_article_generation_todo：写库前受控失败，零文章
-    raise BusinessException(
-        message="文章生成创建能力未接入",
-        code=50343,
-        status_code=503,
+    ensure_generation_broker_available()
+    resolution = resolve_publication_config_candidates(
+        db,
+        project_id=project_id,
+        payload=ArticleConfigCandidatesRequest(
+            optimization_analysis_id=payload.optimization_analysis_id,
+            optimization_issue_ids=list(payload.optimization_issue_ids),
+        ),
     )
+    latest = analysis_repo.get_latest_succeeded(db, project_id=project_id)
+    if latest is None or latest.id != resolution.analysis.id:
+        raise BusinessException(
+            message="优化分析批次不可用", code=40946, status_code=409
+        )
+    brand = require_target_brand(db, project_id)
+    resolved_configs = _resolve_configs_and_images(
+        db,
+        project_id=project_id,
+        brand_id=brand.id,
+        resolution=resolution,
+        articles=payload.articles,
+    )
+    try:
+        rows = article_repo.create_articles(
+            db,
+            rows=_build_article_rows(
+                project_id=project_id,
+                brand_id=brand.id,
+                payload=payload,
+                resolution=resolution,
+                resolved_configs=resolved_configs,
+            ),
+        )
+        for row in rows:
+            stamp_tenant_fields(row)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    if dispatch is None:
+        from app.worker.actors.article_generation import generate_article
+
+        dispatch = generate_article.send
+    for row in rows:
+        try:
+            dispatch(int(row.id))
+        except Exception:
+            article_repo.fail_pending_article(
+                db,
+                row.id,
+                error_message="文章生成任务投递失败",
+                completed_at=now_store(),
+            )
+            db.commit()
+
+    items: list[ArticleCreatedItem] = []
+    for row in rows:
+        db.refresh(row)
+        items.append(
+            ArticleCreatedItem(
+                id=row.id,
+                status=row.status,
+                created_at=row.created_at,
+            )
+        )
+    return ArticleCreateResult(items=items, total=len(items))
