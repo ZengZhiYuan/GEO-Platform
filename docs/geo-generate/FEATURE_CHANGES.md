@@ -75,7 +75,7 @@ backend/.venv/bin/python -m pytest -q --timeout=60 \
 
 ### 变更摘要
 
-新增按项目人工触发信源骨架分析：`POST .../skeleton-analysis-runs`（异步建 pending run 并投递 `skeleton_analysis` 队列，绕过间隔天数幂等）。优化分析既有 `POST .../optimization-analysis-runs` 新增进行中冲突：同项目存在 `pending`/`running` 时拒绝新建，HTTP `409` / `code=40948`，`data` 带回进行中任务 `id`/`status`（骨架同规则）。`BusinessException` 支持可选 `data` 透传失败响应。Worker/pipeline 补齐 `[骨架分析]` / `[优化分析]` 中文审计日志。无 migration、无前端改动。
+新增按项目人工触发信源骨架分析：`POST .../skeleton-analysis-runs`（异步建 pending run 并投递 `skeleton_analysis` 队列，绕过间隔天数幂等）。优化分析既有 `POST .../optimization-analysis-runs` 新增进行中冲突：同项目存在 `pending`/`running` 时拒绝新建，HTTP `409` / `code=40948`，`data` 带回进行中任务 `id`/`status`（骨架同规则）。`BusinessException` 支持可选 `data` 透传失败响应。Worker/pipeline 补齐 `[骨架分析]` / `[优化分析]` 中文审计日志；Actor 失败只记录任务标识，不附带可能含 URL/token 的异常堆栈。骨架分析默认信源数、Playwright 并发和 Agent 最大步数分别调整为 `20`、`3`、`100`。无 migration、无前端改动。
 
 ### 影响范围
 

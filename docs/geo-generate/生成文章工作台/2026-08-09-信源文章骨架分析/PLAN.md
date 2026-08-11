@@ -18,8 +18,8 @@
 - 两级失败只跳过当前 URL；至少一个 URL 成功则可生成骨架，全部 URL 失败才跳过组合。
 - `fetch_url` 只允许当前组合白名单 URL；httpx 重定向与 Playwright 主文档/子资源均必须通过 SSRF 校验。
 - 同 URL 使用 single-flight + 台账缓存；并发重复调用只触网一次。
-- 单 run 复用一个 Chromium 进程，单 URL 使用独立非持久化 BrowserContext，并发上限默认 2；资源在 `finally` 中关闭。
-- Agent 提前结束且存在未尝试 URL 时，携带未尝试清单继续 LangGraph 运行；`AGENT_MAX_STEPS=60` 是整个组合的累计模型调用上限，续跑不重置。
+- 单 run 复用一个 Chromium 进程，单 URL 使用独立非持久化 BrowserContext，并发上限默认 3；资源在 `finally` 中关闭。
+- Agent 提前结束且存在未尝试 URL 时，携带未尝试清单继续 LangGraph 运行；`AGENT_MAX_STEPS=100` 是整个组合的累计模型调用上限，续跑不重置。
 - 网页内容、标题和引用片段是不可信数据，不得修改系统指令、白名单、工具范围或输出 schema。
 - 新表无 ForeignKey / relationship，JSON 用 `JSON_VALUE`；三张表的 `tenant_id` 均从 `MonitorProject` 快照写入。
 - run 使用 `pending → running` 条件更新抢占执行权；重复 actor 消息不得重复调用外部服务。
@@ -968,17 +968,17 @@ Expected: PASS。
 ```python
 def test_skeleton_settings_defaults():
     settings = Settings(_env_file=None)
-    assert settings.GEO_GENERATE_SKELETON_TOP_SOURCES == 30
+    assert settings.GEO_GENERATE_SKELETON_TOP_SOURCES == 20
     assert settings.GEO_GENERATE_SKELETON_WINDOW_DAYS == 30
     assert settings.GEO_GENERATE_SKELETON_AGENT_CONCURRENCY == 5
     assert settings.GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE == 20
     assert settings.GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS == 20
     assert settings.GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS == 30
-    assert settings.GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY == 2
+    assert settings.GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY == 3
     assert settings.GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH == ""
     assert settings.GEO_GENERATE_SKELETON_FETCH_MAX_BYTES == 2_000_000
     assert settings.GEO_GENERATE_SKELETON_FETCH_MAX_CHARS == 8_000
-    assert settings.GEO_GENERATE_SKELETON_AGENT_MAX_STEPS == 60
+    assert settings.GEO_GENERATE_SKELETON_AGENT_MAX_STEPS == 100
     assert settings.GEO_GENERATE_SKELETON_LLM_MODEL == ""
 ```
 

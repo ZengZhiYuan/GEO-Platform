@@ -117,6 +117,15 @@ SCHEDULE_ACTIVE_NAME_INDEX_NAME = (
 LLM_REPAIR_DIAGNOSTICS_NAME = (
     "20260811_0040-geo_monitoring_0040_llm_repair_diagnostics.py"
 )
+GEO_GENERATE_0006_ERROR_SUMMARY_NAME = (
+    "20260811_0041-geo_generate_0006_error_summary_json.py"
+)
+WORK_CITATION_TRACKING_NAME = (
+    "20260811_0042-geo_monitoring_0041_work_citation_tracking.py"
+)
+WORK_CITATION_MATCH_INDEX_NAME = (
+    "20260811_0043-geo_monitoring_0042_work_citation_match_index.py"
+)
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -160,6 +169,9 @@ EXPECTED_MIGRATIONS = [
     UNIFIED_LLM_CALL_LOG_NAME,
     SCHEDULE_ACTIVE_NAME_INDEX_NAME,
     LLM_REPAIR_DIAGNOSTICS_NAME,
+    GEO_GENERATE_0006_ERROR_SUMMARY_NAME,
+    WORK_CITATION_TRACKING_NAME,
+    WORK_CITATION_MATCH_INDEX_NAME,
 ]
 
 
@@ -176,7 +188,33 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0040"]
+    assert script_directory.get_heads() == ["geo_monitoring_0042"]
+
+
+def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
+    create_migration = (VERSIONS_DIR / WORK_CITATION_TRACKING_NAME).read_text(
+        encoding="utf-8"
+    )
+    index_migration = (VERSIONS_DIR / WORK_CITATION_MATCH_INDEX_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert 'revision = "geo_monitoring_0041"' in create_migration
+    assert 'down_revision = "geo_generate_0006"' in create_migration
+    assert 'revision = "geo_monitoring_0042"' in index_migration
+    assert 'down_revision = "geo_monitoring_0041"' in index_migration
+
+
+def test_work_tracking_match_indexes_cover_hash_legacy_and_due_scan():
+    migration = (VERSIONS_DIR / WORK_CITATION_MATCH_INDEX_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert "ix_geo_observation_citation_match_hash_observation" in migration
+    assert "ix_geo_observation_citation_legacy_url_observation" in migration
+    assert "substr(normalized_url, 1, 256)" in migration
+    assert '"next_check_at ASC NULLS FIRST"' in migration
+    assert "geo_prompt_set" not in migration
 
 
 def test_baseline_contains_only_monitoring_business_tables():

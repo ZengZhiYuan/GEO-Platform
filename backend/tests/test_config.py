@@ -50,6 +50,23 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "COLLECTION_AIDSO_MAX_POLLS",
         "COLLECTION_MAX_CONCURRENCY",
         "COLLECTION_RAW_RESPONSE_ENABLED",
+        "WORK_CITATION_TRACKING_ENABLED",
+        "WORK_TRACKING_IMPORT_MAX_BYTES",
+        "WORK_TRACKING_IMPORT_MAX_UNCOMPRESSED_BYTES",
+        "WORK_TRACKING_IMPORT_MAX_ROWS",
+        "WORK_TRACKING_EXPORT_MAX_WORKS",
+        "WORK_TRACKING_EXPORT_MAX_EVENTS",
+        "WORK_TRACKING_LINK_CHECK_ENABLED",
+        "WORK_TRACKING_LINK_CHECK_PROXY_URL",
+        "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF",
+        "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT",
+        "WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS",
+        "WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS",
+        "WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES",
+        "WORK_TRACKING_LINK_CHECK_MAX_CONCURRENCY",
+        "WORK_TRACKING_LINK_CHECK_BATCH_SIZE",
+        "WORK_TRACKING_LINK_CHECK_RECHECK_HOURS",
+        "WORK_TRACKING_LINK_CHECK_SCAN_SECONDS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
@@ -169,6 +186,8 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
+        "WORK_TRACKING_WORKER_PROCESSES",
+        "WORK_TRACKING_WORKER_THREADS",
         "ANALYSIS_WORKER_PROCESSES",
         "ANALYSIS_WORKER_THREADS",
         "REPORT_WORKER_PROCESSES",
@@ -184,6 +203,8 @@ _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS = frozenset(
         "GEO_PLAYWRIGHT_BASE_IMAGE",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
+        "WORK_TRACKING_WORKER_PROCESSES",
+        "WORK_TRACKING_WORKER_THREADS",
         "ANALYSIS_WORKER_PROCESSES",
         "ANALYSIS_WORKER_THREADS",
         "REPORT_WORKER_PROCESSES",
@@ -243,6 +264,20 @@ def make_settings(**overrides) -> Settings:
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)
+
+
+def test_work_tracking_default_scheduler_capacity_covers_default_export_scale(
+    tmp_path,
+) -> None:
+    """默认扫描容量至少应在一天内覆盖默认支持的 1 万作品规模。"""
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+    daily_capacity = (
+        settings.WORK_TRACKING_LINK_CHECK_BATCH_SIZE
+        * 86_400
+        // settings.WORK_TRACKING_LINK_CHECK_SCAN_SECONDS
+    )
+
+    assert daily_capacity >= settings.WORK_TRACKING_EXPORT_MAX_WORKS
 
 
 def test_sentiment_phrase_confidence_threshold_default_and_override(tmp_path):
@@ -394,6 +429,70 @@ def test_prod_accepts_valid_minimal_configuration(tmp_path, monkeypatch):
     assert settings.DRAMATIQ_BROKER == "redis"
     assert settings.AGENT_LLM_MODEL == "agent-model"
     assert settings.API_AUTH_ENABLED is True
+
+
+def test_prod_link_checker_requires_controlled_proxy(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    with pytest.raises(ValidationError, match="WORK_TRACKING_LINK_CHECK_PROXY_URL"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            **_prod_required_overrides(),
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+        )
+
+
+def test_prod_link_checker_accepts_controlled_proxy(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        **_prod_required_overrides(),
+        WORK_CITATION_TRACKING_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_URL="https://egress-proxy.example.test",
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=True,
+    )
+    assert settings.WORK_TRACKING_LINK_CHECK_ENABLED is True
+
+
+def test_prod_link_checker_rejects_proxy_without_ssrf_guarantee(
+    tmp_path, monkeypatch
+):
+    _apply_prod_baseline_env(monkeypatch)
+    with pytest.raises(
+        ValidationError, match="WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF"
+    ):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            **_prod_required_overrides(),
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_PROXY_URL="https://generic-proxy.example.test",
+        )
+
+
+def test_prod_link_checker_rejects_proxy_without_hard_timeout_guarantee(
+    tmp_path, monkeypatch
+):
+    _apply_prod_baseline_env(monkeypatch)
+    with pytest.raises(
+        ValidationError,
+        match="WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT",
+    ):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            **_prod_required_overrides(),
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_PROXY_URL="https://generic-proxy.example.test",
+            WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        )
+
+
+def test_work_tracking_import_rows_cannot_exceed_parser_safety_limit():
+    with pytest.raises(ValidationError, match="WORK_TRACKING_IMPORT_MAX_ROWS"):
+        make_settings(WORK_TRACKING_IMPORT_MAX_ROWS=1001)
 
 
 def test_prod_accepts_bearer_tokens_without_token_map_json(tmp_path, monkeypatch):

@@ -150,7 +150,7 @@ def create_skeleton_run(
     cfg = _resolve_settings(settings)
     moment = now or now_store()
     window_days = _settings_int(cfg, "GEO_GENERATE_SKELETON_WINDOW_DAYS", 30)
-    top_n = _settings_int(cfg, "GEO_GENERATE_SKELETON_TOP_SOURCES", 30)
+    top_n = _settings_int(cfg, "GEO_GENERATE_SKELETON_TOP_SOURCES", 20)
     window_end = moment
     window_start = moment - timedelta(days=window_days)
 
@@ -169,7 +169,7 @@ def create_skeleton_run(
             cfg, "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE", 20
         ),
         "agent_max_steps": _settings_int(
-            cfg, "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS", 60
+            cfg, "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS", 100
         ),
         "fetch_timeout_seconds": _settings_int(
             cfg, "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS", 20
@@ -178,7 +178,7 @@ def create_skeleton_run(
             cfg, "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS", 30
         ),
         "playwright_concurrency": _settings_int(
-            cfg, "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY", 2
+            cfg, "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY", 3
         ),
         "fetch_max_bytes": _settings_int(
             cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES", 2_000_000
@@ -906,7 +906,7 @@ async def _run_combos_async(
     run_id: int,
 ) -> list[_ComboOutcome]:
     concurrency = _settings_int(settings, "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY", 5)
-    max_steps = _settings_int(settings, "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS", 60)
+    max_steps = _settings_int(settings, "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS", 100)
     fetch_timeout = float(
         _settings_int(settings, "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS", 20)
     )
@@ -914,7 +914,7 @@ async def _run_combos_async(
         _settings_int(settings, "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS", 30)
     )
     playwright_concurrency = _settings_int(
-        settings, "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY", 2
+        settings, "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY", 3
     )
     max_bytes = _settings_int(settings, "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES", 2_000_000)
     max_chars = _settings_int(settings, "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS", 8000)

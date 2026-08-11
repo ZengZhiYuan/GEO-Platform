@@ -19,7 +19,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import BaseModel
 
@@ -675,3 +675,160 @@ class ProjectDraft(BaseModel):
     monitor_setup_data: Mapped[dict] = mapped_column(
         JSON_VALUE, default=dict, server_default=text("'{}'"), nullable=False
     )
+
+
+# 作品引用追踪：项目内已发布作品及其可审计 URL 别名。
+class TrackedWork(BaseModel):
+    """项目内需要追踪引用的已发布作品。"""
+
+    __tablename__ = "geo_tracked_work"
+    __table_args__ = (
+        CheckConstraint(
+            "link_status IN ('checking', 'normal', 'invalid', 'unknown')",
+            name="ck_geo_tracked_work_link_status",
+        ),
+        CheckConstraint(
+            "source_type IN ('ota_travel', 'government_official', "
+            "'enterprise_official', 'news_media', 'content_social', "
+            "'local_life', 'encyclopedia_qa', 'other')",
+            name="ck_geo_tracked_work_source_type",
+        ),
+        CheckConstraint(
+            "published_at_source IS NULL OR published_at_source IN "
+            "('json_ld', 'open_graph', 'html_meta', 'article_record')",
+            name="ck_geo_tracked_work_published_at_source",
+        ),
+        CheckConstraint(
+            "url_match_version > 0", name="ck_geo_tracked_work_match_version"
+        ),
+        CheckConstraint(
+            "consecutive_failures >= 0",
+            name="ck_geo_tracked_work_consecutive_failures",
+        ),
+        Index(
+            "uq_geo_tracked_work_active_url_hash",
+            "project_id",
+            "url_match_version",
+            "url_match_hash",
+            unique=True,
+            postgresql_where=text("is_deleted = false"),
+            sqlite_where=text("is_deleted = 0"),
+        ),
+        Index(
+            "ix_geo_tracked_work_project_created",
+            "project_id",
+            "is_deleted",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_geo_tracked_work_project_status_created",
+            "project_id",
+            "link_status",
+            "is_deleted",
+            "created_at",
+        ),
+        Index(
+            "ix_geo_tracked_work_project_domain",
+            "project_id",
+            "normalized_domain",
+            "is_deleted",
+        ),
+        Index(
+            "ix_geo_tracked_work_recheck",
+            text("next_check_at ASC NULLS FIRST"),
+            "id",
+            postgresql_where=text("is_deleted = false"),
+        ).ddl_if(dialect="postgresql"),
+        Index(
+            "ix_geo_tracked_work_recheck_sqlite",
+            "next_check_at",
+            "id",
+            sqlite_where=text("is_deleted = 0"),
+        ).ddl_if(dialect="sqlite"),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_url: Mapped[str] = mapped_column(Text, nullable=False)
+    normalized_url: Mapped[str] = mapped_column(Text, nullable=False)
+    url_match_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
+    url_match_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    normalized_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    source_type: Mapped[str] = mapped_column(
+        String(50), default="other", server_default="other", nullable=False
+    )
+    source_classifier_version: Mapped[str | None] = mapped_column(
+        String(50), nullable=True
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    published_at_source: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    link_status: Mapped[str] = mapped_column(
+        String(20), default="checking", server_default="checking", nullable=False
+    )
+    last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    next_check_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    link_check_dispatch_token: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
+    consecutive_failures: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    check_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    resolved_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    canonical_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class TrackedWorkUrlAlias(BaseModel):
+    """追踪作品的可审计 URL 精确匹配别名。"""
+
+    __tablename__ = "geo_tracked_work_url_alias"
+    __table_args__ = (
+        CheckConstraint(
+            "alias_type IN ('submitted', 'redirect', 'canonical')",
+            name="ck_geo_tracked_work_alias_type",
+        ),
+        CheckConstraint(
+            "url_match_version > 0", name="ck_geo_tracked_work_alias_match_version"
+        ),
+        Index(
+            "uq_geo_tracked_work_alias_active_hash",
+            "project_id",
+            "url_match_version",
+            "url_match_hash",
+            unique=True,
+            postgresql_where=text("is_deleted = false"),
+            sqlite_where=text("is_deleted = 0"),
+        ),
+        Index(
+            "ix_geo_tracked_work_alias_work",
+            "work_id",
+            "is_deleted",
+            "alias_type",
+            "id",
+        ),
+        Index(
+            "ix_geo_tracked_work_alias_match",
+            "project_id",
+            "url_match_version",
+            "url_match_hash",
+            "work_id",
+            postgresql_where=text("is_deleted = false"),
+            sqlite_where=text("is_deleted = 0"),
+        ),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    work_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    alias_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    normalized_url: Mapped[str] = mapped_column(Text, nullable=False)
+    url_match_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
+    url_match_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    discovered_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
