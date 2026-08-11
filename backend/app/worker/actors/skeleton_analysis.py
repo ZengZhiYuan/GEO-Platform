@@ -95,3 +95,14 @@ def analyze_skeleton_run(run_id: int) -> None:
             type(exc).__name__,
         )
         raise
+    except BaseException as exc:
+        # TimeLimitExceeded 非 Exception；日志对齐 failed，落库由 pipeline 负责。
+        if type(exc).__name__ != "TimeLimitExceeded":
+            raise
+        logger.error(
+            "[geo-generate] queue=skeleton_analysis biz_id=%s stage=- "
+            "status=failed exc_type=%s",
+            run_id,
+            type(exc).__name__,
+        )
+        raise

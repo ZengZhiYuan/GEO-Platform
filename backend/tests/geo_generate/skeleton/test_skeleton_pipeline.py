@@ -41,6 +41,10 @@ class ExpectedPipelineError(RuntimeError):
     """测试用：模拟组合阶段未捕获异常。"""
 
 
+class TimeLimitExceeded(BaseException):
+    """测试用：模拟 Dramatiq Actor 墙钟超时（继承 BaseException，非 Exception）。"""
+
+
 class FakePlaywrightRuntime:
     def __init__(self, **kwargs: Any) -> None:
         self.kwargs = kwargs
@@ -521,6 +525,41 @@ def test_playwright_runtime_closes_when_agent_raises(
     assert run.error_summary["stage"] == "pipeline"
     assert run.error_summary["exc_type"] == "ExpectedPipelineError"
     assert "boom" in (run.error_summary["detail"] or "")
+
+
+def test_time_limit_exceeded_marks_run_failed(
+    db, session_factory, pending_run, monkeypatch, external_call_counter
+):
+    """Dramatiq TimeLimitExceeded（BaseException）须落库 failed，不得卡在 running。"""
+    _install_sources(monkeypatch, _two_url_source())
+    _install_classify(
+        monkeypatch,
+        code_by_url={URL_A: "form_howto", URL_B: "form_howto"},
+        counter=external_call_counter,
+    )
+    _install_runtime(monkeypatch)
+    _install_analyze(
+        monkeypatch,
+        raise_exc=TimeLimitExceeded("actor time limit exceeded"),
+        counter=external_call_counter,
+    )
+
+    with pytest.raises(TimeLimitExceeded):
+        run_skeleton_pipeline(
+            session_factory=session_factory,
+            run_id=pending_run.id,
+            settings=_settings(),
+            classify_llm=CountingLlm({}),
+            agent_model=object(),
+        )
+
+    run = _load_run(db, pending_run.id)
+    assert run.status == "failed"
+    assert run.completed_at is not None
+    assert run.error_summary is not None
+    assert run.error_summary["message"] == "骨架分析执行超时"
+    assert run.error_summary["stage"] == "pipeline"
+    assert run.error_summary["exc_type"] == "TimeLimitExceeded"
     classified_rows = list(
         db.execute(
             select(SkeletonUrlClassification).where(

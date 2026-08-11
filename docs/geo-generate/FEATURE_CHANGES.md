@@ -39,11 +39,32 @@ backend/.venv/bin/python -m pytest -q --timeout=60 \
   backend/tests/geo_generate/test_article_generation_prompt.py
 ```
 
+## 2026-08-11 骨架分析 Actor 超时落库 failed
+
+### 变更摘要
+
+Dramatiq `TimeLimitExceeded`（由 `GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS` 触发）继承 `BaseException`，原 pipeline 仅捕获 `Exception` 导致超时后 run 可能卡在 `running`。现捕获该类超时、落库 `failed`，对外 `error_summary.message` 为「骨架分析执行超时」；Actor 同步打 `status=failed exc_type=TimeLimitExceeded` 结构化日志。
+
+### 影响范围
+
+- 代码：`services/skeleton_pipeline.py`；`worker/actors/skeleton_analysis.py`
+- 测试：`test_skeleton_pipeline.py`、`test_skeleton_actor.py`
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_skeleton_pipeline.py::test_time_limit_exceeded_marks_run_failed \
+  backend/tests/geo_generate/skeleton/test_skeleton_actor.py::test_actor_time_limit_exceeded_logs_failed
+```
+
 ## 2026-08-11 骨架分析 Actor 时限可配置
 
 ### 变更摘要
 
-`analyze_skeleton_run` 的 Dramatiq `time_limit` 由中间件默认 10 分钟改为环境变量 `GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS` 控制，默认 `1800`（30 分钟）。改配置后需重启 `worker-geo-generate` 生效。
+`analyze_skeleton_run` 的 Dramatiq `time_limit` 由中间件默认 10 分钟改为环境变量 `GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS` 控制，默认 `1800`（30 分钟）。改配置后需重启 `worker-geo-generate` 生效。超时中断后的落库行为见同日「超时落库 failed」。
 
 ### 影响范围
 
