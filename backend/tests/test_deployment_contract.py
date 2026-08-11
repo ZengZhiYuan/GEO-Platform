@@ -413,6 +413,35 @@ def test_prod_jenkins_reconstructs_all_background_services_after_ssh_argument_sp
     assert 'RESTART_BACKGROUND_SERVICES="$6"' not in remote_deploy
 
 
+def test_prod_jenkins_syncs_deploy_path_to_selected_tag_before_compose_config():
+    """生产 Compose 必须与本次构建镜像使用同一发布 Tag。"""
+    jenkinsfile = read_root_file("Jenkinsfile.prod")
+    deploy_stage = jenkinsfile.split("stage('Transfer and Deploy')", 1)[1].split(
+        "post {", 1
+    )[0]
+    remote_deploy = deploy_stage.split("<<'REMOTE_DEPLOY'", 1)[1].split(
+        "REMOTE_DEPLOY", 1
+    )[0]
+
+    for snippet in (
+        'if ! [[ "$SELECTED_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then',
+        'git rev-parse --is-inside-work-tree >/dev/null',
+        'git status --porcelain --untracked-files=no',
+        'git fetch --no-tags origin "refs/tags/${SELECTED_TAG}:refs/tags/${SELECTED_TAG}"',
+        'git checkout --detach "refs/tags/${SELECTED_TAG}"',
+        'TAG_COMMIT="$(git rev-parse "${SELECTED_TAG}^{commit}")"',
+        'HEAD_COMMIT="$(git rev-parse HEAD)"',
+        'if [[ "$HEAD_COMMIT" != "$TAG_COMMIT" ]]; then',
+    ):
+        assert snippet in remote_deploy
+
+    assert "git reset --hard" not in remote_deploy
+    assert "git clean" not in remote_deploy
+    assert remote_deploy.index('git checkout --detach "refs/tags/${SELECTED_TAG}"') < (
+        remote_deploy.index("docker compose config --quiet")
+    )
+
+
 def test_prod_jenkins_preserves_release_order_after_docker_load():
     jenkinsfile = read_root_file("Jenkinsfile.prod")
 
