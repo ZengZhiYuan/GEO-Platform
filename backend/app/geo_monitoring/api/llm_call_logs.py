@@ -55,6 +55,9 @@ def _summary_payload(row: LLMCallLog, *, agent_code_compat: bool = False) -> dic
         "completion_tokens": row.completion_tokens,
         "has_rendered_prompt": row.rendered_prompt is not None,
         "has_raw_response": row.raw_response is not None,
+        "has_initial_parse_error": row.initial_parse_error is not None,
+        "has_repair_raw_response": row.repair_raw_response is not None,
+        "has_repair_parse_error": row.repair_parse_error is not None,
         "started_at": row.started_at.isoformat() if row.started_at else None,
         "finished_at": row.finished_at.isoformat() if row.finished_at else None,
     }
@@ -68,8 +71,14 @@ def _detail_payload(row: LLMCallLog) -> dict:
     data = _summary_payload(row)
     data.pop("has_rendered_prompt")
     data.pop("has_raw_response")
+    data.pop("has_initial_parse_error")
+    data.pop("has_repair_raw_response")
+    data.pop("has_repair_parse_error")
     data["rendered_prompt"] = row.rendered_prompt
     data["raw_response"] = row.raw_response
+    data["initial_parse_error"] = row.initial_parse_error
+    data["repair_raw_response"] = row.repair_raw_response
+    data["repair_parse_error"] = row.repair_parse_error
     return data
 
 
