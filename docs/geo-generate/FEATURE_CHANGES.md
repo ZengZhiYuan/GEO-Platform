@@ -1,5 +1,27 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-11 优化理由取消建议性措辞校验
+
+### 变更摘要
+
+移除优化理由对建议性措辞（建议、应当、应该、可通过、需补充、需加强、优化方向）的服务端硬校验：LLM 输出的理由句中出现上述措辞不再校验失败、不再整批中断，改为正常通过并落库。系统提示词保留「只描述选中原因，不提供优化方法或行动建议」的用途约束，仅取消对具体建议性措辞的硬性拦截；其余校验（单句、120 字、量词、数值、空话、选因规则）与批次原子发布语义不变。
+
+### 影响范围
+
+- 代码：`services/optimization_reason_prompt.py`（删除 `_ADVICE_PHRASES` 与 `reason_contains_advice` 校验）；`services/prompts.py`（系统提示词删除建议措辞禁令条目）
+- 测试：`test_optimization_reason_prompt.py`（删除 `test_reason_rejects_advice_phrases`）
+- 文档：`生成文章工作台/2026-08-10-优化理由内容下钻/SPEC.md`（D2、§4.4）；`生成文章工作台/2026-08-09-优化理由LLM生成/SPEC.md`（严格校验、最终文案校验、真实模型评测门槛）；本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_optimization_reason_prompt.py \
+  backend/tests/geo_generate/test_optimization_reason_generator.py \
+  backend/tests/geo_generate/test_optimization_analysis_pipeline.py
+```
+
 ## 2026-08-11 文章 MD 图片占位符保存
 
 ### 变更摘要
@@ -501,6 +523,8 @@ backend/.venv/bin/python -m pytest -v \
 - **真实 LLM/网络 smoke** 须用户另行明确授权；未授权不得运行
 
 ## 2026-08-09 优化理由 LLM 生成
+
+> 历史记录：本节记录初版理由生成口径。「不含建议」的硬性措辞校验已被上方 2026-08-11「优化理由取消建议性措辞校验」条目覆盖；当前以取消该措辞校验后的行为为准。
 
 ### 变更摘要
 
