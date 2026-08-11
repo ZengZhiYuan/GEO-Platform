@@ -17,7 +17,7 @@
 为达成该目的，本主题实现一个按月触发、按 project 运行的分析任务：
 
 1. 取运行时刻前一个窗口期内被 AI 实际引用（`is_citation=true`）的全部网页及对应 AI 平台；
-2. 按信源平台（归一化域名）聚合并取引用量 Top N（默认 30，可配置）；
+2. 按信源平台（归一化域名）聚合并取引用量 Top N（默认 20，可配置）；
 3. 用 LLM 将每个信源平台下的被引 URL 分类到 12 类文章类型（清单由产品提供，固化为仓库常量）；
 4. 对每个「信源平台 × 文章类型」组合运行 LangGraph ReAct Agent；Agent 必须逐条调用受控 `fetch_url` 工具尝试全部 URL，工具先从原始 HTML 用 Trafilatura 抽取正文，失败后用 Playwright/Chromium 渲染并将 `page.content()` 再交给 Trafilatura，基于成功样本产出文章骨架与逐段写作指导；
 5. 分类结果与骨架产出分别落库，供后续生成文章阶段消费。
@@ -58,7 +58,7 @@
 | D1 | 分析按 project 各跑各的，数据按 `project_id` 隔离，与现有租户边界一致 |
 | D2 | 「信源平台」口径 = `ObservationCitation.normalized_domain`（缺失回退 `domain`）；展示名用 `site_name` |
 | D3 | 时间窗口 = 任务运行时刻往前 `GEO_GENERATE_SKELETON_WINDOW_DAYS`（默认 30）天；用 `MonitorRun.completed_at` 的半开区间 `[window_start, window_end)` 圈定未软删除 Run 集合（引用表无时间列） |
-| D4 | Top N 信源可配置（`GEO_GENERATE_SKELETON_TOP_SOURCES`，默认 30），排序键为信源引用总次数 |
+| D4 | Top N 信源可配置（`GEO_GENERATE_SKELETON_TOP_SOURCES`，默认 20），排序键为信源引用总次数 |
 | D5 | 12 类文章类型清单由用户提供，固化为 `backend/app/geo_generate/article_types.py` 常量；code 一经使用不得改名（是骨架表键的一部分） |
 | D6 | 不设组合阈值：Top N 信源下每个出现的「信源 × 类型」组合都跑一次 Agent；规模上限由组合并发、Agent 总步数和 Playwright 并发共同约束 |
 | D7 | Agent 组合级并发执行，复用监测域 `gather_bounded`（asyncio 信号量），并发数可配置 |
@@ -168,7 +168,7 @@ ObservationCitation.is_citation = true
 - Agent：使用 `langgraph.prebuilt.create_react_agent`，工具使用 LangChain `@tool` 契约；**不传** `response_format`；终稿为 messages 中最后一条非空助手 Markdown 文本；不自实现 OpenAI SDK 工具循环；
 - LLM：使用 `langchain_openai.ChatOpenAI`，`base_url` / `api_key` 复用 `GEO_GENERATE_LLM_*`，模型取 `GEO_GENERATE_SKELETON_LLM_MODEL`（为空回退 `GEO_GENERATE_LLM_MODEL`）；
 - 完整性续跑：每次 Agent 返回后检查服务端抓取台账。若仍有未尝试 URL，在原 LangGraph messages 后追加未尝试清单并继续运行；
-- 步数上限：`GEO_GENERATE_SKELETON_AGENT_MAX_STEPS`（默认 60）是整个组合的累计上限，包含首轮和所有完整性续跑，不得在续跑时重置；
+- 步数上限：`GEO_GENERATE_SKELETON_AGENT_MAX_STEPS`（默认 100）是整个组合的累计上限，包含首轮和所有完整性续跑，不得在续跑时重置；
 - 接受条件：只有抓取台账显示全部 URL 均已尝试、且至少一个 URL 成功时，才抽取并接受非空 Markdown 终稿（见 D20）。
 
 ### 7.2 fetch_url 工具契约
@@ -189,7 +189,7 @@ ObservationCitation.is_citation = true
 - 重复调用：同一 URL 首次合法调用即标记 attempted 并执行两级抓取；后续调用直接返回台账缓存，不重复发起网络请求；
 - 主路径：httpx `AsyncClient` 获取原始 HTML，再通过 `asyncio.to_thread` 调用 Trafilatura 抽取正文；HTTP 失败、超时、非 HTML、响应超限或抽取为空均进入 Playwright 回退；
 - Playwright 回退：复用当前 run 的 Chromium 进程，在独立非持久化 BrowserContext 中打开 URL，完成页面渲染后调用 `page.content()` 得到完整渲染后 HTML，再通过 `asyncio.to_thread` 用 Trafilatura 抽取正文；
-- Playwright 资源边界：并发受 `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY`（默认 2）限制；每次调用必须在 `finally` 关闭 BrowserContext，run 结束时关闭 browser 与 Playwright runtime；
+- Playwright 资源边界：并发受 `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY`（默认 3）限制；每次调用必须在 `finally` 关闭 BrowserContext，run 结束时关闭 browser 与 Playwright runtime；
 - 响应边界：原始 HTML 与渲染后 HTML 都受 `GEO_GENERATE_SKELETON_FETCH_MAX_BYTES`（默认 2,000,000）限制；正文截断至 `GEO_GENERATE_SKELETON_FETCH_MAX_CHARS`（默认 8000）字符；
 - SSRF 边界：仅允许 HTTP/HTTPS；httpx 每次重定向与 Playwright 主文档/子资源请求都必须拒绝回环、私网、链路本地、保留网段和云元数据地址；生产运行环境同时使用出站网络策略阻断内网网段；
 - 工具返回 JSON：`{"url", "attempted", "ok", "method", "title", "text", "primary_error", "fallback_error"}`；`method` 为 `trafilatura` / `playwright` / `null`；两级失败时 `ok=false`、`method=null`，并返回受控错误码，不返回异常堆栈或上游响应正文。
@@ -333,17 +333,17 @@ run 终态按以下确定性规则汇总：
 
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
-| `GEO_GENERATE_SKELETON_TOP_SOURCES` | 30 | Top N 信源 |
+| `GEO_GENERATE_SKELETON_TOP_SOURCES` | 20 | Top N 信源 |
 | `GEO_GENERATE_SKELETON_WINDOW_DAYS` | 30 | 时间窗口天数 |
 | `GEO_GENERATE_SKELETON_AGENT_CONCURRENCY` | 5 | 组合级 Agent 并发数 |
 | `GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE` | 20 | 分类每批 URL 数 |
 | `GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS` | 20 | httpx 主路径超时 |
 | `GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS` | 30 | Playwright 回退单 URL 超时 |
-| `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY` | 2 | 单 run 内 Chromium BrowserContext 并发上限 |
+| `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY` | 3 | 单 run 内 Chromium BrowserContext 并发上限 |
 | `GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH` | "" | 留空时使用 Playwright 配置的 Chromium |
 | `GEO_GENERATE_SKELETON_FETCH_MAX_BYTES` | 2000000 | 原始/渲染后 HTML 最大字节数 |
 | `GEO_GENERATE_SKELETON_FETCH_MAX_CHARS` | 8000 | 正文截断长度 |
-| `GEO_GENERATE_SKELETON_AGENT_MAX_STEPS` | 60 | 整个组合首轮 + 续跑的累计最大步数 |
+| `GEO_GENERATE_SKELETON_AGENT_MAX_STEPS` | 100 | 整个组合首轮 + 续跑的累计最大步数 |
 | `GEO_GENERATE_SKELETON_LLM_MODEL` | ""（回退 `GEO_GENERATE_LLM_MODEL`） | 骨架 LangGraph Agent 模型覆盖；URL 分类仍使用 `GEO_GENERATE_LLM_MODEL` |
 
 数值项进入配置的正整数校验清单。LLM base_url / api_key 复用 `GEO_GENERATE_LLM_*`，不新增凭证配置。

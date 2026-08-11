@@ -243,7 +243,7 @@ def test_analysis_revision_uses_null_safe_unique_indexes():
         "uq_geo_source_stat_run_platform_domain",
     }:
         assert f'"{name}"' in migration
-        assert f'unique=True' in migration
+        assert 'unique=True' in migration
 
 
 def test_analysis_revision_adds_required_indexes_and_uniques():
@@ -799,3 +799,23 @@ def test_schedule_active_name_index_downgrade_succeeds_without_duplicate_groups(
             )
         ).scalar_one()
     assert "WHERE" not in index_sql
+
+
+def test_work_citation_concurrent_indexes_are_retry_safe() -> None:
+    """并发建索引前先清理同名残留，避免 PostgreSQL 无效索引阻断重试。"""
+    sql = _run_alembic_sql(
+        "upgrade", "geo_monitoring_0041:geo_monitoring_0042"
+    )
+    index_names = (
+        "ix_geo_tracked_work_recheck_nulls_first",
+        "ix_geo_observation_citation_match_hash_observation",
+        "ix_geo_observation_citation_legacy_url_observation",
+    )
+
+    assert "CREATE INDEX CONCURRENTLY IF NOT EXISTS" not in sql
+    for index_name in index_names:
+        drop_statement = f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}"
+        create_statement = f"CREATE INDEX CONCURRENTLY {index_name}"
+        assert drop_statement in sql
+        assert create_statement in sql
+        assert sql.index(drop_statement) < sql.index(create_statement)

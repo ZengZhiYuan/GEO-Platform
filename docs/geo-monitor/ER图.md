@@ -1,7 +1,7 @@
 # GEO-Platform 数据库 ER 图
 
-> 对应 schema：`docs/geo-platform_schema.sql`（迁移链 0001→0031 空库转录，2026-08-05）。
-> Observation 事实矩阵（`geo_observation` 及其子表）为 SegmentIdBaseModel：ID 由 `geo_id_segment` 分配段号，表间**逻辑关联（无外键）**，图中以 `logical only` 标注。
+> 基线 schema 参考 `docs/geo-platform_schema.sql`；当前迁移 head 为 `geo_monitoring_0042`（2026-08-11），本图以当前模型和迁移为准。
+> Observation 事实矩阵（`geo_observation` 及其子表）为 SegmentIdBaseModel：ID 由 `geo_id_segment` 分配段号，表间**逻辑关联（无外键）**，图中以 `logical only` 标注。作品引用追踪两表继承通用 BaseModel，当前同样以逻辑 ID 关系关联，不声明数据库外键。
 
 ```mermaid
 erDiagram
@@ -73,6 +73,31 @@ erDiagram
   GEO_DOMAIN_SOURCE_TYPE {
     bigint id PK
     string domain UK
+  }
+  GEO_TRACKED_WORK {
+    bigint id PK
+    bigint project_id "logical only"
+    string title
+    text source_url
+    text normalized_url
+    int url_match_version
+    string url_match_hash
+    string normalized_domain
+    string source_type
+    datetime published_at "nullable"
+    string link_status
+    datetime next_check_at "nullable"
+  }
+  GEO_TRACKED_WORK_URL_ALIAS {
+    bigint id PK
+    bigint project_id "logical only"
+    bigint work_id "logical only"
+    string alias_type
+    text url
+    text normalized_url
+    int url_match_version
+    string url_match_hash
+    datetime discovered_at
   }
   GEO_ID_SEGMENT {
     string biz_tag PK
@@ -148,6 +173,11 @@ erDiagram
   GEO_MONITOR_RUN ||--o{ GEO_AGENT_EXECUTION : "geo_agent_execution.run_id -> geo_monitor_run.id"
   GEO_MONITOR_RUN ||--o{ GEO_PROVIDER_BATCH : "geo_provider_batch.run_id -> geo_monitor_run.id"
 
+  GEO_MONITOR_PROJECT ||--o{ GEO_TRACKED_WORK : "逻辑关系（无外键）：geo_tracked_work.project_id"
+  GEO_TRACKED_WORK ||--o{ GEO_TRACKED_WORK_URL_ALIAS : "逻辑关系（无外键）：geo_tracked_work_url_alias.work_id"
+  GEO_MONITOR_PROJECT ||--o{ GEO_TRACKED_WORK_URL_ALIAS : "逻辑关系（无外键）：geo_tracked_work_url_alias.project_id"
+  GEO_TRACKED_WORK_URL_ALIAS }o..o{ GEO_OBSERVATION_CITATION : "逻辑 URL 哈希匹配（无外键）"
+
   GEO_MONITOR_RUN ||--o{ GEO_OBSERVATION : "逻辑关系（无外键）：geo_observation.run_id"
   GEO_MONITOR_PROJECT ||--o{ GEO_OBSERVATION : "逻辑关系（无外键）：geo_observation.project_id"
   GEO_PROMPT ||--o{ GEO_OBSERVATION : "逻辑关系（无外键）：geo_observation.prompt_id"
@@ -167,3 +197,7 @@ erDiagram
   GEO_BRAND_IDENTITY ||--o{ GEO_RUN_BRAND_SCOPE : "逻辑关系（无外键）：geo_run_brand_scope.brand_identity_id"
   GEO_MONITOR_RUN ||--o{ GEO_PLATFORM_INSIGHT : "逻辑关系（无外键）：geo_platform_insight.run_id"
 ```
+
+作品与引用事实之间没有持久化关联表：读取时按相同的 `url_match_version` 和 `url_match_hash` 精确匹配，别名类型标识 submitted、redirect 或 canonical 命中来源。`geo_monitoring_0041` 创建 `geo_tracked_work` 与 `geo_tracked_work_url_alias`，`geo_monitoring_0042` 调整链接复查索引以兼容 PostgreSQL 与 SQLite。
+
+接口与读取口径见 [作品引用追踪前端对接接口文档.md](作品引用追踪前端对接接口文档.md) 和 [数据流转说明.md](数据流转说明.md)。

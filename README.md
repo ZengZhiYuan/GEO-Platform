@@ -380,7 +380,7 @@ GET /api/geo-monitoring/projects/{project_id}/reports?report_type=weekly&status=
 
 ## 后端部署、发布与回滚
 
-`docker-compose.yml` 只编排后端 API、Dramatiq worker 和 APScheduler scheduler，不启动 PostgreSQL、Redis、Nacos。生产建议将 Dramatiq worker 拆分为 `worker-collection`、`worker-analysis`、`worker-report`、`worker-analytics-cache`、`worker-geo-generate` 等服务；如部署文件尚未拆分，可继续使用 all-in-one `worker` 服务临时过渡（analytics cache / GEO 生成队列仍建议单独进程）。所有后端服务启用 Docker `init: true`，由容器 init 进程回收 Playwright/Chromium 等短生命周期子进程，避免业务进程承担 PID 1 reaper 职责。连接信息从根目录 `.env` 读取；现有 `REDIS_URL` 仅服务 Dramatiq / 凭证池，analytics 预热使用独立的 `ANALYTICS_CACHE_REDIS_*`。`worker-geo-generate` 复用同一 Playwright 基础镜像并消费 `optimization_analysis`、`skeleton_analysis` 与 `article_generation`；发布环境必须用出站网络策略禁止 RFC1918、loopback、link-local 和云元数据地址，作为抓取 SSRF 防护的运维补充。
+`docker-compose.yml` 只编排后端 API、Dramatiq worker 和 APScheduler scheduler，不启动 PostgreSQL、Redis、Nacos。生产建议将 Dramatiq worker 拆分为 `worker-collection`、`worker-work-tracking`、`worker-analysis`、`worker-report`、`worker-analytics-cache`、`worker-geo-generate` 等服务；如部署文件尚未拆分，可继续使用 all-in-one `worker` 服务临时过渡（作品链接检查、analytics cache / GEO 生成队列仍建议单独进程）。所有后端服务启用 Docker `init: true`，由容器 init 进程回收 Playwright/Chromium 等短生命周期子进程，避免业务进程承担 PID 1 reaper 职责。连接信息从根目录 `.env` 读取；现有 `REDIS_URL` 仅服务 Dramatiq / 凭证池，analytics 预热使用独立的 `ANALYTICS_CACHE_REDIS_*`。`worker-geo-generate` 复用同一 Playwright 基础镜像并消费 `optimization_analysis`、`skeleton_analysis` 与 `article_generation`；发布环境必须用出站网络策略禁止 RFC1918、loopback、link-local 和云元数据地址，作为抓取 SSRF 防护的运维补充。
 
 **Playwright 本地基础镜像：** 无 Registry 环境必须先在实际 Docker 构建节点准备 `geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1`。该低频基础镜像固化 Playwright、Chromium Headless Shell、系统 Chromium 依赖、中文字体、`gosu` 和 `appuser`；日常业务构建不再访问 Playwright CDN。Jenkins 构建前会检查该镜像，缺失时明确失败，不自动下载或回退。首次构建、仓库外备份、恢复和升级步骤见 [Playwright 本地基础镜像运维手册](./docs/Playwright本地基础镜像运维手册.md)。
 
@@ -396,15 +396,15 @@ docker compose config --quiet
 docker image inspect "${GEO_PLAYWRIGHT_BASE_IMAGE:-geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1}" >/dev/null
 docker compose build api
 
-docker compose stop worker-collection worker-analysis worker-report worker-analytics-cache worker-geo-generate scheduler
+docker compose stop worker-collection worker-work-tracking worker-analysis worker-report worker-analytics-cache worker-geo-generate scheduler
 docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head
 
-docker compose up -d worker-collection worker-analysis worker-report worker-analytics-cache worker-geo-generate scheduler
+docker compose up -d worker-collection worker-work-tracking worker-analysis worker-report worker-analytics-cache worker-geo-generate scheduler
 docker compose up -d api
 docker compose ps
 ```
 
-若部署文件仍使用旧的 all-in-one `worker` 服务，发布命令中的 `worker-collection worker-analysis worker-report` 临时替换为 `worker`；生产新部署建议采用拆分服务名。`worker-analytics-cache` / `worker-geo-generate` 默认 `--processes 1 --threads 1`，避免与 analysis worker 争抢；骨架吞吐优先加进程/副本，不提高单 run Playwright 并发。
+若部署文件仍使用旧的 all-in-one `worker` 服务，发布命令中的 `worker-collection worker-work-tracking worker-analysis worker-report` 临时替换为 `worker`；生产新部署建议采用拆分服务名。`worker-work-tracking` 默认 1 进程/4 线程；`worker-analytics-cache` / `worker-geo-generate` 默认 `--processes 1 --threads 1`，避免与 analysis worker 争抢；骨架吞吐优先加进程/副本，不提高单 run Playwright 并发。
 
 ### 每日最新 Run 指标与独立 analytics cache
 
@@ -442,12 +442,15 @@ backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py --
 ```bash
 docker compose logs -f --tail=100 api
 docker compose logs -f --tail=100 worker-collection
+docker compose logs -f --tail=100 worker-work-tracking
 docker compose logs -f --tail=100 worker-analysis
 docker compose logs -f --tail=100 worker-report
 docker compose logs -f --tail=100 worker-analytics-cache
 docker compose logs -f --tail=100 worker-geo-generate
 docker compose logs -f --tail=100 scheduler
-docker compose restart worker-collection worker-analysis worker-report worker-analytics-cache worker-geo-generate
+docker compose restart worker-collection worker-work-tracking worker-analysis worker-report worker-analytics-cache worker-geo-generate
+docker compose stop worker-work-tracking
+docker compose up -d worker-work-tracking
 docker compose stop worker-analytics-cache
 docker compose up -d worker-analytics-cache
 docker compose down
@@ -455,9 +458,9 @@ docker compose down
 
 不要轻易执行 `docker compose down -v`，它会删除报告持久卷 `geo_platform_reports_data`。容器访问宿主机中间件时，不要把 `DATABASE_URL` 或 `REDIS_URL` 的 host 写成 `localhost`，优先使用服务器内网 IP 或 `host.docker.internal`。
 
-生产镜像通过 `.dockerignore` 排除 `backend/tests`、`backend/scripts`、`backend/app/test` 与本地 `data/`，仅保留 API / worker / scheduler 运行所需代码。正式 Dramatiq 入口为 `app.worker.actors.*`，生产推荐拆分消费 `collection`、`analysis`、`report`、`analytics_cache`、`optimization_analysis`、`skeleton_analysis`、`article_generation` 等队列；历史 `app.workers` 空包已移除。覆盖率审计与预热脚本在发布机用 `backend/.venv` 对目标库执行，不打进生产镜像。
+生产镜像通过 `.dockerignore` 排除 `backend/tests`、`backend/scripts`、`backend/app/test` 与本地 `data/`，仅保留 API / worker / scheduler 运行所需代码。正式 Dramatiq 入口为 `app.worker.actors.*`，生产推荐拆分消费 `collection`、`work_tracking`、`analysis`、`report`、`analytics_cache`、`optimization_analysis`、`skeleton_analysis`、`article_generation` 等队列；历史 `app.workers` 空包已移除。覆盖率审计与预热脚本在发布机用 `backend/.venv` 对目标库执行，不打进生产镜像。
 
-**报告存储卷权限初始化：** 镜像内置 `backend/docker/entrypoint.sh` 作为 `ENTRYPOINT`，容器以 root 启动时会先 `chown/chmod` `REPORT_STORAGE_DIR`（named volume `geo_platform_reports_data` 或 bind mount 会覆盖构建期 `chown`），再用 `gosu` 降权到 `appuser` 运行 API / worker / scheduler，避免 `write_report_file()` 写临时文件时 `PermissionError: [Errno 13]`。entrypoint 只授权报告目录、绝不删除已有报告。若部署强制非 root（`user:` 指定 appuser 或只读 root）运行，entrypoint 无法 `chown` 挂载卷，必须在宿主机预先 `chown/chmod` 该目录归属容器用户；否则容器会在启动期报告 `REPORT_STORAGE_DIR is not writable` 并退出。详见 [docs/change-notes/report-storage-volume-permissions.md](./docs/change-notes/report-storage-volume-permissions.md)。
+**容器入口与报告存储：** 镜像内置 `backend/docker/entrypoint.sh` 作为 `ENTRYPOINT`；容器以 root 启动时只使用 `gosu`（或兼容降权工具）切换到 `appuser` 运行 API / worker / scheduler，不创建、探测或修改 `REPORT_STORAGE_DIR`。新报告统一直接上传 OSS，不再依赖本地报告卷；`REPORT_STORAGE_DIR` 仅用于兼容读取历史本地报告。若部署强制非 root（`user:` 指定 appuser 或只读 root）运行，应确保运行用户可访问应用必需目录，entrypoint 不会尝试修改宿主机挂载权限。
 
 ## Docker Compose 部署
 
@@ -488,7 +491,8 @@ docker compose down
 | `SCHEDULER_POLL_SECONDS` | 调度计划同步周期 |
 | `NACOS_ENABLED` / `NACOS_*` | 可选配置中心连接 |
 | `COLLECTION_*` | 采集超时、重试、并发、模力指数轮询上限、原始响应保存开关 |
-| `COLLECTION_WORKER_*` / `ANALYSIS_WORKER_*` / `REPORT_WORKER_*` / `ANALYTICS_CACHE_WORKER_*` / `GEO_GENERATE_WORKER_*` | 生产拆分 worker 的进程数和线程数；analytics-cache / geo-generate 默认 1/1；本地 all-in-one worker 可继续使用 `WORKER_PROCESSES` / `WORKER_THREADS` |
+| `WORK_CITATION_TRACKING_ENABLED` / `WORK_TRACKING_*` | 作品引用追踪总开关、导入导出容量和链接检查参数；链接检查必须使用声明具备 SSRF、DNS rebinding 与硬墙钟超时防护的受控代理。默认每 300 秒扫描 100 条，一天理论调度容量 28,800 条 |
+| `COLLECTION_WORKER_*` / `WORK_TRACKING_WORKER_*` / `ANALYSIS_WORKER_*` / `REPORT_WORKER_*` / `ANALYTICS_CACHE_WORKER_*` / `GEO_GENERATE_WORKER_*` | 生产拆分 worker 的进程数和线程数；作品链接检查默认 1 进程/4 线程，analytics-cache / geo-generate 默认 1/1；本地 all-in-one worker 可继续使用 `WORKER_PROCESSES` / `WORKER_THREADS` |
 | `GEO_GENERATE_SKELETON_*` | 信源文章骨架分析：Top N、窗口天数、定时批次项目级间隔（`GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS` 默认 30）、Agent/分类并发与批大小、抓取与 Playwright 超时/并发、HTML 字节与正文字符上限、步数上限、可选 Chromium 路径与模型覆盖（空则回退 `GEO_GENERATE_LLM_MODEL`）；见 `.env.example` |
 | `DOUBAO_*` / `QWEN_*` / `YUANBAO_*` / `DEEPSEEK_*` / `KIMI_*` | 官方平台 Adapter 开关、模型、密钥或凭证 |
 | `MOLIZHISHU_*` / `COLLECTION_MOLIZHISHU_*` | 模力指数 API 开关、Token、超时、轮询、截图默认、回调与区域列表 |
@@ -515,10 +519,11 @@ docker compose down
 
 ### Observation 统一事实模型与 Contract 完成（2026-08-05 起）
 
-- **迁移顺序**：`geo_monitoring_0029`（Expand：新增事实表）→ `geo_monitoring_0030`（Cutover eligible partial index）→ `geo_monitoring_0030_covering`（covering indexes）→ **`geo_monitoring_0031`（Contract：12 张 legacy 表 DROP + 情感表重命名 `geo_observation_sentiment_phrase` → `geo_brand_sentiment_phrase`）**。0031 为破坏性迁移，**downgrade 不可用（抛 NotImplementedError，恢复=从备份恢复）**；唯一 head `geo_monitoring_0031`。
+- **迁移顺序**：`geo_monitoring_0029`（Expand）→ `geo_monitoring_0030` / `geo_monitoring_0030_covering`（Cutover 与 covering indexes）→ `geo_monitoring_0031`（Contract）→ 后续增量迁移 → `geo_monitoring_0040`（LLM repair 诊断字段）→ `geo_generate_0006`（Worker 错误摘要 JSON 化）→ `geo_monitoring_0041`（作品库存、URL 别名与引用哈希字段）→ `geo_monitoring_0042`（可重试的并发匹配/复查索引）。0031 为破坏性迁移且 downgrade 不可用；当前唯一 head 为 **`geo_monitoring_0042`**。
 - **事实模型**：Observation 为唯一事实来源（`Run × Prompt × Platform` 矩阵 + CollectionAttempt 尝试 + 完整性门禁）；`GEO_FACT_WRITE_ENABLED` 开关已删除（Cutover 已完成，不再存在旧路径）。
 - **备份与回滚**：生产升级前必须备份数据库与报告目录；应用回滚不默认 downgrade 数据库。
-- **生产部署时序**：测试环境验证 → 合并 main → 同步代码 → 执行 0031 表迁移 → 部署服务。历史数据回填已完成（项目 1/5/7/13，按 Run 打 `fact_schema_version=1`），回填脚本与服务已按部署手册删除、不再提供；完整部署手册见 `docs/change-notes/legacy-schema-contract.md`；历史 Cutover 说明见 `docs/change-notes/prompt-filter-unified-fact-model.md` 与 `docs/采集任务生命周期说明.md` §9.6。
+- **作品引用追踪上线门禁**：测试环境先升级到 0042，再以 `backend\.venv\Scripts\python.exe backend\scripts\backfill_observation_citation_url_hash.py` 只读 dry-run；经审批后才允许追加 `--apply`，完成后再次 dry-run 并确认 `remaining=0`。在回填、对账和容量验收前保持 `WORK_CITATION_TRACKING_ENABLED=false`。这些命令会使用当前 `DATABASE_URL`，本次代码审核未执行它们。
+- **生产部署时序**：测试环境验证 → 合并 main → 同步代码 → 备份 → 执行迁移/受控回填 → 部署服务。历史 Observation 事实回填已完成，旧回填脚本与服务已删除；完整部署手册见 `docs/change-notes/legacy-schema-contract.md`，作品追踪增量见 `docs/change-notes/work-citation-tracking-monitoring-domain.md`。
 
 ## 测试与验收
 
@@ -621,6 +626,7 @@ npm run build
 - 线上整改计划：[docs/superpowers/plans/2026-06-30-production-readiness-remediation.md](./docs/superpowers/plans/2026-06-30-production-readiness-remediation.md)
 - 原型/API 映射：[docs/原型功能_API映射整合精简版.md](./docs/原型功能_API映射整合精简版.md)
 - 增量变更记录：[docs/change-notes/_integration-log.md](./docs/change-notes/_integration-log.md)
+- 作品引用追踪：[前端对接接口文档](./docs/geo-monitor/作品引用追踪前端对接接口文档.md)、[监测域变更记录](./docs/change-notes/work-citation-tracking-monitoring-domain.md)、[迁移设计](./docs/superpowers/specs/2026-08-10-work-citation-tracking-monitoring-domain-migration-design.md)
 - 远程空库建表指南：[docs/PostgreSQL远程建表操作文档_无需部署代码.md](./docs/PostgreSQL远程建表操作文档_无需部署代码.md)
 - 数据库 SQL 快照：[docs/geo-platform_schema.sql](./docs/geo-platform_schema.sql)
 - ER 图：[docs/ER图.md](./docs/ER图.md)

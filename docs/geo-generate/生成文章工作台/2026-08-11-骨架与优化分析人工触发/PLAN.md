@@ -60,7 +60,7 @@ def test_business_exception_data_in_response(client_or_handler):
 
 - [ ] **Step 2: 跑测确认失败**
 
-Run: `backend/.venv/bin/python -m pytest backend/tests/geo_generate/test_business_exception_data.py -v --timeout=60`  
+Run: `backend/.venv/bin/python -m pytest backend/tests/geo_generate/test_business_exception_data.py -v --timeout=60`
 Expected: FAIL
 
 - [ ] **Step 3: 最小实现**
@@ -118,7 +118,7 @@ EOF
 
 **Interfaces:**
 - Consumes: `get_in_progress_analysis`
-- Modifies: `trigger_manual_run` — 建批前若进行中则  
+- Modifies: `trigger_manual_run` — 建批前若进行中则
   `raise BusinessException(message="优化分析任务执行中", code=40948, status_code=409, data={"id": int(...), "status": str(...)})`
 - 仍绕过周幂等；broker 预检顺序：租户 → broker → 进行中检查 → 建批 → dispatch
 - `run_analysis_pipeline` 与 actor：按 SPEC §6 补 `[优化分析]` 中文 INFO
