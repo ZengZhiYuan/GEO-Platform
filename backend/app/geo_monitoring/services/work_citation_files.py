@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from datetime import datetime
 from io import BytesIO
+from pathlib import Path
 import struct
 from zipfile import BadZipFile, ZipFile
 
 import openpyxl
 import xlrd
 from xlrd.compdoc import CompDoc, CompDocError
-import xlwt
 from openpyxl.styles import Alignment, Font, PatternFill
 from sqlalchemy.orm import Session
 
@@ -25,6 +25,7 @@ from app.geo_monitoring.services import work_citation_tracking as tracking
 XLS_SIGNATURE = bytes.fromhex("D0CF11E0A1B11AE1")
 XLSX_SIGNATURE = b"PK"
 IMPORT_HEADERS = ("文章链接", "文章标题")
+IMPORT_TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "assets"
 MAX_XLSX_ARCHIVE_MEMBERS = 200
 MAX_XLSX_COMPRESSION_RATIO = 100
 PUBLISHED_AT_SOURCE_LABELS = {
@@ -260,42 +261,17 @@ def import_works(
 
 
 def build_import_template(file_format: str) -> tuple[bytes, str, str]:
+    """读取仓库内冻结的真实 XLS/XLSX 模板，不在请求时生成 Workbook。"""
     if file_format == "xls":
-        output = BytesIO()
-        workbook = xlwt.Workbook()
-        sheet = workbook.add_sheet("Sheet1")
-        header_style = xlwt.easyxf(
-            "font: bold on, colour white; pattern: pattern solid, fore_colour green; "
-            "align: horiz center, vert center"
-        )
-        for column, header in enumerate(IMPORT_HEADERS):
-            sheet.write(0, column, header, header_style)
-        sheet.col(0).width = 48 * 256
-        sheet.col(1).width = 36 * 256
-        workbook.save(output)
-        return (
-            output.getvalue(),
-            "works-import-template.xls",
-            "application/vnd.ms-excel",
-        )
-
-    workbook = openpyxl.Workbook()
-    sheet = workbook.active
-    sheet.title = "Sheet1"
-    sheet.append(list(IMPORT_HEADERS))
-    for cell in sheet[1]:
-        cell.fill = PatternFill("solid", fgColor="149447")
-        cell.font = Font(color="FFFFFF", bold=True)
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-    sheet.column_dimensions["A"].width = 48
-    sheet.column_dimensions["B"].width = 36
-    sheet.freeze_panes = "A2"
-    output = BytesIO()
-    workbook.save(output)
+        filename = "works-import-template.xls"
+        media_type = "application/vnd.ms-excel"
+    else:
+        filename = "works-import-template.xlsx"
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     return (
-        output.getvalue(),
-        "works-import-template.xlsx",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        (IMPORT_TEMPLATE_DIR / filename).read_bytes(),
+        filename,
+        media_type,
     )
 
 

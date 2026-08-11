@@ -26,6 +26,7 @@ from app.geo_monitoring.models import (
     PromptSet,
 )
 from app.geo_monitoring.observation_models import Observation
+from app.geo_monitoring.repositories import core_keywords as core_keyword_repo
 from app.geo_monitoring.schemas import CitationRead, PlatformEndpointType
 from app.geo_monitoring.services.answer_metadata import (
     extract_answer_metadata,
@@ -412,6 +413,7 @@ def _serialize_observation_answer_detail(
     observation: Observation,
     *,
     prompt: Prompt,
+    core_keyword: CoreKeyword | None,
     children: ObservationChildren,
     collection_source: str | None,
     run_no: str | None = None,
@@ -443,6 +445,8 @@ def _serialize_observation_answer_detail(
         "prompt_text": prompt.prompt_text,
         "prompt_type": prompt.prompt_type,
         "prompt_type_label": resolve_prompt_type_label(prompt.prompt_type),
+        "core_keyword_id": core_keyword.id if core_keyword is not None else None,
+        "core_keyword": core_keyword.keyword if core_keyword is not None else None,
         "raw_text": observation.raw_text or "",
         "normalized_text": observation.normalized_text,
         "collected_at": collected_at_value,
@@ -706,19 +710,7 @@ def _load_platforms_by_codes(
 def _load_core_keywords_by_ids(
     db: Session, keyword_ids: Collection[int]
 ) -> dict[int, CoreKeyword]:
-    ids = list({int(value) for value in keyword_ids if value is not None})
-    if not ids:
-        return {}
-    keywords = list(
-        db.execute(
-            select(CoreKeyword).where(
-                CoreKeyword.id.in_(ids),
-                CoreKeyword.is_deleted.is_(False),
-            )
-        )
-        .scalars()
-        .all()
-    )
+    keywords = core_keyword_repo.list_by_ids(db, keyword_ids)
     return {keyword.id: keyword for keyword in keywords}
 
 
@@ -765,6 +757,11 @@ def list_conversation_question_answers(
         project_id=project_id,
         prompt_id=prompt_id,
     )
+    keywords_by_id = _load_core_keywords_by_ids(
+        db,
+        [prompt.core_keyword_id] if prompt.core_keyword_id is not None else [],
+    )
+    core_keyword = keywords_by_id.get(prompt.core_keyword_id)
 
     use_time_filter = (
         start_at is not None or end_at is not None
@@ -820,6 +817,7 @@ def list_conversation_question_answers(
         _serialize_observation_answer_detail(
             observation,
             prompt=prompt,
+            core_keyword=core_keyword,
             children=children[observation.id],
             collection_source=(
                 runs_by_id[observation.run_id].collection_source

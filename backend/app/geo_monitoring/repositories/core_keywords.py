@@ -1,5 +1,7 @@
 """核心词仓储。"""
 
+from collections.abc import Collection
+
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -13,6 +15,22 @@ def get_by_id(db: Session, keyword_id: int) -> CoreKeyword | None:
             CoreKeyword.is_deleted.is_(False),
         )
     ).scalar_one_or_none()
+
+
+def list_by_ids(db: Session, keyword_ids: Collection[int]) -> list[CoreKeyword]:
+    ids = list(dict.fromkeys(int(value) for value in keyword_ids if value is not None))
+    if not ids:
+        return []
+    return list(
+        db.execute(
+            select(CoreKeyword).where(
+                CoreKeyword.id.in_(ids),
+                CoreKeyword.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
 
 
 def list_keywords(

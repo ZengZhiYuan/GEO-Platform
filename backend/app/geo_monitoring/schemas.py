@@ -1027,6 +1027,8 @@ class AnswerDetailRead(AnswerRead):
     prompt_text: str
     prompt_type: str
     prompt_type_label: str
+    core_keyword_id: int | None = None
+    core_keyword: str | None = None
     reasoning_text: str | None = None
     reasoning_summary: str | None = None
     reasoning_content: str | None = None
@@ -1444,6 +1446,8 @@ class ConversationAnswerRead(BaseModel):
     prompt_text: str
     prompt_type: str
     prompt_type_label: str
+    core_keyword_id: int | None = None
+    core_keyword: str | None = None
     raw_text: str
     normalized_text: str | None = None
     collected_at: datetime
