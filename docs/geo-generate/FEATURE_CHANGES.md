@@ -1,5 +1,49 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-11 骨架分析 Actor 时限可配置
+
+### 变更摘要
+
+`analyze_skeleton_run` 的 Dramatiq `time_limit` 由中间件默认 10 分钟改为环境变量 `GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS` 控制，默认 `1800`（30 分钟）。改配置后需重启 `worker-geo-generate` 生效。
+
+### 影响范围
+
+- 代码：`core/config.py`；`worker/actors/skeleton_analysis.py`
+- 配置：`.env.example`
+- 测试：`test_skeleton_config.py`、`test_skeleton_actor.py`、`test_config.py`
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_skeleton_config.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_actor.py \
+  backend/tests/test_config.py -k skeleton
+```
+
+## 2026-08-11 文章创作记录列表按更新时间排序
+
+### 变更摘要
+
+文章创作记录列表默认排序由 `created_at DESC, id DESC` 改为 `updated_at DESC, id DESC`：最近更新（含编辑保存）的文章排最前，`id DESC` 保留作稳定次级排序。排序为后端固定规则，接口入参与分页结构不变。
+
+### 影响范围
+
+- 代码：`repositories/articles.py`（`list_articles` / `list_by_analysis` 两处排序字段改为 `updated_at`）
+- 测试：`test_article_api.py`（排序用例命名更新，新增「created_at 早但最近编辑的文章按 updated_at 置顶」用例）
+- 文档：查询与编辑 API `SPEC.md`（§8 数据来源、§12.3 文章列表验收）；工作台 `API接口文档.md`（§1.4、文章列表出参排序）；本文件
+- 前端 / API 入参 / 迁移 / 索引：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_article_api.py \
+  backend/tests/geo_generate/test_article_workbench_repositories.py
+```
+
 ## 2026-08-11 优化理由取消建议性措辞校验
 
 ### 变更摘要

@@ -96,7 +96,7 @@
 | `page` | integer | `1` | 页码，≥ 1 |
 | `page_size` | integer | `10` | 每页条数，1–100 |
 
-- 文章列表排序：`created_at DESC, id DESC`；排除软删。
+- 文章列表排序：`updated_at DESC, id DESC`；排除软删。
 - 待优化问题列表：`id ASC`；**非分页**，一次返回全量。
 - 时间为项目统一 ISO 8601 JSON 格式；空字段使用 JSON `null`。
 
@@ -578,7 +578,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/generate-articl
 | `page_size` | integer | 否 | `10` | 1–100 |
 
 **出参：** 分页结构，`items` 为 [ArticleListItem](#26-articlelistitem文章列表项) 数组。
-排序：`created_at DESC, id DESC`；排除软删。
+排序：`updated_at DESC, id DESC`；排除软删。
 
 **调用示例：**
 
