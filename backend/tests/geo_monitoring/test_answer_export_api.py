@@ -15,6 +15,7 @@ from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
 from app.geo_monitoring.models import (
     AIPlatform,
     Brand,
+    CoreKeyword,
     MonitorProject,
     MonitorRun,
     Prompt,
@@ -64,6 +65,12 @@ def _seed_observation_conversation_project(session_factory) -> dict[str, Any]:
         )
         db.add(target)
         db.flush()
+        core_keyword = CoreKeyword(
+            project_id=project.id,
+            keyword="文旅品牌推荐",
+        )
+        db.add(core_keyword)
+        db.flush()
         prompt_set = PromptSet(
             project_id=project.id,
             set_name="export-conv",
@@ -78,6 +85,7 @@ def _seed_observation_conversation_project(session_factory) -> dict[str, Any]:
             prompt_code="p1",
             prompt_text="哪个文旅品牌更值得推荐？",
             prompt_type="brand_recommendation",
+            core_keyword_id=core_keyword.id,
             contains_brand=False,
             enabled=True,
             sort_order=0,
@@ -208,6 +216,7 @@ def _seed_observation_conversation_project(session_factory) -> dict[str, Any]:
             "run_id": run.id,
             "prompt_a_id": prompt_a.id,
             "prompt_b_id": prompt_b.id,
+            "core_keyword_id": core_keyword.id,
             "target_brand_id": target.id,
             "all_valid_observation_ids": all_valid_ids,
             "detail_observation_id": detail_obs_id,
@@ -265,6 +274,8 @@ def test_answer_detail_includes_prompt_and_metadata(client, session_factory):
         assert data["prompt_text"] == "哪个文旅品牌更值得推荐？"
         assert data["prompt_type"] == "brand_recommendation"
         assert data["prompt_type_label"] == "品牌推荐"
+        assert data["core_keyword_id"] == seeded["core_keyword_id"]
+        assert data["core_keyword"] == "文旅品牌推荐"
         assert data["reasoning_text"] == "比较各品牌优势。"
         assert data["search_keywords"] == ["杭州文旅", "宋城"]
         assert data["raw_response_safe"] is not None
@@ -341,6 +352,41 @@ def test_conversation_question_answers_exposes_metadata_from_raw_response(
     )
     assert qwen_item["reasoning_text"] == "分析用户需求。"
     assert qwen_item["search_keywords"] == ["文旅推荐"]
+    assert qwen_item["core_keyword_id"] == conversation_run["core_keyword_id"]
+    assert qwen_item["core_keyword"] == "文旅品牌推荐"
+
+
+def test_conversation_question_answers_returns_null_core_keyword_when_unassigned(
+    client, conversation_run
+):
+    response = client.get(
+        f"/api/geo-monitoring/projects/{conversation_run['project_id']}/"
+        f"conversation-questions/{conversation_run['prompt_b_id']}/answers",
+        params={"run_id": conversation_run["run_id"]},
+    )
+    body = response.json()
+    assert body["code"] == 0
+    item = body["data"]["items"][0]
+    assert item["core_keyword_id"] is None
+    assert item["core_keyword"] is None
+
+
+def test_answer_detail_returns_null_core_keyword_when_soft_deleted(
+    client, session_factory, conversation_run
+):
+    with session_factory() as db:
+        core_keyword = db.get(CoreKeyword, conversation_run["core_keyword_id"])
+        assert core_keyword is not None
+        core_keyword.is_deleted = True
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/answers/{conversation_run['detail_observation_id']}"
+    )
+    body = response.json()
+    assert body["code"] == 0
+    assert body["data"]["core_keyword_id"] is None
+    assert body["data"]["core_keyword"] is None
 
 
 def test_conversation_questions_export_csv(client, conversation_run):
@@ -783,11 +829,18 @@ def _seed_two_observations(session_factory) -> tuple[int, int]:
         )
         db.add(prompt_set)
         db.flush()
+        core_keyword = CoreKeyword(
+            project_id=project.id,
+            keyword="批量详情核心词",
+        )
+        db.add(core_keyword)
+        db.flush()
         prompt = Prompt(
             prompt_set_id=prompt_set.id,
             prompt_code="batch-q1",
             prompt_text="批量详情问题",
             prompt_type="category_recommendation",
+            core_keyword_id=core_keyword.id,
             contains_brand=False,
             enabled=True,
             sort_order=0,
@@ -876,8 +929,12 @@ def test_batch_answer_detail_returns_items_in_request_order(client, session_fact
         assert items[0]["prompt_text"] == "批量详情问题"
         assert items[0]["prompt_type"] == "category_recommendation"
         assert items[0]["prompt_type_label"] == "品类推荐"
+        assert items[0]["core_keyword_id"] is not None
+        assert items[0]["core_keyword"] == "批量详情核心词"
         assert items[1]["raw_text"] == "回答甲"
         assert items[1]["prompt_type_label"] == "品类推荐"
+        assert items[1]["core_keyword_id"] == items[0]["core_keyword_id"]
+        assert items[1]["core_keyword"] == "批量详情核心词"
     finally:
         shutdown_id_generator()
 

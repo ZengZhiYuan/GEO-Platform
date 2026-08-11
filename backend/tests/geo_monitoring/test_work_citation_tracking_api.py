@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 import inspect
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -980,14 +981,62 @@ def test_source_performance_prefers_extracted_name_over_recent_domain_fallback(
 
 
 @pytest.mark.parametrize("file_format", ["xls", "xlsx"])
-def test_downloaded_import_template_is_real_format_and_reimportable(
-    client, project_id, file_format
+def test_import_template_is_served_from_frozen_asset(
+    file_format: str,
+    monkeypatch,
+) -> None:
+    def reject_workbook_generation(*args, **kwargs):
+        raise AssertionError("import template must not be generated at request time")
+
+    if file_format == "xls":
+        monkeypatch.setattr(
+            work_citation_files,
+            "xlwt",
+            SimpleNamespace(Workbook=reject_workbook_generation),
+            raising=False,
+        )
+    else:
+        monkeypatch.setattr(
+            work_citation_files.openpyxl,
+            "Workbook",
+            reject_workbook_generation,
+        )
+
+    content, filename, _ = work_citation_files.build_import_template(file_format)
+    asset_path = (
+        Path(work_citation_files.__file__).resolve().parent.parent / "assets" / filename
+    )
+
+    assert content == asset_path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("file_format", "filename", "media_type"),
+    [
+        ("xls", "works-import-template.xls", "application/vnd.ms-excel"),
+        (
+            "xlsx",
+            "works-import-template.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+    ],
+)
+def test_downloaded_import_template_is_fixed_real_format_and_structurally_valid(
+    client,
+    project_id,
+    file_format,
+    filename,
+    media_type,
 ) -> None:
     template = client.get(
         f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import-template",
         params={"format": file_format},
     )
     assert template.status_code == 200
+    assert template.headers["content-type"] == media_type
+    assert template.headers["content-disposition"] == (
+        f'attachment; filename="{filename}"'
+    )
     if file_format == "xls":
         assert template.content.startswith(bytes.fromhex("D0CF11E0A1B11AE1"))
         book = xlrd.open_workbook(file_contents=template.content)
@@ -998,6 +1047,59 @@ def test_downloaded_import_template_is_real_format_and_reimportable(
         book = openpyxl.load_workbook(BytesIO(template.content), read_only=True)
         sheet = book["Sheet1"]
         assert [sheet["A1"].value, sheet["B1"].value] == ["文章链接", "文章标题"]
+
+    with pytest.raises(BusinessException) as exc_info:
+        work_citation_files.parse_import_file(
+            template.content,
+            filename=filename,
+        )
+    assert exc_info.value.code == 42215
+    assert exc_info.value.data == {
+        "errors": [{"field": "file", "message": "导入文件没有作品数据"}]
+    }
+
+
+def test_import_template_defaults_to_fixed_xlsx(client, project_id) -> None:
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import-template"
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-disposition"] == (
+        'attachment; filename="works-import-template.xlsx"'
+    )
+    assert (
+        response.content
+        == (
+            work_citation_files.IMPORT_TEMPLATE_DIR / "works-import-template.xlsx"
+        ).read_bytes()
+    )
+
+
+@pytest.mark.parametrize("file_format", ["xls", "xlsx"])
+def test_missing_import_template_does_not_fallback_to_dynamic_generation(
+    tmp_path,
+    monkeypatch,
+    file_format,
+) -> None:
+    def reject_workbook_generation(*args, **kwargs):
+        raise AssertionError("missing fixed asset must not trigger workbook generation")
+
+    monkeypatch.setattr(work_citation_files, "IMPORT_TEMPLATE_DIR", tmp_path)
+    monkeypatch.setattr(
+        work_citation_files,
+        "xlwt",
+        SimpleNamespace(Workbook=reject_workbook_generation),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        work_citation_files.openpyxl,
+        "Workbook",
+        reject_workbook_generation,
+    )
+
+    with pytest.raises(FileNotFoundError):
+        work_citation_files.build_import_template(file_format)
 
 
 @pytest.mark.parametrize("file_format", ["xls", "xlsx"])
