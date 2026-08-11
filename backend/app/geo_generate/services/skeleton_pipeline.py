@@ -9,7 +9,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from sqlalchemy import select
@@ -32,6 +32,10 @@ from app.geo_generate.agents.skeleton_prompts import SKELETON_PROMPT_VERSION
 from app.geo_generate.article_types import get_skeleton_article_type
 from app.geo_generate.models import SkeletonAnalysisRun
 from app.geo_generate.repositories import skeleton as skeleton_repo
+from app.geo_generate.services.error_summary import (
+    build_error_summary,
+    project_error_summary_message,
+)
 from app.geo_generate.services.llm import GenerateLlm
 from app.geo_generate.services.skeleton_citations import (
     CitedUrl,
@@ -43,6 +47,8 @@ from app.geo_generate.services.skeleton_classification import (
     classify_source_urls,
 )
 from app.geo_monitoring.models import MonitorProject
+
+SkeletonPipelineOutcome = Literal["succeeded", "failed", "skipped"]
 
 logger = logging.getLogger(__name__)
 
@@ -259,25 +265,33 @@ def trigger_manual_skeleton_run(
 
     try:
         dispatch(run_id)
-    except Exception:
-        logger.exception(
-            "[骨架分析] 投递失败 project_id=%s run_id=%s",
+    except Exception as exc:
+        logger.error(
+            "[骨架分析] 投递失败 project_id=%s run_id=%s stage=dispatch "
+            "exc_type=%s",
             project_id,
             run_id,
+            type(exc).__name__,
         )
         try:
             skeleton_repo.fail_pending_run(
                 db,
                 run_id=run_id,
-                error_message="dispatch_failed",
+                error_summary=build_error_summary(
+                    message="dispatch_failed",
+                    stage="dispatch",
+                    exc=exc,
+                ),
                 completed_at=now_store(),
             )
             db.commit()
-        except Exception:
+        except Exception as mark_exc:
             db.rollback()
-            logger.exception(
-                "[骨架分析] 标记投递失败状态出错 run_id=%s",
+            logger.error(
+                "[骨架分析] 标记投递失败状态出错 run_id=%s stage=dispatch "
+                "exc_type=%s",
                 run_id,
+                type(mark_exc).__name__,
             )
         raise BusinessException(
             message="生成分发器不可用",
@@ -336,11 +350,14 @@ def enqueue_skeleton_batch(
             )
             db.commit()
             run_id = int(run.id)
-        except Exception:
+        except Exception as exc:
             db.rollback()
             result.failed += 1
-            logger.exception(
-                "骨架批次创建 run 失败 project_id=%s", project_id
+            logger.error(
+                "[骨架分析] 批次创建 run 失败 project_id=%s stage=pipeline "
+                "exc_type=%s",
+                project_id,
+                type(exc).__name__,
             )
             continue
 
@@ -348,31 +365,69 @@ def enqueue_skeleton_batch(
         # 投递失败时条件置 failed，避免孤儿 pending 屏蔽后续批次。
         try:
             dispatch(run_id)
-        except Exception:
+        except Exception as exc:
             result.failed += 1
-            logger.exception(
-                "骨架批次投递失败 project_id=%s run_id=%s",
+            logger.error(
+                "[骨架分析] 批次投递失败 project_id=%s run_id=%s "
+                "stage=dispatch exc_type=%s",
                 project_id,
                 run_id,
+                type(exc).__name__,
             )
             try:
                 skeleton_repo.fail_pending_run(
                     db,
                     run_id=run_id,
-                    error_message="dispatch_failed",
+                    error_summary=build_error_summary(
+                        message="dispatch_failed",
+                        stage="dispatch",
+                        exc=exc,
+                    ),
                     completed_at=now_store(),
                 )
                 db.commit()
-            except Exception:
+            except Exception as mark_exc:
                 db.rollback()
-                logger.exception(
-                    "骨架批次标记投递失败状态出错 run_id=%s",
+                logger.error(
+                    "[骨架分析] 批次标记投递失败状态出错 run_id=%s "
+                    "stage=dispatch exc_type=%s",
                     run_id,
+                    type(mark_exc).__name__,
                 )
             continue
         result.enqueued += 1
 
     return result
+
+
+def _build_default_skeleton_classify_llm(
+    cfg: Any,
+    *,
+    run_id: int,
+    project_id: int,
+    tenant_id: int | None,
+) -> GenerateLlm:
+    """骨架 URL 分类默认 LLM：必须携带 failure_context，避免无参 from_settings TypeError。"""
+    from app.core.llm_failure_log import (
+        LLMCallContext,
+        LLMFailureSource,
+        build_llm_failure_sink,
+    )
+
+    classify_context = LLMCallContext.new(
+        source=LLMFailureSource.GEO_GENERATE_SKELETON_CLASSIFY,
+        operation="classify_skeleton_urls",
+        biz_type="skeleton_analysis_run",
+        biz_id=str(run_id),
+        project_id=project_id,
+        run_id=run_id,
+        tenant_id=tenant_id,
+    )
+    return GenerateLlm.from_settings(
+        cfg,
+        failure_context=classify_context,
+        failure_sink=build_llm_failure_sink(),
+    )
 
 
 def run_skeleton_pipeline(
@@ -383,8 +438,12 @@ def run_skeleton_pipeline(
     classify_llm: Any | None = None,
     agent_model: Any | None = None,
     fetcher_factory: FetcherFactory | None = None,
-) -> None:
-    """抢占 → Stage A/B → 组合分析 → 短事务落库；未捕获异常标记 failed 后原样抛出。"""
+) -> SkeletonPipelineOutcome:
+    """抢占 → Stage A/B → 组合分析 → 短事务落库；未捕获异常标记 failed 后原样抛出。
+
+    返回 ``succeeded`` / ``failed`` / ``skipped``，供 Actor 正确记录终态日志
+    （业务失败吞掉后不得误报 succeeded）。
+    """
     cfg = _resolve_settings(settings)
 
     logger.info("[骨架分析] 开始执行 run_id=%s", run_id)
@@ -394,7 +453,7 @@ def run_skeleton_pipeline(
             "[骨架分析] 认领跳过 run_id=%s 原因=无法抢占(非pending或已处理)",
             run_id,
         )
-        return
+        return "skipped"
 
     logger.info(
         "[骨架分析] 认领成功 run_id=%s project_id=%s",
@@ -420,10 +479,15 @@ def run_skeleton_pipeline(
                 "骨架分析结束 run_id=%s 状态=succeeded 原因=窗口内无信源",
                 run_id,
             )
-            return
+            return "succeeded"
 
         batch_size = _settings_int(cfg, "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE", 20)
-        llm = classify_llm or GenerateLlm.from_settings(cfg)
+        llm = classify_llm or _build_default_skeleton_classify_llm(
+            cfg,
+            run_id=int(run_id),
+            project_id=int(claimed.project_id),
+            tenant_id=getattr(claimed, "tenant_id", None),
+        )
         classify_model_name = _settings_str(cfg, "GEO_GENERATE_LLM_MODEL", "").strip() or None
         source_total = len(sources)
         logger.info(
@@ -537,7 +601,7 @@ def run_skeleton_pipeline(
                 "错误=all_url_classification_failed",
                 run_id,
             )
-            return
+            return "failed"
 
         _persist_classifications(session_factory, rows=classification_rows)
         logger.info(
@@ -557,7 +621,7 @@ def run_skeleton_pipeline(
             fetcher_factory=fetcher_factory,
             run_id=run_id,
         )
-        _persist_combo_results(
+        final_status = _persist_combo_results(
             session_factory,
             run_id=run_id,
             claimed=claimed,
@@ -565,6 +629,7 @@ def run_skeleton_pipeline(
             combo_outcomes=combo_outcomes,
             classification_failed=counters["url_classification_failed"],
         )
+        return "failed" if final_status == "failed" else "succeeded"
     except Exception as exc:
         logger.error(
             "骨架分析异常 run_id=%s 异常类型=%s",
@@ -644,7 +709,7 @@ def _finalize_empty_success(
                 "combo_skipped": 0,
             },
             completed_at=now_store(),
-            error_message=None,
+            error_summary=None,
         )
         db.commit()
     except Exception:
@@ -768,7 +833,10 @@ def _persist_all_classification_failed(
                 "combo_skipped": 0,
             },
             completed_at=now_store(),
-            error_message="all_url_classification_failed",
+            error_summary=build_error_summary(
+                message="all_url_classification_failed",
+                stage="pipeline",
+            ),
         )
         db.commit()
     except Exception:
@@ -1070,7 +1138,7 @@ def _persist_combo_results(
     counters: dict[str, int],
     combo_outcomes: list[_ComboOutcome],
     classification_failed: int,
-) -> None:
+) -> str:
     fetch_updates: list[skeleton_repo.FetchOutcomeUpdate] = []
     guide_rows: list[dict[str, Any]] = []
     combo_succeeded = 0
@@ -1102,8 +1170,15 @@ def _persist_combo_results(
         run = db.get(SkeletonAnalysisRun, run_id)
         if run is None:
             db.rollback()
-            return
-        error_message = None if status != "failed" else "no_combo_succeeded"
+            return status
+        error_summary = (
+            None
+            if status != "failed"
+            else build_error_summary(
+                message="no_combo_succeeded",
+                stage="pipeline",
+            )
+        )
         skeleton_repo.finalize_run(
             db,
             run,
@@ -1115,7 +1190,7 @@ def _persist_combo_results(
                 "combo_skipped": combo_skipped,
             },
             completed_at=now_store(),
-            error_message=error_message,
+            error_summary=error_summary,
         )
         db.commit()
         logger.info(
@@ -1129,13 +1204,14 @@ def _persist_combo_results(
             combo_total,
             combo_succeeded,
             combo_skipped,
-            error_message or "",
+            project_error_summary_message(error_summary) or "",
         )
     except Exception:
         db.rollback()
         raise
     finally:
         db.close()
+    return status
 
 
 def _controlled_error_message(error: BaseException) -> str:
@@ -1182,17 +1258,24 @@ def _mark_run_failed(
             status="failed",
             counters=failed_counters,
             completed_at=now_store(),
-            error_message=_controlled_error_message(error),
+            error_summary=build_error_summary(
+                message=_controlled_error_message(error),
+                stage="pipeline",
+                exc=error,
+            ),
         )
         db.commit()
         logger.info(
             "骨架分析已标记失败 run_id=%s 状态=failed",
             run_id,
         )
-    except Exception:
+    except Exception as mark_exc:
         db.rollback()
-        logger.exception(
-            "骨架分析标记失败状态出错 run_id=%s", run_id
+        logger.error(
+            "[骨架分析] 标记失败状态出错 run_id=%s stage=pipeline "
+            "exc_type=%s",
+            run_id,
+            type(mark_exc).__name__,
         )
     finally:
         db.close()
@@ -1200,6 +1283,7 @@ def _mark_run_failed(
 
 __all__ = [
     "SkeletonBatchEnqueueResult",
+    "SkeletonPipelineOutcome",
     "create_skeleton_run",
     "enqueue_skeleton_batch",
     "run_skeleton_pipeline",

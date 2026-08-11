@@ -519,7 +519,7 @@ docker compose down
 
 ### Observation 统一事实模型与 Contract 完成（2026-08-05 起）
 
-- **迁移顺序**：`geo_monitoring_0029`（Expand）→ `geo_monitoring_0030` / `geo_monitoring_0030_covering`（Cutover 与 covering indexes）→ `geo_monitoring_0031`（Contract）→ 后续增量迁移 → `geo_monitoring_0040`（LLM repair 诊断字段）→ `geo_monitoring_0041`（作品库存、URL 别名与引用哈希字段）→ `geo_monitoring_0042`（可重试的并发匹配/复查索引）。0031 为破坏性迁移且 downgrade 不可用；当前唯一 head 为 **`geo_monitoring_0042`**。
+- **迁移顺序**：`geo_monitoring_0029`（Expand）→ `geo_monitoring_0030` / `geo_monitoring_0030_covering`（Cutover 与 covering indexes）→ `geo_monitoring_0031`（Contract）→ 后续增量迁移 → `geo_monitoring_0040`（LLM repair 诊断字段）→ `geo_generate_0006`（Worker 错误摘要 JSON 化）→ `geo_monitoring_0041`（作品库存、URL 别名与引用哈希字段）→ `geo_monitoring_0042`（可重试的并发匹配/复查索引）。0031 为破坏性迁移且 downgrade 不可用；当前唯一 head 为 **`geo_monitoring_0042`**。
 - **事实模型**：Observation 为唯一事实来源（`Run × Prompt × Platform` 矩阵 + CollectionAttempt 尝试 + 完整性门禁）；`GEO_FACT_WRITE_ENABLED` 开关已删除（Cutover 已完成，不再存在旧路径）。
 - **备份与回滚**：生产升级前必须备份数据库与报告目录；应用回滚不默认 downgrade 数据库。
 - **作品引用追踪上线门禁**：测试环境先升级到 0042，再以 `backend\.venv\Scripts\python.exe backend\scripts\backfill_observation_citation_url_hash.py` 只读 dry-run；经审批后才允许追加 `--apply`，完成后再次 dry-run 并确认 `remaining=0`。在回填、对账和容量验收前保持 `WORK_CITATION_TRACKING_ENABLED=false`。这些命令会使用当前 `DATABASE_URL`，本次代码审核未执行它们。

@@ -117,11 +117,14 @@ SCHEDULE_ACTIVE_NAME_INDEX_NAME = (
 LLM_REPAIR_DIAGNOSTICS_NAME = (
     "20260811_0040-geo_monitoring_0040_llm_repair_diagnostics.py"
 )
+GEO_GENERATE_0006_ERROR_SUMMARY_NAME = (
+    "20260811_0041-geo_generate_0006_error_summary_json.py"
+)
 WORK_CITATION_TRACKING_NAME = (
-    "20260811_0041-geo_monitoring_0041_work_citation_tracking.py"
+    "20260811_0042-geo_monitoring_0041_work_citation_tracking.py"
 )
 WORK_CITATION_MATCH_INDEX_NAME = (
-    "20260811_0042-geo_monitoring_0042_work_citation_match_index.py"
+    "20260811_0043-geo_monitoring_0042_work_citation_match_index.py"
 )
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
@@ -166,6 +169,7 @@ EXPECTED_MIGRATIONS = [
     UNIFIED_LLM_CALL_LOG_NAME,
     SCHEDULE_ACTIVE_NAME_INDEX_NAME,
     LLM_REPAIR_DIAGNOSTICS_NAME,
+    GEO_GENERATE_0006_ERROR_SUMMARY_NAME,
     WORK_CITATION_TRACKING_NAME,
     WORK_CITATION_MATCH_INDEX_NAME,
 ]
@@ -196,7 +200,7 @@ def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
     )
 
     assert 'revision = "geo_monitoring_0041"' in create_migration
-    assert 'down_revision = "geo_monitoring_0040"' in create_migration
+    assert 'down_revision = "geo_generate_0006"' in create_migration
     assert 'revision = "geo_monitoring_0042"' in index_migration
     assert 'down_revision = "geo_monitoring_0041"' in index_migration
 

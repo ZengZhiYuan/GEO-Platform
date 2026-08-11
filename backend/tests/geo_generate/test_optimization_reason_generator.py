@@ -583,8 +583,13 @@ def test_factory_enabled_returns_llm_generator(monkeypatch):
     monkeypatch.setattr(
         reason_mod.GenerateLlm,
         "from_settings",
-        classmethod(lambda cls, settings=None: _StubLlm()),
+        classmethod(
+            lambda cls, settings=None, *, failure_context, failure_sink=None: _StubLlm()
+        ),
     )
+    import app.core.llm_failure_log as failure_log
+
+    monkeypatch.setattr(failure_log, "build_llm_failure_sink", lambda settings=None: None)
     settings = SimpleNamespace(
         GEO_GENERATE_OPTIMIZATION_REASON_ENABLED=True,
         GEO_GENERATE_LLM_BASE_URL="https://llm.example/v1",
@@ -595,3 +600,51 @@ def test_factory_enabled_returns_llm_generator(monkeypatch):
     gen = build_default_optimization_reason_generator(settings)  # type: ignore[arg-type]
     assert isinstance(gen, LlmOptimizationReasonGenerator)
     assert gen._llm.model == "configured-model"
+
+
+def test_factory_enabled_passes_failure_context(monkeypatch):
+    from app.core.llm_failure_log import LLMFailureSource
+    from app.geo_generate.services import optimization_reason as reason_mod
+    from app.geo_generate.services.optimization_reason import (
+        LlmOptimizationReasonGenerator,
+        build_default_optimization_reason_generator,
+    )
+
+    captured: dict = {}
+
+    class _StubLlm:
+        model = "configured-model"
+
+    def _from_settings(cls, settings=None, *, failure_context, failure_sink=None):
+        captured["failure_context"] = failure_context
+        captured["failure_sink"] = failure_sink
+        return _StubLlm()
+
+    monkeypatch.setattr(
+        reason_mod.GenerateLlm,
+        "from_settings",
+        classmethod(_from_settings),
+    )
+    import app.core.llm_failure_log as failure_log
+
+    monkeypatch.setattr(
+        failure_log,
+        "build_llm_failure_sink",
+        lambda settings=None: "reason-sink",
+    )
+
+    settings = SimpleNamespace(
+        GEO_GENERATE_OPTIMIZATION_REASON_ENABLED=True,
+        GEO_GENERATE_LLM_BASE_URL="https://llm.example/v1",
+        GEO_GENERATE_LLM_API_KEY="sk-fake",
+        GEO_GENERATE_LLM_MODEL="configured-model",
+        GEO_GENERATE_LLM_TIMEOUT_SECONDS=30,
+    )
+    gen = build_default_optimization_reason_generator(settings)  # type: ignore[arg-type]
+    assert isinstance(gen, LlmOptimizationReasonGenerator)
+    assert (
+        captured["failure_context"].source
+        is LLMFailureSource.GEO_GENERATE_OPTIMIZATION_REASON
+    )
+    assert captured["failure_context"].operation == "generate_optimization_reason"
+    assert captured["failure_sink"] == "reason-sink"

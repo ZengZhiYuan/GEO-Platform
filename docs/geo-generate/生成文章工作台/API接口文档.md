@@ -429,7 +429,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/optimization-an
 
 - 绕过定时批次间隔天数幂等；创建 `pending` run 后投递 `skeleton_analysis` 队列。
 - 同项目已有 `pending`/`running` run → HTTP `409` / `40948`（`骨架分析任务执行中`），`data={"id","status"}`；不新建。
-- broker 预检失败 → `50343`，零写入；投递异常时将孤儿 `pending` 置 `failed`（`error_message=dispatch_failed`）后再抛 `50343`。
+- broker 预检失败 → `50343`，零写入；投递异常时将孤儿 `pending` 置 `failed`（库内 `error_summary.message=dispatch_failed`，JSON 四键；本接口响应不返回该字段）后再抛 `50343`。
 - 本接口不提供骨架 run 查询；联调可观察 worker 日志（前缀 `[骨架分析]`）或查库。
 
 **错误码：** `40400`、`40948`、`50343`、`422`、`40101`。

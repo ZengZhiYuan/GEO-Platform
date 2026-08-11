@@ -43,7 +43,7 @@
 
 ## 数据与迁移影响
 
-目标远程分支的迁移链当前止于 `geo_monitoring_0040`。本功能分支因此新增两个顺序迁移：
+目标远程分支的迁移链当前止于 `geo_generate_0006`（其 `down_revision` 为 `geo_monitoring_0040`）。本功能分支因此新增两个顺序迁移：
 
 - `geo_monitoring_0041`：新增 `geo_tracked_work`、`geo_tracked_work_url_alias`，并为
   `geo_observation_citation` 增加版本化 URL 匹配字段。

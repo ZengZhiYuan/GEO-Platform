@@ -185,7 +185,10 @@ def test_dispatch_failure_marks_run_failed_and_isolates_projects(db):
     db.expire_all()
     failed_run = db.get(SkeletonAnalysisRun, bad_run_ids[0])
     assert failed_run.status == "failed"
-    assert failed_run.error_message == "dispatch_failed"
+    assert failed_run.error_summary is not None
+    assert failed_run.error_summary["message"] == "dispatch_failed"
+    assert failed_run.error_summary["stage"] == "dispatch"
+    assert failed_run.error_summary["exc_type"] == "RuntimeError"
     assert failed_run.completed_at is not None
     good_runs = _project_runs(db, good.id)
     assert len(good_runs) == 1

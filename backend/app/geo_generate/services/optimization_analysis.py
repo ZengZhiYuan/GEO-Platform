@@ -23,6 +23,11 @@ from app.geo_generate.repositories import (
 from app.geo_generate.repositories import (
     optimization_issues as issue_repo,
 )
+from app.geo_generate.services.error_summary import (
+    ERROR_SUMMARY_MESSAGE_MAX,
+    build_error_summary,
+)
+from app.geo_generate.services.llm import GenerateLlmError
 from app.geo_generate.services.optimization_reason import (
     OptimizationReasonGenerator,
     build_default_optimization_reason_generator,
@@ -58,7 +63,7 @@ logger = logging.getLogger(__name__)
 class OptimizationReasonGenerationError(Exception):
     """批次级优化理由失败（如模型标识不一致）。"""
 
-_ERROR_SUMMARY_MAX_LEN = 2000
+
 _NO_ELIGIBLE_RUN_SUMMARY = "窗口内无合格监测 Run"
 
 Severity = Literal["high", "medium", "low"]
@@ -600,9 +605,8 @@ def claim_analysis(db: Session, analysis_id: int) -> OptimizationAnalysis | None
     )
 
 
-def fail_analysis(db: Session, analysis_id: int, error_summary: str) -> None:
-    """写 failed / 脱敏截断 error_summary / completed_at；不写 issue。"""
-    summary = redact_sensitive_text(str(error_summary or ""))[:_ERROR_SUMMARY_MAX_LEN]
+def fail_analysis(db: Session, analysis_id: int, error_summary: dict) -> None:
+    """写 failed / error_summary JSON / completed_at；不写 issue。"""
     analysis = analysis_repo.get_by_id(db, analysis_id)
     if analysis is None:
         return
@@ -610,7 +614,7 @@ def fail_analysis(db: Session, analysis_id: int, error_summary: str) -> None:
         db,
         analysis,
         status="failed",
-        error_summary=summary,
+        error_summary=error_summary,
         completed_at=now_store(),
     )
 
@@ -618,15 +622,14 @@ def fail_analysis(db: Session, analysis_id: int, error_summary: str) -> None:
 _DISPATCH_FAILED_SUMMARY = "投递优化分析任务失败"
 
 
-def fail_pending_analysis(db: Session, analysis_id: int, error_summary: str) -> bool:
-    """仅当仍为 pending 时置 failed（脱敏截断 error_summary）。返回是否实际置为 failed。
+def fail_pending_analysis(db: Session, analysis_id: int, error_summary: dict) -> bool:
+    """仅当仍为 pending 时置 failed（写 error_summary JSON）。返回是否实际置为 failed。
 
     专用于投递失败收尾：不同于 fail_analysis 无条件覆盖，本函数带 pending 守卫，
     避免与「消息已入队被 actor 认领」竞态。
     """
-    summary = redact_sensitive_text(str(error_summary or ""))[:_ERROR_SUMMARY_MAX_LEN]
     return analysis_repo.fail_pending_analysis(
-        db, analysis_id, error_summary=summary, completed_at=now_store()
+        db, analysis_id, error_summary=error_summary, completed_at=now_store()
     )
 
 
@@ -655,6 +658,53 @@ def _sanitize_error_summary(exc: BaseException) -> str:
     if isinstance(exc, BusinessException):
         return str(exc.message)
     return str(exc) or exc.__class__.__name__
+
+
+def _iter_exception_chain(exc: BaseException):
+    current: BaseException | None = exc
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def _optimization_error_stage(exc: BaseException) -> str:
+    """理由 LLM / 未配置 → llm；其余流水线失败 → pipeline。"""
+    for current in _iter_exception_chain(exc):
+        if isinstance(current, GenerateLlmError):
+            return "llm"
+        if isinstance(current, BusinessException):
+            message = str(current.message or "")
+            if "未配置" in message or "生成服务不可用" in message:
+                return "llm"
+    return "pipeline"
+
+
+def build_diagnostic_error_summary(
+    diagnostic: str,
+    *,
+    stage: str,
+    exc: BaseException | None = None,
+) -> dict:
+    """诊断全文进 message；>500 时 detail 至少保留脱敏全文前 1000 字。"""
+    full = redact_sensitive_text(str(diagnostic or "").strip() or "优化分析失败")
+    exc_detail: str | None = None
+    if exc is not None:
+        exc_detail = (
+            f"{type(exc).__name__}: {redact_sensitive_text(str(exc))}"
+        )
+    # 钉死：detail = (exc_detail or full)[:1000]；message 已截断时 detail 优先保留 full
+    if len(full) > ERROR_SUMMARY_MESSAGE_MAX:
+        detail = full
+    else:
+        detail = exc_detail
+    return build_error_summary(
+        message=full,
+        detail=detail,
+        stage=stage,
+        exc=exc,
+    )
 
 
 def _validation_codes_from_exc(exc: BaseException) -> list[str]:
@@ -768,8 +818,11 @@ def run_analysis_pipeline(
     analysis_id: int,
     *,
     reason_generator: OptimizationReasonGenerator | None = None,
-) -> None:
-    """认领 → 事务外范围/判定/证据/理由 → 短事务原子发布或失败收尾。"""
+) -> str:
+    """认领 → 事务外范围/判定/证据/理由 → 短事务原子发布或失败收尾。
+
+    返回 ``succeeded`` / ``failed`` / ``skipped``，供 Actor 按真实业务结果打日志。
+    """
     generator = reason_generator
     logger.info("[优化分析] 开始执行 analysis_id=%s", analysis_id)
 
@@ -782,7 +835,7 @@ def run_analysis_pipeline(
                 "[优化分析] 认领跳过 analysis_id=%s（非 pending 或已处理）",
                 analysis_id,
             )
-            return
+            return "skipped"
         project_id = int(claimed.project_id)
         period_end = claimed.period_end
         db.commit()
@@ -817,9 +870,13 @@ def run_analysis_pipeline(
         )
 
         if not scope.monitor_run_ids:
+            summary = build_error_summary(
+                message=_NO_ELIGIBLE_RUN_SUMMARY,
+                stage="pipeline",
+            )
             db = session_factory()
             try:
-                fail_analysis(db, analysis_id, _NO_ELIGIBLE_RUN_SUMMARY)
+                fail_analysis(db, analysis_id, summary)
                 db.commit()
             except Exception:
                 db.rollback()
@@ -828,11 +885,12 @@ def run_analysis_pipeline(
                 db.close()
             logger.info(
                 "[优化分析] 终态 failed analysis_id=%s project_id=%s "
-                "原因=无合格监测 Run",
+                "stage=%s exc_type=- 原因=无合格监测 Run",
                 analysis_id,
                 project_id,
+                summary["stage"],
             )
-            return
+            return "failed"
 
         db = session_factory()
         try:
@@ -855,7 +913,7 @@ def run_analysis_pipeline(
             try:
                 analysis = analysis_repo.get_by_id(db, analysis_id)
                 if analysis is None:
-                    return
+                    return "skipped"
                 publish_succeeded(
                     db,
                     analysis,
@@ -874,13 +932,13 @@ def run_analysis_pipeline(
                 analysis_id,
                 project_id,
             )
-            return
+            return "succeeded"
 
         db = session_factory()
         try:
             analysis_meta = analysis_repo.get_by_id(db, analysis_id)
             if analysis_meta is None:
-                return
+                return "skipped"
             meta_analysis_id = int(analysis_meta.id)
             meta_project_id = int(analysis_meta.project_id)
             meta_target_brand_id = int(analysis_meta.target_brand_id)
@@ -971,7 +1029,7 @@ def run_analysis_pipeline(
         try:
             analysis = analysis_repo.get_by_id(db, analysis_id)
             if analysis is None:
-                return
+                return "skipped"
             publish_succeeded(
                 db,
                 analysis,
@@ -991,8 +1049,13 @@ def run_analysis_pipeline(
             project_id,
             len(issue_rows),
         )
+        return "succeeded"
     except Exception as exc:
-        summary = _sanitize_error_summary(exc)
+        summary = build_diagnostic_error_summary(
+            _sanitize_error_summary(exc),
+            stage=_optimization_error_stage(exc),
+            exc=exc,
+        )
         db = session_factory()
         try:
             fail_analysis(db, analysis_id, summary)
@@ -1003,11 +1066,16 @@ def run_analysis_pipeline(
         finally:
             db.close()
         logger.info(
-            "[优化分析] 终态 failed analysis_id=%s project_id=%s error_summary=%s",
+            "[优化分析] 终态 failed analysis_id=%s project_id=%s "
+            "stage=%s exc_type=%s error_summary=%s",
             analysis_id,
             project_id,
-            summary,
+            summary.get("stage"),
+            summary.get("exc_type"),
+            summary.get("message"),
         )
+        return "failed"
+
 
 
 @dataclass
@@ -1111,11 +1179,13 @@ def trigger_manual_run(
     db.commit()
     try:
         dispatch(int(analysis.id))
-    except Exception:
-        logger.exception(
-            "[优化分析] 投递失败 analysis_id=%s project_id=%s",
+    except Exception as exc:
+        logger.error(
+            "[优化分析] 投递失败 analysis_id=%s project_id=%s stage=dispatch "
+            "exc_type=%s",
             analysis.id,
             project_id,
+            type(exc).__name__,
         )
         raise
     logger.info(
@@ -1214,11 +1284,14 @@ def enqueue_weekly_batch(
             )
             db.commit()
             analysis_id = int(analysis.id)
-        except Exception:
+        except Exception as exc:
             db.rollback()
             result.failed += 1
-            logger.exception(
-                "optimization weekly batch failed for project_id=%s", project_id
+            logger.error(
+                "[优化分析] 周批次建行失败 project_id=%s stage=pipeline "
+                "exc_type=%s",
+                project_id,
+                type(exc).__name__,
             )
             continue
 
@@ -1226,30 +1299,38 @@ def enqueue_weekly_batch(
         # 条件置 failed，消除孤儿 pending，并使下次批次不被周幂等屏蔽。
         try:
             dispatch(analysis_id)
-        except Exception:
+        except Exception as exc:
             result.failed += 1
-            logger.exception(
-                "optimization weekly batch dispatch failed project_id=%s "
-                "analysis_id=%s",
+            logger.error(
+                "[优化分析] 周批次投递失败 project_id=%s analysis_id=%s "
+                "stage=dispatch exc_type=%s",
                 project_id,
                 analysis_id,
+                type(exc).__name__,
             )
             db.rollback()
             try:
                 if fail_pending_analysis(
-                    db, analysis_id, _DISPATCH_FAILED_SUMMARY
+                    db,
+                    analysis_id,
+                    build_error_summary(
+                        message=_DISPATCH_FAILED_SUMMARY,
+                        stage="dispatch",
+                        exc=exc,
+                    ),
                 ):
                     db.commit()
                 else:
                     # 已非 pending（消息实际已入队并被 actor 认领）→ 不干预
                     db.rollback()
-            except Exception:
+            except Exception as mark_exc:
                 db.rollback()
-                logger.exception(
-                    "optimization weekly batch mark-failed after dispatch error "
-                    "failed project_id=%s analysis_id=%s",
+                logger.error(
+                    "[优化分析] 投递失败后置 failed 失败 project_id=%s "
+                    "analysis_id=%s stage=dispatch exc_type=%s",
                     project_id,
                     analysis_id,
+                    type(mark_exc).__name__,
                 )
             continue
         result.enqueued += 1

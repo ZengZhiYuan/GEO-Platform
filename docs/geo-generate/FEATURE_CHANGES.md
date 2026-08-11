@@ -1,5 +1,54 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-11 Worker 错误摘要 JSON 化
+
+### 变更摘要
+
+将 `worker-geo-generate` 三类任务（文章生成、优化分析、骨架分析）的失败摘要统一为库内单一列 `error_summary` JSON（固定四键：`message` / `detail` / `stage` / `exc_type`）。文章与骨架原 `error_message` TEXT 迁移改名为 `error_summary`；优化分析原 TEXT 列改为 JSON。对外若返回 `error_summary`，仅投影 `message` 字符串，永不暴露 `detail`/`stage`/`exc_type`。共享 helper 统一构造、脱敏截断与投影；Worker 结构化日志与 JSON 字段对齐。
+
+### 影响范围
+
+- 代码：`services/error_summary.py`；`models.py`；`repositories/{articles,optimization_analyses,skeleton}.py`；`services/{article_generation,articles,optimization_analysis,skeleton_pipeline}.py`；`worker/actors/{article_generation,optimization_analysis,skeleton_analysis}.py`；Alembic `geo_generate_0006`
+- 测试：`test_error_summary.py` 及文章/优化/骨架失败路径相关用例
+- 文档：`生成文章工作台/2026-08-11-Worker错误摘要JSON化/`；交叉修订文章异步执行 / 优化失败诊断 / 骨架调度 / 人工触发 SPEC；工作台 API 文档；本文件
+- OpenAPI：`apifox/geo-generate.openapi.json` 无 `error_summary` / `error_message` 相关字段定义，未改
+- 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_error_summary.py \
+  backend/tests/geo_generate/test_article_generation_repository.py \
+  backend/tests/geo_generate/test_article_generation_pipeline.py \
+  backend/tests/geo_generate/test_article_generation_actor.py \
+  backend/tests/geo_generate/test_article_closure_api.py \
+  backend/tests/geo_generate/skeleton \
+  backend/tests/geo_generate/test_optimization_analysis_pipeline.py \
+  backend/tests/geo_generate/test_optimization_analysis_actors.py
+```
+
+## 2026-08-11 生成域 Worker LLM 调用补齐 failure_context
+
+### 变更摘要
+
+修复文章生成 Worker 默认路径因 `GenerateLlm.from_settings` 缺少必填 `failure_context` 而在约数十毫秒内落库 `failed`（兜底文案「文章生成失败」）、Actor 仍打印「完成」的问题。同步检查并修复优化理由默认工厂、骨架 URL 分类默认工厂与评测脚本同类调用；新增 `LLMFailureSource`：`geo_generate.article_generation` / `optimization_reason` / `skeleton_classify`，失败可写入统一 LLM 审计表。API 侧已通过 `get_generate_llm_factory` 注入的路径不变。
+
+### 影响范围
+
+- 代码：`core/llm_failure_log.py`；`services/article_generation.py`、`optimization_reason.py`、`skeleton_pipeline.py`；`scripts/evaluate_optimization_reason.py`
+- 测试：`test_article_generation_pipeline.py`、`test_optimization_reason_generator.py`、`skeleton/test_skeleton_classify_llm_factory.py`
+- 文档：本文件
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_article_generation_pipeline.py \
+  backend/tests/geo_generate/test_optimization_reason_generator.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_classify_llm_factory.py
+```
+
 ## 2026-08-11 骨架与优化分析人工触发
 
 ### 变更摘要

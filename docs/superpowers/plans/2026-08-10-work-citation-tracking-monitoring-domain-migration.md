@@ -307,8 +307,8 @@
 ### Task 5: 验证数据库、运行链路与完整回归
 
 **Files:**
-- Verify: `backend/alembic/versions/20260811_0041-geo_monitoring_0041_work_citation_tracking.py`
-- Verify: `backend/alembic/versions/20260811_0042-geo_monitoring_0042_work_citation_match_index.py`
+- Verify: `backend/alembic/versions/20260811_0042-geo_monitoring_0041_work_citation_tracking.py`
+- Verify: `backend/alembic/versions/20260811_0043-geo_monitoring_0042_work_citation_match_index.py`
 - Verify: all changed backend and test files
 
 **Interfaces:**

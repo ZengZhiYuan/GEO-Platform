@@ -116,7 +116,10 @@ def test_trigger_manual_skeleton_run_dispatch_failure_fails_pending(db):
     )
     assert len(rows) == 1
     assert rows[0].status == "failed"
-    assert rows[0].error_message == "dispatch_failed"
+    assert rows[0].error_summary is not None
+    assert rows[0].error_summary["message"] == "dispatch_failed"
+    assert rows[0].error_summary["stage"] == "dispatch"
+    assert rows[0].error_summary["exc_type"] == "RuntimeError"
 
 
 def test_api_creates_pending_and_dispatches(client, db, monkeypatch):

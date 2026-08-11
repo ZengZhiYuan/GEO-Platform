@@ -1,7 +1,7 @@
 """geo_monitoring: tracked works and versioned citation URL keys.
 
 Revision ID: geo_monitoring_0041
-Revises: geo_monitoring_0040
+Revises: geo_generate_0006
 Create Date: 2026-08-08
 """
 
@@ -12,7 +12,7 @@ from alembic import op
 
 
 revision = "geo_monitoring_0041"
-down_revision = "geo_monitoring_0040"
+down_revision = "geo_generate_0006"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

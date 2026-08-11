@@ -126,8 +126,25 @@ class LlmOptimizationReasonGenerator:
 def build_default_optimization_reason_generator(
     settings: Settings | None = None,
 ) -> OptimizationReasonGenerator:
+    from app.core.llm_failure_log import (
+        LLMCallContext,
+        LLMFailureSource,
+        build_llm_failure_sink,
+    )
+
     cfg = settings or get_settings()
     if not cfg.GEO_GENERATE_OPTIMIZATION_REASON_ENABLED:
         return UnconfiguredOptimizationReasonGenerator()
     # 配置缺失由 GenerateLlm.from_settings 受控抛出，不记录配置值
-    return LlmOptimizationReasonGenerator(GenerateLlm.from_settings(cfg))
+    context = LLMCallContext.new(
+        source=LLMFailureSource.GEO_GENERATE_OPTIMIZATION_REASON,
+        operation="generate_optimization_reason",
+        biz_type="optimization_reason",
+    )
+    return LlmOptimizationReasonGenerator(
+        GenerateLlm.from_settings(
+            cfg,
+            failure_context=context,
+            failure_sink=build_llm_failure_sink(),
+        )
+    )

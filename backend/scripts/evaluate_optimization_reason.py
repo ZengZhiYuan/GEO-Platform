@@ -613,8 +613,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     try:
-        llm = GenerateLlm.from_settings(settings)
-    except (BusinessException, ValueError, RuntimeError) as exc:
+        from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
+
+        llm = GenerateLlm.from_settings(
+            settings,
+            failure_context=LLMCallContext.new(
+                source=LLMFailureSource.GEO_GENERATE_OPTIMIZATION_REASON,
+                operation="evaluate_optimization_reason",
+                biz_type="optimization_reason_eval",
+            ),
+        )
+    except (BusinessException, ValueError, RuntimeError, TypeError) as exc:
         # 不回显配置细节或密钥
         print(f"真实 LLM 配置不可用：{type(exc).__name__}", file=sys.stderr)
         return 2
