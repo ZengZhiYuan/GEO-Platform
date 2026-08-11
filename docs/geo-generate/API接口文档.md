@@ -168,9 +168,10 @@
 | 竞品图片 | 与目标品牌共用统一图片接口；图片增删不刷新竞品 `vector_content` / `content_hash` |
 | 品牌形象 | `GET/PUT .../brand-kb/profile` 读写目标品牌名称、介绍与 `logo_oss_id`；换 Logo 经 `confirm-batch` 确认新对象后尽力删除旧对象（删除失败不回滚） |
 | 待优化问题列表 | `GET .../optimization-issues`：有最新 `succeeded` 批次则返回其 issues；否则冷启动 ensure；broker 不可用时投影 `analysis_run_status=none`，不抛 `50343` |
-| 人工优化分析 | `POST .../optimization-analysis-runs`：异步入队；broker 不可用抛 `50343` |
+| 人工优化分析 | `POST .../optimization-analysis-runs`：异步入队；进行中冲突 → `40948`；broker 不可用抛 `50343` |
+| 人工骨架分析 | `POST .../skeleton-analysis-runs`：异步入队；绕过间隔幂等；进行中冲突 → `40948`；broker 不可用 / 投递失败 → `50343` |
 | 发布配置候选 | `POST .../article-config-candidates`：骨架分析结果只读投影；无可用骨架 → `50346`；分析非成功 → `40946` |
-| 批量生成文章 | `POST .../generate-articles`：骨架未接入，固定 `50343`，零写库 |
+| 批量生成文章 | `POST .../generate-articles`：创建前复验后写 `pending` 文章并异步投递；写库前 broker 不可用 → `50343`；信源/类型失效 → `40947` |
 | 文章 CRUD | 列表/详情/保存已实装；仅 `completed` 可保存（`40944`）；任意状态软删且不联动 OSS |
 
 ---
@@ -450,6 +451,15 @@ API 不生成 OSS 访问 URL。
 | `period_start` | string | 窗口起点（约 `now-7d`） |
 | `period_end` | string | 窗口终点（`now`） |
 
+### 2.21a SkeletonAnalysisRunResponse（人工触发骨架分析响应）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | integer | 新建骨架 run ID |
+| `status` | string | 创建后为 `pending` |
+| `window_start` | string | 分析窗口起点（约 `now-window_days`） |
+| `window_end` | string | 分析窗口终点（`now`） |
+
 ### 2.22 ArticleListItem（文章列表项）
 
 | 字段 | 类型 | 说明 |
@@ -505,7 +515,7 @@ API 不生成 OSS 访问 URL。
 **请求：** `optimization_analysis_id`（`>0`）；`optimization_issue_ids`（1–5）；`articles`（1–5）。
 `articles[]`：`publication_source_id`、`article_type_code`（均 strip、min_length=1）；`image_ids`（默认 `[]`，正整数、不重复）。
 
-**成功响应契约（当前骨架不会返回成功）：** `items[{id,status,created_at}]`、`total`。
+**成功响应 `ArticleCreateResult`：** `items[{id,status,created_at}]`、`total`；`status` 多为 `pending`，个别投递失败可为 `failed`。
 
 ### 2.27 ArticleDeleted（删除结果）
 
@@ -592,8 +602,9 @@ API 不生成 OSS 访问 URL。
 | --- | --- | --- |
 | GET | `/projects/{project_id}/optimization-issues` | 查询待优化问题（含冷启动 ensure） |
 | POST | `/projects/{project_id}/optimization-analysis-runs` | 人工触发优化分析（异步） |
+| POST | `/projects/{project_id}/skeleton-analysis-runs` | 人工触发骨架分析（异步） |
 | POST | `/projects/{project_id}/article-config-candidates` | 发布配置候选（骨架投影） |
-| POST | `/projects/{project_id}/generate-articles` | 批量生成文章（骨架，当前恒 `50343`） |
+| POST | `/projects/{project_id}/generate-articles` | 批量生成文章（异步创建与投递） |
 | GET | `/projects/{project_id}/articles` | 文章分页列表 |
 | GET | `/projects/{project_id}/articles/{article_id}` | 文章详情 |
 | PUT | `/projects/{project_id}/articles/{article_id}` | 保存文章内容 |
@@ -1665,6 +1676,7 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/optimization-issues"
 无 Body。**出参 `data`：** [OptimizationAnalysisRunResponse](#221-optimizationanalysisrunresponse人工触发分析响应)
 
 - 绕过周幂等与 pre-filter；窗口约近 7 天；`status=pending` 后异步入队。
+- 同项目已有 `pending`/`running` → HTTP `409` / `40948`（`优化分析任务执行中`），`data={"id","status"}`。
 - 无 active 目标品牌 → `40400`（`目标品牌不存在`）。
 - broker 不可用 → `50343`（`生成分发器不可用`）。
 
@@ -1672,6 +1684,31 @@ curl "http://127.0.0.1:8000/api/geo-generate/projects/13/optimization-issues"
 
 ```bash
 curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/optimization-analysis-runs"
+```
+
+---
+
+### 12.3 人工触发骨架分析
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 人工触发骨架分析（异步） |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/skeleton-analysis-runs` |
+
+无 Body。**出参 `data`：** [SkeletonAnalysisRunResponse](#221a-skeletonanalysisrunresponse人工触发骨架分析响应)
+
+- 绕过定时批次间隔天数幂等；`status=pending` 后投递 `skeleton_analysis`。
+- 同项目已有 `pending`/`running` → HTTP `409` / `40948`（`骨架分析任务执行中`），`data={"id","status"}`。
+- broker 预检失败 → `50343` 零写入；投递失败先将孤儿 pending 置 failed 再抛 `50343`。
+- 本接口不提供骨架 run 查询；联调观察 worker 日志（`[骨架分析]`）或查库。
+
+**错误码：** `40400`、`40948`、`50343`、`422`、`40101`。
+
+**调用示例：**
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/skeleton-analysis-runs"
 ```
 
 ---
@@ -1709,13 +1746,36 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/article-config-
 
 | 项目 | 说明 |
 | --- | --- |
-| **接口名称** | 批量生成文章（骨架） |
+| **接口名称** | 批量生成文章（异步） |
 | **请求方式** | `POST` |
 | **接口路径** | `/api/geo-generate/projects/{project_id}/generate-articles` |
 
 **Body：** 见 [ArticleCreateRequest](#226-articlecreaterequest--articlecreateresult)
 
-**当前实现：** 通过项目闸门后固定 `50343`（`文章生成创建能力未接入`），零写库。成功 Schema 为未来契约。
+**当前实现：**
+
+1. 创建前校验：项目闸门 → broker 可用 → 最新成功优化分析与选题归属 → 按发布候选规则复验信源/类型 → 图片属当前目标品牌。
+2. 短事务写入 1–5 篇 `pending` 文章及既有选题/配置快照；**不**快照品牌知识与骨架正文。
+3. 提交后逐篇投递 `article_generation`；单篇投递失败置该篇 `failed`，不回滚其他篇。
+4. Worker **实时**读取全部有效品牌文本知识与当前最新可用骨架对应 guide 生成标题/Markdown；不触网、不自动配图。
+5. 写库前 broker 不可用 → `50343` 零写入；个别投递失败仍 HTTP `code=0`。
+
+**出参 `data`：** [ArticleCreateResult](#226-articlecreaterequest--articlecreateresult)
+
+```json
+{
+  "items": [
+    {
+      "id": 7001,
+      "status": "pending",
+      "created_at": "2026-08-10T10:00:00"
+    }
+  ],
+  "total": 1
+}
+```
+
+**错误码：** `40400`、`40946`、`40947`、`50343`（写库前分发器不可用）、`422`、`40101`。
 
 **调用示例：**
 
@@ -1829,8 +1889,10 @@ curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/articles/9"
 | `50340` | 503 | 生成域依赖服务未配置：LLM（`GEO_GENERATE_LLM_*` 缺失，`message`：`生成服务未配置`）或知识库向量（`GEO_GENERATE_KB_*` 缺失，`message`：`知识库服务未配置`）；共用码，靠 `message` 区分 |
 | `50341` | 503 | LLM 调用失败、输出不可解析或规范化后为空（竞品别名智能生成等） |
 | `40944` | 409 | 文章非 `completed`，禁止编辑保存 |
-| `40946` | 409 | 优化分析批次存在但非 `succeeded`，不可用于创作候选 |
-| `50343` | 503 | 生成分发器不可用（人工触发优化分析）；或文章生成创建能力未接入（批量生成骨架）——靠 `message` 区分 |
+| `40946` | 409 | 优化分析批次存在但非 `succeeded` / 非当前最新成功批次，不可用于创作或候选 |
+| `40947` | 409 | 发布配置已失效（信源或文章类型不再是当前候选），请重新选择 |
+| `40948` | 409 | 同项目同类型任务执行中（骨架或优化分析 `pending`/`running`）；`data` 含进行中 `id`/`status`；靠 `message` 区分类型 |
+| `50343` | 503 | 生成分发器不可用：人工触发优化/骨架分析，或批量生成写库前 broker 预检失败（零写入）——靠 `message` 区分 |
 | `50346` | 503 | 暂无可用的信源骨架分析结果（发布配置候选）；亦用于优化理由生成能力未配置等场景（靠 `message` 区分） |
 
 任务去重键：`project_id` + `brand_id` + `task_type` + `trigger_type` + `input_hash`。
@@ -1929,9 +1991,11 @@ curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/articles/9"
 | 素材 `/parse`（multipart `file`）→ `ready` / `parse_failed` + 同请求 `material_vectorize` | 生成文章工作台等产品侧 `search` 调用 |
 | `POST /ai-summaries` → 任务 `success` / `failed` + 知识全量覆盖 | 任务阶段自动重试循环（`retry_count` 恒 `0`） |
 | `DELETE .../materials/{id}` → 向量清理 + `kb_rebuild` 终态 + 素材 `deleted` / `deletion_failed` | PDF / `doc` 解析器 |
-| 竞品 create / update / delete → `competitor_vectorize` 终态 | |
-| 文章列表/详情/保存/软删；发布配置候选只读投影 | `POST .../generate-articles` 真实写库与分发；文章生成 worker |
-| `POST .../optimization-analysis-runs` 入队受理 | 优化分析同步完成（始终异步） |
+| 竞品 create / update / delete → `competitor_vectorize` 终态 | 失败文章人工重试 / 取消 / 终止 |
+| 文章列表/详情/保存/软删；发布配置候选只读投影 | 文章发布到信源平台、索引提交或引用效果验证 |
+| `POST .../generate-articles` 创建 `pending` 并投递 `article_generation`；Worker 异步生成 | 优化分析同步完成（始终异步） |
+| `POST .../optimization-analysis-runs` 入队受理 | |
+| `POST .../skeleton-analysis-runs` 入队受理 | |
 
 - `/parse`、`/ai-summaries` 的成功响应表示本请求承诺的同步处理已结束（素材终态或任务终态）；不得把进行中的 `parsing` / `rebuilding` 当作完成。
 

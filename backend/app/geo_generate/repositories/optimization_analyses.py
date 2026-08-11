@@ -198,6 +198,31 @@ def get_latest_analysis(
     return db.execute(stmt).scalar_one_or_none()
 
 
+def get_in_progress_analysis(
+    db: Session,
+    *,
+    project_id: int,
+    tenant_id: int | None = None,
+) -> OptimizationAnalysis | None:
+    """同项目未删除且 status∈{pending,running} 的最新一条（created_at desc, id desc）。"""
+    stmt = (
+        select(OptimizationAnalysis)
+        .where(
+            OptimizationAnalysis.project_id == project_id,
+            OptimizationAnalysis.status.in_(("pending", "running")),
+            _not_deleted(),
+        )
+        .order_by(
+            OptimizationAnalysis.created_at.desc(),
+            OptimizationAnalysis.id.desc(),
+        )
+        .limit(1)
+    )
+    if tenant_id is not None:
+        stmt = stmt.where(OptimizationAnalysis.tenant_id == tenant_id)
+    return db.execute(stmt).scalar_one_or_none()
+
+
 def list_analyses(
     db: Session,
     *,

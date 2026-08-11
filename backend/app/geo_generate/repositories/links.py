@@ -60,6 +60,25 @@ def list_links(
     return items, total
 
 
+# 文章生成：目标品牌下全部未软删链接（按 id 升序）
+def list_generation_links(
+    db: Session, *, project_id: int, brand_id: int
+) -> list[KbLink]:
+    return list(
+        db.execute(
+            select(KbLink)
+            .where(
+                KbLink.project_id == project_id,
+                KbLink.brand_id == brand_id,
+                KbLink.is_deleted.is_(False),
+            )
+            .order_by(KbLink.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+
 # 创建链接记录
 def create_link(db: Session, **fields) -> KbLink:
     row = KbLink(**fields)
