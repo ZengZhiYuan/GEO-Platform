@@ -49,16 +49,6 @@ __all__ = [
     "parse_and_validate_reason_output",
 ]
 
-_ADVICE_PHRASES = (
-    "建议",
-    "应当",
-    "应该",
-    "可通过",
-    "需补充",
-    "需加强",
-    "优化方向",
-)
-
 _SENTENCE_BREAKS = ("。", "！", "？", "!", "?", "；", ";")
 
 _SEVERITY_RANK = {"high": 3, "medium": 2, "low": 1}
@@ -477,15 +467,6 @@ def _validate_reason_text(reason: str) -> list[ReasonValidationError]:
                     "优化理由只能包含一个句子",
                 )
             )
-    for phrase in _ADVICE_PHRASES:
-        if phrase in reason:
-            errors.append(
-                ReasonValidationError(
-                    "reason_contains_advice",
-                    f"优化理由包含建议性措辞：{phrase}",
-                )
-            )
-            break
     return errors
 
 def _validate_reason_quantifier(

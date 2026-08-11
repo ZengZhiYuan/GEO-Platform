@@ -892,17 +892,6 @@ def test_reason_rejects_multiple_sentences_or_non_chinese_period():
     assert any(err.code == "reason_not_single_sentence" for err in exc_info2.value.errors)
 
 
-def test_reason_rejects_advice_phrases():
-    ctx = _base_issue_context()
-    for phrase in ("建议", "应当", "应该", "可通过", "需补充", "需加强", "优化方向"):
-        raw = _succeeded_output(
-            optimization_reason=f"各待优化平台的回答主要推荐其他品牌，{phrase}改进。"
-        )
-        with pytest.raises(ReasonOutputValidationError) as exc_info:
-            parse_and_validate_reason_output(raw, issue_context=ctx)
-        assert any(err.code == "reason_contains_advice" for err in exc_info.value.errors)
-
-
 def test_reason_rejects_metric_number_not_present_in_context():
     ctx = _base_issue_context()
     raw = _succeeded_output(
