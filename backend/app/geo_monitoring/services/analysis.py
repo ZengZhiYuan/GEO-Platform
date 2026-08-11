@@ -188,6 +188,9 @@ def build_agent_llm_config(settings: Settings | None = None) -> AgentLLMConfig:
         retry_max_delay_seconds=float(cfg.AGENT_LLM_RETRY_MAX_DELAY_SECONDS),
         retry_jitter_seconds=float(cfg.AGENT_LLM_RETRY_JITTER_SECONDS),
         max_failure_log_chars=cfg.LLM_FAILURE_LOG_MAX_CHARS,
+        domain_classifier_json_mode_enabled=(
+            cfg.AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED
+        ),
     )
 
 

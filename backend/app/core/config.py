@@ -317,6 +317,10 @@ class Settings(BaseSettings):
     AGENT_LLM_RETRY_BASE_SECONDS: float = Field(default=0.5, gt=0)
     AGENT_LLM_RETRY_MAX_DELAY_SECONDS: float = Field(default=2.0, gt=0)
     AGENT_LLM_RETRY_JITTER_SECONDS: float = Field(default=0.25, ge=0)
+    # 域名分类器 JSON Mode 开关（默认关闭）：仅当该开关与请求级 enable_json_mode
+    # 同时开启时，才对 source_domain_classifier 发送
+    # response_format={"type": "json_object"}；其它 Agent 调用不受影响。
+    AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED: bool = False
 
     # 全域 LLM 失败审计日志（geo_llm_call_log）
     LLM_FAILURE_LOG_ENABLED: bool = True
@@ -915,6 +919,9 @@ class Settings(BaseSettings):
                 "retry_base_seconds": self.AGENT_LLM_RETRY_BASE_SECONDS,
                 "retry_max_delay_seconds": self.AGENT_LLM_RETRY_MAX_DELAY_SECONDS,
                 "retry_jitter_seconds": self.AGENT_LLM_RETRY_JITTER_SECONDS,
+                "domain_classifier_json_mode_enabled": (
+                    self.AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED
+                ),
                 "has_api_key": bool(self.AGENT_LLM_API_KEY.strip()),
             },
             "scheduler": {

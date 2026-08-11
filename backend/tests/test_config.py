@@ -102,6 +102,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "AGENT_LLM_RETRY_BASE_SECONDS",
         "AGENT_LLM_RETRY_MAX_DELAY_SECONDS",
         "AGENT_LLM_RETRY_JITTER_SECONDS",
+        "AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
@@ -1113,6 +1114,32 @@ def test_agent_llm_retry_settings_defaults_and_runtime_summary(tmp_path):
     assert "sk-agent-summary-secret" not in str(summary)
 
 
+def test_domain_classifier_json_mode_switch_defaults_off_and_summary(tmp_path):
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        AGENT_LLM_API_KEY="sk-agent-summary-secret",
+    )
+    assert settings.AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED is False
+    assert (
+        settings.runtime_summary()["agent_llm"][
+            "domain_classifier_json_mode_enabled"
+        ]
+        is False
+    )
+
+    enabled = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED=True,
+    )
+    assert enabled.AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED is True
+    assert (
+        enabled.runtime_summary()["agent_llm"][
+            "domain_classifier_json_mode_enabled"
+        ]
+        is True
+    )
+
+
 def test_app_timezone_defaults_to_asia_shanghai(tmp_path):
     settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
 
@@ -1149,6 +1176,7 @@ def test_env_example_uses_placeholders_without_real_connection_values():
     assert "ark-" not in text
     assert "sk-" not in text
     assert "AGENT_LLM_PROVIDER=openai_compatible" in text
+    assert "AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED=false" in text
     assert "APP_TIMEZONE=Asia/Shanghai" in text
     assert "MOLIZHISHU_ENABLED=false" in text
     assert "MOLIZHISHU_BASE_URL=" in text
