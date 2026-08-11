@@ -1,7 +1,7 @@
 """geo_generate: migrate worker error_summary columns to JSON.
 
 Revision ID: geo_generate_0006
-Revises: geo_monitoring_0039
+Revises: geo_monitoring_0040
 Create Date: 2026-08-11
 
 三表失败摘要统一为可空 JSON/JSONB `error_summary`：
@@ -11,6 +11,9 @@ Create Date: 2026-08-11
 
 旧非空 TEXT S → {"message": S[:500], "detail": null, "stage": null, "exc_type": null}
 空/空白/NULL 保持 NULL。downgrade 仅取回 message，detail 丢弃可接受。
+
+合并 origin/test 后监测侧已占用 0040（llm_repair_diagnostics），
+本迁移文件名顺延为 0041，并接在 geo_monitoring_0040 之后以保持单链。
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision = "geo_generate_0006"
-down_revision = "geo_monitoring_0039"
+down_revision = "geo_monitoring_0040"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
