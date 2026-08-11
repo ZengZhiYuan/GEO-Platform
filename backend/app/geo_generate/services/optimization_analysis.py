@@ -771,16 +771,26 @@ def run_analysis_pipeline(
 ) -> None:
     """认领 → 事务外范围/判定/证据/理由 → 短事务原子发布或失败收尾。"""
     generator = reason_generator
+    logger.info("[优化分析] 开始执行 analysis_id=%s", analysis_id)
 
     db = session_factory()
     try:
         claimed = claim_analysis(db, analysis_id)
         if claimed is None:
             db.rollback()
+            logger.info(
+                "[优化分析] 认领跳过 analysis_id=%s（非 pending 或已处理）",
+                analysis_id,
+            )
             return
         project_id = int(claimed.project_id)
         period_end = claimed.period_end
         db.commit()
+        logger.info(
+            "[优化分析] 认领成功 analysis_id=%s project_id=%s",
+            analysis_id,
+            project_id,
+        )
     except Exception:
         db.rollback()
         raise
@@ -796,6 +806,16 @@ def run_analysis_pipeline(
         finally:
             db.close()
 
+        logger.info(
+            "[优化分析] 范围选择完成 analysis_id=%s project_id=%s "
+            "monitor_run_count=%s period_start=%s period_end=%s",
+            analysis_id,
+            project_id,
+            len(scope.monitor_run_ids),
+            scope.period_start,
+            scope.period_end,
+        )
+
         if not scope.monitor_run_ids:
             db = session_factory()
             try:
@@ -806,6 +826,12 @@ def run_analysis_pipeline(
                 raise
             finally:
                 db.close()
+            logger.info(
+                "[优化分析] 终态 failed analysis_id=%s project_id=%s "
+                "原因=无合格监测 Run",
+                analysis_id,
+                project_id,
+            )
             return
 
         db = session_factory()
@@ -815,6 +841,14 @@ def run_analysis_pipeline(
             )
         finally:
             db.close()
+
+        logger.info(
+            "[优化分析] 平台评价完成 analysis_id=%s project_id=%s "
+            "待优化问题数=%s",
+            analysis_id,
+            project_id,
+            len(evaluated_issues),
+        )
 
         if not evaluated_issues:
             db = session_factory()
@@ -835,6 +869,11 @@ def run_analysis_pipeline(
                 raise
             finally:
                 db.close()
+            logger.info(
+                "[优化分析] 终态 succeeded analysis_id=%s project_id=%s 问题数=0",
+                analysis_id,
+                project_id,
+            )
             return
 
         db = session_factory()
@@ -869,6 +908,11 @@ def run_analysis_pipeline(
         reason_model: str | None = None
         reason_total = len(evaluated_issues)
         reason_passed = 0
+        logger.info(
+            "[优化分析] 理由生成开始 analysis_id=%s 总数=%s",
+            analysis_id,
+            reason_total,
+        )
 
         # SPEC：多问题理由按 prompt_id ASC 串行；评价顺序仍为 sort_order ASC, id ASC。
         for evaluated in sorted(
@@ -916,6 +960,13 @@ def run_analysis_pipeline(
                     )
                 ) from exc
 
+        logger.info(
+            "[优化分析] 理由生成完成 analysis_id=%s 成功数=%s/%s",
+            analysis_id,
+            reason_passed,
+            reason_total,
+        )
+
         db = session_factory()
         try:
             analysis = analysis_repo.get_by_id(db, analysis_id)
@@ -934,16 +985,29 @@ def run_analysis_pipeline(
             raise
         finally:
             db.close()
+        logger.info(
+            "[优化分析] 终态 succeeded analysis_id=%s project_id=%s 问题数=%s",
+            analysis_id,
+            project_id,
+            len(issue_rows),
+        )
     except Exception as exc:
+        summary = _sanitize_error_summary(exc)
         db = session_factory()
         try:
-            fail_analysis(db, analysis_id, _sanitize_error_summary(exc))
+            fail_analysis(db, analysis_id, summary)
             db.commit()
         except Exception:
             db.rollback()
             raise
         finally:
             db.close()
+        logger.info(
+            "[优化分析] 终态 failed analysis_id=%s project_id=%s error_summary=%s",
+            analysis_id,
+            project_id,
+            summary,
+        )
 
 
 @dataclass
@@ -993,12 +1057,30 @@ def trigger_manual_run(
     period_end: datetime | None = None,
     dispatch: Callable[[int], None] | None = None,
 ) -> OptimizationAnalysis:
-    """人工重跑：建 pending 并投递 analyze；绕过周幂等与 pre-filter。"""
+    """人工重跑：建 pending 并投递 analyze；绕过周幂等与 pre-filter。
+
+    同项目存在 pending/running 时拒绝新建（40948）。
+    """
     from app.geo_generate.services.scope import require_target_brand
     from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
 
     ensure_project_tenant_access(db, project_id)
     ensure_optimization_analysis_broker_available()
+
+    in_progress = analysis_repo.get_in_progress_analysis(db, project_id=project_id)
+    if in_progress is not None:
+        logger.warning(
+            "[优化分析] 人工触发冲突 project_id=%s 进行中 id=%s status=%s",
+            project_id,
+            in_progress.id,
+            in_progress.status,
+        )
+        raise BusinessException(
+            message="优化分析任务执行中",
+            code=40948,
+            status_code=409,
+            data={"id": int(in_progress.id), "status": str(in_progress.status)},
+        )
 
     brand = require_target_brand(db, project_id)
     end = to_store(period_end) if period_end is not None else now_store()
@@ -1012,6 +1094,10 @@ def trigger_manual_run(
 
         dispatch = analyze_optimization_analysis.send
 
+    logger.info(
+        "[优化分析] 人工触发受理 project_id=%s 将创建 pending 批次",
+        project_id,
+    )
     analysis = analysis_repo.create_analysis(
         db,
         project_id=project_id,
@@ -1023,7 +1109,20 @@ def trigger_manual_run(
         tenant_id=getattr(project, "tenant_id", None),
     )
     db.commit()
-    dispatch(int(analysis.id))
+    try:
+        dispatch(int(analysis.id))
+    except Exception:
+        logger.exception(
+            "[优化分析] 投递失败 analysis_id=%s project_id=%s",
+            analysis.id,
+            project_id,
+        )
+        raise
+    logger.info(
+        "[优化分析] 投递成功 analysis_id=%s project_id=%s 队列=optimization_analysis",
+        analysis.id,
+        project_id,
+    )
     return analysis
 
 

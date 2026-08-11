@@ -156,6 +156,31 @@ def has_recent_non_failed_run(
     return db.execute(stmt).scalar_one_or_none() is not None
 
 
+def get_in_progress_run(
+    db: Session,
+    *,
+    project_id: int,
+    tenant_id: int | None = None,
+) -> SkeletonAnalysisRun | None:
+    """同项目未删除且 status∈{pending,running} 的最新一条（created_at desc, id desc）。"""
+    stmt = (
+        select(SkeletonAnalysisRun)
+        .where(
+            SkeletonAnalysisRun.project_id == project_id,
+            SkeletonAnalysisRun.status.in_(("pending", "running")),
+            SkeletonAnalysisRun.is_deleted.is_(False),
+        )
+        .order_by(
+            SkeletonAnalysisRun.created_at.desc(),
+            SkeletonAnalysisRun.id.desc(),
+        )
+        .limit(1)
+    )
+    if tenant_id is not None:
+        stmt = stmt.where(SkeletonAnalysisRun.tenant_id == tenant_id)
+    return db.execute(stmt).scalar_one_or_none()
+
+
 def fail_pending_run(
     db: Session,
     *,

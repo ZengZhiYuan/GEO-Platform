@@ -50,7 +50,11 @@
     },
     {
       "name": "生成工作台/优化分析",
-      "description": "人工触发优化分析（异步投递）"
+      "description": "人工触发优化分析（异步投递）；进行中冲突 40948"
+    },
+    {
+      "name": "生成工作台/骨架分析",
+      "description": "人工触发信源骨架分析（异步）；进行中冲突 40948"
     },
     {
       "name": "生成工作台/文章管理",
@@ -2499,6 +2503,7 @@
           "生成工作台/优化分析"
         ],
         "summary": "人工触发优化分析（异步）",
+        "description": "绕过周幂等与 pre-filter。同项目 pending/running 时返回 HTTP 409 / code 40948，data 含进行中 id/status。broker 不可用 50343。",
         "operationId": "create_optimization_analysis_run_api_geo_generate_projects__project_id__optimization_analysis_runs_post",
         "parameters": [
           {
@@ -2535,6 +2540,17 @@
               }
             }
           },
+          "409": {
+            "description": "优化分析任务执行中（code=40948）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -2544,6 +2560,78 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "生成分发器不可用（code=50343）"
+          }
+        }
+      }
+    },
+    "/api/geo-generate/projects/{project_id}/skeleton-analysis-runs": {
+      "post": {
+        "tags": [
+          "生成工作台/骨架分析"
+        ],
+        "summary": "人工触发骨架分析（异步）",
+        "description": "绕过间隔天数幂等。同项目 pending/running 时返回 HTTP 409 / code 40948，data 含进行中 id/status。broker 不可用或投递失败 50343。",
+        "operationId": "create_skeleton_analysis_run_api_geo_generate_projects__project_id__skeleton_analysis_runs_post",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true,
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response；data 含 id/status/window_start/window_end",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "骨架分析任务执行中（code=40948）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "生成分发器不可用（code=50343）"
           }
         }
       }

@@ -63,6 +63,15 @@ class OptimizationAnalysisRunResponse(BaseModel):
     period_end: datetime
 
 
+class SkeletonAnalysisRunResponse(BaseModel):
+    """骨架分析人工触发 POST 成功响应 data。"""
+
+    id: int
+    status: str
+    window_start: datetime
+    window_end: datetime
+
+
 class ArticleListItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

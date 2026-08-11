@@ -1,5 +1,30 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-11 骨架与优化分析人工触发
+
+### 变更摘要
+
+新增按项目人工触发信源骨架分析：`POST .../skeleton-analysis-runs`（异步建 pending run 并投递 `skeleton_analysis` 队列，绕过间隔天数幂等）。优化分析既有 `POST .../optimization-analysis-runs` 新增进行中冲突：同项目存在 `pending`/`running` 时拒绝新建，HTTP `409` / `code=40948`，`data` 带回进行中任务 `id`/`status`（骨架同规则）。`BusinessException` 支持可选 `data` 透传失败响应。Worker/pipeline 补齐 `[骨架分析]` / `[优化分析]` 中文审计日志。无 migration、无前端改动。
+
+### 影响范围
+
+- 代码：`core/exceptions.py`；`repositories/skeleton.py`、`optimization_analyses.py`；`services/skeleton_pipeline.py`、`optimization_analysis.py`；`api/skeleton_analysis.py` 及路由注册；`schemas/articles.py`；相关 actors
+- 测试：`test_business_exception_data.py`、`test_skeleton_repo_in_progress.py`、`test_optimization_analyses_repo_in_progress.py`、`test_optimization_analysis_manual_trigger.py`、`test_skeleton_manual_trigger_api.py`、`test_optimization_analysis_api.py` 等
+- 文档：`生成文章工作台/2026-08-11-骨架与优化分析人工触发/`；交叉修订骨架调度 / 优化分析执行 SPEC；工作台/根 API 文档；`apifox/geo-generate.openapi.json`；本文件
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_business_exception_data.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_repo_in_progress.py \
+  backend/tests/geo_generate/test_optimization_analyses_repo_in_progress.py \
+  backend/tests/geo_generate/test_optimization_analysis_manual_trigger.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_manual_trigger_api.py \
+  backend/tests/geo_generate/test_optimization_analysis_api.py \
+  backend/tests/geo_generate/test_optimization_issues_ensure.py
+```
+
 ## 2026-08-10 文章生成异步执行
 
 ### 变更摘要
