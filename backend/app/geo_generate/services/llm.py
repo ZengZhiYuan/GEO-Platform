@@ -414,7 +414,7 @@ class GenerateLlm:
             )
         except Exception:  # noqa: BLE001 — 日志写入失败不得影响业务
             logger.warning(
-                "generate llm failure record write failed source=%s operation=%s",
+                "[LLM] 失败审计写入失败 source=%s operation=%s",
                 ctx.source,
                 ctx.operation,
                 exc_info=True,

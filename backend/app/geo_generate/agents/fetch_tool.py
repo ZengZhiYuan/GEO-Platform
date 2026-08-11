@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 import trafilatura
@@ -18,6 +19,8 @@ from app.geo_generate.agents.playwright_runtime import (
     PlaywrightFetchError,
     PlaywrightRuntime,
 )
+
+logger = logging.getLogger(__name__)
 
 FetchOnce = Callable[[str], Awaitable["FetchOutcome"]]
 Extractor = Callable[[str], str | None]
@@ -280,6 +283,12 @@ def build_fetch_tool(*, ledger: FetchLedger, fetcher: TieredUrlFetcher):
         try:
             ledger.ensure_allowed(url)
         except FetchSecurityError as exc:
+            host = urlparse(url).hostname or "-"
+            logger.warning(
+                "[骨架Agent] 抓取拒绝 host=%s reason=%s",
+                host,
+                exc.code,
+            )
             return json.dumps(
                 {
                     "url": url,
