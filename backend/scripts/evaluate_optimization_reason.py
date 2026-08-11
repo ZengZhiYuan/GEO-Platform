@@ -41,13 +41,15 @@ from app.geo_generate.services.optimization_reason_evidence import (
     ReasonSentimentEvidence,
 )
 from app.geo_generate.services.optimization_reason_prompt import (
-    OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
     ReasonOutputValidationError,
+    parse_and_validate_reason_output,
+)
+from app.geo_generate.services.prompts import (
+    OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
     ReasonPromptBuildError,
     build_reason_prompts,
     build_reason_retry_user_prompt,
     check_reason_prompt_length,
-    parse_and_validate_reason_output,
 )
 
 DEFAULT_CASES = (

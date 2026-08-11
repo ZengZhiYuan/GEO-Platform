@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -146,6 +147,111 @@ def extract_image_ids(image_snapshot: object) -> list[int]:
     return ids
 
 
+# 占位符仅精确匹配 `![OssImage](oss://<oss_id>)`；其它 Markdown 图片语法不解析
+_OSS_PLACEHOLDER_PATTERN = re.compile(r"!\[OssImage\]\(oss://([^()\s]+)\)")
+
+
+def extract_oss_ids_from_markdown(markdown: str) -> list[str]:
+    """从 content_markdown 全量匹配 OSS 图片占位符，返回保序去重 oss_id 列表。"""
+    if not markdown:
+        return []
+    oss_ids: list[str] = []
+    seen: set[str] = set()
+    for match in _OSS_PLACEHOLDER_PATTERN.findall(markdown):
+        if not match or match in seen:
+            continue
+        seen.add(match)
+        oss_ids.append(match)
+    return oss_ids
+
+
+def merge_image_snapshot_with_markdown(
+    db: Session,
+    *,
+    project_id: int,
+    brand_id: int,
+    current_snapshot: object,
+    markdown: str,
+) -> list[dict[str, Any]]:
+    """MD 有效占位符图片 ∪ 既有快照，按 D2/D4/D5/D6/D7 合并。
+
+    无占位符时返回 current_snapshot 原值语义（调用方据此不写回 image 列）。
+    """
+    oss_ids_md = extract_oss_ids_from_markdown(markdown)
+    if not oss_ids_md:
+        return current_snapshot  # type: ignore[return-value]
+
+    rows = image_repo.list_active_by_oss_ids(
+        db,
+        project_id=project_id,
+        brand_id=brand_id,
+        oss_ids=oss_ids_md,
+    )
+    # 同一 oss_id 命中多行取第一条（项目内 oss_id 语义唯一）
+    row_by_oss_id: dict[str, KbImage] = {}
+    for row in rows:
+        row_by_oss_id.setdefault(row.oss_id, row)
+
+    # group 名称补齐：聚合所有 group_id 批量查未删分组
+    group_ids = {row.group_id for row in rows if row.group_id is not None}
+    group_names: dict[int, str] = {}
+    if group_ids:
+        groups = list(
+            db.execute(
+                select(KbImageGroup).where(
+                    KbImageGroup.id.in_(group_ids),
+                    KbImageGroup.is_deleted.is_(False),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        group_names = {group.id: group.name for group in groups}
+
+    md_snapshot: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for oss_id in oss_ids_md:
+        image = row_by_oss_id.get(oss_id)
+        if image is None:
+            continue  # 越权 / 已软删 / 不存在 → 静默跳过
+        seen_ids.add(image.id)
+        md_snapshot.append(
+            {
+                "id": image.id,
+                "oss_id": image.oss_id,
+                "file_name": image.file_name,
+                "group_id": image.group_id,
+                "group_name": (
+                    group_names.get(image.group_id)
+                    if image.group_id is not None
+                    else None
+                ),
+            }
+        )
+
+    # 既有快照中未出现在 MD 的项按原相对顺序追加（同图不重复）
+    if not isinstance(current_snapshot, list):
+        return md_snapshot
+    for item in current_snapshot:
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("id", item.get("image_id"))
+        parsed: int | None = None
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, int):
+            parsed = raw
+        elif isinstance(raw, str):
+            stripped = raw.strip()
+            if stripped.isdigit():
+                parsed = int(stripped)
+        if parsed is None or parsed <= 0 or parsed in seen_ids:
+            continue
+        seen_ids.add(parsed)
+        md_snapshot.append(item)
+    return md_snapshot
+
+
 def resolve_article_oss_ids(
     db: Session,
     *,
@@ -216,12 +322,21 @@ def update_article_content(
             status_code=409,
         )
     stamp_updated_by(row)
-    article_repo.update_article_fields(
+    new_image = merge_image_snapshot_with_markdown(
         db,
-        row,
-        title=title,
-        content_markdown=content_markdown,
+        project_id=row.project_id,
+        brand_id=row.target_brand_id,
+        current_snapshot=row.image,
+        markdown=content_markdown,
     )
+    fields: dict[str, Any] = {
+        "title": title,
+        "content_markdown": content_markdown,
+    }
+    if new_image is not row.image:
+        # 无占位符时 new_image 即 row.image 原值，不写回 image 列
+        fields["image"] = new_image
+    article_repo.update_article_fields(db, row, **fields)
     db.commit()
     db.refresh(row)
     return row

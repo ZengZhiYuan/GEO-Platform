@@ -17,11 +17,11 @@ from app.geo_generate.agents.fetch_tool import (
     TieredUrlFetcher,
     build_fetch_tool,
 )
-from app.geo_generate.agents.skeleton_prompts import (
-    build_invalid_output_prompt,
-    build_missing_urls_prompt,
-    build_system_prompt,
-    build_user_prompt,
+from app.geo_generate.services.prompts import (
+    build_skeleton_invalid_output_prompt,
+    build_skeleton_missing_urls_prompt,
+    build_skeleton_system_prompt,
+    build_skeleton_user_prompt,
 )
 from app.geo_generate.article_types import SkeletonArticleType
 
@@ -225,7 +225,7 @@ async def analyze_combo(
     graph = graph_factory(
         model=model,
         tools=[fetch_tool],
-        prompt=build_system_prompt(
+        prompt=build_skeleton_system_prompt(
             site_name=combo.site_name,
             domain=combo.normalized_domain,
             article_type_name=combo.article_type.name,
@@ -233,7 +233,7 @@ async def analyze_combo(
     )
 
     state: dict[str, Any] = {
-        "messages": [("user", build_user_prompt(combo))],
+        "messages": [("user", build_skeleton_user_prompt(combo))],
     }
     last_result: dict[str, Any] | None = None
     correction_used = False
@@ -257,7 +257,7 @@ async def analyze_combo(
                 state = {
                     "messages": [
                         *_normalize_messages(list(last_result.get("messages") or [])),
-                        HumanMessage(content=build_missing_urls_prompt(missing)),
+                        HumanMessage(content=build_skeleton_missing_urls_prompt(missing)),
                     ]
                 }
                 continue
@@ -281,7 +281,7 @@ async def analyze_combo(
                 state = {
                     "messages": [
                         *_normalize_messages(list(last_result.get("messages") or [])),
-                        HumanMessage(content=build_invalid_output_prompt()),
+                        HumanMessage(content=build_skeleton_invalid_output_prompt()),
                     ]
                 }
                 continue

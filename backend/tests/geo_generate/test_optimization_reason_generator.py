@@ -457,7 +457,7 @@ def test_non_retryable_llm_error_does_not_retry():
 
 
 def test_retry_prompt_over_limit_does_not_call_second_time(monkeypatch):
-    from app.geo_generate.services import optimization_reason_prompt as prompt_mod
+    from app.geo_generate.services import prompts as prompt_mod
     from app.geo_generate.services.optimization_reason import (
         LlmOptimizationReasonGenerator,
     )
