@@ -128,6 +128,32 @@ def test_skeleton_analysis_fire_callback_only_sends_batch(monkeypatch):
     assert sent[0][1] == {}
 
 
+def test_actor_time_limit_exceeded_logs_failed(monkeypatch, session_factory, caplog):
+    class TimeLimitExceeded(BaseException):
+        pass
+
+    def _boom(*, session_factory, run_id, settings=None, **kwargs):
+        raise TimeLimitExceeded("actor time limit exceeded")
+
+    monkeypatch.setattr(actor_module, "run_skeleton_pipeline", _boom)
+    actor_module.configure_session_factory(session_factory)
+    try:
+        with caplog.at_level(logging.ERROR, logger=actor_module.logger.name):
+            with pytest.raises(TimeLimitExceeded):
+                actor_module.analyze_skeleton_run.fn(789)
+    finally:
+        actor_module.reset_session_factory()
+
+    records = [r for r in caplog.records if r.name == actor_module.logger.name]
+    assert len(records) == 1
+    assert records[0].levelno == logging.ERROR
+    msg = records[0].getMessage()
+    assert "[geo-generate] queue=skeleton_analysis biz_id=789" in msg
+    assert "status=failed" in msg
+    assert "exc_type=TimeLimitExceeded" in msg
+    assert records[0].exc_info is None
+
+
 def test_actor_failure_logs_controlled_error_without_exception_traceback(
     monkeypatch, session_factory, caplog
 ):

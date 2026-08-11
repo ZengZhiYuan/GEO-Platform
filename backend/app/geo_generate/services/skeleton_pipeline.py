@@ -631,18 +631,45 @@ def run_skeleton_pipeline(
         )
         return "failed" if final_status == "failed" else "succeeded"
     except Exception as exc:
-        logger.error(
-            "骨架分析异常 run_id=%s 异常类型=%s",
-            run_id,
-            type(exc).__name__,
-        )
-        _mark_run_failed(
+        _log_and_mark_pipeline_failed(
             session_factory,
             run_id=run_id,
             error=exc,
             counters=known_counters,
         )
         raise
+    except BaseException as exc:
+        # Dramatiq TimeLimitExceeded 继承 BaseException，须落库 failed，避免卡在 running。
+        if type(exc).__name__ != "TimeLimitExceeded":
+            raise
+        _log_and_mark_pipeline_failed(
+            session_factory,
+            run_id=run_id,
+            error=exc,
+            counters=known_counters,
+        )
+        raise
+
+
+def _log_and_mark_pipeline_failed(
+    session_factory: Callable[[], Session],
+    *,
+    run_id: int,
+    error: BaseException,
+    counters: dict[str, int] | None,
+) -> None:
+    """记录异常并标记 failed；由调用方原样 re-raise。"""
+    logger.error(
+        "骨架分析异常 run_id=%s 异常类型=%s",
+        run_id,
+        type(error).__name__,
+    )
+    _mark_run_failed(
+        session_factory,
+        run_id=run_id,
+        error=error,
+        counters=counters,
+    )
 
 
 def _claim_run(
@@ -995,6 +1022,7 @@ async def _run_combos_async(
                     model=model,
                     fetcher=fetcher,
                     max_steps=max_steps,
+                    run_id=run_id,
                 )
                 async with progress_lock:
                     completed += 1
@@ -1215,6 +1243,8 @@ def _persist_combo_results(
 
 
 def _controlled_error_message(error: BaseException) -> str:
+    if type(error).__name__ == "TimeLimitExceeded":
+        return "骨架分析执行超时"
     name = error.__class__.__name__
     detail = str(error).strip().replace("\n", " ")
     if detail:

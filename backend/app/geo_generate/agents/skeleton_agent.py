@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -24,6 +25,8 @@ from app.geo_generate.services.prompts import (
     build_skeleton_user_prompt,
 )
 from app.geo_generate.article_types import SkeletonArticleType
+
+logger = logging.getLogger(__name__)
 
 
 class AgentStepBudgetExceeded(RuntimeError):
@@ -214,10 +217,30 @@ async def analyze_combo(
     fetcher: TieredUrlFetcher | Any,
     max_steps: int,
     graph_factory: Callable[..., Any] = create_react_agent,
+    run_id: int | None = None,
 ) -> ComboResult:
+    run_label = "-" if run_id is None else run_id
+    logger.info(
+        "[骨架Agent] 组合开始 run_id=%s domain=%s url_count=%s",
+        run_label,
+        combo.normalized_domain,
+        len(combo.urls),
+    )
+
+    def _finish(result: ComboResult) -> ComboResult:
+        reason = result.skip_reason or "-"
+        logger.info(
+            "[骨架Agent] 组合结束 run_id=%s domain=%s status=%s reason=%s",
+            run_label,
+            combo.normalized_domain,
+            result.status,
+            reason,
+        )
+        return result
+
     if not combo.urls:
         empty_ledger = FetchLedger(set())
-        return _skipped(empty_ledger, "all_urls_fetch_failed")
+        return _finish(_skipped(empty_ledger, "all_urls_fetch_failed"))
 
     ledger = FetchLedger({item.url for item in combo.urls})
     fetch_tool = build_fetch_tool(ledger=ledger, fetcher=fetcher)
@@ -243,7 +266,12 @@ async def analyze_combo(
         while True:
             # 预算已尽时不再调用模型，直接按台账映射（避免依赖回调传播）
             if step_budget.remaining == 0:
-                return _skip_for_step_budget(ledger, detail=budget_detail)
+                logger.warning(
+                    "[骨架Agent] 步骤预算耗尽 run_id=%s domain=%s",
+                    run_label,
+                    combo.normalized_domain,
+                )
+                return _finish(_skip_for_step_budget(ledger, detail=budget_detail))
 
             last_result = await graph.ainvoke(
                 state,
@@ -264,15 +292,17 @@ async def analyze_combo(
 
             summary = ledger.summary()
             if summary.succeeded == 0:
-                return _skipped(ledger, "all_urls_fetch_failed")
+                return _finish(_skipped(ledger, "all_urls_fetch_failed"))
 
             markdown = _extract_assistant_markdown(list(last_result.get("messages") or []))
             if markdown:
-                return ComboResult(
-                    status="succeeded",
-                    skip_reason=None,
-                    markdown=markdown,
-                    fetch_summary=_fetch_summary(ledger),
+                return _finish(
+                    ComboResult(
+                        status="succeeded",
+                        skip_reason=None,
+                        markdown=markdown,
+                        fetch_summary=_fetch_summary(ledger),
+                    )
                 )
 
             # 空文：仅「仍有剩余步数时走完一次修正」后仍失败 → invalid_output
@@ -286,12 +316,24 @@ async def analyze_combo(
                 }
                 continue
             if not correction_used:
-                return _skip_for_step_budget(ledger, detail=budget_detail)
-            return _skipped(ledger, "invalid_output")
+                logger.warning(
+                    "[骨架Agent] 步骤预算耗尽 run_id=%s domain=%s",
+                    run_label,
+                    combo.normalized_domain,
+                )
+                return _finish(_skip_for_step_budget(ledger, detail=budget_detail))
+            return _finish(_skipped(ledger, "invalid_output"))
     except AgentStepBudgetExceeded as exc:
-        return _skip_for_step_budget(ledger, detail=str(exc) or budget_detail)
+        logger.warning(
+            "[骨架Agent] 步骤预算耗尽 run_id=%s domain=%s",
+            run_label,
+            combo.normalized_domain,
+        )
+        return _finish(_skip_for_step_budget(ledger, detail=str(exc) or budget_detail))
     except Exception as exc:  # noqa: BLE001 — 组合失败隔离，落受控 skip_reason
-        return _skipped(ledger, _agent_error_reason(str(exc) or exc.__class__.__name__))
+        return _finish(
+            _skipped(ledger, _agent_error_reason(str(exc) or exc.__class__.__name__))
+        )
 
 
 __all__ = [

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -51,6 +52,8 @@ from app.geo_monitoring.services.tenant_access import (
     stamp_tenant_fields,
     stamp_updated_by,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _derive_optimization_platforms(
@@ -571,6 +574,11 @@ def create_generated_articles(
 ) -> ArticleCreateResult:
     ensure_project_tenant_access(db, project_id)
     ensure_generation_broker_available()
+    logger.info(
+        "[文章生成] 批量创建受理 project_id=%s count=%s",
+        project_id,
+        len(payload.articles),
+    )
     resolution = resolve_publication_config_candidates(
         db,
         project_id=project_id,
@@ -617,7 +625,16 @@ def create_generated_articles(
     for row in rows:
         try:
             dispatch(int(row.id))
+            logger.info(
+                "[文章生成] 投递成功 article_id=%s 队列=article_generation",
+                row.id,
+            )
         except Exception as exc:
+            logger.error(
+                "[文章生成] 投递失败 article_id=%s stage=dispatch exc_type=%s",
+                row.id,
+                type(exc).__name__,
+            )
             article_repo.fail_pending_article(
                 db,
                 row.id,

@@ -265,7 +265,23 @@ def execute_material_vectorize(
         input_hash=input_hash,
     )
     if not should_execute:
+        logger.info(
+            "[向量化] 认领跳过 material_id=%s task_id=%s",
+            material_id,
+            task.id,
+        )
         return task
+
+    logger.info(
+        "[向量化] 开始执行 material_id=%s task_id=%s",
+        material_id,
+        task.id,
+    )
+    logger.info(
+        "[向量化] 认领成功 material_id=%s task_id=%s",
+        material_id,
+        task.id,
+    )
 
     claimed_updated_at = task.updated_at
     old_raw_id = material.vector_raw_id
@@ -278,6 +294,7 @@ def execute_material_vectorize(
     new_raw_id: str | None = None
     old_deleted = False
     error_message: str | None = None
+    fail_exc_type: str | None = None
     try:
         if old_raw_id:
             kb_client.delete(
@@ -287,22 +304,25 @@ def execute_material_vectorize(
         new_raw_id = kb_client.ingest(doc).raw_id
     except KnowledgeBaseError as exc:
         error_message = _safe_error_message(exc)
+        fail_exc_type = type(exc).__name__
         logger.warning(
-            "material_vectorize_failed material_id=%s old_raw_id=%s "
-            "old_deleted=%s error=%s",
+            "[向量化] 终态 failed material_id=%s task_id=%s "
+            "old_deleted=%s exc_type=%s",
             material_pk,
-            old_raw_id,
+            task.id,
             old_deleted,
-            type(exc).__name__,
+            fail_exc_type,
         )
     except Exception as exc:  # noqa: BLE001 — 向量链路失败统一落 failed
         error_message = _safe_error_message(exc)
+        fail_exc_type = type(exc).__name__
         logger.warning(
-            "material_vectorize_unexpected material_id=%s old_deleted=%s "
-            "error_type=%s",
+            "[向量化] 终态 failed material_id=%s task_id=%s "
+            "old_deleted=%s exc_type=%s",
             material_pk,
+            task.id,
             old_deleted,
-            type(exc).__name__,
+            fail_exc_type,
         )
 
     task, owns = _require_vectorize_claim(
@@ -330,7 +350,13 @@ def execute_material_vectorize(
     material.vector_raw_id = new_raw_id
     stamp_updated_by(material)
     db.add(material)
-    return _mark_task_terminal(db, task, status="success")
+    terminal = _mark_task_terminal(db, task, status="success")
+    logger.info(
+        "[向量化] 终态 succeeded material_id=%s task_id=%s",
+        material_pk,
+        task.id,
+    )
+    return terminal
 
 
 def execute_competitor_vectorize(
@@ -410,11 +436,10 @@ def execute_competitor_vectorize(
         if not is_deleted and old_deleted:
             clear_local = True
         logger.warning(
-            "competitor_vectorize_failed competitor_kb_id=%s "
-            "trigger=%s old_raw_id=%s old_deleted=%s error=%s",
+            "[向量化] 终态 failed competitor_kb_id=%s trigger=%s "
+            "old_deleted=%s exc_type=%s",
             competitor_pk,
             trigger_type,
-            old_raw_id,
             old_deleted,
             type(exc).__name__,
         )
@@ -423,8 +448,8 @@ def execute_competitor_vectorize(
         if not is_deleted and old_deleted:
             clear_local = True
         logger.warning(
-            "competitor_vectorize_unexpected competitor_kb_id=%s "
-            "old_deleted=%s error_type=%s",
+            "[向量化] 终态 failed competitor_kb_id=%s "
+            "old_deleted=%s exc_type=%s",
             competitor_pk,
             old_deleted,
             type(exc).__name__,

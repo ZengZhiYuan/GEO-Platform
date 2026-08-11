@@ -88,7 +88,7 @@ def update_brand_profile(
             deleter.delete(oss_id=old_logo)
         except Exception:
             logger.exception(
-                "brand logo old oss delete failed brand_id=%s oss_id=%s",
+                "[品牌形象] 旧 Logo OSS 删除失败 brand_id=%s oss_id=%s",
                 brand.id,
                 old_logo,
             )

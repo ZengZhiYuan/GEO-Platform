@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from app.geo_generate.agents.fetch_security import FetchSecurityError, UrlSecurityPolicy
+
+logger = logging.getLogger(__name__)
 
 PlaywrightFactory = Callable[[], Awaitable[Any]]
 
@@ -63,11 +66,18 @@ class PlaywrightRuntime:
         async with self._browser_lock:
             if self._browser is not None:
                 return
-            self._playwright = await self._factory()
-            launch_kwargs: dict[str, Any] = {}
-            if self._executable_path:
-                launch_kwargs["executable_path"] = self._executable_path
-            self._browser = await self._playwright.chromium.launch(**launch_kwargs)
+            try:
+                self._playwright = await self._factory()
+                launch_kwargs: dict[str, Any] = {}
+                if self._executable_path:
+                    launch_kwargs["executable_path"] = self._executable_path
+                self._browser = await self._playwright.chromium.launch(**launch_kwargs)
+            except Exception as exc:  # noqa: BLE001 — 启动失败记日志后原样抛出
+                logger.error(
+                    "[骨架Agent] Playwright 启动失败 exc_type=%s",
+                    type(exc).__name__,
+                )
+                raise
 
     async def render_html(self, url: str) -> RenderedPage:
         await self._ensure_browser()
