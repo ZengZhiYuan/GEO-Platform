@@ -1805,7 +1805,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/generate-articl
 
 **Query：** `keyword`（可选）；`status`（可选，`pending`/`generating`/`completed`/`failed`）；`page`（默认 1）；`page_size`（默认 10，1–100）。
 
-**出参：** 分页，`items` 为 [ArticleListItem](#222-articlelistitem文章列表项)。排序：`created_at DESC, id DESC`；排除软删。
+**出参：** 分页，`items` 为 [ArticleListItem](#222-articlelistitem文章列表项)。排序：`updated_at DESC, id DESC`；排除软删。
 
 ```bash
 curl -G "http://127.0.0.1:8000/api/geo-generate/projects/13/articles" \

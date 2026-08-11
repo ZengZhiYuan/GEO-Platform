@@ -314,7 +314,7 @@ def test_optimization_issues_prefers_newer_succeeded_batch(client, db, target_br
 
 @pytest.fixture
 def sample_articles(db, target_brand):
-    """多状态文章 + 一条软删，created_at 可区分排序。"""
+    """多状态文章 + 一条软删，created_at/updated_at 可区分排序。"""
     base = now_store()
     oldest = _create_article(
         db,
@@ -361,7 +361,7 @@ def sample_articles(db, target_brand):
     }
 
 
-def test_list_articles_default_excludes_soft_deleted_and_orders_by_created_desc(
+def test_list_articles_default_excludes_soft_deleted_and_orders_by_updated_desc(
     client, sample_articles, target_brand
 ):
     response = client.get(_articles_url(target_brand.project_id))
@@ -378,6 +378,47 @@ def test_list_articles_default_excludes_soft_deleted_and_orders_by_created_desc(
         sample_articles["oldest"].id,
     ]
     assert sample_articles["deleted"].id not in ids
+
+
+def test_list_articles_orders_by_updated_at_desc_after_edit(
+    client, db, target_brand
+):
+    """created_at 更早但最近编辑的文章按 updated_at 倒序置顶。"""
+    base = now_store()
+    created_first = _create_article(
+        db,
+        project_id=target_brand.project_id,
+        target_brand_id=target_brand.id,
+        title="创建较早",
+        status="completed",
+        content_markdown="# 旧正文",
+        created_at=base - timedelta(hours=2),
+    )
+    created_later = _create_article(
+        db,
+        project_id=target_brand.project_id,
+        target_brand_id=target_brand.id,
+        title="创建较晚",
+        status="completed",
+        content_markdown="# 新正文",
+        created_at=base - timedelta(hours=1),
+    )
+    db.commit()
+    db.refresh(created_later)
+
+    # 编辑较早创建的文章：updated_at 刷到最新，created_at 不变
+    response = client.put(
+        _article_url(target_brand.project_id, created_first.id),
+        json={"title": "创建较早", "content_markdown": "# 编辑后的正文"},
+    )
+    assert response.json()["code"] == 0
+    db.refresh(created_first)
+    assert created_first.updated_at > created_later.updated_at
+
+    body = client.get(_articles_url(target_brand.project_id)).json()
+    ids = [item["id"] for item in body["data"]["items"]]
+    assert ids[0] == created_first.id
+    assert ids[1] == created_later.id
 
 
 def test_list_articles_status_filter_completed(
