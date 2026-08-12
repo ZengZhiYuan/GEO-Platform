@@ -423,6 +423,12 @@ class Settings(BaseSettings):
     GEO_GENERATE_LLM_MODEL: str = ""
     GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=300, gt=0)
     GEO_GENERATE_OPTIMIZATION_REASON_ENABLED: bool = True
+    # 单批次内优化理由 LLM 并发度（受控并行；与 Dramatiq worker 并发正交）
+    GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY: int = Field(default=4, gt=0)
+    # 单项目优化分析 Dramatiq actor 墙钟时限（秒）；传给 time_limit 时 ×1000
+    GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS: int = Field(
+        default=1800, gt=0
+    )
     GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS: int = Field(default=300, gt=0)
     GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=600, gt=0)
 
@@ -639,6 +645,8 @@ class Settings(BaseSettings):
         "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
         "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
         "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",

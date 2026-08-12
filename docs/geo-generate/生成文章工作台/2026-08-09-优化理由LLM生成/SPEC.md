@@ -87,7 +87,7 @@ LLM 只负责归纳回答中可观察到的共同原因或主导原因，不得�
 
 - 证据读取和 LLM 调用均在数据库写事务外执行。
 - 证据加载按本批次所有待优化 `prompt_id` 批量查询，避免逐问题 N+1。
-- 多问题按 `prompt_id ASC` 串行生成理由，不在本主题引入 LLM 并发。
+- 多问题按受控并发生成理由（`GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY`，默认 4）；落库顺序仍按 `prompt_id ASC`。
 - 一个批次复用同一个 LLM 客户端和模型；各问题返回的模型标识必须一致。
 - 零待优化问题沿用现有路径：不加载理由证据、不调用 LLM，直接发布空 `succeeded` 批次，`reason_model=null`。
 
@@ -596,5 +596,5 @@ class OptimizationReasonGenerator(Protocol):
 | Prompt 注入 | System 降权、唯一边界、注入用例评测；正文永远视为数据 |
 | 修正重试扩大审计内容 | 明确持久化最终实际 Prompt；80,000 字符再次校验；内部字段不经 API 暴露 |
 | 短暂网络故障导致整批失败 | 每问题最多一次瞬时错误重试；Actor 不自动重跑整批 |
-| 多问题耗时增长 | 本期串行保证稳定和限流安全；有性能数据后另行设计受控并发 |
+| 多问题耗时增长 | 受控并发（默认 4）缩短墙钟耗时；与 Dramatiq worker 并发正交，需按上游限流调参 |
 | 模型输出漂移 | `temperature=0`、同批次单模型、严格校验和真实模型上线门槛 |

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -13,6 +14,7 @@ from typing import Literal, Sequence
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.exceptions import BusinessException
 from app.core.logging import redact_sensitive_text
 from app.core.timezone import now_store, to_store
@@ -813,6 +815,109 @@ def _build_reason_context(
     }
 
 
+def _reason_concurrency() -> int:
+    return int(get_settings().GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY)
+
+
+def _generate_reasons_parallel(
+    *,
+    generator: OptimizationReasonGenerator,
+    ordered_issues: Sequence[EvaluatedIssue],
+    analysis_id: int,
+    project_id: int,
+    target_brand_id: int,
+    tenant_id: int | None,
+    monitor_run_ids: Sequence[int],
+    period_start: datetime,
+    period_end: datetime,
+    evidence_bundle: ReasonEvidenceBundle,
+    analyzed_at: datetime,
+    concurrency: int,
+) -> tuple[list[dict], str | None]:
+    """受控并行生成理由；成功后按 prompt_id ASC 组装 issue 行。"""
+    reason_total = len(ordered_issues)
+    if reason_total == 0:
+        return [], None
+
+    workers = max(1, min(int(concurrency), reason_total))
+
+    def _one(evaluated: EvaluatedIssue) -> tuple[str, dict, str]:
+        context = _build_reason_context(
+            analysis_id=analysis_id,
+            project_id=project_id,
+            target_brand_id=target_brand_id,
+            evaluated=evaluated,
+            monitor_run_ids=monitor_run_ids,
+            period_start=period_start,
+            period_end=period_end,
+            evidence_bundle=evidence_bundle,
+        )
+        return generator.generate(context)
+
+    successes: dict[int, tuple[EvaluatedIssue, str, dict, str]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        future_map = {
+            executor.submit(_one, evaluated): evaluated for evaluated in ordered_issues
+        }
+        try:
+            for future in as_completed(future_map):
+                evaluated = future_map[future]
+                prompt_id = int(evaluated.prompt_id)
+                try:
+                    optimization_reason, reason_prompt, model = future.result()
+                except Exception as exc:
+                    for pending in future_map:
+                        pending.cancel()
+                    raise OptimizationReasonGenerationError(
+                        format_reason_batch_failure_summary(
+                            exc,
+                            passed=len(successes),
+                            total=reason_total,
+                            failed_prompt_id=prompt_id,
+                        )
+                    ) from exc
+                successes[prompt_id] = (
+                    evaluated,
+                    optimization_reason,
+                    reason_prompt,
+                    model,
+                )
+        except OptimizationReasonGenerationError:
+            raise
+        except Exception as exc:
+            # 线程池本身异常（极少）
+            raise OptimizationReasonGenerationError(
+                format_reason_batch_failure_summary(
+                    exc,
+                    passed=len(successes),
+                    total=reason_total,
+                    failed_prompt_id=int(ordered_issues[0].prompt_id),
+                )
+            ) from exc
+
+    reason_model: str | None = None
+    issue_rows: list[dict] = []
+    for evaluated in ordered_issues:
+        prompt_id = int(evaluated.prompt_id)
+        _evaluated, optimization_reason, reason_prompt, model = successes[prompt_id]
+        if reason_model is None:
+            reason_model = model
+        elif model != reason_model:
+            raise OptimizationReasonGenerationError("优化理由批次模型不一致")
+        issue_rows.append(
+            _build_issue_row(
+                analysis_id=analysis_id,
+                project_id=project_id,
+                tenant_id=tenant_id,
+                evaluated=evaluated,
+                optimization_reason=optimization_reason,
+                reason_prompt=reason_prompt,
+                analyzed_at=analyzed_at,
+            )
+        )
+    return issue_rows, reason_model
+
+
 def run_analysis_pipeline(
     session_factory: Callable[[], Session],
     analysis_id: int,
@@ -962,61 +1067,34 @@ def run_analysis_pipeline(
             db.close()
 
         analyzed_at = now_store()
-        issue_rows: list[dict] = []
-        reason_model: str | None = None
         reason_total = len(evaluated_issues)
-        reason_passed = 0
+        ordered_issues = sorted(
+            evaluated_issues, key=lambda item: int(item.prompt_id)
+        )
+        concurrency = _reason_concurrency()
         logger.info(
-            "[优化分析] 理由生成开始 analysis_id=%s 总数=%s",
+            "[优化分析] 理由生成开始 analysis_id=%s 总数=%s 并发=%s",
             analysis_id,
             reason_total,
+            concurrency,
         )
 
-        # SPEC：多问题理由按 prompt_id ASC 串行；评价顺序仍为 sort_order ASC, id ASC。
-        for evaluated in sorted(
-            evaluated_issues, key=lambda item: int(item.prompt_id)
-        ):
-            try:
-                context = _build_reason_context(
-                    analysis_id=meta_analysis_id,
-                    project_id=meta_project_id,
-                    target_brand_id=meta_target_brand_id,
-                    evaluated=evaluated,
-                    monitor_run_ids=scope.monitor_run_ids,
-                    period_start=scope.period_start,
-                    period_end=scope.period_end,
-                    evidence_bundle=evidence_bundle,
-                )
-                optimization_reason, reason_prompt, model = generator.generate(
-                    context
-                )
-                if reason_model is None:
-                    reason_model = model
-                elif model != reason_model:
-                    raise OptimizationReasonGenerationError(
-                        "优化理由批次模型不一致"
-                    )
-                issue_rows.append(
-                    _build_issue_row(
-                        analysis_id=meta_analysis_id,
-                        project_id=meta_project_id,
-                        tenant_id=meta_tenant_id,
-                        evaluated=evaluated,
-                        optimization_reason=optimization_reason,
-                        reason_prompt=reason_prompt,
-                        analyzed_at=analyzed_at,
-                    )
-                )
-                reason_passed += 1
-            except Exception as exc:
-                raise OptimizationReasonGenerationError(
-                    format_reason_batch_failure_summary(
-                        exc,
-                        passed=reason_passed,
-                        total=reason_total,
-                        failed_prompt_id=int(evaluated.prompt_id),
-                    )
-                ) from exc
+        # 多问题理由受控并行；落库顺序仍按 prompt_id ASC。评价顺序仍为 sort_order ASC, id ASC。
+        issue_rows, reason_model = _generate_reasons_parallel(
+            generator=generator,
+            ordered_issues=ordered_issues,
+            analysis_id=meta_analysis_id,
+            project_id=meta_project_id,
+            target_brand_id=meta_target_brand_id,
+            tenant_id=meta_tenant_id,
+            monitor_run_ids=scope.monitor_run_ids,
+            period_start=scope.period_start,
+            period_end=scope.period_end,
+            evidence_bundle=evidence_bundle,
+            analyzed_at=analyzed_at,
+            concurrency=concurrency,
+        )
+        reason_passed = len(issue_rows)
 
         logger.info(
             "[优化分析] 理由生成完成 analysis_id=%s 成功数=%s/%s",

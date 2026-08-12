@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
+import threading
+import time
 from datetime import timedelta
 
+from app.core.config import Settings
 from app.core.exceptions import BusinessException
 from app.geo_generate.repositories import optimization_analyses, optimization_issues
 from app.geo_generate.services import articles as article_service
@@ -712,10 +716,14 @@ def test_pipeline_real_reason_success_persists_final_prompt_and_model(
     assert len(fake_llm.calls) == 2
 
 
-def test_pipeline_reason_generation_order_follows_prompt_id_asc(
+def test_optimization_reason_concurrency_settings_default():
+    assert Settings(_env_file=None).GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY == 4
+
+
+def test_pipeline_reason_generation_parallel_preserves_prompt_id_issue_order(
     db, session_factory, monkeypatch
 ):
-    """理由串行按 prompt_id ASC；评价顺序仍可按 sort_order ASC, id ASC。"""
+    """理由受控并行；落库 issue 仍按 prompt_id ASC；评价顺序仍可按 sort_order。"""
     graph = seed_project_graph(
         db,
         platform_codes=("deepseek",),
@@ -777,12 +785,27 @@ def test_pipeline_reason_generation_order_follows_prompt_id_asc(
         return issues
 
     monkeypatch.setattr(opt_mod, "evaluate_project_platforms", spy_evaluate)
+    monkeypatch.setattr(
+        opt_mod,
+        "get_settings",
+        lambda: type(
+            "S", (), {"GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY": 4}
+        )(),
+    )
 
-    generate_order: list[int] = []
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
 
-    class OrderCapturingFake:
+    class ParallelCapturingFake:
         def generate(self, issue_context: dict) -> tuple[str, dict, str]:
-            generate_order.append(int(issue_context["prompt_id"]))
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.05)
+            with lock:
+                active -= 1
             return (
                 f"reason-for-{issue_context['prompt_id']}",
                 {"system": "sys", "user": issue_context["prompt_text"]},
@@ -792,11 +815,100 @@ def test_pipeline_reason_generation_order_follows_prompt_id_asc(
     run_analysis_pipeline(
         session_factory,
         analysis.id,
-        reason_generator=OrderCapturingFake(),
+        reason_generator=ParallelCapturingFake(),
     )
 
+    db.expire_all()
+    issues = optimization_issues.list_by_analysis(
+        db, project_id=graph["project_id"], analysis_id=analysis.id
+    )
     assert evaluated_order == [high_id, low_id]
-    assert generate_order == [low_id, high_id]
+    assert [int(item.prompt_id) for item in issues] == [low_id, high_id]
+    assert max_active >= 2
+
+
+def test_pipeline_reason_generation_respects_concurrency_setting(
+    db, session_factory, monkeypatch
+):
+    """并发配置=1 时理由生成不重叠。"""
+    graph = seed_project_graph(
+        db,
+        platform_codes=("deepseek",),
+        prompts=(
+            {
+                "prompt_code": "p1",
+                "prompt_text": "文旅景区怎么选？",
+                "contains_brand": False,
+                "prompt_type": "decision",
+            },
+            {
+                "prompt_code": "p2",
+                "prompt_text": "亲子游去哪玩？",
+                "contains_brand": False,
+                "prompt_type": "recommendation",
+            },
+        ),
+    )
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+        run_no_prefix="A",
+    )
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][1],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+        run_no_prefix="B",
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    import app.geo_generate.services.optimization_analysis as opt_mod
+
+    monkeypatch.setattr(
+        opt_mod,
+        "get_settings",
+        lambda: type(
+            "S", (), {"GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY": 1}
+        )(),
+    )
+
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+
+    class SerialByConfigFake:
+        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.03)
+            with lock:
+                active -= 1
+            return (
+                f"reason-for-{issue_context['prompt_id']}",
+                {"system": "sys", "user": issue_context["prompt_text"]},
+                "fake-reason-model",
+            )
+
+    run_analysis_pipeline(
+        session_factory,
+        analysis.id,
+        reason_generator=SerialByConfigFake(),
+    )
+    assert max_active == 1
 
 
 def test_pipeline_second_issue_failure_writes_no_partial_issues(db, session_factory):
@@ -848,13 +960,11 @@ def test_pipeline_second_issue_failure_writes_no_partial_issues(db, session_fact
     )
     db.commit()
 
-    class FailSecondGenerator:
-        def __init__(self) -> None:
-            self.calls = 0
+    fail_prompt_id = int(graph["prompt_ids"][1])
 
+    class FailSecondGenerator:
         def generate(self, issue_context: dict) -> tuple[str, dict, str]:
-            self.calls += 1
-            if self.calls >= 2:
+            if int(issue_context["prompt_id"]) == fail_prompt_id:
                 raise BusinessException(message="第二问题理由失败", code=50346)
             return (
                 f"reason-for-{issue_context['prompt_id']}",
@@ -875,8 +985,8 @@ def test_pipeline_second_issue_failure_writes_no_partial_issues(db, session_fact
     assert row.error_summary is not None
     summary = row.error_summary["message"]
     assert "第二问题理由失败" in summary
-    assert "已通过 1/2" in summary
-    assert f"失败 prompt_id={graph['prompt_ids'][1]}" in summary
+    assert re.search(r"已通过 [01]/2", summary)
+    assert f"失败 prompt_id={fail_prompt_id}" in summary
     assert row.error_summary["stage"] == "pipeline"
     assert row.error_summary["exc_type"] is not None
     issues = optimization_issues.list_by_analysis(
@@ -942,13 +1052,11 @@ def test_pipeline_reason_validation_failure_includes_codes_in_error_summary(
     )
     db.commit()
 
-    class ValidationFailSecond:
-        def __init__(self) -> None:
-            self.calls = 0
+    fail_prompt_id = int(graph["prompt_ids"][1])
 
+    class ValidationFailSecond:
         def generate(self, issue_context: dict) -> tuple[str, dict, str]:
-            self.calls += 1
-            if self.calls >= 2:
+            if int(issue_context["prompt_id"]) == fail_prompt_id:
                 raise BusinessException(
                     message="优化理由输出无效",
                     code=50346,
@@ -979,8 +1087,8 @@ def test_pipeline_reason_validation_failure_includes_codes_in_error_summary(
     assert row.status == "failed"
     assert row.error_summary is not None
     summary = row.error_summary["message"]
-    assert "已通过 1/2" in summary
-    assert f"失败 prompt_id={graph['prompt_ids'][1]}" in summary
+    assert re.search(r"已通过 [01]/2", summary)
+    assert f"失败 prompt_id={fail_prompt_id}" in summary
     assert "reason_too_generic" in summary
     assert row.error_summary["stage"] == "pipeline"
     assert optimization_issues.list_by_analysis(

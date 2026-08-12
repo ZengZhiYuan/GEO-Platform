@@ -1,5 +1,49 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-12 优化理由生成改为受控并行
+
+### 变更摘要
+
+同一优化分析批次内，多问题理由生成由串行改为受控并行：`ThreadPoolExecutor`，并发度由 `GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY` 控制，默认 `4`。原子发布与「任一失败整批失败」不变；issue 落库顺序仍按 `prompt_id ASC`。失败摘要中的「已通过 k/n」为并行下已成功数，不一定等于失败前连续成功数。与 `GEO_GENERATE_WORKER_*` 正交。
+
+### 影响范围
+
+- 代码：`services/optimization_analysis.py`；`core/config.py`
+- 配置：`.env.example`
+- 测试：`test_optimization_analysis_pipeline.py`、`test_config.py`
+- 文档：本文件；`生成文章工作台/2026-08-09-优化理由LLM生成/SPEC.md`
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_optimization_analysis_pipeline.py \
+  -k "reason_generation or concurrency or second_issue_failure or validation_failure"
+```
+
+## 2026-08-12 优化分析 Actor 时限可配置
+
+### 变更摘要
+
+`analyze_optimization_analysis` 的 Dramatiq `time_limit` 由中间件默认 10 分钟改为环境变量 `GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS` 控制，默认 `1800`（30 分钟）。改配置后需重启消费 `optimization_analysis` 队列的 worker 生效。本期不改变超时后批次落库语义（仍可能停在 `running`）。
+
+### 影响范围
+
+- 代码：`core/config.py`；`worker/actors/optimization_analysis.py`
+- 配置：`.env.example`
+- 测试：`test_optimization_analysis_actors.py`、`test_config.py`
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_optimization_analysis_actors.py::test_analyze_actor_time_limit_defaults_to_30_minutes \
+  backend/tests/geo_generate/test_optimization_analysis_actors.py::test_optimization_analysis_actor_time_limit_ms_from_settings
+```
+
 ## 2026-08-12 优化理由临时跳过输出契约校验
 
 ### 变更摘要
