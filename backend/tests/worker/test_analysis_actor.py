@@ -621,6 +621,37 @@ def test_maybe_enqueue_force_reanalyzes_completed_run(
         assert run.analysis_status == "pending"
 
 
+def test_maybe_enqueue_force_skips_non_stale_running(
+    session_factory, monkeypatch
+):
+    """force=True 也不得对非 stale 的 running 分析二次入队（P1 并发窗口）。
+
+    补录 completed 提交后、force 入队前手工 /analyze 可抢先启动分析；此时 force
+    若仍重置 pending 再投递消息，消费时可能整轮重跑并重复消耗 LLM。
+    运行中的分析必然启动于补录 completed 提交之后，已包含补录数据，跳过是安全的。
+    """
+    from app.core.id_generator_runtime import initialize_id_generator
+    from app.core.timezone import now_store
+
+    initialize_id_generator(session_factory)
+    seeded = _seed_terminal_run(
+        session_factory,
+        run_status="completed",
+        analysis_status="running",
+        valid=1,
+        started_at_iso=now_store().isoformat(),
+    )
+    sent = _spy_send(monkeypatch)
+
+    enqueued = maybe_enqueue_run_analysis(seeded["run_id"], force=True)
+
+    assert enqueued is False
+    assert sent == []
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == "running"
+
+
 def test_successful_analysis_finalizes_orchestrator_execution(session_factory):
     """分析成功完成后，begin 预写的 orchestrator(running) 收尾为终态（P1-1）。
 

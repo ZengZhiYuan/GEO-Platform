@@ -930,6 +930,17 @@ class RunDetailRead(MonitorRunOut):
     progress_rate: Decimal = Decimal("0")
 
 
+class CollectionBackfillTriggerOut(BaseModel):
+    """失败采集补录触发响应（异步投递，不等待补录完成）。"""
+
+    run_id: int
+    job_id: str | None = None
+    status: Literal["queued", "running", "noop_completed", "no_eligible_attempts"]
+    eligible_attempt_count: int = Field(ge=0)
+    queued: bool
+    deduplicated: bool
+
+
 class RunProgressOut(BaseModel):
     """采集进度轻量出参：仅暴露状态与采集完成率，供前端轮询。"""
 

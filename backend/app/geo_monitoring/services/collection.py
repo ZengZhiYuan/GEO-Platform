@@ -23,6 +23,7 @@ from app.geo_monitoring.adapters.errors import (
     AdapterError,
     ErrorCategory,
     NoAvailableCredentialError,
+    sanitize_message,
 )
 from app.geo_monitoring.adapters.key_pool import (
     ApiKeyCredential,
@@ -1727,13 +1728,29 @@ def apply_observation_provider_result(
         return MolizhishuCallbackResult(outcome="ignored", task_id=observation.id)
 
     if status in _TERMINAL_FAILURE_STATUSES or status == "stopped":
-        error_message = str(result_data.get("errorMessage") or f"status={status}")
+        # provider 业务失败消息可能携带 Authorization/Cookie 等敏感内容，
+        # 统一脱敏后持久化，避免进入 Attempt/Observation 与 Run.error_summary（P1）
+        error_message = sanitize_message(
+            str(result_data.get("errorMessage") or f"status={status}")
+        )
         attempt.provider_status = status
         attempt.provider_task_id = provider_task_id
         attempt.provider_subtask_id = provider_subtask_id
+        # 覆盖补录场景遗留的 poll-limit 假失败标记，反映真实上游终态
+        attempt.error_code = (
+            ErrorCategory.CANCELLED.value
+            if status == "stopped"
+            else ErrorCategory.INVALID_REQUEST.value
+        )
         attempt.error_message = error_message
         attempt.finished_at = now
-        attempt.provider_result_json = result_data
+        # 原始失败 payload 也可能携带凭证（如 errorMessage 内含 Bearer/API Key），
+        # 持久化前对 errorMessage 字段脱敏，避免敏感信息落库（P1）
+        sanitized_result = dict(result_data)
+        raw_error = sanitized_result.get("errorMessage")
+        if isinstance(raw_error, str):
+            sanitized_result["errorMessage"] = sanitize_message(raw_error)
+        attempt.provider_result_json = sanitized_result
         observation.status = "cancelled" if status == "stopped" else "failed"
         observation.is_valid = False
         observation.invalid_reason = error_message
