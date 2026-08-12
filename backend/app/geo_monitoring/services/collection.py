@@ -23,6 +23,7 @@ from app.geo_monitoring.adapters.errors import (
     AdapterError,
     ErrorCategory,
     NoAvailableCredentialError,
+    sanitize_message,
 )
 from app.geo_monitoring.adapters.key_pool import (
     ApiKeyCredential,
@@ -126,13 +127,25 @@ class CollectionError:
         return self.category.value
 
 
-def _run_accepts_collection_writes(run: MonitorRun | None) -> bool:
+def _run_accepts_collection_writes(
+    run: MonitorRun | None, *, allow_finalized_backfill: bool = False
+) -> bool:
     """Return whether a locked Run still accepts collection-side mutations."""
+    backfill_runtime = (
+        (run.result_json or {}).get("collection_backfill_runtime")
+        if run is not None
+        else None
+    )
+    finalized_backfill_active = bool(
+        allow_finalized_backfill
+        and isinstance(backfill_runtime, dict)
+        and backfill_runtime.get("status") == "running"
+    )
     return bool(
         run is not None
         and not run.is_deleted
         and run.status != "cancelled"
-        and run.workflow_finalized_at is None
+        and (run.workflow_finalized_at is None or finalized_backfill_active)
     )
 
 
@@ -141,6 +154,7 @@ def _lock_run_for_collection_write(
     run_id: int,
     *,
     allow_cancelled_claim: bool = False,
+    allow_finalized_backfill: bool = False,
 ) -> MonitorRun | None:
     run = db.execute(
         select(MonitorRun)
@@ -148,7 +162,9 @@ def _lock_run_for_collection_write(
         .with_for_update()
         .execution_options(populate_existing=True)
     ).scalar_one_or_none()
-    if _run_accepts_collection_writes(run) or (
+    if _run_accepts_collection_writes(
+        run, allow_finalized_backfill=allow_finalized_backfill
+    ) or (
         allow_cancelled_claim
         and run is not None
         and not run.is_deleted
@@ -168,6 +184,7 @@ def _lock_observation_write_context(
     observation_id: int,
     *,
     allow_cancelled_run: bool = False,
+    allow_finalized_backfill: bool = False,
 ) -> tuple[MonitorRun, Observation] | None:
     """Lock Run before Observation; claim may enter only to persist cancellation."""
     run_id = db.scalar(
@@ -179,6 +196,7 @@ def _lock_observation_write_context(
         db,
         int(run_id),
         allow_cancelled_claim=allow_cancelled_run,
+        allow_finalized_backfill=allow_finalized_backfill,
     )
     if run is None:
         return None
@@ -199,6 +217,8 @@ def _lock_observation_write_context(
 def _lock_batch_write_context(
     db: Session,
     batch_id: int,
+    *,
+    allow_finalized_backfill: bool = False,
 ) -> tuple[MonitorRun, ProviderBatch] | None:
     """Discover ownership, then lock Run before the mutable ProviderBatch."""
     run_id = db.scalar(
@@ -209,7 +229,9 @@ def _lock_batch_write_context(
     )
     if run_id is None:
         return None
-    run = _lock_run_for_collection_write(db, int(run_id))
+    run = _lock_run_for_collection_write(
+        db, int(run_id), allow_finalized_backfill=allow_finalized_backfill
+    )
     if run is None:
         return None
     batch = db.execute(
@@ -954,13 +976,19 @@ async def collect_platform_answer_for_observation(
 def persist_observation_success(
     snapshot: ObservationSnapshot,
     answer: PlatformAnswer,
+    *,
+    allow_finalized_backfill: bool = False,
 ) -> bool:
     """短事务写回 Observation 成功结果与 Attempt 终态。"""
     runtime = get_runtime()
     now = now_store()
     db = runtime.session_factory()
     try:
-        context = _lock_observation_write_context(db, snapshot.observation_id)
+        context = _lock_observation_write_context(
+            db,
+            snapshot.observation_id,
+            allow_finalized_backfill=allow_finalized_backfill,
+        )
         if context is None:
             return False
         run, observation = context
@@ -1874,15 +1902,24 @@ def route_provider_result(
     db: Session,
     resolved: ResolvedProviderTarget,
     payload: dict[str, Any],
+    *,
+    allow_finalized_backfill: bool = False,
 ) -> MolizhishuCallbackResult:
     assert resolved.observation_id is not None
-    return apply_observation_provider_result(db, resolved, payload)
+    return apply_observation_provider_result(
+        db,
+        resolved,
+        payload,
+        allow_finalized_backfill=allow_finalized_backfill,
+    )
 
 
 def apply_observation_provider_result(
     db: Session,
     resolved: ResolvedProviderTarget,
     payload: dict[str, Any],
+    *,
+    allow_finalized_backfill: bool = False,
 ) -> MolizhishuCallbackResult:
     """新 schema：把 provider 结果写入 Observation + Attempt。"""
     from app.geo_monitoring.adapters.molizhishu import (
@@ -1900,7 +1937,11 @@ def apply_observation_provider_result(
     except ValueError as exc:
         return MolizhishuCallbackResult(outcome="invalid_payload", message=str(exc))
 
-    context = _lock_observation_write_context(db, resolved.observation_id)
+    context = _lock_observation_write_context(
+        db,
+        resolved.observation_id,
+        allow_finalized_backfill=allow_finalized_backfill,
+    )
     if context is None:
         db.rollback()
         return MolizhishuCallbackResult(
@@ -1981,13 +2022,29 @@ def apply_observation_provider_result(
         return MolizhishuCallbackResult(outcome="ignored", task_id=observation.id)
 
     if status in _TERMINAL_FAILURE_STATUSES or status == "stopped":
-        error_message = str(result_data.get("errorMessage") or f"status={status}")
+        # provider 业务失败消息可能携带 Authorization/Cookie 等敏感内容，
+        # 统一脱敏后持久化，避免进入 Attempt/Observation 与 Run.error_summary（P1）
+        error_message = sanitize_message(
+            str(result_data.get("errorMessage") or f"status={status}")
+        )
         attempt.provider_status = status
         attempt.provider_task_id = provider_task_id
         attempt.provider_subtask_id = provider_subtask_id
+        # 覆盖补录场景遗留的 poll-limit 假失败标记，反映真实上游终态
+        attempt.error_code = (
+            ErrorCategory.CANCELLED.value
+            if status == "stopped"
+            else ErrorCategory.INVALID_REQUEST.value
+        )
         attempt.error_message = error_message
         attempt.finished_at = now
-        attempt.provider_result_json = result_data
+        # 原始失败 payload 也可能携带凭证（如 errorMessage 内含 Bearer/API Key），
+        # 持久化前对 errorMessage 字段脱敏，避免敏感信息落库（P1）
+        sanitized_result = dict(result_data)
+        raw_error = sanitized_result.get("errorMessage")
+        if isinstance(raw_error, str):
+            sanitized_result["errorMessage"] = sanitize_message(raw_error)
+        attempt.provider_result_json = sanitized_result
         observation.status = "cancelled" if status == "stopped" else "failed"
         observation.is_valid = False
         observation.invalid_reason = error_message
@@ -2072,7 +2129,11 @@ def apply_observation_provider_result(
 
     # 复用短事务写回（独立会话），先提交锁定状态
     db.commit()
-    persisted = persist_observation_success(snapshot, platform_answer)
+    persisted = persist_observation_success(
+        snapshot,
+        platform_answer,
+        allow_finalized_backfill=allow_finalized_backfill,
+    )
     if not persisted:
         return MolizhishuCallbackResult(
             outcome="ignored",
@@ -2080,7 +2141,11 @@ def apply_observation_provider_result(
             message="run workflow finalized",
         )
     if attempt.provider_batch_id is not None:
-        batch_context = _lock_batch_write_context(db, attempt.provider_batch_id)
+        batch_context = _lock_batch_write_context(
+            db,
+            attempt.provider_batch_id,
+            allow_finalized_backfill=allow_finalized_backfill,
+        )
         if batch_context is not None:
             _, batch = batch_context
             from app.geo_monitoring.services.provider_batches import refresh_batch_counters
@@ -2130,6 +2195,7 @@ def _dispatch_molizhishu_batch_callback(
     *,
     provider_task_id: str,
     subtask_list: list[dict[str, Any]],
+    allow_finalized_backfill: bool = False,
 ) -> MolizhishuCallbackResult:
     """处理 batch 形态 callback：按 subTaskList 逐条复用单任务入库逻辑。"""
     from app.geo_monitoring.services.provider_batches import refresh_batch_counters
@@ -2137,7 +2203,9 @@ def _dispatch_molizhishu_batch_callback(
     batch = batch_repo.get_by_provider_task_id(db, provider_task_id)
     batch_id = batch.id if batch is not None else None
     if batch_id is not None:
-        batch_context = _lock_batch_write_context(db, batch_id)
+        batch_context = _lock_batch_write_context(
+            db, batch_id, allow_finalized_backfill=allow_finalized_backfill
+        )
         if batch_context is None:
             db.rollback()
             return MolizhishuCallbackResult(
@@ -2157,11 +2225,17 @@ def _dispatch_molizhishu_batch_callback(
             "subTaskId": subtask_id.strip(),
         }
         outcomes.append(
-            _handle_molizhishu_single_subtask_callback(db, synthetic_payload)
+            _handle_molizhishu_single_subtask_callback(
+                db,
+                synthetic_payload,
+                allow_finalized_backfill=allow_finalized_backfill,
+            )
         )
 
     if batch_id is not None:
-        batch_context = _lock_batch_write_context(db, batch_id)
+        batch_context = _lock_batch_write_context(
+            db, batch_id, allow_finalized_backfill=allow_finalized_backfill
+        )
         if batch_context is None:
             db.rollback()
             return MolizhishuCallbackResult(
@@ -2182,6 +2256,8 @@ def _dispatch_molizhishu_batch_callback(
 def _handle_molizhishu_single_subtask_callback(
     db: Session,
     payload: dict[str, Any],
+    *,
+    allow_finalized_backfill: bool = False,
 ) -> MolizhishuCallbackResult:
     """处理单条 subTask callback：按唯一 Provider key 解析 CollectionAttempt。"""
     from app.geo_monitoring.adapters.molizhishu import parse_molizhishu_callback_payload
@@ -2218,13 +2294,20 @@ def _handle_molizhishu_single_subtask_callback(
             provider_subtask_id,
         )
         return MolizhishuCallbackResult(outcome="task_not_found")
-    return route_provider_result(db, resolved, payload)
+    return route_provider_result(
+        db,
+        resolved,
+        payload,
+        allow_finalized_backfill=allow_finalized_backfill,
+    )
 
 
 
 def handle_molizhishu_callback(
     db: Session,
     payload: dict[str, Any],
+    *,
+    allow_finalized_backfill: bool = False,
 ) -> MolizhishuCallbackResult:
     """处理模力指数完成回调，与轮询共用归一化与入库逻辑。"""
     from app.geo_monitoring.adapters.molizhishu import (
@@ -2239,8 +2322,13 @@ def handle_molizhishu_callback(
             payload,
             provider_task_id=provider_task_id,
             subtask_list=subtask_list,
+            allow_finalized_backfill=allow_finalized_backfill,
         )
-    return _handle_molizhishu_single_subtask_callback(db, payload)
+    return _handle_molizhishu_single_subtask_callback(
+        db,
+        payload,
+        allow_finalized_backfill=allow_finalized_backfill,
+    )
 
 
 

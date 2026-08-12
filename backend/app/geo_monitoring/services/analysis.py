@@ -563,8 +563,23 @@ def begin_run_analysis(db: Session, run_id: int) -> MonitorRun | None:
         or run.status not in RUN_TERMINAL_STATUSES
         or run.collection_status not in RUN_TERMINAL_STATUSES
         or run.workflow_finalized_at is None
-        or run.analysis_status != "pending"
     ):
+        return None
+
+    # 补录活动期间（queued/running）拦截：行锁内与补录认领互斥，旧分析消息
+    # 不得在补录期间启动，避免基于补录前快照的分析结果覆盖补录后数据（P0）
+    from app.geo_monitoring.services.collection_backfill import (
+        collection_backfill_is_active,
+    )
+
+    if collection_backfill_is_active(run):
+        raise BusinessException(
+            message="采集补录正在进行，暂不可触发分析",
+            code=40911,
+            status_code=409,
+        )
+
+    if run.analysis_status != "pending":
         return None
 
     now = now_store()

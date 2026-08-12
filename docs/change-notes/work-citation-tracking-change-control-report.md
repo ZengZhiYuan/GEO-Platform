@@ -115,8 +115,8 @@ backend/tests/worker/test_analysis_actor.py
 - P2：链接检查部署配置错误使用独立 `configuration_error` 记录和日志，不再伪装成普通网络失败或降级正常作品。
 - P2：修复操作手册指向监测 API 总文档的相对链接，并移除已退役的历史全量建表文档入口。
 
-本次解耦修订的最终完整监测域回归为 `1816 passed,243 skipped`；最终高风险组合覆盖独立 tracking
-API、Actor、分析与完整性解耦、Run 阻塞规则、Scheduler 和生产 smoke，共 `310 passed`。
+本次解耦修订合入最新 `origin/test` 后的完整监测域回归为 `1864 passed,243 skipped`；最终高风险组合覆盖独立 tracking
+API、Actor、分析与完整性解耦、Run 阻塞规则、Scheduler 和生产 smoke，共 `310 passed`；冲突关联的分析、补录与 Actor 专项共 `101 passed`。
 专项 Ruff、`compileall`、Alembic 单 head/离线 SQL、文档目标检查和 `git diff --check` 均通过；
 未改动迁移、表结构或环境配置。真实 Provider、远程数据库、LLM、作品 URL 与付费 smoke 均未访问。
 

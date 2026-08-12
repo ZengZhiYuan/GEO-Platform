@@ -78,7 +78,7 @@
 | --- | --- | --- |
 | 当前成功分析批次 | `optimization_analyses.get_latest_succeeded(db, project_id=...)` | 数据库设计说明书 §6.5：`status=succeeded` 按 `period_end DESC, completed_at DESC, id DESC` 取 1 |
 | 批次待优化问题 | `optimization_issues.list_by_analysis(db, project_id=..., analysis_id=...)` | 按 `id ASC`；仅未软删除行 |
-| 文章分页 | `articles.list_articles(db, project_id=..., status=, keyword=, page=, page_size=)` | `title ilike %keyword%`；默认 `created_at DESC, id DESC` |
+| 文章分页 | `articles.list_articles(db, project_id=..., status=, keyword=, page=, page_size=)` | `title ilike %keyword%`；默认 `updated_at DESC, id DESC` |
 | 文章单行 | `articles.get_by_id(db, article_id, project_id=...)` | 仅未软删除行 |
 | 文章内容更新 | `articles.update_article_fields(db, article, **fields)` | service 负责状态门禁与 `stamp_updated_by` |
 
@@ -221,7 +221,7 @@
 | `content_markdown` | 当前已保存 Markdown 正文；未完成时可能为 `null` |
 | `status` | 文章状态（前端门禁参考；保存仍以后端 `40944` 为准） |
 | `updated_at` | 最近更新时间 |
-| `oss_ids` | 当前仍有效的配图 OSS 对象 ID（`string[]`，可空）；按 `image` 快照业务 ID 实时查目标品牌未软删图片，保序投影。完整契约见 [`../2026-08-10-文章详情返回配图oss_ids/SPEC.md`](../2026-08-10-文章详情返回配图oss_ids/SPEC.md) |
+| `oss_ids` | 当前仍有效的配图 OSS 对象 ID（`string[]`，可空）；按 `image` 快照业务 ID 实时查目标品牌未软删图片，保序投影。`PUT` 保存后按合并的新快照投影（MD 占位符图片会并入快照，见 §8.3）。完整契约见 [`../2026-08-10-文章详情返回配图oss_ids/SPEC.md`](../2026-08-10-文章详情返回配图oss_ids/SPEC.md) |
 
 **不返回**：`publication_source`、`adapted_platform`、`article_type`、完整 `image` 快照、`optimization_analysis_id`、`optimization_issue_ids`、`optimization_snapshot`、`error_message`、`generation_started_at`、`generation_completed_at`、`created_at`。选题与配置快照仍按数据库设计持久化（创建与审计不变），本接口不外泄完整快照；配图仅投影为 `oss_ids`。
 
@@ -259,14 +259,16 @@
 1. `ensure_project_tenant_access(db, project_id)`。
 2. `articles.get_by_id(db, article_id, project_id=project_id)`；`None` → `40400`。
 3. 状态门禁：非 `completed` → `40944`。
-4. `stamp_updated_by(article)`（`app.geo_monitoring.services.tenant_access`），随后 `articles.update_article_fields(db, article, title=..., content_markdown=...)`，`db.commit()`。
-5. 保存后 `status` 保持 `completed`（覆盖保存不改变状态）；`updated_at` 由 ORM `onupdate` 刷新。
-6. 返回更新后的 `ArticleDetail`（前端据此提示保存成功，需求 §13.4）。
+4. `stamp_updated_by(article)`（`app.geo_monitoring.services.tenant_access`）。
+5. 从 `content_markdown` 精确匹配 `![OssImage](oss://<oss_id>)` 占位符（其它 Markdown 图片语法不解析），将有效 `oss_id` 实时反查（同项目、同目标品牌、未软删）合并进 `image` 快照：MD 有效占位符图片按 MD 首次出现顺序在前（去重），既有快照中未出现在 MD 的项按原相对顺序追加；同一图片以业务 ID 去重。越权 / 已软删 / 不存在 `oss_id` 静默跳过；MD 无占位符时 `image` 列不写回。随后 `articles.update_article_fields(db, article, title=..., content_markdown=..., image=新快照)`，`db.commit()`。
+6. 保存后 `status` 保持 `completed`（覆盖保存不改变状态）；`updated_at` 由 ORM `onupdate` 刷新。
+7. 返回更新后的 `ArticleDetail`（前端据此提示保存成功，需求 §13.4）。
 
 ### 8.4 失败语义
 
 - 保存失败（如提交异常）不更新数据库内容与更新时间，返回失败响应，不返回模拟成功（需求 §13.6、EX-011、BR-027）。
 - 本接口只做短事务持久化，不含 OSS / LLM / 向量调用；正文中的图片以 Markdown 引用形式保存，图片字节导出由后续 DOCX 导出主题处理。
+- 正文图片占位符的解析与快照合并在同一短事务内完成；无占位符时不写回 `image` 列，既有配图不回退（D7 语义）。
 
 ## 9. Schema 设计
 
@@ -322,7 +324,7 @@
 
 ### 12.3 文章列表（#2）
 
-- 分页、`status` 过滤、`title` `keyword` 包含匹配生效；默认 `created_at DESC, id DESC`。
+- 分页、`status` 过滤、`title` `keyword` 包含匹配生效；默认 `updated_at DESC, id DESC`（最近编辑的文章置顶）。
 - 软删除文章不出现在列表。
 - 列表项不含 `content_markdown` / `optimization_snapshot`。
 
@@ -338,7 +340,7 @@
 - 非 `completed`（`pending` / `generating` / `failed`）→ `40944`（409）。
 - 空标题 / 空正文 / 多余字段 → `422`。
 - 跨项目 / 跨租户文章 → `40400`。
-- 保存只改 `title` / `content_markdown`，不改动任何快照字段。
+- 保存更新 `title` / `content_markdown`；正文含 `![OssImage](oss://...)` 占位符时，有效图片按 MD 顺序并入 `image` 快照（越权 / 已删 / 不存在静默跳过，同图去重），`oss_ids` 反映合并后快照；无占位符时 `image` 列不写回。其余快照字段（选题 / 配置 / 信源）不变。
 
 ### 12.6 隔离与失败
 

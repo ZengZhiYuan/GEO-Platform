@@ -217,23 +217,34 @@ def _resolve_natural_terminal_status(counts: Counter[str]) -> str:
     return "failed"
 
 
-def refresh_run_aggregation(db: Session, run: MonitorRun) -> MonitorRun:
-    """按 Observation 事实矩阵统计并刷新运行聚合（读取回退单一化）。"""
+def _load_run_fact_aggregation(
+    db: Session, run_id: int
+) -> tuple[Counter[str], int, str | None]:
+    """按整个 Run 的 Observation 当前事实重新统计计数、有效答案与错误摘要。"""
     from app.geo_monitoring.repositories import observations as observation_repo
 
-    counts = observation_repo.count_observations_by_status(db, run.id)
-    valid_count = observation_repo.count_valid_observations(db, run.id)
-    error_summary = observation_repo.build_observation_error_summary(db, run.id)
+    # 本会话可能持有未 flush 的事实修改（autoflush=False）；聚合必须基于当前
+    # 会话最新事实，先 flush 落库再查询（与 refresh_batch_counters 同模式）。
+    db.flush()
+    counts = observation_repo.count_observations_by_status(db, run_id)
+    valid_count = observation_repo.count_valid_observations(db, run_id)
+    error_summary = observation_repo.build_observation_error_summary(db, run_id)
+    return counts, valid_count, error_summary
 
+
+def _apply_run_fact_counts(
+    run: MonitorRun,
+    *,
+    counts: Counter[str],
+    valid_count: int,
+    error_summary: str | None,
+) -> None:
+    """把事实计数统一写回 Run 聚合字段（单一赋值点，禁止在旧值上增减）。"""
     success = counts.get("success", 0)
     failed = counts.get("failed", 0)
     cancelled = counts.get("cancelled", 0)
-    in_progress = sum(
-        counts.get(status, 0) for status in ("pending", "queued", "running")
-    )
     total_tasks = run.total_tasks or run.expected_query_count
 
-    # 同步任务计数与有效答案完整率
     run.succeeded_tasks = success
     run.failed_tasks = failed
     run.cancelled_tasks = cancelled
@@ -246,6 +257,24 @@ def refresh_run_aggregation(db: Session, run: MonitorRun) -> MonitorRun:
         else Decimal("0")
     )
     run.error_summary = error_summary
+
+
+def refresh_run_aggregation(db: Session, run: MonitorRun) -> MonitorRun:
+    """按 Observation 事实矩阵统计并刷新运行聚合（读取回退单一化）。"""
+    counts, valid_count, error_summary = _load_run_fact_aggregation(db, run.id)
+
+    in_progress = sum(
+        counts.get(status, 0) for status in ("pending", "queued", "running")
+    )
+    total_tasks = run.total_tasks or run.expected_query_count
+
+    # 同步任务计数与有效答案完整率
+    _apply_run_fact_counts(
+        run,
+        counts=counts,
+        valid_count=valid_count,
+        error_summary=error_summary,
+    )
 
     # 非终态运行：采集中或全部任务完成后写入终态（不依赖完整性门禁）
     if run.status not in RUN_TERMINAL_STATUSES:
@@ -261,6 +290,45 @@ def refresh_run_aggregation(db: Session, run: MonitorRun) -> MonitorRun:
             run.completed_at = now
             run.finished_at = now
 
+    db.flush()
+    return run
+
+
+def get_run_for_update(db: Session, run_id: int) -> MonitorRun:
+    """带租户门禁的 Run 行锁查询（补录认领/对账专用，避免丢失更新）。"""
+    visible = get_run(db, run_id)
+    locked = db.execute(
+        select(MonitorRun)
+        .where(MonitorRun.id == visible.id, MonitorRun.is_deleted.is_(False))
+        .with_for_update()
+    ).scalar_one_or_none()
+    if locked is None:
+        raise BusinessException(message="监测运行不存在", code=40400, status_code=404)
+    return locked
+
+
+def refresh_run_aggregation_after_backfill(
+    db: Session, run: MonitorRun
+) -> MonitorRun:
+    """补录专用终态恢复聚合：全量事实重算计数并收敛自然终态。
+
+    只允许本设计范围内的终态、未删除模力指数 Run；不修改原 completed_at/
+    finished_at，避免补录执行时间改变历史 Run 的周期归属。
+    """
+    if run.is_deleted or run.collection_source != "molizhishu":
+        raise ValueError("run is not eligible for collection backfill aggregation")
+    if run.status not in RUN_TERMINAL_STATUSES or run.status == "cancelled":
+        raise ValueError("run is not a recoverable terminal run")
+    counts, valid_count, error_summary = _load_run_fact_aggregation(db, run.id)
+    _apply_run_fact_counts(
+        run,
+        counts=counts,
+        valid_count=valid_count,
+        error_summary=error_summary,
+    )
+    terminal_status = _resolve_natural_terminal_status(counts)
+    run.status = terminal_status
+    run.collection_status = _map_collection_status(terminal_status)
     db.flush()
     return run
 
@@ -285,6 +353,24 @@ def on_observation_terminal(db: Session, run_id: int) -> None:
         return
     refresh_run_aggregation(db, run)
     db.commit()
+
+
+def retrigger_run_analysis_after_recovery(db: Session, run_id: int) -> bool:
+    """补录恢复有效答案后，对已收尾的终态 Run 强制重排分析。"""
+    run = run_repo.get_by_id(db, run_id)
+    if (
+        run is None
+        or run.is_deleted
+        or run.workflow_mode != "full"
+        or run.workflow_finalized_at is None
+        or run.status not in RUN_TERMINAL_STATUSES
+        or (run.valid_answer_count or 0) <= 0
+    ):
+        return False
+
+    from app.worker.actors.analysis import maybe_enqueue_run_analysis
+
+    return maybe_enqueue_run_analysis(run_id, force=True, db=db)
 
 
 def _start_observation_collection(db: Session, run_id: int) -> None:

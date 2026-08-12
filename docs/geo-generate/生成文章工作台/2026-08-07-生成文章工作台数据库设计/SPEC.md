@@ -117,7 +117,7 @@
 | 函数 | 职责 |
 | --- | --- |
 | `get_by_id(db, article_id, *, project_id=None, tenant_id=None) -> GenerateArticle \| None` | 按 id 查未删除行 |
-| `list_articles(db, *, project_id, tenant_id=None, status=None, keyword=None, page=1, page_size=20) -> tuple[list[GenerateArticle], int]` | 项目文章分页；`keyword` 对 `title` 做包含匹配（`ilike` / 等价）；默认 `created_at DESC, id DESC` |
+| `list_articles(db, *, project_id, tenant_id=None, status=None, keyword=None, page=1, page_size=20) -> tuple[list[GenerateArticle], int]` | 项目文章分页；`keyword` 对 `title` 做包含匹配（`ilike` / 等价）；默认 `updated_at DESC, id DESC` |
 | `list_by_analysis(db, *, project_id, optimization_analysis_id, tenant_id=None, page=1, page_size=20) -> tuple[list[GenerateArticle], int]` | 追溯某分析批次创建的文章 |
 | `create_article(db, **fields) -> GenerateArticle` | 创建单篇文章及快照 |
 | `create_articles(db, rows: list[dict]) -> list[GenerateArticle]` | 同事务创建 1–N 篇（业务 1–5 上限由后续 service 校验） |

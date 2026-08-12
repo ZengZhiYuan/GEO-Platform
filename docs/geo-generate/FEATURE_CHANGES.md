@@ -1,5 +1,153 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-11 geo_generate 中文运维日志补齐
+
+### 变更摘要
+
+按骨架/优化分析标杆，为文章生成、品牌知识、素材/向量化、竞品写路径与骨架 Agent 等补齐全中文运维日志；读接口与 API 层不加；不改变 API/落库语义。存量英文运维句（知识库客户端、向量化、OSS、品牌形象、LLM 审计）一并中文化。
+
+### 影响范围
+
+- 代码：`geo_generate/services/*`、`geo_generate/agents/*`（见主题 SPEC）
+- 测试：caplog 表征测试（`test_article_generation_logging.py`、`test_knowledge_ops_logging.py`、`test_competitor_ops_logging.py`、`test_skeleton_agent_logging.py`）
+- 文档：本文件；`docs/geo-generate/2026-08-11-中文运维日志补齐/`
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 backend/tests/geo_generate
+```
+
+## 2026-08-11 文章生成提示词禁止本品牌负面与避雷话术
+
+### 变更摘要
+
+文章生成系统提示词升级为 `article_generation_v2`，新增【内容立场】：不得生成本品牌缺点/避雷/踩坑等负面信息；禁止避雷清单、踩坑、优缺点对比等栏目话术；允许中性适用场景与注意事项；竞品仅可背景点名或能力对照，不写短板贬损；若输入引导负面内容则省略并改写为正向或中性说明。
+
+### 影响范围
+
+- 代码：`services/prompts.py`（`ARTICLE_GENERATION_PROMPT_VERSION` / `ARTICLE_GENERATION_SYSTEM_PROMPT`）
+- 测试：`test_article_generation_prompt.py`
+- 文档：`生成文章工作台/2026-08-10-文章生成异步执行/SPEC.md`（§8 Prompt 契约）；本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_article_generation_prompt.py
+```
+
+## 2026-08-11 骨架分析 Actor 超时落库 failed
+
+### 变更摘要
+
+Dramatiq `TimeLimitExceeded`（由 `GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS` 触发）继承 `BaseException`，原 pipeline 仅捕获 `Exception` 导致超时后 run 可能卡在 `running`。现捕获该类超时、落库 `failed`，对外 `error_summary.message` 为「骨架分析执行超时」；Actor 同步打 `status=failed exc_type=TimeLimitExceeded` 结构化日志。
+
+### 影响范围
+
+- 代码：`services/skeleton_pipeline.py`；`worker/actors/skeleton_analysis.py`
+- 测试：`test_skeleton_pipeline.py`、`test_skeleton_actor.py`
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_skeleton_pipeline.py::test_time_limit_exceeded_marks_run_failed \
+  backend/tests/geo_generate/skeleton/test_skeleton_actor.py::test_actor_time_limit_exceeded_logs_failed
+```
+
+## 2026-08-11 骨架分析 Actor 时限可配置
+
+### 变更摘要
+
+`analyze_skeleton_run` 的 Dramatiq `time_limit` 由中间件默认 10 分钟改为环境变量 `GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS` 控制，默认 `1800`（30 分钟）。改配置后需重启 `worker-geo-generate` 生效。超时中断后的落库行为见同日「超时落库 failed」。
+
+### 影响范围
+
+- 代码：`core/config.py`；`worker/actors/skeleton_analysis.py`
+- 配置：`.env.example`
+- 测试：`test_skeleton_config.py`、`test_skeleton_actor.py`、`test_config.py`
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_skeleton_config.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_actor.py \
+  backend/tests/test_config.py -k skeleton
+```
+
+## 2026-08-11 文章创作记录列表按更新时间排序
+
+### 变更摘要
+
+文章创作记录列表默认排序由 `created_at DESC, id DESC` 改为 `updated_at DESC, id DESC`：最近更新（含编辑保存）的文章排最前，`id DESC` 保留作稳定次级排序。排序为后端固定规则，接口入参与分页结构不变。
+
+### 影响范围
+
+- 代码：`repositories/articles.py`（`list_articles` / `list_by_analysis` 两处排序字段改为 `updated_at`）
+- 测试：`test_article_api.py`（排序用例命名更新，新增「created_at 早但最近编辑的文章按 updated_at 置顶」用例）
+- 文档：查询与编辑 API `SPEC.md`（§8 数据来源、§12.3 文章列表验收）；工作台 `API接口文档.md`（§1.4、文章列表出参排序）；本文件
+- 前端 / API 入参 / 迁移 / 索引：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_article_api.py \
+  backend/tests/geo_generate/test_article_workbench_repositories.py
+```
+
+## 2026-08-11 优化理由取消建议性措辞校验
+
+### 变更摘要
+
+移除优化理由对建议性措辞（建议、应当、应该、可通过、需补充、需加强、优化方向）的服务端硬校验：LLM 输出的理由句中出现上述措辞不再校验失败、不再整批中断，改为正常通过并落库。系统提示词保留「只描述选中原因，不提供优化方法或行动建议」的用途约束，仅取消对具体建议性措辞的硬性拦截；其余校验（单句、120 字、量词、数值、空话、选因规则）与批次原子发布语义不变。
+
+### 影响范围
+
+- 代码：`services/optimization_reason_prompt.py`（删除 `_ADVICE_PHRASES` 与 `reason_contains_advice` 校验）；`services/prompts.py`（系统提示词删除建议措辞禁令条目）
+- 测试：`test_optimization_reason_prompt.py`（删除 `test_reason_rejects_advice_phrases`）
+- 文档：`生成文章工作台/2026-08-10-优化理由内容下钻/SPEC.md`（D2、§4.4）；`生成文章工作台/2026-08-09-优化理由LLM生成/SPEC.md`（严格校验、最终文案校验、真实模型评测门槛）；本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_optimization_reason_prompt.py \
+  backend/tests/geo_generate/test_optimization_reason_generator.py \
+  backend/tests/geo_generate/test_optimization_analysis_pipeline.py
+```
+
+## 2026-08-11 文章 MD 图片占位符保存
+
+### 变更摘要
+
+`PUT` 保存文章时从 `content_markdown` 解析固定 OSS 图片占位符 `![OssImage](oss://<oss_id>)`，将有效 `oss_id` 实时反查（同项目、同目标品牌、未软删）并合并进文章 `image` 快照：MD 有效占位符图片（按 MD 首次出现顺序、去重）在前，既有快照中未出现在 MD 的项按原相对顺序追加；同一图片以业务 ID 去重。越权 / 已软删 / 不存在 `oss_id` 静默跳过（接口仍 `code=0`）；MD 无占位符时 `image` 列不写回，既有配图不回退。`oss_ids` 出参机制不变，仍从合并后快照实时投影。
+
+### 影响范围
+
+- 代码：`services/articles.py`（新增 `extract_oss_ids_from_markdown` / `merge_image_snapshot_with_markdown`，`update_article_content` 写回 `image`）；`repositories/images.py`（新增 `list_active_by_oss_ids`）
+- 测试：新增 `test_article_md_images.py`（解析 / 反查 / 合并单测）；`test_article_api.py`（PUT 契约：MD 图并入 oss_ids / 快照落库 / 非法 oss_id 静默跳过 / 无占位符快照不变 / forbid 回归）
+- 文档：`生成文章工作台/2026-08-11-文章MD图片占位符保存/`；交叉修订查询与编辑 API SPEC §8 / 文章详情 oss_ids SPEC §5.3；工作台 API 文档 §6.3；本文件
+- 前端：无；无新表、无新字段、无 Alembic、无新错误码
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_article_md_images.py \
+  backend/tests/geo_generate/test_article_api.py \
+  backend/tests/geo_generate/test_article_oss_ids.py
+```
+
 ## 2026-08-11 Worker 错误摘要 JSON 化
 
 ### 变更摘要
@@ -479,6 +627,8 @@ backend/.venv/bin/python -m pytest -v \
 - **真实 LLM/网络 smoke** 须用户另行明确授权；未授权不得运行
 
 ## 2026-08-09 优化理由 LLM 生成
+
+> 历史记录：本节记录初版理由生成口径。「不含建议」的硬性措辞校验已被上方 2026-08-11「优化理由取消建议性措辞校验」条目覆盖；当前以取消该措辞校验后的行为为准。
 
 ### 变更摘要
 

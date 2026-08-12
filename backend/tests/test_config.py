@@ -112,6 +112,10 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "LLM_FAILURE_LOG_ENABLED",
         "LLM_FAILURE_LOG_MAX_CHARS",
         "LLM_FAILURE_LOG_RETENTION_DAYS",
+        "HTTP_REQUEST_LOG_ENABLED",
+        "HTTP_REQUEST_LOG_MAX_BODY_CHARS",
+        "HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES",
+        "HTTP_REQUEST_LOG_SENSITIVE_FIELDS",
         "AGENT_LLM_MODEL",
         "AGENT_LLM_PROVIDER",
         "AGENT_LLM_TIMEOUT_SECONDS",
@@ -184,6 +188,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
         "GEO_GENERATE_SKELETON_LLM_MODEL",
         "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
+        "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
         "WORK_TRACKING_WORKER_PROCESSES",
@@ -598,6 +603,30 @@ def test_runtime_summary_geo_generate_oss_reuses_report_credentials():
 def test_llm_failure_log_retention_days_defaults_and_allows_zero():
     assert make_settings().LLM_FAILURE_LOG_RETENTION_DAYS == 90
     assert make_settings(LLM_FAILURE_LOG_RETENTION_DAYS=0).LLM_FAILURE_LOG_RETENTION_DAYS == 0
+
+
+def test_http_request_log_settings_defaults_and_custom_sensitive_fields():
+    settings = make_settings(
+        HTTP_REQUEST_LOG_SENSITIVE_FIELDS="mobile, session_id"
+    )
+    assert settings.HTTP_REQUEST_LOG_ENABLED is True
+    assert settings.HTTP_REQUEST_LOG_MAX_BODY_CHARS == 20000
+    assert settings.HTTP_REQUEST_LOG_SENSITIVE_FIELDS == "mobile, session_id"
+
+
+def test_http_request_log_max_body_chars_rejects_non_positive():
+    with pytest.raises(
+        ValidationError, match="HTTP_REQUEST_LOG_MAX_BODY_CHARS"
+    ):
+        make_settings(HTTP_REQUEST_LOG_MAX_BODY_CHARS=0)
+
+
+def test_http_request_log_max_capture_bytes_default_and_validation():
+    assert make_settings().HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES == 1048576
+    with pytest.raises(
+        ValidationError, match="HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES"
+    ):
+        make_settings(HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES=0)
 
 
 def test_llm_failure_log_retention_days_rejects_negative(tmp_path):

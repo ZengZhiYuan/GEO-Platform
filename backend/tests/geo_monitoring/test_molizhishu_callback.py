@@ -588,6 +588,7 @@ def _seed_poll_limit_failed_observation(
     return {
         "run_id": run.id,
         "observation_id": observation.id,
+        "attempt_id": attempt.id,
         "provider_task_id": task_id,
         "provider_subtask_id": subtask_id,
     }
@@ -718,6 +719,29 @@ def test_late_callback_recovery_is_idempotent(session_factory, tmp_path, monkeyp
             .all()
         )
         assert len(citations) == 1
+
+
+def test_late_callback_terminal_failure_replaces_poll_limit_error(
+    session_factory, tmp_path, monkeypatch
+):
+    _configure_callback_runtime(session_factory, tmp_path)
+    with session_factory() as seed_db:
+        seeded = _seed_poll_limit_failed_observation(seed_db)
+    payload = {
+        "taskId": seeded["provider_task_id"],
+        "subTaskId": seeded["provider_subtask_id"],
+        "status": "failed",
+        "errorMessage": "provider failed permanently",
+    }
+    with session_factory() as db:
+        result = collection_service.handle_molizhishu_callback(db, payload)
+    assert result.outcome == "failed_task"
+    with session_factory() as db:
+        from app.geo_monitoring.observation_models import CollectionAttempt
+
+        attempt = db.get(CollectionAttempt, seeded["attempt_id"])
+        assert attempt.error_code == "invalid_request"
+        assert "poll limit" not in attempt.error_message
 
 
 @pytest.mark.parametrize(

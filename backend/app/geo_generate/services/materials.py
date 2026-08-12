@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
@@ -38,6 +39,9 @@ from app.geo_generate.services.vectorize import (
     execute_material_vectorize,
 )
 from app.geo_monitoring.services.tenant_access import stamp_tenant_fields, stamp_updated_by
+
+logger = logging.getLogger(__name__)
+
 
 def _require_scoped_material(
     db: Session, *, project_id: int, material_id: int, for_update: bool = False
@@ -77,6 +81,11 @@ def create_material(
     )
     commit_after_oss_confirm(db, biz_id=row.id, oss_id=payload.oss_id)
     db.refresh(row)
+    logger.info(
+        "[素材] 创建受理 project_id=%s material_id=%s",
+        project_id,
+        row.id,
+    )
     return row
 
 
@@ -179,6 +188,7 @@ def parse_material(
     db.commit()
     db.refresh(material)
     claimed_updated_at = material.updated_at
+    logger.info("[素材] 开始解析 material_id=%s", material_id)
 
     material_type = material.material_type
     resolved_file_name = file_name if file_name is not None else material.name
@@ -228,6 +238,11 @@ def parse_material(
     db.add(material)
     db.commit()
     db.refresh(material)
+    logger.info(
+        "[素材] 解析完成 material_id=%s status=%s",
+        material_id,
+        material.status,
+    )
 
     # 解析失败不向量化；向量失败不回退 parse_failed（执行器内落任务 failed）
     if material.status == "ready" and kb_client is not None:
@@ -303,6 +318,8 @@ def accept_material_deletion(
         or material.brand_id != brand.id
     ):
         raise BusinessException(message="素材不存在", code=40400)
+
+    logger.info("[素材] 删除受理 material_id=%s", material_id)
 
     if material.status == "deleted":
         return {

@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from app.geo_generate.services.article_generation_context import ArticleGenerationContext
 from app.geo_generate.services.article_generation_prompt import (
     ARTICLE_GENERATION_PROMPT_VERSION,
+    ARTICLE_GENERATION_SYSTEM_PROMPT,
     ArticleGenerationPrompts,
     GeneratedArticleOutput,
     build_article_generation_prompts,
@@ -143,7 +144,22 @@ def test_generated_article_output_strips_title_and_content():
 
 
 def test_prompt_version_constant():
-    assert ARTICLE_GENERATION_PROMPT_VERSION == "article_generation_v1"
+    assert ARTICLE_GENERATION_PROMPT_VERSION == "article_generation_v2"
+
+
+def test_article_generation_system_prompt_forbids_brand_negatives_and_pitfall_style():
+    system = ARTICLE_GENERATION_SYSTEM_PROMPT
+    assert "【内容立场】" in system
+    for marker in (
+        "不得生成针对本品牌的缺点、避雷、踩坑、吐槽、差评、风险恐吓等负面信息",
+        "禁止「避雷清单」「踩坑」「优缺点对比」等栏目或话术",
+        "允许中性的适用场景、使用条件或注意事项",
+        "竞品仅可作背景点名或能力对照",
+        "不写竞品短板、吐槽或贬损",
+    ):
+        assert marker in system
+    prompts = build_article_generation_prompts(_full_context())
+    assert prompts.system == ARTICLE_GENERATION_SYSTEM_PROMPT
 
 
 def test_build_article_generation_prompts_includes_all_live_text_uncut():
@@ -175,8 +191,9 @@ def test_build_article_generation_prompts_includes_all_live_text_uncut():
     assert "不得编造" in prompts.system
     assert "全部所选问题" in prompts.system
     assert "websearch" in prompts.system
-    assert "不得承诺" in prompts.system
+    assert "【内容立场】" in prompts.system
     assert "Markdown 图片" in prompts.system
+    assert "Prompt-Version: article_generation_v2" in prompts.system
     assert "OSS-SECRET" not in prompts.user
     assert "reason_prompt" not in prompts.user
 

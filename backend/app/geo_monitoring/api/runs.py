@@ -15,6 +15,7 @@ from app.geo_monitoring.schemas import (
     RunStatus,
 )
 from app.geo_monitoring.services import runs as run_service
+from app.worker.actors.collection import backfill_failed_collections
 
 router = APIRouter()
 
@@ -127,6 +128,33 @@ def retry_failed(run_id: int = Path(..., ge=1), db: Session = Depends(get_db)) -
     payload = MonitorRunOut.model_validate(run).model_dump(mode="json")
     payload["retried_count"] = retried_count
     return success(payload)
+
+
+@router.post("/runs/{run_id}/backfill-failed-collections", summary="手工补录失败采集数据")
+# 只认领并异步投递 collection 队列，不同步执行第三方请求；重复调用返回原 job_id
+def backfill_failed_collections_api(
+    run_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.core.exceptions import BusinessException
+    from app.geo_monitoring.schemas import CollectionBackfillTriggerOut
+    from app.geo_monitoring.services import collection_backfill as backfill_service
+
+    claimed = backfill_service.claim_collection_backfill(db, run_id)
+    if claimed.queued and not claimed.deduplicated and claimed.job_id is not None:
+        try:
+            backfill_failed_collections.send(run_id, claimed.job_id)
+        except Exception as exc:
+            backfill_service.mark_collection_backfill_dispatch_failed(
+                db, run_id, claimed.job_id, exc.__class__.__name__
+            )
+            raise BusinessException(
+                message="补录任务投递失败",
+                code=1,
+                status_code=503,
+            ) from exc
+    payload = CollectionBackfillTriggerOut(**claimed.__dict__)
+    return success(payload.model_dump(mode="json"))
 
 
 @router.get("/runs/{run_id}/query-tasks", summary="分页查询运行任务")

@@ -210,6 +210,17 @@ docker compose up -d api worker-collection worker-work-tracking worker-analysis 
 默认 API 端口：`8000`（可通过 `.env` 中 `BACKEND_PORT` 修改）。
 若当前 compose 文件仍保留 all-in-one `worker` 服务，可临时使用 `docker compose up -d api worker scheduler`；生产建议使用包含 `worker-work-tracking` 的拆分服务。
 
+### 4.2.1 Jenkins 生产发布的版本一致性
+
+使用 `Jenkinsfile.prod` 发布时，镜像由本次选定的发布 Tag 构建；服务器部署目录也必须在执行 Compose 前检出**同一个 Tag**，不能仅同步最新 `test` 或 `main`。发布前应确认：
+
+- `git status --porcelain --untracked-files=no` 无输出；发现已跟踪文件改动时停止发布并人工处理，不覆盖 `.env`、报告目录或其他运维文件；
+- `git fetch --no-tags origin "refs/tags/${TAG}:refs/tags/${TAG}"` 成功，且 `git checkout --detach "refs/tags/${TAG}"` 后 `HEAD` 等于 `${TAG}^{commit}`；
+- `docker compose config --quiet` 成功后，才允许停止 worker、执行迁移并启动服务；
+- 远端登录用户拥有 Gitee `origin` 的只读取 Tag 权限。服务器 SSH 登录凭证不等同于 Gitee 访问凭证。
+
+`Jenkinsfile.prod` 会自动完成上述 Tag 对齐；README「Jenkins 生产发布的 Tag 版本对齐」中的命令仅用于直接登录服务器排障或预检。不得以 `origin/test` 替代所选 Tag。
+
 ### 4.3 启动检查清单
 
 - [ ] `/api/ready` 返回 `ready`

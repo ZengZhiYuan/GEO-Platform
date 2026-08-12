@@ -6,6 +6,7 @@ LLM 调用必须在数据库短事务之外；预期生成失败收尾后不抛�
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Literal
 
@@ -22,9 +23,9 @@ from app.geo_generate.services.article_generation_context import (
     ArticleGenerationContextError,
     load_live_article_generation_context,
 )
-from app.geo_generate.services.article_generation_prompt import (
+from app.geo_generate.services.article_generation_prompt import GeneratedArticleOutput
+from app.geo_generate.services.prompts import (
     ArticleGenerationPrompts,
-    GeneratedArticleOutput,
     build_article_generation_prompts,
 )
 from app.geo_generate.services.error_summary import build_error_summary
@@ -33,6 +34,8 @@ from app.geo_generate.services.llm import (
     GenerateLlmError,
     GenerateLlmNotConfiguredError,
 )
+
+logger = logging.getLogger(__name__)
 
 ArticleGenerationOutcome = Literal["succeeded", "failed", "skipped"]
 
@@ -62,6 +65,8 @@ def _article_generation_error_stage(exc: Exception) -> str:
 def _generate_with_one_retry(
     llm: GenerateLlm,
     prompts: ArticleGenerationPrompts,
+    *,
+    article_id: int,
 ) -> GeneratedArticleOutput:
     """最多两次调用：仅 GenerateLlmError.retryable 时用相同 Prompt 重试一次。"""
     last_error: Exception | None = None
@@ -76,6 +81,10 @@ def _generate_with_one_retry(
         except GenerateLlmError as exc:
             last_error = exc
             if attempt == 0 and exc.retryable:
+                logger.info(
+                    "[文章生成] LLM 调用重试 article_id=%s attempt=2",
+                    article_id,
+                )
                 continue
             raise
     # 理论上不可达
@@ -152,6 +161,7 @@ def run_article_generation(
 
     返回值供 Actor 区分：业务失败已收尾为 failed；未认领为 skipped；成功为 succeeded。
     """
+    logger.info("[文章生成] 开始执行 article_id=%s", article_id)
     db = session_factory()
     try:
         claimed = article_repo.claim_pending_article(
@@ -165,7 +175,14 @@ def run_article_generation(
         db.close()
 
     if claimed is None:
+        logger.info("[文章生成] 认领跳过 article_id=%s", article_id)
         return "skipped"
+
+    logger.info(
+        "[文章生成] 认领成功 article_id=%s project_id=%s",
+        article_id,
+        claimed.project_id,
+    )
 
     try:
         db = session_factory()
@@ -176,6 +193,7 @@ def run_article_generation(
         finally:
             db.close()
 
+        logger.info("[文章生成] 上下文已加载 article_id=%s", article_id)
         prompts = build_article_generation_prompts(context)
         llm = (
             llm_factory()
@@ -186,18 +204,26 @@ def run_article_generation(
                 tenant_id=claimed.tenant_id,
             )
         )
-        output = _generate_with_one_retry(llm, prompts)
+        output = _generate_with_one_retry(llm, prompts, article_id=article_id)
     except Exception as exc:
+        stage = _article_generation_error_stage(exc)
+        logger.error(
+            "[文章生成] 终态 failed article_id=%s stage=%s exc_type=%s",
+            article_id,
+            stage,
+            type(exc).__name__,
+        )
         _fail_article(
             session_factory,
             article_id,
             build_error_summary(
                 message=_sanitize_article_generation_error(exc),
-                stage=_article_generation_error_stage(exc),
+                stage=stage,
                 exc=exc,
             ),
         )
         return "failed"
 
     _complete_article(session_factory, article_id, output)
+    logger.info("[文章生成] 终态 succeeded article_id=%s", article_id)
     return "succeeded"
