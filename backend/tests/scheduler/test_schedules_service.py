@@ -289,6 +289,7 @@ def test_fire_schedule_creates_run_with_schedule_trigger(db, schedule_setup):
 
     assert run.trigger_type == "schedule"
     assert run.triggered_by == schedule.id
+    assert run.workflow_mode == "full"
     assert run.collection_source == "molizhishu"
     assert run.result_json["schedule_idempotency_key"].startswith(
         f"schedule:{schedule.id}:"
@@ -310,6 +311,7 @@ def test_fire_schedule_creates_fact_run_with_observation_matrix(
     run = schedule_service.fire_schedule(db, schedule.id, planned)
 
     assert run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION
+    assert run.workflow_mode == "full"
     assert run.fact_integrity_status == "pending"
     # schedule_setup 装配 1 prompt × 1 平台（molizhishu_doubao_web）
     assert len(list_observations(db, run.id)) == 1
@@ -471,6 +473,40 @@ def test_fire_schedule_skips_when_project_has_running_run(db, schedule_setup):
     db.refresh(schedule)
     assert schedule.next_run_at is not None
     assert schedule.next_run_at > schedule.last_run_at if schedule.last_run_at else True
+
+
+def test_fire_schedule_blocks_terminal_run_until_tracking_finishes(db, schedule_setup):
+    schedule = _create_schedule(db, schedule_setup["project_id"])
+    blocker = MonitorRun(
+        run_no="TERMINAL-PENDING-TRACKING",
+        project_id=schedule_setup["project_id"],
+        prompt_set_id=schedule_setup["prompt_set"]["id"],
+        prompt_set_version="v1",
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        citation_tracking_status="pending",
+        report_status="skipped",
+        collection_source="molizhishu",
+        platform_codes=["deepseek"],
+        expected_query_count=1,
+        total_tasks=1,
+    )
+    db.add(blocker)
+    db.commit()
+
+    result = schedule_service.fire_schedule(
+        db, schedule.id, schedule_service.as_utc(schedule.next_run_at)
+    )
+
+    assert result is None
+    log = db.execute(
+        select(MonitorScheduleExecutionLog).where(
+            MonitorScheduleExecutionLog.schedule_id == schedule.id
+        )
+    ).scalar_one()
+    assert log.skip_reason == "running_run_exists"
+    assert log.blocking_run_id == blocker.id
 
 
 def test_fire_schedule_writes_success_execution_log(db, schedule_setup):

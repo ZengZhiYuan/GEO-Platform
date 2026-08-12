@@ -87,7 +87,9 @@ def test_report_create_rejects_invalid_format(client, session_factory, monkeypat
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",))
     with session_factory() as db:
-        from app.geo_monitoring.services.analysis import run_analysis
+        from tests.geo_monitoring.analysis_lifecycle_support import (
+            run_claimed_analysis as run_analysis,
+        )
 
         run_analysis(db, seeded["run_id"], llm_client=llm)
 

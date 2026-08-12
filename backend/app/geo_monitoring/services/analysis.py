@@ -541,7 +541,11 @@ def write_analysis_runtime(run: MonitorRun, runtime: dict[str, Any]) -> None:
     _write_analysis_runtime(run, runtime)
 
 
-def begin_run_analysis(db: Session, run_id: int) -> MonitorRun:
+FINALIZE_DISPATCH_TOKEN_KEY = "workflow_finalize_dispatch_token"
+FINALIZE_DISPATCH_FAILURE_KEY = "workflow_finalize_dispatch_failure"
+
+
+def begin_run_analysis(db: Session, run_id: int) -> MonitorRun | None:
     """加锁认领运行分析，防止并发重复触发。"""
     run = db.execute(
         select(MonitorRun)
@@ -550,23 +554,18 @@ def begin_run_analysis(db: Session, run_id: int) -> MonitorRun:
             MonitorRun.is_deleted.is_(False),
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     ).scalar_one_or_none()
-    if run is None:
-        raise BusinessException(message="监测运行不存在", code=40400)
-
-    if run.status not in RUN_TERMINAL_STATUSES:
-        raise BusinessException(
-            message="采集尚未完成，暂不可分析",
-            code=40910,
-            status_code=409,
-        )
-
-    if run.analysis_status == "running":
-        raise BusinessException(
-            message="分析正在进行中，请勿重复触发",
-            code=40911,
-            status_code=409,
-        )
+    if (
+        run is None
+        or run.status == "cancelled"
+        or run.workflow_mode != "full"
+        or run.status not in RUN_TERMINAL_STATUSES
+        or run.collection_status not in RUN_TERMINAL_STATUSES
+        or run.workflow_finalized_at is None
+        or run.analysis_status != "pending"
+    ):
+        return None
 
     now = now_store()
     run.analysis_status = "running"
@@ -579,6 +578,10 @@ def begin_run_analysis(db: Session, run_id: int) -> MonitorRun:
         finished_at=None,
     )
     runtime = _analysis_runtime(run)
+    # Worker 已经真正认领该消息；清除 finalize 的“尚未执行”补偿凭证，避免
+    # broker 在投递后才报错时把已运行（甚至已失败）的分析错误回退成 skipped。
+    runtime.pop(FINALIZE_DISPATCH_TOKEN_KEY, None)
+    runtime.pop(FINALIZE_DISPATCH_FAILURE_KEY, None)
     runtime["started_at"] = now.isoformat()
     runtime["attempt"] = int(runtime.get("attempt") or 0) + 1
     runtime.setdefault("auto_retry_count", int(runtime.get("auto_retry_count") or 0))

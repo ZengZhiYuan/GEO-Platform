@@ -29,9 +29,6 @@ from app.geo_monitoring.services.tenant_access import ensure_project_tenant_acce
 
 
 # 视为“运行中”的 Run 状态；同项目存在这些状态的 Run 时，调度触发将被跳过
-RUNNING_RUN_STATUSES = ("pending", "collecting", "analyzing", "reporting")
-
-
 # 解析时区名称，无效则抛业务异常
 def get_zoneinfo(tz_name: str) -> ZoneInfo:
     try:
@@ -506,6 +503,7 @@ def _create_scheduled_run(
         _resolve_run_provider_modes,
         _resolve_run_provider_screenshot,
         _start_observation_collection,
+        find_blocking_project_run,
         prepare_run_create,
     )
     from app.geo_monitoring.services.tenant_access import stamp_tenant_fields
@@ -524,6 +522,24 @@ def _create_scheduled_run(
     project, prompt_set, prompts, platforms, resolved_platform_codes = prepare_run_create(
         db, payload
     )
+    project = db.execute(
+        select(MonitorProject)
+        .where(
+            MonitorProject.id == project.id,
+            MonitorProject.is_deleted.is_(False),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if project is None:
+        raise BusinessException(message="监测项目不存在", code=40400)
+    blocking_run = find_blocking_project_run(db, project.id)
+    if blocking_run is not None:
+        raise BusinessException(
+            message="同一项目存在未结束的运行",
+            code=40910,
+            status_code=409,
+        )
     from app.geo_monitoring.services.platforms import load_molizhishu_platform_mappings
 
     molizhishu_mappings = load_molizhishu_platform_mappings(db)
@@ -542,6 +558,8 @@ def _create_scheduled_run(
         status="pending",
         collection_status="pending",
         analysis_status="skipped",
+        workflow_mode="full",
+        citation_tracking_status="pending",
         report_status="skipped",
         collection_source=payload.collection_source.value,
         aidso_thinking_enabled_by_platform={},
@@ -607,20 +625,6 @@ def _create_scheduled_run(
     else:
         db.flush()
     return run
-
-
-# 查询同项目下“运行中”的最近一条 Run
-def _find_running_project_run(db: Session, project_id: int) -> MonitorRun | None:
-    return db.execute(
-        select(MonitorRun)
-        .where(
-            MonitorRun.project_id == project_id,
-            MonitorRun.is_deleted.is_(False),
-            MonitorRun.status.in_(RUNNING_RUN_STATUSES),
-        )
-        .order_by(MonitorRun.created_at.desc())
-        .limit(1)
-    ).scalar_one_or_none()
 
 
 # 按幂等键查询调度执行日志
@@ -742,7 +746,20 @@ def fire_schedule(
     elif log.status == "skipped":
         return None
 
-    blocking_run = _find_running_project_run(db, schedule.project_id)
+    project = db.execute(
+        select(MonitorProject)
+        .where(
+            MonitorProject.id == schedule.project_id,
+            MonitorProject.is_deleted.is_(False),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if project is None:
+        raise BusinessException(message="监测项目不存在", code=40400)
+    from app.geo_monitoring.services.runs import find_blocking_project_run
+
+    blocking_run = find_blocking_project_run(db, schedule.project_id)
     if blocking_run is not None:
         _advance_schedule_after_skip(schedule)
         _finish_execution_log(

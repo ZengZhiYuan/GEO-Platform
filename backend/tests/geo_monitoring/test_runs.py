@@ -108,6 +108,7 @@ def test_create_run_builds_prompt_platform_cartesian_product(
     assert run["platform_codes"] == ["qwen", "deepseek", "kimi"]
     assert run["expected_query_count"] == 6
     assert run["total_tasks"] == 6
+    assert run["workflow_mode"] == "collection_only"
     assert run["analysis_status"] == "skipped"
     assert run["report_status"] == "skipped"
     # QueryTask 已由 Observation 取代：query-tasks 恒空存根
@@ -156,8 +157,123 @@ def test_create_run_api_single_fact_path(client, session_factory, project_id):
             .where(Observation.run_id == run["id"])
         )
     assert stored.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION
-    assert stored.fact_integrity_status == "pending"
+    assert stored.workflow_mode == "collection_only"
+    assert stored.analysis_status == "skipped"
+    assert stored.fact_integrity_status is None
     assert obs_count == 1
+
+
+def test_create_run_blocks_until_previous_tracking_is_terminal(
+    client, session_factory, project_id
+):
+    """Removing the active-flow predicate would allow overlapping project Runs."""
+    _active_prompt_setup(client, project_id, prompt_count=1)
+    _seed_platforms(session_factory, disabled=_disabled_except("qwen"))
+
+    first = client.post(
+        "/api/geo-monitoring/runs",
+        json={
+            "project_id": project_id,
+            "collection_source": "official",
+            "platform_codes": ["qwen"],
+        },
+    )
+    assert first.status_code == 200
+    run_id = first.json()["data"]["id"]
+    with session_factory() as db:
+        run = db.get(MonitorRun, run_id)
+        run.status = "completed"
+        run.collection_status = "completed"
+        run.analysis_status = "completed"
+        run.citation_tracking_status = "pending"
+        db.commit()
+
+    blocked = client.post(
+        "/api/geo-monitoring/runs",
+        json={
+            "project_id": project_id,
+            "collection_source": "official",
+            "platform_codes": ["qwen"],
+        },
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["code"] == 40910
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, run_id)
+        run.citation_tracking_status = "completed"
+        db.commit()
+
+    released = client.post(
+        "/api/geo-monitoring/runs",
+        json={
+            "project_id": project_id,
+            "collection_source": "official",
+            "platform_codes": ["qwen"],
+        },
+    )
+    assert released.status_code == 200
+    assert released.json()["data"]["citation_tracking_status"] == "pending"
+
+
+def test_cancel_terminal_unfinalized_run_preserves_collection_facts(
+    client, session_factory, project_id
+):
+    """The workflow-cancel branch must not rewrite frozen collection facts."""
+    from app.geo_monitoring.observation_models import Observation
+
+    _active_prompt_setup(client, project_id, prompt_count=1)
+    _seed_platforms(session_factory, disabled=_disabled_except("qwen"))
+    created = client.post(
+        "/api/geo-monitoring/runs",
+        json={
+            "project_id": project_id,
+            "collection_source": "official",
+            "platform_codes": ["qwen"],
+        },
+    ).json()["data"]
+    run_id = created["id"]
+    with session_factory() as db:
+        run = db.get(MonitorRun, run_id)
+        observation = db.execute(
+            select(Observation).where(Observation.run_id == run_id)
+        ).scalar_one()
+        observation.status = "success"
+        observation.is_valid = True
+        observation.raw_text = "确定性采集事实"
+        observation.normalized_text = "确定性采集事实"
+        run.status = "completed"
+        run.collection_status = "completed"
+        run.analysis_status = "skipped"
+        run.citation_tracking_status = "pending"
+        run.succeeded_tasks = 1
+        run.success_query_count = 1
+        run.valid_answer_count = 1
+        db.commit()
+
+    cancelled = client.post(f"/api/geo-monitoring/runs/{run_id}/cancel")
+    assert cancelled.status_code == 200
+    data = cancelled.json()["data"]
+    assert data["status"] == "cancelled"
+    assert data["collection_status"] == "completed"
+    assert data["analysis_status"] == "skipped"
+    assert data["citation_tracking_status"] == "skipped"
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, run_id)
+        observation = db.execute(
+            select(Observation).where(Observation.run_id == run_id)
+        ).scalar_one()
+        tracking = run.result_json["citation_tracking"]
+        assert run.succeeded_tasks == 1
+        assert run.valid_answer_count == 1
+        assert observation.raw_text == "确定性采集事实"
+        assert tracking["skip_reason"] == "run_cancelled"
+        assert run.result_json["workflow_cancel"]["cancelled_at"]
+
+    finalized = client.post(f"/api/geo-monitoring/runs/{run_id}/finalize")
+    assert finalized.status_code == 409
+    assert finalized.json()["code"] == 40910
 
 
 def test_create_molizhishu_run_persists_provider_fields(
@@ -857,18 +973,27 @@ def test_get_run_progress_reports_finished_over_total(
 
     assert response.status_code == 200
     assert body["code"] == 0
-    # 仅返回需求指定的 5 个字段
+    # 轮询同时返回工作流 barrier 与引用追踪阶段，便于前端按阶段展示。
     assert set(body["data"]) == {
         "id",
         "status",
         "collection_status",
-        "analysis_status",
+            "analysis_status",
+            "workflow_mode",
+            "workflow_finalized_at",
+        "citation_tracking_status",
+        "citation_tracking_started_at",
+        "citation_tracking_finished_at",
         "progress_rate",
     }
     assert body["data"]["id"] == run_id
     assert body["data"]["status"] == "failed"
     assert body["data"]["collection_status"] == "failed"
     assert body["data"]["analysis_status"] == "skipped"
+    assert body["data"]["workflow_finalized_at"] is None
+    assert body["data"]["citation_tracking_status"] == "pending"
+    assert body["data"]["citation_tracking_started_at"] is None
+    assert body["data"]["citation_tracking_finished_at"] is None
     # 终态 6/6 → 1.0000；与 data_completeness_rate 的 0.5000 明确区分
     assert body["data"]["progress_rate"] == "1.0000"
 

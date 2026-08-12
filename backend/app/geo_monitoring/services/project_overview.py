@@ -188,6 +188,38 @@ def _build_homepage_badges(project: MonitorProject) -> list[ProjectOverviewBadge
     return [ProjectOverviewBadgeRead(code="monitoring", label="监测中")]
 
 
+def _build_citation_tracking_badge(run: MonitorRun) -> ProjectOverviewBadgeRead:
+    result_json = run.result_json if isinstance(run.result_json, dict) else {}
+    tracking_result = result_json.get("citation_tracking")
+    if not isinstance(tracking_result, dict):
+        tracking_result = {}
+
+    tracking_status = run.citation_tracking_status
+    if tracking_status == "pending":
+        if tracking_result.get("dispatch_state") in {"dispatching", "queued"}:
+            return ProjectOverviewBadgeRead(code="waiting", label="等待追踪")
+        return ProjectOverviewBadgeRead(code="not_started", label="未开始追踪")
+    if tracking_status == "running":
+        return ProjectOverviewBadgeRead(code="running", label="追踪中")
+    if tracking_status == "completed":
+        tracked_work_count = tracking_result.get("tracked_work_count")
+        if (
+            isinstance(tracked_work_count, int)
+            and not isinstance(tracked_work_count, bool)
+            and tracked_work_count == 0
+        ):
+            return ProjectOverviewBadgeRead(
+                code="completed_no_works",
+                label="追踪完成·未配置作品",
+            )
+        return ProjectOverviewBadgeRead(code="completed", label="追踪完成")
+    if tracking_status == "failed":
+        return ProjectOverviewBadgeRead(code="failed", label="追踪失败")
+    if tracking_status == "skipped":
+        return ProjectOverviewBadgeRead(code="skipped", label="已跳过追踪")
+    return ProjectOverviewBadgeRead(code="not_started", label="未开始追踪")
+
+
 def _resolve_last_updated_at(
     project: MonitorProject,
     latest_completed_at: datetime | None,
@@ -383,6 +415,9 @@ def list_project_overview(
                         status=latest_run.status,
                         collection_status=latest_run.collection_status,
                         analysis_status=latest_run.analysis_status,
+                        citation_tracking_badge=_build_citation_tracking_badge(
+                            latest_run
+                        ),
                         completed_at=latest_run.completed_at,
                     )
                     if latest_run is not None

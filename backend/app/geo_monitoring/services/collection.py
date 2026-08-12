@@ -126,6 +126,159 @@ class CollectionError:
         return self.category.value
 
 
+def _run_accepts_collection_writes(run: MonitorRun | None) -> bool:
+    """Return whether a locked Run still accepts collection-side mutations."""
+    return bool(
+        run is not None
+        and not run.is_deleted
+        and run.status != "cancelled"
+        and run.workflow_finalized_at is None
+    )
+
+
+def _lock_run_for_collection_write(
+    db: Session,
+    run_id: int,
+    *,
+    allow_cancelled_claim: bool = False,
+) -> MonitorRun | None:
+    run = db.execute(
+        select(MonitorRun)
+        .where(MonitorRun.id == run_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if _run_accepts_collection_writes(run) or (
+        allow_cancelled_claim
+        and run is not None
+        and not run.is_deleted
+        and run.status == "cancelled"
+        and run.workflow_finalized_at is None
+    ):
+        return run
+    logger.info(
+        "collection write ignored after run barrier run_id=%s",
+        run_id,
+    )
+    return None
+
+
+def _lock_observation_write_context(
+    db: Session,
+    observation_id: int,
+    *,
+    allow_cancelled_run: bool = False,
+) -> tuple[MonitorRun, Observation] | None:
+    """Lock Run before Observation; claim may enter only to persist cancellation."""
+    run_id = db.scalar(
+        select(Observation.run_id).where(Observation.id == observation_id)
+    )
+    if run_id is None:
+        return None
+    run = _lock_run_for_collection_write(
+        db,
+        int(run_id),
+        allow_cancelled_claim=allow_cancelled_run,
+    )
+    if run is None:
+        return None
+    observation = db.execute(
+        select(Observation)
+        .where(
+            Observation.id == observation_id,
+            Observation.run_id == run.id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if observation is None:
+        return None
+    return run, observation
+
+
+def _lock_batch_write_context(
+    db: Session,
+    batch_id: int,
+) -> tuple[MonitorRun, ProviderBatch] | None:
+    """Discover ownership, then lock Run before the mutable ProviderBatch."""
+    run_id = db.scalar(
+        select(ProviderBatch.run_id).where(
+            ProviderBatch.id == batch_id,
+            ProviderBatch.is_deleted.is_(False),
+        )
+    )
+    if run_id is None:
+        return None
+    run = _lock_run_for_collection_write(db, int(run_id))
+    if run is None:
+        return None
+    batch = db.execute(
+        select(ProviderBatch)
+        .where(
+            ProviderBatch.id == batch_id,
+            ProviderBatch.run_id == run.id,
+            ProviderBatch.is_deleted.is_(False),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if batch is None:
+        return None
+    return run, batch
+
+
+def _lock_batch_collection_graph(
+    db: Session,
+    batch_id: int,
+) -> tuple[
+    MonitorRun,
+    ProviderBatch,
+    list[CollectionAttempt],
+    dict[int, Observation],
+] | None:
+    """Lock Run, Batch, Observations, then Attempts for one batch mutation."""
+    context = _lock_batch_write_context(db, batch_id)
+    if context is None:
+        return None
+    run, batch = context
+    attempt_refs = list(
+        db.execute(
+            select(CollectionAttempt.id, CollectionAttempt.observation_id)
+            .where(CollectionAttempt.provider_batch_id == batch.id)
+            .order_by(CollectionAttempt.observation_id, CollectionAttempt.id)
+        ).all()
+    )
+    observation_ids = sorted({int(row.observation_id) for row in attempt_refs})
+    observations = list(
+        db.execute(
+            select(Observation)
+            .where(
+                Observation.id.in_(observation_ids),
+                Observation.run_id == run.id,
+            )
+            .order_by(Observation.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalars()
+    ) if observation_ids else []
+    observation_by_id = {item.id: item for item in observations}
+    attempts = list(
+        db.execute(
+            select(CollectionAttempt)
+            .where(CollectionAttempt.provider_batch_id == batch.id)
+            .order_by(CollectionAttempt.observation_id, CollectionAttempt.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalars()
+    )
+    attempts = [
+        attempt
+        for attempt in attempts
+        if attempt.observation_id in observation_by_id
+    ]
+    return run, batch, attempts, observation_by_id
+
+
 TERMINAL_OBSERVATION_STATUSES = frozenset({"success", "failed", "cancelled"})
 EMPTY_ANSWER_INVALID_REASON = "empty_answer"
 SCHEMA_VERSION_MISMATCH_REASON = "fact_schema_version_mismatch"
@@ -439,13 +592,20 @@ def _resolve_provider_mode(run: MonitorRun, platform: AIPlatform) -> str | None:
 def _fail_run_missing_provider_batch(db: Session, run_id: int, reason: str) -> None:
     """ProviderBatch 开启但无法创建 batch 时，明确失败 Run 与 pending Observation。"""
     now = now_store()
-    run = db.get(MonitorRun, run_id)
+    run = _lock_run_for_collection_write(db, run_id)
+    if run is None:
+        db.rollback()
+        return
     observations = list(
         db.execute(
-            select(Observation).where(
+            select(Observation)
+            .where(
                 Observation.run_id == run_id,
                 Observation.status.in_(("pending", "running")),
             )
+            .order_by(Observation.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         .scalars()
         .all()
@@ -454,12 +614,11 @@ def _fail_run_missing_provider_batch(db: Session, run_id: int, reason: str) -> N
         observation.status = "failed"
         observation.is_valid = False
         observation.invalid_reason = reason
-    if run is not None:
-        run.status = "failed"
-        run.collection_status = "failed"
-        run.error_summary = reason
-        run.completed_at = now
-        run.finished_at = now
+    run.status = "failed"
+    run.collection_status = "failed"
+    run.error_summary = reason
+    run.completed_at = now
+    run.finished_at = now
     db.commit()
     _after_observation_terminal(db, run_id)
 
@@ -499,13 +658,9 @@ def enqueue_run_observations(run_id: int, *, db: Session | None = None) -> int:
         db = runtime.session_factory()
 
     try:
-        run = db.execute(
-            select(MonitorRun).where(
-                MonitorRun.id == run_id,
-                MonitorRun.is_deleted.is_(False),
-            )
-        ).scalar_one_or_none()
+        run = _lock_run_for_collection_write(db, run_id)
         if run is None:
+            db.rollback()
             return 0
 
         from app.geo_monitoring.services.provider_batches import (
@@ -564,8 +719,8 @@ def enqueue_run_observations(run_id: int, *, db: Session | None = None) -> int:
             else CURRENT_FACT_SCHEMA_VERSION
         )
         observation_ids = [row.id for row in observations]
-        if owns_session:
-            db.commit()
+        # Release the Run lock before broker dispatch.
+        db.commit()
     finally:
         if owns_session:
             db.close()
@@ -607,22 +762,14 @@ def claim_observation(
     now = now_store()
     db = runtime.session_factory()
     try:
-        observation = db.execute(
-            select(Observation)
-            .where(Observation.id == observation_id)
-            .with_for_update()
-        ).scalar_one_or_none()
-        if observation is None:
+        context = _lock_observation_write_context(
+            db,
+            observation_id,
+            allow_cancelled_run=True,
+        )
+        if context is None:
             return None
-
-        run = db.execute(
-            select(MonitorRun).where(
-                MonitorRun.id == observation.run_id,
-                MonitorRun.is_deleted.is_(False),
-            )
-        ).scalar_one_or_none()
-        if run is None:
-            return None
+        run, observation = context
 
         expected_version = (
             fact_schema_version
@@ -729,12 +876,18 @@ def start_attempt(
     snapshot: ObservationSnapshot,
     *,
     attempt_id: int,
-) -> CollectionAttempt:
+) -> CollectionAttempt | None:
     """短事务写入新 CollectionAttempt（12 位号段 ID）。"""
     runtime = get_runtime()
     now = now_store()
     db = runtime.session_factory()
     try:
+        context = _lock_observation_write_context(db, snapshot.observation_id)
+        if context is None:
+            return None
+        run, observation = context
+        if run.id != snapshot.run_id or observation.status != "running":
+            return None
         attempt_no = observation_repo.next_attempt_no(db, snapshot.observation_id)
         attempt = CollectionAttempt(
             id=attempt_id,
@@ -801,28 +954,18 @@ async def collect_platform_answer_for_observation(
 def persist_observation_success(
     snapshot: ObservationSnapshot,
     answer: PlatformAnswer,
-) -> None:
+) -> bool:
     """短事务写回 Observation 成功结果与 Attempt 终态。"""
     runtime = get_runtime()
     now = now_store()
     db = runtime.session_factory()
     try:
-        observation = db.execute(
-            select(Observation)
-            .where(Observation.id == snapshot.observation_id)
-            .with_for_update()
-        ).scalar_one_or_none()
-        if observation is None or observation.status != "running":
-            return
-        run = db.execute(
-            select(MonitorRun).where(
-                MonitorRun.id == observation.run_id,
-                MonitorRun.is_deleted.is_(False),
-            )
-        ).scalar_one_or_none()
-        if run is None:
-            # run 已软删除（停止监测）：不再落盘任何新写入，结果静默丢弃
-            return
+        context = _lock_observation_write_context(db, snapshot.observation_id)
+        if context is None:
+            return False
+        run, observation = context
+        if run.id != snapshot.run_id or observation.status != "running":
+            return False
 
         answer_text = answer.text or ""
         normalized_text = normalize_answer_text(answer_text)
@@ -845,7 +988,15 @@ def persist_observation_success(
         observation.invalid_reason = EMPTY_ANSWER_INVALID_REASON if is_empty else None
 
         if snapshot.attempt_id is not None:
-            attempt = db.get(CollectionAttempt, snapshot.attempt_id)
+            attempt = db.execute(
+                select(CollectionAttempt)
+                .where(
+                    CollectionAttempt.id == snapshot.attempt_id,
+                    CollectionAttempt.observation_id == observation.id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
             if attempt is not None:
                 attempt.provider_status = "success"
                 attempt.provider_request_id = answer.provider_request_id
@@ -902,6 +1053,7 @@ def persist_observation_success(
         run_id = observation.run_id
         db.commit()
         _after_observation_terminal(db, run_id)
+        return True
     finally:
         db.close()
 
@@ -909,30 +1061,20 @@ def persist_observation_success(
 def persist_observation_failure(
     snapshot: ObservationSnapshot,
     error: CollectionError,
-) -> None:
+) -> bool:
     """短事务写回 Observation 失败与 Attempt 错误。"""
     runtime = get_runtime()
     now = now_store()
     db = runtime.session_factory()
     try:
-        observation = db.execute(
-            select(Observation)
-            .where(Observation.id == snapshot.observation_id)
-            .with_for_update()
-        ).scalar_one_or_none()
-        if observation is None:
-            return
+        context = _lock_observation_write_context(db, snapshot.observation_id)
+        if context is None:
+            return False
+        run, observation = context
+        if run.id != snapshot.run_id:
+            return False
         if observation.status not in {"running", "pending"}:
-            return
-        run = db.execute(
-            select(MonitorRun).where(
-                MonitorRun.id == observation.run_id,
-                MonitorRun.is_deleted.is_(False),
-            )
-        ).scalar_one_or_none()
-        if run is None:
-            # run 已软删除（停止监测）：不再落盘任何新写入，失败结果静默丢弃
-            return
+            return False
 
         observation.status = "failed"
         observation.is_valid = False
@@ -940,7 +1082,15 @@ def persist_observation_failure(
             observation.invalid_reason = error.error_code
 
         if snapshot.attempt_id is not None:
-            attempt = db.get(CollectionAttempt, snapshot.attempt_id)
+            attempt = db.execute(
+                select(CollectionAttempt)
+                .where(
+                    CollectionAttempt.id == snapshot.attempt_id,
+                    CollectionAttempt.observation_id == observation.id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
             if attempt is not None:
                 attempt.provider_status = "failed"
                 attempt.error_code = error.error_code
@@ -951,6 +1101,7 @@ def persist_observation_failure(
         run_id = observation.run_id
         db.commit()
         _after_observation_terminal(db, run_id)
+        return True
     finally:
         db.close()
 
@@ -974,16 +1125,20 @@ async def execute_observation(
     # 号段领取与认领事务、外部调用相互分离
     attempt_id = next_segment_id()
     attempt = start_attempt(snapshot, attempt_id=attempt_id)
+    if attempt is None:
+        return ObservationExecutionResult(outcome="ignored")
     snapshot = replace(snapshot, attempt_id=attempt.id, attempt_no=attempt.attempt_no)
 
     try:
         answer = await collect_platform_answer_for_observation(snapshot)
     except Exception as exc:
-        persist_observation_failure(snapshot, normalize_collection_error(exc))
-        return ObservationExecutionResult(outcome="failed")
+        persisted = persist_observation_failure(snapshot, normalize_collection_error(exc))
+        return ObservationExecutionResult(
+            outcome="failed" if persisted else "ignored"
+        )
 
-    persist_observation_success(snapshot, answer)
-    return ObservationExecutionResult(outcome="success")
+    persisted = persist_observation_success(snapshot, answer)
+    return ObservationExecutionResult(outcome="success" if persisted else "ignored")
 
 
 def _after_observation_terminal(db: Session, run_id: int) -> None:
@@ -992,47 +1147,26 @@ def _after_observation_terminal(db: Session, run_id: int) -> None:
     on_observation_terminal(db, run_id)
 
 
-def _mark_provider_batch_cancelled(db: Session, batch: ProviderBatch) -> None:
-    """Run 取消后清理 batch 与未终态 Attempt/Observation（与 stop 口径一致）。"""
-    from app.geo_monitoring.services.provider_batches import list_attempts_for_batch
-
-    now = now_store()
-    batch.status = "cancelled"
-    attempts = list_attempts_for_batch(db, batch.id)
-    for attempt in attempts:
-        observation = db.get(Observation, attempt.observation_id)
-        if observation is None or observation.status in TERMINAL_TASK_STATUSES:
-            continue
-        observation.status = "cancelled"
-        observation.is_valid = False
-        attempt.provider_status = "cancelled"
-        attempt.finished_at = now
-
-
 async def execute_provider_batch(batch_id: int) -> ProviderBatchExecutionResult:
     """执行 ProviderBatch：合并提交、轮询子任务并回写 Observation + Attempt。"""
     runtime = get_runtime()
     db = runtime.session_factory()
     try:
-        batch = batch_repo.get_by_id(db, batch_id)
-        if batch is None or batch.status in TERMINAL_BATCH_STATUSES:
+        graph = _lock_batch_collection_graph(db, batch_id)
+        if graph is None:
+            return ProviderBatchExecutionResult()
+        run, batch, attempts, observation_by_id = graph
+        if batch.status in TERMINAL_BATCH_STATUSES:
             return ProviderBatchExecutionResult()
 
-        run = db.execute(
-            select(MonitorRun).where(
-                MonitorRun.id == batch.run_id,
-                MonitorRun.is_deleted.is_(False),
-            )
-        ).scalar_one_or_none()
-        if run is None:
-            return ProviderBatchExecutionResult()
-        if run.status == "cancelled":
-            _mark_provider_batch_cancelled(db, batch)
-            db.commit()
-            _after_observation_terminal(db, run.id)
-            return ProviderBatchExecutionResult()
-
-        return await _execute_observation_provider_batch(db, runtime, batch, run)
+        return await _execute_observation_provider_batch(
+            db,
+            runtime,
+            batch,
+            run,
+            locked_attempts=attempts,
+            locked_observations=observation_by_id,
+        )
     finally:
         db.close()
 
@@ -1042,6 +1176,9 @@ async def _execute_observation_provider_batch(
     runtime: CollectionRuntime,
     batch: ProviderBatch,
     run: MonitorRun,
+    *,
+    locked_attempts: list[CollectionAttempt] | None = None,
+    locked_observations: dict[int, Observation] | None = None,
 ) -> ProviderBatchExecutionResult:
     """新 schema ProviderBatch：提交/轮询并回写 Observation + Attempt。"""
     from app.geo_monitoring.services.provider_batches import (
@@ -1053,7 +1190,11 @@ async def _execute_observation_provider_batch(
         build_batch_items_for_observations,
     )
 
-    attempts = list_attempts_for_batch(db, batch.id)
+    attempts = (
+        locked_attempts
+        if locked_attempts is not None
+        else list_attempts_for_batch(db, batch.id)
+    )
     if not attempts:
         batch.status = "completed"
         batch.completed_at = now_store()
@@ -1072,6 +1213,9 @@ async def _execute_observation_provider_batch(
         return ProviderBatchExecutionResult()
 
     credential_platform = items[0].platform_code
+    # Key-pool acquisition may touch Redis. Release all row locks first;
+    # every subsequent local write reacquires the same Run-first graph.
+    db.commit()
     credential = await runtime.key_pool.acquire(
         credential_platform,
         request_id=f"provider-batch-{batch.id}",
@@ -1134,15 +1278,29 @@ async def _execute_observation_provider_batch(
                 ) from exc
 
             # 短事务写回 provider IDs 并立即 commit，供 stop-monitoring 可见
-            batch = batch_repo.get_by_id(db, batch_id)
-            if batch is None:
+            graph = _lock_batch_collection_graph(db, batch_id)
+            if graph is None:
+                db.rollback()
+                run_state = db.execute(
+                    select(MonitorRun.is_deleted, MonitorRun.status).where(
+                        MonitorRun.id == run_id
+                    )
+                ).one_or_none()
+                db.rollback()
+                if run_state is not None and (
+                    bool(run_state.is_deleted) or run_state.status == "cancelled"
+                ):
+                    schedule_molizhishu_provider_stop(
+                        run_id,
+                        {provider_task_id.strip(): []},
+                    )
                 return ProviderBatchExecutionResult()
-            attempts = list_attempts_for_batch(db, batch_id)
+            run, batch, attempts, observation_by_id = graph
             attempt_by_obs = {attempt.observation_id: attempt for attempt in attempts}
             now = now_store()
             for item in items:
                 attempt = attempt_by_obs.get(item.observation_id)
-                observation = db.get(Observation, item.observation_id)
+                observation = observation_by_id.get(item.observation_id)
                 if attempt is None or observation is None:
                     continue
                 if observation.status == "success":
@@ -1172,8 +1330,11 @@ async def _execute_observation_provider_batch(
             batch.raw_submit_json = submit_data
             db.commit()
 
-        if _refresh_run_or_compensate_provider_stop(db, batch) is None:
+        batch_context = _lock_batch_write_context(db, batch_id)
+        if batch_context is None:
+            db.rollback()
             return ProviderBatchExecutionResult()
+        run, batch = batch_context
 
         from app.geo_monitoring.adapters.molizhishu import (
             extract_molizhishu_task_status_payload,
@@ -1190,25 +1351,19 @@ async def _execute_observation_provider_batch(
                 base_url=settings.MOLIZHISHU_BASE_URL,
                 timeout_seconds=settings.MOLIZHISHU_REQUEST_TIMEOUT_SECONDS,
             )
-            batch = batch_repo.get_by_id(db, batch_id)
-            if batch is None:
+            graph = _lock_batch_collection_graph(db, batch_id)
+            if graph is None:
+                db.rollback()
                 return ProviderBatchExecutionResult()
-            attempts = list_attempts_for_batch(db, batch_id)
+            run, batch, attempts, observation_by_id = graph
             attempt_by_obs = {attempt.observation_id: attempt for attempt in attempts}
-            run = db.get(MonitorRun, run_id)
-            if run is None or run.is_deleted:
-                if batch.provider_task_id:
-                    schedule_molizhishu_provider_stop(
-                        run_id, {batch.provider_task_id: []}
-                    )
-                return ProviderBatchExecutionResult()
             provider_main_status = extract_molizhishu_task_status_payload(
                 status_response
             )
             if provider_main_status == "failed":
                 now = now_store()
                 for attempt in attempts:
-                    observation = db.get(Observation, attempt.observation_id)
+                    observation = observation_by_id.get(attempt.observation_id)
                     if observation is None or observation.status == "success":
                         continue
                     observation.status = "failed"
@@ -1228,7 +1383,7 @@ async def _execute_observation_provider_batch(
             if provider_main_status == "stopped":
                 now = now_store()
                 for attempt in attempts:
-                    observation = db.get(Observation, attempt.observation_id)
+                    observation = observation_by_id.get(attempt.observation_id)
                     if observation is None or observation.status in TERMINAL_TASK_STATUSES:
                         continue
                     observation.status = "cancelled"
@@ -1242,14 +1397,11 @@ async def _execute_observation_provider_batch(
                 _after_observation_terminal(db, run.id)
                 return ProviderBatchExecutionResult()
 
-        if _refresh_run_or_compensate_provider_stop(db, batch) is None:
-            return ProviderBatchExecutionResult()
-
         pending_any = False
         subtask_snapshots: list[dict[str, Any]] = []
         for item in items:
             attempt = attempt_by_obs.get(item.observation_id)
-            observation = db.get(Observation, item.observation_id)
+            observation = observation_by_id.get(item.observation_id)
             if attempt is None or observation is None:
                 continue
             if observation.status in TERMINAL_TASK_STATUSES:
@@ -1275,33 +1427,42 @@ async def _execute_observation_provider_batch(
             provider_task_id_for_result = batch.provider_task_id or ""
             attempt_id = attempt.id
             observation_id = observation.id
+            detached_attempt = db.get(CollectionAttempt, attempt_id)
+            if detached_attempt is None:
+                continue
+            db.expunge(detached_attempt)
             # result HTTP 前 commit，避免未提交事务跨外部调用
             db.commit()
             try:
-                # 重新附着 Attempt，供 result 查询读取 request_json / subtask id
-                attempt = db.get(CollectionAttempt, attempt_id)
-                if attempt is None:
-                    continue
                 platform_answer = await _fetch_molizhishu_subtask_answer_for_observation(
                     runtime,
                     snapshot=snapshot,
                     item=item,
-                    attempt=attempt,
+                    attempt=detached_attempt,
                     provider_task_id=provider_task_id_for_result,
                     api_key=api_key,
                 )
-                persist_observation_success(snapshot, platform_answer)
+                if not persist_observation_success(snapshot, platform_answer):
+                    return ProviderBatchExecutionResult()
                 subtask_snapshots.append(
                     {
                         "observation_id": observation_id,
-                        "subtask_id": attempt.provider_subtask_id,
+                        "subtask_id": detached_attempt.provider_subtask_id,
                         "status": "success",
                     }
                 )
             except MolizhishuPendingError as exc:
                 pending_any = True
-                attempt = db.get(CollectionAttempt, attempt_id)
-                observation = db.get(Observation, observation_id)
+                graph = _lock_batch_collection_graph(db, batch_id)
+                if graph is None:
+                    db.rollback()
+                    return ProviderBatchExecutionResult()
+                run, batch, attempts, observation_by_id = graph
+                attempt_by_obs = {
+                    item.observation_id: item for item in attempts
+                }
+                attempt = next((item for item in attempts if item.id == attempt_id), None)
+                observation = observation_by_id.get(observation_id)
                 if attempt is None or observation is None:
                     continue
                 request_json = dict(attempt.request_json or {})
@@ -1319,10 +1480,19 @@ async def _execute_observation_provider_batch(
                         "status": attempt.provider_status,
                     }
                 )
+                db.commit()
             except AdapterError as exc:
                 now = now_store()
-                attempt = db.get(CollectionAttempt, attempt_id)
-                observation = db.get(Observation, observation_id)
+                graph = _lock_batch_collection_graph(db, batch_id)
+                if graph is None:
+                    db.rollback()
+                    return ProviderBatchExecutionResult()
+                run, batch, attempts, observation_by_id = graph
+                attempt_by_obs = {
+                    item.observation_id: item for item in attempts
+                }
+                attempt = next((item for item in attempts if item.id == attempt_id), None)
+                observation = observation_by_id.get(observation_id)
                 if attempt is None or observation is None:
                     continue
                 pending_metadata = getattr(exc, "pending_metadata", None)
@@ -1345,7 +1515,14 @@ async def _execute_observation_provider_batch(
                         "error": exc.sanitized_message(),
                     }
                 )
+                db.commit()
 
+        graph = _lock_batch_collection_graph(db, batch_id)
+        if graph is None:
+            db.rollback()
+            return ProviderBatchExecutionResult()
+        run, batch, attempts, observation_by_id = graph
+        attempt_by_obs = {attempt.observation_id: attempt for attempt in attempts}
         poll_count = 0
         if batch.provider_task_id and (
             status_response is not None or subtask_snapshots
@@ -1364,9 +1541,15 @@ async def _execute_observation_provider_batch(
 
         if pending_any:
             if poll_count >= settings.COLLECTION_MOLIZHISHU_MAX_POLLS:
-                await _final_sweep_pending_observation_subtasks(
+                if not await _final_sweep_pending_observation_subtasks(
                     db, runtime, batch, items, attempt_by_obs, api_key=api_key
-                )
+                ):
+                    return ProviderBatchExecutionResult()
+                graph = _lock_batch_collection_graph(db, batch_id)
+                if graph is None:
+                    db.rollback()
+                    return ProviderBatchExecutionResult()
+                run, batch, attempts, observation_by_id = graph
                 refresh_batch_counters(db, batch)
                 batch.completed_at = now_store()
                 db.commit()
@@ -1401,9 +1584,14 @@ async def _execute_observation_provider_batch(
             platform_code=credential_platform,
             request_id=f"provider-batch-{batch.id}",
         )
+        graph = _lock_batch_collection_graph(db, batch_id)
+        if graph is None:
+            db.rollback()
+            return ProviderBatchExecutionResult()
+        run, batch, attempts, observation_by_id = graph
         now = now_store()
         for attempt in attempts:
-            observation = db.get(Observation, attempt.observation_id)
+            observation = observation_by_id.get(attempt.observation_id)
             if observation is None or observation.status == "success":
                 continue
             observation.status = "failed"
@@ -1508,7 +1696,9 @@ async def _final_sweep_pending_observation_subtasks(
     attempt_by_obs: dict[int, CollectionAttempt],
     *,
     api_key: str,
-) -> None:
+) -> bool:
+    batch_id = batch.id
+    provider_task_id = batch.provider_task_id or ""
     now = now_store()
     for item in items:
         attempt = attempt_by_obs.get(item.observation_id)
@@ -1535,18 +1725,37 @@ async def _final_sweep_pending_observation_subtasks(
             attempt_id=attempt.id,
             attempt_no=attempt.attempt_no,
         )
+        detached_attempt = db.get(CollectionAttempt, attempt.id)
+        if detached_attempt is None:
+            continue
+        db.expunge(detached_attempt)
+        db.commit()
         try:
             platform_answer = await _fetch_molizhishu_subtask_answer_for_observation(
                 runtime,
                 snapshot=snapshot,
                 item=item,
-                attempt=attempt,
-                provider_task_id=batch.provider_task_id or "",
+                attempt=detached_attempt,
+                provider_task_id=provider_task_id,
                 api_key=api_key,
             )
-            db.commit()
-            persist_observation_success(snapshot, platform_answer)
+            if not persist_observation_success(snapshot, platform_answer):
+                return False
         except MolizhishuPendingError as exc:
+            graph = _lock_batch_collection_graph(db, batch_id)
+            if graph is None:
+                db.rollback()
+                return False
+            _, batch, attempts, observation_by_id = graph
+            attempt_by_obs = {
+                graph_attempt.observation_id: graph_attempt
+                for graph_attempt in attempts
+            }
+            attempt = attempt_by_obs.get(item.observation_id)
+            observation = observation_by_id.get(item.observation_id)
+            if attempt is None or observation is None:
+                db.commit()
+                continue
             request_json = dict(attempt.request_json or {})
             request_json.update(exc.pending_metadata)
             attempt.request_json = request_json
@@ -1557,7 +1766,22 @@ async def _final_sweep_pending_observation_subtasks(
             observation.status = "failed"
             observation.is_valid = False
             observation.invalid_reason = "molizhishu batch poll limit exceeded"
+            db.commit()
         except AdapterError as exc:
+            graph = _lock_batch_collection_graph(db, batch_id)
+            if graph is None:
+                db.rollback()
+                return False
+            _, batch, attempts, observation_by_id = graph
+            attempt_by_obs = {
+                graph_attempt.observation_id: graph_attempt
+                for graph_attempt in attempts
+            }
+            attempt = attempt_by_obs.get(item.observation_id)
+            observation = observation_by_id.get(item.observation_id)
+            if attempt is None or observation is None:
+                db.commit()
+                continue
             attempt.provider_status = "failed"
             attempt.error_code = exc.category.value
             attempt.error_message = exc.sanitized_message()
@@ -1565,6 +1789,8 @@ async def _final_sweep_pending_observation_subtasks(
             observation.status = "failed"
             observation.is_valid = False
             observation.invalid_reason = exc.sanitized_message()
+            db.commit()
+    return True
 
 
 
@@ -1674,34 +1900,62 @@ def apply_observation_provider_result(
     except ValueError as exc:
         return MolizhishuCallbackResult(outcome="invalid_payload", message=str(exc))
 
-    observation = db.execute(
-        select(Observation)
-        .where(Observation.id == resolved.observation_id)
-        .with_for_update()
-    ).scalar_one_or_none()
+    context = _lock_observation_write_context(db, resolved.observation_id)
+    if context is None:
+        db.rollback()
+        return MolizhishuCallbackResult(
+            outcome="ignored",
+            task_id=resolved.observation_id,
+            message="run workflow finalized",
+        )
+    callback_run, observation = context
+
     if observation is None:
         return MolizhishuCallbackResult(outcome="task_not_found")
 
     attempt = None
     if resolved.attempt_id is not None:
-        attempt = db.get(CollectionAttempt, resolved.attempt_id)
+        attempt = db.execute(
+            select(CollectionAttempt)
+            .where(
+                CollectionAttempt.id == resolved.attempt_id,
+                CollectionAttempt.observation_id == observation.id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
     if attempt is None:
-        attempt = find_attempt_by_provider_ids(
-            db,
-            provider_task_id=provider_task_id,
-            provider_subtask_id=provider_subtask_id,
-            provider_mode=resolved.provider_mode,
+        filters = []
+        from app.geo_monitoring.adapters.molizhishu import (
+            molizhishu_provider_lookup_filters,
         )
+
+        filters.extend(
+            molizhishu_provider_lookup_filters(
+                provider_task_id=provider_task_id,
+                provider_subtask_id=provider_subtask_id,
+                provider_mode=resolved.provider_mode,
+            )
+        )
+        attempts = list(
+            db.execute(
+                select(CollectionAttempt)
+                .where(
+                    *filters,
+                    CollectionAttempt.observation_id == observation.id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalars()
+        )
+        if len(attempts) > 1:
+            return MolizhishuCallbackResult(
+                outcome="invalid_payload",
+                message="ambiguous collection attempt match",
+            )
+        attempt = attempts[0] if attempts else None
     if attempt is None:
         return MolizhishuCallbackResult(outcome="task_not_found")
-
-    callback_run = db.get(MonitorRun, observation.run_id)
-    if callback_run is None or callback_run.is_deleted:
-        return MolizhishuCallbackResult(
-            outcome="ignored",
-            task_id=observation.id,
-            message="run soft deleted",
-        )
 
     if observation.status == "success" and observation.raw_text is not None:
         return MolizhishuCallbackResult(outcome="duplicate", task_id=observation.id)
@@ -1818,10 +2072,17 @@ def apply_observation_provider_result(
 
     # 复用短事务写回（独立会话），先提交锁定状态
     db.commit()
-    persist_observation_success(snapshot, platform_answer)
+    persisted = persist_observation_success(snapshot, platform_answer)
+    if not persisted:
+        return MolizhishuCallbackResult(
+            outcome="ignored",
+            task_id=observation.id,
+            message="run workflow finalized",
+        )
     if attempt.provider_batch_id is not None:
-        batch = db.get(ProviderBatch, attempt.provider_batch_id)
-        if batch is not None:
+        batch_context = _lock_batch_write_context(db, attempt.provider_batch_id)
+        if batch_context is not None:
+            _, batch = batch_context
             from app.geo_monitoring.services.provider_batches import refresh_batch_counters
 
             refresh_batch_counters(db, batch)
@@ -1874,9 +2135,16 @@ def _dispatch_molizhishu_batch_callback(
     from app.geo_monitoring.services.provider_batches import refresh_batch_counters
 
     batch = batch_repo.get_by_provider_task_id(db, provider_task_id)
-    if batch is not None:
-        batch.raw_result_json = {"callback": payload}
-        db.flush()
+    batch_id = batch.id if batch is not None else None
+    if batch_id is not None:
+        batch_context = _lock_batch_write_context(db, batch_id)
+        if batch_context is None:
+            db.rollback()
+            return MolizhishuCallbackResult(
+                outcome="ignored",
+                message="run workflow finalized",
+            )
+        _, batch = batch_context
 
     outcomes: list[MolizhishuCallbackResult] = []
     for subtask_data in subtask_list:
@@ -1892,7 +2160,16 @@ def _dispatch_molizhishu_batch_callback(
             _handle_molizhishu_single_subtask_callback(db, synthetic_payload)
         )
 
-    if batch is not None:
+    if batch_id is not None:
+        batch_context = _lock_batch_write_context(db, batch_id)
+        if batch_context is None:
+            db.rollback()
+            return MolizhishuCallbackResult(
+                outcome="ignored",
+                message="run workflow finalized",
+            )
+        _, batch = batch_context
+        batch.raw_result_json = {"callback": payload}
         refresh_batch_counters(db, batch)
         if batch.status in TERMINAL_BATCH_STATUSES and batch.completed_at is None:
             batch.completed_at = now_store()
@@ -2137,28 +2414,6 @@ def collect_molizhishu_run_stop_targets(
             task_subtasks.setdefault(task_id.strip(), []).append(subtask_id)
 
     return task_subtasks
-
-
-def _refresh_run_or_compensate_provider_stop(
-    db: Session, batch: ProviderBatch
-) -> MonitorRun | None:
-    """重新查询 run 是否仍未软删除；若已被停止监测软删除，用 ``batch.provider_task_id``
-    补偿调度一次 provider stop，避免第三方任务无人停止 / 继续计费。
-
-    覆盖 ``execute_provider_batch`` 的窄窗口：submit 已在第三方创建任务、但
-    ``provider_task_id`` 尚未提交，``stop_monitoring`` 收集不到该 taskId（READ COMMITTED
-    下看不到未提交数据）。此处用内存中的 taskId 直接调度 stop 兜底。返回活跃 run；
-    返回 None 表示 run 已软删除（调用方应立即退出，不再回写本地数据）。
-    """
-    run = db.execute(
-        select(MonitorRun).where(
-            MonitorRun.id == batch.run_id,
-            MonitorRun.is_deleted.is_(False),
-        )
-    ).scalar_one_or_none()
-    if run is None and batch.provider_task_id:
-        schedule_molizhishu_provider_stop(batch.run_id, {batch.provider_task_id: []})
-    return run
 
 
 def stop_molizhishu_provider_tasks(

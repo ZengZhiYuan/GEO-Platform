@@ -8,6 +8,7 @@ import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import IntegrityError
 
 
 BACKEND_DIR = Path(__file__).parents[1]
@@ -819,3 +820,210 @@ def test_work_citation_concurrent_indexes_are_retry_safe() -> None:
         assert drop_statement in sql
         assert create_statement in sql
         assert sql.index(drop_statement) < sql.index(create_statement)
+
+
+def test_run_workflow_finalization_upgrade_sql_backfills_then_sets_pending_default() -> None:
+    """历史 Run 先安全标为 skipped，随后新 Run 默认进入 pending。"""
+    sql = _run_alembic_sql(
+        "upgrade", "geo_monitoring_0042:geo_monitoring_0043"
+    )
+
+    for column in (
+        "workflow_finalized_at",
+        "citation_tracking_status",
+        "citation_tracking_started_at",
+        "citation_tracking_finished_at",
+    ):
+        assert column in sql
+    assert "DEFAULT 'skipped' NOT NULL" in sql
+    assert "ck_geo_monitor_run_citation_tracking_status" in sql
+    assert "SET DEFAULT 'pending'" in sql
+    assert sql.index("DEFAULT 'skipped' NOT NULL") < sql.index(
+        "SET DEFAULT 'pending'"
+    )
+
+
+def _run_workflow_finalization_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0043_run_workflow_finalization",
+        VERSIONS_DIR
+        / "20260811_0044-geo_monitoring_0043_run_workflow_finalization.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_run_workflow_finalization_upgrade_on_sqlite_preserves_legacy_and_defaults_new_runs():
+    """0042 既有 Run 升级后保留 skipped，新 Run 默认 pending，并执行状态约束。"""
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE geo_monitor_run (
+                    id INTEGER PRIMARY KEY,
+                    run_no VARCHAR(64) NOT NULL
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO geo_monitor_run (id, run_no) VALUES (1, 'legacy-run')"
+            )
+        )
+
+    with engine.begin() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            _run_workflow_finalization_module().upgrade()
+
+    with engine.begin() as conn:
+        legacy_status = conn.execute(
+            text(
+                "SELECT citation_tracking_status FROM geo_monitor_run WHERE id = 1"
+            )
+        ).scalar_one()
+        conn.execute(
+            text("INSERT INTO geo_monitor_run (id, run_no) VALUES (2, 'new-run')")
+        )
+        new_status = conn.execute(
+            text(
+                "SELECT citation_tracking_status FROM geo_monitor_run WHERE id = 2"
+            )
+        ).scalar_one()
+
+        assert legacy_status == "skipped"
+        assert new_status == "pending"
+        with pytest.raises(IntegrityError):
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO geo_monitor_run (id, run_no, citation_tracking_status)
+                    VALUES (3, 'invalid-status', 'invalid')
+                    """
+                )
+            )
+
+
+WORK_CITATION_DEFAULT_NORMAL_NAME = (
+    "20260811_0045-geo_monitoring_0044_work_citation_default_normal.py"
+)
+RUN_WORKFLOW_MODE_NAME = (
+    "20260812_0046-geo_monitoring_0045_run_workflow_mode.py"
+)
+
+
+def _work_citation_default_normal_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0044_work_citation_default_normal",
+        VERSIONS_DIR / WORK_CITATION_DEFAULT_NORMAL_NAME,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_work_citation_default_normal_migration_has_no_history_update() -> None:
+    migration = (VERSIONS_DIR / WORK_CITATION_DEFAULT_NORMAL_NAME).read_text(
+        encoding="utf-8"
+    )
+    assert 'server_default="normal"' in migration
+    assert 'server_default="checking"' in migration
+    assert "op.execute" not in migration
+    assert "sa.update" not in migration
+    assert ".update(" not in migration
+
+
+def test_work_citation_default_normal_migration_preserves_existing_rows_on_sqlite():
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE geo_tracked_work (
+                    id INTEGER PRIMARY KEY,
+                    link_status VARCHAR(20) NOT NULL DEFAULT 'checking'
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO geo_tracked_work (id, link_status) "
+                "VALUES (1, 'checking')"
+            )
+        )
+
+    with engine.begin() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            _work_citation_default_normal_module().upgrade()
+        conn.execute(text("INSERT INTO geo_tracked_work (id) VALUES (2)"))
+        rows = conn.execute(
+            text("SELECT id, link_status FROM geo_tracked_work ORDER BY id")
+        ).all()
+        assert rows == [(1, "checking"), (2, "normal")]
+
+    with engine.begin() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            _work_citation_default_normal_module().downgrade()
+        conn.execute(text("INSERT INTO geo_tracked_work (id) VALUES (3)"))
+        rows = conn.execute(
+            text("SELECT id, link_status FROM geo_tracked_work ORDER BY id")
+        ).all()
+        assert rows == [(1, "checking"), (2, "normal"), (3, "checking")]
+
+
+def _run_workflow_mode_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0045_run_workflow_mode",
+        VERSIONS_DIR / RUN_WORKFLOW_MODE_NAME,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_run_workflow_mode_upgrade_backfills_full_and_enforces_mode_constraint():
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE geo_monitor_run (
+                    id INTEGER PRIMARY KEY,
+                    run_no VARCHAR(64) NOT NULL
+                )
+                """
+            )
+        )
+        conn.execute(
+            text("INSERT INTO geo_monitor_run (id, run_no) VALUES (1, 'legacy')")
+        )
+
+    with engine.begin() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            _run_workflow_mode_module().upgrade()
+        legacy_mode = conn.execute(
+            text("SELECT workflow_mode FROM geo_monitor_run WHERE id = 1")
+        ).scalar_one()
+        conn.execute(text("INSERT INTO geo_monitor_run (id, run_no) VALUES (2, 'new')"))
+        new_mode = conn.execute(
+            text("SELECT workflow_mode FROM geo_monitor_run WHERE id = 2")
+        ).scalar_one()
+
+        assert legacy_mode == "full"
+        assert new_mode == "full"
+        with pytest.raises(IntegrityError):
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO geo_monitor_run (id, run_no, workflow_mode)
+                    VALUES (3, 'invalid', 'unknown')
+                    """
+                )
+            )

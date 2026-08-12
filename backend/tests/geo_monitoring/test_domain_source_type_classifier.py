@@ -42,7 +42,10 @@ from app.geo_monitoring.observation_models import (
     Observation,
     ObservationCitation,
 )
-from app.geo_monitoring.services.analysis import AgentExecution, run_analysis
+from app.geo_monitoring.services.analysis import AgentExecution
+from tests.geo_monitoring.analysis_lifecycle_support import (
+    run_claimed_analysis as run_analysis,
+)
 from app.geo_monitoring.agents.schemas import (
     DomainSourceTypeLLMItem,
     DomainSourceTypeLLMOutput,

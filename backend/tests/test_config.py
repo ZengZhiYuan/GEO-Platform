@@ -57,12 +57,12 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "WORK_TRACKING_EXPORT_MAX_WORKS",
         "WORK_TRACKING_EXPORT_MAX_EVENTS",
         "WORK_TRACKING_LINK_CHECK_ENABLED",
+        "WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED",
         "WORK_TRACKING_LINK_CHECK_PROXY_URL",
         "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF",
         "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT",
         "WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS",
         "WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS",
-        "WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES",
         "WORK_TRACKING_LINK_CHECK_MAX_CONCURRENCY",
         "WORK_TRACKING_LINK_CHECK_BATCH_SIZE",
         "WORK_TRACKING_LINK_CHECK_RECHECK_HOURS",
@@ -431,15 +431,28 @@ def test_prod_accepts_valid_minimal_configuration(tmp_path, monkeypatch):
     assert settings.API_AUTH_ENABLED is True
 
 
-def test_prod_link_checker_requires_controlled_proxy(tmp_path, monkeypatch):
+def test_prod_link_checker_rejects_missing_transport(tmp_path, monkeypatch):
     _apply_prod_baseline_env(monkeypatch)
-    with pytest.raises(ValidationError, match="WORK_TRACKING_LINK_CHECK_PROXY_URL"):
+    with pytest.raises(ValidationError, match="proxy or explicit direct mode"):
         make_settings(
             REPORT_STORAGE_DIR=str(tmp_path),
             **_prod_required_overrides(),
             WORK_CITATION_TRACKING_ENABLED=True,
             WORK_TRACKING_LINK_CHECK_ENABLED=True,
         )
+
+
+def test_prod_link_checker_accepts_explicit_direct_mode(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        **_prod_required_overrides(),
+        WORK_CITATION_TRACKING_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED=True,
+    )
+    assert settings.WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED is True
+    assert settings.WORK_TRACKING_LINK_CHECK_PROXY_URL is None
 
 
 def test_prod_link_checker_accepts_controlled_proxy(tmp_path, monkeypatch):
@@ -454,6 +467,7 @@ def test_prod_link_checker_accepts_controlled_proxy(tmp_path, monkeypatch):
         WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=True,
     )
     assert settings.WORK_TRACKING_LINK_CHECK_ENABLED is True
+    assert settings.WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED is False
 
 
 def test_prod_link_checker_rejects_proxy_without_ssrf_guarantee(

@@ -5,6 +5,7 @@ import inspect
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import openpyxl
@@ -15,6 +16,7 @@ from sqlalchemy import select
 
 from app.core.id_generator_runtime import next_segment_id
 from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
 from app.geo_monitoring.api.work_citation_tracking import import_tracked_works
 from app.geo_monitoring.models import TrackedWork, TrackedWorkUrlAlias
 from app.geo_monitoring.services import work_citation_files
@@ -38,6 +40,17 @@ from app.geo_monitoring.observation_models import (
 )
 from app.geo_monitoring.repositories.brand_facts import freeze_run_brand_scope
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
+from app.geo_monitoring.work_citation_schemas import TrackedWorkCreateInput
+
+
+class _FixedWorkTrackingDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 8, 12, 12, 0, 0, tzinfo=tz)
+
+
+def _freeze_work_tracking_now(monkeypatch) -> None:
+    monkeypatch.setattr(work_citation_tracking, "datetime", _FixedWorkTrackingDatetime)
 
 
 def test_citation_tracking_openapi_exposes_typed_json_and_file_responses(
@@ -54,6 +67,8 @@ def test_citation_tracking_openapi_exposes_typed_json_and_file_responses(
         ("get", f"{base}/works/{{work_id}}"),
         ("get", f"{base}/works/{{work_id}}/citations"),
         ("delete", f"{base}/works/{{work_id}}"),
+        ("get", f"{base}/runs/{{run_id}}"),
+        ("post", f"{base}/runs/{{run_id}}/trigger"),
     )
     for method, path in json_operations:
         schema = paths[path][method]["responses"]["200"]["content"]["application/json"][
@@ -91,6 +106,564 @@ def test_mentioned_brand_identity_is_required_in_openapi(client) -> None:
     }
 
 
+def _create_tracking_run(
+    session_factory,
+    *,
+    project_id: int,
+    **overrides,
+) -> int:
+    """Create a Run with explicit stage state for run-level API contracts."""
+    with session_factory() as db:
+        prompt_set = db.execute(
+            select(PromptSet).where(PromptSet.project_id == project_id)
+        ).scalar_one_or_none()
+        if prompt_set is None:
+            prompt_set = PromptSet(
+                project_id=project_id,
+                set_name="引用追踪状态测试问题集",
+                version_no=f"v-{uuid4().hex}",
+                status="active",
+                prompt_count=0,
+            )
+            db.add(prompt_set)
+            db.flush()
+
+        values = {
+            "run_no": f"WORK-CITATION-STATUS-{uuid4().hex}",
+            "project_id": project_id,
+            "prompt_set_id": prompt_set.id,
+            "prompt_set_version": prompt_set.version_no,
+            "trigger_type": "manual",
+            "status": "completed",
+            "collection_status": "completed",
+            "analysis_status": "completed",
+            "report_status": "skipped",
+            "workflow_finalized_at": now_store(),
+            "citation_tracking_status": "pending",
+            "fact_integrity_status": "passed",
+            "valid_answer_count": 1,
+            "result_json": {},
+        }
+        values.update(overrides)
+        run = MonitorRun(**values)
+        db.add(run)
+        db.commit()
+        return run.id
+
+
+_TRACKING_RESPONSE_FIELDS = {
+    "run_id",
+    "project_id",
+    "status",
+    "workflow_mode",
+    "workflow_finalized_at",
+    "analysis_status",
+    "fact_integrity_status",
+    "started_at",
+    "finished_at",
+    "attempt_count",
+    "result",
+    "last_error",
+    "skip_reason",
+    "invalidated_at",
+    "queued",
+}
+
+
+@pytest.mark.parametrize("prefix", ["/api/geo-monitoring", "/api/v1/geo-monitoring"])
+def test_tracking_run_status_contract_is_available_on_both_monitoring_prefixes(
+    client, session_factory, project_id, prefix
+) -> None:
+    """Break caught: the run status route is absent or diverges by API prefix."""
+    run_id = _create_tracking_run(
+        session_factory,
+        project_id=project_id,
+        citation_tracking_status="completed",
+        citation_tracking_started_at=datetime(2026, 8, 11, 10, 0, 0),
+        citation_tracking_finished_at=datetime(2026, 8, 11, 10, 1, 0),
+        result_json={
+            "citation_tracking": {
+                "algorithm_version": 1,
+                "attempt_count": 2,
+                "tracked_work_count": 4,
+                "cited_work_count": 2,
+                "citation_count": 3,
+                "citing_prompt_count": 2,
+                "last_error": None,
+                "skip_reason": None,
+            }
+        },
+    )
+
+    response = client.get(
+        f"{prefix}/projects/{project_id}/citation-tracking/runs/{run_id}"
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert set(data) == _TRACKING_RESPONSE_FIELDS
+    assert data["run_id"] == run_id
+    assert data["project_id"] == project_id
+    assert data["status"] == "completed"
+    assert data["attempt_count"] == 2
+    assert data["result"] == {
+        "algorithm_version": 1,
+        "tracked_work_count": 4,
+        "cited_work_count": 2,
+        "citation_count": 3,
+        "citing_prompt_count": 2,
+    }
+    assert data["queued"] is False
+
+
+def test_tracking_run_routes_are_not_exposed_under_geo_generate(
+    client, session_factory, project_id
+) -> None:
+    """Break caught: monitoring workflow control leaks into geo-generate."""
+    run_id = _create_tracking_run(session_factory, project_id=project_id)
+
+    status = client.get(
+        f"/api/geo-generate/projects/{project_id}/citation-tracking/runs/{run_id}"
+    )
+    trigger = client.post(
+        f"/api/geo-generate/projects/{project_id}/citation-tracking/runs/{run_id}/trigger"
+    )
+
+    assert status.status_code == 404
+    assert trigger.status_code == 404
+
+
+def test_tracking_trigger_dispatches_ready_pending_run_and_reports_real_queue(
+    client, session_factory, project_id, monkeypatch
+) -> None:
+    """Break caught: POST claims success without publishing the pending Run."""
+    run_id = _create_tracking_run(session_factory, project_id=project_id)
+    dispatched: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.track_run_citations.send",
+        lambda run_id, _token: dispatched.append(run_id),
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}/trigger"
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["code"] == 0
+    assert set(body["data"]) == _TRACKING_RESPONSE_FIELDS
+    assert body["data"]["status"] == "pending"
+    assert body["data"]["queued"] is True
+    assert dispatched == [run_id]
+
+
+def test_tracking_trigger_finalizes_collection_only_run_and_dispatches(
+    client, session_factory, project_id, monkeypatch
+) -> None:
+    """Break caught: the public integration API still requires a separate finalize call."""
+    run_id = _create_tracking_run(
+        session_factory,
+        project_id=project_id,
+        workflow_mode="collection_only",
+        workflow_finalized_at=None,
+        analysis_status="skipped",
+        fact_integrity_status=None,
+    )
+    with session_factory() as db:
+        run = db.get(MonitorRun, run_id)
+        prompt = Prompt(
+            prompt_set_id=run.prompt_set_id,
+            prompt_code=f"collection-only-{uuid4().hex}",
+            prompt_text="手动采集引用追踪问题",
+        )
+        db.add(prompt)
+        db.flush()
+        db.add(
+            Observation(
+                id=next_segment_id(),
+                project_id=project_id,
+                run_id=run_id,
+                prompt_id=prompt.id,
+                platform_code="qwen",
+                status="success",
+                is_valid=True,
+                contains_brand=False,
+                raw_text="手动采集回答",
+                normalized_text="手动采集回答",
+                collected_at=now_store(),
+            )
+        )
+        db.commit()
+    dispatched: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.track_run_citations.send",
+        lambda current_run_id, _token: dispatched.append(current_run_id),
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}/trigger"
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["workflow_mode"] == "collection_only"
+    assert data["workflow_finalized_at"] is not None
+    assert data["analysis_status"] == "skipped"
+    assert data["fact_integrity_status"] is None
+    assert data["queued"] is True
+    assert dispatched == [run_id]
+
+
+def test_tracking_trigger_returns_controlled_retryable_dispatch_failure(
+    client, session_factory, project_id, monkeypatch
+) -> None:
+    """Break caught: Broker failures escape the public trigger as an opaque 500."""
+    run_id = _create_tracking_run(session_factory, project_id=project_id)
+
+    def fail_dispatch(_run_id: int, _token: str) -> None:
+        raise RuntimeError("Authorization: Bearer dispatch-secret")
+
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.track_run_citations.send",
+        fail_dispatch,
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}/trigger"
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "code": 50303,
+        "message": "作品引用追踪任务投递失败",
+        "data": None,
+    }
+    with session_factory() as db:
+        run = db.get(MonitorRun, run_id)
+        assert run.citation_tracking_status == "failed"
+        tracking = run.result_json["citation_tracking"]
+        assert tracking["dispatch_token"] is None
+        assert "dispatch-secret" not in tracking["last_error"]
+        assert "[REDACTED]" in tracking["last_error"]
+
+
+@pytest.mark.parametrize("tracking_status", ["running", "completed"])
+def test_tracking_trigger_is_idempotent_for_in_progress_or_completed_run(
+    client, session_factory, project_id, monkeypatch, tracking_status
+) -> None:
+    """Break caught: duplicate POST publishes another message for a terminal/claimed Run."""
+    run_id = _create_tracking_run(
+        session_factory,
+        project_id=project_id,
+        citation_tracking_status=tracking_status,
+    )
+    dispatched: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.track_run_citations.send",
+        lambda run_id, _token: dispatched.append(run_id),
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}/trigger"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["status"] == tracking_status
+    assert response.json()["data"]["queued"] is False
+    assert dispatched == []
+
+
+def test_tracking_trigger_does_not_recover_skipped_terminal_state(
+    client, session_factory, project_id, monkeypatch
+) -> None:
+    """Break caught: public trigger reopens a deliberately skipped Run."""
+    run_id = _create_tracking_run(
+        session_factory,
+        project_id=project_id,
+        citation_tracking_status="skipped",
+        result_json={
+            "citation_tracking": {
+                "attempt_count": 1,
+                "skip_reason": "feature_disabled",
+            }
+        },
+    )
+    dispatched: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.track_run_citations.send",
+        lambda run_id, _token: dispatched.append(run_id),
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}/trigger"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["status"] == "skipped"
+    assert response.json()["data"]["skip_reason"] == "feature_disabled"
+    assert response.json()["data"]["queued"] is False
+    assert dispatched == []
+
+
+def test_tracking_status_exposes_revoked_integrity_snapshot_as_invalidated(
+    client, session_factory, project_id
+) -> None:
+    """Break caught: GET hides a persisted revoked terminal state behind readiness."""
+    invalidated_at = "2026-08-11T10:02:00"
+    run_id = _create_tracking_run(
+        session_factory,
+        project_id=project_id,
+        fact_integrity_status="failed",
+        citation_tracking_status="skipped",
+        citation_tracking_started_at=datetime(2026, 8, 11, 10, 0, 0),
+        citation_tracking_finished_at=datetime(2026, 8, 11, 10, 1, 0),
+        result_json={
+            "citation_tracking": {
+                "algorithm_version": 1,
+                "attempt_count": 1,
+                "citation_count": 3,
+                "skip_reason": "fact_integrity_revoked",
+                "invalidated_at": invalidated_at,
+            }
+        },
+    )
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}"
+    )
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["status"] == "skipped"
+    assert data["fact_integrity_status"] == "failed"
+    assert data["result"] is None
+    assert data["skip_reason"] == "fact_integrity_revoked"
+    assert data["invalidated_at"] == invalidated_at
+
+
+def test_tracking_status_rejects_unfinalized_non_revoked_skipped_run(
+    client, session_factory, project_id
+) -> None:
+    """Break caught: every skipped state bypasses the normal GET readiness gate."""
+    run_id = _create_tracking_run(
+        session_factory,
+        project_id=project_id,
+        workflow_finalized_at=None,
+        citation_tracking_status="skipped",
+        result_json={"citation_tracking": "legacy-invalid-shape"},
+    )
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}"
+    )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == 40910
+
+
+def test_tracking_trigger_rejects_revoked_integrity_snapshot(
+    client, session_factory, project_id, monkeypatch
+) -> None:
+    """Break caught: the skipped GET exception weakens the POST integrity gate."""
+    run_id = _create_tracking_run(
+        session_factory,
+        project_id=project_id,
+        fact_integrity_status="failed",
+        citation_tracking_status="skipped",
+        result_json={
+            "citation_tracking": {
+                "skip_reason": "fact_integrity_revoked",
+                "invalidated_at": "2026-08-11T10:02:00",
+            }
+        },
+    )
+    dispatched: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.track_run_citations.send",
+        lambda dispatched_run_id, _token: dispatched.append(dispatched_run_id),
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}/trigger"
+    )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == 40910
+    assert dispatched == []
+
+
+def test_tracking_trigger_explicitly_retries_failed_run(
+    client, session_factory, project_id, monkeypatch
+) -> None:
+    """Break caught: a failed stage cannot be reset and explicitly republished."""
+    run_id = _create_tracking_run(
+        session_factory,
+        project_id=project_id,
+        citation_tracking_status="failed",
+        citation_tracking_started_at=datetime(2026, 8, 11, 10, 0, 0),
+        citation_tracking_finished_at=datetime(2026, 8, 11, 10, 1, 0),
+        result_json={
+            "citation_tracking": {
+                "attempt_count": 2,
+                "last_error": "controlled failure",
+                "skip_reason": "stale-reason",
+            }
+        },
+    )
+    dispatched: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.track_run_citations.send",
+        lambda run_id, _token: dispatched.append(run_id),
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}/trigger"
+    )
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["status"] == "pending"
+    assert data["attempt_count"] == 2
+    assert data["last_error"] is None
+    assert data["skip_reason"] is None
+    assert data["started_at"] is None
+    assert data["finished_at"] is None
+    assert data["queued"] is True
+    assert dispatched == [run_id]
+
+
+def test_failed_tracking_retry_rejects_another_active_run_in_same_project(
+    client, session_factory, project_id, monkeypatch
+) -> None:
+    """Break caught: an old failed Run restarts beside a newer active workflow."""
+    failed_run_id = _create_tracking_run(
+        session_factory,
+        project_id=project_id,
+        citation_tracking_status="failed",
+        result_json={
+            "citation_tracking": {"attempt_count": 2, "last_error": "failed"}
+        },
+    )
+    _create_tracking_run(
+        session_factory,
+        project_id=project_id,
+        status="collecting",
+        collection_status="running",
+        analysis_status="skipped",
+        fact_integrity_status=None,
+        workflow_finalized_at=None,
+        citation_tracking_status="pending",
+    )
+    dispatched: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.track_run_citations.send",
+        lambda run_id, _token: dispatched.append(run_id),
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{failed_run_id}/trigger"
+    )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == 40910
+    assert dispatched == []
+    with session_factory() as db:
+        failed_run = db.get(MonitorRun, failed_run_id)
+        assert failed_run.citation_tracking_status == "failed"
+        assert failed_run.result_json["citation_tracking"]["last_error"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_code"),
+    [
+        ({"status": "cancelled", "collection_status": "cancelled"}, 40910),
+        ({"workflow_finalized_at": None}, 40910),
+        ({"analysis_status": "running"}, 40910),
+        ({"analysis_status": "failed"}, 40910),
+        ({"fact_integrity_status": "running"}, 40910),
+        ({"fact_integrity_status": "failed"}, 40910),
+    ],
+    ids=[
+        "cancelled",
+        "not-finalized",
+        "analysis-running",
+        "analysis-failed",
+        "integrity-running",
+        "integrity-failed",
+    ],
+)
+def test_tracking_run_routes_reject_visible_not_ready_run(
+    client, session_factory, project_id, overrides, expected_code
+) -> None:
+    """Break caught: status or trigger accepts a visible Run before its gates hold."""
+    run_id = _create_tracking_run(
+        session_factory,
+        project_id=project_id,
+        **overrides,
+    )
+
+    for method, suffix in ((client.get, ""), (client.post, "/trigger")):
+        response = method(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}{suffix}"
+        )
+        assert response.status_code == 409
+        assert response.json()["code"] == expected_code
+
+
+def test_tracking_run_routes_hide_mismatch_deleted_and_missing_run(
+    client, session_factory, project_id
+) -> None:
+    """Break caught: run identity checks disclose or accept invisible resources."""
+    another_project_id = _create_project(session_factory, name="另一项目")
+    mismatched_run_id = _create_tracking_run(
+        session_factory,
+        project_id=another_project_id,
+    )
+    deleted_run_id = _create_tracking_run(session_factory, project_id=project_id)
+    with session_factory() as db:
+        db.get(MonitorRun, deleted_run_id).is_deleted = True
+        db.commit()
+
+    for run_id in (mismatched_run_id, deleted_run_id, 999999999):
+        response = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}"
+        )
+        assert response.status_code == 200
+        assert response.json()["code"] == 40400
+
+
+def test_tracking_run_routes_enforce_auth_and_hide_cross_tenant_resource(
+    auth_enabled_client, session_factory
+) -> None:
+    """Break caught: run-level workflow endpoints bypass API auth or tenant hiding."""
+    tenant_b_project = _create_project(
+        session_factory,
+        name="租户 B 引用追踪项目",
+        tenant_id=200,
+    )
+    run_id = _create_tracking_run(
+        session_factory,
+        project_id=tenant_b_project,
+        tenant_id=200,
+    )
+    path = (
+        f"/api/geo-monitoring/projects/{tenant_b_project}/"
+        f"citation-tracking/runs/{run_id}"
+    )
+
+    unauthenticated = auth_enabled_client.get(path)
+    hidden = auth_enabled_client.get(
+        path,
+        headers={"Authorization": "Bearer tenant-a-token"},
+    )
+
+    assert unauthenticated.status_code == 401
+    assert hidden.status_code == 200
+    assert hidden.json()["code"] == 40400
+
+
 def _create_work(client, project_id: int, *, url: str, title: str = "测试文章") -> dict:
     response = client.post(
         f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
@@ -125,9 +698,14 @@ def _seed_citation_facts(
     session_factory,
     *,
     project_id: int,
-    work_id: int,
+    work_id: int | None,
     url: str,
     with_match_hash: bool = True,
+    collected_times: tuple[datetime, datetime] = (
+        datetime(2026, 8, 5, 9, 30, 0),
+        datetime(2026, 8, 6, 10, 15, 0),
+    ),
+    run_overrides: dict | None = None,
 ) -> None:
     with session_factory() as db:
         target = Brand(
@@ -205,26 +783,28 @@ def _seed_citation_facts(
         )
         db.flush()
 
-        run = MonitorRun(
-            run_no="WORK-CITATION-RUN-1",
-            project_id=project_id,
-            prompt_set_id=prompt_set.id,
-            prompt_set_version="v1",
-            trigger_type="manual",
-            status="completed",
-            collection_status="completed",
-            analysis_status="completed",
-            report_status="skipped",
-            collection_source="official",
-            platform_codes=["qwen_web", "doubao_app"],
-            brand_scope_version="v1",
-            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
-            normalization_version=CURRENT_NORMALIZATION_VERSION,
-            metric_version=CURRENT_METRIC_VERSION,
-            fact_integrity_status="passed",
-            completed_at=datetime(2026, 8, 6, 12, 0, 0),
-            finished_at=datetime(2026, 8, 6, 12, 0, 0),
-        )
+        run_values = {
+            "run_no": "WORK-CITATION-RUN-1",
+            "project_id": project_id,
+            "prompt_set_id": prompt_set.id,
+            "prompt_set_version": "v1",
+            "trigger_type": "manual",
+            "status": "completed",
+            "collection_status": "completed",
+            "analysis_status": "completed",
+            "report_status": "skipped",
+            "collection_source": "official",
+            "platform_codes": ["qwen_web", "doubao_app"],
+            "brand_scope_version": "v1",
+            "fact_schema_version": CURRENT_FACT_SCHEMA_VERSION,
+            "normalization_version": CURRENT_NORMALIZATION_VERSION,
+            "metric_version": CURRENT_METRIC_VERSION,
+            "fact_integrity_status": "passed",
+            "completed_at": datetime(2026, 8, 6, 12, 0, 0),
+            "finished_at": datetime(2026, 8, 6, 12, 0, 0),
+        }
+        run_values.update(run_overrides or {})
+        run = MonitorRun(**run_values)
         db.add(run)
         db.flush()
         freeze_run_brand_scope(db, run)
@@ -238,10 +818,6 @@ def _seed_citation_facts(
             scope for scope in scopes if scope.brand_role == "competitor"
         )
 
-        collected_times = [
-            datetime(2026, 8, 5, 9, 30, 0),
-            datetime(2026, 8, 6, 10, 15, 0),
-        ]
         observations: list[Observation] = []
         for prompt, platform_code, collected_at in zip(
             prompts,
@@ -352,13 +928,14 @@ def _seed_citation_facts(
                 ),
             ]
         )
-        work = db.get(TrackedWork, work_id)
-        assert work is not None
-        work.published_at = datetime(2026, 7, 23, 0, 0, 0)
-        work.published_at_source = "json_ld"
-        work.source_name = "示例官网"
-        work.source_type = "enterprise_official"
-        work.link_status = "normal"
+        if work_id is not None:
+            work = db.get(TrackedWork, work_id)
+            assert work is not None
+            work.published_at = datetime(2026, 7, 23, 0, 0, 0)
+            work.published_at_source = "json_ld"
+            work.source_name = "示例官网"
+            work.source_type = "enterprise_official"
+            work.link_status = "normal"
         db.commit()
 
 
@@ -368,6 +945,9 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
         project_id,
         url="https://EXAMPLE.com/articles/test#fragment",
     )
+    assert created["link_status"] == "normal"
+    assert created["link_status_label"] == "正常"
+    assert created["last_checked_at"] is None
 
     response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works"
@@ -377,7 +957,19 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
     assert body["data"]["total"] == 1
     assert body["data"]["items"][0]["id"] == created["id"]
     assert body["data"]["items"][0]["source_url"].endswith("#fragment")
-    assert body["data"]["items"][0]["link_status_label"] == "待检查"
+    assert body["data"]["items"][0]["link_status"] == "normal"
+    assert body["data"]["items"][0]["link_status_label"] == "正常"
+    assert body["data"]["items"][0]["last_checked_at"] is None
+    assert body["data"]["items"][0]["citation_summary"] == {
+        "is_cited": False,
+        "citation_count": 0,
+        "citing_prompt_count": 0,
+        "first_cited_at": None,
+        "last_cited_at": None,
+        "platforms": [],
+        "citing_prompts_preview": [],
+        "remaining_prompt_count": 0,
+    }
 
     monitoring_v1_route = client.get(
         f"/api/v1/geo-monitoring/projects/{project_id}/citation-tracking/works"
@@ -404,6 +996,388 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
     assert duplicate.status_code == 409
     assert duplicate.json()["code"] == 40944
     assert duplicate.json()["data"]["errors"][0]["reason"] == "duplicate_in_project"
+
+
+def test_batch_add_returns_recent_90_day_citation_summary(
+    client, session_factory, project_id, monkeypatch
+) -> None:
+    """Break caught: create omits the required set-based 90-day summary."""
+    _freeze_work_tracking_now(monkeypatch)
+    cited_url = "https://example.com/articles/create-response-cited"
+    _seed_citation_facts(
+        session_factory,
+        project_id=project_id,
+        work_id=None,
+        url=cited_url,
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {"title": "已引用作品", "url": cited_url},
+                {
+                    "title": "未引用作品",
+                    "url": "https://example.com/articles/create-response-uncited",
+                },
+            ]
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    items = {item["title"]: item for item in response.json()["data"]["items"]}
+    cited = items["已引用作品"]["citation_summary"]
+    assert cited["is_cited"] is True
+    assert cited["citation_count"] == 2
+    assert cited["citing_prompt_count"] == 2
+    assert len(cited["platforms"]) == 2
+    assert len(cited["citing_prompts_preview"]) == 1
+    assert items["未引用作品"]["citation_summary"] == {
+        "is_cited": False,
+        "citation_count": 0,
+        "citing_prompt_count": 0,
+        "first_cited_at": None,
+        "last_cited_at": None,
+        "platforms": [],
+        "citing_prompts_preview": [],
+        "remaining_prompt_count": 0,
+    }
+
+
+def test_create_summary_uses_90_day_boundary_while_list_keeps_default_7_days(
+    client, session_factory, project_id, monkeypatch
+) -> None:
+    """Break caught: create reuses 7 days or mishandles the 90-day lower bound."""
+    _freeze_work_tracking_now(monkeypatch)
+    url = "https://example.com/articles/create-response-boundary"
+    _seed_citation_facts(
+        session_factory,
+        project_id=project_id,
+        work_id=None,
+        url=url,
+        collected_times=(
+            datetime(2026, 5, 15, 0, 0, 0),
+            datetime(2026, 5, 14, 23, 59, 59),
+        ),
+    )
+
+    created = _create_work(client, project_id, url=url, title="边界作品")
+
+    assert created["citation_summary"]["is_cited"] is True
+    assert created["citation_summary"]["citation_count"] == 1
+
+    listed = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works"
+    )
+    assert listed.status_code == 200, listed.text
+    summary = listed.json()["data"]["items"][0]["citation_summary"]
+    assert summary["is_cited"] is False
+    assert summary["citation_count"] == 0
+
+
+def test_create_summary_requires_passed_fact_integrity(
+    client, session_factory, project_id, monkeypatch
+) -> None:
+    """Break caught: create bypasses the shared Run fact-integrity gate."""
+    _freeze_work_tracking_now(monkeypatch)
+    url = "https://example.com/articles/create-response-failed-integrity"
+    _seed_citation_facts(
+        session_factory,
+        project_id=project_id,
+        work_id=None,
+        url=url,
+        run_overrides={"fact_integrity_status": "failed"},
+    )
+
+    created = _create_work(client, project_id, url=url, title="门禁失败作品")
+
+    assert created["citation_summary"]["is_cited"] is False
+    assert created["citation_summary"]["citation_count"] == 0
+
+
+def test_batch_add_only_enqueues_link_check_without_fetching_inline(
+    client, project_id, monkeypatch
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.analysis import analyze_run
+    from app.worker.actors.collection import collect_observation, collect_provider_batch
+    from app.worker.actors.work_tracking import (
+        check_tracked_work_link,
+        track_run_citations,
+    )
+
+    sent_work_ids = []
+    monkeypatch.setattr(
+        work_citation_tracking,
+        "get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+        ),
+    )
+    monkeypatch.setattr(
+        check_tracked_work_link,
+        "send",
+        lambda work_id: sent_work_ids.append(work_id),
+    )
+
+    def reject_unexpected_dispatch(*_args, **_kwargs):
+        raise AssertionError("create must not dispatch collection, analysis, or Run tracking")
+
+    monkeypatch.setattr(track_run_citations, "send", reject_unexpected_dispatch)
+    monkeypatch.setattr(analyze_run, "send", reject_unexpected_dispatch)
+    monkeypatch.setattr(collect_observation, "send", reject_unexpected_dispatch)
+    monkeypatch.setattr(collect_provider_batch, "send", reject_unexpected_dispatch)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: (_ for _ in ()).throw(
+            AssertionError("API request must not fetch the target URL inline")
+        ),
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {
+                    "title": "异步检查文章",
+                    "url": "https://example.com/async-status-check",
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["link_check_queued"] is True
+    assert sent_work_ids == [data["items"][0]["work_id"]]
+    assert data["items"][0]["citation_summary"]["is_cited"] is False
+
+
+def test_create_rolls_back_batch_when_required_summary_fails(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """Break caught: create commits works before its required summary succeeds."""
+    url = "https://example.com/articles/summary-rollback"
+
+    def fail_summary(*_args, **_kwargs):
+        raise RuntimeError("controlled summary failure")
+
+    monkeypatch.setattr(work_citation_tracking, "_load_work_analytics", fail_summary)
+    with session_factory() as db:
+        with pytest.raises(RuntimeError, match="controlled summary failure"):
+            work_citation_tracking.create_works(
+                db,
+                project_id,
+                [TrackedWorkCreateInput(title="回滚作品", url=url)],
+            )
+
+    with session_factory() as db:
+        works = list(
+            db.execute(select(TrackedWork).where(TrackedWork.source_url == url)).scalars()
+        )
+        aliases = list(
+            db.execute(
+                select(TrackedWorkUrlAlias).where(TrackedWorkUrlAlias.url == url)
+            ).scalars()
+        )
+    assert works == []
+    assert aliases == []
+
+
+def test_batch_add_loads_immediate_summaries_once_for_all_created_works(
+    client, project_id, monkeypatch
+) -> None:
+    """Break caught: create performs one analytics load per new work."""
+    original = work_citation_tracking._load_work_analytics
+    loaded_work_ids: list[list[int]] = []
+
+    def capture_batch(db, works, **kwargs):
+        loaded_work_ids.append([work.id for work in works])
+        return original(db, works, **kwargs)
+
+    monkeypatch.setattr(work_citation_tracking, "_load_work_analytics", capture_batch)
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {
+                    "title": f"即时分析批次作品 {index}",
+                    "url": f"https://example.com/immediate-batch/{index}",
+                }
+                for index in range(25)
+            ]
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    items = response.json()["data"]["items"]
+    assert len(loaded_work_ids) == 1
+    assert len(loaded_work_ids[0]) == 25
+    assert {item["work_id"] for item in items} == set(loaded_work_ids[0])
+    assert all(
+        item["citation_summary"]["is_cited"] is False
+        and item["citation_summary"]["citation_count"] == 0
+        for item in items
+    )
+
+
+@pytest.mark.parametrize("prefix", ["/api/geo-monitoring", "/api/v1/geo-monitoring"])
+def test_batch_add_summary_contract_matches_monitoring_prefixes(
+    client, project_id, prefix
+) -> None:
+    """Break caught: the compatible monitoring prefix drops the new summary."""
+    response = client.post(
+        f"{prefix}/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {
+                    "title": f"前缀作品 {prefix}",
+                    "url": f"https://example.com/prefix/{prefix.rsplit('/', 1)[-1]}",
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["items"][0]["citation_summary"] == {
+        "is_cited": False,
+        "citation_count": 0,
+        "citing_prompt_count": 0,
+        "first_cited_at": None,
+        "last_cited_at": None,
+        "platforms": [],
+        "citing_prompts_preview": [],
+        "remaining_prompt_count": 0,
+    }
+
+
+def test_unchecked_legacy_work_is_normalized_without_database_backfill(
+    client,
+    session_factory,
+    project_id,
+) -> None:
+    legacy_unchecked = _create_work(
+        client,
+        project_id,
+        url="https://example.com/articles/legacy-unchecked",
+        title="历史未检查",
+    )
+    legacy_checked = _create_work(
+        client,
+        project_id,
+        url="https://example.com/articles/legacy-checked",
+        title="历史已有检查时间",
+    )
+    unknown = _create_work(
+        client,
+        project_id,
+        url="https://example.com/articles/unknown",
+        title="检查结果未知",
+    )
+    stored_normal = _create_work(
+        client,
+        project_id,
+        url="https://example.com/articles/stored-normal",
+        title="数据库正常",
+    )
+    invalid = _create_work(
+        client,
+        project_id,
+        url="https://example.com/articles/invalid",
+        title="数据库失效",
+    )
+
+    with session_factory() as db:
+        unchecked_row = db.get(TrackedWork, legacy_unchecked["id"])
+        checked_row = db.get(TrackedWork, legacy_checked["id"])
+        unknown_row = db.get(TrackedWork, unknown["id"])
+        normal_row = db.get(TrackedWork, stored_normal["id"])
+        invalid_row = db.get(TrackedWork, invalid["id"])
+        assert unchecked_row is not None
+        assert checked_row is not None
+        assert unknown_row is not None
+        assert normal_row is not None
+        assert invalid_row is not None
+        unchecked_row.link_status = "checking"
+        unchecked_row.last_checked_at = None
+        checked_row.link_status = "checking"
+        checked_row.last_checked_at = datetime(2026, 8, 10, 12, 0, 0)
+        unknown_row.link_status = "unknown"
+        unknown_row.last_checked_at = None
+        normal_row.link_status = "normal"
+        normal_row.last_checked_at = None
+        invalid_row.link_status = "invalid"
+        invalid_row.last_checked_at = datetime(2026, 8, 10, 13, 0, 0)
+        db.commit()
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works"
+    )
+    assert response.status_code == 200, response.text
+    items_by_title = {
+        item["title"]: item for item in response.json()["data"]["items"]
+    }
+    assert items_by_title["历史未检查"]["link_status"] == "normal"
+    assert items_by_title["历史未检查"]["link_status_label"] == "正常"
+    assert items_by_title["历史已有检查时间"]["link_status"] == "checking"
+    assert items_by_title["历史已有检查时间"]["link_status_label"] == "待检查"
+    assert items_by_title["检查结果未知"]["link_status"] == "unknown"
+    assert items_by_title["检查结果未知"]["link_status_label"] == "待检查"
+    assert items_by_title["数据库失效"]["link_status"] == "invalid"
+    assert items_by_title["数据库失效"]["link_status_label"] == "失效"
+
+    detail = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/"
+        f"{legacy_unchecked['id']}"
+    )
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["data"]["link_status"] == "normal"
+    assert detail.json()["data"]["link_status_label"] == "正常"
+
+    filtered = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+        params={"link_status": "normal"},
+    )
+    assert filtered.status_code == 200, filtered.text
+    filtered_data = filtered.json()["data"]
+    assert filtered_data["total"] == 2
+    assert {item["title"] for item in filtered_data["items"]} == {
+        "历史未检查",
+        "数据库正常",
+    }
+
+    invalid_filtered = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+        params={"link_status": "invalid"},
+    )
+    assert invalid_filtered.status_code == 200, invalid_filtered.text
+    invalid_data = invalid_filtered.json()["data"]
+    assert invalid_data["total"] == 1
+    assert [item["title"] for item in invalid_data["items"]] == ["数据库失效"]
+
+    exported = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/export",
+        params={"link_status": "normal"},
+    )
+    assert exported.status_code == 200, exported.text
+    workbook = openpyxl.load_workbook(BytesIO(exported.content), read_only=True)
+    summary_rows = list(workbook["作品汇总"].iter_rows(values_only=True))
+    summary_header = {name: index for index, name in enumerate(summary_rows[0])}
+    exported_titles = {
+        row[summary_header["作品标题"]] for row in summary_rows[1:]
+    }
+    assert exported_titles == {"历史未检查", "数据库正常"}
+    assert all(
+        row[summary_header["链接状态"]] == "正常" for row in summary_rows[1:]
+    )
+
+    with session_factory() as db:
+        unchanged = db.get(TrackedWork, legacy_unchecked["id"])
+        assert unchanged is not None
+        assert unchanged.link_status == "checking"
+        assert unchanged.last_checked_at is None
 
 
 @pytest.mark.parametrize(
@@ -434,6 +1408,8 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
         ("get", "works/1", {}),
         ("get", "works/1/citations", {}),
         ("delete", "works/1", {}),
+        ("get", "runs/1", {}),
+        ("post", "runs/1/trigger", {}),
     ],
 )
 def test_feature_flag_hides_all_citation_tracking_routes(
@@ -548,6 +1524,41 @@ def test_historical_citations_without_hash_use_exact_normalized_url_fallback(
         },
     )
     assert response.json()["data"]["overview"]["citation_count"] == 2
+
+
+def test_collection_only_summary_reports_consistent_data_scope(
+    client, session_factory, project_id
+) -> None:
+    url = "https://example.com/articles/collection-only-summary"
+    work = _create_work(client, project_id, url=url)
+    _seed_citation_facts(
+        session_factory,
+        project_id=project_id,
+        work_id=work["id"],
+        url=url,
+        run_overrides={
+            "workflow_mode": "collection_only",
+            "workflow_finalized_at": datetime(2026, 8, 6, 12, 0, 0),
+            "analysis_status": "skipped",
+            "fact_integrity_status": None,
+        },
+    )
+
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/summary",
+        params={
+            "start_at": "2026-08-01T00:00:00+08:00",
+            "end_at": "2026-08-08T00:00:00+08:00",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["overview"]["citation_count"] == 2
+    assert data["data_scope"]["eligible_run_count"] == 1
+    assert data["data_scope"]["eligible_observation_count"] == 2
+    assert data["data_scope"]["has_observation_data"] is True
+    assert data["data_scope"]["has_citation_data"] is True
 
 
 def test_hashless_citation_with_explicit_version_does_not_use_legacy_fallback(
@@ -1137,6 +2148,9 @@ def test_import_real_xls_and_xlsx_atomically(client, project_id, file_format) ->
     assert body["code"] == 0, body
     assert body["data"]["parsed_row_count"] == 1
     assert body["data"]["created_count"] == 1
+    assert body["data"]["items"][0]["link_status"] == "normal"
+    assert body["data"]["items"][0]["link_status_label"] == "正常"
+    assert body["data"]["items"][0]["last_checked_at"] is None
 
 
 def test_xlsx_import_accepts_more_than_manual_batch_limit(client, project_id) -> None:
@@ -1170,6 +2184,156 @@ def test_xlsx_import_accepts_more_than_manual_batch_limit(client, project_id) ->
     assert body["code"] == 0, body
     assert body["data"]["parsed_row_count"] == 101
     assert body["data"]["created_count"] == 101
+
+
+def test_xlsx_import_accepts_export_summary_headers(client, project_id) -> None:
+    """运营常会把导出的作品汇总表补录到另一个项目。"""
+    output = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "作品汇总"
+    sheet.append(
+        [
+            "作品标题",
+            "作品链接",
+            "发布信源",
+            "链接状态",
+            "发布时间",
+            "发布时间来源",
+            "创建追踪时间",
+            "引用次数",
+            "引用问题数",
+            "首次引用时间",
+            "末次引用时间",
+            "引用平台",
+            "引用问题预览",
+        ]
+    )
+    sheet.append(
+        [
+            "导出汇总再导入作品",
+            "https://example.com/import-from-export-summary",
+            "example.com",
+            "正常",
+            "2026-08-01",
+            "JSON-LD",
+            "2026-08-12",
+            0,
+            0,
+            "",
+            "",
+            "",
+            "",
+        ]
+    )
+    book.save(output)
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "export-summary.xlsx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["parsed_row_count"] == 1
+    assert body["data"]["created_count"] == 1
+    assert body["data"]["items"][0]["title"] == "导出汇总再导入作品"
+    assert (
+        body["data"]["items"][0]["source_url"]
+        == "https://example.com/import-from-export-summary"
+    )
+
+
+def test_xlsx_import_accepts_publisher_delivery_headers(client, project_id) -> None:
+    """返稿链接表常带有标签、网站、平台、发稿时间等额外列。"""
+    output = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "资源网站_稿件列表数据导出"
+    sheet.append(["标签", "标题", "网站名称", "平台", "链接", "发稿时间", "状态"])
+    sheet.append(
+        [
+            "宋城",
+            "返稿链接导入作品",
+            "示例网站",
+            "网页",
+            "https://example.com/publisher-delivery",
+            "2026-07-29 13:31:37",
+            "已发布",
+        ]
+    )
+    book.save(output)
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "publisher-delivery.xlsx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["parsed_row_count"] == 1
+    assert body["data"]["created_count"] == 1
+    assert body["data"]["items"][0]["title"] == "返稿链接导入作品"
+    assert body["data"]["items"][0]["source_url"] == (
+        "https://example.com/publisher-delivery"
+    )
+
+
+def test_xlsx_import_reports_duplicate_links_with_excel_row_numbers(
+    client,
+    project_id,
+) -> None:
+    """Break caught: import duplicate errors only expose item index, not Excel rows."""
+    output = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "返稿链接"
+    sheet.append(["标题", "链接"])
+    sheet.append(["首条作品", "https://example.com/import-duplicate"])
+    sheet.append(["另一条作品", "https://example.com/import-unique"])
+    sheet.append(["重复作品", "https://example.com/import-duplicate"])
+    book.save(output)
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "duplicates.xlsx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "code": 42215,
+        "message": "作品导入校验失败",
+        "data": {
+            "errors": [
+                {
+                    "field": "url",
+                    "message": "作品链接与第 2 行重复",
+                    "reason": "duplicate_in_file",
+                    "row_no": 4,
+                }
+            ]
+        },
+    }
 
 
 def test_export_contains_summary_and_citation_detail_sheets(

@@ -410,6 +410,61 @@ def test_stop_monitoring_collects_provider_task_id_from_batch(
     assert set(scheduled[0][1]) == {"batch-only-task-1"}
 
 
+def test_stop_monitoring_locks_project_run_and_collection_children_before_stop(
+    client, session_factory, project_id, monkeypatch
+):
+    """Break caught: stop reads/mutates children before owning coordination locks."""
+    from sqlalchemy import event
+
+    from app.geo_monitoring.services.runs import stop_monitoring
+
+    run = _seed_collecting_molizhishu_run(
+        client,
+        session_factory,
+        project_id,
+        monkeypatch,
+        statuses=["running"],
+        provider_task_ids=["lock-order-task"],
+    )
+    locked_tables: list[str] = []
+
+    with session_factory() as db:
+        def capture_locks(state):
+            statement = state.statement
+            if not state.is_select or getattr(statement, "_for_update_arg", None) is None:
+                return
+            descriptions = getattr(statement, "column_descriptions", ())
+            entity = descriptions[0].get("entity") if descriptions else None
+            table = getattr(entity, "__tablename__", None)
+            if table:
+                locked_tables.append(table)
+
+        event.listen(db, "do_orm_execute", capture_locks)
+
+        def schedule_after_commit(*_args, **_kwargs):
+            assert not db.in_transaction()
+            return True
+
+        monkeypatch.setattr(
+            "app.geo_monitoring.services.collection.schedule_molizhishu_provider_stop",
+            schedule_after_commit,
+        )
+        try:
+            stop_monitoring(db, run["id"])
+        finally:
+            event.remove(db, "do_orm_execute", capture_locks)
+
+    expected = [
+        "geo_monitor_project",
+        "geo_monitor_run",
+        "geo_provider_batch",
+        "geo_observation",
+        "geo_collection_attempt",
+    ]
+    positions = [locked_tables.index(table) for table in expected]
+    assert positions == sorted(positions)
+
+
 def test_provider_batch_write_blocked_after_stop_monitoring(
     client, session_factory, project_id, monkeypatch
 ):
@@ -502,106 +557,6 @@ def test_provider_batch_write_blocked_after_stop_monitoring(
         observation = db.get(Observation, observation_id)
         assert observation.status == "running"  # 未被改写成 failed
         assert observation.invalid_reason is None
-
-
-def test_refresh_run_compensates_provider_stop_when_soft_deleted(
-    session_factory, monkeypatch
-):
-    """submit 已拿到 provider_task_id 但尚未提交时 run 被 stop-monitoring 软删除：
-    worker 重新校验 run 应返回 None，并用内存中的 taskId 调度一次 provider stop 兜底，
-    避免第三方任务无人停止 / 继续计费。"""
-    from app.geo_monitoring.services import collection as collection_service
-
-    scheduled: list[tuple[int, dict]] = []
-    monkeypatch.setattr(
-        collection_service,
-        "schedule_molizhishu_provider_stop",
-        lambda run_id, targets: scheduled.append((run_id, dict(targets))) or True,
-    )
-
-    run_id, batch_id = _seed_run_with_submitted_batch(
-        session_factory, provider_task_id="tz-comp-1"
-    )
-
-    # run 仍活跃：返回 run，不补偿
-    with session_factory() as db:
-        batch = db.get(ProviderBatch, batch_id)
-        result = collection_service._refresh_run_or_compensate_provider_stop(db, batch)
-    assert result is not None
-    assert scheduled == []
-
-    # 模拟 stop-monitoring 软删除 run（provider_task_id 此前未提交，stop 收集不到）
-    with session_factory() as db:
-        run = db.get(MonitorRun, run_id)
-        run.is_deleted = True
-        run.deleted_at = datetime.now(timezone.utc)
-        db.commit()
-
-    # 重新校验：返回 None 并用内存 taskId 补偿调度 stop
-    with session_factory() as db:
-        batch = db.get(ProviderBatch, batch_id)
-        result = collection_service._refresh_run_or_compensate_provider_stop(db, batch)
-    assert result is None
-    assert scheduled == [(run_id, {"tz-comp-1": []})]
-
-
-def _seed_run_with_submitted_batch(
-    session_factory, *, provider_task_id: str
-) -> tuple[int, int]:
-    """构造采集中 molizhishu run + 一个已提交（含 provider_task_id）的 ProviderBatch。"""
-    from app.geo_monitoring.models import Prompt, PromptSet
-
-    with session_factory() as db:
-        project = MonitorProject(project_name="compensate-stop", status="active")
-        db.add(project)
-        db.flush()
-        prompt_set = PromptSet(
-            project_id=project.id,
-            set_name="comp",
-            version_no="v1",
-            status="active",
-            prompt_count=1,
-        )
-        db.add(prompt_set)
-        db.flush()
-        prompt = Prompt(
-            prompt_set_id=prompt_set.id,
-            prompt_code="p1",
-            prompt_text="q1",
-            content_hash="0" * 64,
-        )
-        db.add(prompt)
-        db.flush()
-        run = MonitorRun(
-            run_no="RUN-COMP-STOP",
-            project_id=project.id,
-            prompt_set_id=prompt_set.id,
-            prompt_set_version="v1",
-            trigger_type="manual",
-            status="collecting",
-            collection_status="running",
-            analysis_status="skipped",
-            report_status="skipped",
-            collection_source="molizhishu",
-            platform_codes=["molizhishu_doubao_web"],
-            expected_query_count=1,
-            total_tasks=1,
-        )
-        db.add(run)
-        db.flush()
-        batch = ProviderBatch(
-            run_id=run.id,
-            provider_name="molizhishu",
-            provider_task_id=provider_task_id,
-            batch_no=1,
-            status="submitted",
-            total_items=1,
-            completed_items=0,
-            failed_items=0,
-        )
-        db.add(batch)
-        db.commit()
-        return run.id, batch.id
 
 
 def test_soft_deleted_run_is_not_enqueued_for_analysis(session_factory, monkeypatch):

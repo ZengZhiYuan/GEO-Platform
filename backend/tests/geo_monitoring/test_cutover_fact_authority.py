@@ -42,7 +42,9 @@ from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
     CURRENT_NORMALIZATION_VERSION,
 )
-from app.geo_monitoring.services.analysis import run_analysis
+from tests.geo_monitoring.analysis_lifecycle_support import (
+    run_claimed_analysis as run_analysis,
+)
 from tests.geo_monitoring.observation_factories import (
     ensure_fact_tables,
     init_segment_ids,

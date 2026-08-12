@@ -3,7 +3,7 @@
 分层：
 1. **preflight（默认）**：配置与依赖就绪检查，不调用付费接口。
 2. **adapter-smoke**：单条模力指数 adapter 真实调用（``--adapter-smoke --allow-paid-provider``）。
-3. **business-loop**：经 API 创建 molizhishu Run → worker 采集 → 分析 → 报告（``--business-loop --allow-paid-provider``）。
+3. **business-loop**：经 API 创建 molizhishu Run → worker 采集 → finalize → 分析 → 报告（``--business-loop --allow-paid-provider``）。
 
 mock 回归请使用 pytest；本脚本仅供手动线上/联调 smoke。
 
@@ -32,10 +32,10 @@ for path in (_BACKEND_ROOT, _SCRIPTS_DIR):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-import httpx
+import httpx  # noqa: E402
 
-from app.core.config import settings
-from smoke_preflight import (
+from app.core.config import settings  # noqa: E402
+from smoke_preflight import (  # noqa: E402
     ensure_allow_paid_provider,
     mask_secret,
     preflight_exit_code,
@@ -49,6 +49,10 @@ DEFAULT_PLATFORM = "molizhishu_qianwen_web"
 COLLECT_POLL_INTERVAL = 8
 COLLECT_POLL_MAX = 900
 ANALYSIS_TIMEOUT = 300.0
+ANALYSIS_POLL_INTERVAL = 5
+ANALYSIS_POLL_MAX = 1800
+TRACKING_POLL_INTERVAL = 5
+TRACKING_POLL_MAX = 1800
 REPORT_POLL_INTERVAL = 5
 REPORT_POLL_MAX = 180
 
@@ -362,7 +366,7 @@ def _run_analysis_and_report(client: httpx.Client, ctx: SmokeContext) -> bool:
     status, body, elapsed = _req(
         client,
         "POST",
-        f"{_geo(ctx.base_url)}/runs/{ctx.run_id}/analyze",
+        f"{_geo(ctx.base_url)}/runs/{ctx.run_id}/finalize",
         timeout=ANALYSIS_TIMEOUT,
         auth_headers=ctx.auth_headers,
     )
@@ -371,7 +375,7 @@ def _run_analysis_and_report(client: httpx.Client, ctx: SmokeContext) -> bool:
     _record(
         ctx,
         phase,
-        "触发分析",
+        "收尾流程并触发分析",
         ok,
         _sanitize_detail(
             f"analysis_status={data.get('analysis_status')}, elapsed_ms={elapsed:.0f}"
@@ -379,6 +383,89 @@ def _run_analysis_and_report(client: httpx.Client, ctx: SmokeContext) -> bool:
     )
     if not ok:
         return False
+
+    deadline = time.time() + ANALYSIS_POLL_MAX
+    analysis_status = data.get("analysis_status")
+    while time.time() < deadline:
+        status, body, _ = _req(
+            client,
+            "GET",
+            f"{_geo(ctx.base_url)}/runs/{ctx.run_id}",
+            auth_headers=ctx.auth_headers,
+        )
+        if status == 200 and _jcode(body) == 0:
+            analysis_status = (_jdata(body) or {}).get("analysis_status")
+            if analysis_status in {"completed", "partial_success"}:
+                break
+            if analysis_status in {"failed", "skipped"}:
+                _record(
+                    ctx,
+                    phase,
+                    "等待分析终态",
+                    False,
+                    f"analysis_status={analysis_status}",
+                )
+                return False
+        time.sleep(ANALYSIS_POLL_INTERVAL)
+    else:
+        _record(
+            ctx,
+            phase,
+            "等待分析终态",
+            False,
+            f"timeout after {ANALYSIS_POLL_MAX}s, analysis_status={analysis_status}",
+        )
+        return False
+    _record(
+        ctx,
+        phase,
+        "等待分析终态",
+        True,
+        f"analysis_status={analysis_status}",
+    )
+
+    if settings.WORK_CITATION_TRACKING_ENABLED:
+        deadline = time.time() + TRACKING_POLL_MAX
+        tracking_status = None
+        while time.time() < deadline:
+            status, body, _ = _req(
+                client,
+                "GET",
+                f"{_geo(ctx.base_url)}/projects/{ctx.project_id}"
+                f"/citation-tracking/runs/{ctx.run_id}",
+                auth_headers=ctx.auth_headers,
+            )
+            if status == 200 and _jcode(body) == 0:
+                tracking_status = (_jdata(body) or {}).get("status")
+                if tracking_status == "completed":
+                    break
+                if tracking_status in {"failed", "skipped"}:
+                    _record(
+                        ctx,
+                        phase,
+                        "等待作品引用追踪终态",
+                        False,
+                        f"citation_tracking_status={tracking_status}",
+                    )
+                    return False
+            time.sleep(TRACKING_POLL_INTERVAL)
+        else:
+            _record(
+                ctx,
+                phase,
+                "等待作品引用追踪终态",
+                False,
+                f"timeout after {TRACKING_POLL_MAX}s, "
+                f"citation_tracking_status={tracking_status}",
+            )
+            return False
+        _record(
+            ctx,
+            phase,
+            "等待作品引用追踪终态",
+            True,
+            f"citation_tracking_status={tracking_status}",
+        )
 
     status, body, _ = _req(
         client,

@@ -2,7 +2,7 @@
 
 > 本文档面向平台使用者与运维人员，说明从**输入品牌名称**开始，到**查看数据看板**与**导出监测报告**的完整操作流程。  
 > 更新日期：2026-06-30  
-> 接口细节见 [API接口文档.md](./API接口文档.md)；在线 Swagger：`http://127.0.0.1:8000/docs`
+> 接口细节见 [API接口文档.md](../API接口文档.md)；在线 Swagger：`http://127.0.0.1:8000/docs`
 
 ---
 
@@ -116,8 +116,9 @@ MOLIZHISHU_PROVIDER_BATCH_ENABLED=true
 
 # 作品引用追踪：完成迁移、哈希回填和验收后再开启
 WORK_CITATION_TRACKING_ENABLED=false
-# 链接检查默认独立关闭；生产开启前必须配置并验证专用安全代理
+# 链接检查默认独立关闭；无代理直连时还需显式开启 DIRECT 开关
 WORK_TRACKING_LINK_CHECK_ENABLED=false
+WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED=false
 ```
 
 `APP_ENV=prod` 时，后端会对 `DRAMATIQ_BROKER=redis`、`AGENT_LLM_*`、`API_AUTH_*` 以及已启用的模力指数 token 做 fail-fast 校验；缺失配置会导致服务启动失败，而不是在采集或分析时才报错。
@@ -133,7 +134,7 @@ cd backend
 
 **方式 B（无代码部署，Navicat 执行 SQL）：**
 
-见 [PostgreSQL远程建表操作文档_无需部署代码.md](./PostgreSQL远程建表操作文档_无需部署代码.md)。
+数据库升级统一使用 Alembic，并以 README 的部署步骤和当前 migration head 为准；不使用历史全量建表文档替代迁移。
 
 ### 3.4 健康检查
 
@@ -177,7 +178,7 @@ cd backend
 # 采集 worker：外部平台调用、模力指数 ProviderBatch 提交与轮询
 .venv\Scripts\dramatiq.exe app.worker.actors.collection -Q collection --processes 4 --threads 2
 
-# 作品链接检查 worker：只消费受控 URL 检查任务
+# 作品链接检查 worker：异步消费 HTTP 状态检查任务
 .venv\Scripts\dramatiq.exe app.worker.actors.work_tracking -Q work_tracking --processes 1 --threads 4
 
 # 分析 worker：确定性指标与 Agent LLM 洞察
@@ -216,7 +217,7 @@ docker compose up -d api worker-collection worker-work-tracking worker-analysis 
 - [ ] `/api/geo-monitoring/platforms?page=1&page_size=10` 能列出平台
 - [ ] 目标 AI 平台 `enabled=true` 且 `.env` 中对应 `*_ENABLED=true`、模型和密钥齐全；模力指数平台还需 `MOLIZHISHU_ENABLED=true` 与 token
 - [ ] Worker 进程在运行（否则创建运行后任务会一直排队）
-- [ ] 启用作品链接检查时，`worker-work-tracking` 与 Scheduler 均已启动，专用代理通过 SSRF 和硬墙钟超时验收
+- [ ] 启用作品链接检查时，`worker-work-tracking` 与 Scheduler 均已启动，并已选择完整受控代理或显式直连模式
 
 ---
 
@@ -757,7 +758,7 @@ Invoke-WebRequest `
 2. 在明确授权的目标环境完成引用 URL 哈希 dry-run、备份、回填、复查和查询容量验收；应用库、迁移测试库与远程测试只读库不得混用。
 3. 验证孤立别名、项目错配、缺失 submitted 别名均为 0，并确认 API、`worker-work-tracking`、Scheduler 已部署。
 4. 设置 `WORK_CITATION_TRACKING_ENABLED=true` 后重启服务，再执行本节只读接口验收。
-5. `WORK_TRACKING_LINK_CHECK_ENABLED` 可以继续保持 `false`。生产启用它之前，必须使用能够逐跳解析并拦截非公网地址、防 DNS rebinding、强制不可续期墙钟总时限的专用代理，并同时开启两个代理能力确认开关；Worker 本地只做 URL 语法、凭证、端口和内部域名校验，不承担可能阻塞线程的 DNS 解析。
+5. `WORK_TRACKING_LINK_CHECK_ENABLED` 可以继续保持 `false`。生产启用时二选一：配置专用代理并同时开启两个代理能力确认开关；或在未配置代理时显式设置 `WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED=true`。直连模式不提供 SSRF、DNS rebinding、内网探测或硬墙钟隔离，只判断 HTTP 层存在性。检查器仅允许 HTTP(S)，逐跳拒绝危险 URL，流式读取状态和跳转头后立即关闭，应用层正文读取为 0 字节；`2xx/401/403/405/429` 视为存在，`404/410` 视为明确不存在，其他失败为无法确认。软 404 可能被判为存在。
 6. 默认每 300 秒扫描 100 条到期作品，理论容量 28,800 条/天，高于默认支持的 10,000 条作品规模；扩大规模或缩短复查周期时须同步评估批次、扫描周期和 Worker 容量。
 
 回滚时先关闭总开关和链接检查开关；不要默认 downgrade 或删除追踪表、哈希字段和已回填数据。
@@ -914,8 +915,8 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/{run_id}/cancel"
 | --- | --- |
 | HTTP 404，响应 `code=40400` | 检查功能开关和项目访问权限；确认使用 `/api/geo-monitoring` 路径，旧生成域路径已删除 |
 | 概览或引用次数为空 | 检查 `data_scope.has_observation_data` / `has_citation_data`、时间区间、平台筛选和合格 Run；不要用新增作品动作触发重新采集 |
-| 链接长期 `checking`/`unknown` | 检查链接检查开关、Scheduler、`worker-work-tracking` 队列和代理验收状态 |
-| 链接为 `invalid` | 查看最近 HTTP 状态和检查错误码；先确认目标 URL 可公开访问，不得通过放宽 SSRF 防护绕过 |
+| 链接长期 `checking`/`unknown` | 检查链接检查开关、Scheduler、`worker-work-tracking` 队列，以及代理或显式直连配置 |
+| 链接为 `invalid` | 查看最近 HTTP 状态和检查错误码；`404/410` 表示目标明确不存在，危险 URL 或跳转也会被拒绝 |
 | `42215` | 修正导入格式、行数、文件大小或重复行；整批未写入，可修正后重试 |
 | `40944` | 作品 URL 与当前项目已有有效作品重复；定位现有记录，不要重复创建 |
 | `40945` | 缩小筛选范围或拆分导出，不要提高上限绕过容量保护 |
@@ -1038,11 +1039,10 @@ git push origin test
 
 | 文档 | 说明 |
 | --- | --- |
-| [API接口文档.md](./API接口文档.md) | 全部 REST 接口字段与错误码 |
+| [API接口文档.md](../API接口文档.md) | 全部 REST 接口字段与错误码 |
 | [作品引用追踪前端对接接口文档.md](作品引用追踪前端对接接口文档.md) | 9 个接口、TypeScript 类型、文件下载与页面联调说明 |
 | [作品引用追踪监测域变更记录](../change-notes/work-citation-tracking-monitoring-domain.md) | 领域迁移、兼容性、部署影响与验证证据 |
 | [采集任务生命周期说明.md](./采集任务生命周期说明.md) | Run、QueryTask、ProviderBatch、回调与轮询生命周期；§9.6 Observation 统一事实模型与 Cutover |
-| [PostgreSQL远程建表操作文档_无需部署代码.md](./PostgreSQL远程建表操作文档_无需部署代码.md) | 无代码部署时的建表指南 |
 | `backend/scripts/run_api_full_test.py` | 本地 API 全量联调脚本 |
 | `backend/scripts/run_e2e_pipeline_test.py` | 本地业务流水线端到端脚本 |
 | `http://127.0.0.1:8000/docs` | 在线 OpenAPI / Swagger UI |

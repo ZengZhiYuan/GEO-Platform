@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+from sqlalchemy import event
+
 from app.geo_monitoring.models import (
     AIPlatform,
     Brand,
@@ -169,6 +172,10 @@ def test_project_overview_returns_card_summary(client, session_factory):
     assert card["homepage_badges"] == [{"code": "monitoring", "label": "监测中"}]
     assert card["latest_run"]["run_id"] == seeded["run_id"]
     assert card["latest_run"]["status"] == "completed"
+    assert card["latest_run"]["citation_tracking_badge"] == {
+        "code": "not_started",
+        "label": "未开始追踪",
+    }
     assert card["last_updated_at"] is not None
     assert len(card["platform_endpoints"]) == 4
     endpoint_codes = {item["platform_code"] for item in card["platform_endpoints"]}
@@ -186,6 +193,161 @@ def test_project_overview_returns_card_summary(client, session_factory):
     assert sample_endpoint["endpoint_type"] == "web"
     assert sample_endpoint["endpoint_label"]
     assert sample_endpoint["enabled"] is True
+
+
+@pytest.mark.parametrize(
+    ("tracking_status", "tracking_result", "expected_badge"),
+    [
+        ("pending", {}, {"code": "not_started", "label": "未开始追踪"}),
+        (
+            "pending",
+            {"dispatch_state": "dispatching"},
+            {"code": "waiting", "label": "等待追踪"},
+        ),
+        (
+            "pending",
+            {"dispatch_state": "queued"},
+            {"code": "waiting", "label": "等待追踪"},
+        ),
+        ("running", {}, {"code": "running", "label": "追踪中"}),
+        (
+            "completed",
+            {"tracked_work_count": 2},
+            {"code": "completed", "label": "追踪完成"},
+        ),
+        (
+            "completed",
+            {"tracked_work_count": 0},
+            {
+                "code": "completed_no_works",
+                "label": "追踪完成·未配置作品",
+            },
+        ),
+        (
+            "completed",
+            {},
+            {"code": "completed", "label": "追踪完成"},
+        ),
+        ("failed", {}, {"code": "failed", "label": "追踪失败"}),
+        ("skipped", {}, {"code": "skipped", "label": "已跳过追踪"}),
+    ],
+    ids=[
+        "not-started",
+        "waiting-dispatching",
+        "waiting",
+        "running",
+        "completed",
+        "completed-no-works",
+        "completed-missing-count",
+        "failed",
+        "skipped",
+    ],
+)
+def test_project_overview_latest_run_exposes_citation_tracking_badge(
+    client,
+    session_factory,
+    tracking_status,
+    tracking_result,
+    expected_badge,
+):
+    seeded = _seed_project_card(session_factory)
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.citation_tracking_status = tracking_status
+        run.result_json = {"citation_tracking": tracking_result}
+        db.commit()
+
+    card = next(
+        item
+        for item in client.get("/api/geo-monitoring/projects/overview").json()["data"]["items"]
+        if item["id"] == seeded["project_id"]
+    )
+
+    assert card["latest_run"]["citation_tracking_badge"] == expected_badge
+
+
+@pytest.mark.parametrize(
+    "result_json",
+    [
+        None,
+        {"citation_tracking": None},
+        {"citation_tracking": []},
+        {"citation_tracking": {"tracked_work_count": -1}},
+        {"citation_tracking": {"tracked_work_count": "0"}},
+        {"citation_tracking": {"tracked_work_count": True}},
+    ],
+    ids=[
+        "missing-result-json",
+        "missing-tracking-payload",
+        "non-object-tracking-payload",
+        "negative-count",
+        "string-count",
+        "boolean-count",
+    ],
+)
+def test_project_overview_completed_tracking_does_not_treat_invalid_count_as_no_works(
+    client,
+    session_factory,
+    result_json,
+):
+    seeded = _seed_project_card(session_factory)
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.citation_tracking_status = "completed"
+        run.result_json = result_json
+        db.commit()
+
+    card = next(
+        item
+        for item in client.get("/api/geo-monitoring/projects/overview").json()["data"]["items"]
+        if item["id"] == seeded["project_id"]
+    )
+
+    assert card["latest_run"]["citation_tracking_badge"] == {
+        "code": "completed",
+        "label": "追踪完成",
+    }
+
+
+def test_project_overview_query_count_does_not_scale_with_project_count(
+    client,
+    session_factory,
+):
+    _seed_project_card(session_factory, project_name="批量项目A")
+    engine = session_factory.kw["bind"]
+
+    def count_overview_selects() -> int:
+        select_statements: list[str] = []
+
+        def capture_selects(
+            _conn,
+            _cursor,
+            statement,
+            _parameters,
+            _context,
+            _executemany,
+        ):
+            if statement.lstrip().upper().startswith("SELECT"):
+                select_statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", capture_selects)
+        try:
+            response = client.get("/api/geo-monitoring/projects/overview")
+        finally:
+            event.remove(engine, "before_cursor_execute", capture_selects)
+
+        assert response.json()["code"] == 0
+        return len(select_statements)
+
+    single_project_selects = count_overview_selects()
+    _seed_project_card(session_factory, project_name="批量项目B")
+    _seed_project_card(session_factory, project_name="批量项目C")
+    multiple_project_selects = count_overview_selects()
+
+    assert single_project_selects > 0
+    assert multiple_project_selects == single_project_selects
 
 
 def test_project_overview_platform_endpoints_match_metadata(client, session_factory):

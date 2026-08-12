@@ -664,6 +664,7 @@ def _seed_fact_insight_run(db) -> dict[str, Any]:
         )
     )
 
+    finalized_at = datetime.now(timezone.utc)
     run = MonitorRun(
         run_no="RUN-SRC-1",
         project_id=project.id,
@@ -672,7 +673,7 @@ def _seed_fact_insight_run(db) -> dict[str, Any]:
         platform_codes=["qwen"],
         status="completed",
         collection_status="completed",
-        analysis_status="pending",
+        analysis_status="skipped",
         total_tasks=1,
         expected_query_count=1,
         succeeded_tasks=1,
@@ -681,6 +682,10 @@ def _seed_fact_insight_run(db) -> dict[str, Any]:
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         metric_version=CURRENT_METRIC_VERSION,
         fact_integrity_status="pending",
+        workflow_finalized_at=finalized_at,
+        citation_tracking_status="skipped",
+        citation_tracking_finished_at=finalized_at,
+        result_json={"citation_tracking": {"skip_reason": "analysis_failed"}},
     )
     db.add(run)
     db.flush()

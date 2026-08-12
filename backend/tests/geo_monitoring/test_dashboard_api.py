@@ -78,9 +78,53 @@ def analyzed_run(client, session_factory, monkeypatch):
             completed = datetime(2026, 7, 1, 12, 0, 0)
             run.completed_at = completed
             run.finished_at = completed
+        else:
+            completed = run.completed_at
+        # 手工分析入口要求项目流程屏障已持久化，且 force 重跑前的作品追踪
+        # 必须处于终态；这里模拟一次可重试的、尚未执行分析的合法 Run。
+        run.workflow_finalized_at = completed
+        run.analysis_status = "skipped"
+        run.citation_tracking_status = "skipped"
+        run.citation_tracking_finished_at = completed
+        result_json = dict(run.result_json or {})
+        result_json["citation_tracking"] = {"skip_reason": "analysis_failed"}
+        run.result_json = result_json
         db.commit()
     response = client.post(f"/api/geo-monitoring/runs/{seeded['run_id']}/analyze")
     assert response.json()["code"] == 0
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        # 测试 broker 只推进分析，追踪消息仍停在 pending；模拟追踪 Worker 已正常
+        # 完成，供依赖该 fixture 的手工重跑用例满足“前一轮全流程终态”门禁。
+        run.citation_tracking_status = "completed"
+        run.citation_tracking_started_at = completed
+        run.citation_tracking_finished_at = completed
+        result_json = dict(run.result_json or {})
+        tracking = dict(result_json.get("citation_tracking") or {})
+        tracking.update(
+            {
+                "source_run_id": run.id,
+                "tracked_work_count": 0,
+                "cited_work_count": 0,
+                "citation_count": 0,
+                "citing_prompt_count": 0,
+                "skip_reason": None,
+                "last_error": None,
+                "dispatch_token": None,
+                "dispatch_state": None,
+                "dispatch_owned_at": None,
+                "dispatch_queued_at": None,
+                "dispatch_claimed_at": None,
+            }
+        )
+        result_json["citation_tracking"] = tracking
+        run.result_json = result_json
+        db.commit()
+    # fixture 的首次分析已同步生成 Dashboard 数据；后续手工重跑按生产 broker
+    # 的异步语义只验证入队后的 pending 响应，不在请求线程再次执行完整分析。
+    monkeypatch.setattr(
+        "app.geo_monitoring.api.analysis.analyze_run.send", lambda _run_id: None
+    )
     return seeded
 
 
@@ -92,11 +136,7 @@ def test_manual_analyze_trigger(client, analyzed_run):
     assert body["code"] == 0
     assert body["data"]["queued"] is True
     assert body["data"]["analysis_status"] == "pending"
-    assert body["data"]["run_analysis_status"] in {
-        "completed",
-        "partial_success",
-        "skipped",
-    }
+    assert body["data"]["run_analysis_status"] == "pending"
 
 
 @pytest.mark.skip(reason="obsolete Answer/PlatformAnalysis path after Task 13 Observation cutover")
