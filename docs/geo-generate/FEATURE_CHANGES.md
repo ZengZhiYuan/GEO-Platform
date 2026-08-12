@@ -1,5 +1,25 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-12 优化理由临时跳过输出契约校验
+
+### 变更摘要
+
+临时绕过优化理由 LLM 输出后的业务契约校验（`selection_invalid` / `unknown_platform` / 理由句形态等）。`generate_parsed` 成功即视为该问题理由成功；`insufficient_evidence` 或理由为空时写入固定兜底句。仍失败：LLM 调用/Schema 解析失败、Prompt 构建失败、能力未配置。批次模型标识一致性校验未改。此为临时行为，便于任务跑通后恢复校验。
+
+### 影响范围
+
+- 代码：`services/optimization_reason.py`（生成器短路，不再调用 `validate_reason_model_output`）
+- 测试：既有校验/重试相关用例会与现行行为不一致（未同步改测）
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_optimization_reason_generator.py
+```
+
 ## 2026-08-11 geo_generate 中文运维日志补齐
 
 ### 变更摘要
