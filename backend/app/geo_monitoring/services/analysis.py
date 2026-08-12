@@ -568,6 +568,19 @@ def begin_run_analysis(db: Session, run_id: int) -> MonitorRun:
             status_code=409,
         )
 
+    # 补录活动期间（queued/running）拦截：行锁内与补录认领互斥，旧分析消息
+    # 不得在补录期间启动，避免基于补录前快照的分析结果覆盖补录后数据（P0）
+    from app.geo_monitoring.services.collection_backfill import (
+        collection_backfill_is_active,
+    )
+
+    if collection_backfill_is_active(run):
+        raise BusinessException(
+            message="采集补录正在进行，暂不可触发分析",
+            code=40911,
+            status_code=409,
+        )
+
     now = now_store()
     run.analysis_status = "running"
     # 立即落一条 orchestrator 执行记录，保证 running 状态可观测、可做 stale 判断

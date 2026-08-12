@@ -238,10 +238,16 @@ def auth_enabled_client(session_factory, monkeypatch):
     )
     try:
         with TestClient(app, raise_server_exceptions=False) as test_client:
+            from app.core.id_generator_runtime import initialize_id_generator
+
+            initialize_id_generator(session_factory)
             yield test_client
     finally:
+        from app.core.id_generator_runtime import shutdown_id_generator
+
         app.dependency_overrides.clear()
         collection_service.reset_runtime()
+        shutdown_id_generator()
         get_settings.cache_clear()
 
 
