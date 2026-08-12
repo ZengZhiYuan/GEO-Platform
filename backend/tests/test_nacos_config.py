@@ -328,6 +328,7 @@ def test_ready_nacos_failure_response_is_redacted(client, monkeypatch):
             APP_ENV="test",
             NACOS_ENABLED=True,
             NACOS_SERVER_ADDRESSES="nacos.test:8848",
+            HTTP_REQUEST_LOG_ENABLED=False,
         ),
     )
     monkeypatch.setattr(
