@@ -2,6 +2,7 @@
 
 from enum import StrEnum
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
@@ -154,7 +155,18 @@ def delete_project(db: Session, project_id: int) -> None:
     from app.geo_monitoring.services import collection as collection_service
     from app.geo_monitoring.services import runs as run_service
 
-    project = get_project(db, project_id)
+    visible_project = get_project(db, project_id)
+    project = db.execute(
+        select(MonitorProject)
+        .where(
+            MonitorProject.id == visible_project.id,
+            MonitorProject.is_deleted.is_(False),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if project is None:
+        raise BusinessException(message="监测项目不存在", code=40400)
     now = now_store()
     stop_jobs: list[tuple[int, dict[str, list[str | None]]]] = []
     try:

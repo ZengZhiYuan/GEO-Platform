@@ -5,7 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
@@ -267,48 +267,24 @@ def refresh_run_aggregation(db: Session, run: MonitorRun) -> MonitorRun:
 
 def on_observation_terminal(db: Session, run_id: int) -> None:
     """Observation 进入终态后刷新 Run 计数与聚合状态。"""
-    run = run_repo.get_by_id(db, run_id)
-    if run is None or run.is_deleted:
+    run = db.execute(
+        select(MonitorRun)
+        .where(
+            MonitorRun.id == run_id,
+            MonitorRun.is_deleted.is_(False),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if (
+        run is None
+        or run.status == "cancelled"
+        or run.workflow_finalized_at is not None
+    ):
+        db.rollback()
         return
-    previous_status = run.status
     refresh_run_aggregation(db, run)
     db.commit()
-    if run.status in RUN_TERMINAL_STATUSES and previous_status not in RUN_TERMINAL_STATUSES:
-        from app.worker.actors.analysis import maybe_enqueue_run_analysis
-
-        maybe_enqueue_run_analysis(run_id, db=db)
-
-
-def retrigger_run_analysis_after_recovery(db: Session, run_id: int) -> bool:
-    """晚到结果回填后，对「已终态且已有有效答案」的 run 重新触发分析（force 重算）。
-
-    与 Observation 终态事件的首次终态过渡入队互补：当第三方结果晚到（callback/
-    repair）把因轮询上限误判失败的采集恢复为 success 时，run 通常早已终态、
-    分析已落 skipped/completed/partial_success，首次过渡不会再触发分析，因此需要 force
-    重算刷新洞察。
-
-    force 重算能力依赖 feat/geo-agent-analysis 的 ``maybe_enqueue_run_analysis(force=True)``
-    改造（见 docs/change-notes/analysis-reliability-dashboard-non-null.md），尚未合入本分支；
-    此处做版本兼容——签名支持 force 时带 ``force=True`` 调用，否则回退当前签名（对已分析
-    过的 run 为 no-op）。不在本分支重复实现分析触发逻辑。
-    """
-    run = run_repo.get_by_id(db, run_id)
-    if run is None or run.is_deleted:
-        return False
-    if run.status not in RUN_TERMINAL_STATUSES:
-        return False
-    if (run.valid_answer_count or 0) <= 0:
-        return False
-    from app.worker.actors.analysis import maybe_enqueue_run_analysis
-
-    try:
-        return maybe_enqueue_run_analysis(run_id, force=True, db=db)
-    except TypeError as exc:
-        # 仅吞掉 force 形参缺失的 TypeError；其他 TypeError 仍抛出。
-        if "force" in str(exc):
-            # TODO(analysis-reliability): geo-agent-analysis 合入 force 重算后移除兼容分支
-            return maybe_enqueue_run_analysis(run_id, db=db)
-        raise
 
 
 def _start_observation_collection(db: Session, run_id: int) -> None:
@@ -381,6 +357,24 @@ def create_run(db: Session, payload: RunCreate) -> MonitorRun:
     project, prompt_set, prompts, platforms, resolved_platform_codes = prepare_run_create(
         db, payload
     )
+    project = db.execute(
+        select(MonitorProject)
+        .where(
+            MonitorProject.id == project.id,
+            MonitorProject.is_deleted.is_(False),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if project is None:
+        raise BusinessException(message="监测项目不存在", code=40400)
+    blocking_run = find_blocking_project_run(db, project.id)
+    if blocking_run is not None:
+        raise BusinessException(
+            message="同一项目存在未结束的运行",
+            code=40910,
+            status_code=409,
+        )
     molizhishu_mappings = load_molizhishu_platform_mappings(db)
     provider_mode_by_platform = _resolve_run_provider_modes(
         project, payload, resolved_platform_codes, molizhishu_mappings
@@ -396,6 +390,8 @@ def create_run(db: Session, payload: RunCreate) -> MonitorRun:
         status="pending",
         collection_status="pending",
         analysis_status="skipped",
+        workflow_mode="collection_only",
+        citation_tracking_status="pending",
         report_status="skipped",
         collection_source=payload.collection_source.value,
         aidso_thinking_enabled_by_platform={},
@@ -410,7 +406,7 @@ def create_run(db: Session, payload: RunCreate) -> MonitorRun:
     run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
     run.normalization_version = CURRENT_NORMALIZATION_VERSION
     run.metric_version = CURRENT_METRIC_VERSION
-    run.fact_integrity_status = "pending"
+    run.fact_integrity_status = None
     stamp_tenant_fields(run)
     try:
         run_repo.add_run(db, run)
@@ -527,6 +523,37 @@ def list_runs(
     return items, total
 
 
+def _active_run_workflow_condition():
+    """Single SQL predicate for a Run that still owns its project's workflow slot."""
+    return or_(
+        MonitorRun.status.notin_(RUN_TERMINAL_STATUSES),
+        MonitorRun.analysis_status.in_(("pending", "running")),
+        MonitorRun.citation_tracking_status.in_(("pending", "running")),
+    )
+
+
+def find_blocking_project_run(
+    db: Session,
+    project_id: int,
+    *,
+    exclude_run_id: int | None = None,
+) -> MonitorRun | None:
+    """Return the project Run whose workflow still owns the active slot."""
+    conditions = [
+        MonitorRun.project_id == project_id,
+        MonitorRun.is_deleted.is_(False),
+        _active_run_workflow_condition(),
+    ]
+    if exclude_run_id is not None:
+        conditions.append(MonitorRun.id != exclude_run_id)
+    return db.execute(
+        select(MonitorRun)
+        .where(*conditions)
+        .order_by(MonitorRun.created_at.desc(), MonitorRun.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+
+
 # 旧查询任务模型已由 Observation 事实矩阵取代；恒空存根（保留 run 存在性校验）
 def list_query_tasks(
     db: Session,
@@ -547,8 +574,16 @@ def cancel_active_runs_for_project(
     *,
     now,
 ) -> list[tuple[int, dict[str, list[str | None]]]]:
-    """取消项目下未终态运行（不提交），返回需在事务外调度的模力指数 stop 任务。"""
+    """Close every active project workflow without committing.
+
+    The caller already owns the Project row lock. This function locks all Runs
+    selected by the same full-workflow predicate used by Run creation, in a
+    deterministic order, before touching any child collection rows.
+    """
     from app.geo_monitoring.services import collection as collection_service
+    from app.geo_monitoring.services.run_citation_tracking import (
+        mark_tracking_skipped,
+    )
 
     runs = list(
         db.execute(
@@ -556,54 +591,110 @@ def cancel_active_runs_for_project(
             .where(
                 MonitorRun.project_id == project_id,
                 MonitorRun.is_deleted.is_(False),
-                MonitorRun.status.notin_(RUN_TERMINAL_STATUSES),
+                _active_run_workflow_condition(),
             )
+            .order_by(MonitorRun.id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         .scalars()
         .all()
     )
     stop_jobs: list[tuple[int, dict[str, list[str | None]]]] = []
     for run in runs:
+        collection_active = run.status not in RUN_TERMINAL_STATUSES
         stop_targets: dict[str, list[str | None]] = {}
-        if run.collection_source == "molizhishu":
+        if collection_active and run.collection_source == "molizhishu":
             stop_targets = collection_service.collect_molizhishu_run_stop_targets(
                 db, run.id
             )
-        terminal_batch_statuses = collection_service.TERMINAL_BATCH_STATUSES
-        active_batches = list(
-            db.execute(
-                select(ProviderBatch)
-                .where(
-                    ProviderBatch.run_id == run.id,
-                    ProviderBatch.status.notin_(terminal_batch_statuses),
-                    ProviderBatch.is_deleted.is_(False),
+        if collection_active:
+            terminal_batch_statuses = collection_service.TERMINAL_BATCH_STATUSES
+            active_batches = list(
+                db.execute(
+                    select(ProviderBatch)
+                    .where(
+                        ProviderBatch.run_id == run.id,
+                        ProviderBatch.status.notin_(terminal_batch_statuses),
+                        ProviderBatch.is_deleted.is_(False),
+                    )
+                    .order_by(ProviderBatch.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
-                .with_for_update()
+                .scalars()
+                .all()
             )
-            .scalars()
-            .all()
-        )
-        for batch in active_batches:
-            batch.status = "cancelled"
-            batch.completed_at = now
+            for batch in active_batches:
+                batch.status = "cancelled"
+                batch.completed_at = now
 
-        run.status = "cancelled"
-        run.collection_status = "cancelled"
-        run.completed_at = now
-        run.finished_at = now
-        db.flush()
-        refresh_run_aggregation(db, run)
+            run.status = "cancelled"
+            run.collection_status = "cancelled"
+            run.completed_at = now
+            run.finished_at = now
+            db.flush()
+            refresh_run_aggregation(db, run)
+
+        if run.analysis_status in {"pending", "running"}:
+            run.analysis_status = "skipped"
+        if run.citation_tracking_status in {"pending", "running"}:
+            mark_tracking_skipped(db, run, "run_cancelled")
         if stop_targets:
             stop_jobs.append((run.id, stop_targets))
+    db.flush()
     return stop_jobs
 
 
 # 取消运行：置 Run/ProviderBatch 终态并刷新聚合
 def cancel_run(db: Session, run_id: int) -> MonitorRun:
-    run = get_run(db, run_id)
-    if run.status in RUN_TERMINAL_STATUSES:
+    visible_run = get_run(db, run_id)
+    project = db.execute(
+        select(MonitorProject)
+        .where(
+            MonitorProject.id == visible_run.project_id,
+            MonitorProject.is_deleted.is_(False),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if project is None:
+        raise BusinessException(message="监测项目不存在", code=40400)
+    run = db.execute(
+        select(MonitorRun)
+        .where(
+            MonitorRun.id == run_id,
+            MonitorRun.project_id == project.id,
+            MonitorRun.is_deleted.is_(False),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if run is None:
+        raise BusinessException(message="监测运行不存在", code=40400)
+
+    if run.status == "cancelled" or (
+        run.status in RUN_TERMINAL_STATUSES
+        and run.workflow_finalized_at is not None
+    ):
         refresh_run_aggregation(db, run)
+        db.commit()
+        db.refresh(run)
+        return run
+
+    from app.geo_monitoring.services.run_citation_tracking import (
+        mark_tracking_skipped,
+    )
+
+    if run.status in RUN_TERMINAL_STATUSES:
+        now = now_store()
+        run.status = "cancelled"
+        run.analysis_status = "skipped"
+        run.report_status = "skipped"
+        mark_tracking_skipped(db, run, "run_cancelled")
+        result_json = dict(run.result_json or {})
+        result_json["workflow_cancel"] = {"cancelled_at": now.isoformat()}
+        run.result_json = result_json
         db.commit()
         db.refresh(run)
         return run
@@ -619,6 +710,9 @@ def cancel_run(db: Session, run_id: int) -> MonitorRun:
     now = now_store()
     run.status = "cancelled"
     run.collection_status = "cancelled"
+    run.analysis_status = "skipped"
+    run.report_status = "skipped"
+    mark_tracking_skipped(db, run, "run_cancelled")
     run.completed_at = now
     run.finished_at = now
     db.flush()
@@ -644,7 +738,30 @@ def stop_monitoring(db: Session, run_id: int) -> dict:
     - 取消后对 run 及其全部关联数据软删除（``is_deleted=True``），不再进入分析与报告；
     - taskId 收集覆盖 ``ProviderBatch.provider_task_id``。
     """
-    run = get_run(db, run_id)
+    visible_run = get_run(db, run_id)
+    project = db.execute(
+        select(MonitorProject)
+        .where(
+            MonitorProject.id == visible_run.project_id,
+            MonitorProject.is_deleted.is_(False),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if project is None:
+        raise BusinessException(message="监测项目不存在", code=40400)
+    run = db.execute(
+        select(MonitorRun)
+        .where(
+            MonitorRun.id == run_id,
+            MonitorRun.project_id == project.id,
+            MonitorRun.is_deleted.is_(False),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if run is None:
+        raise BusinessException(message="监测运行不存在", code=40400)
     if not (run.status == "collecting" and run.collection_status == "running"):
         raise BusinessException(
             message="当前运行不在采集阶段，无法停止监测",
@@ -660,44 +777,92 @@ def stop_monitoring(db: Session, run_id: int) -> dict:
 
     from app.geo_monitoring.services import collection as collection_service
 
-    # 先收集 provider stop 目标（仅读 DB，不做外部 HTTP），再在事务内停止/软删除
-    targets = collection_service.collect_molizhishu_run_stop_targets(db, run_id)
-
     now = now_store()
     terminal_batch_statuses = collection_service.TERMINAL_BATCH_STATUSES
 
-    # 取消未终态 ProviderBatch
-    active_batches = list(
+    # 共同屏障顺序：Project -> Run -> ProviderBatch/Observation -> Attempt。
+    batches = list(
         db.execute(
             select(ProviderBatch)
             .where(
                 ProviderBatch.run_id == run_id,
-                ProviderBatch.status.notin_(terminal_batch_statuses),
                 ProviderBatch.is_deleted.is_(False),
             )
+            .order_by(ProviderBatch.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         .scalars()
         .all()
     )
+    from app.geo_monitoring.observation_models import CollectionAttempt, Observation
+
+    observations = list(
+        db.execute(
+            select(Observation)
+            .where(Observation.run_id == run_id)
+            .order_by(Observation.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        .scalars()
+        .all()
+    )
+    observation_by_id = {observation.id: observation for observation in observations}
+    attempts = list(
+        db.execute(
+            select(CollectionAttempt)
+            .where(CollectionAttempt.observation_id.in_(observation_by_id))
+            .order_by(CollectionAttempt.observation_id, CollectionAttempt.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        .scalars()
+        .all()
+    ) if observation_by_id else []
+
+    # 锁后收集 provider stop 目标，确保 worker-wins 时读取最新 taskId。
+    targets: dict[str, list[str | None]] = {}
+    for batch in batches:
+        if (
+            batch.status not in terminal_batch_statuses
+            and isinstance(batch.provider_task_id, str)
+            and batch.provider_task_id.strip()
+        ):
+            targets.setdefault(batch.provider_task_id.strip(), [])
+    for attempt in attempts:
+        observation = observation_by_id.get(attempt.observation_id)
+        if (
+            observation is not None
+            and observation.status in {"pending", "running"}
+            and isinstance(attempt.provider_task_id, str)
+            and attempt.provider_task_id.strip()
+        ):
+            targets.setdefault(attempt.provider_task_id.strip(), []).append(
+                attempt.provider_subtask_id
+            )
+
+    active_batches = [
+        batch for batch in batches if batch.status not in terminal_batch_statuses
+    ]
     for batch in active_batches:
         batch.status = "cancelled"
         batch.completed_at = now
 
     # 事实矩阵 Observation 不做软删除/状态改写：run 软删除即停止门禁，后续
     # worker / 轮询 / callback 一律按 run 软删除跳过写入（见 collection 写入路径守卫）。
-    from app.geo_monitoring.observation_models import Observation
-
-    affected_observation_count = db.execute(
-        select(func.count())
-        .select_from(Observation)
-        .where(Observation.run_id == run_id)
-    ).scalar_one()
+    affected_observation_count = len(observations)
 
     # run 进入 cancelled，分析与报告阶段标记 skipped，不再推进
     run.status = "cancelled"
     run.collection_status = "cancelled"
     run.analysis_status = "skipped"
     run.report_status = "skipped"
+    from app.geo_monitoring.services.run_citation_tracking import (
+        mark_tracking_skipped,
+    )
+
+    mark_tracking_skipped(db, run, "run_cancelled")
     run.completed_at = now
     run.finished_at = now
     db.flush()
@@ -707,7 +872,6 @@ def stop_monitoring(db: Session, run_id: int) -> dict:
     run.is_deleted = True
     run.deleted_at = now
     db.commit()
-    db.refresh(run)
 
     # 事务提交后再后台调度模力指数 stop，不阻塞 API；失败仅记日志，本地状态不变
     provider_stop_scheduled = False

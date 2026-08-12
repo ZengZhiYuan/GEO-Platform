@@ -6,7 +6,7 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 
 - 当前业务 API 前缀：`/api/geo-monitoring`
 - 兼容业务 API 前缀：`/api/v1/geo-monitoring`
-- 当前 Alembic head：`geo_monitoring_0030_covering`
+- 当前 Alembic head：`geo_monitoring_0045`
 - 默认配置文件：仓库根目录 `.env`
 - 报告默认目录：本地 `./data/reports`，容器内 `/app/backend/data/reports`
 
@@ -16,9 +16,9 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 - 监测配置：目标品牌、竞品、品牌别名、核心词、Prompt 词库、Prompt 集版本、监测设置、平台端元数据与展示字典。
 - AI 生成辅助：优先 Agent LLM 结构化生成品牌词、竞品和监测问题候选，支持按请求开启 `enable_thinking`；失败或未配置时规则兜底，候选结果不自动落库。
 - 平台采集：支持豆包、通义千问、腾讯元宝、DeepSeek、Kimi 官方 Adapter，以及 `collection_source=molizhishu` 的模力指数第三方采集（11 个 `molizhishu_*` 平台端、ProviderBatch、回调与轮询兜底）。历史 Aidso 数据只读兼容，新建 Run 不再接受 `collection_source=aidso`。
-- 异步运行：创建监测运行时预创建 Observation 事实矩阵（`Run × Prompt × Platform`，冻结 `fact_schema_version`），由 Dramatiq worker 消费 `collection`、`analysis`、`report`、`analytics_cache` 队列；支持轻量进度轮询、普通取消和模力指数采集阶段停止监测，手工触发分析会入队并返回 `queued=true`。确定性页面读取通过 EligibleRunScope 排除未就绪 Run，并只在事实/指标/Prompt 集版本兼容的 cohort 内按项目本地日选择符合条件的 Run；可选独立 Redis 预热近 7/30 天标准页面结果（默认关闭）。
+- 异步运行：创建监测运行时预创建 Observation 事实矩阵（`Run × Prompt × Platform`，冻结 `fact_schema_version`），由 Dramatiq worker 消费 `collection`、`analysis`、`work_tracking`、`report`、`analytics_cache` 队列；自然采集终态只刷新计数，调用方完成其他项目前置流程后调用 finalize，才写持久化屏障并推进分析。支持轻量进度轮询、普通取消和模力指数采集阶段停止监测。确定性页面读取通过 EligibleRunScope 排除未就绪 Run，并只在事实/指标/Prompt 集版本兼容的 cohort 内按项目本地日选择符合条件的 Run；可选独立 Redis 预热近 7/30 天标准页面结果（默认关闭）。
 - 分析指标：品牌可见度、提及率、首位率、平均排名、平台表现、Prompt 竞争力、引用来源、竞品表现、趋势快照等确定性指标。
-- Agent 洞察：采集/分析完成后可通过 LangGraph + OpenAI-compatible LLM 生成诊断和建议，并保留 Agent 执行审计。
+- Agent 洞察：项目流程收尾后可通过 LangGraph + OpenAI-compatible LLM 生成诊断和建议，并保留 Agent 执行审计。
 - 页面级聚合：数据大盘、AI 对话记录、竞品分析、信源引用分析等原型页面所需聚合接口。
 - 导出与报告：AI 对话记录 CSV、信源引用分析 CSV，以及 Markdown / 结构化 HTML / PDF 监测报告生成、HTML 预览、下载和删除；PDF 默认使用 Chromium，失败时可配置 ReportLab fallback。
 - 定时任务：APScheduler 独立进程轮询启用的 cron 计划并触发监测运行。
@@ -84,12 +84,13 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 | Prompt | `/prompt-library`、`/projects/{project_id}/prompt-sets`、`/prompt-sets/{id}/prompts`、`/prompt-sets/{id}/activate` |
 | 平台与字典 | `/platforms`、`/platform-endpoints`、`/prompt-types`、`/source-types`、`/benchmarks` |
 | AI 生成 | `/ai/brand-words:generate`、`/ai/competitors:generate`、`/ai/questions:generate`、`/projects/{project_id}/ai/*:generate` |
-| 运行与任务 | `/runs`、`/runs/{run_id}`、`/runs/{run_id}/progress`、`/runs/{run_id}/cancel`、`/runs/{run_id}/stop-monitoring`、`/runs/{run_id}/retry-failed`、`/runs/{run_id}/query-tasks`（兼容存根，恒空列表） |
+| 运行与任务 | `/runs`、`/runs/{run_id}`、`/runs/{run_id}/progress`、`/runs/{run_id}/finalize`、`/runs/{run_id}/cancel`、`/runs/{run_id}/stop-monitoring`、`/runs/{run_id}/retry-failed`、`/runs/{run_id}/query-tasks`（兼容存根，恒空列表） |
 | 分析与看板 | `/runs/{run_id}/analyze`、`/runs/{run_id}/analysis`、`/projects/{project_id}/dashboard`、`/projects/{project_id}/dashboard/overview`、`/projects/{project_id}/trends` |
 | 页面级聚合 | `/projects/{project_id}/conversation-questions`、`/competitor-analysis`、`/source-analysis` |
 | 导出 | `/conversation-questions/export`、`/source-analysis/export` |
 | 调度 | `/projects/{project_id}/schedules`、`/schedules/{id}/enable`、`/disable`、`/trigger` |
 | 报告 | `POST /runs/{run_id}/reports`、`GET /reports/{report_id}/download`、`DELETE /reports/{report_id}` |
+| 作品引用追踪 | `/projects/{project_id}/citation-tracking` 下的概览、作品、引用证据、Run 状态与 `/runs/{run_id}/trigger` |
 
 接口返回统一使用：
 
@@ -185,10 +186,17 @@ geo_monitoring_0001
   -> geo_monitoring_0028
   -> geo_monitoring_0029
   -> geo_monitoring_0030
-  -> geo_monitoring_0030_covering (head)
+  -> geo_monitoring_0030_covering
+  -> geo_monitoring_0031 ... geo_monitoring_0040
+  -> geo_generate_0006
+  -> geo_monitoring_0041
+  -> geo_monitoring_0042
+  -> geo_monitoring_0043
+  -> geo_monitoring_0044
+  -> geo_monitoring_0045 (head)
 ```
 
-空库和已有数据库都必须通过 Alembic 升级，并以 `alembic heads` 的输出为准。`docs/geo-platform_schema.sql` 是不包含 Observation 新事实 schema 的历史空库快照，不代表当前 head，也不能替代 Alembic 迁移。
+空库和已有数据库都必须通过 Alembic 升级，并以 `alembic heads` 的输出为准；仓库不再以历史全量建表 SQL 作为当前结构事实，也不能用 SQL 快照替代 Alembic 迁移。
 
 ### 3. 启动 API
 
@@ -208,14 +216,16 @@ cd backend
 
 ```powershell
 cd backend
-.\.venv\Scripts\dramatiq.exe app.worker.actors.collection app.worker.actors.analysis app.worker.actors.report `
-  -Q collection analysis report --processes 2 --threads 1
+.\.venv\Scripts\dramatiq.exe app.worker.actors.collection app.worker.actors.analysis `
+  app.worker.actors.work_tracking app.worker.actors.report `
+  -Q collection analysis work_tracking report --processes 2 --threads 1
 ```
 
-worker 消费三类队列：
+worker 消费以下队列：
 
 - `collection`：执行单个 Observation 采集（每次真实尝试创建新 Attempt），可按平台失败隔离和重试；模力指数走 ProviderBatch 提交与回调/轮询兜底。
 - `analysis`：生成确定性指标快照和 Agent 洞察。
+- `work_tracking`：分析与事实完整性通过后，执行 Run 级作品引用确定性匹配；也承载独立的作品链接检查任务。
 - `report`：生成报告文件。
 - `optimization_analysis`：生成文章工作台每周优化分析批次与单项目分析；优化理由 LLM（`GEO_GENERATE_OPTIMIZATION_REASON_ENABLED`）由 `worker-geo-generate` 与骨架分析、文章生成队列一并消费，不新增独立 Worker 进程配置。输入超限、证据不足或两次生成失败会使整个优化分析批次失败。生产启用前必须通过匿名化真实模型评测。
 - `skeleton_analysis`：信源文章骨架分析（LangGraph ReAct Agent + Trafilatura→Playwright 两级抓取）。由 `worker-geo-generate` 与优化分析、文章生成队列一并消费；复用本地 Playwright 基础镜像中的 Chromium。推荐 `--processes 1 --threads 1`；提升吞吐优先增加 Worker 进程/副本，不提高单 run Playwright 并发（`GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY`）。Scheduler 每日 03:00（Asia/Shanghai）投递批次扫描；项目级触发间隔由 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30）数据幂等判定。真实 LLM/网络 smoke 须用户显式授权。
@@ -231,6 +241,10 @@ worker 消费三类队列：
 # 分析 worker：确定性指标与 Agent LLM 洞察
 .\.venv\Scripts\dramatiq.exe app.worker.actors.analysis `
   -Q analysis --processes 1 --threads 1
+
+# 作品引用追踪与链接检查 worker
+.\.venv\Scripts\dramatiq.exe app.worker.actors.work_tracking `
+  -Q work_tracking --processes 1 --threads 4
 
 # 报告 worker：异步报告生成/清理任务
 .\.venv\Scripts\dramatiq.exe app.worker.actors.report `
@@ -317,13 +331,15 @@ POST /api/geo-monitoring/runs/{run_id}/stop-monitoring
 
 `stop-monitoring` 仅适用于 `collection_source=molizhishu` 且仍在采集中的运行。调用后会取消并软删除该运行及关联业务数据、阻断分析和报告，并在本地事务提交后异步请求第三方停止任务；已分配的第三方子任务仍可能完成并计费。普通 `cancel` 不执行上述软删除语义。
 
-触发 Agent 分析：
+整个项目的采集及其他前置流程都结束后，调用唯一正常推进入口：
 
 ```http
-POST /api/geo-monitoring/runs/{run_id}/analyze
+POST /api/geo-monitoring/runs/{run_id}/finalize
 ```
 
-该接口会校验 `AGENT_LLM_*` 后投递到 `analysis` 队列，返回 `queued=true`；调用方应轮询 `GET /api/geo-monitoring/runs/{run_id}` 或 `GET /api/geo-monitoring/runs/{run_id}/analysis`，等待 `analysis_status=completed` 后再展示洞察或生成报告。
+finalize 先确认 Observation、Attempt、ProviderBatch 与 Run 采集状态均已终态；若仍有 pending/running 前置任务则返回 `40910`。检查通过后首次写入 `workflow_finalized_at`，冻结该 Run 的采集事实，并幂等投递分析。调用方应轮询 `GET /api/geo-monitoring/runs/{run_id}` 或 `GET /api/geo-monitoring/runs/{run_id}/analysis`，等待 `analysis_status=completed/partial_success` 后再展示洞察或生成报告；事实完整性通过后会自动推进作品引用追踪。启用作品引用追踪时，生产 business-loop 还会等待该 Run 的追踪状态进入 `completed`，`failed/skipped` 均视为闭环失败。
+
+`POST /api/geo-monitoring/runs/{run_id}/analyze` 只用于已 finalize Run 的手工重跑或恢复，不能绕过收尾屏障。作品引用追踪 failed 时，可调用 `POST /api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}/trigger` 显式重试。
 
 ## 报告生成与下载
 
@@ -382,7 +398,7 @@ GET /api/geo-monitoring/projects/{project_id}/reports?report_type=weekly&status=
 
 `docker-compose.yml` 只编排后端 API、Dramatiq worker 和 APScheduler scheduler，不启动 PostgreSQL、Redis、Nacos。生产建议将 Dramatiq worker 拆分为 `worker-collection`、`worker-work-tracking`、`worker-analysis`、`worker-report`、`worker-analytics-cache`、`worker-geo-generate` 等服务；如部署文件尚未拆分，可继续使用 all-in-one `worker` 服务临时过渡（作品链接检查、analytics cache / GEO 生成队列仍建议单独进程）。所有后端服务启用 Docker `init: true`，由容器 init 进程回收 Playwright/Chromium 等短生命周期子进程，避免业务进程承担 PID 1 reaper 职责。连接信息从根目录 `.env` 读取；现有 `REDIS_URL` 仅服务 Dramatiq / 凭证池，analytics 预热使用独立的 `ANALYTICS_CACHE_REDIS_*`。`worker-geo-generate` 复用同一 Playwright 基础镜像并消费 `optimization_analysis`、`skeleton_analysis` 与 `article_generation`；发布环境必须用出站网络策略禁止 RFC1918、loopback、link-local 和云元数据地址，作为抓取 SSRF 防护的运维补充。
 
-**Playwright 本地基础镜像：** 无 Registry 环境必须先在实际 Docker 构建节点准备 `geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1`。该低频基础镜像固化 Playwright、Chromium Headless Shell、系统 Chromium 依赖、中文字体、`gosu` 和 `appuser`；日常业务构建不再访问 Playwright CDN。Jenkins 构建前会检查该镜像，缺失时明确失败，不自动下载或回退。首次构建、仓库外备份、恢复和升级步骤见 [Playwright 本地基础镜像运维手册](./docs/Playwright本地基础镜像运维手册.md)。
+**Playwright 本地基础镜像：** 无 Registry 环境必须先在实际 Docker 构建节点准备 `geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1`。该低频基础镜像固化 Playwright、Chromium Headless Shell、系统 Chromium 依赖、中文字体、`gosu` 和 `appuser`；日常业务构建不再访问 Playwright CDN。Jenkins 构建前会检查该镜像，缺失时明确失败，不自动下载或回退。首次构建、仓库外备份、恢复和升级步骤见 [Playwright 本地基础镜像运维手册](./docs/geo-monitor/Playwright本地基础镜像运维手册.md)。
 
 **发布前：** 备份数据库和报告目录；确认 `.env` 中 `APP_ENV=prod`、`DRAMATIQ_BROKER=redis`、Agent LLM 与需启用的平台开关已显式配置（未启用的官方平台保持 `*_ENABLED=false`；Nacos 不可用时设 `NACOS_ENABLED=false` 使用本地 `.env` 兜底）。生产还必须显式配置 `OSS_BASE_URL` 与 `OSS_CLIENT_ID` / `USERNAME` / `PASSWORD` / `RSA_PUBLIC_KEY`（`OSS_TENANT_ID` 默认 `000000`），否则新报告上链与生成域素材/图片 OSS 确认删除均无法工作，应用启动 fail-fast。
 
@@ -514,7 +530,7 @@ docker compose down
 | `SCHEDULER_POLL_SECONDS` | 调度计划同步周期 |
 | `NACOS_ENABLED` / `NACOS_*` | 可选配置中心连接 |
 | `COLLECTION_*` | 采集超时、重试、并发、模力指数轮询上限、原始响应保存开关 |
-| `WORK_CITATION_TRACKING_ENABLED` / `WORK_TRACKING_*` | 作品引用追踪总开关、导入导出容量和链接检查参数；链接检查必须使用声明具备 SSRF、DNS rebinding 与硬墙钟超时防护的受控代理。默认每 300 秒扫描 100 条，一天理论调度容量 28,800 条 |
+| `WORK_CITATION_TRACKING_ENABLED` / `WORK_TRACKING_*` | 作品引用追踪总开关、导入导出容量和链接检查参数；链接检查默认关闭，可使用具备 SSRF/DNS rebinding/硬墙钟防护的受控代理，或显式开启无隔离的直连模式。直连仅流式读取 HTTP 状态与跳转头，应用层正文读取 0 字节。默认每 300 秒扫描 100 条，一天理论调度容量 28,800 条 |
 | `COLLECTION_WORKER_*` / `WORK_TRACKING_WORKER_*` / `ANALYSIS_WORKER_*` / `REPORT_WORKER_*` / `ANALYTICS_CACHE_WORKER_*` / `GEO_GENERATE_WORKER_*` | 生产拆分 worker 的进程数和线程数；作品链接检查默认 1 进程/4 线程，analytics-cache / geo-generate 默认 1/1；本地 all-in-one worker 可继续使用 `WORKER_PROCESSES` / `WORKER_THREADS` |
 | `GEO_GENERATE_SKELETON_*` | 信源文章骨架分析：Top N、窗口天数、定时批次项目级间隔（`GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS` 默认 30）、Agent/分类并发与批大小、抓取与 Playwright 超时/并发、HTML 字节与正文字符上限、步数上限、可选 Chromium 路径与模型覆盖（空则回退 `GEO_GENERATE_LLM_MODEL`）；见 `.env.example` |
 | `DOUBAO_*` / `QWEN_*` / `YUANBAO_*` / `DEEPSEEK_*` / `KIMI_*` | 官方平台 Adapter 开关、模型、密钥或凭证 |
@@ -543,10 +559,10 @@ docker compose down
 
 ### Observation 统一事实模型与 Contract 完成（2026-08-05 起）
 
-- **迁移顺序**：`geo_monitoring_0029`（Expand）→ `geo_monitoring_0030` / `geo_monitoring_0030_covering`（Cutover 与 covering indexes）→ `geo_monitoring_0031`（Contract）→ 后续增量迁移 → `geo_monitoring_0040`（LLM repair 诊断字段）→ `geo_generate_0006`（Worker 错误摘要 JSON 化）→ `geo_monitoring_0041`（作品库存、URL 别名与引用哈希字段）→ `geo_monitoring_0042`（可重试的并发匹配/复查索引）。0031 为破坏性迁移且 downgrade 不可用；当前唯一 head 为 **`geo_monitoring_0042`**。
+- **迁移顺序**：`geo_monitoring_0029`（Expand）→ `geo_monitoring_0030` / `geo_monitoring_0030_covering`（Cutover 与 covering indexes）→ `geo_monitoring_0031`（Contract）→ 后续增量迁移 → `geo_monitoring_0040`（LLM repair 诊断字段）→ `geo_generate_0006`（Worker 错误摘要 JSON 化）→ `geo_monitoring_0041`（作品库存、URL 别名与引用哈希字段）→ `geo_monitoring_0042`（可重试的并发匹配/复查索引）→ `geo_monitoring_0043`（Run 收尾屏障与引用追踪阶段状态）→ `geo_monitoring_0044`（新作品默认正常）→ `geo_monitoring_0045`（Run 工作流模式）。0031 为破坏性迁移且 downgrade 不可用；当前唯一 head 为 **`geo_monitoring_0045`**。
 - **事实模型**：Observation 为唯一事实来源（`Run × Prompt × Platform` 矩阵 + CollectionAttempt 尝试 + 完整性门禁）；`GEO_FACT_WRITE_ENABLED` 开关已删除（Cutover 已完成，不再存在旧路径）。
 - **备份与回滚**：生产升级前必须备份数据库与报告目录；应用回滚不默认 downgrade 数据库。
-- **作品引用追踪上线门禁**：测试环境先升级到 0042，再以 `backend\.venv\Scripts\python.exe backend\scripts\backfill_observation_citation_url_hash.py` 只读 dry-run；经审批后才允许追加 `--apply`，完成后再次 dry-run 并确认 `remaining=0`。在回填、对账和容量验收前保持 `WORK_CITATION_TRACKING_ENABLED=false`。这些命令会使用当前 `DATABASE_URL`，本次代码审核未执行它们。
+- **作品引用追踪上线门禁**：测试环境先升级到当前 Alembic head，再以 `backend\.venv\Scripts\python.exe backend\scripts\backfill_observation_citation_url_hash.py` 只读 dry-run；经审批后才允许追加 `--apply`，完成后再次 dry-run 并确认 `remaining=0`。在回填、对账和容量验收前保持 `WORK_CITATION_TRACKING_ENABLED=false`。这些命令会使用当前 `DATABASE_URL`，本次代码审核未执行它们。
 - **生产部署时序**：测试环境验证 → 合并 main → 同步代码 → 备份 → 执行迁移/受控回填 → 部署服务。历史 Observation 事实回填已完成，旧回填脚本与服务已删除；完整部署手册见 `docs/change-notes/legacy-schema-contract.md`，作品追踪增量见 `docs/change-notes/work-citation-tracking-monitoring-domain.md`。
 
 ## 测试与验收
@@ -591,7 +607,7 @@ pytest 默认使用 SQLite、Stub broker、mock 平台 HTTP 和 Fake Agent LLM�
 | mock 回归 | `backend\.venv\Scripts\python.exe -m pytest -v backend\tests` | 自动化测试，不访问真实 provider |
 | preflight dry-run | `backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py` | 默认仅检查配置与 blocker，不产生费用 |
 | adapter-smoke | `backend\.venv\Scripts\python.exe backend\scripts\molizhishu_smoke_test.py --allow-paid-provider` | 单条模力指数 adapter 真实 HTTP，可能付费，不写业务库 |
-| business-loop | `backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py --business-loop --allow-paid-provider` | 经 API 创建 `collection_source=molizhishu` Run，等待 worker、分析、PDF 报告 |
+| business-loop | `backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py --business-loop --allow-paid-provider` | 经 API 创建 `collection_source=molizhishu` Run，等待采集终态，调用 finalize，等待分析完成；启用作品引用追踪时还要求 Run 追踪完成，最后生成 PDF 报告 |
 
 模力指数 adapter smoke（默认 dry-run，不加 `--allow-paid-provider` 不会调用真实 API）：
 
@@ -627,10 +643,12 @@ backend\.venv\Scripts\python.exe backend\scripts\run_api_full_test.py --release-
 2. `GET /api/geo-monitoring/ready` 确认数据库和 Redis ready。
 3. 创建项目、品牌、Prompt 集、平台配置。
 4. `POST /api/geo-monitoring/runs` 创建运行。
-5. Worker 日志能看到 `collection`、`analysis`、`report` 队列消费。
-6. `POST /api/geo-monitoring/runs/{run_id}/reports` 生成 `pdf`。
-7. 轮询 `GET /api/geo-monitoring/reports/{report_id}` 至 `status=completed`。
-8. `GET /api/geo-monitoring/reports/{report_id}/download` 能下载 PDF。
+5. 采集及调用方其他前置任务结束后，`POST /api/geo-monitoring/runs/{run_id}/finalize` 成功；未终态时应返回 `40910`。
+6. Worker 日志能看到 `collection`、`analysis`、`work_tracking`、`report` 队列消费。
+7. 轮询 Run 至 `analysis_status=completed/partial_success`；启用作品引用追踪时再确认 Run tracking 进入终态。
+8. `POST /api/geo-monitoring/runs/{run_id}/reports` 生成 `pdf`。
+9. 轮询 `GET /api/geo-monitoring/reports/{report_id}` 至 `status=completed`。
+10. `GET /api/geo-monitoring/reports/{report_id}/download` 能下载 PDF。
 
 前端仅在明确改动 `frontend/` 时验证：
 
@@ -645,15 +663,13 @@ npm run build
 当前行为以代码、自动化测试和 API 契约为准。生产发布、运行链路与产品使用优先从以下文档进入：
 
 - API 接口文档：[docs/API接口文档.md](./docs/API接口文档.md)
-- 采集生命周期：[docs/采集任务生命周期说明.md](./docs/采集任务生命周期说明.md)
-- 操作手册：[docs/AI应用监测平台操作手册.md](./docs/AI应用监测平台操作手册.md)
+- 采集生命周期：[docs/geo-monitor/采集任务生命周期说明.md](./docs/geo-monitor/采集任务生命周期说明.md)
+- 操作手册：[docs/geo-monitor/AI应用监测平台操作手册.md](./docs/geo-monitor/AI应用监测平台操作手册.md)
 - 线上整改计划：[docs/superpowers/plans/2026-06-30-production-readiness-remediation.md](./docs/superpowers/plans/2026-06-30-production-readiness-remediation.md)
 - 原型/API 映射：[docs/原型功能_API映射整合精简版.md](./docs/原型功能_API映射整合精简版.md)
 - 增量变更记录：[docs/change-notes/_integration-log.md](./docs/change-notes/_integration-log.md)
 - 作品引用追踪：[前端对接接口文档](./docs/geo-monitor/作品引用追踪前端对接接口文档.md)、[监测域变更记录](./docs/change-notes/work-citation-tracking-monitoring-domain.md)、[迁移设计](./docs/superpowers/specs/2026-08-10-work-citation-tracking-monitoring-domain-migration-design.md)
-- 远程空库建表指南：[docs/PostgreSQL远程建表操作文档_无需部署代码.md](./docs/PostgreSQL远程建表操作文档_无需部署代码.md)
-- 数据库 SQL 快照：[docs/geo-platform_schema.sql](./docs/geo-platform_schema.sql)
-- ER 图：[docs/ER图.md](./docs/ER图.md)
+- ER 图：[docs/geo-monitor/ER图.md](./docs/geo-monitor/ER图.md)
 - 代码审核要求：[docs/代码审核要求.md](./docs/代码审核要求.md)
 
 已删除的 MVP、接口缺口清单、旧版原型映射、阶段性开发说明与过期 spec / plan 不再作为当前开发依据；确需审计时通过 Git 历史局部追溯。

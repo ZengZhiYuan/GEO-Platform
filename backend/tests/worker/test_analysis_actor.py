@@ -9,6 +9,8 @@ from sqlalchemy import select
 
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
 from app.core.config import Settings
+from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
 from app.geo_monitoring.adapters.base import PlatformAnswer, PlatformCredential, PlatformQuery
 from app.geo_monitoring.adapters.key_pool import ApiKeyCredential, CredentialKeyPool
 from app.geo_monitoring.adapters.registry import AdapterRegistry
@@ -25,6 +27,7 @@ from app.geo_monitoring.services.runs import on_observation_terminal
 from app.worker.actors.analysis import analyze_run, maybe_enqueue_run_analysis
 from app.worker.actors.collection import collect_observation
 from tests.geo_monitoring.agents.test_graph import FakeLLMClient, _seed_run
+from tests.geo_monitoring.observation_factories import init_segment_ids
 
 
 def dispatch_observation(observation_id: int) -> None:
@@ -214,7 +217,7 @@ def _seed_collection_run(session_factory) -> dict:
         }
 
 
-def test_collection_terminal_auto_enqueues_analysis_once(
+def test_collection_terminal_only_refreshes_run_without_analysis_dispatch(
     collection_env, session_factory, monkeypatch
 ):
     seeded = _seed_collection_run(session_factory)
@@ -234,7 +237,7 @@ def test_collection_terminal_auto_enqueues_analysis_once(
         assert run.status == "completed"
         assert run.collection_status == "completed"
 
-    assert sent == [seeded["run_id"]]
+    assert sent == []
     assert maybe_enqueue_run_analysis(seeded["run_id"]) is False
 
 
@@ -245,6 +248,8 @@ def test_analyze_run_persists_fact_insight(collection_env, session_factory):
     init_segment_ids(session_factory)
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",))
+        db.get(MonitorRun, seeded["run_id"]).workflow_finalized_at = now_store()
+        db.commit()
 
     analyze_run.fn(seeded["run_id"])
 
@@ -275,7 +280,8 @@ def test_analyze_run_records_fact_insight_when_agent_llm_not_configured(
         seeded = _seed_run(db, platforms=("qwen",))
         run = db.get(MonitorRun, seeded["run_id"])
         run.status = "completed"
-        run.analysis_status = "skipped"
+        run.analysis_status = "pending"
+        run.workflow_finalized_at = now_store()
         db.commit()
 
     analyze_run.fn(seeded["run_id"])
@@ -317,7 +323,8 @@ def test_analyze_run_records_sanitized_error_on_unexpected_failure(
         seeded = _seed_run(db, platforms=("qwen",))
         run = db.get(MonitorRun, seeded["run_id"])
         run.status = "completed"
-        run.analysis_status = "skipped"
+        run.analysis_status = "pending"
+        run.workflow_finalized_at = now_store()
         db.commit()
 
     def _boom(*_args, **_kwargs):
@@ -335,6 +342,8 @@ def test_analyze_run_records_sanitized_error_on_unexpected_failure(
         run = db.get(MonitorRun, seeded["run_id"])
         assert run.analysis_status == "failed"
         assert run.error_message
+        assert run.citation_tracking_status == "skipped"
+        assert run.result_json["citation_tracking"]["skip_reason"] == "analysis_failed"
         assert "sk-test-should-not-persist" not in (run.error_message or "")
         assert (run.result_json or {}).get("analysis_error")
 
@@ -363,6 +372,8 @@ def test_trigger_run_analysis_enqueues_worker(client, session_factory, monkeypat
         run = db.get(MonitorRun, seeded["run_id"])
         run.status = "completed"
         run.analysis_status = "skipped"
+        run.workflow_finalized_at = now_store()
+        run.citation_tracking_status = "skipped"
         db.commit()
         run_id = seeded["run_id"]
 
@@ -376,7 +387,7 @@ def test_trigger_run_analysis_enqueues_worker(client, session_factory, monkeypat
     assert sent == [run_id]
 
 
-def test_on_observation_terminal_triggers_enqueue_when_run_becomes_terminal(
+def test_on_observation_terminal_only_refreshes_run_when_run_becomes_terminal(
     collection_env, session_factory, monkeypatch
 ):
     seeded = _seed_collection_run(session_factory)
@@ -396,11 +407,50 @@ def test_on_observation_terminal_triggers_enqueue_when_run_becomes_terminal(
         db.flush()
         on_observation_terminal(db, seeded["run_id"])
 
-    assert sent == [seeded["run_id"]]
+    assert sent == []
+
+
+def test_on_observation_terminal_does_not_overwrite_finalized_run(
+    collection_env, session_factory
+):
+    """Break caught: a late aggregation rewrites the frozen Run after finalize."""
+    from app.geo_monitoring.observation_models import Observation
+
+    seeded = _seed_collection_run(session_factory)
+    frozen = {
+        "status": "completed",
+        "collection_status": "completed",
+        "succeeded_tasks": 0,
+        "failed_tasks": 1,
+        "valid_answer_count": 0,
+    }
+    with session_factory() as db:
+        observation = db.get(Observation, seeded["observation_id"])
+        observation.status = "success"
+        observation.is_valid = True
+        observation.raw_text = "late"
+        run = db.get(MonitorRun, seeded["run_id"])
+        for key, value in frozen.items():
+            setattr(run, key, value)
+        run.workflow_finalized_at = now_store()
+        db.commit()
+
+    with session_factory() as db:
+        on_observation_terminal(db, seeded["run_id"])
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert {
+            key: getattr(run, key)
+            for key in frozen
+        } == frozen
 
 
 def test_begin_run_analysis_records_orchestrator_running(session_factory):
     """begin_run_analysis 立即写 analysis_orchestrator=running，避免 running 无执行记录。"""
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
     from app.geo_monitoring.services.analysis import (
         AgentExecution,
         begin_run_analysis,
@@ -408,6 +458,8 @@ def test_begin_run_analysis_records_orchestrator_running(session_factory):
 
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",))
+        db.get(MonitorRun, seeded["run_id"]).workflow_finalized_at = now_store()
+        db.commit()
 
     with session_factory() as db:
         begin_run_analysis(db, seeded["run_id"])
@@ -447,6 +499,9 @@ def _seed_terminal_run(
     auto_retry_count: int = 0,
 ) -> dict:
     """构造一个采集已终态的 run，便于 maybe_enqueue 行为测试。"""
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
     with session_factory() as db:
         seeded = _seed_run(
             db, platforms=("qwen",), with_valid_answers=valid > 0
@@ -455,6 +510,7 @@ def _seed_terminal_run(
         run.status = run_status
         run.collection_status = run_status
         run.analysis_status = analysis_status
+        run.workflow_finalized_at = now_store()
         run.valid_answer_count = valid
         if started_at_iso is not None or auto_retry_count:
             runtime: dict = {}
@@ -466,6 +522,140 @@ def _seed_terminal_run(
             run.result_json = result_json
         db.commit()
         return seeded
+
+
+def test_maybe_enqueue_requires_workflow_finalization(
+    session_factory, monkeypatch
+):
+    seeded = _seed_terminal_run(session_factory)
+    sent = _spy_send(monkeypatch)
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.workflow_finalized_at = None
+        db.commit()
+
+    enqueued = maybe_enqueue_run_analysis(seeded["run_id"], force=True)
+
+    assert enqueued is False
+    assert sent == []
+
+
+def test_maybe_enqueue_requires_terminal_collection_status(
+    session_factory, monkeypatch
+):
+    seeded = _seed_terminal_run(session_factory)
+    sent = _spy_send(monkeypatch)
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.collection_status = "running"
+        db.commit()
+
+    enqueued = maybe_enqueue_run_analysis(seeded["run_id"], force=True)
+
+    assert enqueued is False
+    assert sent == []
+
+
+def test_maybe_enqueue_locks_run_and_claims_only_once(
+    session_factory, monkeypatch
+):
+    from sqlalchemy import event
+
+    seeded = _seed_terminal_run(session_factory)
+    sent = _spy_send(monkeypatch)
+    observed_selects = []
+
+    with session_factory() as db:
+        def capture_statement(state):
+            if state.is_select:
+                observed_selects.append(state.statement)
+
+        event.listen(db, "do_orm_execute", capture_statement)
+        try:
+            first = maybe_enqueue_run_analysis(seeded["run_id"], db=db)
+            with pytest.raises(BusinessException) as exc_info:
+                maybe_enqueue_run_analysis(
+                    seeded["run_id"], db=db, force=True
+                )
+        finally:
+            event.remove(db, "do_orm_execute", capture_statement)
+
+    assert first is True
+    assert exc_info.value.code == 40910
+    assert sent == [seeded["run_id"]]
+    assert any(
+        getattr(statement, "_for_update_arg", None) is not None
+        for statement in observed_selects
+    )
+
+
+@pytest.mark.parametrize(
+    ("run_status", "collection_status", "analysis_status", "finalized"),
+    [
+        ("completed", "completed", "pending", False),
+        ("cancelled", "cancelled", "pending", True),
+        ("completed", "running", "pending", True),
+        ("completed", "completed", "completed", True),
+    ],
+)
+def test_begin_run_analysis_rejects_invalid_or_duplicate_claims(
+    session_factory,
+    run_status,
+    collection_status,
+    analysis_status,
+    finalized,
+):
+    from app.geo_monitoring.services.analysis import (
+        AgentExecution,
+        begin_run_analysis,
+    )
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+
+    seeded = _seed_terminal_run(
+        session_factory,
+        run_status=run_status,
+        analysis_status=analysis_status,
+    )
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.collection_status = collection_status
+        run.workflow_finalized_at = now_store() if finalized else None
+        db.commit()
+
+    with session_factory() as db:
+        claimed = begin_run_analysis(db, seeded["run_id"])
+
+    assert claimed is None
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.analysis_status == analysis_status
+        assert db.scalar(
+            select(AgentExecution.id).where(
+                AgentExecution.run_id == seeded["run_id"],
+                AgentExecution.agent_code == "analysis_orchestrator",
+            )
+        ) is None
+
+
+def test_analyze_run_duplicate_completed_message_is_noop(
+    session_factory, monkeypatch
+):
+    seeded = _seed_terminal_run(
+        session_factory,
+        analysis_status="completed",
+    )
+
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.resolve_agent_llm_client",
+        lambda: pytest.fail("duplicate message must not resolve an LLM client"),
+    )
+
+    analyze_run.fn(seeded["run_id"])
+
+    with session_factory() as db:
+        assert db.get(MonitorRun, seeded["run_id"]).analysis_status == "completed"
 
 
 def _spy_send(monkeypatch) -> list[int]:
@@ -556,6 +746,8 @@ def test_maybe_enqueue_marks_failed_when_auto_retries_exhausted(
         run = db.get(MonitorRun, seeded["run_id"])
         assert run.analysis_status == "failed"
         assert run.error_message
+        assert run.citation_tracking_status == "skipped"
+        assert run.result_json["citation_tracking"]["skip_reason"] == "analysis_failed"
 
 
 def test_partial_success_run_auto_enqueues_analysis(
@@ -611,6 +803,10 @@ def test_maybe_enqueue_force_reanalyzes_completed_run(
         valid=1,
     )
     sent = _spy_send(monkeypatch)
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.citation_tracking_status = "completed"
+        db.commit()
 
     enqueued = maybe_enqueue_run_analysis(seeded["run_id"], force=True)
 
@@ -619,6 +815,42 @@ def test_maybe_enqueue_force_reanalyzes_completed_run(
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
         assert run.analysis_status == "pending"
+        assert run.citation_tracking_status == "pending"
+
+
+def test_force_reanalysis_dispatch_failure_closes_reactivated_stages(
+    session_factory,
+):
+    """A broker failure must not leave the old Run owning the project forever."""
+    seeded = _seed_terminal_run(
+        session_factory,
+        run_status="completed",
+        analysis_status="completed",
+        valid=1,
+    )
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.citation_tracking_status = "completed"
+        db.commit()
+
+    def fail_dispatch(_run_id: int):
+        raise RuntimeError("broker unavailable")
+
+    with pytest.raises(RuntimeError, match="broker unavailable"):
+        maybe_enqueue_run_analysis(
+            seeded["run_id"],
+            dispatch=fail_dispatch,
+            force=True,
+        )
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.status == "completed"
+        assert run.collection_status == "completed"
+        assert run.workflow_finalized_at is not None
+        assert run.analysis_status == "failed"
+        assert run.citation_tracking_status == "skipped"
+        assert run.result_json["citation_tracking"]["skip_reason"] == "analysis_failed"
 
 
 def test_successful_analysis_finalizes_orchestrator_execution(session_factory):
@@ -633,9 +865,14 @@ def test_successful_analysis_finalizes_orchestrator_execution(session_factory):
         begin_run_analysis,
         run_analysis,
     )
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
 
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",), with_valid_answers=True)
+        db.get(MonitorRun, seeded["run_id"]).workflow_finalized_at = now_store()
+        db.commit()
 
     with session_factory() as db:
         begin_run_analysis(db, seeded["run_id"])
@@ -715,6 +952,8 @@ def test_analyze_run_no_longer_sends_warm(
 
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",))
+        db.get(MonitorRun, seeded["run_id"]).workflow_finalized_at = now_store()
+        db.commit()
 
     analyze_run.fn(seeded["run_id"])
 
@@ -752,7 +991,8 @@ def test_analyze_run_publishes_integrity_after_completed_analysis(
         seeded = _seed_run(db, platforms=("qwen",))
         run = db.get(MonitorRun, seeded["run_id"])
         run.status = "completed"
-        run.analysis_status = "skipped"
+        run.analysis_status = "pending"
+        run.workflow_finalized_at = now_store()
         run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
         run.fact_integrity_status = "pending"
         db.commit()
@@ -762,6 +1002,197 @@ def test_analyze_run_publishes_integrity_after_completed_analysis(
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
         assert run.fact_integrity_status == "passed"
+
+
+def test_completed_analysis_leaves_tracking_pending_for_external_trigger(
+    collection_env, session_factory, monkeypatch
+):
+    """Break caught: analysis completion must not choose the tracking call site."""
+    init_segment_ids(session_factory)
+    dispatched: list[int] = []
+
+    def fake_analysis(db, run_id, **_kwargs):
+        run = db.get(MonitorRun, run_id)
+        run.analysis_status = "completed"
+        db.commit()
+        return {"analysis_status": "completed", "skip_reason": None}
+
+    def fake_publish(db, run_id):
+        run = db.get(MonitorRun, run_id)
+        run.fact_integrity_status = "passed"
+        db.commit()
+        return run
+
+    monkeypatch.setattr("app.worker.actors.analysis.run_analysis", fake_analysis)
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        fake_publish,
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.maybe_enqueue_tracking",
+        lambda db, run_id: dispatched.append(run_id) or True,
+        raising=False,
+    )
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.workflow_finalized_at = now_store()
+        run.analysis_status = "pending"
+        run.fact_integrity_status = "pending"
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+
+    assert dispatched == []
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.citation_tracking_status == "pending"
+
+
+def test_integrity_failure_marks_tracking_skipped(
+    collection_env, session_factory, monkeypatch
+):
+    """Break caught: a permanently failed integrity gate leaves tracking pending."""
+    init_segment_ids(session_factory)
+    def fake_analysis(db, run_id, **_kwargs):
+        run = db.get(MonitorRun, run_id)
+        run.analysis_status = "completed"
+        db.commit()
+        return {"analysis_status": "completed", "skip_reason": None}
+
+    def fake_publish(db, run_id):
+        run = db.get(MonitorRun, run_id)
+        run.fact_integrity_status = "failed"
+        db.commit()
+        return run
+
+    monkeypatch.setattr("app.worker.actors.analysis.run_analysis", fake_analysis)
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        fake_publish,
+    )
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.workflow_finalized_at = now_store()
+        run.analysis_status = "pending"
+        run.fact_integrity_status = "pending"
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.citation_tracking_status == "skipped"
+        assert run.result_json["citation_tracking"]["skip_reason"] == (
+            "fact_integrity_failed"
+        )
+
+
+def test_late_integrity_failed_followup_preserves_project_delete_audit(
+    collection_env, session_factory, monkeypatch
+):
+    """Break caught: a stale published Run overwrites delete-wins tracking audit."""
+    from app.geo_monitoring.services.projects import delete_project
+
+    init_segment_ids(session_factory)
+
+    def fake_analysis(db, run_id, **_kwargs):
+        run = db.get(MonitorRun, run_id)
+        run.analysis_status = "completed"
+        db.commit()
+        return {"analysis_status": "completed", "skip_reason": None}
+
+    def publish_then_delete(db, run_id):
+        published_run = db.get(MonitorRun, run_id)
+        published_run.fact_integrity_status = "failed"
+        db.commit()
+        with session_factory() as deleting_db:
+            delete_project(deleting_db, published_run.project_id)
+        return published_run
+
+    monkeypatch.setattr("app.worker.actors.analysis.run_analysis", fake_analysis)
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        publish_then_delete,
+    )
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.workflow_finalized_at = now_store()
+        run.analysis_status = "pending"
+        run.fact_integrity_status = "pending"
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.is_deleted is True
+        assert run.citation_tracking_status == "skipped"
+        assert run.result_json["citation_tracking"]["skip_reason"] == "run_cancelled"
+
+
+def test_analysis_failure_marks_tracking_skipped(
+    collection_env, session_factory, monkeypatch
+):
+    """Break caught: failed analysis leaves tracking pending and misleadingly ready."""
+    init_segment_ids(session_factory)
+    def fake_analysis(db, run_id, **_kwargs):
+        run = db.get(MonitorRun, run_id)
+        run.analysis_status = "failed"
+        db.commit()
+        return {"analysis_status": "failed", "skip_reason": None}
+
+    monkeypatch.setattr("app.worker.actors.analysis.run_analysis", fake_analysis)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.workflow_finalized_at = now_store()
+        run.analysis_status = "pending"
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.citation_tracking_status == "skipped"
+        assert run.result_json["citation_tracking"]["skip_reason"] == (
+            "analysis_failed"
+        )
+
+
+def test_late_analysis_failed_followup_preserves_project_delete_audit(
+    collection_env, session_factory, monkeypatch
+):
+    """Break caught: a stale failed-analysis Run overwrites delete-wins audit."""
+    from app.geo_monitoring.services.projects import delete_project
+
+    init_segment_ids(session_factory)
+
+    def fail_then_delete(db, run_id, **_kwargs):
+        run = db.get(MonitorRun, run_id)
+        run.analysis_status = "failed"
+        db.commit()
+        with session_factory() as deleting_db:
+            delete_project(deleting_db, run.project_id)
+        return {"analysis_status": "failed", "skip_reason": None}
+
+    monkeypatch.setattr("app.worker.actors.analysis.run_analysis", fail_then_delete)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.workflow_finalized_at = now_store()
+        run.analysis_status = "pending"
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.is_deleted is True
+        assert run.citation_tracking_status == "skipped"
+        assert run.result_json["citation_tracking"]["skip_reason"] == "run_cancelled"
 
 
 def test_analyze_run_skips_integrity_publish_for_legacy_schema(
@@ -785,7 +1216,8 @@ def test_analyze_run_skips_integrity_publish_for_legacy_schema(
             seeded = _seed_run(db, platforms=("qwen",))
             run = db.get(MonitorRun, seeded["run_id"])
             run.status = "completed"
-            run.analysis_status = "skipped"
+            run.analysis_status = "pending"
+            run.workflow_finalized_at = now_store()
             # Task 5：模拟 legacy schema Run（fact 版本字段冻结为 None）
             run.fact_schema_version = None
             run.normalization_version = None
@@ -798,6 +1230,121 @@ def test_analyze_run_skips_integrity_publish_for_legacy_schema(
         assert published == []
     finally:
         shutdown_id_generator()
+
+
+def test_late_persist_after_claim_then_project_delete_writes_no_analysis_facts(
+    session_factory,
+):
+    """Late success must not resurrect analysis after project deletion wins the Run lock."""
+    from sqlalchemy import func
+
+    from app.geo_monitoring.agents.nodes import persist_results
+    from app.geo_monitoring.observation_models import PlatformInsight
+    from app.geo_monitoring.services.analysis import AgentExecution, begin_run_analysis
+    from app.geo_monitoring.services.projects import delete_project
+
+    seeded = _seed_terminal_run(session_factory, analysis_status="pending")
+    with session_factory() as db:
+        assert begin_run_analysis(db, seeded["run_id"]) is not None
+
+    with session_factory() as db:
+        delete_project(db, seeded["project_id"])
+
+    with session_factory() as db:
+        result = persist_results(
+            {
+                "run_id": seeded["run_id"],
+                "analysis_status": "completed",
+                "platform_codes": ["qwen"],
+                "platform_metrics": {"qwen": {"answer_count": 1}},
+                "platform_insights": {"qwen": {"late": "must-not-persist"}},
+                "platform_failures": {},
+                "execution_records": [],
+                "stage_durations_ms": {},
+            },
+            db=db,
+        )
+        run = db.get(MonitorRun, seeded["run_id"])
+        active_insights = db.scalar(
+            select(func.count())
+            .select_from(PlatformInsight)
+            .where(PlatformInsight.run_id == run.id)
+        )
+        active_executions = db.scalar(
+            select(func.count())
+            .select_from(AgentExecution)
+            .where(
+                AgentExecution.run_id == run.id,
+                AgentExecution.is_deleted.is_(False),
+            )
+        )
+        orchestrator_status = db.scalar(
+            select(AgentExecution.status).where(
+                AgentExecution.run_id == run.id,
+                AgentExecution.agent_code == "analysis_orchestrator",
+                AgentExecution.is_deleted.is_(False),
+            )
+        )
+
+    assert result["analysis_status"] == "skipped"
+    assert result["skip_reason"] == "run_no_longer_eligible"
+    assert run.is_deleted is True
+    assert run.analysis_status == "skipped"
+    assert active_insights == 0
+    assert active_executions == 1
+    assert orchestrator_status == "running"
+
+
+def test_late_analysis_exception_after_project_delete_does_not_overwrite_cancel(
+    session_factory, monkeypatch
+):
+    """Exception compensation may close only the same still-running analysis claim."""
+    from sqlalchemy import func
+
+    from app.geo_monitoring.services.analysis import AgentExecution
+    from app.geo_monitoring.services.projects import delete_project
+
+    seeded = _seed_terminal_run(session_factory, analysis_status="pending")
+
+    def delete_then_fail():
+        with session_factory() as deleting_db:
+            delete_project(deleting_db, seeded["project_id"])
+        raise RuntimeError("late analysis failure")
+
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.resolve_agent_llm_client",
+        delete_then_fail,
+    )
+
+    with pytest.raises(RuntimeError, match="late analysis failure"):
+        analyze_run.fn(seeded["run_id"])
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        active_executions = db.scalar(
+            select(func.count())
+            .select_from(AgentExecution)
+            .where(
+                AgentExecution.run_id == run.id,
+                AgentExecution.is_deleted.is_(False),
+            )
+        )
+        orchestrator_status = db.scalar(
+            select(AgentExecution.status).where(
+                AgentExecution.run_id == run.id,
+                AgentExecution.agent_code == "analysis_orchestrator",
+                AgentExecution.is_deleted.is_(False),
+            )
+        )
+
+    assert run.is_deleted is True
+    assert run.status == "completed"
+    assert run.collection_status == "completed"
+    assert run.analysis_status == "skipped"
+    assert run.citation_tracking_status == "skipped"
+    assert run.result_json["citation_tracking"]["skip_reason"] == "run_cancelled"
+    assert active_executions == 1
+    assert orchestrator_status == "running"
 
 
 def test_analyze_run_skips_integrity_publish_when_analysis_failed(
@@ -825,7 +1372,8 @@ def test_analyze_run_skips_integrity_publish_when_analysis_failed(
             seeded = _seed_run(db, platforms=("qwen",))
             run = db.get(MonitorRun, seeded["run_id"])
             run.status = "completed"
-            run.analysis_status = "skipped"
+            run.analysis_status = "pending"
+            run.workflow_finalized_at = now_store()
             db.commit()
 
         analyze_run.fn(seeded["run_id"])
@@ -871,7 +1419,8 @@ def test_publish_exception_does_not_rewrite_analysis_or_collection_status(
             run = db.get(MonitorRun, seeded["run_id"])
             run.status = "partial_success"
             run.collection_status = "partial_success"
-            run.analysis_status = "skipped"
+            run.analysis_status = "pending"
+            run.workflow_finalized_at = now_store()
             run.completed_at = completed_at
             run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
             run.fact_integrity_status = "pending"
@@ -891,3 +1440,49 @@ def test_publish_exception_does_not_rewrite_analysis_or_collection_status(
             assert run.fact_integrity_status == "failed"
     finally:
         shutdown_id_generator()
+
+
+def test_publish_exception_followup_preserves_project_delete_audit(
+    collection_env, session_factory, monkeypatch
+):
+    """Publish-error compensation must no-op after project deletion commits."""
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+    from app.geo_monitoring.services.projects import delete_project
+
+    init_segment_ids(session_factory)
+
+    def fake_analysis(db, run_id, **_kwargs):
+        run = db.get(MonitorRun, run_id)
+        run.analysis_status = "completed"
+        db.commit()
+        return {"analysis_status": "completed", "skip_reason": None}
+
+    def delete_then_raise(db, run_id):
+        run = db.get(MonitorRun, run_id)
+        with session_factory() as deleting_db:
+            delete_project(deleting_db, run.project_id)
+        raise RuntimeError("integrity publish boom after delete")
+
+    monkeypatch.setattr("app.worker.actors.analysis.run_analysis", fake_analysis)
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        delete_then_raise,
+    )
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "completed"
+        run.collection_status = "completed"
+        run.analysis_status = "pending"
+        run.workflow_finalized_at = now_store()
+        run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
+        run.fact_integrity_status = "pending"
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.is_deleted is True
+        assert run.citation_tracking_status == "skipped"
+        assert run.result_json["citation_tracking"]["skip_reason"] == "run_cancelled"

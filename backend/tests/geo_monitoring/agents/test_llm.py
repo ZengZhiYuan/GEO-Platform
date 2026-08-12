@@ -32,7 +32,10 @@ from app.geo_monitoring.agents.schemas import (
 )
 from app.core.exceptions import BusinessException
 from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
-from app.geo_monitoring.services.analysis import build_agent_llm_config, run_analysis
+from app.geo_monitoring.services.analysis import build_agent_llm_config
+from tests.geo_monitoring.analysis_lifecycle_support import (
+    run_claimed_analysis as run_analysis,
+)
 from tests.test_config import make_settings
 
 

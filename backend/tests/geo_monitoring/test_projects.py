@@ -351,6 +351,152 @@ def test_delete_project_cancels_run_and_leaves_observations_untouched(
         assert db.get(Observation, success_id).status == "success"
 
 
+def test_delete_project_closes_every_active_full_workflow_without_rewriting_terminal_facts(
+    client, session_factory
+):
+    """A status-only selector would miss terminal collection Runs still owning downstream work."""
+    from app.geo_monitoring.services.analysis import begin_run_analysis
+    from app.geo_monitoring.services.run_citation_tracking import claim_tracking_run
+
+    project_id = _seed_project(session_factory, "删除完整工作流项目")
+    with session_factory() as db:
+        prompt_set = _seed_prompt_set(db, project_id)
+
+        analysis_active = MonitorRun(
+            run_no=f"RUN-DELETE-ANALYSIS-{project_id}",
+            project_id=project_id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="running",
+            citation_tracking_status="completed",
+            succeeded_tasks=3,
+            valid_answer_count=3,
+            total_tasks=3,
+            expected_query_count=3,
+        )
+        tracking_active = MonitorRun(
+            run_no=f"RUN-DELETE-TRACKING-{project_id}",
+            project_id=project_id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="partial_success",
+            collection_status="partial_success",
+            analysis_status="completed",
+            citation_tracking_status="running",
+            succeeded_tasks=2,
+            failed_tasks=1,
+            valid_answer_count=2,
+            total_tasks=3,
+            expected_query_count=3,
+            result_json={
+                "citation_tracking": {
+                    "attempt_count": 2,
+                    "citation_count": 9,
+                    "dispatch_token": "delete-owner",
+                    "dispatch_state": "claimed",
+                    "dispatch_history": [{"token": "older", "outcome": "completed"}],
+                }
+            },
+        )
+        unfinalized_tracking = MonitorRun(
+            run_no=f"RUN-DELETE-UNFINALIZED-{project_id}",
+            project_id=project_id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="failed",
+            collection_status="failed",
+            analysis_status="skipped",
+            citation_tracking_status="pending",
+            failed_tasks=1,
+            total_tasks=1,
+            expected_query_count=1,
+            workflow_finalized_at=None,
+        )
+        downstream_terminal = MonitorRun(
+            run_no=f"RUN-DELETE-TERMINAL-{project_id}",
+            project_id=project_id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            citation_tracking_status="failed",
+            succeeded_tasks=1,
+            valid_answer_count=1,
+            total_tasks=1,
+            expected_query_count=1,
+        )
+        db.add_all(
+            [
+                analysis_active,
+                tracking_active,
+                unfinalized_tracking,
+                downstream_terminal,
+            ]
+        )
+        db.commit()
+        run_ids = {
+            "analysis": analysis_active.id,
+            "tracking": tracking_active.id,
+            "unfinalized": unfinalized_tracking.id,
+            "terminal": downstream_terminal.id,
+        }
+
+    response = client.delete(f"/api/geo-monitoring/projects/{project_id}")
+    assert response.status_code == 200
+
+    with session_factory() as db:
+        analysis_active = db.get(MonitorRun, run_ids["analysis"])
+        assert analysis_active.is_deleted is True
+        assert analysis_active.status == "completed"
+        assert analysis_active.collection_status == "completed"
+        assert analysis_active.succeeded_tasks == 3
+        assert analysis_active.valid_answer_count == 3
+        assert analysis_active.analysis_status == "skipped"
+        assert analysis_active.citation_tracking_status == "completed"
+
+        tracking_active = db.get(MonitorRun, run_ids["tracking"])
+        tracking = tracking_active.result_json["citation_tracking"]
+        assert tracking_active.status == "partial_success"
+        assert tracking_active.collection_status == "partial_success"
+        assert tracking_active.succeeded_tasks == 2
+        assert tracking_active.failed_tasks == 1
+        assert tracking_active.valid_answer_count == 2
+        assert tracking_active.analysis_status == "completed"
+        assert tracking_active.citation_tracking_status == "skipped"
+        assert tracking["skip_reason"] == "run_cancelled"
+        assert tracking["citation_count"] == 9
+        assert tracking["dispatch_token"] is None
+        assert tracking["dispatch_state"] is None
+        assert len(tracking["dispatch_history"]) == 2
+        assert tracking["dispatch_history"][-1]["outcome"] == "skipped"
+
+        unfinalized = db.get(MonitorRun, run_ids["unfinalized"])
+        assert unfinalized.status == "failed"
+        assert unfinalized.collection_status == "failed"
+        assert unfinalized.failed_tasks == 1
+        assert unfinalized.citation_tracking_status == "skipped"
+        assert unfinalized.result_json["citation_tracking"]["skip_reason"] == (
+            "run_cancelled"
+        )
+
+        terminal = db.get(MonitorRun, run_ids["terminal"])
+        assert terminal.is_deleted is True
+        assert terminal.status == "completed"
+        assert terminal.analysis_status == "completed"
+        assert terminal.citation_tracking_status == "failed"
+
+        # 已提交删除后，晚到 analysis/tracking 消息均不能重新认领。
+        assert begin_run_analysis(db, run_ids["analysis"]) is None
+        assert claim_tracking_run(db, run_ids["tracking"]) is None
+
+
 def test_delete_project_cancels_provider_batch_and_schedules_batch_stop(
     client, session_factory, monkeypatch
 ):

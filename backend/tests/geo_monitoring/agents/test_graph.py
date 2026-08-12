@@ -34,8 +34,10 @@ from app.geo_monitoring.models import (
 )
 from app.geo_monitoring.services.analysis import (
     AgentExecution,
-    run_analysis,
     serialize_state,
+)
+from tests.geo_monitoring.analysis_lifecycle_support import (
+    run_claimed_analysis as run_analysis,
 )
 
 
@@ -1212,7 +1214,6 @@ def test_upsert_execution_records_select_count_is_bounded(session_factory):
 
     init_segment_ids(session_factory)
     try:
-        llm = FakeLLMClient()
         with session_factory() as db:
             seeded = _seed_run(db, platforms=("qwen", "deepseek"))
 
@@ -1269,7 +1270,6 @@ def test_upsert_execution_records_merges_and_preserves_history_order(session_fac
 
     init_segment_ids(session_factory)
     try:
-        llm = FakeLLMClient()
         with session_factory() as db:
             seeded = _seed_run(db, platforms=("qwen",))
         key = {
@@ -1325,7 +1325,6 @@ def test_upsert_execution_records_dedupes_same_key_within_one_batch(session_fact
 
     init_segment_ids(session_factory)
     try:
-        llm = FakeLLMClient()
         with session_factory() as db:
             seeded = _seed_run(db, platforms=("qwen",))
         classify_key = {

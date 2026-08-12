@@ -1,16 +1,15 @@
-"""受控作品链接检查、逐跳 SSRF 防护与网页元数据提取。"""
+"""作品链接 HTTP 状态检查、逐跳 URL 校验与异步结果写回。"""
 
 from __future__ import annotations
 
 import ipaddress
-import json
+import logging
 import socket
 from functools import lru_cache
 from threading import BoundedSemaphore
 from time import monotonic
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from html.parser import HTMLParser
+from datetime import timedelta
 from typing import Callable
 from urllib.parse import urljoin, urlsplit
 
@@ -20,32 +19,21 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.core.timezone import now_store, to_store
+from app.core.timezone import now_store
 from app.geo_monitoring.models import TrackedWork, TrackedWorkUrlAlias
 from app.geo_monitoring.models import DomainSourceType
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
 
 
-_PUBLISHED_AT_SOURCE_PRIORITY = {
-    "html_meta": 1,
-    "open_graph": 2,
-    "json_ld": 3,
-    "article_record": 4,
-}
-_MIN_PUBLISHED_AT = datetime(1990, 1, 1)
-_PUBLISHED_AT_FUTURE_TOLERANCE = timedelta(hours=24)
+logger = logging.getLogger(__name__)
 
 
 class UnsafeWorkUrlError(ValueError):
     """链接不满足公网 HTTP(S) 安全边界。"""
 
 
-@dataclass(frozen=True, slots=True)
-class WorkPageMetadata:
-    site_name: str | None = None
-    canonical_url: str | None = None
-    published_at: datetime | None = None
-    published_at_source: str | None = None
+class WorkLinkConfigurationError(RuntimeError):
+    """链接检查 Worker 的出网配置不满足运行要求。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +41,6 @@ class WorkLinkFetchResult:
     status_code: int
     final_url: str
     redirect_urls: tuple[str, ...]
-    metadata: WorkPageMetadata
 
 
 Resolver = Callable[..., list]
@@ -63,6 +50,17 @@ Resolver = Callable[..., list]
 def _link_check_semaphore(max_concurrency: int) -> BoundedSemaphore:
     """限制单个 Worker 进程的外部链接检查并发。"""
     return BoundedSemaphore(max_concurrency)
+
+
+@lru_cache(maxsize=2)
+def _log_link_check_mode_once(mode: str) -> None:
+    if mode == "direct":
+        logger.warning(
+            "作品链接检查使用直连模式：仅判断 HTTP 状态，不读取正文，"
+            "且不提供出网安全隔离保证"
+        )
+    else:
+        logger.info("作品链接检查使用受控代理模式")
 
 
 def _require_global_address(raw_address: str) -> None:
@@ -102,7 +100,7 @@ def validate_public_http_url(
         ipaddress.ip_address(hostname)
     except ValueError:
         if not resolve_dns:
-            return url
+            return key.normalized_url
         try:
             answers = resolver(hostname, port, type=socket.SOCK_STREAM)
         except OSError as exc:
@@ -114,58 +112,7 @@ def validate_public_http_url(
             _require_global_address(address)
     else:
         raise UnsafeWorkUrlError("链接不能使用 IP 字面量")
-    return url
-
-
-class _MetadataParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.meta: dict[str, str] = {}
-        self.canonical_url: str | None = None
-        self.json_ld: list[str] = []
-        self._inside_json_ld = False
-        self._script_chunks: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        values = {str(name).lower(): value for name, value in attrs}
-        if tag.lower() == "meta":
-            key = (values.get("property") or values.get("name") or "").strip().lower()
-            content = (values.get("content") or "").strip()
-            if key and content and key not in self.meta:
-                self.meta[key] = content
-        elif tag.lower() == "link":
-            rel = (values.get("rel") or "").lower().split()
-            href = (values.get("href") or "").strip()
-            if "canonical" in rel and href and self.canonical_url is None:
-                self.canonical_url = href
-        elif tag.lower() == "script":
-            script_type = (values.get("type") or "").lower().split(";", 1)[0].strip()
-            if script_type == "application/ld+json":
-                self._inside_json_ld = True
-                self._script_chunks = []
-
-    def handle_data(self, data: str) -> None:
-        if self._inside_json_ld:
-            self._script_chunks.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "script" and self._inside_json_ld:
-            self.json_ld.append("".join(self._script_chunks))
-            self._inside_json_ld = False
-            self._script_chunks = []
-
-
-def _parse_datetime(value: object) -> datetime | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    normalized = value.strip()
-    if normalized.endswith("Z"):
-        normalized = normalized[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else None
+    return key.normalized_url
 
 
 def _same_normalized_domain(left_url: str, right_url: str) -> bool:
@@ -179,118 +126,42 @@ def _same_normalized_domain(left_url: str, right_url: str) -> bool:
     )
 
 
-def _should_update_published_at(
-    work: TrackedWork,
-    metadata: WorkPageMetadata,
-    *,
-    checked_at: datetime,
-) -> bool:
-    value = metadata.published_at
-    source = metadata.published_at_source
-    if value is None or source not in _PUBLISHED_AT_SOURCE_PRIORITY:
-        return False
-    stored_value = to_store(value)
-    if stored_value < _MIN_PUBLISHED_AT:
-        return False
-    if stored_value > checked_at + _PUBLISHED_AT_FUTURE_TOLERANCE:
-        return False
-    if work.published_at is None:
-        return True
-    return _PUBLISHED_AT_SOURCE_PRIORITY[source] > _PUBLISHED_AT_SOURCE_PRIORITY.get(
-        work.published_at_source or "", 0
-    )
-
-
-def _json_ld_objects(value: object):
-    """迭代遍历不可信 JSON-LD，避免深层输入耗尽 Python 调用栈。"""
-    pending = [value]
-    while pending:
-        current = pending.pop()
-        if isinstance(current, dict):
-            yield current
-            graph = current.get("@graph")
-            if isinstance(graph, list):
-                pending.extend(reversed(graph))
-        elif isinstance(current, list):
-            pending.extend(reversed(current))
-
-
-def extract_html_metadata(
-    content: bytes, *, content_type: str | None
-) -> WorkPageMetadata:
-    """只做确定性元数据提取：JSON-LD > OpenGraph/article meta。"""
-    media_type = (content_type or "").lower()
-    if "html" not in media_type:
-        return WorkPageMetadata()
-    charset = "utf-8"
-    if "charset=" in media_type:
-        charset = media_type.split("charset=", 1)[1].split(";", 1)[0].strip()
-    try:
-        html = content.decode(charset, errors="replace")
-    except LookupError:
-        html = content.decode("utf-8", errors="replace")
-    parser = _MetadataParser()
-    parser.feed(html)
-
-    for block in parser.json_ld:
-        try:
-            value = json.loads(block)
-        except (json.JSONDecodeError, TypeError, RecursionError):
-            continue
-        for item in _json_ld_objects(value):
-            published = _parse_datetime(item.get("datePublished"))
-            if published is not None:
-                publisher = item.get("publisher")
-                publisher_name = (
-                    publisher.get("name") if isinstance(publisher, dict) else None
-                )
-                return WorkPageMetadata(
-                    site_name=(
-                        str(publisher_name).strip()
-                        if publisher_name
-                        else parser.meta.get("og:site_name")
-                    ),
-                    canonical_url=parser.canonical_url,
-                    published_at=published,
-                    published_at_source="json_ld",
-                )
-    published = _parse_datetime(
-        parser.meta.get("article:published_time")
-        or parser.meta.get("og:published_time")
-    )
-    published_at_source = "open_graph" if published else None
-    if published is None:
-        published = _parse_datetime(parser.meta.get("date"))
-        published_at_source = "html_meta" if published else None
-    return WorkPageMetadata(
-        site_name=parser.meta.get("og:site_name"),
-        canonical_url=parser.canonical_url,
-        published_at=published,
-        published_at_source=published_at_source,
-    )
-
-
 def fetch_work_page(url: str) -> WorkLinkFetchResult:
-    """通过受控代理抓取，禁止自动跳转并逐跳重新校验 URL/DNS。"""
+    """流式检查链接状态，不读取响应正文，并逐跳校验重定向 URL。"""
     settings = get_settings()
-    if not settings.WORK_TRACKING_LINK_CHECK_PROXY_URL:
-        raise RuntimeError("作品链接检查未配置受控出网代理")
-    if not settings.WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF:
-        raise RuntimeError("作品链接检查代理未声明具备 SSRF 与 DNS rebinding 防护")
+    proxy_url = settings.WORK_TRACKING_LINK_CHECK_PROXY_URL
+    client_kwargs: dict[str, object] = {
+        "timeout": httpx.Timeout(settings.WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS),
+        "follow_redirects": False,
+        "trust_env": False,
+        "headers": {"User-Agent": "GEO-Platform-WorkLinkChecker/1.0"},
+    }
+    if proxy_url:
+        if not settings.WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF:
+            raise WorkLinkConfigurationError(
+                "作品链接检查代理未声明具备 SSRF 与 DNS rebinding 防护"
+            )
+        if not settings.WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT:
+            raise WorkLinkConfigurationError(
+                "作品链接检查代理未声明具备硬墙钟超时防护"
+            )
+        client_kwargs["proxy"] = proxy_url
+        mode = "proxy"
+    elif not settings.WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED:
+        raise WorkLinkConfigurationError(
+            "作品链接检查未配置受控代理或显式直连模式"
+        )
+    else:
+        mode = "direct"
+    _log_link_check_mode_once(mode)
     current = url
     redirects: list[str] = []
     timeout_seconds = settings.WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS
     deadline = monotonic() + timeout_seconds
-    timeout = httpx.Timeout(timeout_seconds)
-    with httpx.Client(
-        proxy=settings.WORK_TRACKING_LINK_CHECK_PROXY_URL,
-        timeout=timeout,
-        follow_redirects=False,
-        headers={"User-Agent": "GEO-Platform-WorkLinkChecker/1.0"},
-    ) as client:
+    with httpx.Client(**client_kwargs) as client:
         for _ in range(settings.WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS + 1):
             _raise_if_total_deadline_exceeded(deadline)
-            validate_public_http_url(current, resolve_dns=False)
+            current = validate_public_http_url(current, resolve_dns=False)
             with client.stream("GET", current) as response:
                 _raise_if_total_deadline_exceeded(deadline)
                 if response.status_code in {301, 302, 303, 307, 308}:
@@ -300,29 +171,16 @@ def fetch_work_page(url: str) -> WorkLinkFetchResult:
                             response.status_code,
                             current,
                             tuple(redirects),
-                            WorkPageMetadata(),
                         )
-                    current = urljoin(current, location)
-                    validate_public_http_url(current, resolve_dns=False)
+                    current = validate_public_http_url(
+                        urljoin(current, location), resolve_dns=False
+                    )
                     redirects.append(current)
                     continue
-                chunks: list[bytes] = []
-                size = 0
-                for chunk in response.iter_bytes():
-                    _raise_if_total_deadline_exceeded(deadline)
-                    size += len(chunk)
-                    if size > settings.WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES:
-                        raise ValueError("网页响应超过大小限制")
-                    chunks.append(chunk)
-                metadata = extract_html_metadata(
-                    b"".join(chunks),
-                    content_type=response.headers.get("content-type"),
-                )
                 return WorkLinkFetchResult(
                     response.status_code,
                     current,
                     tuple(redirects),
-                    metadata,
                 )
     raise ValueError("网页跳转次数超过限制")
 
@@ -441,6 +299,10 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
     except UnsafeWorkUrlError:
         result = None
         error_code = "unsafe_url"
+    except WorkLinkConfigurationError as exc:
+        logger.error("作品链接检查部署配置无效: %s", exc)
+        result = None
+        error_code = "configuration_error"
     except (httpx.HTTPError, OSError, ValueError, RuntimeError):
         result = None
         error_code = "request_failed"
@@ -465,13 +327,18 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
             hours=settings.WORK_TRACKING_LINK_CHECK_RECHECK_HOURS
         )
         if result is None:
-            work.consecutive_failures = previous_failures + 1
-            if error_code == "unsafe_url":
-                work.link_status = "invalid"
-            elif work.consecutive_failures >= 3:
-                work.link_status = "unknown"
-            else:
+            if error_code == "configuration_error":
+                work.consecutive_failures = previous_failures
                 work.link_status = previous_status
+            elif error_code == "unsafe_url":
+                work.consecutive_failures = previous_failures + 1
+                work.link_status = "invalid"
+            else:
+                work.consecutive_failures = previous_failures + 1
+                if work.consecutive_failures >= 3:
+                    work.link_status = "unknown"
+                else:
+                    work.link_status = previous_status
             db.commit()
             return
         work.last_http_status = result.status_code
@@ -498,31 +365,11 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
 
         if 200 <= result.status_code < 300:
             final_is_same_site = _same_normalized_domain(source_url, result.final_url)
-            accepted_canonical: str | None = None
-            if final_is_same_site and result.metadata.canonical_url:
-                canonical = urljoin(result.final_url, result.metadata.canonical_url)
-                if _same_normalized_domain(source_url, canonical):
-                    try:
-                        validate_public_http_url(canonical, resolve_dns=False)
-                    except UnsafeWorkUrlError:
-                        pass
-                    else:
-                        accepted_canonical = canonical
-                        _add_alias_if_available(db, work, canonical, "canonical")
-            work.canonical_url = accepted_canonical
-            if final_is_same_site and result.metadata.site_name:
-                work.source_name = result.metadata.site_name[:255]
-            if final_is_same_site and _should_update_published_at(
-                work, result.metadata, checked_at=checked_at
-            ):
-                work.published_at = to_store(result.metadata.published_at)
-                work.published_at_source = result.metadata.published_at_source
             for redirect_url in result.redirect_urls:
                 if _same_normalized_domain(source_url, redirect_url):
                     _add_alias_if_available(db, work, redirect_url, "redirect")
             effective_key = build_citation_url_match_key(
-                accepted_canonical
-                or (result.final_url if final_is_same_site else source_url)
+                result.final_url if final_is_same_site else source_url
             )
             if effective_key is not None:
                 effective_domain = urlsplit(effective_key.normalized_url).hostname

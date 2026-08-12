@@ -11,6 +11,7 @@ from app.geo_monitoring.schemas import (
     MonitorRunOut,
     QueryTaskStatus,
     RunCreate,
+    RunFinalizeOut,
     RunStatus,
 )
 from app.geo_monitoring.services import runs as run_service
@@ -82,6 +83,27 @@ def get_run(run_id: int = Path(..., ge=1), db: Session = Depends(get_db)) -> dic
 def get_run_progress(run_id: int = Path(..., ge=1), db: Session = Depends(get_db)) -> dict:
     progress = run_service.get_run_progress(db, run_id)
     return success(progress.model_dump(mode="json"))
+
+
+@router.post("/runs/{run_id}/finalize", summary="收尾项目流程并推进分析")
+def finalize_run_workflow(
+    run_id: int = Path(..., ge=1), db: Session = Depends(get_db)
+) -> dict:
+    from app.geo_monitoring.services.run_finalization import (
+        finalize_run_workflow as finalize_service,
+    )
+
+    result = finalize_service(db, run_id)
+    payload = RunFinalizeOut(
+        run_id=result.run.id,
+        workflow_finalized=result.run.workflow_finalized_at is not None,
+        workflow_finalized_at=result.run.workflow_finalized_at,
+        workflow_mode=result.run.workflow_mode,
+        analysis_queued=result.analysis_queued,
+        analysis_status=result.run.analysis_status,
+        citation_tracking_status=result.run.citation_tracking_status,
+    )
+    return success(payload.model_dump(mode="json"))
 
 
 @router.post("/runs/{run_id}/cancel", summary="取消监测运行")

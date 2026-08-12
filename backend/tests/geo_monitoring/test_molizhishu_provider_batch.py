@@ -711,8 +711,8 @@ def test_execute_provider_batch_compensates_stop_when_run_soft_deleted_after_sub
         db.query(Observation).filter(Observation.run_id == run_id).all()
     )
     assert not any(obs.status == "success" for obs in observations)
-    # submit 阶段已写回 provider IDs 与 running，stop 补偿后不再继续轮询
-    assert all(obs.status == "running" for obs in observations)
+    # 软删除先于本地写回事务：Run 锁后重检拒绝全部本地事实变更。
+    assert all(obs.status == "pending" for obs in observations)
 
 
 @respx.mock
@@ -1141,31 +1141,100 @@ def test_batch_callback_processes_subtask_list(db, provider_batch_env):
     assert observation.normalized_text == "batch 回调答案"
 
 
+def test_batch_callback_ignores_finalized_run_without_mutating_batch(
+    db, provider_batch_env
+):
+    """Break caught: batch callback changes raw payload/counters after finalize."""
+    from app.geo_monitoring.observation_models import CollectionAttempt, Observation
+
+    run = _seed_large_molizhishu_run(
+        db, prompt_count=1, platform_codes=PLATFORM_CODES[:1]
+    )
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    attempt = list_attempts_for_batch(db, batch.id)[0]
+    observation = db.get(Observation, attempt.observation_id)
+    attempt.provider_task_id = "task-cb-frozen"
+    attempt.provider_subtask_id = "sub-cb-frozen"
+    batch.provider_task_id = "task-cb-frozen"
+    batch.status = "processing"
+    batch.raw_result_json = {"before": True}
+    run.workflow_finalized_at = now_store()
+    snapshot = {
+        "batch": (batch.status, batch.completed_items, batch.failed_items, batch.raw_result_json),
+        "attempt": (attempt.provider_status, attempt.provider_result_json),
+        "observation": (observation.status, observation.raw_text),
+    }
+    db.commit()
+
+    result = collection_service.handle_molizhishu_callback(
+        db,
+        {
+            "taskId": "task-cb-frozen",
+            "subTaskList": [
+                {
+                    "subTaskId": "sub-cb-frozen",
+                    "status": "completed",
+                    "answerContent": "too late",
+                }
+            ],
+        },
+    )
+
+    assert result.outcome == "ignored"
+    assert result.message == "run workflow finalized"
+    db.expire_all()
+    batch = db.get(ProviderBatch, batch.id)
+    attempt = db.get(CollectionAttempt, attempt.id)
+    observation = db.get(Observation, observation.id)
+    assert (
+        batch.status,
+        batch.completed_items,
+        batch.failed_items,
+        batch.raw_result_json,
+    ) == snapshot["batch"]
+    assert (attempt.provider_status, attempt.provider_result_json) == snapshot["attempt"]
+    assert (observation.status, observation.raw_text) == snapshot["observation"]
+
+
+@respx.mock
+def test_execute_provider_batch_ignores_finalized_run_without_provider_call(
+    db, provider_batch_env
+):
+    """Break caught: a queued batch worker starts or mutates after finalize."""
+    from app.geo_monitoring.observation_models import CollectionAttempt, Observation
+
+    run = _seed_large_molizhishu_run(
+        db, prompt_count=1, platform_codes=PLATFORM_CODES[:1]
+    )
+    batch = batch_repo.list_by_run_id(db, run.id)[0]
+    attempt = list_attempts_for_batch(db, batch.id)[0]
+    observation = db.get(Observation, attempt.observation_id)
+    run.workflow_finalized_at = now_store()
+    before = {
+        "batch": (batch.status, batch.provider_task_id, batch.raw_submit_json),
+        "attempt": (attempt.provider_status, attempt.provider_task_id),
+        "observation": (observation.status, observation.raw_text),
+    }
+    db.commit()
+
+    result = asyncio.run(collection_service.execute_provider_batch(batch.id))
+
+    assert result.should_retry is False
+    assert len(respx.calls) == 0
+    db.expire_all()
+    batch = db.get(ProviderBatch, batch.id)
+    attempt = db.get(CollectionAttempt, attempt.id)
+    observation = db.get(Observation, observation.id)
+    assert (batch.status, batch.provider_task_id, batch.raw_submit_json) == before["batch"]
+    assert (attempt.provider_status, attempt.provider_task_id) == before["attempt"]
+    assert (observation.status, observation.raw_text) == before["observation"]
+
+
 # ---------------------------------------------------------------------------
 # ProviderBatch poll-limit final sweep（采集侧可靠性 A）
 # 达到 COLLECTION_MOLIZHISHU_MAX_POLLS 时，先对仍未终态的 subtask 做最后一次
 # result 查询：已完成的回填为 success，仍 pending 的才标 failed(pending)。
 # ---------------------------------------------------------------------------
-
-
-def _patch_analysis_enqueue(monkeypatch):
-    """记录 maybe_enqueue_run_analysis 调用（兼容 force 形参与旧签名）。"""
-    import app.worker.actors.analysis as analysis_module
-
-    calls: list[dict] = []
-
-    def fake_maybe_enqueue(run_id, *, db=None, **kwargs):
-        calls.append(
-            {
-                "run_id": run_id,
-                "force": kwargs.get("force"),
-                "has_db": db is not None,
-            }
-        )
-        return True
-
-    monkeypatch.setattr(analysis_module, "maybe_enqueue_run_analysis", fake_maybe_enqueue)
-    return calls
 
 
 def _seed_submitted_batch_at_poll_limit(
@@ -1226,11 +1295,9 @@ def _completed_result_response(subtask_id: str) -> httpx.Response:
 
 @respx.mock
 def test_final_sweep_recovers_pending_subtasks_when_poll_limit_reached(
-    db, provider_batch_env, monkeypatch
+    db, provider_batch_env
 ):
     from app.geo_monitoring.observation_models import Observation
-
-    analysis_calls = _patch_analysis_enqueue(monkeypatch)
 
     run = _seed_large_molizhishu_run(db, prompt_count=2, platform_codes=PLATFORM_CODES[:1])
     batch = batch_repo.list_by_run_id(db, run.id)[0]
@@ -1284,7 +1351,6 @@ def test_final_sweep_recovers_pending_subtasks_when_poll_limit_reached(
     assert batch.status == "completed"
     assert batch.completed_items == len(observations)
     assert run.status == "completed"
-    assert analysis_calls and analysis_calls[0]["run_id"] == run.id
 
 
 @pytest.mark.parametrize(
@@ -1297,13 +1363,11 @@ def test_final_sweep_recovers_pending_subtasks_when_poll_limit_reached(
 )
 @respx.mock
 def test_final_sweep_marks_subtask_with_explicit_failure_status(
-    db, provider_batch_env, monkeypatch, result_status, expected_error_code
+    db, provider_batch_env, result_status, expected_error_code
 ):
     """sweep 阶段 result 返回显式失败(failed/error/stopped)：按该错误标 failed，
     error_code 为对应 category（非 pending/poll-limit），且不影响同 batch 其他 subtask 恢复。"""
     from app.geo_monitoring.observation_models import CollectionAttempt, Observation
-
-    analysis_calls = _patch_analysis_enqueue(monkeypatch)
 
     run = _seed_large_molizhishu_run(db, prompt_count=2, platform_codes=PLATFORM_CODES[:1])
     batch = batch_repo.list_by_run_id(db, run.id)[0]
@@ -1380,7 +1444,6 @@ def test_final_sweep_marks_subtask_with_explicit_failure_status(
     run = db.get(MonitorRun, run.id)
     assert batch.status == "partial_completed"
     assert run.status == "partial_success"
-    assert analysis_calls and analysis_calls[0]["run_id"] == run.id
 
 
 # ---------------------------------------------------------------------------

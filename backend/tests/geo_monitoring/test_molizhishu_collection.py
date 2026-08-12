@@ -745,6 +745,8 @@ def test_partial_success_when_one_subtask_fails(molizhishu_collection_env, sessi
 def test_cancelled_run_does_not_call_provider(
     molizhishu_collection_env, session_factory
 ):
+    from app.geo_monitoring.observation_models import CollectionAttempt, Observation
+
     submit_route = respx.post(f"{BASE_URL}/task/batch/shared").mock(
         return_value=httpx.Response(
             200,
@@ -754,6 +756,31 @@ def test_cancelled_run_does_not_call_provider(
     with session_factory() as db:
         seeded = _seed_molizhishu_run(db)
         run = db.get(MonitorRun, seeded["run_id"])
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        attempt = (
+            db.query(CollectionAttempt)
+            .filter(CollectionAttempt.observation_id == observation.id)
+            .one()
+        )
+        observation_before = (
+            observation.status,
+            observation.is_valid,
+            observation.raw_text,
+            observation.invalid_reason,
+            observation.collected_at,
+        )
+        attempt_before = (
+            attempt.provider_status,
+            attempt.provider_task_id,
+            attempt.provider_subtask_id,
+            attempt.provider_result_json,
+            attempt.error_code,
+            attempt.error_message,
+            attempt.started_at,
+            attempt.finished_at,
+        )
+        assert observation.status == "pending"
+        assert attempt.provider_status == "pending"
         run.status = "cancelled"
         db.commit()
 
@@ -761,12 +788,33 @@ def test_cancelled_run_does_not_call_provider(
 
     assert submit_route.call_count == 0
     with session_factory() as db:
-        from app.geo_monitoring.observation_models import Observation
-
         observation = db.get(Observation, seeded["observation_ids"][0])
+        attempt = (
+            db.query(CollectionAttempt)
+            .filter(CollectionAttempt.observation_id == observation.id)
+            .one()
+        )
         batch = db.get(ProviderBatch, seeded["batch_id"])
-        assert observation.status == "cancelled"
-        assert batch.status == "cancelled"
+        assert (
+            observation.status,
+            observation.is_valid,
+            observation.raw_text,
+            observation.invalid_reason,
+            observation.collected_at,
+        ) == observation_before
+        assert (
+            attempt.provider_status,
+            attempt.provider_task_id,
+            attempt.provider_subtask_id,
+            attempt.provider_result_json,
+            attempt.error_code,
+            attempt.error_message,
+            attempt.started_at,
+            attempt.finished_at,
+        ) == attempt_before
+        assert observation.status == "pending"
+        assert attempt.provider_status == "pending"
+        assert batch.status == "pending"
 
 
 @respx.mock

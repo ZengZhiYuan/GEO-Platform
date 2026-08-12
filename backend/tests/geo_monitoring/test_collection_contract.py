@@ -348,6 +348,198 @@ def _persist_molizhishu_answer(
         collection_service.reset_runtime()
 
 
+def test_success_write_ignores_finalized_run(session_factory, tmp_path):
+    """Break caught: a late official success mutates frozen facts after finalize."""
+    from sqlalchemy import func, select
+
+    from app.core.timezone import now_store
+    from app.geo_monitoring.observation_models import (
+        CollectionAttempt,
+        Observation,
+        ObservationCitation,
+    )
+
+    runtime = _make_collection_runtime(session_factory, tmp_path)
+    collection_service.configure_runtime(runtime)
+    try:
+        with session_factory() as db:
+            seeded = _seed_molizhishu_persist_graph(db)
+            snapshot = _observation_snapshot(db, seeded)
+            run = db.get(MonitorRun, seeded["run_id"])
+            run.workflow_finalized_at = now_store()
+            db.commit()
+
+        collection_service.persist_observation_success(
+            snapshot,
+            _molizhishu_platform_answer(
+                citations=[{"url": "https://example.com/late"}]
+            ),
+        )
+
+        with session_factory() as db:
+            observation = db.get(Observation, seeded["observation_id"])
+            attempt = db.get(CollectionAttempt, seeded["attempt_id"])
+            citation_count = db.scalar(
+                select(func.count())
+                .select_from(ObservationCitation)
+                .where(ObservationCitation.observation_id == observation.id)
+            )
+            assert observation.status == "running"
+            assert observation.raw_text is None
+            assert attempt.provider_status == "running"
+            assert citation_count == 0
+    finally:
+        collection_service.reset_runtime()
+
+
+def test_failure_write_ignores_finalized_run(session_factory, tmp_path):
+    """Break caught: a late official failure mutates Observation or Attempt."""
+    from app.core.timezone import now_store
+    from app.geo_monitoring.adapters.errors import ErrorCategory
+    from app.geo_monitoring.observation_models import CollectionAttempt, Observation
+
+    runtime = _make_collection_runtime(session_factory, tmp_path)
+    collection_service.configure_runtime(runtime)
+    try:
+        with session_factory() as db:
+            seeded = _seed_molizhishu_persist_graph(db)
+            snapshot = _observation_snapshot(db, seeded)
+            run = db.get(MonitorRun, seeded["run_id"])
+            run.workflow_finalized_at = now_store()
+            db.commit()
+
+        collection_service.persist_observation_failure(
+            snapshot,
+            collection_service.CollectionError(
+                category=ErrorCategory.UNKNOWN,
+                message="late failure",
+            ),
+        )
+
+        with session_factory() as db:
+            observation = db.get(Observation, seeded["observation_id"])
+            attempt = db.get(CollectionAttempt, seeded["attempt_id"])
+            assert observation.status == "running"
+            assert observation.invalid_reason is None
+            assert attempt.provider_status == "running"
+            assert attempt.error_message is None
+    finally:
+        collection_service.reset_runtime()
+
+
+def test_claim_ignores_finalized_run(session_factory, tmp_path):
+    """Break caught: a queued worker can claim an Observation after finalize."""
+    from app.core.timezone import now_store
+    from app.geo_monitoring.observation_models import Observation
+
+    runtime = _make_collection_runtime(session_factory, tmp_path)
+    collection_service.configure_runtime(runtime)
+    try:
+        with session_factory() as db:
+            seeded = _seed_molizhishu_persist_graph(db)
+            observation = db.get(Observation, seeded["observation_id"])
+            observation.status = "pending"
+            run = db.get(MonitorRun, seeded["run_id"])
+            run.workflow_finalized_at = now_store()
+            db.commit()
+
+        assert collection_service.claim_observation(seeded["observation_id"]) is None
+
+        with session_factory() as db:
+            assert db.get(Observation, seeded["observation_id"]).status == "pending"
+    finally:
+        collection_service.reset_runtime()
+
+
+def test_attempt_creation_ignores_run_finalized_after_claim(session_factory, tmp_path):
+    """Break caught: finalize can land between Observation claim and Attempt insert."""
+    from sqlalchemy import func, select
+
+    from app.core.timezone import now_store
+    from app.geo_monitoring.observation_models import CollectionAttempt
+
+    runtime = _make_collection_runtime(session_factory, tmp_path)
+    collection_service.configure_runtime(runtime)
+    try:
+        with session_factory() as db:
+            seeded = _seed_molizhishu_persist_graph(db)
+            snapshot = _observation_snapshot(db, seeded)
+            before = db.scalar(
+                select(func.count())
+                .select_from(CollectionAttempt)
+                .where(CollectionAttempt.observation_id == seeded["observation_id"])
+            )
+            run = db.get(MonitorRun, seeded["run_id"])
+            run.workflow_finalized_at = now_store()
+            db.commit()
+
+        created = collection_service.start_attempt(snapshot, attempt_id=120000000999)
+
+        assert created is None
+        with session_factory() as db:
+            after = db.scalar(
+                select(func.count())
+                .select_from(CollectionAttempt)
+                .where(CollectionAttempt.observation_id == seeded["observation_id"])
+            )
+            assert after == before
+    finally:
+        collection_service.reset_runtime()
+
+
+def test_missing_batch_failure_ignores_finalized_run(session_factory):
+    """Break caught: batch setup failure rewrites frozen Run and Observation facts."""
+    from app.core.timezone import now_store
+    from app.geo_monitoring.observation_models import Observation
+
+    with session_factory() as db:
+        seeded = _seed_molizhishu_persist_graph(db)
+        observation = db.get(Observation, seeded["observation_id"])
+        observation.status = "pending"
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.workflow_finalized_at = now_store()
+        before = (run.status, run.collection_status, observation.status)
+        db.commit()
+
+    with session_factory() as db:
+        collection_service._fail_run_missing_provider_batch(
+            db, seeded["run_id"], "late batch setup failure"
+        )
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        observation = db.get(Observation, seeded["observation_id"])
+        assert (run.status, run.collection_status, observation.status) == before
+
+
+def test_enqueue_observations_ignores_finalized_run(
+    session_factory, tmp_path, monkeypatch
+):
+    """Break caught: a retry enqueues collection workers after finalize."""
+    from app.core.timezone import now_store
+
+    runtime = _make_collection_runtime(session_factory, tmp_path)
+    collection_service.configure_runtime(runtime)
+    monkeypatch.setattr(
+        "app.worker.actors.collection.collect_observation.send",
+        lambda *_args, **_kwargs: pytest.fail("finalized run must not dispatch"),
+    )
+    try:
+        with session_factory() as db:
+            seeded = _seed_molizhishu_persist_graph(db)
+            from app.geo_monitoring.observation_models import Observation
+
+            db.get(Observation, seeded["observation_id"]).status = "pending"
+            run = db.get(MonitorRun, seeded["run_id"])
+            run.collection_source = "official"
+            run.workflow_finalized_at = now_store()
+            db.commit()
+
+        assert collection_service.enqueue_run_observations(seeded["run_id"]) == 0
+    finally:
+        collection_service.reset_runtime()
+
+
 def test_molizhishu_success_persists_citation_list(session_factory, tmp_path):
     from app.geo_monitoring.observation_models import ObservationCitation
 
