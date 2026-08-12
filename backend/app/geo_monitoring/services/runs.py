@@ -528,7 +528,6 @@ def _active_run_workflow_condition():
     return or_(
         MonitorRun.status.notin_(RUN_TERMINAL_STATUSES),
         MonitorRun.analysis_status.in_(("pending", "running")),
-        MonitorRun.citation_tracking_status.in_(("pending", "running")),
     )
 
 
@@ -591,7 +590,10 @@ def cancel_active_runs_for_project(
             .where(
                 MonitorRun.project_id == project_id,
                 MonitorRun.is_deleted.is_(False),
-                _active_run_workflow_condition(),
+                or_(
+                    _active_run_workflow_condition(),
+                    MonitorRun.citation_tracking_status.in_(("pending", "running")),
+                ),
             )
             .order_by(MonitorRun.id)
             .with_for_update()

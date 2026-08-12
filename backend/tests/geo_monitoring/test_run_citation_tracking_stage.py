@@ -23,6 +23,7 @@ from app.geo_monitoring.services.run_citation_tracking import (
     mark_tracking_skipped,
     maybe_enqueue_tracking,
     reset_failed_tracking_for_retry,
+    start_tracking_snapshot,
 )
 from app.geo_monitoring.services.work_citation_tracking import (
     compute_run_citation_snapshot,
@@ -431,7 +432,7 @@ def test_build_tracking_payload_serializes_run_scoped_tracking_state(db):
         "citation_tracking": {"attempt_count": 2, "last_error": "failed"}
     }
 
-    payload = build_tracking_payload(run)
+    payload = build_tracking_payload(run, collection_ready=True)
 
     assert payload["run_id"] == run.id
     assert payload["citation_tracking_status"] == "failed"
@@ -449,6 +450,26 @@ def test_mark_tracking_skipped_records_reason_without_overwriting_result_json(db
     assert run.citation_tracking_status == "skipped"
     assert run.result_json["citation_tracking"]["skip_reason"] == "no_valid_answers"
     assert run.result_json["other_key"] == "kept"
+
+
+def test_dispatch_history_keeps_only_latest_fifty_entries(db):
+    seeded = _seed_run(db, platforms=("qwen",))
+    run = db.get(MonitorRun, seeded["run_id"])
+    history = [{"token": f"old-{index}"} for index in range(55)]
+    run.result_json = {
+        "citation_tracking": {
+            "dispatch_token": "current-token",
+            "dispatch_state": "queued",
+            "dispatch_history": history,
+        }
+    }
+
+    mark_tracking_skipped(db, run, "run_cancelled")
+
+    stored = run.result_json["citation_tracking"]["dispatch_history"]
+    assert len(stored) == 50
+    assert stored[0]["token"] == "old-6"
+    assert stored[-1]["token"] == "current-token"
 
 
 def test_claim_tracking_run_is_compare_and_set_idempotent(db):
@@ -512,14 +533,20 @@ def test_complete_tracking_run_preserves_claimed_attempt_count(db):
 
     claimed = claim_tracking_run(db, run.id)
     assert claimed is not None
-    complete_tracking_run(db, run.id, {"citation_count": 0, "attempt_count": 0})
+    token = claimed.result_json["citation_tracking"]["dispatch_token"]
+    complete_tracking_run(
+        db,
+        run.id,
+        {"citation_count": 0, "attempt_count": 0},
+        dispatch_token=token,
+    )
     db.refresh(run)
 
     assert run.citation_tracking_status == "completed"
     assert run.result_json["citation_tracking"]["attempt_count"] == 4
 
 
-def test_complete_tracking_run_rechecks_integrity_before_publish(db):
+def test_complete_tracking_run_ignores_integrity_state(db):
     seeded = _seed_run(db, platforms=("qwen",))
     run = db.get(MonitorRun, seeded["run_id"])
     run.workflow_finalized_at = now_store()
@@ -531,11 +558,8 @@ def test_complete_tracking_run_rechecks_integrity_before_publish(db):
     complete_tracking_run(db, run.id, {"citation_count": 1})
     db.refresh(run)
 
-    assert run.citation_tracking_status == "skipped"
-    assert run.result_json["citation_tracking"]["skip_reason"] == (
-        "fact_integrity_failed"
-    )
-    assert "citation_count" not in run.result_json["citation_tracking"]
+    assert run.citation_tracking_status == "completed"
+    assert run.result_json["citation_tracking"]["citation_count"] == 1
 
 
 def test_fail_tracking_run_sanitizes_and_truncates_error_text(db):
@@ -629,6 +653,210 @@ def test_successful_dispatch_owner_suppresses_duplicate_pending_trigger(db):
     tracking = run.result_json["citation_tracking"]
     assert tracking["dispatch_token"] == dispatched[0][1]
     assert tracking["dispatch_state"] == "queued"
+
+
+def test_trigger_reclaims_stale_pending_dispatch_owner(db):
+    seeded = _seed_run(db, platforms=("qwen",))
+    run = db.get(MonitorRun, seeded["run_id"])
+    _make_tracking_ready(run)
+    stale_at = now_store() - tracking_service.TRACKING_OWNER_STALE_AFTER - timedelta(
+        seconds=1
+    )
+    run.result_json = {
+        "citation_tracking": {
+            "dispatch_token": "stale-pending-owner",
+            "dispatch_state": "queued",
+            "dispatch_owned_at": stale_at.isoformat(),
+            "dispatch_queued_at": stale_at.isoformat(),
+        }
+    }
+    db.commit()
+    dispatched: list[tuple[int, str]] = []
+
+    assert maybe_enqueue_tracking(
+        db,
+        run.id,
+        dispatch=lambda run_id, token: dispatched.append((run_id, token)),
+    )
+    db.refresh(run)
+    tracking = run.result_json["citation_tracking"]
+    assert dispatched[0][1] != "stale-pending-owner"
+    assert tracking["dispatch_token"] == dispatched[0][1]
+    assert tracking["dispatch_history"][-1]["outcome"] == "stale_pending_reclaimed"
+
+
+def test_trigger_does_not_reclaim_fresh_pending_dispatch_owner(db):
+    seeded = _seed_run(db, platforms=("qwen",))
+    run = db.get(MonitorRun, seeded["run_id"])
+    _make_tracking_ready(run)
+    owned_at = now_store().isoformat()
+    run.result_json = {
+        "citation_tracking": {
+            "dispatch_token": "fresh-pending-owner",
+            "dispatch_state": "queued",
+            "dispatch_owned_at": owned_at,
+            "dispatch_queued_at": owned_at,
+        }
+    }
+    db.commit()
+
+    assert maybe_enqueue_tracking(db, run.id, dispatch=pytest.fail) is False
+    db.refresh(run)
+    assert (
+        run.result_json["citation_tracking"]["dispatch_token"]
+        == "fresh-pending-owner"
+    )
+
+
+def test_trigger_reclaims_stale_running_owner_and_stale_actor_loses_cas(db):
+    seeded = _seed_run(db, platforms=("qwen",))
+    run = db.get(MonitorRun, seeded["run_id"])
+    _make_tracking_ready(run)
+    stale_at = now_store() - tracking_service.TRACKING_OWNER_STALE_AFTER - timedelta(
+        seconds=1
+    )
+    run.citation_tracking_status = "running"
+    run.citation_tracking_started_at = stale_at
+    run.result_json = {
+        "citation_tracking": {
+            "dispatch_token": "stale-running-owner",
+            "dispatch_state": "claimed",
+            "dispatch_owned_at": stale_at.isoformat(),
+            "dispatch_claimed_at": stale_at.isoformat(),
+            "attempt_count": 1,
+        }
+    }
+    db.commit()
+    dispatched: list[tuple[int, str]] = []
+
+    assert maybe_enqueue_tracking(
+        db,
+        run.id,
+        dispatch=lambda run_id, token: dispatched.append((run_id, token)),
+    )
+    new_token = dispatched[0][1]
+    complete_tracking_run(
+        db,
+        run.id,
+        {"citation_count": 99},
+        dispatch_token="stale-running-owner",
+    )
+    fail_tracking_run(
+        db,
+        run.id,
+        "late stale actor",
+        dispatch_token="stale-running-owner",
+    )
+    db.commit()
+    db.refresh(run)
+    tracking = run.result_json["citation_tracking"]
+    assert run.citation_tracking_status == "pending"
+    assert tracking["dispatch_token"] == new_token
+    assert tracking["dispatch_history"][-1]["outcome"] == "stale_running_reclaimed"
+    assert "citation_count" not in tracking
+    assert tracking.get("last_error") is None
+
+
+def test_owner_cas_rejects_missing_token_but_allows_legacy_ownerless_run(db):
+    seeded = _seed_run(db, platforms=("qwen",))
+    run = db.get(MonitorRun, seeded["run_id"])
+    _make_tracking_ready(run)
+    run.citation_tracking_status = "running"
+    run.result_json = {
+        "citation_tracking": {
+            "dispatch_token": "owned-run-token",
+            "dispatch_state": "claimed",
+        }
+    }
+    db.commit()
+
+    complete_tracking_run(db, run.id, {"citation_count": 9})
+    fail_tracking_run(db, run.id, "missing token must not win")
+    db.commit()
+    db.refresh(run)
+    assert run.citation_tracking_status == "running"
+    assert run.result_json["citation_tracking"]["dispatch_token"] == "owned-run-token"
+    assert "citation_count" not in run.result_json["citation_tracking"]
+
+    run.result_json = {"citation_tracking": {"attempt_count": 1}}
+    db.commit()
+    complete_tracking_run(db, run.id, {"citation_count": 1})
+    db.commit()
+    db.refresh(run)
+    assert run.citation_tracking_status == "completed"
+    assert run.result_json["citation_tracking"]["citation_count"] == 1
+
+
+def test_stale_actor_cannot_move_new_owner_snapshot_boundary(db):
+    seeded = _seed_run(db, platforms=("qwen",))
+    run = db.get(MonitorRun, seeded["run_id"])
+    _make_tracking_ready(run)
+    run.citation_tracking_status = "running"
+    run.citation_tracking_started_at = None
+    run.result_json = {
+        "citation_tracking": {
+            "dispatch_token": "new-owner-token",
+            "dispatch_state": "claimed",
+        }
+    }
+    db.commit()
+
+    assert (
+        start_tracking_snapshot(
+            db,
+            run.id,
+            dispatch_token="stale-owner-token",
+        )
+        is None
+    )
+    db.refresh(run)
+    assert run.citation_tracking_started_at is None
+
+    started = start_tracking_snapshot(
+        db,
+        run.id,
+        dispatch_token="new-owner-token",
+    )
+    assert started is not None
+    assert started.citation_tracking_started_at is not None
+
+
+def test_claim_releases_current_owner_when_collection_is_no_longer_terminal(db):
+    """Break caught: collection rollback leaves a pending Run permanently owned."""
+    seeded = _seed_run(db, platforms=("qwen",))
+    run = db.get(MonitorRun, seeded["run_id"])
+    _make_tracking_ready(run)
+    db.commit()
+    dispatched: list[tuple[int, str]] = []
+    assert maybe_enqueue_tracking(
+        db,
+        run.id,
+        dispatch=lambda run_id, token: dispatched.append((run_id, token)),
+    )
+    first_token = dispatched[0][1]
+    run.collection_status = "running"
+    db.commit()
+
+    assert claim_tracking_run(db, run.id, dispatch_token="stale-token") is None
+    db.refresh(run)
+    assert run.result_json["citation_tracking"]["dispatch_token"] == first_token
+
+    assert claim_tracking_run(db, run.id, dispatch_token=first_token) is None
+    db.refresh(run)
+    tracking = run.result_json["citation_tracking"]
+    assert run.citation_tracking_status == "pending"
+    assert tracking["dispatch_token"] is None
+    assert tracking["dispatch_state"] is None
+    assert tracking["dispatch_history"][-1]["outcome"] == "collection_not_terminal"
+
+    run.collection_status = "completed"
+    db.commit()
+    assert maybe_enqueue_tracking(
+        db,
+        run.id,
+        dispatch=lambda run_id, token: dispatched.append((run_id, token)),
+    )
+    assert dispatched[-1][1] != first_token
 
 
 def test_claimed_dispatch_owner_blocks_trigger_without_failure(db):
@@ -765,16 +993,16 @@ def test_maybe_enqueue_does_not_rewrite_completed_stage_when_feature_changes(
 
 
 @pytest.mark.parametrize(
-    ("analysis_status", "integrity_status", "reason"),
+    ("analysis_status", "integrity_status"),
     [
-        ("failed", "pending", "analysis_failed"),
-        ("completed", "failed", "fact_integrity_failed"),
+        ("failed", "pending"),
+        ("completed", "failed"),
     ],
 )
-def test_terminal_upstream_failure_marks_tracking_skipped(
-    db, analysis_status, integrity_status, reason
+def test_analysis_and_integrity_states_do_not_block_tracking(
+    db, analysis_status, integrity_status
 ):
-    """Break caught: permanent upstream failure leaves tracking retryable."""
+    """Tracking is driven by collection facts, not analysis lifecycle state."""
     seeded = _seed_run(db, platforms=("qwen",))
     run = db.get(MonitorRun, seeded["run_id"])
     _make_tracking_ready(run)
@@ -782,23 +1010,33 @@ def test_terminal_upstream_failure_marks_tracking_skipped(
     run.fact_integrity_status = integrity_status
     db.commit()
 
-    assert maybe_enqueue_tracking(db, run.id, dispatch=pytest.fail) is False
+    dispatched: list[int] = []
+    assert maybe_enqueue_tracking(
+        db,
+        run.id,
+        dispatch=lambda run_id, _token: dispatched.append(run_id),
+    ) is True
     db.refresh(run)
-    assert run.citation_tracking_status == "skipped"
-    assert run.result_json["citation_tracking"]["skip_reason"] == reason
+    assert run.citation_tracking_status == "pending"
+    assert dispatched == [run.id]
 
 
-def test_pending_upstream_state_keeps_tracking_pending(db):
-    """Break caught: an in-progress integrity check is prematurely terminalized."""
+def test_pending_integrity_state_does_not_block_tracking(db):
     seeded = _seed_run(db, platforms=("qwen",))
     run = db.get(MonitorRun, seeded["run_id"])
     _make_tracking_ready(run)
     run.fact_integrity_status = "running"
     db.commit()
 
-    assert maybe_enqueue_tracking(db, run.id, dispatch=pytest.fail) is False
+    dispatched: list[int] = []
+    assert maybe_enqueue_tracking(
+        db,
+        run.id,
+        dispatch=lambda run_id, _token: dispatched.append(run_id),
+    ) is True
     db.refresh(run)
     assert run.citation_tracking_status == "pending"
+    assert dispatched == [run.id]
 
 
 def test_tracking_dispatch_failure_marks_only_tracking_failed(db):
@@ -841,23 +1079,15 @@ def test_complete_tracking_accepts_every_ready_analysis_terminal(db, analysis_st
 
 
 @pytest.mark.parametrize(
-    ("mutate", "reason"),
+    "mutate",
     [
-        (lambda run: setattr(run, "workflow_finalized_at", None), "workflow_not_finalized"),
-        (lambda run: setattr(run, "is_deleted", True), "run_cancelled"),
-        (lambda run: setattr(run, "status", "cancelled"), "run_cancelled"),
-        (lambda run: setattr(run, "analysis_status", "failed"), "analysis_failed"),
-        (
-            lambda run: setattr(run, "fact_integrity_status", "failed"),
-            "fact_integrity_failed",
-        ),
+        lambda run: setattr(run, "workflow_finalized_at", None),
+        lambda run: setattr(run, "analysis_status", "failed"),
+        lambda run: setattr(run, "fact_integrity_status", "failed"),
     ],
-    ids=["not-finalized", "deleted", "cancelled", "analysis", "integrity"],
+    ids=["not-finalized", "analysis", "integrity"],
 )
-def test_complete_tracking_rechecks_every_gate_without_snapshot_lifecycle_override(
-    db, mutate, reason
-):
-    """Break caught: stale compute publishes after a gate closes or corrupts metadata."""
+def test_complete_tracking_ignores_unrelated_workflow_state(db, mutate):
     seeded = _seed_run(db, platforms=("qwen",))
     run = db.get(MonitorRun, seeded["run_id"])
     _make_tracking_ready(run)
@@ -889,11 +1119,45 @@ def test_complete_tracking_rechecks_every_gate_without_snapshot_lifecycle_overri
     db.refresh(run)
     tracking = run.result_json["citation_tracking"]
 
-    assert run.citation_tracking_status == "skipped"
+    assert run.citation_tracking_status == "completed"
     assert run.citation_tracking_started_at == started_at
     assert tracking["attempt_count"] == 3
     assert tracking["last_error"] is None
-    assert tracking["skip_reason"] == reason
+    assert tracking["skip_reason"] is None
     assert tracking["invalidated_at"] == "kept-invalidation"
     assert "started_at" not in tracking
+    assert tracking["citation_count"] == 99
+
+
+@pytest.mark.parametrize(
+    ("mutate", "status", "reason"),
+    [
+        (lambda run: setattr(run, "is_deleted", True), "skipped", "run_cancelled"),
+        (lambda run: setattr(run, "status", "cancelled"), "skipped", "run_cancelled"),
+        (
+            lambda run: setattr(run, "collection_status", "running"),
+            "failed",
+            None,
+        ),
+    ],
+    ids=["deleted", "cancelled", "collection-active"],
+)
+def test_complete_tracking_rechecks_collection_lifecycle(
+    db, mutate, status, reason
+):
+    seeded = _seed_run(db, platforms=("qwen",))
+    run = db.get(MonitorRun, seeded["run_id"])
+    _make_tracking_ready(run)
+    run.citation_tracking_status = "running"
+    run.result_json = {"citation_tracking": {"attempt_count": 1}}
+    mutate(run)
+    db.commit()
+
+    complete_tracking_run(db, run.id, {"citation_count": 99})
+    db.commit()
+    db.refresh(run)
+    tracking = run.result_json["citation_tracking"]
+
+    assert run.citation_tracking_status == status
+    assert tracking.get("skip_reason") == reason
     assert "citation_count" not in tracking

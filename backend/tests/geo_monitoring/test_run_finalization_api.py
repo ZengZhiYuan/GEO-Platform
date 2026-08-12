@@ -7,7 +7,6 @@ from datetime import datetime
 import pytest
 from sqlalchemy import select
 
-from app.core.exceptions import BusinessException
 from app.core.id_generator_runtime import next_segment_id
 from app.geo_monitoring.models import MonitorProject, MonitorRun, ProviderBatch
 from app.geo_monitoring.observation_models import CollectionAttempt, Observation
@@ -52,7 +51,10 @@ def test_finalize_rejects_active_observation_with_blocker_counts(
         assert db.get(MonitorRun, run_id).workflow_finalized_at is None
 
 
-@pytest.mark.parametrize("status", ["pending", "running", "submitted"])
+@pytest.mark.parametrize(
+    "status",
+    ["pending", "running", "submitted", "assigned", "processing", None, "unknown"],
+)
 def test_finalize_rejects_active_collection_attempt(
     client, session_factory, status
 ):
@@ -76,6 +78,34 @@ def test_finalize_rejects_active_collection_attempt(
     assert response.status_code == 409
     assert response.json()["code"] == 40910
     assert response.json()["data"]["attempt_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["success", "failed", "cancelled", "completed", "error", "stopped"],
+)
+def test_finalize_accepts_terminal_collection_attempt(
+    client, session_factory, status
+):
+    run_id = _seed_finalizable_run(session_factory)
+    with session_factory() as db:
+        observation_id = db.scalar(
+            select(Observation.id).where(Observation.run_id == run_id)
+        )
+        db.add(
+            CollectionAttempt(
+                id=next_segment_id(),
+                observation_id=observation_id,
+                attempt_no=1,
+                provider_status=status,
+            )
+        )
+        db.commit()
+
+    response = client.post(f"/api/geo-monitoring/runs/{run_id}/finalize")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["workflow_finalized"] is True
 
 
 @pytest.mark.parametrize("status", ["pending", "submitted", "processing"])
@@ -195,27 +225,7 @@ def test_collection_terminal_does_not_dispatch_tracking_for_collection_only_run(
         assert run.citation_tracking_status == "pending"
 
 
-def test_collection_only_finalizer_rejects_full_run_without_writing_barrier(
-    session_factory,
-):
-    """The tracking entry must never finalize a full Run before rejecting it."""
-    run_id = _seed_finalizable_run(session_factory)
-
-    with session_factory() as db:
-        from app.geo_monitoring.services.run_finalization import (
-            finalize_collection_for_tracking,
-        )
-
-        with pytest.raises(BusinessException) as exc_info:
-            finalize_collection_for_tracking(db, run_id)
-        assert exc_info.value.code == 40910
-        db.rollback()
-
-    with session_factory() as db:
-        assert db.get(MonitorRun, run_id).workflow_finalized_at is None
-
-
-def test_finalize_with_no_valid_answers_skips_analysis_and_tracking(
+def test_finalize_with_no_valid_answers_does_not_change_tracking(
     client, session_factory, monkeypatch
 ):
     run_id = _seed_finalizable_run(session_factory, valid_answers=False)
@@ -231,13 +241,11 @@ def test_finalize_with_no_valid_answers_skips_analysis_and_tracking(
     data = response.json()["data"]
     assert data["analysis_queued"] is False
     assert data["analysis_status"] == "skipped"
-    assert data["citation_tracking_status"] == "skipped"
+    assert data["citation_tracking_status"] == "pending"
     assert sent == []
     with session_factory() as db:
-        tracking = (db.get(MonitorRun, run_id).result_json or {})[
-            "citation_tracking"
-        ]
-        assert tracking["skip_reason"] == "no_valid_answers"
+        run = db.get(MonitorRun, run_id)
+        assert run.citation_tracking_status == "pending"
 
 
 def test_finalize_dispatch_failure_preserves_barrier_and_is_retryable(

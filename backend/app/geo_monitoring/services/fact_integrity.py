@@ -364,16 +364,6 @@ def audit_recent_eligible_run_integrity(
         locked.fact_integrity_status = "failed"
         locked.fact_integrity_checked_at = report.checked_at
         locked.fact_integrity_report_json = report.to_json()
-        from app.geo_monitoring.services.run_citation_tracking import (
-            mark_tracking_skipped,
-        )
-
-        mark_tracking_skipped(db, locked, "fact_integrity_revoked")
-        result_json = dict(locked.result_json or {})
-        tracking = dict(result_json.get("citation_tracking") or {})
-        tracking["invalidated_at"] = report.checked_at.isoformat()
-        result_json["citation_tracking"] = tracking
-        locked.result_json = result_json
         project_id = locked.project_id
         failed_run_id = locked.id
         db.commit()

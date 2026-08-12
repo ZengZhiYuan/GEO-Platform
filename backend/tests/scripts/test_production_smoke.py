@@ -134,8 +134,6 @@ def test_business_loop_finalizes_workflow_instead_of_bypassing_barrier(monkeypat
         requested.append((method, url))
         if url.endswith("/finalize"):
             return 200, {"code": 0, "data": {"analysis_status": "pending"}}, 1.0
-        if url.endswith("/projects/3/citation-tracking/runs/7"):
-            return 200, {"code": 0, "data": {"status": "completed"}}, 1.0
         if url.endswith("/runs/7"):
             return 200, {"code": 0, "data": {"analysis_status": "completed"}}, 1.0
         if url.endswith("/reports"):
@@ -150,7 +148,6 @@ def test_business_loop_finalizes_workflow_instead_of_bypassing_barrier(monkeypat
         "_wait_report_completed",
         lambda _client, _ctx, _report_id: (True, {"status": "completed"}),
     )
-    monkeypatch.setattr(smoke.settings, "WORK_CITATION_TRACKING_ENABLED", True)
     ctx = smoke.SmokeContext(base_url="http://test", project_id=3, run_id=7)
 
     assert smoke._run_analysis_and_report(object(), ctx) is True
@@ -162,31 +159,31 @@ def test_business_loop_finalizes_workflow_instead_of_bypassing_barrier(monkeypat
         "GET",
         "http://test/api/geo-monitoring/runs/7",
     )
-    assert requested[2] == (
-        "GET",
-        "http://test/api/geo-monitoring/projects/3/citation-tracking/runs/7",
-    )
+    assert all("citation-tracking" not in url for _method, url in requested)
     assert all(not url.endswith("/analyze") for _method, url in requested)
 
 
-def test_business_loop_fails_when_run_citation_tracking_fails(monkeypatch):
+def test_business_loop_does_not_call_run_citation_tracking(monkeypatch):
     smoke = _load_production_smoke_module()
 
     def fake_req(_client, _method, url, **_kwargs):
         if url.endswith("/finalize"):
             return 200, {"code": 0, "data": {"analysis_status": "completed"}}, 1.0
-        if url.endswith("/projects/3/citation-tracking/runs/7"):
-            return 200, {"code": 0, "data": {"status": "failed"}}, 1.0
         if url.endswith("/runs/7"):
             return 200, {"code": 0, "data": {"analysis_status": "completed"}}, 1.0
+        if url.endswith("/reports"):
+            return 200, {"code": 0, "data": {"reports": [{"id": 9}]}}, 1.0
+        if url.endswith("/download"):
+            return 200, b"pdf", 1.0
         raise AssertionError(url)
 
     monkeypatch.setattr(smoke, "_req", fake_req)
-    monkeypatch.setattr(smoke.settings, "WORK_CITATION_TRACKING_ENABLED", True)
+    monkeypatch.setattr(
+        smoke,
+        "_wait_report_completed",
+        lambda _client, _ctx, _report_id: (True, {"status": "completed"}),
+    )
     ctx = smoke.SmokeContext(base_url="http://test", project_id=3, run_id=7)
 
-    assert smoke._run_analysis_and_report(object(), ctx) is False
-    assert any(
-        step.name == "等待作品引用追踪终态" and not step.passed
-        for step in ctx.steps
-    )
+    assert smoke._run_analysis_and_report(object(), ctx) is True
+    assert all(step.name != "等待作品引用追踪终态" for step in ctx.steps)

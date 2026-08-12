@@ -218,19 +218,10 @@ def _eligible_observation_fact_conditions(
         Observation.is_valid.is_(True),
         MonitorRun.project_id == project_id,
         MonitorRun.is_deleted.is_(False),
+        MonitorRun.status != "cancelled",
         MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
-        or_(
-            and_(
-                MonitorRun.workflow_mode == "full",
-                MonitorRun.analysis_status.in_(("completed", "partial_success")),
-                MonitorRun.fact_integrity_status == "passed",
-            ),
-            and_(
-                MonitorRun.workflow_mode == "collection_only",
-                MonitorRun.workflow_finalized_at.is_not(None),
-                MonitorRun.analysis_status == "skipped",
-                MonitorRun.fact_integrity_status.is_(None),
-            ),
+        MonitorRun.collection_status.in_(
+            ("completed", "partial_success", "failed", "cancelled")
         ),
     ]
     if require_citation:

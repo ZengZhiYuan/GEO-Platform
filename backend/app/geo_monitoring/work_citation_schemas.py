@@ -78,6 +78,7 @@ class CitationTrackingRunData(BaseModel):
     run_id: int
     project_id: int
     status: str
+    collection_ready: bool
     workflow_mode: str = "full"
     workflow_finalized_at: datetime | None = None
     analysis_status: str

@@ -475,7 +475,7 @@ def test_fire_schedule_skips_when_project_has_running_run(db, schedule_setup):
     assert schedule.next_run_at > schedule.last_run_at if schedule.last_run_at else True
 
 
-def test_fire_schedule_blocks_terminal_run_until_tracking_finishes(db, schedule_setup):
+def test_fire_schedule_ignores_terminal_run_with_pending_tracking(db, schedule_setup):
     schedule = _create_schedule(db, schedule_setup["project_id"])
     blocker = MonitorRun(
         run_no="TERMINAL-PENDING-TRACKING",
@@ -499,14 +499,16 @@ def test_fire_schedule_blocks_terminal_run_until_tracking_finishes(db, schedule_
         db, schedule.id, schedule_service.as_utc(schedule.next_run_at)
     )
 
-    assert result is None
+    assert result is not None
+    assert result.id != blocker.id
     log = db.execute(
         select(MonitorScheduleExecutionLog).where(
             MonitorScheduleExecutionLog.schedule_id == schedule.id
         )
     ).scalar_one()
-    assert log.skip_reason == "running_run_exists"
-    assert log.blocking_run_id == blocker.id
+    assert log.status == "success"
+    assert log.run_id == result.id
+    assert log.blocking_run_id is None
 
 
 def test_fire_schedule_writes_success_execution_log(db, schedule_setup):

@@ -488,16 +488,17 @@ def test_audit_recent_eligible_run_marks_failed_without_rewriting_stages(
         assert run.status == "partial_success"
         assert run.analysis_status == "completed"
         assert run.completed_at is not None
-        assert run.citation_tracking_status == "skipped"
+        assert run.citation_tracking_status == "completed"
         tracking = run.result_json["citation_tracking"]
-        assert tracking["skip_reason"] == "fact_integrity_revoked"
-        assert tracking["invalidated_at"]
         assert tracking["citation_count"] == 3
         from app.geo_monitoring.services.run_citation_tracking import (
             build_tracking_payload,
         )
 
-        assert build_tracking_payload(run)["result"] is None
+        assert build_tracking_payload(run, collection_ready=True)["result"] == {
+            "citation_count": 3,
+            "tracked_work_count": 2,
+        }
         assert run.project_id in invalidated
     finally:
         shutdown_id_generator()

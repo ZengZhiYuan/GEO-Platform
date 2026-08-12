@@ -36,6 +36,7 @@ from app.geo_monitoring.observation_models import (
     Observation,
     ObservationBrand,
     ObservationCitation,
+    CollectionAttempt,
     RunBrandScope,
 )
 from app.geo_monitoring.repositories.brand_facts import freeze_run_brand_scope
@@ -155,6 +156,7 @@ _TRACKING_RESPONSE_FIELDS = {
     "run_id",
     "project_id",
     "status",
+    "collection_ready",
     "workflow_mode",
     "workflow_finalized_at",
     "analysis_status",
@@ -259,17 +261,31 @@ def test_tracking_trigger_dispatches_ready_pending_run_and_reports_real_queue(
     assert dispatched == [run_id]
 
 
-def test_tracking_trigger_finalizes_collection_only_run_and_dispatches(
-    client, session_factory, project_id, monkeypatch
+@pytest.mark.parametrize(
+    ("workflow_mode", "analysis_status", "fact_integrity_status"),
+    [
+        ("full", "running", "running"),
+        ("full", "failed", "failed"),
+        ("collection_only", "skipped", None),
+    ],
+)
+def test_tracking_trigger_only_requires_terminal_collection(
+    client,
+    session_factory,
+    project_id,
+    monkeypatch,
+    workflow_mode,
+    analysis_status,
+    fact_integrity_status,
 ) -> None:
-    """Break caught: the public integration API still requires a separate finalize call."""
+    """Tracking is caller-orchestrated and must not finalize or inspect analysis."""
     run_id = _create_tracking_run(
         session_factory,
         project_id=project_id,
-        workflow_mode="collection_only",
+        workflow_mode=workflow_mode,
         workflow_finalized_at=None,
-        analysis_status="skipped",
-        fact_integrity_status=None,
+        analysis_status=analysis_status,
+        fact_integrity_status=fact_integrity_status,
     )
     with session_factory() as db:
         run = db.get(MonitorRun, run_id)
@@ -308,12 +324,17 @@ def test_tracking_trigger_finalizes_collection_only_run_and_dispatches(
 
     assert response.status_code == 200, response.text
     data = response.json()["data"]
-    assert data["workflow_mode"] == "collection_only"
-    assert data["workflow_finalized_at"] is not None
-    assert data["analysis_status"] == "skipped"
-    assert data["fact_integrity_status"] is None
+    assert data["collection_ready"] is True
+    assert data["workflow_mode"] == workflow_mode
+    assert data["workflow_finalized_at"] is None
+    assert data["analysis_status"] == analysis_status
+    assert data["fact_integrity_status"] == fact_integrity_status
     assert data["queued"] is True
     assert dispatched == [run_id]
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, run_id)
+        assert run.workflow_finalized_at is None
 
 
 def test_tracking_trigger_returns_controlled_retryable_dispatch_failure(
@@ -407,7 +428,7 @@ def test_tracking_trigger_does_not_recover_skipped_terminal_state(
     assert dispatched == []
 
 
-def test_tracking_status_exposes_revoked_integrity_snapshot_as_invalidated(
+def test_tracking_status_exposes_legacy_revoked_snapshot_for_audit(
     client, session_factory, project_id
 ) -> None:
     """Break caught: GET hides a persisted revoked terminal state behind readiness."""
@@ -438,15 +459,18 @@ def test_tracking_status_exposes_revoked_integrity_snapshot_as_invalidated(
     data = response.json()["data"]
     assert data["status"] == "skipped"
     assert data["fact_integrity_status"] == "failed"
-    assert data["result"] is None
+    assert data["result"] == {
+        "algorithm_version": 1,
+        "citation_count": 3,
+    }
     assert data["skip_reason"] == "fact_integrity_revoked"
     assert data["invalidated_at"] == invalidated_at
 
 
-def test_tracking_status_rejects_unfinalized_non_revoked_skipped_run(
+def test_tracking_status_allows_unfinalized_skipped_run(
     client, session_factory, project_id
 ) -> None:
-    """Break caught: every skipped state bypasses the normal GET readiness gate."""
+    """GET exposes tracking state without requiring workflow finalization."""
     run_id = _create_tracking_run(
         session_factory,
         project_id=project_id,
@@ -459,14 +483,15 @@ def test_tracking_status_rejects_unfinalized_non_revoked_skipped_run(
         f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}"
     )
 
-    assert response.status_code == 409
-    assert response.json()["code"] == 40910
+    assert response.status_code == 200
+    assert response.json()["data"]["status"] == "skipped"
+    assert response.json()["data"]["collection_ready"] is True
 
 
-def test_tracking_trigger_rejects_revoked_integrity_snapshot(
+def test_tracking_trigger_does_not_reopen_revoked_integrity_snapshot(
     client, session_factory, project_id, monkeypatch
 ) -> None:
-    """Break caught: the skipped GET exception weakens the POST integrity gate."""
+    """A legacy skipped state stays terminal without an integrity gate."""
     run_id = _create_tracking_run(
         session_factory,
         project_id=project_id,
@@ -489,8 +514,9 @@ def test_tracking_trigger_rejects_revoked_integrity_snapshot(
         f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}/trigger"
     )
 
-    assert response.status_code == 409
-    assert response.json()["code"] == 40910
+    assert response.status_code == 200
+    assert response.json()["data"]["status"] == "skipped"
+    assert response.json()["data"]["queued"] is False
     assert dispatched == []
 
 
@@ -534,10 +560,10 @@ def test_tracking_trigger_explicitly_retries_failed_run(
     assert dispatched == [run_id]
 
 
-def test_failed_tracking_retry_rejects_another_active_run_in_same_project(
+def test_failed_tracking_retry_ignores_another_active_run_in_same_project(
     client, session_factory, project_id, monkeypatch
 ) -> None:
-    """Break caught: an old failed Run restarts beside a newer active workflow."""
+    """Independent Run tracking does not occupy the project workflow slot."""
     failed_run_id = _create_tracking_run(
         session_factory,
         project_id=project_id,
@@ -566,42 +592,149 @@ def test_failed_tracking_retry_rejects_another_active_run_in_same_project(
         f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{failed_run_id}/trigger"
     )
 
-    assert response.status_code == 409
-    assert response.json()["code"] == 40910
-    assert dispatched == []
+    assert response.status_code == 200
+    assert response.json()["data"]["queued"] is True
+    assert dispatched == [failed_run_id]
     with session_factory() as db:
         failed_run = db.get(MonitorRun, failed_run_id)
-        assert failed_run.citation_tracking_status == "failed"
-        assert failed_run.result_json["citation_tracking"]["last_error"] == "failed"
+        assert failed_run.citation_tracking_status == "pending"
+        assert failed_run.result_json["citation_tracking"]["last_error"] is None
 
 
-@pytest.mark.parametrize(
-    ("overrides", "expected_code"),
-    [
-        ({"status": "cancelled", "collection_status": "cancelled"}, 40910),
-        ({"workflow_finalized_at": None}, 40910),
-        ({"analysis_status": "running"}, 40910),
-        ({"analysis_status": "failed"}, 40910),
-        ({"fact_integrity_status": "running"}, 40910),
-        ({"fact_integrity_status": "failed"}, 40910),
-    ],
-    ids=[
-        "cancelled",
-        "not-finalized",
-        "analysis-running",
-        "analysis-failed",
-        "integrity-running",
-        "integrity-failed",
-    ],
-)
-def test_tracking_run_routes_reject_visible_not_ready_run(
-    client, session_factory, project_id, overrides, expected_code
+def test_tracking_status_reports_not_ready_while_trigger_rejects_active_collection(
+    client, session_factory, project_id, monkeypatch
 ) -> None:
-    """Break caught: status or trigger accepts a visible Run before its gates hold."""
+    """GET is observable during collection; POST cannot publish partial facts."""
     run_id = _create_tracking_run(
         session_factory,
         project_id=project_id,
-        **overrides,
+        status="collecting",
+        collection_status="running",
+        workflow_finalized_at=None,
+        analysis_status="skipped",
+        fact_integrity_status=None,
+    )
+    with session_factory() as db:
+        run = db.get(MonitorRun, run_id)
+        prompt = Prompt(
+            prompt_set_id=run.prompt_set_id,
+            prompt_code=f"active-tracking-{uuid4().hex}",
+            prompt_text="仍在采集的问题",
+        )
+        db.add(prompt)
+        db.flush()
+        db.add(
+            Observation(
+                id=next_segment_id(),
+                project_id=project_id,
+                run_id=run_id,
+                prompt_id=prompt.id,
+                platform_code="qwen",
+                status="running",
+                is_valid=True,
+                contains_brand=False,
+            )
+        )
+        db.commit()
+    dispatched: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.track_run_citations.send",
+        lambda current_run_id, _token: dispatched.append(current_run_id),
+    )
+
+    status = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}"
+    )
+    assert status.status_code == 200, status.text
+    assert status.json()["data"]["collection_ready"] is False
+
+    trigger = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}/trigger"
+    )
+    assert trigger.status_code == 409, trigger.text
+    assert trigger.json() == {
+        "code": 40910,
+        "message": "采集前置任务尚未全部结束",
+        "data": {
+            "observation_count": 1,
+            "attempt_count": 0,
+            "provider_batch_count": 0,
+        },
+    }
+    assert dispatched == []
+
+
+@pytest.mark.parametrize("provider_status", ["assigned", "processing", None, "unknown"])
+def test_tracking_trigger_rejects_every_nonterminal_attempt_status(
+    client,
+    session_factory,
+    project_id,
+    monkeypatch,
+    provider_status,
+) -> None:
+    run_id = _create_tracking_run(session_factory, project_id=project_id)
+    with session_factory() as db:
+        observation_id = db.scalar(
+            select(Observation.id).where(Observation.run_id == run_id)
+        )
+        if observation_id is None:
+            run = db.get(MonitorRun, run_id)
+            prompt = Prompt(
+                prompt_set_id=run.prompt_set_id,
+                prompt_code=f"attempt-gate-{uuid4().hex}",
+                prompt_text="Attempt终态门禁",
+            )
+            db.add(prompt)
+            db.flush()
+            observation = Observation(
+                id=next_segment_id(),
+                project_id=project_id,
+                run_id=run_id,
+                prompt_id=prompt.id,
+                platform_code="qwen",
+                status="success",
+                is_valid=True,
+                contains_brand=False,
+                raw_text="已完成回答",
+                normalized_text="已完成回答",
+                collected_at=now_store(),
+            )
+            db.add(observation)
+            db.flush()
+            observation_id = observation.id
+        db.add(
+            CollectionAttempt(
+                id=next_segment_id(),
+                observation_id=observation_id,
+                attempt_no=1,
+                provider_status=provider_status,
+            )
+        )
+        db.commit()
+    dispatched: list[int] = []
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.track_run_citations.send",
+        lambda current_run_id, _token: dispatched.append(current_run_id),
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}/trigger"
+    )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == 40910
+    assert response.json()["data"]["attempt_count"] == 1
+    assert dispatched == []
+
+
+def test_tracking_run_routes_reject_cancelled_run(
+    client, session_factory, project_id
+) -> None:
+    run_id = _create_tracking_run(
+        session_factory,
+        project_id=project_id,
+        status="cancelled",
+        collection_status="cancelled",
     )
 
     for method, suffix in ((client.get, ""), (client.post, "/trigger")):
@@ -609,7 +742,7 @@ def test_tracking_run_routes_reject_visible_not_ready_run(
             f"/api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}{suffix}"
         )
         assert response.status_code == 409
-        assert response.json()["code"] == expected_code
+        assert response.json()["code"] == 40910
 
 
 def test_tracking_run_routes_hide_mismatch_deleted_and_missing_run(
@@ -1075,10 +1208,10 @@ def test_create_summary_uses_90_day_boundary_while_list_keeps_default_7_days(
     assert summary["citation_count"] == 0
 
 
-def test_create_summary_requires_passed_fact_integrity(
+def test_create_summary_uses_terminal_collection_despite_failed_integrity(
     client, session_factory, project_id, monkeypatch
 ) -> None:
-    """Break caught: create bypasses the shared Run fact-integrity gate."""
+    """Live citation facts are independent from analysis integrity state."""
     _freeze_work_tracking_now(monkeypatch)
     url = "https://example.com/articles/create-response-failed-integrity"
     _seed_citation_facts(
@@ -1091,8 +1224,8 @@ def test_create_summary_requires_passed_fact_integrity(
 
     created = _create_work(client, project_id, url=url, title="门禁失败作品")
 
-    assert created["citation_summary"]["is_cited"] is False
-    assert created["citation_summary"]["citation_count"] == 0
+    assert created["citation_summary"]["is_cited"] is True
+    assert created["citation_summary"]["citation_count"] == 2
 
 
 def test_batch_add_only_enqueues_link_check_without_fetching_inline(

@@ -48,10 +48,16 @@ def track_run_citations(run_id: int, dispatch_token: str | None = None) -> None:
             return
         project_id = run.project_id
         tenant_id = run.tenant_id
+        claimed_tracking = (run.result_json or {}).get("citation_tracking") or {}
+        claimed_token = claimed_tracking.get("dispatch_token")
         inventory_evaluated_at = None
         try:
             _begin_consistent_tracking_transaction(db)
-            snapshot_run = start_tracking_snapshot(db, run_id)
+            snapshot_run = start_tracking_snapshot(
+                db,
+                run_id,
+                dispatch_token=claimed_token,
+            )
             if snapshot_run is None:  # pragma: no cover - Phase A claim contract
                 db.rollback()
                 return
@@ -69,7 +75,12 @@ def track_run_citations(run_id: int, dispatch_token: str | None = None) -> None:
                 algorithm_version="run_exact_v1",
                 inventory_evaluated_at=inventory_evaluated_at.isoformat(),
             )
-            complete_tracking_run(db, run_id, snapshot)
+            complete_tracking_run(
+                db,
+                run_id,
+                snapshot,
+                dispatch_token=claimed_token,
+            )
             db.commit()
         except Exception as exc:
             db.rollback()
@@ -78,6 +89,7 @@ def track_run_citations(run_id: int, dispatch_token: str | None = None) -> None:
                 run_id,
                 str(exc),
                 started_at=inventory_evaluated_at,
+                dispatch_token=claimed_token,
             )
             db.commit()
             raise RuntimeError(sanitize_tracking_error(exc)) from None

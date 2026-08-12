@@ -14,6 +14,7 @@ import dramatiq
 from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store, to_store
+from app.geo_monitoring.adapters.errors import sanitize_message
 from app.geo_monitoring.models import MonitorProject, MonitorRun
 from app.geo_monitoring.observation_models import CollectionAttempt, Observation
 from app.geo_monitoring.services.analysis import (
@@ -25,10 +26,6 @@ from app.geo_monitoring.services.analysis import (
     run_analysis,
 )
 from app.geo_monitoring.services.fact_integrity import publish_run_after_integrity_check
-from app.geo_monitoring.services.run_citation_tracking import (
-    mark_tracking_skipped,
-    sanitize_tracking_error,
-)
 from app.geo_monitoring.services.runs import RUN_TERMINAL_STATUSES
 from app.worker import broker as _broker  # noqa: F401
 
@@ -65,7 +62,6 @@ def _is_finalize_dispatch_recovery(run: MonitorRun) -> bool:
         and run.status != "cancelled"
         and run.workflow_finalized_at is not None
         and run.analysis_status == "skipped"
-        and run.citation_tracking_status == "pending"
         and bool(runtime.get("analysis_dispatch_error"))
         and FINALIZE_DISPATCH_TOKEN_KEY not in runtime
         and FINALIZE_DISPATCH_FAILURE_KEY not in runtime
@@ -154,16 +150,6 @@ def maybe_enqueue_run_analysis(
                     code=40910,
                     status_code=409,
                 )
-            if (
-                run.citation_tracking_status in {"pending", "running"}
-                and not finalize_dispatch_recovery
-            ):
-                raise BusinessException(
-                    message="作品引用追踪正在等待或执行，不能重跑分析",
-                    code=40910,
-                    status_code=409,
-                )
-
         # 仍有已开始未结束的采集尝试时不触发分析（pending 视为未开始，不阻塞）
         in_progress = (
             db.scalar(
@@ -187,7 +173,6 @@ def maybe_enqueue_run_analysis(
                 result_json = dict(run.result_json or {})
                 result_json["skip_reason"] = "no_valid_answers"
                 run.result_json = result_json
-            mark_tracking_skipped(db, run, "no_valid_answers")
             db.commit()
             return False
 
@@ -206,7 +191,6 @@ def maybe_enqueue_run_analysis(
                         status="failed",
                         commit=False,
                     )
-                    mark_tracking_skipped(db, run, "analysis_failed")
                     db.commit()
                     return False
                 _bump_auto_retry(run)
@@ -223,24 +207,7 @@ def maybe_enqueue_run_analysis(
 
         if force:
             previous_analysis_status = run.analysis_status
-            previous_tracking_status = run.citation_tracking_status
-            run.citation_tracking_status = "pending"
-            run.citation_tracking_started_at = None
-            run.citation_tracking_finished_at = None
             result_json = dict(run.result_json or {})
-            tracking = dict(result_json.get("citation_tracking") or {})
-            for key in (
-                "last_error",
-                "skip_reason",
-                "invalidated_at",
-                "dispatch_token",
-                "dispatch_state",
-                "dispatch_owned_at",
-                "dispatch_queued_at",
-                "dispatch_claimed_at",
-            ):
-                tracking[key] = None
-            result_json["citation_tracking"] = tracking
             recovered_dispatch_error = None
             if finalize_dispatch_recovery:
                 runtime = dict(result_json.get("analysis_runtime") or {})
@@ -258,7 +225,6 @@ def maybe_enqueue_run_analysis(
             history_entry = {
                 "reactivated_at": now_store().isoformat(),
                 "previous_analysis_status": previous_analysis_status,
-                "previous_tracking_status": previous_tracking_status,
             }
             if finalize_dispatch_recovery:
                 history_entry.update(
@@ -303,7 +269,7 @@ def maybe_enqueue_run_analysis(
                     ):
                         runtime[FINALIZE_DISPATCH_FAILURE_KEY] = {
                             "token": finalize_dispatch_token,
-                            "message": sanitize_tracking_error(exc),
+                            "message": sanitize_message(str(exc))[:500],
                         }
                         result_json["analysis_runtime"] = runtime
                         failed_run.result_json = result_json
@@ -316,7 +282,6 @@ def maybe_enqueue_run_analysis(
                         f"analysis dispatch failed: {exc}",
                         commit=False,
                     )
-                    mark_tracking_skipped(db, failed_run, "analysis_failed")
                     db.commit()
             raise
         return True
@@ -419,8 +384,6 @@ def _mark_fact_integrity_failed_after_publish_error(
         if run is None:
             return
         run.fact_integrity_status = "failed"
-        if run.citation_tracking_status in {"pending", "running"}:
-            mark_tracking_skipped(db, run, "fact_integrity_failed")
         db.commit()
     except Exception:  # noqa: BLE001
         db.rollback()
@@ -474,7 +437,6 @@ def analyze_run(run_id: int) -> None:
                 status="failed",
                 commit=False,
             )
-            mark_tracking_skipped(db, run, "analysis_failed")
             db.commit()
         else:
             db.rollback()
@@ -487,7 +449,7 @@ def analyze_run(run_id: int) -> None:
             and analysis_status in {"completed", "partial_success"}
         ):
             try:
-                published_run = publish_run_after_integrity_check(db, run_id)
+                publish_run_after_integrity_check(db, run_id)
             except Exception:  # noqa: BLE001
                 logger.warning(
                     "fact integrity publish failed run_id=%s",
@@ -499,37 +461,5 @@ def analyze_run(run_id: int) -> None:
                     run_id,
                     expected_analysis_status=analysis_status,
                 )
-            else:
-                if published_run.fact_integrity_status == "failed":
-                    failed_integrity_run = _locked_analysis_followup_run(
-                        db,
-                        run_id,
-                        expected_analysis_status=analysis_status,
-                        expected_fact_integrity_status="failed",
-                    )
-                    if (
-                        failed_integrity_run is not None
-                        and failed_integrity_run.citation_tracking_status
-                        in {"pending", "running"}
-                    ):
-                        mark_tracking_skipped(
-                            db,
-                            failed_integrity_run,
-                            "fact_integrity_failed",
-                        )
-                        db.commit()
-        elif analysis_status == "failed":
-            failed_analysis_run = _locked_analysis_followup_run(
-                db,
-                run_id,
-                expected_analysis_status="failed",
-            )
-            if (
-                failed_analysis_run is not None
-                and failed_analysis_run.citation_tracking_status
-                in {"pending", "running"}
-            ):
-                mark_tracking_skipped(db, failed_analysis_run, "analysis_failed")
-                db.commit()
     finally:
         db.close()

@@ -163,10 +163,10 @@ def test_create_run_api_single_fact_path(client, session_factory, project_id):
     assert obs_count == 1
 
 
-def test_create_run_blocks_until_previous_tracking_is_terminal(
+def test_create_run_ignores_previous_tracking_status(
     client, session_factory, project_id
 ):
-    """Removing the active-flow predicate would allow overlapping project Runs."""
+    """Independent tracking does not own the project's collection workflow slot."""
     _active_prompt_setup(client, project_id, prompt_count=1)
     _seed_platforms(session_factory, disabled=_disabled_except("qwen"))
 
@@ -188,7 +188,7 @@ def test_create_run_blocks_until_previous_tracking_is_terminal(
         run.citation_tracking_status = "pending"
         db.commit()
 
-    blocked = client.post(
+    created = client.post(
         "/api/geo-monitoring/runs",
         json={
             "project_id": project_id,
@@ -196,24 +196,8 @@ def test_create_run_blocks_until_previous_tracking_is_terminal(
             "platform_codes": ["qwen"],
         },
     )
-    assert blocked.status_code == 409
-    assert blocked.json()["code"] == 40910
-
-    with session_factory() as db:
-        run = db.get(MonitorRun, run_id)
-        run.citation_tracking_status = "completed"
-        db.commit()
-
-    released = client.post(
-        "/api/geo-monitoring/runs",
-        json={
-            "project_id": project_id,
-            "collection_source": "official",
-            "platform_codes": ["qwen"],
-        },
-    )
-    assert released.status_code == 200
-    assert released.json()["data"]["citation_tracking_status"] == "pending"
+    assert created.status_code == 200
+    assert created.json()["data"]["citation_tracking_status"] == "pending"
 
 
 def test_cancel_terminal_unfinalized_run_preserves_collection_facts(

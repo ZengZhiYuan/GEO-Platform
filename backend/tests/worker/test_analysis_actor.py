@@ -9,7 +9,6 @@ from sqlalchemy import select
 
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
 from app.core.config import Settings
-from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
 from app.geo_monitoring.adapters.base import PlatformAnswer, PlatformCredential, PlatformQuery
 from app.geo_monitoring.adapters.key_pool import ApiKeyCredential, CredentialKeyPool
@@ -342,8 +341,7 @@ def test_analyze_run_records_sanitized_error_on_unexpected_failure(
         run = db.get(MonitorRun, seeded["run_id"])
         assert run.analysis_status == "failed"
         assert run.error_message
-        assert run.citation_tracking_status == "skipped"
-        assert run.result_json["citation_tracking"]["skip_reason"] == "analysis_failed"
+        assert run.citation_tracking_status == "pending"
         assert "sk-test-should-not-persist" not in (run.error_message or "")
         assert (run.result_json or {}).get("analysis_error")
 
@@ -573,15 +571,14 @@ def test_maybe_enqueue_locks_run_and_claims_only_once(
         event.listen(db, "do_orm_execute", capture_statement)
         try:
             first = maybe_enqueue_run_analysis(seeded["run_id"], db=db)
-            with pytest.raises(BusinessException) as exc_info:
-                maybe_enqueue_run_analysis(
-                    seeded["run_id"], db=db, force=True
-                )
+            second = maybe_enqueue_run_analysis(
+                seeded["run_id"], db=db, force=True
+            )
         finally:
             event.remove(db, "do_orm_execute", capture_statement)
 
     assert first is True
-    assert exc_info.value.code == 40910
+    assert second is False
     assert sent == [seeded["run_id"]]
     assert any(
         getattr(statement, "_for_update_arg", None) is not None
@@ -746,8 +743,7 @@ def test_maybe_enqueue_marks_failed_when_auto_retries_exhausted(
         run = db.get(MonitorRun, seeded["run_id"])
         assert run.analysis_status == "failed"
         assert run.error_message
-        assert run.citation_tracking_status == "skipped"
-        assert run.result_json["citation_tracking"]["skip_reason"] == "analysis_failed"
+        assert run.citation_tracking_status == "pending"
 
 
 def test_partial_success_run_auto_enqueues_analysis(
@@ -815,7 +811,7 @@ def test_maybe_enqueue_force_reanalyzes_completed_run(
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
         assert run.analysis_status == "pending"
-        assert run.citation_tracking_status == "pending"
+        assert run.citation_tracking_status == "completed"
 
 
 def test_force_reanalysis_dispatch_failure_closes_reactivated_stages(
@@ -849,8 +845,7 @@ def test_force_reanalysis_dispatch_failure_closes_reactivated_stages(
         assert run.collection_status == "completed"
         assert run.workflow_finalized_at is not None
         assert run.analysis_status == "failed"
-        assert run.citation_tracking_status == "skipped"
-        assert run.result_json["citation_tracking"]["skip_reason"] == "analysis_failed"
+        assert run.citation_tracking_status == "completed"
 
 
 def test_successful_analysis_finalizes_orchestrator_execution(session_factory):
@@ -1009,7 +1004,6 @@ def test_completed_analysis_leaves_tracking_pending_for_external_trigger(
 ):
     """Break caught: analysis completion must not choose the tracking call site."""
     init_segment_ids(session_factory)
-    dispatched: list[int] = []
 
     def fake_analysis(db, run_id, **_kwargs):
         run = db.get(MonitorRun, run_id)
@@ -1028,11 +1022,6 @@ def test_completed_analysis_leaves_tracking_pending_for_external_trigger(
         "app.worker.actors.analysis.publish_run_after_integrity_check",
         fake_publish,
     )
-    monkeypatch.setattr(
-        "app.worker.actors.analysis.maybe_enqueue_tracking",
-        lambda db, run_id: dispatched.append(run_id) or True,
-        raising=False,
-    )
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",))
         run = db.get(MonitorRun, seeded["run_id"])
@@ -1043,16 +1032,15 @@ def test_completed_analysis_leaves_tracking_pending_for_external_trigger(
 
     analyze_run.fn(seeded["run_id"])
 
-    assert dispatched == []
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
         assert run.citation_tracking_status == "pending"
 
 
-def test_integrity_failure_marks_tracking_skipped(
+def test_integrity_failure_does_not_change_tracking(
     collection_env, session_factory, monkeypatch
 ):
-    """Break caught: a permanently failed integrity gate leaves tracking pending."""
+    """Integrity is independent from collection-fact citation tracking."""
     init_segment_ids(session_factory)
     def fake_analysis(db, run_id, **_kwargs):
         run = db.get(MonitorRun, run_id)
@@ -1083,10 +1071,7 @@ def test_integrity_failure_marks_tracking_skipped(
 
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
-        assert run.citation_tracking_status == "skipped"
-        assert run.result_json["citation_tracking"]["skip_reason"] == (
-            "fact_integrity_failed"
-        )
+        assert run.citation_tracking_status == "pending"
 
 
 def test_late_integrity_failed_followup_preserves_project_delete_audit(
@@ -1133,10 +1118,10 @@ def test_late_integrity_failed_followup_preserves_project_delete_audit(
         assert run.result_json["citation_tracking"]["skip_reason"] == "run_cancelled"
 
 
-def test_analysis_failure_marks_tracking_skipped(
+def test_analysis_failure_does_not_change_tracking(
     collection_env, session_factory, monkeypatch
 ):
-    """Break caught: failed analysis leaves tracking pending and misleadingly ready."""
+    """Analysis failure does not settle independent citation tracking."""
     init_segment_ids(session_factory)
     def fake_analysis(db, run_id, **_kwargs):
         run = db.get(MonitorRun, run_id)
@@ -1156,10 +1141,7 @@ def test_analysis_failure_marks_tracking_skipped(
 
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
-        assert run.citation_tracking_status == "skipped"
-        assert run.result_json["citation_tracking"]["skip_reason"] == (
-            "analysis_failed"
-        )
+        assert run.citation_tracking_status == "pending"
 
 
 def test_late_analysis_failed_followup_preserves_project_delete_audit(

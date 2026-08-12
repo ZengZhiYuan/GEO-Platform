@@ -225,7 +225,7 @@ worker 消费以下队列：
 
 - `collection`：执行单个 Observation 采集（每次真实尝试创建新 Attempt），可按平台失败隔离和重试；模力指数走 ProviderBatch 提交与回调/轮询兜底。
 - `analysis`：生成确定性指标快照和 Agent 洞察。
-- `work_tracking`：分析与事实完整性通过后，执行 Run 级作品引用确定性匹配；也承载独立的作品链接检查任务。
+- `work_tracking`：调用方通过独立 trigger 接口显式投递后，执行 Run 级作品引用确定性匹配；也承载独立的作品链接检查任务。
 - `report`：生成报告文件。
 - `optimization_analysis`：生成文章工作台每周优化分析批次与单项目分析；优化理由 LLM（`GEO_GENERATE_OPTIMIZATION_REASON_ENABLED`）由 `worker-geo-generate` 与骨架分析、文章生成队列一并消费，不新增独立 Worker 进程配置。输入超限、证据不足或两次生成失败会使整个优化分析批次失败。生产启用前必须通过匿名化真实模型评测。
 - `skeleton_analysis`：信源文章骨架分析（LangGraph ReAct Agent + Trafilatura→Playwright 两级抓取）。由 `worker-geo-generate` 与优化分析、文章生成队列一并消费；复用本地 Playwright 基础镜像中的 Chromium。推荐 `--processes 1 --threads 1`；提升吞吐优先增加 Worker 进程/副本，不提高单 run Playwright 并发（`GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY`）。Scheduler 每日 03:00（Asia/Shanghai）投递批次扫描；项目级触发间隔由 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30）数据幂等判定。真实 LLM/网络 smoke 须用户显式授权。
@@ -337,9 +337,9 @@ POST /api/geo-monitoring/runs/{run_id}/stop-monitoring
 POST /api/geo-monitoring/runs/{run_id}/finalize
 ```
 
-finalize 先确认 Observation、Attempt、ProviderBatch 与 Run 采集状态均已终态；若仍有 pending/running 前置任务则返回 `40910`。检查通过后首次写入 `workflow_finalized_at`，冻结该 Run 的采集事实，并幂等投递分析。调用方应轮询 `GET /api/geo-monitoring/runs/{run_id}` 或 `GET /api/geo-monitoring/runs/{run_id}/analysis`，等待 `analysis_status=completed/partial_success` 后再展示洞察或生成报告；事实完整性通过后会自动推进作品引用追踪。启用作品引用追踪时，生产 business-loop 还会等待该 Run 的追踪状态进入 `completed`，`failed/skipped` 均视为闭环失败。
+finalize 先确认 Observation、Attempt、ProviderBatch 与 Run 采集状态均已终态；若仍有 pending/running 前置任务则返回 `40910`。检查通过后首次写入 `workflow_finalized_at`，冻结该 Run 的采集事实，并幂等投递分析。调用方应轮询 `GET /api/geo-monitoring/runs/{run_id}` 或 `GET /api/geo-monitoring/runs/{run_id}/analysis`，等待 `analysis_status=completed/partial_success` 后再展示洞察或生成报告。作品引用追踪不属于该流程：采集终态后，由调用方自行决定何时调用 `POST /api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}/trigger`；接口不会 finalize、触发分析或依赖事实完整性。
 
-`POST /api/geo-monitoring/runs/{run_id}/analyze` 只用于已 finalize Run 的手工重跑或恢复，不能绕过收尾屏障。作品引用追踪 failed 时，可调用 `POST /api/geo-monitoring/projects/{project_id}/citation-tracking/runs/{run_id}/trigger` 显式重试。
+`POST /api/geo-monitoring/runs/{run_id}/analyze` 只用于已 finalize Run 的手工重跑或恢复，不能绕过收尾屏障。分析重跑不会重置或阻止作品引用追踪；追踪 failed 时可调用同一 trigger 显式重试。
 
 ## 报告生成与下载
 
@@ -606,7 +606,7 @@ pytest 默认使用 SQLite、Stub broker、mock 平台 HTTP 和 Fake Agent LLM�
 | mock 回归 | `backend\.venv\Scripts\python.exe -m pytest -v backend\tests` | 自动化测试，不访问真实 provider |
 | preflight dry-run | `backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py` | 默认仅检查配置与 blocker，不产生费用 |
 | adapter-smoke | `backend\.venv\Scripts\python.exe backend\scripts\molizhishu_smoke_test.py --allow-paid-provider` | 单条模力指数 adapter 真实 HTTP，可能付费，不写业务库 |
-| business-loop | `backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py --business-loop --allow-paid-provider` | 经 API 创建 `collection_source=molizhishu` Run，等待采集终态，调用 finalize，等待分析完成；启用作品引用追踪时还要求 Run 追踪完成，最后生成 PDF 报告 |
+| business-loop | `backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py --business-loop --allow-paid-provider` | 经 API 创建 `collection_source=molizhishu` Run，等待采集终态，调用 finalize，等待分析完成并生成 PDF 报告；独立作品引用追踪不在该固定流程中调用 |
 
 模力指数 adapter smoke（默认 dry-run，不加 `--allow-paid-provider` 不会调用真实 API）：
 
@@ -643,8 +643,8 @@ backend\.venv\Scripts\python.exe backend\scripts\run_api_full_test.py --release-
 3. 创建项目、品牌、Prompt 集、平台配置。
 4. `POST /api/geo-monitoring/runs` 创建运行。
 5. 采集及调用方其他前置任务结束后，`POST /api/geo-monitoring/runs/{run_id}/finalize` 成功；未终态时应返回 `40910`。
-6. Worker 日志能看到 `collection`、`analysis`、`work_tracking`、`report` 队列消费。
-7. 轮询 Run 至 `analysis_status=completed/partial_success`；启用作品引用追踪时再确认 Run tracking 进入终态。
+6. Worker 日志能看到固定流程的 `collection`、`analysis`、`report` 队列消费。
+7. 轮询 Run 至 `analysis_status=completed/partial_success`。作品引用追踪作为可选独立验收项：采集终态后显式调用 tracking trigger，再确认 `work_tracking` 队列消费及 Run tracking 进入终态。
 8. `POST /api/geo-monitoring/runs/{run_id}/reports` 生成 `pdf`。
 9. 轮询 `GET /api/geo-monitoring/reports/{report_id}` 至 `status=completed`。
 10. `GET /api/geo-monitoring/reports/{report_id}/download` 能下载 PDF。

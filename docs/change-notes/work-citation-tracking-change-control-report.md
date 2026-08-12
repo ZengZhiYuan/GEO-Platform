@@ -8,22 +8,21 @@
 
 本次把当前工作树中所有作品引用追踪相关修改作为一个统一审核和提交单元：
 
-1. **Run 收尾与确定性快照**：`full` Run 在 finalize、分析终态和事实完整性通过后自动追踪；`collection_only` Run 由 trigger 在采集终态时完成收口并直接追踪采集事实。
+1. **Run 独立触发与确定性快照**：调用方通过独立 trigger 接口显式启动追踪；接口只要求 Run 采集全部终态，不自动 finalize，也不依赖 `full` / `collection_only`、分析或事实完整性。
 2. **作品库存与即时分析**：新作品默认正常；批量新增/导入返回近 90 个自然日引用汇总；列表、详情和证据继续遵守调用方筛选窗口。
 3. **导入、链接检查与展示**：导入兼容作品导出表和发布交付表表头；链接检查支持受控代理或显式直连的流式状态检查；项目概览提供 latest_run 追踪徽标。
-4. **运行与发布验收**：生产 business-loop 在功能启用时等待 Run 追踪完成；迁移链统一到 `geo_monitoring_0045`。
+4. **运行与发布验收**：生产 business-loop 不再自动触发或等待 Run 追踪；迁移链仍统一到 `geo_monitoring_0045`。
 
 完整链路为：
 
 ```text
-采集事实落库
-→ 调用方其他前置任务
-→ POST /runs/{run_id}/finalize
-→ 分析
-→ 事实完整性门禁
-→ full 分析完整性门禁 / collection_only 采集事实门禁
+采集事实全部终态
+→ 调用方按自身编排决定何时调用 tracking trigger
+→ work_tracking Actor 复查采集终态
 → Run 级作品引用追踪确定性快照
-→ GET /projects/overview 的 latest_run.citation_tracking_badge
+
+项目 finalize / 分析 / 事实完整性 / 报告 / 调度
+→ 与作品引用追踪互不触发、互不阻塞
 ```
 
 徽标依赖 `geo_monitor_run` 的追踪阶段字段和 `result_json.citation_tracking`，但自身是响应期派生字段，不新增迁移或数据库写入。
@@ -37,7 +36,7 @@
 | 测试基础设施 | `backend/tests/geo_monitoring/analysis_lifecycle_support.py` |
 | Run 专项测试 | `backend/tests/geo_monitoring/test_run_finalization_api.py`、`test_run_finalization_concurrency.py`、`test_run_citation_tracking_stage.py`、`test_run_citation_tracking_concurrency.py` |
 | Worker 专项测试 | `backend/tests/worker/test_run_citation_tracking_actor.py` |
-| Run 文档 | `docs/change-notes/run-workflow-finalization-citation-tracking.md`、`docs/superpowers/specs/2026-08-11-monitor-run-workflow-finalization-citation-tracking-design.md`、`docs/superpowers/plans/2026-08-11-monitor-run-workflow-finalization-citation-tracking.md` |
+| Run 文档 | `docs/change-notes/run-workflow-finalization-citation-tracking.md`、`docs/superpowers/specs/2026-08-11-monitor-run-workflow-finalization-citation-tracking-design.md`、`docs/superpowers/plans/2026-08-12-run-citation-tracking-api-decoupling.md` |
 | 功能文档 | `docs/change-notes/` 下本次新增的 Run、徽标、默认状态、90 天分析、导入兼容、链接检查和本报告，以及各自 `docs/superpowers/specs/`、`plans/` 文档 |
 
 `backend/app/geo_monitoring/services/project_overview.py` 和 `backend/tests/geo_monitoring/test_project_overview_api.py` 相对当前 HEAD 的修改仅属于徽标功能，也应随本交付单元纳入。
@@ -51,10 +50,10 @@
 | API 与 Schema | finalize、已收尾 Run 手工分析、Run tracking GET/trigger、Run/Progress 状态字段、latest_run 徽标 | `backend/app/geo_monitoring/api/analysis.py`、`api/runs.py`、`api/work_citation_tracking.py`、`schemas.py`、`work_citation_schemas.py` |
 | ORM 与迁移断言 | `workflow_finalized_at`、tracking 阶段字段、`workflow_mode`、0043-0045 单迁移链 | `backend/app/geo_monitoring/models.py`、`backend/tests/test_migration_baseline.py`、`backend/tests/test_migrations.py` |
 | 采集屏障 | 所有采集写入与 finalize 共用 Run 锁；晚到 callback/轮询/Worker no-op | `backend/app/geo_monitoring/services/collection.py`、`services/runs.py`、`services/projects.py`、`services/schedules.py` |
-| 分析与完整性 | 未 finalize 不分析；分析终态后完整性门禁；撤销快照同步 tracking skipped | `backend/app/geo_monitoring/services/analysis.py`、`services/fact_integrity.py`、`agents/nodes.py`、`backend/app/worker/actors/analysis.py` |
-| 追踪执行与聚合 | tracking dispatch owner、Phase A/Phase B、REPEATABLE READ 库存快照、Run 级 CTE 聚合、collection-only 数据范围 | `backend/app/worker/actors/work_tracking.py`、`backend/app/geo_monitoring/services/work_citation_tracking.py` |
+| 分析与完整性 | 保持既有分析与完整性流程，但不再触发、重置、撤销或阻塞 tracking | `backend/app/geo_monitoring/services/fact_integrity.py`、`backend/app/worker/actors/analysis.py` |
+| 追踪执行与聚合 | tracking dispatch owner、Actor 双重复查采集终态、Phase A/Phase B、REPEATABLE READ 库存快照、Run 级 CTE 聚合 | `backend/app/worker/actors/work_tracking.py`、`backend/app/geo_monitoring/services/run_citation_tracking.py`、`backend/app/geo_monitoring/services/work_citation_tracking.py` |
 | 作品与链接 | 默认正常、90 天即时汇总、导入表头兼容、直连/代理流式状态检查 | `models.py`、`work_citation_schemas.py`、`services/work_citation_files.py`、`services/work_link_checker.py`、`.env.example`、`core/config.py` |
-| Smoke、README 与生命周期 | business-loop 等待 finalize、分析和启用时的追踪完成；记录完整运行顺序和运维边界 | `backend/scripts/run_production_smoke_test.py`、`README.md`、`docs/geo-monitor/` 下五份专项文档 |
+| Smoke、README 与生命周期 | business-loop 只验收其固定流程；作品引用追踪由调用方通过独立接口选择触发 | `backend/scripts/run_production_smoke_test.py`、`README.md`、`docs/geo-monitor/` 下专项文档 |
 
 相关既有回归测试也应随对应生产 hunk 纳入，重点包括：
 
@@ -97,25 +96,31 @@ backend/tests/worker/test_analysis_actor.py
 ### 5. 提交前门禁
 
 1. 不执行整工作树 `git add -A`；显式排除两份无关文档。
-2. 迁移必须形成 0042 → 0043 → 0044 → 0045 单链，唯一 head 为 `geo_monitoring_0045`。
+2. 本次解耦不新增或修改迁移、表结构和环境配置；既有迁移链仍保持唯一 head `geo_monitoring_0045`。
 3. 在最终工作树上运行 Run/finalize/tracking、作品 API、链接检查、生产 smoke、迁移、Ruff 和后端回归。
 4. 合入 `test` 后，依据两份 change-note 同步 `docs/API接口文档.md` 和 `docs/原型功能_API映射整合精简版.md`。
 5. 提交前重新 fetch 当前远程功能分支与 `test`，完成冲突检查；只做普通 push，不强推。
 
 ### 6. 审核修复结果
 
-- P1：修复 `collection_only` 引用汇总已计入引用事实、但 `data_scope` 仍按 full 门禁统计而导致范围计数矛盾的问题。
-- P1：生产 business-loop 在启用作品引用追踪时新增 Run 追踪终态校验，`failed/skipped` 或超时均阻断发布验收。
+- P1：移除 finalize、分析、事实完整性、调度和生产 business-loop 对作品引用追踪的自动触发、状态修改与等待。
+- P1：trigger 改为只检查采集终态；GET 在采集进行中仍可查询，并通过 `collection_ready=false` 暴露门禁状态。
+- P1：Actor 在认领和发布前复查采集终态；认领时若采集回退，会释放当前投递所有权，避免 Run 永久停留在不可重试的 `pending`。
+- P1：显式 trigger 可在 30 分钟后回收崩溃遗留的 pending/running owner；完成和失败写入增加 token CAS，迟到旧 Actor 不会覆盖新一轮。
+- P1：快照边界写入补齐 token CAS，避免过期旧 Actor 在新 owner 已认领后移动新一轮 `citation_tracking_started_at`。
+- P1：CollectionAttempt 门禁改为明确终态白名单，补齐 `assigned/processing/NULL/未知` 状态，防止异常父状态下提前 finalize 或发布追踪。
+- P2：dispatch owner 审计历史限制为最近 50 条，避免长期重试无限放大 Run `result_json`。
+- P2：保留已有 trigger/status 路径、状态字段和历史 `fact_integrity_revoked` 数据的只读兼容，调用方无需更换接口。
 - P1：README 和 change-note 的迁移链统一到唯一 head `geo_monitoring_0045`。
 - P2：链接检查部署配置错误使用独立 `configuration_error` 记录和日志，不再伪装成普通网络失败或降级正常作品。
 - P2：修复操作手册指向监测 API 总文档的相对链接，并移除已退役的历史全量建表文档入口。
 
-新鲜组合回归覆盖监测域、Worker、Scheduler、生产 smoke、配置、迁移和安全，共
-`2146 passed, 243 skipped`；跳过项主要为本机未配置的真实 PostgreSQL 并发验收。专项 Ruff、
-`compileall`、Alembic 单 head/离线 SQL 和 `git diff --check` 均通过。真实 Provider、LLM、作品
-URL 与付费 smoke 未执行。
+本次解耦修订的最终完整监测域回归为 `1816 passed,243 skipped`；最终高风险组合覆盖独立 tracking
+API、Actor、分析与完整性解耦、Run 阻塞规则、Scheduler 和生产 smoke，共 `310 passed`。
+专项 Ruff、`compileall`、Alembic 单 head/离线 SQL、文档目标检查和 `git diff --check` 均通过；
+未改动迁移、表结构或环境配置。真实 Provider、远程数据库、LLM、作品 URL 与付费 smoke 均未访问。
 
-全 `backend/tests` 回归得到 `3047 passed, 262 skipped, 1 failed`；唯一失败位于未修改的
+上一笔完整功能提交曾执行全 `backend/tests` 回归，得到 `3047 passed, 262 skipped, 1 failed`；唯一失败位于未修改的
 GEO Generate 文章编辑用例，SQLite 下更新前后 `updated_at` 偶发落在同一微秒。该用例随后
 隔离连续复跑 5 次均通过，判定为跨域时钟波动，不为本次作品引用提交引入生成域修改。
 

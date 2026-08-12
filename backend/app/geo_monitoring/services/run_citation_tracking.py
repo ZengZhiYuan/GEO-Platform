@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -12,14 +11,16 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.exceptions import BusinessException
-from app.core.timezone import now_store
+from app.core.timezone import now_store, to_store
 from app.geo_monitoring.adapters.errors import sanitize_message
-from app.geo_monitoring.models import MonitorProject, MonitorRun
+from app.geo_monitoring.models import MonitorRun
+from app.geo_monitoring.services.collection_readiness import (
+    inspect_collection_readiness,
+)
 
-
-READY_ANALYSIS = frozenset({"completed", "partial_success"})
 _TRACKING_ERROR_LIMIT = 500
+_TRACKING_DISPATCH_HISTORY_LIMIT = 50
+TRACKING_OWNER_STALE_AFTER = timedelta(minutes=30)
 _TRACKING_LIFECYCLE_FIELDS = frozenset(
     {
         "attempt_count",
@@ -48,15 +49,6 @@ _TRACKING_RESULT_FIELDS = (
 )
 
 
-@dataclass(frozen=True)
-class TrackingReadiness:
-    """Mode-aware upstream gate for the shared citation tracker."""
-
-    ready: bool
-    terminal_skip_reason: str | None = None
-    data_basis: str | None = None
-
-
 class TrackingDispatchError(RuntimeError):
     """Raised after a Broker dispatch failure has been persisted safely."""
 
@@ -70,14 +62,6 @@ def _tracking_result(run: MonitorRun) -> dict[str, Any]:
     result_json = run.result_json if isinstance(run.result_json, dict) else {}
     tracking = result_json.get("citation_tracking")
     return dict(tracking) if isinstance(tracking, dict) else {}
-
-
-def is_revoked_tracking_snapshot(run: MonitorRun) -> bool:
-    """Return whether GET may expose the persisted integrity-revoked terminal state."""
-    return (
-        run.citation_tracking_status == "skipped"
-        and _tracking_result(run).get("skip_reason") == "fact_integrity_revoked"
-    )
 
 
 def _merge_tracking_result(run: MonitorRun, **updates: Any) -> None:
@@ -125,6 +109,7 @@ def _archive_and_clear_dispatch_owner(run: MonitorRun, outcome: str) -> None:
                 "outcome": outcome,
             }
         )
+        history = history[-_TRACKING_DISPATCH_HISTORY_LIMIT:]
     else:
         history = tracking.get("dispatch_history")
     _merge_tracking_result(
@@ -147,29 +132,55 @@ def _locked_run(db: Session, run_id: int) -> MonitorRun | None:
     ).scalar_one_or_none()
 
 
-def tracking_readiness(run: MonitorRun) -> TrackingReadiness:
-    """Return the one upstream decision shared by both workflow modes."""
-    if run.is_deleted or run.status == "cancelled":
-        return TrackingReadiness(False, "run_cancelled")
-    if run.workflow_finalized_at is None:
-        return TrackingReadiness(False, "workflow_not_finalized")
-    if int(run.valid_answer_count or 0) == 0:
-        return TrackingReadiness(False, "no_valid_answers")
-    if run.workflow_mode == "collection_only":
-        return TrackingReadiness(True, data_basis="collection")
-    if run.analysis_status == "failed":
-        return TrackingReadiness(False, "analysis_failed")
-    if run.fact_integrity_status == "failed":
-        return TrackingReadiness(False, "fact_integrity_failed")
-    if (
-        run.analysis_status in READY_ANALYSIS
-        and run.fact_integrity_status == "passed"
-    ):
-        return TrackingReadiness(True, data_basis="analysis")
-    return TrackingReadiness(False)
+def _parse_tracking_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return to_store(datetime.fromisoformat(value))
+    except ValueError:
+        return None
 
 
-def build_tracking_payload(run: MonitorRun) -> dict[str, Any]:
+def _tracking_owner_is_stale(run: MonitorRun, tracking: dict[str, Any]) -> bool:
+    if not tracking.get("dispatch_token"):
+        return False
+    reference = run.citation_tracking_started_at
+    if reference is None:
+        reference = _parse_tracking_time(tracking.get("dispatch_claimed_at"))
+    if reference is None:
+        reference = _parse_tracking_time(tracking.get("dispatch_queued_at"))
+    if reference is None:
+        reference = _parse_tracking_time(tracking.get("dispatch_owned_at"))
+    return reference is not None and now_store() - reference >= TRACKING_OWNER_STALE_AFTER
+
+
+def _reclaim_stale_tracking_owner(run: MonitorRun) -> bool:
+    tracking = _tracking_result(run)
+    if not _tracking_owner_is_stale(run, tracking):
+        return False
+    previous_status = run.citation_tracking_status
+    if previous_status not in {"pending", "running"}:
+        return False
+    _archive_and_clear_dispatch_owner(run, f"stale_{previous_status}_reclaimed")
+    run.citation_tracking_status = "pending"
+    run.citation_tracking_started_at = None
+    run.citation_tracking_finished_at = None
+    _merge_tracking_result(run, last_error=None, skip_reason=None)
+    return True
+
+
+def _dispatch_owner_matches(run: MonitorRun, dispatch_token: str | None) -> bool:
+    current_token = _tracking_result(run).get("dispatch_token")
+    if current_token is None:
+        return dispatch_token is None
+    return dispatch_token == current_token
+
+
+def build_tracking_payload(
+    run: MonitorRun,
+    *,
+    collection_ready: bool,
+) -> dict[str, Any]:
     """Serialize the Run-scoped tracking state without mutating the Run."""
     tracking = _tracking_result(run)
     result = {
@@ -177,12 +188,11 @@ def build_tracking_payload(run: MonitorRun) -> dict[str, Any]:
         for key in _TRACKING_RESULT_FIELDS
         if key in tracking
     }
-    if tracking.get("skip_reason") == "fact_integrity_revoked":
-        result = {}
     return {
         "run_id": run.id,
         "project_id": run.project_id,
         "status": run.citation_tracking_status,
+        "collection_ready": collection_ready,
         "workflow_mode": run.workflow_mode,
         "workflow_finalized_at": run.workflow_finalized_at,
         "analysis_status": run.analysis_status,
@@ -224,12 +234,10 @@ def claim_tracking_run(
     run = _locked_run(db, run_id)
     if run is None or run.citation_tracking_status != "pending":
         return None
-    readiness = tracking_readiness(run)
-    if not readiness.ready:
-        if readiness.terminal_skip_reason is not None:
-            mark_tracking_skipped(db, run, readiness.terminal_skip_reason)
-            if commit:
-                db.commit()
+    if run.is_deleted or run.status == "cancelled":
+        mark_tracking_skipped(db, run, "run_cancelled")
+        if commit:
+            db.commit()
         return None
 
     tracking = _tracking_result(run)
@@ -237,6 +245,15 @@ def claim_tracking_run(
     if current_token is not None and dispatch_token != current_token:
         return None
     if current_token is None and dispatch_token is not None:
+        return None
+    readiness = inspect_collection_readiness(db, run)
+    if not readiness.collection_ready:
+        if current_token is not None:
+            _archive_and_clear_dispatch_owner(run, "collection_not_terminal")
+            if commit:
+                db.commit()
+            else:
+                db.flush()
         return None
     if current_token is None:
         current_token = f"legacy-{_new_dispatch_token()}"
@@ -271,10 +288,19 @@ def claim_tracking_run(
     return run
 
 
-def start_tracking_snapshot(db: Session, run_id: int) -> MonitorRun | None:
+def start_tracking_snapshot(
+    db: Session,
+    run_id: int,
+    *,
+    dispatch_token: str | None = None,
+) -> MonitorRun | None:
     """Set the authoritative inventory boundary inside the snapshot transaction."""
     run = _locked_run(db, run_id)
-    if run is None or run.citation_tracking_status != "running":
+    if (
+        run is None
+        or run.citation_tracking_status != "running"
+        or not _dispatch_owner_matches(run, dispatch_token)
+    ):
         return None
     run.citation_tracking_started_at = now_store()
     db.flush()
@@ -295,21 +321,32 @@ def reset_failed_tracking_for_retry(db: Session, run: MonitorRun) -> None:
     db.flush()
 
 
-def complete_tracking_run(db: Session, run_id: int, snapshot: dict[str, Any]) -> None:
+def complete_tracking_run(
+    db: Session,
+    run_id: int,
+    snapshot: dict[str, Any],
+    *,
+    dispatch_token: str | None = None,
+) -> None:
     """Publish a deterministic snapshot only while upstream Run gates still hold."""
     run = _locked_run(db, run_id)
-    if run is None or run.citation_tracking_status != "running":
+    if (
+        run is None
+        or run.citation_tracking_status != "running"
+        or not _dispatch_owner_matches(run, dispatch_token)
+    ):
         return
 
-    readiness = tracking_readiness(run)
-    if not readiness.ready:
-        skip_reason = readiness.terminal_skip_reason
-        if skip_reason is None and run.workflow_finalized_at is None:
-            skip_reason = "workflow_not_finalized"
-        mark_tracking_skipped(
+    if run.is_deleted or run.status == "cancelled":
+        mark_tracking_skipped(db, run, "run_cancelled")
+        return
+    readiness = inspect_collection_readiness(db, run)
+    if not readiness.collection_ready:
+        fail_tracking_run(
             db,
-            run,
-            skip_reason or "workflow_not_ready",
+            run_id,
+            "collection is no longer terminal",
+            dispatch_token=dispatch_token,
         )
         return
 
@@ -321,7 +358,7 @@ def complete_tracking_run(db: Session, run_id: int, snapshot: dict[str, Any]) ->
     updates.update(
         last_error=None,
         skip_reason=None,
-        data_basis=readiness.data_basis,
+        data_basis="collection",
     )
     run.citation_tracking_status = "completed"
     run.citation_tracking_finished_at = now_store()
@@ -336,10 +373,15 @@ def fail_tracking_run(
     error: str,
     *,
     started_at: datetime | None = None,
+    dispatch_token: str | None = None,
 ) -> None:
     """Persist a bounded, sanitized tracking failure for the current attempt."""
     run = _locked_run(db, run_id)
-    if run is None or run.citation_tracking_status not in {"pending", "running"}:
+    if (
+        run is None
+        or run.citation_tracking_status not in {"pending", "running"}
+        or not _dispatch_owner_matches(run, dispatch_token)
+    ):
         return
 
     run.citation_tracking_status = "failed"
@@ -390,52 +432,24 @@ def maybe_enqueue_tracking(
     allow_failed: bool = False,
 ) -> bool:
     """Persist the stage decision, then dispatch one ready pending Run."""
-    visible_run = db.get(MonitorRun, run_id)
-    if visible_run is None:
+    run = _locked_run(db, run_id)
+    if run is None or run.is_deleted or run.status == "cancelled":
         return False
+    readiness = inspect_collection_readiness(db, run)
+    if not readiness.collection_ready:
+        from app.core.exceptions import BusinessException
 
-    if allow_failed and visible_run.citation_tracking_status == "failed":
-        project = db.execute(
-            select(MonitorProject)
-            .where(
-                MonitorProject.id == visible_run.project_id,
-                MonitorProject.is_deleted.is_(False),
-            )
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        ).scalar_one_or_none()
-        if project is None:
-            return False
-        run = _locked_run(db, run_id)
-        if run is None:
-            return False
-        if run.citation_tracking_status == "failed":
-            from app.geo_monitoring.services.runs import find_blocking_project_run
-
-            blocking = find_blocking_project_run(
-                db,
-                run.project_id,
-                exclude_run_id=run.id,
-            )
-            if blocking is not None:
-                raise BusinessException(
-                    message="同一项目存在未结束的运行",
-                    code=40910,
-                    status_code=409,
-                )
-    else:
-        run = _locked_run(db, run_id)
-    if run is None or run.is_deleted or run.workflow_finalized_at is None:
-        return False
+        raise BusinessException(
+            message="采集前置任务尚未全部结束",
+            code=40910,
+            status_code=409,
+            data=readiness.blockers_as_dict(),
+        )
+    if run.citation_tracking_status in {"pending", "running"}:
+        _reclaim_stale_tracking_owner(run)
     if run.citation_tracking_status in {"running", "completed", "skipped"}:
         return False
     if run.citation_tracking_status == "failed" and not allow_failed:
-        return False
-    readiness = tracking_readiness(run)
-    if not readiness.ready:
-        if readiness.terminal_skip_reason is not None:
-            mark_tracking_skipped(db, run, readiness.terminal_skip_reason)
-            db.commit()
         return False
     if not get_settings().WORK_CITATION_TRACKING_ENABLED:
         mark_tracking_skipped(db, run, "feature_disabled")

@@ -59,6 +59,11 @@ def test_trigger_analysis_allows_rerun_after_completed(
     client, session_factory, monkeypatch
 ):
     _patch_llm(monkeypatch)
+    dispatched: list[int] = []
+    monkeypatch.setattr(
+        "app.geo_monitoring.api.analysis.analyze_run.send",
+        lambda current_run_id: dispatched.append(current_run_id),
+    )
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",))
         run = db.get(MonitorRun, seeded["run_id"])
@@ -73,12 +78,14 @@ def test_trigger_analysis_allows_rerun_after_completed(
     first_data = first.json()["data"]
     assert first.json()["code"] == 0
     assert first_data["queued"] is True
-    assert first_data["analysis_status"] == "completed"
-    assert first_data["run_analysis_status"] == "completed"
+    assert first_data["analysis_status"] == "pending"
+    assert first_data["run_analysis_status"] == "pending"
+    assert dispatched == [run_id]
 
     second = client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
-    assert second.status_code == 409
-    assert second.json()["code"] == 40910
+    assert second.status_code == 200
+    assert second.json()["data"]["queued"] is False
+    assert dispatched == [run_id]
 
 
 def test_trigger_analysis_rejects_when_collection_not_terminal(
@@ -200,10 +207,10 @@ def test_trigger_analysis_rejects_cancelled_run(
     assert response.json()["code"] == 40910
 
 
-def test_trigger_analysis_resets_terminal_tracking_before_dispatch(
+def test_trigger_analysis_preserves_terminal_tracking_before_dispatch(
     client, session_factory, monkeypatch
 ):
-    """Dropping the reset would leave fresh analysis unable to republish tracking."""
+    """Reanalysis must not alter independent citation tracking state or audit."""
     dispatched: list[int] = []
     monkeypatch.setattr(
         "app.geo_monitoring.api.analysis.analyze_run.send",
@@ -240,22 +247,19 @@ def test_trigger_analysis_resets_terminal_tracking_before_dispatch(
         run = db.get(MonitorRun, run_id)
         tracking = run.result_json["citation_tracking"]
         assert run.analysis_status == "pending"
-        assert run.citation_tracking_status == "pending"
-        assert run.citation_tracking_started_at is None
-        assert run.citation_tracking_finished_at is None
+        assert run.citation_tracking_status == "completed"
+        assert run.citation_tracking_started_at is not None
+        assert run.citation_tracking_finished_at is not None
         assert tracking["attempt_count"] == 4
         assert tracking["citation_count"] == 7
         assert tracking["dispatch_history"] == [
             {"token": "older", "outcome": "completed"}
         ]
-        for key in (
-            "skip_reason",
-            "invalidated_at",
-            "last_error",
-            "dispatch_token",
-            "dispatch_state",
-        ):
-            assert tracking.get(key) is None
+        assert tracking["skip_reason"] == "fact_integrity_revoked"
+        assert tracking["invalidated_at"]
+        assert tracking["last_error"] == "old failure"
+        assert tracking["dispatch_token"] == "old-owner"
+        assert tracking["dispatch_state"] == "queued"
     assert dispatched == [run_id]
 
 
@@ -288,8 +292,8 @@ def test_manual_analysis_recovers_finalize_dispatch_failure(
         ] == "workflow_finalize_dispatch_failure"
 
     duplicate = client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
-    assert duplicate.status_code == 409
-    assert duplicate.json()["code"] == 40910
+    assert duplicate.status_code == 200
+    assert duplicate.json()["data"]["queued"] is False
     assert dispatched == [run_id]
 
 
@@ -311,7 +315,7 @@ def test_manual_analysis_finalize_recovery_remains_retryable_after_broker_failur
     with session_factory() as db:
         run = db.get(MonitorRun, run_id)
         assert run.analysis_status == "failed"
-        assert run.citation_tracking_status == "skipped"
+        assert run.citation_tracking_status == "pending"
 
     dispatched: list[int] = []
     monkeypatch.setattr(
@@ -362,7 +366,7 @@ def test_trigger_analysis_rejects_other_active_project_run(
 
 
 @pytest.mark.parametrize("tracking_status", ["pending", "running"])
-def test_trigger_analysis_rejects_current_tracking_in_progress(
+def test_trigger_analysis_ignores_current_tracking_in_progress(
     client, session_factory, monkeypatch, tracking_status
 ):
     _patch_llm(monkeypatch)
@@ -375,13 +379,21 @@ def test_trigger_analysis_rejects_current_tracking_in_progress(
         db.commit()
         run_id = run.id
 
+    dispatched: list[int] = []
+    monkeypatch.setattr(
+        "app.geo_monitoring.api.analysis.analyze_run.send",
+        lambda current_run_id: dispatched.append(current_run_id),
+    )
     response = client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
 
-    assert response.status_code == 409
-    assert response.json()["code"] == 40910
+    assert response.status_code == 200
+    assert response.json()["data"]["queued"] is True
+    assert dispatched == [run_id]
+    with session_factory() as db:
+        assert db.get(MonitorRun, run_id).citation_tracking_status == tracking_status
 
 
-def test_trigger_analysis_rejects_skipped_analysis_with_plain_pending_tracking(
+def test_trigger_analysis_allows_skipped_analysis_with_plain_pending_tracking(
     client, session_factory, monkeypatch
 ):
     _patch_llm(monkeypatch)
@@ -394,10 +406,16 @@ def test_trigger_analysis_rejects_skipped_analysis_with_plain_pending_tracking(
         db.commit()
         run_id = run.id
 
+    dispatched: list[int] = []
+    monkeypatch.setattr(
+        "app.geo_monitoring.api.analysis.analyze_run.send",
+        lambda current_run_id: dispatched.append(current_run_id),
+    )
     response = client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
 
-    assert response.status_code == 409
-    assert response.json()["code"] == 40910
+    assert response.status_code == 200
+    assert response.json()["data"]["queued"] is True
+    assert dispatched == [run_id]
 
 def test_get_run_analysis_observation_metrics_and_insight(client, session_factory):
     """Task 13: run analysis KPIs from Metric Engine; insights from PlatformInsight only."""

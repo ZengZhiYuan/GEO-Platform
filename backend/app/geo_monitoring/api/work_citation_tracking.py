@@ -31,9 +31,10 @@ from app.geo_monitoring.services import work_citation_files as file_service
 from app.geo_monitoring.services.run_citation_tracking import (
     TrackingDispatchError,
     build_tracking_payload,
-    is_revoked_tracking_snapshot,
     maybe_enqueue_tracking,
-    tracking_readiness,
+)
+from app.geo_monitoring.services.collection_readiness import (
+    inspect_collection_readiness,
 )
 
 
@@ -68,24 +69,6 @@ def _get_visible_tracking_run(
     return run
 
 
-def _require_tracking_upstream_ready(run: MonitorRun) -> None:
-    readiness = tracking_readiness(run)
-    if not readiness.ready:
-        raise BusinessException(
-            message="作品引用追踪前置阶段尚未完成",
-            code=40910,
-            status_code=409,
-        )
-
-
-def _get_trigger_ready_tracking_run(
-    db: Session, project_id: int, run_id: int
-) -> MonitorRun:
-    run = _get_visible_tracking_run(db, project_id, run_id)
-    _require_tracking_upstream_ready(run)
-    return run
-
-
 @router.get(
     "/projects/{project_id}/citation-tracking/runs/{run_id}",
     summary="查询 Run 作品引用追踪状态",
@@ -97,9 +80,13 @@ def get_run_citation_tracking_status(
     db: Session = Depends(get_db),
 ) -> dict:
     run = _get_visible_tracking_run(db, project_id, run_id)
-    if not is_revoked_tracking_snapshot(run):
-        _require_tracking_upstream_ready(run)
-    return success(build_tracking_payload(run))
+    readiness = inspect_collection_readiness(db, run)
+    return success(
+        build_tracking_payload(
+            run,
+            collection_ready=readiness.collection_ready,
+        )
+    )
 
 
 @router.post(
@@ -112,14 +99,7 @@ def trigger_run_citation_tracking(
     run_id: int = Path(..., ge=1),
     db: Session = Depends(get_db),
 ) -> dict:
-    run = _get_visible_tracking_run(db, project_id, run_id)
-    if run.workflow_mode == "collection_only" and run.workflow_finalized_at is None:
-        from app.geo_monitoring.services.run_finalization import (
-            finalize_collection_for_tracking,
-        )
-
-        finalize_collection_for_tracking(db, run_id)
-    _get_trigger_ready_tracking_run(db, project_id, run_id)
+    _get_visible_tracking_run(db, project_id, run_id)
     try:
         queued = maybe_enqueue_tracking(db, run_id, allow_failed=True)
     except TrackingDispatchError as exc:
@@ -128,8 +108,12 @@ def trigger_run_citation_tracking(
             code=50303,
             status_code=503,
         ) from exc
-    run = _get_trigger_ready_tracking_run(db, project_id, run_id)
-    payload = build_tracking_payload(run)
+    run = _get_visible_tracking_run(db, project_id, run_id)
+    readiness = inspect_collection_readiness(db, run)
+    payload = build_tracking_payload(
+        run,
+        collection_ready=readiness.collection_ready,
+    )
     payload["queued"] = queued
     return success(payload)
 

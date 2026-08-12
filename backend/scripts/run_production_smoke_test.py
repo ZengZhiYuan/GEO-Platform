@@ -51,8 +51,6 @@ COLLECT_POLL_MAX = 900
 ANALYSIS_TIMEOUT = 300.0
 ANALYSIS_POLL_INTERVAL = 5
 ANALYSIS_POLL_MAX = 1800
-TRACKING_POLL_INTERVAL = 5
-TRACKING_POLL_MAX = 1800
 REPORT_POLL_INTERVAL = 5
 REPORT_POLL_MAX = 180
 
@@ -423,49 +421,6 @@ def _run_analysis_and_report(client: httpx.Client, ctx: SmokeContext) -> bool:
         True,
         f"analysis_status={analysis_status}",
     )
-
-    if settings.WORK_CITATION_TRACKING_ENABLED:
-        deadline = time.time() + TRACKING_POLL_MAX
-        tracking_status = None
-        while time.time() < deadline:
-            status, body, _ = _req(
-                client,
-                "GET",
-                f"{_geo(ctx.base_url)}/projects/{ctx.project_id}"
-                f"/citation-tracking/runs/{ctx.run_id}",
-                auth_headers=ctx.auth_headers,
-            )
-            if status == 200 and _jcode(body) == 0:
-                tracking_status = (_jdata(body) or {}).get("status")
-                if tracking_status == "completed":
-                    break
-                if tracking_status in {"failed", "skipped"}:
-                    _record(
-                        ctx,
-                        phase,
-                        "等待作品引用追踪终态",
-                        False,
-                        f"citation_tracking_status={tracking_status}",
-                    )
-                    return False
-            time.sleep(TRACKING_POLL_INTERVAL)
-        else:
-            _record(
-                ctx,
-                phase,
-                "等待作品引用追踪终态",
-                False,
-                f"timeout after {TRACKING_POLL_MAX}s, "
-                f"citation_tracking_status={tracking_status}",
-            )
-            return False
-        _record(
-            ctx,
-            phase,
-            "等待作品引用追踪终态",
-            True,
-            f"citation_tracking_status={tracking_status}",
-        )
 
     status, body, _ = _req(
         client,
