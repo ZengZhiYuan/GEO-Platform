@@ -351,6 +351,16 @@ class Settings(BaseSettings):
     # 失败日志物理保留天数；0 表示禁用自动清理
     LLM_FAILURE_LOG_RETENTION_DAYS: int = Field(default=90, ge=0)
 
+    # HTTP API 调用入参日志：只输出固定字段集；内建敏感字段强制脱敏。
+    # MAX_BODY_CHARS 为脱敏、序列化后的正文最大记录字符数，必须大于 0。
+    # MAX_CAPTURE_BYTES 为请求体捕获字节上限：Content-Length 超过该值的
+    # 请求不读取正文，日志降级为 body_type="omitted"，不影响下游路由。
+    # SENSITIVE_FIELDS 为可追加的、逗号分隔的字段名，与内建字段并集生效。
+    HTTP_REQUEST_LOG_ENABLED: bool = True
+    HTTP_REQUEST_LOG_MAX_BODY_CHARS: int = 20000
+    HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES: int = 1048576
+    HTTP_REQUEST_LOG_SENSITIVE_FIELDS: str = ""
+
     # 分析可靠性：running 卡死的 stale 判定与自动重试上限
     ANALYSIS_STALE_SECONDS: int = 900
     ANALYSIS_MAX_AUTO_RETRIES: int = 3
@@ -622,6 +632,8 @@ class Settings(BaseSettings):
         "AGENT_LLM_TIMEOUT_SECONDS",
         "AGENT_LLM_MAX_ATTEMPTS",
         "LLM_FAILURE_LOG_MAX_CHARS",
+        "HTTP_REQUEST_LOG_MAX_BODY_CHARS",
+        "HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES",
         "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
