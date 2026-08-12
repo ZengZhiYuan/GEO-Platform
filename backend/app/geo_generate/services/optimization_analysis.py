@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Literal, Sequence
+from typing import Any, Literal, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -621,6 +622,136 @@ def fail_analysis(db: Session, analysis_id: int, error_summary: dict) -> None:
     )
 
 
+_FAILED_PROMPT_MESSAGE_MAX = 200
+
+_REASON_FAIL_CODE_BY_MESSAGE: dict[str, str] = {
+    "优化理由输入无效": "reason_input_invalid",
+    "优化理由输入超长": "reason_input_too_long",
+    "优化理由生成服务不可用": "reason_llm_unavailable",
+    "优化理由输出无效": "reason_output_invalid",
+    "优化理由证据不足": "reason_insufficient_evidence",
+    "优化理由生成能力未配置": "reason_llm_unavailable",
+}
+
+
+def persist_issue(session_factory: Callable[[], Session], row: dict) -> None:
+    """独立短事务写入单条 issue。"""
+    db = session_factory()
+    try:
+        issue_repo.create_issue(db, **row)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _persist_analysis_reason_model(
+    session_factory: Callable[[], Session],
+    analysis_id: int,
+    reason_model: str,
+) -> None:
+    """首胜落库后短事务写入 reason_model，供异常收尾 / 崩溃恢复（D9）。"""
+    db = session_factory()
+    try:
+        analysis = analysis_repo.get_by_id(db, analysis_id)
+        if analysis is None:
+            return
+        if analysis.reason_model is not None:
+            return
+        analysis_repo.update_analysis_fields(
+            db, analysis, reason_model=reason_model
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _delete_persisted_issue(
+    session_factory: Callable[[], Session],
+    *,
+    analysis_id: int,
+    prompt_id: int,
+) -> None:
+    """独立短事务删除错模竞态下不应保留的 issue。"""
+    db = session_factory()
+    try:
+        issue_repo.delete_issue_by_analysis_prompt(
+            db, analysis_id=analysis_id, prompt_id=prompt_id
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def finalize_analysis(
+    db: Session,
+    analysis: OptimizationAnalysis,
+    *,
+    monitor_run_ids: Sequence[int],
+    reason_model: str | None,
+    status: str,
+    error_summary: dict | None,
+) -> None:
+    """终态短事务：更新 status / error_summary / monitor_run_ids / reason_model。"""
+    analysis_repo.update_analysis_fields(
+        db,
+        analysis,
+        monitor_run_ids=list(monitor_run_ids),
+        status=status,
+        completed_at=now_store(),
+        reason_model=reason_model,
+        error_summary=error_summary,
+    )
+
+
+def build_partial_reason_error_summary(
+    *,
+    passed: int,
+    total: int,
+    failed_prompts: Sequence[dict[str, Any]],
+    stage: str = "llm",
+) -> dict[str, Any]:
+    """部分/全部理由失败时的四键摘要 + failed_prompts。"""
+    if int(passed) <= 0:
+        message = f"优化理由生成失败：成功 0/{int(total)}"
+        if failed_prompts:
+            first = str(failed_prompts[0].get("message") or "").strip()
+            first_code = str(failed_prompts[0].get("code") or "").strip()
+            suffix = first or first_code
+            if suffix:
+                message = f"{message}；{suffix}"
+    else:
+        message = f"部分优化理由生成失败：成功 {int(passed)}/{int(total)}"
+    summary = build_error_summary(
+        message=message,
+        detail=None,
+        stage=stage,
+        exc=None,
+    )
+    cleaned: list[dict[str, Any]] = []
+    for item in failed_prompts:
+        raw_message = str(item.get("message") or "").strip() or "优化理由生成失败"
+        cleaned.append(
+            {
+                "prompt_id": int(item["prompt_id"]),
+                "code": str(item.get("code") or "reason_failed"),
+                "message": redact_sensitive_text(raw_message)[
+                    :_FAILED_PROMPT_MESSAGE_MAX
+                ],
+            }
+        )
+    summary["failed_prompts"] = cleaned
+    return summary
+
+
 _DISPATCH_FAILED_SUMMARY = "投递优化分析任务失败"
 
 
@@ -643,16 +774,16 @@ def publish_succeeded(
     issues: Sequence[dict],
     reason_model: str | None,
 ) -> None:
-    """同短事务写入 issues（可空）并标记批次 succeeded。"""
+    """兼容空问题路径：可同事务 bulk 写 issues 后 finalize 为 succeeded。"""
     if issues:
         issue_repo.create_issues(db, list(issues))
-    analysis_repo.update_analysis_fields(
+    finalize_analysis(
         db,
         analysis,
-        monitor_run_ids=list(monitor_run_ids),
-        status="succeeded",
-        completed_at=now_store(),
+        monitor_run_ids=monitor_run_ids,
         reason_model=reason_model,
+        status="succeeded",
+        error_summary=None,
     )
 
 
@@ -819,8 +950,24 @@ def _reason_concurrency() -> int:
     return int(get_settings().GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY)
 
 
+def _failed_prompt_entry(prompt_id: int, exc: BaseException) -> dict[str, Any]:
+    """单条理由失败 → failed_prompts 项。"""
+    message = _sanitize_error_summary(exc).strip() or "优化理由生成失败"
+    validation_codes = _validation_codes_from_exc(exc)
+    if validation_codes:
+        code = validation_codes[0]
+    else:
+        code = _REASON_FAIL_CODE_BY_MESSAGE.get(message, "reason_failed")
+    return {
+        "prompt_id": int(prompt_id),
+        "code": code,
+        "message": redact_sensitive_text(message)[:_FAILED_PROMPT_MESSAGE_MAX],
+    }
+
+
 def _generate_reasons_parallel(
     *,
+    session_factory: Callable[[], Session],
     generator: OptimizationReasonGenerator,
     ordered_issues: Sequence[EvaluatedIssue],
     analysis_id: int,
@@ -833,15 +980,23 @@ def _generate_reasons_parallel(
     evidence_bundle: ReasonEvidenceBundle,
     analyzed_at: datetime,
     concurrency: int,
-) -> tuple[list[dict], str | None]:
-    """受控并行生成理由；成功后按 prompt_id ASC 组装 issue 行。"""
+) -> tuple[int, str | None, list[dict[str, Any]]]:
+    """受控并行生成理由；成功立即落库，失败收集 failed_prompts（不 cancel 兄弟任务）。"""
     reason_total = len(ordered_issues)
     if reason_total == 0:
-        return [], None
+        return 0, None, []
 
     workers = max(1, min(int(concurrency), reason_total))
 
-    def _one(evaluated: EvaluatedIssue) -> tuple[str, dict, str]:
+    lock = threading.Lock()
+    reason_model: str | None = None
+    failed_prompts: list[dict[str, Any]] = []
+    persisted_count = 0
+
+    def _process_one(evaluated: EvaluatedIssue) -> None:
+        """生成 + 落库 + D9 锁定/补偿；在 worker 内执行以便 concurrency≥2 真正并行。"""
+        nonlocal reason_model, persisted_count
+        prompt_id = int(evaluated.prompt_id)
         context = _build_reason_context(
             analysis_id=analysis_id,
             project_id=project_id,
@@ -852,70 +1007,120 @@ def _generate_reasons_parallel(
             period_end=period_end,
             evidence_bundle=evidence_bundle,
         )
-        return generator.generate(context)
-
-    successes: dict[int, tuple[EvaluatedIssue, str, dict, str]] = {}
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        future_map = {
-            executor.submit(_one, evaluated): evaluated for evaluated in ordered_issues
-        }
         try:
-            for future in as_completed(future_map):
-                evaluated = future_map[future]
-                prompt_id = int(evaluated.prompt_id)
-                try:
-                    optimization_reason, reason_prompt, model = future.result()
-                except Exception as exc:
-                    for pending in future_map:
-                        pending.cancel()
-                    raise OptimizationReasonGenerationError(
-                        format_reason_batch_failure_summary(
-                            exc,
-                            passed=len(successes),
-                            total=reason_total,
-                            failed_prompt_id=prompt_id,
-                        )
-                    ) from exc
-                successes[prompt_id] = (
-                    evaluated,
-                    optimization_reason,
-                    reason_prompt,
-                    model,
-                )
-        except OptimizationReasonGenerationError:
-            raise
+            optimization_reason, reason_prompt, model = generator.generate(context)
         except Exception as exc:
-            # 线程池本身异常（极少）
-            raise OptimizationReasonGenerationError(
-                format_reason_batch_failure_summary(
-                    exc,
-                    passed=len(successes),
-                    total=reason_total,
-                    failed_prompt_id=int(ordered_issues[0].prompt_id),
-                )
-            ) from exc
+            with lock:
+                failed_prompts.append(_failed_prompt_entry(prompt_id, exc))
+            return
 
-    reason_model: str | None = None
-    issue_rows: list[dict] = []
-    for evaluated in ordered_issues:
-        prompt_id = int(evaluated.prompt_id)
-        _evaluated, optimization_reason, reason_prompt, model = successes[prompt_id]
-        if reason_model is None:
-            reason_model = model
-        elif model != reason_model:
-            raise OptimizationReasonGenerationError("优化理由批次模型不一致")
-        issue_rows.append(
-            _build_issue_row(
-                analysis_id=analysis_id,
-                project_id=project_id,
-                tenant_id=tenant_id,
-                evaluated=evaluated,
-                optimization_reason=optimization_reason,
-                reason_prompt=reason_prompt,
-                analyzed_at=analyzed_at,
-            )
+        # D9：预检——已锁定且不一致则不落库（减少无效写入）
+        with lock:
+            locked_model = reason_model
+        if locked_model is not None and model != locked_model:
+            with lock:
+                failed_prompts.append(
+                    {
+                        "prompt_id": prompt_id,
+                        "code": "reason_model_mismatch",
+                        "message": "优化理由批次模型不一致",
+                    }
+                )
+            return
+
+        row = _build_issue_row(
+            analysis_id=analysis_id,
+            project_id=project_id,
+            tenant_id=tenant_id,
+            evaluated=evaluated,
+            optimization_reason=optimization_reason,
+            reason_prompt=reason_prompt,
+            analyzed_at=analyzed_at,
         )
-    return issue_rows, reason_model
+        try:
+            persist_issue(session_factory, row)
+        except Exception as exc:
+            with lock:
+                failed_prompts.append(_failed_prompt_entry(prompt_id, exc))
+            return
+
+        # 落库后锁内复核：消除双模型均通过预检的 TOCTOU
+        compensate = False
+        lock_model_to_db: str | None = None
+        with lock:
+            if reason_model is None:
+                reason_model = model
+                lock_model_to_db = model
+                persisted_count += 1
+                logger.info(
+                    "[优化分析] 理由落库成功 analysis_id=%s prompt_id=%s "
+                    "已成功=%s/%s",
+                    analysis_id,
+                    prompt_id,
+                    persisted_count,
+                    reason_total,
+                )
+            elif model != reason_model:
+                compensate = True
+                failed_prompts.append(
+                    {
+                        "prompt_id": prompt_id,
+                        "code": "reason_model_mismatch",
+                        "message": "优化理由批次模型不一致",
+                    }
+                )
+            else:
+                persisted_count += 1
+                logger.info(
+                    "[优化分析] 理由落库成功 analysis_id=%s prompt_id=%s "
+                    "已成功=%s/%s",
+                    analysis_id,
+                    prompt_id,
+                    persisted_count,
+                    reason_total,
+                )
+
+        if compensate:
+            try:
+                _delete_persisted_issue(
+                    session_factory,
+                    analysis_id=analysis_id,
+                    prompt_id=prompt_id,
+                )
+            except Exception:
+                logger.warning(
+                    "[优化分析] 错模 issue 补偿删除失败 analysis_id=%s "
+                    "prompt_id=%s",
+                    analysis_id,
+                    prompt_id,
+                    exc_info=True,
+                )
+            return
+
+        if lock_model_to_db is not None:
+            try:
+                _persist_analysis_reason_model(
+                    session_factory, analysis_id, lock_model_to_db
+                )
+            except Exception:
+                logger.warning(
+                    "[优化分析] 首胜 reason_model 落库失败 analysis_id=%s "
+                    "model=%s",
+                    analysis_id,
+                    lock_model_to_db,
+                    exc_info=True,
+                )
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(_process_one, evaluated)
+            for evaluated in ordered_issues
+        ]
+        for future in as_completed(futures):
+            # worker 内已消化业务失败；此处仅暴露意外错误
+            future.result()
+
+    return persisted_count, reason_model, failed_prompts
 
 
 def run_analysis_pipeline(
@@ -924,7 +1129,7 @@ def run_analysis_pipeline(
     *,
     reason_generator: OptimizationReasonGenerator | None = None,
 ) -> str:
-    """认领 → 事务外范围/判定/证据/理由 → 短事务原子发布或失败收尾。
+    """认领 → 事务外范围/判定/证据/理由（成功即落库）→ 终态短事务收尾。
 
     返回 ``succeeded`` / ``failed`` / ``skipped``，供 Actor 按真实业务结果打日志。
     """
@@ -955,6 +1160,10 @@ def run_analysis_pipeline(
     finally:
         db.close()
 
+    ordered_issues: list[EvaluatedIssue] = []
+    finalize_monitor_run_ids: list[int] = []
+    pipeline_reason_model: str | None = None
+
     try:
         db = session_factory()
         try:
@@ -964,6 +1173,7 @@ def run_analysis_pipeline(
         finally:
             db.close()
 
+        finalize_monitor_run_ids = list(scope.monitor_run_ids)
         logger.info(
             "[优化分析] 范围选择完成 analysis_id=%s project_id=%s "
             "monitor_run_count=%s period_start=%s period_end=%s",
@@ -1079,28 +1289,30 @@ def run_analysis_pipeline(
             concurrency,
         )
 
-        # 多问题理由受控并行；落库顺序仍按 prompt_id ASC。评价顺序仍为 sort_order ASC, id ASC。
-        issue_rows, reason_model = _generate_reasons_parallel(
-            generator=generator,
-            ordered_issues=ordered_issues,
-            analysis_id=meta_analysis_id,
-            project_id=meta_project_id,
-            target_brand_id=meta_target_brand_id,
-            tenant_id=meta_tenant_id,
-            monitor_run_ids=scope.monitor_run_ids,
-            period_start=scope.period_start,
-            period_end=scope.period_end,
-            evidence_bundle=evidence_bundle,
-            analyzed_at=analyzed_at,
-            concurrency=concurrency,
+        persisted, pipeline_reason_model, failed_prompts = (
+            _generate_reasons_parallel(
+                session_factory=session_factory,
+                generator=generator,
+                ordered_issues=ordered_issues,
+                analysis_id=meta_analysis_id,
+                project_id=meta_project_id,
+                target_brand_id=meta_target_brand_id,
+                tenant_id=meta_tenant_id,
+                monitor_run_ids=scope.monitor_run_ids,
+                period_start=scope.period_start,
+                period_end=scope.period_end,
+                evidence_bundle=evidence_bundle,
+                analyzed_at=analyzed_at,
+                concurrency=concurrency,
+            )
         )
-        reason_passed = len(issue_rows)
 
         logger.info(
-            "[优化分析] 理由生成完成 analysis_id=%s 成功数=%s/%s",
+            "[优化分析] 理由生成完成 analysis_id=%s 成功数=%s/%s 失败数=%s",
             analysis_id,
-            reason_passed,
+            persisted,
             reason_total,
+            len(failed_prompts),
         )
 
         db = session_factory()
@@ -1108,12 +1320,38 @@ def run_analysis_pipeline(
             analysis = analysis_repo.get_by_id(db, analysis_id)
             if analysis is None:
                 return "skipped"
-            publish_succeeded(
+            if persisted == 0:
+                summary = build_partial_reason_error_summary(
+                    passed=0,
+                    total=reason_total,
+                    failed_prompts=failed_prompts,
+                )
+                fail_analysis(db, analysis_id, summary)
+                db.commit()
+                logger.info(
+                    "[优化分析] 终态 failed analysis_id=%s project_id=%s "
+                    "stage=%s 成功数=0/%s",
+                    analysis_id,
+                    project_id,
+                    summary.get("stage"),
+                    reason_total,
+                )
+                return "failed"
+
+            error_summary = None
+            if failed_prompts:
+                error_summary = build_partial_reason_error_summary(
+                    passed=persisted,
+                    total=reason_total,
+                    failed_prompts=failed_prompts,
+                )
+            finalize_analysis(
                 db,
                 analysis,
                 monitor_run_ids=scope.monitor_run_ids,
-                issues=issue_rows,
-                reason_model=reason_model,
+                reason_model=pipeline_reason_model,
+                status="succeeded",
+                error_summary=error_summary,
             )
             db.commit()
         except Exception:
@@ -1125,17 +1363,74 @@ def run_analysis_pipeline(
             "[优化分析] 终态 succeeded analysis_id=%s project_id=%s 问题数=%s",
             analysis_id,
             project_id,
-            len(issue_rows),
+            persisted,
         )
         return "succeeded"
     except Exception as exc:
-        summary = build_diagnostic_error_summary(
-            _sanitize_error_summary(exc),
-            stage=_optimization_error_stage(exc),
-            exc=exc,
-        )
         db = session_factory()
         try:
+            analysis = analysis_repo.get_by_id(db, analysis_id)
+            if analysis is None:
+                return "skipped"
+            existing_issues = issue_repo.list_by_analysis(
+                db, project_id=project_id, analysis_id=analysis_id
+            )
+            if existing_issues:
+                persisted_ids = {int(item.prompt_id) for item in existing_issues}
+                aborted: list[dict[str, Any]] = []
+                for item in ordered_issues:
+                    prompt_id = int(item.prompt_id)
+                    if prompt_id in persisted_ids:
+                        continue
+                    aborted.append(
+                        {
+                            "prompt_id": prompt_id,
+                            "code": "pipeline_aborted",
+                            "message": "优化分析流水线中断",
+                        }
+                    )
+                # D5 / §5.2：无未完成/失败项时不得写空 failed_prompts 或「成功 N/N」
+                summary = None
+                if aborted:
+                    total = (
+                        len(ordered_issues)
+                        if ordered_issues
+                        else len(existing_issues)
+                    )
+                    summary = build_partial_reason_error_summary(
+                        passed=len(existing_issues),
+                        total=total,
+                        failed_prompts=aborted,
+                        stage="pipeline",
+                    )
+                finalize_reason_model = (
+                    pipeline_reason_model
+                    if pipeline_reason_model is not None
+                    else analysis.reason_model
+                )
+                finalize_analysis(
+                    db,
+                    analysis,
+                    monitor_run_ids=finalize_monitor_run_ids,
+                    reason_model=finalize_reason_model,
+                    status="succeeded",
+                    error_summary=summary,
+                )
+                db.commit()
+                logger.info(
+                    "[优化分析] 终态 succeeded analysis_id=%s project_id=%s "
+                    "stage=pipeline 已落库=%s（异常收尾）",
+                    analysis_id,
+                    project_id,
+                    len(existing_issues),
+                )
+                return "succeeded"
+
+            summary = build_diagnostic_error_summary(
+                _sanitize_error_summary(exc),
+                stage=_optimization_error_stage(exc),
+                exc=exc,
+            )
             fail_analysis(db, analysis_id, summary)
             db.commit()
         except Exception:

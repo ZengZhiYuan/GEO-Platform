@@ -80,3 +80,20 @@ def create_issues(db: Session, rows: list[dict]) -> list[OptimizationIssue]:
     db.add_all(created)
     db.flush()
     return created
+
+
+def delete_issue_by_analysis_prompt(
+    db: Session, *, analysis_id: int, prompt_id: int
+) -> bool:
+    """硬删除指定批次下某 prompt 的 issue（用于 D9 竞态错模补偿）。"""
+    stmt = select(OptimizationIssue).where(
+        OptimizationIssue.analysis_id == analysis_id,
+        OptimizationIssue.prompt_id == prompt_id,
+        _not_deleted(),
+    )
+    row = db.execute(stmt).scalar_one_or_none()
+    if row is None:
+        return False
+    db.delete(row)
+    db.flush()
+    return True

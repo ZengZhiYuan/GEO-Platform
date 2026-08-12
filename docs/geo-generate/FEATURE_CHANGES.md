@@ -1,5 +1,26 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-12 优化分析理由逐条落库
+
+### 变更摘要
+
+优化分析多问题理由生成由「全有或全无原子发布」改为「成功一条落库一条」：单条失败不 cancel 其余 in-flight 任务；有 ≥1 条成功 issue 时批次仍 `status=succeeded`，并在 `error_summary.failed_prompts` 记录失败项；0 条成功仍 `failed`；全部成功则 `error_summary IS NULL`。不引入 `partial_success`，无 migration / API 扩展。
+
+### 影响范围
+
+- 代码：`services/optimization_analysis.py`（可选 `services/error_summary.py`）
+- 测试：`test_optimization_analysis_pipeline.py`
+- 文档：本文件；`生成文章工作台/2026-08-12-优化分析理由逐条落库/`；回改优化分析执行 / 失败诊断摘要 / Worker 错误摘要 JSON 化 SPEC 与数据库设计说明书中的原子发布表述
+- API / 迁移 / 前端 / 配置：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_optimization_analysis_pipeline.py \
+  -k "partial_reason_failures or all_reason_failures or all_reasons_succeed or reason_model_mismatch or reason_failure_does_not_cancel or exception_after_persisted or second_issue_failure"
+```
+
 ## 2026-08-12 骨架 Agent 提示词禁止改写白名单 URL
 
 ### 变更摘要
