@@ -1,5 +1,26 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-12 骨架 Agent 提示词禁止改写白名单 URL
+
+### 变更摘要
+
+骨架组合分析提示词（`SKELETON_PROMPT_VERSION=4`）明确要求：`fetch_url` 的 `url` 必须与清单字符串完全一致；收到 `error=not_allowed` / `attempted=false` 时改用清单原始 URL，不得对错误 URL 或域名首页反复调用；同一域名反复失败时不得继续对该域名重复调用重试。覆盖系统提示、首轮用户提示与 missing_urls 续跑提示。本期仅改提示词，不加代码侧熔断。
+
+### 影响范围
+
+- 代码：`services/prompts.py`
+- 测试：`skeleton/test_skeleton_agent.py`
+- 文档：本文件
+- API / 迁移 / 前端 / 配置：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_skeleton_agent.py \
+  -k "prompt"
+```
+
 ## 2026-08-12 优化理由生成改为受控并行
 
 ### 变更摘要
