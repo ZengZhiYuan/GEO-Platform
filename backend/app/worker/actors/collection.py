@@ -37,3 +37,11 @@ def collect_provider_batch(batch_id: int) -> None:
             args=(batch_id,),
             delay=delay_seconds * 1000,
         )
+
+
+@dramatiq.actor(queue_name="collection", max_retries=0)
+def backfill_failed_collections(run_id: int, job_id: str) -> None:
+    """手工补录失败采集：只查询既有模力指数任务并复用现有 callback 写入路径。"""
+    from app.geo_monitoring.services import collection_backfill
+
+    asyncio.run(collection_backfill.execute_collection_backfill(run_id, job_id))

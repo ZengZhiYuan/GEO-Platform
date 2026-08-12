@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
 from app.geo_monitoring.models import MonitorRun
 from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
@@ -71,6 +73,48 @@ def test_trigger_analysis_rejects_when_collection_not_terminal(
 
     assert response.status_code == 409
     assert response.json()["code"] == 40910
+
+
+@pytest.mark.parametrize(
+    ("runtime_status", "expected_code"),
+    [
+        ("queued", 40914),
+        ("running", 40914),
+        ("completed", 0),
+        ("failed", 0),
+    ],
+)
+def test_trigger_analysis_rejects_active_collection_backfill(
+    client, session_factory, monkeypatch, runtime_status, expected_code
+):
+    """补录 queued/running 时手工分析互斥 40914；终态补录放行。"""
+    _patch_llm(monkeypatch)
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.result_json = {
+            **(run.result_json or {}),
+            "collection_backfill_runtime": {
+                "job_id": "job-active",
+                "status": runtime_status,
+            },
+        }
+        db.commit()
+        run_id = seeded["run_id"]
+
+    response = client.post(f"/api/geo-monitoring/runs/{run_id}/analyze")
+
+    if expected_code == 40914:
+        assert response.status_code == 409
+        body = response.json()
+        assert body["code"] == 40914
+        assert "补录" in body["message"]
+    else:
+        assert response.status_code == 200
+        body = response.json()
+        assert body["code"] == 0
+        assert body["data"]["queued"] is True
+
 
 def test_get_run_analysis_observation_metrics_and_insight(client, session_factory):
     """Task 13: run analysis KPIs from Metric Engine; insights from PlatformInsight only."""
