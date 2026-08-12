@@ -18,6 +18,7 @@ from app.core.timezone import now_store
 from app.geo_monitoring.models import MonitorRun, ProviderBatch
 from app.geo_monitoring.observation_models import CollectionAttempt, Observation
 from app.geo_monitoring.services import runs as run_service
+from app.geo_monitoring.services.collection import MolizhishuCallbackResult
 
 POLL_LIMIT_ERROR_FRAGMENT = "batch poll limit exceeded"
 ACTIVE_BACKFILL_STATUSES = frozenset({"queued", "running"})
@@ -400,7 +401,9 @@ def _apply_backfill_result(
     from app.geo_monitoring.services import collection as collection_service
 
     with session_factory() as db:
-        outcome = collection_service.handle_molizhishu_callback(db, payload)
+        outcome = collection_service.handle_molizhishu_callback(
+            db, payload, allow_finalized_backfill=True
+        )
     if outcome.outcome == "invalid_payload":
         marked = _mark_invalid_payload_attempt(
             session_factory, candidate, outcome.message or "invalid payload"
@@ -506,7 +509,6 @@ def _finalize_collection_backfill(
             run.fact_integrity_status = "pending"
             run.fact_integrity_checked_at = None
             run.fact_integrity_report_json = None
-            run.analysis_status = "pending"
         remaining_count = len(list_collection_backfill_candidates(db, run.id))
         summary = _merged_scan_error_summary(counters)
         _write_collection_backfill_runtime(

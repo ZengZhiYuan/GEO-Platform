@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import select
 
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
+from app.core.timezone import now_store
 from app.geo_monitoring.models import (
     AIPlatform,
     Brand,
@@ -26,7 +27,9 @@ from app.geo_monitoring.schemas import (
     GlobalBrandRankingItemRead,
     GlobalBrandRankingPageRead,
 )
-from app.geo_monitoring.services.analysis import run_analysis
+from tests.geo_monitoring.analysis_lifecycle_support import (
+    run_claimed_analysis as run_analysis,
+)
 from app.geo_monitoring.services import competitor_analysis as competitor_analysis_service
 from app.geo_monitoring.services.competitor_analysis import (
     get_global_rank_competitiveness,
@@ -195,9 +198,14 @@ def _get_internal_competitor_analysis_scoped(
 
 @pytest.fixture
 def analyzed_competitor_run(client, session_factory, monkeypatch):
-    llm = patch_fake_llm_for_analyze(monkeypatch)
+    patch_fake_llm_for_analyze(monkeypatch)
     with session_factory() as db:
         seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.workflow_finalized_at = now_store()
+        run.analysis_status = "skipped"
+        run.citation_tracking_status = "skipped"
+        db.commit()
     response = client.post(f"/api/geo-monitoring/runs/{seeded['run_id']}/analyze")
     assert response.json()["code"] == 0
     return seeded

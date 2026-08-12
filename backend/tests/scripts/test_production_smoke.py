@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import os
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
-
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PYTHON = Path(sys.executable)
 MOLIZHISHU_SCRIPT = REPO_ROOT / "backend" / "scripts" / "molizhishu_smoke_test.py"
 PRODUCTION_SMOKE_SCRIPT = REPO_ROOT / "backend" / "scripts" / "run_production_smoke_test.py"
+
+
+def _load_production_smoke_module():
+    spec = importlib.util.spec_from_file_location(
+        "production_smoke_under_test", PRODUCTION_SMOKE_SCRIPT
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def _run_script(script: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess[str]:
@@ -113,3 +123,67 @@ def test_production_smoke_output_redacts_secrets():
     output = result.stdout + result.stderr
     assert "super-secret-molizhishu-token-xyz" not in output
     assert "super-secret-agent-key-xyz" not in output
+
+
+def test_business_loop_finalizes_workflow_instead_of_bypassing_barrier(monkeypatch):
+    """Break caught: production smoke calls /analyze before workflow finalize."""
+    smoke = _load_production_smoke_module()
+    requested: list[tuple[str, str]] = []
+
+    def fake_req(_client, method, url, **_kwargs):
+        requested.append((method, url))
+        if url.endswith("/finalize"):
+            return 200, {"code": 0, "data": {"analysis_status": "pending"}}, 1.0
+        if url.endswith("/runs/7"):
+            return 200, {"code": 0, "data": {"analysis_status": "completed"}}, 1.0
+        if url.endswith("/reports"):
+            return 200, {"code": 0, "data": {"reports": [{"id": 9}]}}, 1.0
+        if url.endswith("/download"):
+            return 200, b"pdf", 1.0
+        raise AssertionError(url)
+
+    monkeypatch.setattr(smoke, "_req", fake_req)
+    monkeypatch.setattr(
+        smoke,
+        "_wait_report_completed",
+        lambda _client, _ctx, _report_id: (True, {"status": "completed"}),
+    )
+    ctx = smoke.SmokeContext(base_url="http://test", project_id=3, run_id=7)
+
+    assert smoke._run_analysis_and_report(object(), ctx) is True
+    assert requested[0] == (
+        "POST",
+        "http://test/api/geo-monitoring/runs/7/finalize",
+    )
+    assert requested[1] == (
+        "GET",
+        "http://test/api/geo-monitoring/runs/7",
+    )
+    assert all("citation-tracking" not in url for _method, url in requested)
+    assert all(not url.endswith("/analyze") for _method, url in requested)
+
+
+def test_business_loop_does_not_call_run_citation_tracking(monkeypatch):
+    smoke = _load_production_smoke_module()
+
+    def fake_req(_client, _method, url, **_kwargs):
+        if url.endswith("/finalize"):
+            return 200, {"code": 0, "data": {"analysis_status": "completed"}}, 1.0
+        if url.endswith("/runs/7"):
+            return 200, {"code": 0, "data": {"analysis_status": "completed"}}, 1.0
+        if url.endswith("/reports"):
+            return 200, {"code": 0, "data": {"reports": [{"id": 9}]}}, 1.0
+        if url.endswith("/download"):
+            return 200, b"pdf", 1.0
+        raise AssertionError(url)
+
+    monkeypatch.setattr(smoke, "_req", fake_req)
+    monkeypatch.setattr(
+        smoke,
+        "_wait_report_completed",
+        lambda _client, _ctx, _report_id: (True, {"status": "completed"}),
+    )
+    ctx = smoke.SmokeContext(base_url="http://test", project_id=3, run_id=7)
+
+    assert smoke._run_analysis_and_report(object(), ctx) is True
+    assert all(step.name != "等待作品引用追踪终态" for step in ctx.steps)

@@ -28,6 +28,9 @@ if TYPE_CHECKING:
     from app.geo_generate.services.article_generation_context import (
         ArticleGenerationContext,
     )
+    from app.geo_generate.services.optimization_reason_prompt import (
+        ReasonValidationError,
+    )
 
 # ---------------------------------------------------------------------------
 # 品牌知识 AI 归纳 / 竞品别名
@@ -840,4 +843,3 @@ def build_skeleton_invalid_output_prompt() -> str:
         "只输出完整 Markdown 正文；不要输出 JSON，不要寒暄或解释无法输出的原因以外的内容。"
         "如需复查 URL，可再次调用 fetch_url（服务端会返回台账缓存，不会重复触网）。"
     )
-

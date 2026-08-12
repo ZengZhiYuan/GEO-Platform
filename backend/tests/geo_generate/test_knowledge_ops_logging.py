@@ -10,7 +10,7 @@ import httpx
 from app.geo_generate.services.knowledge import execute_ai_summary
 from app.geo_generate.services.knowledge_base import HttpKnowledgeBaseClient
 from app.geo_generate.services.vectorize import execute_material_vectorize
-from tests.geo_generate.test_ai_summary_api import _ai_md, ready_material  # noqa: F401
+from tests.geo_generate.test_ai_summary_api import _ai_md
 from tests.geo_generate.test_knowledge_base_client import (
     API_KEY,
     BASE_URL,
@@ -18,6 +18,8 @@ from tests.geo_generate.test_knowledge_base_client import (
     _sample_doc,
 )
 from tests.geo_generate.test_vectorize import _FailIngestClient, _ready_material
+
+pytest_plugins = ("tests.geo_generate.test_ai_summary_api",)
 
 
 def test_execute_ai_summary_logs_milestones(db, ready_material, caplog):

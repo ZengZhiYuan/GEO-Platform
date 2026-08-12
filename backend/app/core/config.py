@@ -266,14 +266,12 @@ class Settings(BaseSettings):
     WORK_TRACKING_EXPORT_MAX_WORKS: int = Field(default=10000, ge=1)
     WORK_TRACKING_EXPORT_MAX_EVENTS: int = Field(default=50000, ge=1)
     WORK_TRACKING_LINK_CHECK_ENABLED: bool = False
+    WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED: bool = False
     WORK_TRACKING_LINK_CHECK_PROXY_URL: str | None = None
     WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF: bool = False
     WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT: bool = False
     WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS: int = Field(default=10, gt=0, le=120)
     WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS: int = Field(default=5, ge=0, le=10)
-    WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES: int = Field(
-        default=1024 * 1024, gt=0
-    )
     WORK_TRACKING_LINK_CHECK_MAX_CONCURRENCY: int = Field(default=4, ge=1, le=64)
     WORK_TRACKING_LINK_CHECK_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
     WORK_TRACKING_LINK_CHECK_RECHECK_HOURS: int = Field(default=24, ge=1, le=720)
@@ -819,14 +817,6 @@ class Settings(BaseSettings):
                     _require_explicit_env_var(env_name)
             if (
                 self.WORK_TRACKING_LINK_CHECK_ENABLED
-                and not self.WORK_TRACKING_LINK_CHECK_PROXY_URL
-            ):
-                raise ValueError(
-                    "WORK_TRACKING_LINK_CHECK_PROXY_URL is required when "
-                    "APP_ENV=prod and WORK_TRACKING_LINK_CHECK_ENABLED=true"
-                )
-            if (
-                self.WORK_TRACKING_LINK_CHECK_ENABLED
                 and not self.WORK_CITATION_TRACKING_ENABLED
             ):
                 raise ValueError(
@@ -835,20 +825,30 @@ class Settings(BaseSettings):
                 )
             if (
                 self.WORK_TRACKING_LINK_CHECK_ENABLED
+                and not self.WORK_TRACKING_LINK_CHECK_PROXY_URL
+                and not self.WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED
+            ):
+                raise ValueError(
+                    "WORK_TRACKING_LINK_CHECK_ENABLED=true requires a controlled "
+                    "proxy or explicit direct mode"
+                )
+            if (
+                self.WORK_TRACKING_LINK_CHECK_ENABLED
+                and self.WORK_TRACKING_LINK_CHECK_PROXY_URL
                 and not self.WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF
             ):
                 raise ValueError(
                     "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=true is required "
-                    "when APP_ENV=prod and WORK_TRACKING_LINK_CHECK_ENABLED=true"
+                    "when the link checker uses a proxy"
                 )
             if (
                 self.WORK_TRACKING_LINK_CHECK_ENABLED
+                and self.WORK_TRACKING_LINK_CHECK_PROXY_URL
                 and not self.WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT
             ):
                 raise ValueError(
                     "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=true "
-                    "is required when APP_ENV=prod and "
-                    "WORK_TRACKING_LINK_CHECK_ENABLED=true"
+                    "is required when the link checker uses a proxy"
                 )
             if self.ANALYTICS_CACHE_ENABLED:
                 host = (self.ANALYTICS_CACHE_REDIS_HOST or "").strip()

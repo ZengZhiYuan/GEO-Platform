@@ -684,13 +684,38 @@ def _write_analysis_runtime_stats(
     write_analysis_runtime(run, runtime)
 
 
+def _locked_analysis_run(db: Session, run_id: int) -> MonitorRun | None:
+    """Lock and reload the undeleted Run before any analysis-result write."""
+    return db.execute(
+        select(MonitorRun)
+        .where(
+            MonitorRun.id == run_id,
+            MonitorRun.is_deleted.is_(False),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+
+
 def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
     stage_started = time.perf_counter_ns()
     run_id = state["run_id"]
     now = _store_now()
-    run = db.execute(
-        select(MonitorRun).where(MonitorRun.id == run_id)
-    ).scalar_one()
+    run = _locked_analysis_run(db, run_id)
+    if (
+        run is None
+        or run.status == "cancelled"
+        or run.workflow_finalized_at is None
+        or run.analysis_status != "running"
+    ):
+        # Project deletion/cancellation or a superseding lifecycle transition won
+        # the Run lock. Discard every pending ORM change before returning so no
+        # late insight/execution/runtime fact can leak into the closed workflow.
+        db.rollback()
+        return {
+            "analysis_status": "skipped",
+            "skip_reason": "run_no_longer_eligible",
+        }
     # 沿用 begin_run_analysis 认领时记录的真实开始时间，保证单次分析耗时可审计
     started = _orchestrator_started_at(run) or now
 

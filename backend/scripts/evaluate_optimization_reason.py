@@ -31,20 +31,20 @@ _BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(_BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(_BACKEND_ROOT))
 
-from app.core.config import get_settings
-from app.core.exceptions import BusinessException
-from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
-from app.geo_generate.services.optimization_reason_evidence import (
+from app.core.config import get_settings  # noqa: E402
+from app.core.exceptions import BusinessException  # noqa: E402
+from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError  # noqa: E402
+from app.geo_generate.services.optimization_reason_evidence import (  # noqa: E402
     ReasonBrandEvidence,
     ReasonCitationEvidence,
     ReasonObservationEvidence,
     ReasonSentimentEvidence,
 )
-from app.geo_generate.services.optimization_reason_prompt import (
+from app.geo_generate.services.optimization_reason_prompt import (  # noqa: E402
     ReasonOutputValidationError,
     parse_and_validate_reason_output,
 )
-from app.geo_generate.services.prompts import (
+from app.geo_generate.services.prompts import (  # noqa: E402
     OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
     ReasonPromptBuildError,
     build_reason_prompts,

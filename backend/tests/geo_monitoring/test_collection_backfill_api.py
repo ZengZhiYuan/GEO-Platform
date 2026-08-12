@@ -110,6 +110,7 @@ def _seed_backfill_run(
         error_summary="stale summary",
         completed_at=datetime(2026, 8, 1, 8, 0, 0),
         finished_at=datetime(2026, 8, 1, 8, 0, 0),
+        workflow_finalized_at=datetime(2026, 8, 1, 8, 1, 0),
         fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         metric_version=CURRENT_METRIC_VERSION,
@@ -1418,6 +1419,7 @@ def test_stale_analysis_actor_allows_after_backfill_completed(
             **(run.result_json or {}),
             "collection_backfill_runtime": {"job_id": "job-x", "status": "completed"},
         }
+        run.analysis_status = "pending"
         db.commit()
 
     from app.geo_monitoring.services.analysis import begin_run_analysis
@@ -1492,6 +1494,9 @@ def test_force_requeue_skips_analysis_started_in_finalize_window(
         # 模拟窗口期：手工 /analyze 的消息被 analysis worker 抢先消费并启动分析
         # （begin_run_analysis 与 actor 消费同路径，写入 running + started_at）
         with session_factory() as window_db:
+            window_run = window_db.get(MonitorRun, run_id)
+            window_run.analysis_status = "pending"
+            window_db.commit()
             begin_run_analysis(window_db, run_id)
         result = original_retrigger(db, run_id)
         force_results.append(result)

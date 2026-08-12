@@ -13,7 +13,9 @@ from app.core.database import get_db
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
 from app.core.response import paginate, success
+from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.work_citation_schemas import (
+    CitationTrackingRunResponse,
     CitationTrackingSummaryResponse,
     DeleteTrackedWorkResponse,
     TrackedWorkBatchCreate,
@@ -23,8 +25,17 @@ from app.geo_monitoring.work_citation_schemas import (
     TrackedWorkListResponse,
     WorkCitationListResponse,
 )
+from app.geo_monitoring.repositories import runs as run_repo
 from app.geo_monitoring.services import work_citation_tracking as service
 from app.geo_monitoring.services import work_citation_files as file_service
+from app.geo_monitoring.services.run_citation_tracking import (
+    TrackingDispatchError,
+    build_tracking_payload,
+    maybe_enqueue_tracking,
+)
+from app.geo_monitoring.services.collection_readiness import (
+    inspect_collection_readiness,
+)
 
 
 def require_work_citation_tracking_enabled() -> None:
@@ -40,6 +51,71 @@ class WorkPageSize(IntEnum):
     TEN = 10
     TWENTY = 20
     FIFTY = 50
+
+
+def _get_visible_tracking_run(
+    db: Session, project_id: int, run_id: int
+) -> MonitorRun:
+    service.ensure_project_access(db, project_id)
+    run = run_repo.get_by_id(db, run_id)
+    if run is None or run.project_id != project_id:
+        raise BusinessException(message="监测运行不存在", code=40400)
+    if run.status == "cancelled":
+        raise BusinessException(
+            message="已取消的运行不能执行作品引用追踪",
+            code=40910,
+            status_code=409,
+        )
+    return run
+
+
+@router.get(
+    "/projects/{project_id}/citation-tracking/runs/{run_id}",
+    summary="查询 Run 作品引用追踪状态",
+    response_model=CitationTrackingRunResponse,
+)
+def get_run_citation_tracking_status(
+    project_id: int = Path(..., ge=1),
+    run_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+) -> dict:
+    run = _get_visible_tracking_run(db, project_id, run_id)
+    readiness = inspect_collection_readiness(db, run)
+    return success(
+        build_tracking_payload(
+            run,
+            collection_ready=readiness.collection_ready,
+        )
+    )
+
+
+@router.post(
+    "/projects/{project_id}/citation-tracking/runs/{run_id}/trigger",
+    summary="触发 Run 作品引用追踪",
+    response_model=CitationTrackingRunResponse,
+)
+def trigger_run_citation_tracking(
+    project_id: int = Path(..., ge=1),
+    run_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+) -> dict:
+    _get_visible_tracking_run(db, project_id, run_id)
+    try:
+        queued = maybe_enqueue_tracking(db, run_id, allow_failed=True)
+    except TrackingDispatchError as exc:
+        raise BusinessException(
+            message="作品引用追踪任务投递失败",
+            code=50303,
+            status_code=503,
+        ) from exc
+    run = _get_visible_tracking_run(db, project_id, run_id)
+    readiness = inspect_collection_readiness(db, run)
+    payload = build_tracking_payload(
+        run,
+        collection_ready=readiness.collection_ready,
+    )
+    payload["queued"] = queued
+    return success(payload)
 
 
 @router.get(

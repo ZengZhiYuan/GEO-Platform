@@ -32,5 +32,3 @@ class GeneratedArticleOutput(BaseModel):
     @classmethod
     def strip_text(cls, value: object) -> object:
         return value.strip() if isinstance(value, str) else value
-
-

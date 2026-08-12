@@ -175,12 +175,18 @@ class ProjectOptionRead(BaseModel):
     monitoring_paused: bool = False
 
 
+class ProjectOverviewBadgeRead(BaseModel):
+    code: str
+    label: str
+
+
 class ProjectOverviewLatestRunRead(BaseModel):
     run_id: int
     run_no: str
     status: str
     collection_status: str
     analysis_status: str
+    citation_tracking_badge: ProjectOverviewBadgeRead
     completed_at: datetime | None = None
 
 
@@ -197,11 +203,6 @@ class ProjectOverviewPlatformEndpointRead(BaseModel):
     endpoint_label: str
     logo_url: str | None = None
     enabled: bool
-
-
-class ProjectOverviewBadgeRead(BaseModel):
-    code: str
-    label: str
 
 
 class ProjectOverviewItemRead(BaseModel):
@@ -898,6 +899,11 @@ class MonitorRunOut(BaseModel):
     collection_status: str
     analysis_status: str
     report_status: str
+    workflow_mode: str = "full"
+    workflow_finalized_at: datetime | None = None
+    citation_tracking_status: str = "pending"
+    citation_tracking_started_at: datetime | None = None
+    citation_tracking_finished_at: datetime | None = None
     collection_source: str = "molizhishu"
     aidso_thinking_enabled_by_platform: dict[str, bool] = Field(default_factory=dict)
     provider_mode_by_platform: dict[str, str] = Field(default_factory=dict)
@@ -950,9 +956,24 @@ class RunProgressOut(BaseModel):
     status: str
     collection_status: str
     analysis_status: str
+    workflow_mode: str = "full"
+    workflow_finalized_at: datetime | None = None
+    citation_tracking_status: str = "pending"
+    citation_tracking_started_at: datetime | None = None
+    citation_tracking_finished_at: datetime | None = None
     # 采集完成率 = 终态任务/总任务，与 GET /runs/{run_id} 详情 progress_rate 同口径；
     # 由 service 计算后通过 model_copy(update=...) 写入，非直接映射 data_completeness_rate。
     progress_rate: Decimal = Decimal("0")
+
+
+class RunFinalizeOut(BaseModel):
+    run_id: int
+    workflow_finalized: bool
+    workflow_finalized_at: datetime
+    workflow_mode: str = "full"
+    analysis_queued: bool
+    analysis_status: str
+    citation_tracking_status: str
 
 
 class CitationRead(BaseModel):

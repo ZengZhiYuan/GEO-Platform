@@ -26,8 +26,10 @@ from app.geo_monitoring.models import (
 )
 from app.geo_monitoring.services.analysis import (
     AgentExecution,
-    run_analysis,
     summarize_analysis_llm_failures,
+)
+from tests.geo_monitoring.analysis_lifecycle_support import (
+    run_claimed_analysis as run_analysis,
 )
 from tests.geo_monitoring.agents.test_graph import FakeLLMClient, _seed_run
 

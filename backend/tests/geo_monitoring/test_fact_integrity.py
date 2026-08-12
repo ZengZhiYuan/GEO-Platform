@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -30,7 +29,6 @@ from app.geo_monitoring.observation_models import (
     Observation,
     ObservationAnalysisState,
     ObservationBrand,
-    RunBrandScope,
 )
 from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
 from app.geo_monitoring.services.fact_integrity import (
@@ -466,6 +464,15 @@ def test_audit_recent_eligible_run_marks_failed_without_rewriting_stages(
         run = seeded["run"]
         run.fact_integrity_status = "passed"
         run.fact_integrity_checked_at = now_store()
+        run.workflow_finalized_at = now_store()
+        run.citation_tracking_status = "completed"
+        run.result_json = {
+            "citation_tracking": {
+                "citation_count": 3,
+                "tracked_work_count": 2,
+                "attempt_count": 1,
+            }
+        }
         # 事后损坏：跨项目 Observation
         other = MonitorProject(project_name="审计损坏", status="active")
         db.add(other)
@@ -481,7 +488,49 @@ def test_audit_recent_eligible_run_marks_failed_without_rewriting_stages(
         assert run.status == "partial_success"
         assert run.analysis_status == "completed"
         assert run.completed_at is not None
+        assert run.citation_tracking_status == "completed"
+        tracking = run.result_json["citation_tracking"]
+        assert tracking["citation_count"] == 3
+        from app.geo_monitoring.services.run_citation_tracking import (
+            build_tracking_payload,
+        )
+
+        assert build_tracking_payload(run, collection_ready=True)["result"] == {
+            "citation_count": 3,
+            "tracked_work_count": 2,
+        }
         assert run.project_id in invalidated
+    finally:
+        shutdown_id_generator()
+
+
+def test_audit_skips_passed_run_that_is_not_finalized(
+    db, session_factory, monkeypatch
+):
+    """Break caught: audit must not revoke a Run outside the published workflow."""
+    init_segment_ids(session_factory)
+    invalidated: list[int] = []
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.fact_integrity.invalidate_project_scope_cache",
+        lambda project_id: invalidated.append(project_id),
+    )
+    try:
+        seeded = _seed_base_run(db)
+        run = seeded["run"]
+        run.fact_integrity_status = "passed"
+        run.fact_integrity_checked_at = now_store()
+        run.workflow_finalized_at = None
+        run.citation_tracking_status = "completed"
+        run.expected_query_count = 2
+        db.commit()
+
+        result = audit_recent_eligible_run_integrity(db, within_hours=24)
+        db.refresh(run)
+
+        assert run.id not in result.failed_run_ids
+        assert run.fact_integrity_status == "passed"
+        assert run.citation_tracking_status == "completed"
+        assert invalidated == []
     finally:
         shutdown_id_generator()
 

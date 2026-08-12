@@ -126,6 +126,15 @@ WORK_CITATION_TRACKING_NAME = (
 WORK_CITATION_MATCH_INDEX_NAME = (
     "20260811_0043-geo_monitoring_0042_work_citation_match_index.py"
 )
+RUN_WORKFLOW_FINALIZATION_NAME = (
+    "20260811_0044-geo_monitoring_0043_run_workflow_finalization.py"
+)
+WORK_CITATION_DEFAULT_NORMAL_NAME = (
+    "20260811_0045-geo_monitoring_0044_work_citation_default_normal.py"
+)
+RUN_WORKFLOW_MODE_NAME = (
+    "20260812_0046-geo_monitoring_0045_run_workflow_mode.py"
+)
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -172,6 +181,9 @@ EXPECTED_MIGRATIONS = [
     GEO_GENERATE_0006_ERROR_SUMMARY_NAME,
     WORK_CITATION_TRACKING_NAME,
     WORK_CITATION_MATCH_INDEX_NAME,
+    RUN_WORKFLOW_FINALIZATION_NAME,
+    WORK_CITATION_DEFAULT_NORMAL_NAME,
+    RUN_WORKFLOW_MODE_NAME,
 ]
 
 
@@ -188,7 +200,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0042"]
+    assert script_directory.get_heads() == ["geo_monitoring_0045"]
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
@@ -203,6 +215,46 @@ def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
     assert 'down_revision = "geo_generate_0006"' in create_migration
     assert 'revision = "geo_monitoring_0042"' in index_migration
     assert 'down_revision = "geo_monitoring_0041"' in index_migration
+
+
+def test_run_workflow_finalization_migration_extends_current_head():
+    migration = (VERSIONS_DIR / RUN_WORKFLOW_FINALIZATION_NAME).read_text(
+        encoding="utf-8"
+    )
+    assert 'revision = "geo_monitoring_0043"' in migration
+    assert 'down_revision = "geo_monitoring_0042"' in migration
+    for column in (
+        "workflow_finalized_at",
+        "citation_tracking_status",
+        "citation_tracking_started_at",
+        "citation_tracking_finished_at",
+    ):
+        assert f'"{column}"' in migration
+    assert "ck_geo_monitor_run_citation_tracking_status" in migration
+    assert 'server_default="skipped"' in migration
+    assert 'server_default="pending"' in migration
+    assert migration.index('server_default="skipped"') < migration.index(
+        'server_default="pending"'
+    )
+    assert "analysis_not_before_at" not in migration
+    assert "collection_hard_deadline_at" not in migration
+
+
+def test_work_citation_default_normal_migration_extends_current_head():
+    migration = (VERSIONS_DIR / WORK_CITATION_DEFAULT_NORMAL_NAME).read_text(
+        encoding="utf-8"
+    )
+    assert 'revision = "geo_monitoring_0044"' in migration
+    assert 'down_revision = "geo_monitoring_0043"' in migration
+
+
+def test_run_workflow_mode_migration_extends_current_head():
+    migration = (VERSIONS_DIR / RUN_WORKFLOW_MODE_NAME).read_text(encoding="utf-8")
+
+    assert 'revision = "geo_monitoring_0045"' in migration
+    assert 'down_revision = "geo_monitoring_0044"' in migration
+    assert '"workflow_mode"' in migration
+    assert "ck_geo_monitor_run_workflow_mode" in migration
 
 
 def test_work_tracking_match_indexes_cover_hash_legacy_and_due_scan():

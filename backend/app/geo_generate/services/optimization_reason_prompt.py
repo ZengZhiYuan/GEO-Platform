@@ -625,5 +625,3 @@ def _observations_from_context(
 ) -> tuple[ReasonObservationEvidence, ...]:
     raw = issue_context.get("observations") or ()
     return tuple(raw)
-
-

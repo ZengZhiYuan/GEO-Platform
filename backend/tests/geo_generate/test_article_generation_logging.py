@@ -8,11 +8,9 @@ from app.geo_generate.schemas.articles import ArticleCreateRequest
 from app.geo_generate.services import articles as article_service
 from app.geo_generate.services.article_generation import run_article_generation
 from tests.geo_generate.test_article_closure_api import _seed_valid_generation_selection
-from tests.geo_generate.test_article_generation_pipeline import (  # noqa: F401
-    FakeLlm,
-    live_target_brand,
-    pending_article_with_live_context,
-)
+from tests.geo_generate.test_article_generation_pipeline import FakeLlm
+
+pytest_plugins = ("tests.geo_generate.test_article_generation_pipeline",)
 
 
 def test_run_article_generation_logs_claim_skip(session_factory, caplog):

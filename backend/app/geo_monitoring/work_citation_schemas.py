@@ -1,6 +1,7 @@
 """作品引用追踪请求与响应 Schema。"""
 
-from typing import Generic, TypeVar
+from datetime import datetime
+from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -73,6 +74,25 @@ class CitationTrackingSummaryData(BaseModel):
     source_performance: list[SourcePerformanceItem]
 
 
+class CitationTrackingRunData(BaseModel):
+    run_id: int
+    project_id: int
+    status: str
+    collection_ready: bool
+    workflow_mode: str = "full"
+    workflow_finalized_at: datetime | None = None
+    analysis_status: str
+    fact_integrity_status: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    attempt_count: int
+    result: dict[str, Any] | None = None
+    last_error: str | None = None
+    skip_reason: str | None = None
+    invalidated_at: datetime | None = None
+    queued: bool = False
+
+
 class WorkSource(BaseModel):
     domain: str
     name: str
@@ -100,6 +120,7 @@ class CitingPromptPreview(BaseModel):
 
 
 class WorkCitationSummary(BaseModel):
+    is_cited: bool
     citation_count: int
     citing_prompt_count: int
     first_cited_at: str | None = None
@@ -135,6 +156,7 @@ class TrackedWorkListItem(TrackedWorkRead):
 class TrackedWorkCreatedItem(TrackedWorkRead):
     row_no: int
     work_id: int
+    citation_summary: WorkCitationSummary
 
 
 class TrackedWorkBatchResult(BaseModel):
@@ -209,6 +231,7 @@ class DeleteTrackedWorkResult(BaseModel):
 
 
 CitationTrackingSummaryResponse = ResponseModel[CitationTrackingSummaryData]
+CitationTrackingRunResponse = ResponseModel[CitationTrackingRunData]
 TrackedWorkBatchResponse = ResponseModel[TrackedWorkBatchResult]
 TrackedWorkImportResponse = ResponseModel[TrackedWorkImportResult]
 TrackedWorkListResponse = ResponseModel[CitationTrackingPage[TrackedWorkListItem]]

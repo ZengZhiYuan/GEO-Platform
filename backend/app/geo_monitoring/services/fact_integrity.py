@@ -317,9 +317,9 @@ def audit_recent_eligible_run_integrity(
 ) -> FactIntegrityAuditResult:
     """复查最近已发布（passed）Run；发现异常只改 integrity 并失效缓存。"""
     cutoff = now_store() - timedelta(hours=within_hours)
-    runs = list(
+    run_ids = list(
         db.execute(
-            select(MonitorRun).where(
+            select(MonitorRun.id).where(
                 MonitorRun.is_deleted.is_(False),
                 MonitorRun.fact_integrity_status == "passed",
                 MonitorRun.fact_schema_version.is_not(None),
@@ -337,29 +337,45 @@ def audit_recent_eligible_run_integrity(
         .all()
     )
     failed_ids: list[int] = []
-    for run in runs:
-        report = validate_run_fact_integrity(db, run.id)
-        if report.passed:
-            continue
+    for run_id in run_ids:
         locked = db.execute(
             select(MonitorRun)
-            .where(MonitorRun.id == run.id, MonitorRun.is_deleted.is_(False))
+            .where(MonitorRun.id == run_id, MonitorRun.is_deleted.is_(False))
             .with_for_update()
-        ).scalar_one()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if (
+            locked is None
+            or locked.status == "cancelled"
+            or locked.workflow_finalized_at is None
+            or locked.analysis_status not in _ANALYSIS_READY
+            or locked.fact_schema_version is None
+            or locked.fact_integrity_status != "passed"
+        ):
+            db.commit()
+            continue
+
+        # 校验与状态应用必须处于同一 Run 锁事务内，避免旧报告覆盖新分析轮次。
+        report = validate_run_fact_integrity(db, run_id)
+        if report.passed:
+            db.commit()
+            continue
         # 不改写真实阶段状态
         locked.fact_integrity_status = "failed"
         locked.fact_integrity_checked_at = report.checked_at
         locked.fact_integrity_report_json = report.to_json()
+        project_id = locked.project_id
+        failed_run_id = locked.id
         db.commit()
-        invalidate_project_scope_cache(locked.project_id)
-        failed_ids.append(locked.id)
+        invalidate_project_scope_cache(project_id)
+        failed_ids.append(failed_run_id)
         logger.warning(
             "fact integrity audit failed run_id=%s issues=%s",
-            locked.id,
+            failed_run_id,
             sorted(report.issue_counts),
         )
     return FactIntegrityAuditResult(
-        checked_run_count=len(runs),
+        checked_run_count=len(run_ids),
         failed_run_count=len(failed_ids),
         failed_run_ids=failed_ids,
     )

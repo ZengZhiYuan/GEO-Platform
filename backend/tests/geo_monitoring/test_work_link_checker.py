@@ -10,9 +10,7 @@ from sqlalchemy import select
 from app.geo_monitoring.services.work_link_checker import (
     UnsafeWorkUrlError,
     WorkLinkFetchResult,
-    WorkPageMetadata,
     execute_work_link_check,
-    extract_html_metadata,
     validate_public_http_url,
 )
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
@@ -68,18 +66,14 @@ def test_fetch_work_page_enforces_total_wall_clock_deadline(monkeypatch) -> None
     from app.geo_monitoring.services import work_link_checker
 
     class FakeResponse:
-        status_code = 200
-        headers = {"content-type": "text/html"}
+        status_code = 302
+        headers = {"location": "/moved"}
 
         def __enter__(self):
             return self
 
         def __exit__(self, *_args):
             return False
-
-        def iter_bytes(self):
-            yield b"first"
-            yield b"second"
 
     class FakeClient:
         def __init__(self, **_kwargs):
@@ -98,9 +92,9 @@ def test_fetch_work_page_enforces_total_wall_clock_deadline(monkeypatch) -> None
     settings = SimpleNamespace(
         WORK_TRACKING_LINK_CHECK_PROXY_URL="http://proxy.example:8080",
         WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=True,
         WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS=10,
-        WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=0,
-        WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES=1024,
+        WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=5,
     )
     monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
     monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
@@ -150,9 +144,9 @@ def test_fetch_work_page_delegates_dns_and_rebinding_checks_to_proxy(monkeypatch
     settings = SimpleNamespace(
         WORK_TRACKING_LINK_CHECK_PROXY_URL="http://proxy.example:8080",
         WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=True,
         WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS=10,
-        WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=0,
-        WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES=1024,
+        WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=5,
     )
     original_validator = work_link_checker.validate_public_http_url
 
@@ -171,85 +165,391 @@ def test_fetch_work_page_delegates_dns_and_rebinding_checks_to_proxy(monkeypatch
     assert result.status_code == 200
 
 
-def test_extract_html_metadata_uses_deterministic_priority() -> None:
-    html = b"""
-    <html><head>
-      <title>HTML title</title>
-      <meta property="og:site_name" content="Example News">
-      <meta property="article:published_time" content="2026-08-01T09:30:00+08:00">
-      <link rel="canonical" href="https://example.com/article/1">
-      <script type="application/ld+json">
-        {"@type":"NewsArticle","datePublished":"2026-07-31T10:00:00+08:00"}
-      </script>
-    </head></html>
-    """
-    metadata = extract_html_metadata(html, content_type="text/html; charset=utf-8")
-    assert metadata.site_name == "Example News"
-    assert metadata.canonical_url == "https://example.com/article/1"
-    assert metadata.published_at == datetime.fromisoformat("2026-07-31T10:00:00+08:00")
-    assert metadata.published_at_source == "json_ld"
-
-
-def test_extract_html_metadata_distinguishes_html_meta_from_open_graph() -> None:
-    html_metadata = extract_html_metadata(
-        b'<meta name="date" content="2026-07-30T10:00:00+08:00">',
-        content_type="text/html",
-    )
-    open_graph_metadata = extract_html_metadata(
-        b'<meta property="article:published_time" content="2026-08-01T10:00:00+08:00">',
-        content_type="text/html",
-    )
-
-    assert html_metadata.published_at_source == "html_meta"
-    assert open_graph_metadata.published_at_source == "open_graph"
-
-
-def test_extract_html_metadata_traverses_deeply_nested_parsed_json_ld(
-    monkeypatch,
+def test_fetch_work_page_direct_mode_does_not_consume_response_body(
+    monkeypatch, caplog
 ) -> None:
-    """已解析的深层 JSON-LD 应使用迭代遍历继续提取元数据。"""
     from app.geo_monitoring.services import work_link_checker
 
-    depth = 1_100
-    parsed: object = {"datePublished": "2026-08-01T10:00:00+08:00"}
-    for _ in range(depth):
-        parsed = [parsed]
-    monkeypatch.setattr(
-        work_link_checker.json,
-        "loads",
-        lambda _block: parsed,
+    captured_kwargs = {}
+
+    class FakeResponse:
+        status_code = 200
+        headers = {"content-type": "text/html", "content-length": "999999"}
+        closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.closed = True
+            return False
+
+        def iter_bytes(self):
+            raise AssertionError("response body must not be consumed")
+
+    response = FakeResponse()
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured_kwargs.update(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def stream(self, method, url):
+            assert method == "GET"
+            assert url == "https://example.com/article"
+            return response
+
+    settings = SimpleNamespace(
+        WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_URL=None,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=False,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=False,
+        WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS=10,
+        WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=5,
     )
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+    work_link_checker._log_link_check_mode_once.cache_clear()
 
-    metadata = extract_html_metadata(
-        b'<script type="application/ld+json">{}</script>',
-        content_type="text/html",
-    )
+    with caplog.at_level("WARNING"):
+        result = work_link_checker.fetch_work_page("https://example.com/article")
 
-    assert metadata.published_at == datetime.fromisoformat("2026-08-01T10:00:00+08:00")
-    assert metadata.published_at_source == "json_ld"
+    assert "proxy" not in captured_kwargs
+    assert captured_kwargs["trust_env"] is False
+    assert response.closed is True
+    assert "直连模式" in caplog.text
+    assert result.status_code == 200
+    assert result.final_url == "https://example.com/article"
+    assert result.redirect_urls == ()
 
 
-def test_extract_html_metadata_skips_json_ld_rejected_for_parser_depth(
-    monkeypatch,
-) -> None:
-    """解析器拒绝过深 JSON-LD 时应安全降级为空元数据。"""
+def test_fetch_work_page_requests_the_validated_normalized_url(monkeypatch) -> None:
     from app.geo_monitoring.services import work_link_checker
 
-    def reject_for_parser_depth(_block: str) -> object:
-        raise RecursionError("JSON-LD exceeds parser depth")
+    requested_urls = []
 
+    class FakeResponse:
+        status_code = 204
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def stream(self, _method, url):
+            requested_urls.append(url)
+            return FakeResponse()
+
+    settings = SimpleNamespace(
+        WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_URL=None,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=False,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=False,
+        WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS=10,
+        WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=5,
+    )
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+
+    result = work_link_checker.fetch_work_page(
+        "HTTPS://ExAmPlE.CoM/article#client-fragment"
+    )
+
+    assert requested_urls == ["https://example.com/article"]
+    assert result.final_url == "https://example.com/article"
+
+
+def test_fetch_work_page_rejects_missing_proxy_and_disabled_direct_mode(
+    monkeypatch,
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = SimpleNamespace(
+        WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED=False,
+        WORK_TRACKING_LINK_CHECK_PROXY_URL=None,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=False,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=False,
+        WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS=10,
+        WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=5,
+    )
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+
+    with pytest.raises(RuntimeError, match="显式直连模式"):
+        work_link_checker.fetch_work_page("https://example.com/article")
+
+
+def test_direct_mode_warning_is_emitted_once_without_logging_sensitive_values(
+    caplog,
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+
+    work_link_checker._log_link_check_mode_once.cache_clear()
+    with caplog.at_level("WARNING"):
+        work_link_checker._log_link_check_mode_once("direct")
+        work_link_checker._log_link_check_mode_once("direct")
+
+    messages = [record.getMessage() for record in caplog.records]
+    direct_messages = [message for message in messages if "直连模式" in message]
+    assert len(direct_messages) == 1
+    assert "https://example.com/private?token=secret" not in caplog.text
+    assert "proxy-user:proxy-password" not in caplog.text
+
+
+def test_fetch_work_page_rejects_proxy_without_declared_hard_timeout(
+    monkeypatch,
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = SimpleNamespace(
+        WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_URL="http://proxy.example:8080",
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=False,
+        WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS=10,
+        WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=5,
+    )
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
     monkeypatch.setattr(
-        work_link_checker.json,
-        "loads",
-        reject_for_parser_depth,
+        work_link_checker.httpx,
+        "Client",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("client must not be constructed")
+        ),
     )
 
-    metadata = extract_html_metadata(
-        b'<script type="application/ld+json">[]</script>',
-        content_type="text/html",
-    )
+    with pytest.raises(RuntimeError, match="硬墙钟超时"):
+        work_link_checker.fetch_work_page("https://example.com/article")
 
-    assert metadata == WorkPageMetadata()
+
+def test_fetch_work_page_prefers_controlled_proxy_when_both_modes_are_enabled(
+    monkeypatch,
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+
+    captured_kwargs = {}
+
+    class FakeResponse:
+        status_code = 204
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured_kwargs.update(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def stream(self, *_args):
+            return FakeResponse()
+
+    settings = SimpleNamespace(
+        WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_URL="http://proxy.example:8080",
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=True,
+        WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS=10,
+        WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=5,
+    )
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+
+    result = work_link_checker.fetch_work_page("https://example.com/article")
+
+    assert captured_kwargs["proxy"] == "http://proxy.example:8080"
+    assert result.status_code == 204
+
+
+def test_fetch_work_page_closes_each_redirect_response_without_reading_body(
+    monkeypatch,
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+
+    class FakeResponse:
+        def __init__(self, status_code, headers):
+            self.status_code = status_code
+            self.headers = headers
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.closed = True
+            return False
+
+        def iter_bytes(self):
+            raise AssertionError("response body must not be consumed")
+
+    first = FakeResponse(
+        302, {"location": "HTTPS://ExAmPlE.CoM/moved#client-fragment"}
+    )
+    second = FakeResponse(403, {})
+    responses = [first, second]
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def stream(self, *_args):
+            return responses.pop(0)
+
+    settings = SimpleNamespace(
+        WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_URL=None,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=False,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=False,
+        WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS=10,
+        WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=5,
+    )
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+
+    result = work_link_checker.fetch_work_page("https://example.com/article")
+
+    assert first.closed is True
+    assert second.closed is True
+    assert result.final_url == "https://example.com/moved"
+    assert result.redirect_urls == ("https://example.com/moved",)
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "file:///etc/passwd",
+        "https://user:password@example.com/article",
+        "http://127.0.0.1/internal",
+        "http://localhost/internal",
+        "https://service.internal/data",
+        "https://example.com:8443/article",
+    ],
+)
+def test_fetch_work_page_rejects_dangerous_redirect_before_next_request(
+    monkeypatch, location
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+
+    calls = []
+
+    class FakeResponse:
+        status_code = 302
+        headers = {"location": location}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def stream(self, method, url):
+            calls.append((method, url))
+            return FakeResponse()
+
+    settings = SimpleNamespace(
+        WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_URL=None,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=False,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=False,
+        WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS=10,
+        WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=5,
+    )
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+
+    with pytest.raises(UnsafeWorkUrlError):
+        work_link_checker.fetch_work_page("https://example.com/article")
+
+    assert calls == [("GET", "https://example.com/article")]
+
+
+def test_fetch_work_page_stops_at_configured_redirect_limit(monkeypatch) -> None:
+    from app.geo_monitoring.services import work_link_checker
+
+    calls = []
+
+    class FakeResponse:
+        status_code = 302
+        headers = {"location": "/again"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def stream(self, method, url):
+            calls.append((method, url))
+            return FakeResponse()
+
+    settings = SimpleNamespace(
+        WORK_TRACKING_LINK_CHECK_DIRECT_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_URL=None,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=False,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=False,
+        WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS=10,
+        WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=1,
+    )
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+
+    with pytest.raises(ValueError, match="跳转次数超过限制"):
+        work_link_checker.fetch_work_page("https://example.com/article")
+
+    assert calls == [
+        ("GET", "https://example.com/article"),
+        ("GET", "https://example.com/again"),
+    ]
 
 
 def _create_tracked_work(
@@ -289,8 +589,9 @@ def _link_settings() -> SimpleNamespace:
     )
 
 
-def test_link_check_treats_forbidden_as_reachable(
-    session_factory, project_id, monkeypatch
+@pytest.mark.parametrize("status_code", [200, 204, 401, 403, 405, 429])
+def test_link_check_treats_http_presence_statuses_as_normal(
+    session_factory, project_id, monkeypatch, status_code
 ) -> None:
     from app.geo_monitoring.services import work_link_checker
 
@@ -301,10 +602,9 @@ def test_link_check_treats_forbidden_as_reachable(
         work_link_checker,
         "fetch_work_page",
         lambda _url: WorkLinkFetchResult(
-            status_code=403,
+            status_code=status_code,
             final_url="https://example.com/article",
             redirect_urls=(),
-            metadata=WorkPageMetadata(),
         ),
     )
 
@@ -314,6 +614,143 @@ def test_link_check_treats_forbidden_as_reachable(
         work = db.get(TrackedWork, work_id)
         assert work is not None
         assert work.link_status == "normal"
+        assert work.last_http_status == status_code
+
+
+@pytest.mark.parametrize("status_code", [404, 410])
+def test_link_check_treats_explicit_absence_as_invalid(
+    session_factory, project_id, monkeypatch, status_code
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: WorkLinkFetchResult(
+            status_code=status_code,
+            final_url="https://short.example/article",
+            redirect_urls=(),
+        ),
+    )
+
+    execute_work_link_check(work_id)
+
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        assert work.link_status == "invalid"
+        assert work.consecutive_failures == 1
+
+
+def test_link_check_marks_repeated_unconfirmed_status_unknown(
+    session_factory, project_id, monkeypatch
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        work.consecutive_failures = 2
+        db.commit()
+
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: WorkLinkFetchResult(
+            status_code=500,
+            final_url="https://short.example/article",
+            redirect_urls=(),
+        ),
+    )
+
+    execute_work_link_check(work_id)
+
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        assert work.link_status == "unknown"
+        assert work.consecutive_failures == 3
+
+
+def test_link_check_records_configuration_error_without_degrading_work(
+    session_factory, project_id, monkeypatch, caplog
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        work.link_status = "normal"
+        work.consecutive_failures = 2
+        db.commit()
+
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: (_ for _ in ()).throw(
+            work_link_checker.WorkLinkConfigurationError("受控代理配置无效")
+        ),
+    )
+
+    with caplog.at_level("ERROR"):
+        execute_work_link_check(work_id)
+
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        assert work.link_status == "normal"
+        assert work.consecutive_failures == 2
+        assert work.check_error_code == "configuration_error"
+    assert "作品链接检查部署配置无效" in caplog.text
+    assert "https://" not in caplog.text
+
+
+def test_link_check_does_not_clear_existing_page_metadata(
+    session_factory, project_id, monkeypatch
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    published_at = datetime(2026, 7, 31, 10, 0, 0)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        work.canonical_url = "https://short.example/canonical"
+        work.source_name = "历史站点名"
+        work.published_at = published_at
+        work.published_at_source = "json_ld"
+        db.commit()
+
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: WorkLinkFetchResult(
+            status_code=200,
+            final_url="https://short.example/article-v2",
+            redirect_urls=("https://short.example/article-v2",),
+        ),
+    )
+
+    execute_work_link_check(work_id)
+
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        assert work.canonical_url == "https://short.example/canonical"
+        assert work.source_name == "历史站点名"
+        assert work.published_at == published_at
+        assert work.published_at_source == "json_ld"
 
 
 def test_link_check_actor_only_claims_the_current_dispatch_token(
@@ -338,7 +775,6 @@ def test_link_check_actor_only_claims_the_current_dispatch_token(
             status_code=200,
             final_url="https://short.example/article",
             redirect_urls=(),
-            metadata=WorkPageMetadata(),
         )
 
     monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
@@ -356,7 +792,7 @@ def test_link_check_actor_only_claims_the_current_dispatch_token(
         assert work.link_check_dispatch_token is None
 
 
-def test_link_check_only_persists_safe_same_site_canonical_and_effective_domain(
+def test_link_check_persists_same_site_redirect_and_effective_domain(
     session_factory, project_id, monkeypatch
 ) -> None:
     from app.geo_monitoring.services import work_link_checker
@@ -375,7 +811,6 @@ def test_link_check_only_persists_safe_same_site_canonical_and_effective_domain(
             status_code=200,
             final_url="https://example.com/article",
             redirect_urls=("https://example.com/article",),
-            metadata=WorkPageMetadata(canonical_url="https://other.example/article"),
         ),
     )
 
@@ -388,10 +823,10 @@ def test_link_check_only_persists_safe_same_site_canonical_and_effective_domain(
         assert work.normalized_domain == "example.com"
 
 
-def test_link_check_deduplicates_identical_canonical_and_redirect_alias(
+def test_link_check_deduplicates_identical_redirect_alias(
     session_factory, project_id, monkeypatch
 ) -> None:
-    """canonical 与 redirect 归一后相同时只保留一个有效别名。"""
+    """同一重定向重复出现时只保留一个有效别名。"""
     from app.geo_monitoring.services import work_link_checker
 
     work_id = _create_tracked_work(
@@ -408,8 +843,7 @@ def test_link_check_deduplicates_identical_canonical_and_redirect_alias(
         lambda _url: WorkLinkFetchResult(
             status_code=200,
             final_url=duplicate_url,
-            redirect_urls=(duplicate_url,),
-            metadata=WorkPageMetadata(canonical_url=duplicate_url),
+            redirect_urls=(duplicate_url, duplicate_url),
         ),
     )
 
@@ -430,7 +864,7 @@ def test_link_check_deduplicates_identical_canonical_and_redirect_alias(
         )
         assert work is not None
         assert work.link_status == "normal"
-        assert work.canonical_url == duplicate_url
+        assert work.canonical_url is None
         assert len(aliases) == 1
 
 
@@ -493,7 +927,6 @@ def test_link_check_domain_classification_does_not_update_another_tenant_work(
             status_code=200,
             final_url="https://shared.example/current",
             redirect_urls=(),
-            metadata=WorkPageMetadata(),
         ),
     )
 
@@ -525,9 +958,6 @@ def test_cross_site_final_redirect_does_not_change_attribution(
             status_code=200,
             final_url="https://unrelated.example/article",
             redirect_urls=("https://unrelated.example/article",),
-            metadata=WorkPageMetadata(
-                canonical_url="https://unrelated.example/canonical"
-            ),
         ),
     )
 
@@ -546,82 +976,6 @@ def test_cross_site_final_redirect_does_not_change_attribution(
         assert work.normalized_domain == "short.example"
         assert work.canonical_url is None
         assert aliases == []
-
-
-def test_published_at_is_not_downgraded_to_lower_priority_source(
-    session_factory, project_id, monkeypatch
-) -> None:
-    from app.geo_monitoring.services import work_link_checker
-
-    work_id = _create_tracked_work(session_factory, project_id)
-    original = datetime.fromisoformat("2026-07-31T10:00:00+08:00")
-    with session_factory() as db:
-        work = db.get(TrackedWork, work_id)
-        assert work is not None
-        work.published_at = original.replace(tzinfo=None)
-        work.published_at_source = "json_ld"
-        db.commit()
-    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
-    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
-    monkeypatch.setattr(
-        work_link_checker,
-        "fetch_work_page",
-        lambda _url: WorkLinkFetchResult(
-            status_code=200,
-            final_url="https://short.example/article",
-            redirect_urls=(),
-            metadata=WorkPageMetadata(
-                published_at=datetime.fromisoformat("2026-08-01T09:30:00+08:00"),
-                published_at_source="open_graph",
-            ),
-        ),
-    )
-
-    execute_work_link_check(work_id)
-
-    with session_factory() as db:
-        work = db.get(TrackedWork, work_id)
-        assert work is not None
-        assert work.published_at == original.replace(tzinfo=None)
-        assert work.published_at_source == "json_ld"
-
-
-@pytest.mark.parametrize(
-    "published_at",
-    [
-        datetime.fromisoformat("1989-12-31T23:59:59+08:00"),
-        datetime.fromisoformat("2100-01-01T00:00:00+08:00"),
-    ],
-)
-def test_implausible_published_at_is_ignored(
-    session_factory, project_id, monkeypatch, published_at
-) -> None:
-    from app.geo_monitoring.services import work_link_checker
-
-    work_id = _create_tracked_work(session_factory, project_id)
-    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
-    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
-    monkeypatch.setattr(
-        work_link_checker,
-        "fetch_work_page",
-        lambda _url: WorkLinkFetchResult(
-            status_code=200,
-            final_url="https://short.example/article",
-            redirect_urls=(),
-            metadata=WorkPageMetadata(
-                published_at=published_at,
-                published_at_source="json_ld",
-            ),
-        ),
-    )
-
-    execute_work_link_check(work_id)
-
-    with session_factory() as db:
-        work = db.get(TrackedWork, work_id)
-        assert work is not None
-        assert work.published_at is None
-        assert work.published_at_source is None
 
 
 def test_first_transient_failure_keeps_checking_and_lease_prevents_duplicate_fetch(

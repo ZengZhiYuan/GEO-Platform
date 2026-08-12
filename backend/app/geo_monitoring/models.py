@@ -340,6 +340,15 @@ class MonitorRun(BaseModel):
             name="ck_geo_monitor_run_report_status",
         ),
         CheckConstraint(
+            "citation_tracking_status IN "
+            "('pending', 'running', 'completed', 'failed', 'skipped')",
+            name="ck_geo_monitor_run_citation_tracking_status",
+        ),
+        CheckConstraint(
+            "workflow_mode IN ('full', 'collection_only')",
+            name="ck_geo_monitor_run_workflow_mode",
+        ),
+        CheckConstraint(
             "collection_source IN ('official', 'aidso', 'molizhishu')",
             name="ck_geo_monitor_run_collection_source",
         ),
@@ -392,6 +401,21 @@ class MonitorRun(BaseModel):
     )
     report_status: Mapped[str] = mapped_column(
         String(30), default="skipped", server_default="skipped", nullable=False
+    )
+    workflow_mode: Mapped[str] = mapped_column(
+        String(30), default="full", server_default="full", nullable=False
+    )
+    workflow_finalized_at: Mapped[datetime | None] = mapped_column(
+        DateTime(), nullable=True
+    )
+    citation_tracking_status: Mapped[str] = mapped_column(
+        String(30), default="pending", server_default="pending", nullable=False
+    )
+    citation_tracking_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(), nullable=True
+    )
+    citation_tracking_finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(), nullable=True
     )
     collection_source: Mapped[str] = mapped_column(
         String(20),
@@ -767,7 +791,7 @@ class TrackedWork(BaseModel):
     published_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
     published_at_source: Mapped[str | None] = mapped_column(String(20), nullable=True)
     link_status: Mapped[str] = mapped_column(
-        String(20), default="checking", server_default="checking", nullable=False
+        String(20), default="normal", server_default="normal", nullable=False
     )
     last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)

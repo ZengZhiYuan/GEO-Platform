@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.exceptions import BusinessException
 from app.core.config import get_settings
@@ -54,6 +55,26 @@ _LINK_STATUS_LABELS = {
     "invalid": "失效",
 }
 logger = logging.getLogger(__name__)
+_DEFAULT_QUERY_PERIOD_DAYS = 7
+_CREATE_RESPONSE_PERIOD_DAYS = 90
+
+
+def _effective_link_status(work: TrackedWork) -> str:
+    if work.link_status == "checking" and work.last_checked_at is None:
+        return "normal"
+    return work.link_status
+
+
+def _link_status_condition(link_status: str) -> ColumnElement[bool]:
+    if link_status == "normal":
+        return or_(
+            TrackedWork.link_status == "normal",
+            and_(
+                TrackedWork.link_status == "checking",
+                TrackedWork.last_checked_at.is_(None),
+            ),
+        )
+    return TrackedWork.link_status == link_status
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +103,27 @@ def ensure_project_access(db: Session, project_id: int) -> None:
     _get_project(db, project_id)
 
 
+def _project_timezone(project: MonitorProject) -> ZoneInfo:
+    try:
+        return ZoneInfo(project.timezone)
+    except Exception as exc:  # pragma: no cover - 项目时区由项目配置入口保证
+        raise BusinessException("项目时区配置无效", code=50044) from exc
+
+
+def _resolve_default_period(
+    project: MonitorProject,
+    *,
+    days: int,
+) -> tuple[datetime, datetime]:
+    project_tz = _project_timezone(project)
+    today = datetime.now(project_tz).date()
+    start_at = datetime.combine(
+        today - timedelta(days=days - 1), time.min, project_tz
+    )
+    end_at = datetime.combine(today + timedelta(days=1), time.min, project_tz)
+    return to_store(start_at), to_store(end_at)
+
+
 def _resolve_period(
     project: MonitorProject,
     *,
@@ -90,14 +132,9 @@ def _resolve_period(
 ) -> tuple[datetime, datetime]:
     if (start_at is None) != (end_at is None):
         raise BusinessException("start_at 与 end_at 必须同时提供", code=422)
-    try:
-        project_tz = ZoneInfo(project.timezone)
-    except Exception as exc:  # pragma: no cover - 项目时区由项目配置入口保证
-        raise BusinessException("项目时区配置无效", code=50044) from exc
     if start_at is None or end_at is None:
-        today = datetime.now(project_tz).date()
-        start_at = datetime.combine(today - timedelta(days=6), time.min, project_tz)
-        end_at = datetime.combine(today + timedelta(days=1), time.min, project_tz)
+        return _resolve_default_period(project, days=_DEFAULT_QUERY_PERIOD_DAYS)
+    _project_timezone(project)
     if start_at.tzinfo is None or end_at.tzinfo is None:
         raise BusinessException("时间范围必须包含时区", code=422)
     if start_at >= end_at:
@@ -166,6 +203,49 @@ def _citation_alias_match_condition(
     )
 
 
+def _eligible_observation_fact_conditions(
+    project_id: int,
+    *,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    run_id: int | None = None,
+    require_citation: bool = True,
+) -> list:
+    """Build the shared deterministic fact gate for read and Run aggregates."""
+    conditions = [
+        Observation.project_id == project_id,
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+        MonitorRun.project_id == project_id,
+        MonitorRun.is_deleted.is_(False),
+        MonitorRun.status != "cancelled",
+        MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
+        MonitorRun.collection_status.in_(
+            ("completed", "partial_success", "failed", "cancelled")
+        ),
+    ]
+    if require_citation:
+        conditions.append(ObservationCitation.is_citation.is_(True))
+    if run_id is not None:
+        conditions.extend(
+            [
+                Observation.run_id == run_id,
+                MonitorRun.id == run_id,
+            ]
+        )
+        return conditions
+    if start_at is None or end_at is None:  # pragma: no cover - internal contract
+        raise ValueError("date-range eligibility requires both boundaries")
+    conditions.extend(
+        [
+            Observation.collected_at.is_not(None),
+            Observation.collected_at >= start_at,
+            Observation.collected_at < end_at,
+        ]
+    )
+    return conditions
+
+
 def _get_work(db: Session, project_id: int, work_id: int) -> TrackedWork:
     work = db.execute(
         select(TrackedWork).where(
@@ -193,7 +273,7 @@ def create_works(
     items: list[TrackedWorkCreateInput],
 ) -> dict:
     """原子批量新增作品；任意一行非法或重复则整批不写入。"""
-    _get_project(db, project_id)
+    project = _get_project(db, project_id)
     prepared: list[tuple[str, str, object, str]] = []
     seen: set[tuple[int, str, str]] = set()
 
@@ -290,6 +370,7 @@ def create_works(
         )
 
     created: list[TrackedWork] = []
+    created_items: list[dict] = []
     discovered_at = now_store()
     try:
         for title, url, key, domain in prepared:
@@ -303,7 +384,7 @@ def create_works(
                 normalized_domain=domain,
                 source_name=domain,
                 source_type="other",
-                link_status="checking",
+                link_status="normal",
             )
             stamp_tenant_fields(work)
             db.add(work)
@@ -321,6 +402,28 @@ def create_works(
             stamp_tenant_fields(alias)
             db.add(alias)
             created.append(work)
+        db.flush()
+        period_start, period_end = _resolve_default_period(
+            project,
+            days=_CREATE_RESPONSE_PERIOD_DAYS,
+        )
+        summaries = _load_work_analytics(
+            db,
+            created,
+            project_id=project_id,
+            start_at=period_start,
+            end_at=period_end,
+            platform_codes=None,
+        )
+        created_items = [
+            {
+                **_serialize_work_base(work),
+                "row_no": row_no,
+                "work_id": work.id,
+                "citation_summary": summaries[work.id],
+            }
+            for row_no, work in enumerate(created, start=1)
+        ]
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -332,6 +435,9 @@ def create_works(
             code=40944,
             status_code=409,
         ) from exc
+    except Exception:
+        db.rollback()
+        raise
 
     link_check_queued = False
     runtime_settings = get_settings()
@@ -350,14 +456,7 @@ def create_works(
             logger.exception("failed to enqueue tracked work link checks")
     return {
         "created_count": len(created),
-        "items": [
-            {
-                **_serialize_work_base(item),
-                "row_no": index,
-                "work_id": item.id,
-            }
-            for index, item in enumerate(created, start=1)
-        ],
+        "items": created_items,
         "link_check_queued": link_check_queued,
     }
 
@@ -375,17 +474,11 @@ def _eligible_event_select(
         TrackedWork.project_id == project_id,
         TrackedWork.is_deleted.is_(False),
         TrackedWork.tenant_id.is_not_distinct_from(TrackedWorkUrlAlias.tenant_id),
-        Observation.project_id == project_id,
-        Observation.status == "success",
-        Observation.is_valid.is_(True),
-        Observation.collected_at.is_not(None),
-        Observation.collected_at >= start_at,
-        Observation.collected_at < end_at,
-        ObservationCitation.is_citation.is_(True),
-        MonitorRun.is_deleted.is_(False),
-        MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
-        MonitorRun.analysis_status.in_(("completed", "partial_success")),
-        MonitorRun.fact_integrity_status == "passed",
+        *_eligible_observation_fact_conditions(
+            project_id,
+            start_at=start_at,
+            end_at=end_at,
+        ),
     ]
     tenant_id = list_tenant_filter()
     if tenant_id is not None:
@@ -419,6 +512,101 @@ def _eligible_event_select(
         .where(*conditions)
         .distinct()
     )
+
+
+def compute_run_citation_snapshot(
+    db: Session,
+    *,
+    project_id: int,
+    run_id: int,
+    tenant_id: int | None,
+    inventory_evaluated_at: datetime,
+) -> dict[str, int]:
+    """Aggregate one Run against the work inventory visible at claim time.
+
+    The inventory total and all matched-event counts are scalar aggregates in
+    one SQL statement, so a single database visibility point supplies the
+    entire published snapshot.
+    """
+    work_conditions = [
+        TrackedWork.project_id == project_id,
+        TrackedWork.tenant_id.is_not_distinct_from(tenant_id),
+        TrackedWork.created_at <= inventory_evaluated_at,
+        or_(
+            TrackedWork.is_deleted.is_(False),
+            TrackedWork.deleted_at > inventory_evaluated_at,
+        ),
+    ]
+    alias_conditions = [
+        TrackedWorkUrlAlias.project_id == project_id,
+        TrackedWorkUrlAlias.tenant_id.is_not_distinct_from(tenant_id),
+        TrackedWorkUrlAlias.discovered_at <= inventory_evaluated_at,
+        or_(
+            TrackedWorkUrlAlias.is_deleted.is_(False),
+            TrackedWorkUrlAlias.deleted_at > inventory_evaluated_at,
+        ),
+    ]
+    inventory = (
+        select(
+            TrackedWork.id.label("work_id"),
+            TrackedWork.tenant_id.label("tenant_id"),
+        )
+        .where(*work_conditions)
+        .cte("run_tracking_inventory")
+    )
+    events = (
+        select(
+            inventory.c.work_id,
+            Observation.id.label("observation_id"),
+            Observation.prompt_id.label("prompt_id"),
+        )
+        .select_from(inventory)
+        .join(
+            TrackedWorkUrlAlias,
+            and_(
+                TrackedWorkUrlAlias.work_id == inventory.c.work_id,
+                TrackedWorkUrlAlias.tenant_id.is_not_distinct_from(
+                    inventory.c.tenant_id
+                ),
+            ),
+        )
+        .join(
+            ObservationCitation,
+            _citation_alias_match_condition(
+                TrackedWorkUrlAlias.url_match_version,
+                TrackedWorkUrlAlias.url_match_hash,
+                TrackedWorkUrlAlias.normalized_url,
+            ),
+        )
+        .join(Observation, Observation.id == ObservationCitation.observation_id)
+        .join(MonitorRun, MonitorRun.id == Observation.run_id)
+        .where(
+            *alias_conditions,
+            *_eligible_observation_fact_conditions(
+                project_id,
+                run_id=run_id,
+            ),
+            MonitorRun.tenant_id.is_not_distinct_from(tenant_id),
+        )
+        .distinct()
+        .cte("run_tracking_events")
+    )
+    tracked_work_count, citation_count, cited_work_count, citing_prompt_count = (
+        db.execute(
+            select(
+                select(func.count()).select_from(inventory).scalar_subquery(),
+                func.count(events.c.observation_id),
+                func.count(func.distinct(events.c.work_id)),
+                func.count(func.distinct(events.c.prompt_id)),
+            ).select_from(events)
+        ).one()
+    )
+    return {
+        "tracked_work_count": int(tracked_work_count or 0),
+        "cited_work_count": int(cited_work_count or 0),
+        "citation_count": int(citation_count or 0),
+        "citing_prompt_count": int(citing_prompt_count or 0),
+    }
 
 
 def _eligible_events(
@@ -507,6 +695,7 @@ def _iso(value: datetime | None) -> str | None:
 
 def _serialize_work_base(work: TrackedWork) -> dict:
     source_type, source_type_label = resolve_display_source_type(work.source_type)
+    link_status = _effective_link_status(work)
     source = {
         "domain": work.normalized_domain,
         "name": work.source_name or work.normalized_domain,
@@ -525,10 +714,8 @@ def _serialize_work_base(work: TrackedWork) -> dict:
         "source": source,
         "published_at": _iso(work.published_at),
         "published_at_source": work.published_at_source,
-        "link_status": work.link_status,
-        "link_status_label": _LINK_STATUS_LABELS.get(
-            work.link_status, work.link_status
-        ),
+        "link_status": link_status,
+        "link_status_label": _LINK_STATUS_LABELS.get(link_status, link_status),
         "last_http_status": work.last_http_status,
         "last_checked_at": _iso(work.last_checked_at),
         "created_at": _iso(work.created_at),
@@ -547,6 +734,7 @@ def _load_work_analytics(
     work_ids = [work.id for work in works]
     summaries = {
         work_id: {
+            "is_cited": False,
             "citation_count": 0,
             "citing_prompt_count": 0,
             "first_cited_at": None,
@@ -585,6 +773,7 @@ def _load_work_analytics(
         work_id = int(row.work_id)
         summaries[work_id].update(
             {
+                "is_cited": int(row.citation_count) > 0,
                 "citation_count": int(row.citation_count),
                 "citing_prompt_count": int(row.citing_prompt_count),
                 "first_cited_at": _iso(row.first_cited_at),
@@ -785,18 +974,12 @@ def get_summary(
         item["source_domain"] = item["normalized_domain"]
         item["source_type_name"] = item["source_type_label"]
 
-    scope_conditions = [
-        Observation.project_id == project_id,
-        Observation.status == "success",
-        Observation.is_valid.is_(True),
-        Observation.collected_at.is_not(None),
-        Observation.collected_at >= period_start,
-        Observation.collected_at < period_end,
-        MonitorRun.is_deleted.is_(False),
-        MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
-        MonitorRun.analysis_status.in_(("completed", "partial_success")),
-        MonitorRun.fact_integrity_status == "passed",
-    ]
+    scope_conditions = _eligible_observation_fact_conditions(
+        project_id,
+        start_at=period_start,
+        end_at=period_end,
+        require_citation=False,
+    )
     if platform_codes:
         scope_conditions.append(Observation.platform_code.in_(platform_codes))
     eligible_observation_count, eligible_run_count, latest_collected = db.execute(
@@ -873,7 +1056,7 @@ def list_works(
             )
         )
     if link_status:
-        conditions.append(TrackedWork.link_status == link_status)
+        conditions.append(_link_status_condition(link_status))
     total = int(
         db.scalar(select(func.count()).select_from(TrackedWork).where(*conditions)) or 0
     )

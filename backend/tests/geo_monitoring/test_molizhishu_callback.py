@@ -629,6 +629,68 @@ def test_late_callback_recovers_poll_limit_failed_observation(
     assert analysis_calls == []
 
 
+def test_callback_ignores_finalized_run(session_factory, tmp_path):
+    """Break caught: callback recovery changes frozen facts after finalize."""
+    from sqlalchemy import func, select
+
+    from app.core.timezone import now_store
+    from app.geo_monitoring.models import MonitorRun
+    from app.geo_monitoring.observation_models import (
+        CollectionAttempt,
+        Observation,
+        ObservationCitation,
+    )
+
+    _configure_callback_runtime(session_factory, tmp_path)
+    with session_factory() as db:
+        seeded = _seed_poll_limit_failed_observation(db)
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.workflow_finalized_at = now_store()
+        attempt = db.execute(
+            select(CollectionAttempt).where(
+                CollectionAttempt.observation_id == seeded["observation_id"]
+            )
+        ).scalar_one()
+        attempt_before = (
+            attempt.provider_status,
+            attempt.error_code,
+            attempt.error_message,
+            attempt.provider_result_json,
+        )
+        db.commit()
+
+    payload = _completed_callback_payload(
+        task_id=seeded["provider_task_id"],
+        subtask_id=seeded["provider_subtask_id"],
+    )
+    with session_factory() as db:
+        result = collection_service.handle_molizhishu_callback(db, payload)
+
+    assert result.outcome == "ignored"
+    assert result.message == "run workflow finalized"
+    with session_factory() as db:
+        observation = db.get(Observation, seeded["observation_id"])
+        attempt = db.execute(
+            select(CollectionAttempt).where(
+                CollectionAttempt.observation_id == seeded["observation_id"]
+            )
+        ).scalar_one()
+        citation_count = db.scalar(
+            select(func.count())
+            .select_from(ObservationCitation)
+            .where(ObservationCitation.observation_id == observation.id)
+        )
+        assert observation.status == "failed"
+        assert observation.raw_text is None
+        assert (
+            attempt.provider_status,
+            attempt.error_code,
+            attempt.error_message,
+            attempt.provider_result_json,
+        ) == attempt_before
+        assert citation_count == 0
+
+
 def test_late_callback_recovery_is_idempotent(session_factory, tmp_path, monkeypatch):
     _configure_callback_runtime(session_factory, tmp_path)
     _patch_analysis_enqueue(monkeypatch)

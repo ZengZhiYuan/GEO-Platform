@@ -14,9 +14,12 @@ import dramatiq
 from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store, to_store
-from app.geo_monitoring.models import MonitorRun
+from app.geo_monitoring.adapters.errors import sanitize_message
+from app.geo_monitoring.models import MonitorProject, MonitorRun
 from app.geo_monitoring.observation_models import CollectionAttempt, Observation
 from app.geo_monitoring.services.analysis import (
+    FINALIZE_DISPATCH_FAILURE_KEY,
+    FINALIZE_DISPATCH_TOKEN_KEY,
     begin_run_analysis,
     record_run_analysis_error,
     resolve_agent_llm_client,
@@ -52,11 +55,29 @@ def _open_session() -> Session:
     return SessionLocal()
 
 
-# 采集全部结束后幂等地将运行分析任务入队。
+def _is_finalize_dispatch_recovery(run: MonitorRun) -> bool:
+    runtime = dict((run.result_json or {}).get("analysis_runtime") or {})
+    return (
+        not run.is_deleted
+        and run.status != "cancelled"
+        and run.workflow_finalized_at is not None
+        and run.analysis_status == "skipped"
+        and bool(runtime.get("analysis_dispatch_error"))
+        and FINALIZE_DISPATCH_TOKEN_KEY not in runtime
+        and FINALIZE_DISPATCH_FAILURE_KEY not in runtime
+    )
+
+
+# 项目流程收尾后幂等地将运行分析任务入队。
 def maybe_enqueue_run_analysis(
-    run_id: int, *, db: Session | None = None, force: bool = False
+    run_id: int,
+    *,
+    db: Session | None = None,
+    force: bool = False,
+    dispatch: Callable[[int], object] | None = None,
+    finalize_dispatch_token: str | None = None,
 ) -> bool:
-    """采集进入终态后自动入队一次分析（幂等；stale 可自动重试）。
+    """项目流程收尾且采集终态后入队一次分析（幂等；stale 可自动重试）。
 
     - 终态且仍有 running/submitted CollectionAttempt：不入队（采集未真正结束）。
     - 终态且有效答案为 0：直接标记 analysis_status=skipped，不入队。
@@ -66,8 +87,9 @@ def maybe_enqueue_run_analysis(
     - analysis_status=running 且未 stale：不重复入队（force 亦不覆盖——正在运行的
       分析已基于最新数据，二次入队只会产生重复消息，消费时可能整轮重跑并重复
       消耗 LLM）。
-    - analysis_status=pending/failed/completed/partial_success：默认不重复入队；
-      force=True（如晚到结果回填后重算、或手工强制重跑）时重新入队。
+    - analysis_status=pending：已完成认领，force=True 也不重复入队。
+    - analysis_status=failed/completed/partial_success：默认不重复入队；force=True
+      （如晚到结果回填后重算、或手工强制重跑）时重新入队。
     """
     from app.core.config import get_settings
 
@@ -75,15 +97,61 @@ def maybe_enqueue_run_analysis(
     if owns_session:
         db = _open_session()
     try:
-        run = db.execute(
+        visible_run = db.execute(
             select(MonitorRun).where(
                 MonitorRun.id == run_id,
                 MonitorRun.is_deleted.is_(False),
             )
         ).scalar_one_or_none()
-        if run is None or run.status not in RUN_TERMINAL_STATUSES:
+        if visible_run is None:
             return False
 
+        if force:
+            project = db.execute(
+                select(MonitorProject)
+                .where(
+                    MonitorProject.id == visible_run.project_id,
+                    MonitorProject.is_deleted.is_(False),
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+            if project is None:
+                return False
+        run = db.execute(
+            select(MonitorRun)
+            .where(
+                MonitorRun.id == run_id,
+                MonitorRun.is_deleted.is_(False),
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if (
+            run is None
+            or run.status == "cancelled"
+            or run.workflow_mode != "full"
+            or run.status not in RUN_TERMINAL_STATUSES
+            or run.collection_status not in RUN_TERMINAL_STATUSES
+            or run.workflow_finalized_at is None
+        ):
+            return False
+
+        finalize_dispatch_recovery = force and _is_finalize_dispatch_recovery(run)
+        if force:
+            from app.geo_monitoring.services.runs import find_blocking_project_run
+
+            blocking = find_blocking_project_run(
+                db,
+                run.project_id,
+                exclude_run_id=run.id,
+            )
+            if blocking is not None:
+                raise BusinessException(
+                    message="同一项目存在未结束的运行",
+                    code=40910,
+                    status_code=409,
+                )
         # 仍有已开始未结束的采集尝试时不触发分析（pending 视为未开始，不阻塞）
         in_progress = (
             db.scalar(
@@ -107,7 +175,7 @@ def maybe_enqueue_run_analysis(
                 result_json = dict(run.result_json or {})
                 result_json["skip_reason"] = "no_valid_answers"
                 run.result_json = result_json
-                db.commit()
+            db.commit()
             return False
 
         settings = get_settings()
@@ -123,7 +191,9 @@ def maybe_enqueue_run_analysis(
                         "analysis timed out (stale running), "
                         "max auto retries exceeded",
                         status="failed",
+                        commit=False,
                     )
+                    db.commit()
                     return False
                 _bump_auto_retry(run)
             else:
@@ -134,15 +204,92 @@ def maybe_enqueue_run_analysis(
                 return False
         elif analysis_status == "skipped":
             pass  # 首次入队
+        elif analysis_status == "pending":
+            return False  # 已被 finalize/手工触发认领，不重复投递
         else:
-            # pending（已排队）/ failed / completed / partial_success：默认不重复入队
+            # failed / completed / partial_success：仅显式 force 才重跑
             if not force:
                 return False
 
+        if force:
+            previous_analysis_status = run.analysis_status
+            result_json = dict(run.result_json or {})
+            recovered_dispatch_error = None
+            if finalize_dispatch_recovery:
+                runtime = dict(result_json.get("analysis_runtime") or {})
+                recovered_dispatch_error = runtime.pop(
+                    "analysis_dispatch_error", None
+                )
+                runtime.pop(FINALIZE_DISPATCH_TOKEN_KEY, None)
+                runtime.pop(FINALIZE_DISPATCH_FAILURE_KEY, None)
+                result_json["analysis_runtime"] = runtime
+            history = [
+                dict(item)
+                for item in (result_json.get("analysis_reactivation_history") or [])
+                if isinstance(item, dict)
+            ]
+            history_entry = {
+                "reactivated_at": now_store().isoformat(),
+                "previous_analysis_status": previous_analysis_status,
+            }
+            if finalize_dispatch_recovery:
+                history_entry.update(
+                    {
+                        "reactivation_reason": "workflow_finalize_dispatch_failure",
+                        "recovered_dispatch_error": recovered_dispatch_error,
+                    }
+                )
+            history.append(history_entry)
+            result_json["analysis_reactivation_history"] = history
+            run.result_json = result_json
+
         run.analysis_status = "pending"
+        if finalize_dispatch_token is not None:
+            result_json = dict(run.result_json or {})
+            runtime = dict(result_json.get("analysis_runtime") or {})
+            runtime[FINALIZE_DISPATCH_TOKEN_KEY] = finalize_dispatch_token
+            result_json["analysis_runtime"] = runtime
+            run.result_json = result_json
         db.commit()
 
-        analyze_run.send(run_id)
+        try:
+            (dispatch or analyze_run.send)(run_id)
+        except Exception as exc:
+            db.rollback()
+            failed_run = db.execute(
+                select(MonitorRun)
+                .where(
+                    MonitorRun.id == run_id,
+                    MonitorRun.is_deleted.is_(False),
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+            if failed_run is not None and failed_run.analysis_status == "pending":
+                if finalize_dispatch_token is not None:
+                    result_json = dict(failed_run.result_json or {})
+                    runtime = dict(result_json.get("analysis_runtime") or {})
+                    if (
+                        runtime.get(FINALIZE_DISPATCH_TOKEN_KEY)
+                        == finalize_dispatch_token
+                    ):
+                        runtime[FINALIZE_DISPATCH_FAILURE_KEY] = {
+                            "token": finalize_dispatch_token,
+                            "message": sanitize_message(str(exc))[:500],
+                        }
+                        result_json["analysis_runtime"] = runtime
+                        failed_run.result_json = result_json
+                        failed_run.analysis_status = "failed"
+                        db.commit()
+                else:
+                    record_run_analysis_error(
+                        db,
+                        failed_run,
+                        f"analysis dispatch failed: {exc}",
+                        commit=False,
+                    )
+                    db.commit()
+            raise
         return True
     finally:
         if owns_session:
@@ -170,7 +317,7 @@ def _analysis_auto_retries(run: MonitorRun) -> int:
 
 def _is_analysis_stale(run: MonitorRun, stale_seconds: int) -> bool:
     # 注意：stale 判断仅在 maybe_enqueue_run_analysis 被调用时执行，触发方为
-    # Observation 终态事件、手工重跑或调度分支的周期扫描。
+    # finalize、手工重跑或调度分支的周期扫描。
     # 采集已全部终态且无后续事件时不会自动触发，需调度分支（feat/geo-scheduler-runflow）
     # 周期扫描 analysis_status=running 的终态 run 作为最终兜底。
     started = _analysis_started_at(run)
@@ -189,16 +336,57 @@ def _bump_auto_retry(run: MonitorRun) -> None:
     run.result_json = result_json
 
 
-def _mark_fact_integrity_failed_after_publish_error(db: Session, run_id: int) -> None:
+def _locked_analysis_followup_run(
+    db: Session,
+    run_id: int,
+    *,
+    expected_analysis_status: str,
+    expected_fact_integrity_status: str | None = None,
+) -> MonitorRun | None:
+    """Lock and revalidate a Run before a post-analysis terminal write.
+
+    Project deletion owns Project -> Run locks.  This follow-up owns only the
+    Run lock and never reaches back to Project, so deletion either wins first
+    (and this returns ``None``) or waits and applies the final cancel audit.
+    """
+    db.rollback()
+    run = db.execute(
+        select(MonitorRun)
+        .where(
+            MonitorRun.id == run_id,
+            MonitorRun.is_deleted.is_(False),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if (
+        run is None
+        or run.status == "cancelled"
+        or run.workflow_finalized_at is None
+        or run.analysis_status != expected_analysis_status
+        or (
+            expected_fact_integrity_status is not None
+            and run.fact_integrity_status != expected_fact_integrity_status
+        )
+    ):
+        db.rollback()
+        return None
+    return run
+
+
+def _mark_fact_integrity_failed_after_publish_error(
+    db: Session,
+    run_id: int,
+    *,
+    expected_analysis_status: str,
+) -> None:
     """publish 失败时只标 integrity failed，不改写采集/分析阶段状态。"""
     try:
-        db.rollback()
-        run = db.execute(
-            select(MonitorRun).where(
-                MonitorRun.id == run_id,
-                MonitorRun.is_deleted.is_(False),
-            )
-        ).scalar_one_or_none()
+        run = _locked_analysis_followup_run(
+            db,
+            run_id,
+            expected_analysis_status=expected_analysis_status,
+        )
         if run is None:
             return
         run.fact_integrity_status = "failed"
@@ -220,24 +408,12 @@ def analyze_run(run_id: int) -> None:
     analysis_status = ""
     is_fact_schema_run = False
     try:
-        run = db.execute(
-            select(MonitorRun).where(
-                MonitorRun.id == run_id,
-                MonitorRun.is_deleted.is_(False),
-            )
-        ).scalar_one_or_none()
-        if run is None:
+        claimed_run = begin_run_analysis(db, run_id)
+        if claimed_run is None:
+            logger.info("analysis message ignored by claim gate run_id=%s", run_id)
             return
 
-        is_fact_schema_run = run.fact_schema_version is not None
-
-        try:
-            begin_run_analysis(db, run_id)
-        except BusinessException as exc:
-            if exc.code == 40911:
-                logger.info("analysis already running run_id=%s", run_id)
-                return
-            raise
+        is_fact_schema_run = claimed_run.fact_schema_version is not None
 
         llm_client = resolve_agent_llm_client()
         result = run_analysis(db, run_id, llm_client=llm_client)
@@ -250,9 +426,26 @@ def analyze_run(run_id: int) -> None:
         )
     except Exception as exc:
         db.rollback()
-        run = db.get(MonitorRun, run_id)
-        if run is not None:
-            record_run_analysis_error(db, run, str(exc), status="failed")
+        run = db.execute(
+            select(MonitorRun)
+            .where(
+                MonitorRun.id == run_id,
+                MonitorRun.is_deleted.is_(False),
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if run is not None and run.analysis_status == "running":
+            record_run_analysis_error(
+                db,
+                run,
+                str(exc),
+                status="failed",
+                commit=False,
+            )
+            db.commit()
+        else:
+            db.rollback()
         logger.exception("analysis failed run_id=%s", run_id)
         raise
     else:
@@ -269,6 +462,10 @@ def analyze_run(run_id: int) -> None:
                     run_id,
                     exc_info=True,
                 )
-                _mark_fact_integrity_failed_after_publish_error(db, run_id)
+                _mark_fact_integrity_failed_after_publish_error(
+                    db,
+                    run_id,
+                    expected_analysis_status=analysis_status,
+                )
     finally:
         db.close()
