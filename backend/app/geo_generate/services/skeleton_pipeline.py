@@ -171,6 +171,8 @@ def create_skeleton_run(
         "agent_max_steps": _settings_int(
             cfg, "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS", 100
         ),
+        # 每个 combo 最多入选并尝试抓取的 URL 数（快照冻结，combo Worker 只读）
+        "select_k": _settings_int(cfg, "GEO_GENERATE_SKELETON_SELECT_K", 30),
         "fetch_timeout_seconds": _settings_int(
             cfg, "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS", 20
         ),
