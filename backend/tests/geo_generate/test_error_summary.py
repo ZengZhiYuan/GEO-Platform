@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from app.geo_generate.services.error_summary import (
+from app.geo_generate.core.schemas import project_error_summary_message
+from app.geo_generate.core.error_summary import (
     ERROR_SUMMARY_DETAIL_MAX,
     ERROR_SUMMARY_MESSAGE_MAX,
     ERROR_SUMMARY_STAGES,
     build_error_summary,
     legacy_text_to_error_summary,
-    project_error_summary_message,
 )
 
 # 与 backend/tests/test_logging.py 一致的可识别密钥样例
@@ -152,7 +152,7 @@ def test_error_summary_api_field_projects_message_never_object():
     """API 护栏：响应字段经 ErrorSummaryApi 投影为 str|None，永不落原始 JSON。"""
     from pydantic import BaseModel
 
-    from app.geo_generate.schemas.common import ErrorSummaryApi
+    from app.geo_generate.core.schemas import ErrorSummaryApi
 
     class _Probe(BaseModel):
         error_summary: ErrorSummaryApi

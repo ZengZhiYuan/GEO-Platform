@@ -1,4 +1,4 @@
-from app.geo_generate.article_types import (
+from app.geo_generate.skeleton.article_types import (
     SKELETON_ARTICLE_TYPE_CODES,
     SKELETON_ARTICLE_TYPES,
     get_skeleton_article_type,

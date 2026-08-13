@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from app.geo_generate.models import KbImage, KbImageGroup
-from app.geo_generate.repositories import images as image_repo
-from app.geo_generate.services import articles as article_service
+from app.geo_generate.assets.models import KbImage, KbImageGroup
+from app.geo_generate.assets import repo_images as image_repo
+from app.geo_generate.articles import service as article_service
 from app.geo_monitoring.models import Brand
 
 

@@ -6,7 +6,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from app.core.id_generator_runtime import next_segment_id
-from app.geo_generate.services.optimization_analysis import (
+from app.geo_generate.optimization.service import (
     evaluate_project_platforms,
     mention_rate_severity,
     select_analysis_scope,

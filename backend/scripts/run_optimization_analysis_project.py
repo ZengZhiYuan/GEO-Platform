@@ -27,17 +27,17 @@ from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
-from app.geo_generate.repositories import optimization_analyses as analysis_repo
-from app.geo_generate.services.optimization_analysis import (
+from app.geo_generate.optimization import repo_analyses as analysis_repo
+from app.geo_generate.optimization.service import (
     evaluate_project_platforms,
     run_analysis_pipeline,
     select_analysis_scope,
 )
-from app.geo_generate.services.optimization_reason import (
+from app.geo_generate.optimization.reason import (
     OptimizationReasonGenerator,
     build_default_optimization_reason_generator,
 )
-from app.geo_generate.services.scope import require_target_brand
+from app.geo_generate.core.scope import require_target_brand
 from app.geo_monitoring.models import MonitorProject
 
 

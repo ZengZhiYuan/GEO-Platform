@@ -8,8 +8,8 @@ import pytest
 from sqlalchemy import func, select
 
 from app.core.exceptions import BusinessException
-from app.geo_generate.models import KbImage
-from app.geo_generate.services.oss_confirmation import (
+from app.geo_generate.assets.models import KbImage
+from app.geo_generate.core.oss_confirmation import (
     commit_after_oss_confirm,
     commit_after_oss_delete,
     confirm_oss_entities,

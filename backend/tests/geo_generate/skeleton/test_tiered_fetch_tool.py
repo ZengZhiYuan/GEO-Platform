@@ -7,9 +7,9 @@ from collections.abc import Callable
 
 import httpx
 
-from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
-from app.geo_generate.agents.fetch_tool import TieredUrlFetcher
-from app.geo_generate.agents.playwright_runtime import PlaywrightFetchError, RenderedPage
+from app.geo_generate.skeleton.agents.fetch_security import UrlSecurityPolicy
+from app.geo_generate.skeleton.agents.fetch_tool import TieredUrlFetcher
+from app.geo_generate.skeleton.agents.playwright_runtime import PlaywrightFetchError, RenderedPage
 
 
 class ScriptedExtractor:
@@ -32,12 +32,14 @@ class FakePlaywrightRuntime:
     ) -> None:
         self.calls = 0
         self.page_content_called = False
+        self.last_security_policy = None
         self._html = rendered_html
         self._error = error
         self._title = title
 
-    async def render_html(self, url: str) -> RenderedPage:
+    async def render_html(self, url: str, *, security_policy: UrlSecurityPolicy) -> RenderedPage:
         self.calls += 1
+        self.last_security_policy = security_policy
         if self._error is not None:
             raise PlaywrightFetchError(self._error)
         self.page_content_called = True
@@ -115,11 +117,11 @@ def test_empty_primary_extraction_uses_rendered_html_then_trafilatura() -> None:
     async def _run() -> None:
         extractor = ScriptedExtractor([None, "渲染后正文"])
         runtime = FakePlaywrightRuntime(rendered_html="<article>渲染后正文</article>")
-        result = await make_fetcher(extractor=extractor, playwright=runtime).fetch_once(
-            "https://example.com/a"
-        )
+        fetcher = make_fetcher(extractor=extractor, playwright=runtime)
+        result = await fetcher.fetch_once("https://example.com/a")
         assert runtime.page_content_called is True
         assert result.ok is True and result.method == "playwright"
+        assert runtime.last_security_policy is fetcher._security
 
     asyncio.run(_run())
 

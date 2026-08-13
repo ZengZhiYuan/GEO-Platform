@@ -21,7 +21,7 @@ def fake_oss(client):
     """
     from unittest.mock import Mock
 
-    from app.geo_generate.api.deps import get_oss_confirmer, get_oss_deleter
+    from app.geo_generate.core.deps import get_oss_confirmer, get_oss_deleter
     from app.main import app
 
     oss = Mock()
@@ -38,9 +38,9 @@ def fake_llm(client):
     """注入 Fake GenerateLlm 懒工厂；默认返回含全部模板标题的整份 md。"""
     from unittest.mock import Mock
 
-    from app.geo_generate.api.deps import get_generate_llm_factory
-    from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
-    from app.geo_generate.services.knowledge_md import render_knowledge_markdown
+    from app.geo_generate.core.deps import get_generate_llm_factory
+    from app.geo_generate.knowledge.template import KNOWLEDGE_TEMPLATE
+    from app.geo_generate.knowledge.markdown import render_knowledge_markdown
     from app.main import app
 
     content_by_key = {
@@ -60,8 +60,8 @@ def fake_llm(client):
 @pytest.fixture
 def fake_kb(client):
     """注入 FakeKnowledgeBaseClient；记录 ingest/delete，不连真实 KB。"""
-    from app.geo_generate.api.deps import get_knowledge_base_client
-    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+    from app.geo_generate.core.deps import get_knowledge_base_client
+    from app.geo_generate.core.kb_client import FakeKnowledgeBaseClient
     from app.main import app
 
     kb = FakeKnowledgeBaseClient()
@@ -82,7 +82,7 @@ def failing_oss(client):
     """delete 失败的 OSS，注入依赖供删除失败用例。"""
     from unittest.mock import Mock
 
-    from app.geo_generate.api.deps import get_oss_confirmer, get_oss_deleter
+    from app.geo_generate.core.deps import get_oss_confirmer, get_oss_deleter
     from app.main import app
 
     oss = Mock()
@@ -117,8 +117,8 @@ def auth_enabled_client(session_factory, monkeypatch):
         finally:
             session.close()
 
-    from app.geo_generate.api.deps import get_knowledge_base_client
-    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+    from app.geo_generate.core.deps import get_knowledge_base_client
+    from app.geo_generate.core.kb_client import FakeKnowledgeBaseClient
 
     app.dependency_overrides[get_db] = override_get_db
     # 独立 create_app() 实例，不共享 client 的 Fake KB 覆盖
@@ -136,7 +136,7 @@ def auth_enabled_client(session_factory, monkeypatch):
 
 @pytest.fixture
 def sample_kb_task(db, project_id, target_brand_id):
-    from app.geo_generate.repositories import kb_tasks as kb_task_repo
+    from app.geo_generate.tasks import repo as kb_task_repo
 
     task = kb_task_repo.create_task(
         db,
@@ -226,7 +226,7 @@ def target_brand(db):
 @pytest.fixture
 def ready_material(db, target_brand):
     """status=ready 且 oss_id=OSS-1 的素材，供 OSS 删除回滚测试。"""
-    from app.geo_generate.models import BrandMaterial
+    from app.geo_generate.materials.models import BrandMaterial
 
     row = BrandMaterial(
         project_id=target_brand.project_id,
@@ -278,7 +278,10 @@ def tenant_b_client(auth_enabled_client):
 @pytest.fixture
 def tenant_a_resources(db):
     """租户 100 下可被跨租户探测的素材/任务/图片/竞品资源。"""
-    from app.geo_generate.models import BrandMaterial, BrandKbTask, CompetitorKb, KbImage
+    from app.geo_generate.materials.models import BrandMaterial
+    from app.geo_generate.tasks.models import BrandKbTask
+    from app.geo_generate.competitors.models import CompetitorKb
+    from app.geo_generate.assets.models import KbImage
     from app.geo_monitoring.models import Brand, MonitorProject
 
     project = MonitorProject(

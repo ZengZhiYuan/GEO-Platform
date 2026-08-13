@@ -7,8 +7,10 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import func, select
 
-from app.geo_generate.models import BrandKbTask, KbImage, KbImageGroup, KbLink
-from app.geo_generate.repositories import image_groups as image_group_repo
+from app.geo_generate.tasks.models import BrandKbTask
+
+from app.geo_generate.assets.models import KbImage, KbImageGroup, KbLink
+from app.geo_generate.assets import repo_groups as image_group_repo
 
 
 @pytest.fixture
@@ -139,7 +141,7 @@ def test_create_images_aborts_on_post_confirm_commit_failure(
 ):
     """confirm_batch 成功后 commit 失败须返回 50020（不得误报 50220），且整批回滚。"""
     from app.core.exceptions import BusinessException
-    from app.geo_generate.services import assets as assets_svc
+    from app.geo_generate.assets import service as assets_svc
 
     def fail_commit(_db, *, biz_id, oss_id):
         raise BusinessException(
@@ -261,8 +263,8 @@ def test_create_images_invalid_group_id_fails_whole_request(client, image_group)
 
 def test_create_image_group_stamps_audit_fields(db, project, auth_context):
     """鉴权开启时创建分组写入 tenant_id / created_by / updated_by（SPEC §4.1）。"""
-    from app.geo_generate.schemas.assets import ImageGroupCreate
-    from app.geo_generate.services import assets as asset_service
+    from app.geo_generate.assets.schemas import ImageGroupCreate
+    from app.geo_generate.assets import service as asset_service
 
     auth_context(tenant_id=100, actor_id=1001)
     row = asset_service.create_image_group(
@@ -277,8 +279,8 @@ def test_create_image_stamps_audit_fields(db, image_group, auth_context):
     """鉴权开启时创建图片写入 tenant_id / created_by / updated_by（SPEC §4.1）。"""
     from unittest.mock import Mock
 
-    from app.geo_generate.schemas.assets import ImageCreate
-    from app.geo_generate.services import assets as asset_service
+    from app.geo_generate.assets.schemas import ImageCreate
+    from app.geo_generate.assets import service as asset_service
 
     auth_context(tenant_id=100, actor_id=1001)
     confirmer = Mock()

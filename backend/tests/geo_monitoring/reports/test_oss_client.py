@@ -457,7 +457,7 @@ def test_confirm_batch_business_code_not_200_is_unrecoverable():
 def test_deps_confirmer_and_deleter_share_report_oss_client(monkeypatch):
     from tests.test_config import make_settings
 
-    from app.geo_generate.api.deps import get_oss_confirmer, get_oss_deleter
+    from app.geo_generate.core.deps import get_oss_confirmer, get_oss_deleter
     from app.geo_monitoring.reports import oss_client as oc
 
     monkeypatch.setattr(
@@ -478,7 +478,7 @@ def test_deps_confirmer_and_deleter_share_report_oss_client(monkeypatch):
 def test_deps_deleter_is_real_client_protocol(monkeypatch):
     from tests.test_config import make_settings
 
-    from app.geo_generate.api.deps import get_oss_deleter
+    from app.geo_generate.core.deps import get_oss_deleter
     from app.geo_monitoring.reports import oss_client as oc
 
     monkeypatch.setattr(

@@ -6,9 +6,9 @@ from datetime import timedelta
 
 from sqlalchemy import select
 
-from app.geo_generate.models import OptimizationAnalysis
-from app.geo_generate.repositories import optimization_analyses
-from app.geo_generate.services.optimization_analysis import enqueue_weekly_batch
+from app.geo_generate.optimization.models import OptimizationAnalysis
+from app.geo_generate.optimization import repo_analyses as optimization_analyses
+from app.geo_generate.optimization.service import enqueue_weekly_batch
 from app.geo_monitoring.models import MonitorProject
 from tests.geo_generate.optimization_analysis_factories import (
     DEFAULT_PERIOD_END,

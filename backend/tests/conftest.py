@@ -72,7 +72,14 @@ def compile_big_integer_for_sqlite(type_, compiler, **kw):
 def session_factory():
     from app.core.database import Base
     from app.geo_monitoring import models  # noqa: F401
-    import app.geo_generate.models  # noqa: F401
+    import app.geo_generate.materials.models  # noqa: F401
+    import app.geo_generate.knowledge.models  # noqa: F401
+    import app.geo_generate.tasks.models  # noqa: F401
+    import app.geo_generate.competitors.models  # noqa: F401
+    import app.geo_generate.assets.models  # noqa: F401
+    import app.geo_generate.optimization.models  # noqa: F401
+    import app.geo_generate.articles.models  # noqa: F401
+    import app.geo_generate.skeleton.models  # noqa: F401
     import app.geo_monitoring.reports.storage  # noqa: F401
     # 分析阶段实体（AgentExecution/PlatformAnalysis/...）注册在 Base.metadata，
     # 需随 create_all 建表，否则 stop-monitoring 级联软删除在单文件运行时缺表
@@ -215,8 +222,8 @@ def auth_enabled_client(session_factory, monkeypatch):
 
     get_settings.cache_clear()
     from app.core.database import get_db
-    from app.geo_generate.api.deps import get_knowledge_base_client
-    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+    from app.geo_generate.core.deps import get_knowledge_base_client
+    from app.geo_generate.core.kb_client import FakeKnowledgeBaseClient
     from app.geo_monitoring.services import collection as collection_service
     from app.main import create_app
 

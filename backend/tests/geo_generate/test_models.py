@@ -1,15 +1,36 @@
 def test_geo_generate_package_importable():
     import app.geo_generate  # noqa: F401
-    import app.geo_generate.models as generate_models
+    import app.geo_generate.articles.models as articles_models
+    import app.geo_generate.assets.models as assets_models
+    import app.geo_generate.competitors.models as competitors_models
+    import app.geo_generate.knowledge.models as knowledge_models
+    import app.geo_generate.materials.models as materials_models
+    import app.geo_generate.optimization.models as optimization_models
+    import app.geo_generate.skeleton.models as skeleton_models
+    import app.geo_generate.tasks.models as tasks_models
 
-    assert generate_models is not None
+    assert articles_models is not None
+    assert assets_models is not None
+    assert competitors_models is not None
+    assert knowledge_models is not None
+    assert materials_models is not None
+    assert optimization_models is not None
+    assert skeleton_models is not None
+    assert tasks_models is not None
 
 
 from sqlalchemy import CHAR, ForeignKeyConstraint, String
 
 from app.core.database import Base
-import app.geo_generate.models as generate_models
-from app.geo_generate.schemas.common import MaterialStatus
+import app.geo_generate.materials.models  # noqa: F401
+import app.geo_generate.knowledge.models  # noqa: F401
+import app.geo_generate.tasks.models  # noqa: F401
+import app.geo_generate.competitors.models  # noqa: F401
+import app.geo_generate.assets.models  # noqa: F401
+import app.geo_generate.optimization.models  # noqa: F401
+import app.geo_generate.articles.models  # noqa: F401
+import app.geo_generate.skeleton.models  # noqa: F401
+from app.geo_generate.materials.schemas import MaterialStatus
 from app.geo_monitoring.models import Brand
 
 

@@ -4,8 +4,9 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from app.core.timezone import now_store
-from app.geo_generate.repositories import articles, optimization_analyses, optimization_issues
-from app.geo_generate.services.error_summary import build_error_summary
+from app.geo_generate.articles import repo as articles
+from app.geo_generate.optimization import repo_analyses as optimization_analyses, repo_issues as optimization_issues
+from app.geo_generate.core.error_summary import build_error_summary
 
 
 def _period(end: datetime) -> tuple[datetime, datetime]:

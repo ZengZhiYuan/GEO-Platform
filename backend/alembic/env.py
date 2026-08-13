@@ -8,7 +8,14 @@ from sqlalchemy import engine_from_config, pool
 from app.core.config import settings
 
 import app.geo_monitoring.models  # noqa: F401
-import app.geo_generate.models  # noqa: F401
+import app.geo_generate.materials.models  # noqa: F401
+import app.geo_generate.knowledge.models  # noqa: F401
+import app.geo_generate.tasks.models  # noqa: F401
+import app.geo_generate.competitors.models  # noqa: F401
+import app.geo_generate.assets.models  # noqa: F401
+import app.geo_generate.optimization.models  # noqa: F401
+import app.geo_generate.articles.models  # noqa: F401
+import app.geo_generate.skeleton.models  # noqa: F401
 import app.geo_monitoring.observation_models  # noqa: F401
 import app.models.id_segment  # noqa: F401
 import app.models.llm_call_log  # noqa: F401

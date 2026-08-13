@@ -11,13 +11,13 @@ from openai import APIConnectionError, APIError, APITimeoutError, RateLimitError
 from pydantic import BaseModel, ConfigDict
 
 from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
-from app.geo_generate.services import llm as llm_module
-from app.geo_generate.services.llm import (
+from app.geo_generate.core import llm as llm_module
+from app.geo_generate.core.llm import (
     GenerateLlm,
     GenerateLlmError,
     GenerateLlmNotConfiguredError,
 )
-from app.geo_generate.services.prompts import (
+from app.geo_generate.knowledge.prompts import (
     AI_SUMMARIZE_MAX_USER_PROMPT_CHARS,
     AI_SUMMARIZE_SYSTEM_PROMPT,
     build_ai_summarize_user_prompt,

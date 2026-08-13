@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import logging
 
-from app.geo_generate.schemas.articles import ArticleCreateRequest
-from app.geo_generate.services import articles as article_service
-from app.geo_generate.services.article_generation import run_article_generation
+from app.geo_generate.articles.schemas import ArticleCreateRequest
+from app.geo_generate.articles import service as article_service
+from app.geo_generate.articles.generation.service import run_article_generation
 from tests.geo_generate.test_article_closure_api import _seed_valid_generation_selection
 from tests.geo_generate.test_article_generation_pipeline import (  # noqa: F401
     FakeLlm,

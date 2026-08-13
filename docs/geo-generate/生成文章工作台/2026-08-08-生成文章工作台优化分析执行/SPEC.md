@@ -111,7 +111,7 @@
    - 无 eligible Run → 转 §5.5 失败收尾（`failed`）。
 3. **确定性判定（事务外）**：逐 `prompt × platform` 计算 `platform_results`（§6），派生每问题待优化平台与优先级（§7）。
 4. **优化理由**：对存在待优化平台的问题调用理由生成钩子 —— **本主题交付时**为 `generate_optimization_reason_todo`（未接入 → 抛受控异常 → 转 §5.5 失败收尾）；真实生成由 [2026-08-09-优化理由LLM生成](../2026-08-09-优化理由LLM生成/SPEC.md) 接入同一编排点。
-5. **发布（短事务，原子）**：写入全部 `geo_optimization_issue` 行 + 更新批次 `monitor_run_ids`、`status=succeeded`、`completed_at`；有问题行时 `reason_model` 非空、无问题行时允许 `null`。
+5. **发布 / 终态**：~~原「短事务原子写入全部 issue + `succeeded`」~~ 已被 [2026-08-12-优化分析理由逐条落库](../2026-08-12-优化分析理由逐条落库/SPEC.md) 覆盖：理由成功一条即独立短事务落库一条；全部结束后再短事务更新 `monitor_run_ids`、`reason_model`、`status`、`completed_at` 与 `error_summary`。有 ≥1 条成功 issue → `succeeded`（部分失败时可带 `failed_prompts`）；0 条成功 → `failed`。有问题行时 `reason_model` 非空、无问题行时允许 `null`。
 6. 零待优化问题：不写问题行，直接 `succeeded`（空批次），`reason_model=null`。
 
 `analyze actor` 的 `max_retries` 设为 0（与采集一致），失败即失败收尾，不自动重试整批（重试策略属后续 TODO）。
@@ -130,8 +130,10 @@
 
 1. 回滚当前事务；
 2. 新短事务加载批次行；
-3. 写 `status=failed`、脱敏并截断的 `error_summary`、`completed_at`；
-4. 不影响上一个成功批次，不写任何问题行。
+3. 写脱敏并截断的 `error_summary`、`completed_at`；**默认** `status=failed` 且不写任何问题行；
+4. 不影响上一个成功批次。
+
+**后续覆盖（理由阶段）**：若异常收尾前已有 ≥1 条已落库 issue，终态改为 `succeeded` + `failed_prompts` 并保留已写行，见 [2026-08-12-优化分析理由逐条落库](../2026-08-12-优化分析理由逐条落库/SPEC.md) §5.1 / §5.3。非理由阶段且尚未写 issue 的失败仍按本条 `failed`。
 
 ### 5.6 会话与并发
 
@@ -317,7 +319,7 @@
 
 - 零待优化问题 → `succeeded` 空批次、`reason_model=null`、无问题行。
 - 有待优化问题且理由 TODO 未接入 → `failed`、`error_summary` 非空、无问题行、保留上一成功批次。
-- `succeeded`（有问题）路径待理由能力接入后补测；本主题以 Fake 理由生成器验证发布事务原子性（`succeeded` 与问题行同事务）。
+- `succeeded`（有问题）路径已由理由 LLM 与 [逐条落库](../2026-08-12-优化分析理由逐条落库/SPEC.md) 补测；不再要求「全部 issue 与 `succeeded` 同事务原子写入」。
 
 ### 13.6 人工接口
 

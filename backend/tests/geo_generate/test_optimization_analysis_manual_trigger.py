@@ -8,9 +8,9 @@ import pytest
 
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
-from app.geo_generate.models import OptimizationAnalysis
-from app.geo_generate.repositories import optimization_analyses
-from app.geo_generate.services import optimization_analysis as opt_service
+from app.geo_generate.optimization.models import OptimizationAnalysis
+from app.geo_generate.optimization import repo_analyses as optimization_analyses
+from app.geo_generate.optimization import service as opt_service
 from tests.geo_generate.optimization_analysis_factories import seed_project_graph
 
 

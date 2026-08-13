@@ -8,8 +8,8 @@ from datetime import timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
 from sqlalchemy import select
 
-from app.geo_generate.models import OptimizationAnalysis
-from app.geo_generate.repositories import optimization_analyses, optimization_issues
+from app.geo_generate.optimization.models import OptimizationAnalysis
+from app.geo_generate.optimization import repo_analyses as optimization_analyses, repo_issues as optimization_issues
 from app.scheduler import jobs as scheduler_jobs
 from app.worker.actors import optimization_analysis as opt_actor
 from tests.geo_generate.optimization_analysis_factories import (
@@ -20,6 +20,30 @@ from tests.geo_generate.optimization_analysis_factories import (
 
 TENANT_ID = 9
 PERIOD_END = DEFAULT_PERIOD_END
+
+
+def test_optimization_analysis_actor_time_limit_settings_default():
+    from app.core.config import Settings
+
+    assert (
+        Settings(_env_file=None).GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS
+        == 1800
+    )
+
+
+def test_analyze_actor_time_limit_defaults_to_30_minutes():
+    """单项目优化分析 actor 的 Dramatiq time_limit 默认 30 分钟（秒配置 ×1000）。"""
+    assert opt_actor.analyze_optimization_analysis.options["time_limit"] == 1_800_000
+
+
+def test_optimization_analysis_actor_time_limit_ms_from_settings():
+    assert opt_actor.optimization_analysis_actor_time_limit_ms(
+        type(
+            "S",
+            (),
+            {"GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS": 900},
+        )()
+    ) == 900_000
 
 
 def _seed_active_with_runs(db, *, project_name: str, mention_plan=None):
@@ -66,7 +90,7 @@ def test_analyze_actor_empty_batch_succeeds(db, session_factory, monkeypatch):
     )
     db.commit()
 
-    import app.geo_generate.services.optimization_analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     def boom():
         raise AssertionError("default reason generator must not be built for empty batch")
@@ -114,7 +138,7 @@ def test_analyze_actor_nonempty_builds_default_reason_generator(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization_analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     class FakeReasonGenerator:
         def generate(self, issue_context: dict) -> tuple[str, dict, str]:

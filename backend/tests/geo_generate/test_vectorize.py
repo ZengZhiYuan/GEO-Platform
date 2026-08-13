@@ -9,15 +9,17 @@ import pytest
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
-from app.geo_generate.models import BrandKbTask, BrandMaterial, CompetitorKb
-from app.geo_generate.repositories import kb_tasks as kb_task_repo
-from app.geo_generate.services.knowledge_base import (
+from app.geo_generate.tasks.models import BrandKbTask
+from app.geo_generate.materials.models import BrandMaterial
+from app.geo_generate.competitors.models import CompetitorKb
+from app.geo_generate.tasks import repo as kb_task_repo
+from app.geo_generate.core.kb_client import (
     DocumentRef,
     FakeKnowledgeBaseClient,
     KnowledgeBaseError,
 )
-from app.geo_generate.services.task_inputs import canonical_sha256, sha256_text
-from app.geo_generate.services.vectorize import (
+from app.geo_generate.core.hashing import canonical_sha256, sha256_text
+from app.geo_generate.tasks.executor import (
     clear_material_vector,
     execute_competitor_vectorize,
     execute_material_vectorize,

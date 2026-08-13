@@ -9,12 +9,9 @@ import pytest
 from sqlalchemy import select
 
 from app.core.timezone import now_store
-from app.geo_generate.models import (
-    SkeletonAnalysisRun,
-    SkeletonArticleGuide,
-    SkeletonUrlClassification,
-)
-from app.geo_generate.repositories import skeleton as repo
+from app.geo_generate.skeleton.models import SkeletonAnalysisRun, SkeletonArticleGuide, SkeletonUrlClassification
+from app.geo_generate.skeleton import repo_runs as repo
+from app.geo_generate.skeleton import repo_tasks as tasks_repo
 
 NOW = datetime(2026, 8, 9, 12, 0, 0)
 WINDOW_START = datetime(2026, 7, 9)
@@ -268,7 +265,7 @@ def test_insert_guides_and_finalize_run(db, pending_skeleton_run):
 
 
 def test_finalize_run_stores_error_summary(db, pending_skeleton_run):
-    from app.geo_generate.services.error_summary import build_error_summary
+    from app.geo_generate.core.error_summary import build_error_summary
 
     summary = build_error_summary(
         message="all_url_classification_failed",
@@ -293,7 +290,7 @@ def test_finalize_run_stores_error_summary(db, pending_skeleton_run):
 
 
 def test_fail_pending_run_stores_error_summary_json(db, pending_skeleton_run):
-    from app.geo_generate.services.error_summary import build_error_summary
+    from app.geo_generate.core.error_summary import build_error_summary
 
     summary = build_error_summary(message="dispatch_failed", stage="dispatch")
     ok = repo.fail_pending_run(
@@ -689,3 +686,276 @@ def test_lookup_empty_hashes_returns_empty_without_error(db):
         )
         == {}
     )
+
+
+def test_get_in_progress_run_treats_pending_after_preparation_claim(
+    db, pending_skeleton_run
+):
+    claimed = repo.claim_pending_run_for_preparation(
+        db, run_id=pending_skeleton_run.id, started_at=NOW
+    )
+    db.commit()
+    found = repo.get_in_progress_run(db, project_id=1, tenant_id=9)
+    assert claimed is not None
+    assert claimed.status == "pending"
+    assert found is not None
+    assert found.id == pending_skeleton_run.id
+    assert found.status == "pending"
+
+
+def test_finalize_run_accepts_combo_failed(db, pending_skeleton_run):
+    repo.finalize_run(
+        db,
+        pending_skeleton_run,
+        status="partial_success",
+        counters={
+            "combo_total": 2,
+            "combo_succeeded": 1,
+            "combo_failed": 1,
+        },
+        completed_at=NOW,
+    )
+    db.commit()
+    db.refresh(pending_skeleton_run)
+    assert pending_skeleton_run.status == "partial_success"
+    assert pending_skeleton_run.combo_failed == 1
+    assert pending_skeleton_run.combo_succeeded == 1
+
+
+def _classification_task(run: SkeletonAnalysisRun, domain: str, **overrides) -> dict:
+    row = {
+        "run_id": run.id,
+        "project_id": run.project_id,
+        "tenant_id": run.tenant_id,
+        "kind": "classification",
+        "normalized_domain": domain,
+        "input_snapshot": {"normalized_domain": domain},
+        "status": "succeeded",
+    }
+    row.update(overrides)
+    return row
+
+
+def _combo_task(
+    run: SkeletonAnalysisRun, domain: str, article_type_code: str, **overrides
+) -> dict:
+    row = {
+        "run_id": run.id,
+        "project_id": run.project_id,
+        "tenant_id": run.tenant_id,
+        "kind": "combo",
+        "normalized_domain": domain,
+        "article_type_code": article_type_code,
+        "article_type_name": article_type_code,
+        "input_snapshot": {
+            "normalized_domain": domain,
+            "article_type_code": article_type_code,
+        },
+        "status": "pending",
+    }
+    row.update(overrides)
+    return row
+
+
+def _finalize_partial_success_via_tasks(db, *, project_id: int = 1, tenant_id: int = 9):
+    run = repo.create_run(
+        db,
+        project_id=project_id,
+        tenant_id=tenant_id,
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        top_n=30,
+        params={"prompt_version": 1},
+    )
+    claimed = repo.claim_pending_run_for_preparation(
+        db, run_id=run.id, started_at=NOW
+    )
+    assert claimed is not None
+    repo.commit_preparation_manifest(
+        db,
+        run,
+        source_count=2,
+        url_total=2,
+        params={"prompt_version": 1},
+        status="running",
+    )
+    tasks_repo.create_classification_tasks(
+        db,
+        [
+            _classification_task(run, "keep.example"),
+            _classification_task(run, "fail.example"),
+        ],
+    )
+    tasks_repo.insert_combo_tasks(
+        db,
+        [
+            _combo_task(run, "keep.example", "form_howto", status="succeeded"),
+            _combo_task(run, "fail.example", "form_news", status="failed"),
+        ],
+    )
+    assert repo.atomic_increment_after_classification(
+        db,
+        run_id=run.id,
+        classified_delta=2,
+        failed_delta=0,
+        combo_delta=2,
+    )
+    assert repo.atomic_increment_after_combo(db, run_id=run.id, succeeded_delta=1)
+    assert repo.try_finalize_run(db, run_id=run.id, now=NOW) is None
+    assert repo.atomic_increment_after_combo(db, run_id=run.id, failed_delta=1)
+    repo.insert_guides(
+        db,
+        [
+            {
+                "run_id": run.id,
+                "project_id": project_id,
+                "tenant_id": tenant_id,
+                "normalized_domain": "keep.example",
+                "site_name": "Keep",
+                "article_type_code": "form_howto",
+                "article_type_name": "攻略类",
+                "status": "succeeded",
+                "citation_count": 5,
+                "guide_markdown": "# 骨架\n\n可用",
+            }
+        ],
+    )
+    terminal = repo.try_finalize_run(db, run_id=run.id, now=NOW)
+    db.flush()
+    db.refresh(run)
+    assert terminal == "partial_success"
+    return run
+
+
+def test_partial_success_from_tasks_is_usable_and_excludes_failed_combo(db):
+    run = _finalize_partial_success_via_tasks(db)
+    db.commit()
+    db.refresh(run)
+
+    usable = repo.get_latest_usable_run(db, project_id=1)
+    assert usable is not None
+    assert usable.id == run.id
+    assert usable.status == "partial_success"
+    assert usable.combo_failed == 1
+    assert usable.combo_succeeded == 1
+    assert usable.completed_at == NOW
+
+    guides = repo.list_succeeded_guides(db, project_id=1, run_id=run.id)
+    assert [g.normalized_domain for g in guides] == ["keep.example"]
+    assert all(g.status == "succeeded" for g in guides)
+
+    found = repo.get_current_succeeded_guide(
+        db,
+        project_id=1,
+        source_id="keep.example",
+        article_type_code="form_howto",
+    )
+    assert found is not None
+    found_run, found_guide = found
+    assert found_run.id == run.id
+    assert found_guide.normalized_domain == "keep.example"
+
+    assert (
+        repo.get_current_succeeded_guide(
+            db,
+            project_id=1,
+            source_id="fail.example",
+            article_type_code="form_news",
+        )
+        is None
+    )
+
+
+def test_zero_source_success_is_usable_with_empty_guides(db):
+    run = repo.create_run(
+        db,
+        project_id=1,
+        tenant_id=9,
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        top_n=30,
+        params={"prompt_version": 1},
+    )
+    claimed = repo.claim_pending_run_for_preparation(
+        db, run_id=run.id, started_at=NOW
+    )
+    assert claimed is not None
+    run.completed_at = NOW
+    repo.commit_preparation_manifest(
+        db,
+        run,
+        source_count=0,
+        url_total=0,
+        params={"prompt_version": 1},
+        status="succeeded",
+    )
+    db.commit()
+    db.refresh(run)
+
+    assert run.status == "succeeded"
+    assert run.combo_total == 0
+    assert run.url_classification_failed == 0
+    assert run.completed_at == NOW
+
+    usable = repo.get_latest_usable_run(db, project_id=1)
+    assert usable is not None
+    assert usable.id == run.id
+    assert repo.list_succeeded_guides(db, project_id=1, run_id=run.id) == []
+    assert (
+        repo.get_current_succeeded_guide(
+            db,
+            project_id=1,
+            source_id="keep.example",
+            article_type_code="form_howto",
+        )
+        is None
+    )
+
+
+def test_newer_running_run_does_not_replace_latest_usable_run(db):
+    previous = _finalize_partial_success_via_tasks(db)
+    db.commit()
+    db.refresh(previous)
+
+    newer = repo.create_run(
+        db,
+        project_id=1,
+        tenant_id=9,
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        top_n=30,
+        params={"prompt_version": 1},
+    )
+    claimed = repo.claim_pending_run_for_preparation(
+        db, run_id=newer.id, started_at=NOW
+    )
+    assert claimed is not None
+    repo.commit_preparation_manifest(
+        db,
+        newer,
+        source_count=2,
+        url_total=4,
+        params={"prompt_version": 1},
+        status="running",
+    )
+    db.commit()
+    db.refresh(newer)
+    assert newer.status == "running"
+    assert newer.completed_at is None
+    assert newer.id > previous.id
+
+    usable = repo.get_latest_usable_run(db, project_id=1)
+    assert usable is not None
+    assert usable.id == previous.id
+    assert usable.status == "partial_success"
+
+    found = repo.get_current_succeeded_guide(
+        db,
+        project_id=1,
+        source_id="keep.example",
+        article_type_code="form_howto",
+    )
+    assert found is not None
+    found_run, found_guide = found
+    assert found_run.id == previous.id
+    assert found_guide.status == "succeeded"

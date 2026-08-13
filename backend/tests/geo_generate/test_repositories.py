@@ -3,14 +3,14 @@
 
 import pytest
 
-from app.geo_generate.repositories import competitor_kb as competitor_repo
-from app.geo_generate.repositories import image_groups as image_group_repo
-from app.geo_generate.repositories import images as image_repo
-from app.geo_generate.repositories import kb_items as kb_item_repo
-from app.geo_generate.repositories import kb_revisions as kb_revision_repo
-from app.geo_generate.repositories import kb_tasks as kb_task_repo
-from app.geo_generate.repositories import links as link_repo
-from app.geo_generate.repositories import materials as material_repo
+from app.geo_generate.competitors import repo as competitor_repo
+from app.geo_generate.assets import repo_groups as image_group_repo
+from app.geo_generate.assets import repo_images as image_repo
+from app.geo_generate.knowledge import repo_items as kb_item_repo
+from app.geo_generate.knowledge import repo_revisions as kb_revision_repo
+from app.geo_generate.tasks import repo as kb_task_repo
+from app.geo_generate.assets import repo_links as link_repo
+from app.geo_generate.materials import repo as material_repo
 
 
 def _seed_project_and_target(db):

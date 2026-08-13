@@ -126,6 +126,9 @@ WORK_CITATION_TRACKING_NAME = (
 WORK_CITATION_MATCH_INDEX_NAME = (
     "20260811_0043-geo_monitoring_0042_work_citation_match_index.py"
 )
+GEO_GENERATE_0007_SKELETON_TASKS_NAME = (
+    "20260813_0044-geo_generate_0007_skeleton_tasks.py"
+)
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -172,6 +175,7 @@ EXPECTED_MIGRATIONS = [
     GEO_GENERATE_0006_ERROR_SUMMARY_NAME,
     WORK_CITATION_TRACKING_NAME,
     WORK_CITATION_MATCH_INDEX_NAME,
+    GEO_GENERATE_0007_SKELETON_TASKS_NAME,
 ]
 
 
@@ -188,7 +192,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0042"]
+    assert script_directory.get_heads() == ["geo_generate_0007"]
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():

@@ -8,10 +8,10 @@ import pytest
 
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
-from app.geo_generate.repositories import optimization_analyses
-from app.geo_generate.services import articles as article_service
-from app.geo_generate.services import optimization_analysis as opt_service
-from app.geo_generate.services.error_summary import build_error_summary
+from app.geo_generate.optimization import repo_analyses as optimization_analyses
+from app.geo_generate.articles import service as article_service
+from app.geo_generate.optimization import service as opt_service
+from app.geo_generate.core.error_summary import build_error_summary
 
 
 def _create_row(db, *, project_id: int, status: str, target_brand_id: int, tenant_id: int = 100):

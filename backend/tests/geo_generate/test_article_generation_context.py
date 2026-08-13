@@ -9,20 +9,16 @@ import pytest
 from sqlalchemy import func, select
 
 from app.core.timezone import now_store
-from app.geo_generate.models import (
-    BrandKbItem,
-    BrandMaterial,
-    CompetitorKb,
-    KbImage,
-    KbLink,
-    SkeletonAnalysisRun,
-    SkeletonArticleGuide,
-)
-from app.geo_generate.repositories import articles as article_repo
-from app.geo_generate.repositories import kb_items as kb_item_repo
-from app.geo_generate.repositories import kb_revisions as kb_revision_repo
-from app.geo_generate.repositories import kb_tasks as kb_task_repo
-from app.geo_generate.services.article_generation_context import (
+from app.geo_generate.knowledge.models import BrandKbItem
+from app.geo_generate.materials.models import BrandMaterial
+from app.geo_generate.competitors.models import CompetitorKb
+from app.geo_generate.assets.models import KbImage, KbLink
+from app.geo_generate.skeleton.models import SkeletonAnalysisRun, SkeletonArticleGuide
+from app.geo_generate.articles import repo as article_repo
+from app.geo_generate.knowledge import repo_items as kb_item_repo
+from app.geo_generate.knowledge import repo_revisions as kb_revision_repo
+from app.geo_generate.tasks import repo as kb_task_repo
+from app.geo_generate.articles.generation.context import (
     ArticleGenerationContextError,
     load_live_article_generation_context,
 )
@@ -526,7 +522,7 @@ def test_rejects_corrupted_snapshot_keys(db, live_target_brand):
 
 
 def test_readonly_knowledge_does_not_create_template_items(db, live_target_brand):
-    from app.geo_generate.services.knowledge import (
+    from app.geo_generate.knowledge.service import (
         get_current_knowledge_markdown_readonly,
     )
 

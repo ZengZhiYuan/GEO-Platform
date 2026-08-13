@@ -8,11 +8,11 @@ from unittest.mock import Mock
 import pytest
 
 from app.core.exceptions import BusinessException
-from app.geo_generate.schemas.competitors import CompetitorAliasGenerateRequest
-from app.geo_generate.schemas.profile import BrandProfileUpdate
-from app.geo_generate.services.competitors import generate_competitor_aliases
-from app.geo_generate.services.oss_confirmation import commit_after_oss_confirm
-from app.geo_generate.services.profile import update_brand_profile
+from app.geo_generate.competitors.schemas import CompetitorAliasGenerateRequest
+from app.geo_generate.profile.schemas import BrandProfileUpdate
+from app.geo_generate.competitors.service import generate_competitor_aliases
+from app.geo_generate.core.oss_confirmation import commit_after_oss_confirm
+from app.geo_generate.profile.service import update_brand_profile
 from tests.geo_generate.test_competitor_alias_generate import project  # noqa: F401
 
 

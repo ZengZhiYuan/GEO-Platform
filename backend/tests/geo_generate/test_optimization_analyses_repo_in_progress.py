@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from app.geo_generate.models import OptimizationAnalysis
-from app.geo_generate.repositories import optimization_analyses as repo
+from app.geo_generate.optimization.models import OptimizationAnalysis
+from app.geo_generate.optimization import repo_analyses as repo
 
 PERIOD_END = datetime(2026, 8, 8, 6, 0, 0)
 PERIOD_START = PERIOD_END - timedelta(days=7)

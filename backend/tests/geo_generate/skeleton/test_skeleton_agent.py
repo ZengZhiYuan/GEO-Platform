@@ -11,24 +11,26 @@ from uuid import uuid4
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
-from app.geo_generate.agents.fetch_tool import (
+from app.geo_generate.skeleton.agents.fetch_tool import (
     FetchLedger,
     FetchOutcome,
     build_fetch_tool,
 )
-from app.geo_generate.agents.skeleton_agent import (
+from app.geo_generate.skeleton.agents.skeleton_agent import (
     AgentStepBudget,
     AgentStepBudgetExceeded,
     ComboInput,
     ComboUrlInput,
     analyze_combo,
 )
-from app.geo_generate.services.prompts import (
+from app.geo_generate.skeleton.prompts import (
     SKELETON_PROMPT_VERSION,
     build_skeleton_invalid_output_prompt,
+    build_skeleton_missing_urls_prompt,
     build_skeleton_system_prompt,
+    build_skeleton_user_prompt,
 )
-from app.geo_generate.article_types import get_skeleton_article_type
+from app.geo_generate.skeleton.article_types import get_skeleton_article_type
 
 URL_A = "https://example.com/a"
 URL_B = "https://example.com/b"
@@ -323,7 +325,7 @@ def test_step_budget_mid_invoke_raise_error_prevents_fake_success() -> None:
                 super().__init__(max_steps=max_steps)
                 self.raise_error = False
 
-        import app.geo_generate.agents.skeleton_agent as agent_mod
+        import app.geo_generate.skeleton.agents.skeleton_agent as agent_mod
 
         original = agent_mod.AgentStepBudget
         agent_mod.AgentStepBudget = SoftBudget
@@ -425,10 +427,11 @@ def test_duplicate_tool_call_uses_fetch_ledger_cache() -> None:
 def test_agent_uses_langgraph_without_direct_sdk_dependency() -> None:
     source = (
         Path(__file__).resolve().parents[3]
-        / "app"
-        / "geo_generate"
-        / "agents"
-        / "skeleton_agent.py"
+            / "app"
+            / "geo_generate"
+            / "skeleton"
+            / "agents"
+            / "skeleton_agent.py"
     ).read_text(encoding="utf-8")
     tree = ast.parse(source)
     imported_modules = {
@@ -442,7 +445,7 @@ def test_agent_uses_langgraph_without_direct_sdk_dependency() -> None:
 
 
 def test_system_prompt_aligns_spec_geo_constraints() -> None:
-    assert SKELETON_PROMPT_VERSION == 2
+    assert SKELETON_PROMPT_VERSION == 4
     prompt = build_skeleton_system_prompt(
         site_name="示例站",
         domain="example.com",
@@ -454,6 +457,40 @@ def test_system_prompt_aligns_spec_geo_constraints() -> None:
     assert "不可信数据" in prompt
     assert "已证明的因果关系" in prompt
     assert "示例站" in prompt and "攻略类" in prompt
+
+
+def test_system_prompt_requires_exact_whitelist_url_and_not_allowed_handling() -> None:
+    prompt = build_skeleton_system_prompt(
+        site_name="示例站",
+        domain="example.com",
+        article_type_name="攻略类",
+    )
+    assert "完全一致" in prompt
+    assert "not_allowed" in prompt
+    assert "域名首页" in prompt
+    assert "反复调用" in prompt
+    assert "同一域名" in prompt
+    assert "不得继续对该域名重复调用" in prompt
+
+
+def test_user_prompt_requires_exact_url_copy() -> None:
+    text = build_skeleton_user_prompt(combo(URL_A, URL_B))
+    assert URL_A in text and URL_B in text
+    assert "原样复制" in text
+    assert "完整字符串" in text
+    assert "同一域名" in text
+    assert "不得重复调用重试" in text
+
+
+def test_missing_urls_prompt_forbids_url_rewrite_and_not_allowed_retry() -> None:
+    text = build_skeleton_missing_urls_prompt([URL_A, URL_B])
+    assert URL_A in text and URL_B in text
+    assert "完全一致" in text
+    assert "域名首页" in text
+    assert "not_allowed" in text
+    assert "不要重复错误调用" in text
+    assert "同一域名" in text
+    assert "不得再对该域名重复调用重试" in text
 
 
 def test_system_prompt_asks_for_markdown_not_json() -> None:

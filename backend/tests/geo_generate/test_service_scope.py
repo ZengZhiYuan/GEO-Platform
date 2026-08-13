@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import pytest
 
 from app.core.exceptions import BusinessException
-from app.geo_generate.repositories import kb_tasks as kb_task_repo
-from app.geo_generate.services.kb_tasks import find_non_terminal_task
-from app.geo_generate.services.scope import require_brand, require_target_brand
-from app.geo_generate.services.task_inputs import (
+from app.geo_generate.tasks import repo as kb_task_repo
+from app.geo_generate.tasks.service import find_non_terminal_task
+from app.geo_generate.core.scope import require_brand, require_target_brand
+from app.geo_generate.core.hashing import (
     canonical_sha256,
     material_input_hash,
     sha256_text,
