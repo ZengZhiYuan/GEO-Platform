@@ -14,6 +14,8 @@ from app.geo_generate.models import (
     SkeletonAnalysisRun,
     SkeletonArticleGuide,
 )
+from app.geo_generate.repositories import skeleton as skeleton_repo
+from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.schemas.articles import ArticleConfigCandidatesRequest
 from app.geo_generate.services.publication_candidates import (
     build_publication_config_candidates,
@@ -88,6 +90,158 @@ def _seed_skeleton_run_with_guides(db, *, project_id: int, tenant_id: int, guide
         ]
     )
     db.flush()
+    return run
+
+
+def _classification_task(run: SkeletonAnalysisRun, domain: str, **overrides) -> dict:
+    row = {
+        "run_id": run.id,
+        "project_id": run.project_id,
+        "tenant_id": run.tenant_id,
+        "kind": "classification",
+        "normalized_domain": domain,
+        "input_snapshot": {"normalized_domain": domain},
+        "status": "succeeded",
+    }
+    row.update(overrides)
+    return row
+
+
+def _combo_task(
+    run: SkeletonAnalysisRun, domain: str, article_type_code: str, **overrides
+) -> dict:
+    row = {
+        "run_id": run.id,
+        "project_id": run.project_id,
+        "tenant_id": run.tenant_id,
+        "kind": "combo",
+        "normalized_domain": domain,
+        "article_type_code": article_type_code,
+        "article_type_name": article_type_code,
+        "input_snapshot": {
+            "normalized_domain": domain,
+            "article_type_code": article_type_code,
+        },
+        "status": "pending",
+    }
+    row.update(overrides)
+    return row
+
+
+def _seed_partial_success_run_via_tasks(
+    db, *, project_id: int, tenant_id: int
+) -> SkeletonAnalysisRun:
+    """多条分类 + combo task 逐步收敛到 partial_success（combo_failed=1）。"""
+    now = now_store()
+    run = skeleton_repo.create_run(
+        db,
+        project_id=project_id,
+        tenant_id=tenant_id,
+        window_start=now - timedelta(days=30),
+        window_end=now,
+        top_n=30,
+        params={"prompt_version": 1},
+    )
+    claimed = skeleton_repo.claim_pending_run_for_preparation(
+        db, run_id=run.id, started_at=now
+    )
+    assert claimed is not None
+    skeleton_repo.commit_preparation_manifest(
+        db,
+        run,
+        source_count=2,
+        url_total=2,
+        params={"prompt_version": 1},
+        status="running",
+    )
+    tasks_repo.create_classification_tasks(
+        db,
+        [
+            _classification_task(run, "keep.example"),
+            _classification_task(run, "fail.example"),
+        ],
+    )
+    tasks_repo.insert_combo_tasks(
+        db,
+        [
+            _combo_task(run, "keep.example", "form_howto", status="succeeded"),
+            _combo_task(run, "fail.example", "form_news", status="failed"),
+        ],
+    )
+    assert skeleton_repo.atomic_increment_after_classification(
+        db,
+        run_id=run.id,
+        classified_delta=2,
+        failed_delta=0,
+        combo_delta=2,
+    )
+    assert skeleton_repo.atomic_increment_after_combo(
+        db, run_id=run.id, succeeded_delta=1
+    )
+    assert skeleton_repo.try_finalize_run(db, run_id=run.id, now=now) is None
+    assert skeleton_repo.atomic_increment_after_combo(
+        db, run_id=run.id, failed_delta=1
+    )
+    skeleton_repo.insert_guides(
+        db,
+        [
+            {
+                "run_id": run.id,
+                "project_id": project_id,
+                "tenant_id": tenant_id,
+                "normalized_domain": "keep.example",
+                "site_name": "Keep",
+                "article_type_code": "form_howto",
+                "article_type_name": "攻略类",
+                "status": "succeeded",
+                "citation_count": 5,
+                "ai_platform_counts": {"deepseek": 2, "doubao": 1},
+                "guide_markdown": "# 骨架\n\n可用",
+            }
+        ],
+    )
+    terminal = skeleton_repo.try_finalize_run(db, run_id=run.id, now=now)
+    db.flush()
+    db.refresh(run)
+    assert terminal == "partial_success"
+    assert run.status == "partial_success"
+    assert run.combo_failed == 1
+    assert run.completed_at is not None
+    return run
+
+
+def _seed_zero_source_succeeded_run(
+    db, *, project_id: int, tenant_id: int
+) -> SkeletonAnalysisRun:
+    now = now_store()
+    run = skeleton_repo.create_run(
+        db,
+        project_id=project_id,
+        tenant_id=tenant_id,
+        window_start=now - timedelta(days=30),
+        window_end=now,
+        top_n=30,
+        params={"prompt_version": 1},
+    )
+    claimed = skeleton_repo.claim_pending_run_for_preparation(
+        db, run_id=run.id, started_at=now
+    )
+    assert claimed is not None
+    run.completed_at = now
+    skeleton_repo.commit_preparation_manifest(
+        db,
+        run,
+        source_count=0,
+        url_total=0,
+        params={"prompt_version": 1},
+        status="succeeded",
+    )
+    db.flush()
+    db.refresh(run)
+    assert run.status == "succeeded"
+    assert run.combo_total == 0
+    assert run.url_classification_failed == 0
+    assert run.completed_at is not None
     return run
 
 
@@ -352,3 +506,82 @@ def test_resolve_candidates_returns_issues_in_request_order(db, target_brand):
         ),
     )
     assert via_build == resolution.result
+
+
+def test_build_candidates_from_partial_success_excludes_failed_combo(
+    db, target_brand
+):
+    analysis, issue = _seed_analysis_with_issue(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        platforms=[
+            {
+                "platform_code": "deepseek",
+                "platform_name": "DeepSeek",
+                "needs_optimization": True,
+            }
+        ],
+    )
+    run = _seed_partial_success_run_via_tasks(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+    )
+
+    result = build_publication_config_candidates(
+        db,
+        project_id=target_brand.project_id,
+        payload=ArticleConfigCandidatesRequest(
+            optimization_analysis_id=analysis.id,
+            optimization_issue_ids=[issue.id],
+        ),
+    )
+    source_ids = [s.source_id for s in result.publication_sources]
+    assert source_ids == ["keep.example"]
+    assert "fail.example" not in source_ids
+    assert [t.article_type_code for t in result.publication_sources[0].article_types] == [
+        "form_howto"
+    ]
+    usable = skeleton_repo.get_latest_usable_run(
+        db, project_id=target_brand.project_id
+    )
+    assert usable is not None
+    assert usable.id == run.id
+    assert usable.status == "partial_success"
+
+
+def test_build_candidates_zero_source_success_returns_empty_not_error(
+    db, target_brand
+):
+    analysis, issue = _seed_analysis_with_issue(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        platforms=[
+            {
+                "platform_code": "deepseek",
+                "platform_name": "DeepSeek",
+                "needs_optimization": True,
+            }
+        ],
+    )
+    run = _seed_zero_source_succeeded_run(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+    )
+
+    result = build_publication_config_candidates(
+        db,
+        project_id=target_brand.project_id,
+        payload=ArticleConfigCandidatesRequest(
+            optimization_analysis_id=analysis.id,
+            optimization_issue_ids=[issue.id],
+        ),
+    )
+    assert result.publication_sources == []
+    assert result.optimization_analysis_id == analysis.id
+    assert skeleton_repo.list_succeeded_guides(
+        db, project_id=target_brand.project_id, run_id=run.id
+    ) == []

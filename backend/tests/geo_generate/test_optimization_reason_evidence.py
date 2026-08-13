@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 
 from app.core.id_generator_runtime import next_segment_id
-from app.geo_generate.services.optimization_reason_evidence import (
+from app.geo_generate.services.optimization.reason_evidence import (
     load_optimization_reason_evidence,
 )
 from app.geo_monitoring.models import Brand, BrandAlias

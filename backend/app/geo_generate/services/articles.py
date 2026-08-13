@@ -38,7 +38,7 @@ from app.geo_generate.services.error_summary import build_error_summary
 from app.geo_generate.services.generation_dispatch import (
     ensure_generation_broker_available,
 )
-from app.geo_generate.services.optimization_analysis import (
+from app.geo_generate.services.optimization.analysis import (
     ensure_initial_optimization_analysis,
 )
 from app.geo_generate.services.publication_candidates import (

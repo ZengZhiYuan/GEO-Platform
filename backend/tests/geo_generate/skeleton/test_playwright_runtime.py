@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import pytest
 
-from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
+from app.geo_generate.agents.fetch_security import FetchSecurityError, UrlSecurityPolicy
 from app.geo_generate.agents.playwright_runtime import PlaywrightRuntime
 
 
@@ -143,11 +144,14 @@ def test_runtime_reuses_browser_and_closes_context_per_url() -> None:
             concurrency=2,
             executable_path=None,
             max_html_bytes=2_000_000,
-            security_policy=allow_public_example,
             factory=fake_playwright_factory,
         )
-        await runtime.render_html("https://example.com/a")
-        await runtime.render_html("https://example.com/b")
+        await runtime.render_html(
+            "https://example.com/a", security_policy=allow_public_example
+        )
+        await runtime.render_html(
+            "https://example.com/b", security_policy=allow_public_example
+        )
         assert fake_playwright_factory.browser_launches == 1
         assert fake_playwright_factory.contexts_created == 2
         assert fake_playwright_factory.contexts_closed == 2
@@ -165,10 +169,11 @@ def test_context_route_blocks_private_subresource() -> None:
             concurrency=2,
             executable_path=None,
             max_html_bytes=2_000_000,
-            security_policy=policy_rejecting_private,
             factory=fake_playwright_factory,
         )
-        result = await runtime.render_html("https://example.com/a")
+        result = await runtime.render_html(
+            "https://example.com/a", security_policy=policy_rejecting_private
+        )
         assert "http://127.0.0.1/internal.js" in result.aborted_requests
         await runtime.aclose()
 
@@ -183,17 +188,51 @@ def test_concurrent_cold_start_launches_browser_once() -> None:
             concurrency=2,
             executable_path=None,
             max_html_bytes=2_000_000,
-            security_policy=allow_public_example,
             factory=fake_playwright_factory,
         )
         await asyncio.gather(
-            runtime.render_html("https://example.com/a"),
-            runtime.render_html("https://example.com/b"),
+            runtime.render_html(
+                "https://example.com/a", security_policy=allow_public_example
+            ),
+            runtime.render_html(
+                "https://example.com/b", security_policy=allow_public_example
+            ),
         )
         assert fake_playwright_factory.browser_launches == 1
         assert fake_playwright_factory.contexts_created == 2
         assert fake_playwright_factory.contexts_closed == 2
         await runtime.aclose()
         assert fake_playwright_factory.browser_closed is True
+
+    asyncio.run(_run())
+
+
+def test_init_rejects_security_policy_argument() -> None:
+    with pytest.raises(TypeError):
+        PlaywrightRuntime(
+            timeout_seconds=5,
+            concurrency=1,
+            max_html_bytes=10_000,
+            security_policy=allow_public_example,
+            factory=FakePlaywrightFactory(),
+        )
+
+
+def test_render_html_uses_per_call_security_policy() -> None:
+    async def _run() -> None:
+        runtime = PlaywrightRuntime(
+            timeout_seconds=5,
+            concurrency=1,
+            max_html_bytes=10_000,
+            factory=FakePlaywrightFactory(),
+        )
+        policy_a = UrlSecurityPolicy({"https://a.example/x"}, _public_resolver)
+        policy_b = UrlSecurityPolicy({"https://b.example/y"}, _public_resolver)
+
+        await runtime.render_html("https://a.example/x", security_policy=policy_a)
+        # 第二次调用换白名单：校验用的是这次传入的 policy_b，不是构造时留存的策略。
+        with pytest.raises(FetchSecurityError):
+            await runtime.render_html("https://a.example/x", security_policy=policy_b)
+        await runtime.aclose()
 
     asyncio.run(_run())

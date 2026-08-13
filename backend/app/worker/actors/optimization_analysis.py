@@ -10,9 +10,10 @@ from sqlalchemy.orm import Session
 
 import dramatiq
 
+from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.core.timezone import now_store
-from app.geo_generate.services.optimization_analysis import (
+from app.geo_generate.services.optimization.analysis import (
     enqueue_weekly_batch,
     run_analysis_pipeline,
 )
@@ -39,6 +40,15 @@ def _open_session() -> Session:
     return SessionLocal()
 
 
+def optimization_analysis_actor_time_limit_ms(settings: object | None = None) -> int:
+    """将秒级配置转为 Dramatiq time_limit（毫秒）。"""
+    cfg = settings if settings is not None else get_settings()
+    seconds = int(
+        getattr(cfg, "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS")
+    )
+    return seconds * 1000
+
+
 def _dispatch_analyze(analysis_id: int) -> None:
     analyze_optimization_analysis.send(analysis_id)
 
@@ -58,7 +68,11 @@ def run_optimization_analysis_batch() -> dict:
         db.close()
 
 
-@dramatiq.actor(queue_name="optimization_analysis", max_retries=0)
+@dramatiq.actor(
+    queue_name="optimization_analysis",
+    max_retries=0,
+    time_limit=optimization_analysis_actor_time_limit_ms(),
+)
 def analyze_optimization_analysis(analysis_id: int) -> None:
     """消费单项目分析：流水线内延迟构建默认理由生成器（生产路径）。"""
     try:

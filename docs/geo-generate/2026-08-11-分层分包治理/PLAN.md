@@ -4,6 +4,8 @@
 
 **契约真源:** [`SPEC.md`](./SPEC.md)
 
+> **执行后记（2026-08-12）：** Task 2 / Task 4 中「以 `agents/skeleton_prompts.py` 为骨架 Prompt 唯一事实源」的前提已过时——该文件已于提交 `26afaf1` 并入 `services/prompts.py`。按用户决策接受现状：`services/prompts.py` 为骨架 Agent Prompt 唯一事实源，`agents/skeleton_prompts.py` 不得复活；Task 4 拆分后 `services/prompts.py` 保留骨架段落、不删除。下述 Task 2 / Task 4 步骤中与这一决策相反的指令已在实际执行时按 [`SPEC.md`](./SPEC.md) 调整，最终实现以 SPEC 与 `backend/tests/geo_generate/test_layering_boundaries.py` 守护断言为准。
+
 **Goal:** 消除 `repositories/base.py` 死代码与 `agents/skeleton_prompts.py` 重复（P0）；修正 `schemas → services` 反向依赖并拆分 `services/prompts.py` 上帝模块到各消费域（P1-3/P1-4）；把 `article_generation` / `optimization` / `skeleton` 三组扁平文件收敛为子包（P1-5）。全程不改变对外行为。
 
 **Architecture:** 纯结构重构，无新增业务逻辑、无 DB/API 契约变化。每个任务遵循"先写/改分层守护测试证明当前结构违规（Red）→ 最小化迁移代码 → 测试转绿（Green）"的节奏；`test_layering_boundaries.py` 是贯穿全计划的常驻回归测试，逐任务追加断言。

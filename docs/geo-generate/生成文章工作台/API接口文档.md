@@ -106,7 +106,7 @@
 | --- | --- |
 | 待优化问题列表 | `GET .../optimization-issues`：有最新 `succeeded` 批次则返回其 issues；否则冷启动 `ensure`（零记录时异步建批）；broker 不可用时投影 `analysis_run_status=none`，**不抛** `50343` |
 | 人工优化分析 | `POST .../optimization-analysis-runs`：异步入队；进行中冲突 → `40948`；broker 不可用 **抛** `50343` |
-| 人工骨架分析 | `POST .../skeleton-analysis-runs`：异步入队；绕过间隔幂等；进行中冲突 → `40948`；broker 不可用 / 投递失败 → `50343` |
+| 人工骨架分析 | `POST .../skeleton-analysis-runs`：请求内同步 Stage A（冻结窗口 / Top N / 分类 task 清单并首轮分发），分类与组合异步；绕过间隔幂等；进行中冲突 → `40948`；broker 预检失败 → `50343` 零写入；不新增骨架 run 列表查询接口 |
 | 发布配置候选 | `POST .../article-config-candidates`：从骨架分析结果只读投影；无可用骨架 → `50346`；分析非成功 → `40946` |
 | 批量生成文章 | `POST .../generate-articles`：创建前复验后写 `pending` 文章并异步投递；写库前 broker 不可用 → `50343`；信源/类型失效 → `40947` |
 | 文章查询/编辑 | 列表/详情/保存已实装；仅 `completed` 可保存（否则 `40944`） |
@@ -177,9 +177,19 @@
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `id` | integer | 新建骨架 run ID |
-| `status` | string | 创建后为 `pending` |
+| `status` | string | 同步 Stage A 完成后的父状态：`running`（已提交分类清单，分类/组合异步）/ `succeeded`（窗口内无信源）/ `failed`（Stage A 受控失败） |
 | `window_start` | string | 分析窗口起点（约 `now-window_days`） |
 | `window_end` | string | 分析窗口终点（`now`） |
+| `source_count` | integer | 已冻结的 Top N 信源数（= 分类 task 数） |
+| `url_total` | integer | 这些信源的去重 URL 总数 |
+| `combo_total` | integer | 组合 task 数；初始化为 `0`，随分类成功递增 |
+| `combo_succeeded` | integer | 组合写出成功骨架数；POST 返回时通常为 `0` |
+| `combo_skipped` | integer | 组合业务跳过数（guide `skipped`，对应 task `succeeded`） |
+| `combo_failed` | integer | 组合执行失败数（lease 耗尽或未捕获基础设施失败；不写成功骨架） |
+| `initialization_elapsed_ms` | integer | 本请求内 Stage A 初始化耗时（毫秒，≥ 0） |
+| `error_message` | string/null | Stage A 失败时的脱敏 `error_summary.message`；成功为 `null`。不返回 task `error_summary` / `input_snapshot` |
+
+`partial_success` 是分类/组合全部终态后的父 run 终态（存在分类失败或 `combo_skipped`/`combo_failed`，且至少一条组合成功）；本接口成功返回时通常尚未到达该终态。本主题不新增骨架 run 列表查询接口。
 
 ### 2.6 ArticleListItem（文章列表项）
 
@@ -289,7 +299,7 @@
 | --- | --- | --- |
 | GET | `/projects/{project_id}/optimization-issues` | 查询待优化问题（含冷启动 ensure） |
 | POST | `/projects/{project_id}/optimization-analysis-runs` | 人工触发优化分析（异步） |
-| POST | `/projects/{project_id}/skeleton-analysis-runs` | 人工触发骨架分析（异步） |
+| POST | `/projects/{project_id}/skeleton-analysis-runs` | 人工触发骨架分析（同步 Stage A，分类/组合异步） |
 
 ### 3.2 创作闭环
 
@@ -416,7 +426,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/optimization-an
 
 | 项目 | 说明 |
 | --- | --- |
-| **接口名称** | 人工触发骨架分析（异步） |
+| **接口名称** | 人工触发骨架分析（同步 Stage A，分类/组合异步） |
 | **请求方式** | `POST` |
 | **接口路径** | `/api/geo-generate/projects/{project_id}/skeleton-analysis-runs` |
 
@@ -427,10 +437,12 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/optimization-an
 
 **行为要点：**
 
-- 绕过定时批次间隔天数幂等；创建 `pending` run 后投递 `skeleton_analysis` 队列。
+- 绕过定时批次间隔天数幂等。请求内同步完成 Stage A：冻结窗口 / Top N / `params`，提交全部分类 `geo_skeleton_task`，并首轮分发 `skeleton_task` 队列；**不等待**分类 LLM 与组合 Agent。
+- 成功 `status`：`running`（分类清单已提交）/ `succeeded`（窗口内无信源）/ `failed`（Stage A 受控失败，`error_message` 为脱敏摘要）。
 - 同项目已有 `pending`/`running` run → HTTP `409` / `40948`（`骨架分析任务执行中`），`data={"id","status"}`；不新建。
-- broker 预检失败 → `50343`，零写入；投递异常时将孤儿 `pending` 置 `failed`（库内 `error_summary.message=dispatch_failed`，JSON 四键；本接口响应不返回该字段）后再抛 `50343`。
-- 本接口不提供骨架 run 查询；联调可观察 worker 日志（前缀 `[骨架分析]`）或查库。
+- broker 预检失败 → `50343`，零写入、不创建 run。prepare 过程中单条发送失败不把已提交的 `running` run 改回失败，由 reconciliation 补投。
+- 本主题不新增骨架 run 列表查询接口；联调可用本响应计数、worker 日志（前缀 `[骨架分析]`）或查库。下游继续使用最新 `succeeded` / `partial_success` run（新 run `running` 时仍指向上一可用快照）。`partial_success` 含分类失败或 `combo_skipped` / `combo_failed`，且至少一条组合成功。
+- 建议客户端 timeout **≥ 60 秒**。本请求只做引用聚合 SQL 与分类清单提交，不含分类 LLM / 抓取；生产 Stage A 墙钟需上线后用真实 PostgreSQL 观察。
 
 **错误码：** `40400`、`40948`、`50343`、`422`、`40101`。
 
@@ -438,6 +450,29 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/optimization-an
 
 ```bash
 curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/skeleton-analysis-runs"
+```
+
+**成功响应示例（有信源，分类/组合尚未执行）：**
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "id": 1201,
+    "status": "running",
+    "window_start": "2026-07-14T10:00:00",
+    "window_end": "2026-08-13T10:00:00",
+    "source_count": 20,
+    "url_total": 180,
+    "combo_total": 0,
+    "combo_succeeded": 0,
+    "combo_skipped": 0,
+    "combo_failed": 0,
+    "initialization_elapsed_ms": 420,
+    "error_message": null
+  }
+}
 ```
 
 ---
@@ -675,7 +710,9 @@ curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/articles/9"
 - `GET .../optimization-issues` 冷启动遇到 broker 不可用时**不抛** `50343`，改为 `analysis_run_status=none`。
 - `POST .../generate-articles` 仅在写库前 broker 不可用时返回 `50343` 且零写入；创建成功后文章由 Worker 异步生成。
 - `POST .../optimization-analysis-runs` 与 `POST .../skeleton-analysis-runs` 在进行中冲突时返回 `40948`（HTTP 409）。
+- `POST .../skeleton-analysis-runs` 仅 broker 预检失败返回 `50343` 且零写入；请求内同步 Stage A，分类/组合异步，不在本请求内等待父终态。
 - 本期未提供失败文章人工重试、取消/终止、发布到信源平台等能力。
+- 本期不新增骨架 run 列表查询接口。
 
 ---
 

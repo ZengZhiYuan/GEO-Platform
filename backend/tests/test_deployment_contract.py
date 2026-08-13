@@ -33,6 +33,7 @@ def assert_background_restarts_are_required(jenkinsfile: str, deploy_stage: str)
     assert "restartServices" in deploy_stage
     assert "worker-analytics-cache" in deploy_stage
     assert "worker-geo-generate" in deploy_stage
+    assert "worker-skeleton-task" in deploy_stage
     assert "RESTART_BACKGROUND_SERVICES" in deploy_stage
     assert "check_no_running_geo_tasks" in deploy_stage
     assert "docker compose stop $RESTART_BACKGROUND_SERVICES" in deploy_stage
@@ -84,7 +85,8 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "  worker:" not in compose
     assert "worker-optimization-analysis:" not in compose
     assert "worker-skeleton-analysis:" not in compose
-    assert compose.count("image: geo-platform-backend") == 8
+    assert "worker-skeleton-task:" in compose
+    assert compose.count("image: geo-platform-backend") == 9
     assert "postgres:" not in compose
     assert "redis:" not in compose
     assert "env_file:" in compose
@@ -117,6 +119,8 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "${ANALYTICS_CACHE_WORKER_THREADS:-1}" in compose
     assert "${GEO_GENERATE_WORKER_PROCESSES:-1}" in compose
     assert "${GEO_GENERATE_WORKER_THREADS:-1}" in compose
+    assert "${GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES:-2}" in compose
+    assert "${GEO_GENERATE_SKELETON_TASK_WORKER_THREADS:-1}" in compose
     assert "python -m app.scheduler.main" in compose
     assert "REPORT_STORAGE_DIR=/app/backend/data/reports" in compose
     assert "reports_data:/app/backend/data/reports" in compose
@@ -133,6 +137,7 @@ def test_compose_enables_init_reaper_for_backend_services():
         "worker-report",
         "worker-analytics-cache",
         "worker-geo-generate",
+        "worker-skeleton-task",
         "scheduler",
     ):
         pattern = rf"(?ms)^  {service_name}:\n(?:(?!^  [a-zA-Z0-9_-]+:).)*?^    init: true$"
@@ -484,6 +489,50 @@ def test_compose_has_geo_generate_worker():
     assert "app.worker.actors.skeleton_analysis" in compose
     assert "app.worker.actors.article_generation" in compose
     assert "-Q optimization_analysis skeleton_analysis article_generation" in compose
+
+
+def test_compose_has_skeleton_task_worker():
+    compose = read_root_file("docker-compose.yml")
+    assert "worker-skeleton-task:" in compose
+    assert "-Q skeleton_task" in compose
+    assert "dramatiq app.worker.actors.skeleton_analysis" in compose
+    assert "${GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES:-2}" in compose
+    assert "${GEO_GENERATE_SKELETON_TASK_WORKER_THREADS:-1}" in compose
+    assert "-Q optimization_analysis skeleton_analysis article_generation" in compose
+    assert "DRAMATIQ_BROKER=${DRAMATIQ_BROKER:-redis}" in compose
+    assert "DRAMATIQ_BROKER=stub" not in compose
+    assert (
+        "-Q optimization_analysis skeleton_analysis article_generation skeleton_task"
+        not in compose
+    )
+
+
+def test_env_example_documents_skeleton_task_settings_and_compose_vars():
+    env_example = read_root_file(".env.example")
+    for name in (
+        "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS=900",
+        "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS=1200",
+        "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS=1800",
+        "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS=2100",
+        "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS=2",
+        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS=60",
+        "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE=200",
+        "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE=50",
+        "GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES=2",
+        "GEO_GENERATE_SKELETON_TASK_WORKER_THREADS=1",
+    ):
+        assert name in env_example
+    assert "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY" not in env_example
+    assert "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS" not in env_example
+    assert "确定性" in env_example
+    assert "Playwright" in env_example
+
+
+def test_readme_starts_skeleton_workers_before_scheduler_and_api():
+    readme = read_root_file("README.md")
+    assert "worker-skeleton-task" in readme
+    assert "worker-geo-generate" in readme
+    assert "先 worker-geo-generate 与 worker-skeleton-task，再 Scheduler，最后切 API" in readme
 
 
 def test_runtime_does_not_download_playwright_browser():

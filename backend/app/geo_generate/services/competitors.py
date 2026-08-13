@@ -34,7 +34,7 @@ from app.geo_generate.services.llm import (
     GenerateLlmNotConfiguredError,
 )
 from app.geo_generate.services.oss_confirmation import commit_after_oss_delete
-from app.geo_generate.services.prompts import (
+from app.geo_generate.services.competitor_prompt import (
     COMPETITOR_ALIAS_SYSTEM_PROMPT,
     build_competitor_alias_user_prompt,
 )
