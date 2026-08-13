@@ -143,6 +143,32 @@ async def test_supports_sync_operation() -> None:
 
 
 @pytest.mark.anyio
+async def test_supports_sync_operation_retryable_error_then_success() -> None:
+    """sync operation 首轮抛 retryable 错误，第二轮成功后返回并按退避 sleep。
+
+    该分支依赖 helper 对 sync 返回值逐轮 awaitable 判定；一旦改为只 await
+    首轮或误判 sync 结果，此用例会立即失败。
+    """
+    sleep = _SleepRecorder()
+    attempts = 0
+
+    def operation() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise _retryable()
+        return "ok"
+
+    result = await run_llm_with_transport_retry(
+        operation, max_attempts=3, sleep=sleep
+    )
+
+    assert result == "ok"
+    assert attempts == 2
+    assert sleep.calls == [2.0]
+
+
+@pytest.mark.anyio
 async def test_unrelated_exception_propagates_without_retry() -> None:
     sleep = _SleepRecorder()
     attempts = 0
