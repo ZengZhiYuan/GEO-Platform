@@ -22,6 +22,21 @@ from app.geo_monitoring.services.observation_scope import ObservationScope
 
 RankingScope = Literal["configured", "all"]
 
+_COLLECTION_SOURCE_MOLIZHISHU = "molizhishu"
+
+
+def ranking_scope_for_collection_source(
+    collection_source: str | None,
+) -> RankingScope:
+    """Map a run collection_source to comprehensive-ranking pool.
+
+    Molizhishu runs rank all observed brands (including provider-only).
+    Official / missing / unknown sources rank only configured brands.
+    """
+    if collection_source == _COLLECTION_SOURCE_MOLIZHISHU:
+        return "all"
+    return "configured"
+
 
 def build_comprehensive_ranking(
     db: Session,

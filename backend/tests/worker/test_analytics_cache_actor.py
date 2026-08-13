@@ -320,7 +320,7 @@ def test_reverse_order_same_day_runs_only_new_revision_key_wins(
             window_days=7,
             revision="",
             endpoint="dashboard_overview",
-            params={"shape": "overview_preview_v2"},
+            params={"shape": "overview_preview_v3"},
             data_fingerprint=scope.data_fingerprint,
             scope_meta_fingerprint=scope.scope_meta_fingerprint,
         )
@@ -605,7 +605,7 @@ def test_warm_non_shanghai_timezone_selects_local_day_and_matches_api_key(
             window_days=7,
             revision="",
             endpoint="dashboard_overview",
-            params={"shape": "overview_preview_v2"},
+            params={"shape": "overview_preview_v3"},
             data_fingerprint=scope.data_fingerprint,
             scope_meta_fingerprint=scope.scope_meta_fingerprint,
         )

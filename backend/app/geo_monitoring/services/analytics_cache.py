@@ -97,7 +97,7 @@ CanonicalWindowDays = Literal[7, 30]
 
 # §4.1 标准页面默认参数；非此集合则绕过缓存。
 _CANONICAL_ENDPOINT_PARAMS: dict[str, dict[str, Any]] = {
-    "dashboard_overview": {"shape": "overview_preview_v2"},
+    "dashboard_overview": {"shape": "overview_preview_v3"},
     "competitor_analysis": {"brand_scope": "top5"},
     "competitor_global_rank": {"page": 1, "page_size": 20},
     "conversation_questions": {
