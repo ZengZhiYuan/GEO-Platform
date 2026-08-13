@@ -7,8 +7,8 @@ from typing import Any
 
 from app.geo_generate.article_types import SKELETON_ARTICLE_TYPES
 from app.geo_generate.services.llm import GenerateLlmError
-from app.geo_generate.services.skeleton_citations import CitedUrl, SourceGroup
-from app.geo_generate.services.skeleton_classification import (
+from app.geo_generate.services.skeleton.citations import CitedUrl, SourceGroup
+from app.geo_generate.services.skeleton.classification import (
     ClassificationBatchOutput,
     classify_source_urls,
 )

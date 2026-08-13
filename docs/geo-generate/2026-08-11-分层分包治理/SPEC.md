@@ -14,11 +14,11 @@
 ### 2.1 包含
 
 - **P0-1** 删除 `repositories/base.py`（死代码 + 断链 import，无任何调用方）。
-- **P0-2** 消除骨架 Agent Prompt 重复：以 `agents/skeleton_prompts.py`（与 `skeleton_agent.py` 同包，位置正确）为唯一事实源；删除 `services/prompts.py` 中的重复定义；修正 `agents/skeleton_agent.py`、`services/skeleton_pipeline.py` 的错误引用路径。
+- **P0-2** 消除骨架 Agent Prompt 重复：**2026-08-12 决策调整**——本计划撰写时假设 `agents/skeleton_prompts.py` 为唯一事实源，但该文件已于 2026-08-11 提交 `26afaf1` 并入 `services/prompts.py`（同一收口方向已消除重复）。按用户决策接受现状：以 `services/prompts.py` 为唯一事实源，`agents/skeleton_prompts.py` 不得复活；`agents/skeleton_agent.py`、`services/skeleton_pipeline.py` 的 import 保持指向 `services.prompts` 不变。
 - **P1-3** 消除 `schemas → services` 反向依赖：把纯投影函数 `project_error_summary_message` 从 `services/error_summary.py` 移入 `schemas/common.py`；`services/error_summary.py` 中其余函数（`build_error_summary`、`legacy_text_to_error_summary` 等）保持不变，因其只被 `services` 层消费，不构成反向依赖。
-- **P1-4** 拆分 `services/prompts.py`：按消费域把 Prompt 文案与拼装函数分别归位到 `article_generation_prompt.py`、`optimization_reason_prompt.py`（已存在，当前只做转发）、新增的 `knowledge_prompt.py`、`competitor_prompt.py`、`skeleton_classification.py`；拆分完成后删除 `services/prompts.py`。
+- **P1-4** 拆分 `services/prompts.py`：按消费域把 Prompt 文案与拼装函数分别归位到 `article_generation_prompt.py`、`optimization_reason_prompt.py`（已存在，当前只做转发）、新增的 `knowledge_prompt.py`、`competitor_prompt.py`、`skeleton_classification.py`；骨架 Agent 段落按决策保留在 `services/prompts.py`（不删除该文件，其余 5 个子域段落全部迁出）。
 - **P1-5** 把 `article_generation` / `optimization` / `skeleton` 三组已拆散的多文件收敛为 Python 子包：`services/article_generation/`、`services/optimization/`、`services/skeleton/`（具体映射见第 4 节）。
-- 新增分层守护测试（fitness function），覆盖上述问题的回归防护：`schemas` 不得导入 `services`；`services/prompts.py`／`repositories/base.py`／`agents/skeleton_prompts.py` 与其重复体不得同时存在两份骨架 Prompt 定义。
+- 新增分层守护测试（fitness function），覆盖上述问题的回归防护：`repositories/base.py` 已删除且不得复活；`agents/skeleton_prompts.py` 不得存在（骨架 Prompt 唯一事实源在 `services/prompts.py`）；`schemas` 不得导入 `services`；`services/prompts.py` 仅含骨架 Agent 段落，不得重新聚合其余 5 个子域；三组文件保持子包形态。
 - 同步受影响的 import 路径：`api/`、`worker/actors/`、`scripts/`、`tests/geo_generate/` 中所有引用旧模块路径的位置。
 
 ### 2.2 不包含
@@ -33,7 +33,7 @@
 
 | 决策点 | 结论 |
 | --- | --- |
-| 骨架 Agent Prompt 唯一事实源 | `agents/skeleton_prompts.py`（与 `skeleton_agent.py` 同包）；删除 `services/prompts.py` 中的重复定义，不保留转发 |
+| 骨架 Agent Prompt 唯一事实源 | `services/prompts.py`（按 2026-08-12 用户决策接受现状；`agents/skeleton_prompts.py` 已于 `26afaf1` 并入 services 侧，不得复活） |
 | `project_error_summary_message` 归属 | 移入 `schemas/common.py`（供 `ErrorSummaryApi` Annotated 校验器直接使用，不再跨层引用 `services`） |
 | `services/prompts.py` 拆分粒度 | 已有伴生 `_prompt.py` 文件（`article_generation_prompt.py`、`optimization_reason_prompt.py`）的域，内容直接并入；无伴生文件的域（AI 归纳、竞品别名）新增伴生 `_prompt.py` 文件；骨架 URL 分类内容并入 `skeleton_classification.py`（该文件本身即分类唯一实现，无需再拆文件） |
 | `article_generation` / `optimization` / `skeleton` 子包化 | 转为真正的 Python 子包，文件按第 4 节映射迁移；不做能力变更 |
@@ -48,7 +48,7 @@
 | 旧路径 | 处理 |
 | --- | --- |
 | `repositories/base.py` | 删除 |
-| `services/prompts.py`（骨架 Agent 部分：`_SYSTEM_PROMPT_TEMPLATE`、`build_skeleton_system_prompt` 等 4 个函数、`SKELETON_PROMPT_VERSION`） | 删除，改为消费 `agents/skeleton_prompts.py` |
+| `services/prompts.py`（骨架 Agent 部分：`_SYSTEM_PROMPT_TEMPLATE`、`build_skeleton_system_prompt` 等 4 个函数、`SKELETON_PROMPT_VERSION`） | 保留为唯一事实源（按 2026-08-12 用户决策），其余 5 个子域段落迁出 |
 | `services/error_summary.py::project_error_summary_message` | 移入 `schemas/common.py` |
 
 ### 4.2 P1-4 Prompt 拆分归位
@@ -60,9 +60,9 @@
 | 优化理由（`OPTIMIZATION_REASON_*`、`ReasonPrompt`、`build_reason_prompts`、`build_reason_retry_user_prompt`、`check_reason_prompt_length`） | 并入 `services/optimization_reason_prompt.py`（子包化后为 `services/optimization/reason_prompt.py`） | `services/optimization_reason.py` |
 | 文章生成（`ARTICLE_GENERATION_*`、`ArticleGenerationPrompts`、`build_article_generation_prompts`） | 并入 `services/article_generation_prompt.py`（子包化后为 `services/article_generation/prompt.py`） | `services/article_generation.py` |
 | 骨架 URL 分类（`CLASSIFICATION_*`、`build_classification_*`） | 并入 `services/skeleton_classification.py`（子包化后为 `services/skeleton/classification.py`） | 同文件内部 |
-| 骨架 Agent（见 4.1） | 保留在 `agents/skeleton_prompts.py`，删除 `services/prompts.py` 中的重复 | `agents/skeleton_agent.py`、`services/skeleton_pipeline.py`（子包化后为 `services/skeleton/pipeline.py`） |
+| 骨架 Agent（见 4.1） | 保留在 `services/prompts.py`（唯一事实源），`agents/skeleton_prompts.py` 不得复活 | `agents/skeleton_agent.py`、`services/skeleton/pipeline.py`（子包化后） |
 
-拆分完成、`services/prompts.py` 清空后删除该文件。
+拆分完成：`services/prompts.py` 仅保留骨架 Agent 段落，其余 5 个子域段落全部迁出，该文件不删除。
 
 ### 4.3 P1-5 子包化
 
@@ -83,7 +83,7 @@
 
 ## 5. 验收
 
-1. `git grep` 确认以下路径在代码库中不再出现：`repositories.base`（geo_generate 下）、`services.prompts`、`services.article_generation_context`、`services.article_generation_prompt`（作为独立顶层模块）、`services.optimization_analysis`、`services.optimization_reason`、`services.optimization_reason_evidence`、`services.optimization_reason_prompt`（作为独立顶层模块）、`services.skeleton_pipeline`、`services.skeleton_citations`、`services.skeleton_classification`（作为独立顶层模块）。
+1. `git grep` 确认以下路径在代码库中不再出现：`repositories.base`（geo_generate 下）、`services.article_generation_context`、`services.article_generation_prompt`（作为独立顶层模块）、`services.optimization_analysis`、`services.optimization_reason`、`services.optimization_reason_evidence`、`services.optimization_reason_prompt`（作为独立顶层模块）、`services.skeleton_pipeline`、`services.skeleton_citations`、`services.skeleton_classification`（作为独立顶层模块）。`services.prompts` 仅允许骨架域消费方（`agents/skeleton_agent.py`、`services/skeleton/pipeline.py` 及对应测试）引用，其余 5 个子域不得再引用。
 2. `SKELETON_PROMPT_VERSION`、`OPTIMIZATION_REASON_SYSTEM_PROMPT`、`ARTICLE_GENERATION_SYSTEM_PROMPT`、`CLASSIFICATION_PROMPT_VERSION` 等常量在全仓库只有一处定义。
 3. 新增 `test_layering_boundaries.py` 全绿，且能在还原任一问题时转红（人工验证一次即可，不必保留验证脚本）。
 4. `backend/tests/geo_generate`、`backend/tests/worker`、`backend/tests/scheduler`、`backend/scripts/` 相关脚本导入检查全部通过，无 `ImportError`/`ModuleNotFoundError`。

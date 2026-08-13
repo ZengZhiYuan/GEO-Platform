@@ -9,9 +9,9 @@ from typing import Protocol
 from app.core.config import Settings, get_settings
 from app.core.exceptions import BusinessException
 from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
-from app.geo_generate.services.optimization_reason_prompt import ReasonModelOutput
-from app.geo_generate.services.prompts import (
+from app.geo_generate.services.optimization.reason_prompt import (
     OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
+    ReasonModelOutput,
     ReasonPromptBuildError,
     build_reason_prompts,
 )

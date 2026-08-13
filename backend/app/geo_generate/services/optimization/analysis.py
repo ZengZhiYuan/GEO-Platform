@@ -31,11 +31,11 @@ from app.geo_generate.services.error_summary import (
     build_error_summary,
 )
 from app.geo_generate.services.llm import GenerateLlmError
-from app.geo_generate.services.optimization_reason import (
+from app.geo_generate.services.optimization.reason import (
     OptimizationReasonGenerator,
     build_default_optimization_reason_generator,
 )
-from app.geo_generate.services.optimization_reason_evidence import (
+from app.geo_generate.services.optimization.reason_evidence import (
     ReasonEvidenceBundle,
     load_optimization_reason_evidence,
 )
@@ -842,7 +842,7 @@ def build_diagnostic_error_summary(
 
 def _validation_codes_from_exc(exc: BaseException) -> list[str]:
     """从异常链提取优化理由校验码（不去重顺序外的噪声）。"""
-    from app.geo_generate.services.optimization_reason_prompt import (
+    from app.geo_generate.services.optimization.reason_prompt import (
         ReasonOutputValidationError,
     )
 

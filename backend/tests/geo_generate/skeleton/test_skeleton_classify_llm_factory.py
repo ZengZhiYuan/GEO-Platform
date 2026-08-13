@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from app.core.llm_failure_log import LLMFailureSource
-from app.geo_generate.services import skeleton_pipeline as pipeline
+from app.geo_generate.services.skeleton import pipeline as pipeline
 from app.geo_generate.services.llm import GenerateLlm
 
 

@@ -12,7 +12,7 @@ import dramatiq
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.geo_generate.services.skeleton_pipeline import (
+from app.geo_generate.services.skeleton.pipeline import (
     enqueue_skeleton_batch,
     run_skeleton_pipeline,
 )

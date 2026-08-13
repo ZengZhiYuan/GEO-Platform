@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.response import success
 from app.geo_generate.schemas.articles import SkeletonAnalysisRunResponse
-from app.geo_generate.services.skeleton_pipeline import trigger_manual_skeleton_run
+from app.geo_generate.services.skeleton.pipeline import trigger_manual_skeleton_run
 
 router = APIRouter()
 

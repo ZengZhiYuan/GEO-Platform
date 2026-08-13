@@ -7,7 +7,7 @@ import logging
 import pytest
 from apscheduler.schedulers.background import BackgroundScheduler
 
-from app.geo_generate.services.skeleton_pipeline import SkeletonBatchEnqueueResult
+from app.geo_generate.services.skeleton.pipeline import SkeletonBatchEnqueueResult
 from app.scheduler import jobs as scheduler_jobs
 from app.worker.actors import skeleton_analysis as actor_module
 

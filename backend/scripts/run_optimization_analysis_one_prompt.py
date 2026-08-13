@@ -29,7 +29,7 @@ from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
 from app.geo_generate.repositories import optimization_analyses as analysis_repo
 from app.geo_generate.services.error_summary import build_error_summary
-from app.geo_generate.services.optimization_analysis import (
+from app.geo_generate.services.optimization.analysis import (
     OptimizationReasonGenerationError,
     _build_issue_row,
     _build_reason_context,
@@ -40,10 +40,10 @@ from app.geo_generate.services.optimization_analysis import (
     publish_succeeded,
     select_analysis_scope,
 )
-from app.geo_generate.services.optimization_reason import (
+from app.geo_generate.services.optimization.reason import (
     build_default_optimization_reason_generator,
 )
-from app.geo_generate.services.optimization_reason_evidence import (
+from app.geo_generate.services.optimization.reason_evidence import (
     load_optimization_reason_evidence,
 )
 from app.geo_generate.services.scope import require_target_brand

@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 
 from app.core.exceptions import BusinessException
 from app.geo_generate.models import SkeletonAnalysisRun
-from app.geo_generate.services import skeleton_pipeline as pipeline
+from app.geo_generate.services.skeleton import pipeline as pipeline
 from app.geo_monitoring.models import MonitorProject
 
 

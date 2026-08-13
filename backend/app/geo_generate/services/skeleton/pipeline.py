@@ -32,17 +32,15 @@ from app.geo_generate.services.prompts import SKELETON_PROMPT_VERSION
 from app.geo_generate.article_types import get_skeleton_article_type
 from app.geo_generate.models import SkeletonAnalysisRun
 from app.geo_generate.repositories import skeleton as skeleton_repo
-from app.geo_generate.services.error_summary import (
-    build_error_summary,
-    project_error_summary_message,
-)
+from app.geo_generate.schemas.common import project_error_summary_message
+from app.geo_generate.services.error_summary import build_error_summary
 from app.geo_generate.services.llm import GenerateLlm
-from app.geo_generate.services.skeleton_citations import (
+from app.geo_generate.services.skeleton.citations import (
     CitedUrl,
     SourceGroup,
     load_top_source_groups,
 )
-from app.geo_generate.services.skeleton_classification import (
+from app.geo_generate.services.skeleton.classification import (
     CLASSIFICATION_PROMPT_VERSION,
     classify_source_urls,
 )

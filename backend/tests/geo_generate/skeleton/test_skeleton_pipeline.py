@@ -17,12 +17,12 @@ from app.geo_generate.models import (
     SkeletonUrlClassification,
 )
 from app.geo_generate.repositories import skeleton as skeleton_repo
-from app.geo_generate.services import skeleton_pipeline as pipeline_mod
-from app.geo_generate.services.skeleton_citations import CitedUrl, SourceGroup
-from app.geo_generate.services.skeleton_classification import (
+from app.geo_generate.services.skeleton import pipeline as pipeline_mod
+from app.geo_generate.services.skeleton.citations import CitedUrl, SourceGroup
+from app.geo_generate.services.skeleton.classification import (
     CLASSIFICATION_PROMPT_VERSION,
 )
-from app.geo_generate.services.skeleton_pipeline import (
+from app.geo_generate.services.skeleton.pipeline import (
     _url_hash,
     create_skeleton_run,
     run_skeleton_pipeline,
@@ -325,7 +325,7 @@ def test_pipeline_emits_stage_progress_logs(
         counter=external_call_counter,
     )
 
-    with caplog.at_level("INFO", logger="app.geo_generate.services.skeleton_pipeline"):
+    with caplog.at_level("INFO", logger="app.geo_generate.services.skeleton.pipeline"):
         run_skeleton_pipeline(
             session_factory=session_factory,
             run_id=pending_run.id,

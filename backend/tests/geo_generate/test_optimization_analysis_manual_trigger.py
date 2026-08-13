@@ -10,7 +10,7 @@ from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
 from app.geo_generate.models import OptimizationAnalysis
 from app.geo_generate.repositories import optimization_analyses
-from app.geo_generate.services import optimization_analysis as opt_service
+from app.geo_generate.services.optimization import analysis as opt_service
 from tests.geo_generate.optimization_analysis_factories import seed_project_graph
 
 
