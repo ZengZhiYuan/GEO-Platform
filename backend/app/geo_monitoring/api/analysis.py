@@ -25,7 +25,8 @@ from app.core.response import paginate, success
 
 from app.geo_monitoring.services.analysis import AgentExecution, build_agent_llm_config
 
-from app.geo_monitoring.services.runs import RUN_TERMINAL_STATUSES, get_run
+from app.geo_monitoring.services.collection_backfill import collection_backfill_is_active
+from app.geo_monitoring.services.runs import RUN_TERMINAL_STATUSES, get_run_for_update
 
 from app.worker.actors.analysis import analyze_run
 
@@ -91,7 +92,7 @@ def trigger_run_analysis(
 
 ) -> dict:
 
-    run = get_run(db, run_id)
+    run = get_run_for_update(db, run_id)
 
 
 
@@ -116,6 +117,20 @@ def trigger_run_analysis(
             message="分析正在进行中，请勿重复触发",
 
             code=40911,
+
+            status_code=409,
+
+        )
+
+
+
+    if collection_backfill_is_active(run):
+
+        raise BusinessException(
+
+            message="采集补录正在进行，暂不可触发分析",
+
+            code=40914,
 
             status_code=409,
 

@@ -21,8 +21,18 @@ from starlette.responses import JSONResponse, Response
 from app.api.router import api_router
 from app.core.config import handle_nacos_config_change, settings
 from app.core.exceptions import register_exception_handlers
-from app.core.logging import configure_logging, new_request_id, request_id_var
+from app.core.logging import (
+    configure_logging,
+    log_http_request,
+    new_request_id,
+    request_id_var,
+)
 from app.core.nacos_config import NacosConfigWatcher, NacosReadinessProbe
+from app.core.request_logging import (
+    capture_request_body,
+    complete_request_snapshot,
+    parse_sensitive_field_names,
+)
 from app.core.readiness import check_nacos_ready, check_platform_runtime_diagnostics, check_readiness
 from app.core.response import success
 from app.core.security import bind_request, reset_request_binding
@@ -74,15 +84,68 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         token = request_id_var.set(request_id)
         bind_request(request)
         started = time.perf_counter()
+        # 仅记录 /api 前缀下受支持方法的业务请求；OPTIONS、/docs、/openapi.json
+        # 和非 API 路径只保留既有 request context 行为，不采集入参。
+        # 以 API_PREFIX + "/" 为边界匹配，避免 /api-not-a-route 这类同名前缀误记录。
+        request_path = request.url.path
+        should_log = (
+            settings.HTTP_REQUEST_LOG_ENABLED
+            and (
+                request_path == settings.API_PREFIX
+                or request_path.startswith(f"{settings.API_PREFIX}/")
+            )
+            and request.method in {"GET", "POST", "PUT", "PATCH", "DELETE"}
+        )
+        sensitive_field_names = parse_sensitive_field_names(
+            settings.HTTP_REQUEST_LOG_SENSITIVE_FIELDS
+        ) if should_log else frozenset()
+        body_snapshot = (
+            await capture_request_body(
+                request,
+                max_body_chars=settings.HTTP_REQUEST_LOG_MAX_BODY_CHARS,
+                max_capture_bytes=settings.HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES,
+                sensitive_field_names=sensitive_field_names,
+            )
+            if should_log
+            else None
+        )
+        status_code = 500
         try:
             response = await call_next(request)
+            status_code = response.status_code
+            response.headers["X-Request-ID"] = request_id
+            response.headers["X-Response-Time-Ms"] = str(
+                int((time.perf_counter() - started) * 1000)
+            )
+            return response
         finally:
+            if body_snapshot is not None:
+                try:
+                    snapshot = complete_request_snapshot(
+                        request,
+                        body_snapshot,
+                        sensitive_field_names=sensitive_field_names,
+                    )
+                    log_http_request(
+                        {
+                            "method": request.method,
+                            "path": request.url.path,
+                            "route": snapshot.route,
+                            "path_params": snapshot.path_params,
+                            "query_params": snapshot.query_params,
+                            "body_type": snapshot.body_type,
+                            "body": snapshot.body,
+                            "files": snapshot.files,
+                            "status_code": status_code,
+                            "duration_ms": int(
+                                (time.perf_counter() - started) * 1000
+                            ),
+                        }
+                    )
+                except Exception:
+                    logger.exception("http request logging failed")
             reset_request_binding()
             request_id_var.reset(token)
-        duration_ms = int((time.perf_counter() - started) * 1000)
-        response.headers["X-Request-ID"] = request_id
-        response.headers["X-Response-Time-Ms"] = str(duration_ms)
-        return response
 
 
 # 创建并配置 FastAPI 应用实例（中间件、路由、探针）
