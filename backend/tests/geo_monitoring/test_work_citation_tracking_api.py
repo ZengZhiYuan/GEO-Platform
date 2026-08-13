@@ -11,7 +11,7 @@ import openpyxl
 import pytest
 import xlrd
 import xlwt
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.id_generator_runtime import next_segment_id
 from app.core.exceptions import BusinessException
@@ -100,7 +100,31 @@ def _create_work(client, project_id: int, *, url: str, title: str = "测试文�
     body = response.json()
     assert body["code"] == 0, body
     assert body["data"]["created_count"] == 1
+    assert body["data"]["total_count"] == 1
     return body["data"]["items"][0]
+
+
+def _assert_create_skip_summary(
+    data: dict,
+    *,
+    total_count: int,
+    created_count: int,
+    already_exists: int = 0,
+    duplicate: int = 0,
+    invalid: int = 0,
+    summary_text: str,
+) -> None:
+    skipped_count = already_exists + duplicate + invalid
+    assert data["total_count"] == total_count
+    assert data["created_count"] == created_count
+    assert data["skipped_count"] == skipped_count
+    assert data["skipped"] == {
+        "already_exists": already_exists,
+        "duplicate": duplicate,
+        "invalid": invalid,
+    }
+    assert data["summary_text"] == summary_text
+    assert len(data["items"]) == created_count
 
 
 def _create_project(
@@ -401,9 +425,180 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
             ]
         },
     )
-    assert duplicate.status_code == 409
-    assert duplicate.json()["code"] == 40944
-    assert duplicate.json()["data"]["errors"][0]["reason"] == "duplicate_in_project"
+    assert duplicate.status_code == 200
+    body = duplicate.json()
+    assert body["code"] == 0, body
+    _assert_create_skip_summary(
+        body["data"],
+        total_count=1,
+        created_count=0,
+        already_exists=1,
+        summary_text="共 1 条，本次导入 0 条（已存在 1）",
+    )
+
+
+def test_batch_skips_duplicate_existing_and_invalid_rows(client, project_id) -> None:
+    """Break caught: a single invalid/duplicate/existing row still fails the whole batch."""
+    _create_work(
+        client,
+        project_id,
+        url="https://example.com/already-tracked",
+        title="库中已有",
+    )
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {"title": "保留首次", "url": "https://example.com/keep-first"},
+                {"title": "同URL不同标题", "url": "https://example.com/keep-first"},
+                {"title": "同URL同标题", "url": "https://example.com/keep-first"},
+                {"title": "", "url": "https://example.com/missing-title"},
+                {"title": "缺链接", "url": ""},
+                {"title": "非法链接", "url": "not-a-url"},
+                {"title": "x" * 256, "url": "https://example.com/overlong-title"},
+                {
+                    "title": "库中已有",
+                    "url": "https://example.com/already-tracked",
+                },
+                {"title": "合法第二件", "url": "https://example.com/second-kept"},
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    data = body["data"]
+    _assert_create_skip_summary(
+        data,
+        total_count=9,
+        created_count=2,
+        already_exists=1,
+        duplicate=2,
+        invalid=4,
+        summary_text="共 9 条，本次导入 2 条（已存在 1，重复 2，无效 4）",
+    )
+    assert [item["source_url"] for item in data["items"]] == [
+        "https://example.com/keep-first",
+        "https://example.com/second-kept",
+    ]
+    assert data["items"][0]["title"] == "保留首次"
+    assert data["items"][0]["row_no"] == 1
+    assert data["items"][1]["row_no"] == 9
+
+
+def test_batch_skips_overlong_url_and_keeps_valid_row(client, project_id) -> None:
+    overlong = "https://example.com/" + ("a" * 2048)
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {"title": "超长链接", "url": overlong},
+                {"title": "保留", "url": "https://example.com/kept-after-overlong"},
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    _assert_create_skip_summary(
+        body["data"],
+        total_count=2,
+        created_count=1,
+        invalid=1,
+        summary_text="共 2 条，本次导入 1 条（无效 1）",
+    )
+
+
+def test_batch_all_skipped_rows_still_succeeds(
+    client, session_factory, project_id, monkeypatch
+) -> None:
+    _create_work(
+        client,
+        project_id,
+        url="https://example.com/only-existing",
+        title="已有",
+    )
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("all-skipped batch must not load analytics or enqueue")
+
+    monkeypatch.setattr(
+        work_citation_tracking,
+        "_load_work_analytics",
+        fail_if_called,
+    )
+    monkeypatch.setattr(work_citation_tracking, "get_settings", fail_if_called)
+
+    with session_factory() as db:
+        work_count_before = db.scalar(select(func.count()).select_from(TrackedWork))
+        alias_count_before = db.scalar(
+            select(func.count()).select_from(TrackedWorkUrlAlias)
+        )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {"title": "已有", "url": "https://example.com/only-existing"},
+                {"title": "已有重复", "url": "https://example.com/only-existing"},
+                {"title": "", "url": "https://example.com/bad"},
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    _assert_create_skip_summary(
+        body["data"],
+        total_count=3,
+        created_count=0,
+        already_exists=1,
+        duplicate=1,
+        invalid=1,
+        summary_text="共 3 条，本次导入 0 条（已存在 1，重复 1，无效 1）",
+    )
+    assert body["data"]["items"] == []
+    assert body["data"]["link_check_queued"] is False
+
+    with session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(TrackedWork)) == (
+            work_count_before
+        )
+        assert db.scalar(select(func.count()).select_from(TrackedWorkUrlAlias)) == (
+            alias_count_before
+        )
+
+
+def test_batch_rejects_missing_work_fields(client, project_id) -> None:
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={"items": [{"url": "https://example.com/missing-title-key"}]},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["code"] == 422
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("title", None),
+        ("title", 123),
+        ("url", None),
+        ("url", False),
+    ],
+)
+def test_batch_rejects_non_string_work_fields(client, project_id, field, value) -> None:
+    item = {
+        "title": "字段类型测试",
+        "url": "https://example.com/non-string-field",
+    }
+    item[field] = value
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={"items": [item]},
+    )
+    assert response.status_code == 200
+    assert response.json()["code"] == 422
 
 
 @pytest.mark.parametrize(
@@ -1170,6 +1365,303 @@ def test_xlsx_import_accepts_more_than_manual_batch_limit(client, project_id) ->
     assert body["code"] == 0, body
     assert body["data"]["parsed_row_count"] == 101
     assert body["data"]["created_count"] == 101
+
+
+def test_xlsx_import_accepts_export_summary_headers(client, project_id) -> None:
+    output = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "作品汇总"
+    sheet.append(
+        [
+            "作品标题",
+            "作品链接",
+            "发布信源",
+            "链接状态",
+            "发布时间",
+            "发布时间来源",
+            "创建追踪时间",
+            "引用次数",
+            "引用问题数",
+            "首次引用时间",
+            "末次引用时间",
+            "引用平台",
+            "引用问题预览",
+        ]
+    )
+    sheet.append(
+        [
+            "导出汇总再导入作品",
+            "https://example.com/import-from-export-summary",
+            "example.com",
+            "正常",
+            "2026-08-01",
+            "JSON-LD",
+            "2026-08-12",
+            0,
+            0,
+            "",
+            "",
+            "",
+            "",
+        ]
+    )
+    book.save(output)
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "export-summary.xlsx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["created_count"] == 1
+    assert body["data"]["items"][0]["title"] == "导出汇总再导入作品"
+
+
+def test_xlsx_import_accepts_publisher_delivery_headers(client, project_id) -> None:
+    output = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(["标签", "标题", "网站名称", "平台", "链接", "发稿时间", "状态"])
+    sheet.append(
+        [
+            "宋城",
+            "返稿链接导入作品",
+            "示例网站",
+            "网页",
+            "https://example.com/publisher-delivery",
+            "2026-07-29 13:31:37",
+            "已发布",
+        ]
+    )
+    book.save(output)
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "publisher-delivery.xlsx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["created_count"] == 1
+    assert body["data"]["items"][0]["title"] == "返稿链接导入作品"
+
+
+def test_xlsx_import_skips_duplicate_existing_and_invalid_rows(
+    client, project_id
+) -> None:
+    _create_work(
+        client,
+        project_id,
+        url="https://example.com/import-already",
+        title="库中已有",
+    )
+    output = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(["标题", "链接"])
+    sheet.append(["保留首次", "https://example.com/import-keep"])
+    sheet.append(["同URL不同标题", "https://example.com/import-keep"])
+    sheet.append(["", "https://example.com/import-missing-title"])
+    sheet.append(["缺链接", ""])
+    sheet.append(["库中已有", "https://example.com/import-already"])
+    sheet.append(["合法第二件", "https://example.com/import-second"])
+    sheet.append([None, None])
+    book.save(output)
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "mixed.xlsx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    data = body["data"]
+    assert data["parsed_row_count"] == 6
+    _assert_create_skip_summary(
+        data,
+        total_count=6,
+        created_count=2,
+        already_exists=1,
+        duplicate=1,
+        invalid=2,
+        summary_text="共 6 条，本次导入 2 条（已存在 1，重复 1，无效 2）",
+    )
+    assert [item["row_no"] for item in data["items"]] == [2, 7]
+
+
+def test_xlsx_import_accepts_file_when_required_headers_present_with_empty_header_data(
+    client, project_id
+) -> None:
+    output = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(["标题", None, "链接"])
+    sheet.append(
+        ["空表头旁的作品", "备注列数据", "https://example.com/empty-header-ok"]
+    )
+    book.save(output)
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "empty-header.xlsx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["created_count"] == 1
+    assert body["data"]["items"][0]["title"] == "空表头旁的作品"
+
+
+def test_xlsx_import_uses_first_required_columns_when_headers_are_duplicated(
+    client, project_id
+) -> None:
+    output = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(["标题", "链接", "标题", "作品链接"])
+    sheet.append(
+        [
+            "首次标题",
+            "https://example.com/first-required",
+            "第二标题",
+            "https://example.com/second-required",
+        ]
+    )
+    book.save(output)
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "duplicate-headers.xlsx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["items"][0]["title"] == "首次标题"
+    assert body["data"]["items"][0]["source_url"] == (
+        "https://example.com/first-required"
+    )
+
+
+def test_xlsx_import_fails_only_when_required_header_column_is_missing(
+    client, project_id
+) -> None:
+    output = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(["标题", "备注"])
+    sheet.append(["缺链接列表头", "https://example.com/not-a-url-column"])
+    book.save(output)
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "missing-url-header.xlsx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 42215
+    assert body["data"]["errors"][0]["message"] == (
+        "表头必须包含链接和标题列：文章链接/作品链接、文章标题/作品标题"
+    )
+
+
+def test_xlsx_import_all_skipped_rows_still_succeeds(
+    client, session_factory, project_id, monkeypatch
+) -> None:
+    _create_work(
+        client,
+        project_id,
+        url="https://example.com/import-only-existing",
+        title="库中已有",
+    )
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("all-skipped import must not load analytics or enqueue")
+
+    monkeypatch.setattr(
+        work_citation_tracking,
+        "_load_work_analytics",
+        fail_if_called,
+    )
+
+    output = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(["标题", "链接"])
+    sheet.append(["库中已有", "https://example.com/import-only-existing"])
+    sheet.append(["同URL重复", "https://example.com/import-only-existing"])
+    sheet.append(["", "https://example.com/import-invalid"])
+    book.save(output)
+
+    with session_factory() as db:
+        work_count_before = db.scalar(select(func.count()).select_from(TrackedWork))
+        alias_count_before = db.scalar(
+            select(func.count()).select_from(TrackedWorkUrlAlias)
+        )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "all-skipped.xlsx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["file_name"] == "all-skipped.xlsx"
+    assert body["data"]["parsed_row_count"] == 3
+    _assert_create_skip_summary(
+        body["data"],
+        total_count=3,
+        created_count=0,
+        already_exists=1,
+        duplicate=1,
+        invalid=1,
+        summary_text="共 3 条，本次导入 0 条（已存在 1，重复 1，无效 1）",
+    )
+
+    with session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(TrackedWork)) == (
+            work_count_before
+        )
+        assert db.scalar(select(func.count()).select_from(TrackedWorkUrlAlias)) == (
+            alias_count_before
+        )
 
 
 def test_export_contains_summary_and_citation_detail_sheets(

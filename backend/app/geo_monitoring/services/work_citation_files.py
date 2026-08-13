@@ -25,9 +25,19 @@ from app.geo_monitoring.services import work_citation_tracking as tracking
 XLS_SIGNATURE = bytes.fromhex("D0CF11E0A1B11AE1")
 XLSX_SIGNATURE = b"PK"
 IMPORT_HEADERS = ("文章链接", "文章标题")
+IMPORT_HEADER_ALIASES = {
+    "url": {"文章链接", "作品链接", "链接", "url"},
+    "title": {"文章标题", "作品标题", "标题"},
+}
+IMPORT_HEADER_KIND_BY_ALIAS = {
+    alias.casefold(): kind
+    for kind, aliases in IMPORT_HEADER_ALIASES.items()
+    for alias in aliases
+}
 IMPORT_TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "assets"
 MAX_XLSX_ARCHIVE_MEMBERS = 200
 MAX_XLSX_COMPRESSION_RATIO = 100
+MAX_IMPORT_COLUMNS = 20
 PUBLISHED_AT_SOURCE_LABELS = {
     "json_ld": "JSON-LD",
     "open_graph": "Open Graph",
@@ -57,56 +67,65 @@ def _text(value: object) -> str:
     return str(value).strip()
 
 
-def _validate_table(rows: list[list[object]]) -> list[TrackedWorkCreateInput]:
+def _header_kind(value: str) -> str | None:
+    return IMPORT_HEADER_KIND_BY_ALIAS.get(value.casefold())
+
+
+def _resolve_import_columns(headers: list[str]) -> dict[str, int]:
+    header_index: dict[str, int] = {}
+    for index, header in enumerate(headers):
+        if not header:
+            continue
+        kind = _header_kind(header)
+        if kind is None or kind in header_index:
+            continue
+        header_index[kind] = index
+    if set(header_index) != {"url", "title"}:
+        raise _import_error(
+            "表头必须包含链接和标题列：文章链接/作品链接、文章标题/作品标题"
+        )
+    return header_index
+
+
+def _validate_table(
+    rows: list[list[object]],
+) -> tuple[list[TrackedWorkCreateInput], list[int]]:
     if not rows:
         raise _import_error("未找到非空数据工作表")
     headers = [_text(value) for value in rows[0]]
-    nonempty_headers = [value for value in headers if value]
-    if len(nonempty_headers) != 2 or set(nonempty_headers) != set(IMPORT_HEADERS):
-        raise _import_error("表头必须且只能包含：文章链接、文章标题")
-    if len(set(nonempty_headers)) != len(nonempty_headers):
-        raise _import_error("表头不能重复")
-    header_index = {name: headers.index(name) for name in IMPORT_HEADERS}
-    allowed_columns = set(header_index.values())
+    header_index = _resolve_import_columns(headers)
 
     settings = get_settings()
     items: list[TrackedWorkCreateInput] = []
+    row_numbers: list[int] = []
     for row_no, row in enumerate(rows[1:], start=2):
         values = [_text(value) for value in row]
         if not any(values):
             continue
-        if any(
-            value for index, value in enumerate(values) if index not in allowed_columns
-        ):
-            raise _import_error("不允许表头之外的业务列", row_no=row_no)
         url = (
-            values[header_index["文章链接"]]
-            if header_index["文章链接"] < len(values)
+            values[header_index["url"]]
+            if header_index["url"] < len(values)
             else ""
         )
         title = (
-            values[header_index["文章标题"]]
-            if header_index["文章标题"] < len(values)
+            values[header_index["title"]]
+            if header_index["title"] < len(values)
             else ""
         )
-        if not url:
-            raise _import_error("文章链接不能为空", row_no=row_no, field="url")
-        if not title:
-            raise _import_error("文章标题不能为空", row_no=row_no, field="title")
-        try:
-            items.append(TrackedWorkCreateInput(url=url, title=title))
-        except Exception as exc:
-            raise _import_error("字段长度或格式不符合要求", row_no=row_no) from exc
+        items.append(TrackedWorkCreateInput(url=url, title=title))
+        row_numbers.append(row_no)
         if len(items) > settings.WORK_TRACKING_IMPORT_MAX_ROWS:
             raise _import_error(
                 f"导入数据不能超过 {settings.WORK_TRACKING_IMPORT_MAX_ROWS} 行"
             )
     if not items:
         raise _import_error("导入文件没有作品数据")
-    return items
+    return items, row_numbers
 
 
-def _parse_xlsx(content: bytes) -> list[TrackedWorkCreateInput]:
+def _parse_xlsx(
+    content: bytes,
+) -> tuple[list[TrackedWorkCreateInput], list[int]]:
     try:
         with ZipFile(BytesIO(content)) as archive:
             members = archive.infolist()
@@ -153,7 +172,8 @@ def _parse_xlsx(content: bytes) -> list[TrackedWorkCreateInput]:
             raise _import_error("不允许合并单元格")
         has_value = False
         for row in sheet.iter_rows(
-            max_row=min(sheet.max_row, 1002), max_col=min(sheet.max_column, 11)
+            max_row=min(sheet.max_row, 1002),
+            max_col=min(sheet.max_column, MAX_IMPORT_COLUMNS + 1),
         ):
             for cell in row:
                 if cell.data_type == "f":
@@ -165,13 +185,17 @@ def _parse_xlsx(content: bytes) -> list[TrackedWorkCreateInput]:
     if len(nonempty) != 1:
         raise _import_error("文件必须且只能包含一个非空可见工作表")
     sheet = nonempty[0]
-    if sheet.max_row > 1001 or sheet.max_column > 10:
-        raise _import_error("工作表超出 1001 行或 10 列限制")
+    if sheet.max_row > 1001 or sheet.max_column > MAX_IMPORT_COLUMNS:
+        raise _import_error(
+            f"工作表超出 1001 行或 {MAX_IMPORT_COLUMNS} 列限制"
+        )
     rows = [[cell.value for cell in row] for row in sheet.iter_rows()]
     return _validate_table(rows)
 
 
-def _parse_xls(content: bytes) -> list[TrackedWorkCreateInput]:
+def _parse_xls(
+    content: bytes,
+) -> tuple[list[TrackedWorkCreateInput], list[int]]:
     try:
         document = CompDoc(content)
         stream, offset, size = document.locate_named_stream("Workbook")
@@ -216,8 +240,10 @@ def _parse_xls(content: bytes) -> list[TrackedWorkCreateInput]:
         raise _import_error("工作表数量不能超过 5 个")
     nonempty = []
     for sheet in workbook.sheets():
-        if sheet.nrows > 1001 or sheet.ncols > 10:
-            raise _import_error("工作表超出 1001 行或 10 列限制")
+        if sheet.nrows > 1001 or sheet.ncols > MAX_IMPORT_COLUMNS:
+            raise _import_error(
+                f"工作表超出 1001 行或 {MAX_IMPORT_COLUMNS} 列限制"
+            )
         if any(
             _text(sheet.cell_value(row, column))
             for row in range(sheet.nrows)
@@ -231,7 +257,11 @@ def _parse_xls(content: bytes) -> list[TrackedWorkCreateInput]:
     return _validate_table(rows)
 
 
-def parse_import_file(content: bytes, *, filename: str) -> list[TrackedWorkCreateInput]:
+def parse_import_file(
+    content: bytes,
+    *,
+    filename: str,
+) -> tuple[list[TrackedWorkCreateInput], list[int]]:
     settings = get_settings()
     if not content:
         raise _import_error("上传文件为空")
@@ -254,9 +284,14 @@ def import_works(
     content: bytes,
     filename: str,
 ) -> dict:
-    items = parse_import_file(content, filename=filename)
-    result = tracking.create_works(db, project_id, items)
-    result.update({"file_name": filename, "parsed_row_count": len(items)})
+    items, row_numbers = parse_import_file(content, filename=filename)
+    result = tracking.create_works(
+        db,
+        project_id,
+        items,
+        row_numbers=row_numbers,
+    )
+    result.update({"file_name": filename, "parsed_row_count": result["total_count"]})
     return result
 
 

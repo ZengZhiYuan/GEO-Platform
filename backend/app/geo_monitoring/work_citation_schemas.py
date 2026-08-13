@@ -7,23 +7,18 @@ from pydantic import BaseModel, Field, field_validator
 from app.core.response import ResponseModel
 
 
-def _strip_required(value: str) -> str:
-    stripped = value.strip()
-    if not stripped:
-        raise ValueError("字段不能为空")
-    return stripped
-
-
 class TrackedWorkCreateInput(BaseModel):
     """手动添加/导入复用的单条作品输入。"""
 
-    title: str = Field(min_length=1, max_length=255)
-    url: str = Field(min_length=1, max_length=2048)
+    title: str
+    url: str
 
-    @field_validator("title", "url")
+    @field_validator("title", "url", mode="before")
     @classmethod
-    def strip_required_fields(cls, value: str) -> str:
-        return _strip_required(value)
+    def strip_optional_fields(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("字段必须是字符串")
+        return value.strip()
 
 
 class TrackedWorkBatchCreate(BaseModel):
@@ -137,8 +132,18 @@ class TrackedWorkCreatedItem(TrackedWorkRead):
     work_id: int
 
 
+class SkippedWorkCounts(BaseModel):
+    already_exists: int
+    duplicate: int
+    invalid: int
+
+
 class TrackedWorkBatchResult(BaseModel):
+    total_count: int
     created_count: int
+    skipped_count: int
+    skipped: SkippedWorkCounts
+    summary_text: str
     items: list[TrackedWorkCreatedItem]
     link_check_queued: bool
 
