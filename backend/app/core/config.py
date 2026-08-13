@@ -432,6 +432,8 @@ class Settings(BaseSettings):
     GEO_GENERATE_LLM_API_KEY: str = ""
     GEO_GENERATE_LLM_MODEL: str = ""
     GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=300, gt=0)
+    # 生成域统一 LLM transport retry 请求预算：每个 LLM 阶段最多实际请求次数
+    GEO_GENERATE_LLM_MAX_ATTEMPTS: int = Field(default=3, ge=1)
     GEO_GENERATE_OPTIMIZATION_REASON_ENABLED: bool = True
     GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS: int = Field(default=300, gt=0)
     GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=600, gt=0)
@@ -635,6 +637,7 @@ class Settings(BaseSettings):
         "HTTP_REQUEST_LOG_MAX_BODY_CHARS",
         "HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES",
         "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
+        "GEO_GENERATE_LLM_MAX_ATTEMPTS",
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
         "GEO_GENERATE_KB_TIMEOUT_SECONDS",
