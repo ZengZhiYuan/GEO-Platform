@@ -7,7 +7,7 @@ from io import BytesIO
 import pytest
 from docx import Document
 
-from app.geo_generate.services.parsers import (
+from app.geo_generate.core.parsers import (
     UnsupportedMaterialTypeError,
     parse_material_content,
 )

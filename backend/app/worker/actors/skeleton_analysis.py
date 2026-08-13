@@ -13,16 +13,16 @@ import dramatiq
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.core.timezone import now_store
-from app.geo_generate.services.skeleton.classification_execution import (
+from app.geo_generate.skeleton.classification_execution import (
     execute_classification_task,
 )
-from app.geo_generate.services.skeleton.combo_execution import execute_combo_task
-from app.geo_generate.services.skeleton.dispatch import dispatch_task_ids
-from app.geo_generate.services.skeleton.pipeline import enqueue_skeleton_batch
-from app.geo_generate.services.skeleton.preparation import (
+from app.geo_generate.skeleton.combo_execution import execute_combo_task
+from app.geo_generate.skeleton.dispatch import dispatch_task_ids
+from app.geo_generate.skeleton.pipeline import enqueue_skeleton_batch
+from app.geo_generate.skeleton.preparation import (
     prepare_skeleton_run as _prepare_skeleton_run_service,
 )
-from app.geo_generate.services.skeleton.reconciliation import (
+from app.geo_generate.skeleton.reconciliation import (
     reconcile_skeleton_tasks as _reconcile_skeleton_tasks_service,
 )
 from app.worker import broker as _broker  # noqa: F401

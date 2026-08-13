@@ -7,8 +7,8 @@ from collections.abc import Callable
 
 import httpx
 
-from app.geo_generate.agents.doh_resolver import DohDnsResolver
-from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
+from app.geo_generate.skeleton.agents.doh_resolver import DohDnsResolver
+from app.geo_generate.skeleton.agents.fetch_security import UrlSecurityPolicy
 
 Resolver = Callable[[str], list[str]]
 

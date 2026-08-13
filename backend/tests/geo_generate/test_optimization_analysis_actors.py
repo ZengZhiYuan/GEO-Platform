@@ -8,8 +8,8 @@ from datetime import timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
 from sqlalchemy import select
 
-from app.geo_generate.models import OptimizationAnalysis
-from app.geo_generate.repositories import optimization_analyses, optimization_issues
+from app.geo_generate.optimization.models import OptimizationAnalysis
+from app.geo_generate.optimization import repo_analyses as optimization_analyses, repo_issues as optimization_issues
 from app.scheduler import jobs as scheduler_jobs
 from app.worker.actors import optimization_analysis as opt_actor
 from tests.geo_generate.optimization_analysis_factories import (
@@ -90,7 +90,7 @@ def test_analyze_actor_empty_batch_succeeds(db, session_factory, monkeypatch):
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     def boom():
         raise AssertionError("default reason generator must not be built for empty batch")
@@ -138,7 +138,7 @@ def test_analyze_actor_nonempty_builds_default_reason_generator(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     class FakeReasonGenerator:
         def generate(self, issue_context: dict) -> tuple[str, dict, str]:

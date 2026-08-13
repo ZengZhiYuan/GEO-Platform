@@ -8,16 +8,12 @@ import pytest
 
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
-from app.geo_generate.models import (
-    OptimizationAnalysis,
-    OptimizationIssue,
-    SkeletonAnalysisRun,
-    SkeletonArticleGuide,
-)
-from app.geo_generate.repositories import skeleton as skeleton_repo
-from app.geo_generate.repositories import skeleton_tasks as tasks_repo
-from app.geo_generate.schemas.articles import ArticleConfigCandidatesRequest
-from app.geo_generate.services.publication_candidates import (
+from app.geo_generate.optimization.models import OptimizationAnalysis, OptimizationIssue
+from app.geo_generate.skeleton.models import SkeletonAnalysisRun, SkeletonArticleGuide
+from app.geo_generate.skeleton import repo_runs as skeleton_repo
+from app.geo_generate.skeleton import repo_tasks as tasks_repo
+from app.geo_generate.articles.schemas import ArticleConfigCandidatesRequest
+from app.geo_generate.articles.publication_candidates import (
     build_publication_config_candidates,
     resolve_publication_config_candidates,
 )

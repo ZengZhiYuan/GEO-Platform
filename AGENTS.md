@@ -96,7 +96,7 @@ $env:PYTHONUTF8 = "1"
 - 监测侧 API 前缀为 `/api/geo-monitoring`，兼容 `/api/v1/geo-monitoring`；GEO 生成与分析侧 API 前缀为 `/api/geo-generate`；普通响应为 `{ "code": 0, "message": "success", "data": {} }`。
 - 分页 `data` 包含 `items`、`total`、`page`、`page_size`；列表复用 `run_id`、`platform_codes`、`start_at` / `end_at`、`keyword` 等既有筛选命名。
 - 比率与平均排名使用 decimal 字符串，无分母返回 `null`；入参与出参使用 Pydantic schema，错误码与文档同步。
-- 监测侧新增 API 文件必须在 `backend/app/geo_monitoring/api/__init__.py` 注册 router；GEO 生成与分析侧新增 API 在 `backend/app/geo_generate/api/__init__.py` 注册，并由 `backend/app/api/router.py` include。
+- 监测侧新增 API 文件必须在 `backend/app/geo_monitoring/api/__init__.py` 注册 router；GEO 生成与分析侧新增 API 在 `backend/app/geo_generate/router.py` 注册，并由 `backend/app/api/router.py` include。
 - ORM 使用 SQLAlchemy 2.0 风格并继承项目基类；数据库结构变化必须提供 Alembic migration。
 - `DATABASE_URL` 是数据库连接唯一来源，Alembic 不硬编码地址；全量建表 SQL 仅用于空库。生产升级先备份数据库与报告目录，应用回滚不默认 downgrade 数据库。
 

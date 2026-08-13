@@ -5,11 +5,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
-from app.geo_generate.models import SkeletonAnalysisRun, SkeletonTask
-from app.geo_generate.repositories import skeleton as skeleton_repo
-from app.geo_generate.repositories import skeleton_tasks as tasks_repo
-from app.geo_generate.services.error_summary import build_error_summary
-from app.geo_generate.services.skeleton.dispatch import dispatch_task_ids
+from app.geo_generate.skeleton.models import SkeletonAnalysisRun, SkeletonTask
+from app.geo_generate.skeleton import repo_runs as skeleton_repo
+from app.geo_generate.skeleton import repo_tasks as tasks_repo
+from app.geo_generate.core.error_summary import build_error_summary
+from app.geo_generate.skeleton.dispatch import dispatch_task_ids
 
 NOW = datetime(2026, 8, 13, 12, 0, 0)
 WINDOW_START = datetime(2026, 7, 9)
@@ -21,7 +21,7 @@ RETRY = timedelta(seconds=60)
 
 def _freeze_now(monkeypatch) -> None:
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.dispatch.now_store",
+        "app.geo_generate.skeleton.dispatch.now_store",
         lambda: NOW,
     )
 

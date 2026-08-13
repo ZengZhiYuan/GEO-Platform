@@ -6,7 +6,7 @@ from decimal import Decimal
 
 import pytest
 
-from app.geo_generate.services.optimization.analysis import (
+from app.geo_generate.optimization.service import (
     build_mention_platform_result,
     build_sentiment_platform_result,
     issue_priority,

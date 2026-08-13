@@ -9,14 +9,14 @@ from datetime import timedelta
 
 from app.core.config import Settings
 from app.core.exceptions import BusinessException
-from app.geo_generate.repositories import optimization_analyses, optimization_issues
-from app.geo_generate.services import articles as article_service
-from app.geo_generate.services.optimization.analysis import run_analysis_pipeline
-from app.geo_generate.services.optimization.reason import (
+from app.geo_generate.optimization import repo_analyses as optimization_analyses, repo_issues as optimization_issues
+from app.geo_generate.articles import service as article_service
+from app.geo_generate.optimization.service import run_analysis_pipeline
+from app.geo_generate.optimization.reason import (
     LlmOptimizationReasonGenerator,
     UnconfiguredOptimizationReasonGenerator,
 )
-from app.geo_generate.services.optimization.reason_evidence import (
+from app.geo_generate.optimization.reason_evidence import (
     ReasonObservationEvidence,
     load_optimization_reason_evidence,
 )
@@ -299,7 +299,7 @@ def test_pipeline_monitoring_and_reason_outside_write_transactions(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     write_active = {"on": False}
     violations: list[str] = []
@@ -373,7 +373,7 @@ def test_pipeline_empty_issues_does_not_build_default_reason_generator(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     def boom():
         raise AssertionError("default reason generator must not be built")
@@ -412,7 +412,7 @@ def test_pipeline_nonempty_issues_builds_default_generator_after_evaluation(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     factory_calls: list[str] = []
 
@@ -490,7 +490,7 @@ def test_pipeline_batch_loads_evidence_once_with_full_context(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     load_calls: list[dict] = []
     real_load = opt_mod.load_optimization_reason_evidence
@@ -599,7 +599,7 @@ class _FakeGenerateLlm:
         temperature: float | None = None,
         max_tokens: int | None = None,
     ):
-        from app.geo_generate.services.llm import GenerateLlmError
+        from app.geo_generate.core.llm import GenerateLlmError
 
         self.calls.append(
             {
@@ -770,7 +770,7 @@ def test_pipeline_reason_generation_parallel_preserves_prompt_id_issue_order(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     evaluated_order: list[int] = []
     real_evaluate = opt_mod.evaluate_project_platforms
@@ -870,7 +870,7 @@ def test_pipeline_reason_generation_respects_concurrency_setting(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     monkeypatch.setattr(
         opt_mod,
@@ -998,7 +998,7 @@ def test_pipeline_reason_validation_failure_includes_codes_in_error_summary(
     db, session_factory
 ):
     """理由校验失败：成功项落库，failed_prompts 带校验码。"""
-    from app.geo_generate.services.optimization.reason_prompt import (
+    from app.geo_generate.optimization.reason_prompt import (
         ReasonOutputValidationError,
         ReasonValidationError,
     )
@@ -1139,7 +1139,7 @@ def test_pipeline_mixed_reason_models_keeps_first_success(db, session_factory, m
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     monkeypatch.setattr(
         opt_mod,
@@ -1195,11 +1195,11 @@ def test_pipeline_long_diagnostic_truncates_message_keeps_full_prefix_in_detail(
     db, session_factory
 ):
     """全失败走 partial 摘要；诊断构造器仍保证 message/detail 截断契约。"""
-    from app.geo_generate.services.error_summary import (
+    from app.geo_generate.core.error_summary import (
         ERROR_SUMMARY_DETAIL_MAX,
         ERROR_SUMMARY_MESSAGE_MAX,
     )
-    from app.geo_generate.services.optimization.analysis import (
+    from app.geo_generate.optimization.service import (
         build_diagnostic_error_summary,
     )
 
@@ -1273,7 +1273,7 @@ def test_pipeline_reason_evidence_and_llm_outside_write_transactions(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     write_active = {"on": False}
     violations: list[str] = []
@@ -1445,7 +1445,7 @@ def test_reason_failure_does_not_cancel_siblings(db, session_factory, monkeypatc
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     # concurrency=1：若首败 cancel 尚未启动的排队 future，后续 generate 不会进入 calls
     monkeypatch.setattr(
@@ -1573,7 +1573,7 @@ def test_reason_model_mismatch_skips_issue_keeps_batch_succeeded(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     # 串行保证 prompt_id ASC 首胜者为 model-a，避免并行完成顺序干扰
     monkeypatch.setattr(
@@ -1634,7 +1634,7 @@ def test_reason_model_mismatch_lock_only_after_successful_persist(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     monkeypatch.setattr(
         opt_mod,
@@ -1705,7 +1705,7 @@ def test_reason_model_mismatch_compensates_concurrent_persist_race(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     monkeypatch.setattr(opt_mod, "_reason_concurrency", lambda: 2)
 
@@ -1798,7 +1798,7 @@ def test_pipeline_exception_after_persisted_issue_finalizes_succeeded(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     monkeypatch.setattr(
         opt_mod,
@@ -1872,7 +1872,7 @@ def test_pipeline_exception_after_persisted_all_clears_error_summary(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization.analysis as opt_mod
+    import app.geo_generate.optimization.service as opt_mod
 
     def crash_after_all_persisted(**kwargs):
         ordered = list(kwargs["ordered_issues"])

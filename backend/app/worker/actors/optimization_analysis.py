@@ -13,7 +13,7 @@ import dramatiq
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.core.timezone import now_store
-from app.geo_generate.services.optimization.analysis import (
+from app.geo_generate.optimization.service import (
     enqueue_weekly_batch,
     run_analysis_pipeline,
 )

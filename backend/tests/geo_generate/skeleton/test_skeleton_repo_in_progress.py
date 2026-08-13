@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from app.geo_generate.models import SkeletonAnalysisRun
-from app.geo_generate.repositories import skeleton as repo
+from app.geo_generate.skeleton.models import SkeletonAnalysisRun
+from app.geo_generate.skeleton import repo_runs as repo
 
 WINDOW_START = datetime(2026, 7, 9)
 WINDOW_END = datetime(2026, 8, 9)

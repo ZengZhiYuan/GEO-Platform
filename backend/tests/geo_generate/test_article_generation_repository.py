@@ -6,8 +6,8 @@ from datetime import datetime
 
 import pytest
 
-from app.geo_generate.repositories import articles as article_repo
-from app.geo_generate.services.error_summary import build_error_summary
+from app.geo_generate.articles import repo as article_repo
+from app.geo_generate.core.error_summary import build_error_summary
 
 NOW = datetime(2026, 8, 10, 12, 0, 0)
 DONE_AT = datetime(2026, 8, 10, 12, 5, 0)

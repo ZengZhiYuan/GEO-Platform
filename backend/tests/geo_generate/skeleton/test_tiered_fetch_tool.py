@@ -7,9 +7,9 @@ from collections.abc import Callable
 
 import httpx
 
-from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
-from app.geo_generate.agents.fetch_tool import TieredUrlFetcher
-from app.geo_generate.agents.playwright_runtime import PlaywrightFetchError, RenderedPage
+from app.geo_generate.skeleton.agents.fetch_security import UrlSecurityPolicy
+from app.geo_generate.skeleton.agents.fetch_tool import TieredUrlFetcher
+from app.geo_generate.skeleton.agents.playwright_runtime import PlaywrightFetchError, RenderedPage
 
 
 class ScriptedExtractor:

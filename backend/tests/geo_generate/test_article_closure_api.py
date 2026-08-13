@@ -8,18 +8,11 @@ import pytest
 from pydantic import ValidationError
 
 from app.core.timezone import now_store
-from app.geo_generate.models import (
-    GenerateArticle,
-    OptimizationAnalysis,
-    OptimizationIssue,
-    SkeletonAnalysisRun,
-    SkeletonArticleGuide,
-)
-from app.geo_generate.repositories import articles as article_repo
-from app.geo_generate.schemas.articles import (
-    ArticleConfigCandidatesRequest,
-    ArticleCreateRequest,
-)
+from app.geo_generate.articles.models import GenerateArticle
+from app.geo_generate.optimization.models import OptimizationAnalysis, OptimizationIssue
+from app.geo_generate.skeleton.models import SkeletonAnalysisRun, SkeletonArticleGuide
+from app.geo_generate.articles import repo as article_repo
+from app.geo_generate.articles.schemas import ArticleConfigCandidatesRequest, ArticleCreateRequest
 
 
 def test_candidates_request_rejects_duplicate_issue_ids():
@@ -494,7 +487,7 @@ def test_generate_rejects_missing_image(client, target_brand, db, monkeypatch):
 
 
 def test_generate_rejects_soft_deleted_image(client, target_brand, db, monkeypatch):
-    from app.geo_generate.repositories import images as image_repo
+    from app.geo_generate.assets import repo_images as image_repo
 
     analysis, issue = _seed_valid_generation_selection(db, target_brand)
     image = image_repo.create_image(
@@ -532,7 +525,7 @@ def test_generate_rejects_soft_deleted_image(client, target_brand, db, monkeypat
 
 
 def test_generate_rejects_cross_brand_image(client, target_brand, db, monkeypatch):
-    from app.geo_generate.repositories import images as image_repo
+    from app.geo_generate.assets import repo_images as image_repo
     from app.geo_monitoring.models import Brand
 
     analysis, issue = _seed_valid_generation_selection(db, target_brand)
@@ -591,7 +584,7 @@ def test_generate_broker_unavailable_writes_no_article(
         )
 
     monkeypatch.setattr(
-        "app.geo_generate.services.articles.ensure_generation_broker_available",
+        "app.geo_generate.articles.service.ensure_generation_broker_available",
         _raise_unavailable,
     )
     db.commit()
@@ -707,8 +700,8 @@ def test_generate_duplicate_configs_create_two_articles(
 def test_generate_image_snapshot_preserves_request_order(
     client, target_brand, db, monkeypatch
 ):
-    from app.geo_generate.repositories import image_groups as image_group_repo
-    from app.geo_generate.repositories import images as image_repo
+    from app.geo_generate.assets import repo_groups as image_group_repo
+    from app.geo_generate.assets import repo_images as image_repo
 
     analysis, issue = _seed_valid_generation_selection(db, target_brand)
     group = image_group_repo.create_group(
@@ -772,8 +765,8 @@ def test_generate_image_snapshot_preserves_request_order(
 
 
 def test_generate_marks_only_failed_dispatch_item_failed(db, target_brand):
-    from app.geo_generate.schemas.articles import ArticleCreateRequest
-    from app.geo_generate.services import articles as article_service
+    from app.geo_generate.articles.schemas import ArticleCreateRequest
+    from app.geo_generate.articles import service as article_service
 
     analysis, issue = _seed_valid_generation_selection(db, target_brand)
     db.commit()

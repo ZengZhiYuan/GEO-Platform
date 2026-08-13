@@ -1,7 +1,7 @@
 # 生成文章工作台 API 接口文档
 
-> 文档依据当前后端源码整理（`backend/app/geo_generate/api/optimization_issues.py`、`optimization_analysis.py`、`skeleton_analysis.py`、`article_generation.py`、`articles.py`；`schemas/articles.py`；`services/articles.py`、`optimization_analysis.py`、`skeleton_pipeline.py`）。
-> 更新日期：2026-08-11
+> 文档依据当前后端源码整理（`backend/app/geo_generate/optimization/api_issues.py`、`optimization/api.py`、`skeleton/api.py`、`articles/api_generation.py`、`articles/api.py`；`articles/schemas.py`、`optimization/schemas.py`、`skeleton/schemas.py`；`articles/service.py`、`optimization/service.py`、`skeleton/pipeline.py`）。
+> 更新日期：2026-08-13
 > 接口规模：工作台相关 **9** 个接口（均挂载于 `/api/geo-generate`）
 > 在线 OpenAPI：`http://127.0.0.1:8000/docs`（Tag：`GEO 生成与分析`）
 > 生成域总文档（含品牌知识库 + 本工作台全文）：[`../API接口文档.md`](../API接口文档.md)

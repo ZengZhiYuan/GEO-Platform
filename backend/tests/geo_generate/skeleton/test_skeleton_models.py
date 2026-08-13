@@ -4,11 +4,16 @@ import pytest
 from sqlalchemy import insert
 from sqlalchemy.exc import IntegrityError
 
-from app.geo_generate.models import (
+from app.geo_generate.skeleton.models import (
+
     SkeletonAnalysisRun,
+
     SkeletonArticleGuide,
+
     SkeletonTask,
+
     SkeletonUrlClassification,
+
 )
 
 

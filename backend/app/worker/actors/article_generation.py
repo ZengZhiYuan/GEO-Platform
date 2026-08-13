@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 import dramatiq
 
 from app.core.database import SessionLocal
-from app.geo_generate.services.article_generation.service import run_article_generation
+from app.geo_generate.articles.generation.service import run_article_generation
 from app.worker import broker as _broker  # noqa: F401
 
 logger = logging.getLogger(__name__)

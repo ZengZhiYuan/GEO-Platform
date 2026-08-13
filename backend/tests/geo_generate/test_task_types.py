@@ -1,6 +1,6 @@
 import pytest
 
-from app.geo_generate.task_types import (
+from app.geo_generate.tasks.task_types import (
     TASK_TYPES,
     allowed_brand_types,
     required_brand_type,

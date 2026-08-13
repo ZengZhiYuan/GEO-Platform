@@ -8,8 +8,8 @@ import pytest
 from sqlalchemy import func, select
 
 from app.core.exceptions import BusinessException
-from app.geo_generate.models import SkeletonAnalysisRun
-from app.geo_generate.services.skeleton import pipeline as pipeline
+from app.geo_generate.skeleton.models import SkeletonAnalysisRun
+from app.geo_generate.skeleton import pipeline as pipeline
 from app.geo_monitoring.models import MonitorProject
 from tests.geo_generate.skeleton.test_skeleton_preparation import _seed_citations
 
@@ -123,12 +123,12 @@ def test_api_returns_running_with_counts(client, db, monkeypatch):
     _seed_citations(db, project_id=project.id, domains=3, urls_per_domain=2)
     dispatched: list[int] = []
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.preparation."
+        "app.geo_generate.skeleton.preparation."
         "_dispatch_classification_task_ids",
         lambda ids, **_kwargs: dispatched.extend(ids),
     )
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.classification.classify_source_urls",
+        "app.geo_generate.skeleton.classification.classify_source_urls",
         lambda *args, **kwargs: (_ for _ in ()).throw(
             AssertionError("classification LLM must not run during sync init")
         ),
@@ -153,12 +153,12 @@ def test_api_zero_sources_returns_succeeded(client, db, monkeypatch):
     project = _create_project(db, name="skel-sync-empty")
     dispatched: list[int] = []
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.preparation."
+        "app.geo_generate.skeleton.preparation."
         "_dispatch_classification_task_ids",
         lambda ids, **_kwargs: dispatched.extend(ids),
     )
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.classification.classify_source_urls",
+        "app.geo_generate.skeleton.classification.classify_source_urls",
         lambda *args, **kwargs: (_ for _ in ()).throw(
             AssertionError("classification LLM must not run during sync init")
         ),
@@ -183,7 +183,7 @@ def test_api_conflict_returns_40948(client, db, monkeypatch):
     project = _create_project(db, name="skel-api-conflict")
     existing = _seed_run(db, project_id=project.id, status="running")
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.preparation."
+        "app.geo_generate.skeleton.preparation."
         "_dispatch_classification_task_ids",
         lambda _ids, **_kwargs: None,
     )
@@ -206,13 +206,13 @@ def test_api_broker_unavailable_zero_writes(client, db, monkeypatch):
         )
 
     monkeypatch.setattr(
-        "app.geo_generate.services.generation_dispatch."
+        "app.geo_generate.core.generation_broker."
         "ensure_generation_broker_available",
         _raise,
     )
     sent: list[int] = []
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.preparation."
+        "app.geo_generate.skeleton.preparation."
         "_dispatch_classification_task_ids",
         lambda ids, **_kwargs: sent.extend(ids),
     )
@@ -227,7 +227,7 @@ def test_api_broker_unavailable_zero_writes(client, db, monkeypatch):
 def test_api_rejects_cross_tenant(db, tenant_b_client, monkeypatch):
     project = _create_project(db, name="skel-api-tenant-a", tenant_id=100)
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.preparation."
+        "app.geo_generate.skeleton.preparation."
         "_dispatch_classification_task_ids",
         lambda _ids, **_kwargs: None,
     )

@@ -1,7 +1,7 @@
 # GEO 生成与分析 API 接口文档
 
-> 文档依据当前后端源码整理（`backend/app/api/router.py`、`backend/app/geo_generate/api/`、`backend/app/geo_generate/schemas/`）。
-> 更新日期：2026-08-10
+> 文档依据当前后端源码整理（`backend/app/api/router.py`、`backend/app/geo_generate/router.py`、各领域包 `api`/`schemas`）。
+> 更新日期：2026-08-13
 > 接口规模：`/api/geo-generate` 共 **37** 个接口（品牌知识库 29 + 生成文章工作台 8）
 > 在线 OpenAPI：`http://127.0.0.1:8000/docs`（Tag：`GEO 生成与分析`）
 > Apifox 导入：`docs/geo-generate/apifox/geo-generate.openapi.json`（说明见同目录 `README.md`；可用 `export_openapi.py` 重导）

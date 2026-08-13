@@ -6,16 +6,18 @@ import pytest
 from sqlalchemy import func, select
 
 from app.core.exceptions import BusinessException
-from app.geo_generate.models import BrandKbTask, CompetitorKb, KbImage
-from app.geo_generate.schemas.competitors import CompetitorUpdate
-from app.geo_generate.services.competitors import (
+from app.geo_generate.tasks.models import BrandKbTask
+from app.geo_generate.competitors.models import CompetitorKb
+from app.geo_generate.assets.models import KbImage
+from app.geo_generate.competitors.schemas import CompetitorUpdate
+from app.geo_generate.competitors.service import (
     build_competitor_vector_content,
     list_competitors,
     normalize_aliases,
     update_competitor,
 )
-from app.geo_generate.services.task_inputs import canonical_sha256
-from app.geo_generate.repositories import competitor_kb as competitor_kb_repo
+from app.geo_generate.core.hashing import canonical_sha256
+from app.geo_generate.competitors import repo as competitor_kb_repo
 from app.geo_monitoring.models import Brand, BrandAlias, MonitorProject
 
 
@@ -313,7 +315,7 @@ def test_update_competitor_renaming_conflict_returns_40012(client, project):
 
 
 def test_update_competitor_rejects_cross_tenant(db, auth_context, project, client):
-    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+    from app.geo_generate.core.kb_client import FakeKnowledgeBaseClient
 
     created = client.post(
         f"/api/geo-generate/projects/{project.id}/competitors",
@@ -754,7 +756,7 @@ def test_sync_watched_competitors_reactivates_soft_deleted_and_clears_fields(
 
 
 def test_sync_watched_competitors_rejects_cross_tenant(db, auth_context, project):
-    from app.geo_generate.services.competitors import sync_watched_competitors
+    from app.geo_generate.competitors.service import sync_watched_competitors
 
     auth_context(tenant_id=200)
     with pytest.raises(BusinessException) as exc:

@@ -5,11 +5,11 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from app.core.llm_failure_log import LLMFailureSource
-from app.geo_generate.services.skeleton.classification_execution import (
+from app.geo_generate.skeleton.classification_execution import (
     _build_default_skeleton_classify_llm,
     _resolve_classify_llm,
 )
-from app.geo_generate.services.llm import GenerateLlm
+from app.geo_generate.core.llm import GenerateLlm
 
 
 def test_build_default_skeleton_classify_llm_passes_failure_context(monkeypatch):

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from app.geo_generate.models import SkeletonAnalysisRun
-from app.geo_generate.repositories import skeleton as repo
-from app.geo_generate.repositories import skeleton_tasks as tasks_repo
-from app.geo_generate.services.error_summary import build_error_summary
+from app.geo_generate.skeleton.models import SkeletonAnalysisRun
+from app.geo_generate.skeleton import repo_runs as repo
+from app.geo_generate.skeleton import repo_tasks as tasks_repo
+from app.geo_generate.core.error_summary import build_error_summary
 
 NOW = datetime(2026, 8, 13, 12, 0, 0)
 WINDOW_START = datetime(2026, 7, 9)

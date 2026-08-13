@@ -33,14 +33,14 @@ if str(_BACKEND_ROOT) not in sys.path:
 
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
-from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
-from app.geo_generate.services.optimization.reason_evidence import (
+from app.geo_generate.core.llm import GenerateLlm, GenerateLlmError
+from app.geo_generate.optimization.reason_evidence import (
     ReasonBrandEvidence,
     ReasonCitationEvidence,
     ReasonObservationEvidence,
     ReasonSentimentEvidence,
 )
-from app.geo_generate.services.optimization.reason_prompt import (
+from app.geo_generate.optimization.reason_prompt import (
     OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
     ReasonOutputValidationError,
     ReasonPromptBuildError,

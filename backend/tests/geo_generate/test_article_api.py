@@ -7,15 +7,11 @@ from datetime import datetime, timedelta
 import pytest
 
 from app.core.timezone import now_store
-from app.geo_generate.models import (
-    GenerateArticle,
-    KbImage,
-    KbImageGroup,
-    OptimizationAnalysis,
-    OptimizationIssue,
-)
-from app.geo_generate.repositories import articles as article_repo
-from app.geo_generate.repositories import images as image_repo
+from app.geo_generate.articles.models import GenerateArticle
+from app.geo_generate.assets.models import KbImage, KbImageGroup
+from app.geo_generate.optimization.models import OptimizationAnalysis, OptimizationIssue
+from app.geo_generate.articles import repo as article_repo
+from app.geo_generate.assets import repo_images as image_repo
 from app.geo_monitoring.models import Brand
 
 

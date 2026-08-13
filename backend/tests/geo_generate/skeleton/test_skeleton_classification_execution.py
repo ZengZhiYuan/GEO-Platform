@@ -7,17 +7,13 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
-from app.geo_generate.article_types import SKELETON_ARTICLE_TYPES
-from app.geo_generate.models import (
-    SkeletonAnalysisRun,
-    SkeletonTask,
-    SkeletonUrlClassification,
-)
-from app.geo_generate.repositories import skeleton as skeleton_repo
-from app.geo_generate.repositories import skeleton_tasks as tasks_repo
-from app.geo_generate.services.llm import GenerateLlmError
-from app.geo_generate.services.skeleton.classification import CLASSIFICATION_PROMPT_VERSION
-from app.geo_generate.services.skeleton.classification_execution import (
+from app.geo_generate.skeleton.article_types import SKELETON_ARTICLE_TYPES
+from app.geo_generate.skeleton.models import SkeletonAnalysisRun, SkeletonTask, SkeletonUrlClassification
+from app.geo_generate.skeleton import repo_runs as skeleton_repo
+from app.geo_generate.skeleton import repo_tasks as tasks_repo
+from app.geo_generate.core.llm import GenerateLlmError
+from app.geo_generate.skeleton.classification import CLASSIFICATION_PROMPT_VERSION
+from app.geo_generate.skeleton.classification_execution import (
     execute_classification_task,
 )
 from app.geo_monitoring.models import MonitorProject
@@ -568,7 +564,7 @@ def test_reuse_lookup_failure_after_claim_persists_failed(
         raise RuntimeError("reuse-infra")
 
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.classification_execution._lookup_reuse",
+        "app.geo_generate.skeleton.classification_execution._lookup_reuse",
         _boom,
     )
 
@@ -608,7 +604,7 @@ def test_context_gone_after_claim_fails_when_task_row_still_exists(
     )
 
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.classification_execution._load_context",
+        "app.geo_generate.skeleton.classification_execution._load_context",
         lambda *_args, **_kwargs: None,
     )
 

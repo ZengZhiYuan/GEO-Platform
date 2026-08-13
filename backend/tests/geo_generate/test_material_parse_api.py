@@ -11,7 +11,8 @@ from docx import Document
 from sqlalchemy import func, select
 
 from app.core.timezone import now_store
-from app.geo_generate.models import BrandKbTask, BrandMaterial
+from app.geo_generate.tasks.models import BrandKbTask
+from app.geo_generate.materials.models import BrandMaterial
 
 
 @pytest.fixture
@@ -395,7 +396,7 @@ def test_parse_stale_reclaim_refreshes_updated_at_blocks_second(
     monkeypatch.setenv("GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS", "60")
     from app.core.config import get_settings
     from app.core.exceptions import BusinessException
-    from app.geo_generate.services.materials import _assert_can_enter_parse
+    from app.geo_generate.materials.service import _assert_can_enter_parse
 
     get_settings.cache_clear()
 
@@ -430,7 +431,7 @@ def test_parse_stale_reclaim_refreshes_updated_at_blocks_second(
         return content.decode("utf-8")
 
     monkeypatch.setattr(
-        "app.geo_generate.services.materials.default_parse_material_content",
+        "app.geo_generate.materials.service.default_parse_material_content",
         parse_and_probe,
     )
 
@@ -475,7 +476,7 @@ def test_parse_finalize_rejects_newer_reclaim(
         return "hello from loser"
 
     monkeypatch.setattr(
-        "app.geo_generate.services.materials.default_parse_material_content",
+        "app.geo_generate.materials.service.default_parse_material_content",
         parse_and_reclaim,
     )
 

@@ -7,9 +7,9 @@ from unittest.mock import Mock
 
 import httpx
 
-from app.geo_generate.services.knowledge import execute_ai_summary
-from app.geo_generate.services.knowledge_base import HttpKnowledgeBaseClient
-from app.geo_generate.services.vectorize import execute_material_vectorize
+from app.geo_generate.knowledge.service import execute_ai_summary
+from app.geo_generate.core.kb_client import HttpKnowledgeBaseClient
+from app.geo_generate.tasks.executor import execute_material_vectorize
 from tests.geo_generate.test_ai_summary_api import _ai_md, ready_material  # noqa: F401
 from tests.geo_generate.test_knowledge_base_client import (
     API_KEY,

@@ -6,8 +6,9 @@ import pytest
 from sqlalchemy import func, select
 
 from app.core.exceptions import BusinessException
-from app.geo_generate.models import BrandKbTask, CompetitorKb
-from app.geo_generate.services.competitors import (
+from app.geo_generate.tasks.models import BrandKbTask
+from app.geo_generate.competitors.models import CompetitorKb
+from app.geo_generate.competitors.service import (
     normalize_generated_aliases,
     parse_alias_json_list,
 )
@@ -118,7 +119,7 @@ def test_generate_aliases_includes_optional_fields_in_prompt(
 
 
 def test_generate_aliases_llm_error_50341(client, db, project, fake_llm):
-    from app.geo_generate.services.llm import GenerateLlmError
+    from app.geo_generate.core.llm import GenerateLlmError
 
     fake_llm.generate_text.side_effect = GenerateLlmError("boom")
     response = client.post(
@@ -149,9 +150,9 @@ def test_generate_aliases_invalid_json_records_parse_failure(db, project):
         LLMCallContext,
         LLMFailureSource,
     )
-    from app.geo_generate.schemas.competitors import CompetitorAliasGenerateRequest
-    from app.geo_generate.services.competitors import generate_competitor_aliases
-    from app.geo_generate.services.llm import GenerateLlm
+    from app.geo_generate.competitors.schemas import CompetitorAliasGenerateRequest
+    from app.geo_generate.competitors.service import generate_competitor_aliases
+    from app.geo_generate.core.llm import GenerateLlm
 
     captured = []
 
@@ -222,8 +223,8 @@ def test_generate_aliases_empty_after_normalize_50341(client, db, project, fake_
 def test_generate_aliases_rejects_cross_tenant(db, auth_context, project):
     from unittest.mock import Mock
 
-    from app.geo_generate.schemas.competitors import CompetitorAliasGenerateRequest
-    from app.geo_generate.services.competitors import generate_competitor_aliases
+    from app.geo_generate.competitors.schemas import CompetitorAliasGenerateRequest
+    from app.geo_generate.competitors.service import generate_competitor_aliases
 
     auth_context(tenant_id=200)
     with pytest.raises(BusinessException) as exc:
@@ -240,9 +241,9 @@ def test_generate_aliases_failure_records_project_context(db, project):
     from unittest.mock import Mock
 
     from app.core.llm_failure_log import LLMFailureSource
-    from app.geo_generate.schemas.competitors import CompetitorAliasGenerateRequest
-    from app.geo_generate.services.competitors import generate_competitor_aliases
-    from app.geo_generate.services.llm import GenerateLlmError
+    from app.geo_generate.competitors.schemas import CompetitorAliasGenerateRequest
+    from app.geo_generate.competitors.service import generate_competitor_aliases
+    from app.geo_generate.core.llm import GenerateLlmError
 
     captured_contexts = []
 
@@ -271,7 +272,7 @@ def test_generate_aliases_failure_records_project_context(db, project):
 
 def test_generate_aliases_llm_not_configured_50340(client, project, monkeypatch):
     from app.core.config import get_settings
-    from app.geo_generate.api.deps import get_generate_llm_factory
+    from app.geo_generate.core.deps import get_generate_llm_factory
     from app.main import app
 
     app.dependency_overrides.pop(get_generate_llm_factory, None)

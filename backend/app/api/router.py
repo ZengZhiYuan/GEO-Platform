@@ -5,7 +5,7 @@ from fastapi import APIRouter
 from app.core.config import settings
 from app.core.readiness import check_readiness
 from app.core.response import success
-from app.geo_generate.api import router as geo_generate_router
+from app.geo_generate.router import router as geo_generate_router
 from app.geo_monitoring.api import legacy_router, router as geo_monitoring_router
 
 api_router = APIRouter()

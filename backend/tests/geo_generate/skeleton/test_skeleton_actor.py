@@ -7,8 +7,8 @@ import logging
 import pytest
 from apscheduler.schedulers.background import BackgroundScheduler
 
-from app.geo_generate.services.skeleton.pipeline import SkeletonBatchEnqueueResult
-from app.geo_generate.services.skeleton.preparation import PreparationResult
+from app.geo_generate.skeleton.pipeline import SkeletonBatchEnqueueResult
+from app.geo_generate.skeleton.preparation import PreparationResult
 from app.scheduler import jobs as scheduler_jobs
 from app.worker.actors import skeleton_analysis as actor_module
 
@@ -207,7 +207,7 @@ def test_reconcile_actor_declares_queue_and_no_retries():
 
 
 def test_reconcile_actor_calls_service_with_bound_dispatch(monkeypatch, session_factory):
-    from app.geo_generate.services.skeleton.reconciliation import ReconciliationResult
+    from app.geo_generate.skeleton.reconciliation import ReconciliationResult
 
     called: dict = {}
 

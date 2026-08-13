@@ -5,9 +5,11 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import func, select
 
-from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
-from app.geo_generate.models import BrandKbRevision, BrandKbTask, BrandMaterial
-from app.geo_generate.services.task_inputs import material_input_hash
+from app.geo_generate.knowledge.template import KNOWLEDGE_TEMPLATE
+from app.geo_generate.knowledge.models import BrandKbRevision
+from app.geo_generate.tasks.models import BrandKbTask
+from app.geo_generate.materials.models import BrandMaterial
+from app.geo_generate.core.hashing import material_input_hash
 
 
 @pytest.fixture

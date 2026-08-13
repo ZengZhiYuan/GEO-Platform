@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from types import SimpleNamespace
 
-from app.geo_generate.services.skeleton.pipeline import (
+from app.geo_generate.skeleton.pipeline import (
     SkeletonBatchEnqueueResult,
     create_skeleton_run,
     enqueue_skeleton_batch,

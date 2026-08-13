@@ -3,9 +3,11 @@
 import pytest
 from sqlalchemy import func, select
 
-from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE, KnowledgeTemplateLeaf
-from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask, BrandMaterial
-from app.geo_generate.services.knowledge_md import render_knowledge_markdown
+from app.geo_generate.knowledge.template import KNOWLEDGE_TEMPLATE, KnowledgeTemplateLeaf
+from app.geo_generate.knowledge.models import BrandKbItem, BrandKbRevision
+from app.geo_generate.tasks.models import BrandKbTask
+from app.geo_generate.materials.models import BrandMaterial
+from app.geo_generate.knowledge.markdown import render_knowledge_markdown
 
 _FULL_CONTENT_BY_KEY = {
     "brand.perspective": "杭州宋城位于杭州西湖之南。",
@@ -277,9 +279,10 @@ def test_ai_summary_requires_at_least_one_material_id(client, ai_ready_material,
 
 def test_manual_edit_stamps_audit_fields(db, target_brand, auth_context):
     """鉴权开启时人工编辑的知识项/任务/版本写入审计字段（SPEC §4.1）。"""
-    from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
-    from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask
-    from app.geo_generate.services import knowledge as knowledge_service
+    from app.geo_generate.knowledge.template import KNOWLEDGE_TEMPLATE
+    from app.geo_generate.knowledge.models import BrandKbItem, BrandKbRevision
+    from app.geo_generate.tasks.models import BrandKbTask
+    from app.geo_generate.knowledge import service as knowledge_service
 
     auth_context(tenant_id=100, actor_id=1001)
     result = knowledge_service.save_knowledge_markdown(

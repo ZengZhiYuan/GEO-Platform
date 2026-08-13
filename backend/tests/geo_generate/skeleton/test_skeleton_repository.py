@@ -9,13 +9,9 @@ import pytest
 from sqlalchemy import select
 
 from app.core.timezone import now_store
-from app.geo_generate.models import (
-    SkeletonAnalysisRun,
-    SkeletonArticleGuide,
-    SkeletonUrlClassification,
-)
-from app.geo_generate.repositories import skeleton as repo
-from app.geo_generate.repositories import skeleton_tasks as tasks_repo
+from app.geo_generate.skeleton.models import SkeletonAnalysisRun, SkeletonArticleGuide, SkeletonUrlClassification
+from app.geo_generate.skeleton import repo_runs as repo
+from app.geo_generate.skeleton import repo_tasks as tasks_repo
 
 NOW = datetime(2026, 8, 9, 12, 0, 0)
 WINDOW_START = datetime(2026, 7, 9)
@@ -269,7 +265,7 @@ def test_insert_guides_and_finalize_run(db, pending_skeleton_run):
 
 
 def test_finalize_run_stores_error_summary(db, pending_skeleton_run):
-    from app.geo_generate.services.error_summary import build_error_summary
+    from app.geo_generate.core.error_summary import build_error_summary
 
     summary = build_error_summary(
         message="all_url_classification_failed",
@@ -294,7 +290,7 @@ def test_finalize_run_stores_error_summary(db, pending_skeleton_run):
 
 
 def test_fail_pending_run_stores_error_summary_json(db, pending_skeleton_run):
-    from app.geo_generate.services.error_summary import build_error_summary
+    from app.geo_generate.core.error_summary import build_error_summary
 
     summary = build_error_summary(message="dispatch_failed", stage="dispatch")
     ok = repo.fail_pending_run(

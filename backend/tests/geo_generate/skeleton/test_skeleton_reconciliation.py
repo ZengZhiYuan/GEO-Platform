@@ -7,14 +7,10 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
-from app.geo_generate.models import (
-    SkeletonAnalysisRun,
-    SkeletonTask,
-    SkeletonUrlClassification,
-)
-from app.geo_generate.repositories import skeleton as skeleton_repo
-from app.geo_generate.repositories import skeleton_tasks as tasks_repo
-from app.geo_generate.services.skeleton.reconciliation import (
+from app.geo_generate.skeleton.models import SkeletonAnalysisRun, SkeletonTask, SkeletonUrlClassification
+from app.geo_generate.skeleton import repo_runs as skeleton_repo
+from app.geo_generate.skeleton import repo_tasks as tasks_repo
+from app.geo_generate.skeleton.reconciliation import (
     ReconciliationResult,
     reconcile_skeleton_tasks,
 )
@@ -650,7 +646,7 @@ def test_repair_skips_when_parent_counters_change_concurrently(
     )
     db.commit()
 
-    from app.geo_generate.services.skeleton import reconciliation as recon
+    from app.geo_generate.skeleton import reconciliation as recon
 
     original = skeleton_repo.replace_running_counters
 

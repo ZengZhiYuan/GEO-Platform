@@ -1,5 +1,28 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-13 领域优先分包治理
+
+### 变更摘要
+
+`geo_generate` 从按层分包（`api/` `services/` `repositories/` `schemas/` `agents/`）改为领域优先：9 个领域包（knowledge / materials / assets / competitors / profile / tasks / optimization / skeleton / articles）+ `core/`。按域归位 `api` / `service` / `repo` / `models` / `schemas`，共享基础设施下沉 `core/`。本轮只做物理归位，**不宣称已完成领域隔离**。API 契约、路由前缀、鉴权、DB 结构、对外行为不变。
+
+### 影响范围
+
+- 代码：路径与 import 全部更新；`alembic/env.py` 改为 import 8 个有表域 `models`（profile 无表）
+- 测试：import 与字符串 mock patch 路径同步；`test_layering_boundaries.py` 改为守护领域优先结构
+- 文档：本文件；`docs/geo-generate/2026-08-13-领域优先分包治理/`；两份 GEO 生成 API 文档头部路径；`AGENTS.md` 生成域 API 注册路径
+- 迁移 / 前端 / 配置：无（无新 Alembic migration）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 backend/tests/geo_generate
+backend/.venv/bin/python -m pytest -q --timeout=60 backend/tests/geo_generate/test_layering_boundaries.py
+rg -n "geo_generate\.(api|services|repositories|schemas|agents|models|task_types|article_types|knowledge_template)(\.|$)" backend/
+```
+
+扩大后的 rg 残留扫描对 `backend/` 须为 0（文档除外）。
+
 ## 2026-08-13 骨架分析逐任务化与同步初始化
 
 ### 变更摘要

@@ -26,9 +26,9 @@ if str(_BACKEND_ROOT) not in sys.path:
 
 from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
-from app.geo_generate.models import SkeletonAnalysisRun
-from app.geo_generate.services.skeleton.pipeline import create_skeleton_run
-from app.geo_generate.services.skeleton.preparation import prepare_skeleton_run
+from app.geo_generate.skeleton.models import SkeletonAnalysisRun
+from app.geo_generate.skeleton.pipeline import create_skeleton_run
+from app.geo_generate.skeleton.preparation import prepare_skeleton_run
 from app.geo_monitoring.models import MonitorProject
 
 

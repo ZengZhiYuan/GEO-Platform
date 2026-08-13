@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
-from app.geo_generate.services.knowledge_base import (
+from app.geo_generate.core.kb_client import (
     DocumentRef,
     FakeKnowledgeBaseClient,
     HttpKnowledgeBaseClient,
@@ -311,8 +311,8 @@ def test_get_knowledge_base_client_maps_not_configured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from app.core.exceptions import BusinessException
-    from app.geo_generate.api import deps
-    from app.geo_generate.services import knowledge_base as kb_module
+    from app.geo_generate.core import deps
+    from app.geo_generate.core import kb_client as kb_module
 
     def _boom(settings=None):
         raise KnowledgeBaseNotConfiguredError("missing kb config")

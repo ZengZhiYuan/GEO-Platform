@@ -10,26 +10,26 @@ from typing import Any
 
 from sqlalchemy import select
 
-from app.geo_generate.agents.chromium_process_runtime import (
+from app.geo_generate.skeleton.agents.chromium_process_runtime import (
     get_process_playwright_runtime,
     reset_process_playwright_runtime_for_tests,
 )
-from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
-from app.geo_generate.agents.fetch_tool import FetchOutcome
-from app.geo_generate.agents.playwright_runtime import PlaywrightRuntime
-from app.geo_generate.agents.skeleton_agent import ComboResult, FetchSummary
-from app.geo_generate.article_types import SKELETON_ARTICLE_TYPES
-from app.geo_generate.models import (
+from app.geo_generate.skeleton.agents.fetch_security import UrlSecurityPolicy
+from app.geo_generate.skeleton.agents.fetch_tool import FetchOutcome
+from app.geo_generate.skeleton.agents.playwright_runtime import PlaywrightRuntime
+from app.geo_generate.skeleton.agents.skeleton_agent import ComboResult, FetchSummary
+from app.geo_generate.skeleton.article_types import SKELETON_ARTICLE_TYPES
+from app.geo_generate.skeleton.models import (
     SkeletonAnalysisRun,
     SkeletonArticleGuide,
     SkeletonTask,
     SkeletonUrlClassification,
 )
-from app.geo_generate.repositories import skeleton as skeleton_repo
-from app.geo_generate.repositories import skeleton_tasks as tasks_repo
-from app.geo_generate.services.prompts import SKELETON_PROMPT_VERSION
-from app.geo_generate.services.skeleton.classification import CLASSIFICATION_PROMPT_VERSION
-from app.geo_generate.services.skeleton.combo_execution import execute_combo_task
+from app.geo_generate.skeleton import repo_runs as skeleton_repo
+from app.geo_generate.skeleton import repo_tasks as tasks_repo
+from app.geo_generate.skeleton.prompts import SKELETON_PROMPT_VERSION
+from app.geo_generate.skeleton.classification import CLASSIFICATION_PROMPT_VERSION
+from app.geo_generate.skeleton.combo_execution import execute_combo_task
 from app.geo_monitoring.models import MonitorProject
 from tests.geo_generate.skeleton.test_playwright_runtime import FakePlaywrightFactory
 
@@ -340,7 +340,7 @@ def _install_analyze(monkeypatch, *, result: ComboResult | None = None, raise_ex
         return result
 
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.combo_execution.analyze_combo",
+        "app.geo_generate.skeleton.combo_execution.analyze_combo",
         _fake_analyze,
     )
     return captured
@@ -711,7 +711,7 @@ def test_two_combos_reuse_process_loop_chromium(db, session_factory, monkeypatch
     running_loops: list[asyncio.AbstractEventLoop] = []
 
     monkeypatch.setattr(
-        "app.geo_generate.agents.chromium_process_runtime._build_runtime",
+        "app.geo_generate.skeleton.agents.chromium_process_runtime._build_runtime",
         lambda _settings: PlaywrightRuntime(
             timeout_seconds=5,
             concurrency=1,
@@ -724,7 +724,7 @@ def test_two_combos_reuse_process_loop_chromium(db, session_factory, monkeypatch
         return ["93.184.216.34"]
 
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.combo_execution._default_dns_resolver",
+        "app.geo_generate.skeleton.combo_execution._default_dns_resolver",
         _public_resolver,
     )
     _install_analyze(monkeypatch, result=_success_result())

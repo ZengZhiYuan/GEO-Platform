@@ -7,10 +7,10 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from app.geo_generate.models import SkeletonAnalysisRun, SkeletonTask
-from app.geo_generate.repositories import skeleton as skeleton_repo
-from app.geo_generate.repositories import skeleton_tasks as repo
-from app.geo_generate.services.error_summary import build_error_summary
+from app.geo_generate.skeleton.models import SkeletonAnalysisRun, SkeletonTask
+from app.geo_generate.skeleton import repo_runs as skeleton_repo
+from app.geo_generate.skeleton import repo_tasks as repo
+from app.geo_generate.core.error_summary import build_error_summary
 
 NOW = datetime(2026, 8, 13, 12, 0, 0)
 WINDOW_START = datetime(2026, 7, 9)

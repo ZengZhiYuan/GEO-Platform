@@ -12,7 +12,7 @@ from tests.geo_generate.skeleton.test_skeleton_agent import (
     combo,
     graph_result,
 )
-from app.geo_generate.agents.skeleton_agent import analyze_combo
+from app.geo_generate.skeleton.agents.skeleton_agent import analyze_combo
 
 
 def test_analyze_combo_logs_budget_exhausted(caplog):

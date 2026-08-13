@@ -1,0 +1,229 @@
+"""文章生成流水线：状态机、事务边界、LLM 调用与一次重试。
+
+LLM 调用必须在数据库短事务之外；预期生成失败收尾后不抛出。
+认领/commit/最终收尾本身的数据库失败回滚并抛出，供 Actor 运维日志。
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from typing import Literal
+
+from sqlalchemy.orm import Session
+
+from app.core.llm_failure_log import (
+    LLMCallContext,
+    LLMFailureSource,
+    build_llm_failure_sink,
+)
+from app.core.timezone import now_store
+from app.geo_generate.articles import repo as article_repo
+from app.geo_generate.articles.generation.context import (
+    ArticleGenerationContextError,
+    load_live_article_generation_context,
+)
+from app.geo_generate.articles.generation.prompt import (
+    ArticleGenerationPrompts,
+    GeneratedArticleOutput,
+    build_article_generation_prompts,
+)
+from app.geo_generate.core.error_summary import build_error_summary
+from app.geo_generate.core.llm import (
+    GenerateLlm,
+    GenerateLlmError,
+    GenerateLlmNotConfiguredError,
+)
+
+logger = logging.getLogger(__name__)
+
+ArticleGenerationOutcome = Literal["succeeded", "failed", "skipped"]
+
+
+def _sanitize_article_generation_error(exc: Exception) -> str:
+    """将异常映射为可写入文章的受控摘要；禁止原样写入 str(exc)。"""
+    if isinstance(exc, ArticleGenerationContextError):
+        return exc.public_message[:500]
+    if isinstance(exc, GenerateLlmNotConfiguredError):
+        return "文章生成模型未配置"
+    if isinstance(exc, GenerateLlmError) and exc.code == "parse_error":
+        return "文章生成结果格式无效"
+    if isinstance(exc, GenerateLlmError):
+        return "文章生成模型调用失败"
+    return "文章生成失败"
+
+
+def _article_generation_error_stage(exc: Exception) -> str:
+    """按异常类型映射 SPEC §5.2 stage。"""
+    if isinstance(exc, ArticleGenerationContextError):
+        return "context"
+    if isinstance(exc, GenerateLlmError):
+        return "llm"
+    return "pipeline"
+
+
+def _generate_with_one_retry(
+    llm: GenerateLlm,
+    prompts: ArticleGenerationPrompts,
+    *,
+    article_id: int,
+) -> GeneratedArticleOutput:
+    """最多两次调用：仅 GenerateLlmError.retryable 时用相同 Prompt 重试一次。"""
+    last_error: Exception | None = None
+    for attempt in range(2):
+        try:
+            return llm.generate_parsed(
+                system_prompt=prompts.system,
+                user_prompt=prompts.user,
+                response_format=GeneratedArticleOutput,
+                temperature=0,
+            )
+        except GenerateLlmError as exc:
+            last_error = exc
+            if attempt == 0 and exc.retryable:
+                logger.info(
+                    "[文章生成] LLM 调用重试 article_id=%s attempt=2",
+                    article_id,
+                )
+                continue
+            raise
+    # 理论上不可达
+    assert last_error is not None
+    raise last_error
+
+
+def _complete_article(
+    session_factory: Callable[[], Session],
+    article_id: int,
+    output: GeneratedArticleOutput,
+) -> None:
+    db = session_factory()
+    try:
+        article_repo.complete_generating_article(
+            db,
+            article_id,
+            title=output.title,
+            content_markdown=output.content_markdown,
+            completed_at=now_store(),
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _fail_article(
+    session_factory: Callable[[], Session],
+    article_id: int,
+    error_summary: dict,
+) -> None:
+    db = session_factory()
+    try:
+        article_repo.fail_generating_article(
+            db,
+            article_id,
+            error_summary=error_summary,
+            completed_at=now_store(),
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _build_default_article_llm(*, article_id: int, project_id: int, tenant_id: int | None) -> GenerateLlm:
+    """默认工厂：携带文章上下文与失败审计 sink，避免无参 from_settings TypeError。"""
+    context = LLMCallContext.new(
+        source=LLMFailureSource.GEO_GENERATE_ARTICLE_GENERATION,
+        operation="generate_article",
+        biz_type="article",
+        biz_id=str(article_id),
+        project_id=project_id,
+        tenant_id=tenant_id,
+    )
+    return GenerateLlm.from_settings(
+        failure_context=context,
+        failure_sink=build_llm_failure_sink(),
+    )
+
+
+def run_article_generation(
+    *,
+    session_factory: Callable[[], Session],
+    article_id: int,
+    llm_factory: Callable[[], GenerateLlm] | None = None,
+) -> ArticleGenerationOutcome:
+    """认领 pending → 短会话加载实时上下文 → 事务外 LLM → 条件 completed/failed。
+
+    返回值供 Actor 区分：业务失败已收尾为 failed；未认领为 skipped；成功为 succeeded。
+    """
+    logger.info("[文章生成] 开始执行 article_id=%s", article_id)
+    db = session_factory()
+    try:
+        claimed = article_repo.claim_pending_article(
+            db, article_id, started_at=now_store()
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+    if claimed is None:
+        logger.info("[文章生成] 认领跳过 article_id=%s", article_id)
+        return "skipped"
+
+    logger.info(
+        "[文章生成] 认领成功 article_id=%s project_id=%s",
+        article_id,
+        claimed.project_id,
+    )
+
+    try:
+        db = session_factory()
+        try:
+            context = load_live_article_generation_context(
+                db, article_id=article_id
+            )
+        finally:
+            db.close()
+
+        logger.info("[文章生成] 上下文已加载 article_id=%s", article_id)
+        prompts = build_article_generation_prompts(context)
+        llm = (
+            llm_factory()
+            if llm_factory is not None
+            else _build_default_article_llm(
+                article_id=article_id,
+                project_id=int(claimed.project_id),
+                tenant_id=claimed.tenant_id,
+            )
+        )
+        output = _generate_with_one_retry(llm, prompts, article_id=article_id)
+    except Exception as exc:
+        stage = _article_generation_error_stage(exc)
+        logger.error(
+            "[文章生成] 终态 failed article_id=%s stage=%s exc_type=%s",
+            article_id,
+            stage,
+            type(exc).__name__,
+        )
+        _fail_article(
+            session_factory,
+            article_id,
+            build_error_summary(
+                message=_sanitize_article_generation_error(exc),
+                stage=stage,
+                exc=exc,
+            ),
+        )
+        return "failed"
+
+    _complete_article(session_factory, article_id, output)
+    logger.info("[文章生成] 终态 succeeded article_id=%s", article_id)
+    return "succeeded"

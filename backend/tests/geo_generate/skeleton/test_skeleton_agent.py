@@ -11,26 +11,26 @@ from uuid import uuid4
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
-from app.geo_generate.agents.fetch_tool import (
+from app.geo_generate.skeleton.agents.fetch_tool import (
     FetchLedger,
     FetchOutcome,
     build_fetch_tool,
 )
-from app.geo_generate.agents.skeleton_agent import (
+from app.geo_generate.skeleton.agents.skeleton_agent import (
     AgentStepBudget,
     AgentStepBudgetExceeded,
     ComboInput,
     ComboUrlInput,
     analyze_combo,
 )
-from app.geo_generate.services.prompts import (
+from app.geo_generate.skeleton.prompts import (
     SKELETON_PROMPT_VERSION,
     build_skeleton_invalid_output_prompt,
     build_skeleton_missing_urls_prompt,
     build_skeleton_system_prompt,
     build_skeleton_user_prompt,
 )
-from app.geo_generate.article_types import get_skeleton_article_type
+from app.geo_generate.skeleton.article_types import get_skeleton_article_type
 
 URL_A = "https://example.com/a"
 URL_B = "https://example.com/b"
@@ -325,7 +325,7 @@ def test_step_budget_mid_invoke_raise_error_prevents_fake_success() -> None:
                 super().__init__(max_steps=max_steps)
                 self.raise_error = False
 
-        import app.geo_generate.agents.skeleton_agent as agent_mod
+        import app.geo_generate.skeleton.agents.skeleton_agent as agent_mod
 
         original = agent_mod.AgentStepBudget
         agent_mod.AgentStepBudget = SoftBudget
@@ -427,10 +427,11 @@ def test_duplicate_tool_call_uses_fetch_ledger_cache() -> None:
 def test_agent_uses_langgraph_without_direct_sdk_dependency() -> None:
     source = (
         Path(__file__).resolve().parents[3]
-        / "app"
-        / "geo_generate"
-        / "agents"
-        / "skeleton_agent.py"
+            / "app"
+            / "geo_generate"
+            / "skeleton"
+            / "agents"
+            / "skeleton_agent.py"
     ).read_text(encoding="utf-8")
     tree = ast.parse(source)
     imported_modules = {

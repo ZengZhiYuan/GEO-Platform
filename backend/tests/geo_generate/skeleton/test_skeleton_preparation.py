@@ -8,10 +8,10 @@ from sqlalchemy import select
 
 from app.core.id_generator_runtime import next_segment_id
 from app.core.timezone import now_store
-from app.geo_generate.models import SkeletonAnalysisRun, SkeletonTask
-from app.geo_generate.repositories import skeleton as skeleton_repo
-from app.geo_generate.services.skeleton.citations import load_top_source_groups
-from app.geo_generate.services.skeleton.pipeline import create_skeleton_run
+from app.geo_generate.skeleton.models import SkeletonAnalysisRun, SkeletonTask
+from app.geo_generate.skeleton import repo_runs as skeleton_repo
+from app.geo_generate.skeleton.citations import load_top_source_groups
+from app.geo_generate.skeleton.pipeline import create_skeleton_run
 from app.geo_monitoring.models import MonitorProject, MonitorRun, Prompt, PromptSet
 from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
@@ -122,7 +122,7 @@ def _seed_citations(
 
 
 def _prepare(*args, **kwargs):
-    from app.geo_generate.services.skeleton.preparation import prepare_skeleton_run
+    from app.geo_generate.skeleton.preparation import prepare_skeleton_run
 
     return prepare_skeleton_run(*args, **kwargs)
 
@@ -147,7 +147,7 @@ def test_prepare_skeleton_run_creates_classification_manifest(
     db, session_factory, monkeypatch
 ):
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.preparation.now_store",
+        "app.geo_generate.skeleton.preparation.now_store",
         lambda: FIXED_NOW,
     )
     project = _create_project(db)
@@ -237,7 +237,7 @@ def test_classification_snapshot_survives_source_data_mutation(db, session_facto
 
 def test_prepare_zero_source_succeeds_without_tasks(db, session_factory, monkeypatch):
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.preparation.now_store",
+        "app.geo_generate.skeleton.preparation.now_store",
         lambda: FIXED_NOW,
     )
     project = _create_project(db, name="skel-empty")
@@ -278,7 +278,7 @@ def test_stage_a_uncaught_exception_fails_run_without_tasks(
         raise RuntimeError("stage-a leaked sk-abcdefghijklmnopqrstuvwxyz")
 
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.preparation.load_top_source_groups",
+        "app.geo_generate.skeleton.preparation.load_top_source_groups",
         _boom,
     )
 
@@ -339,7 +339,7 @@ def test_stage_a_read_uses_separate_session_without_writes(
         return real_load(session, **kwargs)
 
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.preparation.load_top_source_groups",
+        "app.geo_generate.skeleton.preparation.load_top_source_groups",
         _spy,
     )
 
@@ -404,7 +404,7 @@ def test_dispatch_runs_after_manifest_commit_and_survives_send_failure(
 def test_dispatch_helper_continues_remaining_ids_after_one_send_failure(
     db, session_factory, monkeypatch
 ):
-    from app.geo_generate.services.skeleton import preparation as prep_mod
+    from app.geo_generate.skeleton import preparation as prep_mod
     from app.worker.actors import skeleton_analysis as actor_mod
 
     project = _create_project(db, name="skel-helper-send")
@@ -422,7 +422,7 @@ def test_dispatch_helper_continues_remaining_ids_after_one_send_failure(
 
     monkeypatch.setattr(actor_mod.classify_skeleton_source, "send", _send)
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.dispatch.now_store",
+        "app.geo_generate.skeleton.dispatch.now_store",
         lambda: FIXED_NOW,
     )
 
