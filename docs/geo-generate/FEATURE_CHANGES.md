@@ -1,5 +1,51 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-13 骨架分析逐任务化与同步初始化
+
+### 变更摘要
+
+骨架分析由「一个长 Actor 串行 Stage A/B/C」改为：父 `geo_skeleton_analysis_run` 只做窗口快照与计数聚合；人工 `POST .../skeleton-analysis-runs` 在请求内同步完成 Stage A（冻结窗口 / Top N / 分类 task 清单并首轮分发），分类 LLM 与组合 Agent 异步执行。月调度仍非阻塞，短 Planner 调用同一初始化服务后立即退出。Stage B 按信源、Stage C 按「信源 × 文章类型」各成 `geo_skeleton_task`；分类成功后增量挂 combo。父终态仍为 `succeeded` / `partial_success` / `failed`，新增 `combo_failed`（基础设施/lease 耗尽失败；业务 skip 仍计 `combo_skipped`，对应 task `succeeded`）。删除长 Actor `analyze_skeleton_run`、进程内 `_gather_bounded` 组合并发，以及 `GEO_GENERATE_SKELETON_AGENT_CONCURRENCY` / `GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS`。独立 `worker-skeleton-task` 消费 `skeleton_task`（默认 `--processes 2 --threads 1`）。本主题不新增骨架 run 列表查询接口。另：`GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE` 在 `.env.example` 与 2026-08-09 SPEC 中此前误标为 20，现统一为与 `config.py` 默认值一致的 200；使用 `.env.example` 模板的环境分类批次将由 20 变为 200。
+
+### 影响范围
+
+- 代码：`services/skeleton/{preparation,classification_execution,combo_execution,dispatch,reconciliation,pipeline}.py`；`repositories/{skeleton,skeleton_tasks}.py`；`agents/{chromium_process_runtime,playwright_runtime,fetch_tool}.py`；`api/skeleton_analysis.py`；`schemas/articles.py`；`models.py`；`worker/actors/skeleton_analysis.py`；`scheduler/{jobs,main}.py`；Compose / Jenkins / `run_skeleton_analysis_project.py`
+- 配置：`.env.example`、README（`GEO_GENERATE_SKELETON_{CLASSIFY,COMBO}_*`、`TASK_MAX_ATTEMPTS`、`RECONCILE_*`、`GEO_GENERATE_SKELETON_TASK_WORKER_*`）
+- 迁移：Alembic `geo_generate_0007`（`combo_failed`、`geo_skeleton_task`、计数 check、部分唯一索引）；online 若存在 `pending`/`running` 骨架 run 则拒绝
+- 测试：`backend/tests/geo_generate/skeleton/` 专项（含 migration / 计数仓储 / task 仓储 / preparation / classification / combo / chromium / dispatch / reconciliation / API / actor）
+- 文档：本文件；`生成文章工作台/2026-08-13-骨架分析逐任务化与同步初始化/`；两份 API 文档；Apifox；数据库设计说明书；回改 2026-08-09/08-10/08-11 SPEC 中已被覆盖的当前行为句
+- 前端：无
+
+### 迁移与发布顺序
+
+1. 备份数据库与相关运行日志。
+2. 停止 Scheduler 和消费 `skeleton_analysis` 的旧长 Actor Worker；确认旧 `analyze_skeleton_run` 队列已清空，库中无 `pending` / `running` 骨架 run。
+3. 执行 Alembic `geo_generate_0007`。
+4. 部署新 API、Scheduler、`worker-geo-generate`（批次扫描 / 短 Planner / reconciliation）和 `worker-skeleton-task`。
+5. 先启动 Worker，再启动 Scheduler，最后切 API 流量。
+
+应用回滚不得默认 downgrade 数据库。旧代码不认识 `combo_failed` 和 `geo_skeleton_task`。
+
+### 已知边界
+
+上游 LLM 没有业务幂等键时，Worker 在 LLM/Agent 成功返回后、数据库事务提交前崩溃，可能产生一次额外付费调用或重复抓取，但不会产生重复 guide / 重复 combo task。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_skeleton_task_migration.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_run_counters_repository.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_tasks_repository.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_preparation.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_classification_execution.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_combo_execution.py \
+  backend/tests/geo_generate/skeleton/test_chromium_process_runtime.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_task_dispatch.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_reconciliation.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_manual_trigger_api.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_actor.py
+```
+
 ## 2026-08-12 优化分析理由逐条落库
 
 ### 变更摘要

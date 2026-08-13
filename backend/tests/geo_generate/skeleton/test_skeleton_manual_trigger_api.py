@@ -11,6 +11,7 @@ from app.core.exceptions import BusinessException
 from app.geo_generate.models import SkeletonAnalysisRun
 from app.geo_generate.services.skeleton import pipeline as pipeline
 from app.geo_monitoring.models import MonitorProject
+from tests.geo_generate.skeleton.test_skeleton_preparation import _seed_citations
 
 
 def _runs_url(project_id: int) -> str:
@@ -66,12 +67,20 @@ def test_trigger_manual_skeleton_run_creates_and_dispatches(db, caplog):
 
     with caplog.at_level("INFO"):
         run = pipeline.trigger_manual_skeleton_run(
-            db, project_id=project.id, dispatch=sent.append
+            db, project_id=project.id, dispatch=sent.extend
         )
 
-    assert run.status == "pending"
-    assert sent == [run.id]
+    assert run.status == "succeeded"
+    assert run.source_count == 0
+    assert run.combo_total == 0
+    assert run.completed_at is not None
+    assert sent == []
     assert any("[骨架分析]" in r.message for r in caplog.records)
+    joined = " ".join(r.message for r in caplog.records)
+    assert f"run_id={run.id}" in joined
+    assert f"project_id={project.id}" in joined
+    assert "elapsed_ms=" in joined
+    assert "https://" not in joined
 
 
 @pytest.mark.parametrize("status", ["pending", "running"])
@@ -81,7 +90,7 @@ def test_trigger_manual_skeleton_run_rejects_in_progress(db, status):
 
     with pytest.raises(BusinessException) as ei:
         pipeline.trigger_manual_skeleton_run(
-            db, project_id=project.id, dispatch=lambda _id: None
+            db, project_id=project.id, dispatch=lambda _ids: None
         )
 
     assert ei.value.code == 40948
@@ -91,63 +100,92 @@ def test_trigger_manual_skeleton_run_rejects_in_progress(db, status):
     assert _count_runs(db, project_id=project.id) == 1
 
 
-def test_trigger_manual_skeleton_run_dispatch_failure_fails_pending(db):
+def test_trigger_manual_skeleton_run_dispatch_failure_keeps_running(db):
     project = _create_project(db, name="skel-dispatch-fail")
+    _seed_citations(db, project_id=project.id, domains=2, urls_per_domain=1)
 
-    def _boom(_run_id: int) -> None:
+    def _boom(_ids) -> None:
         raise RuntimeError("broker down")
 
-    with pytest.raises(BusinessException) as ei:
-        pipeline.trigger_manual_skeleton_run(
-            db, project_id=project.id, dispatch=_boom
-        )
-
-    assert ei.value.code == 50343
-    assert ei.value.status_code == 503
-    db.expire_all()
-    rows = list(
-        db.execute(
-            select(SkeletonAnalysisRun).where(
-                SkeletonAnalysisRun.project_id == project.id
-            )
-        )
-        .scalars()
-        .all()
+    run = pipeline.trigger_manual_skeleton_run(
+        db, project_id=project.id, dispatch=_boom
     )
-    assert len(rows) == 1
-    assert rows[0].status == "failed"
-    assert rows[0].error_summary is not None
-    assert rows[0].error_summary["message"] == "dispatch_failed"
-    assert rows[0].error_summary["stage"] == "dispatch"
-    assert rows[0].error_summary["exc_type"] == "RuntimeError"
+
+    db.expire_all()
+    persisted = db.get(SkeletonAnalysisRun, run.id)
+    assert persisted.status == "running"
+    assert persisted.source_count == 2
+    assert persisted.error_summary is None
 
 
-def test_api_creates_pending_and_dispatches(client, db, monkeypatch):
-    project = _create_project(db, name="skel-api-ok")
-    sent: list[int] = []
+def test_api_returns_running_with_counts(client, db, monkeypatch):
+    project = _create_project(db, name="skel-sync-ok")
+    _seed_citations(db, project_id=project.id, domains=3, urls_per_domain=2)
+    dispatched: list[int] = []
     monkeypatch.setattr(
-        "app.worker.actors.skeleton_analysis.analyze_skeleton_run.send",
-        lambda run_id: sent.append(run_id),
+        "app.geo_generate.services.skeleton.preparation."
+        "_dispatch_classification_task_ids",
+        lambda ids, **_kwargs: dispatched.extend(ids),
+    )
+    monkeypatch.setattr(
+        "app.geo_generate.services.skeleton.classification.classify_source_urls",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("classification LLM must not run during sync init")
+        ),
     )
 
     response = client.post(_runs_url(project.id))
     assert response.status_code == 200
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["status"] == "pending"
-    assert isinstance(data["id"], int)
-    assert data["window_start"]
-    assert data["window_end"]
-    assert sent == [data["id"]]
+    data = response.json()["data"]
+    assert data["status"] == "running"
+    assert data["source_count"] == 3
+    assert data["url_total"] == 6
+    assert data["combo_total"] == 0
+    assert data["combo_succeeded"] == 0
+    assert data["combo_skipped"] == 0
+    assert data["combo_failed"] == 0
+    assert data["initialization_elapsed_ms"] >= 0
+    assert data["error_message"] is None
+    assert len(dispatched) == 3
+
+
+def test_api_zero_sources_returns_succeeded(client, db, monkeypatch):
+    project = _create_project(db, name="skel-sync-empty")
+    dispatched: list[int] = []
+    monkeypatch.setattr(
+        "app.geo_generate.services.skeleton.preparation."
+        "_dispatch_classification_task_ids",
+        lambda ids, **_kwargs: dispatched.extend(ids),
+    )
+    monkeypatch.setattr(
+        "app.geo_generate.services.skeleton.classification.classify_source_urls",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("classification LLM must not run during sync init")
+        ),
+    )
+
+    response = client.post(_runs_url(project.id))
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["status"] == "succeeded"
+    assert data["source_count"] == 0
+    assert data["url_total"] == 0
+    assert data["combo_total"] == 0
+    assert data["combo_succeeded"] == 0
+    assert data["combo_skipped"] == 0
+    assert data["combo_failed"] == 0
+    assert data["initialization_elapsed_ms"] >= 0
+    assert data["error_message"] is None
+    assert dispatched == []
 
 
 def test_api_conflict_returns_40948(client, db, monkeypatch):
     project = _create_project(db, name="skel-api-conflict")
     existing = _seed_run(db, project_id=project.id, status="running")
     monkeypatch.setattr(
-        "app.worker.actors.skeleton_analysis.analyze_skeleton_run.send",
-        lambda run_id: None,
+        "app.geo_generate.services.skeleton.preparation."
+        "_dispatch_classification_task_ids",
+        lambda _ids, **_kwargs: None,
     )
 
     response = client.post(_runs_url(project.id))
@@ -174,8 +212,9 @@ def test_api_broker_unavailable_zero_writes(client, db, monkeypatch):
     )
     sent: list[int] = []
     monkeypatch.setattr(
-        "app.worker.actors.skeleton_analysis.analyze_skeleton_run.send",
-        lambda run_id: sent.append(run_id),
+        "app.geo_generate.services.skeleton.preparation."
+        "_dispatch_classification_task_ids",
+        lambda ids, **_kwargs: sent.extend(ids),
     )
 
     response = client.post(_runs_url(project.id))
@@ -188,8 +227,9 @@ def test_api_broker_unavailable_zero_writes(client, db, monkeypatch):
 def test_api_rejects_cross_tenant(db, tenant_b_client, monkeypatch):
     project = _create_project(db, name="skel-api-tenant-a", tenant_id=100)
     monkeypatch.setattr(
-        "app.worker.actors.skeleton_analysis.analyze_skeleton_run.send",
-        lambda run_id: None,
+        "app.geo_generate.services.skeleton.preparation."
+        "_dispatch_classification_task_ids",
+        lambda _ids, **_kwargs: None,
     )
 
     response = tenant_b_client.post(_runs_url(project.id))

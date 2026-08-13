@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
 
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy import or_, select, update
 
 from app.core.timezone import from_store, now_store
@@ -20,7 +21,10 @@ from app.geo_monitoring.reports.period import (
 from app.geo_monitoring.services import schedules as schedule_service
 from app.worker.actors.optimization_analysis import run_optimization_analysis_batch
 from app.worker.actors.report import run_periodic_report_batch
-from app.worker.actors.skeleton_analysis import run_skeleton_analysis_batch
+from app.worker.actors.skeleton_analysis import (
+    reconcile_skeleton_tasks,
+    run_skeleton_analysis_batch,
+)
 
 if TYPE_CHECKING:
     from apscheduler.schedulers.base import BaseScheduler
@@ -33,7 +37,9 @@ PERIODIC_REPORT_JOB_PREFIX = "periodic_report:"
 OPTIMIZATION_ANALYSIS_JOB_ID = "optimization_analysis:weekly"
 OPTIMIZATION_ANALYSIS_TIMEZONE = "Asia/Shanghai"
 SKELETON_ANALYSIS_JOB_ID = "skeleton_analysis:daily_scan"
+SKELETON_RECONCILE_JOB_ID = "skeleton_analysis:reconcile"
 SKELETON_ANALYSIS_TIMEZONE = "Asia/Shanghai"
+_DEFAULT_SKELETON_RECONCILE_INTERVAL_SECONDS = 60
 FACT_INTEGRITY_AUDIT_JOB_ID = "fact_integrity_audit"
 FACT_INTEGRITY_AUDIT_INTERVAL_SECONDS = 15 * 60
 LLM_FAILURE_LOG_PURGE_JOB_ID = "llm_failure_log_purge"
@@ -195,7 +201,11 @@ def skeleton_analysis_fire_callback() -> None:
     run_skeleton_analysis_batch.send()
 
 
-# 注册每日 03:00 Asia/Shanghai 骨架分析扫描 Cron。
+def skeleton_reconcile_fire_callback() -> None:
+    reconcile_skeleton_tasks.send()
+
+
+# 注册每日 03:00 Asia/Shanghai 骨架扫描，以及周期 reconciliation。
 def register_skeleton_analysis_job(scheduler: BaseScheduler) -> None:
     trigger = CronTrigger(
         hour=3,
@@ -206,6 +216,24 @@ def register_skeleton_analysis_job(scheduler: BaseScheduler) -> None:
         skeleton_analysis_fire_callback,
         trigger=trigger,
         id=SKELETON_ANALYSIS_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+    from app.core.config import get_settings
+
+    interval = getattr(
+        get_settings(),
+        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
+        _DEFAULT_SKELETON_RECONCILE_INTERVAL_SECONDS,
+    )
+    if interval is None:
+        interval = _DEFAULT_SKELETON_RECONCILE_INTERVAL_SECONDS
+    scheduler.add_job(
+        skeleton_reconcile_fire_callback,
+        trigger=IntervalTrigger(seconds=int(interval)),
+        id=SKELETON_RECONCILE_JOB_ID,
         replace_existing=True,
         max_instances=1,
         coalesce=True,
