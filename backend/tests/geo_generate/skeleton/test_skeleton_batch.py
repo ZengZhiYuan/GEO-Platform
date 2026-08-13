@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from app.geo_generate.models import SkeletonAnalysisRun
-from app.geo_generate.services.skeleton_pipeline import enqueue_skeleton_batch
+from app.geo_generate.services.skeleton.pipeline import enqueue_skeleton_batch
 from app.geo_monitoring.models import MonitorProject
 
 NOW = datetime(2026, 8, 10, 3, 0, 0)

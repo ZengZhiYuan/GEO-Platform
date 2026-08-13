@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
 from app.core.id_generator_runtime import next_segment_id
-from app.geo_generate.services.skeleton_citations import load_top_source_groups
+from app.geo_generate.services.skeleton.citations import load_top_source_groups
 from app.geo_monitoring.models import MonitorProject, MonitorRun, Prompt, PromptSet
 from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,

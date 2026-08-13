@@ -664,3 +664,71 @@ def test_register_settings_reload_hook_appends():
     finally:
         config._settings_reload_hooks.remove(dummy)
 
+
+_SKELETON_NACOS_DYNAMIC_KEYS = (
+    "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS",
+    "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS",
+    "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
+    "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
+    "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
+    "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
+    "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
+    "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+)
+
+_REMOVED_SKELETON_NACOS_KEYS = (
+    "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY",
+    "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS",
+)
+
+_SKELETON_TASK_WORKER_KEYS = (
+    "GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES",
+    "GEO_GENERATE_SKELETON_TASK_WORKER_THREADS",
+)
+
+
+def test_skeleton_task_settings_are_nacos_injectable():
+    """新骨架 task 配置属于 Settings，可经 Nacos 动态注入。"""
+    import app.core.config as config
+
+    for key in _SKELETON_NACOS_DYNAMIC_KEYS:
+        assert key in config.Settings.model_fields
+
+
+def test_removed_skeleton_keys_are_not_nacos_injectable():
+    import app.core.config as config
+
+    for key in _REMOVED_SKELETON_NACOS_KEYS:
+        assert key not in config.Settings.model_fields
+
+
+def test_skeleton_task_worker_keys_are_not_nacos_or_settings_fields():
+    """Compose processes/threads 不进入 Settings，因此也不经 Nacos 热更新。"""
+    import app.core.config as config
+
+    for key in _SKELETON_TASK_WORKER_KEYS:
+        assert key not in config.Settings.model_fields
+
+
+def test_nacos_reload_applies_skeleton_classify_lease(monkeypatch, tmp_path):
+    """Nacos 下发分类 lease 后热更新生效。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+    original = os.environ.get("GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS")
+    try:
+        config.get_settings.cache_clear()
+        assert (
+            config.handle_nacos_config_change(
+                {"GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS": "1500"}
+            )
+            is True
+        )
+        assert config.get_settings().GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS == 1500
+    finally:
+        if original is None:
+            os.environ.pop("GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS", None)
+        else:
+            os.environ["GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS"] = original
+        config.get_settings.cache_clear()
+

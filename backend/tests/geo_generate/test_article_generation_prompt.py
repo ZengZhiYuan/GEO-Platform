@@ -7,8 +7,8 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from app.geo_generate.services.article_generation_context import ArticleGenerationContext
-from app.geo_generate.services.article_generation_prompt import (
+from app.geo_generate.services.article_generation.context import ArticleGenerationContext
+from app.geo_generate.services.article_generation.prompt import (
     ARTICLE_GENERATION_PROMPT_VERSION,
     ARTICLE_GENERATION_SYSTEM_PROMPT,
     ArticleGenerationPrompts,

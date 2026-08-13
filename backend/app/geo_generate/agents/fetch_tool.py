@@ -254,7 +254,9 @@ class TieredUrlFetcher:
 
         fallback_error: str | None = None
         try:
-            rendered = await self._playwright.render_html(url)
+            rendered = await self._playwright.render_html(
+                url, security_policy=self._security
+            )
             text = await asyncio.to_thread(self._extractor, rendered.html)
             if text:
                 return FetchOutcome.success(

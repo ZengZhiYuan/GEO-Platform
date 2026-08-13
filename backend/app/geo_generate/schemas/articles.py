@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.geo_generate.schemas.common import ErrorSummaryApi
+
 
 class ArticleStatus(StrEnum):
     PENDING = "pending"
@@ -70,6 +72,14 @@ class SkeletonAnalysisRunResponse(BaseModel):
     status: str
     window_start: datetime
     window_end: datetime
+    source_count: int
+    url_total: int
+    combo_total: int
+    combo_succeeded: int
+    combo_skipped: int
+    combo_failed: int
+    initialization_elapsed_ms: int
+    error_message: ErrorSummaryApi = None
 
 
 class ArticleListItem(BaseModel):
