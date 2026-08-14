@@ -4,8 +4,9 @@
 Markdown 阶段必须使用同一套最终 URL 集合。
 
 规则：
-1. 仅处理「有正文」的 URL：``bodies`` 缺失键的 URL 视为不可用，
-   不参与最终集合（上层应把抓取成功且有正文的 URL 传入 ``selected``）。
+1. 仅处理「有正文」的 URL：「有正文」= ``bodies`` 中该 URL 的值为非空
+   字符串；缺失键或值为空串均视为不可用，不参与最终集合（上层应把
+   抓取成功且有正文的 URL 传入 ``selected``）。
 2. 淘汰顺序复用 SPEC §5 选择排序（``skeleton_selection.combo_url_sort_key``）
    的反序：按排序升序排列后，从低优先级尾部逐个淘汰，直到 JSON 与
    Markdown 两阶段 prompt 都 fit（长度 <= max_prompt_chars）。
@@ -34,15 +35,18 @@ def fit_urls_to_context_budget(
 ) -> list[ComboUrlInput]:
     """把最终 URL 集合裁到两阶段 prompt 的上下文预算内。
 
-    ``selected`` 中在 ``bodies`` 缺失正文的 URL 视为不可用，直接跳过；
-    剩余的按 ``combo_url_sort_key`` 升序排列（最高优先级在前），
-    若两阶段 prompt 都能放下全部则全部保留，否则从低优先级尾部
-    逐个淘汰，直到两阶段都 fit。0 条 fit 时返回空列表。
+    ``selected`` 中在 ``bodies`` 缺失或为空串正文的 URL 视为不可用，
+    直接跳过；剩余的按 ``combo_url_sort_key`` 升序排列（最高优先级
+    在前），若两阶段 prompt 都能放下全部则全部保留，否则从低优先级
+    尾部逐个淘汰，直到两阶段都 fit。0 条 fit 时返回空列表。
+
+    递减扫描的正确性依赖回调输出长度随 URL 条数单调不减（正常
+    prompt 拼接满足此假设）；不满足时可能提前返回非最优前缀。
 
     返回列表保持排序顺序，元素为原 ``ComboUrlInput`` 对象（不可变）。
     入参不被修改；不产生任何失败标记。
     """
-    available = [u for u in selected if u.url in bodies]
+    available = [u for u in selected if bodies.get(u.url)]
     if not available:
         return []
 

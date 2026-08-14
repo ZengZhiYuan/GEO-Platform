@@ -207,19 +207,45 @@ class TestOverBudget:
             "https://example.com/c",
         ]
 
+    def test_multiple_evictions_keep_top_prefix(self):
+        """需连续淘汰多条（递减循环多次迭代）：保留最高优先级前缀。"""
+        selected = [
+            _url("d", citation_count=1),
+            _url("a", citation_count=4),
+            _url("b", citation_count=3),
+            _url("c", citation_count=2),
+        ]
+        bodies = _bodies(*selected)
+        # 每 URL 贡献 50：4 条=210 > 120、3 条=160 > 120 → 淘汰 2 条；
+        # 2 条=110 <= 120 恰好 fit
+        final = fit_urls_to_context_budget(
+            selected,
+            bodies,
+            build_json_prompt=_make_builder(base=10, per_url=50),
+            build_markdown_prompt=_make_builder(base=10, per_url=50),
+            max_prompt_chars=120,
+        )
+        assert [u.url for u in final] == [
+            "https://example.com/a",
+            "https://example.com/b",
+        ]
+
 
 class TestNoBodyConvention:
     def test_urls_without_body_skipped(self):
-        """bodies 缺失键的 URL 视为不可用，不参与最终集合。"""
+        """bodies 缺失键或空串正文的 URL 均视为不可用，不参与最终集合。"""
         selected = [
-            _url("a", citation_count=3),
-            _url("b", citation_count=2),
-            _url("c", citation_count=1),
+            _url("a", citation_count=4),
+            _url("b", citation_count=3),
+            _url("c", citation_count=2),
+            _url("d", citation_count=1),
         ]
         bodies = {
             "https://example.com/a": "body-a",
-            "https://example.com/c": "body-c",
-        }  # b 无正文
+            "https://example.com/b": "",  # 空串正文：视为无正文
+            "https://example.com/d": "body-d",
+            # c 缺失键：视为无正文
+        }
         final = fit_urls_to_context_budget(
             selected,
             bodies,
@@ -229,7 +255,7 @@ class TestNoBodyConvention:
         )
         assert [u.url for u in final] == [
             "https://example.com/a",
-            "https://example.com/c",
+            "https://example.com/d",
         ]
 
     def test_all_without_body_returns_empty(self):
