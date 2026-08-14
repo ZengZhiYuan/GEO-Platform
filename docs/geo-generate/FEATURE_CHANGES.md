@@ -1,5 +1,44 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-14 骨架组合程序提取与结构化合成
+
+### 变更摘要
+
+信源文章骨架分析（Stage C）组合算法由「ReAct 按 URL 工具调用」改为「快照选 URL → 抓正文 → 上下文预算兜底淘汰 → 两阶段 LLM 结构化合成」：一次「信源 × 文章类型」组合产出 `guide_json`（结构化骨架与填充建议，`schema_version=1`）与 `guide_markdown`（完整写作指导纯文本）两类结果。
+
+- **快照选择**：六级排序（`citation_count` 降序 → `ai_platform_counts` 数降序 → 有非空 `quoted_texts` 优先 → 条数降序 → 去空白总字符降序 → `normalized_url` 升序）最多选 `GEO_GENERATE_SKELETON_SELECT_K`（默认 30）条；标题近重复（casefold 归一化后相同或互为包含）剔除，不足时归一化相同者排除、仅包含变体可补足 N。
+- **正文抽取**：httpx 拿到 HTML 后用统一正文抽取（JSON-LD `articleBody` / 主容器 / 侧栏降权 / Trafilatura 候选评分取最高分非空）抽正文，正文为空才 Playwright 回退；删除 LangChain 工具路径与 ReAct 组合路径。
+- **上下文预算**：JSON 与 Markdown 两阶段必须使用同一最终 URL 集，超预算按选择排序反序从低优先级尾部淘汰（兜底，不算抓取失败，不新增排除计数字段）。
+- **两阶段合成**：JSON 阶段 `temperature=0` + 内嵌 JSON Schema + 服务端 Pydantic 校验，结构失败带错误原因修正重试；Markdown 阶段返回纯文本，仅做非空 / 可存储校验；0 条可用 URL 不调 LLM（combo `skipped`）。
+- **统一 retry**：新增生成域统一 LLM transport retry helper（`run_llm_with_transport_retry`），只重试 `GenerateLlmError.retryable=True`，指数退避 2/4 秒；文章生成、优化理由、骨架分类既有调用迁移到统一 helper，共享 `GEO_GENERATE_LLM_MAX_ATTEMPTS`（默认 3）请求预算；业务纠错仍保留各调用方模块内控制。
+- **持久化与下游消费**：`SkeletonArticleGuide` 新增 `guide_json` 与 `llm_input_url_ids`（JSON，可空，历史行 NULL 不回填）；短事务写抓取台账、guide 两字段、最终参与 LLM 的 URL id 集合与 combo 终态；文章生成只使用同时具备非空 `guide_json` 与非空 `guide_markdown` 的 guide，按 sections 摘要 + 完整 Markdown 写作指导展开。
+
+### 影响范围
+
+- 代码：`geo_generate/services/`（新增 `llm_retry.py`、`skeleton_selection.py`、`skeleton_body_extract.py`、`skeleton_guide_schema.py`、`skeleton_context_budget.py`、`skeleton_synthesize.py`；修改 `skeleton_pipeline.py`、`prompts.py`、`llm.py`、`article_generation.py`、`optimization_reason.py`、`skeleton_classification.py`、`article_generation_context.py`）；`geo_generate/agents/fetch_tool.py`（`fetch_once` 接入正文抽取，删除 `build_fetch_tool` 与 LangChain tool）；`geo_generate/repositories/skeleton.py`；`geo_generate/models.py`；`geo_generate/article_types.py`（新增 `TYPE_PRIOR_ROLES` 类型先验）；`core/config.py`；`core/llm_failure_log.py`（新增 `LLMFailureSource.GEO_GENERATE_SKELETON_SYNTHESIZE`）；Alembic 迁移 `geo_generate_0007`
+- 测试：新增 `test_llm_retry.py` 与 `skeleton/` 下 `test_skeleton_{selection,body_extract,guide_schema,context_budget,synthesize,guide_json_migration}.py` 等；改造 `test_combo_execution.py`、`test_skeleton_runs_repo.py`、`test_skeleton_agent.py`、`test_article_generation_*.py`、`test_optimization_reason_generator.py` 等
+- 数据库：`geo_skeleton_article_guide` 新增 `guide_json`（JSON，nullable）与 `llm_input_url_ids`（JSON list[int]，nullable）
+- 配置：`GEO_GENERATE_SKELETON_SELECT_K`（默认 30，范围 1..200，run 创建时冻结 `params.select_k`）、`GEO_GENERATE_LLM_MAX_ATTEMPTS`（默认 3，`ge=1`，fail-fast）
+- 文档：本文件；`生成文章工作台/2026-08-13-骨架组合程序提取与结构化合成/`（SPEC/PLAN）
+- API / 前端：无新增对外接口（combo 合成是骨架分析内部流程；`guide_json` / `llm_input_url_ids` 为内部持久化字段，不进入对外契约）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -v --timeout=60 \
+  backend/tests/geo_generate/test_llm_retry.py \
+  backend/tests/geo_generate/skeleton \
+  backend/tests/geo_generate/test_article_generation_context.py \
+  backend/tests/geo_generate/test_article_generation_prompt.py \
+  backend/tests/geo_generate/test_article_generation_pipeline.py \
+  backend/tests/geo_generate/test_optimization_reason_generator.py
+```
+
+```bash
+backend/.venv/bin/alembic -c backend/alembic.ini heads
+backend/.venv/bin/alembic -c backend/alembic.ini upgrade head --sql
+```
+
 ## 2026-08-11 geo_generate 中文运维日志补齐
 
 ### 变更摘要
