@@ -28,6 +28,10 @@ from tests.geo_generate.optimization_analysis_factories import (
 TENANT_ID = 9
 
 
+async def _async_noop_sleep(seconds: float) -> None:
+    """统一 transport retry 的 async sleep 注入：测试中不真正等待。"""
+
+
 class FakeReasonGenerator:
     def generate(self, issue_context: dict) -> tuple[str, dict, str]:
         return (
@@ -686,8 +690,7 @@ def test_pipeline_real_reason_success_persists_final_prompt_and_model(
     )
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
-        sleep=lambda _s: None,
-        retry_delay_seconds=0,
+        sleep=_async_noop_sleep,
     )
 
     run_analysis_pipeline(

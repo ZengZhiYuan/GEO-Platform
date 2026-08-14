@@ -163,6 +163,24 @@ def _succeeded_raw(
     )
 
 
+def _record_sleeps(sleeps: list[float]):
+    """注入到生成器的异步退避 recorder（统一 transport retry 的 async sleep 语义）。"""
+
+    async def _record(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    return _record
+
+
+def _noop_sleep(seconds: float) -> None:
+    """未触发 retryable 时不会被调用；保持 async 兼容占位。"""
+
+    async def _noop(_: float) -> None:
+        pass
+
+    return _noop()
+
+
 class FakeGenerateLlm:
     def __init__(self, outputs: list[Any], *, model: str = "fake-model") -> None:
         self.model = model
@@ -231,8 +249,7 @@ def test_generator_first_success_returns_reason_prompt_and_model():
 
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
-        sleep=sleeps.append,
-        retry_delay_seconds=0,
+        sleep=_record_sleeps(sleeps),
     )
     reason, prompt, model = generator.generate(ctx)
 
@@ -246,7 +263,7 @@ def test_generator_first_success_returns_reason_prompt_and_model():
     assert sleeps == []
 
 
-# --- Step 2: 瞬时错误原 Prompt 重试 ---
+# --- Step 2: 瞬时错误原 Prompt 重试（统一 transport retry 指数退避） ---
 
 
 def test_generator_retries_same_prompt_after_transient_error():
@@ -267,8 +284,7 @@ def test_generator_retries_same_prompt_after_transient_error():
 
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
-        sleep=sleeps.append,
-        retry_delay_seconds=1.0,
+        sleep=_record_sleeps(sleeps),
     )
     reason, prompt, model = generator.generate(ctx)
 
@@ -279,7 +295,8 @@ def test_generator_retries_same_prompt_after_transient_error():
     assert fake_llm.calls[0]["system_prompt"] == fake_llm.calls[1]["system_prompt"]
     assert fake_llm.calls[0]["user_prompt"] == fake_llm.calls[1]["user_prompt"]
     assert fake_llm.calls[0]["user_prompt"] == first_prompt.user
-    assert sleeps == [1.0]
+    # 统一 transport retry 指数退避：第二次请求前等 2s
+    assert sleeps == [2.0]
 
 
 # --- Step 3: 无效输出修正重试 ---
@@ -311,8 +328,7 @@ def test_generator_correction_retry_includes_full_first_output(invalid_first: st
 
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
-        sleep=sleeps.append,
-        retry_delay_seconds=0,
+        sleep=_record_sleeps(sleeps),
     )
     reason, prompt, model = generator.generate(ctx)
 
@@ -339,8 +355,7 @@ def test_generator_parse_error_does_not_use_correction_retry():
     fake_llm = FakeGenerateLlm(["not-a-json{{{", _succeeded_raw()])
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
-        sleep=lambda _: None,
-        retry_delay_seconds=0,
+        sleep=_noop_sleep,
     )
     with pytest.raises(BusinessException) as exc_info:
         generator.generate(ctx)
@@ -348,10 +363,11 @@ def test_generator_parse_error_does_not_use_correction_retry():
     assert exc_info.value.message == "优化理由生成服务不可用"
 
 
-# --- Step 4: 最大两次与不可重试 ---
+# --- Step 4: 预算共享与不可重试 ---
 
 
-def test_generator_never_calls_more_than_twice():
+def test_budget_shares_transport_and_correction_retry():
+    """transport retry 与业务修正重试共享 max_attempts 预算，不突破。"""
     from app.geo_generate.services.optimization_reason import (
         LlmOptimizationReasonGenerator,
     )
@@ -370,18 +386,54 @@ def test_generator_never_calls_more_than_twice():
 
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
-        sleep=sleeps.append,
-        retry_delay_seconds=0,
+        max_attempts=2,
+        sleep=_record_sleeps(sleeps),
     )
     with pytest.raises(BusinessException) as exc_info:
         generator.generate(ctx)
 
     assert len(fake_llm.calls) == 2
+    assert sleeps == [2.0]  # transport retry 一次退避
     assert len(fake_llm._outputs) == 1  # 第三次从未消费
     _assert_sanitized(
         exc_info.value,
         forbidden=[answer_a, "99999", "https://", "sk-fake"],
     )
+
+
+def test_business_correction_never_exceeds_max_attempts():
+    """连续业务修正重试不突破 max_attempts（每次修正均消耗同一预算）。"""
+    from app.geo_generate.services.optimization_reason import (
+        LlmOptimizationReasonGenerator,
+    )
+
+    ctx = _base_issue_context()
+    bad1 = _succeeded_raw(evidence_observation_ids=[90001, 99991])
+    bad2 = _succeeded_raw(evidence_observation_ids=[90002, 99992])
+    bad3 = _succeeded_raw(evidence_observation_ids=[90001, 99993])
+    fake_llm = FakeGenerateLlm(
+        [
+            bad1,
+            bad2,
+            bad3,
+            _succeeded_raw(),  # 若第 4 次被调用会成功，测试应失败
+        ]
+    )
+    sleeps: list[float] = []
+
+    generator = LlmOptimizationReasonGenerator(
+        fake_llm,
+        max_attempts=3,
+        sleep=_record_sleeps(sleeps),
+    )
+    with pytest.raises(BusinessException) as exc_info:
+        generator.generate(ctx)
+
+    # 三次业务修正均失败，预算耗尽即停止，绝不超过 max_attempts
+    assert len(fake_llm.calls) == 3
+    assert sleeps == []  # 修正重试无 transport 错误，不等待
+    assert len(fake_llm._outputs) == 1
+    assert exc_info.value.code == 50346
 
 
 def test_insufficient_evidence_does_not_retry():
@@ -406,8 +458,7 @@ def test_insufficient_evidence_does_not_retry():
 
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
-        sleep=sleeps.append,
-        retry_delay_seconds=0,
+        sleep=_record_sleeps(sleeps),
     )
     with pytest.raises(BusinessException) as exc_info:
         generator.generate(ctx)
@@ -442,8 +493,7 @@ def test_non_retryable_llm_error_does_not_retry():
 
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
-        sleep=sleeps.append,
-        retry_delay_seconds=0,
+        sleep=_record_sleeps(sleeps),
     )
     with pytest.raises(BusinessException) as exc_info:
         generator.generate(ctx)
@@ -509,8 +559,7 @@ def test_retry_prompt_over_limit_does_not_call_second_time(monkeypatch):
     sleeps: list[float] = []
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
-        sleep=sleeps.append,
-        retry_delay_seconds=0,
+        sleep=_record_sleeps(sleeps),
     )
     with pytest.raises(BusinessException) as exc_info:
         generator.generate(ctx)
@@ -540,8 +589,8 @@ def test_two_failures_raise_sanitized_business_error():
 
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
-        sleep=sleeps.append,
-        retry_delay_seconds=0,
+        max_attempts=2,
+        sleep=_record_sleeps(sleeps),
     )
     with pytest.raises(BusinessException) as exc_info:
         generator.generate(ctx)

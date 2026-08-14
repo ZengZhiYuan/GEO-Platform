@@ -247,7 +247,7 @@ def _install_classify(
     code_by_url: dict[str, str | None],
     counter: dict[str, int] | None = None,
 ) -> None:
-    def _fake_classify(llm, *, source, batch_size):
+    def _fake_classify(llm, *, source, batch_size, max_attempts=None, sleep=None):
         if counter is not None:
             counter["classify"] += 1
         return {item.url: code_by_url.get(item.url) for item in source.urls}
@@ -782,7 +782,7 @@ def _install_classify_tracking(
     seen_urls: list[str],
     counter: dict[str, int] | None = None,
 ) -> None:
-    def _fake_classify(llm, *, source, batch_size):
+    def _fake_classify(llm, *, source, batch_size, max_attempts=None, sleep=None):
         if counter is not None:
             counter["classify"] += 1
         for item in source.urls:

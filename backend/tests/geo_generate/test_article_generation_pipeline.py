@@ -305,6 +305,15 @@ def test_pipeline_claims_generates_and_completes(
     assert len(fake.calls) == 1
 
 
+def _record_sleeps(sleeps: list[float]):
+    """注入到 run_article_generation 的异步退避 recorder（async sleep 语义）。"""
+
+    async def _record(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    return _record
+
+
 def test_retryable_llm_error_retries_once_then_succeeds(
     session_factory, pending_article_with_live_context
 ):
@@ -314,12 +323,15 @@ def test_retryable_llm_error_retries_once_then_succeeds(
             GeneratedArticleOutput(title="标题", content_markdown="正文"),
         ]
     )
+    sleeps: list[float] = []
     run_article_generation(
         session_factory=session_factory,
         article_id=pending_article_with_live_context,
         llm_factory=lambda: fake,
+        sleep=_record_sleeps(sleeps),
     )
     assert fake.call_count == 2
+    assert sleeps == [2.0]  # 统一 transport retry 指数退避：第二次请求前等 2s
     assert _load_article(session_factory, pending_article_with_live_context).status == (
         "completed"
     )
@@ -347,27 +359,49 @@ def test_non_retryable_parse_error_does_not_retry(
     assert article.generation_completed_at is not None
 
 
-def test_retryable_llm_error_fails_after_one_retry(
+def test_retryable_llm_error_fails_after_budget(
     session_factory, pending_article_with_live_context
 ):
     fake = SequencedLlm(
         [
             GenerateLlmError("timeout", retryable=True, code="timeout"),
             GenerateLlmError("timeout", retryable=True, code="timeout"),
+            GenerateLlmError("timeout", retryable=True, code="timeout"),
         ]
     )
+    sleeps: list[float] = []
     run_article_generation(
         session_factory=session_factory,
         article_id=pending_article_with_live_context,
         llm_factory=lambda: fake,
+        sleep=_record_sleeps(sleeps),
     )
     article = _load_article(session_factory, pending_article_with_live_context)
-    assert fake.call_count == 2
+    # 统一 transport retry 预算 = GEO_GENERATE_LLM_MAX_ATTEMPTS 默认 3
+    assert fake.call_count == 3
+    assert sleeps == [2.0, 4.0]  # 指数退避：第 2 次前 2s、第 3 次前 4s
     assert article.status == "failed"
     assert article.error_summary is not None
     assert article.error_summary["message"] == "文章生成模型调用失败"
     assert article.error_summary["stage"] == "llm"
     assert article.error_summary["exc_type"] == "GenerateLlmError"
+
+
+def test_non_retryable_llm_error_does_not_sleep_or_retry(
+    session_factory, pending_article_with_live_context
+):
+    fake = SequencedLlm(
+        [GenerateLlmError("invalid", retryable=False, code="parse_error")]
+    )
+    sleeps: list[float] = []
+    run_article_generation(
+        session_factory=session_factory,
+        article_id=pending_article_with_live_context,
+        llm_factory=lambda: fake,
+        sleep=_record_sleeps(sleeps),
+    )
+    assert fake.call_count == 1
+    assert sleeps == []  # 非 retryable 不等待不重试
 
 
 def test_llm_not_configured_fails_without_retry(

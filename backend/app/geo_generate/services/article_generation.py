@@ -1,4 +1,4 @@
-"""文章生成流水线：状态机、事务边界、LLM 调用与一次重试。
+"""文章生成流水线：状态机、事务边界、LLM 调用与统一 transport retry。
 
 LLM 调用必须在数据库短事务之外；预期生成失败收尾后不抛出。
 认领/commit/最终收尾本身的数据库失败回滚并抛出，供 Actor 运维日志。
@@ -6,8 +6,9 @@ LLM 调用必须在数据库短事务之外；预期生成失败收尾后不抛�
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Literal
 
 from sqlalchemy.orm import Session
@@ -24,20 +25,24 @@ from app.geo_generate.services.article_generation_context import (
     load_live_article_generation_context,
 )
 from app.geo_generate.services.article_generation_prompt import GeneratedArticleOutput
-from app.geo_generate.services.prompts import (
-    ArticleGenerationPrompts,
-    build_article_generation_prompts,
-)
 from app.geo_generate.services.error_summary import build_error_summary
 from app.geo_generate.services.llm import (
     GenerateLlm,
     GenerateLlmError,
     GenerateLlmNotConfiguredError,
 )
+from app.geo_generate.services.llm_retry import run_llm_with_transport_retry
+from app.geo_generate.services.prompts import (
+    ArticleGenerationPrompts,
+    build_article_generation_prompts,
+)
 
 logger = logging.getLogger(__name__)
 
 ArticleGenerationOutcome = Literal["succeeded", "failed", "skipped"]
+
+# 文章生成无修正重试：统一 transport retry 预算默认取 GEO_GENERATE_LLM_MAX_ATTEMPTS
+DEFAULT_MAX_ATTEMPTS = 3
 
 
 def _sanitize_article_generation_error(exc: Exception) -> str:
@@ -62,34 +67,44 @@ def _article_generation_error_stage(exc: Exception) -> str:
     return "pipeline"
 
 
-def _generate_with_one_retry(
+def _generate_article(
     llm: GenerateLlm,
     prompts: ArticleGenerationPrompts,
     *,
     article_id: int,
+    max_attempts: int,
+    sleep: Callable[[float], Awaitable[None]],
 ) -> GeneratedArticleOutput:
-    """最多两次调用：仅 GenerateLlmError.retryable 时用相同 Prompt 重试一次。"""
-    last_error: Exception | None = None
-    for attempt in range(2):
-        try:
-            return llm.generate_parsed(
-                system_prompt=prompts.system,
-                user_prompt=prompts.user,
-                response_format=GeneratedArticleOutput,
-                temperature=0,
+    """在统一 transport retry 预算内生成文章（无业务修正重试）。
+
+    retryable 错误指数退避（2/4s）重试；非 retryable 错误立即抛出；
+    预算耗尽抛最后一次异常。调用点为同步上下文，用 asyncio.run 桥接。
+    """
+
+    def operation() -> GeneratedArticleOutput:
+        return llm.generate_parsed(
+            system_prompt=prompts.system,
+            user_prompt=prompts.user,
+            response_format=GeneratedArticleOutput,
+            temperature=0,
+        )
+
+    try:
+        return asyncio.run(
+            run_llm_with_transport_retry(
+                operation,
+                max_attempts=max_attempts,
+                sleep=sleep,
             )
-        except GenerateLlmError as exc:
-            last_error = exc
-            if attempt == 0 and exc.retryable:
-                logger.info(
-                    "[文章生成] LLM 调用重试 article_id=%s attempt=2",
-                    article_id,
-                )
-                continue
-            raise
-    # 理论上不可达
-    assert last_error is not None
-    raise last_error
+        )
+    except GenerateLlmError as exc:
+        logger.info(
+            "[文章生成] LLM 调用失败 article_id=%s attempts=%s exc_type=%s",
+            article_id,
+            max_attempts,
+            type(exc).__name__,
+        )
+        raise
 
 
 def _complete_article(
@@ -156,9 +171,13 @@ def run_article_generation(
     session_factory: Callable[[], Session],
     article_id: int,
     llm_factory: Callable[[], GenerateLlm] | None = None,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> ArticleGenerationOutcome:
     """认领 pending → 短会话加载实时上下文 → 事务外 LLM → 条件 completed/failed。
 
+    ``max_attempts`` 为统一 transport retry 预算（默认 3）；``sleep`` 供测试
+    注入退避 recorder，生产保持 asyncio.sleep。
     返回值供 Actor 区分：业务失败已收尾为 failed；未认领为 skipped；成功为 succeeded。
     """
     logger.info("[文章生成] 开始执行 article_id=%s", article_id)
@@ -204,7 +223,13 @@ def run_article_generation(
                 tenant_id=claimed.tenant_id,
             )
         )
-        output = _generate_with_one_retry(llm, prompts, article_id=article_id)
+        output = _generate_article(
+            llm,
+            prompts,
+            article_id=article_id,
+            max_attempts=max_attempts,
+            sleep=sleep,
+        )
     except Exception as exc:
         stage = _article_generation_error_stage(exc)
         logger.error(

@@ -561,6 +561,8 @@ def run_skeleton_pipeline(
             return "succeeded"
 
         batch_size = _settings_int(cfg, "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE", 20)
+        # Stage B 分类与 Stage C 合成共享同一 LLM 请求预算（GEO_GENERATE_LLM_MAX_ATTEMPTS）
+        max_attempts = _settings_int(cfg, "GEO_GENERATE_LLM_MAX_ATTEMPTS", 3)
         llm = classify_llm or _build_default_skeleton_classify_llm(
             cfg,
             run_id=int(run_id),
@@ -625,7 +627,10 @@ def run_skeleton_pipeline(
                     urls=pending,
                 )
                 new_codes = classify_source_urls(
-                    llm, source=pending_source, batch_size=batch_size
+                    llm,
+                    source=pending_source,
+                    batch_size=batch_size,
+                    max_attempts=max_attempts,
                 )
                 classify_requested += len(pending)
                 codes.update(new_codes)
@@ -702,7 +707,6 @@ def run_skeleton_pipeline(
         select_k = int((claimed.params or {}).get("select_k") or _settings_int(
             cfg, "GEO_GENERATE_SKELETON_SELECT_K", 30
         ))
-        max_attempts = _settings_int(cfg, "GEO_GENERATE_LLM_MAX_ATTEMPTS", 3)
         combo_outcomes = _run_combos(
             combos=combos,
             settings=cfg,
