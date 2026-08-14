@@ -16,8 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from app.geo_generate.article_types import SECTION_ROLES
 
-# 非空字符串（长度 >= 1）
-NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
+# 非空字符串（去除首尾空白后长度 >= 1）
+NonEmptyStr = Annotated[str, StringConstraints(min_length=1, strip_whitespace=True)]
 # 非空字符串列表（1–n 条，每条非空）
 NonEmptyStrList = Annotated[list[NonEmptyStr], Field(min_length=1)]
 

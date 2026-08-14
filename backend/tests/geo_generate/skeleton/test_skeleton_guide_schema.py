@@ -245,3 +245,39 @@ def test_guide_json_schema_for_prompt_exportable():
         set(enums) == set(SECTION_ROLES)
         for enums in role_enums
     )
+
+
+@pytest.mark.parametrize("whitespace", ["   ", " \n\t ", "\t\t"])
+def test_blank_strings_rejected(whitespace):
+    # 全空白串语义为空，必须被拒绝（template / heading_pattern / evidence / 列表元素）
+    payload = _valid_payload()
+    payload["title_pattern"]["template"] = whitespace
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+    payload = _valid_payload()
+    payload["sections"][0]["heading_pattern"] = whitespace
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+    payload = _valid_payload()
+    payload["sections"][0]["citation_hotspot"]["evidence"] = whitespace
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+    payload = _valid_payload()
+    payload["overall_fill_guidance"] = [whitespace]
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+
+def test_string_whitespace_normalized():
+    # 前后空白被归一化：guide_json 字段直接用于 prompt，应去除首尾空白
+    payload = _valid_payload()
+    payload["title_pattern"]["template"] = "  {关键词}{主题}攻略  "
+    payload["sections"][0]["citation_hotspot"]["evidence"] = "\n观察句\t"
+    payload["overall_fill_guidance"] = [" 全文用具体数据支撑 "]
+    model = GuideJson.model_validate(payload)
+    assert model.title_pattern.template == "{关键词}{主题}攻略"
+    assert model.sections[0].citation_hotspot.evidence == "观察句"
+    assert model.overall_fill_guidance == ["全文用具体数据支撑"]
