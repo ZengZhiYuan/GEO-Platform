@@ -568,7 +568,7 @@ Prompt-Version: {ARTICLE_GENERATION_PROMPT_VERSION}
 
 【结构与发布质量】
 
-7. 按目标信源和文章类型骨架组织文章结构，按照写作指导或者指南以及相关资料进行创作。
+7. 按目标信源和文章类型骨架组织文章结构：骨架 sections 摘要给出结构指令，必须按其 order 顺序逐节展开正文，每节用对应 heading_pattern 作为小标题，并按该节 purpose 与 fill 指导写作；写作前必须通读完整 Markdown 写作指导，再结合相关资料创作。
 8. 标题与正文适合独立发布；正文直接回答读者问题，不出现内部 Prompt、选题 ID、骨架分析、监测平台指标或「为了被 AI 引用」等元话术。
 
 【内容立场】
@@ -616,6 +616,37 @@ def _section(title: str, body: str) -> str:
     body = body if body.strip() else "（无）"
     return f"## {title}\n\n{body}"
 
+
+def _render_guide_sections_summary(guide_json: Any) -> str:
+    """渲染 guide_json 的 sections 摘要：逐节列出 order / role / heading_pattern / purpose。
+
+    作为面向 LLM 的“按此结构展开”指令，与完整 Markdown 写作指导并列展示；
+    guide_json 缺失或非 dict（历史行防御）时返回空串，由调用方降级提示。
+    """
+    if not isinstance(guide_json, dict):
+        return ""
+    sections = guide_json.get("sections")
+    if not isinstance(sections, list) or not sections:
+        return ""
+    lines = [
+        "按骨架 sections 的 order 顺序逐节展开正文；每节使用对应的 heading_pattern"
+        "作为小标题，并按该节 purpose 与 fill 指导写作；写作前通读完整 Markdown 写作指导。"
+        "骨架示例或写法提示不是已验证的事实，不得当作品牌事实。",
+        "",
+    ]
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        order = section.get("order")
+        role = section.get("role") or ""
+        heading_pattern = section.get("heading_pattern") or ""
+        purpose = section.get("purpose") or ""
+        lines.append(
+            f"{order}. {role} —— heading_pattern：{heading_pattern}；purpose：{purpose}"
+        )
+    return "\n".join(lines)
+
+
 def build_article_generation_prompts(
     context: ArticleGenerationContext,
 ) -> ArticleGenerationPrompts:
@@ -625,12 +656,26 @@ def build_article_generation_prompts(
         "article_type": context.article_type,
     }
 
+    # guide_meta 保持纯元数据：排除 guide_markdown 与 guide_json；
+    # guide_json 的 sections 摘要单独渲染为结构指令（对 LLM 更友好）。
     guide_meta = {
         key: value
         for key, value in context.guide.items()
-        if key != "guide_markdown"
+        if key not in ("guide_markdown", "guide_json")
     }
     guide_markdown = context.guide.get("guide_markdown") or ""
+    guide_sections_summary = _render_guide_sections_summary(
+        context.guide.get("guide_json")
+    )
+    skeleton_body_parts = [f"元数据：\n{_json_block(guide_meta)}"]
+    if guide_sections_summary:
+        skeleton_body_parts.append(
+            f"### 骨架 sections 摘要\n\n{guide_sections_summary}"
+        )
+    else:
+        # 历史行防御：guide_json 缺失时明确提示，不渲染 sections 摘要
+        skeleton_body_parts.append("（无 guide_json）")
+    skeleton_body_parts.append(f"完整骨架 Markdown：\n{guide_markdown}")
 
     material_blocks: list[str] = []
     for index, material in enumerate(context.materials, start=1):
@@ -669,7 +714,7 @@ def build_article_generation_prompts(
         ),
         _section(
             "当前信源文章骨架",
-            f"元数据：\n{_json_block(guide_meta)}\n\n完整骨架 Markdown：\n{guide_markdown}",
+            "\n\n".join(skeleton_body_parts),
         ),
         _section("当前目标品牌档案", _json_block(context.brand_profile)),
         _section("当前五视角品牌知识", context.knowledge_markdown),

@@ -370,6 +370,12 @@ def get_current_succeeded_guide(
             SkeletonArticleGuide.status == "succeeded",
         )
     ).scalar_one_or_none()
-    if guide is None or not (guide.guide_markdown or "").strip():
+    if (
+        guide is None
+        or not (guide.guide_markdown or "").strip()
+        or not guide.guide_json
+    ):
+        # 新生成链路只使用同时具备非空 guide_json 与非空 guide_markdown 的 guide；
+        # 历史行只有 guide_markdown、guide_json 为 NULL 或空 dict 时视为不可用。
         return None
     return run, guide
