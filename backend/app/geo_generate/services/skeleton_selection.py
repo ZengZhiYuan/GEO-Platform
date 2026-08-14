@@ -54,11 +54,14 @@ def _is_near_duplicate(norm: str, seen: set[str]) -> bool:
     return any(norm == s or norm in s or s in norm for s in seen)
 
 
-def _sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+def combo_url_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
     """SPEC §5 六级排序键；缺失字段按等价默认值参与排序。
 
     citation_count 缺省 0、ai_platform_counts 缺省 {}、
     quoted_texts 缺省 []、normalized_url 缺省用 url。
+
+    公开导出供预算淘汰（skeleton_context_budget）复用，
+    保证淘汰顺序与选择排序一致（单一事实来源）。
     """
     citation_count = item.get("citation_count") or 0
     platforms = item.get("ai_platform_counts") or {}
@@ -140,7 +143,7 @@ def select_combo_urls(
     if select_k < 1:
         raise ValueError(f"select_k 必须 >= 1，收到 {select_k}")
 
-    sorted_items = sorted(urls, key=_sort_key)
+    sorted_items = sorted(urls, key=combo_url_sort_key)
 
     seen: set[str] = set()
     chosen, rejected = _first_pass(sorted_items, limit=select_k, seen=seen)
