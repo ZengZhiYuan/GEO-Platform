@@ -29,3 +29,14 @@
 ## 发布与运维
 
 生产发布前必须重新创建并验证备份/PITR、核对生产 schema 指纹、停止写入者、执行迁移前/后哈希校验，并在应用版本部署后完成 API、采集、调度、报告和 GEO 生成 smoke。该迁移没有自动 downgrade；异常时应恢复备份/PITR，禁止手工加减八小时或直接改回无时区类型。
+
+## 测试环境对齐
+
+`geo_monitoring_0043` 的预检只面向生产副本的 `sc_geo`（63 `timestamptz` + 79 `timestamp`），在测试库（`public`、142 列全 `timestamp`）会安全中止，不做任何 DDL。测试库如需对齐 `timestamptz`，使用专用脚本 `backend/scripts/migrate_test_timestamptz.py`：
+
+1. `alembic upgrade geo_generate_0007`（在 `public` 建 `geo_skeleton_task`，8 个时间列已为 `timestamptz`）；
+2. `python backend/scripts/migrate_test_timestamptz.py --dry-run` 预览 142 列；
+3. `python backend/scripts/migrate_test_timestamptz.py` 执行转换（单事务，预检/后检失败即回滚）；
+4. `alembic stamp geo_monitoring_0043` 对齐版本号。
+
+测试库由应用以 `Asia/Shanghai` 墙钟写入，脚本统一按 `AT TIME ZONE 'Asia/Shanghai'` 转换；若有外部直写或导入的时间字段，执行前须人工确认其历史语义。
