@@ -313,6 +313,35 @@ def test_prompt_sections_summary_degrades_gracefully_without_guide_json():
     assert "骨架 sections 摘要" not in prompts.user
 
 
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        "not-a-dict",
+        ["not-a-dict"],
+        {"sections": "not-a-list"},
+        {"sections": [None, {"order": 1, "role": "hook"}]},
+        {"sections": []},
+    ],
+)
+def test_prompt_sections_summary_degrades_on_malformed_guide_json(malformed):
+    """guide_json 为畸形结构（非 dict / sections 非 list / section 非 dict）时安全降级。
+
+    不抛异常：完整 Markdown 指导保留；sections 摘要段不渲染或只渲染可读部分。
+    """
+    context = _full_context()
+    context.guide["guide_json"] = malformed
+    prompts = build_article_generation_prompts(context)
+
+    assert "当前骨架哨兵：完整骨架 Markdown。" in prompts.user
+    if malformed == {"sections": [None, {"order": 1, "role": "hook"}]}:
+        # 部分 section 畸形时安全跳过，其余正常渲染
+        assert "骨架 sections 摘要" in prompts.user
+        assert "1. hook" in prompts.user
+    else:
+        assert "（无 guide_json）" in prompts.user
+        assert "骨架 sections 摘要" not in prompts.user
+
+
 def test_prompt_sections_summary_lists_each_section():
     """多节 guide_json：sections 摘要逐节列出 order / role / heading_pattern / purpose。"""
     guide_json = dict(GUIDE_JSON)

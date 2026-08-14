@@ -568,7 +568,7 @@ Prompt-Version: {ARTICLE_GENERATION_PROMPT_VERSION}
 
 【结构与发布质量】
 
-7. 按目标信源和文章类型骨架组织文章结构：骨架 sections 摘要给出结构指令，必须按其 order 顺序逐节展开正文，每节用对应 heading_pattern 作为小标题，并按该节 purpose 与 fill 指导写作；写作前必须通读完整 Markdown 写作指导，再结合相关资料创作。
+7. 按目标信源和文章类型骨架组织文章结构：骨架 sections 摘要给出结构指令，必须按其 order 顺序逐节展开正文，每节用对应 heading_pattern 作为小标题，并按该节 purpose 指导写作，具体填充建议见完整 Markdown 写作指导；写作前必须通读完整 Markdown 写作指导，再结合相关资料创作。
 8. 标题与正文适合独立发布；正文直接回答读者问题，不出现内部 Prompt、选题 ID、骨架分析、监测平台指标或「为了被 AI 引用」等元话术。
 
 【内容立场】
@@ -630,7 +630,8 @@ def _render_guide_sections_summary(guide_json: Any) -> str:
         return ""
     lines = [
         "按骨架 sections 的 order 顺序逐节展开正文；每节使用对应的 heading_pattern"
-        "作为小标题，并按该节 purpose 与 fill 指导写作；写作前通读完整 Markdown 写作指导。"
+        "作为小标题，并按该节 purpose 指导写作，具体填充建议见完整 Markdown 写作指导；"
+        "写作前通读完整 Markdown 写作指导。"
         "骨架示例或写法提示不是已验证的事实，不得当作品牌事实。",
         "",
     ]
