@@ -27,7 +27,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
-from app.core.timezone import now_store
+from app.core.timezone import from_store, now_store
 from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.reports.renderer import (
     PeriodicReportNoData,
@@ -113,9 +113,13 @@ class GeoReport(BaseModel):
     report_type: Mapped[str] = mapped_column(
         String(20), default="single_run", server_default="single_run", nullable=False
     )
-    # 周期边界（左闭右开，naive 本地时间）；仅周期报告填写
-    period_start: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
-    period_end: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    # 周期边界（左闭右开，UTC aware 时间）；仅周期报告填写
+    period_start: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    period_end: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     # OSS 上传返回的 ossId；上传成功后立即落库
     oss_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     status: Mapped[str] = mapped_column(
@@ -131,7 +135,7 @@ class GeoReport(BaseModel):
     checksum: Mapped[str | None] = mapped_column(String(128), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
 
 
@@ -144,11 +148,13 @@ def is_stale_generating_report(
     """判断 generating 报告是否因超时可被回收。"""
     if report.status != "generating":
         return False
-    reference = now or now_store()
+    reference = from_store(now or now_store())
     updated = report.updated_at
     if updated is None:
         return True
-    return updated <= reference - stale_after
+    # SQLite 不保留 DateTime(timezone=True) 的 tzinfo；生产迁移后两端均为
+    # timestamptz。统一按 UTC 比较，避免测试/兼容读取出现 naive-aware 比较异常。
+    return from_store(updated) <= reference - stale_after
 
 
 class ReportStorage:

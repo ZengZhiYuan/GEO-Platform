@@ -5,12 +5,12 @@ from __future__ import annotations
 import logging
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 logger = logging.getLogger(__name__)
 
-STORE_TIMEZONE = "Asia/Shanghai"
+STORE_TIMEZONE = "UTC"
 DEFAULT_APP_TIMEZONE = STORE_TIMEZONE
 
 _app_zoneinfo: ZoneInfo | None = None
@@ -36,31 +36,46 @@ def configure_process_timezone(tz_name: str) -> ZoneInfo:
     return _app_zoneinfo
 
 
-def get_store_timezone() -> ZoneInfo:
+def get_store_timezone() -> tzinfo:
     """返回固定的数据表存储时区（不可通过配置修改）。"""
-    return ZoneInfo(STORE_TIMEZONE)
+    return timezone.utc
 
 
 def now_store() -> datetime:
-    """返回用于写入数据表的 naive 本地墙钟时间。"""
-    return datetime.now(get_store_timezone()).replace(tzinfo=None)
+    """返回用于写入数据表的 UTC aware 时间。"""
+    return datetime.now(timezone.utc)
 
 
 def to_store(value: datetime) -> datetime:
-    """将任意 datetime 转为数据表存储用的 naive 墙钟时间。"""
+    """将 aware datetime 归一化为数据表存储用的 UTC 时间。"""
     if value.tzinfo is None:
-        return value
-    return value.astimezone(get_store_timezone()).replace(tzinfo=None)
+        # SQLite 测试库不保留 timezone=True 的 tzinfo；兼容其读取结果。
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def from_store(value: datetime) -> datetime:
-    """将数据表中的 naive 时间解释为存储时区的 aware datetime。"""
-    store_tz = get_store_timezone()
+    """将数据表中的 aware 时间归一化为 UTC。"""
     if value.tzinfo is None:
-        return value.replace(tzinfo=store_tz)
-    return value.astimezone(store_tz)
+        # PostgreSQL 生产表完成迁移后不会经过该分支；仅兼容 SQLite 测试库。
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def as_utc(value: datetime) -> datetime:
     """将存储时区时间统一转为 UTC aware。"""
-    return from_store(value).astimezone(timezone.utc)
+    return from_store(value)
+
+
+def require_utc_datetime(value: datetime) -> datetime:
+    """校验 API 时间输入为带 UTC 偏移的时间点。"""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("datetime must include UTC offset Z or +00:00")
+    if value.utcoffset() != timedelta(0):
+        raise ValueError("datetime must use UTC offset Z or +00:00")
+    return value.astimezone(timezone.utc)
+
+
+def format_utc_datetime(value: datetime) -> str:
+    """将数据库时间以 RFC 3339 UTC ``Z`` 格式输出。"""
+    return from_store(value).isoformat().replace("+00:00", "Z")

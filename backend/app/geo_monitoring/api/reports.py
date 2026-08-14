@@ -6,13 +6,14 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, Path, Query
 from fastapi.responses import HTMLResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.exceptions import BusinessException
 from app.core.response import paginate, success
+from app.core.timezone import format_utc_datetime, require_utc_datetime
 from app.geo_monitoring.reports.html_renderer import render_structured_html
 from app.geo_monitoring.reports.periodic_service import (
     PeriodicReportTriggerRequest as PeriodicReportServiceRequest,
@@ -54,6 +55,11 @@ class PeriodicReportCreateRequest(BaseModel):
     period_end: datetime
     enqueue: bool = True
 
+    @field_validator("period_start", "period_end")
+    @classmethod
+    def _validate_utc_period_boundary(cls, value: datetime) -> datetime:
+        return require_utc_datetime(value)
+
 
 # 将报告 ORM 行序列化为 API 响应字段
 def _report_payload(report: GeoReport) -> dict:
@@ -62,8 +68,8 @@ def _report_payload(report: GeoReport) -> dict:
         "project_id": report.project_id,
         "run_id": report.run_id,
         "report_type": report.report_type,
-        "period_start": report.period_start.isoformat() if report.period_start else None,
-        "period_end": report.period_end.isoformat() if report.period_end else None,
+        "period_start": format_utc_datetime(report.period_start) if report.period_start else None,
+        "period_end": format_utc_datetime(report.period_end) if report.period_end else None,
         "oss_id": report.oss_id,
         "status": report.status,
         "format": report.format,
@@ -72,9 +78,9 @@ def _report_payload(report: GeoReport) -> dict:
         "file_size": report.file_size,
         "checksum": report.checksum,
         "error_message": report.error_message,
-        "completed_at": report.completed_at.isoformat() if report.completed_at else None,
-        "created_at": report.created_at.isoformat(),
-        "updated_at": report.updated_at.isoformat(),
+        "completed_at": format_utc_datetime(report.completed_at) if report.completed_at else None,
+        "created_at": format_utc_datetime(report.created_at),
+        "updated_at": format_utc_datetime(report.updated_at),
     }
 
 

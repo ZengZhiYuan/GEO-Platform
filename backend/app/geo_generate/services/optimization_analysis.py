@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal, Sequence
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -1088,11 +1089,12 @@ class BatchEnqueueResult:
 
 
 def _week_start_store(period_end: datetime) -> datetime:
-    """period_end 所在自然周周一 00:00（存储时区 naive）。"""
-    local = to_store(period_end)
-    return (local - timedelta(days=local.weekday())).replace(
+    """按上海自然周切分 period_end，并返回 UTC 存储时刻。"""
+    local = to_store(period_end).astimezone(ZoneInfo("Asia/Shanghai"))
+    week_start = (local - timedelta(days=local.weekday())).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
+    return to_store(week_start)
 
 
 def _resolve_active_target_brand_id(db: Session, project_id: int) -> int | None:

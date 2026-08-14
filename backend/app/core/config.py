@@ -200,7 +200,7 @@ class Settings(BaseSettings):
     APP_NAME: str = "ai-application-monitoring"
     APP_ENV: str = "dev"
     DEBUG: bool = Field(default=False, validation_alias="APP_DEBUG")
-    APP_TIMEZONE: str = "Asia/Shanghai"
+    APP_TIMEZONE: str = "UTC"
 
     # 后端服务
     BACKEND_HOST: str = "0.0.0.0"

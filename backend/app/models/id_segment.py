@@ -58,7 +58,7 @@ class IdSegmentAllocation(Base):
     segment_size: Mapped[int] = mapped_column(BigInteger, nullable=False, default=10000)
     version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime,
+        DateTime(timezone=True),
         default=_now_store_default,
         onupdate=_now_store_default,
         nullable=False,

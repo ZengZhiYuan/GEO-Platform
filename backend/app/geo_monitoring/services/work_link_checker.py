@@ -9,7 +9,7 @@ from functools import lru_cache
 from threading import BoundedSemaphore
 from time import monotonic
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Callable
 from urllib.parse import urljoin, urlsplit
@@ -20,7 +20,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.core.timezone import now_store, to_store
+from app.core.timezone import from_store, now_store, to_store
 from app.geo_monitoring.models import TrackedWork, TrackedWorkUrlAlias
 from app.geo_monitoring.models import DomainSourceType
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
@@ -32,7 +32,7 @@ _PUBLISHED_AT_SOURCE_PRIORITY = {
     "json_ld": 3,
     "article_record": 4,
 }
-_MIN_PUBLISHED_AT = datetime(1990, 1, 1)
+_MIN_PUBLISHED_AT = datetime(1990, 1, 1, tzinfo=timezone.utc)
 _PUBLISHED_AT_FUTURE_TOLERANCE = timedelta(hours=24)
 
 
@@ -456,7 +456,8 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
             work is None
             or work.url_match_version != expected_version
             or work.url_match_hash != expected_hash
-            or work.next_check_at != lease_until
+            or work.next_check_at is None
+            or from_store(work.next_check_at) != lease_until
         ):
             return
         work.last_checked_at = checked_at

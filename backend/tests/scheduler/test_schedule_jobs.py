@@ -5,6 +5,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from freezegun import freeze_time
 import pytest
 
+from app.core.timezone import from_store
 from app.geo_monitoring.models import MonitorRun, TrackedWork
 from app.geo_monitoring.schemas import ScheduleCreate
 from app.geo_monitoring.services import schedules as schedule_service
@@ -380,4 +381,4 @@ def test_work_link_check_scan_releases_reservation_when_send_fails(
         stored = db.get(TrackedWork, work_id)
         assert stored is not None
         assert stored.link_check_dispatch_token is None
-        assert stored.next_check_at == scheduler_jobs.now_store()
+        assert from_store(stored.next_check_at) == scheduler_jobs.now_store()

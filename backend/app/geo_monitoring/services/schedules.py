@@ -51,10 +51,9 @@ def validate_cron_expr(cron_expr: str) -> str:
 
 # 根据调度 ID 与计划触发时间生成幂等键
 def build_idempotency_key(schedule_id: int, planned_fire_time: datetime) -> str:
-    # 内嵌数据表固定存储时区（Asia/Shanghai）墙钟时间，与 to_store/now_store 口径一致，
-    # 便于运维直接从 idempotency_key 读取上海本地触发时刻。
-    shanghai_time = planned_fire_time.astimezone(get_store_timezone())
-    return f"schedule:{schedule_id}:{shanghai_time.isoformat()}"
+    # 内嵌 UTC 存储时刻，与 to_store/now_store 口径一致；调度自身时区已在此前归一。
+    stored_time = planned_fire_time.astimezone(get_store_timezone())
+    return f"schedule:{schedule_id}:{stored_time.isoformat()}"
 
 
 # 计算 cron 在指定时区下的下一次触发时间（UTC）
@@ -590,7 +589,7 @@ def _create_scheduled_run(
         matches,
     )
     now_store_at = now_store()
-    # 更新调度上次/下次运行时间（next_run_at 为上海 naive 墙钟）
+    # 更新调度上次/下次运行时间（均为 UTC 存储时刻）。
     schedule.last_run_at = now_store_at
     schedule.next_run_at = to_store(
         compute_next_fire_time(
@@ -703,7 +702,7 @@ def fire_schedule(
 ) -> MonitorRun | None:
     """触发调度运行。
 
-    ``planned_fire_time`` 为 UTC aware instant；``next_run_at`` 等字段为上海 naive 墙钟。
+    ``planned_fire_time`` 与 ``next_run_at`` 等字段均为 UTC 存储时刻。
     返回创建/复用的 MonitorRun；若因同项目存在运行中 Run 而跳过，则返回 None 并写一条
     ``skipped`` 调度执行日志。
     """

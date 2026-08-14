@@ -25,16 +25,18 @@ class BaseModel(Base):
     )
     # 创建与更新时间
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, default=_now_store_default, nullable=False
+        DateTime(timezone=True), default=_now_store_default, nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime,
+        DateTime(timezone=True),
         default=_now_store_default,
         onupdate=_now_store_default,
         nullable=False,
     )
     # 软删除标记与时间
-    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     is_deleted: Mapped[bool] = mapped_column(
         Boolean, server_default=false(), default=False, nullable=False
     )
