@@ -1,25 +1,17 @@
-"""两级抓取：Trafilatura 主路径与 Playwright 回退（不触网）。"""
+"""两级抓取：httpx 正文抽取（extract_article_body）与 Playwright 回退（不触网）。"""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 
 import httpx
 
+from app.geo_generate.agents import fetch_tool as fetch_tool_mod
 from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
 from app.geo_generate.agents.fetch_tool import TieredUrlFetcher
 from app.geo_generate.agents.playwright_runtime import PlaywrightFetchError, RenderedPage
 
-
-class ScriptedExtractor:
-    def __init__(self, results: list[str | None]) -> None:
-        self._results = list(results)
-
-    def __call__(self, html: str) -> str | None:
-        if not self._results:
-            return None
-        return self._results.pop(0)
+URL = "https://example.com/a"
 
 
 class FakePlaywrightRuntime:
@@ -56,12 +48,9 @@ def make_fetcher(
     *,
     raw_html: str | None = "<article>原始正文</article>",
     raw_error: str | None = None,
-    extractor: Callable[[str], str | None] | None = None,
     playwright: FakePlaywrightRuntime | None = None,
     playwright_error: str | None = None,
 ) -> TieredUrlFetcher:
-    url = "https://example.com/a"
-
     if playwright is None:
         playwright = FakePlaywrightRuntime(
             rendered_html="<article>渲染后正文</article>",
@@ -86,40 +75,81 @@ def make_fetcher(
         transport=httpx.MockTransport(handler),
         follow_redirects=False,
     )
-    policy = UrlSecurityPolicy(allowed_urls={url}, resolver=_public_resolver)
-    if extractor is None:
-        extractor = lambda _html: "原始正文"
-
+    policy = UrlSecurityPolicy(allowed_urls={URL}, resolver=_public_resolver)
     return TieredUrlFetcher(
         http_client=client,
-        extractor=extractor,
         playwright_runtime=playwright,
         security_policy=policy,
     )
 
 
-def test_raw_html_trafilatura_success_does_not_start_playwright() -> None:
+def test_raw_html_body_extract_success_does_not_start_playwright() -> None:
     async def _run() -> None:
+        runtime = FakePlaywrightRuntime(rendered_html="<article>渲染后正文</article>")
         fetcher = make_fetcher(
             raw_html="<article>原始正文</article>",
-            extractor=lambda _: "原始正文",
+            playwright=runtime,
         )
-        result = await fetcher.fetch_once("https://example.com/a")
+        result = await fetcher.fetch_once(URL)
         assert result.ok is True and result.method == "trafilatura"
-        assert fetcher.playwright.calls == 0
+        assert result.text == "原始正文"
+        assert runtime.calls == 0
 
     asyncio.run(_run())
 
 
-def test_empty_primary_extraction_uses_rendered_html_then_trafilatura() -> None:
+def test_quoted_texts_are_forwarded_to_body_extract(monkeypatch) -> None:
+    received: list[tuple[str, tuple[str, ...]]] = []
+
+    def fake_extract(html: str, *, quoted_texts=()):
+        received.append((html, tuple(quoted_texts)))
+        return "正文"
+
+    monkeypatch.setattr(fetch_tool_mod, "extract_article_body", fake_extract)
+
     async def _run() -> None:
-        extractor = ScriptedExtractor([None, "渲染后正文"])
-        runtime = FakePlaywrightRuntime(rendered_html="<article>渲染后正文</article>")
-        result = await make_fetcher(extractor=extractor, playwright=runtime).fetch_once(
-            "https://example.com/a"
+        fetcher = make_fetcher(raw_html="<article>正文</article>")
+        result = await fetcher.fetch_once(
+            URL,
+            quoted_texts=["平台引用句子A", "平台引用句子B"],
         )
+        assert result.ok is True and result.method == "trafilatura"
+        assert received, "fetch_once 必须调用 extract_article_body"
+        assert received[0][1] == ("平台引用句子A", "平台引用句子B")
+
+    asyncio.run(_run())
+
+
+def test_empty_primary_extraction_uses_rendered_html() -> None:
+    async def _run() -> None:
+        runtime = FakePlaywrightRuntime(rendered_html="<article>渲染后正文</article>")
+        fetcher = make_fetcher(raw_html="", playwright=runtime)
+        result = await fetcher.fetch_once(URL)
         assert runtime.page_content_called is True
         assert result.ok is True and result.method == "playwright"
+        assert result.text == "渲染后正文"
+
+    asyncio.run(_run())
+
+
+def test_quoted_texts_forwarded_on_playwright_fallback(monkeypatch) -> None:
+    received: list[tuple[str, tuple[str, ...]]] = []
+
+    def fake_extract(html: str, *, quoted_texts=()):
+        received.append((html, tuple(quoted_texts)))
+        # 第一次（httpx 主路径）返回 None 强制走 Playwright 回退
+        return None if len(received) == 1 else "渲染后正文"
+
+    monkeypatch.setattr(fetch_tool_mod, "extract_article_body", fake_extract)
+
+    async def _run() -> None:
+        runtime = FakePlaywrightRuntime(rendered_html="<article>渲染后正文</article>")
+        fetcher = make_fetcher(raw_html="<article>正文</article>", playwright=runtime)
+        result = await fetcher.fetch_once(URL, quoted_texts=["平台引用句子A"])
+        assert runtime.page_content_called is True
+        assert result.ok is True and result.method == "playwright"
+        assert len(received) == 2
+        assert received[1][1] == ("平台引用句子A",)
 
     asyncio.run(_run())
 
@@ -129,7 +159,7 @@ def test_both_levels_fail_skips_url() -> None:
         result = await make_fetcher(
             raw_error="timeout",
             playwright_error="playwright_timeout",
-        ).fetch_once("https://example.com/a")
+        ).fetch_once(URL)
         assert result.ok is False and result.method is None
         assert result.primary_error == "timeout"
         assert result.fallback_error == "playwright_timeout"

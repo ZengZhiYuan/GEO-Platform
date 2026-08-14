@@ -1,24 +1,23 @@
-"""两级抓取工具：Trafilatura 主路径、Playwright 回退与抓取台账。"""
+"""两级抓取：httpx 正文抽取（extract_article_body）、Playwright 回退与抓取台账。"""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 import httpx
 import trafilatura
-from langchain_core.tools import tool
 
 from app.geo_generate.agents.fetch_security import FetchSecurityError, UrlSecurityPolicy
 from app.geo_generate.agents.playwright_runtime import (
     PlaywrightFetchError,
     PlaywrightRuntime,
 )
+from app.geo_generate.services.skeleton_body_extract import extract_article_body
 
 logger = logging.getLogger(__name__)
 
@@ -81,19 +80,6 @@ class FetchOutcome:
             primary_error=primary_error,
             fallback_error=fallback_error,
         )
-
-    def to_tool_json(self) -> str:
-        payload: dict[str, Any] = {
-            "url": self.url,
-            "attempted": self.attempted,
-            "ok": self.ok,
-            "method": self.method,
-            "title": self.title,
-            "text": self.text,
-            "primary_error": self.primary_error,
-            "fallback_error": self.fallback_error,
-        }
-        return json.dumps(payload, ensure_ascii=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +146,12 @@ class FetchLedger:
 
 
 def extract_with_trafilatura(html: str) -> str | None:
-    """默认正文抽取；供 asyncio.to_thread 调用。"""
+    """Trafilatura 单源抽取。
+
+    兼容保留：skeleton_pipeline 仍将其作为 ``TieredUrlFetcher(extractor=...)``
+    显式传入；``fetch_once`` 已统一改走 ``extract_article_body``，该参数与函数
+    在 Task 10 接线清理 pipeline 传参后移除。
+    """
     text = trafilatura.extract(html)
     if text is None:
         return None
@@ -174,19 +165,21 @@ def _is_html_content_type(value: str) -> bool:
 
 
 class TieredUrlFetcher:
-    """httpx HTML + Trafilatura；失败后 Playwright page.content() + Trafilatura。"""
+    """httpx 主路径 + ``extract_article_body``；正文为 None 时 Playwright 渲染回退。"""
 
     def __init__(
         self,
         *,
         http_client: httpx.AsyncClient,
-        extractor: Extractor,
+        extractor: Extractor | None = None,
         playwright_runtime: PlaywrightRuntime | Any,
         security_policy: UrlSecurityPolicy,
         max_bytes: int = _DEFAULT_MAX_BYTES,
         max_chars: int = _DEFAULT_MAX_CHARS,
     ) -> None:
         self._http = http_client
+        # 兼容保留：skeleton_pipeline 仍显式传入 extract_with_trafilatura；
+        # fetch_once 统一走 extract_article_body，Task 10 接线时清理该参数。
         self._extractor = extractor
         self.playwright = playwright_runtime
         self._playwright = playwright_runtime
@@ -239,11 +232,26 @@ class TieredUrlFetcher:
 
         return None, "too_many_redirects"
 
-    async def fetch_once(self, url: str) -> FetchOutcome:
+    async def fetch_once(
+        self,
+        url: str,
+        *,
+        quoted_texts: Sequence[str] = (),
+    ) -> FetchOutcome:
+        """抓取单个 URL：httpx 正文抽取优先，失败/空正文才走 Playwright 回退。
+
+        ``quoted_texts`` 为平台实际引用句子列表，透传给 ``extract_article_body``
+        作为候选评分加权（命中 +12）。正文抽取是同步纯函数，经
+        ``asyncio.to_thread`` 执行避免阻塞事件循环。
+        """
         await self._security.validate_allowed_url(url)
         primary_html, primary_error = await self._fetch_raw_html(url)
         if primary_html is not None:
-            text = await asyncio.to_thread(self._extractor, primary_html)
+            text = await asyncio.to_thread(
+                extract_article_body,
+                primary_html,
+                quoted_texts=tuple(quoted_texts),
+            )
             if text:
                 return FetchOutcome.success(
                     url=url,
@@ -255,7 +263,11 @@ class TieredUrlFetcher:
         fallback_error: str | None = None
         try:
             rendered = await self._playwright.render_html(url)
-            text = await asyncio.to_thread(self._extractor, rendered.html)
+            text = await asyncio.to_thread(
+                extract_article_body,
+                rendered.html,
+                quoted_texts=tuple(quoted_texts),
+            )
             if text:
                 return FetchOutcome.success(
                     url=url,
@@ -272,33 +284,3 @@ class TieredUrlFetcher:
             primary_error=primary_error,
             fallback_error=fallback_error,
         )
-
-
-def build_fetch_tool(*, ledger: FetchLedger, fetcher: TieredUrlFetcher):
-    """返回 LangChain ``fetch_url`` 工具。"""
-
-    @tool("fetch_url")
-    async def fetch_url(url: str) -> str:
-        """抓取当前组合白名单 URL；两级失败时返回 ok=false。"""
-        try:
-            ledger.ensure_allowed(url)
-        except FetchSecurityError as exc:
-            host = urlparse(url).hostname or "-"
-            logger.warning(
-                "[骨架Agent] 抓取拒绝 host=%s reason=%s",
-                host,
-                exc.code,
-            )
-            return json.dumps(
-                {
-                    "url": url,
-                    "attempted": False,
-                    "ok": False,
-                    "error": exc.code,
-                },
-                ensure_ascii=False,
-            )
-        outcome = await ledger.get_or_fetch(url, fetcher.fetch_once)
-        return outcome.to_tool_json()
-
-    return fetch_url
