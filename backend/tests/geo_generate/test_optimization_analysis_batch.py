@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 
 from app.geo_generate.models import OptimizationAnalysis
 from app.geo_generate.repositories import optimization_analyses
-from app.geo_generate.services.optimization.analysis import enqueue_weekly_batch
+from app.geo_generate.services.optimization.analysis import (
+    _week_start_store,
+    enqueue_weekly_batch,
+)
 from app.geo_monitoring.models import MonitorProject
 from tests.geo_generate.optimization_analysis_factories import (
     DEFAULT_PERIOD_END,
@@ -18,6 +21,15 @@ from tests.geo_generate.optimization_analysis_factories import (
 
 TENANT_ID = 9
 PERIOD_END = DEFAULT_PERIOD_END  # 2026-08-08 Sat 06:00 → 本周周一 2026-08-03 00:00
+
+
+def test_week_start_store_uses_shanghai_natural_week_for_aware_utc_value():
+    """周一 06:00 上海调度应归入本周，而不是 UTC 周日的上周。"""
+    period_end = datetime(2026, 8, 9, 22, 0, tzinfo=timezone.utc)
+
+    assert _week_start_store(period_end) == datetime(
+        2026, 8, 9, 16, 0, tzinfo=timezone.utc
+    )
 
 
 def _seed_active_with_runs(db, *, project_name: str):

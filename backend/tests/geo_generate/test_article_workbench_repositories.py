@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from app.core.timezone import now_store
+from app.core.timezone import from_store, now_store
 from app.geo_generate.repositories import articles, optimization_analyses, optimization_issues
 from app.geo_generate.services.error_summary import build_error_summary
 
@@ -233,7 +233,7 @@ def test_update_analysis_fields_pending_to_running(db):
     db.refresh(updated)
 
     assert updated.status == "running"
-    assert updated.started_at == started
+    assert from_store(updated.started_at) == started
 
 
 def test_issue_unique_per_analysis_prompt(db):

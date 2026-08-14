@@ -1328,7 +1328,7 @@ def test_domain_classifier_json_mode_switch_defaults_off_and_summary(tmp_path):
 def test_app_timezone_defaults_to_asia_shanghai(tmp_path):
     settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
 
-    assert settings.APP_TIMEZONE == "Asia/Shanghai"
+    assert settings.APP_TIMEZONE == "UTC"
 
 
 def test_app_timezone_rejects_invalid_value(tmp_path):
@@ -1336,9 +1336,11 @@ def test_app_timezone_rejects_invalid_value(tmp_path):
         make_settings(REPORT_STORAGE_DIR=str(tmp_path), APP_TIMEZONE="Invalid/Zone")
 
 
-def test_app_timezone_rejects_non_shanghai_value(tmp_path):
-    with pytest.raises(ValidationError, match="APP_TIMEZONE must be 'Asia/Shanghai'"):
-        make_settings(REPORT_STORAGE_DIR=str(tmp_path), APP_TIMEZONE="UTC")
+def test_app_timezone_rejects_non_utc_value(tmp_path):
+    with pytest.raises(ValidationError, match="APP_TIMEZONE must be 'UTC'"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path), APP_TIMEZONE="Asia/Shanghai"
+        )
 
 
 def test_configure_process_timezone_sets_env_and_returns_zoneinfo():
@@ -1362,7 +1364,7 @@ def test_env_example_uses_placeholders_without_real_connection_values():
     assert "sk-" not in text
     assert "AGENT_LLM_PROVIDER=openai_compatible" in text
     assert "AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED=false" in text
-    assert "APP_TIMEZONE=Asia/Shanghai" in text
+    assert "APP_TIMEZONE=UTC" in text
     assert "MOLIZHISHU_ENABLED=false" in text
     assert "MOLIZHISHU_BASE_URL=" in text
     assert "MOLIZHISHU_API_TOKEN=" in text

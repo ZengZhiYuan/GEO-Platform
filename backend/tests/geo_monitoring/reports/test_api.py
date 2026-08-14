@@ -331,8 +331,8 @@ def test_manual_periodic_report_api_creates_weekly_report(
         f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
         json={
             "report_type": "weekly",
-            "period_start": "2026-07-20T00:00:00",
-            "period_end": "2026-07-27T00:00:00",
+            "period_start": "2026-07-19T16:00:00Z",
+            "period_end": "2026-07-26T16:00:00Z",
             "enqueue": True,
         },
     )
@@ -347,8 +347,8 @@ def test_manual_periodic_report_api_creates_weekly_report(
     assert report["report_type"] == "weekly"
     assert report["format"] == "pdf"
     assert report["status"] == "pending"
-    assert report["period_start"] == "2026-07-20T00:00:00"
-    assert report["period_end"] == "2026-07-27T00:00:00"
+    assert report["period_start"] == "2026-07-19T16:00:00Z"
+    assert report["period_end"] == "2026-07-26T16:00:00Z"
     assert report["relative_storage_path"] is None
     assert sent_report_ids == [report["id"]]
 
@@ -358,14 +358,36 @@ def test_manual_periodic_report_api_rejects_non_natural_week(client, analyzed_ru
         f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
         json={
             "report_type": "weekly",
-            "period_start": "2026-07-21T00:00:00",
-            "period_end": "2026-07-28T00:00:00",
+            "period_start": "2026-07-20T16:00:00Z",
+            "period_end": "2026-07-27T16:00:00Z",
         },
     )
 
     body = resp.json()
     assert body["code"] == 40060
     assert "非法自然周期边界" in body["message"]
+
+
+@pytest.mark.parametrize(
+    "period_start, period_end",
+    [
+        ("2026-07-20T00:00:00", "2026-07-27T00:00:00"),
+        ("2026-07-20T00:00:00+08:00", "2026-07-27T00:00:00+08:00"),
+    ],
+)
+def test_manual_periodic_report_api_rejects_non_utc_boundaries(
+    client, analyzed_run, period_start, period_end
+):
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
+        json={
+            "report_type": "weekly",
+            "period_start": period_start,
+            "period_end": period_end,
+        },
+    )
+
+    assert resp.json()["code"] == 422
 
 
 def test_manual_periodic_report_api_can_create_without_enqueue(
@@ -383,8 +405,8 @@ def test_manual_periodic_report_api_can_create_without_enqueue(
         f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
         json={
             "report_type": "weekly",
-            "period_start": "2026-07-20T00:00:00",
-            "period_end": "2026-07-27T00:00:00",
+            "period_start": "2026-07-19T16:00:00Z",
+            "period_end": "2026-07-26T16:00:00Z",
             "enqueue": False,
         },
     )
@@ -401,8 +423,8 @@ def test_manual_periodic_report_api_returns_no_data_without_report(client, analy
         f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
         json={
             "report_type": "weekly",
-            "period_start": "2098-12-29T00:00:00",
-            "period_end": "2099-01-05T00:00:00",
+            "period_start": "2098-12-28T16:00:00Z",
+            "period_end": "2099-01-04T16:00:00Z",
         },
     )
 
@@ -435,8 +457,8 @@ def test_manual_periodic_report_api_does_not_render_or_upload_in_request(
         f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
         json={
             "report_type": "weekly",
-            "period_start": "2026-07-20T00:00:00",
-            "period_end": "2026-07-27T00:00:00",
+            "period_start": "2026-07-19T16:00:00Z",
+            "period_end": "2026-07-26T16:00:00Z",
         },
     )
 
@@ -451,8 +473,8 @@ def test_manual_periodic_report_api_rejects_invalid_report_type(client, analyzed
         f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
         json={
             "report_type": "daily",
-            "period_start": "2026-07-20T00:00:00",
-            "period_end": "2026-07-27T00:00:00",
+            "period_start": "2026-07-19T16:00:00Z",
+            "period_end": "2026-07-26T16:00:00Z",
         },
     )
 
@@ -479,8 +501,8 @@ def test_manual_periodic_report_api_hides_enqueue_exception_details(
         f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
         json={
             "report_type": "weekly",
-            "period_start": "2026-07-20T00:00:00",
-            "period_end": "2026-07-27T00:00:00",
+            "period_start": "2026-07-19T16:00:00Z",
+            "period_end": "2026-07-26T16:00:00Z",
         },
     )
 
@@ -513,8 +535,8 @@ def test_manual_periodic_report_api_returns_completed_without_redispatch(
                 file_name="done.pdf",
                 relative_storage_path=None,
                 report_type="weekly",
-                period_start=datetime(2026, 7, 20, 0, 0, 0),
-                period_end=datetime(2026, 7, 27, 0, 0, 0),
+                period_start=datetime(2026, 7, 19, 16, 0, 0, 0),
+                period_end=datetime(2026, 7, 26, 16, 0, 0, 0),
                 oss_id="OSS-DONE",
             )
         )
@@ -527,8 +549,8 @@ def test_manual_periodic_report_api_returns_completed_without_redispatch(
         f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
         json={
             "report_type": "weekly",
-            "period_start": "2026-07-20T00:00:00",
-            "period_end": "2026-07-27T00:00:00",
+            "period_start": "2026-07-19T16:00:00Z",
+            "period_end": "2026-07-26T16:00:00Z",
         },
     )
 

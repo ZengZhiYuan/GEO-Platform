@@ -1,6 +1,7 @@
 """周期报告类型、固定 Cron 规范与自然周期边界计算。
 
-时区统一 ``Asia/Shanghai``；DB 存储 naive 本地时间（``now_store()``）。
+DB 时间点统一存储为 UTC aware 时间；周期报表仍按固定业务时区
+``Asia/Shanghai`` 划分自然周期。
 所有边界均为左闭右开：``[period_start, period_end)``。
 """
 
@@ -8,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from app.core.timezone import from_store, to_store
 
@@ -61,12 +63,12 @@ def compute_previous_period(
 ) -> tuple[datetime, datetime]:
     """计算 ``report_type`` 在 ``moment`` 之前的上一个自然周期左闭右开边界。
 
-    ``moment`` 为 naive store 时间（Asia/Shanghai）。返回 ``(period_start, period_end)``
-    naive store 时间。
+    ``moment`` 为 UTC aware store 时间。返回的 ``(period_start, period_end)`` 是 UTC
+    aware 时间，但周期边界按 ``PERIODIC_REPORT_TIMEZONE`` 的自然日计算。
     """
     if report_type not in PERIODIC_REPORT_TYPES:
         raise ValueError(f"unsupported periodic report_type: {report_type}")
-    aware = from_store(moment)  # 解释为上海时区 aware
+    aware = _as_period_timezone(moment)
 
     if report_type == "weekly":
         # 本周一 00:00 → 上周一 00:00
@@ -116,4 +118,19 @@ def is_natural_period(
     判定方式：以 ``period_end`` 为基准重算期望起点，与传入 ``period_start`` 比较。
     """
     expected_start, expected_end = compute_previous_period(report_type, period_end)
-    return expected_start == period_start and expected_end == period_end
+    return (
+        expected_start == _to_store_period_boundary(period_start)
+        and expected_end == _to_store_period_boundary(period_end)
+    )
+
+
+def _as_period_timezone(value: datetime) -> datetime:
+    zone = ZoneInfo(PERIODIC_REPORT_TIMEZONE)
+    if value.tzinfo is None:
+        # 仅用于历史服务调用和 SQLite 测试：旧周期边界按业务时区解释。
+        return value.replace(tzinfo=zone)
+    return value.astimezone(zone)
+
+
+def _to_store_period_boundary(value: datetime) -> datetime:
+    return to_store(_as_period_timezone(value))

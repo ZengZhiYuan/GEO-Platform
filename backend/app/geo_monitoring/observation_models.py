@@ -103,7 +103,9 @@ class Observation(SegmentIdBaseModel):
     completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    collected_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    collected_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     page_screenshot_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     provider_sentiment: Mapped[str | None] = mapped_column(String(30), nullable=True)
     reasoning_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -169,8 +171,12 @@ class CollectionAttempt(SegmentIdBaseModel):
     provider_result_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class BrandIdentity(SegmentIdBaseModel):
@@ -551,8 +557,12 @@ class ObservationAnalysisState(SegmentIdBaseModel):
     analysis_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class PlatformInsight(SegmentIdBaseModel):
