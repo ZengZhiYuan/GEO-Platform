@@ -40,7 +40,11 @@ from app.geo_generate.services.error_summary import (
     build_error_summary,
     project_error_summary_message,
 )
-from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
+from app.geo_generate.services.llm import (
+    GenerateLlm,
+    GenerateLlmError,
+    GenerateLlmNotConfiguredError,
+)
 from app.geo_generate.services.skeleton_citations import (
     CitedUrl,
     SourceGroup,
@@ -477,6 +481,18 @@ def _build_default_skeleton_classify_llm(
     )
 
 
+def _skeleton_synthesize_model_name(cfg: Any) -> str:
+    """合成 LLM 模型名：GEO_GENERATE_SKELETON_LLM_MODEL 优先，回退 GEO_GENERATE_LLM_MODEL。
+
+    与 guide 行 model_name 使用同一解析逻辑（run_skeleton_pipeline 的
+    agent_model_name），保证「记录 model_name = 实际调用模型」。
+    """
+    return (
+        _settings_str(cfg, "GEO_GENERATE_SKELETON_LLM_MODEL", "").strip()
+        or _settings_str(cfg, "GEO_GENERATE_LLM_MODEL", "").strip()
+    )
+
+
 def _build_default_skeleton_synthesize_llm(
     cfg: Any,
     *,
@@ -484,9 +500,16 @@ def _build_default_skeleton_synthesize_llm(
     project_id: int,
     tenant_id: int | None,
 ) -> GenerateLlm:
-    """骨架组合两阶段合成的默认 LLM：failure_context 与分类 LLM 同款，生产强制配置。"""
+    """骨架组合两阶段合成的默认 LLM：failure_context 与分类 LLM 同款，生产强制配置。
+
+    模型解析走 ``_skeleton_synthesize_model_name``（SKELETON_LLM_MODEL 优先、
+    回退 GEO_GENERATE_LLM_MODEL），与 guide 行 model_name 保持一致；
+    base_url / api_key / model 缺任一即视为未配置（与 from_settings 同语义，
+    failure_sink 上报后抛 GenerateLlmNotConfiguredError）。
+    """
     from app.core.llm_failure_log import (
         LLMCallContext,
+        LLMCallFailureRecord,
         LLMFailureSource,
         build_llm_failure_sink,
     )
@@ -500,10 +523,34 @@ def _build_default_skeleton_synthesize_llm(
         run_id=run_id,
         tenant_id=tenant_id,
     )
-    return GenerateLlm.from_settings(
-        cfg,
+    failure_sink = build_llm_failure_sink()
+    base_url = _settings_str(cfg, "GEO_GENERATE_LLM_BASE_URL", "").strip()
+    api_key = _settings_str(cfg, "GEO_GENERATE_LLM_API_KEY", "").strip()
+    model = _skeleton_synthesize_model_name(cfg)
+    if not base_url or not api_key or not model:
+        message = (
+            "GEO_GENERATE_LLM_BASE_URL / GEO_GENERATE_LLM_API_KEY / "
+            "GEO_GENERATE_SKELETON_LLM_MODEL(GEO_GENERATE_LLM_MODEL) must be configured"
+        )
+        if failure_sink is not None:
+            failure_sink(
+                LLMCallFailureRecord.from_context(
+                    synthesize_context,
+                    failure_stage="setup",
+                    error_category="config",
+                    error_code="missing_configuration",
+                    error_message=message,
+                    attempts=0,
+                )
+            )
+        raise GenerateLlmNotConfiguredError(message)
+    return GenerateLlm(
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        timeout_seconds=float(_settings_int(cfg, "GEO_GENERATE_LLM_TIMEOUT_SECONDS", 120)),
         failure_context=synthesize_context,
-        failure_sink=build_llm_failure_sink(),
+        failure_sink=failure_sink,
     )
 
 
@@ -694,9 +741,10 @@ def run_skeleton_pipeline(
             len(classification_rows),
         )
 
-        agent_model_name = _settings_str(
-            cfg, "GEO_GENERATE_SKELETON_LLM_MODEL", ""
-        ).strip() or classify_model_name
+        # guide 行 model_name 记录实际合成模型（SKELETON_LLM_MODEL 优先、
+        # 回退 GEO_GENERATE_LLM_MODEL），与 _build_default_skeleton_synthesize_llm
+        # 同一解析逻辑。
+        agent_model_name = _skeleton_synthesize_model_name(cfg) or classify_model_name
         # 两阶段合成 LLM：与分类 LLM 同款 failure_context / failure_sink
         synthesize_llm = _build_default_skeleton_synthesize_llm(
             cfg,
