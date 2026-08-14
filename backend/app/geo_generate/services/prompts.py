@@ -853,8 +853,13 @@ def build_skeleton_invalid_output_prompt() -> str:
 
 SKELETON_SYNTHESIZE_PROMPT_VERSION = 1
 
+# Prompt-Version 头从版本常量派生，JSON 与 Markdown 两个阶段共用同一版本串
+_SKELETON_SYNTHESIZE_PROMPT_VERSION_STR = (
+    f"skeleton_synthesize_v{SKELETON_SYNTHESIZE_PROMPT_VERSION}"
+)
+
 _SKELETON_SYNTHESIZE_SYSTEM_PREAMBLE = (
-    "Prompt-Version: skeleton_synthesize_v1\n\n"
+    "Prompt-Version: {version}\n\n"
     "你是 GEO（Generative Engine Optimization，生成式引擎优化）内容策略专家。\n\n"
     "# 背景\n"
     "AI 助手（如 DeepSeek、豆包、Kimi 等）回答用户问题时，会调用 websearch 工具检索网页"
@@ -909,6 +914,7 @@ def build_skeleton_synthesize_json_system_prompt(
     )
     roles_text = "、".join(prior_roles) if prior_roles else "（无先验 role）"
     preamble = _SKELETON_SYNTHESIZE_SYSTEM_PREAMBLE.format(
+        version=_SKELETON_SYNTHESIZE_PROMPT_VERSION_STR,
         site_name=site_name,
         domain=domain,
         article_type_name=article_type_name,
@@ -960,7 +966,7 @@ def build_skeleton_synthesize_json_correction_prompt(error_summary: str) -> str:
 def build_skeleton_synthesize_markdown_system_prompt() -> str:
     """Markdown 阶段 system prompt：产出纯文本写作指导，不做 JSON。"""
     return (
-        "Prompt-Version: skeleton_synthesize_v1\n\n"
+        f"Prompt-Version: {_SKELETON_SYNTHESIZE_PROMPT_VERSION_STR}\n\n"
         "你是 GEO 内容策略专家，负责产出「信源 × 文章类型」组合的完整写作指导 Markdown。\n\n"
         "# 输入\n"
         "用户消息包含：原始组合上下文、被 AI 实际引用的文章清单与正文、"

@@ -12,6 +12,8 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from app.geo_generate.agents.skeleton_agent import (
     ComboInput,
     ComboResult,
@@ -335,6 +337,24 @@ def test_transport_retry_shares_budget_with_structure_correction() -> None:
     assert len(fake.parsed_calls) == 2
     assert len(fake.text_calls) == 0
     assert sleep.calls == [2.0]
+
+
+def test_json_retryable_budget_exhausted_raises_not_invalid_output() -> None:
+    """JSON 阶段 retryable（timeout）连续耗尽预算：抛 GenerateLlmError 转 failed，
+    而非 invalid_output（仅结构修正失败才转 skipped）。"""
+    fake = FakeLlm(
+        parsed_outcomes=[
+            GenerateLlmError("LLM timed out", retryable=True, code="timeout"),
+            GenerateLlmError("LLM timed out", retryable=True, code="timeout"),
+            GenerateLlmError("LLM timed out", retryable=True, code="timeout"),
+        ]
+    )
+    sleep = _SleepRecorder()
+    with pytest.raises(GenerateLlmError, match="LLM timed out"):
+        _run(llm=fake, max_attempts=3, sleep=sleep)
+    assert len(fake.parsed_calls) == 3
+    assert len(fake.text_calls) == 0
+    assert sleep.calls == [2.0, 4.0]
 
 
 def test_sleep_injected_for_transport_backoff() -> None:

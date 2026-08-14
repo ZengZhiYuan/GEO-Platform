@@ -42,6 +42,8 @@ class SkeletonStageBudgetExhausted(Exception):
     """单阶段请求预算耗尽且仍无可用产出（JSON 结构失败 / Markdown 空文本）。
 
     由 ``synthesize_combo`` 转换为 ``skipped / invalid_output`` 终态。
+    ``summary`` 当前无消费方：为 Task 10 接线诊断（落库错误摘要）预留，
+    本任务仅透传 JSON 阶段的最后一次结构错误摘要。
     """
 
     def __init__(self, message: str, *, summary: str | None = None) -> None:
@@ -246,6 +248,8 @@ async def synthesize_combo(
             sleep=sleep,
         )
     except SkeletonStageBudgetExhausted:
+        # JSON 预算耗尽 → skipped/invalid_output；exc.summary（最后一次结构错误
+        # 摘要）为 Task 10 诊断预留，届时随错误摘要落库，本任务不消费。
         return _skipped("invalid_output", bodies, summary)
 
     try:
@@ -259,6 +263,7 @@ async def synthesize_combo(
             sleep=sleep,
         )
     except SkeletonStageBudgetExhausted:
+        # Markdown 预算耗尽 → skipped/invalid_output（Task 10 诊断预留同 JSON 阶段）
         return _skipped("invalid_output", bodies, summary)
 
     return ComboResult(

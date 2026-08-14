@@ -369,6 +369,9 @@ class GenerateLlm:
                 started_at=started_at,
                 finished_at=now_store(),
             )
+            # 注：generate_parsed 的缺失/空内容路径保留 code="parse_error"，
+            # 不带 detail 因而调用方不可做 JSON 结构修正，与 generate_text
+            # 的 empty_content 语义一致（均非 retryable、业务方按预算处理）。
             raise GenerateLlmError(
                 "LLM response missing message content",
                 retryable=False,
@@ -386,6 +389,8 @@ class GenerateLlm:
                 started_at=started_at,
                 finished_at=now_store(),
             )
+            # 同上注释：空内容保留 parse_error（无 detail 不可修正），
+            # 语义与 generate_text 的 empty_content 一致。
             raise GenerateLlmError(
                 "LLM response content is empty",
                 retryable=False,
