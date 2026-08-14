@@ -72,6 +72,8 @@ def classify_source_urls(
     """
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts 必须 >= 1，收到 {max_attempts}")
 
     result: dict[str, str | None] = {}
     urls = list(source.urls)

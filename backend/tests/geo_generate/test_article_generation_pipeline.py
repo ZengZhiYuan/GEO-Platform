@@ -404,6 +404,77 @@ def test_non_retryable_llm_error_does_not_sleep_or_retry(
     assert sleeps == []  # 非 retryable 不等待不重试
 
 
+def test_budget_from_settings_limits_retry_requests(
+    session_factory, pending_article_with_live_context
+):
+    """文章生成预算受 settings.GEO_GENERATE_LLM_MAX_ATTEMPTS 控制（SPEC §8.1）。"""
+    from types import SimpleNamespace
+
+    fake = SequencedLlm(
+        [
+            GenerateLlmError("timeout", retryable=True, code="timeout"),
+            GenerateLlmError("timeout", retryable=True, code="timeout"),
+            GenerateLlmError("timeout", retryable=True, code="timeout"),
+        ]
+    )
+    sleeps: list[float] = []
+    run_article_generation(
+        session_factory=session_factory,
+        article_id=pending_article_with_live_context,
+        llm_factory=lambda: fake,
+        settings=SimpleNamespace(GEO_GENERATE_LLM_MAX_ATTEMPTS=2),
+        sleep=_record_sleeps(sleeps),
+    )
+    article = _load_article(session_factory, pending_article_with_live_context)
+    assert fake.call_count == 2  # 配置限制最多 2 次实际请求
+    assert sleeps == [2.0]
+    assert article.status == "failed"
+
+
+def test_default_path_reads_global_max_attempts_config(
+    session_factory, pending_article_with_live_context
+):
+    """不传 settings / max_attempts 时读取全局配置（默认 3），与迁移语义一致。"""
+    fake = SequencedLlm(
+        [
+            GenerateLlmError("timeout", retryable=True, code="timeout"),
+            GenerateLlmError("timeout", retryable=True, code="timeout"),
+            GenerateLlmError("timeout", retryable=True, code="timeout"),
+        ]
+    )
+    run_article_generation(
+        session_factory=session_factory,
+        article_id=pending_article_with_live_context,
+        llm_factory=lambda: fake,
+    )
+    article = _load_article(session_factory, pending_article_with_live_context)
+    assert fake.call_count == 3  # 全局 GEO_GENERATE_LLM_MAX_ATTEMPTS 默认 3
+    assert article.status == "failed"
+
+
+def test_invalid_budget_setting_fails_fast(
+    session_factory, pending_article_with_live_context
+):
+    """配置预算 < 1 时 fail-fast 抛出，不进入重试循环。"""
+    from types import SimpleNamespace
+
+    fake = SequencedLlm(
+        [
+            GenerateLlmError("timeout", retryable=True, code="timeout"),
+            GeneratedArticleOutput(title="标题", content_markdown="正文"),
+        ]
+    )
+
+    with pytest.raises(ValueError, match="max_attempts 必须 >= 1"):
+        run_article_generation(
+            session_factory=session_factory,
+            article_id=pending_article_with_live_context,
+            llm_factory=lambda: fake,
+            settings=SimpleNamespace(GEO_GENERATE_LLM_MAX_ATTEMPTS=0),
+        )
+    assert fake.call_count == 0
+
+
 def test_llm_not_configured_fails_without_retry(
     session_factory, pending_article_with_live_context
 ):

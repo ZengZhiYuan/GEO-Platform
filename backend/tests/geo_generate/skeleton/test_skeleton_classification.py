@@ -236,6 +236,21 @@ def test_custom_max_attempts_respected():
     assert sleeps == []
 
 
+def test_invalid_max_attempts_fails_fast():
+    """max_attempts < 1 时 fail-fast 抛出，不进入分类循环。"""
+    import pytest
+
+    llm = FakeLlm([valid_response_for([CODE_A])])
+    with pytest.raises(ValueError, match="max_attempts 必须 >= 1"):
+        classify_source_urls(
+            llm,
+            source=source_with_one_url(),
+            batch_size=20,
+            max_attempts=0,
+        )
+    assert len(llm.calls) == 0
+
+
 def test_parse_error_returns_none_without_correction_retry():
     llm = FakeLlm(["not-a-json{{{", valid_response_for([CODE_A])])
     result = classify_source_urls(llm, source=source_with_one_url(), batch_size=20)

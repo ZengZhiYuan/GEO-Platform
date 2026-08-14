@@ -9,10 +9,11 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Literal
+from typing import Any, Literal
 
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.llm_failure_log import (
     LLMCallContext,
     LLMFailureSource,
@@ -43,6 +44,21 @@ ArticleGenerationOutcome = Literal["succeeded", "failed", "skipped"]
 
 # 文章生成无修正重试：统一 transport retry 预算默认取 GEO_GENERATE_LLM_MAX_ATTEMPTS
 DEFAULT_MAX_ATTEMPTS = 3
+
+
+def _resolve_llm_max_attempts(settings: Any | None) -> int:
+    """解析统一 transport retry 预算：优先 settings，缺省读全局配置，兜底默认 3。
+
+    与 optimization_reason / skeleton_pipeline 对齐，保证文章生成也受
+    ``GEO_GENERATE_LLM_MAX_ATTEMPTS`` 配置控制（SPEC §8.1）。
+    """
+    cfg = settings if settings is not None else get_settings()
+    max_attempts = int(
+        getattr(cfg, "GEO_GENERATE_LLM_MAX_ATTEMPTS", DEFAULT_MAX_ATTEMPTS)
+    )
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts 必须 >= 1，收到 {max_attempts}")
+    return max_attempts
 
 
 def _sanitize_article_generation_error(exc: Exception) -> str:
@@ -81,7 +97,11 @@ def _generate_article(
     预算耗尽抛最后一次异常。调用点为同步上下文，用 asyncio.run 桥接。
     """
 
+    used = 0
+
     def operation() -> GeneratedArticleOutput:
+        nonlocal used
+        used += 1
         return llm.generate_parsed(
             system_prompt=prompts.system,
             user_prompt=prompts.user,
@@ -99,9 +119,9 @@ def _generate_article(
         )
     except GenerateLlmError as exc:
         logger.info(
-            "[文章生成] LLM 调用失败 article_id=%s attempts=%s exc_type=%s",
+            "[文章生成] LLM 调用失败 article_id=%s used=%s exc_type=%s",
             article_id,
-            max_attempts,
+            used,
             type(exc).__name__,
         )
         raise
@@ -171,15 +191,22 @@ def run_article_generation(
     session_factory: Callable[[], Session],
     article_id: int,
     llm_factory: Callable[[], GenerateLlm] | None = None,
-    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    settings: Any | None = None,
+    max_attempts: int | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> ArticleGenerationOutcome:
     """认领 pending → 短会话加载实时上下文 → 事务外 LLM → 条件 completed/failed。
 
-    ``max_attempts`` 为统一 transport retry 预算（默认 3）；``sleep`` 供测试
-    注入退避 recorder，生产保持 asyncio.sleep。
+    ``settings`` 传入时从中读取 ``GEO_GENERATE_LLM_MAX_ATTEMPTS`` 作为
+    transport retry 预算；缺省读全局配置（SPEC §8.1）。``max_attempts``
+    显式传入时优先于配置，供测试直接控制预算；``sleep`` 供测试注入退避
+    recorder，生产保持 asyncio.sleep。
     返回值供 Actor 区分：业务失败已收尾为 failed；未认领为 skipped；成功为 succeeded。
     """
+    if max_attempts is None:
+        max_attempts = _resolve_llm_max_attempts(settings)
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts 必须 >= 1，收到 {max_attempts}")
     logger.info("[文章生成] 开始执行 article_id=%s", article_id)
     db = session_factory()
     try:

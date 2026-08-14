@@ -572,6 +572,18 @@ def test_retry_prompt_over_limit_does_not_call_second_time(monkeypatch):
     )
 
 
+def test_invalid_max_attempts_fails_fast():
+    """max_attempts < 1 时 fail-fast，不进入重试循环。"""
+    from app.geo_generate.services.optimization_reason import (
+        LlmOptimizationReasonGenerator,
+    )
+
+    fake_llm = FakeGenerateLlm([_succeeded_raw()])
+    with pytest.raises(ValueError, match="max_attempts 必须 >= 1"):
+        LlmOptimizationReasonGenerator(fake_llm, max_attempts=0)
+    assert len(fake_llm.calls) == 0
+
+
 def test_two_failures_raise_sanitized_business_error():
     from app.geo_generate.services.optimization_reason import (
         LlmOptimizationReasonGenerator,

@@ -68,6 +68,8 @@ class LlmOptimizationReasonGenerator:
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts 必须 >= 1，收到 {max_attempts}")
         self._llm = llm
         self._max_attempts = max_attempts
         self._sleep = sleep
