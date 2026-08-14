@@ -92,6 +92,38 @@ class TestJsonLdPriority:
         )
         assert extract_article_body(html) == "实体 & 符号被还原。"
 
+    def test_jsonld_article_body_html_stripped(self):
+        """JSON-LD articleBody 内嵌 HTML 标签时剥离为纯文本（纯文本契约）。
+
+        真实站点 articleBody 常带 ``<p>``/``<strong>``/``<a>`` 等标签，
+        返回正文不得带标记噪声进入后续 LLM 结构化归纳。
+        """
+        html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Article","articleBody":'
+            '"<p>第一段正文。</p><p>第二段含<strong>强调</strong>与'
+            '<a href=\\"https://example.com\\">链接文本</a>。</p>"}'
+            "</script></head><body></body></html>"
+        )
+        result = extract_article_body(html)
+        assert result is not None
+        assert "<" not in result and ">" not in result  # 无任何标签残留
+        assert "第一段正文" in result and "第二段含" in result
+        assert "强调" in result and "链接文本" in result
+
+    def test_jsonld_article_body_stripped_tags_and_entities(self):
+        """剥离标签后再还原实体，两者组合得到纯文本。"""
+        html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Article","articleBody":'
+            '"<p>AT&amp;T 与<strong>新版本</strong>对比</p>"}'
+            "</script></head><body></body></html>"
+        )
+        result = extract_article_body(html)
+        assert result is not None
+        assert "<" not in result and ">" not in result
+        assert "AT&T" in result and "新版本" in result
+
     def test_deeply_nested_jsonld_does_not_raise(self):
         """深层嵌套 JSON-LD 不抛 RecursionError：返回正文或回退到其他候选。
 
@@ -187,6 +219,26 @@ class TestQuotedWeighting:
         assert extract_article_body(html, quoted_texts=["不存在的引用"]) == (
             "这里包含 被引用句子内容。"
         )
+
+    def test_quoted_hits_end_to_end_overtake_jsonld(self):
+        """端到端：quoted 命中加权使主容器反超 JSON-LD 成为正文来源。
+
+        构造短 JSON-LD articleBody（无 quoted 命中，+80）与长主容器文本
+        （命中 5 条 quoted，+12×5=60 + 长度 base + 主容器 +8），
+        extract_article_body 应返回主容器文本而非权威 JSON-LD。
+        """
+        jsonld_text = "权威正文。"
+        quoted = ["引用句甲", "引用句乙", "引用句丙", "引用句丁", "引用句戊"]
+        body = "主容器长正文。" * 300 + "".join(quoted)
+        html = (
+            '<html><head><script type="application/ld+json">'
+            f'{{"@type":"Article","articleBody":"{jsonld_text}"}}</script></head>'
+            f'<body><div id="content"><p>{body}</p></div></body></html>'
+        )
+        result = extract_article_body(html, quoted_texts=quoted)
+        assert result is not None
+        assert result == body  # 精确返回主容器文本（trafilatura 输出即其超集）
+        assert jsonld_text not in result
 
 
 class TestEmptyInput:

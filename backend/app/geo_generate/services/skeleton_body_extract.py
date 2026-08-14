@@ -6,10 +6,11 @@
 候选来源（按文档顺序收集，各自提取为纯文本后参与评分）：
 1. JSON-LD ``articleBody``：解析 ``<script type="application/ld+json">`` 中
    含 ``articleBody`` 字段的 Article 类型 JSON，取首个非空值（原始 HTML 实体
-   先还原）。它是结构化权威正文，采用最高权重（+80）作为强优先候选；但不是
-   无条件恒优先——当其他候选命中多条 ``quoted_texts`` 且长度优势足够大时，
-   其得分可反超 JSON-LD，此时按「得分最高者胜出」规则选择该候选
-   （SPEC §6 允许 quoted 加权，反超路径是合法行为，已在评分交互测试中锁定）。
+   先还原；内嵌 HTML 标签先剥离为纯文本再进入评分）。它是结构化权威正文，
+   采用最高权重（+80）作为强优先候选；但不是无条件恒优先——当其他候选命中
+   多条 ``quoted_texts`` 且长度优势足够大时，其得分可反超 JSON-LD，此时按
+   「得分最高者胜出」规则选择该候选（SPEC §6 允许 quoted 加权，反超路径是
+   合法行为，已在评分交互测试中锁定）。
 2. 主容器：``<article>`` / ``<main>`` / ``[role=main]``，以及 id/class 含
    ``content|article|post|entry|main`` 的常见内容容器兜底（保守选择器列表，
    含侧栏词的容器除外）；同优先级多个元素按文档顺序拼接。主容器 +8。
@@ -87,6 +88,7 @@ _VOID_TAGS = frozenset(
 # 文本清洗
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\u200b-\u200f\ufeff]")
 _WS_RE = re.compile(r"\s+")
+_TAG_RE = re.compile(r"<[^>]+>")
 # Markdown 轻量清洗：链接保文本、去标题/强调/代码/引用/列表标记
 _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _MD_MARKERS_RE = re.compile(r"(?:\*{1,}|_{1,}|`{1,}|#{1,}|>{1,}|~{1,})")
@@ -106,6 +108,17 @@ def _normalize_text(text: str) -> str:
     text = _CTRL_RE.sub("", text)
     text = _WS_RE.sub(" ", text)
     return text.strip()
+
+
+def _strip_html_tags(text: str) -> str:
+    """去 HTML 标签并还原实体，得到纯文本。
+
+    标签替换为单个空格（块级/内联统一处理，再经 _normalize_text 折叠），
+    避免 ``<p>`` 等块级标签之间的文字粘连；实体经 html.unescape 还原。
+    供 JSON-LD articleBody 等内嵌 HTML 的来源剥离标记用。
+    """
+    text = _TAG_RE.sub(" ", text)
+    return html.unescape(text)
 
 
 def _markdown_to_text(markdown: str) -> str:
@@ -262,15 +275,20 @@ def _iter_article_bodies(root) -> list[str]:
 
 
 def _extract_jsonld_bodies(collector: _ContainerCollector) -> str | None:
-    """取首个非空 JSON-LD articleBody；解析失败或非文章类型静默忽略。"""
+    """取首个非空 JSON-LD articleBody；解析失败或非文章类型静默忽略。
+
+    articleBody 内嵌 HTML 标签时先剥离标签再规范化（真实站点常见），
+    保证候选是纯文本而非带标记噪声的原文。
+    """
     for raw in collector.jsonld_raw:
         try:
             data = json.loads(html.unescape(raw).strip())
-        except (json.JSONDecodeError, RecursionError, ValueError):
-            # 畸形 JSON / 超深层嵌套导致解析器栈溢出：整体忽略该脚本块
+        except (ValueError, RecursionError):
+            # JSONDecodeError 是 ValueError 子类；RecursionError 来自超深层
+            # 嵌套导致的解析器栈溢出。畸形 JSON 整体忽略该脚本块。
             continue
         for body in _iter_article_bodies(data):
-            normalized = _normalize_text(body)
+            normalized = _normalize_text(_strip_html_tags(body))
             if normalized:
                 return normalized
     return None
