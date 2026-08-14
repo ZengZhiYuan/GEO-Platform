@@ -271,6 +271,7 @@ async def synthesize_combo(
         skip_reason=None,
         markdown=markdown,
         fetch_summary=summary,
+        guide_json=guide.model_dump(mode="json"),
     )
 
 

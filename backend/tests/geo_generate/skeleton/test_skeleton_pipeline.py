@@ -288,15 +288,37 @@ def _install_analyze(
     raise_exc: BaseException | None = None,
     counter: dict[str, int] | None = None,
 ) -> None:
-    async def _fake_analyze(**kwargs: Any) -> ComboResult:
+    """Stub 组合执行中间层 ``_execute_combo``（ReAct analyze_combo 已删除）。
+
+    返回的 outcome 不带最终 URL 集（llm_url_hashes=[]），用于验证
+    pipeline 状态机、日志与短事务落库边界，不验证两阶段合成内容。
+    """
+    async def _fake_execute(
+        work,
+        *,
+        select_k: int,
+        fetcher: Any,
+        llm: Any,
+        max_attempts: int,
+        max_prompt_chars: int,
+        agent_model_name: str | None,
+        run_id: int,
+        sleep: Any = None,
+    ) -> pipeline_mod._ComboOutcome:
         if counter is not None:
             counter["analyze"] += 1
         if raise_exc is not None:
             raise raise_exc
         assert result is not None
-        return result
+        return pipeline_mod._ComboOutcome(
+            work=work,
+            result=result,
+            fetch_outcomes=[],
+            model_name=agent_model_name,
+            llm_url_hashes=[],
+        )
 
-    monkeypatch.setattr(pipeline_mod, "analyze_combo", _fake_analyze)
+    monkeypatch.setattr(pipeline_mod, "_execute_combo", _fake_execute)
 
 
 def _load_run(db, run_id: int) -> SkeletonAnalysisRun:
@@ -665,20 +687,37 @@ def test_shared_runtime_closes_only_after_all_combo_workers_finish(
 
     runtime.aclose = _tracking_aclose  # type: ignore[method-assign]
 
-    async def _fake_analyze(**kwargs: Any) -> ComboResult:
+    async def _fake_execute(
+        work,
+        *,
+        select_k: int,
+        fetcher: Any,
+        llm: Any,
+        max_attempts: int,
+        max_prompt_chars: int,
+        agent_model_name: str | None,
+        run_id: int,
+        sleep: Any = None,
+    ) -> pipeline_mod._ComboOutcome:
         if external_call_counter is not None:
             external_call_counter["analyze"] += 1
-        code = kwargs["combo"].article_type.code
+        code = work.article_type_code
         try:
             if code == "form_howto":
                 await asyncio.sleep(0.05)
                 raise ExpectedPipelineError("boom")
             await asyncio.sleep(0.2)
-            return _success_combo_result()
+            return pipeline_mod._ComboOutcome(
+                work=work,
+                result=_success_combo_result(),
+                fetch_outcomes=[],
+                model_name=agent_model_name,
+                llm_url_hashes=[],
+            )
         finally:
             worker_finished[code] = True
 
-    monkeypatch.setattr(pipeline_mod, "analyze_combo", _fake_analyze)
+    monkeypatch.setattr(pipeline_mod, "_execute_combo", _fake_execute)
 
     with pytest.raises(ExpectedPipelineError):
         run_skeleton_pipeline(

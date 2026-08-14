@@ -10,7 +10,6 @@ from typing import Any
 from urllib.parse import urljoin
 
 import httpx
-import trafilatura
 
 from app.geo_generate.agents.fetch_security import FetchSecurityError, UrlSecurityPolicy
 from app.geo_generate.agents.playwright_runtime import (
@@ -22,7 +21,6 @@ from app.geo_generate.services.skeleton_body_extract import extract_article_body
 logger = logging.getLogger(__name__)
 
 FetchOnce = Callable[[str], Awaitable["FetchOutcome"]]
-Extractor = Callable[[str], str | None]
 
 _DEFAULT_MAX_BYTES = 2_000_000
 _DEFAULT_MAX_CHARS = 8000
@@ -145,20 +143,6 @@ class FetchLedger:
         return items
 
 
-def extract_with_trafilatura(html: str) -> str | None:
-    """Trafilatura 单源抽取。
-
-    兼容保留：skeleton_pipeline 仍将其作为 ``TieredUrlFetcher(extractor=...)``
-    显式传入；``fetch_once`` 已统一改走 ``extract_article_body``，该参数与函数
-    在 Task 10 接线清理 pipeline 传参后移除。
-    """
-    text = trafilatura.extract(html)
-    if text is None:
-        return None
-    cleaned = text.strip()
-    return cleaned or None
-
-
 def _is_html_content_type(value: str) -> bool:
     mime = value.split(";", 1)[0].strip().lower()
     return mime in {"text/html", "application/xhtml+xml"}
@@ -171,16 +155,12 @@ class TieredUrlFetcher:
         self,
         *,
         http_client: httpx.AsyncClient,
-        extractor: Extractor | None = None,
         playwright_runtime: PlaywrightRuntime | Any,
         security_policy: UrlSecurityPolicy,
         max_bytes: int = _DEFAULT_MAX_BYTES,
         max_chars: int = _DEFAULT_MAX_CHARS,
     ) -> None:
         self._http = http_client
-        # 兼容保留：skeleton_pipeline 仍显式传入 extract_with_trafilatura；
-        # fetch_once 统一走 extract_article_body，Task 10 接线时清理该参数。
-        self._extractor = extractor
         self.playwright = playwright_runtime
         self._playwright = playwright_runtime
         self._security = security_policy
