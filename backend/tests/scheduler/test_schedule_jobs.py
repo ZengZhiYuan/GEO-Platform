@@ -382,3 +382,572 @@ def test_work_link_check_scan_releases_reservation_when_send_fails(
         assert stored is not None
         assert stored.link_check_dispatch_token is None
         assert from_store(stored.next_check_at) == scheduler_jobs.now_store()
+
+
+def test_register_work_citation_projection_job_only_when_enabled(monkeypatch, session_factory):
+    from types import SimpleNamespace
+
+    scheduler = BackgroundScheduler(timezone="UTC")
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_PROJECTION_ENABLED=True,
+            WORK_CITATION_PROJECTION_SCAN_SECONDS=60,
+        ),
+    )
+    scheduler_jobs.register_work_citation_projection_job(scheduler, session_factory)
+    job = scheduler.get_job(scheduler_jobs.WORK_CITATION_PROJECTION_JOB_ID)
+    assert job is not None
+    assert job.trigger.interval.total_seconds() == 60
+
+    disabled_scheduler = BackgroundScheduler(timezone="UTC")
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(WORK_CITATION_PROJECTION_ENABLED=False),
+    )
+    scheduler_jobs.register_work_citation_projection_job(disabled_scheduler, session_factory)
+    assert disabled_scheduler.get_job(scheduler_jobs.WORK_CITATION_PROJECTION_JOB_ID) is None
+
+
+def test_work_citation_projection_scan_returns_zero_when_disabled(monkeypatch, session_factory):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(WORK_CITATION_PROJECTION_ENABLED=False),
+    )
+    from app.geo_monitoring.services.work_citation_projection import (
+        work_citation_projection_scan_callback,
+    )
+
+    assert work_citation_projection_scan_callback(session_factory=session_factory) == 0
+
+
+def test_work_citation_projection_scan_dispatches_pending_run(
+    monkeypatch, session_factory
+):
+    from types import SimpleNamespace
+
+    from app.geo_monitoring.models import (
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+        WorkCitationProjectionState,
+    )
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+    from app.geo_monitoring.services.work_citation_projection import (
+        work_citation_projection_scan_callback,
+    )
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="扫描项目", status="active")
+        db.add(project)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        db.add(Prompt(prompt_set_id=prompt_set.id, prompt_code="p1", prompt_text="q"))
+        db.flush()
+        run = MonitorRun(
+            run_no="RUN-SCAN",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            trigger_type="manual",
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            report_status="skipped",
+            collection_source="official",
+            platform_codes=["qwen_web"],
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
+            completed_at=datetime(2026, 8, 10, 12, 0, 0),
+        )
+        db.add(run)
+        db.flush()
+        db.add(
+            WorkCitationProjectionState(
+                project_id=project.id,
+                run_id=run.id,
+                status="pending",
+                projection_version=1,
+                project_timezone_snapshot="Asia/Shanghai",
+            )
+        )
+        db.commit()
+        run_id = run.id
+
+    sent: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_PROJECTION_ENABLED=True,
+            WORK_CITATION_PROJECTION_BATCH_SIZE=100,
+            WORK_CITATION_PROJECTION_LEASE_SECONDS=900,
+            WORK_CITATION_PROJECTION_MAX_ATTEMPTS=5,
+            WORK_CITATION_PROJECTION_BACKFILL_DAYS=366,
+        ),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.rebuild_run_work_citation_projection.send",
+        lambda run_id, token: sent.append((run_id, token)),
+    )
+
+    dispatched = work_citation_projection_scan_callback(session_factory=session_factory)
+
+    assert dispatched == 1
+    assert sent[0][0] == run_id
+    assert sent[0][1]
+
+
+def test_work_citation_projection_scan_releases_lease_on_send_failure(
+    monkeypatch, session_factory
+):
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from app.geo_monitoring.models import (
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+        WorkCitationProjectionState,
+    )
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+    from app.geo_monitoring.services.work_citation_projection import (
+        work_citation_projection_scan_callback,
+    )
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="发送失败项目", status="active")
+        db.add(project)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        db.add(Prompt(prompt_set_id=prompt_set.id, prompt_code="p1", prompt_text="q"))
+        db.flush()
+        run = MonitorRun(
+            run_no="RUN-SENDFAIL",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            trigger_type="manual",
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            report_status="skipped",
+            collection_source="official",
+            platform_codes=["qwen_web"],
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
+            completed_at=datetime(2026, 8, 10, 12, 0, 0),
+        )
+        db.add(run)
+        db.flush()
+        db.add(
+            WorkCitationProjectionState(
+                project_id=project.id,
+                run_id=run.id,
+                status="pending",
+                projection_version=1,
+                project_timezone_snapshot="Asia/Shanghai",
+            )
+        )
+        db.commit()
+        run_id = run.id
+
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_PROJECTION_ENABLED=True,
+            WORK_CITATION_PROJECTION_BATCH_SIZE=100,
+            WORK_CITATION_PROJECTION_LEASE_SECONDS=900,
+            WORK_CITATION_PROJECTION_MAX_ATTEMPTS=5,
+            WORK_CITATION_PROJECTION_BACKFILL_DAYS=366,
+        ),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.rebuild_run_work_citation_projection.send",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError("broker down")),
+    )
+
+    with pytest.raises(RuntimeError, match="broker down"):
+        work_citation_projection_scan_callback(session_factory=session_factory)
+
+    with session_factory() as db:
+        state = db.execute(
+            select(WorkCitationProjectionState).where(
+                WorkCitationProjectionState.run_id == run_id
+            )
+        ).scalar_one()
+        assert state.status == "pending"
+        assert state.dispatch_token is None
+        assert state.lease_until is None
+
+
+def test_work_citation_projection_scan_requeues_outdated_completed_state(
+    monkeypatch, session_factory
+):
+    """P1 回归：版本/事实版本/完整性水位失配的 completed 状态必须被 Scheduler 重新投递。"""
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from app.geo_monitoring.models import (
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+        WorkCitationProjectionState,
+    )
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+    from app.geo_monitoring.services.work_citation_projection import (
+        work_citation_projection_scan_callback,
+    )
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="过期投影项目", status="active")
+        db.add(project)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        db.add(Prompt(prompt_set_id=prompt_set.id, prompt_code="p1", prompt_text="q"))
+        db.flush()
+        run = MonitorRun(
+            run_no="RUN-STALE-RESCAN",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            trigger_type="manual",
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            report_status="skipped",
+            collection_source="official",
+            platform_codes=["qwen_web"],
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
+            completed_at=datetime(2026, 8, 10, 12, 0, 0),
+        )
+        db.add(run)
+        db.flush()
+        # completed 但投影算法版本过期（99）
+        db.add(
+            WorkCitationProjectionState(
+                project_id=project.id,
+                run_id=run.id,
+                status="completed",
+                projection_version=99,
+                source_fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                project_timezone_snapshot="Asia/Shanghai",
+                processed_at=datetime(2026, 8, 10, 12, 5, 0),
+            )
+        )
+        db.commit()
+        run_id = run.id
+
+    sent: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_PROJECTION_ENABLED=True,
+            WORK_CITATION_PROJECTION_BATCH_SIZE=100,
+            WORK_CITATION_PROJECTION_LEASE_SECONDS=900,
+            WORK_CITATION_PROJECTION_MAX_ATTEMPTS=5,
+            WORK_CITATION_PROJECTION_BACKFILL_DAYS=366,
+        ),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.rebuild_run_work_citation_projection.send",
+        lambda run_id, token: sent.append((run_id, token)),
+    )
+
+    dispatched = work_citation_projection_scan_callback(session_factory=session_factory)
+
+    assert dispatched == 1
+    assert sent[0][0] == run_id
+    with session_factory() as db:
+        state = db.execute(
+            select(WorkCitationProjectionState).where(
+                WorkCitationProjectionState.run_id == run_id
+            )
+        ).scalar_one()
+        assert state.status == "running"
+        assert state.dispatch_token == sent[0][1]
+
+
+def test_work_citation_projection_scan_does_not_starve_trailing_stale(
+    monkeypatch, session_factory
+):
+    """P1 回归：前 BATCH_SIZE 个均为当前 completed 时，后续 stale 状态仍须被重建。"""
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from app.geo_monitoring.models import (
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+        WorkCitationProjectionState,
+    )
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+    from app.geo_monitoring.services.work_citation_projection import (
+        CURRENT_WORK_CITATION_PROJECTION_VERSION,
+        work_citation_projection_scan_callback,
+    )
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="饥饿项目", status="active")
+        db.add(project)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        db.add(Prompt(prompt_set_id=prompt_set.id, prompt_code="p1", prompt_text="q"))
+        db.flush()
+
+        # 前 3 个「当前」completed 状态（BATCH_SIZE 用 3 模拟），末尾 1 个 stale
+        for index in range(3):
+            run = MonitorRun(
+                run_no=f"RUN-CURRENT-{index}",
+                project_id=project.id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                trigger_type="manual",
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                report_status="skipped",
+                collection_source="official",
+                platform_codes=["qwen_web"],
+                fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                fact_integrity_status="passed",
+                completed_at=datetime(2026, 8, 10, 12, 0, 0),
+            )
+            db.add(run)
+            db.flush()
+            db.add(
+                WorkCitationProjectionState(
+                    project_id=project.id,
+                    run_id=run.id,
+                    status="completed",
+                    projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
+                    source_fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                    project_timezone_snapshot="Asia/Shanghai",
+                    processed_at=datetime(2026, 8, 10, 12, 5, 0),
+                )
+            )
+            db.flush()
+
+        stale_run = MonitorRun(
+            run_no="RUN-STALE-TRAILING",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            trigger_type="manual",
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            report_status="skipped",
+            collection_source="official",
+            platform_codes=["qwen_web"],
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
+            completed_at=datetime(2026, 8, 10, 12, 0, 0),
+        )
+        db.add(stale_run)
+        db.flush()
+        db.add(
+            WorkCitationProjectionState(
+                project_id=project.id,
+                run_id=stale_run.id,
+                status="stale",
+                projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
+                source_fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                project_timezone_snapshot="Asia/Shanghai",
+            )
+        )
+        db.commit()
+        stale_run_id = stale_run.id
+
+    sent: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_PROJECTION_ENABLED=True,
+            WORK_CITATION_PROJECTION_BATCH_SIZE=3,
+            WORK_CITATION_PROJECTION_LEASE_SECONDS=900,
+            WORK_CITATION_PROJECTION_MAX_ATTEMPTS=5,
+            WORK_CITATION_PROJECTION_BACKFILL_DAYS=366,
+        ),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.rebuild_run_work_citation_projection.send",
+        lambda run_id, token: sent.append((run_id, token)),
+    )
+
+    dispatched = work_citation_projection_scan_callback(session_factory=session_factory)
+
+    # 末尾的 stale 状态被重建（排在最后也未被饿死）
+    assert dispatched == 1
+    assert sent[0][0] == stale_run_id
+
+
+def test_work_citation_projection_scan_requeues_candidates_beyond_scan_budget(
+    monkeypatch, session_factory
+):
+    """P1 回归：当前 completed 状态数超过 scan_budget 时，尾部 stale/失配状态仍须被重建。
+
+    BATCH_SIZE=3 → scan_budget=1000：前 1003 个均为「当前」completed 状态时（预算检查
+    在批次间生效，最远可越界扫到 id≈1002），若扫描逐行推进，尾部候选会永久饿死；
+    修复后 SQL 层只筛选真正需要重建的候选（stale 且可发布 / completed 且失配），
+    尾部候选必须仍被重新投递。
+    """
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from app.geo_monitoring.models import (
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+        WorkCitationProjectionState,
+    )
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+    from app.geo_monitoring.services.work_citation_projection import (
+        CURRENT_WORK_CITATION_PROJECTION_VERSION,
+        work_citation_projection_scan_callback,
+    )
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="预算边界项目", status="active")
+        db.add(project)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        db.add(prompt_set)
+        db.flush()
+        db.add(Prompt(prompt_set_id=prompt_set.id, prompt_code="p1", prompt_text="q"))
+        db.flush()
+
+        # 前 1003 个均为「当前」completed 状态（BATCH_SIZE=3 → scan_budget=1000，
+        # 批次间预算检查最远可越界扫到 id≈1002，尾部候选 id 均在其后）
+        current_runs = [
+            MonitorRun(
+                run_no=f"RUN-BUDGET-CURRENT-{index}",
+                project_id=project.id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                trigger_type="manual",
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                report_status="skipped",
+                collection_source="official",
+                platform_codes=["qwen_web"],
+                fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                fact_integrity_status="passed",
+                completed_at=datetime(2026, 8, 10, 12, 0, 0),
+            )
+            for index in range(1003)
+        ]
+        db.add_all(current_runs)
+        db.flush()
+        db.add_all(
+            [
+                WorkCitationProjectionState(
+                    project_id=project.id,
+                    run_id=run.id,
+                    status="completed",
+                    projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
+                    source_fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                    project_timezone_snapshot="Asia/Shanghai",
+                    processed_at=datetime(2026, 8, 10, 12, 5, 0),
+                )
+                for run in current_runs
+            ]
+        )
+
+        # 尾部：1 个可发布 stale + 1 个版本失配 completed（id 均在前 1000 之后）
+        trailing_runs = [
+            MonitorRun(
+                run_no=run_no,
+                project_id=project.id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                trigger_type="manual",
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                report_status="skipped",
+                collection_source="official",
+                platform_codes=["qwen_web"],
+                fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                fact_integrity_status="passed",
+                completed_at=datetime(2026, 8, 10, 12, 0, 0),
+            )
+            for run_no in ("RUN-BUDGET-STALE", "RUN-BUDGET-OUTDATED")
+        ]
+        db.add_all(trailing_runs)
+        db.flush()
+        db.add_all(
+            [
+                WorkCitationProjectionState(
+                    project_id=project.id,
+                    run_id=trailing_runs[0].id,
+                    status="stale",
+                    projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
+                    source_fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                    project_timezone_snapshot="Asia/Shanghai",
+                ),
+                WorkCitationProjectionState(
+                    project_id=project.id,
+                    run_id=trailing_runs[1].id,
+                    status="completed",
+                    projection_version=99,
+                    source_fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                    project_timezone_snapshot="Asia/Shanghai",
+                    processed_at=datetime(2026, 8, 10, 12, 5, 0),
+                ),
+            ]
+        )
+        db.commit()
+        trailing_run_ids = {run.id for run in trailing_runs}
+
+    sent: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_PROJECTION_ENABLED=True,
+            WORK_CITATION_PROJECTION_BATCH_SIZE=3,
+            WORK_CITATION_PROJECTION_LEASE_SECONDS=900,
+            WORK_CITATION_PROJECTION_MAX_ATTEMPTS=5,
+            WORK_CITATION_PROJECTION_BACKFILL_DAYS=366,
+        ),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.work_tracking.rebuild_run_work_citation_projection.send",
+        lambda run_id, token: sent.append((run_id, token)),
+    )
+
+    dispatched = work_citation_projection_scan_callback(session_factory=session_factory)
+
+    # 超过预算的尾部 stale 与版本失配状态均被重建，未被前面的当前状态饿死
+    assert dispatched == 2
+    assert {run_id for run_id, _token in sent} == trailing_run_ids

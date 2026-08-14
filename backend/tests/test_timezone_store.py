@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from app.core.timezone import (
@@ -10,6 +11,8 @@ from app.core.timezone import (
     from_store,
     get_store_timezone,
     now_store,
+    now_utc,
+    store_to_utc,
     to_store,
 )
 
@@ -77,3 +80,24 @@ def test_from_store_normalizes_aware_datetime_to_utc():
     assert from_store(shanghai_moment) == datetime(
         2026, 7, 2, 0, 0, tzinfo=timezone.utc
     )
+
+
+def test_now_utc_returns_aware_utc_datetime():
+    value = now_utc()
+
+    assert value.tzinfo is not None
+    assert value.utcoffset() == timedelta(0)
+
+
+def test_store_to_utc_normalizes_aware_value_to_utc():
+    shanghai_moment = datetime(2026, 8, 10, 18, 30, tzinfo=timezone(timedelta(hours=8)))
+
+    assert store_to_utc(shanghai_moment) == datetime(
+        2026, 8, 10, 10, 30, tzinfo=timezone.utc
+    )
+
+
+def test_store_to_utc_treats_sqlite_naive_value_as_utc_compatibility():
+    naive = datetime(2026, 8, 10, 18, 30)
+
+    assert store_to_utc(naive) == datetime(2026, 8, 10, 18, 30, tzinfo=timezone.utc)

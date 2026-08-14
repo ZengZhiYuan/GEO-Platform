@@ -67,6 +67,20 @@ def as_utc(value: datetime) -> datetime:
     return from_store(value)
 
 
+def now_utc() -> datetime:
+    """返回带时区的当前 UTC 时间（供 TIMESTAMPTZ 列默认值使用）。"""
+    return datetime.now(timezone.utc)
+
+
+def store_to_utc(value: datetime) -> datetime:
+    """将存储时间统一转为 aware UTC（写 TIMESTAMPTZ）。
+
+    迁移完成后所有列均为 timestamptz：aware 值直接归一化到 UTC；
+    SQLite 测试库不保留 tzinfo，naive 值视为已按 UTC 写入。
+    """
+    return from_store(value).astimezone(timezone.utc)
+
+
 def require_utc_datetime(value: datetime) -> datetime:
     """校验 API 时间输入为带 UTC 偏移的时间点。"""
     if value.tzinfo is None or value.utcoffset() is None:

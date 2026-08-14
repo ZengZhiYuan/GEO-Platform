@@ -381,6 +381,60 @@ def test_healthy_run_passes_integrity(db, session_factory):
         shutdown_id_generator()
 
 
+def test_healthy_run_integrity_publish_marks_projection_pending(
+    db, session_factory, monkeypatch
+):
+    from app.core.config import get_settings
+    from app.geo_monitoring.models import WorkCitationProjectionState
+    from sqlalchemy import select
+
+    init_segment_ids(session_factory)
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
+    get_settings.cache_clear()
+    try:
+        seeded = _seed_base_run(db)
+        run = seeded["run"]
+        published = publish_run_after_integrity_check(db, run.id)
+        assert published.fact_integrity_status == "passed"
+        state = db.execute(
+            select(WorkCitationProjectionState).where(
+                WorkCitationProjectionState.run_id == run.id
+            )
+        ).scalar_one_or_none()
+        assert state is not None
+        assert state.status == "pending"
+        assert state.source_fact_schema_version == run.fact_schema_version
+    finally:
+        get_settings.cache_clear()
+        shutdown_id_generator()
+
+
+def test_healthy_run_integrity_publish_does_not_mark_pending_when_disabled(
+    db, session_factory, monkeypatch
+):
+    from app.core.config import get_settings
+    from app.geo_monitoring.models import WorkCitationProjectionState
+    from sqlalchemy import select
+
+    init_segment_ids(session_factory)
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "false")
+    get_settings.cache_clear()
+    try:
+        seeded = _seed_base_run(db)
+        run = seeded["run"]
+        published = publish_run_after_integrity_check(db, run.id)
+        assert published.fact_integrity_status == "passed"
+        state = db.execute(
+            select(WorkCitationProjectionState).where(
+                WorkCitationProjectionState.run_id == run.id
+            )
+        ).scalar_one_or_none()
+        assert state is None
+    finally:
+        get_settings.cache_clear()
+        shutdown_id_generator()
+
+
 @contextmanager
 def _count_sql(engine):
     counter = SimpleNamespace(count=0)

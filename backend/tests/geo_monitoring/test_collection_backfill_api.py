@@ -28,6 +28,7 @@ from app.geo_monitoring.models import (
     Prompt,
     PromptSet,
     ProviderBatch,
+    WorkCitationProjectionState,
 )
 from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
@@ -680,6 +681,106 @@ def test_backfill_recovers_completed_result_and_writes_facts(
         ]
         assert runtime["status"] == "completed"
         assert runtime["recovered_attempt_count"] == 1
+
+
+@respx.mock
+def test_backfill_recovery_marks_completed_projection_stale(
+    collection_backfill_env, session_factory, monkeypatch
+):
+    from app.core.config import get_settings
+
+    seeded = _seed_backfill_run_in_new_session(session_factory)
+    # 预置一个 completed 投影状态，模拟此前已发布投影的 Run
+    with session_factory() as db:
+        db.add(
+            WorkCitationProjectionState(
+                project_id=seeded["project_id"],
+                run_id=seeded["run_id"],
+                status="completed",
+                projection_version=1,
+                project_timezone_snapshot="Asia/Shanghai",
+            )
+        )
+        db.commit()
+
+    _mock_completed_status_and_rich_result()
+    job_id = _claim_job(session_factory, seeded["run_id"])
+
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
+    get_settings.cache_clear()
+    try:
+        from app.geo_monitoring.services.collection_backfill import (
+            execute_collection_backfill,
+        )
+
+        asyncio.run(execute_collection_backfill(seeded["run_id"], job_id))
+    finally:
+        get_settings.cache_clear()
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        # 补录不得修改原 Run 的 completed_at / finished_at
+        assert run.completed_at == datetime(2026, 8, 1, 8, 0, 0)
+        assert run.finished_at == datetime(2026, 8, 1, 8, 0, 0)
+        # 实际恢复后旧投影标记 stale
+        state = db.execute(
+            select(WorkCitationProjectionState).where(
+                WorkCitationProjectionState.run_id == seeded["run_id"]
+            )
+        ).scalar_one()
+        assert state.status == "stale"
+        assert run.fact_integrity_status == "pending"
+        assert run.analysis_status == "pending"
+
+
+@respx.mock
+def test_backfill_no_recovery_keeps_projection_untouched(
+    collection_backfill_env, session_factory, monkeypatch
+):
+    from app.core.config import get_settings
+
+    seeded = _seed_backfill_run_in_new_session(session_factory)
+    with session_factory() as db:
+        db.add(
+            WorkCitationProjectionState(
+                project_id=seeded["project_id"],
+                run_id=seeded["run_id"],
+                status="completed",
+                projection_version=1,
+                project_timezone_snapshot="Asia/Shanghai",
+            )
+        )
+        db.commit()
+
+    job_id = _claim_job(session_factory, seeded["run_id"])
+    # 第三方仍 pending，不恢复任何 Observation
+    respx.get(
+        f"{BACKFILL_BASE_URL}/task/status/task-backfill-1"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={"success": True, "code": 200, "data": {"status": "pending"}},
+        )
+    )
+
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
+    get_settings.cache_clear()
+    try:
+        from app.geo_monitoring.services.collection_backfill import (
+            execute_collection_backfill,
+        )
+
+        asyncio.run(execute_collection_backfill(seeded["run_id"], job_id))
+    finally:
+        get_settings.cache_clear()
+
+    with session_factory() as db:
+        state = db.execute(
+            select(WorkCitationProjectionState).where(
+                WorkCitationProjectionState.run_id == seeded["run_id"]
+            )
+        ).scalar_one()
+        assert state.status == "completed"
 
 
 @respx.mock

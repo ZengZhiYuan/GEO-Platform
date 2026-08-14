@@ -406,6 +406,8 @@ def build_export_workbook(
             "作品标题",
             "作品链接",
             "引用时间",
+            "数据到达时间",
+            "是否晚到",
             "AI 平台",
             "引用问题",
             "回答ID",
@@ -417,11 +419,18 @@ def build_export_workbook(
     )
     for event in citation_rows:
         item = item_by_id[event["work_id"]]
+        monitoring_at = event.get("monitoring_at") or event.get("collected_at")
+        source_collected_at = event.get("source_collected_at") or event.get(
+            "collected_at"
+        )
+        is_late_arrival = "是" if event.get("is_late_arrival") else "否"
         details.append(
             [
                 _safe_excel_text(item["title"]),
                 _safe_excel_text(item["source_url"]),
-                event["collected_at"],
+                monitoring_at,
+                source_collected_at,
+                is_late_arrival,
                 _safe_excel_text(event["platform_name"]),
                 _safe_excel_text(event["prompt_text"]),
                 str(event["answer_id"]),
@@ -431,7 +440,7 @@ def build_export_workbook(
                 _safe_excel_text("、".join(event["mentioned_brand_names"])),
             ]
         )
-    _style_export_sheet(details, [32, 55, 24, 18, 48, 20, 55, 36, 55, 32])
+    _style_export_sheet(details, [32, 55, 24, 24, 10, 18, 48, 20, 55, 36, 55, 32])
     for row in details.iter_rows(min_row=2):
         for cell in row:
             cell.alignment = Alignment(vertical="top", wrap_text=True)

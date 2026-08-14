@@ -45,6 +45,7 @@ FACT_INTEGRITY_AUDIT_INTERVAL_SECONDS = 15 * 60
 LLM_FAILURE_LOG_PURGE_JOB_ID = "llm_failure_log_purge"
 WORK_LINK_CHECK_JOB_ID = "work_link_check_scan"
 WORK_LINK_DISPATCH_LEASE_SECONDS = 5 * 60
+WORK_CITATION_PROJECTION_JOB_ID = "work_citation_projection_scan"
 
 
 # 根据调度 ID 生成 APScheduler 任务唯一标识。
@@ -433,6 +434,38 @@ def register_llm_failure_log_purge_job(
             hour=3, minute=15, timezone=settings.SCHEDULER_TIMEZONE
         ),
         id=LLM_FAILURE_LOG_PURGE_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+
+
+def register_work_citation_projection_job(
+    scheduler: BaseScheduler,
+    session_factory: sessionmaker | None = None,
+) -> None:
+    """注册作品引用投影补偿扫描（写开关关闭时不注册）。"""
+    from app.core.config import get_settings
+    from app.core.database import SessionLocal
+
+    runtime_settings = get_settings()
+    if not runtime_settings.WORK_CITATION_PROJECTION_ENABLED:
+        return
+    factory = session_factory or SessionLocal
+
+    def _fire() -> None:
+        from app.geo_monitoring.services.work_citation_projection import (
+            work_citation_projection_scan_callback,
+        )
+
+        work_citation_projection_scan_callback(session_factory=factory)
+
+    scheduler.add_job(
+        _fire,
+        trigger="interval",
+        seconds=runtime_settings.WORK_CITATION_PROJECTION_SCAN_SECONDS,
+        id=WORK_CITATION_PROJECTION_JOB_ID,
         replace_existing=True,
         max_instances=1,
         coalesce=True,

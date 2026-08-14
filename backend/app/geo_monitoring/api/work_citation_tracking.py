@@ -22,6 +22,7 @@ from app.geo_monitoring.work_citation_schemas import (
     TrackedWorkImportResponse,
     TrackedWorkListResponse,
     WorkCitationListResponse,
+    WorkCitationTrendResponse,
 )
 from app.geo_monitoring.services import work_citation_tracking as service
 from app.geo_monitoring.services import work_citation_files as file_service
@@ -260,6 +261,31 @@ def list_tracked_work_citations(
         page_size=page_size,
     )
     return paginate(items, total, page, page_size)
+
+
+@router.get(
+    "/projects/{project_id}/citation-tracking/works/{work_id}/trend",
+    summary="每作品按日引用趋势",
+    response_model=WorkCitationTrendResponse,
+)
+def get_work_citation_trend(
+    project_id: int = Path(..., ge=1),
+    work_id: int = Path(..., ge=1),
+    start_at: datetime | None = Query(None),
+    end_at: datetime | None = Query(None),
+    platform_codes: list[str] | None = Query(None),
+    db: Session = Depends(get_db),
+) -> dict:
+    return success(
+        service.get_work_citation_trend(
+            db,
+            project_id,
+            work_id,
+            start_at=start_at,
+            end_at=end_at,
+            platform_codes=platform_codes,
+        )
+    )
 
 
 @router.delete(

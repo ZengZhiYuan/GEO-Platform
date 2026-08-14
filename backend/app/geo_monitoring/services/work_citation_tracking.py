@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
 from app.core.config import get_settings
-from app.core.timezone import from_store, now_store, to_store
+from app.core.timezone import from_store, now_store, store_to_utc, to_store
 from app.geo_monitoring.models import TrackedWork, TrackedWorkUrlAlias
 from app.geo_monitoring.work_citation_schemas import (
     TrackedWorkBatchCreate,
@@ -26,6 +26,7 @@ from app.geo_monitoring.models import (
     MonitorProject,
     MonitorRun,
     Prompt,
+    WorkCitationEvent,
 )
 from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
@@ -34,16 +35,16 @@ from app.geo_monitoring.observation_models import (
     ObservationCitation,
     RunBrandScope,
 )
-from app.geo_monitoring.services.citation_urls import (
-    LEGACY_CITATION_URL_INDEX_PREFIX_CHARS,
-    build_citation_url_match_key,
-)
+from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
 from app.geo_monitoring.services.metadata import resolve_display_source_type
 from app.geo_monitoring.services.tenant_access import (
     ensure_project_tenant_access,
     list_tenant_filter,
     stamp_tenant_fields,
     stamp_updated_by,
+)
+from app.geo_monitoring.services.work_citation_matching import (
+    build_citation_alias_match_condition,
 )
 
 
@@ -80,6 +81,10 @@ def _get_project(db: Session, project_id: int) -> MonitorProject:
 def ensure_project_access(db: Session, project_id: int) -> None:
     """供无项目数据响应的入口复用轻量项目/租户校验。"""
     _get_project(db, project_id)
+
+
+def _projection_read_enabled() -> bool:
+    return get_settings().WORK_CITATION_PROJECTION_READ_ENABLED
 
 
 def _resolve_period(
@@ -129,41 +134,6 @@ def _alias_conditions(project_id: int, *, work_id: int | None = None) -> list:
     if tenant_id is not None:
         conditions.append(TrackedWorkUrlAlias.tenant_id == tenant_id)
     return conditions
-
-
-def _citation_alias_match_condition(
-    alias_version,
-    alias_hash,
-    alias_normalized_url,
-):
-    """构造统一的哈希匹配与历史完整 URL 兜底条件。"""
-    alias_prefix = (
-        alias_normalized_url[:LEGACY_CITATION_URL_INDEX_PREFIX_CHARS]
-        if isinstance(alias_normalized_url, str)
-        else func.substr(
-            alias_normalized_url,
-            1,
-            LEGACY_CITATION_URL_INDEX_PREFIX_CHARS,
-        )
-    )
-    return or_(
-        and_(
-            ObservationCitation.url_match_version == alias_version,
-            ObservationCitation.url_match_hash == alias_hash,
-            ObservationCitation.normalized_url == alias_normalized_url,
-        ),
-        and_(
-            ObservationCitation.url_match_version.is_(None),
-            ObservationCitation.url_match_hash.is_(None),
-            func.substr(
-                ObservationCitation.normalized_url,
-                1,
-                LEGACY_CITATION_URL_INDEX_PREFIX_CHARS,
-            )
-            == alias_prefix,
-            ObservationCitation.normalized_url == alias_normalized_url,
-        ),
-    )
 
 
 def _get_work(db: Session, project_id: int, work_id: int) -> TrackedWork:
@@ -348,6 +318,20 @@ def create_works(
         except Exception:
             # 数据已提交；由 scheduler 补偿扫描 checking 作品，避免客户端重试造成重复。
             logger.exception("failed to enqueue tracked work link checks")
+    if (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_CITATION_PROJECTION_ENABLED
+    ):
+        from app.worker.actors.work_tracking import backfill_work_citation_projection
+
+        for work in created:
+            try:
+                backfill_work_citation_projection.send(work.id)
+            except Exception:
+                # 发送失败只记录日志，不回滚已创建作品；由 Task 9 回填脚本补偿。
+                logger.exception(
+                    "failed to enqueue work citation backfill work_id=%s", work.id
+                )
     return {
         "created_count": len(created),
         "items": [
@@ -408,7 +392,7 @@ def _eligible_event_select(
         .join(TrackedWork, TrackedWork.id == TrackedWorkUrlAlias.work_id)
         .join(
             ObservationCitation,
-            _citation_alias_match_condition(
+            build_citation_alias_match_condition(
                 TrackedWorkUrlAlias.url_match_version,
                 TrackedWorkUrlAlias.url_match_hash,
                 TrackedWorkUrlAlias.normalized_url,
@@ -503,6 +487,31 @@ def _prompt_map(db: Session, prompt_ids: set[int]) -> dict[int, str]:
 
 def _iso(value: datetime | None) -> str | None:
     return from_store(value).isoformat() if value is not None else None
+
+
+def _iso_aware(value: datetime | None) -> str | None:
+    """把 TIMESTAMPTZ 读回的 aware/naive 时间统一输出 RFC 3339 字符串。"""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=ZoneInfo("UTC"))
+    return value.isoformat()
+
+
+def _is_late_arrival(monitoring_at: str | None, source_collected_at: str | None) -> bool:
+    """仅比较绝对时间判断晚到，不用日期字符串比较。"""
+    if not monitoring_at or not source_collected_at:
+        return False
+    try:
+        monitor = datetime.fromisoformat(monitoring_at)
+        source = datetime.fromisoformat(source_collected_at)
+    except ValueError:
+        return False
+    if monitor.tzinfo is None:
+        monitor = monitor.replace(tzinfo=ZoneInfo("UTC"))
+    if source.tzinfo is None:
+        source = source.replace(tzinfo=ZoneInfo("UTC"))
+    return source > monitor
 
 
 def _serialize_work_base(work: TrackedWork) -> dict:
@@ -676,114 +685,140 @@ def get_summary(
         db.scalar(select(func.count()).select_from(TrackedWork).where(*work_conditions))
         or 0
     )
-    event_statement = _eligible_event_select(
-        project_id,
-        start_at=period_start,
-        end_at=period_end,
-        platform_codes=platform_codes,
-    )
-    if event_statement is None:  # pragma: no cover - 未限定 work_ids
-        raise AssertionError("eligible event statement unexpectedly empty")
-    event_cte = event_statement.cte("summary_eligible_events")
-    citation_count, cited_work_count, citing_prompt_count = db.execute(
-        select(
-            func.count(),
-            func.count(func.distinct(event_cte.c.work_id)),
-            func.count(func.distinct(event_cte.c.prompt_id)),
-        ).select_from(event_cte)
-    ).one()
+    if _projection_read_enabled():
+        from app.geo_monitoring.services.work_citation_projection_read import (
+            get_projected_summary,
+            get_projection_scope,
+            serialize_projection_scope,
+        )
 
-    ranked_source = (
-        select(
-            TrackedWork.normalized_domain.label("normalized_domain"),
-            TrackedWork.source_name.label("source_name"),
-            TrackedWork.source_type.label("source_type"),
-            func.row_number()
-            .over(
-                partition_by=TrackedWork.normalized_domain,
-                order_by=(
-                    case(
-                        (
-                            and_(
-                                TrackedWork.source_name.is_not(None),
-                                TrackedWork.source_name
-                                != TrackedWork.normalized_domain,
+        projected = get_projected_summary(
+            db,
+            project_id,
+            start_at=period_start,
+            end_at=period_end,
+            platform_codes=platform_codes,
+        )
+        overview = projected["overview"]
+        sources = projected["source_performance"]
+        projection_scope = get_projection_scope(
+            db, project_id, start_at=period_start, end_at=period_end
+        )
+    else:
+        projection_scope = None
+        event_statement = _eligible_event_select(
+            project_id,
+            start_at=period_start,
+            end_at=period_end,
+            platform_codes=platform_codes,
+        )
+        if event_statement is None:  # pragma: no cover - 未限定 work_ids
+            raise AssertionError("eligible event statement unexpectedly empty")
+        event_cte = event_statement.cte("summary_eligible_events")
+        citation_count, cited_work_count, citing_prompt_count = db.execute(
+            select(
+                func.count(),
+                func.count(func.distinct(event_cte.c.work_id)),
+                func.count(func.distinct(event_cte.c.prompt_id)),
+            ).select_from(event_cte)
+        ).one()
+
+        ranked_source = (
+            select(
+                TrackedWork.normalized_domain.label("normalized_domain"),
+                TrackedWork.source_name.label("source_name"),
+                TrackedWork.source_type.label("source_type"),
+                func.row_number()
+                .over(
+                    partition_by=TrackedWork.normalized_domain,
+                    order_by=(
+                        case(
+                            (
+                                and_(
+                                    TrackedWork.source_name.is_not(None),
+                                    TrackedWork.source_name
+                                    != TrackedWork.normalized_domain,
+                                ),
+                                0,
                             ),
-                            0,
+                            else_=1,
                         ),
-                        else_=1,
+                        TrackedWork.last_checked_at.desc().nullslast(),
+                        TrackedWork.id.asc(),
                     ),
-                    TrackedWork.last_checked_at.desc().nullslast(),
-                    TrackedWork.id.asc(),
+                )
+                .label("row_no"),
+            )
+            .where(*work_conditions)
+            .subquery()
+        )
+        inventory_rows = db.execute(
+            select(
+                TrackedWork.normalized_domain,
+                ranked_source.c.source_name,
+                ranked_source.c.source_type,
+                func.count(TrackedWork.id),
+            )
+            .join(
+                ranked_source,
+                and_(
+                    ranked_source.c.normalized_domain == TrackedWork.normalized_domain,
+                    ranked_source.c.row_no == 1,
                 ),
             )
-            .label("row_no"),
-        )
-        .where(*work_conditions)
-        .subquery()
-    )
-    inventory_rows = db.execute(
-        select(
-            TrackedWork.normalized_domain,
-            ranked_source.c.source_name,
-            ranked_source.c.source_type,
-            func.count(TrackedWork.id),
-        )
-        .join(
-            ranked_source,
-            and_(
-                ranked_source.c.normalized_domain == TrackedWork.normalized_domain,
-                ranked_source.c.row_no == 1,
+            .where(*work_conditions)
+            .group_by(
+                TrackedWork.normalized_domain,
+                ranked_source.c.source_name,
+                ranked_source.c.source_type,
+            )
+        ).all()
+        event_source_rows = db.execute(
+            select(
+                TrackedWork.normalized_domain,
+                func.count(),
+                func.count(func.distinct(event_cte.c.work_id)),
+            )
+            .select_from(event_cte)
+            .join(TrackedWork, TrackedWork.id == event_cte.c.work_id)
+            .group_by(TrackedWork.normalized_domain)
+        ).all()
+        event_by_domain = {
+            str(domain): (int(events), int(cited_works))
+            for domain, events, cited_works in event_source_rows
+        }
+        by_domain: dict[str, dict] = {}
+        for domain, source_name, source_type, published_works in inventory_rows:
+            display_type, display_type_label = resolve_display_source_type(source_type)
+            domain_key = str(domain)
+            domain_events, domain_cited_works = event_by_domain.get(domain_key, (0, 0))
+            by_domain[domain_key] = {
+                "source_name": source_name or domain_key,
+                "normalized_domain": domain_key,
+                "source_type": display_type,
+                "source_type_label": display_type_label,
+                "published_work_count": int(published_works),
+                "cited_work_count": domain_cited_works,
+                "citation_count": domain_events,
+            }
+        sources = sorted(
+            by_domain.values(),
+            key=lambda item: (
+                -item["citation_count"],
+                -item["cited_work_count"],
+                -item["published_work_count"],
+                item["normalized_domain"],
             ),
         )
-        .where(*work_conditions)
-        .group_by(
-            TrackedWork.normalized_domain,
-            ranked_source.c.source_name,
-            ranked_source.c.source_type,
-        )
-    ).all()
-    event_source_rows = db.execute(
-        select(
-            TrackedWork.normalized_domain,
-            func.count(),
-            func.count(func.distinct(event_cte.c.work_id)),
-        )
-        .select_from(event_cte)
-        .join(TrackedWork, TrackedWork.id == event_cte.c.work_id)
-        .group_by(TrackedWork.normalized_domain)
-    ).all()
-    event_by_domain = {
-        str(domain): (int(events), int(cited_works))
-        for domain, events, cited_works in event_source_rows
-    }
-    by_domain: dict[str, dict] = {}
-    for domain, source_name, source_type, published_works in inventory_rows:
-        display_type, display_type_label = resolve_display_source_type(source_type)
-        domain_key = str(domain)
-        domain_events, domain_cited_works = event_by_domain.get(domain_key, (0, 0))
-        by_domain[domain_key] = {
-            "source_name": source_name or domain_key,
-            "normalized_domain": domain_key,
-            "source_type": display_type,
-            "source_type_label": display_type_label,
-            "published_work_count": int(published_works),
-            "cited_work_count": domain_cited_works,
-            "citation_count": domain_events,
+        for rank_no, item in enumerate(sources, start=1):
+            item["rank_no"] = rank_no
+            item["source_domain"] = item["normalized_domain"]
+            item["source_type_name"] = item["source_type_label"]
+        overview = {
+            "cited_work_count": int(cited_work_count or 0),
+            "citation_count": int(citation_count or 0),
+            "citing_prompt_count": int(citing_prompt_count or 0),
         }
-    sources = sorted(
-        by_domain.values(),
-        key=lambda item: (
-            -item["citation_count"],
-            -item["cited_work_count"],
-            -item["published_work_count"],
-            item["normalized_domain"],
-        ),
-    )
-    for rank_no, item in enumerate(sources, start=1):
-        item["rank_no"] = rank_no
-        item["source_domain"] = item["normalized_domain"]
-        item["source_type_name"] = item["source_type_label"]
 
     scope_conditions = [
         Observation.project_id == project_id,
@@ -817,25 +852,30 @@ def get_summary(
             .order_by(MonitorRun.fact_schema_version)
         ).scalars()
     )
+    data_scope = {
+        "timezone": project.timezone,
+        "start_at": _iso(period_start),
+        "end_at": _iso(period_end),
+        "platform_codes": platform_codes or [],
+        "eligible_run_count": int(eligible_run_count or 0),
+        "eligible_observation_count": int(eligible_observation_count or 0),
+        "fact_schema_versions": [int(value) for value in fact_schema_versions],
+        "has_observation_data": bool(eligible_observation_count),
+        "has_citation_data": bool(overview["citation_count"]),
+        "latest_collected_at": _iso(latest_collected),
+    }
+    if projection_scope is not None:
+        from app.geo_monitoring.services.work_citation_projection_read import (
+            serialize_projection_scope,
+        )
+
+        data_scope.update(serialize_projection_scope(projection_scope))
     return {
         "period": {"start_at": _iso(period_start), "end_at": _iso(period_end)},
-        "data_scope": {
-            "timezone": project.timezone,
-            "start_at": _iso(period_start),
-            "end_at": _iso(period_end),
-            "platform_codes": platform_codes or [],
-            "eligible_run_count": int(eligible_run_count or 0),
-            "eligible_observation_count": int(eligible_observation_count or 0),
-            "fact_schema_versions": [int(value) for value in fact_schema_versions],
-            "has_observation_data": bool(eligible_observation_count),
-            "has_citation_data": bool(citation_count),
-            "latest_collected_at": _iso(latest_collected),
-        },
+        "data_scope": data_scope,
         "overview": {
             "tracked_work_count": tracked_work_count,
-            "cited_work_count": int(cited_work_count or 0),
-            "citation_count": int(citation_count or 0),
-            "citing_prompt_count": int(citing_prompt_count or 0),
+            **overview,
         },
         "source_performance": sources,
     }
@@ -879,34 +919,71 @@ def list_works(
     )
     reverse = sort_order == "desc"
     if sort_by == "first_cited_at":
-        event_statement = _eligible_event_select(
-            project_id,
-            start_at=period_start,
-            end_at=period_end,
-            platform_codes=platform_codes,
-        )
-        if event_statement is None:  # pragma: no cover - 未限定 work_ids
-            raise AssertionError("eligible event statement unexpectedly empty")
-        event_cte = event_statement.cte("work_list_eligible_events")
-        first_cited = (
-            select(
-                event_cte.c.work_id,
-                func.min(event_cte.c.collected_at).label("first_cited_at"),
+        if _projection_read_enabled():
+            from app.geo_monitoring.models import WorkCitationEvent
+
+            first_cited = (
+                select(
+                    WorkCitationEvent.work_id,
+                    func.min(WorkCitationEvent.business_at).label("first_cited_at"),
+                )
+                .where(
+                    WorkCitationEvent.project_id == project_id,
+                    WorkCitationEvent.business_at >= store_to_utc(period_start),
+                    WorkCitationEvent.business_at < store_to_utc(period_end),
+                    *(
+                        [WorkCitationEvent.platform_code.in_(platform_codes)]
+                        if platform_codes
+                        else []
+                    ),
+                )
+                .group_by(WorkCitationEvent.work_id)
+                .subquery()
             )
-            .group_by(event_cte.c.work_id)
-            .subquery()
-        )
-        cited_order = (
-            first_cited.c.first_cited_at.desc().nullslast()
-            if reverse
-            else first_cited.c.first_cited_at.asc().nullslast()
-        )
-        work_statement = (
-            select(TrackedWork)
-            .outerjoin(first_cited, first_cited.c.work_id == TrackedWork.id)
-            .where(*conditions)
-            .order_by(cited_order, TrackedWork.id.desc() if reverse else TrackedWork.id)
-        )
+            cited_order = (
+                first_cited.c.first_cited_at.desc().nullslast()
+                if reverse
+                else first_cited.c.first_cited_at.asc().nullslast()
+            )
+            work_statement = (
+                select(TrackedWork)
+                .outerjoin(first_cited, first_cited.c.work_id == TrackedWork.id)
+                .where(*conditions)
+                .order_by(
+                    cited_order, TrackedWork.id.desc() if reverse else TrackedWork.id
+                )
+            )
+        else:
+            event_statement = _eligible_event_select(
+                project_id,
+                start_at=period_start,
+                end_at=period_end,
+                platform_codes=platform_codes,
+            )
+            if event_statement is None:  # pragma: no cover - 未限定 work_ids
+                raise AssertionError("eligible event statement unexpectedly empty")
+            event_cte = event_statement.cte("work_list_eligible_events")
+            first_cited = (
+                select(
+                    event_cte.c.work_id,
+                    func.min(event_cte.c.collected_at).label("first_cited_at"),
+                )
+                .group_by(event_cte.c.work_id)
+                .subquery()
+            )
+            cited_order = (
+                first_cited.c.first_cited_at.desc().nullslast()
+                if reverse
+                else first_cited.c.first_cited_at.asc().nullslast()
+            )
+            work_statement = (
+                select(TrackedWork)
+                .outerjoin(first_cited, first_cited.c.work_id == TrackedWork.id)
+                .where(*conditions)
+                .order_by(
+                    cited_order, TrackedWork.id.desc() if reverse else TrackedWork.id
+                )
+            )
     else:
         work_statement = (
             select(TrackedWork)
@@ -921,14 +998,28 @@ def list_works(
             work_statement.offset((page - 1) * page_size).limit(page_size)
         ).scalars()
     )
-    summaries = _load_work_analytics(
-        db,
-        works,
-        project_id=project_id,
-        start_at=period_start,
-        end_at=period_end,
-        platform_codes=platform_codes,
-    )
+    if _projection_read_enabled():
+        from app.geo_monitoring.services.work_citation_projection_read import (
+            load_projected_work_analytics,
+        )
+
+        summaries = load_projected_work_analytics(
+            db,
+            works,
+            project_id=project_id,
+            start_at=period_start,
+            end_at=period_end,
+            platform_codes=platform_codes,
+        )
+    else:
+        summaries = _load_work_analytics(
+            db,
+            works,
+            project_id=project_id,
+            start_at=period_start,
+            end_at=period_end,
+            platform_codes=platform_codes,
+        )
     items: list[dict] = []
     for work in works:
         item = _serialize_work_base(work)
@@ -951,14 +1042,28 @@ def get_work_detail(
     period_start, period_end = _resolve_period(
         project, start_at=start_at, end_at=end_at
     )
-    summaries = _load_work_analytics(
-        db,
-        [work],
-        project_id=project_id,
-        start_at=period_start,
-        end_at=period_end,
-        platform_codes=platform_codes,
-    )
+    if _projection_read_enabled():
+        from app.geo_monitoring.services.work_citation_projection_read import (
+            load_projected_work_analytics,
+        )
+
+        summaries = load_projected_work_analytics(
+            db,
+            [work],
+            project_id=project_id,
+            start_at=period_start,
+            end_at=period_end,
+            platform_codes=platform_codes,
+        )
+    else:
+        summaries = _load_work_analytics(
+            db,
+            [work],
+            project_id=project_id,
+            start_at=period_start,
+            end_at=period_end,
+            platform_codes=platform_codes,
+        )
     aliases = (
         db.execute(
             select(TrackedWorkUrlAlias)
@@ -1008,40 +1113,87 @@ def list_work_citations(
     period_start, period_end = _resolve_period(
         project, start_at=start_at, end_at=end_at
     )
-    event_statement = _eligible_event_select(
-        project_id,
-        start_at=period_start,
-        end_at=period_end,
-        platform_codes=platform_codes,
-        work_ids=[work_id],
-    )
-    if event_statement is None:  # pragma: no cover - work_id 始终非空
-        return [], 0
-    event_subquery = event_statement.subquery()
-    total = int(db.scalar(select(func.count()).select_from(event_subquery)) or 0)
-    rows = db.execute(
-        select(event_subquery)
-        .order_by(
-            event_subquery.c.collected_at.desc(),
-            event_subquery.c.id.desc(),
+    if _projection_read_enabled():
+        from app.geo_monitoring.models import WorkCitationEvent
+
+        event_conditions = [
+            WorkCitationEvent.project_id == project_id,
+            WorkCitationEvent.work_id == work_id,
+            WorkCitationEvent.business_at >= store_to_utc(period_start),
+            WorkCitationEvent.business_at < store_to_utc(period_end),
+        ]
+        if platform_codes:
+            event_conditions.append(
+                WorkCitationEvent.platform_code.in_(platform_codes)
+            )
+        total = int(
+            db.scalar(
+                select(func.count()).select_from(WorkCitationEvent).where(
+                    *event_conditions
+                )
+            )
+            or 0
         )
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-    ).all()
-    events = [
-        _CitationEvent(
-            work_id=int(row.work_id),
-            observation_id=int(row.id),
-            run_id=int(row.run_id),
-            prompt_id=int(row.prompt_id),
-            platform_code=str(row.platform_code),
-            collected_at=row.collected_at,
+        event_rows = db.execute(
+            select(WorkCitationEvent)
+            .where(*event_conditions)
+            .order_by(
+                WorkCitationEvent.business_at.desc(),
+                WorkCitationEvent.observation_id.desc(),
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).scalars().all()
+        events = [
+            {
+                "observation_id": event.observation_id,
+                "run_id": event.run_id,
+                "prompt_id": event.prompt_id,
+                "platform_code": event.platform_code,
+                "collected_at": _iso_aware(event.source_collected_at),
+                "business_at": _iso_aware(event.business_at),
+                "source_collected_at": _iso_aware(event.source_collected_at),
+            }
+            for event in event_rows
+        ]
+        projection_items = True
+    else:
+        event_statement = _eligible_event_select(
+            project_id,
+            start_at=period_start,
+            end_at=period_end,
+            platform_codes=platform_codes,
+            work_ids=[work_id],
         )
-        for row in rows
-    ]
-    prompts = _prompt_map(db, {event.prompt_id for event in events})
-    platforms = _platform_map(db, {event.platform_code for event in events})
-    observation_ids = {event.observation_id for event in events}
+        if event_statement is None:  # pragma: no cover - work_id 始终非空
+            return [], 0
+        event_subquery = event_statement.subquery()
+        total = int(db.scalar(select(func.count()).select_from(event_subquery)) or 0)
+        rows = db.execute(
+            select(event_subquery)
+            .order_by(
+                event_subquery.c.collected_at.desc(),
+                event_subquery.c.id.desc(),
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+        events = [
+            {
+                "observation_id": int(row.id),
+                "run_id": int(row.run_id),
+                "prompt_id": int(row.prompt_id),
+                "platform_code": str(row.platform_code),
+                "collected_at": _iso(row.collected_at),
+                "business_at": None,
+                "source_collected_at": None,
+            }
+            for row in rows
+        ]
+        projection_items = False
+    prompts = _prompt_map(db, {event["prompt_id"] for event in events})
+    platforms = _platform_map(db, {event["platform_code"] for event in events})
+    observation_ids = {event["observation_id"] for event in events}
 
     matched_by_observation: dict[int, list[dict]] = defaultdict(list)
     if observation_ids:
@@ -1056,7 +1208,7 @@ def list_work_citations(
             )
         ).all()
         key_conditions = [
-            _citation_alias_match_condition(
+            build_citation_alias_match_condition(
                 version,
                 digest,
                 normalized_url,
@@ -1159,20 +1311,30 @@ def list_work_citations(
                 }
             )
 
-    items = [
-        {
-            "observation_id": event.observation_id,
-            "answer_id": event.observation_id,
-            "run_id": event.run_id,
-            "prompt_id": event.prompt_id,
-            "prompt_text": prompts.get(event.prompt_id, ""),
-            "platform": platforms[event.platform_code],
-            "collected_at": _iso(event.collected_at),
-            "matched_citations": matched_by_observation.get(event.observation_id, []),
-            "mentioned_brands": brands_by_observation.get(event.observation_id, []),
+    items = []
+    for event in events:
+        item = {
+            "observation_id": event["observation_id"],
+            "answer_id": event["observation_id"],
+            "run_id": event["run_id"],
+            "prompt_id": event["prompt_id"],
+            "prompt_text": prompts.get(event["prompt_id"], ""),
+            "platform": platforms[event["platform_code"]],
+            "collected_at": event["collected_at"],
+            "matched_citations": matched_by_observation.get(
+                event["observation_id"], []
+            ),
+            "mentioned_brands": brands_by_observation.get(
+                event["observation_id"], []
+            ),
         }
-        for event in events
-    ]
+        if projection_items:
+            item["monitoring_at"] = event["business_at"]
+            item["source_collected_at"] = event["source_collected_at"]
+            item["is_late_arrival"] = _is_late_arrival(
+                event["business_at"], event["source_collected_at"]
+            )
+        items.append(item)
     return items, total
 
 
@@ -1191,6 +1353,16 @@ def get_export_citation_rows(
     period_start, period_end = _resolve_period(
         project, start_at=start_at, end_at=end_at
     )
+    if _projection_read_enabled():
+        return _get_export_citation_rows_projected(
+            db,
+            project_id,
+            work_ids=work_ids,
+            start_at=period_start,
+            end_at=period_end,
+            platform_codes=platform_codes,
+            max_events=max_events,
+        )
     event_statement = _eligible_event_select(
         project_id,
         start_at=period_start,
@@ -1240,7 +1412,7 @@ def get_export_citation_rows(
             )
             .join(
                 ObservationCitation,
-                _citation_alias_match_condition(
+                build_citation_alias_match_condition(
                     TrackedWorkUrlAlias.url_match_version,
                     TrackedWorkUrlAlias.url_match_hash,
                     TrackedWorkUrlAlias.normalized_url,
@@ -1314,6 +1486,150 @@ def get_export_citation_rows(
     ]
 
 
+def _get_export_citation_rows_projected(
+    db: Session,
+    project_id: int,
+    *,
+    work_ids: list[int],
+    start_at: datetime,
+    end_at: datetime,
+    platform_codes: list[str] | None,
+    max_events: int,
+) -> list[dict]:
+    """投影读路径导出明细：从事件表批量读取后回查 Citation/Brand。"""
+    from app.geo_monitoring.models import WorkCitationEvent
+
+    conditions = [
+        WorkCitationEvent.project_id == project_id,
+        WorkCitationEvent.work_id.in_(work_ids),
+        WorkCitationEvent.business_at >= store_to_utc(start_at),
+        WorkCitationEvent.business_at < store_to_utc(end_at),
+    ]
+    if platform_codes:
+        conditions.append(WorkCitationEvent.platform_code.in_(platform_codes))
+    event_count = int(
+        db.scalar(
+            select(func.count()).select_from(WorkCitationEvent).where(*conditions)
+        )
+        or 0
+    )
+    if event_count > max_events:
+        raise BusinessException(
+            "导出引用事件数超过上限，请缩小日期或平台范围",
+            code=40945,
+            status_code=409,
+        )
+    event_rows = db.execute(
+        select(WorkCitationEvent)
+        .where(*conditions)
+        .order_by(WorkCitationEvent.business_at.desc(), WorkCitationEvent.id.desc())
+        .limit(max_events + 1)
+    ).scalars().all()
+    if len(event_rows) > max_events:
+        raise BusinessException(
+            "导出引用事件数超过上限，请缩小日期或平台范围",
+            code=40945,
+            status_code=409,
+        )
+    prompts = _prompt_map(db, {event.prompt_id for event in event_rows})
+    platforms = _platform_map(db, {event.platform_code for event in event_rows})
+    observation_ids = {event.observation_id for event in event_rows}
+    # 证据按 (work_id, observation_id) 分组，避免一条回答命中多作品时串证据
+    matches: dict[tuple[int, int], list[tuple[str, str, str]]] = defaultdict(list)
+    brands_by_observation: dict[int, list[str]] = defaultdict(list)
+    if observation_ids:
+        citation_rows = db.execute(
+            select(
+                TrackedWorkUrlAlias.work_id,
+                ObservationCitation.observation_id,
+                ObservationCitation.url,
+                ObservationCitation.title,
+                ObservationCitation.quoted_text,
+            )
+            .join(
+                ObservationCitation,
+                build_citation_alias_match_condition(
+                    TrackedWorkUrlAlias.url_match_version,
+                    TrackedWorkUrlAlias.url_match_hash,
+                    TrackedWorkUrlAlias.normalized_url,
+                ),
+            )
+            .where(
+                *_alias_conditions(project_id),
+                TrackedWorkUrlAlias.work_id.in_(work_ids),
+                ObservationCitation.observation_id.in_(observation_ids),
+                ObservationCitation.is_citation.is_(True),
+            )
+            .order_by(
+                TrackedWorkUrlAlias.work_id,
+                ObservationCitation.observation_id,
+                ObservationCitation.citation_no,
+            )
+        ).all()
+        for work_id, observation_id, url, title, quoted_text in citation_rows:
+            matches[(int(work_id), int(observation_id))].append(
+                (url or "", title or "", quoted_text or "")
+            )
+        brand_rows = db.execute(
+            select(
+                ObservationBrand.observation_id,
+                RunBrandScope.display_name_snapshot,
+            )
+            .join(
+                RunBrandScope,
+                RunBrandScope.id == ObservationBrand.run_brand_scope_id,
+            )
+            .where(
+                ObservationBrand.observation_id.in_(observation_ids),
+                ObservationBrand.is_mentioned.is_(True),
+            )
+            .order_by(
+                ObservationBrand.observation_id,
+                case((RunBrandScope.brand_role == "target", 0), else_=1),
+                ObservationBrand.rank_no.asc().nulls_last(),
+                ObservationBrand.first_position.asc().nulls_last(),
+                RunBrandScope.display_name_snapshot,
+                RunBrandScope.id,
+            )
+        ).all()
+        for observation_id, brand_name in brand_rows:
+            brands_by_observation[int(observation_id)].append(str(brand_name))
+
+    result: list[dict] = []
+    for event in event_rows:
+        monitoring_at = _iso_aware(event.business_at)
+        source_collected_at = _iso_aware(event.source_collected_at)
+        result.append(
+            {
+                "work_id": event.work_id,
+                "answer_id": event.observation_id,
+                "collected_at": source_collected_at,
+                "monitoring_at": monitoring_at,
+                "source_collected_at": source_collected_at,
+                "is_late_arrival": _is_late_arrival(
+                    monitoring_at, source_collected_at
+                ),
+                "prompt_text": prompts.get(event.prompt_id, ""),
+                "platform_name": platforms[event.platform_code][
+                    "base_platform_label"
+                ],
+                "matched_urls": [
+                    item[0] for item in matches.get((event.work_id, event.observation_id), [])
+                ],
+                "quoted_texts": [
+                    item[2] for item in matches.get((event.work_id, event.observation_id), [])
+                ],
+                "citation_titles": [
+                    item[1] for item in matches.get((event.work_id, event.observation_id), [])
+                ],
+                "mentioned_brand_names": brands_by_observation.get(
+                    event.observation_id, []
+                ),
+            }
+        )
+    return result
+
+
 def delete_work(db: Session, project_id: int, work_id: int) -> None:
     _get_project(db, project_id)
     work = _get_work(db, project_id, work_id)
@@ -1335,3 +1651,111 @@ def delete_work(db: Session, project_id: int, work_id: int) -> None:
         alias.deleted_at = deleted_at
         stamp_updated_by(alias)
     db.commit()
+    runtime_settings = get_settings()
+    if (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_CITATION_PROJECTION_ENABLED
+    ):
+        from app.worker.actors.work_tracking import purge_work_citation_projection
+
+        try:
+            purge_work_citation_projection.send(work.id)
+        except Exception:
+            # 异步清理失败只记录日志；页面已通过作品软删除条件隐藏数据。
+            logger.exception(
+                "failed to enqueue work citation purge work_id=%s", work.id
+            )
+
+
+def get_work_citation_trend(
+    db: Session,
+    project_id: int,
+    work_id: int,
+    *,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    platform_codes: list[str] | None,
+) -> dict:
+    """每作品按日引用趋势：事件表按 business_at 精确计算，日桶按项目时区补齐零值。"""
+    project = _get_project(db, project_id)
+    _get_work(db, project_id, work_id)
+    if not _projection_read_enabled():
+        # 趋势是投影读模型专用接口；读开关关闭时不得直接读投影表
+        raise BusinessException("作品引用投影读取未启用", code=40400)
+    period_start, period_end = _resolve_period(
+        project, start_at=start_at, end_at=end_at
+    )
+    project_tz = ZoneInfo(project.timezone)
+    start_aware = store_to_utc(period_start).astimezone(project_tz)
+    end_aware = store_to_utc(period_end).astimezone(project_tz)
+
+    # 事件表按 business_at 精确筛选（任意小时边界不截断成自然日），按 stat_date 分桶
+    event_conditions = [
+        WorkCitationEvent.project_id == project_id,
+        WorkCitationEvent.work_id == work_id,
+        WorkCitationEvent.business_at >= store_to_utc(period_start),
+        WorkCitationEvent.business_at < store_to_utc(period_end),
+    ]
+    if platform_codes:
+        event_conditions.append(WorkCitationEvent.platform_code.in_(platform_codes))
+    aggregate_rows = db.execute(
+        select(
+            WorkCitationEvent.stat_date,
+            func.count(WorkCitationEvent.id).label("citation_count"),
+            func.count(func.distinct(WorkCitationEvent.prompt_id)).label(
+                "citing_prompt_count"
+            ),
+            func.sum(WorkCitationEvent.matched_citation_count).label(
+                "matched_citation_count"
+            ),
+        )
+        .where(*event_conditions)
+        .group_by(WorkCitationEvent.stat_date)
+    ).all()
+    by_date = {
+        row.stat_date: {
+            "citation_count": int(row.citation_count or 0),
+            "citing_prompt_count": int(row.citing_prompt_count or 0),
+            "matched_citation_count": int(row.matched_citation_count or 0),
+        }
+        for row in aggregate_rows
+    }
+
+    # 按项目时区补齐「可能与查询区间相交」的零值日期；首尾非完整日也纳入对应自然日桶
+    items: list[dict] = []
+    cursor = start_aware.date()
+    while True:
+        day_start = datetime.combine(cursor, time.min, tzinfo=project_tz)
+        if day_start >= end_aware:
+            break
+        daily = by_date.get(cursor, {})
+        items.append(
+            {
+                "date": cursor.isoformat(),
+                "citation_count": daily.get("citation_count", 0),
+                "citing_prompt_count": daily.get("citing_prompt_count", 0),
+                "matched_citation_count": daily.get("matched_citation_count", 0),
+            }
+        )
+        cursor = cursor + timedelta(days=1)
+
+    from app.geo_monitoring.services.work_citation_projection_read import (
+        get_projection_scope,
+    )
+
+    scope = get_projection_scope(
+        db, project_id, start_at=period_start, end_at=period_end
+    )
+    return {
+        "work_id": work_id,
+        "period": {"start_at": _iso(period_start), "end_at": _iso(period_end)},
+        "timezone": project.timezone,
+        "projection": {
+            "status": scope["status"],
+            "version": scope["version"],
+            "updated_at": (
+                scope["updated_at"].isoformat() if scope["updated_at"] else None
+            ),
+        },
+        "items": items,
+    }
