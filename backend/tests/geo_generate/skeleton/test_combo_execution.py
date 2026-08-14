@@ -415,6 +415,12 @@ def test_partial_fetch_failure_does_not_block(db, session_factory, project, run)
         rows[_url_hash(URL_A)].id,
         rows[_url_hash(URL_C)].id,
     }
+    # guide 行 fetch_* 为真实台账事实（SPEC §6）：3 条全部尝试，成功 2 失败 1
+    assert guide.fetch_total == 3
+    assert guide.fetch_attempted == 3
+    assert guide.fetch_succeeded == 2
+    assert guide.fetch_skipped == 1
+    assert guide.fetch_method_counts == {"trafilatura": 1, "playwright": 1}
     row_b = db.get(SkeletonUrlClassification, rows[_url_hash(URL_B)].id)
     assert row_b.fetch_status == "skipped"
     assert row_b.fetch_error == "http_error"
@@ -508,3 +514,90 @@ def test_success_persists_guide_json_and_url_ids(db, session_factory, project, r
         rows[_url_hash(URL_B)].id,
     ]
     assert guide.prompt_version == SKELETON_SYNTHESIZE_PROMPT_VERSION
+
+
+def test_non_retryable_llm_error_maps_skipped_llm_error_and_persists(
+    db, session_factory, project, run
+):
+    """非 retryable LLM 错误 → skipped/llm_error；guide 行带真实抓取台账落库。"""
+    work = _work(_cited(URL_A, citation_count=5))
+    _insert_classifications(db, run_id=run.id, project_id=project.id, work=work)
+    fetcher = _RecordingFetcher(FakeFetcher({URL_A: _fetch_success(URL_A)}))
+    llm = FakeLlm(
+        parsed_outcomes=[
+            GenerateLlmError(
+                "LLM request error status=400",
+                retryable=False,
+                code="request_error",
+            )
+        ]
+    )
+
+    outcome = _run_execute(work, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id)
+
+    assert outcome.result.status == "skipped"
+    assert outcome.result.skip_reason == "llm_error"
+    assert outcome.result.guide_json is None
+    assert len(llm.parsed_calls) == 1
+    assert llm.text_calls == []
+
+    _persist(db, session_factory, run=run, outcomes=[outcome])
+    db.expire_all()
+    guide = _load_only_guide(db, run.id)
+    assert guide.status == "skipped"
+    assert guide.skip_reason == "llm_error"
+    assert guide.guide_json is None
+    assert guide.llm_input_url_ids is None
+    # LLM 错误兜底分支同样写真实抓取台账（method_counts 经规范化含双键）
+    assert guide.fetch_total == 1
+    assert guide.fetch_attempted == 1
+    assert guide.fetch_succeeded == 1
+    assert guide.fetch_skipped == 0
+    assert guide.fetch_method_counts == {"trafilatura": 1, "playwright": 0}
+
+
+def test_real_budget_fit_evicts_low_priority_url(db, session_factory, project, run):
+    """真实 fit_urls_to_context_budget + 超长正文触发尾部淘汰，台账仍记成功。"""
+    work = _work(
+        _cited(URL_A, citation_count=5),
+        _cited(URL_B, citation_count=3),
+        _cited(URL_C, citation_count=1),
+    )
+    rows = _insert_classifications(db, run_id=run.id, project_id=project.id, work=work)
+    long_body = "长" * 40_000
+    fetcher = _RecordingFetcher(
+        FakeFetcher(
+            {
+                URL_A: FetchOutcome.success(url=URL_A, method="trafilatura", text=long_body),
+                URL_B: FetchOutcome.success(url=URL_B, method="trafilatura", text=long_body),
+                URL_C: FetchOutcome.success(url=URL_C, method="trafilatura", text=long_body),
+            }
+        )
+    )
+    llm = FakeLlm()
+    # 预算 60_000：每条 URL 正文即 40_000，1 条 fit、2 条超预算 → 保留最高优先级 1 条
+    outcome = _run_execute(
+        work, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id, max_prompt_chars=60_000
+    )
+
+    assert outcome.result.status == "succeeded"
+    assert len(outcome.llm_url_hashes) == 1
+    assert outcome.llm_url_hashes[0] == _url_hash(URL_A)
+    # 真实淘汰仍执行了两阶段合成，仅 1 条 URL 进入 prompt
+    assert len(llm.parsed_calls) == 1
+    prompt = llm.parsed_calls[0]["user_prompt"]
+    assert URL_A in prompt
+    assert URL_B not in prompt and URL_C not in prompt
+
+    _persist(db, session_factory, run=run, outcomes=[outcome])
+    db.expire_all()
+    guide = _load_only_guide(db, run.id)
+    assert guide.status == "succeeded"
+    assert set(guide.llm_input_url_ids) == {rows[_url_hash(URL_A)].id}
+    # 被淘汰 URL 台账仍记抓取成功
+    row_b = db.get(SkeletonUrlClassification, rows[_url_hash(URL_B)].id)
+    assert row_b.fetch_status == "succeeded"
+    assert row_b.fetch_method == "trafilatura"
+    assert guide.fetch_total == 3
+    assert guide.fetch_succeeded == 3
+    assert guide.fetch_skipped == 0

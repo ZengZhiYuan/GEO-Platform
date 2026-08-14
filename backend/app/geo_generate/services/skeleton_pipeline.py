@@ -6,8 +6,8 @@ import asyncio
 import hashlib
 import logging
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -25,6 +25,7 @@ from app.geo_generate.agents.skeleton_agent import (
     ComboInput,
     ComboResult,
     ComboUrlInput,
+    FetchSummary,
 )
 from app.geo_generate.services.prompts import (
     SKELETON_PROMPT_VERSION,
@@ -52,10 +53,7 @@ from app.geo_generate.services.skeleton_classification import (
 from app.geo_generate.services.skeleton_context_budget import fit_urls_to_context_budget
 from app.geo_generate.services.skeleton_guide_schema import GuideJson
 from app.geo_generate.services.skeleton_selection import select_combo_urls
-from app.geo_generate.services.skeleton_synthesize import (
-    derive_fetch_summary,
-    synthesize_combo,
-)
+from app.geo_generate.services.skeleton_synthesize import synthesize_combo
 from app.geo_monitoring.models import MonitorProject
 
 SkeletonPipelineOutcome = Literal["succeeded", "failed", "skipped"]
@@ -70,9 +68,6 @@ FetcherFactory = Callable[..., Any]
 # 每 combo 至多 30 个 URL 的中等正文场景，避免极长正文把全部 URL 挤到
 # 预算外（YAGNI：超规格就淘汰，不做配置化）。
 _DEFAULT_MAX_PROMPT_CHARS = 60_000
-
-# _execute_combo 的 fetcher 契约：仅要求 fetch_once(url, *, quoted_texts=...)
-_FetchOnce = Callable[..., Any]
 
 # 预算拟合阶段 markdown prompt 的 guide_json 占位：拟合发生在 JSON 阶段产出之前，
 # 用最小合法 GuideJson 近似 prompt 长度（真实 markdown prompt 在合成时带完整
@@ -216,6 +211,8 @@ def create_skeleton_run(
         "classify_batch_size": _settings_int(
             cfg, "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE", 20
         ),
+        # 保留兼容快照：ReAct 路径已删除，pipeline 不再消费；保留以保证
+        # 历史 params 一致性（config 校验清单覆盖该键）。
         "agent_max_steps": _settings_int(
             cfg, "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS", 100
         ),
@@ -516,6 +513,8 @@ def run_skeleton_pipeline(
     run_id: int,
     settings: Any | None = None,
     classify_llm: Any | None = None,
+    # 已废弃：ReAct 组合路径删除后 Stage C 使用 GEO_GENERATE_LLM_MODEL 的
+    # synthesize LLM，本参数保留仅为兼容既有 Actor/测试调用方，不再注入。
     agent_model: Any | None = None,
     fetcher_factory: FetcherFactory | None = None,
 ) -> SkeletonPipelineOutcome:
@@ -1007,6 +1006,31 @@ def _combo_url_snapshot(item: CitedUrl) -> dict[str, Any]:
     }
 
 
+def _build_fetch_summary(
+    outcomes: list[FetchOutcome],
+) -> FetchSummary:
+    """从真实抓取台账聚合 guide 行 fetch_* 字段（SPEC §6 服务端台账事实）。
+
+    - total = 入选并尝试抓取的 URL 数（fetcher.outcomes 条数，含成功与失败）；
+    - attempted / succeeded / skipped 从 outcome.ok 统计；
+    - method_counts 按 outcome.method 聚合（succeeded 必带 method）。
+    未入选 URL 未尝试（not_attempted），不计入任何计数。
+    """
+    succeeded = sum(1 for outcome in outcomes if outcome.ok)
+    total = len(outcomes)
+    method_counts: dict[str, int] = defaultdict(int)
+    for outcome in outcomes:
+        if outcome.ok and outcome.method:
+            method_counts[outcome.method] += 1
+    return FetchSummary(
+        total=total,
+        attempted=total,
+        succeeded=succeeded,
+        skipped=total - succeeded,
+        method_counts=dict(method_counts),
+    )
+
+
 async def _execute_combo(
     work: _ComboWork,
     *,
@@ -1081,8 +1105,10 @@ async def _execute_combo(
     )
 
     # 4) 两阶段合成；非 retryable LLM 错误映射为 skipped（models 仅允许
-    #    succeeded/skipped，SPEC §13「failed 或现有等价失败态」）
+    #    succeeded/skipped，SPEC §13「failed 或现有等价失败态」）。
+    #    fetch_summary 用真实抓取台账（含失败），guide 行 fetch_* 保持台账事实。
     llm_url_hashes: list[str] = []
+    fetch_summary = _build_fetch_summary(list(fetcher.outcomes))
     try:
         result = await synthesize_combo(
             combo=combo,
@@ -1090,7 +1116,7 @@ async def _execute_combo(
             bodies=bodies,
             llm=llm,
             max_attempts=max_attempts,
-            fetch_summary=None,
+            fetch_summary=fetch_summary,
             sleep=sleep,
         )
     except GenerateLlmError as exc:
@@ -1107,7 +1133,7 @@ async def _execute_combo(
             status="skipped",
             skip_reason="llm_error",
             markdown=None,
-            fetch_summary=derive_fetch_summary(bodies),
+            fetch_summary=fetch_summary,
         )
     if result.status == "succeeded":
         llm_url_hashes = [
