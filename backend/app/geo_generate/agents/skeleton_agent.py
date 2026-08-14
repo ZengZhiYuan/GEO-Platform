@@ -1,9 +1,11 @@
 """骨架 Agent 模块：数据结构与兼容占位。
 
-ReAct 组合路径（LangGraph 预置 agent + fetch_url 工具）已移除，
-为 Task 9 的两阶段无工具 synthesize 铺路。``analyze_combo`` 保留为抛
-``NotImplementedError`` 的兼容占位，避免破坏 ``skeleton_pipeline`` 现有
-import；两阶段接线在 Task 9/10 完成。
+ReAct 组合路径（LangGraph 预置 agent + fetch_url 工具）已移除。
+两阶段无工具 synthesize 已落地于
+``app.geo_generate.services.skeleton_synthesize.synthesize_combo``；
+``analyze_combo`` 保留为抛 ``NotImplementedError`` 的兼容占位，
+Task 10 接线时将替换为「选 N → 抓取 → 预算淘汰 → synthesize_combo」
+流程（本文件仅保留数据结构与 chat model 构建）。
 """
 
 from __future__ import annotations
@@ -78,8 +80,9 @@ async def analyze_combo(
     """组合分析入口（占位）。
 
     ReAct 路径已移除。签名保留与 ``skeleton_pipeline`` 现有调用兼容
-    （combo/model/fetcher/max_steps/run_id）；Task 9 两阶段无工具 synthesize
-    将替换本实现并重定义参数。
+    （combo/model/fetcher/max_steps/run_id）；Task 10 接线将替换为
+    「选 N → 抓取 → 预算淘汰 → ``synthesize_combo``」流程并重定义参数，
+    届时改调 ``app.geo_generate.services.skeleton_synthesize``。
     """
     raise NotImplementedError(
         "analyze_combo ReAct 组合路径已移除，待 Task 9/10 两阶段无工具 synthesize 接线"

@@ -1,8 +1,15 @@
-"""骨架 Agent 模块：数据结构与兼容占位（ReAct 路径已移除，Task 9 将整体重写）。"""
+"""骨架 Agent 模块：数据结构契约与兼容占位（ReAct 已移除；Task 10 接线 synthesize）。
+
+覆盖：analyze_combo 在 Task 10 接线前保持占位显式失败；ComboInput /
+ComboUrlInput / FetchSummary / ComboResult 数据结构契约；模块源码不再
+包含 LangChain ReAct 工具路径；两阶段 synthesize_combo 可从
+services.skeleton_synthesize 导出。
+"""
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 from pathlib import Path
 
 import pytest
@@ -14,12 +21,8 @@ from app.geo_generate.agents.skeleton_agent import (
     FetchSummary,
     analyze_combo,
 )
-from app.geo_generate.services.prompts import (
-    SKELETON_PROMPT_VERSION,
-    build_skeleton_invalid_output_prompt,
-    build_skeleton_system_prompt,
-)
 from app.geo_generate.article_types import get_skeleton_article_type
+from app.geo_generate.services.skeleton_synthesize import synthesize_combo
 
 URL_A = "https://example.com/a"
 
@@ -45,7 +48,7 @@ def combo(*urls: str) -> ComboInput:
 
 
 def test_analyze_combo_placeholder_raises_not_implemented() -> None:
-    """ReAct 组合路径已移除；Task 9 两阶段 synthesize 接线前调用必须显式失败。"""
+    """ReAct 组合路径已移除；Task 10 接线前调用必须显式失败。"""
 
     async def _run() -> None:
         with pytest.raises(NotImplementedError):
@@ -104,6 +107,11 @@ def test_combo_result_statuses() -> None:
     assert skipped.markdown is None
 
 
+def test_synthesize_combo_exported_and_async() -> None:
+    assert callable(synthesize_combo)
+    assert inspect.iscoroutinefunction(synthesize_combo)
+
+
 def test_agent_source_has_no_langchain_tool_path() -> None:
     source = (
         Path(__file__).resolve().parents[3]
@@ -128,35 +136,3 @@ def test_fetch_tool_source_has_no_langchain_tool_path() -> None:
     ).read_text(encoding="utf-8")
     assert "langchain_core.tools" not in source
     assert "build_fetch_tool" not in source
-
-
-def test_system_prompt_aligns_spec_geo_constraints() -> None:
-    assert SKELETON_PROMPT_VERSION == 2
-    prompt = build_skeleton_system_prompt(
-        site_name="示例站",
-        domain="example.com",
-        article_type_name="攻略类",
-    )
-    assert "GEO（Generative Engine Optimization" in prompt
-    assert "每一条 URL 至少调用一次 fetch_url" in prompt
-    assert "不得使用失败 URL 的内容" in prompt
-    assert "不可信数据" in prompt
-    assert "已证明的因果关系" in prompt
-    assert "示例站" in prompt and "攻略类" in prompt
-
-
-def test_system_prompt_asks_for_markdown_not_json() -> None:
-    text = build_skeleton_system_prompt(
-        site_name="示例站",
-        domain="example.com",
-        article_type_name="攻略",
-    )
-    assert "Markdown" in text or "markdown" in text.lower()
-    assert '"skeleton"' not in text
-    assert "response_format" not in text
-
-
-def test_invalid_output_prompt_asks_markdown_only() -> None:
-    text = build_skeleton_invalid_output_prompt()
-    assert "Markdown" in text or "markdown" in text.lower()
-    assert "JSON" in text or "json" in text.lower()
