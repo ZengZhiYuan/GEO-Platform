@@ -157,7 +157,10 @@ class TestNearDuplicate:
         assert [u["url"] for u in result] == ["https://example.com/second"]
 
     def test_skip_containing_title(self):
-        """归一化后标题互为包含视为近重复，保留排序更高者。"""
+        """归一化后标题互为包含视为近重复：第一遍保留排序更高者。
+
+        不足 N 时回填放行该包含变体（归一化不同，与已入选集合不重复）。
+        """
         urls = _urls(
             _url("https://example.com/short", title="完全覆盖", citation_count=1),
             _url(
@@ -165,7 +168,11 @@ class TestNearDuplicate:
             ),
         )
         result = select_combo_urls(urls, select_k=2)
-        assert [u["url"] for u in result] == ["https://example.com/long"]
+        # 第一遍仅 long；short 与其近重复被拒，回填放行 → 全取
+        assert [u["url"] for u in result] == [
+            "https://example.com/long",
+            "https://example.com/short",
+        ]
 
     def test_punctuation_and_whitespace_normalized(self):
         """归一化忽略空白、常见标点与括号：两端标题实质相同视为近重复。"""
@@ -195,40 +202,72 @@ class TestNearDuplicate:
         ]
 
     def test_refill_after_skip(self):
-        """第一遍近重复跳过导致不足 N 时，按原排序回填第二遍仍避让近重复。"""
-        # 两条不同题（B、C 优先入选），第三、四条与 C 近重复
+        """第一遍不足 N 时，回填放行归一化不同的包含变体（真实回填）。"""
+        # 排序：a(5)、b(4)、c(3)、a-prime(1)；a-prime 与 a 互为包含但归一化不同
         urls = _urls(
-            _url("https://example.com/dup1", title="C标题", citation_count=1),
-            _url("https://example.com/dup2", title="C标题", citation_count=1),
-            _url("https://example.com/c", title="C标题", citation_count=5),
+            _url(
+                "https://example.com/a-prime",
+                title="完整指南（升级版）",
+                citation_count=1,
+            ),
+            _url("https://example.com/c", title="C标题", citation_count=3),
+            _url("https://example.com/a", title="完整指南", citation_count=5),
             _url("https://example.com/b", title="B标题", citation_count=4),
-            _url("https://example.com/a", title="A标题", citation_count=3),
         )
         result = select_combo_urls(urls, select_k=4)
-        # 入选：c、b、a，然后回填 dup1（与 c 近重复）被拒，dup2 同样被拒 → 不足 4
+        # 第一遍：a、b、c；a-prime 与 a 近重复被拒 → 不足 4，回填放行 a-prime
         assert [u["url"] for u in result] == [
-            "https://example.com/c",
-            "https://example.com/b",
             "https://example.com/a",
+            "https://example.com/b",
+            "https://example.com/c",
+            "https://example.com/a-prime",
         ]
 
     def test_refill_fills_up_to_k(self):
-        """回填能补足到 N：第一遍跳过后按原排序补入不同题条目。"""
-        # 三条同题 + 两条不同题；K=4 时第一遍 2 条，回填补到 4 条
+        """回填放行多个包含变体，直到凑满 N。"""
+        # 排序：a(4)、b(3)、a1(2)、a2(1)；a1/a2 与 a 互为包含但归一化各不相同
         urls = _urls(
-            _url("https://example.com/dupA", title="重复题", citation_count=1),
-            _url("https://example.com/dupB", title="重复题", citation_count=1),
-            _url("https://example.com/uni1", title="唯一题1", citation_count=2),
-            _url("https://example.com/uni2", title="唯一题2", citation_count=3),
-            _url("https://example.com/uni3", title="唯一题3", citation_count=4),
-            _url("https://example.com/dupC", title="重复题", citation_count=1),
+            _url("https://example.com/a1", title="总指南（方法篇）", citation_count=2),
+            _url("https://example.com/a2", title="总指南（技巧篇）", citation_count=1),
+            _url("https://example.com/a", title="总指南", citation_count=4),
+            _url("https://example.com/b", title="B标题", citation_count=3),
         )
         result = select_combo_urls(urls, select_k=4)
+        # 第一遍仅 a、b；a1/a2 被拒 → 回填依次放行两者，凑满 4
         assert [u["url"] for u in result] == [
-            "https://example.com/uni3",
-            "https://example.com/uni2",
-            "https://example.com/uni1",
-            "https://example.com/dupA",
+            "https://example.com/a",
+            "https://example.com/b",
+            "https://example.com/a1",
+            "https://example.com/a2",
+        ]
+
+    def test_refill_excludes_identical_title(self):
+        """回填时归一化完全相同的条目仍被排除（防完全重复）。"""
+        urls = _urls(
+            _url("https://example.com/dup", title="同一题", citation_count=1),
+            _url("https://example.com/a", title="同一题", citation_count=4),
+            _url("https://example.com/b", title="B标题", citation_count=3),
+        )
+        result = select_combo_urls(urls, select_k=4)
+        # 第一遍 a、b；dup 与 a 归一化完全相同被拒，回填仍不放行 → 不足 N
+        assert [u["url"] for u in result] == [
+            "https://example.com/a",
+            "https://example.com/b",
+        ]
+
+    def test_refill_exhausts_rejected_list(self):
+        """被拒列表耗尽仍不足 N 时，输出可不足 N。"""
+        urls = _urls(
+            _url("https://example.com/dup1", title="同题", citation_count=2),
+            _url("https://example.com/dup2", title="同题", citation_count=1),
+            _url("https://example.com/a", title="同题", citation_count=4),
+            _url("https://example.com/b", title="B标题", citation_count=3),
+        )
+        result = select_combo_urls(urls, select_k=5)
+        # 第一遍 a、b；dup1/dup2 与 a 归一化完全相同被拒，回填均不放行 → 2 条
+        assert [u["url"] for u in result] == [
+            "https://example.com/a",
+            "https://example.com/b",
         ]
 
 

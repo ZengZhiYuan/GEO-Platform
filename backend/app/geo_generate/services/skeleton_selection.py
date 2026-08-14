@@ -12,8 +12,11 @@
    - normalized_url 升序；无该字段时用 url
 2. 标题近重复在入选时跳过，避免 N 条里塞满同一稿；归一化 =
    casefold() 后去掉空白、常见标点和括号；归一化后相同或互为包含
-   视为近重复。第一遍保留排序更高者；跳过后不足 N 时按原排序回填，
-   回填同样避让近重复，直到凑满 N 或耗尽。
+   视为近重复。第一遍按排序选入，每近重复组保留排序最高者，
+   被拒条目记入被拒列表；若第一遍不足 N，按原排序回填被拒条目，
+   回填放行条件放宽：归一化标题与已入选集合完全相同者除外（防完全
+   重复），互为包含但归一化标题不同的变体可补入，直到凑满 N 或
+   耗尽被拒列表。输出保持排序顺序。
 3. select_k < 1 时 raise ValueError。
 4. 函数无 IO，不修改入参；返回选中项的 dict 副本（保留额外键）。
 """
@@ -72,23 +75,51 @@ def _sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
     )
 
 
-def _select_indices(
+def _first_pass(
     sorted_items: Sequence[Mapping[str, Any]],
     *,
     limit: int,
     seen: set[str],
-    already_chosen: set[int],
-) -> list[int]:
-    """按排序顺序入选，跳过已入选索引与近重复标题，返回入选索引。"""
+) -> tuple[list[int], list[int]]:
+    """第一遍：按排序入选，跳过与已入选标题近重复的条目。
+
+    返回 (入选索引, 被拒索引)；两者均按排序顺序排列。
+    缺失 title 的条目不参与近重复判断，直接入选。
+    """
     chosen: list[int] = []
+    rejected: list[int] = []
     for i, item in enumerate(sorted_items):
         if len(chosen) >= limit:
             break
-        if i in already_chosen:
-            continue
         norm = _normalize_title(item.get("title"))
         if norm is not None:
             if _is_near_duplicate(norm, seen):
+                rejected.append(i)
+                continue
+            seen.add(norm)
+        chosen.append(i)
+    return chosen, rejected
+
+
+def _refill(
+    sorted_items: Sequence[Mapping[str, Any]],
+    *,
+    limit: int,
+    seen: set[str],
+    rejected: Sequence[int],
+) -> list[int]:
+    """回填：按原排序放行被拒条目中归一化标题与已入选集合不同的变体。
+
+    放行条件放宽为「归一化标题不在已入选集合中」：完全相同标题
+    （归一化相同）仍排除，互为包含但归一化不同的变体可补入。
+    """
+    chosen: list[int] = []
+    for i in rejected:
+        if len(chosen) >= limit:
+            break
+        norm = _normalize_title(sorted_items[i].get("title"))
+        if norm is not None:
+            if norm in seen:
                 continue
             seen.add(norm)
         chosen.append(i)
@@ -102,9 +133,9 @@ def select_combo_urls(
 ) -> list[dict[str, Any]]:
     """从 combo 快照中选出最多 select_k 条 URL（SPEC §5）。
 
-    第一遍按排序顺序跳过近重复标题；若不足 select_k，
-    第二遍按原排序顺序回填未入选条目（仍避让近重复）。
-    返回选中项的 dict 副本，顺序即入选顺序。
+    第一遍按排序选入，每近重复组保留排序最高者；若不足 select_k，
+    回填被拒条目中归一化标题与已入选集合不同的变体（完全相同者排除）。
+    返回选中项的 dict 副本，顺序即排序顺序。
     """
     if select_k < 1:
         raise ValueError(f"select_k 必须 >= 1，收到 {select_k}")
@@ -112,20 +143,17 @@ def select_combo_urls(
     sorted_items = sorted(urls, key=_sort_key)
 
     seen: set[str] = set()
-    chosen: list[int] = []
-    pass_1 = _select_indices(
-        sorted_items, limit=select_k, seen=seen, already_chosen=set()
-    )
-    chosen.extend(pass_1)
+    chosen, rejected = _first_pass(sorted_items, limit=select_k, seen=seen)
     if len(chosen) < select_k:
-        # 回填：跳过第一遍已入选的条目，仍避让近重复
+        # 回填：放行被拒条目中归一化标题与已入选集合不同的变体
         chosen.extend(
-            _select_indices(
+            _refill(
                 sorted_items,
                 limit=select_k - len(chosen),
                 seen=seen,
-                already_chosen=set(chosen),
+                rejected=rejected,
             )
         )
 
-    return [dict(sorted_items[i]) for i in chosen]
+    # 输出保持排序顺序（去重后按索引升序）
+    return [dict(sorted_items[i]) for i in sorted(set(chosen))]
