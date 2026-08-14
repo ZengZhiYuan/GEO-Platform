@@ -205,12 +205,12 @@ def test_list_project_monitor_frequencies_excludes_soft_deleted(db, project_id):
     assert [item["name"] for item in items] == ["mon"]
 
 
-def test_create_schedule_stores_next_run_at_as_shanghai_wall_clock(
+def test_create_schedule_stores_next_run_at_as_utc(
     db, project_id, monkeypatch
 ):
     monkeypatch.setattr(
         "app.geo_monitoring.services.schedules.now_store",
-        lambda: datetime(2026, 6, 17, 8, 0, 0),
+        lambda: datetime(2026, 6, 17, 8, 0, tzinfo=timezone.utc),
     )
 
     schedule = _create_schedule(
@@ -220,23 +220,19 @@ def test_create_schedule_stores_next_run_at_as_shanghai_wall_clock(
         timezone="Asia/Shanghai",
     )
 
-    assert schedule.next_run_at == datetime(2026, 6, 17, 9, 0, 0)
-    assert schedule.next_run_at.tzinfo is None
+    # SQLite 会在读回时移除 tzinfo，先归一后断言绝对时间。
+    assert schedule_service.as_utc(schedule.next_run_at) == datetime(
+        2026, 6, 18, 1, 0, tzinfo=timezone.utc
+    )
 
 
-def test_shanghai_cron_nine_am_idempotency_key_uses_shanghai_time():
+def test_shanghai_cron_nine_am_idempotency_key_uses_utc_store_time():
     planned_fire_time_utc = datetime(2026, 6, 17, 1, 0, tzinfo=timezone.utc)
 
     key = schedule_service.build_idempotency_key(1, planned_fire_time_utc)
 
-    # 01:00 UTC == 09:00 上海墙钟；幂等键内嵌上海本地时间，与数据表存储时区口径一致
-    assert key == "schedule:1:2026-06-17T09:00:00+08:00"
-    assert (
-        planned_fire_time_utc.astimezone(
-            schedule_service.get_zoneinfo("Asia/Shanghai")
-        ).isoformat()
-        == "2026-06-17T09:00:00+08:00"
-    )
+    # 01:00 UTC == 09:00 上海墙钟；幂等键使用 UTC 存储时刻。
+    assert key == "schedule:1:2026-06-17T01:00:00+00:00"
 
 
 @freeze_time("2026-06-17 01:00:00")
@@ -272,12 +268,11 @@ def test_compute_next_fire_time_handles_dst_gap(db, project_id):
     assert next_at > datetime(2026, 3, 8, 6, 30, tzinfo=timezone.utc)
 
 
-def test_build_idempotency_key_uses_shanghai_iso(db, project_id):
+def test_build_idempotency_key_uses_utc_iso(db, project_id):
     planned = datetime(2026, 6, 17, 9, 0, tzinfo=timezone.utc)
     key = schedule_service.build_idempotency_key(42, planned)
 
-    # 09:00 UTC == 17:00 上海墙钟
-    assert key == "schedule:42:2026-06-17T17:00:00+08:00"
+    assert key == "schedule:42:2026-06-17T09:00:00+00:00"
 
 
 @freeze_time("2026-06-17 09:00:00")

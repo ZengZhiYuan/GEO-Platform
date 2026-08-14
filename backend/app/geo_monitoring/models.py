@@ -181,7 +181,7 @@ class PromptSet(BaseModel):
     # 核心词）。NULL 表示未记录（存量版本），判定时按"已变化"处理，保持旧行为。
     schema_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     activated_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
 
 
@@ -446,13 +446,13 @@ class MonitorRun(BaseModel):
     )
     error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     completed_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     finished_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     # Expand：新事实 schema 版本与完整性门禁（旧 Run 可空）
     brand_scope_version: Mapped[str | None] = mapped_column(String(50), nullable=True)
@@ -461,7 +461,7 @@ class MonitorRun(BaseModel):
     metric_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     fact_integrity_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     fact_integrity_checked_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     fact_integrity_report_json: Mapped[dict | None] = mapped_column(
         JSON_VALUE, nullable=True
@@ -512,10 +512,10 @@ class ProviderBatch(BaseModel):
         Integer, default=0, server_default="0", nullable=False
     )
     submitted_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     completed_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     raw_submit_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     raw_status_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
@@ -545,7 +545,9 @@ class DomainSourceType(BaseModel):
     classification_source: Mapped[str] = mapped_column(String(20), nullable=False)
     classifier_version: Mapped[str] = mapped_column(String(50), nullable=False)
     model_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    classified_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+    classified_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
 
 
 # 监测计划：按 cron 表达式定时触发项目监测运行。
@@ -582,10 +584,10 @@ class MonitorSchedule(BaseModel):
         Boolean, default=True, server_default=text("true"), nullable=False
     )
     next_run_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     last_run_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     misfire_policy: Mapped[str] = mapped_column(
         String(20), default="fire_once", server_default="fire_once", nullable=False
@@ -627,9 +629,15 @@ class MonitorScheduleExecutionLog(BaseModel):
         ForeignKey("geo_monitor_project.id", ondelete="CASCADE"),
         nullable=False,
     )
-    planned_fire_time: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
-    actual_fire_time: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    planned_fire_time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    actual_fire_time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     status: Mapped[str] = mapped_column(
         String(20),
         default="started",
@@ -764,14 +772,20 @@ class TrackedWork(BaseModel):
     source_classifier_version: Mapped[str | None] = mapped_column(
         String(50), nullable=True
     )
-    published_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     published_at_source: Mapped[str | None] = mapped_column(String(20), nullable=True)
     link_status: Mapped[str] = mapped_column(
         String(20), default="checking", server_default="checking", nullable=False
     )
     last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
-    next_check_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    next_check_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     link_check_dispatch_token: Mapped[str | None] = mapped_column(
         String(32), nullable=True
     )
@@ -831,4 +845,6 @@ class TrackedWorkUrlAlias(BaseModel):
         Integer, default=1, server_default="1", nullable=False
     )
     url_match_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    discovered_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+    discovered_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )

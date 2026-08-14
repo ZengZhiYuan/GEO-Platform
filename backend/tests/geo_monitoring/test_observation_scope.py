@@ -411,9 +411,10 @@ def test_same_day_all_compatible_runs_included(scope_factory):
     runs = [
         scope_factory.eligible_run(
             metric_version=1,
+            # SQLite fixture 按 UTC 存储，对应同一上海自然日的 08/12/18 点。
             completed_at=datetime(2026, 7, 15, hour, 0, 0),
         )
-        for hour in (8, 12, 18)
+        for hour in (0, 4, 10)
     ]
     scope_factory.db.commit()
 

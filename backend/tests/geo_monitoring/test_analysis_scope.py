@@ -102,28 +102,29 @@ def test_metric_scope_includes_all_compatible_same_day_runs(db):
         project=project,
         prompt_set=prompt_set,
         run_no="D1-EARLY",
-        completed_at=datetime(2026, 7, 1, 9, 0, 0),
+        # SQLite fixture 按 UTC 存储；对应 09:00 上海。
+        completed_at=datetime(2026, 7, 1, 1, 0, 0),
     )
     day1_late = _add_run(
         db,
         project=project,
         prompt_set=prompt_set,
         run_no="D1-LATE",
-        completed_at=datetime(2026, 7, 1, 18, 0, 0),
+        completed_at=datetime(2026, 7, 1, 10, 0, 0),
     )
     day2_early = _add_run(
         db,
         project=project,
         prompt_set=prompt_set,
         run_no="D2-EARLY",
-        completed_at=datetime(2026, 7, 2, 8, 0, 0),
+        completed_at=datetime(2026, 7, 2, 0, 0, 0),
     )
     day2_late = _add_run(
         db,
         project=project,
         prompt_set=prompt_set,
         run_no="D2-LATE",
-        completed_at=datetime(2026, 7, 2, 20, 0, 0),
+        completed_at=datetime(2026, 7, 2, 12, 0, 0),
     )
     failed_run = _add_run(
         db,
@@ -457,8 +458,8 @@ def test_single_run_keeps_answer_time_filters(db):
     assert scope.anchor_run_id == run.id
     assert scope.requested_start_at == start
     assert scope.requested_end_at == end
-    assert scope.answer_start_at == start
-    assert scope.answer_end_at == end
+    assert scope.answer_start_at == datetime(2026, 7, 8, 0, 0, tzinfo=timezone.utc)
+    assert scope.answer_end_at == datetime(2026, 7, 8, 8, 0, tzinfo=timezone.utc)
 
 
 def test_latest_run_without_bounds_picks_eligible_current_schema(db):

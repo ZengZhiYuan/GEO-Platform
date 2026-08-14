@@ -73,7 +73,9 @@ class BrandMaterial(BaseModel):
         String(32), default="pending", server_default="pending", nullable=False
     )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    parsed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    parsed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     vector_raw_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
@@ -197,7 +199,9 @@ class BrandKbTask(BaseModel):
         SmallInteger, default=0, server_default=text("0"), nullable=False
     )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 # 竞品信息：一条竞品品牌对应一条记录，字段直落，不使用 JSON 快照。
@@ -311,8 +315,12 @@ class OptimizationAnalysis(BaseModel):
 
     project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     target_brand_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    period_start: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-    period_end: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    period_start: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    period_end: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
     monitor_run_ids: Mapped[list] = mapped_column(
         JSON_VALUE, nullable=False, default=list, server_default=text("'[]'")
     )
@@ -321,8 +329,12 @@ class OptimizationAnalysis(BaseModel):
     )
     reason_model: Mapped[str | None] = mapped_column(String(255), nullable=True)
     error_summary: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 # 优化问题：一次分析下每个 Prompt 至多一条问题记录（analysis_id + prompt_id 唯一）。
@@ -368,7 +380,9 @@ class OptimizationIssue(BaseModel):
     reason_prompt: Mapped[dict] = mapped_column(JSON_VALUE, nullable=False)
     optimization_reason: Mapped[str] = mapped_column(Text, nullable=False)
     priority: Mapped[str] = mapped_column(String(16), nullable=False)
-    analyzed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    analyzed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
 
 
 # 生成文章：一次文章生成作业及其配置快照与产出正文。
@@ -417,8 +431,12 @@ class GenerateArticle(BaseModel):
     title: Mapped[str | None] = mapped_column(String(500), nullable=True)
     content_markdown: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_summary: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
-    generation_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    generation_completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    generation_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    generation_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 # 信源文章骨架分析：一次 Top 信源聚合 + URL 分类 + 骨架产出作业。
@@ -446,8 +464,12 @@ class SkeletonAnalysisRun(BaseModel):
     status: Mapped[str] = mapped_column(
         String(20), default="pending", server_default="pending", nullable=False
     )
-    window_start: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-    window_end: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    window_start: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    window_end: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
     top_n: Mapped[int] = mapped_column(Integer, nullable=False)
     params: Mapped[dict | None] = mapped_column(JSON_VALUE)
     source_count: Mapped[int] = mapped_column(
@@ -475,8 +497,8 @@ class SkeletonAnalysisRun(BaseModel):
         Integer, default=0, server_default="0", nullable=False
     )
     error_summary: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 # URL 分类明细：每 URL 一行，含抓取台账字段。
@@ -645,9 +667,19 @@ class SkeletonTask(BaseModel):
     dispatch_attempt_count: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
-    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    next_dispatch_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    dispatched_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    next_dispatch_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     error_summary: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
