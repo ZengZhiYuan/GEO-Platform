@@ -6,8 +6,10 @@
 候选来源（按文档顺序收集，各自提取为纯文本后参与评分）：
 1. JSON-LD ``articleBody``：解析 ``<script type="application/ld+json">`` 中
    含 ``articleBody`` 字段的 Article 类型 JSON，取首个非空值（原始 HTML 实体
-   先还原）。它是结构化权威正文，采用最高权重（+80）；在抓取输入上限 2MB
-   内任何长度都不会被其他候选反超，等价于「命中即最高优先」。
+   先还原）。它是结构化权威正文，采用最高权重（+80）作为强优先候选；但不是
+   无条件恒优先——当其他候选命中多条 ``quoted_texts`` 且长度优势足够大时，
+   其得分可反超 JSON-LD，此时按「得分最高者胜出」规则选择该候选
+   （SPEC §6 允许 quoted 加权，反超路径是合法行为，已在评分交互测试中锁定）。
 2. 主容器：``<article>`` / ``<main>`` / ``[role=main]``，以及 id/class 含
    ``content|article|post|entry|main`` 的常见内容容器兜底（保守选择器列表，
    含侧栏词的容器除外）；同优先级多个元素按文档顺序拼接。主容器 +8。
@@ -23,7 +25,8 @@
 评分规则（需在 docstring 与测试中保持一致）：
 - 基准分 = round(10 * log10(1 + 文本长度))：对数压缩，长度轻微加权，
   既避免侧栏短文本喧宾夺主，也不过度惩罚短文。
-- JSON-LD +80（结构化权威正文，恒优先）；主容器 +8；侧栏容器 -25。
+- JSON-LD +80（结构化权威正文，强优先；quoted 命中加权可反超）；主容器 +8；
+  侧栏容器 -25。
 - ``quoted_texts`` 命中：候选文本（去空白规范化后）包含某条引用文本
   （同样规范化）即 +12，多条命中等比累计；引用为空或未命中不影响。
 - 得分最高且非空者返回；全部候选为空返回 None。并列时先收集者胜
@@ -53,7 +56,7 @@ from html.parser import HTMLParser
 import trafilatura
 
 # 评分权重（测试按此断言）
-_JSON_LD_BONUS = 80  # 结构化权威正文：输入上限 2MB 内恒优先
+_JSON_LD_BONUS = 80  # 结构化权威正文：强优先，但可被 quoted 命中加权反超
 _MAIN_BONUS = 8  # 主容器轻微加分
 _SIDEBAR_PENALTY = 25  # 侧栏/导航/页脚容器降权
 _QUOTED_HIT_BONUS = 12  # 每条 quoted_texts 命中加分
@@ -237,17 +240,25 @@ class _ContainerCollector(HTMLParser):
         # script-other / None 丢弃
 
 
-def _iter_article_bodies(node) -> object:
-    """深度遍历 JSON，产出所有非空字符串 articleBody 值（文档序）。"""
-    if isinstance(node, dict):
-        body = node.get("articleBody")
-        if isinstance(body, str) and body.strip():
-            yield body
-        for value in node.values():
-            yield from _iter_article_bodies(value)
-    elif isinstance(node, list):
-        for item in node:
-            yield from _iter_article_bodies(item)
+def _iter_article_bodies(root) -> list[str]:
+    """显式栈深度遍历 JSON，产出所有非空字符串 articleBody 值（文档序）。
+
+    用显式栈替代递归，避免深层嵌套 JSON 触发 RecursionError 穿透到调用方；
+    孩子节点逆序入栈，保证与先前的递归版一致的先序遍历顺序
+    （节点自身 articleBody 先于其子孙，兄弟按文档序）。
+    """
+    bodies: list[str] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            body = node.get("articleBody")
+            if isinstance(body, str) and body.strip():
+                bodies.append(body)
+            stack.extend(reversed(node.values()))
+        elif isinstance(node, list):
+            stack.extend(reversed(node))
+    return bodies
 
 
 def _extract_jsonld_bodies(collector: _ContainerCollector) -> str | None:
@@ -255,7 +266,8 @@ def _extract_jsonld_bodies(collector: _ContainerCollector) -> str | None:
     for raw in collector.jsonld_raw:
         try:
             data = json.loads(html.unescape(raw).strip())
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError, ValueError):
+            # 畸形 JSON / 超深层嵌套导致解析器栈溢出：整体忽略该脚本块
             continue
         for body in _iter_article_bodies(data):
             normalized = _normalize_text(body)

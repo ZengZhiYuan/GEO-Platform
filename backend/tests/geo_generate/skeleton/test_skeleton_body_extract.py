@@ -6,7 +6,7 @@ JSON-LD 最高优先级）。
 
 评分模型（与模块 docstring 一致）：
 - 基准分 = round(10 * log10(1 + 文本长度))，对数压缩避免长文本喧宾夺主；
-- JSON-LD +80（结构化权威正文，输入上限 2MB 内恒优先）；
+- JSON-LD +80（结构化权威正文，强优先；quoted 命中加权可反超）；
 - 主容器（article/main/role=main/常见内容容器）+8；
 - 侧栏容器（aside/nav/footer/role=complementary/id-class 含侧栏词）-25；
 - 每条 quoted_texts 命中 +12（去空白规范化后子串匹配）。
@@ -91,6 +91,24 @@ class TestJsonLdPriority:
             "</script></head><body></body></html>"
         )
         assert extract_article_body(html) == "实体 & 符号被还原。"
+
+    def test_deeply_nested_jsonld_does_not_raise(self):
+        """深层嵌套 JSON-LD 不抛 RecursionError：返回正文或回退到其他候选。
+
+        articleBody 位于嵌套底部，遍历必须先穿过全部层级；无论解析成功
+        （显式栈迭代）还是 json.loads 抛 RecursionError（捕获后忽略），
+        函数都必须正常返回，不得把异常泄漏给调用方。
+        """
+        depth = 2000
+        inner = '{"articleBody":"嵌套底部的正文。"}'
+        payload = '{"a":' + '{"n":' * depth + inner + "}" * depth + "}"
+        html = (
+            '<html><head><script type="application/ld+json">' + payload + "</script></head>"
+            "<body><article><p>主容器正文回退。</p></article></body></html>"
+        )
+        result = extract_article_body(html)  # 必须不抛异常
+        assert result is not None
+        assert result in {"嵌套底部的正文。", "主容器正文回退。"}
 
 
 class TestMainContainer:
@@ -223,6 +241,23 @@ class TestScoringInteraction:
         short_jsonld = self._cand("短", "jsonld")
         long_main = self._cand("正" * 5000, "main")
         assert _score_candidate(short_jsonld, []) > _score_candidate(long_main, [])
+
+    def test_quoted_hits_can_overtake_jsonld(self):
+        """quoted 命中加权可反超 JSON-LD：权威 JSON-LD 被更高分候选取代。
+
+        JSON-LD 是强优先候选而非无条件恒优先（SPEC §6 允许 quoted 加权）。
+        评分模型下单条命中（+12）需主容器长度 base 差 >60 才能反超
+        JSON-LD（+80），测试规模内改用多条命中等比累计制造真实反超。
+        """
+        quoted = ["引用句一", "引用句二", "引用句三", "引用句四", "引用句五", "引用句六"]
+        jsonld_cand = self._cand("JSON-LD 权威正文。", "jsonld")
+        quoted_main = self._cand("主容器正文。" + "".join(quoted), "main")
+        # 命中 6 条（+72）叠加长度 base 优势，压过无命中的 JSON-LD（+80）
+        assert _score_candidate(quoted_main, quoted) > _score_candidate(
+            jsonld_cand, quoted
+        )
+        # 同一候选集无 quoted 命中时仍由 JSON-LD 领先
+        assert _score_candidate(jsonld_cand, []) > _score_candidate(quoted_main, [])
 
     def test_quoted_match_normalizes_whitespace(self):
         """quoted 命中匹配忽略候选与引用文本的空白差异。"""
