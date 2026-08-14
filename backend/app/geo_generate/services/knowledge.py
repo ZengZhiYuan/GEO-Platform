@@ -43,7 +43,7 @@ from app.geo_generate.services.knowledge_md import (
     render_knowledge_markdown,
 )
 from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
-from app.geo_generate.services.prompts import (
+from app.geo_generate.services.knowledge_prompt import (
     AI_SUMMARIZE_SYSTEM_PROMPT,
     build_ai_summarize_user_prompt,
 )

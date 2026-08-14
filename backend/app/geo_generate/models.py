@@ -447,6 +447,15 @@ class SkeletonAnalysisRun(BaseModel):
             "status IN ('pending','running','succeeded','partial_success','failed')",
             name="ck_geo_skeleton_analysis_run_status",
         ),
+        CheckConstraint(
+            "source_count >= 0 AND url_total >= 0 AND url_classified >= 0"
+            " AND url_classification_failed >= 0"
+            " AND url_classified + url_classification_failed <= url_total"
+            " AND combo_total >= 0 AND combo_succeeded >= 0"
+            " AND combo_skipped >= 0 AND combo_failed >= 0"
+            " AND combo_succeeded + combo_skipped + combo_failed <= combo_total",
+            name="ck_geo_skeleton_analysis_run_counters",
+        ),
         Index("ix_geo_skeleton_analysis_run_project_status", "project_id", "status"),
         Index("ix_geo_skeleton_analysis_run_project_created", "project_id", "created_at"),
     )
@@ -482,6 +491,9 @@ class SkeletonAnalysisRun(BaseModel):
         Integer, default=0, server_default="0", nullable=False
     )
     combo_skipped: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    combo_failed: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
     error_summary: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
@@ -598,4 +610,76 @@ class SkeletonArticleGuide(BaseModel):
     model_name: Mapped[str | None] = mapped_column(String(128))
     prompt_version: Mapped[int] = mapped_column(
         Integer, default=1, server_default="1", nullable=False
+    )
+
+
+# 骨架分析子任务：按信源分类或按「信源 × 文章类型」组合执行。
+class SkeletonTask(BaseModel):
+    __tablename__ = "geo_skeleton_task"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('classification','combo')",
+            name="ck_geo_skeleton_task_kind",
+        ),
+        CheckConstraint(
+            "(kind = 'classification' AND article_type_code IS NULL)"
+            " OR (kind = 'combo' AND article_type_code IS NOT NULL)",
+            name="ck_geo_skeleton_task_article_type_by_kind",
+        ),
+        CheckConstraint(
+            "status IN ('pending','running','succeeded','failed')",
+            name="ck_geo_skeleton_task_status",
+        ),
+        Index(
+            "uq_geo_skeleton_task_classification_domain",
+            "run_id", "normalized_domain",
+            unique=True,
+            postgresql_where=text("kind = 'classification' AND is_deleted = false"),
+            sqlite_where=text("kind = 'classification' AND is_deleted = 0"),
+        ),
+        Index(
+            "uq_geo_skeleton_task_combo_domain_type",
+            "run_id", "normalized_domain", "article_type_code",
+            unique=True,
+            postgresql_where=text("kind = 'combo' AND is_deleted = false"),
+            sqlite_where=text("kind = 'combo' AND is_deleted = 0"),
+        ),
+        Index("ix_geo_skeleton_task_run_kind_status", "run_id", "kind", "status", "id"),
+        Index("ix_geo_skeleton_task_dispatch_due", "status", "next_dispatch_at", "id"),
+        Index("ix_geo_skeleton_task_lease_due", "status", "lease_expires_at", "id"),
+        Index("ix_geo_skeleton_task_tenant_project", "tenant_id", "project_id"),
+    )
+
+    run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    normalized_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    article_type_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    site_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    article_type_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    input_snapshot: Mapped[dict] = mapped_column(JSON_VALUE, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), default="pending", server_default="pending", nullable=False
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        SmallInteger, default=0, server_default="0", nullable=False
+    )
+    dispatch_attempt_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    dispatched_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    next_dispatch_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    error_summary: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )

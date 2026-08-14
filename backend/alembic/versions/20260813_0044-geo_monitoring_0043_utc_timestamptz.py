@@ -12,7 +12,7 @@ from alembic import op
 
 
 revision = "geo_monitoring_0043"
-down_revision = "geo_monitoring_0042"
+down_revision = "geo_generate_0007"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -81,6 +81,18 @@ EXPECTED_TIMESTAMPTZ_COLUMNS: dict[str, tuple[str, ...]] = {
         "completed_at",
     ),
     "geo_report": ("created_at", "updated_at", "deleted_at", "completed_at"),
+    # geo_generate_0007（test 分支）新增的骨架子任务表；其 8 个时间列已由该迁移
+    # 建为 timestamptz，此处仅参与结构校验，绝不二次解释或转换。
+    "geo_skeleton_task": (
+        "created_at",
+        "updated_at",
+        "deleted_at",
+        "dispatched_at",
+        "next_dispatch_at",
+        "lease_expires_at",
+        "started_at",
+        "completed_at",
+    ),
 }
 
 # 这些字段均已由操作人确认是 Asia/Shanghai 墙上时间。
@@ -169,7 +181,7 @@ EXPECTED_TIMESTAMP_COLUMNS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# 33 个 BaseModel 派生表各有 created_at / updated_at，共 66 个现有 now() 默认值。
+# 34 个 BaseModel 派生表各有 created_at / updated_at，共 68 个现有 now() 默认值。
 AUDIT_TABLES = (
     "geo_agent_execution",
     "geo_ai_platform",
@@ -201,6 +213,7 @@ AUDIT_TABLES = (
     "geo_report",
     "geo_skeleton_analysis_run",
     "geo_skeleton_article_guide",
+    "geo_skeleton_task",
     "geo_skeleton_url_classification",
     "geo_tracked_work",
     "geo_tracked_work_url_alias",
@@ -249,7 +262,7 @@ def _validate_target(connection) -> None:
     actual_timestamp = _actual_columns(connection, udt_name="timestamp")
     if actual_timestamptz != expected_timestamptz or actual_timestamp != expected_timestamp:
         raise RuntimeError(
-            "geo_monitoring_0043 schema precheck failed: expected 63 timestamptz "
+            "geo_monitoring_0043 schema precheck failed: expected 71 timestamptz "
             "columns and 79 timestamp columns in sc_geo; restore the production "
             "baseline and investigate schema drift before retrying"
         )
@@ -312,7 +325,7 @@ def upgrade() -> None:
         )
         if actual_timestamptz != expected_all or actual_timestamp:
             raise RuntimeError(
-                "geo_monitoring_0043 schema postcheck failed: expected 142 "
+                "geo_monitoring_0043 schema postcheck failed: expected 150 "
                 "timestamptz columns and no timestamp columns in sc_geo"
             )
 

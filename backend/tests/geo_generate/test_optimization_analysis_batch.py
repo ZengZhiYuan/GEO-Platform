@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from app.geo_generate.models import OptimizationAnalysis
 from app.geo_generate.repositories import optimization_analyses
-from app.geo_generate.services.optimization_analysis import (
+from app.geo_generate.services.optimization.analysis import (
     _week_start_store,
     enqueue_weekly_batch,
 )

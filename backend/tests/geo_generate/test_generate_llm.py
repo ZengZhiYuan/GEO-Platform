@@ -17,7 +17,7 @@ from app.geo_generate.services.llm import (
     GenerateLlmError,
     GenerateLlmNotConfiguredError,
 )
-from app.geo_generate.services.prompts import (
+from app.geo_generate.services.knowledge_prompt import (
     AI_SUMMARIZE_MAX_USER_PROMPT_CHARS,
     AI_SUMMARIZE_SYSTEM_PROMPT,
     build_ai_summarize_user_prompt,

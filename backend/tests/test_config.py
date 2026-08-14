@@ -170,6 +170,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
         "GEO_GENERATE_OPTIMIZATION_REASON_ENABLED",
+        "GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY",
         "GEO_GENERATE_KB_BASE_URL",
         "GEO_GENERATE_KB_TENANT_ID",
         "GEO_GENERATE_KB_API_KEY",
@@ -177,7 +178,6 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
         "GEO_GENERATE_SKELETON_TOP_SOURCES",
         "GEO_GENERATE_SKELETON_WINDOW_DAYS",
-        "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY",
         "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS",
         "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS",
@@ -188,7 +188,15 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
         "GEO_GENERATE_SKELETON_LLM_MODEL",
         "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
-        "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
+        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
+        "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+        "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
         "WORK_TRACKING_WORKER_PROCESSES",
@@ -218,6 +226,8 @@ _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS = frozenset(
         "ANALYTICS_CACHE_WORKER_THREADS",
         "GEO_GENERATE_WORKER_PROCESSES",
         "GEO_GENERATE_WORKER_THREADS",
+        "GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES",
+        "GEO_GENERATE_SKELETON_TASK_WORKER_THREADS",
     }
 )
 
@@ -714,6 +724,53 @@ def test_geo_generate_kb_positive_int_settings_reject_non_positive(
 ):
     with pytest.raises(ValidationError, match=field_name):
         make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: value})
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
+        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
+        "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+    ],
+)
+def test_skeleton_task_positive_int_settings_reject_non_positive(tmp_path, field_name):
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: 0})
+
+
+def test_skeleton_classify_lease_must_exceed_actor_time_limit(tmp_path):
+    with pytest.raises(
+        ValidationError, match="GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS"
+    ):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS=900,
+            GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS=900,
+        )
+
+
+def test_skeleton_combo_lease_must_exceed_actor_time_limit(tmp_path):
+    with pytest.raises(
+        ValidationError, match="GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS"
+    ):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS=1800,
+            GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS=1800,
+        )
+
+
+def test_removed_skeleton_settings_are_not_on_model():
+    assert "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY" not in Settings.model_fields
+    assert "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS" not in Settings.model_fields
+    assert "GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES" not in Settings.model_fields
+    assert "GEO_GENERATE_SKELETON_TASK_WORKER_THREADS" not in Settings.model_fields
 
 
 def test_oss_settings_defaults_optional():

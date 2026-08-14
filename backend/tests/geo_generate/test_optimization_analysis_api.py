@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 
 from app.core.exceptions import BusinessException
 from app.geo_generate.models import OptimizationAnalysis
-from app.geo_generate.services.optimization_analysis import run_analysis_pipeline
+from app.geo_generate.services.optimization.analysis import run_analysis_pipeline
 from tests.geo_generate.optimization_analysis_factories import seed_project_graph
 
 
@@ -166,7 +166,7 @@ def test_manual_run_broker_unavailable_does_not_create_batch(client, db, monkeyp
         )
 
     monkeypatch.setattr(
-        "app.geo_generate.services.optimization_analysis."
+        "app.geo_generate.services.optimization.analysis."
         "ensure_optimization_analysis_broker_available",
         _raise_unavailable,
     )

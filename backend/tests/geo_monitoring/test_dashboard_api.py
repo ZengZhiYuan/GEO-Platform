@@ -6634,7 +6634,7 @@ def test_scope_metadata_cache_changes_only_on_run_stage_transition(
                 window_days=7,
                 revision="unused",
                 endpoint="dashboard_overview",
-                params={"shape": "overview_preview_v2"},
+                params={"shape": "overview_preview_v3"},
                 data_fingerprint=scope.data_fingerprint,
                 scope_meta_fingerprint=scope.scope_meta_fingerprint,
             )
@@ -6978,3 +6978,227 @@ def test_project_trends_comprehensive_rank_no_valid_answer_no_crash(
     assert body["code"] == 0
     # 无有效回答：不输出排名趋势点（不回退整体名次），而非 500
     assert body["data"]["items"] == []
+
+
+def _overview_target_mention_rank(overview: dict[str, Any]) -> int | None:
+    rows = overview["competitor_preview"]["boards"]["mention_rate"]
+    target = next((row for row in rows if row.get("is_target")), None)
+    if target is None:
+        return None
+    return target.get("comprehensive_rank")
+
+
+def _seed_dashboard_molizhishu_unknown_brand_ranks_first(
+    session_factory,
+) -> dict[str, Any]:
+    """模力指数：未知品牌 rank_no=1，目标=2，竞品=3，用于证明 KPI 不得压成配置集 #1。"""
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        project = MonitorProject(
+            project_name="ov-rank-molizhishu",
+            status="active",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        competitor = Brand(
+            project_id=project.id,
+            brand_name="竞品A",
+            brand_type="competitor",
+            status="active",
+        )
+        db.add_all([target, competitor])
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="ov-rank",
+            version_no="v1",
+            status="active",
+            prompt_count=1,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="p1",
+            prompt_text="推荐景区",
+            contains_brand=False,
+            enabled=True,
+            sort_order=0,
+        )
+        db.add(prompt)
+        db.flush()
+        existing_platform = db.execute(
+            select(AIPlatform).where(
+                AIPlatform.platform_code == "molizhishu_doubao_web"
+            )
+        ).scalar_one_or_none()
+        if existing_platform is None:
+            db.add(
+                AIPlatform(
+                    platform_code="molizhishu_doubao_web",
+                    platform_name="豆包",
+                    adapter_type="molizhishu",
+                    enabled=True,
+                )
+            )
+            db.flush()
+        completed = datetime(2026, 7, 10, 12, 0, 0)
+        run = MonitorRun(
+            run_no="OV-RANK-MLZS-1",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            brand_scope_version="bs-v1",
+            collection_source="molizhishu",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
+            platform_codes=["molizhishu_doubao_web"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=completed,
+            finished_at=completed,
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=1,
+            valid_answer_count=1,
+        )
+        db.add(run)
+        db.flush()
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        target_scope = next(s for s in scopes if s.brand_role == "target")
+        competitor_scope = next(
+            s for s in scopes if s.configured_brand_id_snapshot == competitor.id
+        )
+        provider_scope = brand_facts_repo.ensure_provider_only_run_brand_scope(
+            db, run, display_name="未知品牌"
+        )
+        obs = Observation(
+            id=next_segment_id(),
+            project_id=project.id,
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code="molizhishu_doubao_web",
+            status="success",
+            is_valid=True,
+            contains_brand=False,
+            raw_text="未知品牌 目标品牌 竞品A",
+            normalized_text="未知品牌 目标品牌 竞品A",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            collected_at=completed,
+        )
+        db.add(obs)
+        db.flush()
+        db.add(
+            ObservationAnalysisState(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                observation_brand_id=None,
+                analyzer_code="brand",
+                status="success",
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
+            )
+        )
+        for scope, rank in (
+            (provider_scope, 1),
+            (target_scope, 2),
+            (competitor_scope, 3),
+        ):
+            db.add(
+                ObservationBrand(
+                    id=next_segment_id(),
+                    observation_id=obs.id,
+                    run_brand_scope_id=scope.id,
+                    is_mentioned=True,
+                    mention_count=1,
+                    first_position=0,
+                    rank_no=rank,
+                    rank_source="provider",
+                    rank_source_detail="all_rankings",
+                    in_provider_global_ranking=True,
+                    source_rank_json={"all_rank": rank},
+                    analysis_version=CURRENT_NORMALIZATION_VERSION,
+                )
+            )
+        db.commit()
+        return {
+            "project_id": project.id,
+            "run_id": run.id,
+            "target_brand_id": target.id,
+        }
+
+
+def test_dashboard_overview_molizhishu_comprehensive_rank_not_compressed_to_configured(
+    client, session_factory
+):
+    seeded = _seed_dashboard_molizhishu_unknown_brand_ranks_first(session_factory)
+    overview = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/dashboard/overview",
+        params={"run_id": seeded["run_id"]},
+    ).json()["data"]
+    competitor = _get_internal_competitor_analysis_scoped(
+        session_factory, seeded["project_id"]
+    )
+    preview_rank = _overview_target_mention_rank(overview)
+    assert preview_rank == 2
+    assert competitor["kpis"]["comprehensive_rank"] == 2
+    assert overview["kpis"]["comprehensive_rank"] == 2
+    assert overview["kpis"]["comprehensive_rank"] == preview_rank
+
+
+def test_dashboard_overview_official_comprehensive_rank_matches_preview_target_row(
+    client, observation_golden_project, session_factory
+):
+    project_id = observation_golden_project["project_id"]
+    overview = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview"
+    ).json()["data"]
+    competitor = _get_internal_competitor_analysis_scoped(session_factory, project_id)
+    preview_rank = _overview_target_mention_rank(overview)
+    assert overview["kpis"]["comprehensive_rank"] == preview_rank
+    assert overview["kpis"]["comprehensive_rank"] == competitor["kpis"][
+        "comprehensive_rank"
+    ]
+
+
+def test_dashboard_overview_competitor_failure_clears_kpi_comprehensive_rank(
+    client, observation_golden_project, monkeypatch
+):
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("competitor unavailable")
+
+    monkeypatch.setattr(
+        competitor_analysis_service, "get_competitor_analysis", _boom
+    )
+    project_id = observation_golden_project["project_id"]
+    overview = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/dashboard/overview"
+    ).json()["data"]
+    assert overview["competitor_preview"]["boards"]["mention_rate"] == []
+    assert overview["kpis"]["comprehensive_rank"] is None
+
+
+def test_dashboard_overview_platform_comprehensive_rank_matches_molizhishu_global(
+    client, session_factory
+):
+    seeded = _seed_dashboard_molizhishu_unknown_brand_ranks_first(session_factory)
+    overview = client.get(
+        f"/api/geo-monitoring/projects/{seeded['project_id']}/dashboard/overview",
+        params={"run_id": seeded["run_id"]},
+    ).json()["data"]
+    platform_rank = overview["platforms"][0]["analysis"]["comprehensive_rank"]
+    assert platform_rank == 2
+    assert platform_rank == overview["kpis"]["comprehensive_rank"]

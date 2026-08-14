@@ -127,6 +127,9 @@ WORK_CITATION_TRACKING_NAME = (
 WORK_CITATION_MATCH_INDEX_NAME = (
     "20260811_0043-geo_monitoring_0042_work_citation_match_index.py"
 )
+GEO_GENERATE_0007_SKELETON_TASKS_NAME = (
+    "20260813_0044-geo_generate_0007_skeleton_tasks.py"
+)
 UTC_TIMESTAMPTZ_NAME = (
     "20260813_0044-geo_monitoring_0043_utc_timestamptz.py"
 )
@@ -176,6 +179,7 @@ EXPECTED_MIGRATIONS = [
     GEO_GENERATE_0006_ERROR_SUMMARY_NAME,
     WORK_CITATION_TRACKING_NAME,
     WORK_CITATION_MATCH_INDEX_NAME,
+    GEO_GENERATE_0007_SKELETON_TASKS_NAME,
     UTC_TIMESTAMPTZ_NAME,
 ]
 
@@ -304,7 +308,11 @@ def test_llm_repair_diagnostics_migration_adds_three_nullable_columns():
 
 def test_only_utc_migration_creates_timestamptz_columns():
     for migration_name in EXPECTED_MIGRATIONS:
-        if migration_name in {TIMESTAMP_WITHOUT_TZ_NAME, UTC_TIMESTAMPTZ_NAME}:
+        if migration_name in {
+            TIMESTAMP_WITHOUT_TZ_NAME,
+            GEO_GENERATE_0007_SKELETON_TASKS_NAME,
+            UTC_TIMESTAMPTZ_NAME,
+        }:
             continue
         migration = (VERSIONS_DIR / migration_name).read_text(encoding="utf-8")
         assert "DateTime(timezone=True)" not in migration
@@ -323,7 +331,7 @@ def test_utc_timestamptz_migration_has_explicit_shanghai_conversion_guardrails()
     migration = (VERSIONS_DIR / UTC_TIMESTAMPTZ_NAME).read_text(encoding="utf-8")
 
     assert 'revision = "geo_monitoring_0043"' in migration
-    assert 'down_revision = "geo_monitoring_0042"' in migration
+    assert 'down_revision = "geo_generate_0007"' in migration
     assert "EXPECTED_TIMESTAMPTZ_COLUMNS" in migration
     assert "EXPECTED_TIMESTAMP_COLUMNS" in migration
     assert "Asia/Shanghai" in migration
@@ -351,7 +359,8 @@ def test_utc_timestamptz_migration_covers_the_verified_schema_exactly():
 
     assert module.TARGET_SCHEMA == "sc_geo"
     assert module.HISTORICAL_STORE_TIMEZONE == "Asia/Shanghai"
-    assert len(expected_timestamptz) == 63
+    # 63 个既有 timestamptz + geo_skeleton_task 的 8 个时间列（0007 已建为 timestamptz）
+    assert len(expected_timestamptz) == 71
     assert len(expected_timestamp) == 79
     assert not expected_timestamptz & expected_timestamp
 

@@ -2,7 +2,7 @@
 
 ## 导入文件
 
-- [`geo-generate.openapi.json`](./geo-generate.openapi.json)：OpenAPI 3.x，含全部 `/api/geo-generate` 接口（当前 **37** 个 operation）。
+- [`geo-generate.openapi.json`](./geo-generate.openapi.json)：OpenAPI 3.x，含全部 `/api/geo-generate` 接口（当前 **38** 个 operation）。
 
 ## 导入步骤
 
@@ -32,6 +32,7 @@
 | --- | --- | --- |
 | 生成工作台/待优化问题 | 1 | optimization-issues |
 | 生成工作台/优化分析 | 1 | optimization-analysis-runs |
+| 生成工作台/骨架分析 | 1 | skeleton-analysis-runs（同步 Stage A，分类/组合异步） |
 | 生成工作台/文章管理 | 4 | articles 列表 / 详情 / 保存 / 软删 |
 | 生成工作台/文章生成 | 2 | article-config-candidates、generate-articles |
 

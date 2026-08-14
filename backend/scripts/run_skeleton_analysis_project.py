@@ -1,7 +1,7 @@
-"""项目级骨架分析同步验证（落库 + 阶段日志）。
+"""项目级骨架分析同步初始化验证（落库 + 阶段日志）。
 
-复用正式 ``create_skeleton_run`` + ``run_skeleton_pipeline``，同步执行，
-不依赖 Dramatiq Worker / ``skeleton_analysis`` 队列。
+复用正式 ``create_skeleton_run`` + ``prepare_skeleton_run``，只跑同步 Stage A，
+不在本进程内等待分类/组合完成，也不依赖 Dramatiq Worker 循环。
 每次新建 pending run，不受调度间隔 ``GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`` 影响。
 
 用法（仓库根目录）::
@@ -27,16 +27,13 @@ if str(_BACKEND_ROOT) not in sys.path:
 from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
 from app.geo_generate.models import SkeletonAnalysisRun
-from app.geo_generate.services.error_summary import project_error_summary_message
-from app.geo_generate.services.skeleton_pipeline import (
-    create_skeleton_run,
-    run_skeleton_pipeline,
-)
+from app.geo_generate.services.skeleton.pipeline import create_skeleton_run
+from app.geo_generate.services.skeleton.preparation import prepare_skeleton_run
 from app.geo_monitoring.models import MonitorProject
 
 
 def _configure_logging() -> None:
-    """同步脚本默认把 INFO 打到 stderr，便于看到 pipeline 阶段进度。"""
+    """同步脚本默认把 INFO 打到 stderr，便于看到初始化阶段进度。"""
     root = logging.getLogger()
     if not root.handlers:
         logging.basicConfig(
@@ -53,7 +50,7 @@ def _log(message: str) -> None:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="项目级骨架分析同步验证（需显式授权真实 LLM / 抓取）",
+        description="项目级骨架分析同步初始化验证（需显式授权真实 LLM / 抓取）",
     )
     parser.add_argument("--project-id", type=int, required=True, help="监测项目 ID")
     parser.add_argument(
@@ -64,23 +61,14 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run_result_payload(run: SkeletonAnalysisRun) -> dict:
+def _run_result_payload(*, run: SkeletonAnalysisRun, elapsed_ms: int) -> dict:
     return {
         "run_id": int(run.id),
         "project_id": int(run.project_id),
         "status": str(run.status),
-        "error_summary": project_error_summary_message(run.error_summary),
+        "elapsed_ms": int(elapsed_ms),
         "source_count": int(run.source_count),
         "url_total": int(run.url_total),
-        "url_classified": int(run.url_classified),
-        "url_classification_failed": int(run.url_classification_failed),
-        "combo_total": int(run.combo_total),
-        "combo_succeeded": int(run.combo_succeeded),
-        "combo_skipped": int(run.combo_skipped),
-        "window_start": run.window_start.isoformat() if run.window_start else None,
-        "window_end": run.window_end.isoformat() if run.window_end else None,
-        "started_at": run.started_at.isoformat() if run.started_at else None,
-        "completed_at": run.completed_at.isoformat() if run.completed_at else None,
     }
 
 
@@ -102,23 +90,28 @@ def run_project(*, project_id: int) -> dict:
     finally:
         db.close()
 
-    _log(f"[阶段] 同步执行骨架流水线 run_id={run_id}（不依赖 Worker）")
-    try:
-        run_skeleton_pipeline(session_factory=SessionLocal, run_id=run_id)
-    except Exception as exc:
-        _log(
-            f"[阶段] 流水线抛出异常 {type(exc).__name__}: "
-            f"{str(exc) or type(exc).__name__}"
-        )
+    _log(f"[阶段] 同步 Stage A 初始化 run_id={run_id}（不在本进程等待分类/组合）")
+    result = prepare_skeleton_run(
+        SessionLocal,
+        run_id,
+        trigger_type="manual",
+    )
+    _log(
+        f"[阶段] 同步初始化完成 run_id={result.run_id} elapsed_ms={result.elapsed_ms} "
+        f"source_count={result.source_count} url_total={result.url_total} "
+        f"status={result.status}"
+    )
+    _log(
+        "分类/组合由 worker-skeleton-task 异步执行；进度请查库 geo_skeleton_task / "
+        "geo_skeleton_analysis_run，或看 worker-skeleton-task 日志。"
+    )
 
     db = SessionLocal()
     try:
         run = db.get(SkeletonAnalysisRun, run_id)
         if run is None:
             raise RuntimeError(f"run_id={run_id} 不存在")
-        result = _run_result_payload(run)
-        _log(f"[阶段] 结束 status={result['status']}")
-        return result
+        return _run_result_payload(run=run, elapsed_ms=result.elapsed_ms)
     finally:
         db.close()
 
@@ -134,7 +127,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     _configure_logging()
     try:
-        result = run_project(project_id=int(args.project_id))
+        payload = run_project(project_id=int(args.project_id))
     except BusinessException as exc:
         print(
             json.dumps(
@@ -163,8 +156,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 1
 
-    print(json.dumps(result, ensure_ascii=False), flush=True)
-    return 0 if result.get("status") in {"succeeded", "partial_success"} else 1
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
+    return 0 if payload.get("status") in {"running", "succeeded"} else 1
 
 
 if __name__ == "__main__":

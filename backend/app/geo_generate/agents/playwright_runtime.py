@@ -1,4 +1,4 @@
-"""Run 级 Playwright/Chromium 运行时：复用 browser、按 URL 隔离 Context。"""
+"""Playwright/Chromium 运行时：跨调用复用 browser，按 URL 隔离 Context，安全策略按调用传入。"""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ async def _default_playwright_factory() -> Any:
 
 
 class PlaywrightRuntime:
-    """单 run 复用一个 Chromium；每次 render 使用独立非持久化 Context。"""
+    """跨调用复用一个 Chromium；安全策略按调用隔离。每次 render 使用独立非持久化 Context。"""
 
     def __init__(
         self,
@@ -47,7 +47,6 @@ class PlaywrightRuntime:
         concurrency: int = 2,
         executable_path: str | None = None,
         max_html_bytes: int = 2_000_000,
-        security_policy: UrlSecurityPolicy,
         factory: PlaywrightFactory | None = None,
     ) -> None:
         self._timeout_ms = int(timeout_seconds * 1000)
@@ -55,7 +54,6 @@ class PlaywrightRuntime:
         self._browser_lock = asyncio.Lock()
         self._executable_path = executable_path or None
         self._max_bytes = max_html_bytes
-        self._security = security_policy
         self._factory: PlaywrightFactory = factory or _default_playwright_factory
         self._playwright: Any | None = None
         self._browser: Any | None = None
@@ -79,7 +77,10 @@ class PlaywrightRuntime:
                 )
                 raise
 
-    async def render_html(self, url: str) -> RenderedPage:
+    async def render_html(
+        self, url: str, *, security_policy: UrlSecurityPolicy
+    ) -> RenderedPage:
+        await security_policy.validate_allowed_url(url)
         await self._ensure_browser()
         assert self._browser is not None
         async with self._semaphore:
@@ -88,7 +89,7 @@ class PlaywrightRuntime:
             async def route_request(route: Any) -> None:
                 req_url = route.request.url
                 try:
-                    await self._security.validate_network_target(req_url)
+                    await security_policy.validate_network_target(req_url)
                 except FetchSecurityError:
                     aborted.append(req_url)
                     await route.abort()
