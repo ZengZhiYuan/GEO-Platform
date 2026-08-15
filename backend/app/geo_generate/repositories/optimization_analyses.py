@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
@@ -142,6 +143,36 @@ def fail_pending_analysis(
             error_summary=error_summary,
             completed_at=completed_at,
         )
+    )
+    if int(result.rowcount or 0) == 0:
+        return False
+    db.flush()
+    return True
+
+
+def finalize_analysis_guarded(
+    db: Session,
+    analysis_id: int,
+    *,
+    expected_started_at: datetime,
+    status: str,
+    **fields: Any,
+) -> bool:
+    """条件终态写（CAS）：仅当批次仍由本次认领持有（status='running' 且
+    started_at 与认领时一致）时更新终态字段。返回是否实际写入。
+
+    长时间 await 后其他执行者可能已停止/回收/改写该批次；命中条件失败时
+    不得覆盖新终态，调用方必须回滚本次业务写入（SPEC §8.1 终态守卫）。
+    """
+    result = db.execute(
+        update(OptimizationAnalysis)
+        .where(
+            OptimizationAnalysis.id == analysis_id,
+            OptimizationAnalysis.status == "running",
+            OptimizationAnalysis.started_at == expected_started_at,
+            _not_deleted(),
+        )
+        .values(status=status, **fields)
     )
     if int(result.rowcount or 0) == 0:
         return False

@@ -1,6 +1,6 @@
 """单 prompt 优化分析可行性验证（落库）。
 
-复用正式 service 路径，但只处理 1 个 prompt_id，同步执行（不依赖 Dramatiq）。
+复用正式 service 路径，但只处理 1 个 prompt_id，经同步边界适配执行（不依赖 Dramatiq）。
 默认选取评价结果中最小的 prompt_id；可用 --prompt-id 指定。
 
 用法（仓库根目录）::
@@ -29,6 +29,7 @@ from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
 from app.geo_generate.repositories import optimization_analyses as analysis_repo
 from app.geo_generate.services.error_summary import build_error_summary
+from app.geo_generate.services.async_boundary import run_async_from_sync
 from app.geo_generate.services.optimization_analysis import (
     OptimizationReasonGenerationError,
     _build_issue_row,
@@ -41,6 +42,7 @@ from app.geo_generate.services.optimization_analysis import (
     select_analysis_scope,
 )
 from app.geo_generate.services.optimization_reason import (
+    OptimizationReasonGenerator,
     build_default_optimization_reason_generator,
 )
 from app.geo_generate.services.optimization_reason_evidence import (
@@ -69,7 +71,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_one_prompt(
+async def run_one_prompt(
     *,
     project_id: int,
     prompt_id: int | None,
@@ -155,8 +157,9 @@ def run_one_prompt(
     finally:
         db.close()
 
+    generator: OptimizationReasonGenerator | None = None
     try:
-        generator = build_default_optimization_reason_generator(settings)
+        generator = await build_default_optimization_reason_generator(settings)
 
         db = SessionLocal()
         try:
@@ -180,7 +183,9 @@ def run_one_prompt(
             period_end=scope.period_end,
             evidence_bundle=evidence_bundle,
         )
-        optimization_reason, reason_prompt, reason_model = generator.generate(context)
+        optimization_reason, reason_prompt, reason_model = await generator.generate(
+            context
+        )
         issue_row = _build_issue_row(
             analysis_id=analysis_id,
             project_id=project_id,
@@ -252,6 +257,10 @@ def run_one_prompt(
             "error_summary": summary,
             "evaluated_issue_count": len(evaluated_issues),
         }
+    finally:
+        # 本脚本持有默认生成器（未注入流水线），成功与失败路径都必须关闭
+        if generator is not None:
+            await generator.aclose()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -264,9 +273,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     try:
-        result = run_one_prompt(
-            project_id=int(args.project_id),
-            prompt_id=args.prompt_id,
+        result = run_async_from_sync(
+            lambda: run_one_prompt(
+                project_id=int(args.project_id),
+                prompt_id=args.prompt_id,
+            )
         )
     except BusinessException as exc:
         print(

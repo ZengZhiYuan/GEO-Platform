@@ -313,6 +313,78 @@ def test_fail_pending_run_stores_error_summary_json(db, pending_skeleton_run):
     assert pending_skeleton_run.error_summary["exc_type"] is None
 
 
+def _claim_for_guarded_test(db, run):
+    """pending → running 并返回认领世代 started_at（终态守卫测试辅助）。"""
+    claimed = repo.claim_pending_run(db, run_id=run.id, started_at=NOW)
+    assert claimed is not None
+    db.commit()
+    db.refresh(claimed)
+    return claimed.started_at
+
+
+def test_finalize_run_guarded_hits_when_running_and_started_at_matches(
+    db, pending_skeleton_run
+):
+    """守卫命中：run 仍为 running 且 started_at 与认领一致时正常落终态。"""
+    expected_started_at = _claim_for_guarded_test(db, pending_skeleton_run)
+    ok = repo.finalize_run_guarded(
+        db,
+        run_id=pending_skeleton_run.id,
+        expected_started_at=expected_started_at,
+        status="succeeded",
+        counters={
+            "source_count": 1,
+            "url_total": 0,
+            "url_classified": 0,
+            "url_classification_failed": 0,
+            "combo_total": 0,
+            "combo_succeeded": 0,
+            "combo_skipped": 0,
+        },
+        completed_at=NOW,
+    )
+    db.commit()
+    db.refresh(pending_skeleton_run)
+    assert ok is True
+    assert pending_skeleton_run.status == "succeeded"
+    assert pending_skeleton_run.completed_at == NOW
+
+
+def test_finalize_run_guarded_rejects_stale_started_at(db, pending_skeleton_run):
+    """守卫拒绝：started_at 与认领世代不一致（被回收/改写）时终态写不生效。"""
+    _claim_for_guarded_test(db, pending_skeleton_run)
+    stale = NOW - timedelta(minutes=1)
+    ok = repo.finalize_run_guarded(
+        db,
+        run_id=pending_skeleton_run.id,
+        expected_started_at=stale,
+        status="failed",
+        counters={"url_total": 1},
+        completed_at=NOW,
+    )
+    db.commit()
+    db.refresh(pending_skeleton_run)
+    assert ok is False
+    assert pending_skeleton_run.status == "running"
+    assert pending_skeleton_run.completed_at is None
+
+
+def test_finalize_run_guarded_rejects_non_running_run(db, pending_skeleton_run):
+    """守卫拒绝：run 非 running（未认领）时不得写终态。"""
+    ok = repo.finalize_run_guarded(
+        db,
+        run_id=pending_skeleton_run.id,
+        expected_started_at=NOW,
+        status="succeeded",
+        counters={"url_total": 1},
+        completed_at=NOW,
+    )
+    db.commit()
+    db.refresh(pending_skeleton_run)
+    assert ok is False
+    assert pending_skeleton_run.status == "pending"
+
+
 def test_repository_functions_do_not_commit(db, pending_skeleton_run):
     claimed = repo.claim_pending_run(
         db, run_id=pending_skeleton_run.id, started_at=NOW

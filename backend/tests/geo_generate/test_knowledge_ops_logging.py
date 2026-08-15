@@ -21,15 +21,24 @@ from tests.geo_generate.test_vectorize import _FailIngestClient, _ready_material
 
 
 def test_execute_ai_summary_logs_milestones(db, ready_material, caplog):
-    llm = Mock()
+    from unittest.mock import AsyncMock
+
+    from app.geo_generate.services.async_boundary import run_async_from_sync
+
+    llm = AsyncMock()
     llm.generate_text.return_value = _ai_md()
 
+    async def _factory(context):
+        return llm
+
     with caplog.at_level(logging.INFO):
-        task = execute_ai_summary(
-            db,
-            project_id=ready_material.project_id,
-            material_ids=[ready_material.id],
-            llm_factory=lambda context: llm,
+        task = run_async_from_sync(
+            lambda: execute_ai_summary(
+                db,
+                project_id=ready_material.project_id,
+                material_ids=[ready_material.id],
+                llm_factory=_factory,
+            )
         )
 
     assert task.status == "success"

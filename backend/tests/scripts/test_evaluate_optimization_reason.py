@@ -245,7 +245,8 @@ def test_cli_rejects_real_eval_without_allow_real_llm(tmp_path: Path):
     assert not report_path.exists()
 
 
-def test_run_eval_with_fake_writes_sanitized_report(tmp_path: Path):
+@pytest.mark.anyio
+async def test_run_eval_with_fake_writes_sanitized_report(tmp_path: Path):
     from evaluate_optimization_reason import (
         CaseRunResult,
         load_cases,
@@ -257,7 +258,7 @@ def test_run_eval_with_fake_writes_sanitized_report(tmp_path: Path):
     _write_jsonl(cases_path, [_sample_case()])
     cases = load_cases(cases_path)
 
-    def fake_evaluate(case):
+    async def fake_evaluate(case):
         return CaseRunResult(
             case_id=case.case_id,
             attempts=1,
@@ -270,7 +271,9 @@ def test_run_eval_with_fake_writes_sanitized_report(tmp_path: Path):
             error_code=None,
         )
 
-    exit_code = run_evaluation(cases, evaluate_fn=fake_evaluate, report_path=report_path)
+    exit_code = await run_evaluation(
+        cases, evaluate_fn=fake_evaluate, report_path=report_path
+    )
     assert exit_code == 0
     rows = [
         json.loads(ln)

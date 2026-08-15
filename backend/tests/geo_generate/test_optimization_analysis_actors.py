@@ -68,7 +68,7 @@ def test_analyze_actor_empty_batch_succeeds(db, session_factory, monkeypatch):
 
     import app.geo_generate.services.optimization_analysis as opt_mod
 
-    def boom():
+    async def boom():
         raise AssertionError("default reason generator must not be built for empty batch")
 
     monkeypatch.setattr(opt_mod, "build_default_optimization_reason_generator", boom)
@@ -117,16 +117,19 @@ def test_analyze_actor_nonempty_builds_default_reason_generator(
     import app.geo_generate.services.optimization_analysis as opt_mod
 
     class FakeReasonGenerator:
-        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+        async def generate(self, issue_context: dict) -> tuple[str, dict, str]:
             return (
                 f"reason-for-{issue_context['prompt_id']}",
                 {"system": "sys", "user": issue_context["prompt_text"]},
                 "actor-fake-model",
             )
 
+        async def aclose(self) -> None:
+            pass
+
     factory_calls: list[str] = []
 
-    def factory():
+    async def factory():
         factory_calls.append("built")
         return FakeReasonGenerator()
 
@@ -211,10 +214,13 @@ def test_actor_does_not_log_succeeded_when_pipeline_records_business_failure(
 ):
     """流水线已吞掉业务失败并 return failed 时，Actor 不得误报 succeeded。"""
 
+    async def _failed_pipeline(**kwargs):
+        return "failed"
+
     monkeypatch.setattr(
         opt_actor,
         "run_analysis_pipeline",
-        lambda **kwargs: "failed",
+        _failed_pipeline,
     )
     opt_actor.configure_session_factory(session_factory)
     try:

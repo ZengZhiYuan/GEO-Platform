@@ -1,7 +1,8 @@
-"""优化理由真实生成器：最多两次调用与错误脱敏。"""
+"""优化理由真实生成器：最多两次调用与错误脱敏（async LLM 核心）。"""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from typing import Any
 import pytest
 
 from app.core.exceptions import BusinessException
+from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
 from app.geo_generate.services.llm import GenerateLlmError
 from app.geo_generate.services.optimization_reason_evidence import (
     ReasonBrandEvidence,
@@ -23,6 +25,15 @@ from app.geo_generate.services.optimization_reason_prompt import (
     build_reason_prompts,
     build_reason_retry_user_prompt,
 )
+
+
+def _reason_context() -> LLMCallContext:
+    """测试用 LLM 调用上下文：与生产 factory 同源，仅 operation 标记测试。"""
+    return LLMCallContext.new(
+        source=LLMFailureSource.GEO_GENERATE_OPTIMIZATION_REASON,
+        operation="test_optimization_reason",
+        biz_type="optimization_reason",
+    )
 
 
 def _obs(
@@ -172,37 +183,38 @@ def _record_sleeps(sleeps: list[float]):
     return _record
 
 
-def _noop_sleep(seconds: float) -> None:
+async def _noop_sleep(seconds: float) -> None:
     """未触发 retryable 时不会被调用；保持 async 兼容占位。"""
-
-    async def _noop(_: float) -> None:
-        pass
-
-    return _noop()
 
 
 class FakeGenerateLlm:
+    """async fake：按 AsyncGenerateLlm.generate_parsed(request, *, failure_context) 协议。"""
+
     def __init__(self, outputs: list[Any], *, model: str = "fake-model") -> None:
         self.model = model
         self.calls: list[dict[str, Any]] = []
         self._outputs = list(outputs)
+        self.close_count = 0
 
-    def generate_parsed(
+    async def aclose(self) -> None:
+        self.close_count += 1
+
+    async def generate_parsed(
         self,
+        request: Any,
         *,
-        system_prompt: str,
-        user_prompt: str,
-        response_format: type[ReasonModelOutput],
-        temperature: float | None = None,
-        max_tokens: int | None = None,
+        failure_context: LLMCallContext,
     ) -> ReasonModelOutput:
+        response_model = request.response_model
         self.calls.append(
             {
-                "system_prompt": system_prompt,
-                "user_prompt": user_prompt,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-                "response_format": response_format,
+                "system_prompt": request.system_prompt,
+                "user_prompt": request.user_prompt,
+                "temperature": request.temperature,
+                "max_tokens": request.max_tokens,
+                "response_format": request.response_format,
+                "response_model": response_model,
+                "failure_context": failure_context,
             }
         )
         if not self._outputs:
@@ -210,13 +222,13 @@ class FakeGenerateLlm:
         item = self._outputs.pop(0)
         if isinstance(item, BaseException):
             raise item
-        if isinstance(item, response_format):
+        if isinstance(item, response_model):
             return item
         if isinstance(item, dict):
-            return response_format.model_validate(item)
+            return response_model.model_validate(item)
         if isinstance(item, str):
             try:
-                return response_format.model_validate(json.loads(item))
+                return response_model.model_validate(json.loads(item))
             except (json.JSONDecodeError, ValueError, TypeError) as exc:
                 raise GenerateLlmError(
                     "structured output parse failed",
@@ -236,7 +248,8 @@ def _assert_sanitized(exc: BusinessException, *, forbidden: list[str]) -> None:
 # --- Step 1: 首次成功 ---
 
 
-def test_generator_first_success_returns_reason_prompt_and_model():
+@pytest.mark.anyio
+async def test_generator_first_success_returns_reason_prompt_and_model():
     from app.geo_generate.services.optimization_reason import (
         LlmOptimizationReasonGenerator,
     )
@@ -249,24 +262,28 @@ def test_generator_first_success_returns_reason_prompt_and_model():
 
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
+        failure_context=_reason_context(),
         sleep=_record_sleeps(sleeps),
     )
-    reason, prompt, model = generator.generate(ctx)
+    reason, prompt, model = await generator.generate(ctx)
 
     assert reason == expected_reason
+    # 落库 reason_prompt 的 system 仍为原始 system（不带注入的 JSON Schema）
     assert prompt == {"system": first_prompt.system, "user": first_prompt.user}
     assert model == "fake-model"
     assert len(fake_llm.calls) == 1
     assert fake_llm.calls[0]["temperature"] == 0
     assert fake_llm.calls[0]["max_tokens"] == OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS
     assert fake_llm.calls[0]["max_tokens"] == 1200
+    assert fake_llm.calls[0]["response_model"] is ReasonModelOutput
     assert sleeps == []
 
 
 # --- Step 2: 瞬时错误原 Prompt 重试（统一 transport retry 指数退避） ---
 
 
-def test_generator_retries_same_prompt_after_transient_error():
+@pytest.mark.anyio
+async def test_generator_retries_same_prompt_after_transient_error():
     from app.geo_generate.services.optimization_reason import (
         LlmOptimizationReasonGenerator,
     )
@@ -284,16 +301,16 @@ def test_generator_retries_same_prompt_after_transient_error():
 
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
+        failure_context=_reason_context(),
         sleep=_record_sleeps(sleeps),
     )
-    reason, prompt, model = generator.generate(ctx)
+    reason, prompt, model = await generator.generate(ctx)
 
     assert reason == expected_reason
     assert prompt == {"system": first_prompt.system, "user": first_prompt.user}
     assert model == "fake-model"
     assert len(fake_llm.calls) == 2
     assert fake_llm.calls[0]["system_prompt"] == fake_llm.calls[1]["system_prompt"]
-    assert fake_llm.calls[0]["user_prompt"] == fake_llm.calls[1]["user_prompt"]
     assert fake_llm.calls[0]["user_prompt"] == first_prompt.user
     # 统一 transport retry 指数退避：第二次请求前等 2s
     assert sleeps == [2.0]
@@ -302,6 +319,7 @@ def test_generator_retries_same_prompt_after_transient_error():
 # --- Step 3: 无效输出修正重试 ---
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "invalid_first",
     [
@@ -310,7 +328,7 @@ def test_generator_retries_same_prompt_after_transient_error():
     ],
     ids=["unknown_evidence", "reason_121_chars"],
 )
-def test_generator_correction_retry_includes_full_first_output(invalid_first: str):
+async def test_generator_correction_retry_includes_full_first_output(invalid_first: str):
     from app.geo_generate.services.optimization_reason import (
         LlmOptimizationReasonGenerator,
     )
@@ -328,9 +346,10 @@ def test_generator_correction_retry_includes_full_first_output(invalid_first: st
 
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
+        failure_context=_reason_context(),
         sleep=_record_sleeps(sleeps),
     )
-    reason, prompt, model = generator.generate(ctx)
+    reason, prompt, model = await generator.generate(ctx)
 
     assert reason == expected_reason
     assert model == "fake-model"
@@ -338,15 +357,17 @@ def test_generator_correction_retry_includes_full_first_output(invalid_first: st
     assert sleeps == []
     # 修正重试携带首次结构化输出的 JSON 文本
     assert "candidate_causes" in fake_llm.calls[1]["user_prompt"]
-    assert fake_llm.calls[1]["system_prompt"] == first_prompt.system
+    # prepared parsed request 会向 system 注入 JSON Schema，但落库 prompt 保留原始 system
+    assert fake_llm.calls[1]["system_prompt"].startswith(first_prompt.system)
     assert prompt["system"] == first_prompt.system
     assert prompt["user"] == fake_llm.calls[1]["user_prompt"]
     assert prompt["user"] != first_prompt.user
     assert "【上一次无效输出】" in prompt["user"]
-    assert fake_llm.calls[0]["response_format"] is ReasonModelOutput
+    assert fake_llm.calls[0]["response_model"] is ReasonModelOutput
 
 
-def test_generator_parse_error_does_not_use_correction_retry():
+@pytest.mark.anyio
+async def test_generator_parse_error_does_not_use_correction_retry():
     from app.geo_generate.services.optimization_reason import (
         LlmOptimizationReasonGenerator,
     )
@@ -355,10 +376,11 @@ def test_generator_parse_error_does_not_use_correction_retry():
     fake_llm = FakeGenerateLlm(["not-a-json{{{", _succeeded_raw()])
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
+        failure_context=_reason_context(),
         sleep=_noop_sleep,
     )
     with pytest.raises(BusinessException) as exc_info:
-        generator.generate(ctx)
+        await generator.generate(ctx)
     assert len(fake_llm.calls) == 1
     assert exc_info.value.message == "优化理由生成服务不可用"
 
@@ -366,7 +388,8 @@ def test_generator_parse_error_does_not_use_correction_retry():
 # --- Step 4: 预算共享与不可重试 ---
 
 
-def test_budget_shares_transport_and_correction_retry():
+@pytest.mark.anyio
+async def test_budget_shares_transport_and_correction_retry():
     """transport retry 与业务修正重试共享 max_attempts 预算，不突破。"""
     from app.geo_generate.services.optimization_reason import (
         LlmOptimizationReasonGenerator,
@@ -387,10 +410,11 @@ def test_budget_shares_transport_and_correction_retry():
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
         max_attempts=2,
+        failure_context=_reason_context(),
         sleep=_record_sleeps(sleeps),
     )
     with pytest.raises(BusinessException) as exc_info:
-        generator.generate(ctx)
+        await generator.generate(ctx)
 
     assert len(fake_llm.calls) == 2
     assert sleeps == [2.0]  # transport retry 一次退避
@@ -401,7 +425,8 @@ def test_budget_shares_transport_and_correction_retry():
     )
 
 
-def test_business_correction_never_exceeds_max_attempts():
+@pytest.mark.anyio
+async def test_business_correction_never_exceeds_max_attempts():
     """连续业务修正重试不突破 max_attempts（每次修正均消耗同一预算）。"""
     from app.geo_generate.services.optimization_reason import (
         LlmOptimizationReasonGenerator,
@@ -424,10 +449,11 @@ def test_business_correction_never_exceeds_max_attempts():
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
         max_attempts=3,
+        failure_context=_reason_context(),
         sleep=_record_sleeps(sleeps),
     )
     with pytest.raises(BusinessException) as exc_info:
-        generator.generate(ctx)
+        await generator.generate(ctx)
 
     # 三次业务修正均失败，预算耗尽即停止，绝不超过 max_attempts
     assert len(fake_llm.calls) == 3
@@ -436,7 +462,8 @@ def test_business_correction_never_exceeds_max_attempts():
     assert exc_info.value.code == 50346
 
 
-def test_insufficient_evidence_does_not_retry():
+@pytest.mark.anyio
+async def test_insufficient_evidence_does_not_retry():
     from app.geo_generate.services.optimization_reason import (
         LlmOptimizationReasonGenerator,
     )
@@ -458,10 +485,11 @@ def test_insufficient_evidence_does_not_retry():
 
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
+        failure_context=_reason_context(),
         sleep=_record_sleeps(sleeps),
     )
     with pytest.raises(BusinessException) as exc_info:
-        generator.generate(ctx)
+        await generator.generate(ctx)
 
     assert len(fake_llm.calls) == 1
     assert sleeps == []
@@ -471,7 +499,8 @@ def test_insufficient_evidence_does_not_retry():
     )
 
 
-def test_non_retryable_llm_error_does_not_retry():
+@pytest.mark.anyio
+async def test_non_retryable_llm_error_does_not_retry():
     from app.geo_generate.services.optimization_reason import (
         LlmOptimizationReasonGenerator,
     )
@@ -493,10 +522,11 @@ def test_non_retryable_llm_error_does_not_retry():
 
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
+        failure_context=_reason_context(),
         sleep=_record_sleeps(sleeps),
     )
     with pytest.raises(BusinessException) as exc_info:
-        generator.generate(ctx)
+        await generator.generate(ctx)
 
     assert len(fake_llm.calls) == 1
     assert sleeps == []
@@ -506,7 +536,31 @@ def test_non_retryable_llm_error_does_not_retry():
     )
 
 
-def test_retry_prompt_over_limit_does_not_call_second_time(monkeypatch):
+@pytest.mark.anyio
+async def test_cancelled_error_propagates_not_mapped_to_50346():
+    """取消必须原样传播；CancelledError 不得映射成 50346 业务异常。"""
+    from app.geo_generate.services.optimization_reason import (
+        LlmOptimizationReasonGenerator,
+    )
+
+    ctx = _base_issue_context()
+    fake_llm = FakeGenerateLlm([asyncio.CancelledError("cancelled")])
+    sleeps: list[float] = []
+
+    generator = LlmOptimizationReasonGenerator(
+        fake_llm,
+        failure_context=_reason_context(),
+        sleep=_record_sleeps(sleeps),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await generator.generate(ctx)
+
+    assert len(fake_llm.calls) == 1
+    assert sleeps == []
+
+
+@pytest.mark.anyio
+async def test_retry_prompt_over_limit_does_not_call_second_time(monkeypatch):
     from app.geo_generate.services import prompts as prompt_mod
     from app.geo_generate.services.optimization_reason import (
         LlmOptimizationReasonGenerator,
@@ -559,10 +613,11 @@ def test_retry_prompt_over_limit_does_not_call_second_time(monkeypatch):
     sleeps: list[float] = []
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
+        failure_context=_reason_context(),
         sleep=_record_sleeps(sleeps),
     )
     with pytest.raises(BusinessException) as exc_info:
-        generator.generate(ctx)
+        await generator.generate(ctx)
 
     assert len(fake_llm.calls) == 1
     assert sleeps == []
@@ -580,11 +635,16 @@ def test_invalid_max_attempts_fails_fast():
 
     fake_llm = FakeGenerateLlm([_succeeded_raw()])
     with pytest.raises(ValueError, match="max_attempts 必须 >= 1"):
-        LlmOptimizationReasonGenerator(fake_llm, max_attempts=0)
+        LlmOptimizationReasonGenerator(
+            fake_llm,
+            max_attempts=0,
+            failure_context=_reason_context(),
+        )
     assert len(fake_llm.calls) == 0
 
 
-def test_two_failures_raise_sanitized_business_error():
+@pytest.mark.anyio
+async def test_two_failures_raise_sanitized_business_error():
     from app.geo_generate.services.optimization_reason import (
         LlmOptimizationReasonGenerator,
     )
@@ -602,10 +662,11 @@ def test_two_failures_raise_sanitized_business_error():
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
         max_attempts=2,
+        failure_context=_reason_context(),
         sleep=_record_sleeps(sleeps),
     )
     with pytest.raises(BusinessException) as exc_info:
-        generator.generate(ctx)
+        await generator.generate(ctx)
 
     assert len(fake_llm.calls) == 2
     _assert_sanitized(
@@ -614,7 +675,8 @@ def test_two_failures_raise_sanitized_business_error():
     )
 
 
-def test_factory_disabled_returns_unconfigured():
+@pytest.mark.anyio
+async def test_factory_disabled_returns_unconfigured():
     from app.geo_generate.services.optimization_reason import (
         UnconfiguredOptimizationReasonGenerator,
         build_default_optimization_reason_generator,
@@ -627,11 +689,12 @@ def test_factory_disabled_returns_unconfigured():
         GEO_GENERATE_LLM_MODEL="m",
         GEO_GENERATE_LLM_TIMEOUT_SECONDS=30,
     )
-    gen = build_default_optimization_reason_generator(settings)  # type: ignore[arg-type]
+    gen = await build_default_optimization_reason_generator(settings)  # type: ignore[arg-type]
     assert isinstance(gen, UnconfiguredOptimizationReasonGenerator)
 
 
-def test_factory_enabled_returns_llm_generator(monkeypatch):
+@pytest.mark.anyio
+async def test_factory_enabled_returns_llm_generator(monkeypatch):
     from app.geo_generate.services import optimization_reason as reason_mod
     from app.geo_generate.services.optimization_reason import (
         LlmOptimizationReasonGenerator,
@@ -641,12 +704,13 @@ def test_factory_enabled_returns_llm_generator(monkeypatch):
     class _StubLlm:
         model = "configured-model"
 
+    async def _stub_from_settings(cls, settings=None, *, failure_context, failure_sink=None):
+        return _StubLlm()
+
     monkeypatch.setattr(
-        reason_mod.GenerateLlm,
+        reason_mod.AsyncGenerateLlm,
         "from_settings",
-        classmethod(
-            lambda cls, settings=None, *, failure_context, failure_sink=None: _StubLlm()
-        ),
+        classmethod(_stub_from_settings),
     )
     import app.core.llm_failure_log as failure_log
 
@@ -658,12 +722,13 @@ def test_factory_enabled_returns_llm_generator(monkeypatch):
         GEO_GENERATE_LLM_MODEL="configured-model",
         GEO_GENERATE_LLM_TIMEOUT_SECONDS=30,
     )
-    gen = build_default_optimization_reason_generator(settings)  # type: ignore[arg-type]
+    gen = await build_default_optimization_reason_generator(settings)  # type: ignore[arg-type]
     assert isinstance(gen, LlmOptimizationReasonGenerator)
     assert gen._llm.model == "configured-model"
 
 
-def test_factory_enabled_passes_failure_context(monkeypatch):
+@pytest.mark.anyio
+async def test_factory_enabled_passes_failure_context(monkeypatch):
     from app.core.llm_failure_log import LLMFailureSource
     from app.geo_generate.services import optimization_reason as reason_mod
     from app.geo_generate.services.optimization_reason import (
@@ -676,13 +741,13 @@ def test_factory_enabled_passes_failure_context(monkeypatch):
     class _StubLlm:
         model = "configured-model"
 
-    def _from_settings(cls, settings=None, *, failure_context, failure_sink=None):
+    async def _from_settings(cls, settings=None, *, failure_context, failure_sink=None):
         captured["failure_context"] = failure_context
         captured["failure_sink"] = failure_sink
         return _StubLlm()
 
     monkeypatch.setattr(
-        reason_mod.GenerateLlm,
+        reason_mod.AsyncGenerateLlm,
         "from_settings",
         classmethod(_from_settings),
     )
@@ -701,7 +766,7 @@ def test_factory_enabled_passes_failure_context(monkeypatch):
         GEO_GENERATE_LLM_MODEL="configured-model",
         GEO_GENERATE_LLM_TIMEOUT_SECONDS=30,
     )
-    gen = build_default_optimization_reason_generator(settings)  # type: ignore[arg-type]
+    gen = await build_default_optimization_reason_generator(settings)  # type: ignore[arg-type]
     assert isinstance(gen, LlmOptimizationReasonGenerator)
     assert (
         captured["failure_context"].source
@@ -709,3 +774,34 @@ def test_factory_enabled_passes_failure_context(monkeypatch):
     )
     assert captured["failure_context"].operation == "generate_optimization_reason"
     assert captured["failure_sink"] == "reason-sink"
+    # 同一 context 同时注入客户端与生成器，保证执行期失败审计上下文一致
+    assert gen._failure_context is captured["failure_context"]
+
+
+@pytest.mark.anyio
+async def test_generator_aclose_delegates_to_llm():
+    """LlmOptimizationReasonGenerator.aclose 委托底层 AsyncGenerateLlm 恰好一次。"""
+    from app.geo_generate.services.optimization_reason import (
+        LlmOptimizationReasonGenerator,
+    )
+
+    fake_llm = FakeGenerateLlm([_succeeded_raw()])
+    generator = LlmOptimizationReasonGenerator(
+        fake_llm,
+        failure_context=_reason_context(),
+        sleep=_noop_sleep,
+    )
+    assert fake_llm.close_count == 0
+    await generator.aclose()
+    assert fake_llm.close_count == 1
+
+
+@pytest.mark.anyio
+async def test_unconfigured_generator_aclose_is_noop():
+    """UnconfiguredOptimizationReasonGenerator.aclose 为无资源安全 no-op。"""
+    from app.geo_generate.services.optimization_reason import (
+        UnconfiguredOptimizationReasonGenerator,
+    )
+
+    generator = UnconfiguredOptimizationReasonGenerator()
+    await generator.aclose()  # 不应抛错

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
+from typing import Any
 
+import httpx
 import pytest
 
 from app.geo_generate.agents.fetch_security import FetchSecurityError, UrlSecurityPolicy
+from app.geo_generate.agents.fetch_tool import TieredUrlFetcher
 
 Resolver = Callable[[str], Awaitable[Sequence[str]]]
 
@@ -121,5 +124,120 @@ def test_allows_public_https_target() -> None:
         policy = UrlSecurityPolicy(allowed_urls={url}, resolver=public_resolver)
         await policy.validate_allowed_url(url)
         await policy.validate_network_target(url)
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 两级抓取的 Playwright 不可用映射（Task 7）
+# ---------------------------------------------------------------------------
+
+
+class _BrokenPlaywrightRuntime:
+    """模拟 run 级 Playwright 初始化/渲染不可用：抛普通异常。"""
+
+    def __init__(self, error: BaseException) -> None:
+        self._error = error
+        self.rendered_urls: list[str] = []
+
+    async def render_html(self, url: str) -> Any:
+        self.rendered_urls.append(url)
+        raise self._error
+
+
+def _make_tiered_fetcher(
+    runtime: Any,
+    http_client: httpx.AsyncClient,
+) -> TieredUrlFetcher:
+    """组装两级抓取器：共享测试提供的 MockTransport client 与安全策略。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/a":
+            return httpx.Response(
+                200,
+                text="<article>正文A</article>",
+                headers={"content-type": "text/html; charset=utf-8"},
+            )
+        return httpx.Response(
+            200,
+            text="",
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+
+    policy = UrlSecurityPolicy(
+        allowed_urls={"https://example.com/a", "https://example.com/b"},
+        resolver=public_resolver,
+    )
+    return TieredUrlFetcher(
+        http_client=http_client,
+        playwright_runtime=runtime,
+        security_policy=policy,
+    )
+
+
+URL_HTTPX_OK = "https://example.com/a"
+URL_NEEDS_FALLBACK = "https://example.com/b"
+
+
+def test_playwright_unavailable_maps_to_fallback_outcome() -> None:
+    """Playwright runtime 初始化/渲染不可用 → fallback_error=playwright_unavailable。
+
+    httpx 已成功的 URL 不受影响（不进入 Playwright 路径、不触碰 runtime）；
+    需要 fallback 的 URL 明确映射为 fallback outcome，不伪造成 httpx 失败。
+    """
+
+    async def _run() -> None:
+        runtime = _BrokenPlaywrightRuntime(RuntimeError("chromium launch failed"))
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda request: (
+                    httpx.Response(
+                        200,
+                        text="<article>正文A</article>",
+                        headers={"content-type": "text/html; charset=utf-8"},
+                    )
+                    if request.url.path == "/a"
+                    else httpx.Response(
+                        200,
+                        text="",
+                        headers={"content-type": "text/html; charset=utf-8"},
+                    )
+                )
+            ),
+            follow_redirects=False,
+        ) as client:
+            fetcher = _make_tiered_fetcher(runtime, client)
+            ok = await fetcher.fetch_once(URL_HTTPX_OK)
+            fallback = await fetcher.fetch_once(URL_NEEDS_FALLBACK)
+
+        assert ok.ok is True and ok.method == "trafilatura"
+        # httpx 成功 URL 不触碰 Playwright；只有需要 fallback 的 URL 走渲染
+        assert URL_HTTPX_OK not in runtime.rendered_urls
+        assert runtime.rendered_urls == [URL_NEEDS_FALLBACK]
+        assert fallback.ok is False
+        assert fallback.primary_error == "extract_failed"
+        assert fallback.fallback_error == "playwright_unavailable"
+
+    asyncio.run(_run())
+
+
+def test_cancelled_error_propagates_through_playwright_fallback() -> None:
+    """Playwright 回退路径不得把 asyncio.CancelledError 转成 playwright_unavailable。"""
+
+    async def _run() -> None:
+        runtime = _BrokenPlaywrightRuntime(asyncio.CancelledError())
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200,
+                    text="",
+                    headers={"content-type": "text/html; charset=utf-8"},
+                )
+            ),
+            follow_redirects=False,
+        ) as client:
+            fetcher = _make_tiered_fetcher(runtime, client)
+            with pytest.raises(asyncio.CancelledError):
+                await fetcher.fetch_once(URL_NEEDS_FALLBACK)
 
     asyncio.run(_run())

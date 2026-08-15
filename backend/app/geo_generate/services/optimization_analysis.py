@@ -605,14 +605,23 @@ def claim_analysis(db: Session, analysis_id: int) -> OptimizationAnalysis | None
     )
 
 
-def fail_analysis(db: Session, analysis_id: int, error_summary: dict) -> None:
-    """写 failed / error_summary JSON / completed_at；不写 issue。"""
-    analysis = analysis_repo.get_by_id(db, analysis_id)
-    if analysis is None:
-        return
-    analysis_repo.update_analysis_fields(
+def fail_analysis(
+    db: Session,
+    analysis_id: int,
+    error_summary: dict,
+    *,
+    expected_started_at: datetime,
+) -> bool:
+    """条件写 failed / error_summary JSON / completed_at；不写 issue。
+
+    带 claim 守卫：仅当批次仍由本次认领持有（running 且 started_at 一致）时
+    落终态，避免长时间 await 后覆盖其他执行者的新终态（SPEC §8.1）。
+    返回是否实际写入；未命中时调用方应回滚本次业务写入。
+    """
+    return analysis_repo.finalize_analysis_guarded(
         db,
-        analysis,
+        analysis_id,
+        expected_started_at=expected_started_at,
         status="failed",
         error_summary=error_summary,
         completed_at=now_store(),
@@ -635,23 +644,31 @@ def fail_pending_analysis(db: Session, analysis_id: int, error_summary: dict) ->
 
 def publish_succeeded(
     db: Session,
-    analysis: OptimizationAnalysis,
+    analysis_id: int,
     *,
+    expected_started_at: datetime,
     monitor_run_ids: Sequence[int],
     issues: Sequence[dict],
     reason_model: str | None,
-) -> None:
-    """同短事务写入 issues（可空）并标记批次 succeeded。"""
-    if issues:
-        issue_repo.create_issues(db, list(issues))
-    analysis_repo.update_analysis_fields(
+) -> bool:
+    """同短事务写入 issues（可空）并标记批次 succeeded。
+
+    带 claim 守卫（SPEC §8.1）：先 CAS 置 succeeded，命中后才写 issues——
+    失去 claim 时不得残留任何 issue 行；返回是否实际发布。
+    """
+    if not analysis_repo.finalize_analysis_guarded(
         db,
-        analysis,
-        monitor_run_ids=list(monitor_run_ids),
+        analysis_id,
+        expected_started_at=expected_started_at,
         status="succeeded",
+        monitor_run_ids=list(monitor_run_ids),
         completed_at=now_store(),
         reason_model=reason_model,
-    )
+    ):
+        return False
+    if issues:
+        issue_repo.create_issues(db, list(issues))
+    return True
 
 
 def _sanitize_error_summary(exc: BaseException) -> str:
@@ -813,13 +830,13 @@ def _build_reason_context(
     }
 
 
-def run_analysis_pipeline(
+async def run_analysis_pipeline(
     session_factory: Callable[[], Session],
     analysis_id: int,
     *,
     reason_generator: OptimizationReasonGenerator | None = None,
 ) -> str:
-    """认领 → 事务外范围/判定/证据/理由 → 短事务原子发布或失败收尾。
+    """认领 → 事务外范围/判定/证据/理由（async）→ 短事务原子发布或失败收尾。
 
     返回 ``succeeded`` / ``failed`` / ``skipped``，供 Actor 按真实业务结果打日志。
     """
@@ -876,7 +893,12 @@ def run_analysis_pipeline(
             )
             db = session_factory()
             try:
-                fail_analysis(db, analysis_id, summary)
+                fail_analysis(
+                    db,
+                    analysis_id,
+                    summary,
+                    expected_started_at=claimed.started_at,
+                )
                 db.commit()
             except Exception:
                 db.rollback()
@@ -916,7 +938,8 @@ def run_analysis_pipeline(
                     return "skipped"
                 publish_succeeded(
                     db,
-                    analysis,
+                    analysis_id,
+                    expected_started_at=claimed.started_at,
                     monitor_run_ids=scope.monitor_run_ids,
                     issues=[],
                     reason_model=None,
@@ -946,84 +969,94 @@ def run_analysis_pipeline(
         finally:
             db.close()
 
+        # 仅当流水线自建默认生成器时负责关闭（注入的生成器由调用方持有并关闭）。
+        # SPEC §5.2/§13：边界创建的 AsyncGenerateLlm 必须在同一事件循环内恰好关闭一次。
+        built_default = False
         if generator is None:
-            generator = build_default_optimization_reason_generator()
+            built_default = True
+            generator = await build_default_optimization_reason_generator()
 
-        db = session_factory()
+        # try/finally 覆盖「构建之后 → 发布之前」：证据加载或生成循环任何一步抛错，
+        # 自建默认生成器都必须关闭（构建本身保持在 try 外，构建抛错不会走到 finally）。
         try:
-            evidence_bundle = load_optimization_reason_evidence(
-                db,
-                project_id=meta_project_id,
-                target_brand_id=meta_target_brand_id,
-                monitor_run_ids=scope.monitor_run_ids,
-                prompt_ids=[item.prompt_id for item in evaluated_issues],
-            )
-        finally:
-            db.close()
-
-        analyzed_at = now_store()
-        issue_rows: list[dict] = []
-        reason_model: str | None = None
-        reason_total = len(evaluated_issues)
-        reason_passed = 0
-        logger.info(
-            "[优化分析] 理由生成开始 analysis_id=%s 总数=%s",
-            analysis_id,
-            reason_total,
-        )
-
-        # SPEC：多问题理由按 prompt_id ASC 串行；评价顺序仍为 sort_order ASC, id ASC。
-        for evaluated in sorted(
-            evaluated_issues, key=lambda item: int(item.prompt_id)
-        ):
+            db = session_factory()
             try:
-                context = _build_reason_context(
-                    analysis_id=meta_analysis_id,
+                evidence_bundle = load_optimization_reason_evidence(
+                    db,
                     project_id=meta_project_id,
                     target_brand_id=meta_target_brand_id,
-                    evaluated=evaluated,
                     monitor_run_ids=scope.monitor_run_ids,
-                    period_start=scope.period_start,
-                    period_end=scope.period_end,
-                    evidence_bundle=evidence_bundle,
+                    prompt_ids=[item.prompt_id for item in evaluated_issues],
                 )
-                optimization_reason, reason_prompt, model = generator.generate(
-                    context
-                )
-                if reason_model is None:
-                    reason_model = model
-                elif model != reason_model:
-                    raise OptimizationReasonGenerationError(
-                        "优化理由批次模型不一致"
-                    )
-                issue_rows.append(
-                    _build_issue_row(
+            finally:
+                db.close()
+
+            analyzed_at = now_store()
+            issue_rows: list[dict] = []
+            reason_model: str | None = None
+            reason_total = len(evaluated_issues)
+            reason_passed = 0
+            logger.info(
+                "[优化分析] 理由生成开始 analysis_id=%s 总数=%s",
+                analysis_id,
+                reason_total,
+            )
+
+            # SPEC：多问题理由按 prompt_id ASC 串行；评价顺序仍为 sort_order ASC, id ASC。
+            for evaluated in sorted(
+                evaluated_issues, key=lambda item: int(item.prompt_id)
+            ):
+                try:
+                    context = _build_reason_context(
                         analysis_id=meta_analysis_id,
                         project_id=meta_project_id,
-                        tenant_id=meta_tenant_id,
+                        target_brand_id=meta_target_brand_id,
                         evaluated=evaluated,
-                        optimization_reason=optimization_reason,
-                        reason_prompt=reason_prompt,
-                        analyzed_at=analyzed_at,
+                        monitor_run_ids=scope.monitor_run_ids,
+                        period_start=scope.period_start,
+                        period_end=scope.period_end,
+                        evidence_bundle=evidence_bundle,
                     )
-                )
-                reason_passed += 1
-            except Exception as exc:
-                raise OptimizationReasonGenerationError(
-                    format_reason_batch_failure_summary(
-                        exc,
-                        passed=reason_passed,
-                        total=reason_total,
-                        failed_prompt_id=int(evaluated.prompt_id),
+                    optimization_reason, reason_prompt, model = await generator.generate(
+                        context
                     )
-                ) from exc
+                    if reason_model is None:
+                        reason_model = model
+                    elif model != reason_model:
+                        raise OptimizationReasonGenerationError(
+                            "优化理由批次模型不一致"
+                        )
+                    issue_rows.append(
+                        _build_issue_row(
+                            analysis_id=meta_analysis_id,
+                            project_id=meta_project_id,
+                            tenant_id=meta_tenant_id,
+                            evaluated=evaluated,
+                            optimization_reason=optimization_reason,
+                            reason_prompt=reason_prompt,
+                            analyzed_at=analyzed_at,
+                        )
+                    )
+                    reason_passed += 1
+                except Exception as exc:
+                    raise OptimizationReasonGenerationError(
+                        format_reason_batch_failure_summary(
+                            exc,
+                            passed=reason_passed,
+                            total=reason_total,
+                            failed_prompt_id=int(evaluated.prompt_id),
+                        )
+                    ) from exc
 
-        logger.info(
-            "[优化分析] 理由生成完成 analysis_id=%s 成功数=%s/%s",
-            analysis_id,
-            reason_passed,
-            reason_total,
-        )
+            logger.info(
+                "[优化分析] 理由生成完成 analysis_id=%s 成功数=%s/%s",
+                analysis_id,
+                reason_passed,
+                reason_total,
+            )
+        finally:
+            if built_default:
+                await generator.aclose()
 
         db = session_factory()
         try:
@@ -1032,7 +1065,8 @@ def run_analysis_pipeline(
                 return "skipped"
             publish_succeeded(
                 db,
-                analysis,
+                analysis_id,
+                expected_started_at=claimed.started_at,
                 monitor_run_ids=scope.monitor_run_ids,
                 issues=issue_rows,
                 reason_model=reason_model,
@@ -1058,7 +1092,12 @@ def run_analysis_pipeline(
         )
         db = session_factory()
         try:
-            fail_analysis(db, analysis_id, summary)
+            fail_analysis(
+                db,
+                analysis_id,
+                summary,
+                expected_started_at=claimed.started_at,
+            )
             db.commit()
         except Exception:
             db.rollback()

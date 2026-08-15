@@ -18,13 +18,19 @@
    重复），互为包含但归一化标题不同的变体可补入，直到凑满 N 或
    耗尽被拒列表。输出保持排序顺序。
 3. select_k < 1 时 raise ValueError。
-4. 函数无 IO，不修改入参；返回选中项的 dict 副本（保留额外键）。
+4. 函数无 IO，不修改入参；返回 ``SelectedComboUrl`` 值对象列表：
+   selection_rank 在排序/去重/回填完成后按最终顺序从 0 连续递增，
+   normalized_url 从快照保留（为空时回退 raw URL），value 为
+   ComboUrlInput（预算阶段不再二次排序，直接用该顺序从尾部淘汰）。
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
+
+from app.geo_generate.agents.skeleton_agent import ComboUrlInput
 
 # 标题近重复归一化时移除的字符：空白 + 常见标点 + 括号。
 # 覆盖：逗号句号、感叹问号、分号冒号、引号（半角/全角）、
@@ -54,14 +60,29 @@ def _is_near_duplicate(norm: str, seen: set[str]) -> bool:
     return any(norm == s or norm in s or s in norm for s in seen)
 
 
+@dataclass(frozen=True, slots=True)
+class SelectedComboUrl:
+    """选择完成后的稳定 URL 值对象（SPEC §11）。
+
+    - ``selection_rank``：唯一优先级，按最终输出顺序从 0 连续递增；
+      抓取、prompt 与预算淘汰都以此顺序为准，预算阶段不得二次排序。
+    - ``normalized_url``：选择决胜键快照；为空时在选择阶段回退 raw URL。
+    - ``value``：进入 prompt 的 ComboUrlInput（不可变）。
+    """
+
+    selection_rank: int
+    normalized_url: str
+    value: ComboUrlInput
+
+
 def combo_url_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
     """SPEC §5 六级排序键；缺失字段按等价默认值参与排序。
 
     citation_count 缺省 0、ai_platform_counts 缺省 {}、
     quoted_texts 缺省 []、normalized_url 缺省用 url。
 
-    公开导出供预算淘汰（skeleton_context_budget）复用，
-    保证淘汰顺序与选择排序一致（单一事实来源）。
+    选择排序的唯一事实来源（单一实现）；预算模块不导入本函数，
+    只按选择输出顺序从尾部淘汰。
     """
     citation_count = item.get("citation_count") or 0
     platforms = item.get("ai_platform_counts") or {}
@@ -133,12 +154,13 @@ def select_combo_urls(
     urls: Sequence[Mapping[str, Any]],
     *,
     select_k: int,
-) -> list[dict[str, Any]]:
+) -> list[SelectedComboUrl]:
     """从 combo 快照中选出最多 select_k 条 URL（SPEC §5）。
 
     第一遍按排序选入，每近重复组保留排序最高者；若不足 select_k，
     回填被拒条目中归一化标题与已入选集合不同的变体（完全相同者排除）。
-    返回选中项的 dict 副本，顺序即排序顺序。
+    排序/去重/回填完成后，按最终顺序生成从 0 连续递增的 selection_rank，
+    返回 ``SelectedComboUrl`` 值对象列表（顺序即最终优先级）。
     """
     if select_k < 1:
         raise ValueError(f"select_k 必须 >= 1，收到 {select_k}")
@@ -158,5 +180,20 @@ def select_combo_urls(
             )
         )
 
-    # 输出保持排序顺序（去重后按索引升序）
-    return [dict(sorted_items[i]) for i in sorted(set(chosen))]
+    # 输出保持排序顺序（去重后按索引升序）；此时才生成连续 rank
+    ordered = [sorted_items[i] for i in sorted(set(chosen))]
+    return [
+        SelectedComboUrl(
+            selection_rank=rank,
+            # normalized_url 从快照保留；为空时只在此处回退 raw URL
+            normalized_url=str(item.get("normalized_url") or item.get("url") or ""),
+            value=ComboUrlInput(
+                url=item["url"],
+                title=item.get("title"),
+                citation_count=int(item.get("citation_count") or 0),
+                ai_platform_counts=dict(item.get("ai_platform_counts") or {}),
+                quoted_texts=list(item.get("quoted_texts") or ()),
+            ),
+        )
+        for rank, item in enumerate(ordered)
+    ]

@@ -18,16 +18,16 @@ def get_oss_deleter():
 
 
 def get_generate_llm_factory():
-    """返回懒工厂：按调用上下文构建 GenerateLlm；测试可覆盖为 Fake。
+    """返回异步懒工厂：按调用上下文构建 AsyncGenerateLlm；测试可覆盖为 Fake。
 
     不在 Depends 阶段调用 from_settings，配置缺失在服务内记录失败并映射
     50340 / 任务 failed，避免未配置时无关接口（如素材删除）不可用。
     """
     from app.core.llm_failure_log import LLMCallContext, build_llm_failure_sink
-    from app.geo_generate.services.llm import GenerateLlm
+    from app.geo_generate.services.llm import AsyncGenerateLlm
 
-    def _build(context: LLMCallContext) -> GenerateLlm:
-        return GenerateLlm.from_settings(
+    async def _build(context: LLMCallContext) -> AsyncGenerateLlm:
+        return await AsyncGenerateLlm.from_settings(
             failure_context=context,
             failure_sink=build_llm_failure_sink(),
         )

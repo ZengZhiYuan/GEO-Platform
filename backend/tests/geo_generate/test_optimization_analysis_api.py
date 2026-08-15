@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 
 from app.core.exceptions import BusinessException
 from app.geo_generate.models import OptimizationAnalysis
+from app.geo_generate.services.async_boundary import run_async_from_sync
 from app.geo_generate.services.optimization_analysis import run_analysis_pipeline
 from tests.geo_generate.optimization_analysis_factories import seed_project_graph
 
@@ -127,7 +128,7 @@ def test_manual_run_no_eligible_run_ends_failed(client, db, session_factory, mon
     assert body["code"] == 0
     analysis_id = body["data"]["id"]
 
-    run_analysis_pipeline(session_factory, analysis_id)
+    run_async_from_sync(lambda: run_analysis_pipeline(session_factory, analysis_id))
 
     db.expire_all()
     row = db.get(OptimizationAnalysis, analysis_id)

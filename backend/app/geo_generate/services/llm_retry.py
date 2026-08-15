@@ -1,4 +1,4 @@
-"""生成域统一 LLM transport retry helper。
+"""生成域统一 LLM transport retry helper（只接受异步 operation）。
 
 只处理现有 ``GenerateLlmError.retryable=True`` 的错误（timeout / connection / 429 / 5xx）；
 4xx、空响应、parse_error 等非 retryable 错误不做 transport retry。
@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
@@ -19,25 +18,24 @@ T = TypeVar("T")
 
 
 async def run_llm_with_transport_retry(
-    operation: Callable[[], Awaitable[T]] | Callable[[], T],
+    operation: Callable[[], Awaitable[T]],
     *,
     max_attempts: int,
     base_delay_seconds: float = 2.0,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> T:
-    """在 ``max_attempts`` 次实际请求预算内执行 LLM 调用并按指数退避重试。
+    """在 ``max_attempts`` 次实际请求预算内执行异步 LLM 调用并按指数退避重试。
 
-    - 同步与异步 operation 均支持：调用后按返回值是否为 awaitable 统一 await。
-    - retryable 的 ``GenerateLlmError`` 在预算内重试；非 retryable 错误与
-      无关异常立即抛出，不重试。
+    - 只接受返回 awaitable 的 operation；每次重试都重新调用 operation。
+    - retryable 的 ``GenerateLlmError`` 在预算内重试；非 retryable 错误、
+      ``CancelledError`` 等 BaseException 与无关异常立即抛出，不重试。
     - 超过预算抛最后一次异常。
     """
+    if max_attempts < 1:
+        raise ValueError("max_attempts 必须 >= 1")
     for attempt in range(1, max_attempts + 1):
         try:
-            result = operation()
-            if inspect.isawaitable(result):
-                result = await result
-            return result
+            return await operation()
         except GenerateLlmError as exc:
             if not exc.retryable or attempt >= max_attempts:
                 raise

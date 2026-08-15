@@ -21,6 +21,7 @@ from app.geo_generate.schemas.competitors import (
     CompetitorUpdate,
 )
 from app.geo_generate.services import competitors as competitor_service
+from app.geo_generate.services.async_boundary import run_async_from_sync
 
 router = APIRouter()
 
@@ -105,8 +106,10 @@ def generate_competitor_aliases(
     db: Session = Depends(get_db),
     llm_factory=Depends(get_generate_llm_factory),
 ) -> dict:
-    result = competitor_service.generate_competitor_aliases(
-        db, project_id=project_id, payload=payload, llm_factory=llm_factory
+    result = run_async_from_sync(
+        lambda: competitor_service.generate_competitor_aliases(
+            db, project_id=project_id, payload=payload, llm_factory=llm_factory
+        )
     )
     return success(result.model_dump(mode="json"))
 

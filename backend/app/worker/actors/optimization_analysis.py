@@ -12,6 +12,7 @@ import dramatiq
 
 from app.core.database import SessionLocal
 from app.core.timezone import now_store
+from app.geo_generate.services.async_boundary import run_async_from_sync
 from app.geo_generate.services.optimization_analysis import (
     enqueue_weekly_batch,
     run_analysis_pipeline,
@@ -60,10 +61,17 @@ def run_optimization_analysis_batch() -> dict:
 
 @dramatiq.actor(queue_name="optimization_analysis", max_retries=0)
 def analyze_optimization_analysis(analysis_id: int) -> None:
-    """消费单项目分析：流水线内延迟构建默认理由生成器（生产路径）。"""
+    """消费单项目分析：流水线内延迟构建默认理由生成器（生产路径）。
+
+    保持同步 def：每消费一条消息恰好经一次 ``run_async_from_sync`` 边界
+    进入 async 流水线，避免在消息处理线程内残留事件循环。
+    """
     try:
-        outcome = run_analysis_pipeline(
-            session_factory=_open_session, analysis_id=analysis_id
+        outcome = run_async_from_sync(
+            lambda: run_analysis_pipeline(
+                session_factory=_open_session,
+                analysis_id=analysis_id,
+            )
         )
         if outcome == "failed":
             # 业务失败已由流水线落库；勿误报 succeeded（对齐 FEATURE 2026-08-11）

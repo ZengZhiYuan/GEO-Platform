@@ -295,6 +295,43 @@ def finalize_run(
     return run
 
 
+def finalize_run_guarded(
+    db: Session,
+    *,
+    run_id: int,
+    expected_started_at: datetime,
+    status: str,
+    counters: dict[str, int],
+    completed_at: datetime,
+    error_summary: dict | None = None,
+) -> bool:
+    """条件终态写（CAS）：仅当 run 仍由本次认领持有（status='running' 且
+    started_at 与认领时一致）时更新终态字段。返回是否实际写入。
+
+    长时间 await 后其他执行者可能已停止/回收/改写该 run；命中条件失败时
+    不得覆盖新终态，调用方必须回滚本次业务写入（SPEC §8.1 终态守卫）。
+    """
+    unknown = set(counters) - _ALLOWED_COUNTER_FIELDS
+    if unknown:
+        raise ValueError(f"unsupported finalize counters: {sorted(unknown)}")
+    result = db.execute(
+        update(SkeletonAnalysisRun)
+        .where(
+            SkeletonAnalysisRun.id == run_id,
+            SkeletonAnalysisRun.status == "running",
+            SkeletonAnalysisRun.started_at == expected_started_at,
+        )
+        .values(
+            status=status,
+            completed_at=completed_at,
+            error_summary=error_summary,
+            **counters,
+        )
+    )
+    db.flush()
+    return int(result.rowcount or 0) == 1
+
+
 def _validate_fetch_outcome(outcome: FetchOutcomeUpdate) -> None:
     if outcome.status == "succeeded":
         if not outcome.method:

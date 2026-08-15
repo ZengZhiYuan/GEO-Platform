@@ -246,7 +246,7 @@ def test_delete_material_sync_rebuild_success(
     assert victim.deleted_at is not None
     fake_oss.delete.assert_called_once_with(oss_id=victim.oss_id)
     fake_llm.generate_text.assert_called_once()
-    assert "剩余素材全文：保留内容。" in fake_llm.generate_text.call_args.kwargs["user_prompt"]
+    assert "剩余素材全文：保留内容。" in fake_llm.generate_text.call_args.args[0].user_prompt
     items = db.scalars(select(BrandKbItem)).all()
     assert len(items) == len(KNOWLEDGE_TEMPLATE)
     assert all(item.status == "active" for item in items)
@@ -852,8 +852,9 @@ def test_delete_material_vector_delete_failure_skips_rebuild(
     )
 
 
-def test_material_deleted_rebuild_failure_records_task_context(db, ready_material):
-    from unittest.mock import Mock
+@pytest.mark.anyio
+async def test_material_deleted_rebuild_failure_records_task_context(db, ready_material):
+    from unittest.mock import AsyncMock
 
     from app.core.llm_failure_log import LLMFailureSource
     from app.geo_generate.services.knowledge import execute_material_deleted_rebuild
@@ -861,13 +862,13 @@ def test_material_deleted_rebuild_failure_records_task_context(db, ready_materia
 
     captured_contexts = []
 
-    def _failing_factory(context):
+    async def _failing_factory(context):
         captured_contexts.append(context)
-        llm = Mock()
+        llm = AsyncMock()
         llm.generate_text.side_effect = GenerateLlmError("boom")
         return llm
 
-    task = execute_material_deleted_rebuild(
+    task = await execute_material_deleted_rebuild(
         db,
         project_id=ready_material.project_id,
         brand_id=ready_material.brand_id,
@@ -885,3 +886,49 @@ def test_material_deleted_rebuild_failure_records_task_context(db, ready_materia
     assert context.biz_id == str(task.id)
     assert context.project_id == ready_material.project_id
     assert context.tenant_id == task.tenant_id
+
+
+@pytest.mark.anyio
+async def test_material_deleted_rebuild_llm_runs_outside_db_transaction(
+    db, ready_material
+):
+    """删除重建路径同样走异步工厂：LLM 执行期间不得持有数据库事务。"""
+    from unittest.mock import AsyncMock
+
+    from app.geo_generate.services.knowledge import execute_material_deleted_rebuild
+    from app.geo_generate.services.prompts import AI_SUMMARIZE_SYSTEM_PROMPT
+
+    saw_open_txn = {"value": False}
+    seen_prompts = []
+
+    async def _generate_text(request, *, failure_context):
+        if db.in_transaction():
+            saw_open_txn["value"] = True
+        seen_prompts.append(request.system_prompt)
+        return render_knowledge_markdown(
+            KNOWLEDGE_TEMPLATE,
+            {leaf.kb_key: f"AI-{leaf.title}" for leaf in KNOWLEDGE_TEMPLATE},
+        )
+
+    llm = AsyncMock()
+    llm.generate_text.side_effect = _generate_text
+    llm.report_business_failure = AsyncMock()
+    llm.aclose = AsyncMock()
+
+    async def _factory(context):
+        return llm
+
+    task = await execute_material_deleted_rebuild(
+        db,
+        project_id=ready_material.project_id,
+        brand_id=ready_material.brand_id,
+        trigger_id=ready_material.id,
+        source_material_ids=[ready_material.id],
+        input_hash="e" * 64,
+        llm_factory=_factory,
+    )
+
+    assert task.status == "success"
+    llm.generate_text.assert_awaited_once()
+    assert seen_prompts == [AI_SUMMARIZE_SYSTEM_PROMPT]
+    assert saw_open_txn["value"] is False

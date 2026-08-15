@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import httpx
+import pytest
 
 from app.geo_generate.agents import fetch_tool as fetch_tool_mod
 from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
@@ -163,5 +164,64 @@ def test_both_levels_fail_skips_url() -> None:
         assert result.ok is False and result.method is None
         assert result.primary_error == "timeout"
         assert result.fallback_error == "playwright_timeout"
+
+    asyncio.run(_run())
+
+
+def test_playwright_extract_error_propagates_not_unavailable(monkeypatch) -> None:
+    """审查 P1-6：渲染成功但正文抽取器抛异常，不得误报 playwright_unavailable。
+
+    抽取异常是单 URL 抓取业务失败，应向外传播；经 fetch_url_safely 统一映射
+    为 fetch_failed，与 httpx 主路径抽取异常分类一致。
+    """
+    calls: list[str] = []
+
+    def fake_extract(html: str, *, quoted_texts=()):
+        calls.append("called")
+        # 第一次（httpx 主路径）返回 None 强制走 Playwright 回退
+        if len(calls) == 1:
+            return None
+        raise RuntimeError("body extractor crashed")
+
+    monkeypatch.setattr(fetch_tool_mod, "extract_article_body", fake_extract)
+
+    async def _run() -> None:
+        fetcher = make_fetcher(
+            raw_html="<article>正文</article>",
+            playwright=FakePlaywrightRuntime(rendered_html="<article>渲染后正文</article>"),
+        )
+        # 直接调用：抽取异常向外传播，不降级为 playwright_unavailable
+        with pytest.raises(RuntimeError, match="body extractor crashed"):
+            await fetcher.fetch_once(URL)
+        # 经统一安全包装：映射为 fetch_failed，而非 playwright_unavailable
+        outcome = await fetch_tool_mod.fetch_url_safely(
+            fetcher, url=URL, quoted_texts=()
+        )
+        assert outcome.ok is False
+        assert outcome.primary_error == "fetch_failed"
+        assert outcome.fallback_error is None
+
+    asyncio.run(_run())
+
+
+def test_playwright_extract_empty_still_maps_extract_failed(monkeypatch) -> None:
+    """渲染成功且抽取返回 None：仍映射为 fallback 抽取失败语义（无回归）。"""
+    monkeypatch.setattr(
+        fetch_tool_mod,
+        "extract_article_body",
+        lambda html, quoted_texts=(): None,
+    )
+
+    async def _run() -> None:
+        fetcher = make_fetcher(
+            raw_html="",
+            playwright=FakePlaywrightRuntime(rendered_html="<article>渲染后正文</article>"),
+        )
+        outcome = await fetch_tool_mod.fetch_url_safely(
+            fetcher, url=URL, quoted_texts=()
+        )
+        assert outcome.ok is False
+        assert outcome.primary_error == "extract_failed"
+        assert outcome.fallback_error == "playwright_extract_failed"
 
     asyncio.run(_run())

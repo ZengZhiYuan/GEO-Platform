@@ -16,6 +16,7 @@ from app.geo_generate.api.deps import get_generate_llm_factory
 from app.geo_generate.schemas.knowledge import KnowledgeMarkdownUpdate
 from app.geo_generate.schemas.tasks import AiSummaryAccepted, AiSummaryCreate
 from app.geo_generate.services import knowledge as knowledge_service
+from app.geo_generate.services.async_boundary import run_async_from_sync
 
 router = APIRouter()
 
@@ -59,11 +60,13 @@ def create_ai_summary(
     db: Session = Depends(get_db),
     llm_factory=Depends(get_generate_llm_factory),
 ) -> dict:
-    task = knowledge_service.execute_ai_summary(
-        db,
-        project_id=project_id,
-        material_ids=payload.material_ids,
-        llm_factory=llm_factory,
+    task = run_async_from_sync(
+        lambda: knowledge_service.execute_ai_summary(
+            db,
+            project_id=project_id,
+            material_ids=payload.material_ids,
+            llm_factory=llm_factory,
+        )
     )
     db.refresh(task)
     return success(

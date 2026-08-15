@@ -32,10 +32,8 @@ nh3>=0.2,<1
 reportlab>=4.2,<5
 # HTML->PDF 主路径：Chromium/Playwright；浏览器二进制由 Dockerfile 安装，不在运行期联网下载
 playwright==1.61.0
-# 信源骨架分析：原始 HTML 正文抽取；Agent ChatOpenAI
+# 信源骨架分析：原始 HTML 正文抽取（Agent LLM 走生成域 AsyncGenerateLlm）
 trafilatura>=1.9,<3
-# langchain-openai>=1.2 依赖 openai>=2，与本仓库 openai>=1.40,<2 冲突；钉在 1.1.x
-langchain-openai>=1.0,<1.2
 # 对话记录等业务导出 xlsx（带表头样式）
 openpyxl>=3.1,<4
 xlrd>=2.0,<3

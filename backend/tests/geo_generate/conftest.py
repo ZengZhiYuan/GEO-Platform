@@ -35,8 +35,8 @@ def fake_oss(client):
 
 @pytest.fixture
 def fake_llm(client):
-    """注入 Fake GenerateLlm 懒工厂；默认返回含全部模板标题的整份 md。"""
-    from unittest.mock import Mock
+    """注入 Fake AsyncGenerateLlm 懒工厂；默认返回含全部模板标题的整份 md。"""
+    from unittest.mock import AsyncMock
 
     from app.geo_generate.api.deps import get_generate_llm_factory
     from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
@@ -46,14 +46,18 @@ def fake_llm(client):
     content_by_key = {
         leaf.kb_key: f"AI-{leaf.title}" for leaf in KNOWLEDGE_TEMPLATE
     }
-    llm = Mock()
-    llm.generate_text = Mock(
+    llm = AsyncMock()
+    llm.generate_text = AsyncMock(
         return_value=render_knowledge_markdown(KNOWLEDGE_TEMPLATE, content_by_key)
     )
-    # 覆盖返回懒工厂（外层无参），避免 FastAPI 把 factory 的 context 参数分析成 query 参数
-    app.dependency_overrides[get_generate_llm_factory] = lambda: (
-        lambda context: llm
-    )
+    llm.report_business_failure = AsyncMock()
+    llm.aclose = AsyncMock()
+
+    async def _factory(context):
+        return llm
+
+    # 覆盖返回异步懒工厂（外层无参），避免 FastAPI 把 factory 的 context 参数分析成 query 参数
+    app.dependency_overrides[get_generate_llm_factory] = lambda: _factory
     return llm
 
 

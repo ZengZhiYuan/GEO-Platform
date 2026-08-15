@@ -18,10 +18,10 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
-import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -33,7 +33,12 @@ if str(_BACKEND_ROOT) not in sys.path:
 
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
-from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
+from app.geo_generate.services.async_boundary import run_async_from_sync
+from app.geo_generate.services.llm import (
+    AsyncGenerateLlm,
+    GenerateLlmError,
+    prepare_text_request,
+)
 from app.geo_generate.services.optimization_reason_evidence import (
     ReasonBrandEvidence,
     ReasonCitationEvidence,
@@ -311,25 +316,26 @@ def _report_row(case: EvalCase, run: CaseRunResult) -> dict[str, Any]:
     }
 
 
-def run_evaluation(
+async def run_evaluation(
     cases: Sequence[EvalCase],
     *,
-    evaluate_fn: Callable[[EvalCase], CaseRunResult],
+    evaluate_fn: Callable[[EvalCase], Awaitable[CaseRunResult]],
     report_path: Path | str,
 ) -> int:
     rows: list[dict[str, Any]] = []
     for case in cases:
-        run = evaluate_fn(case)
+        run = await evaluate_fn(case)
         rows.append(_report_row(case, run))
     _write_jsonl(Path(report_path), rows)
     return 0
 
 
-def evaluate_case_with_llm(
+async def evaluate_case_with_llm(
     case: EvalCase,
-    llm: GenerateLlm,
+    llm: AsyncGenerateLlm,
     *,
-    sleep: Callable[[float], None] = time.sleep,
+    failure_context: LLMCallContext,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     retry_delay_seconds: float = 1.0,
 ) -> CaseRunResult:
     """复用 Task 3 校验与 Task 4 两次调用语义，并暴露结构化评测字段。"""
@@ -355,15 +361,16 @@ def evaluate_case_with_llm(
     for attempt in range(2):
         attempts = attempt + 1
         try:
-            raw = llm.generate_text(
+            request = prepare_text_request(
                 system_prompt=system,
                 user_prompt=user,
                 temperature=0,
                 max_tokens=OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
             )
+            raw = await llm.generate_text(request, failure_context=failure_context)
         except GenerateLlmError as exc:
             if attempt == 0 and exc.retryable:
-                sleep(retry_delay_seconds)
+                await sleep(retry_delay_seconds)
                 continue
             return CaseRunResult(
                 case_id=case.case_id,
@@ -614,28 +621,44 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
-    try:
-        from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
-
-        llm = GenerateLlm.from_settings(
-            settings,
-            failure_context=LLMCallContext.new(
-                source=LLMFailureSource.GEO_GENERATE_OPTIMIZATION_REASON,
-                operation="evaluate_optimization_reason",
-                biz_type="optimization_reason_eval",
-            ),
-        )
-    except (BusinessException, ValueError, RuntimeError, TypeError) as exc:
-        # 不回显配置细节或密钥
-        print(f"真实 LLM 配置不可用：{type(exc).__name__}", file=sys.stderr)
-        return 2
-
     cases = load_cases(args.cases)
 
-    def _evaluate(case: EvalCase) -> CaseRunResult:
-        return evaluate_case_with_llm(case, llm)
+    async def _run() -> int:
+        from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
 
-    return run_evaluation(cases, evaluate_fn=_evaluate, report_path=args.report)
+        context = LLMCallContext.new(
+            source=LLMFailureSource.GEO_GENERATE_OPTIMIZATION_REASON,
+            operation="evaluate_optimization_reason",
+            biz_type="optimization_reason_eval",
+        )
+        try:
+            llm = await AsyncGenerateLlm.from_settings(
+                settings,
+                failure_context=context,
+            )
+        except (BusinessException, ValueError, RuntimeError, TypeError) as exc:
+            # 不回显配置细节或密钥
+            print(f"真实 LLM 配置不可用：{type(exc).__name__}", file=sys.stderr)
+            return 2
+
+        async def _evaluate(case: EvalCase) -> CaseRunResult:
+            return await evaluate_case_with_llm(
+                case,
+                llm,
+                failure_context=context,
+            )
+
+        try:
+            return await run_evaluation(
+                cases,
+                evaluate_fn=_evaluate,
+                report_path=args.report,
+            )
+        finally:
+            # SPEC §5.2/§13：本边界创建的 AsyncGenerateLlm 必须 await 关闭一次
+            await llm.aclose()
+
+    return run_async_from_sync(_run)
 
 
 if __name__ == "__main__":

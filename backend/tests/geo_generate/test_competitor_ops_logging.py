@@ -17,15 +17,24 @@ from tests.geo_generate.test_competitor_alias_generate import project  # noqa: F
 
 
 def test_generate_competitor_aliases_logs_success(db, project, caplog):
-    llm = Mock()
+    from unittest.mock import AsyncMock
+
+    from app.geo_generate.services.async_boundary import run_async_from_sync
+
+    llm = AsyncMock()
     llm.generate_text.return_value = '["别名A", "别名B"]'
 
+    async def _factory(context):
+        return llm
+
     with caplog.at_level(logging.INFO):
-        result = generate_competitor_aliases(
-            db,
-            project_id=project.id,
-            payload=CompetitorAliasGenerateRequest(brand_name="乌镇景区"),
-            llm_factory=lambda context: llm,
+        result = run_async_from_sync(
+            lambda: generate_competitor_aliases(
+                db,
+                project_id=project.id,
+                payload=CompetitorAliasGenerateRequest(brand_name="乌镇景区"),
+                llm_factory=_factory,
+            )
         )
 
     assert result.aliases

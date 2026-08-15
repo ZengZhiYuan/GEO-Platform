@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
+from typing import Any
+
+import anyio
+import pytest
 
 from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
+from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
 from app.geo_generate.repositories import optimization_analyses, optimization_issues
 from app.geo_generate.services import articles as article_service
 from app.geo_generate.services.optimization_analysis import run_analysis_pipeline
@@ -32,13 +38,28 @@ async def _async_noop_sleep(seconds: float) -> None:
     """统一 transport retry 的 async sleep 注入：测试中不真正等待。"""
 
 
+def _reason_context() -> LLMCallContext:
+    """测试用 LLM 调用上下文：与生产 factory 同源，仅 operation 标记测试。"""
+    return LLMCallContext.new(
+        source=LLMFailureSource.GEO_GENERATE_OPTIMIZATION_REASON,
+        operation="test_optimization_reason",
+        biz_type="optimization_reason",
+    )
+
+
 class FakeReasonGenerator:
-    def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+    def __init__(self) -> None:
+        self.close_count = 0
+
+    async def generate(self, issue_context: dict) -> tuple[str, dict, str]:
         return (
             f"reason-for-{issue_context['prompt_id']}",
             {"system": "sys", "user": issue_context["prompt_text"]},
             "fake-reason-model",
         )
+
+    async def aclose(self) -> None:
+        self.close_count += 1
 
 
 def _create_pending_analysis(db, *, project_id: int, target_brand_id: int):
@@ -71,7 +92,8 @@ def _create_prior_succeeded(db, *, project_id: int, target_brand_id: int):
     )
 
 
-def test_pipeline_all_ok_publishes_empty_succeeded_batch(db, session_factory):
+@pytest.mark.anyio
+async def test_pipeline_all_ok_publishes_empty_succeeded_batch(db, session_factory):
     graph = seed_project_graph(db, platform_codes=("deepseek",))
     create_organic_mention_cohort(
         db,
@@ -88,7 +110,7 @@ def test_pipeline_all_ok_publishes_empty_succeeded_batch(db, session_factory):
     )
     db.commit()
 
-    run_analysis_pipeline(session_factory, analysis.id)
+    await run_analysis_pipeline(session_factory, analysis.id)
 
     db.expire_all()
     row = optimization_analyses.get_by_id(db, analysis.id)
@@ -116,7 +138,8 @@ def test_pipeline_all_ok_publishes_empty_succeeded_batch(db, session_factory):
     assert wb_issues == []
 
 
-def test_pipeline_no_eligible_run_fails_without_issues(db, session_factory):
+@pytest.mark.anyio
+async def test_pipeline_no_eligible_run_fails_without_issues(db, session_factory):
     graph = seed_project_graph(db, platform_codes=("deepseek",))
     analysis = _create_pending_analysis(
         db,
@@ -125,7 +148,7 @@ def test_pipeline_no_eligible_run_fails_without_issues(db, session_factory):
     )
     db.commit()
 
-    run_analysis_pipeline(session_factory, analysis.id)
+    await run_analysis_pipeline(session_factory, analysis.id)
 
     db.expire_all()
     row = optimization_analyses.get_by_id(db, analysis.id)
@@ -143,7 +166,8 @@ def test_pipeline_no_eligible_run_fails_without_issues(db, session_factory):
     assert issues == []
 
 
-def test_pipeline_unconfigured_reason_fails_preserves_prior_succeeded(
+@pytest.mark.anyio
+async def test_pipeline_unconfigured_reason_fails_preserves_prior_succeeded(
     db, session_factory
 ):
     graph = seed_project_graph(db, platform_codes=("deepseek",))
@@ -167,7 +191,7 @@ def test_pipeline_unconfigured_reason_fails_preserves_prior_succeeded(
     )
     db.commit()
 
-    run_analysis_pipeline(
+    await run_analysis_pipeline(
         session_factory,
         analysis.id,
         reason_generator=UnconfiguredOptimizationReasonGenerator(),
@@ -193,7 +217,8 @@ def test_pipeline_unconfigured_reason_fails_preserves_prior_succeeded(
     assert latest.id == prior.id
 
 
-def test_pipeline_fake_reason_publishes_issues(db, session_factory):
+@pytest.mark.anyio
+async def test_pipeline_fake_reason_publishes_issues(db, session_factory):
     graph = seed_project_graph(
         db,
         platform_codes=("deepseek",),
@@ -214,7 +239,7 @@ def test_pipeline_fake_reason_publishes_issues(db, session_factory):
     )
     db.commit()
 
-    run_analysis_pipeline(
+    await run_analysis_pipeline(
         session_factory,
         analysis.id,
         reason_generator=FakeReasonGenerator(),
@@ -248,7 +273,8 @@ def test_pipeline_fake_reason_publishes_issues(db, session_factory):
     assert issue.analyzed_at is not None
 
 
-def test_pipeline_second_run_is_idempotent_no_duplicate_issues(db, session_factory):
+@pytest.mark.anyio
+async def test_pipeline_second_run_is_idempotent_no_duplicate_issues(db, session_factory):
     graph = seed_project_graph(db, platform_codes=("deepseek",))
     create_organic_mention_cohort(
         db,
@@ -265,8 +291,8 @@ def test_pipeline_second_run_is_idempotent_no_duplicate_issues(db, session_facto
     )
     db.commit()
 
-    run_analysis_pipeline(session_factory, analysis.id)
-    run_analysis_pipeline(session_factory, analysis.id)
+    await run_analysis_pipeline(session_factory, analysis.id)
+    await run_analysis_pipeline(session_factory, analysis.id)
 
     db.expire_all()
     row = optimization_analyses.get_by_id(db, analysis.id)
@@ -278,7 +304,8 @@ def test_pipeline_second_run_is_idempotent_no_duplicate_issues(db, session_facto
     assert issues == []
 
 
-def test_pipeline_monitoring_and_reason_outside_write_transactions(
+@pytest.mark.anyio
+async def test_pipeline_monitoring_and_reason_outside_write_transactions(
     db, session_factory, monkeypatch
 ):
     graph = seed_project_graph(db, platform_codes=("deepseek",))
@@ -336,14 +363,14 @@ def test_pipeline_monitoring_and_reason_outside_write_transactions(
     fake = FakeReasonGenerator()
     real_generate = fake.generate
 
-    def guarded_generate(issue_context):
+    async def guarded_generate(issue_context):
         if write_active["on"]:
             violations.append("reason_generator.generate in write")
-        return real_generate(issue_context)
+        return await real_generate(issue_context)
 
     fake.generate = guarded_generate  # type: ignore[method-assign]
 
-    run_analysis_pipeline(session_factory, analysis.id, reason_generator=fake)
+    await run_analysis_pipeline(session_factory, analysis.id, reason_generator=fake)
 
     assert violations == []
     db.expire_all()
@@ -352,7 +379,8 @@ def test_pipeline_monitoring_and_reason_outside_write_transactions(
     assert row.status == "succeeded"
 
 
-def test_pipeline_empty_issues_does_not_build_default_reason_generator(
+@pytest.mark.anyio
+async def test_pipeline_empty_issues_does_not_build_default_reason_generator(
     db, session_factory, monkeypatch
 ):
     graph = seed_project_graph(db, platform_codes=("deepseek",))
@@ -373,12 +401,12 @@ def test_pipeline_empty_issues_does_not_build_default_reason_generator(
 
     import app.geo_generate.services.optimization_analysis as opt_mod
 
-    def boom():
+    async def boom():
         raise AssertionError("default reason generator must not be built")
 
     monkeypatch.setattr(opt_mod, "build_default_optimization_reason_generator", boom)
 
-    run_analysis_pipeline(session_factory, analysis.id)
+    await run_analysis_pipeline(session_factory, analysis.id)
 
     db.expire_all()
     row = optimization_analyses.get_by_id(db, analysis.id)
@@ -391,7 +419,8 @@ def test_pipeline_empty_issues_does_not_build_default_reason_generator(
     assert issues == []
 
 
-def test_pipeline_nonempty_issues_builds_default_generator_after_evaluation(
+@pytest.mark.anyio
+async def test_pipeline_nonempty_issues_builds_default_generator_after_evaluation(
     db, session_factory, monkeypatch
 ):
     graph = seed_project_graph(db, platform_codes=("deepseek",))
@@ -413,16 +442,19 @@ def test_pipeline_nonempty_issues_builds_default_generator_after_evaluation(
     import app.geo_generate.services.optimization_analysis as opt_mod
 
     factory_calls: list[str] = []
+    fake = FakeReasonGenerator()
 
-    def factory():
+    async def factory():
         factory_calls.append("built")
-        return FakeReasonGenerator()
+        return fake
 
     monkeypatch.setattr(opt_mod, "build_default_optimization_reason_generator", factory)
 
-    run_analysis_pipeline(session_factory, analysis.id)
+    await run_analysis_pipeline(session_factory, analysis.id)
 
     assert factory_calls == ["built"]
+    # SPEC §5.2/§13：流水线自建默认生成器必须恰好关闭一次
+    assert fake.close_count == 1
     db.expire_all()
     row = optimization_analyses.get_by_id(db, analysis.id)
     assert row is not None
@@ -430,7 +462,132 @@ def test_pipeline_nonempty_issues_builds_default_generator_after_evaluation(
     assert row.reason_model == "fake-reason-model"
 
 
-def test_pipeline_batch_loads_evidence_once_with_full_context(
+@pytest.mark.anyio
+async def test_pipeline_default_generator_closed_once_on_failure(
+    db, session_factory, monkeypatch
+):
+    """理由生成失败（终态 failed）时，流水线自建的默认生成器仍恰好关闭一次。"""
+    graph = seed_project_graph(db, platform_codes=("deepseek",))
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    import app.geo_generate.services.optimization_analysis as opt_mod
+
+    class FailingFakeReasonGenerator(FakeReasonGenerator):
+        async def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+            raise BusinessException(message="理由生成失败", code=50346)
+
+    fake = FailingFakeReasonGenerator()
+
+    async def factory():
+        return fake
+
+    monkeypatch.setattr(opt_mod, "build_default_optimization_reason_generator", factory)
+
+    outcome = await run_analysis_pipeline(session_factory, analysis.id)
+
+    assert outcome == "failed"
+    assert fake.close_count == 1
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis.id)
+    assert row is not None
+    assert row.status == "failed"
+
+
+@pytest.mark.anyio
+async def test_pipeline_does_not_close_injected_reason_generator(
+    db, session_factory, monkeypatch
+):
+    """注入的生成器由调用方持有并关闭，流水线不得关闭。"""
+    graph = seed_project_graph(db, platform_codes=("deepseek",))
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    fake = FakeReasonGenerator()
+    await run_analysis_pipeline(
+        session_factory,
+        analysis.id,
+        reason_generator=fake,
+    )
+
+    assert fake.close_count == 0
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis.id)
+    assert row is not None
+    assert row.status == "succeeded"
+
+
+@pytest.mark.anyio
+async def test_pipeline_default_generator_closed_when_evidence_load_raises(
+    db, session_factory, monkeypatch
+):
+    """证据加载抛错（构建与生成循环之间）时，自建默认生成器仍恰好关闭一次。"""
+    graph = seed_project_graph(db, platform_codes=("deepseek",))
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    import app.geo_generate.services.optimization_analysis as opt_mod
+
+    def boom(db_session, **kwargs):
+        raise RuntimeError("evidence load boom")
+
+    monkeypatch.setattr(opt_mod, "load_optimization_reason_evidence", boom)
+
+    fake = FakeReasonGenerator()
+
+    async def factory():
+        return fake
+
+    monkeypatch.setattr(opt_mod, "build_default_optimization_reason_generator", factory)
+
+    outcome = await run_analysis_pipeline(session_factory, analysis.id)
+
+    assert outcome == "failed"
+    assert fake.close_count == 1
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis.id)
+    assert row is not None
+    assert row.status == "failed"
+
+
+@pytest.mark.anyio
+async def test_pipeline_batch_loads_evidence_once_with_full_context(
     db, session_factory, monkeypatch
 ):
     graph = seed_project_graph(
@@ -502,7 +659,7 @@ def test_pipeline_batch_loads_evidence_once_with_full_context(
     captured: list[dict] = []
 
     class CapturingFake:
-        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+        async def generate(self, issue_context: dict) -> tuple[str, dict, str]:
             captured.append(issue_context)
             return (
                 f"reason-for-{issue_context['prompt_id']}",
@@ -510,7 +667,7 @@ def test_pipeline_batch_loads_evidence_once_with_full_context(
                 "fake-reason-model",
             )
 
-    run_analysis_pipeline(
+    await run_analysis_pipeline(
         session_factory,
         analysis.id,
         reason_generator=CapturingFake(),
@@ -588,35 +745,35 @@ class _FakeGenerateLlm:
         self.calls: list[dict] = []
         self._outputs = list(outputs)
 
-    def generate_parsed(
+    async def generate_parsed(
         self,
+        request: Any,
         *,
-        system_prompt: str,
-        user_prompt: str,
-        response_format: type,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
+        failure_context: LLMCallContext,
     ):
         from app.geo_generate.services.llm import GenerateLlmError
 
+        response_model = request.response_model
         self.calls.append(
             {
-                "system_prompt": system_prompt,
-                "user_prompt": user_prompt,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-                "response_format": response_format,
+                "system_prompt": request.system_prompt,
+                "user_prompt": request.user_prompt,
+                "temperature": request.temperature,
+                "max_tokens": request.max_tokens,
+                "response_format": request.response_format,
+                "response_model": response_model,
+                "failure_context": failure_context,
             }
         )
         if not self._outputs:
             raise AssertionError("unexpected extra LLM call")
         item = self._outputs.pop(0)
-        if isinstance(item, response_format):
+        if isinstance(item, response_model):
             return item
         if isinstance(item, dict):
-            return response_format.model_validate(item)
+            return response_model.model_validate(item)
         try:
-            return response_format.model_validate(json.loads(str(item)))
+            return response_model.model_validate(json.loads(str(item)))
         except (json.JSONDecodeError, ValueError, TypeError) as exc:
             raise GenerateLlmError(
                 "structured output parse failed",
@@ -625,7 +782,8 @@ class _FakeGenerateLlm:
             ) from exc
 
 
-def test_pipeline_real_reason_success_persists_final_prompt_and_model(
+@pytest.mark.anyio
+async def test_pipeline_real_reason_success_persists_final_prompt_and_model(
     db, session_factory
 ):
     from sqlalchemy import select
@@ -690,10 +848,11 @@ def test_pipeline_real_reason_success_persists_final_prompt_and_model(
     )
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
+        failure_context=_reason_context(),
         sleep=_async_noop_sleep,
     )
 
-    run_analysis_pipeline(
+    await run_analysis_pipeline(
         session_factory,
         analysis.id,
         reason_generator=generator,
@@ -715,7 +874,8 @@ def test_pipeline_real_reason_success_persists_final_prompt_and_model(
     assert len(fake_llm.calls) == 2
 
 
-def test_pipeline_reason_generation_order_follows_prompt_id_asc(
+@pytest.mark.anyio
+async def test_pipeline_reason_generation_order_follows_prompt_id_asc(
     db, session_factory, monkeypatch
 ):
     """理由串行按 prompt_id ASC；评价顺序仍可按 sort_order ASC, id ASC。"""
@@ -784,15 +944,16 @@ def test_pipeline_reason_generation_order_follows_prompt_id_asc(
     generate_order: list[int] = []
 
     class OrderCapturingFake:
-        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+        async def generate(self, issue_context: dict) -> tuple[str, dict, str]:
             generate_order.append(int(issue_context["prompt_id"]))
+            await anyio.sleep(0)  # 让出事件循环：若实现并行化，顺序断言必然失败
             return (
                 f"reason-for-{issue_context['prompt_id']}",
                 {"system": "sys", "user": issue_context["prompt_text"]},
                 "fake-reason-model",
             )
 
-    run_analysis_pipeline(
+    await run_analysis_pipeline(
         session_factory,
         analysis.id,
         reason_generator=OrderCapturingFake(),
@@ -802,7 +963,74 @@ def test_pipeline_reason_generation_order_follows_prompt_id_asc(
     assert generate_order == [low_id, high_id]
 
 
-def test_pipeline_second_issue_failure_writes_no_partial_issues(db, session_factory):
+@pytest.mark.anyio
+async def test_pipeline_claim_committed_and_issues_unpublished_during_generation(
+    db, session_factory
+):
+    """generator 执行期间：独立 Session 可见 claim 已提交（running），issues 尚未发布。"""
+    graph = seed_project_graph(
+        db,
+        platform_codes=("deepseek",),
+        platform_names=("DeepSeek",),
+    )
+    create_organic_mention_cohort(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        prompt_id=graph["prompt_ids"][0],
+        platform_codes=graph["platform_codes"],
+        mention_plan={"deepseek": (5, 5)},
+    )
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+    analysis_id = int(analysis.id)
+    project_id = graph["project_id"]
+
+    observed: dict[str, Any] = {}
+
+    class ClaimObservingGenerator:
+        async def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+            check_db = session_factory()
+            try:
+                row = optimization_analyses.get_by_id(check_db, analysis_id)
+                issues = optimization_issues.list_by_analysis(
+                    check_db, project_id=project_id, analysis_id=analysis_id
+                )
+                observed["status"] = str(row.status) if row is not None else None
+                observed["issue_count"] = len(issues)
+            finally:
+                check_db.close()
+            return (
+                f"reason-for-{issue_context['prompt_id']}",
+                {"system": "sys", "user": issue_context["prompt_text"]},
+                "fake-reason-model",
+            )
+
+    await run_analysis_pipeline(
+        session_factory,
+        analysis_id,
+        reason_generator=ClaimObservingGenerator(),
+    )
+
+    # claim 在独立短事务内已提交；issues 仍要等全批理由成功后单事务发布
+    assert observed == {"status": "running", "issue_count": 0}
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis_id)
+    assert row is not None
+    assert row.status == "succeeded"
+    assert len(
+        optimization_issues.list_by_analysis(
+            db, project_id=project_id, analysis_id=analysis_id
+        )
+    ) == 1
+
+
+@pytest.mark.anyio
+async def test_pipeline_second_issue_failure_writes_no_partial_issues(db, session_factory):
     graph = seed_project_graph(
         db,
         platform_codes=("deepseek",),
@@ -855,7 +1083,7 @@ def test_pipeline_second_issue_failure_writes_no_partial_issues(db, session_fact
         def __init__(self) -> None:
             self.calls = 0
 
-        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+        async def generate(self, issue_context: dict) -> tuple[str, dict, str]:
             self.calls += 1
             if self.calls >= 2:
                 raise BusinessException(message="第二问题理由失败", code=50346)
@@ -865,7 +1093,7 @@ def test_pipeline_second_issue_failure_writes_no_partial_issues(db, session_fact
                 "fake-reason-model",
             )
 
-    run_analysis_pipeline(
+    await run_analysis_pipeline(
         session_factory,
         analysis.id,
         reason_generator=FailSecondGenerator(),
@@ -893,7 +1121,8 @@ def test_pipeline_second_issue_failure_writes_no_partial_issues(db, session_fact
     assert latest.id == prior.id
 
 
-def test_pipeline_reason_validation_failure_includes_codes_in_error_summary(
+@pytest.mark.anyio
+async def test_pipeline_reason_validation_failure_includes_codes_in_error_summary(
     db, session_factory
 ):
     """理由校验失败时 error_summary 带已通过计数、失败 prompt_id 与校验码。"""
@@ -949,7 +1178,7 @@ def test_pipeline_reason_validation_failure_includes_codes_in_error_summary(
         def __init__(self) -> None:
             self.calls = 0
 
-        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+        async def generate(self, issue_context: dict) -> tuple[str, dict, str]:
             self.calls += 1
             if self.calls >= 2:
                 raise BusinessException(
@@ -970,7 +1199,7 @@ def test_pipeline_reason_validation_failure_includes_codes_in_error_summary(
                 "fake-reason-model",
             )
 
-    run_analysis_pipeline(
+    await run_analysis_pipeline(
         session_factory,
         analysis.id,
         reason_generator=ValidationFailSecond(),
@@ -991,7 +1220,8 @@ def test_pipeline_reason_validation_failure_includes_codes_in_error_summary(
     ) == []
 
 
-def test_pipeline_mixed_reason_models_fails_batch(db, session_factory):
+@pytest.mark.anyio
+async def test_pipeline_mixed_reason_models_fails_batch(db, session_factory):
     graph = seed_project_graph(
         db,
         platform_codes=("deepseek",),
@@ -1044,7 +1274,7 @@ def test_pipeline_mixed_reason_models_fails_batch(db, session_factory):
         def __init__(self) -> None:
             self.calls = 0
 
-        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+        async def generate(self, issue_context: dict) -> tuple[str, dict, str]:
             self.calls += 1
             return (
                 f"reason-for-{issue_context['prompt_id']}",
@@ -1052,7 +1282,7 @@ def test_pipeline_mixed_reason_models_fails_batch(db, session_factory):
                 f"model-{self.calls}",
             )
 
-    run_analysis_pipeline(
+    await run_analysis_pipeline(
         session_factory,
         analysis.id,
         reason_generator=MixedModelGenerator(),
@@ -1076,7 +1306,8 @@ def test_pipeline_mixed_reason_models_fails_batch(db, session_factory):
     assert latest.id == prior.id
 
 
-def test_pipeline_long_diagnostic_truncates_message_keeps_full_prefix_in_detail(
+@pytest.mark.anyio
+async def test_pipeline_long_diagnostic_truncates_message_keeps_full_prefix_in_detail(
     db, session_factory
 ):
     """诊断 >500：message 截断 500，detail 至少保留脱敏全文前缀（≤1000）。"""
@@ -1108,10 +1339,10 @@ def test_pipeline_long_diagnostic_truncates_message_keeps_full_prefix_in_detail(
     long_base = "诊断前缀" + ("X" * 520)
 
     class LongFailGenerator:
-        def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+        async def generate(self, issue_context: dict) -> tuple[str, dict, str]:
             raise BusinessException(message=long_base, code=50346)
 
-    run_analysis_pipeline(
+    await run_analysis_pipeline(
         session_factory,
         analysis.id,
         reason_generator=LongFailGenerator(),
@@ -1144,7 +1375,8 @@ def test_pipeline_long_diagnostic_truncates_message_keeps_full_prefix_in_detail(
     assert capped["detail"].startswith(capped["message"])
 
 
-def test_pipeline_reason_evidence_and_llm_outside_write_transactions(
+@pytest.mark.anyio
+async def test_pipeline_reason_evidence_and_llm_outside_write_transactions(
     db, session_factory, monkeypatch
 ):
     graph = seed_project_graph(db, platform_codes=("deepseek",))
@@ -1194,17 +1426,145 @@ def test_pipeline_reason_evidence_and_llm_outside_write_transactions(
     fake = FakeReasonGenerator()
     real_generate = fake.generate
 
-    def guarded_generate(issue_context):
+    async def guarded_generate(issue_context):
         if write_active["on"]:
             violations.append("reason_generator.generate in write")
-        return real_generate(issue_context)
+        return await real_generate(issue_context)
 
     fake.generate = guarded_generate  # type: ignore[method-assign]
 
-    run_analysis_pipeline(session_factory, analysis.id, reason_generator=fake)
+    await run_analysis_pipeline(session_factory, analysis.id, reason_generator=fake)
 
     assert violations == []
     db.expire_all()
     row = optimization_analyses.get_by_id(db, analysis.id)
     assert row is not None
     assert row.status == "succeeded"
+
+
+def test_finalize_analysis_guarded_hits_and_rejects_stale(db, session_factory):
+    """终态守卫（SPEC §8.1）：running 且 started_at 一致命中；世代过期/非 running 拒绝。"""
+    graph = seed_project_graph(db, platform_codes=("deepseek",))
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+
+    started_at = now_store()
+    claimed = optimization_analyses.claim_pending_analysis(
+        db, analysis.id, started_at=started_at
+    )
+    assert claimed is not None
+    db.commit()
+
+    ok = optimization_analyses.finalize_analysis_guarded(
+        db,
+        analysis.id,
+        expected_started_at=started_at,
+        status="succeeded",
+        completed_at=started_at,
+        reason_model=None,
+    )
+    db.commit()
+    assert ok is True
+    db.refresh(claimed)
+    assert claimed.status == "succeeded"
+
+    # 世代过期（模拟其他执行者回收后重新认领）→ 拒绝且不改行
+    analysis2 = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+    start2 = now_store()
+    claimed2 = optimization_analyses.claim_pending_analysis(
+        db, analysis2.id, started_at=start2
+    )
+    assert claimed2 is not None
+    db.commit()
+    # 独立 Session 模拟其他执行者改写 started_at（同 Session 会同步 ORM 对象，掩盖语义）
+    other = session_factory()
+    try:
+        from sqlalchemy import update
+
+        from app.geo_generate.models import OptimizationAnalysis
+
+        other.execute(
+            update(OptimizationAnalysis)
+            .where(OptimizationAnalysis.id == analysis2.id)
+            .values(started_at=start2 + timedelta(minutes=5))
+        )
+        other.commit()
+    finally:
+        other.close()
+    ok = optimization_analyses.finalize_analysis_guarded(
+        db,
+        analysis2.id,
+        expected_started_at=start2,
+        status="failed",
+        error_summary={"message": "stale"},
+        completed_at=start2,
+    )
+    db.commit()
+    assert ok is False
+    db.refresh(claimed2)
+    assert claimed2.status == "running"
+    assert claimed2.completed_at is None
+
+
+def test_publish_succeeded_loses_claim_writes_no_issues(db, session_factory):
+    """失去 claim 时 publish_succeeded 不发布终态、不残留 issue。"""
+    from app.geo_generate.services import optimization_analysis as opt_mod
+
+    graph = seed_project_graph(db, platform_codes=("deepseek",))
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+    started_at = now_store()
+    claimed = optimization_analyses.claim_pending_analysis(
+        db, analysis.id, started_at=started_at
+    )
+    assert claimed is not None
+    db.commit()
+
+    other = session_factory()
+    try:
+        from sqlalchemy import update
+
+        from app.geo_generate.models import OptimizationAnalysis
+
+        other.execute(
+            update(OptimizationAnalysis)
+            .where(OptimizationAnalysis.id == analysis.id)
+            .values(started_at=started_at + timedelta(minutes=5))
+        )
+        other.commit()
+    finally:
+        other.close()
+
+    ok = opt_mod.publish_succeeded(
+        db,
+        analysis.id,
+        expected_started_at=started_at,
+        monitor_run_ids=[1],
+        issues=[{"analysis_id": analysis.id, "prompt_id": 1}],
+        reason_model="fake-reason-model",
+    )
+    db.commit()
+    assert ok is False
+    db.expire_all()
+    row = optimization_analyses.get_by_id(db, analysis.id)
+    assert row is not None
+    assert row.status == "running"
+    assert row.completed_at is None
+    assert row.reason_model is None
+    issues = optimization_issues.list_by_analysis(
+        db, project_id=graph["project_id"], analysis_id=analysis.id
+    )
+    assert issues == []

@@ -1,10 +1,10 @@
-"""两级抓取：httpx 正文抽取（extract_article_body）、Playwright 回退与抓取台账。"""
+"""两级抓取：httpx 正文抽取（extract_article_body）、Playwright 回退与单 URL 异常隔离。"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin
@@ -19,8 +19,6 @@ from app.geo_generate.agents.playwright_runtime import (
 from app.geo_generate.services.skeleton_body_extract import extract_article_body
 
 logger = logging.getLogger(__name__)
-
-FetchOnce = Callable[[str], Awaitable["FetchOutcome"]]
 
 _DEFAULT_MAX_BYTES = 2_000_000
 _DEFAULT_MAX_CHARS = 8000
@@ -80,67 +78,35 @@ class FetchOutcome:
         )
 
 
-@dataclass(frozen=True, slots=True)
-class FetchLedgerSummary:
-    total: int
-    attempted: int
-    succeeded: int
-    skipped: int
+async def fetch_url_safely(
+    fetcher: Any,
+    *,
+    url: str,
+    quoted_texts: Sequence[str],
+) -> FetchOutcome:
+    """单 URL 抓取安全包装（SPEC §12）：唯一异常隔离入口，返回 ``FetchOutcome``。
 
-
-class FetchLedger:
-    """组合内 URL 抓取台账：精确白名单 + single-flight。"""
-
-    def __init__(self, allowed_urls: Iterable[str]) -> None:
-        self._allowed_urls = set(allowed_urls)
-        self._tasks: dict[str, asyncio.Task[FetchOutcome]] = {}
-
-    def ensure_allowed(self, url: str) -> None:
-        if url not in self._allowed_urls:
-            raise FetchSecurityError("not_allowed")
-
-    async def get_or_fetch(self, url: str, fetch_once: FetchOnce) -> FetchOutcome:
-        self.ensure_allowed(url)
-        task = self._tasks.get(url)
-        if task is None:
-            # 首个合法调用立即建 task 并计入 attempted；无 await 间隙，并发共享同一 task。
-            task = asyncio.create_task(self._run_fetch(url, fetch_once))
-            self._tasks[url] = task
-        return await task
-
-    async def _run_fetch(self, url: str, fetch_once: FetchOnce) -> FetchOutcome:
-        try:
-            return await fetch_once(url)
-        except FetchSecurityError as exc:
-            return FetchOutcome.failure(url=url, primary_error=exc.code)
-        except Exception as exc:  # noqa: BLE001 — 受控失败入台账，不向外抛堆栈
-            code = getattr(exc, "code", None)
-            if isinstance(code, str) and code:
-                return FetchOutcome.failure(url=url, primary_error=code)
-            return FetchOutcome.failure(url=url, primary_error="fetch_failed")
-
-    def summary(self) -> FetchLedgerSummary:
-        completed = [task.result() for task in self._tasks.values() if task.done()]
-        succeeded = sum(1 for item in completed if item.ok)
-        attempted = len(self._tasks)
-        skipped = attempted - succeeded
-        return FetchLedgerSummary(
-            total=len(self._allowed_urls),
-            attempted=attempted,
-            succeeded=succeeded,
-            skipped=skipped,
+    - 正常返回的 ``FetchOutcome`` 原样返回；
+    - ``FetchSecurityError`` / ``PlaywrightFetchError`` 等带 ``.code`` 的
+      稳定业务异常映射该 code 为 ``primary_error``；
+    - 其他 ``Exception`` 映射为 ``primary_error="fetch_failed"``；
+    - 只捕获 ``Exception``，不捕获 ``BaseException``：
+      ``asyncio.CancelledError``、Dramatiq ``TimeLimitExceeded`` 与进程退出
+      必须向外传播，不得转成业务失败；
+    - 日志只含异常类型与受控错误码，不记录 URL、正文或查询参数。
+    """
+    try:
+        return await fetcher.fetch_once(url, quoted_texts=tuple(quoted_texts))
+    except Exception as exc:  # noqa: BLE001 — 只隔离普通异常，见函数 docstring
+        code = getattr(exc, "code", None)
+        if not (isinstance(code, str) and code):
+            code = "fetch_failed"
+        logger.warning(
+            "[骨架抓取] 单 URL 抓取失败 exc_type=%s code=%s",
+            type(exc).__name__,
+            code,
         )
-
-    def missing_urls(self) -> list[str]:
-        return sorted(self._allowed_urls - self._tasks.keys())
-
-    def outcomes(self) -> list[FetchOutcome]:
-        items: list[FetchOutcome] = []
-        for url in sorted(self._tasks):
-            task = self._tasks[url]
-            if task.done():
-                items.append(task.result())
-        return items
+        return FetchOutcome.failure(url=url, primary_error=code)
 
 
 def _is_html_content_type(value: str) -> bool:
@@ -243,6 +209,20 @@ class TieredUrlFetcher:
         fallback_error: str | None = None
         try:
             rendered = await self._playwright.render_html(url)
+        except (FetchSecurityError, PlaywrightFetchError) as exc:
+            fallback_error = exc.code
+        except Exception as exc:  # noqa: BLE001 — run 级 Playwright 初始化/渲染不可用
+            # 显式映射为 fallback outcome（fallback_error），不伪造成 httpx 失败；
+            # 只捕获渲染运行级错误，CancelledError / TimeLimitExceeded 等 BaseException
+            # 向外传播。正文抽取异常不在此捕获（见下），避免误判为浏览器不可用（审查 P1-6）。
+            logger.warning(
+                "[骨架抓取] Playwright 回退不可用 exc_type=%s code=playwright_unavailable",
+                type(exc).__name__,
+            )
+            fallback_error = "playwright_unavailable"
+        else:
+            # 渲染成功后的正文抽取：异常与 httpx 主路径同语义，传播至
+            # fetch_url_safely 统一映射为 fetch_failed，不得伪装成 playwright_unavailable。
             text = await asyncio.to_thread(
                 extract_article_body,
                 rendered.html,
@@ -257,8 +237,6 @@ class TieredUrlFetcher:
                     primary_error=primary_error,
                 )
             fallback_error = "playwright_extract_failed"
-        except (FetchSecurityError, PlaywrightFetchError) as exc:
-            fallback_error = exc.code
         return FetchOutcome.failure(
             url=url,
             primary_error=primary_error,

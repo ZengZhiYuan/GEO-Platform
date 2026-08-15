@@ -1,8 +1,9 @@
 """项目级骨架分析同步验证（落库 + 阶段日志）。
 
-复用正式 ``create_skeleton_run`` + ``run_skeleton_pipeline``，同步执行，
-不依赖 Dramatiq Worker / ``skeleton_analysis`` 队列。
-每次新建 pending run，不受调度间隔 ``GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`` 影响。
+复用正式 ``create_skeleton_run`` + ``run_skeleton_pipeline``（async 流水线
+经同步边界 ``run_async_from_sync`` 一次性执行），不依赖 Dramatiq Worker /
+``skeleton_analysis`` 队列。每次新建 pending run，不受调度间隔
+``GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`` 影响。
 
 用法（仓库根目录）::
 
@@ -27,6 +28,7 @@ if str(_BACKEND_ROOT) not in sys.path:
 from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
 from app.geo_generate.models import SkeletonAnalysisRun
+from app.geo_generate.services.async_boundary import run_async_from_sync
 from app.geo_generate.services.error_summary import project_error_summary_message
 from app.geo_generate.services.skeleton_pipeline import (
     create_skeleton_run,
@@ -84,7 +86,7 @@ def _run_result_payload(run: SkeletonAnalysisRun) -> dict:
     }
 
 
-def run_project(*, project_id: int) -> dict:
+async def run_project(*, project_id: int) -> dict:
     _log(f"[阶段] 创建待执行骨架 run project_id={project_id}")
     db = SessionLocal()
     try:
@@ -102,9 +104,9 @@ def run_project(*, project_id: int) -> dict:
     finally:
         db.close()
 
-    _log(f"[阶段] 同步执行骨架流水线 run_id={run_id}（不依赖 Worker）")
+    _log(f"[阶段] 执行骨架流水线 run_id={run_id}（不依赖 Worker）")
     try:
-        run_skeleton_pipeline(session_factory=SessionLocal, run_id=run_id)
+        await run_skeleton_pipeline(session_factory=SessionLocal, run_id=run_id)
     except Exception as exc:
         _log(
             f"[阶段] 流水线抛出异常 {type(exc).__name__}: "
@@ -134,7 +136,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     _configure_logging()
     try:
-        result = run_project(project_id=int(args.project_id))
+        result = run_async_from_sync(
+            lambda: run_project(project_id=int(args.project_id))
+        )
     except BusinessException as exc:
         print(
             json.dumps(

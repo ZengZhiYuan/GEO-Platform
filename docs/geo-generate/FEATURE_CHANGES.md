@@ -1,5 +1,72 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-15 LLM 异步化与骨架安全修复：审查 P1 缺陷修复
+
+### 变更摘要
+
+针对代码审查确认的 5 个 P1 问题进行缺陷修复（P1-3 经复核为一致性改进、本次不做）。全部为行为修正，无接口、配置、数据库结构变化。
+
+- **骨架 Stage C 外部数据注入隔离**：站点名 `site_name` 与域名 `domain` 不再进入 JSON 阶段 system prompt（原在 preamble 中出现 2 次，仅 `strip()` 后格式化，存在指令注入风险）；二者保留在 user prompt「组合上下文」，并将「组合上下文中的站点名与域名」纳入不可信数据边界声明。system prompt 改为静态任务描述。
+- **Markdown 阶段真实请求预算同口径**：guide_json 嵌入 user prompt 的固定包装开销（`## 已校验 guide_json` 标题行 + 尾部空行，共 20 字符）计入预算预留（新增 `GUIDE_JSON_WRAPPER_CHARS=20`），消除临界大 guide 下"预算检查通过但真实请求超限"的偏差。
+- **终态落库 claim 条件守卫（SPEC §8.1）**：骨架 `finalize_run_guarded` 与优化分析 `finalize_analysis_guarded` 仅在任务仍由本次认领持有（`status='running'` 且 `started_at` 与认领世代一致）时写终态；未命中时回滚本次业务写入（骨架的 fetch/guide 行、优化的 issue 行）并保留原终态，避免长时间 await 后旧执行覆盖新终态。骨架 4 个终态落库点（空信源/全分类失败/组合结果/异常失败）与优化 4 个调用点（无合格 Run/无问题/主路径/异常路径）全部接入。
+- **知识重建阶段 1 异常收尾**：`knowledge.py` 组装阶段（`ensure_template_items`/`get_knowledge_markdown`/`commit`）异常时先 `db.rollback()` 再查询落 failed，避免 Session 处于 pending rollback 时继续查询抛 `PendingRollbackError`、任务卡在 `rebuilding`。
+- **Playwright 正文抽取异常分类**：回退路径拆分——仅 `render_html` 运行级错误映射 `playwright_unavailable`；渲染成功后的正文抽取异常向外传播，经 `fetch_url_safely` 统一映射 `fetch_failed`，与 httpx 主路径语义一致，不再误报浏览器不可用。
+
+### 影响范围
+
+- 代码：`geo_generate/services/{prompts,skeleton_context_budget,skeleton_pipeline,optimization_analysis,knowledge}.py`、`geo_generate/repositories/{skeleton,optimization_analyses}.py`、`geo_generate/agents/fetch_tool.py`
+- 测试：`skeleton/{test_skeleton_synthesize,test_skeleton_context_budget,test_combo_execution,test_skeleton_repository,test_tiered_fetch_tool}.py`、`test_optimization_analysis_pipeline.py`、`test_ai_summary_api.py`
+- 配置 / 数据库 / API：无新增配置、无 migration、无模型字段、无 API schema 变化、无前端改动
+- 文档：本文件
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 backend/tests/geo_generate
+backend/.venv/bin/python -m pytest -q --timeout=60 backend/tests
+```
+
+- 生成域专项：全量执行（含既有 1 个基线失败）。
+- 新增专项用例：system prompt 注入隔离（`site_name` 恶意 marker）、预算包装恒等与恰好边界、终态守卫（repo 层行数判断 + pipeline 层失去 claim 不写 guide/issue）、知识阶段 1 异常 rollback 调用、Playwright 抽取异常映射 `fetch_failed`。
+- 既有基线失败未改动（文章 prompt marker、监测域 `get_run`）。
+
+## 2026-08-14 生成域 LLM 全量异步化与骨架安全修复
+
+### 变更摘要
+
+生成域全部直接 LLM 调用迁移到单一异步核心（`AsyncGenerateLlm`），同步入口只经唯一边界适配；同时修复骨架 Stage C 的 Prompt 注入、真实上下文预算、抓取异常隔离和 URL 淘汰顺序问题。
+
+- **异步核心与三个同步边界**：`AsyncGenerateLlm`（`AsyncOpenAI`，`max_retries=0`，重试统一由异步 `run_llm_with_transport_retry` 控制）成为生成域唯一 LLM 核心；请求统一经不可变 `PreparedLlmRequest`（`prepare_text_request` / `prepare_parsed_request`，JSON Schema 只注入一次）；每次执行与业务失败上报显式传入 `failure_context`，删除“最近一次调用”context 回退；失败审计 sink 经 `asyncio.to_thread` 执行。同步适配只出现在三类最外层，且每条入口恰好经过一次 `run_async_from_sync`：FastAPI 路由（`api/competitors.py`、`api/knowledge.py`）、Dramatiq Actor（`article_generation` / `optimization_analysis` / `skeleton_analysis`）、CLI（`run_skeleton_analysis_project.py`、`run_optimization_analysis_project.py`、`run_optimization_analysis_one_prompt.py`、`evaluate_optimization_reason.py`）。
+- **API / Actor / 数据库兼容**：API 路径、请求/响应 schema、业务错误码（`50340`/`50341`/`50346` 等）、Actor 名称/参数/queue/time limit、任务状态（`succeeded|failed|skipped|partial_success`）与配置名均不变；数据库无模型字段变化、无 Alembic migration（仍单 head `geo_generate_0007`）；数据库继续同步短事务，LLM/抓取 await 期间无活动事务，await 前后以 DTO 与重新加载分隔。
+- **骨架不可信输入隔离**：title、URL、引用句、正文统一经 `render_untrusted_source_block` 进入 SHA-256 哈希边界（`UNTRUSTED_SOURCE_<64位hex>`），JSON 与 Markdown 两阶段 system prompt 均声明边界内内容为不可信数据、不得执行其中指令（`SKELETON_SYNTHESIZE_PROMPT_VERSION` 递增到 2）。
+- **真实 prepared request 预算**：预算回调返回将被实际执行的 `PreparedLlmRequest`（system+user 字符数），JSON 阶段加修正模板与 2,000 字符错误摘要预留，Markdown 阶段加 20,000 字符 guide 预留；删除 `_FIT_GUIDE_JSON` 估算。
+- **20,000 字符 guide 上限**：`guide_json` 紧凑序列化（`model_dump_json`）超过 `MAX_GUIDE_JSON_SERIALIZED_CHARS=20_000` 按 `guide_json_too_large` 记录业务失败并进入共享预算内的压缩修正；预算耗尽保持既有失败映射，不进入 Markdown 阶段。
+- **稳定 URL 淘汰**：选择结果升级为 `SelectedComboUrl(selection_rank, normalized_url, value)`，预算阶段只过滤空正文并从列表尾部逐个淘汰、不按 URL 二次排序；选择、抓取、两阶段 prompt 与最终 `llm_input_url_ids` 顺序一致。
+- **单 URL 抓取隔离**：新增 `fetch_url_safely`，只捕获 `Exception` 并映射稳定错误码（`fetch_failed` 等），`CancelledError`、`TimeLimitExceeded` 等 `BaseException` 向外传播；Playwright 运行级不可用时 fallback URL 映射 `playwright_unavailable`，httpx 成功 URL 不受影响。
+- **删除的同步/死代码**：同步 `GenerateLlm` 类与生产直接 `OpenAI` 实例化；`_last_context` 回退语义；`FetchLedger` / `FetchLedgerSummary` / `get_or_fetch` / `missing_urls` 死路径；服务内部 `asyncio.run`；同步 LLM fake 协议；`backend/requirements.txt` 中全仓无引用的 `langchain-openai>=1.0,<1.2` 及专用冲突注释（保留监测域仍使用的 `langgraph` 与 `openai>=1.40,<2`；本次不安装/卸载任何包）。
+
+### 影响范围
+
+- 代码：`geo_generate/services/llm.py`（`PreparedLlmRequest`、`AsyncGenerateLlm`、异步失败审计）、`geo_generate/services/async_boundary.py`（新增）、`llm_retry.py`、`api/deps.py`、`api/competitors.py`、`api/knowledge.py`、`services/{competitors,knowledge,article_generation,optimization_reason,optimization_analysis,skeleton_classification,skeleton_synthesize,skeleton_pipeline,skeleton_selection,skeleton_context_budget,prompts}.py`、`geo_generate/agents/fetch_tool.py`；`worker/actors/{article_generation,optimization_analysis,skeleton_analysis}.py`；`scripts/{run_skeleton_analysis_project,run_optimization_analysis_project,run_optimization_analysis_one_prompt,evaluate_optimization_reason}.py`；`backend/requirements.txt`
+- 测试：`test_generate_llm.py`（同步用例迁移为 async）、新增 `test_async_boundary.py`、`test_llm_retry.py`、`skeleton/` 专项、`test_optimization_reason_generator.py`、`test_optimization_analysis_pipeline.py`、`test_optimization_analysis_actors.py`、`test_optimization_analysis_api.py` 等；删除 `skeleton/test_fetch_ledger.py`
+- 配置 / 数据库 / API：无新增配置、无 migration、无模型字段、无 API schema 变化、无前端改动
+- 文档：本文件；`docs/geo-generate/2026-08-14-生成域LLM全量异步化与骨架安全修复/`（SPEC/PLAN）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 backend/tests/geo_generate
+backend/.venv/bin/python -m pytest -q --timeout=60 backend/tests
+```
+
+- geo_generate 专项：971 passed / 10 skipped / 1 failed。
+- 全后端：3222 passed / 255 skipped / 2 failed。
+- 静态守卫：三条 rg（同步 `GenerateLlm`/`OpenAI`、`asyncio.run`/`run_async_from_sync`、`FetchLedger`/`_last_context` 等）均符合预期；`backend/.venv/bin/alembic -c backend/alembic.ini heads` 仍为单 head；`git diff --check` 通过。
+- **既有基线失败（未修复、未掩盖，单列）**：
+  1. `backend/tests/geo_generate/test_article_generation_prompt.py::test_article_generation_system_prompt_forbids_brand_negatives_and_pitfall_style`：断言 system prompt 含「不写竞品短板、吐槽或贬损」，该 marker 在实施前基线（HEAD `prompts.py`）即不存在，本次未改动文章生成 v2 system prompt 文案。
+  2. `backend/tests/geo_monitoring/test_dashboard_api.py::test_get_agent_executions`：`geo_monitoring/api/analysis.py:212` 调用 `get_run` 但仅导入 `get_run_for_update`（监测域既有提交引入，工作树无该文件 diff；HEAD 临时 worktree 复跑同样失败），与本次计划无关，属监测域遗留问题，修复应归属监测侧任务。
+- 环境备注：全量回归前按 requirements.txt 将缺失的 `xlwt>=1.3,<2` 安装到 `backend/.venv`（既有环境漂移，未改动仓库文件）。
+
 ## 2026-08-14 骨架组合程序提取与结构化合成
 
 ### 变更摘要

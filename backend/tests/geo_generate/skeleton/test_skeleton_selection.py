@@ -1,7 +1,8 @@
-"""Task 4：combo 快照 URL 选择纯函数（SPEC §5）。
+"""Task 4/5：combo 快照 URL 选择纯函数（SPEC §5）。
 
 覆盖：排序键、并列决胜、标题近重复跳过、回填、不足 N、排序稳定性、
-不以引用覆盖率提前停，以及 select_k 边界、缺失字段健壮性、入参不可变。
+不以引用覆盖率提前停，以及 select_k 边界、缺失字段健壮性、入参不可变；
+Task 5 起返回 ``SelectedComboUrl`` 值对象（selection_rank / normalized_url）。
 """
 
 from __future__ import annotations
@@ -10,7 +11,10 @@ from typing import Any
 
 import pytest
 
-from app.geo_generate.services.skeleton_selection import select_combo_urls
+from app.geo_generate.services.skeleton_selection import (
+    SelectedComboUrl,
+    select_combo_urls,
+)
 
 
 def _url(
@@ -39,6 +43,14 @@ def _urls(*urls: dict[str, Any]) -> list[dict[str, Any]]:
     return list(urls)
 
 
+def _with_equal_scores(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """把前五级排序键全部置为并列值，仅保留第 6 档（normalized_url）决胜。"""
+    return [
+        dict(row, citation_count=0, ai_platform_counts={}, quoted_texts=[])
+        for row in rows
+    ]
+
+
 class TestSorting:
     def test_citation_count_desc_primary(self):
         """第 1 档：citation_count 降序主导。"""
@@ -48,7 +60,7 @@ class TestSorting:
             _url("https://example.com/mid", citation_count=5),
         )
         result = select_combo_urls(urls, select_k=3)
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/high",
             "https://example.com/mid",
             "https://example.com/low",
@@ -74,7 +86,7 @@ class TestSorting:
             ),
         )
         result = select_combo_urls(urls, select_k=3)
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/three",
             "https://example.com/two",
             "https://example.com/one",
@@ -87,7 +99,7 @@ class TestSorting:
             _url("https://example.com/withquote", quoted_texts=["片段"]),
         )
         result = select_combo_urls(urls, select_k=2)
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/withquote",
             "https://example.com/noquote",
         ]
@@ -100,7 +112,7 @@ class TestSorting:
             _url("https://example.com/two", quoted_texts=["a", "b"]),
         )
         result = select_combo_urls(urls, select_k=3)
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/three",
             "https://example.com/two",
             "https://example.com/one",
@@ -114,7 +126,7 @@ class TestSorting:
         )
         result = select_combo_urls(urls, select_k=2)
         # short=3 字符；long 去空白后 "abc"+ "def" = 6 字符
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/long",
             "https://example.com/short",
         ]
@@ -127,7 +139,7 @@ class TestSorting:
             _url("https://example.com/m"),
         )
         result = select_combo_urls(urls, select_k=3)
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/a",
             "https://example.com/m",
             "https://example.com/z",
@@ -140,10 +152,27 @@ class TestSorting:
             {"url": "https://example.com/a", "citation_count": 0},
         ]
         result = select_combo_urls(urls, select_k=2)
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/a",
             "https://example.com/z",
         ]
+
+    def test_normalized_url_tie_break_uses_normalized_not_raw(self):
+        """第 6 档决胜键为 normalized_url：raw URL 与 normalized URL 排序相反时以 normalized 为准。
+
+        两条前五级并列、raw URL 与 normalized URL 顺序相反；结果必须按
+        normalized_url 升序，且 selection_rank 从 0 连续递增。
+        """
+        rows = [
+            {"url": "https://z.example/A", "normalized_url": "https://a.example/a", "title": "甲"},
+            {"url": "https://a.example/Z", "normalized_url": "https://z.example/z", "title": "乙"},
+        ]
+        selected = select_combo_urls(_with_equal_scores(rows), select_k=2)
+        assert [item.value.url for item in selected] == [
+            "https://z.example/A",
+            "https://a.example/Z",
+        ]
+        assert [item.selection_rank for item in selected] == [0, 1]
 
 
 class TestNearDuplicate:
@@ -154,7 +183,7 @@ class TestNearDuplicate:
             _url("https://example.com/second", title="同题", citation_count=5),
         )
         result = select_combo_urls(urls, select_k=2)
-        assert [u["url"] for u in result] == ["https://example.com/second"]
+        assert [item.value.url for item in result] == ["https://example.com/second"]
 
     def test_skip_containing_title(self):
         """归一化后标题互为包含视为近重复：第一遍保留排序更高者。
@@ -169,7 +198,7 @@ class TestNearDuplicate:
         )
         result = select_combo_urls(urls, select_k=2)
         # 第一遍仅 long；short 与其近重复被拒，回填放行 → 全取
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/long",
             "https://example.com/short",
         ]
@@ -185,7 +214,7 @@ class TestNearDuplicate:
             _url("https://example.com/plain", title="ai写作指南2026", citation_count=5),
         )
         result = select_combo_urls(urls, select_k=2)
-        assert [u["url"] for u in result] == ["https://example.com/plain"]
+        assert [item.value.url for item in result] == ["https://example.com/plain"]
 
     def test_missing_title_not_pruned(self):
         """缺失 title 的条目不参与近重复剔除，正常入选。"""
@@ -196,7 +225,7 @@ class TestNearDuplicate:
         )
         result = select_combo_urls(urls, select_k=3)
         # no-title 不剔除；with-title 被 another 剔除
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/another",
             "https://example.com/no-title",
         ]
@@ -216,7 +245,7 @@ class TestNearDuplicate:
         )
         result = select_combo_urls(urls, select_k=4)
         # 第一遍：a、b、c；a-prime 与 a 近重复被拒 → 不足 4，回填放行 a-prime
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/a",
             "https://example.com/b",
             "https://example.com/c",
@@ -234,7 +263,7 @@ class TestNearDuplicate:
         )
         result = select_combo_urls(urls, select_k=4)
         # 第一遍仅 a、b；a1/a2 被拒 → 回填依次放行两者，凑满 4
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/a",
             "https://example.com/b",
             "https://example.com/a1",
@@ -250,7 +279,7 @@ class TestNearDuplicate:
         )
         result = select_combo_urls(urls, select_k=4)
         # 第一遍 a、b；dup 与 a 归一化完全相同被拒，回填仍不放行 → 不足 N
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/a",
             "https://example.com/b",
         ]
@@ -265,7 +294,7 @@ class TestNearDuplicate:
         )
         result = select_combo_urls(urls, select_k=5)
         # 第一遍 a、b；dup1/dup2 与 a 归一化完全相同被拒，回填均不放行 → 2 条
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/a",
             "https://example.com/b",
         ]
@@ -279,7 +308,7 @@ class TestCount:
             _url("https://example.com/b", citation_count=2),
         )
         result = select_combo_urls(urls, select_k=10)
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/b",
             "https://example.com/a",
         ]
@@ -293,7 +322,7 @@ class TestCount:
             ]
         )
         result = select_combo_urls(urls, select_k=3)
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/20",
             "https://example.com/19",
             "https://example.com/18",
@@ -304,7 +333,7 @@ class TestCount:
             _url("https://example.com/a", citation_count=1),
             _url("https://example.com/b", citation_count=2),
         )
-        assert [u["url"] for u in select_combo_urls(urls, select_k=1)] == [
+        assert [item.value.url for item in select_combo_urls(urls, select_k=1)] == [
             "https://example.com/b"
         ]
 
@@ -333,7 +362,7 @@ class TestCount:
         result = select_combo_urls(urls, select_k=3)
         # 全取 3 条，不因平台覆盖充分而少取
         assert len(result) == 3
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/a",
             "https://example.com/b",
             "https://example.com/c",
@@ -349,15 +378,68 @@ class TestStability:
             _url("https://example.com/m", citation_count=2),
         ]
         shuffled = list(reversed(base))
-        assert [u["url"] for u in select_combo_urls(base, select_k=3)] == [
+        assert [item.value.url for item in select_combo_urls(base, select_k=3)] == [
             "https://example.com/a",
             "https://example.com/m",
             "https://example.com/z",
         ]
-        assert [u["url"] for u in select_combo_urls(shuffled, select_k=3)] == [
+        assert [item.value.url for item in select_combo_urls(shuffled, select_k=3)] == [
             "https://example.com/a",
             "https://example.com/m",
             "https://example.com/z",
+        ]
+
+
+class TestSelectedValueObject:
+    def test_selection_rank_consecutive_in_final_order(self):
+        """selection_rank 从 0 连续递增，等于最终输出顺序下标（回填后重排也连续）。"""
+        urls = _urls(
+            _url("https://example.com/z", citation_count=1),
+            _url("https://example.com/a", citation_count=3),
+            _url("https://example.com/m", citation_count=2),
+        )
+        result = select_combo_urls(urls, select_k=3)
+        assert [item.selection_rank for item in result] == [0, 1, 2]
+        assert [item.value.url for item in result] == [
+            "https://example.com/a",
+            "https://example.com/m",
+            "https://example.com/z",
+        ]
+
+    def test_selection_rank_consecutive_after_refill(self):
+        """回填场景：rank 仍在最终顺序上从 0 连续递增。"""
+        urls = _urls(
+            _url("https://example.com/a-prime", title="完整指南（升级版）", citation_count=1),
+            _url("https://example.com/c", title="C标题", citation_count=3),
+            _url("https://example.com/a", title="完整指南", citation_count=5),
+            _url("https://example.com/b", title="B标题", citation_count=4),
+        )
+        result = select_combo_urls(urls, select_k=4)
+        assert [item.selection_rank for item in result] == [0, 1, 2, 3]
+        assert [item.value.url for item in result] == [
+            "https://example.com/a",
+            "https://example.com/b",
+            "https://example.com/c",
+            "https://example.com/a-prime",
+        ]
+
+    def test_normalized_url_snapshotted_or_raw_fallback(self):
+        """normalized_url 从快照保留；快照缺失或为空时回退 raw URL。"""
+        urls = _urls(
+            _url("https://example.com/a", normalized_url="https://norm.example/a"),
+            {"url": "https://example.com/b"},  # 缺 normalized_url
+            {"url": "https://example.com/c", "normalized_url": "", "citation_count": 0},
+        )
+        result = select_combo_urls(urls, select_k=3)
+        assert [item.normalized_url for item in result] == [
+            "https://example.com/b",
+            "https://example.com/c",
+            "https://norm.example/a",
+        ]
+        assert [item.value.url for item in result] == [
+            "https://example.com/b",
+            "https://example.com/c",
+            "https://example.com/a",
         ]
 
 
@@ -394,45 +476,36 @@ class TestRobustness:
             },
         ]
         result = select_combo_urls(urls, select_k=3)
-        assert [u["url"] for u in result] == [
+        assert [item.value.url for item in result] == [
             "https://example.com/rich",
             "https://example.com/bare",
             "https://example.com/zero",
         ]
 
-    def test_returns_copies_and_keeps_extra_keys(self):
-        """返回选中项的 dict 副本：保留额外键、不修改入参。"""
+    def test_returns_value_objects_and_keeps_input_untouched(self):
+        """返回 SelectedComboUrl 值对象：保留排序字段内容、不修改入参、返回新列表。"""
         original = [
             _url(
                 "https://example.com/a",
                 citation_count=2,
-                url_hash="h" * 64,
-                id=123,
+                ai_platform_counts={"deepseek": 2},
+                quoted_texts=["q1", "q2"],
             ),
             _url("https://example.com/b", citation_count=1),
         ]
         input_snapshot = [{k: v for k, v in item.items()} for item in original]
         result = select_combo_urls(original, select_k=2)
 
-        # 输出是 dict 副本，与输入对象不同
-        assert result[0] is not original[0]
-        assert result[0]["url_hash"] == "h" * 64
-        assert result[0]["id"] == 123
+        # 输出是 SelectedComboUrl 值对象（含 selection_rank / normalized_url），非入参 dict
+        assert all(isinstance(item, SelectedComboUrl) for item in result)
+        assert [item.value.url for item in result] == [
+            "https://example.com/a",
+            "https://example.com/b",
+        ]
+        assert result[0].value.ai_platform_counts == {"deepseek": 2}
+        assert result[0].value.quoted_texts == ["q1", "q2"]
+        assert result[0].normalized_url == "https://example.com/a"
         # 入参未被修改
         assert original == input_snapshot
         # 返回列表也是新对象
         assert result is not original
-
-    def test_returns_ordered_copies_with_nested_containers_preserved(self):
-        """副本保留嵌套容器内容（ai_platform_counts / quoted_texts）。"""
-        urls = _urls(
-            _url(
-                "https://example.com/a",
-                citation_count=1,
-                ai_platform_counts={"deepseek": 2},
-                quoted_texts=["q1", "q2"],
-            )
-        )
-        result = select_combo_urls(urls, select_k=1)
-        assert result[0]["ai_platform_counts"] == {"deepseek": 2}
-        assert result[0]["quoted_texts"] == ["q1", "q2"]

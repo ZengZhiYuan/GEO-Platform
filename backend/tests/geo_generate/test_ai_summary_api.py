@@ -97,9 +97,9 @@ def test_ai_summary_success_writes_ai_revisions_and_success_task(
         assert revision.content == _AI_CONTENT_BY_KEY[item.kb_key]
 
     ai_summary_llm.generate_text.assert_called_once()
-    call_kwargs = ai_summary_llm.generate_text.call_args.kwargs
-    assert "素材全文：宋城演艺与主题公园。" in call_kwargs["user_prompt"]
-    assert "# 品牌视角" in call_kwargs["user_prompt"]
+    request = ai_summary_llm.generate_text.call_args.args[0]
+    assert "素材全文：宋城演艺与主题公园。" in request.user_prompt
+    assert "# 品牌视角" in request.user_prompt
 
 
 def test_ai_summary_overwrites_manual_locked_and_sets_auto(
@@ -291,16 +291,19 @@ def test_ai_summary_incomplete_llm_md_fails_without_knowledge_mutation(
     assert ai_count == 0
 
 
-def test_ai_summary_llm_runs_outside_db_transaction(db, ready_material):
+@pytest.mark.anyio
+async def test_ai_summary_llm_runs_outside_db_transaction(db, ready_material):
     """组装 template_md/material_texts 后 commit 结束读事务，再调 LLM。"""
-    from unittest.mock import Mock
+    from unittest.mock import AsyncMock
 
     from app.geo_generate.services.knowledge import execute_ai_summary
 
-    llm = Mock()
+    llm = AsyncMock()
+    llm.report_business_failure = AsyncMock()
+    llm.aclose = AsyncMock()
     saw_open_txn = {"value": False}
 
-    def _generate_text(**_kwargs):
+    async def _generate_text(request, *, failure_context):
         # 与请求共用同一 Session 时才能断言；API 层另开 session 故直调服务
         if db.in_transaction():
             saw_open_txn["value"] = True
@@ -308,20 +311,172 @@ def test_ai_summary_llm_runs_outside_db_transaction(db, ready_material):
 
     llm.generate_text.side_effect = _generate_text
 
-    task = execute_ai_summary(
+    async def _factory(context):
+        return llm
+
+    task = await execute_ai_summary(
         db,
         project_id=ready_material.project_id,
         material_ids=[ready_material.id],
-        llm_factory=lambda context: llm,
+        llm_factory=_factory,
     )
 
     assert task.status == "success"
-    llm.generate_text.assert_called_once()
+    llm.generate_text.assert_awaited_once()
     assert saw_open_txn["value"] is False
 
 
-def test_ai_summary_failure_records_brand_kb_task_context(db, ready_material):
-    from unittest.mock import Mock
+@pytest.mark.anyio
+async def test_ai_summary_llm_blocked_keeps_rebuilding_visible_then_success(
+    db, session_factory, ready_material
+):
+    """LLM 阻塞期间：短会话必须可见 rebuilding，且知识版本不得切换；
+    放行后任务 success 且素材置 used。"""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    import anyio
+
+    from app.geo_generate.services.knowledge import execute_ai_summary
+
+    gate = anyio.Event()
+    release = anyio.Event()
+
+    async def _generate_text(request, *, failure_context):
+        assert not db.in_transaction()
+        gate.set()
+        await release.wait()
+        return _ai_md()
+
+    llm = AsyncMock()
+    llm.generate_text.side_effect = _generate_text
+    llm.report_business_failure = AsyncMock()
+    llm.aclose = AsyncMock()
+
+    async def _factory(context):
+        return llm
+
+    pending = asyncio.create_task(
+        execute_ai_summary(
+            db,
+            project_id=ready_material.project_id,
+            material_ids=[ready_material.id],
+            llm_factory=_factory,
+        )
+    )
+    await gate.wait()
+
+    # LLM 未返回：另一短会话读取任务必须已是 rebuilding，且无任何 ai 版本
+    with session_factory() as short:
+        task = short.scalars(
+            select(BrandKbTask).where(BrandKbTask.trigger_type == "ai_summarize")
+        ).one()
+        assert task.status == "rebuilding"
+        assert task.completed_at is None
+        assert (
+            short.scalar(
+                select(func.count())
+                .select_from(BrandKbRevision)
+                .where(BrandKbRevision.origin_type == "ai")
+            )
+            or 0
+        ) == 0
+    assert (db.scalar(select(func.count()).select_from(BrandKbRevision)) or 0) == 0
+
+    release.set()
+    result = await pending
+    assert result.status == "success"
+    db.refresh(ready_material)
+    assert ready_material.status == "used"
+    ai_count = db.scalar(
+        select(func.count())
+        .select_from(BrandKbRevision)
+        .where(BrandKbRevision.origin_type == "ai")
+    )
+    assert ai_count == len(KNOWLEDGE_TEMPLATE)
+
+
+@pytest.mark.anyio
+async def test_ai_summary_llm_blocked_failure_keeps_original_knowledge(
+    db, session_factory, ready_material, target_brand
+):
+    """LLM 阻塞期间任务 rebuilding；LLM 异常后任务 failed 且原知识不动。"""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    import anyio
+
+    from app.geo_generate.services.knowledge import execute_ai_summary
+    from app.geo_generate.services.llm import GenerateLlmError
+
+    seed_md = render_knowledge_markdown(
+        KNOWLEDGE_TEMPLATE,
+        {leaf.kb_key: f"保留-{leaf.title}" for leaf in KNOWLEDGE_TEMPLATE},
+    )
+    from app.geo_generate.services.knowledge import save_knowledge_markdown
+
+    save_knowledge_markdown(
+        db, project_id=target_brand.project_id, content=seed_md
+    )
+    db.commit()
+    items_before = {
+        item.kb_key: (item.status, item.update_mode, item.current_revision_id)
+        for item in db.scalars(select(BrandKbItem)).all()
+    }
+    revisions_before = db.scalar(select(func.count()).select_from(BrandKbRevision))
+
+    gate = anyio.Event()
+    release = anyio.Event()
+
+    async def _generate_text(request, *, failure_context):
+        gate.set()
+        await release.wait()
+        raise GenerateLlmError("boom after block")
+
+    llm = AsyncMock()
+    llm.generate_text.side_effect = _generate_text
+    llm.report_business_failure = AsyncMock()
+    llm.aclose = AsyncMock()
+
+    async def _factory(context):
+        return llm
+
+    pending = asyncio.create_task(
+        execute_ai_summary(
+            db,
+            project_id=ready_material.project_id,
+            material_ids=[ready_material.id],
+            llm_factory=_factory,
+        )
+    )
+    await gate.wait()
+    with session_factory() as short:
+        task = short.scalars(
+            select(BrandKbTask).where(BrandKbTask.trigger_type == "ai_summarize")
+        ).one()
+        assert task.status == "rebuilding"
+        assert task.completed_at is None
+        assert (
+            short.scalar(select(func.count()).select_from(BrandKbRevision)) or 0
+        ) == revisions_before
+
+    release.set()
+    result = await pending
+    assert result.status == "failed"
+    assert result.error_message
+    assert "boom" in result.error_message
+
+    items_after = {
+        item.kb_key: (item.status, item.update_mode, item.current_revision_id)
+        for item in db.scalars(select(BrandKbItem)).all()
+    }
+    assert items_after == items_before
+    assert db.scalar(select(func.count()).select_from(BrandKbRevision)) == revisions_before
+
+
+@pytest.mark.anyio
+async def test_ai_summary_failure_records_brand_kb_task_context(db, ready_material):
+    from unittest.mock import AsyncMock
 
     from app.core.llm_failure_log import LLMFailureSource
     from app.geo_generate.services.knowledge import execute_ai_summary
@@ -329,13 +484,13 @@ def test_ai_summary_failure_records_brand_kb_task_context(db, ready_material):
 
     captured_contexts = []
 
-    def _failing_factory(context):
+    async def _failing_factory(context):
         captured_contexts.append(context)
-        llm = Mock()
+        llm = AsyncMock()
         llm.generate_text.side_effect = GenerateLlmError("boom")
         return llm
 
-    task = execute_ai_summary(
+    task = await execute_ai_summary(
         db,
         project_id=ready_material.project_id,
         material_ids=[ready_material.id],
@@ -352,7 +507,8 @@ def test_ai_summary_failure_records_brand_kb_task_context(db, ready_material):
     assert context.tenant_id == task.tenant_id
 
 
-def test_ai_summary_missing_template_title_records_validation_failure(
+@pytest.mark.anyio
+async def test_ai_summary_missing_template_title_records_validation_failure(
     db, ready_material
 ):
     """Codex P1：LLM 成功但缺模板标题（校验失败）必须同 call_id 补记 validation 记录。"""
@@ -360,7 +516,7 @@ def test_ai_summary_missing_template_title_records_validation_failure(
 
     from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
     from app.geo_generate.services.knowledge import execute_ai_summary
-    from app.geo_generate.services.llm import GenerateLlm
+    from app.geo_generate.services.llm import AsyncGenerateLlm
 
     captured = []
     # 只含前两个模板标题，其余整块缺失 → _parse_complete_ai_knowledge_md 不可解析
@@ -369,7 +525,7 @@ def test_ai_summary_missing_template_title_records_validation_failure(
     ) + "\n"
 
     class _FakeCompletions:
-        def create(self, **kwargs):
+        async def create(self, **kwargs):
             return SimpleNamespace(
                 choices=[
                     SimpleNamespace(message=SimpleNamespace(content=incomplete_md))
@@ -381,9 +537,9 @@ def test_ai_summary_missing_template_title_records_validation_failure(
 
     factory_contexts = []
 
-    def _factory(context):
+    async def _factory(context):
         factory_contexts.append(context)
-        return GenerateLlm(
+        return AsyncGenerateLlm(
             base_url="https://llm.test/v1",
             api_key="sk-test",
             model="gpt-test",
@@ -392,7 +548,7 @@ def test_ai_summary_missing_template_title_records_validation_failure(
             failure_sink=captured.append,
         )
 
-    task = execute_ai_summary(
+    task = await execute_ai_summary(
         db,
         project_id=ready_material.project_id,
         material_ids=[ready_material.id],
@@ -819,3 +975,59 @@ def test_ai_summary_accepts_used_material(client, db, target_brand, ai_summary_l
     assert body["data"]["accepted"] is True
     assert body["data"]["source_material_ids"] == [row.id]
     ai_summary_llm.generate_text.assert_called_once()
+
+
+@pytest.mark.anyio
+async def test_ai_summary_stage1_failure_rolls_back_and_marks_failed(
+    db, ready_material, monkeypatch
+):
+    """阶段 1 组装/commit 异常：先 rollback 再查库落 failed，不抛 PendingRollbackError。
+
+    审查 P1-5：except 未 rollback 时 Session 处于 pending rollback，_require_kb_rebuild_claim
+    的查询会抛 PendingRollbackError，任务卡在 rebuilding。
+    """
+    from unittest.mock import AsyncMock
+
+    from app.geo_generate.services import knowledge as knowledge_mod
+    from app.geo_generate.services.knowledge import execute_ai_summary
+
+    def _boom(db, project_id, brand_id):
+        # 业务组装异常（如素材/template 读取失败）；测试通过 rollback 调用计数
+        # 验证 except 入口先清理 Session（PG 下 DBAPI 错误会使 Session 进入
+        # rollback-only，不 rollback 直接查询会抛 PendingRollbackError）。
+        raise RuntimeError("template prepare failed")
+
+    monkeypatch.setattr(knowledge_mod, "ensure_template_items", _boom)
+
+    llm = AsyncMock()
+    llm.report_business_failure = AsyncMock()
+    llm.aclose = AsyncMock()
+
+    async def _factory(context):
+        return llm
+
+    # 记录阶段 1 异常后 rollback 是否被调用（修复核心：except 入口先清理 Session）
+    rollback_calls: list[int] = []
+    original_rollback = db.rollback
+
+    def _counting_rollback():
+        rollback_calls.append(1)
+        return original_rollback()
+
+    monkeypatch.setattr(db, "rollback", _counting_rollback)
+
+    task = await execute_ai_summary(
+        db,
+        project_id=ready_material.project_id,
+        material_ids=[ready_material.id],
+        llm_factory=_factory,
+    )
+
+    assert rollback_calls == [1]
+
+    # 异常被阶段 1 吞掉并转业务终态：failed 而非 PendingRollbackError 上抛
+    assert task.status == "failed"
+    assert task.completed_at is not None
+    assert "template prepare failed" in (task.error_message or "")
+    # LLM 不得被调用
+    llm.generate_text.assert_not_awaited()

@@ -11,6 +11,7 @@ import dramatiq
 
 from app.core.database import SessionLocal
 from app.geo_generate.services.article_generation import run_article_generation
+from app.geo_generate.services.async_boundary import run_async_from_sync
 from app.worker import broker as _broker  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -36,11 +37,17 @@ def _open_session() -> Session:
 
 @dramatiq.actor(queue_name="article_generation", max_retries=0)
 def generate_article(article_id: int) -> None:
-    """消费单篇文章生成；不重试，由流水线负责状态收尾。"""
+    """消费单篇文章生成；不重试，由流水线负责状态收尾。
+
+    保持同步 def：每消费一条消息恰好经一次 ``run_async_from_sync`` 边界
+    进入 async 流水线，避免在消息处理线程内残留事件循环。
+    """
     try:
-        outcome = run_article_generation(
-            session_factory=_open_session,
-            article_id=int(article_id),
+        outcome = run_async_from_sync(
+            lambda: run_article_generation(
+                session_factory=_open_session,
+                article_id=int(article_id),
+            )
         )
         if outcome == "failed":
             # 业务失败已由流水线落库；勿误报 succeeded（对齐 FEATURE 2026-08-11）

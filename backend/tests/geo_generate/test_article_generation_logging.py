@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
+
+import pytest
 
 from app.geo_generate.schemas.articles import ArticleCreateRequest
 from app.geo_generate.services import articles as article_service
@@ -15,9 +18,17 @@ from tests.geo_generate.test_article_generation_pipeline import (  # noqa: F401
 )
 
 
-def test_run_article_generation_logs_claim_skip(session_factory, caplog):
+def _async_llm_factory(fake: Any):
+    async def _build() -> Any:
+        return fake
+
+    return _build
+
+
+@pytest.mark.anyio
+async def test_run_article_generation_logs_claim_skip(session_factory, caplog):
     with caplog.at_level(logging.INFO):
-        outcome = run_article_generation(
+        outcome = await run_article_generation(
             session_factory=session_factory,
             article_id=999999,
         )
@@ -25,15 +36,16 @@ def test_run_article_generation_logs_claim_skip(session_factory, caplog):
     assert any("[文章生成] 认领跳过" in r.message for r in caplog.records)
 
 
-def test_run_article_generation_logs_success_milestones(
+@pytest.mark.anyio
+async def test_run_article_generation_logs_success_milestones(
     session_factory, pending_article_with_live_context, caplog
 ):
     fake = FakeLlm()
     with caplog.at_level(logging.INFO):
-        outcome = run_article_generation(
+        outcome = await run_article_generation(
             session_factory=session_factory,
             article_id=pending_article_with_live_context,
-            llm_factory=lambda: fake,
+            llm_factory=_async_llm_factory(fake),
         )
     assert outcome == "succeeded"
     joined = "\n".join(r.message for r in caplog.records)

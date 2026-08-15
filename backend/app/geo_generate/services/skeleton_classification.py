@@ -1,15 +1,26 @@
-"""Stage B：信源 URL 文章类型 LLM 分类。"""
+"""Stage B：信源 URL 文章类型 LLM 分类（async）。
+
+分类 LLM 走 prepared parsed request + 显式 ``failure_context``（与合成
+阶段同一异步核心约定）；transport retry 与业务修正重试共享请求预算，
+循环内不再调用 ``asyncio.run``（由 Actor/CLI 同步边界统一进入事件循环）。
+"""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.llm_failure_log import LLMCallContext
 from app.geo_generate.article_types import SKELETON_ARTICLE_TYPE_CODES
-from app.geo_generate.services.llm import GenerateLlmError
+from app.geo_generate.services.llm import (
+    GenerateLlmError,
+    PreparedLlmRequest,
+    prepare_parsed_request,
+)
 from app.geo_generate.services.llm_retry import run_llm_with_transport_retry
 from app.geo_generate.services.prompts import (
     CLASSIFICATION_PROMPT_VERSION,
@@ -46,28 +57,29 @@ class ClassificationBatchOutput(BaseModel):
 
 
 class _GenerateParsedLlm(Protocol):
-    def generate_parsed(
+    """与 ``AsyncGenerateLlm.generate_parsed`` 相同的异步调用协议。"""
+
+    async def generate_parsed(
         self,
+        request: PreparedLlmRequest,
         *,
-        system_prompt: str,
-        user_prompt: str,
-        response_format: type[TModel],
-        temperature: float | None = None,
-        max_tokens: int | None = None,
+        failure_context: LLMCallContext,
     ) -> TModel: ...
 
 
-def classify_source_urls(
+async def classify_source_urls(
     llm: _GenerateParsedLlm,
     *,
     source: SourceGroup,
     batch_size: int,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    failure_context: LLMCallContext,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> dict[str, str | None]:
     """按 URL 顺序分批分类；失败 URL 值为 None，不伪造类型。
 
     ``max_attempts`` 为 transport retry 与业务修正重试共享的请求预算；
+    ``failure_context`` 显式传入每次 LLM 调用（异步核心不保留跨调用上下文）；
     ``sleep`` 供测试注入退避 recorder，生产保持 asyncio.sleep。
     """
     if batch_size < 1:
@@ -79,11 +91,12 @@ def classify_source_urls(
     urls = list(source.urls)
     for start in range(0, len(urls), batch_size):
         batch = urls[start : start + batch_size]
-        codes = _classify_batch(
+        codes = await _classify_batch(
             llm,
             source=source,
             batch=batch,
             max_attempts=max_attempts,
+            failure_context=failure_context,
             sleep=sleep,
         )
         for item, code in zip(batch, codes, strict=True):
@@ -91,17 +104,24 @@ def classify_source_urls(
     return result
 
 
-def _classify_batch(
+async def _classify_batch(
     llm: _GenerateParsedLlm,
     *,
     source: SourceGroup,
     batch: list[CitedUrl],
     max_attempts: int,
+    failure_context: LLMCallContext,
     sleep: Callable[[float], Awaitable[None]],
 ) -> list[str | None]:
-    system_prompt = build_classification_system_prompt()
+    # prepared request 只构造一次；修正重试仅追加修正段，不重选批次。
     base_user_prompt = build_classification_user_prompt(source=source, batch=batch)
-    user_prompt = base_user_prompt
+    base_request = prepare_parsed_request(
+        system_prompt=build_classification_system_prompt(),
+        user_prompt=base_user_prompt,
+        response_model=ClassificationBatchOutput,
+        temperature=0,
+    )
+    request = base_request
     expected_n = len(batch)
 
     # transport retry 与业务修正重试共享 max_attempts 预算：
@@ -112,23 +132,19 @@ def _classify_batch(
         if budget <= 0:
             return [None] * expected_n
 
-        def operation() -> ClassificationBatchOutput:
+        async def operation() -> ClassificationBatchOutput:
             nonlocal used
             used += 1
-            return llm.generate_parsed(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                response_format=ClassificationBatchOutput,
-                temperature=0,
+            return await llm.generate_parsed(
+                request=request,
+                failure_context=failure_context,
             )
 
         try:
-            model = asyncio.run(
-                run_llm_with_transport_retry(
-                    operation,
-                    max_attempts=budget,
-                    sleep=sleep,
-                )
+            model = await run_llm_with_transport_retry(
+                operation,
+                max_attempts=budget,
+                sleep=sleep,
             )
         except GenerateLlmError:
             return [None] * expected_n
@@ -138,10 +154,15 @@ def _classify_batch(
             return parsed
 
         if used < max_attempts:
-            user_prompt = build_classification_correction_user_prompt(
-                base_user_prompt=base_user_prompt,
-                invalid_output=model.model_dump_json(ensure_ascii=False),
-                expected_n=expected_n,
+            # build_classification_correction_user_prompt 头部已内嵌 base_user_prompt，
+            # 直接以 builder 输出作为修正 user_prompt，避免基础提示词重复出现。
+            request = replace(
+                base_request,
+                user_prompt=build_classification_correction_user_prompt(
+                    base_user_prompt=base_user_prompt,
+                    invalid_output=model.model_dump_json(ensure_ascii=False),
+                    expected_n=expected_n,
+                ),
             )
             continue
         return [None] * expected_n

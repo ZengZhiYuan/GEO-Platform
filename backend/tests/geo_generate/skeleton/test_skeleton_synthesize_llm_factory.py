@@ -1,4 +1,4 @@
-"""骨架合成 LLM 默认工厂：模型解析语义（SKELETON_LLM_MODEL 优先）与失败审计。
+"""骨架合成 LLM 默认工厂（async）：模型解析语义（SKELETON_LLM_MODEL 优先）与失败审计。
 
 覆盖：
 - SKELETON_LLM_MODEL 与 GEO_GENERATE_LLM_MODEL 不同值时，取 SKELETON 优先；
@@ -44,14 +44,15 @@ def _settings(
     )
 
 
-def test_synthesize_llm_prefers_skeleton_model_when_both_set(monkeypatch):
-    monkeypatch.setattr(pipeline, "GenerateLlm", _StubLlm)
+@pytest.mark.anyio
+async def test_synthesize_llm_prefers_skeleton_model_when_both_set(monkeypatch):
+    monkeypatch.setattr(pipeline, "AsyncGenerateLlm", _StubLlm)
     monkeypatch.setattr(
         failure_log, "build_llm_failure_sink", lambda settings=None: "synth-sink"
     )
 
     settings = _settings(skeleton_model="skeleton-7b", generic_model="generic-7b")
-    llm = pipeline._build_default_skeleton_synthesize_llm(
+    llm = await pipeline._build_default_skeleton_synthesize_llm(
         settings,
         run_id=9,
         project_id=3,
@@ -74,12 +75,13 @@ def test_synthesize_llm_prefers_skeleton_model_when_both_set(monkeypatch):
     assert kwargs["failure_sink"] == "synth-sink"
 
 
-def test_synthesize_llm_usable_when_generic_model_empty_but_skeleton_set(monkeypatch):
-    monkeypatch.setattr(pipeline, "GenerateLlm", _StubLlm)
+@pytest.mark.anyio
+async def test_synthesize_llm_usable_when_generic_model_empty_but_skeleton_set(monkeypatch):
+    monkeypatch.setattr(pipeline, "AsyncGenerateLlm", _StubLlm)
     monkeypatch.setattr(failure_log, "build_llm_failure_sink", lambda settings=None: None)
 
     settings = _settings(skeleton_model="skeleton-7b", generic_model="")
-    llm = pipeline._build_default_skeleton_synthesize_llm(
+    llm = await pipeline._build_default_skeleton_synthesize_llm(
         settings,
         run_id=1,
         project_id=1,
@@ -90,28 +92,34 @@ def test_synthesize_llm_usable_when_generic_model_empty_but_skeleton_set(monkeyp
     assert llm.model == "skeleton-7b"
 
 
-def test_synthesize_model_name_matches_factory_model(monkeypatch):
-    monkeypatch.setattr(pipeline, "GenerateLlm", _StubLlm)
+@pytest.mark.anyio
+async def test_synthesize_model_name_matches_factory_model(monkeypatch):
+    monkeypatch.setattr(pipeline, "AsyncGenerateLlm", _StubLlm)
     monkeypatch.setattr(failure_log, "build_llm_failure_sink", lambda settings=None: None)
 
     settings = _settings(skeleton_model="skeleton-7b", generic_model="generic-7b")
-    factory_model = pipeline._build_default_skeleton_synthesize_llm(
-        settings,
-        run_id=1,
-        project_id=1,
-        tenant_id=None,
+    factory_model = (
+        await pipeline._build_default_skeleton_synthesize_llm(
+            settings,
+            run_id=1,
+            project_id=1,
+            tenant_id=None,
+        )
     ).model
     # guide 行 model_name 与工厂解析同一 helper，保证记录 = 实际调用模型
     assert pipeline._skeleton_synthesize_model_name(settings) == factory_model == "skeleton-7b"
 
 
-def test_synthesize_llm_raises_when_model_missing(monkeypatch):
+@pytest.mark.anyio
+async def test_synthesize_llm_raises_when_model_missing(monkeypatch):
     sink_calls: list = []
-    monkeypatch.setattr(failure_log, "build_llm_failure_sink", lambda settings=None: sink_calls.append)
+    monkeypatch.setattr(
+        failure_log, "build_llm_failure_sink", lambda settings=None: sink_calls.append
+    )
 
     settings = _settings(skeleton_model="", generic_model="")
     with pytest.raises(GenerateLlmNotConfiguredError, match="must be configured"):
-        pipeline._build_default_skeleton_synthesize_llm(
+        await pipeline._build_default_skeleton_synthesize_llm(
             settings,
             run_id=1,
             project_id=1,
@@ -120,7 +128,8 @@ def test_synthesize_llm_raises_when_model_missing(monkeypatch):
     assert sink_calls and sink_calls[0].error_code == "missing_configuration"
 
 
-def test_synthesize_llm_raises_when_base_url_or_key_missing(monkeypatch):
+@pytest.mark.anyio
+async def test_synthesize_llm_raises_when_base_url_or_key_missing(monkeypatch):
     monkeypatch.setattr(failure_log, "build_llm_failure_sink", lambda settings=None: None)
 
     for settings in (
@@ -128,7 +137,7 @@ def test_synthesize_llm_raises_when_base_url_or_key_missing(monkeypatch):
         _settings(api_key=""),
     ):
         with pytest.raises(GenerateLlmNotConfiguredError, match="must be configured"):
-            pipeline._build_default_skeleton_synthesize_llm(
+            await pipeline._build_default_skeleton_synthesize_llm(
                 settings,
                 run_id=1,
                 project_id=1,

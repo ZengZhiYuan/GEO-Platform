@@ -1,6 +1,7 @@
-"""项目级优化分析全量同步验证（落库 + 进度日志）。
+"""项目级优化分析全量验证（落库 + 进度日志）。
 
-复用正式 ``run_analysis_pipeline``，同步执行（不依赖 Dramatiq 消费）。
+复用正式 ``run_analysis_pipeline``，经 ``run_async_from_sync`` 边界进入
+async 流水线（不依赖 Dramatiq 消费）。
 对窗口内全部待优化问题按 ``prompt_id`` ASC 串行生成理由。
 
 用法（仓库根目录）::
@@ -28,6 +29,7 @@ from app.core.database import SessionLocal
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
 from app.geo_generate.repositories import optimization_analyses as analysis_repo
+from app.geo_generate.services.async_boundary import run_async_from_sync
 from app.geo_generate.services.optimization_analysis import (
     evaluate_project_platforms,
     run_analysis_pipeline,
@@ -58,7 +60,7 @@ class _ProgressReasonGenerator:
         self._total = max(int(total), 0)
         self._index = 0
 
-    def generate(self, issue_context: dict) -> tuple[str, dict, str]:
+    async def generate(self, issue_context: dict) -> tuple[str, dict, str]:
         self._index += 1
         prompt_id = issue_context.get("prompt_id")
         priority = issue_context.get("priority")
@@ -66,17 +68,21 @@ class _ProgressReasonGenerator:
             f"[{self._index}/{self._total}] prompt_id={prompt_id} "
             f"priority={priority} generating"
         )
-        reason, reason_prompt, model = self._inner.generate(issue_context)
+        reason, reason_prompt, model = await self._inner.generate(issue_context)
         _log(
             f"[{self._index}/{self._total}] prompt_id={prompt_id} "
             f"done reason={reason}"
         )
         return reason, reason_prompt, model
 
+    async def aclose(self) -> None:
+        """委托关闭内层默认生成器（本脚本是持有者）。"""
+        await self._inner.aclose()
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="项目级优化分析全量同步验证（需显式授权真实 LLM）",
+        description="项目级优化分析全量验证（经 async 边界复用正式流水线，需显式授权真实 LLM）",
     )
     parser.add_argument("--project-id", type=int, required=True, help="监测项目 ID")
     parser.add_argument(
@@ -87,7 +93,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_project(*, project_id: int) -> dict:
+async def run_project(*, project_id: int) -> dict:
     settings = get_settings()
     if not settings.GEO_GENERATE_OPTIMIZATION_REASON_ENABLED:
         raise BusinessException(
@@ -144,18 +150,22 @@ def run_project(*, project_id: int) -> dict:
         db.close()
 
     generator = _ProgressReasonGenerator(
-        build_default_optimization_reason_generator(settings),
+        await build_default_optimization_reason_generator(settings),
         total=issue_count,
     )
     _log(
         f"[stage] run_analysis_pipeline analysis_id={analysis_id} "
         f"(serial LLM x{issue_count})"
     )
-    run_analysis_pipeline(
-        SessionLocal,
-        analysis_id,
-        reason_generator=generator,
-    )
+    try:
+        await run_analysis_pipeline(
+            SessionLocal,
+            analysis_id,
+            reason_generator=generator,
+        )
+    finally:
+        # 本脚本持有默认生成器（注入流水线，不由流水线关闭）
+        await generator.aclose()
 
     db = SessionLocal()
     try:
@@ -189,7 +199,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     try:
-        result = run_project(project_id=int(args.project_id))
+        result = run_async_from_sync(lambda: run_project(project_id=int(args.project_id)))
     except BusinessException as exc:
         print(
             json.dumps(

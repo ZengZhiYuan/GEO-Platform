@@ -1,10 +1,12 @@
 """生成域统一 LLM transport retry helper 单测。
 
 覆盖：retryable 错误按指数退避重试到成功；非 retryable 错误不重试；
-超过请求预算抛最后一次异常；同步与异步 operation 均受支持。
+超过请求预算抛最后一次异常；只接受异步 operation；取消原样传播。
 """
 
 from __future__ import annotations
+
+import asyncio
 
 import pytest
 
@@ -131,41 +133,22 @@ async def test_max_attempts_one_never_sleeps() -> None:
 
 
 @pytest.mark.anyio
-async def test_supports_sync_operation() -> None:
-    sleep = _SleepRecorder()
+@pytest.mark.parametrize("attempts", [0, -1])
+async def test_retry_rejects_non_positive_attempts(attempts: int) -> None:
+    async def operation() -> str:
+        return "never"
 
-    result = await run_llm_with_transport_retry(
-        lambda: "sync-result", max_attempts=3, sleep=sleep
-    )
-
-    assert result == "sync-result"
-    assert sleep.calls == []
+    with pytest.raises(ValueError, match="max_attempts 必须 >= 1"):
+        await run_llm_with_transport_retry(operation, max_attempts=attempts)
 
 
 @pytest.mark.anyio
-async def test_supports_sync_operation_retryable_error_then_success() -> None:
-    """sync operation 首轮抛 retryable 错误，第二轮成功后返回并按退避 sleep。
+async def test_retry_does_not_swallow_cancellation() -> None:
+    async def operation() -> str:
+        raise asyncio.CancelledError
 
-    该分支依赖 helper 对 sync 返回值逐轮 awaitable 判定；一旦改为只 await
-    首轮或误判 sync 结果，此用例会立即失败。
-    """
-    sleep = _SleepRecorder()
-    attempts = 0
-
-    def operation() -> str:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise _retryable()
-        return "ok"
-
-    result = await run_llm_with_transport_retry(
-        operation, max_attempts=3, sleep=sleep
-    )
-
-    assert result == "ok"
-    assert attempts == 2
-    assert sleep.calls == [2.0]
+    with pytest.raises(asyncio.CancelledError):
+        await run_llm_with_transport_retry(operation, max_attempts=3)
 
 
 @pytest.mark.anyio

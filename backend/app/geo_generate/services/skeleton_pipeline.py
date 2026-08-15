@@ -16,22 +16,26 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
+from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
 from app.core.timezone import now_store
 from app.geo_generate.agents.doh_resolver import DohDnsResolver
 from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
-from app.geo_generate.agents.fetch_tool import FetchOutcome, TieredUrlFetcher
+from app.geo_generate.agents.fetch_tool import (
+    FetchOutcome,
+    TieredUrlFetcher,
+    fetch_url_safely,
+)
 from app.geo_generate.agents.playwright_runtime import PlaywrightRuntime
 from app.geo_generate.agents.skeleton_agent import (
     ComboInput,
     ComboResult,
-    ComboUrlInput,
     FetchSummary,
 )
 from app.geo_generate.services.prompts import (
     SKELETON_PROMPT_VERSION,
     SKELETON_SYNTHESIZE_PROMPT_VERSION,
-    build_skeleton_synthesize_json_user_prompt,
-    build_skeleton_synthesize_markdown_user_prompt,
+    build_skeleton_synthesize_json_request,
+    build_skeleton_synthesize_markdown_request,
 )
 from app.geo_generate.article_types import get_skeleton_article_type
 from app.geo_generate.models import SkeletonAnalysisRun
@@ -41,7 +45,7 @@ from app.geo_generate.services.error_summary import (
     project_error_summary_message,
 )
 from app.geo_generate.services.llm import (
-    GenerateLlm,
+    AsyncGenerateLlm,
     GenerateLlmError,
     GenerateLlmNotConfiguredError,
 )
@@ -55,7 +59,6 @@ from app.geo_generate.services.skeleton_classification import (
     classify_source_urls,
 )
 from app.geo_generate.services.skeleton_context_budget import fit_urls_to_context_budget
-from app.geo_generate.services.skeleton_guide_schema import GuideJson
 from app.geo_generate.services.skeleton_selection import select_combo_urls
 from app.geo_generate.services.skeleton_synthesize import synthesize_combo
 from app.geo_monitoring.models import MonitorProject
@@ -72,30 +75,6 @@ FetcherFactory = Callable[..., Any]
 # 每 combo 至多 30 个 URL 的中等正文场景，避免极长正文把全部 URL 挤到
 # 预算外（YAGNI：超规格就淘汰，不做配置化）。
 _DEFAULT_MAX_PROMPT_CHARS = 60_000
-
-# 预算拟合阶段 markdown prompt 的 guide_json 占位：拟合发生在 JSON 阶段产出之前，
-# 用最小合法 GuideJson 近似 prompt 长度（真实 markdown prompt 在合成时带完整
-# guide_json；二者长度量级一致，超规格就淘汰，不影响淘汰正确性）。
-_FIT_GUIDE_JSON: dict[str, Any] = {
-    "schema_version": 1,
-    "title_pattern": {"template": "占位", "examples": ["占位"], "notes": "占位"},
-    "sections": [
-        {
-            "order": 1,
-            "role": "hook",
-            "heading_pattern": "占位",
-            "purpose": "占位",
-            "fill": {
-                "information_types": ["占位"],
-                "sentence_patterns": ["占位"],
-                "evidence_usage": ["占位"],
-            },
-            "citation_hotspot": {"is_hotspot": True, "evidence": "占位"},
-        }
-    ],
-    "overall_fill_guidance": ["占位"],
-    "source_observations": ["占位"],
-}
 
 
 async def _gather_combos_bounded(
@@ -451,32 +430,21 @@ def enqueue_skeleton_batch(
     return result
 
 
-def _build_default_skeleton_classify_llm(
+async def _build_default_skeleton_classify_llm(
     cfg: Any,
     *,
-    run_id: int,
-    project_id: int,
-    tenant_id: int | None,
-) -> GenerateLlm:
-    """骨架 URL 分类默认 LLM：必须携带 failure_context，避免无参 from_settings TypeError。"""
-    from app.core.llm_failure_log import (
-        LLMCallContext,
-        LLMFailureSource,
-        build_llm_failure_sink,
-    )
+    failure_context: LLMCallContext,
+) -> AsyncGenerateLlm:
+    """骨架 URL 分类默认 LLM：failure_context 由 pipeline 在认领后构造并传入。
 
-    classify_context = LLMCallContext.new(
-        source=LLMFailureSource.GEO_GENERATE_SKELETON_CLASSIFY,
-        operation="classify_skeleton_urls",
-        biz_type="skeleton_analysis_run",
-        biz_id=str(run_id),
-        project_id=project_id,
-        run_id=run_id,
-        tenant_id=tenant_id,
-    )
-    return GenerateLlm.from_settings(
+    failure_context 同时用于客户端初始化失败审计与每次分类调用，保证
+    LLM await 与失败审计使用同一调用上下文；客户端由调用方 async with 关闭。
+    """
+    from app.core.llm_failure_log import build_llm_failure_sink
+
+    return await AsyncGenerateLlm.from_settings(
         cfg,
-        failure_context=classify_context,
+        failure_context=failure_context,
         failure_sink=build_llm_failure_sink(),
     )
 
@@ -493,13 +461,13 @@ def _skeleton_synthesize_model_name(cfg: Any) -> str:
     )
 
 
-def _build_default_skeleton_synthesize_llm(
+async def _build_default_skeleton_synthesize_llm(
     cfg: Any,
     *,
     run_id: int,
     project_id: int,
     tenant_id: int | None,
-) -> GenerateLlm:
+) -> AsyncGenerateLlm:
     """骨架组合两阶段合成的默认 LLM：failure_context 与分类 LLM 同款，生产强制配置。
 
     模型解析走 ``_skeleton_synthesize_model_name``（SKELETON_LLM_MODEL 优先、
@@ -544,7 +512,7 @@ def _build_default_skeleton_synthesize_llm(
                 )
             )
         raise GenerateLlmNotConfiguredError(message)
-    return GenerateLlm(
+    return AsyncGenerateLlm(
         base_url=base_url,
         api_key=api_key,
         model=model,
@@ -554,7 +522,7 @@ def _build_default_skeleton_synthesize_llm(
     )
 
 
-def run_skeleton_pipeline(
+async def run_skeleton_pipeline(
     *,
     session_factory: Callable[[], Session],
     run_id: int,
@@ -567,8 +535,10 @@ def run_skeleton_pipeline(
 ) -> SkeletonPipelineOutcome:
     """抢占 → Stage A/B → 组合分析 → 短事务落库；未捕获异常标记 failed 后原样抛出。
 
-    返回 ``succeeded`` / ``failed`` / ``skipped``，供 Actor 正确记录终态日志
-    （业务失败吞掉后不得误报 succeeded）。
+    async 核心：Stage A 与所有持久化仍使用同步短 Session，LLM await 期间不持有
+    任何数据库事务；Stage B 分类与 Stage C 合成直接 await，共享调用方传入的
+    运行中事件循环。返回 ``succeeded`` / ``failed`` / ``skipped``，供 Actor 正确
+    记录终态日志（业务失败吞掉后不得误报 succeeded）。
     """
     cfg = _resolve_settings(settings)
 
@@ -600,7 +570,11 @@ def run_skeleton_pipeline(
             url_total_preview,
         )
         if not sources:
-            _finalize_empty_success(session_factory, run_id=run_id)
+            _finalize_empty_success(
+                session_factory,
+                run_id=run_id,
+                expected_started_at=claimed.started_at,
+            )
             logger.info(
                 "骨架分析结束 run_id=%s 状态=succeeded 原因=窗口内无信源",
                 run_id,
@@ -610,12 +584,23 @@ def run_skeleton_pipeline(
         batch_size = _settings_int(cfg, "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE", 20)
         # Stage B 分类与 Stage C 合成共享同一 LLM 请求预算（GEO_GENERATE_LLM_MAX_ATTEMPTS）
         max_attempts = _settings_int(cfg, "GEO_GENERATE_LLM_MAX_ATTEMPTS", 3)
-        llm = classify_llm or _build_default_skeleton_classify_llm(
-            cfg,
-            run_id=int(run_id),
+        # run 级分类上下文：客户端初始化审计与每次分类调用共用（不跨 loop 共享客户端）
+        classify_context = LLMCallContext.new(
+            source=LLMFailureSource.GEO_GENERATE_SKELETON_CLASSIFY,
+            operation="classify_skeleton_urls",
+            biz_type="skeleton_analysis_run",
+            biz_id=str(run_id),
             project_id=int(claimed.project_id),
+            run_id=run_id,
             tenant_id=getattr(claimed, "tenant_id", None),
         )
+        if classify_llm is not None:
+            llm = classify_llm
+        else:
+            llm = await _build_default_skeleton_classify_llm(
+                cfg,
+                failure_context=classify_context,
+            )
         classify_model_name = _settings_str(cfg, "GEO_GENERATE_LLM_MODEL", "").strip() or None
         source_total = len(sources)
         logger.info(
@@ -643,110 +628,115 @@ def run_skeleton_pipeline(
         finally:
             reuse_db.close()
 
-        code_by_source: list[tuple[SourceGroup, dict[str, str | None]]] = []
-        model_name_by_url: dict[str, str | None] = {}
-        reuse_hit = 0
-        classify_requested = 0
-        for index, source in enumerate(sources, start=1):
-            logger.info(
-                "骨架阶段B分类中 run_id=%s 进度=%s/%s 域名=%s URL数=%s",
-                run_id,
-                index,
-                source_total,
-                source.normalized_domain,
-                len(source.urls),
-            )
-            codes: dict[str, str | None] = {}
-            pending: list[CitedUrl] = []
-            for cited in source.urls:
-                hit = reuse_by_hash.get(_url_hash(cited.normalized_url))
-                if hit is not None:
-                    codes[cited.url] = hit.article_type_code
-                    model_name_by_url[cited.url] = hit.model_name
-                    reuse_hit += 1
-                else:
-                    pending.append(cited)
-            if pending:
-                pending_source = SourceGroup(
-                    normalized_domain=source.normalized_domain,
-                    site_name=source.site_name,
-                    citation_count=source.citation_count,
-                    urls=pending,
+        # 分类客户端在阶段 B 结束时关闭；异常 / 提前返回路径同样经 __aexit__ 关闭
+        async with llm:
+            code_by_source: list[tuple[SourceGroup, dict[str, str | None]]] = []
+            model_name_by_url: dict[str, str | None] = {}
+            reuse_hit = 0
+            classify_requested = 0
+            for index, source in enumerate(sources, start=1):
+                logger.info(
+                    "骨架阶段B分类中 run_id=%s 进度=%s/%s 域名=%s URL数=%s",
+                    run_id,
+                    index,
+                    source_total,
+                    source.normalized_domain,
+                    len(source.urls),
                 )
-                new_codes = classify_source_urls(
-                    llm,
-                    source=pending_source,
-                    batch_size=batch_size,
-                    max_attempts=max_attempts,
+                codes: dict[str, str | None] = {}
+                pending: list[CitedUrl] = []
+                for cited in source.urls:
+                    hit = reuse_by_hash.get(_url_hash(cited.normalized_url))
+                    if hit is not None:
+                        codes[cited.url] = hit.article_type_code
+                        model_name_by_url[cited.url] = hit.model_name
+                        reuse_hit += 1
+                    else:
+                        pending.append(cited)
+                if pending:
+                    pending_source = SourceGroup(
+                        normalized_domain=source.normalized_domain,
+                        site_name=source.site_name,
+                        citation_count=source.citation_count,
+                        urls=pending,
+                    )
+                    new_codes = await classify_source_urls(
+                        llm,
+                        source=pending_source,
+                        batch_size=batch_size,
+                        max_attempts=max_attempts,
+                        failure_context=classify_context,
+                    )
+                    classify_requested += len(pending)
+                    codes.update(new_codes)
+                    for cited in pending:
+                        model_name_by_url.setdefault(cited.url, classify_model_name)
+                code_by_source.append((source, codes))
+                classified = sum(1 for code in codes.values() if code)
+                logger.info(
+                    "骨架阶段B分类完成 run_id=%s 进度=%s/%s 域名=%s "
+                    "成功=%s 失败=%s",
+                    run_id,
+                    index,
+                    source_total,
+                    source.normalized_domain,
+                    classified,
+                    len(codes) - classified,
                 )
-                classify_requested += len(pending)
-                codes.update(new_codes)
-                for cited in pending:
-                    model_name_by_url.setdefault(cited.url, classify_model_name)
-            code_by_source.append((source, codes))
-            classified = sum(1 for code in codes.values() if code)
+
+            classification_rows, counters, combos = _build_classification_plan(
+                claimed=claimed,
+                code_by_source=code_by_source,
+                classify_model_name=classify_model_name,
+                model_name_by_url=model_name_by_url,
+            )
+            known_counters = {
+                **counters,
+                "combo_total": 0,
+                "combo_succeeded": 0,
+                "combo_skipped": 0,
+            }
             logger.info(
-                "骨架阶段B分类完成 run_id=%s 进度=%s/%s 域名=%s "
-                "成功=%s 失败=%s",
+                "骨架阶段B汇总 run_id=%s URL总数=%s 分类成功=%s "
+                "分类失败=%s 组合数=%s 复用命中=%s 送入LLM=%s",
                 run_id,
-                index,
-                source_total,
-                source.normalized_domain,
-                classified,
-                len(codes) - classified,
+                counters["url_total"],
+                counters["url_classified"],
+                counters["url_classification_failed"],
+                len(combos),
+                reuse_hit,
+                classify_requested,
             )
 
-        classification_rows, counters, combos = _build_classification_plan(
-            claimed=claimed,
-            code_by_source=code_by_source,
-            classify_model_name=classify_model_name,
-            model_name_by_url=model_name_by_url,
-        )
-        known_counters = {
-            **counters,
-            "combo_total": 0,
-            "combo_succeeded": 0,
-            "combo_skipped": 0,
-        }
-        logger.info(
-            "骨架阶段B汇总 run_id=%s URL总数=%s 分类成功=%s "
-            "分类失败=%s 组合数=%s 复用命中=%s 送入LLM=%s",
-            run_id,
-            counters["url_total"],
-            counters["url_classified"],
-            counters["url_classification_failed"],
-            len(combos),
-            reuse_hit,
-            classify_requested,
-        )
+            if counters["url_total"] > 0 and counters["url_classified"] == 0:
+                _persist_all_classification_failed(
+                    session_factory,
+                    run_id=run_id,
+                    expected_started_at=claimed.started_at,
+                    rows=classification_rows,
+                    counters=counters,
+                )
+                logger.info(
+                    "骨架分析结束 run_id=%s 状态=failed "
+                    "错误=all_url_classification_failed",
+                    run_id,
+                )
+                return "failed"
 
-        if counters["url_total"] > 0 and counters["url_classified"] == 0:
-            _persist_all_classification_failed(
-                session_factory,
-                run_id=run_id,
-                rows=classification_rows,
-                counters=counters,
-            )
+            _persist_classifications(session_factory, rows=classification_rows)
             logger.info(
-                "骨架分析结束 run_id=%s 状态=failed "
-                "错误=all_url_classification_failed",
+                "骨架分类结果已落库 run_id=%s 行数=%s",
                 run_id,
+                len(classification_rows),
             )
-            return "failed"
-
-        _persist_classifications(session_factory, rows=classification_rows)
-        logger.info(
-            "骨架分类结果已落库 run_id=%s 行数=%s",
-            run_id,
-            len(classification_rows),
-        )
 
         # guide 行 model_name 记录实际合成模型（SKELETON_LLM_MODEL 优先、
         # 回退 GEO_GENERATE_LLM_MODEL），与 _build_default_skeleton_synthesize_llm
         # 同一解析逻辑。
         agent_model_name = _skeleton_synthesize_model_name(cfg) or classify_model_name
-        # 两阶段合成 LLM：与分类 LLM 同款 failure_context / failure_sink
-        synthesize_llm = _build_default_skeleton_synthesize_llm(
+        # 两阶段合成 LLM：与分类 LLM 同款 failure_context / failure_sink；
+        # 在本 run 阶段结束时关闭，异常路径同样经 __aexit__ 关闭
+        synthesize_llm = await _build_default_skeleton_synthesize_llm(
             cfg,
             run_id=int(run_id),
             project_id=int(claimed.project_id),
@@ -755,17 +745,20 @@ def run_skeleton_pipeline(
         select_k = int((claimed.params or {}).get("select_k") or _settings_int(
             cfg, "GEO_GENERATE_SKELETON_SELECT_K", 30
         ))
-        combo_outcomes = _run_combos(
-            combos=combos,
-            settings=cfg,
-            agent_model_name=agent_model_name,
-            fetcher_factory=fetcher_factory,
-            llm=synthesize_llm,
-            select_k=select_k,
-            max_attempts=max_attempts,
-            max_prompt_chars=_DEFAULT_MAX_PROMPT_CHARS,
-            run_id=run_id,
-        )
+        async with synthesize_llm:
+            combo_outcomes = await _run_combos(
+                combos=combos,
+                settings=cfg,
+                agent_model_name=agent_model_name,
+                fetcher_factory=fetcher_factory,
+                llm=synthesize_llm,
+                select_k=select_k,
+                max_attempts=max_attempts,
+                max_prompt_chars=_DEFAULT_MAX_PROMPT_CHARS,
+                run_id=run_id,
+                project_id=int(claimed.project_id),
+                tenant_id=getattr(claimed, "tenant_id", None),
+            )
         final_status = _persist_combo_results(
             session_factory,
             run_id=run_id,
@@ -779,6 +772,7 @@ def run_skeleton_pipeline(
         _log_and_mark_pipeline_failed(
             session_factory,
             run_id=run_id,
+            expected_started_at=claimed.started_at,
             error=exc,
             counters=known_counters,
         )
@@ -790,6 +784,7 @@ def run_skeleton_pipeline(
         _log_and_mark_pipeline_failed(
             session_factory,
             run_id=run_id,
+            expected_started_at=claimed.started_at,
             error=exc,
             counters=known_counters,
         )
@@ -800,6 +795,7 @@ def _log_and_mark_pipeline_failed(
     session_factory: Callable[[], Session],
     *,
     run_id: int,
+    expected_started_at: Any,
     error: BaseException,
     counters: dict[str, int] | None,
 ) -> None:
@@ -812,6 +808,7 @@ def _log_and_mark_pipeline_failed(
     _mark_run_failed(
         session_factory,
         run_id=run_id,
+        expected_started_at=expected_started_at,
         error=error,
         counters=counters,
     )
@@ -861,15 +858,14 @@ def _finalize_empty_success(
     session_factory: Callable[[], Session],
     *,
     run_id: int,
+    expected_started_at: Any,
 ) -> None:
     db = session_factory()
     try:
-        run = db.get(SkeletonAnalysisRun, run_id)
-        if run is None:
-            return
-        skeleton_repo.finalize_run(
+        if not skeleton_repo.finalize_run_guarded(
             db,
-            run,
+            run_id=run_id,
+            expected_started_at=expected_started_at,
             status="succeeded",
             counters={
                 "source_count": 0,
@@ -882,7 +878,13 @@ def _finalize_empty_success(
             },
             completed_at=now_store(),
             error_summary=None,
-        )
+        ):
+            db.rollback()
+            logger.info(
+                "[骨架分析] 终态写被 claim 守卫拦截 run_id=%s 状态=succeeded",
+                run_id,
+            )
+            return
         db.commit()
     except Exception:
         db.rollback()
@@ -984,19 +986,17 @@ def _persist_all_classification_failed(
     session_factory: Callable[[], Session],
     *,
     run_id: int,
+    expected_started_at: Any,
     rows: list[dict[str, Any]],
     counters: dict[str, int],
 ) -> None:
     db = session_factory()
     try:
         skeleton_repo.bulk_insert_classifications(db, rows)
-        run = db.get(SkeletonAnalysisRun, run_id)
-        if run is None:
-            db.rollback()
-            return
-        skeleton_repo.finalize_run(
+        if not skeleton_repo.finalize_run_guarded(
             db,
-            run,
+            run_id=run_id,
+            expected_started_at=expected_started_at,
             status="failed",
             counters={
                 **counters,
@@ -1009,7 +1009,13 @@ def _persist_all_classification_failed(
                 message="all_url_classification_failed",
                 stage="pipeline",
             ),
-        )
+        ):
+            db.rollback()
+            logger.info(
+                "[骨架分析] 终态写被 claim 守卫拦截 run_id=%s 状态=failed",
+                run_id,
+            )
+            return
         db.commit()
     except Exception:
         db.rollback()
@@ -1019,7 +1025,11 @@ def _persist_all_classification_failed(
 
 
 class _RecordingFetcher:
-    """包装 fetcher，收集 per-URL 台账供落库；透传 quoted_texts 给内层抽取。"""
+    """包装 fetcher，记录已隔离后的 per-URL outcome 供落库；透传 quoted_texts。
+
+    异常隔离只发生在 ``fetch_url_safely`` 内：``BaseException``（取消 /
+    Dramatiq 超时）向外传播，普通异常转成 ``FetchOutcome`` 失败后再记录。
+    """
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
@@ -1031,7 +1041,11 @@ class _RecordingFetcher:
         *,
         quoted_texts: tuple[str, ...] = (),
     ) -> FetchOutcome:
-        outcome = await self._inner.fetch_once(url, quoted_texts=quoted_texts)
+        outcome = await fetch_url_safely(
+            self._inner,
+            url=url,
+            quoted_texts=quoted_texts,
+        )
         self.outcomes.append(outcome)
         return outcome
 
@@ -1088,11 +1102,13 @@ async def _execute_combo(
     *,
     select_k: int,
     fetcher: _RecordingFetcher,
-    llm: GenerateLlm,
+    llm: AsyncGenerateLlm,
     max_attempts: int,
     max_prompt_chars: int,
     agent_model_name: str | None,
     run_id: int,
+    project_id: int | None = None,
+    tenant_id: int | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> _ComboOutcome:
     """组合事务外执行：选 N → 只抓入选 → 预算淘汰 → 两阶段合成。
@@ -1104,56 +1120,59 @@ async def _execute_combo(
     - 0 最终 URL / JSON invalid_output / 非 retryable LLM 错误均落到
       ComboResult.status ∈ {succeeded, skipped}（models 约束仅这两态）。
     """
-    # 1) 选 N：CitedUrl 快照 → select_combo_urls（纯快照，不抓取、不调 LLM）
-    snapshots = select_combo_urls(
+    # 1) 选 N：CitedUrl 快照 → select_combo_urls（纯快照，不抓取、不调 LLM）。
+    #    返回 SelectedComboUrl 值对象：selection_rank 即最终优先级，
+    #    顺序 = 六级排序/标题近重复去重/回填后的最终顺序。
+    selected = select_combo_urls(
         [_combo_url_snapshot(item) for item in work.urls],
         select_k=select_k,
     )
-    selected_urls = [snapshot["url"] for snapshot in snapshots]
-    url_hash_by_snapshot = {
-        snapshot["url"]: work.classification_by_url.get(snapshot["url"])
-        for snapshot in snapshots
-    }
+    # 分类 url_hash 按 raw URL 反查（_build_classification_plan 已按
+    # normalized_url 计算），最终 llm_url_hashes 顺序与选择顺序一致
+    url_hash_by_url = work.classification_by_url
 
-    # 2) 只抓入选 URL：quoted_texts 透传供正文抽取加权
+    # 2) 只抓入选 URL：quoted_texts 透传供正文抽取加权；抓取顺序=选择顺序
     bodies: dict[str, str] = {}
-    for url in selected_urls:
-        snapshot = next(s for s in snapshots if s["url"] == url)
+    for item in selected:
         outcome = await fetcher.fetch_once(
-            url,
-            quoted_texts=tuple(snapshot.get("quoted_texts") or ()),
+            item.value.url,
+            quoted_texts=tuple(item.value.quoted_texts),
         )
         if outcome.ok and outcome.text and outcome.text.strip():
-            bodies[url] = outcome.text
+            bodies[item.value.url] = outcome.text
 
-    # 3) 预算淘汰：JSON / Markdown 两阶段使用同一最终 URL 集
+    # 3) 预算淘汰：JSON / Markdown 两阶段使用同一最终 URL 集；
+    #    预算保持选择顺序，只过滤空正文并从尾部淘汰（不二次排序）；
+    #    回调返回真实 PreparedLlmRequest（budget 与执行共用 prompts builders）。
     article_type = get_skeleton_article_type(work.article_type_code)
     assert article_type is not None
     combo = ComboInput(
         normalized_domain=work.normalized_domain,
         site_name=work.site_name or work.normalized_domain,
         article_type=article_type,
-        urls=[
-            ComboUrlInput(
-                url=snapshot["url"],
-                title=snapshot.get("title"),
-                citation_count=int(snapshot.get("citation_count") or 0),
-                ai_platform_counts=dict(snapshot.get("ai_platform_counts") or {}),
-                quoted_texts=list(snapshot.get("quoted_texts") or ()),
-            )
-            for snapshot in snapshots
-        ],
+        urls=[item.value for item in selected],
     )
-    final_urls = fit_urls_to_context_budget(
-        combo.urls,
+    final_selected = fit_urls_to_context_budget(
+        selected,
         bodies,
-        build_json_prompt=lambda urls: build_skeleton_synthesize_json_user_prompt(
-            combo=combo, urls=urls, bodies=bodies
+        build_json_request=lambda urls: build_skeleton_synthesize_json_request(
+            combo=combo, urls=[u.value for u in urls], bodies=bodies
         ),
-        build_markdown_prompt=lambda urls: build_skeleton_synthesize_markdown_user_prompt(
-            combo=combo, urls=urls, bodies=bodies, guide_json=GuideJson(**_FIT_GUIDE_JSON)
+        build_markdown_request=lambda urls: build_skeleton_synthesize_markdown_request(
+            combo=combo, urls=[u.value for u in urls], bodies=bodies
         ),
         max_prompt_chars=max_prompt_chars,
+    )
+    # JSON URL 集在进入 synthesize 前冻结：final_selected 原样传给 synthesize，
+    # 修正重试不重选 URL。
+    synthesize_context = LLMCallContext.new(
+        source=LLMFailureSource.GEO_GENERATE_SKELETON_SYNTHESIZE,
+        operation="synthesize_combo",
+        biz_type="skeleton_analysis_run",
+        biz_id=str(run_id),
+        project_id=project_id,
+        run_id=run_id,
+        tenant_id=tenant_id,
     )
 
     # 4) 两阶段合成；非 retryable LLM 错误映射为 skipped（models 仅允许
@@ -1164,9 +1183,10 @@ async def _execute_combo(
     try:
         result = await synthesize_combo(
             combo=combo,
-            final_urls=final_urls,
+            final_selected=final_selected,
             bodies=bodies,
             llm=llm,
+            failure_context=synthesize_context,
             max_attempts=max_attempts,
             fetch_summary=fetch_summary,
             sleep=sleep,
@@ -1189,9 +1209,9 @@ async def _execute_combo(
         )
     if result.status == "succeeded":
         llm_url_hashes = [
-            url_hash_by_snapshot[u.url]
-            for u in final_urls
-            if url_hash_by_snapshot.get(u.url)
+            url_hash_by_url[item.value.url]
+            for item in final_selected
+            if url_hash_by_url.get(item.value.url)
         ]
 
     return _ComboOutcome(
@@ -1203,51 +1223,27 @@ async def _execute_combo(
     )
 
 
-def _run_combos(
+async def _run_combos(
     *,
     combos: list[_ComboWork],
     settings: Any,
     agent_model_name: str | None,
     fetcher_factory: FetcherFactory | None,
-    llm: GenerateLlm,
+    llm: AsyncGenerateLlm,
     select_k: int,
     max_attempts: int,
     max_prompt_chars: int,
     run_id: int,
+    project_id: int,
+    tenant_id: int | None,
 ) -> list[_ComboOutcome]:
+    """受控并发执行全部 combo；取消/超时经 pipeline/Actor 既有处理继续向上传播。"""
     if not combos:
         logger.info(
             "骨架阶段C跳过 run_id=%s 原因=无有效组合",
             run_id,
         )
         return []
-    return asyncio.run(
-        _run_combos_async(
-            combos=combos,
-            settings=settings,
-            agent_model_name=agent_model_name,
-            fetcher_factory=fetcher_factory,
-            llm=llm,
-            select_k=select_k,
-            max_attempts=max_attempts,
-            max_prompt_chars=max_prompt_chars,
-            run_id=run_id,
-        )
-    )
-
-
-async def _run_combos_async(
-    *,
-    combos: list[_ComboWork],
-    settings: Any,
-    agent_model_name: str | None,
-    fetcher_factory: FetcherFactory | None,
-    llm: GenerateLlm,
-    select_k: int,
-    max_attempts: int,
-    max_prompt_chars: int,
-    run_id: int,
-) -> list[_ComboOutcome]:
     concurrency = _settings_int(settings, "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY", 5)
     fetch_timeout = float(
         _settings_int(settings, "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS", 20)
@@ -1322,6 +1318,8 @@ async def _run_combos_async(
                     max_prompt_chars=max_prompt_chars,
                     agent_model_name=agent_model_name,
                     run_id=run_id,
+                    project_id=project_id,
+                    tenant_id=tenant_id,
                 )
                 async with progress_lock:
                     completed += 1
@@ -1519,10 +1517,6 @@ def _persist_combo_results(
             )
         if guide_rows:
             skeleton_repo.insert_guides(db, guide_rows)
-        run = db.get(SkeletonAnalysisRun, run_id)
-        if run is None:
-            db.rollback()
-            return status
         error_summary = (
             None
             if status != "failed"
@@ -1531,9 +1525,13 @@ def _persist_combo_results(
                 stage="pipeline",
             )
         )
-        skeleton_repo.finalize_run(
+        # 终态守卫（SPEC §8.1）：长时间 await 后 run 必须仍由本次认领持有
+        # （status='running' 且 started_at 一致），否则回滚本次 fetch/guide 写入，
+        # 不得覆盖其他执行者写下的新终态。
+        if not skeleton_repo.finalize_run_guarded(
             db,
-            run,
+            run_id=run_id,
+            expected_started_at=claimed.started_at,
             status=status,
             counters={
                 **counters,
@@ -1543,7 +1541,14 @@ def _persist_combo_results(
             },
             completed_at=now_store(),
             error_summary=error_summary,
-        )
+        ):
+            db.rollback()
+            logger.info(
+                "[骨架分析] 终态写被 claim 守卫拦截 run_id=%s 状态=%s",
+                run_id,
+                status,
+            )
+            return status
         db.commit()
         logger.info(
             "骨架分析结束 run_id=%s 状态=%s "
@@ -1582,10 +1587,14 @@ def _mark_run_failed(
     session_factory: Callable[[], Session],
     *,
     run_id: int,
+    expected_started_at: Any,
     error: BaseException,
     counters: dict[str, int] | None = None,
 ) -> None:
-    """标记 run 失败；若 Stage A/B 已算出计数则回填，避免全 0。"""
+    """标记 run 失败；若 Stage A/B 已算出计数则回填，避免全 0。
+
+    终态写带 claim 守卫：失去认领（被停止/回收/其他执行者改写）时不再覆盖。
+    """
     failed_counters = {
         "source_count": 0,
         "url_total": 0,
@@ -1602,13 +1611,10 @@ def _mark_run_failed(
 
     db = session_factory()
     try:
-        run = db.get(SkeletonAnalysisRun, run_id)
-        if run is None:
-            db.rollback()
-            return
-        skeleton_repo.finalize_run(
+        if not skeleton_repo.finalize_run_guarded(
             db,
-            run,
+            run_id=run_id,
+            expected_started_at=expected_started_at,
             status="failed",
             counters=failed_counters,
             completed_at=now_store(),
@@ -1617,7 +1623,13 @@ def _mark_run_failed(
                 stage="pipeline",
                 exc=error,
             ),
-        )
+        ):
+            db.rollback()
+            logger.info(
+                "[骨架分析] 终态写被 claim 守卫拦截 run_id=%s 状态=failed",
+                run_id,
+            )
+            return
         db.commit()
         logger.info(
             "骨架分析已标记失败 run_id=%s 状态=failed",

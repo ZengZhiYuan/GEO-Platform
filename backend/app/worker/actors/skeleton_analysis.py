@@ -12,6 +12,7 @@ import dramatiq
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
+from app.geo_generate.services.async_boundary import run_async_from_sync
 from app.geo_generate.services.skeleton_pipeline import (
     enqueue_skeleton_batch,
     run_skeleton_pipeline,
@@ -69,10 +70,16 @@ def run_skeleton_analysis_batch() -> dict:
     time_limit=skeleton_actor_time_limit_ms(),
 )
 def analyze_skeleton_run(run_id: int) -> None:
-    """消费单次骨架分析 run；不重试，由 pipeline 负责状态收尾。"""
+    """消费单次骨架分析 run；不重试，由 pipeline 负责状态收尾。
+
+    保持同步 def：每消费一条消息恰好经一次 ``run_async_from_sync`` 边界
+    进入 async pipeline，避免在消息处理线程内残留事件循环。
+    """
     try:
-        outcome = run_skeleton_pipeline(
-            session_factory=_open_session, run_id=int(run_id)
+        outcome = run_async_from_sync(
+            lambda: run_skeleton_pipeline(
+                session_factory=_open_session, run_id=int(run_id)
+            )
         )
         if outcome == "failed":
             # 业务失败已由流水线落库；勿误报 succeeded（对齐 FEATURE 2026-08-11）

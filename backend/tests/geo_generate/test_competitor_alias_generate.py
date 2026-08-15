@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 
 from app.core.exceptions import BusinessException
 from app.geo_generate.models import BrandKbTask, CompetitorKb
+from app.geo_generate.services.async_boundary import run_async_from_sync
 from app.geo_generate.services.competitors import (
     normalize_generated_aliases,
     parse_alias_json_list,
@@ -96,8 +97,8 @@ def test_generate_aliases_returns_normalized_list(client, db, project, fake_llm)
     assert (
         db.scalar(select(func.count()).select_from(BrandKbTask)) or 0
     ) == before_tasks
-    kwargs = fake_llm.generate_text.call_args.kwargs
-    assert "杭州西湖风景名胜区" in kwargs["user_prompt"]
+    request = fake_llm.generate_text.call_args.args[0]
+    assert "杭州西湖风景名胜区" in request.user_prompt
 
 
 def test_generate_aliases_includes_optional_fields_in_prompt(
@@ -112,9 +113,9 @@ def test_generate_aliases_includes_optional_fields_in_prompt(
             "url": "https://westlake.hangzhou.gov.cn/",
         },
     )
-    user_prompt = fake_llm.generate_text.call_args.kwargs["user_prompt"]
-    assert "世界文化遗产" in user_prompt
-    assert "westlake.hangzhou.gov.cn" in user_prompt
+    request = fake_llm.generate_text.call_args.args[0]
+    assert "世界文化遗产" in request.user_prompt
+    assert "westlake.hangzhou.gov.cn" in request.user_prompt
 
 
 def test_generate_aliases_llm_error_50341(client, db, project, fake_llm):
@@ -141,6 +142,42 @@ def test_generate_aliases_invalid_llm_json_50341(client, db, project, fake_llm):
     assert body["code"] == 50341
 
 
+@pytest.mark.anyio
+async def test_generate_aliases_llm_runs_outside_db_transaction(db, project):
+    """事务外调用：LLM 执行期间不得持有数据库事务，且系统提示词固定。"""
+    from unittest.mock import AsyncMock
+
+    from app.geo_generate.schemas.competitors import CompetitorAliasGenerateRequest
+    from app.geo_generate.services.competitors import generate_competitor_aliases
+    from app.geo_generate.services.prompts import COMPETITOR_ALIAS_SYSTEM_PROMPT
+
+    saw_open_txn = {"value": False}
+
+    async def generate_text(request, *, failure_context):
+        if db.in_transaction():
+            saw_open_txn["value"] = True
+        assert request.system_prompt == COMPETITOR_ALIAS_SYSTEM_PROMPT
+        return '["西湖景区"]'
+
+    llm = AsyncMock()
+    llm.generate_text.side_effect = generate_text
+    llm.report_business_failure = AsyncMock()
+    llm.aclose = AsyncMock()
+
+    async def _factory(context):
+        return llm
+
+    result = await generate_competitor_aliases(
+        db,
+        project_id=project.id,
+        payload=CompetitorAliasGenerateRequest(brand_name="乌镇景区"),
+        llm_factory=_factory,
+    )
+    assert result.aliases == ["西湖景区"]
+    llm.generate_text.assert_awaited_once()
+    assert saw_open_txn["value"] is False
+
+
 def test_generate_aliases_invalid_json_records_parse_failure(db, project):
     """Codex P1：LLM 成功但 JSON 解析失败必须同 call_id 补记 parse 记录。"""
     from types import SimpleNamespace
@@ -151,12 +188,12 @@ def test_generate_aliases_invalid_json_records_parse_failure(db, project):
     )
     from app.geo_generate.schemas.competitors import CompetitorAliasGenerateRequest
     from app.geo_generate.services.competitors import generate_competitor_aliases
-    from app.geo_generate.services.llm import GenerateLlm
+    from app.geo_generate.services.llm import AsyncGenerateLlm
 
     captured = []
 
     class _FakeCompletions:
-        def create(self, **kwargs):
+        async def create(self, **kwargs):
             return SimpleNamespace(
                 choices=[
                     SimpleNamespace(message=SimpleNamespace(content="not-json"))
@@ -168,9 +205,9 @@ def test_generate_aliases_invalid_json_records_parse_failure(db, project):
 
     factory_contexts = []
 
-    def _factory(context):
+    async def _factory(context):
         factory_contexts.append(context)
-        return GenerateLlm(
+        return AsyncGenerateLlm(
             base_url="https://llm.test/v1",
             api_key="sk-test",
             model="gpt-test",
@@ -180,11 +217,13 @@ def test_generate_aliases_invalid_json_records_parse_failure(db, project):
         )
 
     with pytest.raises(BusinessException) as exc:
-        generate_competitor_aliases(
-            db,
-            project_id=project.id,
-            payload=CompetitorAliasGenerateRequest(brand_name="乌镇景区"),
-            llm_factory=_factory,
+        run_async_from_sync(
+            lambda: generate_competitor_aliases(
+                db,
+                project_id=project.id,
+                payload=CompetitorAliasGenerateRequest(brand_name="乌镇景区"),
+                llm_factory=_factory,
+            )
         )
     assert exc.value.code == 50341
     assert len(factory_contexts) == 1
@@ -220,24 +259,30 @@ def test_generate_aliases_empty_after_normalize_50341(client, db, project, fake_
 
 
 def test_generate_aliases_rejects_cross_tenant(db, auth_context, project):
-    from unittest.mock import Mock
+    from unittest.mock import AsyncMock
 
     from app.geo_generate.schemas.competitors import CompetitorAliasGenerateRequest
     from app.geo_generate.services.competitors import generate_competitor_aliases
 
     auth_context(tenant_id=200)
+
+    async def _factory(context):
+        return AsyncMock()
+
     with pytest.raises(BusinessException) as exc:
-        generate_competitor_aliases(
-            db,
-            project_id=project.id,
-            payload=CompetitorAliasGenerateRequest(brand_name="乌镇景区"),
-            llm_factory=lambda context: Mock(),
+        run_async_from_sync(
+            lambda: generate_competitor_aliases(
+                db,
+                project_id=project.id,
+                payload=CompetitorAliasGenerateRequest(brand_name="乌镇景区"),
+                llm_factory=_factory,
+            )
         )
     assert exc.value.code == 40400
 
 
 def test_generate_aliases_failure_records_project_context(db, project):
-    from unittest.mock import Mock
+    from unittest.mock import AsyncMock
 
     from app.core.llm_failure_log import LLMFailureSource
     from app.geo_generate.schemas.competitors import CompetitorAliasGenerateRequest
@@ -246,18 +291,20 @@ def test_generate_aliases_failure_records_project_context(db, project):
 
     captured_contexts = []
 
-    def _failing_factory(context):
+    async def _failing_factory(context):
         captured_contexts.append(context)
-        llm = Mock()
+        llm = AsyncMock()
         llm.generate_text.side_effect = GenerateLlmError("boom")
         return llm
 
     with pytest.raises(BusinessException) as exc:
-        generate_competitor_aliases(
-            db,
-            project_id=project.id,
-            payload=CompetitorAliasGenerateRequest(brand_name="乌镇景区"),
-            llm_factory=_failing_factory,
+        run_async_from_sync(
+            lambda: generate_competitor_aliases(
+                db,
+                project_id=project.id,
+                payload=CompetitorAliasGenerateRequest(brand_name="乌镇景区"),
+                llm_factory=_failing_factory,
+            )
         )
     assert exc.value.code == 50341
     assert len(captured_contexts) == 1
