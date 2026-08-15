@@ -99,6 +99,51 @@ erDiagram
     string url_match_hash
     datetime discovered_at
   }
+  GEO_WORK_CITATION_EVENT {
+    bigint id PK
+    bigint project_id "logical only"
+    bigint work_id "logical only"
+    bigint observation_id "logical only"
+    bigint run_id "logical only"
+    bigint prompt_id "logical only"
+    string platform_code
+    timestamptz business_at
+    date stat_date
+    timestamptz source_collected_at "nullable"
+    int matched_citation_count
+    int projection_version
+    int source_fact_schema_version
+  }
+  GEO_WORK_CITATION_DAILY {
+    bigint id PK
+    bigint project_id "logical only"
+    bigint work_id "logical only"
+    date stat_date
+    string platform_code
+    int citation_count
+    int matched_citation_count
+    int daily_citing_prompt_count
+    timestamptz first_cited_at
+    timestamptz last_cited_at
+    int projection_version
+    timestamptz rebuilt_at
+  }
+  GEO_WORK_CITATION_PROJECTION_STATE {
+    bigint id PK
+    bigint project_id "logical only"
+    bigint run_id "logical only"
+    string status
+    int projection_version
+    int source_fact_schema_version "nullable"
+    timestamptz source_integrity_checked_at "nullable"
+    string project_timezone_snapshot
+    string dispatch_token "nullable"
+    timestamptz lease_until "nullable"
+    int attempt_count
+    int projected_event_count
+    string error_code "nullable"
+    timestamptz processed_at "nullable"
+  }
   GEO_ID_SEGMENT {
     string biz_tag PK
     smallint namespace PK
@@ -177,6 +222,12 @@ erDiagram
   GEO_TRACKED_WORK ||--o{ GEO_TRACKED_WORK_URL_ALIAS : "逻辑关系（无外键）：geo_tracked_work_url_alias.work_id"
   GEO_MONITOR_PROJECT ||--o{ GEO_TRACKED_WORK_URL_ALIAS : "逻辑关系（无外键）：geo_tracked_work_url_alias.project_id"
   GEO_TRACKED_WORK_URL_ALIAS }o..o{ GEO_OBSERVATION_CITATION : "逻辑 URL 哈希匹配（无外键）"
+
+  GEO_TRACKED_WORK ||--o{ GEO_WORK_CITATION_EVENT : "逻辑关系（无外键）：geo_work_citation_event.work_id"
+  GEO_OBSERVATION ||--o{ GEO_WORK_CITATION_EVENT : "逻辑关系（无外键）：geo_work_citation_event.observation_id"
+  GEO_MONITOR_RUN ||--o{ GEO_WORK_CITATION_EVENT : "逻辑关系（无外键）：geo_work_citation_event.run_id"
+  GEO_TRACKED_WORK ||--o{ GEO_WORK_CITATION_DAILY : "逻辑关系（无外键）：geo_work_citation_daily.work_id"
+  GEO_MONITOR_RUN ||--o{ GEO_WORK_CITATION_PROJECTION_STATE : "逻辑关系（无外键）：geo_work_citation_projection_state.run_id"
 
   GEO_MONITOR_RUN ||--o{ GEO_OBSERVATION : "逻辑关系（无外键）：geo_observation.run_id"
   GEO_MONITOR_PROJECT ||--o{ GEO_OBSERVATION : "逻辑关系（无外键）：geo_observation.project_id"

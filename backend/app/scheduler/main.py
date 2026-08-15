@@ -61,6 +61,8 @@ def create_scheduler(session_factory: sessionmaker | None = None) -> BlockingSch
     scheduler_jobs.register_llm_failure_log_purge_job(scheduler, factory)
     # 可选作品链接检查补偿扫描：首次投递失败和到期复查均可恢复。
     scheduler_jobs.register_work_link_check_job(scheduler, factory)
+    # 可选作品引用投影补偿扫描：pending / 过期 running / 可重试 failed 与无状态 Run 补建。
+    scheduler_jobs.register_work_citation_projection_job(scheduler, factory)
     return scheduler
 
 
