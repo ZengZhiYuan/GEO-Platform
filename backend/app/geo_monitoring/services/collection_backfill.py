@@ -507,6 +507,15 @@ def _finalize_collection_backfill(
             run.fact_integrity_checked_at = None
             run.fact_integrity_report_json = None
             run.analysis_status = "pending"
+            from app.core.config import get_settings
+            from app.geo_monitoring.services.work_citation_projection import (
+                mark_run_projection_stale,
+            )
+
+            if get_settings().WORK_CITATION_PROJECTION_ENABLED:
+                # 实际恢复后先把旧投影标 stale，不在此直接重算（重算由重分析→
+                # 完整性通过→Scheduler 投递的完整替换链路完成）。
+                mark_run_projection_stale(db, run.id)
         remaining_count = len(list_collection_backfill_candidates(db, run.id))
         summary = _merged_scan_error_summary(counters)
         _write_collection_backfill_runtime(

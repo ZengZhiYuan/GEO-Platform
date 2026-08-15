@@ -133,6 +133,9 @@ GEO_GENERATE_0007_SKELETON_TASKS_NAME = (
 UTC_TIMESTAMPTZ_NAME = (
     "20260813_0044-geo_monitoring_0043_utc_timestamptz.py"
 )
+WORK_CITATION_PROJECTION_NAME = (
+    "20260813_0044-geo_monitoring_0044_work_citation_projection.py"
+)
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -181,6 +184,7 @@ EXPECTED_MIGRATIONS = [
     WORK_CITATION_MATCH_INDEX_NAME,
     GEO_GENERATE_0007_SKELETON_TASKS_NAME,
     UTC_TIMESTAMPTZ_NAME,
+    WORK_CITATION_PROJECTION_NAME,
 ]
 
 
@@ -197,7 +201,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0043"]
+    assert script_directory.get_heads() == ["geo_monitoring_0044"]
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
@@ -312,10 +316,20 @@ def test_only_utc_migration_creates_timestamptz_columns():
             TIMESTAMP_WITHOUT_TZ_NAME,
             GEO_GENERATE_0007_SKELETON_TASKS_NAME,
             UTC_TIMESTAMPTZ_NAME,
+            WORK_CITATION_PROJECTION_NAME,
         }:
             continue
         migration = (VERSIONS_DIR / migration_name).read_text(encoding="utf-8")
         assert "DateTime(timezone=True)" not in migration
+
+
+def test_work_citation_projection_migration_extends_current_head():
+    migration = (VERSIONS_DIR / WORK_CITATION_PROJECTION_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert 'revision = "geo_monitoring_0044"' in migration
+    assert 'down_revision = "geo_monitoring_0043"' in migration
 
 
 def test_timestamp_without_tz_migration_converts_existing_columns():

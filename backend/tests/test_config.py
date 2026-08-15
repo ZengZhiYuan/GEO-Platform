@@ -67,6 +67,13 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "WORK_TRACKING_LINK_CHECK_BATCH_SIZE",
         "WORK_TRACKING_LINK_CHECK_RECHECK_HOURS",
         "WORK_TRACKING_LINK_CHECK_SCAN_SECONDS",
+        "WORK_CITATION_PROJECTION_ENABLED",
+        "WORK_CITATION_PROJECTION_READ_ENABLED",
+        "WORK_CITATION_PROJECTION_BATCH_SIZE",
+        "WORK_CITATION_PROJECTION_LEASE_SECONDS",
+        "WORK_CITATION_PROJECTION_SCAN_SECONDS",
+        "WORK_CITATION_PROJECTION_MAX_ATTEMPTS",
+        "WORK_CITATION_PROJECTION_BACKFILL_DAYS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
@@ -345,6 +352,53 @@ def test_settings_no_longer_expose_fact_write_switch():
     """Contract：GEO_FACT_WRITE_ENABLED 开关已删除，配置模型不存在该字段。"""
     assert "GEO_FACT_WRITE_ENABLED" not in Settings.model_fields
     assert not hasattr(make_settings(), "GEO_FACT_WRITE_ENABLED")
+
+
+def test_work_citation_projection_config_defaults(tmp_path):
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    assert settings.WORK_CITATION_PROJECTION_ENABLED is False
+    assert settings.WORK_CITATION_PROJECTION_READ_ENABLED is False
+    assert settings.WORK_CITATION_PROJECTION_BATCH_SIZE == 100
+    assert settings.WORK_CITATION_PROJECTION_LEASE_SECONDS == 900
+    assert settings.WORK_CITATION_PROJECTION_SCAN_SECONDS == 60
+    assert settings.WORK_CITATION_PROJECTION_MAX_ATTEMPTS == 5
+    assert settings.WORK_CITATION_PROJECTION_BACKFILL_DAYS == 366
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("WORK_CITATION_PROJECTION_BATCH_SIZE", 0),
+        ("WORK_CITATION_PROJECTION_BATCH_SIZE", 1001),
+        ("WORK_CITATION_PROJECTION_LEASE_SECONDS", 59),
+        ("WORK_CITATION_PROJECTION_LEASE_SECONDS", 3601),
+        ("WORK_CITATION_PROJECTION_SCAN_SECONDS", 29),
+        ("WORK_CITATION_PROJECTION_SCAN_SECONDS", 3601),
+        ("WORK_CITATION_PROJECTION_MAX_ATTEMPTS", 0),
+        ("WORK_CITATION_PROJECTION_MAX_ATTEMPTS", 21),
+        ("WORK_CITATION_PROJECTION_BACKFILL_DAYS", 0),
+        ("WORK_CITATION_PROJECTION_BACKFILL_DAYS", 3661),
+    ],
+)
+def test_work_citation_projection_config_rejects_out_of_bounds(tmp_path, field, value):
+    with pytest.raises(ValidationError):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field: value})
+
+
+def test_work_citation_projection_read_requires_write_enabled(tmp_path):
+    with pytest.raises(ValidationError):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            WORK_CITATION_PROJECTION_READ_ENABLED=True,
+            WORK_CITATION_PROJECTION_ENABLED=False,
+        )
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        WORK_CITATION_PROJECTION_READ_ENABLED=True,
+        WORK_CITATION_PROJECTION_ENABLED=True,
+    )
+    assert settings.WORK_CITATION_PROJECTION_READ_ENABLED is True
 
 
 def test_fresh_process_imports_config_with_valid_oss_rsa_public_key(tmp_path):

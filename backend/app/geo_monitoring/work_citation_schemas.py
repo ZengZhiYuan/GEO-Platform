@@ -44,6 +44,12 @@ class CitationTrackingDataScope(CitationTrackingPeriod):
     has_observation_data: bool
     has_citation_data: bool
     latest_collected_at: str | None = None
+    # 投影读路径新增的水位字段（写/读开关关闭时为 None，不参与序列化）
+    projection_status: str | None = None
+    projection_version: int | None = None
+    projection_updated_at: str | None = None
+    calculated_through: str | None = None
+    has_stale_projection: bool | None = None
 
 
 class CitationTrackingOverview(BaseModel):
@@ -189,6 +195,10 @@ class WorkCitationItem(BaseModel):
     prompt_text: str
     platform: PlatformRead
     collected_at: str
+    # 业务时间语义（投影读路径 / 补录晚到审计）
+    monitoring_at: str | None = None
+    source_collected_at: str | None = None
+    is_late_arrival: bool = False
     matched_citations: list[MatchedCitationRead]
     mentioned_brands: list[MentionedBrandRead]
 
@@ -208,10 +218,32 @@ class DeleteTrackedWorkResult(BaseModel):
     deleted: bool
 
 
+class WorkCitationTrendItem(BaseModel):
+    date: str
+    citation_count: int
+    citing_prompt_count: int
+    matched_citation_count: int
+
+
+class WorkCitationTrendProjection(BaseModel):
+    status: str
+    version: int
+    updated_at: str | None = None
+
+
+class WorkCitationTrendData(BaseModel):
+    work_id: int
+    period: CitationTrackingPeriod
+    timezone: str
+    projection: WorkCitationTrendProjection
+    items: list[WorkCitationTrendItem]
+
+
 CitationTrackingSummaryResponse = ResponseModel[CitationTrackingSummaryData]
 TrackedWorkBatchResponse = ResponseModel[TrackedWorkBatchResult]
 TrackedWorkImportResponse = ResponseModel[TrackedWorkImportResult]
 TrackedWorkListResponse = ResponseModel[CitationTrackingPage[TrackedWorkListItem]]
 TrackedWorkDetailResponse = ResponseModel[TrackedWorkDetail]
 WorkCitationListResponse = ResponseModel[CitationTrackingPage[WorkCitationItem]]
+WorkCitationTrendResponse = ResponseModel[WorkCitationTrendData]
 DeleteTrackedWorkResponse = ResponseModel[DeleteTrackedWorkResult]

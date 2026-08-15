@@ -7,6 +7,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -21,7 +22,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.models.base import BaseModel
+from app.models.base import BaseModel, TimestamptzBaseModel
 
 
 JSON_VALUE = JSONB().with_variant(JSON(), "sqlite")
@@ -847,4 +848,188 @@ class TrackedWorkUrlAlias(BaseModel):
     url_match_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     discovered_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
+    )
+
+
+# 作品引用事件：work_id + observation_id 唯一引用事件（投影读模型）。
+class WorkCitationEvent(TimestamptzBaseModel):
+    __tablename__ = "geo_work_citation_event"
+    __table_args__ = (
+        UniqueConstraint(
+            "work_id",
+            "observation_id",
+            name="uq_geo_work_citation_event_work_observation",
+        ),
+        CheckConstraint(
+            "matched_citation_count > 0",
+            name="ck_geo_work_citation_event_matched_count",
+        ),
+        CheckConstraint(
+            "projection_version > 0",
+            name="ck_geo_work_citation_event_projection_version",
+        ),
+        CheckConstraint(
+            "source_fact_schema_version > 0",
+            name="ck_geo_work_citation_event_source_fact_version",
+        ),
+        Index("ix_geo_work_citation_event_project_run", "project_id", "run_id"),
+        Index(
+            "ix_geo_work_citation_event_project_date_platform_work",
+            "project_id",
+            "stat_date",
+            "platform_code",
+            "work_id",
+        ),
+        Index(
+            "ix_geo_work_citation_event_work_date_platform_business",
+            "work_id",
+            "stat_date",
+            "platform_code",
+            "business_at",
+        ),
+        Index(
+            "ix_geo_work_citation_event_work_prompt_date",
+            "work_id",
+            "prompt_id",
+            "stat_date",
+        ),
+        Index("ix_geo_work_citation_event_observation", "observation_id"),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    work_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    observation_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    prompt_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    platform_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    business_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    stat_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
+    source_collected_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    matched_citation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    projection_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_fact_schema_version: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+# 作品引用日汇总：work_id + stat_date + platform_code 稀疏日桶（投影读模型）。
+class WorkCitationDaily(TimestamptzBaseModel):
+    __tablename__ = "geo_work_citation_daily"
+    __table_args__ = (
+        UniqueConstraint(
+            "work_id",
+            "stat_date",
+            "platform_code",
+            name="uq_geo_work_citation_daily_work_date_platform",
+        ),
+        CheckConstraint(
+            "citation_count > 0", name="ck_geo_work_citation_daily_citation_count"
+        ),
+        CheckConstraint(
+            "matched_citation_count >= citation_count",
+            name="ck_geo_work_citation_daily_matched_ge_citation",
+        ),
+        CheckConstraint(
+            "daily_citing_prompt_count > 0",
+            name="ck_geo_work_citation_daily_prompt_count",
+        ),
+        CheckConstraint(
+            "first_cited_at <= last_cited_at",
+            name="ck_geo_work_citation_daily_first_le_last",
+        ),
+        Index(
+            "ix_geo_work_citation_daily_project_date_platform_work",
+            "project_id",
+            "stat_date",
+            "platform_code",
+            "work_id",
+        ),
+        Index(
+            "ix_geo_work_citation_daily_work_date_platform",
+            "work_id",
+            "stat_date",
+            "platform_code",
+        ),
+        Index(
+            "ix_geo_work_citation_daily_project_platform_date",
+            "project_id",
+            "platform_code",
+            "stat_date",
+        ),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    work_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    stat_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
+    platform_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    citation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    matched_citation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    daily_citing_prompt_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    first_cited_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_cited_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    projection_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    rebuilt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+# 作品引用投影运行状态：Run 级发布水位、租约与重试（投影控制面）。
+class WorkCitationProjectionState(TimestamptzBaseModel):
+    __tablename__ = "geo_work_citation_projection_state"
+    __table_args__ = (
+        UniqueConstraint(
+            "run_id", name="uq_geo_work_citation_projection_state_run"
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'running', 'completed', 'stale', 'failed')",
+            name="ck_geo_work_citation_projection_state_status",
+        ),
+        CheckConstraint(
+            "projection_version > 0",
+            name="ck_geo_work_citation_projection_state_version",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_geo_work_citation_projection_state_attempt_count",
+        ),
+        CheckConstraint(
+            "projected_event_count >= 0",
+            name="ck_geo_work_citation_projection_state_projected_events",
+        ),
+        Index(
+            "ix_geo_work_citation_projection_state_scan",
+            "status",
+            "lease_until",
+            "id",
+        ),
+        Index(
+            "ix_geo_work_citation_projection_state_project",
+            "project_id",
+        ),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20), default="pending", server_default="pending", nullable=False
+    )
+    projection_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_fact_schema_version: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    source_integrity_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    project_timezone_snapshot: Mapped[str] = mapped_column(String(64), nullable=False)
+    dispatch_token: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    projected_event_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    processed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )

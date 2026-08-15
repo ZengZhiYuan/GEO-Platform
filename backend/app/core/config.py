@@ -279,6 +279,15 @@ class Settings(BaseSettings):
     WORK_TRACKING_LINK_CHECK_RECHECK_HOURS: int = Field(default=24, ge=1, le=720)
     WORK_TRACKING_LINK_CHECK_SCAN_SECONDS: int = Field(default=300, ge=60, le=86400)
 
+    # 作品引用投影（写/读开关分离；回填、对账与容量验收完成前 READ 保持 false）
+    WORK_CITATION_PROJECTION_ENABLED: bool = False
+    WORK_CITATION_PROJECTION_READ_ENABLED: bool = False
+    WORK_CITATION_PROJECTION_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
+    WORK_CITATION_PROJECTION_LEASE_SECONDS: int = Field(default=900, ge=60, le=3600)
+    WORK_CITATION_PROJECTION_SCAN_SECONDS: int = Field(default=60, ge=30, le=3600)
+    WORK_CITATION_PROJECTION_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=20)
+    WORK_CITATION_PROJECTION_BACKFILL_DAYS: int = Field(default=366, ge=1, le=3660)
+
     # 平台适配器
     DOUBAO_ENABLED: bool = False
     DOUBAO_BASE_URL: str = "https://ark.cn-beijing.volces.com/api/v3"
@@ -749,6 +758,12 @@ class Settings(BaseSettings):
     def validate_runtime_contract(self) -> Settings:
         if self.NACOS_ENABLED and not self.NACOS_SERVER_ADDRESSES:
             raise ValueError("NACOS_SERVER_ADDRESSES is required when NACOS_ENABLED=true")
+
+        if self.WORK_CITATION_PROJECTION_READ_ENABLED and not self.WORK_CITATION_PROJECTION_ENABLED:
+            raise ValueError(
+                "WORK_CITATION_PROJECTION_ENABLED=true is required when "
+                "WORK_CITATION_PROJECTION_READ_ENABLED=true"
+            )
 
         api_key_platforms = (
             ("DOUBAO", self.DOUBAO_ENABLED, self.DOUBAO_MODEL, self.DOUBAO_API_KEYS),

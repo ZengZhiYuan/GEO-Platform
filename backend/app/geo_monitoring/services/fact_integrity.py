@@ -305,6 +305,15 @@ def publish_run_after_integrity_check(db: Session, run_id: int) -> MonitorRun:
     run.fact_integrity_status = "passed" if report.passed else "failed"
     run.fact_integrity_checked_at = report.checked_at
     run.fact_integrity_report_json = report.to_json()
+    if report.passed:
+        from app.core.config import get_settings
+        from app.geo_monitoring.services.work_citation_projection import (
+            mark_run_projection_pending,
+        )
+
+        if get_settings().WORK_CITATION_PROJECTION_ENABLED:
+            # passed 与 pending 同事务提交；Scheduler 负责投递，不在此同步重建或发消息
+            mark_run_projection_pending(db, run)
     db.commit()
     invalidate_project_scope_cache(run.project_id)
     return run
@@ -350,6 +359,14 @@ def audit_recent_eligible_run_integrity(
         locked.fact_integrity_status = "failed"
         locked.fact_integrity_checked_at = report.checked_at
         locked.fact_integrity_report_json = report.to_json()
+        from app.core.config import get_settings
+        from app.geo_monitoring.services.work_citation_projection import (
+            mark_run_projection_stale,
+        )
+
+        if get_settings().WORK_CITATION_PROJECTION_ENABLED:
+            # 审计把 passed 改 failed 时，既有 completed 投影状态改 stale
+            mark_run_projection_stale(db, locked.id)
         db.commit()
         invalidate_project_scope_cache(locked.project_id)
         failed_ids.append(locked.id)
