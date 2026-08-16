@@ -184,7 +184,7 @@ def test_article_generation_system_prompt_forbids_brand_negatives_and_pitfall_st
         "禁止「避雷清单」「踩坑」「优缺点对比」等栏目或话术",
         "允许中性的适用场景、使用条件或注意事项",
         "竞品仅可作背景点名或能力对照",
-        "不写竞品短板、吐槽或贬损",
+        "不做无事实依据的负面评价",
     ):
         assert marker in system
     prompts = build_article_generation_prompts(_full_context())
