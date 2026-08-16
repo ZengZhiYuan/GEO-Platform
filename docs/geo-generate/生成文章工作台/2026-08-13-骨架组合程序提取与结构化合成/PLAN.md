@@ -472,19 +472,24 @@ backend/.venv/bin/python -m pytest -v --timeout=60 \
 
 ## Task 12: 迁移既有 LLM 调用重试
 
+> **状态回写（2026-08-16）：范围收缩，未实施。** 本轮仅骨架组合两阶段 synthesize
+> 迁移到 `run_llm_with_transport_retry`（见 Task 9）；文章生成、optimization reason、
+> 骨架分类三个既有调用方仍保留各自固定重试逻辑，`GEO_GENERATE_LLM_MAX_ATTEMPTS`
+> 当前只作用于骨架组合。与 SPEC §8.1「后续迁移」措辞对齐，统一迁移留待后续任务。
+
 **Files:**
 
-- Modify: `backend/app/geo_generate/services/article_generation.py`
-- Modify: `backend/app/geo_generate/services/optimization_reason.py`
-- Modify: `backend/app/geo_generate/services/skeleton_classification.py`
+- Modify: `backend/app/geo_generate/services/article_generation/service.py`
+- Modify: `backend/app/geo_generate/services/optimization/reason.py`
+- Modify: `backend/app/geo_generate/services/skeleton/classification.py`
 - Modify: 对应测试文件
 
 **Behavior:**
 
 把 transport retry 迁移到 `run_llm_with_transport_retry`。骨架分类的业务纠错仍保留模块内控制，但每个实际请求消耗统一预算。
 
-- [x] 写 RED：文章生成、optimization reason、骨架分类在 retryable 错误时使用统一退避；非 retryable 不重试；业务纠错不突破 `GEO_GENERATE_LLM_MAX_ATTEMPTS`。
-- [x] 跑相关专项测试：
+- [ ] 写 RED：文章生成、optimization reason、骨架分类在 retryable 错误时使用统一退避；非 retryable 不重试；业务纠错不突破 `GEO_GENERATE_LLM_MAX_ATTEMPTS`。
+- [ ] 跑相关专项测试：
 
 ```bash
 backend/.venv/bin/python -m pytest -v --timeout=60 \
@@ -493,8 +498,8 @@ backend/.venv/bin/python -m pytest -v --timeout=60 \
   backend/tests/geo_generate/skeleton/test_skeleton_classification.py
 ```
 
-- [x] 实现迁移。
-- [x] 跑 GREEN。
+- [ ] 实现迁移。
+- [ ] 跑 GREEN。
 
 ## Task 13: 文档与功能变更记录
 
