@@ -535,3 +535,133 @@ def test_schedule_execution_log_migration_roundtrip_on_postgresql(
     )
     assert current_revision(database_url) == "geo_monitoring_0018"
     assert table_exists(database_url, "geo_monitor_schedule_execution_log")
+
+
+def _check_constraint_def(
+    database_url: str, table_name: str, constraint_name: str
+) -> str | None:
+    engine = create_engine(database_url, pool_pre_ping=True)
+    try:
+        with engine.connect() as connection:
+            return connection.execute(
+                text(
+                    """
+                    SELECT pg_get_constraintdef(oid)
+                    FROM pg_constraint
+                    WHERE conname = :name
+                      AND conrelid = :table_name::regclass
+                    """
+                ),
+                {"name": constraint_name, "table_name": table_name},
+            ).scalar_one_or_none()
+    finally:
+        engine.dispose()
+
+
+def _partial_indexes(database_url: str, table_name: str) -> list[str]:
+    """返回带 WHERE 子句的部分索引定义（对应 0045 的 postgresql_where）。"""
+    engine = create_engine(database_url, pool_pre_ping=True)
+    try:
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text(
+                    """
+                    SELECT indexdef
+                    FROM pg_indexes
+                    WHERE schemaname = 'public' AND tablename = :table_name
+                      AND indexdef ILIKE '%WHERE%'
+                    ORDER BY indexname
+                    """
+                ),
+                {"table_name": table_name},
+            ).scalars()
+            return list(rows)
+    finally:
+        engine.dispose()
+
+
+def _column_data_type(
+    database_url: str, table_name: str, column_name: str
+) -> str | None:
+    engine = create_engine(database_url, pool_pre_ping=True)
+    try:
+        with engine.connect() as connection:
+            return connection.execute(
+                text(
+                    """
+                    SELECT data_type
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public'
+                      AND table_name = :table_name
+                      AND column_name = :column_name
+                    """
+                ),
+                {"table_name": table_name, "column_name": column_name},
+            ).scalar_one_or_none()
+    finally:
+        engine.dispose()
+
+
+def test_work_citation_projection_concurrency_migration_roundtrip_on_postgresql(
+    migration_test_database_url,
+):
+    """0044→0045→0044→0045：WorkState/ProjectState、Run status check、TIMESTAMPTZ、部分索引。
+
+    brief Step 3：只对 opt-in 迁移测试库执行；绝不 downgrade 开发/生产数据库。
+    """
+    database_url = migration_test_database_url
+    run_state_table = "geo_work_citation_projection_state"
+    run_status_constraint = "ck_geo_work_citation_projection_state_status"
+    work_state_table = "geo_work_citation_work_projection_state"
+    project_state_table = "geo_work_citation_project_projection_state"
+
+    upgrade_result = run_alembic(database_url, "upgrade", "geo_monitoring_0045")
+    assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
+    assert current_revision(database_url) == "geo_monitoring_0045"
+    assert table_exists(database_url, work_state_table)
+    assert table_exists(database_url, project_state_table)
+
+    run_status_def = _check_constraint_def(
+        database_url, run_state_table, run_status_constraint
+    )
+    assert run_status_def is not None
+    assert "dispatched" in run_status_def
+    assert "next_retry_at" in _column_names(database_url, run_state_table)
+    for column in ("requested_at", "lease_until", "window_start_at", "completed_at"):
+        assert (
+            _column_data_type(database_url, work_state_table, column)
+            == "timestamp with time zone"
+        ), column
+    work_indexes = _partial_indexes(database_url, work_state_table)
+    assert any(
+        "ix_geo_work_citation_work_projection_state_lease" in index
+        for index in work_indexes
+    )
+    first_check_indexes = _partial_indexes(database_url, "geo_tracked_work")
+    assert any(
+        "ix_geo_tracked_work_first_check_due" in index
+        for index in first_check_indexes
+    )
+
+    downgrade_result = run_alembic(database_url, "downgrade", "geo_monitoring_0044")
+    assert downgrade_result.returncode == 0, (
+        downgrade_result.stderr or downgrade_result.stdout
+    )
+    assert current_revision(database_url) == "geo_monitoring_0044"
+    assert not table_exists(database_url, work_state_table)
+    assert not table_exists(database_url, project_state_table)
+    assert "next_retry_at" not in _column_names(database_url, run_state_table)
+    run_status_def = _check_constraint_def(
+        database_url, run_state_table, run_status_constraint
+    )
+    assert run_status_def is not None
+    assert "dispatched" not in run_status_def
+
+    reupgrade_result = run_alembic(database_url, "upgrade", "geo_monitoring_0045")
+    assert reupgrade_result.returncode == 0, (
+        reupgrade_result.stderr or reupgrade_result.stdout
+    )
+    assert current_revision(database_url) == "geo_monitoring_0045"
+    assert table_exists(database_url, work_state_table)
+    assert table_exists(database_url, project_state_table)
+    assert "next_retry_at" in _column_names(database_url, run_state_table)

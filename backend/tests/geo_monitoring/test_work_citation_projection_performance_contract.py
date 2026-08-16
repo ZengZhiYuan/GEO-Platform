@@ -2,6 +2,8 @@
 
 PostgreSQL-only 的查询计划 / 并发锁 / 迁移 roundtrip 用例在未配置
 ``MIGRATION_TEST_DATABASE_URL`` 时显式 SKIP，不连接其他数据库。
+真实 PG 并发套件见 ``test_work_citation_projection_postgres.py``，
+迁移 roundtrip 见 ``tests/test_migration_roundtrip.py``（占位用例已移除）。
 """
 
 from __future__ import annotations
@@ -184,23 +186,6 @@ def test_projection_scan_backfills_missing_states_in_batch(
         )
     ).scalar_one()
     assert state.status == "pending"
-
-
-@pytest.mark.integration
-def test_postgres_query_plan_contract_skips_without_db():
-    if not os.environ.get("MIGRATION_TEST_DATABASE_URL"):
-        pytest.skip("未配置 MIGRATION_TEST_DATABASE_URL，跳过 PostgreSQL 查询计划契约")
-
-
-@pytest.mark.integration
-def test_postgres_concurrency_lock_regression_skips_without_db():
-    if not os.environ.get("MIGRATION_TEST_DATABASE_URL"):
-        pytest.skip("未配置 MIGRATION_TEST_DATABASE_URL，跳过 PostgreSQL 并发锁回归")
-
-
-def test_migration_roundtrip_skips_without_optin_db():
-    if not os.environ.get("MIGRATION_TEST_DATABASE_URL"):
-        pytest.skip("未配置隔离迁移测试数据库，跳过 0042→0043→0042→0043 roundtrip")
 
 
 def test_lock_tracked_works_statement_compiles_with_for_update():
