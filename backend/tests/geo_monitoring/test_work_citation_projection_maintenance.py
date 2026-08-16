@@ -408,6 +408,56 @@ def test_failed_batch_does_not_advance_reconcile_watermark(
     assert store_to_utc(row.reconcile_watermark_at) == watermark
 
 
+def test_failed_round_releases_lease_in_finally_and_next_call_reacquires(
+    monkeypatch, db, session_factory
+):
+    """异常路径（review 1/5）：轮次中途抛错也按 token 守卫释放租约（finally
+    兜底，幂等 rowcount==1），水位不推进；同窗口第二次调用可重新获取租约。"""
+    import app.geo_monitoring.services.work_citation_projection_state as state_mod
+
+    _monkeypatch_settings(monkeypatch)
+    now = now_utc()
+    watermark = now - timedelta(days=1)
+    db.add(
+        WorkCitationProjectProjectionState(
+            project_id=_PROJECT_ID_ZERO,
+            reconcile_watermark_at=watermark,
+        )
+    )
+    project, prompt_set, prompt = _seed_project(db)
+    work = _seed_work(db, project, "异常释放作品")
+    _seed_completed_work_state(db, project, work, projected_event_count=5)
+    run = _seed_publishable_run(db, project, prompt_set, "RUN-EXC", now - timedelta(days=3))
+    _seed_events(db, project, work, run, prompt, 3)
+    db.commit()
+
+    orig_request = state_mod.request_work_projection
+
+    def _boom(db, work, *, reason, operation, priority, requested_at=None, dispatch_not_before=None):
+        raise RuntimeError("reconcile request boom")
+
+    monkeypatch.setattr(state_mod, "request_work_projection", _boom)
+
+    with pytest.raises(RuntimeError, match="reconcile request boom"):
+        maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+
+    # finally 兜底释放：租约与 token 均已清空，水位未推进
+    row = _control_row(db)
+    assert row is not None
+    assert row.maintenance_token is None
+    assert row.maintenance_lease_until is None
+    assert store_to_utc(row.reconcile_watermark_at) == watermark
+
+    # 同窗口第二次调用：解除异常注入后整轮可重新获取租约并正常完成
+    monkeypatch.setattr(state_mod, "request_work_projection", orig_request)
+    result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    assert result.cursor_exhausted is True
+    row = _control_row(db)
+    assert row.maintenance_token is None
+    assert row.maintenance_lease_until is None
+    assert store_to_utc(row.reconcile_watermark_at) == now
+
+
 def test_successful_round_saves_cursors_and_watermark_and_releases_lease(
     monkeypatch, db, session_factory
 ):

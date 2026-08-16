@@ -147,6 +147,11 @@ def _ensure_maintenance_lease(db: Session, token: str, now: datetime) -> bool:
     """token 续租：仅当同一 token 且租约仍有效时延长租约。
 
     返回 ``False`` 表示 token 已失效（被接管或租约过期），调用方必须停止。
+
+    不变量（review 1/5 固化）：租约只对入口冻结的 ``now`` 计算，最长为
+    「入口时刻 + 2 小时」；旧实例绝不会用活时钟自我延长（否则会挤占新实例
+    的 takeover 窗口），它只通过 token 被接管（本函数 WHERE token 比对
+    rowcount==1 失败）而停止。
     """
     target = WorkCitationProjectProjectionState
     result = db.execute(
@@ -707,6 +712,12 @@ def run_work_citation_daily_maintenance(
     Run/作品缺失状态补建（keyset 游标逐批）→ 增量对账（差异转 P3 请求或
     stale）→ 整轮成功才推进水位并释放租约。任何阶段 token 失效立即停止；
     预算耗尽告警并保留游标/水位，下一轮继续。
+
+    租约不变量（review 1/5 固化）：租约只对入口时刻冻结的 ``now`` 计算，
+    最长为「入口时刻 + 2 小时」；旧实例绝不会用活时钟自我延长（否则会挤占
+    新实例的 takeover 窗口），它只通过 token 被接管（token 比对 rowcount
+    ==1 失败）而停止。异常路径由 ``finally`` 按同一 token 守卫兜底释放
+    （释放幂等：成功路径已释放则为 no-op），同窗口重试即可重新获取租约。
     """
     from app.scheduler.jobs import dispatch_periodic_link_rechecks
 
@@ -787,3 +798,16 @@ def run_work_citation_daily_maintenance(
     except Exception:
         logger.exception("work citation daily maintenance failed")
         raise
+    finally:
+        # 失败兜底（review 1/5）：异常路径同样按 token 守卫释放租约。释放本身
+        # 幂等（WHERE token 比对、rowcount==1）：成功路径已释放则为 no-op；
+        # 内部吞错并告警，绝不掩盖正在传播的原始异常。
+        try:
+            with session_factory() as db:
+                _release_maintenance_lease(db, token, now)
+                db.commit()
+        except Exception:
+            logger.warning(
+                "work citation daily maintenance lease release failed after round",
+                exc_info=True,
+            )
