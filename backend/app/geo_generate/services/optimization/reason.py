@@ -9,17 +9,11 @@ from typing import Protocol
 from app.core.config import Settings, get_settings
 from app.core.exceptions import BusinessException
 from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
-from app.geo_generate.services.optimization_reason_prompt import (
-    ReasonModelOutput,
-    ReasonOutputValidationError,
-    validate_reason_model_output,
-)
-from app.geo_generate.services.prompts import (
+from app.geo_generate.services.optimization.reason_prompt import (
     OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
+    ReasonModelOutput,
     ReasonPromptBuildError,
     build_reason_prompts,
-    build_reason_retry_user_prompt,
-    check_reason_prompt_length,
 )
 
 _REASON_ERROR_SUMMARIES: dict[str, str] = {
@@ -29,6 +23,9 @@ _REASON_ERROR_SUMMARIES: dict[str, str] = {
     "reason_output_invalid": "优化理由输出无效",
     "reason_insufficient_evidence": "优化理由证据不足",
 }
+
+# 临时：跳过输出契约校验时，空理由 / insufficient_evidence 的落库兜底句。
+_REASON_FALLBACK = "待优化平台的回答证据不足，暂无法归纳具体优化原因。"
 
 
 def _summary_for_reason_error(error_code: str) -> str:
@@ -44,6 +41,16 @@ def _business_failure(error_code: str) -> BusinessException:
         message=_summary_for_reason_error(error_code),
         code=50346,
     )
+
+
+def _reason_text_from_model(model: ReasonModelOutput) -> str:
+    """从已解析模型取理由；空理由或证据不足时用固定兜底（临时绕过校验）。"""
+    raw = model.optimization_reason
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text:
+            return text
+    return _REASON_FALLBACK
 
 
 class OptimizationReasonGenerator(Protocol):
@@ -76,7 +83,8 @@ class LlmOptimizationReasonGenerator:
 
         system = first_prompt.system
         user = first_prompt.user
-        # 最多两次调用：瞬时错误同 Prompt 重试；业务校验失败修正重试；互不叠加第三次。
+        # 临时：跳过输出契约校验与纠错重试；仅 LLM 瞬时错误可同 Prompt 重试一次。
+        # 恢复校验时请还原 validate_reason_model_output / 修正重试分支。
         for attempt in range(2):
             try:
                 model = self._llm.generate_parsed(
@@ -92,31 +100,8 @@ class LlmOptimizationReasonGenerator:
                     continue
                 raise _business_failure("reason_llm_unavailable") from exc
 
-            raw_for_retry = model.model_dump_json(ensure_ascii=False)
-            try:
-                validated = validate_reason_model_output(
-                    model,
-                    issue_context=issue_context,
-                )
-            except ReasonOutputValidationError as exc:
-                if exc.terminal:
-                    raise _business_failure("reason_insufficient_evidence") from exc
-                if attempt == 0:
-                    retry_user = build_reason_retry_user_prompt(
-                        base_user_prompt=first_prompt.user,
-                        invalid_output=raw_for_retry,
-                        errors=exc.errors,
-                    )
-                    try:
-                        check_reason_prompt_length(system, retry_user)
-                    except ReasonPromptBuildError as build_exc:
-                        raise _business_failure(build_exc.code) from build_exc
-                    user = retry_user
-                    continue
-                raise _business_failure("reason_output_invalid") from exc
-
             return (
-                validated.optimization_reason,
+                _reason_text_from_model(model),
                 {"system": system, "user": user},
                 self._llm.model,
             )

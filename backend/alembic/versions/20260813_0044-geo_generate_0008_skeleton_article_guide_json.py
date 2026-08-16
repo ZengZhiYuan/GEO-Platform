@@ -1,7 +1,7 @@
 """geo_generate: SkeletonArticleGuide 增加 guide_json 与 llm_input_url_ids。
 
-Revision ID: geo_generate_0007
-Revises: geo_monitoring_0042
+Revision ID: geo_generate_0008
+Revises: geo_monitoring_0044
 Create Date: 2026-08-13
 
 骨架组合程序提取与结构化合成持久化两列可空 JSON 字段：
@@ -20,8 +20,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision = "geo_generate_0007"
-down_revision = "geo_monitoring_0042"
+revision = "geo_generate_0008"
+down_revision = "geo_monitoring_0044"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

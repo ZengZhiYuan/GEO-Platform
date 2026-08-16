@@ -12,6 +12,7 @@
 >
 > - [信源文章骨架分析 SPEC](../2026-08-09-信源文章骨架分析/SPEC.md)
 > - [骨架 Agent 输出 Markdown SPEC](../2026-08-10-骨架Agent输出Markdown/SPEC.md)
+> - [骨架分析逐任务化与同步初始化 SPEC](../2026-08-13-骨架分析逐任务化与同步初始化/SPEC.md)
 > - [生成文章工作台数据库设计说明书](../2026-08-07-生成文章工作台数据库设计/生成文章工作台数据库设计说明书_V1.0.md)
 > - [生成文章工作台 API 接口文档](../API接口文档.md)
 
@@ -343,3 +344,9 @@ transport retry 只处理现有 `GenerateLlmError.retryable=True` 的错误，�
 8. `guide_json`、`guide_markdown`、最终参与 LLM 的 URL id 集合正确持久化。
 9. 生成链路按 `sections` 与 `guide_markdown` 写作；无 `guide_json` 的历史行不参与新生成。
 10. 全量失败日志策略保持现状。
+
+## 16. 与逐任务化的边界
+
+08-13 已落地的认领、lease、fencing、父计数、Playwright 进程单例、`combo_skipped` vs `combo_failed` **全部保留**（实现并入 `services/skeleton/combo_execution.py` 任务化执行器）。
+
+本主题替换 `combo_execution` 事务外的组合执行实现（`analyze_combo` → 快照选 URL → 抓正文 → 预算淘汰 → 两阶段 synthesize），以及 guide 列与生成 Prompt。`GEO_GENERATE_SKELETON_AGENT_MAX_STEPS` 仅在不再走 ReAct 后不再被消费；`select_k` 冻结在 run 创建时（`params.select_k`），combo Worker 只读。

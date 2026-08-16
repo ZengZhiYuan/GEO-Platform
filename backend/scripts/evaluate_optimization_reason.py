@@ -34,22 +34,20 @@ if str(_BACKEND_ROOT) not in sys.path:
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
 from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
-from app.geo_generate.services.optimization_reason_evidence import (
+from app.geo_generate.services.optimization.reason_evidence import (
     ReasonBrandEvidence,
     ReasonCitationEvidence,
     ReasonObservationEvidence,
     ReasonSentimentEvidence,
 )
-from app.geo_generate.services.optimization_reason_prompt import (
-    ReasonOutputValidationError,
-    parse_and_validate_reason_output,
-)
-from app.geo_generate.services.prompts import (
+from app.geo_generate.services.optimization.reason_prompt import (
     OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
+    ReasonOutputValidationError,
     ReasonPromptBuildError,
     build_reason_prompts,
     build_reason_retry_user_prompt,
     check_reason_prompt_length,
+    parse_and_validate_reason_output,
 )
 
 DEFAULT_CASES = (

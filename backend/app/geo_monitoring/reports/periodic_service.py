@@ -6,12 +6,17 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
-from app.geo_monitoring.reports.period import PERIODIC_REPORT_TYPES, is_natural_period
+from app.geo_monitoring.reports.period import (
+    PERIODIC_REPORT_TIMEZONE,
+    PERIODIC_REPORT_TYPES,
+    is_natural_period,
+)
 from app.geo_monitoring.reports.storage import GeoReport, is_stale_generating_report
 from app.geo_monitoring.services.analysis_scope import resolve_metric_scope
 from app.geo_monitoring.services.tenant_access import stamp_tenant_fields
@@ -67,24 +72,29 @@ def periodic_file_name(
 ) -> str:
     """按周期类型生成报告展示名（写入 ``GeoReport.file_name``）。"""
     brand = (brand_name or "").strip() or "未命名品牌"
+    local_start = (
+        period_start.astimezone(ZoneInfo(PERIODIC_REPORT_TIMEZONE))
+        if period_start.tzinfo
+        else period_start
+    )
     if report_type == "weekly":
-        iso_year, iso_week, _ = period_start.isocalendar()
+        iso_year, iso_week, _ = local_start.isocalendar()
         return _fit_file_name(
             brand, f" {iso_year} 年第 {iso_week} 周综合监测分析报告.pdf"
         )
     if report_type == "monthly":
         return _fit_file_name(
-            brand, f" {period_start.year} 年 {period_start.month} 月综合监测分析报告.pdf"
+            brand, f" {local_start.year} 年 {local_start.month} 月综合监测分析报告.pdf"
         )
     if report_type == "quarterly":
-        quarter = (period_start.month - 1) // 3 + 1
+        quarter = (local_start.month - 1) // 3 + 1
         return _fit_file_name(
             brand,
-            f" {period_start.year} 年{_QUARTER_LABELS[quarter]}季度综合监测分析报告.pdf",
+            f" {local_start.year} 年{_QUARTER_LABELS[quarter]}季度综合监测分析报告.pdf",
         )
     if report_type == "yearly":
         return _fit_file_name(
-            brand, f" {period_start.year} 年全年综合监测分析报告.pdf"
+            brand, f" {local_start.year} 年全年综合监测分析报告.pdf"
         )
     raise BusinessException(message=f"非法周期类型: {report_type}", code=40060)
 

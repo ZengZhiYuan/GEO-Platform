@@ -200,7 +200,7 @@ class Settings(BaseSettings):
     APP_NAME: str = "ai-application-monitoring"
     APP_ENV: str = "dev"
     DEBUG: bool = Field(default=False, validation_alias="APP_DEBUG")
-    APP_TIMEZONE: str = "Asia/Shanghai"
+    APP_TIMEZONE: str = "UTC"
 
     # 后端服务
     BACKEND_HOST: str = "0.0.0.0"
@@ -278,6 +278,15 @@ class Settings(BaseSettings):
     WORK_TRACKING_LINK_CHECK_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
     WORK_TRACKING_LINK_CHECK_RECHECK_HOURS: int = Field(default=24, ge=1, le=720)
     WORK_TRACKING_LINK_CHECK_SCAN_SECONDS: int = Field(default=300, ge=60, le=86400)
+
+    # 作品引用投影（写/读开关分离；回填、对账与容量验收完成前 READ 保持 false）
+    WORK_CITATION_PROJECTION_ENABLED: bool = False
+    WORK_CITATION_PROJECTION_READ_ENABLED: bool = False
+    WORK_CITATION_PROJECTION_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
+    WORK_CITATION_PROJECTION_LEASE_SECONDS: int = Field(default=900, ge=60, le=3600)
+    WORK_CITATION_PROJECTION_SCAN_SECONDS: int = Field(default=60, ge=30, le=3600)
+    WORK_CITATION_PROJECTION_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=20)
+    WORK_CITATION_PROJECTION_BACKFILL_DAYS: int = Field(default=366, ge=1, le=3660)
 
     # 平台适配器
     DOUBAO_ENABLED: bool = False
@@ -435,6 +444,12 @@ class Settings(BaseSettings):
     # 生成域统一 LLM transport retry 请求预算：每个 LLM 阶段最多实际请求次数
     GEO_GENERATE_LLM_MAX_ATTEMPTS: int = Field(default=3, ge=1)
     GEO_GENERATE_OPTIMIZATION_REASON_ENABLED: bool = True
+    # 单批次内优化理由 LLM 并发度（受控并行；与 Dramatiq worker 并发正交）
+    GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY: int = Field(default=4, gt=0)
+    # 单项目优化分析 Dramatiq actor 墙钟时限（秒）；传给 time_limit 时 ×1000
+    GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS: int = Field(
+        default=1800, gt=0
+    )
     GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS: int = Field(default=300, gt=0)
     GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=600, gt=0)
 
@@ -448,7 +463,6 @@ class Settings(BaseSettings):
     # 生成域信源文章骨架分析（LangGraph ReAct；凭证复用 GEO_GENERATE_LLM_*）
     GEO_GENERATE_SKELETON_TOP_SOURCES: int = Field(default=20, gt=0)
     GEO_GENERATE_SKELETON_WINDOW_DAYS: int = Field(default=30, gt=0)
-    GEO_GENERATE_SKELETON_AGENT_CONCURRENCY: int = Field(default=5, gt=0)
     GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE: int = Field(default=200, gt=0)
     GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS: int = Field(default=20, gt=0)
     GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
@@ -462,8 +476,19 @@ class Settings(BaseSettings):
     GEO_GENERATE_SKELETON_SELECT_K: int = Field(default=30, ge=1, le=200)
     # 骨架分析定时批次的项目级触发间隔（天）
     GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS: int = Field(default=30, gt=0)
-    # 单 run 骨架分析 Dramatiq actor 墙钟时限（秒）；传给 time_limit 时 ×1000
-    GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS: int = Field(default=1800, gt=0)
+    # 分类/组合 task Actor 墙钟与 lease；lease 必须严格大于对应 Actor 时限
+    GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS: int = Field(
+        default=900, gt=0
+    )
+    GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS: int = Field(default=1200, gt=0)
+    GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS: int = Field(
+        default=1800, gt=0
+    )
+    GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS: int = Field(default=2100, gt=0)
+    GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS: int = Field(default=2, gt=0)
+    GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS: int = Field(default=60, gt=0)
+    GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE: int = Field(default=200, gt=0)
+    GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE: int = Field(default=50, gt=0)
 
     # 业务 API 鉴权（O7）
     API_AUTH_ENABLED: bool = False
@@ -646,7 +671,6 @@ class Settings(BaseSettings):
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
         "GEO_GENERATE_SKELETON_TOP_SOURCES",
         "GEO_GENERATE_SKELETON_WINDOW_DAYS",
-        "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY",
         "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS",
         "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS",
@@ -656,7 +680,16 @@ class Settings(BaseSettings):
         "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
         "GEO_GENERATE_SKELETON_SELECT_K",
         "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
-        "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
+        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
+        "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+        "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
@@ -732,6 +765,12 @@ class Settings(BaseSettings):
         if self.NACOS_ENABLED and not self.NACOS_SERVER_ADDRESSES:
             raise ValueError("NACOS_SERVER_ADDRESSES is required when NACOS_ENABLED=true")
 
+        if self.WORK_CITATION_PROJECTION_READ_ENABLED and not self.WORK_CITATION_PROJECTION_ENABLED:
+            raise ValueError(
+                "WORK_CITATION_PROJECTION_ENABLED=true is required when "
+                "WORK_CITATION_PROJECTION_READ_ENABLED=true"
+            )
+
         api_key_platforms = (
             ("DOUBAO", self.DOUBAO_ENABLED, self.DOUBAO_MODEL, self.DOUBAO_API_KEYS),
             ("QWEN", self.QWEN_ENABLED, self.QWEN_MODEL, self.QWEN_API_KEYS),
@@ -773,6 +812,23 @@ class Settings(BaseSettings):
             raise ValueError(
                 "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS must be greater than "
                 "GEO_GENERATE_LLM_TIMEOUT_SECONDS"
+            )
+
+        if (
+            self.GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS
+            <= self.GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS
+        ):
+            raise ValueError(
+                "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS must be greater than "
+                "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS"
+            )
+        if (
+            self.GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS
+            <= self.GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS
+        ):
+            raise ValueError(
+                "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS must be greater than "
+                "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS"
             )
 
         if self.ANALYTICS_CACHE_ENABLED:

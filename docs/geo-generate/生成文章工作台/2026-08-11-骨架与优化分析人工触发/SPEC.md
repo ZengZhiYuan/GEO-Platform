@@ -7,12 +7,15 @@
   - [生成文章工作台优化分析执行](../2026-08-08-生成文章工作台优化分析执行/SPEC.md)（人工优化分析已有；本主题收紧进行中冲突）
   - [信源文章骨架分析](../2026-08-09-信源文章骨架分析/SPEC.md)（pipeline / actor）
   - [骨架分析定时调度与 Worker 合并](../2026-08-10-骨架分析定时调度与Worker合并/SPEC.md)（定时批次；当时明确不做手动触发 API，由本主题补齐）
+  - [骨架分析逐任务化与同步初始化](../2026-08-13-骨架分析逐任务化与同步初始化/SPEC.md)（覆盖本主题骨架 POST 的异步入队长 Actor 语义）
+
+> **当前行为（2026-08-13 起）**：骨架人工 POST 不再「建 pending 后投递 `analyze_skeleton_run` 并返回 `status=pending`」。请求内同步完成 Stage A，返回 `running` / `succeeded` / `failed` 及计数字段；分类与组合异步。进行中冲突 `40948`、绕过间隔幂等、broker 预检 `50343` 仍有效。下文保留本主题历史决策。
 
 ## 1. 背景与目标
 
 测试环境已部署 GEO 生成侧服务，需要可 HTTP 触发的**按项目**接口，分别启动：
 
-1. **信源文章骨架分析**（`skeleton_analysis` 队列 / `analyze_skeleton_run`）
+1. **信源文章骨架分析**（~~`skeleton_analysis` 队列 / `analyze_skeleton_run`~~ **已被覆盖（2026-08-13）**：人工 POST 同步 Stage A；分类/组合走 `skeleton_task` / `classify_skeleton_source` 与 `analyze_skeleton_combo`）
 2. **优化分析**（生成待优化问题批次；`optimization_analysis` 队列 / `analyze_optimization_analysis`）
 
 并要求两类任务在控制台（worker / API 进程日志）输出**流程清晰的中文 INFO 日志**，便于联调审计与问题追踪。
@@ -23,7 +26,7 @@
 
 | 项 | 说明 |
 | --- | --- |
-| 骨架人工触发 API | `POST /projects/{project_id}/skeleton-analysis-runs`，异步建 pending run 并投递 |
+| 骨架人工触发 API | `POST /projects/{project_id}/skeleton-analysis-runs`，~~异步建 pending run 并投递~~ **已被覆盖（2026-08-13）**：同步 Stage A 初始化后分类/组合异步；见逐任务化 SPEC §8.2 |
 | 优化分析人工触发 | 沿用现有 `POST /projects/{project_id}/optimization-analysis-runs`；**新增**进行中冲突校验 |
 | 周期幂等 | 人工触发**一律绕过**定时批次的周期幂等（骨架间隔天数 / 优化分析自然周）与优化分析 pre-filter |
 | 进行中冲突 | 同项目已存在 `pending` 或 `running` 同类型任务 → **拒绝新建**，HTTP `409` / `40948`，`data` 带回进行中任务 `id` + `status` |
@@ -35,7 +38,7 @@
 
 - 全量批次 HTTP 触发（仍由 scheduler + batch actor 负责）
 - 文章生成（`generate-articles`）触发改造
-- 同步执行 pipeline（不在 API 请求内跑 LLM/抓取）
+- 同步执行完整 pipeline（~~不在 API 请求内跑 LLM/抓取~~ 该边界仍成立：分类 LLM 与 Agent/抓取仍不在 HTTP 内。**已被覆盖的是「整次 POST 纯异步入队」**：Stage A 现已同步。见逐任务化 SPEC D2 / D4）
 - 新增表 / 字段 / Alembic migration
 - 前端页面
 - 修改定时 cron 表达式或批次扫描语义（除文档交叉引用外）
@@ -72,6 +75,8 @@
 }
 ```
 
+~~当时成功 `status` 固定为 `pending`，仅返回窗口。~~ **已被覆盖（2026-08-13）**：成功 `status` 为 `running` / `succeeded` / `failed`，并返回 `source_count` / `url_total` / `combo_*` / `initialization_elapsed_ms` / `error_message`。见逐任务化 SPEC §8.2。
+
 时间字段为 store timezone 序列化（与优化分析 `period_*` 一致，`mode=json`）。
 
 **处理流程：**
@@ -80,8 +85,8 @@
 2. broker 预检（复用 `ensure_generation_broker_available` / 与优化分析相同的 `50343` 语义）；不可用 → **不建 run**。
 3. 查询该项目是否存在未删除且 `status ∈ {pending, running}` 的骨架 run；若有 → `40948`，`data={"id","status"}`（取最新一条：`created_at desc, id desc`）。
 4. 短事务：`create_skeleton_run` → `commit`。
-5. `analyze_skeleton_run.send(run_id)`；投递异常时：先 `fail_pending_run`（`error_summary.message=dispatch_failed`），再抛 `BusinessException(message="生成分发器不可用", code=50343, status_code=503)`（与预检共用码，靠上下文区分；**不得留下永久孤儿 pending**）。
-6. 仅投递成功后返回新建 run 的 `id/status/window_*`。
+5. ~~`analyze_skeleton_run.send(run_id)`；投递异常时：先 `fail_pending_run`（`error_summary.message=dispatch_failed`），再抛 `BusinessException(message="生成分发器不可用", code=50343, status_code=503)`（与预检共用码，靠上下文区分；**不得留下永久孤儿 pending**）。~~ **已被覆盖（2026-08-13）**：成功路径改为调用 `prepare_skeleton_run` 并等待 Stage A 完成；broker 预检失败仍 `50343` 且不创建 run。prepare 过程中单条发送失败不回滚已提交 manifest。
+6. ~~仅投递成功后返回新建 run 的 `id/status/window_*`。~~ **已被覆盖（2026-08-13）**：返回同步初始化后的计数与 `initialization_elapsed_ms`。
 7. API 进程打中文 INFO：触发受理、project_id、run_id、status。
 
 **不**调用 `has_recent_non_failed_run` / 间隔天数跳过。
@@ -198,7 +203,7 @@ Actor 层失败日志使用中文摘要；`exception` 堆栈可保留给 ERROR�
 
 ## 10. 验收
 
-- 骨架：无进行中 → 建 run 并 Fake dispatch 收到 `run_id`；有 pending/running → `40948` 且 `data` 正确；broker 挂 → `50343` 零写入。
+- 骨架：无进行中 → 建 run 并 Fake dispatch 收到 `run_id`；有 pending/running → `40948` 且 `data` 正确；broker 挂 → `50343` 零写入。~~本主题验收以异步入队为准。~~ **当前验收（2026-08-13）**：成功响应须已冻结 `source_count`/`url_total`，且请求内未调用分类 LLM / Agent / 抓取。
 - 优化分析：同上冲突行为；仍绕过周幂等；成功响应字段不变。
 - 日志：触发与 pipeline 关键节点含中文前缀与 `project_id`/任务 id；单测对关键 logger 记录做片段断言（不必全量金样）。
 - 租户隔离：跨租户项目 `40400`。

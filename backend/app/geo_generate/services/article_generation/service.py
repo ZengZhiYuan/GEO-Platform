@@ -19,13 +19,13 @@ from app.core.llm_failure_log import (
 )
 from app.core.timezone import now_store
 from app.geo_generate.repositories import articles as article_repo
-from app.geo_generate.services.article_generation_context import (
+from app.geo_generate.services.article_generation.context import (
     ArticleGenerationContextError,
     load_live_article_generation_context,
 )
-from app.geo_generate.services.article_generation_prompt import GeneratedArticleOutput
-from app.geo_generate.services.prompts import (
+from app.geo_generate.services.article_generation.prompt import (
     ArticleGenerationPrompts,
+    GeneratedArticleOutput,
     build_article_generation_prompts,
 )
 from app.geo_generate.services.error_summary import build_error_summary

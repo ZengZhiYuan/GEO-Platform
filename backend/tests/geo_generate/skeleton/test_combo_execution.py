@@ -8,8 +8,8 @@
 - JSON 阶段预算耗尽 → skipped / invalid_output。
 - 成功时 guide_json 与 llm_input_url_ids 两字段落库。
 
-测试直接覆盖可测中间层 ``pipeline_mod._execute_combo`` 与短事务
-``pipeline_mod._persist_combo_results``（SQLite + stub fetcher + Fake LLM）。
+测试直接覆盖可测中间层 ``combo_execution._execute_combo_logic`` 与短事务
+``combo_execution._persist_success``（SQLite + stub fetcher + Fake LLM）。
 """
 
 from __future__ import annotations
@@ -23,23 +23,25 @@ import pytest
 from sqlalchemy import select
 
 from app.geo_generate.agents.fetch_tool import FetchOutcome
+from app.geo_generate.article_types import get_skeleton_article_type
 from app.geo_generate.models import (
     SkeletonAnalysisRun,
     SkeletonArticleGuide,
+    SkeletonTask,
     SkeletonUrlClassification,
 )
 from app.geo_generate.repositories import skeleton as skeleton_repo
-from app.geo_generate.services import skeleton_pipeline as pipeline_mod
 from app.geo_generate.services.llm import GenerateLlmError
 from app.geo_generate.services.prompts import SKELETON_SYNTHESIZE_PROMPT_VERSION
-from app.geo_generate.services.skeleton_citations import CitedUrl
-from app.geo_generate.services.skeleton_guide_schema import GuideJson
-from app.geo_generate.services.skeleton_pipeline import (
-    _ComboWork,
+from app.geo_generate.services.skeleton import combo_execution as combo_mod
+from app.geo_generate.services.skeleton.combo_execution import (
     _RecordingFetcher,
+    _TaskContext,
     _url_hash,
-    create_skeleton_run,
 )
+from app.geo_generate.services.skeleton.pipeline import create_skeleton_run
+from app.geo_generate.services.skeleton.citations import CitedUrl
+from app.geo_generate.services.skeleton_guide_schema import GuideJson
 from app.geo_monitoring.models import MonitorProject
 
 URL_A = "https://example.com/a"
@@ -108,6 +110,7 @@ class FakeLlm:
         self.text_outcomes = list(text_outcomes or [])
         self.parsed_calls: list[dict[str, Any]] = []
         self.text_calls: list[dict[str, Any]] = []
+        self.model = "skeleton-agent-model"
 
     def generate_parsed(self, **kwargs: Any) -> GuideJson:
         self.parsed_calls.append(kwargs)
@@ -162,15 +165,45 @@ def _cited(url: str, *, citation_count: int, title: str | None = None) -> CitedU
     )
 
 
-def _work(*urls: CitedUrl) -> _ComboWork:
-    return _ComboWork(
-        normalized_domain="example.com",
-        site_name="示例站",
-        article_type_code="form_howto",
-        article_type_name="攻略类",
-        urls=list(urls),
-        classification_by_url={u.url: _url_hash(u.normalized_url) for u in urls},
+def _combo_and_snapshot(urls: list[CitedUrl]) -> tuple[Any, dict]:
+    """由 CitedUrl 列表构造 ComboInput 与 combo task 的 input_snapshot（含 normalized_url）。"""
+    article_type = get_skeleton_article_type("form_howto")
+    assert article_type is not None
+    combo = combo_mod._combo_from_snapshot(
+        {
+            "normalized_domain": "example.com",
+            "site_name": "示例站",
+            "article_type_code": "form_howto",
+            "urls": [
+                {
+                    "url": u.url,
+                    "normalized_url": u.normalized_url,
+                    "title": u.title,
+                    "citation_count": u.citation_count,
+                    "ai_platform_counts": dict(u.ai_platform_counts),
+                    "quoted_texts": list(u.quoted_texts),
+                }
+                for u in urls
+            ],
+        }
     )
+    snapshot = {
+        "normalized_domain": "example.com",
+        "site_name": "示例站",
+        "article_type_code": "form_howto",
+        "urls": [
+            {
+                "url": u.url,
+                "normalized_url": u.normalized_url,
+                "title": u.title,
+                "citation_count": u.citation_count,
+                "ai_platform_counts": dict(u.ai_platform_counts),
+                "quoted_texts": list(u.quoted_texts),
+            }
+            for u in urls
+        ],
+    }
+    return combo, snapshot
 
 
 @pytest.fixture
@@ -194,6 +227,8 @@ def run(db, project) -> SkeletonAnalysisRun:
         now=NOW,
         settings=SimpleNamespace(GEO_GENERATE_SKELETON_SELECT_K=2),
     )
+    run.status = "running"
+    run.combo_total = 1
     db.commit()
     db.refresh(run)
     return run
@@ -204,33 +239,59 @@ def _insert_classifications(
     *,
     run_id: int,
     project_id: int,
-    work: _ComboWork,
+    urls: list[CitedUrl],
 ) -> dict[str, SkeletonUrlClassification]:
     rows = [
         {
             "run_id": run_id,
             "project_id": project_id,
             "tenant_id": TENANT_ID,
-            "normalized_domain": work.normalized_domain,
-            "site_name": work.site_name,
+            "normalized_domain": "example.com",
+            "site_name": "示例站",
             "url": cited.url,
             "normalized_url": cited.normalized_url,
-            "url_hash": work.classification_by_url[cited.url],
+            "url_hash": _url_hash(cited.normalized_url),
             "title": cited.title,
-            "article_type_code": work.article_type_code,
+            "article_type_code": "form_howto",
             "citation_count": int(cited.citation_count),
             "ai_platform_counts": dict(cited.ai_platform_counts),
             "quoted_texts": list(cited.quoted_texts),
         }
-        for cited in work.urls
+        for cited in urls
     ]
     created = skeleton_repo.bulk_insert_classifications(db, rows)
     db.commit()
     return {row.url_hash: row for row in created}
 
 
+def _seed_combo_task(
+    db,
+    *,
+    run: SkeletonAnalysisRun,
+    snapshot: dict,
+) -> SkeletonTask:
+    task = SkeletonTask(
+        run_id=run.id,
+        project_id=run.project_id,
+        tenant_id=run.tenant_id,
+        kind="combo",
+        normalized_domain="example.com",
+        site_name="示例站",
+        article_type_code="form_howto",
+        article_type_name="攻略类",
+        input_snapshot=snapshot,
+        status="running",
+        attempt_count=1,
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    return task
+
+
 def _run_execute(
-    work: _ComboWork,
+    combo: Any,
+    snapshot: dict,
     *,
     select_k: int,
     fetcher: _RecordingFetcher,
@@ -238,16 +299,16 @@ def _run_execute(
     max_prompt_chars: int = 1_000_000,
     max_attempts: int = 3,
     run_id: int = 1,
-) -> pipeline_mod._ComboOutcome:
+) -> tuple[Any, list[FetchOutcome], list[str]]:
     return asyncio.run(
-        pipeline_mod._execute_combo(
-            work,
-            select_k=select_k,
+        combo_mod._execute_combo_logic(
+            snapshot=snapshot,
+            combo=combo,
             fetcher=fetcher,
             llm=llm,
+            select_k=select_k,
             max_attempts=max_attempts,
             max_prompt_chars=max_prompt_chars,
-            agent_model_name="skeleton-agent-model",
             run_id=run_id,
             sleep=_noop_sleep,
         )
@@ -259,21 +320,34 @@ def _persist(
     session_factory,
     *,
     run: SkeletonAnalysisRun,
-    outcomes: list[pipeline_mod._ComboOutcome],
+    task: SkeletonTask,
+    combo: Any,
+    snapshot: dict,
+    result: Any,
+    fetch_outcomes: list[FetchOutcome],
+    llm_url_hashes: list[str],
+    model_name: str = "skeleton-agent-model",
 ) -> str:
-    work = outcomes[0].work
-    return pipeline_mod._persist_combo_results(
-        session_factory,
+    ctx = _TaskContext(
+        task_id=task.id,
         run_id=run.id,
-        claimed=run,
-        counters={
-            "source_count": 1,
-            "url_total": len(work.urls),
-            "url_classified": len(work.urls),
-            "url_classification_failed": 0,
-        },
-        combo_outcomes=outcomes,
-        classification_failed=0,
+        project_id=run.project_id,
+        tenant_id=run.tenant_id,
+        snapshot=snapshot,
+        params=dict(run.params or {}),
+        unauthorized=False,
+        run_missing=False,
+    )
+    return combo_mod._persist_success(
+        session_factory,
+        ctx=ctx,
+        claimed_attempt=1,
+        combo=combo,
+        result=result,
+        fetch_outcomes=fetch_outcomes,
+        llm_url_hashes=llm_url_hashes,
+        model_name=model_name,
+        now=NOW,
     )
 
 
@@ -305,29 +379,33 @@ def _fetch_success(url: str) -> FetchOutcome:
 
 def test_unselected_url_not_attempted(db, session_factory, project, run):
     """select_k=2 只抓 citation_count 最高的 2 个 URL；未入选保持 not_attempted。"""
-    work = _work(
+    urls = [
         _cited(URL_A, citation_count=5),
         _cited(URL_B, citation_count=3),
         _cited(URL_C, citation_count=1),
-    )
-    rows = _insert_classifications(db, run_id=run.id, project_id=project.id, work=work)
-    fetcher = _RecordingFetcher(FakeFetcher({u.url: _fetch_success(u.url) for u in work.urls}))
+    ]
+    rows = _insert_classifications(db, run_id=run.id, project_id=project.id, urls=urls)
+    combo, snapshot = _combo_and_snapshot(urls)
+    fetcher = _RecordingFetcher(FakeFetcher({u.url: _fetch_success(u.url) for u in urls}))
     llm = FakeLlm()
 
-    outcome = _run_execute(work, select_k=2, fetcher=fetcher, llm=llm, run_id=run.id)
+    result, fetch_outcomes, llm_url_hashes = _run_execute(
+        combo, snapshot, select_k=2, fetcher=fetcher, llm=llm, run_id=run.id
+    )
 
-    assert outcome.result.status == "succeeded"
+    assert result.status == "succeeded"
     assert sorted(fetcher._inner.calls) == [URL_A, URL_B]
     prompt = llm.parsed_calls[0]["user_prompt"]
     assert URL_A in prompt and URL_B in prompt
     assert URL_C not in prompt
     # 最终 URL hash 集合仅含入选 URL
-    assert sorted(outcome.llm_url_hashes) == [
-        _url_hash(URL_A),
-        _url_hash(URL_B),
-    ]
+    assert sorted(llm_url_hashes) == [_url_hash(URL_A), _url_hash(URL_B)]
 
-    _persist(db, session_factory, run=run, outcomes=[outcome])
+    task = _seed_combo_task(db, run=run, snapshot=snapshot)
+    _persist(
+        db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
+        result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
+    )
     db.expire_all()
     row_c = db.get(SkeletonUrlClassification, rows[_url_hash(URL_C)].id)
     assert row_c is not None
@@ -338,29 +416,38 @@ def test_unselected_url_not_attempted(db, session_factory, project, run):
     assert db.get(SkeletonAnalysisRun, run.id).status == "succeeded"
 
 
-def test_budget_evicted_url_not_in_final_set_or_ids(db, session_factory, project, run, monkeypatch):
+def test_budget_evicted_url_not_in_final_set_or_ids(
+    db, session_factory, project, run, monkeypatch
+):
     """抓取成功但预算淘汰的 URL：不进入最终 LLM 输入与 llm_input_url_ids。"""
-    work = _work(
+    urls = [
         _cited(URL_A, citation_count=5),
         _cited(URL_B, citation_count=3),
         _cited(URL_C, citation_count=1),
-    )
-    rows = _insert_classifications(db, run_id=run.id, project_id=project.id, work=work)
-    fetcher = _RecordingFetcher(FakeFetcher({u.url: _fetch_success(u.url) for u in work.urls}))
+    ]
+    rows = _insert_classifications(db, run_id=run.id, project_id=project.id, urls=urls)
+    combo, snapshot = _combo_and_snapshot(urls)
+    fetcher = _RecordingFetcher(FakeFetcher({u.url: _fetch_success(u.url) for u in urls}))
     llm = FakeLlm()
 
     def _fit(selected, bodies, **kwargs):  # noqa: ANN001
         return [u for u in selected if u.url in (URL_A, URL_B)]
 
-    monkeypatch.setattr(pipeline_mod, "fit_urls_to_context_budget", _fit)
-    outcome = _run_execute(work, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id)
+    monkeypatch.setattr(combo_mod, "fit_urls_to_context_budget", _fit)
+    result, fetch_outcomes, llm_url_hashes = _run_execute(
+        combo, snapshot, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id
+    )
 
-    assert outcome.result.status == "succeeded"
-    assert [h for h in outcome.llm_url_hashes] == [_url_hash(URL_A), _url_hash(URL_B)]
+    assert result.status == "succeeded"
+    assert llm_url_hashes == [_url_hash(URL_A), _url_hash(URL_B)]
     prompt = llm.parsed_calls[0]["user_prompt"]
     assert URL_C not in prompt
 
-    _persist(db, session_factory, run=run, outcomes=[outcome])
+    task = _seed_combo_task(db, run=run, snapshot=snapshot)
+    _persist(
+        db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
+        result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
+    )
     db.expire_all()
     guide = _load_only_guide(db, run.id)
     assert guide.status == "succeeded"
@@ -376,12 +463,13 @@ def test_budget_evicted_url_not_in_final_set_or_ids(db, session_factory, project
 
 def test_partial_fetch_failure_does_not_block(db, session_factory, project, run):
     """部分 URL 抓取失败：至少 1 条进入最终 LLM 输入且两阶段成功 → succeeded。"""
-    work = _work(
+    urls = [
         _cited(URL_A, citation_count=5),
         _cited(URL_B, citation_count=3),
         _cited(URL_C, citation_count=1),
-    )
-    rows = _insert_classifications(db, run_id=run.id, project_id=project.id, work=work)
+    ]
+    rows = _insert_classifications(db, run_id=run.id, project_id=project.id, urls=urls)
+    combo, snapshot = _combo_and_snapshot(urls)
     fetcher = _RecordingFetcher(
         FakeFetcher(
             {
@@ -397,17 +485,23 @@ def test_partial_fetch_failure_does_not_block(db, session_factory, project, run)
     )
     llm = FakeLlm()
 
-    outcome = _run_execute(work, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id)
+    result, fetch_outcomes, llm_url_hashes = _run_execute(
+        combo, snapshot, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id
+    )
 
-    assert outcome.result.status == "succeeded"
+    assert result.status == "succeeded"
     assert len(llm.parsed_calls) == 1
     assert len(llm.text_calls) == 1
     prompt = llm.parsed_calls[0]["user_prompt"]
     assert URL_B not in prompt
     assert URL_A in prompt and URL_C in prompt
-    assert sorted(outcome.llm_url_hashes) == [_url_hash(URL_A), _url_hash(URL_C)]
+    assert sorted(llm_url_hashes) == [_url_hash(URL_A), _url_hash(URL_C)]
 
-    _persist(db, session_factory, run=run, outcomes=[outcome])
+    task = _seed_combo_task(db, run=run, snapshot=snapshot)
+    _persist(
+        db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
+        result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
+    )
     db.expire_all()
     guide = _load_only_guide(db, run.id)
     assert guide.status == "succeeded"
@@ -428,22 +522,29 @@ def test_partial_fetch_failure_does_not_block(db, session_factory, project, run)
 
 def test_zero_final_url_skipped(db, session_factory, project, run):
     """全部抓取失败 → 0 最终 URL → skipped / all_urls_fetch_failed，不调 LLM。"""
-    work = _work(_cited(URL_A, citation_count=5))
-    _insert_classifications(db, run_id=run.id, project_id=project.id, work=work)
+    urls = [_cited(URL_A, citation_count=5)]
+    _insert_classifications(db, run_id=run.id, project_id=project.id, urls=urls)
+    combo, snapshot = _combo_and_snapshot(urls)
     fetcher = _RecordingFetcher(
         FakeFetcher({URL_A: FetchOutcome.failure(url=URL_A, primary_error="http_error")})
     )
     llm = FakeLlm()
 
-    outcome = _run_execute(work, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id)
+    result, fetch_outcomes, llm_url_hashes = _run_execute(
+        combo, snapshot, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id
+    )
 
-    assert outcome.result.status == "skipped"
-    assert outcome.result.skip_reason == "all_urls_fetch_failed"
-    assert outcome.result.guide_json is None
+    assert result.status == "skipped"
+    assert result.skip_reason == "all_urls_fetch_failed"
+    assert result.guide_json is None
     assert llm.parsed_calls == []
     assert llm.text_calls == []
 
-    _persist(db, session_factory, run=run, outcomes=[outcome])
+    task = _seed_combo_task(db, run=run, snapshot=snapshot)
+    _persist(
+        db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
+        result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
+    )
     db.expire_all()
     guide = _load_only_guide(db, run.id)
     assert guide.status == "skipped"
@@ -455,8 +556,9 @@ def test_zero_final_url_skipped(db, session_factory, project, run):
 
 def test_json_invalid_output_skipped(db, session_factory, project, run):
     """JSON 阶段超过预算仍无法通过结构校验 → skipped / invalid_output。"""
-    work = _work(_cited(URL_A, citation_count=5))
-    _insert_classifications(db, run_id=run.id, project_id=project.id, work=work)
+    urls = [_cited(URL_A, citation_count=5)]
+    _insert_classifications(db, run_id=run.id, project_id=project.id, urls=urls)
+    combo, snapshot = _combo_and_snapshot(urls)
     fetcher = _RecordingFetcher(FakeFetcher({URL_A: _fetch_success(URL_A)}))
     llm = FakeLlm(
         parsed_outcomes=[
@@ -466,16 +568,21 @@ def test_json_invalid_output_skipped(db, session_factory, project, run):
         ]
     )
 
-    outcome = _run_execute(
-        work, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id, max_attempts=3
+    result, fetch_outcomes, llm_url_hashes = _run_execute(
+        combo, snapshot, select_k=3, fetcher=fetcher, llm=llm,
+        run_id=run.id, max_attempts=3,
     )
 
-    assert outcome.result.status == "skipped"
-    assert outcome.result.skip_reason == "invalid_output"
+    assert result.status == "skipped"
+    assert result.skip_reason == "invalid_output"
     assert len(llm.parsed_calls) == 3
     assert llm.text_calls == []
 
-    _persist(db, session_factory, run=run, outcomes=[outcome])
+    task = _seed_combo_task(db, run=run, snapshot=snapshot)
+    _persist(
+        db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
+        result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
+    )
     db.expire_all()
     guide = _load_only_guide(db, run.id)
     assert guide.status == "skipped"
@@ -486,21 +593,28 @@ def test_json_invalid_output_skipped(db, session_factory, project, run):
 
 def test_success_persists_guide_json_and_url_ids(db, session_factory, project, run):
     """成功时 guide_json 与 llm_input_url_ids 两字段落库，prompt_version 为合成版本。"""
-    work = _work(
+    urls = [
         _cited(URL_A, citation_count=5),
         _cited(URL_B, citation_count=3),
-    )
-    rows = _insert_classifications(db, run_id=run.id, project_id=project.id, work=work)
-    fetcher = _RecordingFetcher(FakeFetcher({u.url: _fetch_success(u.url) for u in work.urls}))
+    ]
+    rows = _insert_classifications(db, run_id=run.id, project_id=project.id, urls=urls)
+    combo, snapshot = _combo_and_snapshot(urls)
+    fetcher = _RecordingFetcher(FakeFetcher({u.url: _fetch_success(u.url) for u in urls}))
     llm = FakeLlm()
 
-    outcome = _run_execute(work, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id)
+    result, fetch_outcomes, llm_url_hashes = _run_execute(
+        combo, snapshot, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id
+    )
 
-    assert outcome.result.status == "succeeded"
-    assert outcome.result.guide_json is not None
-    assert outcome.result.guide_json["schema_version"] == 1
+    assert result.status == "succeeded"
+    assert result.guide_json is not None
+    assert result.guide_json["schema_version"] == 1
 
-    _persist(db, session_factory, run=run, outcomes=[outcome])
+    task = _seed_combo_task(db, run=run, snapshot=snapshot)
+    _persist(
+        db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
+        result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
+    )
     db.expire_all()
     guide = _load_only_guide(db, run.id)
     assert guide.status == "succeeded"
@@ -520,8 +634,9 @@ def test_non_retryable_llm_error_maps_skipped_llm_error_and_persists(
     db, session_factory, project, run
 ):
     """非 retryable LLM 错误 → skipped/llm_error；guide 行带真实抓取台账落库。"""
-    work = _work(_cited(URL_A, citation_count=5))
-    _insert_classifications(db, run_id=run.id, project_id=project.id, work=work)
+    urls = [_cited(URL_A, citation_count=5)]
+    _insert_classifications(db, run_id=run.id, project_id=project.id, urls=urls)
+    combo, snapshot = _combo_and_snapshot(urls)
     fetcher = _RecordingFetcher(FakeFetcher({URL_A: _fetch_success(URL_A)}))
     llm = FakeLlm(
         parsed_outcomes=[
@@ -533,15 +648,21 @@ def test_non_retryable_llm_error_maps_skipped_llm_error_and_persists(
         ]
     )
 
-    outcome = _run_execute(work, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id)
+    result, fetch_outcomes, llm_url_hashes = _run_execute(
+        combo, snapshot, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id
+    )
 
-    assert outcome.result.status == "skipped"
-    assert outcome.result.skip_reason == "llm_error"
-    assert outcome.result.guide_json is None
+    assert result.status == "skipped"
+    assert result.skip_reason == "llm_error"
+    assert result.guide_json is None
     assert len(llm.parsed_calls) == 1
     assert llm.text_calls == []
 
-    _persist(db, session_factory, run=run, outcomes=[outcome])
+    task = _seed_combo_task(db, run=run, snapshot=snapshot)
+    _persist(
+        db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
+        result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
+    )
     db.expire_all()
     guide = _load_only_guide(db, run.id)
     assert guide.status == "skipped"
@@ -558,12 +679,13 @@ def test_non_retryable_llm_error_maps_skipped_llm_error_and_persists(
 
 def test_real_budget_fit_evicts_low_priority_url(db, session_factory, project, run):
     """真实 fit_urls_to_context_budget + 超长正文触发尾部淘汰，台账仍记成功。"""
-    work = _work(
+    urls = [
         _cited(URL_A, citation_count=5),
         _cited(URL_B, citation_count=3),
         _cited(URL_C, citation_count=1),
-    )
-    rows = _insert_classifications(db, run_id=run.id, project_id=project.id, work=work)
+    ]
+    rows = _insert_classifications(db, run_id=run.id, project_id=project.id, urls=urls)
+    combo, snapshot = _combo_and_snapshot(urls)
     long_body = "长" * 40_000
     fetcher = _RecordingFetcher(
         FakeFetcher(
@@ -576,20 +698,25 @@ def test_real_budget_fit_evicts_low_priority_url(db, session_factory, project, r
     )
     llm = FakeLlm()
     # 预算 60_000：每条 URL 正文即 40_000，1 条 fit、2 条超预算 → 保留最高优先级 1 条
-    outcome = _run_execute(
-        work, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id, max_prompt_chars=60_000
+    result, fetch_outcomes, llm_url_hashes = _run_execute(
+        combo, snapshot, select_k=3, fetcher=fetcher, llm=llm,
+        run_id=run.id, max_prompt_chars=60_000,
     )
 
-    assert outcome.result.status == "succeeded"
-    assert len(outcome.llm_url_hashes) == 1
-    assert outcome.llm_url_hashes[0] == _url_hash(URL_A)
+    assert result.status == "succeeded"
+    assert len(llm_url_hashes) == 1
+    assert llm_url_hashes[0] == _url_hash(URL_A)
     # 真实淘汰仍执行了两阶段合成，仅 1 条 URL 进入 prompt
     assert len(llm.parsed_calls) == 1
     prompt = llm.parsed_calls[0]["user_prompt"]
     assert URL_A in prompt
     assert URL_B not in prompt and URL_C not in prompt
 
-    _persist(db, session_factory, run=run, outcomes=[outcome])
+    task = _seed_combo_task(db, run=run, snapshot=snapshot)
+    _persist(
+        db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
+        result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
+    )
     db.expire_all()
     guide = _load_only_guide(db, run.id)
     assert guide.status == "succeeded"

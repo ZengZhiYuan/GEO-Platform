@@ -67,6 +67,13 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "WORK_TRACKING_LINK_CHECK_BATCH_SIZE",
         "WORK_TRACKING_LINK_CHECK_RECHECK_HOURS",
         "WORK_TRACKING_LINK_CHECK_SCAN_SECONDS",
+        "WORK_CITATION_PROJECTION_ENABLED",
+        "WORK_CITATION_PROJECTION_READ_ENABLED",
+        "WORK_CITATION_PROJECTION_BATCH_SIZE",
+        "WORK_CITATION_PROJECTION_LEASE_SECONDS",
+        "WORK_CITATION_PROJECTION_SCAN_SECONDS",
+        "WORK_CITATION_PROJECTION_MAX_ATTEMPTS",
+        "WORK_CITATION_PROJECTION_BACKFILL_DAYS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
@@ -171,6 +178,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
         "GEO_GENERATE_OPTIMIZATION_REASON_ENABLED",
+        "GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY",
         "GEO_GENERATE_KB_BASE_URL",
         "GEO_GENERATE_KB_TENANT_ID",
         "GEO_GENERATE_KB_API_KEY",
@@ -178,7 +186,6 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
         "GEO_GENERATE_SKELETON_TOP_SOURCES",
         "GEO_GENERATE_SKELETON_WINDOW_DAYS",
-        "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY",
         "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS",
         "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS",
@@ -190,7 +197,15 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_SKELETON_SELECT_K",
         "GEO_GENERATE_SKELETON_LLM_MODEL",
         "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
-        "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
+        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
+        "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+        "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
         "WORK_TRACKING_WORKER_PROCESSES",
@@ -220,6 +235,8 @@ _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS = frozenset(
         "ANALYTICS_CACHE_WORKER_THREADS",
         "GEO_GENERATE_WORKER_PROCESSES",
         "GEO_GENERATE_WORKER_THREADS",
+        "GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES",
+        "GEO_GENERATE_SKELETON_TASK_WORKER_THREADS",
     }
 )
 
@@ -337,6 +354,53 @@ def test_settings_no_longer_expose_fact_write_switch():
     """Contract：GEO_FACT_WRITE_ENABLED 开关已删除，配置模型不存在该字段。"""
     assert "GEO_FACT_WRITE_ENABLED" not in Settings.model_fields
     assert not hasattr(make_settings(), "GEO_FACT_WRITE_ENABLED")
+
+
+def test_work_citation_projection_config_defaults(tmp_path):
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    assert settings.WORK_CITATION_PROJECTION_ENABLED is False
+    assert settings.WORK_CITATION_PROJECTION_READ_ENABLED is False
+    assert settings.WORK_CITATION_PROJECTION_BATCH_SIZE == 100
+    assert settings.WORK_CITATION_PROJECTION_LEASE_SECONDS == 900
+    assert settings.WORK_CITATION_PROJECTION_SCAN_SECONDS == 60
+    assert settings.WORK_CITATION_PROJECTION_MAX_ATTEMPTS == 5
+    assert settings.WORK_CITATION_PROJECTION_BACKFILL_DAYS == 366
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("WORK_CITATION_PROJECTION_BATCH_SIZE", 0),
+        ("WORK_CITATION_PROJECTION_BATCH_SIZE", 1001),
+        ("WORK_CITATION_PROJECTION_LEASE_SECONDS", 59),
+        ("WORK_CITATION_PROJECTION_LEASE_SECONDS", 3601),
+        ("WORK_CITATION_PROJECTION_SCAN_SECONDS", 29),
+        ("WORK_CITATION_PROJECTION_SCAN_SECONDS", 3601),
+        ("WORK_CITATION_PROJECTION_MAX_ATTEMPTS", 0),
+        ("WORK_CITATION_PROJECTION_MAX_ATTEMPTS", 21),
+        ("WORK_CITATION_PROJECTION_BACKFILL_DAYS", 0),
+        ("WORK_CITATION_PROJECTION_BACKFILL_DAYS", 3661),
+    ],
+)
+def test_work_citation_projection_config_rejects_out_of_bounds(tmp_path, field, value):
+    with pytest.raises(ValidationError):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field: value})
+
+
+def test_work_citation_projection_read_requires_write_enabled(tmp_path):
+    with pytest.raises(ValidationError):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            WORK_CITATION_PROJECTION_READ_ENABLED=True,
+            WORK_CITATION_PROJECTION_ENABLED=False,
+        )
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        WORK_CITATION_PROJECTION_READ_ENABLED=True,
+        WORK_CITATION_PROJECTION_ENABLED=True,
+    )
+    assert settings.WORK_CITATION_PROJECTION_READ_ENABLED is True
 
 
 def test_fresh_process_imports_config_with_valid_oss_rsa_public_key(tmp_path):
@@ -727,6 +791,53 @@ def test_geo_generate_kb_positive_int_settings_reject_non_positive(
 ):
     with pytest.raises(ValidationError, match=field_name):
         make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: value})
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
+        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
+        "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+    ],
+)
+def test_skeleton_task_positive_int_settings_reject_non_positive(tmp_path, field_name):
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: 0})
+
+
+def test_skeleton_classify_lease_must_exceed_actor_time_limit(tmp_path):
+    with pytest.raises(
+        ValidationError, match="GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS"
+    ):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS=900,
+            GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS=900,
+        )
+
+
+def test_skeleton_combo_lease_must_exceed_actor_time_limit(tmp_path):
+    with pytest.raises(
+        ValidationError, match="GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS"
+    ):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS=1800,
+            GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS=1800,
+        )
+
+
+def test_removed_skeleton_settings_are_not_on_model():
+    assert "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY" not in Settings.model_fields
+    assert "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS" not in Settings.model_fields
+    assert "GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES" not in Settings.model_fields
+    assert "GEO_GENERATE_SKELETON_TASK_WORKER_THREADS" not in Settings.model_fields
 
 
 def test_oss_settings_defaults_optional():
@@ -1284,7 +1395,7 @@ def test_domain_classifier_json_mode_switch_defaults_off_and_summary(tmp_path):
 def test_app_timezone_defaults_to_asia_shanghai(tmp_path):
     settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
 
-    assert settings.APP_TIMEZONE == "Asia/Shanghai"
+    assert settings.APP_TIMEZONE == "UTC"
 
 
 def test_app_timezone_rejects_invalid_value(tmp_path):
@@ -1292,9 +1403,11 @@ def test_app_timezone_rejects_invalid_value(tmp_path):
         make_settings(REPORT_STORAGE_DIR=str(tmp_path), APP_TIMEZONE="Invalid/Zone")
 
 
-def test_app_timezone_rejects_non_shanghai_value(tmp_path):
-    with pytest.raises(ValidationError, match="APP_TIMEZONE must be 'Asia/Shanghai'"):
-        make_settings(REPORT_STORAGE_DIR=str(tmp_path), APP_TIMEZONE="UTC")
+def test_app_timezone_rejects_non_utc_value(tmp_path):
+    with pytest.raises(ValidationError, match="APP_TIMEZONE must be 'UTC'"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path), APP_TIMEZONE="Asia/Shanghai"
+        )
 
 
 def test_configure_process_timezone_sets_env_and_returns_zoneinfo():
@@ -1318,7 +1431,7 @@ def test_env_example_uses_placeholders_without_real_connection_values():
     assert "sk-" not in text
     assert "AGENT_LLM_PROVIDER=openai_compatible" in text
     assert "AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED=false" in text
-    assert "APP_TIMEZONE=Asia/Shanghai" in text
+    assert "APP_TIMEZONE=UTC" in text
     assert "MOLIZHISHU_ENABLED=false" in text
     assert "MOLIZHISHU_BASE_URL=" in text
     assert "MOLIZHISHU_API_TOKEN=" in text

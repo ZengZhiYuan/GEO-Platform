@@ -25,16 +25,18 @@ class BaseModel(Base):
     )
     # 创建与更新时间
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, default=_now_store_default, nullable=False
+        DateTime(timezone=True), default=_now_store_default, nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime,
+        DateTime(timezone=True),
         default=_now_store_default,
         onupdate=_now_store_default,
         nullable=False,
     )
     # 软删除标记与时间
-    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     is_deleted: Mapped[bool] = mapped_column(
         Boolean, server_default=false(), default=False, nullable=False
     )
@@ -42,3 +44,31 @@ class BaseModel(Base):
     tenant_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     updated_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
+def _now_utc_default() -> datetime:
+    from app.core.timezone import now_utc
+
+    return now_utc()
+
+
+class TimestamptzBaseModel(BaseModel):
+    """仅供新增投影表使用的抽象基类：审计时间列使用 TIMESTAMPTZ。
+
+    旧模型继续继承 ``BaseModel``（naive 存储时区时间），不得全库迁移既有时间列。
+    """
+
+    __abstract__ = True
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now_utc_default, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=_now_utc_default,
+        onupdate=_now_utc_default,
+        nullable=False,
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

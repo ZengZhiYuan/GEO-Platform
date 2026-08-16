@@ -21,7 +21,7 @@
 | --- | --- |
 | D1 | **不做双字段**（不新增 `error_detail` 列）；统一为 `error_summary` JSON |
 | D2 | 范围仅三类表：`geo_generate_article`、`geo_optimization_analysis`、`geo_skeleton_analysis_run`；素材/知识库任务 `error_message` 不动 |
-| D3 | JSON 固定四键：`message`、`detail`、`stage`、`exc_type`；成功或非失败时整列 `NULL`（不存空对象） |
+| D3 | JSON 固定四键：`message`、`detail`、`stage`、`exc_type`；成功或非失败时整列 `NULL`（不存空对象）。**受控例外（优化分析）**：部分理由成功、部分失败时批次仍 `status=succeeded`，但 `error_summary` 非空且可含可选键 `failed_prompts`，见 [2026-08-12-优化分析理由逐条落库 SPEC](../2026-08-12-优化分析理由逐条落库/SPEC.md) D5–D6 / §5.3；全部理由成功路径仍须整列 `NULL` |
 | D4 | **API 只返回 `message`**：对外字段名仍为 `error_summary`，类型为 `string \| null`（从 JSON 投影），永不返回 `detail`/`stage`/`exc_type` |
 | D5 | `message` ≤500；`detail` ≤1000；均须脱敏；禁止 Key、完整 Prompt、知识/素材正文、上游响应体、完整 traceback |
 | D6 | `stage` 使用受控枚举（见 §5.2）；无阶段时可为 `null` |
@@ -36,7 +36,7 @@
 
 - 三表列统一为 `error_summary` JSON（文章/骨架：`error_message` → `error_summary`；优化分析：TEXT → JSON）
 - 共享构造/投影 helper（写库、读 API、单测共用）
-- 三类失败写路径接入 helper；成功路径清空为 `NULL`
+- 三类失败写路径接入 helper；成功路径清空为 `NULL`（优化分析部分成功例外见 D3）
 - Worker Actor / 关键流水线节点结构化日志
 - 自动化测试、Alembic、本主题文档、`FEATURE_CHANGES.md`、工作台 API 文档中相关表述修订
 - 交叉修订：文章异步执行 / 优化失败诊断 / 骨架调度 SPEC 中「`error_message` 纯文本」表述
@@ -209,7 +209,7 @@ error_summary_api = error_summary["message"] if error_summary else null
 - migration：升级后旧字符串可投影
 - 文章/优化/骨架各至少一条失败路径断言库内 JSON 与 API 字符串
 - 敏感 fixture 字符串不得出现在 `detail`
-- 回归：成功路径 `error_summary is NULL`
+- 回归：成功路径 `error_summary is NULL`（优化分析：全部理由成功；部分成功可带 `failed_prompts`，见逐条落库）
 
 ## 12. 文档与发布
 

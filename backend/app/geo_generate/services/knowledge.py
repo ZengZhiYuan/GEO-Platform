@@ -31,7 +31,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
 from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
-from app.core.timezone import now_store
+from app.core.timezone import from_store, now_store
 from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
 from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask
 from app.geo_generate.repositories import kb_items as kb_item_repo
@@ -43,7 +43,7 @@ from app.geo_generate.services.knowledge_md import (
     render_knowledge_markdown,
 )
 from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
-from app.geo_generate.services.prompts import (
+from app.geo_generate.services.knowledge_prompt import (
     AI_SUMMARIZE_SYSTEM_PROMPT,
     build_ai_summarize_user_prompt,
 )
@@ -302,7 +302,7 @@ def _claim_ai_summary_task(
             return existing, False
         if existing.status in _NON_TERMINAL_TASK_STATUSES:
             stale_seconds = get_settings().GEO_GENERATE_AI_SUMMARY_STALE_SECONDS
-            age = now_store() - existing.updated_at
+            age = now_store() - from_store(existing.updated_at)
             if age < timedelta(seconds=stale_seconds):
                 raise BusinessException(
                     message="AI 归纳任务执行中",
@@ -663,7 +663,7 @@ def _claim_material_deleted_task(
 
     if existing is not None and existing.status == "rebuilding":
         stale_seconds = get_settings().GEO_GENERATE_AI_SUMMARY_STALE_SECONDS
-        age = now_store() - existing.updated_at
+        age = now_store() - from_store(existing.updated_at)
         if age < timedelta(seconds=stale_seconds):
             raise BusinessException(
                 message="知识重构任务执行中",

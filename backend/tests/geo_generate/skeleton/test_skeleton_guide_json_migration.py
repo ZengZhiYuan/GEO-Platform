@@ -9,7 +9,7 @@ from pathlib import Path
 
 VERSIONS_DIR = Path(__file__).parents[3] / "alembic" / "versions"
 SKELETON_GUIDE_JSON_NAME = (
-    "20260813_0044-geo_generate_0007_skeleton_article_guide_json.py"
+    "20260813_0044-geo_generate_0008_skeleton_article_guide_json.py"
 )
 
 
@@ -18,8 +18,8 @@ def test_skeleton_guide_json_migration_chain():
         encoding="utf-8"
     )
 
-    assert 'revision = "geo_generate_0007"' in migration
-    assert 'down_revision = "geo_monitoring_0042"' in migration
+    assert 'revision = "geo_generate_0008"' in migration
+    assert 'down_revision = "geo_monitoring_0044"' in migration
 
 
 def test_skeleton_guide_json_migration_adds_json_columns_without_backfill():

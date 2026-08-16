@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import socket
 from functools import lru_cache
 from threading import BoundedSemaphore
 from time import monotonic
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Callable
 from urllib.parse import urljoin, urlsplit
@@ -20,10 +21,13 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.core.timezone import now_store, to_store
+from app.core.timezone import from_store, now_store, to_store
 from app.geo_monitoring.models import TrackedWork, TrackedWorkUrlAlias
 from app.geo_monitoring.models import DomainSourceType
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
+
+
+logger = logging.getLogger(__name__)
 
 
 _PUBLISHED_AT_SOURCE_PRIORITY = {
@@ -32,7 +36,7 @@ _PUBLISHED_AT_SOURCE_PRIORITY = {
     "json_ld": 3,
     "article_record": 4,
 }
-_MIN_PUBLISHED_AT = datetime(1990, 1, 1)
+_MIN_PUBLISHED_AT = datetime(1990, 1, 1, tzinfo=timezone.utc)
 _PUBLISHED_AT_FUTURE_TOLERANCE = timedelta(hours=24)
 
 
@@ -332,10 +336,10 @@ def _raise_if_total_deadline_exceeded(deadline: float) -> None:
         raise TimeoutError("作品链接检查超过总时限")
 
 
-def _add_alias_if_available(db, work: TrackedWork, url: str, alias_type: str) -> None:
+def _add_alias_if_available(db, work: TrackedWork, url: str, alias_type: str) -> bool:
     key = build_citation_url_match_key(url)
     if key is None:
-        return
+        return False
     existing = db.execute(
         select(TrackedWorkUrlAlias).where(
             TrackedWorkUrlAlias.project_id == work.project_id,
@@ -345,7 +349,7 @@ def _add_alias_if_available(db, work: TrackedWork, url: str, alias_type: str) ->
         )
     ).scalar_one_or_none()
     if existing is not None:
-        return
+        return False
     alias = TrackedWorkUrlAlias(
         project_id=work.project_id,
         work_id=work.id,
@@ -376,6 +380,8 @@ def _add_alias_if_available(db, work: TrackedWork, url: str, alias_type: str) ->
         ).scalar_one_or_none()
         if existing is None:
             raise
+        return False
+    return True
 
 
 def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> None:
@@ -456,7 +462,8 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
             work is None
             or work.url_match_version != expected_version
             or work.url_match_hash != expected_hash
-            or work.next_check_at != lease_until
+            or work.next_check_at is None
+            or from_store(work.next_check_at) != lease_until
         ):
             return
         work.last_checked_at = checked_at
@@ -496,6 +503,7 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
                 "unknown" if work.consecutive_failures >= 3 else previous_status
             )
 
+        alias_added = False
         if 200 <= result.status_code < 300:
             final_is_same_site = _same_normalized_domain(source_url, result.final_url)
             accepted_canonical: str | None = None
@@ -508,7 +516,10 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
                         pass
                     else:
                         accepted_canonical = canonical
-                        _add_alias_if_available(db, work, canonical, "canonical")
+                        alias_added = (
+                            _add_alias_if_available(db, work, canonical, "canonical")
+                            or alias_added
+                        )
             work.canonical_url = accepted_canonical
             if final_is_same_site and result.metadata.site_name:
                 work.source_name = result.metadata.site_name[:255]
@@ -519,7 +530,10 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
                 work.published_at_source = result.metadata.published_at_source
             for redirect_url in result.redirect_urls:
                 if _same_normalized_domain(source_url, redirect_url):
-                    _add_alias_if_available(db, work, redirect_url, "redirect")
+                    alias_added = (
+                        _add_alias_if_available(db, work, redirect_url, "redirect")
+                        or alias_added
+                    )
             effective_key = build_citation_url_match_key(
                 accepted_canonical
                 or (result.final_url if final_is_same_site else source_url)
@@ -554,3 +568,15 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
                     )
                 )
         db.commit()
+        if alias_added and getattr(
+            settings, "WORK_CITATION_PROJECTION_ENABLED", False
+        ):
+            from app.worker.actors.work_tracking import backfill_work_citation_projection
+
+            try:
+                backfill_work_citation_projection.send(work_id)
+            except Exception:
+                logger.exception(
+                    "failed to enqueue work citation backfill after alias work_id=%s",
+                    work_id,
+                )

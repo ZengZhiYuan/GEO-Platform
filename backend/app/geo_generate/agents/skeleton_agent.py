@@ -1,9 +1,9 @@
 """骨架 Agent 模块：数据结构与 chat model 构建。
 
 ReAct 组合路径（LangGraph 预置 agent + fetch_url 工具）与 ``analyze_combo``
-占位均已移除。Stage C 组合由 Task 10 接线为「选 N → 抓取 → 预算淘汰 →
+占位均已移除。Stage C 组合由任务化 Worker 接线为「选 N → 抓取 → 预算淘汰 →
 ``synthesize_combo``」流程，落地于
-``app.geo_generate.services.skeleton_pipeline._execute_combo`` 与
+``app.geo_generate.services.skeleton.combo_execution`` 与
 ``app.geo_generate.services.skeleton_synthesize.synthesize_combo``；
 本文件仅保留数据结构与 chat model 构建。
 """
@@ -82,12 +82,12 @@ async def analyze_combo(
     """组合分析入口（已废弃）。
 
     ReAct 路径与占位均已删除。Stage C 组合由
-    ``skeleton_pipeline._execute_combo`` 直接接线两阶段 synthesize，
+    ``skeleton.combo_execution`` 直接接线两阶段 synthesize，
     本函数保留仅为避免旧引用破损，调用即报错。
     """
     raise NotImplementedError(
         "analyze_combo 已废弃：ReAct 组合路径已删除，请使用 "
-        "skeleton_pipeline._execute_combo / services.skeleton_synthesize.synthesize_combo"
+        "skeleton.combo_execution / services.skeleton_synthesize.synthesize_combo"
     )
 
 

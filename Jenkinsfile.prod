@@ -237,6 +237,7 @@ sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
                         'worker-report',
                         'worker-analytics-cache',
                         'worker-geo-generate',
+                        'worker-skeleton-task',
                         'scheduler',
                     ]
                     env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')

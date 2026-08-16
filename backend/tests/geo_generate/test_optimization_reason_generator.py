@@ -11,12 +11,12 @@ import pytest
 
 from app.core.exceptions import BusinessException
 from app.geo_generate.services.llm import GenerateLlmError
-from app.geo_generate.services.optimization_reason_evidence import (
+from app.geo_generate.services.optimization.reason_evidence import (
     ReasonBrandEvidence,
     ReasonCitationEvidence,
     ReasonObservationEvidence,
 )
-from app.geo_generate.services.optimization_reason_prompt import (
+from app.geo_generate.services.optimization.reason_prompt import (
     OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
     ReasonModelOutput,
     ReasonValidationError,
@@ -219,7 +219,7 @@ def _assert_sanitized(exc: BusinessException, *, forbidden: list[str]) -> None:
 
 
 def test_generator_first_success_returns_reason_prompt_and_model():
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
@@ -250,7 +250,7 @@ def test_generator_first_success_returns_reason_prompt_and_model():
 
 
 def test_generator_retries_same_prompt_after_transient_error():
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
@@ -294,7 +294,7 @@ def test_generator_retries_same_prompt_after_transient_error():
     ids=["unknown_evidence", "reason_121_chars"],
 )
 def test_generator_correction_retry_includes_full_first_output(invalid_first: str):
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
@@ -331,7 +331,7 @@ def test_generator_correction_retry_includes_full_first_output(invalid_first: st
 
 
 def test_generator_parse_error_does_not_use_correction_retry():
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
@@ -352,7 +352,7 @@ def test_generator_parse_error_does_not_use_correction_retry():
 
 
 def test_generator_never_calls_more_than_twice():
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
@@ -385,7 +385,7 @@ def test_generator_never_calls_more_than_twice():
 
 
 def test_insufficient_evidence_does_not_retry():
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
@@ -421,7 +421,7 @@ def test_insufficient_evidence_does_not_retry():
 
 
 def test_non_retryable_llm_error_does_not_retry():
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
@@ -457,13 +457,15 @@ def test_non_retryable_llm_error_does_not_retry():
 
 
 def test_retry_prompt_over_limit_does_not_call_second_time(monkeypatch):
-    from app.geo_generate.services import prompts as prompt_mod
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization import reason_prompt as reason_prompt_mod
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
     limit = 5_000
-    monkeypatch.setattr(prompt_mod, "OPTIMIZATION_REASON_MAX_INPUT_CHARS", limit)
+    monkeypatch.setattr(
+        reason_prompt_mod, "OPTIMIZATION_REASON_MAX_INPUT_CHARS", limit
+    )
 
     ctx = _base_issue_context()
     first_prompt = build_reason_prompts(ctx)
@@ -524,7 +526,7 @@ def test_retry_prompt_over_limit_does_not_call_second_time(monkeypatch):
 
 
 def test_two_failures_raise_sanitized_business_error():
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
@@ -554,7 +556,7 @@ def test_two_failures_raise_sanitized_business_error():
 
 
 def test_factory_disabled_returns_unconfigured():
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization.reason import (
         UnconfiguredOptimizationReasonGenerator,
         build_default_optimization_reason_generator,
     )
@@ -571,8 +573,8 @@ def test_factory_disabled_returns_unconfigured():
 
 
 def test_factory_enabled_returns_llm_generator(monkeypatch):
-    from app.geo_generate.services import optimization_reason as reason_mod
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization import reason as reason_mod
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
         build_default_optimization_reason_generator,
     )
@@ -604,8 +606,8 @@ def test_factory_enabled_returns_llm_generator(monkeypatch):
 
 def test_factory_enabled_passes_failure_context(monkeypatch):
     from app.core.llm_failure_log import LLMFailureSource
-    from app.geo_generate.services import optimization_reason as reason_mod
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization import reason as reason_mod
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
         build_default_optimization_reason_generator,
     )

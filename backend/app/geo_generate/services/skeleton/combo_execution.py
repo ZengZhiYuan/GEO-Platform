@@ -1,0 +1,901 @@
+"""单组合 Worker：认领、事务外两阶段合成与抓取、带 fencing 的成功/失败短事务。
+
+Stage C 组合算法（SPEC §6/§7/§8）：快照选 N → 只抓入选 → 上下文预算兜底淘汰 →
+两阶段无工具 synthesize（JSON guide_json → Markdown 写作指导）。
+任务化外壳（认领 / lease / 恢复 / 计数 / 终态）保留自骨架分析逐任务化。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from typing import Any, Literal
+
+import httpx
+from sqlalchemy.orm import Session
+
+from app.core.timezone import now_store
+from app.geo_generate.agents.chromium_process_runtime import (
+    get_process_playwright_runtime,
+    run_on_process_loop,
+)
+from app.geo_generate.agents.doh_resolver import DohDnsResolver
+from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
+from app.geo_generate.agents.fetch_tool import (
+    FetchOutcome,
+    TieredUrlFetcher,
+)
+from app.geo_generate.agents.playwright_runtime import PlaywrightRuntime
+from app.geo_generate.agents.skeleton_agent import (
+    ComboInput,
+    ComboResult,
+    ComboUrlInput,
+    FetchSummary,
+)
+from app.geo_generate.article_types import get_skeleton_article_type
+from app.geo_generate.models import SkeletonAnalysisRun, SkeletonTask
+from app.geo_generate.repositories import skeleton as skeleton_repo
+from app.geo_generate.repositories import skeleton_tasks as tasks_repo
+from app.geo_generate.services.error_summary import build_error_summary
+from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
+from app.geo_generate.services.prompts import (
+    SKELETON_SYNTHESIZE_PROMPT_VERSION,
+    build_skeleton_synthesize_json_user_prompt,
+    build_skeleton_synthesize_markdown_user_prompt,
+)
+from app.geo_generate.services.skeleton_context_budget import (
+    fit_urls_to_context_budget,
+)
+from app.geo_generate.services.skeleton_guide_schema import GuideJson
+from app.geo_generate.services.skeleton_selection import select_combo_urls
+from app.geo_generate.services.skeleton_synthesize import synthesize_combo
+from app.geo_monitoring.models import MonitorProject
+
+logger = logging.getLogger(__name__)
+
+FetcherFactory = Callable[..., Any]
+
+_DEFAULT_LEASE_SECONDS = 2100
+_DEFAULT_MAX_ATTEMPTS = 2
+_DEFAULT_SELECT_K = 30
+_DEFAULT_MAX_STEPS = 100
+_DEFAULT_FETCH_TIMEOUT = 20
+_DEFAULT_MAX_BYTES = 2_000_000
+_DEFAULT_MAX_CHARS = 8000
+# 上下文预算上限（SPEC §7 暂不开放配置）
+_DEFAULT_MAX_PROMPT_CHARS = 60_000
+
+_DNS_RESOLVER = DohDnsResolver()
+
+# 预算拟合阶段 markdown prompt 的 guide_json 占位：拟合发生在 JSON 阶段产出之前，
+# 用最小合法 GuideJson 近似 prompt 长度（真实 markdown prompt 在合成时带完整
+# guide_json；二者长度量级一致，超规格就淘汰，不影响淘汰正确性）。
+_FIT_GUIDE_JSON: dict[str, Any] = {
+    "schema_version": 1,
+    "title_pattern": {"template": "占位", "examples": ["占位"], "notes": "占位"},
+    "sections": [
+        {
+            "order": 1,
+            "role": "hook",
+            "heading_pattern": "占位",
+            "purpose": "占位",
+            "fill": {
+                "information_types": ["占位"],
+                "sentence_patterns": ["占位"],
+                "evidence_usage": ["占位"],
+            },
+            "citation_hotspot": {"is_hotspot": True, "evidence": "占位"},
+        }
+    ],
+    "overall_fill_guidance": ["占位"],
+    "source_observations": ["占位"],
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _TaskContext:
+    task_id: int
+    run_id: int
+    project_id: int
+    tenant_id: int | None
+    snapshot: dict
+    params: dict
+    unauthorized: bool
+    run_missing: bool
+
+
+class _RecordingFetcher:
+    """包装 fetcher，收集 per-URL 台账供落库；透传 quoted_texts 给内层抽取。"""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.outcomes: list[FetchOutcome] = []
+
+    async def fetch_once(
+        self,
+        url: str,
+        *,
+        quoted_texts: tuple[str, ...] = (),
+    ) -> FetchOutcome:
+        outcome = await self._inner.fetch_once(url, quoted_texts=quoted_texts)
+        self.outcomes.append(outcome)
+        return outcome
+
+
+async def _default_dns_resolver(host: str) -> list[str]:
+    return await _DNS_RESOLVER.resolve(host)
+
+
+def _url_hash(normalized_url: str) -> str:
+    return hashlib.sha256(normalized_url.encode("utf-8")).hexdigest()
+
+
+def _cfg(settings: Any | None) -> Any:
+    return settings if settings is not None else SimpleNamespace()
+
+
+def _settings_int(settings: Any, name: str, default: int) -> int:
+    value = getattr(settings, name, default)
+    if value is None:
+        return default
+    return int(value)
+
+
+def _params_int(params: dict, name: str, default: int) -> int:
+    value = params.get(name)
+    if value is None:
+        return default
+    return int(value)
+
+
+def _claim(
+    session_factory: Callable[[], Session],
+    task_id: int,
+    *,
+    now: datetime,
+    settings: Any,
+) -> tasks_repo.ClaimedSkeletonTask | None:
+    lease_seconds = _settings_int(
+        settings, "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS", _DEFAULT_LEASE_SECONDS
+    )
+    max_attempts = _settings_int(
+        settings, "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS", _DEFAULT_MAX_ATTEMPTS
+    )
+    db = session_factory()
+    try:
+        claimed = tasks_repo.claim_pending_task(
+            db,
+            task_id,
+            kind="combo",
+            now=now,
+            lease_expires_at=now + timedelta(seconds=lease_seconds),
+            max_attempts=max_attempts,
+        )
+        if claimed is None:
+            db.rollback()
+            return None
+        db.commit()
+        return claimed
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _load_context(
+    session_factory: Callable[[], Session],
+    *,
+    task_id: int,
+    claimed_run_id: int,
+) -> _TaskContext | None:
+    db = session_factory()
+    try:
+        task = db.get(SkeletonTask, task_id)
+        if task is None or task.is_deleted:
+            return None
+        snapshot = dict(task.input_snapshot or {})
+        run = db.get(SkeletonAnalysisRun, int(task.run_id))
+        run_missing = run is None or bool(run.is_deleted)
+        unauthorized = task.kind != "combo"
+        params: dict = {}
+        project_id = int(task.project_id)
+        tenant_id = task.tenant_id
+        if run_missing:
+            unauthorized = True
+        else:
+            params = dict(run.params or {})
+            if int(run.id) != int(claimed_run_id):
+                unauthorized = True
+            if int(run.project_id) != int(task.project_id):
+                unauthorized = True
+            project = db.get(MonitorProject, int(run.project_id))
+            if project is None or project.is_deleted:
+                unauthorized = True
+            else:
+                project_id = int(project.id)
+                tenant_id = project.tenant_id
+        return _TaskContext(
+            task_id=int(task.id),
+            run_id=int(task.run_id),
+            project_id=project_id,
+            tenant_id=tenant_id,
+            snapshot=snapshot,
+            params=params,
+            unauthorized=unauthorized,
+            run_missing=run_missing,
+        )
+    finally:
+        db.close()
+
+
+def _recover_context_from_claimed(
+    session_factory: Callable[[], Session],
+    claimed: tasks_repo.ClaimedSkeletonTask,
+) -> _TaskContext | None:
+    """认领后 _load_context 不可用时，仅在 task 行仍可 fencing 时重建上下文。"""
+    db = session_factory()
+    try:
+        task = db.get(SkeletonTask, claimed.task_id)
+        if task is None or task.is_deleted:
+            return None
+        run = db.get(SkeletonAnalysisRun, int(task.run_id))
+        run_missing = run is None or bool(run.is_deleted)
+        params = dict(run.params or {}) if run is not None and not run.is_deleted else {}
+        return _TaskContext(
+            task_id=int(task.id),
+            run_id=int(task.run_id),
+            project_id=int(task.project_id),
+            tenant_id=task.tenant_id,
+            snapshot=dict(task.input_snapshot or {}),
+            params=params,
+            unauthorized=True,
+            run_missing=run_missing,
+        )
+    finally:
+        db.close()
+
+
+def _combo_from_snapshot(snapshot: dict) -> ComboInput:
+    type_code = str(snapshot.get("article_type_code") or "")
+    article_type = get_skeleton_article_type(type_code)
+    if article_type is None:
+        raise ValueError(f"unknown article_type_code: {type_code}")
+    domain = str(snapshot.get("normalized_domain") or "")
+    urls: list[ComboUrlInput] = []
+    for item in snapshot.get("urls") or []:
+        url = str(item["url"])
+        urls.append(
+            ComboUrlInput(
+                url=url,
+                title=item.get("title"),
+                citation_count=int(item.get("citation_count") or 0),
+                ai_platform_counts=dict(item.get("ai_platform_counts") or {}),
+                quoted_texts=list(item.get("quoted_texts") or []),
+            )
+        )
+    return ComboInput(
+        normalized_domain=domain,
+        site_name=str(snapshot.get("site_name") or domain),
+        article_type=article_type,
+        urls=urls,
+    )
+
+
+def _build_synthesize_llm(
+    cfg: Any,
+    *,
+    run_id: int,
+    project_id: int,
+    tenant_id: int | None,
+) -> GenerateLlm:
+    """骨架组合两阶段合成的默认 LLM：failure_context 携带调用链，生产强制配置。"""
+    from app.core.llm_failure_log import (
+        LLMCallContext,
+        LLMFailureSource,
+        build_llm_failure_sink,
+    )
+
+    synthesize_context = LLMCallContext.new(
+        source=LLMFailureSource.GEO_GENERATE_SKELETON_SYNTHESIZE,
+        operation="synthesize_combo",
+        biz_type="skeleton_analysis_run",
+        biz_id=str(run_id),
+        project_id=project_id,
+        run_id=run_id,
+        tenant_id=tenant_id,
+    )
+    return GenerateLlm.from_settings(
+        cfg,
+        failure_context=synthesize_context,
+        failure_sink=build_llm_failure_sink(),
+    )
+
+
+def _combo_url_snapshot(item: ComboUrlInput, normalized_url: str) -> dict[str, Any]:
+    """ComboUrlInput → selection 快照 dict（含 selection 需要的全部字段）。"""
+    return {
+        "url": item.url,
+        "normalized_url": normalized_url,
+        "title": item.title,
+        "citation_count": item.citation_count,
+        "ai_platform_counts": dict(item.ai_platform_counts),
+        "quoted_texts": list(item.quoted_texts),
+    }
+
+
+def _build_fetch_summary(outcomes: list[FetchOutcome]) -> FetchSummary:
+    """从真实抓取台账聚合 guide 行 fetch_* 字段（SPEC §6 服务端台账事实）。
+
+    - total = 入选并尝试抓取的 URL 数（fetcher.outcomes 条数，含成功与失败）；
+    - attempted / succeeded / skipped 从 outcome.ok 统计；
+    - method_counts 按 outcome.method 聚合（succeeded 必带 method）。
+    未入选 URL 未尝试（not_attempted），不计入任何计数。
+    """
+    succeeded = sum(1 for outcome in outcomes if outcome.ok)
+    total = len(outcomes)
+    method_counts: dict[str, int] = {}
+    for outcome in outcomes:
+        if outcome.ok and outcome.method:
+            method_counts[outcome.method] = method_counts.get(outcome.method, 0) + 1
+    return FetchSummary(
+        total=total,
+        attempted=total,
+        succeeded=succeeded,
+        skipped=total - succeeded,
+        method_counts=method_counts,
+    )
+
+
+async def _execute_combo_logic(
+    *,
+    snapshot: dict,
+    combo: ComboInput,
+    fetcher: _RecordingFetcher,
+    llm: GenerateLlm,
+    select_k: int,
+    max_attempts: int,
+    max_prompt_chars: int,
+    run_id: int,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> tuple[ComboResult, list[FetchOutcome], list[str]]:
+    """组合事务外执行：选 N → 只抓入选 → 预算淘汰 → 两阶段合成。
+
+    可测中间层：Stage C worker 调用本函数，测试直接注入 stub fetcher / Fake LLM。
+    - 未入选 URL 不抓取（fetch_status 保持 not_attempted，由落库端不改动）。
+    - 抓取失败或正文为空不入 bodies；预算淘汰从低优先级尾部剔除，
+      被淘汰 URL 不标失败（台账仍记抓取成功，不进最终 URL 集）。
+    - 0 最终 URL / JSON invalid_output / 非 retryable LLM 错误均落到
+      ComboResult.status ∈ {succeeded, skipped}（models 约束仅这两态）。
+    - 返回 (result, fetch_outcomes, llm_url_hashes)；llm_url_hashes 为最终
+      参与两阶段 LLM 输入的 URL 的 SHA-256(normalized_url)，供落库反查 id。
+    """
+    normalized_by_url = {
+        str(item["url"]): str(item.get("normalized_url") or item["url"])
+        for item in snapshot.get("urls") or []
+    }
+
+    # 1) 选 N：快照 → select_combo_urls（纯快照，不抓取、不调 LLM）
+    snapshots = select_combo_urls(
+        [
+            _combo_url_snapshot(item, normalized_by_url.get(item.url, item.url))
+            for item in combo.urls
+        ],
+        select_k=select_k,
+    )
+    selected_urls = [snapshot["url"] for snapshot in snapshots]
+
+    # 2) 只抓入选 URL：quoted_texts 透传供正文抽取加权
+    bodies: dict[str, str] = {}
+    for snapshot_item in snapshots:
+        url = snapshot_item["url"]
+        outcome = await fetcher.fetch_once(
+            url,
+            quoted_texts=tuple(snapshot_item.get("quoted_texts") or ()),
+        )
+        if outcome.ok and outcome.text and outcome.text.strip():
+            bodies[url] = outcome.text
+
+    # 3) 预算淘汰：JSON / Markdown 两阶段使用同一最终 URL 集
+    final_urls = fit_urls_to_context_budget(
+        combo.urls,
+        bodies,
+        build_json_prompt=lambda urls: build_skeleton_synthesize_json_user_prompt(
+            combo=combo, urls=urls, bodies=bodies
+        ),
+        build_markdown_prompt=lambda urls: build_skeleton_synthesize_markdown_user_prompt(
+            combo=combo, urls=urls, bodies=bodies, guide_json=GuideJson(**_FIT_GUIDE_JSON)
+        ),
+        max_prompt_chars=max_prompt_chars,
+    )
+
+    # 4) 两阶段合成；非 retryable LLM 错误映射为 skipped（models 仅允许
+    #    succeeded/skipped，SPEC §13「failed 或现有等价失败态」）。
+    #    fetch_summary 用真实抓取台账（含失败），guide 行 fetch_* 保持台账事实。
+    fetch_summary = _build_fetch_summary(list(fetcher.outcomes))
+    try:
+        result = await synthesize_combo(
+            combo=combo,
+            final_urls=final_urls,
+            bodies=bodies,
+            llm=llm,
+            max_attempts=max_attempts,
+            fetch_summary=fetch_summary,
+            sleep=sleep,
+        )
+    except GenerateLlmError as exc:
+        logger.warning(
+            "骨架阶段C组合LLM失败 run_id=%s 域名=%s 类型=%s code=%s "
+            "message=%s 已映射为 skipped/llm_error",
+            run_id,
+            combo.normalized_domain,
+            combo.article_type.code,
+            exc.code,
+            str(exc)[:200],
+        )
+        result = ComboResult(
+            status="skipped",
+            skip_reason="llm_error",
+            markdown=None,
+            fetch_summary=fetch_summary,
+        )
+    llm_url_hashes: list[str] = []
+    if result.status == "succeeded":
+        llm_url_hashes = [
+            _url_hash(normalized_by_url.get(u.url, u.url))
+            for u in final_urls
+        ]
+
+    return result, list(fetcher.outcomes), llm_url_hashes
+
+
+def _normalize_method_counts(raw: dict[str, int] | None) -> dict[str, int]:
+    counts = dict(raw or {})
+    return {
+        "trafilatura": int(counts.get("trafilatura", 0)),
+        "playwright": int(counts.get("playwright", 0)),
+    }
+
+
+def _merge_platform_counts(urls: list[ComboUrlInput]) -> dict[str, int]:
+    merged: dict[str, int] = {}
+    for item in urls:
+        for platform, count in item.ai_platform_counts.items():
+            merged[platform] = merged.get(platform, 0) + int(count)
+    return merged
+
+
+def _hash_by_url(snapshot: dict) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for item in snapshot.get("urls") or []:
+        url = str(item["url"])
+        normalized = str(item.get("normalized_url") or url)
+        mapping[url] = _url_hash(normalized)
+    return mapping
+
+
+def _fetch_outcome_updates(
+    snapshot: dict, outcomes: list[FetchOutcome]
+) -> list[skeleton_repo.FetchOutcomeUpdate]:
+    hashes = _hash_by_url(snapshot)
+    updates: list[skeleton_repo.FetchOutcomeUpdate] = []
+    for outcome in outcomes:
+        url_hash = hashes.get(outcome.url)
+        if not url_hash:
+            continue
+        if outcome.ok and outcome.method:
+            updates.append(
+                skeleton_repo.FetchOutcomeUpdate(
+                    url_hash=url_hash,
+                    status="succeeded",
+                    method=outcome.method,
+                    error=None,
+                )
+            )
+            continue
+        error = outcome.fallback_error or outcome.primary_error or "fetch_failed"
+        updates.append(
+            skeleton_repo.FetchOutcomeUpdate(
+                url_hash=url_hash,
+                status="skipped",
+                method=None,
+                error=error[:64],
+            )
+        )
+    return updates
+
+
+def _guide_row(
+    *,
+    ctx: _TaskContext,
+    combo: ComboInput,
+    result: ComboResult,
+    model_name: str | None,
+    llm_url_hashes: list[str],
+    url_id_by_hash: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    """组装 guide 行；guide_json / llm_input_url_ids 仅 succeeded 时有值。"""
+    summary = result.fetch_summary
+    guide_markdown = result.markdown if result.status == "succeeded" else None
+    guide_json = result.guide_json if result.status == "succeeded" else None
+    llm_input_url_ids: list[int] | None = None
+    if result.status == "succeeded" and url_id_by_hash:
+        llm_input_url_ids = [
+            url_id_by_hash[url_hash]
+            for url_hash in llm_url_hashes
+            if url_hash in url_id_by_hash
+        ]
+        if not llm_input_url_ids:
+            llm_input_url_ids = None
+    return {
+        "run_id": ctx.run_id,
+        "project_id": ctx.project_id,
+        "tenant_id": ctx.tenant_id,
+        "normalized_domain": combo.normalized_domain,
+        "site_name": combo.site_name,
+        "article_type_code": combo.article_type.code,
+        "article_type_name": combo.article_type.name,
+        "status": result.status,
+        "skip_reason": result.skip_reason,
+        "url_count": len(combo.urls),
+        "citation_count": sum(int(item.citation_count) for item in combo.urls),
+        "ai_platform_counts": _merge_platform_counts(combo.urls),
+        "fetch_total": summary.total,
+        "fetch_attempted": summary.attempted,
+        "fetch_succeeded": summary.succeeded,
+        "fetch_skipped": summary.skipped,
+        "fetch_method_counts": _normalize_method_counts(summary.method_counts),
+        "guide_markdown": guide_markdown,
+        "guide_json": guide_json,
+        "llm_input_url_ids": llm_input_url_ids,
+        "model_name": model_name,
+        "prompt_version": SKELETON_SYNTHESIZE_PROMPT_VERSION,
+    }
+
+
+def _persist_success(
+    session_factory: Callable[[], Session],
+    *,
+    ctx: _TaskContext,
+    claimed_attempt: int,
+    combo: ComboInput,
+    result: ComboResult,
+    fetch_outcomes: list[FetchOutcome],
+    llm_url_hashes: list[str],
+    model_name: str | None,
+    now: datetime,
+) -> Literal["succeeded", "skipped"]:
+    updates = _fetch_outcome_updates(ctx.snapshot, fetch_outcomes)
+    skipped = result.status != "succeeded"
+    db = session_factory()
+    try:
+        if not tasks_repo.complete_running_attempt(
+            db,
+            ctx.task_id,
+            claimed_attempt=claimed_attempt,
+            status="succeeded",
+            now=now,
+        ):
+            db.rollback()
+            return "skipped"
+        if updates:
+            skeleton_repo.bulk_update_fetch_outcomes(
+                db, run_id=ctx.run_id, outcomes=updates
+            )
+        # 短事务内反查最终 URL 的 classification id，组装 guide.llm_input_url_ids
+        url_id_by_hash: dict[str, int] = {}
+        if not skipped and llm_url_hashes:
+            url_id_by_hash = skeleton_repo.list_url_classification_ids(
+                db, run_id=ctx.run_id, url_hashes=llm_url_hashes
+            )
+        skeleton_repo.insert_guides(
+            db,
+            [
+                _guide_row(
+                    ctx=ctx,
+                    combo=combo,
+                    result=result,
+                    model_name=model_name,
+                    llm_url_hashes=llm_url_hashes,
+                    url_id_by_hash=url_id_by_hash,
+                )
+            ],
+        )
+        increment_ok = skeleton_repo.atomic_increment_after_combo(
+            db,
+            run_id=ctx.run_id,
+            succeeded_delta=0 if skipped else 1,
+            skipped_delta=1 if skipped else 0,
+        )
+        if not increment_ok:
+            db.rollback()
+            return "skipped"
+        skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
+        db.commit()
+        return "succeeded"
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _persist_failure(
+    session_factory: Callable[[], Session],
+    *,
+    ctx: _TaskContext,
+    claimed_attempt: int,
+    now: datetime,
+    summary: dict,
+) -> Literal["failed", "skipped"]:
+    db = session_factory()
+    try:
+        if not tasks_repo.complete_running_attempt(
+            db,
+            ctx.task_id,
+            claimed_attempt=claimed_attempt,
+            status="failed",
+            now=now,
+            error_summary=summary,
+        ):
+            db.rollback()
+            return "skipped"
+        if ctx.run_missing:
+            db.commit()
+            return "failed"
+        if not skeleton_repo.atomic_increment_after_combo(
+            db, run_id=ctx.run_id, failed_delta=1
+        ):
+            db.rollback()
+            return "skipped"
+        skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
+        db.commit()
+        return "failed"
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def persist_lease_exhausted_failure(
+    session_factory: Callable[[], Session],
+    task_id: int,
+    *,
+    now: datetime,
+) -> bool:
+    """lease 耗尽：CAS 失败 combo task 并计 combo_failed。"""
+    db = session_factory()
+    try:
+        task = tasks_repo.get_by_id(db, task_id)
+        if task is None or task.is_deleted or task.kind != "combo":
+            db.rollback()
+            return False
+        run = db.get(SkeletonAnalysisRun, int(task.run_id))
+        run_missing = run is None or bool(run.is_deleted)
+        summary = build_error_summary(message="lease_exhausted", stage="pipeline")
+        if not tasks_repo.fail_expired_task(
+            db, task_id, now=now, error_summary=summary
+        ):
+            db.rollback()
+            return False
+        parent_running = (
+            not run_missing and run is not None and run.status == "running"
+        )
+        if parent_running and not skeleton_repo.atomic_increment_after_combo(
+            db, run_id=int(task.run_id), failed_delta=1
+        ):
+            db.rollback()
+            return False
+        if parent_running:
+            skeleton_repo.try_finalize_run(db, run_id=int(task.run_id), now=now)
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _fail_after_claim(
+    session_factory: Callable[[], Session],
+    *,
+    ctx: _TaskContext,
+    claimed_attempt: int,
+    now: datetime,
+    message: str,
+    stage: str,
+    exc: BaseException | None = None,
+) -> Literal["failed", "skipped"]:
+    return _persist_failure(
+        session_factory,
+        ctx=ctx,
+        claimed_attempt=claimed_attempt,
+        now=now,
+        summary=build_error_summary(message=message, stage=stage, exc=exc),
+    )
+
+
+async def _analyze_combo_async(
+    *,
+    snapshot: dict,
+    combo: ComboInput,
+    llm: GenerateLlm,
+    runtime: PlaywrightRuntime,
+    fetcher_factory: FetcherFactory | None,
+    fetch_timeout: float,
+    max_bytes: int,
+    max_chars: int,
+    run_id: int,
+    select_k: int,
+    max_attempts: int,
+    max_prompt_chars: int,
+) -> tuple[ComboResult, list[FetchOutcome], list[str]]:
+    allowed = {item.url for item in combo.urls}
+    policy = UrlSecurityPolicy(allowed, _default_dns_resolver)
+    timeout = httpx.Timeout(fetch_timeout)
+    async with httpx.AsyncClient(follow_redirects=False, timeout=timeout) as http_client:
+        if fetcher_factory is not None:
+            inner = fetcher_factory(
+                runtime=runtime,
+                security_policy=policy,
+                http_client=http_client,
+                allowed_urls=allowed,
+            )
+        else:
+            inner = TieredUrlFetcher(
+                http_client=http_client,
+                playwright_runtime=runtime,
+                security_policy=policy,
+                max_bytes=max_bytes,
+                max_chars=max_chars,
+            )
+        fetcher = _RecordingFetcher(inner)
+        return await _execute_combo_logic(
+            snapshot=snapshot,
+            combo=combo,
+            fetcher=fetcher,
+            llm=llm,
+            select_k=select_k,
+            max_attempts=max_attempts,
+            max_prompt_chars=max_prompt_chars,
+            run_id=run_id,
+        )
+
+
+def execute_combo_task(
+    session_factory: Callable[[], Session],
+    task_id: int,
+    *,
+    agent_model: Any | None = None,
+    fetcher_factory: FetcherFactory | None = None,
+    chromium_provider: Callable[[], PlaywrightRuntime] | None = None,
+    settings: Any | None = None,
+) -> Literal["succeeded", "failed", "skipped"]:
+    cfg = _cfg(settings)
+    now = now_store()
+    claimed = _claim(session_factory, task_id, now=now, settings=cfg)
+    if claimed is None:
+        return "skipped"
+
+    ctx: _TaskContext | None = None
+    combo: ComboInput | None = None
+    result: ComboResult | None = None
+    fetch_outcomes: list[FetchOutcome] = []
+    try:
+        ctx = _load_context(
+            session_factory, task_id=task_id, claimed_run_id=claimed.run_id
+        )
+        if ctx is None:
+            ctx = _recover_context_from_claimed(session_factory, claimed)
+            if ctx is None:
+                return "skipped"
+            return _fail_after_claim(
+                session_factory,
+                ctx=ctx,
+                claimed_attempt=claimed.attempt_count,
+                now=now,
+                message="run_or_project_unavailable",
+                stage="context",
+            )
+        if ctx.unauthorized:
+            return _fail_after_claim(
+                session_factory,
+                ctx=ctx,
+                claimed_attempt=claimed.attempt_count,
+                now=now,
+                message="run_or_project_unavailable",
+                stage="context",
+            )
+
+        combo = _combo_from_snapshot(ctx.snapshot)
+        select_k = _params_int(ctx.params, "select_k", _DEFAULT_SELECT_K)
+        if select_k < 1:
+            select_k = _DEFAULT_SELECT_K
+        max_attempts = _settings_int(cfg, "GEO_GENERATE_LLM_MAX_ATTEMPTS", 3)
+        fetch_timeout = float(
+            _params_int(ctx.params, "fetch_timeout_seconds", _DEFAULT_FETCH_TIMEOUT)
+        )
+        max_bytes = _params_int(ctx.params, "fetch_max_bytes", _DEFAULT_MAX_BYTES)
+        max_chars = _params_int(ctx.params, "fetch_max_chars", _DEFAULT_MAX_CHARS)
+        llm = _build_synthesize_llm(
+            cfg,
+            run_id=ctx.run_id,
+            project_id=ctx.project_id,
+            tenant_id=ctx.tenant_id,
+        )
+        provider = chromium_provider or (
+            lambda: get_process_playwright_runtime(settings)
+        )
+        runtime = provider()
+        result, fetch_outcomes, llm_hashes = run_on_process_loop(
+            _analyze_combo_async(
+                snapshot=ctx.snapshot,
+                combo=combo,
+                llm=llm,
+                runtime=runtime,
+                fetcher_factory=fetcher_factory,
+                fetch_timeout=fetch_timeout,
+                max_bytes=max_bytes,
+                max_chars=max_chars,
+                run_id=ctx.run_id,
+                select_k=select_k,
+                max_attempts=max_attempts,
+                max_prompt_chars=_DEFAULT_MAX_PROMPT_CHARS,
+            )
+        )
+    except Exception as exc:
+        logger.exception(
+            "[骨架分析] 组合基础设施失败 task_id=%s run_id=%s",
+            claimed.task_id,
+            claimed.run_id,
+        )
+        if ctx is None:
+            ctx = _recover_context_from_claimed(session_factory, claimed)
+            if ctx is None:
+                return "skipped"
+        return _fail_after_claim(
+            session_factory,
+            ctx=ctx,
+            claimed_attempt=claimed.attempt_count,
+            now=now,
+            message="combo_failed",
+            stage="context",
+            exc=exc,
+        )
+
+    assert combo is not None
+    assert result is not None
+    try:
+        return _persist_success(
+            session_factory,
+            ctx=ctx,
+            claimed_attempt=claimed.attempt_count,
+            combo=combo,
+            result=result,
+            fetch_outcomes=fetch_outcomes,
+            llm_url_hashes=llm_hashes,
+            model_name=llm.model,
+            now=now,
+        )
+    except Exception as exc:
+        logger.exception(
+            "[骨架分析] 组合成功事务失败 task_id=%s run_id=%s",
+            ctx.task_id,
+            ctx.run_id,
+        )
+        return _fail_after_claim(
+            session_factory,
+            ctx=ctx,
+            claimed_attempt=claimed.attempt_count,
+            now=now,
+            message="combo_persist_failed",
+            stage="persist",
+            exc=exc,
+        )

@@ -22,7 +22,7 @@ from app.geo_generate.repositories import articles as article_repo
 from app.geo_generate.repositories import kb_items as kb_item_repo
 from app.geo_generate.repositories import kb_revisions as kb_revision_repo
 from app.geo_generate.repositories import kb_tasks as kb_task_repo
-from app.geo_generate.services.article_generation_context import (
+from app.geo_generate.services.article_generation.context import (
     ArticleGenerationContextError,
     load_live_article_generation_context,
 )

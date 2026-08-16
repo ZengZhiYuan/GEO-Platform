@@ -24,12 +24,14 @@ class FakePlaywrightRuntime:
     ) -> None:
         self.calls = 0
         self.page_content_called = False
+        self.last_security_policy = None
         self._html = rendered_html
         self._error = error
         self._title = title
 
-    async def render_html(self, url: str) -> RenderedPage:
+    async def render_html(self, url: str, *, security_policy: UrlSecurityPolicy) -> RenderedPage:
         self.calls += 1
+        self.last_security_policy = security_policy
         if self._error is not None:
             raise PlaywrightFetchError(self._error)
         self.page_content_called = True
@@ -150,6 +152,8 @@ def test_quoted_texts_forwarded_on_playwright_fallback(monkeypatch) -> None:
         assert result.ok is True and result.method == "playwright"
         assert len(received) == 2
         assert received[1][1] == ("平台引用句子A",)
+        # Playwright 渲染携带同一 SSRF 安全策略（网络目标校验不因回退而绕过）
+        assert runtime.last_security_policy is fetcher._security
 
     asyncio.run(_run())
 

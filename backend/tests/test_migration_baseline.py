@@ -1,3 +1,4 @@
+import importlib.util
 from pathlib import Path
 
 from alembic.config import Config
@@ -127,7 +128,16 @@ WORK_CITATION_MATCH_INDEX_NAME = (
     "20260811_0043-geo_monitoring_0042_work_citation_match_index.py"
 )
 SKELETON_GUIDE_JSON_NAME = (
-    "20260813_0044-geo_generate_0007_skeleton_article_guide_json.py"
+    "20260813_0044-geo_generate_0008_skeleton_article_guide_json.py"
+)
+GEO_GENERATE_0007_SKELETON_TASKS_NAME = (
+    "20260813_0044-geo_generate_0007_skeleton_tasks.py"
+)
+UTC_TIMESTAMPTZ_NAME = (
+    "20260813_0044-geo_monitoring_0043_utc_timestamptz.py"
+)
+WORK_CITATION_PROJECTION_NAME = (
+    "20260813_0044-geo_monitoring_0044_work_citation_projection.py"
 )
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
@@ -175,9 +185,11 @@ EXPECTED_MIGRATIONS = [
     GEO_GENERATE_0006_ERROR_SUMMARY_NAME,
     WORK_CITATION_TRACKING_NAME,
     WORK_CITATION_MATCH_INDEX_NAME,
+    GEO_GENERATE_0007_SKELETON_TASKS_NAME,
     SKELETON_GUIDE_JSON_NAME,
+    UTC_TIMESTAMPTZ_NAME,
+    WORK_CITATION_PROJECTION_NAME,
 ]
-
 
 def test_alembic_has_monitoring_migrations_in_order():
     versions = sorted(
@@ -192,7 +204,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_generate_0007"]
+    assert script_directory.get_heads() == ["geo_generate_0008"]
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
@@ -226,8 +238,8 @@ def test_skeleton_guide_json_migration_extends_current_head_chain():
         encoding="utf-8"
     )
 
-    assert 'revision = "geo_generate_0007"' in migration
-    assert 'down_revision = "geo_monitoring_0042"' in migration
+    assert 'revision = "geo_generate_0008"' in migration
+    assert 'down_revision = "geo_monitoring_0044"' in migration
 
 
 def test_baseline_contains_only_monitoring_business_tables():
@@ -310,12 +322,26 @@ def test_llm_repair_diagnostics_migration_adds_three_nullable_columns():
     assert "op.drop_table" not in migration
 
 
-def test_migrations_do_not_create_timestamptz_columns():
+def test_only_utc_migration_creates_timestamptz_columns():
     for migration_name in EXPECTED_MIGRATIONS:
-        if migration_name == TIMESTAMP_WITHOUT_TZ_NAME:
+        if migration_name in {
+            TIMESTAMP_WITHOUT_TZ_NAME,
+            GEO_GENERATE_0007_SKELETON_TASKS_NAME,
+            UTC_TIMESTAMPTZ_NAME,
+            WORK_CITATION_PROJECTION_NAME,
+        }:
             continue
         migration = (VERSIONS_DIR / migration_name).read_text(encoding="utf-8")
         assert "DateTime(timezone=True)" not in migration
+
+
+def test_work_citation_projection_migration_extends_current_head():
+    migration = (VERSIONS_DIR / WORK_CITATION_PROJECTION_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert 'revision = "geo_monitoring_0044"' in migration
+    assert 'down_revision = "geo_monitoring_0043"' in migration
 
 
 def test_timestamp_without_tz_migration_converts_existing_columns():
@@ -325,6 +351,44 @@ def test_timestamp_without_tz_migration_converts_existing_columns():
     assert 'down_revision = "geo_monitoring_0014"' in migration
     assert "alter_timestamptz_to_timestamp_sql" in migration
     assert "list_timestamptz_columns" in migration
+
+
+def test_utc_timestamptz_migration_has_explicit_shanghai_conversion_guardrails():
+    migration = (VERSIONS_DIR / UTC_TIMESTAMPTZ_NAME).read_text(encoding="utf-8")
+
+    assert 'revision = "geo_monitoring_0043"' in migration
+    assert 'down_revision = "geo_generate_0007"' in migration
+    assert "EXPECTED_TIMESTAMPTZ_COLUMNS" in migration
+    assert "EXPECTED_TIMESTAMP_COLUMNS" in migration
+    assert "Asia/Shanghai" in migration
+    assert "AT TIME ZONE" in migration
+    assert "def downgrade" in migration
+
+
+def test_utc_timestamptz_migration_covers_the_verified_schema_exactly():
+    path = VERSIONS_DIR / UTC_TIMESTAMPTZ_NAME
+    spec = importlib.util.spec_from_file_location("utc_timestamptz_migration", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    expected_timestamptz = {
+        (table, column)
+        for table, columns in module.EXPECTED_TIMESTAMPTZ_COLUMNS.items()
+        for column in columns
+    }
+    expected_timestamp = {
+        (table, column)
+        for table, columns in module.EXPECTED_TIMESTAMP_COLUMNS.items()
+        for column in columns
+    }
+
+    assert module.TARGET_SCHEMA == "sc_geo"
+    assert module.HISTORICAL_STORE_TIMEZONE == "Asia/Shanghai"
+    # 63 个既有 timestamptz + geo_skeleton_task 的 8 个时间列（0007 已建为 timestamptz）
+    assert len(expected_timestamptz) == 71
+    assert len(expected_timestamp) == 79
+    assert not expected_timestamptz & expected_timestamp
 
 
 def test_period_run_lookup_index_migration_creates_partial_desc_index():

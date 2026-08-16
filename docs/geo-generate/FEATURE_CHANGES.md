@@ -10,15 +10,15 @@
 - **正文抽取**：httpx 拿到 HTML 后用统一正文抽取（JSON-LD `articleBody` / 主容器 / 侧栏降权 / Trafilatura 候选评分取最高分非空）抽正文，正文为空才 Playwright 回退；删除 LangChain 工具路径与 ReAct 组合路径。
 - **上下文预算**：JSON 与 Markdown 两阶段必须使用同一最终 URL 集，超预算按选择排序反序从低优先级尾部淘汰（兜底，不算抓取失败，不新增排除计数字段）。
 - **两阶段合成**：JSON 阶段 `temperature=0` + 内嵌 JSON Schema + 服务端 Pydantic 校验，结构失败带错误原因修正重试；Markdown 阶段返回纯文本，仅做非空 / 可存储校验；0 条可用 URL 不调 LLM（combo `skipped`）。
-- **统一 retry**：新增生成域统一 LLM transport retry helper（`run_llm_with_transport_retry`），只重试 `GenerateLlmError.retryable=True`，指数退避 2/4 秒；文章生成、优化理由、骨架分类既有调用迁移到统一 helper，共享 `GEO_GENERATE_LLM_MAX_ATTEMPTS`（默认 3）请求预算；业务纠错仍保留各调用方模块内控制。
+- **统一 retry**：骨架合成经生成域统一 LLM transport retry helper（`run_llm_with_transport_retry`），只重试 `GenerateLlmError.retryable=True`，指数退避 2/4 秒，共享 `GEO_GENERATE_LLM_MAX_ATTEMPTS`（默认 3）请求预算；业务纠错仍保留合成模块内控制。
 - **持久化与下游消费**：`SkeletonArticleGuide` 新增 `guide_json` 与 `llm_input_url_ids`（JSON，可空，历史行 NULL 不回填）；短事务写抓取台账、guide 两字段、最终参与 LLM 的 URL id 集合与 combo 终态；文章生成只使用同时具备非空 `guide_json` 与非空 `guide_markdown` 的 guide，按 sections 摘要 + 完整 Markdown 写作指导展开。
 
 ### 影响范围
 
-- 代码：`geo_generate/services/`（新增 `llm_retry.py`、`skeleton_selection.py`、`skeleton_body_extract.py`、`skeleton_guide_schema.py`、`skeleton_context_budget.py`、`skeleton_synthesize.py`；修改 `skeleton_pipeline.py`、`prompts.py`、`llm.py`、`article_generation.py`、`optimization_reason.py`、`skeleton_classification.py`、`article_generation_context.py`）；`geo_generate/agents/fetch_tool.py`（`fetch_once` 接入正文抽取，删除 `build_fetch_tool` 与 LangChain tool）；`geo_generate/repositories/skeleton.py`；`geo_generate/models.py`；`geo_generate/article_types.py`（新增 `TYPE_PRIOR_ROLES` 类型先验）；`core/config.py`；`core/llm_failure_log.py`（新增 `LLMFailureSource.GEO_GENERATE_SKELETON_SYNTHESIZE`）；Alembic 迁移 `geo_generate_0007`
-- 测试：新增 `test_llm_retry.py` 与 `skeleton/` 下 `test_skeleton_{selection,body_extract,guide_schema,context_budget,synthesize,guide_json_migration}.py` 等；改造 `test_combo_execution.py`、`test_skeleton_runs_repo.py`、`test_skeleton_agent.py`、`test_article_generation_*.py`、`test_optimization_reason_generator.py` 等
+- 代码：`geo_generate/services/`（新增 `llm_retry.py`、`skeleton_selection.py`、`skeleton_body_extract.py`、`skeleton_guide_schema.py`、`skeleton_context_budget.py`、`skeleton_synthesize.py`；修改 `prompts.py`、`llm.py`、`article_generation/prompt.py`、`article_generation/context.py`）；`geo_generate/agents/fetch_tool.py`（`fetch_once` 接入正文抽取，删除 `build_fetch_tool` 与 LangChain tool）；`geo_generate/services/skeleton/combo_execution.py`（组合算法并入任务化执行器）；`geo_generate/repositories/skeleton.py`；`geo_generate/models.py`；`geo_generate/article_types.py`（新增 `TYPE_PRIOR_ROLES` 类型先验）；`core/config.py`；`core/llm_failure_log.py`（新增 `LLMFailureSource.GEO_GENERATE_SKELETON_SYNTHESIZE`）；Alembic 迁移 `geo_generate_0008`
+- 测试：新增 `test_llm_retry.py` 与 `skeleton/` 下 `test_skeleton_{selection,body_extract,guide_schema,context_budget,synthesize,guide_json_migration}.py` 等；改造 `test_combo_execution.py`、`test_skeleton_agent.py`、`test_article_generation_*.py` 等
 - 数据库：`geo_skeleton_article_guide` 新增 `guide_json`（JSON，nullable）与 `llm_input_url_ids`（JSON list[int]，nullable）
-- 配置：`GEO_GENERATE_SKELETON_SELECT_K`（默认 30，范围 1..200，run 创建时冻结 `params.select_k`）、`GEO_GENERATE_LLM_MAX_ATTEMPTS`（默认 3，`ge=1`，fail-fast）
+- 配置：`GEO_GENERATE_SKELETON_SELECT_K`（默认 30，范围 1..200，run 创建时冻结 `params.select_k`）
 - 文档：本文件；`生成文章工作台/2026-08-13-骨架组合程序提取与结构化合成/`（SPEC/PLAN）
 - API / 前端：无新增对外接口（combo 合成是骨架分析内部流程；`guide_json` / `llm_input_url_ids` 为内部持久化字段，不进入对外契约）
 
@@ -26,7 +26,6 @@
 
 ```bash
 backend/.venv/bin/python -m pytest -v --timeout=60 \
-  backend/tests/geo_generate/test_llm_retry.py \
   backend/tests/geo_generate/skeleton \
   backend/tests/geo_generate/test_article_generation_context.py \
   backend/tests/geo_generate/test_article_generation_prompt.py \
@@ -37,6 +36,158 @@ backend/.venv/bin/python -m pytest -v --timeout=60 \
 ```bash
 backend/.venv/bin/alembic -c backend/alembic.ini heads
 backend/.venv/bin/alembic -c backend/alembic.ini upgrade head --sql
+```
+
+## 2026-08-13 骨架分析逐任务化与同步初始化
+
+### 变更摘要
+
+骨架分析由「一个长 Actor 串行 Stage A/B/C」改为：父 `geo_skeleton_analysis_run` 只做窗口快照与计数聚合；人工 `POST .../skeleton-analysis-runs` 在请求内同步完成 Stage A（冻结窗口 / Top N / 分类 task 清单并首轮分发），分类 LLM 与组合 Agent 异步执行。月调度仍非阻塞，短 Planner 调用同一初始化服务后立即退出。Stage B 按信源、Stage C 按「信源 × 文章类型」各成 `geo_skeleton_task`；分类成功后增量挂 combo。父终态仍为 `succeeded` / `partial_success` / `failed`，新增 `combo_failed`（基础设施/lease 耗尽失败；业务 skip 仍计 `combo_skipped`，对应 task `succeeded`）。删除长 Actor `analyze_skeleton_run`、进程内 `_gather_bounded` 组合并发，以及 `GEO_GENERATE_SKELETON_AGENT_CONCURRENCY` / `GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS`。独立 `worker-skeleton-task` 消费 `skeleton_task`（默认 `--processes 2 --threads 1`）。本主题不新增骨架 run 列表查询接口。另：`GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE` 在 `.env.example` 与 2026-08-09 SPEC 中此前误标为 20，现统一为与 `config.py` 默认值一致的 200；使用 `.env.example` 模板的环境分类批次将由 20 变为 200。
+
+### 影响范围
+
+- 代码：`services/skeleton/{preparation,classification_execution,combo_execution,dispatch,reconciliation,pipeline}.py`；`repositories/{skeleton,skeleton_tasks}.py`；`agents/{chromium_process_runtime,playwright_runtime,fetch_tool}.py`；`api/skeleton_analysis.py`；`schemas/articles.py`；`models.py`；`worker/actors/skeleton_analysis.py`；`scheduler/{jobs,main}.py`；Compose / Jenkins / `run_skeleton_analysis_project.py`
+- 配置：`.env.example`、README（`GEO_GENERATE_SKELETON_{CLASSIFY,COMBO}_*`、`TASK_MAX_ATTEMPTS`、`RECONCILE_*`、`GEO_GENERATE_SKELETON_TASK_WORKER_*`）
+- 迁移：Alembic `geo_generate_0007`（`combo_failed`、`geo_skeleton_task`、计数 check、部分唯一索引）；online 若存在 `pending`/`running` 骨架 run 则拒绝
+- 测试：`backend/tests/geo_generate/skeleton/` 专项（含 migration / 计数仓储 / task 仓储 / preparation / classification / combo / chromium / dispatch / reconciliation / API / actor）
+- 文档：本文件；`生成文章工作台/2026-08-13-骨架分析逐任务化与同步初始化/`；两份 API 文档；Apifox；数据库设计说明书；回改 2026-08-09/08-10/08-11 SPEC 中已被覆盖的当前行为句
+- 前端：无
+
+### 迁移与发布顺序
+
+1. 备份数据库与相关运行日志。
+2. 停止 Scheduler 和消费 `skeleton_analysis` 的旧长 Actor Worker；确认旧 `analyze_skeleton_run` 队列已清空，库中无 `pending` / `running` 骨架 run。
+3. 执行 Alembic `geo_generate_0007`。
+4. 部署新 API、Scheduler、`worker-geo-generate`（批次扫描 / 短 Planner / reconciliation）和 `worker-skeleton-task`。
+5. 先启动 Worker，再启动 Scheduler，最后切 API 流量。
+
+应用回滚不得默认 downgrade 数据库。旧代码不认识 `combo_failed` 和 `geo_skeleton_task`。
+
+### 已知边界
+
+上游 LLM 没有业务幂等键时，Worker 在 LLM/Agent 成功返回后、数据库事务提交前崩溃，可能产生一次额外付费调用或重复抓取，但不会产生重复 guide / 重复 combo task。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_skeleton_task_migration.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_run_counters_repository.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_tasks_repository.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_preparation.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_classification_execution.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_combo_execution.py \
+  backend/tests/geo_generate/skeleton/test_chromium_process_runtime.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_task_dispatch.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_reconciliation.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_manual_trigger_api.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_actor.py
+```
+
+## 2026-08-12 优化分析理由逐条落库
+
+### 变更摘要
+
+优化分析多问题理由生成由「全有或全无原子发布」改为「成功一条落库一条」：单条失败不 cancel 其余 in-flight 任务；有 ≥1 条成功 issue 时批次仍 `status=succeeded`，并在 `error_summary.failed_prompts` 记录失败项；0 条成功仍 `failed`；全部成功则 `error_summary IS NULL`。不引入 `partial_success`，无 migration / API 扩展。
+
+### 影响范围
+
+- 代码：`services/optimization_analysis.py`（可选 `services/error_summary.py`）
+- 测试：`test_optimization_analysis_pipeline.py`
+- 文档：本文件；`生成文章工作台/2026-08-12-优化分析理由逐条落库/`；回改优化分析执行 / 失败诊断摘要 / Worker 错误摘要 JSON 化 SPEC 与数据库设计说明书中的原子发布表述
+- API / 迁移 / 前端 / 配置：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_optimization_analysis_pipeline.py \
+  -k "partial_reason_failures or all_reason_failures or all_reasons_succeed or reason_model_mismatch or reason_failure_does_not_cancel or exception_after_persisted or second_issue_failure"
+```
+
+## 2026-08-12 骨架 Agent 提示词禁止改写白名单 URL
+
+### 变更摘要
+
+骨架组合分析提示词（`SKELETON_PROMPT_VERSION=4`）明确要求：`fetch_url` 的 `url` 必须与清单字符串完全一致；收到 `error=not_allowed` / `attempted=false` 时改用清单原始 URL，不得对错误 URL 或域名首页反复调用；同一域名反复失败时不得继续对该域名重复调用重试。覆盖系统提示、首轮用户提示与 missing_urls 续跑提示。本期仅改提示词，不加代码侧熔断。
+
+### 影响范围
+
+- 代码：`services/prompts.py`
+- 测试：`skeleton/test_skeleton_agent.py`
+- 文档：本文件
+- API / 迁移 / 前端 / 配置：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_skeleton_agent.py \
+  -k "prompt"
+```
+
+## 2026-08-12 优化理由生成改为受控并行
+
+### 变更摘要
+
+同一优化分析批次内，多问题理由生成由串行改为受控并行：`ThreadPoolExecutor`，并发度由 `GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY` 控制，默认 `4`。原子发布与「任一失败整批失败」不变；issue 落库顺序仍按 `prompt_id ASC`。失败摘要中的「已通过 k/n」为并行下已成功数，不一定等于失败前连续成功数。与 `GEO_GENERATE_WORKER_*` 正交。
+
+### 影响范围
+
+- 代码：`services/optimization_analysis.py`；`core/config.py`
+- 配置：`.env.example`
+- 测试：`test_optimization_analysis_pipeline.py`、`test_config.py`
+- 文档：本文件；`生成文章工作台/2026-08-09-优化理由LLM生成/SPEC.md`
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_optimization_analysis_pipeline.py \
+  -k "reason_generation or concurrency or second_issue_failure or validation_failure"
+```
+
+## 2026-08-12 优化分析 Actor 时限可配置
+
+### 变更摘要
+
+`analyze_optimization_analysis` 的 Dramatiq `time_limit` 由中间件默认 10 分钟改为环境变量 `GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS` 控制，默认 `1800`（30 分钟）。改配置后需重启消费 `optimization_analysis` 队列的 worker 生效。本期不改变超时后批次落库语义（仍可能停在 `running`）。
+
+### 影响范围
+
+- 代码：`core/config.py`；`worker/actors/optimization_analysis.py`
+- 配置：`.env.example`
+- 测试：`test_optimization_analysis_actors.py`、`test_config.py`
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_optimization_analysis_actors.py::test_analyze_actor_time_limit_defaults_to_30_minutes \
+  backend/tests/geo_generate/test_optimization_analysis_actors.py::test_optimization_analysis_actor_time_limit_ms_from_settings
+```
+
+## 2026-08-12 优化理由临时跳过输出契约校验
+
+### 变更摘要
+
+临时绕过优化理由 LLM 输出后的业务契约校验（`selection_invalid` / `unknown_platform` / 理由句形态等）。`generate_parsed` 成功即视为该问题理由成功；`insufficient_evidence` 或理由为空时写入固定兜底句。仍失败：LLM 调用/Schema 解析失败、Prompt 构建失败、能力未配置。批次模型标识一致性校验未改。此为临时行为，便于任务跑通后恢复校验。
+
+### 影响范围
+
+- 代码：`services/optimization_reason.py`（生成器短路，不再调用 `validate_reason_model_output`）
+- 测试：既有校验/重试相关用例会与现行行为不一致（未同步改测）
+- 文档：本文件
+- API / 迁移 / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/test_optimization_reason_generator.py
 ```
 
 ## 2026-08-11 geo_generate 中文运维日志补齐

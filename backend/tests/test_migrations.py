@@ -819,3 +819,81 @@ def test_work_citation_concurrent_indexes_are_retry_safe() -> None:
         assert drop_statement in sql
         assert create_statement in sql
         assert sql.index(drop_statement) < sql.index(create_statement)
+
+
+WORK_CITATION_PROJECTION_NAME = (
+    "20260813_0044-geo_monitoring_0044_work_citation_projection.py"
+)
+
+
+def _work_citation_projection_migration_text() -> str:
+    return (VERSIONS_DIR / WORK_CITATION_PROJECTION_NAME).read_text(encoding="utf-8")
+
+
+def test_work_citation_projection_revision_extends_current_head():
+    migration = _work_citation_projection_migration_text()
+
+    assert 'revision = "geo_monitoring_0044"' in migration
+    assert 'down_revision = "geo_monitoring_0043"' in migration
+
+
+def test_work_citation_projection_creates_three_timestamptz_tables():
+    migration = _work_citation_projection_migration_text()
+
+    for table in (
+        "geo_work_citation_event",
+        "geo_work_citation_daily",
+        "geo_work_citation_projection_state",
+    ):
+        assert f'op.create_table(\n        "{table}"' in migration
+        assert f'op.drop_table("{table}")' in migration
+
+    # 三张表审计时间列（共享 _timestamptz_base_columns）+ 业务时间列均显式
+    # TIMESTAMPTZ，stat_date 保持 DATE
+    assert migration.count("sa.DateTime(timezone=True)") >= 11
+    assert 'sa.Column("stat_date", sa.Date(), nullable=False)' in migration
+    assert "TIMESTAMP WITHOUT TIME ZONE" not in migration
+
+
+def test_work_citation_projection_declares_indexes_and_constraints():
+    migration = _work_citation_projection_migration_text()
+
+    for name in (
+        "uq_geo_work_citation_event_work_observation",
+        "uq_geo_work_citation_daily_work_date_platform",
+        "uq_geo_work_citation_projection_state_run",
+        "ix_geo_work_citation_event_project_run",
+        "ix_geo_work_citation_event_project_date_platform_work",
+        "ix_geo_work_citation_event_work_date_platform_business",
+        "ix_geo_work_citation_event_work_prompt_date",
+        "ix_geo_work_citation_event_observation",
+        "ix_geo_work_citation_daily_project_date_platform_work",
+        "ix_geo_work_citation_daily_work_date_platform",
+        "ix_geo_work_citation_daily_project_platform_date",
+        "ix_geo_work_citation_projection_state_scan",
+        "ck_geo_work_citation_event_matched_count",
+        "ck_geo_work_citation_daily_matched_ge_citation",
+        "ck_geo_work_citation_daily_first_le_last",
+        "ck_geo_work_citation_projection_state_status",
+    ):
+        assert name in migration
+
+
+def test_work_citation_projection_downgrade_drops_in_reverse_order():
+    migration = _work_citation_projection_migration_text()
+
+    state_drop = migration.index('op.drop_table("geo_work_citation_projection_state")')
+    daily_drop = migration.index('op.drop_table("geo_work_citation_daily")')
+    event_drop = migration.index('op.drop_table("geo_work_citation_event")')
+
+    assert state_drop < daily_drop < event_drop
+
+
+def test_work_citation_projection_offline_sql_uses_timestamptz():
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0043:geo_monitoring_0044")
+
+    assert "TIMESTAMP WITH TIME ZONE" in sql
+    assert "CREATE TABLE geo_work_citation_event" in sql
+    assert "CREATE TABLE geo_work_citation_daily" in sql
+    assert "CREATE TABLE geo_work_citation_projection_state" in sql
+    assert "version_num='geo_monitoring_0044'" in sql

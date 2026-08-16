@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.timezone import now_store
 from app.geo_generate.models import GenerateArticle, SkeletonAnalysisRun, SkeletonArticleGuide
 from app.geo_generate.repositories import articles as article_repo
-from app.geo_generate.services.article_generation_prompt import GeneratedArticleOutput
+from app.geo_generate.services.article_generation.prompt import GeneratedArticleOutput
 from app.geo_generate.services.llm import (
     GenerateLlmError,
     GenerateLlmNotConfiguredError,
@@ -20,7 +20,7 @@ from app.geo_generate.services.llm import (
 from app.geo_monitoring.models import Brand, MonitorProject
 
 # 导入目标在实现后可用；RED 阶段期望 ModuleNotFoundError
-from app.geo_generate.services.article_generation import (  # noqa: E402
+from app.geo_generate.services.article_generation.service import (  # noqa: E402
     _sanitize_article_generation_error,
     run_article_generation,
 )
@@ -481,7 +481,7 @@ def test_soft_delete_during_generation_leaves_cas_false(
 
 
 def test_sanitize_error_mapping_stable_and_truncated():
-    from app.geo_generate.services.article_generation_context import (
+    from app.geo_generate.services.article_generation.context import (
         ArticleGenerationContextError,
     )
 
@@ -547,7 +547,7 @@ def test_default_llm_factory_passes_failure_context(
 ):
     """回归：默认路径必须带 failure_context 调用 from_settings，不能 TypeError 成兜底失败。"""
     from app.core.llm_failure_log import LLMFailureSource
-    from app.geo_generate.services import article_generation as pipeline
+    from app.geo_generate.services.article_generation import service as pipeline
     from app.geo_generate.services.llm import GenerateLlm
 
     captured: dict[str, Any] = {}

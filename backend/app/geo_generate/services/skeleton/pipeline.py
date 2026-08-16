@@ -1,0 +1,294 @@
+"""信源文章骨架分析编排：run 创建、人工触发与批次投递。"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
+from app.geo_generate.models import SkeletonAnalysisRun
+from app.geo_generate.repositories import skeleton as skeleton_repo
+from app.geo_generate.services.error_summary import build_error_summary
+from app.geo_generate.services.prompts import SKELETON_PROMPT_VERSION
+from app.geo_generate.services.skeleton.classification import (
+    CLASSIFICATION_PROMPT_VERSION,
+)
+from app.geo_monitoring.models import MonitorProject
+
+logger = logging.getLogger(__name__)
+
+
+def _settings_int(settings: Any, name: str, default: int) -> int:
+    value = getattr(settings, name, default)
+    if value is None:
+        return default
+    return int(value)
+
+
+def _settings_str(settings: Any, name: str, default: str = "") -> str:
+    value = getattr(settings, name, default)
+    if value is None:
+        return default
+    return str(value)
+
+
+def _resolve_settings(settings: Any | None) -> Any:
+    if settings is not None:
+        return settings
+    from app.core.config import get_settings
+
+    return get_settings()
+
+
+def create_skeleton_run(
+    db: Session,
+    *,
+    project_id: int,
+    now: datetime | None = None,
+    settings: Any | None = None,
+) -> SkeletonAnalysisRun:
+    """创建 pending run 并快照参数；flush 不 commit。"""
+    project = db.get(MonitorProject, project_id)
+    if project is None or project.is_deleted:
+        raise BusinessException(message="项目不存在", code=40400)
+
+    cfg = _resolve_settings(settings)
+    moment = now or now_store()
+    window_days = _settings_int(cfg, "GEO_GENERATE_SKELETON_WINDOW_DAYS", 30)
+    top_n = _settings_int(cfg, "GEO_GENERATE_SKELETON_TOP_SOURCES", 20)
+    window_end = moment
+    window_start = moment - timedelta(days=window_days)
+
+    classify_model = _settings_str(cfg, "GEO_GENERATE_LLM_MODEL", "").strip()
+    agent_model = _settings_str(cfg, "GEO_GENERATE_SKELETON_LLM_MODEL", "").strip()
+    if not agent_model:
+        agent_model = classify_model
+
+    params = {
+        "classify_model": classify_model,
+        "agent_model": agent_model,
+        "classify_batch_size": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE", 200
+        ),
+        "agent_max_steps": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS", 100
+        ),
+        # 每个 combo 最多入选并尝试抓取的 URL 数（快照冻结，combo Worker 只读）
+        "select_k": _settings_int(cfg, "GEO_GENERATE_SKELETON_SELECT_K", 30),
+        "fetch_timeout_seconds": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS", 20
+        ),
+        "playwright_timeout_seconds": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS", 30
+        ),
+        "playwright_concurrency": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY", 3
+        ),
+        "fetch_max_bytes": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES", 2_000_000
+        ),
+        "fetch_max_chars": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS", 8000
+        ),
+        "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
+        "prompt_version": SKELETON_PROMPT_VERSION,
+        "window_days": window_days,
+        "top_n": top_n,
+    }
+
+    return skeleton_repo.create_run(
+        db,
+        project_id=project_id,
+        tenant_id=project.tenant_id,
+        window_start=window_start,
+        window_end=window_end,
+        top_n=top_n,
+        params=params,
+    )
+
+
+@dataclass
+class SkeletonBatchEnqueueResult:
+    """批次投递计数：入队 / 近期已有跳过 / 失败。"""
+
+    enqueued: int = 0
+    skipped_recent: int = 0
+    failed: int = 0
+
+
+def trigger_manual_skeleton_run(
+    db: Session,
+    *,
+    project_id: int,
+    dispatch: Callable[[Sequence[int]], None] | None = None,
+    settings: Any | None = None,
+    now: datetime | None = None,
+    session_factory: Callable[[], Session] | None = None,
+) -> SkeletonAnalysisRun:
+    """人工触发：建 pending run 后同步 Stage A，分类 task 异步分发。
+
+    同项目存在 pending/running 时拒绝新建（40948）。
+    broker 预检失败抛 50343 且不建 run；清单提交后的 send 失败不回滚。
+    """
+    from app.geo_generate.services.generation_dispatch import (
+        ensure_generation_broker_available,
+    )
+    from app.geo_generate.services.skeleton.preparation import prepare_skeleton_run
+    from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
+
+    ensure_project_tenant_access(db, project_id)
+    ensure_generation_broker_available()
+
+    in_progress = skeleton_repo.get_in_progress_run(db, project_id=project_id)
+    if in_progress is not None:
+        logger.warning(
+            "[骨架分析] 人工触发冲突 project_id=%s 进行中 id=%s status=%s",
+            project_id,
+            in_progress.id,
+            in_progress.status,
+        )
+        raise BusinessException(
+            message="骨架分析任务执行中",
+            code=40948,
+            status_code=409,
+            data={"id": int(in_progress.id), "status": str(in_progress.status)},
+        )
+
+    logger.info(
+        "[骨架分析] 人工触发受理 project_id=%s 将创建 pending run",
+        project_id,
+    )
+    run = create_skeleton_run(
+        db, project_id=project_id, now=now, settings=settings
+    )
+    db.commit()
+    run_id = int(run.id)
+
+    factory = session_factory or sessionmaker(
+        bind=db.get_bind(),
+        autoflush=False,
+        autocommit=False,
+        expire_on_commit=False,
+        future=True,
+    )
+    result = prepare_skeleton_run(
+        factory,
+        run_id,
+        dispatch=dispatch,
+        settings=settings,
+        trigger_type="manual",
+    )
+    db.expire_all()
+    persisted = db.get(SkeletonAnalysisRun, run_id)
+    if persisted is None:
+        raise RuntimeError(f"skeleton run disappeared after prepare: {run_id}")
+    persisted.initialization_elapsed_ms = result.elapsed_ms
+    return persisted
+
+
+def enqueue_skeleton_batch(
+    db: Session,
+    *,
+    dispatch: Callable[[int], None],
+    now: datetime | None = None,
+    settings: Any | None = None,
+) -> SkeletonBatchEnqueueResult:
+    """扫 active 项目：间隔天数内存在非 failed run 则跳过，否则建 pending 并 dispatch。
+
+    幂等以数据判定（created_at + status），调度器重启安全；单项目失败相互隔离。
+    """
+    cfg = _resolve_settings(settings)
+    moment = now or now_store()
+    interval_days = _settings_int(
+        cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 30
+    )
+    since = moment - timedelta(days=interval_days)
+    result = SkeletonBatchEnqueueResult()
+
+    projects = list(
+        db.execute(
+            select(MonitorProject).where(
+                MonitorProject.status == "active",
+                MonitorProject.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    for project in projects:
+        project_id = int(project.id)
+        try:
+            if skeleton_repo.has_recent_non_failed_run(
+                db, project_id=project_id, since=since
+            ):
+                result.skipped_recent += 1
+                continue
+            run = create_skeleton_run(
+                db, project_id=project_id, now=moment, settings=cfg
+            )
+            db.commit()
+            run_id = int(run.id)
+        except Exception as exc:
+            db.rollback()
+            result.failed += 1
+            logger.error(
+                "[骨架分析] 批次创建 run 失败 project_id=%s stage=pipeline "
+                "exc_type=%s",
+                project_id,
+                type(exc).__name__,
+            )
+            continue
+
+        # 投递独立于建行事务：pending 已提交，rollback 无法撤销；
+        # 投递失败时条件置 failed，避免孤儿 pending 屏蔽后续批次。
+        try:
+            dispatch(run_id)
+        except Exception as exc:
+            result.failed += 1
+            logger.error(
+                "[骨架分析] 批次投递失败 project_id=%s run_id=%s "
+                "stage=dispatch exc_type=%s",
+                project_id,
+                run_id,
+                type(exc).__name__,
+            )
+            try:
+                skeleton_repo.fail_pending_run(
+                    db,
+                    run_id=run_id,
+                    error_summary=build_error_summary(
+                        message="dispatch_failed",
+                        stage="dispatch",
+                        exc=exc,
+                    ),
+                    completed_at=now_store(),
+                )
+                db.commit()
+            except Exception as mark_exc:
+                db.rollback()
+                logger.error(
+                    "[骨架分析] 批次标记投递失败状态出错 run_id=%s "
+                    "stage=dispatch exc_type=%s",
+                    run_id,
+                    type(mark_exc).__name__,
+                )
+            continue
+        result.enqueued += 1
+
+    return result
+
+
+__all__ = [
+    "SkeletonBatchEnqueueResult",
+    "create_skeleton_run",
+    "enqueue_skeleton_batch",
+    "trigger_manual_skeleton_run",
+]
