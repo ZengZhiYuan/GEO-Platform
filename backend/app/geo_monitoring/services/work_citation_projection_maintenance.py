@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
@@ -309,11 +310,19 @@ def _backfill_missing_work_states(
     *,
     limit: int,
     cursor_id: int | None = None,
+    project_id: int | None = None,
+    state_factory: Callable[[Session, TrackedWork], None] | None = None,
 ) -> tuple[int, int | None]:
     """补建「有效但缺 WorkState」作品的 P3 ``version_upgrade`` 状态（keyset by work_id）。
 
     幂等：作品级状态行有 ``work_id`` 唯一约束，重复维护只推进一次游标；
     只写 pending/stale 状态，不触碰 Event/Daily。
+
+    ``project_id`` 限定单项目扫描（存量引导按项目执行）；``state_factory``
+    替换默认的 ``request_work_projection`` 写入路径——存量引导对审计通过的
+    项目需要 ``completed_generation=1/stale`` 的初始快照语义，审计未通过
+    项目沿用默认 pending 语义。缺失状态扫描 SQL 全库唯一，调用方不另起
+    第二套并行查询。
     """
     from app.geo_monitoring.services.work_citation_projection_state import (
         request_work_projection,
@@ -334,13 +343,18 @@ def _backfill_missing_work_states(
     )
     if cursor_id is not None:
         stmt = stmt.where(TrackedWork.id > cursor_id)
+    if project_id is not None:
+        stmt = stmt.where(TrackedWork.project_id == project_id)
     works = db.execute(stmt).scalars().all()
     created = 0
     last_id = cursor_id
     for work in works:
-        request_work_projection(
-            db, work, reason="version_upgrade", operation="rebuild", priority=3
-        )
+        if state_factory is None:
+            request_work_projection(
+                db, work, reason="version_upgrade", operation="rebuild", priority=3
+            )
+        else:
+            state_factory(db, work)
         created += 1
         last_id = work.id
     if created == 0:
