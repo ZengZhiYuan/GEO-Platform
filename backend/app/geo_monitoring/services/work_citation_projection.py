@@ -1849,15 +1849,26 @@ def execute_run_projection(
         _kick_dispatch_safely(factory)
 
 
-def _backfill_missing_run_states(db: Session, *, limit: int) -> int:
-    """补建「满足发布门禁但无状态行」的 Run 的 pending 状态。"""
+def _backfill_missing_run_states(
+    db: Session,
+    *,
+    limit: int,
+    cursor: tuple[datetime, int] | None = None,
+) -> tuple[int, tuple[datetime, int] | None]:
+    """补建「满足发布门禁但无状态行」的 Run 的 pending 状态。
+
+    返回 ``(created, last_cursor)``：``last_cursor`` 为 ``(completed_at, id)``
+    键集游标（aware UTC，按 ``completed_at, id`` 升序推进），本批无候选时返回
+    ``None``。每日维护（Task 8）用它实现跨轮续扫的持久断点；60 秒扫描的既有
+    无游标调用不受影响。
+    """
     from app.core.config import get_settings
 
     settings = get_settings()
     cutoff = now_utc() - timedelta(
         days=settings.WORK_CITATION_PROJECTION_BACKFILL_DAYS
     )
-    missing_rows = db.execute(
+    stmt = (
         select(MonitorRun)
         .outerjoin(
             WorkCitationProjectionState,
@@ -1874,12 +1885,28 @@ def _backfill_missing_run_states(db: Session, *, limit: int) -> int:
         )
         .order_by(MonitorRun.completed_at, MonitorRun.id)
         .limit(limit)
-    ).scalars()
+    )
+    if cursor is not None:
+        boundary_naive = _to_store_naive(cursor[0])
+        stmt = stmt.where(
+            or_(
+                MonitorRun.completed_at > boundary_naive,
+                and_(
+                    MonitorRun.completed_at == boundary_naive,
+                    MonitorRun.id > cursor[1],
+                ),
+            )
+        )
+    missing_rows = db.execute(stmt).scalars()
     created = 0
+    last_cursor = cursor
     for run in missing_rows:
         mark_run_projection_pending(db, run)
         created += 1
-    return created
+        last_cursor = (store_to_utc(run.completed_at), run.id)
+    if created == 0:
+        return 0, None
+    return created, last_cursor
 
 
 def _to_store_naive(value: datetime) -> datetime:

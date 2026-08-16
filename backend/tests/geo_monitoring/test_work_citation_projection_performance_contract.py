@@ -173,7 +173,7 @@ def test_projection_scan_backfills_missing_states_in_batch(
 
     get_settings.cache_clear()
     try:
-        created = _backfill_missing_run_states(db, limit=100)
+        created, _last_cursor = _backfill_missing_run_states(db, limit=100)
     finally:
         get_settings.cache_clear()
 

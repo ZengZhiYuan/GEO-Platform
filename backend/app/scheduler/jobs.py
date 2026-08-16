@@ -43,9 +43,12 @@ _DEFAULT_SKELETON_RECONCILE_INTERVAL_SECONDS = 60
 FACT_INTEGRITY_AUDIT_JOB_ID = "fact_integrity_audit"
 FACT_INTEGRITY_AUDIT_INTERVAL_SECONDS = 15 * 60
 LLM_FAILURE_LOG_PURGE_JOB_ID = "llm_failure_log_purge"
-WORK_LINK_CHECK_JOB_ID = "work_link_check_scan"
 WORK_LINK_DISPATCH_LEASE_SECONDS = 5 * 60
-WORK_CITATION_PROJECTION_JOB_ID = "work_citation_projection_scan"
+# 60 秒轻量兜底 Job：Dispatcher 恢复 + 首次 URL 补偿（设计 §10.3 / 计划 §18）。
+# 旧 URL 独立 interval Job（work_link_check_scan）已停用并合并进本 Job。
+WORK_CITATION_PROJECTION_JOB_ID = "work_citation_projection_dispatch_scan"
+# 每日 04:00 维护 Job：缺失状态补建、增量对账、URL 周期复查投递。
+WORK_CITATION_MAINTENANCE_JOB_ID = "work_citation_daily_maintenance"
 
 
 # 根据调度 ID 生成 APScheduler 任务唯一标识。
@@ -483,36 +486,6 @@ def dispatch_periodic_link_rechecks(
     return len(reservations)
 
 
-def register_work_link_check_job(
-    scheduler: BaseScheduler,
-    session_factory: sessionmaker | None = None,
-) -> None:
-    from app.core.config import get_settings
-    from app.core.database import SessionLocal
-
-    runtime_settings = get_settings()
-    if not (
-        runtime_settings.WORK_CITATION_TRACKING_ENABLED
-        and runtime_settings.WORK_TRACKING_LINK_CHECK_ENABLED
-    ):
-        return
-    factory = session_factory or SessionLocal
-
-    def _fire() -> None:
-        work_link_check_scan_callback(session_factory=factory)
-
-    scheduler.add_job(
-        _fire,
-        trigger="interval",
-        seconds=runtime_settings.WORK_TRACKING_LINK_CHECK_SCAN_SECONDS,
-        id=WORK_LINK_CHECK_JOB_ID,
-        replace_existing=True,
-        max_instances=1,
-        coalesce=True,
-        misfire_grace_time=3600,
-    )
-
-
 def llm_failure_log_purge_callback(
     *,
     session_factory: sessionmaker,
@@ -563,31 +536,109 @@ def register_llm_failure_log_purge_job(
     )
 
 
+def work_citation_projection_dispatch_scan_fire(
+    *, session_factory: sessionmaker
+) -> int:
+    """60 秒轻量兜底 Job 触发体：Dispatcher 恢复 + 首次 URL 检查补偿。
+
+    只查询带索引的状态表与首次 URL 候选（``last_checked_at IS NULL``），
+    不扫描 Citation/Event/Daily 大表；周期 URL 复查投递属 04:00 维护
+    （``dispatch_periodic_link_rechecks``），本触发体不做。
+    """
+    from app.geo_monitoring.services.work_citation_projection import (
+        work_citation_projection_scan_callback,
+    )
+
+    dispatched = work_citation_projection_scan_callback(
+        session_factory=session_factory
+    )
+    work_link_check_scan_callback(session_factory=session_factory)
+    return dispatched
+
+
+def _work_citation_dispatch_scan_should_run(settings) -> bool:
+    """Dispatcher 恢复或首次 URL 补偿任一能力开启即注册 60 秒兜底 Job。"""
+    return bool(
+        getattr(settings, "WORK_CITATION_PROJECTION_ENABLED", False)
+        or (
+            getattr(settings, "WORK_CITATION_TRACKING_ENABLED", False)
+            and getattr(settings, "WORK_TRACKING_LINK_CHECK_ENABLED", False)
+        )
+    )
+
+
 def register_work_citation_projection_job(
     scheduler: BaseScheduler,
     session_factory: sessionmaker | None = None,
 ) -> None:
-    """注册作品引用投影补偿扫描（写开关关闭时不注册）。"""
+    """注册 60 秒轻量兜底 Job（Dispatcher 恢复 + 首次 URL 补偿，设计 §10.3）。
+
+    写/链路开关全关时不注册；interval 取 ``WORK_CITATION_PROJECTION_SCAN_
+    SECONDS``（旧 URL interval Job 已停用合并，不再有独立周期）。
+    """
     from app.core.config import get_settings
     from app.core.database import SessionLocal
 
     runtime_settings = get_settings()
-    if not runtime_settings.WORK_CITATION_PROJECTION_ENABLED:
+    if not _work_citation_dispatch_scan_should_run(runtime_settings):
+        return
+    # 未启动的调度器上 add_job(replace_existing) 不立即去重（启动时才生效），
+    # 显式幂等守卫保证重复注册不产生同 ID 的第二个 Job
+    if scheduler.get_job(WORK_CITATION_PROJECTION_JOB_ID) is not None:
         return
     factory = session_factory or SessionLocal
-
-    def _fire() -> None:
-        from app.geo_monitoring.services.work_citation_projection import (
-            work_citation_projection_scan_callback,
-        )
-
-        work_citation_projection_scan_callback(session_factory=factory)
-
     scheduler.add_job(
-        _fire,
+        work_citation_projection_dispatch_scan_fire,
         trigger="interval",
         seconds=runtime_settings.WORK_CITATION_PROJECTION_SCAN_SECONDS,
+        kwargs={"session_factory": factory},
         id=WORK_CITATION_PROJECTION_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+
+
+def work_citation_daily_maintenance_fire(*, session_factory: sessionmaker) -> object:
+    """每日 04:00 维护 Job 触发体：调用维护服务（缺失状态补建、对账、复查投递）。"""
+    from app.geo_monitoring.services.work_citation_projection_maintenance import (
+        run_work_citation_daily_maintenance,
+    )
+
+    return run_work_citation_daily_maintenance(session_factory)
+
+
+def register_work_citation_maintenance_job(
+    scheduler: BaseScheduler,
+    session_factory: sessionmaker | None = None,
+) -> None:
+    """注册每日 04:00 维护 Cron（设计 §10.3；不写入 geo_monitor_schedule）。
+
+    时间与时区来自 ``WORK_CITATION_MAINTENANCE_HOUR/MINUTE/TIMEZONE``；
+    ``WORK_CITATION_MAINTENANCE_ENABLED=false`` 时不注册。每周全量 dry-run
+    开关只属于人工执行，不挂入本 Cron。
+    """
+    from app.core.config import get_settings
+    from app.core.database import SessionLocal
+
+    runtime_settings = get_settings()
+    if not runtime_settings.WORK_CITATION_MAINTENANCE_ENABLED:
+        return
+    # 未启动的调度器上 add_job(replace_existing) 不立即去重（启动时才生效），
+    # 显式幂等守卫保证重复注册不产生同 ID 的第二个 Job
+    if scheduler.get_job(WORK_CITATION_MAINTENANCE_JOB_ID) is not None:
+        return
+    factory = session_factory or SessionLocal
+    scheduler.add_job(
+        work_citation_daily_maintenance_fire,
+        trigger=CronTrigger(
+            hour=runtime_settings.WORK_CITATION_MAINTENANCE_HOUR,
+            minute=runtime_settings.WORK_CITATION_MAINTENANCE_MINUTE,
+            timezone=runtime_settings.WORK_CITATION_MAINTENANCE_TIMEZONE,
+        ),
+        kwargs={"session_factory": factory},
+        id=WORK_CITATION_MAINTENANCE_JOB_ID,
         replace_existing=True,
         max_instances=1,
         coalesce=True,

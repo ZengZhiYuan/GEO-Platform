@@ -219,33 +219,81 @@ def test_fact_integrity_audit_callback_invokes_audit(monkeypatch, session_factor
     assert called[0]["within_hours"] == 24
 
 
-def test_register_work_link_check_job_only_when_enabled(monkeypatch, session_factory):
+def test_register_work_citation_projection_dispatch_scan_merged_job(
+    monkeypatch, session_factory
+):
+    """60 秒兜底 Job 合并 Dispatcher 恢复与首次 URL 补偿（设计 §10.3 / 计划 §18）。
+
+    固定 ID ``work_citation_projection_dispatch_scan``；interval 由
+    ``WORK_CITATION_PROJECTION_SCAN_SECONDS`` 控制；Dispatcher 或链路任一能力
+    开启即注册；双写开关全关时不注册；``replace_existing/max_instances/coalesce``
+    保证单实例幂等。
+    """
     from types import SimpleNamespace
 
+    assert scheduler_jobs.WORK_CITATION_PROJECTION_JOB_ID == "work_citation_projection_dispatch_scan"
+
+    # 仅 Dispatcher 开启
     scheduler = BackgroundScheduler(timezone="UTC")
     monkeypatch.setattr(
         "app.core.config.get_settings",
         lambda: SimpleNamespace(
-            WORK_CITATION_TRACKING_ENABLED=True,
-            WORK_TRACKING_LINK_CHECK_ENABLED=True,
-            WORK_TRACKING_LINK_CHECK_SCAN_SECONDS=600,
+            WORK_CITATION_PROJECTION_ENABLED=True,
+            WORK_CITATION_PROJECTION_SCAN_SECONDS=60,
+            WORK_CITATION_TRACKING_ENABLED=False,
+            WORK_TRACKING_LINK_CHECK_ENABLED=False,
         ),
     )
-    scheduler_jobs.register_work_link_check_job(scheduler, session_factory)
-    job = scheduler.get_job(scheduler_jobs.WORK_LINK_CHECK_JOB_ID)
+    scheduler_jobs.register_work_citation_projection_job(scheduler, session_factory)
+    job = scheduler.get_job(scheduler_jobs.WORK_CITATION_PROJECTION_JOB_ID)
     assert job is not None
-    assert job.trigger.interval.total_seconds() == 600
+    assert job.trigger.interval.total_seconds() == 60
+    assert job.max_instances == 1
+    assert job.coalesce is True
+    # replace_existing 幂等：重复注册不产生第二个 Job
+    scheduler_jobs.register_work_citation_projection_job(scheduler, session_factory)
+    assert (
+        len(
+            [
+                j
+                for j in scheduler.get_jobs()
+                if j.id == scheduler_jobs.WORK_CITATION_PROJECTION_JOB_ID
+            ]
+        )
+        == 1
+    )
 
+    # 仅链路开启（首次 URL 补偿）同样注册，interval 仍取扫描周期而非旧链接周期
+    link_only_scheduler = BackgroundScheduler(timezone="UTC")
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_PROJECTION_ENABLED=False,
+            WORK_CITATION_PROJECTION_SCAN_SECONDS=60,
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+        ),
+    )
+    scheduler_jobs.register_work_citation_projection_job(
+        link_only_scheduler, session_factory
+    )
+    assert link_only_scheduler.get_job(scheduler_jobs.WORK_CITATION_PROJECTION_JOB_ID) is not None
+
+    # 双写全关时不注册
     disabled_scheduler = BackgroundScheduler(timezone="UTC")
     monkeypatch.setattr(
         "app.core.config.get_settings",
         lambda: SimpleNamespace(
+            WORK_CITATION_PROJECTION_ENABLED=False,
+            WORK_CITATION_PROJECTION_SCAN_SECONDS=60,
             WORK_CITATION_TRACKING_ENABLED=True,
             WORK_TRACKING_LINK_CHECK_ENABLED=False,
         ),
     )
-    scheduler_jobs.register_work_link_check_job(disabled_scheduler, session_factory)
-    assert disabled_scheduler.get_job(scheduler_jobs.WORK_LINK_CHECK_JOB_ID) is None
+    scheduler_jobs.register_work_citation_projection_job(
+        disabled_scheduler, session_factory
+    )
+    assert disabled_scheduler.get_job(scheduler_jobs.WORK_CITATION_PROJECTION_JOB_ID) is None
 
 
 @freeze_time("2026-06-17 09:00:00")
@@ -1212,3 +1260,221 @@ def test_work_citation_projection_scan_leaves_requeue_candidates_untouched(
             )
         ).scalars().all()
         assert sorted(statuses) == ["completed", "stale"]
+
+
+def test_register_work_citation_maintenance_job_uses_config_cron(
+    monkeypatch, session_factory
+):
+    """每日 04:00 维护 Cron：小时/分钟/时区来自配置，固定 ID 且单实例幂等。
+
+    每周全量 dry-run 开关不挂入每日 Cron——除维护 Job 外不再注册任何系统 Job。
+    """
+    from types import SimpleNamespace
+
+    from apscheduler.triggers.cron import CronTrigger
+
+    assert (
+        scheduler_jobs.WORK_CITATION_MAINTENANCE_JOB_ID == "work_citation_daily_maintenance"
+    )
+
+    scheduler = BackgroundScheduler(timezone="UTC")
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_MAINTENANCE_ENABLED=True,
+            WORK_CITATION_MAINTENANCE_HOUR=5,
+            WORK_CITATION_MAINTENANCE_MINUTE=30,
+            WORK_CITATION_MAINTENANCE_TIMEZONE="Asia/Shanghai",
+            WORK_CITATION_RECONCILE_WEEKLY_FULL_DRY_RUN_ENABLED=True,
+        ),
+    )
+    scheduler_jobs.register_work_citation_maintenance_job(scheduler, session_factory)
+    job = scheduler.get_job(scheduler_jobs.WORK_CITATION_MAINTENANCE_JOB_ID)
+    assert job is not None
+    assert isinstance(job.trigger, CronTrigger)
+    trigger_text = str(job.trigger)
+    assert "hour='5'" in trigger_text
+    assert "minute='30'" in trigger_text
+    assert job.trigger.timezone.key == "Asia/Shanghai"
+    assert job.max_instances == 1
+    assert job.coalesce is True
+    # dry-run 开关开启也不产生额外 Job
+    assert {j.id for j in scheduler.get_jobs()} == {
+        scheduler_jobs.WORK_CITATION_MAINTENANCE_JOB_ID
+    }
+
+    disabled_scheduler = BackgroundScheduler(timezone="UTC")
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_MAINTENANCE_ENABLED=False,
+            WORK_CITATION_MAINTENANCE_HOUR=4,
+            WORK_CITATION_MAINTENANCE_MINUTE=0,
+            WORK_CITATION_MAINTENANCE_TIMEZONE="Asia/Shanghai",
+        ),
+    )
+    scheduler_jobs.register_work_citation_maintenance_job(
+        disabled_scheduler, session_factory
+    )
+    assert (
+        disabled_scheduler.get_job(scheduler_jobs.WORK_CITATION_MAINTENANCE_JOB_ID)
+        is None
+    )
+
+
+def test_work_citation_daily_maintenance_fire_invokes_service(
+    monkeypatch, session_factory
+):
+    """维护 Job 触发体：透传 session_factory 并返回维护结果。"""
+    called = []
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.work_citation_projection_maintenance.run_work_citation_daily_maintenance",
+        lambda factory, **kwargs: called.append(factory),
+    )
+    scheduler_jobs.work_citation_daily_maintenance_fire(
+        session_factory=session_factory
+    )
+    assert called == [session_factory]
+
+
+def test_work_citation_dispatch_scan_fire_invokes_both_callbacks(
+    monkeypatch, session_factory
+):
+    """60 秒兜底触发体：同一触发同时调用 Dispatcher 恢复与首次 URL 补偿。"""
+    calls = {"projection": 0, "link": 0}
+
+    def _fake_projection_scan(*, session_factory):
+        calls["projection"] += 1
+        return 1
+
+    def _fake_link_scan(*, session_factory):
+        calls["link"] += 1
+        return 0
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.work_citation_projection.work_citation_projection_scan_callback",
+        _fake_projection_scan,
+    )
+    monkeypatch.setattr(
+        "app.scheduler.jobs.work_link_check_scan_callback", _fake_link_scan
+    )
+    dispatched = scheduler_jobs.work_citation_projection_dispatch_scan_fire(
+        session_factory=session_factory
+    )
+    assert calls == {"projection": 1, "link": 1}
+    assert dispatched == 1
+
+
+def test_work_citation_dispatch_scan_sql_capture_guard(
+    monkeypatch, db, session_factory
+):
+    """空闲 60 秒 Job 的 SQL 只访问带索引状态表与首次 URL 候选。
+
+    不得触碰 Citation/Event/Daily/Observation 大表（Review checkpoint 断言）。
+    """
+    from types import SimpleNamespace
+
+    from sqlalchemy import event
+
+    from app.geo_monitoring.models import (
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+        TrackedWork,
+        WorkCitationProjectionState,
+    )
+
+    with session_factory() as session:
+        project = MonitorProject(project_name="SQL捕获项目", status="active")
+        session.add(project)
+        session.flush()
+        prompt_set = PromptSet(
+            project_id=project.id, set_name="集", version_no="v1", status="active"
+        )
+        session.add(prompt_set)
+        session.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id, prompt_code="p1", prompt_text="q"
+        )
+        session.add(prompt)
+        session.flush()
+        run = MonitorRun(
+            run_no="RUN-SQL-GUARD",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            trigger_type="manual",
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            report_status="skipped",
+            collection_source="official",
+            platform_codes=["qwen_web"],
+            fact_schema_version=1,
+            fact_integrity_status="passed",
+            completed_at=datetime(2026, 8, 10, 12, 0, 0),
+        )
+        session.add(run)
+        session.flush()
+        session.add(
+            WorkCitationProjectionState(
+                project_id=project.id,
+                run_id=run.id,
+                status="pending",
+                projection_version=1,
+                source_fact_schema_version=1,
+                project_timezone_snapshot="Asia/Shanghai",
+            )
+        )
+        session.add(
+            TrackedWork(
+                project_id=project.id,
+                title="首次URL候选",
+                source_url="https://example.com/first",
+                normalized_url="https://example.com/first",
+                url_match_hash="h" * 64,
+                normalized_domain="example.com",
+                next_check_at=None,
+            )
+        )
+        session.commit()
+
+    captured = []
+    engine = db.get_bind()
+
+    def _capture(_conn, _cursor, statement, _params, _context, _many):
+        captured.append(str(statement).lower())
+
+    event.listen(engine, "before_cursor_execute", _capture)
+    try:
+        monkeypatch.setattr(
+            "app.core.config.get_settings",
+            lambda: SimpleNamespace(
+                WORK_CITATION_PROJECTION_ENABLED=True,
+                WORK_CITATION_PROJECTION_BATCH_SIZE=100,
+                WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS=900,
+                WORK_CITATION_PROJECTION_MAX_ATTEMPTS=5,
+                WORK_CITATION_TRACKING_ENABLED=True,
+                WORK_TRACKING_LINK_CHECK_ENABLED=True,
+                WORK_TRACKING_LINK_CHECK_BATCH_SIZE=100,
+            ),
+        )
+        monkeypatch.setattr(
+            "app.worker.actors.work_tracking.rebuild_run_work_citation_projection.send",
+            lambda *args, **kwargs: None,
+        )
+        monkeypatch.setattr(
+            "app.worker.actors.work_link_check.check_tracked_work_link.send",
+            lambda *args, **kwargs: None,
+        )
+        scheduler_jobs.work_citation_projection_dispatch_scan_fire(
+            session_factory=session_factory
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    assert captured, "60 秒兜底 Job 应实际执行 SQL"
+    forbidden = ("geo_work_citation_event", "geo_work_citation_daily", "geo_observation")
+    for sql in captured:
+        assert not any(token in sql for token in forbidden), sql
