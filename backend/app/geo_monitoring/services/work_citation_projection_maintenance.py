@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -44,6 +45,10 @@ from app.geo_monitoring.models import (
     WorkCitationProjectProjectionState,
     WorkCitationProjectionState,
     WorkCitationWorkProjectionState,
+)
+from app.geo_monitoring.services.work_citation_projection_dispatch import (
+    _elapsed_ms,
+    log_projection_event,
 )
 
 logger = logging.getLogger(__name__)
@@ -753,6 +758,7 @@ def run_work_citation_daily_maintenance(
         )
         return MaintenanceResult(0, 0, 0, 0, False)
 
+    round_started = time.monotonic()
     try:
         tz = ZoneInfo(settings.WORK_CITATION_MAINTENANCE_TIMEZONE)
         local_now = now.astimezone(tz)
@@ -799,6 +805,13 @@ def run_work_citation_daily_maintenance(
         with session_factory() as db:
             if not truncated and _ensure_maintenance_lease(db, token, now):
                 _save_reconcile_watermark(db, token, now)
+                log_projection_event(
+                    logger,
+                    "projection_reconcile_watermark",
+                    project_id=0,
+                    subject_type="maintenance",
+                    duration_ms=_elapsed_ms(round_started),
+                )
             _release_maintenance_lease(db, token, now)
             db.commit()
 

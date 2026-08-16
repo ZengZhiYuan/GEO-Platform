@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable, Literal
@@ -80,6 +81,47 @@ class ProjectionDispatch:
     subject_id: int
     generation: int | None
     dispatch_token: str
+    project_id: int
+
+
+def _elapsed_ms(started: float) -> int:
+    return max(0, int((time.monotonic() - started) * 1000))
+
+
+def _token_hash(token: str) -> str:
+    """token 只以短 hash 进入日志（可关联状态行，绝不泄露完整 token）。"""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+
+
+def log_projection_event(
+    logger: logging.Logger,
+    event: str,
+    *,
+    project_id: int,
+    subject_type: str,
+    duration_ms: int,
+    token: str | None = None,
+) -> None:
+    """结构化观测事件：``extra={"event", "project_id", "subject_type", "duration_ms"}``。
+
+    任务 11 可观测性契约（设计 §14.2）：Dispatcher/Actors/维护以统一 extra 记录
+    认领、发送失败、执行完成、锁超时、补位延迟、barrier 等待与对账水位推进。
+    """
+    record = {
+        "event": event,
+        "project_id": int(project_id),
+        "subject_type": subject_type,
+        "duration_ms": int(duration_ms),
+    }
+    if token is not None:
+        record["token_hash"] = _token_hash(token)
+    logger.info(
+        "work citation projection event=%s subject_type=%s project_id=%s",
+        event,
+        subject_type,
+        project_id,
+        extra=record,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,6 +286,14 @@ def _collect_dispatches(
             )
             if _project_has_inflight_works(db, candidate.project_id, now):
                 # 同项目 Works 尚未排空：屏障等待，不占活动槽位
+                log_projection_event(
+                    logger,
+                    "projection_barrier_wait",
+                    project_id=candidate.project_id,
+                    subject_type="run",
+                    duration_ms=_wait_ms(candidate, now),
+                    token=token,
+                )
                 continue
         else:
             token = uuid4().hex
@@ -251,11 +301,19 @@ def _collect_dispatches(
             continue
         if _claim_run_dispatched(db, settings, candidate.run_id, token, now):
             dispatches.append(
-                ProjectionDispatch("run", candidate.run_id, None, token)
+                ProjectionDispatch("run", candidate.run_id, None, token, candidate.project_id)
             )
             run_project_ids[candidate.run_id] = candidate.project_id
             run_claimed += 1
             remaining -= 1
+            log_projection_event(
+                logger,
+                "projection_dispatch_claim",
+                project_id=candidate.project_id,
+                subject_type="run",
+                duration_ms=_wait_ms(candidate, now),
+                token=token,
+            )
 
     # 2) P1 认领（P1 类在飞总量不超预留槽数，含既有在飞 P1 Works）
     p1_claim_budget = min(remaining, max(0, work_cap - active_p1_works))
@@ -271,10 +329,19 @@ def _collect_dispatches(
                     candidate.work_id,
                     candidate.requested_generation,
                     token,
+                    candidate.project_id,
                 )
             )
             p1_claimed += 1
             remaining -= 1
+            log_projection_event(
+                logger,
+                "projection_dispatch_claim",
+                project_id=candidate.project_id,
+                subject_type="work",
+                duration_ms=_wait_ms(candidate, now),
+                token=token,
+            )
 
     # 3) P2/P3 借用 P0/P1 空闲槽位（最老 P1 等待超过 10 分钟时暂停借用）
     if p23_candidates and not _p1_starvation_active(p1_candidates, now):
@@ -289,11 +356,29 @@ def _collect_dispatches(
                         candidate.work_id,
                         candidate.requested_generation,
                         token,
+                        candidate.project_id,
                     )
                 )
                 remaining -= 1
+                log_projection_event(
+                    logger,
+                    "projection_dispatch_claim",
+                    project_id=candidate.project_id,
+                    subject_type="work",
+                    duration_ms=_wait_ms(candidate, now),
+                    token=token,
+                )
 
     return _CollectResult(dispatches=dispatches, run_project_ids=run_project_ids)
+
+
+def _wait_ms(candidate, now: datetime) -> int:
+    """候选认领/屏障等待毫秒数：Work 从 ``requested_at`` 起算，Run 从状态创建起算。"""
+    if isinstance(candidate, WorkCitationWorkProjectionState):
+        started = store_to_utc(candidate.requested_at)
+    else:
+        started = store_to_utc(candidate.created_at)
+    return max(0, int((now - started).total_seconds() * 1000))
 
 
 def _recover_barriers(db: Session, settings, now: datetime) -> None:
@@ -696,6 +781,7 @@ def _send_dispatches(
     """提交后按序发送 Broker；失败即恢复失败及后续全部未发送认领后重抛。"""
     sent = 0
     for index, dispatch in enumerate(dispatches):
+        attempt_started = time.monotonic()
         try:
             if dispatch.subject_type == "run":
                 run_sender(dispatch.subject_id, dispatch.dispatch_token)
@@ -707,6 +793,14 @@ def _send_dispatches(
                 )
             sent += 1
         except Exception:
+            log_projection_event(
+                logger,
+                "projection_dispatch_send_failure",
+                project_id=dispatch.project_id,
+                subject_type=dispatch.subject_type,
+                duration_ms=_elapsed_ms(attempt_started),
+                token=dispatch.dispatch_token,
+            )
             _restore_undelivered(
                 session_factory, dispatches[index:], run_project_ids
             )

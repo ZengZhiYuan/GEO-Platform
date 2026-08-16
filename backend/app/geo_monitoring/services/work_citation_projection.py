@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -72,6 +73,10 @@ from app.geo_monitoring.observation_models import (
 )
 from app.geo_monitoring.services.work_citation_matching import (
     build_citation_alias_match_condition,
+)
+from app.geo_monitoring.services.work_citation_projection_dispatch import (
+    _elapsed_ms,
+    log_projection_event,
 )
 
 logger = logging.getLogger(__name__)
@@ -1602,16 +1607,37 @@ def replace_run_projection_claim(
         return event_count
 
 
-def _kick_dispatch_safely(session_factory=None) -> None:
-    """Actor 终结后恰好一次即时补位；kick 异常只记日志，不回滚已提交投影。"""
+def _kick_dispatch_safely(
+    session_factory=None, *, project_id: int | None = None, subject_type: str | None = None
+) -> None:
+    """Actor 终结后恰好一次即时补位；kick 异常只记日志，不回滚已提交投影。
+
+    ``project_id`` / ``subject_type`` 用于记录槽位释放到下一次认领尝试的
+    回填延迟事件（``projection_backfill_delay``），不计入失败状态。
+    """
     from app.geo_monitoring.services.work_citation_projection_dispatch import (
         kick_work_citation_projection_dispatch,
     )
 
+    kick_started = time.monotonic()
     try:
         kick_work_citation_projection_dispatch(session_factory)
+        if subject_type is not None:
+            # 仅对实际释放槽位的 Actor 记录回填延迟；no-op 终结不产生事件。
+            log_projection_event(
+                logger,
+                "projection_backfill_delay",
+                project_id=project_id if project_id is not None else 0,
+                subject_type=subject_type,
+                duration_ms=_elapsed_ms(kick_started),
+            )
     except Exception:  # noqa: BLE001
-        logger.warning("work citation projection dispatch kick failed", exc_info=True)
+        logger.warning(
+            "work citation projection dispatch kick failed project_id=%s subject_type=%s",
+            project_id,
+            subject_type,
+            exc_info=True,
+        )
 
 
 def _fail_work_projection(factory, claim, error_code: str) -> None:
@@ -1763,6 +1789,8 @@ def execute_work_projection(
     from app.core.database import SessionLocal
 
     factory = session_factory or SessionLocal
+    started = time.monotonic()
+    claimed = None
     try:
         with factory() as db:
             from app.geo_monitoring.services.work_citation_projection_state import (
@@ -1773,10 +1801,20 @@ def execute_work_projection(
             db.commit()
             if claim is None:
                 return
+            claimed = claim
         try:
             replace_work_projection_claim(factory, claim)
         except ProjectionBuildError as exc:
             _fail_work_projection(factory, claim, exc.code)
+            if exc.code == "projection_lock_timeout":
+                log_projection_event(
+                    logger,
+                    "projection_lock_timeout",
+                    project_id=claim.project_id,
+                    subject_type="work",
+                    duration_ms=_elapsed_ms(started),
+                    token=dispatch_token,
+                )
         except Exception as exc:  # noqa: BLE001 - 只写稳定错误码
             logger.warning(
                 "work projection failed work_id=%s generation=%s",
@@ -1785,8 +1823,21 @@ def execute_work_projection(
                 exc_info=True,
             )
             _fail_work_projection(factory, claim, "projection_unknown_error")
+        else:
+            log_projection_event(
+                logger,
+                "projection_actor_completed",
+                project_id=claim.project_id,
+                subject_type="work",
+                duration_ms=_elapsed_ms(started),
+                token=dispatch_token,
+            )
     finally:
-        _kick_dispatch_safely(factory)
+        _kick_dispatch_safely(
+            factory,
+            project_id=claimed.project_id if claimed is not None else None,
+            subject_type="work" if claimed is not None else None,
+        )
 
 
 def execute_run_projection(
@@ -1810,6 +1861,8 @@ def execute_run_projection(
     from app.core.database import SessionLocal
 
     factory = session_factory or SessionLocal
+    started = time.monotonic()
+    claimed_project_id = None
     try:
         project_id = _validate_run_projection_entry(factory, run_id, dispatch_token)
         if project_id is None:
@@ -1819,6 +1872,7 @@ def execute_run_projection(
             db.commit()
             if not claimed:
                 return
+        claimed_project_id = project_id
         source_generation = _load_source_generation(factory, project_id)
         try:
             replace_run_projection_claim(
@@ -1834,6 +1888,15 @@ def execute_run_projection(
             with factory() as db:
                 _write_projection_failed(db, run_id, dispatch_token, exc.code)
                 db.commit()
+            if exc.code == "projection_lock_timeout":
+                log_projection_event(
+                    logger,
+                    "projection_lock_timeout",
+                    project_id=project_id,
+                    subject_type="run",
+                    duration_ms=_elapsed_ms(started),
+                    token=dispatch_token,
+                )
         except Exception as exc:  # noqa: BLE001 - 只写稳定错误码
             logger.warning(
                 "run projection failed run_id=%s", run_id, exc_info=True
@@ -1843,10 +1906,23 @@ def execute_run_projection(
                     db, run_id, dispatch_token, "projection_unknown_error"
                 )
                 db.commit()
+        else:
+            log_projection_event(
+                logger,
+                "projection_actor_completed",
+                project_id=project_id,
+                subject_type="run",
+                duration_ms=_elapsed_ms(started),
+                token=dispatch_token,
+            )
         finally:
             _release_barrier_safely(factory, project_id, run_id, dispatch_token)
     finally:
-        _kick_dispatch_safely(factory)
+        _kick_dispatch_safely(
+            factory,
+            project_id=claimed_project_id,
+            subject_type="run" if claimed_project_id is not None else None,
+        )
 
 
 def _backfill_missing_run_states(

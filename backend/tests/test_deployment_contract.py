@@ -74,6 +74,7 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
         "api:",
         "worker-collection:",
         "worker-work-tracking:",
+        "worker-work-link-check:",
         "worker-analysis:",
         "worker-report:",
         "worker-analytics-cache:",
@@ -86,7 +87,7 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "worker-optimization-analysis:" not in compose
     assert "worker-skeleton-analysis:" not in compose
     assert "worker-skeleton-task:" in compose
-    assert compose.count("image: geo-platform-backend") == 9
+    assert compose.count("image: geo-platform-backend") == 10
     assert "postgres:" not in compose
     assert "redis:" not in compose
     assert "env_file:" in compose
@@ -95,6 +96,7 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "uvicorn app.main:app" in compose
     assert "dramatiq app.worker.actors.collection" in compose
     assert "dramatiq app.worker.actors.work_tracking" in compose
+    assert "dramatiq app.worker.actors.work_link_check" in compose
     assert "dramatiq app.worker.actors.analysis" in compose
     assert "dramatiq app.worker.actors.report" in compose
     assert "dramatiq app.worker.actors.analytics_cache" in compose
@@ -103,14 +105,17 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "app.worker.actors.article_generation" in compose
     assert "-Q collection" in compose
     assert "-Q work_tracking" in compose
+    assert "-Q work_link_check" in compose
     assert "-Q analysis" in compose
     assert "-Q report" in compose
     assert "-Q analytics_cache" in compose
     assert "-Q optimization_analysis skeleton_analysis article_generation" in compose
     assert "${COLLECTION_WORKER_PROCESSES:-4}" in compose
     assert "${COLLECTION_WORKER_THREADS:-2}" in compose
-    assert "${WORK_TRACKING_WORKER_PROCESSES:-1}" in compose
+    assert "${WORK_TRACKING_WORKER_PROCESSES:-2}" in compose
     assert "${WORK_TRACKING_WORKER_THREADS:-4}" in compose
+    assert "${WORK_LINK_CHECK_WORKER_PROCESSES:-1}" in compose
+    assert "${WORK_LINK_CHECK_WORKER_THREADS:-4}" in compose
     assert "${ANALYSIS_WORKER_PROCESSES:-1}" in compose
     assert "${ANALYSIS_WORKER_THREADS:-1}" in compose
     assert "${REPORT_WORKER_PROCESSES:-1}" in compose
@@ -133,6 +138,7 @@ def test_compose_enables_init_reaper_for_backend_services():
         "api",
         "worker-collection",
         "worker-work-tracking",
+        "worker-work-link-check",
         "worker-analysis",
         "worker-report",
         "worker-analytics-cache",
@@ -142,6 +148,44 @@ def test_compose_enables_init_reaper_for_backend_services():
     ):
         pattern = rf"(?ms)^  {service_name}:\n(?:(?!^  [a-zA-Z0-9_-]+:).)*?^    init: true$"
         assert re.search(pattern, compose), f"{service_name} must enable init: true"
+
+
+def test_projection_worker_queue_does_not_consume_link_check_actors():
+    """投影队列只消费 work_tracking；独立 link-check Worker 只消费 work_link_check。"""
+    compose = read_root_file("docker-compose.yml")
+    projection_block = compose.split("worker-work-tracking:", 1)[1].split(
+        "worker-work-link-check:", 1
+    )[0]
+    link_check_block = compose.split("worker-work-link-check:", 1)[1].split(
+        "worker-analysis:", 1
+    )[0]
+
+    assert "-Q work_tracking" in projection_block
+    assert "work_link_check" not in projection_block
+    assert "-Q work_link_check" in link_check_block
+    assert "work_tracking" not in link_check_block
+
+
+def test_env_example_documents_work_worker_defaults_and_drops_old_keys():
+    env_example = read_root_file(".env.example")
+
+    assert "WORK_TRACKING_WORKER_PROCESSES=2" in env_example
+    assert "WORK_TRACKING_WORKER_THREADS=4" in env_example
+    assert "WORK_LINK_CHECK_WORKER_PROCESSES=1" in env_example
+    assert "WORK_LINK_CHECK_WORKER_THREADS=4" in env_example
+    assert "WORK_CITATION_PROJECTION_LEASE_SECONDS" not in env_example
+    assert "WORK_TRACKING_LINK_CHECK_RECHECK_HOURS" not in env_example
+
+
+def test_readme_documents_link_check_worker_and_connection_budget():
+    readme = read_root_file("README.md")
+
+    assert "worker-work-link-check" in readme
+    assert "work_link_check" in readme
+    assert "默认 2 进程/4 线程" in readme
+    assert "默认 1 进程/4 线程" in readme
+    assert "pool_size + max_overflow" in readme
+    assert "max_connections" in readme
 
 
 def test_compose_uses_app_debug_instead_of_global_debug_variable():

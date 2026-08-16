@@ -15,9 +15,16 @@ import httpx
 
 from app.core.config import Settings
 from app.core.readiness import check_analytics_cache_ready
-from app.core.timezone import now_store
+from app.core.timezone import now_store, store_to_utc
 from app.geo_monitoring.adapters.registry import build_adapter_registry
-from app.geo_monitoring.models import ProviderBatch, TrackedWork, TrackedWorkUrlAlias
+from app.geo_monitoring.models import (
+    ProviderBatch,
+    TrackedWork,
+    TrackedWorkUrlAlias,
+    WorkCitationProjectProjectionState,
+    WorkCitationProjectionState,
+    WorkCitationWorkProjectionState,
+)
 from app.geo_monitoring.observation_models import ObservationCitation
 from app.geo_monitoring.services.analysis import AgentExecution
 from app.geo_monitoring.services.analytics_cache import redacted_analytics_cache_target
@@ -29,6 +36,7 @@ DRAMATIQ_NAMESPACE = "dramatiq"
 DRAMATIQ_QUEUE_NAMES = (
     "collection",
     "work_tracking",
+    "work_link_check",
     "analysis",
     "report",
     "analytics_cache",
@@ -36,6 +44,18 @@ DRAMATIQ_QUEUE_NAMES = (
     "skeleton_analysis",
     "article_generation",
 )
+
+# 作品引用投影告警规则（设计 §14.3 固定阈值；时间窗口类规则由监控侧按规则执行）。
+PROJECTION_ALERT_RULES: dict[str, str] = {
+    "oldest_pending_15m_warn_30m_severe": "P0/P1 最老 pending 15 分钟警告、30 分钟严重",
+    "work_actor_p95_20s_15m_warn": "Work Actor P95 连续 15 分钟超过 20 秒警告",
+    "lock_timeout_rate_2pct_5m_warn": "5 分钟锁超时率超过 2% 警告",
+    "lease_expiry_rate_5pct_15m_warn": "15 分钟有效租约过期率超过 5% 警告",
+    "slots_full_backlog_10m_capacity": "8 槽占满且 backlog 增长 10 分钟容量告警",
+    "backlog_idle_slots_5s_severe": "有 backlog 且空槽超过 5 秒严重",
+    "p1_below_7_slots_30s_warn": "排除同项目 P0 barrier 窗口后，P1 可运行却低于 7 槽超过 30 秒警告",
+    "maintenance_cursor_2d_stale_severe": "维护游标两天未推进严重",
+}
 
 
 def _redis_client_from_url(redis_url: str):
@@ -330,6 +350,239 @@ def aggregate_work_tracking_metrics(
     }
 
 
+def aggregate_projection_metrics(
+    db,
+    *,
+    now: datetime,
+    max_in_flight: int = 8,
+    max_attempts: int = 4,
+) -> dict[str, Any]:
+    """聚合作品引用投影运行态（Task 11 观测聚合）。
+
+    - Run/Work 各状态数（pending/running/retryable failed/terminal failed）与最老
+      pending 等待秒数；
+    - 有效租约活动槽（P0 为 Run，P1/P2/P3 为 Work 按 priority 分组）与过期租约数；
+    - 锁超时失败数（``error_code=projection_lock_timeout``）；
+    - 激活 barrier 数与其等待时间（以 barrier 归属 RunState 的 ``created_at`` 起算）；
+    - 维护全局控制行（project_id=0）游标/水位与滞后秒数；
+    - 容量视图：``max_in_flight - 活动槽 = 空闲槽``，pending backlog。
+    """
+    from sqlalchemy import and_, func, select
+
+    def _status_counts(model, oldest_pending_column, pending_status: str = "pending"):
+        rows = db.execute(
+            select(model.status, func.count()).group_by(model.status)
+        ).all()
+        counts: dict[str, int] = {status: 0 for status in
+                                  ("pending", "running", "dispatched", "completed",
+                                   "stale", "failed")}
+        for status, count in rows:
+            counts[str(status)] = int(count)
+        oldest_pending_at = db.scalar(
+            select(func.min(oldest_pending_column)).where(model.status == pending_status)
+        )
+        oldest_pending_seconds = 0
+        if oldest_pending_at is not None:
+            oldest_pending_seconds = max(
+                0, int((now - store_to_utc(oldest_pending_at)).total_seconds())
+            )
+        return counts, oldest_pending_seconds
+
+    run_counts, run_oldest_pending = _status_counts(
+        WorkCitationProjectionState, WorkCitationProjectionState.created_at
+    )
+    work_counts, work_oldest_pending = _status_counts(
+        WorkCitationWorkProjectionState, WorkCitationWorkProjectionState.requested_at
+    )
+
+    active_condition = lambda model: and_(
+        model.status.in_(("dispatched", "running")),
+        model.lease_until.is_not(None),
+        model.lease_until > now,
+    )
+    expired_condition = lambda model: and_(
+        model.status.in_(("dispatched", "running")),
+        model.lease_until.is_not(None),
+        model.lease_until <= now,
+    )
+    run_active = int(
+        db.scalar(
+            select(func.count()).select_from(WorkCitationProjectionState).where(
+                active_condition(WorkCitationProjectionState)
+            )
+        )
+        or 0
+    )
+    work_active = int(
+        db.scalar(
+            select(func.count())
+            .select_from(WorkCitationWorkProjectionState)
+            .where(active_condition(WorkCitationWorkProjectionState))
+        )
+        or 0
+    )
+    run_expired = int(
+        db.scalar(
+            select(func.count()).select_from(WorkCitationProjectionState).where(
+                expired_condition(WorkCitationProjectionState)
+            )
+        )
+        or 0
+    )
+    work_expired = int(
+        db.scalar(
+            select(func.count())
+            .select_from(WorkCitationWorkProjectionState)
+            .where(expired_condition(WorkCitationWorkProjectionState))
+        )
+        or 0
+    )
+
+    def _failed_buckets(model) -> tuple[int, int, int]:
+        retryable = int(
+            db.scalar(
+                select(func.count()).select_from(model).where(
+                    model.status == "failed",
+                    model.attempt_count < max_attempts,
+                )
+            )
+            or 0
+        )
+        terminal = int(
+            db.scalar(
+                select(func.count()).select_from(model).where(
+                    model.status == "failed",
+                    model.attempt_count >= max_attempts,
+                )
+            )
+            or 0
+        )
+        lock_timeout = int(
+            db.scalar(
+                select(func.count()).select_from(model).where(
+                    model.status == "failed",
+                    model.error_code == "projection_lock_timeout",
+                )
+            )
+            or 0
+        )
+        return retryable, terminal, lock_timeout
+
+    run_retryable, run_terminal, run_lock_timeout = _failed_buckets(
+        WorkCitationProjectionState
+    )
+    work_retryable, work_terminal, work_lock_timeout = _failed_buckets(
+        WorkCitationWorkProjectionState
+    )
+
+    work_active_by_priority = {
+        int(priority): int(count)
+        for priority, count in db.execute(
+            select(
+                WorkCitationWorkProjectionState.priority,
+                func.count(),
+            )
+            .where(active_condition(WorkCitationWorkProjectionState))
+            .group_by(WorkCitationWorkProjectionState.priority)
+        ).all()
+    }
+
+    # barrier 计数与等待时间：barrier 归属 RunState 的 created_at 起算
+    barrier_rows = list(
+        db.scalars(
+            select(WorkCitationProjectProjectionState).where(
+                WorkCitationProjectProjectionState.run_barrier_active.is_(True),
+                WorkCitationProjectProjectionState.run_barrier_lease_until.is_not(None),
+                WorkCitationProjectProjectionState.run_barrier_lease_until > now,
+            )
+        ).all()
+    )
+    barrier_waits: list[int] = []
+    for barrier in barrier_rows:
+        created_at = db.scalar(
+            select(WorkCitationProjectionState.created_at).where(
+                WorkCitationProjectionState.run_id
+                == barrier.run_barrier_run_state_id
+            )
+        )
+        if created_at is not None:
+            barrier_waits.append(
+                max(0, int((now - store_to_utc(created_at)).total_seconds()))
+            )
+
+    control = db.scalar(
+        select(WorkCitationProjectProjectionState).where(
+            WorkCitationProjectProjectionState.project_id == 0
+        )
+    )
+    cursor_lag_seconds: int | None = None
+    if control is not None and control.reconcile_watermark_at is not None:
+        cursor_lag_seconds = max(
+            0, int((now - store_to_utc(control.reconcile_watermark_at)).total_seconds())
+        )
+
+    run_pending = run_counts["pending"]
+    work_pending = work_counts["pending"]
+    active_total = run_active + work_active
+
+    return {
+        "run": {
+            "pending": run_pending,
+            "running": run_counts["running"],
+            "retryable_failed": run_retryable,
+            "terminal_failed": run_terminal,
+            "oldest_pending_seconds": run_oldest_pending,
+            "active_slots": run_active,
+            "expired_lease": run_expired,
+            "lock_timeout_failed": run_lock_timeout,
+        },
+        "work": {
+            "pending": work_pending,
+            "running": work_counts["running"],
+            "retryable_failed": work_retryable,
+            "terminal_failed": work_terminal,
+            "oldest_pending_seconds": work_oldest_pending,
+            "active_slots_by_priority": work_active_by_priority,
+            "expired_lease": work_expired,
+            "lock_timeout_failed": work_lock_timeout,
+        },
+        "barrier": {
+            "active_count": len(barrier_rows),
+            "max_wait_seconds": max(barrier_waits) if barrier_waits else 0,
+            "total_wait_seconds": sum(barrier_waits),
+        },
+        "maintenance": {
+            "cursor_lag_seconds": cursor_lag_seconds,
+            "reconcile_watermark_at": (
+                control.reconcile_watermark_at.isoformat()
+                if control is not None and control.reconcile_watermark_at is not None
+                else None
+            ),
+            "last_maintenance_at": (
+                control.last_maintenance_at.isoformat()
+                if control is not None and control.last_maintenance_at is not None
+                else None
+            ),
+            "run_cursor_completed_at": (
+                control.run_cursor_completed_at.isoformat()
+                if control is not None and control.run_cursor_completed_at is not None
+                else None
+            ),
+            "work_cursor_id": (
+                int(control.work_cursor_id)
+                if control is not None and control.work_cursor_id is not None
+                else None
+            ),
+        },
+        "capacity": {
+            "max_in_flight": max_in_flight,
+            "active_slots_total": active_total,
+            "free_slots": max(0, max_in_flight - active_total),
+            "pending_backlog": run_pending + work_pending,
+        },
+    }
+
+
 def summarize_duration_ms(values: list[float]) -> dict[str, float | int | None]:
     if not values:
         return {"count": 0, "min": None, "max": None, "avg": None, "p50": None, "p95": None}
@@ -447,12 +700,23 @@ def build_release_checklist(
         "alias_project_mismatch_count": 0,
         "missing_submitted_alias_count": 0,
     }
+    projection_metrics: dict[str, Any] = {}
     db_error: str | None = None
     try:
         with db_session_factory() as db:
             provider_batch = aggregate_provider_batch_metrics(db)
             agent_llm = aggregate_agent_llm_metrics(db)
             work_tracking = aggregate_work_tracking_metrics(db, now=now_store())
+            projection_metrics = aggregate_projection_metrics(
+                db,
+                now=now_store(),
+                max_in_flight=getattr(
+                    settings, "WORK_CITATION_PROJECTION_MAX_IN_FLIGHT", 8
+                ),
+                max_attempts=getattr(
+                    settings, "WORK_CITATION_PROJECTION_MAX_ATTEMPTS", 4
+                ),
+            )
             for metric_name, label in (
                 ("orphan_alias_count", "作品 URL 别名孤儿"),
                 ("alias_project_mismatch_count", "作品 URL 别名项目错配"),
@@ -483,6 +747,8 @@ def build_release_checklist(
         "provider_batch_metrics": provider_batch,
         "agent_llm_metrics": agent_llm,
         "work_tracking_metrics": work_tracking,
+        "projection_metrics": projection_metrics,
+        "projection_alert_rules": PROJECTION_ALERT_RULES,
         "db_metrics_error": db_error,
         "warnings": warnings,
         "blockers": blockers,
@@ -571,6 +837,25 @@ def print_release_checklist(report: dict[str, Any]) -> None:
         "  missing_submitted_alias_count: "
         f"{work_tracking['missing_submitted_alias_count']}"
     )
+    print("")
+
+    projection = report.get("projection_metrics") or {}
+    print("[Work Citation Projection]")
+    for prefix, section in (
+        ("run", projection.get("run") or {}),
+        ("work", projection.get("work") or {}),
+        ("barrier", projection.get("barrier") or {}),
+        ("maintenance", projection.get("maintenance") or {}),
+        ("capacity", projection.get("capacity") or {}),
+    ):
+        for key, value in section.items():
+            print(f"  {prefix}.{key}: {value}")
+    print("")
+
+    alert_rules = report.get("projection_alert_rules") or {}
+    print("[Projection Alert Rules]")
+    for rule in alert_rules.values():
+        print(f"  - {rule}")
     print("")
 
     batch = report["provider_batch_metrics"]

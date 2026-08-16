@@ -11,6 +11,8 @@ Barrier 语义要点（设计 §6.4）：P0 候选项目存在在飞 Works 时�
 
 from __future__ import annotations
 
+import logging
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -1299,3 +1301,134 @@ class TestSixtySecondRecovery:
         )
 
         assert dispatched == 0
+
+
+class TestStructuredLogEvents:
+    """Task 11 可观测性：认领/发送失败/屏障等待结构化事件（extra 字段 + token 只记 hash）。"""
+
+    @staticmethod
+    def _events(caplog, name: str) -> list:
+        return [
+            r
+            for r in caplog.records
+            if getattr(r, "event", None) == name
+        ]
+
+    def test_claim_event_logged_for_run_and_work(
+        self, db, session_factory, monkeypatch, caplog
+    ):
+        _install_settings(monkeypatch)
+        project_a = _make_project(db)
+        run_id = 9101
+        run_state = _run_state(db, project_a.id, run_id)
+        run_state.created_at = _FROZEN - timedelta(minutes=5)
+        project_b = _make_project(db)
+        work = _make_work(db, project_b.id, url="https://example.com/ev1")
+        _work_state(
+            db,
+            project_b.id,
+            work.id,
+            priority=1,
+            requested_at=_FROZEN - timedelta(minutes=2),
+        )
+        db.commit()
+
+        caplog.set_level(logging.INFO)
+        _dispatch(
+            session_factory,
+            run_sender=_noop_run_sender,
+            work_sender=_noop_work_sender,
+        )
+
+        claims = self._events(caplog, "projection_dispatch_claim")
+        assert len(claims) == 2
+        run_claim = next(c for c in claims if c.subject_type == "run")
+        assert run_claim.project_id == project_a.id
+        assert run_claim.duration_ms >= 300_000
+        assert len(run_claim.token_hash) == 12
+        assert all(ch in "0123456789abcdef" for ch in run_claim.token_hash)
+        work_claim = next(c for c in claims if c.subject_type == "work")
+        assert work_claim.project_id == project_b.id
+        assert work_claim.duration_ms >= 120_000
+        assert len(work_claim.token_hash) == 12
+        with session_factory() as s:
+            run_token = s.execute(
+                select(WorkCitationProjectionState.dispatch_token).where(
+                    WorkCitationProjectionState.run_id == run_id
+                )
+            ).scalar_one()
+            work_token = s.execute(
+                select(WorkCitationWorkProjectionState.dispatch_token).where(
+                    WorkCitationWorkProjectionState.work_id == work.id
+                )
+            ).scalar_one()
+        joined = "\n".join(r.getMessage() for r in caplog.records)
+        assert run_token not in joined
+        assert work_token not in joined
+
+    def test_send_failure_event_logged_with_token_hash(
+        self, db, session_factory, monkeypatch, caplog
+    ):
+        _install_settings(monkeypatch)
+        project = _make_project(db)
+        work = _make_work(db, project.id, url="https://example.com/ev2")
+        _work_state(db, project.id, work.id, priority=1)
+        db.commit()
+
+        caplog.set_level(logging.INFO)
+
+        def boom(work_id, generation, token):
+            raise RuntimeError("broker down")
+
+        with pytest.raises(RuntimeError):
+            _dispatch(
+                session_factory,
+                run_sender=_noop_run_sender,
+                work_sender=boom,
+            )
+
+        failures = self._events(caplog, "projection_dispatch_send_failure")
+        assert len(failures) == 1
+        record = failures[0]
+        assert record.subject_type == "work"
+        assert record.project_id == project.id
+        assert record.duration_ms >= 0
+        assert len(record.token_hash) == 12
+        assert all(ch in "0123456789abcdef" for ch in record.token_hash)
+        # token 只允许以 hash 出现：任何日志消息不得包含 32 位十六进制完整 token
+        joined = "\n".join(r.getMessage() for r in caplog.records)
+        assert not re.search(r"\b[0-9a-f]{32}\b", joined)
+
+    def test_barrier_wait_event_logged_when_same_project_works_inflight(
+        self, db, session_factory, monkeypatch, caplog
+    ):
+        _install_settings(monkeypatch)
+        project = _make_project(db)
+        run_state = _run_state(db, project.id, 9102)
+        run_state.created_at = _FROZEN - timedelta(minutes=7)
+        work = _make_work(db, project.id, url="https://example.com/ev3")
+        _work_state(
+            db,
+            project.id,
+            work.id,
+            priority=1,
+            status="running",
+            lease_until=_FROZEN + timedelta(hours=1),
+        )
+        db.commit()
+
+        caplog.set_level(logging.INFO)
+        dispatched = _dispatch(
+            session_factory,
+            run_sender=_noop_run_sender,
+            work_sender=_noop_work_sender,
+        )
+
+        assert dispatched == 0
+        waits = self._events(caplog, "projection_barrier_wait")
+        assert len(waits) == 1
+        record = waits[0]
+        assert record.subject_type == "run"
+        assert record.project_id == project.id
+        assert record.duration_ms >= 420_000
+        assert len(record.token_hash) == 12

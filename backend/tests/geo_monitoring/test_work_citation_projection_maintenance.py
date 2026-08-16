@@ -8,6 +8,7 @@ pending/stale 状态且幂等；对账候选仅来自水位后状态、48h Daily
 
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -985,3 +986,73 @@ def test_maintenance_dispatches_periodic_link_rechecks(monkeypatch, db, session_
         assert reserved.link_check_dispatch_token is not None
         not_reserved = db2.get(TrackedWork, future_work.id)
         assert not_reserved.link_check_dispatch_token is None
+
+
+# ---------------------------------------------------------------------------
+# Task 11 可观测性：对账水位推进结构化事件
+# ---------------------------------------------------------------------------
+
+
+def test_watermark_advance_logs_reconcile_event(monkeypatch, db, session_factory, caplog):
+    """整轮成功后推进水位并记录 projection_reconcile_watermark 事件。"""
+    _monkeypatch_settings(monkeypatch)
+    now = now_utc()
+    project, prompt_set, prompt = _seed_project(db)
+    _seed_publishable_run(db, project, prompt_set, "RUN-WM", now - timedelta(days=5))
+    _seed_work(db, project, "水位作品")
+    db.commit()
+
+    with caplog.at_level(
+        logging.INFO,
+        logger="app.geo_monitoring.services.work_citation_projection_maintenance",
+    ):
+        result = maintenance.run_work_citation_daily_maintenance(
+            session_factory, now=now
+        )
+
+    assert result.run_states_created == 1
+    assert result.cursor_exhausted is True
+    watermark_events = [
+        r
+        for r in caplog.records
+        if getattr(r, "event", None) == "projection_reconcile_watermark"
+    ]
+    assert len(watermark_events) == 1
+    record = watermark_events[0]
+    assert record.subject_type == "maintenance"
+    assert record.project_id == 0
+    assert record.duration_ms >= 0
+
+
+def test_no_watermark_event_when_cursor_not_exhausted(
+    monkeypatch, db, session_factory, caplog
+):
+    """预算截断轮（truncated）不推进水位，也不记录 watermark 事件。"""
+    _monkeypatch_settings(
+        monkeypatch,
+        WORK_CITATION_MAINTENANCE_BATCH_SIZE=1,
+        WORK_CITATION_MAINTENANCE_MAX_CANDIDATES=2,
+    )
+    now = now_utc()
+    project, prompt_set, prompt = _seed_project(db)
+    for i in range(5):
+        _seed_publishable_run(
+            db, project, prompt_set, f"RUN-WM-NO-{i}", now - timedelta(days=10, hours=i)
+        )
+    db.commit()
+
+    with caplog.at_level(
+        logging.INFO,
+        logger="app.geo_monitoring.services.work_citation_projection_maintenance",
+    ):
+        result = maintenance.run_work_citation_daily_maintenance(
+            session_factory, now=now
+        )
+
+    assert result.run_states_created == 2
+    assert result.cursor_exhausted is False
+    assert not [
+        r
+        for r in caplog.records
+        if getattr(r, "event", None) == "projection_reconcile_watermark"
+    ]

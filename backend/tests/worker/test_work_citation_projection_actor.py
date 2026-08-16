@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -1371,3 +1372,137 @@ def test_executing_actor_not_reclaimed_by_scheduler(monkeypatch, session_factory
         assert state.status == "running"
         assert state.dispatch_token == "tok-exec"
         assert state.processed_at is not None
+
+
+# ---------------------------------------------------------------------------
+# Task 11 可观测性：Actor 终结 / 锁超时 / 回填延迟结构化事件
+# ---------------------------------------------------------------------------
+
+
+def _event_records(caplog, name: str) -> list:
+    return [r for r in caplog.records if getattr(r, "event", None) == name]
+
+
+def test_work_actor_completed_and_backfill_events_logged(
+    db, session_factory, monkeypatch, caplog
+):
+    """成功路径：projection_actor_completed + projection_backfill_delay 结构化事件。"""
+    seeded = _seed_work_scenario(db)
+    _request_and_dispatch(db, seeded["work_id"], "tok-ev")
+    caplog.set_level(logging.INFO)
+    kicks = _spy_kick(monkeypatch)
+
+    execute_work_projection(
+        seeded["work_id"], 1, "tok-ev", session_factory=session_factory
+    )
+
+    completed = _event_records(caplog, "projection_actor_completed")
+    assert len(completed) == 1
+    record = completed[0]
+    assert record.subject_type == "work"
+    assert record.project_id == seeded["project_id"]
+    assert record.duration_ms >= 0
+    assert len(record.token_hash) == 12
+    assert all(ch in "0123456789abcdef" for ch in record.token_hash)
+    backfills = _event_records(caplog, "projection_backfill_delay")
+    assert len(backfills) == 1
+    assert backfills[0].subject_type == "work"
+    assert backfills[0].project_id == seeded["project_id"]
+    # token 绝不完整出现在任何日志消息中
+    joined = "\n".join(r.getMessage() for r in caplog.records)
+    assert "tok-ev" not in joined
+    assert len(kicks) == 1
+
+
+def test_work_actor_lock_timeout_event_logged(
+    db, session_factory, monkeypatch, caplog
+):
+    """ProjectionBuildError(projection_lock_timeout)：只记 lock_timeout，不记完成。"""
+    seeded = _seed_work_scenario(db)
+    _request_and_dispatch(db, seeded["work_id"], "tok-lt")
+
+    from app.geo_monitoring.services import work_citation_projection as svc
+    from app.geo_monitoring.services.work_citation_projection import (
+        ProjectionBuildError,
+    )
+
+    def _lock_timeout(factory, claim):
+        raise ProjectionBuildError("projection_lock_timeout")
+
+    monkeypatch.setattr(svc, "replace_work_projection_claim", _lock_timeout)
+    caplog.set_level(logging.INFO)
+    _spy_kick(monkeypatch)
+
+    execute_work_projection(
+        seeded["work_id"], 1, "tok-lt", session_factory=session_factory
+    )
+
+    lock_timeouts = _event_records(caplog, "projection_lock_timeout")
+    assert len(lock_timeouts) == 1
+    record = lock_timeouts[0]
+    assert record.subject_type == "work"
+    assert record.project_id == seeded["project_id"]
+    assert record.duration_ms >= 0
+    assert len(record.token_hash) == 12
+    assert not _event_records(caplog, "projection_actor_completed")
+    with session_factory() as s:
+        state = _work_state(s, seeded["work_id"])
+        assert state.status == "failed"
+        assert state.error_code == "projection_lock_timeout"
+
+
+def test_run_actor_completed_and_backfill_events_logged(
+    db, session_factory, monkeypatch, caplog
+):
+    """Run Actor 成功路径：completed + backfill 事件（no-op 终结不产生回填事件）。"""
+    run = _make_run(db, completed_at=datetime(2026, 8, 10, 18, 30, 0))
+    mark_run_projection_pending(db, run)
+    db.commit()
+    token = "run-ev-token"
+    with session_factory() as s:
+        assert claim_run_projection(s, run.id, token) is True
+        s.commit()
+    _establish_barrier(db, run.project_id, run.id, token)
+
+    caplog.set_level(logging.INFO)
+    kicks = _spy_kick(monkeypatch)
+
+    execute_run_projection(run.id, token, session_factory=session_factory)
+
+    completed = _event_records(caplog, "projection_actor_completed")
+    assert len(completed) == 1
+    record = completed[0]
+    assert record.subject_type == "run"
+    assert record.project_id == run.project_id
+    assert record.duration_ms >= 0
+    assert len(record.token_hash) == 12
+    backfills = _event_records(caplog, "projection_backfill_delay")
+    assert len(backfills) == 1
+    assert backfills[0].subject_type == "run"
+    assert backfills[0].project_id == run.project_id
+    joined = "\n".join(r.getMessage() for r in caplog.records)
+    assert token not in joined
+    assert len(kicks) == 1
+
+
+def test_run_actor_noop_finish_produces_no_backfill_event(
+    db, session_factory, monkeypatch, caplog
+):
+    """入口复核失败 / 认领失败的 no-op 终结：不产生 completed / backfill 事件。"""
+    run = _make_run(db, completed_at=datetime(2026, 8, 10, 18, 30, 0))
+    mark_run_projection_pending(db, run)
+    db.commit()
+    token = "scheduler-token"
+    with session_factory() as s:
+        assert claim_run_projection(s, run.id, token) is True
+        s.commit()
+    _establish_barrier(db, run.project_id, run.id, token)
+
+    caplog.set_level(logging.INFO)
+    kicks = _spy_kick(monkeypatch)
+
+    execute_run_projection(run.id, "wrong-token", session_factory=session_factory)
+
+    assert not _event_records(caplog, "projection_actor_completed")
+    assert not _event_records(caplog, "projection_backfill_delay")
+    assert len(kicks) == 1
