@@ -20,7 +20,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING
-from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
@@ -1746,64 +1745,13 @@ def _requeue_outdated_projection_states(db: Session, *, limit: int) -> int:
 
 
 def work_citation_projection_scan_callback(session_factory) -> int:
-    """补偿扫描：认领 pending/过期 running/可重试 failed，并补建无状态的可发布 Run。"""
-    from app.core.config import get_settings
+    """统一派发壳：委托给 Dispatcher 的唯一认领函数（8 槽背压 + P0 Barrier）。
 
-    settings = get_settings()
-    if not settings.WORK_CITATION_PROJECTION_ENABLED:
-        return 0
-    now = now_utc()
-    dispatched = 0
-    with session_factory() as db:
-        _backfill_missing_run_states(
-            db, limit=settings.WORK_CITATION_PROJECTION_BATCH_SIZE
-        )
-        # 过期/失配的 completed 与可发布 stale 状态转为 pending，保证 Scheduler 能重新投递
-        _requeue_outdated_projection_states(
-            db, limit=settings.WORK_CITATION_PROJECTION_BATCH_SIZE
-        )
-        candidates = list(
-            db.execute(
-                select(WorkCitationProjectionState)
-                .where(
-                    or_(
-                        WorkCitationProjectionState.status == _PENDING,
-                        and_(
-                            WorkCitationProjectionState.status == _RUNNING,
-                            WorkCitationProjectionState.lease_until <= now,
-                        ),
-                        and_(
-                            WorkCitationProjectionState.status == _FAILED,
-                            WorkCitationProjectionState.attempt_count
-                            < settings.WORK_CITATION_PROJECTION_MAX_ATTEMPTS,
-                        ),
-                    )
-                )
-                .order_by(WorkCitationProjectionState.lease_until.asc().nullsfirst(), WorkCitationProjectionState.id)
-                .limit(settings.WORK_CITATION_PROJECTION_BATCH_SIZE)
-            ).scalars()
-        )
-        reservations: list[tuple[int, str]] = []
-        for state in candidates:
-            token = uuid4().hex
-            if claim_run_projection(db, state.run_id, token):
-                reservations.append((state.run_id, token))
-        db.commit()
+    原扫描中的补建缺失 RunState 与 requeue 过期 completed/stale 语义已按设计
+    §10.3 移交后续维护任务，本壳不再执行历史扫描。
+    """
+    from app.geo_monitoring.services.work_citation_projection_dispatch import (
+        kick_work_citation_projection_dispatch,
+    )
 
-    from app.worker.actors.work_tracking import rebuild_run_work_citation_projection
-
-    for index, (run_id, token) in enumerate(reservations):
-        try:
-            rebuild_run_work_citation_projection.send(run_id, token)
-            dispatched += 1
-        except Exception:
-            with session_factory() as db:
-                for pending_id, pending_token in reservations[index:]:
-                    st = _get_state(db, pending_id)
-                    if st is not None and st.dispatch_token == pending_token:
-                        st.status = _PENDING
-                        st.dispatch_token = None
-                        st.lease_until = None
-                db.commit()
-            raise
-    return dispatched
+    return kick_work_citation_projection_dispatch(session_factory)

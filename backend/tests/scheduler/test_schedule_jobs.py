@@ -593,10 +593,14 @@ def test_work_citation_projection_scan_releases_lease_on_send_failure(
         assert state.lease_until is None
 
 
-def test_work_citation_projection_scan_requeues_outdated_completed_state(
+def test_work_citation_projection_scan_leaves_outdated_completed_untouched(
     monkeypatch, session_factory
 ):
-    """P1 回归：版本/事实版本/完整性水位失配的 completed 状态必须被 Scheduler 重新投递。"""
+    """统一 Dispatcher：60 秒扫描不再 requeue 版本失配的 completed 状态。
+
+    requeue/补建语义已按设计 §10.3 移交每日 04:00 维护任务；扫描只派发
+    pending/过期租约/到期可重试候选，completed 状态保持原样。
+    """
     from types import SimpleNamespace
 
     from sqlalchemy import select
@@ -675,22 +679,23 @@ def test_work_citation_projection_scan_requeues_outdated_completed_state(
 
     dispatched = work_citation_projection_scan_callback(session_factory=session_factory)
 
-    assert dispatched == 1
-    assert sent[0][0] == run_id
+    # 版本失配 completed 不属于派发候选：不得投递、不得改状态
+    assert dispatched == 0
+    assert sent == []
     with session_factory() as db:
         state = db.execute(
             select(WorkCitationProjectionState).where(
                 WorkCitationProjectionState.run_id == run_id
             )
         ).scalar_one()
-        assert state.status == "running"
-        assert state.dispatch_token == sent[0][1]
+        assert state.status == "completed"
+        assert state.dispatch_token is None
 
 
-def test_work_citation_projection_scan_does_not_starve_trailing_stale(
+def test_work_citation_projection_scan_does_not_requeue_trailing_stale(
     monkeypatch, session_factory
 ):
-    """P1 回归：前 BATCH_SIZE 个均为当前 completed 时，后续 stale 状态仍须被重建。"""
+    """统一 Dispatcher：60 秒扫描不再重建 stale 状态（移交每日维护）。"""
     from types import SimpleNamespace
 
     from sqlalchemy import select
@@ -802,20 +807,26 @@ def test_work_citation_projection_scan_does_not_starve_trailing_stale(
 
     dispatched = work_citation_projection_scan_callback(session_factory=session_factory)
 
-    # 末尾的 stale 状态被重建（排在最后也未被饿死）
-    assert dispatched == 1
-    assert sent[0][0] == stale_run_id
+    # stale 状态不属于派发候选：不得投递、不得改状态（requeue 移交每日维护）
+    assert dispatched == 0
+    assert sent == []
+    with session_factory() as db:
+        state = db.execute(
+            select(WorkCitationProjectionState).where(
+                WorkCitationProjectionState.run_id == stale_run_id
+            )
+        ).scalar_one()
+        assert state.status == "stale"
 
 
-def test_work_citation_projection_scan_requeues_candidates_beyond_scan_budget(
+def test_work_citation_projection_scan_leaves_requeue_candidates_untouched(
     monkeypatch, session_factory
 ):
-    """P1 回归：当前 completed 状态数超过 scan_budget 时，尾部 stale/失配状态仍须被重建。
+    """统一 Dispatcher：大量「当前」completed 状态存在时，扫描不执行 requeue 补偿。
 
-    BATCH_SIZE=3 → scan_budget=1000：前 1003 个均为「当前」completed 状态时（预算检查
-    在批次间生效，最远可越界扫到 id≈1002），若扫描逐行推进，尾部候选会永久饿死；
-    修复后 SQL 层只筛选真正需要重建的候选（stale 且可发布 / completed 且失配），
-    尾部候选必须仍被重新投递。
+    requeue（stale/版本失配 → pending）已按设计 §10.3 移交每日 04:00 维护任务；
+    60 秒扫描的候选 SQL 只命中 pending/过期租约/到期可重试，尾部 stale 与失配
+    completed 即使存在也必须保持原样，不允许越界扫描与状态改写。
     """
     from types import SimpleNamespace
 
@@ -948,6 +959,13 @@ def test_work_citation_projection_scan_requeues_candidates_beyond_scan_budget(
 
     dispatched = work_citation_projection_scan_callback(session_factory=session_factory)
 
-    # 超过预算的尾部 stale 与版本失配状态均被重建，未被前面的当前状态饿死
-    assert dispatched == 2
-    assert {run_id for run_id, _token in sent} == trailing_run_ids
+    # 尾部 stale 与版本失配 completed 均不属于派发候选：不投递、不改状态
+    assert dispatched == 0
+    assert sent == []
+    with session_factory() as db:
+        statuses = db.execute(
+            select(WorkCitationProjectionState.status).where(
+                WorkCitationProjectionState.run_id.in_(trailing_run_ids)
+            )
+        ).scalars().all()
+        assert sorted(statuses) == ["completed", "stale"]
