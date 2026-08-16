@@ -1,5 +1,30 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-16 优化理由生成移除输出 token 上限
+
+### 变更摘要
+
+优化理由生成不再由业务侧限制 LLM 输出 token 数：删除 `OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS`（原 1200）常量与调用传参，`generate_parsed` 的 `max_tokens` 不再设置（使用模型默认输出预算）。
+
+背景：`deepseek-v4-flash` 为推理模型，`max_tokens` 同时包含思考（reasoning）与最终输出预算。复杂证据分析任务（接近 8 万字符输入 + 1-5 候选原因结构化输出）思考常超 1200 token，输出在思考阶段即被截断（`finish_reason=length`、`content` 为空），经 `empty_content` 误报为"优化理由生成服务不可用"，导致整批 0/N 失败。移除后由模型默认输出预算兜底；输入侧 80,000 字符上限与优化分析 Actor 墙钟时限（默认 1800s）仍为两道护栏。
+
+### 影响范围
+
+- 代码：`geo_generate/services/optimization/reason.py`（不再传 `max_tokens`）；`geo_generate/services/optimization/reason_prompt.py`（删除常量与 `__all__` 条目）；`scripts/evaluate_optimization_reason.py`（同步移除 `max_tokens` 传参）
+- 测试：`test_optimization_reason_generator.py`（断言调用不再限制输出 token）、`test_optimization_reason_prompt.py`（删除常量值断言）
+- 配置：无新增/删除配置项
+- 文档：本文件
+- API / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_optimization_reason_generator.py \
+  backend/tests/geo_generate/test_optimization_reason_prompt.py \
+  backend/tests/geo_generate/test_optimization_analysis_pipeline.py
+```
+
 ## 2026-08-14 骨架组合程序提取与结构化合成
 
 ### 变更摘要

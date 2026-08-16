@@ -9,7 +9,7 @@ from pathlib import Path
 
 VERSIONS_DIR = Path(__file__).parents[3] / "alembic" / "versions"
 SKELETON_GUIDE_JSON_NAME = (
-    "20260813_0044-geo_generate_0008_skeleton_article_guide_json.py"
+    "20260813_0045-geo_generate_0008_skeleton_article_guide_json.py"
 )
 
 

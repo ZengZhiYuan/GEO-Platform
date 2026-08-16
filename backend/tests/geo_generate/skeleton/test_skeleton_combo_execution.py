@@ -798,3 +798,61 @@ def test_two_combos_reuse_process_loop_chromium(db, session_factory, monkeypatch
     assert len(running_loops) == 2
     assert running_loops[0] is running_loops[1]
     assert not running_loops[0].is_closed()
+
+
+def test_combo_task_without_settings_builds_llm_from_global_config(
+    db, session_factory, monkeypatch
+):
+    """回归：actor 无参调用（settings=None）时组合任务须用全局配置构建 synthesize LLM。
+
+    修复前 _cfg(None) 返回空 SimpleNamespace，GenerateLlm.from_settings 访问
+    GEO_GENERATE_LLM_BASE_URL 抛 AttributeError，任务落库 combo_failed。
+    """
+    run, task = _seed_combo(db)
+    captured_cfg: dict[str, Any] = {}
+
+    async def _fake_analyze(
+        **kwargs: Any,
+    ) -> tuple[ComboResult, list[FetchOutcome], list[str]]:
+        combo = kwargs["combo"]
+        allowed = {item.url for item in combo.urls}
+        fetcher = kwargs["fetcher_factory"](
+            runtime=kwargs["runtime"],
+            security_policy=UrlSecurityPolicy(
+                allowed, combo_execution_mod._default_dns_resolver
+            ),
+            http_client=None,
+            allowed_urls=allowed,
+        )
+        outcomes = [
+            await fetcher.fetch_once(
+                item.url, quoted_texts=tuple(item.quoted_texts)
+            )
+            for item in combo.urls
+        ]
+        return _success_result(), outcomes, []
+
+    monkeypatch.setattr(
+        "app.geo_generate.services.skeleton.combo_execution._analyze_combo_async",
+        _fake_analyze,
+    )
+
+    def _fake_from_settings(cls, cfg, **kwargs: Any) -> Any:
+        captured_cfg["cfg"] = cfg
+        return SimpleNamespace(model=FROZEN_AGENT)
+
+    monkeypatch.setattr(
+        "app.geo_generate.services.skeleton.combo_execution.GenerateLlm.from_settings",
+        classmethod(_fake_from_settings),
+    )
+
+    outcome = execute_combo_task(
+        session_factory,
+        task.id,
+        agent_model=object(),
+        fetcher_factory=SuccessFetcher,
+        chromium_provider=lambda: RecordingRuntime(),
+    )
+
+    assert outcome == "succeeded"
+    assert hasattr(captured_cfg["cfg"], "GEO_GENERATE_LLM_BASE_URL")
