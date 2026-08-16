@@ -1,10 +1,16 @@
-"""单组合 Worker：认领、事务外 Agent/抓取、带 fencing 的成功/失败短事务。"""
+"""单组合 Worker：认领、事务外两阶段合成与抓取、带 fencing 的成功/失败短事务。
+
+Stage C 组合算法（SPEC §6/§7/§8）：快照选 N → 只抓入选 → 上下文预算兜底淘汰 →
+两阶段无工具 synthesize（JSON guide_json → Markdown 写作指导）。
+任务化外壳（认领 / lease / 恢复 / 计数 / 终态）保留自骨架分析逐任务化。
+"""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -23,36 +29,74 @@ from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
 from app.geo_generate.agents.fetch_tool import (
     FetchOutcome,
     TieredUrlFetcher,
-    extract_with_trafilatura,
 )
 from app.geo_generate.agents.playwright_runtime import PlaywrightRuntime
 from app.geo_generate.agents.skeleton_agent import (
     ComboInput,
     ComboResult,
     ComboUrlInput,
-    analyze_combo,
-    build_skeleton_chat_model,
+    FetchSummary,
 )
 from app.geo_generate.article_types import get_skeleton_article_type
 from app.geo_generate.models import SkeletonAnalysisRun, SkeletonTask
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.services.error_summary import build_error_summary
-from app.geo_generate.services.prompts import SKELETON_PROMPT_VERSION
+from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
+from app.geo_generate.services.prompts import (
+    SKELETON_SYNTHESIZE_PROMPT_VERSION,
+    build_skeleton_synthesize_json_user_prompt,
+    build_skeleton_synthesize_markdown_user_prompt,
+)
+from app.geo_generate.services.skeleton_context_budget import (
+    fit_urls_to_context_budget,
+)
+from app.geo_generate.services.skeleton_guide_schema import GuideJson
+from app.geo_generate.services.skeleton_selection import select_combo_urls
+from app.geo_generate.services.skeleton_synthesize import synthesize_combo
 from app.geo_monitoring.models import MonitorProject
 
 logger = logging.getLogger(__name__)
 
 FetcherFactory = Callable[..., Any]
 
-_DEFAULT_LEASE_SECONDS = 2100
+_DEFAULT_LEASE_SECONDS = 2700
 _DEFAULT_MAX_ATTEMPTS = 2
-_DEFAULT_MAX_STEPS = 100
+_DEFAULT_SELECT_K = 30
+# 组合级抓取并发上限（与 GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY 对齐；
+# playwright 渲染内部另有自身信号量，此处限制 httpx 主路径并发）
+_DEFAULT_FETCH_CONCURRENCY = 3
 _DEFAULT_FETCH_TIMEOUT = 20
 _DEFAULT_MAX_BYTES = 2_000_000
 _DEFAULT_MAX_CHARS = 8000
+# 上下文预算上限（SPEC §7 暂不开放配置）
+_DEFAULT_MAX_PROMPT_CHARS = 60_000
 
 _DNS_RESOLVER = DohDnsResolver()
+
+# 预算拟合阶段 markdown prompt 的 guide_json 占位：拟合发生在 JSON 阶段产出之前，
+# 用最小合法 GuideJson 近似 prompt 长度（真实 markdown prompt 在合成时带完整
+# guide_json；二者长度量级一致，超规格就淘汰，不影响淘汰正确性）。
+_FIT_GUIDE_JSON: dict[str, Any] = {
+    "schema_version": 1,
+    "title_pattern": {"template": "占位", "examples": ["占位"], "notes": "占位"},
+    "sections": [
+        {
+            "order": 1,
+            "role": "hook",
+            "heading_pattern": "占位",
+            "purpose": "占位",
+            "fill": {
+                "information_types": ["占位"],
+                "sentence_patterns": ["占位"],
+                "evidence_usage": ["占位"],
+            },
+            "citation_hotspot": {"is_hotspot": True, "evidence": "占位"},
+        }
+    ],
+    "overall_fill_guidance": ["占位"],
+    "source_observations": ["占位"],
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,15 +111,20 @@ class _TaskContext:
     run_missing: bool
 
 
-@dataclass
 class _RecordingFetcher:
-    """包装 fetcher，收集 per-URL 台账供落库。"""
+    """包装 fetcher，收集 per-URL 台账供落库；透传 quoted_texts 给内层抽取。"""
 
-    _inner: Any
-    outcomes: list[FetchOutcome] = field(default_factory=list)
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.outcomes: list[FetchOutcome] = []
 
-    async def fetch_once(self, url: str) -> FetchOutcome:
-        outcome = await self._inner.fetch_once(url)
+    async def fetch_once(
+        self,
+        url: str,
+        *,
+        quoted_texts: tuple[str, ...] = (),
+    ) -> FetchOutcome:
+        outcome = await self._inner.fetch_once(url, quoted_texts=quoted_texts)
         self.outcomes.append(outcome)
         return outcome
 
@@ -240,27 +289,179 @@ def _combo_from_snapshot(snapshot: dict) -> ComboInput:
     )
 
 
-def _resolve_agent_model(
-    agent_model: Any | None,
+def _build_synthesize_llm(
+    cfg: Any,
     *,
-    params: dict,
-    settings: Any | None,
-) -> Any:
-    if agent_model is not None:
-        return agent_model
-    frozen_name = str(params.get("agent_model") or "").strip()
-    cfg = settings if settings is not None else SimpleNamespace()
-    overlay = SimpleNamespace(
-        GEO_GENERATE_SKELETON_LLM_MODEL=frozen_name
-        or getattr(cfg, "GEO_GENERATE_SKELETON_LLM_MODEL", ""),
-        GEO_GENERATE_LLM_MODEL=getattr(cfg, "GEO_GENERATE_LLM_MODEL", ""),
-        GEO_GENERATE_LLM_BASE_URL=getattr(cfg, "GEO_GENERATE_LLM_BASE_URL", ""),
-        GEO_GENERATE_LLM_API_KEY=getattr(cfg, "GEO_GENERATE_LLM_API_KEY", ""),
-        GEO_GENERATE_LLM_TIMEOUT_SECONDS=getattr(
-            cfg, "GEO_GENERATE_LLM_TIMEOUT_SECONDS", 120
-        ),
+    run_id: int,
+    project_id: int,
+    tenant_id: int | None,
+) -> GenerateLlm:
+    """骨架组合两阶段合成的默认 LLM：failure_context 携带调用链，生产强制配置。"""
+    from app.core.llm_failure_log import (
+        LLMCallContext,
+        LLMFailureSource,
+        build_llm_failure_sink,
     )
-    return build_skeleton_chat_model(overlay)
+
+    synthesize_context = LLMCallContext.new(
+        source=LLMFailureSource.GEO_GENERATE_SKELETON_SYNTHESIZE,
+        operation="synthesize_combo",
+        biz_type="skeleton_analysis_run",
+        biz_id=str(run_id),
+        project_id=project_id,
+        run_id=run_id,
+        tenant_id=tenant_id,
+    )
+    return GenerateLlm.from_settings(
+        cfg,
+        failure_context=synthesize_context,
+        failure_sink=build_llm_failure_sink(),
+    )
+
+
+def _combo_url_snapshot(item: ComboUrlInput, normalized_url: str) -> dict[str, Any]:
+    """ComboUrlInput → selection 快照 dict（含 selection 需要的全部字段）。"""
+    return {
+        "url": item.url,
+        "normalized_url": normalized_url,
+        "title": item.title,
+        "citation_count": item.citation_count,
+        "ai_platform_counts": dict(item.ai_platform_counts),
+        "quoted_texts": list(item.quoted_texts),
+    }
+
+
+def _build_fetch_summary(outcomes: list[FetchOutcome]) -> FetchSummary:
+    """从真实抓取台账聚合 guide 行 fetch_* 字段（SPEC §6 服务端台账事实）。
+
+    - total = 入选并尝试抓取的 URL 数（fetcher.outcomes 条数，含成功与失败）；
+    - attempted / succeeded / skipped 从 outcome.ok 统计；
+    - method_counts 按 outcome.method 聚合（succeeded 必带 method）。
+    未入选 URL 未尝试（not_attempted），不计入任何计数。
+    """
+    succeeded = sum(1 for outcome in outcomes if outcome.ok)
+    total = len(outcomes)
+    method_counts: dict[str, int] = {}
+    for outcome in outcomes:
+        if outcome.ok and outcome.method:
+            method_counts[outcome.method] = method_counts.get(outcome.method, 0) + 1
+    return FetchSummary(
+        total=total,
+        attempted=total,
+        succeeded=succeeded,
+        skipped=total - succeeded,
+        method_counts=method_counts,
+    )
+
+
+async def _execute_combo_logic(
+    *,
+    snapshot: dict,
+    combo: ComboInput,
+    fetcher: _RecordingFetcher,
+    llm: GenerateLlm,
+    select_k: int,
+    max_attempts: int,
+    max_prompt_chars: int,
+    fetch_concurrency: int = _DEFAULT_FETCH_CONCURRENCY,
+    run_id: int,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> tuple[ComboResult, list[FetchOutcome], list[str]]:
+    """组合事务外执行：选 N → 只抓入选 → 预算淘汰 → 两阶段合成。
+
+    可测中间层：Stage C worker 调用本函数，测试直接注入 stub fetcher / Fake LLM。
+    - 未入选 URL 不抓取（fetch_status 保持 not_attempted，由落库端不改动）。
+    - 抓取失败或正文为空不入 bodies；预算淘汰从低优先级尾部剔除，
+      被淘汰 URL 不标失败（台账仍记抓取成功，不进最终 URL 集）。
+    - 0 最终 URL / JSON invalid_output / 非 retryable LLM 错误均落到
+      ComboResult.status ∈ {succeeded, skipped}（models 约束仅这两态）。
+    - 返回 (result, fetch_outcomes, llm_url_hashes)；llm_url_hashes 为最终
+      参与两阶段 LLM 输入的 URL 的 SHA-256(normalized_url)，供落库反查 id。
+    """
+    normalized_by_url = {
+        str(item["url"]): str(item.get("normalized_url") or item["url"])
+        for item in snapshot.get("urls") or []
+    }
+
+    # 1) 选 N：快照 → select_combo_urls（纯快照，不抓取、不调 LLM）
+    snapshots = select_combo_urls(
+        [
+            _combo_url_snapshot(item, normalized_by_url.get(item.url, item.url))
+            for item in combo.urls
+        ],
+        select_k=select_k,
+    )
+    selected_urls = [snapshot["url"] for snapshot in snapshots]
+
+    # 2) 并发抓入选 URL（信号量限制并发防过载；结果按 URL 落 bodies，
+    #    与完成顺序无关。quoted_texts 透传供正文抽取加权）
+    fetch_semaphore = asyncio.Semaphore(max(1, fetch_concurrency))
+
+    async def _fetch_one(snapshot_item: dict) -> tuple[str, str | None]:
+        url = snapshot_item["url"]
+        async with fetch_semaphore:
+            outcome = await fetcher.fetch_once(
+                url,
+                quoted_texts=tuple(snapshot_item.get("quoted_texts") or ()),
+            )
+        if outcome.ok and outcome.text and outcome.text.strip():
+            return url, outcome.text
+        return url, None
+
+    fetched = await asyncio.gather(*(_fetch_one(item) for item in snapshots))
+    bodies = {url: text for url, text in fetched if text is not None}
+
+    # 3) 预算淘汰：JSON / Markdown 两阶段使用同一最终 URL 集
+    final_urls = fit_urls_to_context_budget(
+        combo.urls,
+        bodies,
+        build_json_prompt=lambda urls: build_skeleton_synthesize_json_user_prompt(
+            combo=combo, urls=urls, bodies=bodies
+        ),
+        build_markdown_prompt=lambda urls: build_skeleton_synthesize_markdown_user_prompt(
+            combo=combo, urls=urls, bodies=bodies, guide_json=GuideJson(**_FIT_GUIDE_JSON)
+        ),
+        max_prompt_chars=max_prompt_chars,
+    )
+
+    # 4) 两阶段合成；非 retryable LLM 错误映射为 skipped（models 仅允许
+    #    succeeded/skipped，SPEC §13「failed 或现有等价失败态」）。
+    #    fetch_summary 用真实抓取台账（含失败），guide 行 fetch_* 保持台账事实。
+    fetch_summary = _build_fetch_summary(list(fetcher.outcomes))
+    try:
+        result = await synthesize_combo(
+            combo=combo,
+            final_urls=final_urls,
+            bodies=bodies,
+            llm=llm,
+            max_attempts=max_attempts,
+            fetch_summary=fetch_summary,
+            sleep=sleep,
+        )
+    except GenerateLlmError as exc:
+        logger.warning(
+            "骨架阶段C组合LLM失败 run_id=%s 域名=%s 类型=%s code=%s "
+            "message=%s 已映射为 skipped/llm_error",
+            run_id,
+            combo.normalized_domain,
+            combo.article_type.code,
+            exc.code,
+            str(exc)[:200],
+        )
+        result = ComboResult(
+            status="skipped",
+            skip_reason="llm_error",
+            markdown=None,
+            fetch_summary=fetch_summary,
+        )
+    llm_url_hashes: list[str] = []
+    if result.status == "succeeded":
+        llm_url_hashes = [
+            _url_hash(normalized_by_url.get(u.url, u.url))
+            for u in final_urls
+        ]
+
+    return result, list(fetcher.outcomes), llm_url_hashes
 
 
 def _normalize_method_counts(raw: dict[str, int] | None) -> dict[str, int]:
@@ -324,8 +525,23 @@ def _guide_row(
     ctx: _TaskContext,
     combo: ComboInput,
     result: ComboResult,
+    model_name: str | None,
+    llm_url_hashes: list[str],
+    url_id_by_hash: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
+    """组装 guide 行；guide_json / llm_input_url_ids 仅 succeeded 时有值。"""
     summary = result.fetch_summary
+    guide_markdown = result.markdown if result.status == "succeeded" else None
+    guide_json = result.guide_json if result.status == "succeeded" else None
+    llm_input_url_ids: list[int] | None = None
+    if result.status == "succeeded" and url_id_by_hash:
+        llm_input_url_ids = [
+            url_id_by_hash[url_hash]
+            for url_hash in llm_url_hashes
+            if url_hash in url_id_by_hash
+        ]
+        if not llm_input_url_ids:
+            llm_input_url_ids = None
     return {
         "run_id": ctx.run_id,
         "project_id": ctx.project_id,
@@ -344,11 +560,11 @@ def _guide_row(
         "fetch_succeeded": summary.succeeded,
         "fetch_skipped": summary.skipped,
         "fetch_method_counts": _normalize_method_counts(summary.method_counts),
-        "guide_markdown": result.markdown if result.status == "succeeded" else None,
-        "model_name": str(ctx.params.get("agent_model") or "").strip() or None,
-        "prompt_version": _params_int(
-            ctx.params, "prompt_version", SKELETON_PROMPT_VERSION
-        ),
+        "guide_markdown": guide_markdown,
+        "guide_json": guide_json,
+        "llm_input_url_ids": llm_input_url_ids,
+        "model_name": model_name,
+        "prompt_version": SKELETON_SYNTHESIZE_PROMPT_VERSION,
     }
 
 
@@ -360,6 +576,8 @@ def _persist_success(
     combo: ComboInput,
     result: ComboResult,
     fetch_outcomes: list[FetchOutcome],
+    llm_url_hashes: list[str],
+    model_name: str | None,
     now: datetime,
 ) -> Literal["succeeded", "skipped"]:
     updates = _fetch_outcome_updates(ctx.snapshot, fetch_outcomes)
@@ -379,7 +597,34 @@ def _persist_success(
             skeleton_repo.bulk_update_fetch_outcomes(
                 db, run_id=ctx.run_id, outcomes=updates
             )
-        skeleton_repo.insert_guides(db, [_guide_row(ctx=ctx, combo=combo, result=result)])
+        # 短事务内反查最终 URL 的 classification id，组装 guide.llm_input_url_ids
+        url_id_by_hash: dict[str, int] = {}
+        if not skipped and llm_url_hashes:
+            url_id_by_hash = skeleton_repo.list_url_classification_ids(
+                db, run_id=ctx.run_id, url_hashes=llm_url_hashes
+            )
+            if len(url_id_by_hash) < len(set(llm_url_hashes)):
+                logger.warning(
+                    "骨架组合反查分类行未全覆盖 run_id=%s task_id=%s "
+                    "请求hash=%d 命中=%d（数据不一致时 llm_input_url_ids 降级）",
+                    ctx.run_id,
+                    ctx.task_id,
+                    len(set(llm_url_hashes)),
+                    len(url_id_by_hash),
+                )
+        skeleton_repo.insert_guides(
+            db,
+            [
+                _guide_row(
+                    ctx=ctx,
+                    combo=combo,
+                    result=result,
+                    model_name=model_name,
+                    llm_url_hashes=llm_url_hashes,
+                    url_id_by_hash=url_id_by_hash,
+                )
+            ],
+        )
         increment_ok = skeleton_repo.atomic_increment_after_combo(
             db,
             run_id=ctx.run_id,
@@ -498,16 +743,20 @@ def _fail_after_claim(
 
 async def _analyze_combo_async(
     *,
+    snapshot: dict,
     combo: ComboInput,
-    model: Any,
+    llm: GenerateLlm,
     runtime: PlaywrightRuntime,
     fetcher_factory: FetcherFactory | None,
-    max_steps: int,
     fetch_timeout: float,
     max_bytes: int,
     max_chars: int,
     run_id: int,
-) -> tuple[ComboResult, list[FetchOutcome]]:
+    select_k: int,
+    max_attempts: int,
+    max_prompt_chars: int,
+    fetch_concurrency: int = _DEFAULT_FETCH_CONCURRENCY,
+) -> tuple[ComboResult, list[FetchOutcome], list[str]]:
     allowed = {item.url for item in combo.urls}
     policy = UrlSecurityPolicy(allowed, _default_dns_resolver)
     timeout = httpx.Timeout(fetch_timeout)
@@ -522,21 +771,23 @@ async def _analyze_combo_async(
         else:
             inner = TieredUrlFetcher(
                 http_client=http_client,
-                extractor=extract_with_trafilatura,
                 playwright_runtime=runtime,
                 security_policy=policy,
                 max_bytes=max_bytes,
                 max_chars=max_chars,
             )
         fetcher = _RecordingFetcher(inner)
-        result = await analyze_combo(
+        return await _execute_combo_logic(
+            snapshot=snapshot,
             combo=combo,
-            model=model,
             fetcher=fetcher,
-            max_steps=max_steps,
+            llm=llm,
+            select_k=select_k,
+            max_attempts=max_attempts,
+            max_prompt_chars=max_prompt_chars,
+            fetch_concurrency=fetch_concurrency,
             run_id=run_id,
         )
-        return result, list(fetcher.outcomes)
 
 
 def execute_combo_task(
@@ -585,32 +836,51 @@ def execute_combo_task(
             )
 
         combo = _combo_from_snapshot(ctx.snapshot)
-        max_steps = _params_int(ctx.params, "agent_max_steps", _DEFAULT_MAX_STEPS)
-        if max_steps < 1:
-            max_steps = _DEFAULT_MAX_STEPS
+        logger.info(
+            "[骨架分析] 组合开始 task_id=%s run_id=%s 域名=%s 类型=%s URL总数=%d",
+            task_id,
+            ctx.run_id,
+            combo.normalized_domain,
+            combo.article_type.code,
+            len(combo.urls),
+        )
+        select_k = _params_int(ctx.params, "select_k", _DEFAULT_SELECT_K)
+        if select_k < 1:
+            select_k = _DEFAULT_SELECT_K
+        max_attempts = _settings_int(cfg, "GEO_GENERATE_LLM_MAX_ATTEMPTS", 3)
+        fetch_concurrency = _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY", _DEFAULT_FETCH_CONCURRENCY
+        )
         fetch_timeout = float(
             _params_int(ctx.params, "fetch_timeout_seconds", _DEFAULT_FETCH_TIMEOUT)
         )
         max_bytes = _params_int(ctx.params, "fetch_max_bytes", _DEFAULT_MAX_BYTES)
         max_chars = _params_int(ctx.params, "fetch_max_chars", _DEFAULT_MAX_CHARS)
-        model = _resolve_agent_model(
-            agent_model, params=ctx.params, settings=settings
+        llm = _build_synthesize_llm(
+            cfg,
+            run_id=ctx.run_id,
+            project_id=ctx.project_id,
+            tenant_id=ctx.tenant_id,
         )
         provider = chromium_provider or (
             lambda: get_process_playwright_runtime(settings)
         )
         runtime = provider()
-        result, fetch_outcomes = run_on_process_loop(
+        result, fetch_outcomes, llm_hashes = run_on_process_loop(
             _analyze_combo_async(
+                snapshot=ctx.snapshot,
                 combo=combo,
-                model=model,
+                llm=llm,
                 runtime=runtime,
                 fetcher_factory=fetcher_factory,
-                max_steps=max_steps,
                 fetch_timeout=fetch_timeout,
                 max_bytes=max_bytes,
                 max_chars=max_chars,
                 run_id=ctx.run_id,
+                select_k=select_k,
+                max_attempts=max_attempts,
+                max_prompt_chars=_DEFAULT_MAX_PROMPT_CHARS,
+                fetch_concurrency=fetch_concurrency,
             )
         )
     except Exception as exc:
@@ -635,6 +905,21 @@ def execute_combo_task(
 
     assert combo is not None
     assert result is not None
+    fetch_summary = result.fetch_summary
+    logger.info(
+        "[骨架分析] 组合执行完成 task_id=%s run_id=%s 域名=%s 类型=%s status=%s "
+        "skip_reason=%s URL总数=%d 最终URL=%d 抓取成功=%d/%d",
+        claimed.task_id,
+        ctx.run_id,
+        combo.normalized_domain,
+        combo.article_type.code,
+        result.status,
+        result.skip_reason,
+        len(combo.urls),
+        len(llm_hashes),
+        fetch_summary.succeeded,
+        fetch_summary.total,
+    )
     try:
         return _persist_success(
             session_factory,
@@ -643,6 +928,8 @@ def execute_combo_task(
             combo=combo,
             result=result,
             fetch_outcomes=fetch_outcomes,
+            llm_url_hashes=llm_hashes,
+            model_name=llm.model,
             now=now,
         )
     except Exception as exc:

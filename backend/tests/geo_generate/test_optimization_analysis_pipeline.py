@@ -7,6 +7,8 @@ import threading
 import time
 from datetime import timedelta
 
+import pytest
+
 from app.core.config import Settings
 from app.core.exceptions import BusinessException
 from app.geo_generate.repositories import optimization_analyses, optimization_issues
@@ -29,6 +31,32 @@ from tests.geo_generate.optimization_analysis_factories import (
 
 
 TENANT_ID = 9
+
+
+@pytest.fixture(autouse=True)
+def _serialize_db_writes(monkeypatch):
+    """StaticPool 单连接被多 session 共享：并发 worker 的独立短事务会交织进
+    同一 SQLite 事务，任一 rollback 会连带丢弃其他线程已提交写入（flaky 根因）。
+    序列化 DB 短事务，对齐 PostgreSQL 独立连接语义；并发生成本身不受影响。"""
+    import app.geo_generate.services.optimization.analysis as opt_mod
+
+    db_lock = threading.Lock()
+
+    def _wrap(name: str) -> None:
+        real = getattr(opt_mod, name)
+
+        def _synced(*args, **kwargs):
+            with db_lock:
+                return real(*args, **kwargs)
+
+        monkeypatch.setattr(opt_mod, name, _synced)
+
+    for _name in (
+        "persist_issue",
+        "_persist_analysis_reason_model",
+        "_delete_persisted_issue",
+    ):
+        _wrap(_name)
 
 
 class FakeReasonGenerator:

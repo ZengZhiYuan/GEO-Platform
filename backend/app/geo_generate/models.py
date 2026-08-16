@@ -607,6 +607,12 @@ class SkeletonArticleGuide(BaseModel):
     fetch_skipped: Mapped[int | None] = mapped_column(Integer)
     fetch_method_counts: Mapped[dict | None] = mapped_column(JSON_VALUE)
     guide_markdown: Mapped[str | None] = mapped_column(Text)
+    # 结构化骨架与填充建议（schema_version=1）；历史行保持 NULL 不回填
+    guide_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
+    # 最终参与 JSON / Markdown 两阶段 LLM 输入的 URL 主键 id 集合
+    llm_input_url_ids: Mapped[list[int] | None] = mapped_column(
+        JSON_VALUE, nullable=True
+    )
     model_name: Mapped[str | None] = mapped_column(String(128))
     prompt_version: Mapped[int] = mapped_column(
         Integer, default=1, server_default="1", nullable=False

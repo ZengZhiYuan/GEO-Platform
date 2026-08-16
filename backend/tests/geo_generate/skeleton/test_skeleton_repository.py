@@ -821,6 +821,25 @@ def _finalize_partial_success_via_tasks(db, *, project_id: int = 1, tenant_id: i
                 "status": "succeeded",
                 "citation_count": 5,
                 "guide_markdown": "# 骨架\n\n可用",
+                "guide_json": {
+                    "schema_version": 1,
+                    "sections": [
+                        {
+                            "order": 1,
+                            "role": "hook",
+                            "heading_pattern": "为什么选择",
+                            "purpose": "开头",
+                            "fill": {
+                                "information_types": ["适用人群"],
+                                "sentence_patterns": ["{人群}最关心的"],
+                                "evidence_usage": ["引用样本"],
+                            },
+                            "citation_hotspot": {"is_hotspot": True, "evidence": "样本"},
+                        }
+                    ],
+                    "overall_fill_guidance": ["按 hook 展开"],
+                    "source_observations": ["样本含关键词"],
+                },
             }
         ],
     )

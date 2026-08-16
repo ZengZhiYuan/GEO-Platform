@@ -29,6 +29,7 @@ from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.services.prompts import SKELETON_PROMPT_VERSION
 from app.geo_generate.services.skeleton.classification import CLASSIFICATION_PROMPT_VERSION
+from app.geo_generate.services.skeleton import combo_execution as combo_execution_mod
 from app.geo_generate.services.skeleton.combo_execution import execute_combo_task
 from app.geo_monitoring.models import MonitorProject
 from tests.geo_generate.skeleton.test_playwright_runtime import FakePlaywrightFactory
@@ -303,7 +304,9 @@ class SuccessFetcher:
         self.security_policy = security_policy
         self.calls: list[str] = []
 
-    async def fetch_once(self, url: str) -> FetchOutcome:
+    async def fetch_once(
+        self, url: str, *, quoted_texts: tuple[str, ...] = ()
+    ) -> FetchOutcome:
         self.calls.append(url)
         if self.runtime is not None and self.security_policy is not None:
             await self.runtime.render_html(url, security_policy=self.security_policy)
@@ -328,20 +331,38 @@ class RecordingRuntime:
 def _install_analyze(monkeypatch, *, result: ComboResult | None = None, raise_exc=None):
     captured: dict[str, Any] = {}
 
-    async def _fake_analyze(**kwargs: Any) -> ComboResult:
+    async def _fake_analyze(**kwargs: Any) -> tuple[ComboResult, list[FetchOutcome], list[str]]:
         captured["kwargs"] = kwargs
-        fetcher = kwargs["fetcher"]
         combo = kwargs["combo"]
         if raise_exc is not None:
             raise raise_exc
+        allowed = {item.url for item in combo.urls}
+        policy = UrlSecurityPolicy(allowed, combo_execution_mod._default_dns_resolver)
+        fetcher_factory = kwargs["fetcher_factory"]
+        assert fetcher_factory is not None
+        fetcher = fetcher_factory(
+            runtime=kwargs["runtime"],
+            security_policy=policy,
+            http_client=None,
+            allowed_urls=allowed,
+        )
+        outcomes: list[FetchOutcome] = []
         for item in combo.urls:
-            await fetcher.fetch_once(item.url)
+            outcome = await fetcher.fetch_once(
+                item.url, quoted_texts=tuple(item.quoted_texts)
+            )
+            outcomes.append(outcome)
         assert result is not None
-        return result
+        return result, outcomes, []
 
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.combo_execution.analyze_combo",
+        "app.geo_generate.services.skeleton.combo_execution._analyze_combo_async",
         _fake_analyze,
+    )
+    # 组合执行已被 stub，synthesize LLM 仅作为 model_name 来源注入，避免无配置报错
+    monkeypatch.setattr(
+        "app.geo_generate.services.skeleton.combo_execution._build_synthesize_llm",
+        lambda *args, **kwargs: SimpleNamespace(model=FROZEN_AGENT),
     )
     return captured
 
@@ -378,8 +399,8 @@ def test_execute_combo_task_success_writes_fetch_guide_and_finalizes(
     )
 
     assert outcome == "succeeded"
-    assert captured["kwargs"]["max_steps"] == 7
-    assert captured["kwargs"]["model"] is not None
+    assert captured["kwargs"]["fetch_timeout"] == 11
+    assert captured["kwargs"]["llm"] is not None
     rows = _classifications(db, run.id)
     assert len(rows) == 1
     assert rows[0].fetch_status == "succeeded"

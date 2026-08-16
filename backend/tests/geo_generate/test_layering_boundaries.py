@@ -21,10 +21,14 @@ def test_skeleton_agent_prompt_single_source():
     assert "def build_skeleton_system_prompt" in prompts_src, (
         "骨架 Agent Prompt 构建函数应定义在 services/prompts.py"
     )
-    agent_src = (GEO_GENERATE_ROOT / "agents" / "skeleton_agent.py").read_text(encoding="utf-8")
-    assert "geo_generate.services.prompts" in agent_src, (
-        "skeleton_agent 应从 services.prompts 导入骨架 Prompt"
-    )
+    # ReAct 组合路径删除后 skeleton_agent 不再消费骨架 Prompt（组合由
+    # skeleton.combo_execution 接线）；守护意图不变：agents/ 下不得出现
+    # 骨架 Prompt 构建函数定义。
+    for path in (GEO_GENERATE_ROOT / "agents").glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        assert "def build_skeleton_system_prompt" not in text, (
+            f"骨架 Agent Prompt 构建函数不得定义在 agents/: {path.name}"
+        )
 
 
 def test_schemas_do_not_import_services():

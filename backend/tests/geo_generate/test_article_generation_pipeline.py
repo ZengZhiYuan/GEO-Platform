@@ -155,6 +155,34 @@ def _seed_usable_guide(
             status="succeeded",
             citation_count=1,
             guide_markdown=guide_markdown,
+            # 新生成链路要求同时具备非空 guide_json 与 guide_markdown
+            guide_json={
+                "schema_version": 1,
+                "title_pattern": {
+                    "template": "{主题}攻略",
+                    "examples": ["示例标题"],
+                    "notes": "标题包含核心关键词",
+                },
+                "sections": [
+                    {
+                        "order": 1,
+                        "role": "hook",
+                        "heading_pattern": "为什么选择{主题}",
+                        "purpose": "开头制造吸引力",
+                        "fill": {
+                            "information_types": ["适用人群"],
+                            "sentence_patterns": ["{人群}最关心的{话题}"],
+                            "evidence_usage": ["引用样本使用体验"],
+                        },
+                        "citation_hotspot": {
+                            "is_hotspot": True,
+                            "evidence": "样本都提到{要点}",
+                        },
+                    }
+                ],
+                "overall_fill_guidance": ["按 hook 展开全文"],
+                "source_observations": ["样本标题均含关键词"],
+            },
         )
     )
     db.flush()

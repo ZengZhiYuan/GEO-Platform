@@ -15,7 +15,7 @@ NOW = datetime(2026, 8, 13, 12, 0, 0)
 WINDOW_START = datetime(2026, 7, 9)
 WINDOW_END = datetime(2026, 8, 9)
 CLASSIFY_LEASE = timedelta(seconds=1200)
-COMBO_LEASE = timedelta(seconds=2100)
+COMBO_LEASE = timedelta(seconds=2700)
 RETRY = timedelta(seconds=60)
 
 

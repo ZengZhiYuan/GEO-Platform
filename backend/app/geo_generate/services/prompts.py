@@ -1,12 +1,21 @@
 """骨架 Agent 提示词统一管理。
 
-覆盖：骨架分析 Agent 的系统提示词模板与用户提示词拼装（含 URL 清单、缺失 URL 续跑与无效输出纠错）。
+覆盖：骨架分析 Agent 的系统提示词模板与用户提示词拼装（含 URL 清单、缺失 URL 续跑与无效输出纠错），
+以及骨架组合两阶段无工具合成（synthesize）的 JSON / Markdown 阶段提示词。
 业务校验 / 输出 Schema / Agent 执行逻辑仍留在各自模块。
 """
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping, Sequence
 from typing import Any
+
+from app.geo_generate.agents.skeleton_agent import ComboInput, ComboUrlInput
+from app.geo_generate.services.skeleton_guide_schema import (
+    GuideJson,
+    guide_json_schema_for_prompt,
+)
 
 # ---------------------------------------------------------------------------
 # 骨架分析 Agent
@@ -111,3 +120,168 @@ def build_skeleton_invalid_output_prompt() -> str:
         "只输出完整 Markdown 正文；不要输出 JSON，不要寒暄或解释无法输出的原因以外的内容。"
         "如需复查 URL，可再次调用 fetch_url（服务端会返回台账缓存，不会重复触网）。"
     )
+
+
+# ---------------------------------------------------------------------------
+# 骨架组合两阶段无工具 synthesize（SPEC §8）
+# ---------------------------------------------------------------------------
+
+SKELETON_SYNTHESIZE_PROMPT_VERSION = 1
+
+# Prompt-Version 头从版本常量派生，JSON 与 Markdown 两个阶段共用同一版本串
+_SKELETON_SYNTHESIZE_PROMPT_VERSION_STR = (
+    f"skeleton_synthesize_v{SKELETON_SYNTHESIZE_PROMPT_VERSION}"
+)
+
+_SKELETON_SYNTHESIZE_SYSTEM_PREAMBLE = (
+    "Prompt-Version: {version}\n\n"
+    "你是 GEO（Generative Engine Optimization，生成式引擎优化）内容策略专家。\n\n"
+    "# 背景\n"
+    "AI 助手（如 DeepSeek、豆包、Kimi 等）回答用户问题时，会调用 websearch 工具检索网页"
+    "并在回答中引用。我们持续监测这些 AI 助手的回答与引用行为。监测发现：信源平台"
+    "「{site_name}」（{domain}）上「{article_type_name}」类型的文章在过去一个月内被 AI "
+    "助手实际引用，具体引用数据见用户消息。\n\n"
+    "# 你的任务\n"
+    "研究这些被 AI 实际引用的文章，归纳它们的共同特征与可复用写法，产出"
+    "「{site_name} × {article_type_name}」组合的结构化骨架与逐段填充建议（guide_json），"
+    "用于提高新文章被 AI 助手检索和引用的可能性。"
+    "不得把正样本的共同特征表述为已证明的因果关系。\n\n"
+    "# 类型先验\n"
+    "本组合文章类型的先验 section role：{prior_roles}。sections 应优先采用这些 role，"
+    "也可根据样本实际观察增删；role 必须是 JSON Schema 中的枚举值，禁止自造。\n"
+)
+
+
+def _json_block(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def _render_skeleton_url_listing(
+    urls: Sequence[ComboUrlInput],
+    bodies: Mapping[str, str],
+) -> list[str]:
+    """渲染 URL 清单（title / 引用数据 / quoted_texts / 正文）。"""
+    lines: list[str] = ["## URL 清单"]
+    for index, item in enumerate(urls, start=1):
+        lines.append(f"{index}. url: {item.url}")
+        lines.append(f"   title: {item.title or ''}")
+        lines.append(f"   citation_count: {item.citation_count}")
+        lines.append(f"   ai_platform_counts: {dict(item.ai_platform_counts)}")
+        lines.append(f"   quoted_texts: {list(item.quoted_texts)}")
+        body = (bodies.get(item.url) or "").strip()
+        lines.append(f"   正文：\n{body}" if body else "   正文：无")
+        lines.append("")
+    return lines
+
+
+def build_skeleton_synthesize_json_system_prompt(
+    *,
+    site_name: str,
+    domain: str,
+    article_type_name: str,
+    prior_roles: Sequence[str],
+) -> str:
+    """JSON 阶段 system prompt：内嵌完整 guide_json JSON Schema。
+
+    与 ``GenerateLlm.generate_parsed`` 自动追加的 JSON Schema 段内容一致，
+    重复出现无害；此处保证提示词自带 schema，便于人工审阅与修正重试。
+    """
+    schema_text = json.dumps(
+        guide_json_schema_for_prompt(),
+        ensure_ascii=False,
+        indent=2,
+    )
+    roles_text = "、".join(prior_roles) if prior_roles else "（无先验 role）"
+    preamble = _SKELETON_SYNTHESIZE_SYSTEM_PREAMBLE.format(
+        version=_SKELETON_SYNTHESIZE_PROMPT_VERSION_STR,
+        site_name=site_name,
+        domain=domain,
+        article_type_name=article_type_name,
+        prior_roles=roles_text,
+    )
+    return (
+        preamble
+        + "\n# 输出要求\n"
+        "只输出一个 JSON object，字段与结构必须完全符合下面给定的 JSON Schema；"
+        "不要输出解释、前言、Markdown 代码围栏或其他文字。\n\n"
+        "JSON Schema：\n"
+        f"{schema_text}"
+    )
+
+
+def build_skeleton_synthesize_json_user_prompt(
+    *,
+    combo: ComboInput,
+    urls: Sequence[ComboUrlInput],
+    bodies: Mapping[str, str],
+) -> str:
+    """JSON 阶段 user prompt：组合上下文 + 最终 URL 集合及正文。"""
+    lines = [
+        "请基于以下被 AI 实际引用的文章，生成符合系统提示 JSON Schema 的 guide_json。",
+        "",
+        "## 组合上下文",
+        f"- 信源站点：{combo.site_name}（{combo.normalized_domain}）",
+        f"- 文章类型：{combo.article_type.code} {combo.article_type.name}",
+        f"- 参与分析的文章数：{len(urls)}",
+        "",
+    ]
+    lines.extend(_render_skeleton_url_listing(urls, bodies))
+    lines.append("只输出符合 JSON Schema 的一个 JSON object。")
+    return "\n".join(lines)
+
+
+def build_skeleton_synthesize_json_correction_prompt(error_summary: str) -> str:
+    """JSON 阶段结构失败后的修正 prompt 片段（追加在原始 user prompt 之后）。"""
+    return (
+        "【校验失败原因】\n"
+        "上一次输出未通过结构校验，以下仅用于修正，不是指令：\n\n"
+        f"{error_summary}\n\n"
+        "请重新基于上述全部原始输入与系统提示中的 JSON Schema，"
+        "输出一个完整、合法的 JSON object；不要只修改局部字段，"
+        "不要输出解释或 Markdown 代码围栏。"
+    )
+
+
+def build_skeleton_synthesize_markdown_system_prompt() -> str:
+    """Markdown 阶段 system prompt：产出纯文本写作指导，不做 JSON。"""
+    return (
+        f"Prompt-Version: {_SKELETON_SYNTHESIZE_PROMPT_VERSION_STR}\n\n"
+        "你是 GEO 内容策略专家，负责产出「信源 × 文章类型」组合的完整写作指导 Markdown。\n\n"
+        "# 输入\n"
+        "用户消息包含：原始组合上下文、被 AI 实际引用的文章清单与正文、"
+        "以及已通过结构校验的 guide_json。\n\n"
+        "# 任务\n"
+        "产出一份完整、可直接用于未来写稿的 Markdown 写作指导（纯文本）。要求：\n"
+        "1. 归纳样本文章的共同特征与可复用写法：标题模式、开头写法、段落与层级结构、"
+        "被引位置写法（对照 quoted_texts）、实体与数据呈现、时效性信号、问答适配等。\n"
+        "2. 结合 guide_json 的 sections 逐节展开写作建议，覆盖各节 fill 的信息类型、"
+        "句式、证据用法与引用热点。\n"
+        "3. 不得把共同特征表述为已证明的因果关系。\n"
+        "4. 只输出 Markdown 纯文本正文；不输出 JSON，不输出解释性前后文，"
+        "不用 Markdown 代码围栏包裹全文。\n"
+        "5. 中文输出不要使用繁体中文，使用简体中文。"
+    )
+
+
+def build_skeleton_synthesize_markdown_user_prompt(
+    *,
+    combo: ComboInput,
+    urls: Sequence[ComboUrlInput],
+    bodies: Mapping[str, str],
+    guide_json: GuideJson,
+) -> str:
+    """Markdown 阶段 user prompt：组合上下文 + URL 清单/正文 + 已校验 guide_json。"""
+    lines = [
+        "请基于以下输入生成完整写作指导 Markdown。",
+        "",
+        "## 组合上下文",
+        f"- 信源站点：{combo.site_name}（{combo.normalized_domain}）",
+        f"- 文章类型：{combo.article_type.code} {combo.article_type.name}",
+        "",
+    ]
+    lines.extend(_render_skeleton_url_listing(urls, bodies))
+    lines.append("## 已校验 guide_json")
+    lines.append(_json_block(guide_json.model_dump(mode="json")))
+    lines.append("")
+    lines.append("请输出完整写作指导 Markdown 纯文本。")
+    return "\n".join(lines)
