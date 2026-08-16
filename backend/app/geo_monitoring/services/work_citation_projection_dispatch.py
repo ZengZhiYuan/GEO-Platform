@@ -297,42 +297,34 @@ def _collect_dispatches(
 
 
 def _recover_barriers(db: Session, settings, now: datetime) -> None:
-    """回收/续租全部激活屏障：RunState 缺失或终态（completed/stale/failed）→
-    token CAS 释放；pending/dispatched/running → 续租并保留 token。
+    """回收/续租全部激活屏障（设计 §6.4 解除语义，与 brief Step 2「租约过期均解除」一致）。
 
-    60 秒恢复语义：屏障租约随每次 kick 刷新，崩溃恢复后仍能继续排空等待。
+    - barrier 租约过期 → token CAS 解除（CAS 先核对 run_state_id + token 与真实
+      RunState，旧 token 永不解除新屏障）；
+    - RunState 为 failed（退避/可重试/终态）、completed、stale 或缺失 → 解除
+      （退避期间不保持屏障，同项目新 Works 可派发；重试到期后由认领循环重建）；
+    - 仅 RunState 为 pending/dispatched/running 且 barrier 租约仍有效 → 续租并
+      保留 token（排空→dispatch 周期内 token 连续性由本分支保证）。
+
+    注：``run_barrier_run_state_id`` 存的是 MonitorRun 主键 run_id（非状态行 PK）；
+    Task 5 Actor 的 §9.3 交叉核对以 run_id 匹配真实 RunState。
     """
     target = WorkCitationProjectProjectionState
     batch = _setting(settings, "WORK_CITATION_PROJECTION_BATCH_SIZE")
-    max_attempts = _setting(settings, "WORK_CITATION_PROJECTION_MAX_ATTEMPTS")
     rows = db.execute(
         select(target).where(target.run_barrier_active.is_(True)).limit(batch)
     ).scalars().all()
     for row in rows:
-        run_row = db.execute(
-            select(
-                WorkCitationProjectionState.status,
-                WorkCitationProjectionState.attempt_count,
-            ).where(
+        run_status = db.execute(
+            select(WorkCitationProjectionState.status).where(
                 WorkCitationProjectionState.run_id == row.run_barrier_run_state_id
             )
-        ).first()
-        run_status = None if run_row is None else run_row[0]
-        terminal = (
-            run_status is None
-            or run_status in (_COMPLETED, _STALE)
-            or (
-                run_status == _FAILED
-                and int(run_row[1]) >= max_attempts
-            )
+        ).scalar_one_or_none()
+        lease_valid = (
+            row.run_barrier_lease_until is not None
+            and store_to_utc(row.run_barrier_lease_until) > now
         )
-        if terminal:
-            # 成功 / 终态失败 / RunState 缺失：token CAS 解除屏障
-            _release_barrier(
-                db, row.project_id, row.run_barrier_run_state_id, row.run_barrier_token
-            )
-        else:
-            # pending / dispatched / running / 可重试 failed：续租并保留 token
+        if run_status in (_PENDING, _DISPATCHED, _RUNNING) and lease_valid:
             lease = now + timedelta(
                 seconds=_setting(settings, "WORK_CITATION_PROJECTION_RUN_BARRIER_LEASE_SECONDS")
             )
@@ -345,6 +337,10 @@ def _recover_barriers(db: Session, settings, now: datetime) -> None:
                 )
                 .values(run_barrier_lease_until=lease)
                 .execution_options(synchronize_session=False)
+            )
+        else:
+            _release_barrier(
+                db, row.project_id, row.run_barrier_run_state_id, row.run_barrier_token
             )
 
 
@@ -409,6 +405,12 @@ def _renew_or_takeover_barrier(
     if token is not None:
         return str(token)
 
+    # 接管分支（新 token）：_recover_barriers 先于本循环执行——活跃且租约有效的
+    # 屏障已被续租，本分支不会命中「同 Run 租约有效」的过期情形；租约过期或 Run
+    # 状态不合（failed/终态/缺失）的屏障已被 token CAS 解除，其他 Run 的屏障已被
+    # _barrier_guarded_by_other_run 过滤。因此此处仅剩 fresh 路径（屏障从未建立、
+    # 已解除或无行）；跨退避重建屏障也走此分支，符合 §6.4「解除后待下次可重试
+    # 再建立」，token 连续性只需存在于单次排空→dispatch 周期内。
     fresh_token = uuid4().hex
     values = {
         "project_id": project_id,

@@ -479,6 +479,9 @@ class TestActivityCapAndQuotas:
         for thread in threads:
             thread.join()
 
+        # 确定性说明：进程锁贯穿「认领+提交」，未抢到锁的 kick 直接返回 0；
+        # 抢到锁的 kick 提交后，后续 kick 的活动计数观察到 8 个 active，
+        # 因此总和恒等于 8（并发 kick 永不超额认领）。
         assert sum(results) == 8
         assert _active_count(session_factory, _FROZEN) == 8
         assert all(count <= 8 for count in results)
@@ -752,9 +755,11 @@ class TestP0Barrier:
         project_state = _barrier_state(session_factory, project.id)
         assert project_state.run_barrier_active is False
 
-    def test_expired_barrier_renewed_when_run_state_still_pending(
+    def test_expired_barrier_released_and_reestablished_for_candidate_run(
         self, db, session_factory, monkeypatch
     ):
+        """租约过期 → 恢复阶段先 token CAS 解除；Run 仍为 P0 候选时认领循环以
+        新 token 重建屏障（跨周期重建 token 符合 §6.4，单次排空→dispatch 内连续）。"""
         _install_settings(monkeypatch)
         project = _make_project(db)
         work = _make_work(db, project.id)
@@ -772,7 +777,7 @@ class TestP0Barrier:
             work_sender=_noop_work_sender,
         )
         first_token = _barrier_state(session_factory, project.id).run_barrier_token
-        # 屏障租约过期（Worker 崩溃后恢复场景），RunState 仍 pending
+        # 屏障租约过期（Scheduler 崩溃后恢复场景），RunState 仍 pending
         with session_factory() as s:
             s.execute(
                 update(WorkCitationProjectProjectionState)
@@ -782,17 +787,157 @@ class TestP0Barrier:
             )
             s.commit()
 
+        later = _FROZEN + timedelta(seconds=60)
         dispatched = _dispatch(
             session_factory,
             run_sender=_noop_run_sender,
             work_sender=_noop_work_sender,
+            now=later,
         )
 
         assert dispatched == 0
         project_state = _barrier_state(session_factory, project.id)
         assert project_state.run_barrier_active is True
-        assert project_state.run_barrier_token == first_token
-        assert store_to_utc(project_state.run_barrier_lease_until) > _FROZEN
+        assert project_state.run_barrier_token != first_token
+        assert store_to_utc(project_state.run_barrier_lease_until) == later + timedelta(
+            seconds=360
+        )
+
+    def test_retryable_failed_run_releases_barrier_and_unblocks_same_project_works(
+        self, db, session_factory, monkeypatch
+    ):
+        """退避窗口内的可重试 failed 不得保持屏障：同项目新 Works 可立即派发。"""
+        _install_settings(monkeypatch)
+        project = _make_project(db)
+        work_a = _make_work(db, project.id, url="https://example.com/backoff-a")
+        _simulate_claim(
+            db,
+            _work_state(db, project.id, work_a.id, status="pending"),
+            "work-a",
+            lease_until=_FROZEN + timedelta(hours=1),
+        )
+        _run_state(db, project.id, 9921)
+        db.commit()
+        _dispatch(
+            session_factory,
+            run_sender=_noop_run_sender,
+            work_sender=_noop_work_sender,
+        )
+        # Run 进入退避：attempt 未耗尽、next_retry_at 在未来；同项目 Work 排空
+        with session_factory() as s:
+            s.execute(
+                update(WorkCitationProjectionState)
+                .where(WorkCitationProjectionState.run_id == 9921)
+                .values(
+                    status="failed",
+                    attempt_count=1,
+                    next_retry_at=_FROZEN + timedelta(seconds=300),
+                    lease_until=None,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            s.execute(
+                update(WorkCitationWorkProjectionState)
+                .where(WorkCitationWorkProjectionState.work_id == work_a.id)
+                .values(status="completed", lease_until=None)
+                .execution_options(synchronize_session=False)
+            )
+            s.commit()
+        new_work = _make_work(db, project.id, url="https://example.com/backoff-b")
+        _work_state(db, project.id, new_work.id, priority=1)
+        db.commit()
+
+        work_sent: list = []
+        dispatched = _dispatch(
+            session_factory,
+            run_sender=_noop_run_sender,
+            work_sender=lambda wid, gen, token: work_sent.append((wid, gen, token)),
+            now=_FROZEN + timedelta(seconds=60),
+        )
+
+        assert dispatched == 1
+        assert [wid for wid, _gen, _token in work_sent] == [new_work.id]
+        project_state = _barrier_state(session_factory, project.id)
+        assert project_state.run_barrier_active is False
+        with session_factory() as s:
+            run_state = s.execute(
+                select(WorkCitationProjectionState).where(
+                    WorkCitationProjectionState.run_id == 9921
+                )
+            ).scalar_one()
+            assert run_state.status == "failed"
+
+    def test_barrier_reestablished_when_retryable_failed_becomes_due(
+        self, db, session_factory, monkeypatch
+    ):
+        """退避到期后：恢复阶段已解除屏障 → 认领循环以新 token 重建并派发 Run。"""
+        _install_settings(monkeypatch)
+        project = _make_project(db)
+        work_a = _make_work(db, project.id, url="https://example.com/due-a")
+        _simulate_claim(
+            db,
+            _work_state(db, project.id, work_a.id, status="pending"),
+            "work-a",
+            lease_until=_FROZEN + timedelta(hours=1),
+        )
+        _run_state(db, project.id, 9922)
+        db.commit()
+        _dispatch(
+            session_factory,
+            run_sender=_noop_run_sender,
+            work_sender=_noop_work_sender,
+        )
+        first_token = _barrier_state(session_factory, project.id).run_barrier_token
+        with session_factory() as s:
+            s.execute(
+                update(WorkCitationProjectionState)
+                .where(WorkCitationProjectionState.run_id == 9922)
+                .values(
+                    status="failed",
+                    attempt_count=1,
+                    next_retry_at=_FROZEN + timedelta(seconds=300),
+                    lease_until=None,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            s.execute(
+                update(WorkCitationWorkProjectionState)
+                .where(WorkCitationWorkProjectionState.work_id == work_a.id)
+                .values(status="completed", lease_until=None)
+                .execution_options(synchronize_session=False)
+            )
+            s.commit()
+
+        # 退避窗口内：屏障解除且不再重建（Run 非候选）
+        _dispatch(
+            session_factory,
+            run_sender=_noop_run_sender,
+            work_sender=_noop_work_sender,
+            now=_FROZEN + timedelta(seconds=60),
+        )
+        assert _barrier_state(session_factory, project.id).run_barrier_active is False
+
+        # 到期后：重建屏障并以屏障 token 派发 Run
+        run_sent: list = []
+        dispatched = _dispatch(
+            session_factory,
+            run_sender=lambda rid, token: run_sent.append((rid, token)),
+            work_sender=_noop_work_sender,
+            now=_FROZEN + timedelta(seconds=301),
+        )
+        assert dispatched == 1
+        assert len(run_sent) == 1
+        project_state = _barrier_state(session_factory, project.id)
+        assert project_state.run_barrier_active is True
+        assert project_state.run_barrier_token != first_token
+        with session_factory() as s:
+            run_state = s.execute(
+                select(WorkCitationProjectionState).where(
+                    WorkCitationProjectionState.run_id == 9922
+                )
+            ).scalar_one()
+            assert run_state.status == "dispatched"
+            assert run_state.dispatch_token == project_state.run_barrier_token
 
     def test_old_token_cannot_release_new_barrier(
         self, db, session_factory, monkeypatch
@@ -926,6 +1071,8 @@ class TestSendFailureRecovery:
             assert run_state.status == "pending"
             assert run_state.dispatch_token is None
             assert run_state.lease_until is None
+            # 恢复不消耗执行尝试次数：dispatched 阶段不递增 attempt_count
+            assert run_state.attempt_count == 0
             project_state = _barrier_state(session_factory, project.id)
             assert project_state.run_barrier_active is False
             assert project_state.run_barrier_token is None
