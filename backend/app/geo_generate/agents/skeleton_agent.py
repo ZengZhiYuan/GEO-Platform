@@ -70,32 +70,10 @@ def build_skeleton_chat_model(settings: Any) -> ChatOpenAI:
     )
 
 
-async def analyze_combo(
-    *,
-    combo: ComboInput,
-    model: Any,
-    fetcher: Any,
-    max_steps: int,
-    run_id: int | None = None,
-    **kwargs: Any,
-) -> ComboResult:
-    """组合分析入口（已废弃）。
-
-    ReAct 路径与占位均已删除。Stage C 组合由
-    ``skeleton.combo_execution`` 直接接线两阶段 synthesize，
-    本函数保留仅为避免旧引用破损，调用即报错。
-    """
-    raise NotImplementedError(
-        "analyze_combo 已废弃：ReAct 组合路径已删除，请使用 "
-        "skeleton.combo_execution / services.skeleton_synthesize.synthesize_combo"
-    )
-
-
 __all__ = [
     "ComboInput",
     "ComboResult",
     "ComboUrlInput",
     "FetchSummary",
-    "analyze_combo",
     "build_skeleton_chat_model",
 ]

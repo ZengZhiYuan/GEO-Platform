@@ -1,25 +1,20 @@
-"""骨架 Agent 模块：数据结构契约与兼容占位（ReAct 已移除；Task 10 接线 synthesize）。
+"""骨架 Agent 模块：数据结构契约（ReAct 已移除；Task 10 接线 synthesize）。
 
-覆盖：analyze_combo 在 Task 10 接线前保持占位显式失败；ComboInput /
-ComboUrlInput / FetchSummary / ComboResult 数据结构契约；模块源码不再
-包含 LangChain ReAct 工具路径；两阶段 synthesize_combo 可从
+覆盖：ComboInput / ComboUrlInput / FetchSummary / ComboResult 数据结构契约；
+模块源码不再包含 LangChain ReAct 工具路径；两阶段 synthesize_combo 可从
 services.skeleton_synthesize 导出。
 """
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 from pathlib import Path
-
-import pytest
 
 from app.geo_generate.agents.skeleton_agent import (
     ComboInput,
     ComboResult,
     ComboUrlInput,
     FetchSummary,
-    analyze_combo,
 )
 from app.geo_generate.services.prompts import (
     SKELETON_PROMPT_VERSION,
@@ -53,21 +48,6 @@ def combo(*urls: str) -> ComboInput:
             for url in urls
         ],
     )
-
-
-def test_analyze_combo_placeholder_raises_not_implemented() -> None:
-    """ReAct 组合路径已移除；Task 10 接线前调用必须显式失败。"""
-
-    async def _run() -> None:
-        with pytest.raises(NotImplementedError):
-            await analyze_combo(
-                combo=combo(URL_A),
-                model=object(),
-                fetcher=object(),
-                max_steps=1,
-            )
-
-    asyncio.run(_run())
 
 
 def test_combo_input_dataclass_fields() -> None:
