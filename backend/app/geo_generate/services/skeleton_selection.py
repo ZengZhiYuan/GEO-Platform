@@ -62,6 +62,10 @@ def combo_url_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
 
     公开导出供预算淘汰（skeleton_context_budget）复用，
     保证淘汰顺序与选择排序一致（单一事实来源）。
+
+    入参来自 combo 快照（Stage B 分类行聚合，数值字段由分类阶段
+    确定性写入）；对 citation_count 直接 int() 不做防御，异常值
+    会让组合失败并落入基础设施失败路径，属可控失败。
     """
     citation_count = item.get("citation_count") or 0
     platforms = item.get("ai_platform_counts") or {}

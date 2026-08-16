@@ -298,6 +298,7 @@ def _run_execute(
     llm: FakeLlm,
     max_prompt_chars: int = 1_000_000,
     max_attempts: int = 3,
+    fetch_concurrency: int = combo_mod._DEFAULT_FETCH_CONCURRENCY,
     run_id: int = 1,
 ) -> tuple[Any, list[FetchOutcome], list[str]]:
     return asyncio.run(
@@ -309,6 +310,7 @@ def _run_execute(
             select_k=select_k,
             max_attempts=max_attempts,
             max_prompt_chars=max_prompt_chars,
+            fetch_concurrency=fetch_concurrency,
             run_id=run_id,
             sleep=_noop_sleep,
         )
@@ -375,6 +377,38 @@ def _fetch_success(url: str) -> FetchOutcome:
 # ---------------------------------------------------------------------------
 # 测试用例
 # ---------------------------------------------------------------------------
+
+
+def test_concurrent_fetch_respects_semaphore_and_fetches_all_selected():
+    """并发抓取受 fetch_concurrency 信号量限制；全部入选 URL 均抓取并进入 bodies。"""
+    urls = [
+        _cited(f"https://example.com/{i}", citation_count=10 - i)
+        for i in range(1, 5)
+    ]
+    combo, snapshot = _combo_and_snapshot(urls)
+    gauge = {"active": 0, "peak": 0}
+
+    async def _gauge_fetch(url: str, *, quoted_texts: tuple[str, ...] = ()) -> FetchOutcome:
+        gauge["active"] += 1
+        gauge["peak"] = max(gauge["peak"], gauge["active"])
+        await asyncio.sleep(0.01)
+        gauge["active"] -= 1
+        return _fetch_success(url)
+
+    fetcher = _RecordingFetcher(SimpleNamespace(fetch_once=_gauge_fetch))
+    result, fetch_outcomes, llm_url_hashes = _run_execute(
+        combo,
+        snapshot,
+        select_k=4,
+        fetcher=fetcher,
+        llm=FakeLlm(),
+        fetch_concurrency=2,
+    )
+
+    assert gauge["peak"] == 2, "并发峰值应受信号量限制"
+    assert len(fetch_outcomes) == 4, "全部入选 URL 均应抓取"
+    assert len(llm_url_hashes) == 4, "全部 URL 均应进入最终 LLM 输入"
+    assert result.status == "succeeded"
 
 
 def test_unselected_url_not_attempted(db, session_factory, project, run):

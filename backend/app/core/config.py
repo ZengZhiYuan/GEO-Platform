@@ -481,10 +481,12 @@ class Settings(BaseSettings):
         default=900, gt=0
     )
     GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS: int = Field(default=1200, gt=0)
+    # 组合最坏预算：抓取（30 URL / 并发 3 ≈ 500s）+ 两阶段 LLM 6 次 × 300s
+    # 超时 = 1800s，合计 ≈ 2300s；2400s 留有余量，lease 严格大于 Actor 时限。
     GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS: int = Field(
-        default=1800, gt=0
+        default=2400, gt=0
     )
-    GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS: int = Field(default=2100, gt=0)
+    GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS: int = Field(default=2700, gt=0)
     GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS: int = Field(default=2, gt=0)
     GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS: int = Field(default=60, gt=0)
     GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE: int = Field(default=200, gt=0)

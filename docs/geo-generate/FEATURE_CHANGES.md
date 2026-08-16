@@ -18,7 +18,7 @@
 - 代码：`geo_generate/services/`（新增 `llm_retry.py`、`skeleton_selection.py`、`skeleton_body_extract.py`、`skeleton_guide_schema.py`、`skeleton_context_budget.py`、`skeleton_synthesize.py`；修改 `prompts.py`、`llm.py`、`article_generation/prompt.py`、`article_generation/context.py`）；`geo_generate/agents/fetch_tool.py`（`fetch_once` 接入正文抽取，删除 `build_fetch_tool` 与 LangChain tool）；`geo_generate/services/skeleton/combo_execution.py`（组合算法并入任务化执行器）；`geo_generate/repositories/skeleton.py`；`geo_generate/models.py`；`geo_generate/article_types.py`（新增 `TYPE_PRIOR_ROLES` 类型先验）；`core/config.py`；`core/llm_failure_log.py`（新增 `LLMFailureSource.GEO_GENERATE_SKELETON_SYNTHESIZE`）；Alembic 迁移 `geo_generate_0008`
 - 测试：新增 `test_llm_retry.py` 与 `skeleton/` 下 `test_skeleton_{selection,body_extract,guide_schema,context_budget,synthesize,guide_json_migration}.py` 等；改造 `test_combo_execution.py`、`test_skeleton_agent.py`、`test_article_generation_*.py` 等
 - 数据库：`geo_skeleton_article_guide` 新增 `guide_json`（JSON，nullable）与 `llm_input_url_ids`（JSON list[int]，nullable）
-- 配置：`GEO_GENERATE_SKELETON_SELECT_K`（默认 30，范围 1..200，run 创建时冻结 `params.select_k`）
+- 配置：`GEO_GENERATE_SKELETON_SELECT_K`（默认 30，范围 1..200，run 创建时冻结 `params.select_k`）；组合入选 URL 抓取并发化（上限复用 `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY`，默认 3）；`GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS` / `GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS` 默认调整至 2400 / 2700（覆盖最坏预算：抓取 30 URL/并发 3 ≈500s + 两阶段 LLM 6 次 × 300s = 1800s，lease 保持严格大于 Actor 时限）
 - 文档：本文件；`生成文章工作台/2026-08-13-骨架组合程序提取与结构化合成/`（SPEC/PLAN）
 - API / 前端：无新增对外接口（combo 合成是骨架分析内部流程；`guide_json` / `llm_input_url_ids` 为内部持久化字段，不进入对外契约）
 

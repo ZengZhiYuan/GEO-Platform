@@ -60,10 +60,12 @@ logger = logging.getLogger(__name__)
 
 FetcherFactory = Callable[..., Any]
 
-_DEFAULT_LEASE_SECONDS = 2100
+_DEFAULT_LEASE_SECONDS = 2700
 _DEFAULT_MAX_ATTEMPTS = 2
 _DEFAULT_SELECT_K = 30
-_DEFAULT_MAX_STEPS = 100
+# 组合级抓取并发上限（与 GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY 对齐；
+# playwright 渲染内部另有自身信号量，此处限制 httpx 主路径并发）
+_DEFAULT_FETCH_CONCURRENCY = 3
 _DEFAULT_FETCH_TIMEOUT = 20
 _DEFAULT_MAX_BYTES = 2_000_000
 _DEFAULT_MAX_CHARS = 8000
@@ -361,6 +363,7 @@ async def _execute_combo_logic(
     select_k: int,
     max_attempts: int,
     max_prompt_chars: int,
+    fetch_concurrency: int = _DEFAULT_FETCH_CONCURRENCY,
     run_id: int,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> tuple[ComboResult, list[FetchOutcome], list[str]]:
@@ -390,16 +393,23 @@ async def _execute_combo_logic(
     )
     selected_urls = [snapshot["url"] for snapshot in snapshots]
 
-    # 2) 只抓入选 URL：quoted_texts 透传供正文抽取加权
-    bodies: dict[str, str] = {}
-    for snapshot_item in snapshots:
+    # 2) 并发抓入选 URL（信号量限制并发防过载；结果按 URL 落 bodies，
+    #    与完成顺序无关。quoted_texts 透传供正文抽取加权）
+    fetch_semaphore = asyncio.Semaphore(max(1, fetch_concurrency))
+
+    async def _fetch_one(snapshot_item: dict) -> tuple[str, str | None]:
         url = snapshot_item["url"]
-        outcome = await fetcher.fetch_once(
-            url,
-            quoted_texts=tuple(snapshot_item.get("quoted_texts") or ()),
-        )
+        async with fetch_semaphore:
+            outcome = await fetcher.fetch_once(
+                url,
+                quoted_texts=tuple(snapshot_item.get("quoted_texts") or ()),
+            )
         if outcome.ok and outcome.text and outcome.text.strip():
-            bodies[url] = outcome.text
+            return url, outcome.text
+        return url, None
+
+    fetched = await asyncio.gather(*(_fetch_one(item) for item in snapshots))
+    bodies = {url: text for url, text in fetched if text is not None}
 
     # 3) 预算淘汰：JSON / Markdown 两阶段使用同一最终 URL 集
     final_urls = fit_urls_to_context_budget(
@@ -593,6 +603,15 @@ def _persist_success(
             url_id_by_hash = skeleton_repo.list_url_classification_ids(
                 db, run_id=ctx.run_id, url_hashes=llm_url_hashes
             )
+            if len(url_id_by_hash) < len(set(llm_url_hashes)):
+                logger.warning(
+                    "骨架组合反查分类行未全覆盖 run_id=%s task_id=%s "
+                    "请求hash=%d 命中=%d（数据不一致时 llm_input_url_ids 降级）",
+                    ctx.run_id,
+                    ctx.task_id,
+                    len(set(llm_url_hashes)),
+                    len(url_id_by_hash),
+                )
         skeleton_repo.insert_guides(
             db,
             [
@@ -736,6 +755,7 @@ async def _analyze_combo_async(
     select_k: int,
     max_attempts: int,
     max_prompt_chars: int,
+    fetch_concurrency: int = _DEFAULT_FETCH_CONCURRENCY,
 ) -> tuple[ComboResult, list[FetchOutcome], list[str]]:
     allowed = {item.url for item in combo.urls}
     policy = UrlSecurityPolicy(allowed, _default_dns_resolver)
@@ -765,6 +785,7 @@ async def _analyze_combo_async(
             select_k=select_k,
             max_attempts=max_attempts,
             max_prompt_chars=max_prompt_chars,
+            fetch_concurrency=fetch_concurrency,
             run_id=run_id,
         )
 
@@ -815,10 +836,21 @@ def execute_combo_task(
             )
 
         combo = _combo_from_snapshot(ctx.snapshot)
+        logger.info(
+            "[骨架分析] 组合开始 task_id=%s run_id=%s 域名=%s 类型=%s URL总数=%d",
+            task_id,
+            ctx.run_id,
+            combo.normalized_domain,
+            combo.article_type.code,
+            len(combo.urls),
+        )
         select_k = _params_int(ctx.params, "select_k", _DEFAULT_SELECT_K)
         if select_k < 1:
             select_k = _DEFAULT_SELECT_K
         max_attempts = _settings_int(cfg, "GEO_GENERATE_LLM_MAX_ATTEMPTS", 3)
+        fetch_concurrency = _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY", _DEFAULT_FETCH_CONCURRENCY
+        )
         fetch_timeout = float(
             _params_int(ctx.params, "fetch_timeout_seconds", _DEFAULT_FETCH_TIMEOUT)
         )
@@ -848,6 +880,7 @@ def execute_combo_task(
                 select_k=select_k,
                 max_attempts=max_attempts,
                 max_prompt_chars=_DEFAULT_MAX_PROMPT_CHARS,
+                fetch_concurrency=fetch_concurrency,
             )
         )
     except Exception as exc:
@@ -872,6 +905,21 @@ def execute_combo_task(
 
     assert combo is not None
     assert result is not None
+    fetch_summary = result.fetch_summary
+    logger.info(
+        "[骨架分析] 组合执行完成 task_id=%s run_id=%s 域名=%s 类型=%s status=%s "
+        "skip_reason=%s URL总数=%d 最终URL=%d 抓取成功=%d/%d",
+        claimed.task_id,
+        ctx.run_id,
+        combo.normalized_domain,
+        combo.article_type.code,
+        result.status,
+        result.skip_reason,
+        len(combo.urls),
+        len(llm_hashes),
+        fetch_summary.succeeded,
+        fetch_summary.total,
+    )
     try:
         return _persist_success(
             session_factory,
