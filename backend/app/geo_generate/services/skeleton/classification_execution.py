@@ -50,7 +50,16 @@ def _url_hash(normalized_url: str) -> str:
 
 
 def _cfg(settings: Any | None) -> Any:
-    return settings if settings is not None else SimpleNamespace()
+    """解析执行配置：调用方未注入（如 Actor 无参调用）时回退全局 Settings。
+
+    与 combo_execution / pipeline._resolve_settings 语义一致；空 SimpleNamespace
+    会让 LLM 构建路径访问 GEO_GENERATE_LLM_BASE_URL 时失败。
+    """
+    if settings is not None:
+        return settings
+    from app.core.config import get_settings
+
+    return get_settings()
 
 
 def _settings_int(settings: Any, name: str, default: int) -> int:
