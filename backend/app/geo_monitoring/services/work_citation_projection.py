@@ -1,19 +1,51 @@
-"""作品引用投影：Run/作品事件替换、日桶重建与项目级写锁。
+"""作品引用投影：Run/作品事件替换、日桶重建与作品行锁原子交换。
 
 ``geo_observation_citation`` 仍是唯一原始引用事实源；本模块只把已通过完整性
 门禁的 Run 事实确定性地物化为 ``geo_work_citation_event`` 与稀疏的
 ``geo_work_citation_daily``，禁止对旧计数做 ``+N/-N``。
+
+写协议（Task 3）：不再使用项目级 advisory lock；所有修改某件作品 Event/Daily
+的路径统一在短事务内先按 ``work_id`` 升序锁定 ``geo_tracked_work`` 行，再锁
+状态行，最后交换 Event/Daily。PostgreSQL 生产路径在锁外的事务级临时暂存表
+（``ON COMMIT PRESERVE ROWS``，固定表名，不拼接用户输入）完成集合式
+``INSERT ... SELECT``，短事务内只做行锁、输入复核与原子交换；SQLite 测试路径
+保留小结果集 ORM 构造，两条路径对冻结样本结果一致。
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, case, delete, func, or_, select, text, tuple_, update
+from sqlalchemy import (
+    BigInteger,
+    Column,
+    Date,
+    DateTime,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    and_,
+    case,
+    cast,
+    delete,
+    func,
+    insert,
+    literal,
+    or_,
+    select,
+    text,
+    tuple_,
+    union,
+    update,
+)
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.core.timezone import now_utc, store_to_utc, to_store
@@ -24,7 +56,9 @@ from app.geo_monitoring.models import (
     TrackedWorkUrlAlias,
     WorkCitationDaily,
     WorkCitationEvent,
+    WorkCitationProjectProjectionState,
     WorkCitationProjectionState,
+    WorkCitationWorkProjectionState,
 )
 from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
@@ -48,6 +82,81 @@ _STALE = "stale"
 _FAILED = "failed"
 _EMPTY = "empty"
 
+# 任务级暂存：PostgreSQL 生产路径集合式写入的中转表（固定常量，禁止拼接用户输入）。
+# 临时表按会话隔离，不同 Actor 连接互不干扰；每次调用前 DROP IF EXISTS + CREATE。
+_WORK_EVENT_STAGING_TABLE = "wc_proj_event_staging"
+_STAGING_INSERT_BATCH = 1000
+
+_WORK_EVENT_STAGING_DDL = text(
+    f"""CREATE TEMP TABLE {_WORK_EVENT_STAGING_TABLE} (
+    id bigserial PRIMARY KEY,
+    project_id bigint NOT NULL,
+    tenant_id bigint NOT NULL,
+    work_id bigint NOT NULL,
+    observation_id bigint NOT NULL,
+    run_id bigint NOT NULL,
+    prompt_id bigint NOT NULL,
+    platform_code varchar(32) NOT NULL,
+    business_at timestamptz NOT NULL,
+    stat_date date NOT NULL,
+    source_collected_at timestamptz,
+    matched_citation_count integer NOT NULL,
+    projection_version integer NOT NULL,
+    source_fact_schema_version integer NOT NULL
+) ON COMMIT PRESERVE ROWS"""
+)
+
+_EVENT_STAGING = Table(
+    _WORK_EVENT_STAGING_TABLE,
+    MetaData(),
+    Column("id", BigInteger, primary_key=True),
+    Column("project_id", BigInteger, nullable=False),
+    Column("tenant_id", BigInteger, nullable=False),
+    Column("work_id", BigInteger, nullable=False),
+    Column("observation_id", BigInteger, nullable=False),
+    Column("run_id", BigInteger, nullable=False),
+    Column("prompt_id", BigInteger, nullable=False),
+    Column("platform_code", String(32), nullable=False),
+    Column("business_at", DateTime(timezone=True), nullable=False),
+    Column("stat_date", Date, nullable=False),
+    Column("source_collected_at", DateTime(timezone=True), nullable=True),
+    Column("matched_citation_count", Integer, nullable=False),
+    Column("projection_version", Integer, nullable=False),
+    Column("source_fact_schema_version", Integer, nullable=False),
+)
+
+_EVENT_STAGING_SRC_COLUMNS = [
+    _EVENT_STAGING.c.project_id,
+    _EVENT_STAGING.c.tenant_id,
+    _EVENT_STAGING.c.work_id,
+    _EVENT_STAGING.c.observation_id,
+    _EVENT_STAGING.c.run_id,
+    _EVENT_STAGING.c.prompt_id,
+    _EVENT_STAGING.c.platform_code,
+    _EVENT_STAGING.c.business_at,
+    _EVENT_STAGING.c.stat_date,
+    _EVENT_STAGING.c.source_collected_at,
+    _EVENT_STAGING.c.matched_citation_count,
+    _EVENT_STAGING.c.projection_version,
+    _EVENT_STAGING.c.source_fact_schema_version,
+]
+
+_EVENT_TARGET_COLUMNS = [
+    WorkCitationEvent.__table__.c.project_id,
+    WorkCitationEvent.__table__.c.tenant_id,
+    WorkCitationEvent.__table__.c.work_id,
+    WorkCitationEvent.__table__.c.observation_id,
+    WorkCitationEvent.__table__.c.run_id,
+    WorkCitationEvent.__table__.c.prompt_id,
+    WorkCitationEvent.__table__.c.platform_code,
+    WorkCitationEvent.__table__.c.business_at,
+    WorkCitationEvent.__table__.c.stat_date,
+    WorkCitationEvent.__table__.c.source_collected_at,
+    WorkCitationEvent.__table__.c.matched_citation_count,
+    WorkCitationEvent.__table__.c.projection_version,
+    WorkCitationEvent.__table__.c.source_fact_schema_version,
+]
+
 
 class ProjectionBuildError(Exception):
     """受控投影构建失败；只携带稳定错误码，不携带异常原文。"""
@@ -64,6 +173,12 @@ class DailyBucketKey:
     platform_code: str
 
 
+def _settings():
+    from app.core.config import get_settings
+
+    return get_settings()
+
+
 def _is_publishable(run: MonitorRun) -> bool:
     return (
         not run.is_deleted
@@ -74,18 +189,109 @@ def _is_publishable(run: MonitorRun) -> bool:
     )
 
 
-def acquire_project_projection_lock(db: Session, project_id: int) -> None:
-    """项目级投影写锁：PostgreSQL 事务级 advisory lock；非 PostgreSQL 直接返回。
-
-    锁必须在事件删除前获取，并持续到调用方事务提交/回滚。
-    """
-    if db.get_bind().dialect.name != "postgresql":
-        return
-    lock_name = f"work-citation-project:{project_id}"
-    db.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"),
-        {"name": lock_name},
+def _lock_tracked_works_statement(project_id: int, work_ids: Sequence[int]):
+    """固定锁序的作品行锁语句：work_id 升序 + FOR UPDATE（PostgreSQL 生效）。"""
+    return (
+        select(TrackedWork.id)
+        .where(
+            TrackedWork.project_id == project_id,
+            TrackedWork.id.in_(work_ids),
+        )
+        .order_by(TrackedWork.id)
+        .with_for_update()
     )
+
+
+def lock_tracked_works(
+    db: Session, project_id: int, work_ids: Sequence[int]
+) -> list[int]:
+    """按 work_id 升序锁定多件作品行，返回实际锁定到的 id（SQLite 为 no-op 直读）。"""
+    ids = list(dict.fromkeys(int(work_id) for work_id in work_ids))
+    if not ids:
+        return []
+    rows = db.execute(_lock_tracked_works_statement(project_id, ids)).scalars().all()
+    return [int(row) for row in rows]
+
+
+def _enforce_run_fanout(work_ids) -> None:
+    """Run 影响作品数超过配置阈值时抛出稳定错误码（在锁外计数后调用）。"""
+    max_works = _settings().WORK_CITATION_RUN_MAX_AFFECTED_WORKS
+    if len(work_ids) > max_works:
+        raise ProjectionBuildError("projection_run_fanout_exceeded")
+
+
+def _claim_engine(session_factory) -> Engine:
+    """从 session_factory 取出专用 Engine；claim 全程使用该 Engine 的同一连接。"""
+    probe = session_factory()
+    try:
+        return probe.get_bind()
+    finally:
+        probe.close()
+
+
+def _pg_set_transaction_timeouts(db: Session) -> None:
+    """短写事务内设置锁等待与语句超时（仅 PostgreSQL；数值来自配置 int，非用户输入）。"""
+    settings = _settings()
+    lock_ms = int(settings.WORK_CITATION_PROJECTION_LOCK_TIMEOUT_SECONDS) * 1000
+    stmt_ms = int(settings.WORK_CITATION_PROJECTION_STATEMENT_TIMEOUT_SECONDS) * 1000
+    db.execute(text(f"SET LOCAL lock_timeout = {lock_ms}"))
+    db.execute(text(f"SET LOCAL statement_timeout = {stmt_ms}"))
+
+
+def _raise_projection_db_error(exc: Exception) -> None:
+    """把数据库层异常映射为稳定错误码；其他异常原样上抛。"""
+    code = "projection_database_error"
+    if isinstance(exc, Exception) and getattr(exc, "__class__", None).__name__ in {
+        "OperationalError",
+        "StatementError",
+    }:
+        pg_code = getattr(getattr(exc, "orig", None), "sqlstate", None)
+        if pg_code == "55P03":  # lock_not_available
+            code = "projection_lock_timeout"
+        elif pg_code == "57014":  # query_canceled（statement_timeout 触发）
+            code = "projection_statement_timeout"
+    raise ProjectionBuildError(code) from exc
+
+
+def _load_alias_fingerprint(db: Session, project_id: int, work_id: int) -> str:
+    """作品有效别名集合的确定性指纹：锁外暂存与锁内复核使用同一口径。"""
+    rows = db.execute(
+        select(
+            TrackedWorkUrlAlias.url_match_version,
+            TrackedWorkUrlAlias.url_match_hash,
+            TrackedWorkUrlAlias.normalized_url,
+            TrackedWorkUrlAlias.tenant_id,
+        )
+        .where(
+            TrackedWorkUrlAlias.project_id == project_id,
+            TrackedWorkUrlAlias.work_id == work_id,
+            TrackedWorkUrlAlias.is_deleted.is_(False),
+        )
+        .order_by(TrackedWorkUrlAlias.id)
+    ).all()
+    digest = hashlib.sha256()
+    for row in rows:
+        digest.update(repr(tuple(row)).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _revalidate_project_source_generation(
+    db: Session, project_id: int, source_generation: int
+) -> None:
+    """锁内复核项目来源代数；变化说明 Run/别名事实已演进，丢弃暂存。"""
+    value = db.execute(
+        select(WorkCitationProjectProjectionState.source_generation).where(
+            WorkCitationProjectProjectionState.project_id == project_id
+        )
+    ).scalar_one_or_none()
+    if int(value) if value is not None else 0 != source_generation:
+        raise ProjectionBuildError("projection_source_generation_changed")
+
+
+def _load_project(db: Session, project_id: int) -> MonitorProject | None:
+    return db.execute(
+        select(MonitorProject).where(MonitorProject.id == project_id)
+    ).scalar_one_or_none()
 
 
 def _load_event_keys(db: Session, run_id: int) -> set[DailyBucketKey]:
@@ -273,7 +479,12 @@ def rebuild_daily_buckets(db: Session, keys: set[DailyBucketKey]) -> None:
 
 
 def replace_run_projection(db: Session, run_id: int) -> int:
-    """按 Run 当前完整事实替换该 Run 全部事件并重建受影响日桶。"""
+    """按 Run 当前完整事实替换该 Run 全部事件并重建受影响日桶（会话版兼容路径）。
+
+    锁外构建事件，锁内交换：新旧作品集合去重后按 ``work_id`` 升序锁定
+    ``geo_tracked_work`` 行，超过 ``WORK_CITATION_RUN_MAX_AFFECTED_WORKS``
+    抛出 ``projection_run_fanout_exceeded``。
+    """
     run = db.execute(
         select(MonitorRun).where(
             MonitorRun.id == run_id,
@@ -289,11 +500,20 @@ def replace_run_projection(db: Session, run_id: int) -> int:
     project = db.execute(
         select(MonitorProject).where(MonitorProject.id == run.project_id)
     ).scalar_one()
-    acquire_project_projection_lock(db, run.project_id)
+
+    new_events = _build_run_events(db, run, project)
+    affected = {event.work_id for event in new_events} | set(
+        int(row)
+        for row in db.execute(
+            select(WorkCitationEvent.work_id)
+            .where(WorkCitationEvent.run_id == run.id)
+            .distinct()
+        ).scalars()
+    )
+    _enforce_run_fanout(affected)
+    lock_tracked_works(db, run.project_id, sorted(affected))
 
     old_keys = _load_event_keys(db, run.id)
-    new_events = _build_run_events(db, run, project)
-
     db.execute(
         delete(WorkCitationEvent).where(WorkCitationEvent.run_id == run.id)
     )
@@ -319,14 +539,51 @@ def _load_work(db: Session, work_id: int) -> TrackedWork | None:
     ).scalar_one_or_none()
 
 
+def _work_event_where_conditions(
+    project_id: int,
+    work_id: int,
+    *,
+    start_at_utc: datetime,
+    end_at_utc: datetime | None = None,
+) -> list:
+    """作品历史事件匹配条件（单一事实来源）：URL 匹配算法不变，时间上下界在 SQL 内。"""
+    conditions = [
+        TrackedWorkUrlAlias.project_id == project_id,
+        TrackedWorkUrlAlias.work_id == work_id,
+        TrackedWorkUrlAlias.is_deleted.is_(False),
+        TrackedWork.project_id == project_id,
+        TrackedWork.is_deleted.is_(False),
+        TrackedWork.tenant_id.is_not_distinct_from(TrackedWorkUrlAlias.tenant_id),
+        Observation.project_id == project_id,
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+        Observation.collected_at.is_not(None),
+        ObservationCitation.is_citation.is_(True),
+        MonitorRun.is_deleted.is_(False),
+        MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
+        MonitorRun.analysis_status.in_(("completed", "partial_success")),
+        MonitorRun.fact_integrity_status == "passed",
+        MonitorRun.completed_at.is_not(None),
+        MonitorRun.completed_at >= start_at_utc,
+    ]
+    if end_at_utc is not None:
+        conditions.append(MonitorRun.completed_at < end_at_utc)
+    return conditions
+
+
 def _build_work_events(
     db: Session,
     work: TrackedWork,
     project: MonitorProject,
     *,
     start_at_utc,
+    end_at_utc=None,
 ) -> list[WorkCitationEvent]:
-    """按作品当前完整别名集与范围内可发布 Run 重建该作品的历史事件。"""
+    """按作品当前完整别名集与 [start_at_utc, end_at_utc) 内可发布 Run 重建历史事件。
+
+    时间范围裁剪由数据库 WHERE 完成（``completed_at >= :start_at_utc`` 与可选的
+    ``completed_at < :end_at_utc``），Python 不再按日期过滤。
+    """
     try:
         project_tz = ZoneInfo(project.timezone)
     except Exception as exc:  # pragma: no cover
@@ -359,24 +616,12 @@ def _build_work_events(
         .join(Observation, Observation.id == ObservationCitation.observation_id)
         .join(MonitorRun, MonitorRun.id == Observation.run_id)
         .where(
-            TrackedWorkUrlAlias.project_id == work.project_id,
-            TrackedWorkUrlAlias.work_id == work.id,
-            TrackedWorkUrlAlias.is_deleted.is_(False),
-            TrackedWork.project_id == work.project_id,
-            TrackedWork.is_deleted.is_(False),
-            TrackedWork.tenant_id.is_not_distinct_from(
-                TrackedWorkUrlAlias.tenant_id
-            ),
-            Observation.project_id == work.project_id,
-            Observation.status == "success",
-            Observation.is_valid.is_(True),
-            Observation.collected_at.is_not(None),
-            ObservationCitation.is_citation.is_(True),
-            MonitorRun.is_deleted.is_(False),
-            MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
-            MonitorRun.analysis_status.in_(("completed", "partial_success")),
-            MonitorRun.fact_integrity_status == "passed",
-            MonitorRun.completed_at.is_not(None),
+            *_work_event_where_conditions(
+                work.project_id,
+                work.id,
+                start_at_utc=start_at_utc,
+                end_at_utc=end_at_utc,
+            )
         )
         .group_by(
             Observation.id,
@@ -391,12 +636,7 @@ def _build_work_events(
 
     events: list[WorkCitationEvent] = []
     for row in rows:
-        completed_at_store = row.completed_at
-        # SQLite 读回为 naive、PostgreSQL 为 aware，统一先转 aware UTC 再与
-        # start_at_utc 比较，避免 naive/aware 混比。
-        if completed_at_store is None or store_to_utc(completed_at_store) < start_at_utc:
-            continue
-        business_at = store_to_utc(completed_at_store)
+        business_at = store_to_utc(row.completed_at)
         stat_date = business_at.astimezone(project_tz).date()
         events.append(
             WorkCitationEvent(
@@ -425,20 +665,20 @@ def _build_work_events(
 def replace_work_projection(
     db: Session, work_id: int, *, start_at: datetime
 ) -> int:
-    """按作品重建范围内历史事件与日桶；范围外历史事件保持不变。"""
+    """按作品重建范围内历史事件与日桶；范围外历史事件保持不变（会话版兼容路径）。"""
     work = _load_work(db, work_id)
     if work is None or work.is_deleted:
         return 0
     project = db.execute(
         select(MonitorProject).where(MonitorProject.id == work.project_id)
     ).scalar_one()
-    acquire_project_projection_lock(db, work.project_id)
-
     # 统一归一化到 aware UTC 后再派生两个边界，保证「新事件构建」与「范围删除」
     # 使用同一时间点，避免 naive 字面量被会话时区（Asia/Shanghai）解释导致偏移。
     if start_at.tzinfo is None:
         start_at = start_at.replace(tzinfo=ZoneInfo("UTC"))
     start_at_utc = start_at.astimezone(ZoneInfo("UTC"))
+    lock_tracked_works(db, work.project_id, [work.id])
+
     old_keys = {
         DailyBucketKey(
             work_id=int(row[0]),
@@ -489,7 +729,7 @@ def purge_work_projection(db: Session, work_id: int) -> int:
     work = _load_work(db, work_id)
     if work is None:
         return 0
-    acquire_project_projection_lock(db, work.project_id)
+    lock_tracked_works(db, work.project_id, [work.id])
     keys = {
         DailyBucketKey(
             work_id=int(row[0]),
@@ -744,16 +984,573 @@ def _write_projection_failed(
 
 def _write_projection_completed(
     db: Session, run_id: int, dispatch_token: str, event_count: int
-) -> None:
+) -> bool:
+    """CAS 完成 Run 投影：同 token 才写 completed；token 已演进时 no-op 返回 False。"""
     state = _get_state(db, run_id)
     if state is None or state.dispatch_token != dispatch_token:
-        return
+        return False
     state.status = _COMPLETED
     state.projected_event_count = event_count
     state.processed_at = now_utc()
     state.lease_until = None
     state.error_code = None
     db.flush()
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Task 3：作品行锁原子交换（claim 写协议）
+#
+# 所有修改某件作品 Event/Daily 的路径统一为两段式：TX1 在锁外用专用连接做
+# 集合式暂存（PostgreSQL 落在会话级临时表 ``ON COMMIT PRESERVE ROWS``，
+# SQLite 测试路径落在内存小结果集），TX2 是短写事务——按 work_id 升序锁定
+# ``geo_tracked_work`` 行与状态行，复核 generation/token/来源代数/别名指纹后
+# ``DELETE ... RETURNING`` + ``INSERT ... SELECT`` 原子交换，再做一次
+# set-based Daily 聚合；任何失败完整回滚 Event/Daily/状态。
+# ---------------------------------------------------------------------------
+
+
+def _event_to_dict(event: WorkCitationEvent) -> dict:
+    """SQLite 兼容路径：ORM 事件转为批量 INSERT 字典（与 PG 暂存列一一对应）。"""
+    return {
+        "project_id": event.project_id,
+        "tenant_id": event.tenant_id,
+        "work_id": event.work_id,
+        "observation_id": event.observation_id,
+        "run_id": event.run_id,
+        "prompt_id": event.prompt_id,
+        "platform_code": event.platform_code,
+        "business_at": event.business_at,
+        "stat_date": event.stat_date,
+        "source_collected_at": event.source_collected_at,
+        "matched_citation_count": event.matched_citation_count,
+        "projection_version": event.projection_version,
+        "source_fact_schema_version": event.source_fact_schema_version,
+    }
+
+
+def _work_events_staging_select(
+    project_id: int,
+    work_id: int,
+    *,
+    start_at_utc: datetime,
+    end_at_utc: datetime,
+    project_timezone: str,
+):
+    """PostgreSQL 专属：作品窗口事件集合式 SELECT（与 ``_build_work_events`` 同口径）。"""
+    return (
+        select(
+            literal(project_id).label("project_id"),
+            TrackedWork.tenant_id.label("tenant_id"),
+            literal(work_id).label("work_id"),
+            Observation.id.label("observation_id"),
+            Observation.run_id.label("run_id"),
+            Observation.prompt_id.label("prompt_id"),
+            Observation.platform_code.label("platform_code"),
+            MonitorRun.completed_at.label("business_at"),
+            cast(
+                MonitorRun.completed_at.op("AT TIME ZONE")(
+                    literal(project_timezone)
+                ),
+                Date,
+            ).label("stat_date"),
+            func.min(Observation.collected_at).label("source_collected_at"),
+            func.count(func.distinct(ObservationCitation.id)).label(
+                "matched_citation_count"
+            ),
+            literal(CURRENT_WORK_CITATION_PROJECTION_VERSION).label(
+                "projection_version"
+            ),
+            MonitorRun.fact_schema_version.label("source_fact_schema_version"),
+        )
+        .select_from(TrackedWorkUrlAlias)
+        .join(TrackedWork, TrackedWork.id == TrackedWorkUrlAlias.work_id)
+        .join(
+            ObservationCitation,
+            build_citation_alias_match_condition(
+                TrackedWorkUrlAlias.url_match_version,
+                TrackedWorkUrlAlias.url_match_hash,
+                TrackedWorkUrlAlias.normalized_url,
+            ),
+        )
+        .join(Observation, Observation.id == ObservationCitation.observation_id)
+        .join(MonitorRun, MonitorRun.id == Observation.run_id)
+        .where(
+            *_work_event_where_conditions(
+                project_id,
+                work_id,
+                start_at_utc=start_at_utc,
+                end_at_utc=end_at_utc,
+            )
+        )
+        .group_by(
+            Observation.id,
+            Observation.run_id,
+            Observation.prompt_id,
+            Observation.platform_code,
+            MonitorRun.completed_at,
+            MonitorRun.fact_schema_version,
+            TrackedWork.tenant_id,
+        )
+    )
+
+
+def _run_events_staging_select(run: MonitorRun, project: MonitorProject):
+    """PostgreSQL 专属：单 Run 事件集合式 SELECT（与 ``_build_run_events`` 同口径）。"""
+    return (
+        select(
+            TrackedWork.project_id.label("project_id"),
+            TrackedWork.tenant_id.label("tenant_id"),
+            TrackedWorkUrlAlias.work_id.label("work_id"),
+            Observation.id.label("observation_id"),
+            Observation.run_id.label("run_id"),
+            Observation.prompt_id.label("prompt_id"),
+            Observation.platform_code.label("platform_code"),
+            MonitorRun.completed_at.label("business_at"),
+            cast(
+                MonitorRun.completed_at.op("AT TIME ZONE")(
+                    literal(project.timezone)
+                ),
+                Date,
+            ).label("stat_date"),
+            func.min(Observation.collected_at).label("source_collected_at"),
+            func.count(func.distinct(ObservationCitation.id)).label(
+                "matched_citation_count"
+            ),
+            literal(CURRENT_WORK_CITATION_PROJECTION_VERSION).label(
+                "projection_version"
+            ),
+            MonitorRun.fact_schema_version.label("source_fact_schema_version"),
+        )
+        .select_from(TrackedWorkUrlAlias)
+        .join(TrackedWork, TrackedWork.id == TrackedWorkUrlAlias.work_id)
+        .join(
+            ObservationCitation,
+            build_citation_alias_match_condition(
+                TrackedWorkUrlAlias.url_match_version,
+                TrackedWorkUrlAlias.url_match_hash,
+                TrackedWorkUrlAlias.normalized_url,
+            ),
+        )
+        .join(Observation, Observation.id == ObservationCitation.observation_id)
+        .join(MonitorRun, MonitorRun.id == Observation.run_id)
+        .where(
+            TrackedWorkUrlAlias.project_id == run.project_id,
+            TrackedWorkUrlAlias.is_deleted.is_(False),
+            TrackedWork.project_id == run.project_id,
+            TrackedWork.is_deleted.is_(False),
+            TrackedWork.tenant_id.is_not_distinct_from(TrackedWorkUrlAlias.tenant_id),
+            Observation.project_id == run.project_id,
+            Observation.run_id == run.id,
+            Observation.status == "success",
+            Observation.is_valid.is_(True),
+            Observation.collected_at.is_not(None),
+            ObservationCitation.is_citation.is_(True),
+            MonitorRun.id == run.id,
+            MonitorRun.is_deleted.is_(False),
+            MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
+            MonitorRun.analysis_status.in_(("completed", "partial_success")),
+            MonitorRun.fact_integrity_status == "passed",
+        )
+        .group_by(
+            TrackedWorkUrlAlias.work_id,
+            TrackedWork.project_id,
+            TrackedWork.tenant_id,
+            Observation.id,
+            Observation.run_id,
+            Observation.prompt_id,
+            Observation.platform_code,
+            MonitorRun.completed_at,
+            MonitorRun.fact_schema_version,
+        )
+    )
+
+
+def _drop_staging_table(db: Session) -> None:
+    db.execute(text(f"DROP TABLE IF EXISTS {_WORK_EVENT_STAGING_TABLE}"))
+
+
+def _create_staging_table(db: Session) -> None:
+    db.execute(_WORK_EVENT_STAGING_DDL)
+
+
+def _copy_staging_events(db: Session) -> None:
+    """PostgreSQL：按 1000 行分批从临时表 ``INSERT ... SELECT`` 进事件表。"""
+    offset = 0
+    while True:
+        batch = (
+            select(_EVENT_STAGING_SRC_COLUMNS)
+            .order_by(_EVENT_STAGING.c.id)
+            .limit(_STAGING_INSERT_BATCH)
+            .offset(offset)
+        )
+        result = db.execute(
+            insert(WorkCitationEvent.__table__).from_select(
+                _EVENT_TARGET_COLUMNS, batch
+            )
+        )
+        if result.rowcount == 0:
+            break
+        offset += _STAGING_INSERT_BATCH
+
+
+def _insert_sqlite_events(db: Session, staged: list[dict]) -> None:
+    """SQLite 兼容路径：小结果集内存暂存，分批 INSERT VALUES。"""
+    for index in range(0, len(staged), _STAGING_INSERT_BATCH):
+        db.execute(
+            insert(WorkCitationEvent.__table__).values(
+                staged[index : index + _STAGING_INSERT_BATCH]
+            )
+        )
+
+
+def _delete_events_returning_keys(db: Session, *conditions) -> set[DailyBucketKey]:
+    """``DELETE ... RETURNING`` 删除事件并冻结受影响桶键（Event/Daily 同事务重建）。"""
+    rows = db.execute(
+        delete(WorkCitationEvent)
+        .where(*conditions)
+        .returning(
+            WorkCitationEvent.work_id,
+            WorkCitationEvent.stat_date,
+            WorkCitationEvent.platform_code,
+        )
+        .execution_options(synchronize_session=False)
+    ).all()
+    return {
+        DailyBucketKey(
+            work_id=int(row[0]),
+            stat_date=row[1],
+            platform_code=str(row[2]),
+        )
+        for row in rows
+    }
+
+
+def _staged_bucket_keys(
+    db: Session, staged: list[dict], *, is_pg: bool
+) -> set[DailyBucketKey]:
+    """新事件桶键集合：PG 从临时表读取，SQLite 从内存暂存读取。"""
+    if is_pg:
+        rows = db.execute(
+            select(
+                _EVENT_STAGING.c.work_id,
+                _EVENT_STAGING.c.stat_date,
+                _EVENT_STAGING.c.platform_code,
+            ).distinct()
+        ).all()
+        return {
+            DailyBucketKey(
+                work_id=int(row[0]),
+                stat_date=row[1],
+                platform_code=str(row[2]),
+            )
+            for row in rows
+        }
+    return {
+        DailyBucketKey(
+            work_id=event["work_id"],
+            stat_date=event["stat_date"],
+            platform_code=str(event["platform_code"]),
+        )
+        for event in staged
+    }
+
+
+def _drop_staging_safe(conn) -> None:
+    """清理会话级临时表；失败只记日志，不掩盖主流程结果。"""
+    try:
+        db = Session(bind=conn)
+        db.execute(text(f"DROP TABLE IF EXISTS {_WORK_EVENT_STAGING_TABLE}"))
+        db.commit()
+        db.close()
+    except Exception:  # noqa: BLE001 - 清理失败不改变调用方结果
+        logger.warning("work projection staging cleanup failed", exc_info=True)
+
+
+def replace_work_projection_claim(session_factory, claim) -> int:
+    """Actor 写协议（作品）：锁外集合式暂存 + 短事务行锁原子交换。
+
+    PostgreSQL：任务级临时表（``ON COMMIT PRESERVE ROWS``）承接集合式
+    ``INSERT ... SELECT``，交换事务只做行锁、输入复核与原子替换；SQLite 测试
+    路径使用小结果集 ORM 构造，两条路径对冻结样本结果一致。返回本次写入事件数。
+    """
+    engine = _claim_engine(session_factory)
+    is_pg = engine.dialect.name == "postgresql"
+
+    with engine.connect() as conn:
+        # TX1：锁外暂存（可能的大工作量只发生在这里，不持任何作品行锁）；
+        # Session 在连接上自动开启并提交自己的事务，同一连接复用两段事务。
+        db = Session(bind=conn)
+        try:
+            work = _load_work(db, claim.work_id)
+            if work is None or work.project_id != claim.project_id:
+                raise ProjectionBuildError("projection_scope_mismatch")
+            staged: list[dict] = []
+            if claim.operation != "purge":
+                project = _load_project(db, claim.project_id)
+                if project is None:
+                    raise ProjectionBuildError("projection_scope_mismatch")
+                if is_pg:
+                    _drop_staging_table(db)
+                    _create_staging_table(db)
+                    db.execute(
+                        insert(_EVENT_STAGING)
+                        .from_select(
+                            _EVENT_STAGING_SRC_COLUMNS,
+                            _work_events_staging_select(
+                                claim.project_id,
+                                claim.work_id,
+                                start_at_utc=claim.window_start_at,
+                                end_at_utc=claim.requested_at,
+                                project_timezone=project.timezone,
+                            ),
+                        )
+                    )
+                else:
+                    events = _build_work_events(
+                        db,
+                        work,
+                        project,
+                        start_at_utc=claim.window_start_at,
+                        end_at_utc=claim.requested_at,
+                    )
+                    staged = [_event_to_dict(event) for event in events]
+            staged_fingerprint = _load_alias_fingerprint(
+                db, claim.project_id, claim.work_id
+            )
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+        try:
+            # TX2：短写事务原子交换
+            db = Session(bind=conn)
+            try:
+                if is_pg:
+                    _pg_set_transaction_timeouts(db)
+                locked = lock_tracked_works(db, claim.project_id, [claim.work_id])
+                if not locked or locked[0] != claim.work_id:
+                    raise ProjectionBuildError("projection_scope_mismatch")
+                state = db.execute(
+                    select(WorkCitationWorkProjectionState)
+                    .where(
+                        WorkCitationWorkProjectionState.work_id == claim.work_id
+                    )
+                    .with_for_update()
+                ).scalar_one_or_none()
+                if (
+                    state is None
+                    or state.requested_generation != claim.generation
+                    or state.dispatch_token != claim.dispatch_token
+                    or state.status != _RUNNING
+                ):
+                    raise ProjectionBuildError("projection_generation_superseded")
+                _revalidate_project_source_generation(
+                    db, claim.project_id, claim.source_generation
+                )
+                if (
+                    _load_alias_fingerprint(db, claim.project_id, claim.work_id)
+                    != staged_fingerprint
+                ):
+                    raise ProjectionBuildError("projection_scope_mismatch")
+                if claim.operation == "purge":
+                    old_keys = _delete_events_returning_keys(
+                        db, WorkCitationEvent.work_id == claim.work_id
+                    )
+                    new_keys: set[DailyBucketKey] = set()
+                else:
+                    old_keys = _delete_events_returning_keys(
+                        db,
+                        WorkCitationEvent.work_id == claim.work_id,
+                        WorkCitationEvent.business_at >= claim.window_start_at,
+                        WorkCitationEvent.business_at < claim.requested_at,
+                    )
+                    new_keys = _staged_bucket_keys(db, staged, is_pg=is_pg)
+                if is_pg:
+                    _copy_staging_events(db)
+                else:
+                    _insert_sqlite_events(db, staged)
+                rebuild_daily_buckets(db, old_keys | new_keys)
+                if claim.operation == "purge":
+                    event_count = 0
+                elif is_pg:
+                    event_count = int(
+                        db.execute(
+                            select(func.count()).select_from(_EVENT_STAGING)
+                        ).scalar_one()
+                    )
+                else:
+                    event_count = len(staged)
+                from app.geo_monitoring.services.work_citation_projection_state import (
+                    complete_work_projection,
+                )
+
+                completed = complete_work_projection(
+                    db,
+                    claim.work_id,
+                    claim.generation,
+                    claim.dispatch_token,
+                    event_count=event_count,
+                    coverage_start_at=claim.window_start_at,
+                    source_generation_snapshot=claim.source_generation,
+                )
+                if not completed:
+                    raise ProjectionBuildError("projection_generation_superseded")
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+            finally:
+                db.close()
+        except ProjectionBuildError:
+            raise
+        except Exception as exc:
+            _raise_projection_db_error(exc)
+        finally:
+            if is_pg:
+                _drop_staging_safe(conn)
+        return event_count
+
+
+def replace_run_projection_claim(
+    session_factory, run_id: int, token: str, source_generation: int
+) -> int:
+    """Actor 写协议（Run）：锁外集合式暂存 + 短事务按 work_id 升序行锁原子交换。
+
+    新旧受影响作品集合去重后统一按 ``work_id`` 升序锁定；超过
+    ``WORK_CITATION_RUN_MAX_AFFECTED_WORKS`` 抛出 ``projection_run_fanout_exceeded``
+    （在锁外计数，不进入短写事务）。返回本次写入事件数。
+    """
+    engine = _claim_engine(session_factory)
+    is_pg = engine.dialect.name == "postgresql"
+
+    with engine.connect() as conn:
+        # TX1：锁外暂存与扇形计数（Session 在连接上自动开启并提交自己的事务）
+        db = Session(bind=conn)
+        try:
+            run = db.execute(
+                select(MonitorRun).where(MonitorRun.id == run_id)
+            ).scalar_one_or_none()
+            if run is None or run.is_deleted:
+                _write_projection_completed(db, run_id, token, 0)
+                db.commit()
+                return 0
+            if run.completed_at is None:
+                raise ProjectionBuildError("projection_missing_run_completed_at")
+            if not _is_publishable(run):
+                _write_projection_completed(db, run_id, token, 0)
+                db.commit()
+                return 0
+            project = _load_project(db, run.project_id)
+            if project is None:
+                raise ProjectionBuildError("projection_scope_mismatch")
+            project_id = int(run.project_id)
+            staged: list[dict] = []
+            if is_pg:
+                _drop_staging_table(db)
+                _create_staging_table(db)
+                db.execute(
+                    insert(_EVENT_STAGING)
+                    .from_select(
+                        _EVENT_STAGING_SRC_COLUMNS,
+                        _run_events_staging_select(run, project),
+                    )
+                )
+                old_ids = (
+                    select(WorkCitationEvent.work_id)
+                    .where(WorkCitationEvent.run_id == run_id)
+                    .distinct()
+                )
+                new_ids = select(_EVENT_STAGING.c.work_id).distinct()
+                affected = sorted(
+                    int(row)
+                    for row in db.execute(
+                        union(old_ids, new_ids)
+                    ).scalars().all()
+                )
+            else:
+                staged = [
+                    _event_to_dict(event)
+                    for event in _build_run_events(db, run, project)
+                ]
+                old_ids = db.execute(
+                    select(WorkCitationEvent.work_id)
+                    .where(WorkCitationEvent.run_id == run_id)
+                    .distinct()
+                ).scalars()
+                affected = sorted(
+                    {event["work_id"] for event in staged}
+                    | {int(row) for row in old_ids}
+                )
+            _enforce_run_fanout(affected)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+        try:
+            # TX2：短写事务原子交换
+            db = Session(bind=conn)
+            try:
+                if is_pg:
+                    _pg_set_transaction_timeouts(db)
+                locked = lock_tracked_works(db, project_id, affected)
+                if set(locked) != set(affected):
+                    raise ProjectionBuildError("projection_scope_mismatch")
+                state = db.execute(
+                    select(WorkCitationProjectionState)
+                    .where(WorkCitationProjectionState.run_id == run_id)
+                    .with_for_update()
+                ).scalar_one_or_none()
+                if (
+                    state is None
+                    or state.dispatch_token != token
+                    or state.status != _RUNNING
+                ):
+                    raise ProjectionBuildError("projection_generation_superseded")
+                _revalidate_project_source_generation(
+                    db, project_id, source_generation
+                )
+                old_keys = _delete_events_returning_keys(
+                    db, WorkCitationEvent.run_id == run_id
+                )
+                if is_pg:
+                    _copy_staging_events(db)
+                else:
+                    _insert_sqlite_events(db, staged)
+                new_keys = _staged_bucket_keys(db, staged, is_pg=is_pg)
+                rebuild_daily_buckets(db, old_keys | new_keys)
+                if is_pg:
+                    event_count = int(
+                        db.execute(
+                            select(func.count()).select_from(_EVENT_STAGING)
+                        ).scalar_one()
+                    )
+                else:
+                    event_count = len(staged)
+                if not _write_projection_completed(
+                    db, run_id, token, event_count
+                ):
+                    raise ProjectionBuildError("projection_generation_superseded")
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+            finally:
+                db.close()
+        except ProjectionBuildError:
+            raise
+        except Exception as exc:
+            _raise_projection_db_error(exc)
+        finally:
+            if is_pg:
+                _drop_staging_safe(conn)
+        return event_count
 
 
 def execute_run_projection(

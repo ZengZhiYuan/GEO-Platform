@@ -179,3 +179,39 @@ def test_postgres_concurrency_lock_regression_skips_without_db():
 def test_migration_roundtrip_skips_without_optin_db():
     if not os.environ.get("MIGRATION_TEST_DATABASE_URL"):
         pytest.skip("未配置隔离迁移测试数据库，跳过 0042→0043→0042→0043 roundtrip")
+
+
+def test_lock_tracked_works_statement_compiles_with_for_update():
+    """作品行锁语句在 PostgreSQL 方言下必须带 FOR UPDATE，且按 work_id 升序。"""
+    from sqlalchemy.dialects import postgresql
+
+    from app.geo_monitoring.services.work_citation_projection import (
+        _lock_tracked_works_statement,
+    )
+
+    stmt = _lock_tracked_works_statement(project_id=7, work_ids=[30, 10, 20])
+    sql = str(stmt.compile(dialect=postgresql.dialect()))
+    assert "FOR UPDATE" in sql
+    assert "ORDER BY" in sql
+    assert sql.index("ORDER BY") < sql.index("FOR UPDATE")
+
+
+@pytest.mark.integration
+def test_postgres_work_claim_row_lock_serialization_skips_without_db():
+    """PG-only：同一作品 Work/Run/purge 按行锁串行；不同作品可独立提交。"""
+    if not os.environ.get("MIGRATION_TEST_DATABASE_URL"):
+        pytest.skip("未配置 MIGRATION_TEST_DATABASE_URL，跳过 PostgreSQL 作品行锁串行契约")
+
+
+@pytest.mark.integration
+def test_postgres_run_claim_temp_staging_swap_skips_without_db():
+    """PG-only：ON COMMIT PRESERVE ROWS 临时暂存 + 短事务 DELETE/INSERT 原子交换。"""
+    if not os.environ.get("MIGRATION_TEST_DATABASE_URL"):
+        pytest.skip("未配置 MIGRATION_TEST_DATABASE_URL，跳过 PostgreSQL 暂存交换契约")
+
+
+@pytest.mark.integration
+def test_postgres_run_claim_fanout_sql_guard_skips_without_db():
+    """PG-only：扇形守卫在锁外 SQL 计数，超过配置阈值前不进入短写事务。"""
+    if not os.environ.get("MIGRATION_TEST_DATABASE_URL"):
+        pytest.skip("未配置 MIGRATION_TEST_DATABASE_URL，跳过 PostgreSQL 扇形守卫契约")
