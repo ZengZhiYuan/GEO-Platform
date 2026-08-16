@@ -897,3 +897,60 @@ def test_work_citation_projection_offline_sql_uses_timestamptz():
     assert "CREATE TABLE geo_work_citation_daily" in sql
     assert "CREATE TABLE geo_work_citation_projection_state" in sql
     assert "version_num='geo_monitoring_0044'" in sql
+
+
+WORK_CITATION_PROJECTION_CONCURRENCY_NAME = (
+    "20260816_0045-geo_monitoring_0045_work_citation_projection_concurrency.py"
+)
+
+
+def _work_citation_projection_concurrency_migration_text() -> str:
+    return (VERSIONS_DIR / WORK_CITATION_PROJECTION_CONCURRENCY_NAME).read_text(
+        encoding="utf-8"
+    )
+
+
+def test_work_citation_projection_concurrency_revision_extends_current_head():
+    migration = _work_citation_projection_concurrency_migration_text()
+
+    assert 'revision = "geo_monitoring_0045"' in migration
+    assert 'down_revision = "geo_monitoring_0044"' in migration
+
+
+def test_work_citation_projection_concurrency_offline_sql_renders_control_tables():
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0044:geo_monitoring_0045")
+
+    assert "CREATE TABLE geo_work_citation_work_projection_state" in sql
+    assert "CREATE TABLE geo_work_citation_project_projection_state" in sql
+    assert "next_retry_at" in sql
+    assert "dispatched" in sql
+    assert "last_checked_at IS NULL" in sql
+    assert "version_num='geo_monitoring_0045'" in sql
+
+
+def test_work_citation_projection_concurrency_offline_sql_drops_old_run_state_check():
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0044:geo_monitoring_0045")
+
+    assert (
+        "ALTER TABLE geo_work_citation_projection_state "
+        "DROP CONSTRAINT ck_geo_work_citation_projection_state_status"
+    ) in sql
+
+
+def test_work_citation_projection_concurrency_declares_work_state_constraints():
+    migration = _work_citation_projection_concurrency_migration_text()
+
+    for name in (
+        "uq_geo_work_citation_work_projection_state_work",
+        "ck_geo_work_citation_work_projection_state_status",
+        "ck_geo_work_citation_work_projection_state_requested_generation",
+        "ck_geo_work_citation_work_projection_state_completed_generation",
+        "ck_geo_work_citation_work_projection_state_completed_le_req",
+        "ck_geo_work_citation_work_projection_state_operation",
+        "ck_geo_work_citation_work_projection_state_window",
+        "ck_geo_work_citation_work_projection_state_priority",
+        "ix_geo_work_citation_work_projection_state_scan",
+        "ix_geo_work_citation_work_projection_state_lease",
+        "ix_geo_work_citation_work_projection_state_project_status",
+    ):
+        assert name in migration

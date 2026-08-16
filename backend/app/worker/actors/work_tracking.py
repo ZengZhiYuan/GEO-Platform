@@ -38,7 +38,7 @@ def backfill_work_citation_projection(work_id: int) -> None:
 
     settings = get_settings()
     start_at = now_utc() - timedelta(
-        days=settings.WORK_CITATION_PROJECTION_BACKFILL_DAYS
+        days=settings.WORK_CITATION_WORK_BACKFILL_DAYS
     )
     with SessionLocal() as db:
         replace_work_projection(db, work_id, start_at=start_at)

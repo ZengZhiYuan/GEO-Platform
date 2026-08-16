@@ -468,8 +468,9 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
             return
         work.last_checked_at = checked_at
         work.check_error_code = error_code
+        # 周期复查按维护业务日间隔；天→小时换算保持当前行为（1 天 == 24 小时）
         work.next_check_at = checked_at + timedelta(
-            hours=settings.WORK_TRACKING_LINK_CHECK_RECHECK_HOURS
+            days=settings.WORK_TRACKING_LINK_CHECK_RECHECK_DAYS
         )
         if result is None:
             work.consecutive_failures = previous_failures + 1

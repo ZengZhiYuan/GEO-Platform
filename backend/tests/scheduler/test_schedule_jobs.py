@@ -487,7 +487,7 @@ def test_work_citation_projection_scan_dispatches_pending_run(
         lambda: SimpleNamespace(
             WORK_CITATION_PROJECTION_ENABLED=True,
             WORK_CITATION_PROJECTION_BATCH_SIZE=100,
-            WORK_CITATION_PROJECTION_LEASE_SECONDS=900,
+            WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS=900,
             WORK_CITATION_PROJECTION_MAX_ATTEMPTS=5,
             WORK_CITATION_PROJECTION_BACKFILL_DAYS=366,
         ),
@@ -569,7 +569,7 @@ def test_work_citation_projection_scan_releases_lease_on_send_failure(
         lambda: SimpleNamespace(
             WORK_CITATION_PROJECTION_ENABLED=True,
             WORK_CITATION_PROJECTION_BATCH_SIZE=100,
-            WORK_CITATION_PROJECTION_LEASE_SECONDS=900,
+            WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS=900,
             WORK_CITATION_PROJECTION_MAX_ATTEMPTS=5,
             WORK_CITATION_PROJECTION_BACKFILL_DAYS=366,
         ),
@@ -663,7 +663,7 @@ def test_work_citation_projection_scan_requeues_outdated_completed_state(
         lambda: SimpleNamespace(
             WORK_CITATION_PROJECTION_ENABLED=True,
             WORK_CITATION_PROJECTION_BATCH_SIZE=100,
-            WORK_CITATION_PROJECTION_LEASE_SECONDS=900,
+            WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS=900,
             WORK_CITATION_PROJECTION_MAX_ATTEMPTS=5,
             WORK_CITATION_PROJECTION_BACKFILL_DAYS=366,
         ),
@@ -790,7 +790,7 @@ def test_work_citation_projection_scan_does_not_starve_trailing_stale(
         lambda: SimpleNamespace(
             WORK_CITATION_PROJECTION_ENABLED=True,
             WORK_CITATION_PROJECTION_BATCH_SIZE=3,
-            WORK_CITATION_PROJECTION_LEASE_SECONDS=900,
+            WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS=900,
             WORK_CITATION_PROJECTION_MAX_ATTEMPTS=5,
             WORK_CITATION_PROJECTION_BACKFILL_DAYS=366,
         ),
@@ -936,7 +936,7 @@ def test_work_citation_projection_scan_requeues_candidates_beyond_scan_budget(
         lambda: SimpleNamespace(
             WORK_CITATION_PROJECTION_ENABLED=True,
             WORK_CITATION_PROJECTION_BATCH_SIZE=3,
-            WORK_CITATION_PROJECTION_LEASE_SECONDS=900,
+            WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS=900,
             WORK_CITATION_PROJECTION_MAX_ATTEMPTS=5,
             WORK_CITATION_PROJECTION_BACKFILL_DAYS=366,
         ),

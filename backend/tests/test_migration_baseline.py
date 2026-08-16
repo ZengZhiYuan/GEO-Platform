@@ -136,6 +136,9 @@ UTC_TIMESTAMPTZ_NAME = (
 WORK_CITATION_PROJECTION_NAME = (
     "20260813_0044-geo_monitoring_0044_work_citation_projection.py"
 )
+WORK_CITATION_PROJECTION_CONCURRENCY_NAME = (
+    "20260816_0045-geo_monitoring_0045_work_citation_projection_concurrency.py"
+)
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -185,6 +188,7 @@ EXPECTED_MIGRATIONS = [
     GEO_GENERATE_0007_SKELETON_TASKS_NAME,
     UTC_TIMESTAMPTZ_NAME,
     WORK_CITATION_PROJECTION_NAME,
+    WORK_CITATION_PROJECTION_CONCURRENCY_NAME,
 ]
 
 
@@ -201,7 +205,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0044"]
+    assert script_directory.get_heads() == ["geo_monitoring_0045"]
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
@@ -317,6 +321,7 @@ def test_only_utc_migration_creates_timestamptz_columns():
             GEO_GENERATE_0007_SKELETON_TASKS_NAME,
             UTC_TIMESTAMPTZ_NAME,
             WORK_CITATION_PROJECTION_NAME,
+            WORK_CITATION_PROJECTION_CONCURRENCY_NAME,
         }:
             continue
         migration = (VERSIONS_DIR / migration_name).read_text(encoding="utf-8")
@@ -330,6 +335,100 @@ def test_work_citation_projection_migration_extends_current_head():
 
     assert 'revision = "geo_monitoring_0044"' in migration
     assert 'down_revision = "geo_monitoring_0043"' in migration
+
+
+def test_work_citation_projection_concurrency_migration_extends_current_head():
+    migration = (VERSIONS_DIR / WORK_CITATION_PROJECTION_CONCURRENCY_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert 'revision = "geo_monitoring_0045"' in migration
+    assert 'down_revision = "geo_monitoring_0044"' in migration
+
+
+def test_work_citation_projection_concurrency_migration_creates_control_tables():
+    migration = (VERSIONS_DIR / WORK_CITATION_PROJECTION_CONCURRENCY_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    for table in (
+        "geo_work_citation_work_projection_state",
+        "geo_work_citation_project_projection_state",
+    ):
+        assert f'op.create_table(\n        "{table}"' in migration
+        assert f'op.drop_table("{table}")' in migration
+    # 业务列落库
+    for column in (
+        "work_id",
+        "operation",
+        "request_reason",
+        "priority",
+        "requested_generation",
+        "completed_generation",
+        "window_start_at",
+        "requested_at",
+        "projection_version",
+        "dispatch_not_before",
+        "dispatch_token",
+        "lease_until",
+        "attempt_count",
+        "next_retry_at",
+        "projected_event_count",
+        "coverage_start_at",
+        "source_generation_snapshot",
+        "processed_at",
+        "completed_at",
+        "error_code",
+        "run_barrier_active",
+        "run_barrier_run_state_id",
+        "run_barrier_token",
+        "run_barrier_lease_until",
+        "last_maintenance_at",
+        "maintenance_token",
+        "maintenance_lease_until",
+        "run_cursor_completed_at",
+        "run_cursor_id",
+        "work_cursor_id",
+        "reconcile_watermark_at",
+    ):
+        assert f'"{column}"' in migration
+
+
+def test_work_citation_projection_concurrency_migration_updates_run_state():
+    migration = (VERSIONS_DIR / WORK_CITATION_PROJECTION_CONCURRENCY_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert '"next_retry_at"' in migration
+    assert "drop_constraint" in migration
+    assert (
+        "status IN ('pending', 'dispatched', 'running', 'completed', 'stale', 'failed')"
+        in migration
+    )
+
+
+def test_work_citation_projection_concurrency_migration_adds_first_url_check_index():
+    migration = (VERSIONS_DIR / WORK_CITATION_PROJECTION_CONCURRENCY_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert '"geo_tracked_work"' in migration
+    assert "next_check_at" in migration
+    assert "last_checked_at IS NULL" in migration
+    assert "is_deleted = false" in migration
+    assert "postgresql_where" in migration
+    assert "sqlite_where" in migration
+
+
+def test_work_citation_projection_concurrency_migration_keeps_fact_semantics():
+    migration = (VERSIONS_DIR / WORK_CITATION_PROJECTION_CONCURRENCY_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    # 不修改 Event / Daily 事实口径，不对作品数据级联删除
+    assert "geo_work_citation_event" not in migration
+    assert "geo_work_citation_daily" not in migration
+    assert "ondelete" not in migration
 
 
 def test_timestamp_without_tz_migration_converts_existing_columns():

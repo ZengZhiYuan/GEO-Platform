@@ -376,7 +376,7 @@ def test_executing_actor_not_reclaimed_by_scheduler(monkeypatch, session_factory
         lambda: SimpleNamespace(
             WORK_CITATION_PROJECTION_ENABLED=True,
             WORK_CITATION_PROJECTION_BATCH_SIZE=100,
-            WORK_CITATION_PROJECTION_LEASE_SECONDS=900,
+            WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS=900,
             WORK_CITATION_PROJECTION_MAX_ATTEMPTS=5,
             WORK_CITATION_PROJECTION_BACKFILL_DAYS=366,
         ),

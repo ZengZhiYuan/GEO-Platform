@@ -630,7 +630,7 @@ def claim_run_projection(db: Session, run_id: int, dispatch_token: str) -> bool:
     settings = get_settings()
     now = now_utc()
     lease_until = now + timedelta(
-        seconds=settings.WORK_CITATION_PROJECTION_LEASE_SECONDS
+        seconds=settings.WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS
     )
     max_attempts = settings.WORK_CITATION_PROJECTION_MAX_ATTEMPTS
     result = db.execute(
@@ -677,7 +677,7 @@ def claim_run_execution(db: Session, run_id: int, dispatch_token: str) -> bool:
     settings = get_settings()
     now = now_utc()
     execution_lease = now + timedelta(
-        seconds=settings.WORK_CITATION_PROJECTION_LEASE_SECONDS
+        seconds=settings.WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS
     )
     result = db.execute(
         update(WorkCitationProjectionState)
