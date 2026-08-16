@@ -299,6 +299,30 @@ def bulk_update_fetch_outcomes(
     db.flush()
 
 
+def list_url_classification_ids(
+    db: Session,
+    *,
+    run_id: int,
+    url_hashes: Collection[str],
+) -> dict[str, int]:
+    """按 run_id + url_hash 反查分类行 id（组装 guide.llm_input_url_ids 用）。
+
+    命中返回 ``{url_hash: id}``，未命中的 hash 不包含；空 hashes 返回 {}。
+    行由 Stage B 同 run 批量写入，主键 id 为最终参与 LLM 的 URL 集合。
+    """
+    if not url_hashes:
+        return {}
+    stmt = (
+        select(SkeletonUrlClassification.id, SkeletonUrlClassification.url_hash)
+        .where(
+            SkeletonUrlClassification.run_id == run_id,
+            SkeletonUrlClassification.url_hash.in_(list(url_hashes)),
+        )
+        .order_by(SkeletonUrlClassification.id.asc())
+    )
+    return {url_hash: int(row_id) for row_id, url_hash in db.execute(stmt).all()}
+
+
 def insert_guides(
     db: Session,
     rows: list[dict[str, Any]],
@@ -571,6 +595,12 @@ def get_current_succeeded_guide(
             SkeletonArticleGuide.status == "succeeded",
         )
     ).scalar_one_or_none()
-    if guide is None or not (guide.guide_markdown or "").strip():
+    if (
+        guide is None
+        or not (guide.guide_markdown or "").strip()
+        or not guide.guide_json
+    ):
+        # 新生成链路只使用同时具备非空 guide_json 与非空 guide_markdown 的 guide；
+        # 历史行只有 guide_markdown、guide_json 为 NULL 或空 dict 时视为不可用。
         return None
     return run, guide

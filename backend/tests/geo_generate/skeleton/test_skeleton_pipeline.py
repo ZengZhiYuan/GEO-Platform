@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from types import SimpleNamespace
 
+from app.geo_generate.models import SkeletonAnalysisRun
 from app.geo_generate.services.skeleton.pipeline import (
     SkeletonBatchEnqueueResult,
     create_skeleton_run,
@@ -18,6 +19,7 @@ TENANT_ID = 9
 
 def _settings() -> SimpleNamespace:
     return SimpleNamespace(
+        GEO_GENERATE_SKELETON_SELECT_K=30,
         GEO_GENERATE_SKELETON_TOP_SOURCES=30,
         GEO_GENERATE_SKELETON_WINDOW_DAYS=30,
         GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE=20,
@@ -33,16 +35,21 @@ def _settings() -> SimpleNamespace:
     )
 
 
-def test_create_skeleton_run_allows_null_tenant_id(db):
-    """项目未配置 tenant_id 时可创建 run，快照为 None。"""
+def _project(db, *, name: str = "骨架 pipeline", tenant_id: int | None = TENANT_ID):
     row = MonitorProject(
-        project_name="骨架无租户",
+        project_name=name,
         status="active",
-        tenant_id=None,
+        tenant_id=tenant_id,
     )
     db.add(row)
     db.commit()
     db.refresh(row)
+    return row
+
+
+def test_create_skeleton_run_allows_null_tenant_id(db):
+    """项目未配置 tenant_id 时可创建 run，快照为 None。"""
+    row = _project(db, tenant_id=None)
 
     run = create_skeleton_run(
         db,
@@ -58,19 +65,20 @@ def test_create_skeleton_run_allows_null_tenant_id(db):
     assert run.status == "pending"
 
 
-def test_create_skeleton_run_uses_current_defaults_for_incomplete_settings(db):
-    row = MonitorProject(
-        project_name="骨架 pipeline",
-        status="active",
-        tenant_id=TENANT_ID,
-    )
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-
+def test_create_skeleton_run_freeze_select_k(db):
     run = create_skeleton_run(
         db,
-        project_id=row.id,
+        project_id=_project(db).id,
+        now=NOW,
+        settings=_settings(),
+    )
+    assert run.params["select_k"] == 30
+
+
+def test_create_skeleton_run_uses_current_defaults_for_incomplete_settings(db):
+    run = create_skeleton_run(
+        db,
+        project_id=_project(db).id,
         now=NOW,
         settings=SimpleNamespace(),
     )
@@ -78,22 +86,50 @@ def test_create_skeleton_run_uses_current_defaults_for_incomplete_settings(db):
     assert run.top_n == 20
     assert run.params["agent_max_steps"] == 100
     assert run.params["playwright_concurrency"] == 3
+    assert run.params["select_k"] == 30
     assert "agent_concurrency" not in run.params
 
 
-def test_create_skeleton_run_snapshots_explicit_settings(db):
-    row = MonitorProject(
-        project_name="骨架显式参数",
-        status="active",
-        tenant_id=TENANT_ID,
-    )
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-
+def test_create_skeleton_run_snapshots_select_k_immune_to_later_env_change(db):
+    """params.select_k 是创建 run 时的快照：运行中改环境变量不影响已创建 run。"""
+    project_id = _project(db).id
     run = create_skeleton_run(
         db,
-        project_id=row.id,
+        project_id=project_id,
+        now=NOW,
+        settings=SimpleNamespace(
+            GEO_GENERATE_SKELETON_SELECT_K=17,
+            GEO_GENERATE_LLM_MODEL="",
+            GEO_GENERATE_SKELETON_LLM_MODEL="",
+        ),
+    )
+    db.commit()
+    db.refresh(run)
+    assert run.params["select_k"] == 17
+
+    # 模拟运行中环境变量变化：新 run 用新值，历史 run 参数保持冻结
+    new_run = create_skeleton_run(
+        db,
+        project_id=project_id,
+        now=NOW,
+        settings=SimpleNamespace(
+            GEO_GENERATE_SKELETON_SELECT_K=88,
+            GEO_GENERATE_LLM_MODEL="",
+            GEO_GENERATE_SKELETON_LLM_MODEL="",
+        ),
+    )
+    db.commit()
+    db.refresh(new_run)
+    assert new_run.params["select_k"] == 88
+
+    db.expire_all()
+    assert db.get(SkeletonAnalysisRun, run.id).params["select_k"] == 17
+
+
+def test_create_skeleton_run_snapshots_explicit_settings(db):
+    run = create_skeleton_run(
+        db,
+        project_id=_project(db).id,
         now=NOW,
         settings=_settings(),
     )

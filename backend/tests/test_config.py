@@ -174,6 +174,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_LLM_API_KEY",
         "GEO_GENERATE_LLM_MODEL",
         "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
+        "GEO_GENERATE_LLM_MAX_ATTEMPTS",
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
         "GEO_GENERATE_OPTIMIZATION_REASON_ENABLED",
@@ -193,6 +194,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES",
         "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS",
         "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
+        "GEO_GENERATE_SKELETON_SELECT_K",
         "GEO_GENERATE_SKELETON_LLM_MODEL",
         "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
         "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS",
@@ -692,8 +694,18 @@ def test_geo_generate_llm_settings_defaults():
     assert settings.GEO_GENERATE_LLM_API_KEY == ""
     assert settings.GEO_GENERATE_LLM_MODEL == ""
     assert settings.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 300
+    assert settings.GEO_GENERATE_LLM_MAX_ATTEMPTS == 3
     assert settings.GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS == 300
     assert settings.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS == 600
+
+
+def test_geo_generate_llm_max_attempts_default_and_ge_one_boundary():
+    """GEO_GENERATE_LLM_MAX_ATTEMPTS 默认 3；ge=1 允许 1、拒绝 0。"""
+    assert make_settings(GEO_GENERATE_LLM_MAX_ATTEMPTS=1).GEO_GENERATE_LLM_MAX_ATTEMPTS == 1
+    with pytest.raises(ValidationError, match="GEO_GENERATE_LLM_MAX_ATTEMPTS"):
+        make_settings(GEO_GENERATE_LLM_MAX_ATTEMPTS=0)
+    with pytest.raises(ValidationError, match="GEO_GENERATE_LLM_MAX_ATTEMPTS"):
+        make_settings(GEO_GENERATE_LLM_MAX_ATTEMPTS=-1)
 
 
 def test_optimization_reason_llm_enabled_by_default():
@@ -721,6 +733,7 @@ def test_prod_requires_geo_generate_llm_configuration(tmp_path, field_name, monk
     ("field_name", "value"),
     [
         ("GEO_GENERATE_LLM_TIMEOUT_SECONDS", 0),
+        ("GEO_GENERATE_LLM_MAX_ATTEMPTS", 0),
         ("GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS", 0),
         ("GEO_GENERATE_AI_SUMMARY_STALE_SECONDS", 0),
         ("ANALYSIS_LLM_MAX_CONCURRENCY", 0),

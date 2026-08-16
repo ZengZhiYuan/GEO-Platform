@@ -441,6 +441,8 @@ class Settings(BaseSettings):
     GEO_GENERATE_LLM_API_KEY: str = ""
     GEO_GENERATE_LLM_MODEL: str = ""
     GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=300, gt=0)
+    # 生成域统一 LLM transport retry 请求预算：每个 LLM 阶段最多实际请求次数
+    GEO_GENERATE_LLM_MAX_ATTEMPTS: int = Field(default=3, ge=1)
     GEO_GENERATE_OPTIMIZATION_REASON_ENABLED: bool = True
     # 单批次内优化理由 LLM 并发度（受控并行；与 Dramatiq worker 并发正交）
     GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY: int = Field(default=4, gt=0)
@@ -470,6 +472,8 @@ class Settings(BaseSettings):
     GEO_GENERATE_SKELETON_FETCH_MAX_CHARS: int = Field(default=8_000, gt=0)
     GEO_GENERATE_SKELETON_AGENT_MAX_STEPS: int = Field(default=100, gt=0)
     GEO_GENERATE_SKELETON_LLM_MODEL: str = ""
+    # 每个「信源 × 文章类型」combo 最多入选并尝试抓取的 URL 数
+    GEO_GENERATE_SKELETON_SELECT_K: int = Field(default=30, ge=1, le=200)
     # 骨架分析定时批次的项目级触发间隔（天）
     GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS: int = Field(default=30, gt=0)
     # 分类/组合 task Actor 墙钟与 lease；lease 必须严格大于对应 Actor 时限
@@ -477,10 +481,12 @@ class Settings(BaseSettings):
         default=900, gt=0
     )
     GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS: int = Field(default=1200, gt=0)
+    # 组合最坏预算：抓取（30 URL / 并发 3 ≈ 500s）+ 两阶段 LLM 6 次 × 300s
+    # 超时 = 1800s，合计 ≈ 2300s；2400s 留有余量，lease 严格大于 Actor 时限。
     GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS: int = Field(
-        default=1800, gt=0
+        default=2400, gt=0
     )
-    GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS: int = Field(default=2100, gt=0)
+    GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS: int = Field(default=2700, gt=0)
     GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS: int = Field(default=2, gt=0)
     GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS: int = Field(default=60, gt=0)
     GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE: int = Field(default=200, gt=0)
@@ -660,6 +666,7 @@ class Settings(BaseSettings):
         "HTTP_REQUEST_LOG_MAX_BODY_CHARS",
         "HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES",
         "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
+        "GEO_GENERATE_LLM_MAX_ATTEMPTS",
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
         "GEO_GENERATE_KB_TIMEOUT_SECONDS",
@@ -673,6 +680,7 @@ class Settings(BaseSettings):
         "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES",
         "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS",
         "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
+        "GEO_GENERATE_SKELETON_SELECT_K",
         "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
         "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS",

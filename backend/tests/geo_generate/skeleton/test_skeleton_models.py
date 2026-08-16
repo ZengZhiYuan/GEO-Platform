@@ -205,3 +205,53 @@ def test_guide_unique_per_run_domain_type(db, skeleton_run):
     db.add(SkeletonArticleGuide(**kwargs))
     with pytest.raises(IntegrityError):
         db.commit()
+
+
+def test_guide_json_roundtrip(db, skeleton_run):
+    guide = SkeletonArticleGuide(
+        run_id=skeleton_run.id, project_id=1,
+        normalized_domain="example.com", article_type_code="form_howto",
+        article_type_name="攻略类", status="succeeded",
+        guide_json={
+            "schema_version": 1,
+            "outline": [{"h1": "核心概念", "fills": [{"slot": "定义"}]}],
+        },
+        llm_input_url_ids=[11, 22, 33],
+    )
+    db.add(guide)
+    db.commit()
+    db.refresh(guide)
+    assert guide.guide_json["schema_version"] == 1
+    assert guide.guide_json["outline"][0]["h1"] == "核心概念"
+    assert guide.llm_input_url_ids == [11, 22, 33]
+
+
+def test_guide_llm_input_url_ids_roundtrip(db, skeleton_run):
+    guide = SkeletonArticleGuide(
+        run_id=skeleton_run.id, project_id=1,
+        normalized_domain="example.com", article_type_code="form_howto",
+        article_type_name="攻略类", status="succeeded",
+        guide_json={"schema_version": 1, "outline": []},
+        llm_input_url_ids=[],
+    )
+    db.add(guide)
+    db.commit()
+    db.refresh(guide)
+    assert guide.guide_json == {"schema_version": 1, "outline": []}
+    assert guide.llm_input_url_ids == []
+
+
+def test_guide_json_llm_input_url_ids_nullable_for_historical_rows(db, skeleton_run):
+    # 历史行（已有 guide_markdown 但无 guide_json）允许两列保持 NULL，不回填
+    guide = SkeletonArticleGuide(
+        run_id=skeleton_run.id, project_id=1,
+        normalized_domain="legacy.example.com", article_type_code="form_howto",
+        article_type_name="攻略类", status="succeeded",
+        guide_markdown="# 旧版指南\n无结构化骨架",
+    )
+    db.add(guide)
+    db.commit()
+    db.refresh(guide)
+    assert guide.guide_markdown == "# 旧版指南\n无结构化骨架"
+    assert guide.guide_json is None
+    assert guide.llm_input_url_ids is None

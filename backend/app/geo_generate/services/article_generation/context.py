@@ -204,5 +204,6 @@ def load_live_article_generation_context(
             "article_type_code": guide.article_type_code,
             "article_type_name": guide.article_type_name,
             "guide_markdown": guide.guide_markdown,
+            "guide_json": guide.guide_json,
         },
     )
