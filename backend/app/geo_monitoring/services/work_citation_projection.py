@@ -19,8 +19,14 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from typing import TYPE_CHECKING
 from uuid import uuid4
 from zoneinfo import ZoneInfo
+
+if TYPE_CHECKING:
+    from app.geo_monitoring.services.work_citation_projection_state import (
+        WorkProjectionClaim,
+    )
 
 from sqlalchemy import (
     BigInteger,
@@ -239,13 +245,20 @@ def _pg_set_transaction_timeouts(db: Session) -> None:
 
 
 def _raise_projection_db_error(exc: Exception) -> None:
-    """把数据库层异常映射为稳定错误码；其他异常原样上抛。"""
+    """把数据库层异常映射为稳定错误码；其他异常原样上抛。
+
+    项目锁定 psycopg2（>=2.9,<3），其异常暴露 ``pgcode`` 而非 ``sqlstate``；
+    主路径读 ``pgcode``，``sqlstate`` 保留为其他驱动的回退。
+    """
     code = "projection_database_error"
     if isinstance(exc, Exception) and getattr(exc, "__class__", None).__name__ in {
         "OperationalError",
         "StatementError",
     }:
-        pg_code = getattr(getattr(exc, "orig", None), "sqlstate", None)
+        orig = getattr(exc, "orig", None)
+        pg_code = getattr(orig, "pgcode", None)  # psycopg2 原生属性
+        if pg_code is None:
+            pg_code = getattr(orig, "sqlstate", None)  # 其他驱动回退
         if pg_code == "55P03":  # lock_not_available
             code = "projection_lock_timeout"
         elif pg_code == "57014":  # query_canceled（statement_timeout 触发）
@@ -1267,7 +1280,9 @@ def _drop_staging_safe(conn) -> None:
         logger.warning("work projection staging cleanup failed", exc_info=True)
 
 
-def replace_work_projection_claim(session_factory, claim) -> int:
+def replace_work_projection_claim(
+    session_factory, claim: WorkProjectionClaim
+) -> int:
     """Actor 写协议（作品）：锁外集合式暂存 + 短事务行锁原子交换。
 
     PostgreSQL：任务级临时表（``ON COMMIT PRESERVE ROWS``）承接集合式
@@ -1369,10 +1384,13 @@ def replace_work_projection_claim(session_factory, claim) -> int:
                         WorkCitationEvent.business_at < claim.requested_at,
                     )
                     new_keys = _staged_bucket_keys(db, staged, is_pg=is_pg)
-                if is_pg:
-                    _copy_staging_events(db)
-                else:
-                    _insert_sqlite_events(db, staged)
+                # purge 不建临时表：跳过拷贝/插入，避免 PG 访问不存在的
+                # wc_proj_event_staging（Critical 修复：此前无条件拷贝必失败）
+                if claim.operation != "purge":
+                    if is_pg:
+                        _copy_staging_events(db)
+                    else:
+                        _insert_sqlite_events(db, staged)
                 rebuild_daily_buckets(db, old_keys | new_keys)
                 if claim.operation == "purge":
                     event_count = 0
