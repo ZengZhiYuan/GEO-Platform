@@ -1,28 +1,115 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
 from sqlalchemy import select
 
+from app.core.timezone import from_store, now_store, now_utc, store_to_utc
 from app.geo_monitoring.services.work_link_checker import (
     UnsafeWorkUrlError,
     WorkLinkFetchResult,
     WorkPageMetadata,
+    deterministic_link_check_delay_seconds,
     execute_work_link_check,
     extract_html_metadata,
+    next_link_check_boundary,
     validate_public_http_url,
 )
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
 from app.geo_monitoring.models import DomainSourceType, TrackedWork, TrackedWorkUrlAlias
 
 
-def test_work_link_actor_uses_scheduler_retry_instead_of_message_retry() -> None:
-    from app.worker.actors.work_tracking import check_tracked_work_link
+def test_work_link_check_actor_lives_on_independent_queue() -> None:
+    from app.worker.actors import work_tracking
+    from app.worker.actors.work_link_check import check_tracked_work_link
 
+    assert check_tracked_work_link.queue_name == "work_link_check"
     assert check_tracked_work_link.options["max_retries"] == 0
+    # 链接检查消息不得进入 work_tracking 队列
+    assert not hasattr(work_tracking, "check_tracked_work_link")
+
+
+def test_next_link_check_boundary_aligns_to_next_maintenance_day() -> None:
+    """05:00 完成的检查必须对齐到次日 04:00，而不是完成时间 +24 小时。"""
+    checked_at = datetime(2026, 8, 16, 5, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    boundary = next_link_check_boundary(checked_at, "Asia/Shanghai", 1)
+
+    expected = datetime(2026, 8, 17, 4, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert boundary == expected.astimezone(timezone.utc)
+    assert boundary.tzinfo is not None and boundary.utcoffset() == timedelta(0)
+    # 旧逻辑 +24h 会落到 05:00 并错过次日 04:00（约 47 小时）
+    assert boundary != checked_at + timedelta(days=1)
+    assert (boundary - checked_at).total_seconds() == 23 * 3600
+
+
+def test_next_link_check_boundary_before_maintenance_hour_uses_next_day() -> None:
+    """03:00 完成的检查同样对齐到下一维护日 04:00（25 小时后）。"""
+    checked_at = datetime(2026, 8, 16, 3, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    boundary = next_link_check_boundary(checked_at, "Asia/Shanghai", 1)
+    expected = datetime(2026, 8, 17, 4, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert boundary == expected.astimezone(timezone.utc)
+    assert (boundary - checked_at).total_seconds() == 25 * 3600
+
+
+def test_next_link_check_boundary_supports_multiple_recheck_days() -> None:
+    checked_at = datetime(2026, 8, 16, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    boundary = next_link_check_boundary(checked_at, "Asia/Shanghai", 3)
+    expected = datetime(2026, 8, 19, 4, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert boundary == expected.astimezone(timezone.utc)
+
+
+def test_deterministic_link_check_delay_seconds_is_stable_and_bounded() -> None:
+    maintenance_date = date(2026, 6, 17)
+    first = deterministic_link_check_delay_seconds(7, maintenance_date, 7200)
+    second = deterministic_link_check_delay_seconds(7, maintenance_date, 7200)
+
+    assert first == second
+    assert 0 <= first <= 7200
+
+
+def test_deterministic_link_check_delay_seconds_changes_across_dates() -> None:
+    assert deterministic_link_check_delay_seconds(
+        7, date(2026, 6, 17), 7200
+    ) != deterministic_link_check_delay_seconds(7, date(2026, 6, 18), 7200)
+
+
+def test_domain_request_gate_enforces_per_domain_min_interval(
+    monkeypatch,
+) -> None:
+    """同一域名二次请求必须等待最小间隔；不同域名不受影响。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    clock = {"now": 100.0}
+
+    def fake_sleep(seconds: float) -> None:
+        clock["now"] += seconds
+
+    monkeypatch.setattr(work_link_checker, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(work_link_checker, "sleep", fake_sleep)
+    monkeypatch.setattr(
+        work_link_checker,
+        "get_settings",
+        lambda: SimpleNamespace(
+            WORK_TRACKING_LINK_CHECK_PER_DOMAIN_CONCURRENCY=1,
+            WORK_TRACKING_LINK_CHECK_PER_DOMAIN_MIN_INTERVAL_SECONDS=1,
+        ),
+    )
+    work_link_checker._DOMAIN_GATES.clear()
+
+    timestamps: list[float] = []
+    with work_link_checker._domain_request_gate("example.com"):
+        timestamps.append(clock["now"])
+    with work_link_checker._domain_request_gate("example.com"):
+        timestamps.append(clock["now"])
+    with work_link_checker._domain_request_gate("other.com"):
+        timestamps.append(clock["now"])
+
+    assert timestamps == [100.0, 101.0, 101.0]
+    work_link_checker._DOMAIN_GATES.clear()
 
 
 @pytest.mark.parametrize(
@@ -287,6 +374,277 @@ def _link_settings() -> SimpleNamespace:
         WORK_TRACKING_LINK_CHECK_MAX_CONCURRENCY=4,
         WORK_TRACKING_LINK_CHECK_RECHECK_DAYS=1,
     )
+
+
+def _projection_link_settings() -> SimpleNamespace:
+    """开启投影代际合并的链接检查设置。"""
+    values = SimpleNamespace(**vars(_link_settings()))
+    values.WORK_CITATION_PROJECTION_ENABLED = True
+    values.WORK_CITATION_MAINTENANCE_TIMEZONE = "Asia/Shanghai"
+    values.WORK_TRACKING_LINK_CHECK_PER_DOMAIN_CONCURRENCY = 1
+    values.WORK_TRACKING_LINK_CHECK_PER_DOMAIN_MIN_INTERVAL_SECONDS = 1
+    return values
+
+
+def _create_work_projection_state(
+    session_factory,
+    project_id: int,
+    work_id: int,
+    *,
+    status: str = "pending",
+    requested_at: datetime | None = None,
+) -> datetime:
+    """创建第 1 代 new_work 投影状态行（Task 2 状态表夹具）。"""
+    from app.geo_monitoring.models import WorkCitationWorkProjectionState
+    from app.geo_monitoring.services.work_citation_projection import (
+        CURRENT_WORK_CITATION_PROJECTION_VERSION,
+    )
+
+    if requested_at is None:
+        requested_at = now_utc() - timedelta(seconds=30)
+    with session_factory() as db:
+        db.add(
+            WorkCitationWorkProjectionState(
+                project_id=project_id,
+                work_id=work_id,
+                operation="rebuild",
+                request_reason="new_work",
+                priority=1,
+                status=status,
+                requested_generation=1,
+                completed_generation=1 if status == "completed" else 0,
+                window_start_at=requested_at - timedelta(days=30),
+                requested_at=requested_at,
+                projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
+                dispatch_not_before=requested_at + timedelta(seconds=120),
+            )
+        )
+        db.commit()
+    return requested_at + timedelta(seconds=120)
+
+
+def _read_work_state(session_factory, work_id: int):
+    from app.geo_monitoring.models import WorkCitationWorkProjectionState
+
+    with session_factory() as db:
+        return db.execute(
+            select(WorkCitationWorkProjectionState).where(
+                WorkCitationWorkProjectionState.work_id == work_id
+            )
+        ).scalar_one()
+
+
+def _alias_success_fetch(_url) -> WorkLinkFetchResult:
+    """同域 redirect 别名发现的成功抓取结果。"""
+    return WorkLinkFetchResult(
+        status_code=200,
+        final_url="https://short.example/redirected",
+        redirect_urls=("https://short.example/redirected",),
+        metadata=WorkPageMetadata(),
+    )
+
+
+def test_first_check_success_with_aliases_releases_same_generation_debounce(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """首次检查发现别名且第 1 代未运行时：同代合并，不重复请求新代。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(
+        session_factory, project_id, source_url="https://short.example/submitted"
+    )
+    original_debounce = _create_work_projection_state(
+        session_factory, project_id, work_id
+    )
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _projection_link_settings)
+    monkeypatch.setattr(work_link_checker, "fetch_work_page", _alias_success_fetch)
+
+    execute_work_link_check(work_id)
+
+    state = _read_work_state(session_factory, work_id)
+    assert state.requested_generation == 1
+    assert state.request_reason == "new_work"
+    assert state.priority == 1
+    released = store_to_utc(state.dispatch_not_before)
+    assert released < store_to_utc(original_debounce)
+    assert released <= now_store() + timedelta(seconds=1)
+
+
+def test_first_check_success_without_aliases_still_releases_debounce(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """首次检查成功但未发现别名：只提前解除防抖，不产生任何代际变化。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    original_debounce = _create_work_projection_state(
+        session_factory, project_id, work_id
+    )
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _projection_link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: WorkLinkFetchResult(
+            status_code=200,
+            final_url="https://short.example/article",
+            redirect_urls=(),
+            metadata=WorkPageMetadata(),
+        ),
+    )
+
+    execute_work_link_check(work_id)
+
+    state = _read_work_state(session_factory, work_id)
+    assert state.requested_generation == 1
+    released = store_to_utc(state.dispatch_not_before)
+    assert released < store_to_utc(original_debounce)
+
+
+def test_first_check_explicit_failure_releases_same_generation_debounce(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """显式失败（请求错误）同样提前解除第 1 代防抖。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    original_debounce = _create_work_projection_state(
+        session_factory, project_id, work_id
+    )
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _projection_link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: (_ for _ in ()).throw(httpx.ConnectTimeout("timeout")),
+    )
+
+    execute_work_link_check(work_id)
+
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        assert work.check_error_code == "request_failed"
+        assert work.last_checked_at is not None
+    state = _read_work_state(session_factory, work_id)
+    assert state.requested_generation == 1
+    released = store_to_utc(state.dispatch_not_before)
+    assert released < store_to_utc(original_debounce)
+
+
+def test_first_check_timeout_never_delays_dispatch_beyond_debounce(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """防抖已过才完成的首次检查不得把 dispatch_not_before 推迟到自然防抖之后。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    # 模拟检查在自然防抖之后很久才完成（如队列积压 + 抓取超时）
+    original_debounce = _create_work_projection_state(
+        session_factory,
+        project_id,
+        work_id,
+        requested_at=now_utc() - timedelta(seconds=300),
+    )
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _projection_link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: (_ for _ in ()).throw(httpx.TimeoutException("deadline")),
+    )
+
+    execute_work_link_check(work_id)
+
+    state = _read_work_state(session_factory, work_id)
+    # min 语义：防抖已经过去，检查完成后不得把派发时刻推后
+    assert store_to_utc(state.dispatch_not_before) == store_to_utc(
+        original_debounce
+    )
+
+
+def test_alias_merge_while_generation_one_running_requests_new_generation(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """第 1 代已 running 时发现别名：创建 alias_changed 更高代。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(
+        session_factory, project_id, source_url="https://short.example/submitted"
+    )
+    _create_work_projection_state(session_factory, project_id, work_id, status="running")
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _projection_link_settings)
+    monkeypatch.setattr(work_link_checker, "fetch_work_page", _alias_success_fetch)
+
+    execute_work_link_check(work_id)
+
+    state = _read_work_state(session_factory, work_id)
+    assert state.requested_generation == 2
+    assert state.request_reason == "alias_changed"
+    assert state.priority == 2
+    assert state.status == "pending"
+
+
+def test_alias_merge_after_generation_one_completed_requests_new_generation(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """第 1 代已 completed 时发现别名：进入 stale 并创建 alias_changed 更高代。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(
+        session_factory, project_id, source_url="https://short.example/submitted"
+    )
+    _create_work_projection_state(
+        session_factory, project_id, work_id, status="completed"
+    )
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _projection_link_settings)
+    monkeypatch.setattr(work_link_checker, "fetch_work_page", _alias_success_fetch)
+
+    execute_work_link_check(work_id)
+
+    state = _read_work_state(session_factory, work_id)
+    assert state.requested_generation == 2
+    assert state.request_reason == "alias_changed"
+    assert state.priority == 2
+    assert state.status == "stale"
+
+
+def test_link_check_writeback_aligns_next_check_at_to_maintenance_boundary(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """成功写回后 next_check_at 对齐下一维护日 04:00 边界，而非 +24 小时。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _projection_link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: WorkLinkFetchResult(
+            status_code=200,
+            final_url="https://short.example/article",
+            redirect_urls=(),
+            metadata=WorkPageMetadata(),
+        ),
+    )
+
+    execute_work_link_check(work_id)
+
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        assert work.last_checked_at is not None
+        checked_utc = from_store(work.last_checked_at)
+        boundary = next_link_check_boundary(
+            checked_utc, "Asia/Shanghai", 1
+        )
+        expected = from_store(work.next_check_at)
+        assert expected == boundary
+        assert boundary != checked_utc + timedelta(days=1)
 
 
 def test_link_check_treats_forbidden_as_reachable(

@@ -1,6 +1,8 @@
 """APScheduler job 同步与触发测试。"""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
 from apscheduler.schedulers.background import BackgroundScheduler
 from freezegun import freeze_time
 import pytest
@@ -247,17 +249,22 @@ def test_register_work_link_check_job_only_when_enabled(monkeypatch, session_fac
 
 
 @freeze_time("2026-06-17 09:00:00")
-def test_work_link_check_scan_selects_due_works_in_index_order(
+def test_work_link_check_scan_compensates_only_first_checks_without_lease(
     monkeypatch,
     session_factory,
 ):
+    """60 秒轻量恢复只选择 last_checked_at IS NULL 且无有效派发租约的作品。
+
+    周期复查候选（last_checked_at IS NOT NULL）与带有效租约的在飞首次检查
+    均不得被 60 秒扫描投递；同一扫描周期重复 Job 不得产生两个有效 token。
+    """
     from types import SimpleNamespace
 
     now = scheduler_jobs.now_store()
     rows = [
         TrackedWork(
             project_id=1,
-            title="首次检查",
+            title="待首次检查",
             source_url="https://example.com/first",
             normalized_url="https://example.com/first",
             url_match_hash="1" * 64,
@@ -266,39 +273,60 @@ def test_work_link_check_scan_selects_due_works_in_index_order(
         ),
         TrackedWork(
             project_id=1,
-            title="较早到期",
-            source_url="https://example.com/older-due",
-            normalized_url="https://example.com/older-due",
+            title="首次检查租约已过期",
+            source_url="https://example.com/expired-lease",
+            normalized_url="https://example.com/expired-lease",
             url_match_hash="2" * 64,
             normalized_domain="example.com",
-            next_check_at=now - timedelta(hours=2),
+            next_check_at=now - timedelta(minutes=5),
         ),
         TrackedWork(
             project_id=1,
-            title="刚刚到期",
-            source_url="https://example.com/due",
-            normalized_url="https://example.com/due",
+            title="首次检查在飞租约有效",
+            source_url="https://example.com/inflight",
+            normalized_url="https://example.com/inflight",
             url_match_hash="3" * 64,
             normalized_domain="example.com",
-            next_check_at=now,
+            next_check_at=now + timedelta(minutes=30),
         ),
         TrackedWork(
             project_id=1,
-            title="尚未到期",
-            source_url="https://example.com/future",
-            normalized_url="https://example.com/future",
+            title="首次检查带有效 token",
+            source_url="https://example.com/token-lease",
+            normalized_url="https://example.com/token-lease",
             url_match_hash="4" * 64,
             normalized_domain="example.com",
-            next_check_at=now + timedelta(hours=1),
+            next_check_at=now + timedelta(minutes=30),
+            link_check_dispatch_token="valid-token",
+        ),
+        TrackedWork(
+            project_id=1,
+            title="周期复查到期",
+            source_url="https://example.com/periodic-due",
+            normalized_url="https://example.com/periodic-due",
+            url_match_hash="5" * 64,
+            normalized_domain="example.com",
+            last_checked_at=now - timedelta(days=2),
+            next_check_at=now - timedelta(hours=3),
+        ),
+        TrackedWork(
+            project_id=1,
+            title="周期复查未到期",
+            source_url="https://example.com/periodic-future",
+            normalized_url="https://example.com/periodic-future",
+            url_match_hash="6" * 64,
+            normalized_domain="example.com",
+            last_checked_at=now - timedelta(days=1),
+            next_check_at=now + timedelta(hours=3),
         ),
         TrackedWork(
             project_id=1,
             title="已删除",
             source_url="https://example.com/deleted",
             normalized_url="https://example.com/deleted",
-            url_match_hash="5" * 64,
+            url_match_hash="7" * 64,
             normalized_domain="example.com",
-            next_check_at=now - timedelta(hours=3),
+            next_check_at=None,
             is_deleted=True,
             deleted_at=now - timedelta(days=1),
         ),
@@ -306,7 +334,7 @@ def test_work_link_check_scan_selects_due_works_in_index_order(
     with session_factory() as db:
         db.add_all(rows)
         db.commit()
-        first_id, older_due_id, due_id = rows[0].id, rows[1].id, rows[2].id
+        first_id, expired_lease_id = rows[0].id, rows[1].id
 
     sent: list[tuple[int, str]] = []
     monkeypatch.setattr(
@@ -318,7 +346,7 @@ def test_work_link_check_scan_selects_due_works_in_index_order(
         ),
     )
     monkeypatch.setattr(
-        "app.worker.actors.work_tracking.check_tracked_work_link.send",
+        "app.worker.actors.work_link_check.check_tracked_work_link.send",
         lambda work_id, dispatch_token: sent.append((work_id, dispatch_token)),
     )
 
@@ -329,15 +357,9 @@ def test_work_link_check_scan_selects_due_works_in_index_order(
         session_factory=session_factory
     )
 
-    assert first_selected == 3
+    assert first_selected == 2
     assert second_selected == 0
-    assert {work_id for work_id, _token in sent} == {
-        first_id,
-        older_due_id,
-        due_id,
-    }
-    sent_ids = [work_id for work_id, _token in sent]
-    assert sent_ids.index(older_due_id) < sent_ids.index(due_id)
+    assert {work_id for work_id, _token in sent} == {first_id, expired_lease_id}
     assert all(dispatch_token for _work_id, dispatch_token in sent)
 
 
@@ -370,12 +392,171 @@ def test_work_link_check_scan_releases_reservation_when_send_fails(
         ),
     )
     monkeypatch.setattr(
-        "app.worker.actors.work_tracking.check_tracked_work_link.send",
+        "app.worker.actors.work_link_check.check_tracked_work_link.send",
         lambda *_args: (_ for _ in ()).throw(RuntimeError("broker unavailable")),
     )
 
     with pytest.raises(RuntimeError, match="broker unavailable"):
         scheduler_jobs.work_link_check_scan_callback(session_factory=session_factory)
+
+    with session_factory() as db:
+        stored = db.get(TrackedWork, work_id)
+        assert stored is not None
+        assert stored.link_check_dispatch_token is None
+        assert from_store(stored.next_check_at) == scheduler_jobs.now_store()
+
+
+def _tracked_work_row(
+    *,
+    title: str,
+    url_hash: str,
+    last_checked_at=None,
+    next_check_at=None,
+) -> TrackedWork:
+    return TrackedWork(
+        project_id=1,
+        title=title,
+        source_url=f"https://example.com/{title}",
+        normalized_url=f"https://example.com/{title}",
+        url_match_hash=url_hash,
+        normalized_domain="example.com",
+        last_checked_at=last_checked_at,
+        next_check_at=next_check_at,
+    )
+
+
+@freeze_time("2026-06-17 09:00:00")
+def test_periodic_link_rechecks_dispatch_due_works_with_deterministic_delay(
+    monkeypatch,
+    session_factory,
+):
+    """04:00 维护只投递 last_checked_at IS NOT NULL 且到期作品；消息携带
+    maintenance_date 与确定性抖动延迟；同一维护日重复 Job 不再投递。"""
+    from types import SimpleNamespace
+
+    from app.geo_monitoring.services.work_link_checker import (
+        deterministic_link_check_delay_seconds,
+    )
+
+    now = scheduler_jobs.now_store()
+    maintenance_date = date(2026, 6, 17)
+    maintenance_boundary = datetime(
+        2026, 6, 17, 4, 0, tzinfo=ZoneInfo("Asia/Shanghai")
+    ).astimezone(timezone.utc)
+    rows = [
+        _tracked_work_row(
+            title="到期复查",
+            url_hash="1" * 64,
+            last_checked_at=now - timedelta(days=2),
+            next_check_at=now - timedelta(days=1),
+        ),
+        _tracked_work_row(
+            title="恰在边界到期",
+            url_hash="2" * 64,
+            last_checked_at=now - timedelta(days=1),
+            next_check_at=maintenance_boundary,
+        ),
+        _tracked_work_row(
+            title="未到期复查",
+            url_hash="3" * 64,
+            last_checked_at=now - timedelta(days=1),
+            next_check_at=now + timedelta(hours=3),
+        ),
+        _tracked_work_row(
+            title="待首次检查",
+            url_hash="4" * 64,
+            next_check_at=None,
+        ),
+    ]
+    with session_factory() as db:
+        db.add_all(rows)
+        db.commit()
+        due_id, boundary_due_id = rows[0].id, rows[1].id
+
+    sent: list[dict] = []
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_JITTER_SECONDS=7200,
+            WORK_CITATION_MAINTENANCE_MAX_CANDIDATES=5000,
+        ),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.work_link_check.check_tracked_work_link"
+        ".send_with_options",
+        lambda *, args, delay, **kwargs: sent.append({"args": args, "delay": delay}),
+    )
+
+    first_selected = scheduler_jobs.dispatch_periodic_link_rechecks(
+        session_factory=session_factory,
+        maintenance_date=maintenance_date,
+        maintenance_boundary=maintenance_boundary,
+    )
+    second_selected = scheduler_jobs.dispatch_periodic_link_rechecks(
+        session_factory=session_factory,
+        maintenance_date=maintenance_date,
+        maintenance_boundary=maintenance_boundary,
+    )
+
+    assert first_selected == 2
+    assert second_selected == 0
+    assert {item["args"][0] for item in sent} == {due_id, boundary_due_id}
+    for item in sent:
+        work_id, dispatch_token, sent_date = item["args"]
+        assert work_id in {due_id, boundary_due_id}
+        assert dispatch_token
+        assert sent_date == "2026-06-17"
+        expected_ms = (
+            deterministic_link_check_delay_seconds(work_id, maintenance_date, 7200)
+            * 1000
+        )
+        assert item["delay"] == expected_ms
+
+
+@freeze_time("2026-06-17 09:00:00")
+def test_periodic_link_rechecks_releases_reservation_when_send_fails(
+    monkeypatch,
+    session_factory,
+):
+    from types import SimpleNamespace
+
+    now = scheduler_jobs.now_store()
+    work = _tracked_work_row(
+        title="周期投递失败",
+        url_hash="8" * 64,
+        last_checked_at=now - timedelta(days=2),
+        next_check_at=now - timedelta(days=1),
+    )
+    with session_factory() as db:
+        db.add(work)
+        db.commit()
+        work_id = work.id
+
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_JITTER_SECONDS=7200,
+            WORK_CITATION_MAINTENANCE_MAX_CANDIDATES=5000,
+        ),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.work_link_check.check_tracked_work_link"
+        ".send_with_options",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("broker unavailable")),
+    )
+
+    with pytest.raises(RuntimeError, match="broker unavailable"):
+        scheduler_jobs.dispatch_periodic_link_rechecks(
+            session_factory=session_factory,
+            maintenance_date=date(2026, 6, 17),
+            maintenance_boundary=datetime(
+                2026, 6, 17, 4, 0, tzinfo=ZoneInfo("Asia/Shanghai")
+            ).astimezone(timezone.utc),
+        )
 
     with session_factory() as db:
         stored = db.get(TrackedWork, work_id)

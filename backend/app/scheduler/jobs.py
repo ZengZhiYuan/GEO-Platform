@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
 
@@ -286,9 +286,16 @@ def register_fact_integrity_audit_job(
 
 
 def work_link_check_scan_callback(*, session_factory: sessionmaker) -> int:
-    """补偿投递首次检查与到期复查；扫描事务内不访问外部 URL。"""
+    """60 秒轻量恢复：只补偿首次检查（``last_checked_at IS NULL`` 且无有效
+    派发租约），避免 Broker 发送失败后等待一天。
+
+    周期复查（``last_checked_at IS NOT NULL``）由每日 04:00 维护投递
+    （``dispatch_periodic_link_rechecks``），本扫描不为其投递消息；带有效
+    租约的在飞首次检查由 ``next_check_at > now`` 排除。扫描事务内不访问
+    外部 URL。
+    """
     from app.core.config import get_settings
-    from app.worker.actors.work_tracking import check_tracked_work_link
+    from app.worker.actors.work_link_check import check_tracked_work_link
 
     runtime_settings = get_settings()
     if not (
@@ -305,6 +312,8 @@ def work_link_check_scan_callback(*, session_factory: sessionmaker) -> int:
                 select(TrackedWork.id)
                 .where(
                     TrackedWork.is_deleted.is_(False),
+                    TrackedWork.last_checked_at.is_(None),
+                    TrackedWork.link_check_dispatch_token.is_(None),
                     or_(
                         TrackedWork.next_check_at.is_(None),
                         TrackedWork.next_check_at <= now,
@@ -324,6 +333,8 @@ def work_link_check_scan_callback(*, session_factory: sessionmaker) -> int:
                 .where(
                     TrackedWork.id == work_id,
                     TrackedWork.is_deleted.is_(False),
+                    TrackedWork.last_checked_at.is_(None),
+                    TrackedWork.link_check_dispatch_token.is_(None),
                     or_(
                         TrackedWork.next_check_at.is_(None),
                         TrackedWork.next_check_at <= now,
@@ -345,6 +356,107 @@ def work_link_check_scan_callback(*, session_factory: sessionmaker) -> int:
         except Exception:
             with session_factory() as db:
                 for pending_id, pending_token in reservations[index:]:
+                    db.execute(
+                        update(TrackedWork)
+                        .where(
+                            TrackedWork.id == pending_id,
+                            TrackedWork.link_check_dispatch_token == pending_token,
+                        )
+                        .values(
+                            next_check_at=now,
+                            link_check_dispatch_token=None,
+                        )
+                    )
+                db.commit()
+            raise
+    return len(reservations)
+
+
+def dispatch_periodic_link_rechecks(
+    *,
+    session_factory: sessionmaker,
+    maintenance_date: date,
+    maintenance_boundary: datetime,
+) -> int:
+    """每日 04:00 维护调用的周期复查投递（Task 8 维护入口复用）。
+
+    只选择 ``last_checked_at IS NOT NULL AND next_check_at <= maintenance_
+    boundary`` 的到期作品；消息使用 Dramatiq ``delay`` 选项按 work/date
+    确定性抖动分散到 04:00～06:00。交付租约覆盖最大抖动与启动余量：认领后
+    ``next_check_at`` 位于未来，同一维护日重复 Job 无法再选中，即使重复消息
+    到达，Actor 的 token CAS 也只会执行一个有效 token。
+    """
+    from app.core.config import get_settings
+    from app.geo_monitoring.services.work_link_checker import (
+        deterministic_link_check_delay_seconds,
+    )
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    runtime_settings = get_settings()
+    if not (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_TRACKING_LINK_CHECK_ENABLED
+    ):
+        return 0
+    jitter_seconds = getattr(
+        runtime_settings, "WORK_TRACKING_LINK_CHECK_JITTER_SECONDS", 7200
+    )
+    max_candidates = getattr(
+        runtime_settings, "WORK_CITATION_MAINTENANCE_MAX_CANDIDATES", 5000
+    )
+    now = now_store()
+    dispatch_until = now + timedelta(
+        seconds=jitter_seconds + WORK_LINK_DISPATCH_LEASE_SECONDS
+    )
+    maintenance_date_str = maintenance_date.isoformat()
+    reservations: list[tuple[int, str, int]] = []
+    with session_factory() as db:
+        candidate_ids = list(
+            db.execute(
+                select(TrackedWork.id)
+                .where(
+                    TrackedWork.is_deleted.is_(False),
+                    TrackedWork.last_checked_at.is_not(None),
+                    TrackedWork.next_check_at.is_not(None),
+                    TrackedWork.next_check_at <= maintenance_boundary,
+                )
+                .order_by(TrackedWork.next_check_at.asc(), TrackedWork.id)
+                .limit(max_candidates)
+            ).scalars()
+        )
+        for work_id in candidate_ids:
+            dispatch_token = uuid4().hex
+            delay_seconds = deterministic_link_check_delay_seconds(
+                work_id, maintenance_date, jitter_seconds
+            )
+            reserved_id = db.execute(
+                update(TrackedWork)
+                .where(
+                    TrackedWork.id == work_id,
+                    TrackedWork.is_deleted.is_(False),
+                    TrackedWork.last_checked_at.is_not(None),
+                    TrackedWork.next_check_at.is_not(None),
+                    TrackedWork.next_check_at <= maintenance_boundary,
+                )
+                .values(
+                    next_check_at=dispatch_until,
+                    link_check_dispatch_token=dispatch_token,
+                )
+                .returning(TrackedWork.id)
+            ).scalar_one_or_none()
+            if reserved_id is not None:
+                reservations.append((int(reserved_id), dispatch_token, delay_seconds))
+        db.commit()
+
+    for index, (work_id, dispatch_token, delay_seconds) in enumerate(reservations):
+        try:
+            check_tracked_work_link.send_with_options(
+                args=(work_id, dispatch_token, maintenance_date_str),
+                delay=delay_seconds * 1000,
+            )
+        except Exception:
+            with session_factory() as db:
+                for pending_id, pending_token, _pending_delay in reservations[index:]:
                     db.execute(
                         update(TrackedWork)
                         .where(

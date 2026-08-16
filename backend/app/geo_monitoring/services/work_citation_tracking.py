@@ -332,7 +332,7 @@ def create_works(
         runtime_settings.WORK_CITATION_TRACKING_ENABLED
         and runtime_settings.WORK_TRACKING_LINK_CHECK_ENABLED
     ):
-        from app.worker.actors.work_tracking import check_tracked_work_link
+        from app.worker.actors.work_link_check import check_tracked_work_link
 
         try:
             for work in created:

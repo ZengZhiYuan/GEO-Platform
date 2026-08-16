@@ -1,19 +1,31 @@
-"""受控作品链接检查、逐跳 SSRF 防护与网页元数据提取。"""
+"""受控作品链接检查、逐跳 SSRF 防护与网页元数据提取。
+
+调度语义（设计 §10.6）：
+- 首次检查由 60 秒轻量扫描/新作品创建投递；周期复查由每日 04:00 维护投递
+  到独立 ``work_link_check`` 队列；
+- 成功或失败写回后 ``next_check_at`` 对齐到下一维护日 04:00 边界，不再使用
+  ``checked_at + 24 小时``；
+- 进程内按 ``normalized_domain`` 限流：并发上限 1 + 最小请求间隔。
+"""
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import logging
 import socket
-from functools import lru_cache
-from threading import BoundedSemaphore
-from time import monotonic
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from html.parser import HTMLParser
-from typing import Callable
+from threading import BoundedSemaphore
+from time import monotonic, sleep
+from typing import Callable, Iterator
 from urllib.parse import urljoin, urlsplit
+from zoneinfo import ZoneInfo
 
 import httpx
 from sqlalchemy import or_, select, update
@@ -21,13 +33,21 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.core.timezone import from_store, now_store, to_store
-from app.geo_monitoring.models import TrackedWork, TrackedWorkUrlAlias
-from app.geo_monitoring.models import DomainSourceType
+from app.core.timezone import from_store, now_store, now_utc, to_store
+from app.geo_monitoring.models import (
+    DomainSourceType,
+    TrackedWork,
+    TrackedWorkUrlAlias,
+    WorkCitationWorkProjectionState,
+)
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
 
 
 logger = logging.getLogger(__name__)
+
+# WorkState 状态机稳定状态（work_citation_projection_state.py 词汇表子集）
+_PROJECTION_RUNNING = "running"
+_PROJECTION_COMPLETED = "completed"
 
 
 _PUBLISHED_AT_SOURCE_PRIORITY = {
@@ -67,6 +87,89 @@ Resolver = Callable[..., list]
 def _link_check_semaphore(max_concurrency: int) -> BoundedSemaphore:
     """限制单个 Worker 进程的外部链接检查并发。"""
     return BoundedSemaphore(max_concurrency)
+
+
+def next_link_check_boundary(
+    checked_at: datetime, timezone_name: str, recheck_days: int
+) -> datetime:
+    """把 ``next_check_at`` 对齐到下一维护日 04:00 边界（返回 aware UTC）。
+
+    不再使用 ``checked_at + 24 小时``：05:00 完成的检查如果按 +24h 会落到
+    05:00 并错过次日 04:00，实际复查延迟到约 47 小时。成功或失败写回统一
+    取检查完成时刻所在本地日的 ``recheck_days`` 天后的 04:00（如 1 天 →
+    次日 04:00，约 23 小时）。
+    """
+    tz = ZoneInfo(timezone_name)
+    local = checked_at.astimezone(tz)
+    boundary = (
+        datetime(local.year, local.month, local.day, 4, 0, tzinfo=tz)
+        + timedelta(days=recheck_days)
+    )
+    return boundary.astimezone(timezone.utc)
+
+
+def deterministic_link_check_delay_seconds(
+    work_id: int, maintenance_date: date, jitter_seconds: int
+) -> int:
+    """同一作品同一维护日的确定性抖动延迟（0..jitter 秒）。
+
+    周期复查消息按该延迟投递到 04:00～06:00 窗口；哈希输入包含维护日与
+    work_id，重试/重复 Job 不会改变该作品当天的抖动槽位。
+    """
+    digest = hashlib.sha256(
+        f"{maintenance_date.isoformat()}:{work_id}".encode("utf-8")
+    ).digest()
+    return int.from_bytes(digest[:8], "big") % (jitter_seconds + 1)
+
+
+@dataclass(slots=True)
+class _DomainGate:
+    semaphore: BoundedSemaphore
+    last_request_at: float
+
+
+# 进程内域名闸门：key 为 normalized_domain（作品数量有界，不做 LRU 淘汰）。
+_DOMAIN_GATES: dict[str, _DomainGate] = {}
+_DOMAIN_GATE_LOCK = threading.Lock()
+
+
+@contextmanager
+def _domain_request_gate(domain: str) -> Iterator[None]:
+    """进程内按域名限流：并发上限 + 单调时钟最小请求间隔。
+
+    仅当两个配置键都存在时启用（测试 SimpleNamespace 缺省视为禁用）；请求
+    发起时记录单调时钟，同一域名下一次请求必须等待最小间隔，防止 04:00
+    维护对同一站点形成请求洪峰。外部 HTTP 前后均不持有数据库事务。
+    """
+    settings = get_settings()
+    concurrency = getattr(
+        settings, "WORK_TRACKING_LINK_CHECK_PER_DOMAIN_CONCURRENCY", None
+    )
+    min_interval = getattr(
+        settings, "WORK_TRACKING_LINK_CHECK_PER_DOMAIN_MIN_INTERVAL_SECONDS", None
+    )
+    if concurrency is None or min_interval is None:
+        yield
+        return
+    with _DOMAIN_GATE_LOCK:
+        gate = _DOMAIN_GATES.get(domain)
+        if gate is None:
+            gate = _DomainGate(BoundedSemaphore(int(concurrency)), 0.0)
+            _DOMAIN_GATES[domain] = gate
+    gate.semaphore.acquire()
+    try:
+        while True:
+            now = monotonic()
+            with _DOMAIN_GATE_LOCK:
+                eligible = now - gate.last_request_at >= float(min_interval)
+                if eligible:
+                    gate.last_request_at = now
+            if eligible:
+                break
+            sleep(max(0.0, min(0.1, gate.last_request_at + min_interval - now)))
+        yield
+    finally:
+        gate.semaphore.release()
 
 
 def _require_global_address(raw_address: str) -> None:
@@ -384,8 +487,16 @@ def _add_alias_if_available(db, work: TrackedWork, url: str, alias_type: str) ->
     return True
 
 
-def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> None:
-    """Actor 服务入口；外部请求结束后以短事务幂等写回。"""
+def execute_work_link_check(
+    work_id: int,
+    dispatch_token: str | None = None,
+    maintenance_date: str | None = None,
+) -> None:
+    """Actor 服务入口；外部请求结束后以短事务幂等写回。
+
+    ``maintenance_date`` 只用于日志与抖动槽位归属（周期复查消息携带），
+    不影响写回边界计算。
+    """
     settings = get_settings()
     if not (
         settings.WORK_CITATION_TRACKING_ENABLED
@@ -428,6 +539,8 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
                 TrackedWork.url_match_hash,
                 TrackedWork.link_status,
                 TrackedWork.consecutive_failures,
+                TrackedWork.last_checked_at,
+                TrackedWork.normalized_domain,
             )
         ).one_or_none()
         db.commit()
@@ -438,11 +551,15 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
         expected_hash = str(claimed[2])
         previous_status = str(claimed[3])
         previous_failures = int(claimed[4])
+        was_first_check = claimed[5] is None
+        claimed_domain = claimed[6]
 
     checked_at = now_store()
     try:
+        gate_domain = claimed_domain or urlsplit(source_url).hostname or "unknown"
         with _link_check_semaphore(settings.WORK_TRACKING_LINK_CHECK_MAX_CONCURRENCY):
-            result = fetch_work_page(source_url)
+            with _domain_request_gate(gate_domain):
+                result = fetch_work_page(source_url)
         error_code = None
     except UnsafeWorkUrlError:
         result = None
@@ -451,12 +568,17 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
         result = None
         error_code = "request_failed"
 
+    projection_enabled = bool(
+        getattr(settings, "WORK_CITATION_PROJECTION_ENABLED", False)
+    )
     with SessionLocal() as db:
         work = db.execute(
-            select(TrackedWork).where(
+            select(TrackedWork)
+            .where(
                 TrackedWork.id == work_id,
                 TrackedWork.is_deleted.is_(False),
             )
+            .with_for_update()
         ).scalar_one_or_none()
         if (
             work is None
@@ -468,9 +590,15 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
             return
         work.last_checked_at = checked_at
         work.check_error_code = error_code
-        # 周期复查按维护业务日间隔；天→小时换算保持当前行为（1 天 == 24 小时）
-        work.next_check_at = checked_at + timedelta(
-            days=settings.WORK_TRACKING_LINK_CHECK_RECHECK_DAYS
+        # 成功或失败统一对齐到下一维护日 04:00 边界（05:00 完成 → 次日 04:00，
+        # 不再使用 checked_at + 24 小时，避免周期复查错过边界延迟到约 47 小时）
+        maintenance_timezone = getattr(
+            settings, "WORK_CITATION_MAINTENANCE_TIMEZONE", "Asia/Shanghai"
+        )
+        work.next_check_at = next_link_check_boundary(
+            checked_at,
+            maintenance_timezone,
+            settings.WORK_TRACKING_LINK_CHECK_RECHECK_DAYS,
         )
         if result is None:
             work.consecutive_failures = previous_failures + 1
@@ -480,6 +608,10 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
                 work.link_status = "unknown"
             else:
                 work.link_status = previous_status
+            if was_first_check and projection_enabled:
+                # 显式失败同样提前解除第 1 代防抖；超时崩溃路径不写回，
+                # 保持自然 120 秒防抖
+                _release_first_check_projection_debounce(db, work)
             db.commit()
             return
         work.last_http_status = result.status_code
@@ -568,26 +700,20 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
                         source_classifier_version=domain_row.classifier_version,
                     )
                 )
-        if alias_added and getattr(
-            settings, "WORK_CITATION_PROJECTION_ENABLED", False
-        ):
-            # 与别名写回共用事务写入新一代 rebuild 请求；旧直接 backfill Actor
-            # 已由 generation + token 的 Work Actor 取代。
-            from app.geo_monitoring.services.work_citation_projection_state import (
-                request_work_projection,
-            )
-
-            request_work_projection(
-                db,
-                work,
-                reason="alias_changed",
-                operation="rebuild",
-                priority=2,
+        if was_first_check and projection_enabled:
+            _release_first_check_projection_debounce(db, work)
+        if alias_added and projection_enabled:
+            _merge_alias_into_work_projection(db, work)
+        if maintenance_date is not None:
+            logger.info(
+                "work link check completed work_id=%s maintenance_date=%s "
+                "status=%s",
+                work_id,
+                maintenance_date,
+                work.link_status,
             )
         db.commit()
-        if alias_added and getattr(
-            settings, "WORK_CITATION_PROJECTION_ENABLED", False
-        ):
+        if alias_added and projection_enabled:
             # 数据已提交后即时补位；异常只记日志，由 scheduler 扫描兜底。
             from app.geo_monitoring.services.work_citation_projection_dispatch import (
                 kick_work_citation_projection_dispatch,
@@ -601,3 +727,71 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
                     "work_id=%s",
                     work_id,
                 )
+
+
+def _projection_state(db, work: TrackedWork) -> WorkCitationWorkProjectionState | None:
+    return db.execute(
+        select(WorkCitationWorkProjectionState).where(
+            WorkCitationWorkProjectionState.work_id == work.id
+        )
+    ).scalar_one_or_none()
+
+
+def _release_first_check_projection_debounce(
+    db, work: TrackedWork
+) -> None:
+    """首次检查完成（成功或显式失败）后提前解除第 1 代 new_work 防抖。
+
+    min 语义保证慢完成/超时完成的首次检查不会把派发时刻推迟到自然 120 秒
+    防抖之后：检查早于防抖完成时提前到当前时刻，晚于防抖完成时保持不变，
+    60 秒派发器始终按 dispatch_not_before 派发。
+    """
+    state = _projection_state(db, work)
+    if (
+        state is None
+        or state.requested_generation != 1
+        or state.status in (_PROJECTION_RUNNING, _PROJECTION_COMPLETED)
+        or state.dispatch_not_before is None
+    ):
+        return
+    # from_store 归一化：SQLite 测试库回读为 naive，生产 PG 为 aware
+    current = from_store(state.dispatch_not_before)
+    state.dispatch_not_before = min(current, now_utc())
+    db.flush()
+
+
+def _merge_alias_into_work_projection(db, work: TrackedWork) -> None:
+    """别名发现后的代际合并（与链接写回共用同一事务，作品行 FOR UPDATE 内）。
+
+    - 第 1 代仍未运行/完成：只更新同代输入（投影 Actor 执行时实时读取别名表）
+      并提前解除防抖，绝不重复请求新代（避免同一次检查产生两代请求）；
+    - 第 1 代已运行/完成或更高代：``request_work_projection`` 创建
+      ``alias_changed`` 新一代（priority=2），由统一 Dispatcher 派发。
+    提交后由调用方 kick 即时补位；不直接发送历史回算 Actor。
+    """
+    from app.geo_monitoring.services.work_citation_projection_state import (
+        request_work_projection,
+    )
+
+    state = _projection_state(db, work)
+    if (
+        state is not None
+        and state.requested_generation == 1
+        and state.status not in (_PROJECTION_RUNNING, _PROJECTION_COMPLETED)
+    ):
+        # from_store 归一化：SQLite 测试库回读为 naive，生产 PG 为 aware
+        current = (
+            from_store(state.dispatch_not_before)
+            if state.dispatch_not_before is not None
+            else now_utc()
+        )
+        state.dispatch_not_before = min(current, now_utc())
+        db.flush()
+        return
+    request_work_projection(
+        db,
+        work,
+        reason="alias_changed",
+        operation="rebuild",
+        priority=2,
+    )
