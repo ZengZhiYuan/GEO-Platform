@@ -347,6 +347,41 @@ def _prepare_run_claim(db, run_id: int, token: str) -> None:
     db.commit()
 
 
+def _prepare_run_dispatched(
+    db,
+    run_id: int,
+    token: str,
+    *,
+    lease_seconds: int = 119,
+    status: str = "dispatched",
+    processed_at=None,
+) -> None:
+    """直接构造 RunState 派发态（模拟 Task 4 Dispatcher 的 dispatched + token + 交付租约）。
+
+    生产路径中 Run 由 Dispatcher 认领到 ``dispatched``（120 秒交付租约、不消耗
+    执行尝试），Actor 执行认领走 dispatched→running token CAS；本 helper 直接写
+    状态行，绕过 legacy ``claim_run_projection`` 的 running 预留路径。
+    """
+    db.expire_all()
+    run = db.execute(
+        select(MonitorRun).where(MonitorRun.id == run_id)
+    ).scalar_one()
+    mark_run_projection_pending(db, run)
+    db.commit()
+    db.execute(
+        update(WorkCitationProjectionState)
+        .where(WorkCitationProjectionState.run_id == run_id)
+        .values(
+            status=status,
+            dispatch_token=token,
+            lease_until=now_utc() + timedelta(seconds=lease_seconds),
+            processed_at=processed_at,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+
+
 def _establish_barrier(
     db, project_id: int, run_id: int, token: str, *, lease_seconds: int = 360
 ) -> None:
@@ -875,6 +910,88 @@ def test_run_actor_superseded_during_compute_does_not_clobber_state(
         assert state.dispatch_token == "new-run-tok"
         assert state.error_code is None
     assert len(kicks) == 1
+
+
+def test_run_actor_dispatched_claim_branch_dual_lease_semantics(
+    db, session_factory, monkeypatch
+):
+    """生产派发态（dispatched）执行认领：CAS 递增 attempt + 重复消息 no-op + 交付租约过期不消耗尝试。
+
+    评审修复：既有 Run Actor 测试全部经 ``_prepare_run_claim``（legacy
+    ``claim_run_projection`` → running 预留）构造，``claim_run_execution`` 的
+    dispatched→running 分支——生产唯一可达分支——缺少覆盖；本测试直接构造
+    ``status='dispatched' + token + 未来交付租约`` 后调用 ``execute_run_projection``。
+    """
+    from app.geo_monitoring.services import work_citation_projection as svc
+
+    seeded = _seed_work_scenario(db)
+    run_id = seeded["run_id"]
+    project_id = seeded["project_id"]
+    token = "run-disp-tok"
+
+    real = svc.replace_run_projection_claim
+    compute_calls = {"n": 0}
+    observed = {}
+
+    def _spy(factory, run_id_, token_, source_generation, *, renew_barrier=None):
+        compute_calls["n"] += 1
+        with session_factory() as s:
+            state = _state(s, run_id_)
+            observed["status"] = state.status
+            observed["attempt"] = state.attempt_count
+            observed["lease"] = store_to_utc(state.lease_until)
+        return real(factory, run_id_, token_, source_generation, renew_barrier=renew_barrier)
+
+    monkeypatch.setattr(svc, "replace_run_projection_claim", _spy)
+    kicks = _spy_kick(monkeypatch)
+
+    # 阶段 1：dispatched→running token CAS 才递增 attempt 并重置 360 秒执行租约
+    _prepare_run_dispatched(db, run_id, token, lease_seconds=119)
+    _establish_barrier(db, project_id, run_id, token)
+    execute_run_projection(run_id, token, session_factory=session_factory)
+
+    assert compute_calls["n"] == 1
+    assert observed["status"] == "running"
+    assert observed["attempt"] == 1
+    # 执行租约从认领时刻起算完整 360 秒（交付租约 119 秒内到达不侵蚀执行租约）
+    assert observed["lease"] > now_utc() + timedelta(seconds=300)
+    with session_factory() as s:
+        state = _state(s, run_id)
+        assert state.status == "completed"
+        assert state.attempt_count == 1
+        assert state.lease_until is None
+
+    # 阶段 2：首执行在飞（running + processed_at 非空 + 同 token）时重复消息 no-op
+    _establish_barrier(db, project_id, run_id, token)
+    _prepare_run_dispatched(
+        db,
+        run_id,
+        token,
+        status="running",
+        processed_at=now_utc(),
+        lease_seconds=360,
+    )
+    execute_run_projection(run_id, token, session_factory=session_factory)
+
+    assert compute_calls["n"] == 1
+    with session_factory() as s:
+        state = _state(s, run_id)
+        assert state.status == "running"
+        assert state.attempt_count == 1
+
+    # 阶段 3：交付租约过期（消息迟到）时执行认领失败、不消耗尝试、不进入计算
+    _establish_barrier(db, project_id, run_id, token)
+    _prepare_run_dispatched(db, run_id, token, lease_seconds=-1)
+    execute_run_projection(run_id, token, session_factory=session_factory)
+
+    assert compute_calls["n"] == 1
+    with session_factory() as s:
+        state = _state(s, run_id)
+        assert state.status == "dispatched"
+        assert state.dispatch_token == token
+        assert state.attempt_count == 1
+    # 每次消息终结（含 no-op）都恰好补位一次
+    assert len(kicks) == 3
 
 
 # ---------------------------------------------------------------------------
