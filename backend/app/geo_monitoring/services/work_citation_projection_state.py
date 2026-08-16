@@ -141,6 +141,9 @@ def request_work_projection(
         state.request_reason = reason
         state.priority = priority
         state.requested_generation += 1
+        # attempt_count 按代计数（设计 §6.2）：新一代请求必须重置，
+        # 否则终态失败（耗尽 4 次）后的新请求会继承旧计数而立即终态
+        state.attempt_count = 0
         state.window_start_at = window_start_at
         state.requested_at = requested_at
         state.projection_version = CURRENT_WORK_CITATION_PROJECTION_VERSION

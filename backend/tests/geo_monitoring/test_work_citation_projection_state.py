@@ -493,6 +493,62 @@ class TestAttemptAndRetry:
         assert terminal.error_code == "projection_database_error"
         assert terminal.lease_until is None
 
+    def test_new_request_after_terminal_failure_resets_attempt_count(self, db) -> None:
+        """attempt_count 按代计数：终态失败后人工重试产生新代，尝试计数归零，
+        新代第一次失败仍按 30 秒安排重试，而不是立即终态。"""
+        project = _make_project(db)
+        work = _make_work(db, project.id)
+        state = _request(
+            db, work, reason="manual_retry", priority=2, requested_at=_FROZEN
+        )
+        generation = state.requested_generation
+        db.commit()
+        for token in (f"tok-{i}" for i in range(1, 4)):
+            _simulate_dispatch(db, work.id, token)
+            claim = claim_work_execution(db, work.id, generation, token)
+            assert claim is not None
+            assert fail_work_projection(
+                db, work.id, generation, token, error_code="projection_database_error"
+            ) is True
+            db.commit()
+        _simulate_dispatch(db, work.id, "tok-4")
+        claim = claim_work_execution(db, work.id, generation, "tok-4")
+        assert claim is not None
+        assert fail_work_projection(
+            db, work.id, generation, "tok-4", error_code="projection_database_error"
+        ) is True
+        db.commit()
+        assert _state(db, work.id).attempt_count == 4
+
+        # 新一代人工重试：attempt_count 必须重置为 0
+        newer = _request(
+            db,
+            work,
+            reason="manual_retry",
+            priority=2,
+            requested_at=_FROZEN + timedelta(hours=1),
+        )
+        db.commit()
+        assert newer.requested_generation == 2
+        assert newer.attempt_count == 0
+        assert newer.status == "pending"
+
+        # 新代第一次失败：按 30 秒设置 next_retry_at，不得立即终态
+        _simulate_dispatch(db, work.id, "tok-new")
+        claim = claim_work_execution(db, work.id, 2, "tok-new")
+        assert claim is not None
+        assert fail_work_projection(
+            db, work.id, 2, "tok-new", error_code="projection_database_error"
+        ) is True
+        db.commit()
+
+        failed = _state(db, work.id)
+        assert failed.attempt_count == 1
+        assert failed.status == "failed"
+        assert failed.next_retry_at is not None
+        delay = store_to_utc(failed.next_retry_at) - store_to_utc(failed.processed_at)
+        assert delay == timedelta(seconds=30)
+
     def test_fail_with_old_token_cannot_change_newest_generation(self, db) -> None:
         project = _make_project(db)
         work = _make_work(db, project.id)
@@ -627,7 +683,8 @@ class TestCompletion:
         assert state.status == "completed"
         assert state.completed_generation == 2
         assert state.projected_event_count == 3
-        assert state.attempt_count == 2
+        # attempt_count 按代计数：新一代请求已重置为 0，仅计当前代 1 次执行
+        assert state.attempt_count == 1
 
     def test_complete_wrong_status_is_noop(self, db) -> None:
         project = _make_project(db)
