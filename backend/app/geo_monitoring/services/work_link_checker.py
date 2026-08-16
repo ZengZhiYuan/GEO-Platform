@@ -568,16 +568,36 @@ def execute_work_link_check(work_id: int, dispatch_token: str | None = None) -> 
                         source_classifier_version=domain_row.classifier_version,
                     )
                 )
+        if alias_added and getattr(
+            settings, "WORK_CITATION_PROJECTION_ENABLED", False
+        ):
+            # 与别名写回共用事务写入新一代 rebuild 请求；旧直接 backfill Actor
+            # 已由 generation + token 的 Work Actor 取代。
+            from app.geo_monitoring.services.work_citation_projection_state import (
+                request_work_projection,
+            )
+
+            request_work_projection(
+                db,
+                work,
+                reason="alias_changed",
+                operation="rebuild",
+                priority=2,
+            )
         db.commit()
         if alias_added and getattr(
             settings, "WORK_CITATION_PROJECTION_ENABLED", False
         ):
-            from app.worker.actors.work_tracking import backfill_work_citation_projection
+            # 数据已提交后即时补位；异常只记日志，由 scheduler 扫描兜底。
+            from app.geo_monitoring.services.work_citation_projection_dispatch import (
+                kick_work_citation_projection_dispatch,
+            )
 
             try:
-                backfill_work_citation_projection.send(work_id)
+                kick_work_citation_projection_dispatch()
             except Exception:
                 logger.exception(
-                    "failed to enqueue work citation backfill after alias work_id=%s",
+                    "failed to kick work citation projection dispatch after alias "
+                    "work_id=%s",
                     work_id,
                 )

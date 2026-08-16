@@ -364,6 +364,50 @@ def _release_barrier(db: Session, project_id: int, run_state_id: int | None, tok
     )
 
 
+def renew_run_projection_barrier(
+    db: Session,
+    project_id: int,
+    run_id: int,
+    token: str,
+    now: datetime | None = None,
+) -> bool:
+    """token CAS 续租 P0 barrier（Task 5 Run Actor 计算期间按固定间隔调用）。
+
+    仅当屏障仍归属同一 Run 且持有同 token（未激活/已释放/被新 token 接管时
+    不命中）才延长 ``run_barrier_lease_until``；命中返回 True。Actor 发现返回
+    False 时不得以新 token 接管，屏障周期交给 Dispatcher 排空循环管理。
+    """
+    if now is None:
+        now = now_utc()
+    target = WorkCitationProjectProjectionState
+    lease = now + timedelta(
+        seconds=_setting(_settings(), "WORK_CITATION_PROJECTION_RUN_BARRIER_LEASE_SECONDS")
+    )
+    result = db.execute(
+        update(target)
+        .where(
+            target.project_id == project_id,
+            target.run_barrier_active.is_(True),
+            target.run_barrier_run_state_id == run_id,
+            target.run_barrier_token == token,
+        )
+        .values(run_barrier_lease_until=lease)
+        .execution_options(synchronize_session=False)
+    )
+    return result.rowcount == 1
+
+
+def release_run_projection_barrier(
+    db: Session, project_id: int, run_id: int, token: str
+) -> None:
+    """token CAS 释放 P0 barrier（Run Actor 完成/失败/superseded 后调用）。
+
+    同 token 才解除；屏障已被新 token 接管时不触碰，扫描器会按新 Run 周期
+    管理该屏障。
+    """
+    _release_barrier(db, project_id, run_id, token)
+
+
 def _barrier_guarded_by_other_run(
     db: Session, project_id: int, run_id: int, now: datetime
 ) -> bool:

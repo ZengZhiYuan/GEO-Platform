@@ -19,7 +19,7 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
@@ -81,6 +81,7 @@ CURRENT_WORK_CITATION_PROJECTION_VERSION = 1
 _ANALYSIS_READY = frozenset({"completed", "partial_success"})
 
 _PENDING = "pending"
+_DISPATCHED = "dispatched"
 _RUNNING = "running"
 _COMPLETED = "completed"
 _STALE = "stale"
@@ -915,35 +916,55 @@ def claim_run_projection(db: Session, run_id: int, dispatch_token: str) -> bool:
 
 
 def claim_run_execution(db: Session, run_id: int, dispatch_token: str) -> bool:
-    """Actor 一次性执行认领：running + 同 token + 租约未过期 → 原子标记执行并延长租约。
+    """Actor 一次性执行认领：dispatched→running 或 legacy running，token CAS 原子标记。
 
-    Scheduler 通过 ``claim_run_projection`` 把状态预留为 running、写入 token 并设置
-    未来租约。Actor 首次执行用条件 UPDATE 把 ``processed_at`` 置为执行开始时间作为
-    「已认领」信号，并延长 ``lease_until`` 到完整执行租约：只有首个匹配的 Actor 命中
-    1 行；Broker 重投/并发消费同一 token 的后续 Actor 因 ``processed_at`` 已非 NULL
-    命中 0 行直接 no-op。租约在真实到期前不会被扫描器回收，执行中的任务不会被反复
-    重派发；到期后由 Scheduler 回收重新投递，恢复语义不变。
+    双租约协议（设计 §10.4）：Dispatcher 认领 Run 只进入 ``dispatched`` 并设置
+    120 秒消息交付租约、不消耗尝试次数；Actor 实际开始时才通过 token CAS 转为
+    ``running``，此时增加执行尝试次数并把租约重置为从开始时计算的 360 秒执行
+    租约（``WORK_CITATION_PROJECTION_EXECUTION_LEASE_SECONDS``），Broker 等待
+    与重复交付不侵蚀执行租约、不消耗执行尝试。
+
+    - 命中 ``dispatched`` 分支（新派发协议）：dispatched→running 的原子转移本身
+      即「已认领」信号；已提交的 ``processed_at`` 不参与判定，被扫描器回收后
+      重新派发的 Run 仍可被新 token 认领（提交前终止 → 执行租约到期 → 回收 → 恢复）；
+    - 命中 ``running`` 分支（legacy Scheduler 预留路径）：保留 ``processed_at``
+      为「已认领」信号，仅首个 Actor 命中 1 行，重投/并发消费直接 no-op；
+    - 两种分支均把 ``lease_until`` 延长到完整执行租约，执行中的任务不会被扫描器
+      反复回收；到期后由 Scheduler/Dispatcher 回收重新投递，恢复语义不变。
     """
     from app.core.config import get_settings
 
     settings = get_settings()
     now = now_utc()
     execution_lease = now + timedelta(
-        seconds=settings.WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS
+        seconds=settings.WORK_CITATION_PROJECTION_EXECUTION_LEASE_SECONDS
     )
     result = db.execute(
         update(WorkCitationProjectionState)
         .where(
             WorkCitationProjectionState.run_id == run_id,
-            WorkCitationProjectionState.status == _RUNNING,
             WorkCitationProjectionState.dispatch_token == dispatch_token,
             WorkCitationProjectionState.lease_until.is_not(None),
             WorkCitationProjectionState.lease_until > now,
-            WorkCitationProjectionState.processed_at.is_(None),
+            or_(
+                WorkCitationProjectionState.status == _DISPATCHED,
+                and_(
+                    WorkCitationProjectionState.status == _RUNNING,
+                    WorkCitationProjectionState.processed_at.is_(None),
+                ),
+            ),
         )
         .values(
+            status=_RUNNING,
             lease_until=execution_lease,
             processed_at=now,
+            attempt_count=case(
+                (
+                    WorkCitationProjectionState.status == _DISPATCHED,
+                    WorkCitationProjectionState.attempt_count + 1,
+                ),
+                else_=WorkCitationProjectionState.attempt_count,
+            ),
         )
         .execution_options(synchronize_session=False)
     )
@@ -1433,13 +1454,21 @@ def replace_work_projection_claim(
 
 
 def replace_run_projection_claim(
-    session_factory, run_id: int, token: str, source_generation: int
+    session_factory,
+    run_id: int,
+    token: str,
+    source_generation: int,
+    *,
+    renew_barrier: Callable[[], None] | None = None,
 ) -> int:
     """Actor 写协议（Run）：锁外集合式暂存 + 短事务按 work_id 升序行锁原子交换。
 
     新旧受影响作品集合去重后统一按 ``work_id`` 升序锁定；超过
     ``WORK_CITATION_RUN_MAX_AFFECTED_WORKS`` 抛出 ``projection_run_fanout_exceeded``
-    （在锁外计数，不进入短写事务）。返回本次写入事件数。
+    （在锁外计数，不进入短写事务）。``renew_barrier`` 回调在 TX1 暂存提交后、
+    TX2 最终写入前恰好调用一次，供 Run Actor 按固定间隔续租 P0 barrier
+    （设计 §9.3「每次最终写入前至少续租一次」）；回调异常由调用方负责吞掉。
+    返回本次写入事件数。
     """
     engine = _claim_engine(session_factory)
     is_pg = engine.dialect.name == "postgresql"
@@ -1510,6 +1539,9 @@ def replace_run_projection_claim(
         finally:
             db.close()
 
+        if renew_barrier is not None:
+            renew_barrier()
+
         try:
             # TX2：短写事务原子交换
             db = Session(bind=conn)
@@ -1570,32 +1602,251 @@ def replace_run_projection_claim(
         return event_count
 
 
-def execute_run_projection(
-    run_id: int, dispatch_token: str, session_factory=None
+def _kick_dispatch_safely(session_factory=None) -> None:
+    """Actor 终结后恰好一次即时补位；kick 异常只记日志，不回滚已提交投影。"""
+    from app.geo_monitoring.services.work_citation_projection_dispatch import (
+        kick_work_citation_projection_dispatch,
+    )
+
+    try:
+        kick_work_citation_projection_dispatch(session_factory)
+    except Exception:  # noqa: BLE001
+        logger.warning("work citation projection dispatch kick failed", exc_info=True)
+
+
+def _fail_work_projection(factory, claim, error_code: str) -> None:
+    """独立短事务记录 Work 执行失败（稳定错误码 + 退避重试时间）。
+
+    新一代请求已清空旧 token，CAS 不命中时 no-op，不覆盖新代状态；
+    失败状态写不进时由执行租约到期后的 Dispatcher 回收恢复。
+    """
+    from app.geo_monitoring.services.work_citation_projection_state import (
+        fail_work_projection,
+    )
+
+    try:
+        with factory() as db:
+            fail_work_projection(
+                db,
+                claim.work_id,
+                claim.generation,
+                claim.dispatch_token,
+                error_code=error_code,
+            )
+            db.commit()
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "work projection fail record failed work_id=%s",
+            claim.work_id,
+            exc_info=True,
+        )
+
+
+def _renew_barrier_safely(factory, project_id: int, run_id: int, token: str) -> None:
+    """Run Actor 计算期间续租 P0 barrier：短事务 token CAS，失败只记日志。
+
+    屏障已被新 token 接管/释放时返回 False 即不命中，Actor 不得以新 token
+    接管，屏障周期由 Dispatcher 排空循环管理。
+    """
+    from app.geo_monitoring.services.work_citation_projection_dispatch import (
+        renew_run_projection_barrier,
+    )
+
+    try:
+        with factory() as db:
+            renew_run_projection_barrier(db, project_id, run_id, token)
+            db.commit()
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "run projection barrier renew failed run_id=%s", run_id, exc_info=True
+        )
+
+
+def _release_barrier_safely(factory, project_id: int, run_id: int, token: str) -> None:
+    """Run Actor 终结释放 P0 barrier：短事务 token CAS，失败只记日志。
+
+    同 token 才解除；发现新 token 时不得触碰新屏障，扫描器会按新 Run 周期
+    管理该屏障。
+    """
+    from app.geo_monitoring.services.work_citation_projection_dispatch import (
+        release_run_projection_barrier,
+    )
+
+    try:
+        with factory() as db:
+            release_run_projection_barrier(db, project_id, run_id, token)
+            db.commit()
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "run projection barrier release failed run_id=%s", run_id, exc_info=True
+        )
+
+
+def _validate_run_projection_entry(
+    factory, run_id: int, token: str
+) -> int | None:
+    """Run Actor 入口复核（设计 §9.3）：barrier 归属 + 同项目活动 Works 为零。
+
+    通过时返回该项目 project_id；违例返回 None（不进入锁外计算，交由
+    Dispatcher 重新排空，Actor 仍补位一次）。barrier 功能关闭
+    （``WORK_CITATION_PROJECTION_SAME_PROJECT_RUN_BARRIER_ENABLED`` 为 False）
+    时跳过复核直接放行，避免运行饿死。
+    """
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    with factory() as db:
+        row = db.execute(
+            select(WorkCitationProjectionState.project_id).where(
+                WorkCitationProjectionState.run_id == run_id
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        project_id = int(row)
+        if not getattr(
+            settings, "WORK_CITATION_PROJECTION_SAME_PROJECT_RUN_BARRIER_ENABLED", True
+        ):
+            return project_id
+        barrier = db.execute(
+            select(
+                WorkCitationProjectProjectionState.run_barrier_run_state_id,
+                WorkCitationProjectProjectionState.run_barrier_token,
+            ).where(
+                WorkCitationProjectProjectionState.project_id == project_id,
+                WorkCitationProjectProjectionState.run_barrier_active.is_(True),
+            )
+        ).one_or_none()
+        if barrier is None or barrier[0] != run_id or barrier[1] != token:
+            return None
+        now = now_utc()
+        active_works = db.scalar(
+            select(func.count())
+            .select_from(WorkCitationWorkProjectionState)
+            .where(
+                WorkCitationWorkProjectionState.project_id == project_id,
+                WorkCitationWorkProjectionState.status.in_((_DISPATCHED, _RUNNING)),
+                WorkCitationWorkProjectionState.lease_until.is_not(None),
+                WorkCitationWorkProjectionState.lease_until > now,
+            )
+        )
+        if active_works:
+            return None
+    return project_id
+
+
+def _load_source_generation(factory, project_id: int) -> int:
+    """Run Actor 冻结项目来源代数；无项目控制行时取 0（与 Work 路径同语义）。"""
+    with factory() as db:
+        value = db.execute(
+            select(WorkCitationProjectProjectionState.source_generation).where(
+                WorkCitationProjectProjectionState.project_id == project_id
+            )
+        ).scalar_one_or_none()
+        return int(value) if value is not None else 0
+
+
+def execute_work_projection(
+    work_id: int, generation: int, dispatch_token: str, session_factory=None
 ) -> None:
-    """Actor 服务入口：短事务认领 → 独立事务重建 → 独立事务写 completed/failed。"""
+    """Work Actor 服务入口：短事务执行认领 → 锁外暂存 → 短事务原子交换/完成。
+
+    流程（设计 §9.2 / §10.4）：
+    - 短事务 ``claim_work_execution``：dispatched→running token CAS 才启动
+      360 秒执行租约并递增 attempt；同 token 重复消息/代数演进/交付租约过期
+      命中 0 行直接 no-op（Broker 等待不侵蚀执行租约，交付失败不消耗尝试）；
+    - ``replace_work_projection_claim``：锁外暂存 + 短事务按 work_id 升序行锁
+      原子交换并内部 CAS 完成；superseded 由稳定错误码承载；
+    - 失败在独立短事务记录稳定错误码与退避重试时间，不覆盖新一代状态；
+    - ``finally`` 恰好一次 kick，kick 异常只记日志，不回滚已提交投影。
+    """
     from app.core.database import SessionLocal
 
     factory = session_factory or SessionLocal
-    with factory() as db:
-        claimed = claim_run_execution(db, run_id, dispatch_token)
-        db.commit()
-        if not claimed:
-            return
     try:
         with factory() as db:
-            event_count = replace_run_projection(db, run_id)
-            _write_projection_completed(db, run_id, dispatch_token, event_count)
+            from app.geo_monitoring.services.work_citation_projection_state import (
+                claim_work_execution,
+            )
+
+            claim = claim_work_execution(db, work_id, generation, dispatch_token)
             db.commit()
-    except ProjectionBuildError as exc:
+            if claim is None:
+                return
+        try:
+            replace_work_projection_claim(factory, claim)
+        except ProjectionBuildError as exc:
+            _fail_work_projection(factory, claim, exc.code)
+        except Exception as exc:  # noqa: BLE001 - 只写稳定错误码
+            logger.warning(
+                "work projection failed work_id=%s generation=%s",
+                work_id,
+                generation,
+                exc_info=True,
+            )
+            _fail_work_projection(factory, claim, "projection_unknown_error")
+    finally:
+        _kick_dispatch_safely(factory)
+
+
+def execute_run_projection(
+    run_id: int, dispatch_token: str, session_factory=None
+) -> None:
+    """Run Actor 服务入口：入口复核 → 短事务执行认领 → 锁外暂存 → 原子交换。
+
+    流程（设计 §9.3 / §10.4）：
+    - 入口复核 P0 barrier：``run_barrier_run_state_id == run_id`` 且
+      ``run_barrier_token == dispatch_token`` 且同项目活动 Works 为零；违例
+      跳过计算（不消耗尝试），交由 Dispatcher 重新排空，仍补位一次；
+    - 短事务 ``claim_run_execution``：dispatched→running（或 legacy running）
+      token CAS 置执行标记、递增执行尝试并重置 360 秒执行租约；重复消息 no-op；
+    - ``replace_run_projection_claim`` 锁外暂存 + 短事务原子交换；计算期间按
+      固定间隔续租 barrier（每次最终写入前至少一次，由 ``renew_barrier`` 回调
+      承载），来源代数在计算前冻结；
+    - 成功/失败/superseded 均以同 token CAS 释放 barrier，发现新 token 时
+      不得触碰新屏障；
+    - ``finally`` 恰好一次 kick，kick 异常只记日志，不回滚已提交投影。
+    """
+    from app.core.database import SessionLocal
+
+    factory = session_factory or SessionLocal
+    try:
+        project_id = _validate_run_projection_entry(factory, run_id, dispatch_token)
+        if project_id is None:
+            return
         with factory() as db:
-            _write_projection_failed(db, run_id, dispatch_token, exc.code)
+            claimed = claim_run_execution(db, run_id, dispatch_token)
             db.commit()
-    except Exception as exc:  # noqa: BLE001 - 只写稳定错误码
-        logger.warning("run projection failed run_id=%s", run_id, exc_info=True)
-        with factory() as db:
-            _write_projection_failed(db, run_id, dispatch_token, "projection_write_failed")
-            db.commit()
+            if not claimed:
+                return
+        source_generation = _load_source_generation(factory, project_id)
+        try:
+            replace_run_projection_claim(
+                factory,
+                run_id,
+                dispatch_token,
+                source_generation,
+                renew_barrier=lambda: _renew_barrier_safely(
+                    factory, project_id, run_id, dispatch_token
+                ),
+            )
+        except ProjectionBuildError as exc:
+            with factory() as db:
+                _write_projection_failed(db, run_id, dispatch_token, exc.code)
+                db.commit()
+        except Exception as exc:  # noqa: BLE001 - 只写稳定错误码
+            logger.warning(
+                "run projection failed run_id=%s", run_id, exc_info=True
+            )
+            with factory() as db:
+                _write_projection_failed(
+                    db, run_id, dispatch_token, "projection_unknown_error"
+                )
+                db.commit()
+        finally:
+            _release_barrier_safely(factory, project_id, run_id, dispatch_token)
+    finally:
+        _kick_dispatch_safely(factory)
 
 
 def _backfill_missing_run_states(db: Session, *, limit: int) -> int:

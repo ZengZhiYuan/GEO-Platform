@@ -261,6 +261,11 @@ def create_works(
 
     created: list[TrackedWork] = []
     discovered_at = now_store()
+    runtime_settings = get_settings()
+    projection_trigger = (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_CITATION_PROJECTION_ENABLED
+    )
     try:
         for title, url, key, domain in prepared:
             work = TrackedWork(
@@ -291,6 +296,20 @@ def create_works(
             stamp_tenant_fields(alias)
             db.add(alias)
             created.append(work)
+            if projection_trigger:
+                # 与创建共用事务写入新一代请求；new_work 带 debounce，提交后补位
+                # 不会立即派发，由 Dispatcher 按调度时刻投递 generation + token Actor。
+                from app.geo_monitoring.services.work_citation_projection_state import (
+                    request_work_projection,
+                )
+
+                request_work_projection(
+                    db,
+                    work,
+                    reason="new_work",
+                    operation="rebuild",
+                    priority=1,
+                )
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -304,7 +323,6 @@ def create_works(
         ) from exc
 
     link_check_queued = False
-    runtime_settings = get_settings()
     if (
         runtime_settings.WORK_CITATION_TRACKING_ENABLED
         and runtime_settings.WORK_TRACKING_LINK_CHECK_ENABLED
@@ -318,20 +336,16 @@ def create_works(
         except Exception:
             # 数据已提交；由 scheduler 补偿扫描 checking 作品，避免客户端重试造成重复。
             logger.exception("failed to enqueue tracked work link checks")
-    if (
-        runtime_settings.WORK_CITATION_TRACKING_ENABLED
-        and runtime_settings.WORK_CITATION_PROJECTION_ENABLED
-    ):
-        from app.worker.actors.work_tracking import backfill_work_citation_projection
+    if projection_trigger:
+        # 数据已提交后即时补位；异常只记日志，由 scheduler 扫描兜底，不回滚创建。
+        from app.geo_monitoring.services.work_citation_projection_dispatch import (
+            kick_work_citation_projection_dispatch,
+        )
 
-        for work in created:
-            try:
-                backfill_work_citation_projection.send(work.id)
-            except Exception:
-                # 发送失败只记录日志，不回滚已创建作品；由 Task 9 回填脚本补偿。
-                logger.exception(
-                    "failed to enqueue work citation backfill work_id=%s", work.id
-                )
+        try:
+            kick_work_citation_projection_dispatch()
+        except Exception:
+            logger.exception("failed to kick work citation projection dispatch")
     return {
         "created_count": len(created),
         "items": [
@@ -1650,21 +1664,36 @@ def delete_work(db: Session, project_id: int, work_id: int) -> None:
         alias.is_deleted = True
         alias.deleted_at = deleted_at
         stamp_updated_by(alias)
-    db.commit()
     runtime_settings = get_settings()
-    if (
+    projection_trigger = (
         runtime_settings.WORK_CITATION_TRACKING_ENABLED
         and runtime_settings.WORK_CITATION_PROJECTION_ENABLED
-    ):
-        from app.worker.actors.work_tracking import purge_work_citation_projection
+    )
+    if projection_trigger:
+        # 与软删除共用事务写入新一代 purge 请求，避免「删除已提交但清理未排期」；
+        # 旧直接 purge Actor 已由 generation + token 的 Work Actor 取代。
+        from app.geo_monitoring.services.work_citation_projection_state import (
+            request_work_projection,
+        )
+
+        request_work_projection(
+            db,
+            work,
+            reason="delete",
+            operation="purge",
+            priority=3,
+        )
+    db.commit()
+    if projection_trigger:
+        # 数据已提交后即时补位；异常只记日志，由 scheduler 扫描兜底。
+        from app.geo_monitoring.services.work_citation_projection_dispatch import (
+            kick_work_citation_projection_dispatch,
+        )
 
         try:
-            purge_work_citation_projection.send(work.id)
+            kick_work_citation_projection_dispatch()
         except Exception:
-            # 异步清理失败只记录日志；页面已通过作品软删除条件隐藏数据。
-            logger.exception(
-                "failed to enqueue work citation purge work_id=%s", work.id
-            )
+            logger.exception("failed to kick work citation projection dispatch")
 
 
 def get_work_citation_trend(
