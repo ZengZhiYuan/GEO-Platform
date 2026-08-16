@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 
 from app.core.timezone import from_store, now_store
 from app.geo_monitoring.models import MonitorSchedule, TrackedWork
@@ -286,13 +286,19 @@ def register_fact_integrity_audit_job(
 
 
 def work_link_check_scan_callback(*, session_factory: sessionmaker) -> int:
-    """60 秒轻量恢复：只补偿首次检查（``last_checked_at IS NULL`` 且无有效
-    派发租约），避免 Broker 发送失败后等待一天。
+    """60 秒轻量恢复：只补偿首次检查（``last_checked_at IS NULL`` 且
+    「无有效 token」），避免 Broker 发送失败后等待一天。
+
+    候选谓词为「从未预订（token 为空且 ``next_check_at`` 为空）或租约已过期
+    （``next_check_at <= now``）」：残留过期 token 的消息（已预订成功但从未
+    被认领，如 broker 重启丢消息）视为无效并被重新派发新 token；旧 token
+    消息到达时由 Actor 认领 CAS（token 比对）判定失效并 no-op。带有效租约的
+    在飞首次检查（含已认领、token 已清空但写回前的窗口）由
+    ``next_check_at > now`` 排除，不重复派发。
 
     周期复查（``last_checked_at IS NOT NULL``）由每日 04:00 维护投递
-    （``dispatch_periodic_link_rechecks``），本扫描不为其投递消息；带有效
-    租约的在飞首次检查由 ``next_check_at > now`` 排除。扫描事务内不访问
-    外部 URL。
+    （``dispatch_periodic_link_rechecks``），本扫描不为其投递消息。扫描
+    事务内不访问外部 URL。
     """
     from app.core.config import get_settings
     from app.worker.actors.work_link_check import check_tracked_work_link
@@ -313,9 +319,11 @@ def work_link_check_scan_callback(*, session_factory: sessionmaker) -> int:
                 .where(
                     TrackedWork.is_deleted.is_(False),
                     TrackedWork.last_checked_at.is_(None),
-                    TrackedWork.link_check_dispatch_token.is_(None),
                     or_(
-                        TrackedWork.next_check_at.is_(None),
+                        and_(
+                            TrackedWork.link_check_dispatch_token.is_(None),
+                            TrackedWork.next_check_at.is_(None),
+                        ),
                         TrackedWork.next_check_at <= now,
                     ),
                 )
@@ -334,9 +342,11 @@ def work_link_check_scan_callback(*, session_factory: sessionmaker) -> int:
                     TrackedWork.id == work_id,
                     TrackedWork.is_deleted.is_(False),
                     TrackedWork.last_checked_at.is_(None),
-                    TrackedWork.link_check_dispatch_token.is_(None),
                     or_(
-                        TrackedWork.next_check_at.is_(None),
+                        and_(
+                            TrackedWork.link_check_dispatch_token.is_(None),
+                            TrackedWork.next_check_at.is_(None),
+                        ),
                         TrackedWork.next_check_at <= now,
                     ),
                 )

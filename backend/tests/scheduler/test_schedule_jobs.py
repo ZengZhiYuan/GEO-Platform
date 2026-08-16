@@ -363,6 +363,68 @@ def test_work_link_check_scan_compensates_only_first_checks_without_lease(
     assert all(dispatch_token for _work_id, dispatch_token in sent)
 
 
+def test_work_link_check_scan_reselects_expired_lease_with_stale_token(
+    monkeypatch,
+    session_factory,
+):
+    """首次检查消息已预订成功但从未被认领（token 残留、租约已过期，如 broker
+    重启丢消息）时，60 秒扫描必须重新选中并派发新 token；重复 Job 不再投递。
+
+    旧 token 消息到达时由 Actor 认领 CAS（link_check_dispatch_token ==
+    dispatch_token）判定失效并 no-op，见
+    test_link_check_actor_only_claims_the_current_dispatch_token。
+    """
+    from types import SimpleNamespace
+
+    now = scheduler_jobs.now_store()
+    work = TrackedWork(
+        project_id=1,
+        title="残留过期 token 的首次检查",
+        source_url="https://example.com/stale-token",
+        normalized_url="https://example.com/stale-token",
+        url_match_hash="8" * 64,
+        normalized_domain="example.com",
+        next_check_at=now - timedelta(minutes=5),
+        link_check_dispatch_token="stale-token",
+    )
+    with session_factory() as db:
+        db.add(work)
+        db.commit()
+        work_id = work.id
+
+    sent: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: SimpleNamespace(
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_BATCH_SIZE=100,
+        ),
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.work_link_check.check_tracked_work_link.send",
+        lambda work_id, dispatch_token: sent.append((work_id, dispatch_token)),
+    )
+
+    first_selected = scheduler_jobs.work_link_check_scan_callback(
+        session_factory=session_factory
+    )
+    second_selected = scheduler_jobs.work_link_check_scan_callback(
+        session_factory=session_factory
+    )
+
+    assert first_selected == 1
+    assert second_selected == 0
+    assert [work_id for work_id, _token in sent] == [work_id]
+    new_token = sent[0][1]
+    assert new_token and new_token != "stale-token"
+    with session_factory() as db:
+        stored = db.get(TrackedWork, work_id)
+        assert stored is not None
+        assert stored.link_check_dispatch_token == new_token
+        assert from_store(stored.next_check_at) > scheduler_jobs.now_store()
+
+
 @freeze_time("2026-06-17 09:00:00")
 def test_work_link_check_scan_releases_reservation_when_send_fails(
     monkeypatch,
