@@ -1777,3 +1777,131 @@ def test_backfill_candidate_query_filters_by_attempt_id(db):
         db, seeded["run_id"], attempt_id=seeded["attempt_id"] + 1
     )
     assert other == []
+
+
+@respx.mock
+def test_backfill_watermark_cleanup_bumps_source_generation_without_recomputing_events(
+    collection_backfill_env, session_factory, monkeypatch
+):
+    """补录事实水位清理同事务递增 source_generation，且不直接重算 Event/Daily。"""
+    from datetime import date
+
+    from app.core.config import get_settings
+    from app.geo_monitoring.models import (
+        TrackedWork,
+        WorkCitationDaily,
+        WorkCitationEvent,
+        WorkCitationProjectProjectionState,
+        WorkCitationProjectionState,
+    )
+
+    seeded = _seed_backfill_run_in_new_session(session_factory)
+    prompt_id = None
+    with session_factory() as db:
+        prompt_id = db.execute(select(Prompt.id).limit(1)).scalar_one()
+        work = TrackedWork(
+            project_id=seeded["project_id"],
+            title="补录存量作品",
+            source_url="https://example.com/backfill-existing",
+            normalized_url="https://example.com/backfill-existing",
+            url_match_version=1,
+            url_match_hash="backfill-existing-hash",
+            normalized_domain="example.com",
+            source_name="example.com",
+            source_type="other",
+            link_status="unknown",
+        )
+        db.add(work)
+        db.flush()
+        # 既有完成投影 RunState 与项目级代数（模拟已完成过投影的项目）
+        db.add(
+            WorkCitationProjectionState(
+                project_id=seeded["project_id"],
+                run_id=seeded["run_id"],
+                status="completed",
+                projection_version=1,
+                project_timezone_snapshot="Asia/Shanghai",
+            )
+        )
+        db.add(
+            WorkCitationProjectProjectionState(
+                project_id=seeded["project_id"],
+                source_generation=7,
+            )
+        )
+        # 已存在的投影读模型行：补录不得直接重算或触碰
+        business_at = datetime(2026, 8, 1, 8, 0, 0)
+        db.add(
+            WorkCitationEvent(
+                project_id=seeded["project_id"],
+                work_id=work.id,
+                observation_id=seeded["observation_id"],
+                run_id=seeded["run_id"],
+                prompt_id=prompt_id,
+                platform_code="molizhishu_deepseek_web",
+                business_at=business_at,
+                stat_date=date(2026, 8, 1),
+                source_collected_at=business_at,
+                matched_citation_count=1,
+                projection_version=1,
+                source_fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            )
+        )
+        db.add(
+            WorkCitationDaily(
+                project_id=seeded["project_id"],
+                work_id=work.id,
+                stat_date=date(2026, 8, 1),
+                platform_code="molizhishu_deepseek_web",
+                citation_count=1,
+                matched_citation_count=1,
+                daily_citing_prompt_count=1,
+                first_cited_at=business_at,
+                last_cited_at=business_at,
+                projection_version=1,
+                rebuilt_at=business_at,
+            )
+        )
+        db.commit()
+
+    _mock_completed_status_and_rich_result()
+    job_id = _claim_job(session_factory, seeded["run_id"])
+
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
+    get_settings.cache_clear()
+    try:
+        from app.geo_monitoring.services.collection_backfill import (
+            execute_collection_backfill,
+        )
+
+        asyncio.run(execute_collection_backfill(seeded["run_id"], job_id))
+    finally:
+        get_settings.cache_clear()
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        # stale→pending 链路保持：投影 stale、完整性 pending、分析重新排队
+        state = db.execute(
+            select(WorkCitationProjectionState).where(
+                WorkCitationProjectionState.run_id == seeded["run_id"]
+            )
+        ).scalar_one()
+        assert state.status == "stale"
+        assert run.fact_integrity_status == "pending"
+        assert run.analysis_status == "pending"
+        # 事实水位清理同事务递增项目来源代数
+        generation = db.execute(
+            select(WorkCitationProjectProjectionState.source_generation).where(
+                WorkCitationProjectProjectionState.project_id == seeded["project_id"]
+            )
+        ).scalar_one()
+        assert generation == 8
+        # 补录服务不得直接重算 Event/Daily：既有投影行必须原样保留
+        events = list(db.execute(select(WorkCitationEvent)).scalars())
+        assert len(events) == 1
+        assert events[0].business_at == datetime(2026, 8, 1, 8, 0, 0)
+        assert events[0].matched_citation_count == 1
+        dailies = list(db.execute(select(WorkCitationDaily)).scalars())
+        assert len(dailies) == 1
+        assert dailies[0].citation_count == 1
+        assert dailies[0].stat_date == date(2026, 8, 1)

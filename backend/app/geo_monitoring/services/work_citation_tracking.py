@@ -136,13 +136,18 @@ def _alias_conditions(project_id: int, *, work_id: int | None = None) -> list:
     return conditions
 
 
-def _get_work(db: Session, project_id: int, work_id: int) -> TrackedWork:
-    work = db.execute(
-        select(TrackedWork).where(
-            TrackedWork.id == work_id,
-            *_work_conditions(project_id),
-        )
-    ).scalar_one_or_none()
+def _get_work(
+    db: Session, project_id: int, work_id: int, *, for_update: bool = False
+) -> TrackedWork:
+    statement = select(TrackedWork).where(
+        TrackedWork.id == work_id,
+        *_work_conditions(project_id),
+    )
+    if for_update:
+        # 会改变作品匹配集合的写路径必须先按主键锁定作品行（设计 §7.2/§7.3），
+        # 防止与 Work Actor 的「读取别名→写状态」窗口形成反向死锁或覆盖竞态。
+        statement = statement.with_for_update()
+    work = db.execute(statement).scalar_one_or_none()
     if work is None:
         raise BusinessException("追踪作品不存在", code=40400)
     return work
@@ -1646,7 +1651,9 @@ def _get_export_citation_rows_projected(
 
 def delete_work(db: Session, project_id: int, work_id: int) -> None:
     _get_project(db, project_id)
-    work = _get_work(db, project_id, work_id)
+    # 先在作品行锁下软删除并创建更高代 purge（设计 §7.3），避免并发 Actor
+    # 在软删除与 purge 排期之间用旧代结果覆盖事件。
+    work = _get_work(db, project_id, work_id, for_update=True)
     deleted_at = now_store()
     work.is_deleted = True
     work.deleted_at = deleted_at
@@ -1672,6 +1679,7 @@ def delete_work(db: Session, project_id: int, work_id: int) -> None:
     if projection_trigger:
         # 与软删除共用事务写入新一代 purge 请求，避免「删除已提交但清理未排期」；
         # 旧直接 purge Actor 已由 generation + token 的 Work Actor 取代。
+        # 删除清理按设计 §10.2 归入 P2（与别名变化同级），不占用 P1 导入配额。
         from app.geo_monitoring.services.work_citation_projection_state import (
             request_work_projection,
         )
@@ -1681,7 +1689,7 @@ def delete_work(db: Session, project_id: int, work_id: int) -> None:
             work,
             reason="delete",
             operation="purge",
-            priority=3,
+            priority=2,
         )
     db.commit()
     if projection_trigger:
