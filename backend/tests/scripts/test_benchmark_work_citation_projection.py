@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import delete, select
 
-from app.geo_monitoring.models import WorkCitationWorkProjectionState
+from app.geo_monitoring.models import MonitorProject, WorkCitationWorkProjectionState
 
 _SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -259,7 +259,7 @@ def test_acceptance_evaluation_uses_no_fault_thresholds():
 def test_target_database_with_existing_projection_data_refused(
     db, session_factory
 ):
-    """安全门控之二：目标库已含投影状态行时拒绝执行（防止污染库误跑）。"""
+    """安全门控之二：目标库任一 seed 写入表有数据即拒绝（投影表与非投影表均覆盖）。"""
     from datetime import datetime
 
     db.add(
@@ -285,9 +285,15 @@ def test_target_database_with_existing_projection_data_refused(
     ok, reason = bench._check_target_empty(session_factory)
     assert ok, reason
 
+    # seed 写入的非投影表（项目）有数据同样拒绝（不限于投影 5 表）
+    db.add(MonitorProject(project_name="污染库", status="active"))
+    db.commit()
+    ok, reason = bench._check_target_empty(session_factory)
+    assert not ok, reason
+
 
 def test_check_target_empty_reads_expected_projection_tables(db, session_factory):
-    """空库放行：投影状态/事件/日桶/控制行/RunState 全空才允许写入。"""
+    """空库放行：seed 写入的全部表全空才允许写入。"""
     ok, reason = bench._check_target_empty(session_factory)
     assert ok, reason
     with session_factory() as s:
@@ -297,3 +303,29 @@ def test_check_target_empty_reads_expected_projection_tables(db, session_factory
             )
             is None
         )
+        # 覆盖清单含全部 14 张 seed 写入表（9 张业务表 + 5 张投影表）
+        assert len(bench._SEED_WRITE_TABLES) == 14
+        assert "geo_monitor_project" in bench._SEED_WRITE_TABLES
+        assert "geo_tracked_work" in bench._SEED_WRITE_TABLES
+        assert "geo_observation_citation" in bench._SEED_WRITE_TABLES
+        assert "geo_work_citation_daily" in bench._SEED_WRITE_TABLES
+
+
+def test_pool_budget_exceeds_theoretical_concurrency_peak():
+    """连接池预算覆盖并发峰值（8 Actor×2 连接 + 采样/派发/种子），
+    max_active 指标仍独立强制 8 槽在飞上限（池大小与 SLA 解耦）。"""
+    peak = bench._WORKERS * 2 + 3  # 8 Actor×2 连接 + 采样 + 派发 + 种子
+    assert bench._POOL_SIZE + bench._POOL_MAX_OVERFLOW >= peak
+    assert bench._POOL_SIZE >= bench._WORKERS * 2
+    assert bench._POOL_TIMEOUT_SECONDS >= 30
+    assert bench.acceptance_thresholds()["max_active"] == 8
+
+
+def test_fault_work_ids_pick_is_deterministic_distinct_subset():
+    """故障注入预选：均匀抽样、去重、确定性、不超过总数。"""
+    ids = list(range(1000, 1300))
+    picked = bench._pick_fault_work_ids(ids)
+    assert len(picked) == 3
+    assert picked <= set(ids)
+    assert bench._pick_fault_work_ids(ids) == picked
+    assert bench._pick_fault_work_ids([]) == set()

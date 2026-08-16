@@ -53,6 +53,31 @@ SCENARIO = {
 
 _WORKERS = 8  # 在飞上限 8：7 个作品 Actor + 1 个 Run Actor 的进程内并发
 
+# 连接池预算必须覆盖并发峰值（8 Actor 各 1 claim 会话 + 1 交换连接，
+# 加上采样与派发会话），并留足余量；在飞上限由 max_active 指标（SQL 计数
+# dispatched/running 且租约有效）独立强制 8 槽，与连接池大小解耦。
+_POOL_SIZE = 20
+_POOL_MAX_OVERFLOW = 5
+_POOL_TIMEOUT_SECONDS = 30
+
+# seed 会写入的全部表：任一存在且有数据即拒绝（空库检查覆盖全部写入面）
+_SEED_WRITE_TABLES = (
+    "geo_monitor_project",
+    "geo_prompt_set",
+    "geo_prompt",
+    "geo_ai_platform",
+    "geo_monitor_run",
+    "geo_tracked_work",
+    "geo_tracked_work_url_alias",
+    "geo_observation",
+    "geo_observation_citation",
+    "geo_work_citation_work_projection_state",
+    "geo_work_citation_project_projection_state",
+    "geo_work_citation_projection_state",
+    "geo_work_citation_event",
+    "geo_work_citation_daily",
+)
+
 # 隔离数据库名白名单（必须包含以下词之一）与黑名单（即使包含也拒绝）
 _ISOLATED_NAME_RE = re.compile(r"(benchmark|capacity|test)")
 _BLOCKLIST = frozenset(
@@ -120,7 +145,11 @@ def metrics_skeleton() -> dict:
         "pool_checkout_wait_ms": {"p50": None, "p95": None, "max": None},
         "pool_acquire_timeouts": 0,
         "run_state_status": {"completed": 0, "failed": 0, "other": 0},
-        "fault_injection": {"active": False, "killed_work_ids": []},
+        "fault_injection": {
+            "active": False,
+            "killed_work_ids": [],
+            "recovered_work_ids": [],
+        },
         "acceptance": {"accepted": None, "checks": {}},
         "accepted": None,
     }
@@ -250,6 +279,15 @@ def verify_isolated_database(database_url: str) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _pick_fault_work_ids(work_ids, count: int = 3) -> set[int]:
+    """故障注入预选：均匀抽样 count 件作品（确定性，去重且不超过总数）。"""
+    ordered = list(dict.fromkeys(int(work_id) for work_id in work_ids))
+    if not ordered:
+        return set()
+    step = max(1, len(ordered) // max(1, count))
+    return set(ordered[::step][:count])
+
+
 def _mask_url(database_url: str) -> str:
     from sqlalchemy.engine import make_url
 
@@ -291,29 +329,26 @@ def build_plan(args: argparse.Namespace, database_url: str | None = None) -> dic
 
 
 def _check_target_empty(session_factory) -> tuple[bool, str]:
-    """执行前校验：投影状态/事件/日桶/RunState 表全空才允许写入。"""
-    from sqlalchemy import func, select
+    """执行前校验（create_all 之前调用）：seed 写入的全部表任一有数据即拒绝。
 
-    from app.geo_monitoring.models import (
-        WorkCitationDaily,
-        WorkCitationEvent,
-        WorkCitationProjectProjectionState,
-        WorkCitationProjectionState,
-        WorkCitationWorkProjectionState,
-    )
+    表不存在视为空库（``Base.metadata.create_all`` 将创建）；信息源使用
+    SQLAlchemy inspector（方言无关），不依赖信息模式差异。
+    """
+    from sqlalchemy import inspect, text
 
-    tables = [
-        (WorkCitationWorkProjectionState, "geo_work_citation_work_projection_state"),
-        (WorkCitationProjectProjectionState, "geo_work_citation_project_projection_state"),
-        (WorkCitationProjectionState, "geo_work_citation_projection_state"),
-        (WorkCitationEvent, "geo_work_citation_event"),
-        (WorkCitationDaily, "geo_work_citation_daily"),
-    ]
-    with session_factory() as db:
-        for model, name in tables:
-            count = db.scalar(select(func.count()).select_from(model))
+    probe = session_factory()
+    try:
+        engine = probe.get_bind()
+        existing = set(inspect(engine).get_table_names())
+        for table in _SEED_WRITE_TABLES:
+            if table not in existing:
+                continue
+            quoted = engine.dialect.identifier_preparer.quote(table)
+            count = probe.execute(text(f"SELECT COUNT(*) FROM {quoted}")).scalar()
             if count:
-                return False, f"目标库 {name} 已有 {count} 行数据，拒绝写入（需要空隔离库）"
+                return False, f"目标库 {table} 已有 {count} 行数据，拒绝写入（需要空隔离库）"
+    finally:
+        probe.close()
     return True, "ok"
 
 
@@ -680,9 +715,11 @@ def run_capacity(args: argparse.Namespace, session_factory, engine) -> dict:
 
     seeded = _seed_capacity_data(session_factory, args)
     fault_work_ids: set[int] = set()
+    crashed_once: set[int] = set()
     if args.scenario == "fault-injection":
-        # 预选 3 件作品：Actor 认领后模拟崩溃（租约写入过去），由 Dispatcher 回收重派
-        fault_work_ids = set(seeded["work_ids"][:: len(seeded["work_ids"]) // 3][:3])
+        # 预选 3 件作品：首次执行认领后模拟崩溃（租约写入过去）→ Dispatcher
+        # 租约回收重派 → 第二次运行成功，演示真实恢复语义（每作品只崩一次）
+        fault_work_ids = _pick_fault_work_ids(seeded["work_ids"])
         metrics["fault_injection"]["killed_work_ids"] = sorted(fault_work_ids)
 
     timed_factory = _TimedSessionFactory(session_factory)
@@ -735,7 +772,8 @@ def run_capacity(args: argparse.Namespace, session_factory, engine) -> dict:
     def _work_actor(work_id: int, generation: int, token: str) -> None:
         _mark_started()
         try:
-            if work_id in fault_work_ids:
+            if work_id in fault_work_ids and work_id not in crashed_once:
+                crashed_once.add(work_id)
                 _simulate_actor_crash(work_id, generation, token)
                 return
             execute_work_projection(
@@ -842,6 +880,7 @@ def run_capacity(args: argparse.Namespace, session_factory, engine) -> dict:
     metrics["elapsed_seconds"] = elapsed_seconds
     metrics["max_active"] = max_active
     metrics["max_active_in_process"] = max_in_process["n"]
+    metrics["fault_injection"]["recovered_work_ids"] = sorted(crashed_once)
 
     # 终态指标（全部由状态表/事件表确定性计算）
     with timed_factory() as db:
@@ -1019,15 +1058,11 @@ def main(argv=None) -> int:
 
     engine = create_engine(
         database_url,
-        pool_size=9,
-        max_overflow=1,
-        pool_timeout=10,
+        pool_size=_POOL_SIZE,
+        max_overflow=_POOL_MAX_OVERFLOW,
+        pool_timeout=_POOL_TIMEOUT_SECONDS,
         pool_pre_ping=True,
     )
-    Base.metadata.create_all(engine)
-    IdSegmentAllocation.__table__.create(engine, checkfirst=True)
-    for table in NEW_FACT_TABLES:
-        table.create(engine, checkfirst=True)
     factory = sessionmaker(
         bind=engine,
         autoflush=False,
@@ -1036,11 +1071,17 @@ def main(argv=None) -> int:
         future=True,
     )
 
+    # 空库检查在 create_all 之前：seed 会写的全部表任一有数据即拒绝
     empty_ok, empty_reason = _check_target_empty(factory)
     if not empty_ok:
         print(json.dumps({"mode": "refused", "reason": empty_reason}))
         engine.dispose()
         return 1
+
+    Base.metadata.create_all(engine)
+    IdSegmentAllocation.__table__.create(engine, checkfirst=True)
+    for table in NEW_FACT_TABLES:
+        table.create(engine, checkfirst=True)
 
     metrics = run_capacity(args, factory, engine)
     engine.dispose()

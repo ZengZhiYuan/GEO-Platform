@@ -110,14 +110,35 @@ def _seed_project_and_run(connection) -> tuple[int, int]:
     return project_id, run_id
 
 
+def _head_revision() -> str:
+    """当前 alembic 单一 head（`alembic heads` 只读迁移脚本，不连接数据库）。
+
+    各 roundtrip 用例以 head 无关的方式断言 ``upgrade head`` 的落点，避免
+    迁移链推进后陈旧 revision 断言使集成测试变红（0004/0011/0018 先例）。
+    """
+    result = run_alembic(default_migration_test_database_url(), "heads")
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr or result.stdout)
+    heads = [
+        line.strip().split()[0]
+        for line in result.stdout.splitlines()
+        if line.strip()
+        and not line.strip().startswith("INFO")
+        and "(head)" in line
+    ]
+    assert len(heads) == 1, f"预期单一 head，实际: {heads}"
+    return heads[0]
+
+
 def test_schedule_report_migration_roundtrip_on_postgresql(
     migration_test_database_url,
 ):
     database_url = migration_test_database_url
+    head = _head_revision()
 
     upgrade_result = run_alembic(database_url, "upgrade", "head")
     assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
-    assert current_revision(database_url) == "geo_monitoring_0004"
+    assert current_revision(database_url) == head
     assert table_exists(database_url, "geo_monitor_schedule")
     assert table_exists(database_url, "geo_report")
 
@@ -133,7 +154,7 @@ def test_schedule_report_migration_roundtrip_on_postgresql(
     assert reupgrade_result.returncode == 0, (
         reupgrade_result.stderr or reupgrade_result.stdout
     )
-    assert current_revision(database_url) == "geo_monitoring_0004"
+    assert current_revision(database_url) == head
     assert table_exists(database_url, "geo_report")
     assert table_exists(database_url, "geo_monitor_schedule")
 
@@ -404,7 +425,7 @@ def _column_names(database_url: str, table_name: str) -> set[str]:
 
 def test_molizhishu_migration_on_postgresql(migrated_head_database):
     database_url = migrated_head_database
-    assert current_revision(database_url) == "geo_monitoring_0011"
+    assert current_revision(database_url) == _head_revision()
 
     engine = create_engine(database_url, pool_pre_ping=True)
     try:
@@ -516,10 +537,11 @@ def test_schedule_execution_log_migration_roundtrip_on_postgresql(
     migration_test_database_url,
 ):
     database_url = migration_test_database_url
+    head = _head_revision()
 
     upgrade_result = run_alembic(database_url, "upgrade", "head")
     assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
-    assert current_revision(database_url) == "geo_monitoring_0018"
+    assert current_revision(database_url) == head
     assert table_exists(database_url, "geo_monitor_schedule_execution_log")
 
     downgrade_result = run_alembic(database_url, "downgrade", "geo_monitoring_0017")
@@ -533,7 +555,7 @@ def test_schedule_execution_log_migration_roundtrip_on_postgresql(
     assert reupgrade_result.returncode == 0, (
         reupgrade_result.stderr or reupgrade_result.stdout
     )
-    assert current_revision(database_url) == "geo_monitoring_0018"
+    assert current_revision(database_url) == head
     assert table_exists(database_url, "geo_monitor_schedule_execution_log")
 
 
