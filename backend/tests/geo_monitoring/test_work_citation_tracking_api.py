@@ -434,6 +434,7 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
         ("get", "works/1", {}),
         ("get", "works/1/citations", {}),
         ("delete", "works/1", {}),
+        ("post", "works/1/projection/retry", {}),
     ],
 )
 def test_feature_flag_hides_all_citation_tracking_routes(
@@ -1442,6 +1443,84 @@ def _enable_work_projection(monkeypatch) -> None:
 
     monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
     get_settings.cache_clear()
+
+
+def test_batch_create_returns_processing_projection_and_pending_count(
+    client, project_id, monkeypatch
+) -> None:
+    """批量创建每个 item 返回 projection.status=processing，批次响应带 pending 计数。"""
+    _enable_work_projection(monkeypatch)
+    try:
+        response = client.post(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+            json={
+                "items": [
+                    {"title": "批量作品甲", "url": "https://example.com/batch-proj/a"},
+                    {"title": "批量作品乙", "url": "https://example.com/batch-proj/b"},
+                ]
+            },
+        )
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    body = response.json()
+    assert body["code"] == 0, body
+    data = body["data"]
+    assert data["created_count"] == 2
+    assert data["projection_pending_count"] == 2
+    for item in data["items"]:
+        projection = item["projection"]
+        assert projection["status"] == "processing"
+        assert projection["operation"] == "rebuild"
+        assert projection["has_snapshot"] is False
+        assert projection["is_current"] is False
+        assert projection["is_complete"] is False
+        assert projection["coverage_start_at"] is None
+        assert projection["projected_event_count"] is None
+        assert projection["error_code"] is None
+
+
+def test_import_items_show_processing_and_projection_pending_count(
+    client, project_id, monkeypatch
+) -> None:
+    """导入每个 item 返回 projection.status=processing，批次响应带 pending 计数。"""
+    _enable_work_projection(monkeypatch)
+    output = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "Sheet1"
+    sheet.append(["文章链接", "文章标题"])
+    sheet.append(["https://example.com/import-proj/1", "导入作品一"])
+    sheet.append(["https://example.com/import-proj/2", "导入作品二"])
+    book.save(output)
+    try:
+        response = client.post(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+            files={
+                "file": (
+                    "import-proj.xlsx",
+                    output.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    body = response.json()
+    assert body["code"] == 0, body
+    data = body["data"]
+    assert data["parsed_row_count"] == 2
+    assert data["created_count"] == 2
+    assert data["projection_pending_count"] == 2
+    for item in data["items"]:
+        assert item["projection"]["status"] == "processing"
+        assert item["projection"]["has_snapshot"] is False
+        assert item["projection"]["is_complete"] is False
 
 
 def test_import_300_works_creates_projection_states_atomically(

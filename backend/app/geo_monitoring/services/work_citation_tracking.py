@@ -27,6 +27,7 @@ from app.geo_monitoring.models import (
     MonitorRun,
     Prompt,
     WorkCitationEvent,
+    WorkCitationWorkProjectionState,
 )
 from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
@@ -265,6 +266,7 @@ def create_works(
         )
 
     created: list[TrackedWork] = []
+    created_projection_states: list[WorkCitationWorkProjectionState] = []
     discovered_at = now_store()
     runtime_settings = get_settings()
     projection_trigger = (
@@ -308,13 +310,14 @@ def create_works(
                     request_work_projection,
                 )
 
-                request_work_projection(
+                state = request_work_projection(
                     db,
                     work,
                     reason="new_work",
                     operation="rebuild",
                     priority=1,
                 )
+                created_projection_states.append(state)
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -351,6 +354,10 @@ def create_works(
             kick_work_citation_projection_dispatch()
         except Exception:
             logger.exception("failed to kick work citation projection dispatch")
+    projection_by_work = {
+        state.work_id: _serialize_pending_work_projection(state)
+        for state in created_projection_states
+    }
     return {
         "created_count": len(created),
         "items": [
@@ -358,10 +365,37 @@ def create_works(
                 **_serialize_work_base(item),
                 "row_no": index,
                 "work_id": item.id,
+                **(
+                    {"projection": projection_by_work[item.id]}
+                    if item.id in projection_by_work
+                    else {}
+                ),
             }
             for index, item in enumerate(created, start=1)
         ],
         "link_check_queued": link_check_queued,
+        "projection_pending_count": len(created_projection_states),
+    }
+
+
+def _serialize_pending_work_projection(state: WorkCitationWorkProjectionState) -> dict:
+    """批量创建/导入响应中的作品投影状态：新请求尚未执行，恒为 processing。
+
+    不含 Run 水位上下文，is_current/is_complete 一律为 False，不伪装数据就绪。
+    """
+    return {
+        "status": "processing",
+        "operation": state.operation,
+        "has_snapshot": False,
+        "is_current": False,
+        "is_complete": False,
+        "window_start_at": _iso_aware(state.window_start_at),
+        "coverage_start_at": None,
+        "coverage_through_at": None,
+        "requested_at": _iso_aware(state.requested_at),
+        "completed_at": None,
+        "projected_event_count": None,
+        "error_code": None,
     }
 
 
@@ -914,6 +948,7 @@ def list_works(
     sort_order: str,
     page: int,
     page_size: int,
+    allow_partial: bool = False,
 ) -> tuple[list[dict], int]:
     project = _get_project(db, project_id)
     period_start, period_end = _resolve_period(
@@ -1017,9 +1052,13 @@ def list_works(
             work_statement.offset((page - 1) * page_size).limit(page_size)
         ).scalars()
     )
+    projection_scope = None
     if _projection_read_enabled():
         from app.geo_monitoring.services.work_citation_projection_read import (
+            get_projection_scope,
             load_projected_work_analytics,
+            resolve_projection_coverage,
+            serialize_work_projection_read,
         )
 
         summaries = load_projected_work_analytics(
@@ -1030,6 +1069,45 @@ def list_works(
             end_at=period_end,
             platform_codes=platform_codes,
         )
+        # 一次查询当前页 WorkState + 一次项目连续 Run 水位；禁止按作品逐行查询
+        projection_scope = get_projection_scope(
+            db, project_id, start_at=period_start, end_at=period_end
+        )
+        state_rows = db.execute(
+            select(WorkCitationWorkProjectionState).where(
+                WorkCitationWorkProjectionState.work_id.in_(
+                    [work.id for work in works]
+                )
+            )
+        ).scalars().all()
+        state_by_work = {state.work_id: state for state in state_rows}
+        coverages: dict[int, dict] = {}
+        partial_groups: dict[tuple, list] = {}
+        for work in works:
+            coverage = resolve_projection_coverage(
+                state_by_work.get(work.id),
+                period_start=period_start,
+                period_end=period_end,
+                run_scope=projection_scope,
+                allow_partial=allow_partial,
+            )
+            coverages[work.id] = coverage
+            period = coverage["calculated_period"]
+            if coverage["summary_mode"] == "partial" and period is not None:
+                partial_groups.setdefault((period["start_dt"], period["end_dt"]), []).append(
+                    work
+                )
+        # 部分统计按实际 calculated_period 分组批量计算，查询次数不随作品数量增长
+        for (group_start, group_end), group in partial_groups.items():
+            partial_summaries = load_projected_work_analytics(
+                db,
+                group,
+                project_id=project_id,
+                start_at=group_start,
+                end_at=group_end,
+                platform_codes=platform_codes,
+            )
+            summaries.update(partial_summaries)
     else:
         summaries = _load_work_analytics(
             db,
@@ -1042,7 +1120,21 @@ def list_works(
     items: list[dict] = []
     for work in works:
         item = _serialize_work_base(work)
-        item["citation_summary"] = summaries[work.id]
+        if projection_scope is not None:
+            coverage = coverages[work.id]
+            item["projection"] = serialize_work_projection_read(coverage)
+            if coverage["calculated_period"] is not None:
+                item["calculated_period"] = {
+                    "start_at": coverage["calculated_period"]["start_at"],
+                    "end_at": coverage["calculated_period"]["end_at"],
+                }
+            if coverage["summary_mode"] == "null":
+                # 无快照或查询越界：旧统计不得伪装为零
+                item["citation_summary"] = None
+            else:
+                item["citation_summary"] = summaries[work.id]
+        else:
+            item["citation_summary"] = summaries[work.id]
         items.append(item)
     return items, total
 
@@ -1055,15 +1147,20 @@ def get_work_detail(
     start_at: datetime | None,
     end_at: datetime | None,
     platform_codes: list[str] | None,
+    allow_partial: bool = False,
 ) -> dict:
     project = _get_project(db, project_id)
     work = _get_work(db, project_id, work_id)
     period_start, period_end = _resolve_period(
         project, start_at=start_at, end_at=end_at
     )
+    coverage = None
     if _projection_read_enabled():
         from app.geo_monitoring.services.work_citation_projection_read import (
+            get_projection_scope,
             load_projected_work_analytics,
+            resolve_projection_coverage,
+            serialize_work_projection_read,
         )
 
         summaries = load_projected_work_analytics(
@@ -1074,6 +1171,33 @@ def get_work_detail(
             end_at=period_end,
             platform_codes=platform_codes,
         )
+        state = db.execute(
+            select(WorkCitationWorkProjectionState).where(
+                WorkCitationWorkProjectionState.work_id == work.id
+            )
+        ).scalar_one_or_none()
+        run_scope = get_projection_scope(
+            db, project_id, start_at=period_start, end_at=period_end
+        )
+        coverage = resolve_projection_coverage(
+            state,
+            period_start=period_start,
+            period_end=period_end,
+            run_scope=run_scope,
+            allow_partial=allow_partial,
+        )
+        if coverage["summary_mode"] == "partial":
+            period = coverage["calculated_period"]
+            if period is not None:
+                partial_summaries = load_projected_work_analytics(
+                    db,
+                    [work],
+                    project_id=project_id,
+                    start_at=period["start_dt"],
+                    end_at=period["end_dt"],
+                    platform_codes=platform_codes,
+                )
+                summaries.update(partial_summaries)
     else:
         summaries = _load_work_analytics(
             db,
@@ -1095,6 +1219,19 @@ def get_work_detail(
         .all()
     )
     data = _serialize_work_base(work)
+    if coverage is not None:
+        data["projection"] = serialize_work_projection_read(coverage)
+        if coverage["calculated_period"] is not None:
+            data["calculated_period"] = {
+                "start_at": coverage["calculated_period"]["start_at"],
+                "end_at": coverage["calculated_period"]["end_at"],
+            }
+        if coverage["summary_mode"] == "null":
+            data["citation_summary"] = None
+        else:
+            data["citation_summary"] = summaries[work.id]
+    else:
+        data["citation_summary"] = summaries[work.id]
     data.update(
         {
             "resolved_url": work.resolved_url,
@@ -1110,7 +1247,6 @@ def get_work_detail(
                 }
                 for alias in aliases
             ],
-            "citation_summary": summaries[work.id],
         }
     )
     return data
@@ -1126,14 +1262,20 @@ def list_work_citations(
     platform_codes: list[str] | None,
     page: int,
     page_size: int,
-) -> tuple[list[dict], int]:
+) -> tuple[list[dict], int, dict | None]:
     project = _get_project(db, project_id)
     _get_work(db, project_id, work_id)
     period_start, period_end = _resolve_period(
         project, start_at=start_at, end_at=end_at
     )
+    projection = None
     if _projection_read_enabled():
         from app.geo_monitoring.models import WorkCitationEvent
+        from app.geo_monitoring.services.work_citation_projection_read import (
+            get_projection_scope,
+            resolve_projection_coverage,
+            serialize_work_projection_read,
+        )
 
         event_conditions = [
             WorkCitationEvent.project_id == project_id,
@@ -1176,6 +1318,22 @@ def list_work_citations(
             for event in event_rows
         ]
         projection_items = True
+        # 证据分页保持精确事实行；coverage 状态随分页响应携带（设计 §13.2）
+        state = db.execute(
+            select(WorkCitationWorkProjectionState).where(
+                WorkCitationWorkProjectionState.work_id == work_id
+            )
+        ).scalar_one_or_none()
+        run_scope = get_projection_scope(
+            db, project_id, start_at=period_start, end_at=period_end
+        )
+        coverage = resolve_projection_coverage(
+            state,
+            period_start=period_start,
+            period_end=period_end,
+            run_scope=run_scope,
+        )
+        projection = serialize_work_projection_read(coverage)
     else:
         event_statement = _eligible_event_select(
             project_id,
@@ -1185,7 +1343,7 @@ def list_work_citations(
             work_ids=[work_id],
         )
         if event_statement is None:  # pragma: no cover - work_id 始终非空
-            return [], 0
+            return [], 0, None
         event_subquery = event_statement.subquery()
         total = int(db.scalar(select(func.count()).select_from(event_subquery)) or 0)
         rows = db.execute(
@@ -1354,7 +1512,7 @@ def list_work_citations(
                 event["business_at"], event["source_collected_at"]
             )
         items.append(item)
-    return items, total
+    return items, total, projection
 
 
 def get_export_citation_rows(
@@ -1704,6 +1862,73 @@ def delete_work(db: Session, project_id: int, work_id: int) -> None:
             logger.exception("failed to kick work citation projection dispatch")
 
 
+def retry_work_projection(db: Session, project_id: int, work_id: int) -> dict:
+    """作品投影幂等重试（设计 §13.3）。
+
+    先做项目/租户校验并 ``FOR UPDATE`` 锁定作品行，再写更高代
+    ``manual_retry``(P2) 请求；数据提交后 kick 即时补位（失败只记日志，
+    由 scheduler 扫描兜底）。运行中重复调用只合并为更高一代请求，不直接
+    启动第二个有效 Actor；响应为作品投影读状态（新一代尚未执行）。
+    """
+    _get_project(db, project_id)
+    work = _get_work(db, project_id, work_id, for_update=True)
+    runtime_settings = get_settings()
+    projection_trigger = (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_CITATION_PROJECTION_ENABLED
+    )
+    if not projection_trigger:
+        raise BusinessException("作品引用投影未启用", code=40400)
+    from app.geo_monitoring.services.work_citation_projection_state import (
+        request_work_projection,
+    )
+
+    state = request_work_projection(
+        db,
+        work,
+        reason="manual_retry",
+        operation="rebuild",
+        priority=2,
+    )
+    result = _serialize_retried_work_projection(state)
+    db.commit()
+    # 数据已提交后即时补位；异常只记日志，由 scheduler 扫描兜底。
+    from app.geo_monitoring.services.work_citation_projection_dispatch import (
+        kick_work_citation_projection_dispatch,
+    )
+
+    try:
+        kick_work_citation_projection_dispatch()
+    except Exception:
+        logger.exception("failed to kick work citation projection dispatch after retry")
+    return result
+
+
+def _serialize_retried_work_projection(state: WorkCitationWorkProjectionState) -> dict:
+    """重试后的投影读状态：新一代已挂起，旧快照（如有）仍可读但不标记当前/完整。"""
+    has_snapshot = state.completed_generation > 0
+    return {
+        "status": "stale" if has_snapshot else "processing",
+        "operation": state.operation,
+        "has_snapshot": has_snapshot,
+        "is_current": False,
+        "is_complete": False,
+        "window_start_at": _iso_aware(state.window_start_at),
+        "coverage_start_at": (
+            _iso_aware(state.coverage_start_at)
+            if has_snapshot and state.coverage_start_at is not None
+            else None
+        ),
+        "coverage_through_at": None,
+        "requested_at": _iso_aware(state.requested_at),
+        "completed_at": _iso_aware(state.completed_at),
+        "projected_event_count": (
+            state.projected_event_count if has_snapshot else None
+        ),
+        "error_code": None,
+    }
+
+
 def get_work_citation_trend(
     db: Session,
     project_id: int,
@@ -1778,21 +2003,28 @@ def get_work_citation_trend(
 
     from app.geo_monitoring.services.work_citation_projection_read import (
         get_projection_scope,
+        resolve_projection_coverage,
+        serialize_work_projection_read,
     )
 
     scope = get_projection_scope(
         db, project_id, start_at=period_start, end_at=period_end
     )
+    state = db.execute(
+        select(WorkCitationWorkProjectionState).where(
+            WorkCitationWorkProjectionState.work_id == work_id
+        )
+    ).scalar_one_or_none()
+    coverage = resolve_projection_coverage(
+        state,
+        period_start=period_start,
+        period_end=period_end,
+        run_scope=scope,
+    )
     return {
         "work_id": work_id,
         "period": {"start_at": _iso(period_start), "end_at": _iso(period_end)},
         "timezone": project.timezone,
-        "projection": {
-            "status": scope["status"],
-            "version": scope["version"],
-            "updated_at": (
-                scope["updated_at"].isoformat() if scope["updated_at"] else None
-            ),
-        },
+        "projection": serialize_work_projection_read(coverage),
         "items": items,
     }
