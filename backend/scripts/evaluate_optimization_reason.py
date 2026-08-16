@@ -41,7 +41,6 @@ from app.geo_generate.services.optimization.reason_evidence import (
     ReasonSentimentEvidence,
 )
 from app.geo_generate.services.optimization.reason_prompt import (
-    OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
     ReasonOutputValidationError,
     ReasonPromptBuildError,
     build_reason_prompts,
@@ -357,7 +356,6 @@ def evaluate_case_with_llm(
                 system_prompt=system,
                 user_prompt=user,
                 temperature=0,
-                max_tokens=OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
             )
         except GenerateLlmError as exc:
             if attempt == 0 and exc.retryable:

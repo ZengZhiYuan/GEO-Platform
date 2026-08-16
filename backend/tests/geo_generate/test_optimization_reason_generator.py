@@ -17,7 +17,6 @@ from app.geo_generate.services.optimization.reason_evidence import (
     ReasonObservationEvidence,
 )
 from app.geo_generate.services.optimization.reason_prompt import (
-    OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
     ReasonModelOutput,
     build_reason_prompts,
 )
@@ -239,8 +238,8 @@ def test_generator_first_success_returns_reason_prompt_and_model():
     assert model == "fake-model"
     assert len(fake_llm.calls) == 1
     assert fake_llm.calls[0]["temperature"] == 0
-    assert fake_llm.calls[0]["max_tokens"] == OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS
-    assert fake_llm.calls[0]["max_tokens"] == 1200
+    # 输出 token 数不再由业务侧限定（推理模型思考与输出共用预算，截断会导致空返回）
+    assert fake_llm.calls[0]["max_tokens"] is None
     assert sleeps == []
 
 
