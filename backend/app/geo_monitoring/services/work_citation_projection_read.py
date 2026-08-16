@@ -333,6 +333,9 @@ def resolve_projection_coverage(
                 "start_dt": calc_start,
                 "end_dt": calc_end,
             }
+        else:
+            # 零重叠（查询完全在覆盖前/后）：不返回完整区间统计，绝不回退 "full"
+            summary_mode = "null"
 
     return {
         "status": status,

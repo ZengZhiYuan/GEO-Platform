@@ -468,6 +468,114 @@ def test_works_projection_allow_partial_returns_clipped_period(
     }
 
 
+def test_works_projection_allow_partial_zero_overlap_before_coverage_returns_null(
+    client, session_factory, project_id, monkeypatch
+):
+    """allow_partial=true 但查询完全在覆盖开始前：零重叠不得回退完整区间统计。"""
+    url = "https://example.com/coverage-zero-before"
+    work = _create_work(client, project_id, url=url)
+    _seed_citation_facts(
+        session_factory, project_id=project_id, work_id=work["id"], url=url
+    )
+    with session_factory() as db:
+        run = db.execute(
+            select(MonitorRun).where(MonitorRun.project_id == project_id)
+        ).scalars().first()
+        run_id = run.id
+    _replace_run_projection(session_factory, run_id)
+    _seed_run_state(
+        session_factory,
+        run_id=run_id,
+        processed_at=datetime(2026, 8, 7, 16, 0, 0),
+    )
+    _seed_work_state(
+        session_factory,
+        project_id=project_id,
+        work_id=work["id"],
+        projected_event_count=2,
+    )
+
+    _projection_settings(monkeypatch, read_enabled=True)
+    try:
+        response = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+            params={
+                "start_at": "2026-06-01T00:00:00+08:00",
+                "end_at": "2026-06-30T00:00:00+08:00",
+                "allow_partial": "true",
+            },
+        ).json()
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    assert response["code"] == 0, response
+    item = response["data"]["items"][0]
+    projection = item["projection"]
+    assert projection["status"] == "completed"
+    assert projection["has_snapshot"] is True
+    assert projection["is_complete"] is False
+    assert projection["error_code"] == "projection_range_incomplete"
+    # 零重叠：不返回覆盖前的伪零统计，也不返回未投影计数
+    assert item["citation_summary"] is None
+    assert item.get("calculated_period") is None
+
+
+def test_works_projection_allow_partial_zero_overlap_after_coverage_returns_null(
+    client, session_factory, project_id, monkeypatch
+):
+    """allow_partial=true 但查询完全在覆盖截止后：同样返回 null 而非完整区间统计。"""
+    url = "https://example.com/coverage-zero-after"
+    work = _create_work(client, project_id, url=url)
+    _seed_citation_facts(
+        session_factory, project_id=project_id, work_id=work["id"], url=url
+    )
+    with session_factory() as db:
+        run = db.execute(
+            select(MonitorRun).where(MonitorRun.project_id == project_id)
+        ).scalars().first()
+        run_id = run.id
+    _replace_run_projection(session_factory, run_id)
+    _seed_run_state(
+        session_factory,
+        run_id=run_id,
+        processed_at=datetime(2026, 8, 7, 16, 0, 0),
+    )
+    _seed_work_state(
+        session_factory,
+        project_id=project_id,
+        work_id=work["id"],
+        projected_event_count=2,
+    )
+
+    _projection_settings(monkeypatch, read_enabled=True)
+    try:
+        response = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+            params={
+                "start_at": "2026-08-17T00:00:00+08:00",
+                "end_at": "2026-08-30T00:00:00+08:00",
+                "allow_partial": "true",
+            },
+        ).json()
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    assert response["code"] == 0, response
+    item = response["data"]["items"][0]
+    projection = item["projection"]
+    assert projection["status"] == "completed"
+    assert projection["has_snapshot"] is True
+    assert projection["is_complete"] is False
+    assert projection["error_code"] == "projection_range_incomplete"
+    # 零重叠（查询完全在覆盖截止后）：不返回未投影计数
+    assert item["citation_summary"] is None
+    assert item.get("calculated_period") is None
+
+
 def test_works_projection_coverage_through_stops_before_unfinished_run(
     client, session_factory, project_id, monkeypatch
 ):
