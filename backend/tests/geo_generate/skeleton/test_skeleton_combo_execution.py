@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
+
 from sqlalchemy import select
 
 from app.geo_generate.agents.chromium_process_runtime import (
@@ -866,3 +868,20 @@ def test_combo_task_without_settings_builds_llm_from_global_config(
 
     assert outcome == "succeeded"
     assert hasattr(captured_cfg["cfg"], "GEO_GENERATE_LLM_BASE_URL")
+
+
+def test_build_fetch_http_client_carries_browser_headers():
+    """抓取 httpx 客户端必须携带浏览器 UA：trip.com 系站点由 Whaleguard WAF
+    防护，无 UA 请求直接 432 拦截导致 all_urls_fetch_failed。"""
+    import asyncio
+
+    async def _check() -> None:
+        client = combo_execution_mod._build_fetch_http_client(httpx.Timeout(20.0))
+        try:
+            ua = client.headers.get("User-Agent", "")
+            assert "Mozilla/5.0" in ua, f"缺少浏览器 UA: {ua!r}"
+            assert "Chrome/" in ua, f"UA 不含 Chrome 标识: {ua!r}"
+        finally:
+            await client.aclose()
+
+    asyncio.run(_check())

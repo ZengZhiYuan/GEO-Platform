@@ -29,6 +29,30 @@ backend/.venv/bin/alembic -c backend/alembic.ini upgrade head --sql
 
 - `git diff --check`；CodeGraph 同步；迁移 offline SQL 无数据删除或历史回填。
 
+## 2026-08-17 骨架组合抓取 httpx 装配浏览器 UA
+
+### 变更摘要
+
+骨架组合合成阶段（Stage C）的 httpx 抓取主路径原未设置 `User-Agent`（httpx 默认 `python-httpx/x.x`），被 trip.com 系站点（tw.trip.com / hk.trip.com，Whaleguard WAF）直接以 **HTTP 432 whaleguard block** 拦截，导致组合级全部 `all_urls_fetch_failed` 而 skipped（run 13 共 14 个、run 14 共 12 个，trip.com 系占大头）。Playwright 回退亦无法救回（headless Chromium 指纹被识别，改头无效）。
+
+本次在 `combo_execution.py` 提取 `_build_fetch_http_client`，httpx 主路径装配固定浏览器头：Chrome UA + `Accept` + `Accept-Language: zh-TW`。实测对 tw/hk.trip.com 抓取由 432 全部变为 200 且正文抽取成功（抽样 18/20 成功，剩余 2 个为 getyourguide.com Cloudflare JS challenge，独立问题待专项处理）。Playwright 回退路径不变。
+
+### 影响范围
+
+- 代码：`geo_generate/services/skeleton/combo_execution.py`（新增 `_DEFAULT_FETCH_HEADERS` 常量与 `_build_fetch_http_client`，`_analyze_combo_async` 改用它）。
+- 测试：`test_skeleton_combo_execution.py`（新增 `test_build_fetch_http_client_carries_browser_headers`）。
+- 配置：无新增配置项。
+- 文档：本文件。
+- API / 迁移 / 前端：无。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/skeleton/test_skeleton_combo_execution.py
+```
+
+- 真实抓取验证：`_build_fetch_http_client` 对 `https://tw.trip.com/moments/detail/hangzhou-14-149962065/` 返回 200（修复前 432）。
+
 ## 2026-08-16 优化理由生成移除输出 token 上限
 
 ### 变更摘要

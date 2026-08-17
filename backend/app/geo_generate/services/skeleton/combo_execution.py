@@ -68,6 +68,26 @@ _DEFAULT_FETCH_CONCURRENCY = 3
 _DEFAULT_FETCH_TIMEOUT = 20
 _DEFAULT_MAX_BYTES = 2_000_000
 _DEFAULT_MAX_CHARS = 8000
+# 页面抓取必须携带浏览器 UA：trip.com 系站点由 Whaleguard WAF 防护，
+# 无 UA 请求直接 432 拦截，导致组合级 all_urls_fetch_failed。
+_DEFAULT_FETCH_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+}
+
+
+def _build_fetch_http_client(timeout: httpx.Timeout) -> httpx.AsyncClient:
+    """组合抓取 httpx 客户端：手动重定向 + 浏览器 UA 头。"""
+    return httpx.AsyncClient(
+        follow_redirects=False,
+        timeout=timeout,
+        headers=_DEFAULT_FETCH_HEADERS,
+    )
+
 # 上下文预算上限（SPEC §7 暂不开放配置）
 _DEFAULT_MAX_PROMPT_CHARS = 60_000
 
@@ -780,7 +800,7 @@ async def _analyze_combo_async(
     allowed = {item.url for item in combo.urls}
     policy = UrlSecurityPolicy(allowed, _default_dns_resolver)
     timeout = httpx.Timeout(fetch_timeout)
-    async with httpx.AsyncClient(follow_redirects=False, timeout=timeout) as http_client:
+    async with _build_fetch_http_client(timeout) as http_client:
         if fetcher_factory is not None:
             inner = fetcher_factory(
                 runtime=runtime,
