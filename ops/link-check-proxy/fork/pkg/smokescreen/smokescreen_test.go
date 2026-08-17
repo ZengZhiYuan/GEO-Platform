@@ -2890,16 +2890,26 @@ func TestGeoHTTPHardDeadline(t *testing.T) {
 		cfg.DisableKeepAlives = true // the production gate requires this
 		cfg.MaxConcurrentRequests = 1
 
-		// Recording dialer: capture the request-context deadline and the dial
-		// timeout dialContext passes down.
+		// Recording dialer: capture the hard deadline as observed through the
+		// request context and the dial timeout dialContext passes down. Since
+		// Go 1.23 the net/http transport dials with context.WithoutCancel
+		// (golang/go#61753), which strips the deadline from the dial context
+		// while retaining its values; the deadline must therefore be observed
+		// through the carried ProxyCtx value (the mechanism dialContext
+		// actually uses) rather than ctx.Deadline(). The recorded deadline is
+		// the same time.Time the fork binds to the request context in rtFn
+		// (context.WithDeadline(ctx, geoDeadline)), so the window assertions
+		// below are unchanged.
 		var dialMu sync.Mutex
 		var dialTimeouts []time.Duration
 		var dialCtxDeadlines []time.Time
 		cfg.ProxyDialTimeout = func(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
 			dialMu.Lock()
 			dialTimeouts = append(dialTimeouts, timeout)
-			if dl, ok := ctx.Deadline(); ok {
-				dialCtxDeadlines = append(dialCtxDeadlines, dl)
+			if pctx, ok := proxyContext(ctx); ok {
+				if sctx, ok := pctx.UserData.(*SmokescreenContext); ok {
+					dialCtxDeadlines = append(dialCtxDeadlines, sctx.GeoDeadline)
+				}
 			}
 			dialMu.Unlock()
 			return net.DialTimeout(network, address, timeout)

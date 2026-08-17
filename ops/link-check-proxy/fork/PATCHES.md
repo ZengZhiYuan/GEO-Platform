@@ -86,6 +86,14 @@ archive_sha256 `c79a7ee3…e57850`），由 `../scripts/import-upstream.ps1` 导
 - **目标测试**：`fork/pkg/smokescreen/geo_deadline_test.go`（新增）、`fork/pkg/smokescreen/smokescreen_test.go`、`fork/cmd/integration_test.go`。
 - **状态**：`[ ]`
 
+## 依赖升级（2026-08-18，Task 9 供应链门禁）
+
+- **内容**：为通过 trivy / govulncheck 供应链门禁（目标 0 HIGH/CRITICAL、0 affecting），升级模块依赖并同步 vendor 树；构建工具链同步升级到 `golang:1.25.13`（`images.lock.json`）。
+- **变更范围**：`fork/go.mod`（`go 1.18` → `go 1.25.0`；`golang.org/x/net` v0.17.0 → v0.56.0；`golang.org/x/text` v0.13.0 → v0.39.0；`github.com/sirupsen/logrus` v1.9.0 → v1.9.3（CVE-2025-65637 修复版）；间接依赖 `x/mod` v0.8.0 → v0.37.0、`x/sys` v0.13.0 → v0.46.0、`x/tools` v0.6.0 → v0.47.0、新增 `x/sync` v0.21.0）、`fork/go.sum`、`fork/vendor/`（x/net、x/text、logrus 及其传递依赖重生成）。
+- **goproxy hook 重放**：`go mod vendor` 重生成会以模块缓存覆盖 `fork/vendor/github.com/stripe/goproxy/https.go` 与 `proxy.go`，覆盖 P11 的 `ConnectClientConnHandler` 钩子（签名 `func(ctx *ProxyCtx, conn net.Conn) net.Conn` 与调用点后移）。重生成后已手动重放该补丁，`git diff` 与 Task 7 提交 `5b929df` 逐字节一致。
+- **测试适配**：`TestGeoHTTPHardDeadline` 拨号记录器原通过 `ctx.Deadline()` 断言请求上下文携带硬截止时间；Go ≥1.23 的 `net/http` transport 以 `context.WithoutCancel` 拨号（golang/go#61753，剥离 deadline、保留 values），改经携带的 `ProxyCtx` value（`sctx.GeoDeadline`，与 rtFn 绑定到请求上下文的同一时间值）观察，窗口与超时断言不变；移除双层 deadline 绑定（请求上下文 + `conn.SetDeadline`）的变异测试仍会被拦截。
+- **验证**：go1.25.13 下 `go test -race ./... -count=1 -skip "TestInvalidUpstreamProxyConfiguratedFromEnv"` 全绿、`go vet ./...` 通过、govulncheck 0 affecting、trivy 镜像扫描 0 HIGH/CRITICAL（见 Task 9 报告）。
+
 ---
 
 ## 说明
