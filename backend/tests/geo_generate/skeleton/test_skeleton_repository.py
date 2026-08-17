@@ -407,12 +407,14 @@ def test_list_succeeded_guides_excludes_skipped(db):
         [
             SkeletonArticleGuide(
                 skeleton_task_id=combo_tasks[0].id,
+                run_id=run.id,
                 tenant_id=1,
                 status="succeeded",
                 citation_count=3,
             ),
             SkeletonArticleGuide(
                 skeleton_task_id=combo_tasks[1].id,
+                run_id=run.id,
                 tenant_id=1,
                 status="skipped",
                 skip_reason="all_fetch_failed",

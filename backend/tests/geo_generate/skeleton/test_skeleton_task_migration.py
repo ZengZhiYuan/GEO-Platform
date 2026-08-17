@@ -101,7 +101,7 @@ def test_migration_extends_current_single_head():
 
     config = Config(str(BACKEND_DIR / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_generate_0009"]
+    assert script_directory.get_heads() == ["geo_generate_0010"]
 
 
 def test_upgrade_rejects_pending_skeleton_run():

@@ -150,6 +150,7 @@ def seed_usable_guide(
     db.add(
         SkeletonArticleGuide(
             skeleton_task_id=combo_tasks[0].id,
+            run_id=run.id,
             tenant_id=tenant_id,
             status=status,
             citation_count=1,

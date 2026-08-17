@@ -211,6 +211,7 @@ def test_guide_json_roundtrip(db, skeleton_run):
     task = _seed_combo_task(db, skeleton_run)
     guide = SkeletonArticleGuide(
         skeleton_task_id=task.id,
+        run_id=skeleton_run.id,
         tenant_id=skeleton_run.tenant_id,
         status="succeeded",
         guide_json={
@@ -231,6 +232,7 @@ def test_guide_llm_input_url_ids_roundtrip(db, skeleton_run):
     task = _seed_combo_task(db, skeleton_run)
     guide = SkeletonArticleGuide(
         skeleton_task_id=task.id,
+        run_id=skeleton_run.id,
         tenant_id=skeleton_run.tenant_id,
         status="succeeded",
         guide_json={"schema_version": 1, "outline": []},
@@ -248,6 +250,7 @@ def test_guide_json_llm_input_url_ids_nullable_for_historical_rows(db, skeleton_
     task = _seed_combo_task(db, skeleton_run, domain="legacy.example.com")
     guide = SkeletonArticleGuide(
         skeleton_task_id=task.id,
+        run_id=skeleton_run.id,
         tenant_id=skeleton_run.tenant_id,
         status="succeeded",
         guide_markdown="# 旧版指南\n无结构化骨架",
@@ -274,11 +277,24 @@ def test_guide_uses_unique_task_business_key_without_foreign_key():
     assert ("run_id", "normalized_domain", "article_type_code") not in unique_columns
 
 
+def test_guide_carries_immutable_run_id_without_foreign_key():
+    """run_id 冗余自 task（创建即固定的批次归属），不建外键，配 (run_id, status) 索引。"""
+    table = SkeletonArticleGuide.__table__
+    assert "run_id" in table.c
+    assert table.c.run_id.nullable is False
+    assert not table.foreign_keys
+    index_columns = {
+        tuple(column.name for column in index.columns) for index in table.indexes
+    }
+    assert ("run_id", "status") in index_columns
+
+
 def test_task_and_guide_drop_derivable_columns():
     assert "project_id" not in SkeletonTask.__table__.c
     guide_columns = set(SkeletonArticleGuide.__table__.c.keys())
+    # run_id 自 0010 起作为不可变批次归属冗余回升，其余可推导列保持删除
     assert {
-        "run_id", "project_id", "normalized_domain", "site_name",
+        "project_id", "normalized_domain", "site_name",
         "article_type_code", "article_type_name",
         "fetch_attempted", "fetch_skipped",
     }.isdisjoint(guide_columns)
@@ -301,6 +317,7 @@ def test_guide_second_insert_same_task_rejected_by_unique(db, skeleton_run):
 
     guide_kwargs = dict(
         skeleton_task_id=task.id,
+        run_id=skeleton_run.id,
         tenant_id=skeleton_run.tenant_id,
         status="succeeded",
         citation_count=3,

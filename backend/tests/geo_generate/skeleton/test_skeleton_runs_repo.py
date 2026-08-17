@@ -257,3 +257,42 @@ def test_insert_guides_with_finalize_run_roundtrip_both_columns(db, pending_skel
     )
     assert len(rows) == 1
     assert rows[0].guide_json["schema_version"] == 1
+
+
+def test_insert_guides_derives_run_id_from_skeleton_task(db, pending_skeleton_run):
+    """guide.run_id 由仓库按 skeleton_task_id 从 task 推导，调用方不传。"""
+    combo_id = _combo_task_id(db, pending_skeleton_run)
+    guides = repo.insert_guides(
+        db,
+        [
+            {
+                "skeleton_task_id": combo_id,
+                "tenant_id": 9,
+                "status": "skipped",
+                "skip_reason": "all_urls_fetch_failed",
+                "url_count": 1,
+                "citation_count": 0,
+            }
+        ],
+    )
+    db.commit()
+    db.refresh(guides[0])
+    assert guides[0].run_id == pending_skeleton_run.id
+
+
+def test_insert_guides_rejects_unknown_skeleton_task(db):
+    """task 不存在时 fail-fast，不允许写入无归属批次的孤儿 guide。"""
+    with pytest.raises(ValueError, match="skeleton_task_id"):
+        repo.insert_guides(
+            db,
+            [
+                {
+                    "skeleton_task_id": 999999,
+                    "tenant_id": 9,
+                    "status": "skipped",
+                    "skip_reason": "all_urls_fetch_failed",
+                    "url_count": 0,
+                    "citation_count": 0,
+                }
+            ],
+        )

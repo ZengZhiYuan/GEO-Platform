@@ -413,7 +413,8 @@ def test_execute_combo_task_success_writes_fetch_guide_and_finalizes(
     assert guide.status == "succeeded"
     assert guide.guide_markdown == MD_OK
     assert guide.model_name == FROZEN_AGENT
-    assert not hasattr(guide, "run_id")
+    # run_id 由仓库按 skeleton_task_id 推导冗余（0010 起回升）
+    assert guide.run_id == run.id
     assert not hasattr(guide, "normalized_domain")
     assert not hasattr(guide, "fetch_attempted")
     assert not hasattr(guide, "fetch_skipped")
