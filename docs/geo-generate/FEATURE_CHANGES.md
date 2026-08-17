@@ -46,7 +46,7 @@ backend/.venv/bin/python -m pytest -v --timeout=60 \
 - **task 是任务身份事实源**：删除 task 的 `project_id` 及 `ix_geo_skeleton_task_tenant_project`；classification/combo Worker 一律从 task 顶层列重建 domain/site/type 输入，`input_snapshot` 根对象仅保留 `urls`（URL 级字段不变），snapshot 中历史同名根级字段被忽略。
 - **查询显式 JOIN**：仓储新增只读投影 `SkeletonGuideRecord`（guide + task），发布候选与文章生成上下文从 task 投影读取信源/文章类型、从 guide 读取引用与 AI 平台统计，对外 API 契约与响应结构不变。
 - **一致性维护**：run 计数 `combo_succeeded` / `combo_skipped` 经 task JOIN 重算；reconciliation 新增只读完整性检查（succeeded task 缺 guide、failed task 挂 guide、task/run 租户不一致、guide/task 租户不一致、guide 指向非 combo task）与孤立 guide/task 全局扫描，发现异常只记录并阻止 finalize，不猜测修复。
-- **迁移限制**：online 迁移遇到非空 `geo_skeleton_article_guide` 表 fail-fast，不回填、不删除、不伪造 task；历史 guide 数据不在本主题处理。
+- **迁移回填**：online 升级遇到非空 `geo_skeleton_article_guide` 表时，先按业务键 `(run_id, normalized_domain, article_type_code)` 将历史 guide 回填为对应未删除 combo task 的 `skeleton_task_id`（该组合受任务表 `uq_geo_skeleton_task_combo_domain_type` 唯一约束保证至多匹配一个 task），再收紧 NOT NULL 与唯一约束；无法匹配任何未删除 combo task 的孤儿行 fail-fast（按 run_id 分布报错），不删除、不伪造 task。offline `--sql` 只输出 DDL，不读取 guide 计数、不输出回填数据迁移。
 
 ### 影响范围
 
@@ -63,7 +63,7 @@ backend/.venv/bin/alembic -c backend/alembic.ini heads            # 唯一 head 
 backend/.venv/bin/alembic -c backend/alembic.ini upgrade head --sql
 ```
 
-- `git diff --check`；CodeGraph 同步；迁移 offline SQL 无数据删除或历史回填。
+- `git diff --check`；CodeGraph 同步；迁移 offline SQL 无数据删除；online 回填仅在 guide 全部可匹配未删除 combo task 时执行，孤儿行 fail-fast。
 
 ## 2026-08-17 骨架组合抓取 httpx 装配浏览器 UA
 

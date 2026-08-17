@@ -128,7 +128,7 @@ WORK_CITATION_MATCH_INDEX_NAME = (
     "20260811_0043-geo_monitoring_0042_work_citation_match_index.py"
 )
 SKELETON_GUIDE_JSON_NAME = (
-    "20260813_0044-geo_generate_0008_skeleton_article_guide_json.py"
+    "20260813_0045-geo_generate_0008_skeleton_article_guide_json.py"
 )
 GEO_GENERATE_0007_SKELETON_TASKS_NAME = (
     "20260813_0044-geo_generate_0007_skeleton_tasks.py"
@@ -138,6 +138,9 @@ UTC_TIMESTAMPTZ_NAME = (
 )
 WORK_CITATION_PROJECTION_NAME = (
     "20260813_0044-geo_monitoring_0044_work_citation_projection.py"
+)
+GEO_GENERATE_0009_SKELETON_TASK_GUIDE_KEY_NAME = (
+    "20260817_0046-geo_generate_0009_skeleton_task_guide_business_key.py"
 )
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
@@ -186,9 +189,10 @@ EXPECTED_MIGRATIONS = [
     WORK_CITATION_TRACKING_NAME,
     WORK_CITATION_MATCH_INDEX_NAME,
     GEO_GENERATE_0007_SKELETON_TASKS_NAME,
-    SKELETON_GUIDE_JSON_NAME,
     UTC_TIMESTAMPTZ_NAME,
     WORK_CITATION_PROJECTION_NAME,
+    SKELETON_GUIDE_JSON_NAME,
+    GEO_GENERATE_0009_SKELETON_TASK_GUIDE_KEY_NAME,
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -204,7 +208,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_generate_0008"]
+    assert script_directory.get_heads() == ["geo_generate_0009"]
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
