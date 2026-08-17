@@ -1,0 +1,92 @@
+# 作品引用链接验活受控代理与专用 Worker 覆盖文件
+#
+# 与 docker-compose.yml 合并使用（设计 §8.3 / §12）：
+#   docker compose -f docker-compose.yml -f docker-compose.link-check-proxy.yml up -d
+#
+# * 定义三张 /29 专用网络与固定 IP；代理与专用 Worker 声明 networks 后按
+#   compose 合并语义自动退出默认网络，API/scheduler/其他 Worker 保持默认网络。
+# * 代理只允许 client/egress 两网且不暴露任何宿主机端口，以非 root、
+#   read-only、全能力 drop、no-new-privileges 运行。
+# * 专用 Worker 启动链先执行独立 preflight（实际读取并校验 deadline 密钥
+#   文件），成功后才 exec dramatiq 消费进程；失败退出码 2，由 restart
+#   policy 拉起，绝不启动 Dramatiq 消费进程。
+# * 密钥 secret 只挂载代理与专用 Worker；API、scheduler 和其他 Worker 不
+#   读取或挂载该文件，可安全导入 Actor 投递消息。
+# * 代理不配置 ports：应用开关仍通过 .env/Nacos 管理，不在本文件硬编码开启。
+
+services:
+  link-check-proxy:
+    image: ${LINK_CHECK_PROXY_IMAGE:?immutable proxy image digest is required}
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    command: ["--config-file", "/etc/link-check-proxy/config.yml"]
+    volumes:
+      - ./ops/link-check-proxy/config.yml:/etc/link-check-proxy/config.yml:ro
+    secrets:
+      - link_check_deadline_keys
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    user: "65532:65532"
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: "0.50"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/geo-smokescreen", "healthcheck", "--url", "http://127.0.0.1:4751/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    networks:
+      link-check-client:
+        ipv4_address: 172.30.250.3
+      link-check-egress:
+        ipv4_address: 172.30.251.3
+        gw_priority: 1
+
+  worker-work-link-check:
+    depends_on:
+      link-check-proxy:
+        condition: service_healthy
+    secrets:
+      - link_check_deadline_keys
+    environment:
+      WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE: /run/secrets/link_check_deadline_keys
+    command:
+      - "sh"
+      - "-c"
+      - "python -m app.worker.preflight.work_link_check && exec dramatiq app.worker.actors.work_link_check -Q work_link_check --processes ${WORK_LINK_CHECK_WORKER_PROCESSES:-1} --threads ${WORK_LINK_CHECK_WORKER_THREADS:-4}"
+    cap_drop:
+      - NET_RAW
+    networks:
+      link-check-control:
+        ipv4_address: 172.30.249.2
+        gw_priority: 1
+      link-check-client:
+        ipv4_address: 172.30.250.2
+
+networks:
+  link-check-control:
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.30.249.0/29
+  link-check-client:
+    internal: true
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.30.250.0/29
+  link-check-egress:
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.30.251.0/29
+
+secrets:
+  link_check_deadline_keys:
+    file: ${LINK_CHECK_DEADLINE_KEYS_FILE:?deadline key file is required}
