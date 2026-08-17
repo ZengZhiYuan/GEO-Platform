@@ -48,3 +48,5 @@ Thumbs.db
 data/
 
 start.sh
+# ---- link-check-proxy 构建产物（供应链门禁）----
+ops/link-check-proxy/artifacts/
