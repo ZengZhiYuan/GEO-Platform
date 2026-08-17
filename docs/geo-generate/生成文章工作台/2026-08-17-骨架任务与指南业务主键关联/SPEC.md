@@ -24,7 +24,7 @@
 
 1. 不引入数据库外键。
 2. 不新增 UUID、ULID 或其他 task 业务编号；现有 `geo_skeleton_task.id` 即为关联键。
-3. 不为历史孤儿 guide 伪造 task：能按业务键匹配到未删除 combo task 的历史 guide 由迁移回填，无法匹配的孤儿行 fail-fast 交人工处理，不批量删除、不构造假 task。
+3. 不为历史孤儿 guide 伪造 task：能按业务键匹配到未删除 combo task 的历史 guide 由迁移回填；无法匹配的孤儿行（测试期残留或对应 task 已清理）由迁移物理删除，不构造假 task。
 4. 不在本主题中引入 task-URL 关联表，不将 `llm_input_url_ids` 从 JSON 改为关联表。
 5. 不改变 classification/combo 的 LLM、抓取、Top K 选择和上下文预算算法。
 6. 不新增对外 API。
@@ -394,18 +394,15 @@ run 计数重算口径：
 
 ## 9. 迁移策略
 
-迁移不批量删除历史 guide 数据；对非空 guide 表按业务键回填，孤儿行 fail-fast。
+迁移对非空 guide 表先删除孤儿行、再回填其余行，最后收紧约束。
 
-### 9.1 回填与前置检查
+### 9.1 孤儿清理与回填
 
-在收紧 `skeleton_task_id NOT NULL` 前，迁移以可空列先落地 `skeleton_task_id`，再在 online 模式检查并回填：
+在收紧 `skeleton_task_id NOT NULL` 前，迁移以可空列先落地 `skeleton_task_id`，再在 online 模式执行：
 
-- 表为空：跳过回填，继续 DDL 变更。
-- 表非空且每行都能按 `(run_id, normalized_domain, article_type_code)` 匹配到未删除 combo task：回填 `skeleton_task_id = task.id` 后继续。该组合受任务表 `uq_geo_skeleton_task_combo_domain_type` 唯一约束保护，至多匹配一个 task。
-- 表非空但存在无法匹配的孤儿行：立即 fail-fast，按 run_id 分布提示运维人工处理；不回填孤儿、不删除、不伪造 task。
-- Alembic offline `--sql` 模式只输出 DDL，不读取检查结果、不输出回填数据迁移。
-
-如发布环境存在无法匹配任何 combo task 的孤儿 guide 且要求清理，必须作为独立破坏性数据操作获得明确确认，不属于本迁移的默认行为。
+- 表为空：跳过清理与回填，继续 DDL 变更。
+- 表非空：先物理删除无法按 `(run_id, normalized_domain, article_type_code)` 匹配到未删除 combo task 的孤儿行（在日志记录删除数量与 run_id 分布），再回填剩余行 `skeleton_task_id = task.id`。该组合受任务表 `uq_geo_skeleton_task_combo_domain_type` 唯一约束保护，至多匹配一个 task。
+- Alembic offline `--sql` 模式只输出 DDL，不读取检查结果、不输出清理与回填数据迁移。
 
 ### 9.2 DDL 变更
 
@@ -437,8 +434,8 @@ downgrade 可恢复被删除列和索引的结构，但无法恢复已不再写�
 - task 不再存在 `project_id`。
 - guide 不再存在已列出的重复列。
 - 原 task 部分唯一索引仍然有效。
-- online 迁移对可回填历史 guide 按业务键回填，孤儿行 fail-fast。
-- Alembic offline SQL 可生成，且不包含回填数据迁移。
+- online 迁移删除孤儿 guide（日志记录数量与 run_id 分布）并回填可关联历史 guide。
+- Alembic offline SQL 可生成，且不包含清理与回填数据迁移。
 
 ### 11.2 task 快照
 
