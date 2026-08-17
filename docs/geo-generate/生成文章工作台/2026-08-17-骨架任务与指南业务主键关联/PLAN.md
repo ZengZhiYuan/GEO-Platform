@@ -14,7 +14,7 @@
 - 数据库和 ORM 不得新增 `ForeignKey` 或 `relationship`。
 - `geo_skeleton_article_guide.skeleton_task_id` 必须为 `BIGINT NOT NULL UNIQUE`。
 - task 的三列组合只作为 combo 业务唯一性约束，不直接关联 guide。
-- 不回填、兼容或自动删除历史 guide 数据；online 迁移遇到非空 guide 表必须 fail-fast。
+- 迁移对非空 guide 表先按业务键回填 combo task，孤儿行 fail-fast；不批量删除、不伪造 task；offline `--sql` 只输出 DDL。
 - 所有 Python、pytest 和 Alembic 命令必须使用 `backend/.venv/bin/` 下的显式可执行文件。
 - 自动化测试使用 SQLite、Fake LLM 和 mock HTTP，不触网、不调用付费服务。
 - 后台单次专项测试命令应在 60 秒内完成；超时先定位卡住的测试，不无限等待。

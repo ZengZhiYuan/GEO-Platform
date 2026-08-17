@@ -1,7 +1,7 @@
 """geo_generate_0009：骨架 task/guide 业务主键关联去重迁移专项测试。
 
-验证 online 空表前置检查 fail-fast、DDL 列/索引/约束变更、
-offline --sql 不读取 guide 计数，以及迁移链单头。
+验证 online 非空 guide 表按业务键回填 combo task、孤儿行 fail-fast、
+DDL 列/索引/约束变更、offline --sql 不读取 guide 计数，以及迁移链单头。
 """
 
 from __future__ import annotations
@@ -197,12 +197,47 @@ def test_migration_extends_single_head():
     assert script_directory.get_heads() == ["geo_generate_0009"]
 
 
-def test_upgrade_rejects_non_empty_guide_table():
+def test_upgrade_backfills_guides_by_business_key():
     engine = create_engine("sqlite://")
     _seed_old_tables(engine, with_guide=True)
-    with pytest.raises(
-        RuntimeError, match="historical guide migration is intentionally unsupported"
-    ):
+    _run_upgrade(engine)
+
+    with engine.connect() as conn:
+        guide = conn.execute(
+            text(
+                "SELECT skeleton_task_id FROM geo_skeleton_article_guide"
+            )
+        ).mappings().one()
+        task_id = conn.execute(
+            text(
+                "SELECT id FROM geo_skeleton_task "
+                "WHERE kind = 'combo' AND normalized_domain = 'example.com'"
+            )
+        ).scalar_one()
+
+    assert guide["skeleton_task_id"] == task_id
+
+
+def test_upgrade_rejects_orphan_guides():
+    """历史 guide 无匹配未删除 combo task 时 fail-fast，不伪造 task。"""
+    engine = create_engine("sqlite://")
+    _seed_old_tables(engine, with_guide=False)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO geo_skeleton_article_guide (
+                    created_at, updated_at, is_deleted, tenant_id, run_id,
+                    project_id, normalized_domain, article_type_code,
+                    article_type_name, status
+                ) VALUES (
+                    '2026-08-13 00:00:00', '2026-08-13 00:00:00', 0, 9, 1,
+                    1, 'example.com', 'no_such_type', '攻略类', 'skipped'
+                )
+                """
+            ),
+        )
+    with pytest.raises(RuntimeError, match="run_id=1"):
         _run_upgrade(engine)
 
 
@@ -271,3 +306,4 @@ def test_offline_sql_does_not_select_guide_count():
     sql = buf.getvalue()
     assert "skeleton_task_id" in sql
     assert "SELECT COUNT(*) FROM geo_skeleton_article_guide" not in sql
+    assert "UPDATE geo_skeleton_article_guide" not in sql
