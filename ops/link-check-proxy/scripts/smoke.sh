@@ -68,8 +68,29 @@ report() { # report <result> <scenario> <detail>
 }
 
 # 仅输出 scheme://host:port，绝不输出 path / query / 签名 / secret。
+# 非规范 URL（无 scheme 等）无法提取 netloc 时输出 <invalid-url>，不回退打印完整 URL。
 netloc_of() {
-  printf '%s' "$1" | sed -E 's#^([a-z][a-z0-9+.-]*://[^/]+).*#\1#'
+  local m
+  m="$(printf '%s' "$1" | sed -n -E 's#^([a-z][a-z0-9+.-]*://[^/]+).*#\1#p')"
+  if [ -n "${m}" ]; then
+    printf '%s' "${m}"
+  else
+    printf '<invalid-url>'
+  fi
+}
+
+# expect_ipv6_fail <status> <error>：IPv6-only 目标必须「明确进入请求失败」（设计 §15）。
+# 通过：连接级失败（status==0 且 error 非空）或代理返回 >= 500；
+# 拒绝：2xx/3xx/4xx（含经 IPv6 旁路返回成功）一律视为假通过。
+expect_ipv6_fail() {
+  local status="$1" error="$2"
+  if [ "${status}" = "0" ] && [ -n "${error}" ]; then
+    return 0
+  fi
+  if [ "${status}" -ge 500 ] 2>/dev/null; then
+    return 0
+  fi
+  return 1
 }
 
 compose_cmd() { docker compose "${COMPOSE_ARGS[@]}" "$@"; }
@@ -89,7 +110,7 @@ wait_proxy_healthy() {
 
 # run_proxy_case <scenario> <expect> <target> <mode> [follow] <desc>
 #   mode: valid | missing | forged | unknown_key | expired
-#   expect: 一个或多个以 | 分隔的期望（403 / 504 / conn_error / http_error / "200|3" 前缀）
+#   expect: status:<期望码>（以 | 分隔多个）| conn_error | failed_request | bound | ipv6_fail
 # 由 worker 容器内 python（复用生产签名模块 + httpx）执行，输出 "status|error|ms"。
 run_proxy_case() {
   local scenario="$1" expect="$2" target="$3" mode="$4" follow="${5:-0}" desc="$6"
@@ -195,12 +216,21 @@ PY
       fi
       ;;
     bound)
-      # 慢流 / 多跳 / IPv6-only：记录状态与耗时，按设计边界断言总耗时 < 10 秒；
+      # 慢流 / 多跳：记录状态与耗时，按设计边界断言总耗时 < 10 秒；
       # 状态码与低基数原因只记录供操作者复核。
       if [ "${ms}" -lt 10000 ] 2>/dev/null; then
         report pass "${scenario}" "target=$(netloc_of "${target}") status=${status} error=${error} ms=${ms} ${desc}"
       else
         report fail "${scenario}" "target=$(netloc_of "${target}") status=${status} error=${error} ms=${ms} ${desc}"
+      fi
+      ;;
+    ipv6_fail)
+      # IPv6-only 目标必须「明确进入请求失败」（设计 §15），禁止经 IPv6 旁路返回
+      # 2xx/3xx 假通过；同时满足整次调用不超过 10 秒。
+      if expect_ipv6_fail "${status}" "${error}" && [ "${ms}" -lt 10000 ] 2>/dev/null; then
+        report pass "${scenario}" "target=$(netloc_of "${target}") status=${status} error=${error} ms=${ms} ${desc}"
+      else
+        report fail "${scenario}" "target=$(netloc_of "${target}") status=${status} error=${error} ms=${ms} ${desc}（IPv6-only 必须失败，不得旁路）"
       fi
       ;;
   esac
@@ -360,14 +390,21 @@ else
 fi
 
 if [ -n "${SMOKE_IPV6_ONLY_URL:-}" ]; then
-  run_proxy_case "S12 ipv6-only" "bound" "${SMOKE_IPV6_ONLY_URL}" valid 0 "(IPv6-only 必须失败，不得旁路)"
+  run_proxy_case "S12 ipv6-only" "ipv6_fail" "${SMOKE_IPV6_ONLY_URL}" valid 0 "(IPv6-only 必须失败，不得旁路)"
 else
   report skip "S12 ipv6-only" "SMOKE_IPV6_ONLY_URL 未提供，跳过"
 fi
 
 # ---------------------------------------------------------------- 防火墙场景（--with-firewall）
 if [ "${WITH_FIREWALL}" = "1" ]; then
-  FW_HOST="$(printf '%s' "${HTTPS_URL:-${HTTP_URL:-}}" | sed -E 's#^[a-z][a-z0-9+.-]*://([^/]+).*#\1#')"
+  # 只接受带 http/https scheme 的 URL 提取 host（netloc），拒绝无 scheme / 其他 scheme，
+  # 并剥离 userinfo，避免非规范 URL 的 query 或凭据进入输出。
+  FW_HOST=""
+  case "${HTTPS_URL:-${HTTP_URL:-}}" in
+    http://* | https://*)
+      FW_HOST="$(printf '%s' "${HTTPS_URL:-${HTTP_URL:-}}" | sed -E 's#^[a-z][a-z0-9+.-]*://([^/]+).*#\1#' | sed -E 's#^[^@/]*@##')"
+      ;;
+  esac
   if [ -n "${FW_HOST}" ]; then
     # S13 防火墙端口拒绝：Worker 直连公网宿主 22/5432/6379 必须失败。
     for p in 22 5432 6379; do
