@@ -349,8 +349,10 @@ run_proxy_case "S03 unknown-key-id"        "status:403" "${GATE_TARGET}" unknown
 run_proxy_case "S04 expired-signature"     "status:504" "${GATE_TARGET}" expired 0 "(过期签名 → 超时语义)"
 
 # S05 SSRF 私网拒绝（RFC1918 / loopback / 云元数据）。
+# ACL/SSRF 拒绝由 denyError 固定返回 407（smokescreen.go rejectResponse）；
+# 403 只保留给 GEO 门禁（协议/签名/端口/上游代理选择）。
 for t in "http://127.0.0.1/" "http://10.0.0.1/" "http://192.168.0.1/" "http://169.254.169.254/"; do
-  run_proxy_case "S05 ssrf-$(printf '%s' "${t}" | cut -d'/' -f3)" "status:403" "${t}" valid 0 "(私网拒绝)"
+  run_proxy_case "S05 ssrf-$(printf '%s' "${t}" | cut -d'/' -f3)" "status:407" "${t}" valid 0 "(私网拒绝)"
 done
 
 # S06 目标端口拒绝（22 / 5432 / 6379，代理在拨号前校验端口）。
@@ -384,7 +386,7 @@ else
 fi
 
 if [ -n "${SMOKE_PRIVATE_REDIRECT_URL:-}" ]; then
-  run_proxy_case "S11 redirect-to-private" "status:403" "${SMOKE_PRIVATE_REDIRECT_URL}" valid 1 "(公网重定向到私网被拒)"
+  run_proxy_case "S11 redirect-to-private" "status:407" "${SMOKE_PRIVATE_REDIRECT_URL}" valid 1 "(公网重定向到私网被拒 → denyError 407)"
 else
   report skip "S11 redirect-to-private" "SMOKE_PRIVATE_REDIRECT_URL 未提供，跳过"
 fi

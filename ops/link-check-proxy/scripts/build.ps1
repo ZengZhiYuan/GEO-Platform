@@ -377,6 +377,13 @@ try {
     $rev = (& git -C $repoRoot rev-parse --short HEAD 2>$null | Out-String).Trim()
     if ($rev) { $shortRev = $rev }
 } catch { }
+# rev-unknown must never pass the Step 5 version assertion vacuously (final
+# fix wave): on git failure / empty output the fallback 'unknown' would let
+# rev-unknown satisfy the rev-<shortRev> regex without real provenance. Fail
+# loudly unless the revision is a plausible short git hash.
+if ($shortRev -notmatch '^[0-9a-f]{4,}$') {
+    throw "cannot determine a valid short git revision (got '$shortRev'); refusing to build/tag an image with a vacuous rev-unknown version string"
+}
 $imageTag = "geo-smokescreen:local-$shortRev"
 
 Write-Step 'docker build (static binary + final image)'
@@ -441,19 +448,22 @@ if (-not $SkipRuntimeVerify) {
     if ([string]::IsNullOrWhiteSpace($verOut)) { throw 'geo-smokescreen --version produced no output' }
     $verStr = $verOut.Trim()
     # Version string traceability (review Fix round 1 / Important 1): the
-    # image must report exactly rev-<shortRev>. The versioninfo package
-    # defaults DirtyBuild=true; a container build has no .git in the build
-    # context, init() finds no vcs.modified, so every build would report
-    # -dirty unconditionally (meaningless and misleading). The Dockerfile
-    # injects -X DirtyBuild=false for a deterministic version string; this
-    # assertion requires an exact rev-<shortRev> match and no -dirty suffix,
-    # so a silently failing -X injection cannot pass (non-empty alone is
-    # not enough).
+    # image must report exactly rev-<shortRev>. The vendored versioninfo
+    # (fork/vendor/github.com/carlmjohnson/versioninfo/variables.go, see
+    # fork/PATCHES.md) defaults DirtyBuild=false at source level -- the -X
+    # linker flag cannot override a bool, so the default was flipped in the
+    # fork because a container build has no .git in the build context and
+    # would otherwise report -dirty unconditionally (meaningless and
+    # misleading). Revision stays injected by the Dockerfile -X ldflag
+    # (-ldflags -X github.com/carlmjohnson/versioninfo.Revision=<GIT_REV>).
+    # This assertion requires an exact rev-<shortRev> match and no -dirty
+    # suffix, so a silently failing Revision -X injection cannot pass
+    # (non-empty alone is not enough).
     if ($verStr -notmatch ("rev-{0}($|\s|-)" -f [regex]::Escape($shortRev))) {
         throw "version string '$verStr' does not match rev-$shortRev (with optional -dirty suffix); ldflags -X Revision injection failed?"
     }
     if ($verStr -match '-dirty') {
-        throw "version string '$verStr' contains '-dirty'; the build context has no .git and versioninfo defaults DirtyBuild=true, so every container build reports -dirty -- the Dockerfile must inject -X DirtyBuild=false for a deterministic version (ldflags -X injection failed?)"
+        throw "version string '$verStr' contains '-dirty'; the vendored versioninfo defaults DirtyBuild=false (source-level flip, -X cannot override a bool; see fork/PATCHES.md), so this means the default was reverted or real VCS metadata leaked in -- the container build must report exactly rev-$shortRev (Revision -X injection failed?)"
     }
     Write-Host "[version] $verStr"
 
