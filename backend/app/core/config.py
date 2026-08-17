@@ -291,6 +291,9 @@ class Settings(BaseSettings):
     WORK_TRACKING_LINK_CHECK_PROXY_URL: str | None = None
     WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF: bool = False
     WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT: bool = False
+    # 受控代理签名密钥文件（Docker secret 挂载路径）。生产开启链接检查时必填；
+    # 全局配置阶段只校验路径非空，内容由专用 Worker preflight 读取校验。
+    WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE: str | None = None
     WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS: int = Field(default=10, gt=0, le=120)
     WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS: int = Field(default=5, ge=0, le=10)
     WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES: int = Field(
@@ -1014,6 +1017,14 @@ class Settings(BaseSettings):
                     "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=true "
                     "is required when APP_ENV=prod and "
                     "WORK_TRACKING_LINK_CHECK_ENABLED=true"
+                )
+            if (
+                self.WORK_TRACKING_LINK_CHECK_ENABLED
+                and not self.WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE
+            ):
+                raise ValueError(
+                    "WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE is required "
+                    "when APP_ENV=prod and WORK_TRACKING_LINK_CHECK_ENABLED=true"
                 )
             if self.ANALYTICS_CACHE_ENABLED:
                 host = (self.ANALYTICS_CACHE_REDIS_HOST or "").strip()
