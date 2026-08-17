@@ -113,7 +113,7 @@ POST /api/v1/geo-monitoring/projects/{project_id}/citation-tracking/works/{work_
 
 新结构化事件（均为 **INFO 级**，logger 位于 `work_citation_projection_dispatch` / `work_citation_projection` / `work_citation_projection_maintenance`）：
 
-`projection_dispatch_claim`、`projection_dispatch_send_failure`、`projection_actor_completed`、`projection_lock_timeout`、`projection_backfill_delay`、`projection_barrier_wait`、`projection_reconcile_watermark`（另含 `projection_maintenance` 维护轮次事件）。
+`projection_dispatch_claim`、`projection_dispatch_send_failure`、`projection_actor_completed`、`projection_lock_timeout`、`projection_backfill_delay`、`projection_barrier_wait`、`projection_reconcile_watermark`（共 7 个；维护轮次不单独成事件，仅通过 `projection_reconcile_watermark` 与普通 INFO 日志观测）。
 
 **依赖声明：** 上述事件是下述告警规则的唯一输入。生产日志采集必须包含这些 logger 的 INFO 级别；若采集链路只保留 WARNING，必须把 `projection_dispatch_send_failure`、`projection_lock_timeout` 等失败路径事件升级为 WARNING，否则告警将永远静默。
 
@@ -160,7 +160,7 @@ POST /api/v1/geo-monitoring/projects/{project_id}/citation-tracking/works/{work_
 
 ## PostgreSQL 验证（Task 12）
 
-- PG 并发套件（11 并发/EXPLAIN 契约用例 + 8 roundtrip 用例）在隔离 PostgreSQL 容器（postgres:16，`geo-capacity-test-pg`）实机执行：**24 passed / 3 skipped**（主控独立复跑确认 `24 passed, 3 skipped, 31.16s`）。3 个 skip 为 0043 无自动 downgrade 的历史用例——函数体与断言逐字保留，属「结构性不可执行」而非测试弱化。
+- PG 并发套件（含 11 个并发/EXPLAIN 契约用例、8 个 performance-contract PG 用例与 5 个 roundtrip 用例）在隔离 PostgreSQL 容器（postgres:16，`geo-capacity-test-pg`）实机执行：**24 passed / 3 skipped**（主控独立复跑确认 `24 passed, 3 skipped, 31.16s`）。3 个 skip 为 0043 无自动 downgrade 的历史用例——函数体与断言逐字保留，属「结构性不可执行」而非测试弱化。
 - 实机首跑曾全 FAILED（EXPLAIN JSON 顶层为数组的解析缺陷 + SQLAlchemy 2.0 `select(*cols)` 构造缺陷 + 来源代数比较括号优先级缺陷），均已修复并复验（见 `docs/geo-monitor/work_trace/` 记录）。
 - 300 件容量验收：**结果待核实**。验收脚本 `backend/scripts/benchmark_work_citation_projection.py`（隔离库名白名单 + 空库门禁 + 故障注入独立场景）；首跑因场景 env 守卫失败，修复后重跑进行中。验收命令：
 
