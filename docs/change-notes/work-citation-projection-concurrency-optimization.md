@@ -162,14 +162,14 @@ POST /api/v1/geo-monitoring/projects/{project_id}/citation-tracking/works/{work_
 
 - PG 并发套件（含 11 个并发/EXPLAIN 契约用例、8 个 performance-contract PG 用例与 5 个 roundtrip 用例）在隔离 PostgreSQL 容器（postgres:16，`geo-capacity-test-pg`）实机执行：**24 passed / 3 skipped**（主控独立复跑确认 `24 passed, 3 skipped, 31.16s`）。3 个 skip 为 0043 无自动 downgrade 的历史用例——函数体与断言逐字保留，属「结构性不可执行」而非测试弱化。
 - 实机首跑曾全 FAILED（EXPLAIN JSON 顶层为数组的解析缺陷 + SQLAlchemy 2.0 `select(*cols)` 构造缺陷 + 来源代数比较括号优先级缺陷），均已修复并复验（见 `docs/geo-monitor/work_trace/` 记录）。
-- 300 件容量验收：**结果待核实**。验收脚本 `backend/scripts/benchmark_work_citation_projection.py`（隔离库名白名单 + 空库门禁 + 故障注入独立场景）；首跑因场景 env 守卫失败，修复后重跑进行中。验收命令：
+- 300 件容量验收：**已通过**（`accepted=True`）。在一次性 Docker 容器 `geo-capacity-test-pg`（postgres:16，`127.0.0.1:55432`，库 `geo_capacity_test`）实机执行；验收脚本 `backend/scripts/benchmark_work_citation_projection.py` 带隔离库名白名单 + 空库门禁 + 故障注入独立场景。验收命令（逐字）：
 
-```powershell
-$env:MIGRATION_TEST_DATABASE_URL="postgresql+psycopg2://<user>:<pwd>@127.0.0.1:55432/geo_capacity_test"
-backend\.venv\Scripts\python.exe backend\scripts\benchmark_work_citation_projection.py --works 300 --scenario capacity --json-output .\capacity-result.json
-```
-
-- 验收判据（`evaluate_acceptance`，actual 为 None 一律不达标）：900 秒内完成率（`completed_at_900s`）、1800 秒上限（`completed_at_1800s`）、终态失败为 0、P95/P99 时延低于固定阈值、最大活跃数 ≤ 8、重复/缺失事件为 0、无假零快照、无连接池获取超时；`accepted=true` 且 `completed_900s=300`。**在获得 JSON 结果前不得宣称容量 SLA 达标**。
+  ```powershell
+  MIGRATION_TEST_DATABASE_URL="postgresql+psycopg2://<user>:<pwd>@127.0.0.1:55432/geo_capacity_test" backend\.venv\Scripts\python.exe backend\scripts\benchmark_work_citation_projection.py --execute --confirm-isolated-db --works 300 --backfill-days 30 --max-in-flight 8 --json-output .pytest-tmp\work-citation-capacity.json
+  ```
+- 结果：种子致密化（每作品 30 天窗口 12 条事实 / 12 个业务日，12 个历史 Run × 6 条 Observation，事件共 3630 条）下 300/300 全部完成（`completed_at_900s=300` 超阈 285、`completed_at_1800s=300`），p50=1767ms / p95=2950ms（SLA 20s）/ p99=3034ms（SLA 60s），`max_active=8` 满槽，`duplicate_events=0`、`missing_events=0`、`fake_zero_snapshots=0`、`terminal_failures=0`、`pool_acquire_timeouts=0`，日桶与事件完全一致（`daily_bucket_count=3630 == expected_daily_buckets=3630`，mismatch=false）。
+- **近似面（诚实声明，不推断超范围达标）**：基准为**单进程 8 线程 + 进程内队列**（stub broker 不投递），不是 2 进程 × 4 线程经 Redis broker 的部署形态——进程间无队列延迟、无跨进程连接池竞争；criteria 7（空闲槽 ≤5s）与 criteria 8（资源峰值）未由脚本测量，不推断达标；`pool_checkout_wait_ms` 仅反映进程内池（实测 p50/p95/max=0ms）。通过项对应 criteria 1-6、9-10 的进程内口径，边界声明详见 Task 12 报告。
+- 验收判据（`evaluate_acceptance`，actual 为 None 一律不达标）：900 秒内完成率（`completed_at_900s`）、1800 秒上限（`completed_at_1800s`）、终态失败为 0、P95/P99 时延低于固定阈值、最大活跃数 ≤ 8、重复/缺失事件为 0、无假零快照、无连接池获取超时；`accepted=true` 且 `completed_900s=300`。
 
 ## 前端影响
 
