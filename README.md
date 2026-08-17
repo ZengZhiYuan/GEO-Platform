@@ -486,6 +486,33 @@ backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py --
 
 **回滚：** 应用回滚优先回滚镜像，不自动 downgrade 数据库；平台异常优先将对应 `*_ENABLED=false` 并重启 worker。analytics cache 回滚优先关闭 `ANALYTICS_CACHE_ENABLED` 并停止 `worker-analytics-cache`，不必回滚索引迁移。
 
+### 链接验活受控代理部署
+
+链接检查（`WORK_TRACKING_LINK_CHECK_ENABLED=true`）要求代理逐跳执行 SSRF / DNS rebinding 防护并强制不可续期的硬墙钟总时限（对应 `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF` / `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=true`）。代理、三张专用 /29 网络与专用 Worker 由 `docker-compose.link-check-proxy.yml` 覆盖文件定义（与 `docker-compose.yml` 合并使用，见 `docs/geo-monitor/作品引用链接验活受控代理开发设计.md`）；deadline 签名密钥 secret 只挂载代理与 `worker-work-link-check`，API、scheduler 和其他 Worker 不读取也不挂载。
+
+**前置条件：**
+
+- Docker Compose 必须为 2.33.1 或更高版本（固定默认路由依赖 `gw_priority`）；
+- 宿主机防火墙规则只适用于 Linux Docker Engine；Docker Desktop 网络路径不同，不受支持；
+- 部署前预检三个网段 `172.30.249.0/29`（control）、`172.30.250.0/29`（client，`internal: true`）、`172.30.251.0/29`（egress）未与宿主机、VPN、现有 Docker 网络和企业路由冲突；示例网段是设计基线，不得未经预检直接用于生产；
+- 代理镜像必须使用不可变 digest（`LINK_CHECK_PROXY_IMAGE`），不使用 `master`、浮动 tag 或 `latest`；构建、扫描与签署见 `ops/link-check-proxy/scripts/build.ps1`。
+
+**密钥文件：** deadline 签名密钥文件（严格 JSON：`active_key_id` + `keys`，secret 为无填充 Base64URL 的 32 字节）由 Docker secret 挂载：宿主机文件路径由 `LINK_CHECK_DEADLINE_KEYS_FILE` 指定，容器内挂载到 `/run/secrets/link_check_deadline_keys`（容器内权限 0444）；宿主机源文件与 control allow 文件必须 root-only（组/其他不可写）。生产启用链接检查时 `WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE` 必填（`APP_ENV=prod` fail-fast）；env_file 会把该键带入所有服务的 Settings，但文件只在专用 Worker preflight 与代理启动时读取。密钥轮换：写入新密钥（新旧并存、`active_key_id` 指向新键）→ 代理与 Worker preflight 加载新旧密钥并通过健康检查 → 确认新签名生效后移除旧密钥；代理和 Worker 在密钥文件更新后重启生效。
+
+**合并 Compose 启动（固定 IP、secret 与健康检查依赖由覆盖文件提供）：**
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.link-check-proxy.yml config --quiet
+docker compose -f docker-compose.yml -f docker-compose.link-check-proxy.yml up -d link-check-proxy
+docker compose -f docker-compose.yml -f docker-compose.link-check-proxy.yml ps link-check-proxy
+```
+
+**发布顺序（固定）：** 保持 `WORK_TRACKING_LINK_CHECK_ENABLED=false` → 检查 Compose ≥ 2.33.1、firewall backend、路由与网段冲突 → 构建、扫描并签署固定 digest 的代理镜像 → 准备 Docker secret，用 `docker compose ... config` 验证合并结果与网络成员 → 安装对应 backend（`LINK_CHECK_FIREWALL_BACKEND=iptables|nftables`）的规则并验证 Worker 仍可访问必要依赖 → 仅启动代理等待健康检查通过 → 从受控测试容器执行公网、SSRF、端口、签名、慢流和多跳验收（`ops/link-check-proxy/scripts/smoke.sh`）→ 下发应用配置并重建 `worker-work-link-check` → 确认 Worker 固定 IP、默认路由、代理头和队列消费 → 观察失败率、超时、拒绝、队列积压和状态写回后再完成发布。
+
+**指标与日志：** 代理指标和结构化日志至少包含请求总数、允许/拒绝数、拒绝原因、DNS 失败、签名失败、硬超时、当前 HTTP 请求数、当前 CONNECT 隧道数、限流次数；标签不得包含完整 URL、query、签名、密钥或高基数 `check_id`。代理不可达、签名门禁失败、DNS 失败、硬超时、限流和防火墙拒绝均按请求失败（`request_failed`）处理，不直接证明作品 URL 无效，也不写 redirect/canonical 别名。
+
+**回滚：** 先将 `WORK_TRACKING_LINK_CHECK_ENABLED=false` 并重建或热更新链接检查 Worker → 确认队列不再消费新验活任务、在飞任务在 10 秒上限内结束 → 停止代理 → 使用本功能专用规则标识删除 firewall 规则（`ops/link-check-proxy/firewall/iptables.sh uninstall`）→ 删除专用网络前确认没有容器连接 → 保留已有作品、别名、链接状态和引用事实，不执行数据库 downgrade。应用代码需要回退时必须先关闭链接检查，旧 Worker 不会生成代理强制要求的签名头。
+
 常用运维命令：
 
 ```bash
@@ -542,7 +569,7 @@ docker compose down
 | `SCHEDULER_POLL_SECONDS` | 调度计划同步周期 |
 | `NACOS_ENABLED` / `NACOS_*` | 可选配置中心连接 |
 | `COLLECTION_*` | 采集超时、重试、并发、模力指数轮询上限、原始响应保存开关 |
-| `WORK_CITATION_TRACKING_ENABLED` / `WORK_TRACKING_*` | 作品引用追踪总开关、导入导出容量和链接检查参数；链接检查必须使用声明具备 SSRF、DNS rebinding 与硬墙钟超时防护的受控代理，URL 检查由独立 `work_link_check` 队列消费。默认每 300 秒扫描 100 条首次检查，一天理论调度容量 28,800 条；周期复查统一由每日 04:00 维护按 `WORK_TRACKING_LINK_CHECK_RECHECK_DAYS` 触发 |
+| `WORK_CITATION_TRACKING_ENABLED` / `WORK_TRACKING_*` | 作品引用追踪总开关、导入导出容量和链接检查参数；链接检查必须使用声明具备 SSRF、DNS rebinding 与硬墙钟超时防护的受控代理，URL 检查由独立 `work_link_check` 队列消费。首次检查扫描由 `WORK_CITATION_PROJECTION_SCAN_SECONDS`（默认 60 秒）驱动，`WORK_TRACKING_LINK_CHECK_SCAN_SECONDS` 不是首次检查来源；周期复查统一由每日 04:00 维护按 `WORK_TRACKING_LINK_CHECK_RECHECK_DAYS` 触发 |
 | `WORK_CITATION_PROJECTION_ENABLED` / `_READ_ENABLED` / `_BATCH_SIZE` / `_SCAN_SECONDS` / `_MAX_ATTEMPTS` / `_DISPATCH_LEASE_SECONDS` / `_EXECUTION_LEASE_SECONDS` / `_BACKFILL_DAYS` / `WORK_CITATION_WORK_BACKFILL_DAYS` / `WORK_CITATION_MAINTENANCE_*` / `WORK_CITATION_NEW_WORK_DEBOUNCE_SECONDS` 等 | 作品引用投影写/读开关与容量参数；写/读分离，回填、对账和容量验收完成前 READ 保持 false。投影状态由 `work_tracking` 队列的专用投影 Worker（2 进程/4 线程）消费，8 槽全局背压（P1 7 / P0 1）、同项目 P0 barrier、交付/执行双租约（120s/360s）、最多 4 次尝试（30-120-300s 退避）；作品级 30 天回看（`WORK_CITATION_WORK_BACKFILL_DAYS`）与 Run 级 180 天补偿（`WORK_CITATION_PROJECTION_BACKFILL_DAYS`）解耦；每日 04:00 维护与 60 秒兜底扫描在 worker 内调度，不写 `geo_monitor_schedule` 行。旧 `_LEASE_SECONDS`、`_RECHECK_HOURS` 键已删除，替换关系见 `.env.example` |
 | `COLLECTION_WORKER_*` / `WORK_TRACKING_WORKER_*` / `WORK_LINK_CHECK_WORKER_*` / `ANALYSIS_WORKER_*` / `REPORT_WORKER_*` / `ANALYTICS_CACHE_WORKER_*` / `GEO_GENERATE_WORKER_*` / `GEO_GENERATE_SKELETON_TASK_WORKER_*` | 生产拆分 worker 的进程数和线程数；投影 Worker 默认 2 进程/4 线程（Compose 启动参数，不承诺 Nacos 热更新），链接检查 Worker 默认 1 进程/4 线程，analytics-cache / geo-generate 默认 1/1，骨架 task Worker 默认 2/1；本地 all-in-one worker 可继续使用 `WORKER_PROCESSES` / `WORKER_THREADS`。每投影 Worker 进程连接池常驻容量 ≥ 4 并保留至少 1 个短时溢出连接用于状态回写/恢复；部署前验证全部副本 `pool_size + max_overflow` 总和 + 运维保留 ≤ PostgreSQL `max_connections` |
 | `GEO_GENERATE_LLM_MAX_ATTEMPTS` | 生成域统一 LLM transport retry 请求预算：每个 LLM 阶段最多实际请求次数（默认 `3`，正整数；重试只处理超时/连接/429/5xx 等可重试错误，退避基础等待固定 2 秒、指数 2、4，不新增延迟配置项） |
