@@ -242,6 +242,7 @@ docker build \
                     def restartServices = [
                         'worker-collection',
                         'worker-work-tracking',
+                        'worker-work-link-check',
                         'worker-analysis',
                         'worker-report',
                         'worker-analytics-cache',
