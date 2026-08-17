@@ -1,0 +1,42 @@
+# GEO 作品引用链接验活受控代理 —— 宿主机 egress 防火墙主单元（设计 §10.4）
+#
+# 安装（仅限授权 Linux 宿主机）：
+#   install -m 0750 ops/link-check-proxy/firewall/iptables.sh /usr/local/sbin/iptables.sh
+#   install -m 0750 ops/link-check-proxy/firewall/refresh-control-allow.sh /usr/local/sbin/refresh-control-allow.sh
+#   install -m 0644 ops/link-check-proxy/firewall/nftables.nft /etc/link-check-proxy/nftables.nft
+#   install -m 0600 <root-only allow 文件> /etc/link-check-proxy/link-check-control.allow
+#   install -m 0644 ops/link-check-proxy/firewall/link-check-egress.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now link-check-egress.service
+#
+# 环境文件（可选，root-only）：/etc/link-check-proxy/firewall.env
+#   LINK_CHECK_FIREWALL_BACKEND=iptables|nftables   （必填，二选一且互斥）
+#   LINK_CHECK_CONTROL_ALLOW_FILE=/etc/link-check-proxy/link-check-control.allow
+#   LINK_CHECK_NFT_RULESET=/etc/link-check-proxy/nftables.nft
+#   LINK_CHECK_NFT_CONTROL_FILE=/etc/link-check-proxy/link-check-control.nft
+#   LINK_CHECK_WAIT_IP_SECONDS=90
+#
+# 生命周期：After docker + network-online、Requires docker；PartOf docker 使
+# Docker 重启时本单元重新安装并在主机重启后重新验收规则；停止只卸载专用规则。
+
+[Unit]
+Description=GEO link-check egress firewall (install/check, uninstall on stop)
+Documentation=docs/geo-monitor/作品引用链接验活受控代理开发设计.md
+After=docker.service network-online.target
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/link-check-proxy/firewall.env
+# install：安装前校验实际 subnet/IP、backend 与 allow 文件权限（root-only），幂等
+ExecStart=/usr/local/sbin/iptables.sh install
+# 安装后运行 check：任一专用规则/集合缺失即单元失败
+ExecStartPost=/usr/local/sbin/iptables.sh check
+# 停止只卸载 geo-link-check 专用规则与 geo-link-check-* 集合
+ExecStop=/usr/local/sbin/iptables.sh uninstall
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

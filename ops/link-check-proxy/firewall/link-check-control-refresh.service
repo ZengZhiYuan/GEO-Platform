@@ -1,0 +1,22 @@
+# GEO 作品引用链接验活受控代理 —— control allow 动态源刷新服务（设计 §10.1/§10.4）
+#
+# 由 link-check-control-refresh.timer 定期触发；动态源文件不存在时直接跳过。
+# 刷新全程 fail-closed：任一 FQDN 解析失败、无 A 记录或 A 记录越出 APPROVED_CIDR
+# 时整次刷新失败，保留上一版集合；失败以退出码、journal 与状态文件
+# /run/link-check-proxy/control-refresh.status 暴露给健康检查/告警。
+#
+# 发布门禁：若依赖 FQDN 地址会变化而本刷新链路未通过真实 Linux 主机验收
+# （timer 未通过测试），必须保持链接检查功能关闭，直到刷新可靠。
+
+[Unit]
+Description=Refresh dynamic control allow set for GEO link-check egress firewall
+Documentation=docs/geo-monitor/作品引用链接验活受控代理开发设计.md
+After=link-check-egress.service network-online.target
+Requires=link-check-egress.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/link-check-proxy/firewall.env
+ExecStart=/usr/local/sbin/refresh-control-allow.sh refresh
+StandardOutput=journal
+StandardError=journal
