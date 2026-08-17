@@ -78,6 +78,12 @@ pipeline {
             trim: true,
             description: '生产服务器部署目录，必须包含 docker-compose.yml 与 .env。'
         )
+        string(
+            name: 'LINK_CHECK_PROXY_IMAGE_DIGEST',
+            defaultValue: '',
+            trim: true,
+            description: '已批准的作品引用链接检查代理镜像不可变 digest（来自 test 流水线构建产物 ops/link-check-proxy/artifacts/link-check-proxy-image.digest），格式 sha256:<64 位 hex>。仅接受已批准 digest，禁止 tag 或浮动引用；校验失败将阻止发布。'
+        )
     }
 
     stages {
@@ -123,6 +129,7 @@ pipeline {
                     def host = params.PROD_HOST?.trim()
                     def port = params.PROD_SSH_PORT?.trim()
                     def deployPath = params.PROD_DEPLOY_PATH?.trim()
+                    def proxyDigest = params.LINK_CHECK_PROXY_IMAGE_DIGEST?.trim()
 
                     if (!host || !(host ==~ /[A-Za-z0-9.-]+/)) {
                         error 'PROD_HOST 必须是非空 IPv4 地址或域名。'
@@ -133,11 +140,17 @@ pipeline {
                     if (!deployPath || !(deployPath ==~ /\/[A-Za-z0-9._\/-]+/)) {
                         error 'PROD_DEPLOY_PATH 必须是仅包含字母、数字、点、下划线、横线和斜线的绝对路径。'
                     }
+                    // 供应链门禁：代理镜像只接受已批准不可变 digest，校验失败阻止发布。
+                    if (!proxyDigest || !(proxyDigest ==~ /^sha256:[a-f0-9]{64}$/)) {
+                        error 'LINK_CHECK_PROXY_IMAGE_DIGEST 必须是已批准的不可变 digest（sha256:<64 位 hex>），禁止 tag / 浮动引用；请从 test 流水线构建产物 link-check-proxy-image.digest 获取。'
+                    }
 
                     env.PROD_HOST = host
                     env.PROD_SSH_PORT = port
                     env.PROD_DEPLOY_PATH = deployPath.replaceAll('/+$', '')
+                    env.LINK_CHECK_PROXY_IMAGE = proxyDigest
                     echo "生产部署目标：${env.PROD_HOST}:${env.PROD_SSH_PORT}${env.PROD_DEPLOY_PATH}"
+                    echo "已批准代理镜像 digest：${env.LINK_CHECK_PROXY_IMAGE}"
                 }
             }
         }
@@ -311,6 +324,7 @@ ssh -i "$SSH_KEY" \
     -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$KNOWN_HOSTS" \
     "$SSH_USER@$PROD_HOST" \
+    env LINK_CHECK_PROXY_IMAGE="$LINK_CHECK_PROXY_IMAGE" \
     bash -s -- \
         "$REMOTE_PACKAGE" \
         "$REMOTE_CHECKSUM" \
@@ -383,6 +397,15 @@ if [[ "$HEAD_COMMIT" != "$TAG_COMMIT" ]]; then
 fi
 echo "服务器部署代码已对齐：tag=$SELECTED_TAG commit=$HEAD_COMMIT"
 export APP_IMAGE_TAG="$SELECTED_TAG"
+# 供应链门禁（双保险，与 Validate Production Target 一致）：代理镜像只接受
+# 已批准不可变 digest；docker-compose 侧 image: ${LINK_CHECK_PROXY_IMAGE:?...}
+# 的 :? 必需形式同样会在缺失时拒绝 compose 启动。
+if ! [[ "${LINK_CHECK_PROXY_IMAGE:-}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+    echo "ERROR: 非法代理镜像 digest：${LINK_CHECK_PROXY_IMAGE:-<empty>}"
+    exit 1
+fi
+export LINK_CHECK_PROXY_IMAGE
+echo "代理镜像 digest 已批准：$LINK_CHECK_PROXY_IMAGE"
 docker compose config --quiet
 check_no_running_geo_tasks
 docker compose stop $RESTART_BACKGROUND_SERVICES
