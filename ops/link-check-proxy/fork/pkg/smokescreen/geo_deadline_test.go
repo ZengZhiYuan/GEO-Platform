@@ -223,6 +223,25 @@ func TestGeoDeadlineHeaderFutureBeyondHardTimeoutIsTruncated(t *testing.T) {
 	require.Equal(t, time.UnixMilli(1_000_000_000+8_000), effective)
 }
 
+func TestGeoDeadlineHeaderRejectsNonPositiveHardTimeout(t *testing.T) {
+	secret := testSecret(t)
+	ring := testRing(testKeyID, map[string][]byte{testKeyID: secret})
+	receivedAt := time.UnixMilli(1_000_000_000)
+	header := signDeadlineHeader(t, testKeyID, secret, testCheckID, 1_000_000_000+4000)
+
+	// A non-positive hard timeout is a configuration error and must be
+	// rejected even if the caller bypasses the Validate() gate.
+	for _, bad := range []time.Duration{0, -time.Second} {
+		effective, reason, err := validateGeoDeadlineHeader(
+			[]string{header}, ring, receivedAt, bad,
+		)
+		require.Error(t, err, "hardTimeout %v", bad)
+		require.Contains(t, err.Error(), "hard_timeout", "hardTimeout %v", bad)
+		require.Equal(t, GeoDeadlineReasonMalformed, reason, "hardTimeout %v", bad)
+		require.True(t, effective.IsZero(), "hardTimeout %v", bad)
+	}
+}
+
 func TestGeoDeadlineHeaderExpired(t *testing.T) {
 	secret := testSecret(t)
 	ring := testRing(testKeyID, map[string][]byte{testKeyID: secret})
@@ -559,6 +578,44 @@ func TestGeoDeadlineKeyRingRejectsUnreadableFile(t *testing.T) {
 	require.Contains(t, err.Error(), "not readable")
 }
 
+func TestGeoDeadlineKeyRingAcceptsReadOnlyPermissions(t *testing.T) {
+	path := writeValidDeadlineKeysFile(t)
+	require.NoError(t, os.Chmod(path, 0o444))
+	_, err := loadGeoDeadlineKeyRing(path)
+	require.NoError(t, err)
+}
+
+func TestGeoDeadlineKeyRingRejectsGroupOrWorldWritable(t *testing.T) {
+	for _, mode := range []os.FileMode{0o666, 0o664, 0o620} {
+		path := writeValidDeadlineKeysFile(t)
+		require.NoError(t, os.Chmod(path, mode))
+		_, err := loadGeoDeadlineKeyRing(path)
+		require.Error(t, err, "mode %o", mode)
+		require.Contains(t, err.Error(), "writable", "mode %o", mode)
+		require.NotContains(t, err.Error(), path, "mode %o", mode)
+	}
+}
+
+func TestGeoDeadlineKeyRingRejectsSymlink(t *testing.T) {
+	target := writeValidDeadlineKeysFile(t)
+	linkPath := filepath.Join(t.TempDir(), "deadline_keys_link.json")
+	require.NoError(t, os.Symlink(target, linkPath))
+
+	_, err := loadGeoDeadlineKeyRing(linkPath)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "symbolic link")
+	// Errors never echo the path.
+	require.NotContains(t, err.Error(), linkPath)
+	require.NotContains(t, err.Error(), target)
+}
+
+func TestGeoDeadlineKeyRingRejectsNonRegularFile(t *testing.T) {
+	// A directory is not a regular key file.
+	_, err := loadGeoDeadlineKeyRing(t.TempDir())
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "regular file")
+}
+
 func TestGeoDeadlineKeyRingRejectsMalformedJSON(t *testing.T) {
 	_, err := loadGeoDeadlineKeyRing(writeDeadlineKeysFile(t, "{not-json"))
 	require.Error(t, err)
@@ -811,6 +868,21 @@ hard_timeout: 8s
 
 	_, err := LoadConfig(path)
 	require.Error(t, err)
+}
+
+func TestGeoProductionConfigStrictYAMLRejectsUnknownKeys(t *testing.T) {
+	// A misspelled key (hard_timout) must fail LoadConfig: yaml.v2 strict mode
+	// (UnmarshalStrict) rejects unknown struct fields, and the strict flag
+	// propagates into Config.UnmarshalYAML's nested decode.
+	content := `require_geo_deadline_header: true
+hard_timout: 8s
+`
+	path := filepath.Join(t.TempDir(), "smokescreen.yaml")
+	require.NoError(t, ioutil.WriteFile(path, []byte(content), 0600))
+
+	_, err := LoadConfig(path)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "not found in type")
 }
 
 // TestGeoProductionConfigKeepAliveDisabled guarantees the gate keeps

@@ -26,6 +26,7 @@ import (
 	"io"
 	"io/ioutil"
 	"net"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -96,6 +97,27 @@ type GeoDeadlineKeyRing struct {
 // more than two keys are all rejected. Error text never contains any input
 // value, including secrets.
 func loadGeoDeadlineKeyRing(path string) (*GeoDeadlineKeyRing, error) {
+	// Design §7.2: the key file must be a regular file with no group or world
+	// write permission (0444-style, as mounted by Docker secrets); symbolic
+	// links and special files are rejected. Error text never contains the path.
+	lst, err := os.Lstat(path)
+	if err != nil {
+		return nil, errors.New("deadline key file is not readable")
+	}
+	if lst.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("deadline key file must not be a symbolic link")
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, errors.New("deadline key file is not readable")
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errors.New("deadline key file must be a regular file")
+	}
+	if st.Mode().Perm()&0o022 != 0 {
+		return nil, errors.New("deadline key file must not be group or world writable")
+	}
+
 	raw, err := ioutil.ReadFile(path)
 	if err != nil || !utf8.Valid(raw) {
 		return nil, errors.New("deadline key file is not readable")
@@ -252,6 +274,12 @@ func validateGeoDeadlineHeader(
 		return time.Time{}, reason, fmt.Errorf("geo deadline rejected: %s", reason)
 	}
 
+	// A non-positive hard timeout is a configuration error; reject it even if
+	// the caller bypassed the Validate() gate instead of silently returning an
+	// already-expired budget.
+	if hardTimeout <= 0 {
+		return time.Time{}, GeoDeadlineReasonMalformed, errors.New("geo deadline rejected: invalid hard_timeout")
+	}
 	if ring == nil || len(ring.Keys) == 0 {
 		return reject(GeoDeadlineReasonInvalidSignature)
 	}
