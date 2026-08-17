@@ -14,7 +14,6 @@ from tests.geo_generate.test_ai_summary_api import _ai_md, ready_material  # noq
 from tests.geo_generate.test_knowledge_base_client import (
     API_KEY,
     BASE_URL,
-    TENANT_ID,
     _sample_doc,
 )
 from tests.geo_generate.test_vectorize import _FailIngestClient, _ready_material
@@ -52,7 +51,6 @@ def test_http_kb_ingest_logs_chinese_success(caplog):
 
     client = HttpKnowledgeBaseClient(
         base_url=BASE_URL,
-        tenant_id=TENANT_ID,
         api_key=API_KEY,
         timeout_seconds=5.0,
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),

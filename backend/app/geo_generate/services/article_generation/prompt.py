@@ -59,7 +59,7 @@ Prompt-Version: {ARTICLE_GENERATION_PROMPT_VERSION}
 
 【结构与发布质量】
 
-7. 按目标信源和文章类型骨架组织文章结构：骨架 sections 摘要给出结构指令，必须按其 order 顺序逐节展开正文，每节用对应 heading_pattern 作为小标题，并按该节 purpose 指导写作，具体填充建议见完整 Markdown 写作指导；写作前必须通读完整 Markdown 写作指导，再结合相关资料创作。
+7. 按目标信源和文章类型骨架组织文章结构：骨架标题模式用于生成独立 title，正文不重复 H1；按骨架顺序生成 H2，存在三级子节时按其顺序生成 H3；每节按对应 purpose 写作，具体填充建议以完整 Markdown 写作指导为准；写作前必须通读完整 Markdown 写作指导，再结合相关资料创作。
 8. 标题与正文适合独立发布；正文直接回答读者问题，不出现内部 Prompt、选题 ID、骨架分析、监测平台指标或「为了被 AI 引用」等元话术。
 
 【内容立场】
@@ -108,14 +108,57 @@ def _section(title: str, body: str) -> str:
     return f"## {title}\n\n{body}"
 
 
-def _render_guide_sections_summary(guide_json: Any) -> str:
-    """渲染 guide_json 的 sections 摘要：逐节列出 order / role / heading_pattern / purpose。
+def _render_v2_guide_sections_summary(guide_json: dict[str, Any]) -> str:
+    """渲染 v2 guide_json 摘要：标题模式 + H2/H3 层级（SPEC §13.1）。
 
-    作为面向 LLM 的“按此结构展开”指令，与完整 Markdown 写作指导并列展示；
-    guide_json 缺失或非 dict（历史行防御）时返回空串，由调用方降级提示。
+    - title_pattern 对应独立返回的文章标题；正文不重复 H1。
+    - sections 按数组索引渲染 H2（1.、2.），subsections 按父子索引渲染 H3（2.1、2.2）。
+    - 每个节点在 dict 且 heading_pattern / purpose 可读时渲染；畸形节点只跳过自身。
     """
-    if not isinstance(guide_json, dict):
+    title_pattern = guide_json.get("title_pattern") or ""
+    sections = guide_json.get("sections")
+    if not isinstance(sections, list) or not sections:
         return ""
+    lines: list[str] = []
+    if title_pattern:
+        lines.append(f"标题模式：{title_pattern}")
+    lines.append(
+        "骨架标题模式用于生成独立 title，正文不重复 H1；按骨架顺序生成 H2，"
+        "存在三级子节时按其顺序生成 H3；每节按对应 purpose 写作，具体填充建议"
+        "以完整 Markdown 写作指导为准；写作前通读完整 Markdown 写作指导。"
+        "骨架示例或写法提示不是已验证的事实，不得当作品牌事实。"
+    )
+    for index, section in enumerate(sections, start=1):
+        if not isinstance(section, dict):
+            continue
+        heading_pattern = section.get("heading_pattern")
+        purpose = section.get("purpose")
+        if heading_pattern:
+            lines.append(
+                f"{index}. H2：{heading_pattern}"
+                + (f"；purpose：{purpose}" if purpose else "")
+            )
+        subsections = section.get("subsections")
+        if isinstance(subsections, list):
+            for sub_index, subsection in enumerate(subsections, start=1):
+                if not isinstance(subsection, dict):
+                    continue
+                sub_heading = subsection.get("heading_pattern")
+                sub_purpose = subsection.get("purpose")
+                if not sub_heading:
+                    continue
+                lines.append(
+                    f"{index}.{sub_index} H3：{sub_heading}"
+                    + (f"；purpose：{sub_purpose}" if sub_purpose else "")
+                )
+    return "\n".join(lines)
+
+
+def _render_v1_guide_sections_summary(guide_json: dict[str, Any]) -> str:
+    """渲染历史 v1 guide_json 摘要：order / role / heading_pattern / purpose（SPEC §13.2）。
+
+    保持历史行为不变，仅用于兼容存量 v1 数据。
+    """
     sections = guide_json.get("sections")
     if not isinstance(sections, list) or not sections:
         return ""
@@ -137,6 +180,23 @@ def _render_guide_sections_summary(guide_json: Any) -> str:
             f"{order}. {role} —— heading_pattern：{heading_pattern}；purpose：{purpose}"
         )
     return "\n".join(lines)
+
+
+def _render_guide_sections_summary(guide_json: Any) -> str:
+    """渲染 guide_json 的 sections 摘要：按 schema_version 分派 v1/v2。
+
+    作为面向 LLM 的“按此结构展开”指令，与完整 Markdown 写作指导并列展示；
+    guide_json 缺失、非 dict 或未知版本（历史行防御）时返回空串，由调用方降级提示，
+    不阻断完整 guide_markdown 消费（SPEC §13.3）。
+    """
+    if not isinstance(guide_json, dict):
+        return ""
+    version = guide_json.get("schema_version")
+    if version == 2:
+        return _render_v2_guide_sections_summary(guide_json)
+    if version == 1:
+        return _render_v1_guide_sections_summary(guide_json)
+    return ""
 
 
 def build_article_generation_prompts(
@@ -165,8 +225,8 @@ def build_article_generation_prompts(
             f"### 骨架 sections 摘要\n\n{guide_sections_summary}"
         )
     else:
-        # 历史行防御：guide_json 缺失时明确提示，不渲染 sections 摘要
-        skeleton_body_parts.append("（无 guide_json）")
+        # 历史行防御：guide_json 缺失或不可渲染时明确提示，不渲染 sections 摘要
+        skeleton_body_parts.append("（无可用 guide_json 结构）")
     skeleton_body_parts.append(f"完整骨架 Markdown：\n{guide_markdown}")
 
     material_blocks: list[str] = []
