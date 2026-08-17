@@ -91,9 +91,6 @@ def _log_preparation(
 
 def _input_snapshot(source: SourceGroup) -> dict:
     return {
-        "normalized_domain": source.normalized_domain,
-        "site_name": source.site_name,
-        "citation_count": source.citation_count,
         "urls": [
             {
                 "url": item.url,
@@ -116,7 +113,6 @@ def _classification_row(
 ) -> dict:
     return {
         "run_id": int(run.id),
-        "project_id": int(run.project_id),
         "tenant_id": run.tenant_id,
         "kind": "classification",
         "normalized_domain": source.normalized_domain,

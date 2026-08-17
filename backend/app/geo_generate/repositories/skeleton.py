@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.geo_generate.models import (
     SkeletonAnalysisRun,
     SkeletonArticleGuide,
+    SkeletonTask,
     SkeletonUrlClassification,
 )
 from app.geo_generate.services.error_summary import build_error_summary
@@ -32,6 +33,14 @@ _ALLOWED_COUNTER_FIELDS = frozenset(
         "combo_failed",
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class SkeletonGuideRecord:
+    """guide + 关联 combo task 的显式只读投影（无 ORM relationship）。"""
+
+    guide: SkeletonArticleGuide
+    task: SkeletonTask
 
 
 @dataclass(frozen=True, slots=True)
@@ -558,21 +567,34 @@ def list_succeeded_guides(
     *,
     project_id: int,
     run_id: int,
-) -> list[SkeletonArticleGuide]:
+) -> list[SkeletonGuideRecord]:
+    """单条 SQL 显式 JOIN guide → task → run，返回只读投影；无 N+1。"""
     stmt = (
-        select(SkeletonArticleGuide)
+        select(SkeletonArticleGuide, SkeletonTask)
+        .join(
+            SkeletonTask,
+            SkeletonTask.id == SkeletonArticleGuide.skeleton_task_id,
+        )
+        .join(SkeletonAnalysisRun, SkeletonAnalysisRun.id == SkeletonTask.run_id)
         .where(
-            SkeletonArticleGuide.project_id == project_id,
-            SkeletonArticleGuide.run_id == run_id,
+            SkeletonAnalysisRun.project_id == project_id,
+            SkeletonAnalysisRun.id == run_id,
+            SkeletonAnalysisRun.is_deleted.is_(False),
+            SkeletonTask.kind == "combo",
+            SkeletonTask.is_deleted.is_(False),
             SkeletonArticleGuide.status == "succeeded",
+            SkeletonArticleGuide.is_deleted.is_(False),
         )
         .order_by(
             SkeletonArticleGuide.citation_count.desc(),
-            SkeletonArticleGuide.normalized_domain.asc(),
-            SkeletonArticleGuide.article_type_code.asc(),
+            SkeletonTask.normalized_domain.asc(),
+            SkeletonTask.article_type_code.asc(),
         )
     )
-    return list(db.execute(stmt).scalars().all())
+    return [
+        SkeletonGuideRecord(guide=guide, task=task)
+        for guide, task in db.execute(stmt).all()
+    ]
 
 
 def get_current_succeeded_guide(
@@ -581,20 +603,30 @@ def get_current_succeeded_guide(
     project_id: int,
     source_id: str,
     article_type_code: str,
-) -> tuple[SkeletonAnalysisRun, SkeletonArticleGuide] | None:
-    """先固定最新可用 run，再仅在该 run 内精确匹配 guide；无旧 run 回退。"""
+) -> tuple[SkeletonAnalysisRun, SkeletonGuideRecord] | None:
+    """先固定最新可用 run，再经 task 三列定位唯一 combo task 并 JOIN guide。"""
     run = get_latest_usable_run(db, project_id=project_id)
     if run is None:
         return None
-    guide = db.execute(
-        select(SkeletonArticleGuide).where(
-            SkeletonArticleGuide.project_id == project_id,
-            SkeletonArticleGuide.run_id == run.id,
-            SkeletonArticleGuide.normalized_domain == source_id,
-            SkeletonArticleGuide.article_type_code == article_type_code,
-            SkeletonArticleGuide.status == "succeeded",
+    row = db.execute(
+        select(SkeletonArticleGuide, SkeletonTask)
+        .join(
+            SkeletonTask,
+            SkeletonTask.id == SkeletonArticleGuide.skeleton_task_id,
         )
-    ).scalar_one_or_none()
+        .where(
+            SkeletonTask.run_id == run.id,
+            SkeletonTask.normalized_domain == source_id,
+            SkeletonTask.article_type_code == article_type_code,
+            SkeletonTask.kind == "combo",
+            SkeletonTask.is_deleted.is_(False),
+            SkeletonArticleGuide.status == "succeeded",
+            SkeletonArticleGuide.is_deleted.is_(False),
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    guide, task = row
     if (
         guide is None
         or not (guide.guide_markdown or "").strip()
@@ -603,4 +635,4 @@ def get_current_succeeded_guide(
         # 新生成链路只使用同时具备非空 guide_json 与非空 guide_markdown 的 guide；
         # 历史行只有 guide_markdown、guide_json 为 NULL 或空 dict 时视为不可用。
         return None
-    return run, guide
+    return run, SkeletonGuideRecord(guide=guide, task=task)

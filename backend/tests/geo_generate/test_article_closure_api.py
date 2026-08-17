@@ -14,8 +14,10 @@ from app.geo_generate.models import (
     OptimizationIssue,
     SkeletonAnalysisRun,
     SkeletonArticleGuide,
+    SkeletonTask,
 )
 from app.geo_generate.repositories import articles as article_repo
+from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.schemas.articles import (
     ArticleConfigCandidatesRequest,
     ArticleCreateRequest,
@@ -121,17 +123,41 @@ def _seed_skeleton_run_with_guides(db, *, project_id: int, tenant_id: int, guide
     )
     db.add(run)
     db.flush()
-    db.add_all(
-        [
+    for guide in guides:
+        combo_tasks = tasks_repo.insert_combo_tasks(
+            db,
+            [
+                {
+                    "run_id": run.id,
+                    "tenant_id": tenant_id,
+                    "kind": "combo",
+                    "normalized_domain": guide["normalized_domain"],
+                    "site_name": guide.get("site_name") or guide["normalized_domain"],
+                    "article_type_code": guide["article_type_code"],
+                    "article_type_name": guide.get("article_type_name")
+                    or guide["article_type_code"],
+                    "input_snapshot": {"urls": []},
+                    "status": "succeeded",
+                }
+            ],
+        )
+        db.add(
             SkeletonArticleGuide(
-                run_id=run.id,
-                project_id=project_id,
+                skeleton_task_id=combo_tasks[0].id,
                 tenant_id=tenant_id,
-                **guide,
+                **{
+                    key: value
+                    for key, value in guide.items()
+                    if key
+                    not in {
+                        "normalized_domain",
+                        "site_name",
+                        "article_type_code",
+                        "article_type_name",
+                    }
+                },
             )
-            for guide in guides
-        ]
-    )
+        )
     db.flush()
     return run
 

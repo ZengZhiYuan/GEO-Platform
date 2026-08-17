@@ -15,11 +15,32 @@ import pytest
 
 from sqlalchemy import select
 
-from app.geo_generate.models import SkeletonArticleGuide
+from app.geo_generate.models import SkeletonArticleGuide, SkeletonTask
 from app.geo_generate.repositories import skeleton as repo
+from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 
 WINDOW_START = datetime(2026, 7, 13)
 WINDOW_END = datetime(2026, 8, 13)
+
+
+def _combo_task_id(db, run, *, article_type_code: str = "form_howto") -> int:
+    created = tasks_repo.insert_combo_tasks(
+        db,
+        [
+            {
+                "run_id": run.id,
+                "tenant_id": run.tenant_id,
+                "kind": "combo",
+                "normalized_domain": "example.com",
+                "site_name": "Example",
+                "article_type_code": article_type_code,
+                "article_type_name": article_type_code,
+                "input_snapshot": {"urls": []},
+                "status": "succeeded",
+            }
+        ],
+    )
+    return created[0].id
 
 
 @pytest.fixture
@@ -137,16 +158,13 @@ def test_list_url_classification_ids_scopes_to_run_and_hash(db, pending_skeleton
 
 
 def test_insert_guides_roundtrip_guide_json_and_llm_input_url_ids(db, pending_skeleton_run):
+    combo_id = _combo_task_id(db, pending_skeleton_run)
     guides = repo.insert_guides(
         db,
         [
             {
-                "run_id": pending_skeleton_run.id,
-                "project_id": 1,
+                "skeleton_task_id": combo_id,
                 "tenant_id": 9,
-                "normalized_domain": "example.com",
-                "article_type_code": "form_howto",
-                "article_type_name": "攻略类",
                 "status": "succeeded",
                 "url_count": 2,
                 "citation_count": 3,
@@ -164,16 +182,13 @@ def test_insert_guides_roundtrip_guide_json_and_llm_input_url_ids(db, pending_sk
 
 
 def test_insert_guides_keeps_new_columns_null_by_default(db, pending_skeleton_run):
+    combo_id = _combo_task_id(db, pending_skeleton_run)
     guides = repo.insert_guides(
         db,
         [
             {
-                "run_id": pending_skeleton_run.id,
-                "project_id": 1,
+                "skeleton_task_id": combo_id,
                 "tenant_id": 9,
-                "normalized_domain": "example.com",
-                "article_type_code": "form_howto",
-                "article_type_name": "攻略类",
                 "status": "skipped",
                 "skip_reason": "all_urls_fetch_failed",
                 "url_count": 1,
@@ -189,16 +204,13 @@ def test_insert_guides_keeps_new_columns_null_by_default(db, pending_skeleton_ru
 
 
 def test_insert_guides_with_finalize_run_roundtrip_both_columns(db, pending_skeleton_run):
+    combo_id = _combo_task_id(db, pending_skeleton_run)
     guides = repo.insert_guides(
         db,
         [
             {
-                "run_id": pending_skeleton_run.id,
-                "project_id": 1,
+                "skeleton_task_id": combo_id,
                 "tenant_id": 9,
-                "normalized_domain": "example.com",
-                "article_type_code": "form_howto",
-                "article_type_name": "攻略类",
                 "status": "succeeded",
                 "url_count": 1,
                 "citation_count": 1,
@@ -230,11 +242,14 @@ def test_insert_guides_with_finalize_run_roundtrip_both_columns(db, pending_skel
     assert pending_skeleton_run.status == "succeeded"
     assert guides[0].guide_json == {"schema_version": 1, "sections": []}
     assert guides[0].llm_input_url_ids == [7]
-    # guide 行在 finalize 后仍可按 run 读取
+    # guide 行在 finalize 后仍可按 task 关联读取
     rows = list(
         db.execute(
-            select(SkeletonArticleGuide).where(
-                SkeletonArticleGuide.run_id == pending_skeleton_run.id
+            select(SkeletonArticleGuide)
+            .join(SkeletonTask, SkeletonTask.id == SkeletonArticleGuide.skeleton_task_id)
+            .where(
+                SkeletonTask.run_id == pending_skeleton_run.id,
+                SkeletonTask.kind == "combo",
             )
         )
         .scalars()
