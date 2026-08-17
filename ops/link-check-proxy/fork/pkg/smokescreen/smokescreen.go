@@ -99,6 +99,10 @@ type SmokescreenContext struct {
 	// tunnelSlotAcquired indicates whether a tunnel limiter slot was acquired for this connection.
 	// If true, the slot must be released when the connection closes.
 	tunnelSlotAcquired bool
+	// GeoDeadline is the effective deadline of a valid GEO link-check request
+	// (min(signedDeadline, receivedAt+hardTimeout), design §6.3). It is zero
+	// when the deadline gate is disabled or the request was rejected.
+	GeoDeadline time.Time
 }
 
 // ExitStatus is used to log Smokescreen's connection status at shutdown time
@@ -641,6 +645,12 @@ func rejectResponse(pctx *goproxy.ProxyCtx, err error) *http.Response {
 		status = "Too Many Requests"
 		code = http.StatusTooManyRequests
 		msg = e.Error()
+	} else if e, ok := err.(geoRejectError); ok {
+		// GEO gate rejection (design §6.3/§7.3): 403 for protocol, signature,
+		// port and upstream proxy selection; 504 for an expired deadline.
+		status = http.StatusText(e.code)
+		code = e.code
+		msg = e.Error()
 	} else {
 		status = "Internal server error"
 		code = http.StatusInternalServerError
@@ -649,8 +659,9 @@ func rejectResponse(pctx *goproxy.ProxyCtx, err error) *http.Response {
 	}
 	sctx.Logger = sctx.Logger.WithField("status_code", code)
 
-	// Do not double log deny errors, they are logged in a previous call to logProxy.
-	if _, ok := err.(denyError); !ok {
+	// Do not double log deny errors and GEO gate rejections: both are logged
+	// by logProxy with the low-cardinality decision_reason.
+	if _, ok := err.(denyError); !ok && !isGeoRejectError(err) {
 		sctx.Logger.Error(msg)
 	}
 
@@ -719,7 +730,7 @@ func newContext(cfg *Config, proxyType string, req *http.Request) *SmokescreenCo
 		ProxyType:     proxyType,
 		start:         start,
 		RequestedHost: req.Host,
-		req:    req,
+		req:           req,
 	}
 }
 
@@ -798,11 +809,18 @@ func BuildProxy(config *Config) *goproxy.ProxyHttpServer {
 			req.Header.Del(traceHeader)
 		}()
 
-		sctx.Logger.WithField("url", req.RequestURI).Debug("received HTTP proxy request")
 		// Build an address parsable by net.ResolveTCPAddr
 		destination, err := hostport.NewWithScheme(req.Host, req.URL.Scheme, false)
 		if err != nil {
 			pctx.Error = denyError{err}
+			return req, rejectResponse(pctx, pctx.Error)
+		}
+
+		// GEO gate: deadline authentication, client upstream proxy selection
+		// and destination port are enforced before any ACL, DNS or dialing
+		// (design §6.3/§7.3).
+		if err := authorizeGeoRequest(config, sctx, req, destination); err != nil {
+			pctx.Error = err
 			return req, rejectResponse(pctx, pctx.Error)
 		}
 
@@ -933,7 +951,9 @@ func logProxy(pctx *goproxy.ProxyCtx) {
 
 	entry := sctx.Logger.WithFields(fields)
 	var logMethod func(...interface{})
-	if _, ok := err.(denyError); !ok && err != nil {
+	// GEO gate rejections are logged at the same level as ACL denials; only
+	// unexpected errors use the Error level.
+	if _, ok := err.(denyError); !ok && !isGeoRejectError(err) && err != nil {
 		logMethod = entry.Error
 	} else if decision != nil && decision.allow {
 		logMethod = entry.Info
@@ -963,6 +983,15 @@ func handleConnect(config *Config, pctx *goproxy.ProxyCtx) (*goproxy.ConnectActi
 	destination, err := hostport.New(pctx.Req.Host, false)
 	if err != nil {
 		pctx.Error = denyError{err}
+		return nil, "", pctx.Error
+	}
+
+	// GEO gate: deadline authentication, client upstream proxy selection and
+	// destination port are enforced before any ACL, DNS or dialing
+	// (design §6.3/§7.3). Without this, goproxy would honor a client
+	// X-Upstream-Https-Proxy header and dial the chosen proxy itself.
+	if err := authorizeGeoRequest(config, sctx, pctx.Req, destination); err != nil {
+		pctx.Error = err
 		return nil, "", pctx.Error
 	}
 
@@ -1285,6 +1314,104 @@ func selectUpstreamProxy(config *Config, sctx *SmokescreenContext, decision *ACL
 		}
 	}
 	decision.SelectedUpstreamProxy = decision.ClientRequestedProxy
+}
+
+const (
+	// Low-cardinality GEO gate rejection reasons beyond the deadline reasons
+	// defined in geo_deadline.go (design §6.3/§7.3). Logged as
+	// decision_reason; never include request content.
+	geoRejectReasonBlockedPort   = "blocked_port"
+	geoRejectReasonUpstreamProxy = "upstream_proxy_rejected"
+)
+
+// geoRejectError marks a request rejected by the GEO gate (design §6.3/§7.3)
+// before any ACL evaluation, DNS resolution or dialing. The message is a
+// low-cardinality reason and never contains request content, signatures or
+// secrets.
+type geoRejectError struct {
+	reason string
+	code   int
+}
+
+func (e geoRejectError) Error() string {
+	return "geo request rejected: " + e.reason
+}
+
+func isGeoRejectError(err error) bool {
+	_, ok := err.(geoRejectError)
+	return ok
+}
+
+// authorizeGeoRequest enforces the GEO link-check gate on one HTTP or CONNECT
+// request (design §6.3/§7.2/§7.3). It runs after the destination has been
+// parsed but before any ACL evaluation, DNS resolution or dialing.
+//
+// When RequireGeoDeadlineHeader is set it:
+//  1. validates the X-GEO-Link-Check-Deadline header via
+//     validateGeoDeadlineHeader (multiple header values are rejected; the
+//     effective deadline is min(signedDeadline, receivedAt+hardTimeout)) and
+//     stores the effective deadline in the SmokescreenContext;
+//  2. rejects any client-supplied X-Upstream-Https-Proxy header, so goproxy's
+//     own upstream proxy dialing can never be triggered;
+//  3. rejects destination ports outside AllowedDestinationPorts;
+//  4. deletes the internal deadline header immediately after validation so it
+//     never reaches any later stage or the target.
+//
+// Protocol, signature, port and upstream-proxy rejections return 403; an
+// expired signed deadline returns 504. The returned error is a geoRejectError
+// whose message is the low-cardinality reason only.
+func authorizeGeoRequest(config *Config, sctx *SmokescreenContext, req *http.Request, destination hostport.HostPort) error {
+	if !config.RequireGeoDeadlineHeader {
+		return nil
+	}
+
+	reject := func(reason string, code int) error {
+		sctx.Decision = &ACLDecision{
+			OutboundHost: destination.String(),
+			allow:        false,
+			Reason:       reason,
+		}
+		return geoRejectError{reason: reason, code: code}
+	}
+
+	// 1. Deadline signature. Values (not Get) so multiple header values are
+	// rejected inside validateGeoDeadlineHeader.
+	now := config.Now
+	if now == nil {
+		now = time.Now
+	}
+	receivedAt := now()
+	effective, rejectReason, err := validateGeoDeadlineHeader(
+		req.Header.Values(GeoDeadlineHeaderName),
+		config.DeadlineKeys,
+		receivedAt,
+		config.HardTimeout,
+	)
+	// The internal header never travels further (design §6.3.7).
+	req.Header.Del(GeoDeadlineHeaderName)
+	if err != nil {
+		code := http.StatusForbidden
+		if rejectReason == GeoDeadlineReasonExpired {
+			code = http.StatusGatewayTimeout
+		}
+		return reject(string(rejectReason), code)
+	}
+	sctx.GeoDeadline = effective
+
+	// 2. Client-chosen upstream proxy selection header (design §7.2/§7.3),
+	// rejected after signature verification and before any dialing.
+	if len(req.Header.Values("X-Upstream-Https-Proxy")) > 0 {
+		req.Header.Del("X-Upstream-Https-Proxy")
+		return reject(geoRejectReasonUpstreamProxy, http.StatusForbidden)
+	}
+
+	// 3. Destination port gate, checked before DNS resolution and dialing
+	// (design §7.3). An unparsable port was already rejected by hostport.
+	if _, ok := config.AllowedDestinationPorts[uint16(destination.Port)]; !ok {
+		return reject(geoRejectReasonBlockedPort, http.StatusForbidden)
+	}
+
+	return nil
 }
 
 func checkIfRequestShouldBeProxied(config *Config, sctx *SmokescreenContext, req *http.Request, destination hostport.HostPort) (*ACLDecision, time.Duration, error) {

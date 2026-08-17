@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2198,4 +2199,513 @@ func TestMaxConcurrentConnectTunnels(t *testing.T) {
 			r.Equal(200, resp.StatusCode)
 		}
 	})
+}
+
+// ---------- GEO controlled-proxy gate tests (design §6.3 / §7.2 / §7.3) ----------
+//
+// The GEO gate must run before any ACL evaluation, DNS resolution or dialing:
+// deadline signature failures, blocked destination ports and client upstream
+// proxy selection are rejected with the resolver and dialer counters at zero,
+// for both HTTP and CONNECT proxy requests.
+
+// geoTestClockMs is the fixed clock used for every GEO gate test so deadline
+// signatures are deterministic.
+const geoTestClockMs = int64(1_000_000_000)
+
+// geoValidDeadlineHeader returns a signature-valid deadline header whose
+// signed deadline is 4s in the future of the fixed test clock.
+func geoValidDeadlineHeader(t *testing.T) string {
+	t.Helper()
+	return signDeadlineHeader(t, testKeyID, testSecret(t), testCheckID, geoTestClockMs+4000)
+}
+
+// geoExpiredDeadlineHeader returns a correctly signed but already-expired header.
+func geoExpiredDeadlineHeader(t *testing.T) string {
+	t.Helper()
+	return signDeadlineHeader(t, testKeyID, testSecret(t), testCheckID, geoTestClockMs-1000)
+}
+
+// geoForgedDeadlineHeader returns a header whose signature does not verify.
+func geoForgedDeadlineHeader(t *testing.T) string {
+	t.Helper()
+	return strings.Join(
+		[]string{"v1", testKeyID, testCheckID, strconv.FormatInt(geoTestClockMs+4000, 10), strings.Repeat("0", 64)},
+		";",
+	)
+}
+
+// newGeoGateConfig builds a config with the GEO deadline gate enabled and a
+// fixed clock so every signature validation is deterministic. Only ports 80
+// and 443 are allowed unless a test adds more to AllowedDestinationPorts.
+func newGeoGateConfig(t *testing.T, role string) *Config {
+	t.Helper()
+	cfg, err := testConfig(role)
+	require.NoError(t, err)
+	cfg.RequireGeoDeadlineHeader = true
+	cfg.DeadlineKeys = testRing(testKeyID, map[string][]byte{testKeyID: testSecret(t)})
+	cfg.HardTimeout = GeoDeadlineHardTimeout
+	cfg.Now = func() time.Time { return time.UnixMilli(geoTestClockMs) }
+	cfg.AllowedDestinationPorts = map[uint16]struct{}{80: {}, 443: {}}
+	return cfg
+}
+
+// countingResolver returns a fixed set of IPs and counts LookupIP calls.
+type countingResolver struct {
+	ips     []net.IP
+	lookups int32
+}
+
+func (r *countingResolver) LookupPort(_ context.Context, _ string, service string) (int, error) {
+	return strconv.Atoi(service)
+}
+
+func (r *countingResolver) LookupIP(_ context.Context, _, _ string) ([]net.IP, error) {
+	atomic.AddInt32(&r.lookups, 1)
+	return r.ips, nil
+}
+
+// countingDialer returns a ProxyDialTimeout dialer that counts every call and
+// always fails; any test hitting it will see the injected error.
+func countingDialer(t *testing.T, dials *int32) func(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
+	t.Helper()
+	return func(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
+		atomic.AddInt32(dials, 1)
+		return nil, errors.New("test dialer must never connect")
+	}
+}
+
+// portOfURL extracts the port of a running httptest server's URL.
+func portOfURL(t *testing.T, rawURL string) int {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	require.NoError(t, err)
+	_, portStr, err := net.SplitHostPort(u.Host)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portStr)
+	require.NoError(t, err)
+	return port
+}
+
+// parseIPs converts strings to net.IPs.
+func parseIPs(ss ...string) []net.IP {
+	ips := make([]net.IP, 0, len(ss))
+	for _, s := range ss {
+		ips = append(ips, net.ParseIP(s))
+	}
+	return ips
+}
+
+// TestGeoGateRejectsBeforeDNSAndDial pins design §6.3/§7.3: missing, forged or
+// expired deadline headers, blocked destination ports and client upstream
+// proxy selection are all rejected with no DNS lookup and no dial, for both
+// HTTP and CONNECT proxy requests. Rejection semantics: 403 for protocol /
+// signature / port / upstream proxy selection and 504 for an expired signed
+// deadline; logs carry only the low-cardinality reason.
+func TestGeoGateRejectsBeforeDNSAndDial(t *testing.T) {
+	valid := geoValidDeadlineHeader(t)
+
+	cases := []struct {
+		name           string
+		deadlineHeader string
+		upstreamHeader string
+		target         string // "host:port" used for both http:// and https:// URLs
+		httpStatus     int
+		connectErr     string // status text surfaced in the CONNECT client error
+		reason         string
+	}{
+		{
+			name: "missing deadline", target: "geo-target.test:443",
+			httpStatus: http.StatusForbidden, connectErr: "Forbidden",
+			reason: string(GeoDeadlineReasonMissingHeader),
+		},
+		{
+			name: "forged signature", deadlineHeader: geoForgedDeadlineHeader(t), target: "geo-target.test:443",
+			httpStatus: http.StatusForbidden, connectErr: "Forbidden",
+			reason: string(GeoDeadlineReasonInvalidSignature),
+		},
+		{
+			name: "expired deadline", deadlineHeader: geoExpiredDeadlineHeader(t), target: "geo-target.test:443",
+			httpStatus: http.StatusGatewayTimeout, connectErr: "Gateway Timeout",
+			reason: string(GeoDeadlineReasonExpired),
+		},
+		{
+			name: "blocked port 22", deadlineHeader: valid, target: "geo-target.test:22",
+			httpStatus: http.StatusForbidden, connectErr: "Forbidden",
+			reason: "blocked_port",
+		},
+		{
+			name: "blocked port 5432", deadlineHeader: valid, target: "geo-target.test:5432",
+			httpStatus: http.StatusForbidden, connectErr: "Forbidden",
+			reason: "blocked_port",
+		},
+		{
+			name: "blocked port 6379", deadlineHeader: valid, target: "geo-target.test:6379",
+			httpStatus: http.StatusForbidden, connectErr: "Forbidden",
+			reason: "blocked_port",
+		},
+		{
+			name: "client upstream proxy selection", deadlineHeader: valid,
+			upstreamHeader: "https://user:secretpw@proxy.invalid:8443", target: "geo-target.test:443",
+			httpStatus: http.StatusForbidden, connectErr: "Forbidden",
+			reason: "upstream_proxy_rejected",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/HTTP proxy", func(t *testing.T) {
+			cfg := newGeoGateConfig(t, "test-open-srv")
+			resolver := &countingResolver{ips: parseIPs("8.8.8.8")}
+			cfg.Resolver = resolver
+			dials := new(int32)
+			cfg.ProxyDialTimeout = countingDialer(t, dials)
+			logHook := proxyLogHook(cfg)
+			proxySrv := proxyServer(cfg)
+			defer proxySrv.Close()
+			client, err := proxyClient(proxySrv.URL)
+			require.NoError(t, err)
+
+			req, err := http.NewRequest("GET", "http://"+tc.target+"/", nil)
+			require.NoError(t, err)
+			if tc.deadlineHeader != "" {
+				req.Header.Set(GeoDeadlineHeaderName, tc.deadlineHeader)
+			}
+			if tc.upstreamHeader != "" {
+				req.Header.Set("X-Upstream-Https-Proxy", tc.upstreamHeader)
+			}
+
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, tc.httpStatus, resp.StatusCode)
+			body, err := ioutil.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Contains(t, string(body), tc.reason)
+
+			// Design §7.3: rejected before any DNS resolution or dialing.
+			require.Equal(t, int32(0), atomic.LoadInt32(&resolver.lookups), "DNS must not be resolved for rejected requests")
+			require.Equal(t, int32(0), atomic.LoadInt32(dials), "dialer must not be reached for rejected requests")
+
+			entry := findCanonicalProxyDecision(logHook.AllEntries())
+			require.NotNil(t, entry)
+			require.Equal(t, tc.reason, entry.Data[LogFieldDecisionReason])
+			require.Equal(t, false, entry.Data[LogFieldAllow])
+			require.Equal(t, tc.httpStatus, entry.Data["status_code"])
+		})
+
+		t.Run(tc.name+"/CONNECT proxy", func(t *testing.T) {
+			cfg := newGeoGateConfig(t, "test-open-srv")
+			resolver := &countingResolver{ips: parseIPs("8.8.8.8")}
+			cfg.Resolver = resolver
+			dials := new(int32)
+			cfg.ProxyDialTimeout = countingDialer(t, dials)
+			logHook := proxyLogHook(cfg)
+			proxySrv := proxyServer(cfg)
+			defer proxySrv.Close()
+
+			connectHeaders := http.Header{}
+			if tc.deadlineHeader != "" {
+				connectHeaders.Set(GeoDeadlineHeaderName, tc.deadlineHeader)
+			}
+			if tc.upstreamHeader != "" {
+				connectHeaders.Set("X-Upstream-Https-Proxy", tc.upstreamHeader)
+			}
+			client, err := proxyClientWithConnectHeaders(proxySrv.URL, connectHeaders)
+			require.NoError(t, err)
+
+			req, err := http.NewRequest("GET", "https://"+tc.target+"/", nil)
+			require.NoError(t, err)
+			resp, err := client.Do(req)
+			require.Nil(t, resp)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.connectErr)
+
+			// Design §7.3: rejected before any DNS resolution or dialing.
+			require.Equal(t, int32(0), atomic.LoadInt32(&resolver.lookups), "DNS must not be resolved for rejected requests")
+			require.Equal(t, int32(0), atomic.LoadInt32(dials), "dialer must not be reached for rejected requests")
+
+			entry := findCanonicalProxyDecision(logHook.AllEntries())
+			require.NotNil(t, entry)
+			require.Equal(t, tc.reason, entry.Data[LogFieldDecisionReason])
+			require.Equal(t, false, entry.Data[LogFieldAllow])
+		})
+	}
+}
+
+// TestGeoGateDialOnlyClassifiedPublicAddresses pins design §7.1: the dialer
+// only ever sees addresses that passed ACL classification. When the resolver
+// returns a mix of public and private addresses only the public one is dialed;
+// when every returned address is private/CGNAT/loopback/link-local/metadata or
+// IPv6-embedded, no dialing happens at all.
+func TestGeoGateDialOnlyClassifiedPublicAddresses(t *testing.T) {
+	valid := geoValidDeadlineHeader(t)
+
+	t.Run("mixed public and private addresses dial the classified public address", func(t *testing.T) {
+		cfg := newGeoGateConfig(t, "test-open-srv")
+		resolver := &countingResolver{ips: parseIPs("10.0.0.1", "8.8.8.8")}
+		cfg.Resolver = resolver
+		dials := new(int32)
+		var dialed string
+		cfg.ProxyDialTimeout = func(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
+			atomic.AddInt32(dials, 1)
+			dialed = address
+			return nil, errors.New("injected dialer failure")
+		}
+		proxySrv := proxyServer(cfg)
+		defer proxySrv.Close()
+		client, err := proxyClient(proxySrv.URL)
+		require.NoError(t, err)
+
+		req, err := http.NewRequest("GET", "http://mixed.test:443/", nil)
+		require.NoError(t, err)
+		req.Header.Set(GeoDeadlineHeaderName, valid)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		require.Equal(t, int32(1), atomic.LoadInt32(&resolver.lookups), "resolver must be queried once")
+		require.Equal(t, int32(1), atomic.LoadInt32(dials), "dialer must be reached exactly once")
+		require.Equal(t, "8.8.8.8:443", dialed, "dialer must only receive the classified public address")
+		require.Equal(t, http.StatusInternalServerError, resp.StatusCode, "injected dialer failure must surface as a 5xx")
+	})
+
+	t.Run("CONNECT mixed public and private addresses dial the classified public address", func(t *testing.T) {
+		cfg := newGeoGateConfig(t, "test-open-srv")
+		resolver := &countingResolver{ips: parseIPs("10.0.0.1", "8.8.8.8")}
+		cfg.Resolver = resolver
+		dials := new(int32)
+		var dialed string
+		cfg.ProxyDialTimeout = func(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
+			atomic.AddInt32(dials, 1)
+			dialed = address
+			return nil, errors.New("injected dialer failure")
+		}
+		proxySrv := proxyServer(cfg)
+		defer proxySrv.Close()
+
+		connectHeaders := http.Header{GeoDeadlineHeaderName: []string{valid}}
+		client, err := proxyClientWithConnectHeaders(proxySrv.URL, connectHeaders)
+		require.NoError(t, err)
+
+		req, err := http.NewRequest("GET", "https://mixed.test:443/", nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.Nil(t, resp)
+		require.Error(t, err)
+
+		require.Equal(t, int32(1), atomic.LoadInt32(&resolver.lookups), "resolver must be queried once")
+		require.Equal(t, int32(1), atomic.LoadInt32(dials), "dialer must be reached exactly once")
+		require.Equal(t, "8.8.8.8:443", dialed, "dialer must only receive the classified public address")
+	})
+
+	classes := []struct {
+		name string
+		ip   string
+	}{
+		{name: "private range", ip: "10.0.0.1"},
+		{name: "CGNAT range", ip: "100.64.0.1"},
+		{name: "loopback", ip: "127.0.0.1"},
+		{name: "link-local metadata", ip: "169.254.169.254"},
+		{name: "NAT64 IPv6 embedding", ip: "64:ff9b::808:808"},
+		{name: "6to4 IPv6 embedding", ip: "2002:808:808::1"},
+		{name: "Teredo IPv6 embedding", ip: "2001:0:4136:e378:8000:63bf:3fff:fdd2"},
+	}
+
+	for _, cls := range classes {
+		t.Run(cls.name+"/HTTP proxy", func(t *testing.T) {
+			cfg := newGeoGateConfig(t, "test-open-srv")
+			resolver := &countingResolver{ips: parseIPs(cls.ip)}
+			cfg.Resolver = resolver
+			dials := new(int32)
+			cfg.ProxyDialTimeout = countingDialer(t, dials)
+			proxySrv := proxyServer(cfg)
+			defer proxySrv.Close()
+			client, err := proxyClient(proxySrv.URL)
+			require.NoError(t, err)
+
+			req, err := http.NewRequest("GET", "http://geo-classify.test:443/", nil)
+			require.NoError(t, err)
+			req.Header.Set(GeoDeadlineHeaderName, valid)
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			require.Equal(t, int32(1), atomic.LoadInt32(&resolver.lookups), "resolver must be queried once")
+			require.Equal(t, int32(0), atomic.LoadInt32(dials), "dialer must not be reached for denied addresses")
+			require.Equal(t, http.StatusProxyAuthRequired, resp.StatusCode, "denied address must reject with 407")
+		})
+
+		t.Run(cls.name+"/CONNECT proxy", func(t *testing.T) {
+			cfg := newGeoGateConfig(t, "test-open-srv")
+			resolver := &countingResolver{ips: parseIPs(cls.ip)}
+			cfg.Resolver = resolver
+			dials := new(int32)
+			cfg.ProxyDialTimeout = countingDialer(t, dials)
+			proxySrv := proxyServer(cfg)
+			defer proxySrv.Close()
+
+			connectHeaders := http.Header{GeoDeadlineHeaderName: []string{valid}}
+			client, err := proxyClientWithConnectHeaders(proxySrv.URL, connectHeaders)
+			require.NoError(t, err)
+
+			req, err := http.NewRequest("GET", "https://geo-classify.test:443/", nil)
+			require.NoError(t, err)
+			resp, err := client.Do(req)
+			require.Nil(t, resp)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "Request rejected by proxy")
+
+			require.Equal(t, int32(1), atomic.LoadInt32(&resolver.lookups), "resolver must be queried once")
+			require.Equal(t, int32(0), atomic.LoadInt32(dials), "dialer must not be reached for denied addresses")
+		})
+	}
+}
+
+// TestGeoHeaderStripped pins design §6.3.7: the internal deadline header is
+// deleted before the request is forwarded, so the target never receives it —
+// not even on a redirect hop, where the client re-sends the header.
+func TestGeoHeaderStripped(t *testing.T) {
+	valid := geoValidDeadlineHeader(t)
+
+	t.Run("HTTP target never receives the deadline header", func(t *testing.T) {
+		var mu sync.Mutex
+		var sawDeadline []string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			sawDeadline = append(sawDeadline, r.Header.Values(GeoDeadlineHeaderName)...)
+			mu.Unlock()
+			w.Write([]byte("OK"))
+		}))
+		defer ts.Close()
+
+		cfg := newGeoGateConfig(t, "test-local-srv")
+		require.NoError(t, cfg.SetAllowAddresses([]string{"127.0.0.1"}))
+		cfg.AllowedDestinationPorts[uint16(portOfURL(t, ts.URL))] = struct{}{}
+		proxySrv := proxyServer(cfg)
+		defer proxySrv.Close()
+		client, err := proxyClient(proxySrv.URL)
+		require.NoError(t, err)
+
+		req, err := http.NewRequest("GET", ts.URL, nil)
+		require.NoError(t, err)
+		req.Header.Set(GeoDeadlineHeaderName, valid)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, 200, resp.StatusCode)
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.Empty(t, sawDeadline, "target received the internal deadline header")
+	})
+
+	t.Run("redirect hops never receive the deadline header", func(t *testing.T) {
+		var mu sync.Mutex
+		var sawDeadline []string
+		record := func(r *http.Request) {
+			mu.Lock()
+			sawDeadline = append(sawDeadline, r.Header.Values(GeoDeadlineHeaderName)...)
+			mu.Unlock()
+		}
+		final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			record(r)
+			w.Write([]byte("OK"))
+		}))
+		defer final.Close()
+		first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			record(r)
+			http.Redirect(w, r, final.URL, http.StatusFound)
+		}))
+		defer first.Close()
+
+		cfg := newGeoGateConfig(t, "test-local-srv")
+		require.NoError(t, cfg.SetAllowAddresses([]string{"127.0.0.1"}))
+		cfg.AllowedDestinationPorts[uint16(portOfURL(t, first.URL))] = struct{}{}
+		cfg.AllowedDestinationPorts[uint16(portOfURL(t, final.URL))] = struct{}{}
+		proxySrv := proxyServer(cfg)
+		defer proxySrv.Close()
+		client, err := proxyClient(proxySrv.URL)
+		require.NoError(t, err)
+
+		req, err := http.NewRequest("GET", first.URL, nil)
+		require.NoError(t, err)
+		req.Header.Set(GeoDeadlineHeaderName, valid)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, 200, resp.StatusCode)
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.Empty(t, sawDeadline, "a redirect hop received the internal deadline header")
+	})
+}
+
+// TestGeoLogsRedacted pins design §6.3.9: captured logs never contain the
+// deadline signature, key material, check_id, the URL query or userinfo, for
+// both allowed and rejected requests. Debug level is enabled so the removed
+// RequestURI-based debug field would be caught if it ever came back.
+func TestGeoLogsRedacted(t *testing.T) {
+	valid := geoValidDeadlineHeader(t)
+	headerFields := strings.Split(valid, ";")
+	require.Len(t, headerFields, 5)
+	signatureHex := headerFields[4]
+	checkID := headerFields[2]
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("OK"))
+	}))
+	defer target.Close()
+
+	cfg := newGeoGateConfig(t, "test-local-srv")
+	cfg.Log.SetLevel(logrus.DebugLevel)
+	require.NoError(t, cfg.SetAllowAddresses([]string{"127.0.0.1"}))
+	cfg.AllowedDestinationPorts[uint16(portOfURL(t, target.URL))] = struct{}{}
+	logHook := proxyLogHook(cfg)
+	proxySrv := proxyServer(cfg)
+	defer proxySrv.Close()
+	client, err := proxyClient(proxySrv.URL)
+	require.NoError(t, err)
+
+	// Allowed request whose URL carries a query with a marker secret.
+	req, err := http.NewRequest("GET", target.URL+"?token=super_secret_query_token", nil)
+	require.NoError(t, err)
+	req.Header.Set(GeoDeadlineHeaderName, valid)
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, 200, resp.StatusCode)
+
+	// Allowed CONNECT request, to cover CONNECT-path logs too.
+	tlsTarget := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("OK"))
+	}))
+	defer tlsTarget.Close()
+	cfg.AllowedDestinationPorts[uint16(portOfURL(t, tlsTarget.URL))] = struct{}{}
+	connectHeaders := http.Header{GeoDeadlineHeaderName: []string{valid}}
+	connectClient, err := proxyClientWithConnectHeaders(proxySrv.URL, connectHeaders)
+	require.NoError(t, err)
+	resp, err = connectClient.Get(tlsTarget.URL)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, 200, resp.StatusCode)
+
+	// Rejected request whose upstream proxy header carries userinfo.
+	rejected, err := http.NewRequest("GET", target.URL+"/blocked", nil)
+	require.NoError(t, err)
+	rejected.Header.Set(GeoDeadlineHeaderName, valid)
+	rejected.Header.Set("X-Upstream-Https-Proxy", "https://user:secretpw@proxy.invalid:8443")
+	resp, err = client.Do(rejected)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusForbidden, resp.StatusCode)
+
+	for _, entry := range logHook.AllEntries() {
+		text := fmt.Sprint(entry.Message, entry.Data)
+		require.NotContains(t, text, signatureHex, "log entry leaks the deadline signature")
+		require.NotContains(t, text, checkID, "log entry leaks the check_id")
+		require.NotContains(t, text, testSecretBase64URL, "log entry leaks key material")
+		require.NotContains(t, text, valid, "log entry leaks the deadline header")
+		require.NotContains(t, text, "super_secret_query_token", "log entry leaks the URL query")
+		require.NotContains(t, text, "secretpw", "log entry leaks userinfo")
+	}
 }
