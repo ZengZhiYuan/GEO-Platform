@@ -130,7 +130,6 @@ def _combo_task_row(
 ) -> dict:
     row = {
         "run_id": run.id,
-        "project_id": run.project_id,
         "tenant_id": run.tenant_id,
         "kind": "combo",
         "normalized_domain": domain,
@@ -138,11 +137,6 @@ def _combo_task_row(
         "article_type_code": type_code,
         "article_type_name": type_name,
         "input_snapshot": {
-            "normalized_domain": domain,
-            "site_name": f"站点-{domain}",
-            "citation_count": len(urls),
-            "article_type_code": type_code,
-            "article_type_name": type_name,
             "urls": [_snapshot_url(url) for url in urls],
         },
         "status": "pending",
@@ -180,12 +174,11 @@ def _seed_combo(
         [
             {
                 "run_id": run.id,
-                "project_id": run.project_id,
                 "tenant_id": run.tenant_id,
                 "kind": "classification",
                 "normalized_domain": domain,
                 "site_name": f"站点-{domain}",
-                "input_snapshot": {"normalized_domain": domain, "urls": []},
+                "input_snapshot": {"urls": []},
                 "status": "succeeded",
             }
         ],
@@ -241,8 +234,14 @@ def _guides(db, run_id: int) -> list[SkeletonArticleGuide]:
     return list(
         db.execute(
             select(SkeletonArticleGuide)
+            .join(
+                SkeletonTask,
+                SkeletonTask.id == SkeletonArticleGuide.skeleton_task_id,
+            )
             .where(
-                SkeletonArticleGuide.run_id == run_id,
+                SkeletonTask.run_id == run_id,
+                SkeletonTask.kind == "combo",
+                SkeletonTask.is_deleted.is_(False),
                 SkeletonArticleGuide.is_deleted.is_(False),
             )
             .order_by(SkeletonArticleGuide.id.asc())
@@ -407,9 +406,17 @@ def test_execute_combo_task_success_writes_fetch_guide_and_finalizes(
     assert rows[0].fetch_method == "trafilatura"
     guides = _guides(db, run.id)
     assert len(guides) == 1
-    assert guides[0].status == "succeeded"
-    assert guides[0].guide_markdown == MD_OK
-    assert guides[0].model_name == FROZEN_AGENT
+    guide = guides[0]
+    assert guide.skeleton_task_id == task.id
+    assert guide.status == "succeeded"
+    assert guide.guide_markdown == MD_OK
+    assert guide.model_name == FROZEN_AGENT
+    assert not hasattr(guide, "run_id")
+    assert not hasattr(guide, "normalized_domain")
+    assert not hasattr(guide, "fetch_attempted")
+    assert not hasattr(guide, "fetch_skipped")
+    assert guide.fetch_total == 1
+    assert guide.fetch_succeeded == 1
     refreshed_task = _refresh_task(db, task.id)
     assert refreshed_task.status == "succeeded"
     assert refreshed_task.lease_expires_at is None
@@ -446,9 +453,12 @@ def test_execute_combo_task_business_skip_succeeds_task(
     assert outcome == "succeeded"
     guides = _guides(db, run.id)
     assert len(guides) == 1
+    assert guides[0].skeleton_task_id == task.id
     assert guides[0].status == "skipped"
     assert guides[0].skip_reason == "all_urls_fetch_failed"
     assert guides[0].guide_markdown is None
+    assert not hasattr(guides[0], "fetch_attempted")
+    assert not hasattr(guides[0], "fetch_skipped")
     assert _refresh_task(db, task.id).status == "succeeded"
     refreshed = db.get(SkeletonAnalysisRun, run.id)
     assert refreshed.combo_skipped == 1
@@ -658,7 +668,7 @@ def test_two_combos_success_and_failure_are_independent(
     guides = _guides(db, run.id)
     assert len(guides) == 1
     assert guides[0].status == "succeeded"
-    assert guides[0].article_type_code == CODE_HOWTO
+    assert guides[0].skeleton_task_id == first_task.id
     assert _refresh_task(db, first_task.id).status == "succeeded"
     assert _refresh_task(db, second_task.id).status == "failed"
     refreshed = db.get(SkeletonAnalysisRun, run.id)

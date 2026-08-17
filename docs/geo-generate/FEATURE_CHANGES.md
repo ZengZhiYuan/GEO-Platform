@@ -1,5 +1,34 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-17 骨架任务与指南业务主键关联
+
+### 变更摘要
+
+`geo_skeleton_article_guide` 新增非空且唯一的 `skeleton_task_id`，作为与 `geo_skeleton_task.id` 的单列业务关联键（不建数据库外键、不建 ORM relationship），取代原 `run_id + normalized_domain + article_type_code` 三列跨表关联：
+
+- **guide 只保存 combo 产出**：删除 guide 的 `run_id`、`project_id`、`normalized_domain`、`site_name`、`article_type_code`、`article_type_name` 与可推导的 `fetch_attempted` / `fetch_skipped`；`fetch_total` / `fetch_succeeded` 保留为台账事实，抓取失败数按 `fetch_total - fetch_succeeded` 计算。
+- **task 是任务身份事实源**：删除 task 的 `project_id` 及 `ix_geo_skeleton_task_tenant_project`；classification/combo Worker 一律从 task 顶层列重建 domain/site/type 输入，`input_snapshot` 根对象仅保留 `urls`（URL 级字段不变），snapshot 中历史同名根级字段被忽略。
+- **查询显式 JOIN**：仓储新增只读投影 `SkeletonGuideRecord`（guide + task），发布候选与文章生成上下文从 task 投影读取信源/文章类型、从 guide 读取引用与 AI 平台统计，对外 API 契约与响应结构不变。
+- **一致性维护**：run 计数 `combo_succeeded` / `combo_skipped` 经 task JOIN 重算；reconciliation 新增只读完整性检查（succeeded task 缺 guide、failed task 挂 guide、task/run 租户不一致、guide/task 租户不一致、guide 指向非 combo task）与孤立 guide/task 全局扫描，发现异常只记录并阻止 finalize，不猜测修复。
+- **迁移限制**：online 迁移遇到非空 `geo_skeleton_article_guide` 表 fail-fast，不回填、不删除、不伪造 task；历史 guide 数据不在本主题处理。
+
+### 影响范围
+
+- 代码：`geo_generate/models.py`（两表列与约束）、`alembic` 新增 `geo_generate_0009`、`services/skeleton/`（preparation、classification_execution、combo_execution、reconciliation）、`repositories/skeleton.py`（投影与 JOIN）、`services/publication_candidates.py`、`services/article_generation/context.py`。
+- 测试：`backend/tests/geo_generate/skeleton/` 专项（模型、迁移、preparation、classification/combo execution、repository、reconciliation）与发布候选、文章生成下游回归。
+- 文档：本文件；`生成文章工作台/2026-08-17-骨架任务与指南业务主键关联/`（SPEC/PLAN）。
+- API / 配置 / 前端：无。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+backend/.venv/bin/alembic -c backend/alembic.ini heads            # 唯一 head geo_generate_0009
+backend/.venv/bin/alembic -c backend/alembic.ini upgrade head --sql
+```
+
+- `git diff --check`；CodeGraph 同步；迁移 offline SQL 无数据删除或历史回填。
+
 ## 2026-08-16 优化理由生成移除输出 token 上限
 
 ### 变更摘要

@@ -17,11 +17,13 @@ from app.geo_generate.models import (
     KbLink,
     SkeletonAnalysisRun,
     SkeletonArticleGuide,
+    SkeletonTask,
 )
 from app.geo_generate.repositories import articles as article_repo
 from app.geo_generate.repositories import kb_items as kb_item_repo
 from app.geo_generate.repositories import kb_revisions as kb_revision_repo
 from app.geo_generate.repositories import kb_tasks as kb_task_repo
+from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.services.article_generation.context import (
     ArticleGenerationContextError,
     load_live_article_generation_context,
@@ -129,15 +131,26 @@ def seed_usable_guide(
     )
     db.add(run)
     db.flush()
+    combo_tasks = tasks_repo.insert_combo_tasks(
+        db,
+        [
+            {
+                "run_id": run.id,
+                "tenant_id": tenant_id,
+                "kind": "combo",
+                "normalized_domain": domain,
+                "site_name": domain,
+                "article_type_code": article_type_code,
+                "article_type_name": article_type_name,
+                "input_snapshot": {"urls": []},
+                "status": status,
+            }
+        ],
+    )
     db.add(
         SkeletonArticleGuide(
-            run_id=run.id,
-            project_id=project_id,
+            skeleton_task_id=combo_tasks[0].id,
             tenant_id=tenant_id,
-            normalized_domain=domain,
-            site_name=domain,
-            article_type_code=article_type_code,
-            article_type_name=article_type_name,
             status=status,
             citation_count=1,
             guide_markdown=guide_markdown,

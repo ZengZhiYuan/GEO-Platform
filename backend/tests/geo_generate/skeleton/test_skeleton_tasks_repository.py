@@ -41,11 +41,10 @@ def _seed_run(db, **overrides) -> SkeletonAnalysisRun:
 def _classification_row(run: SkeletonAnalysisRun, domain: str, **overrides) -> dict:
     row = {
         "run_id": run.id,
-        "project_id": run.project_id,
         "tenant_id": run.tenant_id,
         "kind": "classification",
         "normalized_domain": domain,
-        "input_snapshot": {"normalized_domain": domain, "urls": []},
+        "input_snapshot": {"urls": []},
         "status": "pending",
     }
     row.update(overrides)
@@ -57,13 +56,12 @@ def _combo_row(
 ) -> dict:
     row = {
         "run_id": run.id,
-        "project_id": run.project_id,
         "tenant_id": run.tenant_id,
         "kind": "combo",
         "normalized_domain": domain,
         "article_type_code": article_type_code,
         "article_type_name": article_type_code,
-        "input_snapshot": {"normalized_domain": domain},
+        "input_snapshot": {"urls": []},
         "status": "pending",
     }
     row.update(overrides)

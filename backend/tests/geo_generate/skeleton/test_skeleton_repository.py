@@ -218,23 +218,21 @@ def test_bulk_update_fetch_outcomes_requires_error_when_skipped(
 
 
 def test_insert_guides_and_finalize_run(db, pending_skeleton_run):
+    combo_tasks = tasks_repo.insert_combo_tasks(
+        db,
+        [_combo_task(pending_skeleton_run, "example.com", "form_howto")],
+    )
     guides = repo.insert_guides(
         db,
         [
             {
-                "run_id": pending_skeleton_run.id,
-                "project_id": 1,
+                "skeleton_task_id": combo_tasks[0].id,
                 "tenant_id": 9,
-                "normalized_domain": "example.com",
-                "article_type_code": "form_howto",
-                "article_type_name": "攻略类",
                 "status": "succeeded",
                 "url_count": 2,
                 "citation_count": 3,
                 "fetch_total": 2,
-                "fetch_attempted": 2,
                 "fetch_succeeded": 1,
-                "fetch_skipped": 1,
                 "fetch_method_counts": {"trafilatura": 0, "playwright": 1},
                 "guide_markdown": "# 骨架\n\n内容",
             }
@@ -398,27 +396,24 @@ def test_list_succeeded_guides_excludes_skipped(db):
     )
     db.add(run)
     db.flush()
+    combo_tasks = tasks_repo.insert_combo_tasks(
+        db,
+        [
+            _combo_task(run, "a.example", "form_howto", status="succeeded"),
+            _combo_task(run, "a.example", "form_news", status="succeeded"),
+        ],
+    )
     db.add_all(
         [
             SkeletonArticleGuide(
-                run_id=run.id,
-                project_id=1,
+                skeleton_task_id=combo_tasks[0].id,
                 tenant_id=1,
-                normalized_domain="a.example",
-                site_name="A",
-                article_type_code="form_howto",
-                article_type_name="攻略类",
                 status="succeeded",
                 citation_count=3,
             ),
             SkeletonArticleGuide(
-                run_id=run.id,
-                project_id=1,
+                skeleton_task_id=combo_tasks[1].id,
                 tenant_id=1,
-                normalized_domain="a.example",
-                site_name="A",
-                article_type_code="form_news",
-                article_type_name="资讯报道类",
                 status="skipped",
                 skip_reason="all_fetch_failed",
                 citation_count=9,
@@ -428,7 +423,8 @@ def test_list_succeeded_guides_excludes_skipped(db):
     db.flush()
 
     rows = repo.list_succeeded_guides(db, project_id=1, run_id=run.id)
-    assert [r.article_type_code for r in rows] == ["form_howto"]
+    assert [r.task.article_type_code for r in rows] == ["form_howto"]
+    assert all(r.guide.status == "succeeded" for r in rows)
 
 
 def _classification_row(
@@ -729,11 +725,10 @@ def test_finalize_run_accepts_combo_failed(db, pending_skeleton_run):
 def _classification_task(run: SkeletonAnalysisRun, domain: str, **overrides) -> dict:
     row = {
         "run_id": run.id,
-        "project_id": run.project_id,
         "tenant_id": run.tenant_id,
         "kind": "classification",
         "normalized_domain": domain,
-        "input_snapshot": {"normalized_domain": domain},
+        "input_snapshot": {"urls": []},
         "status": "succeeded",
     }
     row.update(overrides)
@@ -745,16 +740,12 @@ def _combo_task(
 ) -> dict:
     row = {
         "run_id": run.id,
-        "project_id": run.project_id,
         "tenant_id": run.tenant_id,
         "kind": "combo",
         "normalized_domain": domain,
         "article_type_code": article_type_code,
         "article_type_name": article_type_code,
-        "input_snapshot": {
-            "normalized_domain": domain,
-            "article_type_code": article_type_code,
-        },
+        "input_snapshot": {"urls": []},
         "status": "pending",
     }
     row.update(overrides)
@@ -790,7 +781,7 @@ def _finalize_partial_success_via_tasks(db, *, project_id: int = 1, tenant_id: i
             _classification_task(run, "fail.example"),
         ],
     )
-    tasks_repo.insert_combo_tasks(
+    combo_tasks = tasks_repo.insert_combo_tasks(
         db,
         [
             _combo_task(run, "keep.example", "form_howto", status="succeeded"),
@@ -811,13 +802,8 @@ def _finalize_partial_success_via_tasks(db, *, project_id: int = 1, tenant_id: i
         db,
         [
             {
-                "run_id": run.id,
-                "project_id": project_id,
+                "skeleton_task_id": combo_tasks[0].id,
                 "tenant_id": tenant_id,
-                "normalized_domain": "keep.example",
-                "site_name": "Keep",
-                "article_type_code": "form_howto",
-                "article_type_name": "攻略类",
                 "status": "succeeded",
                 "citation_count": 5,
                 "guide_markdown": "# 骨架\n\n可用",
@@ -864,8 +850,8 @@ def test_partial_success_from_tasks_is_usable_and_excludes_failed_combo(db):
     assert usable.completed_at == NOW
 
     guides = repo.list_succeeded_guides(db, project_id=1, run_id=run.id)
-    assert [g.normalized_domain for g in guides] == ["keep.example"]
-    assert all(g.status == "succeeded" for g in guides)
+    assert [record.task.normalized_domain for record in guides] == ["keep.example"]
+    assert all(record.guide.status == "succeeded" for record in guides)
 
     found = repo.get_current_succeeded_guide(
         db,
@@ -874,9 +860,11 @@ def test_partial_success_from_tasks_is_usable_and_excludes_failed_combo(db):
         article_type_code="form_howto",
     )
     assert found is not None
-    found_run, found_guide = found
+    found_run, found_record = found
     assert found_run.id == run.id
-    assert found_guide.normalized_domain == "keep.example"
+    assert found_record.task.normalized_domain == "keep.example"
+    assert found_record.task.article_type_code == "form_howto"
+    assert found_record.guide.status == "succeeded"
 
     assert (
         repo.get_current_succeeded_guide(
@@ -979,6 +967,6 @@ def test_newer_running_run_does_not_replace_latest_usable_run(db):
         article_type_code="form_howto",
     )
     assert found is not None
-    found_run, found_guide = found
+    found_run, found_record = found
     assert found_run.id == previous.id
-    assert found_guide.status == "succeeded"
+    assert found_record.guide.status == "succeeded"

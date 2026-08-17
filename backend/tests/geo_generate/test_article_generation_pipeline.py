@@ -10,8 +10,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.timezone import now_store
-from app.geo_generate.models import GenerateArticle, SkeletonAnalysisRun, SkeletonArticleGuide
+from app.geo_generate.models import (
+    GenerateArticle,
+    SkeletonAnalysisRun,
+    SkeletonArticleGuide,
+    SkeletonTask,
+)
 from app.geo_generate.repositories import articles as article_repo
+from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.services.article_generation.prompt import GeneratedArticleOutput
 from app.geo_generate.services.llm import (
     GenerateLlmError,
@@ -143,15 +149,26 @@ def _seed_usable_guide(
     )
     db.add(run)
     db.flush()
+    combo_tasks = tasks_repo.insert_combo_tasks(
+        db,
+        [
+            {
+                "run_id": run.id,
+                "tenant_id": tenant_id,
+                "kind": "combo",
+                "normalized_domain": domain,
+                "site_name": domain,
+                "article_type_code": article_type_code,
+                "article_type_name": "攻略类",
+                "input_snapshot": {"urls": []},
+                "status": "succeeded",
+            }
+        ],
+    )
     db.add(
         SkeletonArticleGuide(
-            run_id=run.id,
-            project_id=project_id,
+            skeleton_task_id=combo_tasks[0].id,
             tenant_id=tenant_id,
-            normalized_domain=domain,
-            site_name=domain,
-            article_type_code=article_type_code,
-            article_type_name="攻略类",
             status="succeeded",
             citation_count=1,
             guide_markdown=guide_markdown,

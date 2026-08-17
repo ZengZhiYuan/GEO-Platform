@@ -37,8 +37,12 @@ _DEFAULT_BATCH_SIZE = 20
 class _TaskContext:
     task_id: int
     run_id: int
-    project_id: int
+    project_id: int | None
     tenant_id: int | None
+    normalized_domain: str
+    site_name: str | None
+    article_type_code: str | None
+    article_type_name: str | None
     snapshot: dict
     params: dict
     unauthorized: bool
@@ -69,8 +73,7 @@ def _settings_int(settings: Any, name: str, default: int) -> int:
     return int(value)
 
 
-def _source_from_snapshot(snapshot: dict) -> SourceGroup:
-    domain = str(snapshot.get("normalized_domain") or "")
+def _urls_from_snapshot(snapshot: dict) -> list[CitedUrl]:
     urls: list[CitedUrl] = []
     for item in snapshot.get("urls") or []:
         url = str(item["url"])
@@ -84,11 +87,16 @@ def _source_from_snapshot(snapshot: dict) -> SourceGroup:
                 quoted_texts=list(item.get("quoted_texts") or []),
             )
         )
+    return urls
+
+
+def _source_from_context(ctx: _TaskContext) -> SourceGroup:
+    """从 task 顶层身份字段重建分类输入，忽略 snapshot 根级历史同名键。"""
     return SourceGroup(
-        normalized_domain=domain,
-        site_name=str(snapshot.get("site_name") or domain),
-        citation_count=int(snapshot.get("citation_count") or 0),
-        urls=urls,
+        normalized_domain=ctx.normalized_domain,
+        site_name=ctx.site_name or ctx.normalized_domain,
+        citation_count=0,
+        urls=_urls_from_snapshot(ctx.snapshot),
     )
 
 
@@ -143,27 +151,33 @@ def _load_context(
         run_missing = run is None or bool(run.is_deleted)
         unauthorized = task.kind != "classification"
         params: dict = {}
-        project_id = int(task.project_id)
+        project_id: int | None = None
         tenant_id = task.tenant_id
         if run_missing:
             unauthorized = True
         else:
+            # URL classification 的 project_id 从有效 run 上下文获取，
+            # 与 MonitorProject 存在性无关；project 软删仅置 unauthorized。
+            project_id = int(run.project_id)
             params = dict(run.params or {})
             if int(run.id) != int(claimed_run_id):
                 unauthorized = True
-            if int(run.project_id) != int(task.project_id):
+            if run.tenant_id is not None and task.tenant_id != run.tenant_id:
                 unauthorized = True
             project = db.get(MonitorProject, int(run.project_id))
             if project is None or project.is_deleted:
                 unauthorized = True
             else:
-                project_id = int(project.id)
                 tenant_id = project.tenant_id
         return _TaskContext(
             task_id=int(task.id),
             run_id=int(task.run_id),
             project_id=project_id,
             tenant_id=tenant_id,
+            normalized_domain=str(task.normalized_domain or ""),
+            site_name=task.site_name,
+            article_type_code=task.article_type_code,
+            article_type_name=task.article_type_name,
             snapshot=snapshot,
             params=params,
             unauthorized=unauthorized,
@@ -189,8 +203,16 @@ def _recover_context_from_claimed(
         return _TaskContext(
             task_id=int(task.id),
             run_id=int(task.run_id),
-            project_id=int(task.project_id),
+            project_id=(
+                int(run.project_id)
+                if run is not None and not run.is_deleted
+                else None
+            ),
             tenant_id=task.tenant_id,
+            normalized_domain=str(task.normalized_domain or ""),
+            site_name=task.site_name,
+            article_type_code=task.article_type_code,
+            article_type_name=task.article_type_name,
             snapshot=dict(task.input_snapshot or {}),
             params=params,
             unauthorized=True,
@@ -202,12 +224,11 @@ def _recover_context_from_claimed(
 
 def _safe_source(ctx: _TaskContext) -> SourceGroup:
     try:
-        return _source_from_snapshot(ctx.snapshot)
+        return _source_from_context(ctx)
     except Exception:
-        domain = str(ctx.snapshot.get("normalized_domain") or "")
         return SourceGroup(
-            normalized_domain=domain,
-            site_name=str(ctx.snapshot.get("site_name") or domain),
+            normalized_domain=ctx.normalized_domain,
+            site_name=ctx.site_name or ctx.normalized_domain,
             citation_count=0,
             urls=[],
         )
@@ -294,21 +315,13 @@ def _combo_rows(
         rows.append(
             {
                 "run_id": ctx.run_id,
-                "project_id": ctx.project_id,
                 "tenant_id": ctx.tenant_id,
                 "kind": "combo",
                 "normalized_domain": source.normalized_domain,
                 "site_name": source.site_name,
                 "article_type_code": type_code,
                 "article_type_name": article_type.name,
-                "input_snapshot": {
-                    "normalized_domain": snapshot.get("normalized_domain"),
-                    "site_name": snapshot.get("site_name"),
-                    "citation_count": snapshot.get("citation_count"),
-                    "article_type_code": type_code,
-                    "article_type_name": article_type.name,
-                    "urls": url_items,
-                },
+                "input_snapshot": {"urls": url_items},
                 "status": "pending",
                 "next_dispatch_at": now,
             }
@@ -523,8 +536,14 @@ def _context_from_loaded_task(db: Session, task: SkeletonTask) -> _TaskContext:
     return _TaskContext(
         task_id=int(task.id),
         run_id=int(task.run_id),
-        project_id=int(task.project_id),
+        project_id=(
+            int(run.project_id) if run is not None and not run.is_deleted else None
+        ),
         tenant_id=task.tenant_id,
+        normalized_domain=str(task.normalized_domain or ""),
+        site_name=task.site_name,
+        article_type_code=task.article_type_code,
+        article_type_name=task.article_type_name,
         snapshot=dict(task.input_snapshot or {}),
         params=params,
         unauthorized=False,
@@ -650,7 +669,7 @@ def execute_classification_task(
                 ),
             )
 
-        source = _source_from_snapshot(ctx.snapshot)
+        source = _source_from_context(ctx)
         if ctx.unauthorized:
             return _persist_failure(
                 session_factory,

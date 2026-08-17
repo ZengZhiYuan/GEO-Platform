@@ -213,6 +213,8 @@ def _compute_counters(db: Session, run_id: int) -> dict[str, int]:
         ).scalar_one()
         or 0
     )
+    # combo succeeded/skipped 通过 skeleton_task_id JOIN task 过滤 run，
+    # 不再从 guide 上已删除的 run_id 读取。
     succeeded, skipped = db.execute(
         select(
             func.coalesce(
@@ -223,8 +225,15 @@ def _compute_counters(db: Session, run_id: int) -> dict[str, int]:
                 func.sum(case((SkeletonArticleGuide.status == "skipped", 1), else_=0)),
                 0,
             ),
-        ).where(
-            SkeletonArticleGuide.run_id == run_id,
+        )
+        .join(
+            SkeletonTask,
+            SkeletonTask.id == SkeletonArticleGuide.skeleton_task_id,
+        )
+        .where(
+            SkeletonTask.run_id == run_id,
+            SkeletonTask.kind == "combo",
+            SkeletonTask.is_deleted.is_(False),
             SkeletonArticleGuide.is_deleted.is_(False),
         )
     ).one()
@@ -236,6 +245,103 @@ def _compute_counters(db: Session, run_id: int) -> dict[str, int]:
         "combo_skipped": int(skipped or 0),
         "combo_failed": combo_failed,
     }
+
+
+def _validate_run_integrity(db: Session, run_id: int) -> tuple[str, ...]:
+    """只读逻辑关联检查：返回受控错误 code，不自动修复关联。
+
+    覆盖 SPEC §8.3：succeeded task 缺 guide、failed task 挂 guide、
+    task 与 run 租户不一致、guide 与 task 租户不一致、guide 指向非 combo task。
+    """
+    issues: list[str] = []
+    run = db.get(SkeletonAnalysisRun, run_id)
+    if run is None or run.is_deleted:
+        return tuple(issues)
+    run_tenant = run.tenant_id
+    rows = db.execute(
+        select(
+            SkeletonTask.id,
+            SkeletonTask.status,
+            SkeletonTask.tenant_id,
+            SkeletonArticleGuide.id,
+            SkeletonArticleGuide.tenant_id,
+        )
+        .outerjoin(
+            SkeletonArticleGuide,
+            SkeletonArticleGuide.skeleton_task_id == SkeletonTask.id,
+        )
+        .where(
+            SkeletonTask.run_id == run_id,
+            SkeletonTask.kind == "combo",
+            SkeletonTask.is_deleted.is_(False),
+        )
+    ).all()
+    for task_id, task_status, task_tenant, guide_id, guide_tenant in rows:
+        if task_status == "succeeded" and guide_id is None:
+            issues.append("succeeded_task_without_guide")
+        if task_status == "failed" and guide_id is not None:
+            issues.append("failed_task_with_guide")
+        if run_tenant is not None and task_tenant is not None and run_tenant != task_tenant:
+            issues.append("tenant_mismatch")
+        if (
+            guide_id is not None
+            and task_tenant is not None
+            and guide_tenant is not None
+            and task_tenant != guide_tenant
+        ):
+            issues.append("guide_task_tenant_mismatch")
+
+    guide_rows = db.execute(
+        select(SkeletonArticleGuide.id, SkeletonTask.kind)
+        .join(
+            SkeletonTask,
+            SkeletonTask.id == SkeletonArticleGuide.skeleton_task_id,
+        )
+        .where(
+            SkeletonTask.run_id == run_id,
+            SkeletonArticleGuide.is_deleted.is_(False),
+        )
+    ).all()
+    for _guide_id, task_kind in guide_rows:
+        if task_kind != "combo":
+            issues.append("guide_task_not_combo")
+    return tuple(issues)
+
+
+def _count_orphan_guides(db: Session) -> int:
+    """guide 指向不存在或已软删除 task 的数量（全局扫描，只统计不修复）。"""
+    stmt = (
+        select(func.count())
+        .select_from(SkeletonArticleGuide)
+        .outerjoin(
+            SkeletonTask,
+            (SkeletonTask.id == SkeletonArticleGuide.skeleton_task_id)
+            & (SkeletonTask.is_deleted.is_(False)),
+        )
+        .where(
+            SkeletonTask.id.is_(None),
+            SkeletonArticleGuide.is_deleted.is_(False),
+        )
+    )
+    return int(db.execute(stmt).scalar_one() or 0)
+
+
+def _count_orphan_tasks(db: Session) -> int:
+    """task 指向不存在或已软删除 run 的数量（全局扫描，只统计不修复）。"""
+    stmt = (
+        select(func.count())
+        .select_from(SkeletonTask)
+        .outerjoin(
+            SkeletonAnalysisRun,
+            (SkeletonAnalysisRun.id == SkeletonTask.run_id)
+            & (SkeletonAnalysisRun.is_deleted.is_(False)),
+        )
+        .where(
+            SkeletonTask.is_deleted.is_(False),
+            SkeletonAnalysisRun.id.is_(None),
+        )
+    )
+    return int(db.execute(stmt).scalar_one() or 0)
 
 
 def _counters_differ(run: SkeletonAnalysisRun, counters: dict[str, int]) -> bool:
@@ -262,6 +368,15 @@ def _repair_and_finalize(
             )
         ).scalar_one_or_none()
         if run is None:
+            db.rollback()
+            return False, False
+        issues = _validate_run_integrity(db, run_id)
+        if issues:
+            logger.error(
+                "[skeleton_reconciliation] integrity violation run_id=%s issues=%s",
+                run_id,
+                list(issues),
+            )
             db.rollback()
             return False, False
         counters = _compute_counters(db, run_id)
@@ -365,6 +480,20 @@ def reconcile_skeleton_tasks(
                 runs_finalized += 1
         except Exception:
             logger.exception("[骨架分析] reconciliation 父 run 修复失败 run_id=%s", run_id)
+
+    # 全局孤立关联扫描：只记录数量，不基于旧三列猜测修复。
+    db = _open(session_factory)
+    try:
+        orphan_guides = _count_orphan_guides(db)
+        orphan_tasks = _count_orphan_tasks(db)
+    finally:
+        db.close()
+    if orphan_guides or orphan_tasks:
+        logger.warning(
+            "[骨架分析] reconciliation 孤立关联 orphan_guides=%s orphan_tasks=%s",
+            orphan_guides,
+            orphan_tasks,
+        )
 
     return ReconciliationResult(
         dispatched=dispatched,
