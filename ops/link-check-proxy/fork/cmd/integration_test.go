@@ -6,8 +6,12 @@ package cmd
 import (
 	"bufio"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +22,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -730,5 +737,152 @@ func TestCRLEnforcement(t *testing.T) {
 	t.Run("revoked certificate is rejected", func(t *testing.T) {
 		err := connectWithCert("testdata/pki/revoked-client.pem", "testdata/pki/revoked-client-key.pem")
 		assert.Error(t, err)
+	})
+}
+
+// Constants mirroring pkg/smokescreen test vectors, used to sign deadline
+// headers from the cmd package.
+const (
+	geoTestKeyID           = "test-key-1"
+	geoTestSecretBase64URL = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+	geoTestCheckID         = "00112233445566778899aabbccddeeff"
+)
+
+func geoTestSecret(t *testing.T) []byte {
+	t.Helper()
+	secret, err := base64.RawURLEncoding.DecodeString(geoTestSecretBase64URL)
+	require.NoError(t, err)
+	require.Len(t, secret, 32)
+	return secret
+}
+
+func geoSignDeadlineHeader(t *testing.T, deadlineMs int64) string {
+	t.Helper()
+	payload := strings.Join(
+		[]string{"v1", geoTestKeyID, geoTestCheckID, strconv.FormatInt(deadlineMs, 10)},
+		"\n",
+	)
+	mac := hmac.New(sha256.New, geoTestSecret(t))
+	mac.Write([]byte(payload))
+	return strings.Join(
+		[]string{
+			"v1",
+			geoTestKeyID,
+			geoTestCheckID,
+			strconv.FormatInt(deadlineMs, 10),
+			hex.EncodeToString(mac.Sum(nil)),
+		},
+		";",
+	)
+}
+
+// TestGeoDeadlineGateThroughConfigFile exercises the GEO deadline gate through
+// the full configuration loading path: YAML config file (all gate fields) →
+// NewConfiguration → Validate → live proxy. Production gates only allow ports
+// {80,443} and forbid explicit allow rules, so no local target is reachable;
+// this test therefore covers the reject paths (missing / expired deadline,
+// blocked port, missing header on CONNECT) plus the gate wiring asserted on
+// the loaded config.
+func TestGeoDeadlineGateThroughConfigFile(t *testing.T) {
+	keysPath := filepath.Join(t.TempDir(), "deadline_keys.json")
+	require.NoError(t, ioutil.WriteFile(keysPath, []byte(fmt.Sprintf(
+		`{"active_key_id": %q, "keys": {%q: %q}}`,
+		geoTestKeyID, geoTestKeyID, geoTestSecretBase64URL,
+	)), 0600))
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	cfgYaml := fmt.Sprintf(`require_geo_deadline_header: true
+deadline_keys_file: %q
+hard_timeout: 2s
+disable_keepalives: true
+allowed_destination_ports: [80, 443]
+health_listen_address: 127.0.0.1:0
+`, keysPath)
+	require.NoError(t, ioutil.WriteFile(cfgPath, []byte(cfgYaml), 0600))
+
+	conf, err := NewConfiguration([]string{"smokescreen", "--config-file", cfgPath}, nil)
+	require.NoError(t, err)
+	require.NoError(t, conf.Validate())
+
+	// Gate wiring landed on the loaded config.
+	require.True(t, conf.RequireGeoDeadlineHeader)
+	require.Equal(t, 2*time.Second, conf.HardTimeout)
+	require.True(t, conf.DisableKeepAlives)
+	require.Len(t, conf.AllowedDestinationPorts, 2)
+	require.NotNil(t, conf.DeadlineKeys)
+	require.Equal(t, geoTestKeyID, conf.DeadlineKeys.ActiveKeyID)
+
+	conf.MetricsClient = metrics.NewNoOpMetricsClient()
+	handler := smokescreen.BuildProxy(conf)
+	require.True(t, handler.Tr.DisableKeepAlives,
+		"configureTransport must wire DisableKeepAlives from the config file")
+
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy: func(req *http.Request) (*url.URL, error) {
+				return url.Parse(server.URL)
+			},
+		},
+	}
+
+	now := time.Now()
+	future := now.Add(2 * time.Hour).UnixMilli()
+	expired := now.Add(-1 * time.Hour).UnixMilli()
+
+	t.Run("missing deadline header is rejected with 403", func(t *testing.T) {
+		req, err := http.NewRequest("GET", "http://geo-target.test:443/", nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusForbidden, resp.StatusCode)
+		body, err := ioutil.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Contains(t, string(body), "missing_deadline")
+	})
+
+	t.Run("blocked destination port is rejected with 403", func(t *testing.T) {
+		req, err := http.NewRequest("GET", "http://geo-target.test:22/", nil)
+		require.NoError(t, err)
+		req.Header.Set(smokescreen.GeoDeadlineHeaderName, geoSignDeadlineHeader(t, future))
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusForbidden, resp.StatusCode)
+		body, err := ioutil.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Contains(t, string(body), "blocked_port")
+	})
+
+	t.Run("expired signed deadline is rejected with 504", func(t *testing.T) {
+		req, err := http.NewRequest("GET", "http://geo-target.test:443/", nil)
+		require.NoError(t, err)
+		req.Header.Set(smokescreen.GeoDeadlineHeaderName, geoSignDeadlineHeader(t, expired))
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusGatewayTimeout, resp.StatusCode)
+		body, err := ioutil.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Contains(t, string(body), "expired_deadline")
+	})
+
+	t.Run("CONNECT without deadline header is rejected with 403", func(t *testing.T) {
+		proxyAddr := server.Listener.Addr().String()
+		conn, err := net.Dial("tcp", proxyAddr)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		req, err := http.NewRequest("CONNECT", "http://geo-target.test:443", nil)
+		require.NoError(t, err)
+		require.NoError(t, req.Write(conn))
+
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, req)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusForbidden, resp.StatusCode)
 	})
 }

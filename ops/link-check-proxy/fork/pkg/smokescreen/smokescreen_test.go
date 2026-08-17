@@ -4,6 +4,8 @@
 package smokescreen
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -2437,10 +2439,13 @@ func TestGeoGateRejectsBeforeDNSAndDial(t *testing.T) {
 // when every returned address is private/CGNAT/loopback/link-local/metadata or
 // IPv6-embedded, no dialing happens at all.
 func TestGeoGateDialOnlyClassifiedPublicAddresses(t *testing.T) {
-	valid := geoValidDeadlineHeader(t)
+	// Live clock: the accepted requests in this test must reach the dialer,
+	// so their deadline must be genuinely in the future (the fixed test clock
+	// predates Task 7 deadline enforcement and would cut every request).
+	valid := geoLiveDeadlineHeader(t, time.Now(), 4*time.Second)
 
 	t.Run("mixed public and private addresses dial the classified public address", func(t *testing.T) {
-		cfg := newGeoGateConfig(t, "test-open-srv")
+		cfg := newGeoLiveGateConfig(t, "test-open-srv", GeoDeadlineHardTimeout)
 		resolver := &countingResolver{ips: parseIPs("10.0.0.1", "8.8.8.8")}
 		cfg.Resolver = resolver
 		dials := new(int32)
@@ -2469,7 +2474,7 @@ func TestGeoGateDialOnlyClassifiedPublicAddresses(t *testing.T) {
 	})
 
 	t.Run("CONNECT mixed public and private addresses dial the classified public address", func(t *testing.T) {
-		cfg := newGeoGateConfig(t, "test-open-srv")
+		cfg := newGeoLiveGateConfig(t, "test-open-srv", GeoDeadlineHardTimeout)
 		resolver := &countingResolver{ips: parseIPs("10.0.0.1", "8.8.8.8")}
 		cfg.Resolver = resolver
 		dials := new(int32)
@@ -2512,7 +2517,7 @@ func TestGeoGateDialOnlyClassifiedPublicAddresses(t *testing.T) {
 
 	for _, cls := range classes {
 		t.Run(cls.name+"/HTTP proxy", func(t *testing.T) {
-			cfg := newGeoGateConfig(t, "test-open-srv")
+			cfg := newGeoLiveGateConfig(t, "test-open-srv", GeoDeadlineHardTimeout)
 			resolver := &countingResolver{ips: parseIPs(cls.ip)}
 			cfg.Resolver = resolver
 			dials := new(int32)
@@ -2535,7 +2540,7 @@ func TestGeoGateDialOnlyClassifiedPublicAddresses(t *testing.T) {
 		})
 
 		t.Run(cls.name+"/CONNECT proxy", func(t *testing.T) {
-			cfg := newGeoGateConfig(t, "test-open-srv")
+			cfg := newGeoLiveGateConfig(t, "test-open-srv", GeoDeadlineHardTimeout)
 			resolver := &countingResolver{ips: parseIPs(cls.ip)}
 			cfg.Resolver = resolver
 			dials := new(int32)
@@ -2564,7 +2569,9 @@ func TestGeoGateDialOnlyClassifiedPublicAddresses(t *testing.T) {
 // deleted before the request is forwarded, so the target never receives it —
 // not even on a redirect hop, where the client re-sends the header.
 func TestGeoHeaderStripped(t *testing.T) {
-	valid := geoValidDeadlineHeader(t)
+	// Live clock: these requests are accepted and forwarded, so the deadline
+	// must be in the future at wall-clock time.
+	valid := geoLiveDeadlineHeader(t, time.Now(), 4*time.Second)
 
 	t.Run("HTTP target never receives the deadline header", func(t *testing.T) {
 		var mu sync.Mutex
@@ -2577,7 +2584,7 @@ func TestGeoHeaderStripped(t *testing.T) {
 		}))
 		defer ts.Close()
 
-		cfg := newGeoGateConfig(t, "test-local-srv")
+		cfg := newGeoLiveGateConfig(t, "test-local-srv", GeoDeadlineHardTimeout)
 		require.NoError(t, cfg.SetAllowAddresses([]string{"127.0.0.1"}))
 		cfg.AllowedDestinationPorts[uint16(portOfURL(t, ts.URL))] = struct{}{}
 		proxySrv := proxyServer(cfg)
@@ -2617,7 +2624,7 @@ func TestGeoHeaderStripped(t *testing.T) {
 		}))
 		defer first.Close()
 
-		cfg := newGeoGateConfig(t, "test-local-srv")
+		cfg := newGeoLiveGateConfig(t, "test-local-srv", GeoDeadlineHardTimeout)
 		require.NoError(t, cfg.SetAllowAddresses([]string{"127.0.0.1"}))
 		cfg.AllowedDestinationPorts[uint16(portOfURL(t, first.URL))] = struct{}{}
 		cfg.AllowedDestinationPorts[uint16(portOfURL(t, final.URL))] = struct{}{}
@@ -2645,7 +2652,9 @@ func TestGeoHeaderStripped(t *testing.T) {
 // both allowed and rejected requests. Debug level is enabled so the removed
 // RequestURI-based debug field would be caught if it ever came back.
 func TestGeoLogsRedacted(t *testing.T) {
-	valid := geoValidDeadlineHeader(t)
+	// Live clock: the allowed request is accepted and forwarded, so the
+	// deadline must be in the future at wall-clock time.
+	valid := geoLiveDeadlineHeader(t, time.Now(), 4*time.Second)
 	headerFields := strings.Split(valid, ";")
 	require.Len(t, headerFields, 5)
 	signatureHex := headerFields[4]
@@ -2656,7 +2665,7 @@ func TestGeoLogsRedacted(t *testing.T) {
 	}))
 	defer target.Close()
 
-	cfg := newGeoGateConfig(t, "test-local-srv")
+	cfg := newGeoLiveGateConfig(t, "test-local-srv", GeoDeadlineHardTimeout)
 	cfg.Log.SetLevel(logrus.DebugLevel)
 	require.NoError(t, cfg.SetAllowAddresses([]string{"127.0.0.1"}))
 	cfg.AllowedDestinationPorts[uint16(portOfURL(t, target.URL))] = struct{}{}
@@ -2707,5 +2716,453 @@ func TestGeoLogsRedacted(t *testing.T) {
 		require.NotContains(t, text, valid, "log entry leaks the deadline header")
 		require.NotContains(t, text, "super_secret_query_token", "log entry leaks the URL query")
 		require.NotContains(t, text, "secretpw", "log entry leaks userinfo")
+	}
+}
+
+// ---------- Task 7: HTTP and CONNECT fixed hard deadlines ----------
+
+// newGeoLiveGateConfig builds a gate-enabled config that validates against the
+// real clock, so the effective deadline of a valid request is
+// receivedAt+hardTimeout in wall-clock time.
+func newGeoLiveGateConfig(t *testing.T, role string, hardTimeout time.Duration) *Config {
+	t.Helper()
+	cfg := newGeoGateConfig(t, role)
+	cfg.Now = time.Now
+	cfg.HardTimeout = hardTimeout
+	return cfg
+}
+
+// geoLiveDeadlineHeader signs a deadline header whose signed deadline is
+// signedFuture in the future relative to now. With the real clock the effective
+// deadline is min(signedDeadline, receivedAt+hardTimeout).
+func geoLiveDeadlineHeader(t *testing.T, now time.Time, signedFuture time.Duration) string {
+	t.Helper()
+	return signDeadlineHeader(t, testKeyID, testSecret(t), testCheckID, now.Add(signedFuture).UnixMilli())
+}
+
+// deadlineRecordingConn wraps a net.Conn and records every SetDeadline call so
+// tests can assert the absolute deadline applied to a connection.
+type deadlineRecordingConn struct {
+	net.Conn
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (c *deadlineRecordingConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadlines = append(c.deadlines, t)
+	c.mu.Unlock()
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *deadlineRecordingConn) recordedDeadlines() []time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]time.Time, len(c.deadlines))
+	copy(out, c.deadlines)
+	return out
+}
+
+// assertInDeadlineWindow asserts the observed event time falls inside the
+// window in which the hard deadline may legitimately fire:
+// start+hardTimeout-500ms .. start+hardTimeout+2s. The effective deadline is
+// receivedAt+hardTimeout with receivedAt >= start, so events must occur no
+// earlier than roughly start+hardTimeout; the upper bound absorbs scheduler
+// noise. This proves the deadline fired at the hard deadline and not, for
+// example, immediately or via an idle timeout.
+func assertInDeadlineWindow(t *testing.T, name string, observed, start time.Time, hardTimeout time.Duration) {
+	t.Helper()
+	windowLower := start.Add(hardTimeout - 500*time.Millisecond)
+	windowUpper := start.Add(hardTimeout + 2*time.Second)
+	if observed.Before(windowLower) {
+		t.Errorf("%s fired too early: %v (must be after %v)", name, observed, windowLower)
+	}
+	if observed.After(windowUpper) {
+		t.Errorf("%s fired too late: %v (must be before %v)", name, observed, windowUpper)
+	}
+}
+
+// assertDialTimeoutIsBoundedByDeadline asserts the dial timeout passed by
+// dialContext is min(ConnectTimeout, remaining-to-deadline): close to the
+// remaining hardTimeout budget (a few hundred ms of slack for local setup),
+// and nowhere near the unbound ConnectTimeout of 10s used by testConfig.
+func assertDialTimeoutIsBoundedByDeadline(t *testing.T, name string, dialTimeout, hardTimeout time.Duration) {
+	t.Helper()
+	if dialTimeout < hardTimeout/2 || dialTimeout > hardTimeout+hardTimeout/2 {
+		t.Errorf("%s dial timeout %v must be min(ConnectTimeout, remaining) ~= hardTimeout %v", name, dialTimeout, hardTimeout)
+	}
+}
+
+// hostOfURL extracts the host:port of a running httptest server's URL.
+func hostOfURL(t *testing.T, rawURL string) string {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	require.NoError(t, err)
+	return u.Host
+}
+
+// openConnectTunnel opens a raw CONNECT tunnel through the proxy at proxyAddr
+// to targetAddr, presenting the given GEO deadline header, and returns the
+// client connection plus a buffered reader that must be used for tunnel reads
+// (it may already have buffered tunnel bytes ahead of the CONNECT response).
+func openConnectTunnel(t *testing.T, proxyAddr, targetAddr, deadlineHeader string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	conn, err := net.Dial("tcp", proxyAddr)
+	require.NoError(t, err)
+	req, err := http.NewRequest("CONNECT", "http://"+targetAddr, nil)
+	require.NoError(t, err)
+	req.Header.Set(GeoDeadlineHeaderName, deadlineHeader)
+	require.NoError(t, req.Write(conn))
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	return conn, br
+}
+
+// TestGeoConfigureTransportDisableKeepAlives pins the task-5 Minor 3 anchor
+// (design §7.3): configureTransport must wire DisableKeepAlives from the
+// config so a connection whose hard deadline expired is never reused by a
+// later request.
+func TestGeoConfigureTransportDisableKeepAlives(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		keep bool
+	}{
+		{"keep-alive disabled when gate requires it", true},
+		{"keep-alive left enabled by default", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := testConfig("test-local-srv")
+			require.NoError(t, err)
+			cfg.DisableKeepAlives = tc.keep
+			proxy := BuildProxy(cfg)
+			require.Equal(t, tc.keep, proxy.Tr.DisableKeepAlives,
+				"configureTransport must wire DisableKeepAlives from the config")
+		})
+	}
+}
+
+// TestGeoHTTPHardDeadline pins design §6.3/§7.3 for traditional HTTP proxy
+// requests: a valid GEO deadline header turns the round trip into a hard
+// deadline. The dial must observe the request context carrying the deadline
+// and use min(ConnectTimeout, remaining); a response body that keeps
+// trickling bytes must still fail at the deadline (trickle bytes must NOT
+// refresh the budget); at the deadline the body is closed, the upstream
+// connection is closed, the request concurrency slot is released and a
+// subsequent request succeeds on a fresh connection.
+func TestGeoHTTPHardDeadline(t *testing.T) {
+	const hardTimeout = time.Second
+
+	// trickleServer writes response bytes forever every ~100ms and reports
+	// the moment the client side stops reading (the proxy closed the
+	// connection).
+	newTrickleServer := func(closed chan<- time.Time) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			fl, ok := w.(http.Flusher)
+			if !ok {
+				return
+			}
+			buf := bytes.Repeat([]byte("x"), 128)
+			for {
+				if _, err := w.Write(buf); err != nil {
+					closed <- time.Now()
+					return
+				}
+				fl.Flush()
+				time.Sleep(100 * time.Millisecond)
+			}
+		}))
+	}
+
+	t.Run("slow trickling body cannot refresh the budget", func(t *testing.T) {
+		r := require.New(t)
+
+		upstreamClosed := make(chan time.Time, 1)
+		trickle := newTrickleServer(upstreamClosed)
+		defer trickle.Close()
+
+		cfg := newGeoLiveGateConfig(t, "test-local-srv", hardTimeout)
+		r.NoError(cfg.SetAllowAddresses([]string{"127.0.0.1"}))
+		cfg.AllowedDestinationPorts[uint16(portOfURL(t, trickle.URL))] = struct{}{}
+		cfg.DisableKeepAlives = true // the production gate requires this
+		cfg.MaxConcurrentRequests = 1
+
+		// Recording dialer: capture the request-context deadline and the dial
+		// timeout dialContext passes down.
+		var dialMu sync.Mutex
+		var dialTimeouts []time.Duration
+		var dialCtxDeadlines []time.Time
+		cfg.ProxyDialTimeout = func(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
+			dialMu.Lock()
+			dialTimeouts = append(dialTimeouts, timeout)
+			if dl, ok := ctx.Deadline(); ok {
+				dialCtxDeadlines = append(dialCtxDeadlines, dl)
+			}
+			dialMu.Unlock()
+			return net.DialTimeout(network, address, timeout)
+		}
+
+		rl := NewRateLimitedHandler(BuildProxy(cfg), cfg)
+		proxySrv := httptest.NewServer(rl)
+		defer proxySrv.Close()
+		client, err := proxyClient(proxySrv.URL)
+		r.NoError(err)
+
+		start := time.Now()
+		req, err := http.NewRequest("GET", trickle.URL, nil)
+		r.NoError(err)
+		req.Header.Set(GeoDeadlineHeaderName, geoLiveDeadlineHeader(t, start, 2*hardTimeout))
+
+		resp, err := client.Do(req)
+		r.NoError(err)
+		defer resp.Body.Close()
+		r.Equal(http.StatusOK, resp.StatusCode)
+
+		// Keep reading the trickling body: the proxy must end the response at
+		// the hard deadline even though bytes keep flowing (reads must not
+		// refresh the budget). Asserted first so a missing deadline binding
+		// fails right here. The client observes a clean end (the proxy's
+		// net/http server finalizes the chunked response when the goproxy
+		// handler returns at the deadline), so the assertion is on the read
+		// termination time, not on an error.
+		readAtCh := make(chan time.Time, 1)
+		go func() {
+			_, _ = ioutil.ReadAll(resp.Body)
+			readAtCh <- time.Now()
+		}()
+
+		var readAt time.Time
+		select {
+		case readAt = <-readAtCh:
+		case <-time.After(4 * time.Second):
+			trickle.CloseClientConnections()
+			t.Fatal("trickling response body kept flowing past the hard deadline; reads must not refresh the budget")
+		}
+		assertInDeadlineWindow(t, "body read end", readAt, start, hardTimeout)
+
+		// The dial must observe the request context carrying the absolute
+		// hard deadline, and the dial timeout must be bounded by it.
+		dialMu.Lock()
+		r.Len(dialCtxDeadlines, 1, "dial must observe the request context carrying the hard deadline")
+		r.Len(dialTimeouts, 1)
+		dialCtxDeadline := dialCtxDeadlines[0]
+		dialTimeout := dialTimeouts[0]
+		dialMu.Unlock()
+		assertInDeadlineWindow(t, "request-context deadline", dialCtxDeadline, start, hardTimeout)
+		assertDialTimeoutIsBoundedByDeadline(t, "request-context", dialTimeout, hardTimeout)
+
+		// The proxy must have closed the upstream connection at the deadline.
+		select {
+		case upClosedAt := <-upstreamClosed:
+			assertInDeadlineWindow(t, "upstream connection close", upClosedAt, start, hardTimeout)
+		case <-time.After(2 * time.Second):
+			t.Fatal("upstream trickle connection was not closed at the hard deadline")
+		}
+
+		// The request concurrency slot must be released once the handler
+		// returns, and a subsequent request must succeed on a fresh
+		// connection (no reuse of the deadline-killed connection).
+		require.Eventually(t, func() bool {
+			return atomic.LoadInt64(&rl.currentConcurrentRequests) == 0
+		}, 3*time.Second, 20*time.Millisecond)
+
+		quick := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("OK"))
+		}))
+		defer quick.Close()
+		cfg.AllowedDestinationPorts[uint16(portOfURL(t, quick.URL))] = struct{}{}
+
+		req2, err := http.NewRequest("GET", quick.URL, nil)
+		r.NoError(err)
+		req2.Header.Set(GeoDeadlineHeaderName, geoLiveDeadlineHeader(t, time.Now(), 2*hardTimeout))
+		resp2, err := client.Do(req2)
+		r.NoError(err)
+		defer resp2.Body.Close()
+		r.Equal(http.StatusOK, resp2.StatusCode, "second request must succeed once the slot was released")
+	})
+}
+
+// TestGeoConnectHardDeadline pins design §7.3 for CONNECT tunnels: the proxy
+// client connection and the upstream connection must both receive the same
+// absolute SetDeadline, the tunnel must be cut at that deadline in both
+// directions, and the tunnel limiter slot must be returned. Covers three
+// traffic patterns: the client continuously uploading, the target
+// continuously downloading, and both sides silent (idle reads must not
+// refresh the budget either).
+func TestGeoConnectHardDeadline(t *testing.T) {
+	const hardTimeout = time.Second
+
+	for _, tc := range []struct {
+		name string
+		// targetSide runs on the accepted upstream connection, clientSide on
+		// the proxy client connection; each reports the moment its side of
+		// the tunnel failed.
+		targetSide func(c net.Conn, done chan<- time.Time)
+		clientSide func(conn net.Conn, br *bufio.Reader, done chan<- time.Time)
+	}{
+		{
+			name: "client keeps uploading, target keeps reading",
+			targetSide: func(c net.Conn, done chan<- time.Time) {
+				// The proxy closes the upstream conn at the deadline; the
+				// target observes the cut as an error OR a clean EOF.
+				_, _ = io.Copy(io.Discard, c)
+				done <- time.Now()
+				c.Close()
+			},
+			clientSide: func(conn net.Conn, br *bufio.Reader, done chan<- time.Time) {
+				buf := bytes.Repeat([]byte("u"), 4096)
+				for {
+					if _, err := conn.Write(buf); err != nil {
+						done <- time.Now()
+						return
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			},
+		},
+		{
+			name: "target keeps downloading, client keeps reading",
+			targetSide: func(c net.Conn, done chan<- time.Time) {
+				buf := bytes.Repeat([]byte("d"), 4096)
+				for {
+					if _, err := c.Write(buf); err != nil {
+						done <- time.Now()
+						return
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			},
+			clientSide: func(conn net.Conn, br *bufio.Reader, done chan<- time.Time) {
+				buf := make([]byte, 4096)
+				for {
+					if _, err := br.Read(buf); err != nil {
+						done <- time.Now()
+						return
+					}
+				}
+			},
+		},
+		{
+			name: "both sides silent, idle reads must not refresh the budget",
+			targetSide: func(c net.Conn, done chan<- time.Time) {
+				buf := make([]byte, 4096)
+				if _, err := c.Read(buf); err != nil {
+					done <- time.Now()
+				}
+				c.Close()
+			},
+			clientSide: func(conn net.Conn, br *bufio.Reader, done chan<- time.Time) {
+				buf := make([]byte, 4096)
+				if _, err := br.Read(buf); err != nil {
+					done <- time.Now()
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+
+			targetLn, err := net.Listen("tcp", "127.0.0.1:0")
+			r.NoError(err)
+			defer targetLn.Close()
+			targetDone := make(chan time.Time, 1)
+			go func() {
+				c, err := targetLn.Accept()
+				if err != nil {
+					return
+				}
+				tc.targetSide(c, targetDone)
+			}()
+
+			cfg := newGeoLiveGateConfig(t, "test-local-srv", hardTimeout)
+			r.NoError(cfg.SetAllowAddresses([]string{"127.0.0.1"}))
+			_, portStr, err := net.SplitHostPort(targetLn.Addr().String())
+			r.NoError(err)
+			targetPort, err := strconv.Atoi(portStr)
+			r.NoError(err)
+			cfg.AllowedDestinationPorts[uint16(targetPort)] = struct{}{}
+			cfg.MaxConcurrentConnectTunnels = 1
+			cfg.TunnelLimiter = NewTunnelLimiter(1, cfg)
+
+			// Recording upstream dialer: capture the dial timeout and the
+			// absolute SetDeadline applied to the upstream connection.
+			var dialMu sync.Mutex
+			var dialTimeouts []time.Duration
+			var upstreamRec *deadlineRecordingConn
+			cfg.ProxyDialTimeout = func(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
+				dialMu.Lock()
+				dialTimeouts = append(dialTimeouts, timeout)
+				dialMu.Unlock()
+				raw, err := net.DialTimeout(network, address, timeout)
+				if err != nil {
+					return nil, err
+				}
+				upstreamRec = &deadlineRecordingConn{Conn: raw}
+				return upstreamRec, nil
+			}
+
+			proxy := BuildProxy(cfg)
+			// White-box wrapper: record the absolute SetDeadline applied to
+			// the CONNECT client connection (new goproxy signature).
+			origClientHandler := proxy.ConnectClientConnHandler
+			var clientRec *deadlineRecordingConn
+			proxy.ConnectClientConnHandler = func(pctx *goproxy.ProxyCtx, conn net.Conn) net.Conn {
+				if origClientHandler == nil {
+					return conn
+				}
+				clientRec = &deadlineRecordingConn{Conn: conn}
+				return origClientHandler(pctx, clientRec)
+			}
+			proxySrv := httptest.NewServer(proxy)
+			defer proxySrv.Close()
+
+			start := time.Now()
+			tunnel, br := openConnectTunnel(t, hostOfURL(t, proxySrv.URL), targetLn.Addr().String(),
+				geoLiveDeadlineHeader(t, start, 2*hardTimeout))
+			defer tunnel.Close()
+
+			clientDone := make(chan time.Time, 1)
+			go tc.clientSide(tunnel, br, clientDone)
+
+			// Both ends of the tunnel must fail at the hard deadline.
+			select {
+			case at := <-clientDone:
+				assertInDeadlineWindow(t, "client-side tunnel failure", at, start, hardTimeout)
+			case <-time.After(6 * time.Second):
+				t.Fatal("tunnel was not cut at the hard deadline (client side)")
+			}
+			select {
+			case at := <-targetDone:
+				assertInDeadlineWindow(t, "target-side tunnel failure", at, start, hardTimeout)
+			case <-time.After(2 * time.Second):
+				t.Fatal("tunnel was not cut at the hard deadline (target side)")
+			}
+
+			dialMu.Lock()
+			r.Len(dialTimeouts, 1)
+			dialTimeout := dialTimeouts[0]
+			dialMu.Unlock()
+
+			r.Len(upstreamRec.recordedDeadlines(), 1, "upstream connection must get exactly one absolute SetDeadline")
+			upstreamDeadline := upstreamRec.recordedDeadlines()[0]
+			r.Len(clientRec.recordedDeadlines(), 1, "proxy client connection must get exactly one absolute SetDeadline")
+			clientDeadline := clientRec.recordedDeadlines()[0]
+
+			// The same absolute deadline on both ends of the tunnel.
+			if diff := clientDeadline.Sub(upstreamDeadline); diff > 500*time.Millisecond || diff < -500*time.Millisecond {
+				t.Errorf("client and upstream deadlines differ: client=%v upstream=%v", clientDeadline, upstreamDeadline)
+			}
+			assertInDeadlineWindow(t, "client connection deadline", clientDeadline, start, hardTimeout)
+			assertInDeadlineWindow(t, "upstream connection deadline", upstreamDeadline, start, hardTimeout)
+			assertDialTimeoutIsBoundedByDeadline(t, "upstream", dialTimeout, hardTimeout)
+
+			// The tunnel limiter slot must be returned once the tunnel dies.
+			require.Eventually(t, func() bool {
+				return cfg.TunnelLimiter.ActiveCount() == 0
+			}, 3*time.Second, 20*time.Millisecond)
+		})
 	}
 }

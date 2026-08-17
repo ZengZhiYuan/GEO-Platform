@@ -101,7 +101,11 @@ type SmokescreenContext struct {
 	tunnelSlotAcquired bool
 	// GeoDeadline is the effective deadline of a valid GEO link-check request
 	// (min(signedDeadline, receivedAt+hardTimeout), design §6.3). It is zero
-	// when the deadline gate is disabled or the request was rejected.
+	// when the deadline gate is disabled or the request was rejected. It is
+	// consumed as a fixed hard deadline (design §7.3): HTTP round trips are
+	// bound to it via the request context, and both the CONNECT client
+	// connection and the upstream connection get the same absolute
+	// SetDeadline, never refreshed by reads or writes.
 	GeoDeadline time.Time
 }
 
@@ -519,20 +523,35 @@ func dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 		sctx.tunnelSlotAcquired = true
 	}
 
-	var conn net.Conn
+	// Design §6.3/§7.3: for GEO deadline requests the dial timeout is bounded
+	// by the remaining budget. net.DialTimeout treats a non-positive timeout
+	// as "no timeout", so an already-expired deadline must fail explicitly.
+	dialTimeout := sctx.cfg.ConnectTimeout
+	var deadline time.Time
 	var err error
-
-	start := time.Now()
-	if sctx.cfg.ProxyDialTimeout == nil {
-		conn, err = net.DialTimeout(network, d.ResolvedAddr.String(), sctx.cfg.ConnectTimeout)
-	} else {
-		conn, err = sctx.cfg.ProxyDialTimeout(ctx, network, d.ResolvedAddr.String(), sctx.cfg.ConnectTimeout)
+	if !sctx.GeoDeadline.IsZero() {
+		deadline = sctx.GeoDeadline
+		if remaining := time.Until(deadline); remaining <= 0 {
+			err = os.ErrDeadlineExceeded
+		} else if remaining < dialTimeout {
+			dialTimeout = remaining
+		}
 	}
-	connTime := time.Since(start)
-	sctx.Logger = sctx.Logger.WithFields(dialContextLoggerFields(pctx, sctx, conn, connTime))
 
-	if sctx.cfg.TimeConnect {
-		sctx.cfg.MetricsClient.Timing("cn.atpt.connect.time", connTime, 1)
+	var conn net.Conn
+	if err == nil {
+		start := time.Now()
+		if sctx.cfg.ProxyDialTimeout == nil {
+			conn, err = net.DialTimeout(network, d.ResolvedAddr.String(), dialTimeout)
+		} else {
+			conn, err = sctx.cfg.ProxyDialTimeout(ctx, network, d.ResolvedAddr.String(), dialTimeout)
+		}
+		connTime := time.Since(start)
+		sctx.Logger = sctx.Logger.WithFields(dialContextLoggerFields(pctx, sctx, conn, connTime))
+
+		if sctx.cfg.TimeConnect {
+			sctx.cfg.MetricsClient.Timing("cn.atpt.connect.time", connTime, 1)
+		}
 	}
 
 	if err != nil {
@@ -551,10 +570,34 @@ func dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	sctx.cfg.MetricsClient.IncrWithTags("cn.atpt.total", map[string]string{"success": "true"}, 1)
 	sctx.cfg.ConnTracker.RecordAttempt(sctx.RequestedHost, true)
 
+	// Bind the absolute hard deadline to the connection immediately. Reads and
+	// writes must not refresh it; InstrumentedConn and TimeoutConn only reset
+	// the deadline when their idle timeout is non-zero, and the deadline path
+	// always uses zero idle timeouts (below).
+	if !deadline.IsZero() {
+		if err := conn.SetDeadline(deadline); err != nil {
+			conn.Close()
+			sctx.cfg.MetricsClient.IncrWithTags("cn.atpt.total", map[string]string{"success": "false"}, 1)
+			sctx.cfg.ConnTracker.RecordAttempt(sctx.RequestedHost, false)
+			if sctx.tunnelSlotAcquired && sctx.cfg.TunnelLimiter != nil {
+				sctx.cfg.TunnelLimiter.Release()
+				sctx.tunnelSlotAcquired = false
+			}
+			return nil, err
+		}
+	}
+
 	// Only wrap CONNECT conns with an InstrumentedConn. Connections used for traditional HTTP proxy
 	// requests are pooled and reused by net.Transport.
 	if sctx.ProxyType == connectProxy {
-		ic := sctx.cfg.ConnTracker.NewInstrumentedConnWithTimeout(conn, sctx.cfg.IdleTimeout, sctx.Logger, d.Role, d.OutboundHost, sctx.ProxyType, d.Project)
+		// InstrumentedConn resets the conn deadline to now+idle on every
+		// read/write; with a hard deadline the idle timeout must be zero so
+		// the absolute SetDeadline above is preserved.
+		idleTimeout := sctx.cfg.IdleTimeout
+		if !deadline.IsZero() {
+			idleTimeout = 0
+		}
+		ic := sctx.cfg.ConnTracker.NewInstrumentedConnWithTimeout(conn, idleTimeout, sctx.Logger, d.Role, d.OutboundHost, sctx.ProxyType, d.Project)
 		pctx.ConnErrorHandler = ic.Error
 
 		// Set up tunnel limiter release callback.
@@ -567,7 +610,10 @@ func dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 		}
 
 		conn = ic
-	} else {
+	} else if deadline.IsZero() {
+		// TimeoutConn resets the conn deadline to now+idle on every
+		// read/write; with a hard deadline the raw conn keeps the absolute
+		// SetDeadline above instead.
 		conn = NewTimeoutConn(conn, sctx.cfg.IdleTimeout)
 	}
 
@@ -700,6 +746,11 @@ func configureTransport(tr *http.Transport, cfg *Config) {
 	if cfg.IdleTimeout != 0 {
 		tr.IdleConnTimeout = cfg.IdleTimeout
 	}
+
+	// Design §7.3: with the GEO deadline gate enabled, DisableKeepAlives must
+	// be wired so a connection whose hard deadline expired is never reused by
+	// a later request.
+	tr.DisableKeepAlives = cfg.DisableKeepAlives
 }
 
 func newContext(cfg *Config, proxyType string, req *http.Request) *SmokescreenContext {
@@ -734,6 +785,21 @@ func newContext(cfg *Config, proxyType string, req *http.Request) *SmokescreenCo
 	}
 }
 
+// geoDeadlineBody wraps the upstream response body of a deadline-gated
+// request. The request context does not bound body reads after RoundTrip
+// returns, so the wrapper cancels the deadline context on Close — releasing
+// any in-flight read — while the underlying transport body fails by itself at
+// the absolute deadline (design §6.3/§7.3).
+type geoDeadlineBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *geoDeadlineBody) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
 func BuildProxy(config *Config) *goproxy.ProxyHttpServer {
 	proxy := goproxy.NewProxyHttpServer(
 		goproxy.WithHttpProxyAddr(config.UpstreamHttpProxyAddr),
@@ -751,14 +817,56 @@ func BuildProxy(config *Config) *goproxy.ProxyHttpServer {
 	// attaches goproxy.ProxyCtx prior to calling dialContext.
 	rtFn := goproxy.RoundTripperFunc(func(req *http.Request, pctx *goproxy.ProxyCtx) (*http.Response, error) {
 		ctx := context.WithValue(req.Context(), goproxy.ProxyContextKey, pctx)
-		return proxy.Tr.RoundTrip(req.WithContext(ctx))
+
+		// Design §6.3/§7.3: for a valid GEO link-check request the whole
+		// round trip — dial, request headers and response body reads — is
+		// bound to the absolute hard deadline. The dial observes the deadline
+		// through the request context, and the transport's body reads fail
+		// when the context expires, even while bytes keep flowing (reads must
+		// not refresh the budget).
+		var cancel context.CancelFunc
+		if sctx, ok := pctx.UserData.(*SmokescreenContext); ok && !sctx.GeoDeadline.IsZero() {
+			ctx, cancel = context.WithDeadline(ctx, sctx.GeoDeadline)
+		}
+
+		resp, err := proxy.Tr.RoundTrip(req.WithContext(ctx))
+		if err != nil {
+			if cancel != nil {
+				cancel() // failure: cancel the deadline context immediately
+			}
+			return nil, err
+		}
+		if cancel != nil {
+			// RoundTrip returns before the body is consumed; tie the body
+			// close to the context so a lazy read fails deterministically at
+			// the deadline, and the upstream connection is closed promptly.
+			resp.Body = &geoDeadlineBody{ReadCloser: resp.Body, cancel: cancel}
+		}
+		return resp, nil
 	})
 
-	// Associate a timeout with the CONNECT proxy client connection
-	if config.IdleTimeout != 0 {
-		proxy.ConnectClientConnHandler = func(conn net.Conn) net.Conn {
+	// Associate a timeout or the GEO hard deadline with the CONNECT proxy
+	// client connection. The vendored goproxy invokes this handler after the
+	// CONNECT handlers completed, so ctx.UserData carries the
+	// SmokescreenContext with the effective deadline and ctx.ConnectAction
+	// the decided action (design §7.3). The absolute deadline applies only to
+	// accepted tunnels: a rejected CONNECT must still reliably deliver its
+	// reject response, so its client connection is never deadlined.
+	proxy.ConnectClientConnHandler = func(ctx *goproxy.ProxyCtx, conn net.Conn) net.Conn {
+		if sctx, ok := ctx.UserData.(*SmokescreenContext); ok &&
+			!sctx.GeoDeadline.IsZero() && ctx.ConnectAction == goproxy.ConnectAccept {
+			// Same absolute deadline as the upstream connection (set in
+			// dialContext); reads and writes never refresh it.
+			if err := conn.SetDeadline(sctx.GeoDeadline); err != nil {
+				conn.Close()
+				return conn
+			}
+			return conn
+		}
+		if config.IdleTimeout != 0 {
 			return NewTimeoutConn(conn, config.IdleTimeout)
 		}
+		return conn
 	}
 
 	// Set upstream proxy hooks if configured

@@ -51,9 +51,12 @@ type ProxyHttpServer struct {
 	ConnectCopyHandler func(ctx *ProxyCtx, client, target net.Conn)
 
 	// ConnectClientConnHandler allows users to set a callback function which gets passed
-	// the hijacked proxy client net.Conn. This is useful for wrapping the connection
-	// to implement timeouts or additional tracing.
-	ConnectClientConnHandler func(net.Conn) net.Conn
+	// the hijacked proxy client net.Conn together with the ProxyCtx, after the CONNECT
+	// handlers completed so request-scoped data (e.g. ctx.UserData) is available. The
+	// returned net.Conn replaces the client connection used for the tunnel. This is
+	// useful for wrapping the connection to implement timeouts, additional tracing or
+	// fixed absolute deadlines.
+	ConnectClientConnHandler func(ctx *ProxyCtx, conn net.Conn) net.Conn
 
 	// ConnectRespHandler allows users to mutate the response to the CONNECT request before it
 	// is returned to the client.

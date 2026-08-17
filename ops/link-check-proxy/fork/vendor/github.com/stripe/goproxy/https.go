@@ -100,10 +100,6 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 		panic("Cannot hijack connection " + e.Error())
 	}
 
-	if proxy.ConnectClientConnHandler != nil {
-		proxyClient = proxy.ConnectClientConnHandler(proxyClient)
-	}
-
 	ctx.Logf("Running %d CONNECT handlers", len(proxy.httpsHandlers))
 	todo, host := OkConnect, r.URL.Host
 	for i, h := range proxy.httpsHandlers {
@@ -116,7 +112,16 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 			break
 		}
 	}
+	// Apply the client connection handler after the CONNECT handlers completed
+	// so ctx.UserData (populated by handlers, e.g. a request-scoped deadline)
+	// and ctx.ConnectAction are available. The returned conn replaces the
+	// proxy client connection. The action is recorded before the handler so
+	// the handler can decide whether the deadline applies (accepted tunnels
+	// only; a rejected CONNECT must still deliver its reject response).
 	ctx.ConnectAction = todo.Action
+	if proxy.ConnectClientConnHandler != nil {
+		proxyClient = proxy.ConnectClientConnHandler(ctx, proxyClient)
+	}
 	switch todo.Action {
 	case ConnectAccept:
 		if !hasPort.MatchString(host) {
