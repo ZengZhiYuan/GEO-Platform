@@ -386,17 +386,9 @@ def _pg_seed_overlapping_runs(factory) -> dict:
             set_name="问题集",
             version_no="v1",
             status="active",
-            prompt_count=1,
+            prompt_count=4,
         )
         db.add(prompt_set)
-        db.flush()
-        prompt = Prompt(
-            prompt_set_id=prompt_set.id,
-            prompt_code="p1",
-            prompt_text="哪个作品更好？",
-            enabled=True,
-        )
-        db.add(prompt)
         db.flush()
         db.add(
             AIPlatform(
@@ -435,11 +427,13 @@ def _pg_seed_overlapping_runs(factory) -> dict:
         run_1 = _make_run("RUN-PG-DL-1", datetime(2026, 8, 10, 10, 0, 0))
         run_2 = _make_run("RUN-PG-DL-2", datetime(2026, 8, 11, 10, 0, 0))
         works: dict[int, TrackedWork] = {}
+        prompts: dict[int, Prompt] = {}
         for index in range(1, 5):
             key = build_citation_url_match_key(f"https://example.com/pg/dl/{index}")
             assert key is not None
             work = TrackedWork(
                 project_id=project.id,
+                tenant_id=1,
                 title=f"PG 死锁作品 {index}",
                 source_url=key.normalized_url,
                 normalized_url=key.normalized_url,
@@ -453,6 +447,7 @@ def _pg_seed_overlapping_runs(factory) -> dict:
             db.add(
                 TrackedWorkUrlAlias(
                     project_id=project.id,
+                    tenant_id=1,
                     work_id=work.id,
                     alias_type="submitted",
                     url=key.normalized_url,
@@ -462,11 +457,20 @@ def _pg_seed_overlapping_runs(factory) -> dict:
                     discovered_at=datetime(2026, 8, 1),
                 )
             )
+            prompt = Prompt(
+                prompt_set_id=prompt_set.id,
+                prompt_code=f"p{index}",
+                prompt_text=f"哪个作品更好？{index}",
+                enabled=True,
+            )
+            db.add(prompt)
+            db.flush()
+            prompts[index] = prompt
 
-        obs_serial = 8300000000
-        cite_serial = 8400000000
+        obs_serial = 830000000000
+        cite_serial = 840000000000
 
-        def _cite(run: MonitorRun, work: TrackedWork) -> None:
+        def _cite(run: MonitorRun, work: TrackedWork, prompt: Prompt) -> None:
             nonlocal obs_serial, cite_serial
             obs_serial += 1
             cite_serial += 1
@@ -497,9 +501,9 @@ def _pg_seed_overlapping_runs(factory) -> dict:
             )
 
         for work_index in (1, 2, 3):
-            _cite(run_1, works[work_index])
+            _cite(run_1, works[work_index], prompts[work_index])
         for work_index in (2, 3, 4):
-            _cite(run_2, works[work_index])
+            _cite(run_2, works[work_index], prompts[work_index])
         db.commit()
         return {
             "project_id": project.id,
@@ -548,10 +552,21 @@ def test_pg_multi_work_ascending_lock_order_is_deadlock_free():
         for run_id in (seeded["run_1"], seeded["run_2"]):
             assert _event_count(db, run_id=run_id) == 3
             assert _run_state(db, run_id).status == "completed"
-        for wid in seeded["work_ids"]:
-            # W2/W3 被两个 Run 同时命中：唯一约束幂等，绝不重复
-            assert _event_count(db, work_id=wid) == 1
-            assert _work_state(db, wid).status == "completed"
+        # 每件作品的事件数 = 命中它的观察数：W1/W4 各 1，W2/W3 各 2
+        # （两个 Run 各有一个不同观察命中）。事件唯一性按 (work, observation)，
+        # 因此断言同 (work_id, observation_id) 绝不重复。
+        for wid, expected in zip(seeded["work_ids"], (1, 2, 2, 1)):
+            assert _event_count(db, work_id=wid) == expected
+        duplicate_pairs = db.scalar(
+            select(func.count())
+            .select_from(
+                select(WorkCitationEvent.work_id, WorkCitationEvent.observation_id)
+                .group_by(WorkCitationEvent.work_id, WorkCitationEvent.observation_id)
+                .having(func.count() > 1)
+                .subquery()
+            )
+        ) or 0
+        assert duplicate_pairs == 0
 
 
 @pytest.mark.integration
@@ -698,7 +713,12 @@ def _explain_plan(db, sql: str) -> list[dict]:
     rows = db.execute(text(f"EXPLAIN (FORMAT JSON) {sql}")).scalars().all()
     plans: list[dict] = []
     for row in rows:
-        parsed = json.loads(row)
+        if isinstance(row, (str, bytes, bytearray)):
+            parsed = json.loads(row)
+        else:
+            # psycopg2 下 SQLAlchemy 已注册 json 类型解码器，
+            # EXPLAIN (FORMAT JSON) 的 json 列会直接返回已解析的 list
+            parsed = row
         plans.extend(parsed)
     assert plans, "EXPLAIN (FORMAT JSON) 未返回计划"
     return plans
@@ -708,6 +728,10 @@ def _plan_nodes(plan: dict):
     yield plan
     for child in plan.get("Plans", []) or []:
         yield from _plan_nodes(child)
+    inner = plan.get("Plan")
+    if isinstance(inner, dict):
+        # EXPLAIN (FORMAT JSON) 顶层是 {"Plan": {...}} 包装，树挂在 "Plan" 键下
+        yield from _plan_nodes(inner)
 
 
 def _plan_meta(plans: list[dict]) -> tuple[str, list[str], list[str]]:
@@ -753,8 +777,11 @@ def test_pg_explain_work_30d_sql_time_predicates_and_nodes():
         plans = _explain_plan(db, sql)
         blob, scans, sorts = _plan_meta(plans)
         assert "completed_at" in blob
-        assert ">=" in blob and "<" in blob  # 半开区间谓词下推
-        assert "AT TIME ZONE" in blob
+        # literal_binds 下时间窗在编译期已按 UTC 折叠为字面量（含东八区转换），
+        # 谓词保持半开区间且下推到 Index Cond，可走 ix_geo_monitor_run_status_completed
+        assert ">=" in blob and "<" in blob
+        assert "2026-07-17" in blob and "2026-08-16" in blob
+        assert "timestamp with time zone" in blob
         assert scans, f"计划中未发现扫描节点: {blob}"
         print(f"[EXPLAIN] work-30d scans={scans} sorts={sorts}")
 

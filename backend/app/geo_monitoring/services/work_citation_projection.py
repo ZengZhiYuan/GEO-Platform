@@ -302,7 +302,9 @@ def _revalidate_project_source_generation(
             WorkCitationProjectProjectionState.project_id == project_id
         )
     ).scalar_one_or_none()
-    if int(value) if value is not None else 0 != source_generation:
+    # 注意优先级：条件表达式整体必须是 (… or 0) != source_generation，
+    # 否则 value 存在时条件恒为 int(value)（真值）→ 恒误判来源代数已演进
+    if (int(value) if value is not None else 0) != source_generation:
         raise ProjectionBuildError("projection_source_generation_changed")
 
 
@@ -1217,7 +1219,7 @@ def _copy_staging_events(db: Session) -> None:
     offset = 0
     while True:
         batch = (
-            select(_EVENT_STAGING_SRC_COLUMNS)
+            select(*_EVENT_STAGING_SRC_COLUMNS)
             .order_by(_EVENT_STAGING.c.id)
             .limit(_STAGING_INSERT_BATCH)
             .offset(offset)

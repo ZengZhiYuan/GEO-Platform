@@ -26,6 +26,7 @@ from app.geo_monitoring.models import (
     TrackedWorkUrlAlias,
     WorkCitationDaily,
     WorkCitationEvent,
+    WorkCitationProjectProjectionState,
     WorkCitationProjectionState,
     WorkCitationWorkProjectionState,
 )
@@ -223,6 +224,15 @@ def _pg_factory(url: str):
     from app.models.id_segment import IdSegmentAllocation
 
     engine = create_engine(url)
+    # 每次重建全表：PG 下约束与唯一索引真实生效，且各测试共享同一
+    # MIGRATION_TEST_DATABASE_URL，必须清掉上一次运行遗留的种子数据。
+    # 不能用 drop_all：同库跑过 alembic 部分升级后，metadata 之外的
+    # geo_agent_execution / geo_report 等表持有指向 geo_monitor_run 的 FK，
+    # drop_all 按 metadata 顺序删到 geo_monitor_run 会被 DependentObjectsStillExist
+    # 卡死；改按 metadata 表逐个 DROP ... CASCADE，FK 随引用表一并解除。
+    with engine.begin() as connection:
+        for table in reversed(Base.metadata.sorted_tables):
+            connection.execute(text(f'DROP TABLE IF EXISTS "{table.name}" CASCADE'))
     Base.metadata.create_all(engine)
     IdSegmentAllocation.__table__.create(engine, checkfirst=True)
     for table in NEW_FACT_TABLES:
@@ -298,6 +308,7 @@ def _pg_seed_single_work_run(factory) -> dict:
         assert key is not None
         work = TrackedWork(
             project_id=project.id,
+            tenant_id=1,
             title="PG 契约作品",
             source_url=key.normalized_url,
             normalized_url=key.normalized_url,
@@ -310,6 +321,7 @@ def _pg_seed_single_work_run(factory) -> dict:
         db.add(
             TrackedWorkUrlAlias(
                 project_id=project.id,
+                tenant_id=1,
                 work_id=work.id,
                 alias_type="submitted",
                 url=key.normalized_url,
@@ -320,7 +332,7 @@ def _pg_seed_single_work_run(factory) -> dict:
             )
         )
         obs = Observation(
-            id=8100000001,
+            id=810000000001,
             project_id=project.id,
             run_id=run.id,
             prompt_id=prompt.id,
@@ -334,7 +346,7 @@ def _pg_seed_single_work_run(factory) -> dict:
         db.flush()
         db.add(
             ObservationCitation(
-                id=8200000001,
+                id=820000000001,
                 observation_id=obs.id,
                 citation_no=1,
                 url=key.normalized_url,
@@ -412,6 +424,7 @@ def _pg_seed_multi_work_run(factory, *, work_count: int) -> dict:
             assert key is not None
             work = TrackedWork(
                 project_id=project.id,
+                tenant_id=1,
                 title=f"PG 扇形作品 {index}",
                 source_url=key.normalized_url,
                 normalized_url=key.normalized_url,
@@ -425,6 +438,7 @@ def _pg_seed_multi_work_run(factory, *, work_count: int) -> dict:
             db.add(
                 TrackedWorkUrlAlias(
                     project_id=project.id,
+                    tenant_id=1,
                     work_id=work.id,
                     alias_type="submitted",
                     url=key.normalized_url,
@@ -435,7 +449,7 @@ def _pg_seed_multi_work_run(factory, *, work_count: int) -> dict:
                 )
             )
             obs = Observation(
-                id=8100002000 + index,
+                id=810000200000 + index,
                 project_id=project.id,
                 run_id=run.id,
                 prompt_id=prompts[index].id,
@@ -449,7 +463,7 @@ def _pg_seed_multi_work_run(factory, *, work_count: int) -> dict:
             db.flush()
             db.add(
                 ObservationCitation(
-                    id=8200002000 + index,
+                    id=820000200000 + index,
                     observation_id=obs.id,
                     citation_no=1,
                     url=key.normalized_url,
@@ -507,6 +521,24 @@ def _pg_freeze_work_claim(
             db, work, reason="alias_changed", operation=operation, priority=2
         )
         db.commit()
+        # 代数由状态行实读（多次冻结同一作品时是新代数，不能写死 1）
+        generation = int(
+            db.execute(
+                select(WorkCitationWorkProjectionState.requested_generation).where(
+                    WorkCitationWorkProjectionState.work_id == work_id
+                )
+            ).scalar_one()
+        )
+        # 来源代数同样实读（bump_project_source_generation 演进后必须冻结新值）；
+        # 项目状态行由首次 upsert 惰性创建，尚不存在时按初始代数 0 处理
+        source_generation = int(
+            db.execute(
+                select(WorkCitationProjectProjectionState.source_generation).where(
+                    WorkCitationProjectProjectionState.project_id == work.project_id
+                )
+            ).scalar_one_or_none()
+            or 0
+        )
         db.execute(
             update(WorkCitationWorkProjectionState)
             .where(WorkCitationWorkProjectionState.work_id == work_id)
@@ -518,19 +550,19 @@ def _pg_freeze_work_claim(
             .execution_options(synchronize_session=False)
         )
         db.commit()
-        claim = claim_work_execution(db, work_id, 1, token)
+        claim = claim_work_execution(db, work_id, generation, token)
         db.commit()
         assert claim is not None
         return WorkProjectionClaim(
             work_id=work_id,
             project_id=work.project_id,
-            generation=1,
+            generation=generation,
             operation=operation,
             window_start_at=window_start_at,
             requested_at=requested_at,
             projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
             dispatch_token=token,
-            source_generation=0,
+            source_generation=source_generation,
         )
 
 

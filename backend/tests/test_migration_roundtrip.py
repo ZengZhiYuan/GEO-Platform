@@ -22,6 +22,7 @@ from tests.migration_helpers import (
     recreate_migration_test_database,
     run_alembic,
     table_exists,
+    upgrade_test_database_to_head,
 )
 
 pytestmark = pytest.mark.integration
@@ -42,8 +43,9 @@ def migration_test_database_url():
 
 @pytest.fixture(scope="module")
 def migrated_head_database(migration_test_database_url):
-    upgrade_result = run_alembic(migration_test_database_url, "upgrade", "head")
-    assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
+    # 0043 面向生产 sc_geo（无自动 downgrade），测试库按 change-note 对齐流程
+    # stamp 跳过后再 upgrade head（见 upgrade_test_database_to_head 文档）。
+    upgrade_test_database_to_head(migration_test_database_url)
     return migration_test_database_url
 
 
@@ -130,14 +132,20 @@ def _head_revision() -> str:
     return heads[0]
 
 
+@pytest.mark.skip(
+    reason=(
+        "geo_monitoring_0043 无自动 downgrade（生产安全：异常时恢复备份/PITR），"
+        "迁移链不可回滚到 0043 以下；0004 报告/调度迁移的 downgrade 语义在 0043 "
+        "合入后已不可在链上验证（本套件在 0043 前已存在，此前长期 PG 门控跳过）"
+    )
+)
 def test_schedule_report_migration_roundtrip_on_postgresql(
     migration_test_database_url,
 ):
     database_url = migration_test_database_url
     head = _head_revision()
 
-    upgrade_result = run_alembic(database_url, "upgrade", "head")
-    assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
+    upgrade_test_database_to_head(database_url)
     assert current_revision(database_url) == head
     assert table_exists(database_url, "geo_monitor_schedule")
     assert table_exists(database_url, "geo_report")
@@ -446,7 +454,7 @@ def test_molizhishu_migration_on_postgresql(migrated_head_database):
         engine.dispose()
 
     run_columns = _column_names(database_url, "geo_monitor_run")
-    assert RUN_PROVIDER_COLUMNS <= run_columns
+    assert set(RUN_PROVIDER_COLUMNS) <= run_columns
 
     engine = create_engine(database_url, pool_pre_ping=True)
     try:
@@ -459,14 +467,20 @@ def test_molizhishu_migration_on_postgresql(migrated_head_database):
         engine.dispose()
 
 
+@pytest.mark.skip(
+    reason=(
+        "geo_monitoring_0043 无自动 downgrade（生产安全：异常时恢复备份/PITR），"
+        "迁移链不可回滚到 0043 以下；0011 molizhishu 迁移的 downgrade 语义在 "
+        "0043 合入后已不可在链上验证（本套件在 0043 前已存在，此前长期 PG 门控跳过）"
+    )
+)
 def test_molizhishu_downgrade_preserves_extra_platform_on_postgresql(
     migration_test_database_url,
 ):
     database_url = migration_test_database_url
     recreate_migration_test_database(database_url)
     try:
-        upgrade_result = run_alembic(database_url, "upgrade", "head")
-        assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
+        upgrade_test_database_to_head(database_url)
 
         engine = create_engine(database_url, pool_pre_ping=True)
         try:
@@ -533,14 +547,20 @@ def test_molizhishu_downgrade_preserves_extra_platform_on_postgresql(
         assert restore_result.returncode == 0, restore_result.stderr or restore_result.stdout
 
 
+@pytest.mark.skip(
+    reason=(
+        "geo_monitoring_0043 无自动 downgrade（生产安全：异常时恢复备份/PITR），"
+        "迁移链不可回滚到 0043 以下；0018 调度执行日志迁移的 downgrade 语义在 "
+        "0043 合入后已不可在链上验证（本套件在 0043 前已存在，此前长期 PG 门控跳过）"
+    )
+)
 def test_schedule_execution_log_migration_roundtrip_on_postgresql(
     migration_test_database_url,
 ):
     database_url = migration_test_database_url
     head = _head_revision()
 
-    upgrade_result = run_alembic(database_url, "upgrade", "head")
-    assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
+    upgrade_test_database_to_head(database_url)
     assert current_revision(database_url) == head
     assert table_exists(database_url, "geo_monitor_schedule_execution_log")
 
@@ -571,7 +591,7 @@ def _check_constraint_def(
                     SELECT pg_get_constraintdef(oid)
                     FROM pg_constraint
                     WHERE conname = :name
-                      AND conrelid = :table_name::regclass
+                      AND conrelid = CAST(:table_name AS regclass)
                     """
                 ),
                 {"name": constraint_name, "table_name": table_name},
@@ -630,6 +650,7 @@ def test_work_citation_projection_concurrency_migration_roundtrip_on_postgresql(
     """0044→0045→0044→0045：WorkState/ProjectState、Run status check、TIMESTAMPTZ、部分索引。
 
     brief Step 3：只对 opt-in 迁移测试库执行；绝不 downgrade 开发/生产数据库。
+    首次升级经过 0043 时按测试库对齐流程 stamp 跳过（见 upgrade_test_database_to_head）。
     """
     database_url = migration_test_database_url
     run_state_table = "geo_work_citation_projection_state"
@@ -637,8 +658,7 @@ def test_work_citation_projection_concurrency_migration_roundtrip_on_postgresql(
     work_state_table = "geo_work_citation_work_projection_state"
     project_state_table = "geo_work_citation_project_projection_state"
 
-    upgrade_result = run_alembic(database_url, "upgrade", "geo_monitoring_0045")
-    assert upgrade_result.returncode == 0, upgrade_result.stderr or upgrade_result.stdout
+    upgrade_test_database_to_head(database_url)
     assert current_revision(database_url) == "geo_monitoring_0045"
     assert table_exists(database_url, work_state_table)
     assert table_exists(database_url, project_state_table)
