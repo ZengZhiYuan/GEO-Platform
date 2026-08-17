@@ -23,7 +23,7 @@ class KnowledgeBaseError(Exception):
 
 
 class KnowledgeBaseNotConfiguredError(KnowledgeBaseError):
-    """知识库服务未配置（base_url / tenant_id）。"""
+    """知识库服务未配置（base_url）。"""
 
 
 @dataclass(frozen=True)
@@ -114,18 +114,11 @@ class HttpKnowledgeBaseClient:
         self,
         *,
         base_url: str,
-        tenant_id: str,
         api_key: str = "",
         timeout_seconds: float = 60.0,
         http_client: httpx.Client | None = None,
     ) -> None:
-        tenant = (tenant_id or "").strip()
-        if not tenant:
-            raise KnowledgeBaseNotConfiguredError(
-                "GEO_GENERATE_KB_TENANT_ID must be configured"
-            )
         self._service_root, self._api_base = _normalize_kb_urls(base_url)
-        self._tenant_id = tenant
         self._api_key = (api_key or "").strip()
         self._timeout_seconds = float(timeout_seconds)
         self._owns_http = http_client is None
@@ -137,15 +130,12 @@ class HttpKnowledgeBaseClient:
     ) -> HttpKnowledgeBaseClient:
         cfg = settings or get_settings()
         base_url = (cfg.GEO_GENERATE_KB_BASE_URL or "").strip()
-        tenant_id = (cfg.GEO_GENERATE_KB_TENANT_ID or "").strip()
-        if not base_url or not tenant_id:
+        if not base_url:
             raise KnowledgeBaseNotConfiguredError(
-                "GEO_GENERATE_KB_BASE_URL / GEO_GENERATE_KB_TENANT_ID "
-                "must be configured"
+                "GEO_GENERATE_KB_BASE_URL must be configured"
             )
         return cls(
             base_url=base_url,
-            tenant_id=tenant_id,
             api_key=cfg.GEO_GENERATE_KB_API_KEY or "",
             timeout_seconds=float(cfg.GEO_GENERATE_KB_TIMEOUT_SECONDS),
         )
@@ -168,6 +158,7 @@ class HttpKnowledgeBaseClient:
         data: dict[str, Any] | None = None,
         files: dict[str, Any] | None = None,
         step: str,
+        wrapped: bool = True,
     ) -> Any:
         try:
             response = self._http.request(
@@ -204,8 +195,24 @@ class HttpKnowledgeBaseClient:
         if not isinstance(body, dict):
             raise KnowledgeBaseError(f"kb {step} response is not an object")
 
+        if response.status_code >= 400:
+            message = body.get("message") or body.get("msg") or ""
+            logger.warning(
+                "[知识库客户端] 接口错误 step=%s status=%s code=%s",
+                step,
+                response.status_code,
+                body.get("code"),
+            )
+            raise KnowledgeBaseError(
+                f"kb {step} failed status={response.status_code} "
+                f"code={body.get('code')} message={message}"
+            )
+
+        if not wrapped:
+            return body
+
         code = body.get("code")
-        if response.status_code >= 400 or code != 0:
+        if code != 0:
             message = body.get("message") or body.get("msg") or ""
             logger.warning(
                 "[知识库客户端] 接口错误 step=%s status=%s code=%s",
@@ -228,7 +235,6 @@ class HttpKnowledgeBaseClient:
             "POST",
             upload_url,
             data={
-                "tenant_id": self._tenant_id,
                 "brand_id": doc.brand_key,
                 "resource_type": doc.resource_type,
                 "tags": tags_json,
@@ -245,7 +251,6 @@ class HttpKnowledgeBaseClient:
         self._request_json(
             "POST",
             slice_url,
-            params={"resource_type": doc.resource_type},
             step="slice",
         )
         logger.info(
@@ -260,7 +265,6 @@ class HttpKnowledgeBaseClient:
         self._request_json(
             "DELETE",
             url,
-            params={"resource_type": ref.resource_type},
             step="delete",
         )
         logger.info(
@@ -338,10 +342,10 @@ class HttpKnowledgeBaseClient:
             "GET",
             f"{self._service_root}/health",
             step="health",
+            wrapped=False,
         )
-        if isinstance(data, dict):
-            return data
-        return {"data": data}
+        assert isinstance(data, dict)
+        return data
 
 
 @dataclass
