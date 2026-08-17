@@ -9,8 +9,10 @@ Create Date: 2026-08-17
 - 删除 guide 的 run_id/project_id/normalized_domain/site_name/
   article_type_code/article_type_name 与可推导的 fetch_attempted/fetch_skipped
 - 删除 task 的 project_id 及 ix_geo_skeleton_task_tenant_project
-- online 升级遇到非空 guide 表 fail-fast：不回填、不删除、不伪造 task
-- offline --sql 只输出 DDL，不读取 guide 计数
+- online 升级遇到非空 guide 表时按业务键
+  (run_id, normalized_domain, article_type_code) 回填 combo task id；
+  无法匹配任何未删除 combo task 的孤儿行 fail-fast：不删除、不伪造 task
+- offline --sql 只输出 DDL，不读取 guide 计数、不输出回填数据迁移
 
 downgrade 恢复被删除列（nullable/安全结构，不伪造业务值）与索引。
 """
@@ -41,24 +43,86 @@ _GUIDE_DROPPED_COLUMNS = (
 )
 
 
-def _refuse_non_empty_guides() -> None:
-    """online 拒绝非空 guide 表；offline --sql 不读查询结果。"""
+# 旧 guide 与 combo task 的业务关联键；guide 表在迁移前已有
+# uq_geo_skeleton_article_guide_run_domain_type 唯一约束，任务表有
+# uq_geo_skeleton_task_combo_domain_type（仅 kind='combo' 且未软删），
+# 因此该组合至多匹配一个未删除 combo task，标量子查询回填是 1:1 安全的。
+_BACKFILL_TASK_MATCH = """
+    EXISTS (
+        SELECT 1 FROM geo_skeleton_task t
+        WHERE t.kind = 'combo'
+          AND t.is_deleted = false
+          AND t.run_id = g.run_id
+          AND t.normalized_domain = g.normalized_domain
+          AND t.article_type_code = g.article_type_code
+    )
+"""
+
+_BACKFILL_GUIDE_UPDATE = f"""
+    UPDATE geo_skeleton_article_guide AS g
+    SET skeleton_task_id = (
+        SELECT t.id FROM geo_skeleton_task t
+        WHERE t.kind = 'combo'
+          AND t.is_deleted = false
+          AND t.run_id = g.run_id
+          AND t.normalized_domain = g.normalized_domain
+          AND t.article_type_code = g.article_type_code
+    )
+    WHERE {_BACKFILL_TASK_MATCH}
+"""
+
+_BACKFILL_ORPHAN_DISTRIBUTION = f"""
+    SELECT g.run_id, COUNT(*) AS orphan_count
+    FROM geo_skeleton_article_guide g
+    WHERE NOT {_BACKFILL_TASK_MATCH}
+    GROUP BY g.run_id
+    ORDER BY g.run_id
+"""
+
+
+def _backfill_or_refuse_non_empty_guides() -> None:
+    """online：非空 guide 表按业务键回填 combo task；孤儿行 fail-fast。
+
+    offline --sql 不读查询结果，回填属于数据迁移，不进入离线 DDL 输出。
+    """
     context = op.get_context()
     if context.as_sql:
         context.impl.static_output(
-            "-- geo_generate_0009 skips non-empty guide guard in offline SQL mode; "
-            "run this migration online to refuse historical guide data."
+            "-- geo_generate_0009 skips guide backfill in offline SQL mode; "
+            "run this migration online to backfill historical guide rows."
         )
         return
 
-    count = op.get_bind().execute(
-        sa.text("SELECT COUNT(*) FROM geo_skeleton_article_guide")
-    ).scalar_one()
-    if int(count) > 0:
-        raise RuntimeError(
-            f"geo_skeleton_article_guide is not empty ({count} rows); "
-            "historical guide migration is intentionally unsupported"
+    bind = op.get_bind()
+    total = int(
+        bind.execute(
+            sa.text("SELECT COUNT(*) FROM geo_skeleton_article_guide")
+        ).scalar_one()
+    )
+    if total == 0:
+        return
+
+    matchable = int(
+        bind.execute(
+            sa.text(
+                f"SELECT COUNT(*) FROM geo_skeleton_article_guide g "
+                f"WHERE {_BACKFILL_TASK_MATCH}"
+            )
+        ).scalar_one()
+    )
+    if matchable < total:
+        orphan_count = total - matchable
+        rows = bind.execute(sa.text(_BACKFILL_ORPHAN_DISTRIBUTION)).all()
+        distribution = ", ".join(
+            f"run_id={row[0]}({row[1]})" for row in rows
         )
+        raise RuntimeError(
+            f"geo_skeleton_article_guide has {orphan_count} rows without a "
+            f"matching non-deleted combo task ({distribution}); orphan guide "
+            "backfill is unsupported, clean them up manually"
+        )
+
+    bind.execute(sa.text(_BACKFILL_GUIDE_UPDATE))
 
 
 def _alter_guide_table(*, upgrade_direction: bool) -> None:
@@ -70,9 +134,9 @@ def _alter_guide_table(*, upgrade_direction: bool) -> None:
             )
             for column in _GUIDE_DROPPED_COLUMNS:
                 batch_op.drop_column(column)
-            batch_op.add_column(
-                sa.Column("skeleton_task_id", sa.BigInteger(), nullable=False)
-            )
+            # skeleton_task_id 已在 batch 前以可空列添加并完成回填，这里收紧为
+            # NOT NULL + 唯一，recreate 拷贝旧行时不会因缺值失败。
+            batch_op.alter_column("skeleton_task_id", nullable=False)
             batch_op.create_unique_constraint(
                 "uq_geo_skeleton_article_guide_task", ["skeleton_task_id"]
             )
@@ -107,7 +171,12 @@ def _alter_task_table(*, upgrade_direction: bool) -> None:
 
 
 def upgrade() -> None:
-    _refuse_non_empty_guides()
+    # 先加可空关联列：回填 UPDATE 依赖旧业务键列（batch 删列前）与新列同时存在
+    op.add_column(
+        "geo_skeleton_article_guide",
+        sa.Column("skeleton_task_id", sa.BigInteger(), nullable=True),
+    )
+    _backfill_or_refuse_non_empty_guides()
     _alter_guide_table(upgrade_direction=True)
     _alter_task_table(upgrade_direction=True)
 
