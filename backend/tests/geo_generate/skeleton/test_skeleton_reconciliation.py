@@ -832,6 +832,7 @@ def test_orphan_scans_find_dangling_guides_and_tasks(db):
     _seed_run(db, status="running", project_id=3)
     orphan_guide = SkeletonArticleGuide(
         skeleton_task_id=999999,
+        run_id=888888,  # 占位批次 id；孤儿语义由 skeleton_task_id 无匹配 task 表达
         tenant_id=9,
         status="succeeded",
         citation_count=1,

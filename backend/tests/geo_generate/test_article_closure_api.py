@@ -144,6 +144,7 @@ def _seed_skeleton_run_with_guides(db, *, project_id: int, tenant_id: int, guide
         db.add(
             SkeletonArticleGuide(
                 skeleton_task_id=combo_tasks[0].id,
+                run_id=run.id,
                 tenant_id=tenant_id,
                 **{
                     key: value

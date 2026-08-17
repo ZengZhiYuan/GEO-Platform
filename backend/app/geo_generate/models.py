@@ -576,9 +576,13 @@ class SkeletonArticleGuide(BaseModel):
             "status IN ('succeeded','skipped')",
             name="ck_geo_skeleton_article_guide_status",
         ),
+        Index("ix_geo_skeleton_article_guide_run_status", "run_id", "status"),
     )
 
     skeleton_task_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # 冗余自 task.run_id 的不可变批次归属：写入时由仓库按 skeleton_task_id 推导，
+    # 批次维度查询不必 join task，且 task 软删后归属不丢
+    run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False)
     skip_reason: Mapped[str | None] = mapped_column(Text)
     url_count: Mapped[int] = mapped_column(

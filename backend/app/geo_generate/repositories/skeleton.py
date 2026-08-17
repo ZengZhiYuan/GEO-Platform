@@ -336,7 +336,33 @@ def insert_guides(
     db: Session,
     rows: list[dict[str, Any]],
 ) -> list[SkeletonArticleGuide]:
-    created = [SkeletonArticleGuide(**fields) for fields in rows]
+    """批量写入 guide；run_id 由 skeleton_task_id 从 task 推导，不接受调用方传入。
+
+    task 是批次归属的唯一事实来源（run_id 创建即固定）；task 不存在时
+    fail-fast，避免写入无归属批次的孤儿 guide。
+    """
+    if not rows:
+        return []
+    if any("run_id" in fields for fields in rows):
+        raise ValueError("run_id 由仓库按 skeleton_task_id 推导，不接受调用方传入")
+    task_ids = {int(fields["skeleton_task_id"]) for fields in rows}
+    run_id_by_task = dict(
+        db.execute(
+            select(SkeletonTask.id, SkeletonTask.run_id).where(
+                SkeletonTask.id.in_(task_ids)
+            )
+        ).all()
+    )
+    missing = sorted(task_ids - run_id_by_task.keys())
+    if missing:
+        raise ValueError(f"unknown skeleton_task_id: {missing}")
+    created = [
+        SkeletonArticleGuide(
+            run_id=run_id_by_task[int(fields["skeleton_task_id"])],
+            **fields,
+        )
+        for fields in rows
+    ]
     db.add_all(created)
     db.flush()
     return created
