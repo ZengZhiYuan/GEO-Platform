@@ -9,19 +9,23 @@ Create Date: 2026-08-17
 - 删除 guide 的 run_id/project_id/normalized_domain/site_name/
   article_type_code/article_type_name 与可推导的 fetch_attempted/fetch_skipped
 - 删除 task 的 project_id 及 ix_geo_skeleton_task_tenant_project
-- online 升级遇到非空 guide 表时按业务键
-  (run_id, normalized_domain, article_type_code) 回填 combo task id；
-  无法匹配任何未删除 combo task 的孤儿行 fail-fast：不删除、不伪造 task
-- offline --sql 只输出 DDL，不读取 guide 计数、不输出回填数据迁移
+- online 升级遇到非空 guide 表时，先删除无法匹配任何未删除 combo task 的
+  孤儿行（测试期残留或对应 task 已清理，不参与任何查询与计数），再按业务键
+  (run_id, normalized_domain, article_type_code) 回填其余行的 combo task id；
+  不伪造 task
+- offline --sql 只输出 DDL，不读取 guide 计数、不输出清理与回填数据迁移
 
 downgrade 恢复被删除列（nullable/安全结构，不伪造业务值）与索引。
 """
 
+import logging
 from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
+
+logger = logging.getLogger("alembic.runtime.migration")
 
 revision = "geo_generate_0009"
 down_revision = "geo_generate_0008"
@@ -71,6 +75,11 @@ _BACKFILL_GUIDE_UPDATE = f"""
     WHERE {_BACKFILL_TASK_MATCH}
 """
 
+_BACKFILL_ORPHAN_DELETE = f"""
+    DELETE FROM geo_skeleton_article_guide AS g
+    WHERE NOT {_BACKFILL_TASK_MATCH}
+"""
+
 _BACKFILL_ORPHAN_DISTRIBUTION = f"""
     SELECT g.run_id, COUNT(*) AS orphan_count
     FROM geo_skeleton_article_guide g
@@ -80,16 +89,19 @@ _BACKFILL_ORPHAN_DISTRIBUTION = f"""
 """
 
 
-def _backfill_or_refuse_non_empty_guides() -> None:
-    """online：非空 guide 表按业务键回填 combo task；孤儿行 fail-fast。
+def _cleanup_orphans_and_backfill_guides() -> None:
+    """online：非空 guide 表先删孤儿行，其余按业务键回填 combo task。
 
-    offline --sql 不读查询结果，回填属于数据迁移，不进入离线 DDL 输出。
+    孤儿指无法匹配任何未删除 combo task 的历史 guide 行（测试期残留或
+    对应 task 已清理），物理删除不影响任何业务查询与 run 计数；删除后
+    剩余行全部回填 skeleton_task_id，再由 batch 收紧 NOT NULL 校验。
+    offline --sql 不读查询结果，清理与回填不进入离线 DDL 输出。
     """
     context = op.get_context()
     if context.as_sql:
         context.impl.static_output(
-            "-- geo_generate_0009 skips guide backfill in offline SQL mode; "
-            "run this migration online to backfill historical guide rows."
+            "-- geo_generate_0009 skips orphan cleanup and guide backfill in "
+            "offline SQL mode; run this migration online to apply them."
         )
         return
 
@@ -102,24 +114,17 @@ def _backfill_or_refuse_non_empty_guides() -> None:
     if total == 0:
         return
 
-    matchable = int(
-        bind.execute(
-            sa.text(
-                f"SELECT COUNT(*) FROM geo_skeleton_article_guide g "
-                f"WHERE {_BACKFILL_TASK_MATCH}"
-            )
-        ).scalar_one()
-    )
-    if matchable < total:
-        orphan_count = total - matchable
-        rows = bind.execute(sa.text(_BACKFILL_ORPHAN_DISTRIBUTION)).all()
+    orphan_rows = bind.execute(sa.text(_BACKFILL_ORPHAN_DISTRIBUTION)).all()
+    orphan_count = sum(int(row[1]) for row in orphan_rows)
+    if orphan_count:
+        bind.execute(sa.text(_BACKFILL_ORPHAN_DELETE))
         distribution = ", ".join(
-            f"run_id={row[0]}({row[1]})" for row in rows
+            f"run_id={row[0]}({row[1]})" for row in orphan_rows
         )
-        raise RuntimeError(
-            f"geo_skeleton_article_guide has {orphan_count} rows without a "
-            f"matching non-deleted combo task ({distribution}); orphan guide "
-            "backfill is unsupported, clean them up manually"
+        logger.info(
+            "[geo_generate_0009] deleted %d orphan guide rows (%s)",
+            orphan_count,
+            distribution,
         )
 
     bind.execute(sa.text(_BACKFILL_GUIDE_UPDATE))
@@ -176,7 +181,7 @@ def upgrade() -> None:
         "geo_skeleton_article_guide",
         sa.Column("skeleton_task_id", sa.BigInteger(), nullable=True),
     )
-    _backfill_or_refuse_non_empty_guides()
+    _cleanup_orphans_and_backfill_guides()
     _alter_guide_table(upgrade_direction=True)
     _alter_task_table(upgrade_direction=True)
 
