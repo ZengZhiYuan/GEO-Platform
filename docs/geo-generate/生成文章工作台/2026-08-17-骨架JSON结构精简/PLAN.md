@@ -722,3 +722,80 @@ git diff -- \
 - [ ] `FEATURE_CHANGES.md`、新旧 SPEC 与实际代码一致。
 - [ ] CodeGraph 最终 up to date，或已单独记录索引失败。
 - [ ] `git diff --check` 通过，最终 diff 无敏感信息、乱码和无关改动。
+
+---
+
+## 实施结果（2026-08-17）
+
+按 PLAN Task 1–5 直接实施（未使用 subagent-driven-development），TDD 逐块推进，未执行任何 git commit。
+
+### 实际修改
+
+- `backend/app/geo_generate/services/skeleton_guide_schema.py`：重写为 v2 模型（`GuideJson` / `GuideSection` / `GuideSubsection`，`schema_version: Literal[2]`），删除 v1 的 `TitlePattern` / `Fill` / `CitationHotspot` / order validator 与 `SECTION_ROLES` import；新增 `dump_guide_json`（JSON mode + 排除默认值，叶子 H2 空 `subsections` 不进入 payload）。
+- `backend/app/geo_generate/services/prompts.py`：`SKELETON_SYNTHESIZE_PROMPT_VERSION` 1→2；JSON 阶段提示词增加 H2/H3 层级语义与「不输出 role / 不复制样本标题 / 无层级依据不强制拆 H3」；类型先验改为内部结构参考；Markdown 阶段提示词改为基于原始正文与 quoted_texts 归纳详情并逐节组织；两处序列化统一走 `dump_guide_json`。
+- `backend/app/geo_generate/services/skeleton_synthesize.py`：成功结果 `guide_json=dump_guide_json(guide)`。
+- `backend/app/geo_generate/services/skeleton/combo_execution.py`：`_FIT_GUIDE_JSON` 替换为最小合法 v2（含一个 H3）；`prompt_version` 随常量自动为 2。
+- `backend/app/geo_generate/services/article_generation/prompt.py`：`_render_guide_sections_summary` 按 `schema_version` 分派 `_render_v2_guide_sections_summary`（标题模式 + `1. H2：…` / `2.1 H3：…` + purpose）与 `_render_v1_guide_sections_summary`（保持旧摘要）；未知或畸形版本返回空串不阻断完整 Markdown；系统提示第 7 条改为版本无关的 H1/H2/H3 层级约束。
+- 测试：`test_skeleton_guide_schema.py` 重写为 v2；`test_skeleton_synthesize.py` / `test_combo_execution.py` / `test_article_generation_prompt.py` 升级 v2 fixture 与断言；context/pipeline/repository 的历史 v1 fixture 保留以覆盖历史数据兼容。
+
+### 偏差说明
+
+- JSON Schema 导出断言从子串扫描改为递归键名集合检查（docstring 中的「order」一词会误伤子串断言），更精确且语义不变。
+- 文章生成畸形降级用例中，无 `schema_version` 的畸形 fixture 补上 `schema_version=1`，以继续覆盖 v1 分派下的部分畸形 section 渲染路径。
+- `form_howto` 类型先验（hook/steps/cautions/faq）不进入 v2 schema，仅出现在提示词「内部结构参考」段；TYPE_PRIOR_ROLES 未重命名。
+
+### 验证结果
+
+```bash
+# Task 1 专项（v2 schema / 序列化）
+backend/.venv/bin/python -m pytest -v --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_skeleton_guide_schema.py
+# → 29 passed
+
+# Task 2 专项（合成 prompt / 规范化结果）
+backend/.venv/bin/python -m pytest -v --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_skeleton_synthesize.py
+# → 19 passed（含 JSON 修正重试、Markdown 空文本重试、transport retry、最坏 6 次用例）
+
+# Task 3 专项 + combo 相邻
+backend/.venv/bin/python -m pytest -v --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_combo_execution.py
+# → 10 passed
+backend/.venv/bin/python -m pytest -v --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_skeleton_context_budget.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_runs_repo.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_repository.py
+# → 41 passed
+
+# Task 4 专项 + 文章生成相邻
+backend/.venv/bin/python -m pytest -v --timeout=60 \
+  backend/tests/geo_generate/test_article_generation_prompt.py
+# → 25 passed
+backend/.venv/bin/python -m pytest -v --timeout=60 \
+  backend/tests/geo_generate/test_article_generation_context.py \
+  backend/tests/geo_generate/test_article_generation_pipeline.py \
+  backend/tests/geo_generate/test_article_generation_prompt.py
+# → 44 passed
+
+# 专项合计
+backend/.venv/bin/python -m pytest -v --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_skeleton_guide_schema.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_synthesize.py \
+  backend/tests/geo_generate/skeleton/test_combo_execution.py \
+  backend/tests/geo_generate/test_article_generation_prompt.py
+# → 83 passed
+
+# 骨架与文章生成相邻回归
+backend/.venv/bin/python -m pytest -q --timeout=60 \
+  backend/tests/geo_generate/skeleton \
+  backend/tests/geo_generate/test_article_generation_context.py \
+  backend/tests/geo_generate/test_article_generation_pipeline.py \
+  backend/tests/geo_generate/test_article_generation_prompt.py
+# → 449 passed
+
+# GEO 生成域回归
+backend/.venv/bin/python -m pytest -q --timeout=60 backend/tests/geo_generate
+# → 1059 passed, 10 skipped, 0 failed（无已知基线失败）
+```
+
+- `git diff --check` 通过（含五个代码文件与测试目录）；`rg` 检查确认生产合成路径已无 v1 字段要求，v1 引用仅存于历史 fixture 与历史文档。

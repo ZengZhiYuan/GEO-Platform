@@ -32,7 +32,10 @@ from app.geo_generate.services.prompts import (
     build_skeleton_synthesize_markdown_system_prompt,
     build_skeleton_synthesize_markdown_user_prompt,
 )
-from app.geo_generate.services.skeleton_guide_schema import GuideJson
+from app.geo_generate.services.skeleton_guide_schema import (
+    GuideJson,
+    dump_guide_json,
+)
 
 # 每个 LLM 阶段默认最多实际请求次数（SPEC §8.4：JSON 3 + Markdown 3 = 6）
 DEFAULT_MAX_ATTEMPTS = 3
@@ -271,7 +274,7 @@ async def synthesize_combo(
         skip_reason=None,
         markdown=markdown,
         fetch_summary=summary,
-        guide_json=guide.model_dump(mode="json"),
+        guide_json=dump_guide_json(guide),
     )
 
 

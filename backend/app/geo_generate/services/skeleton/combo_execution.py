@@ -94,27 +94,25 @@ _DEFAULT_MAX_PROMPT_CHARS = 60_000
 _DNS_RESOLVER = DohDnsResolver()
 
 # 预算拟合阶段 markdown prompt 的 guide_json 占位：拟合发生在 JSON 阶段产出之前，
-# 用最小合法 GuideJson 近似 prompt 长度（真实 markdown prompt 在合成时带完整
-# guide_json；二者长度量级一致，超规格就淘汰，不影响淘汰正确性）。
+# 用最小合法 v2 GuideJson 近似 prompt 长度（真实 markdown prompt 在合成时带完整
+# guide_json，逐节正文更长，此处仅需量级相当即可，超规格就淘汰，不影响淘汰正确性）。
+# 占位包含一个 H3 且文本长度贴近典型单节，避免系统性低估含三级标题的正常 payload
+# （SPEC §12）。
 _FIT_GUIDE_JSON: dict[str, Any] = {
-    "schema_version": 1,
-    "title_pattern": {"template": "占位", "examples": ["占位"], "notes": "占位"},
+    "schema_version": 2,
+    "title_pattern": "2026 北京三日游全攻略：路线、美食与避坑清单",
     "sections": [
         {
-            "order": 1,
-            "role": "hook",
-            "heading_pattern": "占位",
-            "purpose": "占位",
-            "fill": {
-                "information_types": ["占位"],
-                "sentence_patterns": ["占位"],
-                "evidence_usage": ["占位"],
-            },
-            "citation_hotspot": {"is_hotspot": True, "evidence": "占位"},
+            "heading_pattern": "为什么北京适合安排三日行程",
+            "purpose": "说明北京核心景点分布与市区交通方式，回答读者为何选择三日游以及如何规划更高效",
+            "subsections": [
+                {
+                    "heading_pattern": "三日行程的整体节奏安排",
+                    "purpose": "给出三天行程的总体结构，让读者先建立完整预期再进入逐日细节",
+                }
+            ],
         }
     ],
-    "overall_fill_guidance": ["占位"],
-    "source_observations": ["占位"],
 }
 
 

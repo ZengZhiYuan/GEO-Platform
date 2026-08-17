@@ -25,14 +25,8 @@ SKELETON_ARTICLE_TYPES: tuple[SkeletonArticleType, ...] = (
 SKELETON_ARTICLE_TYPE_CODES = frozenset(item.code for item in SKELETON_ARTICLE_TYPES)
 _BY_CODE = {item.code: item for item in SKELETON_ARTICLE_TYPES}
 
-# guide_json sections[].role 闭合枚举（SPEC §10）：服务端禁止自造 role
-SECTION_ROLES: tuple[str, ...] = (
-    "hook", "steps", "cautions", "faq", "definition", "opinion",
-    "criteria", "list_item_pattern", "closing", "comparison",
-    "review_dims", "news_lead", "notice", "specs", "case_story",
-)
-
-# 各文章类型先验 section role（SPEC §10）：作为 guide_json 合成的结构先验
+# 各文章类型先验 section role（SPEC §9）：只作为 JSON 合成 Prompt 的内部结构参考，
+# 不进入 v2 guide_json，也不约束输出枚举
 TYPE_PRIOR_ROLES: dict[str, tuple[str, ...]] = {
     "form_howto": ("hook", "steps", "cautions", "faq"),
     "form_explainer": ("definition", "opinion", "cautions", "faq"),

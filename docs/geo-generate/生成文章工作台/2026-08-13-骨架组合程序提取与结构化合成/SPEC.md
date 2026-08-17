@@ -221,6 +221,10 @@ transport retry 只处理现有 `GenerateLlmError.retryable=True` 的错误，�
 
 ## 9. `guide_json` Schema
 
+> 替代说明（2026-08-17）：新合成已升级为 `schema_version=2`，正式契约见
+> [骨架 JSON 结构精简 SPEC](../2026-08-17-骨架JSON结构精简/SPEC.md)。
+> 本节保留为历史 v1 契约，文章生成仅为兼容历史数据继续读取。
+
 当前没有需要兼容的外部旧消费者。`guide_json` 采用新的正式 `schema_version=1` 契约。
 
 ### 9.1 顶层

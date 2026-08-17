@@ -1,7 +1,6 @@
 import pytest
 
 from app.geo_generate.article_types import (
-    SECTION_ROLES,
     SKELETON_ARTICLE_TYPE_CODES,
     SKELETON_ARTICLE_TYPES,
     TYPE_PRIOR_ROLES,
@@ -38,11 +37,15 @@ def test_type_prior_roles_keys_match_codes():
     assert len(TYPE_PRIOR_ROLES) == len(SKELETON_ARTICLE_TYPE_CODES) == len(EXPECTED)
 
 
-def test_type_prior_roles_values_within_section_roles():
+def test_type_prior_roles_values_are_valid():
+    """先验 role 值合法：非空字符串且单类型内不重复（SPEC §9 内部结构参考）。"""
     for code, roles in TYPE_PRIOR_ROLES.items():
         assert isinstance(roles, tuple), f"{code} 先验必须是 tuple"
         assert roles, f"{code} 先验至少 1 个 role"
-        assert all(role in SECTION_ROLES for role in roles), f"{code} 含非法 role"
+        assert all(isinstance(role, str) and role.strip() for role in roles), (
+            f"{code} 含空 role"
+        )
+        assert len(set(roles)) == len(roles), f"{code} 先验 role 重复"
 
 
 def test_prior_roles_for_known_type():

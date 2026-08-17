@@ -1,5 +1,41 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-17 骨架 JSON v2 结构精简
+
+### 变更摘要
+
+骨架组合阶段产出的 `guide_json` 从同时承载结构、样本分析、逐段写法和过程信息的 `schema_version=1`，收敛为只描述文章标题与 H2/H3 层级的 `schema_version=2`：
+
+- **v2 只保留结构**：`schema_version / title_pattern / sections / subsections / heading_pattern / purpose`；`title_pattern` 对应独立返回的文章标题模式，`sections` 对应正文 H2，`sections[].subsections` 对应 H3（最大深度固定 H3，不支持 H4）。删除 v1 的 `order / role / fill / citation_hotspot / dropped_from_prior / overall_fill_guidance / source_observations`。
+- **JSON 与 Markdown 职责分离**：详细写作指导（信息类型、句式、证据用法、引用特征、来源观察）继续由 `guide_markdown` 承载，Markdown 阶段直接基于原始正文、引用元数据与 `quoted_texts` 归纳，不依赖任何已删除 v1 字段。
+- **统一规范化序列化**：新增 `dump_guide_json` helper，Markdown 阶段 Prompt 注入与 `ComboResult.guide_json` / 数据库持久化共用同一 payload，叶子 H2 的默认空 `subsections` 不进入最终 payload。
+- **Prompt 版本升级**：骨架两阶段合成 `prompt_version` 从 1 升级为 2（`skeleton_synthesize_v2`）；类型先验 role 仅作为 JSON 阶段内部结构参考，不输出 role、不做 Schema 枚举。
+- **预算占位升级**：combo 预算拟合占位骨架改为合法 v2 且含一个 H3，避免系统性低估含三级标题的正常 payload。
+
+### 影响范围
+
+- 代码：`geo_generate/services/skeleton_guide_schema.py`（v2 模型与序列化）、`services/prompts.py`（两阶段合成 Prompt v2）、`services/skeleton_synthesize.py`（统一序列化）、`services/skeleton/combo_execution.py`（预算占位与 `prompt_version=2`）、`services/article_generation/prompt.py`（文章生成按版本双读 v1/v2 并渲染标题/H2/H3）。
+- 测试：`test_skeleton_guide_schema.py` 重写、`test_skeleton_synthesize.py`、`test_combo_execution.py`、`test_article_generation_prompt.py` 升级 v2 断言。
+- 文档：本文件；`生成文章工作台/2026-08-17-骨架JSON结构精简/`（SPEC/PLAN）；旧骨架组合 SPEC §9 增加替代说明。
+- API / 迁移 / 配置 / 前端：无。对外 API 契约不变，不新增 Alembic migration，历史 v1 `guide_json` 不迁移、不回填。
+
+### 兼容性
+
+- 历史 v1 guide 数据保持不变；文章生成按 `schema_version` 分派：v2 渲染标题/H2/H3，v1 保持旧 `order / role / heading_pattern / purpose` 摘要，未知或畸形版本降级到完整 Markdown 指导，不抛未处理异常。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -v --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_skeleton_guide_schema.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_synthesize.py \
+  backend/tests/geo_generate/skeleton/test_combo_execution.py \
+  backend/tests/geo_generate/test_article_generation_prompt.py
+```
+
+- 结果：专项 83 passed；骨架与文章生成相邻回归 449 passed；GEO 生成域回归 1059 passed / 10 skipped / 0 failed。
+- `git diff --check`；CodeGraph 同步；无数据库迁移与历史回填。
+
 ## 2026-08-17 骨架任务与指南业务主键关联
 
 ### 变更摘要

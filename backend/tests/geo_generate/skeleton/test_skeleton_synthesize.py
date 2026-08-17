@@ -9,6 +9,7 @@ prompt 含 JSON Schema；JSON 结构错误带错误摘要修正；Markdown 纯�
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,10 @@ from app.geo_generate.agents.skeleton_agent import (
 )
 from app.geo_generate.article_types import get_skeleton_article_type
 from app.geo_generate.services.llm import GenerateLlmError
-from app.geo_generate.services.skeleton_guide_schema import GuideJson
+from app.geo_generate.services.skeleton_guide_schema import (
+    GuideJson,
+    dump_guide_json,
+)
 from app.geo_generate.services.skeleton_synthesize import (
     DEFAULT_MAX_ATTEMPTS,
     synthesize_combo,
@@ -45,31 +49,20 @@ class _SleepRecorder:
 def _valid_guide() -> GuideJson:
     return GuideJson.model_validate(
         {
-            "schema_version": 1,
-            "title_pattern": {
-                "template": "{主题}攻略",
-                "examples": ["北京三日游攻略"],
-                "notes": "标题包含核心关键词并点明攻略属性",
-            },
+            "schema_version": 2,
+            "title_pattern": "{主题}+{价值}",
             "sections": [
                 {
-                    "order": 1,
-                    "role": "hook",
                     "heading_pattern": "为什么选择{主题}",
-                    "purpose": "开头制造吸引力",
-                    "fill": {
-                        "information_types": ["适用人群"],
-                        "sentence_patterns": ["{人群}最关心的{话题}"],
-                        "evidence_usage": ["引用样本中的使用体验"],
-                    },
-                    "citation_hotspot": {
-                        "is_hotspot": True,
-                        "evidence": "多家样本都提到{要点}",
-                    },
+                    "purpose": "概括核心价值",
+                    "subsections": [
+                        {
+                            "heading_pattern": "技术呈现：{技术}+{效果}",
+                            "purpose": "说明具体技术与效果",
+                        }
+                    ],
                 }
             ],
-            "overall_fill_guidance": ["按 hook 展开全文"],
-            "source_observations": ["样本标题均含关键词"],
         }
     )
 
@@ -225,13 +218,62 @@ def test_json_prompt_embeds_schema_and_prior_roles() -> None:
     assert '"schema_version"' in system
     assert '"sections"' in system
     assert '"title_pattern"' in system
-    # SECTION_ROLES 闭合枚举值出现在 schema 中
-    assert '"hook"' in system
-    assert '"steps"' in system
+    # 类型先验 role 仅作为内部结构参考出现在 Prompt 中（不进 schema）
+    assert '"hook"' in system or "hook" in system
+    assert '"steps"' in system or "steps" in system
     # 明确只返回一个 JSON object
     assert "只输出一个 JSON object" in system or "JSON object" in system
     # 类型先验（form_howto 先验含 steps）
     assert "steps" in system
+
+
+def test_json_prompt_embeds_v2_schema_and_hierarchy_rules() -> None:
+    """JSON 阶段 system prompt 使用 v2 版本串、内嵌 subsections schema 与 H2/H3 层级说明。"""
+    fake = FakeLlm()
+    _run(llm=fake)
+    system = fake.parsed_calls[0]["system_prompt"]
+    assert "skeleton_synthesize_v2" in system
+    assert '"subsections"' in system
+    assert "H2" in system
+    assert "H3" in system
+    # 类型先验仅供内部结构参考，且不得要求输出 role
+    assert "不输出" in system and "role" in system
+    # v1 字段不得再出现在 JSON 阶段要求中
+    assert '"overall_fill_guidance"' not in system
+    assert '"citation_hotspot"' not in system
+    assert '"source_observations"' not in system
+
+
+def test_markdown_prompt_and_result_share_compact_v2_payload() -> None:
+    """Markdown Prompt 注入与成功结果使用同一规范化 v2 payload。"""
+    fake = FakeLlm(parsed_outcomes=[_valid_guide()])
+    result = _run(llm=fake)
+    markdown_user = fake.text_calls[0]["user_prompt"]
+    assert '"schema_version": 2' in markdown_user
+    assert '"subsections"' in markdown_user
+    assert '"order"' not in markdown_user
+    assert '"role"' not in markdown_user
+    assert result.guide_json["schema_version"] == 2
+    assert result.guide_json == dump_guide_json(_valid_guide())
+
+
+def test_markdown_prompt_and_result_omit_empty_subsections() -> None:
+    """无 H3 的 guide：Markdown Prompt 与成功结果都省略空 subsections。"""
+    guide = GuideJson.model_validate(
+        {
+            "schema_version": 2,
+            "title_pattern": "{主题}+{价值}",
+            "sections": [
+                {"heading_pattern": "为什么选择{主题}", "purpose": "概括核心价值"},
+            ],
+        }
+    )
+    fake = FakeLlm(parsed_outcomes=[guide])
+    result = _run(llm=fake)
+    markdown_user = fake.text_calls[0]["user_prompt"]
+    assert '"subsections"' not in markdown_user
+    assert result.guide_json == dump_guide_json(guide)
+    assert '"subsections"' not in json.dumps(result.guide_json, ensure_ascii=False)
 
 
 def test_json_schema_error_retries_with_error_summary() -> None:
