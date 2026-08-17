@@ -55,6 +55,29 @@ _LINK_STATUS_LABELS = {
     "invalid": "失效",
 }
 logger = logging.getLogger(__name__)
+_MAX_WORK_TITLE_LENGTH = 255
+_MAX_WORK_URL_LENGTH = 2048
+
+
+def _build_create_summary_text(
+    *,
+    total_count: int,
+    created_count: int,
+    already_exists: int,
+    duplicate: int,
+    invalid: int,
+) -> str:
+    text = f"共 {total_count} 条，本次导入 {created_count} 条"
+    parts: list[str] = []
+    if already_exists:
+        parts.append(f"已存在 {already_exists}")
+    if duplicate:
+        parts.append(f"重复 {duplicate}")
+    if invalid:
+        parts.append(f"无效 {invalid}")
+    if parts:
+        text += "（" + "，".join(parts) + "）"
+    return text
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,11 +184,20 @@ def create_works(
     db: Session,
     project_id: int,
     items: list[TrackedWorkCreateInput],
+    *,
+    row_numbers: list[int] | None = None,
 ) -> dict:
-    """原子批量新增作品；任意一行非法或重复则整批不写入。"""
+    """跳过单行问题，并原子创建筛选后保留的作品。"""
     _get_project(db, project_id)
-    prepared: list[tuple[str, str, object, str]] = []
+    total_count = len(items)
+    skipped = {"already_exists": 0, "duplicate": 0, "invalid": 0}
+    candidates: list[tuple[int, str, str, object, str]] = []
     seen: set[tuple[int, str, str]] = set()
+    numbers = (
+        row_numbers
+        if row_numbers is not None
+        else list(range(1, total_count + 1))
+    )
 
     def row_error(
         row_no: int,
@@ -192,77 +224,75 @@ def create_works(
             },
         )
 
-    for index, item in enumerate(items, start=1):
+    for item, row_no in zip(items, numbers, strict=True):
+        title = item.title
+        url = item.url
+        if (
+            not title
+            or not url
+            or len(title) > _MAX_WORK_TITLE_LENGTH
+            or len(url) > _MAX_WORK_URL_LENGTH
+        ):
+            skipped["invalid"] += 1
+            continue
         key = build_citation_url_match_key(item.url)
-        if key is None:
-            raise row_error(
-                index,
-                field="url",
-                reason="invalid_url",
-                message="作品链接无效",
-                code=42215,
-            )
+        hostname = urlsplit(key.normalized_url).hostname if key is not None else None
+        if key is None or not hostname:
+            skipped["invalid"] += 1
+            continue
         dedupe_key = (key.version, key.sha256, key.normalized_url)
         if dedupe_key in seen:
-            raise row_error(
-                index,
-                field="url",
-                reason="duplicate_in_batch",
-                message="作品链接在本批次内重复",
-                code=40944,
-                status_code=409,
-            )
+            skipped["duplicate"] += 1
+            continue
         seen.add(dedupe_key)
-        hostname = urlsplit(key.normalized_url).hostname
-        if not hostname:
-            raise row_error(
-                index,
-                field="url",
-                reason="invalid_url",
-                message="作品链接无效",
-                code=42215,
-            )
-        prepared.append((item.title, item.url, key, hostname.lower()))
+        candidates.append((row_no, title, url, key, hostname.lower()))
 
-    hashes = [entry[2].sha256 for entry in prepared]
-    existing_keys = {
-        (int(version), str(digest), str(normalized_url))
-        for version, digest, normalized_url in db.execute(
-            select(
-                TrackedWorkUrlAlias.url_match_version,
-                TrackedWorkUrlAlias.url_match_hash,
-                TrackedWorkUrlAlias.normalized_url,
-            ).where(
-                TrackedWorkUrlAlias.project_id == project_id,
-                TrackedWorkUrlAlias.is_deleted.is_(False),
-                TrackedWorkUrlAlias.url_match_hash.in_(hashes),
-            )
-        ).all()
-    }
-    if existing_keys:
-        duplicate_index = next(
-            index
-            for index, entry in enumerate(prepared, start=1)
-            if (
-                entry[2].version,
-                entry[2].sha256,
-                entry[2].normalized_url,
-            )
-            in existing_keys
-        )
-        raise row_error(
-            duplicate_index,
-            field="url",
-            reason="duplicate_in_project",
-            message="作品链接已在当前项目追踪",
-            code=40944,
-            status_code=409,
-        )
+    existing_keys: set[tuple[int, str, str]] = set()
+    if candidates:
+        hashes = [entry[3].sha256 for entry in candidates]
+        existing_keys = {
+            (int(version), str(digest), str(normalized_url))
+            for version, digest, normalized_url in db.execute(
+                select(
+                    TrackedWorkUrlAlias.url_match_version,
+                    TrackedWorkUrlAlias.url_match_hash,
+                    TrackedWorkUrlAlias.normalized_url,
+                ).where(
+                    TrackedWorkUrlAlias.project_id == project_id,
+                    TrackedWorkUrlAlias.is_deleted.is_(False),
+                    TrackedWorkUrlAlias.url_match_hash.in_(hashes),
+                )
+            ).all()
+        }
+
+    prepared: list[tuple[int, str, str, object, str]] = []
+    for candidate in candidates:
+        key = candidate[3]
+        if (key.version, key.sha256, key.normalized_url) in existing_keys:
+            skipped["already_exists"] += 1
+            continue
+        prepared.append(candidate)
+
+    if not prepared:
+        skipped_count = sum(skipped.values())
+        return {
+            "total_count": total_count,
+            "created_count": 0,
+            "skipped_count": skipped_count,
+            "skipped": skipped,
+            "summary_text": _build_create_summary_text(
+                total_count=total_count,
+                created_count=0,
+                **skipped,
+            ),
+            "items": [],
+            "link_check_queued": False,
+        }
 
     created: list[TrackedWork] = []
     discovered_at = now_store()
     try:
-        for title, url, key, domain in prepared:
+        for _row_no, title, url, key, domain in prepared:
             work = TrackedWork(
                 project_id=project_id,
                 title=title,
@@ -291,6 +321,14 @@ def create_works(
             stamp_tenant_fields(alias)
             db.add(alias)
             created.append(work)
+        created_items = [
+            {
+                **_serialize_work_base(work),
+                "row_no": row_no,
+                "work_id": work.id,
+            }
+            for (row_no, *_rest), work in zip(prepared, created, strict=True)
+        ]
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -333,15 +371,16 @@ def create_works(
                     "failed to enqueue work citation backfill work_id=%s", work.id
                 )
     return {
+        "total_count": total_count,
         "created_count": len(created),
-        "items": [
-            {
-                **_serialize_work_base(item),
-                "row_no": index,
-                "work_id": item.id,
-            }
-            for index, item in enumerate(created, start=1)
-        ],
+        "skipped_count": sum(skipped.values()),
+        "skipped": skipped,
+        "summary_text": _build_create_summary_text(
+            total_count=total_count,
+            created_count=len(created),
+            **skipped,
+        ),
+        "items": created_items,
         "link_check_queued": link_check_queued,
     }
 
