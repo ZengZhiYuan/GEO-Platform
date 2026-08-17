@@ -1,7 +1,7 @@
 # GEO-Platform 数据库 ER 图
 
-> 基线 schema 参考 `docs/geo-platform_schema.sql`；当前迁移 head 为 `geo_monitoring_0042`（2026-08-11），本图以当前模型和迁移为准。
-> Observation 事实矩阵（`geo_observation` 及其子表）为 SegmentIdBaseModel：ID 由 `geo_id_segment` 分配段号，表间**逻辑关联（无外键）**，图中以 `logical only` 标注。作品引用追踪两表继承通用 BaseModel，当前同样以逻辑 ID 关系关联，不声明数据库外键。
+> 基线 schema 参考 `docs/geo-platform_schema.sql`；当前迁移 head 为 `geo_monitoring_0045`（2026-08-17），本图以当前模型和迁移为准。
+> Observation 事实矩阵（`geo_observation` 及其子表）为 SegmentIdBaseModel：ID 由 `geo_id_segment` 分配段号，表间**逻辑关联（无外键）**，图中以 `logical only` 标注。作品引用追踪状态/事件表继承通用 BaseModel；其中 `geo_work_citation_work_projection_state.work_id` 声明了指向 `geo_tracked_work.id` 的**物理外键**，其余作品引用追踪 ID 关系仍为逻辑关联（无外键）。
 
 ```mermaid
 erDiagram
@@ -132,7 +132,7 @@ erDiagram
     bigint id PK
     bigint project_id "logical only"
     bigint run_id "logical only"
-    string status
+    string status "pending/dispatched/running/completed/stale/failed（0045 新增 dispatched）"
     int projection_version
     int source_fact_schema_version "nullable"
     timestamptz source_integrity_checked_at "nullable"
@@ -140,9 +140,51 @@ erDiagram
     string dispatch_token "nullable"
     timestamptz lease_until "nullable"
     int attempt_count
+    timestamptz next_retry_at "nullable，0045 新增"
     int projected_event_count
     string error_code "nullable"
     timestamptz processed_at "nullable"
+  }
+  GEO_WORK_CITATION_WORK_PROJECTION_STATE {
+    bigint id PK
+    bigint project_id "logical only"
+    bigint work_id "物理外键 FK -> geo_tracked_work.id；UNIQUE"
+    string operation "rebuild/purge"
+    string request_reason
+    int priority "1/2/3"
+    string status "pending/dispatched/running/completed/stale/failed"
+    int requested_generation
+    int completed_generation "<= requested_generation"
+    timestamptz window_start_at
+    timestamptz requested_at
+    int projection_version
+    timestamptz dispatch_not_before "nullable"
+    string dispatch_token "nullable"
+    timestamptz lease_until "nullable"
+    int attempt_count
+    timestamptz next_retry_at "nullable"
+    int projected_event_count
+    timestamptz coverage_start_at "nullable"
+    int source_generation_snapshot "nullable"
+    timestamptz processed_at "nullable"
+    timestamptz completed_at "nullable"
+    string error_code "nullable"
+  }
+  GEO_WORK_CITATION_PROJECT_PROJECTION_STATE {
+    bigint id PK
+    bigint project_id "逻辑关系；UNIQUE"
+    int source_generation
+    boolean run_barrier_active
+    bigint run_barrier_run_state_id "逻辑关系 -> geo_work_citation_projection_state.id"
+    string run_barrier_token "nullable"
+    timestamptz run_barrier_lease_until "nullable"
+    timestamptz last_maintenance_at "nullable"
+    string maintenance_token "nullable"
+    timestamptz maintenance_lease_until "nullable"
+    timestamptz run_cursor_completed_at "nullable"
+    bigint run_cursor_id "nullable"
+    bigint work_cursor_id "nullable"
+    timestamptz reconcile_watermark_at "nullable"
   }
   GEO_ID_SEGMENT {
     string biz_tag PK
@@ -229,6 +271,11 @@ erDiagram
   GEO_TRACKED_WORK ||--o{ GEO_WORK_CITATION_DAILY : "逻辑关系（无外键）：geo_work_citation_daily.work_id"
   GEO_MONITOR_RUN ||--o{ GEO_WORK_CITATION_PROJECTION_STATE : "逻辑关系（无外键）：geo_work_citation_projection_state.run_id"
 
+  GEO_TRACKED_WORK ||--o{ GEO_WORK_CITATION_WORK_PROJECTION_STATE : "物理外键：geo_work_citation_work_projection_state.work_id -> geo_tracked_work.id"
+  GEO_MONITOR_PROJECT ||--o{ GEO_WORK_CITATION_WORK_PROJECTION_STATE : "逻辑关系（无外键）：geo_work_citation_work_projection_state.project_id"
+  GEO_MONITOR_PROJECT ||--o{ GEO_WORK_CITATION_PROJECT_PROJECTION_STATE : "逻辑关系（无外键）：geo_work_citation_project_projection_state.project_id"
+  GEO_WORK_CITATION_PROJECT_PROJECTION_STATE }o..o| GEO_WORK_CITATION_PROJECTION_STATE : "逻辑关系（无外键）：run_barrier_run_state_id -> geo_work_citation_projection_state.id"
+
   GEO_MONITOR_RUN ||--o{ GEO_OBSERVATION : "逻辑关系（无外键）：geo_observation.run_id"
   GEO_MONITOR_PROJECT ||--o{ GEO_OBSERVATION : "逻辑关系（无外键）：geo_observation.project_id"
   GEO_PROMPT ||--o{ GEO_OBSERVATION : "逻辑关系（无外键）：geo_observation.prompt_id"
@@ -249,6 +296,8 @@ erDiagram
   GEO_MONITOR_RUN ||--o{ GEO_PLATFORM_INSIGHT : "逻辑关系（无外键）：geo_platform_insight.run_id"
 ```
 
-作品与引用事实之间没有持久化关联表：读取时按相同的 `url_match_version` 和 `url_match_hash` 精确匹配，别名类型标识 submitted、redirect 或 canonical 命中来源。`geo_monitoring_0041` 创建 `geo_tracked_work` 与 `geo_tracked_work_url_alias`，`geo_monitoring_0042` 调整链接复查索引以兼容 PostgreSQL 与 SQLite。
+作品与引用事实之间没有持久化关联表：读取时按相同的 `url_match_version` 和 `url_match_hash` 精确匹配，别名类型标识 submitted、redirect 或 canonical 命中来源。`geo_monitoring_0041` 创建 `geo_tracked_work` 与 `geo_tracked_work_url_alias`，`geo_monitoring_0042` 调整链接复查索引以兼容 PostgreSQL 与 SQLite；`geo_monitoring_0045` 新增 `geo_work_citation_work_projection_state`（作品级投影请求控制面）与 `geo_work_citation_project_projection_state`（项目级输入校验代际 / P0 屏障 / 维护断点），并为 `geo_work_citation_projection_state` 增加 `next_retry_at` 与 `dispatched` 状态。0045 不写入 `geo_monitor_schedule` 行：60 秒兜底扫描与每日 04:00 维护由 worker 内调度完成。
+
+投影写入业务事务统一按升序加锁，避免跨表死锁：`geo_tracked_work` → 对应 `geo_work_citation_work_projection_state` / `geo_work_citation_projection_state` → `geo_work_citation_event` → `geo_work_citation_daily`。
 
 接口与读取口径见 [作品引用追踪前端对接接口文档.md](作品引用追踪前端对接接口文档.md) 和 [数据流转说明.md](数据流转说明.md)。
