@@ -4,7 +4,7 @@
     verified against ops/link-check-proxy/upstream.lock.json.
 
 .DESCRIPTION
-    Repeatable, fail-fast import pipeline:
+    Windows-only, repeatable, fail-fast import pipeline:
 
       1. Read upstream.lock.json (repository, commit, archive_url, archive_sha256).
       2. Download the GitHub codeload tarball into a fresh temp directory.
@@ -15,13 +15,21 @@
          separator). The full-archive SHA-256 pin makes the payload trusted; the
          name checks are a second, independent guard against a crafted archive.
       5. Extract (strip the single archive root directory) and sync into fork/.
-         fork/ is cleared first for repeatability; PATCHES.md - the fork's own
-         patch ledger - is preserved. .git is never copied.
+         Sync stages the tree in a sibling directory first, verifies it, then
+         swaps via same-volume rename: a failure before the final swap leaves
+         the previous fork/ baseline intact (a stray .import-staging-* dir may
+         remain after a hard failure and is safe to delete). PATCHES.md - the
+         fork's own patch ledger - is preserved. .git is never copied.
       6. Verify baseline markers (LICENSE.txt, go.mod, go.sum, pkg/smokescreen/
-         smokescreen.go, vendor/ tree) and absence of .git, then print a
-         manifest hash of the whole fork/ tree (relative path + file hash,
-         sorted) that must be identical across repeated runs.
+         smokescreen.go, vendor/ tree, and the four upstream files that repo
+         .gitignore rules skip - they must be tracked with 'git add -f') and
+         absence of .git, then print a manifest hash of the whole fork/ tree
+         (relative path + file hash, sorted). The manifest is invariant across
+         repeated runs as long as PATCHES.md is unchanged (editing the ledger
+         legitimately shifts it).
 
+    Windows-only: requires %SystemRoot%\System32\tar.exe (libarchive bsdtar);
+    the script fails fast with an explicit message on non-Windows hosts.
     The script never touches ops/link-check-proxy/testdata/.
 #>
 [CmdletBinding()]
@@ -34,13 +42,32 @@ $lockPath   = Join-Path $repoRoot 'ops\link-check-proxy\upstream.lock.json'
 $forkPath   = Join-Path $repoRoot 'ops\link-check-proxy\fork'
 $keptInFork = 'PATCHES.md'   # the fork's patch ledger; preserved across re-imports
 
-# Use the Windows system tar (libarchive). Git-bash GNU tar misparses Windows
-# paths (treats 'C:' as a remote host), so 'tar' on PATH is not reliable here.
-$systemTar = Join-Path $env:SystemRoot 'System32\tar.exe'
-if (-not (Test-Path -LiteralPath $systemTar)) {
-    $systemTar = (Get-Command tar -ErrorAction SilentlyContinue).Source
-    if (-not $systemTar) { throw 'No usable tar executable found.' }
+# Windows-only import: the archive is unpacked with the Windows system tar
+# (libarchive bsdtar at %SystemRoot%\System32\tar.exe). Git-bash GNU tar
+# misparses Windows paths (treats 'C:' as a remote host), so 'tar' on PATH is
+# not reliable. On non-Windows hosts (or if System32\tar.exe is missing) the
+# script fails fast with an explicit message instead of an unrelated error.
+$systemRoot = [System.Environment]::GetEnvironmentVariable('SystemRoot')
+if ([string]::IsNullOrWhiteSpace($systemRoot)) {
+    throw 'Windows-only: %SystemRoot% is not set; System32\tar.exe (libarchive bsdtar) is required. Run this script on Windows or use an equivalent import path.'
 }
+$systemTar = Join-Path $systemRoot 'System32\tar.exe'
+if (-not (Test-Path -LiteralPath $systemTar)) {
+    throw "Windows-only: $systemTar (libarchive bsdtar) not found. Run this script on Windows or use an equivalent import path."
+}
+
+# Baseline markers verified after extraction and again after sync. Includes the
+# four upstream files that repo-root .gitignore rules ('data/', '.vscode/')
+# skip on a plain 'git add' - they ARE upstream content and must be tracked
+# with 'git add -f' (see manifest step; Task 5-8 must keep this convention).
+$baselineMarkers = @(
+    'LICENSE.txt', 'go.mod', 'go.sum',
+    'pkg\smokescreen\smokescreen.go', 'vendor',
+    'vendor\golang.org\x\net\publicsuffix\data\children',
+    'vendor\golang.org\x\net\publicsuffix\data\nodes',
+    'vendor\golang.org\x\net\publicsuffix\data\text',
+    '.vscode\launch.json'
+)
 
 if (-not (Test-Path -LiteralPath $lockPath)) {
     throw "Lock file not found: $lockPath"
@@ -113,30 +140,48 @@ try {
     & $systemTar -xzf $archivePath -C $extractDir --strip-components=1
     if ($LASTEXITCODE -ne 0) { throw 'tar extraction failed.' }
     # NOTE: upstream names its license file LICENSE.txt (verified in archive listing).
-    foreach ($m in @('LICENSE.txt', 'go.mod', 'go.sum', 'pkg\smokescreen\smokescreen.go', 'vendor')) {
+    foreach ($m in $baselineMarkers) {
         if (-not (Test-Path -LiteralPath (Join-Path $extractDir $m))) {
             throw "Extracted tree missing expected baseline marker: $m"
         }
     }
     Write-Host '[import] extraction OK; baseline markers present'
 
-    # --- 5. sync into fork/ (clear first; preserve PATCHES.md) ---------------
-    if (Test-Path -LiteralPath $forkPath) {
-        $keep = Join-Path $forkPath $keptInFork
-        Get-ChildItem -LiteralPath $forkPath -Force |
-            Where-Object { $_.FullName -ne $keep } |
-            Remove-Item -Recurse -Force
+    # --- 5. sync into fork/ (stage first, then swap) --------------------------
+    # Copy into a staging dir as a sibling of fork/ (same volume), verify the
+    # staged tree, and only then replace fork/ via remove+rename. A failure
+    # before the final swap leaves the previous fork/ baseline untouched.
+    $staging = Join-Path (Split-Path -Parent $forkPath) ('.import-staging-' + [guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Path $staging -Force | Out-Null
+        Get-ChildItem -LiteralPath $extractDir -Force |
+            Where-Object { $_.Name -ne '.git' } |
+            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $staging -Recurse -Force }
+        if (Test-Path -LiteralPath (Join-Path $forkPath $keptInFork)) {
+            Copy-Item -LiteralPath (Join-Path $forkPath $keptInFork) -Destination (Join-Path $staging $keptInFork) -Force
+        }
+        foreach ($m in $baselineMarkers) {
+            if (-not (Test-Path -LiteralPath (Join-Path $staging $m))) {
+                throw "Staged tree missing expected baseline marker: $m"
+            }
+        }
+        # swap: remove previous fork/, rename staging -> fork (same volume)
+        if (Test-Path -LiteralPath $forkPath) { Remove-Item -LiteralPath $forkPath -Recurse -Force }
+        Move-Item -LiteralPath $staging -Destination $forkPath
+        $staging = $null   # consumed by the swap
     }
-    else {
-        New-Item -ItemType Directory -Path $forkPath -Force | Out-Null
+    catch {
+        throw "Sync to fork/ failed: $($_.Exception.Message). If the failure happened before the final swap the previous fork/ baseline is intact; if the swap itself failed fork/ may be absent. Re-running the script restores the baseline. A stray .import-staging-* directory (if any) is safe to delete."
     }
-    Get-ChildItem -LiteralPath $extractDir -Force |
-        Where-Object { $_.Name -ne '.git' } |
-        ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $forkPath -Recurse -Force }
+    finally {
+        if ($staging -and (Test-Path -LiteralPath $staging)) {
+            Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
     Write-Host "[import] synced to $forkPath"
 
     # --- 6. verify the fork tree ---------------------------------------------
-    foreach ($m in @('LICENSE.txt', 'go.mod', 'go.sum', 'pkg\smokescreen\smokescreen.go', 'vendor')) {
+    foreach ($m in $baselineMarkers) {
         if (-not (Test-Path -LiteralPath (Join-Path $forkPath $m))) {
             throw "fork/ missing expected baseline marker: $m"
         }
@@ -157,7 +202,7 @@ try {
     $manifestPath = Join-Path $tmpRoot 'manifest.txt'
     $manifest | Set-Content -LiteralPath $manifestPath -Encoding utf8
     $manifestHash = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    Write-Host "[import] fork manifest sha256 (path+content, $($manifest.Count) files): $manifestHash"
+    Write-Host "[import] fork manifest sha256 (path+content, $($manifest.Count) files): $manifestHash  (invariant across re-runs while PATCHES.md is unchanged)"
     Write-Host '[import] IMPORT OK'
 }
 finally {
