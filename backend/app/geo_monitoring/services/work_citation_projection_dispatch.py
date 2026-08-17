@@ -295,6 +295,22 @@ def _collect_dispatches(
                     token=token,
                 )
                 continue
+            if _project_has_selected_works(candidate.project_id, work_candidates):
+                # 本 cycle 预选含同项目 Works（步骤 2 即将认领），同样未排空：
+                # 若此刻派发 RunState，Run Actor 入口复核（同项目活动 Works 为零）
+                # 会被同 cycle 认领的 Works 拦截，Run 停留 dispatched 直到 120 秒
+                # 交付租约过期才重派，期间屏障阻塞全部 Works（容量验收实测全项目
+                # 120 秒停滞）。按设计「Work 排空后的下一次 kick 才将 RunState 置
+                # dispatched」延后派发，本次 kick 只认领 Works。
+                log_projection_event(
+                    logger,
+                    "projection_barrier_wait",
+                    project_id=candidate.project_id,
+                    subject_type="run",
+                    duration_ms=_wait_ms(candidate, now),
+                    token=token,
+                )
+                continue
         else:
             token = uuid4().hex
         if run_claimed >= run_claim_budget:
@@ -570,6 +586,18 @@ def _renew_or_takeover_barrier(
         )
     db.execute(stmt)
     return fresh_token
+
+
+def _project_has_selected_works(project_id: int, work_candidates) -> bool:
+    """本 cycle 预选 Works 中是否含同项目候选（步骤 2 即将认领、尚未在飞）。
+
+    与 ``_project_has_inflight_works`` 互补：在飞检查覆盖既往 cycle 的 Works，
+    本检查覆盖同 cycle 即将认领的 Works，两者并集才是 Run 派发前需要排空的
+    全部在飞集合（设计「排空且有空槽才派发 RunState」）。
+    """
+    return any(
+        candidate.project_id == project_id for candidate in work_candidates
+    )
 
 
 def _project_has_inflight_works(db: Session, project_id: int, now: datetime) -> bool:

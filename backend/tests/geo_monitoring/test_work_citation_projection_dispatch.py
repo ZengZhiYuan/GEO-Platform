@@ -530,6 +530,80 @@ class TestP0Barrier:
         # 排空屏障不占活动槽位：活动数只包含该 Work
         assert _active_count(session_factory, _FROZEN) == 1
 
+    def test_run_not_dispatched_while_same_cycle_works_claimed(
+        self, db, session_factory, monkeypatch
+    ):
+        """排空语义：同项目 Works 与本 cycle 预选并存时，RunState 延后派发。
+
+        设计（Step 2 验收：「同项目有 running Work 时……RunState 保持 pending
+        且不计活动数；Work 排空后的下一次 kick 才将 RunState 置 dispatched」）。
+        实测缺陷：Works 候选在屏障建立前完成预选，同 cycle 认领时排空检查
+        （仅在飞 Works）看不到即将认领的 Works，RunState 被提前派发；Run Actor
+        入口复核（同项目活动 Works 为零）被同 cycle 认领的 Works 拦截，Run 停留
+        dispatched 直到 120 秒交付租约过期才重派，期间屏障阻塞全部 Works
+        （容量验收实测全项目 120 秒停滞）。本测试锁定修复：有同项目 Works 候选
+        时 Run 不派发，排空后的下一次 kick 才派发。
+        """
+        _install_settings(monkeypatch)
+        project = _make_project(db)
+        for index in range(3):
+            work = _make_work(
+                db, project.id, url=f"https://example.com/drain/{index}"
+            )
+            _work_state(db, project.id, work.id, priority=1)
+        _run_state(db, project.id, 9800)
+        db.commit()
+
+        work_sent: list = []
+        dispatched = _dispatch(
+            session_factory,
+            run_sender=_noop_run_sender,
+            work_sender=lambda wid, gen, token: work_sent.append((wid, gen, token)),
+        )
+
+        assert dispatched == 3
+        assert len(work_sent) == 3
+        with session_factory() as s:
+            run_state = s.execute(
+                select(WorkCitationProjectionState).where(
+                    WorkCitationProjectionState.run_id == 9800
+                )
+            ).scalar_one()
+            # RunState 保持 pending（排空语义），屏障已建立等待排空
+            assert run_state.status == "pending"
+            assert run_state.dispatch_token is None
+            project_state = _barrier_state(session_factory, project.id)
+            assert project_state.run_barrier_active is True
+            assert project_state.run_barrier_run_state_id == 9800
+        # 排空屏障不占活动槽位：活动数只包含 3 个 Works
+        assert _active_count(session_factory, _FROZEN) == 3
+
+        # Works 排空（置 completed）后的下一次 kick 才派发 RunState
+        with session_factory() as s:
+            s.execute(
+                update(WorkCitationWorkProjectionState)
+                .where(WorkCitationWorkProjectionState.project_id == project.id)
+                .values(status="completed")
+                .execution_options(synchronize_session=False)
+            )
+            s.commit()
+        run_sent: list = []
+        dispatched = _dispatch(
+            session_factory,
+            run_sender=lambda rid, token: run_sent.append((rid, token)),
+            work_sender=_noop_work_sender,
+        )
+        assert dispatched == 1
+        assert len(run_sent) == 1
+        with session_factory() as s:
+            run_state = s.execute(
+                select(WorkCitationProjectionState).where(
+                    WorkCitationProjectionState.run_id == 9800
+                )
+            ).scalar_one()
+            assert run_state.status == "dispatched"
+            assert run_state.dispatch_token == run_sent[0][1]
+
     def test_barrier_lease_renewed_and_blocks_new_same_project_works(
         self, db, session_factory, monkeypatch
     ):

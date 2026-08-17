@@ -11,11 +11,12 @@ SQLite 可运行：不依赖 PostgreSQL，不连接任何数据库（除 ``_chec
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from app.geo_monitoring.models import MonitorProject, WorkCitationWorkProjectionState
 
@@ -329,3 +330,68 @@ def test_fault_work_ids_pick_is_deterministic_distinct_subset():
     assert picked <= set(ids)
     assert bench._pick_fault_work_ids(ids) == picked
     assert bench._pick_fault_work_ids([]) == set()
+
+
+def test_scenario_env_values_satisfy_settings_constraints():
+    """守卫：_set_scenario_env 设置的场景 env 必须全部通过 Settings() 构造。
+
+    场景 env 与 Settings Field 约束（ge/gt/le 与跨字段模型校验）脱钩时，
+    --execute 在 app 导入阶段即失败（先例：DEBOUNCE=0 违反 ge=1）。本测试
+    不连接任何数据库；结束后还原环境变量并清 settings 缓存。
+    """
+    original_env = os.environ.copy()
+    try:
+        args = bench.parse_args([])  # 场景默认值 = SCENARIO 常量（300/30/8）
+        bench._set_scenario_env(
+            args,
+            "postgresql+psycopg2://test:test@127.0.0.1:55432/geo_capacity_test",
+        )
+        from app.core.config import Settings, get_settings
+
+        get_settings.cache_clear()
+        settings = Settings()
+        # 跨字段模型校验同样成立：P0/P1 预留槽之和必须等于在飞上限
+        assert (
+            settings.WORK_CITATION_PROJECTION_P0_RESERVED_SLOTS
+            + settings.WORK_CITATION_PROJECTION_P1_RESERVED_SLOTS
+            == settings.WORK_CITATION_PROJECTION_MAX_IN_FLIGHT
+        )
+    finally:
+        os.environ.clear()
+        os.environ.update(original_env)
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+
+def test_seed_capacity_data_respects_run_prompt_platform_uniqueness(
+    db, session_factory
+):
+    """守卫：种子事实形态必须满足 uq_geo_observation_run_prompt_platform。
+
+    Observation 是 Run × Prompt × Platform 唯一回答事实（一个 run 只有一条
+    observation），300 件作品的 30 天窗口事实由该回答的 300 条引用承载，与
+    真实采集形态一致。此前形态（每件作品一条 observation 共用一个 run）在
+    真实 PostgreSQL 与 SQLite 上都触发 UniqueViolation（真实运行证据）。
+    """
+    from app.geo_monitoring.models import TrackedWork
+    from app.geo_monitoring.observation_models import Observation
+
+    args = bench.parse_args([])  # 场景默认 300 件作品
+    seeded = bench._seed_capacity_data(session_factory, args)
+    assert len(seeded["work_ids"]) == args.works
+    assert seeded["expected_events"] == args.works + args.works // 10
+    with session_factory() as s:
+        # 每个 run 下 observation 必须恰为 1 条（同一 prompt × platform）
+        run_counts = s.execute(
+            select(Observation.run_id, func.count()).group_by(Observation.run_id)
+        ).all()
+        assert run_counts, "种子必须写入 observation"
+        assert all(count == 1 for _run_id, count in run_counts), run_counts
+        # tenant 必须非空：投影事件 staging 表 tenant_id NOT NULL（真实 PG 证据）
+        null_tenant = s.scalar(
+            select(func.count())
+            .select_from(TrackedWork)
+            .where(TrackedWork.tenant_id.is_(None))
+        )
+        assert null_tenant == 0, "种子作品 tenant_id 必须非空"

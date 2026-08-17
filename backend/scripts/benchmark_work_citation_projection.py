@@ -381,7 +381,8 @@ def _set_scenario_env(args: argparse.Namespace, database_url: str) -> None:
     )
     os.environ["WORK_CITATION_PROJECTION_P0_RESERVED_SLOTS"] = "1"
     os.environ["WORK_CITATION_WORK_BACKFILL_DAYS"] = str(args.backfill_days)
-    os.environ["WORK_CITATION_NEW_WORK_DEBOUNCE_SECONDS"] = "0"  # link-check 完成即派发
+    # Settings 约束 ge=1（0 非法）；1 秒即近似「link-check 完成即派发」
+    os.environ["WORK_CITATION_NEW_WORK_DEBOUNCE_SECONDS"] = "1"
     os.environ["WORK_CITATION_PROJECTION_LOCK_TIMEOUT_SECONDS"] = "5"
     os.environ["WORK_CITATION_PROJECTION_STATEMENT_TIMEOUT_SECONDS"] = "30"
     os.environ["WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS"] = "120"
@@ -511,13 +512,12 @@ def _seed_capacity_data(factory, args: argparse.Namespace) -> dict:
 
         run_historical = _make_run("CAP-HIST", historical_completed_at)
         works: list[TrackedWork] = []
-        obs_serial = 8100300000
-        cite_serial = 8200300000
         for index in range(args.works):
             key = build_citation_url_match_key(f"https://benchmark.example.com/{index}")
             assert key is not None
             work = TrackedWork(
                 project_id=project.id,
+                tenant_id=1,  # staging 事件表 tenant_id NOT NULL（与既有契约测试约定一致）
                 title=f"容量作品 {index}",
                 source_url=key.normalized_url,
                 normalized_url=key.normalized_url,
@@ -531,6 +531,7 @@ def _seed_capacity_data(factory, args: argparse.Namespace) -> dict:
             db.add(
                 TrackedWorkUrlAlias(
                     project_id=project.id,
+                    tenant_id=1,
                     work_id=work.id,
                     alias_type="submitted",
                     url=key.normalized_url,
@@ -540,61 +541,71 @@ def _seed_capacity_data(factory, args: argparse.Namespace) -> dict:
                     discovered_at=historical_completed_at - timedelta(days=1),
                 )
             )
-            obs_serial += 1
+
+        # 事实 id 必须落在 12 位区间（ck_geo_observation_id_range /
+        # ck_geo_observation_citation_id_range 均为 100000000000..999999999999）；
+        # 81/82 前缀保留观察/引用的既有分段意图。
+        # Observation 是 Run × Prompt × Platform 唯一回答事实
+        # （uq_geo_observation_run_prompt_platform）：一个 run 只有一条
+        # observation，300 件作品的 30 天窗口事实由该回答的 300 条引用承载，
+        # 与真实采集形态一致（此前每件作品一条 observation 触发 UniqueViolation）。
+        obs_historical = Observation(
+            id=810000000000,
+            project_id=project.id,
+            run_id=run_historical.id,
+            prompt_id=prompt.id,
+            platform_code="qwen_web",
+            status="success",
+            is_valid=True,
+            contains_brand=True,
+            collected_at=historical_completed_at - timedelta(hours=1),
+        )
+        db.add(obs_historical)
+        db.flush()
+        cite_serial = 820000000000
+        for citation_no, work in enumerate(works, start=1):
             cite_serial += 1
-            obs = Observation(
-                id=obs_serial,
-                project_id=project.id,
-                run_id=run_historical.id,
-                prompt_id=prompt.id,
-                platform_code="qwen_web",
-                status="success",
-                is_valid=True,
-                contains_brand=True,
-                collected_at=historical_completed_at - timedelta(hours=1),
-            )
-            db.add(obs)
-            db.flush()
             db.add(
                 ObservationCitation(
                     id=cite_serial,
-                    observation_id=obs.id,
-                    citation_no=1,
-                    url=key.normalized_url,
-                    normalized_url=key.normalized_url,
-                    url_match_version=key.version,
-                    url_match_hash=key.sha256,
+                    observation_id=obs_historical.id,
+                    citation_no=citation_no,  # 回答内引用序号（observation 内唯一）
+                    url=work.normalized_url,
+                    normalized_url=work.normalized_url,
+                    url_match_version=work.url_match_version,
+                    url_match_hash=work.url_match_hash,
                     is_citation=True,
                 )
             )
 
-        # P0 Run：命中 i % 10 == 0 的 30 件作品（与工作通道同源但窗口外，不重复）
+        # P0 Run：命中 i % 10 == 0 的 30 件作品（与工作通道同源但窗口外，不重复；
+        # 同样遵守一个 run 一条 observation 的唯一约束，30 条引用承载窗口外事实）
         run_p0 = _make_run("CAP-P0", p0_completed_at)
-        p0_obs_serial = 8100400000
-        p0_cite_serial = 8200400000
+        obs_p0 = Observation(
+            id=810100000000,
+            project_id=project.id,
+            run_id=run_p0.id,
+            prompt_id=prompt.id,
+            platform_code="qwen_web",
+            status="success",
+            is_valid=True,
+            contains_brand=True,
+            collected_at=p0_completed_at - timedelta(minutes=5),
+        )
+        db.add(obs_p0)
+        db.flush()
+        p0_cite_serial = 820100000000
+        p0_citation_no = 0
         for index, work in enumerate(works):
             if index % 10 != 0:
                 continue
-            p0_obs_serial += 1
             p0_cite_serial += 1
-            obs = Observation(
-                id=p0_obs_serial,
-                project_id=project.id,
-                run_id=run_p0.id,
-                prompt_id=prompt.id,
-                platform_code="qwen_web",
-                status="success",
-                is_valid=True,
-                contains_brand=True,
-                collected_at=p0_completed_at - timedelta(minutes=5),
-            )
-            db.add(obs)
-            db.flush()
+            p0_citation_no += 1
             db.add(
                 ObservationCitation(
                     id=p0_cite_serial,
-                    observation_id=obs.id,
-                    citation_no=1,
+                    observation_id=obs_p0.id,
+                    citation_no=p0_citation_no,  # 回答内引用序号（observation 内唯一）
                     url=work.normalized_url,
                     normalized_url=work.normalized_url,
                     url_match_version=work.url_match_version,
