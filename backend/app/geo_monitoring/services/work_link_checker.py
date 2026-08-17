@@ -41,6 +41,11 @@ from app.geo_monitoring.models import (
     WorkCitationWorkProjectionState,
 )
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
+from app.geo_monitoring.services.work_link_proxy_deadline import (
+    DEADLINE_HEADER_NAME,
+    build_proxy_deadline_header,
+    load_deadline_key_ring,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -378,28 +383,52 @@ def extract_html_metadata(
 
 
 def fetch_work_page(url: str) -> WorkLinkFetchResult:
-    """通过受控代理抓取，禁止自动跳转并逐跳重新校验 URL/DNS。"""
+    """通过受控代理抓取，禁止自动跳转并逐跳重新校验 URL/DNS。
+
+    一次验活对应一个签名 deadline 头（设计 §6.1/§6.2）：密钥环加载、签名与
+    10 秒单调时钟预算在开始时各生成一次，全部跳转复用同一个
+    ``httpx.Proxy``；代理按签名绝对截止时间执行硬时限，应用侧每跳把 HTTPX
+    单操作 timeout 收紧到剩余预算以内。密钥文件缺失/非法或能力声明缺失时
+    fail closed，不构造 Client。
+    """
     settings = get_settings()
     if not settings.WORK_TRACKING_LINK_CHECK_PROXY_URL:
         raise RuntimeError("作品链接检查未配置受控出网代理")
     if not settings.WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF:
         raise RuntimeError("作品链接检查代理未声明具备 SSRF 与 DNS rebinding 防护")
+    if not settings.WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT:
+        raise RuntimeError("作品链接检查代理未声明具备硬超时能力")
     current = url
     redirects: list[str] = []
     timeout_seconds = settings.WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS
-    deadline = monotonic() + timeout_seconds
-    timeout = httpx.Timeout(timeout_seconds)
+    app_deadline = monotonic() + timeout_seconds
+    key_ring = load_deadline_key_ring(
+        settings.WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE
+    )
+    proxy_header = build_proxy_deadline_header(key_ring)
+    proxy = httpx.Proxy(
+        settings.WORK_TRACKING_LINK_CHECK_PROXY_URL,
+        headers={DEADLINE_HEADER_NAME: proxy_header},
+    )
+    if app_deadline - monotonic() <= 0:
+        raise TimeoutError("作品链接检查超过总时限")
+    target_headers = {"User-Agent": "GEO-Platform-WorkLinkChecker/1.0"}
     with httpx.Client(
-        proxy=settings.WORK_TRACKING_LINK_CHECK_PROXY_URL,
-        timeout=timeout,
+        proxy=proxy,
+        timeout=None,
         follow_redirects=False,
-        headers={"User-Agent": "GEO-Platform-WorkLinkChecker/1.0"},
+        headers=target_headers,
     ) as client:
         for _ in range(settings.WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS + 1):
-            _raise_if_total_deadline_exceeded(deadline)
+            _raise_if_total_deadline_exceeded(app_deadline)
             validate_public_http_url(current, resolve_dns=False)
-            with client.stream("GET", current) as response:
-                _raise_if_total_deadline_exceeded(deadline)
+            remaining = app_deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError("作品链接检查超过总时限")
+            with client.stream(
+                "GET", current, timeout=httpx.Timeout(remaining)
+            ) as response:
+                _raise_if_total_deadline_exceeded(app_deadline)
                 if response.status_code in {301, 302, 303, 307, 308}:
                     location = response.headers.get("location")
                     if not location:
@@ -416,7 +445,7 @@ def fetch_work_page(url: str) -> WorkLinkFetchResult:
                 chunks: list[bytes] = []
                 size = 0
                 for chunk in response.iter_bytes():
-                    _raise_if_total_deadline_exceeded(deadline)
+                    _raise_if_total_deadline_exceeded(app_deadline)
                     size += len(chunk)
                     if size > settings.WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES:
                         raise ValueError("网页响应超过大小限制")

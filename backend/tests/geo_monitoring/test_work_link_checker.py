@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import json
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -20,6 +22,10 @@ from app.geo_monitoring.services.work_link_checker import (
     validate_public_http_url,
 )
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
+from app.geo_monitoring.services.work_link_proxy_deadline import (
+    DEADLINE_HEADER_NAME,
+    DeadlineKeyRingError,
+)
 from app.geo_monitoring.models import DomainSourceType, TrackedWork, TrackedWorkUrlAlias
 
 
@@ -151,7 +157,50 @@ def test_link_checker_rejects_ip_literals_and_non_standard_ports() -> None:
         )
 
 
-def test_fetch_work_page_enforces_total_wall_clock_deadline(monkeypatch) -> None:
+def _write_deadline_keys_file(tmp_path) -> str:
+    """写入满足设计 §6.4 的测试密钥环文件（无填充 Base64URL、恰好 32 字节）。"""
+    secret = base64.urlsafe_b64encode(b"k" * 32).decode("ascii").rstrip("=")
+    path = tmp_path / "deadline_keys.json"
+    path.write_text(
+        json.dumps({"active_key_id": "test-key", "keys": {"test-key": secret}}),
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+def _fetch_settings(tmp_path, **overrides) -> SimpleNamespace:
+    """fetch_work_page 的完整测试设置（含能力声明与签名密钥文件）。"""
+    values = {
+        "WORK_TRACKING_LINK_CHECK_PROXY_URL": "http://proxy.example:8080",
+        "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF": True,
+        "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT": True,
+        "WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE": _write_deadline_keys_file(
+            tmp_path
+        ),
+        "WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS": 10,
+        "WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS": 0,
+        "WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES": 1024,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _step_clock(values: list[float]):
+    """单调时钟 fake：按注入序列返回并推进，到末值后保持（时钟单调不减）。"""
+    state = {"index": 0}
+
+    def clock() -> float:
+        value = values[state["index"]]
+        if state["index"] < len(values) - 1:
+            state["index"] += 1
+        return value
+
+    return clock
+
+
+def test_fetch_work_page_enforces_total_wall_clock_deadline(
+    monkeypatch, tmp_path
+) -> None:
     from app.geo_monitoring.services import work_link_checker
 
     class FakeResponse:
@@ -178,13 +227,17 @@ def test_fetch_work_page_enforces_total_wall_clock_deadline(monkeypatch) -> None
         def __exit__(self, *_args):
             return False
 
-        def stream(self, *_args):
+        def stream(self, *_args, **_kwargs):
             return FakeResponse()
 
     ticks = iter((0.0, 1.0, 2.0, 11.0))
     settings = SimpleNamespace(
         WORK_TRACKING_LINK_CHECK_PROXY_URL="http://proxy.example:8080",
         WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE=_write_deadline_keys_file(
+            tmp_path
+        ),
         WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS=10,
         WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=0,
         WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES=1024,
@@ -204,7 +257,9 @@ def test_fetch_work_page_enforces_total_wall_clock_deadline(monkeypatch) -> None
         work_link_checker.fetch_work_page("https://example.com/article")
 
 
-def test_fetch_work_page_delegates_dns_and_rebinding_checks_to_proxy(monkeypatch) -> None:
+def test_fetch_work_page_delegates_dns_and_rebinding_checks_to_proxy(
+    monkeypatch, tmp_path
+) -> None:
     """受控代理负责 DNS；Worker 本地校验不得再执行不可控时长的解析。"""
     from app.geo_monitoring.services import work_link_checker
 
@@ -231,12 +286,16 @@ def test_fetch_work_page_delegates_dns_and_rebinding_checks_to_proxy(monkeypatch
         def __exit__(self, *_args):
             return False
 
-        def stream(self, *_args):
+        def stream(self, *_args, **_kwargs):
             return FakeResponse()
 
     settings = SimpleNamespace(
         WORK_TRACKING_LINK_CHECK_PROXY_URL="http://proxy.example:8080",
         WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE=_write_deadline_keys_file(
+            tmp_path
+        ),
         WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS=10,
         WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=0,
         WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES=1024,
@@ -256,6 +315,283 @@ def test_fetch_work_page_delegates_dns_and_rebinding_checks_to_proxy(monkeypatch
     result = work_link_checker.fetch_work_page("https://example.com/article")
 
     assert result.status_code == 200
+
+
+def test_fetch_work_page_builds_one_signed_proxy_header_reused_across_redirects(
+    monkeypatch, tmp_path
+) -> None:
+    """一次验活 = 一次密钥加载 + 一次 check_id + 一个 Proxy/一个 Client。
+
+    全部跳转复用同一签名头；内部头只出现在 ``httpx.Proxy.headers``，
+    不得泄漏到目标请求头。
+    """
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = _fetch_settings(tmp_path, WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=2)
+    captured = {"loads": 0, "builds": 0, "proxies": [], "clients": []}
+    real_load = work_link_checker.load_deadline_key_ring
+    real_build = work_link_checker.build_proxy_deadline_header
+
+    def counting_load(path):
+        captured["loads"] += 1
+        return real_load(path)
+
+    def counting_build(key_ring, **kwargs):
+        captured["builds"] += 1
+        return real_build(key_ring, **kwargs)
+
+    class FakeProxy:
+        def __init__(self, url, *, headers):
+            captured["proxies"].append(
+                {"proxy": self, "url": url, "headers": headers}
+            )
+
+    class RedirectResponse:
+        status_code = 302
+        headers = {"location": "https://example.com/redirected"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def iter_bytes(self):
+            return iter(())
+
+    class FinalResponse:
+        status_code = 200
+        headers = {"content-type": "text/html"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def iter_bytes(self):
+            yield b"ok"
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["clients"].append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def stream(self, *_args, **_kwargs):
+            if _args[1].endswith("/redirected"):
+                return FinalResponse()
+            return RedirectResponse()
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+    monkeypatch.setattr(work_link_checker.httpx, "Proxy", FakeProxy)
+    monkeypatch.setattr(work_link_checker, "load_deadline_key_ring", counting_load)
+    monkeypatch.setattr(
+        work_link_checker, "build_proxy_deadline_header", counting_build
+    )
+    monkeypatch.setattr(work_link_checker, "monotonic", _step_clock([0.0, 1.0, 6.5]))
+    monkeypatch.setattr(
+        work_link_checker,
+        "validate_public_http_url",
+        lambda _url, **_kwargs: None,
+    )
+
+    result = work_link_checker.fetch_work_page("https://example.com/article")
+
+    assert result.status_code == 200
+    assert result.redirect_urls == ("https://example.com/redirected",)
+    assert captured["loads"] == 1
+    assert captured["builds"] == 1
+    assert len(captured["proxies"]) == 1
+    assert len(captured["clients"]) == 1
+    proxy_kwargs = captured["proxies"][0]
+    assert proxy_kwargs["url"] == settings.WORK_TRACKING_LINK_CHECK_PROXY_URL
+    # Client 必须绑定同一个 Proxy 实例（内部头只随 Proxy 传递）
+    assert captured["clients"][0]["proxy"] is proxy_kwargs["proxy"]
+    header_value = proxy_kwargs["headers"][DEADLINE_HEADER_NAME]
+    fields = header_value.split(";")
+    assert fields[0] == "v1"
+    assert len(fields) == 5
+    assert len(fields[2]) == 32
+    assert len(fields[4]) == 64 and set(fields[4]) <= set("0123456789abcdef")
+    # 内部头不得出现在目标请求头
+    assert DEADLINE_HEADER_NAME not in captured["clients"][0]["headers"]
+
+
+def test_fetch_work_page_tightens_each_hop_timeout_to_remaining_budget(
+    monkeypatch, tmp_path
+) -> None:
+    """第一跳消耗预算后，后续跳转只能使用原剩余预算（单操作 timeout 收紧）。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = _fetch_settings(tmp_path, WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=2)
+    hop_timeouts: list[float] = []
+
+    class RedirectResponse:
+        status_code = 302
+        headers = {"location": "https://example.com/redirected"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def iter_bytes(self):
+            return iter(())
+
+    class FinalResponse:
+        status_code = 200
+        headers = {"content-type": "text/html"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def iter_bytes(self):
+            yield b"ok"
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def stream(self, *_args, **_kwargs):
+            hop_timeouts.append(_kwargs["timeout"].connect)
+            if _args[1].endswith("/redirected"):
+                return FinalResponse()
+            return RedirectResponse()
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+    monkeypatch.setattr(work_link_checker, "monotonic", _step_clock([0.0, 1.0, 6.5]))
+    monkeypatch.setattr(
+        work_link_checker,
+        "validate_public_http_url",
+        lambda _url, **_kwargs: None,
+    )
+
+    result = work_link_checker.fetch_work_page("https://example.com/article")
+
+    assert result.status_code == 200
+    assert len(hop_timeouts) == 2
+    assert hop_timeouts[0] <= 9.0
+    assert hop_timeouts[1] <= 3.5
+
+
+def test_fetch_work_page_fails_closed_when_budget_exhausted_before_request(
+    monkeypatch, tmp_path
+) -> None:
+    """总预算在发起任何请求前耗尽：fail closed，Client 不得构造。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = _fetch_settings(tmp_path)
+    constructed: list[bool] = []
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            constructed.append(True)
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+    monkeypatch.setattr(work_link_checker, "monotonic", _step_clock([0.0, 11.0]))
+
+    with pytest.raises(TimeoutError, match="总时限"):
+        work_link_checker.fetch_work_page("https://example.com/article")
+    assert constructed == []
+
+
+def test_fetch_work_page_fails_closed_when_hard_timeout_not_declared(
+    monkeypatch, tmp_path
+) -> None:
+    """代理未声明硬超时能力：fail closed，Client 不得构造。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = _fetch_settings(
+        tmp_path, WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=False
+    )
+    constructed: list[bool] = []
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            constructed.append(True)
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+
+    with pytest.raises(RuntimeError, match="硬超时"):
+        work_link_checker.fetch_work_page("https://example.com/article")
+    assert constructed == []
+
+
+def test_fetch_work_page_fails_closed_when_deadline_keys_file_missing(
+    monkeypatch, tmp_path
+) -> None:
+    """密钥文件缺失：fail closed，Client 不得构造。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = _fetch_settings(
+        tmp_path,
+        WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE=str(
+            tmp_path / "missing_keys.json"
+        ),
+    )
+    constructed: list[bool] = []
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            constructed.append(True)
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+
+    with pytest.raises(DeadlineKeyRingError, match="not readable"):
+        work_link_checker.fetch_work_page("https://example.com/article")
+    assert constructed == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not-json",
+        '{"active_key_id": "k", "keys": {"k": "x"}}',
+    ],
+)
+def test_fetch_work_page_fails_closed_when_deadline_keys_invalid(
+    monkeypatch, tmp_path, content: str
+) -> None:
+    """密钥文件内容非法：fail closed，Client 不得构造。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    bad_path = tmp_path / "bad_keys.json"
+    bad_path.write_text(content, encoding="utf-8")
+    settings = _fetch_settings(
+        tmp_path, WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE=str(bad_path)
+    )
+    constructed: list[bool] = []
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            constructed.append(True)
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+
+    with pytest.raises(DeadlineKeyRingError):
+        work_link_checker.fetch_work_page("https://example.com/article")
+    assert constructed == []
 
 
 def test_extract_html_metadata_uses_deterministic_priority() -> None:
