@@ -388,8 +388,8 @@ def fetch_work_page(url: str) -> WorkLinkFetchResult:
     一次验活对应一个签名 deadline 头（设计 §6.1/§6.2）：密钥环加载、签名与
     10 秒单调时钟预算在开始时各生成一次，全部跳转复用同一个
     ``httpx.Proxy``；代理按签名绝对截止时间执行硬时限，应用侧每跳把 HTTPX
-    单操作 timeout 收紧到剩余预算以内。密钥文件缺失/非法或能力声明缺失时
-    fail closed，不构造 Client。
+    单操作 timeout 收紧到剩余预算以内。密钥文件未配置/缺失/非法或能力声明
+    缺失时 fail closed，不构造 Client。
     """
     settings = get_settings()
     if not settings.WORK_TRACKING_LINK_CHECK_PROXY_URL:
@@ -398,6 +398,8 @@ def fetch_work_page(url: str) -> WorkLinkFetchResult:
         raise RuntimeError("作品链接检查代理未声明具备 SSRF 与 DNS rebinding 防护")
     if not settings.WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT:
         raise RuntimeError("作品链接检查代理未声明具备硬超时能力")
+    if not settings.WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE:
+        raise RuntimeError("作品链接检查未配置签名密钥文件")
     current = url
     redirects: list[str] = []
     timeout_seconds = settings.WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS

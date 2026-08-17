@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -230,7 +231,6 @@ def test_fetch_work_page_enforces_total_wall_clock_deadline(
         def stream(self, *_args, **_kwargs):
             return FakeResponse()
 
-    ticks = iter((0.0, 1.0, 2.0, 11.0))
     settings = SimpleNamespace(
         WORK_TRACKING_LINK_CHECK_PROXY_URL="http://proxy.example:8080",
         WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
@@ -245,7 +245,7 @@ def test_fetch_work_page_enforces_total_wall_clock_deadline(
     monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
     monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
     monkeypatch.setattr(
-        work_link_checker, "monotonic", lambda: next(ticks), raising=False
+        work_link_checker, "monotonic", _step_clock([0.0, 1.0, 2.0, 11.0])
     )
     monkeypatch.setattr(
         work_link_checker,
@@ -394,7 +394,7 @@ def test_fetch_work_page_builds_one_signed_proxy_header_reused_across_redirects(
     monkeypatch.setattr(
         work_link_checker, "build_proxy_deadline_header", counting_build
     )
-    monkeypatch.setattr(work_link_checker, "monotonic", _step_clock([0.0, 1.0, 6.5]))
+    monkeypatch.setattr(work_link_checker, "monotonic", _step_clock([0.0, 1.0, 1.0, 1.0, 6.5]))
     monkeypatch.setattr(
         work_link_checker,
         "validate_public_http_url",
@@ -419,6 +419,9 @@ def test_fetch_work_page_builds_one_signed_proxy_header_reused_across_redirects(
     assert len(fields) == 5
     assert len(fields[2]) == 32
     assert len(fields[4]) == 64 and set(fields[4]) <= set("0123456789abcdef")
+    # deadline_epoch_ms 是代理硬时限的裁决字段：当前墙钟 + 8000ms
+    now_ms = int(time.time() * 1000)
+    assert now_ms + 7_900 <= int(fields[3]) <= now_ms + 8_100
     # 内部头不得出现在目标请求头
     assert DEADLINE_HEADER_NAME not in captured["clients"][0]["headers"]
 
@@ -476,7 +479,15 @@ def test_fetch_work_page_tightens_each_hop_timeout_to_remaining_budget(
 
     monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
     monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
-    monkeypatch.setattr(work_link_checker, "monotonic", _step_clock([0.0, 1.0, 6.5]))
+    # 调用序列：app_deadline(0.0) → Client 前预算检查(1.0) → 首跳 _raise(1.0)
+    # → 首跳 remaining(1.0，timeout=9.0s) → 次跳 _raise/remaining(6.5，3.5s)；
+    # 首跳 remaining 必须在 1.0 处计算，否则无法区分「正确收紧」与
+    # 「首跳预算被凭空扣掉 5.5s」的错误实现
+    monkeypatch.setattr(
+        work_link_checker,
+        "monotonic",
+        _step_clock([0.0, 1.0, 1.0, 1.0, 6.5]),
+    )
     monkeypatch.setattr(
         work_link_checker,
         "validate_public_http_url",
@@ -487,8 +498,64 @@ def test_fetch_work_page_tightens_each_hop_timeout_to_remaining_budget(
 
     assert result.status_code == 200
     assert len(hop_timeouts) == 2
-    assert hop_timeouts[0] <= 9.0
-    assert hop_timeouts[1] <= 3.5
+    assert hop_timeouts[0] == pytest.approx(9.0)
+    assert hop_timeouts[1] == pytest.approx(3.5)
+    assert hop_timeouts[1] < hop_timeouts[0]
+
+
+def test_fetch_work_page_enforces_deadline_mid_stream(monkeypatch, tmp_path) -> None:
+    """响应流读取中途耗尽预算（慢速滴灌）：chunk 循环内仍强制总时限。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = _fetch_settings(tmp_path)
+    hop_timeouts: list[float] = []
+
+    class FakeResponse:
+        status_code = 200
+        headers = {"content-type": "text/html"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def iter_bytes(self):
+            yield b"first"
+            yield b"second"
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def stream(self, *_args, **_kwargs):
+            hop_timeouts.append(_kwargs["timeout"].connect)
+            return FakeResponse()
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+    # 预算检查与首跳 remaining 均在 1.0 处通过（stream timeout=9s），
+    # 首个 chunk 读取时时钟跳到 11.0，只能由 chunk 循环内的聚合检查拦截
+    monkeypatch.setattr(
+        work_link_checker,
+        "monotonic",
+        _step_clock([0.0, 1.0, 1.0, 1.0, 1.0, 11.0]),
+    )
+    monkeypatch.setattr(
+        work_link_checker,
+        "validate_public_http_url",
+        lambda _url, **_kwargs: None,
+    )
+
+    with pytest.raises(TimeoutError, match="总时限"):
+        work_link_checker.fetch_work_page("https://example.com/article")
+    assert hop_timeouts == [pytest.approx(9.0)]
 
 
 def test_fetch_work_page_fails_closed_when_budget_exhausted_before_request(
@@ -558,6 +625,33 @@ def test_fetch_work_page_fails_closed_when_deadline_keys_file_missing(
     monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
 
     with pytest.raises(DeadlineKeyRingError, match="not readable"):
+        work_link_checker.fetch_work_page("https://example.com/article")
+    assert constructed == []
+
+
+def test_fetch_work_page_fails_closed_when_deadline_keys_file_not_configured(
+    monkeypatch, tmp_path
+) -> None:
+    """密钥文件配置为空（None）：RuntimeError fail closed，不构造 Client。
+
+    空路径必须与文件不可读/非法一致映射为 request_failed（RuntimeError 在
+    actor 捕获元组内），而不是泄漏 TypeError 让消息以未处理异常失败。
+    """
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = _fetch_settings(
+        tmp_path, WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE=None
+    )
+    constructed: list[bool] = []
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            constructed.append(True)
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+
+    with pytest.raises(RuntimeError, match="签名密钥文件"):
         work_link_checker.fetch_work_page("https://example.com/article")
     assert constructed == []
 
@@ -867,6 +961,32 @@ def test_first_check_explicit_failure_releases_same_generation_debounce(
     assert state.requested_generation == 1
     released = store_to_utc(state.dispatch_not_before)
     assert released < store_to_utc(original_debounce)
+
+
+def test_missing_deadline_keys_config_maps_to_request_failed(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """密钥文件未配置的 RuntimeError 必须映射为 request_failed 并正常计数写回。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: (_ for _ in ()).throw(
+            RuntimeError("作品链接检查未配置签名密钥文件")
+        ),
+    )
+
+    execute_work_link_check(work_id)
+
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        assert work.check_error_code == "request_failed"
+        assert work.consecutive_failures == 1
 
 
 def test_first_check_timeout_never_delays_dispatch_beyond_debounce(
