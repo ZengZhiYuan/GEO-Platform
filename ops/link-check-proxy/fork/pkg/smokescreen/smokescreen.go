@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -528,6 +529,12 @@ func dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	// as "no timeout", so an already-expired deadline must fail explicitly.
 	dialTimeout := sctx.cfg.ConnectTimeout
 	hardDeadlineBound := false
+	// Whether the hard deadline actually bounded the dial budget. A connect
+	// timeout on a deadline-gated request is a hard timeout only when the
+	// budget was narrowed to the deadline (or already expired); with
+	// remaining > ConnectTimeout the dial is bounded by ConnectTimeout and its
+	// expiry is an ordinary dial failure (fix round 1).
+	deadlineBudgetNarrowed := false
 	var deadline time.Time
 	var err error
 	if !sctx.GeoDeadline.IsZero() {
@@ -535,8 +542,10 @@ func dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 		hardDeadlineBound = true
 		if remaining := time.Until(deadline); remaining <= 0 {
 			err = os.ErrDeadlineExceeded
+			deadlineBudgetNarrowed = true
 		} else if remaining < dialTimeout {
 			dialTimeout = remaining
+			deadlineBudgetNarrowed = true
 		}
 	}
 
@@ -558,9 +567,11 @@ func dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 
 	if err != nil {
 		// Design §11: a dial that expires at the GEO hard deadline (already
-		// expired, request-context expiry, or the bounded budget elapsing) is
-		// counted as a hard timeout; ordinary dial failures are not.
-		if hardDeadlineBound && isGeoDeadlineTimeout(err) {
+		// expired or the narrowed budget elapsing) is counted as a hard
+		// timeout; ordinary dial failures — including connect timeouts that
+		// fire before the deadline because ConnectTimeout binds the dial — are
+		// not (fix round 1).
+		if hardDeadlineBound && deadlineBudgetNarrowed && isGeoDeadlineTimeout(err) {
 			sctx.cfg.MetricsClient.Incr("geo.deadline.timeout_total", 1)
 		}
 		sctx.cfg.MetricsClient.IncrWithTags("cn.atpt.total", map[string]string{"success": "false"}, 1)
@@ -606,7 +617,24 @@ func dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 			idleTimeout = 0
 		}
 		ic := sctx.cfg.ConnTracker.NewInstrumentedConnWithTimeout(conn, idleTimeout, sctx.Logger, d.Role, d.OutboundHost, sctx.ProxyType, d.Project)
-		pctx.ConnErrorHandler = ic.Error
+		if !deadline.IsZero() {
+			// Design §11 (fix round 1): a CONNECT tunnel cut by the hard
+			// deadline mid-stream is observable on the main production path
+			// (HTTPS over CONNECT). goproxy reports copy-loop errors through
+			// pctx.ConnErrorHandler exactly once per tunnel (upstream side);
+			// count when the cut error is the hard-deadline expiry. The client
+			// side of the tunnel carries the same absolute deadline, so the
+			// upstream read always expires together with it.
+			icError := ic.Error
+			pctx.ConnErrorHandler = func(err error) {
+				if isGeoDeadlineTimeout(err) {
+					sctx.cfg.MetricsClient.Incr("geo.deadline.timeout_total", 1)
+				}
+				icError(err)
+			}
+		} else {
+			pctx.ConnErrorHandler = ic.Error
+		}
 
 		// Set up tunnel limiter release callback.
 		// The slot was acquired above right before dialing, and must be released when the connection closes.
@@ -803,6 +831,7 @@ type geoDeadlineBody struct {
 	io.ReadCloser
 	cancel context.CancelFunc
 	cfg    *Config
+	once   sync.Once
 }
 
 func (b *geoDeadlineBody) Read(p []byte) (int, error) {
@@ -811,7 +840,11 @@ func (b *geoDeadlineBody) Read(p []byte) (int, error) {
 	// and the request context expiry as context.DeadlineExceeded; both mean
 	// the hard deadline cut the response (design §11).
 	if err != nil && b.cfg != nil && isGeoDeadlineTimeout(err) {
-		b.cfg.MetricsClient.Incr("geo.deadline.timeout_total", 1)
+		// Single event, single count: later reads surface the same expiry
+		// error; only the first cut is counted (fix round 1).
+		b.once.Do(func() {
+			b.cfg.MetricsClient.Incr("geo.deadline.timeout_total", 1)
+		})
 	}
 	return n, err
 }

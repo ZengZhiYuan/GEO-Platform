@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -3299,6 +3300,165 @@ func TestRequestsTotalCounted(t *testing.T) {
 	require.Equal(t, uint64(2), count)
 }
 
+// TestGeoDialTimeoutCountingBoundToDeadlineBudget pins the design §11 dial
+// counting semantics: geo.deadline.timeout_total must count only dials that
+// were actually cut by the GEO hard deadline, not every connect timeout on a
+// deadline-gated request. When the remaining budget exceeds the connect
+// timeout, the dial is bounded by ConnectTimeout, so its expiry is an ordinary
+// dial failure and must NOT be counted. When the remaining budget is smaller,
+// dialContext narrows the dial budget to the deadline and its expiry IS a hard
+// timeout cut and MUST be counted.
+func TestGeoDialTimeoutCountingBoundToDeadlineBudget(t *testing.T) {
+	cases := []struct {
+		name           string
+		hardTimeout    time.Duration
+		connectTimeout time.Duration
+		wantCount      uint64
+	}{
+		{"connect timeout beyond the budget is not a hard timeout", 8 * time.Second, 200 * time.Millisecond, 0},
+		{"budget-narrowed dial cut is a hard timeout", 500 * time.Millisecond, 10 * time.Second, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+
+			// Failing dialer: records the dial timeout dialContext passed (so
+			// the test can assert whether the budget was narrowed), sleeps a
+			// fixed short interval, then fails with the same error shape a
+			// connect timeout produces ("i/o timeout" wrapping
+			// os.ErrDeadlineExceeded, which isGeoDeadlineTimeout reports as
+			// true). Any counting decision must therefore come from whether the
+			// budget was narrowed by the deadline, not from the error type.
+			// The sleep is shorter than the budget so the proxy's 504 response
+			// is written before the CONNECT client conn deadline fires.
+			var dialMu sync.Mutex
+			var dialTimeouts []time.Duration
+			cfg := newGeoLiveGateConfig(t, "test-local-srv", tc.hardTimeout)
+			r.NoError(cfg.SetAllowAddresses([]string{"127.0.0.1"}))
+			cfg.ConnectTimeout = tc.connectTimeout
+			cfg.ProxyDialTimeout = func(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
+				dialMu.Lock()
+				dialTimeouts = append(dialTimeouts, timeout)
+				dialMu.Unlock()
+				time.Sleep(200 * time.Millisecond)
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+			}
+
+			proxySrv := proxyServer(cfg)
+			defer proxySrv.Close()
+
+			// CONNECT request that must pass every gate (valid deadline, port
+			// 443 allowed) and then fail in the dialer.
+			start := time.Now()
+			conn, err := net.Dial("tcp", hostOfURL(t, proxySrv.URL))
+			r.NoError(err)
+			defer conn.Close()
+			req, err := http.NewRequest("CONNECT", "http://127.0.0.1:443", nil)
+			r.NoError(err)
+			req.Header.Set(GeoDeadlineHeaderName, geoLiveDeadlineHeader(t, start, 2*tc.hardTimeout))
+			r.NoError(req.Write(conn))
+			r.NoError(conn.SetDeadline(time.Now().Add(5 * time.Second)))
+			br := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(br, req)
+			r.NoError(err)
+			resp.Body.Close()
+			r.Equal(http.StatusGatewayTimeout, resp.StatusCode, "dial timeout must surface as 504, not a gate rejection")
+
+			dialMu.Lock()
+			r.Len(dialTimeouts, 1, "the failing dial must be the only one")
+			dialTimeout := dialTimeouts[0]
+			dialMu.Unlock()
+			if tc.wantCount == 1 {
+				assertDialTimeoutIsBoundedByDeadline(t, "dial timeout", dialTimeout, tc.hardTimeout)
+			} else {
+				r.Equal(tc.connectTimeout, dialTimeout, "dial must keep the un-narrowed ConnectTimeout when the budget is larger")
+			}
+
+			mc := cfg.MetricsClient.(*metrics.MockMetricsClient)
+			count, err := mc.GetCount("geo.deadline.timeout_total", map[string]string{})
+			if err != nil {
+				// The mock errors on metrics that were never emitted; a
+				// hard-timeout counter that was never emitted means zero cuts.
+				r.Contains(err.Error(), "unknown metric", "GetCount failed for an unexpected reason")
+				count = 0
+			}
+			r.Equal(tc.wantCount, count,
+				"geo.deadline.timeout_total must count only dials cut by the narrowed hard-deadline budget")
+		})
+	}
+}
+
+// TestGeoConnectTunnelMidCutCounted pins the design §11 mid-tunnel counting: a
+// CONNECT tunnel cut by the hard deadline mid-stream (both sides silent, idle
+// reads must not refresh the budget) must increment geo.deadline.timeout_total
+// exactly once, so the hard-timeout signal is observable on the main production
+// path (HTTPS over CONNECT).
+func TestGeoConnectTunnelMidCutCounted(t *testing.T) {
+	const hardTimeout = time.Second
+	r := require.New(t)
+
+	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
+	r.NoError(err)
+	defer targetLn.Close()
+	targetDone := make(chan time.Time, 1)
+	go func() {
+		c, err := targetLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 4096)
+		if _, err := c.Read(buf); err != nil {
+			targetDone <- time.Now()
+		}
+	}()
+
+	cfg := newGeoLiveGateConfig(t, "test-local-srv", hardTimeout)
+	r.NoError(cfg.SetAllowAddresses([]string{"127.0.0.1"}))
+	_, portStr, err := net.SplitHostPort(targetLn.Addr().String())
+	r.NoError(err)
+	targetPort, err := strconv.Atoi(portStr)
+	r.NoError(err)
+	cfg.AllowedDestinationPorts[uint16(targetPort)] = struct{}{}
+
+	proxySrv := proxyServer(cfg)
+	defer proxySrv.Close()
+
+	start := time.Now()
+	tunnel, br := openConnectTunnel(t, hostOfURL(t, proxySrv.URL), targetLn.Addr().String(),
+		geoLiveDeadlineHeader(t, start, 2*hardTimeout))
+	defer tunnel.Close()
+
+	// Both ends silent: the absolute deadlines fire at the hard deadline and
+	// the proxy must cut the tunnel even though no bytes flowed.
+	clientDone := make(chan time.Time, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		if _, err := br.Read(buf); err != nil {
+			clientDone <- time.Now()
+		}
+	}()
+	select {
+	case at := <-clientDone:
+		assertInDeadlineWindow(t, "client-side tunnel cut", at, start, hardTimeout)
+	case <-time.After(6 * time.Second):
+		t.Fatal("tunnel was not cut at the hard deadline (client side)")
+	}
+	select {
+	case at := <-targetDone:
+		assertInDeadlineWindow(t, "target-side tunnel cut", at, start, hardTimeout)
+	case <-time.After(2 * time.Second):
+		t.Fatal("target-side connection was not cut at the hard deadline")
+	}
+
+	// The cut must be observable as exactly one hard-timeout event.
+	mc := cfg.MetricsClient.(*metrics.MockMetricsClient)
+	require.Eventually(t, func() bool {
+		count, err := mc.GetCount("geo.deadline.timeout_total", map[string]string{})
+		return err == nil && count == 1
+	}, 2*time.Second, 20*time.Millisecond, "mid-tunnel hard-deadline cut must be counted exactly once")
+}
+
 // TestGeoHardTimeoutMetricCounted pins the design §11 hard-timeout counter: a
 // GEO deadline request whose trickling response body is cut at the hard
 // deadline must increment geo.deadline.timeout_total.
@@ -3372,7 +3532,10 @@ func TestGeoHardTimeoutMetricCounted(t *testing.T) {
 	mc := cfg.MetricsClient.(*metrics.MockMetricsClient)
 	count, err := mc.GetCount("geo.deadline.timeout_total", map[string]string{})
 	r.NoError(err)
-	r.GreaterOrEqual(count, uint64(1), "geo.deadline.timeout_total must be incremented at the hard deadline")
+	// Exactly one hard-timeout cut per request: the dial and the header phase
+	// completed, so only the body cut at the deadline may count, and it must
+	// count once (single event, single count).
+	r.Equal(uint64(1), count, "geo.deadline.timeout_total must count exactly one hard-timeout cut per request")
 }
 
 // TestTunnelsActiveGauge pins the design §11 current-CONNECT-tunnels gauge:

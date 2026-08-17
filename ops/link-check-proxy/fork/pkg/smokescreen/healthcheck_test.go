@@ -328,6 +328,35 @@ func TestGeoMetricsObservableAndLabelSafe(t *testing.T) {
 			}
 		}
 	}
+
+	// Design §11: the reason tag is a closed low-cardinality set. Every
+	// observed value must be one of the known gate rejection reasons, and the
+	// whitelist must cover exactly the reasons defined today, so adding a new
+	// rejection reason forces an explicit contract update.
+	reasonWhitelist := map[string]bool{
+		string(GeoDeadlineReasonMissingHeader):    true,
+		string(GeoDeadlineReasonMalformed):        true,
+		string(GeoDeadlineReasonUnknownVersion):   true,
+		string(GeoDeadlineReasonUnknownKey):       true,
+		string(GeoDeadlineReasonInvalidSignature): true,
+		string(GeoDeadlineReasonExpired):          true,
+		geoRejectReasonBlockedPort:                true,
+		geoRejectReasonUpstreamProxy:              true,
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != "geo_gate_rejected" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "reason" {
+					require.True(t, reasonWhitelist[lp.GetValue()],
+						"geo.gate.rejected reason %q must be a known low-cardinality reason", lp.GetValue())
+				}
+			}
+		}
+	}
+	require.Len(t, reasonWhitelist, 8, "geo.gate.rejected reason whitelist must cover exactly the defined rejection reasons")
 }
 
 // ---------- process-level fatal failure semantics (design §11) ----------

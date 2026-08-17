@@ -56,7 +56,7 @@ var metrics = []string{
 
 	// GEO link-check controlled proxy (design §11)
 	"geo.gate.rejected",          // GEO gate rejections, tagged with the low-cardinality reason only
-	"geo.deadline.timeout_total", // Requests cut at the GEO hard deadline
+	"geo.deadline.timeout_total", // Cuts at the GEO hard deadline: HTTP dial (narrowed budget only) / header / body phases, and CONNECT tunnel mid-cuts
 }
 
 type MetricsClientInterface interface {
