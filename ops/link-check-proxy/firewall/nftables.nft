@@ -16,6 +16,14 @@
 #     control 172.30.249.2 / client worker 172.30.250.2 / proxy 172.30.250.3 /
 #     egress proxy 172.30.251.3；代理端口 4750。
 #
+# DNS 转发路径（真实主机验收项，审查 Important 3）：容器内嵌解析器
+# 127.0.0.11 的查询/应答路径未显式放行 UDP 53 —— 隐含假设查询经 DNAT 后
+# 本地交付走 INPUT、应答源为网桥地址且不匹配任一 per-IP 拒绝。验收 §15
+# Worker/代理 DNS 场景：若发现查询经本 forward 链处理或应答被拒，需显式
+# 放行内嵌 DNS 路径；当前不预先添加可能错误的 UDP 53 放行。
+# 另外，"集合整体重定义=同一事务内原子替换、重复 install 不重建规则、
+# refresh 后 elements 替换生效"属真实主机验收项。
+#
 # 真实安装/验收只能在授权 Linux 测试主机执行；本文件在开发机仅做静态与 mock 验证。
 
 include "/etc/link-check-proxy/link-check-control.nft"

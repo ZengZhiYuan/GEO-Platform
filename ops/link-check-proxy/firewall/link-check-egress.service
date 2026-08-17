@@ -28,6 +28,12 @@ PartOf=docker.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# 显式超时（审查 Important 1）：systemd 默认 TimeoutStartSec=90，与
+# LINK_CHECK_WAIT_IP_SECONDS=90 的 IP 等待上限存在边界竞态——慢启动主机上
+# install 会在预检/安装中途被 systemd 杀停，留下半装状态。180s 覆盖
+# 预检+安装+check 全流程；冷启动耗时（Docker 拉取与容器 IP 分配）属真实
+# 主机验收项。
+TimeoutStartSec=180
 EnvironmentFile=-/etc/link-check-proxy/firewall.env
 # install：安装前校验实际 subnet/IP、backend 与 allow 文件权限（root-only），幂等
 ExecStart=/usr/local/sbin/iptables.sh install

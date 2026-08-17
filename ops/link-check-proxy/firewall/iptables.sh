@@ -101,6 +101,12 @@ IPTABLES_RULE_SPECS=(
   "-s ${IP_PROXY_EGRESS} -j REJECT -m comment --comment geo-link-check:egress-deny"
 )
 
+# DNS 转发路径（真实主机验收项，审查 Important 3）：容器内嵌解析器
+# 127.0.0.11 的查询/应答路径未显式放行 UDP 53 —— 隐含假设查询经 DNAT 后
+# 本地交付走 INPUT、应答源为网桥地址且不匹配任一 per-IP 拒绝。验收 §15
+# Worker/代理 DNS 场景：若发现查询经 FORWARD/DOCKER-USER 处理或应答被拒，
+# 需显式放行内嵌 DNS 路径；当前不预先添加可能错误的 UDP 53 放行。
+
 # ---- 基础函数 ----
 
 die() {
@@ -324,15 +330,34 @@ install_iptables() {
   done
 }
 
+# nft 加载前预编译校验（审查 Important 2）：`nft -c -f` 只校验语法与内核
+# 状态兼容性、不产生任何生效变更；失败立即响亮失败并退出，绝不以半套或
+# 语法错误内容触碰内核。mock 可模拟失败，但"集合整体重定义=同一事务内
+# 原子替换、重复 install 不重建规则、refresh 后 elements 替换生效"的承重
+# 语义只能在真实 Linux 主机验收（见 task-11-report Fix round 1）。
+nft_compile_check() {
+  local file=$1
+  if ! nft -c -f "$file" >/dev/null; then
+    die "nftables 编译检查失败，未加载任何规则: $file"
+  fi
+}
+
 install_nftables() {
   local ruleset="${LINK_CHECK_NFT_RULESET:-/etc/link-check-proxy/nftables.nft}"
   local control_file="${LINK_CHECK_NFT_CONTROL_FILE:-/etc/link-check-proxy/link-check-control.nft}"
+  local dump=""
   generate_nft_control_file "$control_file"
-  if nft list table "${NFT_TABLE}" >/dev/null 2>&1; then
-    # 已安装：仅原子替换 control allow 集合（同一事务内整体重定义集合）
+  # 齐备检查（审查 Important 4）：表+链+集合全部存在才跳过全量加载，
+  # 防止半装状态（如表存在但 forward 链从未建立）下仅重载集合。
+  if dump=$(nft list table "${NFT_TABLE}" 2>/dev/null) \
+     && [[ "$dump" == *"${NFT_CHAIN}"* ]] \
+     && [[ "$dump" == *"${NFT_SET_CONTROL}"* ]]; then
+    # 已完整安装：仅单事务原子替换 control allow 集合（整体重定义集合）
+    nft_compile_check "$control_file"
     nft -f "$control_file"
   else
-    # 首次安装：单事务加载 include + 表 + 链
+    # 首次安装或半装状态：单事务全量加载 include + 表 + 链 + 集合
+    nft_compile_check "$ruleset"
     nft -f "$ruleset"
   fi
 }

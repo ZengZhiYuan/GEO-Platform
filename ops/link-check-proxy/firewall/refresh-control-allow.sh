@@ -27,6 +27,8 @@ set -euo pipefail
 
 IPSET_CONTROL="geo-link-check-control-allow"
 NFT_SET_CONTROL="geo_control_allow"
+NFT_TABLE="inet geo_link_check"
+NFT_CHAIN="geo_link_check_forward"
 STATUS_FILE_NAME="control-refresh.status"
 
 die() {
@@ -187,8 +189,14 @@ refresh_ipset() {
 # ---- nftables 后端：整体集合文件单事务原子替换 ----
 
 refresh_nft() {
-  local tmp entries proto cidr port first=1
+  local tmp entries proto cidr port first=1 dump
   local control_file="${LINK_CHECK_NFT_CONTROL_FILE:-/etc/link-check-proxy/link-check-control.nft}"
+  # 前置确认（审查 Important 4）：防火墙未安装（表或链缺失）时 fail-closed
+  # 拒绝刷新，绝不通过仅含集合定义的 tmp 文件静默重建"只有集合的表"
+  # （表缺失时 add 语义会创建表，但 forward 链不会随之建立）。
+  if ! dump=$(nft list table "${NFT_TABLE}" 2>/dev/null) || [[ "$dump" != *"${NFT_CHAIN}"* ]]; then
+    die "nftables 防火墙未安装（缺少表 ${NFT_TABLE} 或链 ${NFT_CHAIN}），拒绝刷新（先运行 iptables.sh install）"
+  fi
   tmp=$(mktemp "${LINK_CHECK_STATUS_DIR:-/run/link-check-proxy}/control-refresh.XXXXXX") || die "mktemp 失败"
   TMP_FILE="$tmp"
   {
@@ -213,6 +221,14 @@ refresh_nft() {
     echo "}"
     echo "}"
   } >"$tmp"
+  # 预编译校验（审查 Important 2）：`nft -c -f` 只校验不生效；失败立即响亮
+  # 失败并保留旧集合。集合整体重定义在同一事务内原子替换的语义属真实
+  # Linux 主机验收项（refresh 后 elements 替换生效）。
+  if ! nft -c -f "$tmp" >/dev/null; then
+    rm -f "$tmp"
+    TMP_FILE=""
+    die "nftables 编译检查失败（旧集合保持不变）"
+  fi
   if ! nft -f "$tmp"; then
     rm -f "$tmp"
     die "nftables 事务加载失败（旧集合保持不变）"

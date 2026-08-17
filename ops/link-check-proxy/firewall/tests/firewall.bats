@@ -104,13 +104,15 @@ write_allow() {
   [ "$status" -eq 0 ]
   grep -q '^        elements = { 10.1.0.0/24 . 5432' "$MOCK_STATE/control.nft"
   grep -q ', 10.2.0.0/24 . 6379' "$MOCK_STATE/control.nft"
-  [ "$(grep -c -- "-f $LINK_CHECK_NFT_RULESET" "$MOCK_STATE/nft.calls")" -eq 1 ]
+  # 锚定行首 `-f`（`-c -f` 预编译调用不得计入加载次数）
+  [ "$(grep -c -- "^-f $LINK_CHECK_NFT_RULESET" "$MOCK_STATE/nft.calls")" -eq 1 ]
+  [ "$(grep -c -- '^-c -f ' "$MOCK_STATE/nft.calls")" -eq 1 ]
 
-  # 再次安装：表已存在（marker）→ 只原子替换集合，不重新加载规则集
+  # 再次安装：表+链+集合齐备（marker）→ 只原子替换集合，不重新加载规则集
   run "$IPTABLES_SCRIPT" install
   [ "$status" -eq 0 ]
-  [ "$(grep -c -- "-f $LINK_CHECK_NFT_RULESET" "$MOCK_STATE/nft.calls")" -eq 1 ]
-  [ "$(grep -c -- "-f $MOCK_STATE/control.nft" "$MOCK_STATE/nft.calls")" -eq 1 ]
+  [ "$(grep -c -- "^-f $LINK_CHECK_NFT_RULESET" "$MOCK_STATE/nft.calls")" -eq 1 ]
+  [ "$(grep -c -- "^-f $MOCK_STATE/control.nft" "$MOCK_STATE/nft.calls")" -eq 1 ]
 }
 
 @test "04 两个 backend 不能同时启用" {
@@ -299,6 +301,7 @@ write_allow() {
   local d="$BATS_TEST_DIRNAME/.."
   grep -q '^After=docker.service network-online.target' "$d/link-check-egress.service"
   grep -q '^Requires=docker.service' "$d/link-check-egress.service"
+  grep -q '^TimeoutStartSec=180' "$d/link-check-egress.service"
   grep -q 'ExecStart=/usr/local/sbin/iptables.sh install' "$d/link-check-egress.service"
   grep -q 'ExecStartPost=/usr/local/sbin/iptables.sh check' "$d/link-check-egress.service"
   grep -q 'ExecStop=/usr/local/sbin/iptables.sh uninstall' "$d/link-check-egress.service"
@@ -420,4 +423,72 @@ write_allow() {
   [ "$status" -ne 0 ]
   [[ "$output" == *"0.0.0.0/0"* ]]
   grep -q '^fail ' "$MOCK_STATE/status/control-refresh.status"
+}
+
+@test "21 nftables install 预编译检查失败：拒绝安装且不加载任何规则" {
+  export LINK_CHECK_FIREWALL_BACKEND="nftables"
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  export MOCK_NFT_FAIL_CF="1"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"编译检查失败"* ]]
+  # 预编译调用发生，但没有任何 `-f` 真实加载，也未留下已安装标记
+  [ "$(grep -c -- '^-c -f ' "$MOCK_STATE/nft.calls")" -ge 1 ]
+  [ "$(grep -c -- '^-f ' "$MOCK_STATE/nft.calls")" -eq 0 ]
+  [ ! -e "$MOCK_STATE/nft.table_installed" ]
+  unset MOCK_NFT_FAIL_CF
+}
+
+@test "22 nftables 半装状态（表在但链/集合缺失）：install 全量加载" {
+  export LINK_CHECK_FIREWALL_BACKEND="nftables"
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  export MOCK_NFT_INSTALLED="1"
+  export MOCK_NFT_DUMP="table inet geo_link_check { }"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  # 齐备检查发现链缺失 → 走全量加载规则集，而非仅重载集合
+  [ "$(grep -c -- "^-f $LINK_CHECK_NFT_RULESET" "$MOCK_STATE/nft.calls")" -eq 1 ]
+  [ "$(grep -c -- "^-f $MOCK_STATE/control.nft" "$MOCK_STATE/nft.calls")" -eq 0 ]
+  [ -e "$MOCK_STATE/nft.table_installed" ]
+  unset MOCK_NFT_INSTALLED
+  unset MOCK_NFT_DUMP
+}
+
+@test "23 nftables refresh 前置确认：表/链缺失（未安装）时拒绝刷新" {
+  export LINK_CHECK_FIREWALL_BACKEND="nftables"
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  # 模拟卸载后状态：表已删除（marker 移除）
+  rm -f "$MOCK_STATE/nft.table_installed"
+  printf '%s\n' 'db.example.com 192.0.2.10' >"$MOCK_GETENT_MAP"
+  printf '%s\n' 'tcp db.example.com 5432 192.0.2.0/24 pg-dynamic' >"$LINK_CHECK_CONTROL_SOURCES_FILE"
+  run "$REFRESH_SCRIPT" refresh
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"拒绝刷新"* ]]
+  # 前置确认失败发生在任何预编译/加载之前：不新增 -f/-c -f 调用
+  [ "$(grep -c -- '^-f ' "$MOCK_STATE/nft.calls")" -eq 1 ]
+  [ "$(grep -c -- '^-c -f ' "$MOCK_STATE/nft.calls")" -eq 1 ]
+  grep -q '^fail ' "$MOCK_STATE/status/control-refresh.status"
+}
+
+@test "24 nftables refresh 预编译检查失败：保留旧集合并标记失败" {
+  export LINK_CHECK_FIREWALL_BACKEND="nftables"
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  printf '%s\n' 'db.example.com 192.0.2.10' >"$MOCK_GETENT_MAP"
+  printf '%s\n' 'tcp db.example.com 5432 192.0.2.0/24 pg-dynamic' >"$LINK_CHECK_CONTROL_SOURCES_FILE"
+  export MOCK_NFT_FAIL_CF="1"
+  run "$REFRESH_SCRIPT" refresh
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"编译检查失败"* ]]
+  # 旧集合文件保持 install 时的静态条目，未被替换；临时文件已清理
+  grep -q '10.1.0.0/24 . 5432' "$MOCK_STATE/control.nft"
+  ! grep -q '192.0.2.10/32' "$MOCK_STATE/control.nft"
+  [ "$(grep -c -- '^-f ' "$MOCK_STATE/nft.calls")" -eq 1 ]
+  # 状态目录除失败状态文件外无残留（临时集合文件已清理）
+  [ -z "$(ls "$MOCK_STATE/status/" | grep -v '^control-refresh.status$' || true)" ]
+  grep -q '^fail ' "$MOCK_STATE/status/control-refresh.status"
+  unset MOCK_NFT_FAIL_CF
 }
