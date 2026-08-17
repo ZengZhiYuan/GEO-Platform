@@ -14,6 +14,7 @@ from typing import Any
 from app.geo_generate.agents.skeleton_agent import ComboInput, ComboUrlInput
 from app.geo_generate.services.skeleton_guide_schema import (
     GuideJson,
+    dump_guide_json,
     guide_json_schema_for_prompt,
 )
 
@@ -126,7 +127,7 @@ def build_skeleton_invalid_output_prompt() -> str:
 # 骨架组合两阶段无工具 synthesize（SPEC §8）
 # ---------------------------------------------------------------------------
 
-SKELETON_SYNTHESIZE_PROMPT_VERSION = 1
+SKELETON_SYNTHESIZE_PROMPT_VERSION = 2
 
 # Prompt-Version 头从版本常量派生，JSON 与 Markdown 两个阶段共用同一版本串
 _SKELETON_SYNTHESIZE_PROMPT_VERSION_STR = (
@@ -143,12 +144,13 @@ _SKELETON_SYNTHESIZE_SYSTEM_PREAMBLE = (
     "助手实际引用，具体引用数据见用户消息。\n\n"
     "# 你的任务\n"
     "研究这些被 AI 实际引用的文章，归纳它们的共同特征与可复用写法，产出"
-    "「{site_name} × {article_type_name}」组合的结构化骨架与逐段填充建议（guide_json），"
+    "「{site_name} × {article_type_name}」组合的结构化骨架（guide_json），"
     "用于提高新文章被 AI 助手检索和引用的可能性。"
     "不得把正样本的共同特征表述为已证明的因果关系。\n\n"
     "# 类型先验\n"
-    "本组合文章类型的先验 section role：{prior_roles}。sections 应优先采用这些 role，"
-    "也可根据样本实际观察增删；role 必须是 JSON Schema 中的枚举值，禁止自造。\n"
+    "本组合文章类型的先验 section role：{prior_roles}。仅供你组织 H2/H3 结构时"
+    "内部参考：不得输出 role 字段，不要求一个 role 对应一个 section；"
+    "可根据样本实际调整 H2/H3 数量和标题模式。\n"
 )
 
 
@@ -204,6 +206,12 @@ def build_skeleton_synthesize_json_system_prompt(
         + "\n# 输出要求\n"
         "只输出一个 JSON object，字段与结构必须完全符合下面给定的 JSON Schema；"
         "不要输出解释、前言、Markdown 代码围栏或其他文字。\n\n"
+        "## 结构语义\n"
+        "- title_pattern：文章标题模式，对应独立返回的文章标题；是可复用模式，"
+        "不得照抄样本标题。\n"
+        "- sections：正文 H2 章节，数组顺序即正文顺序；不输出 Markdown 标题标记。\n"
+        "- sections[].subsections：H3 子章节，数组顺序即子章节顺序；"
+        "没有真实层级依据时不强制拆分 H3；不输出 Markdown 标题标记。\n\n"
         "JSON Schema：\n"
         f"{schema_text}"
     )
@@ -254,12 +262,14 @@ def build_skeleton_synthesize_markdown_system_prompt() -> str:
         "产出一份完整、可直接用于未来写稿的 Markdown 写作指导（纯文本）。要求：\n"
         "1. 归纳样本文章的共同特征与可复用写法：标题模式、开头写法、段落与层级结构、"
         "被引位置写法（对照 quoted_texts）、实体与数据呈现、时效性信号、问答适配等。\n"
-        "2. 结合 guide_json 的 sections 逐节展开写作建议，覆盖各节 fill 的信息类型、"
-        "句式、证据用法与引用热点。\n"
-        "3. 不得把共同特征表述为已证明的因果关系。\n"
-        "4. 只输出 Markdown 纯文本正文；不输出 JSON，不输出解释性前后文，"
+        "2. 结合 guide_json 的 title_pattern 与 H2/H3 章节结构逐节组织写作建议；"
+        "每节覆盖应写的信息类型、可复用句式、证据与权威数据使用方式、应避免的写法。\n"
+        "3. 详细信息类型、句式、证据用法、引用特征与来源观察必须直接基于原始正文、"
+        "引用元数据与 quoted_texts 归纳，不得依赖 JSON 中不存在的字段。\n"
+        "4. 不得把共同特征表述为已证明的因果关系。\n"
+        "5. 只输出 Markdown 纯文本正文；不输出 JSON，不输出解释性前后文，"
         "不用 Markdown 代码围栏包裹全文。\n"
-        "5. 中文输出不要使用繁体中文，使用简体中文。"
+        "6. 中文输出不要使用繁体中文，使用简体中文。"
     )
 
 
@@ -281,7 +291,7 @@ def build_skeleton_synthesize_markdown_user_prompt(
     ]
     lines.extend(_render_skeleton_url_listing(urls, bodies))
     lines.append("## 已校验 guide_json")
-    lines.append(_json_block(guide_json.model_dump(mode="json")))
+    lines.append(_json_block(dump_guide_json(guide_json)))
     lines.append("")
     lines.append("请输出完整写作指导 Markdown 纯文本。")
     return "\n".join(lines)

@@ -68,33 +68,51 @@ _DEFAULT_FETCH_CONCURRENCY = 3
 _DEFAULT_FETCH_TIMEOUT = 20
 _DEFAULT_MAX_BYTES = 2_000_000
 _DEFAULT_MAX_CHARS = 8000
+# 页面抓取必须携带浏览器 UA：trip.com 系站点由 Whaleguard WAF 防护，
+# 无 UA 请求直接 432 拦截，导致组合级 all_urls_fetch_failed。
+_DEFAULT_FETCH_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+}
+
+
+def _build_fetch_http_client(timeout: httpx.Timeout) -> httpx.AsyncClient:
+    """组合抓取 httpx 客户端：手动重定向 + 浏览器 UA 头。"""
+    return httpx.AsyncClient(
+        follow_redirects=False,
+        timeout=timeout,
+        headers=_DEFAULT_FETCH_HEADERS,
+    )
+
 # 上下文预算上限（SPEC §7 暂不开放配置）
 _DEFAULT_MAX_PROMPT_CHARS = 60_000
 
 _DNS_RESOLVER = DohDnsResolver()
 
 # 预算拟合阶段 markdown prompt 的 guide_json 占位：拟合发生在 JSON 阶段产出之前，
-# 用最小合法 GuideJson 近似 prompt 长度（真实 markdown prompt 在合成时带完整
-# guide_json；二者长度量级一致，超规格就淘汰，不影响淘汰正确性）。
+# 用最小合法 v2 GuideJson 近似 prompt 长度（真实 markdown prompt 在合成时带完整
+# guide_json，逐节正文更长，此处仅需量级相当即可，超规格就淘汰，不影响淘汰正确性）。
+# 占位包含一个 H3 且文本长度贴近典型单节，避免系统性低估含三级标题的正常 payload
+# （SPEC §12）。
 _FIT_GUIDE_JSON: dict[str, Any] = {
-    "schema_version": 1,
-    "title_pattern": {"template": "占位", "examples": ["占位"], "notes": "占位"},
+    "schema_version": 2,
+    "title_pattern": "2026 北京三日游全攻略：路线、美食与避坑清单",
     "sections": [
         {
-            "order": 1,
-            "role": "hook",
-            "heading_pattern": "占位",
-            "purpose": "占位",
-            "fill": {
-                "information_types": ["占位"],
-                "sentence_patterns": ["占位"],
-                "evidence_usage": ["占位"],
-            },
-            "citation_hotspot": {"is_hotspot": True, "evidence": "占位"},
+            "heading_pattern": "为什么北京适合安排三日行程",
+            "purpose": "说明北京核心景点分布与市区交通方式，回答读者为何选择三日游以及如何规划更高效",
+            "subsections": [
+                {
+                    "heading_pattern": "三日行程的整体节奏安排",
+                    "purpose": "给出三天行程的总体结构，让读者先建立完整预期再进入逐日细节",
+                }
+            ],
         }
     ],
-    "overall_fill_guidance": ["占位"],
-    "source_observations": ["占位"],
 }
 
 
@@ -780,7 +798,7 @@ async def _analyze_combo_async(
     allowed = {item.url for item in combo.urls}
     policy = UrlSecurityPolicy(allowed, _default_dns_resolver)
     timeout = httpx.Timeout(fetch_timeout)
-    async with httpx.AsyncClient(follow_redirects=False, timeout=timeout) as http_client:
+    async with _build_fetch_http_client(timeout) as http_client:
         if fetcher_factory is not None:
             inner = fetcher_factory(
                 runtime=runtime,

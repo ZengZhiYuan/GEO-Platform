@@ -549,7 +549,7 @@ docker compose down
 | `AGENT_LLM_*` | Agent 语义分析使用的 OpenAI-compatible 或 DashScope LLM 配置；`APP_ENV=prod` 时三项必填 |
 | `ANALYSIS_LLM_MAX_CONCURRENCY` | 单 Run 分析链路内 Agent LLM 受控并发上限（默认 `4`，正整数；设为 `1` 严格串行，推荐发布先 `1` 再 `2` 稳定后 `4`） |
 | `MIN_SENTIMENT_PHRASE_CONFIDENCE` | 品牌情感短语本地校验的最低 LLM 置信度（默认 `0.40`，范围 `0..1`）；低于该值的短语不落库。可由 Nacos / 进程环境变量 / `.env` 配置：Nacos 下发变更热生效（无需重启），进程环境变量 / `.env` 变更需重启 API、worker 和 scheduler。 |
-| `GEO_GENERATE_KB_BASE_URL` / `GEO_GENERATE_KB_TENANT_ID` / `GEO_GENERATE_KB_API_KEY` / `GEO_GENERATE_KB_TIMEOUT_SECONDS` | 生成域知识库向量服务（素材/竞品向量化）；`APP_ENV=prod` 时 `GEO_GENERATE_KB_BASE_URL` 与 `GEO_GENERATE_KB_TENANT_ID` 必填 |
+| `GEO_GENERATE_KB_BASE_URL` / `GEO_GENERATE_KB_API_KEY` / `GEO_GENERATE_KB_TIMEOUT_SECONDS` | 生成域知识库向量服务（素材/竞品向量化）；`APP_ENV=prod` 时 `GEO_GENERATE_KB_BASE_URL` 必填 |
 | `GEO_GENERATE_VECTORIZE_STALE_SECONDS` | `vectorizing` 超时回收阈值，默认 `300` |
 | `HTTP_REQUEST_LOG_ENABLED` / `HTTP_REQUEST_LOG_MAX_BODY_CHARS` / `HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES` / `HTTP_REQUEST_LOG_SENSITIVE_FIELDS` | `/api` 下 GET/POST/PUT/PATCH/DELETE 请求的固定 10 字段调用入参日志（默认启用；正文上限 `20000`，超限时 body 保留脱敏前缀并追加 `...[TRUNCATED]`；分块传输（`Transfer-Encoding`）、`Content-Length` 非法或超过 `1048576` 字节时记录 `body_type=omitted` 且不读取正文；无长度头且无分块传输的请求按协议正文长度为 0，记录 `body_type=none`，均不影响下游路由收到完整请求）；内建敏感字段强制脱敏、不可关闭（字段名大小写及 camelCase / 缩写驼峰 / 全大写变体均命中），`HTTP_REQUEST_LOG_SENSITIVE_FIELDS` 可逗号分隔追加字段名；紧急止损可设 `HTTP_REQUEST_LOG_ENABLED=false` 并重启 API |
 | `ID_SEGMENT_NAMESPACE` | Observation 统一事实模型 12 位 ID 环境命名空间（`10..99`）。`.env.example` 示例值非生产；上线前必须全局登记且互迁环境互不重复。号段耗尽时 readiness 报 `not_ready` 并停止新事实写入；停止写入后只能经变更评审切换到已登记、未使用且全局不冲突的新 namespace，保留旧 namespace 数据，禁止重置既有分配行 |
@@ -560,7 +560,7 @@ docker compose down
 
 - `DRAMATIQ_BROKER` 必须为 `redis`，不得为 `stub`。
 - `AGENT_LLM_BASE_URL`、`AGENT_LLM_API_KEY`、`AGENT_LLM_MODEL` 不能为空。
-- `GEO_GENERATE_KB_BASE_URL`、`GEO_GENERATE_KB_TENANT_ID` 不能为空（生成域知识库向量服务）。
+- `GEO_GENERATE_KB_BASE_URL` 不能为空（生成域知识库向量服务）；客户端不传外部 `tenant_id`，使用知识库服务默认租户 `1`。
 - `API_AUTH_ENABLED` 必须为 `true`，且必须显式配置 `API_AUTH_TOKEN_MAP_JSON` 或 `API_AUTH_BEARER_TOKENS`。
 - 启用模力指数（`MOLIZHISHU_ENABLED=true`）时，`.env` 必须显式提供 `MOLIZHISHU_ENABLED`、`MOLIZHISHU_API_TOKEN`、`MOLIZHISHU_PROVIDER_BATCH_ENABLED`，不能仅依赖代码默认值。
 - `GET /api/geo-monitoring/ready` 会返回数据库、Redis、`platform_runtime` 和可选 Nacos 诊断；`platform_runtime` 用于脱敏展示 DB 启用平台、adapter 注册、凭证数量与 `ready_for_collection` 状态，不输出 token 明文。

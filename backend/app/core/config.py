@@ -455,7 +455,6 @@ class Settings(BaseSettings):
 
     # 生成域知识库向量服务（素材/竞品向量化；独立于 GEO_GENERATE_LLM_*）
     GEO_GENERATE_KB_BASE_URL: str = ""
-    GEO_GENERATE_KB_TENANT_ID: str = ""
     GEO_GENERATE_KB_API_KEY: str = ""
     GEO_GENERATE_KB_TIMEOUT_SECONDS: int = Field(default=60, gt=0)
     GEO_GENERATE_VECTORIZE_STALE_SECONDS: int = Field(default=300, gt=0)
@@ -873,10 +872,6 @@ class Settings(BaseSettings):
             if not self.GEO_GENERATE_KB_BASE_URL.strip():
                 raise ValueError(
                     "GEO_GENERATE_KB_BASE_URL is required when APP_ENV=prod"
-                )
-            if not self.GEO_GENERATE_KB_TENANT_ID.strip():
-                raise ValueError(
-                    "GEO_GENERATE_KB_TENANT_ID is required when APP_ENV=prod"
                 )
             if self.MOLIZHISHU_ENABLED:
                 for env_name in _PRODUCTION_MOLIZHISHU_EXPLICIT_ENV_VARS:

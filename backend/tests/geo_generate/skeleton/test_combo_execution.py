@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
@@ -63,31 +64,20 @@ TENANT_ID = 9
 def _valid_guide() -> GuideJson:
     return GuideJson.model_validate(
         {
-            "schema_version": 1,
-            "title_pattern": {
-                "template": "{主题}攻略",
-                "examples": ["北京三日游攻略"],
-                "notes": "标题包含核心关键词并点明攻略属性",
-            },
+            "schema_version": 2,
+            "title_pattern": "{主题}+{价值}",
             "sections": [
                 {
-                    "order": 1,
-                    "role": "hook",
                     "heading_pattern": "为什么选择{主题}",
-                    "purpose": "开头制造吸引力",
-                    "fill": {
-                        "information_types": ["适用人群"],
-                        "sentence_patterns": ["{人群}最关心的{话题}"],
-                        "evidence_usage": ["引用样本中的使用体验"],
-                    },
-                    "citation_hotspot": {
-                        "is_hotspot": True,
-                        "evidence": "多家样本都提到{要点}",
-                    },
+                    "purpose": "概括核心价值",
+                    "subsections": [
+                        {
+                            "heading_pattern": "技术呈现：{技术}+{效果}",
+                            "purpose": "说明具体技术与效果",
+                        }
+                    ],
                 }
             ],
-            "overall_fill_guidance": ["按 hook 展开全文"],
-            "source_observations": ["样本标题均含关键词"],
         }
     )
 
@@ -645,7 +635,8 @@ def test_success_persists_guide_json_and_url_ids(db, session_factory, project, r
 
     assert result.status == "succeeded"
     assert result.guide_json is not None
-    assert result.guide_json["schema_version"] == 1
+    assert result.guide_json["schema_version"] == 2
+    assert result.guide_json["sections"][0]["subsections"]
 
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
     _persist(
@@ -656,7 +647,7 @@ def test_success_persists_guide_json_and_url_ids(db, session_factory, project, r
     guide = _load_only_guide(db, task.id)
     assert guide.status == "succeeded"
     assert guide.guide_json is not None
-    assert guide.guide_json["schema_version"] == 1
+    assert guide.guide_json["schema_version"] == 2
     assert guide.guide_json["sections"]
     assert guide.guide_markdown == "# 默认写作指导 Markdown"
     # 最终 URL id 集合按最终 LLM 输入顺序（selection 排序）
@@ -665,6 +656,35 @@ def test_success_persists_guide_json_and_url_ids(db, session_factory, project, r
         rows[_url_hash(URL_B)].id,
     ]
     assert guide.prompt_version == SKELETON_SYNTHESIZE_PROMPT_VERSION
+
+
+def test_fit_guide_placeholder_is_valid_v2_with_h3():
+    """预算拟合占位骨架是合法 v2 且含一个 H3（避免系统性低估正常 payload）。"""
+    guide = GuideJson.model_validate(combo_mod._FIT_GUIDE_JSON)
+    assert guide.schema_version == 2
+    assert guide.sections[0].subsections
+    assert guide.title_pattern
+
+
+def test_fit_guide_placeholder_length_covers_typical_section():
+    """占位骨架的序列化长度不低于典型 H2 级单节（H3 为额外增益）。
+
+    防止占位被精简为短占位词（如「占位XX」约 30 字符）导致预算拟合
+    系统性低估正常 payload 的长度量级（SPEC §12）。
+    """
+    fit_len = len(json.dumps(combo_mod._FIT_GUIDE_JSON, ensure_ascii=False))
+    typical_h2_section = {
+        "schema_version": 2,
+        "title_pattern": "2026 北京三日游全攻略：路线、美食与避坑清单",
+        "sections": [
+            {
+                "heading_pattern": "为什么北京适合安排三日行程",
+                "purpose": "说明北京核心景点分布与市区交通方式，回答读者为何选择三日游以及如何规划更高效",
+            }
+        ],
+    }
+    reference_len = len(json.dumps(typical_h2_section, ensure_ascii=False))
+    assert fit_len >= reference_len
 
 
 def test_non_retryable_llm_error_maps_skipped_llm_error_and_persists(
