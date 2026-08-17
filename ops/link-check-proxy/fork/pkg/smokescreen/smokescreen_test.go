@@ -3166,3 +3166,267 @@ func TestGeoConnectHardDeadline(t *testing.T) {
 		})
 	}
 }
+
+// ---------- Task 8: controlled-proxy metrics (design §11) ----------
+
+// TestGeoGateRejectedMetricCounted pins the Task 6 Minor 3 anchor: every gate
+// rejection increments geo.gate.rejected tagged with the low-cardinality
+// reason, on both HTTP and CONNECT proxy paths, before any DNS or dialing.
+// Each rejected request also counts against requests.total.
+func TestGeoGateRejectedMetricCounted(t *testing.T) {
+	valid := geoValidDeadlineHeader(t)
+	cases := []struct {
+		name           string
+		deadlineHeader string
+		upstreamHeader string
+		target         string
+		httpStatus     int
+		reason         string
+	}{
+		{name: "missing deadline", target: "geo-target.test:443", httpStatus: http.StatusForbidden, reason: string(GeoDeadlineReasonMissingHeader)},
+		{name: "invalid signature", deadlineHeader: geoForgedDeadlineHeader(t), target: "geo-target.test:443", httpStatus: http.StatusForbidden, reason: string(GeoDeadlineReasonInvalidSignature)},
+		{name: "expired deadline", deadlineHeader: geoExpiredDeadlineHeader(t), target: "geo-target.test:443", httpStatus: http.StatusGatewayTimeout, reason: string(GeoDeadlineReasonExpired)},
+		{name: "blocked port", deadlineHeader: valid, target: "geo-target.test:22", httpStatus: http.StatusForbidden, reason: geoRejectReasonBlockedPort},
+		{name: "client upstream proxy selection", deadlineHeader: valid, upstreamHeader: "https://proxy.invalid:8443", target: "geo-target.test:443", httpStatus: http.StatusForbidden, reason: geoRejectReasonUpstreamProxy},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/HTTP proxy", func(t *testing.T) {
+			cfg := newGeoGateConfig(t, "test-open-srv")
+			cfg.Resolver = &countingResolver{ips: parseIPs("8.8.8.8")}
+			dials := new(int32)
+			cfg.ProxyDialTimeout = countingDialer(t, dials)
+			proxySrv := proxyServer(cfg)
+			defer proxySrv.Close()
+			client, err := proxyClient(proxySrv.URL)
+			require.NoError(t, err)
+
+			req, err := http.NewRequest("GET", "http://"+tc.target+"/", nil)
+			require.NoError(t, err)
+			if tc.deadlineHeader != "" {
+				req.Header.Set(GeoDeadlineHeaderName, tc.deadlineHeader)
+			}
+			if tc.upstreamHeader != "" {
+				req.Header.Set("X-Upstream-Https-Proxy", tc.upstreamHeader)
+			}
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			resp.Body.Close()
+			require.Equal(t, tc.httpStatus, resp.StatusCode)
+
+			mc := cfg.MetricsClient.(*metrics.MockMetricsClient)
+			count, err := mc.GetCount("geo.gate.rejected", map[string]string{"reason": tc.reason})
+			require.NoError(t, err, "geo.gate.rejected{reason=%q} must be emitted", tc.reason)
+			require.Equal(t, uint64(1), count)
+			total, err := mc.GetCount("requests.total", map[string]string{})
+			require.NoError(t, err)
+			require.Equal(t, uint64(1), total)
+		})
+
+		t.Run(tc.name+"/CONNECT proxy", func(t *testing.T) {
+			cfg := newGeoGateConfig(t, "test-open-srv")
+			cfg.Resolver = &countingResolver{ips: parseIPs("8.8.8.8")}
+			dials := new(int32)
+			cfg.ProxyDialTimeout = countingDialer(t, dials)
+			proxySrv := proxyServer(cfg)
+			defer proxySrv.Close()
+
+			connectHeaders := http.Header{}
+			if tc.deadlineHeader != "" {
+				connectHeaders.Set(GeoDeadlineHeaderName, tc.deadlineHeader)
+			}
+			if tc.upstreamHeader != "" {
+				connectHeaders.Set("X-Upstream-Https-Proxy", tc.upstreamHeader)
+			}
+			client, err := proxyClientWithConnectHeaders(proxySrv.URL, connectHeaders)
+			require.NoError(t, err)
+			req, err := http.NewRequest("GET", "https://"+tc.target+"/", nil)
+			require.NoError(t, err)
+			resp, err := client.Do(req)
+			require.Nil(t, resp)
+			require.Error(t, err)
+
+			mc := cfg.MetricsClient.(*metrics.MockMetricsClient)
+			count, err := mc.GetCount("geo.gate.rejected", map[string]string{"reason": tc.reason})
+			require.NoError(t, err, "geo.gate.rejected{reason=%q} must be emitted", tc.reason)
+			require.Equal(t, uint64(1), count)
+			total, err := mc.GetCount("requests.total", map[string]string{})
+			require.NoError(t, err)
+			require.Equal(t, uint64(1), total)
+		})
+	}
+}
+
+// TestRequestsTotalCounted pins the design §11 request-total counter on both
+// proxy entry points: a traditional HTTP proxy request and a CONNECT tunnel
+// each increment requests.total exactly once.
+func TestRequestsTotalCounted(t *testing.T) {
+	cfg, err := testConfig("test-local-srv")
+	require.NoError(t, err)
+	require.NoError(t, cfg.SetAllowAddresses([]string{"127.0.0.1"}))
+	proxySrv := proxyServer(cfg)
+	defer proxySrv.Close()
+	client, err := proxyClient(proxySrv.URL)
+	require.NoError(t, err)
+
+	// Traditional HTTP proxy request.
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	}))
+	defer backend.Close()
+	resp, err := client.Get(backend.URL)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, 200, resp.StatusCode)
+
+	mc := cfg.MetricsClient.(*metrics.MockMetricsClient)
+	count, err := mc.GetCount("requests.total", map[string]string{})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), count)
+
+	// CONNECT tunnel request (HTTPS target through the proxy).
+	tlsBackend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	}))
+	defer tlsBackend.Close()
+	resp, err = client.Get(tlsBackend.URL)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, 200, resp.StatusCode)
+
+	count, err = mc.GetCount("requests.total", map[string]string{})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), count)
+}
+
+// TestGeoHardTimeoutMetricCounted pins the design §11 hard-timeout counter: a
+// GEO deadline request whose trickling response body is cut at the hard
+// deadline must increment geo.deadline.timeout_total.
+func TestGeoHardTimeoutMetricCounted(t *testing.T) {
+	const hardTimeout = time.Second
+	r := require.New(t)
+
+	upstreamClosed := make(chan time.Time, 1)
+	trickle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		fl, ok := w.(http.Flusher)
+		if !ok {
+			return
+		}
+		buf := bytes.Repeat([]byte("x"), 128)
+		for {
+			if _, err := w.Write(buf); err != nil {
+				upstreamClosed <- time.Now()
+				return
+			}
+			fl.Flush()
+			time.Sleep(100 * time.Millisecond)
+		}
+	}))
+	defer trickle.Close()
+
+	cfg := newGeoLiveGateConfig(t, "test-local-srv", hardTimeout)
+	r.NoError(cfg.SetAllowAddresses([]string{"127.0.0.1"}))
+	cfg.AllowedDestinationPorts[uint16(portOfURL(t, trickle.URL))] = struct{}{}
+	cfg.DisableKeepAlives = true // the production gate requires this
+	cfg.MaxConcurrentRequests = 1
+
+	proxySrv := proxyServer(cfg)
+	defer proxySrv.Close()
+	client, err := proxyClient(proxySrv.URL)
+	r.NoError(err)
+
+	start := time.Now()
+	req, err := http.NewRequest("GET", trickle.URL, nil)
+	r.NoError(err)
+	req.Header.Set(GeoDeadlineHeaderName, geoLiveDeadlineHeader(t, start, 2*hardTimeout))
+
+	resp, err := client.Do(req)
+	r.NoError(err)
+	defer resp.Body.Close()
+	r.Equal(http.StatusOK, resp.StatusCode)
+
+	// Drain the trickling body; the proxy ends the response at the hard
+	// deadline even though bytes keep flowing.
+	readAtCh := make(chan time.Time, 1)
+	go func() {
+		_, _ = ioutil.ReadAll(resp.Body)
+		readAtCh <- time.Now()
+	}()
+	select {
+	case readAt := <-readAtCh:
+		assertInDeadlineWindow(t, "body read end", readAt, start, hardTimeout)
+	case <-time.After(4 * time.Second):
+		trickle.CloseClientConnections()
+		t.Fatal("trickling response body kept flowing past the hard deadline")
+	}
+
+	// The hard timeout event must be counted once the proxy cut the body at
+	// the deadline.
+	select {
+	case <-upstreamClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream trickle connection was not closed at the hard deadline")
+	}
+
+	mc := cfg.MetricsClient.(*metrics.MockMetricsClient)
+	count, err := mc.GetCount("geo.deadline.timeout_total", map[string]string{})
+	r.NoError(err)
+	r.GreaterOrEqual(count, uint64(1), "geo.deadline.timeout_total must be incremented at the hard deadline")
+}
+
+// TestTunnelsActiveGauge pins the design §11 current-CONNECT-tunnels gauge:
+// TunnelLimiter emits tunnels.active on acquire and release.
+func TestTunnelsActiveGauge(t *testing.T) {
+	cfg := NewConfig()
+	mc := metrics.NewMockMetricsClient()
+	cfg.MetricsClient = mc
+	limiter := NewTunnelLimiter(1, cfg)
+
+	require.True(t, limiter.Acquire())
+	require.False(t, limiter.Acquire(), "second tunnel must be rejected at capacity")
+
+	values, err := mc.GetValues("tunnels.active", map[string]string{})
+	require.NoError(t, err)
+	require.Equal(t, []float64{1}, values, "gauge must report one active tunnel")
+
+	limiter.Release()
+	values, err = mc.GetValues("tunnels.active", map[string]string{})
+	require.NoError(t, err)
+	require.Equal(t, float64(0), values[len(values)-1], "gauge must report zero active tunnels after release")
+}
+
+// TestRequestsConcurrentGauge pins the design §11 current-HTTP-requests gauge:
+// every request (not every tenth) updates requests.concurrent on enter and on
+// exit.
+func TestRequestsConcurrentGauge(t *testing.T) {
+	cfg, err := testConfig("test-local-srv")
+	require.NoError(t, err)
+	require.NoError(t, cfg.SetAllowAddresses([]string{"127.0.0.1"}))
+	cfg.MaxConcurrentRequests = 10
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	}))
+	defer backend.Close()
+
+	handler := NewRateLimitedHandler(BuildProxy(cfg), cfg)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	client, err := proxyClient(server.URL)
+	require.NoError(t, err)
+	for i := 0; i < 3; i++ {
+		resp, err := client.Get(backend.URL)
+		require.NoError(t, err)
+		resp.Body.Close()
+	}
+
+	mc := cfg.MetricsClient.(*metrics.MockMetricsClient)
+	values, err := mc.GetValues("requests.concurrent", map[string]string{})
+	require.NoError(t, err)
+	// Three sequential requests: one gauge update on enter, one on exit, per
+	// request.
+	require.Equal(t, 6, len(values))
+	require.Equal(t, []float64{1, 0, 1, 0, 1, 0}, values)
+}

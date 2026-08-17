@@ -410,11 +410,15 @@ func isAllowedDestinationPorts(ports map[uint16]struct{}) bool {
 }
 
 // isLoopbackListenAddress reports whether addr is host:port with a loopback
-// IP host (design §7.2: the health endpoint binds to the container loopback
-// address only).
+// IP host and a numeric port (design §7.2: the health endpoint binds to the
+// container loopback address only; a non-numeric port cannot be bound and
+// must fail configuration, not the listener).
 func isLoopbackListenAddress(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
+	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
+		return false
+	}
+	if _, err := strconv.ParseUint(portStr, 10, 16); err != nil {
 		return false
 	}
 	ip := net.ParseIP(host)

@@ -2,10 +2,13 @@ package cmd
 
 import (
 	"errors"
+	"flag"
 	"fmt"
+	"io/ioutil"
 	"math"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/carlmjohnson/versioninfo"
 	log "github.com/sirupsen/logrus"
@@ -14,6 +17,28 @@ import (
 	"github.com/stripe/smokescreen/pkg/smokescreen"
 	"github.com/stripe/smokescreen/pkg/smokescreen/conntrack"
 )
+
+// HealthcheckCommand implements the "healthcheck" subcommand (brief Step 3):
+// it probes the running proxy's health endpoint with a bounded timeout,
+// accepts only HTTP 200 and never follows redirects. main() dispatches the
+// subcommand before any configuration is parsed and exits non-zero on any
+// failure.
+func HealthcheckCommand(args []string) error {
+	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	fs.SetOutput(ioutil.Discard)
+	url := fs.String(
+		"url",
+		fmt.Sprintf("http://%s%s", smokescreen.DefaultHealthListenAddress, smokescreen.DefaultHealthPath),
+		"health endpoint URL to probe",
+	)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument(s): %s", strings.Join(fs.Args(), " "))
+	}
+	return smokescreen.HealthcheckProxy(*url, smokescreen.DefaultHealthcheckTimeout)
+}
 
 // Process command line args into a configuration object.  If the "--help" or
 // "--version" flags are provided, return nil with no error.

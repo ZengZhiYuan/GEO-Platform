@@ -42,6 +42,10 @@ func (tl *TunnelLimiter) Acquire() bool {
 			return false
 		}
 		if atomic.CompareAndSwapInt64(&tl.activeTunnels, current, current+1) {
+			// Design §11: current CONNECT tunnels gauge, emitted on acquire.
+			if tl.config != nil && tl.config.MetricsClient != nil {
+				tl.config.MetricsClient.Gauge("tunnels.active", float64(current+1), 1)
+			}
 			return true
 		}
 	}
@@ -52,7 +56,11 @@ func (tl *TunnelLimiter) Release() {
 	if tl == nil || tl.maxTunnels <= 0 {
 		return
 	}
-	atomic.AddInt64(&tl.activeTunnels, -1)
+	active := atomic.AddInt64(&tl.activeTunnels, -1)
+	// Design §11: current CONNECT tunnels gauge, emitted on release.
+	if tl.config != nil && tl.config.MetricsClient != nil {
+		tl.config.MetricsClient.Gauge("tunnels.active", float64(active), 1)
+	}
 }
 
 // ActiveCount returns the current number of active tunnels.

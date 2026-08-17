@@ -44,6 +44,19 @@ var metrics = []string{
 	"resolver.deny.user_configured",
 	"resolver.lookup_time", // DNS lookup time in ms, not tagged
 	"resolver.errors_total",
+
+	// Request statistics (design §11): totals, current gauges and rate /
+	// concurrency limiting counts.
+	"requests.total",               // Total requests seen by the proxy, HTTP proxy and CONNECT
+	"requests.concurrent",          // Current in-flight HTTP requests (gauge)
+	"requests.rate_limited",        // Requests rejected by the token-bucket rate limiter
+	"requests.concurrency_limited", // Requests rejected by the concurrency limiter
+	"tunnels.active",               // Current active CONNECT tunnels (gauge)
+	"tunnels.concurrency_limited",  // CONNECT tunnels rejected at the tunnel cap
+
+	// GEO link-check controlled proxy (design §11)
+	"geo.gate.rejected",          // GEO gate rejections, tagged with the low-cardinality reason only
+	"geo.deadline.timeout_total", // Requests cut at the GEO hard deadline
 }
 
 type MetricsClientInterface interface {

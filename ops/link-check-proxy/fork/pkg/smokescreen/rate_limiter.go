@@ -93,13 +93,18 @@ func (r *RateLimitedHandler) ServeHTTP(w http.ResponseWriter, req *http.Request)
 		}
 	}
 
-	// Track concurrent requests for monitoring
+	// Track concurrent requests for monitoring (design §11): the gauge is
+	// updated on every enter and every exit, not just every tenth request.
 	concurrent := atomic.AddInt64(&r.currentConcurrentRequests, 1)
-	defer atomic.AddInt64(&r.currentConcurrentRequests, -1)
-	if r.config.MetricsClient != nil && concurrent%10 == 0 {
+	if r.config.MetricsClient != nil {
 		r.config.MetricsClient.Gauge("requests.concurrent", float64(concurrent), 1)
 	}
+	defer func() {
+		atomic.AddInt64(&r.currentConcurrentRequests, -1)
+		if r.config.MetricsClient != nil {
+			r.config.MetricsClient.Gauge("requests.concurrent", float64(atomic.LoadInt64(&r.currentConcurrentRequests)), 1)
+		}
+	}()
 
 	r.handler.ServeHTTP(w, req)
 }
-

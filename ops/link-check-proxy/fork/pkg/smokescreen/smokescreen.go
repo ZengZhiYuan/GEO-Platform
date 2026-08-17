@@ -527,10 +527,12 @@ func dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	// by the remaining budget. net.DialTimeout treats a non-positive timeout
 	// as "no timeout", so an already-expired deadline must fail explicitly.
 	dialTimeout := sctx.cfg.ConnectTimeout
+	hardDeadlineBound := false
 	var deadline time.Time
 	var err error
 	if !sctx.GeoDeadline.IsZero() {
 		deadline = sctx.GeoDeadline
+		hardDeadlineBound = true
 		if remaining := time.Until(deadline); remaining <= 0 {
 			err = os.ErrDeadlineExceeded
 		} else if remaining < dialTimeout {
@@ -555,6 +557,12 @@ func dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	}
 
 	if err != nil {
+		// Design §11: a dial that expires at the GEO hard deadline (already
+		// expired, request-context expiry, or the bounded budget elapsing) is
+		// counted as a hard timeout; ordinary dial failures are not.
+		if hardDeadlineBound && isGeoDeadlineTimeout(err) {
+			sctx.cfg.MetricsClient.Incr("geo.deadline.timeout_total", 1)
+		}
 		sctx.cfg.MetricsClient.IncrWithTags("cn.atpt.total", map[string]string{"success": "false"}, 1)
 		sctx.cfg.ConnTracker.RecordAttempt(sctx.RequestedHost, false)
 		metrics.ReportConnError(sctx.cfg.MetricsClient, err)
@@ -789,15 +797,40 @@ func newContext(cfg *Config, proxyType string, req *http.Request) *SmokescreenCo
 // request. The request context does not bound body reads after RoundTrip
 // returns, so the wrapper cancels the deadline context on Close — releasing
 // any in-flight read — while the underlying transport body fails by itself at
-// the absolute deadline (design §6.3/§7.3).
+// the absolute deadline (design §6.3/§7.3). Reads that fail at the deadline
+// are counted as hard timeouts (design §11).
 type geoDeadlineBody struct {
 	io.ReadCloser
 	cancel context.CancelFunc
+	cfg    *Config
+}
+
+func (b *geoDeadlineBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	// The absolute conn deadline surfaces as a net timeout ("i/o timeout")
+	// and the request context expiry as context.DeadlineExceeded; both mean
+	// the hard deadline cut the response (design §11).
+	if err != nil && b.cfg != nil && isGeoDeadlineTimeout(err) {
+		b.cfg.MetricsClient.Incr("geo.deadline.timeout_total", 1)
+	}
+	return n, err
 }
 
 func (b *geoDeadlineBody) Close() error {
 	b.cancel()
 	return b.ReadCloser.Close()
+}
+
+// isGeoDeadlineTimeout reports whether err represents expiry of the GEO hard
+// deadline: os.ErrDeadlineExceeded or context.DeadlineExceeded themselves, or
+// any net.Error with a timeout (a dial cut by the request context surfaces as
+// a timeout).
+func isGeoDeadlineTimeout(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func BuildProxy(config *Config) *goproxy.ProxyHttpServer {
@@ -825,8 +858,12 @@ func BuildProxy(config *Config) *goproxy.ProxyHttpServer {
 		// when the context expires, even while bytes keep flowing (reads must
 		// not refresh the budget).
 		var cancel context.CancelFunc
-		if sctx, ok := pctx.UserData.(*SmokescreenContext); ok && !sctx.GeoDeadline.IsZero() {
-			ctx, cancel = context.WithDeadline(ctx, sctx.GeoDeadline)
+		var geoDeadline time.Time
+		if sctx, ok := pctx.UserData.(*SmokescreenContext); ok {
+			geoDeadline = sctx.GeoDeadline
+			if !geoDeadline.IsZero() {
+				ctx, cancel = context.WithDeadline(ctx, geoDeadline)
+			}
 		}
 
 		resp, err := proxy.Tr.RoundTrip(req.WithContext(ctx))
@@ -834,13 +871,19 @@ func BuildProxy(config *Config) *goproxy.ProxyHttpServer {
 			if cancel != nil {
 				cancel() // failure: cancel the deadline context immediately
 			}
+			// Design §11: a round trip failing at the hard deadline (dial or
+			// header phase) is counted as a hard timeout.
+			if !geoDeadline.IsZero() && errors.Is(err, context.DeadlineExceeded) {
+				config.MetricsClient.Incr("geo.deadline.timeout_total", 1)
+			}
 			return nil, err
 		}
 		if cancel != nil {
 			// RoundTrip returns before the body is consumed; tie the body
 			// close to the context so a lazy read fails deterministically at
 			// the deadline, and the upstream connection is closed promptly.
-			resp.Body = &geoDeadlineBody{ReadCloser: resp.Body, cancel: cancel}
+			// Body reads that fail at the deadline are counted by the wrapper.
+			resp.Body = &geoDeadlineBody{ReadCloser: resp.Body, cancel: cancel, cfg: config}
 		}
 		return resp, nil
 	})
@@ -879,6 +922,10 @@ func BuildProxy(config *Config) *goproxy.ProxyHttpServer {
 
 	// Handle traditional HTTP proxy and MITM outgoing requests (smokescreen - remote )
 	proxy.OnRequest().DoFunc(func(req *http.Request, pctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
+		// Design §11: every HTTP proxy request counts against requests.total,
+		// before any gate or ACL decision.
+		config.MetricsClient.Incr("requests.total", 1)
+
 		// Set this on every request as every request mints a new goproxy.ProxyCtx
 		pctx.RoundTripper = rtFn
 
@@ -963,6 +1010,10 @@ func BuildProxy(config *Config) *goproxy.ProxyHttpServer {
 
 	// Handle CONNECT proxy to TLS & other TCP protocols destination
 	proxy.OnRequest().HandleConnectFunc(func(_ string, pctx *goproxy.ProxyCtx) (*goproxy.ConnectAction, string) {
+		// Design §11: every CONNECT tunnel request counts against
+		// requests.total, before any gate or ACL decision.
+		config.MetricsClient.Incr("requests.total", 1)
+
 		pctx.UserData = newContext(config, connectProxy, pctx.Req)
 		pctx.HTTPErrorHandler = HTTPErrorHandler
 
@@ -1305,7 +1356,10 @@ func runServer(config *Config, server *http.Server, listener net.Listener, quit 
 	}()
 
 	if err := server.Serve(listener); err != http.ErrServerClosed {
-		config.Log.Errorf("http serve error: %v", err)
+		// Design §11: an abnormal end of a critical listener is a fatal
+		// failure — the process must exit non-zero so the container restart
+		// policy restarts it.
+		config.Log.Fatalf("http serve error (critical listener failed): %v", err)
 	}
 
 	if graceful {
@@ -1479,6 +1533,10 @@ func authorizeGeoRequest(config *Config, sctx *SmokescreenContext, req *http.Req
 			allow:        false,
 			Reason:       reason,
 		}
+		// Design §11: every gate rejection is observable as
+		// geo.gate.rejected{reason=...}; the tag carries the low-cardinality
+		// reason only, never URL, query, signature, key or check_id.
+		config.MetricsClient.IncrWithTags("geo.gate.rejected", map[string]string{"reason": reason}, 1)
 		return geoRejectError{reason: reason, code: code}
 	}
 
