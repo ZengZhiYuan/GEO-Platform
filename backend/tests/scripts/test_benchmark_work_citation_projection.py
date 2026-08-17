@@ -369,10 +369,10 @@ def test_seed_capacity_data_respects_run_prompt_platform_uniqueness(
 ):
     """守卫：种子事实形态必须满足 uq_geo_observation_run_prompt_platform。
 
-    Observation 是 Run × Prompt × Platform 唯一回答事实（一个 run 只有一条
-    observation），300 件作品的 30 天窗口事实由该回答的 300 条引用承载，与
-    真实采集形态一致。此前形态（每件作品一条 observation 共用一个 run）在
-    真实 PostgreSQL 与 SQLite 上都触发 UniqueViolation（真实运行证据）。
+    Observation 是 Run × Prompt × Platform 唯一回答事实：每个 run 有
+    ``_OBS_PER_RUN`` 条 observation（不同 prompt × 平台），(run, prompt,
+    platform) 三元组必须唯一。此前形态（每件作品一条 observation 共用一个
+    run）在真实 PostgreSQL 与 SQLite 上都触发 UniqueViolation（真实运行证据）。
     """
     from app.geo_monitoring.models import TrackedWork
     from app.geo_monitoring.observation_models import Observation
@@ -380,14 +380,36 @@ def test_seed_capacity_data_respects_run_prompt_platform_uniqueness(
     args = bench.parse_args([])  # 场景默认 300 件作品
     seeded = bench._seed_capacity_data(session_factory, args)
     assert len(seeded["work_ids"]) == args.works
-    assert seeded["expected_events"] == args.works + args.works // 10
+    assert (
+        seeded["expected_events"]
+        == bench._HISTORICAL_RUNS * args.works + args.works // 10
+    )
     with session_factory() as s:
-        # 每个 run 下 observation 必须恰为 1 条（同一 prompt × platform）
+        # 历史 run 下 observation 必须恰为 _OBS_PER_RUN 条，P0 Run 恰 1 条，
+        # 且 (run, prompt, platform) 唯一（uq_geo_observation_run_prompt_platform）
         run_counts = s.execute(
             select(Observation.run_id, func.count()).group_by(Observation.run_id)
         ).all()
         assert run_counts, "种子必须写入 observation"
-        assert all(count == 1 for _run_id, count in run_counts), run_counts
+        assert sorted({count for _run_id, count in run_counts}) == [
+            1,
+            bench._OBS_PER_RUN,
+        ], run_counts
+        tuple_counts = s.execute(
+            select(
+                Observation.run_id,
+                Observation.prompt_id,
+                Observation.platform_code,
+                func.count(),
+            ).group_by(
+                Observation.run_id,
+                Observation.prompt_id,
+                Observation.platform_code,
+            )
+        ).all()
+        assert all(
+            count == 1 for _run_id, _prompt_id, _platform, count in tuple_counts
+        ), tuple_counts
         # tenant 必须非空：投影事件 staging 表 tenant_id NOT NULL（真实 PG 证据）
         null_tenant = s.scalar(
             select(func.count())
@@ -395,3 +417,58 @@ def test_seed_capacity_data_respects_run_prompt_platform_uniqueness(
             .where(TrackedWork.tenant_id.is_(None))
         )
         assert null_tenant == 0, "种子作品 tenant_id 必须非空"
+
+
+def test_seed_capacity_data_densifies_to_production_scale_facts(
+    db, session_factory
+):
+    """守卫：每件作品 30 天窗口匹配脱敏生产量级事实（设计 §17.4）。
+
+    修复轮 4/5：旧形态每件作品恰好 1 条事实（1 个 run/1 个 prompt/1 个平台/
+    300 条引用），约 40-80ms/件不足以证明 2×4 容量；新形态 12 个历史 run
+    均匀散布 30 天窗口、每个 run 6 个 Prompt × 平台回答（6 prompt × 2 平台），
+    每回答引用 50 件作品（j % 6 == k 划分全覆盖），每件作品恰好被每个 run
+    引用一次 → 每件作品 12 条事实、12 个业务日（TENS 级，确定性无随机）。
+    """
+    from app.geo_monitoring.models import AIPlatform, TrackedWork
+    from app.geo_monitoring.observation_models import Observation, ObservationCitation
+
+    args = bench.parse_args([])  # 场景默认 300 件作品
+    seeded = bench._seed_capacity_data(session_factory, args)
+    stats = seeded["citation_stats"]
+    # 每件作品 30 天窗口内事实 TENS 级（≥ 10）且覆盖多业务日
+    assert bench._HISTORICAL_RUNS == 12
+    assert bench._OBS_PER_RUN == 6
+    assert stats["min_per_work"] >= 10, stats
+    assert stats["min_days_per_work"] >= 10, stats
+    assert stats["total_historical_citations"] == bench._HISTORICAL_RUNS * args.works
+    assert seeded["expected_events"] == stats["total_historical_citations"] + args.works // 10
+    assert seeded["expected_daily_buckets"] == stats["total_historical_citations"] + args.works // 10
+    with session_factory() as s:
+        # 多 prompt × 多平台确实写入（生产量级形态的两个维度）
+        prompt_count = s.scalar(
+            select(func.count()).select_from(
+                select(Observation.prompt_id).distinct().subquery()
+            )
+        )
+        assert prompt_count == bench._OBS_PER_RUN, prompt_count
+        platform_count = s.scalar(
+            select(func.count()).select_from(AIPlatform)
+        )
+        assert platform_count >= 2, platform_count
+        work_count = s.scalar(
+            select(func.count()).select_from(TrackedWork).where(TrackedWork.is_deleted.is_(False))
+        )
+        assert work_count == args.works, work_count
+        # 每条 Observation 的引用连续编号（citation_no 1..50）
+        obs_cite_max = s.execute(
+            select(
+                ObservationCitation.observation_id,
+                func.count(),
+                func.max(ObservationCitation.citation_no),
+            ).group_by(ObservationCitation.observation_id)
+        ).all()
+        assert obs_cite_max
+        assert all(
+            count == citation_max for _obs_id, count, citation_max in obs_cite_max
+        ), obs_cite_max

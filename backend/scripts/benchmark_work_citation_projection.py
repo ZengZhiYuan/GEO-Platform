@@ -97,6 +97,15 @@ _BLOCKLIST = frozenset(
 _NO_FAULT_WORKS_AT_900S = 285
 _NO_FAULT_WORKS_AT_1800S = 300
 
+# 脱敏生产量级事实形态（设计 §17.4「每件作品按默认 30 天窗口匹配脱敏
+# 生产量级事实」）：12 个历史 run 均匀散布在 30 天窗口内（now - 3d ..
+# now - 25d），每个 run 6 条 Observation（6 个 prompt × 2 个平台交替，
+# 满足 uq_geo_observation_run_prompt_platform），每条回答引用 50 件作品
+# （j % 6 == k 划分，300 件全覆盖），每件作品恰好被每个 run 引用一次
+# → 每件作品 12 条事实、12 个业务日（TENS 级；确定性，无随机）。
+_HISTORICAL_RUNS = 12
+_OBS_PER_RUN = 6
+
 
 def acceptance_thresholds() -> dict:
     """无故障 SLA（设计 §17.4）：故障注入场景不放松这些阈值。"""
@@ -144,6 +153,9 @@ def metrics_skeleton() -> dict:
         "latency_ms": {"p50": None, "p95": None, "p99": None, "max": None, "count": 0},
         "pool_checkout_wait_ms": {"p50": None, "p95": None, "max": None},
         "pool_acquire_timeouts": 0,
+        "daily_bucket_count": 0,
+        "expected_daily_buckets": None,
+        "daily_bucket_mismatch": False,
         "run_state_status": {"completed": 0, "failed": 0, "other": 0},
         "fault_injection": {
             "active": False,
@@ -316,7 +328,9 @@ def build_plan(args: argparse.Namespace, database_url: str | None = None) -> dic
             "link_check_queue": SCENARIO["link_check_queue"],
             "independent_link_check_queue": True,
             "work_requests_at": "now - 1h",
-            "historical_facts_at": "now - 10d",
+            "historical_runs": _HISTORICAL_RUNS,
+            "observations_per_run": _OBS_PER_RUN,
+            "historical_facts_at": "now - 3d .. now - 25d（每作品 12 条事实/12 业务日）",
             "p0_run_completed_at": "now - 30min",
         },
         "database": {
@@ -421,7 +435,14 @@ class _TimedSessionFactory:
 
 
 def _seed_capacity_data(factory, args: argparse.Namespace) -> dict:
-    """固定场景种子：300 作品各 1 条 30 天窗口内事实 + P0 Run 30 条事实。"""
+    """固定场景种子：300 作品 30 天窗口内脱敏生产量级事实 + P0 Run 30 条事实。
+
+    事实形态（设计 §17.4）：12 个历史 run（completed_at = now - (3 + 2i) 天，
+    均匀散布在 30 天窗口内），每个 run 6 条 Observation（6 个 prompt × 2 平台
+    交替，满足 uq_geo_observation_run_prompt_platform），每条回答引用 50 件
+    作品（j % 6 == k 划分，300 件全覆盖），每件作品恰好被每个 run 引用一次
+    → 每件作品 12 条事实、12 个业务日（TENS 级，确定性无随机）。
+    """
     from app.core.timezone import now_utc
     from app.geo_monitoring.models import (
         AIPlatform,
@@ -450,8 +471,8 @@ def _seed_capacity_data(factory, args: argparse.Namespace) -> dict:
 
     now = now_utc()
     requested_at = now - timedelta(hours=1)  # 工作窗口结束（回填窗口内事实）
-    historical_completed_at = now - timedelta(days=10)  # 30 天窗口内事实
     p0_completed_at = now - timedelta(minutes=30)  # 窗口外，由 Run 通道处理
+    platforms = ("qwen_web", "yuanbao_web")
 
     with factory() as db:
         project = MonitorProject(
@@ -464,26 +485,38 @@ def _seed_capacity_data(factory, args: argparse.Namespace) -> dict:
             set_name="问题集",
             version_no="v1",
             status="active",
-            prompt_count=1,
+            prompt_count=_OBS_PER_RUN,
         )
         db.add(prompt_set)
         db.flush()
-        prompt = Prompt(
-            prompt_set_id=prompt_set.id,
-            prompt_code="p1",
-            prompt_text="哪个作品更好？",
-            enabled=True,
-        )
-        db.add(prompt)
-        db.flush()
-        db.add(
-            AIPlatform(
-                platform_code="qwen_web",
-                platform_name="通义千问网页",
-                adapter_type="openai_compatible",
+        prompts = [
+            Prompt(
+                prompt_set_id=prompt_set.id,
+                prompt_code=f"p{k + 1}",
+                prompt_text=f"作品问题 {k + 1}？",
                 enabled=True,
-                citation_supported=True,
             )
+            for k in range(_OBS_PER_RUN)
+        ]
+        db.add_all(prompts)
+        db.flush()
+        db.add_all(
+            [
+                AIPlatform(
+                    platform_code="qwen_web",
+                    platform_name="通义千问网页",
+                    adapter_type="openai_compatible",
+                    enabled=True,
+                    citation_supported=True,
+                ),
+                AIPlatform(
+                    platform_code="yuanbao_web",
+                    platform_name="腾讯元宝网页",
+                    adapter_type="openai_compatible",
+                    enabled=True,
+                    citation_supported=True,
+                ),
+            ]
         )
 
         def _make_run(run_no: str, completed_at: datetime) -> MonitorRun:
@@ -498,7 +531,7 @@ def _seed_capacity_data(factory, args: argparse.Namespace) -> dict:
                 analysis_status="completed",
                 report_status="skipped",
                 collection_source="official",
-                platform_codes=["qwen_web"],
+                platform_codes=list(platforms),
                 fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
                 normalization_version=CURRENT_NORMALIZATION_VERSION,
                 metric_version=CURRENT_METRIC_VERSION,
@@ -510,7 +543,6 @@ def _seed_capacity_data(factory, args: argparse.Namespace) -> dict:
             db.flush()
             return run
 
-        run_historical = _make_run("CAP-HIST", historical_completed_at)
         works: list[TrackedWork] = []
         for index in range(args.works):
             key = build_citation_url_match_key(f"https://benchmark.example.com/{index}")
@@ -538,7 +570,7 @@ def _seed_capacity_data(factory, args: argparse.Namespace) -> dict:
                     normalized_url=key.normalized_url,
                     url_match_version=key.version,
                     url_match_hash=key.sha256,
-                    discovered_at=historical_completed_at - timedelta(days=1),
+                    discovered_at=now - timedelta(days=30),
                 )
             )
 
@@ -546,46 +578,64 @@ def _seed_capacity_data(factory, args: argparse.Namespace) -> dict:
         # ck_geo_observation_citation_id_range 均为 100000000000..999999999999）；
         # 81/82 前缀保留观察/引用的既有分段意图。
         # Observation 是 Run × Prompt × Platform 唯一回答事实
-        # （uq_geo_observation_run_prompt_platform）：一个 run 只有一条
-        # observation，300 件作品的 30 天窗口事实由该回答的 300 条引用承载，
-        # 与真实采集形态一致（此前每件作品一条 observation 触发 UniqueViolation）。
-        obs_historical = Observation(
-            id=810000000000,
-            project_id=project.id,
-            run_id=run_historical.id,
-            prompt_id=prompt.id,
-            platform_code="qwen_web",
-            status="success",
-            is_valid=True,
-            contains_brand=True,
-            collected_at=historical_completed_at - timedelta(hours=1),
-        )
-        db.add(obs_historical)
-        db.flush()
+        # （uq_geo_observation_run_prompt_platform）：每个 run 6 条回答
+        # （6 个 prompt × 平台交替），每条回答承载 50 件作品的引用
+        # （j % 6 == k 划分），每件作品在每个 run 恰好命中一条引用。
+        obs_serial = 810000000000
         cite_serial = 820000000000
-        for citation_no, work in enumerate(works, start=1):
-            cite_serial += 1
-            db.add(
-                ObservationCitation(
-                    id=cite_serial,
-                    observation_id=obs_historical.id,
-                    citation_no=citation_no,  # 回答内引用序号（observation 内唯一）
-                    url=work.normalized_url,
-                    normalized_url=work.normalized_url,
-                    url_match_version=work.url_match_version,
-                    url_match_hash=work.url_match_hash,
-                    is_citation=True,
+        per_work_hits = [0] * args.works
+        days_per_work: list[set] = [set() for _ in range(args.works)]
+        bucket_keys: set[tuple] = set()
+        for run_index in range(_HISTORICAL_RUNS):
+            run_completed_at = now - timedelta(days=3 + 2 * run_index)
+            run_historical = _make_run(f"CAP-HIST-{run_index + 1}", run_completed_at)
+            for obs_index in range(_OBS_PER_RUN):
+                obs_serial += 1
+                platform = platforms[(run_index + obs_index) % 2]
+                db.add(
+                    Observation(
+                        id=obs_serial,
+                        project_id=project.id,
+                        run_id=run_historical.id,
+                        prompt_id=prompts[obs_index].id,
+                        platform_code=platform,
+                        status="success",
+                        is_valid=True,
+                        contains_brand=True,
+                        collected_at=run_completed_at - timedelta(hours=1),
+                    )
                 )
-            )
+                db.flush()
+                citation_no = 0
+                for work_index in range(args.works):
+                    if work_index % _OBS_PER_RUN != obs_index:
+                        continue
+                    citation_no += 1
+                    cite_serial += 1
+                    db.add(
+                        ObservationCitation(
+                            id=cite_serial,
+                            observation_id=obs_serial,
+                            citation_no=citation_no,  # 回答内引用序号（observation 内唯一）
+                            url=works[work_index].normalized_url,
+                            normalized_url=works[work_index].normalized_url,
+                            url_match_version=works[work_index].url_match_version,
+                            url_match_hash=works[work_index].url_match_hash,
+                            is_citation=True,
+                        )
+                    )
+                    per_work_hits[work_index] += 1
+                    days_per_work[work_index].add(run_index)
+                    bucket_keys.add((work_index, run_index, platform))
 
         # P0 Run：命中 i % 10 == 0 的 30 件作品（与工作通道同源但窗口外，不重复；
-        # 同样遵守一个 run 一条 observation 的唯一约束，30 条引用承载窗口外事实）
+        # 一个 run 一条 observation 的唯一约束同样遵守，30 条引用承载窗口外事实）
         run_p0 = _make_run("CAP-P0", p0_completed_at)
         obs_p0 = Observation(
             id=810100000000,
             project_id=project.id,
             run_id=run_p0.id,
-            prompt_id=prompt.id,
+            prompt_id=prompts[0].id,
             platform_code="qwen_web",
             status="success",
             is_valid=True,
@@ -628,11 +678,23 @@ def _seed_capacity_data(factory, args: argparse.Namespace) -> dict:
         mark_run_projection_pending(db, run_p0)
         bump_project_source_generation(db, project.id)
         db.commit()
+        citation_stats = {
+            "min_per_work": min(per_work_hits),
+            "max_per_work": max(per_work_hits),
+            "min_days_per_work": min(len(days) for days in days_per_work),
+            "max_days_per_work": max(len(days) for days in days_per_work),
+            "total_historical_citations": sum(per_work_hits),
+        }
         return {
             "project_id": project.id,
             "run_id": run_p0.id,
             "work_ids": [work.id for work in works],
-            "expected_events": args.works + args.works // 10,
+            "expected_events": citation_stats["total_historical_citations"]
+            + args.works // 10,
+            # 每个 (作品, 业务日, 平台) 一个日桶：每 run 一个业务日、每作品每 run
+            # 恰在一个平台回答中，历史 3600 + P0 30 = 3630
+            "expected_daily_buckets": len(bucket_keys) + args.works // 10,
+            "citation_stats": citation_stats,
         }
 
 
@@ -1003,11 +1065,16 @@ def run_capacity(args: argparse.Namespace, session_factory, engine) -> dict:
                 metrics["run_state_status"]["failed"] = int(count)
             else:
                 metrics["run_state_status"]["other"] += int(count)
-        # 每日桶存在性（与事件一致性由 duplicate/missing 承载）
+        # 每日桶存在性（与事件一致性由 duplicate/missing 承载；期望值由种子
+        # 形态确定性计算，两者不一致即日桶重建缺陷——独立报告，不放松 SLA）
         _daily_count = int(
             db.scalar(select(func.count()).select_from(WorkCitationDaily)) or 0
         )
         metrics["daily_bucket_count"] = _daily_count
+        metrics["expected_daily_buckets"] = seeded["expected_daily_buckets"]
+        metrics["daily_bucket_mismatch"] = (
+            _daily_count != seeded["expected_daily_buckets"]
+        )
 
     wait_ms = sorted(timed_factory.wait_ms)
     metrics["pool_checkout_wait_ms"] = {

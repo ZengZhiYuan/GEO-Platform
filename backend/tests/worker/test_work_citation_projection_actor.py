@@ -1101,16 +1101,49 @@ def test_work_actor_expired_delivery_lease_consumes_no_attempt(
 def test_work_actor_source_generation_changed_records_failed(
     db, session_factory, monkeypatch
 ):
-    """项目来源代数变化：交换复核失败，独立短事务记录稳定错误码并安排重试。"""
+    """项目来源代数在「执行认领之后、交换复核之前」演进：暂存丢弃并记录稳定错误码。
+
+    修复轮 4/5 重写（分支回归）：旧场景在 claim 之前 bump —— claim 冻结的
+    ``source_generation`` 是已演进后的值，交换复核与快照无差异，作品合法完成
+    （旧测试断言 failed 是在断言 9ef85b9 修复前的恒真值缺陷行为）。正确语义
+    与 PG 暂存丢弃契约（``lock_tracked_works`` 钩子）同构：bump 必须发生在
+    claim 之后、TX2 交换复核之前，交换复核才会检测到来源代数变化。
+    """
     seeded = _seed_work_scenario(db)
     _request_and_dispatch(db, seeded["work_id"], "tok-sg")
-    bump_project_source_generation(db, seeded["project_id"])
-    db.commit()
+    project_id = seeded["project_id"]
 
+    from app.geo_monitoring.services import work_citation_projection as svc
+
+    orig_lock = svc.lock_tracked_works
+    observed = {}
+
+    def _bump_source_then_lock(lock_db, pid, work_ids):
+        # hook 位于 TX2 行锁前：此刻 claim 已完成（running），项目来源代数
+        # 仍是 claim 冻结的旧值（项目状态行尚未创建，读作 0）
+        observed["claimed_status"] = lock_db.execute(
+            select(WorkCitationWorkProjectionState.status).where(
+                WorkCitationWorkProjectionState.work_id == seeded["work_id"]
+            )
+        ).scalar_one()
+        observed["pre_bump_source_generation"] = lock_db.execute(
+            select(WorkCitationProjectProjectionState.source_generation).where(
+                WorkCitationProjectProjectionState.project_id == project_id
+            )
+        ).scalar_one_or_none()
+        with session_factory() as bump_db:
+            bump_project_source_generation(bump_db, project_id)
+            bump_db.commit()
+        return orig_lock(lock_db, pid, work_ids)
+
+    monkeypatch.setattr(svc, "lock_tracked_works", _bump_source_then_lock)
     kicks = _spy_kick(monkeypatch)
 
     execute_work_projection(seeded["work_id"], 1, "tok-sg", session_factory=session_factory)
 
+    # 排序证明：bump 严格发生在 claim（running）之后、交换复核之前
+    assert observed["claimed_status"] == "running"
+    assert observed["pre_bump_source_generation"] in (None, 0)
     with session_factory() as s:
         state = _work_state(s, seeded["work_id"])
         assert state.status == "failed"
