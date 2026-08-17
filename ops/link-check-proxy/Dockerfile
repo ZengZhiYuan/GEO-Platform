@@ -27,6 +27,12 @@ COPY fork/ ./
 COPY testdata/ ../testdata/
 
 ARG GIT_REV=unknown
+# Deterministic version string (review Fix round 1 / Important 1): the
+# vendored versioninfo defaults DirtyBuild=false (see PATCHES.md), so a
+# container build without .git metadata reports exactly "rev-<GIT_REV>"
+# instead of an unconditional, meaningless "-dirty" suffix. The -X linker
+# flag only accepts string variables and cannot override the bool
+# DirtyBuild, hence the vendored default. Revision stays injected via -X.
 RUN CGO_ENABLED=0 go build \
         -mod=vendor \
         -trimpath \

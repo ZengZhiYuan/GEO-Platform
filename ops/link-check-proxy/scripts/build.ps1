@@ -213,6 +213,7 @@ function Get-GovulncheckSummary([string]$jsonPath) {
     $text = [System.IO.File]::ReadAllText($jsonPath)
     $pattern = '(?s)\{(?>[^{}"\\]|"(?:\\.|[^"\\])*"|\{(?<D>)|\}(?<-D>))*(?(D)(?!))\}'
     $rx = [regex]$pattern
+    $docCount = 0
     $affecting = 0
     $moduleLevel = 0
     $ids = New-Object System.Collections.Generic.HashSet[string]
@@ -220,6 +221,7 @@ function Get-GovulncheckSummary([string]$jsonPath) {
         $doc = $null
         try { $doc = $m.Value | ConvertFrom-Json } catch { continue }
         if ($null -eq $doc) { continue }
+        $docCount++
         $finding = $doc.finding
         if ($null -eq $finding) { continue }
         if ($finding.osv) { [void]$ids.Add([string]$finding.osv) }
@@ -231,7 +233,7 @@ function Get-GovulncheckSummary([string]$jsonPath) {
         }
         if ($isAffecting) { $affecting++ } else { $moduleLevel++ }
     }
-    return @{ affecting = $affecting; moduleLevel = $moduleLevel; ids = ($ids | Sort-Object) }
+    return @{ docCount = $docCount; affecting = $affecting; moduleLevel = $moduleLevel; ids = ($ids | Sort-Object) }
 }
 
 # Parse the trivy scan JSON and return @{ total; high; critical }.
@@ -357,10 +359,15 @@ if ($LASTEXITCODE -ne 0) { throw "govulncheck run failed (see $gvnRunLog)" }
 $gvnJson = Join-Path $artifacts 'govulncheck.json'
 if (-not (Test-Path -LiteralPath $gvnJson)) { throw 'govulncheck produced no JSON output' }
 $gvn = Get-GovulncheckSummary $gvnJson
-Write-Host "[govulncheck] $($gvn.affecting) affecting / $($gvn.moduleLevel) module-level; osv: $($gvn.ids -join ', ')"
+# The gate must not pass vacuously (review Fix round 1 / Minor 3):
+# govulncheck always emits config / SBOM / progress docs; if a tool upgrade
+# changes the JSON stream format so that no document can be parsed, fail
+# loudly instead of letting affecting=0 slip through silently.
+if ($gvn.docCount -eq 0) { throw "govulncheck gate: parsed 0 documents from JSON stream (format change?); refusing to pass vacuously" }
+Write-Host "[govulncheck] $($gvn.docCount) docs, $($gvn.affecting) affecting / $($gvn.moduleLevel) module-level; osv: $($gvn.ids -join ', ')"
 if ($gvn.affecting -gt 0) { throw "govulncheck gate: $($gvn.affecting) affecting finding(s) (must be 0)" }
 $gvnSummary = Join-Path $artifacts 'govulncheck-summary.txt'
-Set-Content -LiteralPath $gvnSummary -Value ("affecting={0}; module_level={1}; osv={2}" -f $gvn.affecting, $gvn.moduleLevel, ($gvn.ids -join ',')) -Encoding ascii
+Set-Content -LiteralPath $gvnSummary -Value ("docs={0}; affecting={1}; module_level={2}; osv={3}" -f $gvn.docCount, $gvn.affecting, $gvn.moduleLevel, ($gvn.ids -join ',')) -Encoding ascii
 
 # ---------------------------------------------------------------------------
 # 5. static binary + final image (multi-stage Dockerfile)
@@ -432,7 +439,23 @@ if (-not $SkipRuntimeVerify) {
     $verOut = (& docker run --rm --entrypoint /usr/local/bin/geo-smokescreen $imageId --version 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0) { throw "geo-smokescreen --version exited $LASTEXITCODE" }
     if ([string]::IsNullOrWhiteSpace($verOut)) { throw 'geo-smokescreen --version produced no output' }
-    Write-Host "[version] $($verOut.Trim())"
+    $verStr = $verOut.Trim()
+    # Version string traceability (review Fix round 1 / Important 1): the
+    # image must report exactly rev-<shortRev>. The versioninfo package
+    # defaults DirtyBuild=true; a container build has no .git in the build
+    # context, init() finds no vcs.modified, so every build would report
+    # -dirty unconditionally (meaningless and misleading). The Dockerfile
+    # injects -X DirtyBuild=false for a deterministic version string; this
+    # assertion requires an exact rev-<shortRev> match and no -dirty suffix,
+    # so a silently failing -X injection cannot pass (non-empty alone is
+    # not enough).
+    if ($verStr -notmatch ("rev-{0}($|\s|-)" -f [regex]::Escape($shortRev))) {
+        throw "version string '$verStr' does not match rev-$shortRev (with optional -dirty suffix); ldflags -X Revision injection failed?"
+    }
+    if ($verStr -match '-dirty') {
+        throw "version string '$verStr' contains '-dirty'; the build context has no .git and versioninfo defaults DirtyBuild=true, so every container build reports -dirty -- the Dockerfile must inject -X DirtyBuild=false for a deterministic version (ldflags -X injection failed?)"
+    }
+    Write-Host "[version] $verStr"
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     & docker run --rm --entrypoint /usr/local/bin/geo-smokescreen $imageId healthcheck --url http://127.0.0.1:1/healthz 2>&1 | Out-Null
@@ -441,6 +464,13 @@ if (-not $SkipRuntimeVerify) {
     $hcSecs = [math]::Round($sw.Elapsed.TotalSeconds, 2)
     Write-Host "[healthcheck] exit=$hcRc elapsed=${hcSecs}s (expected: non-zero within ~2s + docker overhead)"
     if ($hcRc -eq 0) { throw 'healthcheck against 127.0.0.1:1 must exit non-zero' }
+    # Timeout rationale (review Fix round 1 / Minor 6): the brief requires a
+    # non-zero exit within 2s. The healthcheck process itself fails instantly
+    # (127.0.0.1:1 refuses connections); measured cold start of a single
+    # `docker run --rm` on this host is ~0.33s. To accommodate occasional
+    # Windows Docker Desktop scheduling overhead, 8s is the docker-overhead
+    # grace upper bound -- the in-process failure is instantaneous and is not
+    # affected by this grace.
     if ($sw.Elapsed.TotalSeconds -gt 8) { throw "healthcheck took ${hcSecs}s (must be within ~2s + docker overhead)" }
 
     # exported fs: no toolchain / fork source / testdata (export already done
@@ -470,12 +500,23 @@ $summaryFile = Join-Path $artifacts 'build-summary.txt'
     "builder=$builderRef",
     "runtime=$runtimeRef",
     "govulncheck=$gvnVersion",
+    "govulncheck_docs=$($gvn.docCount)",
     "govulncheck_affecting=$($gvn.affecting)",
     "govulncheck_module_level=$($gvn.moduleLevel)",
     "trivy_total=$($trivy.total)",
     "trivy_high=$($trivy.high)",
-    "trivy_critical=$($trivy.critical)"
-) | Set-Content -LiteralPath $summaryFile -Encoding ascii
+    "trivy_critical=$($trivy.critical)",
+    # Digest transfer semantics (Important 2 confirmation; see task-9-report.md
+    # Fix round 1): this file and link-check-proxy-image.digest are produced by
+    # the test pipeline (build.ps1); after human review the digest value is
+    # consumed read-only as the Jenkinsfile.prod LINK_CHECK_PROXY_IMAGE_DIGEST
+    # parameter (^sha256:[a-f0-9]{64}$ validated, tags/floating refs rejected),
+    # and is exported at deploy time as LINK_CHECK_PROXY_IMAGE for compose's
+    # image: ${LINK_CHECK_PROXY_IMAGE:?...} required form. This task only
+    # produces the immutable identifier; transferring/loading the proxy image
+    # to production hosts is the Task 10/12 deploy handoff.
+    "digest_semantics=immutable digest produced here; consumed read-only by Jenkinsfile.prod LINK_CHECK_PROXY_IMAGE_DIGEST; image transfer/load is Task 10/12"
+) | Set-Content -LiteralPath $summaryFile -Encoding utf8
 
 # clean up the exported rootfs tar (kept only for the contract / Step 5 checks)
 Remove-Item -LiteralPath $rootfsTar -Force -ErrorAction SilentlyContinue

@@ -898,6 +898,13 @@ func BuildProxy(config *Config) *goproxy.ProxyHttpServer {
 				ctx, cancel = context.WithDeadline(ctx, geoDeadline)
 			}
 		}
+		// Test observability hook (fork deviation, see PATCHES.md): lets tests
+		// pin the request-context deadline binding layer, which the dial path
+		// cannot expose because net/http dials with context.WithoutCancel
+		// (golang/go#59017, commit 334ce510).
+		if config.GeoDeadlineBindHook != nil {
+			config.GeoDeadlineBindHook(ctx)
+		}
 
 		resp, err := proxy.Tr.RoundTrip(req.WithContext(ctx))
 		if err != nil {

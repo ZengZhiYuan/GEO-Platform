@@ -123,6 +123,18 @@ type Config struct {
 	// Custom Dial Timeout function to be called
 	ProxyDialTimeout func(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error)
 
+	// GeoDeadlineBindHook, if set, is invoked from the HTTP (non-CONNECT)
+	// round-trip handler with the request context right after the GEO hard
+	// deadline has been bound to it (context.WithDeadline). It exists for
+	// tests to pin the binding layer: the dial observes the deadline through
+	// context VALUES (goproxy.ProxyContextKey -> SmokescreenContext.GeoDeadline)
+	// because net/http dials with context.WithoutCancel (net/http: don't cancel
+	// Dials when requests are canceled, golang/go#59017, commit 334ce510), so
+	// the request-context deadline binding itself is not otherwise observable
+	// from the dial. The hook must be thread-safe; it is called concurrently
+	// for multiple requests.
+	GeoDeadlineBindHook func(ctx context.Context)
+
 	// Custom handler to allow clients to modify reject responses
 	// Deprecated: RejectResponseHandler is deprecated.Please use RejectResponseHandlerWithCtx instead.
 	RejectResponseHandler func(*http.Response)

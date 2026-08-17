@@ -2893,13 +2893,19 @@ func TestGeoHTTPHardDeadline(t *testing.T) {
 		// Recording dialer: capture the hard deadline as observed through the
 		// request context and the dial timeout dialContext passes down. Since
 		// Go 1.23 the net/http transport dials with context.WithoutCancel
-		// (golang/go#61753), which strips the deadline from the dial context
-		// while retaining its values; the deadline must therefore be observed
-		// through the carried ProxyCtx value (the mechanism dialContext
-		// actually uses) rather than ctx.Deadline(). The recorded deadline is
-		// the same time.Time the fork binds to the request context in rtFn
-		// (context.WithDeadline(ctx, geoDeadline)), so the window assertions
-		// below are unchanged.
+		// ("net/http: don't cancel Dials when requests are canceled",
+		// golang/go#59017, commit 334ce510), which strips the deadline from
+		// the dial context while retaining its values; the deadline must
+		// therefore be observed through the carried ProxyCtx value (the
+		// mechanism dialContext actually uses) rather than ctx.Deadline().
+		// The recorded deadline is the same time.Time the fork binds to the
+		// request context in rtFn (context.WithDeadline(ctx, geoDeadline)),
+		// so the window assertions below are unchanged.
+		//
+		// The rtFn binding layer itself is pinned through GeoDeadlineBindHook
+		// (defense in depth): the dial cannot observe the request-context
+		// deadline binding directly, so the test asserts through the hook that
+		// rtFn really bound the deadline onto the request context.
 		var dialMu sync.Mutex
 		var dialTimeouts []time.Duration
 		var dialCtxDeadlines []time.Time
@@ -2913,6 +2919,17 @@ func TestGeoHTTPHardDeadline(t *testing.T) {
 			}
 			dialMu.Unlock()
 			return net.DialTimeout(network, address, timeout)
+		}
+
+		var bindMu sync.Mutex
+		bindCtxDeadlineBound := false
+		cfg.GeoDeadlineBindHook = func(ctx context.Context) {
+			_, hasDeadline := ctx.Deadline()
+			bindMu.Lock()
+			if hasDeadline {
+				bindCtxDeadlineBound = true
+			}
+			bindMu.Unlock()
 		}
 
 		rl := NewRateLimitedHandler(BuildProxy(cfg), cfg)
@@ -2963,6 +2980,15 @@ func TestGeoHTTPHardDeadline(t *testing.T) {
 		dialMu.Unlock()
 		assertInDeadlineWindow(t, "request-context deadline", dialCtxDeadline, start, hardTimeout)
 		assertDialTimeoutIsBoundedByDeadline(t, "request-context", dialTimeout, hardTimeout)
+
+		// rtFn binding layer (defense in depth): the request context handed to
+		// the transport must actually carry the deadline binding. The dial
+		// cannot observe this directly (WithoutCancel strips it), so it is
+		// pinned through GeoDeadlineBindHook; a mutation that deletes the rtFn
+		// context.WithDeadline binding fails here.
+		bindMu.Lock()
+		r.True(bindCtxDeadlineBound, "rtFn must bind the hard deadline onto the request context (GeoDeadlineBindHook observed no deadline)")
+		bindMu.Unlock()
 
 		// The proxy must have closed the upstream connection at the deadline.
 		select {
