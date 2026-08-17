@@ -637,7 +637,7 @@ func TestClearsTraceIDHeader(t *testing.T) {
 func TestShuttingDownValue(t *testing.T) {
 	a := assert.New(t)
 
-	conf := NewConfig()
+	conf := newValidGeoProductionConfig(t)
 	conf.Port = 39381
 
 	quit := make(chan interface{})
@@ -756,7 +756,6 @@ func TestInvalidHost(t *testing.T) {
 		})
 	}
 }
-
 
 func TestErrorHeader(t *testing.T) {
 	a := assert.New(t)
@@ -1884,7 +1883,7 @@ func TestConfigValidate(t *testing.T) {
 	})
 
 	t.Run("Test valid config", func(t *testing.T) {
-		conf := NewConfig()
+		conf := newValidGeoProductionConfig(t)
 		conf.ConnectTimeout = 10 * time.Second
 		conf.ExitTimeout = 10 * time.Second
 		conf.AdditionalErrorMessageOnDeny = "Proxy denied"

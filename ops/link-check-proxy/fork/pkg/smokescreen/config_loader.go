@@ -71,6 +71,14 @@ type yamlConfig struct {
 	MaxConcurrentConnectTunnels int `yaml:"max_concurrent_connect_tunnels"`
 
 	DNSTimeout time.Duration `yaml:"dns_timeout"`
+
+	// GEO link-check controlled-proxy fields (design §7.2 / §9)
+	RequireGeoDeadlineHeader bool          `yaml:"require_geo_deadline_header"`
+	DeadlineKeysFile         string        `yaml:"deadline_keys_file"`
+	HardTimeout              time.Duration `yaml:"hard_timeout"`
+	DisableKeepAlives        bool          `yaml:"disable_keepalives"`
+	AllowedDestinationPorts  []uint16      `yaml:"allowed_destination_ports"`
+	HealthListenAddress      string        `yaml:"health_listen_address"`
 }
 
 func (c *Config) UnmarshalYAML(unmarshal func(interface{}) error) error {
@@ -239,6 +247,19 @@ func (c *Config) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	if yc.DNSTimeout > 0 {
 		c.DNSTimeout = yc.DNSTimeout
 	}
+
+	c.RequireGeoDeadlineHeader = yc.RequireGeoDeadlineHeader
+	c.DeadlineKeysFile = yc.DeadlineKeysFile
+	c.HardTimeout = yc.HardTimeout
+	c.DisableKeepAlives = yc.DisableKeepAlives
+	if yc.AllowedDestinationPorts != nil {
+		ports := make(map[uint16]struct{}, len(yc.AllowedDestinationPorts))
+		for _, port := range yc.AllowedDestinationPorts {
+			ports[port] = struct{}{}
+		}
+		c.AllowedDestinationPorts = ports
+	}
+	c.HealthListenAddress = yc.HealthListenAddress
 
 	return nil
 }

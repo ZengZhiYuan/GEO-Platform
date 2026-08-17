@@ -52,7 +52,7 @@ const (
 	DefaultStatsdAddress = "127.0.0.1:8200"
 
 	// Rate limiting defaults
-	DefaultMaxConcurrentRequests 	   = 0   // 0 = unlimited
+	DefaultMaxConcurrentRequests       = 0   // 0 = unlimited
 	DefaultMaxRequestRate              = 0.0 // 0 = unlimited
 	DefaultMaxRequestBurst             = -1  // -1 = use 2x rate
 	DefaultMaxConcurrentConnectTunnels = 0   // 0 = unlimited
@@ -210,6 +210,31 @@ type Config struct {
 	// Self-connection detection field to prevent recursive proxy attacks
 	// LocalIPs contains all IP addresses assigned to network interfaces on this host
 	LocalIPs []net.IP
+
+	// GEO link-check controlled-proxy fields (design §7.2 / §9). Enforced
+	// fail-fast by Validate().
+	//
+	// RequireGeoDeadlineHeader forces every proxied request to carry a valid
+	// X-GEO-Link-Check-Deadline signature before any DNS resolution or dialing.
+	RequireGeoDeadlineHeader bool
+	// DeadlineKeysFile is the path to the strict JSON key ring file (design §6.4).
+	DeadlineKeysFile string
+	// HardTimeout is the maximum deadline window; must be in (0, 8s].
+	HardTimeout time.Duration
+	// DisableKeepAlives disables HTTP keep-alives so fixed-deadline connections
+	// are never reused by later requests (design §7.3).
+	DisableKeepAlives bool
+	// AllowedDestinationPorts is the exact set of destination ports the proxy
+	// may dial; production requires exactly {80, 443}.
+	AllowedDestinationPorts map[uint16]struct{}
+	// HealthListenAddress binds the health endpoint to the container loopback
+	// address only.
+	HealthListenAddress string
+	// DeadlineKeys is the loaded key ring, populated by Validate().
+	DeadlineKeys *GeoDeadlineKeyRing
+	// Now is the clock used for deadline evaluation; defaults to time.Now and
+	// may be injected in tests.
+	Now func() time.Time
 }
 
 type missingRoleError struct {
@@ -669,7 +694,7 @@ func (config *Config) Validate() error {
 	if config.RejectResponseHandler != nil && config.RejectResponseHandlerWithCtx != nil {
 		return errors.New("RejectResponseHandler and RejectResponseHandlerWithCtx cannot be used together")
 	}
-	return nil
+	return config.validateGeoProductionGates()
 }
 
 func (config *Config) populateClientCaMap(pemCerts []byte) (ok bool) {
