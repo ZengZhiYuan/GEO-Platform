@@ -37,11 +37,10 @@ def _seed_run(db, **overrides) -> SkeletonAnalysisRun:
 def _classification_row(run: SkeletonAnalysisRun, domain: str, **overrides) -> dict:
     row = {
         "run_id": run.id,
-        "project_id": run.project_id,
         "tenant_id": run.tenant_id,
         "kind": "classification",
         "normalized_domain": domain,
-        "input_snapshot": {"normalized_domain": domain},
+        "input_snapshot": {"urls": []},
         "status": "pending",
     }
     row.update(overrides)

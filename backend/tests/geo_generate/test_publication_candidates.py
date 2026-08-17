@@ -13,6 +13,7 @@ from app.geo_generate.models import (
     OptimizationIssue,
     SkeletonAnalysisRun,
     SkeletonArticleGuide,
+    SkeletonTask,
 )
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
@@ -21,6 +22,7 @@ from app.geo_generate.services.publication_candidates import (
     build_publication_config_candidates,
     resolve_publication_config_candidates,
 )
+from sqlalchemy import select
 
 
 def _seed_analysis_with_issue(
@@ -78,17 +80,35 @@ def _seed_skeleton_run_with_guides(db, *, project_id: int, tenant_id: int, guide
     )
     db.add(run)
     db.flush()
-    db.add_all(
-        [
+    for guide in guides:
+        combo_tasks = tasks_repo.insert_combo_tasks(
+            db,
+            [
+                _combo_task(
+                    run,
+                    guide["normalized_domain"],
+                    guide["article_type_code"],
+                    status="succeeded",
+                )
+            ],
+        )
+        db.add(
             SkeletonArticleGuide(
-                run_id=run.id,
-                project_id=project_id,
+                skeleton_task_id=combo_tasks[0].id,
                 tenant_id=tenant_id,
-                **guide,
+                **{
+                    key: value
+                    for key, value in guide.items()
+                    if key
+                    not in {
+                        "normalized_domain",
+                        "site_name",
+                        "article_type_code",
+                        "article_type_name",
+                    }
+                },
             )
-            for guide in guides
-        ]
-    )
+        )
     db.flush()
     return run
 
@@ -96,11 +116,10 @@ def _seed_skeleton_run_with_guides(db, *, project_id: int, tenant_id: int, guide
 def _classification_task(run: SkeletonAnalysisRun, domain: str, **overrides) -> dict:
     row = {
         "run_id": run.id,
-        "project_id": run.project_id,
         "tenant_id": run.tenant_id,
         "kind": "classification",
         "normalized_domain": domain,
-        "input_snapshot": {"normalized_domain": domain},
+        "input_snapshot": {"urls": []},
         "status": "succeeded",
     }
     row.update(overrides)
@@ -112,16 +131,12 @@ def _combo_task(
 ) -> dict:
     row = {
         "run_id": run.id,
-        "project_id": run.project_id,
         "tenant_id": run.tenant_id,
         "kind": "combo",
         "normalized_domain": domain,
         "article_type_code": article_type_code,
         "article_type_name": article_type_code,
-        "input_snapshot": {
-            "normalized_domain": domain,
-            "article_type_code": article_type_code,
-        },
+        "input_snapshot": {"urls": []},
         "status": "pending",
     }
     row.update(overrides)
@@ -182,17 +197,19 @@ def _seed_partial_success_run_via_tasks(
     assert skeleton_repo.atomic_increment_after_combo(
         db, run_id=run.id, failed_delta=1
     )
+    keep_task = db.execute(
+        select(SkeletonTask).where(
+            SkeletonTask.run_id == run.id,
+            SkeletonTask.kind == "combo",
+            SkeletonTask.normalized_domain == "keep.example",
+        )
+    ).scalar_one()
     skeleton_repo.insert_guides(
         db,
         [
             {
-                "run_id": run.id,
-                "project_id": project_id,
+                "skeleton_task_id": keep_task.id,
                 "tenant_id": tenant_id,
-                "normalized_domain": "keep.example",
-                "site_name": "Keep",
-                "article_type_code": "form_howto",
-                "article_type_name": "攻略类",
                 "status": "succeeded",
                 "citation_count": 5,
                 "ai_platform_counts": {"deepseek": 2, "doubao": 1},

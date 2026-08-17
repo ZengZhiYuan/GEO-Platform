@@ -102,8 +102,12 @@ _FIT_GUIDE_JSON: dict[str, Any] = {
 class _TaskContext:
     task_id: int
     run_id: int
-    project_id: int
+    project_id: int | None
     tenant_id: int | None
+    normalized_domain: str
+    site_name: str | None
+    article_type_code: str | None
+    article_type_name: str | None
     snapshot: dict
     params: dict
     unauthorized: bool
@@ -214,27 +218,33 @@ def _load_context(
         run_missing = run is None or bool(run.is_deleted)
         unauthorized = task.kind != "combo"
         params: dict = {}
-        project_id = int(task.project_id)
+        project_id: int | None = None
         tenant_id = task.tenant_id
         if run_missing:
             unauthorized = True
         else:
+            # guide/URL classification 的 project_id 从有效 run 上下文获取；
+            # project 软删仅置 unauthorized。
+            project_id = int(run.project_id)
             params = dict(run.params or {})
             if int(run.id) != int(claimed_run_id):
                 unauthorized = True
-            if int(run.project_id) != int(task.project_id):
+            if run.tenant_id is not None and task.tenant_id != run.tenant_id:
                 unauthorized = True
             project = db.get(MonitorProject, int(run.project_id))
             if project is None or project.is_deleted:
                 unauthorized = True
             else:
-                project_id = int(project.id)
                 tenant_id = project.tenant_id
         return _TaskContext(
             task_id=int(task.id),
             run_id=int(task.run_id),
             project_id=project_id,
             tenant_id=tenant_id,
+            normalized_domain=str(task.normalized_domain or ""),
+            site_name=task.site_name,
+            article_type_code=task.article_type_code,
+            article_type_name=task.article_type_name,
             snapshot=snapshot,
             params=params,
             unauthorized=unauthorized,
@@ -260,8 +270,16 @@ def _recover_context_from_claimed(
         return _TaskContext(
             task_id=int(task.id),
             run_id=int(task.run_id),
-            project_id=int(task.project_id),
+            project_id=(
+                int(run.project_id)
+                if run is not None and not run.is_deleted
+                else None
+            ),
             tenant_id=task.tenant_id,
+            normalized_domain=str(task.normalized_domain or ""),
+            site_name=task.site_name,
+            article_type_code=task.article_type_code,
+            article_type_name=task.article_type_name,
             snapshot=dict(task.input_snapshot or {}),
             params=params,
             unauthorized=True,
@@ -271,14 +289,15 @@ def _recover_context_from_claimed(
         db.close()
 
 
-def _combo_from_snapshot(snapshot: dict) -> ComboInput:
-    type_code = str(snapshot.get("article_type_code") or "")
+def _combo_from_context(ctx: _TaskContext) -> ComboInput:
+    """从 task 顶层身份字段重建 combo 输入，忽略 snapshot 根级历史同名键。"""
+def _combo_from_context(ctx: _TaskContext) -> ComboInput:
+    type_code = str(ctx.article_type_code or "")
     article_type = get_skeleton_article_type(type_code)
     if article_type is None:
         raise ValueError(f"unknown article_type_code: {type_code}")
-    domain = str(snapshot.get("normalized_domain") or "")
     urls: list[ComboUrlInput] = []
-    for item in snapshot.get("urls") or []:
+    for item in ctx.snapshot.get("urls") or []:
         url = str(item["url"])
         urls.append(
             ComboUrlInput(
@@ -290,8 +309,8 @@ def _combo_from_snapshot(snapshot: dict) -> ComboInput:
             )
         )
     return ComboInput(
-        normalized_domain=domain,
-        site_name=str(snapshot.get("site_name") or domain),
+        normalized_domain=ctx.normalized_domain,
+        site_name=ctx.site_name or ctx.normalized_domain,
         article_type=article_type,
         urls=urls,
     )
@@ -551,22 +570,15 @@ def _guide_row(
         if not llm_input_url_ids:
             llm_input_url_ids = None
     return {
-        "run_id": ctx.run_id,
-        "project_id": ctx.project_id,
+        "skeleton_task_id": ctx.task_id,
         "tenant_id": ctx.tenant_id,
-        "normalized_domain": combo.normalized_domain,
-        "site_name": combo.site_name,
-        "article_type_code": combo.article_type.code,
-        "article_type_name": combo.article_type.name,
         "status": result.status,
         "skip_reason": result.skip_reason,
         "url_count": len(combo.urls),
         "citation_count": sum(int(item.citation_count) for item in combo.urls),
         "ai_platform_counts": _merge_platform_counts(combo.urls),
         "fetch_total": summary.total,
-        "fetch_attempted": summary.attempted,
         "fetch_succeeded": summary.succeeded,
-        "fetch_skipped": summary.skipped,
         "fetch_method_counts": _normalize_method_counts(summary.method_counts),
         "guide_markdown": guide_markdown,
         "guide_json": guide_json,
@@ -843,7 +855,7 @@ def execute_combo_task(
                 stage="context",
             )
 
-        combo = _combo_from_snapshot(ctx.snapshot)
+        combo = _combo_from_context(ctx)
         logger.info(
             "[骨架分析] 组合开始 task_id=%s run_id=%s 域名=%s 类型=%s URL总数=%d",
             task_id,

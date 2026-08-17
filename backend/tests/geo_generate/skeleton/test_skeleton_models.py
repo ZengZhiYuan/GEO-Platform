@@ -1,7 +1,7 @@
 from datetime import datetime
 
 import pytest
-from sqlalchemy import insert
+from sqlalchemy import UniqueConstraint, insert
 from sqlalchemy.exc import IntegrityError
 
 from app.geo_generate.models import (
@@ -76,7 +76,6 @@ def test_skeleton_task_kind_check_constraint(db):
         db.execute(
             insert(SkeletonTask).values(
                 run_id=run.id,
-                project_id=run.project_id,
                 tenant_id=run.tenant_id,
                 kind="classification",
                 normalized_domain="example.com",
@@ -94,7 +93,6 @@ def test_skeleton_task_combo_requires_article_type(db):
     run = _seed_run(db, status="running")
     row = SkeletonTask(
         run_id=run.id,
-        project_id=run.project_id,
         tenant_id=run.tenant_id,
         kind="combo",
         normalized_domain="example.com",
@@ -111,11 +109,10 @@ def test_skeleton_task_defaults_and_tenant(db):
     run = _seed_run(db, status="running")
     row = SkeletonTask(
         run_id=run.id,
-        project_id=run.project_id,
         tenant_id=run.tenant_id,
         kind="classification",
         normalized_domain="example.com",
-        input_snapshot={"normalized_domain": "example.com", "urls": []},
+        input_snapshot={"urls": []},
     )
     db.add(row)
     db.commit()
@@ -131,7 +128,6 @@ def test_skeleton_task_defaults_and_tenant(db):
 def test_skeleton_task_classification_partial_unique(db, skeleton_run):
     kwargs = dict(
         run_id=skeleton_run.id,
-        project_id=1,
         tenant_id=9,
         kind="classification",
         normalized_domain="example.com",
@@ -148,7 +144,6 @@ def test_skeleton_task_classification_partial_unique(db, skeleton_run):
 def test_skeleton_task_combo_partial_unique(db, skeleton_run):
     kwargs = dict(
         run_id=skeleton_run.id,
-        project_id=1,
         tenant_id=9,
         kind="combo",
         normalized_domain="example.com",
@@ -172,7 +167,7 @@ def test_skeleton_task_indexes_and_kind_status_checks_exist():
     assert "ix_geo_skeleton_task_run_kind_status" in index_names
     assert "ix_geo_skeleton_task_dispatch_due" in index_names
     assert "ix_geo_skeleton_task_lease_due" in index_names
-    assert "ix_geo_skeleton_task_tenant_project" in index_names
+    assert "ix_geo_skeleton_task_tenant_project" not in index_names
     check_names = {c.name for c in table.constraints if hasattr(c, "sqltext")}
     assert "ck_geo_skeleton_task_kind" in check_names
     assert "ck_geo_skeleton_task_article_type_by_kind" in check_names
@@ -195,23 +190,29 @@ def test_fetch_success_requires_method(db, skeleton_run):
         db.commit()
 
 
-def test_guide_unique_per_run_domain_type(db, skeleton_run):
-    kwargs = dict(
-        run_id=skeleton_run.id, project_id=1, tenant_id=9,
-        normalized_domain="example.com", article_type_code="form_howto",
-        article_type_name="攻略类", status="succeeded",
+def _seed_combo_task(db, skeleton_run, *, domain: str = "example.com") -> SkeletonTask:
+    task = SkeletonTask(
+        run_id=skeleton_run.id,
+        tenant_id=skeleton_run.tenant_id,
+        kind="combo",
+        normalized_domain=domain,
+        article_type_code="form_howto",
+        article_type_name="攻略类",
+        input_snapshot={"urls": []},
+        status="succeeded",
     )
-    db.add(SkeletonArticleGuide(**kwargs)); db.commit()
-    db.add(SkeletonArticleGuide(**kwargs))
-    with pytest.raises(IntegrityError):
-        db.commit()
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    return task
 
 
 def test_guide_json_roundtrip(db, skeleton_run):
+    task = _seed_combo_task(db, skeleton_run)
     guide = SkeletonArticleGuide(
-        run_id=skeleton_run.id, project_id=1,
-        normalized_domain="example.com", article_type_code="form_howto",
-        article_type_name="攻略类", status="succeeded",
+        skeleton_task_id=task.id,
+        tenant_id=skeleton_run.tenant_id,
+        status="succeeded",
         guide_json={
             "schema_version": 1,
             "outline": [{"h1": "核心概念", "fills": [{"slot": "定义"}]}],
@@ -227,10 +228,11 @@ def test_guide_json_roundtrip(db, skeleton_run):
 
 
 def test_guide_llm_input_url_ids_roundtrip(db, skeleton_run):
+    task = _seed_combo_task(db, skeleton_run)
     guide = SkeletonArticleGuide(
-        run_id=skeleton_run.id, project_id=1,
-        normalized_domain="example.com", article_type_code="form_howto",
-        article_type_name="攻略类", status="succeeded",
+        skeleton_task_id=task.id,
+        tenant_id=skeleton_run.tenant_id,
+        status="succeeded",
         guide_json={"schema_version": 1, "outline": []},
         llm_input_url_ids=[],
     )
@@ -243,10 +245,11 @@ def test_guide_llm_input_url_ids_roundtrip(db, skeleton_run):
 
 def test_guide_json_llm_input_url_ids_nullable_for_historical_rows(db, skeleton_run):
     # 历史行（已有 guide_markdown 但无 guide_json）允许两列保持 NULL，不回填
+    task = _seed_combo_task(db, skeleton_run, domain="legacy.example.com")
     guide = SkeletonArticleGuide(
-        run_id=skeleton_run.id, project_id=1,
-        normalized_domain="legacy.example.com", article_type_code="form_howto",
-        article_type_name="攻略类", status="succeeded",
+        skeleton_task_id=task.id,
+        tenant_id=skeleton_run.tenant_id,
+        status="succeeded",
         guide_markdown="# 旧版指南\n无结构化骨架",
     )
     db.add(guide)
@@ -255,3 +258,55 @@ def test_guide_json_llm_input_url_ids_nullable_for_historical_rows(db, skeleton_
     assert guide.guide_markdown == "# 旧版指南\n无结构化骨架"
     assert guide.guide_json is None
     assert guide.llm_input_url_ids is None
+
+
+def test_guide_uses_unique_task_business_key_without_foreign_key():
+    table = SkeletonArticleGuide.__table__
+    assert "skeleton_task_id" in table.c
+    assert table.c.skeleton_task_id.nullable is False
+    assert not table.foreign_keys
+    unique_columns = {
+        tuple(column.name for column in constraint.columns)
+        for constraint in table.constraints
+        if isinstance(constraint, UniqueConstraint)
+    }
+    assert ("skeleton_task_id",) in unique_columns
+    assert ("run_id", "normalized_domain", "article_type_code") not in unique_columns
+
+
+def test_task_and_guide_drop_derivable_columns():
+    assert "project_id" not in SkeletonTask.__table__.c
+    guide_columns = set(SkeletonArticleGuide.__table__.c.keys())
+    assert {
+        "run_id", "project_id", "normalized_domain", "site_name",
+        "article_type_code", "article_type_name",
+        "fetch_attempted", "fetch_skipped",
+    }.isdisjoint(guide_columns)
+
+
+def test_guide_second_insert_same_task_rejected_by_unique(db, skeleton_run):
+    task = SkeletonTask(
+        run_id=skeleton_run.id,
+        tenant_id=skeleton_run.tenant_id,
+        kind="combo",
+        normalized_domain="example.com",
+        article_type_code="form_howto",
+        article_type_name="攻略类",
+        input_snapshot={"urls": []},
+        status="succeeded",
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+
+    guide_kwargs = dict(
+        skeleton_task_id=task.id,
+        tenant_id=skeleton_run.tenant_id,
+        status="succeeded",
+        citation_count=3,
+    )
+    db.add(SkeletonArticleGuide(**guide_kwargs))
+    db.commit()
+    db.add(SkeletonArticleGuide(**guide_kwargs))
+    with pytest.raises(IntegrityError):
+        db.commit()

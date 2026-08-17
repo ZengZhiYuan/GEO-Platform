@@ -23,6 +23,10 @@ import pytest
 from sqlalchemy import select
 
 from app.geo_generate.agents.fetch_tool import FetchOutcome
+from app.geo_generate.agents.skeleton_agent import (
+    ComboInput,
+    ComboUrlInput,
+)
 from app.geo_generate.article_types import get_skeleton_article_type
 from app.geo_generate.models import (
     SkeletonAnalysisRun,
@@ -166,31 +170,25 @@ def _cited(url: str, *, citation_count: int, title: str | None = None) -> CitedU
 
 
 def _combo_and_snapshot(urls: list[CitedUrl]) -> tuple[Any, dict]:
-    """由 CitedUrl 列表构造 ComboInput 与 combo task 的 input_snapshot（含 normalized_url）。"""
+    """由 CitedUrl 列表构造 ComboInput 与 combo task 的 input_snapshot（仅含 urls）。"""
     article_type = get_skeleton_article_type("form_howto")
     assert article_type is not None
-    combo = combo_mod._combo_from_snapshot(
-        {
-            "normalized_domain": "example.com",
-            "site_name": "示例站",
-            "article_type_code": "form_howto",
-            "urls": [
-                {
-                    "url": u.url,
-                    "normalized_url": u.normalized_url,
-                    "title": u.title,
-                    "citation_count": u.citation_count,
-                    "ai_platform_counts": dict(u.ai_platform_counts),
-                    "quoted_texts": list(u.quoted_texts),
-                }
-                for u in urls
-            ],
-        }
+    combo = ComboInput(
+        normalized_domain="example.com",
+        site_name="示例站",
+        article_type=article_type,
+        urls=[
+            ComboUrlInput(
+                url=u.url,
+                title=u.title,
+                citation_count=u.citation_count,
+                ai_platform_counts=dict(u.ai_platform_counts),
+                quoted_texts=list(u.quoted_texts),
+            )
+            for u in urls
+        ],
     )
     snapshot = {
-        "normalized_domain": "example.com",
-        "site_name": "示例站",
-        "article_type_code": "form_howto",
         "urls": [
             {
                 "url": u.url,
@@ -272,7 +270,6 @@ def _seed_combo_task(
 ) -> SkeletonTask:
     task = SkeletonTask(
         run_id=run.id,
-        project_id=run.project_id,
         tenant_id=run.tenant_id,
         kind="combo",
         normalized_domain="example.com",
@@ -335,6 +332,10 @@ def _persist(
         run_id=run.id,
         project_id=run.project_id,
         tenant_id=run.tenant_id,
+        normalized_domain="example.com",
+        site_name="示例站",
+        article_type_code="form_howto",
+        article_type_name="攻略类",
         snapshot=snapshot,
         params=dict(run.params or {}),
         unauthorized=False,
@@ -353,11 +354,13 @@ def _persist(
     )
 
 
-def _load_only_guide(db, run_id: int) -> SkeletonArticleGuide:
+def _load_only_guide(db, task_id: int) -> SkeletonArticleGuide:
     db.expire_all()
     rows = list(
         db.execute(
-            select(SkeletonArticleGuide).where(SkeletonArticleGuide.run_id == run_id)
+            select(SkeletonArticleGuide).where(
+                SkeletonArticleGuide.skeleton_task_id == task_id
+            )
         )
         .scalars()
         .all()
@@ -483,7 +486,7 @@ def test_budget_evicted_url_not_in_final_set_or_ids(
         result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
     )
     db.expire_all()
-    guide = _load_only_guide(db, run.id)
+    guide = _load_only_guide(db, task.id)
     assert guide.status == "succeeded"
     # 被淘汰 URL 不在最终 id 集，但抓取成功台账保留
     assert set(guide.llm_input_url_ids) == {
@@ -537,7 +540,7 @@ def test_partial_fetch_failure_does_not_block(db, session_factory, project, run)
         result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
     )
     db.expire_all()
-    guide = _load_only_guide(db, run.id)
+    guide = _load_only_guide(db, task.id)
     assert guide.status == "succeeded"
     assert set(guide.llm_input_url_ids) == {
         rows[_url_hash(URL_A)].id,
@@ -545,10 +548,10 @@ def test_partial_fetch_failure_does_not_block(db, session_factory, project, run)
     }
     # guide 行 fetch_* 为真实台账事实（SPEC §6）：3 条全部尝试，成功 2 失败 1
     assert guide.fetch_total == 3
-    assert guide.fetch_attempted == 3
     assert guide.fetch_succeeded == 2
-    assert guide.fetch_skipped == 1
     assert guide.fetch_method_counts == {"trafilatura": 1, "playwright": 1}
+    assert not hasattr(guide, "fetch_attempted")
+    assert not hasattr(guide, "fetch_skipped")
     row_b = db.get(SkeletonUrlClassification, rows[_url_hash(URL_B)].id)
     assert row_b.fetch_status == "skipped"
     assert row_b.fetch_error == "http_error"
@@ -580,7 +583,7 @@ def test_zero_final_url_skipped(db, session_factory, project, run):
         result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
     )
     db.expire_all()
-    guide = _load_only_guide(db, run.id)
+    guide = _load_only_guide(db, task.id)
     assert guide.status == "skipped"
     assert guide.skip_reason == "all_urls_fetch_failed"
     assert guide.guide_json is None
@@ -618,7 +621,7 @@ def test_json_invalid_output_skipped(db, session_factory, project, run):
         result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
     )
     db.expire_all()
-    guide = _load_only_guide(db, run.id)
+    guide = _load_only_guide(db, task.id)
     assert guide.status == "skipped"
     assert guide.skip_reason == "invalid_output"
     assert guide.guide_json is None
@@ -650,7 +653,7 @@ def test_success_persists_guide_json_and_url_ids(db, session_factory, project, r
         result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
     )
     db.expire_all()
-    guide = _load_only_guide(db, run.id)
+    guide = _load_only_guide(db, task.id)
     assert guide.status == "succeeded"
     assert guide.guide_json is not None
     assert guide.guide_json["schema_version"] == 1
@@ -698,16 +701,14 @@ def test_non_retryable_llm_error_maps_skipped_llm_error_and_persists(
         result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
     )
     db.expire_all()
-    guide = _load_only_guide(db, run.id)
+    guide = _load_only_guide(db, task.id)
     assert guide.status == "skipped"
     assert guide.skip_reason == "llm_error"
     assert guide.guide_json is None
     assert guide.llm_input_url_ids is None
     # LLM 错误兜底分支同样写真实抓取台账（method_counts 经规范化含双键）
     assert guide.fetch_total == 1
-    assert guide.fetch_attempted == 1
     assert guide.fetch_succeeded == 1
-    assert guide.fetch_skipped == 0
     assert guide.fetch_method_counts == {"trafilatura": 1, "playwright": 0}
 
 
@@ -752,7 +753,7 @@ def test_real_budget_fit_evicts_low_priority_url(db, session_factory, project, r
         result=result, fetch_outcomes=fetch_outcomes, llm_url_hashes=llm_url_hashes,
     )
     db.expire_all()
-    guide = _load_only_guide(db, run.id)
+    guide = _load_only_guide(db, task.id)
     assert guide.status == "succeeded"
     assert set(guide.llm_input_url_ids) == {rows[_url_hash(URL_A)].id}
     # 被淘汰 URL 台账仍记抓取成功
@@ -761,4 +762,4 @@ def test_real_budget_fit_evicts_low_priority_url(db, session_factory, project, r
     assert row_b.fetch_method == "trafilatura"
     assert guide.fetch_total == 3
     assert guide.fetch_succeeded == 3
-    assert guide.fetch_skipped == 0
+    assert not hasattr(guide, "fetch_skipped")
