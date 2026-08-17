@@ -1,5 +1,41 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-17 骨架指南冗余不可变 run_id
+
+### 变更摘要
+
+`geo_skeleton_article_guide` 回升 `run_id BIGINT NOT NULL`，冗余自 `geo_skeleton_task.run_id` 的不可变批次归属（部分反转 0009 的删列决策，`project_id` 等其余可推导列保持删除）：
+
+- **动机**：批次维度查询（某 run 下哪些 guide 成功/跳过）不再必须 JOIN task；task 软删重建后 guide 的批次归属不丢；`task.run_id` 创建即固定、永不变更，冗余无更新异常。
+- **写入路径收口**：`insert_guides` 由仓储按 `skeleton_task_id` 从 task 推导 `run_id`，不接受调用方传入；task 不存在时 fail-fast（`ValueError`），不允许写入无归属批次的孤儿 guide。combo 执行链路代码零改动。
+- **查询路径不变**：发布候选、文章生成上下文、reconciliation 仍走 task JOIN 投影，对外 API 契约与响应结构不变。
+- **新索引** `ix_geo_skeleton_article_guide_run_status (run_id, status)`，匹配「按批次 + 状态列 guide」的主要查询形态。
+
+### 影响范围
+
+- 代码：`geo_generate/models.py`（guide 加列与索引）、`geo_generate/repositories/skeleton.py`（`insert_guides` 推导与防护）。
+- 迁移：`geo_generate_0010`（`20260817_0047-geo_generate_0010_skeleton_guide_run_id.py`）。online 升级先加可空列，按 `skeleton_task_id` 从 task 回填；回填后仍存在无匹配 task 的孤儿 guide 时 fail-fast 抛错（0009 已清理孤儿，残留即数据异常需人工介入），随后收紧 NOT NULL 并建索引。offline `--sql` 只输出 DDL，不读取计数、不输出回填 UPDATE。
+- 测试：新增 `test_skeleton_guide_run_id_migration.py` 迁移专项（回填、孤儿 fail-fast、DDL、offline）；`test_skeleton_runs_repo.py` 新增推导与未知 task 拒绝用例；`test_skeleton_models.py` 结构断言更新；10 处直接构造 guide 的测试 fixture 补 `run_id`；基线与 0007/0009 迁移专项的单头断言推进至 `geo_generate_0010`。
+- API / 配置 / 前端：无。
+
+### 兼容性
+
+- 历史 guide 由迁移按 task 回填 `run_id`，不伪造数据；孤儿行报错中止，由人工核查后重跑。
+- downgrade 删除索引与 `run_id` 列。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/skeleton/test_skeleton_guide_run_id_migration.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_runs_repo.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_models.py
+APP_TIMEZONE=UTC backend/.venv/bin/alembic -c backend/alembic.ini heads
+APP_TIMEZONE=UTC backend/.venv/bin/alembic -c backend/alembic.ini upgrade geo_generate_0009:geo_generate_0010 --sql
+```
+
+- 结果：GEO 生成域 1086 passed / 10 skipped / 0 failed；后端全量 3439 passed / 1 failed（`test_deployment_contract.py` 对 `.env.example` 的 combo 时限契约断言，属改动前已存在的基线失败，与本次无关）；迁移链单头 `geo_generate_0010`；offline `--sql` 仅含 DDL。
+
 ## 2026-08-17 骨架 JSON v2 结构精简
 
 ### 变更摘要
