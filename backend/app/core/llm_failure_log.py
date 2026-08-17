@@ -38,6 +38,7 @@ class LLMFailureSource(StrEnum):
     GEO_GENERATE_ARTICLE_GENERATION = "geo_generate.article_generation"
     GEO_GENERATE_OPTIMIZATION_REASON = "geo_generate.optimization_reason"
     GEO_GENERATE_SKELETON_CLASSIFY = "geo_generate.skeleton_classify"
+    GEO_GENERATE_SKELETON_SYNTHESIZE = "geo_generate.skeleton_synthesize"
 
 
 @dataclass(frozen=True)

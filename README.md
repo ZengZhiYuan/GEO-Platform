@@ -236,7 +236,7 @@ worker 消费三类队列：
 - `analysis`：生成确定性指标快照和 Agent 洞察。
 - `report`：生成报告文件。
 - `optimization_analysis`：生成文章工作台每周优化分析批次与单项目分析；优化理由 LLM（`GEO_GENERATE_OPTIMIZATION_REASON_ENABLED`）由 `worker-geo-generate` 与骨架分析、文章生成队列一并消费，不新增独立 Worker 进程配置。输入超限、证据不足或两次生成失败会使整个优化分析批次失败。生产启用前必须通过匿名化真实模型评测。
-- `skeleton_analysis`：信源文章骨架分析的批次扫描、短 Planner 与 reconciliation。由 `worker-geo-generate` 与优化分析、文章生成队列一并消费。分类/组合 task 由独立 `worker-skeleton-task` 消费 `skeleton_task`（默认 `--processes 2 --threads 1`；threads 必须为 1）。Playwright 并发按进程受 `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY` 限制。Scheduler 每日 03:00（Asia/Shanghai）投递批次扫描；项目级触发间隔由 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30）数据幂等判定。真实 LLM/网络 smoke 须用户显式授权。
+- `skeleton_analysis`：信源文章骨架分析的批次扫描、短 Planner 与 reconciliation；Stage C 组合算法为「快照选 URL → 抓正文 → 上下文预算兜底淘汰 → 两阶段 LLM 结构化合成 `guide_json` / `guide_markdown`」（抓取为 httpx/Trafilatura 正文抽取 → Playwright 回退）。由 `worker-geo-generate` 与优化分析、文章生成队列一并消费；分类/组合 task 由独立 `worker-skeleton-task` 消费 `skeleton_task`（默认 `--processes 2 --threads 1`；threads 必须为 1）。Playwright 并发按进程受 `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY` 限制。Scheduler 每日 03:00（Asia/Shanghai）投递批次扫描；项目级触发间隔由 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30）数据幂等判定。真实 LLM/网络 smoke 须用户显式授权。
 - `article_generation`：生成文章工作台单篇异步生成。由 `worker-geo-generate` 与优化分析、骨架分析队列一并消费；执行时读取实时全部有效品牌文本知识与最新可用对应骨架，不触网抓取/websearch；每篇文章独立 `pending → generating → completed/failed`，单篇失败不回滚同批其他文章。真实 LLM smoke 须用户显式授权。
 
 本地联调可使用上面的 all-in-one worker；生产建议按队列拆分 worker，避免采集队列积压时阻塞分析或报告任务：
@@ -545,14 +545,15 @@ docker compose down
 | `WORK_CITATION_TRACKING_ENABLED` / `WORK_TRACKING_*` | 作品引用追踪总开关、导入导出容量和链接检查参数；链接检查必须使用声明具备 SSRF、DNS rebinding 与硬墙钟超时防护的受控代理，URL 检查由独立 `work_link_check` 队列消费。默认每 300 秒扫描 100 条首次检查，一天理论调度容量 28,800 条；周期复查统一由每日 04:00 维护按 `WORK_TRACKING_LINK_CHECK_RECHECK_DAYS` 触发 |
 | `WORK_CITATION_PROJECTION_ENABLED` / `_READ_ENABLED` / `_BATCH_SIZE` / `_SCAN_SECONDS` / `_MAX_ATTEMPTS` / `_DISPATCH_LEASE_SECONDS` / `_EXECUTION_LEASE_SECONDS` / `_BACKFILL_DAYS` / `WORK_CITATION_WORK_BACKFILL_DAYS` / `WORK_CITATION_MAINTENANCE_*` / `WORK_CITATION_NEW_WORK_DEBOUNCE_SECONDS` 等 | 作品引用投影写/读开关与容量参数；写/读分离，回填、对账和容量验收完成前 READ 保持 false。投影状态由 `work_tracking` 队列的专用投影 Worker（2 进程/4 线程）消费，8 槽全局背压（P1 7 / P0 1）、同项目 P0 barrier、交付/执行双租约（120s/360s）、最多 4 次尝试（30-120-300s 退避）；作品级 30 天回看（`WORK_CITATION_WORK_BACKFILL_DAYS`）与 Run 级 180 天补偿（`WORK_CITATION_PROJECTION_BACKFILL_DAYS`）解耦；每日 04:00 维护与 60 秒兜底扫描在 worker 内调度，不写 `geo_monitor_schedule` 行。旧 `_LEASE_SECONDS`、`_RECHECK_HOURS` 键已删除，替换关系见 `.env.example` |
 | `COLLECTION_WORKER_*` / `WORK_TRACKING_WORKER_*` / `WORK_LINK_CHECK_WORKER_*` / `ANALYSIS_WORKER_*` / `REPORT_WORKER_*` / `ANALYTICS_CACHE_WORKER_*` / `GEO_GENERATE_WORKER_*` / `GEO_GENERATE_SKELETON_TASK_WORKER_*` | 生产拆分 worker 的进程数和线程数；投影 Worker 默认 2 进程/4 线程（Compose 启动参数，不承诺 Nacos 热更新），链接检查 Worker 默认 1 进程/4 线程，analytics-cache / geo-generate 默认 1/1，骨架 task Worker 默认 2/1；本地 all-in-one worker 可继续使用 `WORKER_PROCESSES` / `WORKER_THREADS`。每投影 Worker 进程连接池常驻容量 ≥ 4 并保留至少 1 个短时溢出连接用于状态回写/恢复；部署前验证全部副本 `pool_size + max_overflow` 总和 + 运维保留 ≤ PostgreSQL `max_connections` |
-| `GEO_GENERATE_SKELETON_*` | 信源文章骨架分析：Top N、窗口天数、定时批次项目级间隔（`GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS` 默认 30）、分类/组合 Actor 墙钟与 lease、task 最大认领次数、reconciliation 间隔与批大小、抓取与 Playwright 超时/并发、HTML 字节与正文字符上限、步数上限、可选 Chromium 路径与模型覆盖（空则回退 `GEO_GENERATE_LLM_MODEL`）；见 `.env.example` |
+| `GEO_GENERATE_LLM_MAX_ATTEMPTS` | 生成域统一 LLM transport retry 请求预算：每个 LLM 阶段最多实际请求次数（默认 `3`，正整数；重试只处理超时/连接/429/5xx 等可重试错误，退避基础等待固定 2 秒、指数 2、4，不新增延迟配置项） |
+| `GEO_GENERATE_SKELETON_*` | 信源文章骨架分析：Top N、窗口天数、定时批次项目级间隔（`GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS` 默认 30）、分类/组合 Actor 墙钟与 lease、task 最大认领次数、reconciliation 间隔与批大小、抓取与 Playwright 超时/并发、HTML 字节与正文字符上限、步数上限、每个 combo 最多入选并尝试抓取的 URL 数（`GEO_GENERATE_SKELETON_SELECT_K` 默认 30，范围 1..200，冻结在 run 创建时；调大费抓取和 token，调小省成本但样本更少）、可选 Chromium 路径与模型覆盖（空则回退 `GEO_GENERATE_LLM_MODEL`）；见 `.env.example` |
 | `DOUBAO_*` / `QWEN_*` / `YUANBAO_*` / `DEEPSEEK_*` / `KIMI_*` | 官方平台 Adapter 开关、模型、密钥或凭证 |
 | `MOLIZHISHU_*` / `COLLECTION_MOLIZHISHU_*` | 模力指数 API 开关、Token、超时、轮询、截图默认、回调与区域列表 |
 | `AIDSO_*` / `COLLECTION_AIDSO_MAX_POLLS` | **历史兼容**：仅用于续跑历史 pending Aidso 任务；新建 Run 不使用 |
 | `AGENT_LLM_*` | Agent 语义分析使用的 OpenAI-compatible 或 DashScope LLM 配置；`APP_ENV=prod` 时三项必填 |
 | `ANALYSIS_LLM_MAX_CONCURRENCY` | 单 Run 分析链路内 Agent LLM 受控并发上限（默认 `4`，正整数；设为 `1` 严格串行，推荐发布先 `1` 再 `2` 稳定后 `4`） |
 | `MIN_SENTIMENT_PHRASE_CONFIDENCE` | 品牌情感短语本地校验的最低 LLM 置信度（默认 `0.40`，范围 `0..1`）；低于该值的短语不落库。可由 Nacos / 进程环境变量 / `.env` 配置：Nacos 下发变更热生效（无需重启），进程环境变量 / `.env` 变更需重启 API、worker 和 scheduler。 |
-| `GEO_GENERATE_KB_BASE_URL` / `GEO_GENERATE_KB_TENANT_ID` / `GEO_GENERATE_KB_API_KEY` / `GEO_GENERATE_KB_TIMEOUT_SECONDS` | 生成域知识库向量服务（素材/竞品向量化）；`APP_ENV=prod` 时 `GEO_GENERATE_KB_BASE_URL` 与 `GEO_GENERATE_KB_TENANT_ID` 必填 |
+| `GEO_GENERATE_KB_BASE_URL` / `GEO_GENERATE_KB_API_KEY` / `GEO_GENERATE_KB_TIMEOUT_SECONDS` | 生成域知识库向量服务（素材/竞品向量化）；`APP_ENV=prod` 时 `GEO_GENERATE_KB_BASE_URL` 必填 |
 | `GEO_GENERATE_VECTORIZE_STALE_SECONDS` | `vectorizing` 超时回收阈值，默认 `300` |
 | `HTTP_REQUEST_LOG_ENABLED` / `HTTP_REQUEST_LOG_MAX_BODY_CHARS` / `HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES` / `HTTP_REQUEST_LOG_SENSITIVE_FIELDS` | `/api` 下 GET/POST/PUT/PATCH/DELETE 请求的固定 10 字段调用入参日志（默认启用；正文上限 `20000`，超限时 body 保留脱敏前缀并追加 `...[TRUNCATED]`；分块传输（`Transfer-Encoding`）、`Content-Length` 非法或超过 `1048576` 字节时记录 `body_type=omitted` 且不读取正文；无长度头且无分块传输的请求按协议正文长度为 0，记录 `body_type=none`，均不影响下游路由收到完整请求）；内建敏感字段强制脱敏、不可关闭（字段名大小写及 camelCase / 缩写驼峰 / 全大写变体均命中），`HTTP_REQUEST_LOG_SENSITIVE_FIELDS` 可逗号分隔追加字段名；紧急止损可设 `HTTP_REQUEST_LOG_ENABLED=false` 并重启 API |
 | `ID_SEGMENT_NAMESPACE` | Observation 统一事实模型 12 位 ID 环境命名空间（`10..99`）。`.env.example` 示例值非生产；上线前必须全局登记且互迁环境互不重复。号段耗尽时 readiness 报 `not_ready` 并停止新事实写入；停止写入后只能经变更评审切换到已登记、未使用且全局不冲突的新 namespace，保留旧 namespace 数据，禁止重置既有分配行 |
@@ -563,7 +564,7 @@ docker compose down
 
 - `DRAMATIQ_BROKER` 必须为 `redis`，不得为 `stub`。
 - `AGENT_LLM_BASE_URL`、`AGENT_LLM_API_KEY`、`AGENT_LLM_MODEL` 不能为空。
-- `GEO_GENERATE_KB_BASE_URL`、`GEO_GENERATE_KB_TENANT_ID` 不能为空（生成域知识库向量服务）。
+- `GEO_GENERATE_KB_BASE_URL` 不能为空（生成域知识库向量服务）；客户端不传外部 `tenant_id`，使用知识库服务默认租户 `1`。
 - `API_AUTH_ENABLED` 必须为 `true`，且必须显式配置 `API_AUTH_TOKEN_MAP_JSON` 或 `API_AUTH_BEARER_TOKENS`。
 - 启用模力指数（`MOLIZHISHU_ENABLED=true`）时，`.env` 必须显式提供 `MOLIZHISHU_ENABLED`、`MOLIZHISHU_API_TOKEN`、`MOLIZHISHU_PROVIDER_BATCH_ENABLED`，不能仅依赖代码默认值。
 - `GET /api/geo-monitoring/ready` 会返回数据库、Redis、`platform_runtime` 和可选 Nacos 诊断；`platform_runtime` 用于脱敏展示 DB 启用平台、adapter 注册、凭证数量与 `ready_for_collection` 状态，不输出 token 明文。

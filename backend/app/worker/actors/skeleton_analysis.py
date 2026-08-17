@@ -62,7 +62,7 @@ def skeleton_combo_actor_time_limit_ms(settings: object | None = None) -> int:
     """将组合 Actor 秒级配置转为 Dramatiq time_limit（毫秒）。"""
     cfg = settings if settings is not None else get_settings()
     seconds = int(
-        getattr(cfg, "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS", 1800)
+        getattr(cfg, "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS", 2400)
     )
     return seconds * 1000
 

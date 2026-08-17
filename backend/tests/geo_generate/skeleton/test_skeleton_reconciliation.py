@@ -9,11 +9,13 @@ from sqlalchemy import select
 
 from app.geo_generate.models import (
     SkeletonAnalysisRun,
+    SkeletonArticleGuide,
     SkeletonTask,
     SkeletonUrlClassification,
 )
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
+from app.geo_generate.services.skeleton import reconciliation as recon
 from app.geo_generate.services.skeleton.reconciliation import (
     ReconciliationResult,
     reconcile_skeleton_tasks,
@@ -64,15 +66,11 @@ def _classification_task(run: SkeletonAnalysisRun, domain: str, **overrides) -> 
     urls = overrides.pop("urls", [])
     row = {
         "run_id": run.id,
-        "project_id": run.project_id,
         "tenant_id": run.tenant_id,
         "kind": "classification",
         "normalized_domain": domain,
         "site_name": domain,
         "input_snapshot": {
-            "normalized_domain": domain,
-            "site_name": domain,
-            "citation_count": len(urls),
             "urls": [_snapshot_url(url) for url in urls],
         },
         "status": "pending",
@@ -86,13 +84,12 @@ def _combo_task(
 ) -> dict:
     row = {
         "run_id": run.id,
-        "project_id": run.project_id,
         "tenant_id": run.tenant_id,
         "kind": "combo",
         "normalized_domain": domain,
         "article_type_code": article_type_code,
         "article_type_name": article_type_code,
-        "input_snapshot": {"normalized_domain": domain},
+        "input_snapshot": {"urls": []},
         "status": "pending",
     }
     row.update(overrides)
@@ -121,19 +118,14 @@ def _url_row(
 
 
 def _guide_row(
-    run: SkeletonAnalysisRun,
-    domain: str,
-    article_type_code: str,
+    task_id: int,
     *,
     status: str,
+    tenant_id: int | None = 9,
 ) -> dict:
     return {
-        "run_id": run.id,
-        "project_id": run.project_id,
-        "tenant_id": run.tenant_id,
-        "normalized_domain": domain,
-        "article_type_code": article_type_code,
-        "article_type_name": article_type_code,
+        "skeleton_task_id": task_id,
+        "tenant_id": tenant_id,
         "status": status,
         "url_count": 1,
         "citation_count": 1,
@@ -422,7 +414,7 @@ def test_repairs_drifted_parent_counters_from_terminal_tasks(db, session_factory
             _classification_task(run, "bad.example", status="failed"),
         ],
     )
-    tasks_repo.insert_combo_tasks(
+    combos = tasks_repo.insert_combo_tasks(
         db,
         [
             _combo_task(run, "ok.example", CODE_HOWTO, status="succeeded"),
@@ -441,8 +433,8 @@ def test_repairs_drifted_parent_counters_from_terminal_tasks(db, session_factory
     skeleton_repo.insert_guides(
         db,
         [
-            _guide_row(run, "ok.example", CODE_HOWTO, status="succeeded"),
-            _guide_row(run, "ok.example", CODE_FAQ, status="skipped"),
+            _guide_row(combos[0].id, status="succeeded"),
+            _guide_row(combos[1].id, status="skipped"),
         ],
     )
     db.commit()
@@ -508,7 +500,7 @@ def test_finalizes_running_parent_when_all_tasks_terminal(db, session_factory):
             _classification_task(run, "b.example", status="succeeded"),
         ],
     )
-    tasks_repo.insert_combo_tasks(
+    combos = tasks_repo.insert_combo_tasks(
         db,
         [
             _combo_task(run, "a.example", CODE_HOWTO, status="succeeded"),
@@ -525,8 +517,8 @@ def test_finalizes_running_parent_when_all_tasks_terminal(db, session_factory):
     skeleton_repo.insert_guides(
         db,
         [
-            _guide_row(run, "a.example", CODE_HOWTO, status="succeeded"),
-            _guide_row(run, "b.example", CODE_HOWTO, status="succeeded"),
+            _guide_row(combos[0].id, status="succeeded"),
+            _guide_row(combos[1].id, status="succeeded"),
         ],
     )
     db.commit()
@@ -639,14 +631,14 @@ def test_repair_skips_when_parent_counters_change_concurrently(
     tasks_repo.create_classification_tasks(
         db, [_classification_task(run, "ok.example", status="succeeded")]
     )
-    tasks_repo.insert_combo_tasks(
+    combos = tasks_repo.insert_combo_tasks(
         db, [_combo_task(run, "ok.example", CODE_HOWTO, status="succeeded")]
     )
     skeleton_repo.bulk_insert_classifications(
         db, [_url_row(run, "https://ok.example/1", article_type_code=CODE_HOWTO)]
     )
     skeleton_repo.insert_guides(
-        db, [_guide_row(run, "ok.example", CODE_HOWTO, status="succeeded")]
+        db, [_guide_row(combos[0].id, status="succeeded")]
     )
     db.commit()
 
@@ -703,14 +695,14 @@ def test_young_planners_do_not_starve_running_finalize(db, session_factory):
     tasks_repo.create_classification_tasks(
         db, [_classification_task(run, "done.example", status="succeeded")]
     )
-    tasks_repo.insert_combo_tasks(
+    combos = tasks_repo.insert_combo_tasks(
         db, [_combo_task(run, "done.example", CODE_HOWTO, status="succeeded")]
     )
     skeleton_repo.bulk_insert_classifications(
         db, [_url_row(run, "https://done.example/1", article_type_code=CODE_HOWTO)]
     )
     skeleton_repo.insert_guides(
-        db, [_guide_row(run, "done.example", CODE_HOWTO, status="succeeded")]
+        db, [_guide_row(combos[0].id, status="succeeded")]
     )
     db.commit()
     planners: list[int] = []
@@ -722,3 +714,142 @@ def test_young_planners_do_not_starve_running_finalize(db, session_factory):
     assert result.runs_finalized == 1
     assert planners == []
     assert result.planners_dispatched == 0
+
+
+def test_compute_counters_joins_task_for_combo_guides(db):
+    """计数重算经 task JOIN 过滤 run，succeeded/skipped 从 guide 取，failed 从 task 取。"""
+    run = _seed_run(
+        db,
+        status="running",
+        url_total=3,
+        url_classified=2,
+        url_classification_failed=1,
+        combo_total=3,
+        combo_succeeded=0,
+        combo_skipped=0,
+        combo_failed=0,
+    )
+    tasks_repo.create_classification_tasks(
+        db, [_classification_task(run, "s.example", status="succeeded")]
+    )
+    combos = tasks_repo.insert_combo_tasks(
+        db,
+        [
+            _combo_task(run, "s.example", CODE_HOWTO, status="succeeded"),
+            _combo_task(run, "s.example", CODE_FAQ, status="succeeded"),
+            _combo_task(run, "s.example", "form_news", status="failed"),
+        ],
+    )
+    skeleton_repo.insert_guides(
+        db,
+        [
+            _guide_row(combos[0].id, status="succeeded"),
+            _guide_row(combos[1].id, status="skipped"),
+        ],
+    )
+    db.commit()
+
+    counters = recon._compute_counters(db, run.id)
+    assert counters["combo_total"] == 3
+    assert counters["combo_succeeded"] == 1
+    assert counters["combo_skipped"] == 1
+    assert counters["combo_failed"] == 1
+
+    # 另一 run 的 guide 不计入本 run
+    other = _seed_run(db, status="running", project_id=2)
+    other_combos = tasks_repo.insert_combo_tasks(
+        db, [_combo_task(other, "x.example", CODE_HOWTO, status="succeeded")]
+    )
+    skeleton_repo.insert_guides(
+        db, [_guide_row(other_combos[0].id, status="succeeded")]
+    )
+    db.commit()
+    counters2 = recon._compute_counters(db, run.id)
+    assert counters2["combo_succeeded"] == 1
+
+
+def test_validate_run_integrity_detects_logical_issues(db):
+    """完整性检查能检测非 combo 关联、租户不一致、终态矛盾与缺失 guide。"""
+    run = _seed_run(
+        db,
+        status="running",
+        url_total=4,
+        url_classified=4,
+        url_classification_failed=0,
+        combo_total=4,
+        combo_succeeded=0,
+        combo_skipped=0,
+        combo_failed=0,
+    )
+    tasks_repo.create_classification_tasks(
+        db, [_classification_task(run, "s.example", status="succeeded")]
+    )
+    classification_task = db.execute(
+        select(SkeletonTask).where(
+            SkeletonTask.run_id == run.id,
+            SkeletonTask.kind == "classification",
+        )
+    ).scalar_one()
+    combos = tasks_repo.insert_combo_tasks(
+        db,
+        [
+            # succeeded 无 guide
+            _combo_task(run, "s.example", CODE_HOWTO, status="succeeded"),
+            # 非 combo task 关联 guide
+            _combo_task(run, "s.example", CODE_FAQ, status="succeeded"),
+            # tenant 不一致
+            _combo_task(run, "s.example", "form_news", status="succeeded"),
+            # failed task 却存在 guide
+            _combo_task(run, "s.example", "form_news2", status="failed"),
+        ],
+    )
+    skeleton_repo.insert_guides(
+        db,
+        [
+            # 关联到 classification task：guide_task_not_combo
+            _guide_row(classification_task.id, status="succeeded"),
+            _guide_row(combos[1].id, status="succeeded"),
+            # guide 与 task 租户不一致
+            _guide_row(combos[2].id, status="succeeded", tenant_id=999),
+            _guide_row(combos[3].id, status="succeeded"),
+        ],
+    )
+    task_with_tenant = db.get(SkeletonTask, combos[2].id)
+    assert task_with_tenant is not None
+    task_with_tenant.tenant_id = 888
+    db.commit()
+
+    issues = recon._validate_run_integrity(db, run.id)
+    assert "guide_task_not_combo" in issues
+    assert "tenant_mismatch" in issues
+    assert "guide_task_tenant_mismatch" in issues
+    assert "succeeded_task_without_guide" in issues
+    assert "failed_task_with_guide" in issues
+
+
+def test_orphan_scans_find_dangling_guides_and_tasks(db):
+    """无法推导 run 的孤立 guide/task 由全局扫描统计，不猜测修复。"""
+    _seed_run(db, status="running", project_id=3)
+    orphan_guide = SkeletonArticleGuide(
+        skeleton_task_id=999999,
+        run_id=888888,  # 占位批次 id；孤儿语义由 skeleton_task_id 无匹配 task 表达
+        tenant_id=9,
+        status="succeeded",
+        citation_count=1,
+    )
+    db.add(orphan_guide)
+    orphan_task = SkeletonTask(
+        run_id=777777,  # 不存在的 run
+        tenant_id=9,
+        kind="combo",
+        normalized_domain="ghost.example",
+        article_type_code=CODE_HOWTO,
+        article_type_name=CODE_HOWTO,
+        input_snapshot={"urls": []},
+        status="succeeded",
+    )
+    db.add(orphan_task)
+    db.commit()
+
+    assert recon._count_orphan_guides(db) == 1
+    assert recon._count_orphan_tasks(db) == 1

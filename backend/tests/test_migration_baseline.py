@@ -127,6 +127,9 @@ WORK_CITATION_TRACKING_NAME = (
 WORK_CITATION_MATCH_INDEX_NAME = (
     "20260811_0043-geo_monitoring_0042_work_citation_match_index.py"
 )
+SKELETON_GUIDE_JSON_NAME = (
+    "20260813_0045-geo_generate_0008_skeleton_article_guide_json.py"
+)
 GEO_GENERATE_0007_SKELETON_TASKS_NAME = (
     "20260813_0044-geo_generate_0007_skeleton_tasks.py"
 )
@@ -138,6 +141,12 @@ WORK_CITATION_PROJECTION_NAME = (
 )
 WORK_CITATION_PROJECTION_CONCURRENCY_NAME = (
     "20260816_0045-geo_monitoring_0045_work_citation_projection_concurrency.py"
+)
+GEO_GENERATE_0009_SKELETON_TASK_GUIDE_KEY_NAME = (
+    "20260817_0046-geo_generate_0009_skeleton_task_guide_business_key.py"
+)
+GEO_GENERATE_0010_SKELETON_GUIDE_RUN_ID_NAME = (
+    "20260817_0047-geo_generate_0010_skeleton_guide_run_id.py"
 )
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
@@ -188,9 +197,11 @@ EXPECTED_MIGRATIONS = [
     GEO_GENERATE_0007_SKELETON_TASKS_NAME,
     UTC_TIMESTAMPTZ_NAME,
     WORK_CITATION_PROJECTION_NAME,
+    SKELETON_GUIDE_JSON_NAME,
     WORK_CITATION_PROJECTION_CONCURRENCY_NAME,
+    GEO_GENERATE_0009_SKELETON_TASK_GUIDE_KEY_NAME,
+    GEO_GENERATE_0010_SKELETON_GUIDE_RUN_ID_NAME,
 ]
-
 
 def test_alembic_has_monitoring_migrations_in_order():
     versions = sorted(
@@ -232,6 +243,15 @@ def test_work_tracking_match_indexes_cover_hash_legacy_and_due_scan():
     assert "substr(normalized_url, 1, 256)" in migration
     assert '"next_check_at ASC NULLS FIRST"' in migration
     assert "geo_prompt_set" not in migration
+
+
+def test_skeleton_guide_json_migration_extends_current_head_chain():
+    migration = (VERSIONS_DIR / SKELETON_GUIDE_JSON_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert 'revision = "geo_generate_0008"' in migration
+    assert 'down_revision = "geo_monitoring_0044"' in migration
 
 
 def test_baseline_contains_only_monitoring_business_tables():
@@ -343,7 +363,7 @@ def test_work_citation_projection_concurrency_migration_extends_current_head():
     )
 
     assert 'revision = "geo_monitoring_0045"' in migration
-    assert 'down_revision = "geo_monitoring_0044"' in migration
+    assert 'down_revision = "geo_generate_0010"' in migration
 
 
 def test_work_citation_projection_concurrency_migration_creates_control_tables():

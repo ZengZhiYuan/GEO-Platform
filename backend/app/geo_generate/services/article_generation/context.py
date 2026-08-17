@@ -124,7 +124,9 @@ def load_live_article_generation_context(
     )
     if guide_pair is None:
         raise ArticleGenerationContextError("当前发布配置缺少可用文章骨架")
-    run, guide = guide_pair
+    run, record = guide_pair
+    guide = record.guide
+    task = record.task
 
     alias_map = brand_repo.list_enabled_alias_names_by_brand_ids(
         db, brand_ids=[brand.id]
@@ -199,10 +201,11 @@ def load_live_article_generation_context(
         competitors=tuple(competitors),
         guide={
             "run_id": run.id,
-            "normalized_domain": guide.normalized_domain,
-            "site_name": guide.site_name,
-            "article_type_code": guide.article_type_code,
-            "article_type_name": guide.article_type_name,
+            "normalized_domain": task.normalized_domain,
+            "site_name": task.site_name,
+            "article_type_code": task.article_type_code,
+            "article_type_name": task.article_type_name,
             "guide_markdown": guide.guide_markdown,
+            "guide_json": guide.guide_json,
         },
     )

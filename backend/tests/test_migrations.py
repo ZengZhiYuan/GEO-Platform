@@ -914,11 +914,11 @@ def test_work_citation_projection_concurrency_revision_extends_current_head():
     migration = _work_citation_projection_concurrency_migration_text()
 
     assert 'revision = "geo_monitoring_0045"' in migration
-    assert 'down_revision = "geo_monitoring_0044"' in migration
+    assert 'down_revision = "geo_generate_0010"' in migration
 
 
 def test_work_citation_projection_concurrency_offline_sql_renders_control_tables():
-    sql = _run_alembic_sql("upgrade", "geo_monitoring_0044:geo_monitoring_0045")
+    sql = _run_alembic_sql("upgrade", "geo_generate_0010:geo_monitoring_0045")
 
     assert "CREATE TABLE geo_work_citation_work_projection_state" in sql
     assert "CREATE TABLE geo_work_citation_project_projection_state" in sql
@@ -929,7 +929,7 @@ def test_work_citation_projection_concurrency_offline_sql_renders_control_tables
 
 
 def test_work_citation_projection_concurrency_offline_sql_drops_old_run_state_check():
-    sql = _run_alembic_sql("upgrade", "geo_monitoring_0044:geo_monitoring_0045")
+    sql = _run_alembic_sql("upgrade", "geo_generate_0010:geo_monitoring_0045")
 
     assert (
         "ALTER TABLE geo_work_citation_projection_state "

@@ -88,15 +88,11 @@ def _classification_task_row(
 ) -> dict:
     row = {
         "run_id": run.id,
-        "project_id": run.project_id,
         "tenant_id": run.tenant_id,
         "kind": "classification",
         "normalized_domain": domain,
         "site_name": f"站点-{domain}",
         "input_snapshot": {
-            "normalized_domain": domain,
-            "site_name": f"站点-{domain}",
-            "citation_count": len(urls),
             "urls": [_snapshot_url(url) for url in urls],
         },
         "status": "pending",
@@ -215,6 +211,14 @@ def test_execute_classification_task_success_creates_combo_tasks(db, session_fac
     assert {c.article_type_code for c in combos} == {CODE_A, CODE_FAQ}
     assert all(c.status == "pending" for c in combos)
     assert all(c.next_dispatch_at is not None for c in combos)
+    assert all(set(c.input_snapshot) == {"urls"} for c in combos)
+    assert all(c.input_snapshot["urls"] for c in combos)
+    assert all(c.normalized_domain == "a.example" for c in combos)
+    assert all(c.site_name == "站点-a.example" for c in combos)
+    assert {c.article_type_code: c.article_type_name for c in combos} == {
+        SKELETON_ARTICLE_TYPES[0].code: SKELETON_ARTICLE_TYPES[0].name,
+        CODE_FAQ: SKELETON_ARTICLE_TYPES[6].name,
+    }
     rows = _classifications(db, run.id)
     assert {row.url: row.article_type_code for row in rows} == {
         "https://a.example/1": CODE_A,
@@ -502,13 +506,12 @@ def test_last_classification_finalizes_when_existing_combos_terminal(
         [
             {
                 "run_id": run.id,
-                "project_id": run.project_id,
                 "tenant_id": run.tenant_id,
                 "kind": "combo",
                 "normalized_domain": "done.example",
                 "article_type_code": CODE_A,
                 "article_type_name": CODE_A,
-                "input_snapshot": {"normalized_domain": "done.example"},
+                "input_snapshot": {"urls": []},
                 "status": "succeeded",
             }
         ],
@@ -633,6 +636,40 @@ def test_context_gone_after_claim_fails_when_task_row_still_exists(
     assert refreshed.url_classification_failed == 1
     assert refreshed.combo_total == 0
     assert refreshed.status == "running"
+
+
+def test_worker_ignores_stale_snapshot_identity_fields(db, session_factory):
+    """snapshot 根级历史身份字段即使存在也与 task 顶层冲突，Worker 必须忽略。"""
+    run, task = _seed_classification_task(db, urls=["https://a.example/1"])
+    task.normalized_domain = "task.example"
+    task.site_name = "Task Site"
+    task.input_snapshot = {
+        "normalized_domain": "stale.example",
+        "site_name": "Stale Site",
+        "citation_count": 999,
+        "urls": [_snapshot_url("https://a.example/1")],
+    }
+    db.commit()
+    fake_llm = FakeLlm([valid_response_for([CODE_A])])
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        dispatch_combos=lambda _ids: None,
+    )
+
+    assert outcome == "succeeded"
+    assert len(fake_llm.calls) == 1
+    assert "task.example" in fake_llm.calls[0]["user_prompt"]
+    assert "Task Site" in fake_llm.calls[0]["user_prompt"]
+    assert "stale.example" not in fake_llm.calls[0]["user_prompt"]
+    combos = _combos(db, run.id)
+    assert len(combos) == 1
+    assert combos[0].normalized_domain == "task.example"
+    assert combos[0].site_name == "Task Site"
+    assert set(combos[0].input_snapshot) == {"urls"}
+    assert combos[0].input_snapshot["urls"]
 
 
 def test_missing_project_fails_with_redacted_summary(db, session_factory):

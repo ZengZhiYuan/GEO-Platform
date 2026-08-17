@@ -39,14 +39,38 @@ class GenerateLlmError(Exception):
         *,
         retryable: bool = False,
         code: str = "llm_error",
+        detail: str | None = None,
     ) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.code = code
+        # 可选错误摘要：供调用方做 JSON 结构修正重试；不含超长原始内容
+        self.detail = detail
 
 
 class GenerateLlmNotConfiguredError(GenerateLlmError):
     """生成域 LLM 配置缺失（base_url / api_key / model）。"""
+
+
+def _error_summary_for_retry(exc: Exception, max_chars: int = 2000) -> str:
+    """生成可放入修正 prompt 的 parse/schema 错误摘要。
+
+    只提取字段路径与错误消息，不包含模型输出的完整原文；
+    超长内容截断到 ``max_chars`` 字符内。
+    """
+    if isinstance(exc, ValidationError):
+        try:
+            parts: list[str] = []
+            for err in exc.errors():
+                loc = ".".join(str(p) for p in err.get("loc") or ())
+                msg = str(err.get("msg") or "")
+                parts.append(f"{loc}: {msg}" if loc else msg)
+            summary = "; ".join(parts) or str(exc)
+        except Exception:  # noqa: BLE001 — 摘要兜底，不影响业务
+            summary = str(exc)
+    else:
+        summary = str(exc) or exc.__class__.__name__
+    return summary[:max_chars]
 
 
 def _map_status_error(status_code: int) -> GenerateLlmError:
@@ -226,7 +250,11 @@ class GenerateLlm:
                 started_at=started_at,
                 finished_at=now_store(),
             )
-            raise GenerateLlmError("LLM response missing message content") from exc
+            raise GenerateLlmError(
+                "LLM response missing message content",
+                retryable=False,
+                code="empty_content",
+            ) from exc
 
         if content is None or not str(content).strip():
             self._emit(
@@ -239,7 +267,11 @@ class GenerateLlm:
                 started_at=started_at,
                 finished_at=now_store(),
             )
-            raise GenerateLlmError("LLM response content is empty")
+            raise GenerateLlmError(
+                "LLM response content is empty",
+                retryable=False,
+                code="empty_content",
+            )
         return str(content)
 
     def report_business_failure(
@@ -337,6 +369,9 @@ class GenerateLlm:
                 started_at=started_at,
                 finished_at=now_store(),
             )
+            # 注：generate_parsed 的缺失/空内容路径保留 code="parse_error"，
+            # 不带 detail 因而调用方不可做 JSON 结构修正，与 generate_text
+            # 的 empty_content 语义一致（均非 retryable、业务方按预算处理）。
             raise GenerateLlmError(
                 "LLM response missing message content",
                 retryable=False,
@@ -354,6 +389,8 @@ class GenerateLlm:
                 started_at=started_at,
                 finished_at=now_store(),
             )
+            # 同上注释：空内容保留 parse_error（无 detail 不可修正），
+            # 语义与 generate_text 的 empty_content 一致。
             raise GenerateLlmError(
                 "LLM response content is empty",
                 retryable=False,
@@ -378,6 +415,7 @@ class GenerateLlm:
                 "LLM json_object failed schema validation",
                 retryable=False,
                 code="parse_error",
+                detail=_error_summary_for_retry(exc),
             ) from exc
 
     def _emit(

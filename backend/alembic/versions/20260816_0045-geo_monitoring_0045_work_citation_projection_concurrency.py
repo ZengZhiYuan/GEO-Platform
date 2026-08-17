@@ -1,7 +1,7 @@
 """geo_monitoring: work/project projection control state tables + run state dispatched.
 
 Revision ID: geo_monitoring_0045
-Revises: geo_monitoring_0044 (work_citation_projection)
+Revises: geo_generate_0010 (skeleton_guide_run_id)
 Create Date: 2026-08-16
 """
 
@@ -12,7 +12,7 @@ from alembic import op
 
 
 revision = "geo_monitoring_0045"
-down_revision = "geo_monitoring_0044"
+down_revision = "geo_generate_0010"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

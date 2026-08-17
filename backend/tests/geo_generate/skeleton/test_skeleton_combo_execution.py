@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
+
 from sqlalchemy import select
 
 from app.geo_generate.agents.chromium_process_runtime import (
@@ -29,6 +31,7 @@ from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.services.prompts import SKELETON_PROMPT_VERSION
 from app.geo_generate.services.skeleton.classification import CLASSIFICATION_PROMPT_VERSION
+from app.geo_generate.services.skeleton import combo_execution as combo_execution_mod
 from app.geo_generate.services.skeleton.combo_execution import execute_combo_task
 from app.geo_monitoring.models import MonitorProject
 from tests.geo_generate.skeleton.test_playwright_runtime import FakePlaywrightFactory
@@ -129,7 +132,6 @@ def _combo_task_row(
 ) -> dict:
     row = {
         "run_id": run.id,
-        "project_id": run.project_id,
         "tenant_id": run.tenant_id,
         "kind": "combo",
         "normalized_domain": domain,
@@ -137,11 +139,6 @@ def _combo_task_row(
         "article_type_code": type_code,
         "article_type_name": type_name,
         "input_snapshot": {
-            "normalized_domain": domain,
-            "site_name": f"站点-{domain}",
-            "citation_count": len(urls),
-            "article_type_code": type_code,
-            "article_type_name": type_name,
             "urls": [_snapshot_url(url) for url in urls],
         },
         "status": "pending",
@@ -179,12 +176,11 @@ def _seed_combo(
         [
             {
                 "run_id": run.id,
-                "project_id": run.project_id,
                 "tenant_id": run.tenant_id,
                 "kind": "classification",
                 "normalized_domain": domain,
                 "site_name": f"站点-{domain}",
-                "input_snapshot": {"normalized_domain": domain, "urls": []},
+                "input_snapshot": {"urls": []},
                 "status": "succeeded",
             }
         ],
@@ -240,8 +236,14 @@ def _guides(db, run_id: int) -> list[SkeletonArticleGuide]:
     return list(
         db.execute(
             select(SkeletonArticleGuide)
+            .join(
+                SkeletonTask,
+                SkeletonTask.id == SkeletonArticleGuide.skeleton_task_id,
+            )
             .where(
-                SkeletonArticleGuide.run_id == run_id,
+                SkeletonTask.run_id == run_id,
+                SkeletonTask.kind == "combo",
+                SkeletonTask.is_deleted.is_(False),
                 SkeletonArticleGuide.is_deleted.is_(False),
             )
             .order_by(SkeletonArticleGuide.id.asc())
@@ -303,7 +305,9 @@ class SuccessFetcher:
         self.security_policy = security_policy
         self.calls: list[str] = []
 
-    async def fetch_once(self, url: str) -> FetchOutcome:
+    async def fetch_once(
+        self, url: str, *, quoted_texts: tuple[str, ...] = ()
+    ) -> FetchOutcome:
         self.calls.append(url)
         if self.runtime is not None and self.security_policy is not None:
             await self.runtime.render_html(url, security_policy=self.security_policy)
@@ -328,20 +332,38 @@ class RecordingRuntime:
 def _install_analyze(monkeypatch, *, result: ComboResult | None = None, raise_exc=None):
     captured: dict[str, Any] = {}
 
-    async def _fake_analyze(**kwargs: Any) -> ComboResult:
+    async def _fake_analyze(**kwargs: Any) -> tuple[ComboResult, list[FetchOutcome], list[str]]:
         captured["kwargs"] = kwargs
-        fetcher = kwargs["fetcher"]
         combo = kwargs["combo"]
         if raise_exc is not None:
             raise raise_exc
+        allowed = {item.url for item in combo.urls}
+        policy = UrlSecurityPolicy(allowed, combo_execution_mod._default_dns_resolver)
+        fetcher_factory = kwargs["fetcher_factory"]
+        assert fetcher_factory is not None
+        fetcher = fetcher_factory(
+            runtime=kwargs["runtime"],
+            security_policy=policy,
+            http_client=None,
+            allowed_urls=allowed,
+        )
+        outcomes: list[FetchOutcome] = []
         for item in combo.urls:
-            await fetcher.fetch_once(item.url)
+            outcome = await fetcher.fetch_once(
+                item.url, quoted_texts=tuple(item.quoted_texts)
+            )
+            outcomes.append(outcome)
         assert result is not None
-        return result
+        return result, outcomes, []
 
     monkeypatch.setattr(
-        "app.geo_generate.services.skeleton.combo_execution.analyze_combo",
+        "app.geo_generate.services.skeleton.combo_execution._analyze_combo_async",
         _fake_analyze,
+    )
+    # 组合执行已被 stub，synthesize LLM 仅作为 model_name 来源注入，避免无配置报错
+    monkeypatch.setattr(
+        "app.geo_generate.services.skeleton.combo_execution._build_synthesize_llm",
+        lambda *args, **kwargs: SimpleNamespace(model=FROZEN_AGENT),
     )
     return captured
 
@@ -378,17 +400,26 @@ def test_execute_combo_task_success_writes_fetch_guide_and_finalizes(
     )
 
     assert outcome == "succeeded"
-    assert captured["kwargs"]["max_steps"] == 7
-    assert captured["kwargs"]["model"] is not None
+    assert captured["kwargs"]["fetch_timeout"] == 11
+    assert captured["kwargs"]["llm"] is not None
     rows = _classifications(db, run.id)
     assert len(rows) == 1
     assert rows[0].fetch_status == "succeeded"
     assert rows[0].fetch_method == "trafilatura"
     guides = _guides(db, run.id)
     assert len(guides) == 1
-    assert guides[0].status == "succeeded"
-    assert guides[0].guide_markdown == MD_OK
-    assert guides[0].model_name == FROZEN_AGENT
+    guide = guides[0]
+    assert guide.skeleton_task_id == task.id
+    assert guide.status == "succeeded"
+    assert guide.guide_markdown == MD_OK
+    assert guide.model_name == FROZEN_AGENT
+    # run_id 由仓库按 skeleton_task_id 推导冗余（0010 起回升）
+    assert guide.run_id == run.id
+    assert not hasattr(guide, "normalized_domain")
+    assert not hasattr(guide, "fetch_attempted")
+    assert not hasattr(guide, "fetch_skipped")
+    assert guide.fetch_total == 1
+    assert guide.fetch_succeeded == 1
     refreshed_task = _refresh_task(db, task.id)
     assert refreshed_task.status == "succeeded"
     assert refreshed_task.lease_expires_at is None
@@ -425,9 +456,12 @@ def test_execute_combo_task_business_skip_succeeds_task(
     assert outcome == "succeeded"
     guides = _guides(db, run.id)
     assert len(guides) == 1
+    assert guides[0].skeleton_task_id == task.id
     assert guides[0].status == "skipped"
     assert guides[0].skip_reason == "all_urls_fetch_failed"
     assert guides[0].guide_markdown is None
+    assert not hasattr(guides[0], "fetch_attempted")
+    assert not hasattr(guides[0], "fetch_skipped")
     assert _refresh_task(db, task.id).status == "succeeded"
     refreshed = db.get(SkeletonAnalysisRun, run.id)
     assert refreshed.combo_skipped == 1
@@ -637,7 +671,7 @@ def test_two_combos_success_and_failure_are_independent(
     guides = _guides(db, run.id)
     assert len(guides) == 1
     assert guides[0].status == "succeeded"
-    assert guides[0].article_type_code == CODE_HOWTO
+    assert guides[0].skeleton_task_id == first_task.id
     assert _refresh_task(db, first_task.id).status == "succeeded"
     assert _refresh_task(db, second_task.id).status == "failed"
     refreshed = db.get(SkeletonAnalysisRun, run.id)
@@ -777,3 +811,78 @@ def test_two_combos_reuse_process_loop_chromium(db, session_factory, monkeypatch
     assert len(running_loops) == 2
     assert running_loops[0] is running_loops[1]
     assert not running_loops[0].is_closed()
+
+
+def test_combo_task_without_settings_builds_llm_from_global_config(
+    db, session_factory, monkeypatch
+):
+    """回归：actor 无参调用（settings=None）时组合任务须用全局配置构建 synthesize LLM。
+
+    修复前 _cfg(None) 返回空 SimpleNamespace，GenerateLlm.from_settings 访问
+    GEO_GENERATE_LLM_BASE_URL 抛 AttributeError，任务落库 combo_failed。
+    """
+    run, task = _seed_combo(db)
+    captured_cfg: dict[str, Any] = {}
+
+    async def _fake_analyze(
+        **kwargs: Any,
+    ) -> tuple[ComboResult, list[FetchOutcome], list[str]]:
+        combo = kwargs["combo"]
+        allowed = {item.url for item in combo.urls}
+        fetcher = kwargs["fetcher_factory"](
+            runtime=kwargs["runtime"],
+            security_policy=UrlSecurityPolicy(
+                allowed, combo_execution_mod._default_dns_resolver
+            ),
+            http_client=None,
+            allowed_urls=allowed,
+        )
+        outcomes = [
+            await fetcher.fetch_once(
+                item.url, quoted_texts=tuple(item.quoted_texts)
+            )
+            for item in combo.urls
+        ]
+        return _success_result(), outcomes, []
+
+    monkeypatch.setattr(
+        "app.geo_generate.services.skeleton.combo_execution._analyze_combo_async",
+        _fake_analyze,
+    )
+
+    def _fake_from_settings(cls, cfg, **kwargs: Any) -> Any:
+        captured_cfg["cfg"] = cfg
+        return SimpleNamespace(model=FROZEN_AGENT)
+
+    monkeypatch.setattr(
+        "app.geo_generate.services.skeleton.combo_execution.GenerateLlm.from_settings",
+        classmethod(_fake_from_settings),
+    )
+
+    outcome = execute_combo_task(
+        session_factory,
+        task.id,
+        agent_model=object(),
+        fetcher_factory=SuccessFetcher,
+        chromium_provider=lambda: RecordingRuntime(),
+    )
+
+    assert outcome == "succeeded"
+    assert hasattr(captured_cfg["cfg"], "GEO_GENERATE_LLM_BASE_URL")
+
+
+def test_build_fetch_http_client_carries_browser_headers():
+    """抓取 httpx 客户端必须携带浏览器 UA：trip.com 系站点由 Whaleguard WAF
+    防护，无 UA 请求直接 432 拦截导致 all_urls_fetch_failed。"""
+    import asyncio
+
+    async def _check() -> None:
+        client = combo_execution_mod._build_fetch_http_client(httpx.Timeout(20.0))
+        try:
+            ua = client.headers.get("User-Agent", "")
+            assert "Mozilla/5.0" in ua, f"缺少浏览器 UA: {ua!r}"
+            assert "Chrome/" in ua, f"UA 不含 Chrome 标识: {ua!r}"
+        finally:
+            await client.aclose()
+
+    asyncio.run(_check())

@@ -15,7 +15,7 @@ NOW = datetime(2026, 8, 13, 12, 0, 0)
 WINDOW_START = datetime(2026, 7, 9)
 WINDOW_END = datetime(2026, 8, 9)
 CLASSIFY_LEASE = timedelta(seconds=1200)
-COMBO_LEASE = timedelta(seconds=2100)
+COMBO_LEASE = timedelta(seconds=2700)
 RETRY = timedelta(seconds=60)
 
 
@@ -50,11 +50,10 @@ def _seed_pending_classification_task(
         run = _seed_run(db)
     row = {
         "run_id": run.id,
-        "project_id": run.project_id,
         "tenant_id": run.tenant_id,
         "kind": "classification",
         "normalized_domain": domain,
-        "input_snapshot": {"normalized_domain": domain, "urls": []},
+        "input_snapshot": {"urls": []},
         "status": "pending",
     }
     row.update(overrides)
@@ -70,13 +69,12 @@ def _seed_pending_combo_task(
     run = _seed_run(db)
     row = {
         "run_id": run.id,
-        "project_id": run.project_id,
         "tenant_id": run.tenant_id,
         "kind": "combo",
         "normalized_domain": domain,
         "article_type_code": article_type_code,
         "article_type_name": article_type_code,
-        "input_snapshot": {"normalized_domain": domain},
+        "input_snapshot": {"urls": []},
         "status": "pending",
     }
     row.update(overrides)

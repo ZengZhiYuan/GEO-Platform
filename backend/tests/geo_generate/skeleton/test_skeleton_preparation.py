@@ -183,6 +183,10 @@ def test_prepare_skeleton_run_creates_classification_manifest(
     )
     assert all(t.next_dispatch_at == FIXED_NOW for t in tasks)
     assert all(t.status == "pending" for t in tasks)
+    assert all(set(t.input_snapshot) == {"urls"} for t in tasks)
+    assert all(t.input_snapshot["urls"] for t in tasks)
+    assert all(t.normalized_domain for t in tasks)
+    assert all(t.site_name for t in tasks)
     assert dispatched == [t.id for t in tasks]
 
 
@@ -200,9 +204,9 @@ def test_classification_snapshot_survives_source_data_mutation(db, session_facto
     tasks = _tasks_for_run(db, run.id)
     assert len(tasks) == 1
     snapshot = dict(tasks[0].input_snapshot)
-    assert snapshot["normalized_domain"] == "src-00.example.com"
-    assert snapshot["site_name"] == "站点00"
-    assert snapshot["citation_count"] == 2
+    assert set(snapshot) == {"urls"}
+    assert tasks[0].normalized_domain == "src-00.example.com"
+    assert tasks[0].site_name == "站点00"
     urls = snapshot["urls"]
     assert {item["url"] for item in urls} == {
         "https://src-00.example.com/p0",

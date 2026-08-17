@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.geo_generate.models import (
     SkeletonAnalysisRun,
     SkeletonArticleGuide,
+    SkeletonTask,
     SkeletonUrlClassification,
 )
 from app.geo_generate.services.error_summary import build_error_summary
@@ -32,6 +33,14 @@ _ALLOWED_COUNTER_FIELDS = frozenset(
         "combo_failed",
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class SkeletonGuideRecord:
+    """guide + 关联 combo task 的显式只读投影（无 ORM relationship）。"""
+
+    guide: SkeletonArticleGuide
+    task: SkeletonTask
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,11 +308,61 @@ def bulk_update_fetch_outcomes(
     db.flush()
 
 
+def list_url_classification_ids(
+    db: Session,
+    *,
+    run_id: int,
+    url_hashes: Collection[str],
+) -> dict[str, int]:
+    """按 run_id + url_hash 反查分类行 id（组装 guide.llm_input_url_ids 用）。
+
+    命中返回 ``{url_hash: id}``，未命中的 hash 不包含；空 hashes 返回 {}。
+    行由 Stage B 同 run 批量写入，主键 id 为最终参与 LLM 的 URL 集合。
+    """
+    if not url_hashes:
+        return {}
+    stmt = (
+        select(SkeletonUrlClassification.id, SkeletonUrlClassification.url_hash)
+        .where(
+            SkeletonUrlClassification.run_id == run_id,
+            SkeletonUrlClassification.url_hash.in_(list(url_hashes)),
+        )
+        .order_by(SkeletonUrlClassification.id.asc())
+    )
+    return {url_hash: int(row_id) for row_id, url_hash in db.execute(stmt).all()}
+
+
 def insert_guides(
     db: Session,
     rows: list[dict[str, Any]],
 ) -> list[SkeletonArticleGuide]:
-    created = [SkeletonArticleGuide(**fields) for fields in rows]
+    """批量写入 guide；run_id 由 skeleton_task_id 从 task 推导，不接受调用方传入。
+
+    task 是批次归属的唯一事实来源（run_id 创建即固定）；task 不存在时
+    fail-fast，避免写入无归属批次的孤儿 guide。
+    """
+    if not rows:
+        return []
+    if any("run_id" in fields for fields in rows):
+        raise ValueError("run_id 由仓库按 skeleton_task_id 推导，不接受调用方传入")
+    task_ids = {int(fields["skeleton_task_id"]) for fields in rows}
+    run_id_by_task = dict(
+        db.execute(
+            select(SkeletonTask.id, SkeletonTask.run_id).where(
+                SkeletonTask.id.in_(task_ids)
+            )
+        ).all()
+    )
+    missing = sorted(task_ids - run_id_by_task.keys())
+    if missing:
+        raise ValueError(f"unknown skeleton_task_id: {missing}")
+    created = [
+        SkeletonArticleGuide(
+            run_id=run_id_by_task[int(fields["skeleton_task_id"])],
+            **fields,
+        )
+        for fields in rows
+    ]
     db.add_all(created)
     db.flush()
     return created
@@ -534,21 +593,34 @@ def list_succeeded_guides(
     *,
     project_id: int,
     run_id: int,
-) -> list[SkeletonArticleGuide]:
+) -> list[SkeletonGuideRecord]:
+    """单条 SQL 显式 JOIN guide → task → run，返回只读投影；无 N+1。"""
     stmt = (
-        select(SkeletonArticleGuide)
+        select(SkeletonArticleGuide, SkeletonTask)
+        .join(
+            SkeletonTask,
+            SkeletonTask.id == SkeletonArticleGuide.skeleton_task_id,
+        )
+        .join(SkeletonAnalysisRun, SkeletonAnalysisRun.id == SkeletonTask.run_id)
         .where(
-            SkeletonArticleGuide.project_id == project_id,
-            SkeletonArticleGuide.run_id == run_id,
+            SkeletonAnalysisRun.project_id == project_id,
+            SkeletonAnalysisRun.id == run_id,
+            SkeletonAnalysisRun.is_deleted.is_(False),
+            SkeletonTask.kind == "combo",
+            SkeletonTask.is_deleted.is_(False),
             SkeletonArticleGuide.status == "succeeded",
+            SkeletonArticleGuide.is_deleted.is_(False),
         )
         .order_by(
             SkeletonArticleGuide.citation_count.desc(),
-            SkeletonArticleGuide.normalized_domain.asc(),
-            SkeletonArticleGuide.article_type_code.asc(),
+            SkeletonTask.normalized_domain.asc(),
+            SkeletonTask.article_type_code.asc(),
         )
     )
-    return list(db.execute(stmt).scalars().all())
+    return [
+        SkeletonGuideRecord(guide=guide, task=task)
+        for guide, task in db.execute(stmt).all()
+    ]
 
 
 def get_current_succeeded_guide(
@@ -557,20 +629,36 @@ def get_current_succeeded_guide(
     project_id: int,
     source_id: str,
     article_type_code: str,
-) -> tuple[SkeletonAnalysisRun, SkeletonArticleGuide] | None:
-    """先固定最新可用 run，再仅在该 run 内精确匹配 guide；无旧 run 回退。"""
+) -> tuple[SkeletonAnalysisRun, SkeletonGuideRecord] | None:
+    """先固定最新可用 run，再经 task 三列定位唯一 combo task 并 JOIN guide。"""
     run = get_latest_usable_run(db, project_id=project_id)
     if run is None:
         return None
-    guide = db.execute(
-        select(SkeletonArticleGuide).where(
-            SkeletonArticleGuide.project_id == project_id,
-            SkeletonArticleGuide.run_id == run.id,
-            SkeletonArticleGuide.normalized_domain == source_id,
-            SkeletonArticleGuide.article_type_code == article_type_code,
-            SkeletonArticleGuide.status == "succeeded",
+    row = db.execute(
+        select(SkeletonArticleGuide, SkeletonTask)
+        .join(
+            SkeletonTask,
+            SkeletonTask.id == SkeletonArticleGuide.skeleton_task_id,
         )
-    ).scalar_one_or_none()
-    if guide is None or not (guide.guide_markdown or "").strip():
+        .where(
+            SkeletonTask.run_id == run.id,
+            SkeletonTask.normalized_domain == source_id,
+            SkeletonTask.article_type_code == article_type_code,
+            SkeletonTask.kind == "combo",
+            SkeletonTask.is_deleted.is_(False),
+            SkeletonArticleGuide.status == "succeeded",
+            SkeletonArticleGuide.is_deleted.is_(False),
+        )
+    ).one_or_none()
+    if row is None:
         return None
-    return run, guide
+    guide, task = row
+    if (
+        guide is None
+        or not (guide.guide_markdown or "").strip()
+        or not guide.guide_json
+    ):
+        # 新生成链路只使用同时具备非空 guide_json 与非空 guide_markdown 的 guide；
+        # 历史行只有 guide_markdown、guide_json 为 NULL 或空 dict 时视为不可用。
+        return None
+    return run, SkeletonGuideRecord(guide=guide, task=task)

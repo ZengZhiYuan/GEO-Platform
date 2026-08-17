@@ -10,7 +10,6 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import BusinessException
 from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
 from app.geo_generate.services.optimization.reason_prompt import (
-    OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
     ReasonModelOutput,
     ReasonPromptBuildError,
     build_reason_prompts,
@@ -92,7 +91,6 @@ class LlmOptimizationReasonGenerator:
                     user_prompt=user,
                     response_format=ReasonModelOutput,
                     temperature=0,
-                    max_tokens=OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
                 )
             except GenerateLlmError as exc:
                 if attempt == 0 and exc.retryable:

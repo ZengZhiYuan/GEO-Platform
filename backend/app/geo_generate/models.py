@@ -564,34 +564,25 @@ class SkeletonUrlClassification(BaseModel):
     fetch_error: Mapped[str | None] = mapped_column(String(64))
 
 
-# 骨架产出：按 run × 信源 × 文章类型唯一的指南与抓取台账。
+# 骨架产出：通过 skeleton_task_id 逻辑关联 combo task 的指南与抓取台账。
 class SkeletonArticleGuide(BaseModel):
     __tablename__ = "geo_skeleton_article_guide"
     __table_args__ = (
         UniqueConstraint(
-            "run_id",
-            "normalized_domain",
-            "article_type_code",
-            name="uq_geo_skeleton_article_guide_run_domain_type",
+            "skeleton_task_id",
+            name="uq_geo_skeleton_article_guide_task",
         ),
         CheckConstraint(
             "status IN ('succeeded','skipped')",
             name="ck_geo_skeleton_article_guide_status",
         ),
-        Index(
-            "ix_geo_skeleton_article_guide_project_domain_type",
-            "project_id",
-            "normalized_domain",
-            "article_type_code",
-        ),
+        Index("ix_geo_skeleton_article_guide_run_status", "run_id", "status"),
     )
 
+    skeleton_task_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # 冗余自 task.run_id 的不可变批次归属：写入时由仓库按 skeleton_task_id 推导，
+    # 批次维度查询不必 join task，且 task 软删后归属不丢
     run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    normalized_domain: Mapped[str] = mapped_column(String(255), nullable=False)
-    site_name: Mapped[str | None] = mapped_column(String(255))
-    article_type_code: Mapped[str] = mapped_column(String(64), nullable=False)
-    article_type_name: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False)
     skip_reason: Mapped[str | None] = mapped_column(Text)
     url_count: Mapped[int] = mapped_column(
@@ -602,11 +593,15 @@ class SkeletonArticleGuide(BaseModel):
     )
     ai_platform_counts: Mapped[dict | None] = mapped_column(JSON_VALUE)
     fetch_total: Mapped[int | None] = mapped_column(Integer)
-    fetch_attempted: Mapped[int | None] = mapped_column(Integer)
     fetch_succeeded: Mapped[int | None] = mapped_column(Integer)
-    fetch_skipped: Mapped[int | None] = mapped_column(Integer)
     fetch_method_counts: Mapped[dict | None] = mapped_column(JSON_VALUE)
     guide_markdown: Mapped[str | None] = mapped_column(Text)
+    # 结构化骨架（schema_version=2，仅标题模式与 H2/H3 层级）；历史行保持 NULL 不回填
+    guide_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
+    # 最终参与 JSON / Markdown 两阶段 LLM 输入的 URL 主键 id 集合
+    llm_input_url_ids: Mapped[list[int] | None] = mapped_column(
+        JSON_VALUE, nullable=True
+    )
     model_name: Mapped[str | None] = mapped_column(String(128))
     prompt_version: Mapped[int] = mapped_column(
         Integer, default=1, server_default="1", nullable=False
@@ -647,11 +642,9 @@ class SkeletonTask(BaseModel):
         Index("ix_geo_skeleton_task_run_kind_status", "run_id", "kind", "status", "id"),
         Index("ix_geo_skeleton_task_dispatch_due", "status", "next_dispatch_at", "id"),
         Index("ix_geo_skeleton_task_lease_due", "status", "lease_expires_at", "id"),
-        Index("ix_geo_skeleton_task_tenant_project", "tenant_id", "project_id"),
     )
 
     run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
     normalized_domain: Mapped[str] = mapped_column(String(255), nullable=False)
     article_type_code: Mapped[str | None] = mapped_column(String(64), nullable=True)

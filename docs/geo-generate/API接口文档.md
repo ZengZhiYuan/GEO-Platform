@@ -2050,11 +2050,12 @@ curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/articles/9"
 | 配置项 | 说明 |
 | --- | --- |
 | `GEO_GENERATE_KB_BASE_URL` | 知识库服务根 URL（可含 `/api/v1` 前缀；Client 负责规范化拼接） |
-| `GEO_GENERATE_KB_TENANT_ID` | 对方要求的 tenant UUID（HTTP 查询参数；与 tags 内业务 `tenant_id` 分离） |
 | `GEO_GENERATE_KB_API_KEY` | 可选；有则写入 Authorization 或约定 Header |
 | `GEO_GENERATE_KB_TIMEOUT_SECONDS` | 单次 HTTP 超时，默认 `60` |
 | `GEO_GENERATE_VECTORIZE_STALE_SECONDS` | `vectorizing` 超时回收阈值，默认 `300`；时钟为任务认领时刷新的 `updated_at` |
 
-`APP_ENV=prod`：`GEO_GENERATE_KB_BASE_URL` 与 `GEO_GENERATE_KB_TENANT_ID` 必填。测试 / 本地可用 Fake 注入，不连真实向量服务。
+`APP_ENV=prod`：仅 `GEO_GENERATE_KB_BASE_URL` 必填。测试 / 本地可用 Fake 注入，不连真实向量服务。
+
+`HttpKnowledgeBaseClient` 不传外部 `tenant_id`，由对方服务使用默认租户 `1`；`health()` 按实测返回裸 JSON object，`slice` / `delete` 请求不传 query 参数。
 
 规格详见 [`品牌知识库/2026-08-06-向量服务接入/SPEC.md`](品牌知识库/2026-08-06-向量服务接入/SPEC.md)。

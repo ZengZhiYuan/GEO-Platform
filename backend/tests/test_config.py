@@ -202,12 +202,12 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_LLM_API_KEY",
         "GEO_GENERATE_LLM_MODEL",
         "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
+        "GEO_GENERATE_LLM_MAX_ATTEMPTS",
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
         "GEO_GENERATE_OPTIMIZATION_REASON_ENABLED",
         "GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY",
         "GEO_GENERATE_KB_BASE_URL",
-        "GEO_GENERATE_KB_TENANT_ID",
         "GEO_GENERATE_KB_API_KEY",
         "GEO_GENERATE_KB_TIMEOUT_SECONDS",
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
@@ -221,6 +221,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES",
         "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS",
         "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
+        "GEO_GENERATE_SKELETON_SELECT_K",
         "GEO_GENERATE_SKELETON_LLM_MODEL",
         "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
         "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS",
@@ -521,7 +522,6 @@ def _prod_required_overrides() -> dict[str, object]:
         "GEO_GENERATE_LLM_API_KEY": "geo-generate-key",
         "GEO_GENERATE_LLM_MODEL": "geo-generate-model",
         "GEO_GENERATE_KB_BASE_URL": "https://kb.example.test",
-        "GEO_GENERATE_KB_TENANT_ID": "00000000-0000-4000-8000-000000000001",
         "API_AUTH_ENABLED": True,
         "API_AUTH_TOKEN_MAP_JSON": (
             '[{"token":"prod-token","tenant_id":1,"actor_id":1}]'
@@ -661,7 +661,6 @@ def test_prod_accepts_bearer_tokens_without_token_map_json(tmp_path, monkeypatch
         GEO_GENERATE_LLM_API_KEY="geo-generate-key",
         GEO_GENERATE_LLM_MODEL="geo-generate-model",
         GEO_GENERATE_KB_BASE_URL="https://kb.example.test",
-        GEO_GENERATE_KB_TENANT_ID="00000000-0000-4000-8000-000000000001",
         API_AUTH_ENABLED=True,
         API_AUTH_BEARER_TOKENS="prod-bearer-token",
         API_AUTH_TOKEN_MAP_JSON="[]",
@@ -773,8 +772,18 @@ def test_geo_generate_llm_settings_defaults():
     assert settings.GEO_GENERATE_LLM_API_KEY == ""
     assert settings.GEO_GENERATE_LLM_MODEL == ""
     assert settings.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 300
+    assert settings.GEO_GENERATE_LLM_MAX_ATTEMPTS == 3
     assert settings.GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS == 300
     assert settings.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS == 600
+
+
+def test_geo_generate_llm_max_attempts_default_and_ge_one_boundary():
+    """GEO_GENERATE_LLM_MAX_ATTEMPTS 默认 3；ge=1 允许 1、拒绝 0。"""
+    assert make_settings(GEO_GENERATE_LLM_MAX_ATTEMPTS=1).GEO_GENERATE_LLM_MAX_ATTEMPTS == 1
+    with pytest.raises(ValidationError, match="GEO_GENERATE_LLM_MAX_ATTEMPTS"):
+        make_settings(GEO_GENERATE_LLM_MAX_ATTEMPTS=0)
+    with pytest.raises(ValidationError, match="GEO_GENERATE_LLM_MAX_ATTEMPTS"):
+        make_settings(GEO_GENERATE_LLM_MAX_ATTEMPTS=-1)
 
 
 def test_optimization_reason_llm_enabled_by_default():
@@ -802,6 +811,7 @@ def test_prod_requires_geo_generate_llm_configuration(tmp_path, field_name, monk
     ("field_name", "value"),
     [
         ("GEO_GENERATE_LLM_TIMEOUT_SECONDS", 0),
+        ("GEO_GENERATE_LLM_MAX_ATTEMPTS", 0),
         ("GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS", 0),
         ("GEO_GENERATE_AI_SUMMARY_STALE_SECONDS", 0),
         ("ANALYSIS_LLM_MAX_CONCURRENCY", 0),
@@ -826,24 +836,17 @@ def test_geo_generate_ai_summary_stale_must_exceed_llm_timeout(tmp_path):
 def test_geo_generate_kb_settings_defaults():
     settings = make_settings()
     assert settings.GEO_GENERATE_KB_BASE_URL == ""
-    assert settings.GEO_GENERATE_KB_TENANT_ID == ""
+    assert "GEO_GENERATE_KB_TENANT_ID" not in type(settings).model_fields
     assert settings.GEO_GENERATE_KB_API_KEY == ""
     assert settings.GEO_GENERATE_KB_TIMEOUT_SECONDS == 60
     assert settings.GEO_GENERATE_VECTORIZE_STALE_SECONDS == 300
 
 
-@pytest.mark.parametrize(
-    "field_name",
-    [
-        "GEO_GENERATE_KB_BASE_URL",
-        "GEO_GENERATE_KB_TENANT_ID",
-    ],
-)
-def test_prod_requires_geo_generate_kb_configuration(tmp_path, field_name, monkeypatch):
+def test_prod_requires_geo_generate_kb_base_url(tmp_path, monkeypatch):
     _apply_prod_baseline_env(monkeypatch)
     overrides = _prod_required_overrides()
-    overrides[field_name] = ""
-    with pytest.raises(ValidationError, match=field_name):
+    overrides["GEO_GENERATE_KB_BASE_URL"] = ""
+    with pytest.raises(ValidationError, match="GEO_GENERATE_KB_BASE_URL"):
         make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
 
 

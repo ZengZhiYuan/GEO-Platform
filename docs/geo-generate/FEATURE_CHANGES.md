@@ -1,5 +1,193 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-17 骨架指南冗余不可变 run_id
+
+### 变更摘要
+
+`geo_skeleton_article_guide` 回升 `run_id BIGINT NOT NULL`，冗余自 `geo_skeleton_task.run_id` 的不可变批次归属（部分反转 0009 的删列决策，`project_id` 等其余可推导列保持删除）：
+
+- **动机**：批次维度查询（某 run 下哪些 guide 成功/跳过）不再必须 JOIN task；task 软删重建后 guide 的批次归属不丢；`task.run_id` 创建即固定、永不变更，冗余无更新异常。
+- **写入路径收口**：`insert_guides` 由仓储按 `skeleton_task_id` 从 task 推导 `run_id`，不接受调用方传入；task 不存在时 fail-fast（`ValueError`），不允许写入无归属批次的孤儿 guide。combo 执行链路代码零改动。
+- **查询路径不变**：发布候选、文章生成上下文、reconciliation 仍走 task JOIN 投影，对外 API 契约与响应结构不变。
+- **新索引** `ix_geo_skeleton_article_guide_run_status (run_id, status)`，匹配「按批次 + 状态列 guide」的主要查询形态。
+
+### 影响范围
+
+- 代码：`geo_generate/models.py`（guide 加列与索引）、`geo_generate/repositories/skeleton.py`（`insert_guides` 推导与防护）。
+- 迁移：`geo_generate_0010`（`20260817_0047-geo_generate_0010_skeleton_guide_run_id.py`）。online 升级先加可空列，按 `skeleton_task_id` 从 task 回填；回填后仍存在无匹配 task 的孤儿 guide 时 fail-fast 抛错（0009 已清理孤儿，残留即数据异常需人工介入），随后收紧 NOT NULL 并建索引。offline `--sql` 只输出 DDL，不读取计数、不输出回填 UPDATE。
+- 测试：新增 `test_skeleton_guide_run_id_migration.py` 迁移专项（回填、孤儿 fail-fast、DDL、offline）；`test_skeleton_runs_repo.py` 新增推导与未知 task 拒绝用例；`test_skeleton_models.py` 结构断言更新；10 处直接构造 guide 的测试 fixture 补 `run_id`；基线与 0007/0009 迁移专项的单头断言推进至 `geo_generate_0010`。
+- API / 配置 / 前端：无。
+
+### 兼容性
+
+- 历史 guide 由迁移按 task 回填 `run_id`，不伪造数据；孤儿行报错中止，由人工核查后重跑。
+- downgrade 删除索引与 `run_id` 列。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/skeleton/test_skeleton_guide_run_id_migration.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_runs_repo.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_models.py
+APP_TIMEZONE=UTC backend/.venv/bin/alembic -c backend/alembic.ini heads
+APP_TIMEZONE=UTC backend/.venv/bin/alembic -c backend/alembic.ini upgrade geo_generate_0009:geo_generate_0010 --sql
+```
+
+- 结果：GEO 生成域 1086 passed / 10 skipped / 0 failed；后端全量 3439 passed / 1 failed（`test_deployment_contract.py` 对 `.env.example` 的 combo 时限契约断言，属改动前已存在的基线失败，与本次无关）；迁移链单头 `geo_generate_0010`；offline `--sql` 仅含 DDL。
+
+## 2026-08-17 骨架 JSON v2 结构精简
+
+### 变更摘要
+
+骨架组合阶段产出的 `guide_json` 从同时承载结构、样本分析、逐段写法和过程信息的 `schema_version=1`，收敛为只描述文章标题与 H2/H3 层级的 `schema_version=2`：
+
+- **v2 只保留结构**：`schema_version / title_pattern / sections / subsections / heading_pattern / purpose`；`title_pattern` 对应独立返回的文章标题模式，`sections` 对应正文 H2，`sections[].subsections` 对应 H3（最大深度固定 H3，不支持 H4）。删除 v1 的 `order / role / fill / citation_hotspot / dropped_from_prior / overall_fill_guidance / source_observations`。
+- **JSON 与 Markdown 职责分离**：详细写作指导（信息类型、句式、证据用法、引用特征、来源观察）继续由 `guide_markdown` 承载，Markdown 阶段直接基于原始正文、引用元数据与 `quoted_texts` 归纳，不依赖任何已删除 v1 字段。
+- **统一规范化序列化**：新增 `dump_guide_json` helper，Markdown 阶段 Prompt 注入与 `ComboResult.guide_json` / 数据库持久化共用同一 payload，叶子 H2 的默认空 `subsections` 不进入最终 payload。
+- **Prompt 版本升级**：骨架两阶段合成 `prompt_version` 从 1 升级为 2（`skeleton_synthesize_v2`）；类型先验 role 仅作为 JSON 阶段内部结构参考，不输出 role、不做 Schema 枚举。
+- **预算占位升级**：combo 预算拟合占位骨架改为合法 v2 且含一个 H3，避免系统性低估含三级标题的正常 payload。
+
+### 影响范围
+
+- 代码：`geo_generate/services/skeleton_guide_schema.py`（v2 模型与序列化）、`services/prompts.py`（两阶段合成 Prompt v2）、`services/skeleton_synthesize.py`（统一序列化）、`services/skeleton/combo_execution.py`（预算占位与 `prompt_version=2`）、`services/article_generation/prompt.py`（文章生成按版本双读 v1/v2 并渲染标题/H2/H3）。
+- 测试：`test_skeleton_guide_schema.py` 重写、`test_skeleton_synthesize.py`、`test_combo_execution.py`、`test_article_generation_prompt.py` 升级 v2 断言。
+- 文档：本文件；`生成文章工作台/2026-08-17-骨架JSON结构精简/`（SPEC/PLAN）；旧骨架组合 SPEC §9 增加替代说明。
+- API / 迁移 / 配置 / 前端：无。对外 API 契约不变，不新增 Alembic migration，历史 v1 `guide_json` 不迁移、不回填。
+
+### 兼容性
+
+- 历史 v1 guide 数据保持不变；文章生成按 `schema_version` 分派：v2 渲染标题/H2/H3，v1 保持旧 `order / role / heading_pattern / purpose` 摘要，未知或畸形版本降级到完整 Markdown 指导，不抛未处理异常。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -v --timeout=60 \
+  backend/tests/geo_generate/skeleton/test_skeleton_guide_schema.py \
+  backend/tests/geo_generate/skeleton/test_skeleton_synthesize.py \
+  backend/tests/geo_generate/skeleton/test_combo_execution.py \
+  backend/tests/geo_generate/test_article_generation_prompt.py
+```
+
+- 结果：专项 83 passed；骨架与文章生成相邻回归 449 passed；GEO 生成域回归 1059 passed / 10 skipped / 0 failed。
+- `git diff --check`；CodeGraph 同步；无数据库迁移与历史回填。
+
+## 2026-08-17 骨架任务与指南业务主键关联
+
+### 变更摘要
+
+`geo_skeleton_article_guide` 新增非空且唯一的 `skeleton_task_id`，作为与 `geo_skeleton_task.id` 的单列业务关联键（不建数据库外键、不建 ORM relationship），取代原 `run_id + normalized_domain + article_type_code` 三列跨表关联：
+
+- **guide 只保存 combo 产出**：删除 guide 的 `run_id`、`project_id`、`normalized_domain`、`site_name`、`article_type_code`、`article_type_name` 与可推导的 `fetch_attempted` / `fetch_skipped`；`fetch_total` / `fetch_succeeded` 保留为台账事实，抓取失败数按 `fetch_total - fetch_succeeded` 计算。
+- **task 是任务身份事实源**：删除 task 的 `project_id` 及 `ix_geo_skeleton_task_tenant_project`；classification/combo Worker 一律从 task 顶层列重建 domain/site/type 输入，`input_snapshot` 根对象仅保留 `urls`（URL 级字段不变），snapshot 中历史同名根级字段被忽略。
+- **查询显式 JOIN**：仓储新增只读投影 `SkeletonGuideRecord`（guide + task），发布候选与文章生成上下文从 task 投影读取信源/文章类型、从 guide 读取引用与 AI 平台统计，对外 API 契约与响应结构不变。
+- **一致性维护**：run 计数 `combo_succeeded` / `combo_skipped` 经 task JOIN 重算；reconciliation 新增只读完整性检查（succeeded task 缺 guide、failed task 挂 guide、task/run 租户不一致、guide/task 租户不一致、guide 指向非 combo task）与孤立 guide/task 全局扫描，发现异常只记录并阻止 finalize，不猜测修复。
+- **迁移清理与回填**：online 升级遇到非空 `geo_skeleton_article_guide` 表时，先删除无法匹配任何未删除 combo task 的孤儿行（测试期残留或对应 task 已清理，不参与任何查询与 run 计数），再按业务键 `(run_id, normalized_domain, article_type_code)` 将剩余行回填为对应 combo task 的 `skeleton_task_id`（该组合受任务表 `uq_geo_skeleton_task_combo_domain_type` 唯一约束保证至多匹配一个 task），最后收紧 NOT NULL 与唯一约束；不伪造 task。offline `--sql` 只输出 DDL，不读取 guide 计数、不输出清理与回填数据迁移。
+
+### 影响范围
+
+- 代码：`geo_generate/models.py`（两表列与约束）、`alembic` 新增 `geo_generate_0009`、`services/skeleton/`（preparation、classification_execution、combo_execution、reconciliation）、`repositories/skeleton.py`（投影与 JOIN）、`services/publication_candidates.py`、`services/article_generation/context.py`。
+- 测试：`backend/tests/geo_generate/skeleton/` 专项（模型、迁移、preparation、classification/combo execution、repository、reconciliation）与发布候选、文章生成下游回归。
+- 文档：本文件；`生成文章工作台/2026-08-17-骨架任务与指南业务主键关联/`（SPEC/PLAN）。
+- API / 配置 / 前端：无。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate
+backend/.venv/bin/alembic -c backend/alembic.ini heads            # 唯一 head geo_generate_0009
+backend/.venv/bin/alembic -c backend/alembic.ini upgrade head --sql
+```
+
+- `git diff --check`；CodeGraph 同步；迁移 offline SQL 无数据删除与历史回填；online 迁移删除孤儿 guide 并在日志记录删除数量与 run_id 分布，剩余 guide 回填后收紧约束。
+
+## 2026-08-17 骨架组合抓取 httpx 装配浏览器 UA
+
+### 变更摘要
+
+骨架组合合成阶段（Stage C）的 httpx 抓取主路径原未设置 `User-Agent`（httpx 默认 `python-httpx/x.x`），被 trip.com 系站点（tw.trip.com / hk.trip.com，Whaleguard WAF）直接以 **HTTP 432 whaleguard block** 拦截，导致组合级全部 `all_urls_fetch_failed` 而 skipped（run 13 共 14 个、run 14 共 12 个，trip.com 系占大头）。Playwright 回退亦无法救回（headless Chromium 指纹被识别，改头无效）。
+
+本次在 `combo_execution.py` 提取 `_build_fetch_http_client`，httpx 主路径装配固定浏览器头：Chrome UA + `Accept` + `Accept-Language: zh-TW`。实测对 tw/hk.trip.com 抓取由 432 全部变为 200 且正文抽取成功（抽样 18/20 成功，剩余 2 个为 getyourguide.com Cloudflare JS challenge，独立问题待专项处理）。Playwright 回退路径不变。
+
+### 影响范围
+
+- 代码：`geo_generate/services/skeleton/combo_execution.py`（新增 `_DEFAULT_FETCH_HEADERS` 常量与 `_build_fetch_http_client`，`_analyze_combo_async` 改用它）。
+- 测试：`test_skeleton_combo_execution.py`（新增 `test_build_fetch_http_client_carries_browser_headers`）。
+- 配置：无新增配置项。
+- 文档：本文件。
+- API / 迁移 / 前端：无。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/skeleton/test_skeleton_combo_execution.py
+```
+
+- 真实抓取验证：`_build_fetch_http_client` 对 `https://tw.trip.com/moments/detail/hangzhou-14-149962065/` 返回 200（修复前 432）。
+
+## 2026-08-16 优化理由生成移除输出 token 上限
+
+### 变更摘要
+
+优化理由生成不再由业务侧限制 LLM 输出 token 数：删除 `OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS`（原 1200）常量与调用传参，`generate_parsed` 的 `max_tokens` 不再设置（使用模型默认输出预算）。
+
+背景：`deepseek-v4-flash` 为推理模型，`max_tokens` 同时包含思考（reasoning）与最终输出预算。复杂证据分析任务（接近 8 万字符输入 + 1-5 候选原因结构化输出）思考常超 1200 token，输出在思考阶段即被截断（`finish_reason=length`、`content` 为空），经 `empty_content` 误报为"优化理由生成服务不可用"，导致整批 0/N 失败。移除后由模型默认输出预算兜底；输入侧 80,000 字符上限与优化分析 Actor 墙钟时限（默认 1800s）仍为两道护栏。
+
+### 影响范围
+
+- 代码：`geo_generate/services/optimization/reason.py`（不再传 `max_tokens`）；`geo_generate/services/optimization/reason_prompt.py`（删除常量与 `__all__` 条目）；`scripts/evaluate_optimization_reason.py`（同步移除 `max_tokens` 传参）
+- 测试：`test_optimization_reason_generator.py`（断言调用不再限制输出 token）、`test_optimization_reason_prompt.py`（删除常量值断言）
+- 配置：无新增/删除配置项
+- 文档：本文件
+- API / 前端：无
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -q \
+  backend/tests/geo_generate/test_optimization_reason_generator.py \
+  backend/tests/geo_generate/test_optimization_reason_prompt.py \
+  backend/tests/geo_generate/test_optimization_analysis_pipeline.py
+```
+
+## 2026-08-14 骨架组合程序提取与结构化合成
+
+### 变更摘要
+
+信源文章骨架分析（Stage C）组合算法由「ReAct 按 URL 工具调用」改为「快照选 URL → 抓正文 → 上下文预算兜底淘汰 → 两阶段 LLM 结构化合成」：一次「信源 × 文章类型」组合产出 `guide_json`（结构化骨架与填充建议，`schema_version=1`）与 `guide_markdown`（完整写作指导纯文本）两类结果。
+
+- **快照选择**：六级排序（`citation_count` 降序 → `ai_platform_counts` 数降序 → 有非空 `quoted_texts` 优先 → 条数降序 → 去空白总字符降序 → `normalized_url` 升序）最多选 `GEO_GENERATE_SKELETON_SELECT_K`（默认 30）条；标题近重复（casefold 归一化后相同或互为包含）剔除，不足时归一化相同者排除、仅包含变体可补足 N。
+- **正文抽取**：httpx 拿到 HTML 后用统一正文抽取（JSON-LD `articleBody` / 主容器 / 侧栏降权 / Trafilatura 候选评分取最高分非空）抽正文，正文为空才 Playwright 回退；删除 LangChain 工具路径与 ReAct 组合路径。
+- **上下文预算**：JSON 与 Markdown 两阶段必须使用同一最终 URL 集，超预算按选择排序反序从低优先级尾部淘汰（兜底，不算抓取失败，不新增排除计数字段）。
+- **两阶段合成**：JSON 阶段 `temperature=0` + 内嵌 JSON Schema + 服务端 Pydantic 校验，结构失败带错误原因修正重试；Markdown 阶段返回纯文本，仅做非空 / 可存储校验；0 条可用 URL 不调 LLM（combo `skipped`）。
+- **统一 retry**：骨架合成经生成域统一 LLM transport retry helper（`run_llm_with_transport_retry`），只重试 `GenerateLlmError.retryable=True`，指数退避 2/4 秒，共享 `GEO_GENERATE_LLM_MAX_ATTEMPTS`（默认 3）请求预算；业务纠错仍保留合成模块内控制。
+- **持久化与下游消费**：`SkeletonArticleGuide` 新增 `guide_json` 与 `llm_input_url_ids`（JSON，可空，历史行 NULL 不回填）；短事务写抓取台账、guide 两字段、最终参与 LLM 的 URL id 集合与 combo 终态；文章生成只使用同时具备非空 `guide_json` 与非空 `guide_markdown` 的 guide，按 sections 摘要 + 完整 Markdown 写作指导展开。
+
+### 影响范围
+
+- 代码：`geo_generate/services/`（新增 `llm_retry.py`、`skeleton_selection.py`、`skeleton_body_extract.py`、`skeleton_guide_schema.py`、`skeleton_context_budget.py`、`skeleton_synthesize.py`；修改 `prompts.py`、`llm.py`、`article_generation/prompt.py`、`article_generation/context.py`）；`geo_generate/agents/fetch_tool.py`（`fetch_once` 接入正文抽取，删除 `build_fetch_tool` 与 LangChain tool）；`geo_generate/services/skeleton/combo_execution.py`（组合算法并入任务化执行器）；`geo_generate/repositories/skeleton.py`；`geo_generate/models.py`；`geo_generate/article_types.py`（新增 `TYPE_PRIOR_ROLES` 类型先验）；`core/config.py`；`core/llm_failure_log.py`（新增 `LLMFailureSource.GEO_GENERATE_SKELETON_SYNTHESIZE`）；Alembic 迁移 `geo_generate_0008`
+- 测试：新增 `test_llm_retry.py` 与 `skeleton/` 下 `test_skeleton_{selection,body_extract,guide_schema,context_budget,synthesize,guide_json_migration}.py` 等；改造 `test_combo_execution.py`、`test_skeleton_agent.py`、`test_article_generation_*.py` 等
+- 数据库：`geo_skeleton_article_guide` 新增 `guide_json`（JSON，nullable）与 `llm_input_url_ids`（JSON list[int]，nullable）
+- 配置：`GEO_GENERATE_SKELETON_SELECT_K`（默认 30，范围 1..200，run 创建时冻结 `params.select_k`）；组合入选 URL 抓取并发化（上限复用 `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY`，默认 3）；`GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS` / `GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS` 默认调整至 2400 / 2700（覆盖最坏预算：抓取 30 URL/并发 3 ≈500s + 两阶段 LLM 6 次 × 300s = 1800s，lease 保持严格大于 Actor 时限）
+- 文档：本文件；`生成文章工作台/2026-08-13-骨架组合程序提取与结构化合成/`（SPEC/PLAN）
+- API / 前端：无新增对外接口（combo 合成是骨架分析内部流程；`guide_json` / `llm_input_url_ids` 为内部持久化字段，不进入对外契约）
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest -v --timeout=60 \
+  backend/tests/geo_generate/skeleton \
+  backend/tests/geo_generate/test_article_generation_context.py \
+  backend/tests/geo_generate/test_article_generation_prompt.py \
+  backend/tests/geo_generate/test_article_generation_pipeline.py \
+  backend/tests/geo_generate/test_optimization_reason_generator.py
+```
+
+```bash
+backend/.venv/bin/alembic -c backend/alembic.ini heads
+backend/.venv/bin/alembic -c backend/alembic.ini upgrade head --sql
+```
+
 ## 2026-08-13 骨架分析逐任务化与同步初始化
 
 ### 变更摘要
