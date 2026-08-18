@@ -168,7 +168,9 @@ write_status() {
 # ---- iptables 后端：临时集合完整构建后 ipset swap 原子发布 ----
 
 refresh_ipset() {
-  local tmp="${IPSET_CONTROL}.tmp.$$" entry entries
+  # 临时集合名必须 ≤31 字符（真实 ipset 上限；旧名 `${IPSET_CONTROL}.tmp.$$`
+  # 达 34+ 字符，v7.19 报 Syntax error）；swap 后 destroy，语义不变
+  local tmp="geo-allow-tmp.$$" entry entries
   TMP_SET="$tmp"
   if ipset list -t "$tmp" >/dev/null 2>&1; then
     ipset destroy "$tmp"

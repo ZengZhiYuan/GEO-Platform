@@ -183,8 +183,8 @@ write_allow() {
   grep -qx '10.1.0.0/24,5432' "$MOCK_STATE/ipset/geo-link-check-control-allow"
   grep -qx '192.0.2.10/32,5432' "$MOCK_STATE/ipset/geo-link-check-control-allow"
   grep -qx '192.0.2.11/32,5432' "$MOCK_STATE/ipset/geo-link-check-control-allow"
-  grep -q '^swap geo-link-check-control-allow\.tmp\.' "$MOCK_STATE/ipset.calls"
-  [ -z "$(ls "$MOCK_STATE/ipset/" | grep '\.tmp\.' || true)" ]
+  grep -q '^swap geo-allow-tmp\.' "$MOCK_STATE/ipset.calls"
+  [ -z "$(ls "$MOCK_STATE/ipset/" | grep 'geo-allow-tmp\.' || true)" ]
   grep -q '^ok ' "$MOCK_STATE/status/control-refresh.status"
 }
 
@@ -199,7 +199,7 @@ write_allow() {
   [ "$status" -ne 0 ]
   [[ "$output" == *"不在批准 CIDR"* ]]
   if [ -f "$MOCK_STATE/ipset.calls" ]; then
-    ! grep -q '^swap geo-link-check-control-allow' "$MOCK_STATE/ipset.calls"
+    ! grep -q '^swap ' "$MOCK_STATE/ipset.calls"
   fi
   # 主集合未被替换（首行类型 + 唯一静态条目）
   [ "$(wc -l <"$MOCK_STATE/ipset/geo-link-check-control-allow")" -eq 2 ]
@@ -225,7 +225,7 @@ write_allow() {
   [[ "$output" == *"解析失败"* ]]
 
   if [ -f "$MOCK_STATE/ipset.calls" ]; then
-    ! grep -q '^swap geo-link-check-control-allow' "$MOCK_STATE/ipset.calls"
+    ! grep -q '^swap ' "$MOCK_STATE/ipset.calls"
   fi
   grep -q '^fail ' "$MOCK_STATE/status/control-refresh.status"
 }
@@ -241,7 +241,7 @@ write_allow() {
   run "$REFRESH_SCRIPT" refresh
   [ "$status" -ne 0 ]
   [[ "$output" == *"解析失败"* ]]
-  [ -z "$(ls "$MOCK_STATE/ipset/" | grep '\.tmp\.' || true)" ]
+  [ -z "$(ls "$MOCK_STATE/ipset/" | grep 'geo-allow-tmp\.' || true)" ]
   grep -q '^fail ' "$MOCK_STATE/status/control-refresh.status"
 }
 
@@ -575,4 +575,20 @@ path_without_ipset() {
   [[ "$output" == *"iptables 后端需要 ipset"* && "$output" == *"apt-get install ipset"* ]]
   # 失败状态写入，健康检查/告警可见
   grep -q '^fail ' "$MOCK_STATE/status/control-refresh.status"
+}
+
+@test "31 refresh 临时 ipset 集合名（含 PID）长度不超过 31 字符" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  printf '%s\n' 'db.example.com 192.0.2.10' >"$MOCK_GETENT_MAP"
+  printf '%s\n' 'tcp db.example.com 5432 192.0.2.0/24 pg-dynamic' >"$LINK_CHECK_CONTROL_SOURCES_FILE"
+  run "$REFRESH_SCRIPT" refresh
+  [ "$status" -eq 0 ]
+  # 真实 ipset 集合名上限 31 字符（v7.19 超长报 Syntax error，mock 不校验故 30/30
+  # 未暴露）；从 swap 调用记录提取实际临时名（含 PID）断言长度
+  local tmp
+  tmp=$(grep '^swap ' "$MOCK_STATE/ipset.calls" | awk '{print $2}' | head -1)
+  [ -n "$tmp" ]
+  [ "${#tmp}" -le 31 ]
 }
