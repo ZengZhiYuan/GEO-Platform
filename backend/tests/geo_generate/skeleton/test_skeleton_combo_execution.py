@@ -12,14 +12,14 @@ import httpx
 
 from sqlalchemy import select
 
-from app.geo_generate.agents.chromium_process_runtime import (
+from app.geo_generate.clients.chromium_process_runtime import (
     get_process_playwright_runtime,
     reset_process_playwright_runtime_for_tests,
 )
-from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
-from app.geo_generate.agents.fetch_tool import FetchOutcome
-from app.geo_generate.agents.playwright_runtime import PlaywrightRuntime
-from app.geo_generate.agents.skeleton_agent import ComboResult, FetchSummary
+from app.geo_generate.clients.fetch_security import UrlSecurityPolicy
+from app.geo_generate.clients.fetch_tool import FetchOutcome
+from app.geo_generate.clients.playwright_runtime import PlaywrightRuntime
+from app.geo_generate.services.skeleton.combo_types import ComboResult, FetchSummary
 from app.geo_generate.article_types import SKELETON_ARTICLE_TYPES
 from app.geo_generate.models import (
     SkeletonAnalysisRun,
@@ -29,7 +29,7 @@ from app.geo_generate.models import (
 )
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
-from app.geo_generate.services.prompts import SKELETON_PROMPT_VERSION
+from app.geo_generate.services.skeleton.prompts import SKELETON_PROMPT_VERSION
 from app.geo_generate.services.skeleton.classification import CLASSIFICATION_PROMPT_VERSION
 from app.geo_generate.services.skeleton import combo_execution as combo_execution_mod
 from app.geo_generate.services.skeleton.combo_execution import execute_combo_task
@@ -728,7 +728,7 @@ def test_two_combos_reuse_process_loop_chromium(db, session_factory, monkeypatch
     running_loops: list[asyncio.AbstractEventLoop] = []
 
     monkeypatch.setattr(
-        "app.geo_generate.agents.chromium_process_runtime._build_runtime",
+        "app.geo_generate.clients.chromium_process_runtime._build_runtime",
         lambda _settings: PlaywrightRuntime(
             timeout_seconds=5,
             concurrency=1,

@@ -16,7 +16,7 @@ from app.geo_generate.repositories import articles as article_repo
 from app.geo_generate.repositories import competitor_kb as competitor_kb_repo
 from app.geo_generate.repositories import links as link_repo
 from app.geo_generate.repositories import skeleton as skeleton_repo
-from app.geo_generate.services.knowledge import get_current_knowledge_markdown_readonly
+from app.geo_generate.services.knowledge.service import get_current_knowledge_markdown_readonly
 from app.geo_monitoring.repositories import brands as brand_repo
 
 # 对外稳定导出：骨架精确匹配（无旧 run 回退）

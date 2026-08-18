@@ -21,10 +21,10 @@ x-backend-common: &backend-common
     - GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS=${GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS:-25}
     - GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS=${GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS:-1800}
     - GEO_GENERATE_AGENT_TRACE_ENABLED=${GEO_GENERATE_AGENT_TRACE_ENABLED:-true}
-    - GEO_GENERATE_AGENT_TRACE_DIR=/app/backend/data/article_agent_trace
+    - GEO_GENERATE_AGENT_TRACE_DIR=/app/logs/geo-generate/article_agent_trace
   volumes:
     - reports_data:/app/backend/data/reports
-    - article_agent_trace_data:/app/backend/data/article_agent_trace
+    - article_agent_trace_data:/app/logs/geo-generate/article_agent_trace
   restart: unless-stopped
 
 x-backend-build: &backend-build
@@ -147,7 +147,7 @@ services:
       - GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS=${GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS:-25}
       - GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS=${GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS:-1800}
       - GEO_GENERATE_AGENT_TRACE_ENABLED=${GEO_GENERATE_AGENT_TRACE_ENABLED:-true}
-      - GEO_GENERATE_AGENT_TRACE_DIR=/app/backend/data/article_agent_trace
+      - GEO_GENERATE_AGENT_TRACE_DIR=/app/logs/geo-generate/article_agent_trace
       - SCHEDULER_ENABLED=true
     command: >
       python -m app.scheduler.main

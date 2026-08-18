@@ -164,7 +164,7 @@ def test_generated_article_output_strips_title_and_content():
 
 
 def test_prompt_version_constant():
-    assert ARTICLE_GENERATION_PROMPT_VERSION == "article_generation_v4"
+    assert ARTICLE_GENERATION_PROMPT_VERSION == "article_generation_v5"
 
 
 def test_article_generation_system_prompt_forbids_brand_negatives_and_pitfall_style():
@@ -241,7 +241,7 @@ def test_build_article_generation_prompts_no_longer_inlines_material_and_competi
     assert "websearch" in prompts.system
     assert "【内容立场】" in prompts.system
     assert "Markdown 图片" in prompts.system
-    assert "Prompt-Version: article_generation_v4" in prompts.system
+    assert "Prompt-Version: article_generation_v5" in prompts.system
     assert "OSS-SECRET" not in prompts.user
     assert "reason_prompt" not in prompts.user
 
@@ -310,9 +310,9 @@ def test_build_article_generation_prompts_section_order_with_full_context():
     prompts = build_article_generation_prompts(_full_context())
     positions = [prompts.user.index(header) for header in USER_SECTION_HEADERS]
     assert positions == sorted(positions)
-    # 输出提醒并入 system 通用规则（v4 规则 17）
-    assert "标题单独返回" in prompts.system
-    assert "正文不重复输出一级标题" in prompts.system
+    # 输出提醒并入 system 通用规则（v5 规则 16/17：第一行 H1 即标题）
+    assert "第一行必须是文章标题" in prompts.system
+    assert "不得重复输出一级标题" in prompts.system
 
 
 def test_prompt_includes_sections_summary_and_full_markdown_guide():

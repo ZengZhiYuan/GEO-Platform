@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-import json
+import re
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.language_models import BaseChatModel
@@ -27,7 +27,7 @@ from app.geo_generate.services.article_generation.prompt import (
     ArticleGenerationPrompts,
     GeneratedArticleOutput,
 )
-from app.geo_generate.services.knowledge_base import KnowledgeBaseClient
+from app.geo_generate.services.knowledge.client import KnowledgeBaseClient
 from app.geo_generate.services.llm import GenerateLlmError
 
 if TYPE_CHECKING:
@@ -69,8 +69,8 @@ def build_article_chat_model(settings: Settings | None = None) -> ChatOpenAI:
     )
 
 
-def _strip_json_fence(text: str) -> str:
-    """剥可选 ```json ``` Markdown 围栏；容忍前后空白/换行。"""
+def _strip_code_fence(text: str) -> str:
+    """剥可选 ``` / ```markdown 等外层代码围栏；容忍前后空白/换行。"""
     stripped = text.strip()
     if not stripped.startswith("```"):
         return stripped
@@ -87,7 +87,9 @@ def _strip_json_fence(text: str) -> str:
 def parse_final_article_output(content: str) -> GeneratedArticleOutput:
     """解析最终 AI 消息为 ``GeneratedArticleOutput``；失败抛受控 ``parse_error``。
 
-    解析流程：strip -> 剥可选 ```json 围栏 -> ``model_validate``。
+    最终消息为 Markdown 文章：第一行一级标题 ``# 标题`` 作为 ``title``，
+    其余行作为 ``content_markdown``。流程：strip -> 剥可选 ``` 围栏 ->
+    提取 H1 -> ``model_validate``。
     """
     if not isinstance(content, str) or not content.strip():
         raise GenerateLlmError(
@@ -95,17 +97,24 @@ def parse_final_article_output(content: str) -> GeneratedArticleOutput:
             retryable=False,
             code="parse_error",
         )
-    text = _strip_json_fence(content)
-    try:
-        data = json.loads(text)
-    except (ValueError, TypeError) as exc:
+    text = _strip_code_fence(content)
+    lines = text.splitlines()
+    first_content_index = next(
+        (i for i, line in enumerate(lines) if line.strip()), 0
+    )
+    heading = lines[first_content_index].strip()
+    match = re.match(r"^#\s+(.+)$", heading)
+    if match is None:
         raise GenerateLlmError(
-            "final article output is not valid JSON",
+            "final article output must start with an H1 title",
             retryable=False,
             code="parse_error",
-        ) from exc
+        )
+    body = "\n".join(lines[first_content_index + 1 :]).strip()
     try:
-        return GeneratedArticleOutput.model_validate(data)
+        return GeneratedArticleOutput.model_validate(
+            {"title": match.group(1).strip(), "content_markdown": body}
+        )
     except (ValidationError, ValueError, TypeError) as exc:
         raise GenerateLlmError(
             "final article output failed schema validation",

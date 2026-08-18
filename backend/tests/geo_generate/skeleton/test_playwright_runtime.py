@@ -7,8 +7,8 @@ from typing import Any
 
 import pytest
 
-from app.geo_generate.agents.fetch_security import FetchSecurityError, UrlSecurityPolicy
-from app.geo_generate.agents.playwright_runtime import PlaywrightRuntime
+from app.geo_generate.clients.fetch_security import FetchSecurityError, UrlSecurityPolicy
+from app.geo_generate.clients.playwright_runtime import PlaywrightRuntime
 
 
 async def _public_resolver(host: str) -> list[str]:

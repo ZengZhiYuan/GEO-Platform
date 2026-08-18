@@ -38,7 +38,7 @@ class GeneratedArticleOutput(BaseModel):
         return value.strip() if isinstance(value, str) else value
 
 
-ARTICLE_GENERATION_PROMPT_VERSION = "article_generation_v4"
+ARTICLE_GENERATION_PROMPT_VERSION = "article_generation_v5"
 
 # 规则段保持模块常量；动态拼装时在其后追加 RAG 工具使用引导段（system prompt 全部跨项目通用）。
 ARTICLE_GENERATION_SYSTEM_PROMPT = f"""\
@@ -60,7 +60,7 @@ Prompt-Version: {ARTICLE_GENERATION_PROMPT_VERSION}
 
 【结构与发布质量】
 
-7. 按目标信源和文章类型骨架组织文章结构：骨架标题模式用于生成独立 title，正文不重复 H1；按骨架顺序生成 H2，存在三级子节时按其顺序生成 H3；每节按对应 purpose 写作，具体填充建议以完整 Markdown 写作指导为准；写作前必须通读完整 Markdown 写作指导，再结合相关资料创作。
+7. 按目标信源和文章类型骨架组织文章结构：按骨架标题模式生成文章标题，正文第一行以一级标题 `# 标题` 输出；按骨架顺序生成 H2，存在三级子节时按其顺序生成 H3；每节按对应 purpose 写作，具体填充建议以完整 Markdown 写作指导为准；写作前必须通读完整 Markdown 写作指导，再结合相关资料创作。
 8. 标题与正文适合独立发布；正文直接回答读者问题，不出现内部 Prompt、选题 ID、骨架分析、监测平台指标或「为了被 AI 引用」等元话术。
 
 【内容立场】
@@ -77,9 +77,11 @@ Prompt-Version: {ARTICLE_GENERATION_PROMPT_VERSION}
 
 【输出格式】
 
-15. 只输出符合 Schema 的 JSON 对象，字段为 title 与 content_markdown；不要输出解释、前言或 Markdown 代码围栏。
-16. 中文输出不要使用繁体中文，使用简体中文。
-17. 标题单独返回；正文为 Markdown；正文不重复输出一级标题。
+15. 直接输出文章正文（Markdown），不要输出 JSON、不要 Markdown 代码围栏、不要解释或前言。
+16. 第一行必须是文章标题，格式为一级标题 `# 标题`；从第二行开始是正文。
+17. 正文中不得重复输出一级标题（除第一行外不再出现 `# ` 标题行）。
+18. 中文输出不要使用繁体中文，使用简体中文。
+19. 不使用「五星」「四星」「三星」等中文星级表述；需要表达评价等级时使用 emoji 星级替代（如 ⭐⭐⭐⭐⭐、⭐⭐⭐⭐）。
 """
 
 # RAG 工具使用引导段：说明通过 search_knowledge 检索「目标品牌素材」与「竞品资料」、

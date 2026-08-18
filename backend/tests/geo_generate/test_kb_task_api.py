@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import func, select
 
-from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
+from app.geo_generate.services.knowledge.template import KNOWLEDGE_TEMPLATE
 from app.geo_generate.models import BrandKbRevision, BrandKbTask, BrandMaterial
 from app.geo_generate.services.task_inputs import material_input_hash
 

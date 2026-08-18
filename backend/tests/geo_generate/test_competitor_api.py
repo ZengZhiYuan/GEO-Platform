@@ -313,7 +313,7 @@ def test_update_competitor_renaming_conflict_returns_40012(client, project):
 
 
 def test_update_competitor_rejects_cross_tenant(db, auth_context, project, client):
-    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+    from app.geo_generate.services.knowledge.client import FakeKnowledgeBaseClient
 
     created = client.post(
         f"/api/geo-generate/projects/{project.id}/competitors",

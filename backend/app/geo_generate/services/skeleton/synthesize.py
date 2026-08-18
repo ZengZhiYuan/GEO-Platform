@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 
-from app.geo_generate.agents.skeleton_agent import (
+from app.geo_generate.services.skeleton.combo_types import (
     ComboInput,
     ComboResult,
     ComboUrlInput,
@@ -25,14 +25,14 @@ from app.geo_generate.agents.skeleton_agent import (
 from app.geo_generate.article_types import TYPE_PRIOR_ROLES
 from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
 from app.geo_generate.services.llm_retry import run_llm_with_transport_retry
-from app.geo_generate.services.prompts import (
+from app.geo_generate.services.skeleton.prompts import (
     build_skeleton_synthesize_json_correction_prompt,
     build_skeleton_synthesize_json_system_prompt,
     build_skeleton_synthesize_json_user_prompt,
     build_skeleton_synthesize_markdown_system_prompt,
     build_skeleton_synthesize_markdown_user_prompt,
 )
-from app.geo_generate.services.skeleton_guide_schema import (
+from app.geo_generate.services.skeleton.guide_schema import (
     GuideJson,
     dump_guide_json,
 )

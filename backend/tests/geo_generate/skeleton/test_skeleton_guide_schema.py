@@ -10,7 +10,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from app.geo_generate.services.skeleton_guide_schema import (
+from app.geo_generate.services.skeleton.guide_schema import (
     GuideJson,
     dump_guide_json,
     guide_json_schema_for_prompt,
