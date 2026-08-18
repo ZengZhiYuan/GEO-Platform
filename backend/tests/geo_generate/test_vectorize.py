@@ -10,6 +10,7 @@ from app.core.config import get_settings
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
 from app.geo_generate.models import BrandKbTask, BrandMaterial, CompetitorKb
+from tests.geo_generate.conftest import _FailIngestClient, _ready_material
 from app.geo_generate.repositories import kb_tasks as kb_task_repo
 from app.geo_generate.services.knowledge.client import (
     DocumentRef,
@@ -24,55 +25,6 @@ from app.geo_generate.services.vectorize import (
     material_vector_input_hash,
 )
 from app.geo_monitoring.models import Brand, MonitorProject
-
-
-class _FailIngestClient(FakeKnowledgeBaseClient):
-    """delete 成功，ingest 抛错，用于替换失败规则。"""
-
-    def ingest(self, doc):  # noqa: ANN001
-        raise KnowledgeBaseError("kb ingest failed status=500 code=1 message=boom")
-
-
-def _ready_material(
-    db,
-    *,
-    content: str = "# 素材正文\n\n解析全文",
-    vector_raw_id: str | None = None,
-    name: str = "brief.md",
-) -> BrandMaterial:
-    project = MonitorProject(
-        project_name="向量化素材项目",
-        status="active",
-        tenant_id=100,
-    )
-    db.add(project)
-    db.flush()
-    brand = Brand(
-        project_id=project.id,
-        brand_name="目标品牌-向量",
-        brand_type="target",
-        status="active",
-        tenant_id=100,
-    )
-    db.add(brand)
-    db.flush()
-    material = BrandMaterial(
-        project_id=project.id,
-        brand_id=brand.id,
-        name=name,
-        material_type="markdown",
-        file_size_bytes=64,
-        oss_id="OSS-VEC-1",
-        parsed_content=content,
-        content_hash=sha256_text(content),
-        status="ready",
-        vector_raw_id=vector_raw_id,
-        tenant_id=100,
-    )
-    db.add(material)
-    db.commit()
-    db.refresh(material)
-    return material
 
 
 def _competitor_kb(

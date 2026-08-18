@@ -7,20 +7,12 @@ from sqlalchemy import func, select
 
 from app.core.exceptions import BusinessException
 from app.geo_generate.models import BrandKbTask, CompetitorKb
+from tests.geo_generate.conftest import project
 from app.geo_generate.services.competitors import (
     normalize_generated_aliases,
     parse_alias_json_list,
 )
 from app.geo_monitoring.models import MonitorProject
-
-
-@pytest.fixture
-def project(db):
-    row = MonitorProject(project_name="竞品别名生成项目", status="active", tenant_id=100)
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return row
 
 
 def _aliases_url(project_id: int) -> str:

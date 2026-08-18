@@ -13,11 +13,6 @@ from app.scheduler import jobs as scheduler_jobs
 from app.worker.actors import skeleton_analysis as actor_module
 
 
-def test_old_long_actor_removed():
-    assert not hasattr(actor_module, "analyze_skeleton_run")
-    assert not hasattr(actor_module, "skeleton_actor_time_limit_ms")
-
-
 def test_prepare_actor_declares_queue_and_time_limit():
     assert actor_module.prepare_skeleton_run.queue_name == "skeleton_analysis"
     assert actor_module.prepare_skeleton_run.options["max_retries"] == 0

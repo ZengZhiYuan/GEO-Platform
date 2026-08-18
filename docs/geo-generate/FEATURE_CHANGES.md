@@ -1,5 +1,28 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-18 生成域测试精简治理（内部重构说明）
+
+### 变更摘要
+
+`backend/tests/geo_generate/` 测试目录无损精简：**89 个测试文件减至 77 个**（-12），净减约 1500+ 行。纯测试目录治理，`backend/app/` 源码零改动。
+
+- **删除零价值用例**：逐字重复 1、近重复 1（保留断言更完整者）、10 个 skipped 死用例（"删除素材后自动重建"源码已注释）、5 处墓碑守卫（断言已删符号/旧文本不存在）、闲置 fixture/import 8 个。
+- **删除一次性 migration 测试** 4 个文件（0007-0010；全局单头守卫已在 `tests/test_migration_baseline.py`，无需替代）。
+- **同主题合并**：skeleton 仓储 4→1、`optimization_analyses` 仓储并入 `test_repositories.py`、LLM 工厂并入分类执行、manual_trigger/issues_ensure/article_api issues 用例归并 optimization 主题；`test_skeleton_agent.py` 改名 `test_skeleton_combo_types.py`（名实相符）。
+- **fixture 下沉**：新建 `skeleton/conftest.py`（`_seed_run` 9 份合一、FakeLlm 3 份合一、`_create_project` 5 份合一、行工厂与时间常量）；顶层 `conftest.py` 下沉文章生成测试符号（FakeToolCallingChatModel 等），跨测试文件 import 清零（仅剩 combo_execution ↔ playwright_runtime 一处因并发会话暂缓）。
+- **巨型文件瘦身**：`test_optimization_analysis_pipeline.py` 5 个 reason 场景用例下沉共享 setup fixture。
+
+### 影响范围
+
+- 仅测试目录；`backend/app/` 零改动，无 API / 数据库 / 配置变化，无 Alembic migration。
+- 有效行为覆盖不降：所有合并逐用例核对，删除用例全部来自确认的重复 / 失效 / 一次性项。
+
+### 验证方式
+
+- 基线对比：动手前记录 1122 收集 / 10 failed（既有）；完成后全量回归失败清单与基线逐项一致，不新增失败。
+- 覆盖核对：合并类改动逐用例核对（用例数 = 原文件之和）；skeleton 目录全量回归通过。
+- 计划与规格见 `docs/geo-generate/2026-08-18-生成域测试精简治理/`。
+
 ## 2026-08-18 文章生成输出改 Markdown、失败审计修复与轨迹目录迁移
 
 ### 变更摘要

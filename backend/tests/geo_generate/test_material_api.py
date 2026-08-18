@@ -5,12 +5,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import func, select
 
-from app.core.timezone import now_store
-from app.geo_generate.services.knowledge.template import KNOWLEDGE_TEMPLATE
-from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask, BrandMaterial
-from app.geo_generate.services.knowledge.markdown import render_knowledge_markdown
-from app.geo_generate.services.llm import GenerateLlmError
-from app.geo_generate.services.task_inputs import material_input_hash
+from app.geo_generate.models import BrandKbTask, BrandMaterial
 
 
 @pytest.fixture
@@ -64,40 +59,6 @@ def ready_materials(db, target_brand):
 
 
 @pytest.fixture
-def deleting_material_with_task(db, target_brand):
-    material = BrandMaterial(
-        project_id=target_brand.project_id,
-        brand_id=target_brand.id,
-        name="deleting.txt",
-        material_type="txt",
-        file_size_bytes=10,
-        oss_id="OSS-DEL",
-        status="deleting",
-        content_hash="c" * 64,
-        parsed_content="删除中素材",
-    )
-    db.add(material)
-    db.flush()
-    source_ids, input_hash = material_input_hash([])
-    task = BrandKbTask(
-        project_id=target_brand.project_id,
-        brand_id=target_brand.id,
-        task_type="kb_rebuild",
-        trigger_type="material_deleted",
-        trigger_id=material.id,
-        source_material_ids=source_ids,
-        input_hash=input_hash,
-        status="pending",
-        retry_count=0,
-    )
-    db.add(task)
-    db.commit()
-    db.refresh(material)
-    db.refresh(task)
-    return material, task
-
-
-@pytest.fixture
 def deleted_material(db, target_brand):
     row = BrandMaterial(
         project_id=target_brand.project_id,
@@ -108,24 +69,6 @@ def deleted_material(db, target_brand):
         oss_id="OSS-GONE",
         status="deleted",
         content_hash="e" * 64,
-    )
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return row
-
-
-@pytest.fixture
-def deletion_failed_material(db, target_brand):
-    row = BrandMaterial(
-        project_id=target_brand.project_id,
-        brand_id=target_brand.id,
-        name="failed.pdf",
-        material_type="pdf",
-        file_size_bytes=10,
-        oss_id="OSS-FAIL",
-        status="deletion_failed",
-        content_hash="f" * 64,
     )
     db.add(row)
     db.commit()
@@ -219,166 +162,6 @@ def test_material_detail_rejects_cross_project(client, ready_material, other_pro
     assert body["code"] == 40400
 
 
-@pytest.mark.skip(
-    reason="临时停用：删除素材后不再自动触发品牌知识重建（material_deleted），恢复后移除"
-)
-def test_delete_material_sync_rebuild_success(
-    client, db, ready_materials, fake_oss, fake_llm
-):
-    victim, remaining = ready_materials
-    body = client.delete(
-        f"/api/geo-generate/projects/{victim.project_id}/brand-kb/materials/{victim.id}"
-    ).json()
-    assert body["code"] == 0
-    assert body["data"]["accepted"] is True
-    assert body["data"]["status"] == "deleted"
-    task = db.get(BrandKbTask, body["data"]["task_id"])
-    assert task is not None
-    assert task.source_material_ids == [remaining.id]
-    assert victim.id not in task.source_material_ids
-    assert task.status == "success"
-    assert task.task_type == "kb_rebuild"
-    assert task.trigger_type == "material_deleted"
-    assert task.completed_at is not None
-    db.refresh(victim)
-    assert victim.status == "deleted"
-    assert victim.is_deleted is True
-    assert victim.deleted_at is not None
-    fake_oss.delete.assert_called_once_with(oss_id=victim.oss_id)
-    fake_llm.generate_text.assert_called_once()
-    assert "剩余素材全文：保留内容。" in fake_llm.generate_text.call_args.kwargs["user_prompt"]
-    items = db.scalars(select(BrandKbItem)).all()
-    assert len(items) == len(KNOWLEDGE_TEMPLATE)
-    assert all(item.status == "active" for item in items)
-
-
-@pytest.mark.skip(
-    reason="临时停用：删除素材后自动重建已注释，恢复后移除"
-)
-def test_delete_last_material_skips_llm_and_clears_knowledge(
-    client, db, ready_material, fake_oss, fake_llm
-):
-    body = client.delete(
-        f"/api/geo-generate/projects/{ready_material.project_id}"
-        f"/brand-kb/materials/{ready_material.id}"
-    ).json()
-    assert body["code"] == 0
-    assert body["data"]["status"] == "deleted"
-    assert body["data"]["accepted"] is True
-    task = db.get(BrandKbTask, body["data"]["task_id"])
-    assert task.status == "success"
-    assert task.source_material_ids == []
-    fake_llm.generate_text.assert_not_called()
-    fake_oss.delete.assert_called_once()
-    items = db.scalars(select(BrandKbItem)).all()
-    assert len(items) == len(KNOWLEDGE_TEMPLATE)
-    assert all(item.status == "empty" for item in items)
-    assert all(item.current_revision_id is None for item in items)
-
-
-@pytest.mark.skip(
-    reason="临时停用：删除素材后自动重建已注释，恢复后移除"
-)
-def test_delete_last_material_cross_generation_same_empty_hash_clears_again(
-    client, db, target_brand, fake_oss, fake_llm
-):
-    """删光后再建素材并归纳，再次删光不得复用历史 empty-hash success 而跳过清空。"""
-    first = BrandMaterial(
-        project_id=target_brand.project_id,
-        brand_id=target_brand.id,
-        name="gen1.txt",
-        material_type="txt",
-        file_size_bytes=10,
-        oss_id="OSS-GEN1",
-        status="ready",
-        content_hash="a" * 64,
-        parsed_content="第一代素材",
-    )
-    db.add(first)
-    db.commit()
-    db.refresh(first)
-
-    first_body = client.delete(
-        f"/api/geo-generate/projects/{first.project_id}/brand-kb/materials/{first.id}"
-    ).json()
-    assert first_body["data"]["status"] == "deleted"
-    first_task_id = first_body["data"]["task_id"]
-    assert all(item.status == "empty" for item in db.scalars(select(BrandKbItem)).all())
-
-    second = BrandMaterial(
-        project_id=target_brand.project_id,
-        brand_id=target_brand.id,
-        name="gen2.txt",
-        material_type="txt",
-        file_size_bytes=10,
-        oss_id="OSS-GEN2",
-        status="ready",
-        content_hash="b" * 64,
-        parsed_content="第二代素材全文",
-    )
-    db.add(second)
-    db.commit()
-    db.refresh(second)
-
-    fake_llm.generate_text.reset_mock()
-    fake_llm.generate_text.return_value = render_knowledge_markdown(
-        KNOWLEDGE_TEMPLATE,
-        {leaf.kb_key: f"AI-{leaf.title}" for leaf in KNOWLEDGE_TEMPLATE},
-    )
-    ai_body = client.post(
-        f"/api/geo-generate/projects/{second.project_id}/brand-kb/ai-summaries",
-        json={"material_ids": [second.id]},
-    ).json()
-    assert ai_body["code"] == 0
-    assert ai_body["data"]["status"] == "success"
-    assert all(item.status == "active" for item in db.scalars(select(BrandKbItem)).all())
-
-    fake_llm.generate_text.reset_mock()
-    fake_oss.delete.reset_mock()
-    second_body = client.delete(
-        f"/api/geo-generate/projects/{second.project_id}/brand-kb/materials/{second.id}"
-    ).json()
-    assert second_body["code"] == 0
-    assert second_body["data"]["status"] == "deleted"
-    assert second_body["data"]["task_id"] != first_task_id
-    second_task = db.get(BrandKbTask, second_body["data"]["task_id"])
-    assert second_task is not None
-    assert second_task.status == "success"
-    assert second_task.trigger_id == second.id
-    assert second_task.source_material_ids == []
-    fake_llm.generate_text.assert_not_called()
-    fake_oss.delete.assert_called_once_with(oss_id=second.oss_id)
-    items = db.scalars(select(BrandKbItem)).all()
-    assert all(item.status == "empty" for item in items)
-    assert all(item.current_revision_id is None for item in items)
-
-
-@pytest.mark.skip(
-    reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
-)
-def test_delete_material_llm_failure_sets_deletion_failed(
-    client, db, ready_materials, fake_oss, fake_llm
-):
-    victim, _remaining = ready_materials
-    before_revisions = db.scalar(select(func.count()).select_from(BrandKbRevision)) or 0
-    fake_llm.generate_text.side_effect = GenerateLlmError("llm down")
-    body = client.delete(
-        f"/api/geo-generate/projects/{victim.project_id}/brand-kb/materials/{victim.id}"
-    ).json()
-    assert body["code"] == 0
-    assert body["data"]["accepted"] is True
-    assert body["data"]["status"] == "deletion_failed"
-    task = db.get(BrandKbTask, body["data"]["task_id"])
-    assert task.status == "failed"
-    assert task.error_message
-    db.refresh(victim)
-    assert victim.status == "deletion_failed"
-    assert victim.is_deleted is False
-    # ensure_template 可能补齐空项，但不得产生 ai 版本
-    assert db.scalar(select(func.count()).select_from(BrandKbRevision)) == before_revisions
-    fake_oss.delete.assert_called_once()
-
-
 def test_delete_material_oss_failure_keeps_ready(client, db, ready_material, failing_oss):
     response = client.delete(
         f"/api/geo-generate/projects/{ready_material.project_id}/brand-kb/materials/{ready_material.id}"
@@ -387,26 +170,6 @@ def test_delete_material_oss_failure_keeps_ready(client, db, ready_material, fai
     assert response.json()["code"] == 50221
     assert ready_material.status == "ready"
     assert db.scalar(select(func.count()).select_from(BrandKbTask)) == 0
-
-
-@pytest.mark.skip(
-    reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
-)
-def test_delete_material_deleting_pending_runs_to_deleted(
-    client, db, deleting_material_with_task, fake_oss, fake_llm
-):
-    material, task = deleting_material_with_task
-    fake_oss.delete.reset_mock()
-    body = client.delete(
-        f"/api/geo-generate/projects/{material.project_id}/brand-kb/materials/{material.id}"
-    ).json()
-    assert body["data"]["accepted"] is True
-    assert body["data"]["status"] == "deleted"
-    assert body["data"]["task_id"] == task.id
-    fake_oss.delete.assert_not_called()
-    db.refresh(task)
-    assert task.status == "success"
-    fake_llm.generate_text.assert_not_called()
 
 
 def test_delete_material_deleted_returns_accepted_false(client, deleted_material, fake_oss):
@@ -418,28 +181,6 @@ def test_delete_material_deleted_returns_accepted_false(client, deleted_material
     assert body["data"]["status"] == "deleted"
     assert body["data"]["task_id"] is None
     fake_oss.delete.assert_not_called()
-
-
-@pytest.mark.skip(
-    reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
-)
-def test_delete_material_deletion_failed_retries_without_oss(
-    client, db, deletion_failed_material, fake_oss, fake_llm
-):
-    body = client.delete(
-        f"/api/geo-generate/projects/{deletion_failed_material.project_id}"
-        f"/brand-kb/materials/{deletion_failed_material.id}"
-    ).json()
-    assert body["data"]["accepted"] is True
-    assert body["data"]["status"] == "deleted"
-    fake_oss.delete.assert_not_called()
-    task = db.get(BrandKbTask, body["data"]["task_id"])
-    assert task is not None
-    assert task.trigger_type == "material_deleted"
-    assert task.status == "success"
-    db.refresh(deletion_failed_material)
-    assert deletion_failed_material.status == "deleted"
-    assert deletion_failed_material.is_deleted is True
 
 
 def test_delete_material_rejects_non_ready(client, pending_material):
@@ -481,126 +222,6 @@ def test_delete_material_used_enters_deleting_like_ready(
     db.refresh(material)
     assert material.status == "deleted"
     assert material.is_deleted is True
-
-
-@pytest.mark.skip(
-    reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
-)
-def test_delete_material_reuses_pending_task_by_hash_and_runs(
-    client, db, ready_materials, fake_oss, fake_llm
-):
-    first, second = ready_materials
-    source_ids, input_hash = material_input_hash([second])
-    preexisting = BrandKbTask(
-        project_id=first.project_id,
-        brand_id=first.brand_id,
-        task_type="kb_rebuild",
-        trigger_type="material_deleted",
-        trigger_id=999999,
-        source_material_ids=source_ids,
-        input_hash=input_hash,
-        status="pending",
-        retry_count=0,
-    )
-    db.add(preexisting)
-    db.commit()
-    db.refresh(preexisting)
-
-    first_body = client.delete(
-        f"/api/geo-generate/projects/{first.project_id}/brand-kb/materials/{first.id}"
-    ).json()
-    assert first_body["data"]["task_id"] == preexisting.id
-    assert first_body["data"]["status"] == "deleted"
-    db.refresh(preexisting)
-    assert preexisting.status == "success"
-
-    fake_oss.delete.reset_mock()
-    fake_llm.generate_text.reset_mock()
-    retry_body = client.delete(
-        f"/api/geo-generate/projects/{first.project_id}/brand-kb/materials/{first.id}"
-    ).json()
-    assert retry_body["data"]["accepted"] is False
-    assert retry_body["data"]["status"] == "deleted"
-    fake_oss.delete.assert_not_called()
-    fake_llm.generate_text.assert_not_called()
-
-
-@pytest.mark.skip(
-    reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
-)
-def test_delete_material_non_stale_rebuilding_returns_40943(
-    client, db, target_brand, fake_oss, fake_llm
-):
-    material = BrandMaterial(
-        project_id=target_brand.project_id,
-        brand_id=target_brand.id,
-        name="busy.txt",
-        material_type="txt",
-        file_size_bytes=10,
-        oss_id="OSS-BUSY",
-        status="deleting",
-        content_hash="c" * 64,
-        parsed_content="busy",
-    )
-    db.add(material)
-    db.flush()
-    source_ids, input_hash = material_input_hash([])
-    task = BrandKbTask(
-        project_id=target_brand.project_id,
-        brand_id=target_brand.id,
-        task_type="kb_rebuild",
-        trigger_type="material_deleted",
-        trigger_id=material.id,
-        source_material_ids=source_ids,
-        input_hash=input_hash,
-        status="rebuilding",
-        retry_count=0,
-        updated_at=now_store(),
-    )
-    db.add(task)
-    db.commit()
-
-    response = client.delete(
-        f"/api/geo-generate/projects/{material.project_id}/brand-kb/materials/{material.id}"
-    )
-    assert response.status_code == 409
-    assert response.json()["code"] == 40943
-    fake_llm.generate_text.assert_not_called()
-    fake_oss.delete.assert_not_called()
-    db.refresh(material)
-    assert material.status == "deleting"
-
-
-@pytest.mark.skip(
-    reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
-)
-def test_delete_material_llm_failure_then_retry_succeeds(
-    client, db, ready_materials, fake_oss, fake_llm
-):
-    victim, _remaining = ready_materials
-    fake_llm.generate_text.side_effect = GenerateLlmError("first fail")
-    fail_body = client.delete(
-        f"/api/geo-generate/projects/{victim.project_id}/brand-kb/materials/{victim.id}"
-    ).json()
-    assert fail_body["data"]["status"] == "deletion_failed"
-    failed_task_id = fail_body["data"]["task_id"]
-
-    fake_llm.generate_text.side_effect = None
-    fake_llm.generate_text.return_value = render_knowledge_markdown(
-        KNOWLEDGE_TEMPLATE,
-        {leaf.kb_key: f"AI-{leaf.title}" for leaf in KNOWLEDGE_TEMPLATE},
-    )
-    fake_oss.delete.reset_mock()
-    ok_body = client.delete(
-        f"/api/geo-generate/projects/{victim.project_id}/brand-kb/materials/{victim.id}"
-    ).json()
-    assert ok_body["data"]["status"] == "deleted"
-    assert ok_body["data"]["accepted"] is True
-    assert ok_body["data"]["task_id"] != failed_task_id
-    fake_oss.delete.assert_not_called()
-    retry_task = db.get(BrandKbTask, ok_body["data"]["task_id"])
-    assert retry_task.status == "success"
-    assert retry_task.trigger_type == "material_deleted"
 
 
 @pytest.fixture
@@ -789,29 +410,6 @@ def test_parse_skips_vectorize_when_non_stale_vectorizing(
         )
     ).one()
     assert task.status == "vectorizing"
-
-
-@pytest.mark.skip(
-    reason="临时停用：删除素材后自动重建已暂停，恢复后移除"
-)
-def test_delete_material_clears_vector_before_kb_rebuild(
-    client, db, ready_materials, fake_oss, fake_llm, fake_kb
-):
-    """有 vector_raw_id 时删除先 Fake.delete，再跑 kb_rebuild。"""
-    victim, _remaining = ready_materials
-    victim.vector_raw_id = "raw-to-clear"
-    db.commit()
-
-    body = client.delete(
-        f"/api/geo-generate/projects/{victim.project_id}/brand-kb/materials/{victim.id}"
-    ).json()
-    assert body["code"] == 0
-    assert body["data"]["status"] == "deleted"
-    assert len(fake_kb.delete_calls) == 1
-    assert fake_kb.delete_calls[0].raw_id == "raw-to-clear"
-    fake_llm.generate_text.assert_called_once()
-    db.refresh(victim)
-    assert victim.vector_raw_id is None
 
 
 def test_delete_material_vector_delete_failure_skips_rebuild(

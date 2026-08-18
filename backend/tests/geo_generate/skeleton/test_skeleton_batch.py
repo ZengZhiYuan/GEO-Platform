@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -10,10 +10,11 @@ from sqlalchemy import select
 
 from app.geo_generate.models import SkeletonAnalysisRun
 from app.geo_generate.services.skeleton.pipeline import enqueue_skeleton_batch
-from app.geo_monitoring.models import MonitorProject
-
-NOW = datetime(2026, 8, 10, 3, 0, 0)
-TENANT_ID = 9
+from tests.geo_generate.skeleton.conftest import (
+    NOW,
+    _create_project,
+    _seed_run,
+)
 
 
 def _settings(interval_days: int = 30) -> SimpleNamespace:
@@ -22,44 +23,6 @@ def _settings(interval_days: int = 30) -> SimpleNamespace:
         GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS=interval_days,
         GEO_GENERATE_LLM_MODEL="classify-model",
     )
-
-
-def _create_project(
-    db,
-    *,
-    name: str,
-    status: str = "active",
-    is_deleted: bool = False,
-    tenant_id: int | None = TENANT_ID,
-) -> MonitorProject:
-    row = MonitorProject(project_name=name, status=status, tenant_id=tenant_id)
-    row.is_deleted = is_deleted
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return row
-
-
-def _seed_run(
-    db,
-    *,
-    project_id: int,
-    status: str,
-    created_at: datetime,
-) -> SkeletonAnalysisRun:
-    run = SkeletonAnalysisRun(
-        project_id=project_id,
-        tenant_id=TENANT_ID,
-        status=status,
-        window_start=created_at - timedelta(days=30),
-        window_end=created_at,
-        top_n=30,
-    )
-    run.created_at = created_at
-    db.add(run)
-    db.commit()
-    db.refresh(run)
-    return run
 
 
 def _project_runs(db, project_id: int) -> list[SkeletonAnalysisRun]:

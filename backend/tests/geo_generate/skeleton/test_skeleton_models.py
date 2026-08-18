@@ -10,22 +10,7 @@ from app.geo_generate.models import (
     SkeletonTask,
     SkeletonUrlClassification,
 )
-
-
-def _seed_run(db, **overrides) -> SkeletonAnalysisRun:
-    kwargs = dict(
-        project_id=1,
-        tenant_id=9,
-        window_start=datetime(2026, 7, 9),
-        window_end=datetime(2026, 8, 9),
-        top_n=30,
-    )
-    kwargs.update(overrides)
-    row = SkeletonAnalysisRun(**kwargs)
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return row
+from tests.geo_generate.skeleton.conftest import _seed_run
 
 
 @pytest.fixture

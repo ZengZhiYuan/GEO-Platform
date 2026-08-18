@@ -2,50 +2,18 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-
 import pytest
 from sqlalchemy import func, select
 
 from app.core.exceptions import BusinessException
 from app.geo_generate.models import SkeletonAnalysisRun
 from app.geo_generate.services.skeleton import pipeline as pipeline
-from app.geo_monitoring.models import MonitorProject
-from tests.geo_generate.skeleton.test_skeleton_preparation import _seed_citations
+from tests.geo_generate.skeleton.conftest import _create_project, _seed_run
+from tests.geo_generate.skeleton.conftest import _seed_citations
 
 
 def _runs_url(project_id: int) -> str:
     return f"/api/geo-generate/projects/{project_id}/skeleton-analysis-runs"
-
-
-def _create_project(db, *, name: str, tenant_id: int = 100) -> MonitorProject:
-    row = MonitorProject(project_name=name, status="active", tenant_id=tenant_id)
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return row
-
-
-def _seed_run(
-    db,
-    *,
-    project_id: int,
-    status: str,
-    tenant_id: int = 100,
-) -> SkeletonAnalysisRun:
-    now = datetime(2026, 8, 11, 1, 0, 0)
-    run = SkeletonAnalysisRun(
-        project_id=project_id,
-        tenant_id=tenant_id,
-        status=status,
-        window_start=now - timedelta(days=30),
-        window_end=now,
-        top_n=30,
-    )
-    db.add(run)
-    db.commit()
-    db.refresh(run)
-    return run
 
 
 def _count_runs(db, *, project_id: int) -> int:
@@ -62,7 +30,7 @@ def _count_runs(db, *, project_id: int) -> int:
 
 
 def test_trigger_manual_skeleton_run_creates_and_dispatches(db, caplog):
-    project = _create_project(db, name="skel-manual-ok")
+    project = _create_project(db, name="skel-manual-ok", tenant_id=100)
     sent: list[int] = []
 
     with caplog.at_level("INFO"):
@@ -86,7 +54,7 @@ def test_trigger_manual_skeleton_run_creates_and_dispatches(db, caplog):
 @pytest.mark.parametrize("status", ["pending", "running"])
 def test_trigger_manual_skeleton_run_rejects_in_progress(db, status):
     project = _create_project(db, name=f"skel-conflict-{status}")
-    existing = _seed_run(db, project_id=project.id, status=status)
+    existing = _seed_run(db, project_id=project.id, status=status, tenant_id=100)
 
     with pytest.raises(BusinessException) as ei:
         pipeline.trigger_manual_skeleton_run(
@@ -101,7 +69,7 @@ def test_trigger_manual_skeleton_run_rejects_in_progress(db, status):
 
 
 def test_trigger_manual_skeleton_run_dispatch_failure_keeps_running(db):
-    project = _create_project(db, name="skel-dispatch-fail")
+    project = _create_project(db, name="skel-dispatch-fail", tenant_id=100)
     _seed_citations(db, project_id=project.id, domains=2, urls_per_domain=1)
 
     def _boom(_ids) -> None:
@@ -119,7 +87,7 @@ def test_trigger_manual_skeleton_run_dispatch_failure_keeps_running(db):
 
 
 def test_api_returns_running_with_counts(client, db, monkeypatch):
-    project = _create_project(db, name="skel-sync-ok")
+    project = _create_project(db, name="skel-sync-ok", tenant_id=100)
     _seed_citations(db, project_id=project.id, domains=3, urls_per_domain=2)
     dispatched: list[int] = []
     monkeypatch.setattr(
@@ -150,7 +118,7 @@ def test_api_returns_running_with_counts(client, db, monkeypatch):
 
 
 def test_api_zero_sources_returns_succeeded(client, db, monkeypatch):
-    project = _create_project(db, name="skel-sync-empty")
+    project = _create_project(db, name="skel-sync-empty", tenant_id=100)
     dispatched: list[int] = []
     monkeypatch.setattr(
         "app.geo_generate.services.skeleton.preparation."
@@ -180,8 +148,8 @@ def test_api_zero_sources_returns_succeeded(client, db, monkeypatch):
 
 
 def test_api_conflict_returns_40948(client, db, monkeypatch):
-    project = _create_project(db, name="skel-api-conflict")
-    existing = _seed_run(db, project_id=project.id, status="running")
+    project = _create_project(db, name="skel-api-conflict", tenant_id=100)
+    existing = _seed_run(db, project_id=project.id, status="running", tenant_id=100)
     monkeypatch.setattr(
         "app.geo_generate.services.skeleton.preparation."
         "_dispatch_classification_task_ids",
@@ -198,7 +166,7 @@ def test_api_conflict_returns_40948(client, db, monkeypatch):
 
 
 def test_api_broker_unavailable_zero_writes(client, db, monkeypatch):
-    project = _create_project(db, name="skel-api-broker")
+    project = _create_project(db, name="skel-api-broker", tenant_id=100)
 
     def _raise() -> None:
         raise BusinessException(

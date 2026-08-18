@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from types import SimpleNamespace
 
 from app.geo_generate.models import SkeletonAnalysisRun
@@ -12,8 +11,8 @@ from app.geo_generate.services.skeleton.pipeline import (
     enqueue_skeleton_batch,
 )
 from app.geo_monitoring.models import MonitorProject
+from tests.geo_generate.skeleton.conftest import NOW
 
-NOW = datetime(2026, 8, 9, 12, 0, 0)
 TENANT_ID = 9
 
 
