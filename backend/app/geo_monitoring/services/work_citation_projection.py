@@ -102,7 +102,7 @@ _WORK_EVENT_STAGING_DDL = text(
     f"""CREATE TEMP TABLE {_WORK_EVENT_STAGING_TABLE} (
     id bigserial PRIMARY KEY,
     project_id bigint NOT NULL,
-    tenant_id bigint NOT NULL,
+    tenant_id bigint,
     work_id bigint NOT NULL,
     observation_id bigint NOT NULL,
     run_id bigint NOT NULL,
@@ -122,7 +122,7 @@ _EVENT_STAGING = Table(
     MetaData(),
     Column("id", BigInteger, primary_key=True),
     Column("project_id", BigInteger, nullable=False),
-    Column("tenant_id", BigInteger, nullable=False),
+    Column("tenant_id", BigInteger, nullable=True),
     Column("work_id", BigInteger, nullable=False),
     Column("observation_id", BigInteger, nullable=False),
     Column("run_id", BigInteger, nullable=False),
