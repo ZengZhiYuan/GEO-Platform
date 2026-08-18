@@ -17,7 +17,7 @@ def _strip_required(value: str) -> str:
 class TrackedWorkCreateInput(BaseModel):
     """手动添加/导入复用的单条作品输入。"""
 
-    title: str = Field(min_length=1, max_length=255)
+    title: str = Field(min_length=1)
     url: str = Field(min_length=1, max_length=2048)
 
     @field_validator("title", "url")

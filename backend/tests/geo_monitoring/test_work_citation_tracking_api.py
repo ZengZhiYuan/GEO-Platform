@@ -406,6 +406,30 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
     assert duplicate.json()["data"]["errors"][0]["reason"] == "duplicate_in_project"
 
 
+def test_batch_create_accepts_title_longer_than_255_characters(
+    client, project_id
+) -> None:
+    title = "长标题" * 130
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={"items": [{"title": title, "url": "https://example.com/long-title"}]},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["items"][0]["title"] == title
+
+
+def test_work_citation_openapi_does_not_publish_a_title_max_length(client) -> None:
+    schema = client.get("/openapi.json").json()["components"]["schemas"][
+        "TrackedWorkCreateInput"
+    ]
+
+    assert schema["properties"]["title"]["minLength"] == 1
+    assert "maxLength" not in schema["properties"]["title"]
+
+
 @pytest.mark.parametrize(
     ("method", "path", "kwargs"),
     [
