@@ -1,8 +1,7 @@
 """文章生成 AgenticRAG agent 模块测试。
 
-覆盖 ``build_article_chat_model`` 构造参数契约（与 ``build_skeleton_chat_model``
-保持一致）、``search_knowledge`` RAG 工具契约矩阵（Task 2），以及 LangGraph 编排、
-最终消息解析与步数预算（Task 4）。
+覆盖 ``build_article_chat_model`` 构造参数契约、``search_knowledge`` RAG 工具契约
+矩阵（Task 2），以及 LangGraph 编排、最终消息解析与步数预算（Task 4）。
 """
 
 from __future__ import annotations

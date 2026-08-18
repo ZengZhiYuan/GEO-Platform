@@ -21,7 +21,6 @@ def _settings(interval_days: int = 30) -> SimpleNamespace:
     return SimpleNamespace(
         GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS=interval_days,
         GEO_GENERATE_LLM_MODEL="classify-model",
-        GEO_GENERATE_SKELETON_LLM_MODEL="",
     )
 
 
