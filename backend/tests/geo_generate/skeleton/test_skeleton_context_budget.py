@@ -11,8 +11,8 @@ from collections.abc import Callable, Mapping, Sequence
 
 import pytest
 
-from app.geo_generate.agents.skeleton_agent import ComboUrlInput
-from app.geo_generate.services.skeleton_context_budget import fit_urls_to_context_budget
+from app.geo_generate.services.skeleton.combo_types import ComboUrlInput
+from app.geo_generate.services.skeleton.context_budget import fit_urls_to_context_budget
 
 
 def _url(

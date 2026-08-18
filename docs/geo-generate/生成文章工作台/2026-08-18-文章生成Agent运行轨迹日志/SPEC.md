@@ -71,9 +71,9 @@ article_id: 123  project_id: 42
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
 | `GEO_GENERATE_AGENT_TRACE_ENABLED` | `true` | 总开关，生产应急可关 |
-| `GEO_GENERATE_AGENT_TRACE_DIR` | `./data/article_agent_trace` | 目录（相对 CWD），Settings 校验时递归创建，不可创建 fail-fast |
+| `GEO_GENERATE_AGENT_TRACE_DIR` | `/app/logs/geo-generate/article_agent_trace` | 目录，Settings 校验时尝试递归创建；不可创建/写盘失败仅告警，不影响生成业务与服务启动（2026-08-18 调整：原默认 `./data/article_agent_trace`，且不可创建 fail-fast） |
 
-- 容器部署：`GEO_GENERATE_AGENT_TRACE_DIR=/app/backend/data/article_agent_trace` + 独立 volume `article_agent_trace_data`。
+- 容器部署：`GEO_GENERATE_AGENT_TRACE_DIR=/app/logs/geo-generate/article_agent_trace` + 独立 volume `article_agent_trace_data`（挂载点同目录）；entrypoint 在 root 阶段创建目录并 `chown` 给降权用户，修复 named volume 首次挂载归 root 导致的写盘失败。
 - 目录已由根 `.gitignore` 的 `data/` 规则忽略。
 
 ## 6. 交付边界

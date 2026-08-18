@@ -11,7 +11,7 @@ from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
 from app.geo_generate.models import BrandKbTask, BrandMaterial, CompetitorKb
 from app.geo_generate.repositories import kb_tasks as kb_task_repo
-from app.geo_generate.services.knowledge_base import (
+from app.geo_generate.services.knowledge.client import (
     DocumentRef,
     FakeKnowledgeBaseClient,
     KnowledgeBaseError,

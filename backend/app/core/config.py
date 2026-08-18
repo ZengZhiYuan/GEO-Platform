@@ -545,9 +545,8 @@ class Settings(BaseSettings):
     GEO_GENERATE_KB_TIMEOUT_SECONDS: int = Field(default=60, gt=0)
     GEO_GENERATE_VECTORIZE_STALE_SECONDS: int = Field(default=300, gt=0)
 
-    # 生成域信源文章骨架分析（LangGraph ReAct；凭证复用 GEO_GENERATE_LLM_*）
+    # 生成域信源文章骨架分析（确定性管线；凭证复用 GEO_GENERATE_LLM_*）
     GEO_GENERATE_SKELETON_TOP_SOURCES: int = Field(default=20, gt=0)
-    GEO_GENERATE_SKELETON_WINDOW_DAYS: int = Field(default=30, gt=0)
     GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE: int = Field(default=200, gt=0)
     GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS: int = Field(default=20, gt=0)
     GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
@@ -579,9 +578,10 @@ class Settings(BaseSettings):
     # agent 循环预算（映射 recursion_limit）；Actor 墙钟为兜底，两者职责不混用
     GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS: int = Field(default=25, ge=1)
     GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS: int = Field(default=1800, gt=0)
-    # agent 运行轨迹日志：默认开启，每篇文章写一个纯文本轨迹文件（相对 CWD）；生产应急可关闭
+    # agent 运行轨迹日志：默认开启，每篇文章写一个纯文本轨迹文件；目录不可用时
+    # 仅告警（轨迹丢失不影响生成业务与服务启动），生产应急可关闭
     GEO_GENERATE_AGENT_TRACE_ENABLED: bool = True
-    GEO_GENERATE_AGENT_TRACE_DIR: str = "./data/article_agent_trace"
+    GEO_GENERATE_AGENT_TRACE_DIR: str = "/app/logs/geo-generate/article_agent_trace"
 
     # 业务 API 鉴权（O7）
     API_AUTH_ENABLED: bool = False
@@ -749,7 +749,17 @@ class Settings(BaseSettings):
     @field_validator("GEO_GENERATE_AGENT_TRACE_DIR")
     @classmethod
     def validate_agent_trace_dir(cls, value: str) -> str:
-        return _ensure_dir(value, label="GEO_GENERATE_AGENT_TRACE_DIR")
+        # 轨迹目录是辅助诊断日志：不可创建/不可写只告警，不阻止服务启动与生成
+        try:
+            Path(value).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            logger.warning(
+                "GEO_GENERATE_AGENT_TRACE_DIR is not creatable: %s; "
+                "agent trace will not be persisted",
+                value,
+                exc_info=True,
+            )
+        return value
 
     @field_validator(
         "COLLECTION_REQUEST_TIMEOUT_SECONDS",
@@ -774,7 +784,6 @@ class Settings(BaseSettings):
         "GEO_GENERATE_KB_TIMEOUT_SECONDS",
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
         "GEO_GENERATE_SKELETON_TOP_SOURCES",
-        "GEO_GENERATE_SKELETON_WINDOW_DAYS",
         "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS",
         "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS",

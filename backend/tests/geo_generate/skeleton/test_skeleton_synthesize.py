@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from app.geo_generate.agents.skeleton_agent import (
+from app.geo_generate.services.skeleton.combo_types import (
     ComboInput,
     ComboResult,
     ComboUrlInput,
@@ -23,11 +23,11 @@ from app.geo_generate.agents.skeleton_agent import (
 )
 from app.geo_generate.article_types import get_skeleton_article_type
 from app.geo_generate.services.llm import GenerateLlmError
-from app.geo_generate.services.skeleton_guide_schema import (
+from app.geo_generate.services.skeleton.guide_schema import (
     GuideJson,
     dump_guide_json,
 )
-from app.geo_generate.services.skeleton_synthesize import (
+from app.geo_generate.services.skeleton.synthesize import (
     DEFAULT_MAX_ATTEMPTS,
     synthesize_combo,
 )
@@ -442,7 +442,8 @@ def test_synthesize_source_has_no_fetch_url() -> None:
         / "app"
         / "geo_generate"
         / "services"
-        / "skeleton_synthesize.py"
+        / "skeleton"
+        / "synthesize.py"
     ).read_text(encoding="utf-8")
     assert "fetch_url" not in source
     assert "fetch_once" not in source

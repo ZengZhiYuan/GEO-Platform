@@ -2,7 +2,7 @@
 
 覆盖：ComboInput / ComboUrlInput / FetchSummary / ComboResult 数据结构契约；
 模块源码不再包含 LangChain ReAct 工具路径；两阶段 synthesize_combo 可从
-services.skeleton_synthesize 导出。
+services.skeleton.synthesize 导出。
 """
 
 from __future__ import annotations
@@ -10,13 +10,13 @@ from __future__ import annotations
 import inspect
 from pathlib import Path
 
-from app.geo_generate.agents.skeleton_agent import (
+from app.geo_generate.services.skeleton.combo_types import (
     ComboInput,
     ComboResult,
     ComboUrlInput,
     FetchSummary,
 )
-from app.geo_generate.services.prompts import (
+from app.geo_generate.services.skeleton.prompts import (
     SKELETON_PROMPT_VERSION,
     build_skeleton_invalid_output_prompt,
     build_skeleton_missing_urls_prompt,
@@ -24,7 +24,7 @@ from app.geo_generate.services.prompts import (
     build_skeleton_user_prompt,
 )
 from app.geo_generate.article_types import get_skeleton_article_type
-from app.geo_generate.services.skeleton_synthesize import synthesize_combo
+from app.geo_generate.services.skeleton.synthesize import synthesize_combo
 
 URL_A = "https://example.com/a"
 URL_B = "https://example.com/b"
@@ -105,8 +105,9 @@ def test_agent_source_has_no_langchain_tool_path() -> None:
         Path(__file__).resolve().parents[3]
         / "app"
         / "geo_generate"
-        / "agents"
-        / "skeleton_agent.py"
+        / "services"
+        / "skeleton"
+        / "combo_types.py"
     ).read_text(encoding="utf-8")
     assert "langchain_core.tools" not in source
     assert "build_fetch_tool" not in source
@@ -119,7 +120,7 @@ def test_fetch_tool_source_has_no_langchain_tool_path() -> None:
         Path(__file__).resolve().parents[3]
         / "app"
         / "geo_generate"
-        / "agents"
+        / "clients"
         / "fetch_tool.py"
     ).read_text(encoding="utf-8")
     assert "langchain_core.tools" not in source

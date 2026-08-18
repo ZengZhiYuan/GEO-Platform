@@ -217,7 +217,7 @@ def auth_enabled_client(session_factory, monkeypatch):
     get_settings.cache_clear()
     from app.core.database import get_db
     from app.geo_generate.api.deps import get_knowledge_base_client
-    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+    from app.geo_generate.services.knowledge.client import FakeKnowledgeBaseClient
     from app.geo_monitoring.services import collection as collection_service
     from app.main import create_app
 

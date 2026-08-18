@@ -42,7 +42,7 @@ from app.geo_generate.services.article_generation.prompt import (
     build_article_generation_prompts,
 )
 from app.geo_generate.services.error_summary import build_error_summary
-from app.geo_generate.services.knowledge_base import (
+from app.geo_generate.services.knowledge.client import (
     HttpKnowledgeBaseClient,
     KnowledgeBaseClient,
     KnowledgeBaseError,
@@ -134,7 +134,7 @@ def _write_generation_failure_audit(
             LLMCallFailureRecord.from_context(
                 context,
                 failure_stage="invoke",
-                error_category=llm_error.code,
+                error_category=llm_error.category,
                 error_code=llm_error.code,
                 error_message=str(llm_error),
                 attempts=1,

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.geo_generate.knowledge_template import KnowledgeTemplateLeaf
+from app.geo_generate.services.knowledge.template import KnowledgeTemplateLeaf
 
 
 @dataclass(frozen=True)

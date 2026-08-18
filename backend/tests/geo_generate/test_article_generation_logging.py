@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 
 import httpx
@@ -12,7 +11,7 @@ from openai import APIConnectionError
 from app.geo_generate.schemas.articles import ArticleCreateRequest
 from app.geo_generate.services import articles as article_service
 from app.geo_generate.services.article_generation.service import run_article_generation
-from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+from app.geo_generate.services.knowledge.client import FakeKnowledgeBaseClient
 from tests.geo_generate.test_article_closure_api import _seed_valid_generation_selection
 from tests.geo_generate.test_article_generation_agent import (  # noqa: F401
     FakeToolCallingChatModel,
@@ -38,12 +37,7 @@ def test_run_article_generation_logs_success_milestones(
 ):
     model = FakeToolCallingChatModel(
         [
-            AIMessage(
-                content=json.dumps(
-                    {"title": "日志标题", "content_markdown": "日志正文"},
-                    ensure_ascii=False,
-                )
-            )
+            AIMessage(content="# 日志标题\n\n日志正文")
         ]
     )
     with caplog.at_level(logging.INFO):
@@ -98,7 +92,7 @@ def test_agent_failure_writes_llm_failure_audit(
     assert record.project_id is not None
     assert record.tenant_id == 100
     assert record.failure_stage == "invoke"
-    assert record.error_category == "connection_error"
+    assert record.error_category == "network"
     assert record.error_code == "connection_error"
     assert record.attempts == 1
     assert record.started_at is not None

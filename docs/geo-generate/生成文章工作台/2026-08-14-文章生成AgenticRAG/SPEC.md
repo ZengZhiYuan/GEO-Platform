@@ -19,7 +19,7 @@
 1. Worker 认领文章后仍读取实时结构化上下文（选题/配置/骨架/品牌档案/链接）与现有 AI 归纳品牌知识；
 2. 素材与竞品不再全量内联，改为 agent 通过 RAG 工具按需检索外部知识库；
 3. agent 在循环预算内自主判断信息是否足够，多次检索补全后产出最终文章；
-4. 最终仍严格校验 `{title, content_markdown}` 并按既有状态机写回。
+4. 最终 AI 消息直接输出 Markdown 文章（第一行 H1 即标题），按既有状态机写回 `title` 与 `content_markdown`。
 
 生成目标不变：提高文章发布后被 AI websearch 检索和引用的可能性；该目标不构成检索、收录、排序或引用效果保证。
 
@@ -33,7 +33,7 @@
 | D4 | 品牌知识大纲进入 user prompt：使用现有 AI 归纳五视角品牌知识作为素材覆盖总结，agent 据此推断 RAG 库大致覆盖范围并构造 query（2026-08-18 调整位置，原在 system prompt） |
 | D5 | user prompt 仅保留确定性内容：选题与优化依据、发布配置、骨架 guide、品牌档案、品牌知识大纲、品牌链接、竞品名单（仅 brand_id/名称/启用别名，不含描述与正文）；素材/竞品正文不再内联 |
 | D6 | 循环上限默认 25 次，通过 env 配置；文章生成 Actor 增加超时限制 |
-| D7 | 最终输出仍为 `{title, content_markdown}`，走既有 Pydantic 校验、状态机、错误摘要与 LLM 失败审计 |
+| D7 | 最终 AI 消息直接输出 Markdown 文章（第一行 H1 即标题），解析为 `{title, content_markdown}` 后走既有状态机、错误摘要与 LLM 失败审计（2026-08-18 调整：不再要求模型输出 JSON，规避模型输出非 JSON 导致整篇失败） |
 | D8 | 不新增数据库表/字段，不提供 Alembic migration；大纲复用现有品牌知识 |
 | D9 | RAG 工具允许模型传 `brand_id` 指定检索对象；后端闭包校验只允许「目标品牌」与「项目竞品集合内」的 id，越权返回受控错误文本；不要求逐竞品全量检索（2026-08-17 确认） |
 | D10 | 检索隔离依赖外部知识库服务端对 `brand_id` / `resource_type` 过滤参数的语义，客户端不做检索结果后置过滤；上线前以一次只读人工 search 验证服务端过滤生效（2026-08-17 确认） |
@@ -48,7 +48,7 @@
 - system prompt 重构成「跨项目通用规则 + RAG 工具引导」，品牌知识大纲进入 user prompt；
 - 循环预算（默认 25）与 Actor 超时限制；
 - 保留 LLM 失败审计与传输层重试语义；
-- 输出 `{title, content_markdown}` 的严格校验与既有状态机收尾。
+- 输出 Markdown 文章（第一行 H1 即标题）的解析校验与既有状态机收尾。
 
 ### 3.2 明确不做
 
@@ -101,7 +101,7 @@ system prompt 仅保留跨项目通用规则与 RAG 工具引导（见 4.1），
 - 模型：LangChain `ChatOpenAI` 指向 `GEO_GENERATE_LLM_BASE_URL / GEO_GENERATE_LLM_API_KEY / GEO_GENERATE_LLM_MODEL`，`temperature=0`，`timeout=GEO_GENERATE_LLM_TIMEOUT_SECONDS`，`max_retries=GEO_GENERATE_LLM_MAX_ATTEMPTS-1`（openai sdk 指数退避承担单步传输重试）；
 - 工具：单个 `search_knowledge` RAG 工具（闭包绑定目标品牌与竞品范围）；
 - 循环上限：`GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS`（默认 25）映射为 LangGraph `recursion_limit = max_steps * 2 + 3`（agent 节点 + tools 节点各计一步；实测 langgraph 0.6.11 生效下限更高，`2n+1` 不足以放行 n 次检索轮，按实际行为取 `2n+3`），超限抛出即按失败收尾；
-- 最终 AI 消息必须是单个 JSON 对象 `{title, content_markdown}`。
+- 最终 AI 消息直接输出 Markdown 文章：第一行一级标题 `# 标题`，其余为正文（2026-08-18 调整，原为单个 JSON 对象 `{title, content_markdown}`）。
 
 ### 5.2 RAG 工具契约
 
@@ -136,7 +136,7 @@ search_knowledge(query: str, resource_type: "brand" | "competitor" | null = null
 
 ## 7. 输出与校验
 
-- 最终输出沿用 `GeneratedArticleOutput`：`title`（1–500，strip）、`content_markdown`（非空，strip）、`extra=forbid`；
+- 最终输出沿用 `GeneratedArticleOutput`：`title`（1–500，strip）、`content_markdown`（非空，strip）、`extra=forbid`；`title` 取最终消息第一行 H1，`content_markdown` 为其余行（2026-08-18 调整，原为直接解析 JSON 对象）；
 - agent 最终消息解析/校验失败 → 文章 `failed`，受控摘要「文章生成结果格式无效」；
 - 不保存模型原始响应与 RAG 检索原文。
 
@@ -163,7 +163,7 @@ search_knowledge(query: str, resource_type: "brand" | "competitor" | null = null
 
 测试使用 SQLite、Stub broker、Fake LLM 与 `FakeKnowledgeBaseClient`，不连真实平台。
 
-- 编排：agent 能调用 RAG 工具、多次检索、最终产出合法 `{title, content_markdown}`；
+- 编排：agent 能调用 RAG 工具、多次检索、最终产出 Markdown 文章（第一行 H1 即标题）；
 - 工具隔离：`brand` 检索强制目标品牌 id，`competitor` 检索校验 `brand_id` 属于项目竞品集合，缺失/越权/非法 `resource_type` 均返回受控错误文本；
 - Prompt：素材/竞品正文不再内联，品牌知识大纲进入 user prompt 与确定性分节并列，竞品名单仅含 id/名称/别名，事实边界存在；
 - 状态机：认领 / 成功 / 失败 / 软删除 / 重复消息语义不变；

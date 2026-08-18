@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from langchain_core.tools import BaseTool, tool
 
-from app.geo_generate.services.knowledge_base import (
+from app.geo_generate.services.knowledge.client import (
     KnowledgeBaseClient,
     SearchHit,
     SearchResult,
