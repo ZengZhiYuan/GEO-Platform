@@ -234,7 +234,7 @@ preflight_networks() {
       die "docker 网络 $net 实际子网 $subnet 与预期 ${EXPECTED_SUBNETS[$net]} 不一致，禁止安装"
     fi
   done
-  deadline=$(( SECONDS + LINK_CHECK_WAIT_IP_SECONDS ))
+  deadline=$(( SECONDS + ${LINK_CHECK_WAIT_IP_SECONDS:-90} ))
   for net in link-check-control link-check-client link-check-egress; do
     actual=${real_nets[$net]}
     while :; do

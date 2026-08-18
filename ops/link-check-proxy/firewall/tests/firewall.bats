@@ -525,3 +525,13 @@ write_allow() {
   # 错误消息给出前缀提示，便于运维按 docker network ls 核对实际名
   [[ "$output" == *"前缀"* ]]
 }
+
+@test "27 未设置 LINK_CHECK_WAIT_IP_SECONDS 时 install 成功（默认 90s）" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  # setup 显式导出了 0；此处 unset 模拟真实主机未配置该变量（脚本在 set -u 下
+  # 不得因未定义变量失败，默认 90s；固定 IP 已就位时立即通过）
+  unset LINK_CHECK_WAIT_IP_SECONDS
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  [ "$(wc -l <"$MOCK_STATE/iptables.rules")" -eq 12 ]
+}
