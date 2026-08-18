@@ -1164,14 +1164,14 @@ def list_works(
         db.scalar(select(func.count()).select_from(TrackedWork).where(*conditions)) or 0
     )
     reverse = sort_order == "desc"
-    if sort_by == "first_cited_at":
+    if sort_by in ("first_cited_at", "last_cited_at", "citation_count"):
         if _projection_read_enabled():
-            from app.geo_monitoring.models import WorkCitationEvent
-
-            first_cited = (
+            event_agg = (
                 select(
                     WorkCitationEvent.work_id,
                     func.min(WorkCitationEvent.business_at).label("first_cited_at"),
+                    func.max(WorkCitationEvent.business_at).label("last_cited_at"),
+                    func.count(WorkCitationEvent.id).label("citation_count"),
                 )
                 .where(
                     WorkCitationEvent.project_id == project_id,
@@ -1186,19 +1186,6 @@ def list_works(
                 .group_by(WorkCitationEvent.work_id)
                 .subquery()
             )
-            cited_order = (
-                first_cited.c.first_cited_at.desc().nullslast()
-                if reverse
-                else first_cited.c.first_cited_at.asc().nullslast()
-            )
-            work_statement = (
-                select(TrackedWork)
-                .outerjoin(first_cited, first_cited.c.work_id == TrackedWork.id)
-                .where(*conditions)
-                .order_by(
-                    cited_order, TrackedWork.id.desc() if reverse else TrackedWork.id
-                )
-            )
         else:
             event_statement = _eligible_event_select(
                 project_id,
@@ -1209,27 +1196,40 @@ def list_works(
             if event_statement is None:  # pragma: no cover - 未限定 work_ids
                 raise AssertionError("eligible event statement unexpectedly empty")
             event_cte = event_statement.cte("work_list_eligible_events")
-            first_cited = (
+            event_agg = (
                 select(
                     event_cte.c.work_id,
                     func.min(event_cte.c.collected_at).label("first_cited_at"),
+                    func.max(event_cte.c.collected_at).label("last_cited_at"),
+                    func.count(event_cte.c.work_id).label("citation_count"),
                 )
                 .group_by(event_cte.c.work_id)
                 .subquery()
             )
-            cited_order = (
-                first_cited.c.first_cited_at.desc().nullslast()
+        if sort_by == "first_cited_at":
+            sort_column = event_agg.c.first_cited_at
+        elif sort_by == "last_cited_at":
+            sort_column = event_agg.c.last_cited_at
+        else:
+            # 未引用作品 outerjoin 后计数为 NULL，统一 coalesce 为 0
+            sort_column = func.coalesce(event_agg.c.citation_count, 0)
+        if sort_by == "citation_count":
+            # 计数无 NULL，asc 0 在前、desc 0 在后
+            aggregate_order = sort_column.desc() if reverse else sort_column.asc()
+        else:
+            aggregate_order = (
+                sort_column.desc().nullslast()
                 if reverse
-                else first_cited.c.first_cited_at.asc().nullslast()
+                else sort_column.asc().nullslast()
             )
-            work_statement = (
-                select(TrackedWork)
-                .outerjoin(first_cited, first_cited.c.work_id == TrackedWork.id)
-                .where(*conditions)
-                .order_by(
-                    cited_order, TrackedWork.id.desc() if reverse else TrackedWork.id
-                )
+        work_statement = (
+            select(TrackedWork)
+            .outerjoin(event_agg, event_agg.c.work_id == TrackedWork.id)
+            .where(*conditions)
+            .order_by(
+                aggregate_order, TrackedWork.id.desc() if reverse else TrackedWork.id
             )
+        )
     else:
         work_statement = (
             select(TrackedWork)

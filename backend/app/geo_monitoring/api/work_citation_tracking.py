@@ -93,7 +93,9 @@ def list_tracked_works(
     keyword: str | None = Query(None, max_length=100),
     source_keyword: str | None = Query(None, max_length=100),
     link_status: str | None = Query(None, pattern="^(normal|invalid)$"),
-    sort_by: str = Query("created_at", pattern="^(created_at|first_cited_at)$"),
+    sort_by: str = Query(
+        "created_at", pattern="^(created_at|first_cited_at|last_cited_at|citation_count)$"
+    ),
     sort_order: str = Query("desc", pattern="^(asc|desc)$"),
     page: int = Query(1, ge=1),
     page_size: WorkPageSize = Query(WorkPageSize.TEN),

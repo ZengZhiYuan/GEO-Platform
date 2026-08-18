@@ -386,6 +386,109 @@ def _seed_citation_facts(
         db.commit()
 
 
+def _seed_works_citation_facts(
+    session_factory,
+    *,
+    project_id: int,
+    works: list[dict],
+) -> None:
+    """单 run 内为多个作品播种引用事实（作品列表排序测试用）。
+
+    works 每项: {"work_id": int, "url": str, "collected_times": list[datetime]}
+    每个 collected_time 生成一条引用该作品的 observation 与 1 条 citation。
+    每条 observation 独占一个 prompt（平台统一 qwen_web），满足
+    geo_observation 的 (run_id, prompt_id, platform_code) 唯一约束。
+    不播种品牌/RunBrandScope/ObservationBrand：列表与投影事件构造均不依赖。
+    """
+    total_observations = sum(len(work["collected_times"]) for work in works)
+    with session_factory() as db:
+        prompt_set = PromptSet(
+            project_id=project_id,
+            set_name="作品引用排序测试问题集",
+            version_no="v1",
+            status="active",
+            prompt_count=total_observations,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompts = [
+            Prompt(
+                prompt_set_id=prompt_set.id,
+                prompt_code=f"work-citation-sort-{index}",
+                prompt_text=f"排序测试问题 {index}",
+                prompt_type="generic",
+                enabled=True,
+                sort_order=index,
+            )
+            for index in range(total_observations)
+        ]
+        db.add_all(prompts)
+        db.flush()
+        run = MonitorRun(
+            run_no="WORK-CITATION-SORT-RUN-1",
+            project_id=project_id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            trigger_type="manual",
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            report_status="skipped",
+            collection_source="official",
+            platform_codes=["qwen_web"],
+            brand_scope_version="v1",
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="passed",
+            completed_at=datetime(2026, 8, 6, 12, 0, 0),
+            finished_at=datetime(2026, 8, 6, 12, 0, 0),
+        )
+        db.add(run)
+        db.flush()
+        prompt_index = 0
+        for work in works:
+            key = build_citation_url_match_key(work["url"])
+            assert key is not None
+            for collected_at in work["collected_times"]:
+                observation = Observation(
+                    id=next_segment_id(),
+                    project_id=project_id,
+                    run_id=run.id,
+                    prompt_id=prompts[prompt_index].id,
+                    platform_code="qwen_web",
+                    status="success",
+                    is_valid=True,
+                    contains_brand=True,
+                    raw_text="测试回答",
+                    normalized_text="测试回答",
+                    normalization_version=CURRENT_NORMALIZATION_VERSION,
+                    collected_at=collected_at,
+                )
+                prompt_index += 1
+                db.add(observation)
+                db.flush()
+                db.add(
+                    ObservationCitation(
+                        id=next_segment_id(),
+                        observation_id=observation.id,
+                        citation_no=1,
+                        title="测试文章",
+                        url=work["url"],
+                        domain="example.com",
+                        normalized_url=key.normalized_url,
+                        normalized_domain="example.com",
+                        url_match_version=key.version,
+                        url_match_hash=key.sha256,
+                        source_type="enterprise_official",
+                        site_name="示例官网",
+                        quoted_text="引用证据",
+                        is_citation=True,
+                    )
+                )
+        db.commit()
+
+
 def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) -> None:
     created = _create_work(
         client,
@@ -895,6 +998,86 @@ def test_summary_list_detail_and_citations_use_observation_facts(
     assert (
         sorted_works["data"]["items"][-1]["citation_summary"]["first_cited_at"] is None
     )
+
+
+def test_works_list_sorts_by_last_cited_at_and_citation_count(
+    client, session_factory, project_id
+) -> None:
+    work_a = _create_work(
+        client, project_id, url="https://example.com/sort/a", title="作品甲"
+    )
+    work_b = _create_work(
+        client, project_id, url="https://example.com/sort/b", title="作品乙"
+    )
+    work_c = _create_work(
+        client, project_id, url="https://example.com/sort/c", title="未引用作品丙"
+    )
+    _seed_works_citation_facts(
+        session_factory,
+        project_id=project_id,
+        works=[
+            {
+                "work_id": work_a["id"],
+                "url": "https://example.com/sort/a",
+                "collected_times": [
+                    datetime(2026, 8, 5, 9, 30, 0),
+                    datetime(2026, 8, 6, 10, 15, 0),
+                ],
+            },
+            {
+                "work_id": work_b["id"],
+                "url": "https://example.com/sort/b",
+                "collected_times": [datetime(2026, 8, 6, 11, 0, 0)],
+            },
+        ],
+    )
+    common_params = {
+        "start_at": "2026-08-01T00:00:00+08:00",
+        "end_at": "2026-08-08T00:00:00+08:00",
+    }
+    base = f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works"
+
+    def _ids(**overrides) -> list[int]:
+        body = client.get(
+            base, params={**common_params, "page_size": 10, **overrides}
+        ).json()
+        assert body["code"] == 0, body
+        return [item["id"] for item in body["data"]["items"]]
+
+    # last_cited_at desc：乙(8/6 11:00) > 甲(8/6 10:15)，未引用丙最后
+    assert _ids(sort_by="last_cited_at", sort_order="desc") == [
+        work_b["id"],
+        work_a["id"],
+        work_c["id"],
+    ]
+    # last_cited_at asc：未引用丙仍最后（nullslast）
+    assert _ids(sort_by="last_cited_at", sort_order="asc") == [
+        work_a["id"],
+        work_b["id"],
+        work_c["id"],
+    ]
+    # citation_count desc：甲 2 次 > 乙 1 次 > 丙 0 次
+    assert _ids(sort_by="citation_count", sort_order="desc") == [
+        work_a["id"],
+        work_b["id"],
+        work_c["id"],
+    ]
+    # citation_count asc：0 次在前
+    assert _ids(sort_by="citation_count", sort_order="asc") == [
+        work_c["id"],
+        work_b["id"],
+        work_a["id"],
+    ]
+
+
+def test_works_list_rejects_unknown_sort_by(client, project_id) -> None:
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+        params={"sort_by": "bogus", "page_size": 10},
+    )
+    # 校验错误按项目惯例返回 HTTP 200 + body code=422
+    assert response.status_code == 200
+    assert response.json()["code"] == 422
 
 
 def test_citation_evidence_orders_target_brand_before_ranked_competitors(
