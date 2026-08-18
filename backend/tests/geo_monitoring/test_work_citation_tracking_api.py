@@ -434,6 +434,7 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
         ("get", "works/1", {}),
         ("get", "works/1/citations", {}),
         ("delete", "works/1", {}),
+        ("post", "works/1/projection/retry", {}),
     ],
 )
 def test_feature_flag_hides_all_citation_tracking_routes(
@@ -1430,3 +1431,314 @@ def test_eligible_events_applies_sql_limit_before_materializing(
         )
 
     assert len(events) == 1
+
+
+# ---------------------------------------------------------------------------
+# Task 6：作品导入/删除与投影状态的原子触发
+# ---------------------------------------------------------------------------
+
+
+def _enable_work_projection(monkeypatch) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
+    get_settings.cache_clear()
+
+
+def test_batch_create_returns_processing_projection_and_pending_count(
+    client, project_id, monkeypatch
+) -> None:
+    """批量创建每个 item 返回 projection.status=processing，批次响应带 pending 计数。"""
+    _enable_work_projection(monkeypatch)
+    try:
+        response = client.post(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+            json={
+                "items": [
+                    {"title": "批量作品甲", "url": "https://example.com/batch-proj/a"},
+                    {"title": "批量作品乙", "url": "https://example.com/batch-proj/b"},
+                ]
+            },
+        )
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    body = response.json()
+    assert body["code"] == 0, body
+    data = body["data"]
+    assert data["created_count"] == 2
+    assert data["projection_pending_count"] == 2
+    for item in data["items"]:
+        projection = item["projection"]
+        assert projection["status"] == "processing"
+        assert projection["operation"] == "rebuild"
+        assert projection["has_snapshot"] is False
+        assert projection["is_current"] is False
+        assert projection["is_complete"] is False
+        assert projection["coverage_start_at"] is None
+        assert projection["projected_event_count"] is None
+        assert projection["error_code"] is None
+
+
+def test_import_items_show_processing_and_projection_pending_count(
+    client, project_id, monkeypatch
+) -> None:
+    """导入每个 item 返回 projection.status=processing，批次响应带 pending 计数。"""
+    _enable_work_projection(monkeypatch)
+    output = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "Sheet1"
+    sheet.append(["文章链接", "文章标题"])
+    sheet.append(["https://example.com/import-proj/1", "导入作品一"])
+    sheet.append(["https://example.com/import-proj/2", "导入作品二"])
+    book.save(output)
+    try:
+        response = client.post(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+            files={
+                "file": (
+                    "import-proj.xlsx",
+                    output.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    body = response.json()
+    assert body["code"] == 0, body
+    data = body["data"]
+    assert data["parsed_row_count"] == 2
+    assert data["created_count"] == 2
+    assert data["projection_pending_count"] == 2
+    for item in data["items"]:
+        assert item["projection"]["status"] == "processing"
+        assert item["projection"]["has_snapshot"] is False
+        assert item["projection"]["is_complete"] is False
+
+
+def test_import_300_works_creates_projection_states_atomically(
+    db, project_id, monkeypatch
+) -> None:
+    """300 件导入在单次事务内为每件作品创建 generation=1/P1/new_work WorkState。"""
+    from datetime import timedelta, timezone
+
+    from freezegun import freeze_time
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from app.core.timezone import from_store
+    from app.geo_monitoring.models import WorkCitationWorkProjectionState
+    from app.geo_monitoring.work_citation_schemas import TrackedWorkCreateInput
+
+    _enable_work_projection(monkeypatch)
+    frozen = datetime(2026, 8, 16, 6, 0, 0, tzinfo=timezone.utc)
+    commits: list[int] = []
+
+    def _after_commit(_session) -> None:
+        commits.append(1)
+
+    event.listen(Session, "after_commit", _after_commit)
+    try:
+        with freeze_time("2026-08-16T06:00:00+00:00"):
+            items = [
+                TrackedWorkCreateInput(
+                    title=f"批量作品 {index}",
+                    url=f"https://example.com/bulk/{index}",
+                )
+                for index in range(300)
+            ]
+            result = work_citation_tracking.create_works(db, project_id, items)
+            assert result["created_count"] == 300
+            states = list(
+                db.execute(
+                    select(WorkCitationWorkProjectionState).where(
+                        WorkCitationWorkProjectionState.project_id == project_id
+                    )
+                ).scalars()
+            )
+            assert len(states) == 300
+            for state in states:
+                assert state.requested_generation == 1
+                assert state.priority == 1
+                assert state.request_reason == "new_work"
+                assert state.operation == "rebuild"
+                assert state.status == "pending"
+                assert state.completed_generation == 0
+                assert state.dispatch_token is None
+                assert from_store(state.requested_at) == frozen
+                assert from_store(state.dispatch_not_before) == frozen + timedelta(
+                    seconds=120
+                )
+                assert from_store(state.window_start_at) == frozen - timedelta(days=30)
+    finally:
+        event.remove(Session, "after_commit", _after_commit)
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+    # 全部作品、别名与状态必须由同一事务提交
+    assert commits == [1]
+
+
+def test_import_broker_kick_failure_keeps_works_and_state_dispatcher_recoverable(
+    db, session_factory, project_id, monkeypatch
+) -> None:
+    """Broker 唤醒失败不影响作品创建；防抖到期后 Dispatcher 可从状态表恢复。"""
+    from datetime import timedelta, timezone
+
+    from freezegun import freeze_time
+
+    from app.geo_monitoring.models import WorkCitationWorkProjectionState
+    from app.geo_monitoring.services.work_citation_projection_dispatch import (
+        dispatch_available_projection_tasks,
+    )
+    from app.geo_monitoring.work_citation_schemas import TrackedWorkCreateInput
+
+    _enable_work_projection(monkeypatch)
+
+    def _broker_down():
+        raise RuntimeError("broker unavailable")
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.work_citation_projection_dispatch."
+        "kick_work_citation_projection_dispatch",
+        _broker_down,
+    )
+    frozen = datetime(2026, 8, 16, 6, 0, 0, tzinfo=timezone.utc)
+    with freeze_time("2026-08-16T06:00:00+00:00"):
+        result = work_citation_tracking.create_works(
+            db,
+            project_id,
+            [
+                TrackedWorkCreateInput(
+                    title="唤醒失败作品", url="https://example.com/kick-fail/1"
+                )
+            ],
+        )
+        work_id = result["items"][0]["work_id"]
+        # 创建未受影响，状态仍 pending 且未被消耗尝试次数
+        state = db.execute(
+            select(WorkCitationWorkProjectionState).where(
+                WorkCitationWorkProjectionState.work_id == work_id
+            )
+        ).scalar_one()
+        assert state.status == "pending"
+        assert state.attempt_count == 0
+
+        sent: list[tuple[int, int, str]] = []
+
+        def work_sender(claimed_work_id: int, generation: int, token: str) -> None:
+            sent.append((claimed_work_id, generation, token))
+
+        claimed = dispatch_available_projection_tasks(
+            session_factory,
+            run_sender=lambda *args: None,
+            work_sender=work_sender,
+            now=frozen + timedelta(seconds=121),
+        )
+    assert claimed == 1
+    assert len(sent) == 1
+    assert sent[0][0] == work_id
+    assert sent[0][1] == 1
+    db.refresh(state)
+    assert state.status == "dispatched"
+    assert state.dispatch_token == sent[0][2]
+
+
+def test_delete_locks_work_row_writes_higher_generation_purge_recoverable_after_kick_failure(
+    db, session_factory, project_id, monkeypatch
+) -> None:
+    """删除先锁作品行，同事务写更高代 purge（P2）；无直接无 token Actor 发送。"""
+    from datetime import timedelta, timezone
+
+    from freezegun import freeze_time
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from app.core.timezone import from_store
+    from app.geo_monitoring.models import WorkCitationWorkProjectionState
+    from app.geo_monitoring.services.work_citation_projection_dispatch import (
+        dispatch_available_projection_tasks,
+    )
+    from app.geo_monitoring.work_citation_schemas import TrackedWorkCreateInput
+
+    _enable_work_projection(monkeypatch)
+    frozen = datetime(2026, 8, 16, 6, 0, 0, tzinfo=timezone.utc)
+    with freeze_time("2026-08-16T06:00:00+00:00"):
+        created = work_citation_tracking.create_works(
+            db,
+            project_id,
+            [
+                TrackedWorkCreateInput(
+                    title="待清理作品", url="https://example.com/delete-purge/1"
+                )
+            ],
+        )
+        work_id = created["items"][0]["work_id"]
+        first_state = db.execute(
+            select(WorkCitationWorkProjectionState).where(
+                WorkCitationWorkProjectionState.work_id == work_id
+            )
+        ).scalar_one()
+        assert first_state.requested_generation == 1
+
+        locked: list[bool] = []
+
+        def _capture_row_lock(orm_state) -> None:
+            if getattr(orm_state.statement, "_for_update_arg", None) is not None:
+                locked.append(True)
+
+        event.listen(Session, "do_orm_execute", _capture_row_lock)
+        try:
+
+            def _broker_down():
+                raise RuntimeError("broker unavailable")
+
+            monkeypatch.setattr(
+                "app.geo_monitoring.services.work_citation_projection_dispatch."
+                "kick_work_citation_projection_dispatch",
+                _broker_down,
+            )
+            work_citation_tracking.delete_work(db, project_id, work_id)
+        finally:
+            event.remove(Session, "do_orm_execute", _capture_row_lock)
+
+        # 删除路径必须先以 FOR UPDATE 锁定作品行（§7.2/§7.3）
+        assert locked, "delete_work 必须先 SELECT ... FOR UPDATE 锁定作品行"
+
+        purge_state = db.execute(
+            select(WorkCitationWorkProjectionState).where(
+                WorkCitationWorkProjectionState.work_id == work_id
+            )
+        ).scalar_one()
+        assert purge_state.requested_generation == 2
+        assert purge_state.operation == "purge"
+        assert purge_state.request_reason == "delete"
+        assert purge_state.priority == 2
+        assert purge_state.status == "pending"
+        assert purge_state.dispatch_token is None
+        # purge 立即可派发（非 new_work 原因缺省即为请求时刻）
+        assert from_store(purge_state.dispatch_not_before) == frozen
+
+        sent: list[tuple[int, int, str]] = []
+
+        def work_sender(claimed_work_id: int, generation: int, token: str) -> None:
+            sent.append((claimed_work_id, generation, token))
+
+        claimed = dispatch_available_projection_tasks(
+            session_factory,
+            run_sender=lambda *args: None,
+            work_sender=work_sender,
+            now=frozen + timedelta(seconds=1),
+        )
+    # 即使即时 kick 失败，purge 仍由 Dispatcher 以 generation + token 投递
+    assert claimed == 1
+    assert sent == [(work_id, 2, sent[0][2])]
+    db.refresh(purge_state)
+    assert purge_state.status == "dispatched"

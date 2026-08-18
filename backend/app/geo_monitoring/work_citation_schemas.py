@@ -134,19 +134,47 @@ class TrackedWorkRead(BaseModel):
     created_at: str
 
 
+class WorkProjectionRead(BaseModel):
+    """作品级投影读状态（设计 §13.1）。
+
+    ``is_complete`` 只表达本次查询范围是否全部落在可信覆盖内；作品自身
+    ``status`` 表达处理状态（processing/stale/failed/failed_stale/completed）。
+    ``window_start_at`` 是当前请求窗口起点，不替代 ``coverage_start_at``。
+    """
+
+    status: str
+    operation: str
+    has_snapshot: bool
+    is_current: bool
+    is_complete: bool
+    window_start_at: str | None = None
+    coverage_start_at: str | None = None
+    coverage_through_at: str | None = None
+    requested_at: str | None = None
+    completed_at: str | None = None
+    projected_event_count: int | None = None
+    error_code: str | None = None
+
+
 class TrackedWorkListItem(TrackedWorkRead):
-    citation_summary: WorkCitationSummary
+    citation_summary: WorkCitationSummary | None
+    projection: WorkProjectionRead | None = None
+    # allow_partial=true 且查询越界时返回实际计算区间；未计算则为 null
+    calculated_period: CitationTrackingPeriod | None = None
 
 
 class TrackedWorkCreatedItem(TrackedWorkRead):
     row_no: int
     work_id: int
+    # 投影启用时每个 item 返回 projection.status=processing（新请求尚未执行）
+    projection: WorkProjectionRead | None = None
 
 
 class TrackedWorkBatchResult(BaseModel):
     created_count: int
     items: list[TrackedWorkCreatedItem]
     link_check_queued: bool
+    projection_pending_count: int = 0
 
 
 class TrackedWorkImportResult(TrackedWorkBatchResult):
@@ -167,7 +195,9 @@ class TrackedWorkDetail(TrackedWorkRead):
     canonical_url: str | None = None
     check_error_code: str | None = None
     aliases: list[TrackedWorkAliasRead]
-    citation_summary: WorkCitationSummary
+    citation_summary: WorkCitationSummary | None
+    projection: WorkProjectionRead | None = None
+    calculated_period: CitationTrackingPeriod | None = None
 
 
 class MatchedCitationRead(BaseModel):
@@ -225,18 +255,19 @@ class WorkCitationTrendItem(BaseModel):
     matched_citation_count: int
 
 
-class WorkCitationTrendProjection(BaseModel):
-    status: str
-    version: int
-    updated_at: str | None = None
-
-
 class WorkCitationTrendData(BaseModel):
     work_id: int
     period: CitationTrackingPeriod
     timezone: str
-    projection: WorkCitationTrendProjection
+    # 作品级投影读状态（覆盖 Run 水位）；原 run 级 version/updated_at 不再单独暴露
+    projection: WorkProjectionRead
     items: list[WorkCitationTrendItem]
+
+
+class WorkCitationEvidencePage(CitationTrackingPage[WorkCitationItem]):
+    """证据分页保持精确事实行，并携带作品 coverage 状态（设计 §13.2）。"""
+
+    projection: WorkProjectionRead | None = None
 
 
 CitationTrackingSummaryResponse = ResponseModel[CitationTrackingSummaryData]
@@ -244,6 +275,7 @@ TrackedWorkBatchResponse = ResponseModel[TrackedWorkBatchResult]
 TrackedWorkImportResponse = ResponseModel[TrackedWorkImportResult]
 TrackedWorkListResponse = ResponseModel[CitationTrackingPage[TrackedWorkListItem]]
 TrackedWorkDetailResponse = ResponseModel[TrackedWorkDetail]
-WorkCitationListResponse = ResponseModel[CitationTrackingPage[WorkCitationItem]]
+WorkCitationListResponse = ResponseModel[WorkCitationEvidencePage]
 WorkCitationTrendResponse = ResponseModel[WorkCitationTrendData]
+TrackedWorkRetryResponse = ResponseModel[WorkProjectionRead]
 DeleteTrackedWorkResponse = ResponseModel[DeleteTrackedWorkResult]

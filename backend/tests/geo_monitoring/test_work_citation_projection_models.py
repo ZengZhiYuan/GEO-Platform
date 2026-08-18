@@ -2,14 +2,16 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Date, DateTime, UniqueConstraint
+from sqlalchemy import BigInteger, Date, DateTime, ForeignKey, UniqueConstraint
 
 from app.core.database import Base
 from app.geo_monitoring import models as monitoring_models  # noqa: F401
 from app.geo_monitoring.models import (
     WorkCitationDaily,
     WorkCitationEvent,
+    WorkCitationProjectProjectionState,
     WorkCitationProjectionState,
+    WorkCitationWorkProjectionState,
 )
 from app.models.base import TimestamptzBaseModel
 
@@ -163,3 +165,160 @@ def test_projection_models_inherit_timezone_aware_base():
     assert issubclass(WorkCitationEvent, TimestamptzBaseModel)
     assert issubclass(WorkCitationDaily, TimestamptzBaseModel)
     assert issubclass(WorkCitationProjectionState, TimestamptzBaseModel)
+
+
+def test_projection_control_tables_exist():
+    assert (
+        WorkCitationWorkProjectionState.__tablename__
+        == "geo_work_citation_work_projection_state"
+    )
+    assert (
+        WorkCitationProjectProjectionState.__tablename__
+        == "geo_work_citation_project_projection_state"
+    )
+    assert "geo_work_citation_work_projection_state" in Base.metadata.tables
+    assert "geo_work_citation_project_projection_state" in Base.metadata.tables
+
+
+def test_work_state_declares_unique_work_id():
+    constraints = WorkCitationWorkProjectionState.__table__.constraints
+    unique = [
+        constraint
+        for constraint in constraints
+        if isinstance(constraint, UniqueConstraint)
+        and constraint.name == "uq_geo_work_citation_work_projection_state_work"
+    ]
+    assert unique
+    assert {column.name for column in unique[0].columns} == {"work_id"}
+
+
+def test_work_state_status_constraint_includes_dispatched():
+    table = WorkCitationWorkProjectionState.__table__
+    constraint_names = {constraint.name for constraint in table.constraints}
+    assert (
+        "ck_geo_work_citation_work_projection_state_status" in constraint_names
+    )
+    status_checks = [
+        constraint
+        for constraint in table.constraints
+        if constraint.name == "ck_geo_work_citation_work_projection_state_status"
+    ]
+    assert status_checks
+    assert "dispatched" in str(status_checks[0].sqltext)
+
+
+def test_work_state_generation_constraints_present():
+    table = WorkCitationWorkProjectionState.__table__
+    constraint_names = {constraint.name for constraint in table.constraints}
+    assert (
+        "ck_geo_work_citation_work_projection_state_requested_generation"
+        in constraint_names
+    )
+    assert (
+        "ck_geo_work_citation_work_projection_state_completed_generation"
+        in constraint_names
+    )
+    assert (
+        "ck_geo_work_citation_work_projection_state_completed_le_req"
+        in constraint_names
+    )
+
+
+def test_work_state_operation_window_and_priority_constraints_present():
+    table = WorkCitationWorkProjectionState.__table__
+    constraint_names = {constraint.name for constraint in table.constraints}
+    assert (
+        "ck_geo_work_citation_work_projection_state_operation" in constraint_names
+    )
+    assert (
+        "ck_geo_work_citation_work_projection_state_window" in constraint_names
+    )
+    assert (
+        "ck_geo_work_citation_work_projection_state_priority" in constraint_names
+    )
+    window_checks = [
+        constraint
+        for constraint in table.constraints
+        if constraint.name == "ck_geo_work_citation_work_projection_state_window"
+    ]
+    assert window_checks
+    assert "window_start_at" in str(window_checks[0].sqltext)
+    assert "requested_at" in str(window_checks[0].sqltext)
+
+
+def test_work_state_declares_expected_indexes():
+    indexes = {index.name for index in WorkCitationWorkProjectionState.__table__.indexes}
+    for name in (
+        "ix_geo_work_citation_work_projection_state_scan",
+        "ix_geo_work_citation_work_projection_state_lease",
+        "ix_geo_work_citation_work_projection_state_project_status",
+    ):
+        assert name in indexes, name
+
+
+def test_work_state_work_id_foreign_key_is_non_cascading():
+    work_id_column = WorkCitationWorkProjectionState.__table__.c["work_id"]
+    assert isinstance(work_id_column.type, BigInteger)
+    foreign_keys = list(work_id_column.foreign_keys)
+    assert len(foreign_keys) == 1
+    assert foreign_keys[0].target_fullname == "geo_tracked_work.id"
+    assert foreign_keys[0].ondelete in (None, "", "NO ACTION")
+
+
+def test_work_state_timestamp_columns_are_timezone_aware():
+    columns = _columns("geo_work_citation_work_projection_state")
+    for name in _timestamp_columns("geo_work_citation_work_projection_state"):
+        assert columns[name].type.timezone is True, name
+
+
+def test_project_state_declares_unique_project_id():
+    constraints = WorkCitationProjectProjectionState.__table__.constraints
+    unique = [
+        constraint
+        for constraint in constraints
+        if isinstance(constraint, UniqueConstraint)
+        and constraint.name == "uq_geo_work_citation_project_projection_state_project"
+    ]
+    assert unique
+    assert {column.name for column in unique[0].columns} == {"project_id"}
+
+
+def test_project_state_barrier_maintenance_cursor_columns_are_timezone_aware():
+    columns = WorkCitationProjectProjectionState.__table__.c
+    for name in (
+        "run_barrier_lease_until",
+        "last_maintenance_at",
+        "maintenance_lease_until",
+        "run_cursor_completed_at",
+        "reconcile_watermark_at",
+    ):
+        assert isinstance(columns[name].type, DateTime), name
+        assert columns[name].type.timezone is True, name
+
+
+def test_project_state_timestamp_columns_are_timezone_aware():
+    columns = _columns("geo_work_citation_project_projection_state")
+    for name in _timestamp_columns("geo_work_citation_project_projection_state"):
+        assert columns[name].type.timezone is True, name
+
+
+def test_work_and_project_state_inherit_timezone_aware_base():
+    assert issubclass(WorkCitationWorkProjectionState, TimestamptzBaseModel)
+    assert issubclass(WorkCitationProjectProjectionState, TimestamptzBaseModel)
+
+
+def test_run_state_status_constraint_includes_dispatched():
+    table = WorkCitationProjectionState.__table__
+    status_checks = [
+        constraint
+        for constraint in table.constraints
+        if constraint.name == "ck_geo_work_citation_projection_state_status"
+    ]
+    assert status_checks
+    assert "dispatched" in str(status_checks[0].sqltext)
+
+
+def test_run_state_declares_next_retry_at_column():
+    table = WorkCitationProjectionState.__table__
+    assert "next_retry_at" in table.c
+    assert table.c["next_retry_at"].type.timezone is True

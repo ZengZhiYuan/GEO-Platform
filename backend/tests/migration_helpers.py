@@ -32,7 +32,9 @@ def postgres_admin_url(database_url: str) -> str:
     database_name = url.database
     if not database_name:
         raise ValueError("migration test database URL must include a database name")
-    return str(url.set(database="postgres"))
+    # str(url) 会把密码掩码成 ***（SQLAlchemy 2.0.51），必须以明文渲染，
+    # 否则 scram 认证库上 admin 连接恒失败
+    return url.set(database="postgres").render_as_string(hide_password=False)
 
 
 def postgres_server_reachable(admin_url: str) -> bool:
@@ -53,7 +55,7 @@ def recreate_migration_test_database(database_url: str) -> None:
         raise ValueError("migration test database URL must include a database name")
 
     engine = create_engine(
-        str(url.set(database="postgres")),
+        url.set(database="postgres").render_as_string(hide_password=False),
         isolation_level="AUTOCOMMIT",
     )
     with engine.connect() as connection:
@@ -85,7 +87,8 @@ def run_alembic(database_url: str, *args: str) -> subprocess.CompletedProcess[st
     )
 
 
-def current_revision(database_url: str) -> str:
+def _try_current_revision(database_url: str) -> str | None:
+    """返回当前 alembic revision；全新库（无 alembic_version 表）返回 None。"""
     result = run_alembic(database_url, "current")
     if result.returncode != 0:
         raise RuntimeError(result.stderr or result.stdout)
@@ -95,7 +98,60 @@ def current_revision(database_url: str) -> str:
         if not stripped or stripped.startswith("INFO"):
             continue
         return stripped.split()[0]
-    raise RuntimeError(f"Could not parse alembic current output:\n{result.stdout}")
+    return None
+
+
+def current_revision(database_url: str) -> str:
+    revision = _try_current_revision(database_url)
+    if revision is None:
+        raise RuntimeError(f"Could not parse alembic current output:\n{database_url}")
+    return revision
+
+
+def upgrade_test_database_to_head(database_url: str) -> None:
+    """把全新迁移测试库升级到 head（0043 面向生产 sc_geo，测试库按脚本语义 stamp）。
+
+    ``geo_monitoring_0043`` 的预检只面向生产 ``sc_geo`` 基线（71 timestamptz + 79
+    timestamp 矩阵），在 ``public`` schema 的全新测试库会安全中止；且该迁移没有
+    自动 downgrade（生产安全：异常时恢复备份/PITR）。按
+    ``docs/change-notes/utc-timestamptz-migration.md`` 的测试环境对齐流程：
+
+    1. ``alembic upgrade geo_generate_0007``（建全表；142 个 timestamp 列）；
+    2. 运行 ``backend/scripts/migrate_test_timestamptz.py`` 把 142 列
+       ``timestamp`` -> ``timestamptz``（预检/后检 + 单事务，失败即回滚）；
+    3. ``alembic stamp geo_monitoring_0043`` 跳过 0043 迁移体，只标记版本；
+    4. ``alembic upgrade head`` 继续应用 0044/0045。
+
+    幂等：库已处于 0043 之后（如已由本函数或仓库运维流程对齐过）时只执行
+    ``upgrade head``。
+    """
+    if _try_current_revision(database_url) is None:
+        result = run_alembic(database_url, "upgrade", "geo_generate_0007")
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr or result.stdout)
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(BACKEND_DIR / "scripts" / "migrate_test_timestamptz.py"),
+                "--database-url",
+                database_url,
+                "--schema",
+                "public",
+                "--expected-count",
+                "142",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr or result.stdout)
+        result = run_alembic(database_url, "stamp", "geo_monitoring_0043")
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr or result.stdout)
+    result = run_alembic(database_url, "upgrade", "head")
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr or result.stdout)
 
 
 def table_exists(database_url: str, table_name: str) -> bool:

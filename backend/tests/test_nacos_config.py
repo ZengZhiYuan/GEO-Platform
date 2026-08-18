@@ -732,3 +732,189 @@ def test_nacos_reload_applies_skeleton_classify_lease(monkeypatch, tmp_path):
             os.environ["GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS"] = original
         config.get_settings.cache_clear()
 
+
+
+_WORK_CITATION_SCHEDULER_NACOS_KEYS = (
+    "WORK_CITATION_PROJECTION_ENABLED",
+    "WORK_CITATION_PROJECTION_SCAN_SECONDS",
+    "WORK_CITATION_MAINTENANCE_ENABLED",
+    "WORK_CITATION_MAINTENANCE_HOUR",
+    "WORK_CITATION_MAINTENANCE_MINUTE",
+    "WORK_CITATION_MAINTENANCE_TIMEZONE",
+    "WORK_CITATION_MAINTENANCE_BATCH_SIZE",
+    "WORK_CITATION_MAINTENANCE_MAX_CANDIDATES",
+)
+
+
+def test_work_citation_scheduler_settings_are_nacos_injectable():
+    """60 秒兜底与 04:00 维护配置属于 Settings，可经 Nacos 动态注入。"""
+    import app.core.config as config
+
+    for key in _WORK_CITATION_SCHEDULER_NACOS_KEYS:
+        assert key in config.Settings.model_fields
+
+
+def _register_work_citation_scheduler_jobs(scheduler, session_factory=None):
+    """用真实 Settings 注册 60 秒兜底与 04:00 维护两个系统 Job。"""
+    from app.scheduler import jobs as scheduler_jobs
+
+    scheduler_jobs.register_work_citation_projection_job(scheduler, session_factory)
+    scheduler_jobs.register_work_citation_maintenance_job(scheduler, session_factory)
+    return scheduler_jobs
+
+
+def test_scheduler_reload_hook_reschedules_scan_interval(monkeypatch, tmp_path, session_factory):
+    """Nacos 修改扫描周期后：固定 ID 的 60 秒 Job trigger 使用新 interval。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_SCAN_SECONDS", "60")
+    monkeypatch.setenv("WORK_CITATION_MAINTENANCE_ENABLED", "true")
+    config.get_settings.cache_clear()
+
+    from apscheduler.schedulers.background import BackgroundScheduler
+
+    from app.scheduler.main import install_scheduler_settings_reload_hook
+
+    scheduler = BackgroundScheduler(timezone="UTC")
+    scheduler_jobs = _register_work_citation_scheduler_jobs(scheduler, session_factory)
+    install_scheduler_settings_reload_hook(scheduler, session_factory)
+    hook = config._settings_reload_hooks[-1]
+    try:
+        config.get_settings.cache_clear()
+        assert (
+            config.handle_nacos_config_change(
+                {
+                    "WORK_CITATION_PROJECTION_SCAN_SECONDS": "120",
+                    "WORK_CITATION_PROJECTION_ENABLED": "true",
+                    "WORK_CITATION_MAINTENANCE_ENABLED": "true",
+                }
+            )
+            is True
+        )
+        job = scheduler.get_job(scheduler_jobs.WORK_CITATION_PROJECTION_JOB_ID)
+        assert job is not None
+        assert job.trigger.interval.total_seconds() == 120
+        # 维护 Cron 不受影响
+        assert scheduler.get_job(scheduler_jobs.WORK_CITATION_MAINTENANCE_JOB_ID) is not None
+    finally:
+        config._settings_reload_hooks[:] = [
+            h for h in config._settings_reload_hooks if h is not hook
+        ]
+        config.get_settings.cache_clear()
+
+
+def test_scheduler_reload_hook_reschedules_maintenance_cron(monkeypatch, tmp_path, session_factory):
+    """Nacos 修改维护时间后：维护 Cron trigger 使用新的小时/分钟。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "false")
+    monkeypatch.setenv("WORK_CITATION_MAINTENANCE_ENABLED", "true")
+    config.get_settings.cache_clear()
+
+    from apscheduler.schedulers.background import BackgroundScheduler
+
+    from app.scheduler.main import install_scheduler_settings_reload_hook
+
+    scheduler = BackgroundScheduler(timezone="UTC")
+    scheduler_jobs = _register_work_citation_scheduler_jobs(scheduler, session_factory)
+    install_scheduler_settings_reload_hook(scheduler, session_factory)
+    hook = config._settings_reload_hooks[-1]
+    try:
+        config.get_settings.cache_clear()
+        assert (
+            config.handle_nacos_config_change(
+                {
+                    "WORK_CITATION_MAINTENANCE_HOUR": "5",
+                    "WORK_CITATION_MAINTENANCE_MINUTE": "30",
+                    "WORK_CITATION_MAINTENANCE_ENABLED": "true",
+                    "WORK_CITATION_PROJECTION_ENABLED": "false",
+                }
+            )
+            is True
+        )
+        job = scheduler.get_job(scheduler_jobs.WORK_CITATION_MAINTENANCE_JOB_ID)
+        assert job is not None
+        trigger_text = str(job.trigger)
+        assert "hour='5'" in trigger_text
+        assert "minute='30'" in trigger_text
+    finally:
+        config._settings_reload_hooks[:] = [
+            h for h in config._settings_reload_hooks if h is not hook
+        ]
+        config.get_settings.cache_clear()
+
+
+def test_scheduler_reload_hook_pauses_and_resumes_on_enabled_flags(
+    monkeypatch, tmp_path, session_factory
+):
+    """Nacos enabled 关闭 → 固定 ID Job 暂停；重新开启 → 恢复。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_SCAN_SECONDS", "60")
+    monkeypatch.setenv("WORK_CITATION_MAINTENANCE_ENABLED", "true")
+    config.get_settings.cache_clear()
+
+    from apscheduler.schedulers.background import BackgroundScheduler
+
+    from app.scheduler.main import install_scheduler_settings_reload_hook
+
+    scheduler = BackgroundScheduler(timezone="UTC")
+    scheduler_jobs = _register_work_citation_scheduler_jobs(scheduler, session_factory)
+    install_scheduler_settings_reload_hook(scheduler, session_factory)
+    hook = config._settings_reload_hooks[-1]
+    try:
+        config.get_settings.cache_clear()
+        # 扫描 Job：关闭 → 暂停
+        assert (
+            config.handle_nacos_config_change(
+                {
+                    "WORK_CITATION_PROJECTION_ENABLED": "false",
+                    "WORK_CITATION_MAINTENANCE_ENABLED": "true",
+                }
+            )
+            is True
+        )
+        scan_job = scheduler.get_job(scheduler_jobs.WORK_CITATION_PROJECTION_JOB_ID)
+        assert scan_job.next_run_time is None
+        # 重新开启 → 恢复
+        assert (
+            config.handle_nacos_config_change(
+                {
+                    "WORK_CITATION_PROJECTION_ENABLED": "true",
+                    "WORK_CITATION_MAINTENANCE_ENABLED": "true",
+                }
+            )
+            is True
+        )
+        assert scheduler.get_job(scheduler_jobs.WORK_CITATION_PROJECTION_JOB_ID).next_run_time is not None
+        # 维护 Job：关闭 → 暂停；开启 → 恢复
+        assert (
+            config.handle_nacos_config_change(
+                {
+                    "WORK_CITATION_PROJECTION_ENABLED": "true",
+                    "WORK_CITATION_MAINTENANCE_ENABLED": "false",
+                }
+            )
+            is True
+        )
+        assert scheduler.get_job(scheduler_jobs.WORK_CITATION_MAINTENANCE_JOB_ID).next_run_time is None
+        assert (
+            config.handle_nacos_config_change(
+                {
+                    "WORK_CITATION_PROJECTION_ENABLED": "true",
+                    "WORK_CITATION_MAINTENANCE_ENABLED": "true",
+                }
+            )
+            is True
+        )
+        assert scheduler.get_job(scheduler_jobs.WORK_CITATION_MAINTENANCE_JOB_ID).next_run_time is not None
+    finally:
+        config._settings_reload_hooks[:] = [
+            h for h in config._settings_reload_hooks if h is not hook
+        ]
+        config.get_settings.cache_clear()

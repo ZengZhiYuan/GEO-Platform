@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.id_generator_runtime import next_segment_id
+from app.core.timezone import now_utc, store_to_utc
 from app.geo_monitoring.models import (
     AIPlatform,
     MonitorProject,
@@ -20,6 +22,8 @@ from app.geo_monitoring.models import (
     TrackedWorkUrlAlias,
     WorkCitationDaily,
     WorkCitationEvent,
+    WorkCitationProjectionState,
+    WorkCitationWorkProjectionState,
 )
 from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
@@ -29,6 +33,9 @@ from app.geo_monitoring.observation_models import (
     ObservationCitation,
 )
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
+from app.geo_monitoring.services.work_citation_projection import (
+    CURRENT_WORK_CITATION_PROJECTION_VERSION,
+)
 
 _SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -380,3 +387,329 @@ def test_day_fully_in_window_respects_per_project_timezone():
     assert backfill_script._day_fully_in_window(d, "Asia/Shanghai", start_utc, end_utc) is False
     # 8/11 在上海是完整日
     assert backfill_script._day_fully_in_window(date(2026, 8, 11), "Asia/Shanghai", start_utc, end_utc) is True
+
+
+# ---------------------------------------------------------------------------
+# 存量作品状态引导（Task 10）：审计通过 → stale 快照引导；审计未通过 → pending
+# ---------------------------------------------------------------------------
+
+
+def _bootstrap_settings(real_settings, **overrides):
+    """基于真实配置构造带覆盖的 settings，避免 SimpleNamespace 漏键。
+
+    ``real_settings`` 必须在 monkeypatch ``get_settings`` 之前捕获。
+    """
+    base = {name: getattr(real_settings, name) for name in type(real_settings).model_fields}
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def _seed_bootstrap_project(
+    db,
+    *,
+    run_eligible: bool = True,
+    run_state_current: bool = True,
+    integrity_watermark_ok: bool = True,
+    work_count: int = 2,
+) -> dict:
+    """存量引导测试项目：1 个 Run（可选发布门禁）+ N 个无状态作品。"""
+    completed_at = datetime(2026, 8, 10, 18, 30, 0)
+    project = MonitorProject(project_name="引导项目", status="active")
+    db.add(project)
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id, set_name="集", version_no="v1", status="active"
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(prompt_set_id=prompt_set.id, prompt_code="p1", prompt_text="q")
+    db.add(prompt)
+    db.flush()
+    run = MonitorRun(
+        run_no="RUN-BOOTSTRAP",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        trigger_type="manual",
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed" if run_eligible else "failed",
+        report_status="skipped",
+        collection_source="official",
+        platform_codes=["qwen_web"],
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="passed",
+        fact_integrity_checked_at=completed_at if integrity_watermark_ok else None,
+        completed_at=completed_at,
+        finished_at=completed_at,
+    )
+    db.add(run)
+    db.flush()
+    if run_state_current:
+        db.add(
+            WorkCitationProjectionState(
+                project_id=project.id,
+                run_id=run.id,
+                status="completed",
+                projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
+                source_fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                source_integrity_checked_at=completed_at,
+                project_timezone_snapshot="Asia/Shanghai",
+            )
+        )
+    works = []
+    for i in range(work_count):
+        work = TrackedWork(
+            project_id=project.id,
+            title=f"存量作品{i}",
+            source_url=f"https://example.com/bootstrap-{i}",
+            normalized_url=f"https://example.com/bootstrap-{i}",
+            url_match_version=1,
+            url_match_hash=f"bootstrap-hash-{i}",
+            normalized_domain="example.com",
+        )
+        db.add(work)
+        works.append(work)
+    db.commit()
+    return {"project_id": project.id, "run_id": run.id, "works": works}
+
+
+def _run_bootstrap(
+    session_factory,
+    monkeypatch,
+    *,
+    apply,
+    project_id,
+    resume_cursor=None,
+    max_candidates=100,
+    batch_size=10,
+):
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    return backfill_script.run(
+        apply=apply,
+        project_id=project_id,
+        run_id=None,
+        start_at_store=None,
+        end_at_store=None,
+        batch_size=batch_size,
+        bootstrap_work_states=True,
+        resume_cursor=resume_cursor,
+        max_candidates=max_candidates,
+    )["bootstrap"]
+
+
+def test_bootstrap_audit_passed_creates_stale_snapshot_states(
+    db, session_factory, monkeypatch
+):
+    """审计通过项目：每件存量作品建 completed_generation=1/requested_generation=2/stale。"""
+    seeded = _seed_bootstrap_project(db, work_count=2)
+    bootstrap = _run_bootstrap(
+        session_factory, monkeypatch, apply=True, project_id=seeded["project_id"]
+    )
+
+    assert bootstrap["audit_passed_projects"] == [seeded["project_id"]]
+    assert bootstrap["audit_failed_projects"] == []
+    assert bootstrap["stale_works"] == 2
+    assert bootstrap["pending_works"] == 0
+    with session_factory() as db2:
+        states = db2.execute(select(WorkCitationWorkProjectionState)).scalars().all()
+        assert len(states) == 2
+        for state in states:
+            assert state.status == "stale"
+            assert state.requested_generation == 2
+            assert state.completed_generation == 1
+            assert state.request_reason == "version_upgrade"
+            assert state.priority == 3
+            assert state.operation == "rebuild"
+
+
+def test_bootstrap_audit_failed_creates_pending_states(
+    db, session_factory, monkeypatch
+):
+    """审计未通过项目（无满足门禁的 Run 可验证）：建 completed_generation=0/pending。"""
+    seeded = _seed_bootstrap_project(db, run_eligible=False, work_count=2)
+    bootstrap = _run_bootstrap(
+        session_factory, monkeypatch, apply=True, project_id=seeded["project_id"]
+    )
+
+    audit = next(
+        a for a in bootstrap["audits"] if a["project_id"] == seeded["project_id"]
+    )
+    assert audit["passed"] is False
+    assert audit["eligible_runs"] == 0
+    assert bootstrap["pending_works"] == 2
+    assert bootstrap["stale_works"] == 0
+    with session_factory() as db2:
+        states = db2.execute(select(WorkCitationWorkProjectionState)).scalars().all()
+        assert len(states) == 2
+        for state in states:
+            assert state.status == "pending"
+            assert state.requested_generation == 1
+            assert state.completed_generation == 0
+            assert state.request_reason == "version_upgrade"
+            assert state.priority == 3
+
+
+def test_bootstrap_repeated_apply_adds_no_rows(db, session_factory, monkeypatch):
+    """幂等：重复 apply 不新增 WorkState 行（唯一 work_id + 缺失状态扫描）。"""
+    seeded = _seed_bootstrap_project(db, work_count=2)
+    first = _run_bootstrap(
+        session_factory, monkeypatch, apply=True, project_id=seeded["project_id"]
+    )
+    second = _run_bootstrap(
+        session_factory, monkeypatch, apply=True, project_id=seeded["project_id"]
+    )
+
+    assert first["stale_works"] == 2
+    assert second["stale_works"] == 0
+    assert second["pending_works"] == 0
+    with session_factory() as db2:
+        assert (
+            db2.scalar(select(func.count()).select_from(WorkCitationWorkProjectionState))
+            or 0
+        ) == 2
+
+
+def test_bootstrap_cursor_resume_continues_from_last_work(
+    db, session_factory, monkeypatch
+):
+    """游标中断恢复：--max-candidates 截断后从最后 work_id 继续，不重复引导。"""
+    seeded = _seed_bootstrap_project(db, work_count=3)
+    first = _run_bootstrap(
+        session_factory,
+        monkeypatch,
+        apply=True,
+        project_id=seeded["project_id"],
+        max_candidates=2,
+    )
+    assert first["candidate_works"] == 2
+    assert first["cursor"]["last_work_id"] == seeded["works"][1].id
+
+    resumed = _run_bootstrap(
+        session_factory,
+        monkeypatch,
+        apply=True,
+        project_id=seeded["project_id"],
+        resume_cursor=first["cursor"]["last_work_id"],
+    )
+    assert resumed["candidate_works"] == 1
+    assert resumed["stale_works"] == 1
+    with session_factory() as db2:
+        states = db2.execute(
+            select(WorkCitationWorkProjectionState).order_by(
+                WorkCitationWorkProjectionState.work_id
+            )
+        ).scalars().all()
+        assert [s.work_id for s in states] == [w.id for w in seeded["works"]]
+        assert all(s.status == "stale" for s in states)
+        assert all(s.requested_generation == 2 for s in states)
+
+
+def test_bootstrap_dry_run_writes_nothing(db, session_factory, monkeypatch):
+    """默认 dry-run：只输出计划与审计结果，零写入。"""
+    seeded = _seed_bootstrap_project(db, work_count=2)
+    bootstrap = _run_bootstrap(
+        session_factory, monkeypatch, apply=False, project_id=seeded["project_id"]
+    )
+
+    assert bootstrap["apply"] is False
+    assert bootstrap["candidate_works"] == 2
+    assert bootstrap["stale_works"] == 2
+    with session_factory() as db2:
+        assert (
+            db2.scalar(select(func.count()).select_from(WorkCitationWorkProjectionState))
+            or 0
+        ) == 0
+        assert (db2.scalar(select(func.count()).select_from(WorkCitationEvent)) or 0) == 0
+
+
+def test_bootstrap_output_has_no_sensitive_keys(db, session_factory, monkeypatch):
+    """输出 JSON 不含 URL/回答正文/SQL/凭证字段。"""
+    import json
+
+    seeded = _seed_bootstrap_project(db, work_count=1)
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    result = backfill_script.run(
+        apply=False,
+        project_id=seeded["project_id"],
+        run_id=None,
+        start_at_store=None,
+        end_at_store=None,
+        batch_size=10,
+        bootstrap_work_states=True,
+        max_candidates=100,
+    )
+    payload = json.dumps(result, ensure_ascii=False)
+    for forbidden in (
+        "DATABASE_URL",
+        "api_key",
+        "secret",
+        "https://",
+        "example.com",
+        "存量作品",
+        "INSERT INTO",
+        "select ",
+        "SELECT",
+    ):
+        assert forbidden not in payload
+
+
+def test_bootstrap_freezes_30d_window_and_defaults_180d_no_366(
+    db, session_factory, monkeypatch
+):
+    """冻结窗口 = WORK_CITATION_WORK_BACKFILL_DAYS(30d)；默认范围 = 180d，无 366 回退。"""
+    from app.core.config import get_settings as real_get_settings
+
+    real = real_get_settings()
+    monkeypatch.setattr(
+        "app.core.config.get_settings",
+        lambda: _bootstrap_settings(
+            real,
+            WORK_CITATION_WORK_BACKFILL_DAYS=30,
+            WORK_CITATION_PROJECTION_BACKFILL_DAYS=180,
+        ),
+    )
+    seeded = _seed_bootstrap_project(db, work_count=1)
+    bootstrap = _run_bootstrap(
+        session_factory, monkeypatch, apply=True, project_id=seeded["project_id"]
+    )
+    assert bootstrap["stale_works"] == 1
+
+    with session_factory() as db2:
+        state = db2.execute(select(WorkCitationWorkProjectionState)).scalar_one()
+        assert store_to_utc(state.window_start_at) == store_to_utc(
+            state.requested_at
+        ) - timedelta(days=30)
+
+    # 默认回看范围（未显式传 --start-at）取 WORK_CITATION_PROJECTION_BACKFILL_DAYS，
+    # 而不是旧 366 天
+    default_start = backfill_script._default_start_at_store()
+    expected = now_utc() - timedelta(days=180)
+    assert abs((default_start - expected).total_seconds()) < 60
+
+
+def test_bootstrap_watermark_inconsistency_fails_audit(
+    db, session_factory, monkeypatch
+):
+    """完整性水位缺失（fact_integrity_checked_at 为空）→ 审计未通过 → pending。"""
+    seeded = _seed_bootstrap_project(
+        db, run_state_current=True, integrity_watermark_ok=False, work_count=1
+    )
+    bootstrap = _run_bootstrap(
+        session_factory, monkeypatch, apply=True, project_id=seeded["project_id"]
+    )
+
+    audit = next(
+        a for a in bootstrap["audits"] if a["project_id"] == seeded["project_id"]
+    )
+    assert audit["passed"] is False
+    assert audit["eligible_runs"] == 1
+    assert audit["missing_current_run_states"] == 0  # 状态覆盖本身完好
+    assert audit["watermark_ok"] is False
+    assert bootstrap["pending_works"] == 1
+    with session_factory() as db2:
+        state = db2.execute(select(WorkCitationWorkProjectionState)).scalar_one()
+        assert state.status == "pending"
+        assert state.completed_generation == 0
