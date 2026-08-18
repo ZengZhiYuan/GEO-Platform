@@ -6,14 +6,16 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from app.geo_generate.models import SkeletonAnalysisRun, SkeletonTask
-from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.services.error_summary import build_error_summary
 from app.geo_generate.services.skeleton.dispatch import dispatch_task_ids
+from tests.geo_generate.skeleton.conftest import (
+    NOW,
+    WINDOW_END,
+    WINDOW_START,
+    _seed_run,
+)
 
-NOW = datetime(2026, 8, 13, 12, 0, 0)
-WINDOW_START = datetime(2026, 7, 9)
-WINDOW_END = datetime(2026, 8, 9)
 CLASSIFY_LEASE = timedelta(seconds=1200)
 COMBO_LEASE = timedelta(seconds=2700)
 RETRY = timedelta(seconds=60)
@@ -26,28 +28,12 @@ def _freeze_now(monkeypatch) -> None:
     )
 
 
-def _seed_run(db) -> SkeletonAnalysisRun:
-    run = skeleton_repo.create_run(
-        db,
-        project_id=1,
-        tenant_id=9,
-        window_start=WINDOW_START,
-        window_end=WINDOW_END,
-        top_n=30,
-        params=None,
-    )
-    run.status = "running"
-    db.commit()
-    db.refresh(run)
-    return run
-
-
 def _seed_pending_classification_task(
     db, *, domain: str = "classify.example", **overrides
 ) -> SkeletonTask:
     run = db.get(SkeletonAnalysisRun, overrides.pop("run_id", None)) if "run_id" in overrides else None
     if run is None:
-        run = _seed_run(db)
+        run = _seed_run(db, status="running")
     row = {
         "run_id": run.id,
         "tenant_id": run.tenant_id,
@@ -66,7 +52,7 @@ def _seed_pending_classification_task(
 def _seed_pending_combo_task(
     db, *, domain: str = "combo.example", article_type_code: str = "how_to", **overrides
 ) -> SkeletonTask:
-    run = _seed_run(db)
+    run = _seed_run(db, status="running")
     row = {
         "run_id": run.id,
         "tenant_id": run.tenant_id,

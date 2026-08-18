@@ -9,10 +9,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
-from pydantic import PrivateAttr
 
 from app.geo_generate.services.article_generation import agent as agent_module
 from app.geo_generate.services.article_generation.agent import (
@@ -35,6 +32,7 @@ from app.geo_generate.services.knowledge.client import (
     SearchHit,
 )
 from app.geo_generate.services.llm import GenerateLlmError
+from tests.geo_generate.conftest import FakeToolCallingChatModel
 
 
 class _FakeChatOpenAI:
@@ -365,62 +363,6 @@ def test_parse_final_article_output_overlong_title_raises_parse_error():
 
 def test_parse_final_article_output_non_string_raises_parse_error():
     _parse_error_content([None, 123, {"title": "x"}])
-
-
-class FakeToolCallingChatModel(BaseChatModel):
-    """脚本式 tool-calling chat model：按序返回队列消息并记录收到的 messages。
-
-    脚本耗尽后可通过 ``loop_tool_call=True`` 持续返回新的 ``search_knowledge``
-    工具调用（每次唯一 id），用于步数预算测试。
-    """
-
-    _script: list[AIMessage] = PrivateAttr(default_factory=list)
-    _seen: list[list[object]] = PrivateAttr(default_factory=list)
-    _loop_tool_call: bool = PrivateAttr(default=False)
-
-    def __init__(
-        self, script: list[AIMessage] = (), *, loop_tool_call: bool = False
-    ) -> None:
-        super().__init__()
-        self._script = list(script)
-        self._loop_tool_call = loop_tool_call
-
-    @property
-    def seen_messages(self) -> list[list[object]]:
-        return list(self._seen)
-
-    def _generate(
-        self, messages, stop=None, run_manager=None, **kwargs
-    ) -> ChatResult:
-        self._seen.append(list(messages))
-        if self._script:
-            message = self._script.pop(0)
-        elif self._loop_tool_call:
-            message = self._new_loop_tool_call_message()
-        else:
-            raise AssertionError("FakeToolCallingChatModel script exhausted")
-        return ChatResult(generations=[ChatGeneration(message=message)])
-
-    def _new_loop_tool_call_message(self) -> AIMessage:
-        call_id = f"loop-call-{len(self._seen)}"
-        return AIMessage(
-            content="",
-            tool_calls=[
-                {
-                    "name": "search_knowledge",
-                    "args": {"query": "持续检索"},
-                    "id": call_id,
-                }
-            ],
-        )
-
-    def bind_tools(self, tools, *, tool_choice=None, strict=None, **kwargs):
-        # 脚本式模型自行决定 tool_calls，绑定直接返回自身即可
-        return self
-
-    @property
-    def _llm_type(self) -> str:
-        return "fake-tool-calling"
 
 
 def _article_context(*, competitors: tuple[dict, ...] = ()):

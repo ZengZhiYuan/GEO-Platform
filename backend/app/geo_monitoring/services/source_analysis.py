@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
@@ -44,6 +44,19 @@ class _SourceAggRow:
     source_name: str | None
     source_type: str | None
     citation_count: int
+
+
+@dataclass(frozen=True)
+class SourceCitationUrlFact:
+    """与 source-urls 一致的、已规范化的单条引用 URL 事实。"""
+
+    citation_id: int
+    normalized_domain: str
+    normalized_url: str
+    title: str | None
+    site_name: str | None
+    quoted_text: str | None
+    platform_code: str | None
 
 
 def _decimal_str(value: Decimal | None) -> str | None:
@@ -223,6 +236,30 @@ def _resolve_source_observation_scope(
     )
 
 
+def resolve_source_url_observation_scope(
+    db: Session,
+    project_id: int,
+    *,
+    run_id: int | None,
+    run_ids: Collection[int] | None,
+    platform_codes: list[str] | None,
+    prompt_ids: Collection[int] | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+) -> tuple[Any, ObservationScope, dict[str, Any]]:
+    """解析项目级 source-urls 使用的 ObservationScope，供只读消费者复用。"""
+    return _resolve_source_observation_scope(
+        db,
+        project_id,
+        run_id=run_id,
+        run_ids=run_ids,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
+        start_at=start_at,
+        end_at=end_at,
+    )
+
+
 def _load_agg_rows_from_observation_citations(
     db: Session,
     scope: ObservationScope,
@@ -353,7 +390,6 @@ def _metric_engine_citation_rate(db: Session, scope: ObservationScope) -> str | 
     return decimal_str(agg.metric_value)
 
 
-
 def _text_matches_keyword(*values: str | None, keyword: str | None) -> bool:
     if not keyword:
         return True
@@ -382,7 +418,6 @@ def _filter_agg_rows(
         if _matches_source_type(row.source_type, source_type)
         and _text_matches_keyword(row.domain, row.source_name, keyword=keyword)
     ]
-
 
 
 def _display_value(
@@ -473,11 +508,10 @@ def _build_site_rows(
                 }
             by_site[site_key] = site
         site["link_count"] += row.citation_count
-        if (
-            include_platform_values
-            and row.platform_code in site["platform_values"]
-        ):
-            site["platform_values"][row.platform_code]["link_count"] += row.citation_count
+        if include_platform_values and row.platform_code in site["platform_values"]:
+            site["platform_values"][row.platform_code]["link_count"] += (
+                row.citation_count
+            )
 
     site_rows: list[dict[str, Any]] = []
     for site in by_site.values():
@@ -561,9 +595,7 @@ def _build_source_analysis_from_scope(
     """信源引用分析页唯一 DB builder（API / 预热 Actor 共用）。"""
     if isinstance(scope, ObservationScope):
         period_run_ids = (
-            tuple(scope.eligible.run_ids)
-            if len(scope.eligible.run_ids) > 1
-            else None
+            tuple(scope.eligible.run_ids) if len(scope.eligible.run_ids) > 1 else None
         )
         data = get_source_analysis(
             db,
@@ -757,7 +789,6 @@ def get_source_analysis(
         },
         "data_scope": data_scope,
     }
-
 
 
 _EXPORT_BATCH_SIZE = 1000
@@ -1076,7 +1107,9 @@ def get_source_type_trends(
             date_key = date_by_run.get(int(selected_run_id))
             if not date_key:
                 continue
-            display_code, display_label = resolve_display_source_type(storage_source_type)
+            display_code, display_label = resolve_display_source_type(
+                storage_source_type
+            )
             day_total[date_key] += count
             type_count[(date_key, display_code, display_label)] += count
         return {
@@ -1154,9 +1187,7 @@ def _normalize_url(raw: str | None) -> str | None:
         # 残缺/非法 IPv6 等坏 URL 在解析阶段即抛 ValueError；跳过该记录。
         return None
     lowered_netloc = _lower_netloc_host(parsed.netloc)
-    return parsed._replace(
-        scheme=scheme, netloc=lowered_netloc, fragment=""
-    ).geturl()
+    return parsed._replace(scheme=scheme, netloc=lowered_netloc, fragment="").geturl()
 
 
 def _lower_netloc_host(netloc: str) -> str:
@@ -1190,17 +1221,16 @@ def _select_representative_title(agg: _SourceUrlAgg) -> str | None:
 
 def _empty_domain_url_host_hint(domain: str):
     """SQL 侧收窄：空 domain 行仅当 URL host 疑似匹配时拉回。"""
-    host = domain
-    www_host = f"www.{domain}"
+    # host 后的合法边界可为 path、port、query、fragment 或 URL 结束。
+    hosts = (domain, f"www.{domain}")
+    boundaries = ("/", ":", "?", "#")
+    patterns = [
+        *(f"%://{host}{boundary}%" for host in hosts for boundary in boundaries),
+        *(f"%://{host}" for host in hosts),
+    ]
     return or_(
-        ObservationCitation.url.ilike(f"%://{host}/%"),
-        ObservationCitation.url.ilike(f"%://{host}"),
-        ObservationCitation.url.ilike(f"%://{www_host}/%"),
-        ObservationCitation.url.ilike(f"%://{www_host}"),
-        ObservationCitation.normalized_url.ilike(f"%://{host}/%"),
-        ObservationCitation.normalized_url.ilike(f"%://{host}"),
-        ObservationCitation.normalized_url.ilike(f"%://{www_host}/%"),
-        ObservationCitation.normalized_url.ilike(f"%://{www_host}"),
+        *(ObservationCitation.url.ilike(pattern) for pattern in patterns),
+        *(ObservationCitation.normalized_url.ilike(pattern) for pattern in patterns),
     )
 
 
@@ -1209,6 +1239,8 @@ def _load_observation_source_url_rows(
     scope: ObservationScope,
     *,
     requested_domain: str | None = None,
+    requested_domains: Collection[str] | None = None,
+    include_evidence: bool = False,
 ):
     """Load ObservationCitation URL rows under ObservationScope."""
     if not scope.eligible.run_ids:
@@ -1220,8 +1252,12 @@ def _load_observation_source_url_rows(
             func.trim(ObservationCitation.url) != "",
         ]
     )
-    if requested_domain:
-        normalized_domain = requested_domain
+    requested = (
+        tuple(dict.fromkeys(requested_domains))
+        if requested_domains is not None
+        else ((requested_domain,) if requested_domain else ())
+    )
+    if requested:
         empty_domain = and_(
             or_(
                 ObservationCitation.normalized_domain.is_(None),
@@ -1234,74 +1270,131 @@ def _load_observation_source_url_rows(
         )
         conditions.append(
             or_(
-                ObservationCitation.normalized_domain == normalized_domain,
-                ObservationCitation.normalized_domain == f"www.{normalized_domain}",
-                ObservationCitation.domain == normalized_domain,
-                ObservationCitation.domain == f"www.{normalized_domain}",
-                and_(empty_domain, _empty_domain_url_host_hint(normalized_domain)),
+                *(
+                    or_(
+                        ObservationCitation.normalized_domain == domain,
+                        ObservationCitation.normalized_domain == f"www.{domain}",
+                        ObservationCitation.domain == domain,
+                        ObservationCitation.domain == f"www.{domain}",
+                        and_(empty_domain, _empty_domain_url_host_hint(domain)),
+                    )
+                    for domain in requested
+                )
             )
         )
+    columns = [
+        ObservationCitation.id,
+        ObservationCitation.normalized_domain,
+        ObservationCitation.domain,
+        ObservationCitation.normalized_url,
+        ObservationCitation.url,
+        ObservationCitation.title,
+    ]
+    if include_evidence:
+        columns.extend([ObservationCitation.site_name, ObservationCitation.quoted_text])
+    columns.append(Observation.platform_code)
     stmt = (
-        select(
-            ObservationCitation.id,
-            ObservationCitation.normalized_domain,
-            ObservationCitation.domain,
-            ObservationCitation.normalized_url,
-            ObservationCitation.url,
-            ObservationCitation.title,
-            Observation.platform_code,
-        )
+        select(*columns)
         .select_from(Observation)
         .join(
             ObservationCitation,
             ObservationCitation.observation_id == Observation.id,
         )
         .where(*conditions)
+        .order_by(ObservationCitation.id.asc())
         .execution_options(yield_per=500)
     )
     return db.execute(stmt)
 
 
-def _aggregate_source_url_items(
-    rows,
+def iter_source_citation_url_facts(
+    db: Session,
+    scope: ObservationScope,
     *,
-    requested_domain: str,
+    requested_domain: str | None = None,
+    requested_domains: Collection[str] | None = None,
+    include_evidence: bool = False,
+) -> Iterator[SourceCitationUrlFact]:
+    """读取与 source-urls 完全同口径的有效引用 URL 事实。
+
+    统一 URL 规范化、域名字段回退和 URL host 回退，供生成域等只读消费者
+    复用，避免再次实现相近但不一致的统计口径。
+    """
+    rows = _load_observation_source_url_rows(
+        db,
+        scope,
+        requested_domain=requested_domain,
+        requested_domains=requested_domains,
+        include_evidence=include_evidence,
+    )
+    for row in rows:
+        citation_id, normalized_domain_value, domain_value, normalized_url_value, url_value, title_value, *tail = row
+        if include_evidence:
+            site_name, quoted_text, platform_code = tail
+        else:
+            site_name = quoted_text = None
+            (platform_code,) = tail
+        source_url = normalized_url_value or url_value
+        normalized_url = _normalize_url(source_url)
+        if normalized_url is None:
+            continue
+        normalized_domain = _domain_from_citation_row(
+            normalized_domain_value or domain_value, source_url
+        )
+        if normalized_domain is None:
+            continue
+        allowed_domains = requested_domains or ((requested_domain,) if requested_domain else ())
+        if allowed_domains and normalized_domain not in allowed_domains:
+            continue
+        yield SourceCitationUrlFact(
+            citation_id=int(citation_id),
+            normalized_domain=normalized_domain,
+            normalized_url=normalized_url,
+            title=title_value,
+            site_name=site_name,
+            quoted_text=quoted_text,
+            platform_code=platform_code,
+        )
+
+
+def load_source_citation_url_facts(
+    db: Session,
+    scope: ObservationScope,
+    *,
+    requested_domain: str | None = None,
+) -> list[SourceCitationUrlFact]:
+    """物化 source-urls API 所需的规范化 URL 事实。"""
+    return list(
+        iter_source_citation_url_facts(
+            db, scope, requested_domain=requested_domain
+        )
+    )
+
+
+def _aggregate_source_url_items(
+    facts: Collection[SourceCitationUrlFact],
+    *,
     base_platform_columns: list[str],
 ) -> tuple[list[str], list[dict[str, Any]]]:
     aggregated: dict[str, _SourceUrlAgg] = {}
     seen_platforms: set[str] = set()
-    for row in rows:
-        (
-            citation_id,
-            normalized_domain,
-            domain_value,
-            normalized_url_value,
-            url_value,
-            title_value,
-            platform_code,
-        ) = row
-        domain_value = normalized_domain or domain_value
-        url_value = normalized_url_value or url_value
-        normalized_url = _normalize_url(url_value)
-        if normalized_url is None:
-            continue
-        resolved_domain = _domain_from_citation_row(domain_value, url_value)
-        if resolved_domain != requested_domain:
-            continue
-        platform_key = platform_code or ""
+    for fact in facts:
+        platform_key = fact.platform_code or ""
         seen_platforms.add(platform_key)
-        agg = aggregated.setdefault(normalized_url, _SourceUrlAgg())
+        agg = aggregated.setdefault(fact.normalized_url, _SourceUrlAgg())
         agg.citation_count += 1
         agg.platform_counts[platform_key] = agg.platform_counts.get(platform_key, 0) + 1
-        cleaned_title = (title_value or "").strip()
+        cleaned_title = (fact.title or "").strip()
         if cleaned_title:
             agg.title_counts[cleaned_title] = agg.title_counts.get(cleaned_title, 0) + 1
             previous_min = agg.title_min_id.get(cleaned_title)
-            if previous_min is None or citation_id < previous_min:
-                agg.title_min_id[cleaned_title] = citation_id
+            if previous_min is None or fact.citation_id < previous_min:
+                agg.title_min_id[cleaned_title] = fact.citation_id
 
     platform_columns = list(base_platform_columns)
-    extras = sorted(code for code in seen_platforms if code not in set(base_platform_columns))
+    extras = sorted(
+        code for code in seen_platforms if code not in set(base_platform_columns)
+    )
     platform_columns.extend(extras)
 
     items: list[dict[str, Any]] = []
@@ -1347,10 +1440,9 @@ def get_source_urls(
         end_at=None,
     )
     base_columns = list(dict.fromkeys(run.platform_codes or []))
-    rows = _load_observation_source_url_rows(db, scope)
+    facts = load_source_citation_url_facts(db, scope, requested_domain=requested_domain)
     platform_columns, items = _aggregate_source_url_items(
-        rows,
-        requested_domain=requested_domain,
+        facts,
         base_platform_columns=base_columns,
     )
 
@@ -1444,14 +1536,13 @@ def get_project_source_urls(
         if scope.platform_codes is not None
         else platform_codes,
     )
-    rows = _load_observation_source_url_rows(
+    facts = load_source_citation_url_facts(
         db,
         scope,
         requested_domain=requested_domain,
     )
     platform_columns, items = _aggregate_source_url_items(
-        rows,
-        requested_domain=requested_domain,
+        facts,
         base_platform_columns=base_columns,
     )
 

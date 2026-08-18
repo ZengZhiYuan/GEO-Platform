@@ -25,28 +25,6 @@ SKELETON_ARTICLE_TYPES: tuple[SkeletonArticleType, ...] = (
 SKELETON_ARTICLE_TYPE_CODES = frozenset(item.code for item in SKELETON_ARTICLE_TYPES)
 _BY_CODE = {item.code: item for item in SKELETON_ARTICLE_TYPES}
 
-# 各文章类型先验 section role（SPEC §9）：只作为 JSON 合成 Prompt 的内部结构参考，
-# 不进入 v2 guide_json，也不约束输出枚举
-TYPE_PRIOR_ROLES: dict[str, tuple[str, ...]] = {
-    "form_howto": ("hook", "steps", "cautions", "faq"),
-    "form_explainer": ("definition", "opinion", "cautions", "faq"),
-    "form_ranked_list": ("criteria", "list_item_pattern", "closing"),
-    "form_roundup": ("hook", "list_item_pattern", "closing"),
-    "form_compare": ("hook", "comparison", "cautions"),
-    "form_review": ("hook", "review_dims", "closing"),
-    "form_faq": ("faq",),
-    "form_news": ("news_lead", "opinion", "closing"),
-    "form_notice": ("notice", "cautions"),
-    "form_product_spec": ("hook", "specs", "faq"),
-    "form_case": ("case_story", "closing"),
-    "form_opinion": ("opinion", "cautions", "closing"),
-}
-
-
-def prior_roles_for(code: str) -> tuple[str, ...]:
-    """返回给定文章类型 code 的先验 section role 元组；未知类型返回空元组。"""
-    return TYPE_PRIOR_ROLES.get(code, ())
-
 
 def get_skeleton_article_type(code: str) -> SkeletonArticleType | None:
     return _BY_CODE.get(code)

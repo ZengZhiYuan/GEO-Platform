@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-from datetime import datetime, timedelta
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -29,120 +28,27 @@ from app.geo_generate.models import (
 )
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
-from app.geo_generate.services.skeleton.prompts import SKELETON_PROMPT_VERSION
 from app.geo_generate.services.skeleton.classification import CLASSIFICATION_PROMPT_VERSION
 from app.geo_generate.services.skeleton import combo_execution as combo_execution_mod
 from app.geo_generate.services.skeleton.combo_execution import execute_combo_task
 from app.geo_monitoring.models import MonitorProject
+from tests.geo_generate.skeleton.conftest import (
+    NOW,
+    WINDOW_END,
+    WINDOW_START,
+    _classification_row,
+    _combo_task_row,
+    _create_project,
+    _seed_run,
+)
 from tests.geo_generate.skeleton.test_playwright_runtime import FakePlaywrightFactory
 
-NOW = datetime(2026, 8, 13, 12, 0, 0)
-WINDOW_START = datetime(2026, 7, 9)
-WINDOW_END = datetime(2026, 8, 9)
 CODE_HOWTO = SKELETON_ARTICLE_TYPES[0].code
 CODE_FAQ = SKELETON_ARTICLE_TYPES[6].code
 FROZEN_AGENT = "frozen-agent"
 MD_OK = "# 骨架分析\n\n- 共同特征：示例\n"
 URL_A = "https://a.example/howto"
 URL_B = "https://b.example/faq"
-
-
-def _url_hash(normalized_url: str) -> str:
-    return hashlib.sha256(normalized_url.encode("utf-8")).hexdigest()
-
-
-def _snapshot_url(url: str) -> dict:
-    return {
-        "url": url,
-        "normalized_url": url,
-        "title": f"title-{url}",
-        "citation_count": 1,
-        "ai_platform_counts": {"deepseek": 1},
-        "quoted_texts": [f"quote-{url}"],
-    }
-
-
-def _create_project(db, *, name: str = "skel-combo") -> MonitorProject:
-    row = MonitorProject(project_name=name, status="active", tenant_id=9)
-    db.add(row)
-    db.flush()
-    return row
-
-
-def _seed_run(db, project: MonitorProject, **overrides) -> SkeletonAnalysisRun:
-    params = overrides.pop(
-        "params",
-        {
-            "agent_model": FROZEN_AGENT,
-            "fetch_timeout_seconds": 11,
-            "fetch_max_bytes": 12345,
-            "fetch_max_chars": 800,
-            "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
-            "prompt_version": SKELETON_PROMPT_VERSION,
-        },
-    )
-    run = skeleton_repo.create_run(
-        db,
-        project_id=project.id,
-        tenant_id=project.tenant_id,
-        window_start=WINDOW_START,
-        window_end=WINDOW_END,
-        top_n=30,
-        params=params,
-    )
-    run.status = "running"
-    for key, value in overrides.items():
-        setattr(run, key, value)
-    db.flush()
-    return run
-
-
-def _classification_row(
-    run: SkeletonAnalysisRun, url: str, *, type_code: str
-) -> dict:
-    return {
-        "run_id": run.id,
-        "project_id": run.project_id,
-        "tenant_id": run.tenant_id,
-        "normalized_domain": url.split("/")[2],
-        "site_name": f"站点-{url.split('/')[2]}",
-        "url": url,
-        "normalized_url": url,
-        "url_hash": _url_hash(url),
-        "title": f"title-{url}",
-        "article_type_code": type_code,
-        "citation_count": 1,
-        "ai_platform_counts": {"deepseek": 1},
-        "quoted_texts": [f"quote-{url}"],
-        "model_name": "frozen-classify",
-        "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
-    }
-
-
-def _combo_task_row(
-    run: SkeletonAnalysisRun,
-    *,
-    domain: str,
-    type_code: str,
-    type_name: str,
-    urls: list[str],
-    **overrides,
-) -> dict:
-    row = {
-        "run_id": run.id,
-        "tenant_id": run.tenant_id,
-        "kind": "combo",
-        "normalized_domain": domain,
-        "site_name": f"站点-{domain}",
-        "article_type_code": type_code,
-        "article_type_name": type_name,
-        "input_snapshot": {
-            "urls": [_snapshot_url(url) for url in urls],
-        },
-        "status": "pending",
-    }
-    row.update(overrides)
-    return row
 
 
 def _seed_combo(
@@ -162,7 +68,16 @@ def _seed_combo(
     combo_total = 1 + len(extras)
     run = _seed_run(
         db,
-        project,
+        project_id=project.id,
+        tenant_id=project.tenant_id,
+        status="running",
+        params={
+            "agent_model": FROZEN_AGENT,
+            "fetch_timeout_seconds": 11,
+            "fetch_max_bytes": 12345,
+            "fetch_max_chars": 800,
+            "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
+        },
         source_count=combo_total,
         url_total=combo_total,
         url_classified=combo_total,
@@ -184,7 +99,7 @@ def _seed_combo(
         ],
     )
     skeleton_repo.bulk_insert_classifications(
-        db, [_classification_row(run, url, type_code=type_code)]
+        db, [_classification_row(run, url, type_code=type_code, classification_prompt_version=CLASSIFICATION_PROMPT_VERSION)]
     )
     created = tasks_repo.insert_combo_tasks(
         db,
@@ -202,7 +117,7 @@ def _seed_combo(
     for extra_url, extra_code, extra_name in extras:
         extra_domain = extra_url.split("/")[2]
         skeleton_repo.bulk_insert_classifications(
-            db, [_classification_row(run, extra_url, type_code=extra_code)]
+            db, [_classification_row(run, extra_url, type_code=extra_code, classification_prompt_version=CLASSIFICATION_PROMPT_VERSION)]
         )
         tasks_repo.insert_combo_tasks(
             db,

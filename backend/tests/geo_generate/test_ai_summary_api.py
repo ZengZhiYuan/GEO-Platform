@@ -8,26 +8,11 @@ from sqlalchemy import func, select
 
 from app.core.timezone import now_store
 from app.geo_generate.services.knowledge.template import KNOWLEDGE_TEMPLATE
+from tests.geo_generate.conftest import _AI_CONTENT_BY_KEY, _ai_md
 from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask, BrandMaterial
 from app.geo_generate.services.knowledge.markdown import render_knowledge_markdown
 from app.geo_generate.services.llm import GenerateLlmError
 from app.geo_generate.services.task_inputs import material_input_hash
-
-
-_AI_CONTENT_BY_KEY = {
-    "brand.perspective": "AI 品牌视角",
-    "brand.sales": "AI 销售视角",
-    "brand.reviews": "AI 好评素材",
-    "brand.official_materials": "AI 官方宣传物料",
-    "brand.redlines": "AI 红线事件",
-}
-
-
-def _ai_md(*, clear_keys: set[str] | None = None) -> str:
-    content = dict(_AI_CONTENT_BY_KEY)
-    for key in clear_keys or ():
-        content[key] = ""
-    return render_knowledge_markdown(KNOWLEDGE_TEMPLATE, content)
 
 
 @pytest.fixture

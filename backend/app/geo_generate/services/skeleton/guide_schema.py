@@ -1,12 +1,13 @@
-"""guide_json v2 Pydantic schema 与 JSON Schema 导出（SPEC §6 / §10）。
+"""guide_json v3 Pydantic schema 与 JSON Schema 导出（SPEC §6 / §10）。
 
-GuideJson v2 只描述文章标题与 H2/H3 层级：``title_pattern`` 对应标题模式，
+GuideJson v3 自包含结构与节级写作要点：``title_pattern`` 对应标题模式，
 ``sections`` 对应正文 H2，``sections[].subsections`` 对应 H3（最大深度固定
-为 H3）。详细写作指导由 guide_markdown 承载，v2 JSON 不包含 v1 的 fill /
-citation_hotspot / role 等字段。
+为 H3），每个节 / 子节携带 ``guidance`` 写作要点（本节应写什么、怎么写、
+用什么证据、避免什么）。详细展开仍由 guide_markdown 承载，v3 JSON 不包含
+v1 的 fill / citation_hotspot / role 等字段。
 
 服务端只做结构校验：字段类型、必填字段、非空约束、sections 至少一项、
-未知字段禁止、schema_version 固定为 2。不做任何内容类业务校验。
+未知字段禁止、schema_version 固定为 3。不做任何内容类业务校验。
 
 ``dump_guide_json`` 是规范化序列化的单一事实来源：Markdown 阶段 Prompt
 与最终数据库持久化共用同一 helper（Pydantic JSON mode + 排除默认值，
@@ -29,6 +30,7 @@ class GuideSubsection(BaseModel):
     model_config = ConfigDict(extra="forbid")
     heading_pattern: NonEmptyStr
     purpose: NonEmptyStr
+    guidance: NonEmptyStr
 
 
 class GuideSection(BaseModel):
@@ -37,14 +39,15 @@ class GuideSection(BaseModel):
     model_config = ConfigDict(extra="forbid")
     heading_pattern: NonEmptyStr
     purpose: NonEmptyStr
+    guidance: NonEmptyStr
     subsections: list[GuideSubsection] = Field(default_factory=list)
 
 
 class GuideJson(BaseModel):
-    """guide_json v2 结构化骨架（SPEC §6）。只含结构，不含详细写作指导。"""
+    """guide_json v3 结构化骨架（SPEC §6）。自包含结构与节级写作要点。"""
 
     model_config = ConfigDict(extra="forbid")
-    schema_version: Literal[2]
+    schema_version: Literal[3]
     title_pattern: NonEmptyStr
     sections: Annotated[list[GuideSection], Field(min_length=1)]
 

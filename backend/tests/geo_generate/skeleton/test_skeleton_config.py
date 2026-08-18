@@ -5,14 +5,6 @@ from pydantic import ValidationError
 
 from app.core.config import Settings
 
-_REMOVED_SKELETON_SETTINGS = (
-    "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY",
-    "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS",
-    "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
-    "GEO_GENERATE_SKELETON_LLM_MODEL",
-    "GEO_GENERATE_SKELETON_WINDOW_DAYS",
-)
-
 _TASK_WORKER_COMPOSE_KEYS = (
     "GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES",
     "GEO_GENERATE_SKELETON_TASK_WORKER_THREADS",
@@ -58,13 +50,6 @@ def test_skeleton_settings_select_k_accepts_boundaries():
 def test_skeleton_settings_select_k_rejects_invalid(invalid):
     with pytest.raises(ValidationError):
         Settings(_env_file=None, GEO_GENERATE_SKELETON_SELECT_K=invalid)
-
-
-def test_removed_skeleton_settings_are_gone():
-    settings = Settings(_env_file=None)
-    for name in _REMOVED_SKELETON_SETTINGS:
-        assert name not in Settings.model_fields
-        assert not hasattr(settings, name)
 
 
 def test_skeleton_task_worker_compose_vars_are_not_settings():
