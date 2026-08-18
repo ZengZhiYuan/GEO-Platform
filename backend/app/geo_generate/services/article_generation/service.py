@@ -29,6 +29,10 @@ from app.geo_generate.services.article_generation.agent import (
     build_article_chat_model,
     run_article_agent,
 )
+from app.geo_generate.services.article_generation.agent_trace import (
+    ArticleAgentTrace,
+    write_agent_trace_file,
+)
 from app.geo_generate.services.article_generation.context import (
     ArticleGenerationContextError,
     load_live_article_generation_context,
@@ -195,6 +199,31 @@ def _build_default_article_model() -> BaseChatModel:
     return build_article_chat_model()
 
 
+def _build_agent_trace(
+    *, article_id: int, project_id: int, started_at: datetime
+) -> ArticleAgentTrace | None:
+    """按配置创建运行轨迹记录器；未启用时返回 None。"""
+    if not get_settings().GEO_GENERATE_AGENT_TRACE_ENABLED:
+        return None
+    return ArticleAgentTrace(
+        article_id=article_id, project_id=project_id, started_at=started_at
+    )
+
+
+def _flush_agent_trace(
+    trace: ArticleAgentTrace | None, *, article_id: int
+) -> None:
+    """把轨迹落盘；trace 为 None 或写盘失败均不影响业务。"""
+    if trace is None:
+        return
+    write_agent_trace_file(
+        trace_dir=get_settings().GEO_GENERATE_AGENT_TRACE_DIR,
+        article_id=article_id,
+        trace=trace,
+        timestamp=now_store(),
+    )
+
+
 def run_article_generation(
     *,
     session_factory: Callable[[], Session],
@@ -232,6 +261,7 @@ def run_article_generation(
     )
 
     started_at: datetime | None = None
+    trace: ArticleAgentTrace | None = None
     try:
         db = session_factory()
         try:
@@ -244,6 +274,11 @@ def run_article_generation(
         logger.info("[文章生成] 上下文已加载 article_id=%s", article_id)
         prompts = build_article_generation_prompts(context)
         started_at = now_store()
+        trace = _build_agent_trace(
+            article_id=article_id,
+            project_id=int(claimed.project_id),
+            started_at=started_at,
+        )
         model = (
             model_factory()
             if model_factory is not None
@@ -262,6 +297,7 @@ def run_article_generation(
                 context=context,
                 prompts=prompts,
                 max_steps=max_steps,
+                trace=trace,
             )
         finally:
             close = getattr(kb_client, "close", None)
@@ -302,6 +338,9 @@ def run_article_generation(
                 exc=summary_exc,
             ),
         )
+        if trace is not None:
+            trace.set_error(_sanitize_article_generation_error(summary_exc))
+            _flush_agent_trace(trace, article_id=article_id)
         return "failed"
     except BaseException as exc:  # noqa: BLE001 — 仅收尾 dramatiq TimeLimitExceeded
         # dramatiq 2.2.0 的 TimeLimitExceeded 继承 BaseException（非 Exception），
@@ -322,8 +361,14 @@ def run_article_generation(
                 exc=exc,
             ),
         )
+        if trace is not None:
+            trace.set_error(_sanitize_article_generation_error(exc))
+            _flush_agent_trace(trace, article_id=article_id)
         return "failed"
 
     _complete_article(session_factory, article_id, output)
+    if trace is not None:
+        trace.set_final_output(output.title, output.content_markdown)
+        _flush_agent_trace(trace, article_id=article_id)
     logger.info("[文章生成] 终态 succeeded article_id=%s", article_id)
     return "succeeded"

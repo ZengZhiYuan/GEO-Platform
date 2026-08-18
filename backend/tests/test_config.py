@@ -206,6 +206,8 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
         "GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS",
         "GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_AGENT_TRACE_ENABLED",
+        "GEO_GENERATE_AGENT_TRACE_DIR",
         "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
@@ -1557,6 +1559,32 @@ def test_article_generation_agent_settings_defaults(tmp_path):
 
     assert settings.GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS == 25
     assert settings.GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS == 1800
+
+
+def test_article_generation_agent_trace_settings_defaults(tmp_path):
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        GEO_GENERATE_AGENT_TRACE_DIR=str(tmp_path / "trace"),
+    )
+    assert settings.GEO_GENERATE_AGENT_TRACE_ENABLED is True
+    assert settings.GEO_GENERATE_AGENT_TRACE_DIR == str(tmp_path / "trace")
+
+
+def test_article_generation_agent_trace_dir_created_and_failfast(tmp_path):
+    created = tmp_path / "trace_created"
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        GEO_GENERATE_AGENT_TRACE_DIR=str(created),
+    )
+    assert created.is_dir()
+    # 不可创建路径 fail-fast（与 REPORT_STORAGE_DIR 同约束）
+    blocked = tmp_path / "blocked"
+    blocked.write_text("x", encoding="utf-8")
+    with pytest.raises(ValidationError):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            GEO_GENERATE_AGENT_TRACE_DIR=str(blocked / "sub"),
+        )
 
 
 @pytest.mark.parametrize(

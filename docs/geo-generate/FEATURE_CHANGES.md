@@ -1,5 +1,39 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-18 文章生成 Agent 运行轨迹日志（默认开启）
+
+### 变更摘要
+
+新增文章生成 Agent 运行轨迹日志，默认开启，把每次生成的全量过程写为人类可读的纯文本文件，供运行时排障：
+
+- **记录范围（全量）**：系统/用户提示词注入、每轮模型输出（含思考过程与工具调用）、每轮工具检索结果（外部知识库命中）、最终输出或受控错误摘要。
+- **默认开启**：新增 `GEO_GENERATE_AGENT_TRACE_ENABLED=true` 与 `GEO_GENERATE_AGENT_TRACE_DIR=./data/article_agent_trace`（相对 CWD，Settings 校验时递归创建、不可创建 fail-fast；生产应急可关）。
+- **捕获方式**：经 LangGraph 回调（`BaseCallbackHandler`，`on_llm_end` + `on_tool_end`）实时收集，成功与失败路径都保留已发生的中间轮次；思考内容从模型消息 `additional_kwargs["reasoning_content"]` 尽力提取。
+- **存储**：每篇文章一个纯文本文件 `article_{article_id}_{时间戳}.txt`（非 JSON），写入统一脱敏（`redact_sensitive_text`），写盘失败只告警不影响生成。
+- **容器部署**：`GEO_GENERATE_AGENT_TRACE_DIR=/app/backend/data/article_agent_trace` + 独立 volume `article_agent_trace_data`。
+
+> **决策修订**：本功能默认持久化模型原始输出与检索命中，**取代 2026-08-17 AgenticRAG 条目中「不保存模型原始响应与检索原文」的约束**（该约束不再成立，见本主题 SPEC D5）。
+
+### 影响范围
+
+- 代码：`geo_generate/services/article_generation/agent_trace.py`（新建：记录器、LangGraph 回调 handler、落盘）；`agent.py`（`run_article_agent` 新增可选 `trace` 参数并注入回调）；`service.py`（创建轨迹、成功/失败收尾落盘）；`core/config.py`（两项新配置与目录校验）。
+- 测试：新增 `test_article_generation_agent_trace.py`（文本/脱敏、handler 提取、集成全轨迹、失败保留、写盘）；`test_config.py`（配置默认值、目录创建与 fail-fast、`.env.example` 键白名单）；`test_article_generation_pipeline.py` 预算超限测试的 `SimpleNamespace` 补 `GEO_GENERATE_AGENT_TRACE_ENABLED=False`。
+- 文档：本文件；新建 `生成文章工作台/2026-08-18-文章生成Agent运行轨迹日志/SPEC.md`、`PLAN.md`。
+- 配置与部署：`.env.example`、`docker-compose.yml`（环境透传 + volume）。
+- API / 迁移 / 前端：无。对外 API 契约不变，无数据库变化、无 Alembic migration。
+
+### 兼容性
+
+- 生成行为、最终输出 `{title, content_markdown}` 与状态机不变；新增轨迹文件不参与业务，写盘失败不改变生成结果。仅新增配置与落盘副作用。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest backend/tests/geo_generate -q --timeout=60
+```
+
+- 结果：生成域 1110 passed / 10 skipped / 0 failed（基线 1102 + 新增 8 个轨迹测试）；`alembic heads` 单头不变，无新增迁移。
+
 ## 2026-08-18 文章生成提示词结构重组（Prompt v4）
 
 ### 变更摘要

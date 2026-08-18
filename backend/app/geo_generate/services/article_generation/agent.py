@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from langchain_core.language_models import BaseChatModel
 from langchain_openai import ChatOpenAI
@@ -17,6 +17,9 @@ from langgraph.prebuilt import create_react_agent
 from pydantic import ValidationError
 
 from app.core.config import Settings
+from app.geo_generate.services.article_generation.agent_trace import (
+    ArticleAgentTraceHandler,
+)
 from app.geo_generate.services.article_generation.knowledge_tool import (
     make_search_knowledge_tool,
 )
@@ -28,6 +31,9 @@ from app.geo_generate.services.knowledge_base import KnowledgeBaseClient
 from app.geo_generate.services.llm import GenerateLlmError
 
 if TYPE_CHECKING:
+    from app.geo_generate.services.article_generation.agent_trace import (
+        ArticleAgentTrace,
+    )
     from app.geo_generate.services.article_generation.context import (
         ArticleGenerationContext,
     )
@@ -116,11 +122,14 @@ def run_article_agent(
     context: ArticleGenerationContext,
     prompts: ArticleGenerationPrompts,
     max_steps: int,
+    trace: ArticleAgentTrace | None = None,
 ) -> GeneratedArticleOutput:
     """组装 ``search_knowledge`` 工具与 ReAct 图，在步数预算内执行并解析最终 JSON。
 
     ``context`` 仅用于构建工具：``competitor_brand_ids`` 取自
     ``context.competitors`` 的 ``brand_id``（转字符串后闭包绑定）。
+    ``trace`` 非空时经 LangGraph 回调实时收集每轮轨迹（成功/失败均保留），
+    并把系统/用户提示词注入记录在案。
     """
     competitor_brand_ids = tuple(
         str(competitor["brand_id"]) for competitor in context.competitors
@@ -131,11 +140,15 @@ def run_article_agent(
         competitor_brand_ids=competitor_brand_ids,
     )
     agent = create_react_agent(chat_model, [tool], prompt=prompts.system)
+    invoke_config: dict[str, Any] = {"recursion_limit": max_steps * 2 + 3}
+    if trace is not None:
+        trace.record_prompts(prompts.system, prompts.user)
+        invoke_config["callbacks"] = [ArticleAgentTraceHandler(trace)]
     try:
         result = agent.invoke(
             {"messages": [("user", prompts.user)]},
             # 实测 langgraph 0.6.11 生效下限更高，2n+3 才能允许 n 次检索轮（见 2026-08-17 决策）
-            config={"recursion_limit": max_steps * 2 + 3},
+            config=invoke_config,
         )
     except GraphRecursionError as exc:
         raise GenerateLlmError(

@@ -430,7 +430,10 @@ def test_agent_budget_exceeded_fails_with_controlled_summary(
     monkeypatch.setattr(
         pipeline,
         "get_settings",
-        lambda: SimpleNamespace(GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS=3),
+        lambda: SimpleNamespace(
+            GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS=3,
+            GEO_GENERATE_AGENT_TRACE_ENABLED=False,
+        ),
     )
     model = FakeToolCallingChatModel(loop_tool_call=True)
     outcome = run_article_generation(
