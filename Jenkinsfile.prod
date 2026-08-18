@@ -215,6 +215,8 @@ pytest-tmp
 ARTIFACT_DIR="$WORKSPACE/.jenkins-artifacts"
 PACKAGE_NAME="${IMAGE_NAME}-${BUILD_NUMBER}.tar.gz"
 CHECKSUM_NAME="${PACKAGE_NAME}.sha256"
+PROXY_PACKAGE_NAME="link-check-proxy-${BUILD_NUMBER}.tar.gz"
+PROXY_CHECKSUM_NAME="${PROXY_PACKAGE_NAME}.sha256"
 
 if ! docker image inspect "$GEO_PLAYWRIGHT_BASE_IMAGE" >/dev/null 2>&1; then
     echo "ERROR: missing local Playwright base image: $GEO_PLAYWRIGHT_BASE_IMAGE"
@@ -233,6 +235,20 @@ PACKAGE_PATH="$PACKAGE_NAME"
 CHECKSUM_PATH="$CHECKSUM_NAME"
 docker save "$IMAGE_NAME:$SELECTED_TAG" | gzip > "$PACKAGE_PATH"
 sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
+
+# 代理镜像（Task 9 Important 2 遗留补全）：并入同一离线镜像链，随应用包
+# 一起 SFTP 传输、远端 docker load 后以 digest 引用启动。
+# 供应链门禁（传输前本地校验）：参数即不可变 digest（构建产物为镜像 ID），
+# 以该 digest 引用 inspect 本地镜像——未加载或与参数不一致立即失败，
+# 禁止 tag / 浮动引用进入发布。
+if ! docker image inspect "$LINK_CHECK_PROXY_IMAGE" >/dev/null 2>&1; then
+    echo "ERROR: 代理镜像 digest 未在构建节点加载: $LINK_CHECK_PROXY_IMAGE"
+    exit 1
+fi
+PROXY_PACKAGE_PATH="$PROXY_PACKAGE_NAME"
+PROXY_CHECKSUM_PATH="$PROXY_CHECKSUM_NAME"
+docker save "$LINK_CHECK_PROXY_IMAGE" | gzip > "$PROXY_PACKAGE_PATH"
+sha256sum "$PROXY_PACKAGE_PATH" > "$PROXY_CHECKSUM_PATH"
 '''
             }
         }
@@ -272,11 +288,17 @@ sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
 ARTIFACT_DIR="$WORKSPACE/.jenkins-artifacts"
 PACKAGE_NAME="${IMAGE_NAME}-${BUILD_NUMBER}.tar.gz"
 CHECKSUM_NAME="${PACKAGE_NAME}.sha256"
+PROXY_PACKAGE_NAME="link-check-proxy-${BUILD_NUMBER}.tar.gz"
+PROXY_CHECKSUM_NAME="${PROXY_PACKAGE_NAME}.sha256"
 PACKAGE_PATH="$ARTIFACT_DIR/$PACKAGE_NAME"
 CHECKSUM_PATH="$ARTIFACT_DIR/$CHECKSUM_NAME"
+PROXY_PACKAGE_PATH="$ARTIFACT_DIR/$PROXY_PACKAGE_NAME"
+PROXY_CHECKSUM_PATH="$ARTIFACT_DIR/$PROXY_CHECKSUM_NAME"
 REMOTE_RELEASE_DIR="$PROD_DEPLOY_PATH/releases"
 REMOTE_PACKAGE="$REMOTE_RELEASE_DIR/$PACKAGE_NAME"
 REMOTE_CHECKSUM="$REMOTE_RELEASE_DIR/$CHECKSUM_NAME"
+REMOTE_PROXY_PACKAGE="$REMOTE_RELEASE_DIR/$PROXY_PACKAGE_NAME"
+REMOTE_PROXY_CHECKSUM="$REMOTE_RELEASE_DIR/$PROXY_CHECKSUM_NAME"
 
 ssh -i "$SSH_KEY" \
     -p "$PROD_SSH_PORT" \
@@ -298,9 +320,12 @@ cleanup_remote_artifacts() {
         "$SSH_USER@$PROD_HOST" \
         bash -s -- \
             "$REMOTE_PACKAGE" \
-            "$REMOTE_CHECKSUM" <<'REMOTE_CLEANUP' || true
+            "$REMOTE_CHECKSUM" \
+            "$REMOTE_PROXY_PACKAGE" \
+            "$REMOTE_PROXY_CHECKSUM" <<'REMOTE_CLEANUP' || true
 set -u
 rm -f "$1" "$2" "$1.part" "$2.part"
+rm -f "$3" "$4" "$3.part" "$4.part"
 REMOTE_CLEANUP
 }
 trap cleanup_remote_artifacts EXIT
@@ -314,8 +339,12 @@ sftp -b - \
     "$SSH_USER@$PROD_HOST" <<SFTP_BATCH
 put "$PACKAGE_PATH" "$REMOTE_PACKAGE.part"
 put "$CHECKSUM_PATH" "$REMOTE_CHECKSUM.part"
+put "$PROXY_PACKAGE_PATH" "$REMOTE_PROXY_PACKAGE.part"
+put "$PROXY_CHECKSUM_PATH" "$REMOTE_PROXY_CHECKSUM.part"
 rename "$REMOTE_PACKAGE.part" "$REMOTE_PACKAGE"
 rename "$REMOTE_CHECKSUM.part" "$REMOTE_CHECKSUM"
+rename "$REMOTE_PROXY_PACKAGE.part" "$REMOTE_PROXY_PACKAGE"
+rename "$REMOTE_PROXY_CHECKSUM.part" "$REMOTE_PROXY_CHECKSUM"
 SFTP_BATCH
 
 ssh -i "$SSH_KEY" \
@@ -325,6 +354,8 @@ ssh -i "$SSH_KEY" \
     -o UserKnownHostsFile="$KNOWN_HOSTS" \
     "$SSH_USER@$PROD_HOST" \
     env LINK_CHECK_PROXY_IMAGE="$LINK_CHECK_PROXY_IMAGE" \
+        REMOTE_PROXY_PACKAGE="$REMOTE_PROXY_PACKAGE" \
+        REMOTE_PROXY_CHECKSUM="$REMOTE_PROXY_CHECKSUM" \
     bash -s -- \
         "$REMOTE_PACKAGE" \
         "$REMOTE_CHECKSUM" \
@@ -341,11 +372,20 @@ IMAGE_NAME="$5"
 # ssh 会将远端命令参数按空格重组；服务列表会成为第 6 个起的多个参数。
 RESTART_BACKGROUND_SERVICES="${*:6}"
 
-trap 'rm -f "$REMOTE_PACKAGE" "$REMOTE_CHECKSUM"' EXIT
+trap 'rm -f "$REMOTE_PACKAGE" "$REMOTE_CHECKSUM" "$REMOTE_PROXY_PACKAGE" "$REMOTE_PROXY_CHECKSUM"' EXIT
 cd "$(dirname "$REMOTE_PACKAGE")"
 sha256sum --check "$REMOTE_CHECKSUM"
 gzip -dc "$REMOTE_PACKAGE" | docker load
 docker image inspect "$IMAGE_NAME:$SELECTED_TAG" >/dev/null
+
+# 代理镜像离线传输门禁（远端二次校验）：checksum 校验 + docker load 后按
+# 已批准 digest 引用（digest 即镜像 ID）确认加载结果，与本地打包门禁一致；
+# compose 侧 image: ${LINK_CHECK_PROXY_IMAGE:?...} 在 --pull never 下按同一
+# digest 解析，缺失/不匹配即发布失败。
+sha256sum --check "$REMOTE_PROXY_CHECKSUM"
+gzip -dc "$REMOTE_PROXY_PACKAGE" | docker load
+docker image inspect "$LINK_CHECK_PROXY_IMAGE" >/dev/null
+echo "代理镜像已加载并按已批准 digest 确认：$LINK_CHECK_PROXY_IMAGE"
 
 check_no_running_geo_tasks() {
     docker compose run --rm -T api python - <<'CHECK_RUNNING_GEO_TASKS'
