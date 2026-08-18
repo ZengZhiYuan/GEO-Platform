@@ -26,6 +26,7 @@ from tests.geo_monitoring.test_work_citation_tracking_api import (
     _create_work,
     _enable_work_projection,
     _seed_citation_facts,
+    _seed_works_citation_facts,
 )
 
 
@@ -1135,6 +1136,92 @@ def test_works_projection_read_matches_realtime(
     assert item["projection"]["status"] == "completed"
     assert item["projection"]["is_current"] is True
     assert item["projection"]["is_complete"] is True
+
+
+def test_works_sort_by_last_cited_at_and_citation_count_matches_realtime(
+    client, session_factory, project_id, monkeypatch
+) -> None:
+    work_a = _create_work(
+        client, project_id, url="https://example.com/sort/a", title="作品甲"
+    )
+    work_b = _create_work(
+        client, project_id, url="https://example.com/sort/b", title="作品乙"
+    )
+    work_c = _create_work(
+        client, project_id, url="https://example.com/sort/c", title="未引用作品丙"
+    )
+    _seed_works_citation_facts(
+        session_factory,
+        project_id=project_id,
+        works=[
+            {
+                "work_id": work_a["id"],
+                "url": "https://example.com/sort/a",
+                "collected_times": [
+                    datetime(2026, 8, 5, 9, 30, 0),
+                    datetime(2026, 8, 6, 10, 15, 0),
+                ],
+            },
+            {
+                "work_id": work_b["id"],
+                "url": "https://example.com/sort/b",
+                "collected_times": [datetime(2026, 8, 6, 11, 0, 0)],
+            },
+        ],
+    )
+    with session_factory() as db:
+        run = db.execute(
+            select(MonitorRun).where(MonitorRun.project_id == project_id)
+        ).scalars().first()
+        run_id = run.id
+    with session_factory() as db:
+        replace_run_projection(db, run_id)
+        db.commit()
+    _seed_run_state(
+        session_factory,
+        run_id=run_id,
+        processed_at=datetime(2026, 8, 7, 16, 0, 0),
+    )
+    for work in (work_a, work_b):
+        _seed_work_state(session_factory, project_id=project_id, work_id=work["id"])
+
+    _projection_settings(monkeypatch, read_enabled=True)
+    try:
+        last_cited = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+            params={
+                **_common_params(),
+                "sort_by": "last_cited_at",
+                "sort_order": "desc",
+                "page_size": 10,
+            },
+        ).json()
+        by_count = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+            params={
+                **_common_params(),
+                "sort_by": "citation_count",
+                "sort_order": "desc",
+                "page_size": 10,
+            },
+        ).json()
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    assert last_cited["code"] == 0, last_cited
+    assert [item["id"] for item in last_cited["data"]["items"]] == [
+        work_b["id"],
+        work_a["id"],
+        work_c["id"],
+    ]
+    assert by_count["code"] == 0, by_count
+    assert [item["id"] for item in by_count["data"]["items"]] == [
+        work_a["id"],
+        work_b["id"],
+        work_c["id"],
+    ]
 
 
 def test_evidence_projection_read_exposes_dual_time_semantics(
