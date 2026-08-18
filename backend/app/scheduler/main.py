@@ -59,11 +59,111 @@ def create_scheduler(session_factory: sessionmaker | None = None) -> BlockingSch
     scheduler_jobs.register_fact_integrity_audit_job(scheduler, factory)
     # LLM 失败审计日志保留清理：每日 03:15 物理删除过期行
     scheduler_jobs.register_llm_failure_log_purge_job(scheduler, factory)
-    # 可选作品链接检查补偿扫描：首次投递失败和到期复查均可恢复。
-    scheduler_jobs.register_work_link_check_job(scheduler, factory)
-    # 可选作品引用投影补偿扫描：pending / 过期 running / 可重试 failed 与无状态 Run 补建。
+    # 60 秒轻量兜底：Dispatcher 恢复 + 首次 URL 补偿（合并 Job，设计 §10.3）
     scheduler_jobs.register_work_citation_projection_job(scheduler, factory)
+    # 每日 04:00 维护：缺失状态补建、增量对账、URL 周期复查投递
+    scheduler_jobs.register_work_citation_maintenance_job(scheduler, factory)
+    # Nacos 配置热更新：扫描周期/维护时间/enabled 变化 → 固定 Job ID 调整
+    install_scheduler_settings_reload_hook(scheduler, factory)
     return scheduler
+
+
+def install_scheduler_settings_reload_hook(
+    scheduler: BlockingScheduler, session_factory: sessionmaker | None = None
+) -> None:
+    """注册 Nacos 热更新回调（设计 §18）：对固定 Job ID 执行重排/暂停/恢复。
+
+    - ``WORK_CITATION_PROJECTION_SCAN_SECONDS`` 变化 → 重排 60 秒兜底 Job；
+    - ``WORK_CITATION_MAINTENANCE_HOUR/MINUTE/TIMEZONE`` 变化 → 重排维护 Cron；
+    - enabled 开关关闭 → ``pause_job``，重新开启 → ``resume_job``；
+    - 启动时全关而未注册的 Job 在 Nacos 开启时按新配置补注册；
+    - Worker 进程数/线程数属 Compose 启动参数，不在热更新范围。
+    """
+    from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.interval import IntervalTrigger
+
+    from app.core.config import register_settings_reload_hook
+    from app.scheduler.jobs import (
+        WORK_CITATION_MAINTENANCE_JOB_ID,
+        WORK_CITATION_PROJECTION_JOB_ID,
+        work_citation_daily_maintenance_fire,
+        work_citation_projection_dispatch_scan_fire,
+        _work_citation_dispatch_scan_should_run,
+    )
+
+    factory = session_factory or SessionLocal
+
+    def _maintenance_trigger(new) -> CronTrigger:
+        return CronTrigger(
+            hour=new.WORK_CITATION_MAINTENANCE_HOUR,
+            minute=new.WORK_CITATION_MAINTENANCE_MINUTE,
+            timezone=new.WORK_CITATION_MAINTENANCE_TIMEZONE,
+        )
+
+    def _ensure_scan_job(new) -> None:
+        job = scheduler.get_job(WORK_CITATION_PROJECTION_JOB_ID)
+        if job is None:
+            if _work_citation_dispatch_scan_should_run(new):
+                scheduler.add_job(
+                    work_citation_projection_dispatch_scan_fire,
+                    trigger=IntervalTrigger(
+                        seconds=new.WORK_CITATION_PROJECTION_SCAN_SECONDS
+                    ),
+                    kwargs={"session_factory": factory},
+                    id=WORK_CITATION_PROJECTION_JOB_ID,
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                    misfire_grace_time=3600,
+                )
+            return
+        if not _work_citation_dispatch_scan_should_run(new):
+            scheduler.pause_job(WORK_CITATION_PROJECTION_JOB_ID)
+            return
+        if (
+            job.trigger.interval.total_seconds()
+            != new.WORK_CITATION_PROJECTION_SCAN_SECONDS
+        ):
+            scheduler.reschedule_job(
+                WORK_CITATION_PROJECTION_JOB_ID,
+                trigger=IntervalTrigger(
+                    seconds=new.WORK_CITATION_PROJECTION_SCAN_SECONDS
+                ),
+            )
+        scheduler.resume_job(WORK_CITATION_PROJECTION_JOB_ID)
+
+    def _ensure_maintenance_job(new) -> None:
+        job = scheduler.get_job(WORK_CITATION_MAINTENANCE_JOB_ID)
+        if job is None:
+            if new.WORK_CITATION_MAINTENANCE_ENABLED:
+                scheduler.add_job(
+                    work_citation_daily_maintenance_fire,
+                    trigger=_maintenance_trigger(new),
+                    kwargs={"session_factory": factory},
+                    id=WORK_CITATION_MAINTENANCE_JOB_ID,
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                    misfire_grace_time=3600,
+                )
+            return
+        if not new.WORK_CITATION_MAINTENANCE_ENABLED:
+            scheduler.pause_job(WORK_CITATION_MAINTENANCE_JOB_ID)
+            return
+        if str(job.trigger) != str(
+            _maintenance_trigger(new)
+        ) or job.trigger.timezone.key != new.WORK_CITATION_MAINTENANCE_TIMEZONE:
+            scheduler.reschedule_job(
+                WORK_CITATION_MAINTENANCE_JOB_ID,
+                trigger=_maintenance_trigger(new),
+            )
+        scheduler.resume_job(WORK_CITATION_MAINTENANCE_JOB_ID)
+
+    def _on_settings_reload(old, new) -> None:  # noqa: ARG001
+        _ensure_scan_job(new)
+        _ensure_maintenance_job(new)
+
+    register_settings_reload_hook(_on_settings_reload)
 
 
 # 调度进程主入口：校验开关、初始化号段、注册信号处理并启动调度器。

@@ -21,6 +21,7 @@ from app.geo_monitoring.work_citation_schemas import (
     TrackedWorkDetailResponse,
     TrackedWorkImportResponse,
     TrackedWorkListResponse,
+    TrackedWorkRetryResponse,
     WorkCitationListResponse,
     WorkCitationTrendResponse,
 )
@@ -92,10 +93,13 @@ def list_tracked_works(
     keyword: str | None = Query(None, max_length=100),
     source_keyword: str | None = Query(None, max_length=100),
     link_status: str | None = Query(None, pattern="^(normal|invalid)$"),
-    sort_by: str = Query("created_at", pattern="^(created_at|first_cited_at)$"),
+    sort_by: str = Query(
+        "created_at", pattern="^(created_at|first_cited_at|last_cited_at|citation_count)$"
+    ),
     sort_order: str = Query("desc", pattern="^(asc|desc)$"),
     page: int = Query(1, ge=1),
     page_size: WorkPageSize = Query(WorkPageSize.TEN),
+    allow_partial: bool = Query(False, description="查询越界时返回部分统计与 calculated_period"),
     db: Session = Depends(get_db),
 ) -> dict:
     items, total = service.list_works(
@@ -111,6 +115,7 @@ def list_tracked_works(
         sort_order=sort_order,
         page=page,
         page_size=int(page_size),
+        allow_partial=allow_partial,
     )
     return paginate(items, total, page, int(page_size))
 
@@ -221,6 +226,7 @@ def get_tracked_work_detail(
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
     platform_codes: list[str] | None = Query(None),
+    allow_partial: bool = Query(False, description="查询越界时返回部分统计与 calculated_period"),
     db: Session = Depends(get_db),
 ) -> dict:
     return success(
@@ -231,6 +237,7 @@ def get_tracked_work_detail(
             start_at=start_at,
             end_at=end_at,
             platform_codes=platform_codes,
+            allow_partial=allow_partial,
         )
     )
 
@@ -250,7 +257,7 @@ def list_tracked_work_citations(
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> dict:
-    items, total = service.list_work_citations(
+    items, total, projection = service.list_work_citations(
         db,
         project_id,
         work_id,
@@ -260,7 +267,30 @@ def list_tracked_work_citations(
         page=page,
         page_size=page_size,
     )
-    return paginate(items, total, page, page_size)
+    data = {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+    if projection is not None:
+        # 证据分页保持精确事实行；coverage 状态随分页响应携带
+        data["projection"] = projection
+    return success(data)
+
+
+@router.post(
+    "/projects/{project_id}/citation-tracking/works/{work_id}/projection/retry",
+    summary="幂等重试作品引用投影",
+    response_model=TrackedWorkRetryResponse,
+)
+def retry_tracked_work_projection(
+    project_id: int = Path(..., ge=1),
+    work_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+) -> dict:
+    """锁作品行 → 更高代 manual_retry(P2) → 提交后 kick；运行中重复调用只合并更高代。"""
+    return success(service.retry_work_projection(db, project_id, work_id))
 
 
 @router.get(

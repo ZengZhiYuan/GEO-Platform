@@ -18,13 +18,18 @@ from app.geo_monitoring.models import (  # noqa: E402
     ProviderBatch,
     TrackedWork,
     TrackedWorkUrlAlias,
+    WorkCitationProjectProjectionState,
+    WorkCitationProjectionState,
+    WorkCitationWorkProjectionState,
 )
 from app.geo_monitoring.observation_models import ObservationCitation  # noqa: E402
 from app.geo_monitoring.services import analysis as analysis_models  # noqa: E402, F401
 from app.geo_monitoring.services.analysis import AgentExecution  # noqa: E402
 from release_observability import (  # noqa: E402
     DRAMATIQ_QUEUE_NAMES,
+    PROJECTION_ALERT_RULES,
     aggregate_agent_llm_metrics,
+    aggregate_projection_metrics,
     aggregate_provider_batch_metrics,
     aggregate_work_tracking_metrics,
     build_local_preflight_summary,
@@ -204,9 +209,11 @@ def test_build_local_preflight_summary_includes_adapter_registry(monkeypatch):
 def test_dramatiq_queue_names_include_analytics_cache():
     assert "analytics_cache" in DRAMATIQ_QUEUE_NAMES
     assert "optimization_analysis" in DRAMATIQ_QUEUE_NAMES
+    assert "work_link_check" in DRAMATIQ_QUEUE_NAMES
     assert DRAMATIQ_QUEUE_NAMES == (
         "collection",
         "work_tracking",
+        "work_link_check",
         "analysis",
         "report",
         "analytics_cache",
@@ -232,7 +239,7 @@ def test_inspect_worker_queues_skips_stub_broker():
 
 def test_inspect_worker_queues_reads_redis_depths(monkeypatch):
     client = MagicMock()
-    client.llen.side_effect = [3, 1, 0, 0, 0, 0, 2, 0, 4, 1, 5, 2, 6, 3, 7, 4]
+    client.llen.side_effect = [3, 1, 0, 0, 0, 0, 0, 0, 2, 0, 4, 1, 5, 2, 6, 3, 7, 4]
     monkeypatch.setattr(
         "release_observability._redis_client_from_url",
         lambda _url: client,
@@ -243,6 +250,7 @@ def test_inspect_worker_queues_reads_redis_depths(monkeypatch):
     assert report["skipped"] is False
     assert report["queues"]["collection"] == {"pending": 3, "delayed": 1}
     assert report["queues"]["work_tracking"] == {"pending": 0, "delayed": 0}
+    assert report["queues"]["work_link_check"] == {"pending": 0, "delayed": 0}
     assert report["queues"]["analysis"] == {"pending": 0, "delayed": 0}
     assert report["queues"]["report"] == {"pending": 2, "delayed": 0}
     assert report["queues"]["analytics_cache"] == {"pending": 4, "delayed": 1}
@@ -443,6 +451,324 @@ def test_aggregate_agent_llm_metrics_counts_tokens_and_failures(session_factory)
 
 def test_summarize_duration_ms_empty():
     assert summarize_duration_ms([]) == {"count": 0, "min": None, "max": None, "avg": None, "p50": None, "p95": None}
+
+
+def test_aggregate_projection_metrics_reports_statuses_slots_barrier_and_cursor(
+    session_factory,
+):
+    """Run/Work 各状态数、最老 pending、P0-P3 活动槽、租约过期、barrier 与维护游标延迟。"""
+    from release_observability import aggregate_projection_metrics
+
+    now = datetime.now(timezone.utc)
+    old_pending = now - timedelta(minutes=40)
+    with session_factory() as db:
+        # Run 状态：pending（最老）/running 有效租约/running 过期租约/可重试失败/终态失败
+        db.add_all(
+            [
+                WorkCitationProjectionState(
+                    project_id=1,
+                    run_id=7001,
+                    status="pending",
+                    projection_version=1,
+                    project_timezone_snapshot="Asia/Shanghai",
+                    created_at=old_pending,
+                ),
+                WorkCitationProjectionState(
+                    project_id=1,
+                    run_id=7002,
+                    status="running",
+                    projection_version=1,
+                    project_timezone_snapshot="Asia/Shanghai",
+                    lease_until=now + timedelta(minutes=5),
+                ),
+                WorkCitationProjectionState(
+                    project_id=1,
+                    run_id=7003,
+                    status="running",
+                    projection_version=1,
+                    project_timezone_snapshot="Asia/Shanghai",
+                    lease_until=now - timedelta(seconds=30),
+                ),
+                WorkCitationProjectionState(
+                    project_id=1,
+                    run_id=7004,
+                    status="failed",
+                    projection_version=1,
+                    project_timezone_snapshot="Asia/Shanghai",
+                    attempt_count=2,
+                    error_code="projection_lock_timeout",
+                ),
+                WorkCitationProjectionState(
+                    project_id=1,
+                    run_id=7005,
+                    status="failed",
+                    projection_version=1,
+                    project_timezone_snapshot="Asia/Shanghai",
+                    attempt_count=4,
+                    error_code="projection_database_error",
+                ),
+            ]
+        )
+        # Work 状态：pending/running P1/P2/P3 有效租约/过期租约/锁超时失败
+        db.add_all(
+            [
+                WorkCitationWorkProjectionState(
+                    project_id=2,
+                    work_id=7101,
+                    operation="rebuild",
+                    request_reason="new_work",
+                    priority=1,
+                    status="pending",
+                    requested_generation=1,
+                    completed_generation=0,
+                    window_start_at=old_pending - timedelta(days=30),
+                    requested_at=old_pending,
+                    projection_version=1,
+                    dispatch_not_before=old_pending,
+                ),
+                WorkCitationWorkProjectionState(
+                    project_id=2,
+                    work_id=7102,
+                    operation="rebuild",
+                    request_reason="new_work",
+                    priority=1,
+                    status="running",
+                    requested_generation=1,
+                    completed_generation=0,
+                    window_start_at=old_pending - timedelta(days=30),
+                    requested_at=old_pending,
+                    projection_version=1,
+                    dispatch_not_before=old_pending,
+                    lease_until=now + timedelta(minutes=5),
+                ),
+                WorkCitationWorkProjectionState(
+                    project_id=2,
+                    work_id=7103,
+                    operation="rebuild",
+                    request_reason="new_work",
+                    priority=2,
+                    status="running",
+                    requested_generation=1,
+                    completed_generation=0,
+                    window_start_at=old_pending - timedelta(days=30),
+                    requested_at=old_pending,
+                    projection_version=1,
+                    dispatch_not_before=old_pending,
+                    lease_until=now + timedelta(minutes=5),
+                ),
+                WorkCitationWorkProjectionState(
+                    project_id=2,
+                    work_id=7104,
+                    operation="rebuild",
+                    request_reason="new_work",
+                    priority=3,
+                    status="running",
+                    requested_generation=1,
+                    completed_generation=0,
+                    window_start_at=old_pending - timedelta(days=30),
+                    requested_at=old_pending,
+                    projection_version=1,
+                    dispatch_not_before=old_pending,
+                    lease_until=now + timedelta(minutes=5),
+                ),
+                WorkCitationWorkProjectionState(
+                    project_id=2,
+                    work_id=7105,
+                    operation="rebuild",
+                    request_reason="new_work",
+                    priority=3,
+                    status="dispatched",
+                    requested_generation=1,
+                    completed_generation=0,
+                    window_start_at=old_pending - timedelta(days=30),
+                    requested_at=old_pending,
+                    projection_version=1,
+                    dispatch_not_before=old_pending,
+                    lease_until=now - timedelta(seconds=60),
+                ),
+                WorkCitationWorkProjectionState(
+                    project_id=2,
+                    work_id=7106,
+                    operation="rebuild",
+                    request_reason="new_work",
+                    priority=1,
+                    status="failed",
+                    requested_generation=1,
+                    completed_generation=0,
+                    window_start_at=old_pending - timedelta(days=30),
+                    requested_at=old_pending,
+                    projection_version=1,
+                    dispatch_not_before=old_pending,
+                    attempt_count=1,
+                    error_code="projection_lock_timeout",
+                ),
+            ]
+        )
+        # 项目控制行：激活 barrier（等待中的 Run 状态）与 3 天前的水位
+        db.add_all(
+            [
+                WorkCitationProjectProjectionState(
+                    project_id=3,
+                    run_barrier_active=True,
+                    run_barrier_run_state_id=7001,
+                    run_barrier_token="b" * 32,
+                    run_barrier_lease_until=now + timedelta(minutes=5),
+                ),
+                WorkCitationProjectProjectionState(
+                    project_id=0,
+                    reconcile_watermark_at=now - timedelta(days=3),
+                    last_maintenance_at=now - timedelta(days=3),
+                    run_cursor_completed_at=now - timedelta(days=3),
+                    work_cursor_id=999,
+                ),
+            ]
+        )
+        db.commit()
+        metrics = aggregate_projection_metrics(db, now=now)
+
+    assert metrics["run"]["pending"] == 1
+    assert metrics["run"]["running"] == 2
+    assert metrics["run"]["retryable_failed"] == 1
+    assert metrics["run"]["terminal_failed"] == 1
+    assert metrics["run"]["oldest_pending_seconds"] >= 40 * 60
+    assert metrics["run"]["active_slots"] == 1
+    assert metrics["run"]["expired_lease"] == 1
+    assert metrics["run"]["lock_timeout_failed"] == 1
+
+    assert metrics["work"]["pending"] == 1
+    assert metrics["work"]["running"] == 3
+    assert metrics["work"]["retryable_failed"] == 1
+    assert metrics["work"]["terminal_failed"] == 0
+    assert metrics["work"]["oldest_pending_seconds"] >= 40 * 60
+    assert metrics["work"]["active_slots_by_priority"] == {1: 1, 2: 1, 3: 1}
+    assert metrics["work"]["expired_lease"] == 1
+    assert metrics["work"]["lock_timeout_failed"] == 1
+
+    assert metrics["barrier"]["active_count"] == 1
+    assert metrics["barrier"]["max_wait_seconds"] >= 40 * 60
+    assert metrics["maintenance"]["cursor_lag_seconds"] >= 3 * 24 * 3600
+    assert metrics["maintenance"]["work_cursor_id"] == 999
+    assert metrics["capacity"]["max_in_flight"] == 8
+    assert metrics["capacity"]["active_slots_total"] == 4
+    assert metrics["capacity"]["free_slots"] == 4
+    assert metrics["capacity"]["pending_backlog"] == 2
+
+
+def test_projection_alert_rules_cover_design_thresholds():
+    """告警规则固定为设计 §14.3 的精确阈值。"""
+    expected_rules = (
+        "P0/P1 最老 pending 15 分钟警告、30 分钟严重",
+        "Work Actor P95 连续 15 分钟超过 20 秒警告",
+        "5 分钟锁超时率超过 2% 警告",
+        "15 分钟有效租约过期率超过 5% 警告",
+        "8 槽占满且 backlog 增长 10 分钟容量告警",
+        "有 backlog 且空槽超过 5 秒严重",
+        "排除同项目 P0 barrier 窗口后，P1 可运行却低于 7 槽超过 30 秒警告",
+        "维护游标两天未推进严重",
+    )
+    assert tuple(PROJECTION_ALERT_RULES.values()) == expected_rules
+
+
+def test_print_release_checklist_includes_projection_metrics_and_alert_rules(capsys):
+    report = {
+        "base_url": "http://test.invalid",
+        "local_preflight": {
+            "runtime_summary": {"app_env": "test"},
+            "adapter_registry": {
+                "registered_count": 0,
+                "registered_codes": [],
+                "credential_count_by_platform": {},
+            },
+            "preflight": {"infrastructure": {"dramatiq_broker": "stub"}},
+        },
+        "api_ready": None,
+        "api_ready_error": None,
+        "worker_queues": {"skipped": True, "reason": "test"},
+        "analytics_cache": {},
+        "work_tracking_metrics": {
+            "active_work_count": 0,
+            "due_total": 0,
+            "oldest_due_lag_seconds": 0,
+            "citation_hash_backfill_remaining": 0,
+            "orphan_alias_count": 0,
+            "alias_project_mismatch_count": 0,
+            "missing_submitted_alias_count": 0,
+        },
+        "projection_metrics": {
+            "run": {
+                "pending": 1,
+                "running": 2,
+                "retryable_failed": 1,
+                "terminal_failed": 1,
+                "oldest_pending_seconds": 2400,
+                "active_slots": 1,
+                "expired_lease": 1,
+                "lock_timeout_failed": 1,
+            },
+            "work": {
+                "pending": 1,
+                "running": 3,
+                "retryable_failed": 1,
+                "terminal_failed": 0,
+                "oldest_pending_seconds": 2500,
+                "active_slots_by_priority": {1: 1, 2: 1, 3: 1},
+                "expired_lease": 1,
+                "lock_timeout_failed": 1,
+            },
+            "barrier": {
+                "active_count": 1,
+                "max_wait_seconds": 2400,
+                "total_wait_seconds": 2400,
+            },
+            "maintenance": {
+                "cursor_lag_seconds": 259200,
+                "reconcile_watermark_at": None,
+                "last_maintenance_at": None,
+                "run_cursor_completed_at": None,
+                "work_cursor_id": None,
+            },
+            "capacity": {
+                "max_in_flight": 8,
+                "active_slots_total": 4,
+                "free_slots": 4,
+                "pending_backlog": 2,
+            },
+        },
+        "projection_alert_rules": PROJECTION_ALERT_RULES,
+        "provider_batch_metrics": {
+            "submitted": 0,
+            "processing": 0,
+            "completed": 0,
+            "failed": 0,
+            "poll_count_total": 0,
+            "poll_count_max": 0,
+        },
+        "agent_llm_metrics": {
+            "call_count": 0,
+            "by_status": {},
+            "failure_categories": {},
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0,
+            "duration_ms": summarize_duration_ms([]),
+        },
+        "blockers": [],
+        "warnings": [],
+    }
+
+    print_release_checklist(report)
+
+    output = capsys.readouterr().out
+    assert "[Work Citation Projection]" in output
+    assert "run.pending: 1" in output
+    assert "run.retryable_failed: 1" in output
+    assert "run.terminal_failed: 1" in output
+    assert "work.active_slots_by_priority: {1: 1, 2: 1, 3: 1}" in output
+    assert "barrier.active_count: 1" in output
+    assert "maintenance.cursor_lag_seconds: 259200" in output
+    assert "capacity.free_slots: 4" in output
+    assert "[Projection Alert Rules]" in output
+    for rule in PROJECTION_ALERT_RULES.values():
+        assert rule in output
 
 
 def test_run_api_full_test_script_exposes_release_flags():

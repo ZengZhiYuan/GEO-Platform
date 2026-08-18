@@ -24,6 +24,7 @@ from app.geo_monitoring.models import (
     WorkCitationDaily,
     WorkCitationEvent,
     WorkCitationProjectionState,
+    WorkCitationWorkProjectionState,
 )
 from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
 from app.geo_monitoring.services.metadata import resolve_display_source_type
@@ -222,6 +223,158 @@ def _completed_state_is_current(state, meta, current_timezone: str | None) -> bo
         fact_integrity_checked_at=meta["fact_integrity_checked_at"],
         project_timezone=current_timezone,
     )
+
+
+def _map_work_projection_status(
+    state: WorkCitationWorkProjectionState, has_snapshot: bool
+) -> str:
+    """设计 §13.1 状态映射：当前代完成→completed；失败区分 failed/failed_stale；
+    其余未完成状态有旧快照→stale，无快照→processing。"""
+    if state.completed_generation == state.requested_generation:
+        return _COMPLETED
+    if state.status == _FAILED:
+        return "failed_stale" if has_snapshot else "failed"
+    return _STALE if has_snapshot else "processing"
+
+
+def resolve_projection_coverage(
+    state: WorkCitationWorkProjectionState | None,
+    *,
+    period_start: datetime,
+    period_end: datetime,
+    run_scope: dict,
+    allow_partial: bool = False,
+) -> dict:
+    """作品级投影读状态 + 查询范围可信覆盖评估（设计 §13.1/§13.2）。
+
+    - ``has_snapshot`` 只看 ``completed_generation > 0``，绝不从事件行反推；
+    - ``coverage_start_at`` 来自最近成功 Work 初始化；
+    - ``coverage_through_at`` 取作品初始化完成上界与项目连续 Run 投影水位
+      （``run_scope["calculated_through"]``）共同确认的上界，在首个未完成/
+      非当前 Run 前停止；``window_start_at`` 不替代它；
+    - ``is_current`` 同时要求作品当前代完成且项目范围内无未完成/失配 Run；
+    - 查询越界且 ``allow_partial=false`` → ``summary_mode=null``（旧统计不伪装为零）；
+      ``allow_partial=true`` → ``summary_mode=partial`` 并返回实际
+      ``calculated_period``（绝不标记完整）。
+    """
+    if state is None:
+        return {
+            "status": "processing",
+            "operation": "rebuild",
+            "has_snapshot": False,
+            "is_current": False,
+            "is_complete": False,
+            "window_start_at": None,
+            "coverage_start_at": None,
+            "coverage_through_at": None,
+            "requested_at": None,
+            "completed_at": None,
+            "projected_event_count": None,
+            "error_code": None,
+            "summary_mode": "null",
+            "calculated_period": None,
+        }
+
+    has_snapshot = state.completed_generation > 0
+    status = _map_work_projection_status(state, has_snapshot)
+    is_current = (
+        state.completed_generation == state.requested_generation
+        and run_scope["status"] in (_COMPLETED, _EMPTY)
+    )
+
+    start_utc = _boundary_utc(period_start)
+    end_utc = _boundary_utc(period_end)
+    coverage_start_at = (
+        _aware(state.coverage_start_at)
+        if has_snapshot and state.coverage_start_at is not None
+        else None
+    )
+    work_completed_at = (
+        _aware(state.completed_at) if state.completed_at is not None else None
+    )
+    run_through = run_scope.get("calculated_through")
+    if coverage_start_at is not None and work_completed_at is not None:
+        bounds = [work_completed_at]
+        if run_through is not None:
+            bounds.append(_aware(run_through))
+        coverage_through_at = min(bounds)
+    else:
+        coverage_through_at = None
+
+    range_incomplete = False
+    if has_snapshot:
+        range_incomplete = (
+            start_utc < coverage_start_at
+            or (coverage_through_at is not None and end_utc > coverage_through_at)
+            or run_scope["status"] in (_PENDING, _STALE)
+        )
+    error_code = state.error_code
+    if range_incomplete:
+        error_code = "projection_range_incomplete"
+
+    summary_mode = "full"
+    calculated_period: dict | None = None
+    if not has_snapshot:
+        summary_mode = "null"
+    elif range_incomplete and not allow_partial:
+        summary_mode = "null"
+    elif range_incomplete:
+        calc_start = (
+            start_utc if coverage_start_at is None else max(start_utc, coverage_start_at)
+        )
+        calc_end = (
+            end_utc if coverage_through_at is None else min(end_utc, coverage_through_at)
+        )
+        if calc_start < calc_end:
+            summary_mode = "partial"
+            calculated_period = {
+                "start_at": _iso_utc(calc_start),
+                "end_at": _iso_utc(calc_end),
+                "start_dt": calc_start,
+                "end_dt": calc_end,
+            }
+        else:
+            # 零重叠（查询完全在覆盖前/后）：不返回完整区间统计，绝不回退 "full"
+            summary_mode = "null"
+
+    return {
+        "status": status,
+        "operation": state.operation,
+        "has_snapshot": has_snapshot,
+        "is_current": is_current,
+        "is_complete": not range_incomplete and has_snapshot,
+        "window_start_at": _iso_utc(state.window_start_at),
+        "coverage_start_at": _iso_utc(coverage_start_at),
+        "coverage_through_at": _iso_utc(coverage_through_at),
+        "requested_at": _iso_utc(state.requested_at),
+        "completed_at": (
+            _iso_utc(state.completed_at) if has_snapshot else None
+        ),
+        "projected_event_count": (
+            state.projected_event_count if has_snapshot else None
+        ),
+        "error_code": error_code,
+        "summary_mode": summary_mode,
+        "calculated_period": calculated_period,
+    }
+
+
+def serialize_work_projection_read(coverage: dict) -> dict:
+    """WorkProjectionRead 序列化；coverage 内部字段（summary_mode/calculated_period）不输出。"""
+    return {
+        "status": coverage["status"],
+        "operation": coverage["operation"],
+        "has_snapshot": coverage["has_snapshot"],
+        "is_current": coverage["is_current"],
+        "is_complete": coverage["is_complete"],
+        "window_start_at": coverage["window_start_at"],
+        "coverage_start_at": coverage["coverage_start_at"],
+        "coverage_through_at": coverage["coverage_through_at"],
+        "requested_at": coverage["requested_at"],
+        "completed_at": coverage["completed_at"],
+        "projected_event_count": coverage["projected_event_count"],
+        "error_code": coverage["error_code"],
+    }
 
 
 def serialize_projection_scope(scope: dict) -> dict:

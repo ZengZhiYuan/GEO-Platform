@@ -257,16 +257,8 @@ def _load_valid_cache(db: Session, domains: set[str]) -> dict[str, str]:
     return {row.domain: row.source_type for row in rows}
 
 
-def _load_official_domains(db: Session, run_id: int) -> set[str]:
-    project_id = db.execute(
-        select(MonitorRun.project_id).where(
-            MonitorRun.id == run_id,
-            MonitorRun.is_deleted.is_(False),
-        )
-    ).scalar_one_or_none()
-    if project_id is None:
-        return set()
-
+def _load_official_domains_by_project(db: Session, project_id: int) -> set[str]:
+    """加载项目与 active 品牌的官网域名（规范化后）。"""
     project_domain = db.execute(
         select(MonitorProject.official_domain).where(MonitorProject.id == project_id)
     ).scalar_one_or_none()
@@ -282,6 +274,18 @@ def _load_official_domains(db: Session, run_id: int) -> set[str]:
         if domain := normalize_domain(raw):
             domains.add(domain)
     return domains
+
+
+def _load_official_domains(db: Session, run_id: int) -> set[str]:
+    project_id = db.execute(
+        select(MonitorRun.project_id).where(
+            MonitorRun.id == run_id,
+            MonitorRun.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+    if project_id is None:
+        return set()
+    return _load_official_domains_by_project(db, project_id)
 
 
 def _matches_known_domain(domain: str, known: set[str]) -> bool:
@@ -309,6 +313,46 @@ def classify_domain_by_rule(domain: str, official_domains: set[str]) -> str | No
     if _matches_known_domain(domain, official_domains):
         return "enterprise_official"
     return None
+
+
+def resolve_source_types_for_domains(
+    db: Session,
+    project_id: int,
+    domains: set[str],
+) -> dict[str, tuple[str, str | None]]:
+    """批量解析域名分类（官方域名→缓存→规则→other）。
+
+    返回 domain -> (source_type, classifier_version)；classifier_version 仅缓存命中
+    时有值，官方域名/规则判定为 None。只读，不写缓存表。
+    缓存查询不按 classifier_version 过滤，仅过滤软删除（与链接检查回填口径一致）。
+    """
+    if not domains:
+        return {}
+    official = _load_official_domains_by_project(db, project_id)
+    cache_rows = db.execute(
+        select(DomainSourceType).where(
+            DomainSourceType.domain.in_(domains),
+            DomainSourceType.is_deleted.is_(False),
+        )
+    ).scalars()
+    cache_by_domain = {
+        row.domain: (row.source_type, row.classifier_version) for row in cache_rows
+    }
+
+    result: dict[str, tuple[str, str | None]] = {}
+    for domain in domains:
+        if _matches_known_domain(domain, official):
+            result[domain] = ("enterprise_official", None)
+            continue
+        if domain in cache_by_domain:
+            result[domain] = cache_by_domain[domain]
+            continue
+        rule_type = classify_domain_by_rule(domain, official)
+        if rule_type:
+            result[domain] = (rule_type, None)
+            continue
+        result[domain] = ("other", None)
+    return result
 
 
 def _split_batches(

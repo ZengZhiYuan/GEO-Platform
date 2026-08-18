@@ -75,8 +75,19 @@ services:
     command: >
       dramatiq app.worker.actors.work_tracking
       -Q work_tracking
-      --processes ${WORK_TRACKING_WORKER_PROCESSES:-1}
+      --processes ${WORK_TRACKING_WORKER_PROCESSES:-2}
       --threads ${WORK_TRACKING_WORKER_THREADS:-4}
+
+  worker-work-link-check:
+    <<: *backend-common
+    init: true
+    image: geo-platform-backend:${APP_IMAGE_TAG:-local}
+    build: *backend-build
+    command: >
+      dramatiq app.worker.actors.work_link_check
+      -Q work_link_check
+      --processes ${WORK_LINK_CHECK_WORKER_PROCESSES:-1}
+      --threads ${WORK_LINK_CHECK_WORKER_THREADS:-4}
 
   worker-analysis:
     <<: *backend-common

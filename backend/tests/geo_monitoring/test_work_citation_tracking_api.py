@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import inspect
 from io import BytesIO
 from pathlib import Path
@@ -22,6 +22,7 @@ from app.geo_monitoring.services import work_citation_tracking
 from app.geo_monitoring.models import (
     AIPlatform,
     Brand,
+    DomainSourceType,
     MonitorProject,
     MonitorRun,
     Prompt,
@@ -91,6 +92,30 @@ def test_mentioned_brand_identity_is_required_in_openapi(client) -> None:
     }
 
 
+def _xlsx_bytes(rows: list[tuple[str, str]]) -> bytes:
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.append(["文章链接", "文章标题"])
+    for url, title in rows:
+        sheet.append([url, title])
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def _upload_import_xlsx(client, project_id: int, rows: list[tuple[str, str]]):
+    return client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "works.xlsx",
+                _xlsx_bytes(rows),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+
+
 def _create_work(client, project_id: int, *, url: str, title: str = "测试文章") -> dict:
     response = client.post(
         f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
@@ -101,6 +126,137 @@ def _create_work(client, project_id: int, *, url: str, title: str = "测试文�
     assert body["code"] == 0, body
     assert body["data"]["created_count"] == 1
     return body["data"]["items"][0]
+
+
+def _seed_domain_source_type(db, *, domain: str, source_type: str) -> None:
+    from app.geo_monitoring.services.domain_source_types import CLASSIFIER_VERSION
+
+    db.add(
+        DomainSourceType(
+            domain=domain,
+            source_type=source_type,
+            classification_source="llm",
+            classifier_version=CLASSIFIER_VERSION,
+            model_name="test-model",
+            classified_at=datetime.now(timezone.utc),
+        )
+    )
+    db.commit()
+
+
+def test_batch_create_classifies_source_type_from_cache(
+    client, project_id, session_factory
+) -> None:
+    with session_factory() as db:
+        _seed_domain_source_type(db, domain="cached.example.com", source_type="news_media")
+    created = _create_work(client, project_id, url="https://cached.example.com/article")
+    assert created["source_type"] == "news_media"
+    assert created["source_type_label"] == "新闻/行业媒体"
+
+
+def test_batch_create_writes_classifier_version_from_cache(
+    client, project_id, session_factory
+) -> None:
+    with session_factory() as db:
+        _seed_domain_source_type(db, domain="cached.example.com", source_type="news_media")
+    _create_work(client, project_id, url="https://cached.example.com/article")
+    with session_factory() as db:
+        work = db.execute(
+            select(TrackedWork).where(TrackedWork.project_id == project_id)
+        ).scalar_one()
+        assert work.source_type == "news_media"
+        assert work.source_classifier_version is not None
+
+
+def test_batch_create_classifies_project_official_domain(
+    client, project_id, session_factory
+) -> None:
+    with session_factory() as db:
+        project = db.execute(
+            select(MonitorProject).where(MonitorProject.id == project_id)
+        ).scalar_one()
+        project.official_domain = "brand.example.com"
+        db.commit()
+    created = _create_work(client, project_id, url="https://brand.example.com/article")
+    assert created["source_type"] == "enterprise_official"
+    assert created["source_type_label"] == "企业/景区官网"
+
+
+def test_batch_create_classifies_rule_domain(client, project_id) -> None:
+    created = _create_work(client, project_id, url="https://www.bilibili.com/video/1")
+    assert created["source_type"] == "content_social"
+
+
+def test_batch_create_defaults_other_when_no_classification(
+    client, project_id
+) -> None:
+    created = _create_work(
+        client, project_id, url="https://unknown-example-xyz.com/article"
+    )
+    assert created["source_type"] == "other"
+
+
+def test_batch_create_ignores_soft_deleted_cache(
+    client, project_id, session_factory
+) -> None:
+    with session_factory() as db:
+        from app.geo_monitoring.services.domain_source_types import CLASSIFIER_VERSION
+
+        row = DomainSourceType(
+            domain="deleted.example.com",
+            source_type="news_media",
+            classification_source="llm",
+            classifier_version=CLASSIFIER_VERSION,
+            model_name="test-model",
+            classified_at=datetime.now(timezone.utc),
+        )
+        db.add(row)
+        db.flush()
+        row.is_deleted = True
+        db.commit()
+    created = _create_work(client, project_id, url="https://deleted.example.com/a")
+    assert created["source_type"] == "other"
+
+
+def test_batch_create_classifies_mixed_domains(
+    client, project_id, session_factory
+) -> None:
+    with session_factory() as db:
+        _seed_domain_source_type(db, domain="cached.example.com", source_type="news_media")
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {"title": "缓存命中", "url": "https://cached.example.com/a"},
+                {"title": "规则命中", "url": "https://bilibili.com/v"},
+                {"title": "未命中", "url": "https://unknown-example-xyz.com/c"},
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["data"]["created_count"] == 3
+    types = {
+        item["source_url"]: item["source_type"]
+        for item in body["data"]["items"]
+    }
+    assert types["https://cached.example.com/a"] == "news_media"
+    assert types["https://bilibili.com/v"] == "content_social"
+    assert types["https://unknown-example-xyz.com/c"] == "other"
+
+
+def test_import_classifies_source_type(client, project_id, session_factory) -> None:
+    with session_factory() as db:
+        _seed_domain_source_type(db, domain="cached.example.com", source_type="news_media")
+    response = _upload_import_xlsx(
+        client,
+        project_id,
+        [("https://cached.example.com/imported", "导入作品")],
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["data"]["created_count"] == 1
+    assert body["data"]["items"][0]["source_type"] == "news_media"
 
 
 def _create_project(
@@ -362,6 +518,109 @@ def _seed_citation_facts(
         db.commit()
 
 
+def _seed_works_citation_facts(
+    session_factory,
+    *,
+    project_id: int,
+    works: list[dict],
+) -> None:
+    """单 run 内为多个作品播种引用事实（作品列表排序测试用）。
+
+    works 每项: {"work_id": int, "url": str, "collected_times": list[datetime]}
+    每个 collected_time 生成一条引用该作品的 observation 与 1 条 citation。
+    每条 observation 独占一个 prompt（平台统一 qwen_web），满足
+    geo_observation 的 (run_id, prompt_id, platform_code) 唯一约束。
+    不播种品牌/RunBrandScope/ObservationBrand：列表与投影事件构造均不依赖。
+    """
+    total_observations = sum(len(work["collected_times"]) for work in works)
+    with session_factory() as db:
+        prompt_set = PromptSet(
+            project_id=project_id,
+            set_name="作品引用排序测试问题集",
+            version_no="v1",
+            status="active",
+            prompt_count=total_observations,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompts = [
+            Prompt(
+                prompt_set_id=prompt_set.id,
+                prompt_code=f"work-citation-sort-{index}",
+                prompt_text=f"排序测试问题 {index}",
+                prompt_type="generic",
+                enabled=True,
+                sort_order=index,
+            )
+            for index in range(total_observations)
+        ]
+        db.add_all(prompts)
+        db.flush()
+        run = MonitorRun(
+            run_no="WORK-CITATION-SORT-RUN-1",
+            project_id=project_id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            trigger_type="manual",
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            report_status="skipped",
+            collection_source="official",
+            platform_codes=["qwen_web"],
+            brand_scope_version="v1",
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="passed",
+            completed_at=datetime(2026, 8, 6, 12, 0, 0),
+            finished_at=datetime(2026, 8, 6, 12, 0, 0),
+        )
+        db.add(run)
+        db.flush()
+        prompt_index = 0
+        for work in works:
+            key = build_citation_url_match_key(work["url"])
+            assert key is not None
+            for collected_at in work["collected_times"]:
+                observation = Observation(
+                    id=next_segment_id(),
+                    project_id=project_id,
+                    run_id=run.id,
+                    prompt_id=prompts[prompt_index].id,
+                    platform_code="qwen_web",
+                    status="success",
+                    is_valid=True,
+                    contains_brand=True,
+                    raw_text="测试回答",
+                    normalized_text="测试回答",
+                    normalization_version=CURRENT_NORMALIZATION_VERSION,
+                    collected_at=collected_at,
+                )
+                prompt_index += 1
+                db.add(observation)
+                db.flush()
+                db.add(
+                    ObservationCitation(
+                        id=next_segment_id(),
+                        observation_id=observation.id,
+                        citation_no=1,
+                        title="测试文章",
+                        url=work["url"],
+                        domain="example.com",
+                        normalized_url=key.normalized_url,
+                        normalized_domain="example.com",
+                        url_match_version=key.version,
+                        url_match_hash=key.sha256,
+                        source_type="enterprise_official",
+                        site_name="示例官网",
+                        quoted_text="引用证据",
+                        is_citation=True,
+                    )
+                )
+        db.commit()
+
+
 def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) -> None:
     created = _create_work(
         client,
@@ -406,6 +665,30 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
     assert duplicate.json()["data"]["errors"][0]["reason"] == "duplicate_in_project"
 
 
+def test_batch_create_accepts_title_longer_than_255_characters(
+    client, project_id
+) -> None:
+    title = "长标题" * 130
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={"items": [{"title": title, "url": "https://example.com/long-title"}]},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["items"][0]["title"] == title
+
+
+def test_work_citation_openapi_does_not_publish_a_title_max_length(client) -> None:
+    schema = client.get("/openapi.json").json()["components"]["schemas"][
+        "TrackedWorkCreateInput"
+    ]
+
+    assert schema["properties"]["title"]["minLength"] == 1
+    assert "maxLength" not in schema["properties"]["title"]
+
+
 @pytest.mark.parametrize(
     ("method", "path", "kwargs"),
     [
@@ -434,6 +717,7 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
         ("get", "works/1", {}),
         ("get", "works/1/citations", {}),
         ("delete", "works/1", {}),
+        ("post", "works/1/projection/retry", {}),
     ],
 )
 def test_feature_flag_hides_all_citation_tracking_routes(
@@ -848,6 +1132,86 @@ def test_summary_list_detail_and_citations_use_observation_facts(
     )
 
 
+def test_works_list_sorts_by_last_cited_at_and_citation_count(
+    client, session_factory, project_id
+) -> None:
+    work_a = _create_work(
+        client, project_id, url="https://example.com/sort/a", title="作品甲"
+    )
+    work_b = _create_work(
+        client, project_id, url="https://example.com/sort/b", title="作品乙"
+    )
+    work_c = _create_work(
+        client, project_id, url="https://example.com/sort/c", title="未引用作品丙"
+    )
+    _seed_works_citation_facts(
+        session_factory,
+        project_id=project_id,
+        works=[
+            {
+                "work_id": work_a["id"],
+                "url": "https://example.com/sort/a",
+                "collected_times": [
+                    datetime(2026, 8, 5, 9, 30, 0),
+                    datetime(2026, 8, 6, 10, 15, 0),
+                ],
+            },
+            {
+                "work_id": work_b["id"],
+                "url": "https://example.com/sort/b",
+                "collected_times": [datetime(2026, 8, 6, 11, 0, 0)],
+            },
+        ],
+    )
+    common_params = {
+        "start_at": "2026-08-01T00:00:00+08:00",
+        "end_at": "2026-08-08T00:00:00+08:00",
+    }
+    base = f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works"
+
+    def _ids(**overrides) -> list[int]:
+        body = client.get(
+            base, params={**common_params, "page_size": 10, **overrides}
+        ).json()
+        assert body["code"] == 0, body
+        return [item["id"] for item in body["data"]["items"]]
+
+    # last_cited_at desc：乙(8/6 11:00) > 甲(8/6 10:15)，未引用丙最后
+    assert _ids(sort_by="last_cited_at", sort_order="desc") == [
+        work_b["id"],
+        work_a["id"],
+        work_c["id"],
+    ]
+    # last_cited_at asc：未引用丙仍最后（nullslast）
+    assert _ids(sort_by="last_cited_at", sort_order="asc") == [
+        work_a["id"],
+        work_b["id"],
+        work_c["id"],
+    ]
+    # citation_count desc：甲 2 次 > 乙 1 次 > 丙 0 次
+    assert _ids(sort_by="citation_count", sort_order="desc") == [
+        work_a["id"],
+        work_b["id"],
+        work_c["id"],
+    ]
+    # citation_count asc：0 次在前
+    assert _ids(sort_by="citation_count", sort_order="asc") == [
+        work_c["id"],
+        work_b["id"],
+        work_a["id"],
+    ]
+
+
+def test_works_list_rejects_unknown_sort_by(client, project_id) -> None:
+    response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+        params={"sort_by": "bogus", "page_size": 10},
+    )
+    # 校验错误按项目惯例返回 HTTP 200 + body code=422
+    assert response.status_code == 200
+    assert response.json()["code"] == 422
+
+
 def test_citation_evidence_orders_target_brand_before_ranked_competitors(
     client,
     project_id,
@@ -1055,7 +1419,9 @@ def test_downloaded_import_template_is_fixed_real_format_and_structurally_valid(
         )
     assert exc_info.value.code == 42215
     assert exc_info.value.data == {
-        "errors": [{"field": "file", "message": "导入文件没有作品数据"}]
+        "errors": [
+            {"field": "file", "reason": "empty_import", "message": "导入文件没有作品数据"}
+        ]
     }
 
 
@@ -1170,6 +1536,191 @@ def test_xlsx_import_accepts_more_than_manual_batch_limit(client, project_id) ->
     assert body["code"] == 0, body
     assert body["data"]["parsed_row_count"] == 101
     assert body["data"]["created_count"] == 101
+
+
+def test_parse_import_file_preserves_physical_excel_row_numbers() -> None:
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.append(["文章链接", "文章标题"])
+    sheet.append(["https://example.com/one", "第一篇"])
+    sheet.append(["", ""])
+    sheet.append(["https://example.com/two", "第二篇"])
+    output = BytesIO()
+    workbook.save(output)
+
+    rows = work_citation_files.parse_import_file(
+        output.getvalue(), filename="rows.xlsx"
+    )
+
+    assert [(row.row_no, row.title, row.url) for row in rows] == [
+        (2, "第一篇", "https://example.com/one"),
+        (4, "第二篇", "https://example.com/two"),
+    ]
+
+
+def test_import_parser_error_exposes_reason(client, project_id) -> None:
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.append(["文章链接", "文章标题"])
+    sheet["A2"] = "https://example.com/formula"
+    sheet["B2"] = '=CONCAT("不允许", "公式")'
+    output = BytesIO()
+    workbook.save(output)
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "formula.xlsx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+
+    error = response.json()["data"]["errors"][0]
+    assert error["field"] == "file"
+    assert error["reason"] == "formula_not_allowed"
+    assert error["message"] == "不允许公式单元格"
+
+
+def test_import_skips_file_and_project_duplicate_urls(client, project_id) -> None:
+    existing = _create_work(client, project_id, url="https://example.com/already")
+
+    response = _upload_import_xlsx(
+        client,
+        project_id,
+        [
+            ("https://EXAMPLE.com/new#fragment", "首次保留"),
+            ("https://example.com/new", "文件内重复"),
+            ("https://example.com/already", "库内重复"),
+            ("https://example.com/created", "新建作品"),
+        ],
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["parsed_row_count"] == 4
+    assert data["unique_row_count"] == 3
+    assert data["created_count"] == 2
+    assert data["skipped_count"] == 2
+    assert data["skipped_items"] == [
+        {
+            "row_no": 3,
+            "title": "文件内重复",
+            "url": "https://example.com/new",
+            "reason": "duplicate_in_file",
+            "message": "作品链接与文件第 2 行重复，已跳过",
+            "duplicate_of_row_no": 2,
+            "existing_work_id": None,
+        },
+        {
+            "row_no": 4,
+            "title": "库内重复",
+            "url": "https://example.com/already",
+            "reason": "duplicate_in_project",
+            "message": "作品链接已在当前项目追踪，未重复创建",
+            "duplicate_of_row_no": None,
+            "existing_work_id": existing["id"],
+        },
+    ]
+
+
+def test_import_with_only_project_duplicates_succeeds_without_creating_work(
+    client, project_id
+) -> None:
+    _create_work(client, project_id, url="https://example.com/existing-only")
+
+    response = _upload_import_xlsx(
+        client,
+        project_id,
+        [("https://example.com/existing-only", "已存在")],
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["created_count"] == 0
+    assert data["items"] == []
+    assert data["projection_pending_count"] == 0
+    assert data["link_check_queued"] is False
+    assert data["skipped_items"][0]["reason"] == "duplicate_in_project"
+
+
+def test_import_rechecks_concurrent_duplicate_and_creates_other_rows(
+    db, session_factory, project_id, monkeypatch
+) -> None:
+    from app.geo_monitoring.work_citation_schemas import TrackedWorkCreateInput
+
+    original_create_works = work_citation_tracking.create_works
+    injected = False
+
+    def create_with_one_competitor(database, target_project_id, items):
+        nonlocal injected
+        if not injected:
+            injected = True
+            with session_factory() as competitor_db:
+                original_create_works(
+                    competitor_db,
+                    target_project_id,
+                    [TrackedWorkCreateInput(title="竞争写入", url=items[0].url)],
+                )
+        return original_create_works(database, target_project_id, items)
+
+    monkeypatch.setattr(
+        work_citation_tracking, "create_works", create_with_one_competitor
+    )
+    result = work_citation_files.import_works(
+        db,
+        project_id,
+        content=_xlsx_bytes(
+            [
+                ("https://example.com/race-a", "A"),
+                ("https://example.com/race-b", "B"),
+            ]
+        ),
+        filename="race.xlsx",
+    )
+
+    assert result["created_count"] == 1
+    assert result["skipped_items"][0]["reason"] == "duplicate_in_project"
+    assert result["skipped_items"][0]["url"] == "https://example.com/race-a"
+
+
+def test_import_invalid_url_fails_atomically_with_physical_row(client, project_id) -> None:
+    response = _upload_import_xlsx(
+        client,
+        project_id,
+        [
+            ("not-a-valid-url", "无效链接"),
+            ("https://example.com/valid-b", "有效二"),
+        ],
+    )
+
+    body = response.json()
+    assert body["code"] == 42215, body
+    error = body["data"]["errors"][0]
+    assert error["row_no"] == 2
+    assert error["field"] == "url"
+    assert error["reason"] == "invalid_url"
+    assert error["message"] == "作品链接无效"
+
+    works = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works"
+    ).json()["data"]
+    assert works["total"] == 0
+
+
+def test_citation_tracking_openapi_exposes_import_dedup_fields(client) -> None:
+    schemas = client.get("/openapi.json").json()["components"]["schemas"]
+    import_result = schemas["TrackedWorkImportResult"]
+    assert import_result["properties"]["unique_row_count"]["type"] == "integer"
+    assert import_result["properties"]["skipped_count"]["type"] == "integer"
+    skipped_items = import_result["properties"]["skipped_items"]
+    assert skipped_items["type"] == "array"
+    skipped = schemas[skipped_items["items"]["$ref"].split("/")[-1]]
+    assert skipped["properties"]["duplicate_of_row_no"]["anyOf"][0]["type"] == "integer"
+    assert skipped["properties"]["existing_work_id"]["anyOf"][0]["type"] == "integer"
+    assert skipped["required"] == ["row_no", "title", "url", "reason", "message"]
 
 
 def test_export_contains_summary_and_citation_detail_sheets(
@@ -1430,3 +1981,314 @@ def test_eligible_events_applies_sql_limit_before_materializing(
         )
 
     assert len(events) == 1
+
+
+# ---------------------------------------------------------------------------
+# Task 6：作品导入/删除与投影状态的原子触发
+# ---------------------------------------------------------------------------
+
+
+def _enable_work_projection(monkeypatch) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
+    get_settings.cache_clear()
+
+
+def test_batch_create_returns_processing_projection_and_pending_count(
+    client, project_id, monkeypatch
+) -> None:
+    """批量创建每个 item 返回 projection.status=processing，批次响应带 pending 计数。"""
+    _enable_work_projection(monkeypatch)
+    try:
+        response = client.post(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+            json={
+                "items": [
+                    {"title": "批量作品甲", "url": "https://example.com/batch-proj/a"},
+                    {"title": "批量作品乙", "url": "https://example.com/batch-proj/b"},
+                ]
+            },
+        )
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    body = response.json()
+    assert body["code"] == 0, body
+    data = body["data"]
+    assert data["created_count"] == 2
+    assert data["projection_pending_count"] == 2
+    for item in data["items"]:
+        projection = item["projection"]
+        assert projection["status"] == "processing"
+        assert projection["operation"] == "rebuild"
+        assert projection["has_snapshot"] is False
+        assert projection["is_current"] is False
+        assert projection["is_complete"] is False
+        assert projection["coverage_start_at"] is None
+        assert projection["projected_event_count"] is None
+        assert projection["error_code"] is None
+
+
+def test_import_items_show_processing_and_projection_pending_count(
+    client, project_id, monkeypatch
+) -> None:
+    """导入每个 item 返回 projection.status=processing，批次响应带 pending 计数。"""
+    _enable_work_projection(monkeypatch)
+    output = BytesIO()
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "Sheet1"
+    sheet.append(["文章链接", "文章标题"])
+    sheet.append(["https://example.com/import-proj/1", "导入作品一"])
+    sheet.append(["https://example.com/import-proj/2", "导入作品二"])
+    book.save(output)
+    try:
+        response = client.post(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+            files={
+                "file": (
+                    "import-proj.xlsx",
+                    output.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    body = response.json()
+    assert body["code"] == 0, body
+    data = body["data"]
+    assert data["parsed_row_count"] == 2
+    assert data["created_count"] == 2
+    assert data["projection_pending_count"] == 2
+    for item in data["items"]:
+        assert item["projection"]["status"] == "processing"
+        assert item["projection"]["has_snapshot"] is False
+        assert item["projection"]["is_complete"] is False
+
+
+def test_import_300_works_creates_projection_states_atomically(
+    db, project_id, monkeypatch
+) -> None:
+    """300 件导入在单次事务内为每件作品创建 generation=1/P1/new_work WorkState。"""
+    from datetime import timedelta, timezone
+
+    from freezegun import freeze_time
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from app.core.timezone import from_store
+    from app.geo_monitoring.models import WorkCitationWorkProjectionState
+    from app.geo_monitoring.work_citation_schemas import TrackedWorkCreateInput
+
+    _enable_work_projection(monkeypatch)
+    frozen = datetime(2026, 8, 16, 6, 0, 0, tzinfo=timezone.utc)
+    commits: list[int] = []
+
+    def _after_commit(_session) -> None:
+        commits.append(1)
+
+    event.listen(Session, "after_commit", _after_commit)
+    try:
+        with freeze_time("2026-08-16T06:00:00+00:00"):
+            items = [
+                TrackedWorkCreateInput(
+                    title=f"批量作品 {index}",
+                    url=f"https://example.com/bulk/{index}",
+                )
+                for index in range(300)
+            ]
+            result = work_citation_tracking.create_works(db, project_id, items)
+            assert result["created_count"] == 300
+            states = list(
+                db.execute(
+                    select(WorkCitationWorkProjectionState).where(
+                        WorkCitationWorkProjectionState.project_id == project_id
+                    )
+                ).scalars()
+            )
+            assert len(states) == 300
+            for state in states:
+                assert state.requested_generation == 1
+                assert state.priority == 1
+                assert state.request_reason == "new_work"
+                assert state.operation == "rebuild"
+                assert state.status == "pending"
+                assert state.completed_generation == 0
+                assert state.dispatch_token is None
+                assert from_store(state.requested_at) == frozen
+                assert from_store(state.dispatch_not_before) == frozen + timedelta(
+                    seconds=120
+                )
+                assert from_store(state.window_start_at) == frozen - timedelta(days=30)
+    finally:
+        event.remove(Session, "after_commit", _after_commit)
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+    # 全部作品、别名与状态必须由同一事务提交
+    assert commits == [1]
+
+
+def test_import_broker_kick_failure_keeps_works_and_state_dispatcher_recoverable(
+    db, session_factory, project_id, monkeypatch
+) -> None:
+    """Broker 唤醒失败不影响作品创建；防抖到期后 Dispatcher 可从状态表恢复。"""
+    from datetime import timedelta, timezone
+
+    from freezegun import freeze_time
+
+    from app.geo_monitoring.models import WorkCitationWorkProjectionState
+    from app.geo_monitoring.services.work_citation_projection_dispatch import (
+        dispatch_available_projection_tasks,
+    )
+    from app.geo_monitoring.work_citation_schemas import TrackedWorkCreateInput
+
+    _enable_work_projection(monkeypatch)
+
+    def _broker_down():
+        raise RuntimeError("broker unavailable")
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.work_citation_projection_dispatch."
+        "kick_work_citation_projection_dispatch",
+        _broker_down,
+    )
+    frozen = datetime(2026, 8, 16, 6, 0, 0, tzinfo=timezone.utc)
+    with freeze_time("2026-08-16T06:00:00+00:00"):
+        result = work_citation_tracking.create_works(
+            db,
+            project_id,
+            [
+                TrackedWorkCreateInput(
+                    title="唤醒失败作品", url="https://example.com/kick-fail/1"
+                )
+            ],
+        )
+        work_id = result["items"][0]["work_id"]
+        # 创建未受影响，状态仍 pending 且未被消耗尝试次数
+        state = db.execute(
+            select(WorkCitationWorkProjectionState).where(
+                WorkCitationWorkProjectionState.work_id == work_id
+            )
+        ).scalar_one()
+        assert state.status == "pending"
+        assert state.attempt_count == 0
+
+        sent: list[tuple[int, int, str]] = []
+
+        def work_sender(claimed_work_id: int, generation: int, token: str) -> None:
+            sent.append((claimed_work_id, generation, token))
+
+        claimed = dispatch_available_projection_tasks(
+            session_factory,
+            run_sender=lambda *args: None,
+            work_sender=work_sender,
+            now=frozen + timedelta(seconds=121),
+        )
+    assert claimed == 1
+    assert len(sent) == 1
+    assert sent[0][0] == work_id
+    assert sent[0][1] == 1
+    db.refresh(state)
+    assert state.status == "dispatched"
+    assert state.dispatch_token == sent[0][2]
+
+
+def test_delete_locks_work_row_writes_higher_generation_purge_recoverable_after_kick_failure(
+    db, session_factory, project_id, monkeypatch
+) -> None:
+    """删除先锁作品行，同事务写更高代 purge（P2）；无直接无 token Actor 发送。"""
+    from datetime import timedelta, timezone
+
+    from freezegun import freeze_time
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from app.core.timezone import from_store
+    from app.geo_monitoring.models import WorkCitationWorkProjectionState
+    from app.geo_monitoring.services.work_citation_projection_dispatch import (
+        dispatch_available_projection_tasks,
+    )
+    from app.geo_monitoring.work_citation_schemas import TrackedWorkCreateInput
+
+    _enable_work_projection(monkeypatch)
+    frozen = datetime(2026, 8, 16, 6, 0, 0, tzinfo=timezone.utc)
+    with freeze_time("2026-08-16T06:00:00+00:00"):
+        created = work_citation_tracking.create_works(
+            db,
+            project_id,
+            [
+                TrackedWorkCreateInput(
+                    title="待清理作品", url="https://example.com/delete-purge/1"
+                )
+            ],
+        )
+        work_id = created["items"][0]["work_id"]
+        first_state = db.execute(
+            select(WorkCitationWorkProjectionState).where(
+                WorkCitationWorkProjectionState.work_id == work_id
+            )
+        ).scalar_one()
+        assert first_state.requested_generation == 1
+
+        locked: list[bool] = []
+
+        def _capture_row_lock(orm_state) -> None:
+            if getattr(orm_state.statement, "_for_update_arg", None) is not None:
+                locked.append(True)
+
+        event.listen(Session, "do_orm_execute", _capture_row_lock)
+        try:
+
+            def _broker_down():
+                raise RuntimeError("broker unavailable")
+
+            monkeypatch.setattr(
+                "app.geo_monitoring.services.work_citation_projection_dispatch."
+                "kick_work_citation_projection_dispatch",
+                _broker_down,
+            )
+            work_citation_tracking.delete_work(db, project_id, work_id)
+        finally:
+            event.remove(Session, "do_orm_execute", _capture_row_lock)
+
+        # 删除路径必须先以 FOR UPDATE 锁定作品行（§7.2/§7.3）
+        assert locked, "delete_work 必须先 SELECT ... FOR UPDATE 锁定作品行"
+
+        purge_state = db.execute(
+            select(WorkCitationWorkProjectionState).where(
+                WorkCitationWorkProjectionState.work_id == work_id
+            )
+        ).scalar_one()
+        assert purge_state.requested_generation == 2
+        assert purge_state.operation == "purge"
+        assert purge_state.request_reason == "delete"
+        assert purge_state.priority == 2
+        assert purge_state.status == "pending"
+        assert purge_state.dispatch_token is None
+        # purge 立即可派发（非 new_work 原因缺省即为请求时刻）
+        assert from_store(purge_state.dispatch_not_before) == frozen
+
+        sent: list[tuple[int, int, str]] = []
+
+        def work_sender(claimed_work_id: int, generation: int, token: str) -> None:
+            sent.append((claimed_work_id, generation, token))
+
+        claimed = dispatch_available_projection_tasks(
+            session_factory,
+            run_sender=lambda *args: None,
+            work_sender=work_sender,
+            now=frozen + timedelta(seconds=1),
+        )
+    # 即使即时 kick 失败，purge 仍由 Dispatcher 以 generation + token 投递
+    assert claimed == 1
+    assert sent == [(work_id, 2, sent[0][2])]
+    db.refresh(purge_state)
+    assert purge_state.status == "dispatched"
