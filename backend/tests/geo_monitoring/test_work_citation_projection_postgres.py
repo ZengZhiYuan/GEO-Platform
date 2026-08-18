@@ -163,6 +163,50 @@ def test_pg_different_work_ids_commit_in_parallel():
 
 
 @pytest.mark.integration
+def test_pg_work_projection_keeps_legacy_null_tenant_events():
+    """历史空租户作品有引用时，PG 暂存重建仍发布事件与日桶。"""
+    url = _pg_engine_url()
+    if not url:
+        pytest.skip("未配置 MIGRATION_TEST_DATABASE_URL，跳过 PostgreSQL 空租户投影契约")
+    factory, _engine = _pg_factory(url)
+    seeded = _pg_seed_single_work_run(factory)
+    work_id = seeded["work_id"]
+
+    # 模拟 tenant_id 尚未回填的历史作品及其别名；二者为空才能命中空值安全关联。
+    with factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        alias = db.execute(
+            select(TrackedWorkUrlAlias).where(TrackedWorkUrlAlias.work_id == work_id)
+        ).scalar_one()
+        work.tenant_id = None
+        alias.tenant_id = None
+        db.commit()
+
+    claim = _pg_freeze_work_claim(
+        factory,
+        work_id,
+        token="pg-null-tenant",
+        operation="rebuild",
+        window_start_at=_WINDOW_START,
+        requested_at=_WINDOW_END,
+    )
+
+    assert replace_work_projection_claim(factory, claim) == 1
+
+    with factory() as db:
+        event = db.execute(
+            select(WorkCitationEvent).where(WorkCitationEvent.work_id == work_id)
+        ).scalar_one()
+        daily = db.execute(
+            select(WorkCitationDaily).where(WorkCitationDaily.work_id == work_id)
+        ).scalar_one()
+        assert event.tenant_id is None
+        assert daily.tenant_id is None
+        assert _work_state(db, work_id).status == "completed"
+
+
+@pytest.mark.integration
 def test_pg_same_work_id_strictly_serializes_and_final_generation_correct(monkeypatch):
     """同作品：行锁被占用时 claim 等至锁超时；释放后旧代 claim 无权完成新代。"""
     url = _pg_engine_url()
