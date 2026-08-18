@@ -147,6 +147,27 @@ def list_materials(
     return items, total
 
 
+# 文章生成：目标品牌下 ready/used 且已有解析正文的素材（按 id 升序）
+def list_generation_materials(
+    db: Session, *, project_id: int, brand_id: int
+) -> list[BrandMaterial]:
+    return list(
+        db.execute(
+            select(BrandMaterial)
+            .where(
+                BrandMaterial.project_id == project_id,
+                BrandMaterial.brand_id == brand_id,
+                BrandMaterial.status.in_(("ready", "used")),
+                BrandMaterial.parsed_content.is_not(None),
+                BrandMaterial.is_deleted.is_(False),
+            )
+            .order_by(BrandMaterial.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+
 # 创建素材记录
 def create_material(db: Session, **fields) -> BrandMaterial:
     row = BrandMaterial(**fields)

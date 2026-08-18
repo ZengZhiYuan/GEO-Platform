@@ -8,14 +8,17 @@ Agent LLM 调用统计，以及 analytics cache 脱敏连接状态。
 from __future__ import annotations
 
 import statistics
+from datetime import datetime
 from typing import Any
 
 import httpx
 
 from app.core.config import Settings
 from app.core.readiness import check_analytics_cache_ready
+from app.core.timezone import now_store
 from app.geo_monitoring.adapters.registry import build_adapter_registry
-from app.geo_monitoring.models import ProviderBatch
+from app.geo_monitoring.models import ProviderBatch, TrackedWork, TrackedWorkUrlAlias
+from app.geo_monitoring.observation_models import ObservationCitation
 from app.geo_monitoring.services.analysis import AgentExecution
 from app.geo_monitoring.services.analytics_cache import redacted_analytics_cache_target
 from app.geo_monitoring.services.collection import build_credential_key_pool
@@ -23,7 +26,16 @@ from app.geo_monitoring.services.platforms import MOLIZHISHU_PLATFORM_MAPPINGS
 from smoke_preflight import build_preflight_report
 
 DRAMATIQ_NAMESPACE = "dramatiq"
-DRAMATIQ_QUEUE_NAMES = ("collection", "analysis", "report", "analytics_cache")
+DRAMATIQ_QUEUE_NAMES = (
+    "collection",
+    "work_tracking",
+    "analysis",
+    "report",
+    "analytics_cache",
+    "optimization_analysis",
+    "skeleton_analysis",
+    "article_generation",
+)
 
 
 def _redis_client_from_url(redis_url: str):
@@ -212,6 +224,112 @@ def aggregate_provider_batch_metrics(db) -> dict[str, Any]:
     }
 
 
+def aggregate_work_tracking_metrics(
+    db,
+    *,
+    now: datetime,
+) -> dict[str, int]:
+    """聚合作品库存、到期积压/延迟和引用哈希回填余量。"""
+    from sqlalchemy import func, or_, select
+    from sqlalchemy.orm import aliased
+
+    active_condition = TrackedWork.is_deleted.is_(False)
+    due_condition = or_(
+        TrackedWork.next_check_at.is_(None),
+        TrackedWork.next_check_at <= now,
+    )
+    active_work_count = int(
+        db.scalar(
+            select(func.count()).select_from(TrackedWork).where(active_condition)
+        )
+        or 0
+    )
+    due_total = int(
+        db.scalar(
+            select(func.count())
+            .select_from(TrackedWork)
+            .where(active_condition, due_condition)
+        )
+        or 0
+    )
+    oldest_due_at = db.scalar(
+        select(func.min(func.coalesce(TrackedWork.next_check_at, TrackedWork.created_at)))
+        .select_from(TrackedWork)
+        .where(active_condition, due_condition)
+    )
+    oldest_due_lag_seconds = 0
+    if oldest_due_at is not None:
+        oldest_due_lag_seconds = max(0, int((now - oldest_due_at).total_seconds()))
+    citation_hash_backfill_remaining = int(
+        db.scalar(
+            select(func.count())
+            .select_from(ObservationCitation)
+            .where(
+                ObservationCitation.is_citation.is_(True),
+                or_(
+                    ObservationCitation.normalized_url.is_not(None),
+                    ObservationCitation.url.is_not(None),
+                ),
+                ObservationCitation.url_match_hash.is_(None),
+            )
+        )
+        or 0
+    )
+    joined_work = aliased(TrackedWork)
+    orphan_alias_count = int(
+        db.scalar(
+            select(func.count())
+            .select_from(TrackedWorkUrlAlias)
+            .outerjoin(joined_work, joined_work.id == TrackedWorkUrlAlias.work_id)
+            .where(
+                TrackedWorkUrlAlias.is_deleted.is_(False),
+                or_(joined_work.id.is_(None), joined_work.is_deleted.is_(True)),
+            )
+        )
+        or 0
+    )
+    alias_project_mismatch_count = int(
+        db.scalar(
+            select(func.count())
+            .select_from(TrackedWorkUrlAlias)
+            .join(joined_work, joined_work.id == TrackedWorkUrlAlias.work_id)
+            .where(TrackedWorkUrlAlias.project_id != joined_work.project_id)
+        )
+        or 0
+    )
+    submitted_alias_exists = (
+        select(1)
+        .select_from(TrackedWorkUrlAlias)
+        .where(
+            TrackedWorkUrlAlias.work_id == TrackedWork.id,
+            TrackedWorkUrlAlias.project_id == TrackedWork.project_id,
+            TrackedWorkUrlAlias.alias_type == "submitted",
+            TrackedWorkUrlAlias.is_deleted.is_(False),
+        )
+        .exists()
+    )
+    missing_submitted_alias_count = int(
+        db.scalar(
+            select(func.count())
+            .select_from(TrackedWork)
+            .where(
+                TrackedWork.is_deleted.is_(False),
+                ~submitted_alias_exists,
+            )
+        )
+        or 0
+    )
+    return {
+        "active_work_count": active_work_count,
+        "due_total": due_total,
+        "oldest_due_lag_seconds": oldest_due_lag_seconds,
+        "citation_hash_backfill_remaining": citation_hash_backfill_remaining,
+        "orphan_alias_count": orphan_alias_count,
+        "alias_project_mismatch_count": alias_project_mismatch_count,
+        "missing_submitted_alias_count": missing_submitted_alias_count,
+    }
+
+
 def summarize_duration_ms(values: list[float]) -> dict[str, float | int | None]:
     if not values:
         return {"count": 0, "min": None, "max": None, "avg": None, "p50": None, "p95": None}
@@ -320,11 +438,29 @@ def build_release_checklist(
         "completion_tokens_total": 0,
         "duration_ms": summarize_duration_ms([]),
     }
+    work_tracking: dict[str, int] = {
+        "active_work_count": 0,
+        "due_total": 0,
+        "oldest_due_lag_seconds": 0,
+        "citation_hash_backfill_remaining": 0,
+        "orphan_alias_count": 0,
+        "alias_project_mismatch_count": 0,
+        "missing_submitted_alias_count": 0,
+    }
     db_error: str | None = None
     try:
         with db_session_factory() as db:
             provider_batch = aggregate_provider_batch_metrics(db)
             agent_llm = aggregate_agent_llm_metrics(db)
+            work_tracking = aggregate_work_tracking_metrics(db, now=now_store())
+            for metric_name, label in (
+                ("orphan_alias_count", "作品 URL 别名孤儿"),
+                ("alias_project_mismatch_count", "作品 URL 别名项目错配"),
+                ("missing_submitted_alias_count", "作品缺少 submitted 别名"),
+            ):
+                count = work_tracking[metric_name]
+                if count:
+                    warnings.append(f"{label}: {count}")
     except Exception as exc:  # noqa: BLE001
         db_error = str(exc)
         warnings.append(f"DB 指标聚合失败: {db_error}")
@@ -346,6 +482,7 @@ def build_release_checklist(
         "analytics_cache": analytics_cache,
         "provider_batch_metrics": provider_batch,
         "agent_llm_metrics": agent_llm,
+        "work_tracking_metrics": work_tracking,
         "db_metrics_error": db_error,
         "warnings": warnings,
         "blockers": blockers,
@@ -411,6 +548,29 @@ def print_release_checklist(report: dict[str, Any]) -> None:
     )
     if analytics.get("queue_skipped"):
         print(f"  queue_skipped: {analytics.get('queue_skip_reason')}")
+    print("")
+
+    work_tracking = report["work_tracking_metrics"]
+    print("[Work Citation Tracking]")
+    print(f"  active_work_count: {work_tracking['active_work_count']}")
+    print(f"  due_total: {work_tracking['due_total']}")
+    print(
+        "  oldest_due_lag_seconds: "
+        f"{work_tracking['oldest_due_lag_seconds']}"
+    )
+    print(
+        "  citation_hash_backfill_remaining: "
+        f"{work_tracking['citation_hash_backfill_remaining']}"
+    )
+    print(f"  orphan_alias_count: {work_tracking['orphan_alias_count']}")
+    print(
+        "  alias_project_mismatch_count: "
+        f"{work_tracking['alias_project_mismatch_count']}"
+    )
+    print(
+        "  missing_submitted_alias_count: "
+        f"{work_tracking['missing_submitted_alias_count']}"
+    )
     print("")
 
     batch = report["provider_batch_metrics"]

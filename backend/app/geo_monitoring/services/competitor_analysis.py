@@ -659,6 +659,7 @@ def get_competitor_analysis(
     run_id: int | None = None,
     run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
+    prompt_ids: Collection[int] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     brand_scope: str = "top5",
@@ -677,6 +678,7 @@ def get_competitor_analysis(
         run_id=run_id,
         run_ids=run_ids,
         platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
         start_at=start_at,
         end_at=end_at,
     )

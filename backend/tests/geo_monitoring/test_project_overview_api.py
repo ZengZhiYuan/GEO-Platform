@@ -254,11 +254,11 @@ def test_project_overview_last_updated_at_prefers_run_completed_at(
 def test_project_overview_last_updated_at_falls_back_to_project_updated_at(
     client, session_factory
 ):
-    response = client.post(
-        "/api/geo-monitoring/projects",
-        json={"project_name": "无运行项目", "industry": "文旅"},
-    )
-    project_id = response.json()["data"]["id"]
+    with session_factory() as db:
+        project = MonitorProject(project_name="无运行项目", status="active")
+        db.add(project)
+        db.commit()
+        project_id = project.id
 
     card = next(
         item
@@ -463,13 +463,11 @@ def test_delete_check_reports_related_counts(client, session_factory):
 
 
 def test_delete_check_schedule_only_project_can_still_delete(client, session_factory):
-    response = client.post(
-        "/api/geo-monitoring/projects",
-        json={"project_name": "仅有调度项目", "industry": "文旅"},
-    )
-    project_id = response.json()["data"]["id"]
-
     with session_factory() as db:
+        project = MonitorProject(project_name="仅有调度项目", status="active")
+        db.add(project)
+        db.flush()
+        project_id = project.id
         db.add(
             MonitorSchedule(
                 project_id=project_id,
@@ -485,8 +483,8 @@ def test_delete_check_schedule_only_project_can_still_delete(client, session_fac
     ).json()["data"]
 
     assert data["run_count"] == 0
-    # 项目经 API 创建后自动获得 2 个默认调度，加上本测试手工新增的 1 个，共 3 个
-    assert data["schedule_count"] == 3
+    # 项目不再自动生成默认调度；列表只包含本测试手工新增的 1 个
+    assert data["schedule_count"] == 1
     assert data["can_delete"] is True
     assert data["blocking_reasons"] == []
 
@@ -529,18 +527,18 @@ def test_project_options_matches_project_list_total(client, session_factory):
 
 
 def test_delete_check_allows_clean_project(client, session_factory):
-    response = client.post(
-        "/api/geo-monitoring/projects",
-        json={"project_name": "可删除项目", "industry": "文旅"},
-    )
-    project_id = response.json()["data"]["id"]
+    with session_factory() as db:
+        project = MonitorProject(project_name="可删除项目", status="active")
+        db.add(project)
+        db.commit()
+        project_id = project.id
 
     check = client.get(f"/api/geo-monitoring/projects/{project_id}/delete-check")
     data = check.json()["data"]
 
     assert data["run_count"] == 0
     assert data["report_count"] == 0
-    # 项目经 API 创建后自动获得 2 个默认调度；调度不阻断删除，can_delete 仍为 True
-    assert data["schedule_count"] == 2
+    # 项目不再自动生成默认调度；调度不阻断删除，can_delete 仍为 True
+    assert data["schedule_count"] == 0
     assert data["can_delete"] is True
     assert data["blocking_reasons"] == []

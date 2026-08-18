@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
-from app.geo_monitoring.models import Prompt
+from app.geo_monitoring.models import CoreKeyword, Prompt
 from app.geo_monitoring.observation_models import (
     MAX_FACT_ID,
     MIN_FACT_ID,
@@ -19,6 +19,7 @@ from app.geo_monitoring.observation_models import (
     ObservationCitation,
     RunBrandScope,
 )
+from app.geo_monitoring.repositories import core_keywords as core_keyword_repo
 from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.repositories import runs as run_repo
 from app.geo_monitoring.schemas import (
@@ -243,6 +244,7 @@ def serialize_observation_answer_detail(
     children: ObservationChildren,
     *,
     prompt: Prompt,
+    core_keyword: CoreKeyword | None = None,
 ) -> AnswerDetailRead:
     metadata = build_answer_metadata_fields(observation.raw_response_json)
     reasoning_content = observation.reasoning_content
@@ -286,6 +288,8 @@ def serialize_observation_answer_detail(
         prompt_text=prompt.prompt_text,
         prompt_type=prompt.prompt_type,
         prompt_type_label=resolve_prompt_type_label(prompt.prompt_type),
+        core_keyword_id=core_keyword.id if core_keyword is not None else None,
+        core_keyword=core_keyword.keyword if core_keyword is not None else None,
         reasoning_text=reasoning_text,
         reasoning_summary=reasoning_summary,
         reasoning_content=reasoning_content,
@@ -355,8 +359,18 @@ def get_answer_detail(db: Session, answer_id: int) -> AnswerDetailRead:
     prompt = _load_prompts_by_ids(db, {observation.prompt_id}).get(observation.prompt_id)
     if prompt is None:
         raise BusinessException(message="监测问题不存在", code=40400)
+    keywords_by_id = {
+        keyword.id: keyword
+        for keyword in core_keyword_repo.list_by_ids(
+            db,
+            [prompt.core_keyword_id] if prompt.core_keyword_id is not None else [],
+        )
+    }
     return serialize_observation_answer_detail(
-        observation, children[observation.id], prompt=prompt
+        observation,
+        children[observation.id],
+        prompt=prompt,
+        core_keyword=keywords_by_id.get(prompt.core_keyword_id),
     )
 
 
@@ -412,6 +426,17 @@ def list_answer_details(db: Session, answer_ids: list[int]) -> list[AnswerDetail
     prompts_by_id = _load_prompts_by_ids(
         db, {by_id[oid].prompt_id for oid in eligible_ids if oid in by_id}
     )
+    keywords_by_id = {
+        keyword.id: keyword
+        for keyword in core_keyword_repo.list_by_ids(
+            db,
+            [
+                prompt.core_keyword_id
+                for prompt in prompts_by_id.values()
+                if prompt.core_keyword_id is not None
+            ],
+        )
+    }
 
     items: list[AnswerDetailRead] = []
     for answer_id in ordered_unique:
@@ -423,7 +448,10 @@ def list_answer_details(db: Session, answer_ids: list[int]) -> list[AnswerDetail
             continue
         items.append(
             serialize_observation_answer_detail(
-                observation, children[observation.id], prompt=prompt
+                observation,
+                children[observation.id],
+                prompt=prompt,
+                core_keyword=keywords_by_id.get(prompt.core_keyword_id),
             )
         )
     if not items:

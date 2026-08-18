@@ -175,12 +175,22 @@ def test_unconfigured_agent_llm_client_returns_failure_without_network():
     client = UnconfiguredAgentLLMClient(missing_fields=("AGENT_LLM_API_KEY",))
     from app.geo_monitoring.agents.schemas import RecommendationIntentOutput
 
+    from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
+
     request = AgentLLMRequest(
         template_key="classify_recommendation",
         variables={"answer_text": "test", "platform_code": "qwen"},
         output_schema=RecommendationIntentOutput,
         agent_code="classify_recommendation",
         request_id="req-unconfigured",
+        failure_context=LLMCallContext.new(
+            source=LLMFailureSource.GEO_MONITORING_ANALYSIS,
+            operation="classify_recommendation",
+            biz_type="monitor_run",
+            biz_id="1",
+            run_id=1,
+            platform_code="qwen",
+        ),
         run_id=1,
         platform_code="qwen",
     )

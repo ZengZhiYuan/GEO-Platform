@@ -37,6 +37,7 @@ from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.repositories.brand_facts import BrandFactInput
 from app.geo_monitoring.repositories.observations import ANALYSIS_STATE_UNSEEN
 from app.geo_monitoring.services.brand_matcher import match_brand_text
+from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
 
 # Run 级预加载的 AnalysisState 候选键（analyzer_code, observation_id）→ 行或 None（确认不存在）
 AnalysisStatesByKey = dict[tuple[str, int], Any]
@@ -159,25 +160,30 @@ def build_citation_rows(
     if not classified:
         return []
     ids = next_segment_ids(len(classified))
-    return [
-        ObservationCitation(
+    rows: list[ObservationCitation] = []
+    for fact_id, item in zip(ids, classified, strict=True):
+        match_key = build_citation_url_match_key(item.normalized_url or item.url)
+        rows.append(ObservationCitation(
             id=fact_id,
             observation_id=observation_id,
             citation_no=item.citation_no,
             title=item.title,
             url=item.url,
             domain=item.domain,
-            normalized_url=item.normalized_url,
+            normalized_url=(
+                match_key.normalized_url if match_key else item.normalized_url
+            ),
             normalized_domain=item.normalized_domain,
+            url_match_version=match_key.version if match_key else None,
+            url_match_hash=match_key.sha256 if match_key else None,
             source_type=item.source_type,
             classifier_version=classifier_version,
             quoted_text=item.quoted_text,
             site_name=item.site_name,
             icon_url=item.icon_url,
             is_citation=item.is_citation,
-        )
-        for fact_id, item in zip(ids, classified, strict=True)
-    ]
+        ))
+    return rows
 
 
 def normalize_observation_citations(

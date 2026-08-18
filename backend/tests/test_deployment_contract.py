@@ -11,6 +11,7 @@ def read_root_file(name: str) -> str:
 
 CORE_BACKGROUND_SERVICES = (
     "worker-collection",
+    "worker-work-tracking",
     "worker-analysis",
     "worker-report",
     "scheduler",
@@ -31,6 +32,7 @@ def assert_background_restarts_are_required(jenkinsfile: str, deploy_stage: str)
 
     assert "restartServices" in deploy_stage
     assert "worker-analytics-cache" in deploy_stage
+    assert "worker-geo-generate" in deploy_stage
     assert "RESTART_BACKGROUND_SERVICES" in deploy_stage
     assert "check_no_running_geo_tasks" in deploy_stage
     assert "docker compose stop $RESTART_BACKGROUND_SERVICES" in deploy_stage
@@ -39,8 +41,8 @@ def assert_background_restarts_are_required(jenkinsfile: str, deploy_stage: str)
 
 
 def assert_running_task_guard_queries_active_work(deploy_stage: str) -> None:
+    # Jenkins 守卫查询活跃 MonitorRun 阶段状态（事实模型下不再查 geo_observation.status）。
     for snippet in (
-        "geo_observation WHERE status = 'running'",
         "geo_monitor_run WHERE collection_status = 'running'",
         "geo_monitor_run WHERE analysis_status = 'running'",
         "geo_monitor_run WHERE report_status = 'running'",
@@ -70,15 +72,19 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     for service_name in (
         "api:",
         "worker-collection:",
+        "worker-work-tracking:",
         "worker-analysis:",
         "worker-report:",
         "worker-analytics-cache:",
+        "worker-geo-generate:",
         "scheduler:",
     ):
         assert service_name in compose
 
     assert "  worker:" not in compose
-    assert compose.count("image: geo-platform-backend") == 6
+    assert "worker-optimization-analysis:" not in compose
+    assert "worker-skeleton-analysis:" not in compose
+    assert compose.count("image: geo-platform-backend") == 8
     assert "postgres:" not in compose
     assert "redis:" not in compose
     assert "env_file:" in compose
@@ -86,21 +92,31 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "alembic -c backend/alembic.ini upgrade head" in compose
     assert "uvicorn app.main:app" in compose
     assert "dramatiq app.worker.actors.collection" in compose
+    assert "dramatiq app.worker.actors.work_tracking" in compose
     assert "dramatiq app.worker.actors.analysis" in compose
     assert "dramatiq app.worker.actors.report" in compose
     assert "dramatiq app.worker.actors.analytics_cache" in compose
+    assert "dramatiq app.worker.actors.optimization_analysis" in compose
+    assert "app.worker.actors.skeleton_analysis" in compose
+    assert "app.worker.actors.article_generation" in compose
     assert "-Q collection" in compose
+    assert "-Q work_tracking" in compose
     assert "-Q analysis" in compose
     assert "-Q report" in compose
     assert "-Q analytics_cache" in compose
+    assert "-Q optimization_analysis skeleton_analysis article_generation" in compose
     assert "${COLLECTION_WORKER_PROCESSES:-4}" in compose
     assert "${COLLECTION_WORKER_THREADS:-2}" in compose
+    assert "${WORK_TRACKING_WORKER_PROCESSES:-1}" in compose
+    assert "${WORK_TRACKING_WORKER_THREADS:-4}" in compose
     assert "${ANALYSIS_WORKER_PROCESSES:-1}" in compose
     assert "${ANALYSIS_WORKER_THREADS:-1}" in compose
     assert "${REPORT_WORKER_PROCESSES:-1}" in compose
     assert "${REPORT_WORKER_THREADS:-1}" in compose
     assert "${ANALYTICS_CACHE_WORKER_PROCESSES:-1}" in compose
     assert "${ANALYTICS_CACHE_WORKER_THREADS:-1}" in compose
+    assert "${GEO_GENERATE_WORKER_PROCESSES:-1}" in compose
+    assert "${GEO_GENERATE_WORKER_THREADS:-1}" in compose
     assert "python -m app.scheduler.main" in compose
     assert "REPORT_STORAGE_DIR=/app/backend/data/reports" in compose
     assert "reports_data:/app/backend/data/reports" in compose
@@ -112,9 +128,11 @@ def test_compose_enables_init_reaper_for_backend_services():
     for service_name in (
         "api",
         "worker-collection",
+        "worker-work-tracking",
         "worker-analysis",
         "worker-report",
         "worker-analytics-cache",
+        "worker-geo-generate",
         "scheduler",
     ):
         pattern = rf"(?ms)^  {service_name}:\n(?:(?!^  [a-zA-Z0-9_-]+:).)*?^    init: true$"
@@ -216,6 +234,13 @@ def test_jenkins_ci_context_includes_tests_without_weakening_production_context(
     assert "backend/scripts" in ci_entries
     assert "backend/tests" in production_ignore.splitlines()
     assert "rm -f Dockerfile.ci Dockerfile.ci.dockerignore" in jenkinsfile
+
+
+def test_jenkins_ci_runs_the_complete_backend_regression_suite():
+    for name in ("Jenkinsfile", "Jenkinsfile.prod"):
+        jenkinsfile = read_root_file(name)
+        assert 'CMD ["python", "-m", "pytest", "-q", "tests"]' in jenkinsfile
+        assert '"tests/geo_monitoring"' not in jenkinsfile
 
 
 def test_jenkins_test_stage_is_disabled_by_default_and_controls_cleanup():
@@ -388,6 +413,35 @@ def test_prod_jenkins_reconstructs_all_background_services_after_ssh_argument_sp
     assert 'RESTART_BACKGROUND_SERVICES="$6"' not in remote_deploy
 
 
+def test_prod_jenkins_syncs_deploy_path_to_selected_tag_before_compose_config():
+    """生产 Compose 必须与本次构建镜像使用同一发布 Tag。"""
+    jenkinsfile = read_root_file("Jenkinsfile.prod")
+    deploy_stage = jenkinsfile.split("stage('Transfer and Deploy')", 1)[1].split(
+        "post {", 1
+    )[0]
+    remote_deploy = deploy_stage.split("<<'REMOTE_DEPLOY'", 1)[1].split(
+        "REMOTE_DEPLOY", 1
+    )[0]
+
+    for snippet in (
+        'if ! [[ "$SELECTED_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then',
+        'git rev-parse --is-inside-work-tree >/dev/null',
+        'git status --porcelain --untracked-files=no',
+        'git fetch --no-tags origin "refs/tags/${SELECTED_TAG}:refs/tags/${SELECTED_TAG}"',
+        'git checkout --detach "refs/tags/${SELECTED_TAG}"',
+        'TAG_COMMIT="$(git rev-parse "${SELECTED_TAG}^{commit}")"',
+        'HEAD_COMMIT="$(git rev-parse HEAD)"',
+        'if [[ "$HEAD_COMMIT" != "$TAG_COMMIT" ]]; then',
+    ):
+        assert snippet in remote_deploy
+
+    assert "git reset --hard" not in remote_deploy
+    assert "git clean" not in remote_deploy
+    assert remote_deploy.index('git checkout --detach "refs/tags/${SELECTED_TAG}"') < (
+        remote_deploy.index("docker compose config --quiet")
+    )
+
+
 def test_prod_jenkins_preserves_release_order_after_docker_load():
     jenkinsfile = read_root_file("Jenkinsfile.prod")
 
@@ -421,3 +475,19 @@ def test_compose_release_smoke_documents_preflight_and_ready():
     assert "run_production_smoke_test.py" in compose
     assert "mock run" not in compose.lower()
     assert "/api/geo-monitoring/ready" in compose
+
+
+def test_compose_has_geo_generate_worker():
+    compose = read_root_file("docker-compose.yml")
+    assert "worker-geo-generate:" in compose
+    assert "app.worker.actors.optimization_analysis" in compose
+    assert "app.worker.actors.skeleton_analysis" in compose
+    assert "app.worker.actors.article_generation" in compose
+    assert "-Q optimization_analysis skeleton_analysis article_generation" in compose
+
+
+def test_runtime_does_not_download_playwright_browser():
+    requirements = (ROOT / "backend" / "requirements.txt").read_text(encoding="utf-8")
+    dockerfile = read_root_file("Dockerfile")
+    assert requirements.count("playwright==1.61.0") == 1
+    assert "playwright install" not in dockerfile

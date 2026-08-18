@@ -41,6 +41,7 @@ from app.geo_monitoring.observation_models import (
 from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.repositories.observations import ANALYSIS_STATE_UNSEEN
 from app.geo_monitoring.schemas import SentimentLabel
+from app.geo_monitoring.services.analysis import build_run_analysis_failure_context
 from app.geo_monitoring.services.metric_engine import aggregate_metrics
 from app.geo_monitoring.services.observation_readers import (
     decimal_str,
@@ -58,7 +59,6 @@ logger = logging.getLogger(__name__)
 
 AGENT_CODE = "extract_brand_sentiment_phrases"
 TEMPLATE_KEY = "extract_brand_sentiment_phrases"
-MIN_SENTIMENT_PHRASE_CONFIDENCE = Decimal("0.50")
 CURRENT_SENTIMENT_ANALYSIS_VERSION = 1
 
 
@@ -108,6 +108,7 @@ def filter_valid_sentiment_phrase_payloads(
     """过滤低置信度、品牌指向不明、证据不在回答中的短语。"""
     valid: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
+    minimum_confidence = get_settings().MIN_SENTIMENT_PHRASE_CONFIDENCE
     for item in items:
         payload = dict(item)
         sentiment = str(payload.get("sentiment") or "").strip()
@@ -117,7 +118,7 @@ def filter_valid_sentiment_phrase_payloads(
             confidence = Decimal(str(payload.get("confidence")))
         except Exception:  # noqa: BLE001
             continue
-        if confidence < MIN_SENTIMENT_PHRASE_CONFIDENCE:
+        if confidence < minimum_confidence:
             continue
         evidence = str(payload.get("evidence_text") or "")
         if answer_text is not None and not _evidence_in_answer(evidence, answer_text):
@@ -180,12 +181,13 @@ def persist_observation_brand_sentiment_success(
         # 调用方已完成品牌指向过滤时直接落库
         filtered = []
         seen: set[tuple[str, str]] = set()
+        minimum_confidence = get_settings().MIN_SENTIMENT_PHRASE_CONFIDENCE
         for item in phrase_payloads:
             sentiment = str(item.get("sentiment") or "")
             if sentiment not in {"positive", "negative", "neutral"}:
                 continue
             confidence = Decimal(str(item["confidence"]))
-            if confidence < MIN_SENTIMENT_PHRASE_CONFIDENCE:
+            if confidence < minimum_confidence:
                 continue
             normalized = _normalize_phrase(str(item.get("normalized_phrase") or ""))
             raw_phrase = _normalize_phrase(str(item.get("raw_phrase") or ""))
@@ -355,6 +357,10 @@ async def extract_observation_brand_sentiments_for_run(
     完成后串行落库，每个品牌短事务 commit。
     """
     del competitor_brand_ids  # 预留；当前仅依赖 is_mentioned
+    # 事务 rollback 前物化 Run 上下文值，供 LLM 失败审计闭包使用
+    run = db.get(MonitorRun, run_id)
+    run_project_id = run.project_id if run is not None else None
+    run_tenant_id = run.tenant_id if run is not None else None
     jobs: list[_ObservationSentimentJob] = []
     deferred_skips: list[_ObservationSentimentSkip] = []
     skipped_count = 0
@@ -475,6 +481,13 @@ async def extract_observation_brand_sentiments_for_run(
             request_id=(
                 f"run-{run_id}-obs-{job.observation_id}-brand-"
                 f"{job.observation_brand_id}-{AGENT_CODE}"
+            ),
+            failure_context=build_run_analysis_failure_context(
+                operation=AGENT_CODE,
+                run_id=run_id,
+                project_id=run_project_id,
+                tenant_id=run_tenant_id,
+                platform_code=job.platform_code,
             ),
             run_id=run_id,
             platform_code=job.platform_code,

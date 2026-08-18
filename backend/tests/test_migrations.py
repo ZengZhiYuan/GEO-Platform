@@ -1,7 +1,13 @@
+import importlib.util
 import os
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from sqlalchemy import create_engine, text
 
 
 BACKEND_DIR = Path(__file__).parents[1]
@@ -237,7 +243,7 @@ def test_analysis_revision_uses_null_safe_unique_indexes():
         "uq_geo_source_stat_run_platform_domain",
     }:
         assert f'"{name}"' in migration
-        assert f'unique=True' in migration
+        assert 'unique=True' in migration
 
 
 def test_analysis_revision_adds_required_indexes_and_uniques():
@@ -688,3 +694,128 @@ def test_provider_brand_ranking_enforces_rank_and_target_constraints():
     assert "uq_geo_answer_provider_brand_ranking_one_target" in migration
     assert "is_target = true AND is_deleted = false" in migration
     assert "uq_geo_answer_provider_brand_ranking_answer_name" in migration
+
+
+# ---------- geo_monitoring_0039 有效行部分唯一索引：downgrade 安全守卫 ----------
+
+SCHEDULE_ACTIVE_NAME_INDEX_NAME = (
+    "20260810_0039-geo_monitoring_0039_schedule_active_name_index.py"
+)
+
+
+def _schedule_active_name_index_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0039_schedule_active_name_index",
+        VERSIONS_DIR / SCHEDULE_ACTIVE_NAME_INDEX_NAME,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _seed_schedule_table_with_partial_index(engine, rows: list[tuple[int, str, int]]) -> None:
+    """构造升级后的最小 schema：表 + 仅约束有效行的部分唯一索引。"""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE geo_monitor_schedule (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id INTEGER NOT NULL,
+                    name VARCHAR(100) NOT NULL,
+                    is_deleted BOOLEAN NOT NULL DEFAULT 0,
+                    deleted_at DATETIME
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE UNIQUE INDEX uq_geo_monitor_schedule_project_name
+                ON geo_monitor_schedule (project_id, name)
+                WHERE is_deleted = 0
+                """
+            )
+        )
+        for project_id, name, is_deleted in rows:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO geo_monitor_schedule (project_id, name, is_deleted)
+                    VALUES (:project_id, :name, :is_deleted)
+                    """
+                ),
+                {"project_id": project_id, "name": name, "is_deleted": is_deleted},
+            )
+
+
+def _run_downgrade(engine):
+    with engine.connect() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            _schedule_active_name_index_module().downgrade()
+
+
+def test_schedule_active_name_index_downgrade_guard_rejects_active_plus_history():
+    """有效行 + 同名历史软删除行（同名替换后的正常形态）必须受控拒绝。"""
+    engine = create_engine("sqlite://")
+    _seed_schedule_table_with_partial_index(
+        engine,
+        rows=[(1, "每日监测", 0), (1, "每日监测", 1)],
+    )
+    with pytest.raises(RuntimeError, match="无法安全恢复普通唯一索引"):
+        _run_downgrade(engine)
+
+
+def test_schedule_active_name_index_downgrade_guard_rejects_multiple_history_rows():
+    """多条同名历史软删除行同样受控拒绝。"""
+    engine = create_engine("sqlite://")
+    _seed_schedule_table_with_partial_index(
+        engine,
+        rows=[(1, "每日监测", 1), (1, "每日监测", 1)],
+    )
+    with pytest.raises(RuntimeError, match="无法安全恢复普通唯一索引"):
+        _run_downgrade(engine)
+
+
+def test_schedule_active_name_index_downgrade_succeeds_without_duplicate_groups():
+    """无同名重复组时 downgrade 成功，恢复为全量唯一索引。"""
+    engine = create_engine("sqlite://")
+    _seed_schedule_table_with_partial_index(
+        engine,
+        rows=[(1, "每日监测", 0), (1, "每周监测", 0), (2, "每日监测", 1)],
+    )
+    _run_downgrade(engine)
+
+    with engine.connect() as conn:
+        index_sql = conn.execute(
+            text(
+                """
+                SELECT sql FROM sqlite_master
+                WHERE type = 'index'
+                  AND name = 'uq_geo_monitor_schedule_project_name'
+                """
+            )
+        ).scalar_one()
+    assert "WHERE" not in index_sql
+
+
+def test_work_citation_concurrent_indexes_are_retry_safe() -> None:
+    """并发建索引前先清理同名残留，避免 PostgreSQL 无效索引阻断重试。"""
+    sql = _run_alembic_sql(
+        "upgrade", "geo_monitoring_0041:geo_monitoring_0042"
+    )
+    index_names = (
+        "ix_geo_tracked_work_recheck_nulls_first",
+        "ix_geo_observation_citation_match_hash_observation",
+        "ix_geo_observation_citation_legacy_url_observation",
+    )
+
+    assert "CREATE INDEX CONCURRENTLY IF NOT EXISTS" not in sql
+    for index_name in index_names:
+        drop_statement = f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}"
+        create_statement = f"CREATE INDEX CONCURRENTLY {index_name}"
+        assert drop_statement in sql
+        assert create_statement in sql
+        assert sql.index(drop_statement) < sql.index(create_statement)

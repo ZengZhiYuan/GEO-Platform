@@ -90,6 +90,42 @@ CONTRACT_0031_NAME = (
 BRAND_KB_NAME = (
     "20260805_0032-geo_generate_0001_brand_kb.py"
 )
+GEO_GENERATE_0002_VECTOR_RAW_ID_NAME = (
+    "20260806_0033-geo_generate_0002_vector_raw_id.py"
+)
+GEO_GENERATE_0003_MATERIAL_USED_STATUS_NAME = (
+    "20260807_0034-geo_generate_0003_material_used_status.py"
+)
+GEO_GENERATE_0004_BRAND_TYPE_KB_COMPETITOR_NAME = (
+    "20260807_0035-geo_generate_0004_brand_type_kb_competitor.py"
+)
+LLM_CALL_LOG_NAME = (
+    "20260807_0036-geo_monitoring_0036_llm_call_log.py"
+)
+PROMPT_SET_SCHEMA_FINGERPRINT_NAME = (
+    "20260808_0037-geo_monitoring_0037_prompt_set_schema_fingerprint.py"
+)
+GEO_GENERATE_0005_ARTICLE_WORKBENCH_NAME = (
+    "20260810_0038-geo_generate_0005_article_workbench.py"
+)
+UNIFIED_LLM_CALL_LOG_NAME = (
+    "20260810_0038-geo_monitoring_0038_unified_llm_call_log.py"
+)
+SCHEDULE_ACTIVE_NAME_INDEX_NAME = (
+    "20260810_0039-geo_monitoring_0039_schedule_active_name_index.py"
+)
+LLM_REPAIR_DIAGNOSTICS_NAME = (
+    "20260811_0040-geo_monitoring_0040_llm_repair_diagnostics.py"
+)
+GEO_GENERATE_0006_ERROR_SUMMARY_NAME = (
+    "20260811_0041-geo_generate_0006_error_summary_json.py"
+)
+WORK_CITATION_TRACKING_NAME = (
+    "20260811_0042-geo_monitoring_0041_work_citation_tracking.py"
+)
+WORK_CITATION_MATCH_INDEX_NAME = (
+    "20260811_0043-geo_monitoring_0042_work_citation_match_index.py"
+)
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -124,6 +160,18 @@ EXPECTED_MIGRATIONS = [
     COVERING_INDEXES_NAME,
     CONTRACT_0031_NAME,
     BRAND_KB_NAME,
+    GEO_GENERATE_0002_VECTOR_RAW_ID_NAME,
+    GEO_GENERATE_0003_MATERIAL_USED_STATUS_NAME,
+    GEO_GENERATE_0004_BRAND_TYPE_KB_COMPETITOR_NAME,
+    LLM_CALL_LOG_NAME,
+    PROMPT_SET_SCHEMA_FINGERPRINT_NAME,
+    GEO_GENERATE_0005_ARTICLE_WORKBENCH_NAME,
+    UNIFIED_LLM_CALL_LOG_NAME,
+    SCHEDULE_ACTIVE_NAME_INDEX_NAME,
+    LLM_REPAIR_DIAGNOSTICS_NAME,
+    GEO_GENERATE_0006_ERROR_SUMMARY_NAME,
+    WORK_CITATION_TRACKING_NAME,
+    WORK_CITATION_MATCH_INDEX_NAME,
 ]
 
 
@@ -140,7 +188,33 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_generate_0001"]
+    assert script_directory.get_heads() == ["geo_monitoring_0042"]
+
+
+def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
+    create_migration = (VERSIONS_DIR / WORK_CITATION_TRACKING_NAME).read_text(
+        encoding="utf-8"
+    )
+    index_migration = (VERSIONS_DIR / WORK_CITATION_MATCH_INDEX_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert 'revision = "geo_monitoring_0041"' in create_migration
+    assert 'down_revision = "geo_generate_0006"' in create_migration
+    assert 'revision = "geo_monitoring_0042"' in index_migration
+    assert 'down_revision = "geo_monitoring_0041"' in index_migration
+
+
+def test_work_tracking_match_indexes_cover_hash_legacy_and_due_scan():
+    migration = (VERSIONS_DIR / WORK_CITATION_MATCH_INDEX_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert "ix_geo_observation_citation_match_hash_observation" in migration
+    assert "ix_geo_observation_citation_legacy_url_observation" in migration
+    assert "substr(normalized_url, 1, 256)" in migration
+    assert '"next_check_at ASC NULLS FIRST"' in migration
+    assert "geo_prompt_set" not in migration
 
 
 def test_baseline_contains_only_monitoring_business_tables():
@@ -204,6 +278,23 @@ def test_project_platform_toggles_migration_adds_project_columns():
     assert '"search_enabled_by_platform"' in migration
     assert 'op.drop_column("geo_monitor_project", "search_enabled_by_platform")' in migration
     assert 'op.drop_column("geo_monitor_project", "deep_thinking_enabled_by_platform")' in migration
+
+
+def test_llm_repair_diagnostics_migration_adds_three_nullable_columns():
+    migration = (VERSIONS_DIR / LLM_REPAIR_DIAGNOSTICS_NAME).read_text(encoding="utf-8")
+
+    assert 'revision = "geo_monitoring_0040"' in migration
+    assert 'down_revision = "geo_monitoring_0039"' in migration
+    # 仅向 geo_llm_call_log 增加三列 nullable TEXT：无回填、无索引、无约束变更
+    for column in ("initial_parse_error", "repair_raw_response", "repair_parse_error"):
+        assert f'op.add_column(\n        "geo_llm_call_log",\n        sa.Column("{column}", sa.Text(), nullable=True)' in migration
+        assert f'op.drop_column("geo_llm_call_log", "{column}")' in migration
+    assert migration.count("op.add_column") == 3
+    assert migration.count("op.drop_column") == 3
+    assert "server_default" not in migration
+    assert "op.create_index" not in migration
+    assert "op.create_table" not in migration
+    assert "op.drop_table" not in migration
 
 
 def test_migrations_do_not_create_timestamptz_columns():

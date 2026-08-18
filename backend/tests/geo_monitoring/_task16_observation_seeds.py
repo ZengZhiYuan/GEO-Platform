@@ -36,6 +36,7 @@ __all__ = [
     "MAX_FACT_ID",
     "MIN_FACT_ID",
     "seed_observation_conversation_project",
+    "seed_observation_no_eligible_project",
     "seed_observation_period_project",
     "shutdown_id_generator",
 ]
@@ -532,3 +533,80 @@ def seed_observation_period_project(session_factory) -> dict[str, Any]:
             "run1_observation_id": observation_ids["T16-PERIOD-1"],
             "run2_observation_id": observation_ids["T16-PERIOD-2"],
         }
+
+
+def seed_observation_no_eligible_project(session_factory) -> dict[str, Any]:
+    """Project whose only run is ineligible (integrity failed): no eligible run."""
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        project = MonitorProject(
+            project_name="task16-no-eligible-obs",
+            status="active",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="t16-no-eligible",
+            version_no="v1",
+            status="active",
+            prompt_count=1,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="no-eligible-q1",
+            prompt_text="无合格运行问题",
+            prompt_type="brand_recommendation",
+            contains_brand=False,
+            enabled=True,
+            sort_order=0,
+        )
+        db.add(prompt)
+        db.flush()
+        existing = db.execute(
+            select(AIPlatform).where(AIPlatform.platform_code == "qwen")
+        ).scalar_one_or_none()
+        if existing is None:
+            db.add(
+                AIPlatform(
+                    platform_code="qwen",
+                    platform_name="通义",
+                    adapter_type="openai_compatible",
+                    enabled=True,
+                )
+            )
+            db.flush()
+        run = MonitorRun(
+            run_no="T16-NO-ELIGIBLE",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            brand_scope_version="bs-v1",
+            collection_source="official",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="failed",
+            platform_codes=["qwen"],
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            completed_at=datetime(2026, 7, 3, 12, 0, 0),
+            finished_at=datetime(2026, 7, 3, 12, 0, 0),
+            total_tasks=1,
+            expected_query_count=1,
+            succeeded_tasks=0,
+            valid_answer_count=0,
+        )
+        db.add(run)
+        db.flush()
+        db.commit()
+        return {"project_id": project.id, "run_id": run.id}

@@ -51,8 +51,16 @@ def create_scheduler(session_factory: sessionmaker | None = None) -> BlockingSch
 
     # 注册四个固定系统周期报告 Cron（周/月/季/年），不写入 geo_monitor_schedule
     scheduler_jobs.register_periodic_report_jobs(scheduler)
+    # 每周一 06:00 Asia/Shanghai 优化分析批次
+    scheduler_jobs.register_optimization_analysis_job(scheduler)
+    # 每日 03:00 Asia/Shanghai 骨架分析扫描（项目级间隔由配置判定）
+    scheduler_jobs.register_skeleton_analysis_job(scheduler)
     # 事实完整性周期巡检：最近 24 小时 passed Run 复查
     scheduler_jobs.register_fact_integrity_audit_job(scheduler, factory)
+    # LLM 失败审计日志保留清理：每日 03:15 物理删除过期行
+    scheduler_jobs.register_llm_failure_log_purge_job(scheduler, factory)
+    # 可选作品链接检查补偿扫描：首次投递失败和到期复查均可恢复。
+    scheduler_jobs.register_work_link_check_job(scheduler, factory)
     return scheduler
 
 

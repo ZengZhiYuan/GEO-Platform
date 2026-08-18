@@ -328,6 +328,7 @@ def test_ready_nacos_failure_response_is_redacted(client, monkeypatch):
             APP_ENV="test",
             NACOS_ENABLED=True,
             NACOS_SERVER_ADDRESSES="nacos.test:8848",
+            HTTP_REQUEST_LOG_ENABLED=False,
         ),
     )
     monkeypatch.setattr(
@@ -444,6 +445,35 @@ def test_reload_clears_get_settings_cache(monkeypatch, tmp_path):
             os.environ.pop("REPORT_RETENTION_DAYS", None)
         else:
             os.environ["REPORT_RETENTION_DAYS"] = original
+        config.get_settings.cache_clear()
+
+
+def test_reload_clears_get_settings_cache_for_sentiment_phrase_confidence(
+    monkeypatch, tmp_path
+):
+    """Nacos 下发 MIN_SENTIMENT_PHRASE_CONFIDENCE 后热更新生效。"""
+    import app.core.config as config
+    from decimal import Decimal
+
+    monkeypatch.chdir(tmp_path)
+    original = os.environ.get("MIN_SENTIMENT_PHRASE_CONFIDENCE")
+    try:
+        config.get_settings.cache_clear()
+        assert (
+            config.handle_nacos_config_change(
+                {"MIN_SENTIMENT_PHRASE_CONFIDENCE": "0.55"}
+            )
+            is True
+        )
+        # cache_clear 后 get_settings() 重建，使用当前 env（含 Nacos 值）
+        assert (
+            config.get_settings().MIN_SENTIMENT_PHRASE_CONFIDENCE == Decimal("0.55")
+        )
+    finally:
+        if original is None:
+            os.environ.pop("MIN_SENTIMENT_PHRASE_CONFIDENCE", None)
+        else:
+            os.environ["MIN_SENTIMENT_PHRASE_CONFIDENCE"] = original
         config.get_settings.cache_clear()
 
 

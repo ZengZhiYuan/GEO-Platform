@@ -5,6 +5,10 @@
 第 6 章为唯一真源：
 docs/geo-generate/品牌知识库/目标品牌素材与知识库管理/目标品牌素材与知识库管理数据库设计说明书_V1.0.md
 
+同时包含生成文章工作台三张实体表：优化分析任务、优化问题、生成文章。
+字段、枚举、索引以工作台数据库设计说明书为唯一真源：
+docs/geo-generate/生成文章工作台/2026-08-07-生成文章工作台数据库设计/生成文章工作台数据库设计说明书_V1.0.md
+
 本模块所有业务关联均由应用层维护：不声明 ForeignKey，不声明
 relationship，不依赖数据库级联；引用完整性和归属校验由仓储/服务层负责。
 """
@@ -13,6 +17,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     Index,
@@ -272,3 +277,303 @@ class KbLink(BaseModel):
     brand_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     url: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+# 优化分析任务：一次监测窗口内的 GEO 优化分析作业，产出优化问题列表。
+class OptimizationAnalysis(BaseModel):
+    __tablename__ = "geo_optimization_analysis"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending','running','succeeded','failed')",
+            name="ck_geo_optimization_analysis_status",
+        ),
+        CheckConstraint(
+            "period_end > period_start",
+            name="ck_geo_optimization_analysis_period",
+        ),
+        Index(
+            "ix_geo_optimization_analysis_project_status_period",
+            "project_id",
+            "status",
+            "period_end",
+            "completed_at",
+            "id",
+        ),
+        Index(
+            "ix_geo_optimization_analysis_project_period",
+            "project_id",
+            "period_start",
+            "period_end",
+        ),
+        Index("ix_geo_optimization_analysis_status_created", "status", "created_at"),
+        Index("ix_geo_optimization_analysis_tenant_project", "tenant_id", "project_id"),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    target_brand_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    period_start: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    period_end: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    monitor_run_ids: Mapped[list] = mapped_column(
+        JSON_VALUE, nullable=False, default=list, server_default=text("'[]'")
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending", server_default="pending"
+    )
+    reason_model: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    error_summary: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+# 优化问题：一次分析下每个 Prompt 至多一条问题记录（analysis_id + prompt_id 唯一）。
+class OptimizationIssue(BaseModel):
+    __tablename__ = "geo_optimization_issue"
+    __table_args__ = (
+        UniqueConstraint(
+            "analysis_id",
+            "prompt_id",
+            name="uq_geo_optimization_issue_analysis_prompt",
+        ),
+        CheckConstraint(
+            "priority IN ('high','medium','low')",
+            name="ck_geo_optimization_issue_priority",
+        ),
+        Index("ix_geo_optimization_issue_analysis", "analysis_id", "id"),
+        Index(
+            "ix_geo_optimization_issue_project_analysis",
+            "project_id",
+            "analysis_id",
+        ),
+        Index(
+            "ix_geo_optimization_issue_project_prompt_history",
+            "project_id",
+            "prompt_id",
+            "analysis_id",
+        ),
+        Index("ix_geo_optimization_issue_tenant_project", "tenant_id", "project_id"),
+    )
+
+    analysis_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    prompt_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    prompt_text: Mapped[str] = mapped_column(Text, nullable=False)
+    prompt_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    prompt_type_label: Mapped[str] = mapped_column(String(100), nullable=False)
+    core_keyword_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    core_keyword: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    contains_brand: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    platform_results: Mapped[list] = mapped_column(
+        JSON_VALUE, nullable=False, default=list, server_default=text("'[]'")
+    )
+    reason_prompt: Mapped[dict] = mapped_column(JSON_VALUE, nullable=False)
+    optimization_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    priority: Mapped[str] = mapped_column(String(16), nullable=False)
+    analyzed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+# 生成文章：一次文章生成作业及其配置快照与产出正文。
+class GenerateArticle(BaseModel):
+    __tablename__ = "geo_generate_article"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending','generating','completed','failed')",
+            name="ck_geo_generate_article_status",
+        ),
+        Index(
+            "ix_geo_generate_article_project_created",
+            "project_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_geo_generate_article_project_status_created",
+            "project_id",
+            "status",
+            "created_at",
+            "id",
+        ),
+        Index("ix_geo_generate_article_analysis", "optimization_analysis_id", "id"),
+        Index("ix_geo_generate_article_tenant_project", "tenant_id", "project_id"),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    target_brand_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    optimization_analysis_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    optimization_issue_ids: Mapped[list] = mapped_column(
+        JSON_VALUE, nullable=False, default=list, server_default=text("'[]'")
+    )
+    optimization_snapshot: Mapped[dict] = mapped_column(JSON_VALUE, nullable=False)
+    publication_source: Mapped[dict] = mapped_column(JSON_VALUE, nullable=False)
+    adapted_platform: Mapped[list] = mapped_column(
+        JSON_VALUE, nullable=False, default=list, server_default=text("'[]'")
+    )
+    article_type: Mapped[dict] = mapped_column(JSON_VALUE, nullable=False)
+    image: Mapped[list] = mapped_column(
+        JSON_VALUE, nullable=False, default=list, server_default=text("'[]'")
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending", server_default="pending"
+    )
+    title: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    content_markdown: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_summary: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
+    generation_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    generation_completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+# 信源文章骨架分析：一次 Top 信源聚合 + URL 分类 + 骨架产出作业。
+class SkeletonAnalysisRun(BaseModel):
+    __tablename__ = "geo_skeleton_analysis_run"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending','running','succeeded','partial_success','failed')",
+            name="ck_geo_skeleton_analysis_run_status",
+        ),
+        Index("ix_geo_skeleton_analysis_run_project_status", "project_id", "status"),
+        Index("ix_geo_skeleton_analysis_run_project_created", "project_id", "created_at"),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20), default="pending", server_default="pending", nullable=False
+    )
+    window_start: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    window_end: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    top_n: Mapped[int] = mapped_column(Integer, nullable=False)
+    params: Mapped[dict | None] = mapped_column(JSON_VALUE)
+    source_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    url_total: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    url_classified: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    url_classification_failed: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    combo_total: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    combo_succeeded: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    combo_skipped: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    error_summary: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+# URL 分类明细：每 URL 一行，含抓取台账字段。
+class SkeletonUrlClassification(BaseModel):
+    __tablename__ = "geo_skeleton_url_classification"
+    __table_args__ = (
+        UniqueConstraint(
+            "run_id",
+            "url_hash",
+            name="uq_geo_skeleton_url_classification_run_url_hash",
+        ),
+        CheckConstraint(
+            "fetch_status IN ('not_attempted','succeeded','skipped')",
+            name="ck_geo_skeleton_url_classification_fetch_status",
+        ),
+        CheckConstraint(
+            "fetch_status != 'succeeded' OR fetch_method IS NOT NULL",
+            name="ck_geo_skeleton_url_classification_fetch_method",
+        ),
+        Index(
+            "ix_geo_skeleton_url_classification_run_domain_type",
+            "run_id",
+            "normalized_domain",
+            "article_type_code",
+        ),
+        Index(
+            "ix_geo_skeleton_url_classification_project_domain",
+            "project_id",
+            "normalized_domain",
+        ),
+        Index(
+            "ix_geo_skeleton_url_classification_project_url_hash",
+            "project_id",
+            "url_hash",
+        ),
+    )
+
+    run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    normalized_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    site_name: Mapped[str | None] = mapped_column(String(255))
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    normalized_url: Mapped[str] = mapped_column(Text, nullable=False)
+    url_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    title: Mapped[str | None] = mapped_column(String(500))
+    article_type_code: Mapped[str | None] = mapped_column(String(64))
+    citation_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    ai_platform_counts: Mapped[dict | None] = mapped_column(JSON_VALUE)
+    quoted_texts: Mapped[list | None] = mapped_column(JSON_VALUE)
+    model_name: Mapped[str | None] = mapped_column(String(128))
+    classification_prompt_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
+    fetch_status: Mapped[str] = mapped_column(
+        String(20),
+        default="not_attempted",
+        server_default="not_attempted",
+        nullable=False,
+    )
+    fetch_method: Mapped[str | None] = mapped_column(String(20))
+    fetch_error: Mapped[str | None] = mapped_column(String(64))
+
+
+# 骨架产出：按 run × 信源 × 文章类型唯一的指南与抓取台账。
+class SkeletonArticleGuide(BaseModel):
+    __tablename__ = "geo_skeleton_article_guide"
+    __table_args__ = (
+        UniqueConstraint(
+            "run_id",
+            "normalized_domain",
+            "article_type_code",
+            name="uq_geo_skeleton_article_guide_run_domain_type",
+        ),
+        CheckConstraint(
+            "status IN ('succeeded','skipped')",
+            name="ck_geo_skeleton_article_guide_status",
+        ),
+        Index(
+            "ix_geo_skeleton_article_guide_project_domain_type",
+            "project_id",
+            "normalized_domain",
+            "article_type_code",
+        ),
+    )
+
+    run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    normalized_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    site_name: Mapped[str | None] = mapped_column(String(255))
+    article_type_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    article_type_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    skip_reason: Mapped[str | None] = mapped_column(Text)
+    url_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    citation_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    ai_platform_counts: Mapped[dict | None] = mapped_column(JSON_VALUE)
+    fetch_total: Mapped[int | None] = mapped_column(Integer)
+    fetch_attempted: Mapped[int | None] = mapped_column(Integer)
+    fetch_succeeded: Mapped[int | None] = mapped_column(Integer)
+    fetch_skipped: Mapped[int | None] = mapped_column(Integer)
+    fetch_method_counts: Mapped[dict | None] = mapped_column(JSON_VALUE)
+    guide_markdown: Mapped[str | None] = mapped_column(Text)
+    model_name: Mapped[str | None] = mapped_column(String(128))
+    prompt_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )

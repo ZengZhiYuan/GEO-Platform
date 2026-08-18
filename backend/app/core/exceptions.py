@@ -22,27 +22,32 @@ logger = logging.getLogger("app")
 class BusinessException(Exception):
     """业务异常。在 service / router 中主动抛出。"""
 
-    # 构造业务异常，默认 HTTP 200 + 非零 code
+    # 构造业务异常，默认 HTTP 200 + 非零 code；可选 data 透传到统一失败响应
     def __init__(
         self,
         message: str = "business error",
         code: int = 1,
         status_code: int = 200,
+        data: Any = None,
     ) -> None:
         self.message = message
         self.code = code
         self.status_code = status_code
+        self.data = data
         super().__init__(message)
 
 
 def _json_safe(value: Any) -> Any:
-    """将校验错误细节转为可 JSON 序列化结构（处理 bytes 等）。"""
+    """将校验错误细节转为可 JSON 序列化结构（处理 bytes、异常对象等）。"""
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     if isinstance(value, dict):
         return {str(key): _json_safe(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_json_safe(item) for item in value]
+    if isinstance(value, Exception):
+        # Pydantic 校验器抛出的 ValueError 会出现在 ctx.error 中
+        return str(value)
     return value
 
 
@@ -56,7 +61,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     ) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status_code,
-            content=fail(code=exc.code, message=exc.message),
+            content=fail(code=exc.code, message=exc.message, data=exc.data),
         )
 
     # 将 Pydantic 参数校验错误转为 code=422 响应
