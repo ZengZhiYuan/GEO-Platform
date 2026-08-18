@@ -160,7 +160,7 @@
 | --- | --- |
 | 素材解析 | `POST .../parse` **同步**执行到 `ready` / `parse_failed`（不建任务）；成功后同请求内同步执行 `material_vectorize` 到终态；请求体 `multipart/form-data` 字段 `file`；`pdf` / `doc` 解析器未实现 |
 | AI 归纳 | `POST .../ai-summaries` **同步**执行到任务终态 `success` / `failed`，全量覆盖写 `origin_type=ai` 知识版本 |
-| 向量化 | 素材 `material_vectorize`、竞品 `competitor_vectorize` **同步**执行到终态；落库 `vector_raw_id`；`KnowledgeBaseClient.search` 契约已落地，产品检索调用仍不在本期 |
+| 向量化 | 素材 `material_vectorize`、竞品 `competitor_vectorize` **同步**执行到终态；落库 `vector_raw_id`；`KnowledgeBaseClient.search` 契约已落地，文章生成已通过 `search_knowledge` RAG 工具按需接入检索 |
 | 素材删除联动 | `DELETE .../materials/{id}`：OSS 删除 → **先**向量清理（有 `vector_raw_id`）→ 再同步 `kb_rebuild`；成功素材 `deleted`，向量或知识失败 `deletion_failed` |
 | OSS 上传 | 前端直传 OSS；生成域统一 `confirm-batch`（素材 / Logo 单条 bindings；图片整批原子）；报告侧 `/confirm` 不变 |
 | OSS 删除客户端 | 已实现 `delete-batch`（≤50）；服务层「先 OSS 删除受理后提交、失败回滚」 |
@@ -1792,7 +1792,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/article-config-
 1. 创建前校验：项目闸门 → broker 可用 → 最新成功优化分析与选题归属 → 按发布候选规则复验信源/类型 → 图片属当前目标品牌。
 2. 短事务写入 1–5 篇 `pending` 文章及既有选题/配置快照；**不**快照品牌知识与骨架正文。
 3. 提交后逐篇投递 `article_generation`；单篇投递失败置该篇 `failed`，不回滚其他篇。
-4. Worker **实时**读取全部有效品牌文本知识与当前最新可用骨架对应 guide 生成标题/Markdown；不触网、不自动配图。
+4. Worker **实时**读取确定性上下文（选题/配置/骨架 guide/品牌档案/品牌链接/竞品名单）与五视角品牌知识大纲，经 LangGraph agent 的 `search_knowledge` RAG 工具按需检索外部知识库补全素材/竞品事实后调用生成域 LLM 生成标题/Markdown；不触网（无 websearch/网页抓取）、不自动配图。
 5. 写库前 broker 不可用 → `50343` 零写入；个别投递失败仍 HTTP `code=0`。
 
 **出参 `data`：** [ArticleCreateResult](#226-articlecreaterequest--articlecreateresult)
@@ -2023,7 +2023,7 @@ curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/articles/9"
 
 | 同步完成（请求内到终态） | 仍不在本期 / 未接入 |
 | --- | --- |
-| 素材 `/parse`（multipart `file`）→ `ready` / `parse_failed` + 同请求 `material_vectorize` | 生成文章工作台等产品侧 `search` 调用 |
+| 素材 `/parse`（multipart `file`）→ `ready` / `parse_failed` + 同请求 `material_vectorize` | 其他产品侧 `search` 调用（文章生成已通过 `search_knowledge` RAG 工具接入检索） |
 | `POST /ai-summaries` → 任务 `success` / `failed` + 知识全量覆盖 | 任务阶段自动重试循环（`retry_count` 恒 `0`） |
 | `DELETE .../materials/{id}` → 向量清理 + `kb_rebuild` 终态 + 素材 `deleted` / `deletion_failed` | PDF / `doc` 解析器 |
 | 竞品 create / update / delete → `competitor_vectorize` 终态 | 失败文章人工重试 / 取消 / 终止 |

@@ -553,7 +553,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/article-config-
 1. 创建前校验：项目闸门 → broker 可用（`stub|redis` 且已注册）→ 最新成功优化分析与选题归属 → 按发布候选规则复验信源/类型 → 图片属当前目标品牌。
 2. 短事务写入 1–5 篇 `pending` 文章，保存既有选题/配置快照（`optimization_snapshot` / `publication_source` / `adapted_platform` / `article_type` / `image`）；**不**快照品牌知识与骨架正文。
 3. 提交后逐篇投递 `article_generation` 队列；单篇投递失败将该篇置 `failed`，不回滚其他篇。
-4. Worker 执行时**实时**读取全部有效品牌文本知识与当前最新可用骨架 run 中对应 guide，调用生成域 LLM，条件流转 `pending → generating → completed/failed`。Worker 不触网、不读图片字节、不自动插入 Markdown 配图。
+4. Worker 执行时**实时**读取确定性上下文（选题/配置/骨架 guide/品牌档案/品牌链接/竞品名单）与五视角品牌知识大纲，经 LangGraph agent 的 `search_knowledge` RAG 工具按需检索外部知识库补全素材/竞品事实后调用生成域 LLM，条件流转 `pending → generating → completed/failed`。Worker 不触网（无 websearch/网页抓取）、不读图片字节、不自动插入 Markdown 配图；素材/竞品可见性以外部知识库已向量化数据为准。
 5. 写库前 broker 不可用 → `50343`，零写入；预检通过后个别投递失败仍 HTTP `code=0`，对应 item 可为 `failed`。
 
 **出参 `data`：** [ArticleCreateResult](#211-articlecreaterequest--articlecreateresult)

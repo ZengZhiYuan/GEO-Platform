@@ -468,11 +468,16 @@ def test_load_live_context_includes_all_current_text(
     assert context.brand_profile["brand_name"] == "实时目标品牌"
     assert context.brand_profile["aliases"] == ["目标别名"]
     assert "五视角当前内容" in context.knowledge_markdown
-    assert [item["name"] for item in context.materials] == ["ready.md", "used.pdf"]
-    assert context.materials[0]["parsed_content"] == "完整素材正文 A"
+    assert context.target_brand_id == generating_article.target_brand_id
     assert context.links == ({"name": "官网链接", "url": "https://brand.test"},)
-    assert context.competitors[0]["brand_name"] == "有效竞品"
-    assert "竞品当前知识" in context.competitors[0]["vector_content"]
+    assert context.competitors == (
+        {
+            "brand_id": seed_live_knowledge["active_competitor_id"],
+            "brand_name": "有效竞品",
+            "aliases": ["竞品别名"],
+        },
+    )
+    assert context.competitors[0].keys() == {"brand_id", "brand_name", "aliases"}
     assert context.guide["guide_markdown"] == "当前最新骨架"
     assert context.guide["guide_json"] == GUIDE_JSON
 
@@ -510,7 +515,7 @@ def test_empty_knowledge_still_returns_structure(db, live_target_brand):
     context = load_live_article_generation_context(db, article_id=article.id)
     assert context.brand_profile["brand_name"] == "实时目标品牌"
     assert context.brand_profile["aliases"] == []
-    assert context.materials == ()
+    assert context.target_brand_id == live_target_brand.id
     assert context.links == ()
     assert context.competitors == ()
     assert context.guide["guide_markdown"] == "空知识骨架"

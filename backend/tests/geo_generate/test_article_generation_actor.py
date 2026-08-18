@@ -12,6 +12,17 @@ from app.worker.actors import article_generation as actor_module
 def test_article_generation_actor_contract():
     assert actor_module.generate_article.queue_name == "article_generation"
     assert actor_module.generate_article.options["max_retries"] == 0
+    assert actor_module.generate_article.options["time_limit"] == 1_800_000
+
+
+def test_article_actor_time_limit_defaults_to_30_minutes():
+    assert actor_module.article_actor_time_limit_ms(object()) == 1_800_000
+
+
+def test_article_actor_time_limit_ms_from_settings():
+    assert actor_module.article_actor_time_limit_ms(
+        type("S", (), {"GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS": 900})()
+    ) == 900_000
 
 
 def test_actor_invokes_pipeline_with_open_session(monkeypatch, session_factory):

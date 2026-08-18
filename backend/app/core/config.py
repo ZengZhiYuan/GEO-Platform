@@ -149,14 +149,19 @@ def _parse_yuanbao_credentials(value: Any) -> list[YuanbaoCredential]:
     return credentials
 
 
-# 确保报告存储目录存在，不存在则递归创建
-def _ensure_report_storage_dir(value: str) -> str:
+# 确保目录存在，不存在则递归创建（报告/运行轨迹等存储目录通用）
+def _ensure_dir(value: str, *, label: str) -> str:
     path = Path(value)
     try:
         path.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        raise ValueError(f"REPORT_STORAGE_DIR is not creatable: {exc}") from exc
+        raise ValueError(f"{label} is not creatable: {exc}") from exc
     return value
+
+
+# 确保报告存储目录存在，不存在则递归创建
+def _ensure_report_storage_dir(value: str) -> str:
+    return _ensure_dir(value, label="REPORT_STORAGE_DIR")
 
 
 # 将空白字符串规范化为 None
@@ -572,6 +577,14 @@ class Settings(BaseSettings):
     GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE: int = Field(default=200, gt=0)
     GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE: int = Field(default=50, gt=0)
 
+    # 生成文章工作台（LangGraph agentic RAG；凭证复用 GEO_GENERATE_LLM_*）
+    # agent 循环预算（映射 recursion_limit）；Actor 墙钟为兜底，两者职责不混用
+    GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS: int = Field(default=25, ge=1)
+    GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS: int = Field(default=1800, gt=0)
+    # agent 运行轨迹日志：默认开启，每篇文章写一个纯文本轨迹文件（相对 CWD）；生产应急可关闭
+    GEO_GENERATE_AGENT_TRACE_ENABLED: bool = True
+    GEO_GENERATE_AGENT_TRACE_DIR: str = "./data/article_agent_trace"
+
     # 业务 API 鉴权（O7）
     API_AUTH_ENABLED: bool = False
     API_AUTH_DEFAULT_TENANT_ID: int = 1
@@ -735,6 +748,11 @@ class Settings(BaseSettings):
     def validate_report_storage_dir(cls, value: str) -> str:
         return _ensure_report_storage_dir(value)
 
+    @field_validator("GEO_GENERATE_AGENT_TRACE_DIR")
+    @classmethod
+    def validate_agent_trace_dir(cls, value: str) -> str:
+        return _ensure_dir(value, label="GEO_GENERATE_AGENT_TRACE_DIR")
+
     @field_validator(
         "COLLECTION_REQUEST_TIMEOUT_SECONDS",
         "COLLECTION_MAX_ATTEMPTS",
@@ -776,6 +794,8 @@ class Settings(BaseSettings):
         "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
         "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+        "GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS",
+        "GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY",
         "ANALYSIS_STALE_SECONDS",

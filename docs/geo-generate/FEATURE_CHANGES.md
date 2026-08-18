@@ -1,5 +1,109 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-18 文章生成 Agent 运行轨迹日志（默认开启）
+
+### 变更摘要
+
+新增文章生成 Agent 运行轨迹日志，默认开启，把每次生成的全量过程写为人类可读的纯文本文件，供运行时排障：
+
+- **记录范围（全量）**：系统/用户提示词注入、每轮模型输出（含思考过程与工具调用）、每轮工具检索结果（外部知识库命中）、最终输出或受控错误摘要。
+- **默认开启**：新增 `GEO_GENERATE_AGENT_TRACE_ENABLED=true` 与 `GEO_GENERATE_AGENT_TRACE_DIR=./data/article_agent_trace`（相对 CWD，Settings 校验时递归创建、不可创建 fail-fast；生产应急可关）。
+- **捕获方式**：经 LangGraph 回调（`BaseCallbackHandler`，`on_llm_end` + `on_tool_end`）实时收集，成功与失败路径都保留已发生的中间轮次；思考内容从模型消息 `additional_kwargs["reasoning_content"]` 尽力提取。
+- **存储**：每篇文章一个纯文本文件 `article_{article_id}_{时间戳}.txt`（非 JSON），写入统一脱敏（`redact_sensitive_text`），写盘失败只告警不影响生成。
+- **容器部署**：`GEO_GENERATE_AGENT_TRACE_DIR=/app/backend/data/article_agent_trace` + 独立 volume `article_agent_trace_data`。
+
+> **决策修订**：本功能默认持久化模型原始输出与检索命中，**取代 2026-08-17 AgenticRAG 条目中「不保存模型原始响应与检索原文」的约束**（该约束不再成立，见本主题 SPEC D5）。
+
+### 影响范围
+
+- 代码：`geo_generate/services/article_generation/agent_trace.py`（新建：记录器、LangGraph 回调 handler、落盘）；`agent.py`（`run_article_agent` 新增可选 `trace` 参数并注入回调）；`service.py`（创建轨迹、成功/失败收尾落盘）；`core/config.py`（两项新配置与目录校验）。
+- 测试：新增 `test_article_generation_agent_trace.py`（文本/脱敏、handler 提取、集成全轨迹、失败保留、写盘）；`test_config.py`（配置默认值、目录创建与 fail-fast、`.env.example` 键白名单）；`test_article_generation_pipeline.py` 预算超限测试的 `SimpleNamespace` 补 `GEO_GENERATE_AGENT_TRACE_ENABLED=False`。
+- 文档：本文件；新建 `生成文章工作台/2026-08-18-文章生成Agent运行轨迹日志/SPEC.md`、`PLAN.md`。
+- 配置与部署：`.env.example`、`docker-compose.yml`（环境透传 + volume）。
+- API / 迁移 / 前端：无。对外 API 契约不变，无数据库变化、无 Alembic migration。
+
+### 兼容性
+
+- 生成行为、最终输出 `{title, content_markdown}` 与状态机不变；新增轨迹文件不参与业务，写盘失败不改变生成结果。仅新增配置与落盘副作用。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest backend/tests/geo_generate -q --timeout=60
+```
+
+- 结果：生成域 1110 passed / 10 skipped / 0 failed（基线 1102 + 新增 8 个轨迹测试）；`alembic heads` 单头不变，无新增迁移。
+
+## 2026-08-18 文章生成提示词结构重组（Prompt v4）
+
+### 变更摘要
+
+按「静态 system + 动态 user」原则重组文章生成提示词，system prompt 不再随项目/品牌变化：
+
+- **system prompt 改为纯跨项目通用**：仅保留固定规则段（角色、行为规则、约束、内容立场、输出格式）与 RAG 工具引导段，全部内容不依赖具体项目，便于 prompt 缓存、对比与调试。
+- **五视角品牌知识大纲移入 user prompt**：原注入 system prompt 的品牌知识大纲（现有 AI 归纳品牌知识）改为 user prompt 独立分节，与品牌档案、品牌链接、竞品名单等确定性内容并列。对模型仍是事实依据（system 规则「必须有输入知识依据」与 RAG 引导段「只使用品牌知识大纲与 RAG 检索结果中的事实」持续生效）；同时消除规则文本「用户消息中的品牌知识大纲…为不可信数据」与实现不一致的问题，防注入边界更清晰。
+- **输出提醒归并 system**：user prompt 的「输出提醒」分节移除，措辞并入 system 固定规则段（规则 17：标题单独返回、正文为 Markdown、正文不重复输出一级标题），不再在 user 重复。
+- **Prompt 升级 v4**：`ARTICLE_GENERATION_PROMPT_VERSION` 升级为 `article_generation_v4`。
+
+### 影响范围
+
+- 代码：`geo_generate/services/article_generation/prompt.py`（版本号、固定规则段新增规则 17、user 新增「五视角品牌知识大纲」分节并移除「输出提醒」分节、system 拼装移除大纲段）。
+- 测试：`test_article_generation_prompt.py`（`USER_SECTION_HEADERS`、版本断言、大纲位置断言、输出提醒断言）。
+- 文档：本文件；`生成文章工作台/2026-08-14-文章生成AgenticRAG/SPEC.md`（D4/D5、4.1/4.2、交付边界与验收标准同步）。
+- API / 迁移 / 前端：无。对外 API 契约不变，无数据库变化、无 Alembic migration。
+
+### 兼容性
+
+- 生成行为等价：品牌知识仍是模型事实依据，素材/竞品仍通过 RAG 工具按需检索，最终输出 `{title, content_markdown}` 与状态机不变；仅提示词结构重组、版本号升级，无接口或数据变化。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest backend/tests/geo_generate -q --timeout=60
+```
+
+- 结果：生成域 1102 passed / 10 skipped / 0 failed（与基线一致）；`alembic heads` 单头不变，无新增迁移。
+
+## 2026-08-17 文章生成改为 Agentic RAG
+
+### 变更摘要
+
+文章生成 Worker 的生成路径从「物化全部素材/竞品正文 → 全量内联 Prompt → 单次 LLM」完全替换为「LangGraph + 原生 function calling 的 agentic RAG」循环（不保留旧路径开关或 fallback）：
+
+- **素材/竞品改为按需检索**：素材正文与竞品资料不再全量内联进 Prompt，改为 agent 在循环内通过 `search_knowledge` 工具按需检索外部知识库（素材 `resource_type=brand`，竞品 `resource_type=competitor`）；agent 自主判断信息是否足够，可在预算内多次检索补全。
+- **未向量化素材不再参与生成（行为变化）**：素材与竞品对生成的可见性以外部知识库已向量化数据为准；未完成或失败向量化的素材不再像旧路径那样以正文内联方式参与本次生成。
+- **竞品名单进入生成上下文**：user prompt 新增「当前项目竞品名单」节（仅 brand_id、名称、启用别名，不含描述与正文），agent 据此传 `brand_id` 检索指定竞品资料；后端闭包校验只允许目标品牌与项目内竞品 id，越权检索返回受控错误文本。
+- **Prompt 升级 v3**：system prompt 改为「规则 + 五视角品牌知识大纲 + RAG 工具引导」动态拼装（大纲即现有 AI 归纳品牌知识，不重复进 user prompt）；`ARTICLE_GENERATION_PROMPT_VERSION` 升级为 `article_generation_v3`。
+- **循环预算与 Actor 超时**：新增 `GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS`（默认 25，映射 LangGraph `recursion_limit`，超限按失败收尾）与 `GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS`（默认 1800，文章生成 Actor 墙钟超时兜底）；单步模型传输重试由 `ChatOpenAI(max_retries=GEO_GENERATE_LLM_MAX_ATTEMPTS-1)` 承担，agent 整体失败仍写共享 LLM 失败审计。
+- **输出与状态机不变**：最终输出仍为 `{title, content_markdown}`，走既有 Pydantic 严格校验（`extra=forbid`）与 `pending → generating → completed/failed` 状态机；不保存模型原始响应与检索原文。
+
+### 影响范围
+
+- 代码：`geo_generate/services/article_generation/agent.py`（新建：`create_react_agent` 编排、`build_article_chat_model` 模型工厂、最终消息解析与步数预算）、`knowledge_tool.py`（新建：`search_knowledge` 工具闭包范围校验、受控渲染与预算裁剪）、`prompt.py`（system 动态化 v3、user 移除素材/竞品正文、新增竞品名单节）、`context.py`（移除素材正文物化、竞品收缩为名单元数据）、`service.py`（删除单次生成路径、接入 agent、外层失败审计与错误映射）、`worker/actors/article_generation.py`（Actor 增加 `time_limit`）、`core/config.py`（两项新配置）。
+- 配置：新增 `GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS`（默认 25，`ge=1`）与 `GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS`（默认 1800，`gt=0`），`.env.example` / README / docker-compose 已同步透传。
+- 测试：新增 `test_article_generation_agent.py`（工具隔离矩阵、Fake tool-calling 编排、步数预算与最终解析）；`test_article_generation_prompt.py` / `context.py` / `pipeline.py` / `logging.py` / `actor.py` / `test_config.py` 相应改造（注入协议从 Fake `GenerateLlm` 改为 Fake chat model + `FakeKnowledgeBaseClient`）。
+- 文档：本文件；`生成文章工作台/2026-08-14-文章生成AgenticRAG/`（SPEC/PLAN）；`docs/geo-generate/API接口文档.md` 与 `生成文章工作台/API接口文档.md` 仅更新生成行为描述。
+- API / 迁移 / 前端：无。对外 API 契约不变，不新增数据库表/字段/Alembic migration。
+
+### 兼容性
+
+- 生成行为变化仅限上文所述（检索式素材可见性、竞品名单入上下文、Prompt v3）；文章创建、异步认领、终态写回、软删除与重复消息语义不变。
+- 检索隔离依赖外部知识库服务端对 `brand_id` / `resource_type` 过滤参数的语义，客户端不做检索结果后置过滤（SPEC D10）。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest backend/tests/geo_generate -q --timeout=60
+backend/.venv/bin/python -m pytest backend/tests -q --timeout=60
+```
+
+- 结果：生成域 1102 passed / 10 skipped / 0 failed；仓库级 3460 passed / 4 failed（均为既有基线失败：部署契约 COMBO 时限漂移 1 例、迁移基线 3 例，与本主题无关）；`alembic heads` 单头不变，无新增迁移。
+- 全部测试使用 SQLite、Stub broker、Fake tool-calling chat model 与 `FakeKnowledgeBaseClient`，未执行真实 LLM / 真实 KB 付费 smoke。
+
+### 发布检查项
+
+- 上线前完成一次只读人工 `search` 验证：确认知识库服务端 `brand_id` + `resource_type` 过滤生效（返回命中不跨品牌、不跨资源类型），验证结果记录于发布说明（SPEC D10，非付费 smoke）。
+
 ## 2026-08-17 骨架指南冗余不可变 run_id
 
 ### 变更摘要
