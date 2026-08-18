@@ -1,19 +1,16 @@
-"""骨架 Agent 模块：数据结构与 chat model 构建。
+"""骨架 Agent 模块：数据结构。
 
 ReAct 组合路径（LangGraph 预置 agent + fetch_url 工具）与 ``analyze_combo``
 占位均已移除。Stage C 组合由任务化 Worker 接线为「选 N → 抓取 → 预算淘汰 →
 ``synthesize_combo``」流程，落地于
 ``app.geo_generate.services.skeleton.combo_execution`` 与
 ``app.geo_generate.services.skeleton_synthesize.synthesize_combo``；
-本文件仅保留数据结构与 chat model 构建。
+本文件仅保留数据结构。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
-
-from langchain_openai import ChatOpenAI
 
 from app.geo_generate.article_types import SkeletonArticleType
 
@@ -54,26 +51,9 @@ class ComboResult:
     guide_json: dict | None = None
 
 
-def build_skeleton_chat_model(settings: Any) -> ChatOpenAI:
-    skeleton_model = (getattr(settings, "GEO_GENERATE_SKELETON_LLM_MODEL", "") or "").strip()
-    fallback_model = (getattr(settings, "GEO_GENERATE_LLM_MODEL", "") or "").strip()
-    base_url = (getattr(settings, "GEO_GENERATE_LLM_BASE_URL", "") or "").rstrip("/")
-    api_key = getattr(settings, "GEO_GENERATE_LLM_API_KEY", "") or ""
-    timeout = float(getattr(settings, "GEO_GENERATE_LLM_TIMEOUT_SECONDS", 120))
-    return ChatOpenAI(
-        model=(skeleton_model or fallback_model),
-        base_url=base_url,
-        api_key=api_key,
-        timeout=timeout,
-        max_retries=0,
-        temperature=0,
-    )
-
-
 __all__ = [
     "ComboInput",
     "ComboResult",
     "ComboUrlInput",
     "FetchSummary",
-    "build_skeleton_chat_model",
 ]

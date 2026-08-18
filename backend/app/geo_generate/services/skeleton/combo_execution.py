@@ -832,7 +832,6 @@ def execute_combo_task(
     session_factory: Callable[[], Session],
     task_id: int,
     *,
-    agent_model: Any | None = None,
     fetcher_factory: FetcherFactory | None = None,
     chromium_provider: Callable[[], PlaywrightRuntime] | None = None,
     settings: Any | None = None,
