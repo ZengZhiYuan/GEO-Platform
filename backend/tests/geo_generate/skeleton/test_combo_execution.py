@@ -23,8 +23,8 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from app.geo_generate.agents.fetch_tool import FetchOutcome
-from app.geo_generate.agents.skeleton_agent import (
+from app.geo_generate.clients.fetch_tool import FetchOutcome
+from app.geo_generate.services.skeleton.combo_types import (
     ComboInput,
     ComboUrlInput,
 )
@@ -37,7 +37,7 @@ from app.geo_generate.models import (
 )
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.services.llm import GenerateLlmError
-from app.geo_generate.services.prompts import SKELETON_SYNTHESIZE_PROMPT_VERSION
+from app.geo_generate.services.skeleton.prompts import SKELETON_SYNTHESIZE_PROMPT_VERSION
 from app.geo_generate.services.skeleton import combo_execution as combo_mod
 from app.geo_generate.services.skeleton.combo_execution import (
     _RecordingFetcher,
@@ -46,7 +46,7 @@ from app.geo_generate.services.skeleton.combo_execution import (
 )
 from app.geo_generate.services.skeleton.pipeline import create_skeleton_run
 from app.geo_generate.services.skeleton.citations import CitedUrl
-from app.geo_generate.services.skeleton_guide_schema import GuideJson
+from app.geo_generate.services.skeleton.guide_schema import GuideJson
 from app.geo_monitoring.models import MonitorProject
 
 URL_A = "https://example.com/a"

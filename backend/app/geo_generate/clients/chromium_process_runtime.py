@@ -17,7 +17,7 @@ import threading
 from collections.abc import Coroutine
 from typing import Any, TypeVar
 
-from app.geo_generate.agents.playwright_runtime import PlaywrightRuntime
+from app.geo_generate.clients.playwright_runtime import PlaywrightRuntime
 
 logger = logging.getLogger(__name__)
 

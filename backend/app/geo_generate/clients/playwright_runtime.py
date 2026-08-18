@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.geo_generate.agents.fetch_security import FetchSecurityError, UrlSecurityPolicy
+from app.geo_generate.clients.fetch_security import FetchSecurityError, UrlSecurityPolicy
 
 logger = logging.getLogger(__name__)
 

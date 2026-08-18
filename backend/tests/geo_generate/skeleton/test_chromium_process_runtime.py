@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from app.geo_generate.agents.chromium_process_runtime import (
+from app.geo_generate.clients.chromium_process_runtime import (
     get_process_playwright_runtime,
     reset_process_playwright_runtime_for_tests,
 )
-from app.geo_generate.agents.playwright_runtime import PlaywrightRuntime
+from app.geo_generate.clients.playwright_runtime import PlaywrightRuntime
 
 
 class FakePlaywright:
@@ -33,7 +33,7 @@ def test_get_process_playwright_runtime_reuses_instance(monkeypatch):
         return FakePlaywright()
 
     monkeypatch.setattr(
-        "app.geo_generate.agents.chromium_process_runtime._build_runtime",
+        "app.geo_generate.clients.chromium_process_runtime._build_runtime",
         lambda settings: PlaywrightRuntime(
             timeout_seconds=5, concurrency=1, max_html_bytes=1_000, factory=_factory
         ),
@@ -55,7 +55,7 @@ def test_reset_process_playwright_runtime_clears_singleton(monkeypatch):
         return runtime
 
     monkeypatch.setattr(
-        "app.geo_generate.agents.chromium_process_runtime._build_runtime",
+        "app.geo_generate.clients.chromium_process_runtime._build_runtime",
         _build,
     )
     first = get_process_playwright_runtime(settings=_fake_settings())

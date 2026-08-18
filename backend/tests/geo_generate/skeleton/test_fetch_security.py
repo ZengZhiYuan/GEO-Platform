@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Sequence
 
 import pytest
 
-from app.geo_generate.agents.fetch_security import FetchSecurityError, UrlSecurityPolicy
+from app.geo_generate.clients.fetch_security import FetchSecurityError, UrlSecurityPolicy
 
 Resolver = Callable[[str], Awaitable[Sequence[str]]]
 

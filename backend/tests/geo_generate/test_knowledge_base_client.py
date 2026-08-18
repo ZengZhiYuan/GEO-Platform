@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from app.geo_generate.services.knowledge_base import (
+from app.geo_generate.services.knowledge.client import (
     DocumentRef,
     FakeKnowledgeBaseClient,
     HttpKnowledgeBaseClient,
@@ -351,7 +351,7 @@ def test_get_knowledge_base_client_maps_not_configured(
 ) -> None:
     from app.core.exceptions import BusinessException
     from app.geo_generate.api import deps
-    from app.geo_generate.services import knowledge_base as kb_module
+    from app.geo_generate.services.knowledge import client as kb_module
 
     def _boom(settings=None):
         raise KnowledgeBaseNotConfiguredError("missing kb config")
@@ -370,7 +370,7 @@ def test_get_knowledge_base_client_closes_owned_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from app.geo_generate.api import deps
-    from app.geo_generate.services import knowledge_base as kb_module
+    from app.geo_generate.services.knowledge import client as kb_module
 
     client = FakeKnowledgeBaseClient()
     client.close = Mock()  # type: ignore[attr-defined]
@@ -391,7 +391,7 @@ def test_get_knowledge_base_client_closes_when_dependency_is_aborted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from app.geo_generate.api import deps
-    from app.geo_generate.services import knowledge_base as kb_module
+    from app.geo_generate.services.knowledge import client as kb_module
 
     client = FakeKnowledgeBaseClient()
     client.close = Mock()  # type: ignore[attr-defined]

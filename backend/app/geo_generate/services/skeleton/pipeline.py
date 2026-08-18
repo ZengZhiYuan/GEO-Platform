@@ -60,8 +60,11 @@ def create_skeleton_run(
 
     cfg = _resolve_settings(settings)
     moment = now or now_store()
-    window_days = _settings_int(cfg, "GEO_GENERATE_SKELETON_WINDOW_DAYS", 30)
     top_n = _settings_int(cfg, "GEO_GENERATE_SKELETON_TOP_SOURCES", 20)
+    # 数据窗口与定时批次触发间隔共用同一配置：窗口 = 一个调度周期
+    window_days = _settings_int(
+        cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 30
+    )
     window_end = moment
     window_start = moment - timedelta(days=window_days)
 

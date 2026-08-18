@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -30,7 +29,7 @@ from app.geo_generate.services.article_generation.prompt import (
     ArticleGenerationPrompts,
     GeneratedArticleOutput,
 )
-from app.geo_generate.services.knowledge_base import (
+from app.geo_generate.services.knowledge.client import (
     FakeKnowledgeBaseClient,
     KnowledgeBaseError,
     SearchHit,
@@ -307,9 +306,7 @@ def test_search_knowledge_no_hits_returns_no_results_text():
 # Task 4: LangGraph 编排与最终消息解析
 # ---------------------------------------------------------------------------
 
-JSON_FINAL = json.dumps(
-    {"title": "示例标题", "content_markdown": "# 示例正文"}, ensure_ascii=False
-)
+FINAL_MARKDOWN = "# 示例标题\n\n# 示例正文"
 
 
 def _parse_error_content(cases: list[str | object]):
@@ -321,54 +318,49 @@ def _parse_error_content(cases: list[str | object]):
         assert excinfo.value.retryable is False
 
 
-def test_parse_final_article_output_plain_json():
-    output = parse_final_article_output(JSON_FINAL)
+def test_parse_final_article_output_plain_markdown():
+    output = parse_final_article_output(FINAL_MARKDOWN)
 
     assert isinstance(output, GeneratedArticleOutput)
     assert output.title == "示例标题"
     assert output.content_markdown == "# 示例正文"
 
 
-def test_parse_final_article_output_strips_json_language_fence():
-    content = f"```json\n{JSON_FINAL}\n```"
+def test_parse_final_article_output_strips_markdown_language_fence():
+    content = f"```markdown\n{FINAL_MARKDOWN}\n```"
     output = parse_final_article_output(content)
 
     assert output.title == "示例标题"
 
 
 def test_parse_final_article_output_strips_plain_fence():
-    content = f"```\n{JSON_FINAL}\n```"
+    content = f"```\n{FINAL_MARKDOWN}\n```"
     output = parse_final_article_output(content)
 
     assert output.content_markdown == "# 示例正文"
 
 
 def test_parse_final_article_output_tolerates_surrounding_blank_lines():
-    content = f"\n\n```json\n{JSON_FINAL}\n```\n\n"
+    content = f"\n\n```markdown\n{FINAL_MARKDOWN}\n```\n\n"
     output = parse_final_article_output(content)
 
     assert output.title == "示例标题"
 
 
-def test_parse_final_article_output_invalid_json_raises_parse_error():
-    _parse_error_content(["不是 JSON", "```json\nnot json\n```"])
-
-
-def test_parse_final_article_output_missing_field_raises_parse_error():
-    _parse_error_content([json.dumps({"title": "只有标题"})])
-
-
-def test_parse_final_article_output_extra_field_raises_parse_error():
-    payload = json.dumps(
-        {"title": "标题", "content_markdown": "正文", "extra": 1},
-        ensure_ascii=False,
-    )
-    _parse_error_content([payload])
+def test_parse_final_article_output_missing_h1_raises_parse_error():
+    _parse_error_content(["## 不是一级标题\n\n正文", "纯文本正文"])
 
 
 def test_parse_final_article_output_blank_title_raises_parse_error():
-    payload = json.dumps({"title": "   ", "content_markdown": "正文"})
-    _parse_error_content([payload])
+    _parse_error_content(["#   \n\n正文", "#\n\n正文"])
+
+
+def test_parse_final_article_output_missing_body_raises_parse_error():
+    _parse_error_content(["# 只有标题", "# 只有标题\n\n   "])
+
+
+def test_parse_final_article_output_overlong_title_raises_parse_error():
+    _parse_error_content([f"# {'x' * 501}\n\n正文"])
 
 
 def test_parse_final_article_output_non_string_raises_parse_error():
@@ -487,7 +479,7 @@ def test_run_article_agent_multi_turn_retrieval_success():
             brand_id="88",
         ),
         _tool_call_ai(query="保湿成分", call_id="call-2"),
-        AIMessage(content=JSON_FINAL),
+        AIMessage(content=FINAL_MARKDOWN),
     ]
     model = FakeToolCallingChatModel(script)
 
@@ -520,7 +512,7 @@ def test_run_article_agent_multi_turn_retrieval_success():
 
 def test_run_article_agent_system_and_user_prompt_enter_graph():
     prompts = ArticleGenerationPrompts(system="SYSTEM-PROMPT", user="USER-PROMPT")
-    script = [AIMessage(content=JSON_FINAL)]
+    script = [AIMessage(content=FINAL_MARKDOWN)]
     model = FakeToolCallingChatModel(script)
 
     run_article_agent(
@@ -550,7 +542,7 @@ def test_run_article_agent_tool_message_flows_back_to_model():
     prompts = ArticleGenerationPrompts(system="SYS", user="USR")
     script = [
         _tool_call_ai(query="保湿成分", call_id="call-1"),
-        AIMessage(content=JSON_FINAL),
+        AIMessage(content=FINAL_MARKDOWN),
     ]
     model = FakeToolCallingChatModel(script)
 
@@ -605,7 +597,7 @@ def test_run_article_agent_recursion_limit_maps_max_steps(monkeypatch):
 
         def invoke(self, state, config=None):
             captured["config"] = config
-            return {"messages": [AIMessage(content=JSON_FINAL)]}
+            return {"messages": [AIMessage(content=FINAL_MARKDOWN)]}
 
     monkeypatch.setattr(agent_module, "create_react_agent", _ConfigCapturingAgent)
 

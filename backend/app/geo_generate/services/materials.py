@@ -16,8 +16,8 @@ from app.geo_generate.models import BrandMaterial
 from app.geo_generate.repositories import materials as material_repo
 from app.geo_generate.schemas.materials import MaterialCreate
 # 临时停用删除联动品牌知识重建；恢复时打开此 import
-# from app.geo_generate.services import knowledge as knowledge_service
-from app.geo_generate.services.knowledge_base import (
+# from app.geo_generate.services.knowledge import service as knowledge_service
+from app.geo_generate.services.knowledge.client import (
     KnowledgeBaseClient,
     KnowledgeBaseError,
 )

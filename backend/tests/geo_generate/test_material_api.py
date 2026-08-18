@@ -6,9 +6,9 @@ import pytest
 from sqlalchemy import func, select
 
 from app.core.timezone import now_store
-from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
+from app.geo_generate.services.knowledge.template import KNOWLEDGE_TEMPLATE
 from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask, BrandMaterial
-from app.geo_generate.services.knowledge_md import render_knowledge_markdown
+from app.geo_generate.services.knowledge.markdown import render_knowledge_markdown
 from app.geo_generate.services.llm import GenerateLlmError
 from app.geo_generate.services.task_inputs import material_input_hash
 
@@ -650,7 +650,7 @@ def test_create_material_stamps_audit_fields(db, target_brand, auth_context):
 def test_parse_material_stamps_updated_by(db, parse_failed_material, auth_context):
     """解析是更新路径：仅刷新 updated_by，不覆盖 created_by / tenant_id。"""
     from app.geo_generate.services import materials as material_service
-    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+    from app.geo_generate.services.knowledge.client import FakeKnowledgeBaseClient
 
     auth_context(tenant_id=100, actor_id=1001)
     row = material_service.parse_material(
@@ -713,7 +713,7 @@ def test_parse_material_api_ingest_failure_keeps_ready(
     client, db, pending_txt_for_vectorize, fake_kb
 ):
     """向量 ingest 失败：素材仍 ready，任务 failed。"""
-    from app.geo_generate.services.knowledge_base import KnowledgeBaseError
+    from app.geo_generate.services.knowledge.client import KnowledgeBaseError
 
     material = pending_txt_for_vectorize
 
@@ -818,7 +818,7 @@ def test_delete_material_vector_delete_failure_skips_rebuild(
     client, db, ready_materials, fake_oss, fake_llm, fake_kb
 ):
     """向量 delete 失败 → deletion_failed，不调用 LLM / 不成功重构。"""
-    from app.geo_generate.services.knowledge_base import KnowledgeBaseError
+    from app.geo_generate.services.knowledge.client import KnowledgeBaseError
 
     victim, _remaining = ready_materials
     victim.vector_raw_id = "raw-fail-delete"
@@ -856,7 +856,7 @@ def test_material_deleted_rebuild_failure_records_task_context(db, ready_materia
     from unittest.mock import Mock
 
     from app.core.llm_failure_log import LLMFailureSource
-    from app.geo_generate.services.knowledge import execute_material_deleted_rebuild
+    from app.geo_generate.services.knowledge.service import execute_material_deleted_rebuild
     from app.geo_generate.services.llm import GenerateLlmError
 
     captured_contexts = []

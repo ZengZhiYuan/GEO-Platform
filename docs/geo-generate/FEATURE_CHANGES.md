@@ -1,5 +1,85 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-18 文章生成输出改 Markdown、失败审计修复与轨迹目录迁移
+
+### 变更摘要
+
+生产事故（article_id=12）暴露三个叠加问题，本次一并修复：
+
+- **最终输出不再要求 JSON，直接输出 Markdown 文章**：`ARTICLE_GENERATION_SYSTEM_PROMPT` 升级 `v5`，要求模型第一行输出一级标题 `# 标题`、其余为正文，不再输出 `{title, content_markdown}` JSON；`parse_final_article_output` 从第一行 H1 提取 `title`、其余行为 `content_markdown`（无 H1 / 空正文 / 超长标题按 `parse_error` 失败）。落库字段与对外契约不变。
+- **LLM 失败审计 error_category 对齐 DB 约束**：`_write_generation_failure_audit` 此前把 `GenerateLlmError.code`（`parse_error` 等）透传为 `error_category`，违反 `ck_geo_llm_call_log_category` 导致审计整行插入失败（失败证据丢失）。现在 `GenerateLlmError` 增加 `category` 属性（code → category 映射表，兜底 `unknown`），审计按 `category` 写库。
+- **轨迹目录迁移并宽容化**：`GEO_GENERATE_AGENT_TRACE_DIR` 默认值改 `/app/logs/geo-generate/article_agent_trace`（原 `./data/article_agent_trace`）；Settings 校验不再 fail-fast（目录不可创建仅告警，不影响服务启动与生成）；entrypoint 在 root 阶段创建目录并 chown 给降权用户，修复 named volume 首次挂载归 root 导致轨迹写盘 `PermissionError`。
+
+### 影响范围
+
+- 代码：`services/article_generation/prompt.py`（v5 提示词）、`agent.py`（H1 解析）、`services/llm.py`（category 映射）、`service.py`（审计 category）、`core/config.py`（目录默认值与宽容校验）。
+- 测试：`test_article_generation_agent.py` / `pipeline.py` / `prompt.py` / `logging.py` / `agent_trace.py`（markdown 输出语义）、`test_config.py`（宽容校验语义）。
+- 部署：`docker-compose.yml`（`GEO_GENERATE_AGENT_TRACE_DIR` 与 volume 挂载点）、`backend/docker/entrypoint.sh`（chown）、根 `.env.example`（默认值）。
+- 数据库 / API / 前端：无变化，无 Alembic migration；`title` / `content_markdown` 落库字段与既有接口契约不变。
+- 已部署环境：旧 volume `geo_platform_article_agent_trace_data` 内的历史轨迹保留但不再挂载（挂载点变更），需要重新拉起服务生效。
+
+### 验证方式
+
+- 专项回归：`test_article_generation_agent.py`、`pipeline.py`、`prompt.py`、`logging.py`、`agent_trace.py`、`test_config.py`、`geo_monitoring/test_llm_call_log.py` 全绿（246 passed）。
+- 生成域全量回归 `backend/tests/geo_generate` 通过；`alembic heads` 不变。
+- 文档：AgenticRAG SPEC（D7 / 输出与校验 / 测试策略）与轨迹日志 SPEC（配置表）已同步。
+
+## 2026-08-18 生成域结构归位治理（内部重构说明）
+
+### 变更摘要
+
+修复 `geo_generate` 四类结构问题，全程纯结构平移、零对外行为变更（详见 `docs/geo-generate/2026-08-18-生成域结构归位治理/SPEC.md`）：
+
+- **骨架归位**：`services/` 根 5 个 `skeleton_*` 平铺文件并入 `services/skeleton/`（`synthesize` / `selection` / `guide_schema` / `context_budget`），`services/prompts.py` 移入 `services/skeleton/prompts.py`（骨架 Prompt 唯一事实源），`agents/skeleton_agent.py` 残留的 4 个组合流水线 dataclass 成 `services/skeleton/combo_types.py`，`services/skeleton_body_extract.py` 随唯一消费者移入 `clients/body_extract.py`。
+- **knowledge 收包**：`services/knowledge.py` / `knowledge_md.py` / `knowledge_prompt.py` / `knowledge_base.py` 与域根 `knowledge_template.py` 收进新包 `services/knowledge/`，按职责命名 `service` / `markdown` / `prompts` / `client` / `template`。
+- **agents 改名**：`agents/` 整目录改名 `clients/`（5 个网页抓取栈文件，名实相符）。
+- **死目录清理**：删除未跟踪的 `geo_generate/skeleton/` 残留目录。
+
+### 影响范围
+
+- 纯结构平移：函数、类、常量逐字平移，仅改文件位置与 import 路径；`services/knowledge/__init__.py` 仅 docstring，无 re-export。
+- API 契约、路由、Pydantic schema、数据库结构、Alembic migration、Worker/Scheduler 行为均不变；`geo_monitoring` 与前端不波及。
+- `backend/tests/**` 仅同步 import 与字符串 mock patch 路径（含 3 处 `agents.chromium_process_runtime._build_runtime` patch）；`test_layering_boundaries.py` 守护断言更新并新增反平铺断言（`services/` 根不得再出现 `skeleton_*.py` / `knowledge*.py`、`agents/` 不得复活）。
+
+### 验证方式
+
+- `geo_generate` 全量回归 1111 passed（10 skipped）、`geo_monitoring` 全量回归全绿；守护测试更新并完成一次转红验证后还原。
+- SPEC §4.3 三条残留扫描对 `backend/` 0 命中；`alembic heads` 输出与重构前一致。
+- 唯一已知失败 `test_prepare_skeleton_run_creates_classification_manifest` 为既有环境敏感失败（本机 `.env` 配置 `GEO_GENERATE_SKELETON_TOP_SOURCES=10` 使测试期望 20 个信源的断言不成立；`GEO_GENERATE_SKELETON_TOP_SOURCES=20` 覆盖后通过），与本重构无关。
+
+
+## 2026-08-18 骨架分析窗口与触发间隔合并为单一配置
+
+### 变更摘要
+
+信源文章骨架分析的数据窗口与定时批次触发间隔合并，删除 `GEO_GENERATE_SKELETON_WINDOW_DAYS`，统一使用 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30）：
+
+- 语义统一为「**一个调度周期 = 数据窗口**」：每次 run 分析 `[now - INTERVAL_DAYS, now)` 的被引引用，与定时批次"距上次成功 run 不足 INTERVAL_DAYS 则跳过"的幂等判定共用同一值。
+- 默认值两者此前均为 30，默认行为零变化；合并后不再支持"窗口 > 间隔"（如每月跑但看 90 天）的独立配置。
+- run 创建快照 `params.window_days` 键保留（仅审计，无下游消费），值 = 调度间隔。
+
+### 影响范围
+
+- 代码：`core/config.py`（删除字段定义与数值 validator 清单项）、`geo_generate/services/skeleton/pipeline.py`（`create_skeleton_run` 窗口改读 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`）。
+- 测试：`test_config.py`（`.env.example` 键白名单）、`test_skeleton_config.py`（默认值断言移除，`GEO_GENERATE_SKELETON_WINDOW_DAYS` 加入已移除清单）、`test_skeleton_pipeline.py`（fixture 属性替换）。
+- 配置：`.env.example` 删除该配置，间隔项注释补充「窗口 = 触发间隔」说明；README 配置表同步（并顺手清理上一 commit 遗漏的「步数上限 / 模型覆盖」过期描述）。
+- API / 迁移 / 前端：无。对外 API 契约不变（run 窗口由 DB 列 `window_start/end` 提供），无数据库变化、无 Alembic migration。
+
+### 兼容性
+
+- 对生成行为零影响：定时批次路径（interval 判定 + 窗口）此前与合并后计算一致（默认 30/30）；手动触发路径窗口同样跟随间隔（与旧默认行为一致）。
+- 历史 `run.params` 已持久化的 `window_days` 键保留（JSON 快照，不迁移、不影响执行）。
+- 已部署环境若显式配置过 `GEO_GENERATE_SKELETON_WINDOW_DAYS`，需删除该行（多余配置不再被识别，pydantic 忽略未知键，不报错）。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest backend/tests/geo_generate/skeleton backend/tests/test_config.py -q --timeout=60
+```
+
+- 结果：565 passed；唯一失败 `test_prepare_skeleton_run_creates_classification_manifest` 为既有环境敏感失败（本机 `.env` 配置 `GEO_GENERATE_SKELETON_TOP_SOURCES=10` 使测试期望 20 个信源的断言不成立；stash 回退到改动前同样失败，且以 `GEO_GENERATE_SKELETON_TOP_SOURCES=20` 覆盖后通过），与本变更无关。
+
+
 ## 2026-08-18 骨架分析死配置清理（ReAct 遗留参数移除）
 
 ### 变更摘要

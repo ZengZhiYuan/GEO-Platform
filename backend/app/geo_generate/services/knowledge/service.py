@@ -32,18 +32,18 @@ from app.core.config import get_settings
 from app.core.exceptions import BusinessException
 from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
 from app.core.timezone import from_store, now_store
-from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
+from app.geo_generate.services.knowledge.template import KNOWLEDGE_TEMPLATE
 from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask
 from app.geo_generate.repositories import kb_items as kb_item_repo
 from app.geo_generate.repositories import kb_revisions as kb_revision_repo
 from app.geo_generate.repositories import kb_tasks as kb_task_repo
 from app.geo_generate.repositories import materials as material_repo
-from app.geo_generate.services.knowledge_md import (
+from app.geo_generate.services.knowledge.markdown import (
     parse_knowledge_markdown,
     render_knowledge_markdown,
 )
 from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
-from app.geo_generate.services.knowledge_prompt import (
+from app.geo_generate.services.knowledge.prompts import (
     AI_SUMMARIZE_SYSTEM_PROMPT,
     build_ai_summarize_user_prompt,
 )

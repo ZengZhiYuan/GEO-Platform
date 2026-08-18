@@ -1,6 +1,6 @@
 """品牌知识 AI 归纳提示词统一管理。
 
-Prompt 文案与拼装归属本模块；业务校验 / 输出 Schema / 执行逻辑仍留在 knowledge.py。
+Prompt 文案与拼装归属本模块；业务校验 / 输出 Schema / 执行逻辑仍留在 service.py。
 """
 
 from __future__ import annotations
