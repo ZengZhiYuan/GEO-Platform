@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import inspect
 from io import BytesIO
 from pathlib import Path
@@ -22,6 +22,7 @@ from app.geo_monitoring.services import work_citation_tracking
 from app.geo_monitoring.models import (
     AIPlatform,
     Brand,
+    DomainSourceType,
     MonitorProject,
     MonitorRun,
     Prompt,
@@ -125,6 +126,137 @@ def _create_work(client, project_id: int, *, url: str, title: str = "测试文�
     assert body["code"] == 0, body
     assert body["data"]["created_count"] == 1
     return body["data"]["items"][0]
+
+
+def _seed_domain_source_type(db, *, domain: str, source_type: str) -> None:
+    from app.geo_monitoring.services.domain_source_types import CLASSIFIER_VERSION
+
+    db.add(
+        DomainSourceType(
+            domain=domain,
+            source_type=source_type,
+            classification_source="llm",
+            classifier_version=CLASSIFIER_VERSION,
+            model_name="test-model",
+            classified_at=datetime.now(timezone.utc),
+        )
+    )
+    db.commit()
+
+
+def test_batch_create_classifies_source_type_from_cache(
+    client, project_id, session_factory
+) -> None:
+    with session_factory() as db:
+        _seed_domain_source_type(db, domain="cached.example.com", source_type="news_media")
+    created = _create_work(client, project_id, url="https://cached.example.com/article")
+    assert created["source_type"] == "news_media"
+    assert created["source_type_label"] == "新闻/行业媒体"
+
+
+def test_batch_create_writes_classifier_version_from_cache(
+    client, project_id, session_factory
+) -> None:
+    with session_factory() as db:
+        _seed_domain_source_type(db, domain="cached.example.com", source_type="news_media")
+    _create_work(client, project_id, url="https://cached.example.com/article")
+    with session_factory() as db:
+        work = db.execute(
+            select(TrackedWork).where(TrackedWork.project_id == project_id)
+        ).scalar_one()
+        assert work.source_type == "news_media"
+        assert work.source_classifier_version is not None
+
+
+def test_batch_create_classifies_project_official_domain(
+    client, project_id, session_factory
+) -> None:
+    with session_factory() as db:
+        project = db.execute(
+            select(MonitorProject).where(MonitorProject.id == project_id)
+        ).scalar_one()
+        project.official_domain = "brand.example.com"
+        db.commit()
+    created = _create_work(client, project_id, url="https://brand.example.com/article")
+    assert created["source_type"] == "enterprise_official"
+    assert created["source_type_label"] == "企业/景区官网"
+
+
+def test_batch_create_classifies_rule_domain(client, project_id) -> None:
+    created = _create_work(client, project_id, url="https://www.bilibili.com/video/1")
+    assert created["source_type"] == "content_social"
+
+
+def test_batch_create_defaults_other_when_no_classification(
+    client, project_id
+) -> None:
+    created = _create_work(
+        client, project_id, url="https://unknown-example-xyz.com/article"
+    )
+    assert created["source_type"] == "other"
+
+
+def test_batch_create_ignores_soft_deleted_cache(
+    client, project_id, session_factory
+) -> None:
+    with session_factory() as db:
+        from app.geo_monitoring.services.domain_source_types import CLASSIFIER_VERSION
+
+        row = DomainSourceType(
+            domain="deleted.example.com",
+            source_type="news_media",
+            classification_source="llm",
+            classifier_version=CLASSIFIER_VERSION,
+            model_name="test-model",
+            classified_at=datetime.now(timezone.utc),
+        )
+        db.add(row)
+        db.flush()
+        row.is_deleted = True
+        db.commit()
+    created = _create_work(client, project_id, url="https://deleted.example.com/a")
+    assert created["source_type"] == "other"
+
+
+def test_batch_create_classifies_mixed_domains(
+    client, project_id, session_factory
+) -> None:
+    with session_factory() as db:
+        _seed_domain_source_type(db, domain="cached.example.com", source_type="news_media")
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {"title": "缓存命中", "url": "https://cached.example.com/a"},
+                {"title": "规则命中", "url": "https://bilibili.com/v"},
+                {"title": "未命中", "url": "https://unknown-example-xyz.com/c"},
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["data"]["created_count"] == 3
+    types = {
+        item["source_url"]: item["source_type"]
+        for item in body["data"]["items"]
+    }
+    assert types["https://cached.example.com/a"] == "news_media"
+    assert types["https://bilibili.com/v"] == "content_social"
+    assert types["https://unknown-example-xyz.com/c"] == "other"
+
+
+def test_import_classifies_source_type(client, project_id, session_factory) -> None:
+    with session_factory() as db:
+        _seed_domain_source_type(db, domain="cached.example.com", source_type="news_media")
+    response = _upload_import_xlsx(
+        client,
+        project_id,
+        [("https://cached.example.com/imported", "导入作品")],
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["data"]["created_count"] == 1
+    assert body["data"]["items"][0]["source_type"] == "news_media"
 
 
 def _create_project(
