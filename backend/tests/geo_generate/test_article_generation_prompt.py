@@ -9,7 +9,6 @@ from pydantic import ValidationError
 
 from app.geo_generate.services.article_generation.context import ArticleGenerationContext
 from app.geo_generate.services.article_generation.prompt import (
-    ARTICLE_GENERATION_SYSTEM_PROMPT,
     ArticleGenerationPrompts,
     GeneratedArticleOutput,
     build_article_generation_prompts,
@@ -24,34 +23,6 @@ USER_SECTION_HEADERS = (
     "## 当前全部品牌链接",
     "## 当前项目竞品名单",
 )
-
-GUIDE_JSON = {
-    "schema_version": 1,
-    "title_pattern": {
-        "template": "{主题}攻略",
-        "examples": ["北京三日游攻略"],
-        "notes": "标题包含核心关键词",
-    },
-    "sections": [
-        {
-            "order": 1,
-            "role": "hook",
-            "heading_pattern": "为什么选择{主题}",
-            "purpose": "开头制造吸引力",
-            "fill": {
-                "information_types": ["适用人群"],
-                "sentence_patterns": ["{人群}最关心的{话题}"],
-                "evidence_usage": ["引用样本使用体验"],
-            },
-            "citation_hotspot": {
-                "is_hotspot": True,
-                "evidence": "样本都提到{要点}",
-            },
-        }
-    ],
-    "overall_fill_guidance": ["按 hook 展开全文"],
-    "source_observations": ["样本标题均含关键词"],
-}
 
 
 def _full_context(**overrides: Any) -> ArticleGenerationContext:
@@ -125,7 +96,6 @@ def _full_context(**overrides: Any) -> ArticleGenerationContext:
             "article_type_code": "form_howto",
             "article_type_name": "攻略类",
             "guide_markdown": "# 结构\n\n当前骨架哨兵：完整骨架 Markdown。\n",
-            "guide_json": GUIDE_JSON,
         },
     )
     fields.update(overrides)
@@ -174,8 +144,9 @@ def test_article_generation_system_prompt_forbids_brand_negatives_and_pitfall_st
         "不做无事实依据的负面评价",
     ):
         assert marker in system
-    # 规则段保持模块常量，并作为动态拼装 system prompt 的起始段
-    assert prompts.system.startswith(ARTICLE_GENERATION_SYSTEM_PROMPT)
+    # system prompt 首句按文章类型名渲染角色定位，规则段保持模块模板
+    assert prompts.system.startswith("你是「攻略类」创作大师。")
+    assert "GEO 文章创作助手" not in prompts.system
 
 
 def test_build_article_generation_prompts_no_longer_inlines_material_and_competitor_bodies():
@@ -427,286 +398,23 @@ def test_build_article_generation_prompts_section_order_with_full_context():
     assert "不得重复输出一级标题" in prompts.system
 
 
-def test_prompt_includes_sections_summary_and_full_markdown_guide():
-    """「当前信源文章骨架」段按 sections 摘要展示结构指令，并保留完整 Markdown 写作指导。"""
+def test_prompt_includes_full_markdown_guide():
+    """「当前信源文章骨架」段直接注入完整骨架 Markdown；guide_json 不再消费。"""
     prompts = build_article_generation_prompts(_full_context())
 
-    # 骨架段只保留 sections 摘要与完整 Markdown 写作指导；
-    # 元数据与「目标发布配置」重复，不再注入
+    # 骨架段只保留完整骨架 Markdown；元数据与「目标发布配置」重复，不再注入
     assert "## 当前信源文章骨架" in prompts.user
-    assert "完整骨架 Markdown" in prompts.user
-    assert "当前骨架哨兵：完整骨架 Markdown。" in prompts.user
     skeleton_section = _section_body(prompts.user, "## 当前信源文章骨架")
+    assert "当前骨架哨兵：完整骨架 Markdown。" in skeleton_section
     assert "元数据" not in skeleton_section
     assert "run_id" not in prompts.user
     assert "normalized_domain" not in prompts.user
     assert "guide_markdown" not in prompts.user
-
-    # sections 摘要：逐节展示 order / role / heading_pattern / purpose
-    assert "### 骨架 sections 摘要" in prompts.user
-    assert "1. hook" in prompts.user
-    assert "为什么选择{主题}" in prompts.user
-    assert "开头制造吸引力" in prompts.user
-
-    # 指令措辞：按 sections 顺序与 heading_pattern 组织正文，通读完整 Markdown 指导
-    assert "按骨架 sections 的 order 顺序逐节展开正文" in prompts.user
-    assert "heading_pattern" in prompts.user
-    assert "通读" in prompts.user
-    assert "完整骨架 Markdown" in prompts.user
+    # guide_json 已不产出也不再消费：sections 摘要与降级提示均不再出现
+    assert "骨架 sections 摘要" not in prompts.user
+    assert "无可用 guide_json" not in prompts.user
 
     # 系统提示明确要求按骨架 H2/H3 层级写作并通读 Markdown 指导
     assert "H2" in prompts.system
     assert "H3" in prompts.system
     assert "通读" in prompts.system
-
-
-def test_prompt_sections_summary_degrades_gracefully_without_guide_json():
-    """guide_json 为 None 时保留完整 Markdown 指导，sections 摘要降级为明确提示。"""
-    context = _full_context()
-    context.guide["guide_json"] = None
-    prompts = build_article_generation_prompts(context)
-
-    assert "当前骨架哨兵：完整骨架 Markdown。" in prompts.user
-    assert "（无可用 guide_json 结构）" in prompts.user
-    assert "骨架 sections 摘要" not in prompts.user
-
-
-@pytest.mark.parametrize(
-    "malformed",
-    [
-        "not-a-dict",
-        ["not-a-dict"],
-        {"sections": "not-a-list"},
-        {"schema_version": 1, "sections": [None, {"order": 1, "role": "hook"}]},
-        {"sections": []},
-    ],
-)
-def test_prompt_sections_summary_degrades_on_malformed_guide_json(malformed):
-    """guide_json 为畸形结构（非 dict / sections 非 list / section 非 dict）时安全降级。
-
-    不抛异常：完整 Markdown 指导保留；sections 摘要段不渲染或只渲染可读部分。
-    """
-    context = _full_context()
-    context.guide["guide_json"] = malformed
-    prompts = build_article_generation_prompts(context)
-
-    assert "当前骨架哨兵：完整骨架 Markdown。" in prompts.user
-    if malformed == {"schema_version": 1, "sections": [None, {"order": 1, "role": "hook"}]}:
-        # 部分 section 畸形时安全跳过，其余正常渲染（v1 分派）
-        assert "骨架 sections 摘要" in prompts.user
-        assert "1. hook" in prompts.user
-    else:
-        assert "（无可用 guide_json 结构）" in prompts.user
-        assert "骨架 sections 摘要" not in prompts.user
-
-
-def test_prompt_renders_v2_title_h2_and_h3_hierarchy():
-    """v2 guide_json：渲染标题模式、H2 顺序与 H3 父子序号，并展示各节点 purpose。"""
-    guide_json = {
-        "schema_version": 2,
-        "title_pattern": "{事件}+{动作}+{影响}",
-        "sections": [
-            {
-                "heading_pattern": "事件概述",
-                "purpose": "交代核心事实",
-            },
-            {
-                "heading_pattern": "项目亮点",
-                "purpose": "概括项目亮点",
-                "subsections": [
-                    {
-                        "heading_pattern": "技术呈现",
-                        "purpose": "说明技术与效果",
-                    },
-                    {
-                        "heading_pattern": "互动体验",
-                        "purpose": "说明参与方式",
-                    },
-                ],
-            },
-        ],
-    }
-    context = _full_context(
-        guide={"run_id": 501, "guide_markdown": "完整指导", "guide_json": guide_json}
-    )
-    prompts = build_article_generation_prompts(context)
-    assert "标题模式：{事件}+{动作}+{影响}" in prompts.user
-    assert "1. H2：事件概述" in prompts.user
-    assert "2. H2：项目亮点" in prompts.user
-    assert "2.1 H3：技术呈现" in prompts.user
-    assert "2.2 H3：互动体验" in prompts.user
-    assert prompts.user.index("2.1 H3：技术呈现") < prompts.user.index("2.2 H3：互动体验")
-    # 每节点展示 purpose
-    assert "交代核心事实" in prompts.user
-    assert "说明参与方式" in prompts.user
-    # 完整 Markdown 指导仍保留
-    assert "完整指导" in prompts.user
-
-
-def test_prompt_renders_v2_h2_without_h3():
-    """v2 无 H3 的 H2 正常渲染，不出现 H3 行。"""
-    guide_json = {
-        "schema_version": 2,
-        "title_pattern": "{事件}+{影响}",
-        "sections": [
-            {"heading_pattern": "事件概述", "purpose": "交代核心事实"},
-            {"heading_pattern": "延伸影响", "purpose": "概括影响"},
-        ],
-    }
-    context = _full_context(
-        guide={"run_id": 501, "guide_markdown": "完整指导", "guide_json": guide_json}
-    )
-    prompts = build_article_generation_prompts(context)
-    assert "1. H2：事件概述" in prompts.user
-    assert "2. H2：延伸影响" in prompts.user
-    assert "H3：" not in prompts.user
-
-
-def test_prompt_renders_v3_guidance_in_sections_summary():
-    """v3 guide_json：sections 摘要同时渲染 H2/H3 与各节点 guidance 写作要点。"""
-    guide_json = {
-        "schema_version": 3,
-        "title_pattern": "{事件}+{动作}+{影响}",
-        "sections": [
-            {
-                "heading_pattern": "事件概述",
-                "purpose": "交代核心事实",
-                "guidance": "给出时间线与核心数字",
-            },
-            {
-                "heading_pattern": "项目亮点",
-                "purpose": "概括项目亮点",
-                "guidance": "逐条列出亮点并用样本证据支撑",
-                "subsections": [
-                    {
-                        "heading_pattern": "技术呈现",
-                        "purpose": "说明技术与效果",
-                        "guidance": "引用效果数据，避免空泛形容",
-                    },
-                ],
-            },
-        ],
-    }
-    context = _full_context(
-        guide={"run_id": 501, "guide_markdown": "完整指导", "guide_json": guide_json}
-    )
-    prompts = build_article_generation_prompts(context)
-    assert "标题模式：{事件}+{动作}+{影响}" in prompts.user
-    assert "1. H2：事件概述" in prompts.user
-    assert "2. H2：项目亮点" in prompts.user
-    assert "2.1 H3：技术呈现" in prompts.user
-    # 节级与子节级 guidance 要点随摘要渲染
-    assert "；要点：给出时间线与核心数字" in prompts.user
-    assert "；要点：逐条列出亮点并用样本证据支撑" in prompts.user
-    assert "；要点：引用效果数据，避免空泛形容" in prompts.user
-    # 完整 Markdown 指导仍保留
-    assert "完整指导" in prompts.user
-
-
-def test_prompt_v3_missing_guidance_skips_rendering():
-    """v3 数据缺 guidance（历史防御）时只跳过要点渲染，结构照常展示。"""
-    guide_json = {
-        "schema_version": 3,
-        "title_pattern": "{事件}+{影响}",
-        "sections": [
-            {"heading_pattern": "事件概述", "purpose": "交代核心事实"},
-            {
-                "heading_pattern": "延伸影响",
-                "purpose": "概括影响",
-                "subsections": [{"heading_pattern": "后续", "purpose": "说明后续"}],
-            },
-        ],
-    }
-    context = _full_context(
-        guide={"run_id": 501, "guide_markdown": "完整指导", "guide_json": guide_json}
-    )
-    prompts = build_article_generation_prompts(context)
-    assert "1. H2：事件概述" in prompts.user
-    assert "2.1 H3：后续" in prompts.user
-    assert "；要点：" not in prompts.user
-
-
-def test_prompt_keeps_v1_sections_summary_compatible():
-    """历史 v1 guide_json 摘要行为保持兼容（order / role / heading_pattern / purpose）。"""
-    guide_json = dict(GUIDE_JSON)
-    guide_json["sections"] = [
-        {
-            "order": 1,
-            "role": "hook",
-            "heading_pattern": "为什么选择{主题}",
-            "purpose": "开头制造吸引力",
-            "fill": {
-                "information_types": ["适用人群"],
-                "sentence_patterns": ["{人群}最关心的{话题}"],
-                "evidence_usage": ["引用样本使用体验"],
-            },
-            "citation_hotspot": {
-                "is_hotspot": True,
-                "evidence": "样本都提到{要点}",
-            },
-        },
-        {
-            "order": 2,
-            "role": "steps",
-            "heading_pattern": "步骤一：{动作}",
-            "purpose": "给出具体操作步骤",
-            "fill": {
-                "information_types": ["操作要点"],
-                "sentence_patterns": ["先{动作}，再{后续}"],
-                "evidence_usage": ["引用具体步骤描述"],
-            },
-            "citation_hotspot": {
-                "is_hotspot": False,
-                "evidence": "样本步骤描述",
-            },
-        },
-    ]
-    context = _full_context(guide={"run_id": 501, "guide_markdown": "完整指导", "guide_json": guide_json})
-
-    prompts = build_article_generation_prompts(context)
-    assert "1. hook" in prompts.user
-    assert "2. steps" in prompts.user
-    assert "步骤一：{动作}" in prompts.user
-    assert "给出具体操作步骤" in prompts.user
-
-
-@pytest.mark.parametrize(
-    "guide_json",
-    [
-        {"schema_version": 99, "sections": []},
-        {"schema_version": 2, "title_pattern": "标题", "sections": "bad"},
-        {
-            "schema_version": 2,
-            "title_pattern": "标题",
-            "sections": [{"heading_pattern": "H2", "purpose": "目的", "subsections": "bad"}],
-        },
-    ],
-)
-def test_prompt_degrades_safely_for_unknown_or_malformed_v2(guide_json):
-    """未知版本与畸形 v2：不抛异常，完整 Markdown 指导始终保留。"""
-    context = _full_context(
-        guide={"run_id": 501, "guide_markdown": "完整指导", "guide_json": guide_json}
-    )
-    prompts = build_article_generation_prompts(context)
-    assert "完整指导" in prompts.user
-
-
-def test_prompt_v2_malformed_h3_skips_only_h3():
-    """畸形 subsections 只跳过 H3，合法 H2 仍安全渲染。"""
-    guide_json = {
-        "schema_version": 2,
-        "title_pattern": "{事件}+{影响}",
-        "sections": [
-            {"heading_pattern": "事件概述", "purpose": "交代核心事实"},
-            {"heading_pattern": "项目亮点", "purpose": "概括亮点", "subsections": "bad"},
-            {"heading_pattern": "延伸影响", "purpose": "概括影响"},
-        ],
-    }
-    context = _full_context(
-        guide={"run_id": 501, "guide_markdown": "完整指导", "guide_json": guide_json}
-    )
-    prompts = build_article_generation_prompts(context)
-    assert "1. H2：事件概述" in prompts.user
-    assert "2. H2：项目亮点" in prompts.user
-    assert "3. H2：延伸影响" in prompts.user
-    assert "H3：" not in prompts.user

@@ -231,6 +231,10 @@ def run_combo(cfg, spec: ComboSpec, samples: list[dict], run_id: int,
         item["url"] for item in samples
         if _url_sha256(item["normalized_url"]) in llm_hashes
     ] if result.status == "succeeded" else []
+    # 分类行 url → 引用次数映射，供 fetch CSV 标注
+    citation_count_by_url = {
+        item["url"]: int(item.get("citation_count") or 0) for item in samples
+    }
     return {
         "key": spec.key,
         "status": result.status,
@@ -244,6 +248,7 @@ def run_combo(cfg, spec: ComboSpec, samples: list[dict], run_id: int,
         "model": llm.model,
         "markdown": result.markdown,
         "fetch_outcomes": outcomes,
+        "citation_count_by_url": citation_count_by_url,
     }
 
 
@@ -267,18 +272,22 @@ def write_outputs(out_dir: Path, results: list[dict]) -> None:
                  r["fetch_total"], r["fetch_succeeded"], r["fetch_skipped"],
                  r["final_url_count"], r["model"]]
             )
-    # 运行时实际抓取的 URL 台账：每个组合一个 CSV
+    # 运行时实际抓取的 URL 台账：每个组合一个 CSV，附引用次数
     fetch_dir = out_dir / "fetch"
     fetch_dir.mkdir(parents=True, exist_ok=True)
     for r in results:
         outcomes = r.get("fetch_outcomes") or []
+        citation_map = r.get("citation_count_by_url") or {}
         fetch_path = fetch_dir / f"{r['key'].replace(':', '_')}.csv"
         with open(fetch_path, "w", encoding="utf-8", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["url", "ok", "method", "primary_error", "fallback_error"])
+            writer.writerow(
+                ["url", "citation_count", "ok", "method", "primary_error", "fallback_error"]
+            )
             for outcome in outcomes:
                 writer.writerow(
-                    [outcome.url, int(outcome.ok), outcome.method or "",
+                    [outcome.url, citation_map.get(outcome.url, 0), int(outcome.ok),
+                     outcome.method or "",
                      outcome.primary_error or "", outcome.fallback_error or ""]
                 )
         r["fetch_log_path"] = str(fetch_path)

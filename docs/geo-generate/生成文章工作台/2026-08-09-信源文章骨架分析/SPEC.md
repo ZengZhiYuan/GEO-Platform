@@ -30,7 +30,7 @@
 
 | 项 | 说明 |
 | --- | --- |
-| 引用聚合 | 按 project 与时间窗口加载 `is_citation=true` 引用，按 `normalized_domain` 聚合取 Top N 信源 |
+| 引用聚合 | 按 project 与时间窗口使用监测域 `source-urls` 同一事实口径加载有效引用 URL，按规范化域名聚合取 Top N 信源 |
 | URL 文章类型分类 | LLM 依据 url / title / quoted_text / site_name 将去重后的 URL 分入 12 类；分批调用、严格 JSON、失败重试一次 |
 | 骨架 Agent | 每个「信源 × 类型」组合一次 LangGraph ReAct Agent 运行；`ChatOpenAI` 适配 OpenAI-compatible 模型；组合级受控并发 |
 | 两级抓取 | 每个 URL 必须被尝试；主路径为 httpx 原始 HTML + Trafilatura，失败时回退 Playwright/Chromium + `page.content()` + Trafilatura；两级失败只跳过该 URL |
@@ -45,7 +45,7 @@
 
 - 不实现任务触发（scheduler 注册 / API 触发 / CLI 手动触发）；本主题只保证 actor、service 入口和队列消费进程可用，触发方式须由后续独立主题定义。
 - 不新增查询/管理 API；生成阶段消费骨架数据的接口属后续主题。
-- 不修改监测域代码、表或统计口径；只读监测域数据。
+- 不修改监测域对外 API、表或统计口径；允许复用其内部只读 URL 引用事实能力。
 - 不做「域名 → 工作台发布平台（publication_source）」映射；骨架按 `normalized_domain` 存放，映射属生成消费侧后续主题。
 - 不设 90% 或其他抓取成功率门槛；但服务端必须确定性校验「全部 URL 均已尝试」。
 - 不存储抓取到的网页正文全文；正文只在 Agent 会话内使用。
@@ -58,8 +58,8 @@
 | # | 决策 |
 | --- | --- |
 | D1 | 分析按 project 各跑各的，数据按 `project_id` 隔离，与现有租户边界一致 |
-| D2 | 「信源平台」口径 = `ObservationCitation.normalized_domain`（缺失回退 `domain`）；展示名用 `site_name` |
-| D3 | 时间窗口 = 任务运行时刻往前 `GEO_GENERATE_SKELETON_WINDOW_DAYS`（默认 30）天；用 `MonitorRun.completed_at` 的半开区间 `[window_start, window_end)` 圈定未软删除 Run 集合（引用表无时间列） |
+| D2 | 「信源平台」口径与监测域 `source-urls` 一致：优先规范化域名、回退原始域名，仍缺失时从有效 URL host 推导；展示名用 `site_name` |
+| D3 | 时间窗口由 run 的 `window_start/window_end` 冻结；通过监测域 `ObservationScope` 在该窗口选取合格 Run，再加载有效引用 URL（与项目级 `source-urls` 同口径） |
 | D4 | Top N 信源可配置（`GEO_GENERATE_SKELETON_TOP_SOURCES`，默认 20），排序键为信源引用总次数 |
 | D5 | 12 类文章类型清单由用户提供，固化为 `backend/app/geo_generate/article_types.py` 常量；code 一经使用不得改名（是骨架表键的一部分） |
 | D6 | 不设组合阈值：Top N 信源下每个出现的「信源 × 类型」组合都跑一次 Agent；规模上限由组合并发、Agent 总步数和 Playwright 并发共同约束 |
@@ -84,11 +84,12 @@
 触发（本主题不实现，后续独立主题接入）
   → 创建 SkeletonAnalysisRun(pending) 并投递 actor
   → Stage A 引用聚合：
-      MonitorRun(project, completed_at ∈ 窗口)
+      source-urls ObservationScope（窗口内合格 Run）
         → Observation(status=success ∧ is_valid=true)
-        → ObservationCitation(is_citation=true)
+        → ObservationCitation(is_citation=true 且可规范化为有效 URL)
+        → 域名字段回退 / URL host 回退与 URL 规范化
         → 按 normalized_domain 聚合 → Top N 信源
-        → 每信源内按 normalized_url 去重，聚合 citation_count、AI 平台分布、quoted_text 样本
+        → 每信源内按规范化 URL 去重，聚合 citation_count、AI 平台分布、quoted_text 样本
   → Stage B URL 分类（LLM，事务外）：
       短会话预取同 project 可复用成功分类 → 仅未命中 URL 分批送 LLM → 写 geo_skeleton_url_classification
   → Stage C 骨架 Agent（事务外，~~gather_bounded 并发~~ **已被覆盖（2026-08-13）**：按组合独立 `geo_skeleton_task`，不再进程内 asyncio 并发）：

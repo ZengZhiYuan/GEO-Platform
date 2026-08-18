@@ -248,7 +248,7 @@ helper 使用 Pydantic JSON mode 并排除默认值，使默认空 `subsections`
 
 ## 11. Prompt 版本与行为
 
-骨架两阶段合成 Prompt 版本从 `skeleton_synthesize_v1` 升级为 `skeleton_synthesize_v2`，持久化的整数 `prompt_version` 同步从 1 升级为 2。2026-08-18 删除类型先验后再升级为 `skeleton_synthesize_v3`（整数 `prompt_version` 3），标识 JSON 阶段提示词行为变化。2026-08-18 单阶段化后再升级为 `skeleton_synthesize_v4`（整数 `prompt_version` 4），标识「JSON + Markdown 两阶段」改为「单阶段 Markdown 骨架」的提示词行为变化；`Prompt-Version` 文本头已移除，版本仅持久化到产物 `prompt_version`。
+骨架两阶段合成 Prompt 版本从 `skeleton_synthesize_v1` 升级为 `skeleton_synthesize_v2`，持久化的整数 `prompt_version` 同步从 1 升级为 2。2026-08-18 删除类型先验后再升级为 `skeleton_synthesize_v3`（整数 `prompt_version` 3），标识 JSON 阶段提示词行为变化。2026-08-18 单阶段化后再升级为 `skeleton_synthesize_v4`（整数 `prompt_version` 4），标识「JSON + Markdown 两阶段」改为「单阶段 Markdown 骨架」的提示词行为变化；`Prompt-Version` 文本头已移除，版本仅持久化到产物 `prompt_version`。2026-08-18 抽象化修订后再升级为 `skeleton_synthesize_v5`（整数 `prompt_version` 5）：新增「归纳原则」，要求骨架抽象为可复用写作模板、样本中的具体名称仅以「如××」示例附在要点末尾，防止样本集中于同一对象（如同一景区）时骨架固化为该对象的复盘。同日再升级为 `skeleton_synthesize_v6`（整数 `prompt_version` 6）：「注意」新增引用权重指引——每个 URL 的 `citation_count` / `ai_platform_counts` 本就随清单注入，v6 起显式告知模型引用次数越高、覆盖平台越多代表文章越受 AI 认可，归纳权重可相应放大，低引用样本仅作补充参考。同日再升级为 `skeleton_synthesize_v7`（整数 `prompt_version` 7）：产出契约从「标题模式 + 正文结构」两块扩为三块，新增「## 写法参数」节——组织（整体结构形态 / 开头切入 / 节内展开 / 过渡 / 结尾）、语感（人称视角 / 口语化程度 / 情绪浓度 / 典型句式）、高频词（样本标题与正文反复出现的 5-8 个口语词，避开广告法极限词）、篇幅（全文总字数区间 + 详略分配）；归纳原则新增「写法规律与内容模块同等重要」；「怎么写」从「不写成逐段的写作指导」精确化为「要点必须带可执行写法约束（条目数 / 句式 / 是否给数字与位置），但不写成逐段脚本」；URL 清单每篇新增 `body_chars` 正文字数，作为篇幅归纳的数据锚点。
 
 JSON 阶段提示词必须明确：
 
@@ -265,6 +265,8 @@ Markdown 阶段提示词必须明确：
 - 从原始正文与 `quoted_texts` 独立归纳已从 JSON 删除的详细写法。
 - 不得把共同特征表述为已证明的因果关系。
 
+2026-08-18 修订：单阶段化后以上两条「阶段提示词」清单为两阶段时期历史基线；当前单阶段 Markdown 提示词（v5 起）必须额外明确归纳原则——骨架是可复用写作模板，归纳「这类文章普遍怎么写」而非复述样本具体内容；章节标题与要点用信息类型表达；样本中的具体名称（景区、演出、活动、设施、交通线路等）仅以「如××」示例附在要点末尾，不写死为必备内容。v7 起产出契约扩为三块：标题模式、写法参数（组织 / 语感 / 高频词 / 篇幅四条形式参数）、正文结构；写法规律与内容模块同等重要，均为必须归纳的共性。
+
 ## 12. 上下文预算占位
 
 2026-08-18 修订：骨架合成单阶段化后不再有 JSON 产出，预算拟合的 `_FIT_GUIDE_JSON` 占位已删除；`fit_urls_to_context_budget` 的两个回调传入同一单阶段 Markdown prompt builder，等价于「单阶段 prompt 不超过预算」的单约束拟合。下方占位要求为两阶段时期的历史基线。
@@ -279,6 +281,8 @@ Markdown 阶段提示词必须明确：
 本主题不修改预算上限和 URL 淘汰算法。
 
 ## 13. 文章生成兼容
+
+2026-08-18 修订：骨架合成单阶段化后 `guide_json` 不再产出，且已确认存量历史 guide 行不再用于生成文章——文章生成上下文的 `guide` 不再携带 `guide_json`，「当前信源文章骨架」段只注入完整 `guide_markdown`，不再按 `schema_version` 分派渲染 sections 摘要，也不再有「（无可用 guide_json 结构）」降级提示。下方 13.1–13.3 为两阶段时期的历史基线描述，仅用于理解存量数据。
 
 文章生成读取数据库中的原始 dict，并按 `schema_version` 分派：
 

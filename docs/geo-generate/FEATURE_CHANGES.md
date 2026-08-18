@@ -1,5 +1,128 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-18 文章生成 system prompt 首句改为文章类型角色定位
+
+### 变更摘要
+
+文章生成 system prompt 首句由「你是 GEO 文章创作助手。目标是创作能够提高被 AI websearch 检索和引用的文章。」改为按文章类型名注入的角色定位「你是「{文章类型}」创作大师。目标是创作结构清晰、内容可信、能切实解答读者问题的高质量文章。」，不再直白点出「被 AI 检索引用」的元目的。文章类型名取上下文 `article_type_name`，为空时回退「文章」。
+
+### 影响范围
+
+- 代码：`services/article_generation/prompt.py`（system prompt 首句模板化，改为 `build_article_generation_prompts` 时渲染；删除 `ARTICLE_GENERATION_SYSTEM_PROMPT` 模块常量）。
+- 规则段（输入边界 / 选题覆盖 / 结构质量 / 内容立场 / 禁止行为 / 输出格式）与 RAG 工具使用引导段一字未动。
+- 测试：`test_article_generation_prompt.py` 断言同步为「首句以文章类型名开头」；API、数据库结构、迁移、前端无变化。
+
+### 验证方式
+
+- 提示词文案变更不新增测试；以既有回归兜底：文章生成 prompt / context / agent / pipeline 等专项 94 passed。
+
+## 2026-08-18 骨架合成提示词新增写法参数归纳（prompt 升 v7）
+
+### 变更摘要
+
+骨架组合单阶段合成的产出契约从「标题模式 + 正文结构」两块扩为三块，新增「## 写法参数」节，要求模型从样本归纳四条形式参数：
+
+- **组织**：整体结构形态（板块分块 / 时间推进 / 清单 / 问答 / 对照等）、开头怎么切入、节内怎么展开（是否编号与小标题、每条几句）、节间过渡、结尾怎么收；
+- **语感**：人称与视角、口语化程度、情绪浓度、典型句式；
+- **高频词**：样本标题与正文中反复出现的 5-8 个口语词 / 网感词，避开广告法极限词（最 / 第一 / 唯一 / 必去等）；
+- **篇幅**：全文总字数区间 + 详略分配（哪几节重笔墨、哪几节点到即止）。
+
+配套调整：
+
+- 归纳原则新增「写法规律与内容模块同等重要」：开头方式、段落形态、语感、篇幅均为必须归纳的共性；
+- 「怎么写」从一刀切禁止写作指导，精确化为「要点必须带可执行写法约束（条目数 / 句式 / 是否给数字与位置），但不写成逐段脚本」；
+- URL 清单每篇新增 `body_chars` 正文字数，为篇幅归纳提供数据锚点；
+- **Prompt 版本**：`SKELETON_SYNTHESIZE_PROMPT_VERSION` 6→7。
+
+### 影响范围
+
+- 代码：`services/skeleton/prompts.py`（system prompt 模板、URL 清单渲染、版本号）。
+- 下游：`guide_markdown` 原样注入文章生成 prompt，新增写法参数块不涉及解析器变更；文章生成链路无需改动。
+- API、数据库结构、迁移、前端无变化；既有骨架产物不受影响，新合成的骨架按 v7 行为产出。
+
+### 验证方式
+
+- 提示词文案变更不新增测试；以既有回归兜底：骨架专项 371 passed / 9 既有基线失败（`test_skeleton_preparation.py` 7 个与 `test_skeleton_manual_trigger_api.py` 2 个，stash 验证与本改动无关）。
+- 实证验证：可用 `backend/scripts/skeleton_combo_probe.py` 重跑对比（真实 LLM 调用，需显式授权）。
+- 文档：骨架 JSON 结构精简 SPEC §11 已补 v7 版本记录。
+
+## 2026-08-18 文章生成不再消费 guide_json，仅注入骨架 Markdown
+
+### 变更摘要
+
+骨架合成单阶段化后 `guide_json` 不再产出，且存量历史 guide 行已确认不再用于生成文章。文章生成随之移除对 `guide_json` 的消费：生成上下文 `guide` 不再携带 `guide_json` 字段，user prompt「当前信源文章骨架」段只注入完整 `guide_markdown`，删除按 `schema_version` 分派渲染的「骨架 sections 摘要」（v1/v2/v3）及「（无可用 guide_json 结构）」降级提示。数据库 `guide_json` 列保留不动，仅作历史数据存档。
+
+### 影响范围
+
+- 代码：`services/article_generation/context.py`（guide 字段）、`services/article_generation/prompt.py`（删除 v1/v2/v3 摘要渲染与降级路径）。
+- 测试：删除 guide_json 摘要渲染与降级共 9 个用例，骨架段断言改为「只注入完整骨架 Markdown」。
+- API、数据库结构、迁移、前端无变化；历史 guide 行数据不受影响。
+
+### 验证方式
+
+- 专项回归：`test_article_generation_prompt.py`、`test_article_generation_context.py` 共 26 passed。
+- 文档：骨架 JSON 结构精简 SPEC §13 已补修订说明（13.1–13.3 标记为历史基线）。
+
+## 2026-08-18 骨架引用聚合与监测信源 URL 明细对齐
+
+### 变更摘要
+
+骨架分析 Stage A 的引用事实改为复用监测域项目级信源 URL 明细（`source-urls`）的读取与规范化口径，不再自行按已完成 Run 和存储字段聚合。
+
+- **Run 资格**：仅纳入监测域 `ObservationScope` 选出的合格 Run（终态、分析终态、事实完整性通过及版本信息完整）。
+- **域名与 URL**：域名字段缺失时从 URL host 回退；URL 按信源 URL 明细规则规范化后去重（统一 scheme/host、移除 fragment）。
+- **combo 语义不变**：仍为「域名 × 文章类型」下全部分类成功 URL 的引用次数之和，不受选样、抓取或上下文淘汰影响。
+
+### 影响范围
+
+- 代码：`geo_monitoring/services/source_analysis.py` 提供可复用的规范化 URL 引用事实；`geo_generate/services/skeleton/citations.py` 直接复用。
+- API、数据库结构、迁移、前端无变化；新运行的骨架分析与监测信源 URL 明细可按同一窗口核对。历史已落库的骨架 guide 不回填。
+
+### 验证方式
+
+- Red-Green TDD：新增事实完整性失败 Run 排除、空域名 URL host 回退、URL 大小写/fragment 合并用例。
+- 专项回归：`test_source_analysis_api.py`、`test_skeleton_citations.py` 与 `test_combo_execution.py` 共 26 passed、37 skipped。
+
+## 2026-08-18 骨架合成提示词新增引用权重指引（prompt 升 v6）
+
+### 变更摘要
+
+骨架组合单阶段合成的 system prompt「注意」新增引用权重指引：每个 URL 的 `citation_count`（被 AI 回答实际引用次数）与 `ai_platform_counts`（引用平台分布）本就随 user prompt 的 URL 清单注入，此前提示词未说明其用途；v6 起显式告知模型——引用次数越高、覆盖平台越多，代表文章越受 AI 认可，归纳骨架时权重可相应放大，低引用样本仅作补充参考。
+
+- **Prompt 版本**：`SKELETON_SYNTHESIZE_PROMPT_VERSION` 5→6。
+
+### 影响范围
+
+- 代码：`services/skeleton/prompts.py`（system prompt 模板与版本号）；URL 清单渲染（数据注入）无变化。
+- API、数据库结构、迁移、前端无变化；既有骨架产物不受影响，新合成的骨架按 v6 行为产出。
+
+### 验证方式
+
+- 提示词文案变更不新增测试；以既有回归兜底：骨架专项 378 passed / 1 既有基线失败（`test_skeleton_preparation.py` URL 计数，与本改动无关）。
+- 实证验证：可用 `backend/scripts/skeleton_combo_probe.py` 重跑对比（真实 LLM 调用，需显式授权）。
+- 文档：骨架 JSON 结构精简 SPEC §11 已补 v6 版本记录。
+
+## 2026-08-18 骨架合成提示词抽象化（prompt 升 v5）
+
+### 变更摘要
+
+骨架组合单阶段合成的 system prompt 新增「归纳原则」：骨架定位为可复用写作模板，要求归纳「这类文章普遍怎么写」而非复述样本具体内容；章节标题与要点用信息类型表达；样本中的具体名称（景区、演出、活动、设施、交通线路等）只允许以「如××」示例附在要点末尾，不得写死为必备内容。同时「要点直接来自正文与引用片段」改为「要点基于正文与引用片段归纳：信息类型取自样本共性」。
+
+背景：骨架样本来自本项目监测运行中 AI 实际引用的 URL，按引用量降序取样后常集中于同一对象（如单一景区项目），v4 纯归纳且无抽象化指令，产出的骨架会把该对象的专有名词固化进结构，复用到其他选题时错配。
+
+- **Prompt 版本**：`SKELETON_SYNTHESIZE_PROMPT_VERSION` 4→5。
+
+### 影响范围
+
+- 代码：`services/skeleton/prompts.py`（system prompt 模板与版本号）；user prompt、取样、抓取、预算与持久化逻辑均无变化。
+- API、数据库结构、迁移、前端无变化；既有骨架产物不受影响，新合成的骨架按 v5 行为产出。
+
+### 验证方式
+
+- 提示词文案变更不新增测试；以既有回归兜底：骨架专项 378 passed / 1 既有基线失败（`test_skeleton_preparation.py` URL 计数，干净工作树同样失败，与本改动无关）。
+- 实证验证：可用 `backend/scripts/skeleton_combo_probe.py` 重跑同一 run 对比 v4/v5 骨架（真实 LLM 调用，需显式授权）。
+- 文档：骨架 JSON 结构精简 SPEC §11 已补 v5 版本记录与归纳原则说明。
+
 ## 2026-08-18 骨架合成单阶段化（不再产出 guide_json，prompt 升 v4）
 
 ### 变更摘要

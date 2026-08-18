@@ -6,11 +6,13 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.geo_monitoring.models import MonitorRun
-from app.geo_monitoring.observation_models import Observation, ObservationCitation
+from app.geo_monitoring.services.source_analysis import (
+    SourceCitationUrlFact,
+    iter_source_citation_url_facts,
+    resolve_source_url_observation_scope,
+)
 
 _QUOTED_TEXT_MAX_LEN = 300
 _QUOTED_TEXT_MAX_SAMPLES = 3
@@ -42,115 +44,68 @@ def load_top_source_groups(
     window_end: datetime,
     top_n: int,
 ) -> list[SourceGroup]:
-    """按窗口聚合 is_citation 引用，SQL 侧取 Top N 域名后再物化 URL 明细。"""
+    """按 source-urls 同口径聚合窗口内引用，并取 Top N 域名。"""
     if top_n <= 0:
         return []
 
-    domain_expr = func.coalesce(
-        func.nullif(func.trim(ObservationCitation.normalized_domain), ""),
-        func.nullif(func.trim(ObservationCitation.domain), ""),
+    _project, scope, _data_scope = resolve_source_url_observation_scope(
+        db,
+        project_id,
+        run_id=None,
+        run_ids=None,
+        platform_codes=None,
+        prompt_ids=None,
+        start_at=window_start,
+        end_at=window_end,
     )
-    url_expr = func.coalesce(
-        func.nullif(func.trim(ObservationCitation.normalized_url), ""),
-        func.nullif(func.trim(ObservationCitation.url), ""),
-    )
-
-    eligible = (
-        select(
-            ObservationCitation.id.label("citation_id"),
-            domain_expr.label("domain"),
-            url_expr.label("url_key"),
-            ObservationCitation.url,
-            ObservationCitation.normalized_url,
-            ObservationCitation.title,
-            ObservationCitation.site_name,
-            ObservationCitation.quoted_text,
-            Observation.platform_code,
-        )
-        .join(Observation, ObservationCitation.observation_id == Observation.id)
-        .join(MonitorRun, Observation.run_id == MonitorRun.id)
-        .where(
-            MonitorRun.project_id == project_id,
-            MonitorRun.is_deleted.is_(False),
-            MonitorRun.completed_at.is_not(None),
-            MonitorRun.completed_at >= window_start,
-            MonitorRun.completed_at < window_end,
-            Observation.status == "success",
-            Observation.is_valid.is_(True),
-            ObservationCitation.is_citation.is_(True),
-            domain_expr.is_not(None),
-        )
-    ).cte("eligible_citations")
-
-    top_domains = (
-        select(
-            eligible.c.domain,
-            func.count().label("citation_count"),
-        )
-        .group_by(eligible.c.domain)
-        .order_by(func.count().desc(), eligible.c.domain.asc())
-        .limit(top_n)
-        .cte("top_domains")
-    )
-
-    detail_stmt = (
-        select(
-            eligible.c.citation_id,
-            eligible.c.domain,
-            eligible.c.url_key,
-            eligible.c.url,
-            eligible.c.normalized_url,
-            eligible.c.title,
-            eligible.c.site_name,
-            eligible.c.quoted_text,
-            eligible.c.platform_code,
-            top_domains.c.citation_count.label("domain_citation_count"),
-        )
-        .select_from(eligible)
-        .join(top_domains, top_domains.c.domain == eligible.c.domain)
-        .order_by(
-            top_domains.c.citation_count.desc(),
-            eligible.c.domain.asc(),
-            eligible.c.citation_id.asc(),
-        )
-    )
-    rows = db.execute(detail_stmt).all()
-    if not rows:
+    domain_counts: dict[str, int] = defaultdict(int)
+    for fact in iter_source_citation_url_facts(db, scope):
+        domain_counts[fact.normalized_domain] += 1
+    if not domain_counts:
         return []
 
-    return _materialize_source_groups(rows)
+    selected_domains = [
+        domain
+        for domain, _count in sorted(
+            domain_counts.items(), key=lambda item: (-item[1], item[0])
+        )[:top_n]
+    ]
+    return _materialize_source_groups(
+        iter_source_citation_url_facts(
+            db,
+            scope,
+            requested_domains=selected_domains,
+            include_evidence=True,
+        ),
+        domain_counts=domain_counts,
+        selected_domains=selected_domains,
+    )
 
 
-def _materialize_source_groups(rows) -> list[SourceGroup]:
-    domain_order: list[str] = []
-    domain_counts: dict[str, int] = {}
+def _materialize_source_groups(
+    facts, *, domain_counts: dict[str, int], selected_domains: list[str]
+) -> list[SourceGroup]:
     domain_site_name: dict[str, str | None] = {}
     # domain -> url_key -> accumulator
     url_buckets: dict[str, dict[str, _UrlAcc]] = defaultdict(dict)
 
-    for row in rows:
-        domain = row.domain
-        if domain not in domain_counts:
-            domain_order.append(domain)
-            domain_counts[domain] = int(row.domain_citation_count)
-            domain_site_name[domain] = None
-
-        site = (row.site_name or "").strip() or None
+    for fact in facts:
+        domain = fact.normalized_domain
+        domain_site_name.setdefault(domain, None)
+        site = (fact.site_name or "").strip() or None
         if domain_site_name[domain] is None and site:
             domain_site_name[domain] = site
 
-        url_key = row.url_key
-        if not url_key:
-            continue
+        url_key = fact.normalized_url
         bucket = url_buckets[domain]
         acc = bucket.get(url_key)
         if acc is None:
             acc = _UrlAcc(url_key=url_key)
             bucket[url_key] = acc
-        acc.add(row)
+        acc.add(fact)
 
     groups: list[SourceGroup] = []
-    for domain in domain_order:
+    for domain in selected_domains:
         urls = sorted(
             (acc.to_cited_url() for acc in url_buckets[domain].values()),
             key=lambda u: (-u.citation_count, u.normalized_url),
@@ -186,18 +141,16 @@ class _UrlAcc:
         self.quoted_texts: list[str] = []
         self._seen_quotes: set[str] = set()
 
-    def add(self, row) -> None:
+    def add(self, fact: SourceCitationUrlFact) -> None:
         self.citation_count += 1
         if self.url is None:
-            raw_url = (row.url or "").strip() or None
-            normalized = (row.normalized_url or "").strip() or None
-            self.url = raw_url or normalized or self.url_key
-        title = (row.title or "").strip() or None
+            self.url = fact.normalized_url
+        title = (fact.title or "").strip() or None
         if self.title is None and title:
             self.title = title
-        platform = row.platform_code
+        platform = fact.platform_code or ""
         self.platform_counts[platform] = self.platform_counts.get(platform, 0) + 1
-        quote = (row.quoted_text or "").strip()
+        quote = (fact.quoted_text or "").strip()
         if (
             quote
             and quote not in self._seen_quotes
