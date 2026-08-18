@@ -50,9 +50,8 @@ def _resolve_settings(settings: Settings | None) -> Settings:
 def build_article_chat_model(settings: Settings | None = None) -> ChatOpenAI:
     """构建文章生成 Agent chat model（凭证复用 GEO_GENERATE_LLM_*）。
 
-    与 ``build_skeleton_chat_model`` 一致：model 为空时照传（由 prod fail-fast
-    与调用失败兜底）；单步传输重试由 ``max_retries = MAX_ATTEMPTS - 1`` 承担，
-    不引入 ``ChatOpenAI`` 子类。
+    model 为空时照传（由 prod fail-fast 与调用失败兜底）；单步传输重试由
+    ``max_retries = MAX_ATTEMPTS - 1`` 承担，不引入 ``ChatOpenAI`` 子类。
     """
     cfg = _resolve_settings(settings)
     model = (getattr(cfg, "GEO_GENERATE_LLM_MODEL", "") or "").strip()

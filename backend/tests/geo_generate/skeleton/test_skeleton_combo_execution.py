@@ -42,7 +42,6 @@ WINDOW_END = datetime(2026, 8, 9)
 CODE_HOWTO = SKELETON_ARTICLE_TYPES[0].code
 CODE_FAQ = SKELETON_ARTICLE_TYPES[6].code
 FROZEN_AGENT = "frozen-agent"
-LIVE_AGENT = "live-settings-agent"
 MD_OK = "# 骨架分析\n\n- 共同特征：示例\n"
 URL_A = "https://a.example/howto"
 URL_B = "https://b.example/faq"
@@ -75,7 +74,6 @@ def _seed_run(db, project: MonitorProject, **overrides) -> SkeletonAnalysisRun:
         "params",
         {
             "agent_model": FROZEN_AGENT,
-            "agent_max_steps": 7,
             "fetch_timeout_seconds": 11,
             "fetch_max_bytes": 12345,
             "fetch_max_chars": 800,
@@ -370,8 +368,6 @@ def _install_analyze(monkeypatch, *, result: ComboResult | None = None, raise_ex
 
 def _live_settings() -> SimpleNamespace:
     return SimpleNamespace(
-        GEO_GENERATE_SKELETON_LLM_MODEL=LIVE_AGENT,
-        GEO_GENERATE_SKELETON_AGENT_MAX_STEPS=999,
         GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS=99,
         GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS=2100,
         GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS=2,
@@ -393,7 +389,6 @@ def test_execute_combo_task_success_writes_fetch_guide_and_finalizes(
     outcome = execute_combo_task(
         session_factory,
         task.id,
-        agent_model=object(),
         fetcher_factory=_factory,
         chromium_provider=lambda: RecordingRuntime(),
         settings=_live_settings(),
@@ -447,7 +442,6 @@ def test_execute_combo_task_business_skip_succeeds_task(
     outcome = execute_combo_task(
         session_factory,
         task.id,
-        agent_model=object(),
         fetcher_factory=_factory,
         chromium_provider=lambda: RecordingRuntime(),
         settings=_live_settings(),
@@ -489,7 +483,6 @@ def test_execute_combo_task_infra_failure_fails_without_succeeded_guide(
     outcome = execute_combo_task(
         session_factory,
         task.id,
-        agent_model=object(),
         fetcher_factory=lambda **_k: SuccessFetcher(),
         chromium_provider=lambda: RecordingRuntime(),
         settings=_live_settings(),
@@ -539,7 +532,6 @@ def test_late_combo_attempt_fenced_does_not_duplicate_guide(
                 execute_combo_task(
                     session_factory,
                     task.id,
-                    agent_model=object(),
                     fetcher_factory=lambda **_k: SuccessFetcher(),
                     chromium_provider=_provider,
                     settings=_live_settings(),
@@ -550,7 +542,6 @@ def test_late_combo_attempt_fenced_does_not_duplicate_guide(
     outcome = execute_combo_task(
         session_factory,
         task.id,
-        agent_model=object(),
         fetcher_factory=lambda **_k: SuccessFetcher(),
         chromium_provider=_provider,
         settings=_live_settings(),
@@ -595,7 +586,6 @@ def test_duplicate_terminal_soft_deleted_combo_returns_skipped(
     first = execute_combo_task(
         session_factory,
         pending.id,
-        agent_model=object(),
         fetcher_factory=lambda **_k: SuccessFetcher(),
         chromium_provider=lambda: RecordingRuntime(),
         settings=_live_settings(),
@@ -603,7 +593,6 @@ def test_duplicate_terminal_soft_deleted_combo_returns_skipped(
     second = execute_combo_task(
         session_factory,
         pending.id,
-        agent_model=object(),
         fetcher_factory=lambda **_k: SuccessFetcher(),
         chromium_provider=lambda: RecordingRuntime(),
         settings=_live_settings(),
@@ -611,7 +600,6 @@ def test_duplicate_terminal_soft_deleted_combo_returns_skipped(
     terminal_outcome = execute_combo_task(
         session_factory,
         terminal.id,
-        agent_model=object(),
         fetcher_factory=lambda **_k: SuccessFetcher(),
         chromium_provider=lambda: RecordingRuntime(),
         settings=_live_settings(),
@@ -619,7 +607,6 @@ def test_duplicate_terminal_soft_deleted_combo_returns_skipped(
     deleted_outcome = execute_combo_task(
         session_factory,
         deleted.id,
-        agent_model=object(),
         fetcher_factory=lambda **_k: SuccessFetcher(),
         chromium_provider=lambda: RecordingRuntime(),
         settings=_live_settings(),
@@ -649,7 +636,6 @@ def test_two_combos_success_and_failure_are_independent(
     first_outcome = execute_combo_task(
         session_factory,
         first_task.id,
-        agent_model=object(),
         fetcher_factory=lambda **_k: SuccessFetcher(),
         chromium_provider=lambda: RecordingRuntime(),
         settings=_live_settings(),
@@ -660,7 +646,6 @@ def test_two_combos_success_and_failure_are_independent(
     second_outcome = execute_combo_task(
         session_factory,
         second_task.id,
-        agent_model=object(),
         fetcher_factory=lambda **_k: SuccessFetcher(),
         chromium_provider=lambda: RecordingRuntime(),
         settings=_live_settings(),
@@ -709,7 +694,6 @@ def test_chromium_provider_reuses_runtime_with_per_combo_allowlist(
     first = execute_combo_task(
         session_factory,
         first_task.id,
-        agent_model=object(),
         fetcher_factory=_factory,
         chromium_provider=_provider,
         settings=_live_settings(),
@@ -717,7 +701,6 @@ def test_chromium_provider_reuses_runtime_with_per_combo_allowlist(
     second = execute_combo_task(
         session_factory,
         second_task.id,
-        agent_model=object(),
         fetcher_factory=_factory,
         chromium_provider=_provider,
         settings=_live_settings(),
@@ -788,7 +771,6 @@ def test_two_combos_reuse_process_loop_chromium(db, session_factory, monkeypatch
         first = execute_combo_task(
             session_factory,
             first_task.id,
-            agent_model=object(),
             fetcher_factory=_factory,
             chromium_provider=_provider,
             settings=_live_settings(),
@@ -796,7 +778,6 @@ def test_two_combos_reuse_process_loop_chromium(db, session_factory, monkeypatch
         second = execute_combo_task(
             session_factory,
             second_task.id,
-            agent_model=object(),
             fetcher_factory=_factory,
             chromium_provider=_provider,
             settings=_live_settings(),
@@ -862,7 +843,6 @@ def test_combo_task_without_settings_builds_llm_from_global_config(
     outcome = execute_combo_task(
         session_factory,
         task.id,
-        agent_model=object(),
         fetcher_factory=SuccessFetcher,
         chromium_provider=lambda: RecordingRuntime(),
     )

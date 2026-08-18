@@ -1,5 +1,37 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-18 骨架分析死配置清理（ReAct 遗留参数移除）
+
+### 变更摘要
+
+骨架分析已从 ReAct Agent 重构为确定性管线（快照选 URL → 抓正文 → 预算淘汰 → 两阶段 synthesize）后，移除一批仅存定义、无执行消费的死配置与死代码：
+
+- **删除两项死配置**：`GEO_GENERATE_SKELETON_AGENT_MAX_STEPS`（ReAct 时代组合步数上限）、`GEO_GENERATE_SKELETON_LLM_MODEL`（骨架专用模型覆盖；组合实际合成一直走 `GEO_GENERATE_LLM_*` 主模型，该配置此前即不生效）。
+- **移除 run 创建快照中的死字段**：`agent_max_steps`、`agent_model`、`playwright_timeout_seconds`、`playwright_concurrency`、`prompt_version`。其中 `playwright_*` 两项由 `combo_execution` / `chromium_process_runtime` 直接读 Settings 生效，快照字段冗余。
+- **删除零调用死函数** `build_skeleton_chat_model`（`agents/skeleton_agent.py`，仅被已删死配置喂养）；`execute_combo_task` 移除从未使用的 `agent_model` 参数。
+
+### 影响范围
+
+- 代码：`core/config.py`（字段定义 + 数值 validator 清单）、`geo_generate/services/skeleton/pipeline.py`（死快照字段）、`geo_generate/agents/skeleton_agent.py`（死函数）、`geo_generate/services/skeleton/combo_execution.py`（死参数）。
+- 测试：`test_config.py`（`.env.example` 键白名单）、`test_skeleton_config.py`（默认值断言 + 已移除清单）、`test_skeleton_pipeline.py`、`test_skeleton_batch.py`、`test_skeleton_combo_execution.py`。
+- 配置：`.env.example` 移除两项配置与过时注释。
+- API / 迁移 / 前端：无。对外 API 契约不变，无数据库变化、无 Alembic migration。
+
+### 兼容性
+
+- 对生成行为零影响：删除项均无执行消费，组合/分类执行链路读取的 `params` 字段（`select_k`、`fetch_timeout_seconds`、`fetch_max_bytes`、`fetch_max_chars`、`classification_prompt_version`、`classify_model`、`classify_batch_size`）全部保留。
+- 历史 `run.params` 已持久化的死字段保留（JSON 快照，不迁移、不影响执行）；新 run 快照不再写入。
+- 骨架 LLM 统一使用 `GEO_GENERATE_LLM_*` 主模型，`GEO_GENERATE_SKELETON_LLM_MODEL` 不再提供覆盖能力（此前亦不生效）。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest backend/tests/geo_generate -q --timeout=60
+backend/.venv/bin/python -m pytest backend/tests/test_config.py backend/tests/test_deployment_contract.py -q
+```
+
+- 结果：生成域 1110 passed / 10 skipped / 0 failed；`test_config.py` 151 passed；`test_deployment_contract.py` 除既有 `COMBO_ACTOR_TIME_LIMIT_SECONDS=1800 vs 2400` 不一致失败外全部通过（该失败与本变更无关，为组合超时调整后测试期望未同步的遗留）。
+
 ## 2026-08-18 文章生成 Agent 运行轨迹日志（默认开启）
 
 ### 变更摘要
