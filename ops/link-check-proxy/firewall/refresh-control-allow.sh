@@ -270,7 +270,11 @@ refresh() {
   fi
 
   case "$LINK_CHECK_FIREWALL_BACKEND" in
-    iptables) refresh_ipset ;;
+    iptables)
+      # iptables 后端依赖 ipset 包（Ubuntu 24.04 默认未装，缺失时此前仅
+      # 以 exit 127 静默失败）：先做依赖检查并给出安装命令
+      command -v ipset >/dev/null 2>&1 || die "iptables 后端需要 ipset 包：apt-get install ipset"
+      refresh_ipset ;;
     nftables) refresh_nft ;;
   esac
 

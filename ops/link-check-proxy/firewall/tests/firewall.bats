@@ -535,3 +535,44 @@ write_allow() {
   [ "$status" -eq 0 ]
   [ "$(wc -l <"$MOCK_STATE/iptables.rules")" -eq 12 ]
 }
+
+# 模拟 ipset 命令缺失（Ubuntu 24.04 默认未装 ipset 包）：把其余 mock 复制到
+# 隔离目录，并从 PATH 整体替换掉原 mocks 目录（bats 容器内无真实 ipset 二进制，
+# 见 task-11 说明；若只前置追加，原 mocks 目录里的 ipset mock 仍会被找到）
+path_without_ipset() {
+  local dir="$MOCK_STATE/mocks-no-ipset" m rest
+  mkdir -p "$dir"
+  for m in docker getent iptables nft; do
+    cp "$BATS_TEST_DIRNAME/mocks/$m" "$dir/"
+  done
+  rest="${PATH#"$BATS_TEST_DIRNAME/mocks:"}"
+  export PATH="$dir:$rest"
+}
+
+@test "28 iptables 后端缺少 ipset 命令时 install 明确失败并提示安装" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  path_without_ipset
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -ne 0 ]
+  # 错误必须明确到"需要 ipset 包并给出安装命令"（真实主机验收：静默失败无法定位）
+  [[ "$output" == *"iptables 后端需要 ipset"* && "$output" == *"apt-get install ipset"* ]]
+}
+
+@test "29 nftables 后端不依赖 ipset：命令缺失时 install 仍成功" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  path_without_ipset
+  export LINK_CHECK_FIREWALL_BACKEND="nftables"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  [ -e "$MOCK_STATE/nft.table_installed" ]
+}
+
+@test "30 refresh iptables 后端缺少 ipset 命令时明确失败并提示安装" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  path_without_ipset
+  run "$REFRESH_SCRIPT" refresh
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"iptables 后端需要 ipset"* && "$output" == *"apt-get install ipset"* ]]
+  # 失败状态写入，健康检查/告警可见
+  grep -q '^fail ' "$MOCK_STATE/status/control-refresh.status"
+}

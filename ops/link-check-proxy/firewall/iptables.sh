@@ -267,7 +267,7 @@ preflight() {
   case "$LINK_CHECK_FIREWALL_BACKEND" in
     iptables)
       command -v iptables >/dev/null 2>&1 || die "未找到 iptables 命令"
-      command -v ipset >/dev/null 2>&1 || die "未找到 ipset 命令"
+      command -v ipset >/dev/null 2>&1 || die "iptables 后端需要 ipset 包：apt-get install ipset"
       iptables -L DOCKER-USER -n >/dev/null 2>&1 || die "DOCKER-USER 链不存在（docker.service 未就绪或非 iptables 后端）"
       if command -v nft >/dev/null 2>&1 && nft list tables 2>/dev/null | grep -q "geo_link_check"; then
         die "nftables 后端已启用（存在 inet geo_link_check 表），两个后端不能同时启用"
