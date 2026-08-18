@@ -1,6 +1,7 @@
-"""文章生成实时上下文：物化全部有效品牌文本知识与当前可用骨架。
+"""文章生成实时上下文：确定性上下文与五视角品牌知识大纲。
 
 Worker 认领后短会话调用；不得 commit、不得触网、不得把知识/骨架写回文章 JSON。
+素材与竞品正文不再物化（D11）：由 agent 通过 RAG 工具按需检索外部知识库。
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ from sqlalchemy.orm import Session
 from app.geo_generate.repositories import articles as article_repo
 from app.geo_generate.repositories import competitor_kb as competitor_kb_repo
 from app.geo_generate.repositories import links as link_repo
-from app.geo_generate.repositories import materials as material_repo
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.services.knowledge import get_current_knowledge_markdown_readonly
 from app.geo_monitoring.repositories import brands as brand_repo
@@ -35,13 +35,13 @@ class ArticleGenerationContextError(Exception):
 class ArticleGenerationContext:
     article_id: int
     project_id: int
+    target_brand_id: int
     optimization_snapshot: dict[str, Any]
     publication_source: dict[str, Any]
     adapted_platform: tuple[dict[str, Any], ...]
     article_type: dict[str, Any]
     brand_profile: dict[str, Any]
     knowledge_markdown: str
-    materials: tuple[dict[str, Any], ...]
     links: tuple[dict[str, Any], ...]
     competitors: tuple[dict[str, Any], ...]
     guide: dict[str, Any]
@@ -137,23 +137,6 @@ def load_live_article_generation_context(
         db, project_id=article.project_id, brand_id=brand.id
     )
 
-    materials: list[dict[str, Any]] = []
-    for row in material_repo.list_generation_materials(
-        db, project_id=article.project_id, brand_id=brand.id
-    ):
-        content = (row.parsed_content or "").strip()
-        if not content:
-            continue
-        materials.append(
-            {
-                "id": row.id,
-                "name": row.name,
-                "material_type": row.material_type,
-                "source_url": row.source_url,
-                "parsed_content": content,
-            }
-        )
-
     links = tuple(
         {"name": row.name, "url": row.url}
         for row in link_repo.list_generation_links(
@@ -169,22 +152,19 @@ def load_live_article_generation_context(
         db, brand_ids=competitor_brand_ids
     )
     competitors: list[dict[str, Any]] = []
-    for brand_row, kb in competitor_rows:
+    for brand_row, _ in competitor_rows:
         competitors.append(
             {
                 "brand_id": brand_row.id,
                 "brand_name": brand_row.brand_name,
                 "aliases": list(competitor_alias_map.get(brand_row.id, [])),
-                "kb_aliases": kb.aliases if kb is not None else None,
-                "description": kb.description if kb is not None else None,
-                "url": kb.url if kb is not None else None,
-                "vector_content": kb.vector_content if kb is not None else "",
             }
         )
 
     return ArticleGenerationContext(
         article_id=article.id,
         project_id=article.project_id,
+        target_brand_id=brand.id,
         optimization_snapshot=optimization_snapshot,
         publication_source=publication_source,
         adapted_platform=adapted_platform,
@@ -196,7 +176,6 @@ def load_live_article_generation_context(
             "description": brand.description,
         },
         knowledge_markdown=knowledge_markdown,
-        materials=tuple(materials),
         links=links,
         competitors=tuple(competitors),
         guide={

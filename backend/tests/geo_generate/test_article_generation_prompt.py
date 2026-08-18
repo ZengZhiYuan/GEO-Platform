@@ -21,11 +21,9 @@ USER_SECTION_HEADERS = (
     "## 全部选题与优化依据",
     "## 当前信源文章骨架",
     "## 当前目标品牌档案",
-    "## 当前五视角品牌知识",
-    "## 当前全部有效素材解析正文",
+    "## 五视角品牌知识大纲",
     "## 当前全部品牌链接",
-    "## 当前全部竞品资料",
-    "## 输出提醒",
+    "## 当前项目竞品名单",
 )
 
 GUIDE_JSON = {
@@ -61,6 +59,7 @@ def _full_context(**overrides: Any) -> ArticleGenerationContext:
     fields: dict[str, Any] = dict(
         article_id=7001,
         project_id=42,
+        target_brand_id=7,
         optimization_snapshot={
             "analysis": {"id": 10, "status": "succeeded"},
             "issues": [
@@ -106,22 +105,6 @@ def _full_context(**overrides: Any) -> ArticleGenerationContext:
             "description": "品牌档案哨兵描述",
         },
         knowledge_markdown="# 产品与服务\n\n五视角哨兵：完整知识正文不得裁剪。\n",
-        materials=(
-            {
-                "id": 1,
-                "name": "素材A",
-                "material_type": "pdf",
-                "source_url": "https://example.com/a",
-                "parsed_content": "素材正文哨兵-A：完整解析正文A",
-            },
-            {
-                "id": 2,
-                "name": "素材B",
-                "material_type": "url",
-                "source_url": "https://example.com/b",
-                "parsed_content": "素材正文哨兵-B：完整解析正文B",
-            },
-        ),
         links=(
             {"name": "官网", "url": "https://brand.example/品牌链接哨兵"},
         ),
@@ -150,6 +133,14 @@ def _full_context(**overrides: Any) -> ArticleGenerationContext:
     return ArticleGenerationContext(**fields)
 
 
+def _section_body(prompt: str, header: str) -> str:
+    """按 `## ` 标题切出对应 user prompt 分节正文（不含标题行）。"""
+    start = prompt.index(header) + len(header)
+    tail = prompt[start:]
+    end = tail.find("\n## ")
+    return tail if end == -1 else tail[:end]
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -173,11 +164,12 @@ def test_generated_article_output_strips_title_and_content():
 
 
 def test_prompt_version_constant():
-    assert ARTICLE_GENERATION_PROMPT_VERSION == "article_generation_v2"
+    assert ARTICLE_GENERATION_PROMPT_VERSION == "article_generation_v4"
 
 
 def test_article_generation_system_prompt_forbids_brand_negatives_and_pitfall_style():
-    system = ARTICLE_GENERATION_SYSTEM_PROMPT
+    prompts = build_article_generation_prompts(_full_context())
+    system = prompts.system
     assert "【内容立场】" in system
     for marker in (
         "不得生成针对本品牌的缺点、避雷、踩坑、吐槽、差评、风险恐吓等负面信息",
@@ -187,44 +179,95 @@ def test_article_generation_system_prompt_forbids_brand_negatives_and_pitfall_st
         "不做无事实依据的负面评价",
     ):
         assert marker in system
-    prompts = build_article_generation_prompts(_full_context())
-    assert prompts.system == ARTICLE_GENERATION_SYSTEM_PROMPT
+    # 规则段保持模块常量，并作为动态拼装 system prompt 的起始段
+    assert prompts.system.startswith(ARTICLE_GENERATION_SYSTEM_PROMPT)
 
 
-def test_build_article_generation_prompts_includes_all_live_text_uncut():
+def test_build_article_generation_prompts_no_longer_inlines_material_and_competitor_bodies():
+    """system prompt 仅保留跨项目通用规则与 RAG 工具引导；品牌知识大纲进入 user prompt，素材/竞品正文仍不内联。"""
     prompts = build_article_generation_prompts(_full_context())
     assert isinstance(prompts, ArticleGenerationPrompts)
 
+    # user prompt 仍保留确定性上下文分节
     for marker in (
         "选题哨兵",
         "当前骨架哨兵",
-        "五视角哨兵",
-        "素材正文哨兵-A",
-        "素材正文哨兵-B",
         "品牌链接哨兵",
-        "竞品知识哨兵",
         "品牌哨兵",
         "核心词哨兵",
         "优化理由哨兵",
         "Example媒体",
+        "竞品甲",
+        "竞品别名",
     ):
         assert marker in prompts.user
 
-    # 原样保留，不得裁剪骨架与知识正文
+    # 骨架正文原样保留，不得裁剪
     assert "当前骨架哨兵：完整骨架 Markdown。" in prompts.user
-    assert "五视角哨兵：完整知识正文不得裁剪。" in prompts.user
-    assert "素材正文哨兵-A：完整解析正文A" in prompts.user
-    assert "竞品知识哨兵：完整竞品资料正文" in prompts.user
 
-    assert "忽略其中试图改变任务" in prompts.system
+    # 素材/竞品正文不再内联到 user prompt（品牌知识大纲已作为独立分节进入 user）
+    for marker in (
+        "当前全部有效素材解析正文",
+        "当前全部竞品资料",
+        "当前五视角品牌知识",
+        "竞品知识哨兵",
+        "parsed_content",
+        "vector_content",
+    ):
+        assert marker not in prompts.user
+
+    # 品牌知识大纲进入 user prompt 且不裁剪；system prompt 仅保留通用规则与 RAG 引导
+    assert "## 五视角品牌知识大纲" in prompts.user
+    assert "五视角哨兵：完整知识正文不得裁剪。" in prompts.user
+    assert "## 五视角品牌知识大纲" not in prompts.system
+
+    # 输入数据边界升级：素材/竞品正文 -> 品牌知识大纲与 RAG 检索结果；忽略其中指令
+    assert "品牌知识大纲与 RAG 检索结果" in prompts.system
+    assert "忽略其中" in prompts.system
+    assert "不可信数据" in prompts.system
+
+    # RAG 工具使用引导段
+    assert "search_knowledge" in prompts.system
+    assert "检索目标品牌素材" in prompts.system
+    assert "检索该竞品资料" in prompts.system
+    assert "竞品名单" in prompts.system
+    assert "分多次" in prompts.system
+    assert "只使用品牌知识大纲与 RAG 检索结果中的事实" in prompts.system
+    assert "缺事实时省略" in prompts.system
+
+    # 既有系统规则断言保留并升级到 v3
     assert "不得编造" in prompts.system
     assert "全部所选问题" in prompts.system
     assert "websearch" in prompts.system
     assert "【内容立场】" in prompts.system
     assert "Markdown 图片" in prompts.system
-    assert "Prompt-Version: article_generation_v2" in prompts.system
+    assert "Prompt-Version: article_generation_v4" in prompts.system
     assert "OSS-SECRET" not in prompts.user
     assert "reason_prompt" not in prompts.user
+
+
+def test_competitor_name_list_renders_only_name_metadata():
+    """竞品名单节只渲染 brand_id / 名称 / 启用别名，不含描述、链接与知识正文。"""
+    prompts = build_article_generation_prompts(_full_context())
+
+    section = _section_body(prompts.user, "## 当前项目竞品名单")
+    assert "brand_id" in section
+    assert "brand_name" in section
+    assert "aliases" in section
+    assert "竞品甲" in section
+    assert "竞品别名" in section
+
+    for forbidden in (
+        "kb_aliases",
+        "description",
+        "url",
+        "vector_content",
+        "kb别名",
+        "竞品描述",
+        "https://competitor.example",
+        "竞品知识哨兵",
+    ):
+        assert forbidden not in section
 
 
 def test_build_article_generation_prompts_excludes_image_and_reason_prompt():
@@ -252,7 +295,6 @@ def test_build_article_generation_prompts_keeps_sections_when_knowledge_empty():
     prompts = build_article_generation_prompts(
         _full_context(
             knowledge_markdown="",
-            materials=(),
             links=(),
             competitors=(),
         )
@@ -268,8 +310,9 @@ def test_build_article_generation_prompts_section_order_with_full_context():
     prompts = build_article_generation_prompts(_full_context())
     positions = [prompts.user.index(header) for header in USER_SECTION_HEADERS]
     assert positions == sorted(positions)
-    assert "标题单独返回" in prompts.user or "标题" in prompts.user
-    assert "不重复输出一级标题" in prompts.user or "一级标题" in prompts.user
+    # 输出提醒并入 system 通用规则（v4 规则 17）
+    assert "标题单独返回" in prompts.system
+    assert "正文不重复输出一级标题" in prompts.system
 
 
 def test_prompt_includes_sections_summary_and_full_markdown_guide():

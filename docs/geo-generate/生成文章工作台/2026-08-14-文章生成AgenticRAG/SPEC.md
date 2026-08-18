@@ -1,9 +1,9 @@
 # 文章生成 Agentic RAG SPEC
 
 > 日期：2026-08-14
-> 状态：待评审（spec）
+> 状态：已实施（2026-08-17 完成；D9–D11 增补决策均已按 SPEC 实施并通过生成域与仓库级回归，实施证据见 `PLAN.md`）
 > API 前缀：`/api/geo-generate`（无新增对外接口）
-> 实施计划：`PLAN.md`（SPEC 评审通过后创建）
+> 前置依赖：[知识库客户端实测契约对齐](../../品牌知识库/2026-08-17-知识库客户端实测契约对齐/SPEC.md)（`search` 契约以该主题实测结果为准，需先合入）
 > 关联文档：
 >
 > - [生成文章工作台需求说明书](../生成文章工作台需求说明书.md)
@@ -30,11 +30,14 @@
 | D1 | 完全替换现有单次生成路径，不保留配置开关或旧路径 fallback |
 | D2 | 编排使用 LangGraph + 原生 function calling（`ChatOpenAI` + `bind_tools` + `create_react_agent`） |
 | D3 | RAG 工具复用外部知识库 `KnowledgeBaseClient.search`，素材 `resource_type=brand`、竞品 `resource_type=competitor` |
-| D4 | system prompt 使用现有 AI 归纳五视角品牌知识作为「品牌知识大纲」；该内容本身是对素材的归纳总结，agent 据此推断 RAG 库大致覆盖范围并构造 query |
-| D5 | user prompt 仅保留确定性内容：选题与优化依据、发布配置、骨架 guide、品牌档案、品牌链接；素材/竞品正文不再内联 |
+| D4 | 品牌知识大纲进入 user prompt：使用现有 AI 归纳五视角品牌知识作为素材覆盖总结，agent 据此推断 RAG 库大致覆盖范围并构造 query（2026-08-18 调整位置，原在 system prompt） |
+| D5 | user prompt 仅保留确定性内容：选题与优化依据、发布配置、骨架 guide、品牌档案、品牌知识大纲、品牌链接、竞品名单（仅 brand_id/名称/启用别名，不含描述与正文）；素材/竞品正文不再内联 |
 | D6 | 循环上限默认 25 次，通过 env 配置；文章生成 Actor 增加超时限制 |
 | D7 | 最终输出仍为 `{title, content_markdown}`，走既有 Pydantic 校验、状态机、错误摘要与 LLM 失败审计 |
 | D8 | 不新增数据库表/字段，不提供 Alembic migration；大纲复用现有品牌知识 |
+| D9 | RAG 工具允许模型传 `brand_id` 指定检索对象；后端闭包校验只允许「目标品牌」与「项目竞品集合内」的 id，越权返回受控错误文本；不要求逐竞品全量检索（2026-08-17 确认） |
+| D10 | 检索隔离依赖外部知识库服务端对 `brand_id` / `resource_type` 过滤参数的语义，客户端不做检索结果后置过滤；上线前以一次只读人工 search 验证服务端过滤生效（2026-08-17 确认） |
+| D11 | 素材与竞品对生成的可见性以外部知识库已向量化数据为准；未完成或失败向量化的素材不参与本次生成，该行为变化在 `FEATURE_CHANGES.md` 说明（2026-08-17 确认） |
 
 ## 3. 交付边界
 
@@ -42,7 +45,7 @@
 
 - 用 LangGraph 编排的 agentic RAG 生成闭环，完全替换 `run_article_generation` 的单次 LLM 路径；
 - 原生 function calling 的 RAG 工具，封装 `KnowledgeBaseClient.search` 并强制品牌/项目/租户隔离；
-- system/user prompt 重构成「品牌知识大纲 + 确定性上下文 + RAG 工具引导」；
+- system prompt 重构成「跨项目通用规则 + RAG 工具引导」，品牌知识大纲进入 user prompt；
 - 循环预算（默认 25）与 Actor 超时限制；
 - 保留 LLM 失败审计与传输层重试语义；
 - 输出 `{title, content_markdown}` 的严格校验与既有状态机收尾。
@@ -58,39 +61,46 @@
 
 ## 4. 内容与数据边界
 
-### 4.1 system prompt（确定性内联 + 大纲）
+### 4.1 system prompt（跨项目通用规则 + 工具引导）
 
 - 角色与事实边界规则：沿用并升级现有 `ARTICLE_GENERATION_SYSTEM_PROMPT`（`ARTICLE_GENERATION_PROMPT_VERSION` 升级）；
-- 现有 AI 归纳五视角品牌知识 markdown（`get_current_knowledge_markdown_readonly` 产物）：作为品牌知识大纲与素材覆盖总结；
+- 输出提醒：标题单独返回、正文为 Markdown、正文不重复输出一级标题（并入规则段）；
 - RAG 工具使用引导：说明可通过工具检索「目标品牌素材」与「竞品资料」，如何构造 query，何时需要多次检索，以及只使用检索到的事实。
 
-### 4.2 user prompt（确定性内联）
+system prompt 全部内容跨项目通用，不随项目/品牌变化。
 
-保留 `build_article_generation_prompts` 的以下分节，移除「当前全部有效素材解析正文」与「当前全部竞品资料」两节：
+### 4.2 user prompt（确定性内容 + 品牌知识大纲）
+
+`build_article_generation_prompts` 的以下分节（移除「当前全部有效素材解析正文」与「当前全部竞品资料」两节）：
 
 1. 目标发布配置；
 2. 全部选题与优化依据；
 3. 当前信源文章骨架；
 4. 当前目标品牌档案；
-5. 当前全部品牌链接；
-6. 输出提醒。
+5. 五视角品牌知识大纲：现有 AI 归纳五视角品牌知识 markdown（`get_current_knowledge_markdown_readonly` 产物），作为素材覆盖总结，agent 据此推断 RAG 库大致覆盖范围并构造 query；
+6. 当前全部品牌链接；
+7. 当前项目竞品名单：竞品页面全部竞品的 brand_id、名称与启用别名，不含描述、链接与知识正文（D9：agent 据此构造竞品检索的 `brand_id`）。
+
+system prompt 仅保留跨项目通用规则与 RAG 工具引导（见 4.1），不含品牌知识等随项目变化的内容。
 
 ### 4.3 RAG 检索范围（按需）
 
-- 目标品牌素材：`resource_type=brand`、`brand_id=当前目标品牌 id`；
-- 竞品资料：`resource_type=competitor`、限定当前项目竞品品牌 id 集合；
+素材与竞品的可见性以外部知识库已向量化数据为准（D11）。检索范围：
+
+- 目标品牌素材：`resource_type` 缺省或为 `brand` 时，后端固定 `brand_id=str(目标品牌 id)` 与 `resource_type="brand"`，模型传入的 `brand_id` 不生效；
+- 竞品资料：`resource_type=competitor` 时模型必须传 `brand_id`，且该 id 必须属于当前项目竞品集合（闭包绑定），否则返回受控错误文本；agent 自行决定检索哪些竞品，不要求逐竞品全量检索（D9）；
 - 检索结果只返回受控 top-k 命中（title / content / score / resource_type），并对单条与总长度做预算裁剪；
-- 工具闭包内强制范围，模型只能提供 `query` 与可选的 `resource_type` 提示，**不得**传入任意 `brand_id` 或跨租户过滤条件。
+- 隔离依赖服务端对 `brand_id` / `resource_type` 过滤参数的语义，客户端不做返回结果后置过滤（D10）；上线前完成一次只读人工 search 验证（发布检查项，不属于付费 smoke）。
 
 ## 5. 编排与工具
 
 ### 5.1 图结构
 
-使用 LangGraph `create_react_agent`：
+使用 LangGraph `create_react_agent`（依赖沿用 `langgraph>=0.2,<1` 与 `langchain-openai>=1.0,<1.2`，版本上界不放宽）：
 
-- 模型：LangChain `ChatOpenAI` 指向 `GEO_GENERATE_LLM_BASE_URL / GEO_GENERATE_LLM_API_KEY / GEO_GENERATE_LLM_MODEL`，`temperature=0`；
+- 模型：LangChain `ChatOpenAI` 指向 `GEO_GENERATE_LLM_BASE_URL / GEO_GENERATE_LLM_API_KEY / GEO_GENERATE_LLM_MODEL`，`temperature=0`，`timeout=GEO_GENERATE_LLM_TIMEOUT_SECONDS`，`max_retries=GEO_GENERATE_LLM_MAX_ATTEMPTS-1`（openai sdk 指数退避承担单步传输重试）；
 - 工具：单个 `search_knowledge` RAG 工具（闭包绑定目标品牌与竞品范围）；
-- 循环上限：`GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS`（默认 25）；
+- 循环上限：`GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS`（默认 25）映射为 LangGraph `recursion_limit = max_steps * 2 + 3`（agent 节点 + tools 节点各计一步；实测 langgraph 0.6.11 生效下限更高，`2n+1` 不足以放行 n 次检索轮，按实际行为取 `2n+3`），超限抛出即按失败收尾；
 - 最终 AI 消息必须是单个 JSON 对象 `{title, content_markdown}`。
 
 ### 5.2 RAG 工具契约
@@ -98,22 +108,21 @@
 面向模型的入参（后端强制隔离）：
 
 ```text
-search_knowledge(query: str, resource_type: "brand" | "competitor" | null = null) -> str
+search_knowledge(query: str, resource_type: "brand" | "competitor" | null = null, brand_id: str | null = null) -> str
 ```
 
-后端实现：
+后端实现（基于契约对齐后的 `KnowledgeBaseClient.search(query, brand_id, limit, **filters)`）：
 
-- `brand` → `search(query, brand_id=str(target_brand_id), limit=k, resource_type="brand")`；
-- `competitor` → 在项目竞品品牌 id 集合内检索 `resource_type="competitor"`；
+- `brand`（或缺省）-> `search(query, brand_id=str(target_brand_id), limit=k, resource_type="brand")`，忽略模型传入的 `brand_id`；
+- `competitor` -> 校验 `brand_id` 属于项目竞品品牌 id 集合后执行 `search(query, brand_id=str(该竞品 id), limit=k, resource_type="competitor")`；缺失或越权返回受控错误文本；
+- `resource_type` 非法取值返回受控错误文本；
 - 结果渲染为受控文本（命中序号、标题、正文截断、相关性分数），供模型作为后续输入；
 - 超时/失败返回受控错误文本，不抛敏感信息。
 
-具体 filter 参数与 KB API 的映射在 PLAN 中按 `KnowledgeBaseClient.search` 现有能力收口。
-
 ### 5.3 LLM 失败审计与重试
 
-- 每次模型调用仍须写入共享 LLM 失败审计（复用或新增 `LLMFailureSource`），不因引入 LangChain 模型而丢失；
-- 传输层 retryable 错误沿用 `GEO_GENERATE_LLM_MAX_ATTEMPTS` 预算与指数退避；
+- 单步模型调用的传输层重试由 `ChatOpenAI(max_retries=GEO_GENERATE_LLM_MAX_ATTEMPTS-1)` 承担（openai sdk 指数退避；timeout / connection / 429 / 5xx 重试，4xx 不重试），预算语义与既有 `GEO_GENERATE_LLM_MAX_ATTEMPTS` 一致，不引入 `ChatOpenAI` 子类；
+- agent 整体失败（模型异常即中止图执行）在 `agent.invoke` 外层捕获：复用 `LLMFailureSource.GEO_GENERATE_ARTICLE_GENERATION` 与 `_wrap_sdk_exception` 错误分类写入共享 LLM 失败审计（脱敏截断语义沿用 `llm_failure_log` 现有实现）；
 - 非 retryable（parse / validation / 未配置）不重试，直接按失败收尾。
 
 ## 6. Worker 生命周期（保持不变）
@@ -155,8 +164,8 @@ search_knowledge(query: str, resource_type: "brand" | "competitor" | null = null
 测试使用 SQLite、Stub broker、Fake LLM 与 `FakeKnowledgeBaseClient`，不连真实平台。
 
 - 编排：agent 能调用 RAG 工具、多次检索、最终产出合法 `{title, content_markdown}`；
-- 工具隔离：`brand_id` / `resource_type` 强制限定，模型传入越权参数被拒绝；
-- Prompt：素材/竞品正文不再内联，大纲与确定性分节保留，事实边界存在；
+- 工具隔离：`brand` 检索强制目标品牌 id，`competitor` 检索校验 `brand_id` 属于项目竞品集合，缺失/越权/非法 `resource_type` 均返回受控错误文本；
+- Prompt：素材/竞品正文不再内联，品牌知识大纲进入 user prompt 与确定性分节并列，竞品名单仅含 id/名称/别名，事实边界存在；
 - 状态机：认领 / 成功 / 失败 / 软删除 / 重复消息语义不变；
 - 预算与超时：达到 `MAX_STEPS` 强制收尾，Actor 超时落 failed；
 - 审计：模型 / RAG 失败写入失败审计，不泄露敏感内容；
@@ -166,7 +175,7 @@ search_knowledge(query: str, resource_type: "brand" | "competitor" | null = null
 
 1. `POST .../generate-articles` 仍创建真实文章并异步生成；
 2. 生成路径使用 LangGraph agentic RAG，素材/竞品通过 RAG 工具按需检索；
-3. system prompt 使用现有 AI 归纳品牌知识大纲，user prompt 不再内联素材/竞品正文；
+3. 品牌知识大纲进入 user prompt，system prompt 仅保留跨项目通用规则与 RAG 工具引导，user prompt 不再内联素材/竞品正文；
 4. agent 可在预算内多次检索补全并最终产出合法文章；
 5. 达到循环上限或超时按失败收尾，不无限循环；
 6. RAG 工具严格限定品牌/项目/租户范围；
@@ -175,9 +184,9 @@ search_knowledge(query: str, resource_type: "brand" | "competitor" | null = null
 9. 生成域专项、部署契约与回归测试通过；
 10. 不执行真实 LLM / 真实 KB 付费 smoke。
 
-## 12. 文档同步（实现后）
+## 12. 文档同步
 
-1. 本 SPEC/PLAN 状态；
-2. `docs/geo-generate/FEATURE_CHANGES.md`；
-3. `docs/geo-generate/API接口文档.md` 与 `生成文章工作台/API接口文档.md`（如影响生成行为描述）；
-4. README、Docker Compose、`.env.example`、发布观测。
+1. 本 SPEC/PLAN 状态：已回写（SPEC 状态行「已实施」；PLAN 全部 Step 勾选完成并回填 Completion Evidence）；
+2. `docs/geo-generate/FEATURE_CHANGES.md`（须说明：生成路径改为 agentic RAG；素材/竞品改为按需检索；未向量化素材不再参与生成（D11）；竞品名单进入生成上下文）——已完成（2026-08-17 条目，含 D10 发布检查项）；
+3. `docs/geo-generate/API接口文档.md` 与 `生成文章工作台/API接口文档.md`（如影响生成行为描述）——已完成（仅更新生成行为描述，API 契约不变）；
+4. README、Docker Compose、`.env.example`、发布观测——已在 Task 6 完成。
