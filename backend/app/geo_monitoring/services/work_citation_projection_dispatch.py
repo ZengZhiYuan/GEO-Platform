@@ -641,8 +641,14 @@ def _count_active(db: Session, now: datetime) -> tuple[int, int, int]:
     return int(run_active or 0), int(p1_active or 0), int(work_active or 0)
 
 
-def _candidate_conditions(model, now: datetime, max_attempts: int):
-    """候选判定：pending / 交付或执行租约过期的 dispatched、running / 到期可重试 failed。"""
+def _candidate_conditions(
+    model, now: datetime, max_attempts: int, *, include_stale: bool = False
+):
+    """候选判定：pending / 交付或执行租约过期的 dispatched、running / 到期可重试 failed。
+
+    ``stale`` 仅适用于作品级状态：已有快照的作品请求新一代重建时会进入该状态，
+    但 RunState 的 stale 表示运行级水位不可用，不能重新派发。
+    """
     return or_(
         model.status == _PENDING,
         and_(
@@ -658,6 +664,7 @@ def _candidate_conditions(model, now: datetime, max_attempts: int):
                 model.next_retry_at <= now,
             ),
         ),
+        *([model.status == _STALE] if include_stale else []),
     )
 
 
@@ -714,7 +721,14 @@ def _select_work_candidates(
     stmt = (
         select(WorkCitationWorkProjectionState)
         .where(
-            _candidate_conditions(WorkCitationWorkProjectionState, now, max_attempts),
+            _candidate_conditions(
+                WorkCitationWorkProjectionState,
+                now,
+                max_attempts,
+                include_stale=True,
+            ),
+            # 作品已有旧快照并请求新代时处于 stale，必须进入重建派发队列；
+            # RunState 不传该开关，仍不会重派 stale Run。
             WorkCitationWorkProjectionState.dispatch_not_before.is_not(None),
             WorkCitationWorkProjectionState.dispatch_not_before <= now,
         )
@@ -775,7 +789,7 @@ def _claim_work_dispatched(
             WorkCitationWorkProjectionState.requested_generation
             == candidate.requested_generation,
             WorkCitationWorkProjectionState.status.in_(
-                (_PENDING, _DISPATCHED, _RUNNING, _FAILED)
+                (_PENDING, _DISPATCHED, _RUNNING, _STALE, _FAILED)
             ),
         )
         .values(

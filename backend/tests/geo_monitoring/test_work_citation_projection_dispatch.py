@@ -427,6 +427,41 @@ class TestActivityCapAndQuotas:
         assert dispatched == 1
         assert [wid for wid, _gen, _token in work_sent] == [due.id]
 
+    def test_stale_work_with_prior_snapshot_is_dispatched(
+        self, db, session_factory, monkeypatch
+    ):
+        """历史状态引导的 stale 作品必须能重建其请求中的新一代。"""
+        _install_settings(monkeypatch)
+        project = _make_project(db)
+        work = _make_work(db, project.id, url="https://example.com/stale")
+        state = _work_state(
+            db,
+            project.id,
+            work.id,
+            priority=3,
+            status="stale",
+            requested_generation=2,
+        )
+        state.completed_generation = 1
+        db.commit()
+
+        work_sent: list = []
+        dispatched = _dispatch(
+            session_factory,
+            run_sender=_noop_run_sender,
+            work_sender=lambda wid, gen, token: work_sent.append((wid, gen, token)),
+        )
+
+        assert dispatched == 1
+        assert [(wid, gen) for wid, gen, _token in work_sent] == [(work.id, 2)]
+        with session_factory() as s:
+            refreshed = s.get(WorkCitationWorkProjectionState, work.id)
+            assert refreshed.status == "dispatched"
+            assert refreshed.dispatch_token == work_sent[0][2]
+            assert store_to_utc(refreshed.lease_until) == _FROZEN + timedelta(
+                seconds=120
+            )
+
     def test_run_dispatch_sets_delivery_lease_without_attempt(self, db, session_factory, monkeypatch):
         _install_settings(monkeypatch)
         project = _make_project(db)
