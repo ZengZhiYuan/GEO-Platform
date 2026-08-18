@@ -542,7 +542,7 @@ docker compose down
 | `WORK_CITATION_PROJECTION_ENABLED` / `_READ_ENABLED` / `_BATCH_SIZE` / `_LEASE_SECONDS` / `_SCAN_SECONDS` / `_MAX_ATTEMPTS` / `_BACKFILL_DAYS` | 作品引用投影写/读开关与容量参数；写/读分离，回填、对账和容量验收完成前 READ 保持 false |
 | `COLLECTION_WORKER_*` / `WORK_TRACKING_WORKER_*` / `ANALYSIS_WORKER_*` / `REPORT_WORKER_*` / `ANALYTICS_CACHE_WORKER_*` / `GEO_GENERATE_WORKER_*` / `GEO_GENERATE_SKELETON_TASK_WORKER_*` | 生产拆分 worker 的进程数和线程数；作品链接检查默认 1 进程/4 线程，analytics-cache / geo-generate 默认 1/1，骨架 task Worker 默认 2/1；本地 all-in-one worker 可继续使用 `WORKER_PROCESSES` / `WORKER_THREADS` |
 | `GEO_GENERATE_LLM_MAX_ATTEMPTS` | 生成域统一 LLM transport retry 请求预算：每个 LLM 阶段最多实际请求次数（默认 `3`，正整数；重试只处理超时/连接/429/5xx 等可重试错误，退避基础等待固定 2 秒、指数 2、4，不新增延迟配置项） |
-| `GEO_GENERATE_SKELETON_*` | 信源文章骨架分析：Top N、窗口天数、定时批次项目级间隔（`GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS` 默认 30）、分类/组合 Actor 墙钟与 lease、task 最大认领次数、reconciliation 间隔与批大小、抓取与 Playwright 超时/并发、HTML 字节与正文字符上限、步数上限、每个 combo 最多入选并尝试抓取的 URL 数（`GEO_GENERATE_SKELETON_SELECT_K` 默认 30，范围 1..200，冻结在 run 创建时；调大费抓取和 token，调小省成本但样本更少）、可选 Chromium 路径与模型覆盖（空则回退 `GEO_GENERATE_LLM_MODEL`）；见 `.env.example` |
+| `GEO_GENERATE_SKELETON_*` | 信源文章骨架分析：Top N、数据窗口与定时批次项目级间隔共用 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30，窗口 = 触发间隔）、分类/组合 Actor 墙钟与 lease、task 最大认领次数、reconciliation 间隔与批大小、抓取与 Playwright 超时/并发、HTML 字节与正文字符上限、每个 combo 最多入选并尝试抓取的 URL 数（`GEO_GENERATE_SKELETON_SELECT_K` 默认 30，范围 1..200，冻结在 run 创建时；调大费抓取和 token，调小省成本但样本更少）、可选 Chromium 路径；见 `.env.example` |
 | `DOUBAO_*` / `QWEN_*` / `YUANBAO_*` / `DEEPSEEK_*` / `KIMI_*` | 官方平台 Adapter 开关、模型、密钥或凭证 |
 | `MOLIZHISHU_*` / `COLLECTION_MOLIZHISHU_*` | 模力指数 API 开关、Token、超时、轮询、截图默认、回调与区域列表 |
 | `AIDSO_*` / `COLLECTION_AIDSO_MAX_POLLS` | **历史兼容**：仅用于续跑历史 pending Aidso 任务；新建 Run 不使用 |

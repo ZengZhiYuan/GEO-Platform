@@ -1,5 +1,37 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-18 骨架分析窗口与触发间隔合并为单一配置
+
+### 变更摘要
+
+信源文章骨架分析的数据窗口与定时批次触发间隔合并，删除 `GEO_GENERATE_SKELETON_WINDOW_DAYS`，统一使用 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30）：
+
+- 语义统一为「**一个调度周期 = 数据窗口**」：每次 run 分析 `[now - INTERVAL_DAYS, now)` 的被引引用，与定时批次"距上次成功 run 不足 INTERVAL_DAYS 则跳过"的幂等判定共用同一值。
+- 默认值两者此前均为 30，默认行为零变化；合并后不再支持"窗口 > 间隔"（如每月跑但看 90 天）的独立配置。
+- run 创建快照 `params.window_days` 键保留（仅审计，无下游消费），值 = 调度间隔。
+
+### 影响范围
+
+- 代码：`core/config.py`（删除字段定义与数值 validator 清单项）、`geo_generate/services/skeleton/pipeline.py`（`create_skeleton_run` 窗口改读 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`）。
+- 测试：`test_config.py`（`.env.example` 键白名单）、`test_skeleton_config.py`（默认值断言移除，`GEO_GENERATE_SKELETON_WINDOW_DAYS` 加入已移除清单）、`test_skeleton_pipeline.py`（fixture 属性替换）。
+- 配置：`.env.example` 删除该配置，间隔项注释补充「窗口 = 触发间隔」说明；README 配置表同步（并顺手清理上一 commit 遗漏的「步数上限 / 模型覆盖」过期描述）。
+- API / 迁移 / 前端：无。对外 API 契约不变（run 窗口由 DB 列 `window_start/end` 提供），无数据库变化、无 Alembic migration。
+
+### 兼容性
+
+- 对生成行为零影响：定时批次路径（interval 判定 + 窗口）此前与合并后计算一致（默认 30/30）；手动触发路径窗口同样跟随间隔（与旧默认行为一致）。
+- 历史 `run.params` 已持久化的 `window_days` 键保留（JSON 快照，不迁移、不影响执行）。
+- 已部署环境若显式配置过 `GEO_GENERATE_SKELETON_WINDOW_DAYS`，需删除该行（多余配置不再被识别，pydantic 忽略未知键，不报错）。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest backend/tests/geo_generate/skeleton backend/tests/test_config.py -q --timeout=60
+```
+
+- 结果：565 passed；唯一失败 `test_prepare_skeleton_run_creates_classification_manifest` 为既有环境敏感失败（本机 `.env` 配置 `GEO_GENERATE_SKELETON_TOP_SOURCES=10` 使测试期望 20 个信源的断言不成立；stash 回退到改动前同样失败，且以 `GEO_GENERATE_SKELETON_TOP_SOURCES=20` 覆盖后通过），与本变更无关。
+
+
 ## 2026-08-18 骨架分析死配置清理（ReAct 遗留参数移除）
 
 ### 变更摘要
